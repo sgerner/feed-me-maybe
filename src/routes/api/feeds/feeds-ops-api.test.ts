@@ -5133,4 +5133,296 @@ describe('feed settings, refresh, and batch APIs', () => {
     });
     expect(fetcherMocks.fetchFeed).toHaveBeenCalledTimes(1);
   });
+
+  it('runs forced follow-ups from dispatchFeedRefresh, POST /api/feeds/batch, and PATCH /api/feeds/[id] after unforced exhaustion and reports completed status in GET /api/feeds/[id]/refresh', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { enqueueFeedFetch, getJob, runDueJobs } =
+      await import('#lib/server/feed/job-queue.ts');
+    const { PATCH } = await import('./[id]/+server');
+    const { GET: getRefresh, POST: postRefresh } =
+      await import('./[id]/refresh/+server');
+    const { POST: postBatch } = await import('./batch/+server');
+
+    const db = getDb();
+    const now = Date.now();
+    proxyMocks.hasConfiguredProxy.mockReturnValue(true);
+    proxyMocks.getConfiguredProxyBaseUrl.mockReturnValue(
+      'https://proxy.example',
+    );
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, error_count, created_at, updated_at)
+       VALUES ('api-followup-refresh', 'https://followup-refresh.example/rss', 'Refresh Followup', 1, 9, ?, ?),
+              ('api-followup-batch', 'https://followup-batch.example/rss', 'Batch Followup', 1, 9, ?, ?),
+              ('api-followup-patch', 'https://followup-patch.example/rss', 'Patch Followup', 1, 9, ?, ?),
+              ('api-proxy-supersede', 'https://proxy-sup.example/rss', 'Proxy Supersede', 1, 10, ?, ?)`,
+    ).run(now, now, now, now, now, now, now, now);
+
+    const runExhaustThenRecoverScenario = async (
+      feedId: string,
+      triggerFollowUp: () => Promise<Response>,
+    ) => {
+      let releaseUnforced!: () => void;
+      const entered = new Promise<void>((resolve) => {
+        fetcherMocks.fetchFeed
+          .mockImplementationOnce(async () => {
+            resolve();
+            await new Promise<void>((r) => {
+              releaseUnforced = r;
+            });
+            return {
+              success: false,
+              items: [],
+              httpStatus: 500,
+              error: 'HTTP 500 Upstream Error',
+            };
+          })
+          .mockResolvedValueOnce({
+            success: true,
+            httpStatus: 200,
+            subscriptionUrl: `https://${feedId}.example/rss`,
+            title: `${feedId} Recovered`,
+            items: [
+              {
+                guid: `${feedId}-item-1`,
+                url: `https://${feedId}.example/item-1`,
+                title: 'Recovered Item',
+                categories: [],
+              },
+            ],
+          });
+      });
+
+      const unforced = enqueueFeedFetch(feedId, { now });
+      db.prepare('UPDATE jobs SET attempts = 3 WHERE id = ?').run(unforced.id);
+      const worker = runDueJobs({ maxJobs: 1, jobId: unforced.id });
+      await entered;
+
+      const apiRes = await triggerFollowUp();
+      expect(apiRes.status).toBeLessThan(300);
+
+      releaseUnforced();
+      await worker;
+      await runDueJobs({ maxJobs: 4 });
+
+      expect(getJob(unforced.id)?.status).toBe('failed');
+      const refreshStatusRes = await getRefresh(
+        requestEvent('GET', undefined, { id: feedId }),
+      );
+      expect(refreshStatusRes.status).toBe(200);
+      const refreshBody = (await refreshStatusRes.json()) as {
+        job: { id: string; status: string };
+      };
+      expect(refreshBody.job.id).not.toBe(unforced.id);
+      expect(refreshBody.job.status).toBe('completed');
+      expect(
+        db
+          .prepare(
+            'SELECT error_count, poll_suspended_reason, last_fetch_status FROM feeds WHERE id = ?',
+          )
+          .get(feedId),
+      ).toEqual({
+        error_count: 0,
+        poll_suspended_reason: null,
+        last_fetch_status: 'success',
+      });
+    };
+
+    // 1. dispatchFeedRefresh (POST /api/feeds/[id]/refresh)
+    await runExhaustThenRecoverScenario('api-followup-refresh', async () =>
+      postRefresh(
+        requestEvent('POST', undefined, { id: 'api-followup-refresh' }),
+      ),
+    );
+
+    // 2. POST /api/feeds/batch (action: 'retry')
+    await runExhaustThenRecoverScenario('api-followup-batch', async () =>
+      postBatch(
+        requestEvent('POST', {
+          action: 'retry',
+          feedIds: ['api-followup-batch'],
+        }),
+      ),
+    );
+
+    // 3. PATCH /api/feeds/[id] (re-enabling / recovering feed)
+    await runExhaustThenRecoverScenario('api-followup-patch', async () => {
+      db.prepare(
+        "UPDATE feeds SET poll_suspended_reason = 'error_limit' WHERE id = ?",
+      ).run('api-followup-patch');
+      return PATCH(
+        requestEvent(
+          'PATCH',
+          { auth_username: 'updated-user' },
+          { id: 'api-followup-patch' },
+        ),
+      );
+    });
+
+    // 4. PATCH /api/feeds/[id] changing use_proxy supersedes failed retryAt floor so retry schedules immediately
+    const retryDeadline = Date.now() + 300_000;
+    db.prepare(
+      "UPDATE feeds SET poll_suspended_reason = 'error_limit' WHERE id = ?",
+    ).run('api-proxy-supersede');
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, completed_at, created_at)
+       VALUES ('proxy-failed-429', 'feed_fetch', 'failed', ?, ?, 'HTTP 429', 1, 4, ?, ?)`,
+    ).run(
+      JSON.stringify({ feedId: 'api-proxy-supersede' }),
+      JSON.stringify({ retryAt: retryDeadline }),
+      Date.now(),
+      Date.now(),
+    );
+    fetcherMocks.fetchFeed.mockResolvedValueOnce({
+      success: true,
+      httpStatus: 200,
+      subscriptionUrl: 'https://proxy-sup.example/rss',
+      title: 'Proxy Recovered',
+      items: [],
+    });
+    const patchProxyRes = await PATCH(
+      requestEvent('PATCH', { use_proxy: true }, { id: 'api-proxy-supersede' }),
+    );
+    expect(patchProxyRes.status).toBe(200);
+    await runDueJobs({ maxJobs: 4 });
+    const proxyStatusRes = await getRefresh(
+      requestEvent('GET', undefined, { id: 'api-proxy-supersede' }),
+    );
+    expect(
+      ((await proxyStatusRes.json()) as { job: { status: string } }).job.status,
+    ).toBe('completed');
+  });
+
+  it('executes bounded O(1) SQLite queries on PATCH /api/feeds/[id] selector and reload_articles edits without per-article N+1 loops', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { PATCH } = await import('./[id]/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, enabled, use_proxy, fetch_full_text, css_selector, remove_selector, created_at, updated_at
+      ) VALUES ('patch-qcount-feed', 'https://qcount.example/rss', 'Query Count Feed', 1, 0, 1, '', '', ?, ?)`,
+    ).run(now, now);
+
+    const insArticle = db.prepare(
+      `INSERT INTO articles (
+        id, feed_id, url, title, summary, content, body_origin, read, saved, hidden, published_at, fetched_at, created_at, updated_at
+      ) VALUES (?, 'patch-qcount-feed', ?, ?, 'Stub', '<p>Stub</p>', 'summary', 0, 0, 0, ?, ?, ?, ?)`,
+    );
+    const insSettledJob = db.prepare(
+      `INSERT INTO jobs (
+        id, type, status, payload, result, error_message, attempts, max_attempts, scheduled_at, completed_at, created_at
+      ) VALUES (?, 'article_crawl', 'failed', ?, '{"retryable":true}', 'timeout', 2, 2, ?, ?, ?)`,
+    );
+    for (let i = 0; i < 35; i++) {
+      const artId = `patch-qcount-art-${i}`;
+      const ts = now - i * 1000;
+      insArticle.run(
+        artId,
+        `https://qcount.example/p/${i}`,
+        `Item ${i}`,
+        ts,
+        ts,
+        ts,
+        ts,
+      );
+      insSettledJob.run(
+        `patch-qcount-job-${i}`,
+        JSON.stringify({ articleId: artId, feedId: 'patch-qcount-feed' }),
+        ts - 600_000,
+        ts - 600_000,
+        ts - 600_000,
+      );
+    }
+    db.exec('ANALYZE');
+
+    const countQueries = async (run: () => Promise<Response> | Response) => {
+      let statements = 0;
+      const executedSql: string[] = [];
+      const origPrepare = db.prepare.bind(db);
+      const spy = vi.spyOn(db, 'prepare').mockImplementation(((sql: string) => {
+        const stmt = origPrepare(sql);
+        return new Proxy(stmt, {
+          get(target, prop, receiver) {
+            const val = Reflect.get(target, prop, receiver);
+            if (
+              typeof val === 'function' &&
+              (prop === 'run' || prop === 'get' || prop === 'all')
+            ) {
+              return (...args: unknown[]) => {
+                statements += 1;
+                executedSql.push(sql);
+                return (val as (...a: unknown[]) => unknown).apply(
+                  target,
+                  args,
+                );
+              };
+            }
+            return typeof val === 'function' ? val.bind(target) : val;
+          },
+        });
+      }) as typeof db.prepare);
+      try {
+        const res = await run();
+        return { res, statements, executedSql };
+      } finally {
+        spy.mockRestore();
+      }
+    };
+
+    // 1. css_selector edit queues 25 crawls in < 20 SQLite statements (down from 110-204)
+    const cssRun = await countQueries(() =>
+      PATCH(
+        requestEvent(
+          'PATCH',
+          { css_selector: 'article.main-body' },
+          { id: 'patch-qcount-feed' },
+        ),
+      ),
+    );
+    expect(cssRun.res.status).toBe(200);
+    const cssBody = (await cssRun.res.json()) as {
+      queuedCrawls: number;
+      health: { crawlPendingCount: number };
+    };
+    expect(cssBody.queuedCrawls).toBe(25);
+    expect(cssBody.health.crawlPendingCount).toBe(25);
+    expect(cssRun.statements).toBeLessThan(20);
+    expect(
+      cssRun.executedSql.some((s) => s.includes('PRAGMA table_info(feeds)')),
+    ).toBe(false);
+
+    // 2. remove_selector edit queues 25 forceOverwrite crawls in < 20 SQLite statements
+    const removeRun = await countQueries(() =>
+      PATCH(
+        requestEvent(
+          'PATCH',
+          { remove_selector: '.ad-slot, .promo-footer' },
+          { id: 'patch-qcount-feed' },
+        ),
+      ),
+    );
+    expect(removeRun.res.status).toBe(200);
+    expect(
+      ((await removeRun.res.json()) as { queuedCrawls: number }).queuedCrawls,
+    ).toBe(25);
+    expect(removeRun.statements).toBeLessThan(20);
+
+    // 3. reload_articles edit queues 25 forceOverwrite crawls in < 20 SQLite statements
+    const reloadRun = await countQueries(() =>
+      PATCH(
+        requestEvent(
+          'PATCH',
+          { reload_articles: true },
+          { id: 'patch-qcount-feed' },
+        ),
+      ),
+    );
+    expect(reloadRun.res.status).toBe(200);
+    expect(
+      ((await reloadRun.res.json()) as { queuedCrawls: number }).queuedCrawls,
+    ).toBe(25);
+    expect(reloadRun.statements).toBeLessThan(20);
+  });
 });

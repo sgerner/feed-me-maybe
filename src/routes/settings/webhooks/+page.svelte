@@ -4,6 +4,14 @@
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import { fly } from 'svelte/transition';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import SpinnerButton from '#lib/components/SpinnerButton.svelte';
+  import {
+    createFocusGuard,
+    escapeDismiss,
+    findElementById,
+    guardAriaDisabledClick,
+    guardAriaDisabledKeydown,
+  } from '#lib/utils/focus.ts';
 
   const EVENT_OPTIONS = [
     { value: 'article.saved', label: 'Article Saved' },
@@ -12,6 +20,15 @@
     { value: 'article.thumbs_up', label: 'Article Liked' },
     { value: 'article.read', label: 'Article Read' },
   ] as const;
+
+  const EVENT_LABELS: Record<string, string> = Object.fromEntries(
+    EVENT_OPTIONS.map((option) => [option.value, option.label]),
+  );
+
+  function eventLabel(value: string): string {
+    if (value === 'webhook.test') return 'Test Ping';
+    return EVENT_LABELS[value] ?? value;
+  }
 
   type PresetOption = {
     value: 'json' | 'linkding' | 'karakeep' | 'wallabag' | 'readwise';
@@ -104,6 +121,8 @@
     'name' | 'url' | 'events' | 'headers' | 'preset' | 'form' | null
   >(null);
   let isSubmitting = $state(false);
+  let addFormEl = $state<HTMLFormElement | null>(null);
+  let addSubmitBtnEl = $state<HTMLButtonElement | null>(null);
 
   type WebhookEditDraft = {
     name: string;
@@ -112,9 +131,10 @@
     secret: string;
     clearSecret: boolean;
     authToken: string;
+    clearAuthHeader: boolean;
     customHeaders: HeaderRow[];
     removedHeaderNames: string[];
-    clearHeaders: boolean;
+    clearCustomHeaders: boolean;
     events: string[];
   };
 
@@ -125,15 +145,17 @@
   let editSecret = $state('');
   let editClearSecret = $state(false);
   let editAuthToken = $state('');
+  let editClearAuthHeader = $state(false);
   let editCustomHeaders = $state<HeaderRow[]>([]);
   let editRemovedHeaderNames = $state<string[]>([]);
-  let editClearHeaders = $state(false);
+  let editClearCustomHeaders = $state(false);
   let editEvents = $state<string[]>([]);
   let editDrafts = $state<Record<string, WebhookEditDraft>>({});
   let editError = $state('');
   let editSaving = $state(false);
 
   let confirmingDeleteId = $state<string | null>(null);
+  let confirmingReplayDeliveryId = $state<string | null>(null);
   let deletingId = $state<string | null>(null);
   let togglingId = $state<string | null>(null);
   let testingId = $state<string | null>(null);
@@ -182,31 +204,45 @@
     }
   }
 
-  function buildHeadersMap(
+  function handleEditPresetChange(nextPreset: PresetOption['value']) {
+    const prevDefault = editPresetInfo.defaultUrl;
+    editPreset = nextPreset;
+    const nextOption = PRESET_OPTIONS.find((item) => item.value === nextPreset);
+    if (
+      nextOption?.defaultUrl &&
+      (!editUrl.trim() || (prevDefault && editUrl.trim() === prevDefault))
+    ) {
+      editUrl = nextOption.defaultUrl;
+    }
+  }
+
+  function formatAuthHeaderValue(
     selectedPreset: PresetOption['value'],
     rawToken: string,
-    rows: HeaderRow[],
-  ): { headers?: Record<string, string>; error?: string } {
-    const map: Record<string, string> = {};
+  ): string | undefined {
     const option =
       PRESET_OPTIONS.find((item) => item.value === selectedPreset) ??
       PRESET_OPTIONS[0];
     const trimmedToken = rawToken.trim();
+    if (!trimmedToken) return undefined;
 
-    if (trimmedToken) {
-      if (option.authScheme) {
-        const prefixRegex = new RegExp(`^${option.authScheme}\\s+`, 'i');
-        const normalized = prefixRegex.test(trimmedToken)
-          ? trimmedToken.replace(prefixRegex, `${option.authScheme} `)
-          : `${option.authScheme} ${trimmedToken}`;
-        map.Authorization = normalized;
-      } else {
-        map.Authorization = /^(Bearer|Token|Basic)\s+/i.test(trimmedToken)
-          ? trimmedToken
-          : `Bearer ${trimmedToken}`;
-      }
+    if (option.authScheme) {
+      const prefixRegex = /^(?:Bearer|Token)\s+/i;
+      return prefixRegex.test(trimmedToken)
+        ? trimmedToken.replace(prefixRegex, `${option.authScheme} `)
+        : `${option.authScheme} ${trimmedToken}`;
     }
 
+    return /^\S+\s+\S/.test(trimmedToken)
+      ? trimmedToken
+      : `Bearer ${trimmedToken}`;
+  }
+
+  function buildCustomHeadersObject(rows: HeaderRow[]): {
+    customHeaders?: Record<string, string>;
+    error?: string;
+  } {
+    const map: Record<string, string> = {};
     for (const row of rows) {
       const headerName = row.name.trim();
       const headerValue = row.value.trim();
@@ -214,29 +250,77 @@
       if (!headerName) {
         return { error: 'Enter a header name for every custom header.' };
       }
+      if (headerName.toLowerCase() === 'authorization') {
+        return {
+          error:
+            'Use the Authorization token field above instead of custom headers.',
+        };
+      }
       if (!headerValue) {
         return { error: `Enter a value for custom header "${headerName}".` };
       }
       map[headerName] = headerValue;
     }
+    return Object.keys(map).length > 0 ? { customHeaders: map } : {};
+  }
 
+  function buildHeadersMap(
+    selectedPreset: PresetOption['value'],
+    rawToken: string,
+    rows: HeaderRow[],
+  ): { headers?: Record<string, string>; error?: string } {
+    const builtCustom = buildCustomHeadersObject(rows);
+    if (builtCustom.error) {
+      return { error: builtCustom.error };
+    }
+    const map: Record<string, string> = {
+      ...(builtCustom.customHeaders ?? {}),
+    };
+    const formattedAuth = formatAuthHeaderValue(selectedPreset, rawToken);
+    if (formattedAuth !== undefined) {
+      map.Authorization = formattedAuth;
+    }
     return Object.keys(map).length > 0 ? { headers: map } : {};
   }
 
   function addCustomHeaderRow(isEdit = false) {
     if (isEdit) {
+      if (editClearCustomHeaders) return;
       editCustomHeaders = [...editCustomHeaders, createHeaderRow()];
     } else {
       customHeaders = [...customHeaders, createHeaderRow()];
     }
   }
 
-  function removeCustomHeaderRow(id: number, isEdit = false) {
+  async function removeCustomHeaderRow(
+    id: number,
+    isEdit = false,
+    trigger?: HTMLElement | null,
+  ) {
+    const rows = isEdit ? editCustomHeaders : customHeaders;
+    const index = rows.findIndex((row) => row.id === id);
+    if (index === -1) return;
+    const focusGuard = createFocusGuard(
+      trigger ?? findElementById(`webhook-remove-header-${id}`),
+    );
     if (isEdit) {
       editCustomHeaders = editCustomHeaders.filter((row) => row.id !== id);
     } else {
       customHeaders = customHeaders.filter((row) => row.id !== id);
     }
+    await tick();
+    const remaining = isEdit ? editCustomHeaders : customHeaders;
+    const nextRow = remaining[Math.min(index, remaining.length - 1)];
+    const addButtonId =
+      isEdit && editingHookId
+        ? `webhook-edit-add-header-${editingHookId}`
+        : 'webhook-add-header';
+    focusGuard.restore([
+      nextRow
+        ? () => findElementById(`webhook-remove-header-${nextRow.id}`)
+        : null,
+      () => findElementById(addButtonId),
+    ]);
   }
 
   function toggleRetainedHeaderRemoval(headerName: string) {
@@ -305,6 +389,19 @@
       return;
     }
 
+    const form = (event.currentTarget as HTMLFormElement | null) ?? addFormEl;
+    const activeEl =
+      typeof document !== 'undefined'
+        ? (document.activeElement as HTMLElement | null)
+        : null;
+    const submitOrigin =
+      (activeEl && activeEl !== form && form?.contains(activeEl)
+        ? activeEl
+        : null) ??
+      ((event as SubmitEvent).submitter as HTMLElement | null) ??
+      addSubmitBtnEl;
+    const focusGuard = createFocusGuard(submitOrigin ?? form);
+
     isSubmitting = true;
 
     try {
@@ -349,6 +446,12 @@
     } finally {
       isSubmitting = false;
     }
+
+    await tick();
+    focusGuard.retain([
+      () => addSubmitBtnEl,
+      () => findElementById('webhook-name'),
+    ]);
   }
 
   function saveActiveDraft() {
@@ -362,9 +465,10 @@
         secret: editSecret,
         clearSecret: editClearSecret,
         authToken: editAuthToken,
+        clearAuthHeader: editClearAuthHeader,
         customHeaders: editCustomHeaders.map((row) => ({ ...row })),
         removedHeaderNames: [...editRemovedHeaderNames],
-        clearHeaders: editClearHeaders,
+        clearCustomHeaders: editClearCustomHeaders,
         events: [...editEvents],
       },
     };
@@ -378,7 +482,7 @@
   }
 
   async function startEdit(hook: any) {
-    if (editSaving) return;
+    if (editSaving || deletingId === hook.id) return;
     if (editingHookId === hook.id) {
       await cancelEdit();
       return;
@@ -396,9 +500,10 @@
       editSecret = draft.secret;
       editClearSecret = draft.clearSecret;
       editAuthToken = draft.authToken;
+      editClearAuthHeader = draft.clearAuthHeader;
       editCustomHeaders = draft.customHeaders.map((row) => ({ ...row }));
       editRemovedHeaderNames = [...draft.removedHeaderNames];
-      editClearHeaders = draft.clearHeaders;
+      editClearCustomHeaders = draft.clearCustomHeaders;
       editEvents = [...draft.events];
     } else {
       editName = hook.name || '';
@@ -409,9 +514,10 @@
       editSecret = '';
       editClearSecret = false;
       editAuthToken = '';
+      editClearAuthHeader = false;
       editCustomHeaders = [];
       editRemovedHeaderNames = [];
-      editClearHeaders = false;
+      editClearCustomHeaders = false;
       editEvents = Array.isArray(hook.events) ? [...hook.events] : [];
     }
     editError = '';
@@ -434,9 +540,10 @@
     editSecret = '';
     editClearSecret = false;
     editAuthToken = '';
+    editClearAuthHeader = false;
     editCustomHeaders = [];
     editRemovedHeaderNames = [];
-    editClearHeaders = false;
+    editClearCustomHeaders = false;
     if (options.restoreFocus !== false) {
       await tick();
       document.getElementById(`webhook-edit-trigger-${closingId}`)?.focus();
@@ -446,10 +553,31 @@
   function handleEditKeydown(event: KeyboardEvent) {
     if (
       event.key !== 'Escape' ||
-      !editingHookId ||
       event.defaultPrevented ||
+      event.altKey ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.shiftKey ||
+      event.isComposing ||
       document.querySelector('[aria-modal="true"]')
     ) {
+      return;
+    }
+    if (confirmingDeleteId) {
+      if (deletingId === confirmingDeleteId) return;
+      event.preventDefault();
+      void cancelDelete(confirmingDeleteId);
+      return;
+    }
+    if (
+      confirmingReplayDeliveryId &&
+      !replayingDeliveryIds[confirmingReplayDeliveryId]
+    ) {
+      event.preventDefault();
+      void cancelReplayConfirm(confirmingReplayDeliveryId);
+      return;
+    }
+    if (!editingHookId) {
       return;
     }
     const target = event.target as {
@@ -483,41 +611,75 @@
       return;
     }
 
-    let headerPatch: Record<string, string | null> | null | undefined =
-      undefined;
-    if (editClearHeaders) {
-      headerPatch = null;
+    let authHeaderPatch: string | null | undefined = undefined;
+    if (editClearAuthHeader) {
+      authHeaderPatch = null;
     } else {
-      const builtHeaders = buildHeadersMap(
-        editPreset,
-        editAuthToken,
-        editCustomHeaders,
-      );
-      if (builtHeaders.error) {
-        editError = builtHeaders.error;
-        return;
-      }
-      const mergedPatch: Record<string, string | null> = {};
-      for (const removedName of editRemovedHeaderNames) {
-        mergedPatch[removedName] = null;
-      }
-      if (builtHeaders.headers) {
-        for (const [key, val] of Object.entries(builtHeaders.headers)) {
-          const lower = key.toLowerCase();
-          for (const existingKey of Object.keys(mergedPatch)) {
-            if (existingKey.toLowerCase() === lower) {
-              delete mergedPatch[existingKey];
-            }
-          }
-          mergedPatch[key] = val;
-        }
-      }
-      if (Object.keys(mergedPatch).length > 0) {
-        headerPatch = mergedPatch;
+      const formattedAuth = formatAuthHeaderValue(editPreset, editAuthToken);
+      if (formattedAuth !== undefined) {
+        authHeaderPatch = formattedAuth;
       }
     }
 
+    let customHeadersPatch: Record<string, string | null> | null | undefined =
+      undefined;
+    if (editClearCustomHeaders) {
+      customHeadersPatch = null;
+    } else {
+      const builtCustom = buildCustomHeadersObject(editCustomHeaders);
+      if (builtCustom.error) {
+        editError = builtCustom.error;
+        return;
+      }
+      const mergedCustom: Record<string, string | null> = {};
+      for (const removedName of editRemovedHeaderNames) {
+        mergedCustom[removedName] = null;
+      }
+      if (builtCustom.customHeaders) {
+        for (const [key, val] of Object.entries(builtCustom.customHeaders)) {
+          const lower = key.toLowerCase();
+          for (const existingKey of Object.keys(mergedCustom)) {
+            if (existingKey.toLowerCase() === lower) {
+              delete mergedCustom[existingKey];
+            }
+          }
+          mergedCustom[key] = val;
+        }
+      }
+      if (Object.keys(mergedCustom).length > 0) {
+        customHeadersPatch = mergedCustom;
+      }
+    }
+
+    if (
+      hook.headers_unreadable &&
+      (authHeaderPatch !== undefined || customHeadersPatch !== undefined) &&
+      (authHeaderPatch === undefined || customHeadersPatch === undefined)
+    ) {
+      editError =
+        'Stored encrypted headers are unreadable. Clear or replace both the Authorization token and custom headers.';
+      return;
+    }
+
+    const form =
+      (event.currentTarget as HTMLFormElement | null) ??
+      (document.getElementById(
+        `webhook-edit-form-${hook.id}`,
+      ) as HTMLFormElement | null);
+    const activeEl =
+      typeof document !== 'undefined'
+        ? (document.activeElement as HTMLElement | null)
+        : null;
+    const submitOrigin =
+      (activeEl && activeEl !== form && form?.contains(activeEl)
+        ? activeEl
+        : null) ??
+      ((event as SubmitEvent).submitter as HTMLElement | null) ??
+      findElementById(`webhook-edit-save-${hook.id}`);
+    const focusGuard = createFocusGuard(submitOrigin ?? form);
+
     editSaving = true;
+    let saved = false;
     try {
       const currentHookPreset = PRESET_OPTIONS.some(
         (item) => item.value === hook.preset,
@@ -535,13 +697,11 @@
       } else if (editClearSecret) {
         payload.secret = null;
       }
-      if (headerPatch === null) {
-        payload.headers = null;
-      } else if (headerPatch !== undefined) {
-        payload.headers = headerPatch;
-        if (hook.headers_unreadable) {
-          payload.replace_headers = true;
-        }
+      if (authHeaderPatch !== undefined) {
+        payload.authHeader = authHeaderPatch;
+      }
+      if (customHeadersPatch !== undefined) {
+        payload.customHeaders = customHeadersPatch;
       }
       const res = await fetchWithCsrf(`/api/webhooks/${hook.id}`, {
         method: 'PATCH',
@@ -550,26 +710,35 @@
       });
 
       if (res.ok) {
+        saved = true;
         clearDraft(hook.id);
         editingHookId = null;
         editSecret = '';
         editClearSecret = false;
         editAuthToken = '';
+        editClearAuthHeader = false;
         editCustomHeaders = [];
         editRemovedHeaderNames = [];
-        editClearHeaders = false;
+        editClearCustomHeaders = false;
         editError = '';
         editSaving = false;
         addToast(`Updated webhook "${payload.name}"`, 'success');
         await tick();
-        document.getElementById(`webhook-edit-trigger-${hook.id}`)?.focus();
+        const editTrigger = () =>
+          findElementById(`webhook-edit-trigger-${hook.id}`);
+        if (!focusGuard.focusInterim(editTrigger)) {
+          editTrigger()?.focus();
+        }
         await refreshAll();
         await tick();
         if (
-          !document.activeElement ||
-          document.activeElement === document.body
+          !focusGuard.restore([
+            editTrigger,
+            () => findElementById('active-webhooks-heading'),
+          ]) &&
+          (!document.activeElement || document.activeElement === document.body)
         ) {
-          document.getElementById(`webhook-edit-trigger-${hook.id}`)?.focus();
+          editTrigger()?.focus();
         }
       } else {
         const err = await res.json().catch(() => ({}));
@@ -583,10 +752,21 @@
     } finally {
       editSaving = false;
     }
+
+    if (!saved) {
+      await tick();
+      focusGuard.retain([
+        () => findElementById(`webhook-edit-save-${hook.id}`),
+        () => findElementById(`edit-hook-name-${hook.id}`),
+      ]);
+    }
   }
 
-  async function toggleWebhook(hook: any) {
+  async function toggleWebhook(hook: any, trigger?: HTMLElement | null) {
     if (togglingId === hook.id) return;
+    const focusGuard = createFocusGuard(
+      trigger ?? findElementById(`webhook-toggle-${hook.id}`),
+    );
     togglingId = hook.id;
     actionError = '';
     try {
@@ -614,10 +794,18 @@
     } finally {
       togglingId = null;
     }
+    await tick();
+    focusGuard.retain([
+      () => findElementById(`webhook-toggle-${hook.id}`),
+      () => findElementById('active-webhooks-heading'),
+    ]);
   }
 
-  async function runTest(hook: any) {
+  async function runTest(hook: any, trigger?: HTMLElement | null) {
     if (testingId === hook.id) return;
+    const focusGuard = createFocusGuard(
+      trigger ?? findElementById(`webhook-test-${hook.id}`),
+    );
     testingId = hook.id;
     actionError = '';
     try {
@@ -657,19 +845,77 @@
     } finally {
       testingId = null;
     }
+    await tick();
+    focusGuard.retain([
+      () => findElementById(`webhook-test-${hook.id}`),
+      () => findElementById('active-webhooks-heading'),
+    ]);
   }
 
-  async function replayDelivery(hook: any, delivery: any) {
+  function requiresReplayConfirmation(hook: any, delivery: any): boolean {
+    return !hook.enabled || delivery.status === 'delivered';
+  }
+
+  async function promptReplayConfirm(deliveryId: string) {
+    confirmingReplayDeliveryId = deliveryId;
+    actionError = '';
+    await tick();
+    document
+      .querySelector<HTMLButtonElement>(
+        `[data-delivery-confirm-replay="${deliveryId}"]`,
+      )
+      ?.focus();
+  }
+
+  async function cancelReplayConfirm(deliveryId: string) {
+    confirmingReplayDeliveryId = null;
+    await tick();
+    document
+      .querySelector<HTMLButtonElement>(
+        `[data-delivery-replay="${deliveryId}"]`,
+      )
+      ?.focus();
+  }
+
+  async function handleReplayClick(
+    hook: any,
+    delivery: any,
+    trigger?: HTMLElement | null,
+  ) {
+    if (delivery.event_type === 'webhook.test') return;
+    if (requiresReplayConfirmation(hook, delivery)) {
+      await promptReplayConfirm(delivery.id);
+      return;
+    }
+    await replayDelivery(hook, delivery, false, trigger);
+  }
+
+  async function replayDelivery(
+    hook: any,
+    delivery: any,
+    confirmed = false,
+    trigger?: HTMLElement | null,
+  ) {
     if (replayingDeliveryIds[delivery.id]) return;
+    const focusGuard = createFocusGuard(
+      trigger ?? findElementById(`webhook-replay-${delivery.id}`),
+    );
     replayingDeliveryIds = { ...replayingDeliveryIds, [delivery.id]: true };
     actionError = '';
     try {
       const res = await fetchWithCsrf(
         `/api/webhooks/${encodeURIComponent(hook.id)}/deliveries/${encodeURIComponent(delivery.id)}/replay`,
-        { method: 'POST' },
+        confirmed
+          ? {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ confirm: true }),
+            }
+          : { method: 'POST' },
       );
       const body = (await res.json().catch(() => ({}))) as {
         success?: boolean;
+        requiresConfirmation?: boolean;
         delivery?: {
           status: string;
           response_status: number | null;
@@ -679,29 +925,35 @@
       };
 
       if (!res.ok) {
+        if (res.status === 409 && body.requiresConfirmation && !confirmed) {
+          await promptReplayConfirm(delivery.id);
+          return;
+        }
         const message = body.error || 'Failed to replay delivery';
         actionError = message;
         addToast(message, 'error');
-        return;
-      }
-
-      if (body.delivery?.status === 'delivered') {
-        addToast(
-          `Replayed delivery to "${hook.name}" (HTTP ${body.delivery.response_status ?? 200})`,
-          'success',
-        );
-      } else if (body.delivery?.status === 'retrying') {
-        addToast(
-          `Replay failed (${body.delivery.error_message || 'temporary error'}) — scheduled for retry`,
-          'warning',
-        );
       } else {
-        addToast(
-          body.delivery?.error_message || 'Replay delivery failed',
-          'error',
-        );
+        if (confirmingReplayDeliveryId === delivery.id) {
+          confirmingReplayDeliveryId = null;
+        }
+        if (body.delivery?.status === 'delivered') {
+          addToast(
+            `Replayed delivery to "${hook.name}" (HTTP ${body.delivery.response_status ?? 200})`,
+            'success',
+          );
+        } else if (body.delivery?.status === 'retrying') {
+          addToast(
+            `Replay failed (${body.delivery.error_message || 'temporary error'}) — scheduled for retry`,
+            'warning',
+          );
+        } else {
+          addToast(
+            body.delivery?.error_message || 'Replay delivery failed',
+            'error',
+          );
+        }
+        await refreshAll();
       }
-      await refreshAll();
     } catch {
       actionError = 'Failed to replay delivery';
       addToast(actionError, 'error');
@@ -709,10 +961,19 @@
       const { [delivery.id]: _done, ...rest } = replayingDeliveryIds;
       replayingDeliveryIds = rest;
     }
+    await tick();
+    focusGuard.retain([
+      () => findElementById(`webhook-replay-${delivery.id}`),
+      () => findElementById(`webhook-test-${hook.id}`),
+      () => findElementById('active-webhooks-heading'),
+    ]);
   }
 
-  async function retryAllFailed(hook: any) {
+  async function retryAllFailed(hook: any, trigger?: HTMLElement | null) {
     if (retryingAllHookIds[hook.id]) return;
+    const focusGuard = createFocusGuard(
+      trigger ?? findElementById(`webhook-retry-failed-${hook.id}`),
+    );
     retryingAllHookIds = { ...retryingAllHookIds, [hook.id]: true };
     actionError = '';
     try {
@@ -733,33 +994,33 @@
         const message = body.error || 'Failed to retry failed deliveries';
         actionError = message;
         addToast(message, 'error');
-        return;
-      }
-
-      const delivered = typeof body.delivered === 'number' ? body.delivered : 0;
-      const retrying = typeof body.retrying === 'number' ? body.retrying : 0;
-      const failed = typeof body.failed === 'number' ? body.failed : 0;
-
-      if (failed === 0 && retrying === 0) {
-        addToast(
-          delivered > 0
-            ? `Retried ${delivered} failed ${delivered === 1 ? 'delivery' : 'deliveries'} for "${hook.name}"`
-            : 'No failed deliveries to retry',
-          delivered > 0 ? 'success' : 'info',
-        );
-      } else if (failed === 0 && retrying > 0) {
-        addToast(
-          `Queued ${retrying} ${retrying === 1 ? 'delivery' : 'deliveries'} for retry`,
-          'warning',
-        );
       } else {
-        addToast(
-          body.error ||
-            `${failed} ${failed === 1 ? 'delivery' : 'deliveries'} still failed`,
-          'error',
-        );
+        const delivered =
+          typeof body.delivered === 'number' ? body.delivered : 0;
+        const retrying = typeof body.retrying === 'number' ? body.retrying : 0;
+        const failed = typeof body.failed === 'number' ? body.failed : 0;
+
+        if (failed === 0 && retrying === 0) {
+          addToast(
+            delivered > 0
+              ? `Retried ${delivered} failed ${delivered === 1 ? 'delivery' : 'deliveries'} for "${hook.name}"`
+              : 'No failed deliveries to retry',
+            delivered > 0 ? 'success' : 'info',
+          );
+        } else if (failed === 0 && retrying > 0) {
+          addToast(
+            `Queued ${retrying} ${retrying === 1 ? 'delivery' : 'deliveries'} for retry`,
+            'warning',
+          );
+        } else {
+          addToast(
+            body.error ||
+              `${failed} ${failed === 1 ? 'delivery' : 'deliveries'} still failed`,
+            'error',
+          );
+        }
+        await refreshAll();
       }
-      await refreshAll();
     } catch {
       actionError = 'Failed to retry failed deliveries';
       addToast(actionError, 'error');
@@ -767,9 +1028,16 @@
       const { [hook.id]: _done, ...rest } = retryingAllHookIds;
       retryingAllHookIds = rest;
     }
+    await tick();
+    focusGuard.retain([
+      () => findElementById(`webhook-retry-failed-${hook.id}`),
+      () => findElementById(`webhook-test-${hook.id}`),
+      () => findElementById('active-webhooks-heading'),
+    ]);
   }
 
   async function promptDelete(id: string) {
+    if (deletingId) return;
     if (editingHookId !== null) {
       if (editSaving) return;
       await cancelEdit({ restoreFocus: false });
@@ -783,6 +1051,7 @@
   }
 
   async function cancelDelete(id: string) {
+    if (deletingId === id) return;
     confirmingDeleteId = null;
     await tick();
     document
@@ -790,18 +1059,26 @@
       ?.focus();
   }
 
-  async function confirmDelete(id: string) {
+  async function confirmDelete(id: string, trigger?: HTMLElement | null) {
     if (deletingId === id) return;
     const index = data.webhooks.findIndex((hook: any) => hook.id === id);
+    const focusGuard = createFocusGuard(
+      trigger ??
+        document.querySelector<HTMLButtonElement>(
+          `[data-webhook-confirm-delete="${id}"]`,
+        ),
+    );
     deletingId = id;
     actionError = '';
 
+    let deleted = false;
     try {
       const res = await fetchWithCsrf(`/api/webhooks/${id}`, {
         method: 'DELETE',
       });
 
       if (res.ok) {
+        deleted = true;
         clearDraft(id);
         if (editingHookId === id) {
           editingHookId = null;
@@ -809,21 +1086,14 @@
           editSecret = '';
           editClearSecret = false;
           editAuthToken = '';
+          editClearAuthHeader = false;
           editCustomHeaders = [];
           editRemovedHeaderNames = [];
-          editClearHeaders = false;
+          editClearCustomHeaders = false;
         }
         confirmingDeleteId = null;
         addToast('Webhook deleted', 'success');
         await refreshAll();
-        await tick();
-        const deleteButtons = Array.from(
-          document.querySelectorAll<HTMLButtonElement>('[data-webhook-delete]'),
-        );
-        (
-          deleteButtons[Math.min(index, deleteButtons.length - 1)] ||
-          document.getElementById('active-webhooks-heading')
-        )?.focus();
       } else {
         const err = await res.json().catch(() => ({}));
         const message = err.error || 'Failed to delete webhook';
@@ -835,6 +1105,31 @@
       addToast(actionError, 'error');
     } finally {
       deletingId = null;
+    }
+
+    await tick();
+    if (deleted) {
+      focusGuard.restore([
+        () => {
+          const deleteButtons = Array.from(
+            document.querySelectorAll<HTMLButtonElement>(
+              '[data-webhook-delete]',
+            ),
+          );
+          return (
+            deleteButtons[Math.min(index, deleteButtons.length - 1)] ?? null
+          );
+        },
+        () => findElementById('active-webhooks-heading'),
+      ]);
+    } else {
+      focusGuard.retain([
+        () =>
+          document.querySelector<HTMLButtonElement>(
+            `[data-webhook-confirm-delete="${id}"]`,
+          ),
+        () => findElementById('active-webhooks-heading'),
+      ]);
     }
   }
 </script>
@@ -848,8 +1143,6 @@
 <div class="space-y-6">
   <section class="glass-card p-5 md:p-6" in:fly={{ y: 12, duration: 320 }}>
     <h2
-      id="active-webhooks-heading"
-      tabindex="-1"
       class="mb-4 flex items-center gap-2 text-sm font-semibold"
       style="color: var(--color-surface-100);"
     >
@@ -873,6 +1166,7 @@
     </h2>
 
     <form
+      bind:this={addFormEl}
       class="grid gap-4"
       onsubmit={handleAdd}
       aria-describedby={addError && addErrorField === 'form'
@@ -887,8 +1181,9 @@
             value={preset}
             onchange={(e) =>
               handlePresetChange(
-                (e.currentTarget as HTMLSelectElement)
-                  .value as PresetOption['value'],
+                ((e.currentTarget as HTMLSelectElement | null)?.value ??
+                  (e.target as HTMLSelectElement)
+                    .value) as PresetOption['value'],
               )}
             class="select glass-input text-sm"
             aria-describedby="webhook-preset-help"
@@ -1010,6 +1305,7 @@
             </span>
           </div>
           <button
+            id="webhook-add-header"
             type="button"
             onclick={() => addCustomHeaderRow(false)}
             class="btn preset-tonal px-2.5 py-1 text-xs"
@@ -1037,8 +1333,14 @@
                   class="input glass-input text-xs"
                 />
                 <button
+                  id="webhook-remove-header-{row.id}"
                   type="button"
-                  onclick={() => removeCustomHeaderRow(row.id, false)}
+                  onclick={(event) =>
+                    void removeCustomHeaderRow(
+                      row.id,
+                      false,
+                      event.currentTarget,
+                    )}
                   aria-label="Remove custom header"
                   class="btn preset-tonal-error px-2.5 py-1 text-xs"
                 >
@@ -1095,17 +1397,16 @@
       {/if}
 
       <div class="pt-2">
-        <button
+        <SpinnerButton
+          id="webhook-add-submit"
+          bind:buttonEl={addSubmitBtnEl}
           type="submit"
-          disabled={isSubmitting}
-          class="btn preset-filled-primary-500 flex items-center gap-2 text-sm"
+          busy={isSubmitting}
+          label="Add Webhook"
+          busyLabel="Adding..."
+          baseClass="btn preset-filled-primary-500 flex items-center gap-2 text-sm"
         >
-          {#if isSubmitting}
-            <div
-              class="h-4 w-4 animate-spin rounded-full border-2 border-white border-t-transparent"
-            ></div>
-            Adding...
-          {:else}
+          {#snippet icon()}
             <svg
               xmlns="http://www.w3.org/2000/svg"
               width="16"
@@ -1118,15 +1419,16 @@
             >
               <path d="M5 12h14" /><path d="M12 5v14" />
             </svg>
-            Add Webhook
-          {/if}
-        </button>
+          {/snippet}
+        </SpinnerButton>
       </div>
     </form>
   </section>
 
   <section in:fly={{ y: 12, duration: 320, delay: 100 }}>
     <h2
+      id="active-webhooks-heading"
+      tabindex="-1"
       class="mb-4 flex items-center gap-2 text-sm font-semibold"
       style="color: var(--color-surface-100);"
     >
@@ -1227,27 +1529,35 @@
                   {/if}
                   {#if hook.last_error && ((!hook.secret_unreadable && !hook.headers_unreadable) || hook.last_error_at)}
                     <span
-                      class="rounded-full bg-error-500/15 px-2.5 py-0.5 text-xs font-semibold text-error-300"
+                      class="rounded-full px-2.5 py-0.5 text-xs font-semibold {hook.enabled
+                        ? 'bg-error-500/15 text-error-300'
+                        : 'bg-surface-200/10 text-surface-400'}"
                     >
                       Delivery failed
                     </span>
                     {#if (hook.paused_deliveries_count ?? 0) > 0}
                       <span
-                        class="rounded-full bg-warning-500/15 px-2.5 py-0.5 text-xs font-semibold text-warning-300"
+                        class="rounded-full px-2.5 py-0.5 text-xs font-semibold {hook.enabled
+                          ? 'bg-warning-500/15 text-warning-300'
+                          : 'bg-surface-200/10 text-surface-400'}"
                       >
                         {hook.paused_deliveries_count} paused
                       </span>
                     {/if}
                   {:else if (hook.failed_deliveries_count ?? 0) > 0 && (hook.paused_deliveries_count ?? 0) > 0}
                     <span
-                      class="rounded-full bg-warning-500/15 px-2.5 py-0.5 text-xs font-semibold text-warning-300"
+                      class="rounded-full px-2.5 py-0.5 text-xs font-semibold {hook.enabled
+                        ? 'bg-warning-500/15 text-warning-300'
+                        : 'bg-surface-200/10 text-surface-400'}"
                     >
                       {hook.failed_deliveries_count} failed · {hook.paused_deliveries_count}
                       paused
                     </span>
                   {:else if hook.failed_deliveries_count > 0}
                     <span
-                      class="rounded-full bg-warning-500/15 px-2.5 py-0.5 text-xs font-semibold text-warning-300"
+                      class="rounded-full px-2.5 py-0.5 text-xs font-semibold {hook.enabled
+                        ? 'bg-warning-500/15 text-warning-300'
+                        : 'bg-surface-200/10 text-surface-400'}"
                     >
                       {hook.failed_deliveries_count} failed {hook.failed_deliveries_count ===
                       1
@@ -1256,7 +1566,9 @@
                     </span>
                   {:else if (hook.paused_deliveries_count ?? 0) > 0}
                     <span
-                      class="rounded-full bg-warning-500/15 px-2.5 py-0.5 text-xs font-semibold text-warning-300"
+                      class="rounded-full px-2.5 py-0.5 text-xs font-semibold {hook.enabled
+                        ? 'bg-warning-500/15 text-warning-300'
+                        : 'bg-surface-200/10 text-surface-400'}"
                     >
                       {hook.paused_deliveries_count} paused
                     </span>
@@ -1272,13 +1584,19 @@
                   {#each hook.events as event (event)}
                     <span
                       class="rounded bg-primary-500/10 px-2 py-0.5 text-xs font-medium text-primary-300"
+                      title={event}
                     >
-                      {event}
+                      {eventLabel(event)}
                     </span>
                   {/each}
                 </div>
                 {#if hook.last_error}
-                  <p class="text-xs text-error-300" role="status">
+                  <p
+                    class="text-xs {hook.enabled
+                      ? 'text-error-300'
+                      : 'text-surface-400'}"
+                    role={hook.enabled ? 'status' : undefined}
+                  >
                     Last failure: {hook.last_error}
                   </p>
                 {/if}
@@ -1302,17 +1620,17 @@
               </div>
 
               <div class="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onclick={() => toggleWebhook(hook)}
-                  disabled={togglingId === hook.id}
+                <SpinnerButton
+                  id="webhook-toggle-{hook.id}"
+                  busy={togglingId === hook.id}
+                  label={hook.enabled ? 'Disable' : 'Enable'}
+                  onclick={(event) =>
+                    void toggleWebhook(hook, event.currentTarget)}
                   aria-label="{hook.enabled
                     ? 'Disable'
                     : 'Enable'} webhook {hook.name}"
-                  class="btn preset-tonal px-3 py-1.5 text-xs"
-                >
-                  {hook.enabled ? 'Disable' : 'Enable'}
-                </button>
+                  baseClass="btn preset-tonal inline-flex items-center gap-1.5 px-3 py-1.5 text-xs"
+                />
                 <button
                   id="webhook-edit-trigger-{hook.id}"
                   type="button"
@@ -1324,50 +1642,72 @@
                 >
                   Edit
                 </button>
-                <button
-                  type="button"
-                  onclick={() => runTest(hook)}
-                  disabled={testingId === hook.id}
+                <SpinnerButton
+                  id="webhook-test-{hook.id}"
+                  busy={testingId === hook.id}
+                  label="Test"
+                  busyLabel="Testing…"
+                  onclick={(event) => void runTest(hook, event.currentTarget)}
                   aria-label="Test webhook {hook.name}"
-                  class="btn preset-tonal px-3 py-1.5 text-xs"
-                >
-                  {testingId === hook.id ? 'Testing…' : 'Test'}
-                </button>
+                  baseClass="btn preset-tonal inline-flex items-center gap-1.5 px-3 py-1.5 text-xs"
+                />
                 {#if hook.enabled && retryableFailedCountFor(hook) > 0}
-                  <button
-                    type="button"
+                  <SpinnerButton
+                    id="webhook-retry-failed-{hook.id}"
                     data-webhook-retry-failed={hook.id}
-                    disabled={Boolean(retryingAllHookIds[hook.id])}
-                    aria-busy={Boolean(retryingAllHookIds[hook.id])}
-                    onclick={() => void retryAllFailed(hook)}
+                    busy={Boolean(retryingAllHookIds[hook.id])}
+                    label="Retry all failed"
+                    busyLabel="Retrying…"
+                    onclick={(event) =>
+                      void retryAllFailed(hook, event.currentTarget)}
                     aria-label="Retry all failed deliveries for {hook.name}"
-                    class="btn preset-tonal-warning px-3 py-1.5 text-xs font-semibold"
-                  >
-                    {retryingAllHookIds[hook.id]
-                      ? 'Retrying…'
-                      : 'Retry all failed'}
-                  </button>
+                    baseClass="btn preset-tonal-warning inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold"
+                  />
                 {/if}
                 {#if confirmingDeleteId === hook.id}
                   <div
                     class="flex flex-wrap items-center gap-2 rounded border border-error-500/30 bg-error-500/10 px-2.5 py-1"
                     role="group"
                     aria-label="Confirm deleting webhook {hook.name}"
+                    use:escapeDismiss={{
+                      enabled: deletingId !== hook.id,
+                      onEscape: () => {
+                        if (
+                          deletingId === hook.id ||
+                          document.querySelector('[aria-modal="true"]')
+                        ) {
+                          return;
+                        }
+                        void cancelDelete(hook.id);
+                      },
+                    }}
                   >
                     <span class="text-xs text-error-300">Delete?</span>
-                    <button
-                      type="button"
+                    <SpinnerButton
+                      id="webhook-confirm-delete-{hook.id}"
                       data-webhook-confirm-delete={hook.id}
-                      disabled={deletingId === hook.id}
-                      onclick={() => confirmDelete(hook.id)}
+                      busy={deletingId === hook.id}
+                      label="Confirm"
+                      busyLabel="Deleting…"
+                      onclick={(event) =>
+                        void confirmDelete(hook.id, event.currentTarget)}
                       aria-label="Confirm delete webhook {hook.name}"
-                      class="btn preset-tonal-error px-2.5 py-1 text-xs font-semibold"
-                    >
-                      {deletingId === hook.id ? 'Deleting…' : 'Confirm'}
-                    </button>
+                      baseClass="btn preset-tonal-error inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold"
+                    />
                     <button
                       type="button"
-                      onclick={() => cancelDelete(hook.id)}
+                      aria-disabled={deletingId === hook.id}
+                      onclick={(event) => {
+                        if (
+                          guardAriaDisabledClick(event, deletingId === hook.id)
+                        ) {
+                          return;
+                        }
+                        void cancelDelete(hook.id);
+                      }}
+                      onkeydown={(event) => {
+                        guardAriaDisabledKeydown(event, deletingId === hook.id);
+                      }}
                       aria-label="Cancel delete webhook {hook.name}"
                       class="btn preset-tonal px-2.5 py-1 text-xs"
                     >
@@ -1464,22 +1804,79 @@
                           </p>
                         {/if}
                       </div>
-                      <div class="flex shrink-0 items-center gap-2">
-                        <button
-                          type="button"
-                          disabled={Boolean(replayingDeliveryIds[delivery.id])}
-                          aria-busy={Boolean(replayingDeliveryIds[delivery.id])}
-                          onclick={() => void replayDelivery(hook, delivery)}
-                          aria-label={replayingDeliveryIds[delivery.id]
-                            ? `Replaying… ${delivery.event_type} delivery for ${hook.name}`
-                            : `Replay ${delivery.event_type} delivery for ${hook.name}`}
-                          class="btn preset-tonal px-2.5 py-1 text-xs"
-                        >
-                          {replayingDeliveryIds[delivery.id]
-                            ? 'Replaying…'
-                            : 'Replay'}
-                        </button>
-                      </div>
+                      {#if delivery.event_type !== 'webhook.test'}
+                        {@const isFailedActive =
+                          Boolean(hook.enabled) && delivery.status === 'failed'}
+                        {@const isBusy = Boolean(
+                          replayingDeliveryIds[delivery.id],
+                        )}
+                        <div class="flex shrink-0 items-center gap-2">
+                          {#if confirmingReplayDeliveryId === delivery.id}
+                            <div
+                              class="flex flex-wrap items-center gap-1.5 rounded border border-warning-500/30 bg-warning-500/10 px-2.5 py-1"
+                              role="group"
+                              aria-label="Confirm replaying {delivery.event_type} delivery for {hook.name}"
+                            >
+                              <span class="text-xs text-warning-200">
+                                {!hook.enabled &&
+                                delivery.status === 'delivered'
+                                  ? 'Disabled & delivered — send anyway?'
+                                  : !hook.enabled
+                                    ? 'Webhook disabled — send anyway?'
+                                    : 'Already delivered — send duplicate?'}
+                              </span>
+                              <button
+                                type="button"
+                                data-delivery-confirm-replay={delivery.id}
+                                disabled={isBusy}
+                                aria-busy={isBusy}
+                                onclick={() =>
+                                  void replayDelivery(hook, delivery, true)}
+                                aria-label="Confirm replay {delivery.event_type} delivery for {hook.name}"
+                                class="btn preset-tonal-warning px-2.5 py-1 text-xs font-semibold"
+                              >
+                                {isBusy ? 'Replaying…' : 'Confirm'}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onclick={() =>
+                                  void cancelReplayConfirm(delivery.id)}
+                                aria-label="Cancel replay {delivery.event_type} delivery for {hook.name}"
+                                class="btn preset-tonal px-2.5 py-1 text-xs"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          {:else}
+                            <button
+                              type="button"
+                              id="webhook-replay-{delivery.id}"
+                              data-delivery-replay={delivery.id}
+                              disabled={isBusy}
+                              aria-busy={isBusy}
+                              onclick={(event) =>
+                                void handleReplayClick(
+                                  hook,
+                                  delivery,
+                                  event.currentTarget,
+                                )}
+                              aria-label={isBusy
+                                ? `${isFailedActive ? 'Retrying…' : 'Replaying…'} ${delivery.event_type} delivery for ${hook.name}`
+                                : `${isFailedActive ? 'Retry' : 'Replay'} ${delivery.event_type} delivery for ${hook.name}`}
+                              class="btn preset-tonal px-2.5 py-1 text-xs"
+                            >
+                              {isBusy
+                                ? isFailedActive
+                                  ? 'Retrying…'
+                                  : 'Replaying…'
+                                : isFailedActive
+                                  ? 'Retry'
+                                  : 'Replay'}
+                            </button>
+                          {/if}
+                        </div>
+                      {/if}
                     </div>
                   {/each}
                 </div>
@@ -1501,13 +1898,27 @@
                       Service Preset
                     </span>
                     <select
-                      bind:value={editPreset}
+                      value={editPreset}
+                      onchange={(e) =>
+                        handleEditPresetChange(
+                          ((e.currentTarget as HTMLSelectElement | null)
+                            ?.value ??
+                            (e.target as HTMLSelectElement)
+                              .value) as PresetOption['value'],
+                        )}
+                      aria-describedby="edit-hook-preset-help-{hook.id}"
                       class="select glass-input text-sm"
                     >
                       {#each PRESET_OPTIONS as option (option.value)}
                         <option value={option.value}>{option.label}</option>
                       {/each}
                     </select>
+                    <span
+                      id="edit-hook-preset-help-{hook.id}"
+                      class="mt-1 block text-xs opacity-60"
+                    >
+                      {editPresetInfo.description}
+                    </span>
                   </label>
                   <label class="label">
                     <span
@@ -1580,7 +1991,7 @@
                       </label>
                     {/if}
                   </div>
-                  <div class="space-y-1">
+                  <div class="space-y-2">
                     <label class="label">
                       <span
                         class="mb-1 block text-xs font-medium text-surface-200"
@@ -1590,21 +2001,50 @@
                       <input
                         type="password"
                         bind:value={editAuthToken}
-                        disabled={editClearHeaders}
+                        oninput={() => {
+                          if (editAuthToken.trim()) {
+                            editClearAuthHeader = false;
+                          }
+                        }}
                         placeholder={hook.headers_unreadable
-                          ? 'Enter a new token to replace unreadable encrypted headers'
-                          : hook.has_auth_header || hook.has_headers
-                            ? 'Leave blank to keep existing encrypted headers'
+                          ? 'Enter a new token to replace unreadable Authorization header'
+                          : hook.has_auth_header
+                            ? 'Leave blank to keep stored Authorization token'
                             : editPresetInfo.authScheme
                               ? `${editPresetInfo.authScheme} <your-api-token>`
                               : 'Optional Authorization token'}
+                        aria-describedby="edit-hook-auth-help-{hook.id}"
                         class="input glass-input text-sm"
                       />
                     </label>
-                    {#if hook.has_auth_header && !editClearHeaders}
+                    <p
+                      id="edit-hook-auth-help-{hook.id}"
+                      class="text-xs opacity-60"
+                    >
+                      {editPresetInfo.authHelp}
+                    </p>
+                    {#if hook.has_auth_header && !editClearAuthHeader}
                       <p class="text-xs text-surface-400">
                         Stored Authorization token kept when left blank.
                       </p>
+                    {/if}
+                    {#if hook.has_auth_header || hook.headers_unreadable}
+                      <label class="flex min-h-7 items-center gap-2 text-xs">
+                        <input
+                          type="checkbox"
+                          data-clear-auth-header={hook.id}
+                          bind:checked={editClearAuthHeader}
+                          onchange={() => {
+                            if (editClearAuthHeader) {
+                              editAuthToken = '';
+                            }
+                          }}
+                          class="checkbox"
+                        />
+                        <span class="text-surface-200">
+                          Clear stored Authorization token
+                        </span>
+                      </label>
                     {/if}
                   </div>
                 </div>
@@ -1619,15 +2059,32 @@
                       Encrypted Custom Headers
                     </span>
                     <button
+                      id="webhook-edit-add-header-{hook.id}"
                       type="button"
-                      disabled={editClearHeaders}
-                      onclick={() => addCustomHeaderRow(true)}
+                      aria-disabled={editClearCustomHeaders}
+                      onclick={(event) => {
+                        if (
+                          guardAriaDisabledClick(event, editClearCustomHeaders)
+                        ) {
+                          return;
+                        }
+                        addCustomHeaderRow(true);
+                      }}
+                      onkeydown={(event) => {
+                        guardAriaDisabledKeydown(event, editClearCustomHeaders);
+                      }}
                       class="btn preset-tonal px-2.5 py-1 text-xs"
                     >
                       + Add Header
                     </button>
                   </div>
-                  {#if Array.isArray(hook.custom_header_names) && hook.custom_header_names.length > 0 && !editClearHeaders}
+                  {#if hook.headers_unreadable}
+                    <p class="text-xs text-warning-300">
+                      Stored encrypted headers are unreadable. Replace or clear
+                      both the Authorization token and custom headers on save.
+                    </p>
+                  {/if}
+                  {#if Array.isArray(hook.custom_header_names) && hook.custom_header_names.length > 0 && !editClearCustomHeaders}
                     <div
                       class="flex flex-wrap gap-2 pt-0.5"
                       role="group"
@@ -1671,7 +2128,7 @@
                       {/each}
                     </div>
                   {/if}
-                  {#if editCustomHeaders.length > 0 && !editClearHeaders}
+                  {#if editCustomHeaders.length > 0 && !editClearCustomHeaders}
                     <div class="grid gap-2">
                       {#each editCustomHeaders as row (row.id)}
                         <div
@@ -1692,8 +2149,14 @@
                             class="input glass-input text-xs"
                           />
                           <button
+                            id="webhook-remove-header-{row.id}"
                             type="button"
-                            onclick={() => removeCustomHeaderRow(row.id, true)}
+                            onclick={(event) =>
+                              void removeCustomHeaderRow(
+                                row.id,
+                                true,
+                                event.currentTarget,
+                              )}
                             aria-label="Remove custom header"
                             class="btn preset-tonal-error px-2.5 py-1 text-xs"
                           >
@@ -1703,15 +2166,16 @@
                       {/each}
                     </div>
                   {/if}
-                  {#if hook.has_headers || hook.headers_unreadable}
+                  {#if (Array.isArray(hook.custom_header_names) && hook.custom_header_names.length > 0) || hook.headers_unreadable || (hook.has_headers && !hook.has_auth_header && !Array.isArray(hook.custom_header_names))}
                     <label class="flex items-center gap-2 pt-1 text-xs">
                       <input
                         type="checkbox"
-                        bind:checked={editClearHeaders}
+                        data-clear-custom-headers={hook.id}
+                        bind:checked={editClearCustomHeaders}
                         class="checkbox"
                       />
                       <span class="text-surface-300">
-                        Clear stored encrypted headers on save
+                        Clear stored custom headers on save
                       </span>
                     </label>
                   {/if}
@@ -1740,17 +2204,24 @@
                   </p>
                 {/if}
                 <div class="flex flex-wrap items-center gap-2">
-                  <button
+                  <SpinnerButton
+                    id="webhook-edit-save-{hook.id}"
                     type="submit"
-                    disabled={editSaving}
-                    class="btn preset-filled-primary-500 px-3 py-1.5 text-xs"
-                  >
-                    {editSaving ? 'Saving…' : 'Save changes'}
-                  </button>
+                    busy={editSaving}
+                    label="Save changes"
+                    busyLabel="Saving…"
+                    baseClass="btn preset-filled-primary-500 inline-flex items-center gap-1.5 px-3 py-1.5 text-xs"
+                  />
                   <button
                     type="button"
-                    disabled={editSaving}
-                    onclick={() => cancelEdit({ discardDraft: true })}
+                    aria-disabled={editSaving}
+                    onclick={(event) => {
+                      if (guardAriaDisabledClick(event, editSaving)) return;
+                      void cancelEdit({ discardDraft: true });
+                    }}
+                    onkeydown={(event) => {
+                      guardAriaDisabledKeydown(event, editSaving);
+                    }}
                     class="btn preset-tonal px-3 py-1.5 text-xs"
                   >
                     Cancel

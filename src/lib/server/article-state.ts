@@ -29,7 +29,8 @@ import {
   getServerStateRevision,
 } from '#lib/server/state-revision.ts';
 import { getUnreadableCredentialError } from '#lib/server/webhook-credentials.ts';
-import { dispatchWebhookEvent } from '#lib/server/webhooks.ts';
+import * as webhooksMod from '#lib/server/webhooks.ts';
+import type { WebhookEvent } from '#lib/server/webhooks.ts';
 import { buildArticleWebhookPayloadsBatch } from '#lib/server/webhook-payload.ts';
 
 export { getServerStateRevision };
@@ -284,26 +285,33 @@ function actionsSupersededByAction(
 }
 
 function batchMarkInteractionsUndone(
-  interactionIds: string[],
+  items: Array<{ id: string; metadata: Record<string, unknown> }>,
   undoOperationId: string,
   now: number,
 ): void {
-  if (!interactionIds.length) return;
+  if (!items.length) return;
   const db = getDb();
-  for (
-    let offset = 0;
-    offset < interactionIds.length;
-    offset += UPDATE_IN_CHUNK_SIZE
-  ) {
-    const chunk = interactionIds.slice(offset, offset + UPDATE_IN_CHUNK_SIZE);
+  const updates = items.map((item) => ({
+    id: item.id,
+    metadata: JSON.stringify({
+      ...item.metadata,
+      undone_at: now,
+      undo_operation_id: undoOperationId,
+    }),
+  }));
+  for (let offset = 0; offset < updates.length; offset += 300) {
+    const chunk = updates.slice(offset, offset + 300);
+    const valuesSql = chunk.map(() => '(?, ?)').join(', ');
+    const params = chunk.flatMap((item) => [item.id, item.metadata]);
     db.prepare(
-      `UPDATE user_interactions
-       SET metadata = json_set(
-         CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
-         '$.undone_at', ?, '$.undo_operation_id', ?
+      `WITH undone(id, metadata) AS (
+         VALUES ${valuesSql}
        )
-       WHERE id IN (${chunk.map(() => '?').join(', ')})`,
-    ).run(now, undoOperationId, ...chunk);
+       UPDATE user_interactions
+       SET metadata = undone.metadata
+       FROM undone
+       WHERE user_interactions.id = undone.id`,
+    ).run(...params);
   }
 }
 
@@ -466,18 +474,21 @@ function reverseSupersededInteractionsBatch(
   }
 
   if (eventsToReverse.length > 0) {
-    const deltaEvents = eventsToReverse.map((event) => {
-      const metadata = parseInteractionMetadata(event.metadata);
-      return {
-        deltas: metadata.preference_deltas,
-        timestamp: Number(event.timestamp),
-      };
-    });
+    const parsedMetadataByEvent = eventsToReverse.map((event) =>
+      parseInteractionMetadata(event.metadata),
+    );
+    const deltaEvents = eventsToReverse.map((event, index) => ({
+      deltas: parsedMetadataByEvent[index].preference_deltas,
+      timestamp: Number(event.timestamp),
+    }));
     for (const key of reversePreferenceMemoryDeltasBatch(deltaEvents)) {
       reversedFeatures.add(key);
     }
     batchMarkInteractionsUndone(
-      eventsToReverse.map((event) => event.id),
+      eventsToReverse.map((event, index) => ({
+        id: event.id,
+        metadata: parsedMetadataByEvent[index],
+      })),
       undoOperationId,
       now,
     );
@@ -1979,15 +1990,28 @@ export function applyArticleState(
           webhookArticleIds,
           db,
         );
+        const webhookEvents: WebhookEvent[] = [];
         for (const articleId of webhookArticleIds) {
           const webhookPayload = payloadsById.get(articleId);
           if (webhookPayload) {
-            void dispatchWebhookEvent({
+            webhookEvents.push({
               type: webhookEventType,
               timestamp: now,
               payload: webhookPayload,
               idempotencyKey: `${operationId}:${webhookEventType}:${articleId}`,
             });
+          }
+        }
+        if (webhookEvents.length > 0) {
+          if (
+            'dispatchWebhookEventsBatch' in webhooksMod &&
+            typeof webhooksMod.dispatchWebhookEventsBatch === 'function'
+          ) {
+            void webhooksMod.dispatchWebhookEventsBatch(webhookEvents);
+          } else {
+            for (const event of webhookEvents) {
+              void webhooksMod.dispatchWebhookEvent(event);
+            }
           }
         }
       }
@@ -2050,14 +2074,20 @@ function markOperationInteractionsUndoneBatch(
 
   if (!matchedEvents.length) return [];
 
+  const parsedMetadataByEvent = matchedEvents.map((event) =>
+    parseInteractionMetadata(event.metadata),
+  );
   const reversedKeys = reversePreferenceMemoryDeltasBatch(
-    matchedEvents.map((event) => ({
-      deltas: parseInteractionMetadata(event.metadata).preference_deltas,
+    matchedEvents.map((event, index) => ({
+      deltas: parsedMetadataByEvent[index].preference_deltas,
       timestamp: Number(event.timestamp),
     })),
   );
   batchMarkInteractionsUndone(
-    matchedEvents.map((event) => event.id),
+    matchedEvents.map((event, index) => ({
+      id: event.id,
+      metadata: parsedMetadataByEvent[index],
+    })),
     undoOperationId,
     now,
   );

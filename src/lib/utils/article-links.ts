@@ -1,4 +1,7 @@
-import { isRedditUrl } from '#lib/reddit-comments.ts';
+import {
+  deriveRedditThreadPermalink,
+  isRedditUrl,
+} from '#lib/reddit-comments.ts';
 
 export type ArticleLinkRecord = {
   url: string;
@@ -42,11 +45,7 @@ export function isRedditCommentsPermalink(
 ): boolean {
   const safe = safeHttpHref(value);
   if (!safe || !isRedditUrl(safe)) return false;
-  try {
-    return new URL(safe).pathname.toLowerCase().includes('/comments/');
-  } catch {
-    return false;
-  }
+  return Boolean(deriveRedditThreadPermalink(safe));
 }
 
 /**
@@ -77,14 +76,16 @@ export function resolveArticleDiscussionUrl(
   const externalUrl = safeHttpHref(article.external_url);
 
   if (explicitComments) {
+    const resolvedExplicit =
+      deriveRedditThreadPermalink(explicitComments) || explicitComments;
     if (
       externalUrl &&
-      normalizeComparableUrl(explicitComments) ===
+      normalizeComparableUrl(resolvedExplicit) ===
         normalizeComparableUrl(externalUrl)
     ) {
       return '';
     }
-    return explicitComments;
+    return resolvedExplicit;
   }
 
   if (
@@ -92,11 +93,12 @@ export function resolveArticleDiscussionUrl(
     entryUrl &&
     normalizeComparableUrl(externalUrl) !== normalizeComparableUrl(entryUrl)
   ) {
-    return entryUrl;
+    return deriveRedditThreadPermalink(entryUrl) || entryUrl;
   }
 
-  if (isRedditCommentsPermalink(entryUrl)) {
-    return entryUrl;
+  const derivedThread = deriveRedditThreadPermalink(entryUrl);
+  if (derivedThread) {
+    return derivedThread;
   }
 
   return '';
@@ -111,8 +113,10 @@ export function resolveRedditThreadPermalink(
 ): string {
   for (const candidate of [article.comments_url, article.url]) {
     const safe = safeHttpHref(candidate);
-    if (safe && isRedditCommentsPermalink(safe)) {
-      return safe;
+    if (!safe) continue;
+    const threadUrl = deriveRedditThreadPermalink(safe);
+    if (threadUrl) {
+      return threadUrl;
     }
   }
   return '';

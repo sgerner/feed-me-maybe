@@ -58,9 +58,8 @@ vi.mock('#lib/server/webhooks.ts', async (importOriginal) => {
 import type { FeedPreviewResponse } from '#lib/feed-preview.ts';
 import {
   clearFeedPreviewCache,
+  getCachedFeedDiscovery,
   getCachedFeedPreview,
-  getFeedDiscoveryCacheSize,
-  getFeedPreviewCacheSize,
   PREVIEW_CACHE_MAX_ENTRIES,
   PREVIEW_CACHE_TTL_MS,
 } from '#lib/server/feed-preview.ts';
@@ -751,7 +750,6 @@ describe('POST /api/feeds/preview and cached POST /api/feeds confirmation', () =
       }
     }
 
-    expect(getFeedPreviewCacheSize(Date.now())).toBe(PREVIEW_CACHE_MAX_ENTRIES);
     expect(
       getCachedFeedPreview(
         'https://cap-0.example.com/rss.xml',
@@ -759,20 +757,28 @@ describe('POST /api/feeds/preview and cached POST /api/feeds confirmation', () =
         Date.now(),
       ),
     ).not.toBeNull();
-    expect(
-      getCachedFeedPreview(
-        'https://cap-1.example.com/rss.xml',
-        'https://proxy.example.workers.dev',
-        Date.now(),
-      ),
-    ).toBeNull();
-    expect(
-      getCachedFeedPreview(
-        `https://cap-${PREVIEW_CACHE_MAX_ENTRIES + 4}.example.com/rss.xml`,
-        'https://proxy.example.workers.dev',
-        Date.now(),
-      ),
-    ).not.toBeNull();
+    for (let evictedIndex = 1; evictedIndex <= 5; evictedIndex += 1) {
+      expect(
+        getCachedFeedPreview(
+          `https://cap-${evictedIndex}.example.com/rss.xml`,
+          'https://proxy.example.workers.dev',
+          Date.now(),
+        ),
+      ).toBeNull();
+    }
+    for (
+      let retainedIndex = 6;
+      retainedIndex < PREVIEW_CACHE_MAX_ENTRIES + 5;
+      retainedIndex += 1
+    ) {
+      expect(
+        getCachedFeedPreview(
+          `https://cap-${retainedIndex}.example.com/rss.xml`,
+          'https://proxy.example.workers.dev',
+          Date.now(),
+        ),
+      ).not.toBeNull();
+    }
   });
 
   it('authenticates preview requests, strips credentials from preview and error responses, scopes cache by auth fingerprint, and scopes multi-stream confirmation credentials by origin', async () => {
@@ -2234,8 +2240,37 @@ describe('POST /api/feeds/preview and cached POST /api/feeds confirmation', () =
       },
     ]);
     expect(fetchFeed).toHaveBeenCalledTimes(1);
-    expect(getFeedDiscoveryCacheSize()).toBe(1);
-    expect(getFeedPreviewCacheSize()).toBe(2);
+    const proxyUrl = 'https://proxy.example.workers.dev';
+    expect(
+      getCachedFeedDiscovery(
+        'https://self-hub.example.com/',
+        proxyUrl,
+        Date.now(),
+      )?.candidates,
+    ).toHaveLength(2);
+    expect(
+      getCachedFeedPreview(
+        'https://self-hub.example.com/',
+        proxyUrl,
+        Date.now(),
+      ),
+    ).not.toBeNull();
+    expect(
+      getCachedFeedPreview(
+        'https://self-hub.example.com/',
+        proxyUrl,
+        Date.now(),
+        '',
+        { discover: true },
+      ),
+    ).toBeNull();
+    expect(
+      getCachedFeedPreview(
+        'https://self-hub.example.com/notes.xml',
+        proxyUrl,
+        Date.now(),
+      ),
+    ).not.toBeNull();
 
     // Repeat POST /api/feeds with discover:true hits previewDiscoveryCache and returns { candidates } instead of single-stream auto-subscribing
     const repeatDiscover = await sendCreate({
@@ -2328,12 +2363,109 @@ describe('POST /api/feeds/preview and cached POST /api/feeds confirmation', () =
       const res = await sendPreview({ url: `https://cap-${i}.example.com/` });
       expect(res.status).toBe(200);
     }
-    expect(getFeedDiscoveryCacheSize()).toBe(PREVIEW_CACHE_MAX_ENTRIES);
-    expect(getFeedPreviewCacheSize()).toBe(PREVIEW_CACHE_MAX_ENTRIES);
+    expect(
+      getCachedFeedDiscovery(
+        'https://self-hub.example.com/',
+        proxyUrl,
+        Date.now(),
+      ),
+    ).toBeNull();
+    for (let evictedIndex = 0; evictedIndex < 5; evictedIndex += 1) {
+      expect(
+        getCachedFeedDiscovery(
+          `https://cap-${evictedIndex}.example.com/`,
+          proxyUrl,
+          Date.now(),
+        ),
+      ).toBeNull();
+    }
+    for (
+      let retainedIndex = 5;
+      retainedIndex < PREVIEW_CACHE_MAX_ENTRIES + 5;
+      retainedIndex += 1
+    ) {
+      expect(
+        getCachedFeedDiscovery(
+          `https://cap-${retainedIndex}.example.com/`,
+          proxyUrl,
+          Date.now(),
+        ),
+      ).not.toBeNull();
+    }
+
+    const firstRetainedStreamBatch =
+      PREVIEW_CACHE_MAX_ENTRIES + 5 - PREVIEW_CACHE_MAX_ENTRIES / 2;
+    for (
+      let evictedStreamBatch = 0;
+      evictedStreamBatch < firstRetainedStreamBatch;
+      evictedStreamBatch += 1
+    ) {
+      expect(
+        getCachedFeedPreview(
+          `https://cap-${evictedStreamBatch}.example.com/a.xml`,
+          proxyUrl,
+          Date.now(),
+        ),
+      ).toBeNull();
+      expect(
+        getCachedFeedPreview(
+          `https://cap-${evictedStreamBatch}.example.com/b.xml`,
+          proxyUrl,
+          Date.now(),
+        ),
+      ).toBeNull();
+    }
+    for (
+      let retainedStreamBatch = firstRetainedStreamBatch;
+      retainedStreamBatch < PREVIEW_CACHE_MAX_ENTRIES + 5;
+      retainedStreamBatch += 1
+    ) {
+      expect(
+        getCachedFeedPreview(
+          `https://cap-${retainedStreamBatch}.example.com/a.xml`,
+          proxyUrl,
+          Date.now(),
+        ),
+      ).not.toBeNull();
+      expect(
+        getCachedFeedPreview(
+          `https://cap-${retainedStreamBatch}.example.com/b.xml`,
+          proxyUrl,
+          Date.now(),
+        ),
+      ).not.toBeNull();
+    }
 
     vi.advanceTimersByTime(PREVIEW_CACHE_TTL_MS + 1);
-    expect(getFeedDiscoveryCacheSize()).toBe(0);
-    expect(getFeedPreviewCacheSize()).toBe(0);
+    for (let index = 5; index < PREVIEW_CACHE_MAX_ENTRIES + 5; index += 1) {
+      expect(
+        getCachedFeedDiscovery(
+          `https://cap-${index}.example.com/`,
+          proxyUrl,
+          Date.now(),
+        ),
+      ).toBeNull();
+    }
+    for (
+      let index = firstRetainedStreamBatch;
+      index < PREVIEW_CACHE_MAX_ENTRIES + 5;
+      index += 1
+    ) {
+      expect(
+        getCachedFeedPreview(
+          `https://cap-${index}.example.com/a.xml`,
+          proxyUrl,
+          Date.now(),
+        ),
+      ).toBeNull();
+      expect(
+        getCachedFeedPreview(
+          `https://cap-${index}.example.com/b.xml`,
+          proxyUrl,
+          Date.now(),
+        ),
+      ).toBeNull();
+    }
   });
 
   it('sets alreadySubscribed:true in POST /api/feeds/preview when candidate url or redirectedFromUrl matches feeds.url or feeds.redirected_from_url', async () => {

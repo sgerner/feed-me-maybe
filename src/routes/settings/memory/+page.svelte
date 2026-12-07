@@ -1,7 +1,7 @@
 <script lang="ts">
   import { tick } from 'svelte';
   import { fly, fade } from 'svelte/transition';
-  import { invalidateAll } from '$app/navigation';
+  import { refreshAll } from '$app/navigation';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
     createFocusGuard,
@@ -170,7 +170,7 @@
 
   async function refreshMemoryData() {
     try {
-      await invalidateAll();
+      await refreshAll();
     } catch {
       // Ignore outside SvelteKit client router context.
     }
@@ -239,7 +239,8 @@
             original_id: item.id,
             archive_reason: 'reset_training',
             archived_at: now,
-          }));
+          }))
+          .sort((a, b) => a.id.localeCompare(b.id));
         const newlyArchivedIds = new Set(newlyArchived.map((item) => item.id));
         const newlyArchivedGroups = new Set(
           newlyArchived.map((item) => `${item.type}|${item.label}`),
@@ -310,9 +311,19 @@
           archived.id !== item.id && !samePreferenceGroup(archived, item),
       );
       if (item.polarity !== 'neutral') {
+        const {
+          original_id: _originalId,
+          archive_reason: _archiveReason,
+          archived_at: _archivedAt,
+          ...rest
+        } = item;
         const restoredActive: PreferenceItem = {
-          ...item,
+          ...rest,
           polarity: item.polarity,
+          displayLabel:
+            item.displayLabel || formatPreferenceLabel(item.label, item.type),
+          displayType:
+            item.displayType || formatPreferenceType(item.type, item.polarity),
         };
         preferences = [
           ...preferences.filter(
@@ -365,7 +376,7 @@
         }),
       });
       if (!response.ok) throw new Error('Archived restore failed');
-      const restorableActive = archivedPreferences
+      const restorableActive: PreferenceItem[] = archivedPreferences
         .filter(
           (
             item,
@@ -377,6 +388,21 @@
           (item, index, arr) =>
             arr.findIndex((other) => samePreferenceGroup(other, item)) ===
             index,
+        )
+        .map(
+          ({
+            original_id: _originalId,
+            archive_reason: _archiveReason,
+            archived_at: _archivedAt,
+            ...rest
+          }) => ({
+            ...rest,
+            displayLabel:
+              rest.displayLabel || formatPreferenceLabel(rest.label, rest.type),
+            displayType:
+              rest.displayType ||
+              formatPreferenceType(rest.type, rest.polarity),
+          }),
         );
       const restoredIds = new Set(restorableActive.map((item) => item.id));
       const restoredGroups = new Set(

@@ -5587,4 +5587,267 @@ describe('feed ingester identity and duplicate handling', () => {
     expect(queuedCrawlIds).toContain('art-mis-full');
     expect(queuedCrawlIds).not.toContain('art-mis-summary');
   });
+
+  it('reads live error_count inside failure transactions so concurrent manual resets do not falsely trigger error_limit, and settles unforced queued jobs on suspension', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, error_count, created_at, updated_at)
+       VALUES ('feed-live-http-err', 'https://live-http.example/rss', 'Live HTTP', 1, 9, ?, ?),
+              ('feed-live-throw-err', 'https://live-throw.example/rss', 'Live Throw', 1, 9, ?, ?),
+              ('feed-susp-queue-clean', 'https://susp-clean.example/rss', 'Susp Clean', 1, 9, ?, ?)`,
+    ).run(now, now, now, now, now, now);
+
+    // 1. Concurrent reset of error_count = 0 while HTTP failure fetch is mid-flight
+    vi.mocked(fetchFeed).mockImplementationOnce(async () => {
+      db.prepare(
+        'UPDATE feeds SET error_count = 0, poll_suspended_reason = NULL WHERE id = ?',
+      ).run('feed-live-http-err');
+      return {
+        success: false,
+        items: [],
+        httpStatus: 502,
+        error: 'HTTP 502 Bad Gateway',
+      };
+    });
+    const httpErrRes = await ingestFeed({
+      feedId: 'feed-live-http-err',
+      now,
+    });
+    expect(httpErrRes).toMatchObject({
+      success: false,
+      permanentFailure: false,
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT error_count, poll_suspended_reason FROM feeds WHERE id = ?',
+        )
+        .get('feed-live-http-err'),
+    ).toEqual({
+      error_count: 1,
+      poll_suspended_reason: null,
+    });
+
+    // 2. Concurrent reset of error_count = 0 while fetchFeed throws into catch block
+    vi.mocked(fetchFeed).mockImplementationOnce(async () => {
+      db.prepare(
+        'UPDATE feeds SET error_count = 0, poll_suspended_reason = NULL WHERE id = ?',
+      ).run('feed-live-throw-err');
+      throw new Error('Socket hang up');
+    });
+    const throwErrRes = await ingestFeed({
+      feedId: 'feed-live-throw-err',
+      now,
+    });
+    expect(throwErrRes.success).toBe(false);
+    expect(throwErrRes.permanentFailure).toBeUndefined();
+    expect(
+      db
+        .prepare(
+          'SELECT error_count, poll_suspended_reason FROM feeds WHERE id = ?',
+        )
+        .get('feed-live-throw-err'),
+    ).toEqual({
+      error_count: 1,
+      poll_suspended_reason: null,
+    });
+
+    // 3. Suspension deletes plain unforced queued jobs, transitions retryAt > now unforced queued jobs to failed, and keeps forced queued jobs
+    const preservedRetryAt = now + 120_000;
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, scheduled_at, created_at)
+       VALUES ('q-plain-unforced', 'feed_fetch', 'queued', ?, '{}', '', 0, 4, ?, ?),
+              ('q-retry-unforced', 'feed_fetch', 'queued', ?, ?, '', 1, 4, ?, ?),
+              ('q-forced-keep', 'feed_fetch', 'queued', ?, '{}', '', 0, 4, ?, ?)`,
+    ).run(
+      JSON.stringify({ feedId: 'feed-susp-queue-clean' }),
+      now + 1_000,
+      now,
+      JSON.stringify({ feedId: 'feed-susp-queue-clean' }),
+      JSON.stringify({ retryAt: preservedRetryAt }),
+      preservedRetryAt,
+      now,
+      JSON.stringify({ feedId: 'feed-susp-queue-clean', force: true }),
+      now + 500,
+      now,
+    );
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: false,
+      items: [],
+      httpStatus: 500,
+      error: 'HTTP 500 Internal Server Error',
+    });
+    await ingestFeed({ feedId: 'feed-susp-queue-clean', now });
+
+    expect(
+      db
+        .prepare('SELECT status FROM jobs WHERE id = ?')
+        .get('q-plain-unforced'),
+    ).toBeUndefined();
+    expect(
+      db
+        .prepare('SELECT status, result FROM jobs WHERE id = ?')
+        .get('q-retry-unforced'),
+    ).toEqual({
+      status: 'failed',
+      result: JSON.stringify({ retryAt: preservedRetryAt }),
+    });
+    expect(
+      db.prepare('SELECT status FROM jobs WHERE id = ?').get('q-forced-keep'),
+    ).toEqual({ status: 'queued' });
+  });
+
+  it('coalesces multi-article ignored summary churn updates into a single app_settings snapshot delta write and preserves hashes across restart', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { normalizeArticlePromptInput, normalizeArticleRankingInput } =
+      await import('#lib/server/ai/prompts.ts');
+    const {
+      markTrackedReadyRowsWithChangedPromptsStale,
+      recordPromptSnapshot,
+      resetInMemoryPromptSnapshots,
+    } = await import('#lib/server/ai/prompt-snapshots.ts');
+
+    const db = getDb();
+    const now = Date.now();
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-churn-batch',
+      'https://churn-batch.example/rss.xml',
+      'Churn Batch Feed',
+      now,
+      now,
+    );
+
+    const items: Array<{
+      guid: string;
+      url: string;
+      title: string;
+      summary: string;
+      content: string;
+      categories: string[];
+    }> = [];
+
+    for (let i = 0; i < 8; i += 1) {
+      const artId = `churn-batch-art-${i}`;
+      const body = `<p>Substantive full publisher article body for story ${i} with unchanged core prose.</p>`;
+      const initialSummary = `Points: 10 | Comments: 4`;
+      db.prepare(
+        `INSERT INTO articles
+         (id, feed_id, guid, url, title, summary, content, body_origin, read, saved, hidden, fetched_at, created_at, updated_at)
+         VALUES (?, 'feed-churn-batch', ?, ?, ?, ?, ?, 'full', 0, 0, 0, ?, ?, ?)`,
+      ).run(
+        artId,
+        `churn-guid-${i}`,
+        `https://churn-batch.example/posts/${i}`,
+        `Churn Story ${i}`,
+        initialSummary,
+        body,
+        now - 1_000,
+        now - 1_000,
+        now - 1_000,
+      );
+      db.prepare(
+        `INSERT INTO article_ai_metadata
+         (id, article_id, summary, analysis_status, processed_at, created_at)
+         VALUES (?, ?, ?, 'ready', ?, ?)`,
+      ).run(
+        `churn-meta-${i}`,
+        artId,
+        `AI Summary ${i}`,
+        now - 500,
+        now - 1_000,
+      );
+      recordPromptSnapshot(
+        db,
+        artId,
+        {
+          metadataId: `churn-meta-${i}`,
+          createdAt: now - 1_000,
+          revision: 1,
+          promptInput: normalizeArticlePromptInput({
+            title: `Churn Story ${i}`,
+            author: '',
+            categories: '[]',
+            summary: initialSummary,
+            content: body,
+          }),
+          rankingInput: normalizeArticleRankingInput({
+            title: `Churn Story ${i}`,
+            author: '',
+            categories: '[]',
+            summary: initialSummary,
+            aiSummary: `AI Summary ${i}`,
+            content: body,
+          }),
+          verifiedArticleUpdatedAt: now - 1_000,
+        },
+        now - 500,
+      );
+      items.push({
+        guid: `churn-guid-${i}`,
+        url: `https://churn-batch.example/posts/${i}`,
+        title: `Churn Story ${i}`,
+        summary: `Points: ${42 + i} | Comments: ${19 + i}`,
+        content: body,
+        categories: [],
+      });
+    }
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      httpStatus: 200,
+      items,
+    });
+
+    let snapshotAppSettingsWrites = 0;
+    const origPrepare = db.prepare.bind(db);
+    const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      const stmt = origPrepare(sql);
+      if (!sql.includes('INSERT INTO app_settings')) return stmt;
+      return new Proxy(stmt, {
+        get(target, prop, receiver) {
+          const orig = Reflect.get(target, prop, receiver);
+          if (prop === 'run' && typeof orig === 'function') {
+            return (...args: unknown[]) => {
+              if (String(args[0] ?? '').startsWith('ai_prompt_snapshots')) {
+                snapshotAppSettingsWrites += 1;
+              }
+              return orig.apply(target, args);
+            };
+          }
+          return typeof orig === 'function' ? orig.bind(target) : orig;
+        },
+      });
+    }) as typeof db.prepare);
+
+    try {
+      const res = await ingestFeed({
+        feedId: 'feed-churn-batch',
+        now: now + 2_000,
+      });
+      expect(res.success).toBe(true);
+      expect(res.articlesNew).toBe(0);
+      expect(res.aiEligibilityMutated).toBe(false);
+      // All 8 per-article churn refreshes coalesced into a single delta write
+      expect(snapshotAppSettingsWrites).toBe(1);
+    } finally {
+      prepareSpy.mockRestore();
+    }
+
+    resetInMemoryPromptSnapshots();
+    expect(markTrackedReadyRowsWithChangedPromptsStale(db, now + 3_000)).toBe(
+      0,
+    );
+  });
 });

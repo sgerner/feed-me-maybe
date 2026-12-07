@@ -4760,4 +4760,156 @@ describe('article state foundation', () => {
       nowSpy.mockRestore();
     }
   });
+
+  it('queries at most the mutated article snapshot row during single-article applyArticleState save and undoArticleState', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const { normalizeArticlePromptInput, normalizeArticleRankingInput } =
+      await import('#lib/server/ai/prompts.ts');
+    const { readPersistedPromptSnapshotForRow, recordPromptSnapshot } =
+      await import('#lib/server/ai/prompt-snapshots.ts');
+    const { applyArticleState, undoArticleState } =
+      await import('./article-state');
+
+    const db = getDb();
+    const now = Date.now();
+    const creds = encrypt(JSON.stringify({ apiKey: 'sk-triage-scope' }));
+    db.prepare(
+      `INSERT OR REPLACE INTO provider_configs
+       (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at)
+       VALUES ('cfg-triage-scope', 'openai', 'gpt-4o-mini', ?, ?, NULL, 1, ?, ?)`,
+    ).run(creds.encrypted, creds.nonce, now, now);
+    db.prepare(
+      `INSERT OR REPLACE INTO app_settings (key, value, updated_at)
+       VALUES ('ai_enabled', 'true', ?), ('ai_config_revision', '1', ?)`,
+    ).run(now, now);
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-triage-scope',
+      'https://triage-scope.example/rss.xml',
+      'Triage Scope Feed',
+      now,
+      now,
+    );
+
+    for (let i = 0; i < 40; i += 1) {
+      const artId = `triage-scope-art-${i}`;
+      const body = `<p>Tracked ready story body ${i} for single-article triage scope test.</p>`;
+      db.prepare(
+        `INSERT OR REPLACE INTO articles
+         (id, feed_id, guid, url, title, summary, content, body_origin, read, saved, hidden, fetched_at, created_at, updated_at)
+         VALUES (?, 'feed-triage-scope', ?, ?, ?, 'Summary', ?, 'full', 0, 0, 0, ?, ?, ?)`,
+      ).run(
+        artId,
+        `triage-guid-${i}`,
+        `https://triage-scope.example/posts/${i}`,
+        `Triage Story ${i}`,
+        body,
+        now - 1_000,
+        now - 1_000,
+        now - 1_000,
+      );
+      db.prepare(
+        `INSERT OR REPLACE INTO article_ai_metadata
+         (id, article_id, summary, analysis_status, processed_at, created_at)
+         VALUES (?, ?, 'Ready AI summary', 'ready', ?, ?)`,
+      ).run(`triage-meta-${i}`, artId, now - 500, now - 1_000);
+      recordPromptSnapshot(
+        db,
+        artId,
+        {
+          metadataId: `triage-meta-${i}`,
+          createdAt: now - 1_000,
+          revision: 1,
+          promptInput: normalizeArticlePromptInput({
+            title: `Triage Story ${i}`,
+            author: '',
+            categories: '[]',
+            summary: 'Summary',
+            content: body,
+          }),
+          rankingInput: normalizeArticleRankingInput({
+            title: `Triage Story ${i}`,
+            author: '',
+            categories: '[]',
+            summary: 'Summary',
+            aiSummary: 'Ready AI summary',
+            content: body,
+          }),
+          verifiedArticleUpdatedAt: now - 1_000,
+        },
+        now - 500,
+      );
+    }
+
+    db.prepare(
+      `INSERT OR REPLACE INTO articles
+       (id, feed_id, guid, url, title, summary, content, body_origin, read, saved, hidden, fetched_at, created_at, updated_at)
+       VALUES ('triage-untracked-art', 'feed-triage-scope', 'untracked-guid', 'https://triage-scope.example/untracked', 'Untracked Story', 'Summary', '<p>Untracked body</p>', 'full', 0, 0, 0, ?, ?, ?)`,
+    ).run(now - 1_000, now - 1_000, now - 1_000);
+
+    let snapshotRowsQueried = 0;
+    const origPrepare = db.prepare.bind(db);
+    const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      const stmt = origPrepare(sql);
+      const isSnapshotScan =
+        sql.includes('JOIN article_ai_metadata am ON am.article_id = a.id') &&
+        !sql.includes('LEFT JOIN article_ai_metadata') &&
+        sql.includes('json_each');
+      if (!isSnapshotScan) return stmt;
+      return new Proxy(stmt, {
+        get(target, prop, receiver) {
+          const orig = Reflect.get(target, prop, receiver);
+          if (prop === 'all' && typeof orig === 'function') {
+            return (...args: unknown[]) => {
+              const rows = orig.apply(target, args) as unknown[];
+              snapshotRowsQueried += rows.length;
+              return rows;
+            };
+          }
+          return typeof orig === 'function' ? orig.bind(target) : orig;
+        },
+      });
+    }) as typeof db.prepare);
+
+    try {
+      // 1. Saving a single tracked article queries at most that 1 article's snapshot row (not all 40)
+      snapshotRowsQueried = 0;
+      applyArticleState({
+        articleIds: ['triage-scope-art-0'],
+        action: 'save',
+      });
+      expect(snapshotRowsQueried).toBeLessThanOrEqual(1);
+
+      // 2. Undoing a single-article hide queries at most that 1 article's snapshot row
+      const hideOp = applyArticleState({
+        articleIds: ['triage-scope-art-1'],
+        action: 'hide',
+      });
+      snapshotRowsQueried = 0;
+      undoArticleState({ operationId: hideOp.operationId });
+      expect(snapshotRowsQueried).toBeLessThanOrEqual(1);
+
+      // 3. Saving an untracked article queries 0 snapshot rows
+      snapshotRowsQueried = 0;
+      applyArticleState({
+        articleIds: ['triage-untracked-art'],
+        action: 'save',
+      });
+      expect(snapshotRowsQueried).toBe(0);
+    } finally {
+      prepareSpy.mockRestore();
+    }
+
+    // Sibling tracked snapshots remain intact (not pruned as missing from the scoped query)
+    expect(
+      readPersistedPromptSnapshotForRow(db, 'triage-scope-art-39', {
+        metadataId: 'triage-meta-39',
+        createdAt: now - 1_000,
+      }),
+    ).not.toBeNull();
+  });
 });

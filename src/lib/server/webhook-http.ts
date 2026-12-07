@@ -147,6 +147,35 @@ export async function handleWebhookPatch(
       { status: 400 },
     );
   }
+  const hasAuthHeaderField =
+    Object.prototype.hasOwnProperty.call(updates, 'authHeader') ||
+    Object.prototype.hasOwnProperty.call(updates, 'auth_header');
+  const rawAuthHeader = Object.prototype.hasOwnProperty.call(
+    updates,
+    'authHeader',
+  )
+    ? updates.authHeader
+    : updates.auth_header;
+  if (
+    hasAuthHeaderField &&
+    rawAuthHeader !== undefined &&
+    rawAuthHeader !== null &&
+    typeof rawAuthHeader !== 'string'
+  ) {
+    return Response.json(
+      { error: 'Authorization header must be text', field: 'headers' },
+      { status: 400 },
+    );
+  }
+  const hasCustomHeadersField =
+    Object.prototype.hasOwnProperty.call(updates, 'customHeaders') ||
+    Object.prototype.hasOwnProperty.call(updates, 'custom_headers');
+  const rawCustomHeaders = Object.prototype.hasOwnProperty.call(
+    updates,
+    'customHeaders',
+  )
+    ? updates.customHeaders
+    : updates.custom_headers;
 
   try {
     await updateWebhook(id, {
@@ -162,6 +191,13 @@ export async function handleWebhookPatch(
         : {}),
       ...(typeof updates.preset === 'string' ? { preset: updates.preset } : {}),
       ...(updates.headers !== undefined ? { headers: updates.headers } : {}),
+      ...(hasAuthHeaderField &&
+      (rawAuthHeader === null || typeof rawAuthHeader === 'string')
+        ? { authHeader: rawAuthHeader }
+        : {}),
+      ...(hasCustomHeadersField && rawCustomHeaders !== undefined
+        ? { customHeaders: rawCustomHeaders }
+        : {}),
       ...(typeof rawReplaceHeaders === 'boolean'
         ? { replaceHeaders: rawReplaceHeaders }
         : {}),

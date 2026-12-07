@@ -303,6 +303,138 @@ const GROUPED_FEED_HEALTH_SELECT = `
   ) c ON c.feed_id = f.id
 `;
 
+const SINGLE_FEED_HEALTH_SELECT = `
+  SELECT
+    f.id,
+    f.enabled,
+    f.fetch_full_text,
+    f.poll_interval_mins,
+    f.fetch_count_since_change,
+    f.error_count,
+    f.poll_suspended_reason,
+    f.last_http_status,
+    f.last_fetch_status,
+    f.last_fetch_at,
+    f.last_error,
+    COALESCE(l.has_active_fetch, 0) AS has_active_fetch,
+    l.last_success_at,
+    COALESCE(l.recent_error_count, 0) AS recent_error_count,
+    j.job_id,
+    j.job_status,
+    j.job_forced,
+    j.job_attempts,
+    j.job_max_attempts,
+    j.job_scheduled_at,
+    j.job_started_at,
+    COALESCE(c.crawl_failure_count, 0) AS crawl_failure_count,
+    COALESCE(c.crawl_pending_count, 0) AS crawl_pending_count,
+    c.last_crawl_error
+  FROM feeds f
+  LEFT JOIN (
+    SELECT
+      feed_id,
+      MAX(CASE WHEN status IN ('pending', 'fetching') THEN 1 ELSE 0 END) AS has_active_fetch,
+      MAX(CASE WHEN status = 'success' THEN completed_at END) AS last_success_at,
+      SUM(CASE WHEN status = 'error' AND created_at >= ? THEN 1 ELSE 0 END) AS recent_error_count
+    FROM feed_fetch_logs
+    WHERE feed_id = ?
+    GROUP BY feed_id
+  ) l ON l.feed_id = f.id
+  LEFT JOIN (
+    SELECT
+      feed_id,
+      id AS job_id,
+      status AS job_status,
+      job_forced,
+      attempts AS job_attempts,
+      max_attempts AS job_max_attempts,
+      scheduled_at AS job_scheduled_at,
+      started_at AS job_started_at
+    FROM (
+      SELECT
+        CASE WHEN json_valid(payload) = 1 THEN json_extract(payload, '$.feedId') END AS feed_id,
+        id,
+        status,
+        CASE WHEN COALESCE(json_extract(payload, '$.force'), 0) = 1 THEN 1 ELSE 0 END AS job_forced,
+        attempts,
+        max_attempts,
+        scheduled_at,
+        started_at,
+        ROW_NUMBER() OVER (
+          ORDER BY
+            CASE status WHEN 'processing' THEN 0 ELSE 1 END,
+            CASE WHEN COALESCE(json_extract(payload, '$.force'), 0) = 1 THEN 0 ELSE 1 END,
+            created_at ASC,
+            id ASC
+        ) AS rn
+      FROM jobs
+      WHERE type = 'feed_fetch'
+        AND status IN ('queued', 'processing')
+        AND CASE WHEN json_valid(payload) = 1 THEN json_extract(payload, '$.feedId') END = ?
+    )
+    WHERE rn = 1
+  ) j ON j.feed_id = f.id
+  LEFT JOIN (
+    SELECT
+      feed_id,
+      SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS crawl_failure_count,
+      SUM(CASE WHEN status IN ('queued', 'processing') THEN 1 ELSE 0 END) AS crawl_pending_count,
+      MAX(CASE WHEN status = 'failed' AND err_rn = 1 THEN error_message END) AS last_crawl_error
+    FROM (
+      SELECT
+        feed_id,
+        status,
+        error_message,
+        ROW_NUMBER() OVER (
+          PARTITION BY feed_id, CASE WHEN status = 'failed' THEN 0 ELSE 1 END
+          ORDER BY
+            CASE WHEN COALESCE(error_message, '') != '' THEN 0 ELSE 1 END,
+            sort_ts DESC,
+            created_at DESC,
+            job_rowid DESC
+        ) AS err_rn
+      FROM (
+        SELECT
+          a.feed_id,
+          cj.status,
+          cj.error_message,
+          COALESCE(cj.completed_at, cj.started_at, cj.created_at) AS sort_ts,
+          cj.created_at,
+          cj.rowid AS job_rowid,
+          ROW_NUMBER() OVER (
+            PARTITION BY a.id
+            ORDER BY COALESCE(cj.completed_at, cj.started_at, cj.created_at) DESC,
+                     cj.created_at DESC,
+                     cj.rowid DESC
+          ) AS art_rn
+        FROM articles a
+        CROSS JOIN jobs cj
+          ON cj.type = 'article_crawl'
+         AND CASE WHEN json_valid(cj.payload) = 1 THEN json_extract(cj.payload, '$.articleId') END = +a.id
+        WHERE a.feed_id = ?
+          AND a.cleared_at IS NULL
+          AND COALESCE(a.rejected, 0) = 0
+          AND COALESCE(a.thumbs_down, 0) = 0
+          AND (
+            COALESCE(a.hidden, 0) = 0
+            OR COALESCE(a.saved, 0) = 1
+            OR (
+              cj.status IN ('queued', 'processing')
+              AND COALESCE(a.read, 0) = 1
+            )
+          )
+      )
+      WHERE art_rn = 1
+        AND (
+          status IN ('queued', 'processing')
+          OR status = 'failed'
+        )
+    )
+    GROUP BY feed_id
+  ) c ON c.feed_id = f.id
+  WHERE f.id = ?
+`;
+
 function buildFeedHealthFromRow(
   feed: GroupedFeedHealthRow,
   globalInterval: number,
@@ -486,8 +618,9 @@ export function getFeedHealth(
 ): FeedHealth | null {
   const db = getDb();
   const row = db
-    .prepare(`${GROUPED_FEED_HEALTH_SELECT} WHERE f.id = ?`)
-    .get(now - 24 * 60 * 60 * 1000, feedId) as GroupedFeedHealthRow | undefined;
+    .prepare(SINGLE_FEED_HEALTH_SELECT)
+    .get(now - 24 * 60 * 60 * 1000, feedId, feedId, feedId, feedId) as
+    GroupedFeedHealthRow | undefined;
   if (!row) return null;
   return buildFeedHealthFromRow(row, getGlobalPollIntervalMins(), now);
 }
@@ -607,6 +740,56 @@ export function parseRedditSourceMetadata(raw: string | null | undefined): {
   }
 }
 
+export type RedditFeedLookupRow = {
+  id: string;
+  url: string;
+  redirected_from_url?: string | null;
+  source_type?: string | null;
+  source_metadata: string | null;
+};
+
+export function registerNormalizedRedditFeed(
+  lookup: Map<string, string>,
+  row: RedditFeedLookupRow,
+): void {
+  if (row.source_type !== undefined && row.source_type !== 'reddit') {
+    return;
+  }
+  if (isRedditUrl(row.url)) {
+    const normalizedUrl = normalizeRedditUrl(row.url).normalizedUrl;
+    if (!lookup.has(normalizedUrl)) {
+      lookup.set(normalizedUrl, row.id);
+    }
+  }
+  if (row.redirected_from_url && isRedditUrl(row.redirected_from_url)) {
+    const normalizedRedirectUrl = normalizeRedditUrl(
+      row.redirected_from_url,
+    ).normalizedUrl;
+    if (!lookup.has(normalizedRedirectUrl)) {
+      lookup.set(normalizedRedirectUrl, row.id);
+    }
+  }
+  const originalUrl = parseRedditSourceMetadata(
+    row.source_metadata,
+  ).originalUrl;
+  if (originalUrl && isRedditUrl(originalUrl)) {
+    const normalizedOriginalUrl = normalizeRedditUrl(originalUrl).normalizedUrl;
+    if (!lookup.has(normalizedOriginalUrl)) {
+      lookup.set(normalizedOriginalUrl, row.id);
+    }
+  }
+}
+
+export function indexNormalizedRedditFeeds(
+  rows: Iterable<RedditFeedLookupRow>,
+): Map<string, string> {
+  const lookup = new Map<string, string>();
+  for (const row of rows) {
+    registerNormalizedRedditFeed(lookup, row);
+  }
+  return lookup;
+}
+
 export function findExistingRedditFeedId(
   canonicalNormalizedUrl: string,
   db = getDb(),
@@ -656,34 +839,9 @@ export function findExistingRedditFeedId(
     source_metadata: string | null;
   }>;
 
-  for (const row of redditFeeds) {
-    if (
-      isRedditUrl(row.url) &&
-      normalizeRedditUrl(row.url).normalizedUrl === canonicalNormalizedUrl
-    ) {
-      return row.id;
-    }
-    if (
-      row.redirected_from_url &&
-      isRedditUrl(row.redirected_from_url) &&
-      normalizeRedditUrl(row.redirected_from_url).normalizedUrl ===
-        canonicalNormalizedUrl
-    ) {
-      return row.id;
-    }
-    const originalUrl = parseRedditSourceMetadata(
-      row.source_metadata,
-    ).originalUrl;
-    if (
-      originalUrl &&
-      isRedditUrl(originalUrl) &&
-      normalizeRedditUrl(originalUrl).normalizedUrl === canonicalNormalizedUrl
-    ) {
-      return row.id;
-    }
-  }
-
-  return null;
+  return (
+    indexNormalizedRedditFeeds(redditFeeds).get(canonicalNormalizedUrl) ?? null
+  );
 }
 
 export function getFeedExists(

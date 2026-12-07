@@ -51,6 +51,7 @@ type ArticleAnalysisRow = {
   author: string | null;
   categories: string | null;
   published_at: number | string | Date | null;
+  updated_at: number | null;
   read: number | null;
   hidden: number | null;
   rejected: number | null;
@@ -674,7 +675,7 @@ export async function processArticle(
   const selectArticle = db.prepare(
     `
     SELECT a.feed_id, a.guid, a.title, a.url, a.summary, a.content, a.author,
-           a.categories, a.published_at, a.read, a.hidden, a.rejected,
+           a.categories, a.published_at, a.updated_at, a.read, a.hidden, a.rejected,
            a.thumbs_down, a.cleared_at, f.enabled AS feed_enabled
     FROM articles a
     JOIN feeds f ON f.id = a.feed_id
@@ -1047,6 +1048,7 @@ export async function processArticle(
           promptInput: currentPromptInput,
           rankingInput: nextRankingInput,
           modelScope: startedModelScope,
+          verifiedArticleUpdatedAt: current.updated_at,
         },
         now,
       );

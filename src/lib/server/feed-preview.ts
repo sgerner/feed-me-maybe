@@ -34,7 +34,7 @@ import { isRedditUrl, normalizeRedditUrl } from '#lib/server/sources/reddit.ts';
 
 export const PREVIEW_CACHE_TTL_MS = 5 * 60 * 1000;
 export const PREVIEW_CACHE_MAX_ENTRIES = 50;
-export const PREVIEW_SAMPLE_ITEMS_LIMIT = 5;
+const PREVIEW_SAMPLE_ITEMS_LIMIT = 5;
 const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
 const MAX_PREVIEW_DESCRIPTION_LENGTH = 280;
 const MAX_PREVIEW_HEADLINE_LENGTH = 200;
@@ -637,16 +637,6 @@ export function clearFeedPreviewCache(): void {
   aliasToCanonicalKey.clear();
 }
 
-export function getFeedDiscoveryCacheSize(nowMs = Date.now()): number {
-  pruneExpiredDiscoveryEntries(nowMs);
-  return previewDiscoveryCache.size;
-}
-
-export function getFeedPreviewCacheSize(nowMs = Date.now()): number {
-  pruneExpiredPreviewEntries(nowMs);
-  return previewStreamCache.size;
-}
-
 function sanitizeExternalHttpUrl(rawUrl: unknown): string {
   if (typeof rawUrl !== 'string' || !rawUrl.trim()) return '';
   try {
@@ -810,17 +800,6 @@ export function findExistingSubscribedFeedId(
     );
   }
   return null;
-}
-
-export function isFeedUrlAlreadySubscribed(
-  candidateUrl: string,
-  db = getDb(),
-  options: {
-    excludeFeedId?: string;
-    redirectedFromUrl?: string | null;
-  } = {},
-): boolean {
-  return findExistingSubscribedFeedId(candidateUrl, db, options) !== null;
 }
 
 function collectExistingNonRedditFeedUrls(
