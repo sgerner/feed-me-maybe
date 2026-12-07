@@ -61,7 +61,14 @@
   import { goto, invalidate, refreshAll } from '$app/navigation';
   import { page as pageStore } from '$app/state';
   import { normalizeCategory } from '#lib/category.ts';
-  import { isUnauthorizedError } from '#lib/client/auth.ts';
+  import {
+    buildSignInHref,
+    clearSessionExpired,
+    isSessionExpired,
+    isUnauthorizedError,
+    markSessionExpired,
+    subscribeSessionAuth,
+  } from '#lib/client/auth.ts';
   import {
     createOverflowMenuDismissalGuard,
     getOverflowFallbackMenuHeight,
@@ -78,8 +85,10 @@
     type OverflowMenuPlacement,
   } from '#lib/client/article-card.ts';
   import {
+    buildLiveArticlesRequestUrl,
     extractLiveArticleIds,
     mergeLiveArticles,
+    type LiveArticleStateUpdate,
   } from '#lib/client/live-articles.ts';
   import {
     fetchNextArticlesPage,
@@ -148,12 +157,16 @@
   import PaginationControl from '#lib/components/PaginationControl.svelte';
   import ToggleButton from '#lib/components/ToggleButton.svelte';
   import {
+    captureArticleCardControl,
     createFocusGuard,
     findArticleCardAnchor,
+    findArticleCardControl,
     findElementById,
     focusContentElement,
+    isBodyOrMissingFocus,
     isFocusWithin,
     restorePaginationFocus,
+    type ArticleCardControlDescriptor,
     type FocusGuard,
   } from '#lib/utils/focus.ts';
   import {
@@ -359,13 +372,29 @@
           pageStore.url.searchParams.get('category')?.trim() ||
           '',
   );
+  const effectiveOfflineUnreadOnly = $derived(
+    isUnreadOnlyView ||
+      Boolean(savedOnly && (unreadOnly || loadMoreSearchParams.unread === '1')),
+  );
   const sortOrder = $derived.by((): OfflineArticleSort => {
-    if (savedOnly) return 'ranked';
+    const defaultSortRaw = savedOnly
+      ? 'newest'
+      : pageStore.data?.globalSettings?.defaultArticleSort ||
+        layoutSummary?.globalSettings?.defaultArticleSort ||
+        'ranked';
+    const defaultSort: OfflineArticleSort =
+      defaultSortRaw === 'newest' || defaultSortRaw === 'oldest'
+        ? defaultSortRaw
+        : 'ranked';
+    const urlSort = pageStore.url.searchParams.get('sort');
+    if (urlSort === 'ranked' || urlSort === 'newest' || urlSort === 'oldest') {
+      return urlSort;
+    }
+    if (urlSort === 'latest') return 'newest';
     const raw =
       loadMoreSearchParams.sort ||
       (typeof pageStore.data.sort === 'string' ? pageStore.data.sort : '') ||
-      pageStore.url.searchParams.get('sort') ||
-      'ranked';
+      defaultSort;
     return raw === 'newest' || raw === 'oldest' ? raw : 'ranked';
   });
   const feedCategoryById = $derived.by(() => {
@@ -397,7 +426,9 @@
       return categories.includes(categoryFilter) ? 1 : 0;
     }
     return activeFeeds.filter(
-      (feed: { category?: string | null }) =>
+      (feed: { category?: string | null; enabled?: boolean | number }) =>
+        feed.enabled !== false &&
+        feed.enabled !== 0 &&
         normalizeCategory(feed.category) === categoryFilter,
     ).length;
   });
@@ -665,15 +696,54 @@
       return;
     }
 
-    const outcome = await submitArticleOpenIntent({
-      scope: offlineScope(),
-      article: toOfflineArticle(previousArticle),
-      hideOnOpen,
-      isOnline: !isOffline,
-      onSynced: () => {
-        void invalidate('app:reader-counts');
-      },
-    });
+    let outcome: Awaited<ReturnType<typeof submitArticleOpenIntent>>;
+    try {
+      outcome = await submitArticleOpenIntent({
+        scope: offlineScope(),
+        article: toOfflineArticle(previousArticle),
+        hideOnOpen,
+        isOnline: !isOffline,
+        onSynced: () => {
+          void invalidate('app:reader-counts');
+        },
+      });
+    } catch {
+      offlineRemovedArticles.delete(previousArticle.id);
+      if (shouldRemove && articleIndex >= 0) {
+        const next = [...articles];
+        next.splice(Math.min(articleIndex, next.length), 0, previousArticle);
+        articles = next;
+        if (liveOnlyArticleIds.has(previousArticle.id)) {
+          onLiveArticleVisibilityChanged?.(previousArticle.id, true);
+        } else if (!previousArticle.local_only) {
+          onSnapshotCountDelta?.(1);
+        }
+      } else if (articleIndex >= 0) {
+        articles = articles.map((a: Article) =>
+          a.id === previousArticle.id ? previousArticle : a,
+        );
+      }
+      addToast('Could not mark article as opened', 'error');
+      return;
+    }
+    if (outcome.mode === 'not_found') {
+      offlineRemovedArticles.delete(previousArticle.id);
+      const currentIndex = articles.findIndex(
+        (a: Article) => a.id === previousArticle.id,
+      );
+      if (currentIndex >= 0) {
+        await removeOpenedCardFromList(
+          previousArticle.id,
+          currentIndex,
+          Boolean(previousArticle.local_only),
+        );
+      }
+      void invalidate('app:reader-counts');
+      if (!isOffline) {
+        void tick().then(maybeLoadMore);
+      }
+      return;
+    }
     if (outcome.mode === 'queued' && !isOffline) {
       if (shouldRemove && articleIndex >= 0) {
         offlineRemovedArticles.set(previousArticle.id, {
@@ -797,19 +867,24 @@
   let nextCursor = $state<string | null>(null);
   let loadingMore = $state(false);
   let loadMoreError = $state(false);
+  let loadMoreUnauthorized = $state(false);
   let retryingLoadMore = $state(false);
   let retryButtonEl = $state<HTMLButtonElement | null>(null);
   let hasMore = $state(false);
   let pendingLiveArticleIds = new SvelteSet<string>();
   let liveArticleFetchTimer: ReturnType<typeof setTimeout> | null = null;
   let fetchingLiveArticles = false;
+  let activeLiveFetchPromise: Promise<void> | null = null;
+  let pendingLiveDeltaReconcile = false;
   let liveArticleRequestController: AbortController | null = null;
   let liveUpdatesDisposed = false;
+  let isMounted = $state(false);
   let lastLiveRefreshAt = 0;
   let liveRefreshInFlight = false;
   const LIVE_REFRESH_COOLDOWN_MS = 2_000;
   let liveOnlyArticleIds = new SvelteSet<string>();
   let lastSnapshotAt: number | null = null;
+  let mountedAtWatermark = Date.now();
   let lastPaginationKey: string | null = null;
   let pendingArticleIds = $state<Record<string, boolean>>({});
   let sentinelEl = $state<HTMLDivElement | null>(null);
@@ -1103,21 +1178,81 @@
         : Boolean(initialHasMore ?? totalPages > 1);
     page = initialPage;
     loadMoreError = false;
+    loadMoreUnauthorized = false;
     retryingLoadMore = false;
     pendingRestoreState = null;
     pendingRestoreQueueIds = [];
     resumingScrollRestore = false;
     partialRestoreFallbackIds.clear();
     offlineRemovedArticles.clear();
+    mountedAtWatermark = Date.now();
     if (snapshotAt !== lastSnapshotAt) {
       liveOnlyArticleIds.clear();
       lastSnapshotAt = snapshotAt;
     }
   });
 
+  type PendingMovedCardFocus = {
+    articleId: string;
+    control: ArticleCardControlDescriptor | null;
+    guard: FocusGuard;
+  };
+
   let previousArticleIds: string[] = [];
   let pendingFocusRestoreIndex: number | null = null;
   let pendingFocusRestoreArticleId: string | null = null;
+  let pendingMovedCardFocus: PendingMovedCardFocus | null = null;
+
+  function syncMovedCardFocusAndMenus(
+    moved: PendingMovedCardFocus | null,
+    ids: readonly string[],
+  ): void {
+    if (typeof document === 'undefined') return;
+
+    if (moved && ids.includes(moved.articleId)) {
+      const nextCardIndex = ids.indexOf(moved.articleId);
+      if (nextCardIndex >= 0 && untrack(() => focusedIndex) !== nextCardIndex) {
+        focusedIndex = nextCardIndex;
+      }
+      const resolvedTarget = findArticleCardControl(
+        moved.articleId,
+        moved.control,
+        document,
+      );
+      if (
+        resolvedTarget &&
+        (document.activeElement as unknown) !== resolvedTarget &&
+        isBodyOrMissingFocus(document.activeElement, document)
+      ) {
+        moved.guard.restore(() => resolvedTarget, { preventScroll: true });
+      }
+      const cardEl = document.getElementById(`article-${moved.articleId}`);
+      const openDetails = cardEl?.querySelector<HTMLDetailsElement>(
+        '[data-article-overflow][open]',
+      );
+      if (openDetails && openDetails.contains(document.activeElement)) {
+        const matchedArticle = untrack(() =>
+          articles.find((item: Article) => item.id === moved.articleId),
+        );
+        openOverflowArticleId = moved.articleId;
+        applyOverflowMenuLayout(
+          moved.articleId,
+          computeOverflowLayoutForDetails(openDetails, matchedArticle),
+        );
+      }
+    }
+
+    closeOpenOverflowMenus(document, {
+      isRestoringScroll: untrack(() => isRestoringScroll),
+      preserveFocusedMenu: true,
+    });
+    if (
+      untrack(() => openOverflowArticleId) !== null &&
+      !document.querySelector('[data-article-overflow][open]')
+    ) {
+      clearClosedOverflowMenuState();
+    }
+  }
 
   $effect.pre(() => {
     const nextIds = articleIds;
@@ -1127,9 +1262,19 @@
           document.activeElement instanceof HTMLElement
             ? document.activeElement
             : null;
-        const activeId =
-          active?.closest<HTMLElement>('[data-article-id]')?.dataset.articleId;
+        const activeCard = active?.closest<HTMLElement>('[data-article-id]');
+        const activeId = activeCard?.dataset.articleId;
         if (activeId && !nextIds.includes(activeId)) {
+          pendingMovedCardFocus = null;
+          const departingMenu = activeCard?.querySelector<HTMLDetailsElement>(
+            '[data-article-overflow][open]',
+          );
+          if (departingMenu) {
+            closeDisclosureMenu(departingMenu, { focusSummary: false });
+            departingMenu.open = false;
+            departingMenu.removeAttribute('open');
+            clearClosedOverflowMenuState(activeId);
+          }
           const prevIdx = previousArticleIds.indexOf(activeId);
           pendingFocusRestoreIndex =
             prevIdx >= 0
@@ -1138,12 +1283,21 @@
                   0,
                   untrack(() => focusedIndex),
                 );
+        } else if (activeId && active) {
+          pendingMovedCardFocus = {
+            articleId: activeId,
+            control: captureArticleCardControl(active, document),
+            guard: createFocusGuard(active, { doc: document }),
+          };
+        } else if (
+          nextIds.length > 0 &&
+          (isFocusWithin(() => emptyState) || isFocusWithin(() => sentinelEl))
+        ) {
+          pendingMovedCardFocus = null;
+          pendingFocusRestoreIndex = 0;
+        } else {
+          pendingMovedCardFocus = null;
         }
-      } else if (
-        nextIds.length > 0 &&
-        (isFocusWithin(() => emptyState) || isFocusWithin(() => sentinelEl))
-      ) {
-        pendingFocusRestoreIndex = 0;
       }
     }
     previousArticleIds = nextIds;
@@ -1156,7 +1310,24 @@
     } else if (focusedIndex >= ids.length) {
       focusedIndex = ids.length - 1;
     }
-    if (pendingFocusRestoreIndex === null || typeof document === 'undefined') {
+    if (typeof document === 'undefined') {
+      return;
+    }
+
+    const movedFocus = pendingMovedCardFocus;
+    pendingMovedCardFocus = null;
+    syncMovedCardFocusAndMenus(movedFocus, ids);
+    if (movedFocus) {
+      void tick().then(() => {
+        if (typeof document === 'undefined' || liveUpdatesDisposed) return;
+        syncMovedCardFocusAndMenus(
+          movedFocus,
+          untrack(() => articleIds),
+        );
+      });
+    }
+
+    if (pendingFocusRestoreIndex === null) {
       return;
     }
     const targetIndex = pendingFocusRestoreIndex;
@@ -1215,6 +1386,7 @@
       savedOnly ||
       isHistoryView ||
       keepHiddenCards ||
+      isBoostReview ||
       isSyntheticFallback ||
       articles.length === 0
     )
@@ -1269,7 +1441,9 @@
     const type: InteractionType =
       requestedType === 'save' && (savedOnly || previousArticle?.saved)
         ? 'unsave'
-        : requestedType === 'thumbs_up' && previousArticle?.thumbs_up
+        : (requestedType === 'thumbs_up' && previousArticle?.thumbs_up) ||
+            (requestedType === 'boost' &&
+              (previousArticle?.thumbs_up || previousArticle?.boosted))
           ? 'unthumbs_up'
           : requestedType === 'hide' && available?.canRestore
             ? isCardRejected
@@ -1362,12 +1536,16 @@
           type === 'unhide')
           ? toOfflineArticle(nextArticle)
           : undefined;
+      const previousSnapshot = previousArticle
+        ? toOfflineArticle(previousArticle)
+        : undefined;
       const result = await executeArticleTriage({
         articleId,
         action: type,
         scope: offlineScope(),
         visibleArticleIds,
         cacheSnapshot,
+        previousSnapshot,
         onUndo: previousArticle
           ? async () => {
               void cacheArticles(offlineScope(), [
@@ -2097,7 +2275,11 @@
   let fallbackHydrationSeq = 0;
 
   async function appendCachedFallbackArticles(
-    options: { replace?: boolean; allowEmpty?: boolean } = {},
+    options: {
+      replace?: boolean;
+      allowEmpty?: boolean;
+      expectedPaginationKey?: string;
+    } = {},
   ): Promise<boolean> {
     if (!allowOfflineFallback) return false;
     const requestSeq = ++fallbackHydrationSeq;
@@ -2107,14 +2289,22 @@
         : await getCachedArticles(offlineScope(), {
             limit: 150,
             savedOnly,
-            visibleOnly: !savedOnly && feedbackMode !== 'boost',
-            unreadOnly: isUnreadOnlyView,
+            visibleOnly: !savedOnly,
+            showHidden: feedbackMode === 'boost',
+            unreadOnly: effectiveOfflineUnreadOnly,
             feedId,
             category: savedOnly ? '' : categoryFilter,
             feedCategoryById,
-            sort: savedOnly ? 'ranked' : sortOrder,
+            sort: sortOrder,
           });
-      if (liveUpdatesDisposed || suppressStorageWrites) return false;
+      if (
+        liveUpdatesDisposed ||
+        suppressStorageWrites ||
+        (options.expectedPaginationKey !== undefined &&
+          buildPaginationKey() !== options.expectedPaginationKey)
+      ) {
+        return false;
+      }
       if (options.replace) {
         if (requestSeq !== fallbackHydrationSeq || effectiveHasLiveSnapshot) {
           return false;
@@ -2142,12 +2332,14 @@
           !matchesOfflineVisibility(effectiveArticle, {
             filter: isHistoryView ? 'history' : 'visible',
             category: categoryFilter,
+            feedId,
+            showHidden: feedbackMode === 'boost',
           })
         ) {
           return false;
         }
         if (feedId && article.feed_id !== feedId) return false;
-        if (isUnreadOnlyView && article.read === true) return false;
+        if (effectiveOfflineUnreadOnly && article.read === true) return false;
         seen.add(article.id);
         return true;
       });
@@ -2211,6 +2403,68 @@
     }
   });
 
+  async function applyPaginationFocus(
+    focusGuard: FocusGuard | null,
+    requestPaginationKey: string,
+    options: {
+      firstNewItemId?: string | null;
+      failed?: boolean;
+      manualRetry?: boolean;
+      holdInterimFocus?: boolean;
+    } = {},
+  ): Promise<void> {
+    loadingMore = false;
+    retryingLoadMore = false;
+    if (!focusGuard || buildPaginationKey() !== requestPaginationKey) return;
+    await tick();
+    if (buildPaginationKey() !== requestPaginationKey) return;
+    if (!options.failed && options.holdInterimFocus && sentinelEl) {
+      if (focusGuard.focusInterim(() => sentinelEl, { preventScroll: true })) {
+        pendingPaginationFocusGuard = focusGuard;
+      }
+      return;
+    }
+    restorePaginationFocus({
+      guard: focusGuard,
+      ...(options.firstNewItemId !== undefined
+        ? { firstNewItemId: options.firstNewItemId }
+        : {}),
+      ...(options.failed !== undefined ? { failed: options.failed } : {}),
+      lastItemId: articles[articles.length - 1]?.id ?? null,
+      resolveItemAnchor: (id) => findArticleCardAnchor(id),
+      paginationButton: () => retryButtonEl,
+      fallbackTarget: () =>
+        options.failed || options.manualRetry
+          ? findElementById('main-content')
+          : (resolveEmptyStateFocusTarget() ?? findElementById('main-content')),
+    });
+    if (!options.failed) {
+      syncFocusedIndexFromDom();
+    }
+  }
+
+  async function handleLoadMoreFailure(
+    focusGuard: FocusGuard | null,
+    requestPaginationKey: string,
+    logArgs: readonly unknown[],
+    status?: number,
+  ): Promise<void> {
+    if (buildPaginationKey() !== requestPaginationKey) return;
+    console.error(...logArgs);
+    loadMoreError = true;
+    if (status === 401) {
+      markSessionExpired();
+      loadMoreUnauthorized = true;
+    } else if (allowOfflineFallback) {
+      await appendCachedFallbackArticles({
+        expectedPaginationKey: requestPaginationKey,
+      });
+    }
+    await applyPaginationFocus(focusGuard, requestPaginationKey, {
+      failed: true,
+    });
+  }
+
   async function loadMore(
     options: { manualRetry?: boolean; trigger?: HTMLElement | null } = {},
   ) {
@@ -2245,6 +2499,7 @@
     }
     loadingMore = true;
     loadMoreError = false;
+    loadMoreUnauthorized = false;
     let advanced = false;
     try {
       const result = await fetchNextArticlesPage<Article>({
@@ -2260,6 +2515,8 @@
       if (requestPaginationKey !== buildPaginationKey()) return;
 
       if (result.ok) {
+        clearSessionExpired();
+        loadMoreUnauthorized = false;
         let appendedArticles = result.appendedArticles;
         if (appendedArticles.length > 0) {
           const visibilityFilter =
@@ -2273,7 +2530,7 @@
             appendedArticles.map(toOfflineArticle),
             {
               savedOnly,
-              unreadOnly: isUnreadOnlyView,
+              unreadOnly: effectiveOfflineUnreadOnly,
               visibleOnly: visibilityFilter === 'visible',
               ...(visibilityFilter ? { visibility: visibilityFilter } : {}),
               snapshotAt: activeSnapshotAt,
@@ -2302,79 +2559,25 @@
         hasMore = result.hasMore;
         advanced = result.advanced;
         writeReaderQueue();
-        loadingMore = false;
-        retryingLoadMore = false;
-        if (focusGuard) {
-          await tick();
-          if (
+        await applyPaginationFocus(focusGuard, requestPaginationKey, {
+          firstNewItemId,
+          manualRetry,
+          holdInterimFocus:
             !manualRetry &&
             appendedArticles.length === 0 &&
             result.hasMore &&
-            articles.length === 0 &&
-            sentinelEl
-          ) {
-            if (
-              focusGuard.focusInterim(() => sentinelEl, { preventScroll: true })
-            ) {
-              pendingPaginationFocusGuard = focusGuard;
-            }
-          } else {
-            restorePaginationFocus({
-              guard: focusGuard,
-              firstNewItemId,
-              lastItemId: articles[articles.length - 1]?.id ?? null,
-              resolveItemAnchor: (id) => findArticleCardAnchor(id),
-              paginationButton: () => retryButtonEl,
-              fallbackTarget: () =>
-                manualRetry
-                  ? findElementById('main-content')
-                  : (resolveEmptyStateFocusTarget() ??
-                    findElementById('main-content')),
-            });
-            syncFocusedIndexFromDom();
-          }
-        }
+            articles.length === 0,
+        });
       } else {
-        console.error('Failed to load more articles', result.status);
-        loadMoreError = true;
-        if (allowOfflineFallback) {
-          await appendCachedFallbackArticles();
-        }
-        loadingMore = false;
-        retryingLoadMore = false;
-        if (focusGuard && buildPaginationKey() === requestPaginationKey) {
-          await tick();
-          restorePaginationFocus({
-            guard: focusGuard,
-            failed: true,
-            lastItemId: articles[articles.length - 1]?.id ?? null,
-            resolveItemAnchor: (id) => findArticleCardAnchor(id),
-            paginationButton: () => retryButtonEl,
-            fallbackTarget: () => findElementById('main-content'),
-          });
-        }
+        await handleLoadMoreFailure(
+          focusGuard,
+          requestPaginationKey,
+          ['Failed to load more articles', result.status],
+          result.status,
+        );
       }
     } catch (err) {
-      if (buildPaginationKey() === requestPaginationKey) {
-        console.error(err);
-        loadMoreError = true;
-        if (allowOfflineFallback) {
-          await appendCachedFallbackArticles();
-        }
-        loadingMore = false;
-        retryingLoadMore = false;
-        if (focusGuard && buildPaginationKey() === requestPaginationKey) {
-          await tick();
-          restorePaginationFocus({
-            guard: focusGuard,
-            failed: true,
-            lastItemId: articles[articles.length - 1]?.id ?? null,
-            resolveItemAnchor: (id) => findArticleCardAnchor(id),
-            paginationButton: () => retryButtonEl,
-            fallbackTarget: () => findElementById('main-content'),
-          });
-        }
-      }
+      await handleLoadMoreFailure(focusGuard, requestPaginationKey, [err]);
     } finally {
       loadingMore = false;
       retryingLoadMore = false;
@@ -2390,6 +2593,50 @@
     }
   }
 
+  function resolveLiveDeltaWatermark(): number | null {
+    const rawParam = loadMoreSearchParams.snapshotAt;
+    const parsedParam =
+      rawParam !== undefined && rawParam !== '' ? Number(rawParam) : NaN;
+    let baseWatermark: number | null =
+      Number.isFinite(parsedParam) && parsedParam >= 0
+        ? Math.floor(parsedParam)
+        : lastSnapshotAt;
+
+    if (baseWatermark === null) {
+      let maxFetchedAt = -1;
+      for (const item of articles) {
+        if (
+          typeof item.fetched_at === 'number' &&
+          Number.isFinite(item.fetched_at) &&
+          item.fetched_at > maxFetchedAt
+        ) {
+          maxFetchedAt = Math.floor(item.fetched_at);
+        }
+      }
+      baseWatermark = maxFetchedAt >= 0 ? maxFetchedAt : mountedAtWatermark;
+    }
+
+    if (liveOnlyArticleIds.size > 180 && baseWatermark !== null) {
+      const liveFetchedDesc: number[] = [];
+      for (const item of articles) {
+        if (
+          liveOnlyArticleIds.has(item.id) &&
+          typeof item.fetched_at === 'number' &&
+          Number.isFinite(item.fetched_at)
+        ) {
+          liveFetchedDesc.push(Math.floor(item.fetched_at));
+        }
+      }
+      liveFetchedDesc.sort((a, b) => b - a);
+      const cutoff = liveFetchedDesc[179];
+      if (cutoff !== undefined && cutoff > baseWatermark) {
+        return cutoff;
+      }
+    }
+
+    return baseWatermark;
+  }
+
   function scheduleLiveArticleFetch(delay = 300): void {
     if (
       !liveUpdates ||
@@ -2397,7 +2644,7 @@
       liveArticleFetchTimer ||
       fetchingLiveArticles ||
       isRestoringScroll ||
-      pendingLiveArticleIds.size === 0
+      (!pendingLiveDeltaReconcile && pendingLiveArticleIds.size === 0)
     )
       return;
 
@@ -2407,16 +2654,32 @@
     }, delay);
   }
 
-  async function fetchLiveArticles(): Promise<void> {
+  async function fetchLiveArticles(
+    options: { reconcileDelta?: boolean } = {},
+  ): Promise<void> {
+    if (options.reconcileDelta) {
+      pendingLiveDeltaReconcile = true;
+      if (liveArticleFetchTimer) {
+        clearTimeout(liveArticleFetchTimer);
+        liveArticleFetchTimer = null;
+      }
+      if (activeLiveFetchPromise) {
+        await activeLiveFetchPromise;
+      }
+    }
+
     if (
       !liveUpdates ||
       liveUpdatesDisposed ||
       fetchingLiveArticles ||
       isRestoringScroll ||
-      pendingLiveArticleIds.size === 0
-    )
+      (!pendingLiveDeltaReconcile && pendingLiveArticleIds.size === 0)
+    ) {
       return;
+    }
 
+    const isDeltaRequest = pendingLiveDeltaReconcile;
+    pendingLiveDeltaReconcile = false;
     fetchingLiveArticles = true;
     const requestPaginationKey = buildPaginationKey();
     const controller = new AbortController();
@@ -2425,88 +2688,146 @@
     let nextBatchDelay = 300;
     for (const id of ids) pendingLiveArticleIds.delete(id);
 
-    try {
-      const url = new URL('/api/articles', window.location.origin);
-      if (feedId) url.searchParams.set('feedId', feedId);
-      for (const [key, value] of Object.entries(loadMoreSearchParams)) {
-        url.searchParams.set(key, String(value));
-      }
-      for (const id of ids) url.searchParams.append('id', id);
+    let runPromise: Promise<void> | null = null;
+    runPromise = (async () => {
+      try {
+        const deltaWatermark = isDeltaRequest
+          ? resolveLiveDeltaWatermark()
+          : null;
+        const renderedStateIds = isDeltaRequest
+          ? articles
+              .filter((item: Article) => !item.local_only && Boolean(item.id))
+              .map((item: Article) => item.id)
+              .slice(0, 500)
+          : [];
+        const url = buildLiveArticlesRequestUrl({
+          origin: window.location?.origin ?? pageStore.url.origin,
+          feedId,
+          searchParams: loadMoreSearchParams,
+          isDeltaRequest,
+          deltaWatermark,
+          liveOnlyIds: liveOnlyArticleIds,
+          renderedStateIds,
+          requestedIds: ids,
+        });
 
-      const response = await fetch(url.toString(), {
-        signal: AbortSignal.any([
-          controller.signal,
-          AbortSignal.timeout(12_000),
-        ]),
-      });
-      if (liveUpdatesDisposed || requestPaginationKey !== buildPaginationKey())
-        return;
-      if (!response.ok)
-        throw new Error(`Live article request failed: ${response.status}`);
-
-      const data = await response.json();
-      if (liveUpdatesDisposed || requestPaginationKey !== buildPaginationKey())
-        return;
-
-      const preserveFocusedArticle = focusedIndex >= 0;
-      const merged = mergeLiveArticles({
-        existingArticles: articles,
-        incomingArticles: data.articles as Article[],
-        snapshotAt: Number(loadMoreSearchParams.snapshotAt),
-        focusedIndex,
-        preserveFocusedArticle,
-      });
-
-      if (merged.newArticles.length > 0) {
-        for (const id of merged.addedAfterSnapshot) {
-          liveOnlyArticleIds.add(id);
-        }
-        if (merged.addedAfterSnapshot.length > 0) {
-          onLiveArticlesAdded?.(merged.addedAfterSnapshot);
-        }
-
-        const previousScrollTop = scrollContainerEl?.scrollTop ?? 0;
-        const previousScrollHeight = scrollContainerEl?.scrollHeight ?? 0;
-        focusedIndex = merged.focusedIndex;
-        articles = merged.articles;
-        await tick();
-
+        const response = await fetch(url.toString(), {
+          signal: AbortSignal.any([
+            controller.signal,
+            AbortSignal.timeout(12_000),
+          ]),
+        });
         if (
-          !liveUpdatesDisposed &&
-          scrollContainerEl &&
-          !isRestoringScroll &&
-          previousScrollTop > 0
+          !liveUpdates ||
+          liveUpdatesDisposed ||
+          requestPaginationKey !== buildPaginationKey()
         ) {
-          if (
-            document
-              .querySelector('[data-article-overflow][open]')
-              ?.contains(document.activeElement)
-          ) {
-            armOverflowFocusScrollGuard();
+          return;
+        }
+        if (response.status === 401) {
+          markSessionExpired();
+          return;
+        }
+        if (!response.ok) {
+          throw new Error(`Live article request failed: ${response.status}`);
+        }
+        clearSessionExpired();
+
+        const data = (await response.json()) as {
+          articles?: Article[];
+          articleStates?: LiveArticleStateUpdate[];
+        };
+        if (
+          !liveUpdates ||
+          liveUpdatesDisposed ||
+          requestPaginationKey !== buildPaginationKey()
+        ) {
+          return;
+        }
+
+        const rawSnapshotAt = Number(loadMoreSearchParams.snapshotAt);
+        const effectiveSnapshotAt = Number.isFinite(rawSnapshotAt)
+          ? rawSnapshotAt
+          : (deltaWatermark ?? undefined);
+        const preserveFocusedArticle = focusedIndex >= 0;
+        const merged = mergeLiveArticles({
+          existingArticles: articles,
+          incomingArticles: Array.isArray(data.articles) ? data.articles : [],
+          stateUpdates: Array.isArray(data.articleStates)
+            ? data.articleStates
+            : undefined,
+          snapshotAt: effectiveSnapshotAt,
+          focusedIndex,
+          preserveFocusedArticle,
+        });
+
+        if (merged.newArticles.length > 0) {
+          for (const id of merged.addedAfterSnapshot) {
+            liveOnlyArticleIds.add(id);
           }
-          scrollContainerEl.scrollTop =
-            previousScrollTop +
-            (scrollContainerEl.scrollHeight - previousScrollHeight);
+          if (merged.addedAfterSnapshot.length > 0) {
+            onLiveArticlesAdded?.(merged.addedAfterSnapshot);
+          }
+
+          const previousScrollTop = scrollContainerEl?.scrollTop ?? 0;
+          const previousScrollHeight = scrollContainerEl?.scrollHeight ?? 0;
+          focusedIndex = merged.focusedIndex;
+          articles = merged.articles;
+          writeReaderQueue();
+          await tick();
+
+          if (
+            !liveUpdatesDisposed &&
+            scrollContainerEl &&
+            !isRestoringScroll &&
+            previousScrollTop > 0
+          ) {
+            if (
+              document
+                .querySelector('[data-article-overflow][open]')
+                ?.contains(document.activeElement)
+            ) {
+              armOverflowFocusScrollGuard();
+            }
+            scrollContainerEl.scrollTop =
+              previousScrollTop +
+              (scrollContainerEl.scrollHeight - previousScrollHeight);
+          }
+        } else if (merged.updatedIds.length > 0) {
+          articles = merged.articles;
+          await tick();
+        }
+      } catch (error) {
+        if (
+          liveUpdates &&
+          !liveUpdatesDisposed &&
+          !controller.signal.aborted &&
+          requestPaginationKey === buildPaginationKey()
+        ) {
+          console.error('Failed to load live articles', error);
+          for (const id of ids) pendingLiveArticleIds.add(id);
+          nextBatchDelay = 2000;
+        }
+      } finally {
+        fetchingLiveArticles = false;
+        if (liveArticleRequestController === controller) {
+          liveArticleRequestController = null;
+        }
+        if (activeLiveFetchPromise === runPromise) {
+          activeLiveFetchPromise = null;
+        }
+        if (
+          liveUpdates &&
+          !liveUpdatesDisposed &&
+          (pendingLiveDeltaReconcile || pendingLiveArticleIds.size > 0)
+        ) {
+          scheduleLiveArticleFetch(nextBatchDelay);
         }
       }
-    } catch (error) {
-      if (
-        !liveUpdatesDisposed &&
-        requestPaginationKey === buildPaginationKey()
-      ) {
-        console.error('Failed to load live articles', error);
-        for (const id of ids) pendingLiveArticleIds.add(id);
-        nextBatchDelay = 2000;
-      }
-    } finally {
-      fetchingLiveArticles = false;
-      if (liveArticleRequestController === controller) {
-        liveArticleRequestController = null;
-      }
-      if (!liveUpdatesDisposed && pendingLiveArticleIds.size > 0) {
-        scheduleLiveArticleFetch(nextBatchDelay);
-      }
-    }
+    })();
+
+    activeLiveFetchPromise = runPromise;
+    await runPromise;
   }
 
   function handleNewArticles(event: Event): void {
@@ -2940,7 +3261,11 @@
     lastLiveRefreshAt = now;
     liveRefreshInFlight = true;
     try {
-      await refreshAll();
+      await fetchLiveArticles({ reconcileDelta: true });
+      if (!liveUpdates || liveUpdatesDisposed) {
+        return;
+      }
+      await invalidate('app:reader-counts');
     } catch (error) {
       console.error('Failed to refresh live article stream', error);
     } finally {
@@ -2960,6 +3285,43 @@
     }
   }
 
+  $effect(() => {
+    if (!isMounted || !liveUpdates) {
+      if (liveArticleFetchTimer) {
+        clearTimeout(liveArticleFetchTimer);
+        liveArticleFetchTimer = null;
+      }
+      liveArticleRequestController?.abort();
+      liveArticleRequestController = null;
+      return;
+    }
+
+    window.addEventListener('feed-me-maybe:new-articles', handleNewArticles);
+    window.addEventListener('feed-me-maybe:sse-reconnected', handleLiveWake);
+    window.addEventListener('online', handleLiveWake);
+    document.addEventListener('visibilitychange', handleLiveVisibilityChange);
+
+    if (pendingLiveArticleIds.size > 0) {
+      scheduleLiveArticleFetch(50);
+    }
+
+    return () => {
+      window.removeEventListener(
+        'feed-me-maybe:new-articles',
+        handleNewArticles,
+      );
+      window.removeEventListener(
+        'feed-me-maybe:sse-reconnected',
+        handleLiveWake,
+      );
+      window.removeEventListener('online', handleLiveWake);
+      document.removeEventListener(
+        'visibilitychange',
+        handleLiveVisibilityChange,
+      );
+    };
+  });
+
   function isNearBottom(): boolean {
     if (!scrollContainerEl) return false;
     return (
@@ -2977,13 +3339,12 @@
 
   onMount(() => {
     liveUpdatesDisposed = false;
-    if (liveUpdates) {
-      window.addEventListener('feed-me-maybe:new-articles', handleNewArticles);
-      window.addEventListener('feed-me-maybe:sse-reconnected', handleLiveWake);
-      window.addEventListener('online', handleLiveWake);
-      window.addEventListener('focus', handleLiveWake);
-      document.addEventListener('visibilitychange', handleLiveVisibilityChange);
-    }
+    isMounted = true;
+    const unsubscribeSessionAuth = subscribeSessionAuth((expired) => {
+      if (!expired && loadMoreUnauthorized) {
+        loadMoreUnauthorized = false;
+      }
+    });
 
     const handleOfflineArticleUpdated = (event: Event) => {
       const updated = (event as CustomEvent<OfflineArticle | undefined>).detail;
@@ -3349,7 +3710,9 @@
             }
           } else if (restored.error) {
             loadMoreError = true;
-            if (allowOfflineFallback) {
+            if (isSessionExpired()) {
+              loadMoreUnauthorized = true;
+            } else if (allowOfflineFallback) {
               await appendCachedFallbackArticles();
             }
           }
@@ -3383,7 +3746,13 @@
     void restoreScrollPosition();
 
     return () => {
+      isMounted = false;
+      unsubscribeSessionAuth();
       liveUpdatesDisposed = true;
+      if (liveArticleFetchTimer) {
+        clearTimeout(liveArticleFetchTimer);
+        liveArticleFetchTimer = null;
+      }
       liveArticleRequestController?.abort();
       liveArticleRequestController = null;
       window.removeEventListener(
@@ -3395,7 +3764,6 @@
         handleLiveWake,
       );
       window.removeEventListener('online', handleLiveWake);
-      window.removeEventListener('focus', handleLiveWake);
       document.removeEventListener(
         'visibilitychange',
         handleLiveVisibilityChange,
@@ -3773,7 +4141,8 @@
           onfocusin={() => (focusedIndex = i)}
           class="glass-card glass-card-hover article-card group relative flex min-h-[172px] flex-col overflow-visible p-0 md:min-h-[260px]"
           style="touch-action: pan-y; --swipe-offset: {swipeOffset}px;"
-          class:article-swiping={activeSwipeId === article.id}
+          class:article-swiping={activeSwipeId === article.id &&
+            swipeDirection === 'horizontal'}
           onpointerdown={(e) => handlePointerDown(e, article.id)}
           onpointermove={(e) => handlePointerMove(e, article.id)}
           onpointerup={(e) => handlePointerUp(e, article.id)}
@@ -3921,7 +4290,7 @@
                   onpointerup={(e) => e.stopPropagation()}
                   onclick={(e) => {
                     e.stopPropagation();
-                    interact(article.id, 'save');
+                    void interact(article.id, 'save');
                   }}
                   title={isSaved ? 'Remove from Saved (s)' : 'Save (s)'}
                 >
@@ -3953,7 +4322,8 @@
               >
                 <button
                   type="button"
-                  class="inline-flex items-center gap-2 rounded-sm border px-4 py-2 text-sm font-semibold text-white transition hover:border-primary-400/60 hover:bg-primary-500/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400/60 {article.thumbs_up
+                  class="inline-flex items-center gap-2 rounded-sm border px-4 py-2 text-sm font-semibold text-white transition hover:border-primary-400/60 hover:bg-primary-500/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400/60 {article.thumbs_up ||
+                  article.boosted
                     ? 'border-primary-500/40 bg-primary-500/20 shadow-[0_0_0_1px_rgba(59,130,246,0.2)]'
                     : 'border-primary-500/20 bg-primary-500/10'}"
                   disabled={isPending}
@@ -3961,7 +4331,7 @@
                   onpointerup={(e) => e.stopPropagation()}
                   onclick={(e) => {
                     e.stopPropagation();
-                    interact(article.id, 'boost');
+                    void interact(article.id, 'boost');
                   }}
                   aria-label="Keep &amp; boost {article.title}"
                   title="Restore to feeds and strongly boost relevance"
@@ -3971,7 +4341,9 @@
                     width="13"
                     height="13"
                     viewBox="0 0 24 24"
-                    fill={article.thumbs_up ? 'currentColor' : 'none'}
+                    fill={article.thumbs_up || article.boosted
+                      ? 'currentColor'
+                      : 'none'}
                     stroke="currentColor"
                     stroke-width="2"
                     aria-hidden="true"
@@ -4001,7 +4373,7 @@
                     onpointerup={(e) => e.stopPropagation()}
                     onclick={(e) => {
                       e.stopPropagation();
-                      interact(article.id, 'restore');
+                      void interact(article.id, 'restore');
                     }}
                     aria-label="Restore {article.title}"
                     title="Restore article"
@@ -4033,7 +4405,7 @@
                     onpointerup={(e) => e.stopPropagation()}
                     onclick={(e) => {
                       e.stopPropagation();
-                      interact(article.id, 'hide');
+                      void interact(article.id, 'hide');
                     }}
                     aria-label="Hide {article.title}"
                     title="Hide article (h)"
@@ -4070,7 +4442,7 @@
                   onpointerup={(e) => e.stopPropagation()}
                   onclick={(e) => {
                     e.stopPropagation();
-                    interact(article.id, 'save');
+                    void interact(article.id, 'save');
                   }}
                   title={isSaved ? 'Remove from Saved (s)' : 'Save (s)'}
                 >
@@ -4138,7 +4510,7 @@
                   onpointerup={(e) => e.stopPropagation()}
                   onclick={(e) => {
                     e.stopPropagation();
-                    interact(article.id, 'thumbs_up');
+                    void interact(article.id, 'thumbs_up');
                   }}
                   pressed={Boolean(article.thumbs_up)}
                   label={`Like ${article.title}`}
@@ -4176,7 +4548,7 @@
                     onpointerup={(e) => e.stopPropagation()}
                     onclick={(e) => {
                       e.stopPropagation();
-                      interact(article.id, 'thumbs_down');
+                      void interact(article.id, 'thumbs_down');
                     }}
                     aria-label="Dislike and hide {article.title}"
                     title="Dislike and hide article"
@@ -4303,7 +4675,7 @@
                         disabled={isPending}
                         onclick={(e) => {
                           closeDisclosureMenu(e.currentTarget);
-                          interact(article.id, 'restore');
+                          void interact(article.id, 'restore');
                         }}
                       >
                         <svg
@@ -4332,7 +4704,7 @@
                         disabled={isPending}
                         onclick={(e) => {
                           closeDisclosureMenu(e.currentTarget);
-                          interact(article.id, 'hide');
+                          void interact(article.id, 'hide');
                         }}
                       >
                         <svg
@@ -4453,7 +4825,10 @@
                       disabled={isPending}
                       onclick={(e) => {
                         closeDisclosureMenu(e.currentTarget);
-                        interact(article.id, article.read ? 'unread' : 'read');
+                        void interact(
+                          article.id,
+                          article.read ? 'unread' : 'read',
+                        );
                       }}
                     >
                       <svg
@@ -4531,17 +4906,36 @@
         onActivate={(button) => resumeScrollPosition(button)}
       />
     {:else if loadMoreError || retryingLoadMore}
-      <PaginationControl
-        bind:buttonEl={retryButtonEl}
-        label="Retry"
-        busyLabel="Loading…"
-        busyAnnouncement="Loading more articles."
-        busy={loadingMore}
-        disabled={Object.keys(pendingArticleIds).length > 0}
-        error={loadMoreError ? 'Could not load more articles.' : ''}
-        onActivate={(button) =>
-          loadMore({ manualRetry: true, trigger: button })}
-      />
+      <div class="flex flex-col items-center gap-2 py-2">
+        <PaginationControl
+          bind:buttonEl={retryButtonEl}
+          label="Retry"
+          busyLabel="Loading…"
+          busyAnnouncement="Loading more articles."
+          busy={loadingMore}
+          disabled={Object.keys(pendingArticleIds).length > 0}
+          error={loadMoreError
+            ? loadMoreUnauthorized
+              ? 'Session expired — sign in to load more articles.'
+              : 'Could not load more articles.'
+            : ''}
+          onActivate={(button) =>
+            loadMore({ manualRetry: true, trigger: button })}
+        />
+        {#if loadMoreUnauthorized}
+          <a
+            data-load-more-signin
+            href={buildSignInHref(
+              pageStore.url.pathname,
+              pageStore.url.search,
+              pageStore.url.hash,
+            )}
+            class="btn btn-sm preset-filled-primary-500"
+          >
+            Sign in
+          </a>
+        {/if}
+      </div>
     {:else if loadingMore || (articles.length === 0 && hasMore)}
       <div
         class="flex flex-col items-center gap-3 text-sm"

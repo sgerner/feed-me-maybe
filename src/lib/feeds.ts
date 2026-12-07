@@ -1,6 +1,10 @@
 import { tick } from 'svelte';
 import { addToast, type ToastAction } from '#lib/stores/toast.svelte.ts';
-import { redirectToLoginOnUnauthorized } from '#lib/client/auth.ts';
+import {
+  clearSessionExpired,
+  markSessionExpired,
+  redirectToLoginOnUnauthorized,
+} from '#lib/client/auth.ts';
 import { fetchWithCsrf } from '#lib/client/csrf.ts';
 import {
   reconcileCachedFeed,
@@ -12,10 +16,13 @@ import {
   type FocusableElement,
   type FocusTargetResolver,
 } from '#lib/utils/focus.ts';
+import { decodeXmlBytes } from '#lib/utils/format.ts';
 
-let syncRequest: Promise<boolean> | null = null;
+let manualSyncRequest: Promise<boolean> | null = null;
+let silentSyncRequest: Promise<boolean> | null = null;
 let lastSilentSyncAt = 0;
 const SILENT_SYNC_COOLDOWN_MS = 30_000;
+const OFFLINE_SYNC_WARNING = 'You are offline. Reconnect to sync feeds.';
 
 function isOffline() {
   return typeof navigator !== 'undefined' && navigator.onLine === false;
@@ -188,6 +195,111 @@ function resolveOpmlFocusOrigin(
   return undefined;
 }
 
+async function readUploadedOpmlFileText(file: File): Promise<string> {
+  if (typeof file.arrayBuffer === 'function') {
+    const buffer = await file.arrayBuffer();
+    return decodeXmlBytes(new Uint8Array(buffer), file.type || '');
+  }
+  return await file.text();
+}
+
+async function submitOpmlImportPayload(
+  payload: { opml: string } | { url: string },
+  options: OpmlImportOptions,
+  capturedOrigin: FocusableElement | undefined,
+  focusGuard: ReturnType<typeof createFocusGuard>,
+): Promise<void> {
+  let redirectedUnauthorized = false;
+  options.setBusy?.(true);
+  options.onStart?.();
+
+  try {
+    const response = await fetchWithCsrf('/api/opml/import', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+
+    if (response.status === 401) {
+      redirectedUnauthorized = true;
+      await redirectToLoginOnUnauthorized();
+      return;
+    }
+
+    if (!response.ok) {
+      const errorBody = (await response.json().catch(() => null)) as {
+        error?: unknown;
+      } | null;
+      const errorMessage =
+        typeof errorBody?.error === 'string' && errorBody.error
+          ? errorBody.error
+          : undefined;
+      await options.onHttpError?.(errorMessage);
+      return;
+    }
+
+    const raw = (await response.json()) as {
+      imported?: unknown;
+      added?: unknown;
+      updated?: unknown;
+      unchanged?: unknown;
+      errors?: unknown;
+      warnings?: unknown;
+      updatedFeeds?: unknown;
+    } | null;
+    if (!raw || typeof raw !== 'object') {
+      throw new Error('Invalid OPML import response');
+    }
+
+    const hasStructuredCounts =
+      raw.added !== undefined ||
+      raw.updated !== undefined ||
+      raw.unchanged !== undefined;
+    const rawImported = toNonNegativeInt(raw.imported);
+    const added = hasStructuredCounts
+      ? toNonNegativeInt(raw.added)
+      : rawImported;
+    const updated = toNonNegativeInt(raw.updated);
+    const unchanged = toNonNegativeInt(raw.unchanged);
+    const imported = raw.imported !== undefined ? rawImported : added + updated;
+    const errors = Array.isArray(raw.errors)
+      ? raw.errors.filter(
+          (message): message is string => typeof message === 'string',
+        )
+      : [];
+    const warnings = Array.isArray(raw.warnings)
+      ? raw.warnings.filter(
+          (message): message is string => typeof message === 'string',
+        )
+      : [];
+    const updatedFeeds = parseUpdatedFeeds(raw.updatedFeeds);
+
+    await options.onSuccess?.({
+      imported,
+      added,
+      updated,
+      unchanged,
+      errors,
+      ...(warnings.length > 0 ? { warnings } : {}),
+      ...(updatedFeeds.length > 0 ? { updatedFeeds } : {}),
+    });
+  } catch (error) {
+    await options.onNetworkError?.(error);
+  } finally {
+    options.setBusy?.(false);
+    if (!redirectedUnauthorized && focusGuard.shouldRestore()) {
+      await tick();
+      const fallbackTargets = Array.isArray(options.fallbackFocus)
+        ? options.fallbackFocus
+        : [options.fallbackFocus];
+      focusGuard.restore([
+        options.trigger ?? capturedOrigin,
+        ...fallbackTargets,
+      ]);
+    }
+  }
+}
+
 export function openOpmlImportPicker(options: OpmlImportOptions = {}): void {
   if (typeof document === 'undefined' || options.isBusy?.()) return;
 
@@ -204,107 +316,50 @@ export function openOpmlImportPicker(options: OpmlImportOptions = {}): void {
     if (!file || inFlight || options.isBusy?.()) return;
 
     inFlight = true;
-    let redirectedUnauthorized = false;
-    options.setBusy?.(true);
-    options.onStart?.();
-
     try {
-      const text = await file.text();
-      const response = await fetchWithCsrf('/api/opml/import', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ opml: text }),
-      });
-
-      if (response.status === 401) {
-        redirectedUnauthorized = true;
-        await redirectToLoginOnUnauthorized();
-        return;
-      }
-
-      if (!response.ok) {
-        const errorBody = (await response.json().catch(() => null)) as {
-          error?: unknown;
-        } | null;
-        const errorMessage =
-          typeof errorBody?.error === 'string' && errorBody.error
-            ? errorBody.error
-            : undefined;
-        await options.onHttpError?.(errorMessage);
-        return;
-      }
-
-      const raw = (await response.json()) as {
-        imported?: unknown;
-        added?: unknown;
-        updated?: unknown;
-        unchanged?: unknown;
-        errors?: unknown;
-        warnings?: unknown;
-        updatedFeeds?: unknown;
-      } | null;
-      if (!raw || typeof raw !== 'object') {
-        throw new Error('Invalid OPML import response');
-      }
-
-      const hasStructuredCounts =
-        raw.added !== undefined ||
-        raw.updated !== undefined ||
-        raw.unchanged !== undefined;
-      const rawImported = toNonNegativeInt(raw.imported);
-      const added = hasStructuredCounts
-        ? toNonNegativeInt(raw.added)
-        : rawImported;
-      const updated = toNonNegativeInt(raw.updated);
-      const unchanged = toNonNegativeInt(raw.unchanged);
-      const imported =
-        raw.imported !== undefined ? rawImported : added + updated;
-      const errors = Array.isArray(raw.errors)
-        ? raw.errors.filter(
-            (message): message is string => typeof message === 'string',
-          )
-        : [];
-      const warnings = Array.isArray(raw.warnings)
-        ? raw.warnings.filter(
-            (message): message is string => typeof message === 'string',
-          )
-        : [];
-      const updatedFeeds = parseUpdatedFeeds(raw.updatedFeeds);
-
-      await options.onSuccess?.({
-        imported,
-        added,
-        updated,
-        unchanged,
-        errors,
-        ...(warnings.length > 0 ? { warnings } : {}),
-        ...(updatedFeeds.length > 0 ? { updatedFeeds } : {}),
-      });
+      const text = await readUploadedOpmlFileText(file);
+      await submitOpmlImportPayload(
+        { opml: text },
+        options,
+        capturedOrigin,
+        focusGuard,
+      );
     } catch (error) {
+      options.setBusy?.(false);
       await options.onNetworkError?.(error);
     } finally {
       inFlight = false;
-      options.setBusy?.(false);
-      if (!redirectedUnauthorized && focusGuard.shouldRestore()) {
-        await tick();
-        const fallbackTargets = Array.isArray(options.fallbackFocus)
-          ? options.fallbackFocus
-          : [options.fallbackFocus];
-        focusGuard.restore([
-          options.trigger ?? capturedOrigin,
-          ...fallbackTargets,
-        ]);
-      }
     }
   };
 
   input.click();
 }
 
-export function importOpmlWithToasts(
-  options: OpmlToastImportOptions = {},
-): void {
-  openOpmlImportPicker({
+export async function importOpmlUrl(
+  url: string,
+  options: OpmlImportOptions = {},
+): Promise<void> {
+  const trimmed = url.trim();
+  if (!trimmed || options.isBusy?.()) return;
+
+  const capturedOrigin =
+    typeof document !== 'undefined'
+      ? resolveOpmlFocusOrigin(options.trigger)
+      : undefined;
+  const focusGuard = createFocusGuard(capturedOrigin);
+
+  await submitOpmlImportPayload(
+    { url: trimmed },
+    options,
+    capturedOrigin,
+    focusGuard,
+  );
+}
+
+function buildToastImportCallbacks(
+  options: OpmlToastImportOptions,
+): OpmlImportOptions {
+  return {
     isBusy: options.isBusy,
     setBusy: options.setBusy,
     onStart: options.onStart,
@@ -348,45 +403,136 @@ export function importOpmlWithToasts(
         await options.onImported?.(result);
       }
     },
-  });
+  };
+}
+
+export function importOpmlWithToasts(
+  options: OpmlToastImportOptions = {},
+): void {
+  openOpmlImportPicker(buildToastImportCallbacks(options));
+}
+
+export async function importOpmlUrlWithToasts(
+  url: string,
+  options: OpmlToastImportOptions = {},
+): Promise<void> {
+  await importOpmlUrl(url, buildToastImportCallbacks(options));
+}
+
+export function buildOpmlExportHref(
+  options: {
+    status?: 'all' | 'active';
+    category?: string | null;
+    uncategorized?: boolean;
+    feedIds?: ReadonlyArray<string>;
+  } = {},
+): string {
+  const params = new URLSearchParams();
+  if (options.status === 'active' || options.status === 'all') {
+    params.set('status', options.status);
+  }
+  if (options.uncategorized) {
+    params.set('uncategorized', '1');
+  } else if (options.category && options.category.trim()) {
+    params.set('category', options.category.trim());
+  }
+  if (options.feedIds && options.feedIds.length > 0) {
+    for (const id of options.feedIds) {
+      const trimmed = id.trim();
+      if (trimmed) params.append('id', trimmed);
+    }
+  }
+  const query = params.toString();
+  return query ? `/api/opml/export?${query}` : '/api/opml/export';
 }
 
 export async function syncFeeds(options: { silent?: boolean } = {}) {
   const { silent = false } = options;
-  if (syncRequest) return syncRequest;
-  if (isOffline()) return false;
-  if (silent && prefersReducedNetworkActivity()) return true;
-  if (silent && Date.now() - lastSilentSyncAt < SILENT_SYNC_COOLDOWN_MS) {
-    return true;
+  if (isOffline()) {
+    if (!silent) {
+      addToast(OFFLINE_SYNC_WARNING, 'warning');
+    }
+    return false;
   }
 
-  if (silent) lastSilentSyncAt = Date.now();
-  syncRequest = (async () => {
+  if (silent) {
+    if (manualSyncRequest) return manualSyncRequest;
+    if (silentSyncRequest) return silentSyncRequest;
+    if (prefersReducedNetworkActivity()) return true;
+    const now = Date.now();
+    if (
+      lastSilentSyncAt > 0 &&
+      now >= lastSilentSyncAt &&
+      now - lastSilentSyncAt < SILENT_SYNC_COOLDOWN_MS
+    ) {
+      return true;
+    }
+    lastSilentSyncAt = now;
+    silentSyncRequest = (async () => {
+      try {
+        const res = await fetchWithCsrf('/api/feeds/refresh', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ force: false }),
+        });
+        if (res.status === 401) {
+          markSessionExpired();
+          return false;
+        }
+        if (res.ok) {
+          clearSessionExpired();
+        }
+        return res.ok;
+      } catch {
+        return false;
+      } finally {
+        silentSyncRequest = null;
+      }
+    })();
+    return silentSyncRequest;
+  }
+
+  if (manualSyncRequest) return manualSyncRequest;
+
+  manualSyncRequest = (async () => {
     try {
       const res = await fetchWithCsrf('/api/feeds/refresh', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ force: !silent }),
+        body: JSON.stringify({ force: true }),
       });
       if (res.status === 401) {
-        if (!silent) {
-          await redirectToLoginOnUnauthorized();
-        }
+        markSessionExpired();
+        await redirectToLoginOnUnauthorized();
         return false;
       }
-      if (res.ok && !silent) {
-        addToast('Syncing feeds in background', 'success');
+      if (res.ok) {
+        clearSessionExpired();
+        const payload = (await res.json().catch(() => null)) as {
+          queued?: unknown;
+          alreadyActive?: unknown;
+        } | null;
+        const hasCounts =
+          typeof payload?.queued === 'number' ||
+          typeof payload?.alreadyActive === 'number';
+        const queued = toNonNegativeInt(payload?.queued);
+        const alreadyActive = toNonNegativeInt(payload?.alreadyActive);
+        if (hasCounts && queued === 0 && alreadyActive === 0) {
+          addToast('No active feeds to sync', 'info');
+        } else {
+          addToast('Syncing feeds in background', 'success');
+        }
       }
       return res.ok;
     } catch {
-      if (!silent) addToast('Sync failed', 'error');
+      addToast('Sync failed', 'error');
       return false;
     } finally {
-      syncRequest = null;
+      manualSyncRequest = null;
     }
   })();
 
-  return syncRequest;
+  return manualSyncRequest;
 }
 
 export type FeedSyncOutcome =
@@ -452,17 +598,34 @@ export function buildFeedFirstPageHref(
     sort?: string | null;
     showHiddenContent?: boolean;
     currentSearch?: string;
+    defaultSort?: string | null;
+    defaultFeedFilter?: 'all' | 'unread';
   } = {},
 ): string {
   const source = new URLSearchParams(options.currentSearch ?? '');
   const params = new URLSearchParams();
-  const unread = options.unreadOnly ?? source.get('unread') === '1';
+  const defaultUnread = options.defaultFeedFilter === 'unread';
+  const defaultSort = options.defaultSort || 'ranked';
+  const rawUnread = source.get('unread');
+  const unread =
+    options.unreadOnly ??
+    (rawUnread === '1' || rawUnread === 'true'
+      ? true
+      : rawUnread === '0' || rawUnread === 'false'
+        ? false
+        : defaultUnread);
   const sort = options.sort ?? source.get('sort');
   const showHidden =
     options.showHiddenContent ?? source.get('showHidden') === '1';
 
-  if (unread) params.set('unread', '1');
-  if (sort && sort !== 'ranked') params.set('sort', sort);
+  if (unread && !defaultUnread) {
+    params.set('unread', '1');
+  } else if (!unread && defaultUnread) {
+    params.set('unread', '0');
+  }
+  if (sort && sort !== defaultSort) {
+    params.set('sort', sort);
+  }
   if (showHidden) params.set('showHidden', '1');
 
   const query = params.toString();
@@ -518,12 +681,21 @@ export function formatClearFeedResultToast(result: {
 }
 
 export type FeedDisplayStatus =
-  'paused' | 'error' | 'queued' | 'fetching' | 'stale' | 'never' | 'healthy';
+  | 'paused'
+  | 'error'
+  | 'queued'
+  | 'fetching'
+  | 'stale'
+  | 'never'
+  | 'dormant'
+  | 'healthy';
 
 export function resolveFeedDisplayStatus(feed: {
   enabled?: boolean | number | null;
+  poll_suspended_reason?: string | null;
   health_status?: string | null;
   health_stale?: boolean | null;
+  is_dormant?: boolean | null;
   error_count?: number | null;
   last_fetch_status?: string | null;
 }): FeedDisplayStatus {
@@ -541,6 +713,8 @@ export function resolveFeedDisplayStatus(feed: {
       return 'stale';
     case 'never':
       return 'never';
+    case 'dormant':
+      return 'dormant';
     case 'healthy':
       return 'healthy';
     default:
@@ -552,9 +726,29 @@ export function resolveFeedDisplayStatus(feed: {
       }
       if (feed.last_fetch_status === 'fetching') return 'fetching';
       if (feed.health_stale) return 'stale';
+      if (
+        feed.is_dormant &&
+        !feed.poll_suspended_reason?.trim() &&
+        feed.last_fetch_status === 'success'
+      ) {
+        return 'dormant';
+      }
       if (feed.last_fetch_status === 'success') return 'healthy';
       return 'never';
   }
+}
+
+export function isDormantFeed(feed: {
+  enabled?: boolean | number | null;
+  poll_suspended_reason?: string | null;
+  health_status?: string | null;
+  health_stale?: boolean | null;
+  is_dormant?: boolean | null;
+  error_count?: number | null;
+  last_fetch_status?: string | null;
+}): boolean {
+  if (!feed.enabled || feed.poll_suspended_reason?.trim()) return false;
+  return resolveFeedDisplayStatus(feed) === 'dormant';
 }
 
 export function formatFeedSuspensionLabel(
@@ -624,7 +818,12 @@ export async function syncFeed(
 ): Promise<FeedSyncOutcome> {
   const { silent = false, signal: externalSignal } = options;
   if (externalSignal?.aborted) return 'canceled';
-  if (isOffline()) return false;
+  if (isOffline()) {
+    if (!silent) {
+      addToast(OFFLINE_SYNC_WARNING, 'warning');
+    }
+    return false;
+  }
 
   const runController = new AbortController();
   let registeredSet = activeFeedSyncControllers.get(feedId);
@@ -646,10 +845,14 @@ export async function syncFeed(
     });
     if (signal?.aborted) return 'canceled';
     if (res.status === 401) {
+      markSessionExpired();
       if (!silent) {
         await redirectToLoginOnUnauthorized();
       }
       return false;
+    }
+    if (res.ok) {
+      clearSessionExpired();
     }
     if (!res.ok) {
       const errBody = (await res.json().catch(() => null)) as {
@@ -788,10 +991,14 @@ export async function syncFeed(
         );
         if (signal?.aborted) return 'canceled';
         if (poll.status === 401) {
+          markSessionExpired();
           if (!silent) {
             await redirectToLoginOnUnauthorized();
           }
           return false;
+        }
+        if (poll.ok) {
+          clearSessionExpired();
         }
         if (poll.status === 404) {
           if (!silent) addToast('Feed sync canceled', 'info');

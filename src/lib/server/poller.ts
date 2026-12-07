@@ -5,7 +5,6 @@ import {
   getNextQueuedJobAt,
   reclaimInterruptedProcessingJobs,
   recoverAbandonedJobs,
-  refillAiBackfillWave,
   runDueJobs,
   setFeedFetchSettledHandler,
   wakeActiveWorker,
@@ -117,16 +116,18 @@ export function scheduleNextPoll(delayMs?: number): void {
 
   if (pollTimer) clearTimeout(pollTimer);
   pollTimerDueAt = desiredDueAt;
-  pollTimer = setTimeout(async () => {
+  pollTimer = setTimeout(() => {
     pollTimer = null;
     pollTimerDueAt = null;
-    try {
-      await pollFeeds();
-    } catch (error) {
-      recordAppError({ source: 'poller.cycle', error });
-    } finally {
-      if (pollStarted) scheduleNextPoll();
-    }
+    void (async () => {
+      try {
+        await pollFeeds();
+      } catch (error) {
+        recordAppError({ source: 'poller.cycle', error });
+      } finally {
+        if (pollStarted) scheduleNextPoll();
+      }
+    })();
   }, nextDelay);
 }
 
@@ -189,7 +190,6 @@ async function runPollCycle(
     }
   }
 
-  refillAiBackfillWave({ now });
   const dueWebhookCount = Number(
     (getDb()
       .prepare(
@@ -208,7 +208,6 @@ async function runPollCycle(
       if (pollStarted) scheduleNextPoll();
     },
   });
-  refillAiBackfillWave({ now: explicitNow ?? Date.now() });
 
   return {
     checked: feeds.length,

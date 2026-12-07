@@ -2,9 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   applyOperatorSuggestionToQuery,
   deriveToolbarStateFromQuery,
-  extractPositiveHighlightTerms,
   getSearchOperatorSuggestions,
-  matchesOfflineSearchArticle,
   parseSearchQuery,
   setQueryCategoryFilter,
   setQueryDatePreset,
@@ -14,8 +12,12 @@ import {
   stripIncompleteTrailingOperators,
   toggleQueryFeedExclusion,
   type FeedPickerOption,
-  type OfflineSearchableArticle,
 } from './search-dsl';
+import {
+  extractPositiveHighlightTerms,
+  searchCachedArticles,
+  type CachedSearchableArticle,
+} from './search-query';
 
 const SAMPLE_FEEDS: FeedPickerOption[] = [
   { id: 'feed-ars', title: 'Ars Technica', category: 'Tech' },
@@ -154,7 +156,7 @@ describe('search-dsl two-way toolbar sync, suggestions, and offline matcher', ()
 
   it('evaluates field, source, category, URL, domain, state, and relative date filters in offline fallback', () => {
     const fixedNow = Date.UTC(2026, 6, 10, 12, 0, 0);
-    const articles: OfflineSearchableArticle[] = [
+    const articles: CachedSearchableArticle[] = [
       {
         id: 'off-1',
         url: 'https://sub.arstechnica.com/gadgets/2026/07/risc-v-laptop/',
@@ -198,13 +200,16 @@ describe('search-dsl two-way toolbar sync, suggestions, and offline matcher', ()
         hidden: 0,
       },
     ];
-    const feedCatMap = { 'feed-ars': 'Tech', 'feed-nature': 'Science' };
-
     const runOffline = (q: string) => {
       const parsed = parseSearchQuery(q, { now: fixedNow });
-      return articles
-        .filter((a) => matchesOfflineSearchArticle(a, parsed, feedCatMap))
-        .map((a) => a.id);
+      const result = searchCachedArticles(articles, {
+        query: q,
+        feeds: SAMPLE_FEEDS,
+        now: fixedNow,
+        sort: 'recent',
+      });
+      expect(result.parsed).toEqual(parsed);
+      return result.articles.map((a) => a.id);
     };
 
     expect(runOffline('domain:arstechnica.com title:risc-v after:7d')).toEqual([

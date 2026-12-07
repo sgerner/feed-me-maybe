@@ -16,6 +16,24 @@ export const sessions = sqliteTable('sessions', {
   expiresAt: integer('expires_at', { mode: 'timestamp' }).notNull(),
 });
 
+export const readTokens = sqliteTable(
+  'read_tokens',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id').notNull().default('admin'),
+    name: text('name').notNull(),
+    tokenPrefix: text('token_prefix').notNull(),
+    tokenHash: text('token_hash').notNull(),
+    scope: text('scope').notNull().default('feeds'),
+    lastUsedAt: integer('last_used_at', { mode: 'timestamp' }),
+    createdAt: integer('created_at', { mode: 'timestamp' }).notNull(),
+  },
+  (table) => [
+    uniqueIndex('idx_read_tokens_hash').on(table.tokenHash),
+    index('idx_read_tokens_created').on(sql`${table.createdAt} DESC`),
+  ],
+);
+
 export const schemaMigrations = sqliteTable('schema_migrations', {
   version: integer('version').primaryKey(),
   name: text('name').notNull(),
@@ -211,6 +229,34 @@ export const articles = sqliteTable(
   },
 );
 
+// ── Article Score History ──
+export const articleScoreHistory = sqliteTable(
+  'article_score_history',
+  {
+    id: integer('id').primaryKey({ autoIncrement: true }),
+    articleId: text('article_id')
+      .notNull()
+      .references(() => articles.id, { onDelete: 'cascade' }),
+    beforeScore: real('before_score').notNull(),
+    afterScore: real('after_score').notNull(),
+    baseWatermark: integer('base_watermark').notNull().default(0),
+    reason: text('reason').notNull().default(''),
+    triggerArticleId: text('trigger_article_id'),
+    createdAt: integer('created_at', { mode: 'timestamp' }).notNull(),
+  },
+  (table) => [
+    index('idx_article_score_history_lookup').on(
+      table.articleId,
+      table.id,
+      table.beforeScore,
+    ),
+    index('idx_article_score_history_trigger_open')
+      .on(table.triggerArticleId, table.id)
+      .where(sql`${table.triggerArticleId} IS NOT NULL`),
+    index('idx_article_score_history_created_at').on(table.createdAt),
+  ],
+);
+
 // ── Article AI Metadata ──
 export const articleAiMetadata = sqliteTable(
   'article_ai_metadata',
@@ -351,6 +397,8 @@ export const jobs = sqliteTable(
   (table) => {
     const jobArticleIdExpr = sql`CASE WHEN json_valid(${table.payload}) = 1 THEN ${table.payload} ->> '$.articleId' END`;
     const jobFeedIdExpr = sql`CASE WHEN json_valid(${table.payload}) = 1 THEN ${table.payload} ->> '$.feedId' END`;
+    const jobDeliveryIdExpr = sql`CASE WHEN json_valid(${table.payload}) = 1 THEN ${table.payload} ->> '$.deliveryId' END`;
+    const jobWebhookIdExpr = sql`CASE WHEN json_valid(${table.payload}) = 1 THEN ${table.payload} ->> '$.webhookId' END`;
     return [
       index('idx_jobs_status').on(table.status, table.scheduledAt),
       index('idx_jobs_jev_article_id')
@@ -369,6 +417,12 @@ export const jobs = sqliteTable(
         .where(sql`${table.status} IN ('queued', 'processing')`),
       index('idx_jobs_active_feed_lookup')
         .on(table.type, jobFeedIdExpr, table.status, table.createdAt)
+        .where(sql`${table.status} IN ('queued', 'processing')`),
+      index('idx_jobs_active_delivery_lookup')
+        .on(table.type, jobDeliveryIdExpr, table.status, table.createdAt)
+        .where(sql`${table.status} IN ('queued', 'processing')`),
+      index('idx_jobs_active_webhook_lookup')
+        .on(table.type, jobWebhookIdExpr, table.status, table.createdAt)
         .where(sql`${table.status} IN ('queued', 'processing')`),
       index('idx_jobs_queue_claim')
         .on(table.status, table.scheduledAt, table.createdAt)
@@ -542,6 +596,16 @@ export const webhookDeliveries = sqliteTable(
       table.webhookId,
       sql`${table.createdAt} DESC`,
     ),
+    index('idx_webhook_deliveries_webhook_activity').on(
+      table.webhookId,
+      sql`${table.updatedAt} DESC`,
+      sql`${table.createdAt} DESC`,
+    ),
+    index('idx_webhook_deliveries_webhook_status_updated').on(
+      table.webhookId,
+      table.status,
+      sql`${table.updatedAt} DESC`,
+    ),
     index('idx_webhook_deliveries_completed').on(table.completedAt),
   ],
 );
@@ -558,5 +622,11 @@ export const appErrorLogs = sqliteTable(
     stack: text('stack').default(''),
     createdAt: integer('created_at', { mode: 'timestamp' }).notNull(),
   },
-  (table) => [index('idx_app_error_logs_created').on(table.createdAt)],
+  (table) => [
+    index('idx_app_error_logs_created').on(table.createdAt),
+    index('idx_app_error_logs_source_created').on(
+      table.source,
+      sql`${table.createdAt} DESC`,
+    ),
+  ],
 );

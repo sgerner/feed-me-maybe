@@ -3786,6 +3786,7 @@ describe('synchronous feed resume reconciliation', () => {
       articleId: 'art-resume-settings',
       feedId: 'feed-resume-settings',
       cssSelector: 'article.story-body',
+      removeSelector: '',
       useProxy: true,
     });
 
@@ -3826,6 +3827,7 @@ describe('synchronous feed resume reconciliation', () => {
       articleId: 'art-resume-settings',
       feedId: 'feed-resume-settings',
       cssSelector: 'article.story-body',
+      removeSelector: '',
       useProxy: true,
       interactive: true,
     });
@@ -3935,5 +3937,478 @@ describe('synchronous feed resume reconciliation', () => {
     } finally {
       setFeedFetchSettledHandler(null);
     }
+  });
+
+  it('applies unexpired retryAt floors from failed feed_fetch jobs during reconcileResumedFeeds unless superseded, and runs importOpml forced follow-ups after unforced exhaustion', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const fetcherModule = await import('#lib/server/feed/fetcher.ts');
+    const { enqueueFeedFetch, getJob, getLatestFeedFetchJob, runDueJobs } =
+      await import('#lib/server/feed/job-queue.ts');
+    const { reconcileResumedFeeds } =
+      await import('#lib/server/feed/resume.ts');
+    const { importOpml } = await import('#lib/server/opml.ts');
+    const db = getDb();
+    const now = Date.now();
+    const futureRetryAt = now + 180_000;
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, error_count, poll_suspended_reason, created_at, updated_at)
+       VALUES ('res-failed-floor', 'https://res-floor.example/rss', 'Floor Feed', 1, 0, NULL, ?, ?),
+              ('res-superseded-floor', 'https://res-sup-floor.example/rss', 'Superseded Floor', 1, 0, NULL, ?, ?),
+              ('res-opml-exhaust', 'https://res-opml.example/rss', 'OPML Exhaust', 1, 9, NULL, ?, ?)`,
+    ).run(now, now, now, now, now, now);
+
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, completed_at, created_at)
+       VALUES ('failed-floor-job', 'feed_fetch', 'failed', ?, ?, 'HTTP 429', 1, 4, ?, ?),
+              ('failed-sup-job', 'feed_fetch', 'failed', ?, ?, 'HTTP 429', 1, 4, ?, ?)`,
+    ).run(
+      JSON.stringify({ feedId: 'res-failed-floor' }),
+      JSON.stringify({ retryAt: futureRetryAt }),
+      now - 1_000,
+      now - 2_000,
+      JSON.stringify({ feedId: 'res-superseded-floor' }),
+      JSON.stringify({ retryAt: futureRetryAt, reason: 'superseded' }),
+      now - 1_000,
+      now - 2_000,
+    );
+
+    reconcileResumedFeeds(['res-failed-floor', 'res-superseded-floor'], {
+      now: now + 500,
+      db,
+    });
+
+    expect(getLatestFeedFetchJob('res-failed-floor')).toMatchObject({
+      status: 'queued',
+      attempts: 0,
+      scheduledAt: futureRetryAt,
+      result: { retryAt: futureRetryAt },
+    });
+    expect(getLatestFeedFetchJob('res-superseded-floor')).toMatchObject({
+      status: 'queued',
+      attempts: 0,
+      scheduledAt: now + 500,
+    });
+
+    // OPML import re-enabling a feed while an unforced poll is exhausting runs the forced follow-up after exhaustion
+    let releaseUnforced!: () => void;
+    const unforcedEntered = new Promise<void>((resolve) => {
+      vi.spyOn(fetcherModule, 'fetchFeed')
+        .mockImplementationOnce(async () => {
+          resolve();
+          await new Promise<void>((r) => {
+            releaseUnforced = r;
+          });
+          return {
+            success: false,
+            items: [],
+            httpStatus: 500,
+            error: 'HTTP 500 Upstream Down',
+          };
+        })
+        .mockResolvedValueOnce({
+          success: true,
+          httpStatus: 200,
+          title: 'OPML Recovered',
+          items: [
+            {
+              guid: 'opml-rec-1',
+              url: 'https://res-opml.example/post-1',
+              title: 'Recovered via OPML',
+              categories: [],
+            },
+          ],
+        });
+    });
+
+    const unforcedPoll = enqueueFeedFetch('res-opml-exhaust', { now });
+    db.prepare('UPDATE jobs SET attempts = 3 WHERE id = ?').run(
+      unforcedPoll.id,
+    );
+    const worker = runDueJobs({ maxJobs: 1, jobId: unforcedPoll.id });
+    await unforcedEntered;
+
+    // Update feed headers via importOpml (exercising opml.ts:1843-1848) while the unforced poll is still in flight
+    const opmlXml = `<?xml version="1.0" encoding="UTF-8"?>
+      <opml version="2.0">
+        <body>
+          <outline text="OPML Exhaust" type="rss" xmlUrl="https://res-opml.example/rss" fmmUserAgent="FeedMeMaybe-Recover/1.0" />
+        </body>
+      </opml>`;
+    const imported = await importOpml(opmlXml);
+    expect(imported.updated).toBe(1);
+
+    releaseUnforced();
+    await worker;
+    await runDueJobs({ maxJobs: 4 });
+
+    expect(getJob(unforcedPoll.id)?.status).toBe('failed');
+    expect(getLatestFeedFetchJob('res-opml-exhaust')?.status).toBe('completed');
+    expect(
+      db
+        .prepare("SELECT guid FROM articles WHERE feed_id = 'res-opml-exhaust'")
+        .pluck()
+        .all(),
+    ).toEqual(['opml-rec-1']);
+  });
+
+  it('scopes prompt snapshot staleness checks to resumed feedIds without scanning or pruning unrelated feeds', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const { normalizeArticlePromptInput, normalizeArticleRankingInput } =
+      await import('#lib/server/ai/prompts.ts');
+    const {
+      readPersistedPromptSnapshotForRow,
+      recordPromptSnapshot,
+      resetInMemoryPromptSnapshots,
+    } = await import('#lib/server/ai/prompt-snapshots.ts');
+    const { reconcileResumedFeeds } = await import('./resume');
+
+    const db = getDb();
+    const now = Date.now();
+    const creds = encrypt(JSON.stringify({ apiKey: 'sk-resume-scope' }));
+    db.prepare(
+      `INSERT INTO provider_configs
+       (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at)
+       VALUES ('cfg-resume-scope', 'openai', 'gpt-4o-mini', ?, ?, NULL, 1, ?, ?)`,
+    ).run(creds.encrypted, creds.nonce, now, now);
+    db.prepare(
+      `INSERT INTO app_settings (key, value, updated_at)
+       VALUES ('ai_enabled', 'true', ?), ('ai_config_revision', '1', ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    ).run(now, now);
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?), (?, ?, ?, 0, ?, ?)',
+    ).run(
+      'feed-scope-target',
+      'https://scope-target.example/rss.xml',
+      'Target Feed',
+      now,
+      now,
+      'feed-scope-unrelated',
+      'https://scope-unrelated.example/rss.xml',
+      'Unrelated Paused Feed',
+      now,
+      now,
+    );
+
+    const seedTracked = (
+      articleId: string,
+      feedId: string,
+      metaId: string,
+      dbContent: string,
+      snapshotContent: string,
+    ) => {
+      db.prepare(
+        `INSERT INTO articles
+         (id, feed_id, guid, url, title, summary, content, body_origin, read, saved, hidden, fetched_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'Summary', ?, 'full', 0, 0, 0, ?, ?, ?)`,
+      ).run(
+        articleId,
+        feedId,
+        `guid-${articleId}`,
+        `https://example.com/${articleId}`,
+        `Title ${articleId}`,
+        dbContent,
+        now - 1_000,
+        now - 1_000,
+        now - 100,
+      );
+      db.prepare(
+        `INSERT INTO article_ai_metadata
+         (id, article_id, summary, analysis_status, processed_at, created_at)
+         VALUES (?, ?, 'Ready AI summary', 'ready', ?, ?)`,
+      ).run(metaId, articleId, now - 500, now - 1_000);
+      recordPromptSnapshot(
+        db,
+        articleId,
+        {
+          metadataId: metaId,
+          createdAt: now - 1_000,
+          revision: 1,
+          promptInput: normalizeArticlePromptInput({
+            title: `Title ${articleId}`,
+            author: '',
+            categories: '[]',
+            summary: 'Summary',
+            content: snapshotContent,
+          }),
+          rankingInput: normalizeArticleRankingInput({
+            title: `Title ${articleId}`,
+            author: '',
+            categories: '[]',
+            summary: 'Summary',
+            aiSummary: 'Ready AI summary',
+            content: snapshotContent,
+          }),
+        },
+        now - 500,
+      );
+    };
+
+    seedTracked(
+      'scope-target-art',
+      'feed-scope-target',
+      'meta-scope-target',
+      '<p>Updated target body while paused.</p>',
+      '<p>Old target body.</p>',
+    );
+    for (let i = 0; i < 10; i += 1) {
+      seedTracked(
+        `scope-other-art-${i}`,
+        'feed-scope-unrelated',
+        `meta-scope-other-${i}`,
+        `<p>Updated unrelated body ${i}.</p>`,
+        `<p>Old unrelated body ${i}.</p>`,
+      );
+    }
+
+    resetInMemoryPromptSnapshots();
+
+    let snapshotPhase1Rows = 0;
+    const origPrepare = db.prepare.bind(db);
+    const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      const stmt = origPrepare(sql);
+      const isPhase1 =
+        sql.includes('JOIN article_ai_metadata am ON am.article_id = a.id') &&
+        !sql.includes('LEFT JOIN article_ai_metadata') &&
+        sql.includes('json_each');
+      if (!isPhase1) return stmt;
+      return new Proxy(stmt, {
+        get(target, prop, receiver) {
+          const orig = Reflect.get(target, prop, receiver);
+          if (prop === 'all' && typeof orig === 'function') {
+            return (...args: unknown[]) => {
+              const rows = orig.apply(target, args) as unknown[];
+              snapshotPhase1Rows += rows.length;
+              return rows;
+            };
+          }
+          return typeof orig === 'function' ? orig.bind(target) : orig;
+        },
+      });
+    }) as typeof db.prepare);
+
+    try {
+      reconcileResumedFeeds(['feed-scope-target'], {
+        now,
+        db,
+        enqueueFetch: false,
+      });
+      // Queried ONLY feed-scope-target's 1 row, not the 10 rows on feed-scope-unrelated
+      expect(snapshotPhase1Rows).toBe(1);
+    } finally {
+      prepareSpy.mockRestore();
+    }
+
+    expect(
+      db
+        .prepare(
+          "SELECT processed_at FROM article_ai_metadata WHERE article_id = 'scope-target-art'",
+        )
+        .pluck()
+        .get(),
+    ).toBeNull();
+    // Unrelated feed's metadata and persisted prompt snapshots were neither scanned nor pruned
+    expect(
+      db
+        .prepare(
+          "SELECT processed_at FROM article_ai_metadata WHERE article_id = 'scope-other-art-0'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(now - 500);
+    expect(
+      readPersistedPromptSnapshotForRow(db, 'scope-other-art-0', {
+        metadataId: 'meta-scope-other-0',
+        createdAt: now - 1_000,
+      }),
+    ).not.toBeNull();
+  });
+
+  it('queues forced crawls stamped with removeSelector on resume under 60 queries and retains unread remove_selector tombstones during pruneOperationalHistory', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { reconcileResumedFeeds } =
+      await import('#lib/server/feed/resume.ts');
+    const { pruneOperationalHistory } = await import('#lib/server/logging.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, enabled, fetch_full_text, css_selector, remove_selector, use_proxy, created_at, updated_at
+      ) VALUES ('feed-resume-rm', 'https://resume-rm.example/rss', 'Resume Remove Selector', 1, 1, '', ' .sponsor-callout ', 0, ?, ?)`,
+    ).run(now, now);
+
+    const fullHtml = `<p>${'Complete RSS article paragraph with embedded sponsor callout block. '.repeat(8)}</p>`;
+    db.prepare(
+      `INSERT INTO articles (
+        id, feed_id, url, title, summary, content, body_origin, read, saved, fetched_at, created_at, updated_at
+      ) VALUES
+        ('art-rm-unread', 'feed-resume-rm', 'https://resume-rm.example/1', 'Unread Full Story', 'Summary 1', ?, 'full', 0, 0, ?, ?, ?),
+        ('art-rm-read', 'feed-resume-rm', 'https://resume-rm.example/2', 'Read Full Story', 'Summary 2', ?, 'full', 1, 0, ?, ?, ?)`,
+    ).run(fullHtml, now, now, now, fullHtml, now, now, now);
+
+    const origPrepare = db.prepare.bind(db);
+    let resumeQueries = 0;
+    const querySpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      const stmt = origPrepare(sql);
+      return new Proxy(stmt, {
+        get(target, prop, receiver) {
+          const val = Reflect.get(target, prop, receiver);
+          if (prop === 'run' || prop === 'get' || prop === 'all') {
+            return (...args: unknown[]) => {
+              resumeQueries += 1;
+              return (val as (...a: unknown[]) => unknown).apply(target, args);
+            };
+          }
+          return typeof val === 'function' ? val.bind(target) : val;
+        },
+      });
+    }) as typeof db.prepare);
+
+    const resumed = reconcileResumedFeeds(['feed-resume-rm'], {
+      now,
+      enqueueFetch: false,
+      db,
+    });
+    querySpy.mockRestore();
+
+    expect(resumeQueries).toBeLessThan(60);
+    expect(resumed.crawlJobsQueued).toBe(1);
+
+    const queuedJob = db
+      .prepare(
+        "SELECT id, payload FROM jobs WHERE type = 'article_crawl' AND status = 'queued'",
+      )
+      .get() as { id: string; payload: string };
+    expect(JSON.parse(queuedJob.payload)).toEqual({
+      articleId: 'art-rm-unread',
+      feedId: 'feed-resume-rm',
+      cssSelector: '',
+      removeSelector: '.sponsor-callout',
+      useProxy: false,
+      force: true,
+    });
+
+    // Settle both unread and read full-article crawl tombstones 35 days ago (older than 30d JOB_HISTORY_RETENTION_MS cutoff)
+    const thirtyFiveDaysAgo = now - 35 * 86_400_000;
+    db.prepare(
+      `UPDATE jobs
+       SET status = 'completed',
+           result = '{"status":"unchanged","upgraded":false}',
+           completed_at = ?,
+           created_at = ?
+       WHERE id = ?`,
+    ).run(thirtyFiveDaysAgo, thirtyFiveDaysAgo, queuedJob.id);
+
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+       VALUES ('job-rm-read-old', 'article_crawl', 'completed', ?, '{"status":"unchanged","upgraded":false}', 1, 3, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'art-rm-read',
+        feedId: 'feed-resume-rm',
+        cssSelector: '',
+        removeSelector: '.sponsor-callout',
+        useProxy: false,
+      }),
+      thirtyFiveDaysAgo,
+      thirtyFiveDaysAgo,
+    );
+
+    pruneOperationalHistory(now);
+
+    const remainingJobIds = db
+      .prepare("SELECT id FROM jobs WHERE type = 'article_crawl' ORDER BY id")
+      .pluck()
+      .all() as string[];
+    expect(remainingJobIds).toEqual([queuedJob.id]);
+
+    // Because the unread remove_selector tombstone was retained, a subsequent resume does not re-queue a duplicate crawl
+    const secondResume = reconcileResumedFeeds(['feed-resume-rm'], {
+      now,
+      enqueueFetch: false,
+      db,
+    });
+    expect(secondResume.crawlJobsQueued).toBe(0);
+  });
+
+  it('queues forced article_crawl jobs with removeSelector for unread full-body items on resume without premature body auto-hides while protecting saved snapshots', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { recordInteraction } = await import('#lib/server/interactions.ts');
+    const { reconcileResumedFeeds } =
+      await import('#lib/server/feed/resume.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, css_selector, remove_selector, use_proxy, created_at, updated_at)
+       VALUES
+         ('feed-resume-train-obit', 'https://resume-train.example/rss', 'Resume Train', 1, 0, '', '', 0, ?, ?),
+         ('feed-resume-rm', 'https://resume-rm.example/rss', 'Resume Remove Selector', 1, 1, '', '  .sponsor-obit  ', 0, ?, ?)`,
+    ).run(now, now, now, now);
+
+    for (let i = 1; i <= 4; i += 1) {
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, content, categories, fetched_at, created_at, updated_at)
+         VALUES (?, 'feed-resume-train-obit', ?, ?, 'Obituary notice', '<p>In memoriam notice.</p>', '[]', ?, ?, ?)`,
+      ).run(
+        `res-obit-${i}`,
+        `https://resume-train.example/obit-${i}`,
+        `In Memoriam Notice ${i}`,
+        now - i * 1000,
+        now,
+        now,
+      );
+      recordInteraction(`res-obit-${i}`, 'thumbs_down');
+    }
+    db.prepare('DELETE FROM jobs').run();
+    db.prepare('DELETE FROM ranking_refresh_queue').run();
+
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, read, saved, hidden, fetched_at, created_at, updated_at)
+       VALUES
+         ('res-rm-unread-full', 'feed-resume-rm', 'https://resume-rm.example/1', 'Database WAL Internals', 'Short summary.', '<article><p>Deep technical analysis of write-ahead logging.</p><div class="sponsor-obit">In Memoriam: sponsored tribute.</div></article>', 'full', 0, 0, 0, ?, ?, ?),
+         ('res-rm-saved-full', 'feed-resume-rm', 'https://resume-rm.example/2', 'Saved WAL Bookmark', 'Short summary.', '<p>Saved full body snapshot.</p>', 'full', 0, 1, 0, ?, ?, ?)`,
+    ).run(now - 100, now, now, now - 200, now, now);
+
+    const resumed = reconcileResumedFeeds(['feed-resume-rm'], {
+      now,
+      enqueueFetch: false,
+      db,
+    });
+    expect(resumed.articlesHidden).toBe(0);
+    expect(resumed.crawlJobsQueued).toBe(1);
+
+    expect(
+      db
+        .prepare('SELECT hidden FROM articles WHERE id = ?')
+        .pluck()
+        .get('res-rm-unread-full'),
+    ).toBe(0);
+
+    const crawlPayloads = db
+      .prepare(
+        "SELECT payload FROM jobs WHERE type = 'article_crawl' AND status = 'queued'",
+      )
+      .pluck()
+      .all()
+      .map((raw) => JSON.parse(String(raw)));
+    expect(crawlPayloads).toEqual([
+      {
+        articleId: 'res-rm-unread-full',
+        feedId: 'feed-resume-rm',
+        cssSelector: '',
+        removeSelector: '.sponsor-obit',
+        useProxy: false,
+        force: true,
+      },
+    ]);
   });
 });

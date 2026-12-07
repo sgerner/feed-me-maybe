@@ -3,12 +3,24 @@ import {
   collectBuildImmutableUrls,
   collectOfflinePrecacheAllowlist,
   normalizeSvelteKitPrecacheUrl,
+  OFFLINE_SHELL_ROUTES,
   transformOfflinePrecacheManifest,
   type ViteManifestChunk,
 } from '../vite.config.ts';
 
 describe('PWA selective precache manifest transforms', () => {
   it('filters precache entries to the offline shell, /offline fallback, and header icons', () => {
+    expect(OFFLINE_SHELL_ROUTES).toEqual([
+      '/',
+      '/inbox',
+      '/saved',
+      '/search',
+      '/history',
+      '/digest',
+      '/recovery',
+      '/feeds',
+      '/feeds/[id]',
+    ]);
     expect(normalizeSvelteKitPrecacheUrl('client/offline.html')).toBe(
       'offline',
     );
@@ -27,10 +39,15 @@ export const dictionary = {
   "/": [~3],
   "/articles/[id]": [~4],
   "/digest": [~5],
+  "/feeds": [~6],
+  "/feeds/[id]": [~7],
+  "/history": [~11],
   "/inbox": [~8],
   "/login": [~9],
+  "/onboarding": [~10],
+  "/recovery": [15],
   "/saved": [~12],
-  "/search": [13],
+  "/search": [~13],
   "/settings": [~14,[2]]
 };
 `;
@@ -63,11 +80,16 @@ export const dictionary = {
           '.svelte-kit/generated/build/client-optimized/nodes/3.js',
           '.svelte-kit/generated/build/client-optimized/nodes/4.js',
           '.svelte-kit/generated/build/client-optimized/nodes/5.js',
+          '.svelte-kit/generated/build/client-optimized/nodes/6.js',
+          '.svelte-kit/generated/build/client-optimized/nodes/7.js',
           '.svelte-kit/generated/build/client-optimized/nodes/8.js',
           '.svelte-kit/generated/build/client-optimized/nodes/9.js',
+          '.svelte-kit/generated/build/client-optimized/nodes/10.js',
+          '.svelte-kit/generated/build/client-optimized/nodes/11.js',
           '.svelte-kit/generated/build/client-optimized/nodes/12.js',
           '.svelte-kit/generated/build/client-optimized/nodes/13.js',
           '.svelte-kit/generated/build/client-optimized/nodes/14.js',
+          '.svelte-kit/generated/build/client-optimized/nodes/15.js',
           '.svelte-kit/generated/build/shared/error-template.js',
         ],
       },
@@ -100,6 +122,15 @@ export const dictionary = {
         file: '_app/immutable/nodes/5.abc.js',
         isEntry: true,
       },
+      '.svelte-kit/generated/build/client-optimized/nodes/6.js': {
+        file: '_app/immutable/nodes/6.abc.js',
+        isEntry: true,
+      },
+      '.svelte-kit/generated/build/client-optimized/nodes/7.js': {
+        file: '_app/immutable/nodes/7.abc.js',
+        isEntry: true,
+        imports: ['_stream.js'],
+      },
       '.svelte-kit/generated/build/client-optimized/nodes/8.js': {
         file: '_app/immutable/nodes/8.abc.js',
         isEntry: true,
@@ -108,6 +139,15 @@ export const dictionary = {
       '.svelte-kit/generated/build/client-optimized/nodes/9.js': {
         file: '_app/immutable/nodes/9.abc.js',
         isEntry: true,
+      },
+      '.svelte-kit/generated/build/client-optimized/nodes/10.js': {
+        file: '_app/immutable/nodes/10.abc.js',
+        isEntry: true,
+      },
+      '.svelte-kit/generated/build/client-optimized/nodes/11.js': {
+        file: '_app/immutable/nodes/11.abc.js',
+        isEntry: true,
+        imports: ['_stream.js'],
       },
       '.svelte-kit/generated/build/client-optimized/nodes/12.js': {
         file: '_app/immutable/nodes/12.abc.js',
@@ -121,6 +161,10 @@ export const dictionary = {
       },
       '.svelte-kit/generated/build/client-optimized/nodes/14.js': {
         file: '_app/immutable/nodes/14.abc.js',
+        isEntry: true,
+      },
+      '.svelte-kit/generated/build/client-optimized/nodes/15.js': {
+        file: '_app/immutable/nodes/15.abc.js',
         isEntry: true,
       },
       '.svelte-kit/generated/build/shared/error-template.js': {
@@ -155,19 +199,27 @@ export const dictionary = {
         { url: 'client/_app/immutable/nodes/0.abc.js', revision: null },
         { url: 'client/_app/immutable/assets/0.abc.css', revision: null },
         { url: 'client/_app/immutable/nodes/1.abc.js', revision: null },
+        { url: 'client/_app/immutable/nodes/2.abc.js', revision: null },
         { url: 'client/_app/immutable/nodes/3.abc.js', revision: null },
+        { url: 'client/_app/immutable/nodes/4.abc.js', revision: null },
+        { url: 'client/_app/immutable/assets/4.abc.css', revision: null },
+        { url: 'client/_app/immutable/nodes/5.abc.js', revision: null },
+        { url: 'client/_app/immutable/nodes/6.abc.js', revision: null },
+        { url: 'client/_app/immutable/nodes/7.abc.js', revision: null },
         { url: 'client/_app/immutable/nodes/8.abc.js', revision: null },
+        { url: 'client/_app/immutable/nodes/9.abc.js', revision: null },
+        { url: 'client/_app/immutable/nodes/10.abc.js', revision: null },
+        { url: 'client/_app/immutable/nodes/11.abc.js', revision: null },
         { url: 'client/_app/immutable/nodes/12.abc.js', revision: null },
+        { url: 'client/_app/immutable/nodes/13.abc.js', revision: null },
+        { url: 'client/_app/immutable/nodes/14.abc.js', revision: null },
+        { url: 'client/_app/immutable/nodes/15.abc.js', revision: null },
         { url: 'client/_app/immutable/chunks/shared.abc.js', revision: null },
         { url: 'client/_app/immutable/chunks/stream.abc.js', revision: null },
         {
           url: 'client/_app/immutable/assets/StreamHeader.abc.css',
           revision: null,
         },
-        { url: 'client/_app/immutable/nodes/4.abc.js', revision: null },
-        { url: 'client/_app/immutable/assets/4.abc.css', revision: null },
-        { url: 'client/_app/immutable/nodes/9.abc.js', revision: null },
-        { url: 'client/_app/immutable/nodes/13.abc.js', revision: null },
         {
           url: 'client/_app/immutable/chunks/search-only.abc.js',
           revision: null,
@@ -200,11 +252,18 @@ export const dictionary = {
       '_app/immutable/assets/0.abc.css',
       '_app/immutable/nodes/1.abc.js',
       '_app/immutable/nodes/3.abc.js',
+      '_app/immutable/nodes/5.abc.js',
+      '_app/immutable/nodes/6.abc.js',
+      '_app/immutable/nodes/7.abc.js',
       '_app/immutable/nodes/8.abc.js',
+      '_app/immutable/nodes/11.abc.js',
       '_app/immutable/nodes/12.abc.js',
+      '_app/immutable/nodes/13.abc.js',
+      '_app/immutable/nodes/15.abc.js',
       '_app/immutable/chunks/shared.abc.js',
       '_app/immutable/chunks/stream.abc.js',
       '_app/immutable/assets/StreamHeader.abc.css',
+      '_app/immutable/chunks/search-only.abc.js',
       'offline',
       'offline.js',
       'brand-mark.svg',

@@ -7,13 +7,17 @@ import {
   beforeEach,
   afterEach,
   vi,
+  type Mock,
 } from 'vitest';
 import dns from 'node:dns/promises';
 import {
   createWebhook,
   dispatchManualArticleSave,
   dispatchWebhookEvent,
+  dispatchWebhookEventsBatch,
   deleteWebhook,
+  enqueueWebhookEvent,
+  enqueueWebhookEventsBatch,
   getWebhooks,
   replayWebhookDelivery,
   testWebhook,
@@ -34,7 +38,7 @@ import { createTestDb, type TestDbHandle } from './db/test-db';
 
 describe('Webhooks', () => {
   let receivedRequest: any = null;
-  let fetchMock: ReturnType<typeof vi.fn>;
+  let fetchMock: Mock<(...args: any[]) => any>;
   const WEBHOOK_URL = 'https://1.1.1.1/webhook';
   let testDb: TestDbHandle;
 
@@ -3025,6 +3029,1022 @@ describe('Webhooks', () => {
     } finally {
       vi.useRealTimers();
       process.env.APP_SECRET = originalSecret;
+      if (hookId) deleteWebhook(hookId);
+      errorLog.mockRestore();
+    }
+  });
+
+  it('enqueues and dispatches webhook batches in one transaction with pre-assigned job_id, monotonic updated_at, deduplication, and unreadable-credential caching', async () => {
+    const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const pollerMod = await import('./poller');
+    const credentialsMod = await import('./webhook-credentials');
+    const wakeSpy = vi.spyOn(pollerMod, 'wakePoller');
+    const credSpy = vi.spyOn(credentialsMod, 'getUnreadableCredentialError');
+
+    try {
+      const hookA = await createWebhook(
+        'Hook A',
+        WEBHOOK_URL,
+        ['article.read', 'article.saved'],
+        'secret-a',
+      );
+      const _hookB = await createWebhook(
+        'Hook B',
+        'https://8.8.8.8/hook-b',
+        ['article.read'],
+        'secret-b',
+      );
+      const hookBroken = await createWebhook(
+        'Hook Broken',
+        'https://8.8.4.4/hook-broken',
+        ['article.read'],
+      );
+      const db = getDb();
+      db.prepare('UPDATE webhooks SET secret = ? WHERE id = ?').run(
+        'v1:corrupted:ciphertext',
+        hookBroken,
+      );
+
+      wakeSpy.mockClear();
+      credSpy.mockClear();
+
+      const preparedQueries: string[] = [];
+      const origPrepare = db.prepare.bind(db);
+      const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+        sql: string,
+      ) => {
+        preparedQueries.push(sql);
+        return origPrepare(sql);
+      }) as typeof db.prepare);
+
+      const batchEvents = [
+        {
+          type: 'article.read' as const,
+          timestamp: 1_700_100_000_001,
+          idempotencyKey: 'op-batch:article.read:art-1',
+          payload: {
+            article: {
+              id: 'art-1',
+              title: 'Story 1',
+              url: 'https://example.com/1',
+            },
+          },
+        },
+        {
+          type: 'article.read' as const,
+          timestamp: 1_700_100_000_002,
+          idempotencyKey: 'op-batch:article.read:art-2',
+          payload: {
+            article: {
+              id: 'art-2',
+              title: 'Story 2',
+              url: 'https://example.com/2',
+            },
+          },
+        },
+        // Duplicate idempotency key within the same batch must deduplicate cleanly
+        {
+          type: 'article.read' as const,
+          timestamp: 1_700_100_000_003,
+          idempotencyKey: 'op-batch:article.read:art-1',
+          payload: {
+            article: {
+              id: 'art-1',
+              title: 'Story 1',
+              url: 'https://example.com/1',
+            },
+          },
+        },
+        {
+          type: 'article.saved' as const,
+          timestamp: 1_700_100_000_004,
+          idempotencyKey: 'op-batch:article.saved:art-2',
+          payload: {
+            article: {
+              id: 'art-2',
+              title: 'Story 2',
+              url: 'https://example.com/2',
+            },
+          },
+        },
+      ];
+
+      const enqueueRes = enqueueWebhookEventsBatch(batchEvents);
+      prepareSpy.mockRestore();
+
+      // Hook A receives art-1 read, art-2 read, art-2 saved (3 queued + 1 duplicate deliveryId ref)
+      // Hook B receives art-1 read, art-2 read (2 queued + 1 duplicate deliveryId ref)
+      // Hook Broken fails art-1 read, art-2 read (2 failed + 1 duplicate deliveryId ref)
+      expect(enqueueRes.queued).toBe(5);
+      expect(enqueueRes.failed).toBe(2);
+      expect(enqueueRes.deliveryIds).toHaveLength(10);
+      expect(enqueueRes.errors).toHaveLength(2);
+      expect(wakeSpy).toHaveBeenCalledTimes(1);
+      // Cached once per enabled webhook (3 hooks), not 3 * 4 = 12 times
+      expect(credSpy).toHaveBeenCalledTimes(3);
+
+      // No secondary UPDATE webhook_deliveries SET job_id statements
+      expect(
+        preparedQueries.some(
+          (sql) =>
+            /UPDATE\s+webhook_deliveries/i.test(sql) && /job_id/i.test(sql),
+        ),
+      ).toBe(false);
+      // Enabled webhooks and MAX(updated_at) queried once per webhook
+      expect(
+        preparedQueries.filter((sql) =>
+          /FROM\s+webhooks\s+WHERE\s+enabled\s*=\s*1/i.test(sql),
+        ),
+      ).toHaveLength(1);
+
+      const hookADeliveries = db
+        .prepare(
+          'SELECT id, job_id, updated_at FROM webhook_deliveries WHERE webhook_id = ? ORDER BY updated_at ASC',
+        )
+        .all(hookA) as Array<{
+        id: string;
+        job_id: string | null;
+        updated_at: number;
+      }>;
+      expect(hookADeliveries).toHaveLength(3);
+      // Duplicate idempotencyKey within the batch resolves to the exact same deterministic UUID
+      expect(hookADeliveries[0].id).toBe(enqueueRes.deliveryIds[0]);
+      expect(enqueueRes.deliveryIds[6]).toBe(enqueueRes.deliveryIds[0]);
+      // Strictly increasing updated_at per webhook
+      expect(hookADeliveries[1].updated_at).toBeGreaterThan(
+        hookADeliveries[0].updated_at,
+      );
+      expect(hookADeliveries[2].updated_at).toBeGreaterThan(
+        hookADeliveries[1].updated_at,
+      );
+      for (const row of hookADeliveries) {
+        expect(row.job_id).toBeTruthy();
+        const linkedJob = db
+          .prepare('SELECT id, status FROM jobs WHERE id = ?')
+          .get(row.job_id) as { id: string; status: string } | undefined;
+        expect(linkedJob).toEqual({ id: row.job_id, status: 'queued' });
+      }
+
+      // Re-enqueueing the same batch is a full idempotent no-op
+      const duplicateEnqueue = enqueueWebhookEventsBatch(batchEvents);
+      expect(duplicateEnqueue.queued).toBe(0);
+      expect(duplicateEnqueue.failed).toBe(0);
+
+      // Drain queued jobs and verify dispatchWebhookEventsBatch settles an entire batch
+      await runDueJobs({ maxJobs: 20, types: [WEBHOOK_DELIVER_JOB_TYPE] });
+      fetchMock.mockClear();
+
+      const settledBatch = await dispatchWebhookEventsBatch([
+        {
+          type: 'article.saved',
+          timestamp: 1_700_100_010_000,
+          idempotencyKey: 'op-batch-2:article.saved:art-3',
+          payload: {
+            article: {
+              id: 'art-3',
+              title: 'Story 3',
+              url: 'https://example.com/3',
+            },
+          },
+        },
+        {
+          type: 'article.saved',
+          timestamp: 1_700_100_010_001,
+          idempotencyKey: 'op-batch-2:article.saved:art-4',
+          payload: {
+            article: {
+              id: 'art-4',
+              title: 'Story 4',
+              url: 'https://example.com/4',
+            },
+          },
+        },
+      ]);
+      expect(settledBatch).toMatchObject({
+        queued: 2,
+        delivered: 2,
+        retrying: 0,
+        failed: 0,
+        lastStatus: 200,
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+
+      // Single-event helpers remain compatible
+      const singleQueued = enqueueWebhookEvent({
+        type: 'article.saved',
+        timestamp: 1_700_100_020_000,
+        payload: { article: { id: 'art-single', title: 'Single' } },
+      });
+      expect(singleQueued.queued).toBe(1);
+      await runDueJobs({ maxJobs: 10, types: [WEBHOOK_DELIVER_JOB_TYPE] });
+    } finally {
+      errorLog.mockRestore();
+    }
+  });
+
+  it('dispatches batch webhooks end-to-end from applyArticleState and commitFetchedFeedResult', async () => {
+    const { applyArticleState } = await import('./article-state');
+    const { commitFetchedFeedResult } = await import('./feed/ingester');
+    const db = getDb();
+    const now = 1_700_200_000_000;
+
+    db.prepare(
+      `INSERT INTO feeds (id, title, url, site_url, enabled, created_at, updated_at)
+       VALUES ('feed-batch-1', 'Batch Feed', 'https://example.com/rss.xml', 'https://example.com', 1, ?, ?)`,
+    ).run(now, now);
+
+    const hookId = await createWebhook(
+      'End-to-End Batch Hook',
+      WEBHOOK_URL,
+      ['article.read', 'article.ingested'],
+      'batch-secret',
+    );
+
+    const commitRes = commitFetchedFeedResult({
+      feedId: 'feed-batch-1',
+      now,
+      fetchResult: {
+        success: true,
+        title: 'Batch Feed',
+        link: 'https://example.com',
+        items: [
+          {
+            guid: 'guid-b1',
+            title: 'Ingested One',
+            url: 'https://example.com/b1',
+            summary: 'Summary 1',
+            content: '<p>Body 1</p>',
+            categories: [],
+            publishedAt: new Date(now - 1000),
+          },
+          {
+            guid: 'guid-b2',
+            title: 'Ingested Two',
+            url: 'https://example.com/b2',
+            summary: 'Summary 2',
+            content: '<p>Body 2</p>',
+            categories: [],
+            publishedAt: new Date(now - 500),
+          },
+        ],
+      },
+    });
+    expect(commitRes.articlesNew).toBe(2);
+
+    const articleIds = db
+      .prepare(
+        "SELECT id FROM articles WHERE feed_id = 'feed-batch-1' ORDER BY published_at ASC",
+      )
+      .pluck()
+      .all() as string[];
+    expect(articleIds).toHaveLength(2);
+
+    // Wait for async runDueJobs triggered by commitFetchedFeedResult
+    await vi.waitFor(() => {
+      const deliveredIngested = db
+        .prepare(
+          "SELECT COUNT(*) FROM webhook_deliveries WHERE webhook_id = ? AND event_type = 'article.ingested' AND status = 'delivered'",
+        )
+        .pluck()
+        .get(hookId) as number;
+      expect(deliveredIngested).toBe(2);
+    });
+
+    const stateRes = applyArticleState({
+      articleIds,
+      action: 'read',
+      idempotencyKey: 'state-batch-read-1',
+    });
+    expect(stateRes.changes.filter((c) => c.changed)).toHaveLength(2);
+
+    await vi.waitFor(() => {
+      const deliveredRead = db
+        .prepare(
+          "SELECT COUNT(*) FROM webhook_deliveries WHERE webhook_id = ? AND event_type = 'article.read' AND status = 'delivered'",
+        )
+        .pluck()
+        .get(hookId) as number;
+      expect(deliveredRead).toBe(2);
+    });
+  });
+
+  it('preserves getWebhooks delivery previews, status counts, and skips empty legacy diagnostic deletes on recovery', async () => {
+    const db = getDb();
+    const hookEnabled = await createWebhook(
+      'Enabled Hook',
+      WEBHOOK_URL,
+      ['article.saved'],
+      'sec-1',
+    );
+    const hookDisabled = await createWebhook(
+      'Disabled Hook',
+      'https://8.8.8.8/disabled',
+      ['article.saved'],
+      'sec-2',
+    );
+    await updateWebhook(hookDisabled, { enabled: false });
+
+    const baseTs = Date.now() + 10_000;
+    const insertDelivery = db.prepare(
+      `INSERT INTO webhook_deliveries (
+        id, webhook_id, job_id, event_type, payload, status,
+        attempts, max_attempts, response_status, duration_ms,
+        error_message, next_retry_at, completed_at, created_at, updated_at
+      ) VALUES (?, ?, NULL, ?, ?, ?, 1, 5, ?, 12, ?, NULL, ?, ?, ?)`,
+    );
+
+    // 18 deliveries on hookEnabled -> getWebhooks must cap recent_deliveries at 15 and extract previews safely
+    for (let i = 0; i < 18; i++) {
+      const payload =
+        i === 17
+          ? '{"malformed-json'
+          : i === 16
+            ? JSON.stringify({
+                payload: { article: { title: 12345, url: ['not-a-string'] } },
+              })
+            : JSON.stringify({
+                payload: {
+                  article: {
+                    title: `  Title ${i}  `,
+                    url: `  https://example.com/item-${i}  `,
+                  },
+                },
+              });
+      const status = i === 15 ? 'failed' : i === 14 ? 'retrying' : 'delivered';
+      insertDelivery.run(
+        `en-del-${i}`,
+        hookEnabled,
+        'article.saved',
+        payload,
+        status,
+        status === 'delivered' ? 200 : 502,
+        status === 'delivered' ? '' : `Err ${i}`,
+        status === 'delivered' ? baseTs + i : null,
+        baseTs + i,
+        baseTs + i,
+      );
+    }
+
+    // Disabled hook has 1 failed + 2 paused (queued + retrying) + 1 webhook.test failed (excluded from counts)
+    insertDelivery.run(
+      'dis-failed',
+      hookDisabled,
+      'article.saved',
+      '{}',
+      'failed',
+      500,
+      'Server error',
+      baseTs + 100,
+      baseTs + 100,
+      baseTs + 100,
+    );
+    insertDelivery.run(
+      'dis-queued',
+      hookDisabled,
+      'article.saved',
+      '{}',
+      'queued',
+      null,
+      '',
+      null,
+      baseTs + 101,
+      baseTs + 101,
+    );
+    insertDelivery.run(
+      'dis-retrying',
+      hookDisabled,
+      'article.saved',
+      '{}',
+      'retrying',
+      503,
+      'Temp unavailable',
+      null,
+      baseTs + 102,
+      baseTs + 102,
+    );
+    insertDelivery.run(
+      'dis-test-failed',
+      hookDisabled,
+      'webhook.test',
+      '{}',
+      'failed',
+      500,
+      'Ping failed',
+      baseTs + 103,
+      baseTs + 103,
+      baseTs + 103,
+    );
+
+    const rows = getWebhooks();
+    const enRow = rows.find((r) => r.id === hookEnabled)!;
+    const disRow = rows.find((r) => r.id === hookDisabled)!;
+
+    expect(enRow.deliveries).toHaveLength(15);
+    expect(enRow.deliveries[0]).toMatchObject({
+      id: 'en-del-17',
+      article_title: null,
+      article_url: null,
+    });
+    expect(enRow.deliveries[1]).toMatchObject({
+      id: 'en-del-16',
+      article_title: null,
+      article_url: null,
+    });
+    expect(enRow.deliveries[2]).toMatchObject({
+      id: 'en-del-15',
+      article_title: 'Title 15',
+      article_url: 'https://example.com/item-15',
+    });
+    expect(enRow.retryable_failed_count).toBe(1);
+    expect(enRow.failed_deliveries_count).toBe(2); // 1 failed + 1 retrying on enabled hook
+    expect(enRow.paused_deliveries_count).toBe(0);
+
+    expect(disRow.retryable_failed_count).toBe(1);
+    expect(disRow.failed_deliveries_count).toBe(1);
+    expect(disRow.paused_deliveries_count).toBe(2);
+
+    // When app_error_logs has no webhook rows, a successful testWebhook recovery must NOT prepare DELETE FROM app_error_logs
+    const preparedDeletes: string[] = [];
+    const origPrepare = db.prepare.bind(db);
+    const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      if (/DELETE\s+FROM\s+app_error_logs/i.test(sql)) {
+        preparedDeletes.push(sql);
+      }
+      return origPrepare(sql);
+    }) as typeof db.prepare);
+
+    const pingOk = await testWebhook(hookEnabled);
+    prepareSpy.mockRestore();
+    expect(pingOk.ok).toBe(true);
+    expect(preparedDeletes).toEqual([]);
+  });
+
+  it('uses covering and expression indexes without full-history overflow scans across 10,000 ANALYZEd deliveries', async () => {
+    const db = getDb();
+    const now = 1_700_300_000_000;
+    const hookIds: string[] = [];
+    for (let h = 0; h < 5; h++) {
+      const id = await createWebhook(
+        `Plan Hook ${h}`,
+        `https://1.1.1.${h + 1}/hook`,
+        ['article.saved', 'article.read'],
+        `sec-${h}`,
+      );
+      hookIds.push(id);
+    }
+
+    const largeHtml =
+      '<p>' + 'lorem ipsum dolor sit amet '.repeat(200) + '</p>';
+    const samplePayload = JSON.stringify({
+      type: 'article.saved',
+      timestamp: now,
+      payload: {
+        article: {
+          id: 'art-plan',
+          title: 'Query Plan Article',
+          url: 'https://example.com/plan',
+          content: largeHtml,
+        },
+      },
+    });
+
+    db.transaction(() => {
+      const insertDel = db.prepare(
+        `INSERT INTO webhook_deliveries (
+          id, webhook_id, job_id, event_type, payload, status,
+          attempts, max_attempts, response_status, duration_ms,
+          error_message, next_retry_at, completed_at, created_at, updated_at
+        ) VALUES (?, ?, ?, 'article.saved', ?, ?, 1, 5, 200, 15, '', NULL, ?, ?, ?)`,
+      );
+      const insertJob = db.prepare(
+        `INSERT INTO jobs (
+          id, type, status, payload, result, error_message,
+          attempts, max_attempts, scheduled_at, started_at, completed_at, created_at
+        ) VALUES (?, ?, ?, ?, '{}', '', 1, 5, ?, ?, ?, ?)`,
+      );
+      const insertErr = db.prepare(
+        `INSERT INTO app_error_logs (id, source, message, details, created_at)
+         VALUES (?, ?, 'err', ?, ?)`,
+      );
+
+      for (let i = 0; i < 10_000; i++) {
+        const hookId = hookIds[i % 5];
+        const status =
+          i % 250 === 0 ? 'failed' : i % 200 === 1 ? 'retrying' : 'delivered';
+        const ts = now + i;
+        const delId = `plan-del-${i}`;
+        const jobId = `plan-job-${i}`;
+        insertDel.run(
+          delId,
+          hookId,
+          status === 'retrying' ? jobId : null,
+          samplePayload,
+          status,
+          status === 'delivered' ? ts : null,
+          ts,
+          ts,
+        );
+        if (i < 1_000) {
+          const jobStatus = i < 50 ? 'queued' : 'completed';
+          insertJob.run(
+            jobId,
+            WEBHOOK_DELIVER_JOB_TYPE,
+            jobStatus,
+            JSON.stringify({ deliveryId: delId, webhookId: hookId }),
+            ts,
+            ts,
+            jobStatus === 'completed' ? ts : null,
+            ts,
+          );
+        }
+      }
+
+      for (let i = 0; i < 500; i++) {
+        insertErr.run(
+          `err-${i}`,
+          i % 20 === 0 ? 'webhooks' : 'feed.ingester',
+          JSON.stringify({ webhookId: hookIds[0] }),
+          now + i,
+        );
+      }
+    }).immediate();
+
+    db.exec('ANALYZE');
+
+    const explain = (sql: string, ...params: unknown[]): string => {
+      const rows = db
+        .prepare(`EXPLAIN QUERY PLAN ${sql}`)
+        .all(...params) as Array<{ detail: string }>;
+      return rows.map((r) => r.detail).join('\n');
+    };
+
+    // 1. readMaxWebhookDeliveryUpdatedAt
+    const maxPlan = explain(
+      'SELECT MAX(updated_at) AS max_updated_at FROM webhook_deliveries WHERE webhook_id = ?',
+      hookIds[0],
+    );
+    expect(maxPlan).toContain(
+      'USING COVERING INDEX idx_webhook_deliveries_webhook_activity',
+    );
+    expect(maxPlan).not.toMatch(/SCAN webhook_deliveries\b/);
+
+    // 2. getWebhooks subqueries (recent deliveries, latest activity, latest failed event, status counts, error logs)
+    const recentPlan = explain(
+      `SELECT d.id, d.status
+       FROM webhooks w
+       JOIN webhook_deliveries d
+         ON d.rowid IN (
+           SELECT recent.rowid
+           FROM webhook_deliveries recent
+           WHERE recent.webhook_id = w.id
+           ORDER BY recent.created_at DESC, recent.rowid DESC
+           LIMIT ?
+         )
+       ORDER BY d.webhook_id ASC, d.created_at DESC, d.rowid DESC`,
+      15,
+    );
+    expect(recentPlan).toContain(
+      'USING COVERING INDEX idx_webhook_deliveries_webhook_created',
+    );
+    expect(recentPlan).toContain(
+      'SEARCH d USING INTEGER PRIMARY KEY (rowid=?)',
+    );
+    expect(recentPlan).not.toMatch(/SCAN (?:d|recent|webhook_deliveries)\b/);
+
+    const sentinel = -9_000_000_000_000_000;
+    const latestActivityPlan = explain(
+      `SELECT d.id, d.status
+       FROM webhooks w
+       JOIN webhook_deliveries d
+         ON d.rowid = (
+           SELECT act.rowid
+           FROM webhook_deliveries act
+           WHERE act.webhook_id = w.id
+             AND act.updated_at = NULLIF(
+               MAX(
+                 COALESCE((SELECT MAX(r.updated_at) FROM webhook_deliveries r WHERE r.webhook_id = w.id AND r.status = 'delivered'), ${sentinel}),
+                 COALESCE((SELECT MAX(r.updated_at) FROM webhook_deliveries r WHERE r.webhook_id = w.id AND r.status = 'retrying'), ${sentinel}),
+                 COALESCE((SELECT MAX(r.updated_at) FROM webhook_deliveries r WHERE r.webhook_id = w.id AND r.status = 'failed'), ${sentinel})
+               ),
+               ${sentinel}
+             )
+             AND act.status IN ('delivered', 'retrying', 'failed')
+           ORDER BY act.created_at DESC, act.rowid DESC
+           LIMIT 1
+         )`,
+    );
+    expect(latestActivityPlan).toContain(
+      'USING COVERING INDEX idx_webhook_deliveries_webhook_status_updated',
+    );
+    expect(latestActivityPlan).toContain(
+      'USING INDEX idx_webhook_deliveries_webhook_activity',
+    );
+    expect(latestActivityPlan).toContain(
+      'SEARCH d USING INTEGER PRIMARY KEY (rowid=?)',
+    );
+    expect(latestActivityPlan).not.toMatch(
+      /SCAN (?:d|act|r|webhook_deliveries)\b/,
+    );
+
+    const countsPlan = explain(
+      `SELECT webhook_id, COUNT(*)
+       FROM (
+         SELECT w.id AS webhook_id, 1 AS enabled, d.status
+         FROM webhooks w
+         JOIN webhook_deliveries d
+           ON d.webhook_id = w.id
+          AND d.status IN ('failed', 'retrying')
+          AND d.event_type != 'webhook.test'
+         WHERE w.enabled = 1
+         UNION ALL
+         SELECT w.id AS webhook_id, 0 AS enabled, d.status
+         FROM webhooks w
+         JOIN webhook_deliveries d
+           ON d.webhook_id = w.id
+          AND d.status IN ('failed', 'queued', 'retrying', 'processing')
+          AND d.event_type != 'webhook.test'
+         WHERE w.enabled = 0
+       )
+       GROUP BY webhook_id`,
+    );
+    expect(countsPlan).toContain(
+      'USING INDEX idx_webhook_deliveries_webhook_status_updated',
+    );
+    expect(countsPlan).not.toMatch(/SCAN d\b/);
+
+    // 3. readActiveJobByStatus
+    const activeJobPlan = explain(
+      `SELECT * FROM jobs
+       WHERE type = ?
+         AND status IN ('queued', 'processing')
+         AND status = ?
+         AND CASE WHEN json_valid(payload) = 1
+                  THEN json_extract(payload, '$.deliveryId') END = ?
+       ORDER BY created_at ASC, id ASC
+       LIMIT 1`,
+      WEBHOOK_DELIVER_JOB_TYPE,
+      'queued',
+      'plan-del-1',
+    );
+    expect(activeJobPlan).toContain(
+      'USING INDEX idx_jobs_active_delivery_lookup',
+    );
+    expect(activeJobPlan).not.toMatch(/SCAN jobs\b/);
+
+    // 4. supersedeWebhookDeliveryJobs (both deliveryId and webhookId variants)
+    const supersedeByDeliveryPlan = explain(
+      `SELECT id, status, result FROM jobs
+       WHERE type = ?
+         AND status IN ('queued', 'processing')
+         AND CASE WHEN json_valid(payload) = 1 THEN json_extract(payload, '$.deliveryId') END = ?`,
+      WEBHOOK_DELIVER_JOB_TYPE,
+      'plan-del-1',
+    );
+    expect(supersedeByDeliveryPlan).toContain(
+      'USING INDEX idx_jobs_active_delivery_lookup',
+    );
+
+    const supersedeByWebhookPlan = explain(
+      `SELECT id, status, result FROM jobs
+       WHERE type = ?
+         AND status IN ('queued', 'processing')
+         AND CASE WHEN json_valid(payload) = 1 THEN json_extract(payload, '$.webhookId') END = ?`,
+      WEBHOOK_DELIVER_JOB_TYPE,
+      hookIds[0],
+    );
+    expect(supersedeByWebhookPlan).toContain(
+      'USING INDEX idx_jobs_active_webhook_lookup',
+    );
+
+    // 5. clearLegacyWebhookDiagnosticsOnRecovery
+    const diagExistsPlan = explain(
+      `SELECT 1 FROM app_error_logs
+       WHERE source IN ('webhooks', 'webhook.dispatch')
+       LIMIT 1`,
+    );
+    expect(diagExistsPlan).toContain(
+      'USING COVERING INDEX idx_app_error_logs_source_created',
+    );
+
+    const diagLegacyPlan = explain(
+      `SELECT 1 FROM app_error_logs
+       WHERE source IN ('webhooks', 'webhook.dispatch')
+         AND json_valid(details) = 1
+         AND json_extract(details, '$.webhookId') = ?
+         AND COALESCE(json_extract(details, '$.deliveryId'), '') = ''
+       LIMIT 1`,
+      hookIds[0],
+    );
+    expect(diagLegacyPlan).toContain(
+      'USING INDEX idx_app_error_logs_source_created',
+    );
+    expect(diagLegacyPlan).not.toMatch(/SCAN app_error_logs\b/);
+  });
+
+  it('patches authHeader and customHeaders granularly, normalizes preset schemes, and guards unreadable partial merges', async () => {
+    const originalSecret = process.env.APP_SECRET;
+    const { WebhookValidationError } = await import('./webhooks');
+    const tokenPrefix = `${'Tok'}${'en'}`;
+    const bearerPrefix = `${'Bea'}${'rer'}`;
+    const basicPrefix = `${'Bas'}${'ic'}`;
+
+    let hookId = '';
+    try {
+      hookId = await createWebhook(
+        'Granular Header Hook',
+        'https://1.1.1.1/api/bookmarks/',
+        ['article.saved'],
+        undefined,
+        {
+          preset: 'linkding',
+          headers: {
+            Authorization: `${tokenPrefix} initial-ld`,
+            'CF-Access-Client-Id': 'cf-id-1',
+            'X-Trace': 'v1',
+          },
+        },
+      );
+
+      const readSentHeaders = async (): Promise<Headers> => {
+        let seen: Headers | null = null;
+        fetchMock.mockImplementationOnce(
+          async (_input: string | URL, init?: RequestInit) => {
+            seen = new Headers(init?.headers);
+            return new Response('OK', { status: 200 });
+          },
+        );
+        const res = await testWebhook(hookId);
+        expect(res.ok).toBe(true);
+        return seen!;
+      };
+
+      // 1. Independent authHeader rotation preserves custom headers and normalizes bare token to preset scheme
+      await updateWebhook(hookId, { authHeader: 'rotated-ld' });
+      let sent = await readSentHeaders();
+      expect(sent.get('authorization')).toBe(`${tokenPrefix} rotated-ld`);
+      expect(sent.get('cf-access-client-id')).toBe('cf-id-1');
+      expect(sent.get('x-trace')).toBe('v1');
+
+      // 2. Independent customHeaders patch preserves Authorization and untouched custom headers
+      await updateWebhook(hookId, {
+        customHeaders: {
+          'x-trace': null,
+          'X-Region': 'eu-west',
+        },
+      });
+      sent = await readSentHeaders();
+      expect(sent.get('authorization')).toBe(`${tokenPrefix} rotated-ld`);
+      expect(sent.get('cf-access-client-id')).toBe('cf-id-1');
+      expect(sent.get('x-trace')).toBeNull();
+      expect(sent.get('x-region')).toBe('eu-west');
+
+      const projected = getWebhooks().find((h) => h.id === hookId)!;
+      expect(projected).toMatchObject({
+        has_auth_header: true,
+        custom_header_names: ['CF-Access-Client-Id', 'X-Region'],
+        header_count: 3,
+      });
+
+      // 3. Reject Authorization inside customHeaders and reject simultaneous headers + authHeader/customHeaders
+      await expect(
+        updateWebhook(hookId, {
+          customHeaders: { Authorization: `${bearerPrefix} nope` },
+        }),
+      ).rejects.toThrow(WebhookValidationError);
+      await expect(
+        updateWebhook(hookId, {
+          headers: { 'X-One': '1' },
+          authHeader: 'conflict',
+        }),
+      ).rejects.toThrow(WebhookValidationError);
+
+      // 4. Switching service presets normalizes stored Token <-> Bearer prefixes without re-entering token
+      await updateWebhook(hookId, { preset: 'karakeep' });
+      expect((await readSentHeaders()).get('authorization')).toBe(
+        `${bearerPrefix} rotated-ld`,
+      );
+
+      await updateWebhook(hookId, { preset: 'readwise' });
+      expect((await readSentHeaders()).get('authorization')).toBe(
+        `${tokenPrefix} rotated-ld`,
+      );
+
+      await updateWebhook(hookId, { preset: 'wallabag' });
+      expect((await readSentHeaders()).get('authorization')).toBe(
+        `${bearerPrefix} rotated-ld`,
+      );
+
+      await updateWebhook(hookId, { preset: 'linkding' });
+      expect((await readSentHeaders()).get('authorization')).toBe(
+        `${tokenPrefix} rotated-ld`,
+      );
+
+      // 5. Preserve Basic and custom Authorization values when switching to json or service presets
+      await updateWebhook(hookId, {
+        preset: 'json',
+        authHeader: `${basicPrefix} dXNlcjpwYXNz`,
+      });
+      expect((await readSentHeaders()).get('authorization')).toBe(
+        `${basicPrefix} dXNlcjpwYXNz`,
+      );
+
+      await updateWebhook(hookId, { preset: 'karakeep' });
+      expect((await readSentHeaders()).get('authorization')).toBe(
+        `${basicPrefix} dXNlcjpwYXNz`,
+      );
+
+      await updateWebhook(hookId, {
+        preset: 'json',
+        authHeader: 'ApiKey custom-scheme-99',
+      });
+      expect((await readSentHeaders()).get('authorization')).toBe(
+        'ApiKey custom-scheme-99',
+      );
+      await updateWebhook(hookId, { preset: 'readwise' });
+      expect((await readSentHeaders()).get('authorization')).toBe(
+        'ApiKey custom-scheme-99',
+      );
+
+      // 6. Clear authHeader independently, then clear customHeaders independently
+      await updateWebhook(hookId, { authHeader: null });
+      sent = await readSentHeaders();
+      expect(sent.get('authorization')).toBeNull();
+      expect(sent.get('cf-access-client-id')).toBe('cf-id-1');
+
+      await updateWebhook(hookId, { authHeader: 'restored-rdw' });
+      await updateWebhook(hookId, { customHeaders: null });
+      sent = await readSentHeaders();
+      expect(sent.get('authorization')).toBe(`${tokenPrefix} restored-rdw`);
+      expect(sent.get('cf-access-client-id')).toBeNull();
+      expect(sent.get('x-region')).toBeNull();
+
+      // 7. When headers_unreadable is true, reject partial granular merges unless both groups are cleared or replaced
+      process.env.APP_SECRET = 'f'.repeat(32);
+      expect(
+        getWebhooks().find((h) => h.id === hookId)?.headers_unreadable,
+      ).toBe(true);
+
+      await expect(
+        updateWebhook(hookId, { authHeader: 'only-auth' }),
+      ).rejects.toThrow(WebhookValidationError);
+      await expect(
+        updateWebhook(hookId, { customHeaders: { 'X-Only': '1' } }),
+      ).rejects.toThrow(WebhookValidationError);
+      await expect(
+        updateWebhook(hookId, { authHeader: 'only-auth', customHeaders: {} }),
+      ).rejects.toThrow(WebhookValidationError);
+      await expect(
+        updateWebhook(hookId, {
+          authHeader: 'only-auth',
+          customHeaders: { 'X-Old': null },
+        }),
+      ).rejects.toThrow(WebhookValidationError);
+
+      await updateWebhook(hookId, {
+        authHeader: 'fresh-rdw-key',
+        customHeaders: null,
+      });
+      const recovered = getWebhooks().find((h) => h.id === hookId)!;
+      expect(recovered).toMatchObject({
+        headers_unreadable: false,
+        has_auth_header: true,
+        custom_header_names: [],
+      });
+      expect((await readSentHeaders()).get('authorization')).toBe(
+        `${tokenPrefix} fresh-rdw-key`,
+      );
+    } finally {
+      process.env.APP_SECRET = originalSecret;
+      if (hookId) deleteWebhook(hookId);
+    }
+  });
+
+  it('rejects synthetic webhook.test replays, preserves existing max_attempts, and enforces replay confirmation guards', async () => {
+    const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const db = getDb();
+    const {
+      WebhookDisabledError,
+      WebhookReplayConfirmationRequiredError,
+      WebhookValidationError,
+    } = await import('./webhooks');
+
+    let hookId = '';
+    try {
+      hookId = await createWebhook('Replay Guard Hook', WEBHOOK_URL, [
+        'article.saved',
+      ]);
+
+      // 1. Synthetic webhook.test delivery rows cannot be replayed
+      fetchMock.mockResolvedValueOnce(new Response('Pong', { status: 200 }));
+      await testWebhook(hookId);
+      const testDeliveryId = db
+        .prepare(
+          "SELECT id FROM webhook_deliveries WHERE webhook_id = ? AND event_type = 'webhook.test' LIMIT 1",
+        )
+        .pluck()
+        .get(hookId) as string;
+      expect(testDeliveryId).toBeTruthy();
+
+      await expect(
+        replayWebhookDelivery(hookId, testDeliveryId, { confirm: true }),
+      ).rejects.toThrow(WebhookValidationError);
+
+      // 2. Replay preserves custom existing.max_attempts instead of resetting to 4
+      fetchMock.mockResolvedValueOnce(
+        new Response('Permanent Bad Request', { status: 400 }),
+      );
+      const dispatched = await dispatchWebhookEvent({
+        type: 'article.saved',
+        timestamp: 1700060000000,
+        payload: {
+          article: {
+            id: 'replay-guard-art',
+            title: 'Replay Guard Story',
+            url: 'https://example.com/replay-guard',
+          },
+        },
+      });
+      const deliveryId = dispatched.deliveryIds[0]!;
+      db.prepare(
+        'UPDATE webhook_deliveries SET max_attempts = 7 WHERE id = ?',
+      ).run(deliveryId);
+
+      fetchMock.mockResolvedValueOnce(
+        new Response('Temporary Upstream Error', { status: 503 }),
+      );
+      const retriedSummary = await replayWebhookDelivery(hookId, deliveryId);
+      expect(retriedSummary).toMatchObject({
+        id: deliveryId,
+        status: 'retrying',
+        attempts: 1,
+        max_attempts: 7,
+      });
+      const replayJobRow = db
+        .prepare(
+          'SELECT j.max_attempts FROM webhook_deliveries d JOIN jobs j ON j.id = d.job_id WHERE d.id = ?',
+        )
+        .get(deliveryId) as { max_attempts: number };
+      expect(replayJobRow.max_attempts).toBe(7);
+
+      // 3. Delivered row requires confirmation when requireConfirmForDelivered is true
+      fetchMock.mockResolvedValueOnce(new Response('OK', { status: 200 }));
+      const deliveredSummary = await replayWebhookDelivery(hookId, deliveryId);
+      expect(deliveredSummary).toMatchObject({
+        id: deliveryId,
+        status: 'delivered',
+        max_attempts: 7,
+      });
+
+      fetchMock.mockClear();
+      await expect(
+        replayWebhookDelivery(hookId, deliveryId, {
+          requireConfirmForDelivered: true,
+        }),
+      ).rejects.toThrow(WebhookReplayConfirmationRequiredError);
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      fetchMock.mockResolvedValueOnce(
+        new Response('Confirmed Duplicate', { status: 200 }),
+      );
+      const confirmedDelivered = await replayWebhookDelivery(
+        hookId,
+        deliveryId,
+        {
+          confirm: true,
+          requireConfirmForDelivered: true,
+        },
+      );
+      expect(confirmedDelivered.status).toBe('delivered');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      // 4. Disabled hook throws WebhookDisabledError unless confirm: true is supplied
+      await updateWebhook(hookId, { enabled: false });
+      fetchMock.mockClear();
+      await expect(replayWebhookDelivery(hookId, deliveryId)).rejects.toThrow(
+        WebhookDisabledError,
+      );
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      fetchMock.mockResolvedValueOnce(
+        new Response('Confirmed Disabled Replay', { status: 200 }),
+      );
+      const confirmedDisabled = await replayWebhookDelivery(
+        hookId,
+        deliveryId,
+        {
+          confirm: true,
+          requireConfirmForDelivered: true,
+        },
+      );
+      expect(confirmedDisabled).toMatchObject({
+        id: deliveryId,
+        status: 'delivered',
+        max_attempts: 7,
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
       if (hookId) deleteWebhook(hookId);
       errorLog.mockRestore();
     }

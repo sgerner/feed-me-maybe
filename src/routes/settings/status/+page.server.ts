@@ -1,7 +1,9 @@
 import type { PageServerLoad } from './$types';
+import { extractRedirectTargetUrlFromError } from '#lib/redirect-banner.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import { redactSecrets } from '#lib/server/ai/redact.ts';
 import { inspectStoredFeedSecrets } from '#lib/server/feed-auth.ts';
+import { redactUrlCredentials } from '#lib/server/opml.ts';
 import {
   isJevConfigured,
   isRankingProviderConfigured,
@@ -15,6 +17,10 @@ import {
   JEV_PROCESS_JOB_TYPE,
   WEBHOOK_DELIVER_JOB_TYPE,
 } from '#lib/server/feed/job-queue.ts';
+import {
+  sqlCrawlJobArticleIdExpr,
+  sqlRetryableFailedCrawlWhereClause,
+} from '#lib/server/feed/crawl-eligibility.ts';
 import { sanitizeErrorDetails } from '#lib/server/logging.ts';
 import { getWebhooks } from '#lib/server/webhooks.ts';
 
@@ -96,6 +102,38 @@ export const load: PageServerLoad = async ({ locals }) => {
   const aiCooldownUntil = aiCooldownRaw > now ? aiCooldownRaw : null;
   const jevCooldownUntil = jevCooldownRaw > now ? jevCooldownRaw : null;
 
+  const credentialFeedRows = db
+    .prepare(
+      `SELECT id, title, enabled, poll_suspended_reason, auth_password, cookie_header
+       FROM feeds
+       WHERE COALESCE(auth_password, '') != '' OR COALESCE(cookie_header, '') != ''
+       ORDER BY updated_at DESC, id`,
+    )
+    .all() as Array<{
+    id: string;
+    title: string | null;
+    enabled: number;
+    poll_suspended_reason: string | null;
+    auth_password: string | null;
+    cookie_header: string | null;
+  }>;
+  const unreadableCredentialFeeds = credentialFeedRows.flatMap((row) => {
+    const inspected = inspectStoredFeedSecrets(row);
+    if (!inspected.hasUnreadableSecret) return [];
+    return [
+      {
+        id: row.id,
+        title: row.title || '',
+        enabled: Boolean(row.enabled),
+        poll_suspended_reason: row.poll_suspended_reason || null,
+        auth_password_unreadable: inspected.authPasswordUnreadable,
+        cookie_header_unreadable: inspected.cookieHeaderUnreadable,
+        error: inspected.unreadableError || '',
+      },
+    ];
+  });
+  const unreadableFeedIds = unreadableCredentialFeeds.map((row) => row.id);
+
   const crawlCountsRow = db
     .prepare(
       `SELECT
@@ -119,32 +157,17 @@ export const load: PageServerLoad = async ({ locals }) => {
       `SELECT COUNT(DISTINCT a.id) AS count
        FROM jobs j
        JOIN articles a
-         ON a.id = CASE WHEN json_valid(j.payload) = 1 THEN json_extract(j.payload, '$.articleId') END
+         ON a.id = ${sqlCrawlJobArticleIdExpr('j')}
        JOIN feeds f ON f.id = a.feed_id
-       WHERE j.type = ?
-         AND j.status = 'failed'
-         AND f.enabled = 1
-         AND (COALESCE(f.fetch_full_text, 0) = 1 OR COALESCE(TRIM(f.css_selector), '') != '')
-         AND COALESCE(a.read, 0) = 0
-         AND COALESCE(a.hidden, 0) = 0
-         AND COALESCE(a.rejected, 0) = 0
-         AND COALESCE(a.thumbs_down, 0) = 0
-         AND a.cleared_at IS NULL
-         AND (COALESCE(a.saved, 0) = 0 OR COALESCE(a.body_origin, 'empty') IN ('empty', 'summary'))
-         AND COALESCE(a.body_origin, 'empty') != 'crawled'
-         AND (
-           COALESCE(a.body_origin, 'empty') IN ('empty', 'summary')
-           OR COALESCE(TRIM(f.css_selector), '') != ''
-         )
-         AND NOT EXISTS (
-           SELECT 1 FROM jobs active
-           WHERE active.type = ?
-             AND active.status IN ('queued', 'processing')
-             AND CASE WHEN json_valid(active.payload) = 1
-                      THEN json_extract(active.payload, '$.articleId') END = a.id
-         )`,
+       WHERE ${sqlRetryableFailedCrawlWhereClause({
+         jobAlias: 'j',
+         articleAlias: 'a',
+         feedAlias: 'f',
+         includePermanent: true,
+         excludeFeedCount: unreadableFeedIds.length,
+       })}`,
     )
-    .get(ARTICLE_CRAWL_JOB_TYPE, ARTICLE_CRAWL_JOB_TYPE) as
+    .get(ARTICLE_CRAWL_JOB_TYPE, ...unreadableFeedIds) as
     { count?: number | null } | undefined;
   const recentCrawlFailureRows = db
     .prepare(
@@ -390,7 +413,7 @@ export const load: PageServerLoad = async ({ locals }) => {
     error_count: number;
     last_http_status: number | null;
   }>;
-  const suspendedFeeds = db
+  const rawSuspendedFeeds = db
     .prepare(
       `SELECT id, title, url, last_error, error_count, poll_suspended_reason, last_http_status, redirected_from_url
      FROM feeds
@@ -408,35 +431,66 @@ export const load: PageServerLoad = async ({ locals }) => {
     last_http_status: number | null;
     redirected_from_url: string | null;
   }>;
-  const credentialFeedRows = db
-    .prepare(
-      `SELECT id, title, enabled, poll_suspended_reason, auth_password, cookie_header
-       FROM feeds
-       WHERE COALESCE(auth_password, '') != '' OR COALESCE(cookie_header, '') != ''
-       ORDER BY updated_at DESC, id`,
-    )
-    .all() as Array<{
-    id: string;
-    title: string | null;
-    enabled: number;
-    poll_suspended_reason: string | null;
-    auth_password: string | null;
-    cookie_header: string | null;
-  }>;
-  const unreadableCredentialFeeds = credentialFeedRows.flatMap((row) => {
-    const inspected = inspectStoredFeedSecrets(row);
-    if (!inspected.hasUnreadableSecret) return [];
-    return [
-      {
-        id: row.id,
-        title: row.title || '',
-        enabled: Boolean(row.enabled),
-        poll_suspended_reason: row.poll_suspended_reason || null,
-        auth_password_unreadable: inspected.authPasswordUnreadable,
-        cookie_header_unreadable: inspected.cookieHeaderUnreadable,
-        error: inspected.unreadableError || '',
-      },
-    ];
+  const suspendedTargetUrls = Array.from(
+    new Set(
+      rawSuspendedFeeds
+        .map((row) => extractRedirectTargetUrlFromError(row.last_error))
+        .filter((value): value is string => Boolean(value)),
+    ),
+  );
+  const collidingFeedsByUrl = new Map<
+    string,
+    Array<{ id: string; title: string; url: string }>
+  >();
+  if (suspendedTargetUrls.length > 0) {
+    const targetPlaceholders = suspendedTargetUrls.map(() => '?').join(', ');
+    const matchingFeeds = db
+      .prepare(
+        `SELECT id, title, url, redirected_from_url
+         FROM feeds
+         WHERE url IN (${targetPlaceholders})
+            OR redirected_from_url IN (${targetPlaceholders})
+         ORDER BY id ASC`,
+      )
+      .all(...suspendedTargetUrls, ...suspendedTargetUrls) as Array<{
+      id: string;
+      title: string | null;
+      url: string;
+      redirected_from_url?: string | null;
+    }>;
+    for (const match of Array.isArray(matchingFeeds) ? matchingFeeds : []) {
+      const cleanUrl = redactUrlCredentials(match.url);
+      const entry = {
+        id: match.id,
+        title: match.title || cleanUrl,
+        url: cleanUrl,
+      };
+      const urlList = collidingFeedsByUrl.get(match.url) ?? [];
+      urlList.push(entry);
+      collidingFeedsByUrl.set(match.url, urlList);
+      if (
+        match.redirected_from_url &&
+        match.redirected_from_url !== match.url
+      ) {
+        const redirList =
+          collidingFeedsByUrl.get(match.redirected_from_url) ?? [];
+        redirList.push(entry);
+        collidingFeedsByUrl.set(match.redirected_from_url, redirList);
+      }
+    }
+  }
+  const suspendedFeeds = rawSuspendedFeeds.map((row) => {
+    const redirectTargetUrl = extractRedirectTargetUrlFromError(row.last_error);
+    const collidingFeed = redirectTargetUrl
+      ? ((collidingFeedsByUrl.get(redirectTargetUrl) ?? []).find(
+          (candidate) => candidate.id !== row.id,
+        ) ?? null)
+      : null;
+    return {
+      ...row,
+      redirect_target_url: redirectTargetUrl,
+      colliding_feed: collidingFeed,
+    };
   });
   const recentJobs = (
     db

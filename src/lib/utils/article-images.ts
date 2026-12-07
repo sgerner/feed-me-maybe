@@ -17,12 +17,15 @@ type ArticleImageSource = 'hero' | 'content';
 
 export type ArticleImage = {
   src: string;
+  fallbackSrc?: string;
   alt: string;
   caption?: string;
   linkHref?: string;
   matchUrls: string[];
   source: ArticleImageSource;
 };
+
+export type ArticleImageItem = ArticleImage;
 
 const NON_CONTENT_TAGS = new Set([
   'script',
@@ -221,7 +224,7 @@ function normalizeLinkUrl(
   return normalizeDecodedLinkUrl(decodeHtmlEntities(candidate), baseUrl);
 }
 
-function isImageTargetUrl(url: string): boolean {
+export function isImageTargetUrl(url: string): boolean {
   try {
     const parsed = new URL(url, 'https://example.invalid');
     let pathname = parsed.pathname;
@@ -814,6 +817,7 @@ type RankedSourceOption = {
 
 type ExtractedCandidate = {
   src: string;
+  fallbackSrc?: string;
   alt: string;
   caption?: string;
   linkHref?: string;
@@ -926,8 +930,14 @@ function scanHtmlCandidates(
 
     for (const image of ctx.images) {
       if (upgradeToHref && linkUrl) {
+        const inlineSrc = image.fallbackSrc ?? image.src;
         image.matchUrls = uniqueUrls([linkUrl, ...image.matchUrls]);
         image.src = linkUrl;
+        if (inlineSrc && inlineSrc !== linkUrl) {
+          image.fallbackSrc = inlineSrc;
+        } else {
+          delete image.fallbackSrc;
+        }
         image.upgradedFromLink = true;
       } else if (linkUrl) {
         image.linkHref = linkUrl;
@@ -1295,6 +1305,9 @@ function scanHtmlCandidates(
 
       const candidate: ExtractedCandidate = {
         src: bestSrc,
+        ...(normalizedImgSrc && normalizedImgSrc !== bestSrc
+          ? { fallbackSrc: normalizedImgSrc }
+          : {}),
         alt: attrs.alt ?? '',
         matchUrls,
       };
@@ -1603,6 +1616,9 @@ function scanMarkdownCandidatesFromCleanedText(
               linkUrl && isImageTargetUrl(linkUrl)
                 ? {
                     src: linkUrl,
+                    ...(normalizedImg !== linkUrl
+                      ? { fallbackSrc: normalizedImg }
+                      : {}),
                     alt: decodeHtmlEntities(rawAlt),
                     matchUrls: uniqueUrls([linkUrl, normalizedImg]),
                     upgradedFromLink: true,
@@ -1758,7 +1774,31 @@ export function extractArticleImages(options: {
           Boolean(candidate.upgradedFromLink),
         )
       ) {
+        const prevInlineSrc =
+          existing.fallbackSrc ??
+          (existing.source === 'content' ? existing.src : undefined);
         existing.src = candidate.src;
+        const nextFallback =
+          candidate.fallbackSrc && candidate.fallbackSrc !== existing.src
+            ? candidate.fallbackSrc
+            : prevInlineSrc && prevInlineSrc !== existing.src
+              ? prevInlineSrc
+              : undefined;
+        if (nextFallback) {
+          existing.fallbackSrc = nextFallback;
+        } else {
+          delete existing.fallbackSrc;
+        }
+      } else if (!existing.fallbackSrc) {
+        const inlineFallback =
+          candidate.fallbackSrc && candidate.fallbackSrc !== existing.src
+            ? candidate.fallbackSrc
+            : source === 'content' && candidate.src !== existing.src
+              ? candidate.src
+              : undefined;
+        if (inlineFallback) {
+          existing.fallbackSrc = inlineFallback;
+        }
       }
       if (!existing.alt && candidate.alt) {
         existing.alt = candidate.alt;
@@ -1778,6 +1818,9 @@ export function extractArticleImages(options: {
 
     const image: ArticleImage = {
       src: candidate.src,
+      ...(candidate.fallbackSrc && candidate.fallbackSrc !== candidate.src
+        ? { fallbackSrc: candidate.fallbackSrc }
+        : {}),
       alt: candidate.alt,
       ...(candidate.caption ? { caption: candidate.caption } : {}),
       ...(candidate.linkHref ? { linkHref: candidate.linkHref } : {}),

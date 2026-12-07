@@ -26,14 +26,13 @@ import {
   type WeeklyDigestArticleContext,
 } from '#lib/server/ai/digest-prompts.ts';
 import type { FeedArticleRow } from '#lib/server/feed/articles.ts';
-import {
-  getExplicitlyHiddenArticleIds,
-  hasExplicitHide,
-} from '#lib/server/preferences.ts';
+import { getPureHideOnOpenArticleIds } from '#lib/server/history.ts';
 import {
   rankingOrderExpression,
   rankingScoreExpression,
 } from '#lib/server/ranking.ts';
+import { getRankingFeedbackRevision } from '#lib/server/ranking-freshness.ts';
+import { getRankingProviderSnapshot } from '#lib/server/ranking-provider.ts';
 import {
   DEFAULT_OFFLINE_LIMITS,
   type OfflineDigest,
@@ -525,11 +524,9 @@ export function deduplicateDigestArticles(
   for (const article of ordered) {
     const artUrls = canonicalCoverageUrls(article);
     let urlMatchIdx = Infinity;
-    for (const artUrl of artUrls) {
-      const matchedIdx = firstClusterByUrl.get(artUrl);
-      if (matchedIdx !== undefined && matchedIdx < urlMatchIdx) {
-        urlMatchIdx = matchedIdx;
-      }
+    for (const url of artUrls) {
+      const idx = firstClusterByUrl.get(url);
+      if (idx !== undefined && idx < urlMatchIdx) urlMatchIdx = idx;
     }
     const artTokens = articleTitleTokens(article.title);
 
@@ -573,10 +570,8 @@ export function deduplicateDigestArticles(
       feedIds: [article.feed_id],
     });
     repTokenSizes.push(artTokens.size);
-    for (const artUrl of artUrls) {
-      if (!firstClusterByUrl.has(artUrl)) {
-        firstClusterByUrl.set(artUrl, nextIdx);
-      }
+    for (const url of artUrls) {
+      if (!firstClusterByUrl.has(url)) firstClusterByUrl.set(url, nextIdx);
     }
     if (artTokens.size >= 3) {
       for (const token of artTokens) {
@@ -658,6 +653,17 @@ function formatWindowLabel(timestamp: number): string {
   }).format(new Date(timestamp));
 }
 
+const DIGEST_SCORE_BUCKET_SIZE = 10;
+const DIGEST_SCORE_MAX_BUCKET = 90;
+
+function quantizeDigestScoreBucket(score: number): number {
+  if (!Number.isFinite(score)) return 0;
+  const bucket =
+    Math.floor(Math.round(score) / DIGEST_SCORE_BUCKET_SIZE) *
+    DIGEST_SCORE_BUCKET_SIZE;
+  return Math.min(DIGEST_SCORE_MAX_BUCKET, Math.max(0, bucket));
+}
+
 function hashArticles(
   articles: FeedArticleRow[],
   clusters: ReadonlyMap<string, DigestCluster>,
@@ -666,11 +672,26 @@ function hashArticles(
   windowEndLabel: string,
   aiConfigSignature: string,
   scope?: DigestScope,
+  referenceNow?: number,
 ): string {
+  const scoreById = new Map<string, number>();
+  for (const article of articles) {
+    scoreById.set(article.id, scoreArticle(article, referenceNow));
+  }
+  const topCandidateIds = [...articles]
+    .sort(
+      (a, b) =>
+        (scoreById.get(b.id) ?? 0) - (scoreById.get(a.id) ?? 0) ||
+        getArticleTime(b) - getArticleTime(a) ||
+        a.id.localeCompare(b.id),
+    )
+    .map((article) => article.id);
+
   const canonicalArticles = [...articles]
     .sort((a, b) => a.id.localeCompare(b.id))
     .map((article) => {
       const cluster = clusters.get(article.id);
+      const score = scoreById.get(article.id) ?? 0;
       return {
         id: article.id,
         feedId: article.feed_id,
@@ -685,6 +706,9 @@ function hashArticles(
         publishedAt: article.published_at ?? '',
         read: Boolean(article.read),
         saved: Boolean(article.saved),
+        thumbs_up: Boolean(article.thumbs_up),
+        boosted: Boolean(article.boosted),
+        scoreBucket: quantizeDigestScoreBucket(score),
         clusterId: cluster?.id ?? article.id,
         clusterArticleIds: cluster ? [...cluster.articleIds] : [article.id],
         clusterFeedIds: cluster ? [...cluster.feedIds] : [article.feed_id],
@@ -704,6 +728,7 @@ function hashArticles(
         aiConfigSignature,
         ...(cleanCategory ? { category: cleanCategory } : {}),
         ...(cleanFeedId ? { feedId: cleanFeedId } : {}),
+        topCandidateIds,
         articles: canonicalArticles,
       }),
     )
@@ -762,6 +787,8 @@ function getAiCacheState(
   const normalizedBaseUrl = (config?.custom_base_url ?? '')
     .trim()
     .replace(/\/+$/, '');
+  const rankingProvider = getRankingProviderSnapshot(db);
+  const rankingFeedbackRevision = getRankingFeedbackRevision(db);
   const revision = parseAiConfigRevision(settingsRow?.ai_config_revision);
   const configRevision = `r${revision}-${crypto
     .createHash('sha256')
@@ -787,6 +814,9 @@ function getAiCacheState(
       provider_id: config?.provider_id ?? '',
       model_id: config?.model_id ?? '',
       custom_base_url: normalizedBaseUrl,
+      ranking_provider: rankingProvider.provider,
+      ranking_provider_revision: rankingProvider.revision,
+      ranking_feedback_revision: rankingFeedbackRevision,
     }),
     configRevision,
   };
@@ -2405,13 +2435,14 @@ function selectHeuristicMissedStories(
   return [...unread, ...read].slice(0, 2);
 }
 
-function getWindowExplicitlyHiddenArticleIds(
+function getWindowPureHideOnOpenArticleIds(
   windowArticles: DigestArticleRow[],
   db?: ReturnType<typeof getDb>,
 ): Set<string> {
   const candidateIds: string[] = [];
   for (const article of windowArticles) {
     if (
+      !article.cleared_at &&
       !article.thumbs_down &&
       !article.rejected &&
       article.hidden &&
@@ -2420,29 +2451,29 @@ function getWindowExplicitlyHiddenArticleIds(
       candidateIds.push(article.id);
     }
   }
-  return getExplicitlyHiddenArticleIds(candidateIds, db);
+  return getPureHideOnOpenArticleIds(candidateIds, db);
 }
 
 function getInclusionCounts(
   windowArticles: DigestArticleRow[],
   eligibleArticles: DigestArticleRow[],
   representativeCount: number,
-  explicitlyHiddenIds?: ReadonlySet<string>,
+  pureHideOnOpenIds?: ReadonlySet<string>,
 ): DigestInclusionCounts {
+  const resolvedPureHideOnOpenIds =
+    pureHideOnOpenIds ?? getWindowPureHideOnOpenArticleIds(windowArticles);
   const excludedArticles = windowArticles.length - eligibleArticles.length;
   let excludedThumbsDown = 0;
   let excludedRejected = 0;
   let excludedHiddenUnread = 0;
 
   for (const article of windowArticles) {
+    if (article.cleared_at) continue;
     if (article.thumbs_down) excludedThumbsDown += 1;
     else if (article.rejected) excludedRejected += 1;
     else if (
       article.hidden &&
-      (!article.read ||
-        (explicitlyHiddenIds
-          ? explicitlyHiddenIds.has(article.id)
-          : hasExplicitHide(article.id)))
+      (!article.read || !resolvedPureHideOnOpenIds.has(article.id))
     )
       excludedHiddenUnread += 1;
   }
@@ -2670,7 +2701,7 @@ function queryWindowArticles(
 
 function filterEligibleArticles(
   windowArticles: DigestArticleRow[],
-  explicitlyHiddenIds: ReadonlySet<string>,
+  pureHideOnOpenIds: ReadonlySet<string>,
 ): DigestArticleRow[] {
   return windowArticles.filter(
     (article) =>
@@ -2678,7 +2709,7 @@ function filterEligibleArticles(
       !article.thumbs_down &&
       !article.rejected &&
       (!article.hidden ||
-        (Boolean(article.read) && !explicitlyHiddenIds.has(article.id))),
+        (Boolean(article.read) && pureHideOnOpenIds.has(article.id))),
   );
 }
 
@@ -2698,8 +2729,8 @@ function projectDigestArticle(
     id: article.id,
     feed_id: article.feed_id,
     url: article.url,
-    external_url: article.external_url ?? null,
-    comments_url: article.comments_url ?? null,
+    external_url: article.external_url || null,
+    comments_url: article.comments_url || null,
     title: article.title,
     author: article.author ?? null,
     summary: clipPlainText(
@@ -2880,7 +2911,7 @@ function hydrateSnapshotDigest(
 
   let windowArticles: DigestArticleRow[];
   let allArticles: DigestArticleRow[];
-  let explicitlyHiddenIds: ReadonlySet<string>;
+  let pureHideOnOpenIds: ReadonlySet<string>;
   let preserveOrder = false;
 
   if (Array.isArray(snapshot.articleIds)) {
@@ -2890,7 +2921,7 @@ function hydrateSnapshotDigest(
     if (uniqueIds.length === 0) {
       windowArticles = [];
       allArticles = [];
-      explicitlyHiddenIds = new Set();
+      pureHideOnOpenIds = new Set();
     } else {
       const rows: DigestArticleRow[] = [];
       for (
@@ -2903,34 +2934,28 @@ function hydrateSnapshotDigest(
         const chunkRows = (
           db
             .prepare(
-              `${buildFeedArticleSelect()} WHERE a.id IN (${placeholders})`,
+              `${buildFeedArticleSelect()} WHERE f.enabled = 1 AND a.id IN (${placeholders})`,
             )
             .all(...chunk) as DigestQueryArticleRow[]
         ).map(normalizeDigestArticleRow);
         rows.push(...chunkRows);
       }
       const orderIndex = new Map(uniqueIds.map((id, idx) => [id, idx]));
-      allArticles = rows.sort(
+      windowArticles = rows.sort(
         (a, b) =>
           (orderIndex.get(a.id) ?? Number.MAX_SAFE_INTEGER) -
           (orderIndex.get(b.id) ?? Number.MAX_SAFE_INTEGER),
       );
-      windowArticles = allArticles;
-      explicitlyHiddenIds = getWindowExplicitlyHiddenArticleIds(
-        windowArticles,
-        db,
-      );
+      pureHideOnOpenIds = getWindowPureHideOnOpenArticleIds(windowArticles, db);
+      allArticles = filterEligibleArticles(windowArticles, pureHideOnOpenIds);
     }
   } else {
     windowArticles = queryWindowArticles(db, windowStart, windowEnd, {
       category: snapshot.category,
       feedId: snapshot.feedId,
     });
-    explicitlyHiddenIds = getWindowExplicitlyHiddenArticleIds(
-      windowArticles,
-      db,
-    );
-    allArticles = filterEligibleArticles(windowArticles, explicitlyHiddenIds);
+    pureHideOnOpenIds = getWindowPureHideOnOpenArticleIds(windowArticles, db);
+    allArticles = filterEligibleArticles(windowArticles, pureHideOnOpenIds);
   }
 
   let clusters: DigestCluster[];
@@ -2957,7 +2982,7 @@ function hydrateSnapshotDigest(
     windowArticles,
     allArticles,
     representativeCount,
-    explicitlyHiddenIds,
+    pureHideOnOpenIds,
   );
   const aiGenerated = isPreservedAiCachePayload({
     signature: snapshot.signature,
@@ -3124,20 +3149,17 @@ export async function getWeeklyDigestArticles(
   const windowStart = now - windowDays * DAY_MS;
   const windowEnd = now;
   const windowArticles = queryWindowArticles(db, windowStart, windowEnd, scope);
-  const explicitlyHiddenIds = getWindowExplicitlyHiddenArticleIds(
+  const pureHideOnOpenIds = getWindowPureHideOnOpenArticleIds(
     windowArticles,
     db,
   );
-  const allArticles = filterEligibleArticles(
-    windowArticles,
-    explicitlyHiddenIds,
-  );
+  const allArticles = filterEligibleArticles(windowArticles, pureHideOnOpenIds);
   const { representatives, clusters } = deduplicateDigestArticles(allArticles);
   const inclusionCounts = getInclusionCounts(
     windowArticles,
     allArticles,
     representatives.length,
-    explicitlyHiddenIds,
+    pureHideOnOpenIds,
   );
   const isEmptyWindow = allArticles.length === 0;
   const windowStartLabel = formatWindowLabel(windowStart);
@@ -3160,6 +3182,7 @@ export async function getWeeklyDigestArticles(
     windowEndLabel,
     aiState.signature,
     scope,
+    now,
   );
   const activeCacheKey = cacheKey(windowDays, scope);
   const cacheEntry = forceRefresh ? null : loadCache(db, activeCacheKey);
@@ -3888,7 +3911,8 @@ function loadOfflineHistoryCandidates(
  * hydrating full article projections only for retained offline rows.
  */
 export function getCachedOfflineDigests(
-  limit = DEFAULT_OFFLINE_LIMITS.digests,
+  limit: number = DEFAULT_OFFLINE_LIMITS.digests,
+  _options?: { now?: number },
 ): OfflineDigest[] {
   const maxDigests = Math.max(0, Math.floor(limit));
   if (maxDigests === 0) return [];
@@ -4233,23 +4257,23 @@ export function getCachedOfflineDigests(
     flushPendingStatsIds();
   };
 
-  const explicitlyHiddenById = new Map<string, boolean>();
-  const ensureExplicitlyHiddenLoaded = (
+  const pureHideOnOpenById = new Map<string, boolean>();
+  const ensurePureHideOnOpenLoaded = (
     candidateIds: readonly string[],
   ): void => {
     const unchecked: string[] = [];
     for (const id of candidateIds) {
-      if (!explicitlyHiddenById.has(id)) {
+      if (!pureHideOnOpenById.has(id)) {
         unchecked.push(id);
       }
     }
     if (unchecked.length === 0) return;
     for (const id of unchecked) {
-      explicitlyHiddenById.set(id, false);
+      pureHideOnOpenById.set(id, false);
     }
-    const matched = getExplicitlyHiddenArticleIds(unchecked, db);
+    const matched = getPureHideOnOpenArticleIds(unchecked, db);
     for (const id of matched) {
-      explicitlyHiddenById.set(id, true);
+      pureHideOnOpenById.set(id, true);
     }
   };
 
@@ -4381,9 +4405,9 @@ export function getCachedOfflineDigests(
     if (totalArticles === 0) return null;
 
     if (hiddenReadCandidates.length > 0) {
-      ensureExplicitlyHiddenLoaded(hiddenReadCandidates);
+      ensurePureHideOnOpenLoaded(hiddenReadCandidates);
       for (const id of hiddenReadCandidates) {
-        if (explicitlyHiddenById.get(id)) {
+        if (!pureHideOnOpenById.get(id)) {
           excludedHiddenUnread += 1;
         }
       }
@@ -5024,12 +5048,13 @@ export function getCachedDigestNeighbors(
   const resolveWindowInteractions = (
     windowArticles: DigestArticleRow[],
   ): {
-    explicitlyHiddenIds: Set<string>;
+    pureHideOnOpenIds: Set<string>;
     targetLastOpenTs: number | null;
   } => {
     const candidateIds: string[] = [];
     for (const article of windowArticles) {
       if (
+        !article.cleared_at &&
         !article.thumbs_down &&
         !article.rejected &&
         article.hidden &&
@@ -5045,7 +5070,7 @@ export function getCachedDigestNeighbors(
 
     if (!needTargetOpen) {
       return {
-        explicitlyHiddenIds: getExplicitlyHiddenArticleIds(candidateIds, db),
+        pureHideOnOpenIds: getPureHideOnOpenArticleIds(candidateIds, db),
         targetLastOpenTs: resolvedTargetLastOpenTs ?? null,
       };
     }
@@ -5062,7 +5087,11 @@ export function getCachedDigestNeighbors(
                  COALESCE(json_extract(
                    CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END,
                    '$.auto'
-                 ), 0) AS is_auto
+                 ), 0) AS is_auto,
+                 COALESCE(json_extract(
+                   CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END,
+                   '$.reason'
+                 ), '') AS reason
           FROM user_interactions ui
           WHERE ui.article_id IN (SELECT value FROM json_each(?))
             AND ui.interaction_type IN ('open', 'hide', 'unhide', 'restore', 'unreject', 'boost')
@@ -5071,7 +5100,7 @@ export function getCachedDigestNeighbors(
               '$.undone_at'
             ), 0) = 0
         ),
-        ranked AS (
+        ranked_non_auto AS (
           SELECT article_id,
                  interaction_type,
                  ROW_NUMBER() OVER (
@@ -5081,10 +5110,28 @@ export function getCachedDigestNeighbors(
           FROM active
           WHERE interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
             AND (interaction_type != 'hide' OR is_auto = 0)
+        ),
+        ranked_all AS (
+          SELECT article_id,
+                 interaction_type,
+                 is_auto,
+                 reason,
+                 ROW_NUMBER() OVER (
+                   PARTITION BY article_id
+                   ORDER BY timestamp DESC, ui_rowid DESC
+                 ) AS rn
+          FROM active
+          WHERE interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
         )
-        SELECT 'hidden' AS kind, article_id AS id, NULL AS ts
-        FROM ranked
-        WHERE rn = 1 AND interaction_type = 'hide'
+        SELECT 'pure_open_hide' AS kind, ra.article_id AS id, NULL AS ts
+        FROM ranked_all ra
+        LEFT JOIN ranked_non_auto rna
+          ON rna.article_id = ra.article_id AND rna.rn = 1
+        WHERE ra.rn = 1
+          AND ra.interaction_type = 'hide'
+          AND ra.is_auto = 1
+          AND ra.reason = 'hide_on_open'
+          AND COALESCE(rna.interaction_type, '') != 'hide'
         UNION ALL
         SELECT 'open' AS kind, ? AS id, MAX(timestamp) AS ts
         FROM active
@@ -5092,22 +5139,22 @@ export function getCachedDigestNeighbors(
       `,
       )
       .all(JSON.stringify(queryIds), articleId, articleId) as Array<{
-      kind: 'hidden' | 'open';
+      kind: 'pure_open_hide' | 'open';
       id: string;
       ts: number | null;
     }>;
 
-    const explicitlyHiddenIds = new Set<string>();
+    const pureHideOnOpenIds = new Set<string>();
     let targetOpenTs: number | null = null;
     for (const row of rows) {
-      if (row.kind === 'hidden' && candidateIdSet.has(row.id)) {
-        explicitlyHiddenIds.add(row.id);
+      if (row.kind === 'pure_open_hide' && candidateIdSet.has(row.id)) {
+        pureHideOnOpenIds.add(row.id);
       } else if (row.kind === 'open') {
         targetOpenTs = row.ts ?? null;
       }
     }
     resolvedTargetLastOpenTs = targetOpenTs;
-    return { explicitlyHiddenIds, targetLastOpenTs: targetOpenTs };
+    return { pureHideOnOpenIds, targetLastOpenTs: targetOpenTs };
   };
 
   const compareDigestAnchor = (
@@ -5187,12 +5234,12 @@ export function getCachedDigestNeighbors(
         .prepare(liveSelect)
         .all(windowStart, windowEnd, ...scopeParams) as DigestQueryArticleRow[]
     ).map(normalizeDigestArticleRow);
-    const { explicitlyHiddenIds, targetLastOpenTs } =
+    const { pureHideOnOpenIds, targetLastOpenTs } =
       resolveWindowInteractions(liveWindowArticles);
 
     const allArticles = filterEligibleArticles(
       liveWindowArticles,
-      explicitlyHiddenIds,
+      pureHideOnOpenIds,
     );
 
     const targetIsLive = allArticles.some(

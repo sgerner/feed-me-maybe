@@ -6,16 +6,38 @@
   let platform = $state<'ios' | 'android' | 'other'>('other');
   let deferredPrompt = $state<any>(null);
 
+  function readDismissedFlag(): boolean {
+    try {
+      return (
+        typeof localStorage !== 'undefined' &&
+        Boolean(localStorage.getItem('pwa-banner-dismissed'))
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  function persistDismissedFlag(): void {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem('pwa-banner-dismissed', 'true');
+      }
+    } catch {
+      // Ignore storage exceptions in private or sandboxed browser contexts.
+    }
+  }
+
   onMount(() => {
     // Check if already dismissed
-    const dismissed = localStorage.getItem('pwa-banner-dismissed');
-    if (dismissed) return;
+    if (readDismissedFlag()) return;
 
     // Check if already in standalone mode
     const isStandalone =
-      window.matchMedia('(display-mode: standalone)').matches ||
-      (window.navigator as Navigator & { standalone?: boolean }).standalone ||
-      document.referrer.includes('android-app://');
+      Boolean(window.matchMedia?.('(display-mode: standalone)')?.matches) ||
+      Boolean(
+        (window.navigator as Navigator & { standalone?: boolean }).standalone,
+      ) ||
+      Boolean(document.referrer?.includes('android-app://'));
 
     if (isStandalone) return;
 
@@ -24,23 +46,38 @@
     const isIOS = /iPad|iPhone|iPod/.test(ua);
     const isAndroid = /Android/.test(ua);
 
+    let iosTimer: ReturnType<typeof setTimeout> | null = null;
+    const handleBeforeInstallPrompt = (e: Event) => {
+      // Prevent the mini-infobar from appearing on mobile
+      e.preventDefault();
+      // Stash the event so it can be triggered later.
+      deferredPrompt = e;
+      // Show our custom banner
+      showBanner = true;
+    };
+
     if (isIOS) {
       platform = 'ios';
       // Wait a bit before showing on iOS to not be too intrusive
-      setTimeout(() => {
+      iosTimer = setTimeout(() => {
+        iosTimer = null;
         showBanner = true;
       }, 3000);
     } else if (isAndroid) {
       platform = 'android';
-      window.addEventListener('beforeinstallprompt', (e) => {
-        // Prevent the mini-infobar from appearing on mobile
-        e.preventDefault();
-        // Stash the event so it can be triggered later.
-        deferredPrompt = e;
-        // Show our custom banner
-        showBanner = true;
-      });
+      window.addEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
     }
+
+    return () => {
+      if (iosTimer !== null) {
+        clearTimeout(iosTimer);
+        iosTimer = null;
+      }
+      window.removeEventListener(
+        'beforeinstallprompt',
+        handleBeforeInstallPrompt,
+      );
+    };
   });
 
   async function handleInstall() {
@@ -59,7 +96,7 @@
 
   function dismiss() {
     showBanner = false;
-    localStorage.setItem('pwa-banner-dismissed', 'true');
+    persistDismissedFlag();
   }
 </script>
 

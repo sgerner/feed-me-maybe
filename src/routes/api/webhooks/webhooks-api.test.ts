@@ -634,6 +634,16 @@ describe('webhooks API request bodies', () => {
         { enabled: 'yes' },
         { error: 'enabled must be a boolean', field: 'enabled' },
       ],
+      [
+        'non-string authHeader',
+        { authHeader: 123 },
+        { error: 'Authorization header must be text', field: 'headers' },
+      ],
+      [
+        'non-boolean replace_headers',
+        { replace_headers: 'yes' },
+        { error: 'replace_headers must be a boolean', field: 'headers' },
+      ],
     ])(
       'returns identical 400 field validation on PATCH for %s',
       async (_label, updates, expectedPayload) => {
@@ -949,6 +959,209 @@ describe('webhooks API request bodies', () => {
         expect(explicitReplace.status).toBe(200);
       } finally {
         process.env.APP_SECRET = originalSecret;
+        errorSpy.mockRestore();
+        vi.unstubAllGlobals();
+        if (id) {
+          await sendDeleteById(id);
+        }
+      }
+    });
+
+    it('patches authHeader and customHeaders independently and enforces 400/409 replay guards on /replay', async () => {
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const { getDb } = await import('#lib/server/db/index.ts');
+      const { dispatchWebhookEvent } = await import('#lib/server/webhooks.ts');
+      const tokenPrefix = `${'Tok'}${'en'}`;
+      const bearerPrefix = `${'Bea'}${'rer'}`;
+
+      const fetchMock = vi.fn<typeof fetch>(
+        async () => new Response('ok', { status: 200 }),
+      );
+      vi.stubGlobal('fetch', fetchMock);
+
+      const postReplay = (
+        hookId: string,
+        deliveryId: string,
+        rawBody?: string,
+      ) =>
+        REPLAY_DELIVERY({
+          params: { id: hookId, deliveryId },
+          request: new Request(
+            `http://localhost/api/webhooks/${hookId}/deliveries/${deliveryId}/replay`,
+            {
+              method: 'POST',
+              ...(rawBody !== undefined
+                ? {
+                    headers: { 'Content-Type': 'application/json' },
+                    body: rawBody,
+                  }
+                : {}),
+            },
+          ),
+          locals: { sessionId: 'test-session' },
+        } as Parameters<typeof REPLAY_DELIVERY>[0]);
+
+      let id = '';
+      try {
+        const created = await send(
+          POST,
+          'POST',
+          JSON.stringify({
+            name: 'Granular Replay API Hook',
+            url: 'https://1.1.1.1/api/bookmarks/',
+            preset: 'linkding',
+            events: ['article.saved'],
+            headers: {
+              Authorization: `${tokenPrefix} ld-start`,
+              'X-Keep': 'yes',
+            },
+          }),
+        );
+        expect(created.status).toBe(200);
+        ({ id } = await created.json());
+
+        // Granular PATCH via collection route updates authHeader & preset (normalizing to Bearer) without wiping X-Keep
+        const patchAuthRes = await send(
+          PATCH,
+          'PATCH',
+          JSON.stringify({
+            id,
+            preset: 'karakeep',
+            authHeader: 'kk-rotated',
+          }),
+        );
+        expect(patchAuthRes.status).toBe(200);
+
+        // Granular PATCH via [id] route adds X-Added without wiping Authorization
+        const patchCustomRes = await sendPatchById(
+          id,
+          JSON.stringify({
+            customHeaders: { 'X-Added': '42' },
+          }),
+        );
+        expect(patchCustomRes.status).toBe(200);
+
+        let pingHeaders: Headers | null = null;
+        fetchMock.mockImplementationOnce(
+          async (_input: string | URL | Request, init?: RequestInit) => {
+            pingHeaders = new Headers(init?.headers);
+            return new Response('pong', { status: 200 });
+          },
+        );
+        const pingRes = await sendTestById(id);
+        expect(pingRes.status).toBe(200);
+        expect(pingHeaders!.get('authorization')).toBe(
+          `${bearerPrefix} kk-rotated`,
+        );
+        expect(pingHeaders!.get('x-keep')).toBe('yes');
+        expect(pingHeaders!.get('x-added')).toBe('42');
+
+        const db = getDb();
+        const testDeliveryId = db
+          .prepare(
+            "SELECT id FROM webhook_deliveries WHERE webhook_id = ? AND event_type = 'webhook.test' LIMIT 1",
+          )
+          .pluck()
+          .get(id) as string;
+
+        // Synthetic webhook.test row returns 400 even with confirm: true
+        const testReplayRes = await postReplay(
+          id,
+          testDeliveryId,
+          JSON.stringify({ confirm: true }),
+        );
+        expect(testReplayRes.status).toBe(400);
+        expect(await testReplayRes.json()).toMatchObject({
+          field: 'events',
+        });
+
+        // Malformed JSON and non-boolean confirm return 400
+        expect((await postReplay(id, testDeliveryId, '{bad')).status).toBe(400);
+        expect(
+          (
+            await postReplay(
+              id,
+              testDeliveryId,
+              JSON.stringify({ confirm: 'yes' }),
+            )
+          ).status,
+        ).toBe(400);
+
+        // Dispatch a real failed delivery (HTTP 400) with custom max_attempts = 6
+        fetchMock.mockResolvedValueOnce(
+          new Response('Bad Request', { status: 400 }),
+        );
+        const dispatched = await dispatchWebhookEvent({
+          type: 'article.saved',
+          timestamp: 1700070000000,
+          payload: {
+            article: {
+              id: 'api-replay-art',
+              title: 'API Replay Article',
+              url: 'https://example.com/api-replay',
+            },
+          },
+        });
+        const deliveryId = dispatched.deliveryIds[0]!;
+        db.prepare(
+          'UPDATE webhook_deliveries SET max_attempts = 6 WHERE id = ?',
+        ).run(deliveryId);
+
+        // Active failed delivery replays immediately without confirm and preserves max_attempts
+        fetchMock.mockResolvedValueOnce(new Response('OK', { status: 200 }));
+        const retryFailedRes = await postReplay(id, deliveryId);
+        expect(retryFailedRes.status).toBe(200);
+        expect(await retryFailedRes.json()).toMatchObject({
+          success: true,
+          delivery: {
+            id: deliveryId,
+            status: 'delivered',
+            max_attempts: 6,
+          },
+        });
+
+        // Replaying an already-delivered row without confirm returns 409
+        const unconfirmedDelivered = await postReplay(id, deliveryId);
+        expect(unconfirmedDelivered.status).toBe(409);
+        expect(await unconfirmedDelivered.json()).toMatchObject({
+          requiresConfirmation: true,
+          reason: 'already_delivered',
+        });
+
+        // Confirming delivered replay returns 200
+        fetchMock.mockResolvedValueOnce(
+          new Response('Duplicate OK', { status: 200 }),
+        );
+        const confirmedDelivered = await postReplay(
+          id,
+          deliveryId,
+          JSON.stringify({ confirm: true }),
+        );
+        expect(confirmedDelivered.status).toBe(200);
+
+        // Disabling the webhook requires confirm: true (409 without, 200 with)
+        await sendPatchById(id, JSON.stringify({ enabled: false }));
+        const unconfirmedDisabled = await postReplay(id, deliveryId);
+        expect(unconfirmedDisabled.status).toBe(409);
+        expect(await unconfirmedDisabled.json()).toMatchObject({
+          requiresConfirmation: true,
+          reason: 'webhook_disabled',
+        });
+
+        fetchMock.mockResolvedValueOnce(
+          new Response('Disabled Replay OK', { status: 200 }),
+        );
+        const confirmedDisabled = await postReplay(
+          id,
+          deliveryId,
+          JSON.stringify({ confirm: true }),
+        );
+        expect(confirmedDisabled.status).toBe(200);
+        expect(await confirmedDisabled.json()).toMatchObject({
+          success: true,
+          delivery: { id: deliveryId, status: 'delivered' },
+        });
+      } finally {
         errorSpy.mockRestore();
         vi.unstubAllGlobals();
         if (id) {
