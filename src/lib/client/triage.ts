@@ -27,6 +27,10 @@ import {
   clearSettledOnlineSave,
   recordSettledOnlineSave,
 } from '#lib/offline/online-saves.ts';
+import {
+  isTransientHttpStatus,
+  isTransientNetworkError,
+} from '#lib/offline/transient.ts';
 
 export type TriageAction =
   | 'read'
@@ -480,6 +484,75 @@ export function dispatchOfflineSyncReconciled(scope: string): void {
   );
 }
 
+function notifyOutboxChangedEvent(scope: string): void {
+  if (
+    typeof window !== 'undefined' &&
+    typeof window.dispatchEvent === 'function'
+  ) {
+    window.dispatchEvent(
+      new CustomEvent('feed-me-maybe:outbox-changed', {
+        detail: { scope },
+      }),
+    );
+  }
+}
+
+export function resolveCompensatingTriageUndoMutations(
+  action: TriageAction,
+  before?: (ArticleStatePayload & { rejected?: boolean }) | null,
+  previousSnapshot?: OfflineArticle,
+): OfflineMutationType[] {
+  const wasRejected = Boolean(
+    before
+      ? (before.rejected ?? before.thumbsDown)
+      : (previousSnapshot?.rejected ?? previousSnapshot?.thumbs_down),
+  );
+  const wasHidden = Boolean(
+    before ? before.hidden : (previousSnapshot?.hidden ?? wasRejected),
+  );
+  const wasThumbsUp = Boolean(
+    before ? before.thumbsUp : previousSnapshot?.thumbs_up,
+  );
+  const wasBoosted = Boolean(
+    before ? before.boosted : previousSnapshot?.boosted,
+  );
+
+  switch (action) {
+    case 'save':
+      return ['unsave'];
+    case 'unsave':
+      return ['save'];
+    case 'read':
+      return ['unread'];
+    case 'unread':
+      return ['read'];
+    case 'hide':
+      return ['unhide'];
+    case 'unhide':
+    case 'restore':
+      return wasRejected ? ['thumbs_down'] : ['hide'];
+    case 'unthumbs_up':
+      return wasBoosted ? ['boost'] : ['thumbs_up'];
+    case 'thumbs_up':
+      if (wasRejected) return ['thumbs_down'];
+      if (wasHidden) return ['unthumbs_up', 'hide'];
+      return ['unthumbs_up'];
+    case 'boost': {
+      if (wasRejected) return ['thumbs_down'];
+      const mutations: OfflineMutationType[] = [];
+      if (!wasThumbsUp) mutations.push('unthumbs_up');
+      if (wasHidden) mutations.push('hide');
+      return mutations.length > 0 ? mutations : ['unthumbs_up'];
+    }
+    case 'thumbs_down':
+      if (wasBoosted) return ['boost'];
+      if (wasThumbsUp) {
+        return wasHidden ? ['thumbs_up', 'hide'] : ['thumbs_up'];
+      }
+      return ['restore'];
+  }
+}
+
 export async function executeArticleTriage(options: {
   articleId: string;
   action: TriageAction;
@@ -520,8 +593,12 @@ export async function executeArticleTriage(options: {
         : cacheSnapshot && !snapshotPersistedViaCacheArticles
           ? cacheSnapshot
           : undefined;
+  const previousSaved =
+    previousSnapshot !== undefined
+      ? Boolean(previousSnapshot.saved)
+      : undefined;
 
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+  const enqueueTransientFallback = async (): Promise<{ mode: 'offline' }> => {
     if (cacheSnapshot && snapshotPersistedViaCacheArticles) {
       await cacheArticles(scope, [cacheSnapshot]).catch(() => undefined);
     }
@@ -533,10 +610,15 @@ export async function executeArticleTriage(options: {
         : {}),
       ...(sendVisibility ? { visibleArticleIds } : {}),
     });
+    notifyOutboxChangedEvent(scope);
     if (!silent) {
       addToast('Action queued — will sync when you’re online', 'info');
     }
     return { mode: 'offline' };
+  };
+
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return enqueueTransientFallback();
   }
 
   if (action === 'unsave') {
@@ -544,6 +626,14 @@ export async function executeArticleTriage(options: {
   }
   const finishOnlineSave =
     action === 'save' ? beginOnlineSave(scope, articleId) : null;
+  const rollbackOptimisticFailedSave = (): void => {
+    if (!finishOnlineSave) return;
+    finishOnlineSave({ committed: false });
+    void applyMutationToCachedArticle(scope, articleId, 'unsave', {
+      rollbackFailedSave: true,
+      ...(previousSaved !== undefined ? { previousSaved } : {}),
+    }).catch(() => undefined);
+  };
   if (action === 'save') {
     if (cacheSnapshot) {
       void cacheArticles(scope, [{ ...cacheSnapshot, saved: true }]).catch(
@@ -572,43 +662,17 @@ export async function executeArticleTriage(options: {
       }),
     });
   } catch (error) {
-    const isNetworkFailure =
-      error instanceof TypeError ||
-      (typeof DOMException !== 'undefined' &&
-        error instanceof DOMException &&
-        error.name === 'TimeoutError');
-    if (isNetworkFailure) {
-      if (finishOnlineSave) {
-        finishOnlineSave({ committed: false });
-      }
-      if (cacheSnapshot && snapshotPersistedViaCacheArticles) {
-        await cacheArticles(scope, [cacheSnapshot]).catch(() => undefined);
-      }
-      await enqueueOfflineMutation(scope, {
-        articleId,
-        type: offlineType,
-        ...(cacheSnapshot && !snapshotPersistedViaCacheArticles
-          ? { articleSnapshot: cacheSnapshot }
-          : {}),
-        ...(sendVisibility ? { visibleArticleIds } : {}),
-      });
-      addToast('Action queued — will sync when you’re online', 'info');
-      return { mode: 'offline' };
+    if (isTransientNetworkError(error)) {
+      finishOnlineSave?.({ committed: false });
+      return enqueueTransientFallback();
     }
-    if (finishOnlineSave) {
-      finishOnlineSave({ committed: false });
-      void applyMutationToCachedArticle(scope, articleId, 'unsave').catch(
-        () => undefined,
-      );
-    }
+    rollbackOptimisticFailedSave();
     throw error;
   }
 
   if (res.status === 401) {
     markSessionExpired();
-    if (finishOnlineSave) {
-      finishOnlineSave({ committed: false });
-    }
+    finishOnlineSave?.({ committed: false });
     if (cacheSnapshot && snapshotPersistedViaCacheArticles) {
       await cacheArticles(scope, [cacheSnapshot]).catch(() => undefined);
     }
@@ -621,27 +685,17 @@ export async function executeArticleTriage(options: {
         : {}),
       ...(sendVisibility ? { visibleArticleIds } : {}),
     });
-    if (
-      typeof window !== 'undefined' &&
-      typeof window.dispatchEvent === 'function'
-    ) {
-      window.dispatchEvent(
-        new CustomEvent('feed-me-maybe:outbox-changed', {
-          detail: { scope },
-        }),
-      );
-    }
+    notifyOutboxChangedEvent(scope);
     addToast('Session expired — action saved. Sign in to sync.', 'warning');
     return { mode: 'offline' };
   }
 
   if (!res.ok) {
-    if (finishOnlineSave) {
-      finishOnlineSave({ committed: false });
-      void applyMutationToCachedArticle(scope, articleId, 'unsave').catch(
-        () => undefined,
-      );
+    if (isTransientHttpStatus(res.status)) {
+      finishOnlineSave?.({ committed: false });
+      return enqueueTransientFallback();
     }
+    rollbackOptimisticFailedSave();
     const errPayload = (await res.json().catch(() => null)) as Record<
       string,
       unknown
@@ -691,15 +745,14 @@ export async function executeArticleTriage(options: {
     changes: Array<{
       changed: boolean;
       createdAt?: number;
+      before?: ArticleStatePayload & { rejected?: boolean };
       after?: ArticleStatePayload;
     }>;
   };
   try {
     result = (await res.json()) as typeof result;
   } catch (error) {
-    if (finishOnlineSave) {
-      finishOnlineSave({ committed: false });
-    }
+    rollbackOptimisticFailedSave();
     throw error;
   }
 
@@ -792,9 +845,61 @@ export async function executeArticleTriage(options: {
   if (silent) {
     // Caller owns user feedback.
   } else if (changed && onUndo) {
+    const beforeState = change?.before;
+    const compensatingMutations = resolveCompensatingTriageUndoMutations(
+      action,
+      beforeState,
+      previousSnapshot,
+    );
+    const undoFallbackSnapshot = previousSnapshot ?? cacheSnapshot;
+    const enqueueCompensatingUndo = async (options?: {
+      blockedStatus?: number;
+    }): Promise<void> => {
+      if (action === 'save') {
+        clearSettledOnlineSave(scope, articleId);
+      }
+      if (action === 'unsave' && undoFallbackSnapshot) {
+        await cacheArticles(scope, [
+          { ...undoFallbackSnapshot, saved: true },
+        ]).catch(() => undefined);
+      }
+      for (const mutationType of compensatingMutations) {
+        await enqueueOfflineMutation(scope, {
+          articleId,
+          type: mutationType,
+          ...(options?.blockedStatus !== undefined
+            ? { blockedStatus: options.blockedStatus }
+            : {}),
+          ...(undoFallbackSnapshot && mutationType !== 'save'
+            ? { articleSnapshot: undoFallbackSnapshot }
+            : mutationType === 'save' && undoFallbackSnapshot
+              ? {
+                  articleSnapshot: { ...undoFallbackSnapshot, saved: true },
+                }
+              : {}),
+        });
+      }
+      notifyOutboxChangedEvent(scope);
+    };
+
+    const completeQueuedTransientUndo = async (): Promise<void> => {
+      await enqueueCompensatingUndo();
+      await onUndo();
+      invalidateReaderCounts();
+      addToast('Action queued — will sync when you’re online', 'info');
+    };
+
     addToast(label, 'success', 3000, {
       label: 'Undo',
       run: async () => {
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          try {
+            await completeQueuedTransientUndo();
+          } catch {
+            addToast('Could not undo this action', 'error');
+          }
+          return;
+        }
         try {
           const anchorHeaders = await getStoredStateAnchorHeader(scope);
           const undoRes = await fetchWithCsrf('/api/article-state/undo', {
@@ -806,10 +911,17 @@ export async function executeArticleTriage(options: {
             body: JSON.stringify({ operationId: result.operationId }),
           });
           if (undoRes.status === 401) {
+            await enqueueCompensatingUndo({ blockedStatus: 401 }).catch(
+              () => undefined,
+            );
             await redirectToLoginOnUnauthorized();
             return;
           }
           if (!undoRes.ok) {
+            if (isTransientHttpStatus(undoRes.status)) {
+              await completeQueuedTransientUndo();
+              return;
+            }
             const errPayload = (await undoRes
               .json()
               .catch(() => null)) as Record<string, unknown> | null;
@@ -881,32 +993,26 @@ export async function executeArticleTriage(options: {
               ).catch(() => undefined);
             }
           } else {
-            const inverseMutation: OfflineMutationType | null =
-              action === 'read'
-                ? 'unread'
-                : action === 'unread'
-                  ? 'read'
-                  : action === 'hide' || action === 'thumbs_down'
-                    ? 'restore'
-                    : action === 'restore' || action === 'unhide'
-                      ? 'hide'
-                      : action === 'thumbs_up' || action === 'boost'
-                        ? 'unthumbs_up'
-                        : action === 'unthumbs_up'
-                          ? 'thumbs_up'
-                          : null;
-            if (inverseMutation) {
+            for (const mutationType of compensatingMutations) {
               void applyMutationToCachedArticle(
                 scope,
                 articleId,
-                inverseMutation,
+                mutationType,
               ).catch(() => undefined);
             }
           }
           await onUndo();
           invalidateReaderCounts();
           addToast('Action undone', 'success');
-        } catch {
+        } catch (error) {
+          if (isTransientNetworkError(error)) {
+            try {
+              await completeQueuedTransientUndo();
+              return;
+            } catch {
+              // Fall through to error toast if outbox write fails.
+            }
+          }
           addToast('Could not undo this action', 'error');
         }
       },

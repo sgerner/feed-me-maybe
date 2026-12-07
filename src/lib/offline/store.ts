@@ -6199,6 +6199,8 @@ export async function applyMutationsToCachedArticles(
     hideOnOpen?: boolean;
     fallbackArticle?: OfflineArticle;
     restorePreBoost?: boolean;
+    rollbackFailedSave?: boolean;
+    previousSaved?: boolean;
   }>,
   expectedGeneration = clearGeneration,
 ): Promise<void> {
@@ -6219,26 +6221,47 @@ export async function applyMutationsToCachedArticles(
     const defaultHideOnOpen = needsDefaultHideOnOpen
       ? (await getOfflineGlobalSettingsInternal(scope)).hideOnOpen
       : undefined;
-    const unsaveIds = new Set(
+    const explicitUnsaveIds = new Set(
       mutations
-        .filter((item) => item.type === 'unsave')
+        .filter((item) => item.type === 'unsave' && !item.rollbackFailedSave)
         .map((item) => item.articleId),
     );
-    if (unsaveIds.size > 0) {
+    const hasFailedSaveRollback = mutations.some(
+      (item) => item.type === 'unsave' && item.rollbackFailedSave,
+    );
+    let queuedSaveArticleIds = new Set<string>();
+    if (explicitUnsaveIds.size > 0 || hasFailedSaveRollback) {
       const pending = await getAllRecords<OfflineMutation>('outbox');
       if (generation !== clearGeneration) return;
-      const removedSaveIds = pending
-        .filter(
-          (mutation) =>
-            mutation.scope === scope &&
-            unsaveIds.has(mutation.articleId) &&
-            mutation.type === 'save',
-        )
-        .map((mutation) => mutation.id);
-      if (removedSaveIds.length > 0) {
-        await replaceRecords('outbox', [], removedSaveIds);
+      if (explicitUnsaveIds.size > 0) {
+        const removedSaveIds = pending
+          .filter(
+            (mutation) =>
+              mutation.scope === scope &&
+              explicitUnsaveIds.has(mutation.articleId) &&
+              mutation.type === 'save',
+          )
+          .map((mutation) => mutation.id);
+        if (removedSaveIds.length > 0) {
+          await replaceRecords('outbox', [], removedSaveIds);
+        }
+      }
+      if (hasFailedSaveRollback) {
+        queuedSaveArticleIds = new Set(
+          pending
+            .filter(
+              (mutation) =>
+                mutation.scope === scope &&
+                !explicitUnsaveIds.has(mutation.articleId) &&
+                mutation.type === 'save',
+            )
+            .map((mutation) => mutation.articleId),
+        );
       }
     }
+    const protectedOnlineSaveKeys = hasFailedSaveRollback
+      ? getProtectedOnlineSaveKeys(scope)
+      : null;
     const articles = await getScopedArticles(scope);
     if (generation !== clearGeneration) return;
     const byId = new Map(articles.map((item) => [item.id, item]));
@@ -6249,12 +6272,42 @@ export async function applyMutationsToCachedArticles(
       hideOnOpen,
       fallbackArticle,
       restorePreBoost,
+      rollbackFailedSave,
+      previousSaved,
     } of mutations) {
-      if (type === 'unsave') {
-        clearSettledOnlineSave(scope, articleId);
-      }
       const original = byId.get(articleId);
       const current = changed.get(articleId) ?? original;
+      if (type === 'unsave' && rollbackFailedSave) {
+        const hasQueuedSave = queuedSaveArticleIds.has(articleId);
+        const hasProtectedOnlineSave = Boolean(
+          protectedOnlineSaveKeys?.has(scopedKey(scope, articleId)),
+        );
+        const hadPriorSavedState =
+          previousSaved === true ||
+          hasProtectedOnlineSave ||
+          (previousSaved === undefined &&
+            Boolean(
+              current?.saved &&
+              (current.local_only || current.syncedServerStateAt != null),
+            ));
+        if (hasQueuedSave || hadPriorSavedState) {
+          if (current && !current.saved) {
+            const restoredSaved = makeCachedArticle(
+              scope,
+              { ...current, saved: true },
+              original,
+            );
+            if (original && restoredSaved === original) {
+              changed.delete(articleId);
+            } else {
+              changed.set(articleId, restoredSaved);
+            }
+          }
+          continue;
+        }
+      } else if (type === 'unsave') {
+        clearSettledOnlineSave(scope, articleId);
+      }
       const base = current
         ? fallbackArticle?.hide_reason !== undefined &&
           (fallbackArticle.hide_reason !== null || !current.hidden)
@@ -6323,6 +6376,8 @@ export async function applyMutationToCachedArticle(
         hideOnOpen?: boolean;
         fallbackArticle?: OfflineArticle;
         restorePreBoost?: boolean;
+        rollbackFailedSave?: boolean;
+        previousSaved?: boolean;
       }
     | OfflineArticle,
   expectedGeneration = clearGeneration,
@@ -6339,11 +6394,19 @@ export async function applyMutationToCachedArticle(
     optionsOrFallback !== undefined &&
     ('hideOnOpen' in optionsOrFallback ||
       'fallbackArticle' in optionsOrFallback ||
-      'restorePreBoost' in optionsOrFallback) &&
+      'restorePreBoost' in optionsOrFallback ||
+      'rollbackFailedSave' in optionsOrFallback ||
+      'previousSaved' in optionsOrFallback) &&
     !('id' in optionsOrFallback && 'url' in optionsOrFallback);
   const hideOnOpen = isOptionsBag ? optionsOrFallback.hideOnOpen : undefined;
   const restorePreBoost = isOptionsBag
     ? optionsOrFallback.restorePreBoost
+    : undefined;
+  const rollbackFailedSave = isOptionsBag
+    ? optionsOrFallback.rollbackFailedSave
+    : undefined;
+  const previousSaved = isOptionsBag
+    ? optionsOrFallback.previousSaved
     : undefined;
   const fallbackArticle = isOptionsBag
     ? optionsOrFallback.fallbackArticle
@@ -6357,6 +6420,8 @@ export async function applyMutationToCachedArticle(
         hideOnOpen,
         fallbackArticle,
         restorePreBoost,
+        rollbackFailedSave,
+        previousSaved,
       },
     ],
     expectedGeneration,

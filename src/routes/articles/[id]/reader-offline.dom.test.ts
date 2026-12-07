@@ -555,4 +555,187 @@ describe('offline reader transitions, neighbor filtering, dismissals, and mode g
     expect(recoverySpace.defaultPrevented).toBe(true);
     expect(navMocks.goto).not.toHaveBeenCalled();
   });
+
+  it('completes returnToStream within 120ms before a 220ms HTTP 503 settles for Save, Like, Hide, and Read while retaining optimistic cache on unmount and queuing outbox mutations', async () => {
+    vi.useFakeTimers();
+    try {
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        writable: true,
+        value: { onLine: true, userAgent: 'Linkedom' },
+      });
+
+      const scenarios: Array<{
+        id: string;
+        actionType: 'save' | 'thumbs_up' | 'hide' | 'read';
+        trigger: (container: HTMLElement) => void;
+        clickBack: boolean;
+        expectedOptimistic: Partial<OfflineArticle>;
+      }> = [
+        {
+          id: 'art-503-save',
+          actionType: 'save',
+          clickBack: true,
+          trigger: (container) => {
+            container
+              .querySelector<HTMLButtonElement>(
+                'button[aria-label="Save article"]',
+              )!
+              .click();
+          },
+          expectedOptimistic: { saved: true },
+        },
+        {
+          id: 'art-503-like',
+          actionType: 'thumbs_up',
+          clickBack: true,
+          trigger: (container) => {
+            container
+              .querySelector<HTMLButtonElement>(
+                'button[aria-label="Like article"]',
+              )!
+              .click();
+          },
+          expectedOptimistic: { thumbs_up: true },
+        },
+        {
+          id: 'art-503-read',
+          actionType: 'read',
+          clickBack: true,
+          trigger: (container) => {
+            container
+              .querySelector<HTMLButtonElement>(
+                'button[aria-label="Read article"]',
+              )!
+              .click();
+          },
+          expectedOptimistic: { read: true },
+        },
+        {
+          id: 'art-503-hide',
+          actionType: 'hide',
+          clickBack: true,
+          trigger: (container) => {
+            const moreSummary = container.querySelector('#reader-more-actions')
+              ?.previousElementSibling as HTMLElement;
+            moreSummary?.click();
+            flushSync();
+            const hideBtn = Array.from(
+              container.querySelectorAll<HTMLButtonElement>(
+                '#reader-more-actions button',
+              ),
+            ).find((btn) => btn.textContent?.includes('Hide'))!;
+            hideBtn.click();
+          },
+          expectedOptimistic: {
+            hidden: true,
+            hide_reason: 'manual_hide',
+          },
+        },
+      ];
+
+      for (const scenario of scenarios) {
+        vi.clearAllMocks();
+        offlineState.reset();
+        const baseArticle = makeArticle(
+          scenario.id,
+          `Story ${scenario.actionType}`,
+        );
+        offlineState.articles.set(scenario.id, baseArticle);
+        pageState.page.url = new URL(
+          `http://localhost/articles/${scenario.id}?from=%2Finbox`,
+        );
+
+        let responseSettled = false;
+        csrfMocks.fetchWithCsrf.mockImplementationOnce(
+          () =>
+            new Promise<Response>((resolve) => {
+              setTimeout(() => {
+                responseSettled = true;
+                resolve(
+                  new Response(
+                    JSON.stringify({ error: 'Upstream gateway restarting' }),
+                    {
+                      status: 503,
+                      headers: { 'Content-Type': 'application/json' },
+                    },
+                  ),
+                );
+              }, 220);
+            }),
+        );
+
+        mounted = mount(ReaderPage, {
+          target: env.container,
+          props: {
+            data: {
+              article: { ...baseArticle, explicitly_hidden: false },
+              effectiveMode: 'app' as const,
+              neighbors: { previous: null, next: null },
+              returnPath: '/inbox',
+              archiveFailed: false,
+              markedReadOnOpen: false,
+              crawlStatus: 'idle' as const,
+            },
+          },
+        });
+        flushSync();
+
+        scenario.trigger(env.container);
+        flushSync();
+
+        if (scenario.clickBack) {
+          const backLink =
+            env.container.querySelector<HTMLAnchorElement>('a[href="/inbox"]')!;
+          expect(backLink).not.toBeNull();
+          const backClick = Object.assign(
+            new MouseEvent('click', { bubbles: true, cancelable: true }),
+            { button: 0 },
+          );
+          backLink.dispatchEvent(backClick);
+          expect(backClick.defaultPrevented).toBe(true);
+        }
+
+        // Before 120ms wait expires, returnToStream is still waiting on in-flight triage
+        await vi.advanceTimersByTimeAsync(110);
+        expect(navMocks.goto).not.toHaveBeenCalled();
+        expect(responseSettled).toBe(false);
+
+        // At 120ms (well before the 220ms 503 settles), navigation completes promptly
+        await vi.advanceTimersByTimeAsync(15);
+        expect(responseSettled).toBe(false);
+        expect(navMocks.goto).toHaveBeenCalledTimes(1);
+
+        // Unmount the reader immediately after returnToStream resolves (at ~125ms)
+        await unmount(mounted);
+        mounted = null;
+        env.container.innerHTML = '';
+
+        // Optimistic cached state is already retained upon unmount
+        expect(offlineState.articles.get(scenario.id)).toMatchObject({
+          id: scenario.id,
+          ...scenario.expectedOptimistic,
+        });
+
+        // When the 220ms 503 response arrives after unmount, detached triage queues to outbox without reverting cache
+        await vi.advanceTimersByTimeAsync(110);
+        expect(responseSettled).toBe(true);
+        expect(offlineState.outbox).toEqual([
+          expect.objectContaining({
+            articleId: scenario.id,
+            type: scenario.actionType,
+          }),
+        ]);
+        expect(offlineState.articles.get(scenario.id)).toMatchObject({
+          id: scenario.id,
+          ...scenario.expectedOptimistic,
+        });
+        expect(
+          offlineMocks.applyMutationToCachedArticle,
+        ).not.toHaveBeenCalled();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

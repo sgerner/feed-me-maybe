@@ -1529,7 +1529,7 @@ describe('Reader speech and toolbar focus retention', () => {
       expect(saveBtn.getAttribute('aria-busy')).toBe('false');
       expect(saveBtn.getAttribute('aria-disabled')).toBe('false');
 
-      // 2. Read toggle 500 error -> reverts state and keeps focus on Read article
+      // 2. Read toggle 400 deterministic error -> reverts state and keeps focus on Read article
       const readErrReq = deferredResponse();
       ctx.mocks.fetchWithCsrf.mockImplementationOnce(() => readErrReq.promise);
       ctx.clickAndFocus(readBtn);
@@ -1538,6 +1538,28 @@ describe('Reader speech and toolbar focus retention', () => {
       expect(readBtn.getAttribute('aria-disabled')).toBe('true');
 
       readErrReq.resolve(
+        new Response(JSON.stringify({ error: 'Invalid request' }), {
+          status: 400,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+      await ctx.flushUi();
+      expect(ctx.document.activeElement).toBe(readBtn);
+      expect(readBtn.getAttribute('aria-pressed')).toBe('false');
+      expect(readBtn.getAttribute('aria-busy')).toBe('false');
+      expect(readBtn.getAttribute('aria-disabled')).toBe('false');
+
+      // 3. Read toggle 500 transient error -> queues offline state and keeps focus on Read article
+      const readQueuedReq = deferredResponse();
+      ctx.mocks.fetchWithCsrf.mockImplementationOnce(
+        () => readQueuedReq.promise,
+      );
+      ctx.clickAndFocus(readBtn);
+      expect(ctx.document.activeElement).toBe(readBtn);
+      expect(readBtn.getAttribute('aria-busy')).toBe('true');
+      expect(readBtn.getAttribute('aria-disabled')).toBe('true');
+
+      readQueuedReq.resolve(
         new Response(JSON.stringify({ error: 'Server error' }), {
           status: 500,
           headers: { 'Content-Type': 'application/json' },
@@ -1545,7 +1567,7 @@ describe('Reader speech and toolbar focus retention', () => {
       );
       await ctx.flushUi();
       expect(ctx.document.activeElement).toBe(readBtn);
-      expect(readBtn.getAttribute('aria-pressed')).toBe('false');
+      expect(readBtn.getAttribute('aria-pressed')).toBe('true');
       expect(readBtn.getAttribute('aria-busy')).toBe('false');
       expect(readBtn.getAttribute('aria-disabled')).toBe('false');
     },
