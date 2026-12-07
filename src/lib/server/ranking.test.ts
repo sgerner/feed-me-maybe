@@ -7,6 +7,7 @@ import {
   it,
   vi,
 } from 'vitest';
+import type { ReaderQueue } from '#lib/reader-queue.ts';
 import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
 
 describe('ranking recency boost for undated articles', () => {
@@ -26,7 +27,7 @@ describe('ranking recency boost for undated articles', () => {
 
   it('gives zero recency boost when published_at is null so fresh dated stories outrank undated archives', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
-    const { queryGlobalArticleRanking } = await import('./ranking');
+    const { queryGlobalArticlePage } = await import('./ranking');
     const db = getDb();
     const now = Date.now();
 
@@ -64,41 +65,30 @@ describe('ranking recency boost for undated articles', () => {
       now,
     );
 
-    const ranked = queryGlobalArticleRanking(
-      db,
-      'a.hidden = 0',
-      [],
-      10,
-      0,
-    ) as Array<{
-      id: string;
-    }>;
+    const { articles: ranked } = queryGlobalArticlePage<{ id: string }>(db, {
+      snapshotAt: now,
+      limit: 10,
+    });
     expect(ranked.map((row) => row.id)).toEqual([
       'fresh-dated',
       'undated-archive',
     ]);
 
-    const newest = queryGlobalArticleRanking(
-      db,
-      'a.hidden = 0',
-      [],
-      10,
-      0,
-      'newest',
-    ) as Array<{ id: string }>;
+    const { articles: newest } = queryGlobalArticlePage<{ id: string }>(db, {
+      sort: 'newest',
+      snapshotAt: now,
+      limit: 10,
+    });
     expect(newest.map((row) => row.id)).toEqual([
       'undated-archive',
       'fresh-dated',
     ]);
 
-    const oldest = queryGlobalArticleRanking(
-      db,
-      'a.hidden = 0',
-      [],
-      10,
-      0,
-      'oldest',
-    ) as Array<{ id: string }>;
+    const { articles: oldest } = queryGlobalArticlePage<{ id: string }>(db, {
+      sort: 'oldest',
+      snapshotAt: now,
+      limit: 10,
+    });
     expect(oldest.map((row) => row.id)).toEqual([
       'fresh-dated',
       'undated-archive',
@@ -109,7 +99,7 @@ describe('ranking recency boost for undated articles', () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const {
       buildGlobalStreamFilter,
-      queryGlobalArticleRanking,
+      queryGlobalArticlePage,
       queryGlobalArticleRankingByIds,
     } = await import('./ranking');
     const { ARTICLE_SORT_OPTIONS, parseArticleSort } =
@@ -167,14 +157,13 @@ describe('ranking recency boost for undated articles', () => {
       snapshotAt: now,
     });
 
-    const paged = queryGlobalArticleRanking(
-      db,
-      whereClause,
-      params,
-      10,
-      0,
-      'ranked',
-    ) as Array<{ id: string }>;
+    const { articles: paged } = queryGlobalArticlePage<{ id: string }>(db, {
+      category: 'Tech',
+      unreadOnly: true,
+      sort: 'ranked',
+      snapshotAt: now,
+      limit: 10,
+    });
     expect(paged.map((row) => row.id)).toEqual(expectedOrder);
 
     const byIds = queryGlobalArticleRankingByIds(
@@ -206,12 +195,8 @@ describe('ranking recency boost for undated articles', () => {
 
   it('preserves prolific feed_rank 6..10 across snapshot keyset cursors and matches full-corpus ranking and neighbors', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
-    const {
-      ArticleCursorError,
-      decodeArticleCursor,
-      queryGlobalArticlePage,
-      queryGlobalArticleRanking,
-    } = await import('./ranking');
+    const { ArticleCursorError, decodeArticleCursor, queryGlobalArticlePage } =
+      await import('./ranking');
     const { resolveStreamNeighbors } = await import('./reader-neighbors');
     const db = getDb();
     const now = Date.now();
@@ -264,15 +249,14 @@ describe('ranking recency boost for undated articles', () => {
       insertScored(`peer-mid-${f}`, `peer-${f}`, 82.5, (50 + f) * 1000);
     }
 
-    const fullCorpus = queryGlobalArticleRanking(
+    const { articles: fullCorpus } = queryGlobalArticlePage<{ id: string }>(
       db,
-      'f.enabled = 1 AND a.hidden = 0 AND a.thumbs_down = 0 AND a.fetched_at <= ?',
-      [now],
-      50,
-      0,
-      'ranked',
-      { snapshotAt: now },
-    ) as Array<{ id: string }>;
+      {
+        sort: 'ranked',
+        snapshotAt: now,
+        limit: 50,
+      },
+    );
     const fullIds = fullCorpus.map((r) => r.id);
 
     const page1 = queryGlobalArticlePage<{ id: string }>(db, {
@@ -977,5 +961,584 @@ describe('ranking recency boost for undated articles', () => {
     await assertIndexKeysetPlans();
     db.exec('ANALYZE');
     await assertIndexKeysetPlans();
+  });
+});
+
+describe('snapshot score watermarks on ranked continuation pages', () => {
+  let testDb: TestDbHandle;
+
+  beforeAll(() => {
+    testDb = createTestDb('feed-me-maybe-score-watermarks-');
+  });
+
+  beforeEach(() => {
+    testDb.reset();
+  });
+
+  afterAll(() => {
+    testDb.cleanup();
+  });
+
+  it('drops zero unread matches across ranked continuation pages after thumbs_up, boost, save, reject, and cohort combined_score clearing', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState } = await import('#lib/server/article-state.ts');
+    const { decodeArticleCursor, queryGlobalArticlePage } =
+      await import('./ranking');
+    const { GET: getArticlesApi } =
+      await import('../../routes/api/articles/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    for (const [id, title, category] of [
+      ['wm-feed-a', 'Systems Dispatch', 'Systems'],
+      ['wm-feed-b', 'Compiler Weekly', 'Compilers'],
+      ['wm-feed-c', 'Kernel Notes', 'Systems'],
+    ] as const) {
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, category, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+      ).run(id, `https://${id}.example/rss.xml`, title, category, now, now);
+    }
+
+    const seedSpecs = [
+      {
+        id: 'wm-1',
+        feedId: 'wm-feed-a',
+        heuristic: 88,
+        combined: 92,
+        topics: '["rust","compilers"]',
+        author: 'Alice',
+      },
+      {
+        id: 'wm-2',
+        feedId: 'wm-feed-b',
+        heuristic: 84,
+        combined: 89,
+        topics: '["zig","allocators"]',
+        author: 'Bob',
+      },
+      {
+        id: 'wm-3',
+        feedId: 'wm-feed-c',
+        heuristic: 80,
+        combined: 85,
+        topics: '["linux","io_uring"]',
+        author: 'Carol',
+      },
+      {
+        id: 'wm-4',
+        feedId: 'wm-feed-a',
+        heuristic: 58,
+        combined: 78,
+        topics: '["rust","compilers"]',
+        author: 'Alice',
+        hasAiMeta: false,
+      },
+      {
+        id: 'wm-5',
+        feedId: 'wm-feed-b',
+        heuristic: 55,
+        combined: 74,
+        topics: '["zig","allocators"]',
+        author: 'Bob',
+      },
+      {
+        id: 'wm-6',
+        feedId: 'wm-feed-c',
+        heuristic: 52,
+        combined: 70,
+        topics: '["linux","io_uring"]',
+        author: 'Carol',
+      },
+      {
+        id: 'wm-7',
+        feedId: 'wm-feed-a',
+        heuristic: 48,
+        combined: null,
+        topics: '["rust","compilers"]',
+        author: 'Alice',
+      },
+      {
+        id: 'wm-8',
+        feedId: 'wm-feed-b',
+        heuristic: 46,
+        combined: null,
+        topics: '["zig","allocators"]',
+        author: 'Bob',
+      },
+      {
+        id: 'wm-9',
+        feedId: 'wm-feed-c',
+        heuristic: 44,
+        combined: 60,
+        topics: '["linux","io_uring"]',
+        author: 'Carol',
+      },
+    ];
+
+    for (const [idx, spec] of seedSpecs.entries()) {
+      const ts = now - (idx + 1) * 60_000;
+      db.prepare(
+        `INSERT INTO articles (
+           id, feed_id, url, title, author, summary, content,
+           heuristic_score, jev_score, combined_score,
+           read, saved, hidden, published_at, fetched_at, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, 'Summary', '<p>Body</p>', ?, ?, ?, 0, 0, 0, ?, ?, ?, ?)`,
+      ).run(
+        spec.id,
+        spec.feedId,
+        `https://example.com/${spec.id}`,
+        `Story ${spec.id}`,
+        spec.author,
+        spec.heuristic,
+        spec.combined != null ? 0.85 : null,
+        spec.combined,
+        ts,
+        ts,
+        ts,
+        ts,
+      );
+      if (!('hasAiMeta' in spec && spec.hasAiMeta === false)) {
+        db.prepare(
+          `INSERT INTO article_ai_metadata (
+             id, article_id, summary, topics, entities, ai_relevance_score, quality_score, novelty_score, analysis_status, processed_at, created_at
+           ) VALUES (?, ?, 'AI summary', ?, '["llvm"]', 0.8, 0.8, 0.7, 'ready', ?, ?)`,
+        ).run(`meta-${spec.id}`, spec.id, spec.topics, ts, ts);
+      }
+    }
+
+    const expectedSnapshotOrder = queryGlobalArticlePage(db, {
+      sort: 'ranked',
+      unreadOnly: true,
+      limit: 50,
+    }).articles.map((row) => String(row.id));
+    expect(expectedSnapshotOrder).toHaveLength(seedSpecs.length);
+
+    const page1 = queryGlobalArticlePage(db, {
+      sort: 'ranked',
+      unreadOnly: true,
+      limit: 3,
+    });
+    expect(page1.articles.map((row) => String(row.id))).toEqual(
+      expectedSnapshotOrder.slice(0, 3),
+    );
+    expect(page1.nextCursor).toBeTruthy();
+    const decodedPage1Cursor = decodeArticleCursor(page1.nextCursor!, 'ranked');
+    expect(decodedPage1Cursor?.shId).toBe(0);
+
+    // Triage Page 1 articles: thumbs_up, boost, save, and reject.
+    // This reinforces topics/authors on unseen unread siblings (`wm-4..wm-9`) AND clears
+    // `combined_score` on cohort siblings in `ranking-freshness.ts:509-512`.
+    const prevJevKey = process.env.JEV_API_KEY;
+    process.env.JEV_API_KEY = 'test-jev-configured-for-cohort-invalidation';
+    try {
+      applyArticleState({ articleIds: ['wm-1'], action: 'boost' });
+      applyArticleState({ articleIds: ['wm-2'], action: 'thumbs_up' });
+      applyArticleState({ articleIds: ['wm-2'], action: 'save' });
+      applyArticleState({ articleIds: ['wm-3'], action: 'reject' });
+    } finally {
+      if (prevJevKey === undefined) delete process.env.JEV_API_KEY;
+      else process.env.JEV_API_KEY = prevJevKey;
+    }
+
+    // Confirm `ranking-freshness.ts` cleared `combined_score` on cohort siblings and
+    // preference reinforcement mutated live scores on unseen unread siblings (`wm-7` promoted).
+    const siblingAfterTriage = db
+      .prepare(
+        "SELECT id, heuristic_score, combined_score FROM articles WHERE id IN ('wm-4', 'wm-7') ORDER BY id",
+      )
+      .all() as Array<{
+      id: string;
+      heuristic_score: number;
+      combined_score: number | null;
+    }>;
+    expect(siblingAfterTriage[0]?.combined_score).toBeNull();
+    expect(siblingAfterTriage[1]?.heuristic_score).toBeGreaterThan(48);
+
+    const collectedIds = page1.articles.map((row) => String(row.id));
+    let cursor: string | null = page1.nextCursor;
+    while (cursor) {
+      const response = await getArticlesApi({
+        locals: { sessionId: 'sess' },
+        url: new URL(
+          `http://localhost/api/articles?unread=1&sort=ranked&limit=2&cursor=${encodeURIComponent(cursor)}`,
+        ),
+      } as never);
+      expect(response.status).toBe(200);
+      const payload = (await response.json()) as {
+        articles: Array<{ id: string }>;
+        nextCursor: string | null;
+      };
+      collectedIds.push(...payload.articles.map((a) => a.id));
+      cursor = payload.nextCursor;
+    }
+
+    expect(collectedIds).toEqual(expectedSnapshotOrder);
+  });
+
+  it('visits every unread match in reader-queue.ts across open score updates without skipping promoted items', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState } = await import('#lib/server/article-state.ts');
+    const { queryGlobalArticlePage } = await import('./ranking');
+    const {
+      applyQueuePageResponse,
+      buildQueueNextPageRequest,
+      shouldPrefetchReaderQueue,
+    } = await import('#lib/reader-queue.ts');
+    const { GET: getArticlesApi } =
+      await import('../../routes/api/articles/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    for (const [id, title] of [
+      ['rq-feed-1', 'Systems Queue'],
+      ['rq-feed-2', 'Storage Queue'],
+    ] as const) {
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+      ).run(id, `https://${id}.example/rss.xml`, title, now, now);
+    }
+
+    // Seed closely-scored unread articles sharing topic `distributed` so `open` on early
+    // items promotes unseen lower-page siblings above the Page 1 cursor score.
+    for (let i = 1; i <= 8; i += 1) {
+      const id = `rq-art-${i}`;
+      const feedId = i % 2 === 1 ? 'rq-feed-1' : 'rq-feed-2';
+      const ts = now - i * 1_000;
+      const heuristic = 70 - i;
+      db.prepare(
+        `INSERT INTO articles (
+           id, feed_id, url, title, author, summary, content,
+           heuristic_score, read, hidden, published_at, fetched_at, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, 'Shared Author', 'Summary', '<p>Body</p>', ?, 0, 0, ?, ?, ?, ?)`,
+      ).run(
+        id,
+        feedId,
+        `https://example.com/${id}`,
+        `Queue Story ${i}`,
+        heuristic,
+        ts,
+        ts,
+        ts,
+        ts,
+      );
+      db.prepare(
+        `INSERT INTO article_ai_metadata (
+           id, article_id, summary, topics, entities, analysis_status, processed_at, created_at
+         ) VALUES (?, ?, 'Summary', '["distributed","consensus"]', '["raft"]', 'ready', ?, ?)`,
+      ).run(`rq-meta-${i}`, id, ts, ts);
+    }
+
+    const fullRankedUnread = queryGlobalArticlePage(db, {
+      sort: 'ranked',
+      unreadOnly: true,
+      limit: 50,
+    }).articles.map((row) => String(row.id));
+    expect(fullRankedUnread).toHaveLength(8);
+
+    const initialPage = queryGlobalArticlePage(db, {
+      sort: 'ranked',
+      unreadOnly: true,
+      limit: 3,
+    });
+    let queue: ReaderQueue = {
+      ids: initialPage.articles.map((row) => String(row.id)),
+      source: '/inbox',
+      pagination: {
+        kind: 'articles',
+        nextCursor: initialPage.nextCursor,
+        limit: 3,
+        params: { unread: '1', sort: 'ranked' },
+      },
+    };
+
+    const visitedIds: string[] = [];
+    let idx = 0;
+    while (idx < queue.ids.length) {
+      const currentId = queue.ids[idx]!;
+      visitedIds.push(currentId);
+      applyArticleState({ articleIds: [currentId], action: 'open' });
+
+      if (shouldPrefetchReaderQueue(queue, currentId)) {
+        const nextUrl = buildQueueNextPageRequest(queue);
+        if (nextUrl) {
+          expect(nextUrl).not.toContain('exclude');
+          const res = await getArticlesApi({
+            locals: { sessionId: 'sess' },
+            url: new URL(`http://localhost${nextUrl}`),
+          } as never);
+          expect(res.status).toBe(200);
+          queue = applyQueuePageResponse(queue, await res.json());
+        }
+      }
+      idx += 1;
+    }
+
+    expect(visitedIds).toEqual(fullRankedUnread);
+  });
+
+  it('drops zero unread items when background processor.ts and jev.ts jobs update unseen article scores mid-pagination', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const aiClientModule = await import('#lib/server/ai/client.ts');
+    const networkModule = await import('#lib/server/network.ts');
+    const { processArticle } = await import('#lib/server/ai/processor.ts');
+    const { scoreArticleWithJev } = await import('#lib/server/ai/jev.ts');
+    const { getServerStateRevision } =
+      await import('#lib/server/state-revision.ts');
+    const { queryGlobalArticlePage } = await import('./ranking');
+    const db = getDb();
+    const now = Date.now();
+
+    const creds = encrypt(JSON.stringify({ apiKey: 'sk-bg-test-key' }));
+    db.prepare(
+      `INSERT INTO provider_configs
+         (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at)
+       VALUES ('bg-openai', 'openai', 'gpt-4o-mini', ?, ?, NULL, 1, ?, ?)`,
+    ).run(creds.encrypted, creds.nonce, now, now);
+    db.prepare(
+      `INSERT OR REPLACE INTO app_settings (key, value, updated_at)
+       VALUES ('ai_enabled', 'true', ?), ('ranking_provider', 'jev', ?)`,
+    ).run(now, now);
+    db.prepare(
+      `INSERT INTO user_preference_memory
+         (id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, explanation, created_at)
+       VALUES ('pref-rust', 'topic:rust', 'topic', 'positive', 0.95, 4.0, 6, ?, '', ?)`,
+    ).run(now, now);
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run('bg-feed-1', 'https://bg1.example/rss', 'BG Feed 1', now, now);
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run('bg-feed-2', 'https://bg2.example/rss', 'BG Feed 2', now, now);
+
+    const longBody = `<p>${'Detailed systems engineering benchmark analysis. '.repeat(25)}</p>`;
+    for (let i = 1; i <= 6; i += 1) {
+      const id = `bg-art-${i}`;
+      const feedId = i % 2 === 1 ? 'bg-feed-1' : 'bg-feed-2';
+      const ts = now - i * 10_000;
+      const heuristic = 80 - i * 5;
+      db.prepare(
+        `INSERT INTO articles (
+           id, feed_id, url, title, summary, content,
+           heuristic_score, read, hidden, published_at, fetched_at, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, 'Summary', ?, ?, 0, 0, ?, ?, ?, ?)`,
+      ).run(
+        id,
+        feedId,
+        `https://example.com/${id}`,
+        `Background Story ${i}`,
+        longBody,
+        heuristic,
+        ts,
+        ts,
+        ts,
+        ts,
+      );
+    }
+
+    const expectedOrder = queryGlobalArticlePage(db, {
+      sort: 'ranked',
+      unreadOnly: true,
+      limit: 20,
+    }).articles.map((row) => String(row.id));
+
+    const page1 = queryGlobalArticlePage(db, {
+      sort: 'ranked',
+      unreadOnly: true,
+      limit: 2,
+    });
+    const revBeforeBg = getServerStateRevision(db);
+
+    const prevJevKey = process.env.JEV_API_KEY;
+    process.env.JEV_API_KEY = 'jev-secret-key';
+    const aiSpy = vi.spyOn(aiClientModule, 'createAiClient').mockResolvedValue({
+      providerId: 'openai',
+      modelId: 'gpt-4o-mini',
+      customBaseUrl: '',
+      completeChat: vi.fn(async () =>
+        JSON.stringify({
+          summary: 'High-signal Rust compiler deep dive.',
+          topics: ['rust', 'compilers'],
+          entities: ['rustc'],
+          contentType: 'deep-dive',
+          readingMinutes: 6,
+          relevanceScore: 0.98,
+          qualityScore: 0.95,
+          noveltyScore: 0.9,
+        }),
+      ),
+    } as never);
+    const fetchSpy = vi
+      .spyOn(networkModule, 'fetchSafe')
+      .mockImplementation(async () => ({
+        finalUrl: 'https://api.typesafe.ai/v1/ask',
+        permanentRedirect: false,
+        response: new Response(
+          JSON.stringify({
+            model: 'jev-v1',
+            answers: { would_open: { noul: 0.99 } },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      }));
+
+    try {
+      // Background AI enrichment + Jev scoring promote `bg-art-5` and `bg-art-6`
+      // well above Page 1's cursor score (`~75` -> `~95`) without bumping `state_revision` on Jev writes.
+      await processArticle('bg-art-5');
+      await scoreArticleWithJev('bg-art-5');
+      await scoreArticleWithJev('bg-art-6');
+    } finally {
+      aiSpy.mockRestore();
+      fetchSpy.mockRestore();
+      if (prevJevKey === undefined) delete process.env.JEV_API_KEY;
+      else process.env.JEV_API_KEY = prevJevKey;
+    }
+
+    const promotedScores = db
+      .prepare(
+        "SELECT id, combined_score FROM articles WHERE id IN ('bg-art-5', 'bg-art-6') ORDER BY id",
+      )
+      .all() as Array<{ id: string; combined_score: number | null }>;
+    expect(promotedScores[0]?.combined_score).toBeGreaterThanOrEqual(85);
+    expect(promotedScores[1]?.combined_score).toBeGreaterThanOrEqual(80);
+    expect(getServerStateRevision(db)).toBe(revBeforeBg);
+
+    const seen = page1.articles.map((row) => String(row.id));
+    let cursor = page1.nextCursor;
+    while (cursor) {
+      const next = queryGlobalArticlePage(db, {
+        sort: 'ranked',
+        unreadOnly: true,
+        limit: 2,
+        cursor,
+      });
+      seen.push(...next.articles.map((row) => String(row.id)));
+      cursor = next.nextCursor;
+    }
+
+    expect(seen).toEqual(expectedOrder);
+  });
+
+  it('bypasses article_score_history subqueries when score watermark is unchanged and uses idx_article_score_history_lookup when changed, while pruning rows older than 7 days', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState } = await import('#lib/server/article-state.ts');
+    const { pruneOperationalHistory } = await import('#lib/server/logging.ts');
+    const { getScoreHistoryWatermark } =
+      await import('#lib/server/state-revision.ts');
+    const { queryGlobalArticlePage } = await import('./ranking');
+    const db = getDb();
+    const dayMs = 24 * 60 * 60 * 1000;
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run('fast-feed', 'https://fast.example/rss', 'Fast Feed', now, now);
+
+    for (let i = 1; i <= 6; i += 1) {
+      const ts = now - i * 1_000;
+      db.prepare(
+        `INSERT INTO articles (
+           id, feed_id, url, title, heuristic_score, read, hidden, published_at, fetched_at, created_at, updated_at
+         ) VALUES (?, 'fast-feed', ?, ?, ?, 0, 0, ?, ?, ?, ?)`,
+      ).run(
+        `fast-${i}`,
+        `https://fast.example/${i}`,
+        `Fast ${i}`,
+        80 - i,
+        ts,
+        ts,
+        ts,
+        ts,
+      );
+    }
+
+    const page1 = queryGlobalArticlePage(db, {
+      sort: 'ranked',
+      unreadOnly: true,
+      limit: 2,
+    });
+
+    const captureRankedPageSqlAndPlan = () => {
+      const capturedSql: string[] = [];
+      const capturedPlans: string[] = [];
+      const origPrepare = db.prepare.bind(db);
+      const spy = vi.spyOn(db, 'prepare').mockImplementation(((sql: string) => {
+        const stmt = origPrepare(sql);
+        if (sql.includes('ranked_article_ids')) {
+          capturedSql.push(sql);
+          const origAll = stmt.all.bind(stmt);
+          stmt.all = ((...args: unknown[]) => {
+            const planRows = origPrepare(`EXPLAIN QUERY PLAN ${sql}`).all(
+              ...args,
+            ) as Array<{ detail: string }>;
+            capturedPlans.push(planRows.map((r) => r.detail).join(' | '));
+            return origAll(...args);
+          }) as typeof stmt.all;
+        }
+        return stmt;
+      }) as typeof db.prepare);
+      try {
+        const page2 = queryGlobalArticlePage(db, {
+          sort: 'ranked',
+          unreadOnly: true,
+          limit: 2,
+          cursor: page1.nextCursor!,
+        });
+        return { page2, capturedSql, capturedPlans };
+      } finally {
+        spy.mockRestore();
+      }
+    };
+
+    // Fast path: no score mutations occurred after `page1.nextCursor.shId`.
+    const unmutatedRun = captureRankedPageSqlAndPlan();
+    expect(unmutatedRun.page2.articles.map((r) => r.id)).toEqual([
+      'fast-3',
+      'fast-4',
+    ]);
+    expect(unmutatedRun.capturedSql).toHaveLength(1);
+    expect(unmutatedRun.capturedSql[0]).not.toContain('article_score_history');
+
+    // Trigger a real score mutation after `page1` cursor watermark.
+    applyArticleState({ articleIds: ['fast-1'], action: 'boost' });
+    const mutatedRun = captureRankedPageSqlAndPlan();
+    expect(mutatedRun.page2.articles.map((r) => r.id)).toEqual([
+      'fast-3',
+      'fast-4',
+    ]);
+    expect(mutatedRun.capturedSql[0]).toContain('article_score_history');
+    expect(mutatedRun.capturedPlans[0]).toContain(
+      'USING COVERING INDEX idx_article_score_history_lookup',
+    );
+
+    // Verify 7-day maintenance pruning in `pruneOperationalHistory`.
+    db.prepare(
+      `INSERT INTO article_score_history
+         (article_id, before_score, after_score, base_watermark, reason, trigger_article_id, created_at)
+       VALUES
+         ('fast-5', 75, 90, 0, 'background', NULL, ?),
+         ('fast-6', 74, 88, 0, 'background', NULL, ?)`,
+    ).run(now - 8 * dayMs, now - 6 * dayMs);
+
+    const watermarkBeforePrune = getScoreHistoryWatermark(db);
+    pruneOperationalHistory(now);
+
+    const remainingArticles = db
+      .prepare(
+        "SELECT article_id FROM article_score_history WHERE reason = 'background' ORDER BY article_id",
+      )
+      .pluck()
+      .all();
+    expect(remainingArticles).toEqual(['fast-6']);
+    expect(getScoreHistoryWatermark(db)).toBe(watermarkBeforePrune);
+
+    // Pruning all rows in the future keeps `getScoreHistoryWatermark` strictly monotonic via `sqlite_sequence`.
+    pruneOperationalHistory(now + 30 * dayMs);
+    expect(
+      db.prepare('SELECT COUNT(*) FROM article_score_history').pluck().get(),
+    ).toBe(0);
+    expect(getScoreHistoryWatermark(db)).toBe(watermarkBeforePrune);
   });
 });

@@ -307,74 +307,167 @@ describe('submitArticleOpenIntent', () => {
     });
   });
 
-  it('queues blockedStatus 401 with hideOnOpen intact on session-expired opens and syncs server hidden flag to cache', async () => {
+  it('queues blockedStatus 401 with lastError Unauthorized, emits sign-in toast, skips Background Sync, discards 404 without queuing, queues 502 as pending, and rejects permanent 4xx', async () => {
     const enqueueMutation = vi.fn(async () => ({}));
     const applyCachedMutation = vi.fn(async () => undefined);
-
-    const expiredResult = await submitArticleOpenIntent({
-      scope: 'user-1',
-      article: sampleArticle,
-      hideOnOpen: true,
-      idempotencyKey: 'article-ext-1:auth-401',
-      queuedAt: 30_000,
-      isOnline: true,
-      fetchImpl: async () =>
-        Response.json({ error: 'Unauthorized' }, { status: 401 }),
-      applyCachedMutation: applyCachedMutation as never,
-      enqueueMutation: enqueueMutation as never,
+    const syncRegister = vi.fn(async () => undefined);
+    vi.stubGlobal('navigator', {
+      onLine: true,
+      serviceWorker: {
+        ready: Promise.resolve({
+          sync: { register: syncRegister },
+        }),
+      },
     });
 
-    expect(expiredResult).toEqual({
-      mode: 'queued',
-      idempotencyKey: 'article-ext-1:auth-401',
-    });
-    expect(applyCachedMutation).not.toHaveBeenCalled();
-    expect(enqueueMutation).toHaveBeenCalledWith('user-1', {
-      articleId: 'article-ext-1',
-      type: 'open',
-      idempotencyKey: 'article-ext-1:auth-401',
-      queuedAt: 30_000,
-      hideOnOpen: true,
-      articleSnapshot: sampleArticle,
-      blockedStatus: 401,
-    });
+    try {
+      const expiredResult = await submitArticleOpenIntent({
+        scope: 'user-1',
+        article: sampleArticle,
+        hideOnOpen: true,
+        idempotencyKey: 'article-ext-1:auth-401',
+        queuedAt: 30_000,
+        isOnline: true,
+        fetchImpl: async () =>
+          Response.json({ error: 'Unauthorized' }, { status: 401 }),
+        applyCachedMutation: applyCachedMutation as never,
+        enqueueMutation: enqueueMutation as never,
+      });
 
-    // When server keeps hidden=false on an already-read story, cache reconciliation honors hidden: false
-    const alreadyRead = { ...sampleArticle, read: true, hidden: false };
-    expect(
-      resolveOpenCardTransition({
+      expect(expiredResult).toEqual({
+        mode: 'queued',
+        idempotencyKey: 'article-ext-1:auth-401',
+      });
+      expect(applyCachedMutation).not.toHaveBeenCalled();
+      expect(enqueueMutation).toHaveBeenCalledWith('user-1', {
+        articleId: 'article-ext-1',
+        type: 'open',
+        idempotencyKey: 'article-ext-1:auth-401',
+        queuedAt: 30_000,
+        hideOnOpen: true,
+        articleSnapshot: sampleArticle,
+        blockedStatus: 401,
+        lastError: 'Unauthorized',
+      });
+      expect(syncRegister).not.toHaveBeenCalled();
+
+      const { getToasts, removeToast } =
+        await import('#lib/stores/toast.svelte.ts');
+      expect(getToasts()).toContainEqual(
+        expect.objectContaining({
+          message: 'Session expired — action saved. Sign in to sync.',
+          type: 'warning',
+        }),
+      );
+      for (const toast of [...getToasts()]) removeToast(toast.id);
+
+      // HTTP 404 skips enqueueMutation, returns mode: 'not_found', and does not call applyCachedMutation
+      enqueueMutation.mockClear();
+      const notFoundResult = await submitArticleOpenIntent({
+        scope: 'user-1',
+        article: sampleArticle,
+        hideOnOpen: true,
+        idempotencyKey: 'article-ext-1:not-found-404',
+        queuedAt: 31_000,
+        isOnline: true,
+        fetchImpl: async () =>
+          Response.json({ error: 'Article not found' }, { status: 404 }),
+        applyCachedMutation: applyCachedMutation as never,
+        enqueueMutation: enqueueMutation as never,
+      });
+      expect(notFoundResult).toEqual({
+        mode: 'not_found',
+        idempotencyKey: 'article-ext-1:not-found-404',
+      });
+      expect(enqueueMutation).not.toHaveBeenCalled();
+      expect(applyCachedMutation).not.toHaveBeenCalled();
+      expect(syncRegister).not.toHaveBeenCalled();
+
+      // Permanent 4xx (400, 403) rejects without queuing
+      await expect(
+        submitArticleOpenIntent({
+          scope: 'user-1',
+          article: sampleArticle,
+          hideOnOpen: true,
+          idempotencyKey: 'article-ext-1:bad-request-400',
+          queuedAt: 32_000,
+          isOnline: true,
+          fetchImpl: async () =>
+            Response.json({ error: 'Invalid request' }, { status: 400 }),
+          applyCachedMutation: applyCachedMutation as never,
+          enqueueMutation: enqueueMutation as never,
+        }),
+      ).rejects.toThrow('Invalid request');
+      expect(enqueueMutation).not.toHaveBeenCalled();
+      expect(syncRegister).not.toHaveBeenCalled();
+
+      // Transient HTTP 408, 425, 429, and 502 queue pending opens without blockedStatus
+      for (const status of [408, 425, 429, 502] as const) {
+        enqueueMutation.mockClear();
+        const transientResult = await submitArticleOpenIntent({
+          scope: 'user-1',
+          article: sampleArticle,
+          hideOnOpen: true,
+          idempotencyKey: `article-ext-1:transient-${status}`,
+          queuedAt: 33_000 + status,
+          isOnline: true,
+          fetchImpl: async () => new Response('Transient error', { status }),
+          applyCachedMutation: applyCachedMutation as never,
+          enqueueMutation: enqueueMutation as never,
+        });
+        expect(transientResult).toEqual({
+          mode: 'queued',
+          idempotencyKey: `article-ext-1:transient-${status}`,
+        });
+        expect(enqueueMutation).toHaveBeenCalledWith('user-1', {
+          articleId: 'article-ext-1',
+          type: 'open',
+          idempotencyKey: `article-ext-1:transient-${status}`,
+          queuedAt: 33_000 + status,
+          hideOnOpen: true,
+          articleSnapshot: sampleArticle,
+        });
+      }
+
+      // When server keeps hidden=false on an already-read story, cache reconciliation honors hidden: false
+      const alreadyRead = { ...sampleArticle, read: true, hidden: false };
+      expect(
+        resolveOpenCardTransition({
+          article: alreadyRead,
+          hideOnOpen: true,
+          savedOnly: false,
+          feedbackMode: 'standard',
+          unreadOnly: false,
+        }),
+      ).toEqual({
+        shouldRemove: false,
+        willAutoHide: false,
+        nextArticle: alreadyRead,
+      });
+
+      await submitArticleOpenIntent({
+        scope: 'user-1',
         article: alreadyRead,
         hideOnOpen: true,
-        savedOnly: false,
-        feedbackMode: 'standard',
-        unreadOnly: false,
-      }),
-    ).toEqual({
-      shouldRemove: false,
-      willAutoHide: false,
-      nextArticle: alreadyRead,
-    });
-
-    await submitArticleOpenIntent({
-      scope: 'user-1',
-      article: alreadyRead,
-      hideOnOpen: true,
-      idempotencyKey: 'article-ext-1:already-read',
-      isOnline: true,
-      fetchImpl: async () =>
-        Response.json({ success: true, read: true, hidden: false }),
-      applyCachedMutation: applyCachedMutation as never,
-      enqueueMutation: enqueueMutation as never,
-    });
-    expect(applyCachedMutation).toHaveBeenCalledWith(
-      'user-1',
-      'article-ext-1',
-      'open',
-      {
-        hideOnOpen: false,
-        fallbackArticle: alreadyRead,
-      },
-    );
+        idempotencyKey: 'article-ext-1:already-read',
+        isOnline: true,
+        fetchImpl: async () =>
+          Response.json({ success: true, read: true, hidden: false }),
+        applyCachedMutation: applyCachedMutation as never,
+        enqueueMutation: enqueueMutation as never,
+      });
+      expect(applyCachedMutation).toHaveBeenCalledWith(
+        'user-1',
+        'article-ext-1',
+        'open',
+        {
+          hideOnOpen: false,
+          fallbackArticle: alreadyRead,
+        },
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 

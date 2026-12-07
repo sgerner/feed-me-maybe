@@ -132,9 +132,9 @@ describe('+layout.svelte logout resilience in DOM', () => {
     pageState.page.data = { ...layoutData };
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     if (mounted) {
-      unmount(mounted);
+      await unmount(mounted);
       mounted = null;
     }
     domEnv.cleanup();
@@ -607,5 +607,173 @@ describe('+layout.svelte logout resilience in DOM', () => {
     } finally {
       window.removeEventListener(OFFLINE_SYNC_RECONCILED_EVENT, onReconciled);
     }
+  });
+
+  it('opens QuickJumpModal from toolbar and #app-sidebar Jump buttons, lists active and paused feeds while keeping sidebar unread groups active-only, restores focus on close, and navigates on selection', async () => {
+    const richLayoutData = {
+      ...layoutData,
+      totalFeeds: 2,
+      pausedFeeds: 1,
+      feedCategories: ['Engineering'],
+      feeds: [
+        {
+          id: 'feed-active',
+          url: 'https://active.example/rss.xml',
+          title: 'Active Systems',
+          icon_url: null,
+          category: '',
+          enabled: 1,
+          poll_suspended_reason: null,
+          last_http_status: 200,
+          redirected_from_url: null,
+          error_count: 0,
+          last_fetch_status: 'success',
+          last_fetch_at: 1_760_000_000_000,
+          last_error: null,
+          unread_count: 3,
+          saved_count: 0,
+          visible_count: 3,
+        },
+        {
+          id: 'feed-paused',
+          url: 'https://paused.example/rss.xml',
+          title: 'Paused Archive',
+          icon_url: null,
+          category: '',
+          enabled: 0,
+          poll_suspended_reason: null,
+          last_http_status: 200,
+          redirected_from_url: null,
+          error_count: 0,
+          last_fetch_status: 'success',
+          last_fetch_at: 1_760_000_000_000,
+          last_error: null,
+          unread_count: 7,
+          saved_count: 1,
+          visible_count: 8,
+        },
+      ],
+    };
+    pageState.page.url = new URL('http://localhost/saved');
+    pageState.page.data = { ...richLayoutData };
+
+    const StreamHeader = (await import('#lib/components/StreamHeader.svelte'))
+      .default;
+    let headerMounted: Record<string, unknown> | null = null;
+
+    const children = createRawSnippet(() => ({
+      render: () => '<div id="child-stream-slot"></div>',
+      setup: (target) => {
+        headerMounted = mount(StreamHeader, {
+          target,
+          props: {
+            title: 'Saved',
+            subtitle: '2 saved articles',
+          },
+        });
+        return () => {
+          if (headerMounted) {
+            void unmount(headerMounted);
+            headerMounted = null;
+          }
+        };
+      },
+    }));
+
+    mounted = mount(Layout, {
+      target: domEnv.container,
+      props: {
+        data: richLayoutData,
+        children,
+      },
+    });
+    flushSync();
+    await tick();
+
+    // 1. Five-tab .mobile-core-nav bar remains unchanged with 5 primary nav items
+    const mobileNavItems = domEnv.container.querySelectorAll(
+      '.mobile-core-nav a, .mobile-core-nav button',
+    );
+    expect(mobileNavItems).toHaveLength(5);
+
+    // 2. Sidebar unread badge counts only active feeds (3, NOT 3 + 7 = 10)
+    const sidebarText =
+      domEnv.container.querySelector('#app-sidebar')?.textContent ?? '';
+    expect(sidebarText).toContain('Active Systems');
+    expect(sidebarText).not.toContain('Paused Archive');
+
+    // 3. Tapping toolbar Jump button opens QuickJumpModal, focuses #quick-jump-input, and Escape restores focus to toolbar Jump button
+    const streamJumpBtn = domEnv.container.querySelector<HTMLButtonElement>(
+      '#child-stream-slot [data-quick-jump-trigger]',
+    );
+    expect(streamJumpBtn).not.toBeNull();
+    streamJumpBtn!.focus();
+    streamJumpBtn!.click();
+    flushSync();
+    await tick();
+    domEnv.flushRaf();
+
+    const quickJumpInput =
+      domEnv.container.querySelector<HTMLInputElement>('#quick-jump-input');
+    expect(quickJumpInput).not.toBeNull();
+    expect(document.activeElement).toBe(quickJumpInput);
+
+    // QuickJumpModal includes BOTH Active Systems and Paused Archive (with Paused badge)
+    const modalDialog = domEnv.container.querySelector(
+      '[aria-labelledby="quick-jump-title"]',
+    );
+    expect(modalDialog?.textContent).toContain('Active Systems');
+    expect(modalDialog?.textContent).toContain('Paused Archive');
+    expect(modalDialog?.textContent).toContain('Paused');
+
+    // Close without navigating via Escape -> restores focus to streamJumpBtn
+    domEnv.document.dispatchEvent(
+      new domEnv.window.KeyboardEvent('keydown', {
+        key: 'Escape',
+        bubbles: true,
+      }),
+    );
+    flushSync();
+    await tick();
+    expect(
+      domEnv.container.querySelector('[aria-labelledby="quick-jump-title"]'),
+    ).toBeNull();
+    expect(document.activeElement).toBe(streamJumpBtn);
+
+    // 4. Open mobile #app-sidebar via More button, tap sidebar Jump button, and select Paused Archive -> navigates and closes modal
+    const moreBtn = Array.from(
+      domEnv.container.querySelectorAll<HTMLButtonElement>(
+        '.mobile-core-nav button',
+      ),
+    ).find((btn) => btn.textContent?.includes('More'));
+    expect(moreBtn).toBeDefined();
+    moreBtn!.click();
+    flushSync();
+    await tick();
+
+    const sidebarJumpBtn = domEnv.container.querySelector<HTMLButtonElement>(
+      '#app-sidebar [data-quick-jump-trigger]',
+    );
+    expect(sidebarJumpBtn).not.toBeNull();
+    sidebarJumpBtn!.focus();
+    sidebarJumpBtn!.click();
+    flushSync();
+    await tick();
+    domEnv.flushRaf();
+
+    const pausedOption = Array.from(
+      domEnv.container.querySelectorAll<HTMLButtonElement>(
+        '#quick-jump-listbox [role="option"]',
+      ),
+    ).find((opt) => opt.textContent?.includes('Paused Archive'));
+    expect(pausedOption).toBeDefined();
+    pausedOption!.click();
+    flushSync();
+    await tick();
+
+    expect(navMocks.goto).toHaveBeenCalledWith('/feeds/feed-paused');
+    expect(
+      domEnv.container.querySelector('[aria-labelledby="quick-jump-title"]'),
+    ).toBeNull();
   });
 });

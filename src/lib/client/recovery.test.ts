@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   buildRecoveryUrlSearch,
   describeRecoveryEmptyState,
@@ -10,8 +10,13 @@ import {
   projectOfflineRecovery,
   toOfflineCacheArticle,
   type RecoveryArticle,
+  type RecoveryCachedArticle,
 } from './recovery';
-import { resolveOfflineHideReason } from '#lib/offline/index.ts';
+import {
+  clearOfflineSearchTokenCache,
+  clearReaderWebStorage,
+  resolveOfflineHideReason,
+} from '#lib/offline/index.ts';
 import { searchCachedArticles } from '#lib/search-query.ts';
 import type { OfflineArticle } from '#lib/offline/types.ts';
 
@@ -617,6 +622,230 @@ describe('recovery client helpers', () => {
     );
     expect(unsupportedState.articles).toEqual([]);
     expect(unsupportedState.errorMessage).toBe('Unsupported is:starred filter');
+  });
+
+  it('forwards scope/updatedAt/updated_at, skips HTML bodies on title:/author: recovery queries, reuses tokens across debounced pauses, and clears on sign-out', () => {
+    clearOfflineSearchTokenCache();
+
+    let summaryReads = 0;
+    let contentReads = 0;
+    const makeClonedSnapshot = (overrides?: {
+      scope?: string;
+      content?: string;
+      updatedAt?: number;
+      updated_at?: number;
+    }): RecoveryCachedArticle[] => {
+      const first: RecoveryCachedArticle = {
+        id: 'rec-1',
+        scope: overrides?.scope ?? 'user-rec',
+        url: 'https://alpha.example/rec-1',
+        title: ' Speculative execution mitigation ',
+        author: 'Renée Kernel',
+        feed_id: 'feed-alpha',
+        read: true,
+        saved: false,
+        hidden: true,
+        hide_reason: 'preference_model',
+        state_changed_at: 9_000,
+        updatedAt: overrides?.updatedAt ?? 9_000,
+        updated_at: overrides?.updated_at ?? 8_500,
+      };
+      Object.defineProperties(first, {
+        summary: {
+          enumerable: true,
+          get() {
+            summaryReads += 1;
+            return '<p>Summary about speculative execution &amp; microcode.</p>';
+          },
+        },
+        content: {
+          enumerable: true,
+          get() {
+            contentReads += 1;
+            return (
+              overrides?.content ??
+              `<article><p>${'branch predictor telemetry '.repeat(250)}harbinger</p></article>`
+            );
+          },
+        },
+      });
+
+      const second: RecoveryCachedArticle = {
+        id: 'rec-2',
+        scope: overrides?.scope ?? 'user-rec',
+        url: 'https://alpha.example/rec-2',
+        title: 'Allocator fragmentation study',
+        author: 'Bob',
+        summary: '<p>Slab allocator overview.</p>',
+        content: `<article><p>${'arenajemalloc benchmark '.repeat(250)}sentinel</p></article>`,
+        feed_id: 'feed-alpha',
+        read: false,
+        saved: false,
+        hidden: true,
+        hide_reason: 'manual_hide',
+        state_changed_at: 7_000,
+        updatedAt: overrides?.updatedAt ?? 7_000,
+        updated_at: overrides?.updated_at ?? 6_500,
+      };
+      return [first, second];
+    };
+
+    const feedsV1 = [
+      {
+        id: 'feed-alpha',
+        title: 'Kernel Dispatch',
+        category: 'Systems',
+        enabled: true,
+      },
+    ];
+    const feedsV2 = [
+      {
+        id: 'feed-alpha',
+        title: 'Hardware Security',
+        category: 'Advisories',
+        enabled: true,
+      },
+    ];
+
+    const normalizeSpy = vi.spyOn(String.prototype, 'normalize');
+    try {
+      // 1. Scoped title: and author: queries in projectOfflineRecovery & matchesOfflineRecoveryQuery skip summary/content completely
+      const titleProjected = projectOfflineRecovery(
+        makeClonedSnapshot(),
+        { reason: 'actionable', feedId: '', appliedQuery: 'title:speculative' },
+        [],
+        feedsV1,
+      );
+      expect(titleProjected.articles.map((a) => a.id)).toEqual(['rec-1']);
+      expect(summaryReads).toBe(0);
+      expect(contentReads).toBe(0);
+
+      const mappedFirst = mapCachedToRecoveryArticle(
+        makeClonedSnapshot()[0]!,
+        new Map(feedsV1.map((f) => [f.id, f])),
+      );
+      expect(
+        matchesOfflineRecoveryQuery(
+          mappedFirst,
+          { feedId: '', appliedQuery: 'author:Renée is:read' },
+          feedsV1,
+        ),
+      ).toBe(true);
+      expect(summaryReads).toBe(0);
+      expect(contentReads).toBe(0);
+
+      // 2. Simulated 250 ms debounced /recovery pauses over fresh CachedArticle clones reuse cached tokens
+      const pause1 = projectOfflineRecovery(
+        makeClonedSnapshot(),
+        { reason: 'actionable', feedId: '', appliedQuery: 'harb' },
+        [],
+        feedsV1,
+      );
+      expect(pause1.articles).toEqual([]);
+      expect(contentReads).toBe(1);
+
+      normalizeSpy.mockClear();
+      const pause2 = projectOfflineRecovery(
+        makeClonedSnapshot(),
+        { reason: 'actionable', feedId: '', appliedQuery: 'harbin' },
+        [],
+        feedsV1,
+      );
+      expect(pause2.articles).toEqual([]);
+      expect(normalizeSpy).toHaveBeenCalledTimes(1); // Only query token 'harbin' folded; all 12 article field slots hit cache!
+
+      normalizeSpy.mockClear();
+      const pause3 = projectOfflineRecovery(
+        makeClonedSnapshot(),
+        { reason: 'actionable', feedId: '', appliedQuery: 'harbinger' },
+        [],
+        feedsV1,
+      );
+      expect(pause3.articles.map((a) => a.id)).toEqual(['rec-1']);
+      expect(normalizeSpy).toHaveBeenCalledTimes(1); // Only query token 'harbinger' folded!
+
+      // 3. Shares (scope, id) cache directly with searchCachedArticles (/search <-> /recovery)
+      normalizeSpy.mockClear();
+      const searchShared = searchCachedArticles(makeClonedSnapshot(), {
+        query: 'sentinel',
+        feeds: feedsV1,
+        constrainToVisibleStream: false,
+      });
+      expect(searchShared.articles.map((a) => a.id)).toEqual(['rec-2']);
+      expect(normalizeSpy).toHaveBeenCalledTimes(1);
+
+      // 4. Updated feedMetadata recomputes feedTitle/category while keeping content tokens cached
+      normalizeSpy.mockClear();
+      const feedUpdated = projectOfflineRecovery(
+        makeClonedSnapshot(),
+        {
+          reason: 'actionable',
+          feedId: '',
+          appliedQuery: 'advisories harbinger',
+        },
+        [],
+        feedsV2,
+      );
+      expect(feedUpdated.articles.map((a) => a.id)).toEqual(['rec-1']);
+      // 2 query words + 2 articles * 2 updated metadata fields (feedTitle + category) = 6 calls (0 body re-tokenizations)
+      expect(normalizeSpy).toHaveBeenCalledTimes(6);
+
+      // 5. Crawled body update invalidates content tokens automatically
+      const crawled = projectOfflineRecovery(
+        makeClonedSnapshot({
+          content:
+            '<article><p>Updated crawled body with retbleed details.</p></article>',
+          updatedAt: 12_000,
+          updated_at: 12_000,
+        }),
+        {
+          reason: 'actionable',
+          feedId: '',
+          appliedQuery: 'retbleed -harbinger',
+        },
+        [],
+        feedsV2,
+      );
+      expect(crawled.articles.map((a) => a.id)).toEqual(['rec-1']);
+
+      // 6. Sign-out / account-switch clearReaderWebStorage clears cached recovery tokens
+      const eventBus = new EventTarget();
+      vi.stubGlobal(
+        'addEventListener',
+        eventBus.addEventListener.bind(eventBus),
+      );
+      vi.stubGlobal('dispatchEvent', eventBus.dispatchEvent.bind(eventBus));
+
+      clearOfflineSearchTokenCache();
+      projectOfflineRecovery(
+        makeClonedSnapshot(),
+        { reason: 'actionable', feedId: '', appliedQuery: 'sentinel' },
+        [],
+        feedsV2,
+      );
+      normalizeSpy.mockClear();
+      projectOfflineRecovery(
+        makeClonedSnapshot(),
+        { reason: 'actionable', feedId: '', appliedQuery: 'sentinel' },
+        [],
+        feedsV2,
+      );
+      expect(normalizeSpy).toHaveBeenCalledTimes(1);
+
+      clearReaderWebStorage();
+      normalizeSpy.mockClear();
+      projectOfflineRecovery(
+        makeClonedSnapshot(),
+        { reason: 'actionable', feedId: '', appliedQuery: 'sentinel' },
+        [],
+        feedsV2,
+      );
+      expect(normalizeSpy.mock.calls.length).toBeGreaterThan(6);
+    } finally {
+      normalizeSpy.mockRestore();
+      vi.unstubAllGlobals();
+      clearOfflineSearchTokenCache();
+    }
   });
 
   it('maps summary, author, externalUrl, commentsUrl, and boosted in offline helpers and scopes kind=hidden projections and empty states', () => {

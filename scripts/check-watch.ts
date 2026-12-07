@@ -86,6 +86,9 @@ export function createDefaultCheckWatchPlan(options?: {
     resolveFromUrl,
   );
   const tscBin = resolvePackageBin('typescript', 'tsc', resolveFromUrl);
+  const checkDeclarationsScript = fileURLToPath(
+    new URL('./check-declarations.ts', resolveFromUrl),
+  );
 
   const svelteCheckColorArgs = color ? ['--color'] : [];
   const tscPrettyArgs = color ? ['--pretty'] : [];
@@ -97,6 +100,16 @@ export function createDefaultCheckWatchPlan(options?: {
       args: [svelteKitBin, 'sync'],
     },
     watchers: [
+      {
+        label: 'declarations',
+        command: process.execPath,
+        args: [
+          checkDeclarationsScript,
+          '--watch',
+          '--preserveWatchOutput',
+          ...tscPrettyArgs,
+        ],
+      },
       {
         label: 'tsconfig.json',
         command: process.execPath,

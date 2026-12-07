@@ -12,7 +12,9 @@ type EnhanceCallbackResult = (args: {
   update: (opts?: { reset?: boolean }) => Promise<void>;
 }) => Promise<void>;
 
-type EnhanceSubmitFn = () => EnhanceCallbackResult;
+type EnhanceSubmitFn = (input?: {
+  formData: FormData;
+}) => EnhanceCallbackResult;
 
 const formEnhancers = vi.hoisted(() => new Map<string, EnhanceSubmitFn>());
 
@@ -30,6 +32,7 @@ const csrfMocks = vi.hoisted(() => ({
 }));
 
 const feedsMocks = vi.hoisted(() => ({
+  importOpmlUrlWithToasts: vi.fn(async () => undefined),
   importOpmlWithToasts: vi.fn(),
   retryFailedCrawls: vi.fn(async () => undefined),
   syncFeed: vi.fn(async () => undefined),
@@ -105,9 +108,9 @@ describe('Settings inline feedback, memory archive controls, and status retry in
       '<meta name="theme-color" content="#121212" />';
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     if (mounted) {
-      unmount(mounted);
+      await unmount(mounted);
       mounted = null;
     }
     domEnv.cleanup();
@@ -177,7 +180,9 @@ describe('Settings inline feedback, memory archive controls, and status retry in
     const articleEnhancer = formEnhancers.get('?/updateArticleSettings');
     expect(articleEnhancer).toBeDefined();
 
-    const finishArticleSubmit = articleEnhancer!();
+    const finishArticleSubmit = articleEnhancer!({
+      formData: new FormData(),
+    });
     flushSync();
     expect(readingSubmit?.disabled).toBe(true);
     expect(readingSubmit?.getAttribute('aria-busy')).toBe('true');
@@ -409,7 +414,7 @@ describe('Settings inline feedback, memory archive controls, and status retry in
     ).toBeNull();
 
     // 7. Remount with positive-only active preferences to verify empty polarity filter card + "Show all preferences"
-    unmount(mounted);
+    await unmount(mounted);
     mounted = mount(SettingsMemoryPage, {
       target: domEnv.container,
       props: {

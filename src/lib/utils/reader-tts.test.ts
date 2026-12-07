@@ -4,25 +4,48 @@ import { parseHTML } from 'linkedom';
 import { describe, expect, it } from 'vitest';
 import { renderContent } from './format';
 import {
+  buildReaderMediaArtwork,
   clampSpeechRate,
   clearActiveSpeechBlockState,
+  clearReaderMediaSession,
+  DEFAULT_SPEECH_AUTO_ADVANCE,
   DEFAULT_SPEECH_RATE,
   extractReaderSpeechBlocks,
+  findClickedSpeechBlockIndex,
   findInitialSpeechBlockIndex,
   formatPausedSpeechStatus,
   formatSpeechJumpMenuLabels,
   formatSpeechJumpToolbarLabel,
+  formatSpeechLanguageLabel,
   formatSpeechRate,
   formatSpokenBlockDescription,
+  getAvailableSpeechVoices,
+  getPrimarySpeechLangSubtag,
+  groupSpeechVoicesByLanguage,
   isScrollViewportAtCompletion,
   isSpeechSkipIgnoredTarget,
   MAX_SPEECH_CHUNK_LENGTH,
+  normalizeSpeechLangTag,
+  parseStoredSpeechAutoAdvance,
   parseStoredSpeechRate,
+  parseStoredSpeechVoice,
   READER_SPEECH_DESCRIPTION_ID,
+  readStoredSpeechAutoAdvance,
+  readStoredSpeechRate,
+  readStoredSpeechVoice,
   resolveReaderSpeechShortcut,
+  resolveSpeechVoice,
   setActiveSpeechBlockState,
+  SPEECH_AUTO_ADVANCE_STORAGE_KEY,
+  SPEECH_RATE_STORAGE_KEY,
+  SPEECH_VOICE_STORAGE_KEY,
   splitTextIntoSpeechChunks,
+  syncReaderMediaSession,
+  writeStoredSpeechAutoAdvance,
+  writeStoredSpeechRate,
+  writeStoredSpeechVoice,
   type ReaderSpeechShortcutContext,
+  type SpeechVoiceLike,
 } from './reader-tts';
 import type { DocumentLike } from './keyboard-shortcuts';
 
@@ -665,5 +688,360 @@ describe('resolveReaderSpeechShortcut and target guards', () => {
       'utf8',
     );
     expect(layoutSvelte).toContain('bottom-[var(--fmm-reader-toast-bottom)]');
+  });
+});
+
+describe('speech voice discovery, grouping, language fallback, and storage helpers', () => {
+  const sampleVoices: SpeechVoiceLike[] = [
+    {
+      voiceURI: 'com.example.en-gb.daniel',
+      name: 'Daniel',
+      lang: 'en_gb',
+      localService: true,
+      default: false,
+    },
+    {
+      voiceURI: 'com.example.en-us.samantha',
+      name: 'Samantha',
+      lang: 'en-US',
+      localService: true,
+      default: true,
+    },
+    {
+      voiceURI: 'com.example.en-us.alex',
+      name: 'Alex',
+      lang: 'en-US',
+      localService: false,
+      default: false,
+    },
+    {
+      voiceURI: 'com.example.fr-fr.thomas',
+      name: 'Thomas',
+      lang: 'fr-FR',
+      localService: true,
+      default: false,
+    },
+    {
+      voiceURI: 'com.example.ja-jp.kyoko',
+      name: 'Kyoko',
+      lang: 'ja-JP',
+      localService: true,
+      default: false,
+    },
+  ];
+
+  it('normalizes language tags, deduplicates getVoices(), and groups voices by language', () => {
+    expect(normalizeSpeechLangTag(' en_us ')).toBe('en-US');
+    expect(normalizeSpeechLangTag('zh_hans_cn')).toBe('zh-Hans-CN');
+    expect(getPrimarySpeechLangSubtag('pt-BR')).toBe('pt');
+    expect(formatSpeechLanguageLabel('fr-FR')).toContain('fr-FR');
+
+    const deduped = getAvailableSpeechVoices({
+      getVoices: () => [...sampleVoices, { ...sampleVoices[1] }],
+    });
+    expect(deduped).toHaveLength(5);
+
+    const groups = groupSpeechVoicesByLanguage(deduped, 'fr-FR');
+    expect(groups.map((g) => g.lang)).toEqual([
+      'fr-FR',
+      'en-US',
+      'en-GB',
+      'ja-JP',
+    ]);
+    const enUsGroup = groups.find((g) => g.lang === 'en-US')!;
+    expect(enUsGroup.voices.map((v) => v.name)).toEqual(['Alex', 'Samantha']);
+  });
+
+  it('resolves preferred voice URI first and falls back across block, article, document, and navigator languages', () => {
+    // 1. Saved preferred voice matches directly
+    const byUri = resolveSpeechVoice(sampleVoices, {
+      preferredVoiceURI: 'com.example.ja-jp.kyoko',
+      articleLang: 'en-US',
+    });
+    expect(byUri?.name).toBe('Kyoko');
+    expect(byUri?.lang).toBe('ja-JP');
+
+    // 2. Missing preferred voice falls back to block language first, then article language
+    const byBlockLang = resolveSpeechVoice(sampleVoices, {
+      preferredVoiceURI: 'missing.voice.id',
+      blockLang: 'fr-CA',
+      articleLang: 'en-US',
+      documentLang: 'en-US',
+    });
+    expect(byBlockLang?.name).toBe('Thomas');
+    expect(byBlockLang?.lang).toBe('fr-FR');
+
+    // 3. Exact dialect match beats primary-subtag default
+    const byExactDialect = resolveSpeechVoice(sampleVoices, {
+      articleLang: 'en-GB',
+      documentLang: 'en-US',
+    });
+    expect(byExactDialect?.name).toBe('Daniel');
+    expect(normalizeSpeechLangTag(byExactDialect?.lang)).toBe('en-GB');
+
+    // 4. Unmatched article language falls back to default voice
+    const fallbackDefault = resolveSpeechVoice(sampleVoices, {
+      articleLang: 'de-DE',
+      documentLang: 'es-ES',
+      navigatorLang: 'it-IT',
+    });
+    expect(fallbackDefault?.name).toBe('Samantha');
+  });
+
+  it('persists and parses speech rate, preferred voice, and auto-advance preferences safely', () => {
+    const map = new Map<string, string>();
+    const storage = {
+      get length() {
+        return map.size;
+      },
+      clear: () => map.clear(),
+      key: (i: number) => Array.from(map.keys())[i] ?? null,
+      getItem: (k: string) => map.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        map.set(k, v);
+      },
+      removeItem: (k: string) => {
+        map.delete(k);
+      },
+    };
+    const prevStorage = Object.getOwnPropertyDescriptor(
+      globalThis,
+      'localStorage',
+    );
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      writable: true,
+      value: storage,
+    });
+
+    try {
+      expect(parseStoredSpeechVoice(null)).toBe('');
+      expect(parseStoredSpeechVoice('  voice.one  ')).toBe('voice.one');
+      expect(parseStoredSpeechVoice('x'.repeat(600))).toBe('');
+
+      expect(parseStoredSpeechAutoAdvance(null)).toBe(
+        DEFAULT_SPEECH_AUTO_ADVANCE,
+      );
+      expect(parseStoredSpeechAutoAdvance('true')).toBe(true);
+      expect(parseStoredSpeechAutoAdvance('1')).toBe(true);
+      expect(parseStoredSpeechAutoAdvance('false')).toBe(false);
+
+      writeStoredSpeechRate(1.75);
+      expect(map.get(SPEECH_RATE_STORAGE_KEY)).toBe('1.75');
+      expect(readStoredSpeechRate()).toBe(1.75);
+
+      writeStoredSpeechVoice('com.example.fr-fr.thomas');
+      expect(map.get(SPEECH_VOICE_STORAGE_KEY)).toBe(
+        'com.example.fr-fr.thomas',
+      );
+      expect(readStoredSpeechVoice()).toBe('com.example.fr-fr.thomas');
+
+      writeStoredSpeechVoice('   ');
+      expect(map.has(SPEECH_VOICE_STORAGE_KEY)).toBe(false);
+      expect(readStoredSpeechVoice()).toBe('');
+
+      writeStoredSpeechAutoAdvance(true);
+      expect(map.get(SPEECH_AUTO_ADVANCE_STORAGE_KEY)).toBe('true');
+      expect(readStoredSpeechAutoAdvance()).toBe(true);
+    } finally {
+      if (prevStorage) {
+        Object.defineProperty(globalThis, 'localStorage', prevStorage);
+      } else {
+        Reflect.deleteProperty(globalThis, 'localStorage');
+      }
+    }
+  });
+});
+
+describe('findClickedSpeechBlockIndex and MediaSession synchronization', () => {
+  it('resolves tapped prose blocks (including inline descendants and multi-chunk paragraphs) while ignoring links, code, tables, and selections', () => {
+    const longSentence =
+      'Calm typography helps readers stay focused across long paragraphs. ';
+    const multiChunkParagraph = longSentence.repeat(40);
+    const { document } = parseHTML(
+      `<article>
+        <h1 id="title">Readable Essay</h1>
+        <div id="content">
+          <nav data-reader-outline="true"><p id="outline-note">Outline note</p></nav>
+          <p id="p1">Opening paragraph with <em id="inline-em">emphasized prose</em> and <a id="inline-link" href="https://example.com">an external link</a>.</p>
+          <pre id="code"><code id="code-inner">const x = 1;</code></pre>
+          <table id="tbl"><tr><td id="cell">Cell text</td></tr></table>
+          <p id="p-long">${multiChunkParagraph}</p>
+        </div>
+      </article>`,
+    );
+
+    const contentEl = document.getElementById('content')!;
+    const titleEl = document.getElementById('title')!;
+    const blocks = extractReaderSpeechBlocks(contentEl, {
+      title: 'Readable Essay',
+      titleElement: titleEl,
+    });
+
+    const p1Index = blocks.findIndex((b) => b.element?.id === 'p1');
+    const pLongFirstIndex = blocks.findIndex((b) => b.element?.id === 'p-long');
+    const pLongChunks = blocks.filter((b) => b.element?.id === 'p-long');
+    expect(p1Index).toBeGreaterThanOrEqual(1);
+    expect(pLongChunks.length).toBeGreaterThan(1);
+
+    // Direct paragraph tap and inline child tap both resolve to block index
+    expect(
+      findClickedSpeechBlockIndex(blocks, document.getElementById('p1'), {
+        root: contentEl,
+      }),
+    ).toBe(p1Index);
+    expect(
+      findClickedSpeechBlockIndex(
+        blocks,
+        document.getElementById('inline-em'),
+        { root: contentEl },
+      ),
+    ).toBe(p1Index);
+
+    // Multi-chunk paragraph resolves to its first chunk index
+    expect(
+      findClickedSpeechBlockIndex(blocks, document.getElementById('p-long'), {
+        root: contentEl,
+      }),
+    ).toBe(pLongFirstIndex);
+
+    // Non-collapsed selection suppresses tap-to-speak so text selection still works
+    expect(
+      findClickedSpeechBlockIndex(blocks, document.getElementById('p1'), {
+        root: contentEl,
+        selection: {
+          isCollapsed: false,
+          toString: () => 'Opening paragraph',
+        },
+      }),
+    ).toBe(-1);
+
+    // Interactive/excluded elements return -1
+    for (const ignoredId of [
+      'inline-link',
+      'code',
+      'code-inner',
+      'tbl',
+      'cell',
+      'outline-note',
+      'title',
+    ]) {
+      expect(
+        findClickedSpeechBlockIndex(
+          blocks,
+          document.getElementById(ignoredId),
+          { root: contentEl },
+        ),
+      ).toBe(-1);
+    }
+  });
+
+  it('populates MediaSession metadata, artwork, playbackState, and action handlers and clears cleanly', () => {
+    const handlers = new Map<string, (() => void) | null>();
+    const mediaSession = {
+      metadata: null as unknown,
+      playbackState: 'none' as MediaSessionPlaybackState,
+      setActionHandler: (action: string, handler: (() => void) | null) => {
+        if (action === 'unsupported') {
+          throw new TypeError('Unsupported action');
+        }
+        handlers.set(action, handler);
+      },
+    };
+    class FakeMediaMetadata {
+      title: string;
+      artist: string;
+      album: string;
+      artwork: MediaImage[];
+      constructor(init: MediaMetadataInit) {
+        this.title = init.title ?? '';
+        this.artist = init.artist ?? '';
+        this.album = init.album ?? '';
+        this.artwork = [...(init.artwork ?? [])];
+      }
+    }
+
+    const prevMetadata = Object.getOwnPropertyDescriptor(
+      globalThis,
+      'MediaMetadata',
+    );
+    Object.defineProperty(globalThis, 'MediaMetadata', {
+      configurable: true,
+      writable: true,
+      value: FakeMediaMetadata,
+    });
+
+    try {
+      const artwork = buildReaderMediaArtwork(
+        'https://cdn.example.com/hero.jpg',
+        'https://reader.example.com',
+      );
+      expect(artwork[0]?.src).toBe('https://cdn.example.com/hero.jpg');
+      expect(
+        artwork.some((a) => a.src.endsWith('/android-chrome-512x512.png')),
+      ).toBe(true);
+
+      const events: string[] = [];
+      syncReaderMediaSession(
+        {
+          title: 'Systems Design Notes',
+          author: 'Ada Lovelace',
+          feedTitle: 'Engineering Weekly',
+          artworkUrl: 'https://cdn.example.com/hero.jpg',
+          baseOrigin: 'https://reader.example.com',
+        },
+        'speaking',
+        {
+          onPlay: () => events.push('play'),
+          onPause: () => events.push('pause'),
+          onStop: () => events.push('stop'),
+          onSeekBackward: () => events.push('seekbackward'),
+          onSeekForward: () => events.push('seekforward'),
+          onPreviousTrack: () => events.push('previoustrack'),
+          onNextTrack: () => events.push('nexttrack'),
+        },
+        mediaSession as unknown as MediaSession,
+      );
+
+      expect(mediaSession.playbackState).toBe('playing');
+      const meta = mediaSession.metadata as FakeMediaMetadata;
+      expect(meta.title).toBe('Systems Design Notes');
+      expect(meta.artist).toBe('Ada Lovelace');
+      expect(meta.album).toBe('Engineering Weekly');
+      expect(meta.artwork[0]?.src).toBe('https://cdn.example.com/hero.jpg');
+
+      for (const action of [
+        'play',
+        'pause',
+        'stop',
+        'seekbackward',
+        'seekforward',
+        'previoustrack',
+        'nexttrack',
+      ]) {
+        handlers.get(action)?.();
+      }
+      expect(events).toEqual([
+        'play',
+        'pause',
+        'stop',
+        'seekbackward',
+        'seekforward',
+        'previoustrack',
+        'nexttrack',
+      ]);
+
+      clearReaderMediaSession(mediaSession as unknown as MediaSession);
+      expect(mediaSession.playbackState).toBe('none');
+      expect(mediaSession.metadata).toBeNull();
+      expect(handlers.get('play')).toBeNull();
+      expect(handlers.get('nexttrack')).toBeNull();
+    } finally {
+      if (prevMetadata) {
+        Object.defineProperty(globalThis, 'MediaMetadata', prevMetadata);
+      } else {
+        Reflect.deleteProperty(globalThis, 'MediaMetadata');
+      }
+    }
   });
 });

@@ -4,6 +4,7 @@ export interface RegisterAuthenticatedSwOptions {
   enabled?: boolean;
   sessionId: string | null | undefined;
   pathname: string;
+  setupComplete?: boolean | null;
   idleTimeoutMs?: number;
   fallbackDelayMs?: number;
   updateIntervalMs?: number;
@@ -12,12 +13,16 @@ export interface RegisterAuthenticatedSwOptions {
 export function isServiceWorkerRegistrationAllowed(
   sessionId: string | null | undefined,
   pathname: string,
+  setupComplete: boolean | null | undefined = true,
 ): boolean {
   return (
     Boolean(sessionId) &&
     sessionId !== 'offline' &&
+    setupComplete !== false &&
     pathname !== '/login' &&
-    !pathname.startsWith('/login/')
+    !pathname.startsWith('/login/') &&
+    pathname !== '/onboarding' &&
+    !pathname.startsWith('/onboarding/')
   );
 }
 
@@ -76,7 +81,11 @@ export function registerAuthenticatedServiceWorker(
     typeof window === 'undefined' ||
     options.enabled === false ||
     !('serviceWorker' in navigator) ||
-    !isServiceWorkerRegistrationAllowed(options.sessionId, options.pathname)
+    !isServiceWorkerRegistrationAllowed(
+      options.sessionId,
+      options.pathname,
+      options.setupComplete,
+    )
   ) {
     return () => undefined;
   }

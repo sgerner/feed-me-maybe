@@ -1,1 +1,19 @@
-export * from './search-query.ts';
+export {
+  applyOperatorSuggestionToQuery,
+  deriveToolbarStateFromQuery,
+  getSearchOperatorSuggestions,
+  parseSearchQuery,
+  SearchQueryError,
+  setQueryCategoryFilter,
+  setQueryDatePreset,
+  setQueryFeedFilter,
+  setQueryScope,
+  setQueryStateFilter,
+  stripIncompleteTrailingOperators,
+  toggleQueryFeedExclusion,
+  tokenizeSearchInput,
+  type FeedPickerOption,
+  type SearchDatePresetValue,
+  type SearchOperatorSuggestion,
+  type SearchScope,
+} from './search-query.ts';

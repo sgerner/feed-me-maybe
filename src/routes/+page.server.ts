@@ -6,6 +6,7 @@ import {
   parseArticleSort,
   queryGlobalArticlePage,
 } from '#lib/server/ranking.ts';
+import { getGlobalStreamDefaults } from '#lib/server/settings.ts';
 
 export const load: PageServerLoad = async ({ locals, url }) => {
   if (!locals.sessionId) {
@@ -13,8 +14,12 @@ export const load: PageServerLoad = async ({ locals, url }) => {
   }
 
   const db = getDb();
+  const streamDefaults = getGlobalStreamDefaults(db);
   const category = normalizeCategory(url.searchParams.get('category'));
-  const sort = parseArticleSort(url.searchParams.get('sort'));
+  const sort = parseArticleSort(
+    url.searchParams.get('sort'),
+    streamDefaults.defaultArticleSort,
+  );
 
   const page = Math.max(
     1,

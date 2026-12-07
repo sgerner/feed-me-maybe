@@ -1,6 +1,8 @@
 import { normalizeCategoryKey } from '#lib/category.ts';
 import type {
   OfflineArticle,
+  OfflineArticleSort,
+  OfflineFeedFilter,
   OfflineGlobalSettings,
   OfflineHideReason,
   OfflineMutationType,
@@ -12,11 +14,15 @@ export type OfflineVisibilityFilter =
 export type OfflineVisibilityOptions = {
   filter?: OfflineVisibilityFilter;
   category?: string | null;
+  feedId?: string | null;
+  showHidden?: boolean;
 };
 
 export const DEFAULT_OFFLINE_GLOBAL_SETTINGS: OfflineGlobalSettings = {
   articleOpenMode: 'app',
   hideOnOpen: true,
+  defaultArticleSort: 'ranked',
+  defaultFeedFilter: 'all',
 };
 
 export function parseStoredHideOnOpen(
@@ -30,31 +36,83 @@ export function parseStoredHideOnOpen(
   return value === 'true' || value === '1';
 }
 
+export function parseStoredArticleSort(
+  value: string | number | boolean | null | undefined,
+): OfflineArticleSort {
+  if (value === 'newest' || value === 'oldest' || value === 'ranked') {
+    return value;
+  }
+  if (value === 'latest') return 'newest';
+  return DEFAULT_OFFLINE_GLOBAL_SETTINGS.defaultArticleSort;
+}
+
+export function parseStoredFeedFilter(
+  value: string | number | boolean | null | undefined,
+): OfflineFeedFilter {
+  return value === 'unread'
+    ? 'unread'
+    : DEFAULT_OFFLINE_GLOBAL_SETTINGS.defaultFeedFilter;
+}
+
 export function buildOfflineDataEnvelope(
   url: URL,
   options: {
     userId?: string;
     articleOpenMode?: string;
     hideOnOpen?: boolean;
+    defaultArticleSort?: OfflineArticleSort;
+    defaultFeedFilter?: OfflineFeedFilter;
   } = {},
 ): {
   type: 'data';
   nodes: [Record<string, unknown> | null, Record<string, unknown>];
 } | null {
   const routePath = url.pathname.replace(/\/__data\.json$/, '') || '/';
+  const feedDetailMatch = /^\/feeds\/([^/]+)$/.exec(routePath);
+  const isStreamRoute =
+    routePath === '/' ||
+    routePath === '/inbox' ||
+    routePath === '/saved' ||
+    routePath === '/history';
+  const isSearchRoute = routePath === '/search';
+  const isDigestRoute = routePath === '/digest';
+  const isRecoveryRoute = routePath === '/recovery';
+  const isFeedsListRoute = routePath === '/feeds';
   if (
-    routePath !== '/' &&
-    routePath !== '/inbox' &&
-    routePath !== '/saved' &&
-    routePath !== '/history' &&
-    routePath !== '/search'
+    !isStreamRoute &&
+    !isSearchRoute &&
+    !isDigestRoute &&
+    !isRecoveryRoute &&
+    !isFeedsListRoute &&
+    !feedDetailMatch
   ) {
     return null;
   }
+
+  let decodedFeedId = '';
+  if (feedDetailMatch) {
+    try {
+      decodedFeedId = decodeURIComponent(feedDetailMatch[1]);
+    } catch {
+      return null;
+    }
+    if (!decodedFeedId) return null;
+  }
+
   const category = url.searchParams.get('category')?.trim() || '';
+  const defaultArticleSort = parseStoredArticleSort(options.defaultArticleSort);
+  const defaultFeedFilter = parseStoredFeedFilter(options.defaultFeedFilter);
   const rawSort = url.searchParams.get('sort');
   const sort =
-    rawSort === 'newest' || rawSort === 'oldest' ? rawSort : 'ranked';
+    rawSort === 'ranked'
+      ? 'ranked'
+      : rawSort === 'newest' || rawSort === 'latest'
+        ? 'newest'
+        : rawSort === 'oldest'
+          ? 'oldest'
+          : routePath === '/' || routePath === '/inbox'
+            ? defaultArticleSort
+            : 'ranked';
   const invalidated = url.searchParams.get('x-sveltekit-invalidated') || '';
   const userId = options.userId || 'admin';
   const articleOpenMode =
@@ -74,51 +132,145 @@ export function buildOfflineDataEnvelope(
             sessionId: 2,
             userId: 3,
             globalSettings: 4,
-            offlineFallback: 7,
+            offlineFallback: 9,
           },
           [],
           'offline',
           userId,
-          { articleOpenMode: 5, hideOnOpen: 6 },
+          {
+            articleOpenMode: 5,
+            hideOnOpen: 6,
+            defaultArticleSort: 7,
+            defaultFeedFilter: 8,
+          },
           articleOpenMode,
           Boolean(hideOnOpen),
+          defaultArticleSort,
+          defaultFeedFilter,
           true,
         ],
         uses: { dependencies: ['app:reader-counts'] },
       }
     : null;
-  const pageNode =
-    routePath === '/search'
-      ? {
-          type: 'data',
-          data: [{ savedSearches: 1 }, []],
-          uses: { dependencies: ['app:reader-counts'] },
-        }
-      : {
-          type: 'data',
-          data: [
-            {
-              category: 1,
-              sort: 2,
-              articles: 3,
-              page: 4,
-              totalPages: 4,
-              totalArticles: 5,
-              initialHasMore: 6,
-              snapshotAt: 5,
-              snapshotRevision: 5,
-              offlineFallback: 7,
-            },
-            category,
-            sort,
-            [],
-            1,
-            0,
-            false,
-            true,
-          ],
-          uses: { url: 1 },
-        };
+
+  let pageNode: Record<string, unknown>;
+  if (isSearchRoute) {
+    pageNode = {
+      type: 'data',
+      data: [{ savedSearches: 1, offlineFallback: 2 }, [], true],
+      uses: { dependencies: ['app:reader-counts'] },
+    };
+  } else if (isDigestRoute) {
+    const rawDays = (
+      url.searchParams.get('days') ??
+      url.searchParams.get('windowDays') ??
+      '7'
+    ).trim();
+    const parsedDays = /^\d+$/.test(rawDays) ? Number(rawDays) : NaN;
+    const windowDays =
+      Number.isInteger(parsedDays) && parsedDays >= 1 && parsedDays <= 30
+        ? parsedDays
+        : 7;
+    const digestCategory = category || null;
+    const rawDigestFeed = (
+      url.searchParams.get('feedId') ??
+      url.searchParams.get('feed') ??
+      ''
+    ).trim();
+    const digestFeedId = !digestCategory ? rawDigestFeed || null : null;
+    pageNode = {
+      type: 'data',
+      data: [
+        {
+          windowDays: 1,
+          category: 2,
+          feedId: 3,
+          offlineFallback: 4,
+        },
+        windowDays,
+        digestCategory,
+        digestFeedId,
+        true,
+      ],
+      uses: { url: 1 },
+    };
+  } else if (isRecoveryRoute) {
+    pageNode = {
+      type: 'data',
+      data: [{ offlineFallback: 1 }, true],
+      uses: {},
+    };
+  } else if (isFeedsListRoute) {
+    pageNode = {
+      type: 'data',
+      data: [{ feeds: 1, userId: 2, offlineFallback: 3 }, [], userId, true],
+      uses: {},
+    };
+  } else if (feedDetailMatch) {
+    const showHiddenContent = url.searchParams.get('showHidden') === '1';
+    const unreadOnly = url.searchParams.get('unread') === '1';
+    pageNode = {
+      type: 'data',
+      data: [
+        {
+          feed: 1,
+          articles: 5,
+          page: 6,
+          totalPages: 6,
+          hiddenContentLimit: 7,
+          showHiddenContent: 8,
+          unreadOnly: 9,
+          sort: 10,
+          snapshotAt: 3,
+          feedId: 2,
+          proxyAvailable: 11,
+          offlineFallback: 4,
+        },
+        { id: 2, error_count: 3, enabled: 4, saved_count: 3 },
+        decodedFeedId,
+        0,
+        true,
+        [],
+        1,
+        null,
+        showHiddenContent,
+        unreadOnly,
+        sort,
+        false,
+      ],
+      uses: { params: ['id'], url: 1 },
+    };
+  } else {
+    pageNode = {
+      type: 'data',
+      data: [
+        {
+          category: 1,
+          sort: 2,
+          articles: 3,
+          page: 4,
+          totalPages: 4,
+          totalArticles: 5,
+          initialHasMore: 6,
+          snapshotAt: 5,
+          snapshotRevision: 5,
+          offlineFallback: 7,
+        },
+        category,
+        sort,
+        [],
+        1,
+        0,
+        false,
+        true,
+      ],
+      uses: { url: 1 },
+    };
+  }
+
+  if (invalidated.length >= 2 && invalidated[1] === '0') {
+    pageNode = { type: 'skip' };
+  }
   return {
     type: 'data',
     nodes: [layoutNode, pageNode],
@@ -215,6 +367,7 @@ export function resolveOfflineHideReason(article: {
 
 export function matchesOfflineVisibility(
   article: {
+    feed_id?: string | null;
     hidden?: boolean | number | null;
     rejected?: boolean | number | null;
     thumbs_down?: boolean | number | null;
@@ -237,10 +390,24 @@ export function matchesOfflineVisibility(
     typeof filterOrOptions === 'string'
       ? ''
       : normalizeCategoryKey(filterOrOptions.category);
+  const targetFeedId =
+    typeof filterOrOptions === 'object' &&
+    typeof filterOrOptions.feedId === 'string'
+      ? filterOrOptions.feedId.trim()
+      : '';
+  const showHidden =
+    typeof filterOrOptions === 'object' && Boolean(filterOrOptions.showHidden);
   const isHidden = Boolean(article.hidden);
   const isRejected = Boolean(article.thumbs_down || article.rejected);
   const isRead = Boolean(article.read);
   if (article.cleared_at != null && !article.saved) return false;
+  if (
+    targetFeedId &&
+    article.feed_id !== undefined &&
+    article.feed_id !== targetFeedId
+  ) {
+    return false;
+  }
   if (
     categoryKey &&
     article.feed_category !== undefined &&
@@ -258,8 +425,14 @@ export function matchesOfflineVisibility(
   if (filter === 'history') {
     return isRead && !isRejected && (!isHidden || isPureHideOnOpen);
   }
-  if (article.feed_enabled === false || article.feed_enabled === 0) {
+  if (
+    !targetFeedId &&
+    (article.feed_enabled === false || article.feed_enabled === 0)
+  ) {
     return false;
+  }
+  if (showHidden) {
+    return true;
   }
   if (filter === 'searchable') {
     return !isRejected && (!isHidden || (isRead && isPureHideOnOpen));
@@ -294,6 +467,11 @@ export function mutationDedupeKey(
   return `${articleId}:${offlineMutationGroup(type)}`;
 }
 
+export function createOfflineId(prefix: string): string {
+  const uuid = globalThis.crypto?.randomUUID?.();
+  return `${prefix}-${uuid || `${Date.now()}-${Math.random().toString(36).slice(2)}`}`;
+}
+
 export function supersedesMutationType(
   incoming: OfflineMutationType,
   prior: OfflineMutationType,
@@ -304,6 +482,16 @@ export function supersedesMutationType(
   if (incoming === 'open') {
     return prior === 'read' || prior === 'unread';
   }
+  if (prior === 'open') {
+    return (
+      incoming === 'unread' ||
+      incoming === 'read' ||
+      incoming === 'hide' ||
+      incoming === 'unhide' ||
+      incoming === 'restore' ||
+      incoming === 'thumbs_down'
+    );
+  }
   if (incoming === 'boost') {
     return (
       prior === 'hide' ||
@@ -312,15 +500,38 @@ export function supersedesMutationType(
       prior === 'thumbs_down'
     );
   }
-  if (incoming === 'thumbs_down') {
+  if (prior === 'boost') {
     return (
-      prior === 'thumbs_up' || prior === 'unthumbs_up' || prior === 'boost'
+      incoming === 'hide' ||
+      incoming === 'unhide' ||
+      incoming === 'restore' ||
+      incoming === 'thumbs_down'
     );
+  }
+  if (incoming === 'thumbs_down') {
+    return prior === 'thumbs_up' || prior === 'unthumbs_up';
   }
   if (incoming === 'thumbs_up') {
     return prior === 'thumbs_down';
   }
   return false;
+}
+
+function stampHistoryCachedIfEligible(next: OfflineArticle): OfflineArticle {
+  return !next.saved && matchesOfflineVisibility(next, 'history')
+    ? { ...next, history_cached: true }
+    : next;
+}
+
+function clearHiddenAndRejectedFields(article: OfflineArticle): OfflineArticle {
+  return stampHistoryCachedIfEligible({
+    ...article,
+    thumbs_down: false,
+    rejected: false,
+    hidden: false,
+    hide_on_open: false,
+    ...(article.hide_reason !== undefined ? { hide_reason: null } : {}),
+  });
 }
 
 export function applyMutationToArticle(
@@ -398,19 +609,8 @@ export function applyMutationToArticle(
         hide_reason:
           article.thumbs_down || article.rejected ? 'rejected' : 'manual_hide',
       };
-    case 'unhide': {
-      const next = {
-        ...article,
-        hidden: false,
-        thumbs_down: false,
-        rejected: false,
-        hide_on_open: false,
-        ...(article.hide_reason !== undefined ? { hide_reason: null } : {}),
-      };
-      return !next.saved && matchesOfflineVisibility(next, 'history')
-        ? { ...next, history_cached: true }
-        : next;
-    }
+    case 'unhide':
+      return clearHiddenAndRejectedFields(article);
     case 'thumbs_up': {
       const wasRejected = Boolean(article.thumbs_down || article.rejected);
       const next: OfflineArticle = {
@@ -430,9 +630,7 @@ export function applyMutationToArticle(
             ? { hide_reason: article.hidden ? 'manual_hide' : null }
             : {}),
       };
-      return !next.saved && matchesOfflineVisibility(next, 'history')
-        ? { ...next, history_cached: true }
-        : next;
+      return stampHistoryCachedIfEligible(next);
     }
     case 'unthumbs_up':
       return {
@@ -440,21 +638,12 @@ export function applyMutationToArticle(
         thumbs_up: false,
         ...(article.boosted !== undefined ? { boosted: false } : {}),
       };
-    case 'boost': {
-      const next = {
+    case 'boost':
+      return clearHiddenAndRejectedFields({
         ...article,
         thumbs_up: true,
         ...(article.boosted !== undefined ? { boosted: true } : {}),
-        thumbs_down: false,
-        rejected: false,
-        hidden: false,
-        hide_on_open: false,
-        ...(article.hide_reason !== undefined ? { hide_reason: null } : {}),
-      };
-      return !next.saved && matchesOfflineVisibility(next, 'history')
-        ? { ...next, history_cached: true }
-        : next;
-    }
+      });
     case 'thumbs_down':
       return {
         ...article,
@@ -467,18 +656,7 @@ export function applyMutationToArticle(
         history_cached: false,
         hide_reason: 'rejected',
       };
-    case 'restore': {
-      const next = {
-        ...article,
-        thumbs_down: false,
-        rejected: false,
-        hidden: false,
-        hide_on_open: false,
-        ...(article.hide_reason !== undefined ? { hide_reason: null } : {}),
-      };
-      return !next.saved && matchesOfflineVisibility(next, 'history')
-        ? { ...next, history_cached: true }
-        : next;
-    }
+    case 'restore':
+      return clearHiddenAndRejectedFields(article);
   }
 }

@@ -335,6 +335,10 @@ describe('Database initialization', () => {
         162,
         172,
         222,
+        223,
+        224,
+        225,
+        226,
       ];
       expect(versions).toEqual(expectedVersions);
       expect(db.pragma('table_info(articles)')).toEqual(
@@ -400,6 +404,52 @@ describe('Database initialization', () => {
         .pluck()
         .all();
       expect(jobIndexes).toContain('idx_jobs_article_lookup');
+      expect(jobIndexes).toContain('idx_jobs_active_delivery_lookup');
+      expect(jobIndexes).toContain('idx_jobs_active_webhook_lookup');
+      const webhookDeliveryIndexes = db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'webhook_deliveries'",
+        )
+        .pluck()
+        .all();
+      expect(webhookDeliveryIndexes).toContain(
+        'idx_webhook_deliveries_webhook_activity',
+      );
+      expect(webhookDeliveryIndexes).toContain(
+        'idx_webhook_deliveries_webhook_status_updated',
+      );
+      const errorLogIndexes = db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'app_error_logs'",
+        )
+        .pluck()
+        .all();
+      expect(errorLogIndexes).toContain('idx_app_error_logs_source_created');
+      expect(db.pragma('table_info(article_score_history)')).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ name: 'id' }),
+          expect.objectContaining({ name: 'article_id' }),
+          expect.objectContaining({ name: 'before_score' }),
+          expect.objectContaining({ name: 'after_score' }),
+          expect.objectContaining({ name: 'base_watermark' }),
+          expect.objectContaining({ name: 'reason' }),
+          expect.objectContaining({ name: 'trigger_article_id' }),
+          expect.objectContaining({ name: 'created_at' }),
+        ]),
+      );
+      const scoreHistoryIndexes = db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'article_score_history'",
+        )
+        .pluck()
+        .all();
+      expect(scoreHistoryIndexes).toEqual(
+        expect.arrayContaining([
+          'idx_article_score_history_lookup',
+          'idx_article_score_history_trigger_open',
+          'idx_article_score_history_created_at',
+        ]),
+      );
       db.prepare('DELETE FROM schema_migrations WHERE version = 222').run();
 
       // Verify INSERT OR REPLACE and VACUUM keep article_search_map and article_search synchronized
@@ -472,7 +522,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222,
+        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226,
       ]);
       expect(db.pragma('table_info(feeds)')).toEqual(
         expect.arrayContaining([
@@ -577,7 +627,7 @@ describe('Database initialization', () => {
 
       const defaultOut = dockerHarness.run();
       expect(defaultOut).toContain("integrity: 'ok'");
-      expect(defaultOut).toContain('schemaVersion: 222');
+      expect(defaultOut).toContain('schemaVersion: 226');
       expect(defaultOut).toContain('savedArticles: 2');
       expect(dockerHarness.readInvocations().at(-1)).toMatchObject({
         containerName: 'feed-me-maybe',
@@ -587,7 +637,7 @@ describe('Database initialization', () => {
 
       const healthyOut = dockerHarness.run(readonlySnapshot);
       expect(healthyOut).toContain("integrity: 'ok'");
-      expect(healthyOut).toContain('schemaVersion: 222');
+      expect(healthyOut).toContain('schemaVersion: 226');
       expect(healthyOut).toContain('savedArticles: 2');
       expect(healthyOut).toContain(readonlySnapshot);
       expect(dockerHarness.readInvocations().at(-1)).toMatchObject({
@@ -947,6 +997,7 @@ describe('Database initialization', () => {
           ALTER TABLE article_ai_metadata DROP COLUMN provider_id;
           ALTER TABLE article_ai_metadata DROP COLUMN model_id;
           ALTER TABLE article_ai_metadata DROP COLUMN custom_base_url;
+          DROP TABLE IF EXISTS article_score_history;
           DELETE FROM schema_migrations WHERE version >= 14;
         `);
         rawV13.pragma('foreign_keys = ON');
@@ -1158,7 +1209,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222,
+        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226,
       ]);
       expect(upgraded.pragma('integrity_check', { simple: true })).toBe('ok');
 
@@ -1377,7 +1428,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222,
+        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226,
       ]);
       expect(
         secondStartup
@@ -1718,7 +1769,8 @@ describe('Database initialization', () => {
           ALTER TABLE article_ai_metadata DROP COLUMN provider_id;
           ALTER TABLE article_ai_metadata DROP COLUMN model_id;
           ALTER TABLE article_ai_metadata DROP COLUMN custom_base_url;
-          DELETE FROM schema_migrations WHERE version IN (22, 23, 162);
+          DROP TABLE IF EXISTS article_score_history;
+          DELETE FROM schema_migrations WHERE version IN (22, 23, 24, 162, 224);
         `);
         rawV16.pragma('foreign_keys = ON');
 
@@ -1729,10 +1781,12 @@ describe('Database initialization', () => {
             .all(),
         ).toEqual([
           ...Array.from({ length: 21 }, (_, i) => i + 1),
-          24,
           156,
           172,
           222,
+          223,
+          225,
+          226,
         ]);
 
         const insFeed = rawV16.prepare(
@@ -1839,7 +1893,7 @@ describe('Database initialization', () => {
         rawV16.close();
       }
 
-      // First startup upgrades v19 -> v23
+      // First startup upgrades v19 -> v24
       initializeDatabase();
       // Second startup verifies idempotency on upgraded database
       closeDb();
@@ -1854,7 +1908,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222,
+        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226,
       ]);
       expect(
         db
@@ -2097,7 +2151,8 @@ describe('Database initialization', () => {
           ALTER TABLE article_ai_metadata DROP COLUMN provider_id;
           ALTER TABLE article_ai_metadata DROP COLUMN model_id;
           ALTER TABLE article_ai_metadata DROP COLUMN custom_base_url;
-          DELETE FROM schema_migrations WHERE version IN (17, 18, 19, 22, 23, 162);
+          DROP TABLE IF EXISTS article_score_history;
+          DELETE FROM schema_migrations WHERE version IN (17, 18, 19, 22, 23, 24, 162, 224);
         `);
         rawDb.pragma('foreign_keys = ON');
 
@@ -2110,10 +2165,12 @@ describe('Database initialization', () => {
           ...Array.from({ length: 16 }, (_, i) => i + 1),
           20,
           21,
-          24,
           156,
           172,
           222,
+          223,
+          225,
+          226,
         ]);
 
         const now = Date.now();
@@ -2430,7 +2487,7 @@ describe('Database initialization', () => {
 
       const expectedVersions = [
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222,
+        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226,
       ];
       expect(
         firstCombined
@@ -2933,7 +2990,7 @@ describe('Database initialization', () => {
       .all();
     expect(afterUpgradeVersions).toEqual([
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
-      22, 23, 24, 156, 162, 172, 222,
+      22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226,
     ]);
     const upgradedIndexes = db
       .prepare(
@@ -3111,7 +3168,7 @@ describe('Database initialization', () => {
         .all(),
     ).toEqual([
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
-      22, 23, 24, 156, 162, 172, 222,
+      22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226,
     ]);
   });
 
@@ -3478,7 +3535,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222,
+        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226,
       ]);
 
       expect(
@@ -3630,7 +3687,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222,
+        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226,
       ]);
     } finally {
       closeDb();
@@ -3690,6 +3747,7 @@ describe('Database initialization', () => {
         ALTER TABLE feeds DROP COLUMN auth_password;
         ALTER TABLE feeds DROP COLUMN cookie_header;
         ALTER TABLE feeds DROP COLUMN user_agent;
+        DROP TABLE IF EXISTS article_score_history;
         DELETE FROM schema_migrations WHERE version >= 14;
       `);
       seedDb.pragma('foreign_keys = ON');
@@ -3786,7 +3844,7 @@ describe('Database initialization', () => {
       const upgradedDb = getDb();
       const expectedUpgradedVersions = [
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222,
+        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226,
       ];
 
       expect(
@@ -3929,5 +3987,119 @@ describe('Database initialization', () => {
       initializeDatabase();
       rmSync(upgradeDir, { recursive: true, force: true });
     }
+  });
+
+  it('upgrades a v222 database to v223 with webhook delivery and active job covering indexes idempotently', async () => {
+    const { closeDb } = await import('./index');
+    const upgradeDir = mkdtempSync(
+      join(tmpdir(), 'feed-me-maybe-v223-upgrade-'),
+    );
+    const upgradeDbPath = join(upgradeDir, 'v222.db');
+    const previousDbUrl = process.env.DATABASE_URL;
+
+    const v223Indexes = [
+      'idx_app_error_logs_source_created',
+      'idx_jobs_active_delivery_lookup',
+      'idx_jobs_active_webhook_lookup',
+      'idx_webhook_deliveries_webhook_activity',
+      'idx_webhook_deliveries_webhook_status_updated',
+    ];
+
+    try {
+      closeDb();
+      process.env.DATABASE_URL = upgradeDbPath;
+      initializeDatabase();
+
+      // Simulate a pre-v223 database by dropping the v223 indexes and migration record
+      const seededDb = getDb();
+      for (const indexName of v223Indexes) {
+        seededDb.exec(`DROP INDEX IF EXISTS ${indexName}`);
+      }
+      seededDb
+        .prepare('DELETE FROM schema_migrations WHERE version = 223')
+        .run();
+      expect(
+        seededDb
+          .prepare(
+            `SELECT name FROM sqlite_master WHERE type = 'index' AND name IN (${v223Indexes.map(() => '?').join(', ')})`,
+          )
+          .pluck()
+          .all(...v223Indexes),
+      ).toEqual([]);
+
+      closeDb();
+      initializeDatabase();
+      const upgradedDb = getDb();
+
+      expect(
+        upgradedDb
+          .prepare('SELECT name FROM schema_migrations WHERE version = 223')
+          .pluck()
+          .get(),
+      ).toBe('webhook_delivery_and_job_covering_indexes');
+
+      expect(
+        upgradedDb
+          .prepare(
+            `SELECT name FROM sqlite_master WHERE type = 'index' AND name IN (${v223Indexes.map(() => '?').join(', ')}) ORDER BY name`,
+          )
+          .pluck()
+          .all(...v223Indexes),
+      ).toEqual(v223Indexes);
+
+      // Second startup must be idempotent
+      closeDb();
+      initializeDatabase();
+      const reopenedDb = getDb();
+      expect(
+        reopenedDb
+          .prepare(
+            `SELECT name FROM sqlite_master WHERE type = 'index' AND name IN (${v223Indexes.map(() => '?').join(', ')}) ORDER BY name`,
+          )
+          .pluck()
+          .all(...v223Indexes),
+      ).toEqual(v223Indexes);
+    } finally {
+      closeDb();
+      if (previousDbUrl === undefined) {
+        delete process.env.DATABASE_URL;
+      } else {
+        process.env.DATABASE_URL = previousDbUrl;
+      }
+      initializeDatabase();
+      rmSync(upgradeDir, { recursive: true, force: true });
+    }
+  });
+
+  it('upgrades an existing database cleanly via migration 225 to create read_tokens and indexes', async () => {
+    const { getDb } = await import('./index');
+    const { initializeDatabase } = await import('./migrate');
+    const db = getDb();
+
+    db.exec(`
+      DROP TABLE IF EXISTS read_tokens;
+      DELETE FROM schema_migrations WHERE version = 225;
+    `);
+
+    initializeDatabase();
+
+    expect(
+      db
+        .prepare(
+          'SELECT version, name FROM schema_migrations WHERE version = 225',
+        )
+        .get(),
+    ).toEqual({
+      version: 225,
+      name: 'read_tokens_and_outbound_syndication',
+    });
+    expect(
+      db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'read_tokens' AND name NOT LIKE 'sqlite_autoindex_%' ORDER BY name",
+        )
+        .pluck()
+        .all(),
+    ).toEqual(['idx_read_tokens_created', 'idx_read_tokens_hash']);
   });
 });

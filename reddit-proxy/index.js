@@ -320,7 +320,7 @@ function buildResponseHeaders(upstreamHeaders) {
   return headers;
 }
 
-export default /** @satisfies {typeof import('./index.d.ts').default} */ ({
+const worker = /** @satisfies {typeof import('./index.d.ts').default} */ ({
   async fetch(/** @type {Request} */ request) {
     if (request.method === 'OPTIONS') {
       return new Response(null, {
@@ -365,3 +365,12 @@ export default /** @satisfies {typeof import('./index.d.ts').default} */ ({
     }
   },
 });
+
+void (
+  /** @satisfies {typeof import('./index.d.ts')} */ ({
+    default: worker,
+    isSafeTargetUrl,
+  })
+);
+
+export default worker;

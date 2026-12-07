@@ -78,6 +78,72 @@ export function ensureHttpsWww(input: string): URL {
   return url;
 }
 
+export function deriveRedditThreadPermalink(
+  value: string | null | undefined,
+  options: { isComment?: boolean; commentId?: string } = {},
+): string | undefined {
+  if (typeof value !== 'string' || !value.trim()) return undefined;
+  let parsed: URL;
+  try {
+    parsed = new URL(value.trim());
+  } catch {
+    return undefined;
+  }
+  if (!['http:', 'https:'].includes(parsed.protocol)) return undefined;
+  if (parsed.username || parsed.password) return undefined;
+  if (!isRedditUrl(parsed.href)) return undefined;
+
+  const trimmedPath = parsed.pathname.replace(/\/+$/, '');
+  const withoutExt = trimmedPath
+    .replace(/\.(?:json|rss)$/i, '')
+    .replace(/\/+$/, '');
+  const hadFeedExt = withoutExt.length !== trimmedPath.length;
+  const parts = withoutExt.split('/').filter(Boolean);
+
+  const first = parts[0]?.toLowerCase();
+  const third = parts[2]?.toLowerCase();
+  let commentsIdx = -1;
+  if (first === 'comments') {
+    commentsIdx = 0;
+  } else if (
+    (first === 'r' || first === 'user' || first === 'u') &&
+    third === 'comments'
+  ) {
+    commentsIdx = 2;
+  }
+  if (commentsIdx === -1) return undefined;
+
+  const tail = parts.slice(commentsIdx + 1);
+  if (tail.length === 0) return undefined;
+
+  const normalizedCommentId = options.commentId?.trim().toLowerCase() || '';
+  let keepTailCount = Math.min(tail.length, 2);
+  let truncated = tail.length > 2 || hadFeedExt;
+
+  if (tail.length >= 3 && tail[1]?.toLowerCase() === 'comment') {
+    keepTailCount = 1;
+    truncated = true;
+  } else if (
+    tail.length === 2 &&
+    options.isComment &&
+    normalizedCommentId &&
+    tail[1]?.toLowerCase() === normalizedCommentId &&
+    tail[0]?.toLowerCase() !== normalizedCommentId
+  ) {
+    keepTailCount = 1;
+    truncated = true;
+  }
+
+  if (!truncated) {
+    return parsed.href;
+  }
+
+  const threadParts = parts.slice(0, commentsIdx + 1 + keepTailCount);
+  const resolved = new URL(parsed.origin);
+  resolved.pathname = `/${threadParts.join('/')}/`;
+  return resolved.href;
+}
+
 function normalizeRedditWebUrl(
   value: unknown,
   fallbackThreadUrl?: string,

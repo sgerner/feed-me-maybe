@@ -15,6 +15,7 @@ import {
   expect,
   it,
   vi,
+  type Mock,
 } from 'vitest';
 import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
 import {
@@ -24,10 +25,12 @@ import {
 } from '#lib/utils/keyboard-shortcuts.ts';
 import { isBrokenThumbnailElement } from '#lib/client/article-card.ts';
 import {
+  buildOpmlExportHref,
   formatSavedBookmarkDeleteWarning,
   isErroredFeed,
   resolveFeedDisplayStatus,
 } from '#lib/feeds.ts';
+import { hasSyntheticOfflineFallback } from '#lib/offline/state.ts';
 import { load } from './+page.server';
 import {
   applyFeedStateMutationToFeeds,
@@ -198,6 +201,165 @@ describe('/feeds +page.server load', () => {
       else process.env.APP_SECRET = originalSecret;
     }
   });
+
+  it('computes undated fetched_at activity fallback, 30-day cadence/read/hidden metrics, dormancy, quiet-poll backoff, and dormant batch filter actions', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { POST: batchPost } = await import('../api/feeds/batch/+server.ts');
+    const db = getDb();
+    const now = Date.now();
+    const dayMs = 24 * 60 * 60 * 1000;
+
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, category, enabled, poll_interval_mins, fetch_count_since_change,
+        error_count, last_fetch_status, last_fetch_at, last_error, created_at, updated_at
+      ) VALUES
+        ('f-noisy', 'https://noisy.example/rss', 'Noisy Wire', 'News', 1, 30, 15, 0, 'success', ?, '', ?, ?),
+        ('f-undated', 'https://undated.example/rss', 'Undated Digest', 'Tech', 1, 30, 0, 0, 'success', ?, '', ?, ?),
+        ('f-dormant-empty', 'https://empty.example/rss', 'Silent Launch', 'Tech', 1, 30, 55, 0, 'success', ?, '', ?, ?),
+        ('f-dormant-old', 'https://archive.example/rss', 'Quarterly Notes', 'Essays', 1, 30, 20, 0, 'success', ?, '', ?, ?)`,
+    ).run(
+      now - 5 * 60_000,
+      now - 60 * dayMs,
+      now,
+      now - 5 * 60_000,
+      now - 20 * dayMs,
+      now,
+      now - 5 * 60_000,
+      now - 45 * dayMs,
+      now,
+      now - 5 * 60_000,
+      now - 180 * dayMs,
+      now,
+    );
+
+    const insertArt = db.prepare(
+      `INSERT INTO articles (
+        id, feed_id, guid, url, title, published_at, read, hidden, rejected, thumbs_down, fetched_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)`,
+    );
+
+    // f-noisy: 10 articles in 30d window (6 hidden = 60%, 3 read)
+    for (let i = 1; i <= 10; i += 1) {
+      const ts = now - i * dayMs;
+      insertArt.run(
+        `noisy-${i}`,
+        'f-noisy',
+        `g-noisy-${i}`,
+        `https://noisy.example/${i}`,
+        `Noisy ${i}`,
+        ts,
+        i <= 3 ? 1 : 0,
+        i <= 6 ? 1 : 0,
+        ts,
+        ts,
+        ts,
+      );
+    }
+
+    // f-undated: published_at IS NULL, fetched 2 days ago
+    const undatedFetchedAt = now - 2 * dayMs;
+    insertArt.run(
+      'undated-1',
+      'f-undated',
+      'g-undated-1',
+      'https://undated.example/1',
+      'Undated Entry',
+      null,
+      1,
+      0,
+      undatedFetchedAt,
+      undatedFetchedAt,
+      undatedFetchedAt,
+    );
+
+    // f-dormant-old: last post 120 days ago (> 90 days)
+    const dormantOldAt = now - 120 * dayMs;
+    insertArt.run(
+      'old-1',
+      'f-dormant-old',
+      'g-old-1',
+      'https://archive.example/1',
+      'Old Essay',
+      dormantOldAt,
+      1,
+      0,
+      dormantOldAt,
+      dormantOldAt,
+      dormantOldAt,
+    );
+
+    const data = (await load({
+      locals: { sessionId: 'sess-hygiene' },
+    } as Parameters<typeof load>[0])) as {
+      feeds: Array<Record<string, unknown>>;
+    };
+
+    const byId = new Map(data.feeds.map((f) => [f.id as string, f]));
+    expect(byId.get('f-noisy')).toMatchObject({
+      health_status: 'healthy',
+      is_dormant: false,
+      posts_30d: 10,
+      posts_per_week: 2.3,
+      read_count_30d: 3,
+      hidden_count_30d: 6,
+      hidden_rate_30d: 60,
+      effective_poll_interval_mins: 60,
+      quiet_backoff_multiplier: 2,
+    });
+    expect(byId.get('f-undated')).toMatchObject({
+      health_status: 'healthy',
+      is_dormant: false,
+      last_published_at: null,
+      last_activity_at: undatedFetchedAt,
+      last_activity_undated: true,
+      posts_30d: 1,
+      read_count_30d: 1,
+    });
+    expect(byId.get('f-dormant-empty')).toMatchObject({
+      health_status: 'dormant',
+      is_dormant: true,
+      unread_count: 0,
+      visible_count: 0,
+      total_items: 0,
+      last_activity_at: null,
+      effective_poll_interval_mins: 120,
+      quiet_backoff_multiplier: 4,
+    });
+    expect(byId.get('f-dormant-old')).toMatchObject({
+      health_status: 'dormant',
+      is_dormant: true,
+      total_items: 1,
+      last_activity_at: dormantOldAt,
+      last_activity_undated: false,
+    });
+
+    // Server-side batch endpoint supports statusFilter: 'dormant'
+    const batchRes = await batchPost({
+      locals: { sessionId: 'sess-hygiene' },
+      request: new Request('http://localhost/api/feeds/batch', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          action: 'disable',
+          statusFilter: 'dormant',
+        }),
+      }),
+    } as unknown as Parameters<typeof batchPost>[0]);
+    expect(batchRes.status).toBe(200);
+    const batchJson = (await batchRes.json()) as { updated: number };
+    expect(batchJson.updated).toBe(2);
+
+    const enabledRows = db
+      .prepare('SELECT id, enabled FROM feeds ORDER BY id ASC')
+      .all() as Array<{ id: string; enabled: number }>;
+    expect(enabledRows).toEqual([
+      { id: 'f-dormant-empty', enabled: 0 },
+      { id: 'f-dormant-old', enabled: 0 },
+      { id: 'f-noisy', enabled: 1 },
+      { id: 'f-undated', enabled: 1 },
+    ]);
+  });
 });
 
 type TestFeed = {
@@ -221,18 +383,34 @@ type TestFeed = {
   unread_count: number;
   saved_count?: number;
   visible_count: number;
+  total_items?: number;
   last_published_at?: number | null;
+  last_activity_at?: number | null;
+  last_activity_undated?: boolean;
+  posts_30d?: number;
+  posts_per_week?: number;
+  read_count_30d?: number;
+  hidden_count_30d?: number;
+  hidden_rate_30d?: number;
+  is_dormant?: boolean;
+  effective_poll_interval_mins?: number;
+  quiet_backoff_multiplier?: number;
 };
 
 type FeedsPageMocks = {
-  refreshAll: ReturnType<typeof vi.fn>;
-  fetchWithCsrf: ReturnType<typeof vi.fn>;
-  importOpmlWithToasts: ReturnType<typeof vi.fn>;
-  cancelFeedSync: ReturnType<typeof vi.fn>;
-  retryFailedCrawls: ReturnType<typeof vi.fn>;
-  syncOfflineFeedAction: ReturnType<typeof vi.fn>;
-  addToast: ReturnType<typeof vi.fn>;
-  openAddFeed: ReturnType<typeof vi.fn>;
+  refreshAll: Mock<(...args: any[]) => any>;
+  fetchWithCsrf: Mock<(...args: any[]) => any>;
+  importOpmlWithToasts: Mock<(...args: any[]) => any>;
+  importOpmlUrlWithToasts: Mock<(...args: any[]) => any>;
+  buildOpmlExportHref: typeof buildOpmlExportHref;
+  cancelFeedSync: Mock<(...args: any[]) => any>;
+  retryFailedCrawls: Mock<(...args: any[]) => any>;
+  getCachedArticles: Mock<(...args: any[]) => any>;
+  getCachedLayoutFeedSummary: Mock<(...args: any[]) => any>;
+  hasSyntheticOfflineFallback: typeof hasSyntheticOfflineFallback;
+  syncOfflineFeedAction: Mock<(...args: any[]) => any>;
+  addToast: Mock<(...args: any[]) => any>;
+  openAddFeed: Mock<(...args: any[]) => any>;
   hasShortcutModifiers: typeof hasShortcutModifiers;
   isEditableTarget: typeof isEditableTarget;
   isModalTargetOrOpen: typeof isModalTargetOrOpen;
@@ -693,6 +871,38 @@ function sampleFeeds(
     unread_count: item.unread_count ?? 1,
     saved_count: item.saved_count ?? 0,
     visible_count: item.visible_count ?? 5,
+    ...(item.total_items !== undefined
+      ? { total_items: item.total_items }
+      : {}),
+    ...(item.last_published_at !== undefined
+      ? { last_published_at: item.last_published_at }
+      : {}),
+    ...(item.last_activity_at !== undefined
+      ? { last_activity_at: item.last_activity_at }
+      : {}),
+    ...(item.last_activity_undated !== undefined
+      ? { last_activity_undated: item.last_activity_undated }
+      : {}),
+    ...(item.posts_30d !== undefined ? { posts_30d: item.posts_30d } : {}),
+    ...(item.posts_per_week !== undefined
+      ? { posts_per_week: item.posts_per_week }
+      : {}),
+    ...(item.read_count_30d !== undefined
+      ? { read_count_30d: item.read_count_30d }
+      : {}),
+    ...(item.hidden_count_30d !== undefined
+      ? { hidden_count_30d: item.hidden_count_30d }
+      : {}),
+    ...(item.hidden_rate_30d !== undefined
+      ? { hidden_rate_30d: item.hidden_rate_30d }
+      : {}),
+    ...(item.is_dormant !== undefined ? { is_dormant: item.is_dormant } : {}),
+    ...(item.effective_poll_interval_mins !== undefined
+      ? { effective_poll_interval_mins: item.effective_poll_interval_mins }
+      : {}),
+    ...(item.quiet_backoff_multiplier !== undefined
+      ? { quiet_backoff_multiplier: item.quiet_backoff_multiplier }
+      : {}),
   }));
 }
 
@@ -807,8 +1017,17 @@ describe('feeds page batch delete alertdialog accessibility', () => {
     const categoryModuleUrl = pathToFileURL(
       path.join(repoRoot, 'src/lib/category.ts'),
     ).href;
+    const redirectBannerModuleUrl = pathToFileURL(
+      path.join(repoRoot, 'src/lib/redirect-banner.ts'),
+    ).href;
     const focusModuleUrl = pathToFileURL(
       path.join(repoRoot, 'src/lib/utils/focus.ts'),
+    ).href;
+    const sessionAuthModuleUrl = pathToFileURL(
+      path.join(repoRoot, 'src/lib/client/session-auth.ts'),
+    ).href;
+    const redirectModuleUrl = pathToFileURL(
+      path.join(repoRoot, 'src/lib/redirect.ts'),
     ).href;
 
     svelteClient = (await import(svelteClientUrl)) as typeof import('svelte');
@@ -824,8 +1043,13 @@ describe('feeds page batch delete alertdialog accessibility', () => {
         'export const refreshAll = (...args) => globalThis.__feedsPageTestMocks.refreshAll(...args);',
         'export const fetchWithCsrf = (...args) => globalThis.__feedsPageTestMocks.fetchWithCsrf(...args);',
         'export const importOpmlWithToasts = (...args) => globalThis.__feedsPageTestMocks.importOpmlWithToasts(...args);',
+        'export const importOpmlUrlWithToasts = (...args) => globalThis.__feedsPageTestMocks.importOpmlUrlWithToasts(...args);',
+        'export const buildOpmlExportHref = (...args) => globalThis.__feedsPageTestMocks.buildOpmlExportHref(...args);',
         'export const cancelFeedSync = (...args) => globalThis.__feedsPageTestMocks.cancelFeedSync(...args);',
         'export const retryFailedCrawls = (...args) => globalThis.__feedsPageTestMocks.retryFailedCrawls(...args);',
+        'export const getCachedArticles = (...args) => globalThis.__feedsPageTestMocks.getCachedArticles(...args);',
+        'export const getCachedLayoutFeedSummary = (...args) => globalThis.__feedsPageTestMocks.getCachedLayoutFeedSummary(...args);',
+        'export const hasSyntheticOfflineFallback = (...args) => globalThis.__feedsPageTestMocks.hasSyntheticOfflineFallback(...args);',
         'export const syncOfflineFeedAction = (...args) => globalThis.__feedsPageTestMocks.syncOfflineFeedAction(...args);',
         'export const addToast = (...args) => globalThis.__feedsPageTestMocks.addToast(...args);',
         'export const hasShortcutModifiers = (...args) => globalThis.__feedsPageTestMocks.hasShortcutModifiers(...args);',
@@ -900,8 +1124,20 @@ describe('feeds page batch delete alertdialog accessibility', () => {
           `from ${JSON.stringify(categoryModuleUrl)}`,
         )
         .replace(
+          /from\s+['"]#lib\/redirect-banner\.ts['"]/g,
+          `from ${JSON.stringify(redirectBannerModuleUrl)}`,
+        )
+        .replace(
           /from\s+['"]#lib\/client\/csrf\.ts['"]/g,
           `from ${JSON.stringify(stubsUrl)}`,
+        )
+        .replace(
+          /from\s+['"]#lib\/client\/session-auth\.ts['"]/g,
+          `from ${JSON.stringify(sessionAuthModuleUrl)}`,
+        )
+        .replace(
+          /from\s+['"]#lib\/redirect\.ts['"]/g,
+          `from ${JSON.stringify(redirectModuleUrl)}`,
         )
         .replace(
           /from\s+['"]#lib\/client\/article-card\.ts['"]/g,
@@ -953,12 +1189,22 @@ describe('feeds page batch delete alertdialog accessibility', () => {
       'src/lib/components/FeedIcon.svelte',
       'FeedIcon.mjs',
     );
+    const opmlImportSummaryUrl = await compileSvelteToMjs(
+      'src/lib/components/OpmlImportSummary.svelte',
+      'OpmlImportSummary.mjs',
+    );
+    const streamHeaderUrl = await compileSvelteToMjs(
+      'src/lib/components/StreamHeader.svelte',
+      'StreamHeader.mjs',
+    );
     const feedsPageUrl = await compileSvelteToMjs(
       'src/routes/feeds/+page.svelte',
       'FeedsPage.mjs',
       {
         '#lib/components/FeedConfirmDialog.svelte': feedConfirmDialogUrl,
         '#lib/components/FeedIcon.svelte': feedIconUrl,
+        '#lib/components/OpmlImportSummary.svelte': opmlImportSummaryUrl,
+        '#lib/components/StreamHeader.svelte': streamHeaderUrl,
       },
     );
 
@@ -993,8 +1239,13 @@ describe('feeds page batch delete alertdialog accessibility', () => {
         json: async () => ({ updated: 1 }),
       }),
       importOpmlWithToasts: vi.fn(),
+      importOpmlUrlWithToasts: vi.fn().mockResolvedValue(undefined),
+      buildOpmlExportHref,
       cancelFeedSync: vi.fn(),
       retryFailedCrawls: vi.fn().mockResolvedValue(true),
+      getCachedArticles: vi.fn().mockResolvedValue([]),
+      getCachedLayoutFeedSummary: vi.fn().mockResolvedValue(null),
+      hasSyntheticOfflineFallback,
       syncOfflineFeedAction: vi.fn().mockResolvedValue(undefined),
       addToast: vi.fn(),
       openAddFeed: vi.fn(),
@@ -2731,6 +2982,275 @@ describe('feeds page batch delete alertdialog accessibility', () => {
     expect(target.textContent).not.toContain('Saved ••••••••');
   });
 
+  it('hydrates cached active and paused feeds when /feeds/__data.json returns offlineFallback: true while navigator.onLine is true', async () => {
+    vi.stubGlobal('navigator', { userAgent: 'node', onLine: true });
+    const target = document.getElementById('app') as HTMLElement;
+    mountedInstance = svelteClient.mount(FeedsPageComponent, {
+      target,
+      props: {
+        data: {
+          feeds: [],
+          userId: 'reader',
+          offlineFallback: true,
+        },
+      },
+      context: new Map<string, unknown>([
+        ['openAddFeed', mocks.openAddFeed],
+        [
+          SHELL_FEED_STATE_CONTEXT_KEY,
+          {
+            getFeeds: () => [
+              {
+                id: 'feed-active-1',
+                url: 'https://active.example/rss.xml',
+                title: 'Active Engineering Blog',
+                category: 'Engineering',
+                enabled: 1,
+                unread_count: 3,
+              },
+              {
+                id: 'feed-paused-1',
+                url: 'https://paused.example/rss.xml',
+                title: 'Paused Archive Feed',
+                category: 'Archive',
+                enabled: 0,
+                unread_count: 2,
+              },
+            ],
+            getFeedCategories: () => ['Archive', 'Engineering'],
+            getSavedSearches: () => [],
+            getUserId: () => 'reader',
+            getTotalFeeds: () => 2,
+            getPausedFeeds: () => 1,
+          },
+        ],
+      ]),
+    });
+    svelteClient.flushSync();
+    await flushUi();
+
+    expect(target.textContent).toContain('Active Engineering Blog');
+    expect(target.textContent).toContain('Paused Archive Feed');
+
+    // Filter to Paused status pill -> preserves paused feed
+    findButtonByText(target, 'Paused (1)').click();
+    await flushUi();
+    expect(target.textContent).toContain('Paused Archive Feed');
+    expect(target.textContent).not.toContain('Active Engineering Blog');
+  });
+
+  it('surfaces 30d cadence/read/hidden metrics, undated fallback, quiet backoff, Dormant filter batch Pause, and Volume/Noise/null-first Oldest post sorts', async () => {
+    const now = Date.now();
+    const dayMs = 24 * 60 * 60 * 1000;
+    mocks.fetchWithCsrf.mockResolvedValue({
+      ok: true,
+      json: async () => ({ updated: 2 }),
+    });
+
+    const target = mountFeedsPage(
+      sampleFeeds([
+        {
+          id: 'f-high-vol',
+          url: 'https://highvol.example/rss',
+          title: 'High Volume Wire',
+          category: 'News',
+          enabled: 1,
+          error_count: 0,
+          health_status: 'healthy',
+          unread_count: 8,
+          visible_count: 40,
+          total_items: 40,
+          last_published_at: now - 1 * dayMs,
+          last_activity_at: now - 1 * dayMs,
+          last_activity_undated: false,
+          posts_30d: 60,
+          posts_per_week: 14,
+          read_count_30d: 12,
+          hidden_count_30d: 6,
+          hidden_rate_30d: 10,
+          quiet_backoff_multiplier: 1,
+        },
+        {
+          id: 'f-noisy-undated',
+          url: 'https://noisy.example/rss',
+          title: 'Noisy Undated Feed',
+          category: 'Tech',
+          enabled: 1,
+          error_count: 0,
+          health_status: 'healthy',
+          unread_count: 3,
+          visible_count: 10,
+          total_items: 10,
+          last_published_at: null,
+          last_activity_at: now - 5 * dayMs,
+          last_activity_undated: true,
+          posts_30d: 10,
+          posts_per_week: 2.3,
+          read_count_30d: 1,
+          hidden_count_30d: 8,
+          hidden_rate_30d: 80,
+          quiet_backoff_multiplier: 2,
+          effective_poll_interval_mins: 60,
+        },
+        {
+          id: 'f-dormant-zero',
+          url: 'https://zero.example/rss',
+          title: 'Zero Item Dormant',
+          category: 'Archive',
+          enabled: 1,
+          error_count: 0,
+          health_status: 'dormant',
+          is_dormant: true,
+          unread_count: 0,
+          visible_count: 0,
+          total_items: 0,
+          last_published_at: null,
+          last_activity_at: null,
+          last_activity_undated: false,
+          posts_30d: 0,
+          posts_per_week: 0,
+          read_count_30d: 0,
+          hidden_count_30d: 0,
+          hidden_rate_30d: null as unknown as undefined,
+          quiet_backoff_multiplier: 4,
+          effective_poll_interval_mins: 120,
+        },
+        {
+          id: 'f-dormant-old',
+          url: 'https://old.example/rss',
+          title: 'Ancient Essay Dormant',
+          category: 'Essays',
+          enabled: 1,
+          error_count: 0,
+          health_status: 'dormant',
+          is_dormant: true,
+          unread_count: 0,
+          visible_count: 4,
+          total_items: 4,
+          last_published_at: now - 150 * dayMs,
+          last_activity_at: now - 150 * dayMs,
+          last_activity_undated: false,
+          posts_30d: 0,
+          posts_per_week: 0,
+          read_count_30d: 0,
+          hidden_count_30d: 0,
+          quiet_backoff_multiplier: 2,
+          effective_poll_interval_mins: 60,
+        },
+      ]),
+    );
+    await flushUi();
+
+    // Verify 30d metrics, undated fallback, Dormant badge, and quiet-poll backoff badges render
+    expect(target.textContent).toContain('30d: 14/wk · 12 read · 10% hidden');
+    expect(target.textContent).toContain('30d: 2.3/wk · 1 read · 80% hidden');
+    expect(target.textContent).toContain('(undated)');
+    expect(target.textContent).toContain('2x quiet backoff');
+    expect(target.textContent).toContain('4x quiet backoff');
+    expect(target.textContent).toContain('Dormant (2)');
+
+    const cardTitlesInOrder = () =>
+      Array.from(target.querySelectorAll('h3')).map((el) =>
+        el.textContent?.trim(),
+      );
+
+    // Null-first Oldest post sort: zero-item feed comes before 150d-old, 5d-old (undated), and 1d-old feeds
+    findButtonByText(target, 'Oldest post').click();
+    await flushUi();
+    expect(cardTitlesInOrder()).toEqual([
+      'Zero Item Dormant',
+      'Ancient Essay Dormant',
+      'Noisy Undated Feed',
+      'High Volume Wire',
+    ]);
+
+    // Volume sort: descending posts_per_week
+    findButtonByText(target, 'Volume').click();
+    await flushUi();
+    expect(cardTitlesInOrder().slice(0, 2)).toEqual([
+      'High Volume Wire',
+      'Noisy Undated Feed',
+    ]);
+
+    // Noise sort: descending hidden_rate_30d
+    findButtonByText(target, 'Noise').click();
+    await flushUi();
+    expect(cardTitlesInOrder().slice(0, 2)).toEqual([
+      'Noisy Undated Feed',
+      'High Volume Wire',
+    ]);
+
+    // Dormant filter + 2-click Select shown -> Pause
+    findButtonByText(target, 'Dormant (2)').click();
+    await flushUi();
+    expect(cardTitlesInOrder()).toEqual([
+      'Ancient Essay Dormant',
+      'Zero Item Dormant',
+    ]);
+
+    findButtonByText(target, 'Select shown').click();
+    await flushUi();
+    findButtonByText(target, 'Pause').click();
+    await flushUi();
+
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledWith(
+      '/api/feeds/batch',
+      expect.objectContaining({ method: 'POST' }),
+    );
+    const batchCall = mocks.fetchWithCsrf.mock.calls.find(
+      (call) => call[0] === '/api/feeds/batch',
+    );
+    const parsedBatch = JSON.parse(
+      (batchCall?.[1] as { body?: string })?.body ?? '{}',
+    ) as { action: string; feedIds: string[] };
+    expect(parsedBatch.action).toBe('disable');
+    expect([...parsedBatch.feedIds].sort()).toEqual([
+      'f-dormant-old',
+      'f-dormant-zero',
+    ]);
+  });
+
+  it('preserves offline shell fallback rendering when optional 30-day cadence, noise, and backoff fields are absent', async () => {
+    vi.stubGlobal('navigator', { userAgent: 'node', onLine: false });
+    const target = document.getElementById('app') as HTMLElement;
+    mountedInstance = svelteClient.mount(FeedsPageComponent, {
+      target,
+      props: { data: { feeds: [] } },
+      context: new Map<unknown, unknown>([
+        ['openAddFeed', mocks.openAddFeed],
+        [
+          SHELL_FEED_STATE_CONTEXT_KEY,
+          {
+            getUserId: () => 'admin',
+            getFeeds: () => [
+              {
+                id: 'offline-feed-1',
+                title: 'Cached Offline Reader Feed',
+                url: 'https://offline.example/rss.xml',
+                icon_url: null,
+                category: 'Offline',
+                enabled: 1,
+                unread_count: 3,
+                error_count: 0,
+                health_status: 'healthy',
+              },
+            ],
+          },
+        ],
+      ]),
+    });
+    svelteClient.flushSync();
+    await flushUi();
+
+    const normalizedText = target.textContent?.replace(/\s+/g, ' ') ?? '';
+    expect(normalizedText).toContain('Cached Offline Reader Feed');
+    expect(normalizedText).toContain('Last post: None');
+    expect(normalizedText).not.toContain('30d:');
+    expect(normalizedText).not.toContain('quiet backoff');
+    expect(normalizedText).not.toContain('NaN');
+    expect(normalizedText).not.toContain('undefined');
+  });
+
   it('previews affected saved searches in a confirmation dialog before ungrouping, restores focus on Escape/Cancel, and executes clear_category on Confirm', async () => {
     mocks.fetchWithCsrf = vi.fn().mockResolvedValue({
       ok: true,
@@ -2875,5 +3395,372 @@ describe('feeds page batch delete alertdialog accessibility', () => {
     expect(
       target.querySelector('[aria-label="Rename Systems"]'),
     ).not.toBeNull();
+  });
+
+  it('prevents Retry, Enable, and Pause bulk button conflicts across active, paused, error_limit, and config-suspended selections and renders OPML warnings', async () => {
+    const target = mountFeedsPage([
+      {
+        id: 'feed-active',
+        url: 'https://active.example/rss',
+        title: 'Active Dispatch',
+        category: 'Ops',
+        enabled: 1,
+        error_count: 0,
+        unread_count: 1,
+        visible_count: 1,
+      },
+      {
+        id: 'feed-paused',
+        url: 'https://paused.example/rss',
+        title: 'Paused Dispatch',
+        category: 'Ops',
+        enabled: 0,
+        error_count: 0,
+        unread_count: 0,
+        visible_count: 0,
+      },
+      {
+        id: 'feed-err-limit',
+        url: 'https://err.example/rss',
+        title: 'Retryable Suspended Dispatch',
+        category: 'Ops',
+        enabled: 1,
+        error_count: 5,
+        poll_suspended_reason: 'error_limit',
+        last_error: 'HTTP 503',
+        unread_count: 0,
+        visible_count: 1,
+      },
+      {
+        id: 'feed-gone-410',
+        url: 'https://gone.example/rss',
+        title: 'Retired Dispatch',
+        category: 'Ops',
+        enabled: 1,
+        error_count: 1,
+        poll_suspended_reason: 'gone_410',
+        last_error: 'HTTP 410 Gone',
+        unread_count: 0,
+        visible_count: 1,
+      },
+    ]);
+
+    const checkboxFor = (label: string) =>
+      target.querySelector(
+        `input[type="checkbox"][aria-label="Select ${label}"]`,
+      ) as HTMLInputElement;
+
+    // 1. Retryable-suspended (error_limit): Retry + Pause enabled, Enable disabled (never conflicting)
+    toggleCheckbox(checkboxFor('Retryable Suspended Dispatch'), true);
+    await flushUi();
+    const bulkRegion = () =>
+      target.querySelector(
+        '[role="region"][aria-label="Bulk feed actions"]',
+      ) as HTMLElement;
+    expect(findButtonByText(bulkRegion(), 'Retry').disabled).toBe(false);
+    expect(findButtonByText(bulkRegion(), 'Enable').disabled).toBe(true);
+    expect(findButtonByText(bulkRegion(), 'Pause').disabled).toBe(false);
+
+    // 2. Config-suspended (gone_410): Retry disabled, Enable disabled, Pause enabled, settings recovery link shown
+    toggleCheckbox(checkboxFor('Retryable Suspended Dispatch'), false);
+    toggleCheckbox(checkboxFor('Retired Dispatch'), true);
+    await flushUi();
+    expect(findButtonByText(bulkRegion(), 'Retry').disabled).toBe(true);
+    expect(findButtonByText(bulkRegion(), 'Enable').disabled).toBe(true);
+    expect(findButtonByText(bulkRegion(), 'Pause').disabled).toBe(false);
+    expect(
+      bulkRegion().querySelector('a[href="/feeds/feed-gone-410?settings=1"]'),
+    ).not.toBeNull();
+
+    // 3. Paused: Enable enabled, Retry + Pause disabled
+    toggleCheckbox(checkboxFor('Retired Dispatch'), false);
+    toggleCheckbox(checkboxFor('Paused Dispatch'), true);
+    await flushUi();
+    expect(findButtonByText(bulkRegion(), 'Retry').disabled).toBe(true);
+    expect(findButtonByText(bulkRegion(), 'Enable').disabled).toBe(false);
+    expect(findButtonByText(bulkRegion(), 'Pause').disabled).toBe(true);
+
+    // 4. OPML import renders stripped-selector warnings via shared OpmlImportSummary
+    findButtonByText(target, 'Import OPML').click();
+    await flushUi();
+    const callOptions = mocks.importOpmlWithToasts.mock.calls.at(-1)?.[0] as {
+      onResult?: (result: {
+        imported: number;
+        added: number;
+        updated: number;
+        unchanged: number;
+        errors: string[];
+        warnings?: string[];
+      }) => void;
+    };
+    callOptions.onResult?.({
+      imported: 1,
+      added: 1,
+      updated: 0,
+      unchanged: 0,
+      errors: [],
+      warnings: [
+        'Stripped invalid cssSelector on Active Dispatch: unsupported combinator',
+      ],
+    });
+    await flushUi();
+    expect(target.textContent).toContain(
+      'Stripped invalid cssSelector on Active Dispatch: unsupported combinator',
+    );
+  });
+
+  it('renders paused and suspended feeds offline from SHELL_FEED_STATE_CONTEXT_KEY with accurate statusCounts, lifecycle badges, and mobile Jump button', async () => {
+    vi.stubGlobal('navigator', { userAgent: 'node', onLine: false });
+    const openQuickJump = vi.fn();
+    const target = document.getElementById('app') as HTMLElement;
+    mountedInstance = svelteClient.mount(FeedsPageComponent, {
+      target,
+      props: { data: { feeds: [], userId: 'offline-admin' } },
+      context: new Map<unknown, unknown>([
+        ['openAddFeed', mocks.openAddFeed],
+        ['openQuickJump', openQuickJump],
+        [
+          SHELL_FEED_STATE_CONTEXT_KEY,
+          {
+            getFeeds: () => [
+              {
+                id: 'f-migrated',
+                url: 'https://new.example/rss.xml',
+                title: 'Migrated Feed',
+                category: 'Tech',
+                enabled: 1,
+                redirected_from_url: 'https://old.example/rss.xml',
+                error_count: 0,
+                last_fetch_status: 'success',
+                unread_count: 3,
+                saved_count: 0,
+                visible_count: 5,
+              },
+              {
+                id: 'f-reauth',
+                url: 'https://private.example/rss.xml',
+                title: 'Suspended Auth Feed',
+                category: 'Tech',
+                enabled: 1,
+                poll_suspended_reason: 'auth_redirect',
+                error_count: 1,
+                last_error: 'Cross-origin redirect requires authorization',
+                unread_count: 1,
+                saved_count: 0,
+                visible_count: 2,
+              },
+              {
+                id: 'f-errored',
+                url: 'https://flaky.example/rss.xml',
+                title: 'Flaky Active Feed',
+                category: 'News',
+                enabled: 1,
+                error_count: 3,
+                last_fetch_status: 'error',
+                last_error: 'HTTP 502 Bad Gateway',
+                unread_count: 0,
+                saved_count: 0,
+                visible_count: 1,
+              },
+              {
+                id: 'f-retired',
+                url: 'https://gone.example/rss.xml',
+                title: 'Retired Feed',
+                category: 'Archive',
+                enabled: 1,
+                poll_suspended_reason: 'gone_410',
+                last_http_status: 410,
+                error_count: 0,
+                unread_count: 0,
+                saved_count: 2,
+                visible_count: 2,
+              },
+              {
+                id: 'f-autopaused',
+                url: 'https://dead.example/rss.xml',
+                title: 'Auto Paused Feed',
+                category: 'Archive',
+                enabled: 1,
+                poll_suspended_reason: 'error_threshold',
+                error_count: 12,
+                last_error: 'Repeated upstream timeouts',
+                unread_count: 0,
+                saved_count: 0,
+                visible_count: 1,
+              },
+              {
+                id: 'f-manual-paused',
+                url: 'https://paused.example/rss.xml',
+                title: 'Manually Paused Feed',
+                category: 'Archive',
+                enabled: 0,
+                error_count: 0,
+                unread_count: 0,
+                saved_count: 1,
+                visible_count: 1,
+              },
+            ],
+            getFeedCategories: () => ['Tech', 'News', 'Archive'],
+            getSavedSearches: () => [],
+            getUserId: () => 'offline-admin',
+            getTotalFeeds: () => 6,
+            getPausedFeeds: () => 1,
+          },
+        ],
+      ]),
+    });
+    svelteClient.flushSync();
+    await flushUi();
+
+    // Verify statusCounts: All (6), Active (2), Suspended (3), Paused (1), Errored (1)
+    expect(findButtonByText(target, 'All (6)')).toBeDefined();
+    expect(findButtonByText(target, 'Active (2)')).toBeDefined();
+    expect(findButtonByText(target, 'Suspended (3)')).toBeDefined();
+    expect(findButtonByText(target, 'Paused (1)')).toBeDefined();
+    expect(findButtonByText(target, 'Errored (1)')).toBeDefined();
+
+    // Verify lifecycle, suspension, paused, and redirect badges
+    expect(target.textContent).toContain('Migrated from old.example');
+    expect(target.textContent).toContain('Reauth needed');
+    expect(target.textContent).toContain('Retired (410)');
+    expect(target.textContent).toContain('Auto-paused');
+    expect(target.textContent).toContain('Manually Paused Feed');
+
+    // Verify mobile Jump button in StreamHeader invokes openQuickJump
+    const jumpBtn = target.querySelector<HTMLButtonElement>(
+      '[data-quick-jump-trigger]',
+    );
+    expect(jumpBtn).not.toBeNull();
+    jumpBtn!.click();
+    expect(openQuickJump).toHaveBeenCalledTimes(1);
+  });
+  it('displays per-outline OPML warnings inside OpmlImportSummary, imports remote OPML URLs inline, and supports inline + bulk Export OPML filters on /feeds', async () => {
+    const target = mountFeedsPage([
+      {
+        id: 'feed-active-tech',
+        url: 'https://tech.example/rss.xml',
+        title: 'Tech Active',
+        category: 'Tech',
+        enabled: 1,
+        error_count: 0,
+        health_status: 'healthy',
+        unread_count: 4,
+        saved_count: 0,
+        visible_count: 10,
+      },
+      {
+        id: 'feed-paused-tech',
+        url: 'https://paused.example/rss.xml',
+        title: 'Tech Paused',
+        category: 'Tech',
+        enabled: 0,
+        error_count: 0,
+        health_status: 'disabled',
+        unread_count: 0,
+        saved_count: 0,
+        visible_count: 2,
+      },
+      {
+        id: 'feed-410-news',
+        url: 'https://retired.example/rss.xml',
+        title: 'Retired News',
+        category: 'News',
+        enabled: 1,
+        poll_suspended_reason: 'gone_410',
+        error_count: 1,
+        health_status: 'suspended',
+        unread_count: 1,
+        saved_count: 0,
+        visible_count: 3,
+      } as TestFeed,
+    ]);
+
+    // 1. Inline remote OPML URL submission surfaces invalid fmmCssSelector warning via OpmlImportSummary.svelte
+    const urlInput = document.getElementById(
+      'feeds-remote-opml-url',
+    ) as HTMLInputElement;
+    expect(urlInput).not.toBeNull();
+    urlInput.value = 'https://example.org/team-feeds.opml';
+    urlInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+
+    const importUrlBtn = findButtonByText(target, 'Import URL');
+    expect(importUrlBtn.getAttribute('aria-disabled')).not.toBe('true');
+    importUrlBtn.click();
+    await flushUi();
+
+    expect(mocks.importOpmlUrlWithToasts).toHaveBeenCalledTimes(1);
+    expect(mocks.importOpmlUrlWithToasts.mock.calls[0]?.[0]).toBe(
+      'https://example.org/team-feeds.opml',
+    );
+    const remoteCallOpts = mocks.importOpmlUrlWithToasts.mock.calls[0]?.[1] as {
+      onStart?: () => void;
+      onResult?: (res: {
+        imported: number;
+        added: number;
+        updated: number;
+        unchanged: number;
+        errors: string[];
+        warnings?: string[];
+      }) => void;
+    };
+    remoteCallOpts.onStart?.();
+    remoteCallOpts.onResult?.({
+      imported: 1,
+      added: 1,
+      updated: 0,
+      unchanged: 0,
+      errors: [],
+      warnings: [
+        'Ignored invalid fmmCssSelector "div[" on https://tech.example/rss.xml; imported subscription without custom selector.',
+      ],
+    });
+    await flushUi();
+
+    expect(target.textContent).toContain('OPML import summary');
+    expect(target.textContent).toContain(
+      'Ignored invalid fmmCssSelector "div[" on https://tech.example/rss.xml',
+    );
+    findButtonByText(target, 'Dismiss').click();
+    await flushUi();
+
+    // 2. Inline Export OPML menu exposes Active only, All subscriptions, and category filters in <= 2 clicks
+    const exportTrigger = document.getElementById(
+      'feeds-export-opml-trigger',
+    ) as HTMLButtonElement;
+    expect(exportTrigger).not.toBeNull();
+    expect(exportTrigger.getAttribute('aria-expanded')).toBe('false');
+    exportTrigger.click();
+    await flushUi();
+
+    expect(exportTrigger.getAttribute('aria-expanded')).toBe('true');
+    const exportMenu = document.getElementById('feeds-export-opml-menu');
+    expect(exportMenu).not.toBeNull();
+    const menuHrefs = Array.from(exportMenu!.querySelectorAll('a')).map((a) =>
+      a.getAttribute('href'),
+    );
+    expect(menuHrefs).toContain('/api/opml/export?status=active');
+    expect(menuHrefs).toContain('/api/opml/export?status=all');
+    expect(menuHrefs).toContain('/api/opml/export?status=active&category=Tech');
+
+    // Pressing Escape closes the menu and restores focus to Export OPML trigger
+    dispatchEscape(exportMenu!);
+    await flushUi();
+    expect(document.getElementById('feeds-export-opml-menu')).toBeNull();
+    expect(document.activeElement).toBe(exportTrigger);
+
+    // 3. Selecting feeds exposes Export OPML in bulk selection actions
+    findButtonByText(target, 'Select shown').click();
+    await flushUi();
+
+    const bulkRegion = target.querySelector('[aria-label="Bulk feed actions"]');
+    expect(bulkRegion).not.toBeNull();
+    const bulkExportLink = Array.from(bulkRegion!.querySelectorAll('a')).find(
+      (a) => a.textContent?.trim() === 'Export OPML',
+    );
+    expect(bulkExportLink).not.toBeUndefined();
+    expect(bulkExportLink?.getAttribute('href')).toBe(
+      '/api/opml/export?status=active&id=feed-active-tech&id=feed-paused-tech&id=feed-410-news',
+    );
   });
 });
