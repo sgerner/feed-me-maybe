@@ -4,6 +4,10 @@
   import { page } from '$app/state';
   import { SvelteSet } from 'svelte/reactivity';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import {
+    createOfflineStreamReconciler,
+    subscribePrivateDataCleared,
+  } from '#lib/client/stream-offline-state.ts';
   import ArticleList from '#lib/components/ArticleList.svelte';
   import ArticleSortPills from '#lib/components/ArticleSortPills.svelte';
   import FeedToolbar from '#lib/components/FeedToolbar.svelte';
@@ -21,7 +25,6 @@
     hasInFlightOnlineSaves,
     hasSyntheticOfflineFallback,
     OFFLINE_ARTICLES_CHANGED_EVENT,
-    OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
     reconcileArticlesWithOfflineState,
     refreshOfflineArticleBodies,
     shouldIgnoreStaleOfflineFallback,
@@ -176,6 +179,31 @@
   let lastLoadedArticles: OfflineArticle[] | null = null;
   let lastViewKey = '';
 
+  function resetSnapshotState(
+    options: { clearLastLoaded?: boolean } = {},
+  ): void {
+    savedSnapshotAt = null;
+    savedSnapshotRevision = undefined;
+    liveServerSnapshot = [];
+    activeSavedArticleIds = undefined;
+    activePage = 1;
+    activeTotalPages = 1;
+    activeInitialHasMore = false;
+    activeNextCursor = null;
+    activeServerStateAt = undefined;
+    activeStateLineageId = undefined;
+    activeStateHistoryAnchor = undefined;
+    activeStateAnchorPresent = undefined;
+    snapshotCountDelta = 0;
+    reconciledRemovedIds.clear();
+    initialReconcileDone = false;
+    baseSavedCount = 0;
+    if (options.clearLastLoaded) {
+      lastLoadedArticles = null;
+    }
+    articles = [];
+  }
+
   $effect(() => {
     const urlUnread = page.url.searchParams.get('unread') === '1';
     const urlSort = parseSavedArticleSort(page.url.searchParams.get('sort'));
@@ -260,59 +288,15 @@
       articles = [...loadedArticles, ...existingLocal];
       return;
     }
-    savedSnapshotAt = null;
-    savedSnapshotRevision = undefined;
-    liveServerSnapshot = [];
-    activeSavedArticleIds = undefined;
-    activePage = 1;
-    activeTotalPages = 1;
-    activeInitialHasMore = false;
-    activeNextCursor = null;
-    activeServerStateAt = undefined;
-    activeStateLineageId = undefined;
-    activeStateHistoryAnchor = undefined;
-    activeStateAnchorPresent = undefined;
-    snapshotCountDelta = 0;
-    reconciledRemovedIds.clear();
-    initialReconcileDone = false;
-    baseSavedCount = 0;
-    articles = [];
+    resetSnapshotState();
   });
 
-  $effect(() => {
-    if (typeof window === 'undefined') return;
-    const handlePrivateDataCleared = () => {
+  $effect(() =>
+    subscribePrivateDataCleared(() => {
       privateDataCleared = true;
-      savedSnapshotAt = null;
-      savedSnapshotRevision = undefined;
-      liveServerSnapshot = [];
-      activeSavedArticleIds = undefined;
-      activePage = 1;
-      activeTotalPages = 1;
-      activeInitialHasMore = false;
-      activeNextCursor = null;
-      activeServerStateAt = undefined;
-      activeStateLineageId = undefined;
-      activeStateHistoryAnchor = undefined;
-      activeStateAnchorPresent = undefined;
-      snapshotCountDelta = 0;
-      reconciledRemovedIds.clear();
-      initialReconcileDone = false;
-      baseSavedCount = 0;
-      lastLoadedArticles = null;
-      articles = [];
-    };
-    window.addEventListener(
-      OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
-      handlePrivateDataCleared,
-    );
-    return () => {
-      window.removeEventListener(
-        OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
-        handlePrivateDataCleared,
-      );
-    };
-  });
+      resetSnapshotState({ clearLastLoaded: true });
+    }),
+  );
 
   function applySnapshotCountDelta(delta: number): void {
     snapshotCountDelta += delta;
@@ -430,29 +414,17 @@
       currentPage === 1 &&
       Array.isArray(currentSavedArticleIds);
     let cancelled = false;
-    let reconcileRunId = 0;
 
-    async function reconcileSavedView() {
-      const runId = ++reconcileRunId;
-      const current = untrack(() => articles);
-      const currentNonLocal = current.filter((item) => !item.local_only);
-      const currentNonLocalIds = new Set(
-        currentNonLocal.map((item) => item.id),
-      );
-      const candidateServerArticles = [...currentNonLocal];
-      for (const serverItem of serverArticles) {
-        if (
-          reconciledRemovedIds.has(serverItem.id) &&
-          !currentNonLocalIds.has(serverItem.id)
-        ) {
-          candidateServerArticles.push(serverItem);
-        }
-      }
-
-      const rawReconciled = await reconcileArticlesWithOfflineState(
-        scope,
-        candidateServerArticles,
-        {
+    const reconcileSavedView = createOfflineStreamReconciler({
+      getCurrentArticles: () => untrack(() => articles),
+      setArticles: (next) => {
+        articles = next;
+      },
+      serverArticles,
+      reconciledRemovedIds,
+      applySnapshotCountDelta,
+      reconcile: (candidateServerArticles) =>
+        reconcileArticlesWithOfflineState(scope, candidateServerArticles, {
           savedOnly: true,
           unreadOnly: unreadFiltered,
           includeRetainedSaved: currentPage === 1 && !unreadFiltered,
@@ -462,53 +434,13 @@
             : {}),
           snapshotAt,
           snapshotRevision,
-        },
-      );
-      if (cancelled || privateDataCleared || runId !== reconcileRunId) return;
-      if (untrack(() => articles) !== current) {
-        return reconcileSavedView();
-      }
-      const reconciled = rawReconciled.filter(
-        (item) => !(item.local_only && serverArticleIds.has(item.id)),
-      );
-
-      const keptNonLocalIds = new Set(
-        reconciled.filter((item) => !item.local_only).map((item) => item.id),
-      );
-      let deltaAdjustment = 0;
-      for (const candidate of candidateServerArticles) {
-        if (!keptNonLocalIds.has(candidate.id)) {
-          if (!reconciledRemovedIds.has(candidate.id)) {
-            reconciledRemovedIds.add(candidate.id);
-            deltaAdjustment -= 1;
-          }
-        } else if (reconciledRemovedIds.has(candidate.id)) {
-          reconciledRemovedIds.delete(candidate.id);
-          deltaAdjustment += 1;
-        }
-      }
-      if (deltaAdjustment !== 0) {
-        snapshotCountDelta += deltaAdjustment;
-      }
-
-      const unchanged =
-        reconciled.length === current.length &&
-        reconciled.every(
-          (item, index) =>
-            current[index]?.id === item.id &&
-            Boolean(current[index]?.local_only) === Boolean(item.local_only) &&
-            Boolean(current[index]?.read) === Boolean(item.read) &&
-            Boolean(current[index]?.saved) === Boolean(item.saved) &&
-            Boolean(current[index]?.hidden) === Boolean(item.hidden) &&
-            Boolean(current[index]?.thumbs_up) === Boolean(item.thumbs_up) &&
-            Boolean(current[index]?.thumbs_down) ===
-              Boolean(item.thumbs_down) &&
-            Boolean(current[index]?.boosted) === Boolean(item.boosted),
-        );
-      if (!unchanged) {
-        articles = reconciled;
-      }
-    }
+        }),
+      isCancelled: () => cancelled || privateDataCleared,
+      filterReconciled: (rawReconciled) =>
+        rawReconciled.filter(
+          (item) => !(item.local_only && serverArticleIds.has(item.id)),
+        ),
+    });
 
     const onOfflineArticlesChanged = () => {
       void reconcileSavedView().catch(() => {
