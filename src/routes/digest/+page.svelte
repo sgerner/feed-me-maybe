@@ -1,7 +1,7 @@
 <script lang="ts">
-  import { getContext, onMount, tick, untrack } from 'svelte';
+  import { getContext, onDestroy, onMount, tick, untrack } from 'svelte';
   import { SvelteURLSearchParams } from 'svelte/reactivity';
-  import { goto, invalidate } from '$app/navigation';
+  import { beforeNavigate, goto, invalidate } from '$app/navigation';
   import { page as pageStore } from '$app/state';
   import {
     buildSignInHref,
@@ -100,6 +100,27 @@
   const MAX_WINDOW_DAYS = 30;
   const PRESET_WINDOW_DAYS = [1, 3, 7, 14, 30] as const;
   const INCLUDED_PAGE_SIZE = 60;
+  const DIGEST_SNAPSHOT_KEY_PREFIX = 'feed-me-maybe:digest-snapshot:';
+
+  type DigestSessionSnapshot = {
+    scope: string;
+    queryKey: string;
+    awaitingReaderReturn: boolean;
+    digest: WeeklyDigest;
+    scrollTop: number;
+    showAll: boolean;
+    allQuery: string;
+    activeFeedId: string | null;
+    activeFeedTitle: string;
+    activeClusterFilter: {
+      title: string;
+      articleIds: string[];
+    } | null;
+    includedPagination: {
+      key: string;
+      pages: number;
+    };
+  };
 
   type RankedStory = DigestStory & {
     section: string;
@@ -244,6 +265,12 @@
   let allIncludedSearchEl = $state<HTMLInputElement | null>(null);
   let clearIncludedFiltersButtonEl = $state<HTMLButtonElement | null>(null);
   let includedPaginationButtonEl = $state<HTMLButtonElement | null>(null);
+
+  let scrollContainerEl: HTMLElement | null = null;
+  let lastKnownScrollTop = 0;
+  let restoringDigestScroll = false;
+  let scrollSnapshotTimer: ReturnType<typeof setTimeout> | null = null;
+  let digestRestoreSequence = 0;
 
   const requestTracker = createBriefingRequestTracker();
   const openCachedArticle = getContext<
@@ -475,6 +502,243 @@
     });
     return validateStreamOrigin(candidate) ?? '/digest';
   });
+
+  const currentDigestQueryKey = $derived(
+    buildQueryKey({
+      days: selectedDays,
+      category: selectedCategory,
+      feedId: selectedFeedId,
+      signature: selectedSignature,
+    }),
+  );
+
+  function digestSnapshotKey(queryKey: string): string {
+    return `${DIGEST_SNAPSHOT_KEY_PREFIX}${queryKey}`;
+  }
+
+  function writeDigestSnapshot(
+    explicitScrollTop?: number,
+    awaitingReaderReturn = false,
+  ): void {
+    if (
+      typeof window === 'undefined' ||
+      loading ||
+      !hasResolvedDigest ||
+      usingCachedFallback ||
+      errorMessage ||
+      snapshotUnavailable
+    ) {
+      return;
+    }
+    const queryKey = currentDigestQueryKey;
+    const scrollTop =
+      explicitScrollTop !== undefined
+        ? Math.max(0, Math.round(explicitScrollTop))
+        : lastKnownScrollTop;
+    const snapshot: DigestSessionSnapshot = {
+      scope: offlineScope(),
+      queryKey,
+      awaitingReaderReturn,
+      digest,
+      scrollTop,
+      showAll,
+      allQuery,
+      activeFeedId,
+      activeFeedTitle,
+      activeClusterFilter: activeClusterFilter
+        ? {
+            title: activeClusterFilter.title,
+            articleIds: [...activeClusterFilter.articleIds],
+          }
+        : null,
+      includedPagination: {
+        key: includedPagination.key,
+        pages: includedPagination.pages,
+      },
+    };
+    try {
+      sessionStorage.setItem(
+        digestSnapshotKey(queryKey),
+        JSON.stringify(snapshot),
+      );
+    } catch {
+      // Session snapshot is an enhancement; ignore quota failures.
+    }
+  }
+
+  function readDigestSnapshot(queryKey: string): DigestSessionSnapshot | null {
+    if (typeof window === 'undefined') return null;
+    try {
+      const raw = sessionStorage.getItem(digestSnapshotKey(queryKey));
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as Partial<DigestSessionSnapshot> | null;
+      if (!parsed || typeof parsed !== 'object') return null;
+      if (parsed.scope !== offlineScope()) return null;
+      if (parsed.queryKey !== queryKey) return null;
+      if (!parsed.digest || typeof parsed.digest !== 'object') return null;
+      const normalizedDigest = briefingFromLegacy(parsed.digest);
+      const rawCluster = parsed.activeClusterFilter;
+      const activeClusterFilterValue =
+        rawCluster &&
+        typeof rawCluster === 'object' &&
+        typeof rawCluster.title === 'string' &&
+        Array.isArray(rawCluster.articleIds)
+          ? {
+              title: rawCluster.title,
+              articleIds: rawCluster.articleIds.filter(
+                (id): id is string => typeof id === 'string',
+              ),
+            }
+          : null;
+      const rawPagination = parsed.includedPagination;
+      const includedPaginationValue =
+        rawPagination &&
+        typeof rawPagination === 'object' &&
+        typeof rawPagination.key === 'string' &&
+        typeof rawPagination.pages === 'number' &&
+        Number.isFinite(rawPagination.pages) &&
+        rawPagination.pages >= 1
+          ? {
+              key: rawPagination.key,
+              pages: Math.max(1, Math.floor(rawPagination.pages)),
+            }
+          : { key: '', pages: 1 };
+      return {
+        scope: parsed.scope,
+        queryKey: parsed.queryKey,
+        awaitingReaderReturn: parsed.awaitingReaderReturn === true,
+        digest: normalizedDigest,
+        scrollTop: Math.max(0, Math.round(Number(parsed.scrollTop ?? 0) || 0)),
+        showAll: parsed.showAll === true,
+        allQuery: typeof parsed.allQuery === 'string' ? parsed.allQuery : '',
+        activeFeedId:
+          typeof parsed.activeFeedId === 'string' ? parsed.activeFeedId : null,
+        activeFeedTitle:
+          typeof parsed.activeFeedTitle === 'string'
+            ? parsed.activeFeedTitle
+            : '',
+        activeClusterFilter: activeClusterFilterValue,
+        includedPagination: includedPaginationValue,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  function clearDigestSnapshot(queryKey: string): void {
+    if (typeof window === 'undefined') return;
+    try {
+      sessionStorage.removeItem(digestSnapshotKey(queryKey));
+    } catch {
+      // Ignore storage errors.
+    }
+  }
+
+  function flushDigestSnapshot(awaitingReaderReturn = false): void {
+    if (scrollSnapshotTimer) {
+      clearTimeout(scrollSnapshotTimer);
+      scrollSnapshotTimer = null;
+    }
+    if (loading || !hasResolvedDigest || usingCachedFallback) return;
+    const domScroll =
+      !restoringDigestScroll && scrollContainerEl
+        ? Math.max(0, Math.round(scrollContainerEl.scrollTop))
+        : lastKnownScrollTop;
+    lastKnownScrollTop = domScroll;
+    writeDigestSnapshot(domScroll, awaitingReaderReturn);
+  }
+
+  async function restoreDigestScrollPosition(targetTop: number): Promise<void> {
+    restoringDigestScroll = true;
+    lastKnownScrollTop = Math.max(0, Math.round(targetTop));
+    await tick();
+    const container =
+      scrollContainerEl ??
+      document.querySelector<HTMLElement>('#main-content, main');
+    scrollContainerEl = container;
+    if (container) {
+      container.scrollTop = lastKnownScrollTop;
+    }
+    restoringDigestScroll = false;
+  }
+
+  function tryRestoreDigestFromSnapshot(
+    query: DigestQueryParams,
+    queryKey: string,
+  ): boolean {
+    const snapshot = readDigestSnapshot(queryKey);
+    if (!snapshot || !snapshot.awaitingReaderReturn) return false;
+    const restoreSequence = ++digestRestoreSequence;
+    digest = snapshot.digest;
+    selectedDays = query.days;
+    selectedCategory = query.category;
+    selectedFeedId = query.feedId;
+    selectedSignature = query.signature;
+    lastLoadedQueryKey = queryKey;
+    hasResolvedDigest = true;
+    loading = false;
+    refreshing = false;
+    errorMessage = '';
+    sessionExpired = false;
+    snapshotUnavailable = false;
+    usingCachedFallback = false;
+    usingScopedOfflineFallback = false;
+    fallbackWindowNotice = null;
+    showAll = snapshot.showAll;
+    allQuery = snapshot.allQuery;
+    activeFeedId = snapshot.activeFeedId;
+    activeFeedTitle = snapshot.activeFeedTitle;
+    activeClusterFilter = snapshot.activeClusterFilter
+      ? {
+          title: snapshot.activeClusterFilter.title,
+          articleIds: [...snapshot.activeClusterFilter.articleIds],
+        }
+      : null;
+    includedPagination = {
+      key: snapshot.includedPagination.key,
+      pages: snapshot.includedPagination.pages,
+    };
+    writeDigestSnapshot(snapshot.scrollTop, false);
+    void restoreDigestScrollPosition(snapshot.scrollTop);
+    const scope = offlineScope();
+    const baseRecord = buildCacheDigestRecord(
+      snapshot.digest,
+      snapshot.digest.windowDays || query.days,
+    );
+    const now = Date.now();
+    const record: CachedDigest = {
+      ...baseRecord,
+      cacheVersion: 'v1',
+      scope,
+      key: `${scope}\u0000${baseRecord.id}`,
+      cachedAt: now,
+      updatedAt: now,
+    };
+    void (async () => {
+      try {
+        const reconciled = await reconcileCachedDigestsWithOfflineState(scope, [
+          record,
+        ]);
+        if (
+          restoreSequence !== digestRestoreSequence ||
+          lastLoadedQueryKey !== queryKey
+        ) {
+          return;
+        }
+        const reconciledPayload = reconciled[0]?.payload;
+        if (!reconciledPayload || reconciledPayload === record.payload) return;
+        const nextDigest = briefingFromLegacy(
+          reconciledPayload as unknown as WeeklyDigest,
+        );
+        revalidateIncludedFilters(nextDigest);
+        digest = nextDigest;
+        writeDigestSnapshot(lastKnownScrollTop, false);
+      } catch {
+        // Keep snapshot digest when IndexedDB is unavailable.
+      }
+    })();
+    return true;
+  }
 
   function effectiveArticleOpenMode(): string {
     return (
@@ -749,6 +1013,49 @@
     void recordDigestExternalOpen(article);
   }
 
+  async function navigateToDigestReader(
+    article: DigestArticle,
+    sectionIds: readonly string[],
+  ): Promise<void> {
+    const container =
+      scrollContainerEl ??
+      document.querySelector<HTMLElement>('#main-content, main');
+    scrollContainerEl = container;
+    flushDigestSnapshot(true);
+    const writtenQueue = writeDigestSectionQueue(sectionIds);
+    const previousScrollTop = container?.scrollTop ?? 0;
+    const previousScrollLeft = container?.scrollLeft ?? 0;
+    restoringDigestScroll = true;
+    if (container) {
+      container.scrollTop = 0;
+      container.scrollLeft = 0;
+    }
+    await tick();
+    try {
+      await goto(
+        digestArticleHref(article.id, {
+          queued: canSkipServerNeighbors(writtenQueue, article.id),
+        }),
+      );
+    } catch (err) {
+      console.error('Failed to navigate to digest article', err);
+      if (container) {
+        container.scrollTop = previousScrollTop;
+        container.scrollLeft = previousScrollLeft;
+      }
+      lastKnownScrollTop = Math.max(0, Math.round(previousScrollTop));
+      restoringDigestScroll = false;
+      writeDigestSnapshot(previousScrollTop, false);
+      if (openCachedArticle) {
+        await openOfflineArticleModal(article);
+      } else {
+        addToast('Could not open article offline', 'error');
+      }
+    } finally {
+      restoringDigestScroll = false;
+    }
+  }
+
   async function openDigestArticle(
     event: MouseEvent,
     article: DigestArticle,
@@ -795,13 +1102,8 @@
       return;
     }
 
-    const writtenQueue = writeDigestSectionQueue(sectionIds);
     event.preventDefault();
-    await goto(
-      digestArticleHref(article.id, {
-        queued: canSkipServerNeighbors(writtenQueue, article.id),
-      }),
-    );
+    await navigateToDigestReader(article, sectionIds);
   }
 
   async function openArticleViaKeyboard(
@@ -841,12 +1143,7 @@
       return;
     }
 
-    const writtenQueue = writeDigestSectionQueue(sectionIds);
-    await goto(
-      digestArticleHref(article.id, {
-        queued: canSkipServerNeighbors(writtenQueue, article.id),
-      }),
-    );
+    await navigateToDigestReader(article, sectionIds);
   }
 
   function renderDigestMarkdown(text: string | null | undefined): string {
@@ -2414,6 +2711,7 @@
     };
     const queryKey = buildQueryKey(query);
     let activeQueryKey = queryKey;
+    digestRestoreSequence += 1;
     lastLoadedQueryKey = queryKey;
 
     const {
@@ -2731,7 +3029,42 @@
     typeof navigator !== 'undefined' && navigator.onLine === false,
   );
 
+  beforeNavigate((navigation) => {
+    const targetPath = navigation.to?.url.pathname ?? '';
+    if (targetPath.startsWith('/articles/')) {
+      flushDigestSnapshot(true);
+    } else if (targetPath && targetPath !== '/digest') {
+      clearDigestSnapshot(currentDigestQueryKey);
+    }
+  });
+
   onMount(() => {
+    scrollContainerEl = document.querySelector<HTMLElement>(
+      '#main-content, main',
+    );
+    const onScroll = () => {
+      if (
+        restoringDigestScroll ||
+        !scrollContainerEl ||
+        loading ||
+        !hasResolvedDigest ||
+        usingCachedFallback
+      ) {
+        return;
+      }
+      lastKnownScrollTop = Math.max(0, Math.round(scrollContainerEl.scrollTop));
+      if (scrollSnapshotTimer) clearTimeout(scrollSnapshotTimer);
+      scrollSnapshotTimer = setTimeout(() => {
+        scrollSnapshotTimer = null;
+        writeDigestSnapshot(lastKnownScrollTop);
+      }, 150);
+    };
+    const onPageHide = () => {
+      flushDigestSnapshot();
+    };
+    scrollContainerEl?.addEventListener('scroll', onScroll, { passive: true });
+    window.addEventListener('pagehide', onPageHide);
+
     const syncBrowserOffline = () => {
       browserOffline =
         typeof navigator !== 'undefined' && navigator.onLine === false;
@@ -2768,9 +3101,13 @@
     const currentQuery = parseUrlQueryParams(mountedUrl.searchParams);
     const effectiveInitialRefresh = initialRefresh && !currentQuery.signature;
     syncDigestUrl(currentQuery);
+    const currentQueryKey = buildQueryKey(currentQuery);
+    const restoredFromSnapshot =
+      !effectiveInitialRefresh &&
+      tryRestoreDigestFromSnapshot(currentQuery, currentQueryKey);
     if (
-      effectiveInitialRefresh ||
-      buildQueryKey(currentQuery) !== lastLoadedQueryKey
+      !restoredFromSnapshot &&
+      (effectiveInitialRefresh || currentQueryKey !== lastLoadedQueryKey)
     ) {
       void loadDigest({ force: effectiveInitialRefresh, query: currentQuery });
     }
@@ -2787,6 +3124,12 @@
     );
 
     return () => {
+      if (scrollSnapshotTimer) {
+        clearTimeout(scrollSnapshotTimer);
+        scrollSnapshotTimer = null;
+      }
+      scrollContainerEl?.removeEventListener('scroll', onScroll);
+      window.removeEventListener('pagehide', onPageHide);
       window.removeEventListener(
         'feed-me-maybe:offline-article-updated',
         handleOfflineArticleUpdated,
@@ -2796,6 +3139,13 @@
       unregisterShortcuts?.();
       requestTracker.abortAll();
     };
+  });
+
+  onDestroy(() => {
+    if (scrollSnapshotTimer) {
+      clearTimeout(scrollSnapshotTimer);
+      scrollSnapshotTimer = null;
+    }
   });
 
   $effect(() => {
