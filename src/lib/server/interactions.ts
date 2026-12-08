@@ -77,6 +77,9 @@ function normalizeReadingCheckpoint(
   };
 }
 
+const SAFE_INTERACTION_METADATA_SQL =
+  "CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END";
+
 export function getReadingCheckpoint(
   articleId: string,
   db: Database.Database = getDb(),
@@ -86,7 +89,9 @@ export function getReadingCheckpoint(
     .prepare(
       `SELECT metadata, timestamp
        FROM user_interactions
-       WHERE interaction_type = 'reading_checkpoint' AND article_id = ?
+       WHERE interaction_type = 'reading_checkpoint'
+         AND article_id = ?
+         AND COALESCE(json_extract(${SAFE_INTERACTION_METADATA_SQL}, '$.undone_at'), 0) = 0
        ORDER BY timestamp DESC, rowid DESC
        LIMIT 1`,
     )
@@ -122,7 +127,10 @@ export function saveReadingCheckpoint(
   }
   if (!articleRow.saved) {
     db.prepare(
-      "DELETE FROM user_interactions WHERE interaction_type = 'reading_checkpoint' AND article_id = ?",
+      `DELETE FROM user_interactions
+       WHERE interaction_type = 'reading_checkpoint'
+         AND article_id = ?
+         AND COALESCE(json_extract(${SAFE_INTERACTION_METADATA_SQL}, '$.undone_at'), 0) = 0`,
     ).run(articleId);
     return { status: 'unsaved', checkpoint: null };
   }
@@ -152,7 +160,9 @@ export function saveReadingCheckpoint(
       .prepare(
         `SELECT id
          FROM user_interactions
-         WHERE interaction_type = 'reading_checkpoint' AND article_id = ?
+         WHERE interaction_type = 'reading_checkpoint'
+           AND article_id = ?
+           AND COALESCE(json_extract(${SAFE_INTERACTION_METADATA_SQL}, '$.undone_at'), 0) = 0
          ORDER BY timestamp DESC, rowid DESC`,
       )
       .all(articleId) as Array<{ id: string }>;

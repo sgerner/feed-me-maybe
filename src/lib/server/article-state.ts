@@ -282,6 +282,30 @@ function batchMarkOpenAutoHideUndone(
   }
 }
 
+function batchMarkReadingCheckpointsUndone(
+  articleIds: string[],
+  undoOperationId: string,
+  now: number,
+): void {
+  if (!articleIds.length) return;
+  const db = getDb();
+  const safeMeta = "CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END";
+  for (
+    let offset = 0;
+    offset < articleIds.length;
+    offset += UPDATE_IN_CHUNK_SIZE
+  ) {
+    const chunk = articleIds.slice(offset, offset + UPDATE_IN_CHUNK_SIZE);
+    db.prepare(
+      `UPDATE user_interactions
+       SET metadata = json_set(${safeMeta}, '$.undone_at', ?, '$.undo_operation_id', ?)
+       WHERE article_id IN (${chunk.map(() => '?').join(', ')})
+         AND interaction_type = 'reading_checkpoint'
+         AND COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0`,
+    ).run(now, undoOperationId, ...chunk);
+  }
+}
+
 function actionsSupersededByAction(
   action: ArticleStateAction,
   before: ArticleState,
@@ -1246,7 +1270,7 @@ export function getServerStateWatermark(): number {
 type ArticleStateUpdateRow = {
   id: string;
   state: ArticleState;
-  clearClearedAt: number;
+  clearedAt: number | null;
 };
 
 function batchUpdateArticles(
@@ -1279,14 +1303,14 @@ function batchUpdateArticles(
         item.state.thumbsDown ? 1 : 0,
         item.state.rejected ? 1 : 0,
         item.state.rejectedAt,
-        item.clearClearedAt,
+        item.clearedAt,
       );
     }
     params.push(now);
     db.prepare(
       `WITH state_updates(
          id, read, read_at, saved, saved_at, hidden, hidden_at,
-         thumbs_up, boosted, thumbs_down, rejected, rejected_at, clear_cleared_at
+         thumbs_up, boosted, thumbs_down, rejected, rejected_at, cleared_at
        ) AS (
          VALUES ${valuesSql}
        )
@@ -1308,7 +1332,7 @@ function batchUpdateArticles(
          thumbs_down = state_updates.thumbs_down,
          rejected = state_updates.rejected,
          rejected_at = state_updates.rejected_at,
-         cleared_at = CASE WHEN state_updates.clear_cleared_at = 1 THEN NULL ELSE articles.cleared_at END,
+         cleared_at = state_updates.cleared_at,
          state_version = articles.state_version + 1,
          updated_at = ?
        FROM state_updates
@@ -1657,21 +1681,16 @@ export function applyArticleState(
         pendingUpdates.push({
           id: item.articleId,
           state: item.next,
-          clearClearedAt: item.shouldClearClearedAt ? 1 : 0,
+          clearedAt: item.shouldClearClearedAt
+            ? null
+            : (item.next.clearedAt ?? null),
         });
       }
       const openHideClearedSet = new Set(openHideClearedIds);
 
       batchUpdateArticles(pendingUpdates, now);
       batchMarkOpenAutoHideUndone(openHideClearedIds, operationId, now);
-      if (unsavedCleanupIds.length > 0) {
-        const placeholders = unsavedCleanupIds.map(() => '?').join(', ');
-        db.prepare(
-          `DELETE FROM user_interactions
-           WHERE interaction_type = 'reading_checkpoint'
-             AND article_id IN (${placeholders})`,
-        ).run(...unsavedCleanupIds);
-      }
+      batchMarkReadingCheckpointsUndone(unsavedCleanupIds, operationId, now);
 
       // Compatibility triggers can fill missing timestamps on older rows.
       const afterStates =
@@ -2627,13 +2646,15 @@ export function undoArticleState(
           !current.hidden &&
           before.hidden &&
           !hasExplicitHide(row.article_id)
-            ? { ...before, hidden: false, hiddenAt: null }
+            ? { ...before, hidden: false, hiddenAt: null, clearedAt: null }
             : before;
 
         pendingArticleRestores.push({
           id: row.article_id,
           state: restoredState,
-          clearClearedAt: restoredState.hidden ? 0 : 1,
+          clearedAt: restoredState.hidden
+            ? (restoredState.clearedAt ?? null)
+            : null,
         });
         if (!restoredState.hidden && current.hidden) {
           autoHideArticlesToClear.push(row.article_id);

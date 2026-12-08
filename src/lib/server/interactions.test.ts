@@ -2160,4 +2160,166 @@ describe('interaction side effects', () => {
       ),
     ).toEqual({ status: 'unsaved', checkpoint: null });
   });
+
+  it('soft-marks reading_checkpoint on unsave so late writes do not destroy it and undo restores scroll progress', async () => {
+    const { applyArticleState, undoArticleState } =
+      await import('#lib/server/article-state.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { getReadingCheckpoint, saveReadingCheckpoint } =
+      await import('#lib/server/interactions.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-checkpoint-undo',
+      'https://checkpoint-undo.example/rss',
+      'Checkpoint Undo Feed',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT OR REPLACE INTO articles (
+         id, feed_id, url, title, summary, content, saved, saved_at, read,
+         heuristic_score, combined_score, state_version, fetched_at, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, 0, 50, 50, 1, ?, ?, ?)`,
+    ).run(
+      'art-checkpoint-undo',
+      'feed-checkpoint-undo',
+      'https://checkpoint-undo.example/post-1',
+      'Saved Longform Essay',
+      'Summary',
+      '<h2 id="part-2">Part 2</h2><p>Body</p>',
+      now,
+      now,
+      now,
+      now,
+    );
+
+    const savedCheckpoint = saveReadingCheckpoint(
+      'art-checkpoint-undo',
+      {
+        ratio: 0.42,
+        headingId: 'part-2',
+        headingText: 'Part 2',
+        updatedAt: now + 1_000,
+      },
+      db,
+    );
+    expect(savedCheckpoint.status).toBe('saved');
+    const expectedCheckpoint =
+      savedCheckpoint.status === 'saved' ? savedCheckpoint.checkpoint : null;
+
+    const prefRowsBefore = db
+      .prepare(
+        'SELECT type, label, polarity, evidence_count FROM user_preference_memory ORDER BY type, label, polarity',
+      )
+      .all();
+
+    // Unsave soft-marks the checkpoint with undone_at and undo_operation_id
+    const unsaveOp = applyArticleState({
+      articleIds: ['art-checkpoint-undo'],
+      action: 'unsave',
+    });
+    expect(getReadingCheckpoint('art-checkpoint-undo', db)).toBeNull();
+
+    const softMarkedRow = db
+      .prepare(
+        "SELECT metadata FROM user_interactions WHERE article_id = ? AND interaction_type = 'reading_checkpoint'",
+      )
+      .get('art-checkpoint-undo') as { metadata: string } | undefined;
+    expect(softMarkedRow).toBeDefined();
+    const softMarkedMeta = JSON.parse(softMarkedRow!.metadata) as Record<
+      string,
+      unknown
+    >;
+    expect(softMarkedMeta.undone_at).toEqual(expect.any(Number));
+    expect(softMarkedMeta.undo_operation_id).toBe(unsaveOp.operationId);
+
+    // Late debounced checkpoint write while unsaved must not delete soft-marked rows
+    expect(
+      saveReadingCheckpoint(
+        'art-checkpoint-undo',
+        {
+          ratio: 0.55,
+          headingId: 'part-3',
+          headingText: 'Part 3',
+          updatedAt: now + 2_000,
+        },
+        db,
+      ),
+    ).toEqual({ status: 'unsaved', checkpoint: null });
+    expect(getReadingCheckpoint('art-checkpoint-undo', db)).toBeNull();
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM user_interactions WHERE article_id = ? AND interaction_type = 'reading_checkpoint'",
+        )
+        .pluck()
+        .get('art-checkpoint-undo'),
+    ).toBe(1);
+
+    // Undoing the unsave restores the saved state and original reading checkpoint without mutating preference memory
+    undoArticleState(unsaveOp.operationId);
+    expect(
+      db
+        .prepare('SELECT saved FROM articles WHERE id = ?')
+        .get('art-checkpoint-undo'),
+    ).toEqual({ saved: 1 });
+    expect(getReadingCheckpoint('art-checkpoint-undo', db)).toEqual(
+      expectedCheckpoint,
+    );
+    const restoredRow = db
+      .prepare(
+        "SELECT metadata FROM user_interactions WHERE article_id = ? AND interaction_type = 'reading_checkpoint'",
+      )
+      .get('art-checkpoint-undo') as { metadata: string };
+    const restoredMeta = JSON.parse(restoredRow.metadata) as Record<
+      string,
+      unknown
+    >;
+    expect(restoredMeta.undone_at).toBeUndefined();
+    expect(restoredMeta.undo_operation_id).toBeUndefined();
+    expect(
+      db
+        .prepare(
+          'SELECT type, label, polarity, evidence_count FROM user_preference_memory ORDER BY type, label, polarity',
+        )
+        .all(),
+    ).toEqual(prefRowsBefore);
+
+    // Re-saving directly after a subsequent unsave writes a new active checkpoint without touching the soft-marked row
+    applyArticleState({
+      articleIds: ['art-checkpoint-undo'],
+      action: 'unsave',
+    });
+    applyArticleState({
+      articleIds: ['art-checkpoint-undo'],
+      action: 'save',
+    });
+    expect(getReadingCheckpoint('art-checkpoint-undo', db)).toBeNull();
+    const freshCheckpoint = saveReadingCheckpoint(
+      'art-checkpoint-undo',
+      {
+        ratio: 0.75,
+        headingId: 'part-4',
+        headingText: 'Part 4',
+        updatedAt: now + 3_000,
+      },
+      db,
+    );
+    expect(freshCheckpoint).toEqual({
+      status: 'saved',
+      checkpoint: {
+        ratio: 0.75,
+        headingId: 'part-4',
+        headingText: 'Part 4',
+        updatedAt: now + 3_000,
+      },
+    });
+    expect(getReadingCheckpoint('art-checkpoint-undo', db)).toEqual(
+      freshCheckpoint.status === 'saved' ? freshCheckpoint.checkpoint : null,
+    );
+  });
 });
