@@ -252,16 +252,7 @@ function hasMeaningfulAnalysis(
   analysis: Record<string, any> | null | undefined,
 ): boolean {
   if (!analysis) return false;
-  return (
-    Boolean(String(analysis.summary || '').trim()) ||
-    (analysis.topics?.length || 0) > 0 ||
-    (analysis.entities?.length || 0) > 0 ||
-    Boolean(String(analysis.contentType || '').trim()) ||
-    (analysis.signals?.length || 0) > 0 ||
-    Number(analysis.relevanceScore || 0) > 0 ||
-    Number(analysis.noveltyScore || 0) > 0 ||
-    Number(analysis.qualityScore || 0) > 0
-  );
+  return Boolean(stripHtml(String(analysis.summary || '')).trim());
 }
 
 function parseCachedStringArray(raw: string | null | undefined): string[] {
