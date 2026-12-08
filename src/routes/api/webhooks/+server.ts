@@ -84,26 +84,34 @@ export const POST: RequestHandler = async ({ request, locals }) => {
   }
 };
 
-export const PATCH: RequestHandler = async ({ request, locals }) => {
+async function requireWebhookMutationBody(
+  request: Request,
+  locals: { sessionId?: string },
+): Promise<
+  | { id: string; updates: Record<string, unknown>; error?: never }
+  | { id?: never; updates?: never; error: Response }
+> {
   const unauthorized = requireWebhookSession(locals);
-  if (unauthorized) return unauthorized;
+  if (unauthorized) return { error: unauthorized };
 
   const body = await readJsonObject(request);
-  if (!body) return invalidWebhookBodyResponse();
+  if (!body) return { error: invalidWebhookBodyResponse() };
   const { id, ...updates } = body;
 
-  if (typeof id !== 'string' || !id) return missingWebhookIdResponse();
-  return handleWebhookPatch(id, updates);
+  if (typeof id !== 'string' || !id) {
+    return { error: missingWebhookIdResponse() };
+  }
+  return { id, updates };
+}
+
+export const PATCH: RequestHandler = async ({ request, locals }) => {
+  const parsed = await requireWebhookMutationBody(request, locals);
+  if (parsed.error) return parsed.error;
+  return handleWebhookPatch(parsed.id, parsed.updates);
 };
 
 export const DELETE: RequestHandler = async ({ request, locals }) => {
-  const unauthorized = requireWebhookSession(locals);
-  if (unauthorized) return unauthorized;
-
-  const body = await readJsonObject(request);
-  if (!body) return invalidWebhookBodyResponse();
-  const { id } = body;
-
-  if (typeof id !== 'string' || !id) return missingWebhookIdResponse();
-  return handleWebhookDelete(id);
+  const parsed = await requireWebhookMutationBody(request, locals);
+  if (parsed.error) return parsed.error;
+  return handleWebhookDelete(parsed.id);
 };

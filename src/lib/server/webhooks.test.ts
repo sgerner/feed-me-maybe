@@ -4298,4 +4298,72 @@ describe('Webhooks', () => {
       errorLog.mockRestore();
     }
   });
+
+  it('retries more than 500 failed deliveries using chunked ID queries', async () => {
+    const fetchMock = vi.fn(async () => new Response('OK', { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    let hookId = '';
+    try {
+      hookId = await createWebhook(
+        'Chunked Retry Hook',
+        'https://1.1.1.1/chunked-retry',
+        ['article.saved'],
+      );
+      const db = getDb();
+      const totalFailed = 550;
+      const baseTime = Date.now() - 10_000;
+      const insertDelivery = db.prepare(
+        `INSERT INTO webhook_deliveries (
+          id, webhook_id, job_id, event_type, payload, status,
+          attempts, max_attempts, response_status, duration_ms,
+          error_message, next_retry_at, completed_at, created_at, updated_at
+        ) VALUES (?, ?, NULL, 'article.saved', ?, 'failed', 1, 5, 400, 12, 'HTTP 400: Bad Request', NULL, ?, ?, ?)`,
+      );
+      db.transaction(() => {
+        for (let i = 0; i < totalFailed; i++) {
+          const ts = baseTime + i;
+          insertDelivery.run(
+            `chunked-retry-del-${i}`,
+            hookId,
+            JSON.stringify({
+              type: 'article.saved',
+              timestamp: ts,
+              payload: {
+                article: {
+                  id: `chunked-art-${i}`,
+                  title: `Chunked Story ${i}`,
+                  url: `https://example.com/chunked-${i}`,
+                },
+              },
+            }),
+            ts,
+            ts,
+            ts,
+          );
+        }
+      }).immediate();
+
+      const result = await retryFailedWebhookDeliveries(hookId);
+      expect(result).toEqual({
+        ok: true,
+        retried: totalFailed,
+        delivered: totalFailed,
+        retrying: 0,
+        failed: 0,
+        error: null,
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(totalFailed);
+      expect(
+        db
+          .prepare(
+            "SELECT COUNT(*) FROM webhook_deliveries WHERE webhook_id = ? AND status = 'delivered'",
+          )
+          .pluck()
+          .get(hookId),
+      ).toBe(totalFailed);
+    } finally {
+      if (hookId) deleteWebhook(hookId);
+    }
+  });
 });
