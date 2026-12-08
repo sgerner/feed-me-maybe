@@ -15,6 +15,11 @@
   } from '#lib/client/auth.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
+    createMutationIntentMetadata,
+    notifyOutboxChangedEvent,
+    settleSupersededOfflineMutations,
+  } from '#lib/client/mutation-lifecycle.ts';
+  import {
     extractMutationWatermarkMetadata,
     getStoredStateAnchorHeader,
     hasMutationWatermarkPayload,
@@ -1282,18 +1287,6 @@
     actionKind: 'restore' | 'boost' = 'restore',
   ) {
     const scope = offlineScope();
-    const notifyOutboxChanged = () => {
-      if (
-        typeof window !== 'undefined' &&
-        typeof window.dispatchEvent === 'function'
-      ) {
-        window.dispatchEvent(
-          new CustomEvent('feed-me-maybe:outbox-changed', {
-            detail: { scope },
-          }),
-        );
-      }
-    };
     const queueCompensatingUndo = async (blockedStatus?: number) => {
       const compensating = buildCompensatingRecoveryUndoMutations(
         snapshotArticles,
@@ -1302,7 +1295,7 @@
       );
       if (compensating.length === 0) return;
       await enqueueOfflineMutations(scope, compensating);
-      notifyOutboxChanged();
+      notifyOutboxChangedEvent(scope);
 
       if (blockedStatus === 401) {
         markSessionExpired();
@@ -1450,6 +1443,14 @@
         revertedIds.has(item.id),
       );
       if (revertedItems.length > 0) {
+        const compensating = buildCompensatingRecoveryUndoMutations(
+          revertedItems,
+          actionKind,
+        );
+        await settleSupersededOfflineMutations(
+          scope,
+          compensating.map(({ articleId, type }) => ({ articleId, type })),
+        );
         const knownFeeds = [...feeds, ...layoutFeedMetadata()];
         await cacheArticles(
           offlineScope(),
@@ -1541,6 +1542,11 @@
     if (pendingArticles.length === 0) return;
 
     const targetIds = pendingArticles.map((item) => item.id);
+    const intent = createMutationIntentMetadata(
+      targetIds.length === 1
+        ? targetIds[0]
+        : `recovery-${action}-${targetIds.length}`,
+    );
     const restoreFilters = {
       kind: selectedKind,
       reason: selectedReason,
@@ -1594,6 +1600,8 @@
         targetIds.map((articleId) => ({
           articleId,
           type: action,
+          idempotencyKey: intent.idempotencyKey,
+          queuedAt: intent.queuedAt,
         })),
       );
       clearPending();
@@ -1635,11 +1643,14 @@
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          'Idempotency-Key': intent.idempotencyKey,
           ...anchorHeaders,
         },
         body: JSON.stringify({
           articleIds: targetIds,
           action,
+          idempotencyKey: intent.idempotencyKey,
+          queuedAt: intent.queuedAt,
         }),
       });
       if (response.status === 401) {
@@ -1651,19 +1662,12 @@
           targetIds.map((articleId) => ({
             articleId,
             type: action,
+            idempotencyKey: intent.idempotencyKey,
+            queuedAt: intent.queuedAt,
             blockedStatus: 401,
           })),
         );
-        if (
-          typeof window !== 'undefined' &&
-          typeof window.dispatchEvent === 'function'
-        ) {
-          window.dispatchEvent(
-            new CustomEvent('feed-me-maybe:outbox-changed', {
-              detail: { scope },
-            }),
-          );
-        }
+        notifyOutboxChangedEvent(scope);
         clearPending();
         await removeArticlesAndRefocus(pendingArticles, focusGuard, {
           skipAutoAppend: true,
@@ -1730,6 +1734,10 @@
         stateAnchorPresent?: boolean;
       };
 
+      await settleSupersededOfflineMutations(
+        scope,
+        targetIds.map((articleId) => ({ articleId, type: action })),
+      );
       await applyMutationsToCachedArticles(
         scope,
         targetIds.map((articleId) => ({

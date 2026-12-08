@@ -1,5 +1,11 @@
 import { fetchWithCsrf } from '#lib/client/csrf.ts';
 import {
+  createMutationIdempotencyKey,
+  createMutationIntentMetadata,
+  notifyOutboxChangedEvent,
+  settleSupersededOfflineMutations,
+} from '#lib/client/mutation-lifecycle.ts';
+import {
   extractMutationWatermarkMetadata,
   peekStoredStateAnchorHeader,
   recordMutationWatermarkAndRefreshIfRolledBack,
@@ -173,10 +179,7 @@ export function resolveOpenCardTransition<T extends OpenCardArticle>(options: {
 }
 
 export function createOpenIdempotencyKey(articleId: string): string {
-  const uuid =
-    globalThis.crypto?.randomUUID?.() ||
-    `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-  return `${articleId.trim().slice(0, 64)}:${uuid}`;
+  return createMutationIdempotencyKey(articleId);
 }
 
 /**
@@ -224,9 +227,13 @@ export async function submitArticleOpenIntent(options: {
     notifyToast = addToast,
     onSynced,
   } = options;
-  const idempotencyKey =
-    options.idempotencyKey || createOpenIdempotencyKey(article.id);
-  const capturedAt = options.queuedAt ?? Date.now();
+  const { idempotencyKey, queuedAt: capturedAt } = createMutationIntentMetadata(
+    article.id,
+    {
+      idempotencyKey: options.idempotencyKey,
+      queuedAt: options.queuedAt,
+    },
+  );
   const online =
     options.isOnline ??
     (typeof navigator === 'undefined' || navigator.onLine !== false);
@@ -285,16 +292,7 @@ export async function submitArticleOpenIntent(options: {
       blockedStatus: 401,
       lastError: 'Unauthorized',
     }).catch(() => undefined);
-    if (
-      typeof window !== 'undefined' &&
-      typeof window.dispatchEvent === 'function'
-    ) {
-      window.dispatchEvent(
-        new CustomEvent('feed-me-maybe:outbox-changed', {
-          detail: { scope },
-        }),
-      );
-    }
+    notifyOutboxChangedEvent(scope);
     notifyToast('Session expired — action saved. Sign in to sync.', 'warning');
     return { mode: 'queued', idempotencyKey };
   }
@@ -325,9 +323,11 @@ export async function submitArticleOpenIntent(options: {
         ),
       ).catch(() => undefined);
     }
-    await Promise.resolve(
-      clearSupersededMutations(scope, article.id, 'open'),
-    ).catch(() => []);
+    await settleSupersededOfflineMutations(
+      scope,
+      [{ articleId: article.id, type: 'open' }],
+      { clearSupersededMutations },
+    );
     return { mode: 'not_found', idempotencyKey };
   }
 
@@ -405,6 +405,11 @@ export async function submitArticleOpenIntent(options: {
   }
   const syncedHideOnOpen =
     typeof payload?.hidden === 'boolean' ? payload.hidden : hideOnOpen;
+  await settleSupersededOfflineMutations(
+    scope,
+    [{ articleId: article.id, type: 'open' }],
+    { clearSupersededMutations },
+  );
   await applyCachedMutation(scope, article.id, 'open', {
     hideOnOpen: syncedHideOnOpen,
     fallbackArticle: article,

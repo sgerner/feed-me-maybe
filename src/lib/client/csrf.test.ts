@@ -190,4 +190,85 @@ describe('fetchWithCsrf', () => {
     expect(stillForbidden.status).toBe(403);
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
+
+  it('aborts a hanging GET /login CSRF refresh after DEFAULT_CSRF_FETCH_TIMEOUT_MS and respects timeoutMs: null and custom signal', async () => {
+    const cookieDoc = { cookie: '' };
+    vi.stubGlobal('document', cookieDoc);
+
+    // 1. Default timeout applies to GET /login when signal and timeoutMs are omitted
+    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout');
+    const loginAbortController = new AbortController();
+    let capturedLoginSignal: AbortSignal | undefined;
+
+    timeoutSpy
+      .mockReturnValueOnce(new AbortController().signal)
+      .mockReturnValueOnce(loginAbortController.signal);
+
+    fetchMock
+      .mockResolvedValueOnce(new Response('Missing CSRF', { status: 403 }))
+      .mockImplementationOnce((_input, init) => {
+        capturedLoginSignal = init?.signal ?? undefined;
+        return new Promise<Response>((_resolve, reject) => {
+          capturedLoginSignal?.addEventListener('abort', () => {
+            reject(new DOMException('Timed out', 'TimeoutError'));
+          });
+        });
+      });
+
+    const pending = fetchWithCsrf('/api/article-state', {
+      method: 'POST',
+      body: JSON.stringify({ articleId: 'art-1', action: 'save' }),
+    });
+
+    await vi.waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+    expect(timeoutSpy).toHaveBeenNthCalledWith(
+      1,
+      DEFAULT_CSRF_FETCH_TIMEOUT_MS,
+    );
+    expect(timeoutSpy).toHaveBeenNthCalledWith(
+      2,
+      DEFAULT_CSRF_FETCH_TIMEOUT_MS,
+    );
+    expect(capturedLoginSignal).toBe(loginAbortController.signal);
+
+    loginAbortController.abort(new DOMException('Timed out', 'TimeoutError'));
+    const timedOutResponse = await pending;
+    expect(timedOutResponse.status).toBe(403);
+
+    // 2. timeoutMs: null omits AbortSignal.timeout on GET /login
+    timeoutSpy.mockReset();
+    fetchMock.mockReset();
+    fetchMock
+      .mockResolvedValueOnce(new Response('Missing CSRF', { status: 403 }))
+      .mockResolvedValueOnce(
+        new Response('<html>login</html>', { status: 200 }),
+      );
+
+    const noTimeoutRes = await fetchWithCsrf('/api/article-state', {
+      method: 'POST',
+      timeoutMs: null,
+    });
+    expect(noTimeoutRes.status).toBe(403);
+    expect(timeoutSpy).not.toHaveBeenCalled();
+    expect(fetchMock.mock.calls[1]?.[1]?.signal).toBeUndefined();
+
+    // 3. Custom signal without timeoutMs forwards caller signal without creating a default timeout
+    fetchMock.mockReset();
+    const callerController = new AbortController();
+    fetchMock
+      .mockResolvedValueOnce(new Response('Missing CSRF', { status: 403 }))
+      .mockResolvedValueOnce(
+        new Response('<html>login</html>', { status: 200 }),
+      );
+
+    const customSignalRes = await fetchWithCsrf('/api/article-state', {
+      method: 'POST',
+      signal: callerController.signal,
+    });
+    expect(customSignalRes.status).toBe(403);
+    expect(timeoutSpy).not.toHaveBeenCalled();
+    expect(fetchMock.mock.calls[1]?.[1]?.signal).toBe(callerController.signal);
+  });
 });

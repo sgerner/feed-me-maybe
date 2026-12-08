@@ -1336,10 +1336,14 @@ describe('/recovery +page.svelte restores beyond the 100-item cached slice', () 
     (target.querySelector('#boost-rec-auto-1') as HTMLButtonElement).click();
     await flushUi();
 
-    expect(postedActions.at(-1)).toEqual({
-      articleIds: ['rec-auto-1'],
-      action: 'boost',
-    });
+    expect(postedActions.at(-1)).toEqual(
+      expect.objectContaining({
+        articleIds: ['rec-auto-1'],
+        action: 'boost',
+        idempotencyKey: expect.any(String),
+        queuedAt: expect.any(Number),
+      }),
+    );
     expect(target.querySelector('#boost-rec-auto-1')).toBeNull();
     expect(toastCalls.at(-1)?.message).toBe('Article restored and boosted');
 
@@ -1609,19 +1613,27 @@ describe('/recovery +page.svelte restores beyond the 100-item cached slice', () 
     // l boosts the focused row (rec-key-1) and advances focus to rec-key-2
     expect(pressKey('l').handled).toBe(true);
     await flushUi();
-    expect(postedActions.at(-1)).toEqual({
-      articleIds: ['rec-key-1'],
-      action: 'boost',
-    });
+    expect(postedActions.at(-1)).toEqual(
+      expect.objectContaining({
+        articleIds: ['rec-key-1'],
+        action: 'boost',
+        idempotencyKey: expect.any(String),
+        queuedAt: expect.any(Number),
+      }),
+    );
     expect(dom.document.activeElement?.id).toBe('recovery-title-rec-key-2');
 
     // r restores the focused row (rec-key-2)
     expect(pressKey('r').handled).toBe(true);
     await flushUi();
-    expect(postedActions.at(-1)).toEqual({
-      articleIds: ['rec-key-2'],
-      action: 'restore',
-    });
+    expect(postedActions.at(-1)).toEqual(
+      expect.objectContaining({
+        articleIds: ['rec-key-2'],
+        action: 'restore',
+        idempotencyKey: expect.any(String),
+        queuedAt: expect.any(Number),
+      }),
+    );
   });
 
   it('synchronizes /recovery?kind=hidden across active filter pills, offline feed counts, live offline events, and Reset filters empty states', async () => {
@@ -2868,5 +2880,201 @@ describe('/recovery +page.svelte restores beyond the 100-item cached slice', () 
       'Could not open article offline',
       'error',
     );
+  });
+
+  it('preserves pre-flight idempotencyKey and queuedAt on timeout fallback and clears superseded outbox entries on online restore, boost, and Undo', async () => {
+    const recoveryItems = [
+      {
+        ...makeRecoveryArticle(1),
+        id: 'rec-life-1',
+        hidden: true,
+        hideReason: 'preference_model' as const,
+      },
+      {
+        ...makeRecoveryArticle(2),
+        id: 'rec-life-2',
+        hidden: true,
+        hideReason: 'manual_hide' as const,
+      },
+      {
+        ...makeRecoveryArticle(3),
+        id: 'rec-life-3',
+        hidden: true,
+        hideReason: 'preference_model' as const,
+      },
+    ];
+
+    let now = 1_700_000_500_000;
+    const dateNowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const outboxEvents: Array<{ scope?: string }> = [];
+    const onOutboxChanged = (event: Event) => {
+      outboxEvents.push((event as CustomEvent<{ scope?: string }>).detail);
+    };
+    dom.window.addEventListener(
+      'feed-me-maybe:outbox-changed',
+      onOutboxChanged,
+    );
+
+    const postedBodies: Array<{
+      articleIds?: string[];
+      action?: string;
+      idempotencyKey?: string;
+      queuedAt?: number;
+    }> = [];
+
+    mocks.fetchWithCsrf.mockImplementation(
+      async (url: string, init?: RequestInit) => {
+        if (url === '/api/article-state') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as {
+            articleIds?: string[];
+            action?: string;
+            idempotencyKey?: string;
+            queuedAt?: number;
+          };
+          postedBodies.push(body);
+          if (body.articleIds?.includes('rec-life-1')) {
+            now += 15_000;
+            throw new DOMException('Request timed out', 'TimeoutError');
+          }
+          return Response.json({
+            operationId: `op-${body.action}-${body.articleIds?.join(',')}`,
+            changes: (body.articleIds ?? []).map((articleId) => ({
+              articleId,
+              changed: true,
+            })),
+          });
+        }
+        if (url === '/api/article-state/undo') {
+          return Response.json({
+            restoredArticleIds: ['rec-life-3'],
+            conflicts: [],
+          });
+        }
+        return Response.json({
+          articles: recoveryItems,
+          nextCursor: null,
+          reasonCounts: {
+            actionable: recoveryItems.length,
+            all: recoveryItems.length,
+            preference_model: 1,
+            manual_hide: 1,
+            rejected: 1,
+            hide_on_open: 0,
+          },
+          feeds: [
+            {
+              id: 'feed-alpha',
+              title: 'Alpha Tech',
+              enabled: true,
+              count: recoveryItems.length,
+            },
+          ],
+        });
+      },
+    );
+
+    let component: ReturnType<typeof mount> | null = null;
+    try {
+      const target = dom.document.createElement('div');
+      dom.document.body.appendChild(target);
+      component = mount(RecoveryPageComponent, { target });
+      await flushUi();
+
+      // 1. Timed-out boost preserves pre-flight idempotencyKey and queuedAt in outbox
+      const boostBtn = target.querySelector(
+        '#boost-rec-life-1',
+      ) as HTMLButtonElement | null;
+      expect(boostBtn).not.toBeNull();
+      boostBtn!.click();
+      await flushUi();
+
+      expect(postedBodies[0]).toMatchObject({
+        articleIds: ['rec-life-1'],
+        action: 'boost',
+        queuedAt: 1_700_000_500_000,
+      });
+      const queuedAfterTimeout = (await memory.getAllRecords(
+        'outbox',
+      )) as OfflineMutation[];
+      expect(queuedAfterTimeout).toHaveLength(1);
+      expect(queuedAfterTimeout[0]).toMatchObject({
+        articleId: 'rec-life-1',
+        type: 'boost',
+        idempotencyKey: postedBodies[0]?.idempotencyKey,
+        queuedAt: 1_700_000_500_000,
+      });
+
+      // 2. Pre-existing superseded outbox entry for rec-life-2 is cleared on online restore
+      await enqueueOfflineMutations('reader', [
+        {
+          articleId: 'rec-life-2',
+          type: 'hide',
+          queuedAt: now - 1_000,
+        },
+        {
+          articleId: 'rec-life-3',
+          type: 'thumbs_down',
+          queuedAt: now - 1_000,
+        },
+      ]);
+      outboxEvents.length = 0;
+
+      const restoreBtn2 = target.querySelector(
+        '#restore-rec-life-2',
+      ) as HTMLButtonElement | null;
+      expect(restoreBtn2).not.toBeNull();
+      restoreBtn2!.click();
+      await flushUi();
+
+      let pending = (await memory.getAllRecords('outbox')) as OfflineMutation[];
+      expect(pending.some((item) => item.articleId === 'rec-life-2')).toBe(
+        false,
+      );
+      expect(outboxEvents.length).toBeGreaterThanOrEqual(1);
+
+      // 3. Online boost on rec-life-3 clears superseded thumbs_down, then online Undo clears a stale restore entry
+      outboxEvents.length = 0;
+      const boostBtn3 = target.querySelector(
+        '#boost-rec-life-3',
+      ) as HTMLButtonElement | null;
+      expect(boostBtn3).not.toBeNull();
+      boostBtn3!.click();
+      await flushUi();
+
+      pending = (await memory.getAllRecords('outbox')) as OfflineMutation[];
+      expect(pending.some((item) => item.articleId === 'rec-life-3')).toBe(
+        false,
+      );
+      expect(outboxEvents.length).toBeGreaterThanOrEqual(1);
+
+      // Enqueue a stale restore for rec-life-3 before clicking Undo on the boost
+      await enqueueOfflineMutations('reader', [
+        {
+          articleId: 'rec-life-3',
+          type: 'restore',
+          queuedAt: now,
+        },
+      ]);
+      outboxEvents.length = 0;
+      const undoAction = toastCalls.at(-1)?.action;
+      expect(undoAction?.label).toBe('Undo');
+      await undoAction!.run();
+      await flushUi();
+
+      pending = (await memory.getAllRecords('outbox')) as OfflineMutation[];
+      expect(pending.some((item) => item.articleId === 'rec-life-3')).toBe(
+        false,
+      );
+      expect(outboxEvents.length).toBeGreaterThanOrEqual(1);
+    } finally {
+      if (component) {
+        await unmount(component);
+      }
+      dom.window.removeEventListener(
+        'feed-me-maybe:outbox-changed',
+        onOutboxChanged,
+      );
+      dateNowSpy.mockRestore();
+    }
   });
 });

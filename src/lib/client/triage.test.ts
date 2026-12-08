@@ -6,7 +6,7 @@ const mocks = vi.hoisted(() => ({
   fetchWithCsrf: vi.fn(),
   addToast: vi.fn(),
   enqueueOfflineMutation: vi.fn(),
-  clearSupersededOfflineMutations: vi.fn(async () => []),
+  clearSupersededOfflineMutations: vi.fn(async (): Promise<string[]> => []),
   applyMutationToCachedArticle: vi.fn(async () => undefined),
   cacheArticles: vi.fn(async () => undefined),
   advanceServerStateWatermark: vi.fn(async () => undefined),
@@ -182,6 +182,8 @@ describe('shared client triage helper', () => {
     expect(mocks.enqueueOfflineMutation).toHaveBeenCalledWith('user-1', {
       articleId: 'a-1',
       type: 'thumbs_up',
+      idempotencyKey: expect.any(String),
+      queuedAt: expect.any(Number),
       visibleArticleIds: ['a-1', 'a-2'],
     });
     expect(mocks.addToast).toHaveBeenCalledWith(
@@ -211,6 +213,8 @@ describe('shared client triage helper', () => {
     expect(mocks.enqueueOfflineMutation).toHaveBeenCalledWith('user-1', {
       articleId: 'a-save',
       type: 'save',
+      idempotencyKey: expect.any(String),
+      queuedAt: expect.any(Number),
     });
     expect(mocks.applyMutationToCachedArticle).not.toHaveBeenCalled();
   });
@@ -502,6 +506,8 @@ describe('shared client triage helper', () => {
     expect(mocks.enqueueOfflineMutation).toHaveBeenCalledWith('user-1', {
       articleId: 'a-401',
       type: 'save',
+      idempotencyKey: expect.any(String),
+      queuedAt: expect.any(Number),
       blockedStatus: 401,
     });
     expect(dispatchEvent).toHaveBeenCalledOnce();
@@ -744,6 +750,8 @@ describe('shared client triage helper', () => {
     expect(mocks.enqueueOfflineMutation).toHaveBeenCalledWith('user-1', {
       articleId: 'a-silent-save',
       type: 'save',
+      idempotencyKey: expect.any(String),
+      queuedAt: expect.any(Number),
     });
     expect(mocks.addToast).toHaveBeenLastCalledWith(
       'Action queued — will sync when you’re online',
@@ -764,6 +772,8 @@ describe('shared client triage helper', () => {
     expect(mocks.enqueueOfflineMutation).toHaveBeenCalledWith('user-1', {
       articleId: 'a-silent-dislike',
       type: 'thumbs_down',
+      idempotencyKey: expect.any(String),
+      queuedAt: expect.any(Number),
       visibleArticleIds: ['a-silent-dislike', 'a-next'],
     });
 
@@ -816,6 +826,8 @@ describe('shared client triage helper', () => {
     expect(mocks.enqueueOfflineMutation).toHaveBeenCalledWith('user-1', {
       articleId: 'a-boost-offline',
       type: 'boost',
+      idempotencyKey: expect.any(String),
+      queuedAt: expect.any(Number),
       articleSnapshot: preBoostSnapshot,
       visibleArticleIds: ['a-boost-offline', 'a-2'],
     });
@@ -839,6 +851,8 @@ describe('shared client triage helper', () => {
     expect(mocks.enqueueOfflineMutation).toHaveBeenCalledWith('user-1', {
       articleId: 'a-boost-offline',
       type: 'boost',
+      idempotencyKey: expect.any(String),
+      queuedAt: expect.any(Number),
       blockedStatus: 401,
       articleSnapshot: preBoostSnapshot,
     });
@@ -1341,5 +1355,98 @@ describe('shared client triage helper', () => {
       OFFLINE_STORAGE_FULL_TOAST_MESSAGE,
       'error',
     );
+  });
+
+  it('captures pre-flight idempotencyKey and queuedAt before fetch and reuses them on timeout fallback', async () => {
+    let now = 1_700_000_000_000;
+    const dateNowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      mocks.fetchWithCsrf.mockImplementationOnce(async () => {
+        now += 15_000;
+        throw new DOMException('Request timed out', 'TimeoutError');
+      });
+
+      const outcome = await executeArticleTriage({
+        articleId: 'art-slow-1',
+        action: 'hide',
+        scope: 'user-1',
+      });
+
+      expect(outcome).toEqual({ mode: 'offline' });
+      const [, fetchInit] = mocks.fetchWithCsrf.mock.calls[0] as [
+        string,
+        RequestInit,
+      ];
+      const sentBody = JSON.parse(String(fetchInit.body)) as {
+        articleId: string;
+        action: string;
+        idempotencyKey: string;
+        queuedAt: number;
+      };
+      const sentHeaders = new Headers(fetchInit.headers);
+      expect(sentBody.articleId).toBe('art-slow-1');
+      expect(sentBody.action).toBe('hide');
+      expect(sentBody.queuedAt).toBe(1_700_000_000_000);
+      expect(sentBody.idempotencyKey).toMatch(/^art-slow-1:/);
+      expect(sentHeaders.get('idempotency-key')).toBe(sentBody.idempotencyKey);
+
+      expect(mocks.enqueueOfflineMutation).toHaveBeenCalledWith('user-1', {
+        articleId: 'art-slow-1',
+        type: 'hide',
+        idempotencyKey: sentBody.idempotencyKey,
+        queuedAt: 1_700_000_000_000,
+      });
+    } finally {
+      dateNowSpy.mockRestore();
+    }
+  });
+
+  it('clears superseded outbox entries and emits feed-me-maybe:outbox-changed on online Undo success', async () => {
+    const dispatchEvent = vi.fn();
+    vi.stubGlobal('window', { dispatchEvent });
+    const onUndo = vi.fn();
+    mocks.clearSupersededOfflineMutations
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce(['stale-outbox-save']);
+    mocks.fetchWithCsrf
+      .mockResolvedValueOnce(
+        Response.json({
+          operationId: 'op-undo-clear',
+          changes: [{ changed: true, after: { saved: true } }],
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          restoredArticleIds: ['art-undo-clear'],
+          conflicts: [],
+        }),
+      );
+
+    await executeArticleTriage({
+      articleId: 'art-undo-clear',
+      action: 'save',
+      scope: 'user-1',
+      onUndo,
+    });
+    expect(dispatchEvent).not.toHaveBeenCalled();
+
+    const undoAction = mocks.addToast.mock.calls[0]?.[3] as {
+      run: () => Promise<void>;
+    };
+    await undoAction.run();
+
+    expect(mocks.clearSupersededOfflineMutations).toHaveBeenNthCalledWith(
+      2,
+      'user-1',
+      'art-undo-clear',
+      'unsave',
+    );
+    expect(dispatchEvent).toHaveBeenCalledTimes(1);
+    expect((dispatchEvent.mock.calls[0]?.[0] as CustomEvent).type).toBe(
+      'feed-me-maybe:outbox-changed',
+    );
+    expect((dispatchEvent.mock.calls[0]?.[0] as CustomEvent).detail).toEqual({
+      scope: 'user-1',
+    });
   });
 });
