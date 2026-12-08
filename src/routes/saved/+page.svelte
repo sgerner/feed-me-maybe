@@ -4,6 +4,7 @@
   import { page } from '$app/state';
   import { SvelteSet } from 'svelte/reactivity';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import { readSessionFeedToken } from '#lib/client/feed-token-session.ts';
   import ArticleList from '#lib/components/ArticleList.svelte';
   import ArticleSortPills from '#lib/components/ArticleSortPills.svelte';
   import FeedToolbar from '#lib/components/FeedToolbar.svelte';
@@ -32,6 +33,10 @@
     DEFAULT_OFFLINE_LIMITS,
     OFFLINE_CACHE_VERSION,
   } from '#lib/offline/types.ts';
+  import {
+    buildSyndicationUrl,
+    buildTokensSettingsHref,
+  } from '#lib/syndication.ts';
   import {
     SHELL_FEED_STATE_CONTEXT_KEY,
     type ShellFeedStateContext,
@@ -301,6 +306,7 @@
       baseSavedCount = 0;
       lastLoadedArticles = null;
       articles = [];
+      cachedFeedToken = '';
     };
     window.addEventListener(
       OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
@@ -318,17 +324,57 @@
     snapshotCountDelta += delta;
   }
 
-  let savedFeedFormat = $state<'rss' | 'atom' | 'json'>('rss');
+  let cachedFeedToken = $state(readSessionFeedToken());
   let copiedSavedFeed = $state(false);
+  let feedTokenCalloutDismissed = $state(false);
+
+  $effect(() => {
+    if (typeof window === 'undefined') return;
+    cachedFeedToken = readSessionFeedToken();
+  });
+
+  const savedFeedTokensHref = $derived(
+    buildTokensSettingsHref({
+      stream: 'saved',
+      format: 'rss',
+      unread: currentUnreadOnly,
+      sort: currentSort !== 'newest' ? currentSort : null,
+    }),
+  );
 
   const savedFeedUrl = $derived(
-    `${page.url.origin}/syndication/saved.${savedFeedFormat}`,
-  );
-  const savedFeedTokensHref = $derived(
-    `/settings/tokens?stream=saved&format=${savedFeedFormat}`,
+    cachedFeedToken
+      ? buildSyndicationUrl(page.url.origin, {
+          stream: 'saved',
+          format: 'rss',
+          unread: currentUnreadOnly,
+          sort: currentSort !== 'newest' ? currentSort : null,
+          token: cachedFeedToken,
+        })
+      : null,
   );
 
+  const savedFeedCalloutText = $derived.by(() => {
+    const sortLabel =
+      currentSort === 'oldest'
+        ? 'Oldest'
+        : currentSort === 'ranked'
+          ? 'Ranked'
+          : null;
+    if (currentUnreadOnly && sortLabel) {
+      return `External RSS readers need a feed token. Open the builder with Unread and ${sortLabel} filters pre-filled.`;
+    }
+    if (currentUnreadOnly) {
+      return 'External RSS readers need a feed token. Open the builder with Unread filter pre-filled.';
+    }
+    if (sortLabel) {
+      return `External RSS readers need a feed token. Open the builder with ${sortLabel} sort pre-filled.`;
+    }
+    return 'External RSS readers need a feed token. Open the builder with your Saved stream pre-filled.';
+  });
+
   async function copySavedFeedUrl(): Promise<void> {
+    if (!savedFeedUrl) return;
     if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
       try {
         await navigator.clipboard.writeText(savedFeedUrl);
@@ -647,27 +693,39 @@
       : `${savedCount} saved ${savedCount === 1 ? 'article' : 'articles'}`}
   >
     {#snippet actions()}
-      <select
-        id="saved-feed-format"
-        aria-label="Saved feed format"
-        bind:value={savedFeedFormat}
-        class="select glass-input h-9 !w-auto pr-8 pl-2.5 py-0 text-xs"
+      <a
+        href={savedFeedTokensHref}
+        data-get-saved-feed-url
+        class="btn preset-tonal inline-flex items-center gap-1.5 no-underline"
       >
-        <option value="rss">RSS 2.0</option>
-        <option value="atom">Atom 1.0</option>
-        <option value="json">JSON Feed</option>
-      </select>
-      <button
-        type="button"
-        data-copy-saved-feed
-        class="btn preset-tonal h-9 px-3 text-xs"
-        onclick={() => void copySavedFeedUrl()}
-      >
-        {copiedSavedFeed ? 'Copied feed URL' : 'Copy feed URL'}
-      </button>
-      <a href={savedFeedTokensHref} class="btn preset-tonal h-9 px-3 text-xs">
-        Tokens &amp; feeds
+        <svg
+          xmlns="http://www.w3.org/2000/svg"
+          width="14"
+          height="14"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M6 5c7.18 0 13 5.82 13 13" />
+          <path d="M6 11a7 7 0 0 1 7 7" />
+          <circle cx="5" cy="18" r="1" />
+        </svg>
+        <span>Get feed URL</span>
       </a>
+      {#if savedFeedUrl}
+        <button
+          type="button"
+          data-copy-saved-feed
+          class="btn preset-tonal h-9 px-3 text-xs"
+          onclick={() => void copySavedFeedUrl()}
+        >
+          {copiedSavedFeed ? 'Copied feed URL' : 'Copy feed URL'}
+        </button>
+      {/if}
       <a href="/search?q=is%3Asaved" class="btn preset-tonal no-underline">
         Search saved
       </a>
@@ -703,6 +761,51 @@
       />
     {/snippet}
   </FeedToolbar>
+  {#if !cachedFeedToken && !feedTokenCalloutDismissed}
+    <section
+      aria-label="Feed token notice"
+      data-saved-feed-token-callout
+      class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-white/10 border-l-2 border-l-warning-400/80 bg-white/[0.035] px-3.5 py-2.5 backdrop-blur-md"
+    >
+      <div class="flex min-w-0 items-center gap-2.5">
+        <svg
+          xmlns="http://www.w3.org/2000/svg"
+          width="16"
+          height="16"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.75"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          class="shrink-0 text-warning-400"
+          aria-hidden="true"
+        >
+          <path
+            d="M15.75 5.25a3 3 0 0 1 3 3m3 0a6 6 0 0 1-7.029 5.912c-.563-.097-1.159.026-1.563.43L10.5 17.25H8.25v2.25H6v2.25H2.25v-2.818c0-.597.237-1.17.659-1.591l6.499-6.499c.404-.404.527-1 .43-1.563A6 6 0 1 1 21.75 8.25z"
+          />
+        </svg>
+        <p class="text-xs text-surface-200">{savedFeedCalloutText}</p>
+      </div>
+      <div class="flex shrink-0 items-center gap-2">
+        <a
+          href={savedFeedTokensHref}
+          class="btn preset-filled-primary-500 h-8 px-3 text-xs no-underline"
+        >
+          Open Feed URL Builder
+        </a>
+        <button
+          type="button"
+          class="btn preset-tonal h-8 px-2.5 text-xs"
+          onclick={() => {
+            feedTokenCalloutDismissed = true;
+          }}
+        >
+          Dismiss
+        </button>
+      </div>
+    </section>
+  {/if}
   {#key `${currentUnreadOnly}:${currentSort}`}
     <ArticleList
       bind:articles

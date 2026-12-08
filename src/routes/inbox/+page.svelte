@@ -16,6 +16,7 @@
     shouldIgnoreStaleOfflineFallback,
     type CachedLayoutFeedSummary,
   } from '#lib/offline/index.ts';
+  import { buildTokensSettingsHref } from '#lib/syndication.ts';
   import {
     buildCategorySearchUnreadHref,
     buildCategoryStreamHref,
@@ -170,6 +171,16 @@
 
   const searchUnreadHref = $derived(
     buildCategorySearchUnreadHref(activeCategory || ''),
+  );
+  const categoryFeedTokensHref = $derived(
+    activeCategory
+      ? buildTokensSettingsHref({
+          stream: 'category',
+          category: activeCategory,
+          unread: true,
+          sort: currentSort !== 'newest' ? currentSort : null,
+        })
+      : '/settings/tokens',
   );
 
   function setCategoryUnreadMode(unreadOnly: boolean) {
@@ -359,6 +370,13 @@
     />
     {#snippet actions()}
       {#if activeCategory}
+        <a
+          href={categoryFeedTokensHref}
+          data-get-category-feed-url
+          class="btn preset-tonal no-underline"
+        >
+          Get feed URL
+        </a>
         <a href="/feeds" class="btn preset-tonal no-underline">
           Manage feeds
         </a>

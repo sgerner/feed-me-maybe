@@ -148,6 +148,7 @@ const FALLBACK_READING_PROGRESS_KEY = 'feed-me-maybe:reading-progress';
 const FALLBACK_SIDEBAR_OPEN_CATEGORIES_KEY =
   'feed-me-maybe:sidebar-open-categories';
 const FALLBACK_READER_QUEUE_KEY = 'feed-me-maybe:reader-queue';
+const FALLBACK_SESSION_FEED_TOKEN_KEY = 'feed-me-maybe:session-feed-token';
 const FALLBACK_SCROLL_PREFIX = 'feed-me-maybe:article-list-scroll:';
 
 function runFallbackWebStorageCleanup(): void {
@@ -174,6 +175,7 @@ function runFallbackWebStorageCleanup(): void {
   try {
     if (typeof sessionStorage !== 'undefined') {
       sessionStorage.removeItem(FALLBACK_READER_QUEUE_KEY);
+      sessionStorage.removeItem(FALLBACK_SESSION_FEED_TOKEN_KEY);
       const scrollKeys: string[] = [];
       for (let index = 0; index < sessionStorage.length; index += 1) {
         const key = sessionStorage.key(index);
