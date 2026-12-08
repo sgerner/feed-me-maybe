@@ -1,7 +1,12 @@
 <script lang="ts">
   import { getContext, onDestroy, onMount, tick, untrack } from 'svelte';
   import { SvelteSet, SvelteURLSearchParams } from 'svelte/reactivity';
-  import { beforeNavigate, goto, invalidate } from '$app/navigation';
+  import {
+    beforeNavigate,
+    goto,
+    invalidate,
+    refreshAll,
+  } from '$app/navigation';
   import { page as pageStore } from '$app/state';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import PaginationControl from '#lib/components/PaginationControl.svelte';
@@ -14,6 +19,7 @@
     subscribeSessionAuth,
   } from '#lib/client/auth.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import { OFFLINE_SYNC_RECONCILED_EVENT } from '#lib/client/triage.ts';
   import {
     createMutationIntentMetadata,
     notifyOutboxChangedEvent,
@@ -140,9 +146,12 @@
   let batchBoostButtonEl = $state<HTMLButtonElement | null>(null);
   let loadMoreButtonEl = $state<HTMLButtonElement | null>(null);
   let retryRecoveryButtonEl = $state<HTMLButtonElement | null>(null);
+  let offlineRefreshButtonEl = $state<HTMLButtonElement | null>(null);
   let nextCursor = $state<string | null>(null);
   let boundedNextCursor = $state<string | null>(null);
   let offlineFallback = $state(false);
+  let browserOffline = $state(false);
+  let refreshingLive = $state(false);
   let recoveryUnauthorized = $state(false);
   const recoverySignInHref = $derived(
     buildSignInHref(
@@ -154,6 +163,8 @@
 
   let lastAppliedUrlSearch: string | null = null;
   let requestSequence = 0;
+  let refreshLiveSequence = 0;
+  let bypassedSyntheticFallback = false;
   let activeController: AbortController | null = null;
   let searchDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   let scrollContainerEl: HTMLElement | null = null;
@@ -666,6 +677,7 @@
       append?: boolean;
       silent?: boolean;
       preserveError?: boolean;
+      bypassSyntheticFallback?: boolean;
       trigger?: HTMLElement | null;
     } = {},
   ): Promise<boolean> {
@@ -673,6 +685,7 @@
       append = false,
       silent = false,
       preserveError = false,
+      bypassSyntheticFallback = false,
       trigger,
     } = options;
     if (append && (!nextCursor || loadingMore || batchRestoring)) return false;
@@ -698,13 +711,17 @@
       }
     }
 
+    const hasSyntheticFallbackData = Boolean(
+      (pageStore.data as { offlineFallback?: boolean } | null | undefined)
+        ?.offlineFallback,
+    );
+
     try {
       if (
         (navigator.onLine === false ||
-          Boolean(
-            (pageStore.data as { offlineFallback?: boolean } | null | undefined)
-              ?.offlineFallback,
-          )) &&
+          (!bypassSyntheticFallback &&
+            !bypassedSyntheticFallback &&
+            hasSyntheticFallbackData)) &&
         !append
       ) {
         if (await loadCachedRecoveryFallback()) {
@@ -772,12 +789,21 @@
       };
       if (sequence !== requestSequence) return false;
 
+      const wasOfflineFallback = offlineFallback;
       offlineFallback = false;
       if (!append) {
         errorMessage = '';
       }
       const incoming = payload.articles || [];
       const incomingCursor = payload.nextCursor ?? null;
+      if (!append && wasOfflineFallback && selectedIds.size > 0) {
+        const incomingIdSet = new SvelteSet(incoming.map((item) => item.id));
+        for (const id of [...selectedIds]) {
+          if (!incomingIdSet.has(id)) {
+            selectedIds.delete(id);
+          }
+        }
+      }
       if (incoming.length > 0) {
         const knownFeeds = [
           ...(Array.isArray(payload.feeds) ? payload.feeds : feeds),
@@ -820,8 +846,12 @@
         feeds = payload.feeds;
       }
       writeRecoverySnapshot(append ? undefined : 0);
-      if (!silent) {
+      if (!silent || wasOfflineFallback) {
         statusAnnouncement = buildLoadedAnnouncement(articles.length, false);
+      }
+      if (!append && hasSyntheticFallbackData) {
+        bypassedSyntheticFallback = true;
+        void refreshAll().catch(() => undefined);
       }
       if (append && paginationGuard) {
         loadingMore = false;
@@ -888,6 +918,56 @@
     }
   }
 
+  async function refreshLiveRecovery(
+    options: { silent?: boolean; trigger?: HTMLElement | null } = {},
+  ) {
+    const { silent = false, trigger } = options;
+    const focusGuard = !silent
+      ? createFocusGuard(
+          trigger ??
+            (() =>
+              offlineRefreshButtonEl ??
+              findElementById('recovery-offline-refresh-button')),
+        )
+      : null;
+    const refreshSeq = ++refreshLiveSequence;
+    refreshingLive = true;
+    if (!silent) {
+      statusAnnouncement = 'Refreshing live recovery list.';
+    }
+    try {
+      const settled = await loadRecovery({
+        silent: true,
+        bypassSyntheticFallback: true,
+      });
+      if (!settled || !focusGuard) return;
+      await tick();
+      if (offlineFallback) {
+        focusGuard.restore([
+          () =>
+            offlineRefreshButtonEl ??
+            findElementById('recovery-offline-refresh-button'),
+          () => searchInputEl ?? findElementById('recovery-search'),
+          () => heading,
+        ]);
+      } else {
+        focusGuard.restore([
+          () =>
+            articles[0]
+              ? findElementById(`recovery-title-${articles[0].id}`)
+              : null,
+          () => resolveRecoveryEmptyStateFocusTarget(),
+          () => searchInputEl ?? findElementById('recovery-search'),
+          () => heading,
+        ]);
+      }
+    } finally {
+      if (refreshSeq === refreshLiveSequence) {
+        refreshingLive = false;
+      }
+    }
+  }
+
   async function retryRecovery(trigger?: HTMLElement | null) {
     const focusGuard = createFocusGuard(
       trigger ??
@@ -895,7 +975,10 @@
           retryRecoveryButtonEl ?? findElementById('recovery-retry-button')),
     );
     resetPaginationAndSelection();
-    const settled = await loadRecovery({ preserveError: true });
+    const settled = await loadRecovery({
+      preserveError: true,
+      bypassSyntheticFallback: true,
+    });
     if (!settled) return;
     await tick();
     focusGuard.restore([
@@ -2236,6 +2319,45 @@
     };
     scrollContainerEl?.addEventListener('scroll', onScroll, { passive: true });
     window.addEventListener('pagehide', onPageHide);
+    const syncBrowserOffline = () => {
+      browserOffline =
+        typeof navigator !== 'undefined' && navigator.onLine === false;
+    };
+    syncBrowserOffline();
+    const handleOnline = () => {
+      syncBrowserOffline();
+      if (
+        offlineFallback &&
+        !browserOffline &&
+        !recoveryUnauthorized &&
+        !isSessionExpired()
+      ) {
+        void refreshLiveRecovery({ silent: true });
+      }
+    };
+    const handleOffline = () => {
+      syncBrowserOffline();
+    };
+    const handleOfflineSyncReconciled = (event: Event) => {
+      syncBrowserOffline();
+      const detailScope = (event as CustomEvent<{ scope?: string } | undefined>)
+        .detail?.scope;
+      if (detailScope && detailScope !== offlineScope()) return;
+      if (
+        offlineFallback &&
+        !browserOffline &&
+        !recoveryUnauthorized &&
+        !isSessionExpired()
+      ) {
+        void refreshLiveRecovery({ silent: true });
+      }
+    };
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    window.addEventListener(
+      OFFLINE_SYNC_RECONCILED_EVENT,
+      handleOfflineSyncReconciled,
+    );
     const handleOfflineArticleUpdated = (event: Event) => {
       const updated = (event as CustomEvent<OfflineArticle | undefined>).detail;
       if (!updated?.id) return;
@@ -2344,6 +2466,12 @@
       unregisterShortcuts?.();
       scrollContainerEl?.removeEventListener('scroll', onScroll);
       window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+      window.removeEventListener(
+        OFFLINE_SYNC_RECONCILED_EVENT,
+        handleOfflineSyncReconciled,
+      );
       window.removeEventListener(
         'feed-me-maybe:offline-article-updated',
         handleOfflineArticleUpdated,
@@ -2501,6 +2629,62 @@
       {/each}
     </div>
   </section>
+
+  {#if offlineFallback}
+    <div
+      data-offline-banner
+      class="mb-6 flex flex-col gap-3 rounded-2xl border border-secondary-400/30 bg-secondary-500/10 p-4 text-sm text-surface-100 sm:flex-row sm:items-center sm:justify-between"
+      role="status"
+    >
+      <div class="flex flex-wrap items-start gap-3 sm:items-center">
+        <span
+          class="inline-flex flex-none items-center rounded-full border border-secondary-400/30 bg-secondary-500/20 px-2.5 py-0.5 text-xs font-bold uppercase tracking-wider text-secondary-200"
+        >
+          Offline cache
+        </span>
+        <p class="leading-relaxed text-surface-200">
+          {#if browserOffline}
+            You’re offline. Showing cached recovery items from this device. Live
+            restores and preference archiving resume once you reconnect.
+          {:else}
+            Showing cached recovery items from this device. Live restores and
+            preference archiving resume once refreshed.
+          {/if}
+        </p>
+      </div>
+      <SpinnerButton
+        id="recovery-offline-refresh-button"
+        data-offline-refresh
+        bind:buttonEl={offlineRefreshButtonEl}
+        baseClass="btn preset-tonal inline-flex min-h-11 flex-none items-center justify-center gap-2 self-start sm:self-center"
+        busy={refreshingLive}
+        label="Refresh live list"
+        busyLabel="Refreshing…"
+        onclick={(event) =>
+          void refreshLiveRecovery({ trigger: event.currentTarget })}
+      >
+        {#snippet icon()}
+          <svg
+            aria-hidden="true"
+            xmlns="http://www.w3.org/2000/svg"
+            width="16"
+            height="16"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+            <path d="M3 3v5h5" />
+            <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
+            <path d="M16 16h5v5" />
+          </svg>
+        {/snippet}
+      </SpinnerButton>
+    </div>
+  {/if}
 
   {#if errorMessage && !nextCursor && articles.length === 0}
     <div class="glass-card p-8 text-center">
