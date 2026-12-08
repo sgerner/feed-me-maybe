@@ -38,6 +38,7 @@
     matchesSearchStateFilters,
     type ReaderHideReason,
   } from '#lib/client/triage.ts';
+  import type { AutoHideAttributionFeature } from '#lib/utils/preference-format.ts';
   import {
     getCachedArticles,
     reconcileArticlesWithOfflineState,
@@ -128,6 +129,7 @@
     read_at?: number | null;
     hidden?: boolean | null;
     hide_reason?: ReaderHideReason | null;
+    matched_features?: AutoHideAttributionFeature[];
     rejected?: boolean | null;
     hide_on_open?: boolean | null;
     thumbs_up?: boolean | null;
@@ -559,6 +561,12 @@
       hide_reason: parseReaderHideReason(
         article.hideReason ?? article.hide_reason,
       ),
+      matched_features: Array.isArray(
+        article.matchedFeatures ?? article.matched_features,
+      )
+        ? ((article.matchedFeatures ??
+            article.matched_features) as AutoHideAttributionFeature[])
+        : undefined,
       rejected,
       hide_on_open: Boolean(article.hideOnOpen ?? article.hide_on_open),
       thumbs_up: Boolean(article.thumbsUp ?? article.thumbs_up),

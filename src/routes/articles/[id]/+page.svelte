@@ -100,6 +100,12 @@
     getReaderHighlightTermsFromOrigin,
   } from '#lib/utils/search-highlights.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
+  import AutoHideAttribution from '#lib/components/AutoHideAttribution.svelte';
+  import {
+    archiveAutoHidePreference,
+    updateAttributionFeaturesActiveState,
+  } from '#lib/client/auto-hide-attribution.ts';
+  import type { AutoHideAttributionFeature } from '#lib/utils/preference-format.ts';
   import {
     buildSignInHref,
     clearSessionExpired,
@@ -237,6 +243,7 @@
     saved?: boolean | null;
     hidden?: boolean | null;
     hide_reason?: ReaderHideReason | null;
+    matched_features?: AutoHideAttributionFeature[];
     explicitly_hidden?: boolean | number | null;
     rejected?: boolean | null;
     archive_url?: string | null;
@@ -354,6 +361,26 @@
   );
   let hideReason = $state<ReaderHideReason | null>(
     untrack(() => deriveInitialReaderHideReason(article)),
+  );
+  let matchedFeatures = $state<AutoHideAttributionFeature[]>(
+    untrack(() =>
+      Array.isArray(article.matched_features)
+        ? [...article.matched_features]
+        : [],
+    ),
+  );
+  let archivingPrefId = $state<string | null>(null);
+  let attributionStatusAnnouncement = $state('');
+  let attributionBannerEl = $state<HTMLElement | null>(null);
+  let restoreStoryBannerButtonEl = $state<HTMLButtonElement | null>(null);
+  let attributionMemoryLinkEl = $state<HTMLAnchorElement | null>(null);
+  const showAutoHideAttributionBanner = $derived(
+    hideReason === 'preference_model' && matchedFeatures.length > 0,
+  );
+  const attributionMemoryHref = $derived(
+    matchedFeatures.length > 0
+      ? `/settings/memory?pref=${encodeURIComponent(matchedFeatures[0]!.id)}`
+      : '/settings/memory',
   );
   let read = $state(untrack(() => Boolean(article.read)));
   let pendingActionsByArticle = $state<Record<string, InteractionType>>({});
@@ -1791,6 +1818,13 @@
       hidden = !!article.hidden;
       explicitlyHidden = Boolean(article.explicitly_hidden);
       hideReason = deriveInitialReaderHideReason(article);
+      matchedFeatures = Array.isArray(article.matched_features)
+        ? [...article.matched_features]
+        : [];
+      if (isSwitchingArticle) {
+        archivingPrefId = null;
+        attributionStatusAnnouncement = '';
+      }
       read = !!article.read;
       void reconcilePendingOutboxReaderState(nextArticleId);
     }
@@ -1908,6 +1942,64 @@
       : 2,
   );
   const reactionsLocked = $derived(explicitlyHidden || disliked);
+  async function archivePreferenceFromReader(
+    feature: AutoHideAttributionFeature,
+    trigger?: HTMLButtonElement | null,
+  ) {
+    if (archivingPrefId) return;
+    archivingPrefId = feature.id;
+    try {
+      await archiveAutoHidePreference({
+        feature,
+        trigger,
+        container: attributionBannerEl,
+        offline: isOfflineReader,
+        fallbackTargets: [
+          () => restoreStoryBannerButtonEl,
+          () => attributionMemoryLinkEl,
+          () => articleTitleEl,
+          () => backToListLinkEl,
+        ],
+        onArchived: () => {
+          matchedFeatures =
+            updateAttributionFeaturesActiveState(
+              matchedFeatures,
+              feature,
+              false,
+            ) ?? [];
+        },
+        onRestored: () => {
+          matchedFeatures =
+            updateAttributionFeaturesActiveState(
+              matchedFeatures,
+              feature,
+              true,
+            ) ?? [];
+        },
+        onAnnounce: (message) => {
+          attributionStatusAnnouncement = message;
+        },
+      });
+    } finally {
+      archivingPrefId = null;
+    }
+  }
+
+  async function restoreStoryFromAttributionBanner(
+    trigger?: HTMLButtonElement | null,
+  ) {
+    const focusGuard = createFocusGuard(
+      trigger ?? restoreStoryBannerButtonEl ?? undefined,
+    );
+    await interact('hide');
+    await tick();
+    focusGuard.restore([
+      () => restoreStoryBannerButtonEl,
+      () => articleTitleEl,
+      () => backToListLinkEl,
+    ]);
+  }
+
   const canRestore = $derived(
     canRestoreReaderArticle({
       hidden,
@@ -6578,7 +6670,8 @@
           {#key `${article.id}:${displayArticleTitle}`}
             <h1
               bind:this={articleTitleEl}
-              class="mt-3 font-bold leading-tight"
+              tabindex="-1"
+              class="mt-3 font-bold leading-tight focus:outline-none"
               style="color: var(--color-surface-50); text-shadow: 0 2px 4px rgba(0,0,0,0.3); font-size: clamp({(
                 1.5 * fontScale
               ).toFixed(3)}rem, 2.5vw, {(1.875 * fontScale).toFixed(3)}rem);"
@@ -6587,6 +6680,99 @@
             </h1>
           {/key}
         </div>
+
+        <div
+          class="sr-only"
+          role="status"
+          aria-live="polite"
+          data-auto-hide-status
+        >
+          {attributionStatusAnnouncement}
+        </div>
+
+        {#if showAutoHideAttributionBanner}
+          <section
+            bind:this={attributionBannerEl}
+            data-auto-hide-banner
+            data-no-reader-swipe
+            data-tts-ignore
+            aria-label="Auto-hidden notice"
+            class="mb-6 flex flex-col justify-between gap-3 rounded-xl border px-4 py-3.5 text-sm sm:flex-row sm:items-center"
+            style="background: color-mix(in oklch, var(--color-warning-500) 10%, transparent); border-color: color-mix(in oklch, var(--color-warning-400) 35%, transparent);"
+          >
+            <div class="min-w-0 flex-1">
+              <div
+                class="flex items-center gap-2 font-semibold"
+                style="color: var(--color-warning-300);"
+              >
+                <svg
+                  xmlns="http://www.w3.org/2000/svg"
+                  width="16"
+                  height="16"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                  class="shrink-0"
+                >
+                  <path d="M9.88 9.88a3 3 0 1 0 4.24 4.24" />
+                  <path
+                    d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"
+                  />
+                  <path
+                    d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"
+                  />
+                  <line x1="2" x2="22" y1="2" y2="22" />
+                </svg>
+                <h2>Auto-hidden by your preferences</h2>
+              </div>
+              <AutoHideAttribution
+                features={matchedFeatures}
+                {archivingPrefId}
+                compact
+                offline={isOfflineReader}
+                showMemoryLink={false}
+                onArchive={(feature, trigger) =>
+                  void archivePreferenceFromReader(feature, trigger)}
+              />
+            </div>
+            <div
+              class="flex shrink-0 flex-row items-center justify-between gap-2 sm:flex-col sm:items-end sm:justify-center"
+            >
+              {#if canRestore}
+                <button
+                  bind:this={restoreStoryBannerButtonEl}
+                  type="button"
+                  data-auto-hide-restore
+                  class="rounded-lg border border-warning-400/40 bg-warning-500/20 px-3 py-1.5 text-xs font-semibold text-warning-100 transition-colors hover:bg-warning-500/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-warning-400/70 aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
+                  aria-disabled={Boolean(pendingAction)}
+                  aria-busy={pendingAction === 'hide'}
+                  onclick={(event) =>
+                    runGuardedButtonClick(event, Boolean(pendingAction), () => {
+                      void restoreStoryFromAttributionBanner(
+                        event.currentTarget,
+                      );
+                    })}
+                  onkeydown={(event) => {
+                    guardAriaDisabledKeydown(event, Boolean(pendingAction));
+                  }}
+                >
+                  {pendingAction === 'hide' ? 'Restoring…' : 'Restore story'}
+                </button>
+              {/if}
+              <a
+                bind:this={attributionMemoryLinkEl}
+                href={attributionMemoryHref}
+                class="whitespace-nowrap text-xs text-surface-300 no-underline transition-colors hover:text-warning-200 hover:underline focus-visible:rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-warning-400/70"
+              >
+                Memory settings →
+              </a>
+            </div>
+          </section>
+        {/if}
 
         {#if resumeCheckpoint}
           <div

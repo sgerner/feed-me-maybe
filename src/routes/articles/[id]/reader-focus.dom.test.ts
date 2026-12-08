@@ -2052,4 +2052,142 @@ describe('Reader speech and toolbar focus retention', () => {
       globalThis.fetch = origFetch;
     }
   });
+
+  it('renders inline auto-hide attribution below the title, preserves focus across archive/restore, and blocks offline archive clicks', async () => {
+    let resolveArchive!: (res: Response) => void;
+    const deferredArchive = new Promise<Response>((resolve) => {
+      resolveArchive = resolve;
+    });
+    const ctx = await mountReader({
+      article: {
+        id: 'art-hidden-1',
+        title: 'Why Local-First Sync Engines Are Replacing Cloud Caches',
+        hidden: true,
+        hide_reason: 'preference_model',
+        matched_features: [
+          {
+            id: 'pref-crypto',
+            type: 'topic',
+            label: 'topic:crypto',
+            contribution: -1.5,
+            active: true,
+          },
+          {
+            id: 'pref-sponsored',
+            type: 'phrase',
+            label: 'phrase:sponsored',
+            contribution: -1.1,
+            active: true,
+          },
+        ],
+      },
+    });
+    await ctx.flushUi();
+
+    const banner = ctx.target.querySelector<HTMLElement>(
+      '[data-auto-hide-banner]',
+    );
+    expect(banner).not.toBeNull();
+    expect(banner!.textContent).toContain('Auto-hidden by your preferences');
+    expect(banner!.textContent).toContain('Topic · Crypto');
+    expect(banner!.textContent).toContain('Title Phrase · Sponsored');
+    expect(banner!.textContent).toContain('Restore story');
+    expect(banner!.textContent).toContain('Memory settings →');
+
+    const cryptoArchiveBtn = banner!.querySelector<HTMLButtonElement>(
+      '[data-pref-id="pref-crypto"] button',
+    );
+    expect(cryptoArchiveBtn).not.toBeNull();
+    expect(cryptoArchiveBtn!.hasAttribute('disabled')).toBe(false);
+
+    ctx.mocks.fetchWithCsrf.mockImplementationOnce(() => deferredArchive);
+
+    // Focus and activate Archive
+    cryptoArchiveBtn!.focus();
+    expect(ctx.document.activeElement).toBe(cryptoArchiveBtn);
+    cryptoArchiveBtn!.click();
+    await ctx.flushUi();
+
+    // While archiving is in flight, focus stays on the button with aria-busy + aria-disabled
+    expect(cryptoArchiveBtn!.hasAttribute('disabled')).toBe(false);
+    expect(cryptoArchiveBtn!.getAttribute('aria-disabled')).toBe('true');
+    expect(cryptoArchiveBtn!.getAttribute('aria-busy')).toBe('true');
+    expect(ctx.document.activeElement).toBe(cryptoArchiveBtn);
+
+    // Resolve archive -> chip transitions to Archived and focus moves cleanly to chip Memory link
+    resolveArchive(
+      new Response(JSON.stringify({ success: true, restoredCount: 1 }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    await ctx.flushUi();
+
+    const archivedChip = banner!.querySelector<HTMLElement>(
+      '[data-pref-id="pref-crypto"]',
+    );
+    expect(archivedChip?.getAttribute('data-attribution-active')).toBe('false');
+    expect(archivedChip?.textContent).toContain('Archived');
+
+    const chipMemoryLink = archivedChip?.querySelector<HTMLAnchorElement>(
+      'a[href="/settings/memory?pref=pref-crypto"]',
+    );
+    expect(chipMemoryLink).not.toBeNull();
+    expect(ctx.document.activeElement).toBe(chipMemoryLink);
+    expect(ctx.document.activeElement).not.toBe(ctx.document.body);
+
+    const statusRegion = ctx.target.querySelector('[data-auto-hide-status]');
+    expect(statusRegion?.textContent).toContain("Archived 'Topic · Crypto'");
+    expect(ctx.mocks.addToast).toHaveBeenCalledWith(
+      expect.stringContaining("Archived 'Topic · Crypto'"),
+      'success',
+      6000,
+      expect.objectContaining({ label: 'Undo' }),
+    );
+
+    // Offline click on remaining active chip fires zero network requests and displays offline toast
+    ctx.mocks.fetchWithCsrf.mockClear();
+    ctx.mocks.addToast.mockClear();
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: { onLine: false },
+    });
+
+    const sponsoredArchiveBtn = banner!.querySelector<HTMLButtonElement>(
+      '[data-pref-id="pref-sponsored"] button',
+    );
+    expect(sponsoredArchiveBtn).not.toBeNull();
+    sponsoredArchiveBtn!.focus();
+    sponsoredArchiveBtn!.click();
+    await ctx.flushUi();
+
+    expect(ctx.mocks.fetchWithCsrf).not.toHaveBeenCalled();
+    expect(ctx.mocks.addToast).toHaveBeenCalledWith(
+      expect.stringContaining('offline'),
+      'info',
+    );
+
+    // Restore online and click Restore story -> banner unmounts without dropping focus to body
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: { onLine: true },
+    });
+    ctx.mocks.fetchWithCsrf.mockResolvedValueOnce(
+      new Response(JSON.stringify({ success: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    const restoreBtn = banner!.querySelector<HTMLButtonElement>(
+      '[data-auto-hide-restore]',
+    );
+    expect(restoreBtn).not.toBeNull();
+    restoreBtn!.focus();
+    restoreBtn!.click();
+    await ctx.flushUi();
+
+    expect(ctx.target.querySelector('[data-auto-hide-banner]')).toBeNull();
+    expect(ctx.document.activeElement).not.toBe(ctx.document.body);
+  });
 });

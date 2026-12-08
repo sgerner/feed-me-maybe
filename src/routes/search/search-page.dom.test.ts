@@ -1885,4 +1885,119 @@ describe('/search +page.svelte combobox semantics and loading focus preservation
     expect(firstCard).not.toBeNull();
     expect(firstCard!.contains(document.activeElement)).toBe(true);
   });
+
+  it('renders AutoHideAttribution on preference_model hidden search cards, restores focus after archive, and blocks offline archive clicks', async () => {
+    const ctx = await mountSearchPage({
+      initialUrl: 'http://localhost/search?q=is%3Ahidden',
+      onSearchFetch: () =>
+        Response.json({
+          articles: [
+            {
+              ...makeSearchArticle({
+                id: 'art-hidden-search-1',
+                feedId: 'feed-alpha',
+                feedTitle: 'Alpha Tech',
+                title: 'Auto-Hidden Search Result',
+              }),
+              hidden: 1,
+              hideReason: 'preference_model',
+              matchedFeatures: [
+                {
+                  id: 'pref-crypto',
+                  type: 'topic',
+                  label: 'topic:crypto',
+                  contribution: -1.4,
+                  active: true,
+                },
+                {
+                  id: 'pref-sponsored',
+                  type: 'phrase',
+                  label: 'phrase:sponsored',
+                  contribution: -1.1,
+                  active: true,
+                },
+              ],
+            },
+          ],
+          total: 1,
+          nextCursor: null,
+          sort: 'relevance',
+        }),
+    });
+    const { document, flushUi } = ctx;
+    await flushUi();
+
+    const card = document.querySelector<HTMLElement>(
+      '[data-article-id="art-hidden-search-1"]',
+    );
+    expect(card).not.toBeNull();
+    const attribution = card!.querySelector<HTMLElement>(
+      '[data-auto-hide-attribution]',
+    );
+    expect(attribution).not.toBeNull();
+    expect(attribution!.textContent).toContain('Topic · Crypto');
+    expect(attribution!.textContent).toContain('Title Phrase · Sponsored');
+
+    // Archive chip -> focus moves cleanly to chip Memory link (never body)
+    const archiveDeferred = createDeferred<Response>();
+    csrfMocks.fetchWithCsrf.mockImplementationOnce(
+      () => archiveDeferred.promise,
+    );
+
+    const cryptoArchiveBtn = attribution!.querySelector<HTMLButtonElement>(
+      '[data-pref-id="pref-crypto"] button',
+    );
+    expect(cryptoArchiveBtn).not.toBeNull();
+    cryptoArchiveBtn!.focus();
+    expect(document.activeElement).toBe(cryptoArchiveBtn);
+    cryptoArchiveBtn!.click();
+    await flushUi();
+
+    expect(cryptoArchiveBtn!.hasAttribute('disabled')).toBe(false);
+    expect(cryptoArchiveBtn!.getAttribute('aria-disabled')).toBe('true');
+    expect(cryptoArchiveBtn!.getAttribute('aria-busy')).toBe('true');
+    expect(document.activeElement).toBe(cryptoArchiveBtn);
+
+    archiveDeferred.resolve(
+      new Response(JSON.stringify({ success: true, restoredCount: 1 }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    await flushUi();
+
+    const chipMemoryLink = attribution!.querySelector<HTMLAnchorElement>(
+      '[data-pref-id="pref-crypto"] a[href="/settings/memory?pref=pref-crypto"]',
+    );
+    expect(chipMemoryLink).not.toBeNull();
+    expect(document.activeElement).toBe(chipMemoryLink);
+    expect(document.activeElement).not.toBe(document.body);
+
+    // Offline click on remaining active chip fires zero network requests and shows offline toast
+    csrfMocks.fetchWithCsrf.mockClear();
+    const prevOnLine = navigator.onLine;
+    Object.defineProperty(navigator, 'onLine', {
+      configurable: true,
+      value: false,
+    });
+    try {
+      const sponsoredBtn = attribution!.querySelector<HTMLButtonElement>(
+        '[data-pref-id="pref-sponsored"] button',
+      );
+      expect(sponsoredBtn).not.toBeNull();
+      sponsoredBtn!.focus();
+      sponsoredBtn!.click();
+      await flushUi();
+
+      expect(csrfMocks.fetchWithCsrf).not.toHaveBeenCalled();
+      expect(getToasts().some((toast) => /offline/i.test(toast.message))).toBe(
+        true,
+      );
+    } finally {
+      Object.defineProperty(navigator, 'onLine', {
+        configurable: true,
+        value: prevOnLine,
+      });
+    }
+  });
 });

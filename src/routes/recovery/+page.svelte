@@ -24,10 +24,10 @@
   import SpinnerButton from '#lib/components/SpinnerButton.svelte';
   import AutoHideAttribution from '#lib/components/AutoHideAttribution.svelte';
   import {
-    formatPreferenceLabel,
-    formatPreferenceType,
-    type AutoHideAttributionFeature,
-  } from '#lib/utils/preference-format.ts';
+    archiveAutoHidePreference,
+    updateAttributionFeaturesActiveState,
+  } from '#lib/client/auto-hide-attribution.ts';
+  import type { AutoHideAttributionFeature } from '#lib/utils/preference-format.ts';
   import {
     applyCompensatingUndoToRecoveryArticle,
     buildCompensatingRecoveryUndoMutations,
@@ -128,6 +128,7 @@
   let batchActionType = $state<'restore' | 'boost' | null>(null);
   let focusedArticleId = $state<string | null>(null);
   let heading = $state<HTMLHeadingElement>();
+  let emptyStateEl = $state<HTMLDivElement>();
   let searchInputEl = $state<HTMLInputElement | null>(null);
   let selectAllInputEl = $state<HTMLInputElement | null>(null);
   let batchRestoreButtonEl = $state<HTMLButtonElement | null>(null);
@@ -580,108 +581,75 @@
   ) {
     articles = articles.map((article) => {
       if (!article.matchedFeatures?.length) return article;
-      let changed = false;
-      const nextFeatures = article.matchedFeatures.map((item) => {
-        if (
-          item.id === feature.id ||
-          (item.type === feature.type && item.label === feature.label)
-        ) {
-          if (item.active !== active) {
-            changed = true;
-            return { ...item, active };
-          }
-        }
-        return item;
-      });
-      return changed ? { ...article, matchedFeatures: nextFeatures } : article;
+      const nextFeatures = updateAttributionFeaturesActiveState(
+        article.matchedFeatures,
+        feature,
+        active,
+      );
+      return nextFeatures && nextFeatures !== article.matchedFeatures
+        ? { ...article, matchedFeatures: nextFeatures }
+        : article;
     });
   }
 
-  async function restoreArchivedPreference(
-    feature: AutoHideAttributionFeature,
-  ) {
-    const typeLabel = formatPreferenceType(feature.type, 'negative');
-    const displayLabel = formatPreferenceLabel(feature.label, feature.type);
-    try {
-      const response = await fetchWithCsrf('/api/settings', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          key: `restore_pref_${feature.id}`,
-          value: 'true',
-        }),
-      });
-      if (response.status === 401) {
-        markSessionExpired();
-        void redirectToLoginOnUnauthorized();
-        return;
-      }
-      if (!response.ok) {
-        throw new Error(
-          await responseErrorMessage(response, 'Could not restore preference'),
-        );
-      }
-      updateArticleAttributionActiveState(feature, true);
-      await loadRecovery({ silent: true });
-      addToast(`Restored '${typeLabel} · ${displayLabel}'.`, 'success');
-    } catch (error) {
-      addToast(
-        error instanceof Error ? error.message : 'Could not restore preference',
-        'error',
-      );
-    }
+  function resolveRecoveryEmptyStateFocusTarget(): HTMLElement | null {
+    if (!emptyStateEl || !emptyStateEl.isConnected) return null;
+    return (
+      emptyStateEl.querySelector<HTMLElement>(
+        'button:not(:disabled), a[href]',
+      ) ?? emptyStateEl
+    );
   }
 
-  async function archivePreferenceFeature(feature: AutoHideAttributionFeature) {
+  async function archivePreferenceFeature(
+    feature: AutoHideAttributionFeature,
+    articleId: string,
+    trigger?: HTMLButtonElement | null,
+  ) {
     if (archivingPrefId) return;
+    const articleIndex = articles.findIndex((item) => item.id === articleId);
     archivingPrefId = feature.id;
-    const typeLabel = formatPreferenceType(feature.type, 'negative');
-    const displayLabel = formatPreferenceLabel(feature.label, feature.type);
     try {
-      const response = await fetchWithCsrf('/api/settings', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          key: `delete_pref_${feature.id}`,
-          value: 'true',
-        }),
-      });
-      if (response.status === 401) {
-        markSessionExpired();
-        void redirectToLoginOnUnauthorized();
-        return;
-      }
-      if (!response.ok) {
-        throw new Error(
-          await responseErrorMessage(response, 'Could not archive preference'),
-        );
-      }
-      const payload = (await response.json().catch(() => ({}))) as {
-        restoredCount?: number;
-      };
-      const restoredCount =
-        typeof payload.restoredCount === 'number' &&
-        Number.isFinite(payload.restoredCount)
-          ? Math.max(0, Math.floor(payload.restoredCount))
-          : 0;
-      updateArticleAttributionActiveState(feature, false);
-      await loadRecovery({ silent: true });
-      const toastLabel =
-        restoredCount > 0
-          ? `Archived '${typeLabel} · ${displayLabel}' and restored ${restoredCount} auto-hidden ${restoredCount === 1 ? 'story' : 'stories'}.`
-          : `Archived '${typeLabel} · ${displayLabel}'.`;
-      statusAnnouncement = toastLabel;
-      addToast(toastLabel, 'success', 6000, {
-        label: 'Undo',
-        run: async () => {
-          await restoreArchivedPreference(feature);
+      await archiveAutoHidePreference({
+        feature,
+        trigger,
+        offline: offlineFallback,
+        getErrorMessage: responseErrorMessage,
+        onUnauthorized: () => {
+          void redirectToLoginOnUnauthorized();
+        },
+        fallbackTargets: [
+          () => findElementById(`recovery-title-${articleId}`),
+          () => {
+            if (articles.length === 0) return null;
+            const nextIndex = Math.max(
+              0,
+              Math.min(
+                articleIndex >= 0 ? articleIndex : 0,
+                articles.length - 1,
+              ),
+            );
+            const nextArticle = articles[nextIndex];
+            return nextArticle
+              ? findElementById(`recovery-title-${nextArticle.id}`)
+              : null;
+          },
+          () => resolveRecoveryEmptyStateFocusTarget(),
+          () => searchInputEl ?? findElementById('recovery-search'),
+          () => heading,
+        ],
+        onArchived: async () => {
+          updateArticleAttributionActiveState(feature, false);
+          await loadRecovery({ silent: true });
+        },
+        onRestored: async () => {
+          updateArticleAttributionActiveState(feature, true);
+          await loadRecovery({ silent: true });
+        },
+        onAnnounce: (message) => {
+          statusAnnouncement = message;
         },
       });
-    } catch (error) {
-      addToast(
-        error instanceof Error ? error.message : 'Could not archive preference',
-        'error',
-      );
     } finally {
       archivingPrefId = null;
     }
@@ -2534,7 +2502,12 @@
       appliedQuery,
       hideOnOpenCount: reasonCounts.hide_on_open,
     })}
-    <div class="glass-card p-10 text-center">
+    <div
+      bind:this={emptyStateEl}
+      data-recovery-empty-state
+      tabindex="-1"
+      class="glass-card p-10 text-center focus:outline-none"
+    >
       {#if errorMessage}
         <p class="mb-3 text-sm text-error-300" role="alert">{errorMessage}</p>
       {/if}
@@ -2830,8 +2803,13 @@
                   <AutoHideAttribution
                     features={article.matchedFeatures}
                     {archivingPrefId}
-                    onArchive={(feature) =>
-                      void archivePreferenceFeature(feature)}
+                    offline={offlineFallback}
+                    onArchive={(feature, trigger) =>
+                      void archivePreferenceFeature(
+                        feature,
+                        article.id,
+                        trigger,
+                      )}
                   />
                 {/if}
                 {#if externalHref}

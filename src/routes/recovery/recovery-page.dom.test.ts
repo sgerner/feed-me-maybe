@@ -2576,4 +2576,146 @@ describe('/recovery +page.svelte restores beyond the 100-item cached slice', () 
     expect(checkbox!.getAttribute('aria-disabled')).toBe('false');
     expect(dom.document.activeElement).toBe(checkbox);
   });
+
+  it('restores focus to the next recovery card link or empty-state region when archiving a preference removes cards, and blocks offline archive clicks', async () => {
+    let remainingArticles = [
+      {
+        ...makeRecoveryArticle(2),
+        matchedFeatures: [
+          {
+            id: 'pref-crypto',
+            type: 'topic',
+            label: 'topic:crypto',
+            contribution: -1.5,
+            active: true,
+          },
+        ],
+      },
+      {
+        ...makeRecoveryArticle(4),
+        matchedFeatures: [
+          {
+            id: 'pref-sponsored',
+            type: 'phrase',
+            label: 'phrase:sponsored',
+            contribution: -1.1,
+            active: true,
+          },
+        ],
+      },
+    ];
+
+    let archiveCalls = 0;
+    mocks.fetchWithCsrf.mockImplementation(async (input: string) => {
+      if (input.startsWith('/api/article-state/recovery')) {
+        return new Response(
+          JSON.stringify({
+            articles: remainingArticles,
+            nextCursor: null,
+            reasonCounts: {
+              actionable: remainingArticles.length,
+              all: remainingArticles.length,
+              preference_model: remainingArticles.length,
+              manual_hide: 0,
+              rejected: 0,
+              hide_on_open: 0,
+            },
+            feeds: [
+              {
+                id: 'feed-alpha',
+                title: 'Alpha Tech',
+                enabled: true,
+                count: remainingArticles.length,
+              },
+            ],
+          }),
+          {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          },
+        );
+      }
+      if (input === '/api/settings') {
+        archiveCalls += 1;
+        remainingArticles = remainingArticles.slice(1);
+        return new Response(
+          JSON.stringify({ success: true, restoredCount: 1 }),
+          {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          },
+        );
+      }
+      return new Response('{}', {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+
+    const target = dom.document.getElementById('app')!;
+    mountedInstance = svelteClient.mount(RecoveryPageComponent, {
+      target,
+      context: new Map([['refreshFeedSidebar', vi.fn()]]),
+    }) as Record<string, unknown>;
+    await flushUi();
+
+    // 1. Offline click on Archive fires zero /api/settings requests and shows offline toast
+    const prevOnLine = globalThis.navigator.onLine;
+    Object.defineProperty(globalThis.navigator, 'onLine', {
+      configurable: true,
+      value: false,
+    });
+    const firstArchiveBtn = dom.document.querySelector<HTMLButtonElement>(
+      '[data-pref-id="pref-crypto"] button',
+    );
+    expect(firstArchiveBtn).not.toBeNull();
+    firstArchiveBtn!.focus();
+    firstArchiveBtn!.click();
+    await flushUi();
+
+    expect(archiveCalls).toBe(0);
+    expect(mocks.addToast).toHaveBeenCalledWith(
+      expect.stringContaining('offline'),
+      'info',
+    );
+
+    Object.defineProperty(globalThis.navigator, 'onLine', {
+      configurable: true,
+      value: prevOnLine,
+    });
+    mocks.addToast.mockClear();
+
+    // 2. Online archive removes card 1 via loadRecovery({ silent: true }) -> focus moves to card 2 title link
+    firstArchiveBtn!.focus();
+    firstArchiveBtn!.click();
+    await flushUi();
+
+    expect(archiveCalls).toBe(1);
+    const secondCardTitle = dom.document.getElementById(
+      'recovery-title-rec-004',
+    );
+    expect(secondCardTitle).not.toBeNull();
+    expect(dom.document.activeElement).toBe(secondCardTitle);
+    expect(dom.document.activeElement).not.toBe(dom.document.body);
+
+    // 3. Online archive removes the last remaining card -> focus moves to empty-state region (never body)
+    const secondArchiveBtn = dom.document.querySelector<HTMLButtonElement>(
+      '[data-pref-id="pref-sponsored"] button',
+    );
+    expect(secondArchiveBtn).not.toBeNull();
+    secondArchiveBtn!.focus();
+    secondArchiveBtn!.click();
+    await flushUi();
+
+    expect(archiveCalls).toBe(2);
+    const emptyState = dom.document.querySelector(
+      '[data-recovery-empty-state]',
+    );
+    expect(emptyState).not.toBeNull();
+    expect(dom.document.activeElement).not.toBe(dom.document.body);
+    expect(
+      emptyState === dom.document.activeElement ||
+        emptyState!.contains(dom.document.activeElement),
+    ).toBe(true);
+  });
 });
