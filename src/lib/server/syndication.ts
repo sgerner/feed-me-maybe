@@ -46,7 +46,7 @@ export class SyndicationRequestError extends Error {
   }
 }
 
-export type SyndicationEntry = {
+type SyndicationEntry = {
   id: string;
   url: string;
   externalUrl: string | null;
@@ -116,7 +116,7 @@ function stripInvalidXmlChars(value: string): string {
   return clean;
 }
 
-export function escapeXml(value: string): string {
+function escapeXml(value: string): string {
   return stripInvalidXmlChars(value)
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
@@ -745,7 +745,7 @@ export async function resolveSyndicationFeed(
   };
 }
 
-export function renderRss2Feed(feed: SyndicationFeedModel): string {
+function renderRss2Feed(feed: SyndicationFeedModel): string {
   const buildDate = new Date(feed.lastModifiedSec).toUTCString();
   const itemsXml = feed.items
     .map((item) => {
@@ -791,7 +791,7 @@ export function renderRss2Feed(feed: SyndicationFeedModel): string {
   ].join('\n');
 }
 
-export function renderAtom1Feed(feed: SyndicationFeedModel): string {
+function renderAtom1Feed(feed: SyndicationFeedModel): string {
   const updatedIso = new Date(feed.lastModifiedSec).toISOString();
   const entriesXml = feed.items
     .map((item) => {
@@ -841,7 +841,7 @@ export function renderAtom1Feed(feed: SyndicationFeedModel): string {
   ].join('\n');
 }
 
-export function renderJsonFeed11(feed: SyndicationFeedModel): string {
+function renderJsonFeed11(feed: SyndicationFeedModel): string {
   const payload = {
     version: 'https://jsonfeed.org/version/1.1',
     title: stripInvalidXmlChars(feed.title),
@@ -870,7 +870,7 @@ export function renderJsonFeed11(feed: SyndicationFeedModel): string {
   return `${JSON.stringify(payload, null, 2)}\n`;
 }
 
-export function computeSyndicationEtag(
+function computeSyndicationEtag(
   feed: SyndicationFeedModel,
   format: SyndicationFormat,
 ): string {
@@ -910,7 +910,7 @@ function normalizeWeakOrStrongEtag(tag: string): string {
   return trimmed.startsWith('W/') ? trimmed.slice(2).trim() : trimmed;
 }
 
-export function isSyndicationNotModified(
+function isSyndicationNotModified(
   request: Request,
   etag: string,
   lastModifiedSec: number,
