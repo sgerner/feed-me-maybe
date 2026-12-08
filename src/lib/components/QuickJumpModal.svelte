@@ -5,8 +5,10 @@
   import { handoffFocus, isBodyOrMissingFocus } from '#lib/utils/focus.ts';
   import { handleFocusTrapKeydown } from '#lib/utils/focus-trap.ts';
   import {
+    buildArticleSearchFallbackItem,
     buildQuickJumpItems,
     filterQuickJumpItems,
+    type QuickJumpCommandInput,
     type QuickJumpFeedInput,
     type QuickJumpItem,
     type QuickJumpKind,
@@ -23,11 +25,13 @@
     feeds = [],
     feedCategories = [],
     savedSearches = [],
+    commands = [],
     currentUrl,
     sidebarUnreadOnly = false,
     defaultSort = 'ranked',
     defaultFeedFilter = 'all',
     onSelect,
+    onCommand,
     previouslyFocused = null,
     mobileMoreButtonEl = null,
     mainContentEl = null,
@@ -38,11 +42,13 @@
     feeds?: readonly QuickJumpFeedInput[];
     feedCategories?: readonly string[];
     savedSearches?: readonly QuickJumpSavedSearchInput[];
+    commands?: readonly QuickJumpCommandInput[];
     currentUrl: UrlLike;
     sidebarUnreadOnly?: boolean;
     defaultSort?: ArticleStreamSort;
     defaultFeedFilter?: FeedStreamFilter;
     onSelect?: () => void;
+    onCommand?: (commandId: string) => void | Promise<void>;
     previouslyFocused?: HTMLElement | null;
     mobileMoreButtonEl?: HTMLElement | null;
     mainContentEl?: HTMLElement | null;
@@ -56,6 +62,7 @@
   let query = $state('');
   let activeIndex = $state(0);
   let navigatedOnClose = false;
+  let lastOpener: HTMLElement | null = null;
 
   function resolveMainContent(): HTMLElement | null {
     if (mainContentEl) return mainContentEl;
@@ -70,6 +77,7 @@
       feeds,
       feedCategories,
       savedSearches,
+      commands,
       currentUrl,
       sidebarUnreadOnly,
       defaultSort,
@@ -77,7 +85,20 @@
     }),
   );
 
-  const filteredItems = $derived(filterQuickJumpItems(allItems, query));
+  const matchedItems = $derived(filterQuickJumpItems(allItems, query));
+  const searchFallbackItem = $derived(buildArticleSearchFallbackItem(query));
+  const displayedItems = $derived<QuickJumpItem[]>(
+    searchFallbackItem ? [...matchedItems, searchFallbackItem] : matchedItems,
+  );
+  const statusMessage = $derived.by(() => {
+    if (displayedItems.length === 0) {
+      return 'No destinations or commands available.';
+    }
+    if (matchedItems.length === 0 && searchFallbackItem) {
+      return `No matching destinations or commands. Press Enter to search articles for "${query.trim()}".`;
+    }
+    return '';
+  });
 
   $effect(() => {
     void query;
@@ -85,13 +106,13 @@
   });
 
   $effect(() => {
-    if (activeIndex >= filteredItems.length) {
-      activeIndex = Math.max(0, filteredItems.length - 1);
+    if (activeIndex >= displayedItems.length) {
+      activeIndex = Math.max(0, displayedItems.length - 1);
     }
   });
 
   const activeItem = $derived<QuickJumpItem | null>(
-    filteredItems[activeIndex] ?? null,
+    displayedItems[activeIndex] ?? null,
   );
 
   function optionDomId(item: QuickJumpItem): string {
@@ -102,6 +123,8 @@
     switch (kind) {
       case 'category':
         return 'Category';
+      case 'command':
+        return 'Command';
       case 'feed':
         return 'Feed';
       case 'search':
@@ -109,6 +132,15 @@
       case 'view':
         return 'View';
     }
+  }
+
+  function hasOtherOpenModal(): boolean {
+    if (typeof document === 'undefined') return false;
+    return Boolean(
+      document.querySelector(
+        '[role="dialog"][aria-modal="true"]:not([data-quick-jump-dialog])',
+      ),
+    );
   }
 
   function scrollActiveIntoView(): void {
@@ -121,6 +153,34 @@
 
   async function selectItem(item: QuickJumpItem | null): Promise<void> {
     if (!item) return;
+    if (item.kind === 'command') {
+      if (item.disabled) return;
+      const opener = lastOpener;
+      navigatedOnClose = true;
+      open = false;
+      await onCommand?.(item.commandId);
+      await tick();
+      if (suppressRestoreFocus || hasOtherOpenModal()) {
+        return;
+      }
+      const active =
+        typeof document !== 'undefined' ? document.activeElement : null;
+      if (
+        isBodyOrMissingFocus(active) ||
+        Boolean(active && dialogEl?.contains(active))
+      ) {
+        await handoffFocus(
+          [
+            () => (open ? null : opener),
+            () => (open ? null : mobileMoreButtonEl),
+            () => (open ? null : resolveMainContent()),
+          ],
+          { flush: tick },
+        );
+      }
+      return;
+    }
+
     navigatedOnClose = true;
     const current = `${currentUrl.pathname}${currentUrl.search}`;
     if (item.href === current) {
@@ -152,6 +212,7 @@
     const opener =
       untrack(() => previouslyFocused) ??
       (document.activeElement as HTMLElement | null);
+    lastOpener = opener;
     void tick().then(() => {
       if (open) inputEl?.focus();
     });
@@ -177,8 +238,8 @@
 
       if (event.key === 'ArrowDown' || (event.ctrlKey && event.key === 'n')) {
         event.preventDefault();
-        if (filteredItems.length > 0) {
-          activeIndex = (activeIndex + 1) % filteredItems.length;
+        if (displayedItems.length > 0) {
+          activeIndex = (activeIndex + 1) % displayedItems.length;
           scrollActiveIntoView();
         }
         return;
@@ -186,9 +247,9 @@
 
       if (event.key === 'ArrowUp' || (event.ctrlKey && event.key === 'p')) {
         event.preventDefault();
-        if (filteredItems.length > 0) {
+        if (displayedItems.length > 0) {
           activeIndex =
-            (activeIndex - 1 + filteredItems.length) % filteredItems.length;
+            (activeIndex - 1 + displayedItems.length) % displayedItems.length;
           scrollActiveIntoView();
         }
         return;
@@ -288,11 +349,11 @@
           bind:value={query}
           type="search"
           class="input glass-input w-full pl-9 text-sm"
-          placeholder="Jump to category, feed, saved search, or view…"
+          placeholder="Jump to feed, view, settings, or run a command…"
           role="combobox"
-          aria-label="Jump to category, feed, saved search, or view"
+          aria-label="Jump to feed, view, settings, or run a command"
           aria-autocomplete="list"
-          aria-expanded={filteredItems.length > 0}
+          aria-expanded={displayedItems.length > 0}
           aria-controls="quick-jump-listbox"
           aria-activedescendant={activeItem
             ? optionDomId(activeItem)
@@ -306,31 +367,43 @@
         role="status"
         aria-live="polite"
         aria-atomic="true"
-        class={filteredItems.length === 0
+        class={displayedItems.length === 0
           ? 'px-3 py-6 text-center text-sm text-surface-300'
           : 'sr-only'}
       >
-        {filteredItems.length === 0
-          ? 'No matching categories, feeds, saved searches, or views.'
-          : ''}
+        {statusMessage}
       </div>
 
       <div
         id="quick-jump-listbox"
         bind:this={listEl}
         role="listbox"
-        aria-label="Quick jump destinations"
-        hidden={filteredItems.length === 0}
+        aria-label="Quick jump destinations and commands"
+        hidden={displayedItems.length === 0}
         class="min-h-0 flex-1 space-y-1 overflow-y-auto pr-1"
       >
-        {#each filteredItems as item, index (item.id)}
+        {#each displayedItems as item, index (item.id)}
+          {@const isDisabled =
+            item.kind === 'command' && Boolean(item.disabled)}
+          {@const isFallbackSeparator =
+            Boolean(searchFallbackItem) &&
+            item.id === searchFallbackItem?.id &&
+            matchedItems.length > 0}
+          {#if isFallbackSeparator}
+            <div
+              aria-hidden="true"
+              class="my-1.5 border-t border-white/10"
+            ></div>
+          {/if}
           <button
             id={optionDomId(item)}
             type="button"
             role="option"
             aria-selected={index === activeIndex}
+            aria-disabled={isDisabled ? 'true' : undefined}
             tabindex="-1"
             class={'flex w-full items-center justify-between gap-3 rounded-[2px] px-3 py-2 text-left transition-colors ' +
+              (isDisabled ? 'cursor-not-allowed opacity-50 ' : '') +
               (index === activeIndex
                 ? 'bg-primary-500/15 text-surface-50 ring-1 ring-primary-400/35'
                 : 'text-surface-200 hover:bg-white/5')}
@@ -352,10 +425,15 @@
             </div>
             {#if item.badge}
               <span
-                class={'shrink-0 rounded-full bg-white/5 px-2 py-0.5 text-[11px] font-medium ' +
-                  (item.badge === 'Paused'
-                    ? 'text-surface-300'
-                    : 'text-primary-300')}
+                class={item.kind === 'command'
+                  ? 'shrink-0 rounded border border-white/10 bg-white/5 px-1.5 py-0.5 text-[11px] font-medium ' +
+                    (item.badge === 'On'
+                      ? 'text-primary-300'
+                      : 'text-surface-300')
+                  : 'shrink-0 rounded-full bg-white/5 px-2 py-0.5 text-[11px] font-medium ' +
+                    (item.badge === 'Paused'
+                      ? 'text-surface-300'
+                      : 'text-primary-300')}
               >
                 {item.badge}
               </span>
@@ -367,7 +445,7 @@
       <div
         class="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-white/10 pt-2.5 text-[11px] text-surface-300"
       >
-        <span>↑↓ to navigate · Enter to open · Esc to close</span>
+        <span>↑↓ to navigate · Enter to run or open · Esc to close</span>
         <span>Cmd/Ctrl+K or g c</span>
       </div>
     </div>

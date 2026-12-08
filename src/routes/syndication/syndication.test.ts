@@ -410,4 +410,177 @@ describe('outbound syndication feeds (RSS 2.0, Atom 1.0, JSON Feed 1.1) and cond
     });
     expect(revokedApiRes.status).toBe(401);
   });
+
+  it('honors unread=1 and sort (oldest, newest, ranked) on /syndication/saved.* streams and URL builders', async () => {
+    const { createReadToken } = await import('#lib/server/auth/tokens.ts');
+    const { buildSyndicationUrl, buildTokensSettingsHref } =
+      await import('#lib/syndication.ts');
+
+    expect(
+      buildSyndicationUrl('https://x.test', {
+        stream: 'saved',
+        format: 'rss',
+        unread: true,
+        sort: 'oldest',
+        token: 'fmm_sample',
+      }),
+    ).toBe(
+      'https://x.test/syndication/saved.rss?unread=1&sort=oldest&token=fmm_sample',
+    );
+
+    expect(
+      buildSyndicationUrl('https://x.test', {
+        stream: 'category',
+        format: 'atom',
+        category: 'Systems',
+        unread: true,
+        sort: 'ranked',
+      }),
+    ).toBe(
+      'https://x.test/syndication/category.atom?category=Systems&unread=1&sort=ranked',
+    );
+
+    expect(
+      buildTokensSettingsHref({
+        stream: 'saved',
+        format: 'rss',
+        unread: true,
+        sort: 'oldest',
+      }),
+    ).toBe('/settings/tokens?stream=saved&format=rss&unread=1&sort=oldest');
+
+    const now = 1_710_000_000_000;
+    const feedId = insertTestFeed(testDb.db, {
+      id: 'feed-saved-filter',
+      title: 'Saved Filter Feed',
+      now,
+    });
+
+    insertTestArticle(testDb.db, {
+      id: 'art-saved-oldest-unread',
+      feedId,
+      url: 'https://example.com/saved-1',
+      title: 'Oldest Unread Saved',
+      saved: 1,
+      read: 0,
+      publishedAt: now - 30_000,
+      fetchedAt: now - 30_000,
+      combinedScore: 0.2,
+      now: now - 30_000,
+    });
+    insertTestArticle(testDb.db, {
+      id: 'art-saved-middle-read',
+      feedId,
+      url: 'https://example.com/saved-2',
+      title: 'Middle Read Saved',
+      saved: 1,
+      read: 1,
+      publishedAt: now - 20_000,
+      fetchedAt: now - 20_000,
+      combinedScore: 0.9,
+      now: now - 20_000,
+    });
+    insertTestArticle(testDb.db, {
+      id: 'art-saved-newest-unread',
+      feedId,
+      url: 'https://example.com/saved-3',
+      title: 'Newest Unread Saved',
+      saved: 1,
+      read: 0,
+      publishedAt: now - 10_000,
+      fetchedAt: now - 10_000,
+      combinedScore: 0.95,
+      now: now - 10_000,
+    });
+    testDb.db
+      .prepare('UPDATE articles SET saved_at = ? WHERE id = ?')
+      .run(now - 30_000, 'art-saved-oldest-unread');
+    testDb.db
+      .prepare('UPDATE articles SET saved_at = ? WHERE id = ?')
+      .run(now - 20_000, 'art-saved-middle-read');
+    testDb.db
+      .prepare('UPDATE articles SET saved_at = ? WHERE id = ?')
+      .run(now - 10_000, 'art-saved-newest-unread');
+
+    const { secret } = createReadToken({
+      name: 'Saved Reader',
+      scope: 'feeds',
+    });
+
+    // unread=1 & sort=oldest -> only unread saved items, oldest first
+    const unreadOldestJsonRes = await requestSyndication(
+      `/syndication/saved.json?unread=1&sort=oldest&token=${encodeURIComponent(secret)}`,
+    );
+    expect(unreadOldestJsonRes.status).toBe(200);
+    const unreadOldestJson = (await unreadOldestJsonRes.json()) as {
+      home_page_url: string;
+      items: Array<{ id: string; title: string }>;
+    };
+    expect(unreadOldestJson.home_page_url).toBe(
+      'http://localhost/saved?unread=1&sort=oldest',
+    );
+    expect(unreadOldestJson.items.map((item) => item.id)).toEqual([
+      'art-saved-oldest-unread',
+      'art-saved-newest-unread',
+    ]);
+
+    // RSS & Atom also honor unread=1 & sort=oldest without cookies
+    const unreadOldestRssRes = await requestSyndication(
+      `/syndication/saved.rss?unread=1&sort=oldest&token=${encodeURIComponent(secret)}`,
+    );
+    expect(unreadOldestRssRes.status).toBe(200);
+    const rssDoc = new DOMParser().parseFromString(
+      await unreadOldestRssRes.text(),
+      'text/xml',
+    );
+    const rssTitles = Array.from(
+      rssDoc.querySelectorAll('channel > item > title') as Iterable<{
+        textContent: string | null;
+      }>,
+    ).map((el) => el.textContent);
+    expect(rssTitles).toEqual(['Oldest Unread Saved', 'Newest Unread Saved']);
+
+    const unreadOldestAtomRes = await requestSyndication(
+      `/syndication/saved.atom?unread=1&sort=oldest&token=${encodeURIComponent(secret)}`,
+    );
+    expect(unreadOldestAtomRes.status).toBe(200);
+    const atomDoc = new DOMParser().parseFromString(
+      await unreadOldestAtomRes.text(),
+      'text/xml',
+    );
+    const atomTitles = Array.from(
+      atomDoc.querySelectorAll('feed > entry > title') as Iterable<{
+        textContent: string | null;
+      }>,
+    ).map((el) => el.textContent);
+    expect(atomTitles).toEqual(['Oldest Unread Saved', 'Newest Unread Saved']);
+
+    // sort=ranked includes read items when unread=1 is not set and orders highest ranked first
+    const rankedJsonRes = await requestSyndication(
+      `/syndication/saved.json?sort=ranked&token=${encodeURIComponent(secret)}`,
+    );
+    expect(rankedJsonRes.status).toBe(200);
+    const rankedJson = (await rankedJsonRes.json()) as {
+      items: Array<{ id: string }>;
+    };
+    expect(rankedJson.items.map((item) => item.id)).toEqual([
+      'art-saved-newest-unread',
+      'art-saved-middle-read',
+      'art-saved-oldest-unread',
+    ]);
+
+    // Default (newest) orders newest saved first including read items
+    const newestJsonRes = await requestSyndication(
+      `/syndication/saved.json?token=${encodeURIComponent(secret)}`,
+    );
+    expect(newestJsonRes.status).toBe(200);
+    const newestJson = (await newestJsonRes.json()) as {
+      items: Array<{ id: string }>;
+    };
+    expect(newestJson.items.map((item) => item.id)).toEqual([
+      'art-saved-newest-unread',
+      'art-saved-middle-read',
+      'art-saved-oldest-unread',
+    ]);
+  });
 });

@@ -1,4 +1,5 @@
 import {
+  extractSameDocumentFragment,
   normalizeUserContentId,
   slugifyHeadingText,
   type ReaderHeading,
@@ -766,4 +767,110 @@ export function computeReturnTargetScrollTop(options: {
     0,
     maxScrollTop > 0 ? Math.min(maxScrollTop, rounded) : rounded,
   );
+}
+
+export type PrimaryClickEventLike = Pick<
+  MouseEvent,
+  'defaultPrevented' | 'button' | 'metaKey' | 'ctrlKey' | 'shiftKey' | 'altKey'
+> & {
+  target?: EventTarget | null;
+};
+
+export function isUnmodifiedPrimaryClick(
+  event: PrimaryClickEventLike,
+): boolean {
+  return !(
+    event.defaultPrevented ||
+    event.button !== 0 ||
+    event.metaKey ||
+    event.ctrlKey ||
+    event.shiftKey ||
+    event.altKey
+  );
+}
+
+export function resolveClickTargetElement(
+  target: EventTarget | null | undefined,
+): Element | null {
+  if (!target || typeof target !== 'object') return null;
+  if (typeof Element !== 'undefined' && target instanceof Element) {
+    return target;
+  }
+  if (typeof Node !== 'undefined' && target instanceof Node) {
+    return target.parentElement;
+  }
+  const nodeLike = target as {
+    nodeType?: unknown;
+    parentElement?: Element | null;
+  };
+  if (nodeLike.nodeType === 1) {
+    return target as Element;
+  }
+  return nodeLike.parentElement ?? null;
+}
+
+export function getUnmodifiedPrimaryClickTarget(
+  event: PrimaryClickEventLike,
+): Element | null {
+  if (!isUnmodifiedPrimaryClick(event)) return null;
+  return resolveClickTargetElement(event.target);
+}
+
+export type SelectionLike = {
+  isCollapsed?: boolean;
+  toString?: () => string;
+};
+
+export function hasNonCollapsedTextSelection(
+  win:
+    | { getSelection?: () => SelectionLike | null }
+    | null
+    | undefined = typeof window !== 'undefined' ? window : undefined,
+): boolean {
+  if (!win || typeof win.getSelection !== 'function') {
+    return false;
+  }
+  try {
+    const selection = win.getSelection();
+    return Boolean(
+      selection &&
+      !selection.isCollapsed &&
+      String(selection.toString?.() ?? '').trim() !== '',
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function extractReaderLinkFragment(
+  anchor: Pick<Element, 'getAttribute'>,
+  options: {
+    baseUrl?: string | null;
+    archiveUrl?: string | null;
+  } = {},
+): string | null {
+  const rawHref = anchor.getAttribute('href')?.trim();
+  return extractSameDocumentFragment(
+    rawHref,
+    options.baseUrl ?? undefined,
+    options.archiveUrl ?? undefined,
+  );
+}
+
+export function focusOutlineHeadingLink(
+  listEl: ParentNode | null | undefined,
+  preferredHeadingId?: string | null,
+): HTMLElement | null {
+  if (!listEl) return null;
+  const preferredLink = preferredHeadingId
+    ? listEl.querySelector<HTMLElement>(
+        `a[href="#${escapeCssIdent(preferredHeadingId)}"]`,
+      )
+    : null;
+  const targetLink =
+    preferredLink ??
+    listEl.querySelector<HTMLElement>('a[aria-current="location"]') ??
+    listEl.querySelector<HTMLElement>('a[href]');
+  targetLink?.focus({ preventScroll: true });
+  return targetLink ?? null;
 }

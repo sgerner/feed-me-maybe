@@ -3,6 +3,7 @@ import {
   deleteWebhook,
   isWebhookEventList,
   updateWebhook,
+  WebhookDeliveryNotFoundError,
   WebhookNotFoundError,
   WebhookValidationError,
 } from '#lib/server/webhooks.ts';
@@ -34,21 +35,33 @@ export function requireWebhookParamId(params: {
   return { id };
 }
 
+export function requireWebhookSessionAndParamId(
+  locals: { sessionId?: string },
+  params: { id?: string },
+): { id: string; error?: never } | { id?: never; error: Response } {
+  const unauthorized = requireWebhookSession(locals);
+  if (unauthorized) return { error: unauthorized };
+  return requireWebhookParamId(params);
+}
+
 export function webhookNotFoundResponse(err: unknown): Response | null {
-  if (err instanceof WebhookNotFoundError) {
+  if (
+    err instanceof WebhookNotFoundError ||
+    err instanceof WebhookDeliveryNotFoundError
+  ) {
     return Response.json({ error: err.message }, { status: 404 });
   }
   return null;
 }
 
-export function webhookSafeFetchResponse(err: unknown): Response | null {
+function webhookSafeFetchResponse(err: unknown): Response | null {
   if (err instanceof SafeFetchError) {
     return Response.json({ error: err.message, field: 'url' }, { status: 400 });
   }
   return null;
 }
 
-export function webhookValidationResponse(err: unknown): Response | null {
+function webhookValidationResponse(err: unknown): Response | null {
   if (err instanceof WebhookValidationError) {
     return Response.json(
       { error: err.message, field: err.field },

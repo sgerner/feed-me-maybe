@@ -4,6 +4,11 @@
   import { page } from '$app/state';
   import { SvelteSet } from 'svelte/reactivity';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import {
+    createOfflineStreamReconciler,
+    subscribePrivateDataCleared,
+  } from '#lib/client/stream-offline-state.ts';
+  import { readSessionFeedToken } from '#lib/client/feed-token-session.ts';
   import ArticleList from '#lib/components/ArticleList.svelte';
   import ArticleSortPills from '#lib/components/ArticleSortPills.svelte';
   import FeedToolbar from '#lib/components/FeedToolbar.svelte';
@@ -20,8 +25,8 @@
     getServerStateWatermark,
     hasInFlightOnlineSaves,
     hasSyntheticOfflineFallback,
+    isArticleInProgress,
     OFFLINE_ARTICLES_CHANGED_EVENT,
-    OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
     reconcileArticlesWithOfflineState,
     refreshOfflineArticleBodies,
     shouldIgnoreStaleOfflineFallback,
@@ -32,6 +37,10 @@
     DEFAULT_OFFLINE_LIMITS,
     OFFLINE_CACHE_VERSION,
   } from '#lib/offline/types.ts';
+  import {
+    buildSyndicationUrl,
+    buildTokensSettingsHref,
+  } from '#lib/syndication.ts';
   import {
     SHELL_FEED_STATE_CONTEXT_KEY,
     type ShellFeedStateContext,
@@ -49,6 +58,7 @@
       initialHasMore: boolean;
       nextCursor?: string | null;
       unreadOnly?: boolean;
+      inProgressOnly?: boolean;
       sort?: ArticleSort;
       snapshotAt: number;
       snapshotRevision?: number;
@@ -88,6 +98,13 @@
         : page.url.searchParams.get('unread') === '1',
     ),
   );
+  let activeInProgressOnly = $state(
+    untrack(() =>
+      data.inProgressOnly !== undefined
+        ? Boolean(data.inProgressOnly)
+        : page.url.searchParams.get('inProgress') === '1',
+    ),
+  );
   let activeSort = $state<ArticleSort>(
     untrack(() =>
       data.sort
@@ -97,14 +114,20 @@
   );
 
   const currentUnreadOnly = $derived(activeUnreadOnly);
+  const currentInProgressOnly = $derived(activeInProgressOnly);
   const currentSort = $derived<ArticleSort>(activeSort);
 
-  function setUnreadFilter(nextUnread: boolean): void {
+  function setSavedFilter(nextFilter: 'all' | 'unread' | 'inProgress'): void {
     const next = new URL(page.url.href);
-    if (nextUnread) {
+    if (nextFilter === 'unread') {
       next.searchParams.set('unread', '1');
+      next.searchParams.delete('inProgress');
+    } else if (nextFilter === 'inProgress') {
+      next.searchParams.set('inProgress', '1');
+      next.searchParams.delete('unread');
     } else {
       next.searchParams.delete('unread');
+      next.searchParams.delete('inProgress');
     }
     next.searchParams.delete('page');
     const target = `${next.pathname}${next.search}`;
@@ -124,7 +147,10 @@
 
   const localOnlySavedCount = $derived(
     articles.filter(
-      (item) => item.local_only && (!currentUnreadOnly || !item.read),
+      (item) =>
+        item.local_only &&
+        (!currentUnreadOnly || !item.read) &&
+        (!currentInProgressOnly || isArticleInProgress(item)),
     ).length,
   );
 
@@ -159,6 +185,9 @@
     if (currentUnreadOnly) {
       params.unread = '1';
     }
+    if (currentInProgressOnly) {
+      params.inProgress = '1';
+    }
     if (currentSort !== 'newest') {
       params.sort = currentSort;
     }
@@ -176,14 +205,45 @@
   let lastLoadedArticles: OfflineArticle[] | null = null;
   let lastViewKey = '';
 
+  function resetSnapshotState(
+    options: { clearLastLoaded?: boolean } = {},
+  ): void {
+    savedSnapshotAt = null;
+    savedSnapshotRevision = undefined;
+    liveServerSnapshot = [];
+    activeSavedArticleIds = undefined;
+    activePage = 1;
+    activeTotalPages = 1;
+    activeInitialHasMore = false;
+    activeNextCursor = null;
+    activeServerStateAt = undefined;
+    activeStateLineageId = undefined;
+    activeStateHistoryAnchor = undefined;
+    activeStateAnchorPresent = undefined;
+    snapshotCountDelta = 0;
+    reconciledRemovedIds.clear();
+    initialReconcileDone = false;
+    baseSavedCount = 0;
+    if (options.clearLastLoaded) {
+      lastLoadedArticles = null;
+    }
+    articles = [];
+  }
+
   $effect(() => {
     const urlUnread = page.url.searchParams.get('unread') === '1';
+    const urlInProgress = page.url.searchParams.get('inProgress') === '1';
     const urlSort = parseSavedArticleSort(page.url.searchParams.get('sort'));
     const incomingUnread = isFallbackPageData
       ? urlUnread
       : data.unreadOnly !== undefined
         ? Boolean(data.unreadOnly)
         : urlUnread;
+    const incomingInProgress = isFallbackPageData
+      ? urlInProgress
+      : data.inProgressOnly !== undefined
+        ? Boolean(data.inProgressOnly)
+        : urlInProgress;
     const incomingSort = isFallbackPageData
       ? urlSort
       : data.sort
@@ -197,7 +257,7 @@
         return;
       }
     }
-    const viewKey = `${incomingUnread}:${incomingSort}`;
+    const viewKey = `${incomingUnread}:${incomingInProgress}:${incomingSort}`;
     const viewChanged = lastViewKey !== '' && viewKey !== lastViewKey;
     if (
       isFallbackPageData &&
@@ -212,6 +272,7 @@
     }
     lastViewKey = viewKey;
     activeUnreadOnly = incomingUnread;
+    activeInProgressOnly = incomingInProgress;
     activeSort = incomingSort;
     if (loadedArticles === lastLoadedArticles && !viewChanged) return;
     lastLoadedArticles = loadedArticles;
@@ -254,81 +315,79 @@
               (item) =>
                 item.local_only &&
                 !allServerSavedIds.has(item.id) &&
-                (!incomingUnread || !item.read),
+                (!incomingUnread || !item.read) &&
+                (!incomingInProgress || isArticleInProgress(item)),
             )
           : [];
       articles = [...loadedArticles, ...existingLocal];
       return;
     }
-    savedSnapshotAt = null;
-    savedSnapshotRevision = undefined;
-    liveServerSnapshot = [];
-    activeSavedArticleIds = undefined;
-    activePage = 1;
-    activeTotalPages = 1;
-    activeInitialHasMore = false;
-    activeNextCursor = null;
-    activeServerStateAt = undefined;
-    activeStateLineageId = undefined;
-    activeStateHistoryAnchor = undefined;
-    activeStateAnchorPresent = undefined;
-    snapshotCountDelta = 0;
-    reconciledRemovedIds.clear();
-    initialReconcileDone = false;
-    baseSavedCount = 0;
-    articles = [];
+    resetSnapshotState();
   });
 
-  $effect(() => {
-    if (typeof window === 'undefined') return;
-    const handlePrivateDataCleared = () => {
+  $effect(() =>
+    subscribePrivateDataCleared(() => {
       privateDataCleared = true;
-      savedSnapshotAt = null;
-      savedSnapshotRevision = undefined;
-      liveServerSnapshot = [];
-      activeSavedArticleIds = undefined;
-      activePage = 1;
-      activeTotalPages = 1;
-      activeInitialHasMore = false;
-      activeNextCursor = null;
-      activeServerStateAt = undefined;
-      activeStateLineageId = undefined;
-      activeStateHistoryAnchor = undefined;
-      activeStateAnchorPresent = undefined;
-      snapshotCountDelta = 0;
-      reconciledRemovedIds.clear();
-      initialReconcileDone = false;
-      baseSavedCount = 0;
-      lastLoadedArticles = null;
-      articles = [];
-    };
-    window.addEventListener(
-      OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
-      handlePrivateDataCleared,
-    );
-    return () => {
-      window.removeEventListener(
-        OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
-        handlePrivateDataCleared,
-      );
-    };
-  });
+      resetSnapshotState({ clearLastLoaded: true });
+      cachedFeedToken = '';
+    }),
+  );
 
   function applySnapshotCountDelta(delta: number): void {
     snapshotCountDelta += delta;
   }
 
-  let savedFeedFormat = $state<'rss' | 'atom' | 'json'>('rss');
+  let cachedFeedToken = $state(readSessionFeedToken());
   let copiedSavedFeed = $state(false);
+  let feedTokenCalloutDismissed = $state(false);
+
+  $effect(() => {
+    if (typeof window === 'undefined') return;
+    cachedFeedToken = readSessionFeedToken();
+  });
+
+  const savedFeedTokensHref = $derived(
+    buildTokensSettingsHref({
+      stream: 'saved',
+      format: 'rss',
+      unread: currentUnreadOnly,
+      sort: currentSort !== 'newest' ? currentSort : null,
+    }),
+  );
 
   const savedFeedUrl = $derived(
-    `${page.url.origin}/syndication/saved.${savedFeedFormat}`,
-  );
-  const savedFeedTokensHref = $derived(
-    `/settings/tokens?stream=saved&format=${savedFeedFormat}`,
+    cachedFeedToken
+      ? buildSyndicationUrl(page.url.origin, {
+          stream: 'saved',
+          format: 'rss',
+          unread: currentUnreadOnly,
+          sort: currentSort !== 'newest' ? currentSort : null,
+          token: cachedFeedToken,
+        })
+      : null,
   );
 
+  const savedFeedCalloutText = $derived.by(() => {
+    const sortLabel =
+      currentSort === 'oldest'
+        ? 'Oldest'
+        : currentSort === 'ranked'
+          ? 'Ranked'
+          : null;
+    if (currentUnreadOnly && sortLabel) {
+      return `External RSS readers need a feed token. Open the builder with Unread and ${sortLabel} filters pre-filled.`;
+    }
+    if (currentUnreadOnly) {
+      return 'External RSS readers need a feed token. Open the builder with Unread filter pre-filled.';
+    }
+    if (sortLabel) {
+      return `External RSS readers need a feed token. Open the builder with ${sortLabel} sort pre-filled.`;
+    }
+    return 'External RSS readers need a feed token. Open the builder with your Saved stream pre-filled.';
+  });
+
   async function copySavedFeedUrl(): Promise<void> {
+    if (!savedFeedUrl) return;
     if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
       try {
         await navigator.clipboard.writeText(savedFeedUrl);
@@ -377,6 +436,7 @@
     }
     const isFullSinglePage =
       !currentUnreadOnly &&
+      !currentInProgressOnly &&
       currentSort === 'newest' &&
       activePage === 1 &&
       !activeInitialHasMore &&
@@ -417,8 +477,10 @@
     const currentHasMore = activeInitialHasMore;
     const currentTotalArticles = baseSavedCount;
     const unreadFiltered = currentUnreadOnly;
+    const inProgressFiltered = currentInProgressOnly;
     const sortMode = currentSort;
-    const isCanonicalAllNewest = !unreadFiltered && sortMode === 'newest';
+    const isCanonicalAllNewest =
+      !unreadFiltered && !inProgressFiltered && sortMode === 'newest';
     const isFullSinglePage =
       isCanonicalAllNewest &&
       currentPage === 1 &&
@@ -427,88 +489,39 @@
     const serverArticleIds = new Set(serverArticles.map((item) => item.id));
     const hasFullSavedIdList =
       !unreadFiltered &&
+      !inProgressFiltered &&
       currentPage === 1 &&
       Array.isArray(currentSavedArticleIds);
     let cancelled = false;
-    let reconcileRunId = 0;
 
-    async function reconcileSavedView() {
-      const runId = ++reconcileRunId;
-      const current = untrack(() => articles);
-      const currentNonLocal = current.filter((item) => !item.local_only);
-      const currentNonLocalIds = new Set(
-        currentNonLocal.map((item) => item.id),
-      );
-      const candidateServerArticles = [...currentNonLocal];
-      for (const serverItem of serverArticles) {
-        if (
-          reconciledRemovedIds.has(serverItem.id) &&
-          !currentNonLocalIds.has(serverItem.id)
-        ) {
-          candidateServerArticles.push(serverItem);
-        }
-      }
-
-      const rawReconciled = await reconcileArticlesWithOfflineState(
-        scope,
-        candidateServerArticles,
-        {
+    const reconcileSavedView = createOfflineStreamReconciler({
+      getCurrentArticles: () => untrack(() => articles),
+      setArticles: (next) => {
+        articles = next;
+      },
+      serverArticles,
+      reconciledRemovedIds,
+      applySnapshotCountDelta,
+      reconcile: (candidateServerArticles) =>
+        reconcileArticlesWithOfflineState(scope, candidateServerArticles, {
           savedOnly: true,
           unreadOnly: unreadFiltered,
-          includeRetainedSaved: currentPage === 1 && !unreadFiltered,
+          inProgressOnly: inProgressFiltered,
+          includeRetainedSaved:
+            currentPage === 1 && !unreadFiltered && !inProgressFiltered,
           isFullSavedSnapshot: isFullSinglePage || hasFullSavedIdList,
           ...(hasFullSavedIdList
             ? { savedArticleIds: currentSavedArticleIds }
             : {}),
           snapshotAt,
           snapshotRevision,
-        },
-      );
-      if (cancelled || privateDataCleared || runId !== reconcileRunId) return;
-      if (untrack(() => articles) !== current) {
-        return reconcileSavedView();
-      }
-      const reconciled = rawReconciled.filter(
-        (item) => !(item.local_only && serverArticleIds.has(item.id)),
-      );
-
-      const keptNonLocalIds = new Set(
-        reconciled.filter((item) => !item.local_only).map((item) => item.id),
-      );
-      let deltaAdjustment = 0;
-      for (const candidate of candidateServerArticles) {
-        if (!keptNonLocalIds.has(candidate.id)) {
-          if (!reconciledRemovedIds.has(candidate.id)) {
-            reconciledRemovedIds.add(candidate.id);
-            deltaAdjustment -= 1;
-          }
-        } else if (reconciledRemovedIds.has(candidate.id)) {
-          reconciledRemovedIds.delete(candidate.id);
-          deltaAdjustment += 1;
-        }
-      }
-      if (deltaAdjustment !== 0) {
-        snapshotCountDelta += deltaAdjustment;
-      }
-
-      const unchanged =
-        reconciled.length === current.length &&
-        reconciled.every(
-          (item, index) =>
-            current[index]?.id === item.id &&
-            Boolean(current[index]?.local_only) === Boolean(item.local_only) &&
-            Boolean(current[index]?.read) === Boolean(item.read) &&
-            Boolean(current[index]?.saved) === Boolean(item.saved) &&
-            Boolean(current[index]?.hidden) === Boolean(item.hidden) &&
-            Boolean(current[index]?.thumbs_up) === Boolean(item.thumbs_up) &&
-            Boolean(current[index]?.thumbs_down) ===
-              Boolean(item.thumbs_down) &&
-            Boolean(current[index]?.boosted) === Boolean(item.boosted),
-        );
-      if (!unchanged) {
-        articles = reconciled;
-      }
-    }
+        }),
+      isCancelled: () => cancelled || privateDataCleared,
+      filterReconciled: (rawReconciled) =>
+        rawReconciled.filter(
+          (item) => !(item.local_only && serverArticleIds.has(item.id)),
+        ),
+    });
 
     const onOfflineArticlesChanged = () => {
       void reconcileSavedView().catch(() => {
@@ -642,32 +655,46 @@
 <div class="mx-auto max-w-7xl">
   <StreamHeader
     title="Saved"
-    subtitle={currentUnreadOnly
-      ? `${savedCount} unread saved ${savedCount === 1 ? 'article' : 'articles'}`
-      : `${savedCount} saved ${savedCount === 1 ? 'article' : 'articles'}`}
+    subtitle={currentInProgressOnly
+      ? `${savedCount} in-progress saved ${savedCount === 1 ? 'article' : 'articles'}`
+      : currentUnreadOnly
+        ? `${savedCount} unread saved ${savedCount === 1 ? 'article' : 'articles'}`
+        : `${savedCount} saved ${savedCount === 1 ? 'article' : 'articles'}`}
   >
     {#snippet actions()}
-      <select
-        id="saved-feed-format"
-        aria-label="Saved feed format"
-        bind:value={savedFeedFormat}
-        class="select glass-input h-9 !w-auto pr-8 pl-2.5 py-0 text-xs"
+      <a
+        href={savedFeedTokensHref}
+        data-get-saved-feed-url
+        class="btn preset-tonal inline-flex items-center gap-1.5 no-underline"
       >
-        <option value="rss">RSS 2.0</option>
-        <option value="atom">Atom 1.0</option>
-        <option value="json">JSON Feed</option>
-      </select>
-      <button
-        type="button"
-        data-copy-saved-feed
-        class="btn preset-tonal h-9 px-3 text-xs"
-        onclick={() => void copySavedFeedUrl()}
-      >
-        {copiedSavedFeed ? 'Copied feed URL' : 'Copy feed URL'}
-      </button>
-      <a href={savedFeedTokensHref} class="btn preset-tonal h-9 px-3 text-xs">
-        Tokens &amp; feeds
+        <svg
+          xmlns="http://www.w3.org/2000/svg"
+          width="14"
+          height="14"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M6 5c7.18 0 13 5.82 13 13" />
+          <path d="M6 11a7 7 0 0 1 7 7" />
+          <circle cx="5" cy="18" r="1" />
+        </svg>
+        <span>Get feed URL</span>
       </a>
+      {#if savedFeedUrl}
+        <button
+          type="button"
+          data-copy-saved-feed
+          class="btn preset-tonal h-9 px-3 text-xs"
+          onclick={() => void copySavedFeedUrl()}
+        >
+          {copiedSavedFeed ? 'Copied feed URL' : 'Copy feed URL'}
+        </button>
+      {/if}
       <a href="/search?q=is%3Asaved" class="btn preset-tonal no-underline">
         Search saved
       </a>
@@ -678,20 +705,30 @@
       <button
         type="button"
         class="feed-sort-tab"
-        class:feed-sort-tab-active={!currentUnreadOnly}
-        aria-pressed={!currentUnreadOnly}
-        onclick={() => setUnreadFilter(false)}
+        class:feed-sort-tab-active={!currentUnreadOnly &&
+          !currentInProgressOnly}
+        aria-pressed={!currentUnreadOnly && !currentInProgressOnly}
+        onclick={() => setSavedFilter('all')}
       >
         All
       </button>
       <button
         type="button"
         class="feed-sort-tab"
-        class:feed-sort-tab-active={currentUnreadOnly}
-        aria-pressed={currentUnreadOnly}
-        onclick={() => setUnreadFilter(true)}
+        class:feed-sort-tab-active={currentUnreadOnly && !currentInProgressOnly}
+        aria-pressed={currentUnreadOnly && !currentInProgressOnly}
+        onclick={() => setSavedFilter('unread')}
       >
         Unread
+      </button>
+      <button
+        type="button"
+        class="feed-sort-tab"
+        class:feed-sort-tab-active={currentInProgressOnly}
+        aria-pressed={currentInProgressOnly}
+        onclick={() => setSavedFilter('inProgress')}
+      >
+        In progress
       </button>
     </div>
     {#snippet actions()}
@@ -703,7 +740,52 @@
       />
     {/snippet}
   </FeedToolbar>
-  {#key `${currentUnreadOnly}:${currentSort}`}
+  {#if !cachedFeedToken && !feedTokenCalloutDismissed}
+    <section
+      aria-label="Feed token notice"
+      data-saved-feed-token-callout
+      class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-white/10 border-l-2 border-l-warning-400/80 bg-white/[0.035] px-3.5 py-2.5 backdrop-blur-md"
+    >
+      <div class="flex min-w-0 items-center gap-2.5">
+        <svg
+          xmlns="http://www.w3.org/2000/svg"
+          width="16"
+          height="16"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.75"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          class="shrink-0 text-warning-400"
+          aria-hidden="true"
+        >
+          <path
+            d="M15.75 5.25a3 3 0 0 1 3 3m3 0a6 6 0 0 1-7.029 5.912c-.563-.097-1.159.026-1.563.43L10.5 17.25H8.25v2.25H6v2.25H2.25v-2.818c0-.597.237-1.17.659-1.591l6.499-6.499c.404-.404.527-1 .43-1.563A6 6 0 1 1 21.75 8.25z"
+          />
+        </svg>
+        <p class="text-xs text-surface-200">{savedFeedCalloutText}</p>
+      </div>
+      <div class="flex shrink-0 items-center gap-2">
+        <a
+          href={savedFeedTokensHref}
+          class="btn preset-filled-primary-500 h-8 px-3 text-xs no-underline"
+        >
+          Open Feed URL Builder
+        </a>
+        <button
+          type="button"
+          class="btn preset-tonal h-8 px-2.5 text-xs"
+          onclick={() => {
+            feedTokenCalloutDismissed = true;
+          }}
+        >
+          Dismiss
+        </button>
+      </div>
+    </section>
+  {/if}
+  {#key `${currentUnreadOnly}:${currentInProgressOnly}:${currentSort}`}
     <ArticleList
       bind:articles
       initialPage={hasLiveSavedSnapshot ? activePage : data.page}
@@ -721,15 +803,23 @@
       {loadMoreSearchParams}
       savedOnly
       unreadOnly={currentUnreadOnly}
-      matchesArticleFilter={currentUnreadOnly
-        ? (item) => Boolean(item.saved) && !item.read
+      inProgressOnly={currentInProgressOnly}
+      matchesArticleFilter={currentUnreadOnly || currentInProgressOnly
+        ? (item) =>
+            Boolean(item.saved) &&
+            (!currentUnreadOnly || !item.read) &&
+            (!currentInProgressOnly || isArticleInProgress(item))
         : undefined}
-      emptyTitle={currentUnreadOnly
-        ? 'No unread saved articles'
-        : 'No saved articles'}
-      emptyMessage={currentUnreadOnly
-        ? 'All saved bookmarks have been read.'
-        : 'Save an article to read it later.'}
+      emptyTitle={currentInProgressOnly
+        ? 'No in-progress saved articles'
+        : currentUnreadOnly
+          ? 'No unread saved articles'
+          : 'No saved articles'}
+      emptyMessage={currentInProgressOnly
+        ? 'Start reading a saved article to track your progress here.'
+        : currentUnreadOnly
+          ? 'All saved bookmarks have been read.'
+          : 'Save an article to read it later.'}
       emptyCtaHref={null}
     />
   {/key}

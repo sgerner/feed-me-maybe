@@ -301,4 +301,105 @@ describe('Drizzle schema parity with runtime migrations', () => {
       runtimeHandle.cleanup();
     }
   });
+
+  it('backfills denormalized reading checkpoint columns from active user_interactions in migration 231', async () => {
+    const runtimeHandle = createTestDb('feed-me-maybe-mig-231-');
+    try {
+      const db = runtimeHandle.db;
+      const now = Date.now();
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+         VALUES ('f-231', 'https://example.com/231.xml', 'Mig 231 Feed', 1, ?, ?)`,
+      ).run(now, now);
+      const insertArticle = db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, saved, saved_at, fetched_at, created_at, updated_at)
+         VALUES (?, 'f-231', ?, ?, 1, ?, ?, ?, ?)`,
+      );
+      insertArticle.run(
+        'a-active',
+        'https://example.com/active',
+        'Active Checkpoint',
+        now,
+        now,
+        now,
+        now,
+      );
+      insertArticle.run(
+        'a-undone',
+        'https://example.com/undone',
+        'Undone Checkpoint',
+        now - 1000,
+        now - 1000,
+        now - 1000,
+        now - 1000,
+      );
+
+      db.prepare(
+        `INSERT INTO user_interactions (id, article_id, interaction_type, metadata, timestamp)
+         VALUES ('ui-active', 'a-active', 'reading_checkpoint', ?, ?)`,
+      ).run(
+        JSON.stringify({
+          ratio: 0.42,
+          headingId: 'platform-dynamics',
+          headingText: 'Platform dynamics',
+          updatedAt: now + 500,
+        }),
+        now + 500,
+      );
+      db.prepare(
+        `INSERT INTO user_interactions (id, article_id, interaction_type, metadata, timestamp)
+         VALUES ('ui-undone', 'a-undone', 'reading_checkpoint', ?, ?)`,
+      ).run(
+        JSON.stringify({
+          ratio: 0.65,
+          headingId: 'old-sec',
+          headingText: 'Old Sec',
+          updatedAt: now,
+          undone_at: now + 100,
+        }),
+        now,
+      );
+
+      // Re-run migration 231
+      db.prepare('DELETE FROM schema_migrations WHERE version = 231').run();
+      const { initializeDatabase } = await import('./migrate');
+      initializeDatabase();
+
+      const rows = db
+        .prepare(
+          `SELECT id, reading_progress_ratio, reading_checkpoint_heading_id, reading_checkpoint_heading_text, reading_checkpoint_updated_at
+           FROM articles
+           ORDER BY id`,
+        )
+        .all();
+
+      expect(rows).toEqual([
+        {
+          id: 'a-active',
+          reading_progress_ratio: 0.42,
+          reading_checkpoint_heading_id: 'platform-dynamics',
+          reading_checkpoint_heading_text: 'Platform dynamics',
+          reading_checkpoint_updated_at: now + 500,
+        },
+        {
+          id: 'a-undone',
+          reading_progress_ratio: null,
+          reading_checkpoint_heading_id: null,
+          reading_checkpoint_heading_text: null,
+          reading_checkpoint_updated_at: null,
+        },
+      ]);
+
+      const indexSql = db
+        .prepare(
+          "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_articles_saved_in_progress_order'",
+        )
+        .pluck()
+        .get() as string | undefined;
+      expect(indexSql).toBeDefined();
+      expect(indexSql).toContain('reading_progress_ratio');
+    } finally {
+      runtimeHandle.cleanup();
+    }
+  });
 });

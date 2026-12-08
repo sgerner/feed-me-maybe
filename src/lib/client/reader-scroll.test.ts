@@ -19,15 +19,21 @@ import {
   createReadingProgressCache,
   createScrollFrameCoalescer,
   DETOUR_SCROLL_THRESHOLD_PX,
+  extractReaderLinkFragment,
   filterReaderOutlineHeadings,
   findReaderFragmentTarget,
+  focusOutlineHeadingLink,
   getReaderScrollBehavior,
+  getUnmodifiedPrimaryClickTarget,
+  hasNonCollapsedTextSelection,
   hasReachedSavedReadThreshold,
   hasDetourMovedManually,
+  isUnmodifiedPrimaryClick,
   MAX_READING_PROGRESS_ENTRIES,
   openClosedDetailsAncestors,
   READING_PROGRESS_DEBOUNCE_MS,
   READING_PROGRESS_STORAGE_KEY,
+  resolveClickTargetElement,
   resolveHeadingElements,
   scrollElementIntoContainer,
   scrollElementTo,
@@ -948,5 +954,165 @@ describe('outline heading filtering, cached heading sync, and collapsed outline 
         { ratio: 0.35 },
       ),
     ).toBe(true);
+  });
+
+  it('guards unmodified primary clicks and normalizes Element and Text node targets', () => {
+    const { document } = parseHTML('<p><span id="child">Hello</span></p>');
+    const span = document.getElementById('child')!;
+    const textNode = span.firstChild!;
+
+    expect(
+      isUnmodifiedPrimaryClick({
+        defaultPrevented: false,
+        button: 0,
+        metaKey: false,
+        ctrlKey: false,
+        shiftKey: false,
+        altKey: false,
+      }),
+    ).toBe(true);
+    expect(
+      isUnmodifiedPrimaryClick({
+        defaultPrevented: true,
+        button: 0,
+        metaKey: false,
+        ctrlKey: false,
+        shiftKey: false,
+        altKey: false,
+      }),
+    ).toBe(false);
+    expect(
+      isUnmodifiedPrimaryClick({
+        defaultPrevented: false,
+        button: 1,
+        metaKey: false,
+        ctrlKey: false,
+        shiftKey: false,
+        altKey: false,
+      }),
+    ).toBe(false);
+    expect(
+      isUnmodifiedPrimaryClick({
+        defaultPrevented: false,
+        button: 0,
+        metaKey: true,
+        ctrlKey: false,
+        shiftKey: false,
+        altKey: false,
+      }),
+    ).toBe(false);
+
+    expect(resolveClickTargetElement(span)).toBe(span);
+    expect(resolveClickTargetElement(textNode)).toBe(span);
+    expect(resolveClickTargetElement(null)).toBeNull();
+
+    expect(
+      getUnmodifiedPrimaryClickTarget({
+        defaultPrevented: false,
+        button: 0,
+        metaKey: false,
+        ctrlKey: false,
+        shiftKey: false,
+        altKey: false,
+        target: textNode,
+      }),
+    ).toBe(span);
+    expect(
+      getUnmodifiedPrimaryClickTarget({
+        defaultPrevented: false,
+        button: 0,
+        metaKey: false,
+        ctrlKey: true,
+        shiftKey: false,
+        altKey: false,
+        target: span,
+      }),
+    ).toBeNull();
+  });
+
+  it('detects non-collapsed text selections safely', () => {
+    expect(hasNonCollapsedTextSelection(null)).toBe(false);
+    expect(
+      hasNonCollapsedTextSelection({
+        getSelection: () => ({ isCollapsed: true, toString: () => 'text' }),
+      }),
+    ).toBe(false);
+    expect(
+      hasNonCollapsedTextSelection({
+        getSelection: () => ({ isCollapsed: false, toString: () => '   ' }),
+      }),
+    ).toBe(false);
+    expect(
+      hasNonCollapsedTextSelection({
+        getSelection: () => ({
+          isCollapsed: false,
+          toString: () => 'Selected phrase',
+        }),
+      }),
+    ).toBe(true);
+    expect(
+      hasNonCollapsedTextSelection({
+        getSelection: () => {
+          throw new Error('selection unavailable');
+        },
+      }),
+    ).toBe(false);
+  });
+
+  it('extracts same-document fragments with baseUrl and archiveUrl support', () => {
+    const { document } = parseHTML(
+      '<div><a id="hash" href="#sec-1">Hash</a><a id="arch" href="https://archive.ph/xyz#sec-2">Archive</a><a id="ext" href="https://other.example/page#sec-3">External</a></div>',
+    );
+    expect(
+      extractReaderLinkFragment(document.getElementById('hash')!, {
+        baseUrl: 'https://example.com/post',
+      }),
+    ).toBe('sec-1');
+    expect(
+      extractReaderLinkFragment(document.getElementById('arch')!, {
+        baseUrl: 'https://example.com/post',
+        archiveUrl: 'https://archive.ph/xyz',
+      }),
+    ).toBe('sec-2');
+    expect(
+      extractReaderLinkFragment(document.getElementById('arch')!, {
+        baseUrl: 'https://example.com/post',
+      }),
+    ).toBeNull();
+    expect(
+      extractReaderLinkFragment(document.getElementById('ext')!, {
+        baseUrl: 'https://example.com/post',
+        archiveUrl: 'https://archive.ph/xyz',
+      }),
+    ).toBeNull();
+  });
+
+  it('focuses preferred, active, or first heading link in an outline list with preventScroll', () => {
+    const { document } = parseHTML(
+      `<ol id="outline">
+        <li><a id="h1" href="#intro">Intro</a></li>
+        <li><a id="h2" href="#details" aria-current="location">Details</a></li>
+        <li><a id="h3" href="#summary">Summary</a></li>
+      </ol>`,
+    );
+    const list = document.getElementById('outline')!;
+    const focused: Array<{ id: string; opts: unknown }> = [];
+    for (const id of ['h1', 'h2', 'h3']) {
+      const el = document.getElementById(id)!;
+      el.focus = ((opts?: FocusOptions) => {
+        focused.push({ id, opts });
+      }) as typeof el.focus;
+    }
+
+    expect(focusOutlineHeadingLink(list, 'summary')?.id).toBe('h3');
+    expect(focusOutlineHeadingLink(list)?.id).toBe('h2');
+    document.getElementById('h2')!.removeAttribute('aria-current');
+    expect(focusOutlineHeadingLink(list)?.id).toBe('h1');
+    expect(focusOutlineHeadingLink(null)).toBeNull();
+    expect(focused).toEqual([
+      { id: 'h3', opts: { preventScroll: true } },
+      { id: 'h2', opts: { preventScroll: true } },
+      { id: 'h1', opts: { preventScroll: true } },
+    ]);
   });
 });

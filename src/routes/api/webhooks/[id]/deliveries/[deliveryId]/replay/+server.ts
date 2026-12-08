@@ -1,25 +1,22 @@
 import type { RequestHandler } from './$types';
 import {
   replayWebhookDelivery,
-  WebhookDeliveryNotFoundError,
   WebhookDisabledError,
-  WebhookNotFoundError,
   WebhookReplayConfirmationRequiredError,
-  WebhookValidationError,
 } from '#lib/server/webhooks.ts';
+import {
+  invalidWebhookBodyResponse,
+  requireWebhookSessionAndParamId,
+  webhookErrorResponse,
+} from '#lib/server/webhook-http.ts';
 
 export const POST: RequestHandler = async ({ params, request, locals }) => {
-  if (!locals.sessionId) {
-    return Response.json({ error: 'Unauthorized' }, { status: 401 });
-  }
+  const auth = requireWebhookSessionAndParamId(locals, params);
+  if (auth.error) return auth.error;
 
-  const id = params.id?.trim();
   const deliveryId = params.deliveryId?.trim();
-  if (!id || !deliveryId) {
-    return Response.json(
-      { error: 'webhook id and deliveryId are required' },
-      { status: 400 },
-    );
+  if (!deliveryId) {
+    return Response.json({ error: 'deliveryId is required' }, { status: 400 });
   }
 
   let confirm = false;
@@ -30,10 +27,10 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
       try {
         parsed = JSON.parse(rawBody);
       } catch {
-        return Response.json({ error: 'Invalid body' }, { status: 400 });
+        return invalidWebhookBodyResponse();
       }
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        return Response.json({ error: 'Invalid body' }, { status: 400 });
+        return invalidWebhookBodyResponse();
       }
       const rawConfirm = (parsed as Record<string, unknown>).confirm;
       if (rawConfirm !== undefined && typeof rawConfirm !== 'boolean') {
@@ -47,12 +44,12 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
   }
 
   try {
-    const delivery = await replayWebhookDelivery(id, deliveryId, {
+    const delivery = await replayWebhookDelivery(auth.id, deliveryId, {
       confirm,
       requireConfirmForDelivered: true,
     });
     return Response.json({ success: true, delivery });
-  } catch (err: any) {
+  } catch (err) {
     if (err instanceof WebhookDisabledError) {
       return Response.json(
         {
@@ -73,26 +70,9 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
         { status: 409 },
       );
     }
-    if (err instanceof WebhookValidationError) {
-      return Response.json(
-        { error: err.message, field: err.field },
-        { status: 400 },
-      );
-    }
-    if (
-      err instanceof WebhookNotFoundError ||
-      err instanceof WebhookDeliveryNotFoundError
-    ) {
-      return Response.json({ error: err.message }, { status: 404 });
-    }
-    return Response.json(
-      {
-        error:
-          err instanceof Error
-            ? err.message
-            : 'Failed to replay webhook delivery',
-      },
-      { status: 500 },
-    );
+    return webhookErrorResponse(err, {
+      allowNotFound: true,
+      fallbackMessage: 'Failed to replay webhook delivery',
+    });
   }
 };

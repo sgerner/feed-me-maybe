@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import {
   afterAll,
   beforeAll,
@@ -71,7 +72,6 @@ describe('read tokens storage, validation, and hooks.server enforcement', () => 
   it('stores only SHA-256 digest and short prefix, updates lastUsedAt, and deletes digest immediately upon revocation', async () => {
     const {
       createReadToken,
-      hashReadTokenSecret,
       listReadTokens,
       revokeReadToken,
       validateReadToken,
@@ -101,7 +101,9 @@ describe('read tokens storage, validation, and hooks.server enforcement', () => 
       .get(token.id) as Record<string, unknown>;
     expect(rawRow.user_id).toBe('admin');
     expect(rawRow.token_prefix).toBe(secret.slice(0, 12));
-    expect(rawRow.token_hash).toBe(hashReadTokenSecret(secret));
+    expect(rawRow.token_hash).toBe(
+      crypto.createHash('sha256').update(secret, 'utf8').digest('hex'),
+    );
     expect(JSON.stringify(rawRow)).not.toContain(secret);
 
     const listedBefore = listReadTokens();

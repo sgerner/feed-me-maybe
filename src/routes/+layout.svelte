@@ -4,7 +4,6 @@
   import { SvelteURLSearchParams } from 'svelte/reactivity';
   import {
     extractArticleHeadings,
-    extractSameDocumentFragment,
     parseSrcsetCandidates,
     renderContent,
     resolveReaderAnchorFocusTarget,
@@ -17,15 +16,22 @@
     shouldShowArticleHero,
   } from '#lib/utils/article-images.ts';
   import {
+    extractReaderLinkFragment,
     filterReaderOutlineHeadings,
     findReaderFragmentTarget,
+    focusOutlineHeadingLink,
+    getUnmodifiedPrimaryClickTarget,
+    hasNonCollapsedTextSelection,
+    isUnmodifiedPrimaryClick,
     openClosedDetailsAncestors,
     scrollElementIntoContainer,
   } from '#lib/client/reader-scroll.ts';
   import {
+    cancelSpeechSynthesisSafely,
     clampSpeechRate,
     clearActiveSpeechBlockState,
     clearReaderMediaSession,
+    createReaderSpeechUtterance,
     DEFAULT_SPEECH_AUTO_ADVANCE,
     DEFAULT_SPEECH_RATE,
     extractReaderSpeechBlocks,
@@ -35,19 +41,17 @@
     formatSpokenBlockDescription,
     getAvailableSpeechVoices,
     groupSpeechVoicesByLanguage,
+    isSpeechPreferenceStorageEvent,
     MAX_SPEECH_RATE,
     MIN_SPEECH_RATE,
     readStoredSpeechAutoAdvance,
+    readStoredSpeechPreferences,
     readStoredSpeechRate,
     readStoredSpeechVoice,
     resolveReaderSpeechShortcut,
-    resolveSpeechVoice,
     setActiveSpeechBlockState,
-    SPEECH_AUTO_ADVANCE_STORAGE_KEY,
     SPEECH_PREFERENCES_CHANGED_EVENT,
     SPEECH_RATE_STEP,
-    SPEECH_RATE_STORAGE_KEY,
-    SPEECH_VOICE_STORAGE_KEY,
     syncReaderMediaSession,
     syncSelectElementValue,
     writeStoredSpeechAutoAdvance,
@@ -77,6 +81,7 @@
   import KeyboardShortcuts from '#lib/components/KeyboardShortcuts.svelte';
   import ModalHeader from '#lib/components/ModalHeader.svelte';
   import QuickJumpModal from '#lib/components/QuickJumpModal.svelte';
+  import type { QuickJumpCommandInput } from '#lib/utils/quick-jump.ts';
   import SpinnerButton from '#lib/components/SpinnerButton.svelte';
   import ToggleButton from '#lib/components/ToggleButton.svelte';
   import { attachFocusTrap } from '#lib/utils/focus-trap.ts';
@@ -826,13 +831,7 @@
 
     cachedSpeechSessionToken += 1;
     clearCachedSpeechResumeTimer();
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      try {
-        window.speechSynthesis.cancel();
-      } catch {
-        // Ignore synthesis teardown errors.
-      }
-    }
+    cancelSpeechSynthesisSafely();
     const wasActive = cachedSpeechState !== 'idle';
     cachedSpeechState = 'idle';
     cachedSpeechBlocks = [];
@@ -920,32 +919,16 @@
       options.scroll ?? block.element !== prevEl,
     );
 
-    const utterance = new SpeechSynthesisUtterance(block.text);
-    utterance.rate = cachedSpeechRate;
-    const voices =
-      cachedSpeechVoices.length > 0
-        ? cachedSpeechVoices
-        : getAvailableSpeechVoices();
+    const { utterance, voices } = createReaderSpeechUtterance({
+      text: block.text,
+      rate: cachedSpeechRate,
+      voices: cachedSpeechVoices,
+      preferredVoiceURI: cachedPreferredVoiceURI,
+      blockElement: block.element,
+      articleLang: cachedArticleBodyEl?.getAttribute('lang') ?? null,
+    });
     if (voices.length > 0 && cachedSpeechVoices.length === 0) {
       cachedSpeechVoices = voices;
-    }
-    const langAttr = block.element?.closest('[lang]')?.getAttribute('lang');
-    const chosenVoice = resolveSpeechVoice(voices, {
-      preferredVoiceURI: cachedPreferredVoiceURI,
-      blockLang: langAttr,
-      articleLang: cachedArticleBodyEl?.getAttribute('lang') ?? null,
-      documentLang:
-        typeof document !== 'undefined' ? document.documentElement.lang : null,
-    });
-    if (chosenVoice) {
-      utterance.voice = chosenVoice;
-    }
-    const effectiveLang =
-      langAttr ||
-      chosenVoice?.lang ||
-      (typeof document !== 'undefined' ? document.documentElement.lang : '');
-    if (effectiveLang) {
-      utterance.lang = effectiveLang;
     }
 
     utterance.onstart = () => {
@@ -987,7 +970,7 @@
       addToast('Text-to-speech playback stopped unexpectedly', 'info');
     };
 
-    window.speechSynthesis.cancel();
+    cancelSpeechSynthesisSafely();
     window.speechSynthesis.speak(utterance);
   }
 
@@ -1095,9 +1078,7 @@
     } else {
       clearCachedSpeechResumeTimer();
       cachedSpeechSessionToken += 1;
-      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-        window.speechSynthesis.cancel();
-      }
+      cancelSpeechSynthesisSafely();
       cachedSpeechBlockIndex = targetIndex;
       highlightCachedSpeechBlock(targetIndex, true);
     }
@@ -1119,9 +1100,7 @@
     } else {
       clearCachedSpeechResumeTimer();
       cachedSpeechSessionToken += 1;
-      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-        window.speechSynthesis.cancel();
-      }
+      cancelSpeechSynthesisSafely();
     }
   }
 
@@ -1143,9 +1122,7 @@
     } else {
       clearCachedSpeechResumeTimer();
       cachedSpeechSessionToken += 1;
-      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-        window.speechSynthesis.cancel();
-      }
+      cancelSpeechSynthesisSafely();
     }
   }
 
@@ -1159,15 +1136,7 @@
     event: MouseEvent,
     headingId: string,
   ): void {
-    if (
-      event.defaultPrevented ||
-      event.button !== 0 ||
-      event.metaKey ||
-      event.ctrlKey ||
-      event.shiftKey ||
-      event.altKey ||
-      !cachedReader
-    ) {
+    if (!isUnmodifiedPrimaryClick(event) || !cachedReader) {
       return;
     }
     event.preventDefault();
@@ -1218,7 +1187,42 @@
       const tag = target?.tagName?.toLowerCase();
       if (tag === 'input' || tag === 'select' || tag === 'textarea') return;
       event.preventDefault();
-      cachedOutlineOpen = !cachedOutlineOpen;
+      const nextOpen = !cachedOutlineOpen;
+      if (
+        !nextOpen &&
+        typeof document !== 'undefined' &&
+        document.activeElement &&
+        cachedReader
+          .querySelector('#cached-reader-outline-list')
+          ?.contains(document.activeElement)
+      ) {
+        cachedReader
+          .querySelector<HTMLElement>(
+            'button[aria-controls="cached-reader-outline-list"]',
+          )
+          ?.focus({ preventScroll: true });
+      }
+      cachedOutlineOpen = nextOpen;
+      if (nextOpen) {
+        const openedArticleId = cachedArticle?.id ?? null;
+        void tick().then(() => {
+          if (
+            !cachedOutlineOpen ||
+            !cachedReader?.open ||
+            (openedArticleId && cachedArticle?.id !== openedArticleId)
+          ) {
+            return;
+          }
+          const listEl =
+            cachedReader.querySelector<HTMLElement>(
+              '#cached-reader-outline-list',
+            ) ??
+            (typeof document !== 'undefined'
+              ? document.getElementById('cached-reader-outline-list')
+              : null);
+          focusOutlineHeadingLink(listEl);
+        });
+      }
     }
   }
 
@@ -1308,30 +1312,29 @@
       cachedSpeechVoices = getAvailableSpeechVoices();
     };
     const syncCachedSpeechPreferences = (event?: Event) => {
+      if (!isSpeechPreferenceStorageEvent(event)) {
+        return;
+      }
+      const nextPrefs = readStoredSpeechPreferences();
+      const rateOrVoiceChanged =
+        nextPrefs.rate !== cachedSpeechRate ||
+        nextPrefs.preferredVoiceURI !== cachedPreferredVoiceURI;
+      cachedSpeechRate = nextPrefs.rate;
+      cachedPreferredVoiceURI = nextPrefs.preferredVoiceURI;
+      cachedSpeechAutoAdvance = nextPrefs.autoAdvance;
       if (
-        event &&
-        'key' in event &&
-        (event as StorageEvent).key !== null &&
-        (event as StorageEvent).key !== SPEECH_RATE_STORAGE_KEY &&
-        (event as StorageEvent).key !== SPEECH_VOICE_STORAGE_KEY &&
-        (event as StorageEvent).key !== SPEECH_AUTO_ADVANCE_STORAGE_KEY
+        !rateOrVoiceChanged ||
+        cachedSpeechState === 'idle' ||
+        cachedSpeechBlocks.length === 0
       ) {
         return;
       }
-      const nextRate = readStoredSpeechRate();
-      const nextVoice = readStoredSpeechVoice();
-      const nextAuto = readStoredSpeechAutoAdvance();
-      const rateOrVoiceChanged =
-        nextRate !== cachedSpeechRate || nextVoice !== cachedPreferredVoiceURI;
-      cachedSpeechRate = nextRate;
-      cachedPreferredVoiceURI = nextVoice;
-      cachedSpeechAutoAdvance = nextAuto;
-      if (
-        rateOrVoiceChanged &&
-        cachedSpeechState === 'speaking' &&
-        cachedSpeechBlocks.length > 0
-      ) {
+      if (cachedSpeechState === 'speaking') {
         speakCachedBlockAt(cachedSpeechBlockIndex, { scroll: false });
+      } else if (cachedSpeechState === 'paused') {
+        clearCachedSpeechResumeTimer();
+        cachedSpeechSessionToken += 1;
+        cancelSpeechSynthesisSafely();
       }
     };
     const synthTarget =
@@ -1615,6 +1618,7 @@
             cachedArticle = {
               ...matched,
               url: safeExternalArticleUrl(matched.url) ?? normalizedUrl,
+              archive_url: matched.archive_url ?? article.archive_url ?? null,
               author: matched.author || article.author || null,
               summary: matched.summary || article.summary || null,
               image_url: matched.image_url || article.image_url || null,
@@ -1872,22 +1876,7 @@
   }
 
   function handleCachedReaderClick(event: MouseEvent): void {
-    if (
-      event.defaultPrevented ||
-      event.button !== 0 ||
-      event.metaKey ||
-      event.ctrlKey ||
-      event.shiftKey ||
-      event.altKey
-    ) {
-      return;
-    }
-    const target =
-      event.target instanceof Element
-        ? event.target
-        : event.target instanceof Node
-          ? event.target.parentElement
-          : null;
+    const target = getUnmodifiedPrimaryClickTarget(event);
     if (!target || !cachedReader) return;
     const anchor = target.closest<HTMLAnchorElement>('a[href]');
     if (anchor) {
@@ -1955,7 +1944,10 @@
         }
       }
 
-      const fragment = extractSameDocumentFragment(rawHref, cachedBaseUrl);
+      const fragment = extractReaderLinkFragment(anchor, {
+        baseUrl: cachedBaseUrl,
+        archiveUrl: cachedArticle?.archive_url,
+      });
       if (fragment === null) {
         return;
       }
@@ -1987,21 +1979,12 @@
       return;
     }
 
-    if (cachedSpeechState === 'idle' || cachedSpeechBlocks.length === 0) {
-      return;
-    }
     if (
-      typeof window !== 'undefined' &&
-      typeof window.getSelection === 'function'
+      cachedSpeechState === 'idle' ||
+      cachedSpeechBlocks.length === 0 ||
+      hasNonCollapsedTextSelection()
     ) {
-      const selection = window.getSelection();
-      if (
-        selection &&
-        !selection.isCollapsed &&
-        selection.toString().trim() !== ''
-      ) {
-        return;
-      }
+      return;
     }
     const clickedIndex = findClickedSpeechBlockIndex(
       cachedSpeechBlocks,
@@ -2695,6 +2678,61 @@
     showQuickJump = true;
   }
   setContext('openQuickJump', openQuickJumpModal);
+
+  const quickJumpCommands = $derived<QuickJumpCommandInput[]>([
+    {
+      id: 'add-feed',
+      label: 'Add feed',
+      subtitle: 'Command · Subscribe to a new RSS or Atom feed',
+      badge: '+',
+      keywords: ['subscribe', 'new feed', 'rss', 'atom', 'url', 'add'],
+    },
+    {
+      id: 'sync-feeds',
+      label: 'Sync feeds',
+      subtitle: 'Command · Refresh all RSS and web feeds',
+      badge: syncing ? 'Syncing…' : isOffline() ? 'Offline' : 'R',
+      disabled: syncing || isOffline(),
+      keywords: ['refresh', 'update', 'fetch', 'pull', 'reload', 'sync'],
+    },
+    {
+      id: 'toggle-unread-only',
+      label: 'Toggle unread-only sources',
+      subtitle: 'Command · Filter sidebar sources to unread',
+      badge: sidebarUnreadOnly ? 'On' : 'Off',
+      keywords: ['unread', 'filter', 'sidebar', 'sources', 'hide read'],
+    },
+    {
+      id: 'shortcuts',
+      label: 'Keyboard shortcuts',
+      subtitle: 'Command · Open keyboard shortcut reference',
+      badge: '?',
+      keywords: ['help', 'hotkeys', 'keys', 'cheatsheet', 'shortcuts'],
+    },
+  ]);
+
+  function handleQuickJumpCommand(commandId: string) {
+    if (isMobileViewport && sidebarOpen) closeSidebar(false);
+    switch (commandId) {
+      case 'add-feed':
+        suppressQuickJumpCleanupFocus = true;
+        openAddFeedModal();
+        break;
+      case 'sync-feeds':
+        if (!syncing && !isOffline()) {
+          void handleManualSync();
+        }
+        break;
+      case 'toggle-unread-only':
+        sidebarUnreadOnly = !sidebarUnreadOnly;
+        setSidebarUnreadOnly(sidebarUnreadOnly);
+        break;
+      case 'shortcuts':
+        suppressQuickJumpCleanupFocus = true;
+        showShortcuts = true;
+        break;
+    }
+  }
 
   function isIgnoredQuickJumpModalNode(value: unknown): boolean {
     if (!value || typeof value !== 'object') return false;
@@ -5267,6 +5305,7 @@
       feeds={shellFeeds}
       feedCategories={modalCategories}
       savedSearches={shellSavedSearches}
+      commands={quickJumpCommands}
       currentUrl={page.url}
       {sidebarUnreadOnly}
       defaultSort={defaultArticleSort}
@@ -5274,6 +5313,7 @@
       onSelect={() => {
         if (isMobileViewport && sidebarOpen) closeSidebar(false);
       }}
+      onCommand={handleQuickJumpCommand}
       previouslyFocused={quickJumpPreviouslyFocused}
       mobileMoreButtonEl={isMobileViewport ? mobileMoreButtonEl : null}
       {mainContentEl}

@@ -85,6 +85,39 @@ export function getReadingCheckpoint(
   db: Database.Database = getDb(),
 ): ReadingCheckpoint | null {
   if (!articleId) return null;
+  const articleRow = db
+    .prepare(
+      `SELECT reading_progress_ratio,
+              reading_checkpoint_heading_id,
+              reading_checkpoint_heading_text,
+              reading_checkpoint_updated_at
+       FROM articles
+       WHERE id = ?`,
+    )
+    .get(articleId) as
+    | {
+        reading_progress_ratio: number | null;
+        reading_checkpoint_heading_id: string | null;
+        reading_checkpoint_heading_text: string | null;
+        reading_checkpoint_updated_at: number | null;
+      }
+    | undefined;
+  if (
+    articleRow &&
+    typeof articleRow.reading_progress_ratio === 'number' &&
+    Number.isFinite(articleRow.reading_progress_ratio)
+  ) {
+    return normalizeReadingCheckpoint(
+      {
+        ratio: articleRow.reading_progress_ratio,
+        headingId: articleRow.reading_checkpoint_heading_id,
+        headingText: articleRow.reading_checkpoint_heading_text,
+        updatedAt: articleRow.reading_checkpoint_updated_at ?? undefined,
+      },
+      articleRow.reading_checkpoint_updated_at ?? undefined,
+    );
+  }
+
   const row = db
     .prepare(
       `SELECT metadata, timestamp
@@ -116,23 +149,28 @@ export function saveReadingCheckpoint(
   },
   db: Database.Database = getDb(),
 ):
-  | { status: 'not_found' }
-  | { status: 'unsaved'; checkpoint: null }
-  | { status: 'saved'; checkpoint: ReadingCheckpoint } {
+  { status: 'not_found' } | { status: 'saved'; checkpoint: ReadingCheckpoint } {
   const articleRow = db
-    .prepare('SELECT id, saved FROM articles WHERE id = ?')
-    .get(articleId) as { id: string; saved: number } | undefined;
+    .prepare(
+      `SELECT id,
+              reading_progress_ratio,
+              reading_checkpoint_heading_id,
+              reading_checkpoint_heading_text,
+              reading_checkpoint_updated_at
+       FROM articles
+       WHERE id = ?`,
+    )
+    .get(articleId) as
+    | {
+        id: string;
+        reading_progress_ratio: number | null;
+        reading_checkpoint_heading_id: string | null;
+        reading_checkpoint_heading_text: string | null;
+        reading_checkpoint_updated_at: number | null;
+      }
+    | undefined;
   if (!articleRow) {
     return { status: 'not_found' };
-  }
-  if (!articleRow.saved) {
-    db.prepare(
-      `DELETE FROM user_interactions
-       WHERE interaction_type = 'reading_checkpoint'
-         AND article_id = ?
-         AND COALESCE(json_extract(${SAFE_INTERACTION_METADATA_SQL}, '$.undone_at'), 0) = 0`,
-    ).run(articleId);
-    return { status: 'unsaved', checkpoint: null };
   }
 
   const timestamp =
@@ -155,17 +193,94 @@ export function saveReadingCheckpoint(
   }
 
   const serialized = JSON.stringify(checkpoint);
-  const persistTx = db.transaction(() => {
+  const persistTx = db.transaction((): ReadingCheckpoint => {
+    const currentArticle = db
+      .prepare(
+        `SELECT reading_progress_ratio,
+                reading_checkpoint_heading_id,
+                reading_checkpoint_heading_text,
+                reading_checkpoint_updated_at
+         FROM articles
+         WHERE id = ?`,
+      )
+      .get(articleId) as
+      | {
+          reading_progress_ratio: number | null;
+          reading_checkpoint_heading_id: string | null;
+          reading_checkpoint_heading_text: string | null;
+          reading_checkpoint_updated_at: number | null;
+        }
+      | undefined;
+    if (
+      currentArticle &&
+      typeof currentArticle.reading_checkpoint_updated_at === 'number' &&
+      Number.isFinite(currentArticle.reading_checkpoint_updated_at) &&
+      currentArticle.reading_checkpoint_updated_at > checkpoint.updatedAt &&
+      typeof currentArticle.reading_progress_ratio === 'number' &&
+      Number.isFinite(currentArticle.reading_progress_ratio)
+    ) {
+      const existing = normalizeReadingCheckpoint(
+        {
+          ratio: currentArticle.reading_progress_ratio,
+          headingId: currentArticle.reading_checkpoint_heading_id,
+          headingText: currentArticle.reading_checkpoint_heading_text,
+          updatedAt: currentArticle.reading_checkpoint_updated_at,
+        },
+        currentArticle.reading_checkpoint_updated_at,
+      );
+      if (existing) {
+        return existing;
+      }
+    }
+
     const existingRows = db
       .prepare(
-        `SELECT id
+        `SELECT id, metadata, timestamp
          FROM user_interactions
          WHERE interaction_type = 'reading_checkpoint'
            AND article_id = ?
            AND COALESCE(json_extract(${SAFE_INTERACTION_METADATA_SQL}, '$.undone_at'), 0) = 0
          ORDER BY timestamp DESC, rowid DESC`,
       )
-      .all(articleId) as Array<{ id: string }>;
+      .all(articleId) as Array<{
+      id: string;
+      metadata: string | null;
+      timestamp: number;
+    }>;
+    if (existingRows.length > 0 && existingRows[0]?.metadata) {
+      try {
+        const parsedExisting: unknown = JSON.parse(existingRows[0].metadata);
+        const existingCheckpoint = normalizeReadingCheckpoint(
+          parsedExisting,
+          existingRows[0].timestamp,
+        );
+        if (
+          existingCheckpoint &&
+          existingCheckpoint.updatedAt > checkpoint.updatedAt
+        ) {
+          db.prepare(
+            `UPDATE articles
+             SET reading_progress_ratio = ?,
+                 reading_checkpoint_heading_id = ?,
+                 reading_checkpoint_heading_text = ?,
+                 reading_checkpoint_updated_at = ?
+             WHERE id = ?
+               AND (reading_checkpoint_updated_at IS NULL OR reading_checkpoint_updated_at < ?)`,
+          ).run(
+            existingCheckpoint.ratio,
+            existingCheckpoint.headingId,
+            existingCheckpoint.headingText,
+            existingCheckpoint.updatedAt,
+            articleId,
+            existingCheckpoint.updatedAt,
+          );
+          return existingCheckpoint;
+        }
+      } catch {
+        // Ignore malformed legacy metadata and overwrite below.
+      }
+    }
+
     if (existingRows.length > 0) {
       const primaryId = existingRows[0]!.id;
       db.prepare(
@@ -182,10 +297,29 @@ export function saveReadingCheckpoint(
          VALUES (?, ?, 'reading_checkpoint', ?, ?)`,
       ).run(crypto.randomUUID(), articleId, timestamp, serialized);
     }
-  });
-  persistTx();
 
-  return { status: 'saved', checkpoint };
+    db.prepare(
+      `UPDATE articles
+       SET reading_progress_ratio = ?,
+           reading_checkpoint_heading_id = ?,
+           reading_checkpoint_heading_text = ?,
+           reading_checkpoint_updated_at = ?
+       WHERE id = ?
+         AND (reading_checkpoint_updated_at IS NULL OR reading_checkpoint_updated_at <= ?)`,
+    ).run(
+      checkpoint.ratio,
+      checkpoint.headingId,
+      checkpoint.headingText,
+      checkpoint.updatedAt,
+      articleId,
+      checkpoint.updatedAt,
+    );
+
+    return checkpoint;
+  });
+  const persisted = persistTx();
+
+  return { status: 'saved', checkpoint: persisted };
 }
 
 export function recordInteraction(

@@ -100,6 +100,7 @@
     undoDigestTriage,
     type DigestTriageUndoRecord,
   } from '#lib/client/digest-triage.ts';
+  import { buildTokensSettingsHref } from '#lib/syndication.ts';
 
   const DEFAULT_WINDOW_DAYS = 7;
   const MIN_WINDOW_DAYS = 1;
@@ -452,6 +453,15 @@
       : selectedFeedId
         ? `Feed: ${selectedFeedTitle}`
         : null,
+  );
+
+  const briefingFeedTokensHref = $derived(
+    buildTokensSettingsHref({
+      stream: 'briefing',
+      days: selectedDays,
+      category: selectedCategory,
+      feedId: selectedCategory ? null : selectedFeedId,
+    }),
   );
 
   function buildDigestHref(params: DigestQueryParams): string {
@@ -3608,6 +3618,13 @@
             class="inline-block h-3.5 w-3.5 animate-spin rounded-full border-2 border-current border-t-transparent"
           ></span><span>Cancel</span>{:else}Refresh{/if}
       </button>
+      <a
+        href={briefingFeedTokensHref}
+        data-get-briefing-feed-url
+        class="btn preset-outlined-surface-300-700 no-underline"
+      >
+        Get feed URL
+      </a>
     </div>
   </header>
 

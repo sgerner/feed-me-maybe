@@ -2036,4 +2036,85 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
       }
     }
   });
+
+  it('renders reading progress cue and bottom progress bar only on saved cards between 5% and 94% without word counts or reading time', async () => {
+    const target = env.document.createElement('div');
+    env.document.body.appendChild(target);
+    mounted = mount(ArticleList, {
+      target,
+      props: {
+        savedOnly: true,
+        articles: [
+          {
+            id: 'prog-mid',
+            feed_id: 'feed-1',
+            feed_title: 'Stratechery',
+            title: 'The AI Hardware Bottleneck',
+            url: 'https://example.com/prog-mid',
+            fetched_at: 1_500_000,
+            read: false,
+            saved: true,
+            hidden: false,
+            thumbs_up: false,
+            thumbs_down: false,
+            reading_progress_ratio: 0.42,
+            reading_checkpoint_heading_id: 'platform-dynamics',
+            reading_checkpoint_heading_text: 'Platform dynamics',
+            reading_checkpoint_updated_at: 1_600_000,
+          },
+          {
+            id: 'prog-low',
+            feed_id: 'feed-1',
+            feed_title: 'LWN',
+            title: 'Unstarted Kernel Story',
+            url: 'https://example.com/prog-low',
+            fetched_at: 1_500_000,
+            read: false,
+            saved: true,
+            hidden: false,
+            thumbs_up: false,
+            thumbs_down: false,
+            reading_progress_ratio: 0.04,
+            reading_checkpoint_heading_text: 'Intro',
+          },
+          {
+            id: 'prog-done',
+            feed_id: 'feed-1',
+            feed_title: 'Ars',
+            title: 'Finished Story',
+            url: 'https://example.com/prog-done',
+            fetched_at: 1_500_000,
+            read: true,
+            saved: true,
+            hidden: false,
+            thumbs_up: false,
+            thumbs_down: false,
+            reading_progress_ratio: 0.96,
+            reading_checkpoint_heading_text: 'Conclusion',
+          },
+        ],
+      },
+    });
+    await tick();
+
+    const midCard = target.querySelector('#article-prog-mid') as HTMLElement;
+    const lowCard = target.querySelector('#article-prog-low') as HTMLElement;
+    const doneCard = target.querySelector('#article-prog-done') as HTMLElement;
+
+    const cue = midCard.querySelector('[data-reading-progress-cue]');
+    expect(cue).toBeTruthy();
+    expect(cue?.textContent).toContain('42%');
+    expect(cue?.textContent).toContain('Platform dynamics');
+    expect(cue?.textContent).not.toMatch(/min read|words/i);
+
+    const bar = midCard.querySelector('[data-reading-progress-bar]');
+    expect(bar).toBeTruthy();
+    expect(bar?.getAttribute('role')).toBe('progressbar');
+    expect(bar?.getAttribute('aria-valuenow')).toBe('42');
+
+    expect(lowCard.querySelector('[data-reading-progress-cue]')).toBeNull();
+    expect(lowCard.querySelector('[data-reading-progress-bar]')).toBeNull();
+    expect(doneCard.querySelector('[data-reading-progress-cue]')).toBeNull();
+    expect(doneCard.querySelector('[data-reading-progress-bar]')).toBeNull();
+  });
 });

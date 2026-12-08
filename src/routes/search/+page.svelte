@@ -17,6 +17,7 @@
     subscribeSessionAuth,
   } from '#lib/client/auth.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import { readSessionFeedToken } from '#lib/client/feed-token-session.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import {
     createSavedSearchesLoader,
@@ -41,6 +42,7 @@
   import type { AutoHideAttributionFeature } from '#lib/utils/preference-format.ts';
   import {
     getCachedArticles,
+    OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
     reconcileArticlesWithOfflineState,
     searchCachedArticles,
     type OfflineArticle,
@@ -1278,20 +1280,41 @@
   );
 
   let searchFeedFormat = $state<SyndicationFormat>('rss');
+  let cachedFeedToken = $state(readSessionFeedToken());
   let copiedSearchHeaderFeed = $state(false);
   let copiedSavedSearchFeedId = $state<string | null>(null);
+
+  $effect(() => {
+    if (typeof window === 'undefined') return;
+    cachedFeedToken = readSessionFeedToken();
+    const handlePrivateDataCleared = () => {
+      cachedFeedToken = '';
+    };
+    window.addEventListener(
+      OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
+      handlePrivateDataCleared,
+    );
+    return () => {
+      window.removeEventListener(
+        OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
+        handlePrivateDataCleared,
+      );
+    };
+  });
 
   const effectiveFeedSearchQuery = $derived(
     (searched ? activeSearchQuery : currentBuiltQuery).trim(),
   );
 
   const activeSearchFeedUrl = $derived.by(() => {
+    if (!cachedFeedToken) return null;
     const origin = pageStore.url.origin || 'http://localhost:3000';
     if (loadedSavedSearchId) {
       return buildSyndicationUrl(origin, {
         stream: 'search',
         format: searchFeedFormat,
         searchId: loadedSavedSearchId,
+        token: cachedFeedToken,
       });
     }
     if (effectiveFeedSearchQuery) {
@@ -1300,6 +1323,7 @@
         format: searchFeedFormat,
         query: effectiveFeedSearchQuery,
         sort: effectiveSort,
+        token: cachedFeedToken,
       });
     }
     return null;
@@ -1314,6 +1338,14 @@
       sort: loadedSavedSearchId ? null : effectiveSort,
     }),
   );
+
+  function savedSearchRowTokensHref(savedSearchId: string): string {
+    return buildTokensSettingsHref({
+      stream: 'search',
+      format: searchFeedFormat,
+      searchId: savedSearchId,
+    });
+  }
 
   async function copySearchClipboardText(value: string): Promise<boolean> {
     if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
@@ -1356,11 +1388,13 @@
   async function copySavedSearchRowFeedUrl(
     savedSearch: SavedSearchItem,
   ): Promise<void> {
+    if (!cachedFeedToken) return;
     const origin = pageStore.url.origin || 'http://localhost:3000';
     const feedUrl = buildSyndicationUrl(origin, {
       stream: 'search',
       format: searchFeedFormat,
       searchId: savedSearch.id,
+      token: cachedFeedToken,
     });
     const copied = await copySearchClipboardText(feedUrl);
     if (copied) {
@@ -2596,9 +2630,10 @@
       {/if}
       <a
         href={searchTokensBuilderHref}
-        class="btn preset-tonal h-9 px-3 text-xs"
+        data-get-search-feed-url
+        class="btn preset-tonal h-9 px-3 text-xs no-underline"
       >
-        Tokens &amp; feeds
+        Get feed URL
       </a>
     {/snippet}
   </StreamHeader>
@@ -3249,20 +3284,31 @@
                           event.currentTarget,
                         )}
                     />
-                    <button
-                      type="button"
-                      data-saved-search-feed={savedSearch.id}
-                      class="btn preset-tonal h-8 px-3 text-xs"
-                      aria-label={copiedSavedSearchFeedId === savedSearch.id
-                        ? `Copied feed for ${savedSearch.name}`
-                        : `Copy feed for ${savedSearch.name}`}
-                      onclick={() =>
-                        void copySavedSearchRowFeedUrl(savedSearch)}
-                    >
-                      {copiedSavedSearchFeedId === savedSearch.id
-                        ? 'Copied feed'
-                        : 'Copy feed'}
-                    </button>
+                    {#if cachedFeedToken}
+                      <button
+                        type="button"
+                        data-saved-search-feed={savedSearch.id}
+                        class="btn preset-tonal h-8 px-3 text-xs"
+                        aria-label={copiedSavedSearchFeedId === savedSearch.id
+                          ? `Copied feed URL for ${savedSearch.name}`
+                          : `Copy feed URL for ${savedSearch.name}`}
+                        onclick={() =>
+                          void copySavedSearchRowFeedUrl(savedSearch)}
+                      >
+                        {copiedSavedSearchFeedId === savedSearch.id
+                          ? 'Copied feed URL'
+                          : 'Copy feed URL'}
+                      </button>
+                    {:else}
+                      <a
+                        href={savedSearchRowTokensHref(savedSearch.id)}
+                        data-saved-search-feed={savedSearch.id}
+                        class="btn preset-tonal h-8 px-3 text-xs no-underline"
+                        aria-label={`Get feed URL for ${savedSearch.name}`}
+                      >
+                        Get feed URL
+                      </a>
+                    {/if}
                     <button
                       id="saved-search-edit-{savedSearch.id}"
                       type="button"

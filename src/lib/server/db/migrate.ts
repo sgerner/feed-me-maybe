@@ -2224,6 +2224,100 @@ const migrations: Migration[] = [
       `);
     },
   },
+  {
+    version: 231,
+    name: 'denormalized_reading_checkpoints',
+    apply: (db) => {
+      ensureColumn(db, 'articles', 'reading_progress_ratio', 'REAL');
+      ensureColumn(db, 'articles', 'reading_checkpoint_heading_id', 'TEXT');
+      ensureColumn(db, 'articles', 'reading_checkpoint_heading_text', 'TEXT');
+      ensureColumn(db, 'articles', 'reading_checkpoint_updated_at', 'INTEGER');
+
+      const safeMeta =
+        "CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END";
+      const rows = db
+        .prepare(
+          `SELECT article_id, metadata, timestamp
+           FROM user_interactions
+           WHERE interaction_type = 'reading_checkpoint'
+             AND COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0
+           ORDER BY article_id ASC, timestamp DESC, rowid DESC`,
+        )
+        .all() as Array<{
+        article_id: string;
+        metadata: string | null;
+        timestamp: number;
+      }>;
+
+      const updateArticleCheckpoint = db.prepare(
+        `UPDATE articles
+         SET reading_progress_ratio = ?,
+             reading_checkpoint_heading_id = ?,
+             reading_checkpoint_heading_text = ?,
+             reading_checkpoint_updated_at = ?
+         WHERE id = ?
+           AND (reading_checkpoint_updated_at IS NULL OR reading_checkpoint_updated_at <= ?)`,
+      );
+      const seenArticleIds = new Set<string>();
+      for (const row of rows) {
+        if (!row.article_id || seenArticleIds.has(row.article_id)) continue;
+        if (!row.metadata) continue;
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(row.metadata);
+        } catch {
+          continue;
+        }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          continue;
+        }
+        const record = parsed as Record<string, unknown>;
+        if (
+          typeof record.ratio !== 'number' ||
+          !Number.isFinite(record.ratio)
+        ) {
+          continue;
+        }
+        const ratio =
+          Math.round(Math.min(1, Math.max(0, record.ratio)) * 10000) / 10000;
+        const headingId =
+          typeof record.headingId === 'string' && record.headingId.trim()
+            ? record.headingId.trim().slice(0, 200)
+            : null;
+        const headingText =
+          typeof record.headingText === 'string' && record.headingText.trim()
+            ? record.headingText.trim().slice(0, 240)
+            : null;
+        const updatedAt =
+          typeof record.updatedAt === 'number' &&
+          Number.isFinite(record.updatedAt) &&
+          record.updatedAt > 0
+            ? Math.floor(record.updatedAt)
+            : typeof row.timestamp === 'number' &&
+                Number.isFinite(row.timestamp) &&
+                row.timestamp > 0
+              ? Math.floor(row.timestamp)
+              : Date.now();
+        seenArticleIds.add(row.article_id);
+        updateArticleCheckpoint.run(
+          ratio,
+          headingId,
+          headingText,
+          updatedAt,
+          row.article_id,
+          updatedAt,
+        );
+      }
+
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_articles_saved_in_progress_order
+          ON articles(COALESCE(saved_at, updated_at, fetched_at) DESC, id DESC)
+          WHERE saved = 1
+            AND reading_progress_ratio >= 0.05
+            AND reading_progress_ratio < 0.95;
+      `);
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {
@@ -2434,6 +2528,9 @@ export function initializeDatabase(): void {
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_articles_saved_order ON articles(COALESCE(saved_at, updated_at, fetched_at) DESC, id DESC) WHERE saved = 1',
+  ).run();
+  db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_articles_saved_in_progress_order ON articles(COALESCE(saved_at, updated_at, fetched_at) DESC, id DESC) WHERE saved = 1 AND reading_progress_ratio >= 0.05 AND reading_progress_ratio < 0.95',
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_articles_read_order ON articles(read, COALESCE(read_at, updated_at, fetched_at) DESC, id DESC) WHERE read = 1',

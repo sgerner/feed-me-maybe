@@ -769,9 +769,7 @@ export const load: PageServerLoad = async ({
     }
   }
 
-  const readingCheckpoint = article.saved
-    ? getReadingCheckpoint(params.id, db)
-    : null;
+  const readingCheckpoint = getReadingCheckpoint(params.id, db);
   const canSummarize =
     'isManualAiConfigured' in aiRuntime &&
     typeof aiRuntime.isManualAiConfigured === 'function'

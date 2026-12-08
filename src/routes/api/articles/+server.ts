@@ -1,6 +1,10 @@
 import { error } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { normalizeCategory } from '#lib/category.ts';
+import {
+  parseHistorySort,
+  parseStrictHistorySort,
+} from '#lib/history-filters.ts';
 import { hasReadApiAuth } from '#lib/server/auth/tokens.ts';
 import { buildOptionalHideReasonExpression } from '#lib/server/article-state.ts';
 import { getDb } from '#lib/server/db/index.ts';
@@ -150,6 +154,7 @@ export const GET: RequestHandler = async ({ locals, url }) => {
   const feedId = url.searchParams.get('feedId');
   const showHiddenContent = url.searchParams.get('showHidden') === '1';
   const unreadOnly = url.searchParams.get('unread') === '1';
+  const inProgressOnly = url.searchParams.get('inProgress') === '1';
   const savedOnly = url.searchParams.get('saved') === '1';
   const historyOnly = url.searchParams.get('history') === '1';
   if (savedOnly && historyOnly) {
@@ -284,17 +289,7 @@ export const GET: RequestHandler = async ({ locals, url }) => {
   if (rawCursor !== null) {
     try {
       if (historyOnly) {
-        if (
-          rawSort !== null &&
-          rawSort !== '' &&
-          rawSort !== 'newest' &&
-          rawSort !== 'latest'
-        ) {
-          throw new ArticleCursorError(
-            'History articles cursor only supports newest sort',
-          );
-        }
-        sort = 'newest';
+        sort = parseStrictHistorySort(rawSort);
       } else if (savedOnly) {
         sort = parseStrictSavedArticleSort(rawSort);
       } else {
@@ -330,13 +325,24 @@ export const GET: RequestHandler = async ({ locals, url }) => {
       );
     }
   } else {
-    sort = savedOnly
-      ? parseSavedArticleSort(rawSort)
-      : parseArticleSort(rawSort);
+    sort = historyOnly
+      ? parseHistorySort(rawSort)
+      : savedOnly
+        ? parseSavedArticleSort(rawSort)
+        : parseArticleSort(rawSort);
   }
 
   if (savedOnly) {
-    let savedWhere = unreadOnly ? 'a.saved = 1 AND +a.read = 0' : 'a.saved = 1';
+    const savedWhereParts = ['a.saved = 1'];
+    if (unreadOnly) {
+      savedWhereParts.push('+a.read = 0');
+    }
+    if (inProgressOnly) {
+      savedWhereParts.push(
+        'a.reading_progress_ratio >= 0.05 AND a.reading_progress_ratio < 0.95',
+      );
+    }
+    let savedWhere = savedWhereParts.join(' AND ');
     const savedParams: unknown[] = [];
     const hideReasonExpr = buildOptionalHideReasonExpression('a');
     const stateChangedExpr = `CASE WHEN COALESCE(a.hidden, 0) = 1 OR COALESCE(a.rejected, 0) = 1 OR COALESCE(a.thumbs_down, 0) = 1 THEN COALESCE(a.hidden_at, a.rejected_at, a.fetched_at) ELSE NULL END`;
@@ -346,6 +352,8 @@ export const GET: RequestHandler = async ({ locals, url }) => {
       a.summary, a.image_url, a.published_at, a.fetched_at, a.updated_at,
       a.saved, a.read, a.read_at, a.hidden, a.rejected, a.thumbs_up, a.boosted, a.thumbs_down,
       a.cleared_at, a.heuristic_score, a.combined_score,
+      a.reading_progress_ratio, a.reading_checkpoint_heading_id,
+      a.reading_checkpoint_heading_text, a.reading_checkpoint_updated_at,
       (${hideReasonExpr}) as hide_reason,
       (${stateChangedExpr}) as state_changed_at,
       CASE WHEN ${buildPureHideOnOpenWhereClause('a')} THEN 1 ELSE 0 END AS hide_on_open,
@@ -494,6 +502,57 @@ export const GET: RequestHandler = async ({ locals, url }) => {
   }
 
   if (historyOnly) {
+    const historyCategory =
+      normalizeCategory(url.searchParams.get('category')) || undefined;
+    const rawReadAfter = url.searchParams.get('readAfter');
+    if (
+      rawReadAfter !== null &&
+      rawReadAfter !== '' &&
+      !/^\d{1,13}$/.test(rawReadAfter)
+    ) {
+      return Response.json({ error: 'Invalid readAfter' }, { status: 400 });
+    }
+    const readAfter =
+      rawReadAfter !== null && rawReadAfter !== ''
+        ? Number(rawReadAfter)
+        : undefined;
+    if (
+      readAfter !== undefined &&
+      (!Number.isSafeInteger(readAfter) || readAfter < 0)
+    ) {
+      return Response.json({ error: 'Invalid readAfter' }, { status: 400 });
+    }
+
+    const rawReadBefore = url.searchParams.get('readBefore');
+    if (
+      rawReadBefore !== null &&
+      rawReadBefore !== '' &&
+      !/^\d{1,13}$/.test(rawReadBefore)
+    ) {
+      return Response.json({ error: 'Invalid readBefore' }, { status: 400 });
+    }
+    const readBefore =
+      rawReadBefore !== null && rawReadBefore !== ''
+        ? Number(rawReadBefore)
+        : undefined;
+    if (
+      readBefore !== undefined &&
+      (!Number.isSafeInteger(readBefore) || readBefore < 0)
+    ) {
+      return Response.json({ error: 'Invalid readBefore' }, { status: 400 });
+    }
+
+    if (
+      readAfter !== undefined &&
+      readBefore !== undefined &&
+      readAfter > readBefore
+    ) {
+      return Response.json(
+        { error: 'readAfter cannot be greater than readBefore' },
+        { status: 400 },
+      );
+    }
+
     try {
       return Response.json({
         ...listHistoryArticles({
@@ -505,6 +564,11 @@ export const GET: RequestHandler = async ({ locals, url }) => {
           cursor: decodedCursor,
           excludeIds,
           requestedIds: isArticleIdRequest ? requestedIds : undefined,
+          feedId: feedId?.trim() || undefined,
+          category: historyCategory,
+          readAfter,
+          readBefore,
+          sort: sort === 'oldest' ? 'oldest' : 'newest',
         }),
         ...statePayload,
       });

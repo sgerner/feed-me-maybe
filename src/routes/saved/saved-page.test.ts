@@ -1018,4 +1018,178 @@ describe('/saved load and GET /api/articles?saved=1 pagination', () => {
     expect(planDetails).toContain('idx_articles_saved_order');
     expect(planDetails).not.toContain('USE TEMP B-TREE FOR ORDER BY');
   });
+
+  it('filters /saved?inProgress=1 and GET /api/articles?saved=1&inProgress=1 to 5%-94% saved articles with checkpoint columns', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const baseTime = Date.now() - 100_000;
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-prog',
+      'https://example.com/prog.xml',
+      'Progress Feed',
+      baseTime,
+      baseTime,
+    );
+
+    const insertArticle = db.prepare(`
+      INSERT INTO articles (
+        id, feed_id, url, title, saved, saved_at, read,
+        reading_progress_ratio, reading_checkpoint_heading_id, reading_checkpoint_heading_text, reading_checkpoint_updated_at,
+        published_at, fetched_at, created_at, updated_at
+      ) VALUES (?, 'feed-prog', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    // 1. Unstarted (null)
+    insertArticle.run(
+      'p-null',
+      'https://example.com/p-null',
+      'Unstarted',
+      1,
+      baseTime + 1_000,
+      0,
+      null,
+      null,
+      null,
+      null,
+      baseTime,
+      baseTime,
+      baseTime,
+      baseTime + 1_000,
+    );
+    // 2. Below threshold (0.04)
+    insertArticle.run(
+      'p-low',
+      'https://example.com/p-low',
+      'Barely Started',
+      1,
+      baseTime + 2_000,
+      0,
+      0.04,
+      'intro',
+      'Intro',
+      baseTime + 2_100,
+      baseTime,
+      baseTime,
+      baseTime,
+      baseTime + 2_000,
+    );
+    // 3. Completed (0.95)
+    insertArticle.run(
+      'p-done',
+      'https://example.com/p-done',
+      'Finished',
+      1,
+      baseTime + 3_000,
+      1,
+      0.95,
+      'conclusion',
+      'Conclusion',
+      baseTime + 3_100,
+      baseTime,
+      baseTime,
+      baseTime,
+      baseTime + 3_000,
+    );
+    // 4. Unsaved in-progress (must not appear on /saved)
+    insertArticle.run(
+      'p-unsaved',
+      'https://example.com/p-unsaved',
+      'Unsaved Mid',
+      0,
+      null,
+      0,
+      0.5,
+      'middle',
+      'Middle',
+      baseTime + 4_100,
+      baseTime,
+      baseTime,
+      baseTime,
+      baseTime + 4_000,
+    );
+    // 5. 27 saved in-progress articles (0.05..0.94) to verify pagination
+    for (let i = 1; i <= 27; i += 1) {
+      const id = `ip-${String(i).padStart(2, '0')}`;
+      const savedAt = baseTime + 10_000 + i * 1_000;
+      const ratio = i === 1 ? 0.05 : i === 27 ? 0.94 : 0.42;
+      insertArticle.run(
+        id,
+        `https://example.com/${id}`,
+        `In Progress ${i}`,
+        1,
+        savedAt,
+        0,
+        ratio,
+        `sec-${i}`,
+        `Section ${i}`,
+        savedAt + 500,
+        baseTime,
+        baseTime,
+        baseTime,
+        savedAt,
+      );
+    }
+
+    const page1 = (await load({
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/saved?inProgress=1'),
+    } as unknown as Parameters<typeof load>[0])) as {
+      articles: Array<Record<string, unknown>>;
+      inProgressOnly: boolean;
+      unreadOnly: boolean;
+      totalArticles: number;
+      nextCursor: string | null;
+      snapshotAt: number;
+    };
+
+    expect(page1.inProgressOnly).toBe(true);
+    expect(page1.unreadOnly).toBe(false);
+    expect(page1.totalArticles).toBe(27);
+    expect(page1.articles).toHaveLength(25);
+    expect(page1.articles[0]).toMatchObject({
+      id: 'ip-27',
+      reading_progress_ratio: 0.94,
+      reading_checkpoint_heading_id: 'sec-27',
+      reading_checkpoint_heading_text: 'Section 27',
+    });
+    expect(page1.nextCursor).toBeTruthy();
+
+    const page2Res = await GET({
+      locals: { sessionId: 'sess-1' },
+      url: new URL(
+        `http://localhost/api/articles?saved=1&inProgress=1&limit=25&snapshotAt=${page1.snapshotAt}&cursor=${encodeURIComponent(page1.nextCursor!)}`,
+      ),
+    } as never);
+    expect(page2Res.status).toBe(200);
+    const page2 = (await page2Res.json()) as {
+      articles: Array<Record<string, unknown>>;
+      nextCursor: string | null;
+    };
+    expect(page2.articles.map((a) => a.id)).toEqual(['ip-02', 'ip-01']);
+    expect(page2.articles[1]).toMatchObject({
+      id: 'ip-01',
+      reading_progress_ratio: 0.05,
+      reading_checkpoint_heading_text: 'Section 1',
+    });
+    expect(page2.nextCursor).toBeNull();
+
+    // Verify SQLite uses idx_articles_saved_in_progress_order
+    const planRows = db
+      .prepare(
+        `
+        EXPLAIN QUERY PLAN
+        SELECT a.id
+        FROM articles a CROSS JOIN feeds f ON f.id = a.feed_id
+        WHERE a.saved = 1 AND a.reading_progress_ratio >= 0.05 AND a.reading_progress_ratio < 0.95
+        ORDER BY COALESCE(a.saved_at, a.updated_at, a.fetched_at) DESC, a.id DESC
+        LIMIT 26 OFFSET 0
+      `,
+      )
+      .all() as Array<{ detail: string }>;
+    const planDetails = planRows.map((row) => row.detail).join(' | ');
+    expect(planDetails).toContain('idx_articles_saved_in_progress_order');
+  });
 });

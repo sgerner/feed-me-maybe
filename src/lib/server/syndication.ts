@@ -23,6 +23,7 @@ import {
   buildGlobalStreamFilter,
   chronologicalOrderByClause,
   parseArticleSort,
+  parseSavedArticleSort,
   queryGlobalArticlePage,
   savedOrderByClause,
 } from '#lib/server/ranking.ts';
@@ -46,7 +47,7 @@ export class SyndicationRequestError extends Error {
   }
 }
 
-export type SyndicationEntry = {
+type SyndicationEntry = {
   id: string;
   url: string;
   externalUrl: string | null;
@@ -116,7 +117,7 @@ function stripInvalidXmlChars(value: string): string {
   return clean;
 }
 
-export function escapeXml(value: string): string {
+function escapeXml(value: string): string {
   return stripInvalidXmlChars(value)
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
@@ -430,8 +431,10 @@ export async function resolveSyndicationFeed(
 
   if (parsedRoute.stream === 'saved') {
     const feedId = url.searchParams.get('feedId')?.trim() || null;
+    const unreadOnly = url.searchParams.get('unread') === '1';
+    const sort = parseSavedArticleSort(url.searchParams.get('sort'));
     const params: unknown[] = [];
-    let where = 'a.saved = 1';
+    let where = unreadOnly ? 'a.saved = 1 AND +a.read = 0' : 'a.saved = 1';
     if (feedId) {
       where += ' AND a.feed_id = ?';
       params.push(feedId);
@@ -447,20 +450,28 @@ export async function resolveSyndicationFeed(
          LEFT JOIN article_ai_metadata am
            ON am.article_id = a.id AND am.analysis_status = 'ready'
          WHERE ${where}
-         ORDER BY ${savedOrderByClause('a')}
+         ORDER BY ${savedOrderByClause('a', sort)}
          LIMIT ?`,
       )
       .all(...params, limit) as ArticleEnrichmentRow[];
 
     const items = rows.map((row) => toSyndicationEntry(row, origin));
+    const streamKeyParts = ['saved'];
+    if (feedId) streamKeyParts.push(`feed:${feedId}`);
+    if (unreadOnly) streamKeyParts.push('unread:1');
+    if (sort !== 'newest') streamKeyParts.push(`sort:${sort}`);
+    const homeParams = new URLSearchParams();
+    if (unreadOnly) homeParams.set('unread', '1');
+    if (sort !== 'newest') homeParams.set('sort', sort);
+    const homeQs = homeParams.toString();
     return {
-      streamKey: feedId ? `saved:feed:${feedId}` : 'saved',
+      streamKey: streamKeyParts.join(':'),
       feedUrn: feedId
         ? `urn:feed-me-maybe:syndication:saved:${feedId}`
         : 'urn:feed-me-maybe:syndication:saved',
       title: 'Feed Me Maybe · Saved Articles',
       description: 'Curated saved bookmarks from Feed Me Maybe.',
-      homePageUrl: `${origin}/saved`,
+      homePageUrl: homeQs ? `${origin}/saved?${homeQs}` : `${origin}/saved`,
       selfUrl,
       lastModifiedSec: computeLastModifiedSec(items),
       items,
@@ -745,7 +756,7 @@ export async function resolveSyndicationFeed(
   };
 }
 
-export function renderRss2Feed(feed: SyndicationFeedModel): string {
+function renderRss2Feed(feed: SyndicationFeedModel): string {
   const buildDate = new Date(feed.lastModifiedSec).toUTCString();
   const itemsXml = feed.items
     .map((item) => {
@@ -791,7 +802,7 @@ export function renderRss2Feed(feed: SyndicationFeedModel): string {
   ].join('\n');
 }
 
-export function renderAtom1Feed(feed: SyndicationFeedModel): string {
+function renderAtom1Feed(feed: SyndicationFeedModel): string {
   const updatedIso = new Date(feed.lastModifiedSec).toISOString();
   const entriesXml = feed.items
     .map((item) => {
@@ -841,7 +852,7 @@ export function renderAtom1Feed(feed: SyndicationFeedModel): string {
   ].join('\n');
 }
 
-export function renderJsonFeed11(feed: SyndicationFeedModel): string {
+function renderJsonFeed11(feed: SyndicationFeedModel): string {
   const payload = {
     version: 'https://jsonfeed.org/version/1.1',
     title: stripInvalidXmlChars(feed.title),
@@ -870,7 +881,7 @@ export function renderJsonFeed11(feed: SyndicationFeedModel): string {
   return `${JSON.stringify(payload, null, 2)}\n`;
 }
 
-export function computeSyndicationEtag(
+function computeSyndicationEtag(
   feed: SyndicationFeedModel,
   format: SyndicationFormat,
 ): string {
@@ -910,7 +921,7 @@ function normalizeWeakOrStrongEtag(tag: string): string {
   return trimmed.startsWith('W/') ? trimmed.slice(2).trim() : trimmed;
 }
 
-export function isSyndicationNotModified(
+function isSyndicationNotModified(
   request: Request,
   etag: string,
   lastModifiedSec: number,

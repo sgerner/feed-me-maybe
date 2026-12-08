@@ -896,6 +896,10 @@
         !isConfigSuspendedFeed(feed),
     ).length,
   );
+  const selectedInactiveCount = $derived(
+    selectedFeeds.filter((feed) => !feed.enabled || isSuspendedFeed(feed))
+      .length,
+  );
   const selectedPausedCount = $derived(
     selectedFeeds.filter((feed) => !feed.enabled).length,
   );
@@ -910,7 +914,7 @@
       filteredFeeds.every((feed) => selectedSet.has(feed.id)),
   );
   const bulkExportHref = $derived(
-    buildOpmlExportHref({ status: 'active', feedIds: selectedIds }),
+    buildOpmlExportHref({ status: 'all', feedIds: selectedIds }),
   );
 
   function toggleSelect(feedId: string) {
@@ -2239,6 +2243,25 @@
         >
           Clear
         </button>
+        {#if selectedInactiveCount > 0}
+          <span
+            class="inline-flex items-center gap-1.5 rounded-md border border-warning-400/30 bg-warning-500/10 px-2.5 py-1 text-xs text-warning-300"
+          >
+            <svg
+              class="h-3.5 w-3.5 shrink-0"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              aria-hidden="true"
+            >
+              <circle cx="12" cy="12" r="10" />
+              <path d="M12 16v-4" />
+              <path d="M12 8h.01" />
+            </svg>
+            <span>Includes {selectedInactiveCount} inactive in export</span>
+          </span>
+        {/if}
         {#if selectedConfigSuspendedCount > 0}
           <span class="text-xs text-warning-300">
             {#if selectedConfigSuspendedFeeds.length === 1}
@@ -2334,7 +2357,7 @@
         <a
           href={bulkExportHref}
           aria-disabled={batchPending ? 'true' : undefined}
-          class="btn preset-tonal px-3 py-1.5 text-xs no-underline {batchPending
+          class="btn preset-tonal border border-primary-400/40 px-3 py-1.5 text-xs font-semibold no-underline {batchPending
             ? 'cursor-not-allowed opacity-60'
             : ''}"
           onclick={(event) => {
@@ -2342,7 +2365,7 @@
           }}
           onkeydown={(event) => guardAriaDisabledKeydown(event, batchPending)}
         >
-          Export OPML
+          Export OPML ({selectedIds.length})
         </a>
         <form
           class="flex items-center gap-2"

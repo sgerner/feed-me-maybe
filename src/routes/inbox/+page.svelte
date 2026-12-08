@@ -8,14 +8,20 @@
   import StreamHeader from '#lib/components/StreamHeader.svelte';
   import FeedToolbar from '#lib/components/FeedToolbar.svelte';
   import { normalizeCategory } from '#lib/category.ts';
+  import {
+    evaluateCategorySortSnapshot,
+    resolveDefaultArticleSort,
+    subscribePrivateDataCleared,
+    syncFeedsAndRefresh,
+  } from '#lib/client/stream-offline-state.ts';
   import type { ArticleSort } from '#lib/constants/article-sort.ts';
   import { syncFeeds } from '#lib/feeds.ts';
   import {
     hasSyntheticOfflineFallback,
-    OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
     shouldIgnoreStaleOfflineFallback,
     type CachedLayoutFeedSummary,
   } from '#lib/offline/index.ts';
+  import { buildTokensSettingsHref } from '#lib/syndication.ts';
   import {
     buildCategorySearchUnreadHref,
     buildCategoryStreamHref,
@@ -67,10 +73,9 @@
   let activeInitialHasMore = $state<boolean | undefined>(undefined);
   let activeNextCursor = $state<string | null | undefined>(undefined);
   const defaultArticleSort = $derived<ArticleSort>(
-    pageStore.data?.globalSettings?.defaultArticleSort === 'newest' ||
-      pageStore.data?.globalSettings?.defaultArticleSort === 'oldest'
-      ? pageStore.data.globalSettings.defaultArticleSort
-      : 'ranked',
+    resolveDefaultArticleSort(
+      pageStore.data?.globalSettings?.defaultArticleSort,
+    ),
   );
   let activeCategory = $state(untrack(() => data.category || ''));
   let activeSort = $state<ArticleSort>(
@@ -171,6 +176,16 @@
   const searchUnreadHref = $derived(
     buildCategorySearchUnreadHref(activeCategory || ''),
   );
+  const categoryFeedTokensHref = $derived(
+    activeCategory
+      ? buildTokensSettingsHref({
+          stream: 'category',
+          category: activeCategory,
+          unread: true,
+          sort: currentSort !== 'newest' ? currentSort : null,
+        })
+      : '/settings/tokens',
+  );
 
   function setCategoryUnreadMode(unreadOnly: boolean) {
     if (!activeCategory || unreadOnly) return;
@@ -188,31 +203,41 @@
   // Count refreshes can replace page data while reusing the loaded articles.
   const loadedArticles = $derived(data.articles);
 
-  $effect(() => {
-    const incomingCategory = data.category || '';
-    const incomingSort: ArticleSort = data.sort || defaultArticleSort;
-    const viewKey = `${incomingCategory}:${incomingSort}`;
-    if (isPageFallback && (hasLiveUnreadSnapshot || articles.length > 0)) {
-      const urlCategory =
-        pageStore.url.searchParams.get('category')?.trim() || '';
-      const rawUrlSort = pageStore.url.searchParams.get('sort');
-      const urlSort: ArticleSort =
-        rawUrlSort === 'ranked' ||
-        rawUrlSort === 'newest' ||
-        rawUrlSort === 'oldest'
-          ? rawUrlSort
-          : rawUrlSort === 'latest'
-            ? 'newest'
-            : defaultArticleSort;
-      if (incomingCategory !== urlCategory || incomingSort !== urlSort) {
-        return;
-      }
+  function resetSnapshotState(
+    options: { clearLastLoaded?: boolean } = {},
+  ): void {
+    unreadSnapshotAt = 0;
+    unreadSnapshotRevision = undefined;
+    activeTotalPages = 1;
+    activeInitialHasMore = false;
+    activeNextCursor = null;
+    liveUnreadArticleIds = [];
+    snapshotCountDelta = 0;
+    baseUnreadCount = 0;
+    if (options.clearLastLoaded) {
+      lastLoadedArticles = null;
     }
-    const viewChanged = lastViewKey !== '' && viewKey !== lastViewKey;
-    lastViewKey = viewKey;
-    activeCategory = incomingCategory;
-    activeSort = incomingSort;
-    if (loadedArticles === lastLoadedArticles && !viewChanged) return;
+    articles = [];
+  }
+
+  $effect(() => {
+    const decision = evaluateCategorySortSnapshot({
+      category: data.category,
+      sort: data.sort,
+      defaultSort: defaultArticleSort,
+      isFallback: isPageFallback,
+      recoveredCount: articles.length,
+      getSearchParams: () => pageStore.url.searchParams,
+      lastViewKey,
+      loadedArticles,
+      lastLoadedArticles,
+      hasLiveSnapshot: hasLiveUnreadSnapshot,
+    });
+    if (!decision) return;
+    lastViewKey = decision.viewKey;
+    activeCategory = decision.category;
+    activeSort = decision.sort;
+    if (decision.skip) return;
     lastLoadedArticles = loadedArticles;
     if (!isPageFallback) {
       if (
@@ -234,49 +259,21 @@
     if (
       shouldIgnoreStaleOfflineFallback({
         isFallback: true,
-        viewChanged,
+        viewChanged: decision.viewChanged,
         hasLiveSnapshot: hasLiveUnreadSnapshot,
         recoveredCount: articles.length,
       })
     ) {
       return;
     }
-    unreadSnapshotAt = 0;
-    unreadSnapshotRevision = undefined;
-    activeTotalPages = 1;
-    activeInitialHasMore = false;
-    activeNextCursor = null;
-    liveUnreadArticleIds = [];
-    snapshotCountDelta = 0;
-    baseUnreadCount = 0;
-    articles = [];
+    resetSnapshotState();
   });
 
-  $effect(() => {
-    if (typeof window === 'undefined') return;
-    const handlePrivateDataCleared = () => {
-      unreadSnapshotAt = 0;
-      unreadSnapshotRevision = undefined;
-      activeTotalPages = 1;
-      activeInitialHasMore = false;
-      activeNextCursor = null;
-      liveUnreadArticleIds = [];
-      snapshotCountDelta = 0;
-      baseUnreadCount = 0;
-      lastLoadedArticles = null;
-      articles = [];
-    };
-    window.addEventListener(
-      OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
-      handlePrivateDataCleared,
-    );
-    return () => {
-      window.removeEventListener(
-        OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
-        handlePrivateDataCleared,
-      );
-    };
-  });
+  $effect(() =>
+    subscribePrivateDataCleared(() => {
+      resetSnapshotState({ clearLastLoaded: true });
+    }),
+  );
 
   function addLiveUnreadArticles(articleIds: string[]): void {
     liveUnreadArticleIds = Array.from(
@@ -297,18 +294,15 @@
     snapshotCountDelta += delta;
   }
 
-  async function handleSync() {
-    if (syncing) return false;
-    syncing = true;
-    try {
-      const synced = await syncFeeds();
-      if (synced || navigator.onLine !== false) {
-        await refreshAll();
-      }
-      return synced;
-    } finally {
-      syncing = false;
-    }
+  function handleSync() {
+    return syncFeedsAndRefresh({
+      isSyncing: () => syncing,
+      setSyncing: (value) => {
+        syncing = value;
+      },
+      sync: syncFeeds,
+      refresh: refreshAll,
+    });
   }
 </script>
 
@@ -359,6 +353,13 @@
     />
     {#snippet actions()}
       {#if activeCategory}
+        <a
+          href={categoryFeedTokensHref}
+          data-get-category-feed-url
+          class="btn preset-tonal no-underline"
+        >
+          Get feed URL
+        </a>
         <a href="/feeds" class="btn preset-tonal no-underline">
           Manage feeds
         </a>

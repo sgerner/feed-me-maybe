@@ -8,12 +8,18 @@
   import StreamHeader from '#lib/components/StreamHeader.svelte';
   import FeedToolbar from '#lib/components/FeedToolbar.svelte';
   import type { ArticleSort } from '#lib/constants/article-sort.ts';
+  import {
+    evaluateCategorySortSnapshot,
+    resolveDefaultArticleSort,
+    subscribePrivateDataCleared,
+    syncFeedsAndRefresh,
+  } from '#lib/client/stream-offline-state.ts';
   import { syncFeeds } from '#lib/feeds.ts';
   import {
     hasSyntheticOfflineFallback,
-    OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
     shouldIgnoreStaleOfflineFallback,
   } from '#lib/offline/index.ts';
+  import { buildTokensSettingsHref } from '#lib/syndication.ts';
   import {
     buildCategorySearchHref,
     buildCategoryStreamHref,
@@ -50,10 +56,9 @@
   let activeNextCursor = $state<string | null | undefined>(undefined);
   let activePage = $state(1);
   const defaultArticleSort = $derived<ArticleSort>(
-    pageStore.data?.globalSettings?.defaultArticleSort === 'newest' ||
-      pageStore.data?.globalSettings?.defaultArticleSort === 'oldest'
-      ? pageStore.data.globalSettings.defaultArticleSort
-      : 'ranked',
+    resolveDefaultArticleSort(
+      pageStore.data?.globalSettings?.defaultArticleSort,
+    ),
   );
   let activeCategory = $state(untrack(() => pageData.category || ''));
   let activeSort = $state<ArticleSort>(
@@ -63,6 +68,15 @@
   const isPageFallback = $derived(hasSyntheticOfflineFallback(pageData));
   const hasLiveSnapshot = $derived(activeSnapshotAt > 0);
   const currentSort = $derived<ArticleSort>(activeSort);
+  const categoryFeedTokensHref = $derived(
+    activeCategory
+      ? buildTokensSettingsHref({
+          stream: 'category',
+          category: activeCategory,
+          sort: currentSort !== 'newest' ? currentSort : null,
+        })
+      : '/settings/tokens',
+  );
   const loadMoreSearchParams = $derived.by(() => {
     const params: Record<string, string> = {
       snapshotAt: String(
@@ -85,31 +99,38 @@
   let lastLoadedArticles: Article[] | null = null;
   let lastViewKey = '';
 
-  $effect(() => {
-    const incomingCategory = pageData.category || '';
-    const incomingSort: ArticleSort = pageData.sort || defaultArticleSort;
-    const viewKey = `${incomingCategory}:${incomingSort}`;
-    if (isPageFallback && (hasLiveSnapshot || articles.length > 0)) {
-      const urlCategory =
-        pageStore.url.searchParams.get('category')?.trim() || '';
-      const rawUrlSort = pageStore.url.searchParams.get('sort');
-      const urlSort: ArticleSort =
-        rawUrlSort === 'ranked' ||
-        rawUrlSort === 'newest' ||
-        rawUrlSort === 'oldest'
-          ? rawUrlSort
-          : rawUrlSort === 'latest'
-            ? 'newest'
-            : defaultArticleSort;
-      if (incomingCategory !== urlCategory || incomingSort !== urlSort) {
-        return;
-      }
+  function resetSnapshotState(
+    options: { clearLastLoaded?: boolean } = {},
+  ): void {
+    activeSnapshotAt = 0;
+    activeSnapshotRevision = undefined;
+    activeInitialHasMore = false;
+    activeNextCursor = null;
+    activePage = 1;
+    if (options.clearLastLoaded) {
+      lastLoadedArticles = null;
     }
-    const viewChanged = lastViewKey !== '' && viewKey !== lastViewKey;
-    lastViewKey = viewKey;
-    activeCategory = incomingCategory;
-    activeSort = incomingSort;
-    if (loadedArticles === lastLoadedArticles && !viewChanged) return;
+    articles = [];
+  }
+
+  $effect(() => {
+    const decision = evaluateCategorySortSnapshot({
+      category: pageData.category,
+      sort: pageData.sort,
+      defaultSort: defaultArticleSort,
+      isFallback: isPageFallback,
+      recoveredCount: articles.length,
+      getSearchParams: () => pageStore.url.searchParams,
+      lastViewKey,
+      loadedArticles,
+      lastLoadedArticles,
+      hasLiveSnapshot,
+    });
+    if (!decision) return;
+    lastViewKey = decision.viewKey;
+    activeCategory = decision.category;
+    activeSort = decision.sort;
+    if (decision.skip) return;
     lastLoadedArticles = loadedArticles;
     if (!isPageFallback) {
       activeSnapshotAt = pageData.snapshotAt;
@@ -123,43 +144,21 @@
     if (
       shouldIgnoreStaleOfflineFallback({
         isFallback: true,
-        viewChanged,
+        viewChanged: decision.viewChanged,
         hasLiveSnapshot,
         recoveredCount: articles.length,
       })
     ) {
       return;
     }
-    activeSnapshotAt = 0;
-    activeSnapshotRevision = undefined;
-    activeInitialHasMore = false;
-    activeNextCursor = null;
-    activePage = 1;
-    articles = [];
+    resetSnapshotState();
   });
 
-  $effect(() => {
-    if (typeof window === 'undefined') return;
-    const handlePrivateDataCleared = () => {
-      activeSnapshotAt = 0;
-      activeSnapshotRevision = undefined;
-      activeInitialHasMore = false;
-      activeNextCursor = null;
-      activePage = 1;
-      lastLoadedArticles = null;
-      articles = [];
-    };
-    window.addEventListener(
-      OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
-      handlePrivateDataCleared,
-    );
-    return () => {
-      window.removeEventListener(
-        OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
-        handlePrivateDataCleared,
-      );
-    };
-  });
+  $effect(() =>
+    subscribePrivateDataCleared(() => {
+      resetSnapshotState({ clearLastLoaded: true });
+    }),
+  );
 
   function setCategoryUnreadMode(unreadOnly: boolean) {
     if (!activeCategory || !unreadOnly) return;
@@ -174,18 +173,15 @@
       reset: false,
     });
   }
-  async function handleSync() {
-    if (syncing) return false;
-    syncing = true;
-    try {
-      const synced = await syncFeeds();
-      if (synced || navigator.onLine !== false) {
-        await refreshAll();
-      }
-      return synced;
-    } finally {
-      syncing = false;
-    }
+  function handleSync() {
+    return syncFeedsAndRefresh({
+      isSyncing: () => syncing,
+      setSyncing: (value) => {
+        syncing = value;
+      },
+      sync: syncFeeds,
+      refresh: refreshAll,
+    });
   }
 </script>
 
@@ -235,6 +231,13 @@
     />
     {#snippet actions()}
       {#if activeCategory}
+        <a
+          href={categoryFeedTokensHref}
+          data-get-category-feed-url
+          class="btn preset-tonal no-underline"
+        >
+          Get feed URL
+        </a>
         <a href="/feeds" class="btn preset-tonal no-underline">
           Manage feeds
         </a>

@@ -2,21 +2,18 @@ import type { RequestHandler } from './$types';
 import {
   getWebhooks,
   retryFailedWebhookDeliveries,
-  WebhookNotFoundError,
 } from '#lib/server/webhooks.ts';
+import {
+  requireWebhookSessionAndParamId,
+  webhookErrorResponse,
+} from '#lib/server/webhook-http.ts';
 
 export const POST: RequestHandler = async ({ params, locals }) => {
-  if (!locals.sessionId) {
-    return Response.json({ error: 'Unauthorized' }, { status: 401 });
-  }
-
-  const id = params.id?.trim();
-  if (!id) {
-    return Response.json({ error: 'webhook id is required' }, { status: 400 });
-  }
+  const auth = requireWebhookSessionAndParamId(locals, params);
+  if (auth.error) return auth.error;
 
   try {
-    const result = await retryFailedWebhookDeliveries(id);
+    const result = await retryFailedWebhookDeliveries(auth.id);
     if (!result.ok && result.retried === 0 && result.error) {
       return Response.json(
         {
@@ -32,17 +29,9 @@ export const POST: RequestHandler = async ({ params, locals }) => {
       webhooks: getWebhooks(),
     });
   } catch (err) {
-    if (err instanceof WebhookNotFoundError) {
-      return Response.json({ error: err.message }, { status: 404 });
-    }
-    return Response.json(
-      {
-        error:
-          err instanceof Error
-            ? err.message
-            : 'Failed to retry failed webhook deliveries',
-      },
-      { status: 500 },
-    );
+    return webhookErrorResponse(err, {
+      allowNotFound: true,
+      fallbackMessage: 'Failed to retry failed webhook deliveries',
+    });
   }
 };

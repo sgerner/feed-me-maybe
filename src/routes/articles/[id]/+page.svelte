@@ -34,9 +34,11 @@
     type ShortcutShellContext,
   } from '#lib/utils/keyboard-shortcuts.ts';
   import {
+    cancelSpeechSynthesisSafely,
     clampSpeechRate,
     clearActiveSpeechBlockState,
     clearReaderMediaSession,
+    createReaderSpeechUtterance,
     DEFAULT_SPEECH_AUTO_ADVANCE,
     DEFAULT_SPEECH_RATE,
     extractReaderSpeechBlocks,
@@ -50,20 +52,18 @@
     getAvailableSpeechVoices,
     groupSpeechVoicesByLanguage,
     isScrollViewportAtCompletion,
+    isSpeechPreferenceStorageEvent,
     MAX_SPEECH_RATE,
     MIN_SPEECH_RATE,
     READER_SPEECH_DESCRIPTION_ID,
     readStoredSpeechAutoAdvance,
+    readStoredSpeechPreferences,
     readStoredSpeechRate,
     readStoredSpeechVoice,
     resolveReaderSpeechShortcut,
-    resolveSpeechVoice,
     setActiveSpeechBlockState,
-    SPEECH_AUTO_ADVANCE_STORAGE_KEY,
     SPEECH_PREFERENCES_CHANGED_EVENT,
     SPEECH_RATE_STEP,
-    SPEECH_RATE_STORAGE_KEY,
-    SPEECH_VOICE_STORAGE_KEY,
     syncReaderMediaSession,
     syncSelectElementValue,
     writeStoredSpeechAutoAdvance,
@@ -122,10 +122,13 @@
     computeSpeechComfortBottomLimit,
     createReadingProgressCache,
     createScrollFrameCoalescer,
-    escapeCssIdent,
+    extractReaderLinkFragment,
     filterReaderOutlineHeadings,
     findReaderFragmentTarget,
+    focusOutlineHeadingLink,
     getReaderScrollBehavior,
+    getUnmodifiedPrimaryClickTarget,
+    hasNonCollapsedTextSelection,
     hasReachedSavedReadThreshold,
     hasDetourMovedManually,
     openClosedDetailsAncestors,
@@ -166,13 +169,16 @@
   } from '#lib/offline/state.ts';
   import { getCachedOfflineGlobalSettings } from '#lib/offline/store.ts';
   import {
+    applyMutationToCachedArticle,
     cacheArticles,
     enqueueOfflineMutation,
     getCachedArticles,
     getOfflineMutations,
+    isTransientHttpStatus,
     OFFLINE_ARTICLES_CHANGED_EVENT,
     OFFLINE_OUTBOX_CHANGE_EVENT,
     type OfflineArticle,
+    type OfflineReadingCheckpoint,
   } from '#lib/offline/index.ts';
   import {
     applyUpgradedReaderContent,
@@ -1000,6 +1006,22 @@
     return null;
   }
 
+  function queueOfflineReadingCheckpoint(
+    articleId: string,
+    checkpoint: OfflineReadingCheckpoint,
+  ): void {
+    const scope = offlineScope();
+    const snapshot =
+      articleId === article.id ? (article as OfflineArticle) : undefined;
+    void enqueueOfflineMutation(scope, {
+      articleId,
+      type: 'reading_checkpoint',
+      checkpoint,
+      queuedAt: checkpoint.updatedAt,
+      ...(snapshot ? { articleSnapshot: snapshot } : {}),
+    }).catch(() => undefined);
+  }
+
   function flushReadingCheckpoint(options: { keepalive?: boolean } = {}): void {
     const payload = pendingCheckpointPayload;
     pendingCheckpointPayload = null;
@@ -1008,25 +1030,50 @@
       checkpointSaveTimer = null;
     }
     if (!payload) return;
-    if (payload.articleId === article.id && !saved) return;
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-      return;
-    }
     const signature = `${payload.articleId}:${payload.ratio.toFixed(3)}:${payload.headingId ?? ''}`;
     if (signature === lastSentCheckpointSignature) return;
     lastSentCheckpointSignature = signature;
+    const checkpoint: OfflineReadingCheckpoint = {
+      ratio: payload.ratio,
+      headingId: payload.headingId,
+      headingText: payload.headingText,
+      updatedAt: Date.now(),
+    };
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      queueOfflineReadingCheckpoint(payload.articleId, checkpoint);
+      return;
+    }
+    const scope = offlineScope();
     void fetchWithCsrf('/api/interactions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         articleId: payload.articleId,
         type: 'reading_checkpoint',
-        ratio: payload.ratio,
-        headingId: payload.headingId,
-        headingText: payload.headingText,
+        ratio: checkpoint.ratio,
+        headingId: checkpoint.headingId,
+        headingText: checkpoint.headingText,
+        updatedAt: checkpoint.updatedAt,
       }),
       ...(options.keepalive ? { keepalive: true } : {}),
-    }).catch(() => undefined);
+    })
+      .then((res) => {
+        if (res.ok) {
+          void applyMutationToCachedArticle(
+            scope,
+            payload.articleId,
+            'reading_checkpoint',
+            { checkpoint },
+          ).catch(() => undefined);
+          return;
+        }
+        if (isTransientHttpStatus(res.status)) {
+          queueOfflineReadingCheckpoint(payload.articleId, checkpoint);
+        }
+      })
+      .catch(() => {
+        queueOfflineReadingCheckpoint(payload.articleId, checkpoint);
+      });
   }
 
   function scheduleReadingCheckpointSave(
@@ -1164,8 +1211,8 @@
         checkpointDismissedForId = currentArticleId;
         resumeCheckpoint = null;
       }
+      scheduleReadingCheckpointSave(currentArticleId, currentRatio, main);
       if (saved) {
-        scheduleReadingCheckpointSave(currentArticleId, currentRatio, main);
         if (
           !read &&
           autoMarkedReadForId !== currentArticleId &&
@@ -1235,12 +1282,26 @@
     );
     if (!scrolledToHash) {
       const savedProgress = readingProgressCache.get(targetArticleId);
+      const cachedArticleCheckpoint: ReadingCheckpointData | null =
+        article.id === targetArticleId &&
+        typeof (article as OfflineArticle).reading_progress_ratio === 'number'
+          ? {
+              ratio: (article as OfflineArticle).reading_progress_ratio!,
+              headingId:
+                (article as OfflineArticle).reading_checkpoint_heading_id ??
+                null,
+              headingText:
+                (article as OfflineArticle).reading_checkpoint_heading_text ??
+                null,
+              updatedAt:
+                (article as OfflineArticle).reading_checkpoint_updated_at ?? 0,
+            }
+          : null;
       const serverCheckpoint =
         article.id === targetArticleId
-          ? (pageData.readingCheckpoint ?? null)
+          ? (pageData.readingCheckpoint ?? cachedArticleCheckpoint)
           : null;
       if (
-        saved &&
         isReaderMode &&
         checkpointDismissedForId !== targetArticleId &&
         shouldShowResumeCheckpointBanner(serverCheckpoint, savedProgress)
@@ -2572,24 +2633,16 @@
     };
 
     const syncSpeechPreferencesFromStorage = (event?: Event) => {
-      if (
-        event &&
-        'key' in event &&
-        (event as StorageEvent).key !== null &&
-        (event as StorageEvent).key !== SPEECH_RATE_STORAGE_KEY &&
-        (event as StorageEvent).key !== SPEECH_VOICE_STORAGE_KEY &&
-        (event as StorageEvent).key !== SPEECH_AUTO_ADVANCE_STORAGE_KEY
-      ) {
+      if (!isSpeechPreferenceStorageEvent(event)) {
         return;
       }
-      const nextRate = readStoredSpeechRate();
-      const nextVoice = readStoredSpeechVoice();
-      const nextAutoAdvance = readStoredSpeechAutoAdvance();
+      const nextPrefs = readStoredSpeechPreferences();
       const rateOrVoiceChanged =
-        nextRate !== speechRate || nextVoice !== preferredVoiceURI;
-      speechRate = nextRate;
-      preferredVoiceURI = nextVoice;
-      speechAutoAdvance = nextAutoAdvance;
+        nextPrefs.rate !== speechRate ||
+        nextPrefs.preferredVoiceURI !== preferredVoiceURI;
+      speechRate = nextPrefs.rate;
+      preferredVoiceURI = nextPrefs.preferredVoiceURI;
+      speechAutoAdvance = nextPrefs.autoAdvance;
       if (
         !rateOrVoiceChanged ||
         speechState === 'idle' ||
@@ -2602,13 +2655,7 @@
       } else if (speechState === 'paused') {
         clearSpeechResumeTimer();
         speechSessionToken += 1;
-        if ('speechSynthesis' in window) {
-          try {
-            window.speechSynthesis.cancel();
-          } catch {
-            // Ignore synthesis cancel errors.
-          }
-        }
+        cancelSpeechSynthesisSafely();
       }
     };
 
@@ -3081,13 +3128,7 @@
 
     speechSessionToken += 1;
     clearSpeechResumeTimer();
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      try {
-        window.speechSynthesis.cancel();
-      } catch {
-        // Ignore browser synthesis teardown errors.
-      }
-    }
+    cancelSpeechSynthesisSafely();
     speechState = 'idle';
     speechBlocks = [];
     currentSpeechBlockIndex = 0;
@@ -3164,33 +3205,19 @@
       forceScroll: options.forceScroll,
     });
 
-    const utterance = new SpeechSynthesisUtterance(block.text);
-    utterance.rate = speechRate;
-    const voices =
-      availableVoices.length > 0 ? availableVoices : getAvailableSpeechVoices();
-    if (voices.length > 0 && availableVoices.length === 0) {
-      availableVoices = voices;
-    }
-    const langAttr = block.element?.closest('[lang]')?.getAttribute('lang');
-    const chosenVoice = resolveSpeechVoice(voices, {
+    const { utterance, voices } = createReaderSpeechUtterance({
+      text: block.text,
+      rate: speechRate,
+      voices: availableVoices,
       preferredVoiceURI,
-      blockLang: langAttr,
+      blockElement: block.element,
       articleLang:
         articleContentEl?.getAttribute('lang') ??
         readerArticleEl?.getAttribute('lang') ??
         null,
-      documentLang:
-        typeof document !== 'undefined' ? document.documentElement.lang : null,
     });
-    if (chosenVoice) {
-      utterance.voice = chosenVoice;
-    }
-    const effectiveLang =
-      langAttr ||
-      chosenVoice?.lang ||
-      (typeof document !== 'undefined' ? document.documentElement.lang : '');
-    if (effectiveLang) {
-      utterance.lang = effectiveLang;
+    if (voices.length > 0 && availableVoices.length === 0) {
+      availableVoices = voices;
     }
 
     utterance.onstart = () => {
@@ -3241,7 +3268,7 @@
       addToast('Text-to-speech playback stopped unexpectedly', 'info');
     };
 
-    window.speechSynthesis.cancel();
+    cancelSpeechSynthesisSafely();
     window.speechSynthesis.speak(utterance);
   }
 
@@ -3408,9 +3435,7 @@
     } else {
       clearSpeechResumeTimer();
       speechSessionToken += 1;
-      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-        window.speechSynthesis.cancel();
-      }
+      cancelSpeechSynthesisSafely();
       currentSpeechBlockIndex = targetIndex;
       highlightSpeechBlock(targetIndex, { scroll: true });
       pausedSpeechStatus = formatPausedSpeechStatus(
@@ -3509,13 +3534,7 @@
     } else if (speechState === 'paused') {
       clearSpeechResumeTimer();
       speechSessionToken += 1;
-      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-        try {
-          window.speechSynthesis.cancel();
-        } catch {
-          // Ignore synthesis cancel errors.
-        }
-      }
+      cancelSpeechSynthesisSafely();
     }
   }
 
@@ -3543,9 +3562,7 @@
     } else if (speechState === 'paused') {
       clearSpeechResumeTimer();
       speechSessionToken += 1;
-      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-        window.speechSynthesis.cancel();
-      }
+      cancelSpeechSynthesisSafely();
     }
   }
 
@@ -3965,17 +3982,7 @@
       (typeof document !== 'undefined'
         ? document.getElementById('reader-outline-list')
         : null);
-    if (!listEl) return;
-    const preferredLink = preferredHeadingId
-      ? listEl.querySelector<HTMLElement>(
-          `a[href="#${escapeCssIdent(preferredHeadingId)}"]`,
-        )
-      : null;
-    const targetLink =
-      preferredLink ??
-      listEl.querySelector<HTMLElement>('a[aria-current="location"]') ??
-      listEl.querySelector<HTMLElement>('a[href]');
-    targetLink?.focus({ preventScroll: true });
+    focusOutlineHeadingLink(listEl, preferredHeadingId);
   }
 
   async function toggleOutline(
@@ -4457,22 +4464,7 @@
     if (!container) return;
 
     const onReaderClick = (event: MouseEvent) => {
-      if (
-        event.defaultPrevented ||
-        event.button !== 0 ||
-        event.metaKey ||
-        event.ctrlKey ||
-        event.shiftKey ||
-        event.altKey
-      ) {
-        return;
-      }
-      const target =
-        event.target instanceof Element
-          ? event.target
-          : event.target instanceof Node
-            ? event.target.parentElement
-            : null;
+      const target = getUnmodifiedPrimaryClickTarget(event);
       const anchor = target?.closest<HTMLAnchorElement>('a[href]');
       if (anchor) {
         if (anchor.closest('[aria-label="Table of contents"]')) return;
@@ -4493,12 +4485,10 @@
           }
         }
 
-        const rawHref = anchor.getAttribute('href')?.trim();
-        const fragment = extractSameDocumentFragment(
-          rawHref,
-          article.url,
-          article.archive_url ?? undefined,
-        );
+        const fragment = extractReaderLinkFragment(anchor, {
+          baseUrl: article.url,
+          archiveUrl: article.archive_url,
+        });
         if (fragment === null) return;
 
         event.preventDefault();
@@ -4514,22 +4504,10 @@
         !isReaderMode ||
         speechState === 'idle' ||
         speechBlocks.length === 0 ||
-        !target
+        !target ||
+        hasNonCollapsedTextSelection()
       ) {
         return;
-      }
-      if (
-        typeof window !== 'undefined' &&
-        typeof window.getSelection === 'function'
-      ) {
-        const selection = window.getSelection();
-        if (
-          selection &&
-          !selection.isCollapsed &&
-          selection.toString().trim() !== ''
-        ) {
-          return;
-        }
       }
       const clickedIndex = findClickedSpeechBlockIndex(speechBlocks, target, {
         root: container,
