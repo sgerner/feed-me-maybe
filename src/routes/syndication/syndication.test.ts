@@ -413,28 +413,32 @@ describe('outbound syndication feeds (RSS 2.0, Atom 1.0, JSON Feed 1.1) and cond
 
   it('honors unread=1 and sort (oldest, newest, ranked) on /syndication/saved.* streams and URL builders', async () => {
     const { createReadToken } = await import('#lib/server/auth/tokens.ts');
-    const { buildSyndicationPath, buildTokensSettingsHref } =
+    const { buildSyndicationUrl, buildTokensSettingsHref } =
       await import('#lib/syndication.ts');
 
     expect(
-      buildSyndicationPath({
+      buildSyndicationUrl('https://x.test', {
         stream: 'saved',
         format: 'rss',
         unread: true,
         sort: 'oldest',
         token: 'fmm_sample',
       }),
-    ).toBe('/syndication/saved.rss?unread=1&sort=oldest&token=fmm_sample');
+    ).toBe(
+      'https://x.test/syndication/saved.rss?unread=1&sort=oldest&token=fmm_sample',
+    );
 
     expect(
-      buildSyndicationPath({
+      buildSyndicationUrl('https://x.test', {
         stream: 'category',
         format: 'atom',
         category: 'Systems',
         unread: true,
         sort: 'ranked',
       }),
-    ).toBe('/syndication/category.atom?category=Systems&unread=1&sort=ranked');
+    ).toBe(
+      'https://x.test/syndication/category.atom?category=Systems&unread=1&sort=ranked',
+    );
 
     expect(
       buildTokensSettingsHref({

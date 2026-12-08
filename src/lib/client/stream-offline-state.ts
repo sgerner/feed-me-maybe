@@ -16,7 +16,7 @@ export type ReconcilableArticle = {
   reading_progress_ratio?: number | null;
   reading_checkpoint_heading_id?: string | null;
   reading_checkpoint_heading_text?: string | null;
-  reading_checkpoint_updated_at?: string | null;
+  reading_checkpoint_updated_at?: number | null;
 };
 
 /**
