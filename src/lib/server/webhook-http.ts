@@ -41,14 +41,14 @@ export function webhookNotFoundResponse(err: unknown): Response | null {
   return null;
 }
 
-export function webhookSafeFetchResponse(err: unknown): Response | null {
+function webhookSafeFetchResponse(err: unknown): Response | null {
   if (err instanceof SafeFetchError) {
     return Response.json({ error: err.message, field: 'url' }, { status: 400 });
   }
   return null;
 }
 
-export function webhookValidationResponse(err: unknown): Response | null {
+function webhookValidationResponse(err: unknown): Response | null {
   if (err instanceof WebhookValidationError) {
     return Response.json(
       { error: err.message, field: err.field },

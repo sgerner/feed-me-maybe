@@ -38,17 +38,7 @@ import {
   type JobRecord,
 } from '#lib/server/feed/job-queue.ts';
 import { wakePoller } from '#lib/server/poller.ts';
-import {
-  buildArticleWebhookPayload,
-  type ArticleWebhookPayload,
-  type WebhookFeedMetadata,
-} from '#lib/server/webhook-payload.ts';
-
-export {
-  buildArticleWebhookPayload,
-  type ArticleWebhookPayload,
-  type WebhookFeedMetadata,
-};
+import { buildArticleWebhookPayload } from '#lib/server/webhook-payload.ts';
 
 const REBIND_WILDCARD_REGEX =
   /(?:^|\.)(\d{1,3}[.-]\d{1,3}[.-]\d{1,3}[.-]\d{1,3})\.(?:nip\.io|sslip\.io|xip\.io)$/i;
@@ -103,7 +93,7 @@ export class WebhookValidationError extends Error {
   }
 }
 
-export class WebhookDeliveryError extends Error {
+class WebhookDeliveryError extends Error {
   readonly permanent: boolean;
   readonly status: number | null;
   readonly durationMs: number;
@@ -135,7 +125,7 @@ function logSafeWebhookTarget(value: string): string {
   }
 }
 
-export function normalizeWebhookHeaders(
+function normalizeWebhookHeaders(
   input: unknown,
 ): Record<string, string> | null {
   if (input === null || input === undefined) return null;
@@ -199,7 +189,7 @@ function safeWebhookHost(value: string): string {
   }
 }
 
-export function normalizeWebhookHeaderPatch(
+function normalizeWebhookHeaderPatch(
   input: unknown,
 ): Record<string, string | null> {
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
@@ -256,7 +246,7 @@ export function normalizeWebhookHeaderPatch(
   return patch;
 }
 
-export function mergeEncryptedWebhookHeaders(
+function mergeEncryptedWebhookHeaders(
   existingStored: string | null | undefined,
   patchInput: unknown,
   options: { replaceHeaders?: boolean } = {},
@@ -352,7 +342,7 @@ export async function validatePublicUrlWithDns(
   return await assertPublicNetworkUrl(parsed);
 }
 
-export const WEBHOOK_EVENTS = [
+const WEBHOOK_EVENTS = [
   'article.saved',
   'article.manual_save',
   'article.read',
@@ -360,7 +350,7 @@ export const WEBHOOK_EVENTS = [
   'article.ingested',
 ] as const;
 
-export const WEBHOOK_PRESETS = [
+const WEBHOOK_PRESETS = [
   'json',
   'linkding',
   'karakeep',
@@ -370,7 +360,7 @@ export const WEBHOOK_PRESETS = [
 
 export type WebhookPreset = (typeof WEBHOOK_PRESETS)[number];
 
-export function normalizeWebhookPreset(input: unknown): WebhookPreset {
+function normalizeWebhookPreset(input: unknown): WebhookPreset {
   if (input === undefined || input === null || input === '') return 'json';
   if (typeof input !== 'string') {
     throw new WebhookValidationError('Preset must be text.', 'preset');
@@ -397,7 +387,7 @@ function presetAuthScheme(preset: WebhookPreset): 'Token' | 'Bearer' | null {
   return null;
 }
 
-export function normalizeStoredAuthPrefixForPreset(
+function normalizeStoredAuthPrefixForPreset(
   value: string,
   preset: WebhookPreset,
 ): string {
@@ -577,7 +567,7 @@ export function parseWebhookEvents(value: string): string[] {
   }
 }
 
-export type WebhookEventType = (typeof WEBHOOK_EVENTS)[number] | 'webhook.test';
+type WebhookEventType = (typeof WEBHOOK_EVENTS)[number] | 'webhook.test';
 
 export type WebhookEvent = {
   type: WebhookEventType;
@@ -593,7 +583,7 @@ export type WebhookTestResult = {
   error: string | null;
 };
 
-export type WebhookDeliveryStatus =
+type WebhookDeliveryStatus =
   'queued' | 'processing' | 'retrying' | 'delivered' | 'failed';
 
 export type WebhookDeliverySummary = {
@@ -1392,12 +1382,6 @@ export function enqueueWebhookEventsBatch(
     deliveryIds: outcome.deliveryIds,
     errors: outcome.blockedFailures.map((item) => item.errorMessage),
   };
-}
-
-export function enqueueWebhookEvent(
-  event: WebhookEvent,
-): EnqueueWebhookEventResult {
-  return enqueueWebhookEventsBatch([event]);
 }
 
 function summarizeSettledDeliveries(
@@ -2629,7 +2613,7 @@ export async function testWebhook(id: string): Promise<WebhookTestResult> {
   }
 }
 
-export type PublicWebhookFailure = {
+type PublicWebhookFailure = {
   message: string;
   failedAt: number;
   event?: string;

@@ -16,7 +16,6 @@ import {
   dispatchWebhookEvent,
   dispatchWebhookEventsBatch,
   deleteWebhook,
-  enqueueWebhookEvent,
   enqueueWebhookEventsBatch,
   getWebhooks,
   reconcileWebhookDeliveries,
@@ -1126,7 +1125,7 @@ describe('Webhooks', () => {
   it('clears stale HTTP metadata on lease expiry, logs terminal lease timeouts, and keeps active failures visible while new deliveries are queued', async () => {
     const db = getDb();
     const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
-    const { enqueueWebhookEvent } = await import('./webhooks');
+    const { enqueueWebhookEventsBatch } = await import('./webhooks');
     try {
       const hookId = await createWebhook('Lease & Masking Hook', WEBHOOK_URL, [
         'article.saved',
@@ -1258,17 +1257,19 @@ describe('Webhooks', () => {
       });
 
       // Enqueueing a new 'queued' delivery (and claiming it as 'processing') must NOT mask the active failure.
-      const nextQueued = enqueueWebhookEvent({
-        type: 'article.saved',
-        timestamp: attempt4Expiry + 5_000,
-        payload: {
-          article: {
-            id: 'queued-successor-art',
-            title: 'Queued Successor Story',
-            url: 'https://example.com/queued-successor',
+      const nextQueued = enqueueWebhookEventsBatch([
+        {
+          type: 'article.saved',
+          timestamp: attempt4Expiry + 5_000,
+          payload: {
+            article: {
+              id: 'queued-successor-art',
+              title: 'Queued Successor Story',
+              url: 'https://example.com/queued-successor',
+            },
           },
         },
-      });
+      ]);
       const nextDeliveryId = nextQueued.deliveryIds[0]!;
       expect(getWebhooks().find((h) => h.id === hookId)).toMatchObject({
         last_error: afterFinalExpiry.error_message,
@@ -1361,18 +1362,20 @@ describe('Webhooks', () => {
         },
       );
 
-      const { enqueueWebhookEvent } = await import('./webhooks');
-      const enqueued = enqueueWebhookEvent({
-        type: 'article.saved',
-        timestamp: 1700000005000,
-        payload: {
-          article: {
-            id: 'pre-enqueue-art',
-            title: 'Pre-Enqueue Check',
-            url: 'https://example.com/pre-enqueue',
+      const { enqueueWebhookEventsBatch } = await import('./webhooks');
+      const enqueued = enqueueWebhookEventsBatch([
+        {
+          type: 'article.saved',
+          timestamp: 1700000005000,
+          payload: {
+            article: {
+              id: 'pre-enqueue-art',
+              title: 'Pre-Enqueue Check',
+              url: 'https://example.com/pre-enqueue',
+            },
           },
         },
-      });
+      ]);
 
       // Unreadable hooks fail BEFORE enqueueing into `jobs`; only the healthy sibling is queued.
       expect(enqueued.queued).toBe(1);
@@ -1578,18 +1581,20 @@ describe('Webhooks', () => {
         },
       );
 
-      const { enqueueWebhookEvent } = await import('./webhooks');
-      const leaseEnqueue = enqueueWebhookEvent({
-        type: 'article.saved',
-        timestamp: baseNow + 200_000,
-        payload: {
-          article: {
-            id: 'lease-guard-art',
-            title: 'Lease Guard Article',
-            url: 'https://example.com/lease-guard',
+      const { enqueueWebhookEventsBatch } = await import('./webhooks');
+      const leaseEnqueue = enqueueWebhookEventsBatch([
+        {
+          type: 'article.saved',
+          timestamp: baseNow + 200_000,
+          payload: {
+            article: {
+              id: 'lease-guard-art',
+              title: 'Lease Guard Article',
+              url: 'https://example.com/lease-guard',
+            },
           },
         },
-      });
+      ]);
       const leaseDeliveryId = leaseEnqueue.deliveryIds[0]!;
       const stalledRun = runDueJobs({
         now: baseNow + 200_000,
@@ -1677,17 +1682,19 @@ describe('Webhooks', () => {
       });
 
       const reclaimTime = baseNow + 500_000;
-      const reclaimEnqueue = enqueueWebhookEvent({
-        type: 'article.saved',
-        timestamp: reclaimTime,
-        payload: {
-          article: {
-            id: 'reclaim-guard-art',
-            title: 'Reclaim Guard Article',
-            url: 'https://example.com/reclaim-guard',
+      const reclaimEnqueue = enqueueWebhookEventsBatch([
+        {
+          type: 'article.saved',
+          timestamp: reclaimTime,
+          payload: {
+            article: {
+              id: 'reclaim-guard-art',
+              title: 'Reclaim Guard Article',
+              url: 'https://example.com/reclaim-guard',
+            },
           },
         },
-      });
+      ]);
       const reclaimDeliveryId = reclaimEnqueue.deliveryIds[0]!;
       const stalledReclaimRun = runDueJobs({
         now: reclaimTime,
@@ -1771,18 +1778,20 @@ describe('Webhooks', () => {
         },
       );
 
-      const { enqueueWebhookEvent } = await import('./webhooks');
-      const enqueuedRunning = enqueueWebhookEvent({
-        type: 'article.manual_save',
-        timestamp: 1700000100000,
-        payload: {
-          article: {
-            id: 'running-art',
-            title: 'In-Flight Replay Story',
-            url: 'https://example.com/in-flight',
+      const { enqueueWebhookEventsBatch } = await import('./webhooks');
+      const enqueuedRunning = enqueueWebhookEventsBatch([
+        {
+          type: 'article.manual_save',
+          timestamp: 1700000100000,
+          payload: {
+            article: {
+              id: 'running-art',
+              title: 'In-Flight Replay Story',
+              url: 'https://example.com/in-flight',
+            },
           },
         },
-      });
+      ]);
       const runningDeliveryId = enqueuedRunning.deliveryIds[0]!;
       const initialJobId = db
         .prepare('SELECT job_id FROM webhook_deliveries WHERE id = ?')
@@ -2394,7 +2403,7 @@ describe('Webhooks', () => {
     const db = getDb();
     const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
     const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
-    const { enqueueWebhookEvent } = await import('./webhooks');
+    const { enqueueWebhookEventsBatch } = await import('./webhooks');
     const { getNextQueuedJobAt } = await import('./feed/job-queue');
     const { pollFeeds, startPolling, stopPolling } = await import('./poller');
 
@@ -2456,18 +2465,20 @@ describe('Webhooks', () => {
       ).run(baseNow + 500, retryDeliveryId);
 
       // 2. Enqueue an initial delivery interrupted mid-flight ('processing', attempts = 1)
-      const interruptedInitial = enqueueWebhookEvent({
-        type: 'article.saved',
-        idempotencyKey: 'article.saved:restart-initial-art',
-        timestamp: baseNow + 1_000,
-        payload: {
-          article: {
-            id: 'restart-initial-art',
-            title: 'Interrupted Initial Story',
-            url: 'https://example.com/restart-initial',
+      const interruptedInitial = enqueueWebhookEventsBatch([
+        {
+          type: 'article.saved',
+          idempotencyKey: 'article.saved:restart-initial-art',
+          timestamp: baseNow + 1_000,
+          payload: {
+            article: {
+              id: 'restart-initial-art',
+              title: 'Interrupted Initial Story',
+              url: 'https://example.com/restart-initial',
+            },
           },
         },
-      });
+      ]);
       const interruptedInitialId = interruptedInitial.deliveryIds[0]!;
       const interruptedInitialJobId = db
         .prepare('SELECT job_id FROM webhook_deliveries WHERE id = ?')
@@ -2485,18 +2496,20 @@ describe('Webhooks', () => {
       ).run(baseNow + 1_000, interruptedInitialId);
 
       // 3. Enqueue an unclaimed queued delivery right before shutdown
-      const unclaimedQueued = enqueueWebhookEvent({
-        type: 'article.saved',
-        idempotencyKey: 'article.saved:restart-queued-art',
-        timestamp: baseNow + 1_500,
-        payload: {
-          article: {
-            id: 'restart-queued-art',
-            title: 'Unclaimed Queued Story',
-            url: 'https://example.com/restart-queued',
+      const unclaimedQueued = enqueueWebhookEventsBatch([
+        {
+          type: 'article.saved',
+          idempotencyKey: 'article.saved:restart-queued-art',
+          timestamp: baseNow + 1_500,
+          payload: {
+            article: {
+              id: 'restart-queued-art',
+              title: 'Unclaimed Queued Story',
+              url: 'https://example.com/restart-queued',
+            },
           },
         },
-      });
+      ]);
       const unclaimedQueuedId = unclaimedQueued.deliveryIds[0]!;
 
       // 4. Simulate server restart via startPolling():
@@ -2687,18 +2700,20 @@ describe('Webhooks', () => {
             releaseInFlight = resolve;
           }),
       );
-      const { enqueueWebhookEvent } = await import('./webhooks');
-      const inFlightEnqueued = enqueueWebhookEvent({
-        type: 'article.saved',
-        timestamp: 1700010005000,
-        payload: {
-          article: {
-            id: 'inflight-disable-art',
-            title: 'Inflight Disable Story',
-            url: 'https://example.com/inflight-disable',
+      const { enqueueWebhookEventsBatch } = await import('./webhooks');
+      const inFlightEnqueued = enqueueWebhookEventsBatch([
+        {
+          type: 'article.saved',
+          timestamp: 1700010005000,
+          payload: {
+            article: {
+              id: 'inflight-disable-art',
+              title: 'Inflight Disable Story',
+              url: 'https://example.com/inflight-disable',
+            },
           },
         },
-      });
+      ]);
       const inFlightId = inFlightEnqueued.deliveryIds[0]!;
       const runPromise = runDueJobs({
         maxJobs: 4,
@@ -3232,11 +3247,13 @@ describe('Webhooks', () => {
       expect(fetchMock).toHaveBeenCalledTimes(2);
 
       // Single-event helpers remain compatible
-      const singleQueued = enqueueWebhookEvent({
-        type: 'article.saved',
-        timestamp: 1_700_100_020_000,
-        payload: { article: { id: 'art-single', title: 'Single' } },
-      });
+      const singleQueued = enqueueWebhookEventsBatch([
+        {
+          type: 'article.saved',
+          timestamp: 1_700_100_020_000,
+          payload: { article: { id: 'art-single', title: 'Single' } },
+        },
+      ]);
       expect(singleQueued.queued).toBe(1);
       await runDueJobs({ maxJobs: 10, types: [WEBHOOK_DELIVER_JOB_TYPE] });
     } finally {

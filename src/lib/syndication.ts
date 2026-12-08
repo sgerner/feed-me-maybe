@@ -50,7 +50,7 @@ export function normalizeSyndicationFormat(
   return null;
 }
 
-export function buildSyndicationPath(options: SyndicationUrlOptions): string {
+function buildSyndicationPath(options: SyndicationUrlOptions): string {
   const format: SyndicationFormat = options.format ?? 'rss';
   const params = new URLSearchParams();
 

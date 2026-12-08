@@ -5,8 +5,8 @@ import {
 } from '#lib/server/auth/session.ts';
 
 export const CSRF_COOKIE_NAME = 'feed-me-maybe-csrf';
-export const CSRF_HEADER_NAME = 'x-csrf-token';
-export const CSRF_MAX_AGE_SECONDS = 24 * 60 * 60;
+const CSRF_HEADER_NAME = 'x-csrf-token';
+const CSRF_MAX_AGE_SECONDS = 24 * 60 * 60;
 export const OFFLINE_PROTOCOL_HEADER = 'x-offline-protocol';
 export const OFFLINE_PROTOCOL_VERSION = 'v1';
 
