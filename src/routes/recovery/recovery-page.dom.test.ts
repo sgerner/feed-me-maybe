@@ -14,7 +14,9 @@ import {
 import RecoveryPageComponent from './+page.svelte';
 
 vi.mock('$app/navigation', () => ({
-  beforeNavigate: () => {},
+  beforeNavigate: (cb: (nav: { to?: { url: URL } | null }) => void) => {
+    globalThis.__recoveryPageTestMocks?.beforeNavigateCallbacks?.push(cb);
+  },
   goto: (...args: unknown[]) =>
     globalThis.__recoveryPageTestMocks?.goto(...args),
   invalidate: (...args: unknown[]) =>
@@ -205,6 +207,7 @@ type RecoveryPageMocks = {
   addToast: Mock<(...args: any[]) => any>;
   goto: Mock<(...args: any[]) => any>;
   invalidate: Mock<(...args: any[]) => any>;
+  beforeNavigateCallbacks?: Array<(nav: { to?: { url: URL } | null }) => void>;
   redirectToLoginOnUnauthorized: Mock<(...args: any[]) => any>;
   page: {
     url: URL;
@@ -2587,5 +2590,141 @@ describe('/recovery +page.svelte restores beyond the 100-item cached slice', () 
 
     expect(checkbox!.getAttribute('aria-disabled')).toBe('false');
     expect(dom.document.activeElement).toBe(checkbox);
+  });
+
+  it('resets #main-content scroll before goto while preserving snapshot scrollTop, and falls back to openCachedArticle or error toast on silent-drop goto rejections', async () => {
+    const item = makeRecoveryArticle(1);
+    const beforeNavigateCallbacks: Array<
+      (nav: { to?: { url: URL } | null }) => void
+    > = [];
+    mocks.beforeNavigateCallbacks = beforeNavigateCallbacks;
+
+    mocks.fetchWithCsrf.mockImplementation(async (input: string) => {
+      if (input.startsWith('/api/article-state/recovery')) {
+        return new Response(
+          JSON.stringify({
+            articles: [item],
+            nextCursor: null,
+            reasonCounts: {
+              actionable: 1,
+              all: 1,
+              preference_model: 0,
+              manual_hide: 1,
+              rejected: 0,
+              hide_on_open: 0,
+            },
+            feeds: [
+              {
+                id: 'feed-alpha',
+                title: 'Alpha Tech',
+                enabled: true,
+                count: 1,
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      throw new Error(`Unexpected fetch: ${input}`);
+    });
+
+    dom.document.body.innerHTML =
+      '<main id="main-content"><div id="app"></div></main>';
+    const mainEl = dom.document.getElementById('main-content') as HTMLElement;
+    const target = dom.document.getElementById('app')!;
+    const openCachedArticle = vi.fn().mockResolvedValue(undefined);
+
+    let observedScrollDuringGoto: { top: number; left: number } | null = null;
+    let shouldRejectGoto = false;
+    mocks.goto.mockImplementation(async (href: string) => {
+      observedScrollDuringGoto = {
+        top: mainEl.scrollTop,
+        left: mainEl.scrollLeft,
+      };
+      for (const cb of beforeNavigateCallbacks) {
+        cb({ to: { url: new URL(href, 'http://localhost') } });
+      }
+      if (shouldRejectGoto) {
+        throw new Error('Failed to fetch /articles/rec-1/__data.json');
+      }
+    });
+
+    mountedInstance = svelteClient.mount(RecoveryPageComponent, {
+      target,
+      context: new Map<unknown, unknown>([
+        ['refreshFeedSidebar', vi.fn()],
+        ['openCachedArticle', openCachedArticle],
+      ]),
+    }) as Record<string, unknown>;
+    await flushUi();
+
+    const articleLink = target.querySelector(
+      `a[href^="/articles/${item.id}"]`,
+    ) as HTMLAnchorElement;
+    expect(articleLink).not.toBeNull();
+
+    const dispatchPrimaryClick = (el: HTMLElement) => {
+      const clickEvent = new dom.Event('click', {
+        bubbles: true,
+        cancelable: true,
+      });
+      Object.defineProperty(clickEvent, 'button', { value: 0 });
+      el.dispatchEvent(clickEvent);
+    };
+
+    // 1) Successful navigation resets #main-content scrollTop/scrollLeft to 0 before goto while preserving snapshot scrollTop
+    mainEl.scrollTop = 360;
+    mainEl.scrollLeft = 10;
+    dispatchPrimaryClick(articleLink);
+    await flushUi();
+
+    expect(observedScrollDuringGoto).toEqual({ top: 0, left: 0 });
+    expect(openCachedArticle).not.toHaveBeenCalled();
+    const savedSnap = JSON.parse(
+      sessionStorage.getItem('feed-me-maybe:recovery-snapshot:/recovery')!,
+    ) as { scrollTop: number; awaitingReaderReturn: boolean };
+    expect(savedSnap.scrollTop).toBe(360);
+    expect(savedSnap.awaitingReaderReturn).toBe(true);
+
+    // 2) Silent drop: goto rejects -> restores scroll offsets and opens cached article modal
+    shouldRejectGoto = true;
+    mainEl.scrollTop = 290;
+    mainEl.scrollLeft = 14;
+    dispatchPrimaryClick(articleLink);
+    await flushUi();
+
+    expect(mainEl.scrollTop).toBe(290);
+    expect(mainEl.scrollLeft).toBe(14);
+    expect(openCachedArticle).toHaveBeenCalledTimes(1);
+    expect(openCachedArticle.mock.calls[0]?.[0]).toMatchObject({
+      id: item.id,
+    });
+
+    await svelteClient.unmount(mountedInstance);
+    mountedInstance = null;
+
+    // 3) Silent drop without openCachedArticle -> restores scroll offsets and shows error toast
+    beforeNavigateCallbacks.length = 0;
+    target.innerHTML = '';
+    mountedInstance = svelteClient.mount(RecoveryPageComponent, {
+      target,
+      context: new Map<unknown, unknown>([['refreshFeedSidebar', vi.fn()]]),
+    }) as Record<string, unknown>;
+    await flushUi();
+
+    mainEl.scrollTop = 215;
+    mainEl.scrollLeft = 5;
+    const linkNoModal = target.querySelector(
+      `a[href^="/articles/${item.id}"]`,
+    ) as HTMLAnchorElement;
+    dispatchPrimaryClick(linkNoModal);
+    await flushUi();
+
+    expect(mainEl.scrollTop).toBe(215);
+    expect(mainEl.scrollLeft).toBe(5);
+    expect(mocks.addToast).toHaveBeenCalledWith(
+      'Could not open article offline',
+      'error',
+    );
   });
 });

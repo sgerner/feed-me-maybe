@@ -691,9 +691,18 @@ function mergeArticleWithPrevious(
         ? previous.body_origin
         : null;
   }
+  const nextAiSummary =
+    typeof incoming.ai_summary === 'string' && incoming.ai_summary.trim()
+      ? incoming.ai_summary
+      : typeof previous?.ai_summary === 'string' && previous.ai_summary.trim()
+        ? previous.ai_summary
+        : incoming.ai_summary !== undefined
+          ? incoming.ai_summary
+          : previous?.ai_summary;
   return {
     ...withExtra,
     content: nextContent,
+    ...(nextAiSummary !== undefined ? { ai_summary: nextAiSummary } : {}),
     ...(nextBodyOrigin !== undefined ? { body_origin: nextBodyOrigin } : {}),
     ...(savedAt !== undefined ? { saved_at: savedAt } : {}),
     ...(hideReason !== undefined ? { hide_reason: hideReason } : {}),
@@ -848,6 +857,7 @@ function hasCachedArticleChanged(
     previous.title !== next.title ||
     (previous.author ?? null) !== (next.author ?? null) ||
     (previous.summary ?? null) !== (next.summary ?? null) ||
+    (previous.ai_summary ?? null) !== (next.ai_summary ?? null) ||
     (previous.content ?? null) !== (next.content ?? null) ||
     (previous.body_origin ?? null) !== (next.body_origin ?? null) ||
     (previous.image_url ?? null) !== (next.image_url ?? null) ||
@@ -1017,11 +1027,44 @@ function sortArticles(a: CachedArticle, b: CachedArticle): number {
   return bDate - aDate || b.updatedAt - a.updatedAt || a.id.localeCompare(b.id);
 }
 
+function getSavedSortTimestamp(article: CachedArticle): number {
+  return (
+    article.saved_at ??
+    article.updated_at ??
+    article.fetched_at ??
+    article.updatedAt
+  );
+}
+
+function sortSavedArticlesByRank(a: CachedArticle, b: CachedArticle): number {
+  const aScore = getArticleRankScore(a);
+  const bScore = getArticleRankScore(b);
+  if (aScore !== null || bScore !== null) {
+    const scoreDiff = (bScore ?? -Infinity) - (aScore ?? -Infinity);
+    if (scoreDiff !== 0) return scoreDiff;
+  }
+  const aDate = getSavedSortTimestamp(a);
+  const bDate = getSavedSortTimestamp(b);
+  return bDate - aDate || b.id.localeCompare(a.id);
+}
+
 function compareCachedArticlesBySort(
   a: CachedArticle,
   b: CachedArticle,
   sort: OfflineArticleSort,
+  savedOnly = false,
 ): number {
+  if (savedOnly) {
+    if (sort === 'ranked') {
+      return sortSavedArticlesByRank(a, b);
+    }
+    const aDate = getSavedSortTimestamp(a);
+    const bDate = getSavedSortTimestamp(b);
+    if (sort === 'oldest') {
+      return aDate - bDate || a.id.localeCompare(b.id);
+    }
+    return bDate - aDate || b.id.localeCompare(a.id);
+  }
   if (sort === 'newest') {
     const aDate = a.published_at ?? a.fetched_at ?? a.updatedAt;
     const bDate = b.published_at ?? b.fetched_at ?? b.updatedAt;
@@ -2725,16 +2768,17 @@ export async function getCachedArticles(
 ): Promise<CachedArticle[]> {
   const scope = normalizeOfflineScope(userScope);
   const categoryKey = normalizeCategoryKey(options.category);
-  const sort = options.sort ?? 'ranked';
+  const savedOnly = Boolean(options.savedOnly);
+  const sort = options.sort ?? (savedOnly ? 'newest' : 'ranked');
   const articles = (await getScopedArticles(scope))
     .filter((article) => {
-      if (options.savedOnly && article.saved !== true) return false;
-      if (!options.savedOnly && article.cleared_at != null && !article.saved) {
+      if (savedOnly && article.saved !== true) return false;
+      if (!savedOnly && article.cleared_at != null && !article.saved) {
         return false;
       }
       if (
         options.visibleOnly &&
-        !options.savedOnly &&
+        !savedOnly &&
         !matchesOfflineVisibility(article, {
           category: options.category,
           feedId: options.feedId,
@@ -2755,7 +2799,7 @@ export async function getCachedArticles(
       }
       return true;
     })
-    .sort((a, b) => compareCachedArticlesBySort(a, b, sort));
+    .sort((a, b) => compareCachedArticlesBySort(a, b, sort, savedOnly));
   return options.limit === undefined
     ? articles
     : articles.slice(0, Math.max(0, options.limit));
@@ -5821,12 +5865,11 @@ async function reconcileCachedFeedMap(
       const isRecoveryItem = isCachedRecoveryCandidate(resolved);
       const isHistoryVisible = matchesOfflineVisibility(resolved, 'history');
       if (action.type === 'clear') {
-        if (
-          isSavedOrProtected ||
-          isHistoryVisible ||
-          resolved.hidden === true ||
-          isRecoveryItem
-        ) {
+        const isReadRetainedRecovery =
+          resolved.read === true &&
+          resolved.cleared_at == null &&
+          (resolved.hidden === true || isRecoveryItem);
+        if (isSavedOrProtected || isHistoryVisible || isReadRetainedRecovery) {
           updated.push(
             makeCachedArticle(
               scope,
@@ -6997,34 +7040,19 @@ export async function applyMutationsToCachedArticles(
       (item) => item.type === 'unsave' && item.rollbackFailedSave,
     );
     let queuedSaveArticleIds = new Set<string>();
-    if (explicitUnsaveIds.size > 0 || hasFailedSaveRollback) {
+    if (hasFailedSaveRollback) {
       const pending = await getAllRecords<OfflineMutation>('outbox');
       if (generation !== clearGeneration) return;
-      if (explicitUnsaveIds.size > 0) {
-        const removedSaveIds = pending
+      queuedSaveArticleIds = new Set(
+        pending
           .filter(
             (mutation) =>
               mutation.scope === scope &&
-              explicitUnsaveIds.has(mutation.articleId) &&
+              !explicitUnsaveIds.has(mutation.articleId) &&
               mutation.type === 'save',
           )
-          .map((mutation) => mutation.id);
-        if (removedSaveIds.length > 0) {
-          await replaceRecords('outbox', [], removedSaveIds);
-        }
-      }
-      if (hasFailedSaveRollback) {
-        queuedSaveArticleIds = new Set(
-          pending
-            .filter(
-              (mutation) =>
-                mutation.scope === scope &&
-                !explicitUnsaveIds.has(mutation.articleId) &&
-                mutation.type === 'save',
-            )
-            .map((mutation) => mutation.articleId),
-        );
-      }
+          .map((mutation) => mutation.articleId),
+      );
     }
     const protectedOnlineSaveKeys = hasFailedSaveRollback
       ? getProtectedOnlineSaveKeys(scope)

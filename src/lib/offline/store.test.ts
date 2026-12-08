@@ -567,6 +567,7 @@ describe('offline article cache', () => {
           title: 'Saved One',
           published_at: 2_000,
           saved: true,
+          saved_at: 2_000,
           feed_category: 'Tech',
         },
         {
@@ -575,6 +576,7 @@ describe('offline article cache', () => {
           title: 'Saved Two',
           published_at: 1_000,
           saved: true,
+          saved_at: 1_000,
           feed_category: 'Design',
         },
       ],
@@ -1715,12 +1717,14 @@ describe('offline article cache', () => {
           url: 'https://example.com/saved-1',
           title: 'Saved Page 1',
           saved: true,
+          saved_at: 2_000,
         },
         {
           id: 'saved-page-2',
           url: 'https://example.com/saved-2',
           title: 'Saved Page 2',
           saved: true,
+          saved_at: 1_000,
         },
       ],
     });
@@ -3665,7 +3669,7 @@ describe('offline article cache', () => {
         feed_category: 'Archived Security',
       });
 
-      // 3. Bulk clear across ['feed-b', 'feed-c'] drops unread unsaved items on feed-c while keeping protected saved items on feed-b and previously hidden recovery items on feed-c
+      // 3. Bulk clear across ['feed-b', 'feed-c'] drops unread unsaved items (including hidden/recovery items) on feed-c while keeping protected saved items on feed-b
       dispatchedEvents.length = 0;
       replaceSpy.mockClear();
       await syncOfflineFeedAction('reader', ['feed-b', 'feed-c'], {
@@ -3680,7 +3684,6 @@ describe('offline article cache', () => {
         'a-recovery-saved',
         'b-auth-blocked-save',
         'b-local-only-saved',
-        'c-recovery-pref',
         'u-unsaved',
       ]);
 
@@ -4434,17 +4437,12 @@ describe('offline article cache', () => {
       expect(item.feed_enabled).toBe(false);
     }
 
-    // 3. Clearing feed-1 drops unread visible items while keeping saved, history, and recovery stories.
+    // 3. Clearing feed-1 evicts unread unsaved visible, hidden, and recovery items
+    // while keeping saved bookmarks and read history stories, matching SQLite clearFeedArticles.
     await reconcileCachedFeed('reader', 'feed-1', { type: 'clear' });
     expect(
       (await getCachedArticles('reader')).map((item) => item.id).sort(),
-    ).toEqual([
-      'f1-hist-open',
-      'f1-hist-plain',
-      'f1-rec-manual',
-      'f1-rec-rejected',
-      'f1-saved',
-    ]);
+    ).toEqual(['f1-hist-open', 'f1-hist-plain', 'f1-saved']);
   });
 
   it('updates cached category briefings across active and paused feeds on rename and deletes cleared category briefings on ungroup', async () => {
@@ -5467,12 +5465,258 @@ describe('offline article cache', () => {
       (await getCachedSavedArticles('reader')).map((item) => item.id),
     ).not.toContain('art-fresh-failed-save');
 
-    // 4. Explicit user 'unsave' still removes the queued 'save' from outbox and sets saved: false
-    await applyMutationToCachedArticle('reader', 'art-queued-save', 'unsave');
-    expect(await getOfflineMutations('reader')).toEqual([]);
+    // 4. Explicit user 'unsave' in store.ts updates cached article state with zero writes to the outbox store,
+    //    leaving both pending and processing 'save' mutations untouched (outbox.ts owns locked outbox writes).
+    const processingSave = {
+      id: 'offline-mutation-processing-save',
+      idempotencyKey: 'idem-processing-save',
+      scope: 'reader',
+      articleId: 'art-processing-save',
+      type: 'save' as const,
+      dedupeKey: 'art-processing-save:save',
+      sequence: 2,
+      queuedAt: Date.now(),
+      attempts: 1,
+      nextAttemptAt: Date.now(),
+      state: 'processing' as const,
+      processingAt: Date.now(),
+    };
+    await cacheArticles('reader', [
+      {
+        id: 'art-processing-save',
+        url: 'https://example.com/art-processing-save',
+        title: 'Processing Offline Save',
+        saved: true,
+      },
+    ]);
+    await memory.putRecords('outbox', [processingSave]);
+    const replaceSpy = vi.spyOn(memory, 'replaceRecords');
+    const putSpy = vi.spyOn(memory, 'putRecords');
+    try {
+      await applyMutationToCachedArticle('reader', 'art-queued-save', 'unsave');
+      await applyMutationToCachedArticle(
+        'reader',
+        'art-processing-save',
+        'unsave',
+      );
+      expect(
+        replaceSpy.mock.calls.filter(([storeName]) => storeName === 'outbox'),
+      ).toEqual([]);
+      expect(
+        putSpy.mock.calls.filter(([storeName]) => storeName === 'outbox'),
+      ).toEqual([]);
+    } finally {
+      replaceSpy.mockRestore();
+      putSpy.mockRestore();
+    }
+    expect(
+      (await getOfflineMutations('reader')).map(
+        (m) => `${m.articleId}:${m.type}:${m.state}`,
+      ),
+    ).toEqual([
+      'art-queued-save:save:pending',
+      'art-processing-save:save:processing',
+    ]);
     expect(
       (await getCachedSavedArticles('reader')).map((item) => item.id),
     ).not.toContain('art-queued-save');
+    expect(
+      (await getCachedSavedArticles('reader')).map((item) => item.id),
+    ).not.toContain('art-processing-save');
+  });
+
+  it('defaults saved queries to newest by saved_at/updated_at/fetched_at, ranks saved read+unread uniformly, and ranks saved unread in streams', async () => {
+    await cacheArticles('reader', [
+      {
+        id: 'saved-read-high-rank-oldest-save',
+        url: 'https://example.com/saved-read-high',
+        title: 'Saved Read High Rank Oldest Save',
+        read: true,
+        saved: true,
+        published_at: 5_000,
+        fetched_at: 1_000,
+        saved_at: 1_000,
+        offline_rank_score: 95,
+      },
+      {
+        id: 'saved-unread-mid-rank-newest-save',
+        url: 'https://example.com/saved-unread-mid',
+        title: 'Saved Unread Mid Rank Newest Save',
+        read: false,
+        saved: true,
+        published_at: 1_000,
+        fetched_at: 2_000,
+        saved_at: 4_000,
+        offline_rank_score: 75,
+      },
+      {
+        id: 'saved-unread-low-rank-updated-fallback',
+        url: 'https://example.com/saved-updated-fallback',
+        title: 'Saved Unread Updated Fallback',
+        read: false,
+        saved: true,
+        published_at: 9_000,
+        fetched_at: 1_500,
+        updated_at: 3_000,
+        saved_at: null,
+        offline_rank_score: 40,
+      },
+      {
+        id: 'saved-read-mid-rank-fetched-fallback',
+        url: 'https://example.com/saved-fetched-fallback',
+        title: 'Saved Read Fetched Fallback',
+        read: true,
+        saved: true,
+        published_at: 8_000,
+        fetched_at: 2_000,
+        updated_at: null,
+        saved_at: null,
+        offline_rank_score: 60,
+      },
+      {
+        id: 'unsaved-unread-top',
+        url: 'https://example.com/unsaved-top',
+        title: 'Unsaved Unread Top',
+        read: false,
+        saved: false,
+        published_at: 2_000,
+        fetched_at: 2_000,
+        offline_rank_score: 85,
+      },
+      {
+        id: 'unsaved-unread-bottom',
+        url: 'https://example.com/unsaved-bottom',
+        title: 'Unsaved Unread Bottom',
+        read: false,
+        saved: false,
+        published_at: 6_000,
+        fetched_at: 6_000,
+        offline_rank_score: 50,
+      },
+    ]);
+
+    // Default getCachedSavedArticles and getCachedArticles({ savedOnly: true }) use newest by saved_at -> updated_at -> fetched_at
+    const defaultSavedIds = [
+      'saved-unread-mid-rank-newest-save',
+      'saved-unread-low-rank-updated-fallback',
+      'saved-read-mid-rank-fetched-fallback',
+      'saved-read-high-rank-oldest-save',
+    ];
+    expect(
+      (await getCachedSavedArticles('reader')).map((item) => item.id),
+    ).toEqual(defaultSavedIds);
+    expect(
+      (await getCachedArticles('reader', { savedOnly: true })).map(
+        (item) => item.id,
+      ),
+    ).toEqual(defaultSavedIds);
+    expect(
+      (
+        await getCachedArticles('reader', { savedOnly: true, sort: 'newest' })
+      ).map((item) => item.id),
+    ).toEqual(defaultSavedIds);
+
+    // oldest orders ascending by saved_at -> updated_at -> fetched_at
+    expect(
+      (
+        await getCachedArticles('reader', { savedOnly: true, sort: 'oldest' })
+      ).map((item) => item.id),
+    ).toEqual([...defaultSavedIds].reverse());
+
+    // ranked on savedOnly orders uniformly by offline_rank_score without unread-first grouping
+    expect(
+      (
+        await getCachedArticles('reader', { savedOnly: true, sort: 'ranked' })
+      ).map((item) => item.id),
+    ).toEqual([
+      'saved-read-high-rank-oldest-save',
+      'saved-unread-mid-rank-newest-save',
+      'saved-read-mid-rank-fetched-fallback',
+      'saved-unread-low-rank-updated-fallback',
+    ]);
+
+    // Stream sorting (savedOnly: false, unreadOnly: true) ranks saved unread alongside unsaved unread by offline_rank_score
+    expect(
+      (
+        await getCachedArticles('reader', {
+          visibleOnly: true,
+          unreadOnly: true,
+          sort: 'ranked',
+        })
+      ).map((item) => item.id),
+    ).toEqual([
+      'unsaved-unread-top',
+      'saved-unread-mid-rank-newest-save',
+      'unsaved-unread-bottom',
+      'saved-unread-low-rank-updated-fallback',
+    ]);
+  });
+
+  it('preserves cached ai_summary across subsequent metadata merges and stays compatible with records omitting ai_summary', async () => {
+    // 1. Legacy record without ai_summary remains readable without adding an unexpected field
+    await cacheArticles('reader', [
+      {
+        id: 'art-legacy-no-summary',
+        url: 'https://example.com/legacy',
+        title: 'Legacy Cached Article',
+      },
+    ]);
+    const legacy = (await getCachedArticles('reader')).find(
+      (item) => item.id === 'art-legacy-no-summary',
+    );
+    expect(legacy).toBeDefined();
+    expect(legacy?.ai_summary).toBeUndefined();
+
+    // 2. Article cached with ai_summary retains it when later merged with an incoming record omitting or nulling ai_summary
+    await cacheArticles('reader', [
+      {
+        id: 'art-with-summary',
+        url: 'https://example.com/with-summary',
+        title: 'Summarized Article',
+        ai_summary: 'First cached AI summary.',
+      },
+    ]);
+
+    await cacheArticles('reader', [
+      {
+        id: 'art-with-summary',
+        url: 'https://example.com/with-summary',
+        title: 'Summarized Article',
+        read: true,
+      },
+    ]);
+    let merged = (await getCachedArticles('reader')).find(
+      (item) => item.id === 'art-with-summary',
+    );
+    expect(merged?.ai_summary).toBe('First cached AI summary.');
+    expect(merged?.read).toBe(true);
+
+    await cacheArticles('reader', [
+      {
+        id: 'art-with-summary',
+        url: 'https://example.com/with-summary',
+        title: 'Summarized Article',
+        ai_summary: null,
+      },
+    ]);
+    merged = (await getCachedArticles('reader')).find(
+      (item) => item.id === 'art-with-summary',
+    );
+    expect(merged?.ai_summary).toBe('First cached AI summary.');
+
+    // 3. New regenerated non-empty ai_summary replaces the previous summary
+    await cacheArticles('reader', [
+      {
+        id: 'art-with-summary',
+        url: 'https://example.com/with-summary',
+        title: 'Summarized Article',
+        ai_summary: 'Regenerated AI summary.',
+      },
+    ]);
+    merged = (await getCachedArticles('reader')).find(
+      (item) => item.id === 'art-with-summary',
+    );
+    expect(merged?.ai_summary).toBe('Regenerated AI summary.');
   });
 
   it('enforces articleBodyBytes in trimArticles by stripping content from lower-priority pools before dropping records', async () => {

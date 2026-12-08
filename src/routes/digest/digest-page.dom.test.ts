@@ -17,6 +17,7 @@ import { getOfflineMutations } from '#lib/offline/outbox.ts';
 import {
   cacheArticles,
   cacheDigest,
+  getCachedArticles,
   getCachedDigests,
   persistOfflineGlobalSettings,
 } from '#lib/offline/store.ts';
@@ -44,18 +45,25 @@ vi.mock('$app/state', () => ({
 vi.mock('$app/navigation', () => ({
   goto: async (href: string | URL, opts?: { shallow?: boolean }) => {
     const str = String(href);
-    globalThis.__digestPageBridge!.gotoCalls.push(str);
+    const bridge = globalThis.__digestPageBridge!;
+    bridge.gotoCalls.push(str);
+    if (bridge.gotoHandler) {
+      await bridge.gotoHandler(str, opts);
+      return;
+    }
     const nextUrl = new URL(str, 'http://localhost');
     if (opts && opts.shallow) {
-      globalThis.__digestPageBridge!.page.shallow = { url: nextUrl };
+      bridge.page.shallow = { url: nextUrl };
     } else {
-      globalThis.__digestPageBridge!.page.shallow = null;
-      globalThis.__digestPageBridge!.page.url = nextUrl;
+      bridge.page.shallow = null;
+      bridge.page.url = nextUrl;
     }
   },
   invalidate: async () => {},
   refreshAll: async () => {},
-  beforeNavigate: () => {},
+  beforeNavigate: (cb: (nav: { to?: { url: URL } | null }) => void) => {
+    globalThis.__digestPageBridge?.beforeNavigateCallbacks.push(cb);
+  },
 }));
 
 vi.mock('#lib/feeds.ts', async (importOriginal) => {
@@ -185,6 +193,8 @@ interface DigestPageBridge {
   };
   syncFeeds: Mock<(...args: any[]) => any>;
   gotoCalls: string[];
+  gotoHandler?: (href: string, opts?: { shallow?: boolean }) => Promise<void>;
+  beforeNavigateCallbacks: Array<(nav: { to?: { url: URL } | null }) => void>;
 }
 
 declare global {
@@ -986,9 +996,19 @@ describe('Calm Daily Briefing consolidated client controls, snapshots, offline b
       pageData?: Record<string, unknown>;
       ssrData?: Record<string, unknown>;
       buildContext?: (mod: ClientBundleModule) => Map<unknown, unknown>;
+      gotoHandler?: (
+        href: string,
+        opts?: { shallow?: boolean },
+      ) => Promise<void>;
+      initialSessionStorage?: Record<string, string>;
     } = {},
   ) {
     const dom = installLinkedomDom();
+    if (options.initialSessionStorage) {
+      for (const [k, v] of Object.entries(options.initialSessionStorage)) {
+        dom.sessionStorage.setItem(k, v);
+      }
+    }
     cleanupFns.push(() => dom.restore());
 
     const bridge: DigestPageBridge = {
@@ -1007,6 +1027,8 @@ describe('Calm Daily Briefing consolidated client controls, snapshots, offline b
       },
       syncFeeds: vi.fn().mockResolvedValue(undefined),
       gotoCalls: [],
+      gotoHandler: options.gotoHandler,
+      beforeNavigateCallbacks: [],
     };
     globalThis.__digestPageBridge = bridge;
 
@@ -4372,5 +4394,595 @@ describe('Calm Daily Briefing consolidated client controls, snapshots, offline b
     );
 
     await ctx.unmountPage();
+  });
+
+  it('persists only the real online triage mutation to IndexedDB, rolls back failed saves using previousSnapshot, and uses previousSnapshot for offline undo fallback', async () => {
+    const now = 1_700_000_000_000;
+    const dislikedStory = makeDigestArticle(
+      'art-dislike',
+      'feed-alpha',
+      'Alpha Systems',
+      'Story to Dislike',
+      96,
+      now,
+    );
+    const hiddenStory = makeDigestArticle(
+      'art-hide',
+      'feed-beta',
+      'Beta Policy',
+      'Story to Hide',
+      94,
+      now - 1_000,
+    );
+    const savedStory: DigestArticle = {
+      ...makeDigestArticle(
+        'art-unsave',
+        'feed-gamma',
+        'Gamma Research',
+        'Story to Unsave',
+        92,
+        now - 2_000,
+      ),
+      saved: 1,
+    };
+    const readStory = makeDigestArticle(
+      'art-read',
+      'feed-delta',
+      'Delta Labs',
+      'Story to Toggle Read',
+      90,
+      now - 3_000,
+    );
+    const likedStory: DigestArticle = {
+      ...makeDigestArticle(
+        'art-unlike',
+        'feed-epsilon',
+        'Epsilon Press',
+        'Story to Unlike',
+        88,
+        now - 4_000,
+      ),
+      thumbs_up: 1,
+    };
+    const failedSaveStory = makeDigestArticle(
+      'art-fail-save',
+      'feed-zeta',
+      'Zeta News',
+      'Story Whose Save Fails',
+      86,
+      now - 5_000,
+    );
+    const offlineUndoStory: DigestArticle = {
+      ...makeDigestArticle(
+        'art-offline-undo',
+        'feed-eta',
+        'Eta Review',
+        'Liked Story Disliked Then Undone Offline',
+        84,
+        now - 6_000,
+      ),
+      thumbs_up: 1,
+    };
+
+    const allStories = [
+      dislikedStory,
+      hiddenStory,
+      savedStory,
+      readStory,
+      likedStory,
+      failedSaveStory,
+      offlineUndoStory,
+    ];
+
+    const toCachedSeed = (article: DigestArticle) => ({
+      id: article.id,
+      feed_id: article.feed_id,
+      feed_title: article.feed_title,
+      feed_category: article.feed_category,
+      title: article.title,
+      url: article.url,
+      author: article.author,
+      summary: article.summary,
+      published_at: article.published_at,
+      fetched_at: article.fetched_at,
+      read: Boolean(article.read),
+      saved: Boolean(article.saved),
+      hidden: Boolean(article.hidden),
+      hide_reason: null,
+      thumbs_up: Boolean(article.thumbs_up),
+      thumbs_down: Boolean(article.thumbs_down),
+      rejected: Boolean(article.thumbs_down),
+      rank_score: article.rank_score,
+    });
+
+    await cacheArticles('reader', allStories.map(toCachedSeed));
+
+    const triageBriefing = makeBriefingFixture({
+      generatedAt: now,
+      windowDays: 7,
+      headline: 'Online Triage Cache Accuracy Briefing',
+      allArticles: allStories,
+      themes: [],
+      missedStories: [],
+      topStories: allStories.map((article) => ({
+        article,
+        reason: `Reason for ${article.id}.`,
+        status: 'new',
+        sourceCount: 1,
+        relatedArticleIds: [article.id],
+      })),
+      briefing: {
+        headline: 'Online Triage Cache Accuracy Briefing',
+        summary: 'Verifies IndexedDB cache state across triage actions.',
+        topSignal: allStories.map((article) => ({
+          article,
+          reason: `Reason for ${article.id}.`,
+          status: 'new',
+          sourceCount: 1,
+          relatedArticleIds: [article.id],
+        })),
+        worthYourTime: [],
+        whatChanged: [],
+        uncertainty: [],
+      },
+    });
+
+    let opCounter = 0;
+    const ctx = await mountDigestPage(async (url, init) => {
+      if (url.pathname === '/api/article-state') {
+        const parsed = JSON.parse(String(init?.body || '{}')) as {
+          articleId: string;
+          action: string;
+        };
+        if (parsed.articleId === 'art-fail-save' && parsed.action === 'save') {
+          return Response.json({ error: 'Save rejected' }, { status: 400 });
+        }
+        return Response.json({
+          operationId: `op-${++opCounter}`,
+          changes: [{ changed: true }],
+        });
+      }
+      return Response.json(triageBriefing);
+    });
+    await ctx.flushUi();
+
+    const focusStoryAndPress = async (articleId: string, key: string) => {
+      const card = ctx.target.querySelector(
+        `section[aria-labelledby="start-here"] article[data-article-id="${articleId}"]`,
+      ) as HTMLElement | null;
+      expect(card).not.toBeNull();
+      card!.querySelector<HTMLElement>('[data-digest-primary-link]')?.focus();
+      ctx.pressShortcut(key);
+      await ctx.flushUi();
+    };
+
+    const getCachedArticle = async (articleId: string) => {
+      const cachedArticles = await getCachedArticles('reader');
+      return cachedArticles.find((article) => article.id === articleId);
+    };
+
+    // 1. thumbs_down must persist rejection & hide flags and NOT overwrite with thumbs_up
+    await focusStoryAndPress('art-dislike', 'x');
+    const cachedDisliked = await getCachedArticle('art-dislike');
+    expect(cachedDisliked).toMatchObject({
+      id: 'art-dislike',
+      thumbs_down: true,
+      rejected: true,
+      hidden: true,
+      hide_reason: 'rejected',
+      thumbs_up: false,
+    });
+
+    // 2. hide must persist manual_hide and NOT overwrite with thumbs_up
+    await focusStoryAndPress('art-hide', 'h');
+    const cachedHidden = await getCachedArticle('art-hide');
+    expect(cachedHidden).toMatchObject({
+      id: 'art-hide',
+      hidden: true,
+      hide_reason: 'manual_hide',
+      thumbs_up: false,
+    });
+
+    // 3. unsave must clear saved and NOT overwrite with thumbs_up
+    await focusStoryAndPress('art-unsave', 's');
+    const cachedUnsaved = await getCachedArticle('art-unsave');
+    expect(cachedUnsaved).toMatchObject({
+      id: 'art-unsave',
+      saved: false,
+      thumbs_up: false,
+    });
+
+    // 4. read then unread must toggle read flag without setting thumbs_up
+    await focusStoryAndPress('art-read', 'm');
+    expect(await getCachedArticle('art-read')).toMatchObject({
+      id: 'art-read',
+      read: true,
+      thumbs_up: false,
+    });
+    await focusStoryAndPress('art-read', 'm');
+    expect(await getCachedArticle('art-read')).toMatchObject({
+      id: 'art-read',
+      read: false,
+      thumbs_up: false,
+    });
+
+    // 5. unthumbs_up must clear thumbs_up and NOT overwrite it back to true
+    await focusStoryAndPress('art-unlike', 'l');
+    expect(await getCachedArticle('art-unlike')).toMatchObject({
+      id: 'art-unlike',
+      thumbs_up: false,
+    });
+
+    // 6. Failed online save must roll back optimistic saved: true using previousSnapshot.saved (false)
+    await focusStoryAndPress('art-fail-save', 's');
+    expect(await getCachedArticle('art-fail-save')).toMatchObject({
+      id: 'art-fail-save',
+      saved: false,
+      thumbs_up: false,
+    });
+
+    // 7. Offline undo fallback after online thumbs_down on a previously liked story
+    //    must use previousSnapshot to enqueue compensating 'thumbs_up' with pre-mutation snapshot
+    await focusStoryAndPress('art-offline-undo', 'x');
+    expect(await getCachedArticle('art-offline-undo')).toMatchObject({
+      id: 'art-offline-undo',
+      thumbs_down: true,
+      rejected: true,
+      hidden: true,
+      thumbs_up: false,
+    });
+
+    const undoToast = [...ctx.mod.getToasts()]
+      .reverse()
+      .find((t) => t.action?.label === 'Undo');
+    expect(undoToast).toBeDefined();
+
+    vi.stubGlobal('navigator', { onLine: false });
+    await undoToast!.action!.run();
+    await ctx.flushUi();
+
+    const outbox = await getOfflineMutations('reader');
+    const undoMutation = outbox.find(
+      (entry) => entry.articleId === 'art-offline-undo',
+    );
+    expect(undoMutation).toBeDefined();
+    expect(undoMutation?.type).toBe('thumbs_up');
+    expect(await getCachedArticle('art-offline-undo')).toMatchObject({
+      id: 'art-offline-undo',
+      thumbs_up: true,
+      thumbs_down: false,
+      rejected: false,
+      hidden: false,
+    });
+
+    await ctx.unmountPage();
+  });
+
+  it('resets #main-content scroll before goto and falls back to openOfflineArticleModal (or error toast) on silent-drop goto rejections for both click and keyboard opens', async () => {
+    const fixture = makeBriefingFixture();
+    const openCachedArticle = vi.fn().mockResolvedValue(undefined);
+    let observedScrollDuringGoto: { top: number; left: number } | null = null;
+    let shouldRejectGoto = false;
+
+    const ctx = await mountDigestPage(async () => Response.json(fixture), {
+      buildContext: () =>
+        new Map<unknown, unknown>([['openCachedArticle', openCachedArticle]]),
+      gotoHandler: async (href, opts) => {
+        if (opts?.shallow) return;
+        const main = ctx.document.getElementById('main-content') as HTMLElement;
+        observedScrollDuringGoto = {
+          top: main.scrollTop,
+          left: main.scrollLeft,
+        };
+        for (const cb of ctx.bridge.beforeNavigateCallbacks) {
+          cb({ to: { url: new URL(href, 'http://localhost') } });
+        }
+        if (shouldRejectGoto) {
+          throw new Error('Failed to fetch /articles/art-1/__data.json');
+        }
+      },
+    });
+    await ctx.flushUi();
+
+    const mainEl = ctx.document.getElementById('main-content') as HTMLElement;
+    const storyCard = ctx.target.querySelector(
+      'section[aria-labelledby="start-here"] article[data-article-id="art-1"]',
+    ) as HTMLElement;
+    const storyLink = storyCard.querySelector(
+      'a[href^="/articles/art-1"]',
+    ) as HTMLAnchorElement;
+    expect(storyLink).not.toBeNull();
+
+    // 1) Successful navigation resets #main-content scrollTop/scrollLeft to 0 before goto while preserving scrollTop in the session snapshot
+    mainEl.scrollTop = 340;
+    mainEl.scrollLeft = 12;
+    storyLink.dispatchEvent(
+      new ctx.Event('click', { bubbles: true, cancelable: true }),
+    );
+    await ctx.flushUi();
+
+    expect(observedScrollDuringGoto).toEqual({ top: 0, left: 0 });
+    expect(openCachedArticle).not.toHaveBeenCalled();
+    const savedRaw = ctx.sessionStorage.getItem(
+      'feed-me-maybe:digest-snapshot:7|||',
+    );
+    expect(savedRaw).not.toBeNull();
+    const savedSnap = JSON.parse(savedRaw!) as {
+      scrollTop: number;
+      awaitingReaderReturn: boolean;
+    };
+    expect(savedSnap.scrollTop).toBe(340);
+    expect(savedSnap.awaitingReaderReturn).toBe(true);
+
+    // 2) Silent drop: goto rejects on click -> restores scrollTop/scrollLeft and opens cached modal
+    shouldRejectGoto = true;
+    mainEl.scrollTop = 275;
+    mainEl.scrollLeft = 8;
+    storyLink.dispatchEvent(
+      new ctx.Event('click', { bubbles: true, cancelable: true }),
+    );
+    await ctx.flushUi();
+
+    expect(mainEl.scrollTop).toBe(275);
+    expect(mainEl.scrollLeft).toBe(8);
+    expect(openCachedArticle).toHaveBeenCalledTimes(1);
+    expect(openCachedArticle.mock.calls[0]?.[0]).toMatchObject({
+      id: 'art-1',
+    });
+
+    // 3) Silent drop: goto rejects on keyboard 'o' -> restores scrollTop/scrollLeft and opens cached modal
+    openCachedArticle.mockClear();
+    mainEl.scrollTop = 415;
+    mainEl.scrollLeft = 6;
+    storyCard.focus();
+    storyCard.dispatchEvent(new ctx.Event('focusin', { bubbles: true }));
+    await ctx.flushUi();
+    expect(ctx.triggerShortcut('o')).toBe(true);
+    await ctx.flushUi();
+
+    expect(mainEl.scrollTop).toBe(415);
+    expect(mainEl.scrollLeft).toBe(6);
+    expect(openCachedArticle).toHaveBeenCalledTimes(1);
+    expect(openCachedArticle.mock.calls[0]?.[0]).toMatchObject({
+      id: 'art-1',
+    });
+
+    await ctx.unmountPage();
+
+    // 4) Silent drop without openCachedArticle context -> restores scroll offsets and shows error toast
+    const noModalCtx = await mountDigestPage(
+      async () => Response.json(fixture),
+      {
+        gotoHandler: async (_href, opts) => {
+          if (opts?.shallow) return;
+          throw new Error('Network dropped');
+        },
+      },
+    );
+    await noModalCtx.flushUi();
+
+    const noModalMain = noModalCtx.document.getElementById(
+      'main-content',
+    ) as HTMLElement;
+    noModalMain.scrollTop = 190;
+    noModalMain.scrollLeft = 4;
+    const link = noModalCtx.target.querySelector(
+      'section[aria-labelledby="start-here"] a[href^="/articles/art-1"]',
+    ) as HTMLAnchorElement;
+    link.dispatchEvent(
+      new noModalCtx.Event('click', { bubbles: true, cancelable: true }),
+    );
+    await noModalCtx.flushUi();
+
+    expect(noModalMain.scrollTop).toBe(190);
+    expect(noModalMain.scrollLeft).toBe(4);
+    expect(
+      noModalCtx.mod
+        .getToasts()
+        .some(
+          (t) =>
+            t.type === 'error' &&
+            t.message.includes('Could not open article offline'),
+        ),
+    ).toBe(true);
+
+    await noModalCtx.unmountPage();
+  });
+
+  it('restores Briefing scroll offset, filters, and pagination on reader return without refetching /api/digest, reconciles offline mutations, and ignores mismatched snapshots', async () => {
+    const largeFixture = makeLargePaginationFixture(130);
+    let digestFetches = 0;
+
+    const ctx1 = await mountDigestPage(
+      async (url) => {
+        if (url.pathname === '/api/digest') digestFetches += 1;
+        return Response.json(largeFixture);
+      },
+      {
+        gotoHandler: async (href, opts) => {
+          if (opts?.shallow) return;
+          for (const cb of ctx1.bridge.beforeNavigateCallbacks) {
+            cb({ to: { url: new URL(href, 'http://localhost') } });
+          }
+        },
+      },
+    );
+    await ctx1.flushUi();
+    expect(digestFetches).toBe(1);
+
+    // Expand All included, set search query, and paginate to 2 pages (120 items)
+    const showAllBtn = Array.from(ctx1.target.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.includes('Browse 130'),
+    ) as HTMLButtonElement;
+    expect(showAllBtn).toBeDefined();
+    ctx1.activateButton(showAllBtn);
+    await ctx1.flushUi();
+
+    const searchInput = ctx1.target.querySelector(
+      '#all-included-search',
+    ) as HTMLInputElement;
+    expect(searchInput).not.toBeNull();
+    searchInput.value = 'Included Story';
+    searchInput.dispatchEvent(new ctx1.Event('input', { bubbles: true }));
+    await ctx1.flushUi();
+
+    // Expand to 2 pages under the active search query so includedPagination.key matches
+    const showMoreAfterQuery = Array.from(
+      ctx1.target.querySelectorAll('button'),
+    ).find((btn) =>
+      btn.textContent?.includes('Show 60 more'),
+    ) as HTMLButtonElement;
+    expect(showMoreAfterQuery).toBeDefined();
+    ctx1.activateButton(showMoreAfterQuery);
+    await ctx1.flushUi();
+
+    const countBeforeNav = ctx1.target.querySelectorAll(
+      'section[aria-labelledby="all-included"] article[data-article-id]',
+    ).length;
+    expect(countBeforeNav).toBe(120);
+
+    const main1 = ctx1.document.getElementById('main-content') as HTMLElement;
+    main1.scrollTop = 510;
+
+    // Navigate to reader -> saves snapshot with awaitingReaderReturn: true
+    const articleLink = ctx1.target.querySelector(
+      'section[aria-labelledby="all-included"] a[href^="/articles/art-1"]',
+    ) as HTMLAnchorElement;
+    articleLink.dispatchEvent(
+      new ctx1.Event('click', { bubbles: true, cancelable: true }),
+    );
+    await ctx1.flushUi();
+
+    const snapshotKey = 'feed-me-maybe:digest-snapshot:7|||';
+    const rawSnapshot = ctx1.sessionStorage.getItem(snapshotKey);
+    expect(rawSnapshot).not.toBeNull();
+    const parsedSnapshot = JSON.parse(rawSnapshot!) as {
+      scope: string;
+      queryKey: string;
+      scrollTop: number;
+      showAll: boolean;
+      allQuery: string;
+      awaitingReaderReturn: boolean;
+      includedPagination: { key: string; pages: number };
+    };
+    expect(parsedSnapshot.scope).toBe('reader');
+    expect(parsedSnapshot.queryKey).toBe('7|||');
+    expect(parsedSnapshot.scrollTop).toBe(510);
+    expect(parsedSnapshot.showAll).toBe(true);
+    expect(parsedSnapshot.allQuery).toBe('Included Story');
+    expect(parsedSnapshot.includedPagination.pages).toBe(2);
+    expect(parsedSnapshot.awaitingReaderReturn).toBe(true);
+
+    // Enqueue an offline article update while away in reader (e.g. art-1 saved)
+    await ctx1.mod.cacheArticles('reader', [
+      {
+        ...largeFixture.allArticles[0],
+        saved: true,
+        read: true,
+      },
+    ]);
+
+    await ctx1.unmountPage();
+
+    // Return to /digest with the saved snapshot -> restores without calling /api/digest
+    digestFetches = 0;
+    const ctx2 = await mountDigestPage(
+      async (url) => {
+        if (url.pathname === '/api/digest') digestFetches += 1;
+        return Response.json(largeFixture);
+      },
+      {
+        initialSessionStorage: { [snapshotKey]: rawSnapshot! },
+      },
+    );
+    await ctx2.flushUi();
+
+    expect(digestFetches).toBe(0);
+    const main2 = ctx2.document.getElementById('main-content') as HTMLElement;
+    expect(main2.scrollTop).toBe(510);
+    expect(
+      (ctx2.target.querySelector('#all-included-search') as HTMLInputElement)
+        ?.value,
+    ).toBe('Included Story');
+    expect(
+      ctx2.target.querySelectorAll(
+        'section[aria-labelledby="all-included"] article[data-article-id]',
+      ).length,
+    ).toBe(120);
+
+    // Background offline reconciliation updated art-1 to saved
+    const art1SaveBtn = ctx2.target.querySelector(
+      'section[aria-labelledby="all-included"] article[data-article-id="art-1"] button[aria-pressed]',
+    );
+    expect(art1SaveBtn?.getAttribute('aria-pressed')).toBe('true');
+
+    // Stored snapshot now has awaitingReaderReturn: false so a non-reader reload fetches fresh
+    const postReturnSnap = JSON.parse(
+      ctx2.sessionStorage.getItem(snapshotKey)!,
+    ) as { awaitingReaderReturn: boolean };
+    expect(postReturnSnap.awaitingReaderReturn).toBe(false);
+
+    await ctx2.unmountPage();
+
+    // Mismatched scope ignores snapshot and fetches /api/digest
+    digestFetches = 0;
+    const wrongScopeCtx = await mountDigestPage(
+      async (url) => {
+        if (url.pathname === '/api/digest') digestFetches += 1;
+        return Response.json(largeFixture);
+      },
+      {
+        pageData: { userId: 'different-user' },
+        initialSessionStorage: { [snapshotKey]: rawSnapshot! },
+      },
+    );
+    await wrongScopeCtx.flushUi();
+    expect(digestFetches).toBe(1);
+    await wrongScopeCtx.unmountPage();
+
+    // Mismatched query key (?days=3) ignores snapshot and fetches /api/digest
+    digestFetches = 0;
+    const wrongQueryCtx = await mountDigestPage(
+      async (url) => {
+        if (url.pathname === '/api/digest') digestFetches += 1;
+        return Response.json(makeBriefingFixture({ windowDays: 3 }));
+      },
+      {
+        initialUrl: 'http://localhost/digest?days=3',
+        initialSessionStorage: { [snapshotKey]: rawSnapshot! },
+      },
+    );
+    await wrongQueryCtx.flushUi();
+    expect(digestFetches).toBe(1);
+    await wrongQueryCtx.unmountPage();
+
+    // Also verify activeFeedId and activeClusterFilter restoration from snapshot
+    const clusterSnapshot = JSON.stringify({
+      ...parsedSnapshot,
+      allQuery: '',
+      activeFeedId: 'feed-1',
+      activeFeedTitle: 'Systems Journal',
+      activeClusterFilter: {
+        title: 'Grid Storage',
+        articleIds: ['art-1', 'art-2'],
+      },
+      includedPagination: { key: '', pages: 1 },
+      awaitingReaderReturn: true,
+    });
+    digestFetches = 0;
+    const filterCtx = await mountDigestPage(
+      async (url) => {
+        if (url.pathname === '/api/digest') digestFetches += 1;
+        return Response.json(largeFixture);
+      },
+      {
+        initialSessionStorage: { [snapshotKey]: clusterSnapshot },
+      },
+    );
+    await filterCtx.flushUi();
+    expect(digestFetches).toBe(0);
+    expect(filterCtx.target.textContent).toContain('Cluster: Grid Storage');
+    expect(filterCtx.target.textContent).toContain('Systems Journal');
+    await filterCtx.unmountPage();
   });
 });

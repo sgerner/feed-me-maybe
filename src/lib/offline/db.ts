@@ -23,10 +23,36 @@ export interface OfflineMetaRecord {
 export type OfflineDbRecord =
   OfflineMetaRecord | CachedArticle | CachedDigest | OfflineMutation;
 
+export const OFFLINE_DB_OPEN_BLOCKED_TIMEOUT_MS = 5_000;
+
 let databasePromise: Promise<IDBDatabase | null> | null = null;
 
 function getIndexedDbFactory(): IDBFactory | null {
   return typeof indexedDB === 'undefined' ? null : indexedDB;
+}
+
+function isInvalidStateError(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'name' in error &&
+    error.name === 'InvalidStateError'
+  );
+}
+
+function resetOfflineDatabase(
+  database?: IDBDatabase | null,
+  expectedPromise?: Promise<IDBDatabase | null> | null,
+): void {
+  if (!expectedPromise || databasePromise === expectedPromise) {
+    databasePromise = null;
+  }
+  if (!database) return;
+  try {
+    database.close();
+  } catch {
+    // Ignore close errors on broken database handles.
+  }
 }
 
 function requestResult<T>(request: IDBRequest<T>): Promise<T> {
@@ -92,44 +118,113 @@ export function openOfflineDatabase(): Promise<IDBDatabase | null> {
   }
   if (!factory) return Promise.resolve(null);
 
-  databasePromise = new Promise<IDBDatabase | null>((resolve, reject) => {
+  let openPromise: Promise<IDBDatabase | null> | null = null;
+  let failedSynchronously = false;
+
+  const clearCachedPromise = () => {
+    if (openPromise && databasePromise === openPromise) {
+      databasePromise = null;
+    }
+  };
+
+  openPromise = new Promise<IDBDatabase | null>((resolve, reject) => {
+    let settled = false;
+    let blockedTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const clearBlockedTimer = () => {
+      if (blockedTimer !== null) {
+        clearTimeout(blockedTimer);
+        blockedTimer = null;
+      }
+    };
+
+    const fail = (error: unknown) => {
+      if (settled) return;
+      settled = true;
+      clearBlockedTimer();
+      clearCachedPromise();
+      reject(error);
+    };
+
     let request: IDBOpenDBRequest;
     try {
       request = factory.open(OFFLINE_DB_NAME, OFFLINE_DB_VERSION);
     } catch (error) {
-      databasePromise = null;
-      reject(error);
+      failedSynchronously = true;
+      fail(error);
       return;
     }
 
     request.onupgradeneeded = () => {
+      clearBlockedTimer();
       createStores(request.result);
     };
     request.onsuccess = () => {
       const database = request.result;
+      clearBlockedTimer();
+      if (settled) {
+        try {
+          database.close();
+        } catch {
+          // Ignore close errors on late-resolving open requests.
+        }
+        return;
+      }
+      settled = true;
       database.onversionchange = () => {
-        database.close();
-        databasePromise = null;
+        resetOfflineDatabase(database, openPromise);
       };
       database.onclose = () => {
-        databasePromise = null;
+        clearCachedPromise();
       };
       resolve(database);
     };
     request.onerror = () => {
-      databasePromise = null;
-      reject(request.error || new Error('Unable to open offline storage'));
+      fail(request.error || new Error('Unable to open offline storage'));
     };
     request.onblocked = () => {
-      // A stale tab can hold an older connection open. The existing connection
-      // will close on versionchange; keep the request alive until then.
+      if (settled || blockedTimer !== null) return;
+      blockedTimer = setTimeout(() => {
+        fail(
+          new Error(
+            'Timed out waiting for another tab to release offline storage',
+          ),
+        );
+      }, OFFLINE_DB_OPEN_BLOCKED_TIMEOUT_MS);
     };
   }).catch((error) => {
-    databasePromise = null;
+    clearCachedPromise();
     throw error;
   });
 
-  return databasePromise;
+  if (!failedSynchronously) {
+    databasePromise = openPromise;
+  }
+
+  return openPromise;
+}
+
+async function withOfflineDatabase<T>(
+  fallback: T,
+  operation: (database: IDBDatabase) => Promise<T>,
+): Promise<T> {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const currentPromise = openOfflineDatabase();
+    const database = await currentPromise;
+    if (!database) return fallback;
+    try {
+      return await operation(database);
+    } catch (error) {
+      if (isInvalidStateError(error)) {
+        resetOfflineDatabase(database, currentPromise);
+        if (attempt === 0) {
+          continue;
+        }
+      }
+      throw error;
+    }
+  }
+  return fallback;
 }
 
 export function scopedKey(scope: string, id: string): string {
@@ -152,90 +247,82 @@ export function serverStateWatermarkKey(scope: string): string {
 export async function getMetaValue(
   key: string,
 ): Promise<string | number | undefined> {
-  const database = await openOfflineDatabase();
-  if (!database) return undefined;
-  const transaction = database.transaction('meta', 'readonly');
-  const result = await requestResult<OfflineMetaRecord | undefined>(
-    transaction.objectStore('meta').get(key),
-  );
-  await transactionComplete(transaction);
-  return result?.value;
+  return withOfflineDatabase(undefined, async (database) => {
+    const transaction = database.transaction('meta', 'readonly');
+    const result = await requestResult<OfflineMetaRecord | undefined>(
+      transaction.objectStore('meta').get(key),
+    );
+    await transactionComplete(transaction);
+    return result?.value;
+  });
 }
 
 export async function putMetaValue(
   key: string,
   value: string | number,
 ): Promise<void> {
-  const database = await openOfflineDatabase();
-  if (!database) return;
-  const transaction = database.transaction('meta', 'readwrite');
-  transaction
-    .objectStore('meta')
-    .put({ key, value } satisfies OfflineMetaRecord);
-  await transactionComplete(transaction);
+  await withOfflineDatabase(undefined, async (database) => {
+    const transaction = database.transaction('meta', 'readwrite');
+    transaction
+      .objectStore('meta')
+      .put({ key, value } satisfies OfflineMetaRecord);
+    await transactionComplete(transaction);
+  });
 }
 
 export async function clearOfflineStores(): Promise<void> {
-  const database = await openOfflineDatabase();
-  if (!database) return;
-  try {
-    const transaction = database.transaction(
-      [...OFFLINE_STORE_NAMES],
-      'readwrite',
-    );
-    for (const storeName of OFFLINE_STORE_NAMES) {
-      transaction.objectStore(storeName).clear();
-    }
-    await transactionComplete(transaction);
-  } catch (error) {
-    await Promise.allSettled(
-      OFFLINE_STORE_NAMES.map(async (storeName) => {
-        if (!database.objectStoreNames.contains(storeName)) return;
-        const tx = database.transaction(storeName, 'readwrite');
-        tx.objectStore(storeName).clear();
-        await transactionComplete(tx);
-      }),
-    );
-    databasePromise = null;
+  await withOfflineDatabase(undefined, async (database) => {
     try {
-      database.close();
-    } catch {
-      // Ignore close errors on broken database handles.
+      const transaction = database.transaction(
+        [...OFFLINE_STORE_NAMES],
+        'readwrite',
+      );
+      for (const storeName of OFFLINE_STORE_NAMES) {
+        transaction.objectStore(storeName).clear();
+      }
+      await transactionComplete(transaction);
+    } catch (error) {
+      if (isInvalidStateError(error)) {
+        throw error;
+      }
+      await Promise.allSettled(
+        OFFLINE_STORE_NAMES.map(async (storeName) => {
+          if (!database.objectStoreNames.contains(storeName)) return;
+          const tx = database.transaction(storeName, 'readwrite');
+          tx.objectStore(storeName).clear();
+          await transactionComplete(tx);
+        }),
+      );
+      resetOfflineDatabase(database);
+      throw error;
     }
-    throw error;
-  }
+  });
 }
 
 export async function getAllRecords<T extends OfflineDbRecord>(
   storeName: Exclude<OfflineStoreName, 'meta'>,
 ): Promise<T[]> {
-  const database = await openOfflineDatabase();
-  if (!database) return [];
-  try {
+  return withOfflineDatabase<T[]>([], async (database) => {
     const transaction = database.transaction(storeName, 'readonly');
     const result = await requestResult<T[]>(
       transaction.objectStore(storeName).getAll(),
     );
     await transactionComplete(transaction);
     return result;
-  } catch (error) {
-    if (error instanceof Error && error.name === 'InvalidStateError') {
-      databasePromise = null;
-    }
-    throw error;
-  }
+  });
 }
 
 export async function putRecords(
   storeName: Exclude<OfflineStoreName, 'meta'>,
   records: OfflineDbRecord[],
 ): Promise<void> {
-  const database = await openOfflineDatabase();
-  if (!database || records.length === 0) return;
-  const transaction = database.transaction(storeName, 'readwrite');
-  const store = transaction.objectStore(storeName);
-  for (const record of records) store.put(record);
-  await transactionComplete(transaction);
+  if (records.length === 0) return;
+  await withOfflineDatabase(undefined, async (database) => {
+    const transaction = database.transaction(storeName, 'readwrite');
+    const store = transaction.objectStore(storeName);
+    for (const record of records) store.put(record);
+    await transactionComplete(transaction);
+  });
 }
 
 export async function replaceRecords(
@@ -244,13 +331,13 @@ export async function replaceRecords(
   deleteKeys: IDBValidKey[] = [],
 ): Promise<void> {
   if (records.length === 0 && deleteKeys.length === 0) return;
-  const database = await openOfflineDatabase();
-  if (!database) return;
-  const transaction = database.transaction(storeName, 'readwrite');
-  const store = transaction.objectStore(storeName);
-  for (const key of deleteKeys) store.delete(key);
-  for (const record of records) store.put(record);
-  await transactionComplete(transaction);
+  await withOfflineDatabase(undefined, async (database) => {
+    const transaction = database.transaction(storeName, 'readwrite');
+    const store = transaction.objectStore(storeName);
+    for (const key of deleteKeys) store.delete(key);
+    for (const record of records) store.put(record);
+    await transactionComplete(transaction);
+  });
 }
 
 export const MAX_QUOTA_EVICTION_PASSES = 3;
@@ -330,34 +417,34 @@ export async function commitOutboxBatch(
   sequenceKey: string,
   nextSequence: number,
 ): Promise<void> {
-  const database = await openOfflineDatabase();
-  if (!database) return;
-  const transaction = database.transaction(['outbox', 'meta'], 'readwrite');
-  const outboxStore = transaction.objectStore('outbox');
-  for (const key of deleteKeys) outboxStore.delete(key);
-  for (const record of records) outboxStore.put(record);
-  transaction.objectStore('meta').put({
-    key: sequenceKey,
-    value: nextSequence,
-  } satisfies OfflineMetaRecord);
-  await transactionComplete(transaction);
+  await withOfflineDatabase(undefined, async (database) => {
+    const transaction = database.transaction(['outbox', 'meta'], 'readwrite');
+    const outboxStore = transaction.objectStore('outbox');
+    for (const key of deleteKeys) outboxStore.delete(key);
+    for (const record of records) outboxStore.put(record);
+    transaction.objectStore('meta').put({
+      key: sequenceKey,
+      value: nextSequence,
+    } satisfies OfflineMetaRecord);
+    await transactionComplete(transaction);
+  });
 }
 
 export async function settleOutboxReplay(
   updated: OfflineMutation[],
   removedIds: string[],
 ): Promise<void> {
-  const database = await openOfflineDatabase();
-  if (!database) return;
-  const transaction = database.transaction('outbox', 'readwrite');
-  const store = transaction.objectStore('outbox');
-  for (const id of removedIds) store.delete(id);
-  for (const mutation of updated) {
-    const request = store.get(mutation.id);
-    request.onsuccess = () => {
-      // An action queued during replay may have replaced this mutation.
-      if (request.result) store.put(mutation);
-    };
-  }
-  await transactionComplete(transaction);
+  await withOfflineDatabase(undefined, async (database) => {
+    const transaction = database.transaction('outbox', 'readwrite');
+    const store = transaction.objectStore('outbox');
+    for (const id of removedIds) store.delete(id);
+    for (const mutation of updated) {
+      const request = store.get(mutation.id);
+      request.onsuccess = () => {
+        // An action queued during replay may have replaced this mutation.
+        if (request.result) store.put(mutation);
+      };
+    }
+    await transactionComplete(transaction);
+  });
 }

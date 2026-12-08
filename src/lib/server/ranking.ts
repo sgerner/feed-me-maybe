@@ -419,7 +419,7 @@ export function buildSnapshotVisibleClause(
     if (watermarks?.revisionChanged === false) {
       return {
         sql: `(
-          ${alias}.cleared_at IS NULL
+          (${alias}.cleared_at IS NULL OR ${alias}.cleared_at > ?)
           AND (
             ${alias}.hidden = 0
             OR (${alias}.hidden_at IS NOT NULL AND (
@@ -461,6 +461,7 @@ export function buildSnapshotVisibleClause(
         )`,
         params: [
           snapshotAt,
+          snapshotAt,
           snapshotSecondMs,
           ashId,
           uiId,
@@ -474,7 +475,7 @@ export function buildSnapshotVisibleClause(
 
     return {
       sql: `(
-        ${alias}.cleared_at IS NULL
+        (${alias}.cleared_at IS NULL OR ${alias}.cleared_at > ?)
         AND (
           ${alias}.hidden = 0
           OR (${alias}.hidden_at IS NOT NULL AND ${alias}.hidden_at > ?)
@@ -597,6 +598,7 @@ export function buildSnapshotVisibleClause(
       )`,
       params: [
         snapshotAt,
+        snapshotAt,
         ashId,
         ashId,
         uiId,
@@ -618,7 +620,7 @@ export function buildSnapshotVisibleClause(
 
   return {
     sql: `(
-      ${alias}.cleared_at IS NULL
+      (${alias}.cleared_at IS NULL OR ${alias}.cleared_at > ?)
       AND (
         ${alias}.hidden = 0
         OR (${alias}.hidden_at IS NOT NULL AND (
@@ -658,7 +660,13 @@ export function buildSnapshotVisibleClause(
         ))
       )
     )`,
-    params: [snapshotAt, snapshotSecondMs, snapshotAt, snapshotSecondMs],
+    params: [
+      snapshotAt,
+      snapshotAt,
+      snapshotSecondMs,
+      snapshotAt,
+      snapshotSecondMs,
+    ],
   };
 }
 
@@ -716,7 +724,7 @@ export function buildFeedDiversityCte(
   );
   const windowOrderPrefix = options.windowOrderPrefix ?? '';
   return `${cteName} AS (
-      SELECT a.id, a.feed_id, a.read, a.hidden, COALESCE(a.rejected, 0) AS rejected, a.thumbs_down, a.published_at, a.fetched_at,
+      SELECT a.id, a.feed_id, a.read, a.hidden, a.cleared_at, COALESCE(a.rejected, 0) AS rejected, a.thumbs_down, a.published_at, a.fetched_at,
              ${score} AS rank_score,
              ROW_NUMBER() OVER (
                PARTITION BY ${partitionBy}
@@ -970,7 +978,12 @@ function executeGlobalArticleQuery(
       .all(...queryParams, limit, effectiveOffset) as InternalScoredRow[];
   }
 
-  const postWhereParts = ['hidden = 0', 'thumbs_down = 0', 'rejected = 0'];
+  const postWhereParts = [
+    'hidden = 0',
+    'thumbs_down = 0',
+    'rejected = 0',
+    'cleared_at IS NULL',
+  ];
   const postWhereParams: unknown[] = [];
 
   if (postWindowUnreadOnly) {
@@ -1016,6 +1029,7 @@ function executeGlobalArticleQuery(
       SELECT id,
              read,
              hidden,
+             cleared_at,
              rejected,
              thumbs_down,
              ${effectiveTimestampExpression('')} AS effective_ts,

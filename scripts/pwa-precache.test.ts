@@ -20,6 +20,7 @@ describe('PWA selective precache manifest transforms', () => {
       '/recovery',
       '/feeds',
       '/feeds/[id]',
+      '/articles/[id]',
     ]);
     expect(normalizeSvelteKitPrecacheUrl('client/offline.html')).toBe(
       'offline',
@@ -252,6 +253,8 @@ export const dictionary = {
       '_app/immutable/assets/0.abc.css',
       '_app/immutable/nodes/1.abc.js',
       '_app/immutable/nodes/3.abc.js',
+      '_app/immutable/nodes/4.abc.js',
+      '_app/immutable/assets/4.abc.css',
       '_app/immutable/nodes/5.abc.js',
       '_app/immutable/nodes/6.abc.js',
       '_app/immutable/nodes/7.abc.js',
