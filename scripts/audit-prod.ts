@@ -32,14 +32,30 @@ export interface LockfilePackageEntry {
   optional?: boolean;
   devOptional?: boolean;
   peer?: boolean;
+  inBundle?: boolean;
   license?: string | string[];
   dependencies?: Record<string, string>;
   optionalDependencies?: Record<string, string>;
   peerDependencies?: Record<string, string>;
+  bundleDependencies?: boolean | string[];
+  bundledDependencies?: boolean | string[];
+  inlinedDependencies?: Record<string, string>;
   engines?: Record<string, string> | string[];
   bin?: Record<string, string> | string;
   funding?: unknown;
   [key: string]: unknown;
+}
+
+export interface BuildProductionAuditSetOptions {
+  rootDir?: string;
+}
+
+interface InstalledPackageManifest {
+  dependencies?: Record<string, string>;
+  optionalDependencies?: Record<string, string>;
+  bundleDependencies?: boolean | string[];
+  bundledDependencies?: boolean | string[];
+  inlinedDependencies?: Record<string, string>;
 }
 
 export interface PackageLockManifest {
@@ -192,10 +208,133 @@ function derivePackageNameFromLockfileKey(
     : lockfileKey.slice(lastIdx + marker.length);
 }
 
+const EXACT_SEMVER_RE =
+  /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+
+function isExactSemverVersion(spec: string): boolean {
+  return EXACT_SEMVER_RE.test(spec.trim());
+}
+
+function getAncestorNodeModulesScopes(lockfileKey: string): string[] {
+  const scopes: string[] = [];
+  let current = lockfileKey;
+  scopes.push(`${current}/node_modules`);
+  while (true) {
+    const idx = current.lastIndexOf('/node_modules/');
+    if (idx === -1) break;
+    current = current.slice(0, idx);
+    scopes.push(`${current}/node_modules`);
+  }
+  if (scopes.at(-1) !== 'node_modules') {
+    scopes.push('node_modules');
+  }
+  return scopes;
+}
+
+function resolveDependencyLockfileKey(
+  parentKey: string,
+  depName: string,
+  lockPackages: Record<string, LockfilePackageEntry>,
+): string | null {
+  for (const scope of getAncestorNodeModulesScopes(parentKey)) {
+    const candidate = `${scope}/${depName}`;
+    const entry = lockPackages[candidate];
+    if (entry && typeof entry.version === 'string' && entry.version.trim()) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+function resolveDependencyInSet(
+  parentKey: string,
+  depName: string,
+  keySet: ReadonlySet<string>,
+): string | null {
+  for (const scope of getAncestorNodeModulesScopes(parentKey)) {
+    const candidate = `${scope}/${depName}`;
+    if (keySet.has(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+function extractStringRecord(
+  value: unknown,
+): Record<string, string> | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return undefined;
+  }
+  const result: Record<string, string> = {};
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof entry === 'string' && entry.trim().length > 0) {
+      result[key] = entry.trim();
+    }
+  }
+  return Object.keys(result).length > 0 ? result : undefined;
+}
+
+function extractBundledSpec(value: unknown): boolean | string[] | undefined {
+  if (value === true) return true;
+  if (Array.isArray(value)) {
+    const names = value
+      .filter((entry): entry is string => typeof entry === 'string')
+      .map((entry) => entry.trim())
+      .filter((entry) => entry.length > 0);
+    return names.length > 0 ? names : undefined;
+  }
+  return undefined;
+}
+
+function readInstalledPackageManifest(
+  rootDir: string | undefined,
+  lockfileKey: string,
+  cache: Map<string, InstalledPackageManifest | null>,
+): InstalledPackageManifest | null {
+  if (!rootDir) return null;
+  if (cache.has(lockfileKey)) {
+    return cache.get(lockfileKey) ?? null;
+  }
+
+  const pkgJsonPath = path.resolve(rootDir, lockfileKey, 'package.json');
+  if (!existsSync(pkgJsonPath)) {
+    cache.set(lockfileKey, null);
+    return null;
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(pkgJsonPath, 'utf8'));
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(`Invalid JSON in ${pkgJsonPath}: ${detail}`, {
+      cause: error,
+    });
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    cache.set(lockfileKey, null);
+    return null;
+  }
+
+  const record = parsed as Record<string, unknown>;
+  const manifest: InstalledPackageManifest = {
+    dependencies: extractStringRecord(record.dependencies),
+    optionalDependencies: extractStringRecord(record.optionalDependencies),
+    bundleDependencies: extractBundledSpec(record.bundleDependencies),
+    bundledDependencies: extractBundledSpec(record.bundledDependencies),
+    inlinedDependencies: extractStringRecord(record.inlinedDependencies),
+  };
+  cache.set(lockfileKey, manifest);
+  return manifest;
+}
+
 export function buildProductionAuditSet(
   packageJson: PackageJsonManifest,
   packageLock: PackageLockManifest,
   bundleManifest: BundledPackagesManifest,
+  options: BuildProductionAuditSetOptions = {},
 ): ResolvedProductionAuditSet {
   const lockPackages = packageLock.packages;
   if (!lockPackages || typeof lockPackages !== 'object') {
@@ -238,6 +377,225 @@ export function buildProductionAuditSet(
     externalizedKeySet.add(key);
   }
 
+  const resolvedRootDir = options.rootDir
+    ? path.resolve(options.rootDir)
+    : undefined;
+  const installedManifestCache = new Map<
+    string,
+    InstalledPackageManifest | null
+  >();
+  const synthesizedInlineEntries = new Map<string, LockfilePackageEntry>();
+  const parentDepLinks = new Map<string, Record<string, string>>();
+
+  function recordParentDepLink(
+    parentKey: string,
+    depName: string,
+    depSpec: string,
+    override = false,
+  ): void {
+    let links = parentDepLinks.get(parentKey);
+    if (!links) {
+      links = {};
+      parentDepLinks.set(parentKey, links);
+    }
+    if (override || !(depName in links)) {
+      links[depName] = depSpec;
+    }
+  }
+
+  const inBundleEntries = Object.entries(lockPackages).filter(
+    ([key, entry]) => key !== '' && entry.inBundle === true,
+  );
+
+  const visitedPrebundledMetadata = new Set<string>();
+  const visitedTransitiveRuntime = new Set<string>();
+  const worklist: Array<{ key: string; expandRuntimeDeps: boolean }> = [
+    ...new Set([...externalizedKeySet, ...bundledKeySet]),
+  ]
+    .sort()
+    .map((key) => ({ key, expandRuntimeDeps: false }));
+
+  while (worklist.length > 0) {
+    const item = worklist.shift();
+    if (!item) break;
+    const { key, expandRuntimeDeps } = item;
+
+    const lockEntry = lockPackages[key];
+    if (!lockEntry) continue;
+
+    const installedManifest = readInstalledPackageManifest(
+      resolvedRootDir,
+      key,
+      installedManifestCache,
+    );
+
+    const pkgDeps: Record<string, string> = {
+      ...(lockEntry.dependencies ?? {}),
+      ...(installedManifest?.dependencies ?? {}),
+    };
+    const pkgOptDeps: Record<string, string> = {
+      ...(lockEntry.optionalDependencies ?? {}),
+      ...(installedManifest?.optionalDependencies ?? {}),
+    };
+
+    if (!visitedPrebundledMetadata.has(key)) {
+      visitedPrebundledMetadata.add(key);
+
+      const inlinedDeps: Record<string, string> = {
+        ...(extractStringRecord(lockEntry.inlinedDependencies) ?? {}),
+        ...(installedManifest?.inlinedDependencies ?? {}),
+      };
+
+      for (const [depName, depSpec] of Object.entries(inlinedDeps)) {
+        const resolvedKey = resolveDependencyLockfileKey(
+          key,
+          depName,
+          lockPackages,
+        );
+        const exact = isExactSemverVersion(depSpec);
+        const matchesResolved =
+          resolvedKey !== null &&
+          (!exact || lockPackages[resolvedKey].version === depSpec);
+
+        if (matchesResolved) {
+          bundledKeySet.add(resolvedKey);
+          recordParentDepLink(key, depName, pkgDeps[depName] ?? depSpec);
+          worklist.push({ key: resolvedKey, expandRuntimeDeps: true });
+        } else if (exact) {
+          const nestedKey = `${key}/node_modules/${depName}`;
+          if (!lockPackages[nestedKey]) {
+            synthesizedInlineEntries.set(nestedKey, {
+              version: depSpec,
+              inBundle: true,
+            });
+          }
+          bundledKeySet.add(nestedKey);
+          recordParentDepLink(key, depName, depSpec, true);
+        } else {
+          throw new Error(
+            `Unresolved pre-inlined dependency "${depName}" (${depSpec}) of "${key}" not found in package-lock.json.`,
+          );
+        }
+      }
+
+      const bundleAll =
+        lockEntry.bundleDependencies === true ||
+        lockEntry.bundledDependencies === true ||
+        installedManifest?.bundleDependencies === true ||
+        installedManifest?.bundledDependencies === true;
+
+      const explicitBundledNames = new Set<string>();
+      for (const candidate of [
+        extractBundledSpec(lockEntry.bundleDependencies),
+        extractBundledSpec(lockEntry.bundledDependencies),
+        installedManifest?.bundleDependencies,
+        installedManifest?.bundledDependencies,
+      ]) {
+        if (Array.isArray(candidate)) {
+          for (const name of candidate) {
+            explicitBundledNames.add(name);
+          }
+        }
+      }
+
+      if (bundleAll) {
+        for (const [depName, depRange] of Object.entries(pkgDeps)) {
+          const resolvedKey = resolveDependencyLockfileKey(
+            key,
+            depName,
+            lockPackages,
+          );
+          if (!resolvedKey) {
+            throw new Error(
+              `Unresolved bundled dependency "${depName}" of "${key}" not found in package-lock.json.`,
+            );
+          }
+          bundledKeySet.add(resolvedKey);
+          recordParentDepLink(key, depName, depRange);
+          worklist.push({ key: resolvedKey, expandRuntimeDeps: true });
+        }
+        for (const depName of Object.keys(pkgOptDeps)) {
+          if (depName in pkgDeps) continue;
+          const resolvedKey = resolveDependencyLockfileKey(
+            key,
+            depName,
+            lockPackages,
+          );
+          if (!resolvedKey) continue;
+          bundledKeySet.add(resolvedKey);
+          worklist.push({ key: resolvedKey, expandRuntimeDeps: true });
+        }
+      }
+
+      for (const depName of explicitBundledNames) {
+        const isOptionalOnly = depName in pkgOptDeps && !(depName in pkgDeps);
+        const resolvedKey = resolveDependencyLockfileKey(
+          key,
+          depName,
+          lockPackages,
+        );
+        if (!resolvedKey) {
+          if (isOptionalOnly) continue;
+          throw new Error(
+            `Unresolved bundled dependency "${depName}" of "${key}" not found in package-lock.json.`,
+          );
+        }
+        bundledKeySet.add(resolvedKey);
+        if (depName in pkgDeps) {
+          recordParentDepLink(key, depName, pkgDeps[depName]);
+        }
+        worklist.push({ key: resolvedKey, expandRuntimeDeps: true });
+      }
+
+      const nestedPrefix = `${key}/node_modules/`;
+      for (const [childKey, childEntry] of inBundleEntries) {
+        if (!childKey.startsWith(nestedPrefix)) continue;
+        if (
+          typeof childEntry.version !== 'string' ||
+          !childEntry.version.trim()
+        ) {
+          throw new Error(
+            `Bundled lockfile entry "${childKey}" is missing a resolved version.`,
+          );
+        }
+        bundledKeySet.add(childKey);
+        worklist.push({ key: childKey, expandRuntimeDeps: true });
+      }
+    }
+
+    if (expandRuntimeDeps && !visitedTransitiveRuntime.has(key)) {
+      visitedTransitiveRuntime.add(key);
+
+      for (const [depName, depRange] of Object.entries(pkgDeps)) {
+        const resolvedKey = resolveDependencyLockfileKey(
+          key,
+          depName,
+          lockPackages,
+        );
+        if (!resolvedKey) {
+          throw new Error(
+            `Unresolved transitive dependency "${depName}" of pre-bundled package "${key}" not found in package-lock.json.`,
+          );
+        }
+        bundledKeySet.add(resolvedKey);
+        recordParentDepLink(key, depName, depRange);
+        worklist.push({ key: resolvedKey, expandRuntimeDeps: true });
+      }
+
+      for (const depName of Object.keys(pkgOptDeps)) {
+        if (depName in pkgDeps) continue;
+        const resolvedKey = resolveDependencyLockfileKey(
+          key,
+          depName,
+          lockPackages,
+        );
+        if (!resolvedKey) continue;
+        bundledKeySet.add(resolvedKey);
+        worklist.push({ key: resolvedKey, expandRuntimeDeps: true });
+      }
+    }
+  }
+
   const shippedKeySet = new Set<string>([
     ...externalizedKeySet,
     ...bundledKeySet,
@@ -262,20 +620,28 @@ export function buildProductionAuditSet(
   };
 
   for (const key of shippedLockfileKeys) {
-    const sourceEntry = lockPackages[key];
+    const sourceEntry = synthesizedInlineEntries.get(key) ?? lockPackages[key];
     const clonedEntry: LockfilePackageEntry = structuredClone(sourceEntry);
     delete clonedEntry.dev;
     delete clonedEntry.devOptional;
 
-    if (clonedEntry.dependencies) {
+    const extraLinks = parentDepLinks.get(key);
+    if (clonedEntry.dependencies || extraLinks) {
       const retainedDeps: Record<string, string> = {};
-      for (const [depName, depRange] of Object.entries(
-        clonedEntry.dependencies,
-      )) {
-        const nestedKey = `${key}/node_modules/${depName}`;
-        const hoistedKey = `node_modules/${depName}`;
-        if (shippedKeySet.has(nestedKey) || shippedKeySet.has(hoistedKey)) {
-          retainedDeps[depName] = depRange;
+      if (clonedEntry.dependencies) {
+        for (const [depName, depRange] of Object.entries(
+          clonedEntry.dependencies,
+        )) {
+          if (resolveDependencyInSet(key, depName, shippedKeySet)) {
+            retainedDeps[depName] = depRange;
+          }
+        }
+      }
+      if (extraLinks) {
+        for (const [depName, depRange] of Object.entries(extraLinks)) {
+          if (resolveDependencyInSet(key, depName, shippedKeySet)) {
+            retainedDeps[depName] = depRange;
+          }
         }
       }
       if (Object.keys(retainedDeps).length > 0) {
@@ -349,6 +715,7 @@ export function runProductionAudit(rootDir = process.cwd()): number {
     packageJson,
     packageLock,
     bundleManifest,
+    { rootDir: resolvedRoot },
   );
 
   console.log(
