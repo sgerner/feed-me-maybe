@@ -22,7 +22,10 @@ vi.mock('#lib/server/ai/jev.ts', async (importOriginal) => ({
   ...(await importOriginal<typeof import('#lib/server/ai/jev.ts')>()),
   ...jevMocks,
 }));
-vi.mock('#lib/server/ai/processor.ts', () => aiMocks);
+vi.mock('#lib/server/ai/processor.ts', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('#lib/server/ai/processor.ts')>()),
+  ...aiMocks,
+}));
 
 describe('feed job queue', () => {
   let testDb: TestDbHandle;
@@ -132,7 +135,9 @@ describe('feed job queue', () => {
       processed: 1,
       completed: 1,
     });
-    expect(aiMocks.processArticle).toHaveBeenCalledWith('paused-ai-article');
+    expect(aiMocks.processArticle).toHaveBeenCalledWith('paused-ai-article', {
+      isFinalAttempt: false,
+    });
   });
 
   it('runs a bounded set of feed fetches concurrently', async () => {
@@ -1404,7 +1409,9 @@ describe('feed job queue', () => {
     expect(result.completed).toBe(1);
     expect(getJob(deferred.id)?.status).toBe('queued');
     expect(getJob(aiJob.id)?.status).toBe('completed');
-    expect(aiMocks.processArticle).toHaveBeenCalledWith('ai-behind-deferred');
+    expect(aiMocks.processArticle).toHaveBeenCalledWith('ai-behind-deferred', {
+      isFinalAttempt: false,
+    });
   });
 
   it('separates feed budget from AI/Jev budget and prioritizes fresh feed fetches over retries', async () => {
@@ -1931,7 +1938,9 @@ describe('feed job queue', () => {
       expect(getJob(crawlJob.id)?.status).toBe('failed');
       expect(getJob(aiJob.id)?.status).toBe('completed');
       expect(getJob(jevJob.id)?.status).toBe('completed');
-      expect(aiMocks.processArticle).toHaveBeenCalledWith('art-crawl-fail');
+      expect(aiMocks.processArticle).toHaveBeenCalledWith('art-crawl-fail', {
+        isFinalAttempt: false,
+      });
       expect(jevMocks.processJevArticle).toHaveBeenCalledWith('art-crawl-fail');
 
       // Preserves feed teaser and does NOT increment feed error_count
@@ -2055,7 +2064,7 @@ describe('feed job queue', () => {
     expect(aiMocks.processArticle).not.toHaveBeenCalledWith('hoq-ready');
     expect(aiMocks.processArticle).toHaveBeenCalledWith(
       'hoq-historic-unsaved',
-      { interactive: true },
+      { interactive: true, isFinalAttempt: false },
     );
   });
 
@@ -12919,5 +12928,338 @@ describe('feed job queue', () => {
     for (const jobId of [...jevJobIds, fifthJobId]) {
       expect(getJob(jobId)?.status).toBe('completed');
     }
+  });
+
+  it('guards queueFallbackScoringAfterTerminalCrawl against terminally failed ready refreshes and permanent truncation failures', async () => {
+    const { queueFallbackScoringAfterTerminalCrawl } =
+      await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { hashPromptEquivalenceInput } =
+      await import('#lib/server/ai/prompts.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, title, url, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-fallback-guards',
+      'Fallback Guards Feed',
+      'https://fallback-guards.example/rss',
+      now,
+      now,
+    );
+
+    // 1. Ready row with terminal refresh failure (processed_at NULL, non-empty analysis_error,
+    //    matching failed ai_process job).
+    const termTitle = 'Terminally Failed Ready Refresh';
+    const termSummary = 'Readable summary for terminal refresh failure.';
+    const termContent = '<p>Readable body for terminal refresh failure.</p>';
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, guid, title, url, summary, content, published_at, fetched_at, updated_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'art-ready-term-fail',
+      'feed-fallback-guards',
+      'guid-ready-term-fail',
+      termTitle,
+      'https://fallback-guards.example/term-fail',
+      termSummary,
+      termContent,
+      now,
+      now,
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, provider_id, model_id, custom_base_url, analysis_status, analysis_error, processed_at, created_at)
+       VALUES ('meta-ready-term-fail', 'art-ready-term-fail', 'Existing ready summary', 'test-provider', 'test-model', '', 'ready', 'HTTP 400 invalid request', NULL, ?)`,
+    ).run(now);
+    const termPromptHash = hashPromptEquivalenceInput({
+      title: termTitle,
+      author: null,
+      categories: null,
+      summary: termSummary,
+      content: termContent,
+    });
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, completed_at, created_at)
+       VALUES ('ai-fail-term-ready', 'ai_process', 'failed', ?, ?, 'HTTP 400 invalid request', 3, 3, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'art-ready-term-fail',
+        feedId: 'feed-fallback-guards',
+      }),
+      JSON.stringify({
+        requestIdentity: true,
+        promptHash: termPromptHash,
+        modelScope: 'test-provider\ntest-model\n',
+      }),
+      now,
+      now,
+    );
+
+    queueFallbackScoringAfterTerminalCrawl('art-ready-term-fail', {
+      now: now + 100,
+    });
+
+    expect(
+      db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM jobs
+           WHERE type = 'ai_process' AND status IN ('queued', 'processing')
+             AND json_extract(payload, '$.articleId') = 'art-ready-term-fail'`,
+        )
+        .get(),
+    ).toEqual({ cnt: 0 });
+    expect(
+      db
+        .prepare(
+          "SELECT analysis_error, processed_at FROM article_ai_metadata WHERE article_id = 'art-ready-term-fail'",
+        )
+        .get(),
+    ).toEqual({
+      analysis_error: 'HTTP 400 invalid request',
+      processed_at: null,
+    });
+
+    // 2. Ready row with permanent truncation failure (even without a failed ai_process job).
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, guid, title, url, summary, content, published_at, fetched_at, updated_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'art-ready-trunc-fail',
+      'feed-fallback-guards',
+      'guid-ready-trunc-fail',
+      'Permanent Truncation Ready Refresh',
+      'https://fallback-guards.example/trunc-fail',
+      'Readable summary for truncation failure.',
+      '<p>Readable body for truncation failure.</p>',
+      now,
+      now,
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, provider_id, model_id, custom_base_url, analysis_status, analysis_error, processed_at, created_at)
+       VALUES ('meta-ready-trunc-fail', 'art-ready-trunc-fail', 'Existing ready summary', 'test-provider', 'test-model', '', 'ready', 'Response truncated at output limit', NULL, ?)`,
+    ).run(now);
+
+    queueFallbackScoringAfterTerminalCrawl('art-ready-trunc-fail', {
+      now: now + 200,
+    });
+
+    expect(
+      db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM jobs
+           WHERE type = 'ai_process' AND status IN ('queued', 'processing')
+             AND json_extract(payload, '$.articleId') = 'art-ready-trunc-fail'`,
+        )
+        .get(),
+    ).toEqual({ cnt: 0 });
+    expect(
+      db
+        .prepare(
+          "SELECT analysis_error, processed_at FROM article_ai_metadata WHERE article_id = 'art-ready-trunc-fail'",
+        )
+        .get(),
+    ).toEqual({
+      analysis_error: 'Response truncated at output limit',
+      processed_at: null,
+    });
+  });
+
+  it('scans past explicitly hidden saved rows and unchanged-prompt ready rows in enqueueAiBackfill({ limit: 1 })', async () => {
+    const { enqueueAiBackfill } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { recordPromptSnapshot } =
+      await import('#lib/server/ai/prompt-snapshots.ts');
+    const { normalizeArticlePromptInput, normalizeArticleRankingInput } =
+      await import('#lib/server/ai/prompts.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, title, url, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-skip-scan',
+      'Skip Scan Feed',
+      'https://skip-scan.example/rss',
+      now,
+      now,
+    );
+
+    // Scenario A: 5 explicitly hidden saved rows ahead of 1 eligible unread article
+    // (queryLimit = limit * 4 = 4, so pass 1 is 100% JS-skipped).
+    for (let i = 0; i < 5; i += 1) {
+      const id = `art-explicit-hide-saved-${i}`;
+      const ts = now - i * 1_000;
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, guid, title, url, summary, content, read, saved, hidden, published_at, fetched_at, updated_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 0, 1, 1, ?, ?, ?, ?)`,
+      ).run(
+        id,
+        'feed-skip-scan',
+        `guid-${id}`,
+        `Hidden Saved ${i}`,
+        `https://skip-scan.example/${id}`,
+        'Readable summary.',
+        '<p>Readable body for hidden saved article.</p>',
+        ts,
+        ts,
+        ts,
+        ts,
+      );
+      db.prepare(
+        `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+         VALUES (?, ?, 'hide', ?, '{}')`,
+      ).run(`int-hide-${i}`, id, ts);
+    }
+
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, guid, title, url, summary, content, read, saved, hidden, published_at, fetched_at, updated_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?)`,
+    ).run(
+      'art-eligible-behind-hidden',
+      'feed-skip-scan',
+      'guid-eligible-behind-hidden',
+      'Eligible Unread Behind Hidden Saved',
+      'https://skip-scan.example/eligible-behind-hidden',
+      'Readable unread summary.',
+      '<p>Readable unread body.</p>',
+      now - 10_000,
+      now - 10_000,
+      now - 10_000,
+      now - 10_000,
+    );
+
+    expect(
+      enqueueAiBackfill({
+        now: now + 1_000,
+        limit: 1,
+        includeFailed: false,
+      }),
+    ).toBe(1);
+    expect(
+      db
+        .prepare(
+          `SELECT json_extract(payload, '$.articleId') AS article_id
+           FROM jobs WHERE type = 'ai_process' AND status = 'queued'`,
+        )
+        .all(),
+    ).toEqual([{ article_id: 'art-eligible-behind-hidden' }]);
+
+    // Clean up for Scenario B: 5 unchanged-prompt ready rows with newer upgraded crawl
+    // ahead of 1 eligible unread article.
+    db.prepare("DELETE FROM jobs WHERE type = 'ai_process'").run();
+    db.prepare('DELETE FROM user_interactions').run();
+    db.prepare('DELETE FROM article_ai_metadata').run();
+    db.prepare('DELETE FROM articles').run();
+
+    for (let i = 0; i < 5; i += 1) {
+      const id = `art-unchanged-ready-${i}`;
+      const ts = now - i * 1_000;
+      const title = `Unchanged Ready ${i}`;
+      const summary = 'Readable summary.';
+      const content = '<p>Unchanged readable body content.</p>';
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, guid, title, url, summary, content, read, saved, hidden, published_at, fetched_at, updated_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?)`,
+      ).run(
+        id,
+        'feed-skip-scan',
+        `guid-${id}`,
+        title,
+        `https://skip-scan.example/${id}`,
+        summary,
+        content,
+        ts,
+        ts,
+        ts,
+        ts,
+      );
+      const metaId = `meta-${id}`;
+      db.prepare(
+        `INSERT INTO article_ai_metadata (id, article_id, summary, provider_id, model_id, custom_base_url, analysis_status, analysis_error, processed_at, created_at)
+         VALUES (?, ?, 'Existing summary', 'test-provider', 'test-model', '', 'ready', '', ?, ?)`,
+      ).run(metaId, id, ts, ts);
+      recordPromptSnapshot(
+        db,
+        id,
+        {
+          metadataId: metaId,
+          createdAt: ts,
+          revision: 0,
+          promptInput: normalizeArticlePromptInput({
+            title,
+            author: null,
+            publishedAge: 'today',
+            categories: [],
+            summary,
+            content,
+          }),
+          rankingInput: normalizeArticleRankingInput({
+            title,
+            author: null,
+            categories: [],
+            summary,
+            aiSummary: 'Existing summary',
+            content,
+          }),
+          modelScope: {
+            providerId: 'test-provider',
+            modelId: 'test-model',
+            customBaseUrl: '',
+          },
+          verifiedArticleUpdatedAt: ts,
+        },
+        ts,
+      );
+      // Upgraded crawl after processed_at causes SQL to select the ready row,
+      // while JS hasMatchingPersistedPromptSnapshot skips it.
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+         VALUES (?, 'article_crawl', 'completed', ?, ?, 1, 3, ?, ?)`,
+      ).run(
+        `crawl-unchanged-${i}`,
+        JSON.stringify({ articleId: id, feedId: 'feed-skip-scan' }),
+        JSON.stringify({ upgraded: true }),
+        ts + 500,
+        ts + 400,
+      );
+    }
+
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, guid, title, url, summary, content, read, saved, hidden, published_at, fetched_at, updated_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?)`,
+    ).run(
+      'art-eligible-behind-ready',
+      'feed-skip-scan',
+      'guid-eligible-behind-ready',
+      'Eligible Unread Behind Unchanged Ready',
+      'https://skip-scan.example/eligible-behind-ready',
+      'Readable unread summary.',
+      '<p>Readable unread body.</p>',
+      now - 10_000,
+      now - 10_000,
+      now - 10_000,
+      now - 10_000,
+    );
+
+    expect(
+      enqueueAiBackfill({
+        now: now + 2_000,
+        limit: 1,
+        includeFailed: false,
+      }),
+    ).toBe(1);
+    expect(
+      db
+        .prepare(
+          `SELECT json_extract(payload, '$.articleId') AS article_id
+           FROM jobs WHERE type = 'ai_process' AND status = 'queued'`,
+        )
+        .all(),
+    ).toEqual([{ article_id: 'art-eligible-behind-ready' }]);
   });
 });

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { getDb } from '#lib/server/db/index.ts';
@@ -49,6 +50,26 @@ import {
 import { redactBoundedSecrets } from './redact';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+
+type AiArticleRunObserver = {
+  entered: boolean;
+  committed: boolean;
+};
+
+const aiArticleRunObserverStorage =
+  new AsyncLocalStorage<AiArticleRunObserver>();
+
+export async function observeAiArticleRun<T>(
+  fn: () => Promise<T>,
+): Promise<{ value: T; entered: boolean; committed: boolean }> {
+  const observer: AiArticleRunObserver = { entered: false, committed: false };
+  const value = await aiArticleRunObserverStorage.run(observer, fn);
+  return {
+    value,
+    entered: observer.entered,
+    committed: observer.committed,
+  };
+}
 
 type ArticleAnalysisRow = {
   feed_id: string;
@@ -752,11 +773,19 @@ function findReusableAnalysis(
 
 export async function processArticle(
   articleId: string,
-  options: { interactive?: boolean; manual?: boolean; force?: boolean } = {},
+  options: {
+    interactive?: boolean;
+    manual?: boolean;
+    force?: boolean;
+    isFinalAttempt?: boolean;
+  } = {},
 ): Promise<ProcessArticleTelemetry | void> {
+  const observer = aiArticleRunObserverStorage.getStore();
+  if (observer) observer.entered = true;
   const db = getDb();
   const manual = options.manual === true;
   const force = options.force === true;
+  const isFinalAttempt = options.isFinalAttempt ?? true;
   const isConfigured = () =>
     manual &&
     'isManualAiConfigured' in aiRuntime &&
@@ -1048,7 +1077,7 @@ export async function processArticle(
           'failed',
           mismatchMessage,
           startedModelScope,
-          { settleReadyMismatch: true },
+          { settleReadyMismatch: isFinalAttempt },
         );
         return 'prompt_changed';
       }
@@ -1324,6 +1353,7 @@ export async function processArticle(
       : mismatchError;
   }
   if (commitOutcome !== 'committed') return;
+  if (observer) observer.committed = true;
   if (aiSummary.trim().length > 0) {
     broadcast('article_updated', {
       articleId,

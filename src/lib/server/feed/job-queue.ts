@@ -3961,56 +3961,85 @@ export function queueFallbackScoringAfterTerminalCrawl(
     aiConfigured && hasArticleAnalysisText(row.summary, row.content);
 
   if (canAnalyzeWithAi) {
-    const hasPendingOrStaleMeta = db
+    const hasPermanentTruncation = db
       .prepare(
         `
-          SELECT 1 FROM article_ai_metadata am
-          WHERE am.article_id = ?
-            AND (
-              am.analysis_status = 'pending'
-              OR (am.analysis_status = 'ready' AND am.processed_at IS NULL)
-            )
+          SELECT 1
+          FROM articles a
+          LEFT JOIN article_ai_metadata am ON am.article_id = a.id
+          WHERE a.id = ?
+            AND ${sqlHasPermanentTruncationFailure('a', 'am')}
           LIMIT 1
         `,
       )
       .get(articleId);
-    const alreadySettledAi = hasPendingOrStaleMeta
-      ? undefined
-      : db
-          .prepare(
-            `
-              SELECT 1 FROM article_ai_metadata am
-              WHERE am.article_id = ?
-                AND (
-                  (am.analysis_status = 'ready' AND am.processed_at IS NOT NULL)
-                  OR am.analysis_status IN ('failed', 'skipped', 'completed')
+    if (!hasPermanentTruncation) {
+      const hasPendingOrStaleMeta = db
+        .prepare(
+          `
+            SELECT 1
+            FROM articles a
+            JOIN article_ai_metadata am ON am.article_id = a.id
+            WHERE a.id = ?
+              AND (
+                am.analysis_status = 'pending'
+                OR (
+                  am.analysis_status = 'ready'
+                  AND am.processed_at IS NULL
+                  AND NOT ${sqlArticleReadyRefreshTerminallyFailed('a', 'am', '+a.id')}
                 )
-              UNION ALL
-              SELECT 1 FROM jobs ai_done
-              WHERE ai_done.type = ?
-                AND CASE WHEN json_valid(ai_done.payload) = 1
-                         THEN json_extract(ai_done.payload, '$.articleId') END = ?
-                AND (
-                  ai_done.status = 'failed'
-                  OR (
-                    ai_done.status = 'completed'
-                    AND COALESCE(
-                      CASE WHEN json_valid(ai_done.result) = 1
-                           THEN json_extract(ai_done.result, '$.skipped') END,
-                      0
-                    ) != 1
+              )
+            LIMIT 1
+          `,
+        )
+        .get(articleId);
+      const alreadySettledAi = hasPendingOrStaleMeta
+        ? undefined
+        : db
+            .prepare(
+              `
+                SELECT 1
+                FROM articles a
+                JOIN article_ai_metadata am ON am.article_id = a.id
+                WHERE a.id = ?
+                  AND (
+                    (am.analysis_status = 'ready' AND am.processed_at IS NOT NULL)
+                    OR ${sqlArticleReadyRefreshTerminallyFailed('a', 'am', '+a.id')}
+                    OR am.analysis_status IN ('failed', 'skipped', 'completed')
                   )
-                )
-              LIMIT 1
-            `,
-          )
-          .get(articleId, AI_PROCESS_JOB_TYPE, articleId);
-    if (!alreadySettledAi) {
-      const queuedAi = enqueueAiProcess(articleId, {
-        feedId: row.feed_id,
-        now,
-      });
-      if (queuedAi) return;
+                UNION ALL
+                SELECT 1
+                FROM articles a
+                JOIN jobs ai_done
+                  ON ai_done.type = ?
+                 AND CASE WHEN json_valid(ai_done.payload) = 1
+                          THEN json_extract(ai_done.payload, '$.articleId') END = +a.id
+                WHERE a.id = ?
+                  AND (
+                    (
+                      ai_done.status = 'failed'
+                      AND ${sqlAiFailedJobMatchesCurrentRefresh('ai_done', 'a', '+a.id')}
+                    )
+                    OR (
+                      ai_done.status = 'completed'
+                      AND COALESCE(
+                        CASE WHEN json_valid(ai_done.result) = 1
+                             THEN json_extract(ai_done.result, '$.skipped') END,
+                        0
+                      ) != 1
+                    )
+                  )
+                LIMIT 1
+              `,
+            )
+            .get(articleId, AI_PROCESS_JOB_TYPE, articleId);
+      if (!alreadySettledAi) {
+        const queuedAi = enqueueAiProcess(articleId, {
+          feedId: row.feed_id,
+          now,
+        });
+        if (queuedAi) return;
+      }
     }
   }
 
@@ -8623,6 +8652,7 @@ export function enqueueAiBackfill(
              AND COALESCE(a.thumbs_down, 0) = 0
              AND ${eligibleStateSql}
              AND ${metadataCandidateSql}
+             AND a.id NOT IN (SELECT value FROM json_each(?))
              AND NOT EXISTS (
                SELECT 1 FROM jobs ai
                WHERE ai.type = ?
@@ -8704,6 +8734,8 @@ export function enqueueAiBackfill(
       let queued = 0;
       const queryLimit = batchSize * 4;
       const seenSkipIds = new Set<string>();
+      const MAX_AI_BACKFILL_SCAN_PASSES = 10;
+      let passes = 0;
       const insertQueuedJob = prepareQueuedJobInsert(db);
       const markReadyStale = db.prepare(
         `UPDATE article_ai_metadata
@@ -8722,7 +8754,11 @@ export function enqueueAiBackfill(
                     THEN json_extract(payload, '$.articleId') END = ?`,
       );
 
-      while (queued < batchSize) {
+      while (queued < batchSize && passes < MAX_AI_BACKFILL_SCAN_PASSES) {
+        passes += 1;
+        const skippedBeforePass = seenSkipIds.size;
+        const serializedSkipIds =
+          seenSkipIds.size > 0 ? JSON.stringify([...seenSkipIds]) : '[]';
         const candidates = selectCandidates.all(
           currentSecretFingerprint,
           secretFingerprintChanged ? 1 : 0,
@@ -8730,6 +8766,7 @@ export function enqueueAiBackfill(
           includeFailed ? 1 : 0,
           includeFailed ? 1 : 0,
           AI_PROCESS_JOB_TYPE,
+          serializedSkipIds,
           AI_PROCESS_JOB_TYPE,
           AI_PROCESS_JOB_TYPE,
           respectFailureCooldown ? 1 : 0,
@@ -8828,10 +8865,11 @@ export function enqueueAiBackfill(
           if (queued >= batchSize) break;
         }
 
+        const newSkipsInPass = seenSkipIds.size - skippedBeforePass;
         if (
           queued >= batchSize ||
           candidates.length < queryLimit ||
-          settledPendingInPass + queuedInPass === 0
+          settledPendingInPass + queuedInPass + newSkipsInPass === 0
         ) {
           break;
         }
@@ -10949,15 +10987,26 @@ async function executeJob(
       settlePendingAiMetadataAsSkipped(articleId, getJobNow(), db);
       return { articleId, processed: false, skipped: true };
     }
-    const { processArticle } = await import('#lib/server/ai/processor.ts');
+    const processorModule = await import('#lib/server/ai/processor.ts');
+    const isFinalAttempt = job.attempts >= job.maxAttempts;
     const processOptions = {
       ...(interactive ? { interactive: true } : {}),
       ...(manual ? { manual: true } : {}),
+      ...(!isFinalAttempt ? { isFinalAttempt: false } : {}),
     };
-    const telemetry =
+    const runProcessArticle = () =>
       Object.keys(processOptions).length > 0
-        ? await processArticle(articleId, processOptions)
-        : await processArticle(articleId);
+        ? processorModule.processArticle(articleId, processOptions)
+        : processorModule.processArticle(articleId);
+    const observed =
+      'observeAiArticleRun' in processorModule &&
+      typeof processorModule.observeAiArticleRun === 'function'
+        ? await processorModule.observeAiArticleRun(runProcessArticle)
+        : {
+            value: await runProcessArticle(),
+            entered: false,
+            committed: false,
+          };
     const settledAt = getJobNow();
     clampRankingRefreshQueueNotBefore(db, articleId, settledAt);
     const metaRow = db
@@ -10985,6 +11034,10 @@ async function executeJob(
         }
       }
     }
+    if (observed.entered && !observed.committed) {
+      return { articleId, processed: false, skipped: true };
+    }
+    const telemetry = observed.value;
     return {
       articleId,
       processed: true,
