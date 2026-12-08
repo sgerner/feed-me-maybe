@@ -858,26 +858,29 @@ function mapHistoryRow(row: HistoryRow): StateChange {
   };
 }
 
-function openIdempotencyCandidates(
+function idempotencyKeyCandidates(
   idempotencyKey: string,
   action: HistoryAction,
 ): string[] {
-  if (action !== 'open') return [idempotencyKey];
   const raw = idempotencyKey.startsWith('offline:')
     ? idempotencyKey.slice('offline:'.length)
-    : idempotencyKey.startsWith('open:')
+    : action === 'open' && idempotencyKey.startsWith('open:')
       ? idempotencyKey.slice('open:'.length)
       : idempotencyKey;
   if (!raw) return [idempotencyKey];
-  return [...new Set([idempotencyKey, `open:${raw}`, `offline:${raw}`, raw])];
+  if (action === 'open') {
+    return [...new Set([idempotencyKey, `open:${raw}`, `offline:${raw}`, raw])];
+  }
+  return [...new Set([idempotencyKey, `offline:${raw}`, raw])];
 }
 
 function existingMutation(
   idempotencyKey: string,
   action: HistoryAction,
+  articleIds: readonly string[],
 ): StateMutationResult | null {
   const db = getDb();
-  const candidates = openIdempotencyCandidates(idempotencyKey, action);
+  const candidates = idempotencyKeyCandidates(idempotencyKey, action);
   const rows = db
     .prepare(
       `SELECT id, operation_id, idempotency_key, article_id, action,
@@ -889,6 +892,13 @@ function existingMutation(
     .all(...candidates) as HistoryRow[];
   if (rows.length === 0) return null;
 
+  const requestedArticleIds = new Set(articleIds);
+  const coversAllRequested = (matchedRows: readonly HistoryRow[]): boolean => {
+    if (matchedRows.length === 0) return false;
+    const matchedArticleIds = new Set(matchedRows.map((row) => row.article_id));
+    return articleIds.every((articleId) => matchedArticleIds.has(articleId));
+  };
+
   const exactRows = rows.filter(
     (row) => row.idempotency_key === idempotencyKey,
   );
@@ -899,37 +909,44 @@ function existingMutation(
         409,
       );
     }
+    const scopedExactRows = exactRows.filter((row) =>
+      requestedArticleIds.has(row.article_id),
+    );
+    if (coversAllRequested(scopedExactRows)) {
+      const serverStateAt = getServerStateWatermark();
+      return {
+        operationId: scopedExactRows[0].operation_id,
+        idempotencyKey,
+        idempotent: true,
+        serverRevision: getServerStateRevision(db),
+        previousServerStateAt: serverStateAt,
+        serverStateAt,
+        changes: scopedExactRows.map(mapHistoryRow),
+      };
+    }
+  }
+
+  for (const candidate of candidates) {
+    if (candidate === idempotencyKey) continue;
+    const aliasRows = rows.filter(
+      (row) =>
+        row.idempotency_key === candidate &&
+        row.action === action &&
+        requestedArticleIds.has(row.article_id),
+    );
+    if (!coversAllRequested(aliasRows)) continue;
     const serverStateAt = getServerStateWatermark();
     return {
-      operationId: exactRows[0].operation_id,
+      operationId: aliasRows[0].operation_id,
       idempotencyKey,
       idempotent: true,
       serverRevision: getServerStateRevision(db),
       previousServerStateAt: serverStateAt,
       serverStateAt,
-      changes: exactRows.map(mapHistoryRow),
+      changes: aliasRows.map(mapHistoryRow),
     };
   }
-
-  const matchingAliasKey = candidates.find((candidate) =>
-    rows.some(
-      (row) => row.idempotency_key === candidate && row.action === action,
-    ),
-  );
-  if (!matchingAliasKey) return null;
-  const aliasRows = rows.filter(
-    (row) => row.idempotency_key === matchingAliasKey && row.action === action,
-  );
-  const serverStateAt = getServerStateWatermark();
-  return {
-    operationId: aliasRows[0].operation_id,
-    idempotencyKey,
-    idempotent: true,
-    serverRevision: getServerStateRevision(db),
-    previousServerStateAt: serverStateAt,
-    serverStateAt,
-    changes: aliasRows.map(mapHistoryRow),
-  };
+  return null;
 }
 
 type ArticleStateMutationInput = {
@@ -1489,7 +1506,7 @@ export function applyArticleState(
   const articleIds = normalizeArticleIds(input.articleIds);
   const hasExplicitIdempotencyKey = Boolean(input.idempotencyKey?.trim());
   const idempotencyKey = normalizeIdempotencyKey(input.idempotencyKey);
-  const replay = existingMutation(idempotencyKey, input.action);
+  const replay = existingMutation(idempotencyKey, input.action, articleIds);
   if (replay) return replay;
 
   const db = getDb();

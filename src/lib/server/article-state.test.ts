@@ -5478,4 +5478,282 @@ describe('article state foundation', () => {
       hidden: true,
     });
   });
+
+  it('generalizes offline:<key> aliasing across all actions, scopes batch replays to requested articleIds, and rejects stale queuedAt against newer edits', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { getArticleState } = await import('./article-state');
+    const { POST: postArticleState } =
+      await import('../../routes/api/article-state/+server');
+    const { POST: postInteraction } =
+      await import('../../routes/api/interactions/+server');
+    const { OFFLINE_PROTOCOL_HEADER, OFFLINE_PROTOCOL_VERSION } =
+      await import('#lib/server/auth/csrf.ts');
+    const offlineHeaders = (key: string) => ({
+      'Content-Type': 'application/json',
+      [OFFLINE_PROTOCOL_HEADER]: OFFLINE_PROTOCOL_VERSION,
+      'X-Offline-Idempotency-Key': key,
+    });
+
+    const db = getDb();
+    const t0 = Date.now() - 60_000;
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-alias-gen',
+      'https://example.com/alias-gen.xml',
+      'Alias Gen Feed',
+      t0,
+      t0,
+    );
+    const insertArt = db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, read, saved, hidden, thumbs_up, thumbs_down, rejected, published_at, fetched_at, created_at, updated_at)
+       VALUES (?, 'feed-alias-gen', ?, ?, 0, 0, ?, 0, 0, 0, ?, ?, ?, ?)`,
+    );
+    for (const id of [
+      'alias-triage-save',
+      'alias-single-restore',
+      'alias-batch-hit-1',
+      'alias-batch-hit-2',
+      'alias-batch-miss-1',
+      'alias-batch-miss-2',
+      'alias-stale-409',
+    ]) {
+      insertArt.run(
+        id,
+        `https://example.com/${id}`,
+        `Story ${id}`,
+        id.includes('restore') || id.includes('batch') ? 1 : 0,
+        t0,
+        t0,
+        t0,
+        t0,
+      );
+    }
+
+    // 1. Timed-out online triage save + single-article recovery restore deduplicate on offline:<key> replay
+    const saveKey = 'alias-triage-save:req-1';
+    const onlineSaveRes = await postArticleState({
+      request: new Request('http://localhost/api/article-state', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Idempotency-Key': saveKey,
+        },
+        body: JSON.stringify({
+          articleId: 'alias-triage-save',
+          action: 'save',
+          idempotencyKey: saveKey,
+          queuedAt: t0 + 1_000,
+        }),
+      }),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(onlineSaveRes.status).toBe(200);
+    const onlineSaveBody = (await onlineSaveRes.json()) as {
+      operationId: string;
+    };
+
+    const replaySaveRes = await postInteraction({
+      request: new Request('http://localhost/api/interactions', {
+        method: 'POST',
+        headers: offlineHeaders(saveKey),
+        body: JSON.stringify({
+          articleId: 'alias-triage-save',
+          type: 'save',
+          queuedAt: t0 + 1_000,
+        }),
+      }),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(replaySaveRes.status).toBe(200);
+    const replaySaveBody = (await replaySaveRes.json()) as {
+      idempotent?: boolean;
+      operationId: string;
+    };
+    expect(replaySaveBody.idempotent).toBe(true);
+    expect(replaySaveBody.operationId).toBe(onlineSaveBody.operationId);
+
+    const restoreKey = 'alias-single-restore:req-1';
+    const onlineRestoreRes = await postArticleState({
+      request: new Request('http://localhost/api/article-state', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Idempotency-Key': restoreKey,
+        },
+        body: JSON.stringify({
+          articleIds: ['alias-single-restore'],
+          action: 'restore',
+          idempotencyKey: restoreKey,
+          queuedAt: t0 + 1_500,
+        }),
+      }),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(onlineRestoreRes.status).toBe(200);
+    const onlineRestoreBody = (await onlineRestoreRes.json()) as {
+      operationId: string;
+    };
+
+    const replayRestoreRes = await postInteraction({
+      request: new Request('http://localhost/api/interactions', {
+        method: 'POST',
+        headers: offlineHeaders(restoreKey),
+        body: JSON.stringify({
+          articleId: 'alias-single-restore',
+          type: 'restore',
+          queuedAt: t0 + 1_500,
+        }),
+      }),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(replayRestoreRes.status).toBe(200);
+    const replayRestoreBody = (await replayRestoreRes.json()) as {
+      idempotent?: boolean;
+      operationId: string;
+    };
+    expect(replayRestoreBody.idempotent).toBe(true);
+    expect(replayRestoreBody.operationId).toBe(onlineRestoreBody.operationId);
+
+    // 2. Multi-article recovery batch that succeeded on server deduplicates each article on replay
+    const batchHitKey = 'recovery-restore-2:hit-batch';
+    const batchHitOnline = await postArticleState({
+      request: new Request('http://localhost/api/article-state', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Idempotency-Key': batchHitKey,
+        },
+        body: JSON.stringify({
+          articleIds: ['alias-batch-hit-1', 'alias-batch-hit-2'],
+          action: 'restore',
+          idempotencyKey: batchHitKey,
+          queuedAt: t0 + 2_000,
+        }),
+      }),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(batchHitOnline.status).toBe(200);
+    const batchHitBody = (await batchHitOnline.json()) as {
+      operationId: string;
+    };
+
+    for (const articleId of ['alias-batch-hit-1', 'alias-batch-hit-2']) {
+      const replayRes = await postInteraction({
+        request: new Request('http://localhost/api/interactions', {
+          method: 'POST',
+          headers: offlineHeaders(batchHitKey),
+          body: JSON.stringify({
+            articleId,
+            type: 'restore',
+            queuedAt: t0 + 2_000,
+          }),
+        }),
+        locals: { sessionId: 'sess' },
+      } as never);
+      expect(replayRes.status).toBe(200);
+      const body = (await replayRes.json()) as {
+        idempotent?: boolean;
+        operationId: string;
+        changes?: Array<{ articleId: string }>;
+      };
+      expect(body.idempotent).toBe(true);
+      expect(body.operationId).toBe(batchHitBody.operationId);
+      expect(body.changes?.map((c) => c.articleId)).toEqual([articleId]);
+    }
+
+    // 3. Multi-article recovery batch that NEVER reached server replays every article independently without false deduplication
+    const batchMissKey = 'recovery-restore-2:miss-batch';
+    const miss1Res = await postInteraction({
+      request: new Request('http://localhost/api/interactions', {
+        method: 'POST',
+        headers: offlineHeaders(batchMissKey),
+        body: JSON.stringify({
+          articleId: 'alias-batch-miss-1',
+          type: 'restore',
+          queuedAt: t0 + 3_000,
+        }),
+      }),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(miss1Res.status).toBe(200);
+    const miss1Body = (await miss1Res.json()) as { idempotent?: boolean };
+    expect(miss1Body.idempotent).toBe(false);
+    expect(getArticleState('alias-batch-miss-1')?.hidden).toBe(false);
+    expect(getArticleState('alias-batch-miss-2')?.hidden).toBe(true);
+
+    const miss2Res = await postInteraction({
+      request: new Request('http://localhost/api/interactions', {
+        method: 'POST',
+        headers: offlineHeaders(batchMissKey),
+        body: JSON.stringify({
+          articleId: 'alias-batch-miss-2',
+          type: 'restore',
+          queuedAt: t0 + 3_000,
+        }),
+      }),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(miss2Res.status).toBe(200);
+    const miss2Body = (await miss2Res.json()) as { idempotent?: boolean };
+    expect(miss2Body.idempotent).toBe(false);
+    expect(getArticleState('alias-batch-miss-2')?.hidden).toBe(false);
+
+    // Replaying miss-2 again now deduplicates idempotently
+    const miss2DupRes = await postInteraction({
+      request: new Request('http://localhost/api/interactions', {
+        method: 'POST',
+        headers: offlineHeaders(batchMissKey),
+        body: JSON.stringify({
+          articleId: 'alias-batch-miss-2',
+          type: 'restore',
+          queuedAt: t0 + 3_000,
+        }),
+      }),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(miss2DupRes.status).toBe(200);
+    expect(
+      ((await miss2DupRes.json()) as { idempotent?: boolean }).idempotent,
+    ).toBe(true);
+
+    // 4. Stale pre-flight queuedAt is rejected with HTTP 409 when another device edited the article more recently
+    const originalQueuedAt = Date.now() - 20_000;
+    const newerDeviceRes = await postArticleState({
+      request: new Request('http://localhost/api/article-state', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          articleId: 'alias-stale-409',
+          action: 'hide',
+        }),
+      }),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(newerDeviceRes.status).toBe(200);
+    expect(getArticleState('alias-stale-409')?.hidden).toBe(true);
+
+    const staleReplayRes = await postInteraction({
+      request: new Request('http://localhost/api/interactions', {
+        method: 'POST',
+        headers: offlineHeaders('alias-stale-409:timed-out-restore'),
+        body: JSON.stringify({
+          articleId: 'alias-stale-409',
+          type: 'restore',
+          queuedAt: originalQueuedAt,
+        }),
+      }),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(staleReplayRes.status).toBe(409);
+    expect(getArticleState('alias-stale-409')?.hidden).toBe(true);
+
+    // Confirm history row counts stayed deduplicated for the batch-hit articles
+    const batchHitHistoryCount = db
+      .prepare(
+        'SELECT COUNT(*) AS c FROM article_state_history WHERE article_id IN (?, ?)',
+      )
+      .get('alias-batch-hit-1', 'alias-batch-hit-2') as { c: number };
+    expect(batchHitHistoryCount.c).toBe(2);
+  });
 });

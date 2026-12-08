@@ -6,6 +6,11 @@ import {
 } from '#lib/client/auth.ts';
 import { fetchWithCsrf } from '#lib/client/csrf.ts';
 import {
+  createMutationIntentMetadata,
+  notifyOutboxChangedEvent,
+  settleSupersededOfflineMutations,
+} from '#lib/client/mutation-lifecycle.ts';
+import {
   extractMutationWatermarkMetadata,
   getStoredStateAnchorHeader,
   hasMutationWatermarkPayload,
@@ -17,7 +22,6 @@ import * as offline from '#lib/offline/index.ts';
 import {
   applyMutationToCachedArticle,
   cacheArticles,
-  clearSupersededOfflineMutations,
   enqueueOfflineMutation,
   type OfflineArticle,
   type OfflineMutationType,
@@ -484,19 +488,6 @@ export function dispatchOfflineSyncReconciled(scope: string): void {
   );
 }
 
-function notifyOutboxChangedEvent(scope: string): void {
-  if (
-    typeof window !== 'undefined' &&
-    typeof window.dispatchEvent === 'function'
-  ) {
-    window.dispatchEvent(
-      new CustomEvent('feed-me-maybe:outbox-changed', {
-        detail: { scope },
-      }),
-    );
-  }
-}
-
 export function resolveCompensatingTriageUndoMutations(
   action: TriageAction,
   before?: (ArticleStatePayload & { rejected?: boolean }) | null,
@@ -598,6 +589,8 @@ export async function executeArticleTriage(options: {
       ? Boolean(previousSnapshot.saved)
       : undefined;
 
+  const intent = createMutationIntentMetadata(articleId);
+
   const enqueueTransientFallback = async (): Promise<{ mode: 'offline' }> => {
     if (cacheSnapshot && snapshotPersistedViaCacheArticles) {
       await cacheArticles(scope, [cacheSnapshot]).catch(() => undefined);
@@ -605,6 +598,8 @@ export async function executeArticleTriage(options: {
     await enqueueOfflineMutation(scope, {
       articleId,
       type: offlineType,
+      idempotencyKey: intent.idempotencyKey,
+      queuedAt: intent.queuedAt,
       ...(offlineFallbackSnapshot
         ? { articleSnapshot: offlineFallbackSnapshot }
         : {}),
@@ -653,11 +648,14 @@ export async function executeArticleTriage(options: {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
+        'Idempotency-Key': intent.idempotencyKey,
         ...anchorHeaders,
       },
       body: JSON.stringify({
         articleId,
         action: toStateAction(action),
+        idempotencyKey: intent.idempotencyKey,
+        queuedAt: intent.queuedAt,
         ...(visibleArticleIds?.length ? { visibleArticleIds } : {}),
       }),
     });
@@ -679,6 +677,8 @@ export async function executeArticleTriage(options: {
     await enqueueOfflineMutation(scope, {
       articleId,
       type: offlineType,
+      idempotencyKey: intent.idempotencyKey,
+      queuedAt: intent.queuedAt,
       blockedStatus: 401,
       ...(offlineFallbackSnapshot
         ? { articleSnapshot: offlineFallbackSnapshot }
@@ -713,11 +713,9 @@ export async function executeArticleTriage(options: {
       );
     }
     if (res.status === 404 && action === 'unsave') {
-      await clearSupersededOfflineMutations(
-        scope,
-        articleId,
-        offlineType,
-      ).catch(() => []);
+      await settleSupersededOfflineMutations(scope, [
+        { articleId, type: offlineType },
+      ]);
       await applyMutationToCachedArticle(scope, articleId, offlineType).catch(
         () => undefined,
       );
@@ -770,9 +768,9 @@ export async function executeArticleTriage(options: {
         ? Math.floor(change.createdAt)
         : undefined;
 
-  await clearSupersededOfflineMutations(scope, articleId, offlineType).catch(
-    () => [],
-  );
+  await settleSupersededOfflineMutations(scope, [
+    { articleId, type: offlineType },
+  ]);
   if (
     cacheSnapshot &&
     (action === 'save' ||
@@ -972,6 +970,10 @@ export async function executeArticleTriage(options: {
             addToast('Article changed since this action', 'warning');
             return;
           }
+          await settleSupersededOfflineMutations(
+            scope,
+            compensatingMutations.map((type) => ({ articleId, type })),
+          );
           if (action === 'save') {
             clearSettledOnlineSave(scope, articleId);
             await applyMutationToCachedArticle(
