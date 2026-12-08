@@ -579,9 +579,35 @@ docker exec -e BACKUP_DB="${BACKUP_DB:-/app/data/feed-me-maybe.db}" feed-me-mayb
     if (integrity !== 'ok') {
       throw new Error('SQLite integrity_check failed: ' + JSON.stringify(integrity));
     }
-    const schemaVersion =
-      db.prepare('SELECT MAX(version) AS version FROM schema_migrations').get()
-        ?.version ?? null;
+    const expectedMigrationVersions = [
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+      21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228,
+    ];
+    const schemaMigrationCount = db
+      .prepare('SELECT COUNT(*) AS count FROM schema_migrations')
+      .get().count;
+    const appliedMigrationVersions = db
+      .prepare('SELECT version FROM schema_migrations ORDER BY version')
+      .pluck()
+      .all();
+    const schemaVersion = appliedMigrationVersions.at(-1) ?? null;
+    const appliedVersionSet = new Set(appliedMigrationVersions);
+    const missingMigrations =
+      schemaVersion === null
+        ? expectedMigrationVersions
+        : expectedMigrationVersions.filter(
+            (version) => version <= schemaVersion && !appliedVersionSet.has(version),
+          );
+    if (
+      schemaMigrationCount === 0 ||
+      schemaMigrationCount !== appliedMigrationVersions.length ||
+      missingMigrations.length > 0
+    ) {
+      throw new Error(
+        'schema_migrations verification failed: ' +
+          JSON.stringify({ schemaVersion, schemaMigrationCount, missingMigrations }),
+      );
+    }
     const counts = Object.fromEntries(
       ['feeds', 'articles', 'sessions', 'article_search_map', 'article_search'].map((table) => [
         table,
@@ -756,7 +782,7 @@ docker exec -e BACKUP_DB="${BACKUP_DB:-/app/data/feed-me-maybe.db}" feed-me-mayb
       }
     }
     db.exec('COMMIT');
-    console.log({ dbPath, integrity, schemaVersion, ...counts, activeArticles, savedArticles, verifiedSecrets, matchToken: sampleToken, matchCount });
+    console.log({ dbPath, integrity, schemaVersion, schemaMigrationCount, ...counts, activeArticles, savedArticles, verifiedSecrets, matchToken: sampleToken, matchCount });
   } catch (error) {
     if (db.inTransaction) {
       db.exec('ROLLBACK');

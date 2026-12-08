@@ -187,4 +187,56 @@ describe('Drizzle schema parity with runtime migrations', () => {
       runtimeHandle.cleanup();
     }
   });
+
+  it('generates idx_articles_state_watermark SQL without updated_at matching runtime DDL', async () => {
+    const emptySnapshot = await generateSQLiteDrizzleJson({});
+    const currentSnapshot = await generateSQLiteDrizzleJson(schema);
+    const statements = await generateSQLiteMigration(
+      emptySnapshot,
+      currentSnapshot,
+    );
+
+    const drizzleDb = new Database(':memory:');
+    const runtimeHandle = createTestDb('feed-me-maybe-watermark-parity-');
+    try {
+      for (const statement of statements) {
+        drizzleDb.exec(statement);
+      }
+
+      const drizzleSql = drizzleDb
+        .prepare(
+          "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_articles_state_watermark'",
+        )
+        .pluck()
+        .get() as string | undefined;
+      const runtimeSql = runtimeHandle.db
+        .prepare(
+          "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_articles_state_watermark'",
+        )
+        .pluck()
+        .get() as string | undefined;
+
+      expect(drizzleSql).toBeDefined();
+      expect(runtimeSql).toBeDefined();
+      expect(drizzleSql).not.toMatch(/updated_at/i);
+      expect(runtimeSql).not.toMatch(/updated_at/i);
+      expect(drizzleSql).toContain('saved_at');
+
+      const normalizeIndexSql = (sqlText: string) =>
+        sqlText
+          .replace(/`/g, '')
+          .replace(/"/g, '')
+          .replace(/\barticles\./gi, '')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .toLowerCase();
+
+      expect(normalizeIndexSql(drizzleSql!)).toBe(
+        normalizeIndexSql(runtimeSql!),
+      );
+    } finally {
+      drizzleDb.close();
+      runtimeHandle.cleanup();
+    }
+  });
 });

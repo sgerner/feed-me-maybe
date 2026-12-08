@@ -828,6 +828,7 @@ describe('Database initialization', () => {
       const defaultOut = dockerHarness.run();
       expect(defaultOut).toContain("integrity: 'ok'");
       expect(defaultOut).toContain('schemaVersion: 228');
+      expect(defaultOut).toContain('schemaMigrationCount: 34');
       expect(defaultOut).toContain('savedArticles: 2');
       expect(dockerHarness.readInvocations().at(-1)).toMatchObject({
         containerName: 'feed-me-maybe',
@@ -838,6 +839,7 @@ describe('Database initialization', () => {
       const healthyOut = dockerHarness.run(readonlySnapshot);
       expect(healthyOut).toContain("integrity: 'ok'");
       expect(healthyOut).toContain('schemaVersion: 228');
+      expect(healthyOut).toContain('schemaMigrationCount: 34');
       expect(healthyOut).toContain('savedArticles: 2');
       expect(healthyOut).toContain(readonlySnapshot);
       expect(dockerHarness.readInvocations().at(-1)).toMatchObject({
@@ -846,6 +848,32 @@ describe('Database initialization', () => {
         cmd: 'node',
       });
       expect(readdirSync(readonlyDir)).toEqual(['backup.db']);
+
+      const missingMigrationPath = join(directory, 'missing-migration.db');
+      copyFileSync(stagedPath, missingMigrationPath);
+      const missingMigrationDb = new Database(missingMigrationPath);
+      try {
+        missingMigrationDb
+          .prepare('DELETE FROM schema_migrations WHERE version IN (156, 223)')
+          .run();
+      } finally {
+        missingMigrationDb.close();
+      }
+      expect(() => dockerHarness.run(missingMigrationPath)).toThrow(
+        /schema_migrations verification failed/,
+      );
+
+      const emptyMigrationsPath = join(directory, 'empty-migrations.db');
+      copyFileSync(stagedPath, emptyMigrationsPath);
+      const emptyMigrationsDb = new Database(emptyMigrationsPath);
+      try {
+        emptyMigrationsDb.prepare('DELETE FROM schema_migrations').run();
+      } finally {
+        emptyMigrationsDb.close();
+      }
+      expect(() => dockerHarness.run(emptyMigrationsPath)).toThrow(
+        /schema_migrations verification failed/,
+      );
 
       const missingFtsPath = join(directory, 'missing-fts.db');
       copyFileSync(stagedPath, missingFtsPath);
@@ -4665,5 +4693,203 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
       .pluck()
       .get() as string;
     expect(indexSql).toContain("'jev_process'");
+  });
+
+  it('executes migrations in ascending version order, rejects duplicates, and recovers interrupted upgrades', async () => {
+    const { getDb } = await import('./index');
+    const { initializeDatabase, runVersionedMigrations, sortMigrations } =
+      await import('./migrate');
+
+    // 1. Fresh DB inserts schema_migrations in strictly ascending rowid order
+    const freshHandle = createTestDb('feed-me-maybe-asc-migrations-');
+    try {
+      const byRowid = freshHandle.db
+        .prepare('SELECT version FROM schema_migrations ORDER BY rowid')
+        .pluck()
+        .all() as number[];
+      const byVersion = freshHandle.db
+        .prepare('SELECT version FROM schema_migrations ORDER BY version')
+        .pluck()
+        .all() as number[];
+      expect(byRowid).toEqual(byVersion);
+      expect(byRowid.indexOf(223)).toBeLessThan(byRowid.indexOf(224));
+      expect(byRowid.indexOf(156)).toBeLessThan(byRowid.indexOf(224));
+    } finally {
+      freshHandle.cleanup();
+    }
+
+    // 2. sortMigrations returns a sorted shallow copy and rejects duplicate versions
+    const unsorted = [
+      { version: 902, name: 'second', apply: () => {} },
+      { version: 901, name: 'first', apply: () => {} },
+    ];
+    const sorted = sortMigrations(unsorted);
+    expect(sorted.map((m) => m.version)).toEqual([901, 902]);
+    expect(unsorted.map((m) => m.version)).toEqual([902, 901]);
+    expect(() =>
+      sortMigrations([
+        { version: 901, name: 'a', apply: () => {} },
+        { version: 901, name: 'b', apply: () => {} },
+      ]),
+    ).toThrow(/Duplicate schema migration version: 901/);
+
+    // 3. runVersionedMigrations sorts out-of-order lists before applying
+    const appliedOrder: number[] = [];
+    const customHandle = createTestDb('feed-me-maybe-custom-migrations-');
+    try {
+      runVersionedMigrations([
+        {
+          version: 9002,
+          name: 'custom_second',
+          apply: () => {
+            appliedOrder.push(9002);
+          },
+        },
+        {
+          version: 9001,
+          name: 'custom_first',
+          apply: () => {
+            appliedOrder.push(9001);
+          },
+        },
+      ]);
+      expect(appliedOrder).toEqual([9001, 9002]);
+      expect(() =>
+        runVersionedMigrations([
+          { version: 9003, name: 'dup_a', apply: () => {} },
+          { version: 9003, name: 'dup_b', apply: () => {} },
+        ]),
+      ).toThrow(/Duplicate schema migration version: 9003/);
+    } finally {
+      customHandle.cleanup();
+    }
+
+    // 4. Interrupted upgrade with 224 present but 156..223 missing applies missing
+    //    lower-numbered migrations in ascending order without re-running 224
+    const db = getDb();
+    const v224Before = db
+      .prepare('SELECT applied_at FROM schema_migrations WHERE version = 224')
+      .get() as { applied_at: number };
+    db.prepare(
+      'DELETE FROM schema_migrations WHERE version IN (156, 162, 172, 222, 223)',
+    ).run();
+
+    initializeDatabase();
+
+    const restoredVersions = db
+      .prepare(
+        'SELECT version FROM schema_migrations WHERE version IN (156, 162, 172, 222, 223) ORDER BY rowid',
+      )
+      .pluck()
+      .all() as number[];
+    expect(restoredVersions).toEqual([156, 162, 172, 222, 223]);
+    const v224After = db
+      .prepare('SELECT applied_at FROM schema_migrations WHERE version = 224')
+      .get() as { applied_at: number };
+    expect(v224After.applied_at).toBe(v224Before.applied_at);
+  });
+
+  it('recreates idx_articles_state_watermark without updated_at when dropped after v226', async () => {
+    const { getDb } = await import('./index');
+    const { initializeDatabase } = await import('./migrate');
+    const db = getDb();
+
+    db.exec('DROP INDEX IF EXISTS idx_articles_state_watermark');
+    expect(
+      db
+        .prepare(
+          "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_articles_state_watermark'",
+        )
+        .get(),
+    ).toBeUndefined();
+
+    initializeDatabase();
+
+    const indexSql = db
+      .prepare(
+        "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_articles_state_watermark'",
+      )
+      .pluck()
+      .get() as string | undefined;
+    expect(indexSql).toBeDefined();
+    expect(indexSql).not.toMatch(/updated_at/i);
+    expect(indexSql).toContain('saved_at');
+  });
+
+  it('rolls back FTS5 trigger repair atomically when trigger recreation fails', async () => {
+    const { registerDbFunctions } = await import('./index');
+    const { repairPostV18MetadataAndSearchTitles } = await import('./migrate');
+    const memDb = new Database(':memory:');
+    try {
+      registerDbFunctions(memDb);
+      memDb.exec(`
+        CREATE TABLE article_ai_metadata (
+          id TEXT PRIMARY KEY,
+          article_id TEXT NOT NULL,
+          analysis_status TEXT NOT NULL DEFAULT 'ready',
+          summary TEXT DEFAULT '',
+          created_at INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE articles (
+          id TEXT PRIMARY KEY,
+          feed_id TEXT NOT NULL,
+          title TEXT DEFAULT '',
+          author TEXT DEFAULT '',
+          summary TEXT DEFAULT '',
+          content TEXT DEFAULT '',
+          categories TEXT DEFAULT ''
+        );
+        CREATE TABLE article_search_map (
+          fts_rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+          article_id TEXT NOT NULL UNIQUE
+        );
+        CREATE VIRTUAL TABLE article_search USING fts5(
+          article_id UNINDEXED,
+          title,
+          author,
+          summary,
+          content,
+          feed_title,
+          category
+        );
+        CREATE TRIGGER articles_search_after_insert
+        AFTER INSERT ON articles
+        BEGIN
+          SELECT 1;
+        END;
+        CREATE TRIGGER articles_search_after_update
+        AFTER UPDATE OF title ON articles
+        BEGIN
+          SELECT 2;
+        END;
+        CREATE TRIGGER articles_search_after_delete
+        AFTER DELETE ON articles
+        BEGIN
+          SELECT 3;
+        END;
+      `);
+
+      // feeds table is absent, so recreating feeds_search_after_update fails
+      // after the four DROP TRIGGER statements and three article triggers execute.
+      expect(() => repairPostV18MetadataAndSearchTitles(memDb)).toThrow(
+        /no such table:.*feeds/i,
+      );
+
+      const triggers = memDb
+        .prepare(
+          "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' ORDER BY name",
+        )
+        .all() as Array<{ name: string; sql: string }>;
+      expect(triggers.map((t) => t.name)).toEqual([
+        'articles_search_after_delete',
+        'articles_search_after_insert',
+        'articles_search_after_update',
+      ]);
+      expect(
+        triggers.find((t) => t.name === 'articles_search_after_insert')?.sql,
+      ).toContain('SELECT 1');
+    } finally {
+      memDb.close();
+    }
   });
 });
