@@ -1310,4 +1310,148 @@ describe('POST /api/feeds discovery timeout budgets', () => {
       field: 'open_mode',
     });
   });
+
+  it('defers ETag and Last-Modified until article commit so a failed POST /api/feeds recovers all articles on the next poll', async () => {
+    const { fetchFeed } = await import('#lib/server/feed/fetcher.ts');
+    const { ingestFeed } = await import('#lib/server/feed/ingester.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+
+    const feedUrl = 'https://defer-create.example.com/feed.xml';
+    const feedEtag = '"defer-create-etag"';
+    const feedLastModified = 'Wed, 21 Oct 2026 07:28:00 GMT';
+    const items = [
+      {
+        guid: 'defer-1',
+        url: 'https://defer-create.example.com/posts/1',
+        title: 'Deferred Post 1',
+        summary: 'Summary 1',
+        content: '<p>Body 1</p>',
+        categories: ['news'],
+      },
+      {
+        guid: 'defer-2',
+        url: 'https://defer-create.example.com/posts/2',
+        title: 'Deferred Post 2',
+        summary: 'Summary 2',
+        content: '<p>Body 2</p>',
+        categories: ['tech'],
+      },
+    ];
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      httpStatus: 200,
+      subscriptionUrl: feedUrl,
+      title: 'Deferred Create Feed',
+      description: 'Desc',
+      link: 'https://defer-create.example.com',
+      etag: feedEtag,
+      lastModified: feedLastModified,
+      items,
+    });
+
+    db.exec(`
+      CREATE TRIGGER fail_article_insert_on_create
+      BEFORE INSERT ON articles
+      BEGIN
+        SELECT RAISE(ABORT, 'simulated article insert failure');
+      END;
+    `);
+
+    try {
+      const createRes = await POST({
+        locals: { sessionId: 'sess-1' },
+        request: new Request('http://localhost/api/feeds', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ url: feedUrl }),
+        }),
+      } as Parameters<typeof POST>[0]);
+      expect(createRes.status).toBe(500);
+    } finally {
+      db.exec('DROP TRIGGER IF EXISTS fail_article_insert_on_create;');
+    }
+
+    const feedRow = db
+      .prepare(
+        'SELECT id, etag, last_modified_header, last_fetch_status, last_fetch_at FROM feeds WHERE url = ?',
+      )
+      .get(feedUrl) as
+      | {
+          id: string;
+          etag: string | null;
+          last_modified_header: string | null;
+          last_fetch_status: string;
+          last_fetch_at: number | null;
+        }
+      | undefined;
+    expect(feedRow).toBeDefined();
+    expect(feedRow).toMatchObject({
+      etag: null,
+      last_modified_header: null,
+      last_fetch_status: 'never',
+      last_fetch_at: null,
+    });
+    expect(
+      db
+        .prepare('SELECT COUNT(*) FROM articles WHERE feed_id = ?')
+        .pluck()
+        .get(feedRow!.id),
+    ).toBe(0);
+
+    vi.mocked(fetchFeed).mockImplementationOnce(async (_url, opts) => {
+      if (opts?.etag === feedEtag || opts?.lastModified === feedLastModified) {
+        return {
+          success: true,
+          notModified: true,
+          httpStatus: 304,
+          items: [],
+        };
+      }
+      return {
+        success: true,
+        httpStatus: 200,
+        subscriptionUrl: feedUrl,
+        title: 'Deferred Create Feed',
+        description: 'Desc',
+        link: 'https://defer-create.example.com',
+        etag: feedEtag,
+        lastModified: feedLastModified,
+        items,
+      };
+    });
+
+    const ingestResult = await ingestFeed({ feedId: feedRow!.id });
+    expect(ingestResult.success).toBe(true);
+    expect(ingestResult.articlesNew).toBe(2);
+    expect(fetchFeed).toHaveBeenLastCalledWith(
+      feedUrl,
+      expect.objectContaining({
+        etag: undefined,
+        lastModified: undefined,
+      }),
+    );
+
+    expect(
+      db
+        .prepare('SELECT COUNT(*) FROM articles WHERE feed_id = ?')
+        .pluck()
+        .get(feedRow!.id),
+    ).toBe(2);
+    const recoveredRow = db
+      .prepare(
+        'SELECT etag, last_modified_header, last_fetch_status, last_fetch_at FROM feeds WHERE id = ?',
+      )
+      .get(feedRow!.id) as {
+      etag: string | null;
+      last_modified_header: string | null;
+      last_fetch_status: string;
+      last_fetch_at: number | null;
+    };
+    expect(recoveredRow.etag).toBe(feedEtag);
+    expect(recoveredRow.last_modified_header).toBe(feedLastModified);
+    expect(recoveredRow.last_fetch_status).toBe('success');
+    expect(recoveredRow.last_fetch_at).not.toBeNull();
+  });
 });

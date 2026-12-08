@@ -171,7 +171,7 @@ function persistFeedStream(input: {
         auth_username, auth_password, cookie_header, user_agent,
         etag, last_modified_header, last_fetch_status, last_fetch_at,
         poll_interval_mins, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'success', ?, NULL, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 'never', NULL, NULL, ?, ?)`,
     ).run(
       id,
       stream.normalizedUrl,
@@ -196,9 +196,6 @@ function persistFeedStream(input: {
       encryptedPassword,
       encryptedCookie,
       stream.userAgent,
-      stream.fetchResult.etag || null,
-      stream.fetchResult.lastModified || null,
-      nowMs,
       nowMs,
       nowMs,
     );

@@ -6108,4 +6108,167 @@ describe('feed settings, refresh, and batch APIs', () => {
       { id: 'batch-err-limit', poll_suspended_reason: null },
     ]);
   });
+
+  it('defers ETag and Last-Modified until article commit on PATCH /api/feeds/[id] URL migration so failed commits recover all articles on the next poll', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { ingestFeed } = await import('#lib/server/feed/ingester.ts');
+    const { PATCH } = await import('./[id]/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    const feedId = 'feed-defer-url-migration';
+    const oldUrl = 'https://old-migration.example/rss.xml';
+    const newUrl = 'https://new-migration.example/rss.xml';
+    const migratedEtag = '"migrated-etag-1"';
+    const migratedLastModified = 'Thu, 22 Oct 2026 09:15:00 GMT';
+    const migratedItems = [
+      {
+        guid: 'mig-1',
+        url: 'https://new-migration.example/posts/1',
+        title: 'Migrated Post 1',
+        summary: 'Summary 1',
+        content: '<p>Migrated Body 1</p>',
+        categories: ['news'],
+      },
+      {
+        guid: 'mig-2',
+        url: 'https://new-migration.example/posts/2',
+        title: 'Migrated Post 2',
+        summary: 'Summary 2',
+        content: '<p>Migrated Body 2</p>',
+        categories: ['tech'],
+      },
+    ];
+
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, enabled, etag, last_modified_header,
+        last_fetch_status, last_fetch_at, created_at, updated_at
+      ) VALUES (?, ?, ?, 1, ?, ?, 'success', ?, ?, ?)`,
+    ).run(
+      feedId,
+      oldUrl,
+      'Old Feed',
+      '"old-etag"',
+      'Mon, 01 Jan 2026 00:00:00 GMT',
+      now - 60_000,
+      now - 120_000,
+      now - 60_000,
+    );
+
+    fetcherMocks.fetchFeed.mockResolvedValueOnce({
+      success: true,
+      httpStatus: 200,
+      subscriptionUrl: newUrl,
+      format: 'rss',
+      title: 'Migrated Feed',
+      description: 'Migrated Desc',
+      link: 'https://new-migration.example',
+      etag: migratedEtag,
+      lastModified: migratedLastModified,
+      items: migratedItems,
+    });
+
+    db.exec(`
+      CREATE TRIGGER fail_article_insert_on_migrate
+      BEFORE INSERT ON articles
+      BEGIN
+        SELECT RAISE(ABORT, 'simulated migration article insert failure');
+      END;
+    `);
+
+    try {
+      const patchRes = await PATCH(
+        requestEvent('PATCH', { url: newUrl }, { id: feedId }),
+      );
+      expect(patchRes.status).toBe(500);
+    } finally {
+      db.exec('DROP TRIGGER IF EXISTS fail_article_insert_on_migrate;');
+    }
+
+    const afterFailureRow = db
+      .prepare(
+        'SELECT url, etag, last_modified_header, last_fetch_status, last_fetch_at FROM feeds WHERE id = ?',
+      )
+      .get(feedId) as {
+      url: string;
+      etag: string | null;
+      last_modified_header: string | null;
+      last_fetch_status: string;
+      last_fetch_at: number | null;
+    };
+    expect(afterFailureRow).toEqual({
+      url: newUrl,
+      etag: null,
+      last_modified_header: null,
+      last_fetch_status: 'never',
+      last_fetch_at: null,
+    });
+    expect(
+      db
+        .prepare('SELECT COUNT(*) FROM articles WHERE feed_id = ?')
+        .pluck()
+        .get(feedId),
+    ).toBe(0);
+
+    fetcherMocks.fetchFeed.mockImplementationOnce(
+      async (_url: string, opts?: { etag?: string; lastModified?: string }) => {
+        if (
+          opts?.etag === migratedEtag ||
+          opts?.lastModified === migratedLastModified
+        ) {
+          return {
+            success: true,
+            notModified: true,
+            httpStatus: 304,
+            items: [],
+          };
+        }
+        return {
+          success: true,
+          httpStatus: 200,
+          subscriptionUrl: newUrl,
+          format: 'rss',
+          title: 'Migrated Feed',
+          description: 'Migrated Desc',
+          link: 'https://new-migration.example',
+          etag: migratedEtag,
+          lastModified: migratedLastModified,
+          items: migratedItems,
+        };
+      },
+    );
+
+    const ingestResult = await ingestFeed({ feedId });
+    expect(ingestResult.success).toBe(true);
+    expect(ingestResult.articlesNew).toBe(2);
+    expect(fetcherMocks.fetchFeed).toHaveBeenLastCalledWith(
+      newUrl,
+      expect.objectContaining({
+        etag: undefined,
+        lastModified: undefined,
+      }),
+    );
+
+    expect(
+      db
+        .prepare('SELECT COUNT(*) FROM articles WHERE feed_id = ?')
+        .pluck()
+        .get(feedId),
+    ).toBe(2);
+    const recoveredRow = db
+      .prepare(
+        'SELECT etag, last_modified_header, last_fetch_status, last_fetch_at FROM feeds WHERE id = ?',
+      )
+      .get(feedId) as {
+      etag: string | null;
+      last_modified_header: string | null;
+      last_fetch_status: string;
+      last_fetch_at: number | null;
+    };
+    expect(recoveredRow.etag).toBe(migratedEtag);
+    expect(recoveredRow.last_modified_header).toBe(migratedLastModified);
+    expect(recoveredRow.last_fetch_status).toBe('success');
+    expect(recoveredRow.last_fetch_at).not.toBeNull();
+  });
 });

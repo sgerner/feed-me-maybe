@@ -940,8 +940,8 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         }
         updates.push(
           'url = ?',
-          'etag = ?',
-          'last_modified_header = ?',
+          'etag = NULL',
+          'last_modified_header = NULL',
           'last_fetch_at = NULL',
           'last_error = NULL',
           "last_fetch_status = 'never'",
@@ -951,12 +951,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           'last_http_status = NULL',
           'redirected_from_url = ?',
         );
-        values.push(
-          url,
-          nextEnabled ? validatedUrlResult.etag || null : null,
-          nextEnabled ? validatedUrlResult.lastModified || null : null,
-          nextRedirectedFromUrl,
-        );
+        values.push(url, nextRedirectedFromUrl);
       } else if (existing.poll_suspended_reason && nextEnabled) {
         // Confirming an interrupted redirect URL that now resolves back to the
         // current canonical URL clears suspension without treating an already
