@@ -5111,6 +5111,7 @@ describe('article enrichment', () => {
     expect(settledDisableJob?.status).toBe('completed');
     expect(settledDisableJob?.result).toEqual({
       articleId: 'art-midflight-disable',
+      aborted: true,
       processed: false,
       skipped: true,
     });

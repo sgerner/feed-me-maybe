@@ -11174,7 +11174,7 @@ async function executeJob(
       }
     }
     if (observed.entered && !observed.committed) {
-      return { articleId, processed: false, skipped: true };
+      return { articleId, processed: false, skipped: true, aborted: true };
     }
     const telemetry = observed.value;
     return {
@@ -11460,7 +11460,7 @@ async function settleClaimedJobWithOutput(
       (getAiConfigRevision() !== startedAiRevision ||
         hasUnreadableActiveAiCredentials())
     ) {
-      if (output.skipped === true) {
+      if (output.skipped === true && output.aborted !== true) {
         return {
           disposition: completeJob(job, output, finishNow).settled
             ? 'completed'
