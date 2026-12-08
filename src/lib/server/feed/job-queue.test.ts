@@ -12920,4 +12920,195 @@ describe('feed job queue', () => {
       expect(getJob(jobId)?.status).toBe('completed');
     }
   });
+
+  it('filters ineligible read unsaved articles in enqueueAiRetryBatch while preserving interactive: true for interactive read retries', async () => {
+    const { enqueueAiRetryBatch } = await import('./job-queue');
+    const { RECENT_AI_STALE_UPGRADE_WINDOW_MS } =
+      await import('./enrichment-sql');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+    const staleOldTs = now - RECENT_AI_STALE_UPGRADE_WINDOW_MS - 60_000;
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES ('feed-retry-read', 'https://retry-read.example/rss', 'Retry Read Feed', 1, ?, ?)`,
+    ).run(now, now);
+
+    const insertArticle = db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, read, saved, hidden, published_at, fetched_at, created_at, updated_at)
+       VALUES (?, 'feed-retry-read', ?, ?, 'Summary', '<p>Body text</p>', ?, ?, 0, ?, ?, ?, ?)`,
+    );
+    const insertMeta = db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, analysis_error, processed_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    );
+
+    // 1. Read unsaved failed without interactive -> ineligible.
+    insertArticle.run(
+      'art-jq-read-ineligible',
+      'https://retry-read.example/1',
+      'Read Ineligible',
+      1,
+      0,
+      now,
+      now,
+      now,
+      now,
+    );
+    insertMeta.run(
+      'meta-jq-read-ineligible',
+      'art-jq-read-ineligible',
+      '',
+      'failed',
+      'HTTP 503',
+      now,
+      now,
+    );
+
+    // 2. Read unsaved stale >7-day ready without interactive -> ineligible.
+    insertArticle.run(
+      'art-jq-read-stale-ready',
+      'https://retry-read.example/2',
+      'Read Stale Ready',
+      1,
+      0,
+      staleOldTs,
+      staleOldTs,
+      staleOldTs,
+      staleOldTs,
+    );
+    insertMeta.run(
+      'meta-jq-read-stale-ready',
+      'art-jq-read-stale-ready',
+      'Ready summary',
+      'ready',
+      '',
+      null,
+      staleOldTs,
+    );
+
+    // 3. Read unsaved with interactive: true -> eligible and preserves interactive: true.
+    insertArticle.run(
+      'art-jq-read-interactive',
+      'https://retry-read.example/3',
+      'Read Interactive',
+      1,
+      0,
+      now,
+      now,
+      now,
+      now,
+    );
+    insertMeta.run(
+      'meta-jq-read-interactive',
+      'art-jq-read-interactive',
+      '',
+      'failed',
+      'HTTP 503',
+      now,
+      now,
+    );
+
+    // 4. Read saved -> eligible without interactive: true.
+    insertArticle.run(
+      'art-jq-read-saved',
+      'https://retry-read.example/4',
+      'Read Saved',
+      1,
+      1,
+      now,
+      now,
+      now,
+      now,
+    );
+
+    // 5. Unread unsaved -> eligible without interactive: true.
+    insertArticle.run(
+      'art-jq-unread',
+      'https://retry-read.example/5',
+      'Unread',
+      0,
+      0,
+      now,
+      now,
+      now,
+      now,
+    );
+
+    const queuedIds = enqueueAiRetryBatch(
+      [
+        {
+          articleId: 'art-jq-read-ineligible',
+          feedId: 'feed-retry-read',
+          manual: true,
+        },
+        {
+          articleId: 'art-jq-read-stale-ready',
+          feedId: 'feed-retry-read',
+          manual: true,
+        },
+        {
+          articleId: 'art-jq-read-interactive',
+          feedId: 'feed-retry-read',
+          interactive: true,
+          manual: true,
+        },
+        {
+          articleId: 'art-jq-read-saved',
+          feedId: 'feed-retry-read',
+          interactive: true,
+          manual: true,
+        },
+        {
+          articleId: 'art-jq-unread',
+          feedId: 'feed-retry-read',
+          interactive: true,
+          manual: true,
+        },
+        {
+          articleId: 'art-jq-synthetic-unseeded',
+          feedId: 'feed-retry-read',
+          interactive: true,
+        },
+      ],
+      { now, limit: 25, db },
+    );
+
+    expect(queuedIds).toEqual([
+      'art-jq-read-interactive',
+      'art-jq-read-saved',
+      'art-jq-unread',
+      'art-jq-synthetic-unseeded',
+    ]);
+
+    const payloadByArticleId = new Map(
+      (
+        db
+          .prepare(
+            "SELECT payload FROM jobs WHERE type = 'ai_process' AND status = 'queued'",
+          )
+          .all() as Array<{ payload: string }>
+      ).map((row) => {
+        const parsed = JSON.parse(row.payload) as {
+          articleId: string;
+          interactive?: boolean;
+        };
+        return [parsed.articleId, parsed] as const;
+      }),
+    );
+
+    expect(payloadByArticleId.get('art-jq-read-interactive')?.interactive).toBe(
+      true,
+    );
+    expect(
+      payloadByArticleId.get('art-jq-read-saved')?.interactive,
+    ).toBeUndefined();
+    expect(
+      payloadByArticleId.get('art-jq-unread')?.interactive,
+    ).toBeUndefined();
+    expect(
+      payloadByArticleId.get('art-jq-synthetic-unseeded')?.interactive,
+    ).toBe(true);
+  });
 });

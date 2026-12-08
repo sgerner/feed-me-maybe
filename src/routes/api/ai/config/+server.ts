@@ -384,6 +384,9 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     }
 
     const retryNow = Date.now();
+    const recentStaleCutoffSql = String(
+      Math.floor(retryNow - RECENT_AI_STALE_UPGRADE_WINDOW_MS),
+    );
     markTrackedReadyRowsWithChangedPromptsStale(db, retryNow);
 
     const candidates = db
@@ -423,7 +426,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
            WHERE type = 'ai_process' AND status = 'failed'
          )
          SELECT a.id AS article_id, a.feed_id, a.title, a.author, a.categories,
-                a.summary, a.content, a.hidden, a.saved,
+                a.summary, a.content, a.hidden, a.saved, a.read,
                 am.id AS metadata_id, am.created_at AS metadata_created_at,
                 am.analysis_status, am.processed_at
          FROM retry_evidence e
@@ -432,7 +435,21 @@ export const POST: RequestHandler = async ({ request, locals }) => {
          LEFT JOIN article_ai_metadata am ON am.article_id = a.id
          WHERE f.enabled = 1 AND a.cleared_at IS NULL
            AND COALESCE(a.rejected, 0) = 0 AND COALESCE(a.thumbs_down, 0) = 0
-           AND (COALESCE(a.hidden, 0) = 0 OR COALESCE(a.saved, 0) = 1 OR ${buildPureHideOnOpenWhereClause('a')})
+           AND (
+             ${sqlArticleEligibleForBackgroundAi('a', 'am', recentStaleCutoffSql)}
+             OR ${buildPureHideOnOpenWhereClause('a')}
+             OR EXISTS (
+               SELECT 1 FROM jobs c_interactive
+               WHERE c_interactive.type = 'article_crawl'
+                 AND c_interactive.status = 'completed'
+                 AND CASE WHEN json_valid(c_interactive.payload) = 1
+                          THEN json_extract(c_interactive.payload, '$.articleId') END = +a.id
+                 AND CASE WHEN json_valid(c_interactive.result) = 1
+                          THEN json_extract(c_interactive.result, '$.upgraded') END = 1
+                 AND CASE WHEN json_valid(c_interactive.result) = 1
+                          THEN json_extract(c_interactive.result, '$.source') END IN ('app_open', 'manual', 'archive')
+             )
+           )
            AND (
              am.analysis_status IS NULL
              OR am.analysis_status NOT IN ('ready', 'skipped')
@@ -497,6 +514,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       content: string | null;
       hidden: number | null;
       saved: number | null;
+      read: number | null;
       metadata_id: string | null;
       metadata_created_at: number | null;
       analysis_status: string | null;
@@ -553,16 +571,20 @@ export const POST: RequestHandler = async ({ request, locals }) => {
 
         for (const article of preFiltered) {
           const isHidden = Boolean(article.hidden);
+          const isRead = Boolean(article.read);
           const isSaved = Boolean(article.saved);
           const isHiddenUnsaved = isHidden && !isSaved;
+          const isReadOrHiddenUnsaved = !isSaved && (isHidden || isRead);
           let interactive = false;
 
-          if (isHidden) {
-            if (isHiddenUnsaved) {
+          if (isHidden || isRead) {
+            if (isReadOrHiddenUnsaved) {
               interactive =
-                pureHideOnOpenIds.has(article.article_id) ||
+                (isHiddenUnsaved &&
+                  pureHideOnOpenIds.has(article.article_id)) ||
                 hasInteractiveCrawlUpgrade(article.article_id, db);
               if (
+                isHiddenUnsaved &&
                 article.analysis_status === 'ready' &&
                 article.processed_at != null &&
                 interactive &&
@@ -579,6 +601,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
             if (
               !canAnalyzeExistingArticle(article.article_id, {
                 interactive,
+                now: retryNow,
                 db,
               })
             ) {
@@ -590,7 +613,9 @@ export const POST: RequestHandler = async ({ request, locals }) => {
             articleId: article.article_id,
             feedId: article.feed_id,
             manual: true,
-            ...(interactive && isHiddenUnsaved ? { interactive: true } : {}),
+            ...(interactive && isReadOrHiddenUnsaved
+              ? { interactive: true }
+              : {}),
           });
           if (retryBatchItems.length >= 25) break;
         }

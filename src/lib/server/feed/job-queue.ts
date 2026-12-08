@@ -3479,6 +3479,7 @@ type AiBackfillCandidateRow = {
 type AiArticleEligibilityRow = {
   id: string;
   feed_id: string;
+  read: number | null;
   saved: number | null;
   hidden: number | null;
   rejected: number | null;
@@ -3724,7 +3725,7 @@ function loadAiArticleEligibilityRows(
   forEachChunk(articleIds, BATCH_ARTICLE_SELECT_CHUNK_SIZE, (chunk) => {
     const chunkRows = db
       .prepare(
-        `SELECT a.id, a.feed_id, a.saved, a.hidden, a.rejected, a.thumbs_down,
+        `SELECT a.id, a.feed_id, a.read, a.saved, a.hidden, a.rejected, a.thumbs_down,
                 a.cleared_at, f.enabled AS feed_enabled
          FROM articles a
          JOIN feeds f ON f.id = a.feed_id
@@ -7799,14 +7800,16 @@ export function enqueueAiRetryBatch(
     const ineligibleIds = new Set<string>();
     const articleMetaById = new Map<
       string,
-      { feedId: string; saved: boolean; hidden: boolean }
+      { feedId: string; read: boolean; saved: boolean; hidden: boolean }
     >();
 
     for (const row of loadAiArticleEligibilityRows(db, uniqueIds)) {
+      const read = Boolean(row.read);
       const saved = Boolean(row.saved);
       const hidden = Boolean(row.hidden);
       articleMetaById.set(row.id, {
         feedId: row.feed_id,
+        read,
         saved,
         hidden,
       });
@@ -7816,10 +7819,11 @@ export function enqueueAiRetryBatch(
         row.cleared_at != null ||
         row.rejected ||
         row.thumbs_down ||
-        (hidden &&
+        ((hidden || (read && !saved)) &&
           !options.trustedHiddenEligibility &&
           !canAnalyzeExistingArticle(row.id, {
             interactive: candidate?.interactive,
+            now,
             db,
           }))
       ) {
@@ -7878,7 +7882,7 @@ export function enqueueAiRetryBatch(
       const meta = articleMetaById.get(item.articleId);
       const resolvedFeedId = item.feedId ?? meta?.feedId;
       const includeInteractive = meta
-        ? Boolean(item.interactive) && meta.hidden && !meta.saved
+        ? Boolean(item.interactive) && !meta.saved && (meta.hidden || meta.read)
         : Boolean(item.interactive);
       payloads.push({
         articleId: item.articleId,
