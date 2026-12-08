@@ -5640,4 +5640,71 @@ describe('offline article cache', () => {
       'saved-unread-low-rank-updated-fallback',
     ]);
   });
+
+  it('preserves cached ai_summary across subsequent metadata merges and stays compatible with records omitting ai_summary', async () => {
+    // 1. Legacy record without ai_summary remains readable without adding an unexpected field
+    await cacheArticles('reader', [
+      {
+        id: 'art-legacy-no-summary',
+        url: 'https://example.com/legacy',
+        title: 'Legacy Cached Article',
+      },
+    ]);
+    const legacy = (await getCachedArticles('reader')).find(
+      (item) => item.id === 'art-legacy-no-summary',
+    );
+    expect(legacy).toBeDefined();
+    expect(legacy?.ai_summary).toBeUndefined();
+
+    // 2. Article cached with ai_summary retains it when later merged with an incoming record omitting or nulling ai_summary
+    await cacheArticles('reader', [
+      {
+        id: 'art-with-summary',
+        url: 'https://example.com/with-summary',
+        title: 'Summarized Article',
+        ai_summary: 'First cached AI summary.',
+      },
+    ]);
+
+    await cacheArticles('reader', [
+      {
+        id: 'art-with-summary',
+        url: 'https://example.com/with-summary',
+        title: 'Summarized Article',
+        read: true,
+      },
+    ]);
+    let merged = (await getCachedArticles('reader')).find(
+      (item) => item.id === 'art-with-summary',
+    );
+    expect(merged?.ai_summary).toBe('First cached AI summary.');
+    expect(merged?.read).toBe(true);
+
+    await cacheArticles('reader', [
+      {
+        id: 'art-with-summary',
+        url: 'https://example.com/with-summary',
+        title: 'Summarized Article',
+        ai_summary: null,
+      },
+    ]);
+    merged = (await getCachedArticles('reader')).find(
+      (item) => item.id === 'art-with-summary',
+    );
+    expect(merged?.ai_summary).toBe('First cached AI summary.');
+
+    // 3. New regenerated non-empty ai_summary replaces the previous summary
+    await cacheArticles('reader', [
+      {
+        id: 'art-with-summary',
+        url: 'https://example.com/with-summary',
+        title: 'Summarized Article',
+        ai_summary: 'Regenerated AI summary.',
+      },
+    ]);
+    merged = (await getCachedArticles('reader')).find(
+      (item) => item.id === 'art-with-summary',
+    );
+    expect(merged?.ai_summary).toBe('Regenerated AI summary.');
+  });
 });

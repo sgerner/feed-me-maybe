@@ -683,9 +683,18 @@ function mergeArticleWithPrevious(
         ? previous.body_origin
         : null;
   }
+  const nextAiSummary =
+    typeof incoming.ai_summary === 'string' && incoming.ai_summary.trim()
+      ? incoming.ai_summary
+      : typeof previous?.ai_summary === 'string' && previous.ai_summary.trim()
+        ? previous.ai_summary
+        : incoming.ai_summary !== undefined
+          ? incoming.ai_summary
+          : previous?.ai_summary;
   return {
     ...withExtra,
     content: nextContent,
+    ...(nextAiSummary !== undefined ? { ai_summary: nextAiSummary } : {}),
     ...(nextBodyOrigin !== undefined ? { body_origin: nextBodyOrigin } : {}),
     ...(savedAt !== undefined ? { saved_at: savedAt } : {}),
     ...(hideReason !== undefined ? { hide_reason: hideReason } : {}),
@@ -840,6 +849,7 @@ function hasCachedArticleChanged(
     previous.title !== next.title ||
     (previous.author ?? null) !== (next.author ?? null) ||
     (previous.summary ?? null) !== (next.summary ?? null) ||
+    (previous.ai_summary ?? null) !== (next.ai_summary ?? null) ||
     (previous.content ?? null) !== (next.content ?? null) ||
     (previous.body_origin ?? null) !== (next.body_origin ?? null) ||
     (previous.image_url ?? null) !== (next.image_url ?? null) ||
