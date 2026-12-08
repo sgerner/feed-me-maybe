@@ -193,7 +193,7 @@ export const articles = sqliteTable(
         )
         .where(sql`${table.read} = 0`),
       uniqueIndex('idx_articles_feed_url_noguid')
-        .on(table.feedId, table.url)
+        .on(table.feedId, table.url, sql`LOWER(TRIM(${table.title}))`)
         .where(sql`${table.guid} IS NULL OR ${table.guid} = ''`),
       index('idx_articles_feed_url_lookup').on(table.feedId, table.url),
       index('idx_articles_url').on(table.url),

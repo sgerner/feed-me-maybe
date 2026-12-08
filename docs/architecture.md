@@ -256,7 +256,7 @@ On first launch, the `app_settings` table has no `setup_complete` entry. After l
 
 - `idx_articles_feed_id` — articles by feed
 - `idx_articles_published_at` — articles by publication date (DESC)
-- `idx_articles_feed_url_noguid` — conditional unique constraint for URL deduplication when `guid` is empty
+- `idx_articles_feed_url_noguid` — conditional unique constraint for URL and title deduplication when `guid` is empty
 - `idx_fetch_logs_feed_id` — fetch logs by feed
 - `idx_jobs_status` — jobs by status and scheduled time
 - `idx_interactions_article` — interactions by article

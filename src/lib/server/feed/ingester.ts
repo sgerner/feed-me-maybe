@@ -1687,22 +1687,128 @@ export function commitFetchedFeedResult(options: {
         }
       }
 
+      const normalizeTitleKey = (value: string | null | undefined): string =>
+        (value || '').trim().toLowerCase();
+      const titlesMatch = (
+        a: string | null | undefined,
+        b: string | undefined,
+      ) => normalizeTitleKey(a) === normalizeTitleKey(b);
+
       const guidToUrls = new Map<string, Set<string>>();
+      const guidToTitles = new Map<string, Set<string>>();
+      const urlToItems = new Map<
+        string,
+        Array<{ rawGuid: string; title: string }>
+      >();
       for (const item of fetchResult.items) {
         if (!item.url) continue;
         const rawGuid = normalizeGuid(item.guid);
         const normalizedUrl = normalizeArticleUrl(item.url);
-        if (!rawGuid || !normalizedUrl) continue;
+        if (!normalizedUrl) continue;
+        let itemsAtUrl = urlToItems.get(normalizedUrl);
+        if (!itemsAtUrl) {
+          itemsAtUrl = [];
+          urlToItems.set(normalizedUrl, itemsAtUrl);
+        }
+        itemsAtUrl.push({ rawGuid, title: item.title || '' });
+        if (!rawGuid) continue;
         let urls = guidToUrls.get(rawGuid);
         if (!urls) {
           urls = new Set();
           guidToUrls.set(rawGuid, urls);
         }
         urls.add(normalizedUrl);
+        let titles = guidToTitles.get(rawGuid);
+        if (!titles) {
+          titles = new Set();
+          guidToTitles.set(rawGuid, titles);
+        }
+        titles.add(normalizeTitleKey(item.title));
       }
+      const isPermalinkSlugEdit = (
+        existingUrl: string,
+        incomingUrl: string,
+      ): boolean => {
+        try {
+          const parsedExisting = new URL(existingUrl);
+          const parsedIncoming = new URL(incomingUrl);
+          if (parsedExisting.origin !== parsedIncoming.origin) return false;
+          const pathA = parsedExisting.pathname.replace(/\/+$/, '');
+          const pathB = parsedIncoming.pathname.replace(/\/+$/, '');
+          if (!pathA || !pathB || pathA === pathB) return false;
+          const [shorter, longer] =
+            pathA.length < pathB.length ? [pathA, pathB] : [pathB, pathA];
+          if (!longer.startsWith(shorter)) return false;
+          const nextChar = longer[shorter.length];
+          return nextChar === '-' || nextChar === '_';
+        } catch {
+          return false;
+        }
+      };
+
       const nonUniqueGuids = new Set<string>();
       for (const [candidateGuid, urls] of guidToUrls) {
-        if (urls.size > 1) nonUniqueGuids.add(candidateGuid);
+        const titles = guidToTitles.get(candidateGuid);
+        if (urls.size > 1 || (titles && titles.size > 1)) {
+          nonUniqueGuids.add(candidateGuid);
+          continue;
+        }
+        const existing = existingByGuid.get(candidateGuid);
+        if (!existing) continue;
+        const existingUrl = normalizeArticleUrl(existing.url);
+        const incomingUrl = urls.values().next().value;
+        const incomingTitle = titles?.values().next().value ?? '';
+        if (
+          incomingUrl &&
+          existingUrl !== incomingUrl &&
+          normalizeTitleKey(existing.title) !== incomingTitle &&
+          !isPermalinkSlugEdit(existingUrl, incomingUrl)
+        ) {
+          const hasRotatingHandoff = Boolean(
+            urlToItems
+              .get(existingUrl)
+              ?.some(
+                (handoff) =>
+                  handoff.rawGuid !== candidateGuid &&
+                  !titlesMatch(existing.title, handoff.title),
+              ),
+          );
+          if (!hasRotatingHandoff) {
+            nonUniqueGuids.add(candidateGuid);
+          }
+        }
+      }
+      if (nonUniqueGuids.size > 0) {
+        const hasNoguidCollision = db.prepare(
+          "SELECT id FROM articles WHERE feed_id = ? AND url = ? AND LOWER(TRIM(title)) = LOWER(TRIM(?)) AND id != ? AND (guid IS NULL OR guid = '') LIMIT 1",
+        );
+        const clearArticleGuid = db.prepare(
+          "UPDATE articles SET guid = '' WHERE id = ?",
+        );
+        for (const row of existingRows) {
+          const rowGuid = normalizeGuid(row.guid || undefined);
+          if (!rowGuid || !nonUniqueGuids.has(rowGuid)) continue;
+          const collision = hasNoguidCollision.get(
+            feedId,
+            row.url,
+            row.title || '',
+            row.id,
+          ) as { id: string } | undefined;
+          if (!collision) {
+            clearArticleGuid.run(row.id);
+            row.guid = '';
+          }
+        }
+        for (const candidateGuid of nonUniqueGuids) {
+          existingByGuid.delete(candidateGuid);
+          const legacySuffix = getRedditLegacyIdSuffix(candidateGuid);
+          if (legacySuffix) {
+            const mapped = existingByRedditLegacySuffix.get(legacySuffix);
+            if (mapped && !normalizeGuid(mapped.guid || undefined)) {
+              existingByRedditLegacySuffix.delete(legacySuffix);
+            }
+          }
+        }
       }
 
       type PreparedItem = {
@@ -1747,11 +1853,6 @@ export function commitFetchedFeedResult(options: {
         });
       }
 
-      const titlesMatch = (
-        a: string | null | undefined,
-        b: string | undefined,
-      ) => (a || '').trim().toLowerCase() === (b || '').trim().toLowerCase();
-
       const findUrlMatch = (
         normalizedUrl: string,
         title: string,
@@ -1775,7 +1876,9 @@ export function commitFetchedFeedResult(options: {
         }
         return (
           candidates.find(
-            (candidate) => !normalizeGuid(candidate.guid || undefined),
+            (candidate) =>
+              !normalizeGuid(candidate.guid || undefined) &&
+              titlesMatch(candidate.title, title),
           ) ||
           candidates.find((candidate) => titlesMatch(candidate.title, title))
         );
@@ -2016,10 +2119,14 @@ export function commitFetchedFeedResult(options: {
             ? undefined
             : (db
                 .prepare(
-                  "SELECT id FROM articles WHERE feed_id = ? AND url = ? AND id != ? AND (guid IS NULL OR guid = '')",
+                  "SELECT id FROM articles WHERE feed_id = ? AND url = ? AND LOWER(TRIM(title)) = LOWER(TRIM(?)) AND id != ? AND (guid IS NULL OR guid = '')",
                 )
-                .get(feedId, normalizedUrl, existing.id) as
-                { id: string } | undefined);
+                .get(
+                  feedId,
+                  normalizedUrl,
+                  existing.title || '',
+                  existing.id,
+                ) as { id: string } | undefined);
           if (!urlCollision) {
             const oldNormalizedUrl = normalizeArticleUrl(existing.url);
             articleUpdates.push('url = ?');
@@ -2074,11 +2181,21 @@ export function commitFetchedFeedResult(options: {
             Boolean(item.title) &&
             item.title !== existing.title)
         ) {
-          articleUpdates.push('title = ?');
-          params.push(item.title);
-          existing.title = item.title;
-          needsUpdate = true;
-          textOrMetaMutated = true;
+          const titleCollision = effectiveGuid
+            ? undefined
+            : (db
+                .prepare(
+                  "SELECT id FROM articles WHERE feed_id = ? AND url = ? AND LOWER(TRIM(title)) = LOWER(TRIM(?)) AND id != ? AND (guid IS NULL OR guid = '')",
+                )
+                .get(feedId, existing.url, item.title, existing.id) as
+                { id: string } | undefined);
+          if (!titleCollision) {
+            articleUpdates.push('title = ?');
+            params.push(item.title);
+            existing.title = item.title;
+            needsUpdate = true;
+            textOrMetaMutated = true;
+          }
         }
 
         const boundedAuthor = item.author

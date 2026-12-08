@@ -187,4 +187,64 @@ describe('Drizzle schema parity with runtime migrations', () => {
       runtimeHandle.cleanup();
     }
   });
+
+  it('recreates idx_articles_feed_url_noguid scoped by LOWER(TRIM(title)) in migration 229 and stays idempotent', async () => {
+    const runtimeHandle = createTestDb('feed-me-maybe-mig-229-');
+    try {
+      const db = runtimeHandle.db;
+      const now = Date.now();
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+         VALUES ('f-229', 'https://example.com/229.xml', 'Mig 229 Feed', 1, ?, ?)`,
+      ).run(now, now);
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, guid, url, title, fetched_at, created_at, updated_at)
+         VALUES ('a-legacy', 'f-229', '', 'https://example.com/shared', 'First Briefing', ?, ?, ?)`,
+      ).run(now, now, now);
+
+      // Simulate pre-229 database with URL-only idx_articles_feed_url_noguid
+      db.exec(`
+        DROP INDEX IF EXISTS idx_articles_feed_url_noguid;
+        CREATE UNIQUE INDEX idx_articles_feed_url_noguid
+          ON articles(feed_id, url)
+          WHERE guid IS NULL OR guid = '';
+      `);
+      db.prepare('DELETE FROM schema_migrations WHERE version = 229').run();
+
+      const { initializeDatabase } = await import('./migrate');
+      initializeDatabase();
+      // Second startup must remain idempotent
+      initializeDatabase();
+
+      const indexSql = db
+        .prepare(
+          "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_articles_feed_url_noguid'",
+        )
+        .pluck()
+        .get() as string;
+      expect(indexSql).toMatch(/LOWER\s*\(\s*TRIM\s*\(\s*title\s*\)\s*\)/i);
+
+      // Distinct title at the same guid-less URL succeeds
+      expect(() =>
+        db
+          .prepare(
+            `INSERT INTO articles (id, feed_id, guid, url, title, fetched_at, created_at, updated_at)
+             VALUES ('a-second', 'f-229', '', 'https://example.com/shared', 'Second Briefing', ?, ?, ?)`,
+          )
+          .run(now, now, now),
+      ).not.toThrow();
+
+      // Same title (ignoring case and outer whitespace) at the same guid-less URL is rejected
+      expect(() =>
+        db
+          .prepare(
+            `INSERT INTO articles (id, feed_id, guid, url, title, fetched_at, created_at, updated_at)
+             VALUES ('a-dup', 'f-229', '', 'https://example.com/shared', '  first briefing  ', ?, ?, ?)`,
+          )
+          .run(now, now, now),
+      ).toThrow(/UNIQUE constraint failed/);
+    } finally {
+      runtimeHandle.cleanup();
+    }
+  });
 });
