@@ -465,7 +465,13 @@ describe('AI configuration API', () => {
       expect(beforePlan).toContain('idx_article_ai_metadata_status_recency');
       expect(beforePlan).toContain('idx_jobs_article_lookup');
       for (const detail of beforeAnalyzeDetails) {
-        if (detail.includes(' c ') || detail.includes(' active ')) {
+        if (
+          detail.includes(' c ') ||
+          detail.includes(' c_interactive ') ||
+          detail.includes(' c_recent ') ||
+          detail.includes(' ic_recent ') ||
+          detail.includes(' active ')
+        ) {
           expect(detail).toMatch(/idx_jobs_(active_)?article_lookup/);
         }
       }
@@ -489,7 +495,13 @@ describe('AI configuration API', () => {
         'SEARCH a USING INDEX sqlite_autoindex_articles_1 (id=?)',
       );
       for (const detail of afterAnalyzeDetails) {
-        if (detail.includes(' c ') || detail.includes(' active ')) {
+        if (
+          detail.includes(' c ') ||
+          detail.includes(' c_interactive ') ||
+          detail.includes(' c_recent ') ||
+          detail.includes(' ic_recent ') ||
+          detail.includes(' active ')
+        ) {
           expect(detail).toMatch(/idx_jobs_(active_)?article_lookup/);
         }
       }
@@ -4160,5 +4172,290 @@ describe('AI configuration API', () => {
       .prepare('SELECT status FROM jobs WHERE id = ?')
       .get('job-bg-only') as { status: string };
     expect(bgJob.status).toBe('queued');
+  });
+
+  it('filters ineligible read unsaved articles from retryFailed while preserving unread, saved, and interactively upgraded read articles', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { runDueJobs } = await import('#lib/server/feed/job-queue.ts');
+    const { RECENT_AI_STALE_UPGRADE_WINDOW_MS } =
+      await import('#lib/server/feed/enrichment-sql.ts');
+    const db = getDb();
+    const now = Date.now();
+    const staleOldTs = now - RECENT_AI_STALE_UPGRADE_WINDOW_MS - 60_000;
+
+    const saveRes = await post({
+      providerId: 'test-provider',
+      modelId: 'test-model',
+      config: { TEST_API_KEY: 'secret-key' },
+    });
+    expect(saveRes.status).toBe(200);
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES ('feed-read-filter', 'https://read-filter.example/rss', 'Read Filter Feed', 1, ?, ?)`,
+    ).run(now, now);
+
+    const insertArticle = db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, read, saved, hidden, published_at, fetched_at, created_at, updated_at)
+       VALUES (?, 'feed-read-filter', ?, ?, 'Readable summary', '<p>Readable article body.</p>', ?, ?, 0, ?, ?, ?, ?)`,
+    );
+    const insertMeta = db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, analysis_error, processed_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    );
+    const insertJob = db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, completed_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, 1, 3, ?, ?)`,
+    );
+
+    // 32 newer failed read, unsaved, non-hidden articles that would previously starve the 25-item batch.
+    for (let i = 0; i < 32; i += 1) {
+      const aid = `art-read-failed-${i}`;
+      const ts = now - i * 1_000;
+      insertArticle.run(
+        aid,
+        `https://read-filter.example/${aid}`,
+        `Read Failed ${i}`,
+        1,
+        0,
+        ts,
+        ts,
+        ts,
+        ts,
+      );
+      insertMeta.run(
+        `meta-${aid}`,
+        aid,
+        '',
+        'failed',
+        'HTTP 503',
+        ts,
+        ts - 100,
+      );
+      insertJob.run(
+        `job-fail-${aid}`,
+        'ai_process',
+        'failed',
+        JSON.stringify({ articleId: aid, feedId: 'feed-read-filter' }),
+        '{}',
+        'HTTP 503',
+        ts,
+        ts - 100,
+      );
+    }
+
+    // Older failed unread unsaved article (eligible).
+    const olderTs = now - 100_000;
+    insertArticle.run(
+      'art-unread-failed',
+      'https://read-filter.example/unread-failed',
+      'Unread Failed',
+      0,
+      0,
+      olderTs,
+      olderTs,
+      olderTs,
+      olderTs,
+    );
+    insertMeta.run(
+      'meta-unread-failed',
+      'art-unread-failed',
+      '',
+      'failed',
+      'HTTP 503',
+      olderTs,
+      olderTs - 100,
+    );
+
+    // Older failed read saved article (eligible).
+    insertArticle.run(
+      'art-read-saved-failed',
+      'https://read-filter.example/read-saved-failed',
+      'Read Saved Failed',
+      1,
+      1,
+      olderTs - 1_000,
+      olderTs - 1_000,
+      olderTs - 1_000,
+      olderTs - 1_000,
+    );
+    insertMeta.run(
+      'meta-read-saved-failed',
+      'art-read-saved-failed',
+      '',
+      'failed',
+      'HTTP 503',
+      olderTs - 1_000,
+      olderTs - 1_100,
+    );
+
+    // Read unsaved failed article WITH a completed interactive crawl upgrade (eligible with interactive: true).
+    insertArticle.run(
+      'art-read-interactive-failed',
+      'https://read-filter.example/read-interactive-failed',
+      'Read Interactive Failed',
+      1,
+      0,
+      olderTs - 2_000,
+      olderTs - 2_000,
+      olderTs - 2_000,
+      olderTs - 2_000,
+    );
+    insertMeta.run(
+      'meta-read-interactive-failed',
+      'art-read-interactive-failed',
+      '',
+      'failed',
+      'HTTP 503',
+      olderTs - 2_000,
+      olderTs - 2_100,
+    );
+    insertJob.run(
+      'job-crawl-read-interactive',
+      'article_crawl',
+      'completed',
+      JSON.stringify({
+        articleId: 'art-read-interactive-failed',
+        feedId: 'feed-read-filter',
+      }),
+      JSON.stringify({ upgraded: true, source: 'manual' }),
+      '',
+      olderTs - 2_050,
+      olderTs - 2_100,
+    );
+
+    // Stale >7-day read unsaved ready article with non-interactive crawl upgrade (must be excluded and keep processed_at).
+    const staleReadyProcessedAt = staleOldTs - 10_000;
+    insertArticle.run(
+      'art-read-stale-ready',
+      'https://read-filter.example/read-stale-ready',
+      'Read Stale Ready',
+      1,
+      0,
+      staleReadyProcessedAt,
+      staleReadyProcessedAt,
+      staleReadyProcessedAt,
+      staleReadyProcessedAt,
+    );
+    insertMeta.run(
+      'meta-read-stale-ready',
+      'art-read-stale-ready',
+      'Existing ready summary',
+      'ready',
+      '',
+      staleReadyProcessedAt,
+      staleReadyProcessedAt,
+    );
+    insertJob.run(
+      'job-crawl-read-stale-bg',
+      'article_crawl',
+      'completed',
+      JSON.stringify({
+        articleId: 'art-read-stale-ready',
+        feedId: 'feed-read-filter',
+      }),
+      JSON.stringify({ upgraded: true, source: 'background' }),
+      '',
+      staleOldTs,
+      staleOldTs - 500,
+    );
+
+    const retryRes = await post({ retryFailed: true });
+    expect(retryRes.status).toBe(200);
+    expect(await retryRes.json()).toMatchObject({ success: true, queued: 3 });
+
+    const queuedJobs = db
+      .prepare(
+        `SELECT payload FROM jobs
+         WHERE type = 'ai_process' AND status = 'queued'
+         ORDER BY rowid ASC`,
+      )
+      .all() as Array<{ payload: string }>;
+    const parsedPayloads = queuedJobs.map(
+      (row) =>
+        JSON.parse(row.payload) as {
+          articleId: string;
+          interactive?: boolean;
+          manual?: boolean;
+        },
+    );
+
+    expect(parsedPayloads.map((p) => p.articleId).sort()).toEqual([
+      'art-read-interactive-failed',
+      'art-read-saved-failed',
+      'art-unread-failed',
+    ]);
+
+    const interactivePayload = parsedPayloads.find(
+      (p) => p.articleId === 'art-read-interactive-failed',
+    );
+    expect(interactivePayload?.interactive).toBe(true);
+    expect(interactivePayload?.manual).toBe(true);
+
+    const savedPayload = parsedPayloads.find(
+      (p) => p.articleId === 'art-read-saved-failed',
+    );
+    expect(savedPayload?.interactive).toBeUndefined();
+
+    const unreadPayload = parsedPayloads.find(
+      (p) => p.articleId === 'art-unread-failed',
+    );
+    expect(unreadPayload?.interactive).toBeUndefined();
+
+    // Verify stale 7-day read ready row did NOT have processed_at cleared.
+    const staleReadyRow = db
+      .prepare(
+        'SELECT analysis_status, processed_at FROM article_ai_metadata WHERE article_id = ?',
+      )
+      .get('art-read-stale-ready') as {
+      analysis_status: string;
+      processed_at: number | null;
+    };
+    expect(staleReadyRow).toEqual({
+      analysis_status: 'ready',
+      processed_at: staleReadyProcessedAt,
+    });
+
+    // Verify the worker processes all 3 queued jobs (including the interactively upgraded read article) instead of skipping.
+    const fetchMock = vi.fn(async () =>
+      Response.json({
+        choices: [
+          {
+            finish_reason: 'stop',
+            message: {
+              content: JSON.stringify({
+                summary: 'Recovered retry summary.',
+                topics: ['Tech'],
+                entities: [],
+                contentType: 'analysis',
+                relevanceScore: 0.75,
+                noveltyScore: 0.7,
+                qualityScore: 0.8,
+                likelyUserInterest: 'high',
+                signals: [],
+                explanation: 'Processed successfully.',
+              }),
+            },
+          },
+        ],
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await runDueJobs({ now: now + 1_000, maxJobs: 10, types: ['ai_process'] });
+
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    const interactiveMeta = db
+      .prepare(
+        'SELECT analysis_status, summary FROM article_ai_metadata WHERE article_id = ?',
+      )
+      .get('art-read-interactive-failed') as {
+      analysis_status: string;
+      summary: string;
+    };
+    expect(interactiveMeta).toEqual({
+      analysis_status: 'ready',
+      summary: 'Recovered retry summary.',
+    });
   });
 });
