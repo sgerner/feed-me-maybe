@@ -288,6 +288,62 @@ describe('/api/tokens CRUD, /settings/tokens server load, and UI syndication vie
     expect(
       tokensDoc.querySelector('[data-builder-feed-url]')?.getAttribute('value'),
     ).toBe('http://localhost/syndication/search/ss-1.atom');
+    const copyUrlBtn = tokensDoc.querySelector('[data-builder-copy-url]');
+    expect(copyUrlBtn?.getAttribute('aria-disabled')).toBe('true');
+    expect(copyUrlBtn?.getAttribute('aria-describedby')).toBe(
+      'builder-url-status',
+    );
+    expect(
+      tokensDoc.getElementById('builder-url-status')?.textContent?.trim(),
+    ).toContain('read token secret');
+    expect(
+      tokensDoc
+        .querySelector('[data-builder-toggle-secret]')
+        ?.getAttribute('aria-disabled'),
+    ).toBe('true');
+
+    // Empty category and empty query do not fabricate 'Tech' or 'is:saved'
+    mockPage.url = new URL(
+      'http://localhost/settings/tokens?stream=category&format=rss',
+    );
+    const emptyCategoryDoc = renderDom(TokensPage, {
+      data: {
+        tokens: [],
+        categories: [],
+        savedSearches: [],
+      },
+    });
+    expect(
+      emptyCategoryDoc
+        .querySelector('[data-builder-feed-url]')
+        ?.getAttribute('value'),
+    ).toBe('http://localhost/syndication/category.rss');
+    expect(
+      emptyCategoryDoc
+        .querySelector('[data-builder-copy-url]')
+        ?.getAttribute('aria-disabled'),
+    ).toBe('true');
+
+    mockPage.url = new URL(
+      'http://localhost/settings/tokens?stream=search&format=rss',
+    );
+    const emptySearchDoc = renderDom(TokensPage, {
+      data: {
+        tokens: [],
+        categories: [],
+        savedSearches: [],
+      },
+    });
+    expect(
+      emptySearchDoc
+        .querySelector('[data-builder-feed-url]')
+        ?.getAttribute('value'),
+    ).toBe('http://localhost/syndication/search.rss?sort=recent');
+    expect(
+      emptySearchDoc
+        .querySelector('[data-builder-copy-url]')
+        ?.getAttribute('aria-disabled'),
+    ).toBe('true');
 
     // /saved quick feed copy & builder link
     mockPage.url = new URL('http://localhost/saved');

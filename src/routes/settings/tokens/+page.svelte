@@ -4,6 +4,7 @@
   import { tick, untrack } from 'svelte';
   import { fly } from 'svelte/transition';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import SpinnerButton from '#lib/components/SpinnerButton.svelte';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import {
     buildSyndicationUrl,
@@ -13,6 +14,13 @@
     type SyndicationFormat,
     type SyndicationStreamKind,
   } from '#lib/syndication.ts';
+  import {
+    createFocusGuard,
+    escapeDismiss,
+    findElementById,
+    guardAriaDisabledClick,
+    guardAriaDisabledKeydown,
+  } from '#lib/utils/focus.ts';
 
   type TokenRecord = {
     id: string;
@@ -121,15 +129,85 @@
     return 7;
   }
 
-  const initialParams = untrack(() => page.url.searchParams);
-  const initialCategories = untrack(() => data.categories ?? []);
-  const initialSearches = untrack(() => data.savedSearches ?? []);
+  const TOKEN_PREVIEW_MASK = '••••••••';
+
+  function readBuilderStateFromParams(
+    params: Pick<URLSearchParams, 'get'>,
+    availableCategories: string[],
+    availableSearches: SavedSearchOption[],
+  ) {
+    const searchIdParam = params.get('searchId')?.trim() || '';
+    const queryParam = params.get('q')?.trim() || '';
+    const stream = parseInitialStream(params.get('stream'));
+    const format = normalizeSyndicationFormat(params.get('format')) ?? 'rss';
+    const category =
+      params.get('category')?.trim() || availableCategories[0] || '';
+    const categorySort: 'newest' | 'ranked' | 'oldest' =
+      params.get('sort') === 'ranked'
+        ? 'ranked'
+        : params.get('sort') === 'oldest'
+          ? 'oldest'
+          : 'newest';
+    const searchMode: 'saved' | 'query' = searchIdParam
+      ? 'saved'
+      : queryParam
+        ? 'query'
+        : availableSearches.length > 0
+          ? 'saved'
+          : 'query';
+    const searchId = searchIdParam || availableSearches[0]?.id || '';
+    const searchQuery = queryParam;
+    const searchSort: 'recent' | 'oldest' | 'relevance' =
+      params.get('sort') === 'relevance'
+        ? 'relevance'
+        : params.get('sort') === 'oldest'
+          ? 'oldest'
+          : 'recent';
+    const briefingDays = parseInitialDays(params.get('days'));
+    const briefingCategory =
+      stream === 'briefing' ? params.get('category')?.trim() || '' : '';
+
+    return {
+      stream,
+      format,
+      category,
+      categorySort,
+      searchMode,
+      searchId,
+      searchQuery,
+      searchSort,
+      briefingDays,
+      briefingCategory,
+    };
+  }
+
+  function maskSyndicationUrlToken(url: string): string {
+    const queryIndex = url.indexOf('?');
+    if (queryIndex === -1) return url;
+    const base = url.slice(0, queryIndex);
+    const query = url.slice(queryIndex + 1);
+    const maskedParams = query
+      .split('&')
+      .map((part) =>
+        part.startsWith('token=') ? `token=${TOKEN_PREVIEW_MASK}` : part,
+      );
+    return `${base}?${maskedParams.join('&')}`;
+  }
+
+  const initialSearch = untrack(() => page.url.search);
+  const initialBuilder = readBuilderStateFromParams(
+    untrack(() => page.url.searchParams),
+    untrack(() => data.categories ?? []),
+    untrack(() => data.savedSearches ?? []),
+  );
 
   let tokenName = $state('');
   let tokenScope = $state<ReadTokenScope>('feeds');
   let createError = $state('');
   let createErrorField = $state<'name' | 'scope' | 'form' | null>(null);
   let isCreating = $state(false);
+  let createFormEl = $state<HTMLFormElement | null>(null);
+  let createSubmitBtnEl = $state<HTMLButtonElement | null>(null);
 
   let revealedSecret = $state<string | null>(null);
   let revealedToken = $state<TokenRecord | null>(null);
@@ -139,59 +217,52 @@
   let revokingId = $state<string | null>(null);
   let actionError = $state('');
 
-  const initialSearchIdParam = initialParams.get('searchId')?.trim() || '';
-  const initialQueryParam = initialParams.get('q')?.trim() || '';
-
-  let builderStream = $state<SyndicationStreamKind>(
-    parseInitialStream(initialParams.get('stream')),
-  );
-  let builderFormat = $state<SyndicationFormat>(
-    normalizeSyndicationFormat(initialParams.get('format')) ?? 'rss',
-  );
-  let builderCategory = $state(
-    initialParams.get('category')?.trim() || initialCategories[0] || '',
-  );
+  let builderStream = $state<SyndicationStreamKind>(initialBuilder.stream);
+  let builderFormat = $state<SyndicationFormat>(initialBuilder.format);
+  let builderCategory = $state(initialBuilder.category);
   let builderCategorySort = $state<'newest' | 'ranked' | 'oldest'>(
-    initialParams.get('sort') === 'ranked'
-      ? 'ranked'
-      : initialParams.get('sort') === 'oldest'
-        ? 'oldest'
-        : 'newest',
+    initialBuilder.categorySort,
   );
-  let builderSearchMode = $state<'saved' | 'query'>(
-    initialSearchIdParam
-      ? 'saved'
-      : initialQueryParam
-        ? 'query'
-        : initialSearches.length > 0
-          ? 'saved'
-          : 'query',
-  );
-  let builderSearchId = $state(
-    initialSearchIdParam || initialSearches[0]?.id || '',
-  );
-  let builderSearchQuery = $state(initialQueryParam || 'is:saved');
+  let builderSearchMode = $state<'saved' | 'query'>(initialBuilder.searchMode);
+  let builderSearchId = $state(initialBuilder.searchId);
+  let builderSearchQuery = $state(initialBuilder.searchQuery);
   let builderSearchSort = $state<'recent' | 'oldest' | 'relevance'>(
-    initialParams.get('sort') === 'relevance'
-      ? 'relevance'
-      : initialParams.get('sort') === 'oldest'
-        ? 'oldest'
-        : 'recent',
+    initialBuilder.searchSort,
   );
-  let builderBriefingDays = $state<number>(
-    parseInitialDays(initialParams.get('days')),
-  );
-  let builderBriefingCategory = $state(
-    initialParams.get('stream') === 'briefing'
-      ? initialParams.get('category')?.trim() || ''
-      : '',
-  );
+  let builderBriefingDays = $state<number>(initialBuilder.briefingDays);
+  let builderBriefingCategory = $state(initialBuilder.briefingCategory);
   let builderToken = $state('');
+  let builderTokenId = $state<string | null>(null);
+  let builderTokenPrefix = $state<string | null>(null);
+  let showBuilderUrlSecret = $state(false);
   let copiedBuilderUrl = $state(false);
+
+  let lastSyncedSearch = initialSearch;
 
   const tokens = $derived<TokenRecord[]>(data.tokens ?? []);
   const categories = $derived<string[]>(data.categories ?? []);
   const savedSearches = $derived<SavedSearchOption[]>(data.savedSearches ?? []);
+
+  $effect(() => {
+    const currentSearch = page.url.search;
+    if (currentSearch === lastSyncedSearch) return;
+    lastSyncedSearch = currentSearch;
+    const next = readBuilderStateFromParams(
+      new URLSearchParams(currentSearch),
+      untrack(() => categories),
+      untrack(() => savedSearches),
+    );
+    builderStream = next.stream;
+    builderFormat = next.format;
+    builderCategory = next.category;
+    builderCategorySort = next.categorySort;
+    builderSearchMode = next.searchMode;
+    builderSearchId = next.searchId;
+    builderSearchQuery = next.searchQuery;
+    builderSearchSort = next.searchSort;
+    builderBriefingDays = next.briefingDays;
+    builderBriefingCategory = next.briefingCategory;
+  });
 
   const currentOrigin = $derived(page.url.origin || 'http://localhost:3000');
 
@@ -207,24 +278,24 @@
       return buildSyndicationUrl(currentOrigin, {
         stream: 'category',
         format: builderFormat,
-        category: builderCategory.trim() || 'Tech',
+        category: builderCategory.trim() || null,
         sort: builderCategorySort === 'newest' ? null : builderCategorySort,
         token: builderToken,
       });
     }
     if (builderStream === 'search') {
-      if (builderSearchMode === 'saved' && builderSearchId.trim()) {
+      if (builderSearchMode === 'saved') {
         return buildSyndicationUrl(currentOrigin, {
           stream: 'search',
           format: builderFormat,
-          searchId: builderSearchId.trim(),
+          searchId: builderSearchId.trim() || null,
           token: builderToken,
         });
       }
       return buildSyndicationUrl(currentOrigin, {
         stream: 'search',
         format: builderFormat,
-        query: builderSearchQuery.trim() || 'is:saved',
+        query: builderSearchQuery.trim() || null,
         sort: builderSearchSort,
         token: builderToken,
       });
@@ -238,28 +309,71 @@
     });
   });
 
-  const builderValidationHint = $derived.by(() => {
+  const builderValidation = $derived.by(() => {
+    const missing: string[] = [];
     if (builderStream === 'category' && !builderCategory.trim()) {
-      return 'Enter or select a category name (previewing "Tech").';
-    }
-    if (
+      missing.push('a category name');
+    } else if (
       builderStream === 'search' &&
       builderSearchMode === 'saved' &&
       !builderSearchId.trim()
     ) {
-      return 'Select a saved search or switch to a custom query.';
-    }
-    if (
+      missing.push('a saved search');
+    } else if (
       builderStream === 'search' &&
       builderSearchMode === 'query' &&
       !builderSearchQuery.trim()
     ) {
-      return 'Enter a search query (previewing "is:saved").';
+      missing.push('a search query');
     }
+
     if (!builderToken.trim()) {
-      return 'Paste a read token secret above (or create a new token) to embed ?token= for external feed readers.';
+      missing.push('a read token secret');
     }
-    return '';
+
+    const ready = missing.length === 0;
+    let message = '';
+    if (!ready) {
+      if (
+        missing.length === 1 &&
+        builderStream === 'search' &&
+        builderSearchMode === 'saved' &&
+        !builderSearchId.trim()
+      ) {
+        message =
+          'Select a saved search (or switch to a custom query) to enable Copy feed URL.';
+      } else {
+        const list =
+          missing.length === 1
+            ? missing[0]
+            : `${missing.slice(0, -1).join(', ')} and ${missing[missing.length - 1]}`;
+        message = `Enter ${list} to enable Copy feed URL.`;
+      }
+    }
+
+    return {
+      ready,
+      missing,
+      message,
+    };
+  });
+
+  const hasBuilderToken = $derived(builderToken.trim().length > 0);
+
+  const displayedFeedUrl = $derived(
+    hasBuilderToken && !showBuilderUrlSecret
+      ? maskSyndicationUrlToken(generatedFeedUrl)
+      : generatedFeedUrl,
+  );
+
+  const builderStatusMessage = $derived.by(() => {
+    if (!builderValidation.ready) {
+      return builderValidation.message;
+    }
+    if (showBuilderUrlSecret) {
+      return 'Token secret is visible in preview. Copy feed URL copies the full authenticated URL.';
+    }
+    return 'Token secret is masked in preview. Copy feed URL copies the full authenticated URL.';
   });
 
   function formatTimestamp(ms: number | null | undefined): string {
@@ -317,11 +431,26 @@
       return;
     }
 
+    const form =
+      (event.currentTarget as HTMLFormElement | null) ?? createFormEl;
+    const activeEl =
+      typeof document !== 'undefined'
+        ? (document.activeElement as HTMLElement | null)
+        : null;
+    const submitOrigin =
+      (activeEl && activeEl !== form && form?.contains(activeEl)
+        ? activeEl
+        : null) ??
+      (event.submitter as HTMLElement | null) ??
+      createSubmitBtnEl;
+    const focusGuard = createFocusGuard(submitOrigin ?? form);
+
     isCreating = true;
     createError = '';
     createErrorField = null;
     actionError = '';
 
+    let created = false;
     try {
       const res = await fetchWithCsrf('/api/tokens', {
         method: 'POST',
@@ -346,15 +475,17 @@
         return;
       }
 
+      created = true;
       revealedSecret = body.secret;
       revealedToken = body.token;
       copiedSecret = false;
       builderToken = body.secret;
+      builderTokenId = body.token.id;
+      builderTokenPrefix = body.token.tokenPrefix;
+      showBuilderUrlSecret = false;
       tokenName = '';
       addToast(`Created token "${body.token.name}"`, 'success');
       await refreshAll();
-      await tick();
-      document.getElementById('created-token-secret-heading')?.focus();
     } catch {
       createError =
         'Could not create token. Check your connection and try again.';
@@ -362,6 +493,19 @@
       addToast(createError, 'error');
     } finally {
       isCreating = false;
+    }
+
+    await tick();
+    if (created) {
+      focusGuard.restore([
+        () => findElementById('created-token-secret-heading'),
+        () => createSubmitBtnEl,
+      ]);
+    } else {
+      focusGuard.retain([
+        () => createSubmitBtnEl,
+        () => findElementById('token-name'),
+      ]);
     }
   }
 
@@ -383,6 +527,7 @@
   }
 
   async function handleCopyBuilderUrl() {
+    if (!builderValidation.ready) return;
     const ok = await copyTextToClipboard(generatedFeedUrl);
     if (ok) {
       copiedBuilderUrl = true;
@@ -408,6 +553,7 @@
   }
 
   async function cancelRevoke(id: string) {
+    if (revokingId === id) return;
     confirmingRevokeId = null;
     await tick();
     document
@@ -415,12 +561,22 @@
       ?.focus();
   }
 
-  async function confirmRevoke(token: TokenRecord) {
+  async function confirmRevoke(
+    token: TokenRecord,
+    trigger?: HTMLElement | null,
+  ) {
     if (revokingId === token.id) return;
     const index = tokens.findIndex((item) => item.id === token.id);
+    const focusGuard = createFocusGuard(
+      trigger ??
+        document.querySelector<HTMLButtonElement>(
+          `[data-token-confirm-revoke="${token.id}"]`,
+        ),
+    );
     revokingId = token.id;
     actionError = '';
 
+    let revoked = false;
     try {
       const res = await fetchWithCsrf(
         `/api/tokens/${encodeURIComponent(token.id)}`,
@@ -435,29 +591,60 @@
         return;
       }
 
+      revoked = true;
+      const trimmedBuilderToken = builderToken.trim();
+      const matchesBuilderToken =
+        builderTokenId === token.id ||
+        (Boolean(token.tokenPrefix) &&
+          (builderTokenPrefix === token.tokenPrefix ||
+            trimmedBuilderToken.startsWith(token.tokenPrefix)));
+
+      if (matchesBuilderToken) {
+        builderToken = '';
+        builderTokenId = null;
+        builderTokenPrefix = null;
+        showBuilderUrlSecret = false;
+      }
+
       if (revealedToken?.id === token.id) {
-        if (builderToken === revealedSecret) {
-          builderToken = '';
-        }
         revealedSecret = null;
         revealedToken = null;
       }
       confirmingRevokeId = null;
       addToast(`Revoked token "${token.name}"`, 'success');
       await refreshAll();
-      await tick();
-      const revokeButtons = Array.from(
-        document.querySelectorAll<HTMLButtonElement>('[data-token-revoke]'),
-      );
-      (
-        revokeButtons[Math.min(index, revokeButtons.length - 1)] ||
-        document.getElementById('active-tokens-heading')
-      )?.focus();
     } catch {
       actionError = 'Failed to revoke token.';
       addToast(actionError, 'error');
     } finally {
       revokingId = null;
+    }
+
+    await tick();
+    if (revoked) {
+      focusGuard.restore([
+        () => {
+          const revokeButtons = Array.from(
+            document.querySelectorAll<HTMLButtonElement>('[data-token-revoke]'),
+          );
+          return (
+            revokeButtons[Math.min(index, revokeButtons.length - 1)] ?? null
+          );
+        },
+        () => findElementById('active-tokens-heading'),
+      ]);
+    } else {
+      focusGuard.retain([
+        () =>
+          document.querySelector<HTMLButtonElement>(
+            `[data-token-confirm-revoke="${token.id}"]`,
+          ),
+        () =>
+          document.querySelector<HTMLButtonElement>(
+            `[data-token-revoke="${token.id}"]`,
+          ),
+        () => findElementById('active-tokens-heading'),
+      ]);
     }
   }
 </script>
@@ -566,6 +753,7 @@
     </p>
 
     <form
+      bind:this={createFormEl}
       class="grid gap-4"
       onsubmit={handleCreateToken}
       aria-describedby={createError && createErrorField === 'form'
@@ -640,13 +828,15 @@
       {/if}
 
       <div>
-        <button
+        <SpinnerButton
+          id="token-create-submit"
+          bind:buttonEl={createSubmitBtnEl}
           type="submit"
-          class="btn preset-filled-primary-500 h-10 px-4 text-sm"
-          disabled={isCreating}
-        >
-          {isCreating ? 'Creating token…' : 'Create token'}
-        </button>
+          busy={isCreating}
+          label="Create token"
+          busyLabel="Creating token…"
+          baseClass="btn preset-filled-primary-500 inline-flex h-10 items-center justify-center gap-2 px-4 text-sm"
+        />
       </div>
     </form>
   </section>
@@ -723,25 +913,57 @@
 
             <div class="flex shrink-0 flex-wrap items-center gap-2">
               {#if confirmingRevokeId === token.id}
-                <button
-                  type="button"
-                  data-token-confirm-revoke={token.id}
-                  aria-label={`Confirm revoke ${token.name}`}
-                  class="btn preset-filled-error-500 h-8 px-3 text-xs"
-                  disabled={revokingId === token.id}
-                  onclick={() => void confirmRevoke(token)}
+                <div
+                  class="flex flex-wrap items-center gap-2"
+                  role="group"
+                  aria-label={`Confirm revoking ${token.name}`}
+                  use:escapeDismiss={{
+                    enabled: revokingId !== token.id,
+                    onEscape: () => {
+                      if (
+                        revokingId === token.id ||
+                        document.querySelector('[aria-modal="true"]')
+                      ) {
+                        return;
+                      }
+                      void cancelRevoke(token.id);
+                    },
+                  }}
                 >
-                  {revokingId === token.id ? 'Revoking…' : 'Confirm revoke'}
-                </button>
-                <button
-                  type="button"
-                  aria-label={`Cancel revoke ${token.name}`}
-                  class="btn preset-tonal h-8 px-3 text-xs"
-                  disabled={revokingId === token.id}
-                  onclick={() => void cancelRevoke(token.id)}
-                >
-                  Cancel
-                </button>
+                  <SpinnerButton
+                    id={`token-confirm-revoke-${token.id}`}
+                    data-token-confirm-revoke={token.id}
+                    busy={revokingId === token.id}
+                    label="Confirm revoke"
+                    busyLabel="Revoking…"
+                    aria-label={`Confirm revoke ${token.name}`}
+                    baseClass="btn preset-filled-error-500 inline-flex h-8 items-center justify-center gap-1.5 px-3 text-xs"
+                    onclick={(event) =>
+                      void confirmRevoke(token, event.currentTarget)}
+                  />
+                  <button
+                    type="button"
+                    aria-disabled={revokingId === token.id}
+                    aria-label={`Cancel revoke ${token.name}`}
+                    class="btn preset-tonal h-8 px-3 text-xs {revokingId ===
+                    token.id
+                      ? 'cursor-not-allowed opacity-60'
+                      : ''}"
+                    onclick={(event) => {
+                      if (
+                        guardAriaDisabledClick(event, revokingId === token.id)
+                      ) {
+                        return;
+                      }
+                      void cancelRevoke(token.id);
+                    }}
+                    onkeydown={(event) => {
+                      guardAriaDisabledKeydown(event, revokingId === token.id);
+                    }}
+                  >
+                    Cancel
+                  </button>
+                </div>
               {:else}
                 <button
                   type="button"
@@ -824,11 +1046,6 @@
               placeholder="e.g. Systems or Tech"
               class="input glass-input text-sm"
             />
-            <datalist id="builder-category-options">
-              {#each categories as category (category)}
-                <option value={category}></option>
-              {/each}
-            </datalist>
           </label>
 
           <label class="label" for="builder-category-sort">
@@ -974,6 +1191,12 @@
         </div>
       {/if}
 
+      <datalist id="builder-category-options">
+        {#each categories as category (category)}
+          <option value={category}></option>
+        {/each}
+      </datalist>
+
       <label class="label" for="builder-token">
         <span class="mb-1 block text-xs font-medium text-surface-200">
           Read Token Secret (for RSS Reader <code>?token=</code> Auth)
@@ -982,6 +1205,20 @@
           id="builder-token"
           type="password"
           bind:value={builderToken}
+          oninput={() => {
+            const trimmed = builderToken.trim();
+            if (!trimmed) {
+              builderTokenId = null;
+              builderTokenPrefix = null;
+              showBuilderUrlSecret = false;
+            } else if (
+              builderTokenPrefix &&
+              !trimmed.startsWith(builderTokenPrefix)
+            ) {
+              builderTokenId = null;
+              builderTokenPrefix = null;
+            }
+          }}
           placeholder="fmm_…"
           autocomplete="off"
           class="input glass-input font-mono text-xs"
@@ -1006,21 +1243,60 @@
             data-builder-feed-url
             type="text"
             readonly
-            value={generatedFeedUrl}
+            value={displayedFeedUrl}
+            aria-describedby="builder-url-status"
             class="input glass-input flex-1 font-mono text-xs text-primary-200"
             onclick={(event) => event.currentTarget.select()}
           />
-          <button
-            type="button"
-            class="btn preset-filled-primary-500 h-9 shrink-0 px-3.5 text-xs"
-            onclick={() => void handleCopyBuilderUrl()}
-          >
-            {copiedBuilderUrl ? 'Copied feed URL' : 'Copy feed URL'}
-          </button>
+          <div class="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              data-builder-toggle-secret
+              class="btn preset-tonal h-9 shrink-0 px-3 text-xs {!hasBuilderToken
+                ? 'cursor-not-allowed opacity-60'
+                : ''}"
+              aria-pressed={showBuilderUrlSecret}
+              aria-disabled={!hasBuilderToken}
+              aria-label={showBuilderUrlSecret
+                ? 'Hide token secret in subscription URL preview'
+                : 'Show token secret in subscription URL preview'}
+              onclick={(event) => {
+                if (guardAriaDisabledClick(event, !hasBuilderToken)) {
+                  return;
+                }
+                showBuilderUrlSecret = !showBuilderUrlSecret;
+              }}
+              onkeydown={(event) => {
+                guardAriaDisabledKeydown(event, !hasBuilderToken);
+              }}
+            >
+              {showBuilderUrlSecret ? 'Hide' : 'Show'}
+            </button>
+            <button
+              type="button"
+              data-builder-copy-url
+              class="btn preset-filled-primary-500 h-9 shrink-0 px-3.5 text-xs {!builderValidation.ready
+                ? 'cursor-not-allowed opacity-60'
+                : ''}"
+              aria-disabled={!builderValidation.ready}
+              aria-describedby="builder-url-status"
+              onclick={(event) => {
+                if (guardAriaDisabledClick(event, !builderValidation.ready)) {
+                  return;
+                }
+                void handleCopyBuilderUrl();
+              }}
+              onkeydown={(event) => {
+                guardAriaDisabledKeydown(event, !builderValidation.ready);
+              }}
+            >
+              {copiedBuilderUrl ? 'Copied feed URL' : 'Copy feed URL'}
+            </button>
+          </div>
         </div>
-        {#if builderValidationHint}
-          <p class="mt-2 text-xs text-surface-400">{builderValidationHint}</p>
-        {/if}
+        <p id="builder-url-status" class="mt-2 text-xs text-surface-400">
+          {builderStatusMessage}
+        </p>
       </div>
     </div>
   </section>
