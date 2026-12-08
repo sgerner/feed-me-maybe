@@ -108,7 +108,10 @@ export const load: PageServerLoad = async ({ locals, url, request }) => {
           ashId: snapshot.historyWatermark,
           uiId: snapshot.interactionWatermark,
           ...(sort === 'ranked'
-            ? { score: Number(lastRow._cursor_score ?? 0) }
+            ? {
+                shId: snapshot.scoreWatermark,
+                score: Number(lastRow._cursor_score ?? 0),
+              }
             : {}),
           timestamp: Number(lastRow._cursor_ts ?? 0),
           id: String(lastRow.id),

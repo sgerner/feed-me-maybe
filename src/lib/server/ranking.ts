@@ -61,10 +61,11 @@ export function savedOrderByClause(
   alias = 'a',
   sort: ArticleSort = 'newest',
   referenceTimeMs?: number,
+  scoreWatermark?: number,
 ): string {
   const prefix = alias ? `${alias}.` : '';
   if (sort === 'ranked') {
-    return `${rankingScoreExpression(alias, referenceTimeMs)} DESC, ${savedTimestampExpression(alias)} DESC, ${prefix}id DESC`;
+    return `${rankingScoreExpression(alias, referenceTimeMs, scoreWatermark)} DESC, ${savedTimestampExpression(alias)} DESC, ${prefix}id DESC`;
   }
   const dir = sort === 'oldest' ? 'ASC' : 'DESC';
   return `${savedTimestampExpression(alias)} ${dir}, ${prefix}id ${dir}`;

@@ -30,6 +30,7 @@ import {
 } from '#lib/server/ranking.ts';
 import {
   captureStateSnapshot,
+  getScoreHistoryWatermark,
   getServerStateRevision,
 } from '#lib/server/state-revision.ts';
 
@@ -402,7 +403,22 @@ export const GET: RequestHandler = async ({ locals, url }) => {
       savedParams.push(savedSnapshotAt);
     }
 
-    const savedScoreExpr = rankingScoreExpression('a', cursorSnapshotAt);
+    const snapshotShId = decodedCursor?.shId ?? initialSnapshot?.scoreWatermark;
+    const scoreWatermark =
+      sort === 'ranked' &&
+      decodedCursor !== undefined &&
+      typeof snapshotShId === 'number' &&
+      Number.isSafeInteger(snapshotShId) &&
+      snapshotShId >= 0 &&
+      getScoreHistoryWatermark(db) > snapshotShId
+        ? snapshotShId
+        : undefined;
+
+    const savedScoreExpr = rankingScoreExpression(
+      'a',
+      cursorSnapshotAt,
+      scoreWatermark,
+    );
     if (decodedCursor) {
       const cursorClause = buildArticleCursorWhereClause(decodedCursor, {
         idExpr: 'a.id',
@@ -441,7 +457,7 @@ export const GET: RequestHandler = async ({ locals, url }) => {
         FROM articles a
         CROSS JOIN feeds f ON f.id = a.feed_id
         WHERE ${savedWhere}
-        ORDER BY ${savedOrderByClause('a', sort, cursorSnapshotAt)}
+        ORDER BY ${savedOrderByClause('a', sort, cursorSnapshotAt, scoreWatermark)}
         LIMIT ? OFFSET ?
       `,
       )
@@ -469,6 +485,12 @@ export const GET: RequestHandler = async ({ locals, url }) => {
             revision: cursorRevision,
             ...(typeof cursorAshId === 'number' ? { ashId: cursorAshId } : {}),
             ...(typeof cursorUiId === 'number' ? { uiId: cursorUiId } : {}),
+            ...(sort === 'ranked' &&
+            typeof snapshotShId === 'number' &&
+            Number.isSafeInteger(snapshotShId) &&
+            snapshotShId >= 0
+              ? { shId: snapshotShId }
+              : {}),
             ...(sort === 'ranked'
               ? { score: Number(lastRow._cursor_score ?? 0) }
               : {}),

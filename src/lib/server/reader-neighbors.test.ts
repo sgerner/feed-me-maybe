@@ -3056,4 +3056,103 @@ describe('stream-aware reader server neighbors', () => {
       next: 'sv-1',
     });
   });
+
+  it('preserves pre-open /saved?sort=ranked neighbors after opening and rating an unread saved article', async () => {
+    const { load } = await import('../../routes/articles/[id]/+page.server');
+    const { applyArticleState } = await import('#lib/server/article-state.ts');
+    const { captureEffectiveScores, recordScoreChangesFromBeforeMap } =
+      await import('#lib/server/score-history.ts');
+    const { resolveStreamNeighbors } =
+      await import('#lib/server/reader-neighbors.ts');
+    const db = testDb.db;
+    const now = Date.now();
+    const feedId = insertTestFeed(db, {
+      id: 'saved-ranked-preopen-feed',
+      now,
+    });
+
+    // Pre-open ranked order: [sr-1 (55), sr-2 (50), sr-3 (45), sr-4 (40)]
+    const items = [
+      { id: 'sr-1', savedAt: now - 4_000, score: 55 },
+      { id: 'sr-2', savedAt: now - 3_000, score: 50 },
+      { id: 'sr-3', savedAt: now - 2_000, score: 45 },
+      { id: 'sr-4', savedAt: now - 1_000, score: 40 },
+    ] as const;
+
+    for (const item of items) {
+      insertTestArticle(db, {
+        id: item.id,
+        feedId,
+        saved: 1,
+        read: 0,
+        heuristicScore: item.score,
+        publishedAt: now - 10_000,
+        fetchedAt: now - 10_000,
+        now,
+      });
+      db.prepare('UPDATE articles SET saved_at = ? WHERE id = ?').run(
+        item.savedAt,
+        item.id,
+      );
+    }
+
+    const seedFor = (id: string) => ({
+      id,
+      feed_id: feedId,
+      published_at: now - 10_000,
+      fetched_at: now - 10_000,
+    });
+
+    // Open unread sr-2 from /saved?sort=ranked (marks it read and records open)
+    const initialLoad = (await load({
+      params: { id: 'sr-2' },
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        'http://localhost/articles/sr-2?from=%2Fsaved%3Fsort%3Dranked',
+      ),
+    } as never)) as {
+      neighbors: { previous: string | null; next: string | null };
+    };
+    expect(initialLoad.neighbors).toEqual({
+      previous: 'sr-1',
+      next: 'sr-3',
+    });
+
+    // Mark sr-2 read/open (transitioning unread -> read), rate it with boost so its live score jumps above sr-1,
+    // and apply a background mutation promoting sr-4 above sr-3.
+    applyArticleState({ articleIds: ['sr-2'], action: 'read' });
+    applyArticleState({ articleIds: ['sr-2'], action: 'boost' });
+    const boostedScore = Number(
+      db
+        .prepare("SELECT heuristic_score FROM articles WHERE id = 'sr-2'")
+        .pluck()
+        .get(),
+    );
+    expect(boostedScore).toBeGreaterThan(55);
+
+    const beforeScores = captureEffectiveScores(db, ['sr-4']);
+    db.prepare('UPDATE articles SET heuristic_score = ? WHERE id = ?').run(
+      85,
+      'sr-4',
+    );
+    recordScoreChangesFromBeforeMap(db, beforeScores, {
+      reason: 'background',
+    });
+
+    // Neighbors for /saved?sort=ranked and /saved?unread=1&sort=ranked must preserve pre-open order: sr-1 <- sr-2 -> sr-3
+    expect(
+      resolveStreamNeighbors(db, seedFor('sr-2'), '/saved?sort=ranked')
+        .neighbors,
+    ).toEqual({
+      previous: 'sr-1',
+      next: 'sr-3',
+    });
+    expect(
+      resolveStreamNeighbors(db, seedFor('sr-2'), '/saved?unread=1&sort=ranked')
+        .neighbors,
+    ).toEqual({
+      previous: 'sr-1',
+      next: 'sr-3',
+    });
+  });
 });

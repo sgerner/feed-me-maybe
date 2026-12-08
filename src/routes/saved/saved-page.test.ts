@@ -1018,4 +1018,342 @@ describe('/saved load and GET /api/articles?saved=1 pagination', () => {
     expect(planDetails).toContain('idx_articles_saved_order');
     expect(planDetails).not.toContain('USE TEMP B-TREE FOR ORDER BY');
   });
+
+  it('encodes shId on /saved?sort=ranked, preserves fast path when unmutated, and keeps pagination stable across mid-session score mutations', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState } = await import('#lib/server/article-state.ts');
+    const { decodeArticleCursor } = await import('#lib/server/ranking.ts');
+    const { captureEffectiveScores, recordScoreChangesFromBeforeMap } =
+      await import('#lib/server/score-history.ts');
+    const { getScoreHistoryWatermark } =
+      await import('#lib/server/state-revision.ts');
+    const db = getDb();
+    const baseTime = Date.now() - 120_000;
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-ranked-wm',
+      'https://example.com/ranked-wm.xml',
+      'Ranked Watermark Feed',
+      baseTime,
+      baseTime,
+    );
+
+    const insertArticle = db.prepare(`
+      INSERT INTO articles (
+        id, feed_id, url, title, summary, content, saved, saved_at, read,
+        heuristic_score, combined_score, published_at, fetched_at, created_at, updated_at
+      ) VALUES (?, 'feed-ranked-wm', ?, ?, 'Summary', '<p>Body</p>', 1, ?, 0, ?, ?, ?, ?, ?, ?)
+    `);
+
+    // 28 saved articles ordered by descending score: rwm-01 (98) .. rwm-28 (71)
+    for (let i = 1; i <= 28; i += 1) {
+      const id = `rwm-${String(i).padStart(2, '0')}`;
+      const score = 99 - i;
+      const savedAt = baseTime + i * 1_000;
+      insertArticle.run(
+        id,
+        `https://example.com/rwm/${id}`,
+        `Ranked Bookmark ${i}`,
+        savedAt,
+        score,
+        score,
+        baseTime,
+        baseTime,
+        baseTime,
+        savedAt,
+      );
+    }
+
+    const expectedWatermark = getScoreHistoryWatermark(db);
+
+    // 1. /saved?sort=ranked encodes shId matching snapshot.scoreWatermark; newest/oldest omit shId
+    const ssrRanked = (await load({
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/saved?sort=ranked'),
+    } as unknown as Parameters<typeof load>[0])) as {
+      articles: Array<{ id: string }>;
+      nextCursor: string | null;
+      snapshotAt: number;
+    };
+    expect(ssrRanked.articles).toHaveLength(25);
+    expect(typeof ssrRanked.nextCursor).toBe('string');
+    const decodedSsrRanked = decodeArticleCursor(
+      ssrRanked.nextCursor!,
+      'ranked',
+      'saved',
+    );
+    expect(decodedSsrRanked.shId).toBe(expectedWatermark);
+
+    const ssrNewest = (await load({
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/saved?sort=newest'),
+    } as unknown as Parameters<typeof load>[0])) as {
+      nextCursor: string | null;
+    };
+    expect(
+      decodeArticleCursor(ssrNewest.nextCursor!, 'newest', 'saved').shId,
+    ).toBeUndefined();
+
+    const ssrOldest = (await load({
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/saved?sort=oldest'),
+    } as unknown as Parameters<typeof load>[0])) as {
+      nextCursor: string | null;
+    };
+    expect(
+      decodeArticleCursor(ssrOldest.nextCursor!, 'oldest', 'saved').shId,
+    ).toBeUndefined();
+
+    // 2. API page 1 (limit=10) encodes shId; unmutated page 2 stays on live-column fast path
+    const apiPage1Res = await GET({
+      locals: { sessionId: 'sess-1' },
+      url: new URL(
+        'http://localhost/api/articles?saved=1&sort=ranked&limit=10',
+      ),
+    } as never);
+    expect(apiPage1Res.status).toBe(200);
+    const apiPage1 = (await apiPage1Res.json()) as {
+      articles: Array<{ id: string }>;
+      nextCursor: string | null;
+      snapshotAt: number;
+    };
+    expect(apiPage1.articles.map((a) => a.id)).toEqual(
+      Array.from(
+        { length: 10 },
+        (_, idx) => `rwm-${String(idx + 1).padStart(2, '0')}`,
+      ),
+    );
+    expect(
+      decodeArticleCursor(apiPage1.nextCursor!, 'ranked', 'saved').shId,
+    ).toBe(expectedWatermark);
+
+    const captureSavedApiSql = async (cursor: string, snapshotAt: number) => {
+      const capturedSql: string[] = [];
+      const origPrepare = db.prepare.bind(db);
+      const spy = vi.spyOn(db, 'prepare').mockImplementation(((sql: string) => {
+        if (sql.includes('FROM articles a') && sql.includes('_cursor_ts')) {
+          capturedSql.push(sql);
+        }
+        return origPrepare(sql);
+      }) as typeof db.prepare);
+      try {
+        const res = await GET({
+          locals: { sessionId: 'sess-1' },
+          url: new URL(
+            `http://localhost/api/articles?saved=1&sort=ranked&limit=10&snapshotAt=${snapshotAt}&cursor=${encodeURIComponent(cursor)}`,
+          ),
+        } as never);
+        expect(res.status).toBe(200);
+        const body = (await res.json()) as {
+          articles: Array<{ id: string }>;
+          nextCursor: string | null;
+        };
+        return { body, capturedSql };
+      } finally {
+        spy.mockRestore();
+      }
+    };
+
+    const fastPathPage2 = await captureSavedApiSql(
+      apiPage1.nextCursor!,
+      apiPage1.snapshotAt,
+    );
+    expect(fastPathPage2.capturedSql).toHaveLength(1);
+    expect(fastPathPage2.capturedSql[0]).not.toContain('article_score_history');
+    expect(fastPathPage2.body.articles.map((a) => a.id)).toEqual(
+      Array.from(
+        { length: 10 },
+        (_, idx) => `rwm-${String(idx + 11).padStart(2, '0')}`,
+      ),
+    );
+    expect(
+      decodeArticleCursor(fastPathPage2.body.nextCursor!, 'ranked', 'saved')
+        .shId,
+    ).toBe(expectedWatermark);
+
+    // 3. Mutate scores across page boundaries via background scoring and user boost
+    const beforeScores = captureEffectiveScores(db, [
+      'rwm-05',
+      'rwm-12',
+      'rwm-26',
+    ]);
+    // Demote a page-1 article into page-2 range, and promote page-2 / page-3 articles into page-1 range
+    db.prepare('UPDATE articles SET combined_score = ? WHERE id = ?').run(
+      78,
+      'rwm-05',
+    );
+    db.prepare('UPDATE articles SET combined_score = ? WHERE id = ?').run(
+      99,
+      'rwm-12',
+    );
+    db.prepare('UPDATE articles SET combined_score = ? WHERE id = ?').run(
+      97,
+      'rwm-26',
+    );
+    recordScoreChangesFromBeforeMap(db, beforeScores, {
+      reason: 'background',
+    });
+    applyArticleState({ articleIds: ['rwm-15'], action: 'boost' });
+
+    expect(getScoreHistoryWatermark(db)).toBeGreaterThan(expectedWatermark);
+
+    // Re-paginate from page 1 cursor -> page 2 -> page 3 and verify exact pre-mutation order with no duplicates or skips
+    const mutatedPage2 = await captureSavedApiSql(
+      apiPage1.nextCursor!,
+      apiPage1.snapshotAt,
+    );
+    expect(mutatedPage2.capturedSql).toHaveLength(1);
+    expect(mutatedPage2.capturedSql[0]).toContain('article_score_history');
+    expect(mutatedPage2.body.articles.map((a) => a.id)).toEqual(
+      Array.from(
+        { length: 10 },
+        (_, idx) => `rwm-${String(idx + 11).padStart(2, '0')}`,
+      ),
+    );
+    expect(
+      decodeArticleCursor(mutatedPage2.body.nextCursor!, 'ranked', 'saved')
+        .shId,
+    ).toBe(expectedWatermark);
+
+    const mutatedPage3 = await captureSavedApiSql(
+      mutatedPage2.body.nextCursor!,
+      apiPage1.snapshotAt,
+    );
+    expect(mutatedPage3.capturedSql).toHaveLength(1);
+    expect(mutatedPage3.capturedSql[0]).toContain('article_score_history');
+    expect(mutatedPage3.body.articles.map((a) => a.id)).toEqual(
+      Array.from(
+        { length: 8 },
+        (_, idx) => `rwm-${String(idx + 21).padStart(2, '0')}`,
+      ),
+    );
+    expect(mutatedPage3.body.nextCursor).toBeNull();
+
+    const allIds = [
+      ...apiPage1.articles.map((a) => a.id),
+      ...mutatedPage2.body.articles.map((a) => a.id),
+      ...mutatedPage3.body.articles.map((a) => a.id),
+    ];
+    expect(allIds).toEqual(
+      Array.from(
+        { length: 28 },
+        (_, idx) => `rwm-${String(idx + 1).padStart(2, '0')}`,
+      ),
+    );
+    expect(new Set(allIds).size).toBe(28);
+  });
+
+  it('accepts legacy saved ranked cursors without shId and falls back to live score evaluation', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encodeArticleCursor, rankingScoreExpression } =
+      await import('#lib/server/ranking.ts');
+    const { captureEffectiveScores, recordScoreChangesFromBeforeMap } =
+      await import('#lib/server/score-history.ts');
+    const { captureStateSnapshot } =
+      await import('#lib/server/state-revision.ts');
+    const db = getDb();
+    const baseTime = Date.now() - 60_000;
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-legacy',
+      'https://example.com/legacy.xml',
+      'Legacy Feed',
+      baseTime,
+      baseTime,
+    );
+
+    const insertArticle = db.prepare(`
+      INSERT INTO articles (
+        id, feed_id, url, title, summary, content, saved, saved_at, read,
+        heuristic_score, combined_score, published_at, fetched_at, created_at, updated_at
+      ) VALUES (?, 'feed-legacy', ?, ?, 'Summary', '<p>Body</p>', 1, ?, 0, ?, ?, ?, ?, ?, ?)
+    `);
+
+    for (let i = 1; i <= 5; i += 1) {
+      const id = `leg-${i}`;
+      const score = 100 - i * 10;
+      const savedAt = baseTime + i * 1_000;
+      insertArticle.run(
+        id,
+        `https://example.com/leg/${id}`,
+        `Legacy ${i}`,
+        savedAt,
+        score,
+        score,
+        baseTime,
+        baseTime,
+        baseTime,
+        savedAt,
+      );
+    }
+
+    const snapshot = captureStateSnapshot(db, Date.now());
+    const leg2Row = db
+      .prepare(
+        `SELECT ${rankingScoreExpression('a', snapshot.snapshotAt)} AS score,
+                COALESCE(a.saved_at, a.updated_at, a.fetched_at) AS ts
+         FROM articles a
+         WHERE a.id = 'leg-2'`,
+      )
+      .get() as { score: number; ts: number };
+
+    // Legacy cursor omits `shId`
+    const legacyCursor = encodeArticleCursor({
+      sort: 'ranked',
+      snapshotAt: snapshot.snapshotAt,
+      scope: 'saved',
+      revision: snapshot.revision,
+      ashId: snapshot.historyWatermark,
+      uiId: snapshot.interactionWatermark,
+      score: leg2Row.score,
+      timestamp: leg2Row.ts,
+      id: 'leg-2',
+    });
+
+    // Record a score mutation so score history watermark > 0
+    const beforeScores = captureEffectiveScores(db, ['leg-5']);
+    db.prepare('UPDATE articles SET combined_score = ? WHERE id = ?').run(
+      95,
+      'leg-5',
+    );
+    recordScoreChangesFromBeforeMap(db, beforeScores, {
+      reason: 'background',
+    });
+
+    const capturedSql: string[] = [];
+    const origPrepare = db.prepare.bind(db);
+    const spy = vi.spyOn(db, 'prepare').mockImplementation(((sql: string) => {
+      if (sql.includes('FROM articles a') && sql.includes('_cursor_ts')) {
+        capturedSql.push(sql);
+      }
+      return origPrepare(sql);
+    }) as typeof db.prepare);
+
+    let res: Response;
+    try {
+      res = await GET({
+        locals: { sessionId: 'sess-1' },
+        url: new URL(
+          `http://localhost/api/articles?saved=1&sort=ranked&limit=10&snapshotAt=${snapshot.snapshotAt}&cursor=${encodeURIComponent(legacyCursor)}`,
+        ),
+      } as never);
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      articles: Array<{ id: string }>;
+      nextCursor: string | null;
+    };
+    expect(capturedSql).toHaveLength(1);
+    expect(capturedSql[0]).not.toContain('article_score_history');
+    // Live score fallback: leg-5 jumped to 95 (> leg-2's 80), so only leg-3 and leg-4 remain below leg-2
+    expect(body.articles.map((a) => a.id)).toEqual(['leg-3', 'leg-4']);
+    expect(body.nextCursor).toBeNull();
+  });
 });

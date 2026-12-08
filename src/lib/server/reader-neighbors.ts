@@ -782,7 +782,6 @@ function querySavedNeighbors(
 
   if (sort === 'ranked') {
     const nowMs = Date.now();
-    const scoreExpr = rankingScoreExpression('a', nowMs);
     const targetScoreExpr = rankingScoreExpression('target', nowMs);
     const tsExpr = savedTimestampExpression('a');
     const target = db
@@ -830,6 +829,25 @@ function querySavedNeighbors(
       return { previous: null, next: null };
     }
 
+    const { scoreWatermark } = resolvePreOpenRankedContext(
+      db,
+      articleId,
+      target.read,
+    );
+    const targetRankScore =
+      scoreWatermark !== undefined
+        ? Number(
+            (
+              db
+                .prepare(
+                  `SELECT ${rankingScoreExpression('target', nowMs, scoreWatermark)} AS rank_score FROM articles target WHERE target.id = ?`,
+                )
+                .get(articleId) as { rank_score: number } | undefined
+            )?.rank_score ?? target.rank_score,
+          )
+        : target.rank_score;
+    const scoreExpr = rankingScoreExpression('a', nowMs, scoreWatermark);
+
     const whereClause = unreadOnly
       ? 'a.saved = 1 AND +a.read = 0'
       : 'a.saved = 1';
@@ -861,11 +879,11 @@ function querySavedNeighbors(
       )
       .get(
         articleId,
-        target.rank_score,
+        targetRankScore,
         effectiveSavedAt,
         articleId,
         articleId,
-        target.rank_score,
+        targetRankScore,
         effectiveSavedAt,
         articleId,
       ) as { previous_id: string | null; next_id: string | null } | undefined;
