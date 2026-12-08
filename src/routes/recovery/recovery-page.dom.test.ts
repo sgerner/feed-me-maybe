@@ -21,6 +21,8 @@ vi.mock('$app/navigation', () => ({
     globalThis.__recoveryPageTestMocks?.goto(...args),
   invalidate: (...args: unknown[]) =>
     globalThis.__recoveryPageTestMocks?.invalidate(...args),
+  refreshAll: (...args: unknown[]) =>
+    globalThis.__recoveryPageTestMocks?.refreshAll(...args),
 }));
 
 vi.mock('$app/state', () => ({
@@ -187,6 +189,8 @@ import * as focusUtils from '#lib/utils/focus.ts';
 import * as readerQueue from '#lib/reader-queue.ts';
 import * as articleLinks from '#lib/utils/article-links.ts';
 import * as keyboardShortcuts from '#lib/utils/keyboard-shortcuts.ts';
+import { clearSessionExpired, markSessionExpired } from '#lib/client/auth.ts';
+import { OFFLINE_SYNC_RECONCILED_EVENT } from '#lib/client/triage.ts';
 
 type ToastAction = {
   label: string;
@@ -207,6 +211,7 @@ type RecoveryPageMocks = {
   addToast: Mock<(...args: any[]) => any>;
   goto: Mock<(...args: any[]) => any>;
   invalidate: Mock<(...args: any[]) => any>;
+  refreshAll: Mock<(...args: any[]) => any>;
   beforeNavigateCallbacks?: Array<(nav: { to?: { url: URL } | null }) => void>;
   redirectToLoginOnUnauthorized: Mock<(...args: any[]) => any>;
   page: {
@@ -219,6 +224,7 @@ type RecoveryPageMocks = {
         category: string;
         enabled: boolean;
       }>;
+      offlineFallback?: boolean;
     };
   };
   offline: {
@@ -545,6 +551,7 @@ describe('/recovery +page.svelte restores beyond the 100-item cached slice', () 
       ),
       goto: vi.fn(async () => undefined),
       invalidate: vi.fn(async () => undefined),
+      refreshAll: vi.fn(async () => undefined),
       redirectToLoginOnUnauthorized: vi.fn(() => false),
       page: {
         url: new URL('http://localhost/recovery'),
@@ -3076,5 +3083,404 @@ describe('/recovery +page.svelte restores beyond the 100-item cached slice', () 
       );
       dateNowSpy.mockRestore();
     }
+  });
+
+  it('renders [data-offline-banner] with offline vs online-fallback copy, refreshes automatically on online while preserving filters, and re-enables live actions', async () => {
+    const now = 1_700_000_000_000;
+    const matchedFeatures = [
+      {
+        id: 'pref-crypto',
+        type: 'topic' as const,
+        label: 'topic:crypto',
+        contribution: -1.5,
+        active: true,
+      },
+    ];
+    const cachedArticle: recoveryClient.RecoveryArticle = {
+      ...makeRecoveryArticle(1, now),
+      id: 'rec-offline-1',
+      title: 'Zero-Knowledge Identity Proofs',
+      hideReason: 'preference_model',
+      matchedFeatures,
+    };
+    const liveArticle2: recoveryClient.RecoveryArticle = {
+      ...makeRecoveryArticle(2, now - 1_000),
+      id: 'rec-offline-2',
+      title: 'Zero-Knowledge Enterprise Audit',
+      hideReason: 'preference_model',
+      matchedFeatures,
+    };
+
+    await cacheArticles('reader', [
+      recoveryClient.toOfflineCacheArticle(cachedArticle, [
+        { id: 'feed-alpha', title: 'Alpha Tech', enabled: true },
+      ]),
+    ]);
+
+    mocks.page.url = new URL(
+      'http://localhost/recovery?reason=preference_model&feedId=feed-alpha&q=Zero-Knowledge',
+    );
+    (navigator as { onLine: boolean }).onLine = false;
+
+    const requestedUrls: string[] = [];
+    const postedStateBodies: Array<{ articleIds?: string[]; action?: string }> =
+      [];
+    mocks.fetchWithCsrf.mockImplementation(
+      async (url: string, init?: RequestInit) => {
+        requestedUrls.push(url);
+        if (url.startsWith('/api/article-state/recovery')) {
+          return new Response(
+            JSON.stringify({
+              articles: [cachedArticle, liveArticle2],
+              nextCursor: 'cursor-page-2',
+              reasonCounts: {
+                actionable: 2,
+                all: 2,
+                preference_model: 2,
+                manual_hide: 0,
+                rejected: 0,
+                hide_on_open: 0,
+              },
+              feeds: [
+                {
+                  id: 'feed-alpha',
+                  title: 'Alpha Tech',
+                  enabled: true,
+                  count: 2,
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url === '/api/article-state') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as {
+            articleIds?: string[];
+            action?: string;
+          };
+          postedStateBodies.push(body);
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              operationId: `op-${body.action}-${postedStateBodies.length}`,
+              updated: body.articleIds?.length ?? 0,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response('{}', { status: 404 });
+      },
+    );
+
+    const openCachedArticle = vi.fn(async () => undefined);
+    const target = dom.document.getElementById('app')!;
+    mountedInstance = mount(RecoveryPageComponent, {
+      target,
+      context: new Map([['openCachedArticle', openCachedArticle]]),
+    });
+    await flushUi();
+
+    // 1. Offline banner renders with Offline cache badge, offline copy, and Refresh live list button
+    const banner = target.querySelector('[data-offline-banner]');
+    expect(banner).not.toBeNull();
+    expect(banner?.textContent).toContain('Offline cache');
+    expect(banner?.textContent).toContain('You’re offline.');
+    const refreshBtn = target.querySelector(
+      '[data-offline-refresh]',
+    ) as HTMLButtonElement | null;
+    expect(refreshBtn).not.toBeNull();
+    expect(refreshBtn?.textContent).toContain('Refresh live list');
+
+    // While offline, clicking title opens cached reader instead of navigating via goto
+    const offlineTitleLink = target.querySelector(
+      '#recovery-title-rec-offline-1',
+    ) as HTMLAnchorElement | null;
+    expect(offlineTitleLink).not.toBeNull();
+    offlineTitleLink!.click();
+    await flushUi();
+    expect(openCachedArticle).toHaveBeenCalledTimes(1);
+    expect(mocks.goto).not.toHaveBeenCalled();
+
+    // 2. Going online fires automatic silent refresh preserving active filters
+    (navigator as { onLine: boolean }).onLine = true;
+    dom.window.dispatchEvent(new dom.Event('online'));
+    await flushUi();
+
+    expect(
+      requestedUrls.some((u) => u.startsWith('/api/article-state/recovery')),
+    ).toBe(true);
+    const recoveryReqUrl = new URL(
+      requestedUrls.find((u) => u.startsWith('/api/article-state/recovery'))!,
+      'http://localhost',
+    );
+    expect(recoveryReqUrl.searchParams.get('reason')).toBe('preference_model');
+    expect(recoveryReqUrl.searchParams.get('feedId')).toBe('feed-alpha');
+    expect(recoveryReqUrl.searchParams.get('q')).toBe('Zero-Knowledge');
+
+    // Banner is removed and live region announced the live load
+    expect(target.querySelector('[data-offline-banner]')).toBeNull();
+    expect(target.querySelector('p[role="status"]')?.textContent).toContain(
+      '2 auto-hidden recovery articles',
+    );
+
+    // 3. AutoHideAttribution Archive button is now enabled
+    const archiveBtnLive = target.querySelector(
+      '[data-attribution-chip] button',
+    ) as HTMLButtonElement | null;
+    expect(archiveBtnLive?.getAttribute('aria-disabled')).toBe('false');
+
+    // 4. Clicking article title navigates to /articles/[id] instead of openCachedArticle
+    openCachedArticle.mockClear();
+    const titleLink = target.querySelector(
+      '#recovery-title-rec-offline-1',
+    ) as HTMLAnchorElement | null;
+    expect(titleLink).not.toBeNull();
+    titleLink!.click();
+    await flushUi();
+    expect(mocks.goto).toHaveBeenCalledWith(
+      expect.stringContaining('/articles/rec-offline-1'),
+    );
+    expect(openCachedArticle).not.toHaveBeenCalled();
+
+    // 5. Restore and Keep & boost execute live API calls with Undo toasts instead of queuing offline
+    const boostBtn = target.querySelector(
+      '#boost-rec-offline-1',
+    ) as HTMLButtonElement | null;
+    expect(boostBtn).not.toBeNull();
+    boostBtn!.click();
+    await flushUi();
+
+    expect(postedStateBodies).toContainEqual({
+      articleIds: ['rec-offline-1'],
+      action: 'boost',
+      idempotencyKey: expect.any(String),
+      queuedAt: expect.any(Number),
+    });
+    expect(toastCalls.at(-1)?.action?.label).toBe('Undo');
+
+    const restoreBtn = target.querySelector(
+      '#restore-rec-offline-2',
+    ) as HTMLButtonElement | null;
+    expect(restoreBtn).not.toBeNull();
+    restoreBtn!.click();
+    await flushUi();
+
+    expect(postedStateBodies).toContainEqual({
+      articleIds: ['rec-offline-2'],
+      action: 'restore',
+      idempotencyKey: expect.any(String),
+      queuedAt: expect.any(Number),
+    });
+    expect(toastCalls.at(-1)?.action?.label).toBe('Undo');
+    expect((await memory.getAllRecords('outbox')).length).toBe(0);
+  });
+
+  it('bypasses stale synthetic pageStore.data.offlineFallback on manual Refresh live list click and calls refreshAll()', async () => {
+    const now = 1_700_000_000_000;
+    const cachedArticle: recoveryClient.RecoveryArticle = {
+      ...makeRecoveryArticle(10, now),
+      id: 'rec-synth-1',
+      title: 'Cached Synthetic Story',
+    };
+    const liveArticle: recoveryClient.RecoveryArticle = {
+      ...makeRecoveryArticle(11, now),
+      id: 'rec-synth-live',
+      title: 'Fresh Live Recovery Story',
+    };
+
+    await cacheArticles('reader', [
+      recoveryClient.toOfflineCacheArticle(cachedArticle, [
+        { id: 'feed-alpha', title: 'Alpha Tech', enabled: true },
+      ]),
+    ]);
+
+    // Boot online but with service worker synthetic envelope flag set
+    (navigator as { onLine: boolean }).onLine = true;
+    mocks.page.data.offlineFallback = true;
+
+    let liveFetchCount = 0;
+    mocks.fetchWithCsrf.mockImplementation(async (url: string) => {
+      if (url.startsWith('/api/article-state/recovery')) {
+        liveFetchCount += 1;
+        return new Response(
+          JSON.stringify({
+            articles: [liveArticle],
+            nextCursor: null,
+            reasonCounts: {
+              actionable: 1,
+              all: 1,
+              preference_model: 1,
+              manual_hide: 0,
+              rejected: 0,
+              hide_on_open: 0,
+            },
+            feeds: [
+              {
+                id: 'feed-alpha',
+                title: 'Alpha Tech',
+                enabled: true,
+                count: 1,
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    const target = dom.document.getElementById('app')!;
+    mountedInstance = mount(RecoveryPageComponent, { target });
+    await flushUi();
+
+    // Initial boot respected synthetic envelope without calling live API
+    expect(liveFetchCount).toBe(0);
+    const banner = target.querySelector('[data-offline-banner]');
+    expect(banner).not.toBeNull();
+    // Online-fallback copy (distinct from offline copy)
+    expect(banner?.textContent).not.toContain('You’re offline.');
+    expect(banner?.textContent).toContain('resume once refreshed');
+
+    // Click Refresh live list -> bypasses synthetic flag, fetches live data, clears banner, calls refreshAll()
+    const refreshBtn = target.querySelector(
+      '[data-offline-refresh]',
+    ) as HTMLButtonElement | null;
+    expect(refreshBtn).not.toBeNull();
+    refreshBtn!.click();
+    await flushUi();
+
+    expect(liveFetchCount).toBe(1);
+    expect(mocks.refreshAll).toHaveBeenCalledTimes(1);
+    expect(target.querySelector('[data-offline-banner]')).toBeNull();
+    expect(target.textContent).toContain('Fresh Live Recovery Story');
+  });
+
+  it('refreshes on offline-sync-reconciled for matching scope, keeps offlineFallback on transient 503, respects session expiry, and cleans up listeners on unmount', async () => {
+    const now = 1_700_000_000_000;
+    const cachedArticle: recoveryClient.RecoveryArticle = {
+      ...makeRecoveryArticle(20, now),
+      id: 'rec-reconcile-1',
+      title: 'Transient Fallback Story',
+    };
+    const liveArticle: recoveryClient.RecoveryArticle = {
+      ...makeRecoveryArticle(21, now),
+      id: 'rec-reconcile-live',
+      title: 'Reconciled Live Story',
+    };
+
+    await cacheArticles('reader', [
+      recoveryClient.toOfflineCacheArticle(cachedArticle, [
+        { id: 'feed-alpha', title: 'Alpha Tech', enabled: true },
+      ]),
+    ]);
+
+    (navigator as { onLine: boolean }).onLine = true;
+    let shouldFail = true;
+    let recoveryFetches = 0;
+    mocks.fetchWithCsrf.mockImplementation(async (url: string) => {
+      if (url.startsWith('/api/article-state/recovery')) {
+        recoveryFetches += 1;
+        if (shouldFail) {
+          return new Response(JSON.stringify({ error: 'Upstream busy' }), {
+            status: 503,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            articles: [liveArticle],
+            nextCursor: null,
+            reasonCounts: {
+              actionable: 1,
+              all: 1,
+              preference_model: 1,
+              manual_hide: 0,
+              rejected: 0,
+              hide_on_open: 0,
+            },
+            feeds: [
+              {
+                id: 'feed-alpha',
+                title: 'Alpha Tech',
+                enabled: true,
+                count: 1,
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    const target = dom.document.getElementById('app')!;
+    mountedInstance = mount(RecoveryPageComponent, { target });
+    await flushUi();
+
+    // Transient 503 enters offline fallback with online-fallback banner copy
+    expect(recoveryFetches).toBe(1);
+    expect(target.querySelector('[data-offline-banner]')).not.toBeNull();
+    expect(
+      target.querySelector('[data-offline-banner]')?.textContent,
+    ).toContain('resume once refreshed');
+
+    // Offline event updates banner copy to offline state
+    (navigator as { onLine: boolean }).onLine = false;
+    dom.window.dispatchEvent(new dom.Event('offline'));
+    await flushUi();
+    expect(
+      target.querySelector('[data-offline-banner]')?.textContent,
+    ).toContain('You’re offline.');
+
+    // Back online while server still returns 503 -> keeps offlineFallback and banner
+    (navigator as { onLine: boolean }).onLine = true;
+    dom.window.dispatchEvent(new dom.Event('online'));
+    await flushUi();
+    expect(recoveryFetches).toBe(2);
+    expect(target.querySelector('[data-offline-banner]')).not.toBeNull();
+
+    // Respects session expiration guard: no fetch when session is expired
+    markSessionExpired();
+    shouldFail = false;
+    dom.window.dispatchEvent(
+      new dom.CustomEvent(OFFLINE_SYNC_RECONCILED_EVENT, {
+        detail: { scope: 'reader' },
+      }),
+    );
+    await flushUi();
+    expect(recoveryFetches).toBe(2);
+    clearSessionExpired();
+
+    // Ignores mismatched scope
+    dom.window.dispatchEvent(
+      new dom.CustomEvent(OFFLINE_SYNC_RECONCILED_EVENT, {
+        detail: { scope: 'other-user' },
+      }),
+    );
+    await flushUi();
+    expect(recoveryFetches).toBe(2);
+
+    // Matching scope triggers live refresh and clears banner
+    dom.window.dispatchEvent(
+      new dom.CustomEvent(OFFLINE_SYNC_RECONCILED_EVENT, {
+        detail: { scope: 'reader' },
+      }),
+    );
+    await flushUi();
+    expect(recoveryFetches).toBe(3);
+    expect(target.querySelector('[data-offline-banner]')).toBeNull();
+    expect(target.textContent).toContain('Reconciled Live Story');
+
+    // Unmount cleans up listeners (subsequent events trigger no fetches)
+    await unmount(mountedInstance);
+    mountedInstance = null;
+    dom.window.dispatchEvent(new dom.Event('online'));
+    dom.window.dispatchEvent(
+      new dom.CustomEvent(OFFLINE_SYNC_RECONCILED_EVENT, {
+        detail: { scope: 'reader' },
+      }),
+    );
+    await flushUi();
+    expect(recoveryFetches).toBe(3);
   });
 });
