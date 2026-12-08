@@ -440,10 +440,14 @@ export function appendSearchFilterClauses(
   }
   if (filters.rejected) {
     if (anchorArticleId) {
-      whereParts.push('(a.rejected = 1 OR a.thumbs_down = 1 OR a.id = ?)');
+      whereParts.push(
+        '(((a.rejected = 1 OR a.thumbs_down = 1) AND (a.cleared_at IS NULL OR a.saved = 1)) OR a.id = ?)',
+      );
       params.push(anchorArticleId);
     } else {
-      whereParts.push('(a.rejected = 1 OR a.thumbs_down = 1)');
+      whereParts.push(
+        '((a.rejected = 1 OR a.thumbs_down = 1) AND (a.cleared_at IS NULL OR a.saved = 1))',
+      );
     }
   }
 
@@ -696,7 +700,10 @@ export function buildBatchCountQuery(
         conds.push('a.hidden = 0');
       }
       if (filters.rejected) {
-        conds.push('(a.rejected = 1 OR a.thumbs_down = 1)');
+        conds.push(
+          '(a.rejected = 1 OR a.thumbs_down = 1)',
+          '(a.cleared_at IS NULL OR a.saved = 1)',
+        );
       } else if (!alwaysNotRejected) {
         conds.push('a.rejected = 0 AND a.thumbs_down = 0');
       }
@@ -766,7 +773,12 @@ export function buildBatchCountQuery(
     if (filters.hidden) {
       conds.push('a.hidden = 1', '(a.cleared_at IS NULL OR a.saved = 1)');
     }
-    if (filters.rejected) conds.push('(a.rejected = 1 OR a.thumbs_down = 1)');
+    if (filters.rejected) {
+      conds.push(
+        '(a.rejected = 1 OR a.thumbs_down = 1)',
+        '(a.cleared_at IS NULL OR a.saved = 1)',
+      );
+    }
 
     const matchExpr =
       conds.length > 0
@@ -1351,6 +1363,9 @@ export function findSearchNeighbors(
       !target.hidden &&
       !hadPriorSearchState(db, articleId, 'hidden')
     ) {
+      return { previous: null, next: null };
+    }
+    if (filters.rejected && target.cleared_at !== null && !target.saved) {
       return { previous: null, next: null };
     }
     if (

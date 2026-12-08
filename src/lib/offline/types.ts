@@ -60,6 +60,7 @@ export interface OfflineArticle {
   title: string;
   author?: string | null;
   summary?: string | null;
+  ai_summary?: string | null;
   content?: string | null;
   body_origin?: string | null;
   image_url?: string | null;
@@ -265,6 +266,7 @@ export interface OfflineSyncStatus {
 export interface OfflineReplayResult {
   state: OfflineSyncStatus['state'];
   needsSignIn?: boolean;
+  authBlocked?: boolean;
   rollbackDetected?: boolean;
   synced: number;
   retried: number;

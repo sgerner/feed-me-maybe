@@ -2,9 +2,17 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   clearOfflineStores,
   getAllRecords,
+  getMetaValue,
+  OFFLINE_DB_OPEN_BLOCKED_TIMEOUT_MS,
   OFFLINE_STORE_NAMES,
   openOfflineDatabase,
+  putMetaValue,
+  putRecords,
+  replaceRecords,
+  settleOutboxReplay,
 } from './db';
+import { activateOfflineUser, resolveWritableScope } from './store';
+import type { CachedArticle, OfflineMutation } from './types';
 
 function makeStoreNameList(names: readonly string[]): DOMStringList {
   return {
@@ -17,8 +25,114 @@ function makeStoreNameList(names: readonly string[]): DOMStringList {
   } as unknown as DOMStringList;
 }
 
+function makeInvalidStateError(message = 'Connection is closing'): Error {
+  const err = new Error(message);
+  err.name = 'InvalidStateError';
+  return err;
+}
+
+function createInMemoryFakeDb(
+  initialStores?: Partial<Record<string, Map<string, unknown>>>,
+) {
+  const stores = new Map<string, Map<string, unknown>>([
+    ['meta', new Map(initialStores?.meta ?? [])],
+    ['articles', new Map(initialStores?.articles ?? [])],
+    ['digests', new Map(initialStores?.digests ?? [])],
+    ['outbox', new Map(initialStores?.outbox ?? [])],
+  ]);
+  const keyPaths: Record<string, string> = {
+    meta: 'key',
+    articles: 'key',
+    digests: 'key',
+    outbox: 'id',
+  };
+
+  const db = {
+    stores,
+    objectStoreNames: makeStoreNameList(OFFLINE_STORE_NAMES),
+    onversionchange: null as (() => void) | null,
+    onclose: null as (() => void) | null,
+    close: vi.fn(),
+    transaction: vi.fn((_names: string | string[]) => {
+      let pending = 0;
+      let completed = false;
+      const tx: Record<string, unknown> = {
+        oncomplete: null,
+        onerror: null,
+        onabort: null,
+      };
+      const maybeComplete = () => {
+        if (completed || pending > 0) return;
+        completed = true;
+        queueMicrotask(() => {
+          (tx.oncomplete as (() => void) | null)?.();
+        });
+      };
+      const makeReq = <T>(getValue: () => T) => {
+        pending += 1;
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          pending -= 1;
+          maybeComplete();
+        };
+        const result = getValue();
+        let onsuccessHandler: (() => void) | null = null;
+        const req: Record<string, unknown> = {
+          result,
+          onerror: null,
+          get onsuccess() {
+            return onsuccessHandler;
+          },
+          set onsuccess(fn: (() => void) | null) {
+            onsuccessHandler = fn;
+            if (typeof fn === 'function') {
+              queueMicrotask(() => {
+                fn();
+                finish();
+              });
+            } else {
+              finish();
+            }
+          },
+        };
+        queueMicrotask(() => {
+          if (!onsuccessHandler) finish();
+        });
+        return req;
+      };
+      tx.objectStore = (storeName: string) => {
+        const store = stores.get(storeName)!;
+        const keyPath = keyPaths[storeName]!;
+        return {
+          get: (key: string) => makeReq(() => store.get(key)),
+          getAll: () => makeReq(() => [...store.values()]),
+          put: (value: Record<string, unknown>) => {
+            store.set(String(value[keyPath]), value);
+            return makeReq(() => value[keyPath]);
+          },
+          delete: (key: string) => {
+            store.delete(key);
+            return makeReq(() => undefined);
+          },
+          clear: () => {
+            store.clear();
+            return makeReq(() => undefined);
+          },
+        };
+      };
+      queueMicrotask(maybeComplete);
+      return tx;
+    }),
+  };
+
+  return db;
+}
+
 describe('offline IndexedDB resilience', () => {
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllGlobals();
   });
 
@@ -98,9 +212,7 @@ describe('offline IndexedDB resilience', () => {
       onclose: null,
       close: vi.fn(),
       transaction: vi.fn(() => {
-        const err = new Error('Connection is closing');
-        err.name = 'InvalidStateError';
-        throw err;
+        throw makeInvalidStateError();
       }),
     };
 
@@ -165,12 +277,14 @@ describe('offline IndexedDB resilience', () => {
       }),
     });
 
-    // 1. InvalidStateError on broken handle rejects outbox read AND resets databasePromise
+    // 1. InvalidStateError on broken handle closes it, resets databasePromise, and retries once on secondDb
     await expect(getAllRecords('outbox')).rejects.toThrow(
-      'Connection is closing',
+      'Outbox store corrupted',
     );
+    expect(brokenDb.close).toHaveBeenCalledOnce();
+    expect(openCount).toBe(2);
 
-    // 2. Subsequent clearOfflineStores opens secondDb; multi-store transaction fails, per-store fallback purges meta/articles/digests while rethrowing error
+    // 2. Subsequent clearOfflineStores uses secondDb; multi-store transaction fails, per-store fallback purges meta/articles/digests while rethrowing error
     await expect(clearOfflineStores()).rejects.toThrow(
       'Multi-store transaction failed on outbox',
     );
@@ -178,5 +292,308 @@ describe('offline IndexedDB resilience', () => {
     expect(storeContents.get('digests')?.size).toBe(0);
     expect(storeContents.get('meta')?.size).toBe(0);
     expect(secondDb.close).toHaveBeenCalledOnce();
+  });
+
+  it('recovers from InvalidStateError on a stale handle with a single retry across all seven db helpers', async () => {
+    const sampleArticle = {
+      key: 'admin\u0000a1',
+      id: 'a1',
+      scope: 'admin',
+      cacheVersion: 'v1',
+      cachedAt: 1_000,
+      updatedAt: 1_000,
+      url: 'https://example.com/a1',
+      title: 'Article 1',
+      summary: 'Summary 1',
+      content: '<p>Body 1</p>',
+      read: false,
+      saved: false,
+      hidden: false,
+    } as unknown as CachedArticle;
+    const sampleMutation: OfflineMutation = {
+      id: 'm1',
+      idempotencyKey: 'idem-1',
+      scope: 'admin',
+      articleId: 'a1',
+      type: 'save',
+      dedupeKey: 'a1:save',
+      sequence: 1,
+      queuedAt: 1_000,
+      attempts: 0,
+      nextAttemptAt: 1_000,
+      state: 'pending',
+    };
+
+    const cases: Array<{
+      name: string;
+      initial?: Partial<Record<string, Map<string, unknown>>>;
+      run: () => Promise<unknown>;
+      verify: (
+        result: unknown,
+        freshDb: ReturnType<typeof createInMemoryFakeDb>,
+      ) => void;
+    }> = [
+      {
+        name: 'getMetaValue',
+        initial: {
+          meta: new Map([
+            ['active-scope', { key: 'active-scope', value: 'admin' }],
+          ]),
+        },
+        run: () => getMetaValue('active-scope'),
+        verify: (result) => {
+          expect(result).toBe('admin');
+        },
+      },
+      {
+        name: 'putMetaValue',
+        run: () => putMetaValue('active-scope', 'admin'),
+        verify: (_result, freshDb) => {
+          expect(freshDb.stores.get('meta')?.get('active-scope')).toEqual({
+            key: 'active-scope',
+            value: 'admin',
+          });
+        },
+      },
+      {
+        name: 'getAllRecords',
+        initial: {
+          articles: new Map([[sampleArticle.key, sampleArticle]]),
+        },
+        run: () => getAllRecords('articles'),
+        verify: (result) => {
+          expect(result).toEqual([sampleArticle]);
+        },
+      },
+      {
+        name: 'putRecords',
+        run: () => putRecords('articles', [sampleArticle]),
+        verify: (_result, freshDb) => {
+          expect(
+            freshDb.stores.get('articles')?.get(sampleArticle.key),
+          ).toEqual(sampleArticle);
+        },
+      },
+      {
+        name: 'replaceRecords',
+        initial: {
+          articles: new Map([
+            ['admin\u0000old', { key: 'admin\u0000old', id: 'old' }],
+          ]),
+        },
+        run: () =>
+          replaceRecords('articles', [sampleArticle], ['admin\u0000old']),
+        verify: (_result, freshDb) => {
+          expect(freshDb.stores.get('articles')?.has('admin\u0000old')).toBe(
+            false,
+          );
+          expect(
+            freshDb.stores.get('articles')?.get(sampleArticle.key),
+          ).toEqual(sampleArticle);
+        },
+      },
+      {
+        name: 'settleOutboxReplay',
+        initial: {
+          outbox: new Map([
+            ['m1', sampleMutation],
+            ['m2', { ...sampleMutation, id: 'm2', sequence: 2 }],
+          ]),
+        },
+        run: () =>
+          settleOutboxReplay([{ ...sampleMutation, attempts: 1 }], ['m2']),
+        verify: (_result, freshDb) => {
+          expect(freshDb.stores.get('outbox')?.has('m2')).toBe(false);
+          expect(
+            (freshDb.stores.get('outbox')?.get('m1') as OfflineMutation)
+              ?.attempts,
+          ).toBe(1);
+        },
+      },
+      {
+        name: 'clearOfflineStores',
+        initial: {
+          meta: new Map([
+            ['active-scope', { key: 'active-scope', value: 'admin' }],
+          ]),
+          articles: new Map([[sampleArticle.key, sampleArticle]]),
+        },
+        run: () => clearOfflineStores(),
+        verify: (_result, freshDb) => {
+          expect(freshDb.stores.get('meta')?.size).toBe(0);
+          expect(freshDb.stores.get('articles')?.size).toBe(0);
+        },
+      },
+    ];
+
+    for (const testCase of cases) {
+      const brokenDb = {
+        objectStoreNames: makeStoreNameList(OFFLINE_STORE_NAMES),
+        onversionchange: null as (() => void) | null,
+        onclose: null as (() => void) | null,
+        close: vi.fn(),
+        transaction: vi.fn(() => {
+          throw makeInvalidStateError(`stale handle for ${testCase.name}`);
+        }),
+      };
+      const freshDb = createInMemoryFakeDb(testCase.initial);
+      let openCount = 0;
+      const openSpy = vi.fn(() => {
+        openCount += 1;
+        const dbInstance = openCount === 1 ? brokenDb : freshDb;
+        const req: Record<string, unknown> = {
+          result: dbInstance,
+          onupgradeneeded: null,
+          onsuccess: null,
+          onerror: null,
+          onblocked: null,
+        };
+        queueMicrotask(() => {
+          (req.onsuccess as (() => void) | null)?.();
+        });
+        return req;
+      });
+      vi.stubGlobal('indexedDB', { open: openSpy });
+
+      const result = await testCase.run();
+      testCase.verify(result, freshDb);
+      expect(brokenDb.close).toHaveBeenCalledOnce();
+      expect(openSpy).toHaveBeenCalledTimes(2);
+
+      // Reset module databasePromise before the next helper case
+      freshDb.onclose?.();
+    }
+  });
+
+  it('caps InvalidStateError retries to at most once per call when storage stays broken', async () => {
+    const closeSpies: Array<ReturnType<typeof vi.fn>> = [];
+    const openSpy = vi.fn(() => {
+      const close = vi.fn();
+      closeSpies.push(close);
+      const brokenDb = {
+        objectStoreNames: makeStoreNameList(OFFLINE_STORE_NAMES),
+        onversionchange: null,
+        onclose: null,
+        close,
+        transaction: vi.fn(() => {
+          throw makeInvalidStateError('Storage permanently closed');
+        }),
+      };
+      const req: Record<string, unknown> = {
+        result: brokenDb,
+        onupgradeneeded: null,
+        onsuccess: null,
+        onerror: null,
+        onblocked: null,
+      };
+      queueMicrotask(() => {
+        (req.onsuccess as (() => void) | null)?.();
+      });
+      return req;
+    });
+    vi.stubGlobal('indexedDB', { open: openSpy });
+
+    await expect(getMetaValue('active-scope')).rejects.toThrow(
+      'Storage permanently closed',
+    );
+    expect(openSpy).toHaveBeenCalledTimes(2);
+    expect(closeSpies).toHaveLength(2);
+    expect(closeSpies[0]).toHaveBeenCalledOnce();
+    expect(closeSpies[1]).toHaveBeenCalledOnce();
+  });
+
+  it('rejects and resets databasePromise when openOfflineDatabase stays blocked past timeout and closes late handles', async () => {
+    vi.useFakeTimers();
+
+    const lateDb = createInMemoryFakeDb();
+    const freshDb = createInMemoryFakeDb();
+    const openRequests: Array<Record<string, unknown>> = [];
+    let openCount = 0;
+
+    const openSpy = vi.fn(() => {
+      openCount += 1;
+      const req: Record<string, unknown> = {
+        result: openCount === 1 ? lateDb : freshDb,
+        onupgradeneeded: null,
+        onsuccess: null,
+        onerror: null,
+        onblocked: null,
+      };
+      openRequests.push(req);
+      if (openCount === 1) {
+        queueMicrotask(() => {
+          (req.onblocked as (() => void) | null)?.();
+        });
+      } else {
+        queueMicrotask(() => {
+          (req.onsuccess as (() => void) | null)?.();
+        });
+      }
+      return req;
+    });
+    vi.stubGlobal('indexedDB', { open: openSpy });
+
+    const firstOpen = openOfflineDatabase();
+    const expectation = expect(firstOpen).rejects.toThrow(/timed out/i);
+    await vi.advanceTimersByTimeAsync(OFFLINE_DB_OPEN_BLOCKED_TIMEOUT_MS);
+    await expectation;
+
+    // If the blocked request resolves late after timeout, it must close immediately
+    (openRequests[0]?.onsuccess as (() => void) | null)?.();
+    expect(lateDb.close).toHaveBeenCalledOnce();
+
+    // Subsequent open succeeds on a fresh request because databasePromise was cleared
+    const secondOpen = openOfflineDatabase();
+    await vi.advanceTimersByTimeAsync(0);
+    await expect(secondOpen).resolves.toBe(freshDb);
+    freshDb.onclose?.();
+  });
+
+  it('recovers activateOfflineUser and resolveWritableScope after an idle handle closes with InvalidStateError', async () => {
+    let failFirstTx = true;
+    const brokenDb = {
+      objectStoreNames: makeStoreNameList(OFFLINE_STORE_NAMES),
+      onversionchange: null as (() => void) | null,
+      onclose: null as (() => void) | null,
+      close: vi.fn(),
+      transaction: vi.fn(() => {
+        if (failFirstTx) {
+          failFirstTx = false;
+          throw makeInvalidStateError('Idle connection closed');
+        }
+        throw new Error('Unexpected call on broken handle');
+      }),
+    };
+    const freshDb = createInMemoryFakeDb();
+    let openCount = 0;
+
+    vi.stubGlobal('indexedDB', {
+      open: vi.fn(() => {
+        openCount += 1;
+        const dbInstance = openCount === 1 ? brokenDb : freshDb;
+        const req: Record<string, unknown> = {
+          result: dbInstance,
+          onupgradeneeded: null,
+          onsuccess: null,
+          onerror: null,
+          onblocked: null,
+        };
+        queueMicrotask(() => {
+          (req.onsuccess as (() => void) | null)?.();
+        });
+        return req;
+      }),
+    });
+
+    await expect(activateOfflineUser('admin')).resolves.toBe('admin');
+    await expect(resolveWritableScope('admin')).resolves.toBe('admin');
+    expect(brokenDb.close).toHaveBeenCalledOnce();
+    expect(openCount).toBe(2);
+    expect(freshDb.stores.get('meta')?.get('active-scope')).toEqual({
+      key: 'active-scope',
+      value: 'admin',
+    });
+
+    freshDb.onclose?.();
   });
 });

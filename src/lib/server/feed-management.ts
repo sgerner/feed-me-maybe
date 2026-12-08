@@ -45,6 +45,7 @@ import {
 import { recordAppError } from '#lib/server/logging.ts';
 import { scheduleNextPoll, wakePoller } from '#lib/server/poller.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
+import { bumpServerStateRevision } from '#lib/server/state-revision.ts';
 
 const MIN_POLL_INTERVAL_MINS = 1;
 const MAX_POLL_INTERVAL_MINS = 24 * 60;
@@ -804,10 +805,13 @@ export function clearFeedArticles(feedId: string): {
          SET hidden = 1, hidden_at = COALESCE(hidden_at, ?),
              read = 1, read_at = COALESCE(read_at, ?),
              cleared_at = ?, updated_at = ?, state_version = state_version + 1
-         WHERE feed_id = ? AND COALESCE(read, 0) = 0 AND COALESCE(hidden, 0) = 0 AND COALESCE(saved, 0) = 0`,
+         WHERE feed_id = ? AND COALESCE(read, 0) = 0 AND COALESCE(saved, 0) = 0`,
         )
         .run(now, now, now, now, feedId);
       cancelQueuedWorkForClearedArticles(feedId, db);
+      if (result.changes > 0) {
+        bumpServerStateRevision(db, now);
+      }
       db.prepare('UPDATE feeds SET updated_at = ? WHERE id = ?').run(
         now,
         feedId,

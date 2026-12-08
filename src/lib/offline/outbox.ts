@@ -1214,7 +1214,7 @@ async function mutateScopedOutbox<T>(
   return serializeEnqueue(async () => {
     const scope = await resolveWritableScope(userScope, generation);
     if (!scope || generation !== getClearGeneration()) return fallback;
-    return withOutboxLock(scope, async () => {
+    const lockedResult = await withOutboxLock(scope, async () => {
       const fenced = await runFencedScopeWrite(
         scope,
         generation,
@@ -1224,10 +1224,13 @@ async function mutateScopedOutbox<T>(
           return mutate(existing, generation, writableScope);
         },
       );
-      if (!fenced.ok || !fenced.value) return fallback;
-      emitOutboxChange(scope, fenced.value.nextMutations);
-      return fenced.value.value;
+      if (!fenced.ok || !fenced.value) return null;
+      return fenced.value;
     });
+    if (!lockedResult || generation !== getClearGeneration()) return fallback;
+    emitOutboxChange(scope, lockedResult.nextMutations);
+    notifyOfflineOutboxChanged(scope);
+    return lockedResult.value;
   });
 }
 
@@ -1264,23 +1267,49 @@ export async function clearSupersededOfflineMutations(
     normalizedArticleId,
     incomingType,
   );
+  const preservesOpenOnVisibility =
+    incomingType === 'hide' ||
+    incomingType === 'unhide' ||
+    incomingType === 'restore';
   return mutateScopedOutbox(
     userScope,
     [],
     async (existing, generation, writableScope) => {
-      const removedMutations = existing.filter(
-        (mutation) =>
-          mutation.articleId === normalizedArticleId &&
-          mutation.state !== 'processing' &&
-          (mutation.dedupeKey === incomingDedupeKey ||
-            supersedesMutationType(incomingType, mutation.type)),
-      );
+      const removedMutations: OfflineMutation[] = [];
+      const rewrittenById = new Map<string, OfflineMutation>();
+      for (const mutation of existing) {
+        if (
+          mutation.articleId !== normalizedArticleId ||
+          mutation.state === 'processing'
+        ) {
+          continue;
+        }
+        if (preservesOpenOnVisibility && mutation.type === 'open') {
+          if (mutation.hideOnOpen !== false) {
+            rewrittenById.set(mutation.id, {
+              ...mutation,
+              hideOnOpen: false,
+            });
+          }
+          continue;
+        }
+        if (
+          mutation.dedupeKey === incomingDedupeKey ||
+          supersedesMutationType(incomingType, mutation.type)
+        ) {
+          removedMutations.push(mutation);
+        }
+      }
       const removedIds = removedMutations.map((mutation) => mutation.id);
-      if (removedIds.length === 0 || generation !== getClearGeneration()) {
+      const rewrittenMutations = [...rewrittenById.values()];
+      if (
+        (removedIds.length === 0 && rewrittenMutations.length === 0) ||
+        generation !== getClearGeneration()
+      ) {
         return null;
       }
       const removedSet = new Set(removedIds);
-      await replaceRecords('outbox', [], removedIds);
+      await replaceRecords('outbox', rewrittenMutations, removedIds);
       if (
         incomingType === 'unthumbs_up' &&
         removedMutations.some((mutation) => mutation.type === 'boost')
@@ -1299,9 +1328,9 @@ export async function clearSupersededOfflineMutations(
       }
       return {
         value: removedIds,
-        nextMutations: existing.filter(
-          (mutation) => !removedSet.has(mutation.id),
-        ),
+        nextMutations: existing
+          .filter((mutation) => !removedSet.has(mutation.id))
+          .map((mutation) => rewrittenById.get(mutation.id) ?? mutation),
       };
     },
   );

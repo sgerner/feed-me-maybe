@@ -1194,6 +1194,271 @@ describe('feed management', () => {
     expect(hiddenSearchIds).toEqual(['clear-open-hidden-read']);
   });
 
+  it('clears unread auto-hidden, manually hidden, and rejected rows, bumps state_revision without advancing watermark, cancels queued work, and prevents resurrection', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { clearFeedArticles } = await import('./feed-management');
+    const { getServerStateRevision } = await import('./state-revision');
+    const { getServerStateWatermark } = await import('./article-state');
+    const { reconcileAutoHiddenArticlesWithDetails } =
+      await import('./preferences');
+    const db = getDb();
+    const now = Date.now();
+    const feedId = 'feed-clear-unified-scope';
+
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      feedId,
+      'https://example.com/clear-unified-scope.xml',
+      'Unified Clear Feed',
+      now,
+      now,
+    );
+
+    const insertArticle = db.prepare(
+      `INSERT OR REPLACE INTO articles
+         (id, feed_id, url, title, summary, content, read, read_at, saved, hidden, hidden_at, rejected, thumbs_down, state_version, published_at, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 'Summary', '<p>Body</p>', ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)`,
+    );
+
+    insertArticle.run(
+      'u-unread',
+      feedId,
+      'https://example.com/u-unread',
+      'Unread Visible',
+      0,
+      null,
+      0,
+      0,
+      null,
+      0,
+      0,
+      now - 6_000,
+      now - 6_000,
+      now - 6_000,
+      now - 6_000,
+    );
+    insertArticle.run(
+      'u-autohidden',
+      feedId,
+      'https://example.com/u-autohidden',
+      'Unread Auto Hidden',
+      0,
+      null,
+      0,
+      1,
+      now - 5_000,
+      0,
+      0,
+      now - 5_000,
+      now - 5_000,
+      now - 5_000,
+      now - 5_000,
+    );
+    insertArticle.run(
+      'u-manual-hidden',
+      feedId,
+      'https://example.com/u-manual-hidden',
+      'Unread Manual Hidden',
+      0,
+      null,
+      0,
+      1,
+      now - 4_500,
+      0,
+      0,
+      now - 4_500,
+      now - 4_500,
+      now - 4_500,
+      now - 4_500,
+    );
+    insertArticle.run(
+      'u-rejected',
+      feedId,
+      'https://example.com/u-rejected',
+      'Unread Rejected',
+      0,
+      null,
+      0,
+      1,
+      now - 4_000,
+      1,
+      1,
+      now - 4_000,
+      now - 4_000,
+      now - 4_000,
+      now - 4_000,
+    );
+    insertArticle.run(
+      'u-read',
+      feedId,
+      'https://example.com/u-read',
+      'Already Read',
+      1,
+      now - 3_000,
+      0,
+      0,
+      null,
+      0,
+      0,
+      now - 3_000,
+      now - 3_000,
+      now - 3_000,
+      now - 3_000,
+    );
+    insertArticle.run(
+      'u-saved',
+      feedId,
+      'https://example.com/u-saved',
+      'Saved Bookmark',
+      0,
+      null,
+      1,
+      0,
+      null,
+      0,
+      0,
+      now - 2_000,
+      now - 2_000,
+      now - 2_000,
+      now - 2_000,
+    );
+
+    // Record preference_model auto-hide interaction for u-autohidden
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, metadata, timestamp)
+       VALUES (?, ?, 'hide', ?, ?)`,
+    ).run(
+      'ui-autohidden-pref',
+      'u-autohidden',
+      JSON.stringify({ auto: true, reason: 'preference_model' }),
+      now - 5_000,
+    );
+
+    // Queue pending jobs, ranking refresh, and pending AI metadata for cleared hidden items
+    const insertJob = db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
+       VALUES (?, ?, 'queued', ?, 0, 3, ?)`,
+    );
+    insertJob.run(
+      'job-crawl-autohidden',
+      'article_crawl',
+      JSON.stringify({ articleId: 'u-autohidden' }),
+      now,
+    );
+    insertJob.run(
+      'job-ai-autohidden',
+      'ai_process',
+      JSON.stringify({ articleId: 'u-autohidden' }),
+      now,
+    );
+    insertJob.run(
+      'job-jev-manual',
+      'jev_process',
+      JSON.stringify({ articleId: 'u-manual-hidden' }),
+      now,
+    );
+    db.prepare(
+      `INSERT OR REPLACE INTO ranking_refresh_queue (article_id, requested_revision, not_before, created_at)
+       VALUES ('u-autohidden', 1, ?, ?), ('u-rejected', 1, ?, ?)`,
+    ).run(now, now, now, now);
+    db.prepare(
+      `INSERT OR REPLACE INTO article_ai_metadata (id, article_id, analysis_status, created_at)
+       VALUES ('ai-meta-autohidden', 'u-autohidden', 'pending', ?), ('ai-meta-manual', 'u-manual-hidden', 'pending', ?)`,
+    ).run(now, now);
+
+    const revisionBefore = getServerStateRevision(db);
+    const watermarkBefore = getServerStateWatermark();
+
+    const result = clearFeedArticles(feedId);
+    expect(result).toEqual({ cleared: 4, preservedSaved: 1 });
+    expect(getServerStateRevision(db)).toBe(revisionBefore + 1);
+    expect(getServerStateWatermark()).toBe(watermarkBefore);
+
+    const rows = db
+      .prepare(
+        `SELECT id, read, hidden, hidden_at, saved, cleared_at, state_version
+         FROM articles WHERE feed_id = ? ORDER BY id ASC`,
+      )
+      .all(feedId) as Array<{
+      id: string;
+      read: number;
+      hidden: number;
+      hidden_at: number | null;
+      saved: number;
+      cleared_at: number | null;
+      state_version: number;
+    }>;
+    const byId = new Map(rows.map((r) => [r.id, r]));
+
+    for (const clearedId of [
+      'u-unread',
+      'u-autohidden',
+      'u-manual-hidden',
+      'u-rejected',
+    ]) {
+      const row = byId.get(clearedId)!;
+      expect(row.cleared_at).not.toBeNull();
+      expect(row.hidden).toBe(1);
+      expect(row.read).toBe(1);
+      expect(row.state_version).toBe(2);
+    }
+    // Existing hidden_at is preserved on previously hidden items
+    expect(byId.get('u-manual-hidden')!.hidden_at).toBe(now - 4_500);
+
+    // Read and saved rows remain untouched
+    expect(byId.get('u-read')!.cleared_at).toBeNull();
+    expect(byId.get('u-read')!.hidden).toBe(0);
+    expect(byId.get('u-read')!.state_version).toBe(1);
+    expect(byId.get('u-saved')!.cleared_at).toBeNull();
+    expect(byId.get('u-saved')!.hidden).toBe(0);
+    expect(byId.get('u-saved')!.read).toBe(0);
+    expect(byId.get('u-saved')!.state_version).toBe(1);
+
+    // Queued work for cleared hidden items was canceled/skipped
+    expect(
+      db
+        .prepare(
+          `SELECT COUNT(*) FROM jobs
+           WHERE id IN ('job-crawl-autohidden', 'job-ai-autohidden', 'job-jev-manual')`,
+        )
+        .pluck()
+        .get(),
+    ).toBe(0);
+    expect(
+      db
+        .prepare(
+          `SELECT COUNT(*) FROM ranking_refresh_queue
+           WHERE article_id IN ('u-autohidden', 'u-rejected')`,
+        )
+        .pluck()
+        .get(),
+    ).toBe(0);
+    expect(
+      db
+        .prepare(
+          `SELECT analysis_status FROM article_ai_metadata
+           WHERE article_id IN ('u-autohidden', 'u-manual-hidden')
+           ORDER BY article_id ASC`,
+        )
+        .pluck()
+        .all(),
+    ).toEqual(['skipped', 'skipped']);
+
+    // Reconciling auto-hidden items (e.g. after preference delete / training reset) must not unhide cleared items
+    const reconciled = reconcileAutoHiddenArticlesWithDetails({
+      feedIds: [feedId],
+      allowUnhide: true,
+      db,
+    });
+    expect(reconciled.unhiddenArticleIds).toEqual([]);
+    expect(
+      db
+        .prepare('SELECT hidden, cleared_at FROM articles WHERE id = ?')
+        .get('u-autohidden'),
+    ).toMatchObject({ hidden: 1 });
+  });
+
   it('classifies 30-day empty and 90-day inactive feeds as dormant, reports quiet-poll backoff multipliers, and returns up to 15 redacted fetch logs', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { protectFeedSecret } = await import('#lib/server/feed-auth.ts');
