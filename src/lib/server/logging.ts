@@ -3,8 +3,8 @@ import {
   MAX_DIAGNOSTIC_ERROR_LENGTH,
   redactBoundedSecrets,
   redactSecrets,
-} from './ai/redact';
-import { getDb } from './db';
+} from './ai/redact.ts';
+import { getDb } from './db/index.ts';
 
 type AppErrorDetails = Record<string, unknown>;
 

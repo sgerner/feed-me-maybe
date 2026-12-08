@@ -1,10 +1,10 @@
-import type { ArticleAnalysisInput, ArticleScore } from './types';
+import type { ArticleAnalysisInput, ArticleScore } from './types.ts';
 import {
   ARTICLE_ANALYSIS_SYSTEM_PROMPT,
   ARTICLE_ANALYSIS_CONTENT_TYPES,
   ARTICLE_ANALYSIS_SIGNAL_TAGS,
   buildArticleAnalysisPrompt,
-} from './prompts';
+} from './prompts.ts';
 import { coerceText, stripHtml } from '#lib/server/normalization.ts';
 import {
   fetchSafe,
@@ -17,8 +17,8 @@ import {
   hasInlineError,
   isObjectRecord,
   readNonOkProviderHttpError,
-} from './provider-error';
-import { redactSecrets } from './redact';
+} from './provider-error.ts';
+import { redactSecrets } from './redact.ts';
 
 const MAX_JSON_OBJECT_CANDIDATES = 32;
 const MAX_JSON_CANDIDATE_CHARS = 64 * 1024;
