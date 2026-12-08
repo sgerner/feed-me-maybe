@@ -1043,6 +1043,141 @@ describe('AI provider network restrictions', () => {
     expect(retryAfterFieldErr.retryAt).toBe(fixedNow + 90_000);
   });
 
+  it('parses compound Go-style durations, clamps to maxDelayMs, and rejects zero or malformed inputs', () => {
+    const now = Date.parse('2026-11-22T19:27:49.000Z');
+    const twoHoursMs = 2 * 60 * 60 * 1000;
+
+    expect(parseRetryValue('1m30s', now)).toBe(now + 90_000);
+    expect(parseRetryValue('6m0s', now)).toBe(now + 360_000);
+    expect(parseRetryValue('1m 30s', now)).toBe(now + 90_000);
+    expect(parseRetryValue('500ms', now)).toBe(now + 500);
+    expect(parseRetryValue('1m500ms', now)).toBe(now + 60_500);
+    expect(parseRetryValue('1h2m3s', now, twoHoursMs)).toBe(now + 3_723_000);
+    expect(parseRetryValue('1h2m3s', now)).toBe(
+      now + DEFAULT_MAX_RETRY_DELAY_MS,
+    );
+    expect(parseRetryValue('2m30s', now, 60_000)).toBe(now + 60_000);
+    expect(parseRetryValue('1m30s, 2m15s', now)).toBe(now + 135_000);
+
+    // Reject zero-sum, signed, and mixed invalid duration strings
+    expect(parseRetryValue('0m0s', now)).toBeUndefined();
+    expect(parseRetryValue('0s', now)).toBeUndefined();
+    expect(parseRetryValue('0ms', now)).toBeUndefined();
+    expect(parseRetryValue('1m30x', now)).toBeUndefined();
+    expect(parseRetryValue('-1m30s', now)).toBeUndefined();
+    expect(parseRetryValue('+1m30s', now)).toBeUndefined();
+    expect(parseRetryValue('1m 30', now)).toBeUndefined();
+  });
+
+  it('uses the maximum of request/token reset headers while keeping Retry-After precedence', async () => {
+    const fixedNow = 1_795_375_669_000;
+    vi.spyOn(Date, 'now').mockReturnValue(fixedNow);
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        // Both HTTP request and token reset headers: pick maximum (6m0s > 1m30s)
+        .mockResolvedValueOnce(
+          new Response('Rate limit exceeded', {
+            status: 429,
+            headers: {
+              'x-ratelimit-reset-requests': '1m30s',
+              'x-ratelimit-reset-tokens': '6m0s',
+            },
+          }),
+        )
+        // Reversed ordering + clamping: pick maximum (2h clamped to 1h > 500ms)
+        .mockResolvedValueOnce(
+          new Response('Rate limit exceeded', {
+            status: 429,
+            headers: {
+              'x-ratelimit-reset-requests': '2h',
+              'x-ratelimit-reset-tokens': '500ms',
+            },
+          }),
+        )
+        // Inline metadata.headers with both request and token reset headers: pick maximum
+        .mockResolvedValueOnce(
+          Response.json({
+            error: {
+              code: 429,
+              message: 'Inline quota bucket resets',
+              metadata: {
+                headers: {
+                  'X-RateLimit-Reset-Requests': '6m0s',
+                  'X-RateLimit-Reset-Tokens': '1m30s',
+                },
+              },
+            },
+          }),
+        )
+        // HTTP Retry-After takes precedence over reset headers
+        .mockResolvedValueOnce(
+          new Response('Rate limit exceeded', {
+            status: 429,
+            headers: {
+              'retry-after': '45',
+              'x-ratelimit-reset-requests': '6m0s',
+              'x-ratelimit-reset-tokens': '10m0s',
+            },
+          }),
+        )
+        // Inline metadata.headers Retry-After takes precedence over reset headers
+        .mockResolvedValueOnce(
+          Response.json({
+            error: {
+              code: 429,
+              message: 'Inline Retry-After precedence',
+              metadata: {
+                headers: {
+                  'Retry-After': '30',
+                  'X-RateLimit-Reset-Requests': '6m0s',
+                  'X-RateLimit-Reset-Tokens': '10m0s',
+                },
+              },
+            },
+          }),
+        ),
+    );
+
+    const client = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'gpt-4o-mini',
+    });
+
+    const httpMaxErr = await client
+      .completeChat('System.', 'both reset headers')
+      .catch((caught) => caught);
+    expect(httpMaxErr).toBeInstanceOf(ProviderHttpError);
+    expect(httpMaxErr.status).toBe(429);
+    expect(httpMaxErr.retryAt).toBe(fixedNow + 360_000);
+
+    const httpClampedErr = await client
+      .completeChat('System.', 'clamped reset headers')
+      .catch((caught) => caught);
+    expect(httpClampedErr).toBeInstanceOf(ProviderHttpError);
+    expect(httpClampedErr.retryAt).toBe(fixedNow + DEFAULT_MAX_RETRY_DELAY_MS);
+
+    const inlineMaxErr = await client
+      .completeChat('System.', 'inline reset headers')
+      .catch((caught) => caught);
+    expect(inlineMaxErr).toBeInstanceOf(ProviderHttpError);
+    expect(inlineMaxErr.retryAt).toBe(fixedNow + 360_000);
+
+    const httpRetryAfterErr = await client
+      .completeChat('System.', 'http retry-after precedence')
+      .catch((caught) => caught);
+    expect(httpRetryAfterErr).toBeInstanceOf(ProviderHttpError);
+    expect(httpRetryAfterErr.retryAt).toBe(fixedNow + 45_000);
+
+    const inlineRetryAfterErr = await client
+      .completeChat('System.', 'inline retry-after precedence')
+      .catch((caught) => caught);
+    expect(inlineRetryAfterErr).toBeInstanceOf(ProviderHttpError);
+    expect(inlineRetryAfterErr.retryAt).toBe(fixedNow + 30_000);
+  });
+
   it('requires a nonempty all-loopback DNS answer set for localhost AI endpoints while keeping ordinary public endpoint policy unchanged', async () => {
     const lookupSpy = vi.spyOn(dns, 'lookup');
     const fetchMock = vi.fn(async () =>

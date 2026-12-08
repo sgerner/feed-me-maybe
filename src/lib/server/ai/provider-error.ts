@@ -97,6 +97,14 @@ const UNIX_EPOCH_MS_THRESHOLD = 1_000_000_000_000;
 const UNIX_EPOCH_SECONDS_THRESHOLD = 1_000_000_000;
 const DUPLICATE_RETRY_VALUE_SPLIT =
   /(?<!\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)),/i;
+const COMPOUND_DURATION_RE = /^(?:\d+(?:\.\d+)?\s*(?:ms|s|m|h)\s*)+$/i;
+const DURATION_TOKEN_RE = /(\d+(?:\.\d+)?)\s*(ms|s|m|h)/gi;
+const RATE_LIMIT_RESET_HEADERS = [
+  'x-ratelimit-reset',
+  'ratelimit-reset',
+  'x-ratelimit-reset-requests',
+  'x-ratelimit-reset-tokens',
+] as const;
 
 export function retryAtFromHeader(
   value: string | null | undefined,
@@ -141,23 +149,24 @@ export function parseRetryValue(
   if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
     return parseRetryValue(Number(trimmed), now, maxDelayMs);
   }
-  const durationMatch = /^(\d+(?:\.\d+)?)\s*(ms|s|m|h)$/i.exec(trimmed);
-  if (durationMatch) {
-    const amount = Number(durationMatch[1]);
-    if (!Number.isFinite(amount) || amount <= 0) return undefined;
-    const unit = durationMatch[2].toLowerCase();
-    const multiplier =
-      unit === 'ms'
-        ? 1
-        : unit === 'm'
-          ? 60_000
-          : unit === 'h'
-            ? 3_600_000
-            : 1000;
-    const resolved = Math.min(
-      now + Math.round(amount * multiplier),
-      maxRetryAt,
-    );
+  if (COMPOUND_DURATION_RE.test(trimmed)) {
+    let totalMs = 0;
+    for (const tokenMatch of trimmed.matchAll(DURATION_TOKEN_RE)) {
+      const amount = Number(tokenMatch[1]);
+      if (!Number.isFinite(amount) || amount < 0) return undefined;
+      const unit = tokenMatch[2].toLowerCase();
+      const multiplier =
+        unit === 'ms'
+          ? 1
+          : unit === 'm'
+            ? 60_000
+            : unit === 'h'
+              ? 3_600_000
+              : 1000;
+      totalMs += amount * multiplier;
+    }
+    if (!Number.isFinite(totalMs) || totalMs <= 0) return undefined;
+    const resolved = Math.min(now + Math.round(totalMs), maxRetryAt);
     return Number.isSafeInteger(resolved) && resolved > 0
       ? resolved
       : undefined;
@@ -222,6 +231,21 @@ function parseMillisecondDelayValue(
   return undefined;
 }
 
+function resolveLatestRateLimitReset(
+  getHeader: (name: string) => unknown,
+  now: number,
+  maxDelayMs: number,
+): number | undefined {
+  let latest: number | undefined;
+  for (const resetHeader of RATE_LIMIT_RESET_HEADERS) {
+    const parsed = parseRetryValue(getHeader(resetHeader), now, maxDelayMs);
+    if (parsed !== undefined) {
+      latest = latest === undefined ? parsed : Math.max(latest, parsed);
+    }
+  }
+  return latest;
+}
+
 function resolveRecordRetryAt(
   rawError: unknown,
   now: number,
@@ -280,14 +304,12 @@ function resolveRecordRetryAt(
       );
       if (parsed !== undefined) return parsed;
     }
-    for (const resetHeader of ['x-ratelimit-reset', 'ratelimit-reset']) {
-      const parsed = parseRetryValue(
-        getHeaderCaseInsensitive(metaHeaders, resetHeader),
-        now,
-        maxDelayMs,
-      );
-      if (parsed !== undefined) return parsed;
-    }
+    const latestReset = resolveLatestRateLimitReset(
+      (name) => getHeaderCaseInsensitive(metaHeaders, name),
+      now,
+      maxDelayMs,
+    );
+    if (latestReset !== undefined) return latestReset;
   }
 
   return undefined;
@@ -309,15 +331,11 @@ export function resolveInlineErrorRetryAt(
   );
   if (headerRetryAfter !== undefined) return headerRetryAfter;
 
-  for (const resetHeader of ['x-ratelimit-reset', 'ratelimit-reset']) {
-    const parsed = parseRetryValue(
-      responseHeaders.get(resetHeader),
-      now,
-      maxDelayMs,
-    );
-    if (parsed !== undefined) return parsed;
-  }
-  return undefined;
+  return resolveLatestRateLimitReset(
+    (name) => responseHeaders.get(name),
+    now,
+    maxDelayMs,
+  );
 }
 
 export function resolveInlineErrorStatus(
