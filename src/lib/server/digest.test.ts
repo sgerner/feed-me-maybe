@@ -5403,11 +5403,12 @@ describe('weekly digest', () => {
     }
   });
 
-  it('serves paused heuristicCache with cacheHit: true and zero .immediate() transactions while keeping preserved AI first for offline/snapshots and accepting legacy flat rows', async () => {
+  it('serves paused heuristicCache with cacheHit: true, zero .immediate() transactions, mode-aware offline parity, multi-slot snapshot lookup, and legacy flat rows', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const cryptoModule = await import('#lib/server/ai/crypto.ts');
     const runtimeModule = await import('#lib/server/ai/runtime.ts');
     const {
+      getCachedDigestNeighbors,
       getCachedOfflineDigests,
       getInitialDigestPageData,
       getWeeklyDigestArticles,
@@ -5573,7 +5574,8 @@ describe('weekly digest', () => {
       expect(paused3dHit.synthesisStatus).toBe('heuristic');
       expect(immediateCalls).toBe(0);
 
-      // 5. Offline bundle & snapshot lookup read preserved 'ai' first for 7d, and fall back to heuristicCache for 3d (where no 'ai' exists)
+      // 5. While AI is paused, offline bundle serves heuristicCache for 7d and 3d,
+      //    and snapshot lookups resolve both preserved AI and nested heuristicCache even with empty history
       db.prepare(
         "DELETE FROM app_settings WHERE key = 'calm_daily_briefing_history'",
       ).run();
@@ -5581,12 +5583,20 @@ describe('weekly digest', () => {
       const offline7d = offlineBundle.find((d) => d.id === 'briefing-7');
       const offline3d = offlineBundle.find((d) => d.id === 'briefing-3');
       expect(
-        (offline7d?.payload as { headline?: string; aiGenerated?: boolean })
-          .headline,
-      ).toBe('Preserved AI Briefing Before Pause');
+        (
+          offline7d?.payload as {
+            signature?: string;
+            aiGenerated?: boolean;
+            synthesisStatus?: string;
+          }
+        ).signature,
+      ).toBe(firstPaused.signature);
       expect(
         (offline7d?.payload as { aiGenerated?: boolean }).aiGenerated,
-      ).toBe(true);
+      ).toBe(false);
+      expect(
+        (offline7d?.payload as { synthesisStatus?: string }).synthesisStatus,
+      ).toBe('heuristic');
       expect(offline3d).toBeDefined();
       expect(
         (offline3d?.payload as { synthesisStatus?: string }).synthesisStatus,
@@ -5602,6 +5612,51 @@ describe('weekly digest', () => {
         headline: 'Preserved AI Briefing Before Pause',
         aiGenerated: true,
       });
+      // When a new article arrives while paused, heuristicCache holds a distinct signature on the preserved AI row;
+      // snapshot lookups (page data, API, and neighbors) must resolve it from heuristicCache even with empty history.
+      db.prepare(
+        `INSERT INTO articles
+           (id, feed_id, url, title, summary, content, published_at, fetched_at, heuristic_score, combined_score, created_at, updated_at)
+         VALUES
+           ('pm-3', 'feed-paused-mode', 'https://example.com/pm-3', 'Paused Mode Fresh Story', 'Arrived while AI was paused.', '<p>Fresh paused-mode story body.</p>', ?, ?, 82, 82, ?, ?)`,
+      ).run(now - 1800_000, now - 1800_000, now, now);
+      const distinctPaused = await getWeeklyDigestArticles({
+        now: now + 23_000,
+        windowDays: 7,
+      });
+      expect(distinctPaused.signature).not.toBe(aiBriefing.signature);
+      expect(distinctPaused.synthesisStatus).toBe('heuristic');
+      db.prepare(
+        "DELETE FROM app_settings WHERE key = 'calm_daily_briefing_history'",
+      ).run();
+      expect(
+        getInitialDigestPageData({
+          windowDays: 7,
+          forceRefresh: false,
+          signature: distinctPaused.signature,
+        }),
+      ).toMatchObject({
+        signature: distinctPaused.signature,
+        synthesisStatus: 'heuristic',
+        aiGenerated: false,
+        isHistorical: true,
+      });
+      const pausedSnapshotApi = await getWeeklyDigestArticles({
+        windowDays: 7,
+        signature: distinctPaused.signature,
+      });
+      expect(pausedSnapshotApi).toMatchObject({
+        signature: distinctPaused.signature,
+        synthesisStatus: 'heuristic',
+        aiGenerated: false,
+        isHistorical: true,
+      });
+      const pausedNeighbors = getCachedDigestNeighbors('pm-1', {
+        signature: distinctPaused.signature,
+      });
+      expect(pausedNeighbors.previous).toBeNull();
+      expect(pausedNeighbors.next).toBeTruthy();
+      db.prepare("DELETE FROM articles WHERE id = 'pm-3'").run();
       expect(
         getInitialDigestPageData({
           windowDays: 3,
@@ -5613,12 +5668,32 @@ describe('weekly digest', () => {
         isHistorical: true,
       });
 
-      // 6. Resume AI: immediately restores preserved 'ai' briefing with cacheHit: true and zero new LLM or transaction calls
+      // 6. Resume AI: immediately restores preserved 'ai' briefing online and offline (no stale memo hits) with zero new LLM or transaction calls
       db.prepare(
         "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'true', ?)",
       ).run(now + 25_000);
       aiSpy.mockClear();
       immediateCalls = 0;
+
+      const offlineResumed = getCachedOfflineDigests(8, { now: now + 25_500 });
+      const offlineResumed7d = offlineResumed.find(
+        (d) => d.id === 'briefing-7',
+      );
+      expect(
+        (
+          offlineResumed7d?.payload as {
+            headline?: string;
+            aiGenerated?: boolean;
+            signature?: string;
+          }
+        ).headline,
+      ).toBe('Preserved AI Briefing Before Pause');
+      expect(
+        (offlineResumed7d?.payload as { aiGenerated?: boolean }).aiGenerated,
+      ).toBe(true);
+      expect(
+        (offlineResumed7d?.payload as { signature?: string }).signature,
+      ).toBe(aiBriefing.signature);
 
       const resumedAi = await getWeeklyDigestArticles({
         now: now + 26_000,
@@ -5630,6 +5705,35 @@ describe('weekly digest', () => {
       expect(resumedAi.headline).toBe('Preserved AI Briefing Before Pause');
       expect(aiSpy).not.toHaveBeenCalled();
       expect(immediateCalls).toBe(0);
+
+      // Toggling ai_enabled back to false without touching cache rows immediately switches offline back to heuristic
+      db.prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'false', ?)",
+      ).run(now + 26_500);
+      const offlineRepaused7d = getCachedOfflineDigests(8, {
+        now: now + 27_000,
+      }).find((d) => d.id === 'briefing-7');
+      expect(
+        (
+          offlineRepaused7d?.payload as {
+            signature?: string;
+            synthesisStatus?: string;
+            aiGenerated?: boolean;
+          }
+        ).signature,
+      ).toBe(distinctPaused.signature);
+      expect(
+        (offlineRepaused7d?.payload as { synthesisStatus?: string })
+          .synthesisStatus,
+      ).toBe('heuristic');
+      expect(
+        (offlineRepaused7d?.payload as { aiGenerated?: boolean }).aiGenerated,
+      ).toBe(false);
+
+      // Restore ai_enabled = true before step 7 legacy flat row check
+      db.prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'true', ?)",
+      ).run(now + 27_500);
 
       // 7. Legacy flat DigestCachePayload upgrade check: flat row without source or nested slots still serves cached AI briefing without invalidation
       const legacyFlatRow = {
@@ -5948,5 +6052,174 @@ describe('weekly digest', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(manualRefresh.aiGenerated).toBe(true);
     expect(manualRefresh.headline).toBe('Manual AI Briefing While Paused');
+  });
+
+  it('falls back to preserved AI offline when no heuristic slot exists, orders by active AI mode, and preserves AI precedence on same-signature snapshots', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { getCachedOfflineDigests, getInitialDigestPageData } =
+      await import('./digest');
+    const db = getDb();
+    const now = Date.UTC(2026, 11, 6, 18, 0, 0);
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES ('feed-mode-order', 'https://mode-order.example/rss', 'Mode Order Feed', 1, ?, ?)`,
+    ).run(now, now);
+    db.prepare(
+      `INSERT INTO provider_configs
+         (id, provider_id, model_id, custom_base_url, enabled, created_at, updated_at)
+       VALUES ('cfg-mode-order', 'openai', 'gpt-4o-mini', 'http://127.0.0.1:11434/v1', 1, ?, ?)`,
+    ).run(now, now);
+    db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, summary, content, published_at, fetched_at, heuristic_score, combined_score, created_at, updated_at)
+       VALUES
+         ('mo-1', 'feed-mode-order', 'https://mode-order.example/1', 'Mode Story 1', 'First mode story.', '<p>Mode story 1 content.</p>', ?, ?, 90, 90, ?, ?),
+         ('mo-2', 'feed-mode-order', 'https://mode-order.example/2', 'Mode Story 2', 'Second mode story.', '<p>Mode story 2 content.</p>', ?, ?, 80, 80, ?, ?)`,
+    ).run(
+      now - 3600_000,
+      now - 3600_000,
+      now,
+      now,
+      now - 7200_000,
+      now - 7200_000,
+      now,
+      now,
+    );
+
+    // 14d window has ONLY a preserved AI slot (no heuristicCache)
+    const aiOnly14d = {
+      signature: 'sig-14d-ai-only',
+      generatedAt: now,
+      windowDays: 14,
+      articleIds: ['mo-1', 'mo-2'],
+      source: 'ai',
+      raw: {
+        headline: '14d Preserved AI Only',
+        summary: 'Preserved AI briefing for 14d window.',
+        takeaways: ['14d AI takeaway.'],
+        themes: [
+          { name: 'Systems', summary: 'Systems theme.', articleIds: ['mo-1'] },
+        ],
+        topSignal: [{ articleId: 'mo-1', reason: '14d AI pick.' }],
+        worthYourTime: [],
+        whatChanged: [],
+        uncertainty: [],
+      },
+    };
+
+    // 7d window has BOTH preserved AI and nested heuristicCache sharing the exact same signature
+    const dual7dSameSig = {
+      signature: 'sig-shared-same',
+      generatedAt: now - 1_000,
+      windowDays: 7,
+      articleIds: ['mo-1', 'mo-2'],
+      source: 'ai',
+      raw: {
+        headline: '7d Shared Signature AI',
+        summary: 'AI slot with shared signature.',
+        takeaways: ['AI takeaway.'],
+        themes: [
+          { name: 'Systems', summary: 'AI theme.', articleIds: ['mo-1'] },
+        ],
+        topSignal: [{ articleId: 'mo-1', reason: 'AI lead.' }],
+        worthYourTime: [],
+        whatChanged: [],
+        uncertainty: [],
+      },
+      heuristicCache: {
+        signature: 'sig-shared-same',
+        generatedAt: now - 500,
+        articleIds: ['mo-1', 'mo-2'],
+        raw: {
+          headline: '7d Shared Signature Heuristic',
+          summary: 'Heuristic slot with shared signature.',
+          takeaways: ['Heuristic takeaway.'],
+          themes: [
+            {
+              name: 'Systems',
+              summary: 'Heuristic theme.',
+              articleIds: ['mo-2'],
+            },
+          ],
+          topSignal: [{ articleId: 'mo-2', reason: 'Heuristic lead.' }],
+          worthYourTime: [],
+          whatChanged: [],
+          uncertainty: [],
+        },
+      },
+    };
+
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('weekly_digest_cache:14', ?, ?)",
+    ).run(JSON.stringify(aiOnly14d), now);
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('weekly_digest_cache', ?, ?)",
+    ).run(JSON.stringify(dual7dSameSig), now - 500);
+
+    // Pause AI: offline bundle prefers heuristic 7d before AI-only 14d, while keeping 14d populated via AI fallback
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'false', ?)",
+    ).run(now);
+    const pausedOffline = getCachedOfflineDigests(8, { now: now + 1_000 });
+    expect(pausedOffline.map((d) => d.id)).toEqual([
+      'briefing-7',
+      'briefing-14',
+    ]);
+    expect(
+      (
+        pausedOffline[0]?.payload as {
+          headline?: string;
+          aiGenerated?: boolean;
+        }
+      ).headline,
+    ).toBe('7d Shared Signature Heuristic');
+    expect(
+      (pausedOffline[0]?.payload as { aiGenerated?: boolean }).aiGenerated,
+    ).toBe(false);
+    expect(
+      (
+        pausedOffline[1]?.payload as {
+          headline?: string;
+          aiGenerated?: boolean;
+        }
+      ).headline,
+    ).toBe('14d Preserved AI Only');
+    expect(
+      (pausedOffline[1]?.payload as { aiGenerated?: boolean }).aiGenerated,
+    ).toBe(true);
+
+    // Same-signature snapshot lookup preserves AI precedence when both slots match the exact same signature
+    expect(
+      getInitialDigestPageData({
+        windowDays: 7,
+        forceRefresh: false,
+        signature: 'sig-shared-same',
+      }),
+    ).toMatchObject({
+      headline: '7d Shared Signature AI',
+      aiGenerated: true,
+    });
+
+    // Resume AI: offline bundle switches 7d back to AI without stale memo hit and orders newer 14d AI first
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'true', ?)",
+    ).run(now + 2_000);
+    const resumedOffline = getCachedOfflineDigests(8, { now: now + 3_000 });
+    expect(resumedOffline.map((d) => d.id)).toEqual([
+      'briefing-14',
+      'briefing-7',
+    ]);
+    expect(
+      (
+        resumedOffline[1]?.payload as {
+          headline?: string;
+          aiGenerated?: boolean;
+        }
+      ).headline,
+    ).toBe('7d Shared Signature AI');
+    expect(
+      (resumedOffline[1]?.payload as { aiGenerated?: boolean }).aiGenerated,
+    ).toBe(true);
   });
 });

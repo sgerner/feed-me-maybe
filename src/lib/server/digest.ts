@@ -1024,10 +1024,9 @@ type ResolvedAuthoritativeCacheSlot = {
   isAi: boolean;
 };
 
-function resolveAuthoritativeCacheSlot(
-  cache: DigestCachePayload | null,
+function resolvePreservedAiAuthoritativeSlot(
+  cache: DigestCachePayload,
 ): ResolvedAuthoritativeCacheSlot | null {
-  if (!cache) return null;
   if (
     isPreservedAiCachePayload(cache) &&
     typeof cache.signature === 'string' &&
@@ -1052,6 +1051,12 @@ function resolveAuthoritativeCacheSlot(
       isAi: true,
     };
   }
+  return null;
+}
+
+function resolveHeuristicAuthoritativeSlot(
+  cache: DigestCachePayload,
+): ResolvedAuthoritativeCacheSlot | null {
   if (cache.source === 'empty') return null;
   const heuristic = resolveHeuristicCacheSlot(cache);
   if (!heuristic) return null;
@@ -1076,6 +1081,19 @@ function resolveAuthoritativeCacheSlot(
     source: 'fallback',
     isAi: false,
   };
+}
+
+function resolveAuthoritativeCacheSlot(
+  cache: DigestCachePayload | null,
+  aiEnabled = true,
+): ResolvedAuthoritativeCacheSlot | null {
+  if (!cache) return null;
+  const aiSlot = resolvePreservedAiAuthoritativeSlot(cache);
+  const heuristicSlot = resolveHeuristicAuthoritativeSlot(cache);
+  if (!aiEnabled) {
+    return heuristicSlot ?? aiSlot;
+  }
+  return aiSlot ?? heuristicSlot;
 }
 
 function isPreservedAiHistoryEntry(entry: DigestHistoryEntry): boolean {
@@ -3364,27 +3382,32 @@ function findSnapshotBySignature(
   for (const row of cacheRows) {
     try {
       const parsed = JSON.parse(row.value) as DigestCachePayload;
-      const slot = resolveAuthoritativeCacheSlot(parsed);
-      if (!slot || slot.signature !== signature) continue;
-      const normalizedRaw = normalizeStoredDigestRaw(slot.raw);
-      if (!normalizedRaw) continue;
-      const snapshot: StoredDigestSnapshot = {
-        signature: slot.signature,
-        generatedAt: slot.generatedAt,
-        windowDays: slot.windowDays,
-        category: slot.category,
-        feedId: slot.feedId,
-        articleIds: normalizeStoredArticleIds(slot.articleIds),
-        clusters: normalizeStoredDigestClusters(slot.clusters),
-        deduplicatedArticles: slot.deduplicatedArticles,
-        source: slot.source,
-        raw: normalizedRaw,
-      };
-      if (slot.isAi) {
-        return snapshot;
-      }
-      if (!fallbackHeuristicSnapshot) {
-        fallbackHeuristicSnapshot = snapshot;
+      const candidateSlots = [
+        resolvePreservedAiAuthoritativeSlot(parsed),
+        resolveHeuristicAuthoritativeSlot(parsed),
+      ];
+      for (const slot of candidateSlots) {
+        if (!slot || slot.signature !== signature) continue;
+        const normalizedRaw = normalizeStoredDigestRaw(slot.raw);
+        if (!normalizedRaw) continue;
+        const snapshot: StoredDigestSnapshot = {
+          signature: slot.signature,
+          generatedAt: slot.generatedAt,
+          windowDays: slot.windowDays,
+          category: slot.category,
+          feedId: slot.feedId,
+          articleIds: normalizeStoredArticleIds(slot.articleIds),
+          clusters: normalizeStoredDigestClusters(slot.clusters),
+          deduplicatedArticles: slot.deduplicatedArticles,
+          source: slot.source,
+          raw: normalizedRaw,
+        };
+        if (slot.isAi) {
+          return snapshot;
+        }
+        if (!fallbackHeuristicSnapshot) {
+          fallbackHeuristicSnapshot = snapshot;
+        }
       }
     } catch {
       // Ignore malformed cache entries.
@@ -4152,8 +4175,10 @@ let offlineHistoryMemo: {
 function parseCachedSlotMemoized(
   key: string,
   rawValue: string,
+  aiEnabled: boolean,
 ): ParsedCacheMemoEntry {
-  const hit = offlineParsedCacheMemo.get(key);
+  const memoKey = `${key}\0${aiEnabled ? '1' : '0'}`;
+  const hit = offlineParsedCacheMemo.get(memoKey);
   if (hit && hit.rawValue === rawValue) {
     return hit;
   }
@@ -4169,7 +4194,7 @@ function parseCachedSlotMemoized(
           typeof candidate.heuristicCache.raw === 'object'))
     ) {
       parsed = candidate;
-      resolvedSlot = resolveAuthoritativeCacheSlot(candidate);
+      resolvedSlot = resolveAuthoritativeCacheSlot(candidate, aiEnabled);
     }
   } catch {
     parsed = null;
@@ -4182,7 +4207,7 @@ function parseCachedSlotMemoized(
       offlineParsedCacheMemo.delete(oldestKey);
     }
   }
-  offlineParsedCacheMemo.set(key, entry);
+  offlineParsedCacheMemo.set(memoKey, entry);
   return entry;
 }
 
@@ -4319,6 +4344,10 @@ export function getCachedOfflineDigests(
   const historyCandidates = loadOfflineHistoryCandidates(db);
   if (rows.length === 0 && historyCandidates.length === 0) return [];
 
+  const aiState = getAiCacheState(db, { skipCredentialDecryption: true });
+  const isPreferredSlot = (slot: ResolvedAuthoritativeCacheSlot): boolean =>
+    aiState.enabled ? slot.isAi : !slot.isAi;
+
   const bySlot = new Map<
     string,
     {
@@ -4334,7 +4363,11 @@ export function getCachedOfflineDigests(
   for (const row of rows) {
     const meta = parseOfflineCacheKeyMeta(row.key);
     if (!meta) continue;
-    const memoEntry = parseCachedSlotMemoized(row.key, row.value);
+    const memoEntry = parseCachedSlotMemoized(
+      row.key,
+      row.value,
+      aiState.enabled,
+    );
     const slot = memoEntry.resolvedSlot;
     if (!slot) continue;
     const category = normalizeScopeValue(slot.category) ?? meta.category;
@@ -4345,7 +4378,10 @@ export function getCachedOfflineDigests(
       feedId,
     );
     const existing = bySlot.get(slotId);
-    if (!existing || (!existing.cached.isAi && slot.isAi)) {
+    if (
+      !existing ||
+      (!isPreferredSlot(existing.cached) && isPreferredSlot(slot))
+    ) {
       bySlot.set(slotId, {
         windowDays: meta.windowDays,
         category,
@@ -4359,8 +4395,10 @@ export function getCachedOfflineDigests(
 
   if (bySlot.size === 0 && historyCandidates.length === 0) return [];
   const orderedSlots = [...bySlot.entries()].sort(([, left], [, right]) => {
-    const aiDiff = Number(right.cached.isAi) - Number(left.cached.isAi);
-    if (aiDiff !== 0) return aiDiff;
+    const modeDiff =
+      Number(isPreferredSlot(right.cached)) -
+      Number(isPreferredSlot(left.cached));
+    if (modeDiff !== 0) return modeDiff;
     const unscopedDiff =
       Number(!right.category && !right.feedId) -
       Number(!left.category && !left.feedId);
@@ -4372,7 +4410,6 @@ export function getCachedOfflineDigests(
     return right.updatedAt - left.updatedAt;
   });
 
-  const aiState = getAiCacheState(db, { skipCredentialDecryption: true });
   const projectedHistory = historyCandidates.map((item) => item.projected);
   let lazyFullHistory: DigestHistoryEntry[] | null = null;
   const getFullHistory = (): DigestHistoryEntry[] => {
