@@ -148,7 +148,7 @@ export const articles = sqliteTable(
     const recoveryOrderExpr = sql`CASE WHEN ${table.hiddenAt} IS NOT NULL THEN ${table.hiddenAt} WHEN ${table.rejectedAt} IS NOT NULL THEN ${table.rejectedAt} ELSE ${table.fetchedAt} END DESC`;
     const effectivePublicationExpr = sql`CASE WHEN ${table.publishedAt} IS NOT NULL THEN ${table.publishedAt} ELSE ${table.fetchedAt} END`;
     const savedWatermarkTs = sql`(CASE WHEN ${table.savedAt} IS NOT NULL THEN ${table.savedAt} ELSE 0 END)`;
-    const savedFallbackWatermarkTs = sql`(CASE WHEN ${table.saved} = 1 THEN CASE WHEN ${table.updatedAt} IS NOT NULL THEN ${table.updatedAt} WHEN ${table.createdAt} IS NOT NULL THEN ${table.createdAt} WHEN ${table.fetchedAt} IS NOT NULL THEN ${table.fetchedAt} ELSE 0 END ELSE 0 END)`;
+    const savedFallbackWatermarkTs = sql`(CASE WHEN ${table.saved} = 1 THEN CASE WHEN ${table.savedAt} IS NOT NULL THEN ${table.savedAt} WHEN ${table.createdAt} IS NOT NULL THEN ${table.createdAt} WHEN ${table.fetchedAt} IS NOT NULL THEN ${table.fetchedAt} ELSE 0 END ELSE 0 END)`;
     const rejectedWatermarkTs = sql`(CASE WHEN ${table.rejectedAt} IS NOT NULL THEN ${table.rejectedAt} ELSE 0 END)`;
     const unclearedReadWatermarkTs = sql`(CASE WHEN ${table.clearedAt} IS NULL AND ${table.readAt} IS NOT NULL THEN ${table.readAt} ELSE 0 END)`;
     const maxSavedWatermarkPair = sql`(CASE WHEN ${savedWatermarkTs} >= ${savedFallbackWatermarkTs} THEN ${savedWatermarkTs} ELSE ${savedFallbackWatermarkTs} END)`;
