@@ -1,10 +1,12 @@
 import { isUnauthorizedError } from '#lib/client/auth.ts';
 import {
   executeArticleTriage,
+  OFFLINE_STORAGE_FULL_TOAST_MESSAGE,
   type ArticleStatePayload,
   type ReaderHideReason,
   type TriageAction,
 } from '#lib/client/triage.ts';
+import { isQuotaExceededError } from '#lib/offline/db.ts';
 import {
   applyMutationToCachedArticle,
   cacheArticles,
@@ -297,8 +299,10 @@ export function executeDetachedReaderTriage(options: {
         state: previousState,
         snapshot: previousSnapshot,
         hasLoadedFullText,
-      });
-      if (errorToastMessage && !isUnauthorizedError(err)) {
+      }).catch(() => undefined);
+      if (isQuotaExceededError(err)) {
+        addToast(OFFLINE_STORAGE_FULL_TOAST_MESSAGE, 'error');
+      } else if (errorToastMessage && !isUnauthorizedError(err)) {
         addToast(errorToastMessage, 'error');
       }
     } finally {

@@ -67,11 +67,13 @@ vi.mock('#lib/feeds.ts', async (importOriginal) => {
   };
 });
 
-vi.mock('#lib/offline/db.ts', () => {
+vi.mock('#lib/offline/db.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('#lib/offline/db.ts')>();
   const getBridge = () => globalThis.__digestOfflineMemory!;
   const keyFor = (record: Record<string, unknown> | null | undefined) =>
     String(record?.key ?? record?.id ?? '');
   return {
+    ...actual,
     OFFLINE_STORE_NAMES: ['meta', 'articles', 'digests', 'outbox'],
     openOfflineDatabase: async () => null,
     normalizeOfflineScope: (scope: string) => String(scope || '').trim(),
@@ -103,6 +105,19 @@ vi.mock('#lib/offline/db.ts', () => {
       if (!map) return;
       for (const key of removed) map.delete(key);
       for (const record of records) map.set(keyFor(record), record);
+    },
+    commitOutboxBatch: async (
+      records: Array<Record<string, unknown>>,
+      removed: string[],
+      sequenceKey: string,
+      nextSequence: number,
+    ) => {
+      const map = getBridge().stores.get('outbox');
+      if (map) {
+        for (const key of removed) map.delete(key);
+        for (const record of records) map.set(keyFor(record), record);
+      }
+      getBridge().meta.set(sequenceKey, nextSequence);
     },
     settleOutboxReplay: async (
       updated: Array<Record<string, unknown> & { id: string }>,

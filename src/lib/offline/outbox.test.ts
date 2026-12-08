@@ -55,6 +55,18 @@ const memory = vi.hoisted(() => {
       for (const key of removed) store.delete(key);
       for (const record of records) store.set(keyFor(name, record), record);
     },
+    async commitOutboxBatch(
+      records: unknown[],
+      removed: string[],
+      sequenceKey: string,
+      nextSequence: number,
+    ) {
+      api.outboxWrites += 1;
+      const store = stores.get('outbox')!;
+      for (const key of removed) store.delete(key);
+      for (const record of records) store.set(keyFor('outbox', record), record);
+      meta.set(sequenceKey, nextSequence);
+    },
     async settleOutboxReplay(
       updated: Array<{ id: string }>,
       removed: string[],
@@ -71,10 +83,11 @@ const memory = vi.hoisted(() => {
 
 vi.mock('./db', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./db')>();
-  return {
-    ...actual,
-    ...memory,
-  };
+  return Object.assign(memory, {
+    MAX_QUOTA_EVICTION_PASSES: actual.MAX_QUOTA_EVICTION_PASSES,
+    isQuotaExceededError: actual.isQuotaExceededError,
+    withQuotaRecovery: actual.withQuotaRecovery,
+  });
 });
 
 vi.mock('$app/navigation', () => ({
@@ -85,6 +98,7 @@ vi.mock('$app/navigation', () => ({
 
 import {
   OFFLINE_OUTBOX_CHANGE_EVENT,
+  OFFLINE_OUTBOX_CHANGED_EVENT,
   buildInteractionRequest,
   calculateRetryDelay,
   clearSupersededOfflineMutations,
@@ -3560,6 +3574,166 @@ describe('offline mutation outbox', () => {
       }
     } finally {
       testDb.cleanup();
+    }
+  });
+
+  it('commits outbox and emits sync notifications even when applyMutationsToCachedArticles hits QuotaExceededError', async () => {
+    await activateOfflineUser('test-user');
+    await cacheArticles('test-user', [
+      {
+        id: 'art-mirror-quota',
+        url: 'https://example.com/art-mirror-quota',
+        title: 'Mirror Quota Article',
+        read: false,
+      },
+    ]);
+
+    const dispatchedEvents: string[] = [];
+    const dispatchSpy = vi.fn((event: Event) => {
+      dispatchedEvents.push(event.type);
+      return true;
+    });
+    const syncRegister = vi.fn(async () => undefined);
+    const originalNav = Object.getOwnPropertyDescriptor(
+      globalThis,
+      'navigator',
+    );
+    const originalDispatch = Object.getOwnPropertyDescriptor(
+      globalThis,
+      'dispatchEvent',
+    );
+    Object.defineProperty(globalThis, 'dispatchEvent', {
+      configurable: true,
+      value: dispatchSpy,
+    });
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: {
+        onLine: true,
+        serviceWorker: {
+          ready: Promise.resolve({
+            sync: { register: syncRegister },
+          }),
+        },
+      },
+    });
+
+    const putSpy = vi
+      .spyOn(memory, 'putRecords')
+      .mockImplementation(async (name, records) => {
+        if (name === 'articles') {
+          throw new DOMException('Storage full', 'QuotaExceededError');
+        }
+        const store = memory.stores.get(name)!;
+        for (const record of records) {
+          const val = record as { key?: string; id?: string };
+          store.set(val.key ?? val.id ?? '', record);
+        }
+      });
+
+    try {
+      const queued = await enqueueOfflineMutation('test-user', {
+        articleId: 'art-mirror-quota',
+        type: 'read',
+      });
+
+      expect(queued.articleId).toBe('art-mirror-quota');
+      expect(queued.type).toBe('read');
+
+      const mutations = await getOfflineMutations('test-user');
+      expect(mutations).toHaveLength(1);
+      expect(mutations[0]?.articleId).toBe('art-mirror-quota');
+      expect(memory.meta.get('outbox-sequence:test-user')).toBe(1);
+      expect(dispatchedEvents).toContain(OFFLINE_OUTBOX_CHANGE_EVENT);
+      expect(dispatchedEvents).toContain(OFFLINE_OUTBOX_CHANGED_EVENT);
+      await vi.waitFor(() => {
+        expect(syncRegister).toHaveBeenCalledTimes(1);
+      });
+    } finally {
+      putSpy.mockRestore();
+      if (originalDispatch) {
+        Object.defineProperty(globalThis, 'dispatchEvent', originalDispatch);
+      } else {
+        delete (globalThis as Record<string, unknown>).dispatchEvent;
+      }
+      if (originalNav) {
+        Object.defineProperty(globalThis, 'navigator', originalNav);
+      } else {
+        delete (globalThis as Record<string, unknown>).navigator;
+      }
+    }
+  });
+
+  it('triggers tiered eviction and retries outbox commit on QuotaExceededError, and rejects cleanly after bounded passes when unrecoverable', async () => {
+    await activateOfflineUser('test-user');
+    await cacheArticles('test-user', [
+      {
+        id: 'old-history',
+        url: 'https://example.com/old-history',
+        title: 'Old History',
+        read: true,
+        read_at: 1000,
+        history_cached: true,
+        content: '<p>' + 'h'.repeat(500) + '</p>',
+      },
+      {
+        id: 'saved-keep',
+        url: 'https://example.com/saved-keep',
+        title: 'Saved Keep',
+        saved: true,
+        content: '<p>' + 's'.repeat(500) + '</p>',
+      },
+    ]);
+
+    const originalCommit = memory.commitOutboxBatch;
+    let failFirstCommit = true;
+    const commitSpy = vi
+      .spyOn(memory, 'commitOutboxBatch')
+      .mockImplementation(async (records, removed, seqKey, nextSeq) => {
+        if (failFirstCommit) {
+          failFirstCommit = false;
+          throw new DOMException('Quota exceeded', 'QuotaExceededError');
+        }
+        return originalCommit(records, removed, seqKey, nextSeq);
+      });
+
+    try {
+      const queued = await enqueueOfflineMutation('test-user', {
+        articleId: 'saved-keep',
+        type: 'read',
+      });
+      expect(queued.articleId).toBe('saved-keep');
+      expect(commitSpy).toHaveBeenCalledTimes(2);
+      expect(await getOfflineMutations('test-user')).toHaveLength(1);
+      // History article evicted; saved article preserved with content
+      expect(
+        memory.stores.get('articles')?.has('test-user\u0000old-history'),
+      ).toBe(false);
+      const saved = memory.stores
+        .get('articles')
+        ?.get('test-user\u0000saved-keep') as { content?: string | null };
+      expect(saved?.content).toContain('sss');
+
+      // Now simulate unrecoverable zero-quota: no evictable data left
+      commitSpy.mockClear();
+      commitSpy.mockImplementation(async () => {
+        throw new DOMException('Zero quota', 'QuotaExceededError');
+      });
+
+      await expect(
+        enqueueOfflineMutation('test-user', {
+          articleId: 'unrecoverable-art',
+          type: 'hide',
+        }),
+      ).rejects.toMatchObject({ name: 'QuotaExceededError' });
+
+      // No hidden outbox record left behind for unrecoverable-art
+      const mutationsAfterFail = await getOfflineMutations('test-user');
+      expect(
+        mutationsAfterFail.some((m) => m.articleId === 'unrecoverable-art'),
+      ).toBe(false);
+    } finally {
+      commitSpy.mockRestore();
     }
   });
 });

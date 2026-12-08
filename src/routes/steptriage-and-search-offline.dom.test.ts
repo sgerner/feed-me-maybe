@@ -63,6 +63,17 @@ const memory = vi.hoisted(() => {
       for (const key of removed) store.delete(key);
       for (const record of records) store.set(keyFor(name, record), record);
     },
+    async commitOutboxBatch(
+      records: unknown[],
+      removed: string[],
+      sequenceKey: string,
+      nextSequence: number,
+    ) {
+      const store = stores.get('outbox')!;
+      for (const key of removed) store.delete(key);
+      for (const record of records) store.set(keyFor('outbox', record), record);
+      meta.set(sequenceKey, nextSequence);
+    },
     async settleOutboxReplay() {},
   };
 });
@@ -104,8 +115,22 @@ vi.mock('$app/state', () => pageState);
 vi.mock('#lib/client/csrf.ts', () => ({
   fetchWithCsrf: csrfMocks.fetchWithCsrf,
 }));
-vi.mock('#lib/offline/db.ts', () => memory);
-vi.mock('#lib/offline/db', () => memory);
+vi.mock('#lib/offline/db.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('#lib/offline/db.ts')>();
+  return Object.assign(memory, {
+    MAX_QUOTA_EVICTION_PASSES: actual.MAX_QUOTA_EVICTION_PASSES,
+    isQuotaExceededError: actual.isQuotaExceededError,
+    withQuotaRecovery: actual.withQuotaRecovery,
+  });
+});
+vi.mock('#lib/offline/db', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('#lib/offline/db.ts')>();
+  return Object.assign(memory, {
+    MAX_QUOTA_EVICTION_PASSES: actual.MAX_QUOTA_EVICTION_PASSES,
+    isQuotaExceededError: actual.isQuotaExceededError,
+    withQuotaRecovery: actual.withQuotaRecovery,
+  });
+});
 
 import {
   activateOfflineUser,

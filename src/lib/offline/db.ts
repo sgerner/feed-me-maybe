@@ -253,6 +253,96 @@ export async function replaceRecords(
   await transactionComplete(transaction);
 }
 
+export const MAX_QUOTA_EVICTION_PASSES = 3;
+
+const QUOTA_ERROR_MESSAGE_PATTERN =
+  /quota.*exceeded|exceeded.*quota|QuotaExceededError|NS_ERROR_DOM_QUOTA_REACHED/i;
+
+export function isQuotaExceededError(error: unknown, depth = 0): boolean {
+  if (!error || typeof error !== 'object' || depth > 3) return false;
+  const candidate = error as {
+    name?: unknown;
+    code?: unknown;
+    message?: unknown;
+    cause?: unknown;
+  };
+  if (
+    candidate.name === 'QuotaExceededError' ||
+    candidate.name === 'NS_ERROR_DOM_QUOTA_REACHED'
+  ) {
+    return true;
+  }
+  if (candidate.code === 22 || candidate.code === 1014) {
+    return true;
+  }
+  if (
+    typeof candidate.message === 'string' &&
+    QUOTA_ERROR_MESSAGE_PATTERN.test(candidate.message)
+  ) {
+    return true;
+  }
+  if (candidate.cause !== undefined && candidate.cause !== error) {
+    return isQuotaExceededError(candidate.cause, depth + 1);
+  }
+  return false;
+}
+
+export function withQuotaRecovery<T>(
+  write: () => Promise<T>,
+  evict: (pass: number) => Promise<boolean>,
+  maxPasses: number = MAX_QUOTA_EVICTION_PASSES,
+): Promise<T> {
+  const boundedPasses = Math.max(
+    0,
+    Math.min(Math.floor(maxPasses), MAX_QUOTA_EVICTION_PASSES),
+  );
+  return write().catch(async (error) => {
+    if (!isQuotaExceededError(error) || boundedPasses === 0) {
+      throw error;
+    }
+    let lastError: unknown = error;
+    for (let pass = 1; pass <= boundedPasses; pass += 1) {
+      let freed: boolean;
+      try {
+        freed = await evict(pass);
+      } catch {
+        throw lastError;
+      }
+      if (!freed) {
+        throw lastError;
+      }
+      try {
+        return await write();
+      } catch (retryError) {
+        if (!isQuotaExceededError(retryError)) {
+          throw retryError;
+        }
+        lastError = retryError;
+      }
+    }
+    throw lastError;
+  });
+}
+
+export async function commitOutboxBatch(
+  records: OfflineMutation[],
+  deleteKeys: IDBValidKey[],
+  sequenceKey: string,
+  nextSequence: number,
+): Promise<void> {
+  const database = await openOfflineDatabase();
+  if (!database) return;
+  const transaction = database.transaction(['outbox', 'meta'], 'readwrite');
+  const outboxStore = transaction.objectStore('outbox');
+  for (const key of deleteKeys) outboxStore.delete(key);
+  for (const record of records) outboxStore.put(record);
+  transaction.objectStore('meta').put({
+    key: sequenceKey,
+    value: nextSequence,
+  } satisfies OfflineMetaRecord);
+  await transactionComplete(transaction);
+}
+
 export async function settleOutboxReplay(
   updated: OfflineMutation[],
   removedIds: string[],

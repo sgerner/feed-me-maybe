@@ -69,6 +69,7 @@ vi.mock('#lib/offline/index.ts', () => offlineMocks);
 
 import ArticleList from './ArticleList.svelte';
 import PullToRefresh from './PullToRefresh.svelte';
+import { OFFLINE_STORAGE_FULL_TOAST_MESSAGE } from '#lib/client/triage.ts';
 
 function createStorageMock(): Storage {
   const store = new Map<string, string>();
@@ -1963,5 +1964,76 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
     fireTouch('touchend', 122, 210);
     await tick();
     expect(onSync).toHaveBeenCalledTimes(1);
+  });
+
+  it('rolls back optimistic UI state and displays storage-full toast when offline outbox commit hits unrecoverable QuotaExceededError', async () => {
+    const originalOnLine = Object.getOwnPropertyDescriptor(navigator, 'onLine');
+    Object.defineProperty(navigator, 'onLine', {
+      configurable: true,
+      value: false,
+    });
+    const consoleErrSpy = vi
+      .spyOn(console, 'error')
+      .mockImplementation(() => undefined);
+    offlineMocks.enqueueOfflineMutation.mockRejectedValueOnce(
+      new DOMException('Quota exceeded', 'QuotaExceededError'),
+    );
+
+    try {
+      const target = env.document.createElement('div');
+      env.document.body.appendChild(target);
+      mounted = mount(ArticleList, {
+        target,
+        props: {
+          articles: [
+            {
+              id: 'quota-art-1',
+              feed_id: 'feed-1',
+              feed_title: 'Systems Daily',
+              title: 'Quota Full Story',
+              url: 'https://publisher.example.com/quota-art-1',
+              fetched_at: 1_500_000,
+              read: false,
+              saved: false,
+              hidden: false,
+              thumbs_up: false,
+              thumbs_down: false,
+            },
+          ],
+        },
+      });
+      await tick();
+
+      const saveBtn = target.querySelector(
+        'button[aria-label="Save Quota Full Story"]',
+      ) as HTMLButtonElement;
+      expect(saveBtn).toBeTruthy();
+      expect(saveBtn.getAttribute('aria-pressed')).toBe('false');
+
+      saveBtn.click();
+      await vi.waitFor(() => {
+        expect(
+          getToasts().some(
+            (t) =>
+              t.type === 'error' &&
+              t.message === OFFLINE_STORAGE_FULL_TOAST_MESSAGE,
+          ),
+        ).toBe(true);
+      });
+      await tick();
+
+      // Optimistic saved state rolled back
+      expect(saveBtn.getAttribute('aria-pressed')).toBe('false');
+    } finally {
+      consoleErrSpy.mockRestore();
+      if (originalOnLine) {
+        Object.defineProperty(navigator, 'onLine', originalOnLine);
+      } else {
+        Object.defineProperty(navigator, 'onLine', {
+          configurable: true,
+          value: true,
+        });
+      }
+    }
   });
 });

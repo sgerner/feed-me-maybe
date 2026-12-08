@@ -1,3 +1,4 @@
+export { isQuotaExceededError } from './db';
 export {
   activateOfflineUser,
   advanceServerStateWatermark,

@@ -40,6 +40,7 @@ import {
   getCardTriageActions,
   isOpenHiddenReaderState,
   matchesSearchStateFilters,
+  OFFLINE_STORAGE_FULL_TOAST_MESSAGE,
   resolveReaderInteraction,
   resolveReaderToggleRead,
   sendArticleToExternalService,
@@ -48,6 +49,7 @@ import {
   toStateAction,
   triageActionLabel,
 } from './triage';
+import { executeDetachedReaderTriage } from './reader-triage';
 
 describe('shared client triage helper', () => {
   beforeEach(() => {
@@ -1234,5 +1236,110 @@ describe('shared client triage helper', () => {
       }),
     );
     expect(onUndoTimeout).toHaveBeenCalledTimes(1);
+  });
+
+  it('surfaces storage-full toast on unrecoverable QuotaExceededError in offline undo and executeDetachedReaderTriage rollback', async () => {
+    // 1. Offline undo hitting QuotaExceededError shows storage-full toast
+    vi.stubGlobal('navigator', { onLine: true });
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        operationId: 'op-quota-undo',
+        changes: [
+          {
+            changed: true,
+            before: {
+              read: false,
+              saved: false,
+              hidden: false,
+              thumbsUp: false,
+              thumbsDown: false,
+            },
+            after: {
+              read: false,
+              saved: true,
+              hidden: false,
+              thumbsUp: false,
+              thumbsDown: false,
+            },
+          },
+        ],
+      }),
+    );
+    await executeArticleTriage({
+      articleId: 'art-quota-undo',
+      action: 'save',
+      scope: 'user-1',
+      onUndo: vi.fn(),
+    });
+    const toastCall = mocks.addToast.mock.calls.find(
+      (call) => call[3] && typeof call[3].run === 'function',
+    );
+    const undoAction = toastCall?.[3] as { run: () => Promise<void> };
+    expect(undoAction).toBeDefined();
+
+    vi.clearAllMocks();
+    vi.stubGlobal('navigator', { onLine: false });
+    mocks.enqueueOfflineMutation.mockRejectedValueOnce(
+      new DOMException('Quota exceeded', 'QuotaExceededError'),
+    );
+    await undoAction.run();
+    expect(mocks.addToast).toHaveBeenCalledWith(
+      OFFLINE_STORAGE_FULL_TOAST_MESSAGE,
+      'error',
+    );
+
+    // 2. executeDetachedReaderTriage rolls back state and shows storage-full toast on unrecoverable QuotaExceededError
+    vi.clearAllMocks();
+    vi.stubGlobal('navigator', { onLine: false });
+    mocks.enqueueOfflineMutation.mockRejectedValueOnce(
+      new DOMException('Quota exceeded', 'QuotaExceededError'),
+    );
+    const onError = vi.fn();
+    await executeDetachedReaderTriage({
+      scope: 'user-1',
+      targetId: 'art-reader-quota',
+      action: 'save',
+      previousState: {
+        read: false,
+        saved: false,
+        hidden: false,
+        thumbsUp: false,
+        thumbsDown: false,
+      },
+      optimisticState: {
+        read: false,
+        saved: true,
+        hidden: false,
+        thumbsUp: false,
+        thumbsDown: false,
+      },
+      previousSnapshot: {
+        id: 'art-reader-quota',
+        url: 'https://example.com/art-reader-quota',
+        title: 'Reader Quota Article',
+        saved: false,
+      },
+      optimisticSnapshot: {
+        id: 'art-reader-quota',
+        url: 'https://example.com/art-reader-quota',
+        title: 'Reader Quota Article',
+        saved: true,
+      },
+      resolveOnlineState: () => ({
+        read: false,
+        saved: true,
+        hidden: false,
+        thumbsUp: false,
+        thumbsDown: false,
+      }),
+      errorToastMessage: 'Action failed',
+      onError,
+    });
+
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(mocks.addToast).toHaveBeenCalledWith(
+      OFFLINE_STORAGE_FULL_TOAST_MESSAGE,
+      'error',
+    );
   });
 });
