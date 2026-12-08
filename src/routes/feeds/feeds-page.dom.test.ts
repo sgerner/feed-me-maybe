@@ -3122,18 +3122,43 @@ describe('feeds page batch delete alertdialog accessibility', () => {
     expect(document.getElementById('feeds-export-opml-menu')).toBeNull();
     expect(document.activeElement).toBe(exportTrigger);
 
-    // 3. Selecting feeds exposes Export OPML in bulk selection actions
+    // 3. Selecting feeds exposes Export OPML in bulk selection actions with all selected statuses
     findButtonByText(target, 'Select shown').click();
     await flushUi();
 
     const bulkRegion = target.querySelector('[aria-label="Bulk feed actions"]');
     expect(bulkRegion).not.toBeNull();
+    expect(bulkRegion?.textContent).toContain('Includes 2 inactive in export');
     const bulkExportLink = Array.from(bulkRegion!.querySelectorAll('a')).find(
-      (a) => a.textContent?.trim() === 'Export OPML',
+      (a) => a.textContent?.trim() === 'Export OPML (3)',
     );
     expect(bulkExportLink).not.toBeUndefined();
     expect(bulkExportLink?.getAttribute('href')).toBe(
-      '/api/opml/export?status=active&id=feed-active-tech&id=feed-paused-tech&id=feed-410-news',
+      '/api/opml/export?status=all&id=feed-active-tech&id=feed-paused-tech&id=feed-410-news',
+    );
+
+    // Selecting only an active feed hides the inactive notice and updates the count label
+    findButtonByText(bulkRegion!, 'Clear').click();
+    await flushUi();
+    const activeCheckbox = target.querySelector(
+      'input[type="checkbox"][aria-label="Select Tech Active"]',
+    ) as HTMLInputElement | null;
+    expect(activeCheckbox).not.toBeNull();
+    toggleCheckbox(activeCheckbox!, true);
+    await flushUi();
+
+    const activeOnlyBulkRegion = target.querySelector(
+      '[aria-label="Bulk feed actions"]',
+    );
+    expect(activeOnlyBulkRegion).not.toBeNull();
+    expect(activeOnlyBulkRegion?.textContent).not.toContain(
+      'inactive in export',
+    );
+    const activeOnlyExportLink = Array.from(
+      activeOnlyBulkRegion!.querySelectorAll('a'),
+    ).find((a) => a.textContent?.trim() === 'Export OPML (1)');
+    expect(activeOnlyExportLink?.getAttribute('href')).toBe(
+      '/api/opml/export?status=all&id=feed-active-tech',
     );
   });
 

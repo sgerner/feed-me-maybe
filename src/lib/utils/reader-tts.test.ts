@@ -5,9 +5,11 @@ import { describe, expect, it } from 'vitest';
 import { renderContent } from './format';
 import {
   buildReaderMediaArtwork,
+  cancelSpeechSynthesisSafely,
   clampSpeechRate,
   clearActiveSpeechBlockState,
   clearReaderMediaSession,
+  createReaderSpeechUtterance,
   DEFAULT_SPEECH_AUTO_ADVANCE,
   DEFAULT_SPEECH_RATE,
   extractReaderSpeechBlocks,
@@ -23,6 +25,7 @@ import {
   getPrimarySpeechLangSubtag,
   groupSpeechVoicesByLanguage,
   isScrollViewportAtCompletion,
+  isSpeechPreferenceStorageEvent,
   isSpeechSkipIgnoredTarget,
   MAX_SPEECH_CHUNK_LENGTH,
   normalizeSpeechLangTag,
@@ -31,6 +34,7 @@ import {
   parseStoredSpeechVoice,
   READER_SPEECH_DESCRIPTION_ID,
   readStoredSpeechAutoAdvance,
+  readStoredSpeechPreferences,
   readStoredSpeechRate,
   readStoredSpeechVoice,
   resolveReaderSpeechShortcut,
@@ -1041,6 +1045,184 @@ describe('findClickedSpeechBlockIndex and MediaSession synchronization', () => {
         Object.defineProperty(globalThis, 'MediaMetadata', prevMetadata);
       } else {
         Reflect.deleteProperty(globalThis, 'MediaMetadata');
+      }
+    }
+  });
+});
+
+describe('shared speech utterance, safe cancel, and storage preference helpers', () => {
+  it('filters speech preference storage events and reads stored preferences', () => {
+    expect(isSpeechPreferenceStorageEvent(undefined)).toBe(true);
+    expect(isSpeechPreferenceStorageEvent(null)).toBe(true);
+    expect(isSpeechPreferenceStorageEvent(new Event('custom'))).toBe(true);
+    expect(isSpeechPreferenceStorageEvent({ key: null })).toBe(true);
+    expect(
+      isSpeechPreferenceStorageEvent({ key: SPEECH_RATE_STORAGE_KEY }),
+    ).toBe(true);
+    expect(
+      isSpeechPreferenceStorageEvent({ key: SPEECH_VOICE_STORAGE_KEY }),
+    ).toBe(true);
+    expect(
+      isSpeechPreferenceStorageEvent({ key: SPEECH_AUTO_ADVANCE_STORAGE_KEY }),
+    ).toBe(true);
+    expect(isSpeechPreferenceStorageEvent({ key: 'unrelated-key' })).toBe(
+      false,
+    );
+    expect(isSpeechPreferenceStorageEvent({ key: '' })).toBe(false);
+
+    const store = new Map<string, string>();
+    const prevStorage = Object.getOwnPropertyDescriptor(
+      globalThis,
+      'localStorage',
+    );
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          store.set(k, v);
+        },
+        removeItem: (k: string) => {
+          store.delete(k);
+        },
+      },
+    });
+    try {
+      writeStoredSpeechRate(1.5);
+      writeStoredSpeechVoice('voice-de');
+      writeStoredSpeechAutoAdvance(true);
+      expect(readStoredSpeechPreferences()).toEqual({
+        rate: 1.5,
+        preferredVoiceURI: 'voice-de',
+        autoAdvance: true,
+      });
+    } finally {
+      if (prevStorage) {
+        Object.defineProperty(globalThis, 'localStorage', prevStorage);
+      } else {
+        Reflect.deleteProperty(globalThis, 'localStorage');
+      }
+    }
+  });
+
+  it('cancels speech synthesis safely and swallows errors', () => {
+    let cancelled = 0;
+    expect(
+      cancelSpeechSynthesisSafely({
+        cancel: () => {
+          cancelled += 1;
+        },
+      }),
+    ).toBe(true);
+    expect(cancelled).toBe(1);
+
+    expect(
+      cancelSpeechSynthesisSafely({
+        cancel: () => {
+          throw new Error('synth busy');
+        },
+      }),
+    ).toBe(false);
+
+    expect(cancelSpeechSynthesisSafely(null)).toBe(false);
+    expect(cancelSpeechSynthesisSafely({})).toBe(false);
+  });
+
+  it('builds configured SpeechSynthesisUtterance instances with voice and language resolution', () => {
+    class FakeUtterance {
+      text: string;
+      rate = 1;
+      lang = '';
+      voice: SpeechSynthesisVoice | null = null;
+      constructor(text: string) {
+        this.text = text;
+      }
+    }
+    const prevUtterance = Object.getOwnPropertyDescriptor(
+      globalThis,
+      'SpeechSynthesisUtterance',
+    );
+    const prevWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+
+    const enVoice = {
+      voiceURI: 'voice-en',
+      name: 'English',
+      lang: 'en-US',
+      localService: true,
+      default: true,
+    } as SpeechSynthesisVoice;
+    const frVoice = {
+      voiceURI: 'voice-fr',
+      name: 'French',
+      lang: 'fr-FR',
+      localService: true,
+      default: false,
+    } as SpeechSynthesisVoice;
+
+    Object.defineProperty(globalThis, 'SpeechSynthesisUtterance', {
+      configurable: true,
+      value: FakeUtterance,
+    });
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: {
+        speechSynthesis: {
+          getVoices: () => [enVoice, frVoice],
+        },
+      },
+    });
+
+    try {
+      const { document } = parseHTML(
+        '<article lang="en-US"><p lang="fr-FR">Bonjour le monde</p><p>Hello world</p></article>',
+      );
+      const [frenchPara, englishPara] = Array.from(
+        document.querySelectorAll('p'),
+      );
+
+      // Resolves from block [lang] and loads voices from speechSynthesis when voices list is empty
+      const frBuilt = createReaderSpeechUtterance({
+        text: 'Bonjour le monde',
+        rate: 1.25,
+        voices: [],
+        blockElement: frenchPara,
+        articleLang: 'en-US',
+        documentLang: 'en-US',
+      });
+      expect(frBuilt.utterance.text).toBe('Bonjour le monde');
+      expect(frBuilt.utterance.rate).toBe(1.25);
+      expect(frBuilt.utterance.voice).toBe(frVoice);
+      expect(frBuilt.utterance.lang).toBe('fr-FR');
+      expect(frBuilt.voices).toEqual([enVoice, frVoice]);
+      expect(frBuilt.chosenVoice).toBe(frVoice);
+
+      // Explicit preferredVoiceURI overrides article language
+      const prefBuilt = createReaderSpeechUtterance({
+        text: 'Hello world',
+        rate: 1.5,
+        voices: [enVoice, frVoice],
+        preferredVoiceURI: 'voice-fr',
+        blockElement: englishPara,
+        articleLang: 'en-US',
+        documentLang: 'en-US',
+      });
+      expect(prefBuilt.utterance.voice).toBe(frVoice);
+      expect(prefBuilt.utterance.lang).toBe('en-US');
+      expect(prefBuilt.chosenVoice).toBe(frVoice);
+    } finally {
+      if (prevUtterance) {
+        Object.defineProperty(
+          globalThis,
+          'SpeechSynthesisUtterance',
+          prevUtterance,
+        );
+      } else {
+        Reflect.deleteProperty(globalThis, 'SpeechSynthesisUtterance');
+      }
+      if (prevWindow) {
+        Object.defineProperty(globalThis, 'window', prevWindow);
+      } else {
+        Reflect.deleteProperty(globalThis, 'window');
       }
     }
   });

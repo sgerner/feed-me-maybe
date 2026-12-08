@@ -4985,4 +4985,466 @@ describe('Calm Daily Briefing consolidated client controls, snapshots, offline b
     expect(filterCtx.target.textContent).toContain('Systems Journal');
     await filterCtx.unmountPage();
   });
+
+  it('prunes empty themes, updates source counts and totalFeeds, and clears activeFeedId when hiding the final story of a feed and theme', async () => {
+    const betaStory = makeDigestArticle(
+      'art-beta',
+      'feed-beta',
+      'Beta Policy',
+      'Beta Policy Roundup',
+      90,
+    );
+    const alphaStory = makeDigestArticle(
+      'art-alpha',
+      'feed-alpha',
+      'Alpha Systems',
+      'Alpha Grid Expansion',
+      85,
+    );
+    const fixture = makeBriefingFixture({
+      totalArticles: 2,
+      totalFeeds: 2,
+      unreadArticles: 2,
+      savedArticles: 0,
+      deduplicatedArticles: 2,
+      activeFeeds: [
+        { feedId: 'feed-alpha', title: 'Alpha Systems', count: 1 },
+        { feedId: 'feed-beta', title: 'Beta Policy', count: 1 },
+      ],
+      allArticles: [betaStory, alphaStory],
+      themes: [
+        {
+          name: 'Policy Briefs',
+          summary: 'Regulatory filings',
+          articles: [betaStory],
+        },
+        {
+          name: 'Grid Storage',
+          summary: 'Battery deployments',
+          articles: [alphaStory],
+        },
+      ],
+      topStories: [
+        {
+          article: betaStory,
+          reason: 'Policy update',
+          status: 'new',
+          sourceCount: 1,
+          relatedArticleIds: ['art-beta'],
+        },
+      ],
+      briefing: {
+        headline: 'Daily Briefing',
+        summary: 'Two sources today',
+        topSignal: [
+          {
+            article: betaStory,
+            reason: 'Policy update',
+            status: 'new',
+            sourceCount: 1,
+            relatedArticleIds: ['art-beta'],
+          },
+          {
+            article: alphaStory,
+            reason: 'Grid expansion',
+            status: 'ongoing',
+            sourceCount: 1,
+            relatedArticleIds: ['art-alpha'],
+          },
+        ],
+        worthYourTime: [],
+        whatChanged: [],
+        uncertainty: [],
+      },
+      inclusionCounts: {
+        ...EMPTY_DIGEST_INCLUSION_COUNTS,
+        windowArticles: 2,
+        eligibleArticles: 2,
+        read: 0,
+        unread: 2,
+        visibleUnread: 2,
+        saved: 0,
+        deduplicatedArticles: 2,
+      },
+    });
+
+    const ctx = await mountDigestPage(async (url, init) => {
+      if (url.pathname === '/api/digest') return Response.json(fixture);
+      if (
+        url.pathname === '/api/articles/art-beta/action' &&
+        init?.method === 'POST'
+      ) {
+        return Response.json({ ok: true });
+      }
+      return Response.json({ ok: true });
+    });
+    await ctx.flushUi();
+
+    // Select Beta Policy source filter first
+    const betaSourceBtn = Array.from(
+      ctx.target.querySelectorAll<HTMLButtonElement>('aside button'),
+    ).find((btn) => btn.textContent?.includes('Beta Policy'));
+    expect(betaSourceBtn).toBeDefined();
+    ctx.activateButton(betaSourceBtn!);
+    await ctx.flushUi();
+    expect(betaSourceBtn?.getAttribute('aria-pressed')).toBe('true');
+
+    // Verify initial Related themes (2) and Sources (2)
+    expect(ctx.target.textContent).toContain('Related themes');
+    expect(ctx.target.textContent).toContain('(2)');
+    expect(ctx.target.textContent).toContain('Policy Briefs');
+
+    // Hide Beta Policy's only story
+    const betaCard = ctx.target.querySelector(
+      'section[aria-labelledby="start-here"] article[data-article-id="art-beta"]',
+    ) as HTMLElement;
+    const hideBtn = Array.from(
+      betaCard.querySelectorAll<HTMLButtonElement>('button'),
+    ).find((btn) =>
+      (btn.getAttribute('aria-label') || btn.textContent || '')
+        .toLowerCase()
+        .includes('hide'),
+    );
+    expect(hideBtn).toBeDefined();
+    ctx.activateButton(hideBtn!);
+    await ctx.flushUi();
+
+    // Policy Briefs theme is pruned and Related themes header shows (1)
+    expect(ctx.target.textContent).not.toContain('Policy Briefs');
+    expect(ctx.target.textContent).toContain('Grid Storage');
+    const summaries = Array.from(
+      ctx.target.querySelectorAll('aside summary'),
+    ).map((el) => el.textContent?.replace(/\s+/g, ' ').trim() ?? '');
+    expect(summaries).toContain('Related themes (1)');
+    expect(summaries).toContain('Sources (1)');
+
+    // Beta Policy disappears from Sources and activeFeedId filter cleared cleanly (no empty-filter message)
+    const asideText = ctx.target.querySelector('aside')?.textContent ?? '';
+    expect(asideText).not.toContain('Beta Policy');
+    expect(ctx.target.textContent).not.toContain(
+      'No included stories match that filter.',
+    );
+    expect(ctx.target.textContent).toContain('Alpha Grid Expansion');
+
+    await ctx.unmountPage();
+  });
+
+  it('updates summary tiles by exact deltas on a bounded cached offline briefing without dropping to partial-list counts', async () => {
+    const storyA = makeDigestArticle(
+      'art-a',
+      'feed-alpha',
+      'Alpha Systems',
+      'Bounded Story A',
+      90,
+    );
+    const storyB: DigestArticle = {
+      ...makeDigestArticle(
+        'art-b',
+        'feed-gamma',
+        'Gamma Research',
+        'Bounded Story B',
+        85,
+      ),
+      read: 1,
+    };
+
+    const boundedFixture = makeBriefingFixture({
+      totalArticles: 18,
+      totalFeeds: 3,
+      unreadArticles: 12,
+      savedArticles: 2,
+      deduplicatedArticles: 15,
+      activeFeeds: [
+        { feedId: 'feed-alpha', title: 'Alpha Systems', count: 10 },
+        { feedId: 'feed-gamma', title: 'Gamma Research', count: 7 },
+        { feedId: 'feed-beta', title: 'Beta Policy', count: 1 },
+      ],
+      allArticles: [storyA, storyB],
+      briefing: {
+        headline: 'Bounded Offline Briefing',
+        summary: 'Cached subset of 18 stories',
+        topSignal: [
+          {
+            article: storyA,
+            reason: 'Top signal A',
+            status: 'new',
+            sourceCount: 1,
+            relatedArticleIds: ['art-a'],
+          },
+          {
+            article: storyB,
+            reason: 'Top signal B',
+            status: 'ongoing',
+            sourceCount: 1,
+            relatedArticleIds: ['art-b'],
+          },
+        ],
+        worthYourTime: [],
+        whatChanged: [],
+        uncertainty: [],
+      },
+      inclusionCounts: {
+        ...EMPTY_DIGEST_INCLUSION_COUNTS,
+        windowArticles: 20,
+        eligibleArticles: 18,
+        read: 6,
+        unread: 12,
+        visibleUnread: 12,
+        saved: 2,
+        deduplicatedArticles: 15,
+        duplicateArticles: 3,
+      },
+    });
+
+    const ctx = await mountDigestPage(
+      async () => new Response(null, { status: 503 }),
+    );
+    vi.stubGlobal('navigator', { onLine: false });
+    await ctx.mod.cacheDigest('reader', {
+      id: 'briefing-7',
+      generatedAt: boundedFixture.generatedAt,
+      payload: boundedFixture as unknown as Record<string, unknown>,
+    });
+    ctx.activateButton(ctx.findButtonByText('Retry'));
+    await ctx.flushUi();
+
+    const readTileValue = (label: string): string => {
+      const labels = Array.from(ctx.target.querySelectorAll('div'));
+      const tileLabel = labels.find((el) => el.textContent?.trim() === label);
+      return tileLabel?.nextElementSibling?.textContent?.trim() ?? '';
+    };
+
+    expect(readTileValue('Eligible')).toBe('18');
+    expect(readTileValue('Read')).toBe('6');
+    expect(readTileValue('Unread')).toBe('12');
+    expect(readTileValue('Grouped')).toBe('15');
+
+    // Mark storyA read while offline -> Read: 7, Unread: 11 (NOT 2/0 from partial list)
+    const cardA = ctx.target.querySelector(
+      'section[aria-labelledby="start-here"] article[data-article-id="art-a"]',
+    ) as HTMLElement;
+    const readBtn = Array.from(
+      cardA.querySelectorAll<HTMLButtonElement>('button'),
+    ).find((btn) =>
+      (btn.getAttribute('aria-label') || btn.textContent || '')
+        .toLowerCase()
+        .includes('read'),
+    );
+    expect(readBtn).toBeDefined();
+    ctx.activateButton(readBtn!);
+    await ctx.flushUi();
+
+    expect(readTileValue('Eligible')).toBe('18');
+    expect(readTileValue('Read')).toBe('7');
+    expect(readTileValue('Unread')).toBe('11');
+    expect(readTileValue('Grouped')).toBe('15');
+
+    // Hide storyB (which is read) -> Eligible: 17, Read: 6, Unread: 11, Grouped: 14
+    const cardB = ctx.target.querySelector(
+      'section[aria-labelledby="start-here"] article[data-article-id="art-b"]',
+    ) as HTMLElement;
+    const hideBtn = Array.from(
+      cardB.querySelectorAll<HTMLButtonElement>('button'),
+    ).find((btn) =>
+      (btn.getAttribute('aria-label') || btn.textContent || '')
+        .toLowerCase()
+        .includes('hide'),
+    );
+    expect(hideBtn).toBeDefined();
+    ctx.activateButton(hideBtn!);
+    await ctx.flushUi();
+
+    expect(readTileValue('Eligible')).toBe('17');
+    expect(readTileValue('Read')).toBe('6');
+    expect(readTileValue('Unread')).toBe('11');
+    expect(readTileValue('Grouped')).toBe('14');
+
+    await ctx.unmountPage();
+  });
+
+  it('restores only the earlier undone story, its theme, and its source count while preserving a later story triage action in UI and cache', async () => {
+    const storyA = makeDigestArticle(
+      'art-a',
+      'feed-beta',
+      'Beta Policy',
+      'Beta Policy Roundup',
+      90,
+    );
+    const storyB = makeDigestArticle(
+      'art-b',
+      'feed-alpha',
+      'Alpha Systems',
+      'Regional Grid Storage',
+      85,
+    );
+    const fixture = makeBriefingFixture({
+      totalArticles: 2,
+      totalFeeds: 2,
+      unreadArticles: 2,
+      savedArticles: 0,
+      deduplicatedArticles: 2,
+      activeFeeds: [
+        { feedId: 'feed-alpha', title: 'Alpha Systems', count: 1 },
+        { feedId: 'feed-beta', title: 'Beta Policy', count: 1 },
+      ],
+      allArticles: [storyA, storyB],
+      themes: [
+        {
+          name: 'Policy Briefs',
+          summary: 'Regulatory filings',
+          articles: [storyA],
+        },
+        {
+          name: 'Grid Storage',
+          summary: 'Battery deployments',
+          articles: [storyB],
+        },
+      ],
+      topStories: [],
+      missedStories: [],
+      briefing: {
+        headline: 'Daily Briefing',
+        summary: 'Concurrent undo test',
+        topSignal: [
+          {
+            article: storyA,
+            reason: 'Policy update',
+            status: 'new',
+            sourceCount: 1,
+            relatedArticleIds: ['art-a'],
+          },
+          {
+            article: storyB,
+            reason: 'Grid storage update',
+            status: 'ongoing',
+            sourceCount: 1,
+            relatedArticleIds: ['art-b'],
+          },
+        ],
+        worthYourTime: [],
+        whatChanged: [],
+        uncertainty: [],
+      },
+      inclusionCounts: {
+        ...EMPTY_DIGEST_INCLUSION_COUNTS,
+        windowArticles: 2,
+        eligibleArticles: 2,
+        read: 0,
+        unread: 2,
+        visibleUnread: 2,
+        saved: 0,
+        deduplicatedArticles: 2,
+      },
+    });
+
+    let opCounter = 0;
+    const operations = new Map<string, string>();
+    const ctx = await mountDigestPage(async (url, init) => {
+      if (url.pathname === '/api/digest') return Response.json(fixture);
+      if (url.pathname === '/api/article-state') {
+        const parsed = JSON.parse(String(init?.body || '{}')) as {
+          articleId: string;
+          action: string;
+        };
+        const operationId = `op-${++opCounter}`;
+        operations.set(operationId, parsed.articleId);
+        return Response.json({
+          operationId,
+          changes: [{ changed: true }],
+        });
+      }
+      if (url.pathname === '/api/article-state/undo') {
+        const parsed = JSON.parse(String(init?.body || '{}')) as {
+          operationId: string;
+        };
+        const restoredId = operations.get(parsed.operationId);
+        return Response.json({
+          restoredArticleIds: restoredId ? [restoredId] : [],
+        });
+      }
+      return Response.json({ ok: true });
+    });
+    await ctx.flushUi();
+
+    // 1. Hide story A (prunes Policy Briefs and Beta Policy)
+    const cardA = ctx.target.querySelector(
+      'section[aria-labelledby="start-here"] article[data-article-id="art-a"]',
+    ) as HTMLElement;
+    const hideBtnA = Array.from(
+      cardA.querySelectorAll<HTMLButtonElement>('button'),
+    ).find((btn) =>
+      (btn.getAttribute('aria-label') || btn.textContent || '')
+        .toLowerCase()
+        .includes('hide'),
+    );
+    ctx.activateButton(hideBtnA!);
+    await ctx.flushUi();
+
+    const firstUndoToast = ctx.mod
+      .getToasts()
+      .find((t) => t.action?.label === 'Undo');
+    expect(firstUndoToast).toBeDefined();
+
+    // 2. Save story B while first Undo toast is still visible
+    const cardB = ctx.target.querySelector(
+      'section[aria-labelledby="start-here"] article[data-article-id="art-b"]',
+    ) as HTMLElement;
+    const saveBtnB = Array.from(
+      cardB.querySelectorAll<HTMLButtonElement>('button'),
+    ).find((btn) =>
+      (btn.getAttribute('aria-label') || btn.textContent || '')
+        .toLowerCase()
+        .includes('save'),
+    );
+    ctx.activateButton(saveBtnB!);
+    await ctx.flushUi();
+
+    expect(saveBtnB?.getAttribute('aria-pressed')).toBe('true');
+
+    // 3. Click Undo on story A's earlier toast
+    await firstUndoToast!.action!.run();
+    await ctx.flushUi();
+
+    // Story A, Policy Briefs theme, and Beta Policy source are restored
+    expect(
+      ctx.target.querySelector(
+        'section[aria-labelledby="start-here"] article[data-article-id="art-a"]',
+      ),
+    ).not.toBeNull();
+    expect(ctx.target.textContent).toContain('Policy Briefs');
+    expect(ctx.target.textContent).toContain('Beta Policy');
+
+    // Story B retains its newer Saved state in the DOM
+    const cardBAfter = ctx.target.querySelector(
+      'section[aria-labelledby="start-here"] article[data-article-id="art-b"]',
+    ) as HTMLElement;
+    const saveBtnBAfter = Array.from(
+      cardBAfter.querySelectorAll<HTMLButtonElement>('button'),
+    ).find((btn) =>
+      (btn.getAttribute('aria-label') || btn.textContent || '')
+        .toLowerCase()
+        .includes('save'),
+    );
+    expect(saveBtnBAfter?.getAttribute('aria-pressed')).toBe('true');
+
+    // Cached digest preserves BOTH restored story A and saved story B
+    const cachedDigests = (await ctx.mod.getCachedDigests('reader')) as Array<{
+      id: string;
+      payload: {
+        allArticles: Array<{ id: string; saved?: number }>;
+        totalFeeds?: number;
+        themes?: Array<{ name: string }>;
+      };
+    }>;
+    const cached = cachedDigests.find((d) => d.id === 'briefing-7')?.payload;
+    expect(cached?.allArticles.map((a) => a.id)).toEqual(['art-a', 'art-b']);
+    expect(cached?.allArticles.find((a) => a.id === 'art-b')?.saved).toBe(1);
+    expect(cached?.totalFeeds).toBe(2);
+    expect(cached?.themes?.map((t) => t.name)).toEqual([
+      'Policy Briefs',
+      'Grid Storage',
+    ]);
+
+    await ctx.unmountPage();
+  });
 });

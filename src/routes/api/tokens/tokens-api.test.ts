@@ -48,6 +48,9 @@ import SettingsLayout from '../../settings/+layout.svelte';
 import TokensPage from '../../settings/tokens/+page.svelte';
 import SavedPage from '../../saved/+page.svelte';
 import SearchPage from '../../search/+page.svelte';
+import HomePage from '../../+page.svelte';
+import InboxPage from '../../inbox/+page.svelte';
+import DigestPage from '../../digest/+page.svelte';
 
 function renderDom(component: any, props: Record<string, unknown> = {}) {
   const { body } = render(component, { props });
@@ -288,9 +291,40 @@ describe('/api/tokens CRUD, /settings/tokens server load, and UI syndication vie
     expect(
       tokensDoc.querySelector('[data-builder-feed-url]')?.getAttribute('value'),
     ).toBe('http://localhost/syndication/search/ss-1.atom');
+    expect(
+      tokensDoc
+        .querySelector('[data-copy-builder-feed-url]')
+        ?.hasAttribute('disabled'),
+    ).toBe(true);
+    expect(
+      tokensDoc
+        .querySelector('[data-builder-token-status]')
+        ?.getAttribute('data-builder-token-status'),
+    ).toBe('required');
+    expect(
+      tokensDoc.querySelector('[data-create-and-attach-token]'),
+    ).not.toBeNull();
 
-    // /saved quick feed copy & builder link
-    mockPage.url = new URL('http://localhost/saved');
+    // /settings/tokens pre-fills saved unread + oldest filters
+    mockPage.url = new URL(
+      'http://localhost/settings/tokens?stream=saved&format=rss&unread=1&sort=oldest',
+    );
+    const savedBuilderDoc = renderDom(TokensPage, {
+      data: {
+        tokens: [],
+        categories: ['Systems'],
+        savedSearches: [],
+      },
+    });
+    assertAllVisibleLabelsMatchAccessibleNames(savedBuilderDoc);
+    expect(
+      savedBuilderDoc
+        .querySelector('[data-builder-feed-url]')
+        ?.getAttribute('value'),
+    ).toBe('http://localhost/syndication/saved.rss?unread=1&sort=oldest');
+
+    // /saved renders Get feed URL handoff + amber callout bar and omits unauthenticated Copy feed URL
+    mockPage.url = new URL('http://localhost/saved?unread=1&sort=oldest');
     const savedDoc = renderDom(SavedPage, {
       data: {
         articles: [],
@@ -299,18 +333,21 @@ describe('/api/tokens CRUD, /settings/tokens server load, and UI syndication vie
         totalArticles: 3,
         initialHasMore: false,
         nextCursor: null,
+        unreadOnly: true,
+        sort: 'oldest',
         snapshotAt: 1_710_000_000_000,
       },
     });
     assertAllVisibleLabelsMatchAccessibleNames(savedDoc);
-    expect(savedDoc.querySelector('[data-copy-saved-feed]')).not.toBeNull();
+    expect(savedDoc.querySelector('[data-copy-saved-feed]')).toBeNull();
     expect(
-      savedDoc.querySelector(
-        'a[href="/settings/tokens?stream=saved&format=rss"]',
-      ),
-    ).not.toBeNull();
+      savedDoc.querySelector('[data-get-saved-feed-url]')?.getAttribute('href'),
+    ).toBe('/settings/tokens?stream=saved&format=rss&unread=1&sort=oldest');
+    expect(
+      savedDoc.querySelector('[data-saved-feed-token-callout]')?.textContent,
+    ).toContain('Open Feed URL Builder');
 
-    // /search saved-search row Copy feed button & builder link
+    // /search renders Get feed URL links without unauthenticated copy buttons
     mockPage.url = new URL('http://localhost/search');
     mockPage.data.savedSearches = [
       {
@@ -325,12 +362,80 @@ describe('/api/tokens CRUD, /settings/tokens server load, and UI syndication vie
     ];
     const searchDoc = renderDom(SearchPage);
     assertAllVisibleLabelsMatchAccessibleNames(searchDoc);
-    const rowFeedBtn = searchDoc.querySelector(
+    expect(searchDoc.querySelector('[data-copy-search-feed]')).toBeNull();
+    expect(
+      searchDoc
+        .querySelector('[data-get-search-feed-url]')
+        ?.textContent?.trim(),
+    ).toBe('Get feed URL');
+    const rowFeedLink = searchDoc.querySelector(
       '[data-saved-search-feed="ss-rust"]',
     );
-    expect(rowFeedBtn).not.toBeNull();
-    expect(rowFeedBtn?.getAttribute('aria-label')).toBe(
-      'Copy feed for Rust Compilers',
+    expect(rowFeedLink?.tagName).toBe('A');
+    expect(rowFeedLink?.getAttribute('href')).toBe(
+      '/settings/tokens?stream=search&format=rss&searchId=ss-rust',
     );
+    expect(rowFeedLink?.getAttribute('aria-label')).toBe(
+      'Get feed URL for Rust Compilers',
+    );
+
+    // Category views (/ and /inbox) render Get feed URL links carrying category, sort, and unread
+    mockPage.url = new URL('http://localhost/?category=Systems&sort=oldest');
+    const homeCategoryDoc = renderDom(HomePage, {
+      data: {
+        category: 'Systems',
+        sort: 'oldest',
+        articles: [],
+        initialHasMore: false,
+        nextCursor: null,
+        page: 1,
+        snapshotAt: 1_710_000_000_000,
+      },
+    });
+    assertAllVisibleLabelsMatchAccessibleNames(homeCategoryDoc);
+    expect(
+      homeCategoryDoc
+        .querySelector('[data-get-category-feed-url]')
+        ?.getAttribute('href'),
+    ).toBe('/settings/tokens?stream=category&category=Systems&sort=oldest');
+
+    mockPage.url = new URL(
+      'http://localhost/inbox?category=Systems&sort=ranked',
+    );
+    const inboxCategoryDoc = renderDom(InboxPage, {
+      data: {
+        category: 'Systems',
+        sort: 'ranked',
+        articles: [],
+        totalPages: 1,
+        totalArticles: 0,
+        initialHasMore: false,
+        nextCursor: null,
+        snapshotAt: 1_710_000_000_000,
+      },
+    });
+    assertAllVisibleLabelsMatchAccessibleNames(inboxCategoryDoc);
+    expect(
+      inboxCategoryDoc
+        .querySelector('[data-get-category-feed-url]')
+        ?.getAttribute('href'),
+    ).toBe(
+      '/settings/tokens?stream=category&category=Systems&unread=1&sort=ranked',
+    );
+
+    // Briefing (/digest) renders Get feed URL link carrying days and category
+    mockPage.url = new URL('http://localhost/digest?days=14&category=Systems');
+    const digestDoc = renderDom(DigestPage, {
+      data: {
+        windowDays: 14,
+        category: 'Systems',
+      },
+    });
+    assertAllVisibleLabelsMatchAccessibleNames(digestDoc);
+    expect(
+      digestDoc
+        .querySelector('[data-get-briefing-feed-url]')
+        ?.getAttribute('href'),
+    ).toBe('/settings/tokens?stream=briefing&category=Systems&days=14');
   });
 });

@@ -4540,7 +4540,7 @@ describe('parseOpml', () => {
     expect(catAllXml).toContain('https://tech-retired.example/rss');
     expect(catAllXml).not.toContain('https://news-active.example/rss');
 
-    // 3. Selected feed IDs filter excludes paused enabled=0 and retired gone_410
+    // 3. Selected feed IDs filter includes paused (enabled=0) and retired (gone_410) by default
     const selectedRes = await GET({
       locals: { sessionId: 'sess-export' },
       url: new URL(
@@ -4549,10 +4549,35 @@ describe('parseOpml', () => {
     } as Parameters<typeof GET>[0]);
     const selectedXml = await selectedRes.text();
     expect(selectedXml).toContain('https://tech-active.example/rss');
-    expect(selectedXml).not.toContain('https://tech-paused.example/rss');
-    expect(selectedXml).not.toContain('https://tech-retired.example/rss');
+    expect(selectedXml).toContain('https://tech-paused.example/rss');
+    expect(selectedXml).toContain('https://tech-retired.example/rss');
     expect(selectedXml).not.toContain('https://news-active.example/rss');
     expect(selectedXml).not.toContain('v1:');
+
+    // Selecting only inactive (paused + gone_410) feed IDs still exports all selected outlines
+    const inactiveOnlyRes = await GET({
+      locals: { sessionId: 'sess-export' },
+      url: new URL(
+        'http://localhost/api/opml/export?id=exp-tech-paused&id=exp-tech-410',
+      ),
+    } as Parameters<typeof GET>[0]);
+    const inactiveOnlyXml = await inactiveOnlyRes.text();
+    expect(inactiveOnlyXml).toContain('https://tech-paused.example/rss');
+    expect(inactiveOnlyXml).toContain('https://tech-retired.example/rss');
+    expect(inactiveOnlyXml).not.toContain('https://tech-active.example/rss');
+
+    // Explicit status=active with feed IDs still filters to active feeds only
+    const selectedActiveRes = await GET({
+      locals: { sessionId: 'sess-export' },
+      url: new URL(
+        'http://localhost/api/opml/export?status=active&id=exp-tech-active&id=exp-tech-paused&id=exp-tech-410',
+      ),
+    } as Parameters<typeof GET>[0]);
+    const selectedActiveXml = await selectedActiveRes.text();
+    expect(selectedActiveXml).toContain('https://tech-active.example/rss');
+    expect(selectedActiveXml).not.toContain('https://tech-paused.example/rss');
+    expect(selectedActiveXml).not.toContain('https://tech-retired.example/rss');
+    expect(selectedActiveXml).not.toContain('https://news-active.example/rss');
   });
 
   it('advances pre-redirect and chained-redirect feed URLs on forward OPML migrations, scopes credentials by target origin, prevents duplicate URL collisions, and protects migrated URLs against retired-URL outlines', async () => {

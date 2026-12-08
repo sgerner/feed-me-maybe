@@ -5,6 +5,112 @@ export type ArticleNeighbors = {
   next: string | null;
 };
 
+export const ACTIVE_UI_METADATA_EXPR =
+  "CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END";
+export const ACTIVE_INTERACTION_PREDICATE = `COALESCE(json_extract(${ACTIVE_UI_METADATA_EXPR}, '$.undone_at'), 0) = 0`;
+
+export function hadPriorUnreadArticleState(
+  db: Database.Database,
+  articleId: string,
+): boolean {
+  const row = db
+    .prepare(
+      `
+      SELECT
+        EXISTS (
+          SELECT 1
+          FROM article_state_history ash
+          WHERE ash.article_id = ?
+            AND json_valid(ash.before_state) = 1
+            AND json_extract(ash.before_state, '$.read') = 0
+            AND ash.undone_at IS NULL
+        ) AS had_history,
+        EXISTS (
+          SELECT 1
+          FROM user_interactions ui
+          WHERE ui.article_id = ?
+            AND (
+              ui.interaction_type = 'read'
+              OR (
+                ui.interaction_type = 'open'
+                AND COALESCE(json_extract(${ACTIVE_UI_METADATA_EXPR}, '$.already_read'), 0) = 0
+              )
+            )
+            AND ${ACTIVE_INTERACTION_PREDICATE}
+        ) AS had_interaction
+    `,
+    )
+    .get(articleId, articleId) as
+    { had_history: number; had_interaction: number } | undefined;
+  return Boolean(row?.had_history || row?.had_interaction);
+}
+
+export function hadPriorVisibleArticleState(
+  db: Database.Database,
+  articleId: string,
+): boolean {
+  const row = db
+    .prepare(
+      `
+      SELECT
+        EXISTS (
+          SELECT 1
+          FROM article_state_history ash
+          WHERE ash.article_id = ?
+            AND json_valid(ash.before_state) = 1
+            AND json_extract(ash.before_state, '$.hidden') = 0
+            AND COALESCE(json_extract(ash.before_state, '$.rejected'), 0) = 0
+            AND COALESCE(json_extract(ash.before_state, '$.thumbsDown'), 0) = 0
+            AND ash.undone_at IS NULL
+        ) AS had_history,
+        EXISTS (
+          SELECT 1
+          FROM user_interactions ui
+          WHERE ui.article_id = ?
+            AND (
+              (
+                ui.interaction_type IN ('hide', 'thumbs_down', 'reject')
+                AND COALESCE(json_extract(${ACTIVE_UI_METADATA_EXPR}, '$.reason'), '') != 'preference_model'
+              )
+              OR (
+                ui.interaction_type = 'open'
+                AND COALESCE(json_extract(${ACTIVE_UI_METADATA_EXPR}, '$.hide_on_open'), 0) = 1
+              )
+            )
+            AND ${ACTIVE_INTERACTION_PREDICATE}
+        ) AS had_interaction,
+        EXISTS (
+          SELECT 1
+          FROM user_interactions pref
+          WHERE pref.article_id = ?
+            AND pref.interaction_type = 'hide'
+            AND COALESCE(json_extract(CASE WHEN json_valid(pref.metadata) THEN pref.metadata ELSE '{}' END, '$.auto'), 0) = 1
+            AND json_extract(CASE WHEN json_valid(pref.metadata) THEN pref.metadata ELSE '{}' END, '$.reason') = 'preference_model'
+            AND COALESCE(json_extract(CASE WHEN json_valid(pref.metadata) THEN pref.metadata ELSE '{}' END, '$.undone_at'), 0) = 0
+            AND NOT EXISTS (
+              SELECT 1
+              FROM user_interactions restore_ui
+              WHERE restore_ui.article_id = pref.article_id
+                AND restore_ui.interaction_type IN ('unhide', 'restore', 'unreject', 'boost')
+                AND restore_ui.timestamp >= pref.timestamp
+                AND COALESCE(json_extract(CASE WHEN json_valid(restore_ui.metadata) THEN restore_ui.metadata ELSE '{}' END, '$.undone_at'), 0) = 0
+            )
+        ) AS has_unrestored_pref_hide
+    `,
+    )
+    .get(articleId, articleId, articleId) as
+    | {
+        had_history: number;
+        had_interaction: number;
+        has_unrestored_pref_hide: number;
+      }
+    | undefined;
+  if (!row || row.has_unrestored_pref_hide) {
+    return false;
+  }
+  return Boolean(row.had_history || row.had_interaction);
+}
+
 export function queryKeysetNeighbors(
   db: Database.Database,
   options: {

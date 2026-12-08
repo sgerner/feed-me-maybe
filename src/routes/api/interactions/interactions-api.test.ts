@@ -321,4 +321,49 @@ describe('interaction API freshness context', () => {
     });
     expect(missingRes.status).toBe(404);
   });
+
+  it('accepts reading_checkpoint under X-Offline-Protocol and forwards updatedAt/queuedAt', async () => {
+    const checkpoint = {
+      ratio: 0.62,
+      headingId: 'section-2',
+      headingText: 'Section 2',
+      updatedAt: 1_700_000_050_000,
+    };
+    saveReadingCheckpointMock.mockReturnValueOnce({
+      status: 'saved',
+      checkpoint,
+    });
+
+    const replayRes = await post(
+      {
+        articleId: 'article-offline-cp',
+        type: 'reading_checkpoint',
+        ratio: 0.62,
+        headingId: 'section-2',
+        headingText: 'Section 2',
+        updatedAt: 1_700_000_050_000,
+        queuedAt: 1_700_000_040_000,
+      },
+      'session-1',
+      {
+        'x-offline-idempotency-key': 'cp-replay-1',
+        [OFFLINE_PROTOCOL_HEADER]: OFFLINE_PROTOCOL_VERSION,
+      },
+    );
+
+    expect(replayRes.status).toBe(200);
+    expect(await replayRes.json()).toEqual({
+      success: true,
+      checkpoint,
+    });
+    expect(saveReadingCheckpointMock).toHaveBeenCalledWith(
+      'article-offline-cp',
+      {
+        ratio: 0.62,
+        headingId: 'section-2',
+        headingText: 'Section 2',
+        updatedAt: 1_700_000_050_000,
+      },
+    );
+  });
 });

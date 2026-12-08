@@ -930,9 +930,11 @@ describe('ArticleList and Reader accessible toggle controls', () => {
     expect(filterButtons.map((btn) => btn.textContent?.trim())).toEqual([
       'All',
       'Unread',
+      'In progress',
     ]);
     expect(filterButtons[0]?.getAttribute('aria-pressed')).toBe('true');
     expect(filterButtons[1]?.getAttribute('aria-pressed')).toBe('false');
+    expect(filterButtons[2]?.getAttribute('aria-pressed')).toBe('false');
 
     const sortGroup = savedDefaultDoc.querySelector(
       '[role="group"][aria-label="Sort saved articles"]',

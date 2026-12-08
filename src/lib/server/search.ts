@@ -6,6 +6,9 @@ import {
   readOrderExpression,
 } from '#lib/server/history.ts';
 import {
+  ACTIVE_INTERACTION_PREDICATE,
+  hadPriorUnreadArticleState,
+  hadPriorVisibleArticleState,
   queryKeysetNeighbors,
   queryWindowNeighbors,
 } from '#lib/server/neighbor-window.ts';
@@ -506,6 +509,24 @@ const HIGHLIGHT_START = '\uFDD0';
 const HIGHLIGHT_END = '\uFDD1';
 const HIGHLIGHT_PAIR_PATTERN = /\uFDD0([^\uFDD0\uFDD1]*)\uFDD1/g;
 
+const FTS_HIGHLIGHT_COLUMNS = `
+  highlight(article_search, 1, '${HIGHLIGHT_START}', '${HIGHLIGHT_END}') AS title_highlight,
+  highlight(article_search, 2, '${HIGHLIGHT_START}', '${HIGHLIGHT_END}') AS author_highlight,
+  snippet(article_search, 3, '${HIGHLIGHT_START}', '${HIGHLIGHT_END}', '…', 32) AS summary_highlight,
+  snippet(article_search, 4, '${HIGHLIGHT_START}', '${HIGHLIGHT_END}', '…', 32) AS content_highlight,
+  highlight(article_search, 5, '${HIGHLIGHT_START}', '${HIGHLIGHT_END}') AS feed_title_highlight,
+  highlight(article_search, 6, '${HIGHLIGHT_START}', '${HIGHLIGHT_END}') AS category_highlight
+`;
+
+const NULL_HIGHLIGHT_COLUMNS = `
+  NULL AS title_highlight,
+  NULL AS author_highlight,
+  NULL AS summary_highlight,
+  NULL AS content_highlight,
+  NULL AS feed_title_highlight,
+  NULL AS category_highlight
+`;
+
 function escapeHtml(value: string): string {
   return value
     .replace(/&/g, '&amp;')
@@ -603,6 +624,29 @@ function isReadOnlyParsedQuery(parsed: ParsedSearchQuery): boolean {
   return Boolean(parsed.filters.read && !parsed.filters.unread);
 }
 
+function buildBatchCountBaseConditions(
+  parsed: ParsedSearchQuery,
+  exprParams: Array<string | number>,
+  positiveFtsMap: Map<string, string>,
+  negatedFtsMap: Map<string, string>,
+): string[] {
+  const conds: string[] = [];
+  if (parsed.text) {
+    const standaloneNegation = resolveStandaloneNegation(parsed);
+    if (standaloneNegation) {
+      conds.push(
+        `a.id NOT IN (SELECT article_id FROM ${negatedFtsMap.get(standaloneNegation)!})`,
+      );
+    } else {
+      conds.push(
+        `a.id IN (SELECT article_id FROM ${positiveFtsMap.get(parsed.text)!})`,
+      );
+    }
+  }
+  appendStructuredFilterPredicates(conds, exprParams, parsed.filters);
+  return conds;
+}
+
 export function buildBatchCountQuery(
   queries: ParsedSearchQuery[],
   options: BatchCountOptions = {},
@@ -686,20 +730,12 @@ export function buildBatchCountQuery(
       if (filters.read) {
         return `0 AS u_${index}`;
       }
-      const conds: string[] = [];
-      if (parsed.text) {
-        const standaloneNegation = resolveStandaloneNegation(parsed);
-        if (standaloneNegation) {
-          conds.push(
-            `a.id NOT IN (SELECT article_id FROM ${negatedFtsMap.get(standaloneNegation)!})`,
-          );
-        } else {
-          conds.push(
-            `a.id IN (SELECT article_id FROM ${positiveFtsMap.get(parsed.text)!})`,
-          );
-        }
-      }
-      appendStructuredFilterPredicates(conds, exprParams, filters);
+      const conds = buildBatchCountBaseConditions(
+        parsed,
+        exprParams,
+        positiveFtsMap,
+        negatedFtsMap,
+      );
       if (!alwaysUnread) conds.push('a.read = 0');
       if (filters.saved) conds.push('a.saved = 1');
       if (!filters.feed && !filters.saved && !alwaysEnabledFeed) {
@@ -744,20 +780,12 @@ export function buildBatchCountQuery(
   ];
   const innerMatchCols = queries.map((parsed, index) => {
     const { filters } = parsed;
-    const conds: string[] = [];
-    if (parsed.text) {
-      const standaloneNegation = resolveStandaloneNegation(parsed);
-      if (standaloneNegation) {
-        conds.push(
-          `a.id NOT IN (SELECT article_id FROM ${negatedFtsMap.get(standaloneNegation)!})`,
-        );
-      } else {
-        conds.push(
-          `a.id IN (SELECT article_id FROM ${positiveFtsMap.get(parsed.text)!})`,
-        );
-      }
-    }
-    appendStructuredFilterPredicates(conds, exprParams, filters);
+    const conds = buildBatchCountBaseConditions(
+      parsed,
+      exprParams,
+      positiveFtsMap,
+      negatedFtsMap,
+    );
     if (filters.unread && !alwaysUnread) conds.push('a.read = 0');
     if (filters.read) conds.push('a.read = 1');
     if (filters.saved) conds.push('a.saved = 1');
@@ -953,12 +981,7 @@ export function searchArticles(
              LIMIT ?
            )
            SELECT ${BASE_ARTICLE_COLUMNS},
-                  highlight(article_search, 1, '${HIGHLIGHT_START}', '${HIGHLIGHT_END}') AS title_highlight,
-                  highlight(article_search, 2, '${HIGHLIGHT_START}', '${HIGHLIGHT_END}') AS author_highlight,
-                  snippet(article_search, 3, '${HIGHLIGHT_START}', '${HIGHLIGHT_END}', '…', 32) AS summary_highlight,
-                  snippet(article_search, 4, '${HIGHLIGHT_START}', '${HIGHLIGHT_END}', '…', 32) AS content_highlight,
-                  highlight(article_search, 5, '${HIGHLIGHT_START}', '${HIGHLIGHT_END}') AS feed_title_highlight,
-                  highlight(article_search, 6, '${HIGHLIGHT_START}', '${HIGHLIGHT_END}') AS category_highlight,
+                  ${FTS_HIGHLIGHT_COLUMNS},
                   m.relevance AS relevance,
                   m.effective_date AS effective_date
            FROM matched m
@@ -987,12 +1010,7 @@ export function searchArticles(
              LIMIT ?
            )
            SELECT ${BASE_ARTICLE_COLUMNS},
-                  highlight(article_search, 1, '${HIGHLIGHT_START}', '${HIGHLIGHT_END}') AS title_highlight,
-                  highlight(article_search, 2, '${HIGHLIGHT_START}', '${HIGHLIGHT_END}') AS author_highlight,
-                  snippet(article_search, 3, '${HIGHLIGHT_START}', '${HIGHLIGHT_END}', '…', 32) AS summary_highlight,
-                  snippet(article_search, 4, '${HIGHLIGHT_START}', '${HIGHLIGHT_END}', '…', 32) AS content_highlight,
-                  highlight(article_search, 5, '${HIGHLIGHT_START}', '${HIGHLIGHT_END}') AS feed_title_highlight,
-                  highlight(article_search, 6, '${HIGHLIGHT_START}', '${HIGHLIGHT_END}') AS category_highlight,
+                  ${FTS_HIGHLIGHT_COLUMNS},
                   NULL AS relevance,
                   m.effective_date AS effective_date
            FROM matched m
@@ -1028,12 +1046,7 @@ export function searchArticles(
            LIMIT ?
          )
          SELECT ${BASE_ARTICLE_COLUMNS},
-                NULL AS title_highlight,
-                NULL AS author_highlight,
-                NULL AS summary_highlight,
-                NULL AS content_highlight,
-                NULL AS feed_title_highlight,
-                NULL AS category_highlight,
+                ${NULL_HIGHLIGHT_COLUMNS},
                 m.relevance AS relevance,
                 m.effective_date AS effective_date
          FROM matched m
@@ -1061,12 +1074,7 @@ export function searchArticles(
            LIMIT ?
          )
          SELECT ${BASE_ARTICLE_COLUMNS},
-                NULL AS title_highlight,
-                NULL AS author_highlight,
-                NULL AS summary_highlight,
-                NULL AS content_highlight,
-                NULL AS feed_title_highlight,
-                NULL AS category_highlight,
+                ${NULL_HIGHLIGHT_COLUMNS},
                 NULL AS relevance,
                 m.effective_date AS effective_date
          FROM matched m
@@ -1154,9 +1162,6 @@ export function searchArticles(
   };
 }
 
-const ACTIVE_INTERACTION_SQL =
-  "COALESCE(json_extract(CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END, '$.undone_at'), 0) = 0";
-
 function hadPriorSearchState(
   db: Database.Database,
   articleId: string,
@@ -1192,115 +1197,13 @@ function hadPriorSearchState(
           FROM user_interactions ui
           WHERE ui.article_id = ?
             AND ui.interaction_type IN ${interactionTypes}
-            AND ${ACTIVE_INTERACTION_SQL}
+            AND ${ACTIVE_INTERACTION_PREDICATE}
         ) AS had_interaction
     `,
     )
     .get(articleId, articleId) as
     { had_history: number; had_interaction: number } | undefined;
   return Boolean(row?.had_history || row?.had_interaction);
-}
-
-function hadPriorUnreadSearchState(
-  db: Database.Database,
-  articleId: string,
-): boolean {
-  const row = db
-    .prepare(
-      `
-      SELECT
-        EXISTS (
-          SELECT 1
-          FROM article_state_history ash
-          WHERE ash.article_id = ?
-            AND json_valid(ash.before_state) = 1
-            AND json_extract(ash.before_state, '$.read') = 0
-            AND ash.undone_at IS NULL
-        ) AS had_history,
-        EXISTS (
-          SELECT 1
-          FROM user_interactions ui
-          WHERE ui.article_id = ?
-            AND (
-              ui.interaction_type = 'read'
-              OR (
-                ui.interaction_type = 'open'
-                AND COALESCE(json_extract(CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END, '$.already_read'), 0) = 0
-              )
-            )
-            AND ${ACTIVE_INTERACTION_SQL}
-        ) AS had_interaction
-    `,
-    )
-    .get(articleId, articleId) as
-    { had_history: number; had_interaction: number } | undefined;
-  return Boolean(row?.had_history || row?.had_interaction);
-}
-
-function hadPriorVisibleSearchState(
-  db: Database.Database,
-  articleId: string,
-): boolean {
-  const row = db
-    .prepare(
-      `
-      SELECT
-        EXISTS (
-          SELECT 1
-          FROM article_state_history ash
-          WHERE ash.article_id = ?
-            AND json_valid(ash.before_state) = 1
-            AND json_extract(ash.before_state, '$.hidden') = 0
-            AND COALESCE(json_extract(ash.before_state, '$.rejected'), 0) = 0
-            AND COALESCE(json_extract(ash.before_state, '$.thumbsDown'), 0) = 0
-            AND ash.undone_at IS NULL
-        ) AS had_history,
-        EXISTS (
-          SELECT 1
-          FROM user_interactions ui
-          WHERE ui.article_id = ?
-            AND (
-              (
-                ui.interaction_type IN ('hide', 'thumbs_down', 'reject')
-                AND COALESCE(json_extract(CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END, '$.reason'), '') != 'preference_model'
-              )
-              OR (
-                ui.interaction_type = 'open'
-                AND COALESCE(json_extract(CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END, '$.hide_on_open'), 0) = 1
-              )
-            )
-            AND ${ACTIVE_INTERACTION_SQL}
-        ) AS had_interaction,
-        EXISTS (
-          SELECT 1
-          FROM user_interactions pref
-          WHERE pref.article_id = ?
-            AND pref.interaction_type = 'hide'
-            AND COALESCE(json_extract(CASE WHEN json_valid(pref.metadata) THEN pref.metadata ELSE '{}' END, '$.auto'), 0) = 1
-            AND json_extract(CASE WHEN json_valid(pref.metadata) THEN pref.metadata ELSE '{}' END, '$.reason') = 'preference_model'
-            AND COALESCE(json_extract(CASE WHEN json_valid(pref.metadata) THEN pref.metadata ELSE '{}' END, '$.undone_at'), 0) = 0
-            AND NOT EXISTS (
-              SELECT 1
-              FROM user_interactions restore_ui
-              WHERE restore_ui.article_id = pref.article_id
-                AND restore_ui.interaction_type IN ('unhide', 'restore', 'unreject', 'boost')
-                AND restore_ui.timestamp >= pref.timestamp
-                AND COALESCE(json_extract(CASE WHEN json_valid(restore_ui.metadata) THEN restore_ui.metadata ELSE '{}' END, '$.undone_at'), 0) = 0
-            )
-        ) AS has_unrestored_pref_hide
-    `,
-    )
-    .get(articleId, articleId, articleId) as
-    | {
-        had_history: number;
-        had_interaction: number;
-        has_unrestored_pref_hide: number;
-      }
-    | undefined;
-  if (!row || row.has_unrestored_pref_hide) {
-    return false;
-  }
-  return Boolean(row.had_history || row.had_interaction);
 }
 
 export function findSearchNeighbors(
@@ -1381,14 +1284,14 @@ export function findSearchNeighbors(
       requiresVisibleStream &&
       (target.cleared_at !== null ||
         ((isHiddenWithoutExemption || isRejectedInVisibleStream) &&
-          !hadPriorVisibleSearchState(db, articleId)))
+          !hadPriorVisibleArticleState(db, articleId)))
     ) {
       return { previous: null, next: null };
     }
     if (
       filters.unread &&
       target.read &&
-      !hadPriorUnreadSearchState(db, articleId)
+      !hadPriorUnreadArticleState(db, articleId)
     ) {
       return { previous: null, next: null };
     }

@@ -3,9 +3,7 @@ import type Database from 'better-sqlite3';
 import { getDb } from '#lib/server/db/index.ts';
 import type { ReadTokenScope } from '#lib/syndication.ts';
 
-export type { ReadTokenScope };
-
-export const TOKEN_SECRET_PREFIX = 'fmm_';
+const TOKEN_SECRET_PREFIX = 'fmm_';
 const TOKEN_RANDOM_BYTES = 24;
 const TOKEN_STORED_PREFIX_LENGTH = 12;
 const MAX_TOKEN_SECRET_LENGTH = 256;
@@ -68,7 +66,7 @@ function hasControlChars(value: string): boolean {
   return false;
 }
 
-export function normalizeReadTokenName(rawName: unknown): string {
+function normalizeReadTokenName(rawName: unknown): string {
   if (typeof rawName !== 'string') {
     throw new ReadTokenError('name must be a string', 400, 'name');
   }
@@ -87,7 +85,7 @@ export function normalizeReadTokenName(rawName: unknown): string {
   return normalized;
 }
 
-export function normalizeReadTokenScope(rawScope: unknown): ReadTokenScope {
+function normalizeReadTokenScope(rawScope: unknown): ReadTokenScope {
   if (rawScope === undefined) {
     return 'feeds';
   }
@@ -97,7 +95,7 @@ export function normalizeReadTokenScope(rawScope: unknown): ReadTokenScope {
   throw new ReadTokenError('scope must be feeds or api', 400, 'scope');
 }
 
-export function hashReadTokenSecret(secret: string): string {
+function hashReadTokenSecret(secret: string): string {
   return crypto.createHash('sha256').update(secret, 'utf8').digest('hex');
 }
 

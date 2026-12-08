@@ -222,4 +222,77 @@ describe('GET /api/articles delta reconciliation and stateIds sync', () => {
     );
     expect(combined.status).toBe(400);
   });
+
+  it('supports history=1 filters, oldest sort cursor pagination, and rejects invalid bounds', async () => {
+    const db = getDb();
+    db.prepare(
+      `
+      INSERT INTO articles (
+        id, feed_id, guid, url, title, summary,
+        published_at, fetched_at,
+        read, read_at, saved, hidden, thumbs_up, boosted, thumbs_down, rejected, cleared_at,
+        heuristic_score, combined_score, created_at, updated_at
+      )
+      VALUES
+        ('hist-1', 'feed-1', 'guid-hist-1', 'https://one.example.com/h1', 'History 1', 'S1', 1000, 1000, 1, 2000, 0, 0, 0, 0, 0, 0, NULL, 0.5, 0.5, 1000, 2000),
+        ('hist-2', 'feed-2', 'guid-hist-2', 'https://two.example.com/h2', 'History 2', 'S2', 1000, 1000, 1, 3000, 0, 0, 0, 0, 0, 0, NULL, 0.5, 0.5, 1000, 3000),
+        ('hist-3', 'feed-1', 'guid-hist-3', 'https://one.example.com/h3', 'History 3', 'S3', 1000, 1000, 1, 4000, 0, 0, 0, 0, 0, 0, NULL, 0.5, 0.5, 1000, 4000)
+    `,
+    ).run();
+
+    // Filter by category and date range
+    const filteredRes = await callGet(
+      '?history=1&category=Tech&readAfter=1500&readBefore=4500',
+    );
+    expect(filteredRes.status).toBe(200);
+    const filteredBody = (await filteredRes.json()) as {
+      articles: Array<{ id: string }>;
+      totalArticles: number;
+    };
+    expect(filteredBody.totalArticles).toBe(2);
+    expect(filteredBody.articles.map((a) => a.id)).toEqual([
+      'hist-3',
+      'hist-1',
+    ]);
+
+    // Oldest-first cursor pagination
+    const page1Res = await callGet(
+      '?history=1&sort=oldest&limit=2&snapshotAt=5000',
+    );
+    expect(page1Res.status).toBe(200);
+    const page1Body = (await page1Res.json()) as {
+      articles: Array<{ id: string }>;
+      nextCursor: string | null;
+      snapshotAt: number;
+      snapshotRevision: number;
+    };
+    expect(page1Body.articles.map((a) => a.id)).toEqual(['pre-1', 'hist-1']);
+    expect(page1Body.nextCursor).toBeTruthy();
+
+    const page2Res = await callGet(
+      `?history=1&sort=oldest&limit=2&cursor=${encodeURIComponent(page1Body.nextCursor!)}&snapshotAt=${page1Body.snapshotAt}&snapshotRevision=${page1Body.snapshotRevision}`,
+    );
+    expect(page2Res.status).toBe(200);
+    const page2Body = (await page2Res.json()) as {
+      articles: Array<{ id: string }>;
+      hasMore: boolean;
+    };
+    expect(page2Body.articles.map((a) => a.id)).toEqual(['hist-2', 'hist-3']);
+    expect(page2Body.hasMore).toBe(false);
+
+    // Invalid bounds & stream combinations return 400
+    expect((await callGet('?history=1&readAfter=abc')).status).toBe(400);
+    expect((await callGet('?history=1&readBefore=abc')).status).toBe(400);
+    expect(
+      (await callGet('?history=1&readAfter=4000&readBefore=2000')).status,
+    ).toBe(400);
+    expect((await callGet('?saved=1&history=1')).status).toBe(400);
+    expect(
+      (
+        await callGet(
+          `?history=1&sort=ranked&cursor=${encodeURIComponent(page1Body.nextCursor!)}`,
+        )
+      ).status,
+    ).toBe(400);
+  });
 });

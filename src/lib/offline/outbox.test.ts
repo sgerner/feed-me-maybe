@@ -3937,4 +3937,60 @@ describe('offline mutation outbox', () => {
       { scope: 'test-user' },
     ]);
   });
+
+  it('coalesces multiple reading_checkpoint mutations per article to the newest updatedAt and serializes checkpoint replay payloads', () => {
+    const coalesced = coalesceMutations([
+      mutation(1, 'article-cp', 'save'),
+      mutation(2, 'article-cp', 'reading_checkpoint', {
+        checkpoint: {
+          ratio: 0.25,
+          headingId: 'sec-1',
+          headingText: 'Section 1',
+          updatedAt: 1_000,
+        },
+      }),
+      mutation(3, 'article-cp', 'reading_checkpoint', {
+        checkpoint: {
+          ratio: 0.62,
+          headingId: 'sec-3',
+          headingText: 'Section 3',
+          updatedAt: 3_000,
+        },
+      }),
+      mutation(4, 'article-cp', 'reading_checkpoint', {
+        checkpoint: {
+          ratio: 0.4,
+          headingId: 'sec-2',
+          headingText: 'Section 2',
+          updatedAt: 2_000,
+        },
+      }),
+    ]);
+
+    expect(coalesced.map((item) => item.type)).toEqual([
+      'save',
+      'reading_checkpoint',
+    ]);
+    const cpMutation = coalesced[1];
+    expect(cpMutation?.checkpoint).toEqual({
+      ratio: 0.62,
+      headingId: 'sec-3',
+      headingText: 'Section 3',
+      updatedAt: 3_000,
+    });
+
+    const request = buildInteractionRequest(cpMutation!);
+    expect(request.headers).toMatchObject({
+      'X-Offline-Protocol': 'v1',
+    });
+    expect(JSON.parse(String(request.body))).toEqual({
+      articleId: 'article-cp',
+      type: 'reading_checkpoint',
+      queuedAt: cpMutation!.queuedAt,
+      ratio: 0.62,
+      headingId: 'sec-3',
+      headingText: 'Section 3',
+      updatedAt: 3_000,
+    });
+  });
 });

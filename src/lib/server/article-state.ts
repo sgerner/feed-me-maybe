@@ -282,30 +282,6 @@ function batchMarkOpenAutoHideUndone(
   }
 }
 
-function batchMarkReadingCheckpointsUndone(
-  articleIds: string[],
-  undoOperationId: string,
-  now: number,
-): void {
-  if (!articleIds.length) return;
-  const db = getDb();
-  const safeMeta = "CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END";
-  for (
-    let offset = 0;
-    offset < articleIds.length;
-    offset += UPDATE_IN_CHUNK_SIZE
-  ) {
-    const chunk = articleIds.slice(offset, offset + UPDATE_IN_CHUNK_SIZE);
-    db.prepare(
-      `UPDATE user_interactions
-       SET metadata = json_set(${safeMeta}, '$.undone_at', ?, '$.undo_operation_id', ?)
-       WHERE article_id IN (${chunk.map(() => '?').join(', ')})
-         AND interaction_type = 'reading_checkpoint'
-         AND COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0`,
-    ).run(now, undoOperationId, ...chunk);
-  }
-}
-
 function actionsSupersededByAction(
   action: ArticleStateAction,
   before: ArticleState,
@@ -1685,15 +1661,11 @@ export function applyArticleState(
       const pendingUpdates: ArticleStateUpdateRow[] = [];
       const changedLookupIds: string[] = [];
       const openHideClearedIds: string[] = [];
-      const unsavedCleanupIds: string[] = [];
       for (const item of planned) {
         if (!item.changed) continue;
         changedLookupIds.push(item.articleId);
         if (item.clearingOpenHide) {
           openHideClearedIds.push(item.articleId);
-        }
-        if (item.before.saved && !item.next.saved) {
-          unsavedCleanupIds.push(item.articleId);
         }
         pendingUpdates.push({
           id: item.articleId,
@@ -1707,7 +1679,6 @@ export function applyArticleState(
 
       batchUpdateArticles(pendingUpdates, now);
       batchMarkOpenAutoHideUndone(openHideClearedIds, operationId, now);
-      batchMarkReadingCheckpointsUndone(unsavedCleanupIds, operationId, now);
 
       // Compatibility triggers can fill missing timestamps on older rows.
       const afterStates =

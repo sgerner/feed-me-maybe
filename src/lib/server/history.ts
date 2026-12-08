@@ -1,4 +1,6 @@
 import type Database from 'better-sqlite3';
+import { normalizeCategory } from '#lib/category.ts';
+import { parseHistorySort, type HistorySort } from '#lib/history-filters.ts';
 import type { OfflineArticle } from '#lib/offline/types.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
@@ -8,6 +10,7 @@ import {
   type ArticleCursor,
 } from '#lib/server/ranking.ts';
 import {
+  bumpServerStateRevision,
   captureStateSnapshot,
   getServerStateRevision,
 } from '#lib/server/state-revision.ts';
@@ -28,6 +31,23 @@ export type HistoryArticlesQueryOptions = {
   cursor?: string | ArticleCursor;
   excludeIds?: string[];
   requestedIds?: string[];
+  feedId?: string;
+  category?: string;
+  readAfter?: number;
+  readBefore?: number;
+  sort?: HistorySort;
+};
+
+export type ClearHistoryArticlesOptions = {
+  feedId?: string;
+  category?: string;
+  readAfter?: number;
+  readBefore?: number;
+};
+
+export type ClearHistoryArticlesResult = {
+  cleared: number;
+  preservedSaved: number;
 };
 
 export type HistoryArticlesQueryResult = {
@@ -201,16 +221,42 @@ export function listHistoryArticles(
   );
   const offset = Math.max(0, options.offset ?? (page - 1) * limit);
   const readExpr = readOrderExpression('a');
+  const sort: HistorySort = parseHistorySort(
+    options.sort ??
+      (typeof options.cursor === 'object' ? options.cursor?.sort : undefined),
+  );
+  const readAfter =
+    typeof options.readAfter === 'number' &&
+    Number.isFinite(options.readAfter) &&
+    options.readAfter >= 0
+      ? Math.floor(options.readAfter)
+      : undefined;
+  const readBefore =
+    typeof options.readBefore === 'number' &&
+    Number.isFinite(options.readBefore) &&
+    options.readBefore >= 0
+      ? Math.floor(options.readBefore)
+      : undefined;
+  if (
+    readAfter !== undefined &&
+    readBefore !== undefined &&
+    readAfter > readBefore
+  ) {
+    throw new ArticleCursorError('readAfter cannot be greater than readBefore');
+  }
 
   const decodedCursor =
     typeof options.cursor === 'string'
-      ? decodeArticleCursor(options.cursor, 'newest', 'history')
+      ? decodeArticleCursor(options.cursor, sort, 'history')
       : options.cursor;
   if (decodedCursor) {
-    if (decodedCursor.sort !== 'newest') {
+    if (decodedCursor.sort !== 'newest' && decodedCursor.sort !== 'oldest') {
       throw new ArticleCursorError(
-        'History articles cursor only supports newest sort',
+        'History articles cursor only supports newest or oldest sort',
       );
+    }
+    if (decodedCursor.sort !== sort) {
+      throw new ArticleCursorError('Cursor sort does not match requested sort');
     }
     if (decodedCursor.scope !== 'history') {
       throw new ArticleCursorError(
@@ -270,7 +316,32 @@ export function listHistoryArticles(
   const filterWhere: string[] = [buildHistoryVisibleWhereClause('a')];
   const filterParams: Array<string | number> = [];
 
-  if (hasExplicitSnapshot) {
+  const feedId =
+    typeof options.feedId === 'string' ? options.feedId.trim() : '';
+  if (feedId.length > 0) {
+    filterWhere.push('a.feed_id = ?');
+    filterParams.push(feedId);
+  }
+
+  const category = normalizeCategory(options.category);
+  if (category.length > 0) {
+    filterWhere.push(
+      "lower_category(COALESCE(f.category, '')) = lower_category(?)",
+    );
+    filterParams.push(category);
+  }
+
+  if (readAfter !== undefined) {
+    filterWhere.push(`${readExpr} >= ?`);
+    filterParams.push(readAfter);
+  }
+
+  if (readBefore !== undefined) {
+    filterWhere.push(`${readExpr} <= ?`);
+    filterParams.push(readBefore);
+  }
+
+  if (hasExplicitSnapshot || (decodedCursor && sort === 'oldest')) {
     filterWhere.push(`${readExpr} <= ?`);
     filterParams.push(effectiveSnapshotAt);
   }
@@ -329,8 +400,13 @@ export function listHistoryArticles(
   }
 
   if (decodedCursor) {
-    queryWhere.push(`${readExpr} <= ?`);
-    queryWhere.push(`(${readExpr}, a.id) < (?, ?)`);
+    if (sort === 'oldest') {
+      queryWhere.push(`${readExpr} >= ?`);
+      queryWhere.push(`(${readExpr}, a.id) > (?, ?)`);
+    } else {
+      queryWhere.push(`${readExpr} <= ?`);
+      queryWhere.push(`(${readExpr}, a.id) < (?, ?)`);
+    }
     queryParams.push(
       decodedCursor.timestamp,
       decodedCursor.timestamp,
@@ -345,6 +421,7 @@ export function listHistoryArticles(
   }
 
   const effectiveOffset = decodedCursor ? 0 : offset;
+  const orderDir = sort === 'oldest' ? 'ASC' : 'DESC';
 
   const rows = db
     .prepare(
@@ -361,7 +438,7 @@ export function listHistoryArticles(
        FROM articles a
        CROSS JOIN feeds f ON f.id = a.feed_id
        WHERE ${queryWhere.join(' AND ')}
-       ORDER BY ${readExpr} DESC, a.id DESC
+       ORDER BY ${readExpr} ${orderDir}, a.id ${orderDir}
        LIMIT ? OFFSET ?`,
     )
     .all(...queryParams, limit + 1, effectiveOffset) as Array<
@@ -378,7 +455,7 @@ export function listHistoryArticles(
   const nextCursor =
     hasMore && lastRow && options.requestedIds === undefined
       ? encodeArticleCursor({
-          sort: 'newest',
+          sort,
           snapshotAt: effectiveSnapshotAt,
           scope: 'history',
           revision: snapshotRevision,
@@ -418,4 +495,96 @@ export function listHistoryArticles(
     snapshotAt: effectiveSnapshotAt,
     snapshotRevision,
   };
+}
+
+export function clearHistoryArticles(
+  options: ClearHistoryArticlesOptions = {},
+): ClearHistoryArticlesResult {
+  const readAfter =
+    typeof options.readAfter === 'number' &&
+    Number.isFinite(options.readAfter) &&
+    options.readAfter >= 0
+      ? Math.floor(options.readAfter)
+      : undefined;
+  const readBefore =
+    typeof options.readBefore === 'number' &&
+    Number.isFinite(options.readBefore) &&
+    options.readBefore >= 0
+      ? Math.floor(options.readBefore)
+      : undefined;
+  if (
+    readAfter !== undefined &&
+    readBefore !== undefined &&
+    readAfter > readBefore
+  ) {
+    throw new ArticleCursorError('readAfter cannot be greater than readBefore');
+  }
+
+  const db = getDb();
+  const readExpr = readOrderExpression('a');
+  const whereClauses: string[] = [buildHistoryVisibleWhereClause('a')];
+  const params: Array<string | number> = [];
+
+  const feedId =
+    typeof options.feedId === 'string' ? options.feedId.trim() : '';
+  if (feedId.length > 0) {
+    whereClauses.push('a.feed_id = ?');
+    params.push(feedId);
+  }
+
+  const category = normalizeCategory(options.category);
+  if (category.length > 0) {
+    whereClauses.push(
+      "lower_category(COALESCE(f.category, '')) = lower_category(?)",
+    );
+    params.push(category);
+  }
+
+  if (readAfter !== undefined) {
+    whereClauses.push(`${readExpr} >= ?`);
+    params.push(readAfter);
+  }
+
+  if (readBefore !== undefined) {
+    whereClauses.push(`${readExpr} <= ?`);
+    params.push(readBefore);
+  }
+
+  const whereSql = whereClauses.join(' AND ');
+
+  return db
+    .transaction(() => {
+      const now = Date.now();
+      const preserved = db
+        .prepare(
+          `SELECT COUNT(*) AS count
+           FROM articles a
+           JOIN feeds f ON f.id = a.feed_id
+           WHERE ${whereSql} AND COALESCE(a.saved, 0) = 1`,
+        )
+        .get(...params) as { count: number } | undefined;
+
+      const result = db
+        .prepare(
+          `UPDATE articles
+           SET cleared_at = ?, updated_at = ?, state_version = state_version + 1
+           WHERE id IN (
+             SELECT a.id
+             FROM articles a
+             JOIN feeds f ON f.id = a.feed_id
+             WHERE ${whereSql} AND COALESCE(a.saved, 0) = 0
+           )`,
+        )
+        .run(now, now, ...params);
+
+      if (result.changes > 0) {
+        bumpServerStateRevision(db, now);
+      }
+
+      return {
+        cleared: result.changes,
+        preservedSaved: Number(preserved?.count ?? 0),
+      };
+    })
+    .immediate();
 }

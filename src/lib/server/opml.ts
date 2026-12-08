@@ -400,11 +400,10 @@ export function exportOpml(options: OpmlExportOptions = {}): string {
     options.uncategorized === true ||
     (typeof options.category === 'string' &&
       normalizeCategory(options.category) !== '');
-  const hasScopeFilter = hasCategoryFilter || requestedFeedIds !== null;
   const effectiveStatus: OpmlExportStatusFilter =
     options.status === 'all' || options.status === 'active'
       ? options.status
-      : hasScopeFilter
+      : hasCategoryFilter && requestedFeedIds === null
         ? 'active'
         : 'all';
 
