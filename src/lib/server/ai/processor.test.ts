@@ -5039,6 +5039,7 @@ describe('article enrichment', () => {
         summary: '',
       });
     }
+  });
 
   it('marks mid-flight aborted ai_process runs as skipped and defers ready prompt_changed settlement until final attempt exhaustion', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
