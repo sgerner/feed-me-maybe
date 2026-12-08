@@ -2986,6 +2986,77 @@ export async function getCachedHistoryArticles(
   return articles.slice(0, maxItems);
 }
 
+export type ClearCachedHistoryOptions = {
+  feedId?: string;
+  category?: string;
+  readAfter?: number;
+  readBefore?: number;
+};
+
+export async function clearCachedHistoryArticles(
+  userScope: string,
+  options: ClearCachedHistoryOptions = {},
+): Promise<void> {
+  const scope = normalizeOfflineScope(userScope);
+  const feedId =
+    typeof options.feedId === 'string' ? options.feedId.trim() : '';
+  const categoryKey = normalizeCategoryKey(options.category);
+  const readAfter =
+    typeof options.readAfter === 'number' && Number.isFinite(options.readAfter)
+      ? Math.floor(options.readAfter)
+      : undefined;
+  const readBefore =
+    typeof options.readBefore === 'number' &&
+    Number.isFinite(options.readBefore)
+      ? Math.floor(options.readBefore)
+      : undefined;
+
+  const generation = clearGeneration;
+  await runFencedScopeWrite(scope, generation, async (writableScope) => {
+    const existing = await getScopedArticles(writableScope);
+    if (generation !== clearGeneration) return;
+
+    const kept: CachedArticle[] = [];
+    let changed = false;
+
+    for (const article of existing) {
+      if (article.saved || !matchesOfflineVisibility(article, 'history')) {
+        kept.push(article);
+        continue;
+      }
+
+      if (feedId && article.feed_id !== feedId) {
+        kept.push(article);
+        continue;
+      }
+
+      if (
+        categoryKey &&
+        normalizeCategoryKey(article.feed_category) !== categoryKey
+      ) {
+        kept.push(article);
+        continue;
+      }
+
+      const readTs =
+        article.read_at ?? article.updated_at ?? article.fetched_at ?? 0;
+      if (readAfter !== undefined && readTs < readAfter) {
+        kept.push(article);
+        continue;
+      }
+      if (readBefore !== undefined && readTs > readBefore) {
+        kept.push(article);
+        continue;
+      }
+
+      changed = true;
+    }
+
+    if (!changed || generation !== clearGeneration) return;
+    await commitArticleChanges(existing, kept);
+  });
+}
+
 const OFFLINE_DIGEST_SUMMARY_MAX_CHARS = 300;
 
 type DigestPayloadRecord = Record<string, OfflineJsonValue>;
