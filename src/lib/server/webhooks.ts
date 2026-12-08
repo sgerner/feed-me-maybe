@@ -44,6 +44,8 @@ const REBIND_WILDCARD_REGEX =
   /(?:^|\.)(\d{1,3}[.-]\d{1,3}[.-]\d{1,3}[.-]\d{1,3})\.(?:nip\.io|sslip\.io|xip\.io)$/i;
 const RECENT_DELIVERIES_PER_WEBHOOK = 15;
 const DELIVERY_ID_CHUNK_SIZE = 500;
+const MAX_CUSTOM_HEADERS = 20;
+const MAX_HEADER_PATCH_ENTRIES = 40;
 const MIN_ACTIVITY_SENTINEL = -9_007_199_254_740_991;
 
 export class WebhookNotFoundError extends Error {
@@ -125,6 +127,70 @@ function logSafeWebhookTarget(value: string): string {
   }
 }
 
+function assertCustomHeaderLimit(
+  count: number,
+  maxEntries = MAX_CUSTOM_HEADERS,
+): void {
+  if (count > maxEntries) {
+    throw new WebhookValidationError(
+      'At most 20 custom headers are supported per webhook.',
+      'headers',
+    );
+  }
+}
+
+function validateWebhookHeaderEntry(
+  rawName: string,
+  rawValue: unknown,
+  options: { allowNull: boolean },
+): { name: string; value: string | null } | null {
+  const name = rawName.trim();
+  if (!name) return null;
+  if (!HEADER_NAME_REGEX.test(name)) {
+    throw new WebhookValidationError(`Invalid header name: ${name}`, 'headers');
+  }
+  if (FORBIDDEN_CUSTOM_HEADERS.has(name.toLowerCase())) {
+    throw new WebhookValidationError(
+      `Header "${name}" cannot be overridden.`,
+      'headers',
+    );
+  }
+  if (options.allowNull && rawValue === null) {
+    return { name, value: null };
+  }
+  if (typeof rawValue !== 'string') {
+    throw new WebhookValidationError(
+      `Header "${name}" must have a text value.`,
+      'headers',
+    );
+  }
+  if (/[\r\n\0]/.test(rawValue)) {
+    throw new WebhookValidationError(
+      `Header "${name}" contains invalid control characters.`,
+      'headers',
+    );
+  }
+  const trimmedValue = rawValue.trim();
+  return { name, value: trimmedValue.length > 0 ? trimmedValue : null };
+}
+
+function applyHeaderPatch(
+  target: Record<string, string>,
+  patch: Record<string, string | null>,
+): void {
+  for (const [name, nextValue] of Object.entries(patch)) {
+    const lower = name.toLowerCase();
+    for (const existingKey of Object.keys(target)) {
+      if (existingKey.toLowerCase() === lower) {
+        delete target[existingKey];
+      }
+    }
+    if (nextValue !== null) {
+      target[name] = nextValue;
+    }
+  }
+}
+
 function normalizeWebhookHeaders(
   input: unknown,
 ): Record<string, string> | null {
@@ -138,43 +204,14 @@ function normalizeWebhookHeaders(
 
   const normalized: Record<string, string> = {};
   const entries = Object.entries(input as Record<string, unknown>);
-  if (entries.length > 20) {
-    throw new WebhookValidationError(
-      'At most 20 custom headers are supported per webhook.',
-      'headers',
-    );
-  }
+  assertCustomHeaderLimit(entries.length);
 
   for (const [rawName, rawValue] of entries) {
-    const name = rawName.trim();
-    if (!name) continue;
-    if (!HEADER_NAME_REGEX.test(name)) {
-      throw new WebhookValidationError(
-        `Invalid header name: ${name}`,
-        'headers',
-      );
-    }
-    if (FORBIDDEN_CUSTOM_HEADERS.has(name.toLowerCase())) {
-      throw new WebhookValidationError(
-        `Header "${name}" cannot be overridden.`,
-        'headers',
-      );
-    }
-    if (typeof rawValue !== 'string') {
-      throw new WebhookValidationError(
-        `Header "${name}" must have a text value.`,
-        'headers',
-      );
-    }
-    if (/[\r\n\0]/.test(rawValue)) {
-      throw new WebhookValidationError(
-        `Header "${name}" contains invalid control characters.`,
-        'headers',
-      );
-    }
-    const trimmedValue = rawValue.trim();
-    if (trimmedValue) {
-      normalized[name] = trimmedValue;
+    const entry = validateWebhookHeaderEntry(rawName, rawValue, {
+      allowNull: false,
+    });
+    if (entry && entry.value !== null) {
+      normalized[entry.name] = entry.value;
     }
   }
 
@@ -200,47 +237,16 @@ function normalizeWebhookHeaderPatch(
   }
 
   const entries = Object.entries(input as Record<string, unknown>);
-  if (entries.length > 40) {
-    throw new WebhookValidationError(
-      'At most 20 custom headers are supported per webhook.',
-      'headers',
-    );
-  }
+  assertCustomHeaderLimit(entries.length, MAX_HEADER_PATCH_ENTRIES);
 
   const patch: Record<string, string | null> = {};
   for (const [rawName, rawValue] of entries) {
-    const name = rawName.trim();
-    if (!name) continue;
-    if (!HEADER_NAME_REGEX.test(name)) {
-      throw new WebhookValidationError(
-        `Invalid header name: ${name}`,
-        'headers',
-      );
+    const entry = validateWebhookHeaderEntry(rawName, rawValue, {
+      allowNull: true,
+    });
+    if (entry) {
+      patch[entry.name] = entry.value;
     }
-    if (FORBIDDEN_CUSTOM_HEADERS.has(name.toLowerCase())) {
-      throw new WebhookValidationError(
-        `Header "${name}" cannot be overridden.`,
-        'headers',
-      );
-    }
-    if (rawValue === null) {
-      patch[name] = null;
-      continue;
-    }
-    if (typeof rawValue !== 'string') {
-      throw new WebhookValidationError(
-        `Header "${name}" must have a text value.`,
-        'headers',
-      );
-    }
-    if (/[\r\n\0]/.test(rawValue)) {
-      throw new WebhookValidationError(
-        `Header "${name}" contains invalid control characters.`,
-        'headers',
-      );
-    }
-    const trimmedValue = rawValue.trim();
-    patch[name] = trimmedValue.length > 0 ? trimmedValue : null;
   }
 
   return patch;
@@ -266,24 +272,8 @@ function mergeEncryptedWebhookHeaders(
     : (revealHeaders(existingStored) ?? {});
   const merged: Record<string, string> = { ...baseHeaders };
 
-  for (const [name, nextValue] of Object.entries(patch)) {
-    const lower = name.toLowerCase();
-    for (const existingKey of Object.keys(merged)) {
-      if (existingKey.toLowerCase() === lower) {
-        delete merged[existingKey];
-      }
-    }
-    if (nextValue !== null) {
-      merged[name] = nextValue;
-    }
-  }
-
-  if (Object.keys(merged).length > 20) {
-    throw new WebhookValidationError(
-      'At most 20 custom headers are supported per webhook.',
-      'headers',
-    );
-  }
+  applyHeaderPatch(merged, patch);
+  assertCustomHeaderLimit(Object.keys(merged).length);
 
   return protectHeaders(merged);
 }
@@ -526,26 +516,11 @@ function mergeGranularWebhookHeaders(
         }
       }
     } else if (normalizedCustom !== undefined) {
-      for (const [name, nextValue] of Object.entries(normalizedCustom)) {
-        const lower = name.toLowerCase();
-        for (const existingKey of Object.keys(merged)) {
-          if (existingKey.toLowerCase() === lower) {
-            delete merged[existingKey];
-          }
-        }
-        if (nextValue !== null) {
-          merged[name] = nextValue;
-        }
-      }
+      applyHeaderPatch(merged, normalizedCustom);
     }
   }
 
-  if (Object.keys(merged).length > 20) {
-    throw new WebhookValidationError(
-      'At most 20 custom headers are supported per webhook.',
-      'headers',
-    );
-  }
+  assertCustomHeaderLimit(Object.keys(merged).length);
 
   return protectHeaders(merged);
 }
@@ -604,12 +579,10 @@ export type WebhookDeliverySummary = {
   article_url: string | null;
 };
 
-type RawWebhookDeliveryRow = {
+type WebhookDeliveryRowBase = {
   id: string;
   webhook_id: string;
-  job_id: string | null;
   event_type: string;
-  payload: string;
   status: string;
   attempts: number;
   max_attempts: number;
@@ -622,24 +595,115 @@ type RawWebhookDeliveryRow = {
   updated_at: number;
 };
 
-type WebhookDeliveryPreviewRow = {
-  id: string;
-  webhook_id: string;
-  event_type: string;
+type RawWebhookDeliveryRow = WebhookDeliveryRowBase & {
+  job_id: string | null;
+  payload: string;
+};
+
+type WebhookDeliveryPreviewRow = WebhookDeliveryRowBase & {
   payload?: string;
   article_title?: string | null;
   article_url?: string | null;
-  status: string;
-  attempts: number;
-  max_attempts: number;
-  response_status: number | null;
-  duration_ms: number | null;
-  error_message: string | null;
-  next_retry_at: number | null;
-  completed_at: number | null;
-  created_at: number;
-  updated_at: number;
 };
+
+type WebhookDeliveryControlRow = {
+  id: string;
+  url: string;
+  secret: string | null;
+  headers: string | null;
+  enabled: number;
+};
+
+const PAUSE_DELIVERY_ON_DISABLE_SET_SQL = `SET status = CASE
+      WHEN status = 'processing' THEN (
+        CASE WHEN MAX(0, attempts - 1) > 0 THEN 'retrying' ELSE 'queued' END
+      )
+      ELSE status
+    END,
+    attempts = CASE
+      WHEN status = 'processing' THEN MAX(0, attempts - 1)
+      ELSE attempts
+    END,
+    job_id = NULL,
+    next_retry_at = NULL,
+    completed_at = NULL,
+    updated_at = MAX(updated_at, ?)`;
+
+function queryByDeliveryIdChunks<T>(
+  ids: readonly string[],
+  queryChunk: (chunk: string[], placeholders: string) => T[],
+): T[] {
+  const results: T[] = [];
+  for (let offset = 0; offset < ids.length; offset += DELIVERY_ID_CHUNK_SIZE) {
+    const chunk = ids.slice(offset, offset + DELIVERY_ID_CHUNK_SIZE);
+    const placeholders = chunk.map(() => '?').join(', ');
+    results.push(...queryChunk(chunk, placeholders));
+  }
+  return results;
+}
+
+function requireWebhookForDeliveryControl(
+  db: ReturnType<typeof getDb>,
+  webhookId: string,
+): WebhookDeliveryControlRow {
+  const hook = db
+    .prepare(
+      'SELECT id, url, secret, headers, enabled FROM webhooks WHERE id = ?',
+    )
+    .get(webhookId) as WebhookDeliveryControlRow | undefined;
+  if (!hook) {
+    throw new WebhookNotFoundError(webhookId);
+  }
+  return hook;
+}
+
+function prepareResetWebhookDeliveryForReplay(db: ReturnType<typeof getDb>) {
+  return db.prepare(
+    `UPDATE webhook_deliveries
+     SET status = 'queued', attempts = 0, max_attempts = ?,
+         job_id = ?, response_status = NULL, duration_ms = NULL,
+         error_message = '', next_retry_at = NULL, completed_at = NULL,
+         updated_at = ?
+     WHERE id = ?`,
+  );
+}
+
+function insertTestWebhookDelivery(
+  db: ReturnType<typeof getDb>,
+  params: {
+    deliveryId: string;
+    webhookId: string;
+    payload: string;
+    status: 'delivered' | 'failed';
+    attempts: number;
+    responseStatus: number | null;
+    durationMs: number;
+    errorMessage: string;
+    completedAt: number;
+    createdAt: number;
+    updatedAt: number;
+  },
+): void {
+  db.prepare(
+    `INSERT INTO webhook_deliveries (
+      id, webhook_id, job_id, event_type, payload, status,
+      attempts, max_attempts, response_status, duration_ms,
+      error_message, next_retry_at, completed_at, created_at, updated_at
+    ) VALUES (?, ?, NULL, 'webhook.test', ?, ?, ?, 1, ?, ?, ?, NULL, ?, ?, ?)`,
+  ).run(
+    params.deliveryId,
+    params.webhookId,
+    params.payload,
+    params.status,
+    params.attempts,
+    params.responseStatus,
+    params.durationMs,
+    params.errorMessage,
+    params.completedAt,
+    params.createdAt,
+    params.updatedAt,
+  );
+}
 
 const DELIVERY_SUMMARY_SELECT_COLUMNS = `
   d.id,
@@ -879,21 +943,28 @@ function clearLegacyWebhookDiagnosticsOnRecovery(
         ).run(webhookId);
       }
 
-      if (legacyTargets.length > 0) {
-        const deleteLegacyTarget = db.prepare(
-          `DELETE FROM app_error_logs
-           WHERE source IN ('webhooks', 'webhook.dispatch')
-             AND json_valid(details) = 1
-             AND COALESCE(json_extract(details, '$.webhookId'), '') = ''
-             AND json_extract(details, '$.target') = ?`,
-        );
-        for (const target of legacyTargets) {
-          deleteLegacyTarget.run(target);
-        }
-      }
+      deleteLegacyWebhookTargetErrors(db, legacyTargets);
     }).immediate();
   } catch {
     // Best-effort cleanup
+  }
+}
+
+function deleteLegacyWebhookTargetErrors(
+  db: ReturnType<typeof getDb>,
+  targets: Iterable<string>,
+): void {
+  const uniqueTargets = [...new Set(targets)];
+  if (uniqueTargets.length === 0) return;
+  const deleteLegacyTarget = db.prepare(
+    `DELETE FROM app_error_logs
+     WHERE source IN ('webhooks', 'webhook.dispatch')
+       AND json_valid(details) = 1
+       AND COALESCE(json_extract(details, '$.webhookId'), '') = ''
+       AND json_extract(details, '$.target') = ?`,
+  );
+  for (const target of uniqueTargets) {
+    deleteLegacyTarget.run(target);
   }
 }
 
@@ -912,16 +983,7 @@ function clearWebhookErrors(
            AND json_extract(details, '$.webhookId') = ?`,
       ).run(webhookId);
 
-      const deleteLegacyTarget = db.prepare(
-        `DELETE FROM app_error_logs
-         WHERE source IN ('webhooks', 'webhook.dispatch')
-           AND json_valid(details) = 1
-           AND COALESCE(json_extract(details, '$.webhookId'), '') = ''
-           AND json_extract(details, '$.target') = ?`,
-      );
-      for (const target of new Set(legacyTargets)) {
-        deleteLegacyTarget.run(target);
-      }
+      deleteLegacyWebhookTargetErrors(db, legacyTargets);
     }).immediate();
   } catch {
     // Best-effort cleanup
@@ -1141,22 +1203,17 @@ export function enqueueWebhookEventsBatch(
 
       const existingDeliveryKeys = new Set<string>();
       if (deterministicIdsToCheck.size > 0) {
-        const checkIds = [...deterministicIdsToCheck];
-        for (
-          let offset = 0;
-          offset < checkIds.length;
-          offset += DELIVERY_ID_CHUNK_SIZE
-        ) {
-          const chunk = checkIds.slice(offset, offset + DELIVERY_ID_CHUNK_SIZE);
-          const placeholders = chunk.map(() => '?').join(', ');
-          const rows = db
-            .prepare(
-              `SELECT id, webhook_id FROM webhook_deliveries WHERE id IN (${placeholders})`,
-            )
-            .all(...chunk) as Array<{ id: string; webhook_id: string }>;
-          for (const row of rows) {
-            existingDeliveryKeys.add(`${row.webhook_id}\0${row.id}`);
-          }
+        const rows = queryByDeliveryIdChunks(
+          [...deterministicIdsToCheck],
+          (chunk, placeholders) =>
+            db
+              .prepare(
+                `SELECT id, webhook_id FROM webhook_deliveries WHERE id IN (${placeholders})`,
+              )
+              .all(...chunk) as Array<{ id: string; webhook_id: string }>,
+        );
+        for (const row of rows) {
+          existingDeliveryKeys.add(`${row.webhook_id}\0${row.id}`);
         }
       }
 
@@ -1408,28 +1465,24 @@ function summarizeSettledDeliveries(
     }
   >();
   const uniqueIds = [...new Set(queuedResult.deliveryIds)];
-  for (
-    let offset = 0;
-    offset < uniqueIds.length;
-    offset += DELIVERY_ID_CHUNK_SIZE
-  ) {
-    const chunk = uniqueIds.slice(offset, offset + DELIVERY_ID_CHUNK_SIZE);
-    const placeholders = chunk.map(() => '?').join(', ');
-    const rows = db
-      .prepare(
-        `SELECT id, status, response_status, error_message
-         FROM webhook_deliveries
-         WHERE id IN (${placeholders})`,
-      )
-      .all(...chunk) as Array<{
-      id: string;
-      status: string;
-      response_status: number | null;
-      error_message: string | null;
-    }>;
-    for (const row of rows) {
-      rowById.set(row.id, row);
-    }
+  const settledRows = queryByDeliveryIdChunks(
+    uniqueIds,
+    (chunk, placeholders) =>
+      db
+        .prepare(
+          `SELECT id, status, response_status, error_message
+           FROM webhook_deliveries
+           WHERE id IN (${placeholders})`,
+        )
+        .all(...chunk) as Array<{
+        id: string;
+        status: string;
+        response_status: number | null;
+        error_message: string | null;
+      }>,
+  );
+  for (const row of settledRows) {
+    rowById.set(row.id, row);
   }
 
   let delivered = 0;
@@ -1504,28 +1557,22 @@ export async function dispatchWebhookEventsBatch(
   if (queuedResult.deliveryIds.length > 0) {
     const now = Date.now();
     const uniqueIds = [...new Set(queuedResult.deliveryIds)];
-    const dueUnclaimedJobs: Array<string | null> = [];
-    for (
-      let offset = 0;
-      offset < uniqueIds.length;
-      offset += DELIVERY_ID_CHUNK_SIZE
-    ) {
-      const chunk = uniqueIds.slice(offset, offset + DELIVERY_ID_CHUNK_SIZE);
-      const placeholders = chunk.map(() => '?').join(', ');
-      const chunkJobs = db
-        .prepare(
-          `SELECT d.job_id
-           FROM webhook_deliveries d
-           JOIN jobs j ON j.id = d.job_id
-           WHERE d.id IN (${placeholders})
-             AND d.status = 'queued'
-             AND j.status = 'queued'
-             AND COALESCE(j.scheduled_at, 0) <= ?`,
-        )
-        .pluck()
-        .all(...chunk, now) as Array<string | null>;
-      dueUnclaimedJobs.push(...chunkJobs);
-    }
+    const dueUnclaimedJobs = queryByDeliveryIdChunks(
+      uniqueIds,
+      (chunk, placeholders) =>
+        db
+          .prepare(
+            `SELECT d.job_id
+             FROM webhook_deliveries d
+             JOIN jobs j ON j.id = d.job_id
+             WHERE d.id IN (${placeholders})
+               AND d.status = 'queued'
+               AND j.status = 'queued'
+               AND COALESCE(j.scheduled_at, 0) <= ?`,
+          )
+          .pluck()
+          .all(...chunk, now) as Array<string | null>,
+    );
     for (const jobId of dueUnclaimedJobs) {
       if (jobId) {
         await runWebhookJobAttempt(jobId);
@@ -1718,20 +1765,7 @@ export async function executeWebhookDeliveryJob(
         const disabledUpdate = db
           .prepare(
             `UPDATE webhook_deliveries
-             SET status = CASE
-                   WHEN status = 'processing' THEN (
-                     CASE WHEN MAX(0, attempts - 1) > 0 THEN 'retrying' ELSE 'queued' END
-                   )
-                   ELSE status
-                 END,
-                 attempts = CASE
-                   WHEN status = 'processing' THEN MAX(0, attempts - 1)
-                   ELSE attempts
-                 END,
-                 job_id = NULL,
-                 next_retry_at = NULL,
-                 completed_at = NULL,
-                 updated_at = MAX(updated_at, ?)
+             ${PAUSE_DELIVERY_ON_DISABLE_SET_SQL}
              WHERE id = ?
                AND (job_id IS NULL OR job_id = ?)
                AND (
@@ -1896,22 +1930,7 @@ export async function replayWebhookDelivery(
   options: ReplayWebhookDeliveryOptions = {},
 ): Promise<WebhookDeliverySummary> {
   const db = getDb();
-  const hook = db
-    .prepare(
-      'SELECT id, url, secret, headers, enabled FROM webhooks WHERE id = ?',
-    )
-    .get(webhookId) as
-    | {
-        id: string;
-        url: string;
-        secret: string | null;
-        headers: string | null;
-        enabled: number;
-      }
-    | undefined;
-  if (!hook) {
-    throw new WebhookNotFoundError(webhookId);
-  }
+  const hook = requireWebhookForDeliveryControl(db, webhookId);
 
   const existing = db
     .prepare('SELECT * FROM webhook_deliveries WHERE id = ? AND webhook_id = ?')
@@ -1990,14 +2009,12 @@ export async function replayWebhookDelivery(
         scheduledAt: now,
         allowDisabled: !hook.enabled && options.confirm === true,
       });
-      db.prepare(
-        `UPDATE webhook_deliveries
-         SET status = 'queued', attempts = 0, max_attempts = ?,
-             job_id = ?, response_status = NULL, duration_ms = NULL,
-             error_message = '', next_retry_at = NULL, completed_at = NULL,
-             updated_at = ?
-         WHERE id = ?`,
-      ).run(replayMaxAttempts, job.id, activityAt, deliveryId);
+      prepareResetWebhookDeliveryForReplay(db).run(
+        replayMaxAttempts,
+        job.id,
+        activityAt,
+        deliveryId,
+      );
       return job.id;
     })
     .immediate();
@@ -2029,22 +2046,7 @@ export async function retryFailedWebhookDeliveries(
   webhookId: string,
 ): Promise<RetryFailedWebhookDeliveriesResult> {
   const db = getDb();
-  const hook = db
-    .prepare(
-      'SELECT id, url, secret, headers, enabled FROM webhooks WHERE id = ?',
-    )
-    .get(webhookId) as
-    | {
-        id: string;
-        url: string;
-        secret: string | null;
-        headers: string | null;
-        enabled: number;
-      }
-    | undefined;
-  if (!hook) {
-    throw new WebhookNotFoundError(webhookId);
-  }
+  const hook = requireWebhookForDeliveryControl(db, webhookId);
 
   const failedRows = db
     .prepare(
@@ -2097,14 +2099,7 @@ export async function retryFailedWebhookDeliveries(
     .transaction((): string[] => {
       let activityAt = nextWebhookActivityTimestamp(db, webhookId, now);
       const ids: string[] = [];
-      const updateDelivery = db.prepare(
-        `UPDATE webhook_deliveries
-         SET status = 'queued', attempts = 0, max_attempts = ?,
-             job_id = ?, response_status = NULL, duration_ms = NULL,
-             error_message = '', next_retry_at = NULL, completed_at = NULL,
-             updated_at = ?
-         WHERE id = ?`,
-      );
+      const updateDelivery = prepareResetWebhookDeliveryForReplay(db);
       for (const row of failedRows) {
         const job = enqueueWebhookReplayJob(row.id, webhookId, {
           now,
@@ -2139,17 +2134,20 @@ export async function retryFailedWebhookDeliveries(
   }
 
   const deliveryIds = failedRows.map((row) => row.id);
-  const placeholders = deliveryIds.map(() => '?').join(', ');
-  const settledRows = db
-    .prepare(
-      `SELECT status, error_message
-       FROM webhook_deliveries
-       WHERE id IN (${placeholders})`,
-    )
-    .all(...deliveryIds) as Array<{
-    status: string;
-    error_message: string | null;
-  }>;
+  const settledRows = queryByDeliveryIdChunks(
+    deliveryIds,
+    (chunk, placeholders) =>
+      db
+        .prepare(
+          `SELECT status, error_message
+           FROM webhook_deliveries
+           WHERE id IN (${placeholders})`,
+        )
+        .all(...chunk) as Array<{
+        status: string;
+        error_message: string | null;
+      }>,
+  );
 
   let delivered = 0;
   let retrying = 0;
@@ -2511,23 +2509,22 @@ export async function testWebhook(id: string): Promise<WebhookTestResult> {
     },
   };
 
+  const serializedEvent = JSON.stringify(event);
   const unreadableError = getUnreadableCredentialError(hook);
   if (unreadableError) {
-    db.prepare(
-      `INSERT INTO webhook_deliveries (
-        id, webhook_id, job_id, event_type, payload, status,
-        attempts, max_attempts, response_status, duration_ms,
-        error_message, next_retry_at, completed_at, created_at, updated_at
-      ) VALUES (?, ?, NULL, 'webhook.test', ?, 'failed', 0, 1, NULL, 0, ?, NULL, ?, ?, ?)`,
-    ).run(
+    insertTestWebhookDelivery(db, {
       deliveryId,
-      hook.id,
-      JSON.stringify(event),
-      unreadableError,
-      activityAt,
-      startedAt,
-      activityAt,
-    );
+      webhookId: hook.id,
+      payload: serializedEvent,
+      status: 'failed',
+      attempts: 0,
+      responseStatus: null,
+      durationMs: 0,
+      errorMessage: unreadableError,
+      completedAt: activityAt,
+      createdAt: startedAt,
+      updatedAt: activityAt,
+    });
     recordWebhookDiagnosticFailure({
       webhookId: hook.id,
       deliveryId,
@@ -2549,22 +2546,19 @@ export async function testWebhook(id: string): Promise<WebhookTestResult> {
   try {
     const { status, durationMs } = await sendWebhook(hook, event, deliveryId);
     const completedAt = Math.max(activityAt, Date.now());
-    db.prepare(
-      `INSERT INTO webhook_deliveries (
-        id, webhook_id, job_id, event_type, payload, status,
-        attempts, max_attempts, response_status, duration_ms,
-        error_message, next_retry_at, completed_at, created_at, updated_at
-      ) VALUES (?, ?, NULL, 'webhook.test', ?, 'delivered', 1, 1, ?, ?, '', NULL, ?, ?, ?)`,
-    ).run(
+    insertTestWebhookDelivery(db, {
       deliveryId,
-      hook.id,
-      JSON.stringify(event),
-      status,
+      webhookId: hook.id,
+      payload: serializedEvent,
+      status: 'delivered',
+      attempts: 1,
+      responseStatus: status,
       durationMs,
+      errorMessage: '',
       completedAt,
-      startedAt,
-      completedAt,
-    );
+      createdAt: startedAt,
+      updatedAt: completedAt,
+    });
     clearLegacyWebhookDiagnosticsOnRecovery(hook.id, [hook.url]);
     return {
       ok: true,
@@ -2580,23 +2574,19 @@ export async function testWebhook(id: string): Promise<WebhookTestResult> {
     const errorMessage =
       err instanceof Error ? err.message : 'Webhook test failed';
 
-    db.prepare(
-      `INSERT INTO webhook_deliveries (
-        id, webhook_id, job_id, event_type, payload, status,
-        attempts, max_attempts, response_status, duration_ms,
-        error_message, next_retry_at, completed_at, created_at, updated_at
-      ) VALUES (?, ?, NULL, 'webhook.test', ?, 'failed', 1, 1, ?, ?, ?, NULL, ?, ?, ?)`,
-    ).run(
+    insertTestWebhookDelivery(db, {
       deliveryId,
-      hook.id,
-      JSON.stringify(event),
-      status,
+      webhookId: hook.id,
+      payload: serializedEvent,
+      status: 'failed',
+      attempts: 1,
+      responseStatus: status,
       durationMs,
       errorMessage,
       completedAt,
-      startedAt,
-      completedAt,
-    );
+      createdAt: startedAt,
+      updatedAt: completedAt,
+    });
     recordWebhookDiagnosticFailure({
       webhookId: hook.id,
       deliveryId,
@@ -3425,20 +3415,7 @@ export async function updateWebhook(
       );
       db.prepare(
         `UPDATE webhook_deliveries
-         SET status = CASE
-               WHEN status = 'processing' THEN (
-                 CASE WHEN MAX(0, attempts - 1) > 0 THEN 'retrying' ELSE 'queued' END
-               )
-               ELSE status
-             END,
-             attempts = CASE
-               WHEN status = 'processing' THEN MAX(0, attempts - 1)
-               ELSE attempts
-             END,
-             job_id = NULL,
-             next_retry_at = NULL,
-             completed_at = NULL,
-             updated_at = MAX(updated_at, ?)
+         ${PAUSE_DELIVERY_ON_DISABLE_SET_SQL}
          WHERE webhook_id = ?
            AND event_type != 'webhook.test'
            AND status IN ('queued', 'retrying', 'processing')`,

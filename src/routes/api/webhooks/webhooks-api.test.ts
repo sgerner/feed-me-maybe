@@ -1170,4 +1170,124 @@ describe('webhooks API request bodies', () => {
       }
     });
   });
+
+  describe('retry and replay route guards and error mapping', () => {
+    function sendRetry(
+      id: string | undefined,
+      sessionId: string | null = 'test-session',
+    ) {
+      return RETRY_ALL({
+        params: { id },
+        locals: { sessionId: sessionId ?? undefined },
+      } as Parameters<typeof RETRY_ALL>[0]);
+    }
+
+    function sendReplay(
+      id: string | undefined,
+      deliveryId: string | undefined,
+      rawBody?: string,
+      sessionId: string | null = 'test-session',
+    ) {
+      return REPLAY_DELIVERY({
+        params: { id, deliveryId },
+        request: new Request(
+          `http://localhost/api/webhooks/${id ?? ''}/deliveries/${deliveryId ?? ''}/replay`,
+          {
+            method: 'POST',
+            ...(rawBody !== undefined
+              ? {
+                  headers: { 'Content-Type': 'application/json' },
+                  body: rawBody,
+                }
+              : {}),
+          },
+        ),
+        locals: { sessionId: sessionId ?? undefined },
+      } as Parameters<typeof REPLAY_DELIVERY>[0]);
+    }
+
+    it('enforces session and param ID guards before running retry or replay', async () => {
+      expect((await sendRetry('hook-1', null)).status).toBe(401);
+      expect(
+        (await sendReplay('hook-1', 'del-1', undefined, null)).status,
+      ).toBe(401);
+
+      const blankRetryId = await sendRetry('   ');
+      expect(blankRetryId.status).toBe(400);
+      expect(await blankRetryId.json()).toEqual({ error: 'id is required' });
+
+      const blankReplayId = await sendReplay('   ', 'del-1');
+      expect(blankReplayId.status).toBe(400);
+      expect(await blankReplayId.json()).toEqual({ error: 'id is required' });
+
+      const blankDeliveryId = await sendReplay('hook-1', '   ');
+      expect(blankDeliveryId.status).toBe(400);
+      expect(await blankDeliveryId.json()).toEqual({
+        error: 'deliveryId is required',
+      });
+    });
+
+    it.each([
+      ['malformed JSON', '{bad'],
+      ['a JSON array', '[]'],
+      ['JSON null', 'null'],
+    ])(
+      'rejects %s on replay with 400 Invalid body',
+      async (_label, rawBody) => {
+        const res = await sendReplay('hook-1', 'del-1', rawBody);
+        expect(res.status).toBe(400);
+        expect(await res.json()).toEqual({ error: 'Invalid body' });
+      },
+    );
+
+    it('maps missing webhooks and missing deliveries to HTTP 404', async () => {
+      const missingRetry = await sendRetry('  missing-hook  ');
+      expect(missingRetry.status).toBe(404);
+      expect(await missingRetry.json()).toEqual({
+        error: 'Webhook not found: missing-hook',
+      });
+
+      const missingReplayHook = await sendReplay('  missing-hook  ', 'del-1');
+      expect(missingReplayHook.status).toBe(404);
+      expect(await missingReplayHook.json()).toEqual({
+        error: 'Webhook not found: missing-hook',
+      });
+
+      const created = await send(
+        POST,
+        'POST',
+        JSON.stringify({ ...validWebhook, url: 'https://1.1.1.1/replay-404' }),
+      );
+      expect(created.status).toBe(200);
+      const { id } = await created.json();
+      try {
+        const missingDelivery = await sendReplay(id, '  missing-delivery  ');
+        expect(missingDelivery.status).toBe(404);
+        expect(await missingDelivery.json()).toEqual({
+          error: 'Webhook delivery not found: missing-delivery',
+        });
+      } finally {
+        await send(DELETE, 'DELETE', JSON.stringify({ id }));
+      }
+    });
+
+    it('preserves 500 fallback messages on non-Error throws for retry and replay', async () => {
+      const dbModule = await import('#lib/server/db/index.ts');
+      vi.spyOn(dbModule, 'getDb').mockImplementation(() => {
+        throw 'unexpected string failure';
+      });
+
+      const retryRes = await sendRetry('hook-1');
+      expect(retryRes.status).toBe(500);
+      expect(await retryRes.json()).toEqual({
+        error: 'Failed to retry failed webhook deliveries',
+      });
+
+      const replayRes = await sendReplay('hook-1', 'del-1');
+      expect(replayRes.status).toBe(500);
+      expect(await replayRes.json()).toEqual({
+        error: 'Failed to replay webhook delivery',
+      });
+    });
+  });
 });
