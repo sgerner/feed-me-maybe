@@ -7335,4 +7335,405 @@ describe('feed ingester identity and duplicate handling', () => {
     expect(row.feed_content.length).toBeGreaterThan(500);
     expect(row.feed_content).toBe(row.content);
   });
+
+  it('detects static RSS GUID reuse across polls, preserves read/saved bookmarks, demotes stored GUID, and emits live updates', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { broadcast } = await import('#lib/server/realtime.ts');
+    const db = getDb();
+    const t1 = Date.now() - 10_000;
+    const t2 = t1 + 5_000;
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, source_type, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run(
+      'feed-static-guid',
+      'https://example.com/static-guid.xml',
+      'Static GUID Feed',
+      'rss',
+      t1,
+      t1,
+    );
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        {
+          guid: 'daily-briefing',
+          url: 'https://example.com/briefing/day-1',
+          title: 'Day 1 Briefing',
+          summary: 'Summary for day 1.',
+          content: '<p>Saved body for day 1.</p>',
+          categories: [],
+        },
+      ],
+    });
+    const poll1 = await ingestFeed({ feedId: 'feed-static-guid', now: t1 });
+    expect(poll1.articlesNew).toBe(1);
+
+    db.prepare(
+      "UPDATE articles SET read = 1, saved = 1 WHERE feed_id = 'feed-static-guid'",
+    ).run();
+
+    vi.mocked(broadcast).mockClear();
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        {
+          guid: 'daily-briefing',
+          url: 'https://example.com/briefing/day-2',
+          title: 'Day 2 Briefing',
+          summary: 'Summary for day 2.',
+          content: '<p>Body for day 2.</p>',
+          categories: [],
+        },
+      ],
+    });
+    const poll2 = await ingestFeed({ feedId: 'feed-static-guid', now: t2 });
+    expect(poll2.articlesNew).toBe(1);
+
+    const rows = db
+      .prepare(
+        'SELECT guid, url, title, summary, content, read, saved FROM articles WHERE feed_id = ? ORDER BY fetched_at ASC',
+      )
+      .all('feed-static-guid') as Array<{
+      guid: string;
+      url: string;
+      title: string;
+      summary: string;
+      content: string;
+      read: number;
+      saved: number;
+    }>;
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toMatchObject({
+      guid: '',
+      url: 'https://example.com/briefing/day-1',
+      title: 'Day 1 Briefing',
+      summary: 'Summary for day 1.',
+      content: '<p>Saved body for day 1.</p>',
+      read: 1,
+      saved: 1,
+    });
+    expect(rows[1]).toMatchObject({
+      guid: '',
+      url: 'https://example.com/briefing/day-2',
+      title: 'Day 2 Briefing',
+      summary: 'Summary for day 2.',
+      content: '<p>Body for day 2.</p>',
+      read: 0,
+      saved: 0,
+    });
+
+    const feedRow = db
+      .prepare('SELECT last_changed_at FROM feeds WHERE id = ?')
+      .get('feed-static-guid') as { last_changed_at: number | null };
+    expect(feedRow.last_changed_at).toBe(t2);
+    expect(vi.mocked(broadcast)).toHaveBeenCalledWith(
+      'new_articles',
+      expect.objectContaining({ feedId: 'feed-static-guid', count: 1 }),
+    );
+  });
+
+  it('handles rolling slot-based Atom IDs across polls without duplicating shifted entries or overwriting bookmarks', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, source_type, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run(
+      'feed-rolling-atom',
+      'https://example.com/rolling.atom',
+      'Rolling Atom Feed',
+      'rss',
+      now,
+      now,
+    );
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        {
+          guid: 'urn:slot:1',
+          url: 'https://example.com/post-101',
+          title: 'Post 101',
+          summary: 'Summary 101',
+          categories: [],
+        },
+        {
+          guid: 'urn:slot:2',
+          url: 'https://example.com/post-100',
+          title: 'Post 100',
+          summary: 'Summary 100',
+          categories: [],
+        },
+      ],
+    });
+    expect(
+      (await ingestFeed({ feedId: 'feed-rolling-atom' })).articlesNew,
+    ).toBe(2);
+
+    db.prepare(
+      "UPDATE articles SET saved = 1, read = 1 WHERE feed_id = 'feed-rolling-atom' AND title = 'Post 101'",
+    ).run();
+
+    // Poll 2: Post 102 takes slot 1 and Post 101 shifts down into slot 2
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        {
+          guid: 'urn:slot:1',
+          url: 'https://example.com/post-102',
+          title: 'Post 102',
+          summary: 'Summary 102',
+          categories: [],
+        },
+        {
+          guid: 'urn:slot:2',
+          url: 'https://example.com/post-101',
+          title: 'Post 101',
+          summary: 'Summary 101',
+          categories: [],
+        },
+      ],
+    });
+    expect(
+      (await ingestFeed({ feedId: 'feed-rolling-atom' })).articlesNew,
+    ).toBe(1);
+
+    const rows = db
+      .prepare(
+        'SELECT guid, url, title, read, saved FROM articles WHERE feed_id = ? ORDER BY title ASC',
+      )
+      .all('feed-rolling-atom') as Array<{
+      guid: string;
+      url: string;
+      title: string;
+      read: number;
+      saved: number;
+    }>;
+    expect(rows).toEqual([
+      {
+        guid: '',
+        url: 'https://example.com/post-100',
+        title: 'Post 100',
+        read: 0,
+        saved: 0,
+      },
+      {
+        guid: '',
+        url: 'https://example.com/post-101',
+        title: 'Post 101',
+        read: 1,
+        saved: 1,
+      },
+      {
+        guid: '',
+        url: 'https://example.com/post-102',
+        title: 'Post 102',
+        read: 0,
+        saved: 0,
+      },
+    ]);
+  });
+
+  it('inserts distinct guid-less and stripped-GUID articles sharing a URL when titles differ and deduplicates matching titles', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, source_type, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run(
+      'feed-shared-url',
+      'https://example.com/shared-url.json',
+      'Shared URL Feed',
+      'rss',
+      now,
+      now,
+    );
+
+    // Poll 1: guid-less item at a shared URL
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        {
+          guid: '',
+          url: 'https://example.com/status',
+          title: 'Morning Update',
+          summary: 'All systems nominal.',
+          categories: [],
+        },
+      ],
+    });
+    expect((await ingestFeed({ feedId: 'feed-shared-url' })).articlesNew).toBe(
+      1,
+    );
+    db.prepare(
+      "UPDATE articles SET read = 1, saved = 1 WHERE feed_id = 'feed-shared-url'",
+    ).run();
+
+    // Poll 2: guid-less item at the same shared URL with a different title + case-insensitive duplicate of Poll 1
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        {
+          guid: '',
+          url: 'https://example.com/status',
+          title: 'Evening Update',
+          summary: 'Scheduled maintenance complete.',
+          categories: [],
+        },
+        {
+          guid: '',
+          url: 'https://example.com/status',
+          title: '  morning update  ',
+          summary: 'All systems nominal.',
+          categories: [],
+        },
+      ],
+    });
+    expect((await ingestFeed({ feedId: 'feed-shared-url' })).articlesNew).toBe(
+      1,
+    );
+
+    // Poll 3: JSON Feed items reusing the same ID at the same shared URL with distinct titles -> ID stripped to ''
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        {
+          guid: 'shared-json-id',
+          url: 'https://example.com/status',
+          title: 'Late Night Update',
+          summary: 'Patch deployed.',
+          categories: [],
+        },
+        {
+          guid: 'shared-json-id',
+          url: 'https://example.com/status',
+          title: 'Overnight Update',
+          summary: 'Backups verified.',
+          categories: [],
+        },
+      ],
+    });
+    expect((await ingestFeed({ feedId: 'feed-shared-url' })).articlesNew).toBe(
+      2,
+    );
+
+    const rows = db
+      .prepare(
+        'SELECT guid, url, title, read, saved FROM articles WHERE feed_id = ? ORDER BY title ASC',
+      )
+      .all('feed-shared-url') as Array<{
+      guid: string;
+      url: string;
+      title: string;
+      read: number;
+      saved: number;
+    }>;
+    expect(rows).toEqual([
+      {
+        guid: '',
+        url: 'https://example.com/status',
+        title: 'Evening Update',
+        read: 0,
+        saved: 0,
+      },
+      {
+        guid: '',
+        url: 'https://example.com/status',
+        title: 'Late Night Update',
+        read: 0,
+        saved: 0,
+      },
+      {
+        guid: '',
+        url: 'https://example.com/status',
+        title: 'Morning Update',
+        read: 1,
+        saved: 1,
+      },
+      {
+        guid: '',
+        url: 'https://example.com/status',
+        title: 'Overnight Update',
+        read: 0,
+        saved: 0,
+      },
+    ]);
+  });
+
+  it('skips SQLite GUID demotion when a guid-less row already owns (feed_id, url, title) and guards Untitled guid-less title updates', async () => {
+    const { commitFetchedFeedResult } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, source_type, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run(
+      'feed-demote-edge',
+      'https://example.com/edge.xml',
+      'Edge Feed',
+      'rss',
+      now,
+      now,
+    );
+
+    // Pre-existing guid-less row AND guid-ed row with identical (feed_id, url, LOWER(TRIM(title)))
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, guid, url, title, fetched_at, created_at, updated_at)
+       VALUES ('a-noguid', 'feed-demote-edge', '', 'https://example.com/item-1', 'Existing Story', ?, ?, ?)`,
+    ).run(now, now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, guid, url, title, fetched_at, created_at, updated_at)
+       VALUES ('a-withguid', 'feed-demote-edge', 'reused-edge-guid', 'https://example.com/item-1', 'Existing Story', ?, ?, ?)`,
+    ).run(now, now, now);
+
+    // Poll reuses 'reused-edge-guid' for a completely different URL and title:
+    // demoting 'a-withguid' to guid='' would collide with 'a-noguid' on idx_articles_feed_url_noguid,
+    // so SQLite demotion is skipped while existingByGuid still drops the key and inserts the new row.
+    const res = commitFetchedFeedResult({
+      feedId: 'feed-demote-edge',
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: 'reused-edge-guid',
+            url: 'https://example.com/item-2',
+            title: 'Brand New Story',
+            categories: [],
+          },
+        ],
+      },
+    });
+    expect(res.articlesNew).toBe(1);
+
+    const withGuidRow = db
+      .prepare('SELECT guid, url, title FROM articles WHERE id = ?')
+      .get('a-withguid') as { guid: string; url: string; title: string };
+    expect(withGuidRow).toEqual({
+      guid: 'reused-edge-guid',
+      url: 'https://example.com/item-1',
+      title: 'Existing Story',
+    });
+
+    const newRow = db
+      .prepare(
+        "SELECT guid, url, title FROM articles WHERE feed_id = 'feed-demote-edge' AND url = 'https://example.com/item-2'",
+      )
+      .get() as { guid: string; url: string; title: string };
+    expect(newRow).toEqual({
+      guid: '',
+      url: 'https://example.com/item-2',
+      title: 'Brand New Story',
+    });
+  });
 });

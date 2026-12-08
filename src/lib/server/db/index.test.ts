@@ -828,8 +828,8 @@ describe('Database initialization', () => {
 
       const defaultOut = dockerHarness.run();
       expect(defaultOut).toContain("integrity: 'ok'");
-      expect(defaultOut).toContain('schemaVersion: 229');
-      expect(defaultOut).toContain('schemaMigrationCount: 35');
+      expect(defaultOut).toContain('schemaVersion: 230');
+      expect(defaultOut).toContain('schemaMigrationCount: 36');
       expect(defaultOut).toContain('savedArticles: 2');
       expect(dockerHarness.readInvocations().at(-1)).toMatchObject({
         containerName: 'feed-me-maybe',
@@ -839,8 +839,8 @@ describe('Database initialization', () => {
 
       const healthyOut = dockerHarness.run(readonlySnapshot);
       expect(healthyOut).toContain("integrity: 'ok'");
-      expect(healthyOut).toContain('schemaVersion: 229');
-      expect(healthyOut).toContain('schemaMigrationCount: 35');
+      expect(healthyOut).toContain('schemaVersion: 230');
+      expect(healthyOut).toContain('schemaMigrationCount: 36');
       expect(healthyOut).toContain('savedArticles: 2');
       expect(healthyOut).toContain(readonlySnapshot);
       expect(dockerHarness.readInvocations().at(-1)).toMatchObject({

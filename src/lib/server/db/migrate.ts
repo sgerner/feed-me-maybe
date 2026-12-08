@@ -2212,6 +2212,18 @@ const migrations: Migration[] = [
       `);
     },
   },
+  {
+    version: 230,
+    name: 'scope_noguid_article_uniqueness_by_title',
+    apply: (db) => {
+      db.exec(`
+        DROP INDEX IF EXISTS idx_articles_feed_url_noguid;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_articles_feed_url_noguid
+          ON articles(feed_id, url, LOWER(TRIM(title)))
+          WHERE guid IS NULL OR guid = '';
+      `);
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {
@@ -2439,7 +2451,7 @@ export function initializeDatabase(): void {
     'CREATE INDEX IF NOT EXISTS idx_articles_search_counts ON articles(read, hidden, rejected, thumbs_down, saved, feed_id, COALESCE(published_at, fetched_at), categories, id) WHERE read = 0',
   ).run();
   db.prepare(
-    "CREATE UNIQUE INDEX IF NOT EXISTS idx_articles_feed_url_noguid ON articles(feed_id, url) WHERE guid IS NULL OR guid = ''",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_articles_feed_url_noguid ON articles(feed_id, url, LOWER(TRIM(title))) WHERE guid IS NULL OR guid = ''",
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_articles_feed_url_lookup ON articles(feed_id, url)',
