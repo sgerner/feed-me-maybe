@@ -3648,7 +3648,7 @@ describe('offline article cache', () => {
         feed_category: 'Archived Security',
       });
 
-      // 3. Bulk clear across ['feed-b', 'feed-c'] drops unread unsaved items on feed-c while keeping protected saved items on feed-b and previously hidden recovery items on feed-c
+      // 3. Bulk clear across ['feed-b', 'feed-c'] drops unread unsaved items (including hidden/recovery items) on feed-c while keeping protected saved items on feed-b
       dispatchedEvents.length = 0;
       replaceSpy.mockClear();
       await syncOfflineFeedAction('reader', ['feed-b', 'feed-c'], {
@@ -3663,7 +3663,6 @@ describe('offline article cache', () => {
         'a-recovery-saved',
         'b-auth-blocked-save',
         'b-local-only-saved',
-        'c-recovery-pref',
         'u-unsaved',
       ]);
 
@@ -4417,17 +4416,12 @@ describe('offline article cache', () => {
       expect(item.feed_enabled).toBe(false);
     }
 
-    // 3. Clearing feed-1 drops unread visible items while keeping saved, history, and recovery stories.
+    // 3. Clearing feed-1 evicts unread unsaved visible, hidden, and recovery items
+    // while keeping saved bookmarks and read history stories, matching SQLite clearFeedArticles.
     await reconcileCachedFeed('reader', 'feed-1', { type: 'clear' });
     expect(
       (await getCachedArticles('reader')).map((item) => item.id).sort(),
-    ).toEqual([
-      'f1-hist-open',
-      'f1-hist-plain',
-      'f1-rec-manual',
-      'f1-rec-rejected',
-      'f1-saved',
-    ]);
+    ).toEqual(['f1-hist-open', 'f1-hist-plain', 'f1-saved']);
   });
 
   it('updates cached category briefings across active and paused feeds on rename and deletes cleared category briefings on ungroup', async () => {

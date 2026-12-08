@@ -5383,12 +5383,11 @@ async function reconcileCachedFeedMap(
       const isRecoveryItem = isCachedRecoveryCandidate(resolved);
       const isHistoryVisible = matchesOfflineVisibility(resolved, 'history');
       if (action.type === 'clear') {
-        if (
-          isSavedOrProtected ||
-          isHistoryVisible ||
-          resolved.hidden === true ||
-          isRecoveryItem
-        ) {
+        const isReadRetainedRecovery =
+          resolved.read === true &&
+          resolved.cleared_at == null &&
+          (resolved.hidden === true || isRecoveryItem);
+        if (isSavedOrProtected || isHistoryVisible || isReadRetainedRecovery) {
           updated.push(
             makeCachedArticle(
               scope,

@@ -2210,6 +2210,112 @@ describe('personal search engine', () => {
     expect(page2.nextCursor).toBeNull();
   });
 
+  it('excludes unsaved cleared rows from is:rejected searchArticles, countSearchMatchesBatch, and findSearchNeighbors while retaining saved cleared rows', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { parseSearchQuery } = await import('#lib/search-query.ts');
+    const { searchArticles, countSearchMatchesBatch, findSearchNeighbors } =
+      await import('./search');
+    const db = getDb();
+    const now = Date.now();
+    const feedId = 'feed-rejected-cleared-scope';
+
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      feedId,
+      'https://example.com/rejected-cleared.xml',
+      'Rejected Cleared Feed',
+      now,
+      now,
+    );
+
+    const insertArticle = db.prepare(
+      `INSERT OR REPLACE INTO articles
+         (id, feed_id, url, title, summary, content, read, saved, hidden, rejected, thumbs_down, cleared_at, published_at, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 'Summary', '<p>Body</p>', 0, ?, 1, 1, 1, ?, ?, ?, ?, ?)`,
+    );
+
+    insertArticle.run(
+      'rej-active-newest',
+      feedId,
+      'https://example.com/rej-active-newest',
+      'Active Rejected Newest',
+      0,
+      null,
+      now - 1_000,
+      now - 1_000,
+      now - 1_000,
+      now - 1_000,
+    );
+    insertArticle.run(
+      'rej-cleared-unsaved',
+      feedId,
+      'https://example.com/rej-cleared-unsaved',
+      'Cleared Unsaved Rejected',
+      0,
+      now,
+      now - 2_000,
+      now - 2_000,
+      now - 2_000,
+      now - 2_000,
+    );
+    insertArticle.run(
+      'rej-cleared-saved',
+      feedId,
+      'https://example.com/rej-cleared-saved',
+      'Cleared Saved Rejected',
+      1,
+      now,
+      now - 3_000,
+      now - 3_000,
+      now - 3_000,
+      now - 3_000,
+    );
+    insertArticle.run(
+      'rej-active-oldest',
+      feedId,
+      'https://example.com/rej-active-oldest',
+      'Active Rejected Oldest',
+      0,
+      null,
+      now - 4_000,
+      now - 4_000,
+      now - 4_000,
+      now - 4_000,
+    );
+
+    const query = `feed:${feedId} is:rejected`;
+    const parsed = parseSearchQuery(query);
+
+    expect(
+      searchArticles({ query, sort: 'recent' }).articles.map((a) => a.id),
+    ).toEqual(['rej-active-newest', 'rej-cleared-saved', 'rej-active-oldest']);
+
+    expect(countSearchMatchesBatch([parsed], { includeTotal: true })).toEqual([
+      { totalCount: 3, unreadCount: 3 },
+    ]);
+    expect(countSearchMatchesBatch([parsed], { includeTotal: false })).toEqual([
+      { totalCount: 0, unreadCount: 3 },
+    ]);
+
+    expect(
+      findSearchNeighbors('rej-cleared-unsaved', {
+        query,
+        sort: 'recent',
+      }),
+    ).toEqual({ previous: null, next: null });
+
+    expect(
+      findSearchNeighbors('rej-cleared-saved', {
+        query,
+        sort: 'recent',
+      }),
+    ).toEqual({
+      previous: 'rej-active-newest',
+      next: 'rej-active-oldest',
+    });
+  });
+
   it('upgrades a populated v16/v17 database to v18/v19 with HTML normalization before the single FTS rebuild, stays idempotent on second startup, and preserves FTS and read-scope ordering across rowid churn', async () => {
     const { closeDb, getDb } = await import('#lib/server/db/index.ts');
     const { initializeDatabase } = await import('#lib/server/db/migrate.ts');
