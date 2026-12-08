@@ -1279,48 +1279,38 @@ describe('FeedSubscriptionForm DOM behavior', () => {
     expect(createBody.open_mode).toBe('archive');
   });
 
-  it('renders Open feed and Resume controls for already-subscribed paused/suspended candidates and resumes via PATCH', async () => {
+  it('renders a config-suspended recovery notice with Open feed settings and Open feed links without sending PATCH requests', async () => {
     const onCancel = vi.fn();
-    csrfMocks.fetchWithCsrf
-      .mockResolvedValueOnce(
-        Response.json({
-          requestedUrl: 'https://paused.example.com/feed.xml',
-          sourceType: 'rss',
-          candidates: [
-            makePreviewCandidate({
-              url: 'https://paused.example.com/feed.xml',
-              title: 'Paused Dispatch',
-              alreadySubscribed: true,
-              feedId: 'feed-paused-1',
-              enabled: false,
-              pollSuspendedReason: 'HTTP 401 Unauthorized',
-            }),
-          ],
-        }),
-      )
-      .mockResolvedValueOnce(
-        Response.json({
-          feed: {
-            id: 'feed-paused-1',
-            enabled: 1,
-            poll_suspended_reason: null,
-          },
-        }),
-      );
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        requestedUrl: 'https://private.example.com/feed.xml',
+        sourceType: 'rss',
+        candidates: [
+          makePreviewCandidate({
+            url: 'https://private.example.com/feed.xml',
+            title: 'Engineering Blog',
+            alreadySubscribed: true,
+            feedId: 'feed-config-1',
+            enabled: true,
+            pollSuspendedReason: 'credentials_unreadable',
+          }),
+        ],
+      }),
+    );
 
     mounted = mount(FeedSubscriptionForm, {
       target: env.container,
       props: {
-        idPrefix: 'resume-feed',
+        idPrefix: 'config-suspended-feed',
         onCancel,
       },
     });
     flushSync();
 
     const urlInput = env.document.getElementById(
-      'resume-feed-url',
+      'config-suspended-feed-url',
     ) as HTMLInputElement;
-    setInputValue(urlInput, 'https://paused.example.com/feed.xml');
+    setInputValue(urlInput, 'https://private.example.com/feed.xml');
     flushSync();
 
     const form = env.container.querySelector('form') as HTMLFormElement;
@@ -1329,38 +1319,133 @@ describe('FeedSubscriptionForm DOM behavior', () => {
     );
     await vi.waitFor(() => {
       flushSync();
-      expect(env.container.textContent).toContain('Open feed');
+      expect(env.container.textContent).toContain('Open feed settings');
     });
 
-    const openFeedLink = Array.from(
-      env.container.querySelectorAll<HTMLAnchorElement>('a'),
-    ).find((a) => a.textContent?.trim() === 'Open feed');
-    expect(openFeedLink?.getAttribute('href')).toBe('/feeds/feed-paused-1');
+    expect(env.container.textContent).toContain(
+      'Polling is paused because stored credentials cannot be read. Update settings to resume.',
+    );
 
     const resumeBtn = Array.from(
       env.container.querySelectorAll<HTMLButtonElement>('button'),
     ).find((b) => b.textContent?.trim() === 'Resume');
-    expect(resumeBtn).toBeTruthy();
+    expect(resumeBtn).toBeUndefined();
 
-    resumeBtn!.click();
-    await vi.waitFor(() => {
-      flushSync();
-      expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledTimes(2);
-    });
-
-    expect(csrfMocks.fetchWithCsrf.mock.calls[1]?.[0]).toBe(
-      '/api/feeds/feed-paused-1',
+    const settingsLink = Array.from(
+      env.container.querySelectorAll<HTMLAnchorElement>('a'),
+    ).find((a) => a.textContent?.trim() === 'Open feed settings');
+    expect(settingsLink?.getAttribute('href')).toBe(
+      '/feeds/feed-config-1?settings=1',
     );
-    expect(csrfMocks.fetchWithCsrf.mock.calls[1]?.[1]).toMatchObject({
-      method: 'PATCH',
-      body: JSON.stringify({ enabled: true }),
+
+    const openFeedLink = Array.from(
+      env.container.querySelectorAll<HTMLAnchorElement>('a'),
+    ).find((a) => a.textContent?.trim() === 'Open feed');
+    expect(openFeedLink?.getAttribute('href')).toBe('/feeds/feed-config-1');
+
+    settingsLink!.click();
+    expect(onCancel).toHaveBeenCalledTimes(1);
+    expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledTimes(1);
+  });
+
+  it('renders a paused/retryable status notice with a Manage feed handoff link and preserves Open feed for healthy subscribed candidates', async () => {
+    const onCancel = vi.fn();
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        requestedUrl: 'https://news.example.com',
+        sourceType: 'rss',
+        candidates: [
+          makePreviewCandidate({
+            url: 'https://news.example.com/paused.xml',
+            title: 'Paused Dispatch',
+            alreadySubscribed: true,
+            feedId: 'feed-paused-1',
+            enabled: false,
+            pollSuspendedReason: null,
+          }),
+          makePreviewCandidate({
+            url: 'https://news.example.com/retryable.xml',
+            title: 'Retryable Dispatch',
+            alreadySubscribed: true,
+            feedId: 'feed-retry-1',
+            enabled: true,
+            pollSuspendedReason: 'error_limit',
+          }),
+          makePreviewCandidate({
+            url: 'https://news.example.com/healthy.xml',
+            title: 'Healthy Dispatch',
+            alreadySubscribed: true,
+            feedId: 'feed-healthy-1',
+            enabled: true,
+            pollSuspendedReason: null,
+          }),
+        ],
+      }),
+    );
+
+    mounted = mount(FeedSubscriptionForm, {
+      target: env.container,
+      props: {
+        idPrefix: 'handoff-feed',
+        onCancel,
+      },
     });
+    flushSync();
+
+    const urlInput = env.document.getElementById(
+      'handoff-feed-url',
+    ) as HTMLInputElement;
+    setInputValue(urlInput, 'https://news.example.com');
+    flushSync();
+
+    const form = env.container.querySelector('form') as HTMLFormElement;
+    form.dispatchEvent(
+      new Event('submit', { bubbles: true, cancelable: true }),
+    );
     await vi.waitFor(() => {
       flushSync();
-      const remainingResume = Array.from(
-        env.container.querySelectorAll<HTMLButtonElement>('button'),
-      ).find((b) => b.textContent?.trim() === 'Resume');
-      expect(remainingResume).toBeUndefined();
+      expect(env.container.textContent).toContain('Manage feed');
     });
+
+    const resumeBtn = Array.from(
+      env.container.querySelectorAll<HTMLButtonElement>('button'),
+    ).find((b) => b.textContent?.trim() === 'Resume');
+    expect(resumeBtn).toBeUndefined();
+
+    expect(env.container.textContent).toContain(
+      'Polling is paused for this feed. Manage the feed to resume updates.',
+    );
+    expect(env.container.textContent).toContain(
+      'Polling is paused after repeated fetch errors. Manage the feed to resume updates.',
+    );
+
+    const links = Array.from(
+      env.container.querySelectorAll<HTMLAnchorElement>('a'),
+    );
+    const managePaused = links.find(
+      (a) =>
+        a.textContent?.trim() === 'Manage feed' &&
+        a.getAttribute('href') === '/feeds/feed-paused-1',
+    );
+    const manageRetryable = links.find(
+      (a) =>
+        a.textContent?.trim() === 'Manage feed' &&
+        a.getAttribute('href') === '/feeds/feed-retry-1',
+    );
+    const openHealthy = links.find(
+      (a) =>
+        a.textContent?.trim() === 'Open feed' &&
+        a.getAttribute('href') === '/feeds/feed-healthy-1',
+    );
+
+    expect(managePaused).toBeTruthy();
+    expect(manageRetryable).toBeTruthy();
+    expect(openHealthy).toBeTruthy();
+
+    managePaused!.click();
+    manageRetryable!.click();
+    openHealthy!.click();
+    expect(onCancel).toHaveBeenCalledTimes(3);
+    expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledTimes(1);
   });
 });

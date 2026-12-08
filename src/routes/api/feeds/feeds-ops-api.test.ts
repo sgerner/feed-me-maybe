@@ -6108,4 +6108,93 @@ describe('feed settings, refresh, and batch APIs', () => {
       { id: 'batch-err-limit', poll_suspended_reason: null },
     ]);
   });
+
+  it('preserves poll_suspended_reason and pendingRedirectUrl on standalone PATCH enabled: true for config-suspended feeds', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { PATCH } = await import('./[id]/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    const dupMetadata = JSON.stringify({
+      pendingRedirectUrl: 'https://canonical.example/rss.xml',
+    });
+    const authMetadata = JSON.stringify({
+      pendingRedirectUrl: 'https://moved-auth.example/feed.xml',
+    });
+
+    db.prepare(
+      `INSERT INTO feeds (
+         id, url, title, enabled, error_count, poll_suspended_reason,
+         last_http_status, last_error, last_fetch_status, source_metadata,
+         created_at, updated_at
+       ) VALUES
+         ('cfg-dup-enabled', 'https://dup-en.example/rss', 'Dup Enabled', 1, 1, 'duplicate_redirect', 308, 'Duplicate redirect', 'error', ?, ?, ?),
+         ('cfg-auth-paused', 'https://auth-paused.example/rss', 'Auth Paused', 0, 1, 'auth_redirect', 301, 'Cross-origin redirect', 'error', ?, ?, ?),
+         ('cfg-gone-enabled', 'https://gone-en.example/rss', 'Gone Enabled', 1, 1, 'gone_410', 410, 'HTTP 410 Gone', 'error', '{}', ?, ?),
+         ('cfg-creds-enabled', 'https://creds-en.example/rss', 'Creds Enabled', 1, 0, 'credentials_unreadable', NULL, 'Stored credentials unreadable', 'error', '{}', ?, ?)`,
+    ).run(dupMetadata, now, now, authMetadata, now, now, now, now, now, now);
+
+    fetcherMocks.fetchFeed.mockClear();
+
+    for (const feedId of [
+      'cfg-dup-enabled',
+      'cfg-auth-paused',
+      'cfg-gone-enabled',
+      'cfg-creds-enabled',
+    ]) {
+      const res = await PATCH(
+        requestEvent('PATCH', { enabled: true }, { id: feedId }),
+      );
+      expect(res.status).toBe(200);
+    }
+
+    expect(fetcherMocks.fetchFeed).not.toHaveBeenCalled();
+
+    const rows = db
+      .prepare(
+        `SELECT id, enabled, poll_suspended_reason, source_metadata
+         FROM feeds
+         WHERE id IN ('cfg-dup-enabled', 'cfg-auth-paused', 'cfg-gone-enabled', 'cfg-creds-enabled')
+         ORDER BY id`,
+      )
+      .all();
+
+    expect(rows).toEqual([
+      {
+        id: 'cfg-auth-paused',
+        enabled: 1,
+        poll_suspended_reason: 'auth_redirect',
+        source_metadata: authMetadata,
+      },
+      {
+        id: 'cfg-creds-enabled',
+        enabled: 1,
+        poll_suspended_reason: 'credentials_unreadable',
+        source_metadata: '{}',
+      },
+      {
+        id: 'cfg-dup-enabled',
+        enabled: 1,
+        poll_suspended_reason: 'duplicate_redirect',
+        source_metadata: dupMetadata,
+      },
+      {
+        id: 'cfg-gone-enabled',
+        enabled: 1,
+        poll_suspended_reason: 'gone_410',
+        source_metadata: '{}',
+      },
+    ]);
+
+    const queuedFetches = db
+      .prepare(
+        `SELECT COUNT(*) FROM jobs
+         WHERE type = 'feed_fetch'
+           AND status = 'queued'
+           AND json_extract(payload, '$.feedId') IN ('cfg-dup-enabled', 'cfg-auth-paused', 'cfg-gone-enabled', 'cfg-creds-enabled')`,
+      )
+      .pluck()
+      .get();
+    expect(queuedFetches).toBe(0);
+  });
 });

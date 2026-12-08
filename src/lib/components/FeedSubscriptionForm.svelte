@@ -27,6 +27,7 @@
     type FeedPreviewFormat,
     type FeedPreviewResponse,
   } from '#lib/feed-preview.ts';
+  import { isConfigSuspendedReason } from '#lib/redirect-banner.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
 
   export type DiscoveredCandidateOption = {
@@ -109,7 +110,6 @@
   let feedCategory = $state('');
   let openMode = $state('');
   let useProxy = $state(false);
-  let resumingFeedId = $state<string | null>(null);
   let showAuthOptions = $state(false);
   let showExtractionOptions = $state(false);
   let authUsername = $state('');
@@ -939,92 +939,112 @@
     await confirmSubscription();
   }
 
-  async function resumeSubscribedFeed(candidate: FeedPreviewCandidate) {
-    if (!candidate.feedId || formDisabled || resumingFeedId !== null) return;
-    resumingFeedId = candidate.feedId;
-    feedError = '';
-    try {
-      const response = await fetchWithCsrf(`/api/feeds/${candidate.feedId}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ enabled: true }),
-        timeoutMs: null,
-      });
-      if (response.status === 401) {
-        await redirectToLoginOnUnauthorized();
-        return;
-      }
-      const payload = (await response.json().catch(() => null)) as {
-        error?: string;
-      } | null;
-      if (!response.ok) {
-        if (!unmounted) {
-          feedError = payload?.error || 'Failed to resume feed';
-        }
-        return;
-      }
-      if (!unmounted) {
-        candidates = candidates.map((entry) =>
-          entry.feedId === candidate.feedId
-            ? { ...entry, enabled: true, pollSuspendedReason: null }
-            : entry,
-        );
-        addToast(`Resumed ${candidate.title}`, 'success');
-      }
-    } catch {
-      if (!unmounted) {
-        feedError =
-          'Failed to resume feed. Check your connection and try again.';
-      }
-    } finally {
-      if (!unmounted) {
-        resumingFeedId = null;
-      }
+  function getSubscribedRecoveryNotice(
+    candidate: FeedPreviewCandidate,
+  ): string {
+    const reason = candidate.pollSuspendedReason?.trim() ?? '';
+    if (reason === 'credentials_unreadable') {
+      return 'Polling is paused because stored credentials cannot be read. Update settings to resume.';
     }
+    if (reason === 'duplicate_redirect') {
+      return 'Polling is paused because this feed redirects to another subscription. Update settings to resolve.';
+    }
+    if (reason === 'auth_redirect') {
+      return 'Polling is paused because this feed redirected to a different host. Review settings to resume.';
+    }
+    if (reason === 'gone_410') {
+      return 'Polling is paused because this feed returned HTTP 410 Gone. Update the URL in settings to resume.';
+    }
+    if (isConfigSuspendedReason(reason)) {
+      return 'Polling is paused and needs attention in feed settings to resume.';
+    }
+    if (candidate.enabled === false) {
+      return 'Polling is paused for this feed. Manage the feed to resume updates.';
+    }
+    return 'Polling is paused after repeated fetch errors. Manage the feed to resume updates.';
   }
 </script>
 
 {#snippet subscribedCandidateActions(candidate: FeedPreviewCandidate)}
   {#if candidate.alreadySubscribed && candidate.feedId}
+    {@const isConfigSuspended = isConfigSuspendedReason(
+      candidate.pollSuspendedReason,
+    )}
     {@const isPaused = candidate.enabled === false}
-    {@const isSuspended = Boolean(candidate.pollSuspendedReason)}
-    {@const canResume = isPaused || isSuspended}
-    {@const isResuming = resumingFeedId === candidate.feedId}
-    <div class="mt-2 flex flex-wrap items-center gap-2">
-      {#if isPaused}
-        <span
-          class="rounded-sm bg-white/10 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-surface-300"
-        >
-          Paused
-        </span>
-      {:else if isSuspended}
-        <span
-          class="rounded-sm bg-warning-500/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-warning-300"
-        >
-          Suspended
-        </span>
-      {/if}
-      <a
-        href="/feeds/{candidate.feedId}"
-        onclick={() => {
-          onCancel?.();
-        }}
-        class="inline-flex items-center rounded-sm border border-white/15 bg-white/8 px-2 py-1 text-xs font-medium text-primary-200 transition hover:border-primary-400/50 hover:bg-primary-500/15 hover:text-primary-100"
+    {@const isSuspended = Boolean(candidate.pollSuspendedReason?.trim())}
+    {#if isConfigSuspended || isPaused || isSuspended}
+      <div
+        role="status"
+        class="mt-2.5 space-y-2 rounded-sm border border-warning-500/35 bg-warning-500/12 p-2.5 text-xs text-warning-200"
       >
-        Open feed
-      </a>
-      {#if canResume}
-        <button
-          type="button"
-          class="inline-flex items-center rounded-sm border border-warning-400/40 bg-warning-500/15 px-2 py-1 text-xs font-medium text-warning-200 transition hover:border-warning-400/60 hover:bg-warning-500/25 disabled:cursor-not-allowed disabled:opacity-60"
-          disabled={formDisabled || resumingFeedId !== null}
-          aria-busy={isResuming ? 'true' : undefined}
-          onclick={() => void resumeSubscribedFeed(candidate)}
+        <div class="flex items-start gap-2">
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            width="14"
+            height="14"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            class="mt-0.5 shrink-0 text-warning-300"
+            aria-hidden="true"
+          >
+            <path
+              d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"
+            />
+            <path d="M12 9v4" />
+            <path d="M12 17h.01" />
+          </svg>
+          <p class="leading-snug">
+            {getSubscribedRecoveryNotice(candidate)}
+          </p>
+        </div>
+        <div class="flex flex-wrap items-center gap-3 pl-5">
+          {#if isConfigSuspended}
+            <a
+              href="/feeds/{candidate.feedId}?settings=1"
+              onclick={() => {
+                onCancel?.();
+              }}
+              class="inline-flex items-center rounded-sm border border-warning-400/50 bg-warning-500/15 px-2.5 py-1 text-xs font-medium text-warning-100 transition hover:border-warning-400/70 hover:bg-warning-500/25"
+            >
+              Open feed settings
+            </a>
+            <a
+              href="/feeds/{candidate.feedId}"
+              onclick={() => {
+                onCancel?.();
+              }}
+              class="text-xs font-medium text-warning-200/85 underline-offset-2 transition hover:text-warning-100 hover:underline"
+            >
+              Open feed
+            </a>
+          {:else}
+            <a
+              href="/feeds/{candidate.feedId}"
+              onclick={() => {
+                onCancel?.();
+              }}
+              class="inline-flex items-center rounded-sm border border-warning-400/50 bg-warning-500/15 px-2.5 py-1 text-xs font-medium text-warning-100 transition hover:border-warning-400/70 hover:bg-warning-500/25"
+            >
+              Manage feed
+            </a>
+          {/if}
+        </div>
+      </div>
+    {:else}
+      <div class="mt-2 flex flex-wrap items-center gap-2">
+        <a
+          href="/feeds/{candidate.feedId}"
+          onclick={() => {
+            onCancel?.();
+          }}
+          class="inline-flex items-center rounded-sm border border-white/15 bg-white/8 px-2 py-1 text-xs font-medium text-primary-200 transition hover:border-primary-400/50 hover:bg-primary-500/15 hover:text-primary-100"
         >
-          {isResuming ? 'Resuming…' : 'Resume'}
-        </button>
-      {/if}
-    </div>
+          Open feed
+        </a>
+      </div>
+    {/if}
   {/if}
 {/snippet}
 

@@ -5,6 +5,7 @@ import { validatePublicUrl } from '#lib/server/network.ts';
 import {
   clearPendingRedirectMetadata,
   extractPendingRedirectUrlFromMetadata,
+  isConfigSuspendedReason,
 } from '#lib/redirect-banner.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import { isArticleOpenMode } from '#lib/constants/article-open-modes.ts';
@@ -150,8 +151,12 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   let cssSelectorChanged = false;
   let removeSelectorChanged = false;
   let reloadArticles = false;
+  let isStandaloneEnable = false;
   let reEnabled = false;
   let resumedSuspended = false;
+  const existingConfigSuspended = isConfigSuspendedReason(
+    existing.poll_suspended_reason,
+  );
   let pollIntervalChanged = false;
   const discover = body.discover !== false;
   const candidateTitle =
@@ -200,13 +205,14 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       );
     }
     nextEnabled = body.enabled;
-    const isStandaloneEnable =
+    isStandaloneEnable =
       body.enabled && Object.keys(body).every((key) => key === 'enabled');
     reEnabled = body.enabled && !existing.enabled;
     resumedSuspended =
       isStandaloneEnable &&
       Boolean(existing.enabled) &&
-      Boolean(existing.poll_suspended_reason?.trim());
+      Boolean(existing.poll_suspended_reason?.trim()) &&
+      !existingConfigSuspended;
     updates.push('enabled = ?');
     values.push(body.enabled ? 1 : 0);
   }
@@ -1121,9 +1127,12 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
 
   const recoveredUnreadableSuspension =
     !unreadableAfterPatchError &&
-    existing.poll_suspended_reason === CREDENTIALS_UNREADABLE_SUSPENDED_REASON;
+    existing.poll_suspended_reason ===
+      CREDENTIALS_UNREADABLE_SUSPENDED_REASON &&
+    !isStandaloneEnable;
   const canClearSuspensionWithoutUrlChange =
     !unreadableAfterPatchError &&
+    !(isStandaloneEnable && existingConfigSuspended) &&
     (reEnabled ||
       resumedSuspended ||
       recoveredUnreadableSuspension ||
@@ -1323,7 +1332,11 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           }
         } else if (!unreadableAfterPatchError) {
           if (reEnabled && nextEnabled) {
-            reconcileResumedFeeds([params.id], { now, db });
+            reconcileResumedFeeds([params.id], {
+              now,
+              db,
+              enqueueFetch: !(isStandaloneEnable && existingConfigSuspended),
+            });
           } else if (
             canClearSuspensionWithoutUrlChange &&
             nextEnabled &&
