@@ -36,7 +36,6 @@
   } from '#lib/utils/keyboard-shortcuts.ts';
   import {
     applyMutationToArticle,
-    applyMutationToCachedArticle,
     cacheArticles,
     cacheDigest,
     enqueueOfflineMutation,
@@ -1719,12 +1718,13 @@
                           })
                         : toOfflineSnapshot(targetArticle);
 
-      const triageResult = await executeArticleTriage({
+      await executeArticleTriage({
         articleId,
         action,
         scope,
         visibleArticleIds,
         cacheSnapshot,
+        previousSnapshot: previousOfflineSnapshot,
         onUndo: () => {
           void cacheArticles(scope, [previousOfflineSnapshot]).catch(
             () => undefined,
@@ -1767,13 +1767,6 @@
         }
       }
       void reconcileCachedDigestsInStore(scope).catch(() => undefined);
-      if (triageResult.mode === 'online' && cacheSnapshot) {
-        void applyMutationToCachedArticle(
-          scope,
-          articleId,
-          action === 'save' ? 'save' : 'thumbs_up',
-        ).catch(() => undefined);
-      }
     } catch (err) {
       digest = previousDigest;
       if (wasFocusedOnRemovedArticle) {
