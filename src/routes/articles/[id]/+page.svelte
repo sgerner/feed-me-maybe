@@ -106,7 +106,11 @@
     markSessionExpired,
     subscribeSessionAuth,
   } from '#lib/client/auth.ts';
-  import { openUrlInBackgroundTab } from '#lib/client/article-card.ts';
+  import {
+    hasSelectedText,
+    isViewportZoomed,
+    openUrlInBackgroundTab,
+  } from '#lib/client/article-card.ts';
   import { shouldRecordArticleOpen } from '#lib/client/open-article.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
@@ -5874,6 +5878,9 @@
 
   let touchStartX: number | null = null;
   let touchStartY: number | null = null;
+  let swipePointerId: number | null = null;
+  let swipeActivePointerIds: number[] = [];
+  let swipeMultiPointerLocked = false;
   let swipeOffsetX = $state(0);
   const SWIPE_ACTION_THRESHOLD = 88;
   const SWIPE_LONG_LEFT_THRESHOLD = 168;
@@ -5885,7 +5892,7 @@
     if (swipeOffsetX > SWIPE_ACTION_THRESHOLD) {
       return saved ? 'Release to Unsave' : 'Release to Save';
     }
-    if (swipeOffsetX < -SWIPE_LONG_LEFT_THRESHOLD) {
+    if (swipeOffsetX < -SWIPE_LONG_LEFT_THRESHOLD && !reactionsLocked) {
       return 'Release to Dislike & Hide';
     }
     if (swipeOffsetX < -SWIPE_ACTION_THRESHOLD) {
@@ -5894,43 +5901,207 @@
     return '';
   });
 
-  function isSwipeExcluded(target: EventTarget | null): boolean {
+  function getVisualViewport() {
+    return typeof window !== 'undefined' ? window.visualViewport : null;
+  }
+
+  function isHorizontallyScrollableElement(element: Element): boolean {
+    if (element.scrollWidth <= element.clientWidth + 1) return false;
+    const inlineOverflowX =
+      element instanceof HTMLElement ? element.style.overflowX : '';
+    const computedOverflowX =
+      typeof window !== 'undefined' &&
+      typeof window.getComputedStyle === 'function'
+        ? window.getComputedStyle(element).overflowX
+        : '';
+    const overflowX = (computedOverflowX || inlineOverflowX).trim();
+    if (
+      overflowX === 'auto' ||
+      overflowX === 'scroll' ||
+      overflowX === 'overlay'
+    ) {
+      return true;
+    }
+    if (overflowX === 'hidden' || overflowX === 'clip') {
+      return false;
+    }
     return (
-      target instanceof Element &&
-      Boolean(target.closest(SWIPE_EXCLUDED_SELECTOR))
+      element.classList.contains('overflow-x-auto') ||
+      element.classList.contains('overflow-x-scroll')
     );
   }
 
-  function resetSwipeState() {
-    touchStartX = null;
-    touchStartY = null;
-    swipeOffsetX = 0;
+  function hasHorizontallyScrollableAncestor(
+    target: EventTarget | null,
+    boundary: EventTarget | null = null,
+  ): boolean {
+    const startEl =
+      target instanceof Element
+        ? target
+        : target instanceof Node
+          ? target.parentElement
+          : null;
+    const boundaryEl = boundary instanceof Element ? boundary : null;
+    let current: Element | null = startEl;
+    while (current && current !== boundaryEl) {
+      if (isHorizontallyScrollableElement(current)) {
+        return true;
+      }
+      current = current.parentElement;
+    }
+    return false;
   }
 
+  function isSwipeExcluded(
+    target: EventTarget | null,
+    boundary: EventTarget | null = null,
+  ): boolean {
+    const element =
+      target instanceof Element
+        ? target
+        : target instanceof Node
+          ? target.parentElement
+          : null;
+    if (!element) return false;
+    if (element.closest(SWIPE_EXCLUDED_SELECTOR)) return true;
+    return hasHorizontallyScrollableAncestor(element, boundary);
+  }
+
+  function trackSwipeActivePointer(event: PointerEvent) {
+    if (event.pointerType === 'mouse') return;
+    if (
+      typeof event.pointerId === 'number' &&
+      !swipeActivePointerIds.includes(event.pointerId)
+    ) {
+      swipeActivePointerIds.push(event.pointerId);
+    }
+  }
+
+  function removeSwipeActivePointer(pointerId: number) {
+    if (typeof pointerId !== 'number') return;
+    swipeActivePointerIds = swipeActivePointerIds.filter(
+      (id) => id !== pointerId,
+    );
+    if (swipeActivePointerIds.length === 0) {
+      swipeMultiPointerLocked = false;
+    }
+  }
+
+  function resetSwipeState(clearPointers = false) {
+    touchStartX = null;
+    touchStartY = null;
+    swipePointerId = null;
+    swipeOffsetX = 0;
+    if (clearPointers) {
+      swipeActivePointerIds = [];
+      swipeMultiPointerLocked = false;
+    }
+  }
+
+  function handleWindowSwipePointerDown(e: PointerEvent) {
+    if (e.pointerType === 'mouse') return;
+    trackSwipeActivePointer(e);
+    if (!e.isPrimary || swipeActivePointerIds.length > 1) {
+      swipeMultiPointerLocked = true;
+      resetSwipeState();
+    }
+  }
+
+  function handleWindowSwipePointerUp(e: PointerEvent) {
+    if (e.pointerType === 'mouse') return;
+    const wasTracked =
+      swipePointerId !== null && e.pointerId === swipePointerId;
+    removeSwipeActivePointer(e.pointerId);
+    if (wasTracked) {
+      resetSwipeState();
+    }
+  }
+
+  function handleWindowSwipePointerCancel(e: PointerEvent) {
+    if (e.pointerType === 'mouse') return;
+    removeSwipeActivePointer(e.pointerId);
+    resetSwipeState();
+  }
+
+  $effect(() => {
+    if (typeof window === 'undefined') return;
+    window.addEventListener('pointerdown', handleWindowSwipePointerDown, true);
+    window.addEventListener('pointerup', handleWindowSwipePointerUp);
+    window.addEventListener('pointercancel', handleWindowSwipePointerCancel);
+    return () => {
+      window.removeEventListener(
+        'pointerdown',
+        handleWindowSwipePointerDown,
+        true,
+      );
+      window.removeEventListener('pointerup', handleWindowSwipePointerUp);
+      window.removeEventListener(
+        'pointercancel',
+        handleWindowSwipePointerCancel,
+      );
+      resetSwipeState(true);
+    };
+  });
+
   function handlePointerDown(e: PointerEvent) {
+    if (e.pointerType !== 'mouse') {
+      trackSwipeActivePointer(e);
+      if (!e.isPrimary || swipeActivePointerIds.length > 1) {
+        swipeMultiPointerLocked = true;
+        resetSwipeState();
+        return;
+      }
+    }
     if (
       isEmbeddedMode ||
       lightboxOpen ||
       readerMoreOpen ||
       e.pointerType === 'mouse' ||
       !e.isPrimary ||
-      isSwipeExcluded(e.target)
-    )
+      swipeMultiPointerLocked ||
+      isViewportZoomed(getVisualViewport()) ||
+      isSwipeExcluded(e.target, e.currentTarget)
+    ) {
+      resetSwipeState();
       return;
+    }
     touchStartX = e.clientX;
     touchStartY = e.clientY;
+    swipePointerId = e.pointerId;
     swipeOffsetX = 0;
   }
 
   function handlePointerMove(e: PointerEvent) {
-    if (!e.isPrimary || touchStartX === null || touchStartY === null) return;
+    if (e.pointerType !== 'mouse') {
+      if (
+        !e.isPrimary ||
+        swipeMultiPointerLocked ||
+        swipeActivePointerIds.length > 1
+      ) {
+        swipeMultiPointerLocked = true;
+        resetSwipeState();
+        return;
+      }
+    }
+    if (
+      !e.isPrimary ||
+      touchStartX === null ||
+      touchStartY === null ||
+      (swipePointerId !== null && e.pointerId !== swipePointerId)
+    ) {
+      return;
+    }
+    if (isViewportZoomed(getVisualViewport())) {
+      resetSwipeState();
+      return;
+    }
     const dx = e.clientX - touchStartX;
     const dy = e.clientY - touchStartY;
     if (
       Math.abs(dy) > SWIPE_MAX_VERTICAL_DRIFT ||
       Math.abs(dy) > Math.abs(dx)
     ) {
-      swipeOffsetX = 0;
+      resetSwipeState();
       return;
     }
     if (Math.abs(dx) > 24 && Math.abs(dx) > Math.abs(dy) * 2) {
@@ -5941,20 +6112,55 @@
   }
 
   function handlePointerUp(e: PointerEvent) {
-    if (!e.isPrimary || touchStartX === null || touchStartY === null) return;
+    const locked = swipeMultiPointerLocked;
+    const trackedPointerId = swipePointerId;
+    if (e.pointerType !== 'mouse') {
+      removeSwipeActivePointer(e.pointerId);
+    }
+    if (
+      !e.isPrimary ||
+      locked ||
+      touchStartX === null ||
+      touchStartY === null ||
+      (trackedPointerId !== null && e.pointerId !== trackedPointerId)
+    ) {
+      if (locked || e.pointerId === trackedPointerId) {
+        resetSwipeState();
+      }
+      return;
+    }
     const dx = e.clientX - touchStartX;
     const dy = e.clientY - touchStartY;
     resetSwipeState();
 
-    if (isSwipeExcluded(e.target)) return;
+    if (isViewportZoomed(getVisualViewport())) return;
+    if (
+      typeof window !== 'undefined' &&
+      typeof window.getSelection === 'function' &&
+      hasSelectedText(window.getSelection())
+    ) {
+      return;
+    }
+    if (isSwipeExcluded(e.target, e.currentTarget)) return;
     if (
       Math.abs(dy) <= SWIPE_MAX_VERTICAL_DRIFT &&
       Math.abs(dx) > Math.abs(dy) * 2
     ) {
-      if (dx < -SWIPE_LONG_LEFT_THRESHOLD) void interact('thumbs_down');
-      else if (dx < -SWIPE_ACTION_THRESHOLD) void interact('hide');
-      else if (dx > SWIPE_ACTION_THRESHOLD) void interact('save');
+      if (dx < -SWIPE_LONG_LEFT_THRESHOLD && !reactionsLocked) {
+        void interact('thumbs_down');
+      } else if (dx < -SWIPE_ACTION_THRESHOLD) {
+        void interact('hide');
+      } else if (dx > SWIPE_ACTION_THRESHOLD) {
+        void interact('save');
+      }
     }
+  }
+
+  function handlePointerCancel(e: PointerEvent) {
+    if (e.pointerType !== 'mouse') {
+      removeSwipeActivePointer(e.pointerId);
+    }
+    resetSwipeState();
   }
 </script>
 
@@ -6074,7 +6280,7 @@
       onpointerdown={handlePointerDown}
       onpointermove={handlePointerMove}
       onpointerup={handlePointerUp}
-      onpointercancel={resetSwipeState}
+      onpointercancel={handlePointerCancel}
     >
       {#if swipeHintLabel}
         <div

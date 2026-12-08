@@ -9,6 +9,7 @@ import {
   isBrokenThumbnailElement,
   isCardControlTarget,
   isCardLinkTarget,
+  isViewportZoomed,
   MIN_OVERFLOW_MENU_MAX_HEIGHT_PX,
   openUrlInBackgroundTab,
   resolveCardBodyClickAction,
@@ -19,6 +20,7 @@ import {
   shouldPreventCardBodyMiddleMouseDown,
   shouldShowCardThumbnail,
   shouldStartCardSwipe,
+  VIEWPORT_ZOOM_SCALE_THRESHOLD,
 } from './article-card';
 
 function makeTarget(matchingSelectors: readonly string[] = []) {
@@ -91,6 +93,55 @@ describe('shouldStartCardSwipe and target guards', () => {
         pointerType: 'touch',
         target: textNodeInsideButton,
       }),
+    ).toBe(false);
+  });
+
+  it('detects zoomed viewports above VIEWPORT_ZOOM_SCALE_THRESHOLD and blocks card swipe start when zoomed', () => {
+    const bodyTarget = makeTarget();
+
+    expect(VIEWPORT_ZOOM_SCALE_THRESHOLD).toBe(1.02);
+    expect(isViewportZoomed(null)).toBe(false);
+    expect(isViewportZoomed(undefined)).toBe(false);
+    expect(isViewportZoomed({ scale: 1 })).toBe(false);
+    expect(isViewportZoomed({ scale: 1.02 })).toBe(false);
+    expect(isViewportZoomed({ scale: Number.NaN })).toBe(false);
+    expect(isViewportZoomed({ scale: 1.03 })).toBe(true);
+    expect(isViewportZoomed({ scale: 1.85 })).toBe(true);
+
+    expect(
+      shouldStartCardSwipe(
+        {
+          isPrimary: true,
+          pointerType: 'touch',
+          button: 0,
+          target: bodyTarget,
+        },
+        { scale: 1 },
+      ),
+    ).toBe(true);
+
+    expect(
+      shouldStartCardSwipe(
+        {
+          isPrimary: true,
+          pointerType: 'touch',
+          button: 0,
+          target: bodyTarget,
+        },
+        { scale: 1.02 },
+      ),
+    ).toBe(true);
+
+    expect(
+      shouldStartCardSwipe(
+        {
+          isPrimary: true,
+          pointerType: 'touch',
+          button: 0,
+          target: bodyTarget,
+        },
+        { scale: 1.5 },
+      ),
     ).toBe(false);
   });
 });

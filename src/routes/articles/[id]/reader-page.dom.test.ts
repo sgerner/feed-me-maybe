@@ -3279,4 +3279,303 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     await flushUi();
     expect(gotoMock).toHaveBeenCalledWith('/feeds/feed-77');
   });
+
+  it('guards reader swipes against zoom, multi-touch, curved vertical scrolls, text selection, overflowing prose, and reactionsLocked while preserving normal single-finger swipes', async () => {
+    const { target, window, Event, fetchMock, flushUi } = await mountReaderPage(
+      {
+        content: '<p id="reader-body-para">Readable article paragraph.</p>',
+      },
+    );
+
+    let viewportScale = 1;
+    Object.defineProperty(window, 'visualViewport', {
+      configurable: true,
+      get: () => ({ scale: viewportScale }),
+    });
+
+    let selectedText = '';
+    Object.defineProperty(window, 'getSelection', {
+      configurable: true,
+      value: () => ({
+        isCollapsed: selectedText.length === 0,
+        rangeCount: selectedText.length > 0 ? 1 : 0,
+        toString: () => selectedText,
+      }),
+    });
+
+    const articleEl = target.querySelector(
+      'article.reader-article',
+    ) as HTMLElement;
+    const proseEl = articleEl.querySelector('.prose') as HTMLElement;
+    const paraEl = proseEl?.querySelector('p') as HTMLElement;
+    expect(articleEl).not.toBeNull();
+    expect(proseEl).not.toBeNull();
+    expect(paraEl).not.toBeNull();
+
+    let proseScrollWidth = 320;
+    const proseClientWidth = 320;
+    Object.defineProperty(proseEl, 'scrollWidth', {
+      configurable: true,
+      get: () => proseScrollWidth,
+    });
+    Object.defineProperty(proseEl, 'clientWidth', {
+      configurable: true,
+      get: () => proseClientWidth,
+    });
+
+    const dispatchPointer = (
+      el: EventTarget,
+      type: 'pointerdown' | 'pointermove' | 'pointerup' | 'pointercancel',
+      props: {
+        pointerId: number;
+        isPrimary: boolean;
+        clientX: number;
+        clientY: number;
+        pointerType?: string;
+        button?: number;
+      },
+    ) => {
+      const ev = Object.assign(
+        new Event(type, { bubbles: true, cancelable: true }),
+        {
+          pointerType: 'touch',
+          button: 0,
+          ...props,
+        },
+      );
+      el.dispatchEvent(ev);
+    };
+
+    const getInteractActions = () =>
+      fetchMock.mock.calls
+        .filter(([url]) => String(url).includes('/api/article-state'))
+        .map(([, init]) => {
+          const parsed = JSON.parse(
+            String((init as RequestInit | undefined)?.body ?? '{}'),
+          ) as { action?: string };
+          return parsed.action ?? '';
+        });
+
+    fetchMock.mockClear();
+
+    // 1. Zoomed viewport (scale = 1.6 > 1.02) blocks reader swipes
+    viewportScale = 1.6;
+    dispatchPointer(paraEl, 'pointerdown', {
+      pointerId: 1,
+      isPrimary: true,
+      clientX: 40,
+      clientY: 120,
+    });
+    dispatchPointer(paraEl, 'pointermove', {
+      pointerId: 1,
+      isPrimary: true,
+      clientX: 200,
+      clientY: 124,
+    });
+    await flushUi();
+    expect(articleEl.textContent).not.toContain('Release to Save');
+    dispatchPointer(paraEl, 'pointerup', {
+      pointerId: 1,
+      isPrimary: true,
+      clientX: 200,
+      clientY: 124,
+    });
+    await flushUi();
+    expect(getInteractActions()).toEqual([]);
+
+    // 2. Multi-touch pinch (secondary pointer on window) cancels reader swipe until all fingers lift
+    viewportScale = 1;
+    dispatchPointer(paraEl, 'pointerdown', {
+      pointerId: 2,
+      isPrimary: true,
+      clientX: 40,
+      clientY: 120,
+    });
+    dispatchPointer(paraEl, 'pointermove', {
+      pointerId: 2,
+      isPrimary: true,
+      clientX: 160,
+      clientY: 124,
+    });
+    await flushUi();
+    expect(articleEl.textContent).toContain('Release to Save');
+
+    dispatchPointer(window, 'pointerdown', {
+      pointerId: 3,
+      isPrimary: false,
+      clientX: 260,
+      clientY: 220,
+    });
+    await flushUi();
+    expect(articleEl.textContent).not.toContain('Release to Save');
+
+    dispatchPointer(window, 'pointerup', {
+      pointerId: 3,
+      isPrimary: false,
+      clientX: 265,
+      clientY: 222,
+    });
+    dispatchPointer(paraEl, 'pointerup', {
+      pointerId: 2,
+      isPrimary: true,
+      clientX: 210,
+      clientY: 124,
+    });
+    await flushUi();
+    expect(getInteractActions()).toEqual([]);
+
+    // 3. Curved vertical scroll resets start coordinates so curving horizontally on lift does not fire hide
+    dispatchPointer(paraEl, 'pointerdown', {
+      pointerId: 4,
+      isPrimary: true,
+      clientX: 220,
+      clientY: 100,
+    });
+    dispatchPointer(paraEl, 'pointermove', {
+      pointerId: 4,
+      isPrimary: true,
+      clientX: 214,
+      clientY: 190,
+    });
+    dispatchPointer(paraEl, 'pointermove', {
+      pointerId: 4,
+      isPrimary: true,
+      clientX: 80,
+      clientY: 112,
+    });
+    dispatchPointer(paraEl, 'pointerup', {
+      pointerId: 4,
+      isPrimary: true,
+      clientX: 80,
+      clientY: 112,
+    });
+    await flushUi();
+    expect(getInteractActions()).toEqual([]);
+
+    // 4. Active text selection aborts pointerup swipe action
+    selectedText = 'Readable article';
+    dispatchPointer(paraEl, 'pointerdown', {
+      pointerId: 5,
+      isPrimary: true,
+      clientX: 40,
+      clientY: 120,
+    });
+    dispatchPointer(paraEl, 'pointermove', {
+      pointerId: 5,
+      isPrimary: true,
+      clientX: 180,
+      clientY: 124,
+    });
+    dispatchPointer(paraEl, 'pointerup', {
+      pointerId: 5,
+      isPrimary: true,
+      clientX: 180,
+      clientY: 124,
+    });
+    await flushUi();
+    expect(getInteractActions()).toEqual([]);
+    selectedText = '';
+
+    // 5. Horizontally overflowing .prose container blocks swipes, while non-overflowing .prose allows them
+    proseScrollWidth = 640;
+    dispatchPointer(paraEl, 'pointerdown', {
+      pointerId: 6,
+      isPrimary: true,
+      clientX: 40,
+      clientY: 120,
+    });
+    dispatchPointer(paraEl, 'pointermove', {
+      pointerId: 6,
+      isPrimary: true,
+      clientX: 180,
+      clientY: 124,
+    });
+    dispatchPointer(paraEl, 'pointerup', {
+      pointerId: 6,
+      isPrimary: true,
+      clientX: 180,
+      clientY: 124,
+    });
+    await flushUi();
+    expect(getInteractActions()).toEqual([]);
+
+    // Restore non-overflowing .prose -> clean single-finger right swipe saves
+    proseScrollWidth = 320;
+    dispatchPointer(paraEl, 'pointerdown', {
+      pointerId: 7,
+      isPrimary: true,
+      clientX: 40,
+      clientY: 120,
+    });
+    dispatchPointer(paraEl, 'pointermove', {
+      pointerId: 7,
+      isPrimary: true,
+      clientX: 180,
+      clientY: 124,
+    });
+    await flushUi();
+    expect(articleEl.textContent).toContain('Release to Save');
+    dispatchPointer(paraEl, 'pointerup', {
+      pointerId: 7,
+      isPrimary: true,
+      clientX: 180,
+      clientY: 124,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await flushUi();
+    expect(getInteractActions()).toEqual(['save']);
+
+    // 6. Clean long left swipe triggers thumbs_down when reactions are unlocked (which locks reactions)
+    fetchMock.mockClear();
+    dispatchPointer(paraEl, 'pointerdown', {
+      pointerId: 8,
+      isPrimary: true,
+      clientX: 280,
+      clientY: 120,
+    });
+    dispatchPointer(paraEl, 'pointermove', {
+      pointerId: 8,
+      isPrimary: true,
+      clientX: 80,
+      clientY: 124,
+    });
+    await flushUi();
+    expect(articleEl.textContent).toContain('Release to Dislike & Hide');
+    dispatchPointer(paraEl, 'pointerup', {
+      pointerId: 8,
+      isPrimary: true,
+      clientX: 80,
+      clientY: 124,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await flushUi();
+    expect(getInteractActions()).toEqual(['reject']);
+
+    // 7. With reactionsLocked (disliked), long left swipe shows Restore instead of Dislike & Hide and invokes hide (restore)
+    fetchMock.mockClear();
+    dispatchPointer(paraEl, 'pointerdown', {
+      pointerId: 9,
+      isPrimary: true,
+      clientX: 280,
+      clientY: 120,
+    });
+    dispatchPointer(paraEl, 'pointermove', {
+      pointerId: 9,
+      isPrimary: true,
+      clientX: 80,
+      clientY: 124,
+    });
+    await flushUi();
+    expect(articleEl.textContent).not.toContain('Release to Dislike & Hide');
+    expect(articleEl.textContent).toContain('Release to Restore');
+    dispatchPointer(paraEl, 'pointerup', {
+      pointerId: 9,
+      isPrimary: true,
+      clientX: 80,
+      clientY: 124,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await flushUi();
+    expect(getInteractActions()).toEqual(['restore']);
+  });
 });

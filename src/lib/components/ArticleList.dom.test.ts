@@ -1964,4 +1964,215 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
     await tick();
     expect(onSync).toHaveBeenCalledTimes(1);
   });
+
+  it('blocks card swipes when zoomed or multi-touch is active and recovers cleanly for subsequent single-finger swipes', async () => {
+    csrfMocks.fetchWithCsrf.mockReset();
+    csrfMocks.fetchWithCsrf.mockResolvedValue(
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    let viewportScale = 1;
+    Object.defineProperty(env.window, 'visualViewport', {
+      configurable: true,
+      get: () => ({ scale: viewportScale }),
+    });
+
+    mounted = mount(ArticleList, {
+      target: env.container,
+      props: {
+        articles: [
+          {
+            id: 'swipe-guard-1',
+            feed_id: 'feed-1',
+            feed_title: 'Swipe Feed',
+            title: 'Swipe Guard Article',
+            url: 'https://publisher.example.com/swipe-guard-1',
+            read: false,
+            saved: false,
+            hidden: false,
+          },
+        ],
+        showInfiniteScroll: false,
+      },
+    });
+    flushSync();
+
+    const card = env.container.querySelector(
+      '#article-swipe-guard-1',
+    ) as HTMLElement;
+    let capturedPointerId: number | null = null;
+    card.setPointerCapture = vi.fn((id: number) => {
+      capturedPointerId = id;
+    });
+    card.releasePointerCapture = vi.fn((id: number) => {
+      if (capturedPointerId === id) {
+        capturedPointerId = null;
+      }
+    });
+    card.hasPointerCapture = vi.fn((id: number) => capturedPointerId === id);
+
+    const dispatchPointer = (
+      targetEl: EventTarget,
+      type: 'pointerdown' | 'pointermove' | 'pointerup' | 'pointercancel',
+      props: {
+        pointerId: number;
+        isPrimary: boolean;
+        clientX: number;
+        clientY: number;
+        pointerType?: string;
+        button?: number;
+      },
+    ) => {
+      const ev = Object.assign(
+        new env.window.Event(type, { bubbles: true, cancelable: true }),
+        {
+          pointerType: 'touch',
+          button: 0,
+          ...props,
+        },
+      );
+      targetEl.dispatchEvent(ev);
+      flushSync();
+    };
+
+    // 1. Zoomed viewport (scale = 1.6 > 1.02) blocks swipe start and actions
+    viewportScale = 1.6;
+    dispatchPointer(card, 'pointerdown', {
+      pointerId: 1,
+      isPrimary: true,
+      clientX: 40,
+      clientY: 100,
+    });
+    dispatchPointer(card, 'pointermove', {
+      pointerId: 1,
+      isPrimary: true,
+      clientX: 200,
+      clientY: 102,
+    });
+    expect(card.classList.contains('article-swiping')).toBe(false);
+    expect(card.getAttribute('style')).toContain('--swipe-offset: 0px');
+    dispatchPointer(card, 'pointerup', {
+      pointerId: 1,
+      isPrimary: true,
+      clientX: 200,
+      clientY: 102,
+    });
+    await tick();
+    expect(csrfMocks.fetchWithCsrf).not.toHaveBeenCalled();
+
+    // 2. Zooming in mid-swipe resets active swipe state, releases capture, and aborts action
+    viewportScale = 1;
+    dispatchPointer(card, 'pointerdown', {
+      pointerId: 2,
+      isPrimary: true,
+      clientX: 40,
+      clientY: 100,
+    });
+    dispatchPointer(card, 'pointermove', {
+      pointerId: 2,
+      isPrimary: true,
+      clientX: 140,
+      clientY: 102,
+    });
+    expect(card.classList.contains('article-swiping')).toBe(true);
+    expect(capturedPointerId).toBe(2);
+
+    viewportScale = 1.5;
+    dispatchPointer(card, 'pointermove', {
+      pointerId: 2,
+      isPrimary: true,
+      clientX: 200,
+      clientY: 102,
+    });
+    expect(card.classList.contains('article-swiping')).toBe(false);
+    expect(card.getAttribute('style')).toContain('--swipe-offset: 0px');
+    expect(card.releasePointerCapture).toHaveBeenCalledWith(2);
+    expect(capturedPointerId).toBeNull();
+    dispatchPointer(card, 'pointerup', {
+      pointerId: 2,
+      isPrimary: true,
+      clientX: 220,
+      clientY: 102,
+    });
+    await tick();
+    expect(csrfMocks.fetchWithCsrf).not.toHaveBeenCalled();
+
+    // 3. Secondary touch pointer landing outside the card cancels swipe & releases capture without firing actions
+    viewportScale = 1;
+    dispatchPointer(card, 'pointerdown', {
+      pointerId: 10,
+      isPrimary: true,
+      clientX: 40,
+      clientY: 100,
+    });
+    dispatchPointer(card, 'pointermove', {
+      pointerId: 10,
+      isPrimary: true,
+      clientX: 140,
+      clientY: 102,
+    });
+    expect(card.classList.contains('article-swiping')).toBe(true);
+    expect(capturedPointerId).toBe(10);
+
+    dispatchPointer(env.window, 'pointerdown', {
+      pointerId: 11,
+      isPrimary: false,
+      clientX: 240,
+      clientY: 220,
+    });
+    expect(card.classList.contains('article-swiping')).toBe(false);
+    expect(card.getAttribute('style')).toContain('--swipe-offset: 0px');
+    expect(card.releasePointerCapture).toHaveBeenCalledWith(10);
+    expect(capturedPointerId).toBeNull();
+
+    dispatchPointer(env.window, 'pointerup', {
+      pointerId: 11,
+      isPrimary: false,
+      clientX: 245,
+      clientY: 222,
+    });
+    dispatchPointer(card, 'pointerup', {
+      pointerId: 10,
+      isPrimary: true,
+      clientX: 220,
+      clientY: 102,
+    });
+    await tick();
+    expect(csrfMocks.fetchWithCsrf).not.toHaveBeenCalled();
+
+    // 4. Clean single-finger right swipe at 1.0 scale after all pointers lift triggers save
+    dispatchPointer(card, 'pointerdown', {
+      pointerId: 12,
+      isPrimary: true,
+      clientX: 40,
+      clientY: 100,
+    });
+    dispatchPointer(card, 'pointermove', {
+      pointerId: 12,
+      isPrimary: true,
+      clientX: 180,
+      clientY: 104,
+    });
+    expect(card.classList.contains('article-swiping')).toBe(true);
+    dispatchPointer(card, 'pointerup', {
+      pointerId: 12,
+      isPrimary: true,
+      clientX: 180,
+      clientY: 104,
+    });
+    await tick();
+
+    const stateCalls = csrfMocks.fetchWithCsrf.mock.calls.filter(([url]) =>
+      String(url).includes('/api/article-state'),
+    );
+    expect(stateCalls.length).toBe(1);
+    const body = JSON.parse(
+      String((stateCalls[0]?.[1] as RequestInit | undefined)?.body ?? '{}'),
+    ) as { articleId?: string; action?: string };
+    expect(body.articleId).toBe('swipe-guard-1');
+    expect(body.action).toBe('save');
+  });
 });

@@ -9,6 +9,7 @@ export const DEFAULT_DISMISS_SUPPRESS_TIMEOUT_MS = 500;
 export const DEFAULT_POST_POINTER_UP_WINDOW_MS = 100;
 export const DEFAULT_OVERFLOW_MENU_GAP_PX = 8;
 export const MIN_OVERFLOW_MENU_MAX_HEIGHT_PX = 58;
+export const VIEWPORT_ZOOM_SCALE_THRESHOLD = 1.02;
 
 type ElementLike = {
   closest?: (selector: string) => unknown;
@@ -23,6 +24,10 @@ export type SelectionLike = {
   isCollapsed?: boolean;
   rangeCount?: number;
   toString: () => string;
+};
+
+export type VisualViewportLike = {
+  scale?: number | null;
 };
 
 export type SwipePointerEventLike = {
@@ -135,13 +140,33 @@ export function isCardLinkTarget(target: unknown): boolean {
 }
 
 /**
- * Guards card swipe initiation so only primary touch/pen gestures outside
- * interactive controls begin tracking horizontal swipes (`mouse` is excluded).
+ * Returns `true` when the visual viewport is zoomed beyond the pinch-zoom
+ * scale tolerance (`1.02`).
  */
-export function shouldStartCardSwipe(event: SwipePointerEventLike): boolean {
+export function isViewportZoomed(
+  viewport: VisualViewportLike | null | undefined,
+): boolean {
+  const scale = viewport?.scale;
+  return (
+    typeof scale === 'number' &&
+    Number.isFinite(scale) &&
+    scale > VIEWPORT_ZOOM_SCALE_THRESHOLD
+  );
+}
+
+/**
+ * Guards card swipe initiation so only primary touch/pen gestures outside
+ * interactive controls begin tracking horizontal swipes (`mouse` and zoomed
+ * viewports are excluded).
+ */
+export function shouldStartCardSwipe(
+  event: SwipePointerEventLike,
+  viewport?: VisualViewportLike | null,
+): boolean {
   if (!event.isPrimary) return false;
   if (event.pointerType === 'mouse') return false;
   if (typeof event.button === 'number' && event.button !== 0) return false;
+  if (isViewportZoomed(viewport)) return false;
   if (isCardControlTarget(event.target)) return false;
   return true;
 }

@@ -81,6 +81,7 @@
     getOverflowFallbackMenuHeight,
     getThumbnailKey,
     isBrokenThumbnailElement,
+    isViewportZoomed,
     openUrlInBackgroundTab,
     resolveCardBodyClickAction,
     resolveCardLinkClickAction,
@@ -3686,6 +3687,13 @@
       onShortcut: handleShortcut,
     });
     const onWindowPointerDown = (event: PointerEvent) => {
+      if (event.pointerType !== 'mouse') {
+        trackActiveTouchPointer(event);
+        if (!event.isPrimary || activeTouchPointerIds.length > 1) {
+          multiPointerLocked = true;
+          resetCardSwipeState();
+        }
+      }
       const openMenus = Array.from(
         document.querySelectorAll<HTMLDetailsElement>(
           '[data-article-overflow][open]',
@@ -3703,10 +3711,22 @@
         clearClosedOverflowMenuState();
       }
     };
-    const onWindowPointerUp = () => {
+    const onWindowPointerUp = (event: PointerEvent) => {
+      if (event.pointerType !== 'mouse') {
+        removeActiveTouchPointer(event.pointerId);
+      }
       overflowDismissalGuard.handlePointerUp();
     };
-    const onWindowPointerCancel = () => {
+    const onWindowPointerCancel = (event: PointerEvent) => {
+      if (event.pointerType !== 'mouse') {
+        removeActiveTouchPointer(event.pointerId);
+        if (
+          activeSwipePointerId !== null &&
+          event.pointerId === activeSwipePointerId
+        ) {
+          resetCardSwipeState();
+        }
+      }
       overflowDismissalGuard.handlePointerCancel();
     };
     const onWindowClickCapture = (event: MouseEvent) => {
@@ -3972,6 +3992,9 @@
       }
       unregisterShortcuts?.();
       overflowDismissalGuard.reset();
+      activeTouchPointerIds = [];
+      multiPointerLocked = false;
+      resetCardSwipeState(false);
       window.removeEventListener('pointerdown', onWindowPointerDown, true);
       window.removeEventListener('pointerup', onWindowPointerUp, true);
       window.removeEventListener('pointercancel', onWindowPointerCancel, true);
@@ -4006,20 +4029,113 @@
   let activeSwipeId = $state<string | null>(null);
   let activeSwipeOffset = $state(0);
   let swipeDirection = $state<CardSwipeDirection>('none');
+  let activeSwipePointerId: number | null = null;
+  let activeSwipeElement: HTMLElement | null = null;
+  let activeTouchPointerIds: number[] = [];
+  let multiPointerLocked = false;
+
+  function getVisualViewport() {
+    return typeof window !== 'undefined' ? window.visualViewport : null;
+  }
+
+  function trackActiveTouchPointer(event: PointerEvent) {
+    if (event.pointerType === 'mouse') return;
+    if (
+      typeof event.pointerId === 'number' &&
+      !activeTouchPointerIds.includes(event.pointerId)
+    ) {
+      activeTouchPointerIds.push(event.pointerId);
+    }
+  }
+
+  function removeActiveTouchPointer(pointerId: number) {
+    if (typeof pointerId !== 'number') return;
+    activeTouchPointerIds = activeTouchPointerIds.filter(
+      (id) => id !== pointerId,
+    );
+    if (activeTouchPointerIds.length === 0) {
+      multiPointerLocked = false;
+    }
+  }
+
+  function releaseSwipePointerCapture(
+    target: HTMLElement | null,
+    pointerId: number | null,
+  ) {
+    if (!target || pointerId === null) return;
+    try {
+      if (target.hasPointerCapture?.(pointerId)) {
+        target.releasePointerCapture(pointerId);
+      }
+    } catch {
+      // Ignore if pointer already ended.
+    }
+  }
+
+  function resetCardSwipeState(releaseCapture = true) {
+    if (releaseCapture) {
+      releaseSwipePointerCapture(activeSwipeElement, activeSwipePointerId);
+    }
+    touchStartX = 0;
+    touchStartY = 0;
+    activeSwipeId = null;
+    activeSwipePointerId = null;
+    activeSwipeElement = null;
+    swipeDirection = 'none';
+    activeSwipeOffset = 0;
+  }
 
   function handlePointerDown(e: PointerEvent, articleId: string) {
-    if (overflowDismissalGuard.isArmed() || !shouldStartCardSwipe(e)) {
+    if (e.pointerType !== 'mouse') {
+      trackActiveTouchPointer(e);
+      if (!e.isPrimary || activeTouchPointerIds.length > 1) {
+        multiPointerLocked = true;
+        resetCardSwipeState();
+        return;
+      }
+    }
+    if (
+      multiPointerLocked ||
+      overflowDismissalGuard.isArmed() ||
+      !shouldStartCardSwipe(e, getVisualViewport())
+    ) {
+      if (isViewportZoomed(getVisualViewport()) || multiPointerLocked) {
+        resetCardSwipeState();
+      }
       return;
     }
     touchStartX = e.clientX;
     touchStartY = e.clientY;
     activeSwipeId = articleId;
+    activeSwipePointerId = e.pointerId;
+    activeSwipeElement = e.currentTarget as HTMLElement;
     swipeDirection = 'undecided';
     activeSwipeOffset = 0;
   }
 
   function handlePointerMove(e: PointerEvent, articleId: string) {
-    if (!e.isPrimary || activeSwipeId !== articleId) return;
+    if (e.pointerType !== 'mouse') {
+      if (
+        !e.isPrimary ||
+        multiPointerLocked ||
+        activeTouchPointerIds.length > 1
+      ) {
+        multiPointerLocked = true;
+        resetCardSwipeState();
+        return;
+      }
+    }
+    if (
+      !e.isPrimary ||
+      activeSwipeId !== articleId ||
+      (activeSwipePointerId !== null && e.pointerId !== activeSwipePointerId)
+    ) {
+      return;
+    }
+    if (isViewportZoomed(getVisualViewport())) {
+      resetCardSwipeState();
+      return;
+    }
     const dx = e.clientX - touchStartX;
     const dy = e.clientY - touchStartY;
 
@@ -4039,12 +4155,12 @@
           // Ignore if pointer already ended.
         }
       } else {
+        releaseSwipePointerCapture(e.currentTarget as HTMLElement, e.pointerId);
         swipeDirection = 'vertical';
         activeSwipeId = null;
+        activeSwipePointerId = null;
+        activeSwipeElement = null;
         activeSwipeOffset = 0;
-        if ((e.currentTarget as HTMLElement).hasPointerCapture(e.pointerId)) {
-          (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
-        }
         return;
       }
     }
@@ -4075,16 +4191,27 @@
   }
 
   function handlePointerUp(e: PointerEvent, articleId: string) {
-    if (!e.isPrimary || activeSwipeId !== articleId) return;
-    if ((e.currentTarget as HTMLElement).hasPointerCapture(e.pointerId)) {
-      (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
+    const wasMultiPointerLocked = multiPointerLocked;
+    if (e.pointerType !== 'mouse') {
+      removeActiveTouchPointer(e.pointerId);
     }
+    if (
+      !e.isPrimary ||
+      activeSwipeId !== articleId ||
+      (activeSwipePointerId !== null && e.pointerId !== activeSwipePointerId)
+    ) {
+      return;
+    }
+    releaseSwipePointerCapture(e.currentTarget as HTMLElement, e.pointerId);
 
     const dx = e.clientX - touchStartX;
     const dy = e.clientY - touchStartY;
-    touchStartX = 0;
-    touchStartY = 0;
-    activeSwipeId = null;
+    const resolvedDirection = swipeDirection;
+    resetCardSwipeState(false);
+
+    if (wasMultiPointerLocked || isViewportZoomed(getVisualViewport())) {
+      return;
+    }
 
     let triggeredAction = false;
     const swipeArticle = articles.find(
@@ -4099,7 +4226,7 @@
       ? resolveCardSwipeAction({
           dx,
           dy,
-          swipeDirection,
+          swipeDirection: resolvedDirection,
           savedOnly,
           isBoostReview,
           canHide: swipeActions.canHide,
@@ -4118,17 +4245,17 @@
     if (triggeredAction) {
       lastSwipeTime = Date.now();
     }
-
-    swipeDirection = 'none';
-    // Snap back
-    activeSwipeOffset = 0;
   }
 
-  function handlePointerCancel(_e: PointerEvent, articleId: string) {
-    if (activeSwipeId === articleId) {
-      activeSwipeId = null;
-      swipeDirection = 'none';
-      activeSwipeOffset = 0;
+  function handlePointerCancel(e: PointerEvent, articleId: string) {
+    if (e.pointerType !== 'mouse') {
+      removeActiveTouchPointer(e.pointerId);
+    }
+    if (
+      activeSwipeId === articleId ||
+      (activeSwipePointerId !== null && e.pointerId === activeSwipePointerId)
+    ) {
+      resetCardSwipeState();
     }
   }
 </script>
