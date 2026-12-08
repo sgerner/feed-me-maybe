@@ -12,7 +12,7 @@ import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
 import { createBriefingRequestSignal } from '#lib/client/digest.ts';
 import { parseDigestQuery } from '#lib/server/digest.ts';
 import * as runtimeModule from '#lib/server/ai/runtime.ts';
-import { GET } from './+server';
+import { GET, HEAD } from './+server';
 
 describe('digest API query, snapshots, and timeout handling', () => {
   let testDb: TestDbHandle;
@@ -820,5 +820,139 @@ describe('digest API query, snapshots, and timeout handling', () => {
       .pluck()
       .get('priv-art-1');
     expect(storedUrl).toBe(rawArticleUrl);
+  });
+
+  it('keeps HEAD /api/digest read-only with zero LLM or SQLite writes while preserving 401, 400, 404, and 200 statuses', async () => {
+    const now = Date.now();
+    await seedDigestFixtures(now);
+
+    const aiSpy = vi.spyOn(runtimeModule, 'getConfiguredAiClient');
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    const countDigestSettings = () =>
+      (
+        testDb.db
+          .prepare(
+            "SELECT COUNT(*) AS count FROM app_settings WHERE key LIKE 'weekly_digest_cache%' OR key = 'calm_daily_briefing_history'",
+          )
+          .get() as { count: number }
+      ).count;
+
+    const unauthorizedRes = await HEAD({
+      locals: { sessionId: null },
+      url: new URL('http://localhost/api/digest'),
+      request: new Request('http://localhost/api/digest', { method: 'HEAD' }),
+    } as unknown as Parameters<typeof HEAD>[0]);
+    expect(unauthorizedRes.status).toBe(401);
+    expect(unauthorizedRes.headers.get('Content-Type')).toBe(
+      'application/json',
+    );
+    expect(await unauthorizedRes.text()).toBe('');
+
+    const invalidDaysRes = await HEAD({
+      locals: { sessionId: 'user-session' },
+      url: new URL('http://localhost/api/digest?days=0'),
+      request: new Request('http://localhost/api/digest?days=0', {
+        method: 'HEAD',
+      }),
+    } as unknown as Parameters<typeof HEAD>[0]);
+    expect(invalidDaysRes.status).toBe(400);
+    expect(invalidDaysRes.headers.get('Content-Type')).toBe('application/json');
+    expect(await invalidDaysRes.text()).toBe('');
+
+    const conflictingScopeRes = await HEAD({
+      locals: { sessionId: 'user-session' },
+      url: new URL(
+        'http://localhost/api/digest?category=Work&feedId=api-feed-1',
+      ),
+      request: new Request(
+        'http://localhost/api/digest?category=Work&feedId=api-feed-1',
+        { method: 'HEAD' },
+      ),
+    } as unknown as Parameters<typeof HEAD>[0]);
+    expect(conflictingScopeRes.status).toBe(400);
+    expect(await conflictingScopeRes.text()).toBe('');
+
+    const missingSignatureRes = await HEAD({
+      locals: { sessionId: 'user-session' },
+      url: new URL('http://localhost/api/digest?signature=unknown-snap-123'),
+      request: new Request(
+        'http://localhost/api/digest?signature=unknown-snap-123',
+        { method: 'HEAD' },
+      ),
+    } as unknown as Parameters<typeof HEAD>[0]);
+    expect(missingSignatureRes.status).toBe(404);
+    expect(missingSignatureRes.headers.get('Content-Type')).toBe(
+      'application/json',
+    );
+    expect(await missingSignatureRes.text()).toBe('');
+
+    const headDefaultRes = await HEAD({
+      locals: { sessionId: 'user-session' },
+      url: new URL('http://localhost/api/digest?days=30'),
+      request: new Request('http://localhost/api/digest?days=30', {
+        method: 'HEAD',
+      }),
+    } as unknown as Parameters<typeof HEAD>[0]);
+    expect(headDefaultRes.status).toBe(200);
+    expect(headDefaultRes.headers.get('Content-Type')).toBe('application/json');
+    expect(await headDefaultRes.text()).toBe('');
+
+    const headRefreshRes = await HEAD({
+      locals: { sessionId: 'user-session' },
+      url: new URL('http://localhost/api/digest?days=30&refresh=1'),
+      request: new Request('http://localhost/api/digest?days=30&refresh=1', {
+        method: 'HEAD',
+      }),
+    } as unknown as Parameters<typeof HEAD>[0]);
+    expect(headRefreshRes.status).toBe(200);
+    expect(headRefreshRes.headers.get('Content-Type')).toBe('application/json');
+    expect(await headRefreshRes.text()).toBe('');
+
+    expect(aiSpy).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(countDigestSettings()).toBe(0);
+
+    // Create a persisted snapshot via deterministic GET, then verify HEAD ?signature=<existing> returns 200 without calling AI
+    testDb.db
+      .prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'false', ?)",
+      )
+      .run(now);
+    const createdRes = await GET({
+      locals: { sessionId: 'user-session' },
+      url: new URL('http://localhost/api/digest?days=30'),
+      request: new Request('http://localhost/api/digest?days=30'),
+    } as unknown as Parameters<typeof GET>[0]);
+    expect(createdRes.status).toBe(200);
+    const createdBody = (await createdRes.json()) as { signature: string };
+    expect(createdBody.signature).toBeTruthy();
+
+    testDb.db
+      .prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'true', ?)",
+      )
+      .run(now + 100);
+    aiSpy.mockClear();
+    fetchMock.mockClear();
+
+    const existingSignatureRes = await HEAD({
+      locals: { sessionId: 'user-session' },
+      url: new URL(
+        `http://localhost/api/digest?signature=${encodeURIComponent(createdBody.signature)}`,
+      ),
+      request: new Request(
+        `http://localhost/api/digest?signature=${encodeURIComponent(createdBody.signature)}`,
+        { method: 'HEAD' },
+      ),
+    } as unknown as Parameters<typeof HEAD>[0]);
+    expect(existingSignatureRes.status).toBe(200);
+    expect(existingSignatureRes.headers.get('Content-Type')).toBe(
+      'application/json',
+    );
+    expect(await existingSignatureRes.text()).toBe('');
+    expect(aiSpy).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });

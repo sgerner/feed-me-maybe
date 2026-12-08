@@ -5949,4 +5949,163 @@ describe('weekly digest', () => {
     expect(manualRefresh.aiGenerated).toBe(true);
     expect(manualRefresh.headline).toBe('Manual AI Briefing While Paused');
   });
+
+  it('skips fallback cache and history writes during active provider cooldown and resumes AI immediately after cooldown expires', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { getWeeklyDigestArticles } = await import('./digest');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const aiRuntime = await import('#lib/server/ai/runtime.ts');
+    const db = getDb();
+    const now = Date.now();
+    const creds = encrypt(
+      JSON.stringify({ OPENAI_API_KEY: 'sk-cooldown-recovery-test' }),
+    );
+
+    db.prepare(
+      'INSERT INTO provider_configs (id, provider_id, model_id, custom_base_url, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'cooldown-cfg',
+      'openai',
+      'gpt-4o-mini',
+      'https://1.1.1.1/v1',
+      creds.encrypted,
+      creds.nonce,
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'cooldown-feed',
+      'https://example.com/cooldown.xml',
+      'Cooldown Feed',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, summary, published_at, fetched_at,
+          heuristic_score, combined_score, categories, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 86, 86, '["systems"]', ?, ?)`,
+    ).run(
+      'cd-1',
+      'cooldown-feed',
+      'https://example.com/cd-1',
+      'Cooldown Recovery Story',
+      'Verifies AI resumes immediately after a 60-second provider cooldown.',
+      now - 2_000,
+      now - 2_000,
+      now,
+      now,
+    );
+
+    const completeChat = vi.fn().mockResolvedValue(
+      JSON.stringify({
+        headline: 'AI Resumed After Cooldown',
+        summary: 'Synthesis ran immediately after cooldown expiration.',
+        takeaways: ['Cooldown fallback did not write fallbackRetry.'],
+        themes: [
+          {
+            name: 'Systems',
+            summary: 'Recovery theme.',
+            articleIds: ['cd-1'],
+          },
+        ],
+        topSignal: [
+          {
+            articleId: 'cd-1',
+            reason: 'Recovered after 60-second cooldown.',
+            status: 'new',
+          },
+        ],
+        worthYourTime: [],
+        whatChanged: [],
+        uncertainty: [],
+      }),
+    );
+    const clientSpy = vi
+      .spyOn(aiRuntime, 'getConfiguredAiClient')
+      .mockResolvedValue({
+        completeChat,
+      } as unknown as Awaited<
+        ReturnType<typeof aiRuntime.getConfiguredAiClient>
+      >);
+
+    const countPersistedDigestRows = () =>
+      (
+        db
+          .prepare(
+            "SELECT COUNT(*) AS count FROM app_settings WHERE key LIKE 'weekly_digest_cache%' OR key = 'calm_daily_briefing_history'",
+          )
+          .get() as { count: number }
+      ).count;
+
+    // 1. Active 60s cooldown before getConfiguredAiClient skips AI and writes neither cache nor history
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('provider_cooldown_ai_process', ?, ?)",
+    ).run(String(now + 60_000), now);
+
+    const duringCooldown = await getWeeklyDigestArticles({
+      now,
+      windowDays: 7,
+      forceRefresh: false,
+    });
+    expect(duringCooldown.aiEnabled).toBe(true);
+    expect(duringCooldown.aiGenerated).toBe(false);
+    expect(duringCooldown.cacheHit).toBe(false);
+    expect(clientSpy).not.toHaveBeenCalled();
+    expect(completeChat).not.toHaveBeenCalled();
+    expect(countPersistedDigestRows()).toBe(0);
+
+    // 2. Immediately after the 60s cooldown expires (well before 5-minute FALLBACK_CACHE_RETRY_MS), AI synthesis resumes
+    const afterCooldown = await getWeeklyDigestArticles({
+      now: now + 60_001,
+      windowDays: 7,
+      forceRefresh: false,
+    });
+    expect(clientSpy).toHaveBeenCalledTimes(1);
+    expect(completeChat).toHaveBeenCalledTimes(1);
+    expect(afterCooldown.aiGenerated).toBe(true);
+    expect(afterCooldown.headline).toBe('AI Resumed After Cooldown');
+
+    // 3. Edge case: cooldown starts between getConfiguredAiClient and buildWeeklyDigestRaw
+    db.prepare(
+      "DELETE FROM app_settings WHERE key LIKE 'weekly_digest_cache%' OR key = 'calm_daily_briefing_history' OR key = 'provider_cooldown_ai_process'",
+    ).run();
+    clientSpy.mockClear();
+    completeChat.mockClear();
+
+    const raceNow = now + 120_000;
+    clientSpy.mockImplementationOnce(async () => {
+      db.prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('provider_cooldown_ai_process', ?, ?)",
+      ).run(String(raceNow + 60_000), raceNow);
+      return {
+        completeChat,
+      } as unknown as Awaited<
+        ReturnType<typeof aiRuntime.getConfiguredAiClient>
+      >;
+    });
+
+    const racedFallback = await getWeeklyDigestArticles({
+      now: raceNow,
+      windowDays: 7,
+      forceRefresh: false,
+    });
+    expect(clientSpy).toHaveBeenCalledTimes(1);
+    expect(completeChat).not.toHaveBeenCalled();
+    expect(racedFallback.aiEnabled).toBe(true);
+    expect(racedFallback.aiGenerated).toBe(false);
+    expect(countPersistedDigestRows()).toBe(0);
+
+    const recoveredAfterRace = await getWeeklyDigestArticles({
+      now: raceNow + 60_001,
+      windowDays: 7,
+      forceRefresh: false,
+    });
+    expect(clientSpy).toHaveBeenCalledTimes(2);
+    expect(completeChat).toHaveBeenCalledTimes(1);
+    expect(recoveredAfterRace.aiGenerated).toBe(true);
+    expect(recoveredAfterRace.headline).toBe('AI Resumed After Cooldown');
+  });
 });
