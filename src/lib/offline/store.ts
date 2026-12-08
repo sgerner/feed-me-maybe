@@ -21,6 +21,7 @@ import {
   applyMutationToArticle,
   DEFAULT_OFFLINE_GLOBAL_SETTINGS,
   hasSyntheticOfflineFallback,
+  isArticleInProgress,
   isValidOfflineHideReason,
   matchesOfflineVisibility,
   mutationDedupeKey,
@@ -55,6 +56,7 @@ import {
   type OfflineMutation,
   type OfflineMutationType,
   type OfflinePreBoostState,
+  type OfflineReadingCheckpoint,
   type OfflineReplayedAfterState,
   type OfflineStorageLimits,
   type ProtectedSavedState,
@@ -699,6 +701,23 @@ function mergeArticleWithPrevious(
         : incoming.ai_summary !== undefined
           ? incoming.ai_summary
           : previous?.ai_summary;
+  const incomingCheckpointAt =
+    typeof incoming.reading_checkpoint_updated_at === 'number' &&
+    Number.isFinite(incoming.reading_checkpoint_updated_at)
+      ? incoming.reading_checkpoint_updated_at
+      : 0;
+  const previousCheckpointAt =
+    typeof previous?.reading_checkpoint_updated_at === 'number' &&
+    Number.isFinite(previous.reading_checkpoint_updated_at)
+      ? previous.reading_checkpoint_updated_at
+      : 0;
+  const preservePreviousCheckpoint =
+    previous !== undefined &&
+    typeof previous.reading_progress_ratio === 'number' &&
+    Number.isFinite(previous.reading_progress_ratio) &&
+    (previousCheckpointAt > incomingCheckpointAt ||
+      (incoming.reading_progress_ratio === undefined &&
+        incomingCheckpointAt === 0));
   return {
     ...withExtra,
     content: nextContent,
@@ -708,6 +727,17 @@ function mergeArticleWithPrevious(
     ...(hideReason !== undefined ? { hide_reason: hideReason } : {}),
     ...(stateChangedAt !== undefined
       ? { state_changed_at: stateChangedAt }
+      : {}),
+    ...(preservePreviousCheckpoint
+      ? {
+          reading_progress_ratio: previous.reading_progress_ratio,
+          reading_checkpoint_heading_id:
+            previous.reading_checkpoint_heading_id ?? null,
+          reading_checkpoint_heading_text:
+            previous.reading_checkpoint_heading_text ?? null,
+          reading_checkpoint_updated_at:
+            previous.reading_checkpoint_updated_at ?? null,
+        }
       : {}),
     ...(syncedServerStateAt !== undefined ? { syncedServerStateAt } : {}),
   };
@@ -886,6 +916,14 @@ function hasCachedArticleChanged(
     Boolean(previous.thumbs_down) !== Boolean(next.thumbs_down) ||
     (previous.hide_reason ?? null) !== (next.hide_reason ?? null) ||
     (previous.state_changed_at ?? null) !== (next.state_changed_at ?? null) ||
+    (previous.reading_progress_ratio ?? null) !==
+      (next.reading_progress_ratio ?? null) ||
+    (previous.reading_checkpoint_heading_id ?? null) !==
+      (next.reading_checkpoint_heading_id ?? null) ||
+    (previous.reading_checkpoint_heading_text ?? null) !==
+      (next.reading_checkpoint_heading_text ?? null) ||
+    (previous.reading_checkpoint_updated_at ?? null) !==
+      (next.reading_checkpoint_updated_at ?? null) ||
     (previous.heuristic_score ?? null) !== (next.heuristic_score ?? null) ||
     (previous.combined_score ?? null) !== (next.combined_score ?? null) ||
     (previous.offline_rank_score ?? null) !==
@@ -1143,6 +1181,7 @@ function applyPendingIntentFromIndex<T extends OfflineArticle>(
       applyMutationToArticle(current, mutation.type, {
         hideOnOpen: mutation.hideOnOpen ?? defaultHideOnOpen,
         timestamp: mutation.queuedAt,
+        checkpoint: mutation.checkpoint,
       }) as T,
     article,
   );
@@ -2788,6 +2827,7 @@ export async function getCachedArticles(
         return false;
       }
       if (options.unreadOnly && article.read === true) return false;
+      if (options.inProgressOnly && !isArticleInProgress(article)) return false;
       if (options.feedId && article.feed_id !== options.feedId) return false;
       if (categoryKey) {
         const articleCategoryKey =
@@ -2831,6 +2871,7 @@ export async function reconcileArticlesWithOfflineState<
   options: {
     savedOnly?: boolean;
     unreadOnly?: boolean;
+    inProgressOnly?: boolean;
     visibleOnly?: boolean;
     visibility?: OfflineVisibilityFilter;
     includeRetainedSaved?: boolean;
@@ -2897,6 +2938,7 @@ export async function reconcileArticlesWithOfflineState<
     ) as unknown as T;
     if (options.savedOnly && !resolved.saved) continue;
     if (options.unreadOnly && Boolean(resolved.read)) continue;
+    if (options.inProgressOnly && !isArticleInProgress(resolved)) continue;
     if (
       visibilityFilter &&
       !matchesOfflineVisibility(resolved, visibilityFilter)
@@ -2925,6 +2967,7 @@ export async function reconcileArticlesWithOfflineState<
       .filter(
         ({ original, isOnlineSaved, resolved }) =>
           resolved.saved === true &&
+          (!options.inProgressOnly || isArticleInProgress(resolved)) &&
           !knownServerSavedIds.has(resolved.id) &&
           !seenIds.has(resolved.id) &&
           !(
@@ -7007,6 +7050,7 @@ export async function applyMutationsToCachedArticles(
     articleId: string;
     type: OfflineMutationType;
     hideOnOpen?: boolean;
+    checkpoint?: OfflineReadingCheckpoint;
     fallbackArticle?: OfflineArticle;
     restorePreBoost?: boolean;
     rollbackFailedSave?: boolean;
@@ -7065,6 +7109,7 @@ export async function applyMutationsToCachedArticles(
       articleId,
       type,
       hideOnOpen,
+      checkpoint,
       fallbackArticle,
       restorePreBoost,
       rollbackFailedSave,
@@ -7122,13 +7167,12 @@ export async function applyMutationsToCachedArticles(
               type === 'restore'
             ? null
             : (current?.preBoostState ?? null);
-      const rawApplied = applyMutationToArticle(
-        base,
-        type,
-        effectiveHideOnOpen !== undefined
+      const rawApplied = applyMutationToArticle(base, type, {
+        ...(effectiveHideOnOpen !== undefined
           ? { hideOnOpen: effectiveHideOnOpen }
-          : undefined,
-      );
+          : {}),
+        ...(checkpoint ? { checkpoint } : {}),
+      });
       const applied =
         type === 'unthumbs_up' && restorePreBoost && current?.preBoostState
           ? restorePreBoostVisibility(rawApplied, current.preBoostState)
@@ -7195,6 +7239,7 @@ export async function applyMutationToCachedArticle(
     | number
     | {
         hideOnOpen?: boolean;
+        checkpoint?: OfflineReadingCheckpoint;
         fallbackArticle?: OfflineArticle;
         restorePreBoost?: boolean;
         rollbackFailedSave?: boolean;
@@ -7214,12 +7259,14 @@ export async function applyMutationToCachedArticle(
   const isOptionsBag =
     optionsOrFallback !== undefined &&
     ('hideOnOpen' in optionsOrFallback ||
+      'checkpoint' in optionsOrFallback ||
       'fallbackArticle' in optionsOrFallback ||
       'restorePreBoost' in optionsOrFallback ||
       'rollbackFailedSave' in optionsOrFallback ||
       'previousSaved' in optionsOrFallback) &&
     !('id' in optionsOrFallback && 'url' in optionsOrFallback);
   const hideOnOpen = isOptionsBag ? optionsOrFallback.hideOnOpen : undefined;
+  const checkpoint = isOptionsBag ? optionsOrFallback.checkpoint : undefined;
   const restorePreBoost = isOptionsBag
     ? optionsOrFallback.restorePreBoost
     : undefined;
@@ -7239,6 +7286,7 @@ export async function applyMutationToCachedArticle(
         articleId,
         type,
         hideOnOpen,
+        checkpoint,
         fallbackArticle,
         restorePreBoost,
         rollbackFailedSave,

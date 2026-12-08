@@ -97,6 +97,7 @@ export {
   applyMutationToArticle,
   buildOfflineDataEnvelope,
   hasSyntheticOfflineFallback,
+  isArticleInProgress,
   isValidOfflineHideReason,
   matchesOfflineVisibility,
   parseStoredArticleSort,
@@ -129,6 +130,7 @@ export type {
   OfflineLibrarySnapshot,
   OfflineMutation,
   OfflineMutationType,
+  OfflineReadingCheckpoint,
   OfflineReplayResult,
   ProtectedSavedState,
 } from './types';

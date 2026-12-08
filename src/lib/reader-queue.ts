@@ -885,7 +885,8 @@ export type ReaderQueueMutationAction =
   | 'thumbs_up'
   | 'unthumbs_up'
   | 'thumbs_down'
-  | 'boost';
+  | 'boost'
+  | 'reading_checkpoint';
 
 /**
  * Determines whether a reader triage mutation dismisses (`true`), restores (`false`),

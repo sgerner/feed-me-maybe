@@ -169,13 +169,16 @@
   } from '#lib/offline/state.ts';
   import { getCachedOfflineGlobalSettings } from '#lib/offline/store.ts';
   import {
+    applyMutationToCachedArticle,
     cacheArticles,
     enqueueOfflineMutation,
     getCachedArticles,
     getOfflineMutations,
+    isTransientHttpStatus,
     OFFLINE_ARTICLES_CHANGED_EVENT,
     OFFLINE_OUTBOX_CHANGE_EVENT,
     type OfflineArticle,
+    type OfflineReadingCheckpoint,
   } from '#lib/offline/index.ts';
   import {
     applyUpgradedReaderContent,
@@ -1003,6 +1006,22 @@
     return null;
   }
 
+  function queueOfflineReadingCheckpoint(
+    articleId: string,
+    checkpoint: OfflineReadingCheckpoint,
+  ): void {
+    const scope = offlineScope();
+    const snapshot =
+      articleId === article.id ? (article as OfflineArticle) : undefined;
+    void enqueueOfflineMutation(scope, {
+      articleId,
+      type: 'reading_checkpoint',
+      checkpoint,
+      queuedAt: checkpoint.updatedAt,
+      ...(snapshot ? { articleSnapshot: snapshot } : {}),
+    }).catch(() => undefined);
+  }
+
   function flushReadingCheckpoint(options: { keepalive?: boolean } = {}): void {
     const payload = pendingCheckpointPayload;
     pendingCheckpointPayload = null;
@@ -1011,25 +1030,50 @@
       checkpointSaveTimer = null;
     }
     if (!payload) return;
-    if (payload.articleId === article.id && !saved) return;
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-      return;
-    }
     const signature = `${payload.articleId}:${payload.ratio.toFixed(3)}:${payload.headingId ?? ''}`;
     if (signature === lastSentCheckpointSignature) return;
     lastSentCheckpointSignature = signature;
+    const checkpoint: OfflineReadingCheckpoint = {
+      ratio: payload.ratio,
+      headingId: payload.headingId,
+      headingText: payload.headingText,
+      updatedAt: Date.now(),
+    };
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      queueOfflineReadingCheckpoint(payload.articleId, checkpoint);
+      return;
+    }
+    const scope = offlineScope();
     void fetchWithCsrf('/api/interactions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         articleId: payload.articleId,
         type: 'reading_checkpoint',
-        ratio: payload.ratio,
-        headingId: payload.headingId,
-        headingText: payload.headingText,
+        ratio: checkpoint.ratio,
+        headingId: checkpoint.headingId,
+        headingText: checkpoint.headingText,
+        updatedAt: checkpoint.updatedAt,
       }),
       ...(options.keepalive ? { keepalive: true } : {}),
-    }).catch(() => undefined);
+    })
+      .then((res) => {
+        if (res.ok) {
+          void applyMutationToCachedArticle(
+            scope,
+            payload.articleId,
+            'reading_checkpoint',
+            { checkpoint },
+          ).catch(() => undefined);
+          return;
+        }
+        if (isTransientHttpStatus(res.status)) {
+          queueOfflineReadingCheckpoint(payload.articleId, checkpoint);
+        }
+      })
+      .catch(() => {
+        queueOfflineReadingCheckpoint(payload.articleId, checkpoint);
+      });
   }
 
   function scheduleReadingCheckpointSave(
@@ -1167,8 +1211,8 @@
         checkpointDismissedForId = currentArticleId;
         resumeCheckpoint = null;
       }
+      scheduleReadingCheckpointSave(currentArticleId, currentRatio, main);
       if (saved) {
-        scheduleReadingCheckpointSave(currentArticleId, currentRatio, main);
         if (
           !read &&
           autoMarkedReadForId !== currentArticleId &&
@@ -1238,12 +1282,26 @@
     );
     if (!scrolledToHash) {
       const savedProgress = readingProgressCache.get(targetArticleId);
+      const cachedArticleCheckpoint: ReadingCheckpointData | null =
+        article.id === targetArticleId &&
+        typeof (article as OfflineArticle).reading_progress_ratio === 'number'
+          ? {
+              ratio: (article as OfflineArticle).reading_progress_ratio!,
+              headingId:
+                (article as OfflineArticle).reading_checkpoint_heading_id ??
+                null,
+              headingText:
+                (article as OfflineArticle).reading_checkpoint_heading_text ??
+                null,
+              updatedAt:
+                (article as OfflineArticle).reading_checkpoint_updated_at ?? 0,
+            }
+          : null;
       const serverCheckpoint =
         article.id === targetArticleId
-          ? (pageData.readingCheckpoint ?? null)
+          ? (pageData.readingCheckpoint ?? cachedArticleCheckpoint)
           : null;
       if (
-        saved &&
         isReaderMode &&
         checkpointDismissedForId !== targetArticleId &&
         shouldShowResumeCheckpointBanner(serverCheckpoint, savedProgress)

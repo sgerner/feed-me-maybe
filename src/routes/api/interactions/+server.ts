@@ -106,7 +106,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     'unhide',
     'unsave',
     'open',
-    ...(!hasOfflineProtocol ? ['reading_checkpoint'] : []),
+    'reading_checkpoint',
     ...(hasOfflineProtocol ? ['restore'] : []),
   ];
 
@@ -156,12 +156,22 @@ export const POST: RequestHandler = async ({ request, locals }) => {
         { status: 400 },
       );
     }
+    const rawCheckpointUpdatedAt =
+      typeof body.updatedAt === 'number' &&
+      Number.isFinite(body.updatedAt) &&
+      body.updatedAt > 0
+        ? body.updatedAt
+        : typeof body.queuedAt === 'number' &&
+            Number.isFinite(body.queuedAt) &&
+            body.queuedAt > 0
+          ? body.queuedAt
+          : undefined;
     const outcome = saveReadingCheckpoint(articleId, {
       ratio: body.ratio,
       headingId: (body.headingId as string | null | undefined) ?? null,
       headingText: (body.headingText as string | null | undefined) ?? null,
-      ...(typeof body.updatedAt === 'number' && Number.isFinite(body.updatedAt)
-        ? { updatedAt: body.updatedAt }
+      ...(rawCheckpointUpdatedAt !== undefined
+        ? { updatedAt: rawCheckpointUpdatedAt }
         : {}),
     });
     if (outcome.status === 'not_found') {

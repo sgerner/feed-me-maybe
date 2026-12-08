@@ -13,6 +13,10 @@ export type ReconcilableArticle = {
   thumbs_up?: boolean | null;
   thumbs_down?: boolean | null;
   boosted?: boolean | null;
+  reading_progress_ratio?: number | null;
+  reading_checkpoint_heading_id?: string | null;
+  reading_checkpoint_heading_text?: string | null;
+  reading_checkpoint_updated_at?: string | null;
 };
 
 /**
@@ -218,7 +222,15 @@ export function areReconciledArticlesUnchanged<T extends ReconcilableArticle>(
         Boolean(current[index]?.hidden) === Boolean(item.hidden) &&
         Boolean(current[index]?.thumbs_up) === Boolean(item.thumbs_up) &&
         Boolean(current[index]?.thumbs_down) === Boolean(item.thumbs_down) &&
-        Boolean(current[index]?.boosted) === Boolean(item.boosted),
+        Boolean(current[index]?.boosted) === Boolean(item.boosted) &&
+        (current[index]?.reading_progress_ratio ?? null) ===
+          (item.reading_progress_ratio ?? null) &&
+        (current[index]?.reading_checkpoint_heading_id ?? null) ===
+          (item.reading_checkpoint_heading_id ?? null) &&
+        (current[index]?.reading_checkpoint_heading_text ?? null) ===
+          (item.reading_checkpoint_heading_text ?? null) &&
+        (current[index]?.reading_checkpoint_updated_at ?? null) ===
+          (item.reading_checkpoint_updated_at ?? null),
     )
   );
 }

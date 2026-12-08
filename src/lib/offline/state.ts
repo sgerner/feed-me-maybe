@@ -6,6 +6,7 @@ import type {
   OfflineGlobalSettings,
   OfflineHideReason,
   OfflineMutationType,
+  OfflineReadingCheckpoint,
 } from './types';
 
 export type OfflineVisibilityFilter =
@@ -440,8 +441,23 @@ export function matchesOfflineVisibility(
   return !isHidden && !isRejected;
 }
 
+export const IN_PROGRESS_MIN_RATIO = 0.05;
+export const IN_PROGRESS_MAX_RATIO = 0.95;
+
+export function isArticleInProgress(
+  article: Pick<OfflineArticle, 'reading_progress_ratio'> | null | undefined,
+): boolean {
+  const ratio = article?.reading_progress_ratio;
+  return (
+    typeof ratio === 'number' &&
+    Number.isFinite(ratio) &&
+    ratio >= IN_PROGRESS_MIN_RATIO &&
+    ratio < IN_PROGRESS_MAX_RATIO
+  );
+}
+
 export type OfflineMutationGroup =
-  'open' | 'read' | 'save' | 'hide' | 'thumbs_up';
+  'open' | 'read' | 'save' | 'hide' | 'thumbs_up' | 'reading_checkpoint';
 
 export function offlineMutationGroup(
   type: OfflineMutationType,
@@ -449,6 +465,7 @@ export function offlineMutationGroup(
   if (type === 'open') return 'open';
   if (type === 'read' || type === 'unread') return 'read';
   if (type === 'save' || type === 'unsave') return 'save';
+  if (type === 'reading_checkpoint') return 'reading_checkpoint';
   if (
     type === 'hide' ||
     type === 'unhide' ||
@@ -537,7 +554,11 @@ function clearHiddenAndRejectedFields(article: OfflineArticle): OfflineArticle {
 export function applyMutationToArticle(
   article: OfflineArticle,
   type: OfflineMutationType,
-  options: { hideOnOpen?: boolean; timestamp?: number } = {},
+  options: {
+    hideOnOpen?: boolean;
+    timestamp?: number;
+    checkpoint?: OfflineReadingCheckpoint;
+  } = {},
 ): OfflineArticle {
   const timestamp = options.timestamp ?? Date.now();
   switch (type) {
@@ -658,5 +679,30 @@ export function applyMutationToArticle(
       };
     case 'restore':
       return clearHiddenAndRejectedFields(article);
+    case 'reading_checkpoint': {
+      const checkpoint = options.checkpoint;
+      if (!checkpoint) return article;
+      const incomingUpdatedAt =
+        typeof checkpoint.updatedAt === 'number' &&
+        Number.isFinite(checkpoint.updatedAt) &&
+        checkpoint.updatedAt > 0
+          ? Math.floor(checkpoint.updatedAt)
+          : timestamp;
+      const existingUpdatedAt =
+        typeof article.reading_checkpoint_updated_at === 'number' &&
+        Number.isFinite(article.reading_checkpoint_updated_at)
+          ? article.reading_checkpoint_updated_at
+          : 0;
+      if (existingUpdatedAt > incomingUpdatedAt) {
+        return article;
+      }
+      return {
+        ...article,
+        reading_progress_ratio: checkpoint.ratio,
+        reading_checkpoint_heading_id: checkpoint.headingId,
+        reading_checkpoint_heading_text: checkpoint.headingText,
+        reading_checkpoint_updated_at: incomingUpdatedAt,
+      };
+    }
   }
 }

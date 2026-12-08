@@ -25,6 +25,7 @@
     getServerStateWatermark,
     hasInFlightOnlineSaves,
     hasSyntheticOfflineFallback,
+    isArticleInProgress,
     OFFLINE_ARTICLES_CHANGED_EVENT,
     reconcileArticlesWithOfflineState,
     refreshOfflineArticleBodies,
@@ -57,6 +58,7 @@
       initialHasMore: boolean;
       nextCursor?: string | null;
       unreadOnly?: boolean;
+      inProgressOnly?: boolean;
       sort?: ArticleSort;
       snapshotAt: number;
       snapshotRevision?: number;
@@ -96,6 +98,13 @@
         : page.url.searchParams.get('unread') === '1',
     ),
   );
+  let activeInProgressOnly = $state(
+    untrack(() =>
+      data.inProgressOnly !== undefined
+        ? Boolean(data.inProgressOnly)
+        : page.url.searchParams.get('inProgress') === '1',
+    ),
+  );
   let activeSort = $state<ArticleSort>(
     untrack(() =>
       data.sort
@@ -105,14 +114,20 @@
   );
 
   const currentUnreadOnly = $derived(activeUnreadOnly);
+  const currentInProgressOnly = $derived(activeInProgressOnly);
   const currentSort = $derived<ArticleSort>(activeSort);
 
-  function setUnreadFilter(nextUnread: boolean): void {
+  function setSavedFilter(nextFilter: 'all' | 'unread' | 'inProgress'): void {
     const next = new URL(page.url.href);
-    if (nextUnread) {
+    if (nextFilter === 'unread') {
       next.searchParams.set('unread', '1');
+      next.searchParams.delete('inProgress');
+    } else if (nextFilter === 'inProgress') {
+      next.searchParams.set('inProgress', '1');
+      next.searchParams.delete('unread');
     } else {
       next.searchParams.delete('unread');
+      next.searchParams.delete('inProgress');
     }
     next.searchParams.delete('page');
     const target = `${next.pathname}${next.search}`;
@@ -132,7 +147,10 @@
 
   const localOnlySavedCount = $derived(
     articles.filter(
-      (item) => item.local_only && (!currentUnreadOnly || !item.read),
+      (item) =>
+        item.local_only &&
+        (!currentUnreadOnly || !item.read) &&
+        (!currentInProgressOnly || isArticleInProgress(item)),
     ).length,
   );
 
@@ -166,6 +184,9 @@
     };
     if (currentUnreadOnly) {
       params.unread = '1';
+    }
+    if (currentInProgressOnly) {
+      params.inProgress = '1';
     }
     if (currentSort !== 'newest') {
       params.sort = currentSort;
@@ -211,12 +232,18 @@
 
   $effect(() => {
     const urlUnread = page.url.searchParams.get('unread') === '1';
+    const urlInProgress = page.url.searchParams.get('inProgress') === '1';
     const urlSort = parseSavedArticleSort(page.url.searchParams.get('sort'));
     const incomingUnread = isFallbackPageData
       ? urlUnread
       : data.unreadOnly !== undefined
         ? Boolean(data.unreadOnly)
         : urlUnread;
+    const incomingInProgress = isFallbackPageData
+      ? urlInProgress
+      : data.inProgressOnly !== undefined
+        ? Boolean(data.inProgressOnly)
+        : urlInProgress;
     const incomingSort = isFallbackPageData
       ? urlSort
       : data.sort
@@ -230,7 +257,7 @@
         return;
       }
     }
-    const viewKey = `${incomingUnread}:${incomingSort}`;
+    const viewKey = `${incomingUnread}:${incomingInProgress}:${incomingSort}`;
     const viewChanged = lastViewKey !== '' && viewKey !== lastViewKey;
     if (
       isFallbackPageData &&
@@ -245,6 +272,7 @@
     }
     lastViewKey = viewKey;
     activeUnreadOnly = incomingUnread;
+    activeInProgressOnly = incomingInProgress;
     activeSort = incomingSort;
     if (loadedArticles === lastLoadedArticles && !viewChanged) return;
     lastLoadedArticles = loadedArticles;
@@ -287,7 +315,8 @@
               (item) =>
                 item.local_only &&
                 !allServerSavedIds.has(item.id) &&
-                (!incomingUnread || !item.read),
+                (!incomingUnread || !item.read) &&
+                (!incomingInProgress || isArticleInProgress(item)),
             )
           : [];
       articles = [...loadedArticles, ...existingLocal];
@@ -407,6 +436,7 @@
     }
     const isFullSinglePage =
       !currentUnreadOnly &&
+      !currentInProgressOnly &&
       currentSort === 'newest' &&
       activePage === 1 &&
       !activeInitialHasMore &&
@@ -447,8 +477,10 @@
     const currentHasMore = activeInitialHasMore;
     const currentTotalArticles = baseSavedCount;
     const unreadFiltered = currentUnreadOnly;
+    const inProgressFiltered = currentInProgressOnly;
     const sortMode = currentSort;
-    const isCanonicalAllNewest = !unreadFiltered && sortMode === 'newest';
+    const isCanonicalAllNewest =
+      !unreadFiltered && !inProgressFiltered && sortMode === 'newest';
     const isFullSinglePage =
       isCanonicalAllNewest &&
       currentPage === 1 &&
@@ -457,6 +489,7 @@
     const serverArticleIds = new Set(serverArticles.map((item) => item.id));
     const hasFullSavedIdList =
       !unreadFiltered &&
+      !inProgressFiltered &&
       currentPage === 1 &&
       Array.isArray(currentSavedArticleIds);
     let cancelled = false;
@@ -473,7 +506,9 @@
         reconcileArticlesWithOfflineState(scope, candidateServerArticles, {
           savedOnly: true,
           unreadOnly: unreadFiltered,
-          includeRetainedSaved: currentPage === 1 && !unreadFiltered,
+          inProgressOnly: inProgressFiltered,
+          includeRetainedSaved:
+            currentPage === 1 && !unreadFiltered && !inProgressFiltered,
           isFullSavedSnapshot: isFullSinglePage || hasFullSavedIdList,
           ...(hasFullSavedIdList
             ? { savedArticleIds: currentSavedArticleIds }
@@ -620,9 +655,11 @@
 <div class="mx-auto max-w-7xl">
   <StreamHeader
     title="Saved"
-    subtitle={currentUnreadOnly
-      ? `${savedCount} unread saved ${savedCount === 1 ? 'article' : 'articles'}`
-      : `${savedCount} saved ${savedCount === 1 ? 'article' : 'articles'}`}
+    subtitle={currentInProgressOnly
+      ? `${savedCount} in-progress saved ${savedCount === 1 ? 'article' : 'articles'}`
+      : currentUnreadOnly
+        ? `${savedCount} unread saved ${savedCount === 1 ? 'article' : 'articles'}`
+        : `${savedCount} saved ${savedCount === 1 ? 'article' : 'articles'}`}
   >
     {#snippet actions()}
       <a
@@ -668,20 +705,30 @@
       <button
         type="button"
         class="feed-sort-tab"
-        class:feed-sort-tab-active={!currentUnreadOnly}
-        aria-pressed={!currentUnreadOnly}
-        onclick={() => setUnreadFilter(false)}
+        class:feed-sort-tab-active={!currentUnreadOnly &&
+          !currentInProgressOnly}
+        aria-pressed={!currentUnreadOnly && !currentInProgressOnly}
+        onclick={() => setSavedFilter('all')}
       >
         All
       </button>
       <button
         type="button"
         class="feed-sort-tab"
-        class:feed-sort-tab-active={currentUnreadOnly}
-        aria-pressed={currentUnreadOnly}
-        onclick={() => setUnreadFilter(true)}
+        class:feed-sort-tab-active={currentUnreadOnly && !currentInProgressOnly}
+        aria-pressed={currentUnreadOnly && !currentInProgressOnly}
+        onclick={() => setSavedFilter('unread')}
       >
         Unread
+      </button>
+      <button
+        type="button"
+        class="feed-sort-tab"
+        class:feed-sort-tab-active={currentInProgressOnly}
+        aria-pressed={currentInProgressOnly}
+        onclick={() => setSavedFilter('inProgress')}
+      >
+        In progress
       </button>
     </div>
     {#snippet actions()}
@@ -738,7 +785,7 @@
       </div>
     </section>
   {/if}
-  {#key `${currentUnreadOnly}:${currentSort}`}
+  {#key `${currentUnreadOnly}:${currentInProgressOnly}:${currentSort}`}
     <ArticleList
       bind:articles
       initialPage={hasLiveSavedSnapshot ? activePage : data.page}
@@ -756,15 +803,23 @@
       {loadMoreSearchParams}
       savedOnly
       unreadOnly={currentUnreadOnly}
-      matchesArticleFilter={currentUnreadOnly
-        ? (item) => Boolean(item.saved) && !item.read
+      inProgressOnly={currentInProgressOnly}
+      matchesArticleFilter={currentUnreadOnly || currentInProgressOnly
+        ? (item) =>
+            Boolean(item.saved) &&
+            (!currentUnreadOnly || !item.read) &&
+            (!currentInProgressOnly || isArticleInProgress(item))
         : undefined}
-      emptyTitle={currentUnreadOnly
-        ? 'No unread saved articles'
-        : 'No saved articles'}
-      emptyMessage={currentUnreadOnly
-        ? 'All saved bookmarks have been read.'
-        : 'Save an article to read it later.'}
+      emptyTitle={currentInProgressOnly
+        ? 'No in-progress saved articles'
+        : currentUnreadOnly
+          ? 'No unread saved articles'
+          : 'No saved articles'}
+      emptyMessage={currentInProgressOnly
+        ? 'Start reading a saved article to track your progress here.'
+        : currentUnreadOnly
+          ? 'All saved bookmarks have been read.'
+          : 'Save an article to read it later.'}
       emptyCtaHref={null}
     />
   {/key}
