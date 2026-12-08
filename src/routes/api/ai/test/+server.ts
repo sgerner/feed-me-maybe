@@ -12,6 +12,7 @@ import { readJsonObject } from '#lib/server/request-body.ts';
 
 const CONNECTION_TEST_TIMEOUT_MS = 10_000;
 const CONNECTION_TEST_MAX_TOKENS = 64;
+const CONNECTION_TEST_REASONING_MAX_TOKENS = 1024;
 
 export type AiConnectionTestResult = {
   ok: boolean;
@@ -162,15 +163,20 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     model: modelIdValue,
     providerId: providerIdValue,
     supportsTemperature: modelInfo?.temperature !== false,
+    supportsStructuredOutput: modelInfo?.structuredOutput,
+    isReasoning: modelInfo?.reasoning,
     allowLoopback,
   });
+  const connectionTestMaxTokens = modelInfo?.reasoning
+    ? CONNECTION_TEST_REASONING_MAX_TOKENS
+    : CONNECTION_TEST_MAX_TOKENS;
 
   const startedAt = Date.now();
   try {
     const completion = await client.completeChatWithMeta(
       'Reply with OK.',
       'Ping',
-      CONNECTION_TEST_MAX_TOKENS,
+      connectionTestMaxTokens,
       { signal: AbortSignal.timeout(CONNECTION_TEST_TIMEOUT_MS) },
     );
     const durationMs = Math.max(0, Date.now() - startedAt);

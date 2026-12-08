@@ -16,12 +16,124 @@ import {
   buildInlineProviderHttpError,
   hasInlineError,
   isObjectRecord,
+  ProviderHttpError,
   readNonOkProviderHttpError,
 } from './provider-error';
 import { redactSecrets } from './redact';
 
 const MAX_JSON_OBJECT_CANDIDATES = 32;
 const MAX_JSON_CANDIDATE_CHARS = 64 * 1024;
+const MAX_CAPABILITY_CACHE_ENTRIES = 256;
+const ARTICLE_ANALYSIS_MAX_TOKENS = 768;
+const ARTICLE_ANALYSIS_DEEPSEEK_MAX_TOKENS = 1024;
+const ARTICLE_ANALYSIS_REASONING_MAX_TOKENS = 2048;
+
+type CapabilityFallbackOverride = {
+  omitResponseFormat?: boolean;
+  useMaxTokens?: boolean;
+  omitReasoningEffort?: boolean;
+  omitReasoning?: boolean;
+  omitThinking?: boolean;
+  omitTemperature?: boolean;
+};
+
+const capabilityFallbackCache = new Map<string, CapabilityFallbackOverride>();
+
+export function resetAiCapabilityFallbackCache(): void {
+  capabilityFallbackCache.clear();
+}
+
+function getCapabilityCacheKey(baseUrl: string, model: string): string {
+  return `${baseUrl}\0${model.trim()}`;
+}
+
+function getCapabilityFallbackOverride(
+  cacheKey: string,
+): CapabilityFallbackOverride {
+  const existing = capabilityFallbackCache.get(cacheKey);
+  if (!existing) return {};
+  capabilityFallbackCache.delete(cacheKey);
+  capabilityFallbackCache.set(cacheKey, existing);
+  return existing;
+}
+
+function setCapabilityFallbackOverride(
+  cacheKey: string,
+  override: CapabilityFallbackOverride,
+): void {
+  const existing = capabilityFallbackCache.get(cacheKey);
+  const merged: CapabilityFallbackOverride = { ...existing, ...override };
+  if (existing) {
+    capabilityFallbackCache.delete(cacheKey);
+  }
+  capabilityFallbackCache.set(cacheKey, merged);
+  while (capabilityFallbackCache.size > MAX_CAPABILITY_CACHE_ENTRIES) {
+    const oldestKey = capabilityFallbackCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    capabilityFallbackCache.delete(oldestKey);
+  }
+}
+
+function getHostnameLower(url: string): string {
+  try {
+    return new URL(url).hostname.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+function isOpenAiEndpoint(providerId: string, baseUrl: string): boolean {
+  return (
+    providerId.toLowerCase() === 'openai' ||
+    getHostnameLower(baseUrl) === 'api.openai.com'
+  );
+}
+
+function isOpenRouterEndpoint(providerId: string, baseUrl: string): boolean {
+  return (
+    providerId.toLowerCase() === 'openrouter' ||
+    getHostnameLower(baseUrl) === 'openrouter.ai'
+  );
+}
+
+function detectParameterFallback(
+  error: ProviderHttpError,
+  requestBody: Record<string, unknown>,
+): CapabilityFallbackOverride | null {
+  if (error.status !== 400) return null;
+  const message = error.message;
+  const patch: CapabilityFallbackOverride = {};
+
+  if (
+    'response_format' in requestBody &&
+    /\b(?:response_format|json_object)\b/i.test(message)
+  ) {
+    patch.omitResponseFormat = true;
+  }
+  if (
+    'max_completion_tokens' in requestBody &&
+    /\bmax_completion_tokens\b/i.test(message)
+  ) {
+    patch.useMaxTokens = true;
+  }
+  if (
+    'reasoning_effort' in requestBody &&
+    /\breasoning_effort\b/i.test(message)
+  ) {
+    patch.omitReasoningEffort = true;
+  }
+  if ('reasoning' in requestBody && /\breasoning\b/i.test(message)) {
+    patch.omitReasoning = true;
+  }
+  if ('thinking' in requestBody && /\bthinking\b/i.test(message)) {
+    patch.omitThinking = true;
+  }
+  if ('temperature' in requestBody && /\btemperature\b/i.test(message)) {
+    patch.omitTemperature = true;
+  }
+
+  return Object.keys(patch).length > 0 ? patch : null;
+}
 
 export class AiTruncationError extends Error {
   readonly permanent = true;
@@ -231,6 +343,8 @@ export interface AiClientConfig {
   providerId?: string;
   defaultHeaders?: Record<string, string>;
   supportsTemperature?: boolean;
+  supportsStructuredOutput?: boolean;
+  isReasoning?: boolean;
   allowLoopback?: boolean;
 }
 
@@ -356,11 +470,72 @@ export function createAiClient(config: AiClientConfig) {
     providerId = '',
     defaultHeaders = {},
     supportsTemperature = true,
+    supportsStructuredOutput,
+    isReasoning = false,
     allowLoopback = false,
   } = config;
+  const normalizedBaseUrl = baseUrl.trim().replace(/\/+$/, '');
+  const capabilityCacheKey = getCapabilityCacheKey(normalizedBaseUrl, model);
   const isDeepSeek =
     providerId.toLowerCase() === 'deepseek' ||
     model.toLowerCase().startsWith('deepseek-');
+  const isOpenAi =
+    !isDeepSeek && isOpenAiEndpoint(providerId, normalizedBaseUrl);
+  const isOpenRouter =
+    !isDeepSeek && isOpenRouterEndpoint(providerId, normalizedBaseUrl);
+
+  function buildRequestBody(
+    systemPrompt: string,
+    userPrompt: string,
+    maxTokens: number,
+    options: { jsonMode?: boolean },
+    override: CapabilityFallbackOverride,
+  ): Record<string, unknown> {
+    const requestBody: Record<string, unknown> = {
+      model,
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userPrompt },
+      ],
+    };
+
+    if (isOpenAi && isReasoning && !override.useMaxTokens) {
+      requestBody.max_completion_tokens = maxTokens;
+    } else {
+      requestBody.max_tokens = maxTokens;
+    }
+
+    if (
+      options.jsonMode &&
+      supportsStructuredOutput !== false &&
+      !override.omitResponseFormat
+    ) {
+      requestBody.response_format = { type: 'json_object' };
+    }
+
+    if (isDeepSeek) {
+      // DeepSeek V4 enables thinking by default. With a small JSON budget it
+      // can spend the entire completion on reasoning_content and return an
+      // empty message.content. Article enrichment needs the final JSON, not
+      // the hidden reasoning trace.
+      if (!override.omitThinking) {
+        requestBody.thinking = { type: 'disabled' };
+      }
+    } else {
+      if (supportsTemperature && !override.omitTemperature) {
+        requestBody.temperature = 0.1;
+      }
+      if (isReasoning) {
+        if (isOpenAi && !override.omitReasoningEffort) {
+          requestBody.reasoning_effort = 'low';
+        } else if (isOpenRouter && !override.omitReasoning) {
+          requestBody.reasoning = { effort: 'low' };
+        }
+      }
+    }
+
+    return requestBody;
+  }
 
   async function completeChatWithMeta(
     systemPrompt: string,
@@ -368,28 +543,8 @@ export function createAiClient(config: AiClientConfig) {
     maxTokens = 512,
     options: { jsonMode?: boolean; signal?: AbortSignal } = {},
   ): Promise<AiCompletionMetadata> {
-    const endpoint = `${baseUrl.replace(/\/+$/, '')}/chat/completions`;
-    const requestBody: Record<string, unknown> = {
-      model,
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: userPrompt },
-      ],
-      max_tokens: maxTokens,
-    };
-
-    if (isDeepSeek) {
-      // DeepSeek V4 enables thinking by default. With a small JSON budget it
-      // can spend the entire completion on reasoning_content and return an
-      // empty message.content. Article enrichment needs the final JSON, not
-      // the hidden reasoning trace.
-      requestBody.thinking = { type: 'disabled' };
-      if (options.jsonMode) {
-        requestBody.response_format = { type: 'json_object' };
-      }
-    } else {
-      if (supportsTemperature) requestBody.temperature = 0.1;
-    }
+    const endpoint = `${normalizedBaseUrl}/chat/completions`;
+    const cachedOverride = getCapabilityFallbackOverride(capabilityCacheKey);
 
     const timeoutController = new AbortController();
     const timeoutId = setTimeout(() => {
@@ -408,10 +563,10 @@ export function createAiClient(config: AiClientConfig) {
       ...defaultHeaders,
     };
 
-    let res: Response;
-    let rawBody: string;
-    try {
-      ({ response: res } = await fetchSafe(
+    async function sendAttempt(
+      requestBody: Record<string, unknown>,
+    ): Promise<{ res: Response; rawBody: string }> {
+      const { response: attemptRes } = await fetchSafe(
         endpoint,
         {
           method: 'POST',
@@ -424,16 +579,58 @@ export function createAiClient(config: AiClientConfig) {
           maxBytes: MAX_JSON_RESPONSE_BYTES,
           allowLoopback: Boolean(allowLoopback) && isLoopbackUrl(endpoint),
         },
-      ));
+      );
 
-      if (!res.ok) {
-        throw await readNonOkProviderHttpError(res, {
+      if (!attemptRes.ok) {
+        throw await readNonOkProviderHttpError(attemptRes, {
           providerLabel: 'AI provider',
           extraSecrets: [apiKey],
         });
       }
 
-      rawBody = await readResponseText(res, MAX_JSON_RESPONSE_BYTES);
+      const attemptBody = await readResponseText(
+        attemptRes,
+        MAX_JSON_RESPONSE_BYTES,
+      );
+      return { res: attemptRes, rawBody: attemptBody };
+    }
+
+    let res: Response;
+    let rawBody: string;
+    try {
+      const initialBody = buildRequestBody(
+        systemPrompt,
+        userPrompt,
+        maxTokens,
+        options,
+        cachedOverride,
+      );
+      try {
+        ({ res, rawBody } = await sendAttempt(initialBody));
+      } catch (error) {
+        if (error instanceof ProviderHttpError && !signal.aborted) {
+          const fallbackPatch = detectParameterFallback(error, initialBody);
+          if (fallbackPatch) {
+            const retryOverride: CapabilityFallbackOverride = {
+              ...cachedOverride,
+              ...fallbackPatch,
+            };
+            const retryBody = buildRequestBody(
+              systemPrompt,
+              userPrompt,
+              maxTokens,
+              options,
+              retryOverride,
+            );
+            ({ res, rawBody } = await sendAttempt(retryBody));
+            setCapabilityFallbackOverride(capabilityCacheKey, retryOverride);
+          } else {
+            throw error;
+          }
+        } else {
+          throw error;
+        }
+      }
     } finally {
       clearTimeout(timeoutId);
     }
@@ -589,10 +786,15 @@ export function createAiClient(config: AiClientConfig) {
   async function analyzeArticleWithMeta(
     input: ArticleAnalysisInput,
   ): Promise<ArticleAnalysisWithMeta> {
+    const analysisMaxTokens = isReasoning
+      ? ARTICLE_ANALYSIS_REASONING_MAX_TOKENS
+      : isDeepSeek
+        ? ARTICLE_ANALYSIS_DEEPSEEK_MAX_TOKENS
+        : ARTICLE_ANALYSIS_MAX_TOKENS;
     const completion = await completeChatWithMeta(
       ARTICLE_ANALYSIS_SYSTEM_PROMPT,
       buildArticleAnalysisPrompt(input),
-      isDeepSeek ? 1024 : 768,
+      analysisMaxTokens,
       { jsonMode: true },
     );
     let parsed: unknown;
