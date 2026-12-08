@@ -19,6 +19,7 @@ export const OFFLINE_SHELL_ROUTES = [
   '/recovery',
   '/feeds',
   '/feeds/[id]',
+  '/articles/[id]',
 ] as const;
 const OFFLINE_STATIC_URLS = [
   'offline',
