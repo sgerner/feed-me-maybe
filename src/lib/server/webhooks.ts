@@ -812,6 +812,18 @@ function getUnambiguousLegacyWebhookTargets(
   }
 }
 
+function isRecoveredCredentialErrorMessage(
+  message: string | null | undefined,
+  secretUnreadable: boolean,
+  headersUnreadable: boolean,
+): boolean {
+  if (!message) return false;
+  return (
+    (!secretUnreadable && message === UNREADABLE_SECRET_ERROR) ||
+    (!headersUnreadable && message === UNREADABLE_HEADERS_ERROR)
+  );
+}
+
 function hasWebhookDiagnosticRows(db: ReturnType<typeof getDb>): boolean {
   return Boolean(
     db
@@ -1711,13 +1723,14 @@ export async function executeWebhookDeliveryJob(
   const isReplay =
     Boolean(job.payload && typeof job.payload === 'object') &&
     (job.payload as Record<string, unknown>).replay === true;
+  const allowDisabledAttempt = isReplay && job.attempts === 1;
 
   const claimOutcome = db
     .transaction((): 'claimed' | 'disabled' | 'superseded' => {
       if (!isActiveJobAttempt(job, db)) {
         return 'superseded';
       }
-      if (!hook.enabled && !isReplay) {
+      if (!hook.enabled && !allowDisabledAttempt) {
         const disabledUpdate = db
           .prepare(
             `UPDATE webhook_deliveries
@@ -1991,6 +2004,7 @@ export async function replayWebhookDelivery(
         now,
         maxAttempts: replayMaxAttempts,
         scheduledAt: now,
+        allowDisabled: !hook.enabled && options.confirm === true,
       });
       db.prepare(
         `UPDATE webhook_deliveries
@@ -2338,11 +2352,25 @@ export function reconcileWebhookDeliveries(
       let requeued = 0;
       let rescheduled = 0;
       let dueCount = 0;
+      const clearUnreadableCredentialLogs = hasWebhookDiagnosticRows(db)
+        ? db.prepare(
+            `DELETE FROM app_error_logs
+             WHERE source IN ('webhooks', 'webhook.dispatch')
+               AND message IN (?, ?)
+               AND json_valid(details) = 1
+               AND json_extract(details, '$.webhookId') = ?`,
+          )
+        : null;
 
       for (const hook of hooks) {
         if (getUnreadableCredentialError(hook)) {
           continue;
         }
+        clearUnreadableCredentialLogs?.run(
+          UNREADABLE_SECRET_ERROR,
+          UNREADABLE_HEADERS_ERROR,
+          hook.id,
+        );
 
         if (immediateRetry) {
           const queuedJobs = selectActiveQueuedJobs.all(
@@ -2763,17 +2791,9 @@ export function getWebhooks(db = getDb()): PublicWebhookRow[] {
              ),
              0
            ) AS failed_deliveries_count,
-           COALESCE(
-             SUM(
-               CASE
-                 WHEN enabled = 0 AND status IN ('queued', 'retrying', 'processing') THEN 1
-                 ELSE 0
-               END
-             ),
-             0
-           ) AS paused_deliveries_count
+           COALESCE(SUM(is_paused), 0) AS paused_deliveries_count
          FROM (
-           SELECT w.id AS webhook_id, 1 AS enabled, d.status
+           SELECT w.id AS webhook_id, 1 AS enabled, d.status, 0 AS is_paused
            FROM webhooks w
            JOIN webhook_deliveries d
              ON d.webhook_id = w.id
@@ -2781,17 +2801,38 @@ export function getWebhooks(db = getDb()): PublicWebhookRow[] {
             AND d.event_type != 'webhook.test'
            WHERE w.enabled = 1
            UNION ALL
-           SELECT w.id AS webhook_id, 0 AS enabled, d.status
+           SELECT
+             w.id AS webhook_id,
+             0 AS enabled,
+             d.status,
+             CASE
+               WHEN d.status IN ('queued', 'retrying', 'processing')
+                 AND (
+                   d.job_id IS NULL
+                   OR j.id IS NULL
+                   OR j.status NOT IN ('queued', 'processing')
+                 )
+                 AND NOT EXISTS (
+                   SELECT 1 FROM jobs active_j
+                   WHERE active_j.type = ?
+                     AND active_j.status IN ('queued', 'processing')
+                     AND CASE WHEN json_valid(active_j.payload) = 1
+                              THEN json_extract(active_j.payload, '$.deliveryId') END = d.id
+                 )
+               THEN 1
+               ELSE 0
+             END AS is_paused
            FROM webhooks w
            JOIN webhook_deliveries d
              ON d.webhook_id = w.id
             AND d.status IN ('failed', 'queued', 'retrying', 'processing')
             AND d.event_type != 'webhook.test'
+           LEFT JOIN jobs j ON j.id = d.job_id
            WHERE w.enabled = 0
          )
          GROUP BY webhook_id`,
       )
-      .all() as Array<{
+      .all(WEBHOOK_DELIVER_JOB_TYPE) as Array<{
       webhook_id: string;
       retryable_failed_count: number | null;
       failed_deliveries_count: number | null;
@@ -2846,10 +2887,24 @@ export function getWebhooks(db = getDb()): PublicWebhookRow[] {
          AND status IN ('failed', 'retrying')`,
     );
     const countPaused = db.prepare(
-      `SELECT COUNT(*) AS count FROM webhook_deliveries
-       WHERE webhook_id = ?
-         AND event_type != 'webhook.test'
-         AND status IN ('queued', 'retrying', 'processing')`,
+      `SELECT COUNT(*) AS count
+       FROM webhook_deliveries d
+       LEFT JOIN jobs j ON j.id = d.job_id
+       WHERE d.webhook_id = ?
+         AND d.event_type != 'webhook.test'
+         AND d.status IN ('queued', 'retrying', 'processing')
+         AND (
+           d.job_id IS NULL
+           OR j.id IS NULL
+           OR j.status NOT IN ('queued', 'processing')
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM jobs active_j
+           WHERE active_j.type = ?
+             AND active_j.status IN ('queued', 'processing')
+             AND CASE WHEN json_valid(active_j.payload) = 1
+                      THEN json_extract(active_j.payload, '$.deliveryId') END = d.id
+         )`,
     );
 
     for (const hook of hooks) {
@@ -2888,8 +2943,10 @@ export function getWebhooks(db = getDb()): PublicWebhookRow[] {
         pausedCountByHookId.set(hook.id, 0);
       } else {
         const pausedCount = Number(
-          (countPaused.get(hook.id) as { count?: number } | undefined)?.count ??
-            0,
+          (
+            countPaused.get(hook.id, WEBHOOK_DELIVER_JOB_TYPE) as
+              { count?: number } | undefined
+          )?.count ?? 0,
         );
         failedCountByHookId.set(hook.id, retryableCount);
         pausedCountByHookId.set(hook.id, pausedCount);
@@ -2988,8 +3045,33 @@ export function getWebhooks(db = getDb()): PublicWebhookRow[] {
       webhookIdsByTarget.get(target)?.length === 1
         ? latestErrorLogByTarget.get(target)
         : undefined;
-    const loggedFailure =
+    const rawLoggedFailure =
       latestErrorLogByHookId.get(hook.id) || legacyFailure || null;
+    const loggedFailure =
+      rawLoggedFailure &&
+      !isRecoveredCredentialErrorMessage(
+        rawLoggedFailure.message,
+        secretUnreadable,
+        headersUnreadable,
+      )
+        ? rawLoggedFailure
+        : null;
+    const latestDeliveryHasRecoveredCredentialError = Boolean(
+      latestDelivery &&
+      isRecoveredCredentialErrorMessage(
+        latestDelivery.error_message,
+        secretUnreadable,
+        headersUnreadable,
+      ),
+    );
+    const latestFailedEventHasRecoveredCredentialError = Boolean(
+      latestFailedEventDelivery &&
+      isRecoveredCredentialErrorMessage(
+        latestFailedEventDelivery.error_message,
+        secretUnreadable,
+        headersUnreadable,
+      ),
+    );
 
     let activeFailure: PublicWebhookFailure | null = null;
     if (latestDelivery) {
@@ -3004,7 +3086,10 @@ export function getWebhooks(db = getDb()): PublicWebhookRow[] {
           status: 'failed',
           ...(loggedFailure.event ? { event: loggedFailure.event } : {}),
         };
-      } else if (latestDelivery.status === 'retrying') {
+      } else if (
+        latestDelivery.status === 'retrying' &&
+        !latestDeliveryHasRecoveredCredentialError
+      ) {
         activeFailure = {
           message: latestDelivery.error_message || 'Delivery retrying',
           failedAt: latestDelivery.updated_at,
@@ -3017,6 +3102,7 @@ export function getWebhooks(db = getDb()): PublicWebhookRow[] {
         };
       } else if (
         latestDelivery.status === 'failed' &&
+        !latestDeliveryHasRecoveredCredentialError &&
         ((latestDelivery.event_type !== 'webhook.test' &&
           (loggedFailure ||
             hook.updated_at <= hook.created_at ||
@@ -3039,6 +3125,7 @@ export function getWebhooks(db = getDb()): PublicWebhookRow[] {
         };
       } else if (
         latestFailedEventDelivery &&
+        !latestFailedEventHasRecoveredCredentialError &&
         (latestDelivery.event_type === 'webhook.test' ||
           latestDelivery.status === 'failed')
       ) {
@@ -3348,7 +3435,6 @@ export async function updateWebhook(
         { webhookId: id },
         {
           supersededBy: 'webhook_disabled',
-          excludeReplay: true,
           preserveQueuedRecord: true,
           now,
         },
@@ -3371,14 +3457,7 @@ export async function updateWebhook(
              updated_at = MAX(updated_at, ?)
          WHERE webhook_id = ?
            AND event_type != 'webhook.test'
-           AND status IN ('queued', 'retrying', 'processing')
-           AND NOT EXISTS (
-             SELECT 1 FROM jobs replay_j
-             WHERE replay_j.id = webhook_deliveries.job_id
-               AND replay_j.status IN ('queued', 'processing')
-               AND json_valid(replay_j.payload) = 1
-               AND COALESCE(json_extract(replay_j.payload, '$.replay'), 0) = 1
-           )`,
+           AND status IN ('queued', 'retrying', 'processing')`,
       ).run(updatedAt, id);
     }
   }).immediate();

@@ -19,7 +19,9 @@ import {
   enqueueWebhookEvent,
   enqueueWebhookEventsBatch,
   getWebhooks,
+  reconcileWebhookDeliveries,
   replayWebhookDelivery,
+  retryFailedWebhookDeliveries,
   testWebhook,
   updateWebhook,
   validatePublicUrlWithDns,
@@ -4045,6 +4047,253 @@ describe('Webhooks', () => {
       });
       expect(fetchMock).toHaveBeenCalledTimes(1);
     } finally {
+      if (hookId) deleteWebhook(hookId);
+      errorLog.mockRestore();
+    }
+  });
+
+  it('enforces disable guards on retried and replayed deliveries, limits confirmed disabled replays to one attempt, and excludes active jobs from paused_deliveries_count', async () => {
+    const db = getDb();
+    const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
+    let hookId: string | null = null;
+
+    try {
+      hookId = await createWebhook(
+        'Disable Guard Hook',
+        WEBHOOK_URL,
+        ['article.saved'],
+        'guard-secret',
+      );
+
+      // 1. Seed a permanently failed delivery, bulk-retry it into retrying (503), then disable the webhook.
+      fetchMock.mockResolvedValueOnce(
+        new Response('Bad Request', { status: 400 }),
+      );
+      const initialDispatch = await dispatchWebhookEvent({
+        type: 'article.saved',
+        timestamp: 1700500000000,
+        payload: {
+          article: {
+            id: 'disable-guard-art',
+            title: 'Disable Guard Story',
+            url: 'https://example.com/disable-guard',
+          },
+        },
+      });
+      const deliveryId = initialDispatch.deliveryIds[0]!;
+      expect(
+        db
+          .prepare('SELECT status FROM webhook_deliveries WHERE id = ?')
+          .get(deliveryId),
+      ).toEqual({ status: 'failed' });
+
+      fetchMock.mockClear();
+      fetchMock.mockResolvedValueOnce(
+        new Response('Temporary Outage', { status: 503 }),
+      );
+      const bulkRetry = await retryFailedWebhookDeliveries(hookId);
+      expect(bulkRetry).toMatchObject({
+        retried: 1,
+        retrying: 1,
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      const retryingAfterBulk = db
+        .prepare(
+          'SELECT status, job_id, next_retry_at FROM webhook_deliveries WHERE id = ?',
+        )
+        .get(deliveryId) as {
+        status: string;
+        job_id: string | null;
+        next_retry_at: number | null;
+      };
+      expect(retryingAfterBulk.status).toBe('retrying');
+      expect(retryingAfterBulk.job_id).toBeTruthy();
+
+      await updateWebhook(hookId, { enabled: false });
+      fetchMock.mockClear();
+      await runDueJobs({
+        now: (retryingAfterBulk.next_retry_at ?? Date.now()) + 60_000,
+        types: [WEBHOOK_DELIVER_JOB_TYPE],
+      });
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      expect(
+        db
+          .prepare(
+            'SELECT status, job_id, next_retry_at FROM webhook_deliveries WHERE id = ?',
+          )
+          .get(deliveryId),
+      ).toEqual({
+        status: 'retrying',
+        job_id: null,
+        next_retry_at: null,
+      });
+      expect(
+        getWebhooks().find((h) => h.id === hookId)?.paused_deliveries_count,
+      ).toBe(1);
+
+      // 2. Re-enable, replay into retrying (503), then disable again -> zero further outbound HTTP requests.
+      await updateWebhook(hookId, { enabled: true });
+      fetchMock.mockClear();
+      fetchMock.mockResolvedValueOnce(
+        new Response('Still Down', { status: 503 }),
+      );
+      const enabledReplay = await replayWebhookDelivery(hookId, deliveryId);
+      expect(enabledReplay.status).toBe('retrying');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      await updateWebhook(hookId, { enabled: false });
+      fetchMock.mockClear();
+      await runDueJobs({
+        now: (enabledReplay.next_retry_at ?? Date.now()) + 60_000,
+        types: [WEBHOOK_DELIVER_JOB_TYPE],
+      });
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(
+        getWebhooks().find((h) => h.id === hookId)?.paused_deliveries_count,
+      ).toBe(1);
+
+      // 3. Confirmed replay on a disabled webhook sends exactly one outbound attempt.
+      // If that attempt fails with 503, it pauses and schedules zero background retries.
+      fetchMock.mockClear();
+      fetchMock.mockResolvedValueOnce(
+        new Response('Retryable 503', { status: 503 }),
+      );
+      const disabledReplay = await replayWebhookDelivery(hookId, deliveryId, {
+        confirm: true,
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(disabledReplay).toMatchObject({
+        id: deliveryId,
+        status: 'retrying',
+        attempts: 1,
+        response_status: 503,
+        next_retry_at: null,
+      });
+      expect(
+        db
+          .prepare(
+            "SELECT COUNT(*) AS count FROM jobs WHERE type = ? AND status IN ('queued', 'processing') AND json_extract(payload, '$.deliveryId') = ?",
+          )
+          .get(WEBHOOK_DELIVER_JOB_TYPE, deliveryId),
+      ).toEqual({ count: 0 });
+      expect(
+        getWebhooks().find((h) => h.id === hookId)?.paused_deliveries_count,
+      ).toBe(1);
+
+      fetchMock.mockClear();
+      await runDueJobs({
+        now: Date.now() + 3_600_000,
+        types: [WEBHOOK_DELIVER_JOB_TYPE],
+      });
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      // 4. paused_deliveries_count excludes any delivery that still has an active queued/processing job.
+      const activeJobId = 'active-job-for-disabled-hook';
+      const activeNow = Date.now();
+      db.prepare(
+        `INSERT INTO jobs (
+          id, type, status, payload, result, error_message,
+          attempts, max_attempts, scheduled_at, started_at, completed_at, created_at
+        ) VALUES (?, ?, 'queued', ?, '{}', '', 0, 5, ?, NULL, NULL, ?)`,
+      ).run(
+        activeJobId,
+        WEBHOOK_DELIVER_JOB_TYPE,
+        JSON.stringify({ deliveryId, webhookId: hookId }),
+        activeNow + 60_000,
+        activeNow,
+      );
+      db.prepare('UPDATE webhook_deliveries SET job_id = ? WHERE id = ?').run(
+        activeJobId,
+        deliveryId,
+      );
+      expect(
+        getWebhooks().find((h) => h.id === hookId)?.paused_deliveries_count,
+      ).toBe(0);
+    } finally {
+      if (hookId) deleteWebhook(hookId);
+      errorLog.mockRestore();
+    }
+  });
+
+  it('clears recovered unreadable-credential errors from getWebhooks and app_error_logs while preserving non-credential test failures', async () => {
+    const db = getDb();
+    const originalSecret = process.env.APP_SECRET;
+    const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
+    let hookId: string | null = null;
+
+    try {
+      process.env.APP_SECRET = 'a'.repeat(32);
+      hookId = await createWebhook(
+        'Recoverable Secret Hook',
+        WEBHOOK_URL,
+        ['article.saved'],
+        'recoverable-signing-secret',
+      );
+
+      // Mismatch APP_SECRET and trigger a failed webhook.test ping
+      process.env.APP_SECRET = 'b'.repeat(32);
+      const mismatchedTest = await testWebhook(hookId);
+      expect(mismatchedTest.ok).toBe(false);
+      expect(mismatchedTest.error).toContain('signing secret is unreadable');
+
+      const mismatchedView = getWebhooks().find((h) => h.id === hookId);
+      expect(mismatchedView).toMatchObject({
+        secret_unreadable: true,
+        last_error:
+          'Webhook signing secret is unreadable. Restore APP_SECRET or replace the signing secret.',
+      });
+      expect(mismatchedView?.last_failure).not.toBeNull();
+      expect(
+        db
+          .prepare(
+            "SELECT COUNT(*) FROM app_error_logs WHERE json_extract(details, '$.webhookId') = ?",
+          )
+          .pluck()
+          .get(hookId),
+      ).toBe(1);
+
+      // Restore APP_SECRET: getWebhooks immediately clears stale unreadable-secret diagnostics
+      process.env.APP_SECRET = 'a'.repeat(32);
+      const recoveredView = getWebhooks().find((h) => h.id === hookId);
+      expect(recoveredView).toMatchObject({
+        has_secret: 1,
+        secret_unreadable: false,
+        last_error: null,
+        last_failure: null,
+      });
+
+      // reconcileWebhookDeliveries clears stale unreadable-credential app_error_logs without re-enqueuing webhook.test
+      const reconcileResult = reconcileWebhookDeliveries({ webhookId: hookId });
+      expect(reconcileResult.requeued).toBe(0);
+      expect(
+        db
+          .prepare(
+            "SELECT COUNT(*) FROM app_error_logs WHERE json_extract(details, '$.webhookId') = ?",
+          )
+          .pluck()
+          .get(hookId),
+      ).toBe(0);
+
+      // Non-credential test failures remain visible in last_error and last_failure
+      fetchMock.mockResolvedValueOnce(
+        new Response('Service Unavailable', {
+          status: 503,
+          statusText: 'Service Unavailable',
+        }),
+      );
+      const realTestFailure = await testWebhook(hookId);
+      expect(realTestFailure.ok).toBe(false);
+      const afterRealFailure = getWebhooks().find((h) => h.id === hookId);
+      expect(afterRealFailure?.last_error).toContain('HTTP 503');
+      expect(afterRealFailure?.last_failure).toMatchObject({
+        event: 'webhook.test',
+        status: 'failed',
+        responseStatus: 503,
+      });
+    } finally {
+      process.env.APP_SECRET = originalSecret;
       if (hookId) deleteWebhook(hookId);
       errorLog.mockRestore();
     }

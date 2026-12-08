@@ -3215,6 +3215,7 @@ export function enqueueWebhookReplayJob(
     now?: number;
     maxAttempts?: number;
     scheduledAt?: number | null;
+    allowDisabled?: boolean;
   } = {},
 ): JobRecord {
   const db = getDb();
@@ -3233,7 +3234,7 @@ export function enqueueWebhookReplayJob(
       payload: {
         deliveryId,
         webhookId,
-        replay: true,
+        ...(options.allowDisabled === true ? { replay: true } : {}),
       },
       maxAttempts,
       scheduledAt,
@@ -3263,6 +3264,7 @@ export function enqueueWebhookDelivery(
       now: options.now,
       maxAttempts: options.maxAttempts,
       scheduledAt: options.scheduledAt,
+      allowDisabled: true,
     });
   }
   return enqueueJob(
@@ -10670,14 +10672,13 @@ function failOrRetryJob(
             : {}),
         };
       }
-      if (job.type === WEBHOOK_DELIVER_JOB_TYPE) {
+      if (job.type === WEBHOOK_DELIVER_JOB_TYPE && !exhausted) {
         const whPayload = job.payload as Record<string, unknown>;
         const whId =
           typeof whPayload.webhookId === 'string' ? whPayload.webhookId : '';
         const whDeliveryId =
           typeof whPayload.deliveryId === 'string' ? whPayload.deliveryId : '';
-        const isReplay = whPayload.replay === true;
-        if (whId && whDeliveryId && !isReplay) {
+        if (whId && whDeliveryId) {
           const hookRow = db
             .prepare('SELECT enabled FROM webhooks WHERE id = ?')
             .get(whId) as { enabled: number } | undefined;
