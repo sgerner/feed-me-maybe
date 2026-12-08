@@ -10853,6 +10853,7 @@ function failOrRetryJob(
 async function executeJob(
   job: JobRecord,
   now: number | (() => number) = Date.now,
+  startedAiRevision: number | null = null,
 ): Promise<Record<string, unknown>> {
   const payload = job.payload as Record<string, unknown>;
   const getJobNow = typeof now === 'function' ? now : () => now;
@@ -11035,6 +11036,18 @@ async function executeJob(
       }
     }
     if (observed.entered && !observed.committed) {
+      const configChangedMidFlight =
+        startedAiRevision !== null &&
+        (getAiConfigRevision(db) !== startedAiRevision ||
+          hasUnreadableActiveAiCredentials(db));
+      if (
+        configChangedMidFlight &&
+        metaRow?.analysis_status !== 'skipped' &&
+        (manual ||
+          canAnalyzeExistingArticle(articleId, { interactive: true, db }))
+      ) {
+        return { articleId, processed: false };
+      }
       return { articleId, processed: false, skipped: true };
     }
     const telemetry = observed.value;
@@ -11314,7 +11327,7 @@ async function settleClaimedJobWithOutput(
   const startedAiRevision =
     job.type === AI_PROCESS_JOB_TYPE ? getAiConfigRevision() : null;
   try {
-    const output = await executeJob(job, getNow);
+    const output = await executeJob(job, getNow, startedAiRevision);
     const finishNow = getNow();
     if (
       startedAiRevision !== null &&
