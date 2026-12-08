@@ -1,3 +1,8 @@
+import {
+  fetchSafe,
+  MAX_JSON_RESPONSE_BYTES,
+  readResponseText,
+} from '#lib/server/network.ts';
 import type { AiProvider, AiModel } from './types';
 
 const MODELS_DEV_URL = 'https://models.dev/api.json';
@@ -5,11 +10,23 @@ const CACHE_TTL = 1000 * 60 * 60; // 1 hour
 const OPENAI_API_URL = 'https://api.openai.com/v1';
 const OPENAI_COMPATIBLE_NPM = '@ai-sdk/openai-compatible';
 
-let cache: { data: any; timestamp: number } | null = null;
-let pendingFetch: Promise<any> | null = null;
+let cache: { data: Record<string, any>; timestamp: number } | null = null;
+let pendingFetch: Promise<Record<string, any>> | null = null;
 
 function isRecord(value: unknown): value is Record<string, any> {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+function safeHttpUrl(value: unknown): string | undefined {
+  if (typeof value !== 'string' || !value.trim()) return undefined;
+  try {
+    const url = new URL(value.trim());
+    if (!['http:', 'https:'].includes(url.protocol)) return undefined;
+    if (url.username || url.password) return undefined;
+    return url.href;
+  } catch {
+    return undefined;
+  }
 }
 
 function compatibleBaseUrl(id: string, provider: Record<string, any>): string {
@@ -65,16 +82,28 @@ async function fetchModelsDev() {
 
   pendingFetch = (async () => {
     try {
-      const response = await fetch(MODELS_DEV_URL, {
-        signal: AbortSignal.timeout(5_000),
-      });
+      const { response } = await fetchSafe(
+        MODELS_DEV_URL,
+        {
+          signal: AbortSignal.timeout(5_000),
+        },
+        {
+          maxBytes: MAX_JSON_RESPONSE_BYTES,
+        },
+      );
       if (!response.ok) {
+        await response.body?.cancel();
         throw new Error(`Failed to fetch models.dev: ${response.statusText}`);
       }
 
-      const data = await response.json();
-      cache = { data, timestamp: Date.now() };
-      return data;
+      const rawBody = await readResponseText(response, MAX_JSON_RESPONSE_BYTES);
+      const parsed: unknown = JSON.parse(rawBody);
+      if (!isRecord(parsed)) {
+        throw new Error('Invalid models.dev catalog');
+      }
+
+      cache = { data: parsed, timestamp: Date.now() };
+      return parsed;
     } catch (error) {
       if (cache) return cache.data;
       throw error;
@@ -130,7 +159,7 @@ export async function getProviders(): Promise<AiProvider[]> {
       name: rawProvider.name || id,
       description: rawProvider.description || '',
       baseUrl,
-      docsUrl: rawProvider.doc,
+      docsUrl: safeHttpUrl(rawProvider.doc),
       npm: rawProvider.npm,
       requiredEnvVars: Array.isArray(rawProvider.env)
         ? rawProvider.env.filter(

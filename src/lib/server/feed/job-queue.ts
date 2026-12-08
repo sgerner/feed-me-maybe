@@ -8294,6 +8294,8 @@ export function enqueueJevBackfill(
 export function retryFailedJevJobs(
   options: { limit?: number; now?: number } = {},
 ): number {
+  if (!isRankingProviderConfigured()) return 0;
+
   const db = getDb();
   const now = options.now ?? Date.now();
   const limit = Math.max(

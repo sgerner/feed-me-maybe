@@ -9292,6 +9292,70 @@ describe('feed job queue', () => {
     ]);
   });
 
+  it('blocks retryFailedJevJobs and returns HTTP 409 from POST /api/feeds/jev-retry when the active ranking provider is unconfigured', async () => {
+    jevMocks.isRankingProviderConfigured.mockReturnValue(false);
+    const { getJob, retryFailedJevJobs } = await import('./job-queue');
+    const { POST: jevRetryPost } =
+      await import('../../../routes/api/feeds/jev-retry/+server');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES ('feed-jev-unconfigured', 'https://unconfigured.example/rss', 'Unconfigured Feed', 1, ?, ?)`,
+    ).run(now, now);
+
+    db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, hidden, jev_score, rejected, jev_error, jev_processed_at, fetched_at, created_at, updated_at)
+       VALUES
+         ('art-jev-unconfigured', 'feed-jev-unconfigured', 'https://unconfigured.example/1', 'Unconfigured Story', 0, NULL, 0, 'Provider HTTP 502', ?, ?, ?, ?)`,
+    ).run(now - 1_000, now, now, now);
+
+    db.prepare(
+      `INSERT INTO jobs
+         (id, type, status, payload, attempts, max_attempts, error_message, completed_at, created_at)
+       VALUES ('jev-job-unconfigured', 'jev_process', 'failed', ?, 3, 3, 'Provider HTTP 502', ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'art-jev-unconfigured',
+        feedId: 'feed-jev-unconfigured',
+      }),
+      now - 1_000,
+      now - 5_000,
+    );
+
+    expect(retryFailedJevJobs({ limit: 10, now })).toBe(0);
+    expect(getJob('jev-job-unconfigured')).toMatchObject({
+      status: 'failed',
+      attempts: 3,
+      errorMessage: 'Provider HTTP 502',
+    });
+
+    const response = await jevRetryPost({
+      locals: { sessionId: 'sess-jev' },
+      request: new Request('http://localhost/api/feeds/jev-retry', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ limit: 10 }),
+      }),
+    } as never);
+    expect(response.status).toBe(409);
+    const payload = (await response.json()) as { error?: string };
+    expect(payload.error).toContain('ranking provider');
+
+    expect(getJob('jev-job-unconfigured')).toMatchObject({
+      status: 'failed',
+      attempts: 3,
+      errorMessage: 'Provider HTTP 502',
+    });
+    const articleRow = db
+      .prepare('SELECT jev_error FROM articles WHERE id = ?')
+      .get('art-jev-unconfigured') as { jev_error: string } | undefined;
+    expect(articleRow?.jev_error).toBe('Provider HTTP 502');
+  });
+
   it('deduplicates multi-attempt lease recovery errors, settles hung and Retry-After 10th-error polls terminally, and preserves retryAt floors for forced retries', async () => {
     const {
       enqueueFeedFetch,

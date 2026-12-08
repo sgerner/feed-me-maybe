@@ -693,6 +693,88 @@ describe('Settings inline feedback, memory archive controls, and status retry in
     );
   });
 
+  it('disables #retry-failed-jev-jobs and blocks submission when activeProviderConfigured is false on /settings/status', async () => {
+    mounted = mount(SettingsStatusPage, {
+      target: domEnv.container,
+      props: {
+        data: {
+          jev: {
+            configured: true,
+            activeProvider: 'subq',
+            activeProviderConfigured: false,
+            subqConfigured: false,
+            retryableFailedCount: 2,
+            scored: 5,
+            missing: 2,
+            jobs: [{ status: 'failed', count: 2 }],
+            recentJobs: [],
+            errors: [],
+          },
+        },
+      },
+    });
+    flushSync();
+    await tick();
+
+    const retryBtn = domEnv.container.querySelector<HTMLButtonElement>(
+      '#retry-failed-jev-jobs',
+    );
+    expect(retryBtn).not.toBeNull();
+    expect(retryBtn?.getAttribute('aria-disabled')).toBe('true');
+
+    retryBtn!.click();
+    flushSync();
+    await tick();
+    expect(csrfMocks.fetchWithCsrf).not.toHaveBeenCalled();
+  });
+
+  it('surfaces HTTP 409 inline on /settings/status when provider credentials were removed after page load', async () => {
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json(
+        {
+          error:
+            'Configure credentials for the active ranking provider before retrying.',
+        },
+        { status: 409 },
+      ),
+    );
+
+    mounted = mount(SettingsStatusPage, {
+      target: domEnv.container,
+      props: {
+        data: {
+          jev: {
+            configured: true,
+            activeProvider: 'jev',
+            activeProviderConfigured: true,
+            retryableFailedCount: 1,
+            scored: 5,
+            missing: 1,
+            jobs: [{ status: 'failed', count: 1 }],
+            recentJobs: [],
+            errors: [],
+          },
+        },
+      },
+    });
+    flushSync();
+    await tick();
+
+    const retryBtn = domEnv.container.querySelector<HTMLButtonElement>(
+      '#retry-failed-jev-jobs',
+    );
+    expect(retryBtn?.getAttribute('aria-disabled')).toBe('false');
+
+    retryBtn!.click();
+    await vi.waitFor(() => {
+      const alertEl = domEnv.container.querySelector('[role="alert"]');
+      expect(alertEl?.textContent).toContain(
+        'Configure credentials for the active ranking provider before retrying.',
+      );
+    });
+    expect(navMocks.refreshAll).not.toHaveBeenCalled();
+  });
+
   it('keeps Import URL button focusable with aria-disabled and aria-busy on /settings', async () => {
     let finishImport!: () => void;
     feedsMocks.importOpmlUrlWithToasts.mockImplementationOnce(

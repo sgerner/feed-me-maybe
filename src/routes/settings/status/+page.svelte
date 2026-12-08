@@ -218,6 +218,10 @@
   let jevRetryMessage = $state('');
   let jevRetryFailed = $state(false);
 
+  const activeRankingProviderConfigured = $derived(
+    Boolean(pageData.jev?.activeProviderConfigured ?? pageData.jev?.configured),
+  );
+
   const retryableJevCount = $derived(
     pageData.jev?.retryableFailedCount ??
       ((pageData.jev?.jobs ?? []).find((group) => group.status === 'failed')
@@ -335,7 +339,7 @@
   }
 
   async function handleRetryFailedJevJobs(trigger?: HTMLElement | null) {
-    if (retryingJev) return;
+    if (retryingJev || !activeRankingProviderConfigured) return;
     const focusGuard = createFocusGuard(trigger);
     retryingJev = true;
     jevRetryMessage = '';
@@ -838,7 +842,8 @@
         id="retry-failed-jev-jobs"
         baseClass="btn preset-filled-surface-200-800 px-3 py-1.5 text-xs"
         busy={retryingJev}
-        ariaDisabled={retryableJevCount === 0}
+        ariaDisabled={retryableJevCount === 0 ||
+          !activeRankingProviderConfigured}
         label={retryableJevCount > 0
           ? `Retry failed ranking jobs (${retryableJevCount})`
           : 'Retry failed ranking jobs'}
