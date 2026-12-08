@@ -265,6 +265,7 @@ export interface OfflineSyncStatus {
 export interface OfflineReplayResult {
   state: OfflineSyncStatus['state'];
   needsSignIn?: boolean;
+  authBlocked?: boolean;
   rollbackDetected?: boolean;
   synced: number;
   retried: number;
