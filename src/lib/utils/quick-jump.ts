@@ -14,7 +14,7 @@ import {
   withPreservedArticleSort,
 } from './sidebar-state.ts';
 
-export type QuickJumpKind = 'category' | 'feed' | 'search' | 'view';
+export type QuickJumpKind = 'category' | 'feed' | 'search' | 'view' | 'command';
 
 export type QuickJumpFeedInput = {
   id: string;
@@ -34,15 +34,35 @@ export type QuickJumpSavedSearchInput = {
   totalCount?: number | null;
 };
 
-export type QuickJumpItem = {
+export type QuickJumpCommandInput = {
   id: string;
-  kind: QuickJumpKind;
   label: string;
   subtitle: string;
   badge?: string;
-  href: string;
+  keywords?: string[];
+  disabled?: boolean;
+};
+
+type QuickJumpBaseItem = {
+  id: string;
+  label: string;
+  subtitle: string;
+  badge?: string;
   keywords: string[];
 };
+
+export type QuickJumpNavigationItem = QuickJumpBaseItem & {
+  kind: Exclude<QuickJumpKind, 'command'>;
+  href: string;
+};
+
+export type QuickJumpCommandItem = QuickJumpBaseItem & {
+  kind: 'command';
+  commandId: string;
+  disabled?: boolean;
+};
+
+export type QuickJumpItem = QuickJumpNavigationItem | QuickJumpCommandItem;
 
 const VIEW_DEFINITIONS: ReadonlyArray<{
   id: string;
@@ -109,10 +129,75 @@ const VIEW_DEFINITIONS: ReadonlyArray<{
   },
   {
     id: 'view:settings',
-    label: 'Settings',
+    label: 'Settings: General',
     href: '/settings',
-    subtitle: 'View · Preferences, AI & webhooks',
-    keywords: ['preferences', 'configuration', 'ai', 'webhooks', 'system'],
+    subtitle: 'Settings · General preferences & reading',
+    keywords: [
+      'settings',
+      'general',
+      'preferences',
+      'configuration',
+      'reading',
+      'appearance',
+    ],
+  },
+  {
+    id: 'view:settings-ai',
+    label: 'Settings: AI',
+    href: '/settings/ai',
+    subtitle: 'Settings · AI providers & models',
+    keywords: [
+      'settings',
+      'ai',
+      'models',
+      'providers',
+      'llm',
+      'openai',
+      'anthropic',
+      'gemini',
+    ],
+  },
+  {
+    id: 'view:settings-memory',
+    label: 'Settings: Memory',
+    href: '/settings/memory',
+    subtitle: 'Settings · AI reader memory & interests',
+    keywords: ['settings', 'memory', 'interests', 'topics', 'profile'],
+  },
+  {
+    id: 'view:settings-webhooks',
+    label: 'Settings: Webhooks',
+    href: '/settings/webhooks',
+    subtitle: 'Settings · Webhooks & external services',
+    keywords: [
+      'settings',
+      'webhooks',
+      'integrations',
+      'services',
+      'notifications',
+    ],
+  },
+  {
+    id: 'view:settings-tokens',
+    label: 'Settings: Tokens',
+    href: '/settings/tokens',
+    subtitle: 'Settings · API tokens & access keys',
+    keywords: ['settings', 'tokens', 'api', 'keys', 'access'],
+  },
+  {
+    id: 'view:settings-status',
+    label: 'Settings: System',
+    href: '/settings/status',
+    subtitle: 'Settings · System status & diagnostics',
+    keywords: [
+      'settings',
+      'system',
+      'status',
+      'diagnostics',
+      'health',
+      'backup',
+      'export',
+    ],
   },
 ];
 
@@ -123,10 +208,30 @@ function buildSavedSearchHref(search: {
   return buildPinnedSearchHref(search);
 }
 
+export function buildArticleSearchFallbackItem(
+  rawQuery: string,
+): QuickJumpNavigationItem | null {
+  const trimmed = rawQuery.trim();
+  if (!trimmed) {
+    return null;
+  }
+  const params = new URLSearchParams();
+  params.set('q', trimmed);
+  return {
+    id: 'search:article-fallback',
+    kind: 'search',
+    label: `Search articles for "${trimmed}"`,
+    subtitle: 'Search · Full-text search across all articles',
+    href: `/search?${params.toString()}`,
+    keywords: ['search', 'articles', 'full-text', trimmed.toLowerCase()],
+  };
+}
+
 export function buildQuickJumpItems(options: {
   feeds: readonly QuickJumpFeedInput[];
   feedCategories?: readonly string[];
   savedSearches?: readonly QuickJumpSavedSearchInput[];
+  commands?: readonly QuickJumpCommandInput[];
   currentUrl: Pick<UrlLike, 'pathname' | 'searchParams'>;
   sidebarUnreadOnly?: boolean;
   defaultSort?: ArticleStreamSort;
@@ -136,6 +241,7 @@ export function buildQuickJumpItems(options: {
     feeds,
     feedCategories = [],
     savedSearches = [],
+    commands = [],
     currentUrl,
     sidebarUnreadOnly = false,
     defaultSort = 'ranked',
@@ -211,7 +317,22 @@ export function buildQuickJumpItems(options: {
     };
   });
 
-  const viewItems: QuickJumpItem[] = VIEW_DEFINITIONS.map((view) => ({
+  const commandItems: QuickJumpCommandItem[] = commands.map((command) => ({
+    id: `command:${command.id}`,
+    kind: 'command',
+    commandId: command.id,
+    label: command.label,
+    subtitle: command.subtitle,
+    badge: command.badge,
+    disabled: command.disabled,
+    keywords: [
+      'command',
+      'action',
+      ...(command.keywords ?? []).map((kw) => kw.toLowerCase()),
+    ],
+  }));
+
+  const viewItems: QuickJumpNavigationItem[] = VIEW_DEFINITIONS.map((view) => ({
     id: view.id,
     kind: 'view',
     label: view.label,
@@ -220,7 +341,7 @@ export function buildQuickJumpItems(options: {
     keywords: ['view', 'page', ...view.keywords],
   }));
 
-  const feedItems: QuickJumpItem[] = [...feeds]
+  const feedItems: QuickJumpNavigationItem[] = [...feeds]
     .sort((left, right) =>
       String(left.title || 'Untitled').localeCompare(
         String(right.title || 'Untitled'),
@@ -256,7 +377,13 @@ export function buildQuickJumpItems(options: {
       };
     });
 
-  return [...categoryItems, ...searchItems, ...viewItems, ...feedItems];
+  return [
+    ...categoryItems,
+    ...searchItems,
+    ...commandItems,
+    ...viewItems,
+    ...feedItems,
+  ];
 }
 
 function scoreQuickJumpItem(item: QuickJumpItem, needle: string): number {
@@ -290,8 +417,9 @@ function scoreQuickJumpItem(item: QuickJumpItem, needle: string): number {
 const KIND_PRIORITY: Record<QuickJumpKind, number> = {
   category: 0,
   search: 1,
-  view: 2,
-  feed: 3,
+  command: 2,
+  view: 3,
+  feed: 4,
 };
 
 export function filterQuickJumpItems(

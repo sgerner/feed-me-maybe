@@ -1,5 +1,18 @@
 import { describe, expect, it } from 'vitest';
-import { buildQuickJumpItems, filterQuickJumpItems } from './quick-jump';
+import {
+  buildArticleSearchFallbackItem,
+  buildQuickJumpItems,
+  filterQuickJumpItems,
+  type QuickJumpItem,
+} from './quick-jump';
+
+function findHref(
+  items: readonly QuickJumpItem[],
+  id: string,
+): string | undefined {
+  const match = items.find((item) => item.id === id);
+  return match && match.kind !== 'command' ? match.href : undefined;
+}
 
 describe('quick-jump utilities', () => {
   const feeds = [
@@ -70,9 +83,7 @@ describe('quick-jump utilities', () => {
       defaultSort: 'ranked',
       defaultFeedFilter: 'all',
     });
-    expect(onAllItems.find((item) => item.id === 'feed:f-ai')?.href).toBe(
-      '/feeds/f-ai?sort=oldest',
-    );
+    expect(findHref(onAllItems, 'feed:f-ai')).toBe('/feeds/f-ai?sort=oldest');
 
     const sidebarUnreadItems = buildQuickJumpItems({
       feeds,
@@ -82,12 +93,12 @@ describe('quick-jump utilities', () => {
       defaultSort: 'ranked',
       defaultFeedFilter: 'all',
     });
-    expect(
-      sidebarUnreadItems.find((item) => item.id === 'feed:f-ai')?.href,
-    ).toBe('/feeds/f-ai?unread=1&sort=oldest');
-    expect(
-      sidebarUnreadItems.find((item) => item.id === 'category:AI')?.href,
-    ).toBe('/inbox?category=AI&sort=oldest');
+    expect(findHref(sidebarUnreadItems, 'feed:f-ai')).toBe(
+      '/feeds/f-ai?unread=1&sort=oldest',
+    );
+    expect(findHref(sidebarUnreadItems, 'category:AI')).toBe(
+      '/inbox?category=AI&sort=oldest',
+    );
 
     const globalDefaultItems = buildQuickJumpItems({
       feeds,
@@ -97,9 +108,7 @@ describe('quick-jump utilities', () => {
       defaultSort: 'newest',
       defaultFeedFilter: 'unread',
     });
-    expect(
-      globalDefaultItems.find((item) => item.id === 'feed:f-ai')?.href,
-    ).toBe('/feeds/f-ai');
+    expect(findHref(globalDefaultItems, 'feed:f-ai')).toBe('/feeds/f-ai');
 
     const rankedOverrideItems = buildQuickJumpItems({
       feeds,
@@ -109,12 +118,12 @@ describe('quick-jump utilities', () => {
       defaultSort: 'newest',
       defaultFeedFilter: 'unread',
     });
-    expect(
-      rankedOverrideItems.find((item) => item.id === 'feed:f-ai')?.href,
-    ).toBe('/feeds/f-ai?sort=ranked');
-    expect(
-      rankedOverrideItems.find((item) => item.id === 'view:inbox')?.href,
-    ).toBe('/inbox?sort=ranked');
+    expect(findHref(rankedOverrideItems, 'feed:f-ai')).toBe(
+      '/feeds/f-ai?sort=ranked',
+    );
+    expect(findHref(rankedOverrideItems, 'view:inbox')).toBe(
+      '/inbox?sort=ranked',
+    );
   });
 
   it('ranks exact and prefix matches ahead of substring matches across zero-unread feeds', () => {
@@ -176,6 +185,104 @@ describe('quick-jump utilities', () => {
       subtitle: 'Feed · News · Paused',
       badge: 'Paused',
       href: '/feeds/f-paused',
+    });
+  });
+
+  it('indexes all six settings sections and resolves subpage queries directly', () => {
+    const items = buildQuickJumpItems({
+      feeds: [],
+      currentUrl: new URL('http://localhost/inbox?sort=newest'),
+    });
+
+    expect(findHref(items, 'view:settings')).toBe('/settings');
+    expect(findHref(items, 'view:settings-ai')).toBe('/settings/ai');
+    expect(findHref(items, 'view:settings-memory')).toBe('/settings/memory');
+    expect(findHref(items, 'view:settings-webhooks')).toBe(
+      '/settings/webhooks',
+    );
+    expect(findHref(items, 'view:settings-tokens')).toBe('/settings/tokens');
+    expect(findHref(items, 'view:settings-status')).toBe('/settings/status');
+
+    const aiResults = filterQuickJumpItems(items, 'ai');
+    expect(aiResults[0]?.id).toBe('view:settings-ai');
+    expect(aiResults.some((item) => item.id === 'view:settings')).toBe(false);
+
+    const memoryResults = filterQuickJumpItems(items, 'memory');
+    expect(memoryResults[0]?.id).toBe('view:settings-memory');
+
+    const webhookResults = filterQuickJumpItems(items, 'webhooks');
+    expect(webhookResults[0]?.id).toBe('view:settings-webhooks');
+    expect(webhookResults.some((item) => item.id === 'view:settings')).toBe(
+      false,
+    );
+
+    const tokenResults = filterQuickJumpItems(items, 'tokens');
+    expect(tokenResults[0]?.id).toBe('view:settings-tokens');
+
+    const systemResults = filterQuickJumpItems(items, 'system');
+    expect(systemResults[0]?.id).toBe('view:settings-status');
+    expect(systemResults.some((item) => item.id === 'view:settings')).toBe(
+      false,
+    );
+
+    const statusResults = filterQuickJumpItems(items, 'status');
+    expect(statusResults[0]?.id).toBe('view:settings-status');
+
+    const generalResults = filterQuickJumpItems(items, 'general');
+    expect(generalResults[0]?.id).toBe('view:settings');
+  });
+
+  it('includes and filters command items with disabled state and command priority', () => {
+    const items = buildQuickJumpItems({
+      feeds: [],
+      commands: [
+        {
+          id: 'sync-feeds',
+          label: 'Sync feeds',
+          subtitle: 'Command · Refresh all RSS and web feeds',
+          badge: 'Syncing…',
+          disabled: true,
+          keywords: ['refresh', 'sync'],
+        },
+        {
+          id: 'add-feed',
+          label: 'Add feed',
+          subtitle: 'Command · Subscribe to a new RSS or Atom feed',
+          badge: '+',
+          keywords: ['subscribe'],
+        },
+      ],
+      currentUrl: new URL('http://localhost/'),
+    });
+
+    const syncCmd = items.find((item) => item.id === 'command:sync-feeds');
+    expect(syncCmd).toMatchObject({
+      kind: 'command',
+      commandId: 'sync-feeds',
+      label: 'Sync feeds',
+      badge: 'Syncing…',
+      disabled: true,
+    });
+
+    const sMatches = filterQuickJumpItems(items, 's');
+    expect(sMatches[0]?.id).toBe('command:sync-feeds');
+
+    const subscribeMatches = filterQuickJumpItems(items, 'subscribe');
+    expect(subscribeMatches[0]?.id).toBe('command:add-feed');
+  });
+
+  it('builds URL-encoded article-search fallback items and ignores blank queries', () => {
+    expect(buildArticleSearchFallbackItem('')).toBeNull();
+    expect(buildArticleSearchFallbackItem('   \t\n  ')).toBeNull();
+
+    expect(
+      buildArticleSearchFallbackItem('  rust & sqlite:fts5  '),
+    ).toMatchObject({
+      id: 'search:article-fallback',
+      kind: 'search',
+      label: 'Search articles for "rust & sqlite:fts5"',
+      subtitle: 'Search · Full-text search across all articles',
+      href: '/search?q=rust+%26+sqlite%3Afts5',
     });
   });
 });
