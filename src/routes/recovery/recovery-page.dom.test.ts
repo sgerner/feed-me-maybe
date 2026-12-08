@@ -137,6 +137,17 @@ const memory = vi.hoisted(() => {
       for (const key of removed) store.delete(key);
       for (const record of records) store.set(keyFor(record), record);
     },
+    async commitOutboxBatch(
+      records: unknown[],
+      removed: string[],
+      sequenceKey: string,
+      nextSequence: number,
+    ) {
+      const store = stores.get('outbox')!;
+      for (const key of removed) store.delete(key);
+      for (const record of records) store.set(keyFor(record), record);
+      meta.set(sequenceKey, nextSequence);
+    },
     async settleOutboxReplay(
       updated: Array<{ id: string }>,
       removedIds: string[],
@@ -150,7 +161,14 @@ const memory = vi.hoisted(() => {
   };
 });
 
-vi.mock('#lib/offline/db.ts', () => memory);
+vi.mock('#lib/offline/db.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('#lib/offline/db.ts')>();
+  return Object.assign(memory, {
+    MAX_QUOTA_EVICTION_PASSES: actual.MAX_QUOTA_EVICTION_PASSES,
+    isQuotaExceededError: actual.isQuotaExceededError,
+    withQuotaRecovery: actual.withQuotaRecovery,
+  });
+});
 
 import {
   activateOfflineUser,
@@ -980,7 +998,7 @@ describe('/recovery +page.svelte restores beyond the 100-item cached slice', () 
     }
     await flushUi();
 
-    const replaceSpy = vi.spyOn(memory, 'replaceRecords');
+    const commitOutboxSpy = vi.spyOn(memory, 'commitOutboxBatch');
     const batchRestoreBtn = target.querySelector(
       '#batch-restore-button',
     ) as HTMLButtonElement;
@@ -988,13 +1006,10 @@ describe('/recovery +page.svelte restores beyond the 100-item cached slice', () 
     batchRestoreBtn.click();
     await flushUi();
 
-    // Outbox wrote all 3 mutations in a single batched replaceRecords('outbox', ...) call
-    const outboxCalls = replaceSpy.mock.calls.filter(
-      (call) => call[0] === 'outbox',
-    );
-    expect(outboxCalls).toHaveLength(1);
-    expect(outboxCalls[0][1]).toHaveLength(3);
-    replaceSpy.mockRestore();
+    // Outbox wrote all 3 mutations in a single atomic commitOutboxBatch call
+    expect(commitOutboxSpy).toHaveBeenCalledTimes(1);
+    expect(commitOutboxSpy.mock.calls[0][0]).toHaveLength(3);
+    commitOutboxSpy.mockRestore();
 
     const queued = (await memory.getAllRecords('outbox')) as OfflineMutation[];
     expect(queued.map((m) => `${m.articleId}:${m.type}`)).toEqual([
@@ -1145,20 +1160,17 @@ describe('/recovery +page.svelte restores beyond the 100-item cached slice', () 
     (target.querySelector('#select-all-recovery') as HTMLInputElement).click();
     await flushUi();
 
-    const replaceSpy = vi.spyOn(memory, 'replaceRecords');
+    const commitOutboxSpy = vi.spyOn(memory, 'commitOutboxBatch');
     try {
       (
         target.querySelector('#batch-restore-button') as HTMLButtonElement
       ).click();
       await flushUi();
 
-      const outboxCalls = replaceSpy.mock.calls.filter(
-        (call) => call[0] === 'outbox',
-      );
-      expect(outboxCalls).toHaveLength(1);
-      expect(outboxCalls[0][1]).toHaveLength(120);
+      expect(commitOutboxSpy).toHaveBeenCalledTimes(1);
+      expect(commitOutboxSpy.mock.calls[0][0]).toHaveLength(120);
     } finally {
-      replaceSpy.mockRestore();
+      commitOutboxSpy.mockRestore();
     }
 
     expect(target.querySelectorAll('article')).toHaveLength(0);

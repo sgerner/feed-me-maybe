@@ -27,10 +27,23 @@ import {
   clearSettledOnlineSave,
   recordSettledOnlineSave,
 } from '#lib/offline/online-saves.ts';
+import { isQuotaExceededError } from '#lib/offline/db.ts';
 import {
   isTransientHttpStatus,
   isTransientNetworkError,
 } from '#lib/offline/transient.ts';
+
+export const OFFLINE_STORAGE_FULL_TOAST_MESSAGE =
+  'Device storage is full — action was not saved. Free up browser storage and try again.';
+
+export function resolveTriageErrorToastMessage(
+  error: unknown,
+  fallbackMessage: string,
+): string {
+  return isQuotaExceededError(error)
+    ? OFFLINE_STORAGE_FULL_TOAST_MESSAGE
+    : fallbackMessage;
+}
 
 export type TriageAction =
   | 'read'
@@ -895,8 +908,14 @@ export async function executeArticleTriage(options: {
         if (typeof navigator !== 'undefined' && navigator.onLine === false) {
           try {
             await completeQueuedTransientUndo();
-          } catch {
-            addToast('Could not undo this action', 'error');
+          } catch (error) {
+            addToast(
+              resolveTriageErrorToastMessage(
+                error,
+                'Could not undo this action',
+              ),
+              'error',
+            );
           }
           return;
         }
@@ -1009,11 +1028,21 @@ export async function executeArticleTriage(options: {
             try {
               await completeQueuedTransientUndo();
               return;
-            } catch {
-              // Fall through to error toast if outbox write fails.
+            } catch (undoError) {
+              addToast(
+                resolveTriageErrorToastMessage(
+                  undoError,
+                  'Could not undo this action',
+                ),
+                'error',
+              );
+              return;
             }
           }
-          addToast('Could not undo this action', 'error');
+          addToast(
+            resolveTriageErrorToastMessage(error, 'Could not undo this action'),
+            'error',
+          );
         }
       },
     });

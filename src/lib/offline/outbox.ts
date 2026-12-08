@@ -1,11 +1,14 @@
 import {
+  commitOutboxBatch,
   getAllRecords,
   getMetaValue,
   normalizeOfflineScope,
   putMetaValue,
   putRecords,
   replaceRecords,
+  scopedKey,
   settleOutboxReplay,
+  withQuotaRecovery,
 } from './db';
 import {
   createOfflineId,
@@ -33,6 +36,7 @@ import {
 } from './types';
 import {
   applyMutationsToCachedArticles,
+  evictCachedDataForQuota,
   getClearGeneration,
   getOfflineGlobalSettings,
   getServerStateAnchor,
@@ -1159,8 +1163,23 @@ export async function enqueueOfflineMutations(
           if (generation !== getClearGeneration()) {
             return null;
           }
-          await replaceRecords('outbox', recordsToWrite, removed);
-          await putMetaValue(`outbox-sequence:${writableScope}`, nextSequence);
+          const protectedArticleKeys = new Set(
+            batchBuilt.map((item) => scopedKey(writableScope, item.articleId)),
+          );
+          await withQuotaRecovery(
+            () =>
+              commitOutboxBatch(
+                recordsToWrite,
+                removed,
+                `outbox-sequence:${writableScope}`,
+                nextSequence,
+              ),
+            (pass) =>
+              evictCachedDataForQuota(writableScope, pass, {
+                expectedGeneration: generation,
+                protectedArticleKeys,
+              }),
+          );
           return {
             built: batchBuilt,
             next: coalesced,
@@ -1172,11 +1191,15 @@ export async function enqueueOfflineMutations(
       if (!fenced.ok || !fenced.value) {
         return null;
       }
-      await applyMutationsToCachedArticles(
-        scope,
-        fenced.value.cachedArticleMutations,
-        generation,
-      );
+      try {
+        await applyMutationsToCachedArticles(
+          scope,
+          fenced.value.cachedArticleMutations,
+          generation,
+        );
+      } catch {
+        // Cache mirroring is non-fatal after the outbox commit succeeds.
+      }
       return fenced.value;
     });
 

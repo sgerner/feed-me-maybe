@@ -107,6 +107,7 @@
     getCardTriageActions,
     invalidateReaderCounts,
     OFFLINE_SYNC_RECONCILED_EVENT,
+    resolveTriageErrorToastMessage,
     sendArticleToExternalService,
     shareArticleLink,
     type ReaderHideReason,
@@ -1928,7 +1929,7 @@
       }
       if (!isUnauthorizedError(err)) {
         console.error('Action failed', err);
-        addToast('Action failed', 'error');
+        addToast(resolveTriageErrorToastMessage(err, 'Action failed'), 'error');
       }
     } finally {
       const { [articleId]: _pending, ...rest } = pendingArticleIds;

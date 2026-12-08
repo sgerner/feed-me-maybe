@@ -150,6 +150,18 @@ const harness = vi.hoisted(() => {
         for (const key of removed) store.delete(key);
         for (const record of records) store.set(keyFor(name, record), record);
       },
+      async commitOutboxBatch(
+        records: unknown[],
+        removed: string[],
+        sequenceKey: string,
+        nextSequence: number,
+      ) {
+        const store = stores.get('outbox')!;
+        for (const key of removed) store.delete(key);
+        for (const record of records)
+          store.set(keyFor('outbox', record), record);
+        meta.set(sequenceKey, nextSequence);
+      },
       async settleOutboxReplay(updated: unknown[], removedIds: string[]) {
         const store = stores.get('outbox')!;
         for (const id of removedIds) store.delete(id);
@@ -160,7 +172,14 @@ const harness = vi.hoisted(() => {
   };
 });
 
-vi.mock('./db', () => harness.dbMock);
+vi.mock('./db', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./db')>();
+  return Object.assign(harness.dbMock, {
+    MAX_QUOTA_EVICTION_PASSES: actual.MAX_QUOTA_EVICTION_PASSES,
+    isQuotaExceededError: actual.isQuotaExceededError,
+    withQuotaRecovery: actual.withQuotaRecovery,
+  });
+});
 vi.mock('$app/navigation', () => harness.navMocks);
 vi.mock('#lib/stores/toast.svelte.ts', () => harness.toastMocks);
 vi.mock('@vite-pwa/workbox-swkit/core', () => ({

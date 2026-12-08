@@ -115,53 +115,78 @@ vi.mock('@vite-pwa/workbox-swkit/routing', () => ({
     },
   ),
 }));
-vi.mock('./db', () => ({
-  normalizeOfflineScope: (scope: string) => scope.trim(),
-  scopedKey: (scope: string, id: string) => `${scope}\u0000${id}`,
-  getMetaValue: vi.fn(async (key: string) => workerMocks.meta.get(key)),
-  putMetaValue: vi.fn(async (key: string, value: string | number) => {
-    workerMocks.meta.set(key, value);
-  }),
-  clearOfflineStores: vi.fn(async () => {
-    workerMocks.meta.clear();
-    for (const store of workerMocks.stores.values()) store.clear();
-  }),
-  getAllRecords: vi.fn(async (name: string) => [
-    ...(workerMocks.stores.get(name)?.values() ?? []),
-  ]),
-  putRecords: vi.fn(async (name: string, records: unknown[]) => {
-    const store = workerMocks.stores.get(name);
-    if (!store) return;
-    for (const record of records) {
-      store.set(workerMocks.keyFor(record), record as Record<string, unknown>);
-    }
-  }),
-  replaceRecords: vi.fn(
-    async (name: string, records: unknown[], removed: string[]) => {
+vi.mock('./db', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./db')>();
+  return {
+    ...actual,
+    normalizeOfflineScope: (scope: string) => scope.trim(),
+    scopedKey: (scope: string, id: string) => `${scope}\u0000${id}`,
+    getMetaValue: vi.fn(async (key: string) => workerMocks.meta.get(key)),
+    putMetaValue: vi.fn(async (key: string, value: string | number) => {
+      workerMocks.meta.set(key, value);
+    }),
+    clearOfflineStores: vi.fn(async () => {
+      workerMocks.meta.clear();
+      for (const store of workerMocks.stores.values()) store.clear();
+    }),
+    getAllRecords: vi.fn(async (name: string) => [
+      ...(workerMocks.stores.get(name)?.values() ?? []),
+    ]),
+    putRecords: vi.fn(async (name: string, records: unknown[]) => {
       const store = workerMocks.stores.get(name);
       if (!store) return;
-      for (const key of removed) store.delete(key);
       for (const record of records) {
         store.set(
           workerMocks.keyFor(record),
           record as Record<string, unknown>,
         );
       }
-    },
-  ),
-  settleOutboxReplay: vi.fn(
-    async (updated: unknown[], removedIds: string[]) => {
-      const store = workerMocks.stores.get('outbox')!;
-      for (const id of removedIds) store.delete(id);
-      for (const record of updated) {
-        store.set(
-          workerMocks.keyFor(record),
-          record as Record<string, unknown>,
-        );
-      }
-    },
-  ),
-}));
+    }),
+    replaceRecords: vi.fn(
+      async (name: string, records: unknown[], removed: string[]) => {
+        const store = workerMocks.stores.get(name);
+        if (!store) return;
+        for (const key of removed) store.delete(key);
+        for (const record of records) {
+          store.set(
+            workerMocks.keyFor(record),
+            record as Record<string, unknown>,
+          );
+        }
+      },
+    ),
+    commitOutboxBatch: vi.fn(
+      async (
+        records: unknown[],
+        removed: string[],
+        sequenceKey: string,
+        nextSequence: number,
+      ) => {
+        const store = workerMocks.stores.get('outbox')!;
+        for (const key of removed) store.delete(key);
+        for (const record of records) {
+          store.set(
+            workerMocks.keyFor(record),
+            record as Record<string, unknown>,
+          );
+        }
+        workerMocks.meta.set(sequenceKey, nextSequence);
+      },
+    ),
+    settleOutboxReplay: vi.fn(
+      async (updated: unknown[], removedIds: string[]) => {
+        const store = workerMocks.stores.get('outbox')!;
+        for (const id of removedIds) store.delete(id);
+        for (const record of updated) {
+          store.set(
+            workerMocks.keyFor(record),
+            record as Record<string, unknown>,
+          );
+        }
+      },
+    ),
+  };
+});
 
 import {
   OFFLINE_CACHE_VERSION,

@@ -1,8 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   clearOfflineStores,
+  commitOutboxBatch,
   getAllRecords,
   getMetaValue,
+  isQuotaExceededError,
+  MAX_QUOTA_EVICTION_PASSES,
   OFFLINE_DB_OPEN_BLOCKED_TIMEOUT_MS,
   OFFLINE_STORE_NAMES,
   openOfflineDatabase,
@@ -10,6 +13,7 @@ import {
   putRecords,
   replaceRecords,
   settleOutboxReplay,
+  withQuotaRecovery,
 } from './db';
 import { activateOfflineUser, resolveWritableScope } from './store';
 import type { CachedArticle, OfflineMutation } from './types';
@@ -292,6 +296,120 @@ describe('offline IndexedDB resilience', () => {
     expect(storeContents.get('digests')?.size).toBe(0);
     expect(storeContents.get('meta')?.size).toBe(0);
     expect(secondDb.close).toHaveBeenCalledOnce();
+  });
+
+  it('detects QuotaExceededError across browser variants and bounds withQuotaRecovery to 3 passes', async () => {
+    expect(
+      isQuotaExceededError(new DOMException('Full', 'QuotaExceededError')),
+    ).toBe(true);
+    expect(
+      isQuotaExceededError(
+        Object.assign(new Error('Firefox quota'), {
+          name: 'NS_ERROR_DOM_QUOTA_REACHED',
+        }),
+      ),
+    ).toBe(true);
+    expect(isQuotaExceededError({ code: 22 })).toBe(true);
+    expect(isQuotaExceededError({ code: 1014 })).toBe(true);
+    expect(
+      isQuotaExceededError(
+        new Error('Wrapped', {
+          cause: new DOMException('Disk full', 'QuotaExceededError'),
+        }),
+      ),
+    ).toBe(true);
+    expect(isQuotaExceededError(new Error('Network failure'))).toBe(false);
+    expect(isQuotaExceededError(null)).toBe(false);
+
+    const quotaErr = new DOMException('Quota full', 'QuotaExceededError');
+    const evict = vi.fn(async () => true);
+    const write = vi.fn(async () => {
+      throw quotaErr;
+    });
+
+    await expect(withQuotaRecovery(write, evict, 10)).rejects.toBe(quotaErr);
+    expect(evict).toHaveBeenCalledTimes(MAX_QUOTA_EVICTION_PASSES);
+    expect(write).toHaveBeenCalledTimes(MAX_QUOTA_EVICTION_PASSES + 1);
+  });
+
+  it('commits outbox records and outbox-sequence meta in a single readwrite transaction', async () => {
+    const outboxStore = new Map<string, unknown>([
+      ['old-id', { id: 'old-id' }],
+    ]);
+    const metaStore = new Map<string, unknown>();
+    const transactionSpy = vi.fn((names: string | string[], mode: string) => {
+      expect(names).toEqual(['outbox', 'meta']);
+      expect(mode).toBe('readwrite');
+      const tx: Record<string, unknown> = {
+        oncomplete: null,
+        onerror: null,
+        onabort: null,
+        objectStore: (storeName: string) => {
+          if (storeName === 'outbox') {
+            return {
+              delete: (key: string) => outboxStore.delete(key),
+              put: (record: { id: string }) =>
+                outboxStore.set(record.id, record),
+            };
+          }
+          return {
+            put: (record: { key: string; value: number }) => {
+              metaStore.set(record.key, record.value);
+              queueMicrotask(() => {
+                (tx.oncomplete as (() => void) | null)?.();
+              });
+            },
+          };
+        },
+      };
+      return tx;
+    });
+
+    const fakeDb = {
+      objectStoreNames: makeStoreNameList(OFFLINE_STORE_NAMES),
+      onversionchange: null,
+      onclose: null,
+      close: vi.fn(),
+      transaction: transactionSpy,
+    };
+
+    vi.stubGlobal('indexedDB', {
+      open: vi.fn(() => {
+        const req: Record<string, unknown> = {
+          result: fakeDb,
+          onupgradeneeded: null,
+          onsuccess: null,
+          onerror: null,
+          onblocked: null,
+        };
+        queueMicrotask(() => {
+          (req.onsuccess as (() => void) | null)?.();
+        });
+        return req;
+      }),
+    });
+
+    const mutation: OfflineMutation = {
+      id: 'mut-1',
+      idempotencyKey: 'idem-1',
+      scope: 'alice',
+      articleId: 'art-1',
+      type: 'save',
+      dedupeKey: 'art-1:save',
+      sequence: 7,
+      queuedAt: 1000,
+      attempts: 0,
+      nextAttemptAt: 1000,
+      state: 'pending',
+    };
+
+    await commitOutboxBatch([mutation], ['old-id'], 'outbox-sequence:alice', 7);
+
+    expect(transactionSpy).toHaveBeenCalledTimes(1);
+    expect(outboxStore.has('old-id')).toBe(false);
+    expect(outboxStore.get('mut-1')).toEqual(mutation);
+    expect(metaStore.get('outbox-sequence:alice')).toBe(7);
+    (fakeDb as { onclose: (() => void) | null }).onclose?.();
   });
 
   it('recovers from InvalidStateError on a stale handle with a single retry across all seven db helpers', async () => {
