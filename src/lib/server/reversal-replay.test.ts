@@ -2002,4 +2002,475 @@ describe('cross-entrypoint reversal and idempotent replay', () => {
       vi.useRealTimers();
     }
   });
+
+  it('clears training_reset_at on delta-bearing and delta-free rows during restore_archived_training, restoring Jev source profiles and explicit hide penalties while keeping undone rows excluded', async () => {
+    const { vi } = await import('vitest');
+    const { applyArticleState, undoArticleState } =
+      await import('#lib/server/article-state.ts');
+    const { applySettingsMutation } = await import('#lib/server/settings.ts');
+    const { getExplicitlyHiddenArticleIds, hasExplicitHide } =
+      await import('#lib/server/preferences.ts');
+    const { processJevArticle } = await import('#lib/server/ai/jev.ts');
+    const now = Date.now();
+    const originalJevKey = process.env.JEV_API_KEY;
+    const originalJevUrl = process.env.JEV_API_URL;
+
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(now);
+      process.env.JEV_API_KEY = 'test-jev-key';
+      process.env.JEV_API_URL = 'https://8.8.8.8/v1/decide';
+
+      const db = await seedFeedAndArticles('preferred-source-feed', [
+        {
+          id: 'tr-pos-delta',
+          title: 'Systems Rust Deep Dive',
+          topics: ['rustlang'],
+          fetchedAt: now,
+        },
+        {
+          id: 'tr-open-only',
+          title: 'Plain Opened Story',
+          fetchedAt: now,
+        },
+        {
+          id: 'tr-save-only',
+          title: 'Plain Saved Story',
+          fetchedAt: now,
+        },
+        {
+          id: 'tr-undone-pos',
+          title: 'Undone Positive Story',
+          topics: ['rustlang'],
+          fetchedAt: now,
+        },
+      ]);
+      await seedFeedAndArticles('avoided-source-feed', [
+        {
+          id: 'tr-neg-delta',
+          title: 'Crypto Hype Pitch',
+          topics: ['cryptohype'],
+          fetchedAt: now,
+        },
+        {
+          id: 'tr-manual-hide-delta',
+          title: 'Hidden With Topics',
+          topics: ['cryptohype'],
+          fetchedAt: now,
+        },
+        {
+          id: 'tr-manual-hide-free',
+          title: 'Hidden Without Deltas',
+          fetchedAt: now,
+        },
+      ]);
+      await seedFeedAndArticles('candidate-source-feed', [
+        {
+          id: 'tr-candidate',
+          title: 'Candidate Story For Jev',
+          fetchedAt: now,
+        },
+      ]);
+
+      // Delta-bearing positive and negative interactions
+      applyArticleState({
+        articleIds: ['tr-pos-delta'],
+        action: 'thumbs_up',
+      });
+      const undonePosOp = applyArticleState({
+        articleIds: ['tr-undone-pos'],
+        action: 'thumbs_up',
+      });
+      applyArticleState({
+        articleIds: ['tr-neg-delta'],
+        action: 'reject',
+      });
+      applyArticleState({
+        articleIds: ['tr-manual-hide-delta'],
+        action: 'hide',
+      });
+
+      // Delta-free retained interactions: open, read, save, reading_checkpoint, delta-free manual hide
+      applyArticleState({
+        articleIds: ['tr-open-only'],
+        action: 'open',
+      });
+      applyArticleState({
+        articleIds: ['tr-save-only'],
+        action: 'save',
+      });
+      db.prepare(
+        `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+         VALUES (?, ?, 'read', ?, '{}')`,
+      ).run('tr-read-row', 'tr-open-only', now + 10);
+      db.prepare(
+        `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+         VALUES (?, ?, 'reading_checkpoint', ?, '{"progress":0.5}')`,
+      ).run('tr-checkpoint-row', 'tr-save-only', now + 20);
+      db.prepare('UPDATE articles SET hidden = 1 WHERE id = ?').run(
+        'tr-manual-hide-free',
+      );
+      db.prepare(
+        `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+         VALUES (?, ?, 'hide', ?, '{}')`,
+      ).run('tr-hide-free-row', 'tr-manual-hide-free', now + 30);
+
+      // Reset training -> stamps training_reset_at on all retained rows
+      vi.setSystemTime(now + 1000);
+      expect(applySettingsMutation('reset_training', 'true').success).toBe(
+        true,
+      );
+
+      // Undo one pre-reset positive interaction during reset
+      vi.setSystemTime(now + 1500);
+      undoArticleState(undonePosOp.operationId);
+
+      // Confirm training_reset_at is stamped and explicit hides + Jev source profiles are excluded while reset
+      const stampedBeforeRestore = db
+        .prepare(
+          `SELECT COUNT(*) AS c FROM user_interactions
+           WHERE COALESCE(json_extract(metadata, '$.training_reset_at'), 0) != 0`,
+        )
+        .get() as { c: number };
+      expect(stampedBeforeRestore.c).toBeGreaterThanOrEqual(8);
+      expect(
+        getExplicitlyHiddenArticleIds(
+          ['tr-manual-hide-delta', 'tr-manual-hide-free'],
+          db,
+          { excludeTrainingReset: true },
+        ).size,
+      ).toBe(0);
+      expect(
+        hasExplicitHide('tr-manual-hide-free', db, {
+          excludeTrainingReset: true,
+        }),
+      ).toBe(false);
+      expect(
+        (
+          db
+            .prepare('SELECT heuristic_score FROM articles WHERE id = ?')
+            .get('tr-manual-hide-free') as { heuristic_score: number }
+        ).heuristic_score,
+      ).toBe(50);
+
+      const fetchSpy = vi
+        .spyOn(globalThis, 'fetch')
+        .mockImplementation(() =>
+          Promise.resolve(
+            new Response(
+              JSON.stringify({ answers: { would_open: { noul: 0.75 } } }),
+              { status: 200 },
+            ),
+          ),
+        );
+
+      await processJevArticle('tr-candidate');
+      const resetPayload = JSON.parse(
+        String(fetchSpy.mock.calls[0]?.[1]?.body ?? '{}'),
+      ) as {
+        state: {
+          reader_profile: {
+            preferred_sources?: Array<{ source: string; interactions: number }>;
+            avoided_sources?: Array<{ source: string; interactions: number }>;
+          };
+        };
+      };
+      expect(resetPayload.state.reader_profile.preferred_sources ?? []).toEqual(
+        [],
+      );
+      expect(resetPayload.state.reader_profile.avoided_sources ?? []).toEqual(
+        [],
+      );
+
+      // Restore archived training -> clears training_reset_at on BOTH delta-bearing and delta-free rows
+      vi.setSystemTime(now + 2000);
+      expect(
+        applySettingsMutation('restore_archived_training', 'true').success,
+      ).toBe(true);
+
+      const stampedAfterRestore = db
+        .prepare(
+          `SELECT COUNT(*) AS c FROM user_interactions
+           WHERE COALESCE(json_extract(metadata, '$.training_reset_at'), 0) != 0`,
+        )
+        .get() as { c: number };
+      expect(stampedAfterRestore.c).toBe(0);
+
+      // Delta-free rows specifically lost training_reset_at
+      for (const rowId of [
+        'tr-read-row',
+        'tr-checkpoint-row',
+        'tr-hide-free-row',
+      ]) {
+        const row = db
+          .prepare('SELECT metadata FROM user_interactions WHERE id = ?')
+          .get(rowId) as { metadata: string };
+        const meta = JSON.parse(row.metadata) as Record<string, unknown>;
+        expect(meta.training_reset_at).toBeUndefined();
+      }
+
+      // Undone row lost training_reset_at but still retains undone_at
+      const undoneRow = db
+        .prepare(
+          "SELECT metadata FROM user_interactions WHERE article_id = 'tr-undone-pos' AND interaction_type = 'thumbs_up'",
+        )
+        .get() as { metadata: string };
+      const undoneMeta = JSON.parse(undoneRow.metadata) as Record<
+        string,
+        unknown
+      >;
+      expect(undoneMeta.training_reset_at).toBeUndefined();
+      expect(undoneMeta.undone_at).toBe(now + 1500);
+
+      // Explicit hide queries and refreshed heuristic_score recover pre-reset hide penalties
+      expect(
+        getExplicitlyHiddenArticleIds(
+          ['tr-manual-hide-delta', 'tr-manual-hide-free'],
+          db,
+          { excludeTrainingReset: true },
+        ),
+      ).toEqual(new Set(['tr-manual-hide-delta', 'tr-manual-hide-free']));
+      expect(
+        hasExplicitHide('tr-manual-hide-free', db, {
+          excludeTrainingReset: true,
+        }),
+      ).toBe(true);
+      expect(
+        (
+          db
+            .prepare('SELECT heuristic_score FROM articles WHERE id = ?')
+            .get('tr-manual-hide-free') as { heuristic_score: number }
+        ).heuristic_score,
+      ).toBe(40);
+
+      // Jev reader profile recovers preferred_sources (excluding undone tr-undone-pos) and avoided_sources
+      await processJevArticle('tr-candidate');
+      const restoredPayload = JSON.parse(
+        String(fetchSpy.mock.calls[1]?.[1]?.body ?? '{}'),
+      ) as {
+        state: {
+          reader_profile: {
+            preferred_sources?: Array<{ source: string; interactions: number }>;
+            avoided_sources?: Array<{ source: string; interactions: number }>;
+          };
+        };
+      };
+      // tr-pos-delta (thumbs_up), tr-open-only (open/read), tr-save-only (save) = 3 distinct articles; tr-undone-pos excluded
+      expect(restoredPayload.state.reader_profile.preferred_sources).toEqual([
+        { source: 'preferred-source-feed', interactions: 3 },
+      ]);
+      // tr-neg-delta (thumbs_down), tr-manual-hide-delta (hide), tr-manual-hide-free (hide) = 3 distinct articles
+      expect(restoredPayload.state.reader_profile.avoided_sources).toEqual([
+        { source: 'avoided-source-feed', interactions: 3 },
+      ]);
+
+      // No-op restore_archived_training with zero archive rows returns success: false and leaves stamped rows untouched
+      db.prepare(
+        `UPDATE user_interactions SET metadata = '{"training_reset_at":12345}' WHERE id = 'tr-read-row'`,
+      ).run();
+      expect(
+        applySettingsMutation('restore_archived_training', 'true').success,
+      ).toBe(false);
+      const untouchedRow = db
+        .prepare('SELECT metadata FROM user_interactions WHERE id = ?')
+        .get('tr-read-row') as { metadata: string };
+      expect(JSON.parse(untouchedRow.metadata)).toEqual({
+        training_reset_at: 12345,
+      });
+    } finally {
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+      if (originalJevKey === undefined) delete process.env.JEV_API_KEY;
+      else process.env.JEV_API_KEY = originalJevKey;
+      if (originalJevUrl === undefined) delete process.env.JEV_API_URL;
+      else process.env.JEV_API_URL = originalJevUrl;
+    }
+  });
+
+  it('clears training_reset_at on partial restore_pref_* only when no archived_preference_deltas remain and keeps undone rows excluded', async () => {
+    const { vi } = await import('vitest');
+    const { applyArticleState, undoArticleState } =
+      await import('#lib/server/article-state.ts');
+    const { applySettingsMutation } = await import('#lib/server/settings.ts');
+    const { hasExplicitHide } = await import('#lib/server/preferences.ts');
+    const now = Date.now();
+
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(now);
+      const db = await seedFeedAndArticles('partial-restore-feed', [
+        {
+          id: 'pr-two-topics',
+          title: 'Multi Topic Hidden Story',
+          topics: ['alphatopic', 'betatopic'],
+          fetchedAt: now,
+        },
+        {
+          id: 'pr-undone-hide',
+          title: 'Undone Single Topic Hidden Story',
+          topics: ['alphatopic'],
+          fetchedAt: now,
+        },
+        {
+          id: 'pr-delta-free',
+          title: 'Delta Free Open Story',
+          fetchedAt: now,
+        },
+      ]);
+
+      applyArticleState({
+        articleIds: ['pr-two-topics'],
+        action: 'hide',
+      });
+      const undoneHideOp = applyArticleState({
+        articleIds: ['pr-undone-hide'],
+        action: 'hide',
+      });
+      applyArticleState({
+        articleIds: ['pr-delta-free'],
+        action: 'open',
+      });
+
+      const alphaPref = db
+        .prepare(
+          "SELECT id FROM user_preference_memory WHERE label = 'topic:alphatopic' LIMIT 1",
+        )
+        .get() as { id: string };
+      const allArchivedPrefIdsForUndone = (
+        JSON.parse(
+          (
+            db
+              .prepare(
+                "SELECT metadata FROM user_interactions WHERE article_id = 'pr-undone-hide' AND interaction_type = 'hide'",
+              )
+              .get() as { metadata: string }
+          ).metadata,
+        ) as { preference_deltas: Array<{ preferenceId: string }> }
+      ).preference_deltas.map((d) => d.preferenceId);
+      const allArchivedPrefIdsForTwoTopics = (
+        JSON.parse(
+          (
+            db
+              .prepare(
+                "SELECT metadata FROM user_interactions WHERE article_id = 'pr-two-topics' AND interaction_type = 'hide'",
+              )
+              .get() as { metadata: string }
+          ).metadata,
+        ) as { preference_deltas: Array<{ preferenceId: string }> }
+      ).preference_deltas.map((d) => d.preferenceId);
+      const remainingForTwoTopics = allArchivedPrefIdsForTwoTopics.filter(
+        (id) => !allArchivedPrefIdsForUndone.includes(id),
+      );
+      expect(remainingForTwoTopics.length).toBeGreaterThan(0);
+
+      // Reset training
+      vi.setSystemTime(now + 1000);
+      expect(applySettingsMutation('reset_training', 'true').success).toBe(
+        true,
+      );
+
+      // Undo pr-undone-hide during reset
+      vi.setSystemTime(now + 1500);
+      undoArticleState(undoneHideOp.operationId);
+
+      // Partial restore of all preferences from pr-undone-hide (including alphatopic):
+      // - pr-two-topics still has betatopic (and any unique deltas) in archived_preference_deltas -> keeps training_reset_at
+      // - pr-undone-hide has all its archived_preference_deltas drained -> clears training_reset_at, keeps undone_at, stays excluded
+      // - pr-delta-free has no archived_preference_deltas -> keeps training_reset_at
+      vi.setSystemTime(now + 2000);
+      expect(
+        applySettingsMutation(`restore_pref_${alphaPref.id}`, 'true').success,
+      ).toBe(true);
+      for (const prefId of allArchivedPrefIdsForUndone) {
+        if (prefId === alphaPref.id) continue;
+        applySettingsMutation(`restore_pref_${prefId}`, 'true');
+      }
+
+      const twoTopicsAfterPartial = JSON.parse(
+        (
+          db
+            .prepare(
+              "SELECT metadata FROM user_interactions WHERE article_id = 'pr-two-topics' AND interaction_type = 'hide'",
+            )
+            .get() as { metadata: string }
+        ).metadata,
+      ) as Record<string, unknown>;
+      expect(twoTopicsAfterPartial.training_reset_at).toBe(now + 1000);
+      expect(
+        Array.isArray(twoTopicsAfterPartial.archived_preference_deltas),
+      ).toBe(true);
+      expect(
+        hasExplicitHide('pr-two-topics', db, { excludeTrainingReset: true }),
+      ).toBe(false);
+
+      const undoneAfterPartial = JSON.parse(
+        (
+          db
+            .prepare(
+              "SELECT metadata FROM user_interactions WHERE article_id = 'pr-undone-hide' AND interaction_type = 'hide'",
+            )
+            .get() as { metadata: string }
+        ).metadata,
+      ) as Record<string, unknown>;
+      expect(undoneAfterPartial.training_reset_at).toBeUndefined();
+      expect(undoneAfterPartial.archived_preference_deltas).toBeUndefined();
+      expect(undoneAfterPartial.undone_at).toBe(now + 1500);
+      expect(
+        hasExplicitHide('pr-undone-hide', db, { excludeTrainingReset: true }),
+      ).toBe(false);
+
+      const deltaFreeAfterPartial = JSON.parse(
+        (
+          db
+            .prepare(
+              "SELECT metadata FROM user_interactions WHERE article_id = 'pr-delta-free' AND interaction_type = 'open'",
+            )
+            .get() as { metadata: string }
+        ).metadata,
+      ) as Record<string, unknown>;
+      expect(deltaFreeAfterPartial.training_reset_at).toBe(now + 1000);
+
+      // Restoring the remaining preferences on pr-two-topics drains its last archived delta -> clears training_reset_at and restores hide penalty
+      vi.setSystemTime(now + 3000);
+      for (const prefId of remainingForTwoTopics) {
+        applySettingsMutation(`restore_pref_${prefId}`, 'true');
+      }
+
+      const twoTopicsAfterFull = JSON.parse(
+        (
+          db
+            .prepare(
+              "SELECT metadata FROM user_interactions WHERE article_id = 'pr-two-topics' AND interaction_type = 'hide'",
+            )
+            .get() as { metadata: string }
+        ).metadata,
+      ) as Record<string, unknown>;
+      expect(twoTopicsAfterFull.training_reset_at).toBeUndefined();
+      expect(twoTopicsAfterFull.archived_preference_deltas).toBeUndefined();
+      expect(
+        hasExplicitHide('pr-two-topics', db, { excludeTrainingReset: true }),
+      ).toBe(true);
+      expect(
+        (
+          db
+            .prepare('SELECT heuristic_score FROM articles WHERE id = ?')
+            .get('pr-two-topics') as { heuristic_score: number }
+        ).heuristic_score,
+      ).toBe(40);
+
+      // Delta-free retained row remains stamped after restore_pref_*
+      const deltaFreeAfterFull = JSON.parse(
+        (
+          db
+            .prepare(
+              "SELECT metadata FROM user_interactions WHERE article_id = 'pr-delta-free' AND interaction_type = 'open'",
+            )
+            .get() as { metadata: string }
+        ).metadata,
+      ) as Record<string, unknown>;
+      expect(deltaFreeAfterFull.training_reset_at).toBe(now + 1000);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

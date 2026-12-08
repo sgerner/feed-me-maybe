@@ -1024,10 +1024,9 @@ type ResolvedAuthoritativeCacheSlot = {
   isAi: boolean;
 };
 
-function resolveAuthoritativeCacheSlot(
-  cache: DigestCachePayload | null,
+function resolvePreservedAiAuthoritativeSlot(
+  cache: DigestCachePayload,
 ): ResolvedAuthoritativeCacheSlot | null {
-  if (!cache) return null;
   if (
     isPreservedAiCachePayload(cache) &&
     typeof cache.signature === 'string' &&
@@ -1052,6 +1051,12 @@ function resolveAuthoritativeCacheSlot(
       isAi: true,
     };
   }
+  return null;
+}
+
+function resolveHeuristicAuthoritativeSlot(
+  cache: DigestCachePayload,
+): ResolvedAuthoritativeCacheSlot | null {
   if (cache.source === 'empty') return null;
   const heuristic = resolveHeuristicCacheSlot(cache);
   if (!heuristic) return null;
@@ -1076,6 +1081,19 @@ function resolveAuthoritativeCacheSlot(
     source: 'fallback',
     isAi: false,
   };
+}
+
+function resolveAuthoritativeCacheSlot(
+  cache: DigestCachePayload | null,
+  aiEnabled = true,
+): ResolvedAuthoritativeCacheSlot | null {
+  if (!cache) return null;
+  const aiSlot = resolvePreservedAiAuthoritativeSlot(cache);
+  const heuristicSlot = resolveHeuristicAuthoritativeSlot(cache);
+  if (!aiEnabled) {
+    return heuristicSlot ?? aiSlot;
+  }
+  return aiSlot ?? heuristicSlot;
 }
 
 function isPreservedAiHistoryEntry(entry: DigestHistoryEntry): boolean {
@@ -2462,7 +2480,11 @@ async function buildWeeklyDigestRaw(
   startedRevision: number,
   signal?: AbortSignal,
   expectedConfigRevision?: string,
-): Promise<{ raw: WeeklyDigestRaw; source: 'ai' | 'empty' | 'fallback' }> {
+): Promise<{
+  raw: WeeklyDigestRaw;
+  source: 'ai' | 'empty' | 'fallback';
+  skippedDueToCooldown?: boolean;
+}> {
   if (articles.length === 0) {
     return {
       raw: buildDeterministicBriefing(articles, now, clusters, windowDays),
@@ -2472,13 +2494,14 @@ async function buildWeeklyDigestRaw(
 
   const db = getDb();
   const { prompt, includedArticleIds, corpus } = promptCandidate;
-
-  if (
-    digestClient &&
+  const canAttemptAi =
+    Boolean(digestClient) &&
     corpus.length > 0 &&
-    getAiConfigRevision(db) === startedRevision &&
-    getProviderCooldown(AI_PROCESS_JOB_TYPE, undefined, now) <= now
-  ) {
+    getAiConfigRevision(db) === startedRevision;
+  const cooldownActive =
+    canAttemptAi && getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now) > now;
+
+  if (canAttemptAi && digestClient && !cooldownActive) {
     try {
       const promptedArticleIds = new Set(includedArticleIds);
       for (const item of corpus) {
@@ -2550,6 +2573,7 @@ async function buildWeeklyDigestRaw(
   return {
     raw: buildDeterministicBriefing(articles, now, clusters, windowDays),
     source: 'fallback',
+    ...(cooldownActive ? { skippedDueToCooldown: true } : {}),
   };
 }
 
@@ -3364,27 +3388,32 @@ function findSnapshotBySignature(
   for (const row of cacheRows) {
     try {
       const parsed = JSON.parse(row.value) as DigestCachePayload;
-      const slot = resolveAuthoritativeCacheSlot(parsed);
-      if (!slot || slot.signature !== signature) continue;
-      const normalizedRaw = normalizeStoredDigestRaw(slot.raw);
-      if (!normalizedRaw) continue;
-      const snapshot: StoredDigestSnapshot = {
-        signature: slot.signature,
-        generatedAt: slot.generatedAt,
-        windowDays: slot.windowDays,
-        category: slot.category,
-        feedId: slot.feedId,
-        articleIds: normalizeStoredArticleIds(slot.articleIds),
-        clusters: normalizeStoredDigestClusters(slot.clusters),
-        deduplicatedArticles: slot.deduplicatedArticles,
-        source: slot.source,
-        raw: normalizedRaw,
-      };
-      if (slot.isAi) {
-        return snapshot;
-      }
-      if (!fallbackHeuristicSnapshot) {
-        fallbackHeuristicSnapshot = snapshot;
+      const candidateSlots = [
+        resolvePreservedAiAuthoritativeSlot(parsed),
+        resolveHeuristicAuthoritativeSlot(parsed),
+      ];
+      for (const slot of candidateSlots) {
+        if (!slot || slot.signature !== signature) continue;
+        const normalizedRaw = normalizeStoredDigestRaw(slot.raw);
+        if (!normalizedRaw) continue;
+        const snapshot: StoredDigestSnapshot = {
+          signature: slot.signature,
+          generatedAt: slot.generatedAt,
+          windowDays: slot.windowDays,
+          category: slot.category,
+          feedId: slot.feedId,
+          articleIds: normalizeStoredArticleIds(slot.articleIds),
+          clusters: normalizeStoredDigestClusters(slot.clusters),
+          deduplicatedArticles: slot.deduplicatedArticles,
+          source: slot.source,
+          raw: normalizedRaw,
+        };
+        if (slot.isAi) {
+          return snapshot;
+        }
+        if (!fallbackHeuristicSnapshot) {
+          fallbackHeuristicSnapshot = snapshot;
+        }
       }
     } catch {
       // Ignore malformed cache entries.
@@ -3419,6 +3448,16 @@ export type InitialDigestPageData =
       feedId: string | null;
     }
   | Record<string, never>;
+
+export function hasDigestSnapshot(signature: string): boolean {
+  const normalizedSignature = signature.trim();
+  if (!normalizedSignature) {
+    return false;
+  }
+  const db = getDb();
+  const history = loadHistory(db);
+  return findSnapshotBySignature(db, normalizedSignature, history) !== null;
+}
 
 export function getInitialDigestPageData(
   query: DigestQuery,
@@ -3611,41 +3650,49 @@ export async function getWeeklyDigestArticles(
     flightController: AbortController,
   ): Promise<WeeklyDigestResult> => {
     let digestClient: Awaited<ReturnType<typeof getConfiguredAiClient>> = null;
+    let skippedDueToCooldown = false;
     if (
       !isEmptyWindow &&
       allowAiSynthesis &&
-      getAiConfigRevision(db) === startedRevision &&
-      getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now) <= now
+      getAiConfigRevision(db) === startedRevision
     ) {
-      try {
-        digestClient =
-          !aiState.enabled &&
-          forceRefresh &&
-          'getManualAiClient' in aiRuntime &&
-          typeof aiRuntime.getManualAiClient === 'function'
-            ? await aiRuntime.getManualAiClient()
-            : await getConfiguredAiClient();
-      } catch (error) {
+      if (getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now) > now) {
+        skippedDueToCooldown = true;
+      } else {
+        try {
+          digestClient =
+            !aiState.enabled &&
+            forceRefresh &&
+            'getManualAiClient' in aiRuntime &&
+            typeof aiRuntime.getManualAiClient === 'function'
+              ? await aiRuntime.getManualAiClient()
+              : await getConfiguredAiClient();
+        } catch (error) {
+          if (flightController.signal.aborted) {
+            throw flightController.signal.reason instanceof Error
+              ? flightController.signal.reason
+              : new DOMException('Aborted', 'AbortError');
+          }
+          if (error instanceof Error && error.name === 'AbortError') {
+            throw error;
+          }
+          console.warn(
+            '[digest] AI client lookup failed; using deterministic fallback',
+            error,
+          );
+        }
         if (flightController.signal.aborted) {
           throw flightController.signal.reason instanceof Error
             ? flightController.signal.reason
             : new DOMException('Aborted', 'AbortError');
         }
-        if (error instanceof Error && error.name === 'AbortError') {
-          throw error;
-        }
-        console.warn(
-          '[digest] AI client lookup failed; using deterministic fallback',
-          error,
-        );
-      }
-      if (flightController.signal.aborted) {
-        throw flightController.signal.reason instanceof Error
-          ? flightController.signal.reason
-          : new DOMException('Aborted', 'AbortError');
       }
     }
-    const { raw, source } = await buildWeeklyDigestRaw(
+    const {
+      raw,
+      source,
+      skippedDueToCooldown: rawSkippedDueToCooldown,
+    } = await buildWeeklyDigestRaw(
       allArticles,
       now,
       windowDays,
@@ -3656,6 +3703,9 @@ export async function getWeeklyDigestArticles(
       flightController.signal,
       allowAiSynthesis ? startedConfigRevision : undefined,
     );
+    if (rawSkippedDueToCooldown) {
+      skippedDueToCooldown = true;
+    }
     if (flightController.signal.aborted) {
       throw flightController.signal.reason instanceof Error
         ? flightController.signal.reason
@@ -3699,6 +3749,10 @@ export async function getWeeklyDigestArticles(
           isHistorical: false,
         },
       );
+
+    if (skippedDueToCooldown && source === 'fallback' && allowAiSynthesis) {
+      return buildCandidateResult(raw, false, loadHistory(db));
+    }
 
     const persisted = db
       .transaction(() => {
@@ -4152,8 +4206,10 @@ let offlineHistoryMemo: {
 function parseCachedSlotMemoized(
   key: string,
   rawValue: string,
+  aiEnabled: boolean,
 ): ParsedCacheMemoEntry {
-  const hit = offlineParsedCacheMemo.get(key);
+  const memoKey = `${key}\0${aiEnabled ? '1' : '0'}`;
+  const hit = offlineParsedCacheMemo.get(memoKey);
   if (hit && hit.rawValue === rawValue) {
     return hit;
   }
@@ -4169,7 +4225,7 @@ function parseCachedSlotMemoized(
           typeof candidate.heuristicCache.raw === 'object'))
     ) {
       parsed = candidate;
-      resolvedSlot = resolveAuthoritativeCacheSlot(candidate);
+      resolvedSlot = resolveAuthoritativeCacheSlot(candidate, aiEnabled);
     }
   } catch {
     parsed = null;
@@ -4182,7 +4238,7 @@ function parseCachedSlotMemoized(
       offlineParsedCacheMemo.delete(oldestKey);
     }
   }
-  offlineParsedCacheMemo.set(key, entry);
+  offlineParsedCacheMemo.set(memoKey, entry);
   return entry;
 }
 
@@ -4319,6 +4375,10 @@ export function getCachedOfflineDigests(
   const historyCandidates = loadOfflineHistoryCandidates(db);
   if (rows.length === 0 && historyCandidates.length === 0) return [];
 
+  const aiState = getAiCacheState(db, { skipCredentialDecryption: true });
+  const isPreferredSlot = (slot: ResolvedAuthoritativeCacheSlot): boolean =>
+    aiState.enabled ? slot.isAi : !slot.isAi;
+
   const bySlot = new Map<
     string,
     {
@@ -4334,7 +4394,11 @@ export function getCachedOfflineDigests(
   for (const row of rows) {
     const meta = parseOfflineCacheKeyMeta(row.key);
     if (!meta) continue;
-    const memoEntry = parseCachedSlotMemoized(row.key, row.value);
+    const memoEntry = parseCachedSlotMemoized(
+      row.key,
+      row.value,
+      aiState.enabled,
+    );
     const slot = memoEntry.resolvedSlot;
     if (!slot) continue;
     const category = normalizeScopeValue(slot.category) ?? meta.category;
@@ -4345,7 +4409,10 @@ export function getCachedOfflineDigests(
       feedId,
     );
     const existing = bySlot.get(slotId);
-    if (!existing || (!existing.cached.isAi && slot.isAi)) {
+    if (
+      !existing ||
+      (!isPreferredSlot(existing.cached) && isPreferredSlot(slot))
+    ) {
       bySlot.set(slotId, {
         windowDays: meta.windowDays,
         category,
@@ -4359,8 +4426,10 @@ export function getCachedOfflineDigests(
 
   if (bySlot.size === 0 && historyCandidates.length === 0) return [];
   const orderedSlots = [...bySlot.entries()].sort(([, left], [, right]) => {
-    const aiDiff = Number(right.cached.isAi) - Number(left.cached.isAi);
-    if (aiDiff !== 0) return aiDiff;
+    const modeDiff =
+      Number(isPreferredSlot(right.cached)) -
+      Number(isPreferredSlot(left.cached));
+    if (modeDiff !== 0) return modeDiff;
     const unscopedDiff =
       Number(!right.category && !right.feedId) -
       Number(!left.category && !left.feedId);
@@ -4372,7 +4441,6 @@ export function getCachedOfflineDigests(
     return right.updatedAt - left.updatedAt;
   });
 
-  const aiState = getAiCacheState(db, { skipCredentialDecryption: true });
   const projectedHistory = historyCandidates.map((item) => item.projected);
   let lazyFullHistory: DigestHistoryEntry[] | null = null;
   const getFullHistory = (): DigestHistoryEntry[] => {

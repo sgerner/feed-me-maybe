@@ -5478,4 +5478,151 @@ describe('article state foundation', () => {
       hidden: true,
     });
   });
+
+  it('restores articles.cleared_at when undoing promotions on cleared articles so hide reason stays cleared and recovery excludes them', async () => {
+    const {
+      applyArticleState,
+      getArticleState,
+      listRecoveryArticles,
+      undoArticleState,
+    } = await import('#lib/server/article-state.ts');
+    const { getArticleHideReason } = await import('#lib/server/preferences.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const t0 = Date.now() - 10_000;
+    const clearedAt = t0 + 1_000;
+
+    db.prepare(
+      `INSERT OR REPLACE INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES ('feed-clear-undo', 'https://clear-undo.example/rss', 'Clear Undo Feed', 1, ?, ?)`,
+    ).run(t0, t0);
+
+    const insertCleared = db.prepare(
+      `INSERT OR REPLACE INTO articles (
+         id, feed_id, url, title, read, read_at, saved, saved_at,
+         hidden, hidden_at, cleared_at, rejected, rejected_at,
+         thumbs_up, boosted, thumbs_down, state_version,
+         published_at, fetched_at, created_at, updated_at
+       ) VALUES (?, 'feed-clear-undo', ?, ?, 1, ?, 0, NULL, 1, ?, ?, 0, NULL, 0, 0, 0, 2, ?, ?, ?, ?)`,
+    );
+
+    const cases: Array<{
+      id: string;
+      action:
+        'open' | 'read' | 'save' | 'restore' | 'unhide' | 'boost' | 'reject';
+      hideOnOpen?: boolean;
+    }> = [
+      { id: 'clear-undo-open-visible', action: 'open', hideOnOpen: false },
+      { id: 'clear-undo-open-hoo', action: 'open', hideOnOpen: true },
+      { id: 'clear-undo-read', action: 'read' },
+      { id: 'clear-undo-save', action: 'save' },
+      { id: 'clear-undo-restore', action: 'restore' },
+      { id: 'clear-undo-unhide', action: 'unhide' },
+      { id: 'clear-undo-boost', action: 'boost' },
+      { id: 'clear-undo-reject', action: 'reject' },
+    ];
+
+    for (const item of cases) {
+      insertCleared.run(
+        item.id,
+        `https://clear-undo.example/${item.id}`,
+        `Story ${item.id}`,
+        clearedAt,
+        clearedAt,
+        clearedAt,
+        t0,
+        t0,
+        t0,
+        clearedAt,
+      );
+      expect(getArticleHideReason(item.id, db)).toBe('cleared');
+
+      const op = applyArticleState({
+        articleIds: [item.id],
+        action: item.action,
+        ...(item.hideOnOpen !== undefined
+          ? { hideOnOpen: item.hideOnOpen }
+          : {}),
+      });
+      expect(getArticleState(item.id)?.clearedAt).toBeNull();
+
+      undoArticleState(op.operationId);
+
+      const restoredState = getArticleState(item.id);
+      expect(restoredState, `restored state for ${item.action}`).toMatchObject({
+        read: true,
+        hidden: true,
+        clearedAt,
+      });
+      expect(
+        getArticleHideReason(item.id, db),
+        `hide reason after undo of ${item.action}`,
+      ).toBe('cleared');
+    }
+
+    const recovery = listRecoveryArticles({
+      reason: 'all',
+      feedId: 'feed-clear-undo',
+      includeCounts: true,
+    });
+    expect(recovery.articles).toEqual([]);
+    expect(recovery.reasonCounts).toMatchObject({
+      all: 0,
+      manual_hide: 0,
+      rejected: 0,
+      hide_on_open: 0,
+      preference_model: 0,
+    });
+
+    // Edge case: auto-hide divergence restoring hidden=false must clear cleared_at to null
+    insertCleared.run(
+      'clear-undo-divergence',
+      'https://clear-undo.example/divergence',
+      'Story Divergence',
+      clearedAt,
+      clearedAt,
+      clearedAt,
+      t0,
+      t0,
+      t0,
+      clearedAt,
+    );
+    const saveClearedOp = applyArticleState({
+      articleIds: ['clear-undo-divergence'],
+      action: 'save',
+    });
+    expect(getArticleState('clear-undo-divergence')).toMatchObject({
+      saved: true,
+      hidden: true,
+      clearedAt: null,
+    });
+
+    // Simulate preference_model auto-hide retraction flipping current.hidden to 0 after the save operation
+    const divergenceAt = Date.now() + 1_000;
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES (?, ?, 'hide', ?, ?)`,
+    ).run(
+      'auto-hide-retracted-divergence',
+      'clear-undo-divergence',
+      t0,
+      JSON.stringify({
+        auto: true,
+        reason: 'preference_model',
+        undone_at: divergenceAt,
+      }),
+    );
+    db.prepare(
+      'UPDATE articles SET hidden = 0, hidden_at = NULL, state_version = state_version + 1 WHERE id = ?',
+    ).run('clear-undo-divergence');
+
+    undoArticleState(saveClearedOp.operationId);
+    expect(getArticleState('clear-undo-divergence')).toMatchObject({
+      saved: false,
+      hidden: false,
+      hiddenAt: null,
+      clearedAt: null,
+    });
+    expect(getArticleHideReason('clear-undo-divergence', db)).toBeNull();
+  });
 });

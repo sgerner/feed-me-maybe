@@ -178,6 +178,34 @@ function fencePreferenceDeltasForDeletedPreference(
   batchUpdateInteractionMetadata(db, updates);
 }
 
+function clearTrainingResetMarkers(db: Database.Database): void {
+  const rows = db
+    .prepare(
+      `SELECT id, metadata
+       FROM user_interactions
+       WHERE COALESCE(
+         json_extract(
+           CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
+           '$.training_reset_at'
+         ),
+         0
+       ) != 0`,
+    )
+    .all() as Array<{ id: string; metadata: string | null }>;
+  if (!rows.length) return;
+
+  const updates: Array<{ id: string; metadata: string }> = [];
+  for (const row of rows) {
+    const metadata = parseSafeInteractionMetadata(row.metadata);
+    if (!Object.prototype.hasOwnProperty.call(metadata, 'training_reset_at')) {
+      continue;
+    }
+    delete metadata.training_reset_at;
+    updates.push({ id: row.id, metadata: JSON.stringify(metadata) });
+  }
+  batchUpdateInteractionMetadata(db, updates);
+}
+
 type ActivePreferenceRowState = {
   id: string;
   label: string;
@@ -607,6 +635,7 @@ function restoreArchivedRows(
       metadata.archived_preference_deltas = keptArchived;
     } else {
       delete metadata.archived_preference_deltas;
+      delete metadata.training_reset_at;
     }
     metadataUpdates.push({ id, metadata: JSON.stringify(metadata) });
   }
@@ -1110,6 +1139,7 @@ export function applySettingsMutation(
           now,
         );
         if (restoredGroupCount > 0) {
+          clearTrainingResetMarkers(db);
           if (hasNegativeNetMass) {
             applyRestoredNegativePreferences();
           }
