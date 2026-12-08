@@ -8082,7 +8082,9 @@ export function enqueueJevProcess(
 /**
  * Returns true when a visible article in an enabled feed has settled all
  * eligible full-text extraction and AI enrichment work (completed, skipped,
- * failed, or ineligible) and is therefore ready for ranking.
+ * failed, or ineligible) and is therefore ready for ranking. Defaults to
+ * wave-aware AI gating so un-enriched articles are released when no active
+ * `ai_process` wave is running unless the caller explicitly opts out.
  */
 export function isArticleReadyForRanking(
   articleId: string,
@@ -8090,7 +8092,8 @@ export function isArticleReadyForRanking(
 ): boolean {
   const db = getDb();
   const aiEnabled = isAiProcessingConfigured() ? 1 : 0;
-  const aiGateSql = options.waveAware
+  const waveAware = options.waveAware ?? true;
+  const aiGateSql = waveAware
     ? sqlArticleAiWaveHeld('a')
     : sqlArticleAiUnsettled('a');
   const row = db

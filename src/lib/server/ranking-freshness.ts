@@ -869,7 +869,7 @@ export async function flushRankingRefreshQueue(
       continue;
     }
 
-    if (!isArticleReadyForRanking(row.article_id)) {
+    if (!isArticleReadyForRanking(row.article_id, { waveAware: true })) {
       continue;
     }
 

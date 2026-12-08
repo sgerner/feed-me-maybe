@@ -3354,4 +3354,239 @@ describe('ranking freshness after explicit feedback', () => {
       else process.env.APP_SECRET = prevSecret;
     }
   });
+
+  it('drains >32 un-enriched rows ahead of an enriched row during AI cooldown without 1s poller spin while preserving active wave and crawl gating', async () => {
+    const { encrypt } = await import('./ai/crypto');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const jevMod = await import('./ai/jev');
+    const { flushRankingRefreshQueue } = await import('./ranking-freshness');
+    const {
+      getNextQueuedJobAt,
+      isArticleReadyForRanking,
+      setProviderCooldown,
+    } = await import('./feed/job-queue');
+    const { startPolling, stopPolling } = await import('./poller');
+    const db = getDb();
+    const now = Date.now();
+
+    const isJevSpy = vi
+      .spyOn(jevMod, 'isRankingProviderConfigured')
+      .mockReturnValue(true);
+
+    try {
+      db.prepare(
+        "DELETE FROM app_settings WHERE key LIKE 'provider_cooldown_%'",
+      ).run();
+      const creds = encrypt(JSON.stringify({ apiKey: 'sk-cooldown-test' }));
+      db.prepare(
+        `INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at)
+         VALUES ('cd-ai-cfg', 'test-provider', 'test-model', ?, ?, 1, ?, ?)`,
+      ).run(creds.encrypted, creds.nonce, now, now);
+      setProviderCooldown('ai_process', now + 30 * 60_000, now);
+      db.prepare(
+        `INSERT OR REPLACE INTO app_settings (key, value, updated_at)
+         VALUES ('poll_interval_mins', '60', ?)`,
+      ).run(now);
+
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, last_fetch_at, created_at, updated_at)
+         VALUES ('cd-feed', 'https://cd.example/rss', 'Cooldown Feed', 1, 0, ?, ?, ?),
+                ('cd-crawl-feed', 'https://cd-crawl.example/rss', 'Cooldown Crawl Feed', 1, 1, ?, ?, ?)`,
+      ).run(now, now, now, now, now, now);
+
+      const insArt = db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, content, read, saved, fetched_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'Readable article summary for cooldown drain test.', ?, 0, 0, ?, ?, ?)`,
+      );
+      const insQueue = db.prepare(
+        `INSERT INTO ranking_refresh_queue (article_id, requested_revision, not_before, created_at)
+         VALUES (?, 1, ?, ?)`,
+      );
+      const readableHtml = `<p>${'Detailed article body paragraph for ranking readiness. '.repeat(20)}</p>`;
+
+      // Seed 33 un-enriched rows (>32 scanLimit) ahead of 1 enriched row
+      const unenrichedCount = 33;
+      for (let i = 0; i < unenrichedCount; i += 1) {
+        const id = `cd-unenriched-${String(i).padStart(2, '0')}`;
+        insArt.run(
+          id,
+          'cd-feed',
+          `https://cd.example/u/${i}`,
+          `Unenriched ${i}`,
+          readableHtml,
+          now - 10_000 + i,
+          now,
+          now,
+        );
+        insQueue.run(id, now - 10_000 + i, now - 10_000 + i);
+      }
+
+      insArt.run(
+        'cd-enriched-behind',
+        'cd-feed',
+        'https://cd.example/enriched',
+        'Enriched Behind',
+        readableHtml,
+        now - 1_000,
+        now,
+        now,
+      );
+      db.prepare(
+        `INSERT INTO article_ai_metadata (id, article_id, analysis_status, processed_at, created_at)
+         VALUES ('meta-cd-enriched', 'cd-enriched-behind', 'ready', ?, ?)`,
+      ).run(now, now);
+      insQueue.run('cd-enriched-behind', now - 1_000, now - 1_000);
+
+      // Zero active ai_process jobs -> wave-aware readiness releases un-enriched rows
+      expect(isArticleReadyForRanking('cd-unenriched-00')).toBe(true);
+      expect(
+        isArticleReadyForRanking('cd-unenriched-00', { waveAware: true }),
+      ).toBe(true);
+
+      let totalFlushed = 0;
+      const enqueuedArticleIds = new Set<string>();
+      for (let cycle = 0; cycle < 10; cycle += 1) {
+        const flushed = await flushRankingRefreshQueue(now, 8);
+        if (cycle === 0) {
+          // Single-feed active JEV capacity caps each cycle at 4
+          expect(flushed).toBe(4);
+        }
+        totalFlushed += flushed;
+
+        const queuedJev = db
+          .prepare(
+            "SELECT id, json_extract(payload, '$.articleId') AS article_id FROM jobs WHERE type = 'jev_process' AND status = 'queued'",
+          )
+          .all() as Array<{ id: string; article_id: string }>;
+        for (const job of queuedJev) {
+          enqueuedArticleIds.add(job.article_id);
+          db.prepare(
+            "UPDATE jobs SET status = 'completed', completed_at = ? WHERE id = ?",
+          ).run(now, job.id);
+          db.prepare(
+            'UPDATE articles SET jev_score = 0.5, jev_processed_at = ? WHERE id = ?',
+          ).run(now, job.article_id);
+        }
+        if (flushed === 0) break;
+      }
+
+      expect(totalFlushed).toBe(unenrichedCount + 1);
+      expect(enqueuedArticleIds.size).toBe(unenrichedCount + 1);
+      expect(enqueuedArticleIds.has('cd-enriched-behind')).toBe(true);
+      expect(
+        db.prepare('SELECT COUNT(*) FROM ranking_refresh_queue').pluck().get(),
+      ).toBe(0);
+
+      // After draining due rows during AI cooldown, getNextQueuedJobAt must not
+      // return an immediate past timestamp and scheduleNextPoll must not spin at 1s.
+      const nextQueuedAt = getNextQueuedJobAt(now);
+      expect(nextQueuedAt).not.toBeNull();
+      expect(nextQueuedAt!).toBeGreaterThan(now + 60_000);
+
+      vi.useFakeTimers();
+      vi.setSystemTime(now);
+      const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout');
+      try {
+        startPolling();
+        // Fire the initial 1,000 ms startup poll; once it finishes, scheduleNextPoll
+        // should schedule the normal ~60m poll interval instead of spinning at 1,000 ms.
+        await vi.advanceTimersByTimeAsync(1_000);
+        const postCycleDelays = setTimeoutSpy.mock.calls
+          .slice(1)
+          .map((call) => Number(call[1]))
+          .filter((ms) => Number.isFinite(ms));
+        expect(postCycleDelays.some((ms) => ms > 60_000)).toBe(true);
+        expect(postCycleDelays).not.toContain(1_000);
+        // Advance another 5 seconds and confirm no 1,000 ms spin timers are scheduled.
+        const countBeforeAdvance = setTimeoutSpy.mock.calls.length;
+        await vi.advanceTimersByTimeAsync(5_000);
+        const delaysDuringAdvance = setTimeoutSpy.mock.calls
+          .slice(countBeforeAdvance)
+          .map((call) => Number(call[1]))
+          .filter((ms) => Number.isFinite(ms));
+        expect(delaysDuringAdvance).not.toContain(1_000);
+      } finally {
+        stopPolling();
+        setTimeoutSpy.mockRestore();
+        vi.useRealTimers();
+      }
+
+      // Active AI wave still holds un-enriched articles, and unsettled crawls stay held.
+      insArt.run(
+        'cd-wave-held',
+        'cd-feed',
+        'https://cd.example/wave-held',
+        'Wave Held',
+        readableHtml,
+        now,
+        now,
+        now,
+      );
+      insQueue.run('cd-wave-held', now - 500, now - 500);
+
+      insArt.run(
+        'cd-crawl-unsettled',
+        'cd-crawl-feed',
+        'https://cd-crawl.example/unsettled',
+        'Crawl Unsettled',
+        '',
+        now,
+        now,
+        now,
+      );
+      insQueue.run('cd-crawl-unsettled', now - 400, now - 400);
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
+         VALUES ('cd-active-crawl-job', 'article_crawl', 'queued', ?, 0, 2, ?)`,
+      ).run(
+        JSON.stringify({
+          articleId: 'cd-crawl-unsettled',
+          feedId: 'cd-crawl-feed',
+        }),
+        now,
+      );
+
+      insArt.run(
+        'cd-wave-enriched',
+        'cd-feed',
+        'https://cd.example/wave-enriched',
+        'Wave Enriched',
+        readableHtml,
+        now,
+        now,
+        now,
+      );
+      db.prepare(
+        `INSERT INTO article_ai_metadata (id, article_id, analysis_status, processed_at, created_at)
+         VALUES ('meta-cd-wave-enriched', 'cd-wave-enriched', 'ready', ?, ?)`,
+      ).run(now, now);
+      insQueue.run('cd-wave-enriched', now - 300, now - 300);
+
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
+         VALUES ('cd-active-wave-job', 'ai_process', 'queued', ?, 0, 3, ?)`,
+      ).run(
+        JSON.stringify({
+          articleId: 'cd-other-wave-article',
+          feedId: 'cd-feed',
+        }),
+        now,
+      );
+
+      expect(isArticleReadyForRanking('cd-wave-held')).toBe(false);
+      expect(isArticleReadyForRanking('cd-crawl-unsettled')).toBe(false);
+      expect(isArticleReadyForRanking('cd-wave-enriched')).toBe(true);
+
+      expect(await flushRankingRefreshQueue(now, 8)).toBe(1);
+      const remainingHeld = db
+        .prepare(
+          'SELECT article_id FROM ranking_refresh_queue ORDER BY article_id ASC',
+        )
+        .pluck()
+        .all();
+      expect(remainingHeld).toEqual(['cd-crawl-unsettled', 'cd-wave-held']);
+    } finally {
+      isJevSpy.mockRestore();
+    }
+  });
 });

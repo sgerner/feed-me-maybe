@@ -12920,4 +12920,73 @@ describe('feed job queue', () => {
       expect(getJob(jobId)?.status).toBe('completed');
     }
   });
+
+  it('defaults isArticleReadyForRanking to wave-aware gating while allowing explicit waveAware: false opt-out', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const { isArticleReadyForRanking } = await import('./job-queue');
+    const db = getDb();
+    const now = Date.now();
+
+    const creds = encrypt(JSON.stringify({ apiKey: 'sk-wave-default-test' }));
+    db.prepare(
+      `INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at)
+       VALUES ('wave-default-ai', 'test-provider', 'test-model', ?, ?, 1, ?, ?)`,
+    ).run(creds.encrypted, creds.nonce, now, now);
+    db.prepare(
+      `INSERT OR REPLACE INTO app_settings (key, value, updated_at)
+       VALUES ('provider_cooldown_ai_process', ?, ?)`,
+    ).run(String(now + 30 * 60_000), now);
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
+       VALUES ('feed-wave-default', 'https://wave-default.example/rss', 'Wave Default', 1, 0, ?, ?),
+              ('feed-wave-crawl', 'https://wave-crawl.example/rss', 'Wave Crawl', 1, 1, ?, ?)`,
+    ).run(now, now, now, now);
+
+    const readableHtml = `<p>${'Readable body content for wave-aware readiness contract. '.repeat(20)}</p>`;
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, read, saved, fetched_at, created_at, updated_at)
+       VALUES ('art-wave-unenriched', 'feed-wave-default', 'https://wave-default.example/1', 'Unenriched', 'Summary', ?, 0, 0, ?, ?, ?),
+              ('art-wave-crawl-unsettled', 'feed-wave-crawl', 'https://wave-crawl.example/1', 'Crawl Unsettled', 'Short', '', 0, 0, ?, ?, ?)`,
+    ).run(readableHtml, now, now, now, now, now, now);
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
+       VALUES ('job-wave-crawl-active', 'article_crawl', 'queued', ?, 0, 2, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'art-wave-crawl-unsettled',
+        feedId: 'feed-wave-crawl',
+      }),
+      now,
+    );
+
+    // No active ai_process wave: default and waveAware: true release un-enriched readable article;
+    // explicit waveAware: false still holds it; unsettled crawl remains blocked.
+    expect(isArticleReadyForRanking('art-wave-unenriched')).toBe(true);
+    expect(
+      isArticleReadyForRanking('art-wave-unenriched', { waveAware: true }),
+    ).toBe(true);
+    expect(
+      isArticleReadyForRanking('art-wave-unenriched', { waveAware: false }),
+    ).toBe(false);
+    expect(isArticleReadyForRanking('art-wave-crawl-unsettled')).toBe(false);
+
+    // Once an active ai_process wave starts, wave-aware gating holds un-enriched articles again.
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
+       VALUES ('job-wave-active', 'ai_process', 'queued', ?, 0, 3, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'art-other-in-wave',
+        feedId: 'feed-wave-default',
+      }),
+      now,
+    );
+
+    expect(isArticleReadyForRanking('art-wave-unenriched')).toBe(false);
+    expect(
+      isArticleReadyForRanking('art-wave-unenriched', { waveAware: true }),
+    ).toBe(false);
+  });
 });
