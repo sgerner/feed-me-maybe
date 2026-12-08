@@ -1,4 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { MAX_JSON_RESPONSE_BYTES } from '#lib/server/network.ts';
+
+vi.mock('node:dns/promises', () => ({
+  default: {
+    lookup: vi
+      .fn()
+      .mockResolvedValue([{ address: '93.184.216.34', family: 4 }]),
+  },
+}));
+
 import {
   CUSTOM_AI_PROVIDER,
   CUSTOM_AI_PROVIDER_ID,
@@ -6,8 +16,26 @@ import {
   getProviders,
 } from './models-dev';
 
+const VALID_DEEPSEEK_CATALOG = {
+  deepseek: {
+    name: 'DeepSeek',
+    npm: '@ai-sdk/openai-compatible',
+    api: 'https://api.deepseek.com/v1',
+    doc: 'https://platform.deepseek.com/docs',
+    env: ['DEEPSEEK_API_KEY'],
+    models: {
+      'deepseek-chat': {
+        name: 'DeepSeek Chat',
+        limit: { context: 32_000 },
+        modalities: { input: ['text'], output: ['text'] },
+      },
+    },
+  },
+};
+
 describe('models.dev catalog compatibility', () => {
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllGlobals();
   });
 
@@ -180,5 +208,209 @@ describe('models.dev catalog compatibility', () => {
     const freshModule = await import('./models-dev');
     const providers = await freshModule.getProviders();
     expect(providers.map((p) => p.id)).toEqual(['deepseek']);
+  });
+
+  it('rejects non-object JSON payloads on a cold cache without caching the failure', async () => {
+    for (const invalidPayload of ['[]', 'null']) {
+      vi.resetModules();
+      const mockFetch = vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(invalidPayload, {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+        )
+        .mockResolvedValueOnce(Response.json(VALID_DEEPSEEK_CATALOG));
+      vi.stubGlobal('fetch', mockFetch);
+
+      const freshModule = await import('./models-dev');
+      await expect(freshModule.getProviders()).rejects.toThrow(
+        'Invalid models.dev catalog',
+      );
+
+      // Cold cache must remain null so the next request retries immediately.
+      const providers = await freshModule.getProviders();
+      expect(providers.map((p) => p.id)).toEqual(['deepseek']);
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+    }
+  });
+
+  it('preserves a stale valid cache when models.dev returns invalid or oversized responses', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
+    vi.resetModules();
+
+    const mockFetch = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json(VALID_DEEPSEEK_CATALOG))
+      .mockResolvedValueOnce(
+        new Response('[]', {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response('null', {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response('{"broken":', {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response('{}', {
+          status: 200,
+          headers: {
+            'content-type': 'application/json',
+            'content-length': String(MAX_JSON_RESPONSE_BYTES + 1),
+          },
+        }),
+      );
+    vi.stubGlobal('fetch', mockFetch);
+
+    const freshModule = await import('./models-dev');
+    const initial = await freshModule.getProviders();
+    expect(initial.map((p) => p.id)).toEqual(['deepseek']);
+
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      vi.advanceTimersByTime(60 * 60 * 1000 + 1);
+      const cached = await freshModule.getProviders();
+      expect(cached.map((p) => p.id)).toEqual(['deepseek']);
+    }
+
+    expect(mockFetch).toHaveBeenCalledTimes(5);
+  });
+
+  it('rejects oversized models.dev responses via bounded fetchSafe reads on a cold cache', async () => {
+    vi.resetModules();
+    const oversizedChunk = new Uint8Array(MAX_JSON_RESPONSE_BYTES + 16).fill(
+      0x20,
+    );
+    const mockFetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response('{}', {
+          status: 200,
+          headers: {
+            'content-type': 'application/json',
+            'content-length': String(MAX_JSON_RESPONSE_BYTES + 1),
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(oversizedChunk, {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(Response.json(VALID_DEEPSEEK_CATALOG));
+    vi.stubGlobal('fetch', mockFetch);
+
+    const freshModule = await import('./models-dev');
+    await expect(freshModule.getProviders()).rejects.toMatchObject({
+      code: 'response_too_large',
+    });
+    await expect(freshModule.getProviders()).rejects.toMatchObject({
+      code: 'response_too_large',
+    });
+
+    const recovered = await freshModule.getProviders();
+    expect(recovered.map((p) => p.id)).toEqual(['deepseek']);
+    expect(mockFetch).toHaveBeenCalledTimes(3);
+  });
+
+  it('filters provider docsUrl to http(s) URLs without embedded credentials', async () => {
+    vi.resetModules();
+    const credentialedDoc = [
+      'https://',
+      'reader',
+      ':',
+      'token',
+      '@docs.example.com/guide',
+    ].join('');
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        Response.json({
+          httpsDocs: {
+            name: 'HTTPS Docs',
+            npm: '@ai-sdk/openai-compatible',
+            api: 'https://api.https-docs.example/v1',
+            doc: 'https://docs.example.com/api',
+            models: {
+              chat: {
+                limit: { context: 16_000 },
+                modalities: { input: ['text'], output: ['text'] },
+              },
+            },
+          },
+          httpDocs: {
+            name: 'HTTP Docs',
+            npm: '@ai-sdk/openai-compatible',
+            api: 'https://api.http-docs.example/v1',
+            doc: 'http://docs.example.com/legacy',
+            models: {
+              chat: {
+                limit: { context: 16_000 },
+                modalities: { input: ['text'], output: ['text'] },
+              },
+            },
+          },
+          jsDocs: {
+            name: 'JS Docs',
+            npm: '@ai-sdk/openai-compatible',
+            api: 'https://api.js-docs.example/v1',
+            doc: 'javascript:alert(1)',
+            models: {
+              chat: {
+                limit: { context: 16_000 },
+                modalities: { input: ['text'], output: ['text'] },
+              },
+            },
+          },
+          dataDocs: {
+            name: 'Data Docs',
+            npm: '@ai-sdk/openai-compatible',
+            api: 'https://api.data-docs.example/v1',
+            doc: 'data:text/html,<script>alert(1)</script>',
+            models: {
+              chat: {
+                limit: { context: 16_000 },
+                modalities: { input: ['text'], output: ['text'] },
+              },
+            },
+          },
+          credDocs: {
+            name: 'Credentialed Docs',
+            npm: '@ai-sdk/openai-compatible',
+            api: 'https://api.cred-docs.example/v1',
+            doc: credentialedDoc,
+            models: {
+              chat: {
+                limit: { context: 16_000 },
+                modalities: { input: ['text'], output: ['text'] },
+              },
+            },
+          },
+        }),
+      ),
+    );
+
+    const freshModule = await import('./models-dev');
+    const providers = await freshModule.getProviders();
+    const byId = new Map(providers.map((p) => [p.id, p]));
+
+    expect(byId.get('httpsDocs')?.docsUrl).toBe('https://docs.example.com/api');
+    expect(byId.get('httpDocs')?.docsUrl).toBe(
+      'http://docs.example.com/legacy',
+    );
+    expect(byId.get('jsDocs')?.docsUrl).toBeUndefined();
+    expect(byId.get('dataDocs')?.docsUrl).toBeUndefined();
+    expect(byId.get('credDocs')?.docsUrl).toBeUndefined();
   });
 });
