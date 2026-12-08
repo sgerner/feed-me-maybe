@@ -2,6 +2,10 @@
   import { getContext, untrack } from 'svelte';
   import { page as pageStore } from '$app/state';
   import { SvelteSet } from 'svelte/reactivity';
+  import {
+    createOfflineStreamReconciler,
+    subscribePrivateDataCleared,
+  } from '#lib/client/stream-offline-state.ts';
   import ArticleList from '#lib/components/ArticleList.svelte';
   import StreamHeader from '#lib/components/StreamHeader.svelte';
   import {
@@ -9,7 +13,6 @@
     getCachedHistoryArticles,
     hasSyntheticOfflineFallback,
     OFFLINE_ARTICLES_CHANGED_EVENT,
-    OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
     reconcileArticlesWithOfflineState,
     shouldIgnoreStaleOfflineFallback,
     type OfflineArticle,
@@ -141,6 +144,25 @@
       .catch(() => undefined);
   }
 
+  function resetSnapshotState(
+    options: { clearLastLoaded?: boolean } = {},
+  ): void {
+    historySnapshotAt = 0;
+    historySnapshotRevision = undefined;
+    liveServerSnapshot = [];
+    snapshotCountDelta = 0;
+    reconciledRemovedIds.clear();
+    activePage = 1;
+    activeTotalPages = 1;
+    activeInitialHasMore = false;
+    activeNextCursor = null;
+    baseHistoryCount = 0;
+    if (options.clearLastLoaded) {
+      lastLoadedArticles = null;
+    }
+    articles = [];
+  }
+
   $effect(() => {
     if (loadedArticles === lastLoadedArticles) return;
     lastLoadedArticles = loadedArticles;
@@ -182,53 +204,21 @@
       return;
     }
 
-    historySnapshotAt = 0;
-    historySnapshotRevision = undefined;
-    liveServerSnapshot = [];
-    snapshotCountDelta = 0;
-    reconciledRemovedIds.clear();
-    activePage = 1;
-    activeTotalPages = 1;
-    activeInitialHasMore = false;
-    activeNextCursor = null;
-    baseHistoryCount = 0;
-    articles = [];
+    resetSnapshotState();
     if (didInitialFallbackPass && !privateDataCleared) {
       rehydrateCachedHistory(offlineScope);
     }
     didInitialFallbackPass = true;
   });
 
-  $effect(() => {
-    if (typeof window === 'undefined') return;
-    const handlePrivateDataCleared = () => {
+  $effect(() =>
+    subscribePrivateDataCleared(() => {
       privateDataCleared = true;
       historyHydrationSeq += 1;
       didInitialFallbackPass = false;
-      historySnapshotAt = 0;
-      historySnapshotRevision = undefined;
-      liveServerSnapshot = [];
-      baseHistoryCount = 0;
-      snapshotCountDelta = 0;
-      reconciledRemovedIds.clear();
-      activePage = 1;
-      activeTotalPages = 1;
-      activeInitialHasMore = false;
-      activeNextCursor = null;
-      lastLoadedArticles = null;
-      articles = [];
-    };
-    window.addEventListener(
-      OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
-      handlePrivateDataCleared,
-    );
-    return () => {
-      window.removeEventListener(
-        OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
-        handlePrivateDataCleared,
-      );
-    };
-  });
+      resetSnapshotState({ clearLastLoaded: true });
+    }),
+  );
 
   $effect(() => {
     if (
@@ -247,76 +237,23 @@
     const snapshotAt = historySnapshotAt;
     const snapshotRevision = historySnapshotRevision;
     let cancelled = false;
-    let reconcileRunId = 0;
 
-    async function reconcileHistoryView() {
-      const runId = ++reconcileRunId;
-      const current = untrack(() => articles);
-      const currentNonLocal = current.filter((item) => !item.local_only);
-      const currentNonLocalIds = new Set(
-        currentNonLocal.map((item) => item.id),
-      );
-      const candidateServerArticles = [...currentNonLocal];
-      for (const serverItem of serverArticles) {
-        if (
-          reconciledRemovedIds.has(serverItem.id) &&
-          !currentNonLocalIds.has(serverItem.id)
-        ) {
-          candidateServerArticles.push(serverItem);
-        }
-      }
-
-      const reconciled = await reconcileArticlesWithOfflineState(
-        scope,
-        candidateServerArticles,
-        {
+    const reconcileHistoryView = createOfflineStreamReconciler({
+      getCurrentArticles: () => untrack(() => articles),
+      setArticles: (next) => {
+        articles = next;
+      },
+      serverArticles,
+      reconciledRemovedIds,
+      applySnapshotCountDelta,
+      reconcile: (candidateServerArticles) =>
+        reconcileArticlesWithOfflineState(scope, candidateServerArticles, {
           visibility: 'history',
           snapshotAt,
           snapshotRevision,
-        },
-      );
-      if (cancelled || privateDataCleared || runId !== reconcileRunId) return;
-      if (untrack(() => articles) !== current) {
-        return reconcileHistoryView();
-      }
-
-      const keptNonLocalIds = new Set(
-        reconciled.filter((item) => !item.local_only).map((item) => item.id),
-      );
-      let deltaAdjustment = 0;
-      for (const candidate of candidateServerArticles) {
-        if (!keptNonLocalIds.has(candidate.id)) {
-          if (!reconciledRemovedIds.has(candidate.id)) {
-            reconciledRemovedIds.add(candidate.id);
-            deltaAdjustment -= 1;
-          }
-        } else if (reconciledRemovedIds.has(candidate.id)) {
-          reconciledRemovedIds.delete(candidate.id);
-          deltaAdjustment += 1;
-        }
-      }
-      if (deltaAdjustment !== 0) {
-        snapshotCountDelta += deltaAdjustment;
-      }
-
-      const unchanged =
-        reconciled.length === current.length &&
-        reconciled.every(
-          (item, index) =>
-            current[index]?.id === item.id &&
-            Boolean(current[index]?.local_only) === Boolean(item.local_only) &&
-            Boolean(current[index]?.read) === Boolean(item.read) &&
-            Boolean(current[index]?.saved) === Boolean(item.saved) &&
-            Boolean(current[index]?.hidden) === Boolean(item.hidden) &&
-            Boolean(current[index]?.thumbs_up) === Boolean(item.thumbs_up) &&
-            Boolean(current[index]?.thumbs_down) ===
-              Boolean(item.thumbs_down) &&
-            Boolean(current[index]?.boosted) === Boolean(item.boosted),
-        );
-      if (!unchanged) {
-        articles = reconciled;
-      }
-    }
+        }),
+      isCancelled: () => cancelled || privateDataCleared,
+    });
 
     const onOfflineArticlesChanged = () => {
       void reconcileHistoryView().catch(() => {
