@@ -303,8 +303,10 @@ function normalizeAnalysis(raw: unknown): ArticleScore {
   const hasExplanation =
     data.explanation !== undefined && data.explanation !== null;
   const scores = [data.relevanceScore, data.noveltyScore, data.qualityScore];
+  const summary =
+    typeof data.summary === 'string' ? normalizeText(data.summary, 1200) : '';
   if (
-    typeof data.summary !== 'string' ||
+    !summary ||
     typeof data.contentType !== 'string' ||
     (hasInterest &&
       (typeof rawInterest !== 'string' ||
@@ -322,7 +324,7 @@ function normalizeAnalysis(raw: unknown): ArticleScore {
     throw new Error('AI provider returned invalid article analysis');
   }
   return {
-    summary: normalizeText(data.summary, 1200),
+    summary,
     topics: normalizeStringArray(data.topics, 8, 80),
     entities: normalizeStringArray(data.entities, 8, 80),
     contentType,

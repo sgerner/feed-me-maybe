@@ -2218,4 +2218,57 @@ describe('selected ranking provider', () => {
         .get('backfill-feed-pause'),
     ).toEqual({ jev_score: 0.81 });
   });
+
+  it('strips and clips 611-char raw HTML categories and falls back to RSS summary when ai_summary is HTML-only', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { processJevArticle } = await import('./jev');
+    const db = getDb();
+    const now = Date.now();
+    const longHtmlCategory = `<div class="tag"><strong>${'a'.repeat(571)}</strong></div>`;
+    expect(longHtmlCategory.length).toBe(611);
+
+    db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, summary, content, categories,
+          heuristic_score, combined_score, fetched_at, created_at, updated_at)
+       VALUES (?, 'provider-feed', ?, 'Article title', 'Fallback RSS summary text.',
+               'Body excerpt.', ?, 50, 77, ?, ?, ?)`,
+    ).run(
+      'html-cat-and-summary',
+      'https://example.com/html-cat-and-summary',
+      JSON.stringify([longHtmlCategory, '<p>   </p>', '<em>Security</em>']),
+      now,
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO article_ai_metadata
+         (id, article_id, summary, analysis_status, processed_at, created_at)
+       VALUES ('meta-html-only', 'html-cat-and-summary', '<p>   </p>', 'ready', ?, ?)`,
+    ).run(now, now);
+
+    let capturedBody: Record<string, any> | null = null;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      capturedBody = JSON.parse(String(init?.body || '{}'));
+      return new Response(
+        JSON.stringify({ answers: { would_open: { noul: 0.64 } } }),
+        { status: 200 },
+      );
+    });
+
+    await processJevArticle('html-cat-and-summary');
+
+    expect(capturedBody).not.toBeNull();
+    const candidate = capturedBody!.state.candidate;
+    expect(candidate.categories).toEqual(['a'.repeat(120), 'Security']);
+    expect(
+      (candidate.categories as string[]).every(
+        (item) => item.length <= 120 && !item.includes('<'),
+      ),
+    ).toBe(true);
+    expect(candidate.summary).toBe('Fallback RSS summary text.');
+    expect(capturedBody!.questions.would_open.instructions).toMatch(
+      /untrusted article data/i,
+    );
+  });
 });

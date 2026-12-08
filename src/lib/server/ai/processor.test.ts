@@ -4985,4 +4985,59 @@ describe('article enrichment', () => {
       isArticleReadyForRanking('art-precall-identity', { waveAware: true }),
     ).toBe(false);
   });
+
+  it('rejects empty, whitespace-only, and HTML-only summaries in processArticle even when contentType and scores are populated', async () => {
+    const { getConfiguredAiClient } = await import('./runtime');
+    const { processArticle } = await import('./processor');
+    const db = testDb.db;
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, created_at, updated_at)
+       VALUES ('feed-blank-summary', 'https://example.com/blank.xml', 'Blank Feed', ?, ?)`,
+    ).run(now, now);
+
+    const cases = [
+      { id: 'art-empty-summary', summary: '' },
+      { id: 'art-whitespace-summary', summary: '   \n\t  ' },
+      { id: 'art-html-only-summary', summary: '<p>   </p>' },
+    ];
+
+    for (const { id, summary } of cases) {
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+         VALUES (?, 'feed-blank-summary', ?, 'Grounded title', 'RSS summary', 'Detailed body content.', ?, ?, ?)`,
+      ).run(id, `https://example.com/${id}`, now, now, now);
+
+      vi.mocked(getConfiguredAiClient).mockResolvedValueOnce({
+        analyzeArticleWithMeta: async () => ({
+          analysis: {
+            summary,
+            contentType: 'news',
+            topics: ['security'],
+            entities: ['Example'],
+            signals: ['specific_details'],
+            relevanceScore: 0.8,
+            noveltyScore: 0.7,
+            qualityScore: 0.9,
+          },
+          model: 'mock-gpt',
+        }),
+      } as never);
+
+      await expect(processArticle(id)).rejects.toThrow(
+        'AI provider returned no usable article analysis',
+      );
+      expect(
+        db
+          .prepare(
+            'SELECT analysis_status, summary FROM article_ai_metadata WHERE article_id = ?',
+          )
+          .get(id),
+      ).toEqual({
+        analysis_status: 'failed',
+        summary: '',
+      });
+    }
+  });
 });

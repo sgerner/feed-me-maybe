@@ -6,6 +6,7 @@ import {
   createAiClient,
   parseLlmJsonObject,
 } from './client';
+import { ARTICLE_ANALYSIS_SYSTEM_PROMPT } from './prompts';
 import {
   DEFAULT_MAX_RETRY_DELAY_MS,
   parseRetryValue,
@@ -352,6 +353,47 @@ describe('AI provider network restrictions', () => {
     await expect(client.analyzeArticle({ title: 'Test' })).rejects.toThrow(
       'AI provider returned invalid article analysis',
     );
+  });
+
+  it('requires grounded plain-text summaries and rejects empty, whitespace, or HTML-only summaries', async () => {
+    expect(ARTICLE_ANALYSIS_SYSTEM_PROMPT).toMatch(
+      /non-empty plain-text summary/i,
+    );
+    expect(ARTICLE_ANALYSIS_SYSTEM_PROMPT).toMatch(/never invent facts/i);
+
+    for (const badSummary of [
+      '',
+      '   \n\t  ',
+      '<p>   </p>',
+      '<div>&nbsp;</div>',
+    ]) {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockResolvedValue(
+          Response.json({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    ...validAnalysis,
+                    summary: badSummary,
+                  }),
+                },
+              },
+            ],
+          }),
+        ),
+      );
+      const client = createAiClient({
+        baseUrl: 'https://1.1.1.1/v1',
+        apiKey: 'secret',
+        model: 'test',
+      });
+
+      await expect(client.analyzeArticle({ title: 'Test' })).rejects.toThrow(
+        'AI provider returned invalid article analysis',
+      );
+    }
   });
 
   it('omits temperature for models that do not support it', async () => {
