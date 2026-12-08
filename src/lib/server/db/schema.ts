@@ -378,6 +378,12 @@ export const feedFetchLogs = sqliteTable(
       sql`${table.createdAt} DESC`,
     ),
     index('idx_fetch_logs_status').on(table.status),
+    index('idx_fetch_logs_prunable_created')
+      .on(table.createdAt)
+      .where(sql`${table.status} NOT IN ('pending', 'fetching')`),
+    index('idx_fetch_logs_feed_success_completed')
+      .on(table.feedId, sql`${table.completedAt} DESC`)
+      .where(sql`${table.status} = 'success'`),
   ],
 );
 
@@ -447,7 +453,7 @@ export const jobs = sqliteTable(
         sql`${table.createdAt} DESC`,
       ),
       index('idx_jobs_prunable_completed')
-        .on(table.completedAt)
+        .on(table.status, table.completedAt)
         .where(
           sql`${table.type} IN ('feed_fetch', 'article_crawl', 'ai_process', 'webhook_deliver', 'jev_process') AND ${table.status} IN ('completed', 'failed')`,
         ),
@@ -610,7 +616,11 @@ export const webhookDeliveries = sqliteTable(
       table.status,
       sql`${table.updatedAt} DESC`,
     ),
-    index('idx_webhook_deliveries_completed').on(table.completedAt),
+    index('idx_webhook_deliveries_completed')
+      .on(
+        sql`CASE WHEN ${table.completedAt} IS NOT NULL THEN ${table.completedAt} WHEN ${table.updatedAt} IS NOT NULL THEN ${table.updatedAt} ELSE ${table.createdAt} END`,
+      )
+      .where(sql`${table.status} IN ('delivered', 'failed')`),
   ],
 );
 

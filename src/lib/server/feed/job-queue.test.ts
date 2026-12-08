@@ -4294,15 +4294,15 @@ describe('feed job queue', () => {
     const db = getDb();
     const baseAt = 150_000_000;
 
-    // Lookup index (14), Reddit comments_url (15), recovery visibility indexes (16), article_body_origin_provenance (17), visible_chronological_article_indexes (22), ai_cache_lookup_and_status_indexes (23), feed_redirect_and_poll_suspension_lifecycle (222), and webhook_delivery_and_job_covering_indexes (223) coexist.
+    // Lookup index (14), Reddit comments_url (15), recovery visibility indexes (16), article_body_origin_provenance (17), visible_chronological_article_indexes (22), ai_cache_lookup_and_status_indexes (23), feed_redirect_and_poll_suspension_lifecycle (222), webhook_delivery_and_job_covering_indexes (223), and operational_history_retention_indexes (229) coexist.
     expect(
       db
         .prepare(
-          'SELECT version FROM schema_migrations WHERE version IN (14, 15, 16, 17, 22, 23, 156, 222, 223) ORDER BY version',
+          'SELECT version FROM schema_migrations WHERE version IN (14, 15, 16, 17, 22, 23, 156, 222, 223, 229) ORDER BY version',
         )
         .pluck()
         .all(),
-    ).toEqual([14, 15, 16, 17, 22, 23, 156, 222, 223]);
+    ).toEqual([14, 15, 16, 17, 22, 23, 156, 222, 223, 229]);
 
     // Startup reclaim also recovers null started_at processing rows immediately
     db.prepare(

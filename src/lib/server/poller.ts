@@ -24,13 +24,15 @@ import * as webhooksModule from '#lib/server/webhooks.ts';
 
 const INITIAL_POLL_DELAY_MS = 1_000;
 const DEFAULT_JOB_BATCH_SIZE = 24;
+const HISTORY_PRUNE_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const LAST_HISTORY_PRUNE_SETTING_KEY = 'last_history_prune_at';
 
 let pollTimer: ReturnType<typeof setTimeout> | null = null;
 let pollTimerDueAt: number | null = null;
 let pollStarted = false;
 let wakeRequested = false;
 let startupReclaimed = false;
-let nextHistoryPruneAt = 0;
+let nextHistoryPruneAt: number | null = null;
 let activePollCycles = 0;
 
 export type PollCycleResult = {
@@ -70,6 +72,7 @@ export function stopPolling(): void {
   pollStarted = false;
   wakeRequested = false;
   startupReclaimed = false;
+  nextHistoryPruneAt = null;
   setFeedFetchSettledHandler(null);
   if (pollTimer) {
     clearTimeout(pollTimer);
@@ -151,15 +154,56 @@ function getPollableFeeds() {
   }>;
 }
 
+function readLastHistoryPruneAt(): number | null {
+  try {
+    const row = getDb()
+      .prepare('SELECT value FROM app_settings WHERE key = ?')
+      .get(LAST_HISTORY_PRUNE_SETTING_KEY) as { value: string } | undefined;
+    if (!row) return null;
+    const trimmed = row.value.trim();
+    if (!/^\d+$/.test(trimmed)) return null;
+    const parsed = Number(trimmed);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeLastHistoryPruneAt(now: number): void {
+  getDb()
+    .prepare(
+      `INSERT INTO app_settings (key, value, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    )
+    .run(LAST_HISTORY_PRUNE_SETTING_KEY, String(now), now);
+}
+
 async function runPollCycle(
   now: number,
   explicitNow: number | undefined,
 ): Promise<PollCycleResult> {
   wakeRequested = false;
+  if (
+    nextHistoryPruneAt === null ||
+    nextHistoryPruneAt - now > HISTORY_PRUNE_INTERVAL_MS
+  ) {
+    const lastPruneAt = readLastHistoryPruneAt();
+    if (
+      lastPruneAt !== null &&
+      lastPruneAt <= now &&
+      now - lastPruneAt < HISTORY_PRUNE_INTERVAL_MS
+    ) {
+      nextHistoryPruneAt = lastPruneAt + HISTORY_PRUNE_INTERVAL_MS;
+    } else {
+      nextHistoryPruneAt = 0;
+    }
+  }
   if (now >= nextHistoryPruneAt) {
-    nextHistoryPruneAt = now + 24 * 60 * 60 * 1000;
+    nextHistoryPruneAt = now + HISTORY_PRUNE_INTERVAL_MS;
     try {
       pruneOperationalHistory(now);
+      writeLastHistoryPruneAt(now);
     } catch (error) {
       recordAppError({ source: 'poller.history-retention', error });
     }

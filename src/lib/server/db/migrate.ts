@@ -2178,6 +2178,35 @@ const migrations: Migration[] = [
       `);
     },
   },
+  {
+    version: 229,
+    name: 'operational_history_retention_indexes',
+    apply: (db) => {
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_fetch_logs_prunable_created
+          ON feed_fetch_logs (created_at)
+          WHERE status NOT IN ('pending', 'fetching');
+        CREATE INDEX IF NOT EXISTS idx_fetch_logs_feed_success_completed
+          ON feed_fetch_logs (feed_id, completed_at DESC)
+          WHERE status = 'success';
+        DROP INDEX IF EXISTS idx_webhook_deliveries_completed;
+        CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_completed
+          ON webhook_deliveries (
+            CASE
+              WHEN completed_at IS NOT NULL THEN completed_at
+              WHEN updated_at IS NOT NULL THEN updated_at
+              ELSE created_at
+            END
+          )
+          WHERE status IN ('delivered', 'failed');
+        DROP INDEX IF EXISTS idx_jobs_prunable_completed;
+        CREATE INDEX IF NOT EXISTS idx_jobs_prunable_completed
+          ON jobs (status, completed_at)
+          WHERE type IN ('feed_fetch', 'article_crawl', 'ai_process', 'webhook_deliver', 'jev_process')
+            AND status IN ('completed', 'failed');
+      `);
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {
@@ -2413,6 +2442,12 @@ export function initializeDatabase(): void {
     'CREATE INDEX IF NOT EXISTS idx_fetch_logs_status ON feed_fetch_logs(status)',
   ).run();
   db.prepare(
+    "CREATE INDEX IF NOT EXISTS idx_fetch_logs_prunable_created ON feed_fetch_logs (created_at) WHERE status NOT IN ('pending', 'fetching')",
+  ).run();
+  db.prepare(
+    "CREATE INDEX IF NOT EXISTS idx_fetch_logs_feed_success_completed ON feed_fetch_logs (feed_id, completed_at DESC) WHERE status = 'success'",
+  ).run();
+  db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, scheduled_at)',
   ).run();
   db.prepare(
@@ -2425,7 +2460,7 @@ export function initializeDatabase(): void {
      )`,
   ).run();
   db.prepare(
-    "CREATE INDEX IF NOT EXISTS idx_jobs_prunable_completed ON jobs (completed_at) WHERE type IN ('feed_fetch', 'article_crawl', 'ai_process', 'webhook_deliver', 'jev_process') AND status IN ('completed', 'failed')",
+    "CREATE INDEX IF NOT EXISTS idx_jobs_prunable_completed ON jobs (status, completed_at) WHERE type IN ('feed_fetch', 'article_crawl', 'ai_process', 'webhook_deliver', 'jev_process') AND status IN ('completed', 'failed')",
   ).run();
   db.prepare(
     `CREATE INDEX IF NOT EXISTS idx_jobs_active_delivery_lookup
@@ -2459,7 +2494,15 @@ export function initializeDatabase(): void {
     'CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_webhook_status_updated ON webhook_deliveries (webhook_id, status, updated_at DESC)',
   ).run();
   db.prepare(
-    'CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_completed ON webhook_deliveries (completed_at)',
+    `CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_completed
+      ON webhook_deliveries (
+        CASE
+          WHEN completed_at IS NOT NULL THEN completed_at
+          WHEN updated_at IS NOT NULL THEN updated_at
+          ELSE created_at
+        END
+      )
+      WHERE status IN ('delivered', 'failed')`,
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_app_error_logs_created ON app_error_logs (created_at)',
