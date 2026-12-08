@@ -77,6 +77,7 @@
   import KeyboardShortcuts from '#lib/components/KeyboardShortcuts.svelte';
   import ModalHeader from '#lib/components/ModalHeader.svelte';
   import QuickJumpModal from '#lib/components/QuickJumpModal.svelte';
+  import type { QuickJumpCommandInput } from '#lib/utils/quick-jump.ts';
   import SpinnerButton from '#lib/components/SpinnerButton.svelte';
   import ToggleButton from '#lib/components/ToggleButton.svelte';
   import { attachFocusTrap } from '#lib/utils/focus-trap.ts';
@@ -2696,6 +2697,61 @@
   }
   setContext('openQuickJump', openQuickJumpModal);
 
+  const quickJumpCommands = $derived<QuickJumpCommandInput[]>([
+    {
+      id: 'add-feed',
+      label: 'Add feed',
+      subtitle: 'Command · Subscribe to a new RSS or Atom feed',
+      badge: '+',
+      keywords: ['subscribe', 'new feed', 'rss', 'atom', 'url', 'add'],
+    },
+    {
+      id: 'sync-feeds',
+      label: 'Sync feeds',
+      subtitle: 'Command · Refresh all RSS and web feeds',
+      badge: syncing ? 'Syncing…' : isOffline() ? 'Offline' : 'R',
+      disabled: syncing || isOffline(),
+      keywords: ['refresh', 'update', 'fetch', 'pull', 'reload', 'sync'],
+    },
+    {
+      id: 'toggle-unread-only',
+      label: 'Toggle unread-only sources',
+      subtitle: 'Command · Filter sidebar sources to unread',
+      badge: sidebarUnreadOnly ? 'On' : 'Off',
+      keywords: ['unread', 'filter', 'sidebar', 'sources', 'hide read'],
+    },
+    {
+      id: 'shortcuts',
+      label: 'Keyboard shortcuts',
+      subtitle: 'Command · Open keyboard shortcut reference',
+      badge: '?',
+      keywords: ['help', 'hotkeys', 'keys', 'cheatsheet', 'shortcuts'],
+    },
+  ]);
+
+  function handleQuickJumpCommand(commandId: string) {
+    if (isMobileViewport && sidebarOpen) closeSidebar(false);
+    switch (commandId) {
+      case 'add-feed':
+        suppressQuickJumpCleanupFocus = true;
+        openAddFeedModal();
+        break;
+      case 'sync-feeds':
+        if (!syncing && !isOffline()) {
+          void handleManualSync();
+        }
+        break;
+      case 'toggle-unread-only':
+        sidebarUnreadOnly = !sidebarUnreadOnly;
+        setSidebarUnreadOnly(sidebarUnreadOnly);
+        break;
+      case 'shortcuts':
+        suppressQuickJumpCleanupFocus = true;
+        showShortcuts = true;
+        break;
+    }
+  }
+
   function isIgnoredQuickJumpModalNode(value: unknown): boolean {
     if (!value || typeof value !== 'object') return false;
     if (
@@ -5267,6 +5323,7 @@
       feeds={shellFeeds}
       feedCategories={modalCategories}
       savedSearches={shellSavedSearches}
+      commands={quickJumpCommands}
       currentUrl={page.url}
       {sidebarUnreadOnly}
       defaultSort={defaultArticleSort}
@@ -5274,6 +5331,7 @@
       onSelect={() => {
         if (isMobileViewport && sidebarOpen) closeSidebar(false);
       }}
+      onCommand={handleQuickJumpCommand}
       previouslyFocused={quickJumpPreviouslyFocused}
       mobileMoreButtonEl={isMobileViewport ? mobileMoreButtonEl : null}
       {mainContentEl}

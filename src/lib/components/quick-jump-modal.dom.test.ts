@@ -89,11 +89,15 @@ vi.mock('#lib/client/csrf.ts', () => ({
   DEFAULT_CSRF_FETCH_TIMEOUT_MS: 15_000,
   fetchWithCsrf: csrfMocks.fetchWithCsrf,
 }));
+const feedMocks = vi.hoisted(() => ({
+  syncFeeds: vi.fn(async () => undefined),
+}));
+
 vi.mock('#lib/feeds.ts', async (importOriginal) => {
   const actual = await importOriginal<typeof import('#lib/feeds.ts')>();
   return {
     ...actual,
-    syncFeeds: vi.fn(async () => undefined),
+    syncFeeds: feedMocks.syncFeeds,
   };
 });
 vi.mock('#lib/offline/index.ts', async (importOriginal) => {
@@ -213,7 +217,7 @@ describe('QuickJumpModal focus, ARIA semantics, and +layout integration', () => 
     env.cleanup();
   });
 
-  it('exposes valid combobox ARIA states, hides #quick-jump-listbox on zero matches, and announces empty results in a persistent role="status" region', async () => {
+  it('exposes valid combobox ARIA states, announces article-search fallback on zero destination matches in a persistent role="status" region, and navigates on Enter', async () => {
     mounted = mount(QuickJumpModal, {
       target: env.container,
       props: {
@@ -256,7 +260,14 @@ describe('QuickJumpModal focus, ARIA semantics, and +layout integration', () => 
     expect(status.getAttribute('aria-live')).toBe('polite');
     expect(status.textContent?.trim()).toBe('');
 
-    // Filter down to zero matches
+    // Whitespace-only query does not append an article-search fallback item
+    setInputValue(input, '   ');
+    flushSync();
+    expect(
+      env.document.getElementById('quick-jump-opt-search%3Aarticle-fallback'),
+    ).toBeNull();
+
+    // Filter down to zero destination matches -> falls back to full-text article search
     setInputValue(input, 'zzz-no-destination-match-zzz');
     flushSync();
 
@@ -265,16 +276,22 @@ describe('QuickJumpModal focus, ARIA semantics, and +layout integration', () => 
     ) as HTMLElement;
     expect(statusAfterZeroMatch).toBe(status);
     expect(statusAfterZeroMatch.textContent?.trim()).toBe(
-      'No matching categories, feeds, saved searches, or views.',
+      'No matching destinations or commands. Press Enter to search articles for "zzz-no-destination-match-zzz".',
     );
 
-    expect(input.getAttribute('aria-expanded')).toBe('false');
-    expect(input.getAttribute('aria-activedescendant')).toBeNull();
-    expect(listbox.hasAttribute('hidden')).toBe(true);
-    expect(listbox.querySelectorAll('[role="option"]')).toHaveLength(0);
-    expect(listbox.querySelector('p')).toBeNull();
+    expect(input.getAttribute('aria-expanded')).toBe('true');
+    expect(input.getAttribute('aria-activedescendant')).toBe(
+      'quick-jump-opt-search%3Aarticle-fallback',
+    );
+    expect(listbox.hasAttribute('hidden')).toBe(false);
+    const fallbackOptions = listbox.querySelectorAll('[role="option"]');
+    expect(fallbackOptions).toHaveLength(1);
+    expect(fallbackOptions[0]?.textContent).toContain(
+      'Search articles for "zzz-no-destination-match-zzz"',
+    );
+    expect(listbox.querySelector(':scope > p')).toBeNull();
 
-    // Typing a matching query again re-expands listbox on the same persistent live region
+    // Typing a matching query again clears the fallback status message on the same persistent live region
     setInputValue(input, 'ArXiv');
     flushSync();
 
@@ -285,6 +302,79 @@ describe('QuickJumpModal focus, ARIA semantics, and +layout integration', () => 
       'quick-jump-opt-feed%3Afeed-ai',
     );
     expect(listbox.hasAttribute('hidden')).toBe(false);
+
+    // Unmatched query + Enter navigates to /search?q=...
+    setInputValue(input, 'sqlite & fts5');
+    flushSync();
+    dispatchKey(input, 'Enter');
+    await settleFocus();
+
+    expect(navMocks.goto).toHaveBeenCalledWith('/search?q=sqlite+%26+fts5');
+    expect(env.container.querySelector('[data-quick-jump-dialog]')).toBeNull();
+  });
+
+  it('executes enabled commands, ignores disabled commands, and restores opener focus for non-modal commands', async () => {
+    const opener = env.document.createElement('button');
+    opener.type = 'button';
+    opener.textContent = 'Trigger';
+    env.document.body.appendChild(opener);
+    opener.focus();
+
+    const onCommand = vi.fn();
+    mounted = mount(QuickJumpModal, {
+      target: env.container,
+      props: {
+        open: true,
+        feeds: sampleFeeds,
+        commands: [
+          {
+            id: 'sync-feeds',
+            label: 'Sync feeds',
+            subtitle: 'Command · Refresh all RSS and web feeds',
+            badge: 'Syncing…',
+            disabled: true,
+            keywords: ['sync'],
+          },
+          {
+            id: 'toggle-unread-only',
+            label: 'Toggle unread-only sources',
+            subtitle: 'Command · Filter sidebar sources to unread',
+            badge: 'Off',
+            keywords: ['unread'],
+          },
+        ],
+        currentUrl: new URL('http://localhost/inbox'),
+        previouslyFocused: opener,
+        onCommand,
+      },
+    });
+    flushSync();
+    env.flushRaf();
+
+    const disabledOpt = env.document.getElementById(
+      'quick-jump-opt-command%3Async-feeds',
+    ) as HTMLButtonElement;
+    expect(disabledOpt).toBeTruthy();
+    expect(disabledOpt.getAttribute('aria-disabled')).toBe('true');
+    disabledOpt.click();
+    await settleFocus();
+
+    expect(onCommand).not.toHaveBeenCalled();
+    expect(
+      env.container.querySelector('[data-quick-jump-dialog]'),
+    ).toBeTruthy();
+
+    const enabledOpt = env.document.getElementById(
+      'quick-jump-opt-command%3Atoggle-unread-only',
+    ) as HTMLButtonElement;
+    expect(enabledOpt).toBeTruthy();
+    enabledOpt.click();
+    await settleFocus();
+
+    expect(onCommand).toHaveBeenCalledWith('toggle-unread-only');
+    expect(navMocks.goto).not.toHaveBeenCalled();
+    expect(env.container.querySelector('[data-quick-jump-dialog]')).toBeNull();
+    expect(env.document.activeElement).toBe(opener);
   });
 
   it('cycles Tab / Shift+Tab between Close and #quick-jump-input while skipping tabindex="-1" options and ignoring defaultPrevented events', () => {
@@ -583,5 +673,159 @@ describe('QuickJumpModal focus, ARIA semantics, and +layout integration', () => 
 
     expect(navMocks.goto).toHaveBeenCalledWith('/saved');
     expect(env.document.activeElement).toBe(mainContent);
+  });
+
+  it('wires shell commands in +layout.svelte with focus handoff, unread toggle state, disabled sync guard, and settings subpage navigation', async () => {
+    Object.defineProperty(env.window.navigator, 'onLine', {
+      configurable: true,
+      value: true,
+    });
+
+    const routeSnippet = createRawSnippet(() => ({
+      render: () =>
+        '<div id="route-host"><button id="page-btn" type="button">Page Action</button></div>',
+    }));
+
+    mounted = mount(Layout, {
+      target: env.container,
+      props: {
+        data: {
+          userId: 'admin',
+          sessionId: 'sess-live',
+          feeds: sampleFeeds as never[],
+          totalFeeds: sampleFeeds.length,
+          pausedFeeds: 0,
+          feedCategories: ['AI', 'Tech'],
+          pinnedSearches: sampleSearches,
+          savedSearches: sampleSearches,
+          globalSettings: {
+            articleOpenMode: 'app' as const,
+            hideOnOpen: false,
+          },
+        },
+        children: routeSnippet,
+      },
+    });
+    await settleFocus();
+
+    const pageBtn = env.document.getElementById(
+      'page-btn',
+    ) as HTMLButtonElement;
+    pageBtn.focus();
+
+    // 1. Add feed command hands focus to Add Feed modal (#modal-feed-url) without restoring to pageBtn
+    dispatchKey(pageBtn, 'k', { ctrlKey: true });
+    flushSync();
+    env.flushRaf();
+
+    const addFeedOpt = env.document.getElementById(
+      'quick-jump-opt-command%3Aadd-feed',
+    ) as HTMLButtonElement;
+    expect(addFeedOpt).toBeTruthy();
+    addFeedOpt.click();
+    await settleFocus();
+    env.flushRaf();
+
+    expect(env.container.querySelector('[data-quick-jump-dialog]')).toBeNull();
+    const addFeedDialog = env.container.querySelector(
+      '[aria-labelledby="add-feed-title"]',
+    );
+    expect(addFeedDialog).toBeTruthy();
+    expect(env.document.activeElement).toBe(
+      env.document.getElementById('modal-feed-url'),
+    );
+
+    // Close Add Feed modal
+    dispatchKey(env.document.activeElement as HTMLElement, 'Escape');
+    await settleFocus();
+
+    // 2. Keyboard shortcuts command hands focus into KeyboardShortcuts dialog
+    pageBtn.focus();
+    dispatchKey(pageBtn, 'k', { ctrlKey: true });
+    flushSync();
+    env.flushRaf();
+
+    const shortcutsOpt = env.document.getElementById(
+      'quick-jump-opt-command%3Ashortcuts',
+    ) as HTMLButtonElement;
+    expect(shortcutsOpt).toBeTruthy();
+    shortcutsOpt.click();
+    await settleFocus();
+    env.flushRaf();
+
+    expect(env.container.querySelector('[data-quick-jump-dialog]')).toBeNull();
+    const shortcutsDialog = env.container.querySelector(
+      '[aria-labelledby="keyboard-shortcuts-title"]',
+    ) as HTMLElement;
+    expect(shortcutsDialog).toBeTruthy();
+    expect(
+      shortcutsDialog === env.document.activeElement ||
+        shortcutsDialog.contains(env.document.activeElement),
+    ).toBe(true);
+
+    // Close Keyboard Shortcuts modal
+    dispatchKey(shortcutsDialog, 'Escape');
+    await settleFocus();
+
+    // 3. Toggle unread-only sources command updates sidebar toggle and badge Off -> On
+    pageBtn.focus();
+    dispatchKey(pageBtn, 'k', { ctrlKey: true });
+    flushSync();
+    env.flushRaf();
+
+    const toggleOptBefore = env.document.getElementById(
+      'quick-jump-opt-command%3Atoggle-unread-only',
+    ) as HTMLButtonElement;
+    expect(toggleOptBefore.textContent).toContain('Off');
+    toggleOptBefore.click();
+    await settleFocus();
+
+    const sidebarUnreadBtn = env.container.querySelector(
+      '[data-sidebar-unread-toggle]',
+    ) as HTMLButtonElement;
+    expect(sidebarUnreadBtn?.getAttribute('aria-pressed')).toBe('true');
+
+    // Reopen Quick Jump -> badge is now On
+    dispatchKey(pageBtn, 'k', { ctrlKey: true });
+    flushSync();
+    env.flushRaf();
+    const toggleOptAfter = env.document.getElementById(
+      'quick-jump-opt-command%3Atoggle-unread-only',
+    ) as HTMLButtonElement;
+    expect(toggleOptAfter.textContent).toContain('On');
+
+    // 4. Sync feeds command fires syncFeeds() once and stays disabled while syncing is in flight
+    let resolveSync!: () => void;
+    feedMocks.syncFeeds.mockImplementationOnce(
+      () =>
+        new Promise<undefined>((resolve) => {
+          resolveSync = () => resolve(undefined);
+        }),
+    );
+
+    const syncOpt = env.document.getElementById(
+      'quick-jump-opt-command%3Async-feeds',
+    ) as HTMLButtonElement;
+    expect(syncOpt.getAttribute('aria-disabled')).toBeNull();
+    syncOpt.click();
+    await settleFocus();
+    expect(feedMocks.syncFeeds).toHaveBeenCalledTimes(1);
+
+    // Reopen while sync is in flight -> Sync feeds is disabled and ignores click
+    dispatchKey(pageBtn, 'k', { ctrlKey: true });
+    flushSync();
+    env.flushRaf();
+
+    const syncOptBusy = env.document.getElementById(
+      'quick-jump-opt-command%3Async-feeds',
+    ) as HTMLButtonElement;
+    expect(syncOptBusy.getAttribute('aria-disabled')).toBe('true');
+    expect(syncOptBusy.textContent).toContain('Syncing…');
+    syncOptBusy.click();
+    await settleFocus();
+    expect(feedMocks.syncFeeds).toHaveBeenCalledTimes(1);
+
+    resolveSync();
+    await settleFocus();
   });
 });
