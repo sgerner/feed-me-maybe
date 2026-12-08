@@ -22,6 +22,10 @@ import {
   readOrderExpression,
 } from '#lib/server/history.ts';
 import {
+  ACTIVE_INTERACTION_PREDICATE,
+  ACTIVE_UI_METADATA_EXPR,
+  hadPriorUnreadArticleState,
+  hadPriorVisibleArticleState,
   queryKeysetNeighbors,
   queryRankedFeedKeysetNeighbors,
   type ArticleNeighbors,
@@ -59,111 +63,6 @@ type ArticleNeighborSeed = {
 const INTERNAL_ORIGIN = 'http://feed-me-maybe.local';
 const RECOVERY_TIMESTAMP_EXPR =
   'COALESCE(a.hidden_at, a.rejected_at, a.fetched_at)';
-const ACTIVE_UI_METADATA_EXPR =
-  "CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END";
-const ACTIVE_INTERACTION_PREDICATE = `COALESCE(json_extract(${ACTIVE_UI_METADATA_EXPR}, '$.undone_at'), 0) = 0`;
-
-function hadPriorUnreadStreamState(
-  db: Database.Database,
-  articleId: string,
-): boolean {
-  const row = db
-    .prepare(
-      `
-      SELECT
-        EXISTS (
-          SELECT 1
-          FROM article_state_history ash
-          WHERE ash.article_id = ?
-            AND json_valid(ash.before_state) = 1
-            AND json_extract(ash.before_state, '$.read') = 0
-            AND ash.undone_at IS NULL
-        ) AS had_history,
-        EXISTS (
-          SELECT 1
-          FROM user_interactions ui
-          WHERE ui.article_id = ?
-            AND (
-              ui.interaction_type = 'read'
-              OR (
-                ui.interaction_type = 'open'
-                AND COALESCE(json_extract(${ACTIVE_UI_METADATA_EXPR}, '$.already_read'), 0) = 0
-              )
-            )
-            AND ${ACTIVE_INTERACTION_PREDICATE}
-        ) AS had_interaction
-    `,
-    )
-    .get(articleId, articleId) as
-    { had_history: number; had_interaction: number } | undefined;
-  return Boolean(row?.had_history || row?.had_interaction);
-}
-
-function hadPriorVisibleStreamState(
-  db: Database.Database,
-  articleId: string,
-): boolean {
-  const row = db
-    .prepare(
-      `
-      SELECT
-        EXISTS (
-          SELECT 1
-          FROM article_state_history ash
-          WHERE ash.article_id = ?
-            AND json_valid(ash.before_state) = 1
-            AND json_extract(ash.before_state, '$.hidden') = 0
-            AND COALESCE(json_extract(ash.before_state, '$.rejected'), 0) = 0
-            AND COALESCE(json_extract(ash.before_state, '$.thumbsDown'), 0) = 0
-            AND ash.undone_at IS NULL
-        ) AS had_history,
-        EXISTS (
-          SELECT 1
-          FROM user_interactions ui
-          WHERE ui.article_id = ?
-            AND (
-              (
-                ui.interaction_type IN ('hide', 'thumbs_down', 'reject')
-                AND COALESCE(json_extract(${ACTIVE_UI_METADATA_EXPR}, '$.reason'), '') != 'preference_model'
-              )
-              OR (
-                ui.interaction_type = 'open'
-                AND COALESCE(json_extract(${ACTIVE_UI_METADATA_EXPR}, '$.hide_on_open'), 0) = 1
-              )
-            )
-            AND ${ACTIVE_INTERACTION_PREDICATE}
-        ) AS had_interaction,
-        EXISTS (
-          SELECT 1
-          FROM user_interactions pref
-          WHERE pref.article_id = ?
-            AND pref.interaction_type = 'hide'
-            AND COALESCE(json_extract(CASE WHEN json_valid(pref.metadata) THEN pref.metadata ELSE '{}' END, '$.auto'), 0) = 1
-            AND json_extract(CASE WHEN json_valid(pref.metadata) THEN pref.metadata ELSE '{}' END, '$.reason') = 'preference_model'
-            AND COALESCE(json_extract(CASE WHEN json_valid(pref.metadata) THEN pref.metadata ELSE '{}' END, '$.undone_at'), 0) = 0
-            AND NOT EXISTS (
-              SELECT 1
-              FROM user_interactions restore_ui
-              WHERE restore_ui.article_id = pref.article_id
-                AND restore_ui.interaction_type IN ('unhide', 'restore', 'unreject', 'boost')
-                AND restore_ui.timestamp >= pref.timestamp
-                AND COALESCE(json_extract(CASE WHEN json_valid(restore_ui.metadata) THEN restore_ui.metadata ELSE '{}' END, '$.undone_at'), 0) = 0
-            )
-        ) AS has_unrestored_pref_hide
-    `,
-    )
-    .get(articleId, articleId, articleId) as
-    | {
-        had_history: number;
-        had_interaction: number;
-        has_unrestored_pref_hide: number;
-      }
-    | undefined;
-  if (!row || row.has_unrestored_pref_hide) {
-    return false;
-  }
-  return Boolean(row.had_history || row.had_interaction);
-}
 
 function canAnchorStreamTarget(
   db: Database.Database,
@@ -184,18 +83,62 @@ function canAnchorStreamTarget(
     (target.hidden !== 0 ||
       Boolean(target.rejected) ||
       target.thumbs_down !== 0) &&
-    !hadPriorVisibleStreamState(db, articleId)
+    !hadPriorVisibleArticleState(db, articleId)
   ) {
     return false;
   }
   if (
     options.unreadOnly &&
     target.read !== 0 &&
-    !hadPriorUnreadStreamState(db, articleId)
+    !hadPriorUnreadArticleState(db, articleId)
   ) {
     return false;
   }
   return true;
+}
+
+function resolveAnchoredChronologicalTargetTimestamp(
+  db: Database.Database,
+  articleId: string,
+  options: {
+    whereClause: string;
+    params: ReadonlyArray<string | number>;
+    unreadOnly: boolean;
+  },
+): number | null {
+  const target = db
+    .prepare(
+      `
+      SELECT a.read,
+             a.hidden,
+             a.rejected,
+             a.thumbs_down,
+             a.cleared_at,
+             ${effectiveTimestampExpression('a')} AS ts
+      FROM articles a
+      JOIN feeds f ON f.id = a.feed_id
+      WHERE ${options.whereClause}
+    `,
+    )
+    .get(...options.params) as
+    | {
+        read: number;
+        hidden: number;
+        rejected: number;
+        thumbs_down: number;
+        cleared_at: number | null;
+        ts: number;
+      }
+    | undefined;
+  if (
+    !target ||
+    !canAnchorStreamTarget(db, articleId, target, {
+      unreadOnly: options.unreadOnly,
+    })
+  ) {
+    return null;
+  }
+  return target.ts;
 }
 
 function resolvePreOpenRankedContext(
@@ -203,7 +146,7 @@ function resolvePreOpenRankedContext(
   articleId: string,
   targetRead: number,
 ): { preOpenRead: number; scoreWatermark: number | undefined } {
-  if (targetRead === 0 || !hadPriorUnreadStreamState(db, articleId)) {
+  if (targetRead === 0 || !hadPriorUnreadArticleState(db, articleId)) {
     return { preOpenRead: targetRead, scoreWatermark: undefined };
   }
 
@@ -326,36 +269,16 @@ function queryGlobalStreamNeighbors(
       targetParams.push(normalizedCategory);
     }
 
-    const target = db
-      .prepare(
-        `
-        SELECT a.read,
-               a.hidden,
-               a.rejected,
-               a.thumbs_down,
-               a.cleared_at,
-               ${effectiveTimestampExpression('a')} AS ts
-        FROM articles a
-        JOIN feeds f ON f.id = a.feed_id
-        WHERE ${targetWhereParts.join(' AND ')}
-      `,
-      )
-      .get(...targetParams) as
-      | {
-          read: number;
-          hidden: number;
-          rejected: number;
-          thumbs_down: number;
-          cleared_at: number | null;
-          ts: number;
-        }
-      | undefined;
-    if (
-      !target ||
-      !canAnchorStreamTarget(db, articleId, target, {
+    const targetTs = resolveAnchoredChronologicalTargetTimestamp(
+      db,
+      articleId,
+      {
+        whereClause: targetWhereParts.join(' AND '),
+        params: targetParams,
         unreadOnly: options.unreadOnly,
-      })
-    ) {
+      },
+    );
+    if (targetTs === null) {
       return { previous: null, next: null };
     }
 
@@ -370,7 +293,7 @@ function queryGlobalStreamNeighbors(
       whereParams,
       sortExpr: effectiveTimestampExpression('a'),
       idExpr: 'a.id',
-      targetSortValue: target.ts,
+      targetSortValue: targetTs,
       articleId,
       ascending: options.sort === 'oldest',
     });
@@ -628,36 +551,16 @@ function queryFeedStreamNeighbors(
   }
 
   if (options.sort === 'newest' || options.sort === 'oldest') {
-    const target = db
-      .prepare(
-        `
-        SELECT a.read,
-               a.hidden,
-               a.rejected,
-               a.thumbs_down,
-               a.cleared_at,
-               ${effectiveTimestampExpression('a')} AS ts
-        FROM articles a
-        JOIN feeds f ON f.id = a.feed_id
-        WHERE a.id = ? AND a.feed_id = ?
-      `,
-      )
-      .get(articleId, feedId) as
-      | {
-          read: number;
-          hidden: number;
-          rejected: number;
-          thumbs_down: number;
-          cleared_at: number | null;
-          ts: number;
-        }
-      | undefined;
-    if (
-      !target ||
-      !canAnchorStreamTarget(db, articleId, target, {
+    const targetTs = resolveAnchoredChronologicalTargetTimestamp(
+      db,
+      articleId,
+      {
+        whereClause: 'a.id = ? AND a.feed_id = ?',
+        params: [articleId, feedId],
         unreadOnly: options.unreadOnly,
-      })
-    ) {
+      },
+    );
+    if (targetTs === null) {
       return { previous: null, next: null };
     }
 
@@ -678,7 +581,7 @@ function queryFeedStreamNeighbors(
       whereParams: [feedId],
       sortExpr: effectiveTimestampExpression('a'),
       idExpr: 'a.id',
-      targetSortValue: target.ts,
+      targetSortValue: targetTs,
       articleId,
       ascending: options.sort === 'oldest',
     });
@@ -714,59 +617,106 @@ function queryFeedStreamNeighbors(
   });
 }
 
-function recoverPriorSavedTimestamp(
+function recoverPriorStateTimestamp(
   db: Database.Database,
   articleId: string,
   fallbackFetchedAt: number,
+  options: {
+    stateField: 'saved' | 'read';
+    timestampField: 'savedAt' | 'readAt';
+    interactionTypes: ReadonlyArray<string>;
+  },
 ): number | null {
+  const interactionTypesSql = options.interactionTypes
+    .map((type) => `'${type}'`)
+    .join(', ');
   const row = db
     .prepare(
       `
       SELECT
         (
-          SELECT CAST(json_extract(ash.before_state, '$.savedAt') AS INTEGER)
+          SELECT CAST(json_extract(ash.before_state, '$.${options.timestampField}') AS INTEGER)
           FROM article_state_history ash
           WHERE ash.article_id = ?
             AND json_valid(ash.before_state) = 1
-            AND json_extract(ash.before_state, '$.saved') = 1
+            AND json_extract(ash.before_state, '$.${options.stateField}') = 1
             AND ash.undone_at IS NULL
           ORDER BY ash.created_at DESC, ash.rowid DESC
           LIMIT 1
-        ) AS history_saved_at,
+        ) AS history_ts,
         EXISTS (
           SELECT 1
           FROM article_state_history ash
           WHERE ash.article_id = ?
             AND json_valid(ash.before_state) = 1
-            AND json_extract(ash.before_state, '$.saved') = 1
+            AND json_extract(ash.before_state, '$.${options.stateField}') = 1
             AND ash.undone_at IS NULL
-        ) AS had_saved_history,
+        ) AS had_history,
         (
           SELECT ui.timestamp
           FROM user_interactions ui
           WHERE ui.article_id = ?
-            AND ui.interaction_type IN ('save', 'unsave')
+            AND ui.interaction_type IN (${interactionTypesSql})
             AND ${ACTIVE_INTERACTION_PREDICATE}
           ORDER BY ui.timestamp DESC, ui.rowid DESC
           LIMIT 1
-        ) AS interaction_saved_at
+        ) AS interaction_ts
     `,
     )
     .get(articleId, articleId, articleId) as
     | {
-        history_saved_at: number | null;
-        had_saved_history: number;
-        interaction_saved_at: number | null;
+        history_ts: number | null;
+        had_history: number;
+        interaction_ts: number | null;
       }
     | undefined;
 
   if (!row) return null;
-  if (row.had_saved_history || row.interaction_saved_at !== null) {
-    return (
-      row.history_saved_at ?? row.interaction_saved_at ?? fallbackFetchedAt
-    );
+  if (row.had_history || row.interaction_ts !== null) {
+    return row.history_ts ?? row.interaction_ts ?? fallbackFetchedAt;
   }
   return null;
+}
+
+type SavedTargetRow = {
+  saved: number;
+  read: number;
+  saved_at: number | null;
+  fetched_at: number;
+  ts: number;
+};
+
+function resolveAnchoredSavedTimestamp(
+  db: Database.Database,
+  articleId: string,
+  target: SavedTargetRow | undefined,
+  unreadOnly: boolean,
+): number | null {
+  if (!target) {
+    return null;
+  }
+
+  let effectiveSavedAt: number | null = target.saved ? target.ts : null;
+  if (effectiveSavedAt === null) {
+    effectiveSavedAt =
+      target.saved_at ??
+      recoverPriorStateTimestamp(db, articleId, target.fetched_at, {
+        stateField: 'saved',
+        timestampField: 'savedAt',
+        interactionTypes: ['save', 'unsave'],
+      });
+  }
+  if (effectiveSavedAt === null) {
+    return null;
+  }
+  if (
+    unreadOnly &&
+    target.read !== 0 &&
+    !hadPriorUnreadArticleState(db, articleId)
+  ) {
+    return null;
+  }
+  return effectiveSavedAt;
 }
 
 function querySavedNeighbors(
@@ -799,34 +749,14 @@ function querySavedNeighbors(
         WHERE target.id = ?
       `,
       )
-      .get(articleId) as
-      | {
-          saved: number;
-          read: number;
-          saved_at: number | null;
-          fetched_at: number;
-          rank_score: number;
-          ts: number;
-        }
-      | undefined;
-    if (!target) {
-      return { previous: null, next: null };
-    }
-
-    let effectiveSavedAt: number | null = target.saved ? target.ts : null;
-    if (effectiveSavedAt === null) {
-      effectiveSavedAt =
-        target.saved_at ??
-        recoverPriorSavedTimestamp(db, articleId, target.fetched_at);
-    }
-    if (effectiveSavedAt === null) {
-      return { previous: null, next: null };
-    }
-    if (
-      unreadOnly &&
-      target.read !== 0 &&
-      !hadPriorUnreadStreamState(db, articleId)
-    ) {
+      .get(articleId) as (SavedTargetRow & { rank_score: number }) | undefined;
+    const effectiveSavedAt = resolveAnchoredSavedTimestamp(
+      db,
+      articleId,
+      target,
+      unreadOnly,
+    );
+    if (!target || effectiveSavedAt === null) {
       return { previous: null, next: null };
     }
 
@@ -889,33 +819,14 @@ function querySavedNeighbors(
       WHERE a.id = ?
     `,
     )
-    .get(articleId) as
-    | {
-        saved: number;
-        read: number;
-        saved_at: number | null;
-        fetched_at: number;
-        ts: number;
-      }
-    | undefined;
-  if (!target) {
-    return { previous: null, next: null };
-  }
-
-  let effectiveSavedAt: number | null = target.saved ? target.ts : null;
+    .get(articleId) as SavedTargetRow | undefined;
+  const effectiveSavedAt = resolveAnchoredSavedTimestamp(
+    db,
+    articleId,
+    target,
+    unreadOnly,
+  );
   if (effectiveSavedAt === null) {
-    effectiveSavedAt =
-      target.saved_at ??
-      recoverPriorSavedTimestamp(db, articleId, target.fetched_at);
-  }
-  if (effectiveSavedAt === null) {
-    return { previous: null, next: null };
-  }
-  if (
-    unreadOnly &&
-    target.read !== 0 &&
-    !hadPriorUnreadStreamState(db, articleId)
-  ) {
     return { previous: null, next: null };
   }
 
@@ -928,59 +839,6 @@ function querySavedNeighbors(
     articleId,
     ascending: sort === 'oldest',
   });
-}
-
-function recoverPriorReadTimestamp(
-  db: Database.Database,
-  articleId: string,
-  fallbackFetchedAt: number,
-): number | null {
-  const row = db
-    .prepare(
-      `
-      SELECT
-        (
-          SELECT CAST(json_extract(ash.before_state, '$.readAt') AS INTEGER)
-          FROM article_state_history ash
-          WHERE ash.article_id = ?
-            AND json_valid(ash.before_state) = 1
-            AND json_extract(ash.before_state, '$.read') = 1
-            AND ash.undone_at IS NULL
-          ORDER BY ash.created_at DESC, ash.rowid DESC
-          LIMIT 1
-        ) AS history_read_at,
-        EXISTS (
-          SELECT 1
-          FROM article_state_history ash
-          WHERE ash.article_id = ?
-            AND json_valid(ash.before_state) = 1
-            AND json_extract(ash.before_state, '$.read') = 1
-            AND ash.undone_at IS NULL
-        ) AS had_read_history,
-        (
-          SELECT ui.timestamp
-          FROM user_interactions ui
-          WHERE ui.article_id = ?
-            AND ui.interaction_type IN ('read', 'unread', 'open')
-            AND ${ACTIVE_INTERACTION_PREDICATE}
-          ORDER BY ui.timestamp DESC, ui.rowid DESC
-          LIMIT 1
-        ) AS interaction_read_at
-    `,
-    )
-    .get(articleId, articleId, articleId) as
-    | {
-        history_read_at: number | null;
-        had_read_history: number;
-        interaction_read_at: number | null;
-      }
-    | undefined;
-
-  if (!row) return null;
-  if (row.had_read_history || row.interaction_read_at !== null) {
-    return row.history_read_at ?? row.interaction_read_at ?? fallbackFetchedAt;
-  }
-  return null;
 }
 
 function queryHistoryNeighbors(
@@ -1032,7 +890,7 @@ function queryHistoryNeighbors(
     const blockedByVisibility =
       Boolean(target.rejected || target.thumbs_down) ||
       (Boolean(target.hidden) && !target.is_pure_hide_on_open);
-    if (blockedByVisibility && !hadPriorVisibleStreamState(db, articleId)) {
+    if (blockedByVisibility && !hadPriorVisibleArticleState(db, articleId)) {
       return { previous: null, next: null };
     }
     if (target.read) {
@@ -1040,7 +898,11 @@ function queryHistoryNeighbors(
     } else {
       effectiveReadAt =
         target.read_at ??
-        recoverPriorReadTimestamp(db, articleId, target.fetched_at);
+        recoverPriorStateTimestamp(db, articleId, target.fetched_at, {
+          stateField: 'read',
+          timestampField: 'readAt',
+          interactionTypes: ['read', 'unread', 'open'],
+        });
     }
   }
 
@@ -1078,6 +940,75 @@ function matchesPriorRecoveryScope(
     return priorRejected;
   }
   return priorHidden || priorRejected;
+}
+
+type PriorVisibilityInteractionRow = {
+  interaction_type: string;
+  timestamp: number;
+  is_auto: number;
+  auto_reason: string | null;
+  is_hide_on_open: number;
+};
+
+function queryLatestPriorVisibilityInteraction(
+  db: Database.Database,
+  articleId: string,
+  options: {
+    interactionTypes: ReadonlyArray<string>;
+    timestampBound: number;
+    undoneFallbackPredicate: string;
+    extraParams?: ReadonlyArray<string | number>;
+  },
+): PriorVisibilityInteractionRow | undefined {
+  const interactionTypesSql = options.interactionTypes
+    .map((type) => `'${type}'`)
+    .join(', ');
+  return db
+    .prepare(
+      `
+      SELECT ui.interaction_type,
+             ui.timestamp,
+             COALESCE(json_extract(${ACTIVE_UI_METADATA_EXPR}, '$.auto'), 0) AS is_auto,
+             json_extract(${ACTIVE_UI_METADATA_EXPR}, '$.reason') AS auto_reason,
+             COALESCE(json_extract(${ACTIVE_UI_METADATA_EXPR}, '$.hide_on_open'), 0) AS is_hide_on_open
+      FROM user_interactions ui
+      WHERE ui.article_id = ?
+        AND (
+          ui.interaction_type IN (${interactionTypesSql})
+          OR (
+            ui.interaction_type = 'open'
+            AND COALESCE(json_extract(${ACTIVE_UI_METADATA_EXPR}, '$.hide_on_open'), 0) = 1
+          )
+        )
+        AND ui.timestamp <= ?
+        AND (
+          ${ACTIVE_INTERACTION_PREDICATE}
+          OR ${options.undoneFallbackPredicate}
+        )
+      ORDER BY ui.timestamp DESC, ui.rowid DESC
+      LIMIT 1
+    `,
+    )
+    .get(articleId, options.timestampBound, ...(options.extraParams ?? [])) as
+    PriorVisibilityInteractionRow | undefined;
+}
+
+function resolvePriorHideReason(
+  priorRejected: boolean,
+  priorUi: PriorVisibilityInteractionRow | undefined,
+): HideReason {
+  if (priorRejected) {
+    return 'rejected';
+  }
+  if (priorUi?.interaction_type === 'open' && priorUi.is_hide_on_open) {
+    return 'hide_on_open';
+  }
+  if (priorUi?.interaction_type === 'hide' && priorUi.is_auto) {
+    return priorUi.auto_reason === 'preference_model'
+      ? 'preference_model'
+      : 'hide_on_open';
+  }
+  return 'manual_hide';
 }
 
 function recoverPriorRecoveryTimestamp(
@@ -1128,56 +1059,15 @@ function recoverPriorRecoveryTimestamp(
     const priorRejected = Boolean(
       historyRow.prior_rejected || historyRow.prior_thumbs_down,
     );
-    let priorReason: HideReason = 'manual_hide';
-    if (priorRejected) {
-      priorReason = 'rejected';
-    } else {
-      const priorUi = db
-        .prepare(
-          `
-          SELECT ui.interaction_type,
-                 COALESCE(json_extract(${ACTIVE_UI_METADATA_EXPR}, '$.auto'), 0) AS is_auto,
-                 json_extract(${ACTIVE_UI_METADATA_EXPR}, '$.reason') AS auto_reason,
-                 COALESCE(json_extract(${ACTIVE_UI_METADATA_EXPR}, '$.hide_on_open'), 0) AS is_hide_on_open
-          FROM user_interactions ui
-          WHERE ui.article_id = ?
-            AND (
-              ui.interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
-              OR (
-                ui.interaction_type = 'open'
-                AND COALESCE(json_extract(${ACTIVE_UI_METADATA_EXPR}, '$.hide_on_open'), 0) = 1
-              )
-            )
-            AND ui.timestamp <= ?
-            AND (
-              ${ACTIVE_INTERACTION_PREDICATE}
-              OR COALESCE(json_extract(${ACTIVE_UI_METADATA_EXPR}, '$.undo_operation_id'), '') = ?
-            )
-          ORDER BY ui.timestamp DESC, ui.rowid DESC
-          LIMIT 1
-        `,
-        )
-        .get(articleId, historyRow.created_at, historyRow.operation_id) as
-        | {
-            interaction_type: string;
-            is_auto: number;
-            auto_reason: string | null;
-            is_hide_on_open: number;
-          }
-        | undefined;
-      if (priorUi?.interaction_type === 'open' && priorUi.is_hide_on_open) {
-        priorReason = 'hide_on_open';
-      } else if (
-        priorUi &&
-        priorUi.interaction_type === 'hide' &&
-        priorUi.is_auto
-      ) {
-        priorReason =
-          priorUi.auto_reason === 'preference_model'
-            ? 'preference_model'
-            : 'hide_on_open';
-      }
-    }
+    const priorUi = priorRejected
+      ? undefined
+      : queryLatestPriorVisibilityInteraction(db, articleId, {
+          interactionTypes: ['hide', 'unhide', 'restore', 'unreject', 'boost'],
+          timestampBound: historyRow.created_at,
+          undoneFallbackPredicate: `COALESCE(json_extract(${ACTIVE_UI_METADATA_EXPR}, '$.undo_operation_id'), '') = ?`,
+          extraParams: [historyRow.operation_id],
+        });
+    const priorReason = resolvePriorHideReason(priorRejected, priorUi);
 
     if (
       matchesPriorRecoveryScope(
@@ -1210,41 +1100,15 @@ function recoverPriorRecoveryTimestamp(
     return null;
   }
 
-  const priorVisibilityRow = db
-    .prepare(
-      `
-      SELECT ui.interaction_type,
-             ui.timestamp,
-             COALESCE(json_extract(${ACTIVE_UI_METADATA_EXPR}, '$.auto'), 0) AS is_auto,
-             json_extract(${ACTIVE_UI_METADATA_EXPR}, '$.reason') AS auto_reason,
-             COALESCE(json_extract(${ACTIVE_UI_METADATA_EXPR}, '$.hide_on_open'), 0) AS is_hide_on_open
-      FROM user_interactions ui
-      WHERE ui.article_id = ?
-        AND (
-          ui.interaction_type IN ('hide', 'thumbs_down', 'reject')
-          OR (
-            ui.interaction_type = 'open'
-            AND COALESCE(json_extract(${ACTIVE_UI_METADATA_EXPR}, '$.hide_on_open'), 0) = 1
-          )
-        )
-        AND ui.timestamp <= ?
-        AND (
-          ${ACTIVE_INTERACTION_PREDICATE}
-          OR json_extract(${ACTIVE_UI_METADATA_EXPR}, '$.undo_operation_id') IS NULL
-        )
-      ORDER BY ui.timestamp DESC, ui.rowid DESC
-      LIMIT 1
-    `,
-    )
-    .get(articleId, unhideRow.timestamp) as
-    | {
-        interaction_type: string;
-        timestamp: number;
-        is_auto: number;
-        auto_reason: string | null;
-        is_hide_on_open: number;
-      }
-    | undefined;
+  const priorVisibilityRow = queryLatestPriorVisibilityInteraction(
+    db,
+    articleId,
+    {
+      interactionTypes: ['hide', 'thumbs_down', 'reject'],
+      timestampBound: unhideRow.timestamp,
+      undoneFallbackPredicate: `json_extract(${ACTIVE_UI_METADATA_EXPR}, '$.undo_operation_id') IS NULL`,
+    },
+  );
   if (!priorVisibilityRow) {
     return null;
   }
@@ -1253,16 +1117,7 @@ function recoverPriorRecoveryTimestamp(
     priorVisibilityRow.interaction_type === 'thumbs_down' ||
     priorVisibilityRow.interaction_type === 'reject';
   const priorHidden = true;
-  const priorReason: HideReason = priorRejected
-    ? 'rejected'
-    : priorVisibilityRow.interaction_type === 'open' &&
-        priorVisibilityRow.is_hide_on_open
-      ? 'hide_on_open'
-      : priorVisibilityRow.is_auto
-        ? priorVisibilityRow.auto_reason === 'preference_model'
-          ? 'preference_model'
-          : 'hide_on_open'
-        : 'manual_hide';
+  const priorReason = resolvePriorHideReason(priorRejected, priorVisibilityRow);
 
   if (
     !matchesPriorRecoveryScope(
@@ -1459,7 +1314,7 @@ export function resolveStreamNeighbors(
   const fromUrl = new URL(validFrom, INTERNAL_ORIGIN);
   const pathname = fromUrl.pathname;
 
-  if (pathname === '/' || pathname === '/today') {
+  if (pathname === '/' || pathname === '/today' || pathname === '/inbox') {
     const rawSort = fromUrl.searchParams.get('sort');
     const fallbackSort =
       rawSort === null
@@ -1470,23 +1325,7 @@ export function resolveStreamNeighbors(
       neighbors: queryGlobalStreamNeighbors(db, article.id, {
         category: normalizeCategory(fromUrl.searchParams.get('category')),
         sort: parseArticleSort(rawSort, fallbackSort),
-        unreadOnly: false,
-      }),
-    };
-  }
-
-  if (pathname === '/inbox') {
-    const rawSort = fromUrl.searchParams.get('sort');
-    const fallbackSort =
-      rawSort === null
-        ? getGlobalStreamDefaults(db).defaultArticleSort
-        : 'ranked';
-    return {
-      returnPath: validFrom,
-      neighbors: queryGlobalStreamNeighbors(db, article.id, {
-        category: normalizeCategory(fromUrl.searchParams.get('category')),
-        sort: parseArticleSort(rawSort, fallbackSort),
-        unreadOnly: true,
+        unreadOnly: pathname === '/inbox',
       }),
     };
   }
