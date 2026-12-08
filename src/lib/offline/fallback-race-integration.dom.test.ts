@@ -2099,4 +2099,455 @@ describe('#142/#149/#249/#146 stale-fallback race, reconnect, and logout integra
       'off-boost-hide:hide',
     ]);
   });
+
+  it('closes activeDatabase on onversionchange/onclose, times out blocked openDatabase, and releases withOutboxLock on tx.onabort and synchronous InvalidStateError in static/offline.js', async () => {
+    const offlineHtml = fs.readFileSync(
+      path.join(repoRoot, 'static/offline.html'),
+      'utf8',
+    );
+    const offlineScript = fs.readFileSync(
+      path.join(repoRoot, 'static/offline.js'),
+      'utf8',
+    );
+
+    const consoleErrorSpy = vi
+      .spyOn(console, 'error')
+      .mockImplementation(() => undefined);
+
+    try {
+      const bootResilienceEnv = async (options?: {
+        blockInitialOpen?: boolean;
+        onLine?: boolean;
+        abortNextWriteTx?: boolean;
+        throwInvalidStateOnNextWriteTx?: boolean;
+      }) => {
+        const parsed = parseHTML(offlineHtml);
+        const {
+          document: offlineDoc,
+          Event: OfflineEvent,
+          Element: OfflineElement,
+          HTMLElement: OfflineHTMLElement,
+          HTMLAnchorElement: OfflineHTMLAnchorElement,
+          HTMLInputElement: OfflineHTMLInputElement,
+          Node: OfflineNode,
+        } = parsed;
+
+        class DomParserShim {
+          parseFromString(markup: string) {
+            return parseHTML(
+              `<!doctype html><html><body>${markup}</body></html>`,
+            ).document;
+          }
+        }
+
+        const metaStore = new Map<string, Record<string, unknown>>([
+          ['active-scope', { key: 'active-scope', value: 'admin' }],
+        ]);
+        const articleStore = new Map<string, Record<string, unknown>>([
+          [
+            'admin\u0000resilience-1',
+            {
+              key: 'admin\u0000resilience-1',
+              id: 'resilience-1',
+              scope: 'admin',
+              cacheVersion: 'v1',
+              cachedAt: 1_000,
+              updatedAt: 1_000,
+              url: 'https://example.com/resilience-1',
+              title: 'Resilience Story',
+              summary: 'Summary',
+              content: '<p>Body</p>',
+              read: false,
+              saved: false,
+              hidden: false,
+              thumbs_down: false,
+            },
+          ],
+        ]);
+        const outboxStore = new Map<string, Record<string, unknown>>();
+        const stores: Record<string, Map<string, Record<string, unknown>>> = {
+          meta: metaStore,
+          articles: articleStore,
+          digests: new Map(),
+          outbox: outboxStore,
+        };
+        const keyPaths: Record<string, string> = {
+          meta: 'key',
+          articles: 'key',
+          digests: 'key',
+          outbox: 'id',
+        };
+
+        let abortNextWriteTx = Boolean(options?.abortNextWriteTx);
+        let throwInvalidStateOnNextWriteTx = Boolean(
+          options?.throwInvalidStateOnNextWriteTx,
+        );
+
+        const openedDatabases: Array<{
+          objectStoreNames: { contains: () => boolean };
+          onversionchange: (() => void) | null;
+          onclose: (() => void) | null;
+          close: Mock;
+          transaction: (
+            storeNames: string | string[],
+            mode?: string,
+          ) => Record<string, unknown>;
+        }> = [];
+        const openRequests: Array<Record<string, unknown>> = [];
+
+        function makeIdbRequest<T>(
+          computeResult: () => T,
+          trackPending: () => () => void,
+        ) {
+          const done = trackPending();
+          let onsuccessHandler: (() => void) | undefined;
+          const result = computeResult();
+          const req = {
+            result,
+            get onsuccess() {
+              return onsuccessHandler;
+            },
+            set onsuccess(fn: (() => void) | undefined) {
+              onsuccessHandler = fn;
+              if (typeof fn === 'function') {
+                queueMicrotask(() => {
+                  fn();
+                  done();
+                });
+              } else {
+                done();
+              }
+            },
+          };
+          queueMicrotask(() => {
+            if (!onsuccessHandler) done();
+          });
+          return req;
+        }
+
+        const createDbHandle = () => {
+          const db = {
+            objectStoreNames: { contains: () => true },
+            onversionchange: null as (() => void) | null,
+            onclose: null as (() => void) | null,
+            close: vi.fn(),
+            transaction: (
+              _storeNames: string | string[],
+              mode = 'readonly',
+            ) => {
+              if (mode === 'readwrite' && throwInvalidStateOnNextWriteTx) {
+                throwInvalidStateOnNextWriteTx = false;
+                const err = new Error('Connection is closing');
+                err.name = 'InvalidStateError';
+                throw err;
+              }
+              if (mode === 'readwrite' && abortNextWriteTx) {
+                abortNextWriteTx = false;
+                const tx: Record<string, unknown> = {
+                  error: new Error('Transaction aborted by browser'),
+                  oncomplete: null,
+                  onerror: null,
+                  onabort: null,
+                  objectStore: () => ({
+                    get: () => ({ result: undefined, onsuccess: null }),
+                    getAll: () => ({ result: [], onsuccess: null }),
+                    put: () => ({ result: undefined, onsuccess: null }),
+                    delete: () => ({ result: undefined, onsuccess: null }),
+                  }),
+                };
+                queueMicrotask(() => {
+                  (tx.onabort as (() => void) | null)?.();
+                });
+                return tx;
+              }
+
+              let pending = 0;
+              let finished = false;
+              const tx: Record<string, unknown> = {};
+              const maybeComplete = () => {
+                if (finished || pending > 0) return;
+                finished = true;
+                queueMicrotask(() => {
+                  if (typeof tx.oncomplete === 'function') tx.oncomplete();
+                });
+              };
+              const trackPending = () => {
+                pending += 1;
+                let released = false;
+                return () => {
+                  if (released) return;
+                  released = true;
+                  pending -= 1;
+                  maybeComplete();
+                };
+              };
+              tx.objectStore = (name: string) => {
+                const store = stores[name]!;
+                const keyPath = keyPaths[name]!;
+                return {
+                  get: (key: string) =>
+                    makeIdbRequest(() => store.get(key), trackPending),
+                  getAll: () =>
+                    makeIdbRequest(
+                      () => Array.from(store.values()),
+                      trackPending,
+                    ),
+                  put: (value: Record<string, unknown>) => {
+                    store.set(String(value[keyPath]), value);
+                    return makeIdbRequest(() => value[keyPath], trackPending);
+                  },
+                  delete: (key: string) => {
+                    store.delete(key);
+                    return makeIdbRequest(() => undefined, trackPending);
+                  },
+                };
+              };
+              queueMicrotask(maybeComplete);
+              return tx;
+            },
+          };
+          openedDatabases.push(db);
+          return db;
+        };
+
+        const fakeIndexedDB = {
+          open: vi.fn(() => {
+            const db = createDbHandle();
+            const req: Record<string, unknown> = {
+              result: db,
+              onupgradeneeded: null,
+              onsuccess: null,
+              onerror: null,
+              onblocked: null,
+            };
+            openRequests.push(req);
+            if (options?.blockInitialOpen && openRequests.length === 1) {
+              queueMicrotask(() => {
+                (req.onblocked as (() => void) | null)?.();
+              });
+            } else {
+              queueMicrotask(() => {
+                (req.onsuccess as (() => void) | null)?.();
+              });
+            }
+            return req;
+          }),
+        };
+
+        const lockEvents: string[] = [];
+        const lockTailByName = new Map<string, Promise<void>>();
+        const fakeLocks = {
+          request: async <T>(
+            name: string,
+            fn: () => Promise<T>,
+          ): Promise<T> => {
+            const prior = lockTailByName.get(name) ?? Promise.resolve();
+            let release!: () => void;
+            const gate = new Promise<void>((resolve) => {
+              release = resolve;
+            });
+            const nextTail = prior.then(() => gate);
+            lockTailByName.set(name, nextTail);
+            await prior;
+            lockEvents.push(`acquire:${name}`);
+            try {
+              return await fn();
+            } finally {
+              lockEvents.push(`release:${name}`);
+              release();
+              if (lockTailByName.get(name) === nextTail) {
+                lockTailByName.delete(name);
+              }
+            }
+          },
+        };
+
+        const listeners = new Map<string, Array<() => void>>();
+        const fakeNavigator: Record<string, unknown> & { onLine: boolean } = {
+          onLine: options?.onLine ?? false,
+          locks: fakeLocks,
+        };
+        const baseOrigin = 'https://reader.example.com';
+        const fakeLocation = {
+          pathname: '/',
+          search: '',
+          hash: '',
+          origin: baseOrigin,
+          reload: () => undefined,
+        };
+        const SafeURL = class extends URL {
+          constructor(input: string | URL, base?: string | URL) {
+            super(input, base ?? baseOrigin);
+          }
+        };
+        const fakeWindow = {
+          location: fakeLocation,
+          addEventListener: (type: string, cb: () => void) => {
+            const list = listeners.get(type) ?? [];
+            list.push(cb);
+            listeners.set(type, list);
+          },
+          dispatch(type: string) {
+            for (const cb of listeners.get(type) ?? []) cb();
+          },
+        };
+
+        const runScript = new Function(
+          'window',
+          'document',
+          'location',
+          'navigator',
+          'indexedDB',
+          'Element',
+          'HTMLElement',
+          'HTMLAnchorElement',
+          'HTMLInputElement',
+          'Node',
+          'DOMParser',
+          'URL',
+          'URLSearchParams',
+          'fetch',
+          'AbortSignal',
+          offlineScript,
+        );
+
+        runScript(
+          fakeWindow,
+          offlineDoc,
+          fakeLocation,
+          fakeNavigator,
+          fakeIndexedDB,
+          OfflineElement,
+          OfflineHTMLElement,
+          OfflineHTMLAnchorElement,
+          OfflineHTMLInputElement,
+          OfflineNode,
+          DomParserShim,
+          SafeURL,
+          URLSearchParams,
+          async () => Response.json({ ok: true }, { status: 200 }),
+          AbortSignal,
+        );
+
+        const flush = () => new Promise((resolve) => setTimeout(resolve, 20));
+        if (!options?.blockInitialOpen) {
+          await flush();
+        }
+
+        return {
+          document: offlineDoc,
+          OfflineEvent,
+          outboxStore,
+          lockEvents,
+          openedDatabases,
+          openRequests,
+          openSpy: fakeIndexedDB.open,
+          flush,
+          setOnline(online: boolean) {
+            fakeNavigator.onLine = online;
+            fakeWindow.dispatch(online ? 'online' : 'offline');
+          },
+        };
+      };
+
+      // 1. onversionchange and onclose close/clear activeDatabase so reconnect reopens a fresh handle
+      const lifecycleEnv = await bootResilienceEnv({ onLine: false });
+      expect(lifecycleEnv.openSpy).toHaveBeenCalledTimes(1);
+      const firstDb = lifecycleEnv.openedDatabases[0]!;
+      expect(typeof firstDb.onversionchange).toBe('function');
+      expect(typeof firstDb.onclose).toBe('function');
+
+      firstDb.onversionchange?.();
+      expect(firstDb.close).toHaveBeenCalledOnce();
+
+      lifecycleEnv.setOnline(true);
+      await lifecycleEnv.flush();
+      expect(lifecycleEnv.openSpy).toHaveBeenCalledTimes(2);
+
+      const secondDb = lifecycleEnv.openedDatabases[1]!;
+      secondDb.onclose?.();
+      lifecycleEnv.setOnline(true);
+      await lifecycleEnv.flush();
+      expect(lifecycleEnv.openSpy).toHaveBeenCalledTimes(3);
+
+      // 2. tx.onabort inside withOutboxLock settles the lock and allows subsequent actions to proceed
+      const abortEnv = await bootResilienceEnv({
+        onLine: false,
+        abortNextWriteTx: true,
+      });
+      const abortSaveBtn = abortEnv.document.querySelector(
+        'article[data-article-id="resilience-1"] button[data-action="save"]',
+      ) as HTMLButtonElement;
+      abortSaveBtn.dispatchEvent(
+        new abortEnv.OfflineEvent('click', { bubbles: true }),
+      );
+      await abortEnv.flush();
+
+      expect(abortEnv.lockEvents).toEqual([
+        'acquire:feed-me-maybe-outbox:admin',
+        'release:feed-me-maybe-outbox:admin',
+      ]);
+      expect(abortEnv.outboxStore.size).toBe(0);
+
+      // Clicking Save again succeeds cleanly because the Web Lock was released
+      abortSaveBtn.dispatchEvent(
+        new abortEnv.OfflineEvent('click', { bubbles: true }),
+      );
+      await abortEnv.flush();
+      expect(abortEnv.lockEvents).toEqual([
+        'acquire:feed-me-maybe-outbox:admin',
+        'release:feed-me-maybe-outbox:admin',
+        'acquire:feed-me-maybe-outbox:admin',
+        'release:feed-me-maybe-outbox:admin',
+      ]);
+      expect(abortEnv.outboxStore.size).toBe(1);
+
+      // 3. Synchronous InvalidStateError from database.transaction(...) inside withOutboxLock releases the lock and resets activeDatabase
+      const invalidStateEnv = await bootResilienceEnv({
+        onLine: false,
+        throwInvalidStateOnNextWriteTx: true,
+      });
+      const invalidSaveBtn = invalidStateEnv.document.querySelector(
+        'article[data-article-id="resilience-1"] button[data-action="save"]',
+      ) as HTMLButtonElement;
+      invalidSaveBtn.dispatchEvent(
+        new invalidStateEnv.OfflineEvent('click', { bubbles: true }),
+      );
+      await invalidStateEnv.flush();
+
+      expect(invalidStateEnv.lockEvents).toEqual([
+        'acquire:feed-me-maybe-outbox:admin',
+        'release:feed-me-maybe-outbox:admin',
+      ]);
+      expect(invalidStateEnv.openedDatabases[0]?.close).toHaveBeenCalledOnce();
+
+      // Reconnecting opens a fresh database handle because activeDatabase was cleared
+      invalidStateEnv.setOnline(true);
+      await invalidStateEnv.flush();
+      expect(invalidStateEnv.openSpy).toHaveBeenCalledTimes(2);
+
+      // 4. request.onblocked times out cleanly instead of hanging forever, and late onsuccess closes the orphaned handle
+      vi.useFakeTimers();
+      try {
+        const blockedEnv = await bootResilienceEnv({
+          blockInitialOpen: true,
+          onLine: false,
+        });
+        await vi.advanceTimersByTimeAsync(5_000);
+        const statusEl = blockedEnv.document.getElementById('status');
+        expect(statusEl?.textContent).toMatch(
+          /offline library could not be opened/i,
+        );
+
+        // Late onsuccess after timeout must close the orphaned handle immediately
+        const blockedReq = blockedEnv.openRequests[0]!;
+        (blockedReq.onsuccess as (() => void) | null)?.();
+        expect(blockedEnv.openedDatabases[0]?.close).toHaveBeenCalledOnce();
+      } finally {
+        vi.useRealTimers();
+      }
+    } finally {
+      consoleErrorSpy.mockRestore();
+    }
+  });
 });
