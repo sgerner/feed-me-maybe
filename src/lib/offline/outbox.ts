@@ -1,6 +1,8 @@
 import {
   getAllRecords,
   getMetaValue,
+  isOfflineDbBlockedTimeoutError,
+  isQuotaExceededError,
   normalizeOfflineScope,
   putMetaValue,
   putRecords,
@@ -33,9 +35,13 @@ import {
 } from './types';
 import {
   applyMutationsToCachedArticles,
+  canUseOfflineFallbackScope,
+  evictDisposableOfflineCache,
+  getCachedOfflineGlobalSettings,
   getClearGeneration,
   getOfflineGlobalSettings,
   getServerStateAnchor,
+  offlineOutboxFallbackStorageKey,
   reconcileDismissedArticlesFromServer,
   reconcileReplayedOfflineMutations,
   recordServerMutationWatermark,
@@ -885,6 +891,429 @@ async function getScopedMutations(scope: string): Promise<OfflineMutation[]> {
   return records.filter((mutation) => mutation.scope === scope);
 }
 
+async function getOrderedScopedMutations(
+  scope: string,
+): Promise<OfflineMutation[]> {
+  return orderMutations(await getScopedMutations(scope));
+}
+
+export const OFFLINE_OUTBOX_FALLBACK_MAX_MUTATIONS = 200;
+export const OFFLINE_OUTBOX_FALLBACK_MAX_BYTES = 128 * 1024;
+
+const VALID_MUTATION_TYPES = new Set<OfflineMutationType>([
+  'open',
+  'read',
+  'unread',
+  'save',
+  'unsave',
+  'hide',
+  'unhide',
+  'thumbs_up',
+  'unthumbs_up',
+  'thumbs_down',
+  'boost',
+  'restore',
+]);
+
+const VALID_MUTATION_STATES = new Set<OfflineMutationState>([
+  'pending',
+  'processing',
+  'blocked',
+  'conflict',
+]);
+
+interface FallbackWebStorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem(key: string): void;
+}
+
+interface FallbackStorageHost {
+  localStorage?: FallbackWebStorageLike;
+}
+
+interface FallbackOutboxEnvelope {
+  version: 1;
+  scope: string;
+  nextSequence: number;
+  mutations: OfflineMutation[];
+}
+
+let lastKnownSequenceGeneration = getClearGeneration();
+const lastKnownSequenceByScope = new Map<string, number>();
+
+function syncSequenceCacheGeneration(): void {
+  const currentGeneration = getClearGeneration();
+  if (currentGeneration !== lastKnownSequenceGeneration) {
+    lastKnownSequenceByScope.clear();
+    lastKnownSequenceGeneration = currentGeneration;
+  }
+}
+
+function recordLastKnownSequence(scope: string, sequence: number): void {
+  if (!Number.isFinite(sequence) || sequence <= 0) return;
+  syncSequenceCacheGeneration();
+  const previous = lastKnownSequenceByScope.get(scope) ?? 0;
+  if (sequence > previous) {
+    lastKnownSequenceByScope.set(scope, sequence);
+  }
+}
+
+function getLastKnownSequence(scope: string): number {
+  syncSequenceCacheGeneration();
+  return lastKnownSequenceByScope.get(scope) ?? 0;
+}
+
+function isFallbackEligibleStorageError(error: unknown): boolean {
+  return isQuotaExceededError(error) || isOfflineDbBlockedTimeoutError(error);
+}
+
+function getFallbackLocalStorage(): FallbackWebStorageLike | null {
+  try {
+    const storage = (globalThis as unknown as FallbackStorageHost).localStorage;
+    if (
+      storage &&
+      typeof storage.getItem === 'function' &&
+      typeof storage.setItem === 'function' &&
+      typeof storage.removeItem === 'function'
+    ) {
+      return storage;
+    }
+  } catch {
+    // Restricted contexts or service workers without localStorage.
+  }
+  return null;
+}
+
+function compactFallbackMutation(
+  mutation: OfflineMutation,
+  stripOptional = false,
+): OfflineMutation {
+  const visibleArticleIds =
+    !stripOptional && mutation.visibleArticleIds?.length
+      ? normalizeVisibleArticleIds(mutation.visibleArticleIds)
+      : undefined;
+  const lastError =
+    typeof mutation.lastError === 'string' && mutation.lastError.length > 0
+      ? stripOptional
+        ? mutation.lastError.slice(0, 160)
+        : mutation.lastError.slice(0, 500)
+      : undefined;
+  return {
+    id: mutation.id,
+    idempotencyKey: mutation.idempotencyKey,
+    scope: mutation.scope,
+    articleId: mutation.articleId,
+    type: mutation.type,
+    ...(mutation.type === 'open' && typeof mutation.hideOnOpen === 'boolean'
+      ? { hideOnOpen: mutation.hideOnOpen }
+      : {}),
+    ...(visibleArticleIds?.length ? { visibleArticleIds } : {}),
+    ...(mutation.clearedRejection ? { clearedRejection: true } : {}),
+    ...(mutation.cancelledOpen ? { cancelledOpen: true } : {}),
+    dedupeKey: mutation.dedupeKey,
+    sequence: mutation.sequence,
+    queuedAt: mutation.queuedAt,
+    attempts: mutation.attempts,
+    nextAttemptAt: mutation.nextAttemptAt,
+    state: mutation.state,
+    ...(typeof mutation.blockedStatus === 'number'
+      ? { blockedStatus: mutation.blockedStatus }
+      : {}),
+    ...(typeof mutation.processingAt === 'number'
+      ? { processingAt: mutation.processingAt }
+      : {}),
+    ...(lastError !== undefined ? { lastError } : {}),
+  };
+}
+
+function sanitizeFallbackMutation(
+  raw: unknown,
+  expectedScope: string,
+): OfflineMutation | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  if (
+    typeof record.id !== 'string' ||
+    !record.id.trim() ||
+    typeof record.idempotencyKey !== 'string' ||
+    !record.idempotencyKey.trim() ||
+    record.scope !== expectedScope ||
+    typeof record.articleId !== 'string' ||
+    !record.articleId.trim() ||
+    typeof record.type !== 'string' ||
+    !VALID_MUTATION_TYPES.has(record.type as OfflineMutationType) ||
+    typeof record.dedupeKey !== 'string' ||
+    !record.dedupeKey.trim() ||
+    typeof record.sequence !== 'number' ||
+    !Number.isFinite(record.sequence) ||
+    typeof record.queuedAt !== 'number' ||
+    !Number.isFinite(record.queuedAt) ||
+    typeof record.attempts !== 'number' ||
+    !Number.isFinite(record.attempts) ||
+    typeof record.nextAttemptAt !== 'number' ||
+    !Number.isFinite(record.nextAttemptAt) ||
+    typeof record.state !== 'string' ||
+    !VALID_MUTATION_STATES.has(record.state as OfflineMutationState)
+  ) {
+    return null;
+  }
+
+  return compactFallbackMutation({
+    id: record.id,
+    idempotencyKey: record.idempotencyKey,
+    scope: expectedScope,
+    articleId: record.articleId.trim(),
+    type: record.type as OfflineMutationType,
+    ...(typeof record.hideOnOpen === 'boolean'
+      ? { hideOnOpen: record.hideOnOpen }
+      : {}),
+    ...(Array.isArray(record.visibleArticleIds)
+      ? {
+          visibleArticleIds: normalizeVisibleArticleIds(
+            record.visibleArticleIds.filter(
+              (entry): entry is string => typeof entry === 'string',
+            ),
+          ),
+        }
+      : {}),
+    ...(record.clearedRejection === true ? { clearedRejection: true } : {}),
+    ...(record.cancelledOpen === true ? { cancelledOpen: true } : {}),
+    dedupeKey: record.dedupeKey,
+    sequence: record.sequence,
+    queuedAt: record.queuedAt,
+    attempts: record.attempts,
+    nextAttemptAt: record.nextAttemptAt,
+    state: record.state as OfflineMutationState,
+    ...(typeof record.blockedStatus === 'number' &&
+    Number.isFinite(record.blockedStatus)
+      ? { blockedStatus: record.blockedStatus }
+      : {}),
+    ...(typeof record.processingAt === 'number' &&
+    Number.isFinite(record.processingAt)
+      ? { processingAt: record.processingAt }
+      : {}),
+    ...(typeof record.lastError === 'string'
+      ? { lastError: record.lastError }
+      : {}),
+  });
+}
+
+function hasFallbackOutboxEntries(scope: string): boolean {
+  const storage = getFallbackLocalStorage();
+  if (!storage) return false;
+  try {
+    return storage.getItem(offlineOutboxFallbackStorageKey(scope)) !== null;
+  } catch {
+    return false;
+  }
+}
+
+function readFallbackEnvelope(scope: string): {
+  nextSequence: number;
+  mutations: OfflineMutation[];
+} {
+  const storage = getFallbackLocalStorage();
+  if (!storage) return { nextSequence: 0, mutations: [] };
+  let raw: string | null;
+  try {
+    raw = storage.getItem(offlineOutboxFallbackStorageKey(scope));
+  } catch {
+    return { nextSequence: 0, mutations: [] };
+  }
+  if (!raw) return { nextSequence: 0, mutations: [] };
+
+  try {
+    const parsed = JSON.parse(raw) as Partial<FallbackOutboxEnvelope>;
+    if (
+      !parsed ||
+      parsed.version !== 1 ||
+      parsed.scope !== scope ||
+      !Array.isArray(parsed.mutations)
+    ) {
+      return { nextSequence: 0, mutations: [] };
+    }
+    const valid: OfflineMutation[] = [];
+    for (const entry of parsed.mutations) {
+      const sanitized = sanitizeFallbackMutation(entry, scope);
+      if (sanitized) valid.push(sanitized);
+    }
+    const ordered = orderMutations(valid);
+    const maxSeq = ordered.reduce(
+      (max, item) => Math.max(max, item.sequence),
+      0,
+    );
+    const nextSequence =
+      typeof parsed.nextSequence === 'number' &&
+      Number.isFinite(parsed.nextSequence)
+        ? Math.max(parsed.nextSequence, maxSeq)
+        : maxSeq;
+    return { nextSequence, mutations: ordered };
+  } catch {
+    return { nextSequence: 0, mutations: [] };
+  }
+}
+
+function serializeBoundedFallbackEnvelope(
+  scope: string,
+  mutations: OfflineMutation[],
+  nextSequence: number,
+): { serialized: string; mutations: OfflineMutation[] } {
+  const coalesced = coalesceMutations(mutations);
+  let bounded = coalesced
+    .slice(-OFFLINE_OUTBOX_FALLBACK_MAX_MUTATIONS)
+    .map((mutation) => compactFallbackMutation(mutation, false));
+
+  const encode = (items: OfflineMutation[]): string =>
+    JSON.stringify({
+      version: 1,
+      scope,
+      nextSequence,
+      mutations: items,
+    } satisfies FallbackOutboxEnvelope);
+
+  let serialized = encode(bounded);
+  if (serialized.length * 2 > OFFLINE_OUTBOX_FALLBACK_MAX_BYTES) {
+    bounded = bounded.map((mutation) =>
+      compactFallbackMutation(mutation, true),
+    );
+    serialized = encode(bounded);
+  }
+  while (
+    bounded.length > 1 &&
+    serialized.length * 2 > OFFLINE_OUTBOX_FALLBACK_MAX_BYTES
+  ) {
+    const dropCount = Math.max(1, Math.floor(bounded.length / 4));
+    bounded = bounded.slice(dropCount);
+    serialized = encode(bounded);
+  }
+  return { serialized, mutations: bounded };
+}
+
+function writeFallbackEnvelope(
+  scope: string,
+  mutations: OfflineMutation[],
+  nextSequence: number,
+): { ok: boolean; mutations: OfflineMutation[] } {
+  const storage = getFallbackLocalStorage();
+  if (!storage) return { ok: false, mutations: [] };
+  const key = offlineOutboxFallbackStorageKey(scope);
+
+  if (mutations.length === 0) {
+    try {
+      storage.removeItem(key);
+    } catch {
+      // Ignore storage access errors in restricted contexts.
+    }
+    return { ok: true, mutations: [] };
+  }
+
+  let { serialized, mutations: bounded } = serializeBoundedFallbackEnvelope(
+    scope,
+    mutations,
+    nextSequence,
+  );
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      storage.setItem(key, serialized);
+      return { ok: true, mutations: bounded };
+    } catch (error) {
+      if (attempt === 0 && isQuotaExceededError(error) && bounded.length > 1) {
+        bounded = bounded
+          .slice(Math.ceil(bounded.length / 2))
+          .map((mutation) => compactFallbackMutation(mutation, true));
+        serialized = JSON.stringify({
+          version: 1,
+          scope,
+          nextSequence,
+          mutations: bounded,
+        } satisfies FallbackOutboxEnvelope);
+        continue;
+      }
+      return { ok: false, mutations: [] };
+    }
+  }
+
+  return { ok: false, mutations: [] };
+}
+
+function removeDrainedFallbackEntries(
+  scope: string,
+  drainedIds: ReadonlySet<string>,
+): void {
+  const storage = getFallbackLocalStorage();
+  if (!storage) return;
+  const current = readFallbackEnvelope(scope);
+  const remaining = current.mutations.filter(
+    (mutation) => !drainedIds.has(mutation.id),
+  );
+  if (remaining.length === 0) {
+    try {
+      storage.removeItem(offlineOutboxFallbackStorageKey(scope));
+    } catch {
+      // Ignore storage access errors in restricted contexts.
+    }
+    return;
+  }
+  writeFallbackEnvelope(scope, remaining, current.nextSequence);
+}
+
+async function drainFallbackMutationsUnlocked(
+  scope: string,
+  generation: number,
+): Promise<boolean> {
+  if (generation !== getClearGeneration()) return false;
+  if (!hasFallbackOutboxEntries(scope)) return false;
+
+  const envelope = readFallbackEnvelope(scope);
+  if (envelope.mutations.length === 0) {
+    removeDrainedFallbackEntries(scope, new Set());
+    return false;
+  }
+
+  const existing = await getScopedMutations(scope);
+  if (generation !== getClearGeneration()) return false;
+  const existingById = new Map(existing.map((item) => [item.id, item]));
+  const storedSeq = Number(
+    (await getMetaValue(`outbox-sequence:${scope}`)) || 0,
+  );
+  if (generation !== getClearGeneration()) return false;
+
+  let nextSequence = Math.max(
+    storedSeq,
+    0,
+    ...existing.map((mutation) => mutation.sequence),
+  );
+  const resequenced = envelope.mutations.map((mutation) => {
+    nextSequence = Math.max(nextSequence + 1, mutation.sequence);
+    return mutation.sequence === nextSequence
+      ? mutation
+      : { ...mutation, sequence: nextSequence };
+  });
+
+  const coalesced = coalesceMutations([...existing, ...resequenced]);
+  const nextKeys = new Set(coalesced.map((item) => item.id));
+  const removed = existing
+    .filter((item) => !nextKeys.has(item.id))
+    .map((item) => item.id);
+  const recordsToWrite = coalesced.filter(
+    (item) => existingById.get(item.id) !== item,
+  );
+
+  if (generation !== getClearGeneration()) return false;
+  await replaceRecords('outbox', recordsToWrite, removed);
+  await putMetaValue(`outbox-sequence:${scope}`, nextSequence);
+  recordLastKnownSequence(scope, nextSequence);
+
+  if (generation !== getClearGeneration()) return false;
+  removeDrainedFallbackEntries(
+    scope,
+    new Set(envelope.mutations.map((mutation) => mutation.id)),
+  );
+  return true;
+}
+
 export function buildInteractionRequest(
   mutation: OfflineMutation,
   stateHistoryAnchor?: string | null,
@@ -936,17 +1365,12 @@ export async function enqueueOfflineMutations(
 ): Promise<OfflineMutation[]> {
   if (inputs.length === 0) return [];
   const generation = getClearGeneration();
-  return serializeEnqueue(async () => {
-    const scope = await resolveWritableScope(userScope, generation);
-    const needsDefaultHideOnOpen = inputs.some(
-      (input) => input.type === 'open' && input.hideOnOpen === undefined,
-    );
-    const defaultHideOnOpen =
-      scope && needsDefaultHideOnOpen
-        ? (await getOfflineGlobalSettings(scope)).hideOnOpen
-        : undefined;
-
-    const normalizedInputs = inputs.map((input) => {
+  const normalizedScope = normalizeOfflineScope(userScope);
+  const needsDefaultHideOnOpen = inputs.some(
+    (input) => input.type === 'open' && input.hideOnOpen === undefined,
+  );
+  const normalizeInputsWithDefault = (defaultHideOnOpen: boolean | undefined) =>
+    inputs.map((input) => {
       const articleId = input.articleId.trim();
       if (!articleId) throw new Error('An article id is required');
       const effectiveHideOnOpen =
@@ -966,11 +1390,24 @@ export async function enqueueOfflineMutations(
       };
     });
 
-    const buildInertBatch = () => {
-      const inertScope = normalizeOfflineScope(userScope);
-      return normalizedInputs.map((item, index) =>
+  // Validate inputs synchronously before touching storage.
+  for (const input of inputs) {
+    if (!input.articleId.trim()) {
+      throw new Error('An article id is required');
+    }
+  }
+
+  return serializeEnqueue(async () => {
+    let defaultHideOnOpen: boolean | undefined = needsDefaultHideOnOpen
+      ? getCachedOfflineGlobalSettings(normalizedScope)?.hideOnOpen
+      : undefined;
+
+    const buildInertBatch = (
+      normalizedInputs: ReturnType<typeof normalizeInputsWithDefault>,
+    ) =>
+      normalizedInputs.map((item, index) =>
         buildMutation(
-          inertScope,
+          normalizedScope,
           item.articleId,
           item.type,
           index + 1,
@@ -984,212 +1421,380 @@ export async function enqueueOfflineMutations(
           },
         ),
       );
-    };
 
-    if (!scope || generation !== getClearGeneration()) {
-      return buildInertBatch();
-    }
-
-    const lockedResult = await withOutboxLock(scope, async () => {
-      const fenced = await runFencedScopeWrite(
-        scope,
-        generation,
-        async (writableScope) => {
-          const existing = await getScopedMutations(writableScope);
-          const existingById = new Map(existing.map((item) => [item.id, item]));
-          let nextSequence = Math.max(
-            Number(
-              (await getMetaValue(`outbox-sequence:${writableScope}`)) || 0,
-            ),
-            0,
-            ...existing.map((mutation) => mutation.sequence),
-          );
-          if (generation !== getClearGeneration()) {
-            return null;
+    try {
+      const scope = await resolveWritableScope(normalizedScope, generation);
+      if (scope && needsDefaultHideOnOpen) {
+        try {
+          defaultHideOnOpen = (await getOfflineGlobalSettings(scope))
+            .hideOnOpen;
+        } catch (settingsError) {
+          if (!isFallbackEligibleStorageError(settingsError)) {
+            throw settingsError;
           }
-          const rejectedByArticleId = new Map<string, boolean>();
-          if (normalizedInputs.some((item) => item.type === 'thumbs_up')) {
-            const cachedRecords =
-              await getAllRecords<CachedArticle>('articles');
+        }
+      }
+
+      const normalizedInputs = normalizeInputsWithDefault(defaultHideOnOpen);
+
+      if (!scope || generation !== getClearGeneration()) {
+        return buildInertBatch(normalizedInputs);
+      }
+
+      const lockedResult = await withOutboxLock(scope, async () => {
+        const fenced = await runFencedScopeWrite(
+          scope,
+          generation,
+          async (writableScope) => {
+            await drainFallbackMutationsUnlocked(writableScope, generation);
             if (generation !== getClearGeneration()) {
               return null;
             }
-            for (const record of cachedRecords) {
-              if (
-                record.scope === writableScope &&
-                record.cacheVersion === OFFLINE_CACHE_VERSION
-              ) {
-                rejectedByArticleId.set(
-                  record.id,
-                  Boolean(record.thumbs_down || record.rejected),
-                );
-              }
-            }
-            for (const item of normalizedInputs) {
-              if (
-                !rejectedByArticleId.has(item.articleId) &&
-                item.articleSnapshot
-              ) {
-                rejectedByArticleId.set(
-                  item.articleId,
-                  Boolean(
-                    item.articleSnapshot.thumbs_down ||
-                    item.articleSnapshot.rejected,
-                  ),
-                );
-              }
-            }
-            for (const prior of orderMutations(existing)) {
-              if (prior.type === 'thumbs_down') {
-                rejectedByArticleId.set(prior.articleId, true);
-              } else if (
-                prior.type === 'thumbs_up' ||
-                prior.type === 'boost' ||
-                prior.type === 'restore' ||
-                prior.type === 'unhide'
-              ) {
-                rejectedByArticleId.set(prior.articleId, false);
-              }
-            }
-          }
-          const latestQueuedAtByArticle = new Map<string, number>();
-          for (const item of existing) {
-            latestQueuedAtByArticle.set(
-              item.articleId,
-              Math.max(
-                latestQueuedAtByArticle.get(item.articleId) ?? 0,
-                item.queuedAt,
+            const existing = await getScopedMutations(writableScope);
+            const existingById = new Map(
+              existing.map((item) => [item.id, item]),
+            );
+            let nextSequence = Math.max(
+              Number(
+                (await getMetaValue(`outbox-sequence:${writableScope}`)) || 0,
               ),
+              0,
+              ...existing.map((mutation) => mutation.sequence),
             );
-          }
-          const batchBuilt: OfflineMutation[] = [];
-          for (const item of normalizedInputs) {
-            nextSequence += 1;
-            const latestArticleQueuedAt =
-              latestQueuedAtByArticle.get(item.articleId) ?? 0;
-            const queuedAt =
-              item.queuedAt ?? Math.max(Date.now(), latestArticleQueuedAt);
-            latestQueuedAtByArticle.set(
-              item.articleId,
-              Math.max(latestArticleQueuedAt, queuedAt),
-            );
-            const clearedRejection =
-              item.type === 'thumbs_up' &&
-              rejectedByArticleId.get(item.articleId) === true;
-            if (item.type === 'thumbs_down') {
-              rejectedByArticleId.set(item.articleId, true);
-            } else if (
-              item.type === 'thumbs_up' ||
-              item.type === 'boost' ||
-              item.type === 'restore' ||
-              item.type === 'unhide'
-            ) {
-              rejectedByArticleId.set(item.articleId, false);
+            recordLastKnownSequence(writableScope, nextSequence);
+            if (generation !== getClearGeneration()) {
+              return null;
             }
-            batchBuilt.push(
-              buildMutation(
-                writableScope,
+            const rejectedByArticleId = new Map<string, boolean>();
+            if (normalizedInputs.some((item) => item.type === 'thumbs_up')) {
+              const cachedRecords =
+                await getAllRecords<CachedArticle>('articles');
+              if (generation !== getClearGeneration()) {
+                return null;
+              }
+              for (const record of cachedRecords) {
+                if (
+                  record.scope === writableScope &&
+                  record.cacheVersion === OFFLINE_CACHE_VERSION
+                ) {
+                  rejectedByArticleId.set(
+                    record.id,
+                    Boolean(record.thumbs_down || record.rejected),
+                  );
+                }
+              }
+              for (const item of normalizedInputs) {
+                if (
+                  !rejectedByArticleId.has(item.articleId) &&
+                  item.articleSnapshot
+                ) {
+                  rejectedByArticleId.set(
+                    item.articleId,
+                    Boolean(
+                      item.articleSnapshot.thumbs_down ||
+                      item.articleSnapshot.rejected,
+                    ),
+                  );
+                }
+              }
+              for (const prior of orderMutations(existing)) {
+                if (prior.type === 'thumbs_down') {
+                  rejectedByArticleId.set(prior.articleId, true);
+                } else if (
+                  prior.type === 'thumbs_up' ||
+                  prior.type === 'boost' ||
+                  prior.type === 'restore' ||
+                  prior.type === 'unhide'
+                ) {
+                  rejectedByArticleId.set(prior.articleId, false);
+                }
+              }
+            }
+            const latestQueuedAtByArticle = new Map<string, number>();
+            for (const item of existing) {
+              latestQueuedAtByArticle.set(
                 item.articleId,
-                item.type,
-                nextSequence,
-                queuedAt,
-                item.visibleArticleIds,
-                {
-                  hideOnOpen: item.hideOnOpen,
-                  idempotencyKey: item.idempotencyKey,
-                  blockedStatus: item.blockedStatus,
-                  lastError: item.lastError,
-                  clearedRejection,
-                },
-              ),
-            );
-          }
-          const activeBoostArticleIds = new Set<string>();
-          for (const prior of orderMutations(existing)) {
-            if (prior.type === 'boost') {
-              activeBoostArticleIds.add(prior.articleId);
-            } else if (
-              prior.dedupeKey === mutationDedupeKey(prior.articleId, 'boost') ||
-              supersedesMutationType(prior.type, 'boost')
-            ) {
-              activeBoostArticleIds.delete(prior.articleId);
+                Math.max(
+                  latestQueuedAtByArticle.get(item.articleId) ?? 0,
+                  item.queuedAt,
+                ),
+              );
             }
-          }
-          const cachedArticleMutations = normalizedInputs.map(
-            ({ articleId, type, hideOnOpen, articleSnapshot }) => {
-              if (type === 'boost') {
-                activeBoostArticleIds.add(articleId);
+            const batchBuilt: OfflineMutation[] = [];
+            for (const item of normalizedInputs) {
+              nextSequence += 1;
+              const latestArticleQueuedAt =
+                latestQueuedAtByArticle.get(item.articleId) ?? 0;
+              const queuedAt =
+                item.queuedAt ?? Math.max(Date.now(), latestArticleQueuedAt);
+              latestQueuedAtByArticle.set(
+                item.articleId,
+                Math.max(latestArticleQueuedAt, queuedAt),
+              );
+              const clearedRejection =
+                item.type === 'thumbs_up' &&
+                rejectedByArticleId.get(item.articleId) === true;
+              if (item.type === 'thumbs_down') {
+                rejectedByArticleId.set(item.articleId, true);
+              } else if (
+                item.type === 'thumbs_up' ||
+                item.type === 'boost' ||
+                item.type === 'restore' ||
+                item.type === 'unhide'
+              ) {
+                rejectedByArticleId.set(item.articleId, false);
+              }
+              batchBuilt.push(
+                buildMutation(
+                  writableScope,
+                  item.articleId,
+                  item.type,
+                  nextSequence,
+                  queuedAt,
+                  item.visibleArticleIds,
+                  {
+                    hideOnOpen: item.hideOnOpen,
+                    idempotencyKey: item.idempotencyKey,
+                    blockedStatus: item.blockedStatus,
+                    lastError: item.lastError,
+                    clearedRejection,
+                  },
+                ),
+              );
+            }
+            const activeBoostArticleIds = new Set<string>();
+            for (const prior of orderMutations(existing)) {
+              if (prior.type === 'boost') {
+                activeBoostArticleIds.add(prior.articleId);
+              } else if (
+                prior.dedupeKey ===
+                  mutationDedupeKey(prior.articleId, 'boost') ||
+                supersedesMutationType(prior.type, 'boost')
+              ) {
+                activeBoostArticleIds.delete(prior.articleId);
+              }
+            }
+            const cachedArticleMutations = normalizedInputs.map(
+              ({ articleId, type, hideOnOpen, articleSnapshot }) => {
+                if (type === 'boost') {
+                  activeBoostArticleIds.add(articleId);
+                  return {
+                    articleId,
+                    type,
+                    hideOnOpen,
+                    fallbackArticle: articleSnapshot,
+                  };
+                }
+                const supersededBoost =
+                  type === 'unthumbs_up'
+                    ? activeBoostArticleIds.delete(articleId)
+                    : false;
+                if (
+                  type !== 'unthumbs_up' &&
+                  (mutationDedupeKey(articleId, type) ===
+                    mutationDedupeKey(articleId, 'boost') ||
+                    supersedesMutationType(type, 'boost'))
+                ) {
+                  activeBoostArticleIds.delete(articleId);
+                }
                 return {
                   articleId,
                   type,
                   hideOnOpen,
                   fallbackArticle: articleSnapshot,
+                  ...(supersededBoost ? { restorePreBoost: true } : {}),
                 };
-              }
-              const supersededBoost =
-                type === 'unthumbs_up'
-                  ? activeBoostArticleIds.delete(articleId)
-                  : false;
-              if (
-                type !== 'unthumbs_up' &&
-                (mutationDedupeKey(articleId, type) ===
-                  mutationDedupeKey(articleId, 'boost') ||
-                  supersedesMutationType(type, 'boost'))
-              ) {
-                activeBoostArticleIds.delete(articleId);
-              }
-              return {
-                articleId,
-                type,
-                hideOnOpen,
-                fallbackArticle: articleSnapshot,
-                ...(supersededBoost ? { restorePreBoost: true } : {}),
-              };
-            },
-          );
-          const coalesced = coalesceMutations([...existing, ...batchBuilt]);
-          const nextKeys = new Set(coalesced.map((item) => item.id));
-          const removed = existing
-            .filter((item) => !nextKeys.has(item.id))
-            .map((item) => item.id);
-          const recordsToWrite = coalesced.filter(
-            (item) => existingById.get(item.id) !== item,
-          );
+              },
+            );
+            const coalesced = coalesceMutations([...existing, ...batchBuilt]);
+            const nextKeys = new Set(coalesced.map((item) => item.id));
+            const removed = existing
+              .filter((item) => !nextKeys.has(item.id))
+              .map((item) => item.id);
+            const recordsToWrite = coalesced.filter(
+              (item) => existingById.get(item.id) !== item,
+            );
 
-          if (generation !== getClearGeneration()) {
-            return null;
+            if (generation !== getClearGeneration()) {
+              return null;
+            }
+            await replaceRecords('outbox', recordsToWrite, removed);
+            await putMetaValue(
+              `outbox-sequence:${writableScope}`,
+              nextSequence,
+            );
+            recordLastKnownSequence(writableScope, nextSequence);
+            return {
+              built: batchBuilt,
+              next: coalesced,
+              hasAuthBlock: coalesced.some(isAuthBlockedMutation),
+              cachedArticleMutations,
+            };
+          },
+        );
+        if (!fenced.ok || !fenced.value) {
+          return null;
+        }
+        try {
+          await applyMutationsToCachedArticles(
+            scope,
+            fenced.value.cachedArticleMutations,
+            generation,
+          );
+        } catch (cacheError) {
+          if (isFallbackEligibleStorageError(cacheError)) {
+            void evictDisposableOfflineCache(scope, generation).catch(
+              () => undefined,
+            );
+          } else {
+            throw cacheError;
           }
-          await replaceRecords('outbox', recordsToWrite, removed);
-          await putMetaValue(`outbox-sequence:${writableScope}`, nextSequence);
-          return {
-            built: batchBuilt,
-            next: coalesced,
-            hasAuthBlock: coalesced.some(isAuthBlockedMutation),
-            cachedArticleMutations,
-          };
-        },
-      );
-      if (!fenced.ok || !fenced.value) {
-        return null;
+        }
+        return fenced.value;
+      });
+
+      if (!lockedResult || generation !== getClearGeneration()) {
+        return buildInertBatch(normalizedInputs);
       }
-      await applyMutationsToCachedArticles(
-        scope,
-        fenced.value.cachedArticleMutations,
+
+      emitOutboxChange(scope, lockedResult.next);
+      notifyOfflineOutboxChanged(scope);
+      if (!lockedResult.hasAuthBlock) {
+        void requestOfflineBackgroundSync(scope);
+      }
+      return lockedResult.built;
+    } catch (error) {
+      if (!isFallbackEligibleStorageError(error)) {
+        throw error;
+      }
+
+      const normalizedInputs = normalizeInputsWithDefault(defaultHideOnOpen);
+      const fallbackScope = canUseOfflineFallbackScope(
+        normalizedScope,
         generation,
       );
-      return fenced.value;
-    });
+      if (!fallbackScope || generation !== getClearGeneration()) {
+        return buildInertBatch(normalizedInputs);
+      }
 
-    if (!lockedResult || generation !== getClearGeneration()) {
-      return buildInertBatch();
-    }
+      if (isQuotaExceededError(error)) {
+        void evictDisposableOfflineCache(fallbackScope, generation).catch(
+          () => undefined,
+        );
+      }
 
-    emitOutboxChange(scope, lockedResult.next);
-    notifyOfflineOutboxChanged(scope);
-    if (!lockedResult.hasAuthBlock) {
-      void requestOfflineBackgroundSync(scope);
+      const existingEnvelope = readFallbackEnvelope(fallbackScope);
+      let nextSequence = Math.max(
+        existingEnvelope.nextSequence,
+        getLastKnownSequence(fallbackScope),
+        0,
+        ...existingEnvelope.mutations.map((mutation) => mutation.sequence),
+      );
+      const rejectedByArticleId = new Map<string, boolean>();
+      for (const item of normalizedInputs) {
+        if (item.articleSnapshot) {
+          rejectedByArticleId.set(
+            item.articleId,
+            Boolean(
+              item.articleSnapshot.thumbs_down || item.articleSnapshot.rejected,
+            ),
+          );
+        }
+      }
+      for (const prior of existingEnvelope.mutations) {
+        if (prior.type === 'thumbs_down') {
+          rejectedByArticleId.set(prior.articleId, true);
+        } else if (
+          prior.type === 'thumbs_up' ||
+          prior.type === 'boost' ||
+          prior.type === 'restore' ||
+          prior.type === 'unhide'
+        ) {
+          rejectedByArticleId.set(prior.articleId, false);
+        }
+      }
+
+      const latestQueuedAtByArticle = new Map<string, number>();
+      for (const item of existingEnvelope.mutations) {
+        latestQueuedAtByArticle.set(
+          item.articleId,
+          Math.max(
+            latestQueuedAtByArticle.get(item.articleId) ?? 0,
+            item.queuedAt,
+          ),
+        );
+      }
+
+      const batchBuilt: OfflineMutation[] = [];
+      for (const item of normalizedInputs) {
+        nextSequence += 1;
+        const latestArticleQueuedAt =
+          latestQueuedAtByArticle.get(item.articleId) ?? 0;
+        const queuedAt =
+          item.queuedAt ?? Math.max(Date.now(), latestArticleQueuedAt);
+        latestQueuedAtByArticle.set(
+          item.articleId,
+          Math.max(latestArticleQueuedAt, queuedAt),
+        );
+        const clearedRejection =
+          item.type === 'thumbs_up' &&
+          rejectedByArticleId.get(item.articleId) === true;
+        if (item.type === 'thumbs_down') {
+          rejectedByArticleId.set(item.articleId, true);
+        } else if (
+          item.type === 'thumbs_up' ||
+          item.type === 'boost' ||
+          item.type === 'restore' ||
+          item.type === 'unhide'
+        ) {
+          rejectedByArticleId.set(item.articleId, false);
+        }
+        batchBuilt.push(
+          compactFallbackMutation(
+            buildMutation(
+              fallbackScope,
+              item.articleId,
+              item.type,
+              nextSequence,
+              queuedAt,
+              item.visibleArticleIds,
+              {
+                hideOnOpen: item.hideOnOpen,
+                idempotencyKey: item.idempotencyKey,
+                blockedStatus: item.blockedStatus,
+                lastError: item.lastError,
+                clearedRejection,
+              },
+            ),
+          ),
+        );
+      }
+
+      if (generation !== getClearGeneration()) {
+        return buildInertBatch(normalizedInputs);
+      }
+
+      const merged = coalesceMutations([
+        ...existingEnvelope.mutations,
+        ...batchBuilt,
+      ]);
+      const writeResult = writeFallbackEnvelope(
+        fallbackScope,
+        merged,
+        nextSequence,
+      );
+      if (!writeResult.ok) {
+        throw error;
+      }
+
+      recordLastKnownSequence(fallbackScope, nextSequence);
+      emitOutboxChange(fallbackScope, writeResult.mutations);
+      notifyOfflineOutboxChanged(fallbackScope);
+      if (!writeResult.mutations.some(isAuthBlockedMutation)) {
+        void requestOfflineBackgroundSync(fallbackScope);
+      }
+      return batchBuilt;
     }
-    return lockedResult.built;
   });
 }
 
@@ -1219,6 +1824,8 @@ async function mutateScopedOutbox<T>(
         scope,
         generation,
         async (writableScope) => {
+          await drainFallbackMutationsUnlocked(writableScope, generation);
+          if (generation !== getClearGeneration()) return null;
           const existing = await getScopedMutations(writableScope);
           if (generation !== getClearGeneration()) return null;
           return mutate(existing, generation, writableScope);
@@ -1374,7 +1981,33 @@ export async function getOfflineMutations(
   userScope: string,
 ): Promise<OfflineMutation[]> {
   const scope = normalizeOfflineScope(userScope);
-  return orderMutations(await getScopedMutations(scope));
+  const generation = getClearGeneration();
+  if (hasFallbackOutboxEntries(scope)) {
+    try {
+      const drained = await withOutboxLock(scope, () =>
+        runFencedScopeWrite(scope, generation, (writableScope) =>
+          drainFallbackMutationsUnlocked(writableScope, generation),
+        ),
+      );
+      if (!drained.ok || generation !== getClearGeneration()) {
+        return getOrderedScopedMutations(scope);
+      }
+    } catch (error) {
+      if (
+        isFallbackEligibleStorageError(error) &&
+        canUseOfflineFallbackScope(scope, generation) !== null &&
+        generation === getClearGeneration()
+      ) {
+        const fallbackMutations = readFallbackEnvelope(scope).mutations;
+        const idbMutations = await getScopedMutations(scope).catch(
+          () => [] as OfflineMutation[],
+        );
+        return coalesceMutations([...idbMutations, ...fallbackMutations]);
+      }
+      throw error;
+    }
+  }
+  return getOrderedScopedMutations(scope);
 }
 
 export async function replayOfflineMutations(
@@ -1460,6 +2093,16 @@ async function replayScopedMutations(
   if (!writableScope || generation !== getClearGeneration()) {
     return emptyIdleReplayResult();
   }
+  if (hasFallbackOutboxEntries(writableScope)) {
+    const drained = await runFencedScopeWrite(
+      writableScope,
+      generation,
+      (fencedScope) => drainFallbackMutationsUnlocked(fencedScope, generation),
+    );
+    if (!drained.ok || generation !== getClearGeneration()) {
+      return emptyIdleReplayResult();
+    }
+  }
   const fetchImpl = options.fetchImpl ?? fetch;
   let remainingBudget = options.maxMutations ?? Number.POSITIVE_INFINITY;
   let synced = 0;
@@ -1480,7 +2123,7 @@ async function replayScopedMutations(
     if (generation !== getClearGeneration()) {
       return emptyIdleReplayResult();
     }
-    const all = await getOfflineMutations(scope);
+    const all = await getOrderedScopedMutations(scope);
     const currentTime = options.now ?? Date.now();
     lastBatchTime = currentTime;
     const candidates = pendingAuthResume
@@ -1707,7 +2350,7 @@ async function replayScopedMutations(
       break;
     }
 
-    const afterBatch = await getOfflineMutations(scope);
+    const afterBatch = await getOrderedScopedMutations(scope);
     const checkTime = options.now ?? Date.now();
     const firstPending = afterBatch.find(
       (mutation) =>
@@ -1731,7 +2374,7 @@ async function replayScopedMutations(
       if (newlyRetainedSaves > 0) {
         await putMetaValue(`save-404-rollback:${writableScope}`, 1);
       }
-      const nextRemaining = await getOfflineMutations(writableScope);
+      const nextRemaining = await getOrderedScopedMutations(writableScope);
       if (synced > 0 && generation === getClearGeneration()) {
         await putMetaValue(
           `outbox-last-synced:${writableScope}`,
@@ -1889,7 +2532,9 @@ export async function retryBlockedOfflineMutations(
       scope,
       generation,
       async (writableScope) => {
-        const mutations = await getOfflineMutations(writableScope);
+        await drainFallbackMutationsUnlocked(writableScope, generation);
+        if (generation !== getClearGeneration()) return null;
+        const mutations = await getOrderedScopedMutations(writableScope);
         const nextMutations = requeueBlockedMutations(mutations, now);
         const requeued = nextMutations.filter(
           (mutation, index) => mutation !== mutations[index],
@@ -1951,14 +2596,16 @@ export async function dismissBlockedOfflineMutations(
       scope,
       generation,
       async (writableScope) => {
-        const mutations = await getOfflineMutations(writableScope);
+        await drainFallbackMutationsUnlocked(writableScope, generation);
+        if (generation !== getClearGeneration()) return null;
+        const mutations = await getOrderedScopedMutations(writableScope);
         const dismissable = mutations.filter(isDismissableBlockedMutation);
         const dismissableIds = dismissable.map((mutation) => mutation.id);
         if (dismissableIds.length > 0) {
           if (generation !== getClearGeneration()) return null;
           await replaceRecords('outbox', [], dismissableIds);
         }
-        const nextRemaining = await getOfflineMutations(writableScope);
+        const nextRemaining = await getOrderedScopedMutations(writableScope);
         const dismissedArticleIds = [
           ...new Set(dismissable.map((mutation) => mutation.articleId)),
         ];

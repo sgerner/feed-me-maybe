@@ -25,19 +25,61 @@ export type OfflineDbRecord =
 
 export const OFFLINE_DB_OPEN_BLOCKED_TIMEOUT_MS = 5_000;
 
+const blockedOpenTimeoutErrors = new WeakSet<object>();
+
 let databasePromise: Promise<IDBDatabase | null> | null = null;
 
 function getIndexedDbFactory(): IDBFactory | null {
   return typeof indexedDB === 'undefined' ? null : indexedDB;
 }
 
-function isInvalidStateError(error: unknown): boolean {
-  return (
-    typeof error === 'object' &&
+function getErrorName(error: unknown): string | null {
+  return typeof error === 'object' &&
     error !== null &&
     'name' in error &&
-    error.name === 'InvalidStateError'
-  );
+    typeof error.name === 'string'
+    ? error.name
+    : null;
+}
+
+function isRecoverableDatabaseHandleError(error: unknown): boolean {
+  const name = getErrorName(error);
+  return name === 'InvalidStateError' || name === 'NotFoundError';
+}
+
+export function isQuotaExceededError(error: unknown, depth = 0): boolean {
+  if (depth > 4 || typeof error !== 'object' || error === null) return false;
+  const name = getErrorName(error);
+  if (name === 'QuotaExceededError' || name === 'NS_ERROR_DOM_QUOTA_REACHED') {
+    return true;
+  }
+  if ('cause' in error && error.cause !== undefined) {
+    return isQuotaExceededError(error.cause, depth + 1);
+  }
+  return false;
+}
+
+export function isOfflineDbBlockedTimeoutError(
+  error: unknown,
+  depth = 0,
+): boolean {
+  if (depth > 4 || typeof error !== 'object' || error === null) return false;
+  if (blockedOpenTimeoutErrors.has(error)) {
+    return true;
+  }
+  const name = getErrorName(error);
+  if (
+    name === 'TimeoutError' &&
+    'message' in error &&
+    typeof error.message === 'string' &&
+    /timed out/i.test(error.message)
+  ) {
+    return true;
+  }
+  if ('cause' in error && error.cause !== undefined) {
+    return isOfflineDbBlockedTimeoutError(error.cause, depth + 1);
+  }
+  return false;
 }
 
 function resetOfflineDatabase(
@@ -185,11 +227,12 @@ export function openOfflineDatabase(): Promise<IDBDatabase | null> {
     request.onblocked = () => {
       if (settled || blockedTimer !== null) return;
       blockedTimer = setTimeout(() => {
-        fail(
-          new Error(
-            'Timed out waiting for another tab to release offline storage',
-          ),
+        const timeoutError = new Error(
+          'Timed out waiting for another tab to release offline storage',
         );
+        timeoutError.name = 'TimeoutError';
+        blockedOpenTimeoutErrors.add(timeoutError);
+        fail(timeoutError);
       }, OFFLINE_DB_OPEN_BLOCKED_TIMEOUT_MS);
     };
   }).catch((error) => {
@@ -215,7 +258,7 @@ async function withOfflineDatabase<T>(
     try {
       return await operation(database);
     } catch (error) {
-      if (isInvalidStateError(error)) {
+      if (isRecoverableDatabaseHandleError(error)) {
         resetOfflineDatabase(database, currentPromise);
         if (attempt === 0) {
           continue;
@@ -282,7 +325,7 @@ export async function clearOfflineStores(): Promise<void> {
       }
       await transactionComplete(transaction);
     } catch (error) {
-      if (isInvalidStateError(error)) {
+      if (isRecoverableDatabaseHandleError(error)) {
         throw error;
       }
       await Promise.allSettled(

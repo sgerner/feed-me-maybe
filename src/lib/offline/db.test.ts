@@ -3,6 +3,8 @@ import {
   clearOfflineStores,
   getAllRecords,
   getMetaValue,
+  isOfflineDbBlockedTimeoutError,
+  isQuotaExceededError,
   OFFLINE_DB_OPEN_BLOCKED_TIMEOUT_MS,
   OFFLINE_STORE_NAMES,
   openOfflineDatabase,
@@ -28,6 +30,12 @@ function makeStoreNameList(names: readonly string[]): DOMStringList {
 function makeInvalidStateError(message = 'Connection is closing'): Error {
   const err = new Error(message);
   err.name = 'InvalidStateError';
+  return err;
+}
+
+function makeNotFoundError(message = 'Object store not found'): Error {
+  const err = new Error(message);
+  err.name = 'NotFoundError';
   return err;
 }
 
@@ -426,42 +434,47 @@ describe('offline IndexedDB resilience', () => {
       },
     ];
 
-    for (const testCase of cases) {
-      const brokenDb = {
-        objectStoreNames: makeStoreNameList(OFFLINE_STORE_NAMES),
-        onversionchange: null as (() => void) | null,
-        onclose: null as (() => void) | null,
-        close: vi.fn(),
-        transaction: vi.fn(() => {
-          throw makeInvalidStateError(`stale handle for ${testCase.name}`);
-        }),
-      };
-      const freshDb = createInMemoryFakeDb(testCase.initial);
-      let openCount = 0;
-      const openSpy = vi.fn(() => {
-        openCount += 1;
-        const dbInstance = openCount === 1 ? brokenDb : freshDb;
-        const req: Record<string, unknown> = {
-          result: dbInstance,
-          onupgradeneeded: null,
-          onsuccess: null,
-          onerror: null,
-          onblocked: null,
+    for (const errorFactory of [
+      (name: string) => makeInvalidStateError(`stale handle for ${name}`),
+      (name: string) => makeNotFoundError(`missing store for ${name}`),
+    ]) {
+      for (const testCase of cases) {
+        const brokenDb = {
+          objectStoreNames: makeStoreNameList(OFFLINE_STORE_NAMES),
+          onversionchange: null as (() => void) | null,
+          onclose: null as (() => void) | null,
+          close: vi.fn(),
+          transaction: vi.fn(() => {
+            throw errorFactory(testCase.name);
+          }),
         };
-        queueMicrotask(() => {
-          (req.onsuccess as (() => void) | null)?.();
+        const freshDb = createInMemoryFakeDb(testCase.initial);
+        let openCount = 0;
+        const openSpy = vi.fn(() => {
+          openCount += 1;
+          const dbInstance = openCount === 1 ? brokenDb : freshDb;
+          const req: Record<string, unknown> = {
+            result: dbInstance,
+            onupgradeneeded: null,
+            onsuccess: null,
+            onerror: null,
+            onblocked: null,
+          };
+          queueMicrotask(() => {
+            (req.onsuccess as (() => void) | null)?.();
+          });
+          return req;
         });
-        return req;
-      });
-      vi.stubGlobal('indexedDB', { open: openSpy });
+        vi.stubGlobal('indexedDB', { open: openSpy });
 
-      const result = await testCase.run();
-      testCase.verify(result, freshDb);
-      expect(brokenDb.close).toHaveBeenCalledOnce();
-      expect(openSpy).toHaveBeenCalledTimes(2);
+        const result = await testCase.run();
+        testCase.verify(result, freshDb);
+        expect(brokenDb.close).toHaveBeenCalledOnce();
+        expect(openSpy).toHaveBeenCalledTimes(2);
 
-      // Reset module databasePromise before the next helper case
-      freshDb.onclose?.();
+        // Reset module databasePromise before the next helper case
+        freshDb.onclose?.();
+      }
     }
   });
 
@@ -534,9 +547,16 @@ describe('offline IndexedDB resilience', () => {
     vi.stubGlobal('indexedDB', { open: openSpy });
 
     const firstOpen = openOfflineDatabase();
-    const expectation = expect(firstOpen).rejects.toThrow(/timed out/i);
+    let caughtError: unknown;
+    const caught = firstOpen.catch((error) => {
+      caughtError = error;
+    });
     await vi.advanceTimersByTimeAsync(OFFLINE_DB_OPEN_BLOCKED_TIMEOUT_MS);
-    await expectation;
+    await caught;
+    expect(caughtError).toBeInstanceOf(Error);
+    expect((caughtError as Error).message).toMatch(/timed out/i);
+    expect(isOfflineDbBlockedTimeoutError(caughtError)).toBe(true);
+    expect(isQuotaExceededError(caughtError)).toBe(false);
 
     // If the blocked request resolves late after timeout, it must close immediately
     (openRequests[0]?.onsuccess as (() => void) | null)?.();

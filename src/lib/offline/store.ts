@@ -63,8 +63,14 @@ const LAYOUT_SUMMARY_KEY_PREFIX = 'layout-feed-summary:';
 const READING_PROGRESS_STORAGE_KEY = 'feed-me-maybe:reading-progress';
 const SIDEBAR_OPEN_CATEGORIES_STORAGE_KEY =
   'feed-me-maybe:sidebar-open-categories';
+export const OFFLINE_OUTBOX_FALLBACK_STORAGE_PREFIX =
+  'feed-me-maybe:outbox-fallback:';
 const cachedGlobalSettingsByScope = new Map<string, OfflineGlobalSettings>();
 const cachedStateAnchorByScope = new Map<string, string | null>();
+
+export function offlineOutboxFallbackStorageKey(scope: string): string {
+  return `${OFFLINE_OUTBOX_FALLBACK_STORAGE_PREFIX}${encodeURIComponent(normalizeOfflineScope(scope))}`;
+}
 
 function hideOnOpenMetaKey(scope: string): string {
   return `hide-on-open:${scope}`;
@@ -96,7 +102,12 @@ let clearGeneration = 0;
 let inFlightActivations = 0;
 let inFlightClears = 0;
 let latestRequestedScope: string | null = null;
+let lastKnownActiveScope: string | null = null;
 let failedSignOutFence = false;
+const backgroundEvictionInFlight = new Map<
+  string,
+  Promise<{ evictedArticles: number; evictedDigests: number }>
+>();
 
 export function getClearGeneration(): number {
   return clearGeneration;
@@ -238,12 +249,51 @@ interface BrowserStorageHost {
   sessionStorage?: WebStorageLike;
 }
 
+function removeFallbackOutboxEntries(
+  storage: WebStorageLike | undefined,
+  keepKey?: string,
+): void {
+  if (!storage) return;
+  try {
+    const keysToRemove: string[] = [];
+    const length = storage.length;
+    for (let index = 0; index < length; index += 1) {
+      const key = storage.key(index);
+      if (
+        typeof key === 'string' &&
+        key.startsWith(OFFLINE_OUTBOX_FALLBACK_STORAGE_PREFIX) &&
+        key !== keepKey
+      ) {
+        keysToRemove.push(key);
+      }
+    }
+    for (const key of keysToRemove) {
+      storage.removeItem(key);
+    }
+  } catch {
+    // Ignore storage access errors in restricted contexts.
+  }
+}
+
+function removeForeignFallbackOutboxEntries(activeScope: string): void {
+  const host = globalThis as unknown as BrowserStorageHost;
+  try {
+    removeFallbackOutboxEntries(
+      host.localStorage,
+      offlineOutboxFallbackStorageKey(activeScope),
+    );
+  } catch {
+    // Ignore storage access errors in restricted contexts.
+  }
+}
+
 function removeReaderWebStorageEntries(): void {
   const host = globalThis as unknown as BrowserStorageHost;
 
   try {
     host.localStorage?.removeItem(READING_PROGRESS_STORAGE_KEY);
     host.localStorage?.removeItem(SIDEBAR_OPEN_CATEGORIES_STORAGE_KEY);
+    removeFallbackOutboxEntries(host.localStorage);
   } catch {
     // Ignore storage access errors in restricted contexts.
   }
@@ -321,6 +371,7 @@ async function activateOfflineUserInternal(
   if (previousScope !== undefined && previousScope !== scope) {
     clearGeneration += 1;
     activeGeneration = clearGeneration;
+    lastKnownActiveScope = null;
     cachedGlobalSettingsByScope.clear();
     cachedStateAnchorByScope.clear();
     clearOnlineSaves();
@@ -334,6 +385,8 @@ async function activateOfflineUserInternal(
     if (activeGeneration !== clearGeneration || inFlightClears > 0) {
       return scope;
     }
+  } else if (previousScope === undefined) {
+    removeForeignFallbackOutboxEntries(scope);
   }
 
   failedSignOutFence = false;
@@ -344,6 +397,7 @@ async function activateOfflineUserInternal(
     }
     await putMetaValue('cache-version', OFFLINE_CACHE_VERSION);
   }
+  lastKnownActiveScope = scope;
   return scope;
 }
 
@@ -493,6 +547,9 @@ async function resolveWritableScopeInternal(
   ) {
     return null;
   }
+  if (currentActiveScope !== undefined) {
+    lastKnownActiveScope = String(currentActiveScope);
+  }
   if (currentActiveScope !== undefined && currentActiveScope !== scope) {
     return null;
   }
@@ -505,8 +562,126 @@ async function resolveWritableScopeInternal(
       return null;
     }
     await putMetaValue('cache-version', OFFLINE_CACHE_VERSION);
+    lastKnownActiveScope = scope;
   }
   return scope;
+}
+
+export function canUseOfflineFallbackScope(
+  userScope: string,
+  expectedGeneration = clearGeneration,
+): string | null {
+  let scope: string;
+  try {
+    scope = normalizeOfflineScope(userScope);
+  } catch {
+    return null;
+  }
+  if (
+    expectedGeneration !== clearGeneration ||
+    inFlightClears > 0 ||
+    failedSignOutFence
+  ) {
+    return null;
+  }
+  if (
+    inFlightActivations > 0 &&
+    latestRequestedScope !== null &&
+    latestRequestedScope !== scope
+  ) {
+    return null;
+  }
+  if (lastKnownActiveScope !== null && lastKnownActiveScope !== scope) {
+    return null;
+  }
+  return scope;
+}
+
+export async function evictDisposableOfflineCache(
+  userScope: string,
+  expectedGeneration = clearGeneration,
+): Promise<{ evictedArticles: number; evictedDigests: number }> {
+  const empty = { evictedArticles: 0, evictedDigests: 0 };
+  if (expectedGeneration !== clearGeneration || inFlightClears > 0) {
+    return empty;
+  }
+  const normalizedScope = normalizeOfflineScope(userScope);
+  const existingInFlight = backgroundEvictionInFlight.get(normalizedScope);
+  if (existingInFlight) {
+    return existingInFlight;
+  }
+
+  const run = serialize(async () => {
+    const scope = await resolveWritableScopeInternal(
+      normalizedScope,
+      expectedGeneration,
+    );
+    if (
+      !scope ||
+      expectedGeneration !== clearGeneration ||
+      inFlightClears > 0
+    ) {
+      return empty;
+    }
+
+    const digests = (await getAllRecords<CachedDigest>('digests')).filter(
+      (item) => item.scope === scope,
+    );
+    if (expectedGeneration !== clearGeneration || inFlightClears > 0) {
+      return empty;
+    }
+    const digestKeys = digests.map((item) => item.key);
+    if (digestKeys.length > 0) {
+      await replaceRecords('digests', [], digestKeys);
+    }
+
+    if (expectedGeneration !== clearGeneration || inFlightClears > 0) {
+      return { evictedArticles: 0, evictedDigests: digestKeys.length };
+    }
+
+    const [articles, outbox] = await Promise.all([
+      getAllRecords<CachedArticle>('articles'),
+      getAllRecords<OfflineMutation>('outbox').catch(
+        () => [] as OfflineMutation[],
+      ),
+    ]);
+    if (expectedGeneration !== clearGeneration || inFlightClears > 0) {
+      return { evictedArticles: 0, evictedDigests: digestKeys.length };
+    }
+
+    const pendingArticleKeys = new Set(
+      outbox
+        .filter((mutation) => mutation.scope === scope)
+        .map((mutation) => scopedKey(scope, mutation.articleId)),
+    );
+    const protectedOnlineSaveKeys = getProtectedOnlineSaveKeys(scope);
+    const disposableArticleKeys = articles
+      .filter(
+        (article) =>
+          article.scope === scope &&
+          article.saved !== true &&
+          !pendingArticleKeys.has(article.key) &&
+          !protectedOnlineSaveKeys.has(article.key),
+      )
+      .map((article) => article.key);
+
+    if (disposableArticleKeys.length > 0) {
+      await replaceRecords('articles', [], disposableArticleKeys);
+    }
+
+    return {
+      evictedArticles: disposableArticleKeys.length,
+      evictedDigests: digestKeys.length,
+    };
+  });
+
+  const tracked = run.finally(() => {
+    if (backgroundEvictionInFlight.get(normalizedScope) === tracked) {
+      backgroundEvictionInFlight.delete(normalizedScope);
+    }
+  });
+  backgroundEvictionInFlight.set(normalizedScope, tracked);
+  return tracked;
 }
 
 export async function resolveWritableScope(
@@ -6788,6 +6963,7 @@ export async function applyMutationToCachedArticle(
 export async function clearOfflinePrivateData(): Promise<void> {
   cancelScheduledOfflineArticleBodyRefresh();
   latestRequestedScope = null;
+  lastKnownActiveScope = '';
   clearGeneration += 1;
   const clearGen = clearGeneration;
   inFlightClears += 1;
