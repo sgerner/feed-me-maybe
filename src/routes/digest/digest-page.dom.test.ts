@@ -17,6 +17,7 @@ import { getOfflineMutations } from '#lib/offline/outbox.ts';
 import {
   cacheArticles,
   cacheDigest,
+  getCachedArticles,
   getCachedDigests,
   persistOfflineGlobalSettings,
 } from '#lib/offline/store.ts';
@@ -4355,6 +4356,268 @@ describe('Calm Daily Briefing consolidated client controls, snapshots, offline b
     expect(cached.find((d) => d.id === 'briefing-7')?.payload.headline).toBe(
       'Authoritative AI Synthesis Headline',
     );
+
+    await ctx.unmountPage();
+  });
+
+  it('persists only the real online triage mutation to IndexedDB, rolls back failed saves using previousSnapshot, and uses previousSnapshot for offline undo fallback', async () => {
+    const now = 1_700_000_000_000;
+    const dislikedStory = makeDigestArticle(
+      'art-dislike',
+      'feed-alpha',
+      'Alpha Systems',
+      'Story to Dislike',
+      96,
+      now,
+    );
+    const hiddenStory = makeDigestArticle(
+      'art-hide',
+      'feed-beta',
+      'Beta Policy',
+      'Story to Hide',
+      94,
+      now - 1_000,
+    );
+    const savedStory: DigestArticle = {
+      ...makeDigestArticle(
+        'art-unsave',
+        'feed-gamma',
+        'Gamma Research',
+        'Story to Unsave',
+        92,
+        now - 2_000,
+      ),
+      saved: 1,
+    };
+    const readStory = makeDigestArticle(
+      'art-read',
+      'feed-delta',
+      'Delta Labs',
+      'Story to Toggle Read',
+      90,
+      now - 3_000,
+    );
+    const likedStory: DigestArticle = {
+      ...makeDigestArticle(
+        'art-unlike',
+        'feed-epsilon',
+        'Epsilon Press',
+        'Story to Unlike',
+        88,
+        now - 4_000,
+      ),
+      thumbs_up: 1,
+    };
+    const failedSaveStory = makeDigestArticle(
+      'art-fail-save',
+      'feed-zeta',
+      'Zeta News',
+      'Story Whose Save Fails',
+      86,
+      now - 5_000,
+    );
+    const offlineUndoStory: DigestArticle = {
+      ...makeDigestArticle(
+        'art-offline-undo',
+        'feed-eta',
+        'Eta Review',
+        'Liked Story Disliked Then Undone Offline',
+        84,
+        now - 6_000,
+      ),
+      thumbs_up: 1,
+    };
+
+    const allStories = [
+      dislikedStory,
+      hiddenStory,
+      savedStory,
+      readStory,
+      likedStory,
+      failedSaveStory,
+      offlineUndoStory,
+    ];
+
+    const toCachedSeed = (article: DigestArticle) => ({
+      id: article.id,
+      feed_id: article.feed_id,
+      feed_title: article.feed_title,
+      feed_category: article.feed_category,
+      title: article.title,
+      url: article.url,
+      author: article.author,
+      summary: article.summary,
+      published_at: article.published_at,
+      fetched_at: article.fetched_at,
+      read: Boolean(article.read),
+      saved: Boolean(article.saved),
+      hidden: Boolean(article.hidden),
+      hide_reason: null,
+      thumbs_up: Boolean(article.thumbs_up),
+      thumbs_down: Boolean(article.thumbs_down),
+      rejected: Boolean(article.thumbs_down),
+      rank_score: article.rank_score,
+    });
+
+    await cacheArticles('reader', allStories.map(toCachedSeed));
+
+    const triageBriefing = makeBriefingFixture({
+      generatedAt: now,
+      windowDays: 7,
+      headline: 'Online Triage Cache Accuracy Briefing',
+      allArticles: allStories,
+      themes: [],
+      missedStories: [],
+      topStories: allStories.map((article) => ({
+        article,
+        reason: `Reason for ${article.id}.`,
+        status: 'new',
+        sourceCount: 1,
+        relatedArticleIds: [article.id],
+      })),
+      briefing: {
+        headline: 'Online Triage Cache Accuracy Briefing',
+        summary: 'Verifies IndexedDB cache state across triage actions.',
+        topSignal: allStories.map((article) => ({
+          article,
+          reason: `Reason for ${article.id}.`,
+          status: 'new',
+          sourceCount: 1,
+          relatedArticleIds: [article.id],
+        })),
+        worthYourTime: [],
+        whatChanged: [],
+        uncertainty: [],
+      },
+    });
+
+    let opCounter = 0;
+    const ctx = await mountDigestPage(async (url, init) => {
+      if (url.pathname === '/api/article-state') {
+        const parsed = JSON.parse(String(init?.body || '{}')) as {
+          articleId: string;
+          action: string;
+        };
+        if (parsed.articleId === 'art-fail-save' && parsed.action === 'save') {
+          return Response.json({ error: 'Save rejected' }, { status: 400 });
+        }
+        return Response.json({
+          operationId: `op-${++opCounter}`,
+          changes: [{ changed: true }],
+        });
+      }
+      return Response.json(triageBriefing);
+    });
+    await ctx.flushUi();
+
+    const focusStoryAndPress = async (articleId: string, key: string) => {
+      const card = ctx.target.querySelector(
+        `section[aria-labelledby="start-here"] article[data-article-id="${articleId}"]`,
+      ) as HTMLElement | null;
+      expect(card).not.toBeNull();
+      card!.querySelector<HTMLElement>('[data-digest-primary-link]')?.focus();
+      ctx.pressShortcut(key);
+      await ctx.flushUi();
+    };
+
+    const getCachedArticle = async (articleId: string) => {
+      const cachedArticles = await getCachedArticles('reader');
+      return cachedArticles.find((article) => article.id === articleId);
+    };
+
+    // 1. thumbs_down must persist rejection & hide flags and NOT overwrite with thumbs_up
+    await focusStoryAndPress('art-dislike', 'x');
+    const cachedDisliked = await getCachedArticle('art-dislike');
+    expect(cachedDisliked).toMatchObject({
+      id: 'art-dislike',
+      thumbs_down: true,
+      rejected: true,
+      hidden: true,
+      hide_reason: 'rejected',
+      thumbs_up: false,
+    });
+
+    // 2. hide must persist manual_hide and NOT overwrite with thumbs_up
+    await focusStoryAndPress('art-hide', 'h');
+    const cachedHidden = await getCachedArticle('art-hide');
+    expect(cachedHidden).toMatchObject({
+      id: 'art-hide',
+      hidden: true,
+      hide_reason: 'manual_hide',
+      thumbs_up: false,
+    });
+
+    // 3. unsave must clear saved and NOT overwrite with thumbs_up
+    await focusStoryAndPress('art-unsave', 's');
+    const cachedUnsaved = await getCachedArticle('art-unsave');
+    expect(cachedUnsaved).toMatchObject({
+      id: 'art-unsave',
+      saved: false,
+      thumbs_up: false,
+    });
+
+    // 4. read then unread must toggle read flag without setting thumbs_up
+    await focusStoryAndPress('art-read', 'm');
+    expect(await getCachedArticle('art-read')).toMatchObject({
+      id: 'art-read',
+      read: true,
+      thumbs_up: false,
+    });
+    await focusStoryAndPress('art-read', 'm');
+    expect(await getCachedArticle('art-read')).toMatchObject({
+      id: 'art-read',
+      read: false,
+      thumbs_up: false,
+    });
+
+    // 5. unthumbs_up must clear thumbs_up and NOT overwrite it back to true
+    await focusStoryAndPress('art-unlike', 'l');
+    expect(await getCachedArticle('art-unlike')).toMatchObject({
+      id: 'art-unlike',
+      thumbs_up: false,
+    });
+
+    // 6. Failed online save must roll back optimistic saved: true using previousSnapshot.saved (false)
+    await focusStoryAndPress('art-fail-save', 's');
+    expect(await getCachedArticle('art-fail-save')).toMatchObject({
+      id: 'art-fail-save',
+      saved: false,
+      thumbs_up: false,
+    });
+
+    // 7. Offline undo fallback after online thumbs_down on a previously liked story
+    //    must use previousSnapshot to enqueue compensating 'thumbs_up' with pre-mutation snapshot
+    await focusStoryAndPress('art-offline-undo', 'x');
+    expect(await getCachedArticle('art-offline-undo')).toMatchObject({
+      id: 'art-offline-undo',
+      thumbs_down: true,
+      rejected: true,
+      hidden: true,
+      thumbs_up: false,
+    });
+
+    const undoToast = [...ctx.mod.getToasts()]
+      .reverse()
+      .find((t) => t.action?.label === 'Undo');
+    expect(undoToast).toBeDefined();
+
+    vi.stubGlobal('navigator', { onLine: false });
+    await undoToast!.action!.run();
+    await ctx.flushUi();
+
+    const outbox = await getOfflineMutations('reader');
+    const undoMutation = outbox.find(
+      (entry) => entry.articleId === 'art-offline-undo',
+    );
+    expect(undoMutation).toBeDefined();
+    expect(undoMutation?.type).toBe('thumbs_up');
+    expect(await getCachedArticle('art-offline-undo')).toMatchObject({
+      id: 'art-offline-undo',
+      thumbs_up: true,
+      thumbs_down: false,
+      rejected: false,
+      hidden: false,
+    });
 
     await ctx.unmountPage();
   });
