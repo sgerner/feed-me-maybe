@@ -19,6 +19,7 @@
     hasSyntheticOfflineFallback,
     shouldIgnoreStaleOfflineFallback,
   } from '#lib/offline/index.ts';
+  import { buildTokensSettingsHref } from '#lib/syndication.ts';
   import {
     buildCategorySearchHref,
     buildCategoryStreamHref,
@@ -67,6 +68,15 @@
   const isPageFallback = $derived(hasSyntheticOfflineFallback(pageData));
   const hasLiveSnapshot = $derived(activeSnapshotAt > 0);
   const currentSort = $derived<ArticleSort>(activeSort);
+  const categoryFeedTokensHref = $derived(
+    activeCategory
+      ? buildTokensSettingsHref({
+          stream: 'category',
+          category: activeCategory,
+          sort: currentSort !== 'newest' ? currentSort : null,
+        })
+      : '/settings/tokens',
+  );
   const loadMoreSearchParams = $derived.by(() => {
     const params: Record<string, string> = {
       snapshotAt: String(
@@ -221,6 +231,13 @@
     />
     {#snippet actions()}
       {#if activeCategory}
+        <a
+          href={categoryFeedTokensHref}
+          data-get-category-feed-url
+          class="btn preset-tonal no-underline"
+        >
+          Get feed URL
+        </a>
         <a href="/feeds" class="btn preset-tonal no-underline">
           Manage feeds
         </a>

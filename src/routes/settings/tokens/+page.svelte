@@ -4,9 +4,17 @@
   import { tick, untrack } from 'svelte';
   import { fly } from 'svelte/transition';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import {
+    clearSessionFeedToken,
+    readSessionFeedToken,
+    writeSessionFeedToken,
+  } from '#lib/client/feed-token-session.ts';
+  import { parseSavedArticleSort } from '#lib/constants/article-sort.ts';
+  import { OFFLINE_PRIVATE_DATA_CLEARED_EVENT } from '#lib/offline/index.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import {
     buildSyndicationUrl,
+    isValidFeedTokenSecret,
     normalizeSyndicationFormat,
     SYNDICATION_FORMAT_LABELS,
     type ReadTokenScope,
@@ -142,14 +150,26 @@
   const initialSearchIdParam = initialParams.get('searchId')?.trim() || '';
   const initialQueryParam = initialParams.get('q')?.trim() || '';
 
-  let builderStream = $state<SyndicationStreamKind>(
-    parseInitialStream(initialParams.get('stream')),
-  );
+  const initialStream = parseInitialStream(initialParams.get('stream'));
+  const initialUnreadParam = initialParams.get('unread') === '1';
+
+  let builderStream = $state<SyndicationStreamKind>(initialStream);
   let builderFormat = $state<SyndicationFormat>(
     normalizeSyndicationFormat(initialParams.get('format')) ?? 'rss',
   );
+  let builderSavedUnread = $state(
+    initialStream === 'saved' && initialUnreadParam,
+  );
+  let builderSavedSort = $state<'newest' | 'ranked' | 'oldest'>(
+    initialStream === 'saved'
+      ? parseSavedArticleSort(initialParams.get('sort'))
+      : 'newest',
+  );
   let builderCategory = $state(
     initialParams.get('category')?.trim() || initialCategories[0] || '',
+  );
+  let builderCategoryUnread = $state(
+    initialStream === 'category' && initialUnreadParam,
   );
   let builderCategorySort = $state<'newest' | 'ranked' | 'oldest'>(
     initialParams.get('sort') === 'ranked'
@@ -186,8 +206,41 @@
       ? initialParams.get('category')?.trim() || ''
       : '',
   );
-  let builderToken = $state('');
+  const builderBriefingFeedId =
+    initialParams.get('stream') === 'briefing'
+      ? initialParams.get('feedId')?.trim() || ''
+      : '';
+  let builderToken = $state(readSessionFeedToken());
   let copiedBuilderUrl = $state(false);
+  let isCreatingBuilderToken = $state(false);
+  let builderTokenError = $state('');
+
+  const hasAttachedToken = $derived(isValidFeedTokenSecret(builderToken));
+
+  $effect(() => {
+    if (typeof window === 'undefined') return;
+    if (!untrack(() => builderToken.trim())) {
+      const cached = readSessionFeedToken();
+      if (cached) {
+        builderToken = cached;
+      }
+    }
+    const handlePrivateDataCleared = () => {
+      builderToken = '';
+      revealedSecret = null;
+      revealedToken = null;
+    };
+    window.addEventListener(
+      OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
+      handlePrivateDataCleared,
+    );
+    return () => {
+      window.removeEventListener(
+        OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
+        handlePrivateDataCleared,
+      );
+    };
+  });
 
   const tokens = $derived<TokenRecord[]>(data.tokens ?? []);
   const categories = $derived<string[]>(data.categories ?? []);
@@ -200,6 +253,8 @@
       return buildSyndicationUrl(currentOrigin, {
         stream: 'saved',
         format: builderFormat,
+        unread: builderSavedUnread,
+        sort: builderSavedSort === 'newest' ? null : builderSavedSort,
         token: builderToken,
       });
     }
@@ -208,6 +263,7 @@
         stream: 'category',
         format: builderFormat,
         category: builderCategory.trim() || 'Tech',
+        unread: builderCategoryUnread,
         sort: builderCategorySort === 'newest' ? null : builderCategorySort,
         token: builderToken,
       });
@@ -234,6 +290,9 @@
       format: builderFormat,
       days: builderBriefingDays,
       category: builderBriefingCategory.trim() || null,
+      feedId: builderBriefingCategory.trim()
+        ? null
+        : builderBriefingFeedId.trim() || null,
       token: builderToken,
     });
   });
@@ -257,7 +316,10 @@
       return 'Enter a search query (previewing "is:saved").';
     }
     if (!builderToken.trim()) {
-      return 'Paste a read token secret above (or create a new token) to embed ?token= for external feed readers.';
+      return 'Click Create and attach feeds token or paste an existing fmm_ secret above before copying so external readers do not receive HTTP 401.';
+    }
+    if (!hasAttachedToken) {
+      return 'Enter a valid fmm_ read token secret or click Create and attach feeds token above.';
     }
     return '';
   });
@@ -350,6 +412,9 @@
       revealedToken = body.token;
       copiedSecret = false;
       builderToken = body.secret;
+      if (body.token.scope === 'feeds') {
+        writeSessionFeedToken(body.secret);
+      }
       tokenName = '';
       addToast(`Created token "${body.token.name}"`, 'success');
       await refreshAll();
@@ -362,6 +427,66 @@
       addToast(createError, 'error');
     } finally {
       isCreating = false;
+    }
+  }
+
+  function defaultBuilderTokenName(): string {
+    if (builderStream === 'category' && builderCategory.trim()) {
+      return `RSS Reader (${builderCategory.trim()})`.slice(0, 120);
+    }
+    if (builderStream === 'search') {
+      return 'RSS Reader (Search)';
+    }
+    if (builderStream === 'briefing') {
+      return 'RSS Reader (Briefing)';
+    }
+    return 'RSS Reader (Saved)';
+  }
+
+  async function handleCreateAndAttachFeedsToken() {
+    if (isCreatingBuilderToken) return;
+    isCreatingBuilderToken = true;
+    builderTokenError = '';
+
+    try {
+      const res = await fetchWithCsrf('/api/tokens', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: defaultBuilderTokenName(),
+          scope: 'feeds',
+        }),
+      });
+
+      const body = (await res.json().catch(() => ({}))) as {
+        token?: TokenRecord;
+        secret?: string;
+        error?: string;
+      };
+
+      if (!res.ok || !body.secret || !body.token) {
+        builderTokenError = body.error || 'Failed to create feeds token.';
+        addToast(builderTokenError, 'error');
+        return;
+      }
+
+      builderToken = body.secret;
+      writeSessionFeedToken(body.secret);
+      revealedSecret = body.secret;
+      revealedToken = body.token;
+      copiedSecret = false;
+      addToast(`Created and attached "${body.token.name}"`, 'success');
+      await refreshAll();
+      await tick();
+      document
+        .querySelector<HTMLButtonElement>('[data-copy-builder-feed-url]')
+        ?.focus();
+    } catch {
+      builderTokenError =
+        'Could not create feeds token. Check your connection and try again.';
+      addToast(builderTokenError, 'error');
+    } finally {
+      isCreatingBuilderToken = false;
     }
   }
 
@@ -383,6 +508,7 @@
   }
 
   async function handleCopyBuilderUrl() {
+    if (!hasAttachedToken) return;
     const ok = await copyTextToClipboard(generatedFeedUrl);
     if (ok) {
       copiedBuilderUrl = true;
@@ -435,10 +561,19 @@
         return;
       }
 
+      if (
+        revealedToken?.id === token.id ||
+        readSessionFeedToken().startsWith(token.tokenPrefix)
+      ) {
+        clearSessionFeedToken();
+      }
+      if (
+        builderToken.trim().startsWith(token.tokenPrefix) ||
+        (revealedToken?.id === token.id && builderToken === revealedSecret)
+      ) {
+        builderToken = '';
+      }
       if (revealedToken?.id === token.id) {
-        if (builderToken === revealedSecret) {
-          builderToken = '';
-        }
         revealedSecret = null;
         revealedToken = null;
       }
@@ -810,8 +945,44 @@
         </label>
       </div>
 
-      {#if builderStream === 'category'}
+      {#if builderStream === 'saved'}
         <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          <label class="label" for="builder-saved-filter">
+            <span class="mb-1 block text-xs font-medium text-surface-200">
+              Filter
+            </span>
+            <select
+              id="builder-saved-filter"
+              bind:value={
+                () => (builderSavedUnread ? 'unread' : 'all'),
+                (nextValue) => {
+                  builderSavedUnread = nextValue === 'unread';
+                }
+              }
+              class="select glass-input text-sm"
+            >
+              <option value="all">All saved articles</option>
+              <option value="unread">Unread saved only</option>
+            </select>
+          </label>
+
+          <label class="label" for="builder-saved-sort">
+            <span class="mb-1 block text-xs font-medium text-surface-200">
+              Order
+            </span>
+            <select
+              id="builder-saved-sort"
+              bind:value={builderSavedSort}
+              class="select glass-input text-sm"
+            >
+              <option value="newest">Newest saved first</option>
+              <option value="ranked">AI ranked</option>
+              <option value="oldest">Oldest saved first</option>
+            </select>
+          </label>
+        </div>
+      {:else if builderStream === 'category'}
+        <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
           <label class="label" for="builder-category">
             <span class="mb-1 block text-xs font-medium text-surface-200">
               Category
@@ -829,6 +1000,25 @@
                 <option value={category}></option>
               {/each}
             </datalist>
+          </label>
+
+          <label class="label" for="builder-category-filter">
+            <span class="mb-1 block text-xs font-medium text-surface-200">
+              Filter
+            </span>
+            <select
+              id="builder-category-filter"
+              bind:value={
+                () => (builderCategoryUnread ? 'unread' : 'all'),
+                (nextValue) => {
+                  builderCategoryUnread = nextValue === 'unread';
+                }
+              }
+              class="select glass-input text-sm"
+            >
+              <option value="all">All stories</option>
+              <option value="unread">Unread only</option>
+            </select>
           </label>
 
           <label class="label" for="builder-category-sort">
@@ -974,24 +1164,62 @@
         </div>
       {/if}
 
-      <label class="label" for="builder-token">
-        <span class="mb-1 block text-xs font-medium text-surface-200">
-          Read Token Secret (for RSS Reader <code>?token=</code> Auth)
-        </span>
-        <input
-          id="builder-token"
-          type="password"
-          bind:value={builderToken}
-          placeholder="fmm_…"
-          autocomplete="off"
-          class="input glass-input font-mono text-xs"
-        />
-        <span class="mt-1 block text-xs text-surface-400">
+      <div class="space-y-1.5">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <label
+            class="text-xs font-medium text-surface-200"
+            for="builder-token"
+          >
+            Read Token Secret (for RSS Reader <code>?token=</code> Auth)
+          </label>
+          <span
+            data-builder-token-status={hasAttachedToken
+              ? 'attached'
+              : 'required'}
+            class="rounded-full border px-2.5 py-0.5 text-[11px] font-semibold {hasAttachedToken
+              ? 'border-success-400/40 bg-success-500/15 text-success-200'
+              : 'border-warning-400/40 bg-warning-500/15 text-warning-200'}"
+          >
+            {hasAttachedToken
+              ? 'Token attached'
+              : 'Token required for external readers'}
+          </span>
+        </div>
+        <div class="flex flex-col gap-2 sm:flex-row sm:items-center">
+          <input
+            id="builder-token"
+            type="password"
+            bind:value={builderToken}
+            oninput={() => {
+              builderTokenError = '';
+            }}
+            placeholder="fmm_…"
+            autocomplete="off"
+            class="input glass-input flex-1 font-mono text-xs"
+          />
+          <button
+            type="button"
+            data-create-and-attach-token
+            class="btn preset-tonal-primary h-9 shrink-0 px-3.5 text-xs"
+            disabled={isCreatingBuilderToken}
+            onclick={() => void handleCreateAndAttachFeedsToken()}
+          >
+            {isCreatingBuilderToken
+              ? 'Creating feeds token…'
+              : 'Create and attach feeds token'}
+          </button>
+        </div>
+        {#if builderTokenError}
+          <p class="text-xs text-error-300" role="alert">
+            {builderTokenError}
+          </p>
+        {/if}
+        <span class="block text-xs text-surface-400">
           Query-string <code>?token=</code> authentication is accepted
           exclusively on <code>/syndication/*</code> routes so feed readers that cannot
           set HTTP headers can subscribe safely.
         </span>
-      </label>
+      </div>
 
       <div class="rounded-sm border border-white/10 bg-surface-950/60 p-3.5">
         <label
@@ -1012,14 +1240,22 @@
           />
           <button
             type="button"
+            data-copy-builder-feed-url
             class="btn preset-filled-primary-500 h-9 shrink-0 px-3.5 text-xs"
+            disabled={!hasAttachedToken}
             onclick={() => void handleCopyBuilderUrl()}
           >
             {copiedBuilderUrl ? 'Copied feed URL' : 'Copy feed URL'}
           </button>
         </div>
         {#if builderValidationHint}
-          <p class="mt-2 text-xs text-surface-400">{builderValidationHint}</p>
+          <p
+            class="mt-2 text-xs {hasAttachedToken
+              ? 'text-surface-400'
+              : 'text-warning-200'}"
+          >
+            {builderValidationHint}
+          </p>
         {/if}
       </div>
     </div>

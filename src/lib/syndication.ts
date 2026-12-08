@@ -5,6 +5,17 @@ export type SyndicationFormat = 'rss' | 'atom' | 'json';
 export type SyndicationStreamKind =
   'saved' | 'category' | 'search' | 'briefing';
 
+export const SESSION_FEED_TOKEN_STORAGE_KEY =
+  'feed-me-maybe:session-feed-token';
+
+export function isValidFeedTokenSecret(
+  value: string | null | undefined,
+): boolean {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  return /^fmm_\S+$/.test(trimmed);
+}
+
 export type SyndicationUrlOptions = {
   stream: SyndicationStreamKind;
   format?: SyndicationFormat;
@@ -13,6 +24,7 @@ export type SyndicationUrlOptions = {
   searchId?: string | null;
   query?: string | null;
   sort?: string | null;
+  unread?: boolean | null;
   days?: number | null;
   feedId?: string | null;
 };
@@ -61,12 +73,21 @@ function buildSyndicationPath(options: SyndicationUrlOptions): string {
       if (options.feedId?.trim()) {
         params.set('feedId', options.feedId.trim());
       }
+      if (options.unread) {
+        params.set('unread', '1');
+      }
+      if (options.sort?.trim() && options.sort.trim() !== 'newest') {
+        params.set('sort', options.sort.trim());
+      }
       break;
     }
     case 'category': {
       basePath = `/syndication/category.${format}`;
       if (options.category?.trim()) {
         params.set('category', options.category.trim());
+      }
+      if (options.unread) {
+        params.set('unread', '1');
       }
       if (options.sort?.trim()) {
         params.set('sort', options.sort.trim());
@@ -129,7 +150,9 @@ export function buildTokensSettingsHref(options: {
   searchId?: string | null;
   query?: string | null;
   sort?: string | null;
+  unread?: boolean | null;
   days?: number | null;
+  feedId?: string | null;
 }): string {
   const params = new URLSearchParams();
   if (options.stream) params.set('stream', options.stream);
@@ -137,10 +160,12 @@ export function buildTokensSettingsHref(options: {
   if (options.category?.trim()) params.set('category', options.category.trim());
   if (options.searchId?.trim()) params.set('searchId', options.searchId.trim());
   if (options.query?.trim()) params.set('q', options.query.trim());
+  if (options.unread) params.set('unread', '1');
   if (options.sort?.trim()) params.set('sort', options.sort.trim());
   if (typeof options.days === 'number' && Number.isInteger(options.days)) {
     params.set('days', String(options.days));
   }
+  if (options.feedId?.trim()) params.set('feedId', options.feedId.trim());
   const qs = params.toString();
   return qs ? `/settings/tokens?${qs}` : '/settings/tokens';
 }

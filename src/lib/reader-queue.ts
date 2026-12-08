@@ -4,6 +4,8 @@ import {
   type SearchFilters,
 } from '#lib/search-query.ts';
 
+import { SESSION_FEED_TOKEN_STORAGE_KEY } from '#lib/syndication.ts';
+
 export const READER_QUEUE_STORAGE_KEY = 'feed-me-maybe:reader-queue';
 export const SESSION_ARTICLE_SORT_STORAGE_KEY =
   'feed-me-maybe:session-article-sort';
@@ -99,6 +101,7 @@ export function clearReaderSessionState(
   try {
     target.removeItem(READER_QUEUE_STORAGE_KEY);
     target.removeItem(SESSION_ARTICLE_SORT_STORAGE_KEY);
+    target.removeItem(SESSION_FEED_TOKEN_STORAGE_KEY);
     const keysToRemove: string[] = [];
     for (let index = 0; index < target.length; index += 1) {
       const key = target.key(index);
