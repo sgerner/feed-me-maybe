@@ -5039,5 +5039,319 @@ describe('article enrichment', () => {
         summary: '',
       });
     }
+
+  it('marks mid-flight aborted ai_process runs as skipped and defers ready prompt_changed settlement until final attempt exhaustion', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    db.prepare(
+      "DELETE FROM app_settings WHERE key LIKE 'provider_cooldown_%'",
+    ).run();
+    const { enqueueAiBackfill, enqueueAiProcess, getJob, runDueJobs } =
+      await import('#lib/server/feed/job-queue.ts');
+    const runtime = await import('./runtime');
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, title, url, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-contract-align',
+      'Contract Align Feed',
+      'https://align.example/rss',
+      now,
+      now,
+    );
+
+    // 1. Mid-flight feed disable during executeJob completes with skipped: true,
+    //    and re-enabling the feed allows enqueueAiBackfill to queue the article again.
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, guid, title, url, summary, content, published_at, fetched_at, updated_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'art-midflight-disable',
+      'feed-contract-align',
+      'guid-midflight-disable',
+      'Mid-flight Disable Article',
+      'https://align.example/midflight-disable',
+      'Readable summary for mid-flight disable test.',
+      '<p>Readable article body for mid-flight disable test.</p>',
+      now,
+      now,
+      now,
+      now,
+    );
+
+    vi.mocked(runtime.getConfiguredAiClient).mockResolvedValueOnce({
+      analyzeArticleWithMeta: async () => {
+        db.prepare('UPDATE feeds SET enabled = 0 WHERE id = ?').run(
+          'feed-contract-align',
+        );
+        return {
+          analysis: {
+            summary: 'Should not commit while feed disabled',
+            topics: ['tech'],
+            relevanceScore: 0.7,
+            noveltyScore: 0.6,
+            qualityScore: 0.8,
+            signals: [],
+          },
+          model: 'test-model',
+          usage: { total_tokens: 42 },
+        };
+      },
+    } as never);
+
+    const disableJob = enqueueAiProcess('art-midflight-disable', {
+      feedId: 'feed-contract-align',
+      now,
+    })!;
+    await runDueJobs({ now: now + 10, maxJobs: 1, types: ['ai_process'] });
+
+    const settledDisableJob = getJob(disableJob.id);
+    expect(settledDisableJob?.status).toBe('completed');
+    expect(settledDisableJob?.result).toEqual({
+      articleId: 'art-midflight-disable',
+      processed: false,
+      skipped: true,
+    });
+    expect(
+      db
+        .prepare('SELECT 1 FROM article_ai_metadata WHERE article_id = ?')
+        .get('art-midflight-disable'),
+    ).toBeUndefined();
+
+    // Re-enable the feed: backfill must enqueue the article instead of treating it as tombstoned.
+    db.prepare('UPDATE feeds SET enabled = 1 WHERE id = ?').run(
+      'feed-contract-align',
+    );
+    expect(
+      enqueueAiBackfill({
+        now: now + 1_000,
+        limit: 5,
+        includeFailed: false,
+      }),
+    ).toBe(1);
+    const reQueuedJob = db
+      .prepare(
+        `SELECT status FROM jobs
+         WHERE type = 'ai_process' AND status = 'queued'
+           AND json_extract(payload, '$.articleId') = 'art-midflight-disable'`,
+      )
+      .get() as { status: string } | undefined;
+    expect(reQueuedJob?.status).toBe('queued');
+    db.prepare(
+      "DELETE FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'art-midflight-disable'",
+    ).run();
+    db.prepare("DELETE FROM articles WHERE id = 'art-midflight-disable'").run();
+
+    // 2. Attempt 1 of a retryable prompt_changed failure keeps processed_at NULL on a ready row,
+    //    and attempt 2 refreshes the summary even after the article is marked read during backoff.
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, guid, title, url, summary, content, read, saved, hidden, published_at, fetched_at, updated_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?)`,
+    ).run(
+      'art-mismatch-retry',
+      'feed-contract-align',
+      'guid-mismatch-retry',
+      'Retryable Mismatch Article',
+      'https://align.example/mismatch-retry',
+      'Initial teaser summary.',
+      '<p>Initial article content version 1.</p>',
+      now,
+      now,
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, analysis_error, processed_at, created_at)
+       VALUES ('meta-mismatch-retry', 'art-mismatch-retry', 'Old ready summary', 'ready', '', NULL, ?)`,
+    ).run(now);
+
+    vi.mocked(runtime.getConfiguredAiClient).mockResolvedValueOnce({
+      analyzeArticleWithMeta: async () => {
+        db.prepare(
+          'UPDATE articles SET content = ?, updated_at = ? WHERE id = ?',
+        ).run(
+          '<p>Upgraded full article content version 2.</p>',
+          now + 2_000,
+          'art-mismatch-retry',
+        );
+        return {
+          analysis: {
+            summary: 'Stale v1 summary',
+            topics: ['tech'],
+            relevanceScore: 0.7,
+            noveltyScore: 0.6,
+            qualityScore: 0.8,
+            signals: [],
+          },
+          model: 'test-model',
+          usage: { total_tokens: 50 },
+        };
+      },
+    } as never);
+
+    const retryJob = enqueueAiProcess('art-mismatch-retry', {
+      feedId: 'feed-contract-align',
+      now: now + 2_000,
+    })!;
+    await runDueJobs({ now: now + 2_100, maxJobs: 1, types: ['ai_process'] });
+
+    expect(getJob(retryJob.id)).toMatchObject({
+      status: 'queued',
+      attempts: 1,
+    });
+    const afterAttempt1 = db
+      .prepare(
+        "SELECT summary, analysis_status, analysis_error, processed_at FROM article_ai_metadata WHERE article_id = 'art-mismatch-retry'",
+      )
+      .get() as {
+      summary: string;
+      analysis_status: string;
+      analysis_error: string;
+      processed_at: number | null;
+    };
+    expect(afterAttempt1.summary).toBe('Old ready summary');
+    expect(afterAttempt1.analysis_status).toBe('ready');
+    expect(afterAttempt1.processed_at).toBeNull();
+    expect(afterAttempt1.analysis_error).toContain(
+      'Article content changed while AI analysis was running',
+    );
+
+    // User reads the article during retry backoff; attempt 2 must still refresh the summary.
+    db.prepare('UPDATE articles SET read = 1, read_at = ? WHERE id = ?').run(
+      now + 2_500,
+      'art-mismatch-retry',
+    );
+    vi.mocked(runtime.getConfiguredAiClient).mockResolvedValueOnce({
+      analyzeArticleWithMeta: async () => ({
+        analysis: {
+          summary: 'Refreshed v2 summary after read',
+          topics: ['tech'],
+          relevanceScore: 0.9,
+          noveltyScore: 0.8,
+          qualityScore: 0.9,
+          signals: [],
+        },
+        model: 'test-model',
+        usage: { total_tokens: 60 },
+      }),
+    } as never);
+
+    const nextRetryAt = getJob(retryJob.id)!.scheduledAt ?? now + 60_000;
+    await runDueJobs({
+      now: nextRetryAt + 100,
+      maxJobs: 1,
+      types: ['ai_process'],
+    });
+
+    expect(getJob(retryJob.id)?.status).toBe('completed');
+    const afterAttempt2 = db
+      .prepare(
+        "SELECT summary, analysis_status, analysis_error, processed_at FROM article_ai_metadata WHERE article_id = 'art-mismatch-retry'",
+      )
+      .get() as {
+      summary: string;
+      analysis_status: string;
+      analysis_error: string;
+      processed_at: number | null;
+    };
+    expect(afterAttempt2.summary).toBe('Refreshed v2 summary after read');
+    expect(afterAttempt2.analysis_status).toBe('ready');
+    expect(afterAttempt2.analysis_error).toBe('');
+    expect(afterAttempt2.processed_at).not.toBeNull();
+
+    // 3. Final attempt exhaustion of prompt_changed stamps processed_at and clears analysis_error.
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, guid, title, url, summary, content, published_at, fetched_at, updated_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'art-mismatch-exhaust',
+      'feed-contract-align',
+      'guid-mismatch-exhaust',
+      'Exhausted Mismatch Article',
+      'https://align.example/mismatch-exhaust',
+      'Initial summary.',
+      '<p>Initial body 0.</p>',
+      now,
+      now,
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, analysis_error, processed_at, created_at)
+       VALUES ('meta-mismatch-exhaust', 'art-mismatch-exhaust', 'Preserved ready summary', 'ready', '', NULL, ?)`,
+    ).run(now);
+
+    let mutationVersion = 0;
+    vi.mocked(runtime.getConfiguredAiClient).mockImplementation(
+      async () =>
+        ({
+          analyzeArticleWithMeta: async () => {
+            mutationVersion += 1;
+            db.prepare(
+              'UPDATE articles SET content = ?, updated_at = ? WHERE id = ?',
+            ).run(
+              `<p>Mutated body version ${mutationVersion}.</p>`,
+              now + 10_000 + mutationVersion * 100,
+              'art-mismatch-exhaust',
+            );
+            return {
+              analysis: {
+                summary: `Stale summary v${mutationVersion}`,
+                topics: ['tech'],
+                relevanceScore: 0.7,
+                noveltyScore: 0.6,
+                qualityScore: 0.8,
+                signals: [],
+              },
+              model: 'test-model',
+              usage: { total_tokens: 45 },
+            };
+          },
+        }) as never,
+    );
+
+    const exhaustJob = enqueueAiProcess('art-mismatch-exhaust', {
+      feedId: 'feed-contract-align',
+      now: now + 10_000,
+    })!;
+
+    // Attempts 1 and 2 leave processed_at NULL.
+    let runNow = now + 10_100;
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      await runDueJobs({ now: runNow, maxJobs: 1, types: ['ai_process'] });
+      const jobState = getJob(exhaustJob.id)!;
+      expect(jobState.status).toBe('queued');
+      expect(jobState.attempts).toBe(attempt);
+      expect(
+        db
+          .prepare(
+            "SELECT processed_at FROM article_ai_metadata WHERE article_id = 'art-mismatch-exhaust'",
+          )
+          .get(),
+      ).toEqual({ processed_at: null });
+      runNow = (jobState.scheduledAt ?? runNow + 60_000) + 100;
+    }
+
+    // Attempt 3 (final attempt) settles the ready row: stamps processed_at and clears analysis_error.
+    await runDueJobs({ now: runNow, maxJobs: 1, types: ['ai_process'] });
+    expect(getJob(exhaustJob.id)).toMatchObject({
+      status: 'failed',
+      attempts: 3,
+    });
+    const afterFinalAttempt = db
+      .prepare(
+        "SELECT summary, analysis_status, analysis_error, processed_at FROM article_ai_metadata WHERE article_id = 'art-mismatch-exhaust'",
+      )
+      .get() as {
+      summary: string;
+      analysis_status: string;
+      analysis_error: string;
+      processed_at: number | null;
+    };
+    expect(afterFinalAttempt.summary).toBe('Preserved ready summary');
+    expect(afterFinalAttempt.analysis_status).toBe('ready');
+    expect(afterFinalAttempt.analysis_error).toBe('');
+    expect(afterFinalAttempt.processed_at).not.toBeNull();
   });
 });
