@@ -1032,4 +1032,144 @@ describe('Reader speech controls, Settings sync, MediaSession, paragraph tap, au
     expect(document.activeElement).toBe(toggleBtn);
     expect(document.activeElement).not.toBe(document.body);
   });
+
+  it('reconciles paused storage sync, [ outline focus transfer, archive_url fragments, and safe cancel in cachedReader', async () => {
+    const env = installSpeechAndMediaEnv({ onLine: false });
+    pageState.page.url = new URL('http://localhost/saved');
+    pageState.page.data = {
+      userId: 'admin',
+      sessionId: 'sess-live',
+      feeds: [],
+      totalFeeds: 0,
+      pausedFeeds: 0,
+      feedCategories: [],
+      pinnedSearches: [],
+      globalSettings: { articleOpenMode: 'app', hideOnOpen: false },
+    };
+
+    const cachedRecord = {
+      id: 'cached-parity-1',
+      scope: 'admin',
+      key: 'admin\u0000cached-parity-1',
+      cacheVersion: 'v1',
+      cachedAt: 1000,
+      updatedAt: 1000,
+      url: 'https://example.com/original-post',
+      archive_url: 'https://archive.example.org/snapshot-42',
+      title: 'Offline Parity Verification',
+      feed_title: 'Parity Journal',
+      content:
+        '<h2 id="intro">Intro</h2><p id="p-1">First paragraph <a id="archive-frag-link" href="https://archive.example.org/snapshot-42#deep-dive">jump via archive</a>.</p><h2 id="deep-dive">Deep Dive</h2><p id="p-2">Second paragraph body.</p>',
+      read: false,
+      saved: true,
+      hidden: false,
+    };
+    offlineMocks.getCachedArticles.mockResolvedValue([cachedRecord]);
+
+    let openCachedArticleFn:
+      | ((
+          article: Record<string, unknown>,
+          options?: { origin?: string | null; autoStartSpeech?: boolean },
+        ) => Promise<void>)
+      | undefined;
+
+    const children = createRawSnippet(() => {
+      openCachedArticleFn = getContext('openCachedArticle');
+      return {
+        render: () => '<section id="saved-list">Saved Offline List</section>',
+      };
+    });
+
+    mounted = mount(Layout, {
+      target: domEnv.container,
+      props: {
+        data: pageState.page.data as never,
+        children,
+      },
+    });
+    flushSync();
+    await tick();
+
+    await openCachedArticleFn!(cachedRecord, { origin: '/saved' });
+    flushSync();
+    await tick();
+
+    const dialog = domEnv.container.querySelector<HTMLDialogElement>(
+      'dialog[aria-labelledby="offline-article-title"]',
+    )!;
+    expect(dialog.hasAttribute('open')).toBe(true);
+
+    // 1. Pressing `[` opens #cached-reader-outline-list and transfers focus into the outline link
+    const openOutlineEv = new KeyboardEvent('keydown', {
+      key: '[',
+      bubbles: true,
+      cancelable: true,
+    });
+    dialog.dispatchEvent(openOutlineEv);
+    expect(openOutlineEv.defaultPrevented).toBe(true);
+    flushSync();
+    await tick();
+
+    const outlineLinks = dialog.querySelectorAll<HTMLAnchorElement>(
+      '#cached-reader-outline-list a[href]',
+    );
+    expect(outlineLinks.length).toBe(2);
+    expect(document.activeElement).toBe(outlineLinks[0]);
+
+    // 2. Clicking a fragment link matching archive_url resolves and focuses the in-document heading
+    const archiveLink = dialog.querySelector<HTMLAnchorElement>(
+      '.prose-glass a[href*="archive.example.org"]',
+    )!;
+    expect(archiveLink).not.toBeNull();
+    const clickEv = new MouseEvent('click', {
+      bubbles: true,
+      cancelable: true,
+    });
+    Object.defineProperty(clickEv, 'button', { value: 0 });
+    archiveLink.dispatchEvent(clickEv);
+    expect(clickEv.defaultPrevented).toBe(true);
+    expect(document.activeElement?.textContent?.trim()).toBe('Deep Dive');
+
+    // 3. Paused offline speech cancels synthesis on cross-tab rate/voice storage update and resumes with new prefs
+    const toggleBtn = dialog.querySelector<HTMLButtonElement>(
+      'button[aria-label="Listen to offline article"]',
+    )!;
+    toggleBtn.click();
+    flushSync();
+    toggleBtn.click(); // Pause
+    flushSync();
+    expect(toggleBtn.textContent?.trim()).toBe('Resume');
+
+    env.speechSynthesis.cancel.mockClear();
+    env.localStorage.setItem('feed-me-maybe:speech-rate', '1.5');
+    env.localStorage.setItem('feed-me-maybe:speech-voice', 'voice.fr.thomas');
+    const storageEv = new Event('storage');
+    Object.defineProperty(storageEv, 'key', {
+      value: 'feed-me-maybe:speech-rate',
+    });
+    window.dispatchEvent(storageEv);
+    flushSync();
+
+    expect(env.speechSynthesis.cancel).toHaveBeenCalledTimes(1);
+
+    // Resuming restarts utterance with updated rate and voice
+    toggleBtn.click();
+    flushSync();
+    expect(env.utterances.at(-1)?.rate).toBe(1.5);
+    expect(env.utterances.at(-1)?.voice?.voiceURI).toBe('voice.fr.thomas');
+
+    // 4. Throwing speechSynthesis.cancel() during paused skip/rate/voice/storage updates does not crash
+    toggleBtn.click(); // Pause again
+    flushSync();
+    env.speechSynthesis.cancel.mockImplementationOnce(() => {
+      throw new Error('cancel failed');
+    });
+    const nextBlockBtn = dialog.querySelector<HTMLButtonElement>(
+      'button[aria-label="Next spoken block"]',
+    )!;
+    expect(() => {
+      nextBlockBtn.click();
+      flushSync();
+    }).not.toThrow();
+  });
 });

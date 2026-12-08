@@ -56,6 +56,7 @@ export type OfflineFeedFilter = 'all' | 'unread';
 export interface OfflineArticle {
   id: string;
   url: string;
+  archive_url?: string | null;
   external_url?: string | null;
   comments_url?: string | null;
   title: string;

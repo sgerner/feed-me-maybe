@@ -1601,3 +1601,101 @@ export function syncSelectElementValue(
     },
   };
 }
+
+export type StoredSpeechPreferences = {
+  rate: number;
+  preferredVoiceURI: string;
+  autoAdvance: boolean;
+};
+
+export function isSpeechPreferenceStorageEvent(
+  event?: Event | { key?: string | null } | null,
+): boolean {
+  if (!event || !('key' in event)) return true;
+  const key = (event as { key?: string | null }).key;
+  return (
+    key === null ||
+    key === SPEECH_RATE_STORAGE_KEY ||
+    key === SPEECH_VOICE_STORAGE_KEY ||
+    key === SPEECH_AUTO_ADVANCE_STORAGE_KEY
+  );
+}
+
+export function readStoredSpeechPreferences(): StoredSpeechPreferences {
+  return {
+    rate: readStoredSpeechRate(),
+    preferredVoiceURI: readStoredSpeechVoice(),
+    autoAdvance: readStoredSpeechAutoAdvance(),
+  };
+}
+
+export function cancelSpeechSynthesisSafely(
+  synth?: { cancel?: () => void } | null,
+): boolean {
+  const targetSynth =
+    synth !== undefined
+      ? synth
+      : typeof window !== 'undefined' && 'speechSynthesis' in window
+        ? window.speechSynthesis
+        : null;
+  if (!targetSynth || typeof targetSynth.cancel !== 'function') {
+    return false;
+  }
+  try {
+    targetSynth.cancel();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export type CreateReaderSpeechUtteranceOptions = {
+  text: string;
+  rate: number;
+  voices?: readonly SpeechSynthesisVoice[];
+  preferredVoiceURI?: string | null;
+  blockElement?: Pick<Element, 'closest'> | null;
+  articleLang?: string | null;
+  documentLang?: string | null;
+  navigatorLang?: string | null;
+};
+
+export type CreatedReaderSpeechUtterance = {
+  utterance: SpeechSynthesisUtterance;
+  voices: SpeechSynthesisVoice[];
+  chosenVoice: SpeechSynthesisVoice | null;
+};
+
+export function createReaderSpeechUtterance(
+  options: CreateReaderSpeechUtteranceOptions,
+): CreatedReaderSpeechUtterance {
+  const utterance = new SpeechSynthesisUtterance(options.text);
+  utterance.rate = options.rate;
+  const voices =
+    options.voices && options.voices.length > 0
+      ? [...options.voices]
+      : getAvailableSpeechVoices();
+  const langAttr =
+    options.blockElement?.closest?.('[lang]')?.getAttribute('lang') ?? null;
+  const documentLang =
+    options.documentLang !== undefined
+      ? options.documentLang
+      : typeof document !== 'undefined'
+        ? document.documentElement.lang
+        : null;
+  const chosenVoice = resolveSpeechVoice(voices, {
+    preferredVoiceURI: options.preferredVoiceURI,
+    blockLang: langAttr,
+    articleLang: options.articleLang ?? null,
+    documentLang,
+    navigatorLang: options.navigatorLang,
+  });
+  if (chosenVoice) {
+    utterance.voice = chosenVoice;
+  }
+  const effectiveLang = langAttr || chosenVoice?.lang || documentLang || '';
+  if (effectiveLang) {
+    utterance.lang = effectiveLang;
+  }
+  return { utterance, voices, chosenVoice };
+}
