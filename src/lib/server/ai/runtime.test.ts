@@ -650,4 +650,100 @@ describe('AI runtime configuration', () => {
     const manualClient = await getManualAiClient();
     expect(manualClient).not.toBeNull();
   });
+
+  it('forwards supportsTemperature, supportsStructuredOutput, and isReasoning from AiModel to createAiClient', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('./crypto');
+    const { getProvider } = await import('./models-dev');
+    const { getConfiguredAiClient } = await import('./runtime');
+    const db = getDb();
+    const now = Date.now();
+
+    vi.mocked(getProvider).mockImplementation((async (id: string) => {
+      if (id === 'openai') {
+        return {
+          id: 'openai',
+          name: 'OpenAI',
+          baseUrl: 'https://api.openai.com/v1',
+          requiredEnvVars: ['OPENAI_API_KEY'],
+          models: [
+            {
+              id: 'o3-mini',
+              name: 'o3-mini',
+              contextWindow: 200_000,
+              inputPrice: 1.1,
+              outputPrice: 4.4,
+              temperature: false,
+              structuredOutput: true,
+              reasoning: true,
+            },
+            {
+              id: 'gpt-no-json',
+              name: 'GPT No JSON',
+              contextWindow: 128_000,
+              inputPrice: 0.15,
+              outputPrice: 0.6,
+              temperature: true,
+              structuredOutput: false,
+              reasoning: false,
+            },
+          ],
+        };
+      }
+      return undefined;
+    }) as never);
+
+    const observedBodies: Array<Record<string, unknown>> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: unknown, init?: RequestInit) => {
+        observedBodies.push(JSON.parse(String(init?.body)));
+        return Response.json({
+          choices: [{ finish_reason: 'stop', message: { content: '{}' } }],
+        });
+      }),
+    );
+
+    const creds = encrypt(JSON.stringify({ OPENAI_API_KEY: 'sk-caps-test' }));
+    db.prepare(
+      'INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, NULL, 1, ?, ?)',
+    ).run(
+      'cfg-o3-mini',
+      'openai',
+      'o3-mini',
+      creds.encrypted,
+      creds.nonce,
+      now,
+      now,
+    );
+
+    const reasoningClient = await getConfiguredAiClient();
+    expect(reasoningClient).not.toBeNull();
+    await reasoningClient!.completeChat('sys', 'user', 512, { jsonMode: true });
+
+    expect(observedBodies[0]).toMatchObject({
+      model: 'o3-mini',
+      max_completion_tokens: 512,
+      reasoning_effort: 'low',
+      response_format: { type: 'json_object' },
+    });
+    expect(observedBodies[0]).not.toHaveProperty('max_tokens');
+    expect(observedBodies[0]).not.toHaveProperty('temperature');
+
+    db.prepare('UPDATE provider_configs SET model_id = ? WHERE id = ?').run(
+      'gpt-no-json',
+      'cfg-o3-mini',
+    );
+    const standardClient = await getConfiguredAiClient();
+    expect(standardClient).not.toBeNull();
+    await standardClient!.completeChat('sys', 'user', 512, { jsonMode: true });
+
+    expect(observedBodies[1]).toMatchObject({
+      model: 'gpt-no-json',
+      max_tokens: 512,
+      temperature: 0.1,
+    });
+    expect(observedBodies[1]).not.toHaveProperty('max_completion_tokens');
+    expect(observedBodies[1]).not.toHaveProperty('response_format');
+  });
 });

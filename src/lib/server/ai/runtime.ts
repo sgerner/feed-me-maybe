@@ -146,6 +146,8 @@ export async function getConfiguredAiClient(
     model: config.model_id,
     providerId: config.provider_id,
     supportsTemperature: modelInfo?.temperature !== false,
+    supportsStructuredOutput: modelInfo?.structuredOutput,
+    isReasoning: modelInfo?.reasoning,
     allowLoopback,
   });
 }
