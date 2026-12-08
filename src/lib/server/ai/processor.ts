@@ -2,12 +2,12 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { getDb } from '#lib/server/db/index.ts';
-import { getAiConfigRevision } from './config-revision';
+import { getAiConfigRevision } from './config-revision.ts';
 import {
   canAnalyzeExistingArticle,
   hasPreferenceModelAutoHide,
   settlePendingAiMetadataAsSkipped,
-} from './eligibility';
+} from './eligibility.ts';
 import {
   hashNormalizedPromptInput,
   hashNormalizedRankingInput,
@@ -18,15 +18,15 @@ import {
   recordPromptSnapshot,
   recordReadyRefreshFailureWatermark,
   serializePromptSnapshotModelScope,
-} from './prompt-snapshots';
-import * as aiRuntime from './runtime';
+} from './prompt-snapshots.ts';
+import * as aiRuntime from './runtime.ts';
 import {
   getConfiguredAiClient,
   getConfiguredAiModelScope,
   isAiProcessingConfigured,
-} from './runtime';
+} from './runtime.ts';
 import { broadcast } from '#lib/server/realtime.ts';
-import type { ArticleScore } from './types';
+import type { ArticleScore } from './types.ts';
 import {
   areNormalizedPromptInputsEqual,
   hasArticleAnalysisText,
@@ -35,7 +35,7 @@ import {
   normalizeArticleRankingInput,
   type NormalizedArticleAnalysisText,
   type NormalizedArticlePromptInput,
-} from './prompts';
+} from './prompts.ts';
 import { parseJsonTextArray, stripHtml } from '#lib/server/normalization.ts';
 import {
   applyPreferenceModelToArticle,
@@ -43,12 +43,12 @@ import {
 } from '#lib/server/preferences.ts';
 import { withScoreMutationContext } from '#lib/server/score-history.ts';
 import { markArticleForRankingRefresh } from '#lib/server/ranking-freshness.ts';
-import { isRankingProviderConfigured } from './jev';
+import { isRankingProviderConfigured } from './jev.ts';
 import {
   attachAiAttemptRequestIdentity,
   type AiAttemptRequestIdentity,
-} from './provider-error';
-import { redactBoundedSecrets } from './redact';
+} from './provider-error.ts';
+import { redactBoundedSecrets } from './redact.ts';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 

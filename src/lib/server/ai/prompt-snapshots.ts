@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { getDb } from '#lib/server/db/index.ts';
-import { getAiConfigRevision } from './config-revision';
+import { getAiConfigRevision } from './config-revision.ts';
 import {
   hasArticleAnalysisText,
   hashNormalizedPromptInput,
@@ -11,8 +11,8 @@ import {
   type NormalizedArticleRankingInput,
   type PromptEquivalenceInput,
   type RankingEquivalenceInput,
-} from './prompts';
-import * as aiRuntime from './runtime';
+} from './prompts.ts';
+import * as aiRuntime from './runtime.ts';
 
 export { hashNormalizedPromptInput, hashPromptEquivalenceInput };
 

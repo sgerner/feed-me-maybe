@@ -6,10 +6,10 @@ import {
   extractPendingRedirectUrlFromMetadata,
 } from '#lib/redirect-banner.ts';
 import { decodeHtmlEntities, decodeXmlBytes } from '#lib/utils/format.ts';
-import { redactSecrets } from './ai/redact';
-import { validateCssSelector } from './archive';
-import { getDb } from './db';
-import { isRedditUrl, normalizeRedditUrl } from './sources/reddit';
+import { redactSecrets } from './ai/redact.ts';
+import { validateCssSelector } from './archive.ts';
+import { getDb } from './db/index.ts';
+import { isRedditUrl, normalizeRedditUrl } from './sources/reddit.ts';
 import {
   CREDENTIALS_UNREADABLE_SUSPENDED_REASON,
   extractFeedUrlCredentials,
@@ -21,8 +21,8 @@ import {
   validateFeedAuthUsername,
   validateFeedCookieHeader,
   validateFeedUserAgent,
-} from './feed-auth';
-import { escapeBareAmpersands } from './feed/fetcher';
+} from './feed-auth.ts';
+import { escapeBareAmpersands } from './feed/fetcher.ts';
 import {
   cancelQueuedArticleWorkForFeeds,
   cancelQueuedCrawlWorkForFeeds,
@@ -35,8 +35,8 @@ import {
   stampLegacyCrawlJobSettingsForFeeds,
   type LegacyCrawlSettingsInput,
   type UnreadStubCrawlFeedEntry,
-} from './feed/job-queue';
-import { reconcileResumedFeeds } from './feed/resume';
+} from './feed/job-queue.ts';
+import { reconcileResumedFeeds } from './feed/resume.ts';
 import {
   cancelActiveFetchLogsForFeeds,
   extractSuspendedRedirectTargetUrl,
@@ -45,9 +45,9 @@ import {
   parseRedditSourceMetadata,
   registerNormalizedRedditFeed,
   serializeRedditSourceMetadata,
-} from './feed-management';
-import { isSameFeedAuthScope } from './feed-preview';
-import { normalizeExplicitFeedUriOrHandle } from './source-url';
+} from './feed-management.ts';
+import { isSameFeedAuthScope } from './feed-preview.ts';
+import { normalizeExplicitFeedUriOrHandle } from './source-url.ts';
 import { isArticleOpenMode } from '#lib/constants/article-open-modes.ts';
 import {
   BROWSER_USER_AGENT,
@@ -57,8 +57,8 @@ import {
   readResponseText,
   SafeFetchError,
   validatePublicUrl,
-} from './network';
-import { wakePoller } from './poller';
+} from './network.ts';
+import { wakePoller } from './poller.ts';
 import crypto from 'node:crypto';
 
 type OpmlExportFeedRow = {

@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { getDb, registerDbFunctions } from './index';
+import { getDb, registerDbFunctions } from './index.ts';
 import { refreshTrackedPromptSnapshotForEquivalentChurn } from '#lib/server/ai/prompt-snapshots.ts';
 import {
   coerceText,

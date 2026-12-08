@@ -1,5 +1,5 @@
 import { stripHtml } from '#lib/server/normalization.ts';
-import { sanitizeOutboundUrl } from './redact';
+import { sanitizeOutboundUrl } from './redact.ts';
 
 export type WeeklyDigestArticleContext = {
   id: string;

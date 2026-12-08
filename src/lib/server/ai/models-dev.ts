@@ -3,7 +3,7 @@ import {
   MAX_JSON_RESPONSE_BYTES,
   readResponseText,
 } from '#lib/server/network.ts';
-import type { AiProvider, AiModel } from './types';
+import type { AiProvider, AiModel } from './types.ts';
 
 const MODELS_DEV_URL = 'https://models.dev/api.json';
 const CACHE_TTL = 1000 * 60 * 60; // 1 hour

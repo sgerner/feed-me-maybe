@@ -2,8 +2,8 @@ import { mkdtempSync, rmSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
-import { closeDb, getDb } from './index';
-import { initializeDatabase } from './migrate';
+import { closeDb, getDb } from './index.ts';
+import { initializeDatabase } from './migrate.ts';
 
 export type TestDbHandle = {
   db: Database.Database;

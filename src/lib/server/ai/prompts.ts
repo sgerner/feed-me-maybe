@@ -4,7 +4,7 @@ import {
   stripHtml,
   stripHtmlPrefix,
 } from '#lib/server/normalization.ts';
-import type { ArticleAnalysisInput } from './types';
+import type { ArticleAnalysisInput } from './types.ts';
 
 export const ARTICLE_ANALYSIS_SIGNAL_TAGS = [
   'official_announcement',

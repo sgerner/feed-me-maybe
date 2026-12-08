@@ -1,4 +1,4 @@
-import type { DecisionState } from './decision-input';
+import type { DecisionState } from './decision-input.ts';
 
 export type PreferenceInputTransformOptions = {
   stripTypePrefix?: boolean;

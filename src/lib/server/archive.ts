@@ -21,7 +21,7 @@ import {
   stripHtmlComments,
   toAsciiLowerCase,
 } from '#lib/utils/format.ts';
-import * as fetcherModule from './feed/fetcher';
+import * as fetcherModule from './feed/fetcher.ts';
 import { isSameHttpOrigin } from '#lib/server/feed-auth.ts';
 import {
   BROWSER_USER_AGENT,
@@ -30,8 +30,8 @@ import {
   assertPublicNetworkUrl,
   fetchSafe,
   readResponseText,
-} from './network';
-import { stripHtml } from './normalization';
+} from './network.ts';
+import { stripHtml } from './normalization.ts';
 import {
   PublisherFetchError,
   capturePublisherFetchFailure,
@@ -40,7 +40,7 @@ import {
   recordPublisherFailure,
   type PublisherFetchFailure,
   type PublisherFetchFailureReason,
-} from './publisher-fetch-context';
+} from './publisher-fetch-context.ts';
 
 const ARCHIVE_MIRRORS = [
   'https://archive.is',

@@ -1,8 +1,10 @@
+import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -681,6 +683,197 @@ describe('TypeScript runtime program boundaries', () => {
       'reddit-proxy/index.d.ts',
       'reddit-proxy/index.js',
     ]);
+  }, 30_000);
+
+  it('enforces NodeNext resolution with explicit extensions across scripts and non-test server modules', () => {
+    const scriptsConfigRaw = JSON.parse(
+      readFileSync(path.join(repoRoot, 'tsconfig.scripts.json'), 'utf8'),
+    ) as {
+      compilerOptions?: {
+        module?: string;
+        moduleResolution?: string;
+        allowImportingTsExtensions?: boolean;
+      };
+    };
+    expect(scriptsConfigRaw.compilerOptions?.module).toBe('NodeNext');
+    expect(scriptsConfigRaw.compilerOptions?.moduleResolution).toBe('NodeNext');
+    expect(scriptsConfigRaw.compilerOptions?.allowImportingTsExtensions).toBe(
+      true,
+    );
+
+    const configPath = path.join(repoRoot, 'tsconfig.scripts.json');
+    const readResult = ts.readConfigFile(configPath, ts.sys.readFile);
+    expect(readResult.error).toBeUndefined();
+    const parsed = ts.parseJsonConfigFileContent(
+      readResult.config,
+      ts.sys,
+      repoRoot,
+      undefined,
+      configPath,
+    );
+    expect(parsed.errors).toEqual([]);
+
+    const preferenceInputPath = path
+      .join(repoRoot, 'src/lib/server/ai/preference-input.ts')
+      .replaceAll('\\', '/');
+    const originalPreferenceInput = readFileSync(preferenceInputPath, 'utf8');
+    const extensionlessPreferenceInput = originalPreferenceInput.replace(
+      "'./decision-input.ts'",
+      "'./decision-input'",
+    );
+    expect(extensionlessPreferenceInput).not.toBe(originalPreferenceInput);
+
+    const overrideHost = ts.createCompilerHost(parsed.options);
+    const originalGetSourceFile = overrideHost.getSourceFile.bind(overrideHost);
+    overrideHost.getSourceFile = (
+      fileName,
+      languageVersionOrOptions,
+      onError,
+      shouldCreateNewSourceFile,
+    ) => {
+      if (fileName.replaceAll('\\', '/') === preferenceInputPath) {
+        return ts.createSourceFile(
+          fileName,
+          extensionlessPreferenceInput,
+          languageVersionOrOptions,
+          true,
+        );
+      }
+      if (shouldCreateNewSourceFile) {
+        return originalGetSourceFile(
+          fileName,
+          languageVersionOrOptions,
+          onError,
+          shouldCreateNewSourceFile,
+        );
+      }
+      const cacheKey =
+        typeof languageVersionOrOptions === 'number'
+          ? `${fileName}::${languageVersionOrOptions}`
+          : `${fileName}::${languageVersionOrOptions.languageVersion}::${languageVersionOrOptions.impliedNodeFormat ?? ''}`;
+      if (sourceFileCache.has(cacheKey)) {
+        return sourceFileCache.get(cacheKey);
+      }
+      const sourceFile = originalGetSourceFile(
+        fileName,
+        languageVersionOrOptions,
+        onError,
+        shouldCreateNewSourceFile,
+      );
+      sourceFileCache.set(cacheKey, sourceFile);
+      return sourceFile;
+    };
+
+    const overrideProgram = ts.createProgram({
+      rootNames: parsed.fileNames,
+      options: parsed.options,
+      host: overrideHost,
+    });
+    const overrideSourceFile =
+      overrideProgram.getSourceFile(preferenceInputPath);
+    expect(overrideSourceFile).toBeDefined();
+    const overrideDiagnostics = ts.getPreEmitDiagnostics(
+      overrideProgram,
+      overrideSourceFile,
+    );
+    expect(overrideDiagnostics.map((diag) => diag.code)).toContain(2835);
+
+    const collectSourceFiles = (dir: string): string[] => {
+      const results: string[] = [];
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const fullPath = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          results.push(...collectSourceFiles(fullPath));
+        } else if (
+          /\.(?:ts|js|mjs)$/.test(entry.name) &&
+          !/\.(?:test|spec)\.(?:ts|js|mjs)$/.test(entry.name)
+        ) {
+          results.push(fullPath);
+        }
+      }
+      return results;
+    };
+
+    const missingExtensions: string[] = [];
+    const scannedFiles = [
+      ...collectSourceFiles(path.join(repoRoot, 'scripts')),
+      ...collectSourceFiles(path.join(repoRoot, 'src/lib/server')),
+    ];
+    for (const filePath of scannedFiles) {
+      const relPath = path.relative(repoRoot, filePath).replaceAll('\\', '/');
+      const sourceText = readFileSync(filePath, 'utf8');
+      const sourceFile = ts.createSourceFile(
+        filePath,
+        sourceText,
+        ts.ScriptTarget.Latest,
+        true,
+      );
+      const visit = (node: ts.Node): void => {
+        let specifier: ts.StringLiteral | null = null;
+        if (
+          (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
+          node.moduleSpecifier &&
+          ts.isStringLiteral(node.moduleSpecifier)
+        ) {
+          specifier = node.moduleSpecifier;
+        } else if (
+          ts.isCallExpression(node) &&
+          node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+          node.arguments.length === 1 &&
+          ts.isStringLiteral(node.arguments[0])
+        ) {
+          specifier = node.arguments[0];
+        }
+        if (specifier) {
+          const text = specifier.text;
+          if (
+            (text.startsWith('./') ||
+              text.startsWith('../') ||
+              text.startsWith('#lib/')) &&
+            !/\.(?:ts|mts|js|mjs|cjs|json)$/.test(text)
+          ) {
+            const { line } = sourceFile.getLineAndCharacterOfPosition(
+              specifier.getStart(sourceFile),
+            );
+            missingExtensions.push(`${relPath}:${line + 1} -> ${text}`);
+          }
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(sourceFile);
+    }
+    expect(missingExtensions).toEqual([]);
+
+    const cliProbeOutput = execFileSync(
+      process.execPath,
+      [
+        '--experimental-strip-types',
+        '--input-type=module',
+        '-e',
+        [
+          "const auditProd = await import('./scripts/audit-prod.ts');",
+          "const bundledPackages = await import('./scripts/bundled-packages.ts');",
+          "const checkDeclarations = await import('./scripts/check-declarations.ts');",
+          "const checkWatch = await import('./scripts/check-watch.ts');",
+          'console.log(JSON.stringify({',
+          "  auditProd: typeof auditProd.buildProductionAuditSet === 'function',",
+          "  bundledPackages: typeof bundledPackages.resolveLockfilePackagePath === 'function',",
+          "  checkDeclarations: typeof checkDeclarations.checkDeclarations === 'function',",
+          "  checkWatch: typeof checkWatch.runCheckWatch === 'function',",
+          '}));',
+        ].join('\n'),
+      ],
+      {
+        cwd: repoRoot,
+        encoding: 'utf8',
+      },
+    );
+    expect(JSON.parse(cliProbeOutput.trim())).toEqual({
+      auditProd: true,
+      bundledPackages: true,
+      checkDeclarations: true,
+      checkWatch: true,
+    });
   }, 30_000);
 });
 
