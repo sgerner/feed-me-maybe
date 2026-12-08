@@ -2939,11 +2939,32 @@
             ? data.articleStates
             : undefined,
           snapshotAt: effectiveSnapshotAt,
+          minIncomingFetchedAt:
+            isDeltaRequest && deltaWatermark !== null
+              ? deltaWatermark
+              : undefined,
           focusedIndex,
           preserveFocusedArticle,
+          ...(matchesArticleFilter
+            ? {
+                shouldEvictArticle: (updated: Article) =>
+                  !matchesArticleFilter(updated),
+              }
+            : {
+                evictionOptions: {
+                  unreadOnly: isUnreadOnlyView,
+                  savedOnly,
+                  historyOnly: isHistoryView,
+                  feedbackMode,
+                  allowHidden: allowHiddenInStream,
+                  removeOnUnsave: Boolean(savedOnly || removeOnUnsave),
+                  removeOnRestore,
+                  keepHiddenCards,
+                },
+              }),
         });
 
-        if (merged.newArticles.length > 0) {
+        if (merged.newArticles.length > 0 || merged.evictedIds.length > 0) {
           for (const id of merged.addedAfterSnapshot) {
             liveOnlyArticleIds.add(id);
           }
@@ -2951,10 +2972,26 @@
             onLiveArticlesAdded?.(merged.addedAfterSnapshot);
           }
 
+          let snapshotDelta = 0;
+          if (merged.evictedIds.length > 0) {
+            const evictedSet = new Set(merged.evictedIds);
+            for (const prev of articles) {
+              if (!evictedSet.has(prev.id)) continue;
+              if (liveOnlyArticleIds.has(prev.id)) {
+                onLiveArticleVisibilityChanged?.(prev.id, false);
+              } else if (!prev.local_only) {
+                snapshotDelta -= 1;
+              }
+            }
+          }
+
           const previousScrollTop = scrollContainerEl?.scrollTop ?? 0;
           const previousScrollHeight = scrollContainerEl?.scrollHeight ?? 0;
           focusedIndex = merged.focusedIndex;
           articles = merged.articles;
+          if (snapshotDelta !== 0) {
+            onSnapshotCountDelta?.(snapshotDelta);
+          }
           writeReaderQueue();
           await tick();
 
@@ -2971,9 +3008,11 @@
             ) {
               armOverflowFocusScrollGuard();
             }
-            scrollContainerEl.scrollTop =
+            scrollContainerEl.scrollTop = Math.max(
+              0,
               previousScrollTop +
-              (scrollContainerEl.scrollHeight - previousScrollHeight);
+                (scrollContainerEl.scrollHeight - previousScrollHeight),
+            );
           }
         } else if (merged.updatedIds.length > 0) {
           articles = merged.articles;

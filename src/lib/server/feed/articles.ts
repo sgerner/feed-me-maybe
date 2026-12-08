@@ -544,9 +544,11 @@ export function getFeedArticles(
       FeedArticleRow & { _cursor_score: number; _cursor_ts: number }
     >;
   } else {
-    const useSnapshotRetention = Boolean(
-      decodedCursor || offset > 0 || (options.excludeIds?.length ?? 0) > 0,
-    );
+    const useSnapshotRetention =
+      explicitAfterSnapshotAt === undefined &&
+      Boolean(
+        decodedCursor || offset > 0 || (options.excludeIds?.length ?? 0) > 0,
+      );
     const rankedPreWhere: string[] = [];
     const rankedPreParams: Array<string | number> = [];
 
@@ -589,7 +591,10 @@ export function getFeedArticles(
     } else {
       rankedPreWhere.push(...filterWhere);
       rankedPreParams.push(...filterParams);
-      if (explicitSnapshotAt === undefined) {
+      if (
+        explicitAfterSnapshotAt === undefined &&
+        explicitSnapshotAt === undefined
+      ) {
         rankedPreWhere.push('a.fetched_at <= ?');
         rankedPreParams.push(cursorSnapshotAt);
       }

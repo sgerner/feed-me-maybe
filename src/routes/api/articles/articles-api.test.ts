@@ -195,6 +195,90 @@ describe('GET /api/articles delta reconciliation and stateIds sync', () => {
     ]);
   });
 
+  it('guards ranked single-feed delta queries with afterSnapshotAt when excludeIds is non-empty', async () => {
+    const db = getDb();
+    const insertArticle = db.prepare(`
+      INSERT INTO articles (
+        id, feed_id, guid, url, title, summary,
+        published_at, fetched_at,
+        read, read_at, saved, hidden, thumbs_up, boosted, thumbs_down, rejected, cleared_at,
+        heuristic_score, combined_score, created_at, updated_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1000, 1000)
+    `);
+
+    insertArticle.run(
+      'pre-3',
+      'feed-1',
+      'guid-pre-3',
+      'https://one.example.com/pre-3',
+      'Pre Snapshot High-Ranked Story',
+      'Summary pre 3',
+      950,
+      950,
+      0,
+      null,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      null,
+      0.95,
+      0.99,
+    );
+    insertArticle.run(
+      'post-3',
+      'feed-1',
+      'guid-post-3',
+      'https://one.example.com/post-3',
+      'Post Snapshot Feed One Story Two',
+      'Summary post 3',
+      1_800,
+      1_800,
+      0,
+      null,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      null,
+      0.5,
+      0.6,
+    );
+
+    const rankedRes = await callGet(
+      '?feedId=feed-1&sort=ranked&afterSnapshotAt=1000&excludeIds=post-1&stateIds=pre-1,pre-3',
+    );
+    expect(rankedRes.status).toBe(200);
+    const rankedBody = (await rankedRes.json()) as {
+      articles: Array<{ id: string; fetched_at: number }>;
+      nextCursor: string | null;
+      articleStates: Array<{ id: string }>;
+    };
+    expect(rankedBody.articles.map((a) => a.id)).toEqual(['post-3']);
+    expect(rankedBody.articles.every((a) => a.fetched_at > 1_000)).toBe(true);
+    expect(rankedBody.nextCursor).toBeNull();
+    expect(rankedBody.articleStates.map((s) => s.id).sort()).toEqual([
+      'pre-1',
+      'pre-3',
+    ]);
+
+    const allExcludedRes = await callGet(
+      '?feedId=feed-1&sort=ranked&unread=1&afterSnapshotAt=1000&excludeIds=post-1,post-3',
+    );
+    expect(allExcludedRes.status).toBe(200);
+    const allExcludedBody = (await allExcludedRes.json()) as {
+      articles: Array<{ id: string }>;
+      nextCursor: string | null;
+    };
+    expect(allExcludedBody.articles).toEqual([]);
+    expect(allExcludedBody.nextCursor).toBeNull();
+  });
+
   it('supports stateOnly=1 and rejects malformed afterSnapshotAt or cursor combinations', async () => {
     const stateOnlyRes = await callGet('?stateOnly=1&stateIds=pre-1');
     expect(stateOnlyRes.status).toBe(200);

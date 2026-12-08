@@ -1592,9 +1592,9 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
     const renderedIds = Array.from(
       env.container.querySelectorAll('article[data-article-id]'),
     ).map((el) => el.getAttribute('data-article-id'));
-    expect(renderedIds).toEqual(['wake-new-1', 'p1-art-1', 'p2-art-26']);
+    expect(renderedIds).toEqual(['wake-new-1', 'p1-art-1']);
 
-    // Existing card p1-art-1 synced saved=true & thumbs_up=true in place, and p2-art-26 remained stationary without unmounting
+    // Existing card p1-art-1 synced saved=true & thumbs_up=true in place, while newly hidden p2-art-26 was evicted from the active stream
     expect(
       env.container.querySelector(
         '#article-p1-art-1 button[aria-label="Save Page One Story"][aria-pressed="true"]',
@@ -1605,11 +1605,7 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
         '#article-p1-art-1 button[aria-label="Like Page One Story"][aria-pressed="true"]',
       ),
     ).toBeTruthy();
-    expect(
-      env.container.querySelector(
-        '#article-p2-art-26 button[aria-label="Restore Page Two Loaded Story"]',
-      ),
-    ).toBeTruthy();
+    expect(env.container.querySelector('#article-p2-art-26')).toBeNull();
 
     // 3. online and feed-me-maybe:sse-reconnected also use incremental fetchLiveArticles after cooldown and pass excludeIds=wake-new-1
     const baseTime = Date.now();
@@ -1626,9 +1622,7 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
       'http://localhost',
     );
     expect(secondUrl.searchParams.get('excludeIds')).toBe('wake-new-1');
-    expect(secondUrl.searchParams.get('stateIds')).toBe(
-      'wake-new-1,p1-art-1,p2-art-26',
-    );
+    expect(secondUrl.searchParams.get('stateIds')).toBe('wake-new-1,p1-art-1');
 
     nowSpy.mockReturnValue(baseTime + 25_000);
     fetchMock.mockResolvedValueOnce(
@@ -1963,5 +1957,187 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
     fireTouch('touchend', 122, 210);
     await tick();
     expect(onSync).toHaveBeenCalledTimes(1);
+  });
+
+  it('evicts disqualified cards on live delta sync, updates snapshot and live visibility callbacks, refreshes reader queue, and ignores pre-watermark delta items', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    Object.defineProperty(env.document, 'visibilityState', {
+      configurable: true,
+      get: () => 'visible',
+    });
+
+    const onSnapshotCountDelta = vi.fn();
+    const onLiveArticlesAdded = vi.fn();
+    const onLiveArticleVisibilityChanged = vi.fn();
+
+    mounted = mount(ArticleList, {
+      target: env.container,
+      props: {
+        articles: [
+          {
+            id: 'snap-1',
+            feed_id: 'feed-1',
+            feed_title: 'Systems Daily',
+            title: 'Snapshot Story One',
+            url: 'https://publisher.example.com/snap-1',
+            fetched_at: 1_400_000,
+            read: false,
+            saved: false,
+            hidden: false,
+            thumbs_up: false,
+            thumbs_down: false,
+          },
+          {
+            id: 'snap-2',
+            feed_id: 'feed-1',
+            feed_title: 'Systems Daily',
+            title: 'Snapshot Story Two',
+            url: 'https://publisher.example.com/snap-2',
+            fetched_at: 1_300_000,
+            read: false,
+            saved: false,
+            hidden: false,
+            thumbs_up: false,
+            thumbs_down: false,
+          },
+        ],
+        unreadOnly: true,
+        liveUpdates: true,
+        loadMoreSearchParams: {
+          sort: 'ranked',
+          unread: '1',
+          snapshotAt: '1500000',
+        },
+        onSnapshotCountDelta,
+        onLiveArticlesAdded,
+        onLiveArticleVisibilityChanged,
+      },
+    });
+    flushSync();
+
+    // 1. First wake sync adds a post-watermark live card, ignores a stale pre-watermark card, and evicts snap-1 because it became read in unreadOnly view
+    fetchMock.mockResolvedValueOnce(
+      Response.json({
+        articles: [
+          {
+            id: 'live-1',
+            feed_id: 'feed-1',
+            feed_title: 'Systems Daily',
+            title: 'Fresh Post Watermark Story',
+            url: 'https://publisher.example.com/live-1',
+            fetched_at: 1_600_000,
+            read: false,
+            saved: false,
+            hidden: false,
+          },
+          {
+            id: 'stale-pre-watermark',
+            feed_id: 'feed-1',
+            feed_title: 'Systems Daily',
+            title: 'Stale Pre Watermark Story',
+            url: 'https://publisher.example.com/stale',
+            fetched_at: 1_450_000,
+            read: false,
+            saved: false,
+            hidden: false,
+          },
+        ],
+        articleStates: [
+          {
+            id: 'snap-1',
+            read: 1,
+            saved: 0,
+            hidden: 0,
+            thumbs_down: 0,
+            rejected: 0,
+          },
+          {
+            id: 'snap-2',
+            read: 0,
+            saved: 0,
+            hidden: 0,
+            thumbs_down: 0,
+            rejected: 0,
+          },
+        ],
+      }),
+    );
+
+    env.document.dispatchEvent(new env.window.Event('visibilitychange'));
+    await vi.waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+    await vi.waitFor(() => {
+      expect(onSnapshotCountDelta).toHaveBeenCalledWith(-1);
+    });
+    await tick();
+    flushSync();
+
+    expect(onLiveArticlesAdded).toHaveBeenCalledWith(['live-1']);
+    expect(
+      Array.from(
+        env.container.querySelectorAll('article[data-article-id]'),
+      ).map((el) => el.getAttribute('data-article-id')),
+    ).toEqual(['live-1', 'snap-2']);
+
+    const firstQueue = JSON.parse(
+      env.window.sessionStorage.getItem(READER_QUEUE_STORAGE_KEY) ?? '{}',
+    ) as { ids?: string[] };
+    expect(firstQueue.ids).toEqual(['live-1', 'snap-2']);
+
+    // 2. Second wake sync (state-only eviction) clears live-1 and hides snap-2
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 10_000);
+    fetchMock.mockResolvedValueOnce(
+      Response.json({
+        articles: [],
+        articleStates: [
+          {
+            id: 'live-1',
+            read: 0,
+            saved: 0,
+            hidden: 1,
+            hide_reason: 'cleared',
+            thumbs_down: 0,
+            rejected: 0,
+          },
+          {
+            id: 'snap-2',
+            read: 0,
+            saved: 0,
+            hidden: 1,
+            hide_reason: 'manual',
+            thumbs_down: 0,
+            rejected: 0,
+          },
+        ],
+      }),
+    );
+
+    env.window.dispatchEvent(new env.window.Event('online'));
+    await vi.waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+    await vi.waitFor(() => {
+      expect(onLiveArticleVisibilityChanged).toHaveBeenCalledWith(
+        'live-1',
+        false,
+      );
+    });
+    await tick();
+    flushSync();
+
+    expect(onSnapshotCountDelta).toHaveBeenCalledTimes(2);
+    expect(onSnapshotCountDelta).toHaveBeenLastCalledWith(-1);
+    expect(
+      env.container.querySelectorAll('article[data-article-id]'),
+    ).toHaveLength(0);
+
+    const secondQueue = JSON.parse(
+      env.window.sessionStorage.getItem(READER_QUEUE_STORAGE_KEY) ?? '{}',
+    ) as { ids?: string[] };
+    expect(secondQueue.ids).toEqual([]);
+
+    nowSpy.mockRestore();
   });
 });

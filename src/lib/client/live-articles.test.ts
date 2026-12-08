@@ -268,6 +268,253 @@ describe('live article merging', () => {
 
     expect(result.articles).toBe(existing);
     expect(result.updatedIds).toEqual([]);
+    expect(result.evictedIds).toEqual([]);
+  });
+
+  it('ignores incoming delta articles at or below minIncomingFetchedAt while syncing mounted duplicates', () => {
+    const existing = [
+      { id: 'a-2', fetched_at: 1000, read: 0, saved: 0 },
+      { id: 'a-1', fetched_at: 900, read: 0, saved: 0 },
+    ];
+    const result = mergeLiveArticles({
+      existingArticles: existing,
+      incomingArticles: [
+        { id: 'a-new', fetched_at: 1200, read: 0, saved: 0 },
+        { id: 'a-at-watermark', fetched_at: 1000, read: 0, saved: 0 },
+        { id: 'a-stale', fetched_at: 800, read: 0, saved: 0 },
+        { id: 'a-2', fetched_at: 1000, read: 0, saved: 1 },
+      ],
+      snapshotAt: 1000,
+      minIncomingFetchedAt: 1000,
+      focusedIndex: 0,
+      preserveFocusedArticle: true,
+    });
+
+    expect(result.articles.map((a) => a.id)).toEqual(['a-new', 'a-2', 'a-1']);
+    expect(result.newArticles.map((a) => a.id)).toEqual(['a-new']);
+    expect(result.addedAfterSnapshot).toEqual(['a-new']);
+    expect(result.updatedIds).toEqual(['a-2']);
+    expect(result.articles[1]).toMatchObject({ id: 'a-2', saved: 1 });
+    expect(result.articles[2]).toBe(existing[1]);
+    expect(result.focusedIndex).toBe(1);
+  });
+
+  it('evicts newly hidden, rejected, thumbs-downed, and cleared cards in active streams while retaining unchanged references', () => {
+    const existing = [
+      {
+        id: 'a-hidden',
+        fetched_at: 1000,
+        read: 0,
+        saved: 0,
+        hidden: 0,
+        thumbs_down: 0,
+        rejected: 0,
+      },
+      {
+        id: 'a-rejected',
+        fetched_at: 950,
+        read: 0,
+        saved: 0,
+        hidden: 0,
+        thumbs_down: 0,
+        rejected: 0,
+      },
+      {
+        id: 'a-thumbs-down',
+        fetched_at: 925,
+        read: 0,
+        saved: 0,
+        hidden: 0,
+        thumbs_down: 0,
+        rejected: 0,
+      },
+      {
+        id: 'a-cleared',
+        fetched_at: 900,
+        read: 0,
+        saved: 0,
+        hidden: 0,
+        hide_reason: null as string | null,
+        thumbs_down: 0,
+        rejected: 0,
+      },
+      {
+        id: 'a-updated',
+        fetched_at: 850,
+        read: 0,
+        saved: 0,
+        hidden: 0,
+        thumbs_down: 0,
+        rejected: 0,
+      },
+      {
+        id: 'a-untouched',
+        fetched_at: 800,
+        read: 0,
+        saved: 0,
+        hidden: 0,
+        thumbs_down: 0,
+        rejected: 0,
+      },
+    ];
+
+    const result = mergeLiveArticles({
+      existingArticles: existing,
+      incomingArticles: [],
+      stateUpdates: [
+        { id: 'a-hidden', hidden: 1, hide_reason: 'manual' },
+        { id: 'a-rejected', rejected: 1 },
+        { id: 'a-thumbs-down', thumbs_down: 1 },
+        { id: 'a-cleared', hidden: 1, hide_reason: 'cleared' },
+        { id: 'a-updated', read: 1, saved: 1 },
+        { id: 'a-untouched', read: 0, saved: 0, hidden: 0 },
+      ],
+      snapshotAt: 1000,
+      focusedIndex: 4,
+      preserveFocusedArticle: true,
+      evictionOptions: {
+        unreadOnly: false,
+        savedOnly: false,
+        historyOnly: false,
+        feedbackMode: 'standard',
+        allowHidden: false,
+      },
+    });
+
+    expect(result.articles.map((a) => a.id)).toEqual([
+      'a-updated',
+      'a-untouched',
+    ]);
+    expect(result.evictedIds).toEqual([
+      'a-hidden',
+      'a-rejected',
+      'a-thumbs-down',
+      'a-cleared',
+    ]);
+    expect(result.updatedIds).toEqual(['a-updated']);
+    expect(result.articles[0]).toMatchObject({
+      id: 'a-updated',
+      read: 1,
+      saved: 1,
+    });
+    expect(result.articles[1]).toBe(existing[5]);
+    expect(result.focusedIndex).toBe(0);
+  });
+
+  it('evicts newly read cards in unread-only streams and adjusts focusedIndex when all or focused cards are evicted', () => {
+    const existing = [
+      { id: 'a-1', fetched_at: 1000, read: 0, saved: 0, hidden: 0 },
+      { id: 'a-2', fetched_at: 900, read: 0, saved: 0, hidden: 0 },
+      { id: 'a-3', fetched_at: 800, read: 0, saved: 0, hidden: 0 },
+    ];
+
+    const partial = mergeLiveArticles({
+      existingArticles: existing,
+      incomingArticles: [
+        { id: 'a-4', fetched_at: 1200, read: 0, saved: 0, hidden: 0 },
+      ],
+      stateUpdates: [
+        { id: 'a-1', read: 1 },
+        { id: 'a-2', read: 1 },
+      ],
+      snapshotAt: 1000,
+      minIncomingFetchedAt: 1000,
+      focusedIndex: 1,
+      preserveFocusedArticle: true,
+      evictionOptions: { unreadOnly: true },
+    });
+
+    expect(partial.articles.map((a) => a.id)).toEqual(['a-4', 'a-3']);
+    expect(partial.evictedIds).toEqual(['a-1', 'a-2']);
+    expect(partial.focusedIndex).toBe(1);
+
+    const allEvicted = mergeLiveArticles({
+      existingArticles: existing,
+      incomingArticles: [],
+      stateUpdates: [
+        { id: 'a-1', read: 1 },
+        { id: 'a-2', read: 1 },
+        { id: 'a-3', read: 1 },
+      ],
+      snapshotAt: 1000,
+      focusedIndex: 2,
+      preserveFocusedArticle: true,
+      evictionOptions: { unreadOnly: true },
+    });
+
+    expect(allEvicted.articles).toEqual([]);
+    expect(allEvicted.evictedIds).toEqual(['a-1', 'a-2', 'a-3']);
+    expect(allEvicted.focusedIndex).toBe(-1);
+  });
+
+  it('preserves visibility compatibility for saved, history, and boost streams', () => {
+    const savedExisting = [
+      { id: 's-1', fetched_at: 1000, saved: 1, hidden: 0 },
+      { id: 's-2', fetched_at: 900, saved: 1, hidden: 0 },
+    ];
+    const savedResult = mergeLiveArticles({
+      existingArticles: savedExisting,
+      incomingArticles: [],
+      stateUpdates: [
+        { id: 's-1', saved: 1, hidden: 1 },
+        { id: 's-2', saved: 0, hidden: 0 },
+      ],
+      focusedIndex: 0,
+      evictionOptions: { savedOnly: true, removeOnUnsave: true },
+    });
+    expect(savedResult.articles.map((a) => a.id)).toEqual(['s-1']);
+    expect(savedResult.evictedIds).toEqual(['s-2']);
+
+    const boostExisting = [{ id: 'b-1', fetched_at: 1000, hidden: 0 }];
+    const boostResult = mergeLiveArticles({
+      existingArticles: boostExisting,
+      incomingArticles: [],
+      stateUpdates: [{ id: 'b-1', hidden: 1, hide_reason: 'manual' }],
+      focusedIndex: 0,
+      evictionOptions: { feedbackMode: 'boost' },
+    });
+    expect(boostResult.articles.map((a) => a.id)).toEqual(['b-1']);
+    expect(boostResult.evictedIds).toEqual([]);
+
+    const historyExisting = [
+      {
+        id: 'h-1',
+        fetched_at: 1000,
+        read: 1,
+        hidden: 0,
+        hide_on_open: 0,
+        thumbs_down: 0,
+      },
+      {
+        id: 'h-2',
+        fetched_at: 900,
+        read: 1,
+        hidden: 0,
+        hide_on_open: 0,
+        thumbs_down: 0,
+      },
+      {
+        id: 'h-3',
+        fetched_at: 800,
+        read: 1,
+        hidden: 0,
+        hide_on_open: 0,
+        thumbs_down: 0,
+      },
+    ];
+    const historyResult = mergeLiveArticles({
+      existingArticles: historyExisting,
+      incomingArticles: [],
+      stateUpdates: [
+        { id: 'h-1', read: 1, hidden: 1, hide_on_open: 1 },
+        { id: 'h-2', read: 0, hidden: 0 },
+        { id: 'h-3', read: 1, hidden: 1, hide_on_open: 0 },
+      ],
+      focusedIndex: 0,
+      evictionOptions: { historyOnly: true },
+    });
+    expect(historyResult.articles.map((a) => a.id)).toEqual(['h-1']);
+    expect(historyResult.evictedIds).toEqual(['h-2', 'h-3']);
   });
 
   it('builds delta reconciliation URLs stripping snapshot ceiling params while forwarding afterSnapshotAt, excludeIds, and stateIds', () => {
