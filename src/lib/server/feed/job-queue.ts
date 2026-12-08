@@ -5,6 +5,7 @@ import {
   DEFAULT_MAX_RETRY_DELAY_MS,
   extractAiAttemptRequestIdentity,
   ProviderHttpError,
+  type AiAttemptRequestIdentity,
 } from '#lib/server/ai/provider-error.ts';
 import {
   MAX_DIAGNOSTIC_ERROR_LENGTH,
@@ -36,6 +37,7 @@ import {
 import {
   hasMatchingPersistedPromptSnapshot,
   markTrackedReadyRowsWithChangedPromptsStale,
+  recordReadyRefreshFailureWatermark,
   serializePromptSnapshotModelScope,
 } from '#lib/server/ai/prompt-snapshots.ts';
 import * as aiRuntime from '#lib/server/ai/runtime.ts';
@@ -46,6 +48,7 @@ import {
 import {
   RECENT_AI_STALE_UPGRADE_WINDOW_MS,
   sqlAiFailedJobMatchesCurrentRefresh,
+  sqlAiIdentityUnavailableFailureActive,
   sqlArticleAiUnsettled,
   sqlArticleAiWaveHeld,
   sqlArticleCrawlUnsettled,
@@ -959,6 +962,10 @@ function settleProcessingJobOutcome(
           ? failedResult
           : {
               identityUnavailable: true,
+              ...(typeof expectedStartedAt === 'number' &&
+              Number.isFinite(expectedStartedAt)
+                ? { attemptStartedAt: expectedStartedAt }
+                : {}),
               ...(failedResult ?? {}),
             }
         : failedResult;
@@ -1058,6 +1065,7 @@ function settleProcessingJobOutcome(
              AND processed_at IS NULL
              AND COALESCE(analysis_error, '') = ''`,
         ).run(safeAnalysisError, aiArticleId);
+        recordReadyRefreshFailureWatermark(db, aiArticleId, now);
       } else if (!appliesToCurrentRefresh) {
         db.prepare(
           `UPDATE article_ai_metadata
@@ -2142,7 +2150,69 @@ function recoverProcessingJobsInternal(
                 retryAt: jobRetryAt,
               }
             : undefined;
-        const failureResult = crawlFailureResult ?? feedFailureResult;
+        const aiFailureResult =
+          exhausted && job.type === AI_PROCESS_JOB_TYPE
+            ? (() => {
+                const persistedSecretFingerprint =
+                  typeof jobResult.secretFingerprint === 'string' &&
+                  jobResult.secretFingerprint.trim()
+                    ? jobResult.secretFingerprint.trim()
+                    : '';
+                if (
+                  jobResult.requestIdentity === true &&
+                  typeof jobResult.promptHash === 'string' &&
+                  jobResult.promptHash.length > 0
+                ) {
+                  const recovered: Record<string, unknown> = {
+                    ...jobResult,
+                    requestIdentity: true,
+                    promptHash: jobResult.promptHash,
+                    modelScope:
+                      typeof jobResult.modelScope === 'string'
+                        ? jobResult.modelScope
+                        : '',
+                    ...(typeof jobResult.configRevision === 'number' &&
+                    Number.isFinite(jobResult.configRevision)
+                      ? { configRevision: jobResult.configRevision }
+                      : {}),
+                    ...(persistedSecretFingerprint
+                      ? { secretFingerprint: persistedSecretFingerprint }
+                      : {}),
+                  };
+                  delete recovered.identityUnavailable;
+                  return recovered;
+                }
+                return persistedSecretFingerprint
+                  ? { secretFingerprint: persistedSecretFingerprint }
+                  : undefined;
+              })()
+            : undefined;
+        const failureResult =
+          crawlFailureResult ?? feedFailureResult ?? aiFailureResult;
+        const hasPersistedAiIdentity =
+          job.type === AI_PROCESS_JOB_TYPE &&
+          (jobResult.requestIdentity !== undefined ||
+            jobResult.promptHash !== undefined ||
+            jobResult.modelScope !== undefined ||
+            jobResult.configRevision !== undefined ||
+            jobResult.identityUnavailable !== undefined);
+        const requeueResultForRecovery =
+          !exhausted && hasPersistedAiIdentity
+            ? (() => {
+                const cleaned: Record<string, unknown> = { ...jobResult };
+                delete cleaned.requestIdentity;
+                delete cleaned.promptHash;
+                delete cleaned.modelScope;
+                delete cleaned.configRevision;
+                delete cleaned.identityUnavailable;
+                if (jobRetryAt !== undefined) {
+                  cleaned.retryAt = jobRetryAt;
+                }
+                return cleaned;
+              })()
+            : jobRetryAt !== undefined
+              ? { ...jobResult, retryAt: jobRetryAt }
+              : undefined;
 
         const disposition = settleProcessingJobOutcome(db, {
           id: job.id,
@@ -2170,8 +2240,8 @@ function recoverProcessingJobsInternal(
                 },
               }
             : {}),
-          ...(jobRetryAt !== undefined
-            ? { requeueResult: { ...jobResult, retryAt: jobRetryAt } }
+          ...(requeueResultForRecovery !== undefined
+            ? { requeueResult: requeueResultForRecovery }
             : {}),
           ...(failureResult ? { failedResult: failureResult } : {}),
         });
@@ -8604,7 +8674,10 @@ export function enqueueAiBackfill(
                 AND CASE WHEN json_valid(ai_prior_fail.payload) = 1
                          THEN json_extract(ai_prior_fail.payload, '$.articleId') END = +a.id
                 AND ${sqlAiJobMatchesSecretContext('ai_prior_fail')}
-                AND ${sqlAiFailedJobMatchesCurrentRefresh('ai_prior_fail', 'a', '+a.id')}
+                AND (
+                  ${sqlAiFailedJobMatchesCurrentRefresh('ai_prior_fail', 'a', '+a.id')}
+                  OR ${sqlAiIdentityUnavailableFailureActive('ai_prior_fail', 'a', '+a.id')}
+                )
             )
           )
         ))
@@ -8643,7 +8716,10 @@ export function enqueueAiBackfill(
                           AND CASE WHEN json_valid(j_prev_fail.payload) = 1
                                    THEN json_extract(j_prev_fail.payload, '$.articleId') END = +a.id
                           AND ${sqlAiJobMatchesSecretContext('j_prev_fail')}
-                          AND ${sqlAiFailedJobMatchesCurrentRefresh('j_prev_fail', 'a', '+a.id')}
+                          AND (
+                            ${sqlAiFailedJobMatchesCurrentRefresh('j_prev_fail', 'a', '+a.id')}
+                            OR ${sqlAiIdentityUnavailableFailureActive('j_prev_fail', 'a', '+a.id')}
+                          )
                       )
                     ) THEN 1 ELSE 0 END AS ai_backfill_recovery,
                   ${priorityTierSql} AS priority_tier,
@@ -8708,7 +8784,10 @@ export function enqueueAiBackfill(
                      AND CASE WHEN json_valid(ai_fail.payload) = 1
                               THEN json_extract(ai_fail.payload, '$.articleId') END = +a.id
                      AND ${sqlAiJobMatchesSecretContext('ai_fail')}
-                     AND ${sqlAiFailedJobMatchesCurrentRefresh('ai_fail', 'a', '+a.id')}
+                     AND (
+                       ${sqlAiFailedJobMatchesCurrentRefresh('ai_fail', 'a', '+a.id')}
+                       OR ${sqlAiIdentityUnavailableFailureActive('ai_fail', 'a', '+a.id')}
+                     )
                      AND (
                        COALESCE(ai_fail.completed_at, ai_fail.created_at) > ?
                        OR CASE WHEN json_valid(ai_fail.payload) = 1
@@ -10996,6 +11075,51 @@ async function executeJob(
     }
     const processorModule = await import('#lib/server/ai/processor.ts');
     const isFinalAttempt = job.attempts >= job.maxAttempts;
+    const persistAttemptIdentity = (identity: AiAttemptRequestIdentity) => {
+      if (!isActiveJobAttempt(job, db)) return;
+      const aiSecretFingerprint = getAiSecretKeyFingerprint();
+      const existingRow = db
+        .prepare(
+          `SELECT result FROM jobs
+           WHERE id = ?
+             AND status = 'processing'
+             AND attempts = ?
+             AND (? IS NULL OR started_at IS ?)`,
+        )
+        .get(
+          job.id,
+          job.attempts,
+          job.startedAt ?? null,
+          job.startedAt ?? null,
+        ) as { result: string | null } | undefined;
+      if (!existingRow) return;
+      const existingResult = parseJsonObject(existingRow.result);
+      const nextResult: Record<string, unknown> = {
+        ...existingResult,
+        requestIdentity: true,
+        promptHash: identity.promptHash,
+        modelScope: identity.modelScope,
+        configRevision: identity.configRevision,
+        ...(aiSecretFingerprint
+          ? { secretFingerprint: aiSecretFingerprint }
+          : {}),
+      };
+      delete nextResult.identityUnavailable;
+      db.prepare(
+        `UPDATE jobs
+         SET result = ?
+         WHERE id = ?
+           AND status = 'processing'
+           AND attempts = ?
+           AND (? IS NULL OR started_at IS ?)`,
+      ).run(
+        JSON.stringify(nextResult),
+        job.id,
+        job.attempts,
+        job.startedAt ?? null,
+        job.startedAt ?? null,
+      );
+    };
     const processOptions = {
       ...(interactive ? { interactive: true } : {}),
       ...(manual ? { manual: true } : {}),
@@ -11005,12 +11129,20 @@ async function executeJob(
       Object.keys(processOptions).length > 0
         ? processorModule.processArticle(articleId, processOptions)
         : processorModule.processArticle(articleId);
+    const runWithIdentity = () =>
+      'observeAiAttemptRequestIdentity' in processorModule &&
+      typeof processorModule.observeAiAttemptRequestIdentity === 'function'
+        ? processorModule.observeAiAttemptRequestIdentity(
+            persistAttemptIdentity,
+            runProcessArticle,
+          )
+        : runProcessArticle();
     const observed =
       'observeAiArticleRun' in processorModule &&
       typeof processorModule.observeAiArticleRun === 'function'
-        ? await processorModule.observeAiArticleRun(runProcessArticle)
+        ? await processorModule.observeAiArticleRun(runWithIdentity)
         : {
-            value: await runProcessArticle(),
+            value: await runWithIdentity(),
             entered: false,
             committed: false,
           };

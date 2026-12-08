@@ -16,6 +16,7 @@ import {
   readPersistedPromptSnapshotForRow,
   readVerifiedPromptSnapshot,
   recordPromptSnapshot,
+  recordReadyRefreshFailureWatermark,
   serializePromptSnapshotModelScope,
 } from './prompt-snapshots';
 import * as aiRuntime from './runtime';
@@ -69,6 +70,18 @@ export async function observeAiArticleRun<T>(
     entered: observer.entered,
     committed: observer.committed,
   };
+}
+
+type AiAttemptIdentityObserver = (identity: AiAttemptRequestIdentity) => void;
+
+const aiAttemptIdentityObserverStorage =
+  new AsyncLocalStorage<AiAttemptIdentityObserver>();
+
+export async function observeAiAttemptRequestIdentity<T>(
+  onIdentity: AiAttemptIdentityObserver,
+  fn: () => Promise<T>,
+): Promise<T> {
+  return aiAttemptIdentityObserverStorage.run(onIdentity, fn);
 }
 
 type ArticleAnalysisRow = {
@@ -220,6 +233,7 @@ function markAnalysisFailed(
            WHERE article_id = ?
              AND analysis_status = 'ready'`,
         ).run(safeMessage, articleId);
+        recordReadyRefreshFailureWatermark(db, articleId, now);
       }
       return;
     }
@@ -769,6 +783,7 @@ export async function processArticle(
     manual?: boolean;
     force?: boolean;
     isFinalAttempt?: boolean;
+    onRequestIdentity?: (identity: AiAttemptRequestIdentity) => void;
   } = {},
 ): Promise<ProcessArticleTelemetry | void> {
   const observer = aiArticleRunObserverStorage.getStore();
@@ -939,6 +954,8 @@ export async function processArticle(
         modelScope: startedModelScopeKey,
         configRevision: startedRevision,
       };
+      options.onRequestIdentity?.(requestIdentity);
+      aiAttemptIdentityObserverStorage.getStore()?.(requestIdentity);
       if (
         'analyzeArticleWithMeta' in client &&
         typeof client.analyzeArticleWithMeta === 'function'
