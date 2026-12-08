@@ -14,6 +14,7 @@ export const DEFAULT_OFFLINE_LIMITS = {
   historyArticles: 50,
   recoveryArticles: 100,
   digests: 8,
+  articleBodyBytes: 12 * 1024 * 1024,
 } as const;
 
 export type OfflineMutationType =
@@ -219,6 +220,7 @@ export interface OfflineStorageLimits {
   historyArticles?: number;
   recoveryArticles?: number;
   digests?: number;
+  articleBodyBytes?: number;
 }
 
 export interface CacheSavedArticlesOptions extends OfflineStorageLimits {

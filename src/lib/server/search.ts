@@ -10,6 +10,12 @@ import {
   queryWindowNeighbors,
 } from '#lib/server/neighbor-window.ts';
 import {
+  getArticleHideReasonsMap,
+  resolveAutoHideAttributionForArticles,
+  type ArticleHideReason,
+} from '#lib/server/preferences.ts';
+import type { AutoHideAttributionFeature } from '#lib/utils/preference-format.ts';
+import {
   effectiveScoreExpression,
   effectiveTimestampExpression,
   rankingScoreExpression,
@@ -61,6 +67,8 @@ export type SearchArticle = {
   saved: number;
   hidden: number;
   hideOnOpen: boolean;
+  hideReason: ArticleHideReason | null;
+  matchedFeatures?: AutoHideAttributionFeature[];
   thumbsUp: number;
   boosted: number;
   thumbsDown: number;
@@ -525,6 +533,8 @@ function formatHighlight(value: unknown): string | null {
 function toSearchArticle(
   row: Record<string, unknown>,
   hideOnOpen = false,
+  hideReason: ArticleHideReason | null = null,
+  matchedFeatures?: AutoHideAttributionFeature[],
 ): SearchArticle {
   return {
     id: String(row.id),
@@ -543,6 +553,10 @@ function toSearchArticle(
     saved: Number(row.saved),
     hidden: Number(row.hidden),
     hideOnOpen,
+    hideReason,
+    ...(matchedFeatures && matchedFeatures.length > 0
+      ? { matchedFeatures }
+      : {}),
     thumbsUp: Number(row.thumbs_up),
     boosted: Number(row.boosted || 0),
     thumbsDown: Number(row.thumbs_down),
@@ -1081,9 +1095,39 @@ export function searchArticles(
     pureHideOnOpenCandidates.length > 0
       ? getPureHideOnOpenArticleIds(pureHideOnOpenCandidates, db)
       : new Set<string>();
-  const articles = resultRows.map((row) =>
-    toSearchArticle(row, pureHideOnOpenIds.has(String(row.id))),
+  const hiddenReasonCandidateIds = resultRows
+    .filter(
+      (row) =>
+        Boolean(row.hidden) ||
+        Boolean(row.rejected) ||
+        Boolean(row.thumbs_down),
+    )
+    .map((row) => String(row.id));
+  const hideReasonsMap =
+    hiddenReasonCandidateIds.length > 0
+      ? getArticleHideReasonsMap(hiddenReasonCandidateIds, db)
+      : new Map<string, ArticleHideReason | null>();
+  const preferenceHiddenIds = hiddenReasonCandidateIds.filter(
+    (id) => hideReasonsMap.get(id) === 'preference_model',
   );
+  const attributionByArticleId =
+    preferenceHiddenIds.length > 0
+      ? resolveAutoHideAttributionForArticles(db, preferenceHiddenIds)
+      : new Map<string, AutoHideAttributionFeature[]>();
+  const articles = resultRows.map((row) => {
+    const id = String(row.id);
+    const hideReason = hideReasonsMap.get(id) ?? null;
+    const matchedFeatures =
+      hideReason === 'preference_model'
+        ? attributionByArticleId.get(id)
+        : undefined;
+    return toSearchArticle(
+      row,
+      pureHideOnOpenIds.has(id),
+      hideReason,
+      matchedFeatures,
+    );
+  });
   const last = resultRows.at(-1);
   const lastArticle = articles.at(-1);
   const nextCursor =

@@ -469,6 +469,66 @@ describe('submitArticleOpenIntent', () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it('clears superseded outbox entries and dispatches feed-me-maybe:outbox-changed on HTTP 200 success', async () => {
+    const dispatchEvent = vi.fn();
+    vi.stubGlobal('window', { dispatchEvent });
+    try {
+      const clearSupersededMutations = vi.fn(async () => ['mut-unread-1']);
+      const applyCachedMutation = vi.fn(async () => undefined);
+      const onSynced = vi.fn();
+
+      const result = await submitArticleOpenIntent({
+        scope: 'user-1',
+        article: sampleArticle,
+        hideOnOpen: true,
+        idempotencyKey: 'article-ext-1:clear-200',
+        isOnline: true,
+        fetchImpl: async () =>
+          Response.json({ success: true, read: true, hidden: true }),
+        applyCachedMutation: applyCachedMutation as never,
+        clearSupersededMutations: clearSupersededMutations as never,
+        onSynced,
+      });
+
+      expect(result).toEqual({
+        mode: 'online',
+        idempotencyKey: 'article-ext-1:clear-200',
+      });
+      expect(clearSupersededMutations).toHaveBeenCalledWith(
+        'user-1',
+        'article-ext-1',
+        'open',
+      );
+      expect(dispatchEvent).toHaveBeenCalledTimes(1);
+      expect(dispatchEvent.mock.calls[0]?.[0]).toBeInstanceOf(CustomEvent);
+      expect((dispatchEvent.mock.calls[0]?.[0] as CustomEvent).type).toBe(
+        'feed-me-maybe:outbox-changed',
+      );
+      expect((dispatchEvent.mock.calls[0]?.[0] as CustomEvent).detail).toEqual({
+        scope: 'user-1',
+      });
+      expect(onSynced).toHaveBeenCalledOnce();
+
+      // When no outbox entries were removed, do not emit a redundant outbox-changed event
+      dispatchEvent.mockClear();
+      clearSupersededMutations.mockResolvedValueOnce([]);
+      await submitArticleOpenIntent({
+        scope: 'user-1',
+        article: sampleArticle,
+        hideOnOpen: true,
+        idempotencyKey: 'article-ext-1:clear-200-empty',
+        isOnline: true,
+        fetchImpl: async () =>
+          Response.json({ success: true, read: true, hidden: true }),
+        applyCachedMutation: applyCachedMutation as never,
+        clearSupersededMutations: clearSupersededMutations as never,
+      });
+      expect(dispatchEvent).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });
 
 describe('safeExternalArticleUrl', () => {

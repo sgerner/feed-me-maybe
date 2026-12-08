@@ -6,6 +6,11 @@ import {
 } from '#lib/client/auth.ts';
 import { fetchWithCsrf } from '#lib/client/csrf.ts';
 import {
+  createMutationIntentMetadata,
+  notifyOutboxChangedEvent,
+  settleSupersededOfflineMutations,
+} from '#lib/client/mutation-lifecycle.ts';
+import {
   extractMutationWatermarkMetadata,
   getStoredStateAnchorHeader,
   hasMutationWatermarkPayload,
@@ -17,7 +22,6 @@ import * as offline from '#lib/offline/index.ts';
 import {
   applyMutationToCachedArticle,
   cacheArticles,
-  clearSupersededOfflineMutations,
   enqueueOfflineMutation,
   type OfflineArticle,
   type OfflineMutationType,
@@ -27,10 +31,23 @@ import {
   clearSettledOnlineSave,
   recordSettledOnlineSave,
 } from '#lib/offline/online-saves.ts';
+import { isQuotaExceededError } from '#lib/offline/db.ts';
 import {
   isTransientHttpStatus,
   isTransientNetworkError,
 } from '#lib/offline/transient.ts';
+
+export const OFFLINE_STORAGE_FULL_TOAST_MESSAGE =
+  'Device storage is full — action was not saved. Free up browser storage and try again.';
+
+export function resolveTriageErrorToastMessage(
+  error: unknown,
+  fallbackMessage: string,
+): string {
+  return isQuotaExceededError(error)
+    ? OFFLINE_STORAGE_FULL_TOAST_MESSAGE
+    : fallbackMessage;
+}
 
 export type TriageAction =
   | 'read'
@@ -484,19 +501,6 @@ export function dispatchOfflineSyncReconciled(scope: string): void {
   );
 }
 
-function notifyOutboxChangedEvent(scope: string): void {
-  if (
-    typeof window !== 'undefined' &&
-    typeof window.dispatchEvent === 'function'
-  ) {
-    window.dispatchEvent(
-      new CustomEvent('feed-me-maybe:outbox-changed', {
-        detail: { scope },
-      }),
-    );
-  }
-}
-
 export function resolveCompensatingTriageUndoMutations(
   action: TriageAction,
   before?: (ArticleStatePayload & { rejected?: boolean }) | null,
@@ -598,6 +602,8 @@ export async function executeArticleTriage(options: {
       ? Boolean(previousSnapshot.saved)
       : undefined;
 
+  const intent = createMutationIntentMetadata(articleId);
+
   const enqueueTransientFallback = async (): Promise<{ mode: 'offline' }> => {
     if (cacheSnapshot && snapshotPersistedViaCacheArticles) {
       await cacheArticles(scope, [cacheSnapshot]).catch(() => undefined);
@@ -605,6 +611,8 @@ export async function executeArticleTriage(options: {
     await enqueueOfflineMutation(scope, {
       articleId,
       type: offlineType,
+      idempotencyKey: intent.idempotencyKey,
+      queuedAt: intent.queuedAt,
       ...(offlineFallbackSnapshot
         ? { articleSnapshot: offlineFallbackSnapshot }
         : {}),
@@ -653,11 +661,14 @@ export async function executeArticleTriage(options: {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
+        'Idempotency-Key': intent.idempotencyKey,
         ...anchorHeaders,
       },
       body: JSON.stringify({
         articleId,
         action: toStateAction(action),
+        idempotencyKey: intent.idempotencyKey,
+        queuedAt: intent.queuedAt,
         ...(visibleArticleIds?.length ? { visibleArticleIds } : {}),
       }),
     });
@@ -679,6 +690,8 @@ export async function executeArticleTriage(options: {
     await enqueueOfflineMutation(scope, {
       articleId,
       type: offlineType,
+      idempotencyKey: intent.idempotencyKey,
+      queuedAt: intent.queuedAt,
       blockedStatus: 401,
       ...(offlineFallbackSnapshot
         ? { articleSnapshot: offlineFallbackSnapshot }
@@ -713,11 +726,9 @@ export async function executeArticleTriage(options: {
       );
     }
     if (res.status === 404 && action === 'unsave') {
-      await clearSupersededOfflineMutations(
-        scope,
-        articleId,
-        offlineType,
-      ).catch(() => []);
+      await settleSupersededOfflineMutations(scope, [
+        { articleId, type: offlineType },
+      ]);
       await applyMutationToCachedArticle(scope, articleId, offlineType).catch(
         () => undefined,
       );
@@ -770,9 +781,9 @@ export async function executeArticleTriage(options: {
         ? Math.floor(change.createdAt)
         : undefined;
 
-  await clearSupersededOfflineMutations(scope, articleId, offlineType).catch(
-    () => [],
-  );
+  await settleSupersededOfflineMutations(scope, [
+    { articleId, type: offlineType },
+  ]);
   if (
     cacheSnapshot &&
     (action === 'save' ||
@@ -895,8 +906,14 @@ export async function executeArticleTriage(options: {
         if (typeof navigator !== 'undefined' && navigator.onLine === false) {
           try {
             await completeQueuedTransientUndo();
-          } catch {
-            addToast('Could not undo this action', 'error');
+          } catch (error) {
+            addToast(
+              resolveTriageErrorToastMessage(
+                error,
+                'Could not undo this action',
+              ),
+              'error',
+            );
           }
           return;
         }
@@ -972,6 +989,10 @@ export async function executeArticleTriage(options: {
             addToast('Article changed since this action', 'warning');
             return;
           }
+          await settleSupersededOfflineMutations(
+            scope,
+            compensatingMutations.map((type) => ({ articleId, type })),
+          );
           if (action === 'save') {
             clearSettledOnlineSave(scope, articleId);
             await applyMutationToCachedArticle(
@@ -1009,11 +1030,21 @@ export async function executeArticleTriage(options: {
             try {
               await completeQueuedTransientUndo();
               return;
-            } catch {
-              // Fall through to error toast if outbox write fails.
+            } catch (undoError) {
+              addToast(
+                resolveTriageErrorToastMessage(
+                  undoError,
+                  'Could not undo this action',
+                ),
+                'error',
+              );
+              return;
             }
           }
-          addToast('Could not undo this action', 'error');
+          addToast(
+            resolveTriageErrorToastMessage(error, 'Could not undo this action'),
+            'error',
+          );
         }
       },
     });

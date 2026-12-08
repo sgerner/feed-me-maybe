@@ -68,6 +68,18 @@ const memory = vi.hoisted(() => {
       for (const key of removed) store.delete(key);
       for (const record of records) store.set(keyFor(record), record);
     },
+    async commitOutboxBatch(
+      records: unknown[],
+      removed: string[],
+      sequenceKey: string,
+      nextSequence: number,
+    ) {
+      if (!stores.has('outbox')) stores.set('outbox', new Map());
+      const store = stores.get('outbox')!;
+      for (const key of removed) store.delete(key);
+      for (const record of records) store.set(keyFor(record), record);
+      meta.set(sequenceKey, nextSequence);
+    },
     async settleOutboxReplay(updated: unknown[], removed: string[]) {
       if (!stores.has('outbox')) stores.set('outbox', new Map());
       const store = stores.get('outbox')!;

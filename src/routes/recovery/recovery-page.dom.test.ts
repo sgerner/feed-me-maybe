@@ -137,6 +137,17 @@ const memory = vi.hoisted(() => {
       for (const key of removed) store.delete(key);
       for (const record of records) store.set(keyFor(record), record);
     },
+    async commitOutboxBatch(
+      records: unknown[],
+      removed: string[],
+      sequenceKey: string,
+      nextSequence: number,
+    ) {
+      const store = stores.get('outbox')!;
+      for (const key of removed) store.delete(key);
+      for (const record of records) store.set(keyFor(record), record);
+      meta.set(sequenceKey, nextSequence);
+    },
     async settleOutboxReplay(
       updated: Array<{ id: string }>,
       removedIds: string[],
@@ -150,7 +161,14 @@ const memory = vi.hoisted(() => {
   };
 });
 
-vi.mock('#lib/offline/db.ts', () => memory);
+vi.mock('#lib/offline/db.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('#lib/offline/db.ts')>();
+  return Object.assign(memory, {
+    MAX_QUOTA_EVICTION_PASSES: actual.MAX_QUOTA_EVICTION_PASSES,
+    isQuotaExceededError: actual.isQuotaExceededError,
+    withQuotaRecovery: actual.withQuotaRecovery,
+  });
+});
 
 import {
   activateOfflineUser,
@@ -980,7 +998,7 @@ describe('/recovery +page.svelte restores beyond the 100-item cached slice', () 
     }
     await flushUi();
 
-    const replaceSpy = vi.spyOn(memory, 'replaceRecords');
+    const commitOutboxSpy = vi.spyOn(memory, 'commitOutboxBatch');
     const batchRestoreBtn = target.querySelector(
       '#batch-restore-button',
     ) as HTMLButtonElement;
@@ -988,13 +1006,10 @@ describe('/recovery +page.svelte restores beyond the 100-item cached slice', () 
     batchRestoreBtn.click();
     await flushUi();
 
-    // Outbox wrote all 3 mutations in a single batched replaceRecords('outbox', ...) call
-    const outboxCalls = replaceSpy.mock.calls.filter(
-      (call) => call[0] === 'outbox',
-    );
-    expect(outboxCalls).toHaveLength(1);
-    expect(outboxCalls[0][1]).toHaveLength(3);
-    replaceSpy.mockRestore();
+    // Outbox wrote all 3 mutations in a single atomic commitOutboxBatch call
+    expect(commitOutboxSpy).toHaveBeenCalledTimes(1);
+    expect(commitOutboxSpy.mock.calls[0][0]).toHaveLength(3);
+    commitOutboxSpy.mockRestore();
 
     const queued = (await memory.getAllRecords('outbox')) as OfflineMutation[];
     expect(queued.map((m) => `${m.articleId}:${m.type}`)).toEqual([
@@ -1145,20 +1160,17 @@ describe('/recovery +page.svelte restores beyond the 100-item cached slice', () 
     (target.querySelector('#select-all-recovery') as HTMLInputElement).click();
     await flushUi();
 
-    const replaceSpy = vi.spyOn(memory, 'replaceRecords');
+    const commitOutboxSpy = vi.spyOn(memory, 'commitOutboxBatch');
     try {
       (
         target.querySelector('#batch-restore-button') as HTMLButtonElement
       ).click();
       await flushUi();
 
-      const outboxCalls = replaceSpy.mock.calls.filter(
-        (call) => call[0] === 'outbox',
-      );
-      expect(outboxCalls).toHaveLength(1);
-      expect(outboxCalls[0][1]).toHaveLength(120);
+      expect(commitOutboxSpy).toHaveBeenCalledTimes(1);
+      expect(commitOutboxSpy.mock.calls[0][0]).toHaveLength(120);
     } finally {
-      replaceSpy.mockRestore();
+      commitOutboxSpy.mockRestore();
     }
 
     expect(target.querySelectorAll('article')).toHaveLength(0);
@@ -1324,10 +1336,14 @@ describe('/recovery +page.svelte restores beyond the 100-item cached slice', () 
     (target.querySelector('#boost-rec-auto-1') as HTMLButtonElement).click();
     await flushUi();
 
-    expect(postedActions.at(-1)).toEqual({
-      articleIds: ['rec-auto-1'],
-      action: 'boost',
-    });
+    expect(postedActions.at(-1)).toEqual(
+      expect.objectContaining({
+        articleIds: ['rec-auto-1'],
+        action: 'boost',
+        idempotencyKey: expect.any(String),
+        queuedAt: expect.any(Number),
+      }),
+    );
     expect(target.querySelector('#boost-rec-auto-1')).toBeNull();
     expect(toastCalls.at(-1)?.message).toBe('Article restored and boosted');
 
@@ -1597,19 +1613,27 @@ describe('/recovery +page.svelte restores beyond the 100-item cached slice', () 
     // l boosts the focused row (rec-key-1) and advances focus to rec-key-2
     expect(pressKey('l').handled).toBe(true);
     await flushUi();
-    expect(postedActions.at(-1)).toEqual({
-      articleIds: ['rec-key-1'],
-      action: 'boost',
-    });
+    expect(postedActions.at(-1)).toEqual(
+      expect.objectContaining({
+        articleIds: ['rec-key-1'],
+        action: 'boost',
+        idempotencyKey: expect.any(String),
+        queuedAt: expect.any(Number),
+      }),
+    );
     expect(dom.document.activeElement?.id).toBe('recovery-title-rec-key-2');
 
     // r restores the focused row (rec-key-2)
     expect(pressKey('r').handled).toBe(true);
     await flushUi();
-    expect(postedActions.at(-1)).toEqual({
-      articleIds: ['rec-key-2'],
-      action: 'restore',
-    });
+    expect(postedActions.at(-1)).toEqual(
+      expect.objectContaining({
+        articleIds: ['rec-key-2'],
+        action: 'restore',
+        idempotencyKey: expect.any(String),
+        queuedAt: expect.any(Number),
+      }),
+    );
   });
 
   it('synchronizes /recovery?kind=hidden across active filter pills, offline feed counts, live offline events, and Reset filters empty states', async () => {
@@ -2580,6 +2604,148 @@ describe('/recovery +page.svelte restores beyond the 100-item cached slice', () 
     expect(dom.document.activeElement).toBe(checkbox);
   });
 
+  it('restores focus to the next recovery card link or empty-state region when archiving a preference removes cards, and blocks offline archive clicks', async () => {
+    let remainingArticles = [
+      {
+        ...makeRecoveryArticle(2),
+        matchedFeatures: [
+          {
+            id: 'pref-crypto',
+            type: 'topic',
+            label: 'topic:crypto',
+            contribution: -1.5,
+            active: true,
+          },
+        ],
+      },
+      {
+        ...makeRecoveryArticle(4),
+        matchedFeatures: [
+          {
+            id: 'pref-sponsored',
+            type: 'phrase',
+            label: 'phrase:sponsored',
+            contribution: -1.1,
+            active: true,
+          },
+        ],
+      },
+    ];
+
+    let archiveCalls = 0;
+    mocks.fetchWithCsrf.mockImplementation(async (input: string) => {
+      if (input.startsWith('/api/article-state/recovery')) {
+        return new Response(
+          JSON.stringify({
+            articles: remainingArticles,
+            nextCursor: null,
+            reasonCounts: {
+              actionable: remainingArticles.length,
+              all: remainingArticles.length,
+              preference_model: remainingArticles.length,
+              manual_hide: 0,
+              rejected: 0,
+              hide_on_open: 0,
+            },
+            feeds: [
+              {
+                id: 'feed-alpha',
+                title: 'Alpha Tech',
+                enabled: true,
+                count: remainingArticles.length,
+              },
+            ],
+          }),
+          {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          },
+        );
+      }
+      if (input === '/api/settings') {
+        archiveCalls += 1;
+        remainingArticles = remainingArticles.slice(1);
+        return new Response(
+          JSON.stringify({ success: true, restoredCount: 1 }),
+          {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          },
+        );
+      }
+      return new Response('{}', {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+
+    const target = dom.document.getElementById('app')!;
+    mountedInstance = svelteClient.mount(RecoveryPageComponent, {
+      target,
+      context: new Map([['refreshFeedSidebar', vi.fn()]]),
+    }) as Record<string, unknown>;
+    await flushUi();
+
+    // 1. Offline click on Archive fires zero /api/settings requests and shows offline toast
+    const prevOnLine = globalThis.navigator.onLine;
+    Object.defineProperty(globalThis.navigator, 'onLine', {
+      configurable: true,
+      value: false,
+    });
+    const firstArchiveBtn = dom.document.querySelector<HTMLButtonElement>(
+      '[data-pref-id="pref-crypto"] button',
+    );
+    expect(firstArchiveBtn).not.toBeNull();
+    firstArchiveBtn!.focus();
+    firstArchiveBtn!.click();
+    await flushUi();
+
+    expect(archiveCalls).toBe(0);
+    expect(mocks.addToast).toHaveBeenCalledWith(
+      expect.stringContaining('offline'),
+      'info',
+    );
+
+    Object.defineProperty(globalThis.navigator, 'onLine', {
+      configurable: true,
+      value: prevOnLine,
+    });
+    mocks.addToast.mockClear();
+
+    // 2. Online archive removes card 1 via loadRecovery({ silent: true }) -> focus moves to card 2 title link
+    firstArchiveBtn!.focus();
+    firstArchiveBtn!.click();
+    await flushUi();
+
+    expect(archiveCalls).toBe(1);
+    const secondCardTitle = dom.document.getElementById(
+      'recovery-title-rec-004',
+    );
+    expect(secondCardTitle).not.toBeNull();
+    expect(dom.document.activeElement).toBe(secondCardTitle);
+    expect(dom.document.activeElement).not.toBe(dom.document.body);
+
+    // 3. Online archive removes the last remaining card -> focus moves to empty-state region (never body)
+    const secondArchiveBtn = dom.document.querySelector<HTMLButtonElement>(
+      '[data-pref-id="pref-sponsored"] button',
+    );
+    expect(secondArchiveBtn).not.toBeNull();
+    secondArchiveBtn!.focus();
+    secondArchiveBtn!.click();
+    await flushUi();
+
+    expect(archiveCalls).toBe(2);
+    const emptyState = dom.document.querySelector(
+      '[data-recovery-empty-state]',
+    );
+    expect(emptyState).not.toBeNull();
+    expect(dom.document.activeElement).not.toBe(dom.document.body);
+    expect(
+      emptyState === dom.document.activeElement ||
+        emptyState!.contains(dom.document.activeElement),
+    ).toBe(true);
+  });
+
   it('resets #main-content scroll before goto while preserving snapshot scrollTop, and falls back to openCachedArticle or error toast on silent-drop goto rejections', async () => {
     const item = makeRecoveryArticle(1);
     const beforeNavigateCallbacks: Array<
@@ -2714,5 +2880,201 @@ describe('/recovery +page.svelte restores beyond the 100-item cached slice', () 
       'Could not open article offline',
       'error',
     );
+  });
+
+  it('preserves pre-flight idempotencyKey and queuedAt on timeout fallback and clears superseded outbox entries on online restore, boost, and Undo', async () => {
+    const recoveryItems = [
+      {
+        ...makeRecoveryArticle(1),
+        id: 'rec-life-1',
+        hidden: true,
+        hideReason: 'preference_model' as const,
+      },
+      {
+        ...makeRecoveryArticle(2),
+        id: 'rec-life-2',
+        hidden: true,
+        hideReason: 'manual_hide' as const,
+      },
+      {
+        ...makeRecoveryArticle(3),
+        id: 'rec-life-3',
+        hidden: true,
+        hideReason: 'preference_model' as const,
+      },
+    ];
+
+    let now = 1_700_000_500_000;
+    const dateNowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const outboxEvents: Array<{ scope?: string }> = [];
+    const onOutboxChanged = (event: Event) => {
+      outboxEvents.push((event as CustomEvent<{ scope?: string }>).detail);
+    };
+    dom.window.addEventListener(
+      'feed-me-maybe:outbox-changed',
+      onOutboxChanged,
+    );
+
+    const postedBodies: Array<{
+      articleIds?: string[];
+      action?: string;
+      idempotencyKey?: string;
+      queuedAt?: number;
+    }> = [];
+
+    mocks.fetchWithCsrf.mockImplementation(
+      async (url: string, init?: RequestInit) => {
+        if (url === '/api/article-state') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as {
+            articleIds?: string[];
+            action?: string;
+            idempotencyKey?: string;
+            queuedAt?: number;
+          };
+          postedBodies.push(body);
+          if (body.articleIds?.includes('rec-life-1')) {
+            now += 15_000;
+            throw new DOMException('Request timed out', 'TimeoutError');
+          }
+          return Response.json({
+            operationId: `op-${body.action}-${body.articleIds?.join(',')}`,
+            changes: (body.articleIds ?? []).map((articleId) => ({
+              articleId,
+              changed: true,
+            })),
+          });
+        }
+        if (url === '/api/article-state/undo') {
+          return Response.json({
+            restoredArticleIds: ['rec-life-3'],
+            conflicts: [],
+          });
+        }
+        return Response.json({
+          articles: recoveryItems,
+          nextCursor: null,
+          reasonCounts: {
+            actionable: recoveryItems.length,
+            all: recoveryItems.length,
+            preference_model: 1,
+            manual_hide: 1,
+            rejected: 1,
+            hide_on_open: 0,
+          },
+          feeds: [
+            {
+              id: 'feed-alpha',
+              title: 'Alpha Tech',
+              enabled: true,
+              count: recoveryItems.length,
+            },
+          ],
+        });
+      },
+    );
+
+    let component: ReturnType<typeof mount> | null = null;
+    try {
+      const target = dom.document.createElement('div');
+      dom.document.body.appendChild(target);
+      component = mount(RecoveryPageComponent, { target });
+      await flushUi();
+
+      // 1. Timed-out boost preserves pre-flight idempotencyKey and queuedAt in outbox
+      const boostBtn = target.querySelector(
+        '#boost-rec-life-1',
+      ) as HTMLButtonElement | null;
+      expect(boostBtn).not.toBeNull();
+      boostBtn!.click();
+      await flushUi();
+
+      expect(postedBodies[0]).toMatchObject({
+        articleIds: ['rec-life-1'],
+        action: 'boost',
+        queuedAt: 1_700_000_500_000,
+      });
+      const queuedAfterTimeout = (await memory.getAllRecords(
+        'outbox',
+      )) as OfflineMutation[];
+      expect(queuedAfterTimeout).toHaveLength(1);
+      expect(queuedAfterTimeout[0]).toMatchObject({
+        articleId: 'rec-life-1',
+        type: 'boost',
+        idempotencyKey: postedBodies[0]?.idempotencyKey,
+        queuedAt: 1_700_000_500_000,
+      });
+
+      // 2. Pre-existing superseded outbox entry for rec-life-2 is cleared on online restore
+      await enqueueOfflineMutations('reader', [
+        {
+          articleId: 'rec-life-2',
+          type: 'hide',
+          queuedAt: now - 1_000,
+        },
+        {
+          articleId: 'rec-life-3',
+          type: 'thumbs_down',
+          queuedAt: now - 1_000,
+        },
+      ]);
+      outboxEvents.length = 0;
+
+      const restoreBtn2 = target.querySelector(
+        '#restore-rec-life-2',
+      ) as HTMLButtonElement | null;
+      expect(restoreBtn2).not.toBeNull();
+      restoreBtn2!.click();
+      await flushUi();
+
+      let pending = (await memory.getAllRecords('outbox')) as OfflineMutation[];
+      expect(pending.some((item) => item.articleId === 'rec-life-2')).toBe(
+        false,
+      );
+      expect(outboxEvents.length).toBeGreaterThanOrEqual(1);
+
+      // 3. Online boost on rec-life-3 clears superseded thumbs_down, then online Undo clears a stale restore entry
+      outboxEvents.length = 0;
+      const boostBtn3 = target.querySelector(
+        '#boost-rec-life-3',
+      ) as HTMLButtonElement | null;
+      expect(boostBtn3).not.toBeNull();
+      boostBtn3!.click();
+      await flushUi();
+
+      pending = (await memory.getAllRecords('outbox')) as OfflineMutation[];
+      expect(pending.some((item) => item.articleId === 'rec-life-3')).toBe(
+        false,
+      );
+      expect(outboxEvents.length).toBeGreaterThanOrEqual(1);
+
+      // Enqueue a stale restore for rec-life-3 before clicking Undo on the boost
+      await enqueueOfflineMutations('reader', [
+        {
+          articleId: 'rec-life-3',
+          type: 'restore',
+          queuedAt: now,
+        },
+      ]);
+      outboxEvents.length = 0;
+      const undoAction = toastCalls.at(-1)?.action;
+      expect(undoAction?.label).toBe('Undo');
+      await undoAction!.run();
+      await flushUi();
+
+      pending = (await memory.getAllRecords('outbox')) as OfflineMutation[];
+      expect(pending.some((item) => item.articleId === 'rec-life-3')).toBe(
+        false,
+      );
+      expect(outboxEvents.length).toBeGreaterThanOrEqual(1);
+    } finally {
+      if (component) {
+        await unmount(component);
+      }
+      dom.window.removeEventListener(
+        'feed-me-maybe:outbox-changed',
+        onOutboxChanged,
+      );
+      dateNowSpy.mockRestore();
+    }
   });
 });

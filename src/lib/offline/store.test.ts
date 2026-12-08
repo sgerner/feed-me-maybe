@@ -43,11 +43,29 @@ const memory = vi.hoisted(() => {
       for (const key of removed) store.delete(key);
       for (const record of records) store.set(keyFor(name, record), record);
     },
+    async commitOutboxBatch(
+      records: unknown[],
+      removed: string[],
+      sequenceKey: string,
+      nextSequence: number,
+    ) {
+      const store = stores.get('outbox')!;
+      for (const key of removed) store.delete(key);
+      for (const record of records) store.set(keyFor('outbox', record), record);
+      meta.set(sequenceKey, nextSequence);
+    },
     async settleOutboxReplay() {},
   };
 });
 
-vi.mock('./db', () => memory);
+vi.mock('./db', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./db')>();
+  return Object.assign(memory, {
+    MAX_QUOTA_EVICTION_PASSES: actual.MAX_QUOTA_EVICTION_PASSES,
+    isQuotaExceededError: actual.isQuotaExceededError,
+    withQuotaRecovery: actual.withQuotaRecovery,
+  });
+});
 
 import { matchesOfflineVisibility } from './state';
 import {
@@ -3223,6 +3241,7 @@ describe('offline article cache', () => {
     });
 
     const replaceSpy = vi.spyOn(memory, 'replaceRecords');
+    const commitOutboxSpy = vi.spyOn(memory, 'commitOutboxBatch');
     try {
       // Queue a 250-item bulk restore spanning cached (lg-rec-0001..0100) and beyond-slice (lg-rec-0101..0250) items
       const bulkRestoreBatch = recoveryItems.slice(0, 250).map((item) => ({
@@ -3232,13 +3251,11 @@ describe('offline article cache', () => {
       const queued = await enqueueOfflineMutations('reader', bulkRestoreBatch);
       expect(queued).toHaveLength(250);
 
-      const outboxWrites = replaceSpy.mock.calls.filter(
-        (call) => call[0] === 'outbox',
-      );
-      expect(outboxWrites).toHaveLength(1);
-      expect(outboxWrites[0][1]).toHaveLength(250);
+      expect(commitOutboxSpy).toHaveBeenCalledTimes(1);
+      expect(commitOutboxSpy.mock.calls[0][0]).toHaveLength(250);
 
       replaceSpy.mockClear();
+      commitOutboxSpy.mockClear();
 
       // Hydrate a massive pre-replay server snapshot (1,130 incoming records while the 250 restores are still pending in outbox)
       await cacheOfflineSnapshot('reader', {
@@ -5700,5 +5717,185 @@ describe('offline article cache', () => {
       (item) => item.id === 'art-with-summary',
     );
     expect(merged?.ai_summary).toBe('Regenerated AI summary.');
+  });
+
+  it('enforces articleBodyBytes in trimArticles by stripping content from lower-priority pools before dropping records', async () => {
+    await activateOfflineUser('reader');
+    const body = '<p>' + 'x'.repeat(200) + '</p>'; // ~414 bytes UTF-16
+
+    await cacheArticles(
+      'reader',
+      [
+        {
+          id: 'saved-art',
+          url: 'https://example.com/saved-art',
+          title: 'Saved Article',
+          saved: true,
+          saved_at: 5000,
+          content: body,
+        },
+        {
+          id: 'unread-new',
+          url: 'https://example.com/unread-new',
+          title: 'Unread New',
+          read: false,
+          published_at: 4000,
+          content: body,
+        },
+        {
+          id: 'read-old',
+          url: 'https://example.com/read-old',
+          title: 'Read Old',
+          read: true,
+          read_at: 2000,
+          published_at: 2000,
+          content: body,
+        },
+        {
+          id: 'history-old',
+          url: 'https://example.com/history-old',
+          title: 'History Old',
+          read: true,
+          read_at: 1000,
+          history_cached: true,
+          content: body,
+        },
+        {
+          id: 'recovery-old',
+          url: 'https://example.com/recovery-old',
+          title: 'Recovery Old',
+          hidden: true,
+          hide_reason: 'manual_hide',
+          state_changed_at: 1500,
+          content: body,
+        },
+      ],
+      {
+        // Budget enough for 2 bodies (~900 bytes), forcing lower-priority bodies to be stripped
+        articleBodyBytes: 900,
+      },
+    );
+
+    const cached = await getCachedArticles('reader');
+    // All 5 records remain (none dropped), only lower-priority bodies stripped
+    expect(cached).toHaveLength(5);
+    const byId = new Map(cached.map((a) => [a.id, a]));
+    expect(byId.get('saved-art')?.content).toBe(body);
+    expect(byId.get('unread-new')?.content).toBe(body);
+    expect(byId.get('recovery-old')?.content).toBeNull();
+    expect(byId.get('history-old')?.content).toBeNull();
+    expect(byId.get('read-old')?.content).toBeNull();
+  });
+
+  it('evicts cached data in strict priority order during commitArticleChanges and cacheDigest quota recovery while preserving outbox and pending-save articles', async () => {
+    await activateOfflineUser('reader');
+    const { enqueueOfflineMutation, getOfflineMutations } =
+      await import('./outbox');
+
+    const body = '<p>' + 'b'.repeat(400) + '</p>';
+    await cacheArticles('reader', [
+      {
+        id: 'pending-save-art',
+        url: 'https://example.com/pending-save-art',
+        title: 'Pending Save',
+        saved: false,
+        read: true,
+        history_cached: true,
+        read_at: 100,
+        content: body,
+      },
+      {
+        id: 'tier1-history',
+        url: 'https://example.com/tier1-history',
+        title: 'Tier 1 History',
+        read: true,
+        read_at: 200,
+        history_cached: true,
+        content: body,
+      },
+      {
+        id: 'tier1-recovery',
+        url: 'https://example.com/tier1-recovery',
+        title: 'Tier 1 Recovery',
+        hidden: true,
+        hide_reason: 'manual_hide',
+        state_changed_at: 250,
+        content: body,
+      },
+      {
+        id: 'tier2-read',
+        url: 'https://example.com/tier2-read',
+        title: 'Tier 2 Read',
+        read: true,
+        read_at: 300,
+        content: body,
+      },
+      {
+        id: 'tier4-unread',
+        url: 'https://example.com/tier4-unread',
+        title: 'Tier 4 Unread',
+        read: false,
+        published_at: 400,
+        content: body,
+      },
+    ]);
+
+    await enqueueOfflineMutation('reader', {
+      articleId: 'pending-save-art',
+      type: 'save',
+    });
+
+    await cacheDigest('reader', {
+      id: 'tier3-digest-old',
+      generatedAt: 500,
+      payload: { items: [{ id: 'x', title: 'Old Digest' }] },
+    });
+
+    // Simulate quota failure on first 3 digest writes, succeeding on 4th (after 3 passes)
+    const originalReplace = memory.replaceRecords;
+    let digestWriteFailures = 3;
+    const replaceSpy = vi
+      .spyOn(memory, 'replaceRecords')
+      .mockImplementation(async (name, records, removed) => {
+        if (
+          name === 'digests' &&
+          records.length > 0 &&
+          digestWriteFailures > 0
+        ) {
+          digestWriteFailures -= 1;
+          throw new DOMException('Quota exceeded', 'QuotaExceededError');
+        }
+        return originalReplace(name, records, removed);
+      });
+
+    try {
+      await cacheDigest('reader', {
+        id: 'new-digest',
+        generatedAt: 1000,
+        payload: { items: [{ id: 'y', title: 'New Digest' }] },
+      });
+
+      // Pass 1 evicted Tier 1 (history + recovery), Pass 2 stripped Tier 2 (read),
+      // Pass 3 swept Tier 3 (old digest) + Tier 4 (unread body).
+      const remainingArticles = await getCachedArticles('reader');
+      const byId = new Map(remainingArticles.map((a) => [a.id, a]));
+      expect(byId.has('tier1-history')).toBe(false);
+      expect(byId.has('tier1-recovery')).toBe(false);
+      expect(byId.get('tier2-read')?.content).toBeNull();
+      expect(byId.get('tier4-unread')?.content).toBeNull();
+
+      // Pending-save article and outbox mutation must be preserved intact
+      expect(byId.get('pending-save-art')?.content).toBe(body);
+      expect(byId.get('pending-save-art')?.saved).toBe(true);
+      const outbox = await getOfflineMutations('reader');
+      expect(outbox).toHaveLength(1);
+      expect(outbox[0]?.articleId).toBe('pending-save-art');
+
+      // Old digest was evicted, new digest succeeded
+      const digests = await getCachedDigests('reader');
+      expect(digests.map((d) => d.id)).toEqual(['new-digest']);
+    } finally {
+      replaceSpy.mockRestore();
+    }
   });
 });

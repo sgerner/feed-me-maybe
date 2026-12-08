@@ -3,11 +3,13 @@ import {
   clearOfflineStores,
   getAllRecords,
   getMetaValue,
+  MAX_QUOTA_EVICTION_PASSES,
   normalizeOfflineScope,
   putMetaValue,
   putRecords,
   replaceRecords,
   scopedKey,
+  withQuotaRecovery,
 } from './db';
 import {
   clearOnlineSaves,
@@ -140,6 +142,12 @@ function normalizeLimits(limits: OfflineStorageLimits = {}) {
     digests: Math.max(
       0,
       Math.floor(limits.digests ?? DEFAULT_OFFLINE_LIMITS.digests),
+    ),
+    articleBodyBytes: Math.max(
+      0,
+      Math.floor(
+        limits.articleBodyBytes ?? DEFAULT_OFFLINE_LIMITS.articleBodyBytes,
+      ),
     ),
   };
 }
@@ -1185,6 +1193,15 @@ function sortSavedArticles(a: CachedArticle, b: CachedArticle): number {
   return b.updatedAt - a.updatedAt || b.id.localeCompare(a.id);
 }
 
+function estimateArticleBodyBytes(article: {
+  content?: string | null;
+}): number {
+  if (typeof article.content !== 'string' || article.content.length === 0) {
+    return 0;
+  }
+  return article.content.length * 2;
+}
+
 function trimArticles(
   records: CachedArticle[],
   limits: ReturnType<typeof normalizeLimits>,
@@ -1259,7 +1276,58 @@ function trimArticles(
     0,
     limits.articles,
   );
-  return [...saved, ...recent, ...history, ...recoveryCandidates];
+  const kept = [...saved, ...recent, ...history, ...recoveryCandidates];
+
+  let totalBodyBytes = 0;
+  for (const article of kept) {
+    totalBodyBytes += estimateArticleBodyBytes(article);
+  }
+  if (totalBodyBytes <= limits.articleBodyBytes) {
+    return kept;
+  }
+
+  const protectedBodyKeys = new Set<string>([
+    ...protectedSavedKeys,
+    ...transientOnlineSaveKeys,
+    ...pendingArticleKeys,
+  ]);
+  for (const article of saved) {
+    protectedBodyKeys.add(article.key);
+  }
+
+  const strippedKeys = new Set<string>();
+  const stripCandidatesInOrder = [
+    ...[...restRecovery].reverse(),
+    ...[...history]
+      .filter((article) => !protectedBodyKeys.has(article.key))
+      .reverse(),
+    ...[...recent]
+      .filter(
+        (article) =>
+          !protectedBodyKeys.has(article.key) && Boolean(article.read),
+      )
+      .reverse(),
+    ...[...recent]
+      .filter((article) => !protectedBodyKeys.has(article.key) && !article.read)
+      .reverse(),
+  ];
+
+  for (const candidate of stripCandidatesInOrder) {
+    if (totalBodyBytes <= limits.articleBodyBytes) break;
+    if (strippedKeys.has(candidate.key)) continue;
+    const bodyBytes = estimateArticleBodyBytes(candidate);
+    if (bodyBytes === 0) continue;
+    strippedKeys.add(candidate.key);
+    totalBodyBytes -= bodyBytes;
+  }
+
+  if (strippedKeys.size === 0) {
+    return kept;
+  }
+
+  return kept.map((article) =>
+    strippedKeys.has(article.key) ? { ...article, content: null } : article,
+  );
 }
 
 function getPendingSaveArticleIds(
@@ -1489,6 +1557,238 @@ async function getScopedArticles(scope: string): Promise<CachedArticle[]> {
     .map(normalizeArticleFlags);
 }
 
+interface QuotaEvictionOptions {
+  protectedArticleKeys?: ReadonlySet<string>;
+  excludeDigestKeys?: ReadonlySet<string>;
+}
+
+interface QuotaEvictionResult {
+  freed: boolean;
+  deletedArticleKeys: Set<string>;
+  strippedArticleKeys: Set<string>;
+  deletedDigestKeys: Set<string>;
+}
+
+function isHistoryOrRecoveryEvictionCandidate(article: CachedArticle): boolean {
+  return (
+    isCachedRecoveryCandidate(article) ||
+    (article.history_cached === true &&
+      matchesOfflineVisibility(article, 'history'))
+  );
+}
+
+function sortOldestEvictionCandidate(
+  a: CachedArticle,
+  b: CachedArticle,
+): number {
+  const aTime =
+    a.read_at ??
+    a.state_changed_at ??
+    a.published_at ??
+    a.fetched_at ??
+    a.updatedAt ??
+    0;
+  const bTime =
+    b.read_at ??
+    b.state_changed_at ??
+    b.published_at ??
+    b.fetched_at ??
+    b.updatedAt ??
+    0;
+  return aTime - bTime || a.id.localeCompare(b.id);
+}
+
+async function getProtectedEvictionKeys(
+  scope: string,
+  articles: CachedArticle[],
+  extraProtectedKeys?: ReadonlySet<string>,
+): Promise<Set<string>> {
+  const pending = await getAllRecords<OfflineMutation>('outbox');
+  const { hideOnOpen: defaultHideOnOpen } =
+    await getOfflineGlobalSettingsInternal(scope);
+  const activeByArticleId = buildActiveMutationsByArticleId(scope, pending);
+  const pendingSaveKeys = getPendingSaveKeys(scope, pending);
+  const pendingArticleKeys = getPendingArticleKeys(scope, pending);
+  const failedSaveIds = getFailedSaveArticleIds(scope, pending);
+  const onlineSaveKeys = getProtectedOnlineSaveKeys(scope);
+  const protectedSavedKeys = getProtectedSavedKeys(
+    articles,
+    activeByArticleId,
+    pendingSaveKeys,
+    failedSaveIds,
+    onlineSaveKeys,
+    defaultHideOnOpen,
+  );
+  const protectedKeys = new Set<string>([
+    ...protectedSavedKeys,
+    ...pendingArticleKeys,
+    ...(extraProtectedKeys ?? []),
+  ]);
+  for (const article of articles) {
+    if (article.saved === true) {
+      protectedKeys.add(article.key);
+    }
+  }
+  return protectedKeys;
+}
+
+async function evictCachedDataForQuotaInternal(
+  scope: string,
+  pass: number,
+  options: QuotaEvictionOptions = {},
+): Promise<QuotaEvictionResult> {
+  const deletedArticleKeys = new Set<string>();
+  const strippedArticleKeys = new Set<string>();
+  const deletedDigestKeys = new Set<string>();
+  let freed = false;
+  let articlesModified = false;
+  const evictAllRemaining = pass >= MAX_QUOTA_EVICTION_PASSES;
+
+  const articles = await getScopedArticles(scope);
+  const protectedKeys = await getProtectedEvictionKeys(
+    scope,
+    articles,
+    options.protectedArticleKeys,
+  );
+  const isEvictableArticle = (article: CachedArticle): boolean =>
+    article.saved !== true && !protectedKeys.has(article.key);
+
+  // Tier 1: oldest non-saved history and recovery articles
+  const historyAndRecovery = articles
+    .filter(
+      (article) =>
+        isEvictableArticle(article) &&
+        isHistoryOrRecoveryEvictionCandidate(article),
+    )
+    .sort(sortOldestEvictionCandidate);
+  if (historyAndRecovery.length > 0) {
+    const keysToDelete = historyAndRecovery.map((article) => article.key);
+    await replaceRecords('articles', [], keysToDelete);
+    for (const key of keysToDelete) deletedArticleKeys.add(key);
+    freed = true;
+    articlesModified = true;
+    if (!evictAllRemaining) {
+      notifyOfflineArticlesChanged();
+      return {
+        freed,
+        deletedArticleKeys,
+        strippedArticleKeys,
+        deletedDigestKeys,
+      };
+    }
+  }
+
+  // Tier 2: HTML content bodies from non-saved read articles
+  const readWithBodies = articles
+    .filter(
+      (article) =>
+        !deletedArticleKeys.has(article.key) &&
+        isEvictableArticle(article) &&
+        Boolean(article.read) &&
+        estimateArticleBodyBytes(article) > 0,
+    )
+    .sort(sortOldestEvictionCandidate);
+  if (readWithBodies.length > 0) {
+    const stripped = readWithBodies.map((article) => ({
+      ...article,
+      content: null,
+    }));
+    try {
+      await replaceRecords('articles', stripped, []);
+      for (const article of stripped) strippedArticleKeys.add(article.key);
+      freed = true;
+      articlesModified = true;
+      if (!evictAllRemaining) {
+        notifyOfflineArticlesChanged();
+        return {
+          freed,
+          deletedArticleKeys,
+          strippedArticleKeys,
+          deletedDigestKeys,
+        };
+      }
+    } catch {
+      // If stripping bodies cannot commit under zero quota, continue to delete tiers.
+    }
+  }
+
+  // Tier 3: oldest digests
+  const scopedDigests = (await getAllRecords<CachedDigest>('digests'))
+    .filter(
+      (item) =>
+        item.scope === scope &&
+        item.cacheVersion === OFFLINE_CACHE_VERSION &&
+        (evictAllRemaining || !options.excludeDigestKeys?.has(item.key)),
+    )
+    .sort((a, b) => sortCachedDigests(b, a));
+  if (scopedDigests.length > 0) {
+    const digestKeysToDelete = scopedDigests.map((item) => item.key);
+    await replaceRecords('digests', [], digestKeysToDelete);
+    for (const key of digestKeysToDelete) deletedDigestKeys.add(key);
+    freed = true;
+    if (!evictAllRemaining) {
+      if (articlesModified) notifyOfflineArticlesChanged();
+      return {
+        freed,
+        deletedArticleKeys,
+        strippedArticleKeys,
+        deletedDigestKeys,
+      };
+    }
+  }
+
+  // Tier 4: HTML content bodies from oldest non-saved unread articles
+  const unreadWithBodies = articles
+    .filter(
+      (article) =>
+        !deletedArticleKeys.has(article.key) &&
+        !strippedArticleKeys.has(article.key) &&
+        isEvictableArticle(article) &&
+        !article.read &&
+        estimateArticleBodyBytes(article) > 0,
+    )
+    .sort(sortOldestEvictionCandidate);
+  if (unreadWithBodies.length > 0) {
+    const stripped = unreadWithBodies.map((article) => ({
+      ...article,
+      content: null,
+    }));
+    try {
+      await replaceRecords('articles', stripped, []);
+      for (const article of stripped) strippedArticleKeys.add(article.key);
+      freed = true;
+      articlesModified = true;
+    } catch {
+      // Nothing further to strip if storage rejects even smaller writes.
+    }
+  }
+
+  if (articlesModified) {
+    notifyOfflineArticlesChanged();
+  }
+  return {
+    freed,
+    deletedArticleKeys,
+    strippedArticleKeys,
+    deletedDigestKeys,
+  };
+}
+
+export async function evictCachedDataForQuota(
+  userScope: string,
+  pass = 1,
+  options: QuotaEvictionOptions & { expectedGeneration?: number } = {},
+): Promise<boolean> {
+  const generation = options.expectedGeneration ?? clearGeneration;
+  if (generation !== clearGeneration || inFlightClears > 0) {
+    return false;
+  }
+  const scope = await resolveWritableScopeInternal(userScope, generation);
+  if (!scope || generation !== clearGeneration) return false;
+  const result = await evictCachedDataForQuotaInternal(scope, pass, options);
+  return result.freed;
+}
+
 async function commitArticleChanges(
   existing: CachedArticle[],
   kept: CachedArticle[],
@@ -1497,15 +1797,123 @@ async function commitArticleChanges(
     existing.map((article) => [article.key, article]),
   );
   const keptKeys = new Set(kept.map((article) => article.key));
-  const deleteKeys = existing
-    .filter((article) => !keptKeys.has(article.key))
-    .map((article) => article.key);
-  const changedRecords = kept.filter((article) => {
+  const deleteKeySet = new Set(
+    existing
+      .filter((article) => !keptKeys.has(article.key))
+      .map((article) => article.key),
+  );
+  let changedRecords = kept.filter((article) => {
     const previous = existingByKey.get(article.key);
     return !previous || hasCachedArticleChanged(previous, article);
   });
-  await replaceRecords('articles', changedRecords, deleteKeys);
-  if (changedRecords.length > 0 || deleteKeys.length > 0) {
+  const scope = kept[0]?.scope ?? existing[0]?.scope;
+
+  await withQuotaRecovery(
+    () => replaceRecords('articles', changedRecords, [...deleteKeySet]),
+    async (pass) => {
+      if (!scope) return false;
+      const eviction = await evictCachedDataForQuotaInternal(scope, pass);
+      let batchPruned = false;
+
+      if (
+        eviction.deletedArticleKeys.size > 0 ||
+        eviction.strippedArticleKeys.size > 0
+      ) {
+        const nextChanged: CachedArticle[] = [];
+        for (const article of changedRecords) {
+          if (eviction.deletedArticleKeys.has(article.key)) {
+            if (existingByKey.has(article.key)) {
+              deleteKeySet.add(article.key);
+            }
+            batchPruned = true;
+            continue;
+          }
+          if (
+            eviction.strippedArticleKeys.has(article.key) &&
+            estimateArticleBodyBytes(article) > 0
+          ) {
+            nextChanged.push({ ...article, content: null });
+            batchPruned = true;
+            continue;
+          }
+          nextChanged.push(article);
+        }
+        changedRecords = nextChanged;
+      }
+
+      if (!eviction.freed && !batchPruned && changedRecords.length > 0) {
+        const protectedKeys = await getProtectedEvictionKeys(
+          scope,
+          changedRecords,
+        );
+        const isEvictable = (article: CachedArticle): boolean =>
+          article.saved !== true && !protectedKeys.has(article.key);
+        const dropOrStripBatch = (evictAll: boolean): boolean => {
+          let modified = false;
+          const historyRecoveryKeys = new Set(
+            changedRecords
+              .filter(
+                (article) =>
+                  isEvictable(article) &&
+                  isHistoryOrRecoveryEvictionCandidate(article),
+              )
+              .map((article) => article.key),
+          );
+          if (historyRecoveryKeys.size > 0) {
+            changedRecords = changedRecords.filter((article) => {
+              if (!historyRecoveryKeys.has(article.key)) return true;
+              if (existingByKey.has(article.key)) deleteKeySet.add(article.key);
+              return false;
+            });
+            modified = true;
+            if (!evictAll) return true;
+          }
+          const readStripKeys = new Set(
+            changedRecords
+              .filter(
+                (article) =>
+                  isEvictable(article) &&
+                  Boolean(article.read) &&
+                  estimateArticleBodyBytes(article) > 0,
+              )
+              .map((article) => article.key),
+          );
+          if (readStripKeys.size > 0) {
+            changedRecords = changedRecords.map((article) =>
+              readStripKeys.has(article.key)
+                ? { ...article, content: null }
+                : article,
+            );
+            modified = true;
+            if (!evictAll) return true;
+          }
+          const unreadStripKeys = new Set(
+            changedRecords
+              .filter(
+                (article) =>
+                  isEvictable(article) &&
+                  !article.read &&
+                  estimateArticleBodyBytes(article) > 0,
+              )
+              .map((article) => article.key),
+          );
+          if (unreadStripKeys.size > 0) {
+            changedRecords = changedRecords.map((article) =>
+              unreadStripKeys.has(article.key)
+                ? { ...article, content: null }
+                : article,
+            );
+            modified = true;
+          }
+          return modified;
+        };
+        batchPruned = dropOrStripBatch(pass >= MAX_QUOTA_EVICTION_PASSES);
+      }
+
+      return eviction.freed || batchPruned;
+    },
+  );
+  if (changedRecords.length > 0 || deleteKeySet.size > 0) {
     notifyOfflineArticlesChanged();
   }
 }
@@ -3341,11 +3749,29 @@ export async function cacheDigest(
     const deleteKeys = existing
       .filter((item) => !keptKeys.has(item.key))
       .map((item) => item.key);
-    const recordsToWrite = kept.filter(
+    let recordsToWrite = kept.filter(
       (item) => existingByKey.get(item.key) !== item,
     );
+    const deleteKeySet = new Set(deleteKeys);
+    const excludeDigestKeys = new Set([targetKey]);
     if (generation !== clearGeneration) return;
-    await replaceRecords('digests', recordsToWrite, deleteKeys);
+    await withQuotaRecovery(
+      () => replaceRecords('digests', recordsToWrite, [...deleteKeySet]),
+      async (pass) => {
+        const eviction = await evictCachedDataForQuotaInternal(scope, pass, {
+          excludeDigestKeys,
+        });
+        if (eviction.deletedDigestKeys.size > 0) {
+          recordsToWrite = recordsToWrite.filter(
+            (item) => !eviction.deletedDigestKeys.has(item.key),
+          );
+          for (const key of eviction.deletedDigestKeys) {
+            if (existingByKey.has(key)) deleteKeySet.add(key);
+          }
+        }
+        return eviction.freed;
+      },
+    );
   });
 }
 
@@ -3959,7 +4385,19 @@ export async function reconcileCachedDigestsInStore(
       });
     }
     if (updated.length > 0) {
-      await replaceRecords('digests', updated, []);
+      let pendingUpdated = updated;
+      await withQuotaRecovery(
+        () => replaceRecords('digests', pendingUpdated, []),
+        async (pass) => {
+          const eviction = await evictCachedDataForQuotaInternal(scope, pass);
+          if (eviction.deletedDigestKeys.size > 0) {
+            pendingUpdated = pendingUpdated.filter(
+              (item) => !eviction.deletedDigestKeys.has(item.key),
+            );
+          }
+          return eviction.freed;
+        },
+      );
     }
   });
 }
@@ -6718,7 +7156,33 @@ export async function applyMutationsToCachedArticles(
       }
     }
     if (changed.size === 0 || generation !== clearGeneration) return;
-    await putRecords('articles', [...changed.values()]);
+    let recordsToWrite = [...changed.values()];
+    const protectedTargetKeys = new Set(
+      recordsToWrite.map((article) => article.key),
+    );
+    await withQuotaRecovery(
+      () => putRecords('articles', recordsToWrite),
+      async (pass) => {
+        const eviction = await evictCachedDataForQuotaInternal(scope, pass, {
+          protectedArticleKeys: protectedTargetKeys,
+        });
+        if (!eviction.freed && pass >= MAX_QUOTA_EVICTION_PASSES) {
+          let strippedAny = false;
+          recordsToWrite = recordsToWrite.map((article) => {
+            if (
+              article.saved !== true &&
+              estimateArticleBodyBytes(article) > 0
+            ) {
+              strippedAny = true;
+              return { ...article, content: null };
+            }
+            return article;
+          });
+          return strippedAny;
+        }
+        return eviction.freed;
+      },
+    );
     notifyOfflineArticlesChanged();
   });
 }

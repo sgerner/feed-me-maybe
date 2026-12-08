@@ -64,7 +64,7 @@ export async function fetchWithCsrf(
       ? input.headers
       : undefined);
 
-  const createAttemptInit = (headers: Headers): RequestInit => {
+  const createAttemptSignal = (): AbortSignal | undefined => {
     const effectiveTimeoutMs =
       timeoutMs === null
         ? undefined
@@ -76,10 +76,13 @@ export async function fetchWithCsrf(
       effectiveTimeoutMs !== undefined && effectiveTimeoutMs > 0
         ? AbortSignal.timeout(effectiveTimeoutMs)
         : undefined;
-    const signal =
-      requestInit.signal && timeoutSignal
-        ? AbortSignal.any([requestInit.signal, timeoutSignal])
-        : (requestInit.signal ?? timeoutSignal);
+    return requestInit.signal && timeoutSignal
+      ? AbortSignal.any([requestInit.signal, timeoutSignal])
+      : (requestInit.signal ?? timeoutSignal);
+  };
+
+  const createAttemptInit = (headers: Headers): RequestInit => {
+    const signal = createAttemptSignal();
     return {
       ...requestInit,
       headers,
@@ -96,11 +99,12 @@ export async function fetchWithCsrf(
 
   let refreshedToken = getCsrfToken();
   if (!refreshedToken) {
+    const refreshSignal = createAttemptSignal();
     await effectiveFetch('/login', {
       method: 'GET',
       credentials: 'include',
       cache: 'no-store',
-      ...(requestInit.signal ? { signal: requestInit.signal } : {}),
+      ...(refreshSignal ? { signal: refreshSignal } : {}),
     }).catch(() => null);
     if (requestInit.signal?.aborted) {
       return response;
