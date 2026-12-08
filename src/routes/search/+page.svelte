@@ -47,16 +47,18 @@
   import {
     applyOperatorSuggestionToQuery,
     deriveToolbarStateFromQuery,
+    extractStructuredFeedFilters,
+    formatSearchQueryForDisplay,
     getSearchOperatorSuggestions,
     parseSearchQuery,
+    removeActiveTokenFromQuery,
     SearchQueryError,
+    serializeStructuredFeedQuery,
     setQueryCategoryFilter,
     setQueryDatePreset,
     setQueryFeedFilter,
     setQueryScope,
     setQueryStateFilter,
-    stripIncompleteTrailingOperators,
-    toggleQueryFeedExclusion,
     tokenizeSearchInput,
     type FeedPickerOption,
     type SearchDatePresetValue,
@@ -237,6 +239,8 @@
   );
 
   let query = $state('');
+  let includedFeedIds = $state<string[]>([]);
+  let excludedFeedIds = $state<string[]>([]);
   let sort = $state<SearchSort>('relevance');
   let activeSearchQuery = $state('');
   let activeSearchSort = $state<SearchSort>('relevance');
@@ -276,6 +280,7 @@
   let editingSavedSearchName = $state('');
   let searchInputEl = $state<HTMLInputElement | null>(null);
   let searchSubmitButtonEl = $state<HTMLButtonElement | null>(null);
+  let feedFilterChipsEl = $state<HTMLDivElement | null>(null);
   let matchingFeedsEl = $state<HTMLDivElement | null>(null);
   let retrySearchButtonEl = $state<HTMLButtonElement | null>(null);
   let inputFocused = $state(false);
@@ -358,26 +363,25 @@
     return unique.sort((a, b) => a.localeCompare(b));
   });
 
+  const fullQuery = $derived(
+    serializeStructuredFeedQuery(query, includedFeedIds, excludedFeedIds),
+  );
   const derivedToolbar = $derived(
-    deriveToolbarStateFromQuery(query, availableFeeds, availableCategories),
+    deriveToolbarStateFromQuery(fullQuery, availableFeeds, availableCategories),
   );
   const activeFilter = $derived(derivedToolbar.stateFilter);
   const activeScope = $derived(derivedToolbar.scope);
   const activeFeed = $derived(derivedToolbar.feedValue);
   const activeCategory = $derived(derivedToolbar.categoryValue);
   const activeDatePreset = $derived(derivedToolbar.datePreset);
-  const activeFeedOption = $derived(
-    activeFeed
-      ? (availableFeeds.find(
-          (feed) =>
-            feed.id.trim().toLowerCase() === activeFeed.trim().toLowerCase(),
-        ) ?? null)
-      : null,
-  );
   const returnStreamTarget = $derived(
     describeSearchReturnTarget(returnStreamUrl, availableFeeds),
   );
-  const currentBuiltQuery = $derived(stripIncompleteTrailingOperators(query));
+  const currentBuiltQuery = $derived(
+    serializeStructuredFeedQuery(query, includedFeedIds, excludedFeedIds, {
+      stripIncomplete: true,
+    }),
+  );
   const canSortByRelevance = $derived(canQueryUseRelevance(currentBuiltQuery));
   const effectiveSort = $derived<SearchSort>(
     resolveEffectiveSearchSort(
@@ -581,6 +585,35 @@
     return Object.values(seen);
   });
 
+  const activeFeedChips = $derived.by<
+    Array<{ kind: 'include' | 'exclude'; id: string; label: string }>
+  >(() => {
+    const resolveLabel = (feedId: string): string => {
+      const normalized = feedId.trim().toLowerCase();
+      const known = availableFeeds.find(
+        (feed) => feed.id.trim().toLowerCase() === normalized,
+      );
+      if (known) return formatFeedPickerLabel(known, availableFeeds);
+      const matched = matchedFeeds.find(
+        (feed) => feed.id.trim().toLowerCase() === normalized,
+      );
+      if (matched?.title) return matched.title;
+      return 'Unknown feed';
+    };
+    return [
+      ...includedFeedIds.map((id) => ({
+        kind: 'include' as const,
+        id,
+        label: resolveLabel(id),
+      })),
+      ...excludedFeedIds.map((id) => ({
+        kind: 'exclude' as const,
+        id,
+        label: resolveLabel(id),
+      })),
+    ];
+  });
+
   const activeSearchOrigin = $derived(
     buildSearchOriginUrl(activeSearchQuery, activeSearchSort),
   );
@@ -635,10 +668,82 @@
     return matchesSearchStateFilters(article, filters);
   }
 
+  function sameFeedId(a: string, b: string): boolean {
+    return a.trim().toLowerCase() === b.trim().toLowerCase();
+  }
+
+  function applyFullQuery(rawQuery: string): void {
+    const extracted = extractStructuredFeedFilters(rawQuery, availableFeeds);
+    query = extracted.textQuery;
+    includedFeedIds = extracted.includedFeedIds;
+    excludedFeedIds = extracted.excludedFeedIds;
+    cursorIndex = query.length;
+  }
+
+  function promoteTypedFeedTokensToChips(): void {
+    if (!query.trim() || availableFeeds.length === 0) return;
+    const extracted = extractStructuredFeedFilters(query, availableFeeds);
+    if (
+      extracted.includedFeedIds.length === 0 &&
+      extracted.excludedFeedIds.length === 0
+    ) {
+      return;
+    }
+    query = extracted.textQuery;
+    for (const id of extracted.includedFeedIds) {
+      if (!includedFeedIds.some((existing) => sameFeedId(existing, id))) {
+        includedFeedIds = [...includedFeedIds, id];
+      }
+    }
+    for (const id of extracted.excludedFeedIds) {
+      if (!excludedFeedIds.some((existing) => sameFeedId(existing, id))) {
+        excludedFeedIds = [...excludedFeedIds, id];
+      }
+    }
+    cursorIndex = query.length;
+  }
+
+  function stripMatchingFeedTokensFromQuery(
+    rawQuery: string,
+    feedId: string,
+    feedTitle = '',
+  ): string {
+    const targetIdLower = feedId.trim().toLowerCase();
+    const targetTitleLower = feedTitle.trim().toLowerCase();
+    const matchesTarget = (raw: string): boolean => {
+      const normalized = raw.replace(/^"|"$/g, '').trim().toLowerCase();
+      return (
+        (Boolean(targetIdLower) && normalized === targetIdLower) ||
+        (Boolean(targetTitleLower) && normalized === targetTitleLower)
+      );
+    };
+    const tokens = tokenizeSearchInput(rawQuery);
+    const kept: string[] = [];
+    for (let i = 0; i < tokens.length; i += 1) {
+      const token = tokens[i];
+      if (token === 'NOT' && i + 1 < tokens.length) {
+        const m = tokens[i + 1].match(/^(?:feed|from):(.*)$/i);
+        if (m && matchesTarget(m[1])) {
+          i += 1;
+          continue;
+        }
+      }
+      const m = token.match(/^-?(?:feed|from):(.*)$/i);
+      if (m && matchesTarget(m[1])) {
+        continue;
+      }
+      kept.push(token);
+    }
+    return kept.join(' ').trim();
+  }
+
   function buildSearchQuery(stripIncomplete = false): string {
-    return stripIncomplete
-      ? stripIncompleteTrailingOperators(query)
-      : query.trim();
+    return serializeStructuredFeedQuery(
+      query,
+      includedFeedIds,
+      excludedFeedIds,
+      { stripIncomplete },
+    );
   }
 
   function buildCanonicalSearchOrigin(
@@ -821,6 +926,48 @@
   }
 
   function selectOperatorSuggestion(suggestion: SearchOperatorSuggestion) {
+    if (suggestion.feedFilter) {
+      const removed = removeActiveTokenFromQuery(query, cursorIndex);
+      const isExcluded = suggestion.feedFilter.negated || removed.precededByNot;
+      const feedId = suggestion.feedFilter.feedId;
+      query = removed.query;
+      cursorIndex = removed.nextCursor;
+      if (isExcluded) {
+        includedFeedIds = includedFeedIds.filter(
+          (id) => !sameFeedId(id, feedId),
+        );
+        if (!excludedFeedIds.some((id) => sameFeedId(id, feedId))) {
+          excludedFeedIds = [...excludedFeedIds, feedId];
+        }
+      } else {
+        excludedFeedIds = excludedFeedIds.filter(
+          (id) => !sameFeedId(id, feedId),
+        );
+        if (!includedFeedIds.some((id) => sameFeedId(id, feedId))) {
+          includedFeedIds = [...includedFeedIds, feedId];
+        }
+      }
+      activeSuggestionIndex = -1;
+      suggestionsDismissed = true;
+      showFilters = true;
+      void tick().then(() => {
+        if (searchInputEl) {
+          if (document.activeElement !== searchInputEl) {
+            const dismissed = suggestionsDismissed;
+            searchInputEl.focus();
+            suggestionsDismissed = dismissed;
+          }
+          searchInputEl.setSelectionRange(
+            removed.nextCursor,
+            removed.nextCursor,
+          );
+        }
+      });
+      resetSearchScrollAndSnapshot();
+      void runSearch(true, { allowIncompleteStrip: true });
+      return;
+    }
+
     const applied = applyOperatorSuggestionToQuery(
       query,
       cursorIndex,
@@ -1767,9 +1914,11 @@
   }
 
   function loadSavedSearch(search: Pick<SavedSearchItem, 'query' | 'sort'>) {
-    query = search.query.trim();
-    cursorIndex = query.length;
-    const nextSort = resolveEffectiveSearchSort(query, search.sort);
+    applyFullQuery(search.query);
+    const nextSort = resolveEffectiveSearchSort(
+      buildSearchQuery(false),
+      search.sort,
+    );
     preferredSort = nextSort;
     sort = nextSort;
     showFilters = true;
@@ -1808,14 +1957,65 @@
   }
 
   function applyFeedFilter(nextFeed: string): Promise<boolean> {
-    query = setQueryFeedFilter(query, nextFeed);
+    const trimmed = nextFeed.trim();
+    query = setQueryFeedFilter(query, '');
     cursorIndex = query.length;
+    if (trimmed) {
+      includedFeedIds = [trimmed];
+      excludedFeedIds = excludedFeedIds.filter(
+        (id) => !sameFeedId(id, trimmed),
+      );
+    } else {
+      includedFeedIds = [];
+    }
     showFilters = true;
     if (buildSearchQuery(true) || searched) {
       resetSearchScrollAndSnapshot();
       return runSearch(true, { allowIncompleteStrip: true });
     }
     return Promise.resolve(false);
+  }
+
+  async function removeFeedFilterChip(
+    kind: 'include' | 'exclude',
+    feedId: string,
+    trigger?: HTMLElement | null,
+  ) {
+    const previousChips = activeFeedChips;
+    const removedIndex = previousChips.findIndex(
+      (chip) => chip.kind === kind && sameFeedId(chip.id, feedId),
+    );
+    const focusGuard = createFocusGuard(
+      trigger ??
+        (() => findElementById(`search-feed-chip-remove-${kind}-${feedId}`)),
+    );
+    if (kind === 'include') {
+      includedFeedIds = includedFeedIds.filter((id) => !sameFeedId(id, feedId));
+    } else {
+      excludedFeedIds = excludedFeedIds.filter((id) => !sameFeedId(id, feedId));
+    }
+    const nextChips = activeFeedChips;
+    const targetChip =
+      nextChips[Math.min(Math.max(0, removedIndex), nextChips.length - 1)] ??
+      null;
+    if (buildSearchQuery(true) || searched) {
+      resetSearchScrollAndSnapshot();
+      await runSearch(true, { allowIncompleteStrip: true });
+    }
+    await tick();
+    focusGuard.restore([
+      () =>
+        targetChip
+          ? findElementById(
+              `search-feed-chip-remove-${targetChip.kind}-${targetChip.id}`,
+            )
+          : null,
+      () =>
+        feedFilterChipsEl?.querySelector<HTMLElement>(
+          '[data-feed-filter-remove]',
+        ) ?? null,
+      () => searchInputEl ?? findElementById('search-query'),
+    ]);
   }
 
   function applyCategoryFilter(nextCategory: string) {
@@ -1869,8 +2069,17 @@
     const focusGuard = createFocusGuard(
       trigger ?? (() => findElementById(`search-source-exclude-${feedId}`)),
     );
-    query = toggleQueryFeedExclusion(query, feedId, feedTitle);
+    const wasExcluded = isSourceExcluded(feedId, feedTitle);
+    query = stripMatchingFeedTokensFromQuery(query, feedId, feedTitle);
     cursorIndex = query.length;
+    if (wasExcluded) {
+      excludedFeedIds = excludedFeedIds.filter((id) => !sameFeedId(id, feedId));
+    } else {
+      includedFeedIds = includedFeedIds.filter((id) => !sameFeedId(id, feedId));
+      if (!excludedFeedIds.some((id) => sameFeedId(id, feedId))) {
+        excludedFeedIds = [...excludedFeedIds, feedId];
+      }
+    }
     showFilters = true;
     resetSearchScrollAndSnapshot();
     const settled = await runSearch(true, { allowIncompleteStrip: true });
@@ -1907,6 +2116,7 @@
     if (loading) return;
     suggestionsDismissed = true;
     activeSuggestionIndex = -1;
+    promoteTypedFeedTokensToChips();
     const activeEl =
       typeof document !== 'undefined' ? document.activeElement : null;
     const origin =
@@ -1924,6 +2134,9 @@
   }
 
   function isSourceExcluded(feedId: string, feedTitle = ''): boolean {
+    if (excludedFeedIds.some((id) => sameFeedId(id, feedId))) {
+      return true;
+    }
     const targetIdLower = feedId.trim().toLowerCase();
     const targetTitleLower = feedTitle.trim().toLowerCase();
     const matchesTarget = (raw: string): boolean => {
@@ -2205,8 +2418,7 @@
         const nextQuery = (resolved.searchParams.get('q') || '').trim();
         const nextSort =
           parseSearchSort(resolved.searchParams.get('sort')) ?? null;
-        query = nextQuery;
-        cursorIndex = nextQuery.length;
+        applyFullQuery(nextQuery);
         preferredSort = nextSort;
         sort = resolveEffectiveSearchSort(nextQuery, nextSort);
         showFilters = true;
@@ -2269,6 +2481,8 @@
       loading = false;
       loadingMore = false;
       query = '';
+      includedFeedIds = [];
+      excludedFeedIds = [];
       cursorIndex = 0;
       suggestionsDismissed = false;
       activeSuggestionIndex = -1;
@@ -2295,7 +2509,7 @@
       initialQuery,
       rawUrlSort,
     );
-    const currentQuery = untrack(() => query.trim());
+    const currentQuery = untrack(() => buildSearchQuery(false));
     const currentSort = untrack(() => sort);
     const hasSearched = untrack(() => searched);
 
@@ -2310,8 +2524,7 @@
     ) {
       return;
     }
-    query = initialQuery;
-    cursorIndex = initialQuery.length;
+    applyFullQuery(initialQuery);
     preferredSort = rawUrlSort;
     sort = resolvedUrlSort;
     showFilters = true;
@@ -2421,6 +2634,14 @@
       scrollContainerEl.scrollTop = 0;
     }
     void runSearch(false);
+  });
+
+  $effect(() => {
+    if (availableFeeds.length === 0) return;
+    if (untrack(() => inputFocused)) return;
+    untrack(() => {
+      promoteTypedFeedTokensToChips();
+    });
   });
 
   $effect(() => {
@@ -2619,9 +2840,7 @@
       <input
         id="search-query"
         bind:this={searchInputEl}
-        class="input glass-input h-14 w-full pl-12 {activeFeedOption
-          ? 'pr-36 sm:pr-72'
-          : 'pr-36'} text-base md:text-lg"
+        class="input glass-input h-14 w-full pl-12 pr-36 text-base md:text-lg"
         type="search"
         bind:value={query}
         placeholder="Search stories, title:, -author:, domain:, after:7d…"
@@ -2666,14 +2885,6 @@
         }}
         onkeydown={handleQueryInputKeydown}
       />
-      {#if activeFeedOption}
-        <span
-          data-search-scoped-badge
-          class="pointer-events-none absolute right-28 top-1/2 hidden max-w-44 -translate-y-1/2 truncate rounded-full border border-primary-400/35 bg-primary-500/15 px-2.5 py-1 text-xs font-medium text-primary-200 sm:inline-flex"
-        >
-          Scoped to {activeFeedOption.title}
-        </span>
-      {/if}
       <SpinnerButton
         id="search-submit-button"
         bind:buttonEl={searchSubmitButtonEl}
@@ -2684,6 +2895,47 @@
         busyLabel="Searching…"
       />
     </div>
+    {#if activeFeedChips.length > 0}
+      <div
+        bind:this={feedFilterChipsEl}
+        data-search-feed-chips
+        role="group"
+        aria-label="Active feed filters"
+        class="mt-2.5 flex flex-wrap items-center gap-2"
+      >
+        {#each activeFeedChips as chip (`${chip.kind}:${chip.id}`)}
+          <span
+            data-feed-filter-chip={chip.kind}
+            data-feed-filter-id={chip.id}
+            class="inline-flex max-w-full items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium {chip.kind ===
+            'exclude'
+              ? 'border-error-400/40 bg-error-500/15 text-error-200'
+              : 'border-primary-400/40 bg-primary-500/15 text-primary-200'}"
+          >
+            <span class="truncate">
+              {chip.kind === 'exclude' ? 'Exclude' : 'Feed'}: {chip.label}
+            </span>
+            <button
+              id="search-feed-chip-remove-{chip.kind}-{chip.id}"
+              type="button"
+              data-feed-filter-remove
+              class="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-sm leading-none transition hover:bg-white/10 hover:text-surface-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400/60"
+              aria-label="Remove {chip.kind === 'exclude'
+                ? 'Exclude'
+                : 'Feed'}: {chip.label} filter"
+              onclick={(event) =>
+                void removeFeedFilterChip(
+                  chip.kind,
+                  chip.id,
+                  event.currentTarget,
+                )}
+            >
+              <span aria-hidden="true">×</span>
+            </button>
+          </span>
+        {/each}
+      </div>
+    {/if}
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div
       class="mt-2 rounded-sm border border-white/10 bg-surface-900/80 p-2 backdrop-blur-md {showOperatorSuggestions
@@ -3192,7 +3444,10 @@
                     <code
                       class="rounded bg-white/5 px-2 py-0.5 font-mono text-xs text-primary-200"
                     >
-                      {savedSearch.query}
+                      {formatSearchQueryForDisplay(
+                        savedSearch.query,
+                        availableFeeds,
+                      )}
                     </code>
                     <span
                       class="rounded-full border border-white/10 bg-white/5 px-2.5 py-0.5 text-[11px] font-medium text-surface-200"
@@ -3360,7 +3615,7 @@
             label={feed.title}
             contextKey={feed.id}
             title={isFilteredToFeed
-              ? `Remove feed:${feed.id} filter`
+              ? `Remove ${feed.title} filter`
               : `Filter search to ${feed.title}`}
             onclick={(event) =>
               void toggleSourceFeed(feed.id, feed.title, event.currentTarget)}

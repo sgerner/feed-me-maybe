@@ -1120,6 +1120,8 @@ describe('/search +page.svelte combobox semantics and loading focus preservation
   async function mountSearchPage(
     options: {
       initialUrl?: string;
+      feeds?: Array<Record<string, unknown>>;
+      savedSearches?: Array<Record<string, unknown>>;
       onSearchFetch?: (
         url: string,
         init?: RequestInit,
@@ -1283,12 +1285,12 @@ describe('/search +page.svelte combobox semantics and loading focus preservation
       state: {} as Record<string, unknown>,
       data: {
         userId: 'reader-1',
-        feeds: [
+        feeds: options.feeds ?? [
           { id: 'feed-alpha', title: 'Alpha Tech', category: 'Tech' },
           { id: 'feed-beta', title: 'Beta Science', category: 'Science' },
         ],
         feedCategories: ['Science', 'Tech'],
-        savedSearches: [],
+        savedSearches: options.savedSearches ?? [],
       } as Record<string, unknown>,
     });
     Object.defineProperty(pageState, 'page', {
@@ -1345,7 +1347,9 @@ describe('/search +page.svelte combobox semantics and loading focus preservation
 
     const instance = mount(SearchPage, {
       target: container,
-      props: { data: { savedSearches: [] } as any },
+      props: {
+        data: { savedSearches: options.savedSearches ?? [] } as any,
+      },
     });
     cleanupFns.push(() => unmount(instance));
     flushSync();
@@ -1884,5 +1888,236 @@ describe('/search +page.svelte combobox semantics and loading focus preservation
     );
     expect(firstCard).not.toBeNull();
     expect(firstCard!.contains(document.activeElement)).toBe(true);
+  });
+
+  it('extracts feed:<uuid> URLs into removable readable chips without UUIDs in #search-query, formats saved searches, updates tooltips, and supports duplicate titles and autocomplete', async () => {
+    const vergeId = '11111111-1111-4111-8111-111111111111';
+    const hnId = '22222222-2222-4222-8222-222222222222';
+    const relAlphaId = '33333333-3333-4333-8333-333333333333';
+    const relBetaId = '44444444-4444-4444-8444-444444444444';
+    const deletedFeedId = '99999999-9999-4999-8999-999999999999';
+
+    const requestedQueries: string[] = [];
+    const { document, input, typeQuery, flushUi } = await mountSearchPage({
+      initialUrl: `http://localhost/search?q=${encodeURIComponent(`feed:${vergeId}`)}`,
+      feeds: [
+        {
+          id: vergeId,
+          title: 'The Verge',
+          url: 'https://www.theverge.com/rss/index.xml',
+          site_url: 'https://www.theverge.com',
+          category: 'Tech',
+        },
+        {
+          id: hnId,
+          title: 'Hacker News',
+          url: 'https://news.ycombinator.com/rss',
+          site_url: 'https://news.ycombinator.com',
+          category: 'Tech',
+        },
+        {
+          id: relAlphaId,
+          title: 'Releases',
+          url: 'https://alpha.example/feed.xml',
+          site_url: 'https://alpha.example',
+          category: 'Engineering',
+        },
+        {
+          id: relBetaId,
+          title: 'Releases',
+          url: 'https://beta.example/feed.xml',
+          site_url: 'https://beta.example',
+          category: 'Engineering',
+        },
+      ],
+      savedSearches: [
+        {
+          id: 'ss-uuid',
+          name: 'Browser news',
+          query: `browser engines feed:${vergeId} -feed:${hnId}`,
+          sort: 'relevance',
+          pinned: true,
+          unreadCount: 4,
+          totalCount: 14,
+        },
+        {
+          id: 'ss-dup-and-deleted',
+          name: 'Release radar',
+          query: `feed:${relAlphaId} -feed:${deletedFeedId}`,
+          sort: 'recent',
+          pinned: false,
+          unreadCount: 1,
+          totalCount: 3,
+        },
+      ],
+      onSearchFetch: (rawUrl) => {
+        const parsedUrl = new URL(rawUrl, 'http://localhost');
+        requestedQueries.push(parsedUrl.searchParams.get('q') ?? '');
+        return Response.json({
+          articles: [
+            makeSearchArticle({
+              id: 'art-verge',
+              feedId: vergeId,
+              feedTitle: 'The Verge',
+              title: 'WebGPU shaders',
+            }),
+            makeSearchArticle({
+              id: 'art-hn',
+              feedId: hnId,
+              feedTitle: 'Hacker News',
+              title: 'Show HN: Browser engine',
+            }),
+          ],
+          total: 2,
+          nextCursor: null,
+          sort: parsedUrl.searchParams.get('sort') || 'recent',
+        });
+      },
+    });
+
+    // 1. Navigating to /search?q=feed:<uuid> keeps #search-query empty and renders a visible readable chip (no desktop-only badge).
+    expect(input.value).toBe('');
+    expect(document.querySelector('[data-search-scoped-badge]')).toBeNull();
+    const chipStrip = document.querySelector('[data-search-feed-chips]');
+    expect(chipStrip).not.toBeNull();
+    expect(chipStrip!.className).not.toContain('hidden');
+    const includeChip = chipStrip!.querySelector(
+      `[data-feed-filter-chip="include"][data-feed-filter-id="${vergeId}"]`,
+    );
+    expect(includeChip).not.toBeNull();
+    expect(includeChip!.textContent).toContain('Feed: The Verge');
+    expect(includeChip!.textContent).not.toContain(vergeId);
+    expect(requestedQueries[0]).toBe(`feed:${vergeId}`);
+
+    // 2. Active source chip tooltip uses plain feed title with no UUID.
+    const vergeSourceBtn = document.getElementById(
+      `search-source-filter-${vergeId}`,
+    ) as HTMLButtonElement | null;
+    expect(vergeSourceBtn).not.toBeNull();
+    expect(vergeSourceBtn!.getAttribute('title')).toBe(
+      'Remove The Verge filter',
+    );
+    expect(vergeSourceBtn!.getAttribute('title')).not.toContain(vergeId);
+
+    // 3. Saved search rows render readable feed titles (with host disambiguation) and fall back on deleted feed IDs.
+    const savedRow = document.querySelector(
+      '[data-saved-search-row="ss-uuid"]',
+    );
+    expect(savedRow).not.toBeNull();
+    const savedCode = savedRow!.querySelector('code');
+    expect(savedCode?.textContent?.trim()).toBe(
+      'browser engines feed:"The Verge" -feed:"Hacker News"',
+    );
+    expect(savedCode?.textContent).not.toContain(vergeId);
+    expect(savedCode?.textContent).not.toContain(hnId);
+
+    const dupRowCode = document.querySelector(
+      '[data-saved-search-row="ss-dup-and-deleted"] code',
+    );
+    expect(dupRowCode?.textContent?.trim()).toBe(
+      `feed:"Releases (alpha.example)" -feed:${deletedFeedId}`,
+    );
+
+    // 4. Excluding a source chip adds a distinct error-tinted Exclude chip without putting UUID in #search-query.
+    const excludeHnBtn = document.getElementById(
+      `search-source-exclude-${hnId}`,
+    ) as HTMLButtonElement | null;
+    expect(excludeHnBtn).not.toBeNull();
+    excludeHnBtn!.click();
+    await flushUi();
+
+    expect(input.value).toBe('');
+    const excludeChip = document.querySelector(
+      `[data-feed-filter-chip="exclude"][data-feed-filter-id="${hnId}"]`,
+    );
+    expect(excludeChip).not.toBeNull();
+    expect(excludeChip!.textContent).toContain('Exclude: Hacker News');
+    expect(excludeChip!.className).toContain('border-error-400/40');
+    expect(requestedQueries.at(-1)).toBe(`feed:${vergeId} -feed:${hnId}`);
+
+    // 5. Removing the included chip restores focus to the next remaining chip remove button, then to #search-query.
+    const removeVergeBtn = document.getElementById(
+      `search-feed-chip-remove-include-${vergeId}`,
+    ) as HTMLButtonElement;
+    removeVergeBtn.focus();
+    expect(document.activeElement).toBe(removeVergeBtn);
+    removeVergeBtn.click();
+    await flushUi();
+
+    const removeHnBtn = document.getElementById(
+      `search-feed-chip-remove-exclude-${hnId}`,
+    ) as HTMLButtonElement;
+    expect(removeHnBtn).not.toBeNull();
+    expect(document.activeElement).toBe(removeHnBtn);
+
+    removeHnBtn.click();
+    await flushUi();
+    expect(document.querySelector('[data-search-feed-chips]')).toBeNull();
+    expect(document.activeElement).toBe(input);
+
+    // 6. Selecting a duplicate-title feed from #search-feed-select shows disambiguated host label and targets exact ID.
+    const feedSelect = document.getElementById(
+      'search-feed-select',
+    ) as HTMLSelectElement;
+    feedSelect.value = relBetaId;
+    feedSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    await flushUi();
+    expect(input.value).toBe('');
+    expect(
+      document.querySelector(
+        `[data-feed-filter-chip="include"][data-feed-filter-id="${relBetaId}"]`,
+      )?.textContent,
+    ).toContain('Feed: Releases (beta.example)');
+    expect(requestedQueries.at(-1)).toBe(`feed:${relBetaId}`);
+
+    // 7. Loading a saved search populates structured chips cleanly and sends exact IDs.
+    const openSavedBtn = document.querySelector(
+      '[data-saved-search-open="ss-uuid"]',
+    ) as HTMLButtonElement;
+    openSavedBtn.click();
+    await flushUi();
+    expect(input.value).toBe('browser engines');
+    expect(
+      document.querySelector(
+        `[data-feed-filter-chip="include"][data-feed-filter-id="${vergeId}"]`,
+      ),
+    ).not.toBeNull();
+    expect(
+      document.querySelector(
+        `[data-feed-filter-chip="exclude"][data-feed-filter-id="${hnId}"]`,
+      ),
+    ).not.toBeNull();
+    expect(requestedQueries.at(-1)).toBe(
+      `browser engines feed:${vergeId} -feed:${hnId}`,
+    );
+
+    // 8. Operator autocomplete (-feed: and feed:) adds exact-ID chips and removes partial token from #search-query.
+    input.focus();
+    typeQuery('webgpu -feed:rel');
+    const listbox = document.getElementById('search-operator-suggestions')!;
+    const alphaOption = Array.from(listbox.children).find((el) =>
+      el.textContent?.includes('Releases (alpha.example)'),
+    ) as HTMLButtonElement | undefined;
+    expect(alphaOption).toBeDefined();
+    alphaOption!.click();
+    await flushUi();
+
+    expect(input.value).toBe('webgpu');
+    expect(
+      document.querySelector(
+        `[data-feed-filter-chip="exclude"][data-feed-filter-id="${relAlphaId}"]`,
+      )?.textContent,
+    ).toContain('Exclude: Releases (alpha.example)');
+    expect(requestedQueries.at(-1)).toContain(`-feed:${relAlphaId}`);
+
+    // 9. Free-text partial feed:news remains in #search-query and runs as a substring query.
+    typeQuery('feed:news');
+    const form = input.closest('form')!;
+    form.dispatchEvent(
+      new Event('submit', { bubbles: true, cancelable: true }),
+    );
+    await flushUi();
+    expect(input.value).toBe('feed:news');
+    expect(requestedQueries.at(-1)).toContain('feed:news');
   });
 });

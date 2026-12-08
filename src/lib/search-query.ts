@@ -1679,6 +1679,168 @@ export function formatFeedPickerLabel(
   return host ? `${title} (${host})` : title;
 }
 
+export type StructuredFeedFilters = {
+  textQuery: string;
+  includedFeedIds: string[];
+  excludedFeedIds: string[];
+};
+
+function resolveExactKnownFeed(
+  rawFeedTokenValue: string,
+  feeds: readonly FeedPickerOption[],
+): FeedPickerOption | null {
+  const needle = rawFeedTokenValue.trim().toLowerCase();
+  if (!needle) return null;
+  const exactId = feeds.find((feed) => feed.id.trim().toLowerCase() === needle);
+  if (exactId) return exactId;
+  const exactTitles = feeds.filter(
+    (feed) => feed.title.trim().toLowerCase() === needle,
+  );
+  if (exactTitles.length === 1) return exactTitles[0];
+  return null;
+}
+
+function appendUniqueFeedId(target: string[], feedId: string): void {
+  const normalized = feedId.trim().toLowerCase();
+  if (!normalized) return;
+  if (
+    !target.some((existing) => existing.trim().toLowerCase() === normalized)
+  ) {
+    target.push(feedId.trim());
+  }
+}
+
+export function extractStructuredFeedFilters(
+  rawQuery: string,
+  feeds: readonly FeedPickerOption[] = [],
+): StructuredFeedFilters {
+  const tokens = tokenizeSearchInput(rawQuery);
+  const kept: string[] = [];
+  const includedFeedIds: string[] = [];
+  const excludedFeedIds: string[] = [];
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    const prevIsOr = i > 0 && tokens[i - 1] === 'OR';
+
+    if (token === 'NOT' && i + 1 < tokens.length) {
+      const nextToken = tokens[i + 1];
+      const nextIsFollowedByOr =
+        i + 2 < tokens.length && tokens[i + 2] === 'OR';
+      const nextOp = isUnquotedOperatorToken(nextToken);
+      if (
+        !prevIsOr &&
+        !nextIsFollowedByOr &&
+        nextOp &&
+        !nextOp.negated &&
+        (nextOp.name === 'feed' || nextOp.name === 'from') &&
+        nextOp.value
+      ) {
+        const matched = resolveExactKnownFeed(nextOp.value, feeds);
+        if (matched) {
+          appendUniqueFeedId(excludedFeedIds, matched.id);
+          i += 1;
+          continue;
+        }
+      }
+      kept.push(token);
+      continue;
+    }
+
+    const nextIsOr = i + 1 < tokens.length && tokens[i + 1] === 'OR';
+    const op = isUnquotedOperatorToken(token);
+    if (
+      !prevIsOr &&
+      !nextIsOr &&
+      op &&
+      (op.name === 'feed' || op.name === 'from') &&
+      op.value
+    ) {
+      const matched = resolveExactKnownFeed(op.value, feeds);
+      if (matched) {
+        if (op.negated) {
+          appendUniqueFeedId(excludedFeedIds, matched.id);
+        } else {
+          appendUniqueFeedId(includedFeedIds, matched.id);
+        }
+        continue;
+      }
+    }
+
+    kept.push(token);
+  }
+
+  return {
+    textQuery: kept.join(' ').trim(),
+    includedFeedIds,
+    excludedFeedIds,
+  };
+}
+
+export function serializeStructuredFeedQuery(
+  textQuery: string,
+  includedFeedIds: readonly string[],
+  excludedFeedIds: readonly string[],
+  options: { stripIncomplete?: boolean } = {},
+): string {
+  const parts: string[] = [];
+  const base = options.stripIncomplete
+    ? stripIncompleteTrailingOperators(textQuery)
+    : textQuery.trim();
+  if (base) {
+    parts.push(base);
+  }
+  const seenIncluded: string[] = [];
+  for (const rawId of includedFeedIds) {
+    const id = rawId.trim();
+    if (!id) continue;
+    const lower = id.toLowerCase();
+    if (seenIncluded.includes(lower)) continue;
+    seenIncluded.push(lower);
+    parts.push(`feed:${quoteSearchTokenIfNeeded(id)}`);
+  }
+  const seenExcluded: string[] = [];
+  for (const rawId of excludedFeedIds) {
+    const id = rawId.trim();
+    if (!id) continue;
+    const lower = id.toLowerCase();
+    if (seenExcluded.includes(lower)) continue;
+    seenExcluded.push(lower);
+    parts.push(`-feed:${quoteSearchTokenIfNeeded(id)}`);
+  }
+  return parts.join(' ').trim();
+}
+
+function quoteDisplayFeedLabel(label: string): string {
+  const escaped = label.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  return `"${escaped}"`;
+}
+
+export function formatSearchQueryForDisplay(
+  rawQuery: string,
+  feeds: readonly FeedPickerOption[] = [],
+): string {
+  const trimmed = rawQuery.trim();
+  if (!trimmed || feeds.length === 0) return trimmed;
+  const tokens = tokenizeSearchInput(trimmed);
+  const formatted = tokens.map((token) => {
+    const op = isUnquotedOperatorToken(token);
+    if (!op || (op.name !== 'feed' && op.name !== 'from') || !op.value) {
+      return token;
+    }
+    const needle = op.value.trim().toLowerCase();
+    const exactIdMatch = feeds.find(
+      (feed) => feed.id.trim().toLowerCase() === needle,
+    );
+    if (!exactIdMatch) {
+      return token;
+    }
+    const label = formatFeedPickerLabel(exactIdMatch, feeds);
+    return `${op.negated ? '-' : ''}${op.name}:${quoteDisplayFeedLabel(label)}`;
+  });
+  return formatted.join(' ').trim();
+}
+
 export type DerivedSearchToolbarState = {
   stateFilter: SearchStateFilterValue;
   scope: SearchScope;
@@ -2131,6 +2293,10 @@ export type SearchOperatorSuggestion = {
   insertText: string;
   description: string;
   complete: boolean;
+  feedFilter?: {
+    feedId: string;
+    negated: boolean;
+  };
 };
 
 const BASE_OPERATOR_SUGGESTIONS: ReadonlyArray<{
@@ -2229,21 +2395,31 @@ export function getSearchOperatorSuggestions(
 
     if (opName === 'feed' || opName === 'from') {
       return feeds
-        .filter(
-          (f) =>
-            f.title.trim() &&
-            (!partialVal || f.title.toLowerCase().includes(partialVal)),
-        )
+        .filter((f) => {
+          const title = f.title.trim();
+          if (!title) return false;
+          if (!partialVal) return true;
+          const displayLabel = formatFeedPickerLabel(f, feeds).toLowerCase();
+          return (
+            title.toLowerCase().includes(partialVal) ||
+            displayLabel.includes(partialVal)
+          );
+        })
         .slice(0, maxResults)
         .map((f) => {
-          const insertText = `${negatedPrefix}${opName}:${quoteSearchTokenIfNeeded(f.title.trim())}`;
+          const displayLabel = formatFeedPickerLabel(f, feeds);
+          const insertText = `${negatedPrefix}${opName}:${quoteSearchTokenIfNeeded(displayLabel)}`;
           return {
             label: insertText,
             insertText,
             description: negatedPrefix
-              ? `Exclude ${f.title}`
-              : `Filter to ${f.title}`,
+              ? `Exclude ${displayLabel}`
+              : `Filter to ${displayLabel}`,
             complete: true,
+            feedFilter: {
+              feedId: f.id,
+              negated: Boolean(negatedPrefix),
+            },
           };
         });
     }
@@ -2352,6 +2528,41 @@ export function applyOperatorSuggestionToQuery(
   return {
     query: nextQuery,
     nextCursor: before.length + inserted.length,
+  };
+}
+
+export function removeActiveTokenFromQuery(
+  rawQuery: string,
+  cursorIndex: number,
+): { query: string; nextCursor: number; precededByNot: boolean } {
+  const { start, end } = findActiveTokenBounds(rawQuery, cursorIndex);
+  let effectiveStart = start;
+  let precededByNot = false;
+
+  const beforeSlice = rawQuery.slice(0, start);
+  const notMatch = beforeSlice.match(/(^|\s)NOT\s+$/);
+  if (notMatch) {
+    precededByNot = true;
+    effectiveStart =
+      start - notMatch[0].length + (notMatch[1] ? notMatch[1].length : 0);
+  }
+
+  const before = rawQuery.slice(0, effectiveStart).replace(/\s+$/, '');
+  const after = rawQuery.slice(end).replace(/^\s+/, '');
+
+  if (!before && !after) {
+    return { query: '', nextCursor: 0, precededByNot };
+  }
+  if (!before) {
+    return { query: after, nextCursor: 0, precededByNot };
+  }
+  if (!after) {
+    return { query: before, nextCursor: before.length, precededByNot };
+  }
+  return {
+    query: `${before} ${after}`,
+    nextCursor: before.length + 1,
+    precededByNot,
   };
 }
 

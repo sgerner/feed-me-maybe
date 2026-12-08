@@ -1,9 +1,13 @@
 export {
   applyOperatorSuggestionToQuery,
   deriveToolbarStateFromQuery,
+  extractStructuredFeedFilters,
+  formatSearchQueryForDisplay,
   getSearchOperatorSuggestions,
   parseSearchQuery,
+  removeActiveTokenFromQuery,
   SearchQueryError,
+  serializeStructuredFeedQuery,
   setQueryCategoryFilter,
   setQueryDatePreset,
   setQueryFeedFilter,
@@ -16,4 +20,5 @@ export {
   type SearchDatePresetValue,
   type SearchOperatorSuggestion,
   type SearchScope,
+  type StructuredFeedFilters,
 } from './search-query.ts';

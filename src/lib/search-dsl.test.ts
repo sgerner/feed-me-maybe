@@ -2,8 +2,12 @@ import { describe, expect, it } from 'vitest';
 import {
   applyOperatorSuggestionToQuery,
   deriveToolbarStateFromQuery,
+  extractStructuredFeedFilters,
+  formatSearchQueryForDisplay,
   getSearchOperatorSuggestions,
   parseSearchQuery,
+  removeActiveTokenFromQuery,
+  serializeStructuredFeedQuery,
   setQueryCategoryFilter,
   setQueryDatePreset,
   setQueryFeedFilter,
@@ -221,5 +225,167 @@ describe('search-dsl two-way toolbar sync, suggestions, and offline matcher', ()
     expect(runOffline('risc-v -author:"Spam Writer"')).toEqual(['off-1']);
     expect(runOffline('after:7d -feed:"Other Blog"')).toEqual(['off-1']);
     expect(runOffline('inurl:/gadgets/ is:saved')).toEqual(['off-1']);
+  });
+
+  it('extracts and serializes structured feed filters while preserving partial, unknown, duplicate-title, and OR tokens', () => {
+    const feeds: FeedPickerOption[] = [
+      {
+        id: '11111111-1111-4111-8111-111111111111',
+        title: 'The Verge',
+        url: 'https://www.theverge.com/rss/index.xml',
+      },
+      {
+        id: '22222222-2222-4222-8222-222222222222',
+        title: 'Hacker News',
+        url: 'https://news.ycombinator.com/rss',
+      },
+      {
+        id: '33333333-3333-4333-8333-333333333333',
+        title: 'Releases',
+        site_url: 'https://alpha.example',
+      },
+      {
+        id: '44444444-4444-4444-8444-444444444444',
+        title: 'Releases',
+        site_url: 'https://beta.example',
+      },
+    ];
+
+    // Extracts exact UUIDs and unique exact titles, including -feed: and NOT feed:
+    expect(
+      extractStructuredFeedFilters(
+        'browser engines feed:11111111-1111-4111-8111-111111111111 -feed:22222222-2222-4222-8222-222222222222 is:unread',
+        feeds,
+      ),
+    ).toEqual({
+      textQuery: 'browser engines is:unread',
+      includedFeedIds: ['11111111-1111-4111-8111-111111111111'],
+      excludedFeedIds: ['22222222-2222-4222-8222-222222222222'],
+    });
+
+    expect(
+      extractStructuredFeedFilters(
+        'NOT feed:"Hacker News" from:"The Verge" webgpu',
+        feeds,
+      ),
+    ).toEqual({
+      textQuery: 'webgpu',
+      includedFeedIds: ['11111111-1111-4111-8111-111111111111'],
+      excludedFeedIds: ['22222222-2222-4222-8222-222222222222'],
+    });
+
+    // Keeps partial free-text feed:, ambiguous duplicate titles, deleted UUIDs, and OR expressions in textQuery
+    expect(
+      extractStructuredFeedFilters(
+        'feed:news feed:"Releases" feed:99999999-9999-4999-8999-999999999999',
+        feeds,
+      ),
+    ).toEqual({
+      textQuery:
+        'feed:news feed:"Releases" feed:99999999-9999-4999-8999-999999999999',
+      includedFeedIds: [],
+      excludedFeedIds: [],
+    });
+
+    expect(
+      extractStructuredFeedFilters(
+        'feed:11111111-1111-4111-8111-111111111111 OR feed:22222222-2222-4222-8222-222222222222',
+        feeds,
+      ),
+    ).toEqual({
+      textQuery:
+        'feed:11111111-1111-4111-8111-111111111111 OR feed:22222222-2222-4222-8222-222222222222',
+      includedFeedIds: [],
+      excludedFeedIds: [],
+    });
+
+    // Round-trip serialization with exact IDs and optional incomplete-operator stripping
+    expect(
+      serializeStructuredFeedQuery(
+        'browser engines title:',
+        ['33333333-3333-4333-8333-333333333333'],
+        ['22222222-2222-4222-8222-222222222222'],
+        { stripIncomplete: true },
+      ),
+    ).toBe(
+      'browser engines feed:33333333-3333-4333-8333-333333333333 -feed:22222222-2222-4222-8222-222222222222',
+    );
+  });
+
+  it('formats saved search queries with readable feed titles, disambiguates duplicate titles, and falls back on deleted feeds', () => {
+    const feeds: FeedPickerOption[] = [
+      {
+        id: '11111111-1111-4111-8111-111111111111',
+        title: 'The Verge',
+        site_url: 'https://www.theverge.com',
+      },
+      {
+        id: '22222222-2222-4222-8222-222222222222',
+        title: 'Hacker News',
+        site_url: 'https://news.ycombinator.com',
+      },
+      {
+        id: '33333333-3333-4333-8333-333333333333',
+        title: 'Releases',
+        site_url: 'https://alpha.example',
+      },
+      {
+        id: '44444444-4444-4444-8444-444444444444',
+        title: 'Releases',
+        site_url: 'https://beta.example',
+      },
+    ];
+
+    expect(
+      formatSearchQueryForDisplay(
+        'browser engines feed:11111111-1111-4111-8111-111111111111 -feed:22222222-2222-4222-8222-222222222222',
+        feeds,
+      ),
+    ).toBe('browser engines feed:"The Verge" -feed:"Hacker News"');
+
+    expect(
+      formatSearchQueryForDisplay(
+        'feed:33333333-3333-4333-8333-333333333333 NOT feed:44444444-4444-4444-8444-444444444444',
+        feeds,
+      ),
+    ).toBe(
+      'feed:"Releases (alpha.example)" NOT feed:"Releases (beta.example)"',
+    );
+
+    // Unknown/deleted feed IDs fall back gracefully to the raw token
+    expect(
+      formatSearchQueryForDisplay('ai feed:deleted-uuid-9999 after:7d', feeds),
+    ).toBe('ai feed:deleted-uuid-9999 after:7d');
+
+    // Feed autocomplete suggestions carry exact feedFilter metadata and disambiguated labels
+    const dupSuggestions = getSearchOperatorSuggestions(
+      '-feed:rel',
+      '-feed:rel'.length,
+      feeds,
+      [],
+    );
+    expect(dupSuggestions).toHaveLength(2);
+    expect(dupSuggestions[0]).toMatchObject({
+      label: '-feed:"Releases (alpha.example)"',
+      complete: true,
+      feedFilter: {
+        feedId: '33333333-3333-4333-8333-333333333333',
+        negated: true,
+      },
+    });
+
+    // removeActiveTokenFromQuery removes partial tokens and preceding NOT cleanly
+    expect(
+      removeActiveTokenFromQuery('browser -feed:hac is:unread', 17),
+    ).toEqual({
+      query: 'browser is:unread',
+      nextCursor: 8,
+      precededByNot: false,
+    });
+    expect(removeActiveTokenFromQuery('browser NOT feed:ver', 20)).toEqual({
+      query: 'browser',
+      nextCursor: 7,
+      precededByNot: true,
+    });
   });
 });
