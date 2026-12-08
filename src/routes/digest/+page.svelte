@@ -93,6 +93,13 @@
     isAuthoritativeBriefingPayload,
     selectCachedBriefing,
   } from '#lib/client/digest.ts';
+  import {
+    applyDigestTriage,
+    applyOfflineArticleUpdateToDigest,
+    findDigestArticle,
+    undoDigestTriage,
+    type DigestTriageUndoRecord,
+  } from '#lib/client/digest-triage.ts';
 
   const DEFAULT_WINDOW_DAYS = 7;
   const MIN_WINDOW_DAYS = 1;
@@ -940,6 +947,7 @@
           articleSnapshot: baseResolved,
         });
         digest = applyOfflineArticleUpdateToDigest(digest, nextRead);
+        revalidateIncludedFilters(digest);
         void reconcileCachedDigestsInStore(scope).catch(() => undefined);
         if (typeof window !== 'undefined') {
           window.dispatchEvent(
@@ -1401,28 +1409,6 @@
     return null;
   }
 
-  function findDigestArticle(
-    state: WeeklyDigest,
-    articleId: string,
-  ): DigestArticle | null {
-    const fromAll = state.allArticles.find((item) => item.id === articleId);
-    if (fromAll) return fromAll;
-    for (const story of [
-      ...(state.briefing?.topSignal || []),
-      ...(state.briefing?.worthYourTime || []),
-      ...(state.briefing?.whatChanged || []),
-      ...(state.topStories || []),
-      ...(state.missedStories || []),
-    ]) {
-      if (story.article.id === articleId) return story.article;
-    }
-    for (const theme of state.themes || []) {
-      const found = theme.articles.find((item) => item.id === articleId);
-      if (found) return found;
-    }
-    return null;
-  }
-
   function toOfflineSnapshot(
     article: DigestArticle,
     overrides: Partial<OfflineArticle> = {},
@@ -1595,220 +1581,6 @@
       },
     });
   }
-  function patchArticleForAction(
-    article: DigestArticle,
-    action: TriageAction,
-  ): DigestArticle {
-    if (action === 'save' || action === 'unsave') {
-      return { ...article, saved: action === 'save' ? 1 : 0 };
-    }
-    if (action === 'read' || action === 'unread') {
-      return { ...article, read: action === 'read' ? 1 : 0 };
-    }
-    if (action === 'thumbs_up' || action === 'unthumbs_up') {
-      return {
-        ...article,
-        thumbs_up: action === 'thumbs_up' ? 1 : 0,
-        thumbs_down: 0,
-      };
-    }
-    return article;
-  }
-
-  function patchStoryForAction(
-    story: DigestStory,
-    articleId: string,
-    action: TriageAction,
-  ): DigestStory {
-    if (story.article.id !== articleId) return story;
-    return {
-      ...story,
-      article: patchArticleForAction(story.article, action),
-    };
-  }
-
-  function applyOptimisticDigestTriage(
-    current: WeeklyDigest,
-    articleId: string,
-    action: TriageAction,
-  ): WeeklyDigest {
-    const shouldRemove = action === 'hide' || action === 'thumbs_down';
-    const nextAllArticles = shouldRemove
-      ? current.allArticles.filter((item) => item.id !== articleId)
-      : current.allArticles.map((item) =>
-          item.id === articleId ? patchArticleForAction(item, action) : item,
-        );
-
-    const updateStories = (
-      stories: DigestStory[] | undefined,
-    ): DigestStory[] =>
-      shouldRemove
-        ? (stories || []).filter((story) => story.article.id !== articleId)
-        : (stories || []).map((story) =>
-            patchStoryForAction(story, articleId, action),
-          );
-
-    const nextThemes = (current.themes || []).map((theme) => ({
-      ...theme,
-      articles: shouldRemove
-        ? theme.articles.filter((item) => item.id !== articleId)
-        : theme.articles.map((item) =>
-            item.id === articleId ? patchArticleForAction(item, action) : item,
-          ),
-    }));
-
-    let readCount = 0;
-    let unreadCount = 0;
-    let savedCount = 0;
-    let hiddenReadCount = 0;
-    for (const item of nextAllArticles) {
-      if (isTrue(item.read)) {
-        readCount += 1;
-        if (isTrue(item.hidden)) hiddenReadCount += 1;
-      } else {
-        unreadCount += 1;
-      }
-      if (isTrue(item.saved)) savedCount += 1;
-    }
-
-    const removedCount = Math.max(
-      0,
-      current.allArticles.length - nextAllArticles.length,
-    );
-    const nextDeduplicated = Math.max(
-      0,
-      (current.inclusionCounts?.deduplicatedArticles ??
-        current.deduplicatedArticles ??
-        nextAllArticles.length) - removedCount,
-    );
-
-    return {
-      ...current,
-      totalArticles: Math.max(0, current.totalArticles - removedCount),
-      unreadArticles: unreadCount,
-      savedArticles: savedCount,
-      deduplicatedArticles: nextDeduplicated,
-      allArticles: nextAllArticles,
-      topStories: updateStories(current.topStories),
-      missedStories: updateStories(current.missedStories),
-      themes: nextThemes,
-      briefing: current.briefing
-        ? {
-            ...current.briefing,
-            topSignal: updateStories(current.briefing.topSignal),
-            worthYourTime: updateStories(current.briefing.worthYourTime),
-            whatChanged: updateStories(current.briefing.whatChanged),
-          }
-        : current.briefing,
-      inclusionCounts: {
-        ...current.inclusionCounts,
-        eligibleArticles: Math.max(
-          0,
-          (current.inclusionCounts?.eligibleArticles ?? current.totalArticles) -
-            removedCount,
-        ),
-        read: readCount,
-        unread: unreadCount,
-        visibleUnread: unreadCount,
-        saved: savedCount,
-        hiddenRead: hiddenReadCount,
-        deduplicatedArticles: nextDeduplicated,
-        duplicateArticles: Math.max(
-          0,
-          nextAllArticles.length - nextDeduplicated,
-        ),
-      },
-    };
-  }
-
-  function applyOfflineArticleUpdateToDigest(
-    current: WeeklyDigest,
-    updated: OfflineArticle,
-  ): WeeklyDigest {
-    if (!updated?.id) return current;
-    const isExcluded = Boolean(
-      (updated.cleared_at != null && !updated.saved) ||
-      updated.thumbs_down ||
-      updated.rejected ||
-      (updated.hidden &&
-        updated.hide_reason !== 'hide_on_open' &&
-        !updated.hide_on_open &&
-        !(updated.read && !updated.hide_reason)),
-    );
-    if (isExcluded) {
-      return applyOptimisticDigestTriage(current, updated.id, 'hide');
-    }
-    const patchItem = (item: DigestArticle): DigestArticle => {
-      if (item.id !== updated.id) return item;
-      return {
-        ...item,
-        read: updated.read === undefined ? item.read : updated.read ? 1 : 0,
-        saved: updated.saved === undefined ? item.saved : updated.saved ? 1 : 0,
-        hidden:
-          updated.hidden === undefined ? item.hidden : updated.hidden ? 1 : 0,
-        thumbs_up:
-          updated.thumbs_up === undefined
-            ? item.thumbs_up
-            : updated.thumbs_up
-              ? 1
-              : 0,
-        thumbs_down:
-          updated.thumbs_down === undefined
-            ? item.thumbs_down
-            : updated.thumbs_down
-              ? 1
-              : 0,
-      };
-    };
-    const patchStories = (stories: DigestStory[] | undefined): DigestStory[] =>
-      (stories || []).map((story) =>
-        story.article.id === updated.id
-          ? { ...story, article: patchItem(story.article) }
-          : story,
-      );
-    const nextAllArticles = current.allArticles.map(patchItem);
-    let readCount = 0;
-    let unreadCount = 0;
-    let savedCount = 0;
-    let hiddenReadCount = 0;
-    for (const item of nextAllArticles) {
-      if (isTrue(item.read)) {
-        readCount += 1;
-        if (isTrue(item.hidden)) hiddenReadCount += 1;
-      } else {
-        unreadCount += 1;
-      }
-      if (isTrue(item.saved)) savedCount += 1;
-    }
-    return {
-      ...current,
-      unreadArticles: unreadCount,
-      savedArticles: savedCount,
-      allArticles: nextAllArticles,
-      topStories: patchStories(current.topStories),
-      missedStories: patchStories(current.missedStories),
-      themes: (current.themes || []).map((theme) => ({
-        ...theme,
-        articles: theme.articles.map(patchItem),
-      })),
-      briefing: current.briefing
-        ? {
-            ...current.briefing,
-            topSignal: patchStories(current.briefing.topSignal),
-            worthYourTime: patchStories(current.briefing.worthYourTime),
-            whatChanged: patchStories(current.briefing.whatChanged),
-          }
-        : current.briefing,
-      inclusionCounts: {
-        ...current.inclusionCounts,
-        read: readCount,
-        unread: unreadCount,
-        visibleUnread: unreadCount,
-        saved: savedCount,
-        hiddenRead: hiddenReadCount,
-      },
-    };
-  }
 
   function getVisibleDigestCardElements(): HTMLElement[] {
     if (typeof document === 'undefined') return [];
@@ -1866,7 +1638,7 @@
 
     const action = resolveEffectiveTriageAction(targetArticle, requested);
     const shouldRemove = action === 'hide' || action === 'thumbs_down';
-    const previousDigest = structuredClone($state.snapshot(digest));
+    let triageUndo: DigestTriageUndoRecord | null = null;
     const previousOfflineSnapshot = toOfflineSnapshot(targetArticle);
     const visibleCardsBefore = getVisibleDigestCardElements();
     const focusedCardIndex = findFocusedDigestCardIndex(visibleCardsBefore);
@@ -1897,11 +1669,20 @@
 
     pendingArticleIds = { ...pendingArticleIds, [articleId]: true };
 
+    const applyOptimisticTransition = () => {
+      const result = applyDigestTriage(digest, articleId, action);
+      triageUndo = result.undo;
+      digest = result.digest;
+      if (shouldRemove) {
+        revalidateIncludedFilters(digest);
+      }
+    };
+
     if (wasFocusedOnRemovedArticle) {
       let nextCard: HTMLElement | null = null;
       await runWithFocusHandoff(
         () => {
-          digest = applyOptimisticDigestTriage(digest, articleId, action);
+          applyOptimisticTransition();
         },
         [
           () => {
@@ -1978,7 +1759,7 @@
         }
       }
     } else {
-      digest = applyOptimisticDigestTriage(digest, articleId, action);
+      applyOptimisticTransition();
     }
 
     try {
@@ -2026,17 +1807,20 @@
           void cacheArticles(scope, [previousOfflineSnapshot]).catch(
             () => undefined,
           );
-          digest = previousDigest;
+          if (triageUndo) {
+            digest = undoDigestTriage(digest, triageUndo);
+          }
+          const mergedDigest = $state.snapshot(digest);
           if (
-            previousDigest.totalArticles > 0 &&
-            previousDigest.synthesisStatus !== 'empty' &&
-            previousDigest.synthesisStatus !== 'fallback'
+            mergedDigest.totalArticles > 0 &&
+            mergedDigest.synthesisStatus !== 'empty' &&
+            mergedDigest.synthesisStatus !== 'fallback'
           ) {
             void cacheDigest(
               scope,
               buildCacheDigestRecord(
-                previousDigest,
-                previousDigest.windowDays || selectedDays,
+                mergedDigest,
+                mergedDigest.windowDays || selectedDays,
               ),
               {},
               { preserveArticleOrder: true },
@@ -2065,7 +1849,9 @@
       }
       void reconcileCachedDigestsInStore(scope).catch(() => undefined);
     } catch (err) {
-      digest = previousDigest;
+      if (triageUndo) {
+        digest = undoDigestTriage(digest, triageUndo);
+      }
       if (wasFocusedOnRemovedArticle) {
         await tick();
         const visibleAfterRestore = getVisibleDigestCardElements();
@@ -3109,6 +2895,7 @@
       const detail = (event as CustomEvent<OfflineArticle | undefined>).detail;
       if (!detail?.id) return;
       digest = applyOfflineArticleUpdateToDigest(digest, detail);
+      revalidateIncludedFilters(digest);
       void reconcileCachedDigestsInStore(offlineScope()).catch(() => undefined);
     };
     window.addEventListener(
