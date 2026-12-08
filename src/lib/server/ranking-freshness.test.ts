@@ -1652,6 +1652,170 @@ describe('ranking freshness after explicit feedback', () => {
     }
   });
 
+  it('drains unanalyzed unread rows in flushRankingRefreshQueue when no AI wave runs and holds them while an AI wave is active', async () => {
+    const originalSecret = process.env.APP_SECRET;
+    process.env.APP_SECRET = 'test-app-secret-which-is-at-least-32-characters';
+    const { encrypt } = await import('./ai/crypto');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const jevMod = await import('./ai/jev');
+    const { flushRankingRefreshQueue } = await import('./ranking-freshness');
+    const db = getDb();
+    const now = Date.now();
+
+    const isJevSpy = vi
+      .spyOn(jevMod, 'isRankingProviderConfigured')
+      .mockReturnValue(true);
+
+    try {
+      const creds = encrypt(JSON.stringify({ apiKey: 'sk-rf-wave-test' }));
+      db.prepare(
+        `INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at)
+         VALUES ('rf-wave-ai-cfg', 'test-provider', 'test-model', ?, ?, 1, ?, ?)`,
+      ).run(creds.encrypted, creds.nonce, now, now);
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
+         VALUES ('rf-wave-feed', 'https://rf-wave.example/rss', 'RF Wave', 1, 0, ?, ?)`,
+      ).run(now, now);
+
+      const insArt = db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, content, read, saved, fetched_at, created_at, updated_at)
+         VALUES (?, 'rf-wave-feed', ?, ?, 'Summary text for wave readiness test.', '<p>Summary text for wave readiness test.</p>', 0, 0, ?, ?, ?)`,
+      );
+      const insQueue = db.prepare(
+        `INSERT INTO ranking_refresh_queue (article_id, requested_revision, not_before, created_at)
+         VALUES (?, 1, ?, ?)`,
+      );
+      const insAiDone = db.prepare(
+        `INSERT INTO article_ai_metadata (id, article_id, analysis_status, processed_at, created_at)
+         VALUES (?, ?, 'ready', ?, ?)`,
+      );
+
+      // Queue 33 unanalyzed unread rows ahead of 2 AI-ready rows (> 32-row scan limit).
+      const unanalyzedIds: string[] = [];
+      for (let i = 0; i < 33; i += 1) {
+        const id = `rf-wave-unanalyzed-${String(i).padStart(2, '0')}`;
+        unanalyzedIds.push(id);
+        insArt.run(
+          id,
+          `https://rf-wave.example/u/${i}`,
+          `Unanalyzed ${i}`,
+          now - i,
+          now,
+          now,
+        );
+        insQueue.run(id, now - 1000 + i, now - 1000 + i);
+      }
+
+      const readyIds = ['rf-wave-ready-00', 'rf-wave-ready-01'];
+      for (let i = 0; i < readyIds.length; i += 1) {
+        const id = readyIds[i];
+        insArt.run(
+          id,
+          `https://rf-wave.example/r/${i}`,
+          `Ready ${i}`,
+          now - 100 - i,
+          now,
+          now,
+        );
+        insAiDone.run(`meta-${id}`, id, now, now);
+        insQueue.run(id, now - 500 + i, now - 500 + i);
+      }
+
+      // With no active ai_process wave, flushRankingRefreshQueue should drain all
+      // 33 unanalyzed rows and then enqueue the AI-ready rows behind them.
+      let totalFlushed = 0;
+      for (let tick = 0; tick < 12; tick += 1) {
+        const flushed = await flushRankingRefreshQueue(now, 8);
+        if (flushed === 0) break;
+        totalFlushed += flushed;
+        db.prepare(
+          "UPDATE jobs SET status = 'completed', completed_at = ? WHERE type = 'jev_process' AND status = 'queued'",
+        ).run(now);
+      }
+
+      expect(totalFlushed).toBe(35);
+      expect(
+        db.prepare('SELECT COUNT(*) FROM ranking_refresh_queue').pluck().get(),
+      ).toBe(0);
+
+      const enqueuedArticleIds = db
+        .prepare(
+          "SELECT json_extract(payload, '$.articleId') FROM jobs WHERE type = 'jev_process' ORDER BY rowid ASC",
+        )
+        .pluck()
+        .all() as string[];
+      expect(enqueuedArticleIds).toHaveLength(35);
+      expect(enqueuedArticleIds.slice(0, 33)).toEqual(unanalyzedIds);
+      expect(enqueuedArticleIds.slice(33)).toEqual(readyIds);
+
+      // While an active ai_process wave is running, unanalyzed unread rows stay
+      // held in ranking_refresh_queue while AI-ready rows still flush.
+      insArt.run(
+        'rf-wave-active-target',
+        'https://rf-wave.example/active-target',
+        'Active Wave Target',
+        now,
+        now,
+        now,
+      );
+      insArt.run(
+        'rf-wave-held-unanalyzed',
+        'https://rf-wave.example/held',
+        'Held Unanalyzed',
+        now,
+        now,
+        now,
+      );
+      insArt.run(
+        'rf-wave-ready-during-wave',
+        'https://rf-wave.example/ready-during-wave',
+        'Ready During Wave',
+        now,
+        now,
+        now,
+      );
+      insAiDone.run(
+        'meta-rf-wave-ready-during-wave',
+        'rf-wave-ready-during-wave',
+        now,
+        now,
+      );
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
+         VALUES ('rf-wave-active-ai-job', 'ai_process', 'processing', ?, 1, 3, ?)`,
+      ).run(
+        JSON.stringify({
+          articleId: 'rf-wave-active-target',
+          feedId: 'rf-wave-feed',
+        }),
+        now,
+      );
+      insQueue.run('rf-wave-held-unanalyzed', now - 200, now - 200);
+      insQueue.run('rf-wave-ready-during-wave', now - 100, now - 100);
+
+      const flushedDuringWave = await flushRankingRefreshQueue(now, 8);
+      expect(flushedDuringWave).toBe(1);
+
+      const remainingDuringWave = db
+        .prepare('SELECT article_id FROM ranking_refresh_queue')
+        .pluck()
+        .all();
+      expect(remainingDuringWave).toEqual(['rf-wave-held-unanalyzed']);
+
+      const queuedDuringWave = db
+        .prepare(
+          "SELECT json_extract(payload, '$.articleId') FROM jobs WHERE type = 'jev_process' AND status = 'queued'",
+        )
+        .pluck()
+        .all();
+      expect(queuedDuringWave).toEqual(['rf-wave-ready-during-wave']);
+    } finally {
+      isJevSpy.mockRestore();
+      if (originalSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = originalSecret;
+    }
+  });
+
   it('excludes unscored candidates with active crawl or AI jobs in getFeedbackTargets and releases when AI is disabled', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { encrypt } = await import('#lib/server/ai/crypto.ts');
