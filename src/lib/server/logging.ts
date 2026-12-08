@@ -374,6 +374,18 @@ export function pruneOperationalHistory(now: number): void {
                        OR lower(COALESCE(keep_ai.error_message, '')) LIKE '%truncat%'
                        OR lower(COALESCE(keep_ai.error_message, '')) LIKE '%output limit%'
                        OR lower(COALESCE(keep_ai.error_message, '')) LIKE '%token limit%'
+                       OR EXISTS (
+                         SELECT 1 FROM article_ai_metadata am_failed
+                         WHERE am_failed.article_id = a.id
+                           AND (
+                             am_failed.analysis_status = 'failed'
+                             OR (
+                               am_failed.analysis_status = 'ready'
+                               AND am_failed.processed_at IS NULL
+                               AND COALESCE(am_failed.analysis_error, '') != ''
+                             )
+                           )
+                       )
                      )
                      AND NOT EXISTS (
                        SELECT 1 FROM jobs newer_ai

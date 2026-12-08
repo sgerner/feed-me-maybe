@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { getDb } from '#lib/server/db/index.ts';
@@ -15,6 +16,7 @@ import {
   readPersistedPromptSnapshotForRow,
   readVerifiedPromptSnapshot,
   recordPromptSnapshot,
+  recordReadyRefreshFailureWatermark,
   serializePromptSnapshotModelScope,
 } from './prompt-snapshots';
 import * as aiRuntime from './runtime';
@@ -49,6 +51,18 @@ import {
 import { redactBoundedSecrets } from './redact';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+
+type AiAttemptIdentityObserver = (identity: AiAttemptRequestIdentity) => void;
+
+const aiAttemptIdentityObserverStorage =
+  new AsyncLocalStorage<AiAttemptIdentityObserver>();
+
+export async function observeAiAttemptRequestIdentity<T>(
+  onIdentity: AiAttemptIdentityObserver,
+  fn: () => Promise<T>,
+): Promise<T> {
+  return aiAttemptIdentityObserverStorage.run(onIdentity, fn);
+}
 
 type ArticleAnalysisRow = {
   feed_id: string;
@@ -199,6 +213,7 @@ function markAnalysisFailed(
            WHERE article_id = ?
              AND analysis_status = 'ready'`,
         ).run(safeMessage, articleId);
+        recordReadyRefreshFailureWatermark(db, articleId, now);
       }
       return;
     }
@@ -752,7 +767,12 @@ function findReusableAnalysis(
 
 export async function processArticle(
   articleId: string,
-  options: { interactive?: boolean; manual?: boolean; force?: boolean } = {},
+  options: {
+    interactive?: boolean;
+    manual?: boolean;
+    force?: boolean;
+    onRequestIdentity?: (identity: AiAttemptRequestIdentity) => void;
+  } = {},
 ): Promise<ProcessArticleTelemetry | void> {
   const db = getDb();
   const manual = options.manual === true;
@@ -919,6 +939,8 @@ export async function processArticle(
         modelScope: startedModelScopeKey,
         configRevision: startedRevision,
       };
+      options.onRequestIdentity?.(requestIdentity);
+      aiAttemptIdentityObserverStorage.getStore()?.(requestIdentity);
       if (
         'analyzeArticleWithMeta' in client &&
         typeof client.analyzeArticleWithMeta === 'function'

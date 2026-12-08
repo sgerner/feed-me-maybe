@@ -439,6 +439,65 @@ export function sqlAiFailedJobMatchesCurrentRefresh(
   )`;
 }
 
+export function sqlAiIdentityUnavailableFailureActive(
+  jobAlias: string,
+  articleAlias = 'a',
+  activeArticleIdExpr = `+${articleAlias}.id`,
+): string {
+  const attemptBaselineExpr = `COALESCE(
+    CASE WHEN json_valid(${jobAlias}.result) = 1
+         THEN json_extract(${jobAlias}.result, '$.attemptStartedAt') END,
+    ${jobAlias}.created_at,
+    0
+  )`;
+  return `(
+    json_valid(${jobAlias}.result) = 1
+    AND COALESCE(json_extract(${jobAlias}.result, '$.identityUnavailable'), 0) IN (1, true)
+    AND NOT EXISTS (
+      SELECT 1 FROM jobs ai_newer
+      WHERE ai_newer.type = 'ai_process'
+        AND ai_newer.status IN ('completed', 'failed')
+        AND CASE WHEN json_valid(ai_newer.payload) = 1
+                 THEN json_extract(ai_newer.payload, '$.articleId') END = ${activeArticleIdExpr}
+        AND (
+          COALESCE(ai_newer.completed_at, ai_newer.created_at, 0) >
+            COALESCE(${jobAlias}.completed_at, ${jobAlias}.created_at, 0)
+          OR (
+            COALESCE(ai_newer.completed_at, ai_newer.created_at, 0) =
+              COALESCE(${jobAlias}.completed_at, ${jobAlias}.created_at, 0)
+            AND ai_newer.rowid > ${jobAlias}.rowid
+          )
+        )
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM jobs c_after_fail
+      WHERE c_after_fail.type = 'article_crawl'
+        AND c_after_fail.status = 'completed'
+        AND CASE WHEN json_valid(c_after_fail.payload) = 1
+                 THEN json_extract(c_after_fail.payload, '$.articleId') END = ${activeArticleIdExpr}
+        AND CASE WHEN json_valid(c_after_fail.result) = 1
+                 THEN json_extract(c_after_fail.result, '$.upgraded') END = 1
+        AND COALESCE(
+          CASE WHEN json_valid(c_after_fail.result) = 1
+               THEN json_extract(c_after_fail.result, '$.promptUnchanged') END,
+          0
+        ) != 1
+        AND COALESCE(c_after_fail.completed_at, c_after_fail.created_at, 0) >
+            ${attemptBaselineExpr}
+    )
+    AND (
+      SELECT COALESCE(a_ts.updated_at, 0) <= MAX(
+        COALESCE(a_ts.created_at, 0),
+        ${attemptBaselineExpr},
+        COALESCE(a_ts.saved_at, 0),
+        COALESCE(a_ts.read_at, 0)
+      )
+      FROM articles a_ts
+      WHERE a_ts.id = ${articleAlias}.id
+    )
+  )`;
+}
+
 export function sqlArticleReadyRefreshTerminallyFailed(
   articleAlias = 'a',
   metaAlias = 'am',
