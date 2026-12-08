@@ -1,12 +1,13 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { getDb } from '#lib/server/db/index.ts';
-import { getAiConfigRevision } from './config-revision';
+import { getAiConfigRevision } from './config-revision.ts';
 import {
   canAnalyzeExistingArticle,
   hasPreferenceModelAutoHide,
   settlePendingAiMetadataAsSkipped,
-} from './eligibility';
+} from './eligibility.ts';
 import {
   hashNormalizedPromptInput,
   hashNormalizedRankingInput,
@@ -15,16 +16,17 @@ import {
   readPersistedPromptSnapshotForRow,
   readVerifiedPromptSnapshot,
   recordPromptSnapshot,
+  recordReadyRefreshFailureWatermark,
   serializePromptSnapshotModelScope,
-} from './prompt-snapshots';
-import * as aiRuntime from './runtime';
+} from './prompt-snapshots.ts';
+import * as aiRuntime from './runtime.ts';
 import {
   getConfiguredAiClient,
   getConfiguredAiModelScope,
   isAiProcessingConfigured,
-} from './runtime';
+} from './runtime.ts';
 import { broadcast } from '#lib/server/realtime.ts';
-import type { ArticleScore } from './types';
+import type { ArticleScore } from './types.ts';
 import {
   areNormalizedPromptInputsEqual,
   hasArticleAnalysisText,
@@ -33,7 +35,7 @@ import {
   normalizeArticleRankingInput,
   type NormalizedArticleAnalysisText,
   type NormalizedArticlePromptInput,
-} from './prompts';
+} from './prompts.ts';
 import { parseJsonTextArray, stripHtml } from '#lib/server/normalization.ts';
 import {
   applyPreferenceModelToArticle,
@@ -41,14 +43,46 @@ import {
 } from '#lib/server/preferences.ts';
 import { withScoreMutationContext } from '#lib/server/score-history.ts';
 import { markArticleForRankingRefresh } from '#lib/server/ranking-freshness.ts';
-import { isRankingProviderConfigured } from './jev';
+import { isRankingProviderConfigured } from './jev.ts';
 import {
   attachAiAttemptRequestIdentity,
   type AiAttemptRequestIdentity,
-} from './provider-error';
-import { redactBoundedSecrets } from './redact';
+} from './provider-error.ts';
+import { redactBoundedSecrets } from './redact.ts';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+
+type AiArticleRunObserver = {
+  entered: boolean;
+  committed: boolean;
+};
+
+const aiArticleRunObserverStorage =
+  new AsyncLocalStorage<AiArticleRunObserver>();
+
+export async function observeAiArticleRun<T>(
+  fn: () => Promise<T>,
+): Promise<{ value: T; entered: boolean; committed: boolean }> {
+  const observer: AiArticleRunObserver = { entered: false, committed: false };
+  const value = await aiArticleRunObserverStorage.run(observer, fn);
+  return {
+    value,
+    entered: observer.entered,
+    committed: observer.committed,
+  };
+}
+
+type AiAttemptIdentityObserver = (identity: AiAttemptRequestIdentity) => void;
+
+const aiAttemptIdentityObserverStorage =
+  new AsyncLocalStorage<AiAttemptIdentityObserver>();
+
+export async function observeAiAttemptRequestIdentity<T>(
+  onIdentity: AiAttemptIdentityObserver,
+  fn: () => Promise<T>,
+): Promise<T> {
+  return aiAttemptIdentityObserverStorage.run(onIdentity, fn);
+}
 
 type ArticleAnalysisRow = {
   feed_id: string;
@@ -199,6 +233,7 @@ function markAnalysisFailed(
            WHERE article_id = ?
              AND analysis_status = 'ready'`,
         ).run(safeMessage, articleId);
+        recordReadyRefreshFailureWatermark(db, articleId, now);
       }
       return;
     }
@@ -252,16 +287,7 @@ function hasMeaningfulAnalysis(
   analysis: Record<string, any> | null | undefined,
 ): boolean {
   if (!analysis) return false;
-  return (
-    Boolean(String(analysis.summary || '').trim()) ||
-    (analysis.topics?.length || 0) > 0 ||
-    (analysis.entities?.length || 0) > 0 ||
-    Boolean(String(analysis.contentType || '').trim()) ||
-    (analysis.signals?.length || 0) > 0 ||
-    Number(analysis.relevanceScore || 0) > 0 ||
-    Number(analysis.noveltyScore || 0) > 0 ||
-    Number(analysis.qualityScore || 0) > 0
-  );
+  return Boolean(stripHtml(String(analysis.summary || '')).trim());
 }
 
 function parseCachedStringArray(raw: string | null | undefined): string[] {
@@ -752,11 +778,20 @@ function findReusableAnalysis(
 
 export async function processArticle(
   articleId: string,
-  options: { interactive?: boolean; manual?: boolean; force?: boolean } = {},
+  options: {
+    interactive?: boolean;
+    manual?: boolean;
+    force?: boolean;
+    isFinalAttempt?: boolean;
+    onRequestIdentity?: (identity: AiAttemptRequestIdentity) => void;
+  } = {},
 ): Promise<ProcessArticleTelemetry | void> {
+  const observer = aiArticleRunObserverStorage.getStore();
+  if (observer) observer.entered = true;
   const db = getDb();
   const manual = options.manual === true;
   const force = options.force === true;
+  const isFinalAttempt = options.isFinalAttempt ?? true;
   const isConfigured = () =>
     manual &&
     'isManualAiConfigured' in aiRuntime &&
@@ -919,6 +954,8 @@ export async function processArticle(
         modelScope: startedModelScopeKey,
         configRevision: startedRevision,
       };
+      options.onRequestIdentity?.(requestIdentity);
+      aiAttemptIdentityObserverStorage.getStore()?.(requestIdentity);
       if (
         'analyzeArticleWithMeta' in client &&
         typeof client.analyzeArticleWithMeta === 'function'
@@ -1048,7 +1085,7 @@ export async function processArticle(
           'failed',
           mismatchMessage,
           startedModelScope,
-          { settleReadyMismatch: true },
+          { settleReadyMismatch: isFinalAttempt },
         );
         return 'prompt_changed';
       }
@@ -1324,6 +1361,7 @@ export async function processArticle(
       : mismatchError;
   }
   if (commitOutcome !== 'committed') return;
+  if (observer) observer.committed = true;
   if (aiSummary.trim().length > 0) {
     broadcast('article_updated', {
       articleId,

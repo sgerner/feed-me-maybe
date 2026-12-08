@@ -13,6 +13,7 @@
     type SavedProviderSummary,
   } from '#lib/client/ai-settings-state.ts';
   import LoadingState from '#lib/components/LoadingState.svelte';
+  import { safeFeedSiteUrl } from '#lib/utils/article-links.ts';
   import {
     createFocusGuard,
     escapeDismiss,
@@ -1533,9 +1534,9 @@
             </button>
           </div>
 
-          {#if !isCustomProvider && selectedProvider?.docsUrl}
+          {#if !isCustomProvider && safeFeedSiteUrl(selectedProvider?.docsUrl)}
             <a
-              href={selectedProvider.docsUrl}
+              href={safeFeedSiteUrl(selectedProvider?.docsUrl)}
               target="_blank"
               rel="noopener noreferrer"
               class="flex items-center gap-1 text-xs underline underline-offset-2"

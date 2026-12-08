@@ -87,6 +87,8 @@ describe('Drizzle schema parity with runtime migrations', () => {
           'idx_user_interactions_manual_watermark',
           'idx_webhook_deliveries_webhook_activity',
           'idx_webhook_deliveries_webhook_status_updated',
+          'idx_fetch_logs_prunable_created',
+          'idx_fetch_logs_feed_success_completed',
           'idx_jobs_active_delivery_lookup',
           'idx_jobs_active_webhook_lookup',
           'idx_app_error_logs_source_created',
@@ -183,6 +185,118 @@ describe('Drizzle schema parity with runtime migrations', () => {
           feed_content: '<p>Summary feed HTML</p>',
         },
       ]);
+    } finally {
+      runtimeHandle.cleanup();
+    }
+  });
+
+  it('generates idx_articles_state_watermark SQL without updated_at matching runtime DDL', async () => {
+    const emptySnapshot = await generateSQLiteDrizzleJson({});
+    const currentSnapshot = await generateSQLiteDrizzleJson(schema);
+    const statements = await generateSQLiteMigration(
+      emptySnapshot,
+      currentSnapshot,
+    );
+
+    const drizzleDb = new Database(':memory:');
+    const runtimeHandle = createTestDb('feed-me-maybe-watermark-parity-');
+    try {
+      for (const statement of statements) {
+        drizzleDb.exec(statement);
+      }
+
+      const drizzleSql = drizzleDb
+        .prepare(
+          "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_articles_state_watermark'",
+        )
+        .pluck()
+        .get() as string | undefined;
+      const runtimeSql = runtimeHandle.db
+        .prepare(
+          "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_articles_state_watermark'",
+        )
+        .pluck()
+        .get() as string | undefined;
+
+      expect(drizzleSql).toBeDefined();
+      expect(runtimeSql).toBeDefined();
+      expect(drizzleSql).not.toMatch(/updated_at/i);
+      expect(runtimeSql).not.toMatch(/updated_at/i);
+      expect(drizzleSql).toContain('saved_at');
+
+      const normalizeIndexSql = (sqlText: string) =>
+        sqlText
+          .replace(/`/g, '')
+          .replace(/"/g, '')
+          .replace(/\barticles\./gi, '')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .toLowerCase();
+
+      expect(normalizeIndexSql(drizzleSql!)).toBe(
+        normalizeIndexSql(runtimeSql!),
+      );
+    } finally {
+      drizzleDb.close();
+      runtimeHandle.cleanup();
+    }
+  });
+
+  it('recreates idx_articles_feed_url_noguid scoped by LOWER(TRIM(title)) in migration 230 and stays idempotent', async () => {
+    const runtimeHandle = createTestDb('feed-me-maybe-mig-230-');
+    try {
+      const db = runtimeHandle.db;
+      const now = Date.now();
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+         VALUES ('f-230', 'https://example.com/230.xml', 'Mig 230 Feed', 1, ?, ?)`,
+      ).run(now, now);
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, guid, url, title, fetched_at, created_at, updated_at)
+         VALUES ('a-legacy', 'f-230', '', 'https://example.com/shared', 'First Briefing', ?, ?, ?)`,
+      ).run(now, now, now);
+
+      // Simulate pre-230 database with URL-only idx_articles_feed_url_noguid
+      db.exec(`
+        DROP INDEX IF EXISTS idx_articles_feed_url_noguid;
+        CREATE UNIQUE INDEX idx_articles_feed_url_noguid
+          ON articles(feed_id, url)
+          WHERE guid IS NULL OR guid = '';
+      `);
+      db.prepare('DELETE FROM schema_migrations WHERE version = 230').run();
+
+      const { initializeDatabase } = await import('./migrate');
+      initializeDatabase();
+      // Second startup must remain idempotent
+      initializeDatabase();
+
+      const indexSql = db
+        .prepare(
+          "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_articles_feed_url_noguid'",
+        )
+        .pluck()
+        .get() as string;
+      expect(indexSql).toMatch(/LOWER\s*\(\s*TRIM\s*\(\s*title\s*\)\s*\)/i);
+
+      // Distinct title at the same guid-less URL succeeds
+      expect(() =>
+        db
+          .prepare(
+            `INSERT INTO articles (id, feed_id, guid, url, title, fetched_at, created_at, updated_at)
+             VALUES ('a-second', 'f-230', '', 'https://example.com/shared', 'Second Briefing', ?, ?, ?)`,
+          )
+          .run(now, now, now),
+      ).not.toThrow();
+
+      // Same title (ignoring case and outer whitespace) at the same guid-less URL is rejected
+      expect(() =>
+        db
+          .prepare(
+            `INSERT INTO articles (id, feed_id, guid, url, title, fetched_at, created_at, updated_at)
+             VALUES ('a-dup', 'f-230', '', 'https://example.com/shared', '  first briefing  ', ?, ?, ?)`,
+          )
+          .run(now, now, now),
+      ).toThrow(/UNIQUE constraint failed/);
     } finally {
       runtimeHandle.cleanup();
     }

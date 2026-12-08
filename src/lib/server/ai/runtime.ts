@@ -4,16 +4,16 @@ import {
   hasUsableProviderAuth,
   inspectProviderCredentials,
   resolveProviderApiKey,
-} from './credentials';
-import { createAiClient } from './client';
-import { isCustomAiProviderId } from './config-validation';
-import { getProvider } from './models-dev';
+} from './credentials.ts';
+import { createAiClient } from './client.ts';
+import { isCustomAiProviderId } from './config-validation.ts';
+import { getProvider } from './models-dev.ts';
 
 export {
   AI_CONFIG_REVISION_SETTING,
   advanceAiConfigRevision,
   getAiConfigRevision,
-} from './config-revision';
+} from './config-revision.ts';
 
 type ProviderConfigRow = {
   provider_id: string;
@@ -146,6 +146,8 @@ export async function getConfiguredAiClient(
     model: config.model_id,
     providerId: config.provider_id,
     supportsTemperature: modelInfo?.temperature !== false,
+    supportsStructuredOutput: modelInfo?.structuredOutput,
+    isReasoning: modelInfo?.reasoning,
     allowLoopback,
   });
 }

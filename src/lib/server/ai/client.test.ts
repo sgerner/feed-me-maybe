@@ -5,7 +5,9 @@ import {
   AiTruncationError,
   createAiClient,
   parseLlmJsonObject,
+  resetAiCapabilityFallbackCache,
 } from './client';
+import { ARTICLE_ANALYSIS_SYSTEM_PROMPT } from './prompts';
 import {
   DEFAULT_MAX_RETRY_DELAY_MS,
   parseRetryValue,
@@ -28,6 +30,7 @@ const validAnalysis = {
 
 describe('AI provider network restrictions', () => {
   afterEach(() => {
+    resetAiCapabilityFallbackCache();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
@@ -352,6 +355,47 @@ describe('AI provider network restrictions', () => {
     await expect(client.analyzeArticle({ title: 'Test' })).rejects.toThrow(
       'AI provider returned invalid article analysis',
     );
+  });
+
+  it('requires grounded plain-text summaries and rejects empty, whitespace, or HTML-only summaries', async () => {
+    expect(ARTICLE_ANALYSIS_SYSTEM_PROMPT).toMatch(
+      /non-empty plain-text summary/i,
+    );
+    expect(ARTICLE_ANALYSIS_SYSTEM_PROMPT).toMatch(/never invent facts/i);
+
+    for (const badSummary of [
+      '',
+      '   \n\t  ',
+      '<p>   </p>',
+      '<div>&nbsp;</div>',
+    ]) {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockResolvedValue(
+          Response.json({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    ...validAnalysis,
+                    summary: badSummary,
+                  }),
+                },
+              },
+            ],
+          }),
+        ),
+      );
+      const client = createAiClient({
+        baseUrl: 'https://1.1.1.1/v1',
+        apiKey: 'secret',
+        model: 'test',
+      });
+
+      await expect(client.analyzeArticle({ title: 'Test' })).rejects.toThrow(
+        'AI provider returned invalid article analysis',
+      );
+    }
   });
 
   it('omits temperature for models that do not support it', async () => {
@@ -1043,6 +1087,141 @@ describe('AI provider network restrictions', () => {
     expect(retryAfterFieldErr.retryAt).toBe(fixedNow + 90_000);
   });
 
+  it('parses compound Go-style durations, clamps to maxDelayMs, and rejects zero or malformed inputs', () => {
+    const now = Date.parse('2026-11-22T19:27:49.000Z');
+    const twoHoursMs = 2 * 60 * 60 * 1000;
+
+    expect(parseRetryValue('1m30s', now)).toBe(now + 90_000);
+    expect(parseRetryValue('6m0s', now)).toBe(now + 360_000);
+    expect(parseRetryValue('1m 30s', now)).toBe(now + 90_000);
+    expect(parseRetryValue('500ms', now)).toBe(now + 500);
+    expect(parseRetryValue('1m500ms', now)).toBe(now + 60_500);
+    expect(parseRetryValue('1h2m3s', now, twoHoursMs)).toBe(now + 3_723_000);
+    expect(parseRetryValue('1h2m3s', now)).toBe(
+      now + DEFAULT_MAX_RETRY_DELAY_MS,
+    );
+    expect(parseRetryValue('2m30s', now, 60_000)).toBe(now + 60_000);
+    expect(parseRetryValue('1m30s, 2m15s', now)).toBe(now + 135_000);
+
+    // Reject zero-sum, signed, and mixed invalid duration strings
+    expect(parseRetryValue('0m0s', now)).toBeUndefined();
+    expect(parseRetryValue('0s', now)).toBeUndefined();
+    expect(parseRetryValue('0ms', now)).toBeUndefined();
+    expect(parseRetryValue('1m30x', now)).toBeUndefined();
+    expect(parseRetryValue('-1m30s', now)).toBeUndefined();
+    expect(parseRetryValue('+1m30s', now)).toBeUndefined();
+    expect(parseRetryValue('1m 30', now)).toBeUndefined();
+  });
+
+  it('uses the maximum of request/token reset headers while keeping Retry-After precedence', async () => {
+    const fixedNow = 1_795_375_669_000;
+    vi.spyOn(Date, 'now').mockReturnValue(fixedNow);
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        // Both HTTP request and token reset headers: pick maximum (6m0s > 1m30s)
+        .mockResolvedValueOnce(
+          new Response('Rate limit exceeded', {
+            status: 429,
+            headers: {
+              'x-ratelimit-reset-requests': '1m30s',
+              'x-ratelimit-reset-tokens': '6m0s',
+            },
+          }),
+        )
+        // Reversed ordering + clamping: pick maximum (2h clamped to 1h > 500ms)
+        .mockResolvedValueOnce(
+          new Response('Rate limit exceeded', {
+            status: 429,
+            headers: {
+              'x-ratelimit-reset-requests': '2h',
+              'x-ratelimit-reset-tokens': '500ms',
+            },
+          }),
+        )
+        // Inline metadata.headers with both request and token reset headers: pick maximum
+        .mockResolvedValueOnce(
+          Response.json({
+            error: {
+              code: 429,
+              message: 'Inline quota bucket resets',
+              metadata: {
+                headers: {
+                  'X-RateLimit-Reset-Requests': '6m0s',
+                  'X-RateLimit-Reset-Tokens': '1m30s',
+                },
+              },
+            },
+          }),
+        )
+        // HTTP Retry-After takes precedence over reset headers
+        .mockResolvedValueOnce(
+          new Response('Rate limit exceeded', {
+            status: 429,
+            headers: {
+              'retry-after': '45',
+              'x-ratelimit-reset-requests': '6m0s',
+              'x-ratelimit-reset-tokens': '10m0s',
+            },
+          }),
+        )
+        // Inline metadata.headers Retry-After takes precedence over reset headers
+        .mockResolvedValueOnce(
+          Response.json({
+            error: {
+              code: 429,
+              message: 'Inline Retry-After precedence',
+              metadata: {
+                headers: {
+                  'Retry-After': '30',
+                  'X-RateLimit-Reset-Requests': '6m0s',
+                  'X-RateLimit-Reset-Tokens': '10m0s',
+                },
+              },
+            },
+          }),
+        ),
+    );
+
+    const client = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'gpt-4o-mini',
+    });
+
+    const httpMaxErr = await client
+      .completeChat('System.', 'both reset headers')
+      .catch((caught) => caught);
+    expect(httpMaxErr).toBeInstanceOf(ProviderHttpError);
+    expect(httpMaxErr.status).toBe(429);
+    expect(httpMaxErr.retryAt).toBe(fixedNow + 360_000);
+
+    const httpClampedErr = await client
+      .completeChat('System.', 'clamped reset headers')
+      .catch((caught) => caught);
+    expect(httpClampedErr).toBeInstanceOf(ProviderHttpError);
+    expect(httpClampedErr.retryAt).toBe(fixedNow + DEFAULT_MAX_RETRY_DELAY_MS);
+
+    const inlineMaxErr = await client
+      .completeChat('System.', 'inline reset headers')
+      .catch((caught) => caught);
+    expect(inlineMaxErr).toBeInstanceOf(ProviderHttpError);
+    expect(inlineMaxErr.retryAt).toBe(fixedNow + 360_000);
+
+    const httpRetryAfterErr = await client
+      .completeChat('System.', 'http retry-after precedence')
+      .catch((caught) => caught);
+    expect(httpRetryAfterErr).toBeInstanceOf(ProviderHttpError);
+    expect(httpRetryAfterErr.retryAt).toBe(fixedNow + 45_000);
+
+    const inlineRetryAfterErr = await client
+      .completeChat('System.', 'inline retry-after precedence')
+      .catch((caught) => caught);
+    expect(inlineRetryAfterErr).toBeInstanceOf(ProviderHttpError);
+    expect(inlineRetryAfterErr.retryAt).toBe(fixedNow + 30_000);
+  });
+
   it('requires a nonempty all-loopback DNS answer set for localhost AI endpoints while keeping ordinary public endpoint policy unchanged', async () => {
     const lookupSpy = vi.spyOn(dns, 'lookup');
     const fetchMock = vi.fn(async () =>
@@ -1136,5 +1315,300 @@ describe('AI provider network restrictions', () => {
       );
     }
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('sends response_format json_object for non-DeepSeek structured-output models and omits it when supportsStructuredOutput is false', async () => {
+    const observedBodies: Array<Record<string, unknown>> = [];
+    const fetchMock = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      observedBodies.push(JSON.parse(String(init?.body)));
+      return Response.json({
+        choices: [
+          {
+            finish_reason: 'stop',
+            message: { content: JSON.stringify(validAnalysis) },
+          },
+        ],
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const openAiClient = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'gpt-4o-mini',
+      providerId: 'openai',
+      supportsTemperature: true,
+      supportsStructuredOutput: true,
+      isReasoning: false,
+    });
+    await openAiClient.completeChat('System.', 'User.', 512, {
+      jsonMode: true,
+    });
+
+    const openRouterClient = createAiClient({
+      baseUrl: 'https://1.1.1.1/api/v1',
+      apiKey: 'secret',
+      model: 'openai/gpt-4o-mini',
+      providerId: 'openrouter',
+      supportsTemperature: true,
+      supportsStructuredOutput: true,
+      isReasoning: false,
+    });
+    await openRouterClient.completeChat('System.', 'User.', 512, {
+      jsonMode: true,
+    });
+
+    const noJsonModeClient = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'legacy-model',
+      providerId: 'openai',
+      supportsStructuredOutput: false,
+    });
+    await noJsonModeClient.completeChat('System.', 'User.', 512, {
+      jsonMode: true,
+    });
+
+    expect(observedBodies[0]).toMatchObject({
+      model: 'gpt-4o-mini',
+      max_tokens: 512,
+      temperature: 0.1,
+      response_format: { type: 'json_object' },
+    });
+    expect(observedBodies[0]).not.toHaveProperty('max_completion_tokens');
+
+    expect(observedBodies[1]).toMatchObject({
+      model: 'openai/gpt-4o-mini',
+      max_tokens: 512,
+      temperature: 0.1,
+      response_format: { type: 'json_object' },
+    });
+
+    expect(observedBodies[2]).not.toHaveProperty('response_format');
+  });
+
+  it('shapes reasoning requests for OpenAI o3-mini and preserves DeepSeek thinking/json_object behavior', async () => {
+    const observedBodies: Array<Record<string, unknown>> = [];
+    const fetchMock = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      observedBodies.push(JSON.parse(String(init?.body)));
+      return Response.json({
+        choices: [
+          {
+            finish_reason: 'stop',
+            message: { content: JSON.stringify(validAnalysis) },
+          },
+        ],
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const o3MiniClient = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'o3-mini',
+      providerId: 'openai',
+      supportsTemperature: false,
+      supportsStructuredOutput: true,
+      isReasoning: true,
+    });
+    await o3MiniClient.analyzeArticleWithMeta({ title: 'Reasoning test' });
+
+    const deepSeekClient = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'deepseek-chat',
+      providerId: 'deepseek',
+    });
+    await deepSeekClient.analyzeArticleWithMeta({ title: 'DeepSeek test' });
+
+    expect(observedBodies[0]).toMatchObject({
+      model: 'o3-mini',
+      max_completion_tokens: 2048,
+      reasoning_effort: 'low',
+      response_format: { type: 'json_object' },
+    });
+    expect(observedBodies[0]).not.toHaveProperty('max_tokens');
+    expect(observedBodies[0]).not.toHaveProperty('temperature');
+    expect(observedBodies[0]).not.toHaveProperty('thinking');
+
+    expect(observedBodies[1]).toMatchObject({
+      model: 'deepseek-chat',
+      max_tokens: 1024,
+      thinking: { type: 'disabled' },
+      response_format: { type: 'json_object' },
+    });
+    expect(observedBodies[1]).not.toHaveProperty('max_completion_tokens');
+    expect(observedBodies[1]).not.toHaveProperty('temperature');
+  });
+
+  it('retries once on HTTP 400 rejecting response_format or max_completion_tokens and caches the working fallback', async () => {
+    const observedBodies: Array<Record<string, unknown>> = [];
+    const fetchMock = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      observedBodies.push(parsed);
+
+      if ('response_format' in parsed) {
+        return new Response(
+          JSON.stringify({
+            error: {
+              message:
+                "Unsupported parameter: 'response_format' is not allowed",
+            },
+          }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+
+      if ('max_completion_tokens' in parsed) {
+        return new Response(
+          JSON.stringify({
+            error: {
+              message: "Unknown field 'max_completion_tokens'",
+            },
+          }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+
+      return Response.json({
+        choices: [
+          {
+            finish_reason: 'stop',
+            message: { content: JSON.stringify(validAnalysis) },
+          },
+        ],
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    // 1. Custom endpoint rejecting response_format
+    const customClient = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'local-no-json-mode',
+      providerId: 'custom',
+    });
+    const firstResult = await customClient.analyzeArticle({
+      title: 'Fallback 1',
+    });
+    expect(firstResult.summary).toBe(validAnalysis.summary);
+    expect(observedBodies).toHaveLength(2);
+    expect(observedBodies[0]).toHaveProperty('response_format');
+    expect(observedBodies[1]).not.toHaveProperty('response_format');
+
+    // Second call reuses cached fallback directly (only 1 fetch)
+    await customClient.analyzeArticle({ title: 'Fallback 2' });
+    expect(observedBodies).toHaveLength(3);
+    expect(observedBodies[2]).not.toHaveProperty('response_format');
+
+    // 2. OpenAI-compatible proxy rejecting max_completion_tokens
+    const proxyReasoningClient = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'o3-mini-proxy',
+      providerId: 'openai',
+      supportsTemperature: false,
+      supportsStructuredOutput: false,
+      isReasoning: true,
+    });
+    await proxyReasoningClient.completeChat('Sys', 'Ping', 256);
+    expect(observedBodies).toHaveLength(5);
+    expect(observedBodies[3]).toMatchObject({ max_completion_tokens: 256 });
+    expect(observedBodies[3]).not.toHaveProperty('max_tokens');
+    expect(observedBodies[4]).toMatchObject({ max_tokens: 256 });
+    expect(observedBodies[4]).not.toHaveProperty('max_completion_tokens');
+
+    // Next call reuses cached max_tokens fallback directly (only 1 fetch)
+    await proxyReasoningClient.completeChat('Sys', 'Ping again', 256);
+    expect(observedBodies).toHaveLength(6);
+    expect(observedBodies[5]).toMatchObject({ max_tokens: 256 });
+    expect(observedBodies[5]).not.toHaveProperty('max_completion_tokens');
+  });
+
+  it('never retries non-400 errors or unrelated 400 errors during parameter fallback and bounds fallback cache size', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            error: { message: 'Invalid API key for response_format' },
+          }),
+          { status: 401, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            error: { message: 'Rate limited on response_format' },
+          }),
+          { status: 429, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            error: { message: 'Context length exceeded maximum limit' },
+          }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const client = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'strict-model',
+      providerId: 'openai',
+      supportsStructuredOutput: true,
+    });
+
+    await expect(
+      client.completeChat('Sys', 'Hello', 128, { jsonMode: true }),
+    ).rejects.toMatchObject({ status: 401 });
+    await expect(
+      client.completeChat('Sys', 'Hello', 128, { jsonMode: true }),
+    ).rejects.toMatchObject({ status: 429 });
+    await expect(
+      client.completeChat('Sys', 'Hello', 128, { jsonMode: true }),
+    ).rejects.toMatchObject({ status: 400 });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    // Verify bounded LRU eviction (> 256 unique models evicts the oldest entry)
+    let firstModelAttempts = 0;
+    const cacheBoundFetch = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      if (parsed.model === 'evict-model-0') firstModelAttempts += 1;
+      if ('response_format' in parsed) {
+        return new Response(
+          JSON.stringify({
+            error: { message: "Unsupported parameter: 'response_format'" },
+          }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return Response.json({
+        choices: [{ finish_reason: 'stop', message: { content: 'ok' } }],
+      });
+    });
+    vi.stubGlobal('fetch', cacheBoundFetch);
+
+    for (let i = 0; i <= 260; i += 1) {
+      const c = createAiClient({
+        baseUrl: 'https://1.1.1.1/v1',
+        apiKey: 'secret',
+        model: `evict-model-${i}`,
+      });
+      await c.completeChat('Sys', 'Hi', 64, { jsonMode: true });
+    }
+    expect(firstModelAttempts).toBe(2);
+
+    // Because 260 newer entries were added, evict-model-0 was evicted and triggers fallback again
+    const evictedClient = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'evict-model-0',
+    });
+    await evictedClient.completeChat('Sys', 'Hi', 64, { jsonMode: true });
+    expect(firstModelAttempts).toBe(4);
   });
 });

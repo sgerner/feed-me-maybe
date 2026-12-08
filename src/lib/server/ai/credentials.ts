@@ -3,7 +3,7 @@ import {
   AI_SECRET_KEY_FINGERPRINT_SETTING,
   decryptStrict,
   getAiSecretKeyFingerprint,
-} from './crypto';
+} from './crypto.ts';
 
 export { AI_SECRET_KEY_FINGERPRINT_SETTING, getAiSecretKeyFingerprint };
 

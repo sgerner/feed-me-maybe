@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { getDb } from '#lib/server/db/index.ts';
-import { getAiConfigRevision } from './config-revision';
+import { getAiConfigRevision } from './config-revision.ts';
 import {
   hasArticleAnalysisText,
   hashNormalizedPromptInput,
@@ -11,8 +11,8 @@ import {
   type NormalizedArticleRankingInput,
   type PromptEquivalenceInput,
   type RankingEquivalenceInput,
-} from './prompts';
-import * as aiRuntime from './runtime';
+} from './prompts.ts';
+import * as aiRuntime from './runtime.ts';
 
 export { hashNormalizedPromptInput, hashPromptEquivalenceInput };
 
@@ -44,6 +44,8 @@ export type PersistedPromptSnapshot = {
   s?: string;
   /** Optional `articles.updated_at` watermark verified against `p`. */
   u?: number;
+  /** Optional timestamp watermark of the latest terminal ready-refresh failure. */
+  f?: number;
 };
 
 export type MarkChangedPromptsStaleOptions = {
@@ -146,7 +148,9 @@ function isValidSnapshotRecord(
     candidate.k.length > 0 &&
     (candidate.s === undefined || typeof candidate.s === 'string') &&
     (candidate.u === undefined ||
-      (typeof candidate.u === 'number' && Number.isFinite(candidate.u)))
+      (typeof candidate.u === 'number' && Number.isFinite(candidate.u))) &&
+    (candidate.f === undefined ||
+      (typeof candidate.f === 'number' && Number.isFinite(candidate.f)))
   );
 }
 
@@ -584,6 +588,32 @@ export function refreshTrackedPromptSnapshotForIgnoredChurn(
 }
 
 /**
+ * Record the timestamp of a terminal ready-refresh failure on an existing
+ * tracked prompt snapshot so pruning or removing failed job history does not
+ * cause `didPromptChangeSinceLatestFailure` to prematurely clear
+ * `analysis_error` when the article has not changed since the failure.
+ */
+export function recordReadyRefreshFailureWatermark(
+  db: Database.Database,
+  articleId: string,
+  failedAt: number,
+  now = failedAt,
+): void {
+  if (!articleId || !Number.isFinite(failedAt)) return;
+  const state = getStoreState(db);
+  const existing = state.entries.get(articleId);
+  if (!existing) return;
+  const nextFailedAt = Math.max(existing.f ?? 0, failedAt);
+  if (existing.f === nextFailedAt) return;
+  const updated: PersistedPromptSnapshot = {
+    ...existing,
+    f: nextFailedAt,
+  };
+  state.entries.set(articleId, updated);
+  persistDeltaOps(db, state, [[articleId, updated]], now);
+}
+
+/**
  * Refresh an existing tracked snapshot's prompt and/or ranking hash when feed
  * ingestion mutates live aggregator/comment summary text that `ignoreSummaryChurn`
  * classifies as equivalent to the already-analyzed article body.
@@ -814,10 +844,40 @@ export function markTrackedReadyRowsWithChangedPromptsStale(
   const clearedFailedReadyIds: string[] = [];
   const deltaOps: SnapshotDeltaOp[] = [];
   let selectLatestFailedJobStmt: ReturnType<typeof db.prepare> | null = null;
+  let selectLatestCrawlUpgradeStmt: ReturnType<typeof db.prepare> | null = null;
+  const readLatestCrawlUpgradeAt = (articleId: string): number => {
+    selectLatestCrawlUpgradeStmt ??= db.prepare(
+      `SELECT MAX(COALESCE(completed_at, created_at, 0)) AS upgraded_at
+       FROM jobs
+       WHERE type = 'article_crawl'
+         AND status = 'completed'
+         AND CASE
+               WHEN json_valid(payload) = 1
+               THEN json_extract(payload, '$.articleId')
+             END = ?
+         AND CASE
+               WHEN json_valid(result) = 1
+               THEN json_extract(result, '$.upgraded')
+             END = 1
+         AND COALESCE(
+               CASE
+                 WHEN json_valid(result) = 1
+                 THEN json_extract(result, '$.promptUnchanged')
+               END,
+               0
+             ) != 1`,
+    );
+    const row = selectLatestCrawlUpgradeStmt.get(articleId) as
+      { upgraded_at: number | null } | undefined;
+    return typeof row?.upgraded_at === 'number' &&
+      Number.isFinite(row.upgraded_at)
+      ? row.upgraded_at
+      : 0;
+  };
   const didPromptChangeSinceLatestFailure = (
     articleId: string,
     currentHash: string,
-    snapshotHash: string,
+    snapshot: PersistedPromptSnapshot,
     articleUpdatedAt: number | null,
   ): boolean => {
     selectLatestFailedJobStmt ??= db.prepare(
@@ -851,19 +911,53 @@ export function markTrackedReadyRowsWithChangedPromptsStale(
       failedJob?.identity_unavailable === 1 ||
       failedJob?.identity_unavailable === true
     ) {
-      return currentHash !== snapshotHash;
+      return currentHash !== snapshot.p;
     }
     if (failedJob?.prompt_hash) {
       return currentHash !== failedJob.prompt_hash;
     }
     if (failedJob) {
-      return (
+      const updatedAfterFailure =
         articleUpdatedAt !== null &&
         Number.isFinite(articleUpdatedAt) &&
-        articleUpdatedAt > failedJob.failed_at
-      );
+        articleUpdatedAt > failedJob.failed_at;
+      if (updatedAfterFailure) {
+        return true;
+      }
+      return readLatestCrawlUpgradeAt(articleId) > failedJob.failed_at;
     }
-    return currentHash !== snapshotHash;
+    if (currentHash === snapshot.p) {
+      return false;
+    }
+    const latestCrawlUpgradeAt = readLatestCrawlUpgradeAt(articleId);
+    if (snapshot.f !== undefined) {
+      const updatedAfterFailure =
+        articleUpdatedAt !== null &&
+        Number.isFinite(articleUpdatedAt) &&
+        articleUpdatedAt > snapshot.f;
+      if (updatedAfterFailure || latestCrawlUpgradeAt > snapshot.f) {
+        const clearedWatermark: PersistedPromptSnapshot = { ...snapshot };
+        delete clearedWatermark.f;
+        entries.set(articleId, clearedWatermark);
+        deltaOps.push([articleId, clearedWatermark]);
+        return true;
+      }
+      return false;
+    }
+    const watermark = Math.max(
+      snapshot.c,
+      articleUpdatedAt !== null && Number.isFinite(articleUpdatedAt)
+        ? articleUpdatedAt
+        : 0,
+      latestCrawlUpgradeAt,
+    );
+    const withWatermark: PersistedPromptSnapshot = {
+      ...snapshot,
+      f: watermark,
+    };
+    entries.set(articleId, withWatermark);
+    deltaOps.push([articleId, withWatermark]);
+    return false;
   };
 
   if (hasArticleFilter) {
@@ -968,7 +1062,7 @@ export function markTrackedReadyRowsWithChangedPromptsStale(
             didPromptChangeSinceLatestFailure(
               row.article_id,
               currentHash,
-              snapshot.p,
+              snapshot,
               row.updated_at,
             )
           ) {
@@ -1189,7 +1283,7 @@ export function markTrackedReadyRowsWithChangedPromptsStale(
               didPromptChangeSinceLatestFailure(
                 row.article_id,
                 currentHash,
-                snapshot.p,
+                snapshot,
                 row.updated_at,
               )
             ) {

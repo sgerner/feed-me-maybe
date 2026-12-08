@@ -1,7 +1,10 @@
+import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -187,7 +190,9 @@ describe('audit-prod manifest validation and shipped package resolution', () => 
       const manifestPath = path.join(tempDir, 'bundled-packages.json');
       writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
       const loaded = loadBundledPackagesManifest(manifestPath);
-      const result = buildProductionAuditSet(pkg, lock, loaded);
+      const result = buildProductionAuditSet(pkg, lock, loaded, {
+        rootDir: repoRoot,
+      });
 
       const expectedExternalizedKeys = Object.entries(lock.packages ?? {})
         .filter(([key, entry]) => key !== '' && entry.dev !== true)
@@ -196,19 +201,20 @@ describe('audit-prod manifest validation and shipped package resolution', () => 
 
       expect(expectedExternalizedKeys.length).toBeGreaterThan(0);
       expect(result.externalizedLockfileKeys).toEqual(expectedExternalizedKeys);
-      expect(result.bundledLockfileKeys).toHaveLength(12);
-      expect(result.bundledDevLockfileKeys).toHaveLength(11);
+      expect(result.bundledLockfileKeys).toHaveLength(13);
+      expect(result.bundledDevLockfileKeys).toHaveLength(12);
       expect(result.shippedLockfileKeys).toHaveLength(
-        expectedExternalizedKeys.length + 11,
+        expectedExternalizedKeys.length + 12,
       );
 
-      // Bundled packages across all four outputs and externalized runtime packages are included and promoted
+      // Bundled packages across all four outputs, pre-inlined sub-dependencies, and externalized runtime packages are included and promoted
       for (const expectedKey of [
         'node_modules/@sveltejs/kit',
         'node_modules/@sveltejs/adapter-node',
         'node_modules/svelte',
         'node_modules/devalue',
         'node_modules/@vite-pwa/workbox-swkit',
+        'node_modules/idb',
         'node_modules/@skeletonlabs/skeleton',
         'node_modules/tailwindcss',
         'node_modules/better-sqlite3',
@@ -222,6 +228,11 @@ describe('audit-prod manifest validation and shipped package resolution', () => 
           result.synthesizedPackageLock.packages?.[expectedKey]?.dev,
         ).toBeUndefined();
       }
+      expect(
+        result.synthesizedPackageLock.packages?.[
+          'node_modules/@vite-pwa/workbox-swkit'
+        ]?.dependencies?.idb,
+      ).toBe('^8.0.4');
 
       // Unbundled CLI-only dev tools and nested CLI subdependencies are excluded
       for (const excludedKey of [
@@ -241,6 +252,299 @@ describe('audit-prod manifest validation and shipped package resolution', () => 
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
+  });
+
+  it('transitively expands inlinedDependencies and bundleDependencies without expanding unbundled compiler deps', () => {
+    const tempDir = mkdtempSync(path.join(tmpdir(), 'audit-prod-prebundled-'));
+    try {
+      const workboxDir = path.join(tempDir, 'node_modules/workbox-like');
+      mkdirSync(workboxDir, { recursive: true });
+      writeFileSync(
+        path.join(workboxDir, 'package.json'),
+        JSON.stringify({
+          name: 'workbox-like',
+          version: '1.0.0',
+          dependencies: {
+            'inlined-leaf': '^2.0.0',
+            'unbundled-compiler': '^1.0.0',
+          },
+          inlinedDependencies: {
+            'inlined-leaf': '2.0.0',
+          },
+        }),
+        'utf8',
+      );
+
+      const pkg: PackageJsonManifest = {
+        name: 'fixture-app',
+        version: '0.1.0',
+        dependencies: {
+          'runtime-pkg': '^1.0.0',
+        },
+      };
+      const lock: PackageLockManifest = {
+        name: 'fixture-app',
+        version: '0.1.0',
+        lockfileVersion: 3,
+        packages: {
+          '': {
+            name: 'fixture-app',
+            version: '0.1.0',
+            dependencies: { 'runtime-pkg': '^1.0.0' },
+          },
+          'node_modules/runtime-pkg': {
+            version: '1.0.0',
+          },
+          'node_modules/workbox-like': {
+            version: '1.0.0',
+            dev: true,
+            dependencies: {
+              'inlined-leaf': '^2.0.0',
+              'unbundled-compiler': '^1.0.0',
+            },
+          },
+          'node_modules/inlined-leaf': {
+            version: '2.0.0',
+            dev: true,
+            dependencies: {
+              'transitive-dep': '^3.0.0',
+            },
+            optionalDependencies: {
+              'installed-opt': '^1.0.0',
+              'uninstalled-opt': '^1.0.0',
+            },
+          },
+          'node_modules/transitive-dep': {
+            version: '3.0.0',
+            dev: true,
+          },
+          'node_modules/installed-opt': {
+            version: '1.0.0',
+            dev: true,
+            optional: true,
+          },
+          'node_modules/unbundled-compiler': {
+            version: '1.0.0',
+            dev: true,
+          },
+          'node_modules/bundled-host': {
+            version: '1.0.0',
+            dev: true,
+            bundleDependencies: true,
+            dependencies: {
+              'bundled-child': '^1.1.0',
+            },
+            optionalDependencies: {
+              'missing-opt': '^1.0.0',
+            },
+          },
+          'node_modules/bundled-host/node_modules/bundled-child': {
+            version: '1.1.0',
+            dev: true,
+            inBundle: true,
+            dependencies: {
+              'ancestor-shared': '^4.0.0',
+            },
+          },
+          'node_modules/ancestor-shared': {
+            version: '4.0.0',
+            dev: true,
+          },
+          'node_modules/cli-tool': {
+            version: '9.0.0',
+            dev: true,
+          },
+        },
+      };
+      const manifest: BundledPackagesManifest = {
+        version: 1,
+        packages: ['node_modules/workbox-like', 'node_modules/bundled-host'],
+        outputs: {
+          server: ['node_modules/bundled-host'],
+          client: [],
+          serviceWorker: ['node_modules/workbox-like'],
+          css: [],
+        },
+      };
+
+      const result = buildProductionAuditSet(pkg, lock, manifest, {
+        rootDir: tempDir,
+      });
+
+      for (const expectedKey of [
+        'node_modules/runtime-pkg',
+        'node_modules/workbox-like',
+        'node_modules/inlined-leaf',
+        'node_modules/transitive-dep',
+        'node_modules/installed-opt',
+        'node_modules/bundled-host',
+        'node_modules/bundled-host/node_modules/bundled-child',
+        'node_modules/ancestor-shared',
+      ]) {
+        expect(result.shippedLockfileKeys).toContain(expectedKey);
+        expect(
+          result.synthesizedPackageLock.packages?.[expectedKey]?.dev,
+        ).toBeUndefined();
+      }
+
+      // Ancestor scope dependency link is retained on nested bundled-child
+      expect(
+        result.synthesizedPackageLock.packages?.[
+          'node_modules/bundled-host/node_modules/bundled-child'
+        ]?.dependencies?.['ancestor-shared'],
+      ).toBe('^4.0.0');
+
+      // Unbundled compiler dependency of top-level manifest package and CLI tools remain excluded
+      expect(result.shippedLockfileKeys).not.toContain(
+        'node_modules/unbundled-compiler',
+      );
+      expect(result.shippedLockfileKeys).not.toContain('node_modules/cli-tool');
+      expect(
+        result.synthesizedPackageLock.packages?.['node_modules/workbox-like']
+          ?.dependencies,
+      ).toEqual({ 'inlined-leaf': '^2.0.0' });
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('synthesizes isolated nested entries for unlisted or version-mismatched exact inlinedDependencies without promoting unrelated hoisted dev packages', () => {
+    const pkg: PackageJsonManifest = {
+      name: 'fixture-app',
+      version: '0.1.0',
+    };
+    const lock: PackageLockManifest = {
+      name: 'fixture-app',
+      version: '0.1.0',
+      lockfileVersion: 3,
+      packages: {
+        '': {
+          name: 'fixture-app',
+          version: '0.1.0',
+        },
+        'node_modules/prebundled-pkg': {
+          version: '1.0.0',
+          dev: true,
+          inlinedDependencies: {
+            'unlisted-dep': '1.2.3',
+            'mismatched-dep': '2.0.0',
+          },
+        },
+        'node_modules/mismatched-dep': {
+          version: '9.9.9',
+          dev: true,
+        },
+      },
+    };
+    const manifest: BundledPackagesManifest = {
+      version: 1,
+      packages: ['node_modules/prebundled-pkg'],
+      outputs: {
+        server: [],
+        client: [],
+        serviceWorker: ['node_modules/prebundled-pkg'],
+        css: [],
+      },
+    };
+
+    const result = buildProductionAuditSet(pkg, lock, manifest);
+
+    expect(result.shippedLockfileKeys).toContain(
+      'node_modules/prebundled-pkg/node_modules/unlisted-dep',
+    );
+    expect(result.shippedLockfileKeys).toContain(
+      'node_modules/prebundled-pkg/node_modules/mismatched-dep',
+    );
+    expect(result.shippedLockfileKeys).not.toContain(
+      'node_modules/mismatched-dep',
+    );
+    expect(
+      result.synthesizedPackageLock.packages?.[
+        'node_modules/prebundled-pkg/node_modules/unlisted-dep'
+      ],
+    ).toEqual({ version: '1.2.3', inBundle: true });
+    expect(
+      result.synthesizedPackageLock.packages?.[
+        'node_modules/prebundled-pkg/node_modules/mismatched-dep'
+      ],
+    ).toEqual({ version: '2.0.0', inBundle: true });
+    expect(
+      result.synthesizedPackageLock.packages?.['node_modules/prebundled-pkg']
+        ?.dependencies,
+    ).toEqual({
+      'unlisted-dep': '1.2.3',
+      'mismatched-dep': '2.0.0',
+    });
+    expect(
+      result.synthesizedPackageJson.dependencies?.['mismatched-dep'],
+    ).toBeUndefined();
+  });
+
+  it('handles cyclic pre-bundled dependencies and fails closed on unresolved required pre-bundled dependencies', () => {
+    const pkg: PackageJsonManifest = {
+      name: 'fixture-app',
+      version: '0.1.0',
+    };
+    const cyclicLock: PackageLockManifest = {
+      name: 'fixture-app',
+      version: '0.1.0',
+      lockfileVersion: 3,
+      packages: {
+        '': { name: 'fixture-app', version: '0.1.0' },
+        'node_modules/pkg-a': {
+          version: '1.0.0',
+          dev: true,
+          bundledDependencies: ['pkg-b'],
+          dependencies: { 'pkg-b': '^1.0.0' },
+        },
+        'node_modules/pkg-b': {
+          version: '1.0.0',
+          dev: true,
+          dependencies: { 'pkg-a': '^1.0.0' },
+        },
+      },
+    };
+    const cyclicManifest: BundledPackagesManifest = {
+      version: 1,
+      packages: ['node_modules/pkg-a'],
+      outputs: {
+        server: ['node_modules/pkg-a'],
+        client: [],
+        serviceWorker: [],
+        css: [],
+      },
+    };
+
+    const cyclicResult = buildProductionAuditSet(
+      pkg,
+      cyclicLock,
+      cyclicManifest,
+    );
+    expect(cyclicResult.shippedLockfileKeys).toEqual([
+      'node_modules/pkg-a',
+      'node_modules/pkg-b',
+    ]);
+
+    const missingLock: PackageLockManifest = {
+      name: 'fixture-app',
+      version: '0.1.0',
+      lockfileVersion: 3,
+      packages: {
+        '': { name: 'fixture-app', version: '0.1.0' },
+        'node_modules/pkg-a': {
+          version: '1.0.0',
+          dev: true,
+          bundleDependencies: ['missing-dep'],
+          dependencies: { 'missing-dep': '^1.0.0' },
+        },
+      },
+    };
+
+    expect(() =>
+      buildProductionAuditSet(pkg, missingLock, cyclicManifest),
+    ).toThrow(
+      /Unresolved bundled dependency "missing-dep" of "node_modules\/pkg-a" not found in package-lock\.json/,
+    );
   });
 });
 
@@ -379,6 +683,197 @@ describe('TypeScript runtime program boundaries', () => {
       'reddit-proxy/index.d.ts',
       'reddit-proxy/index.js',
     ]);
+  }, 30_000);
+
+  it('enforces NodeNext resolution with explicit extensions across scripts and non-test server modules', () => {
+    const scriptsConfigRaw = JSON.parse(
+      readFileSync(path.join(repoRoot, 'tsconfig.scripts.json'), 'utf8'),
+    ) as {
+      compilerOptions?: {
+        module?: string;
+        moduleResolution?: string;
+        allowImportingTsExtensions?: boolean;
+      };
+    };
+    expect(scriptsConfigRaw.compilerOptions?.module).toBe('NodeNext');
+    expect(scriptsConfigRaw.compilerOptions?.moduleResolution).toBe('NodeNext');
+    expect(scriptsConfigRaw.compilerOptions?.allowImportingTsExtensions).toBe(
+      true,
+    );
+
+    const configPath = path.join(repoRoot, 'tsconfig.scripts.json');
+    const readResult = ts.readConfigFile(configPath, ts.sys.readFile);
+    expect(readResult.error).toBeUndefined();
+    const parsed = ts.parseJsonConfigFileContent(
+      readResult.config,
+      ts.sys,
+      repoRoot,
+      undefined,
+      configPath,
+    );
+    expect(parsed.errors).toEqual([]);
+
+    const preferenceInputPath = path
+      .join(repoRoot, 'src/lib/server/ai/preference-input.ts')
+      .replaceAll('\\', '/');
+    const originalPreferenceInput = readFileSync(preferenceInputPath, 'utf8');
+    const extensionlessPreferenceInput = originalPreferenceInput.replace(
+      "'./decision-input.ts'",
+      "'./decision-input'",
+    );
+    expect(extensionlessPreferenceInput).not.toBe(originalPreferenceInput);
+
+    const overrideHost = ts.createCompilerHost(parsed.options);
+    const originalGetSourceFile = overrideHost.getSourceFile.bind(overrideHost);
+    overrideHost.getSourceFile = (
+      fileName,
+      languageVersionOrOptions,
+      onError,
+      shouldCreateNewSourceFile,
+    ) => {
+      if (fileName.replaceAll('\\', '/') === preferenceInputPath) {
+        return ts.createSourceFile(
+          fileName,
+          extensionlessPreferenceInput,
+          languageVersionOrOptions,
+          true,
+        );
+      }
+      if (shouldCreateNewSourceFile) {
+        return originalGetSourceFile(
+          fileName,
+          languageVersionOrOptions,
+          onError,
+          shouldCreateNewSourceFile,
+        );
+      }
+      const cacheKey =
+        typeof languageVersionOrOptions === 'number'
+          ? `${fileName}::${languageVersionOrOptions}`
+          : `${fileName}::${languageVersionOrOptions.languageVersion}::${languageVersionOrOptions.impliedNodeFormat ?? ''}`;
+      if (sourceFileCache.has(cacheKey)) {
+        return sourceFileCache.get(cacheKey);
+      }
+      const sourceFile = originalGetSourceFile(
+        fileName,
+        languageVersionOrOptions,
+        onError,
+        shouldCreateNewSourceFile,
+      );
+      sourceFileCache.set(cacheKey, sourceFile);
+      return sourceFile;
+    };
+
+    const overrideProgram = ts.createProgram({
+      rootNames: parsed.fileNames,
+      options: parsed.options,
+      host: overrideHost,
+    });
+    const overrideSourceFile =
+      overrideProgram.getSourceFile(preferenceInputPath);
+    expect(overrideSourceFile).toBeDefined();
+    const overrideDiagnostics = ts.getPreEmitDiagnostics(
+      overrideProgram,
+      overrideSourceFile,
+    );
+    expect(overrideDiagnostics.map((diag) => diag.code)).toContain(2835);
+
+    const collectSourceFiles = (dir: string): string[] => {
+      const results: string[] = [];
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const fullPath = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          results.push(...collectSourceFiles(fullPath));
+        } else if (
+          /\.(?:ts|js|mjs)$/.test(entry.name) &&
+          !/\.(?:test|spec)\.(?:ts|js|mjs)$/.test(entry.name)
+        ) {
+          results.push(fullPath);
+        }
+      }
+      return results;
+    };
+
+    const missingExtensions: string[] = [];
+    const scannedFiles = [
+      ...collectSourceFiles(path.join(repoRoot, 'scripts')),
+      ...collectSourceFiles(path.join(repoRoot, 'src/lib/server')),
+    ];
+    for (const filePath of scannedFiles) {
+      const relPath = path.relative(repoRoot, filePath).replaceAll('\\', '/');
+      const sourceText = readFileSync(filePath, 'utf8');
+      const sourceFile = ts.createSourceFile(
+        filePath,
+        sourceText,
+        ts.ScriptTarget.Latest,
+        true,
+      );
+      const visit = (node: ts.Node): void => {
+        let specifier: ts.StringLiteral | null = null;
+        if (
+          (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
+          node.moduleSpecifier &&
+          ts.isStringLiteral(node.moduleSpecifier)
+        ) {
+          specifier = node.moduleSpecifier;
+        } else if (
+          ts.isCallExpression(node) &&
+          node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+          node.arguments.length === 1 &&
+          ts.isStringLiteral(node.arguments[0])
+        ) {
+          specifier = node.arguments[0];
+        }
+        if (specifier) {
+          const text = specifier.text;
+          if (
+            (text.startsWith('./') ||
+              text.startsWith('../') ||
+              text.startsWith('#lib/')) &&
+            !/\.(?:ts|mts|js|mjs|cjs|json)$/.test(text)
+          ) {
+            const { line } = sourceFile.getLineAndCharacterOfPosition(
+              specifier.getStart(sourceFile),
+            );
+            missingExtensions.push(`${relPath}:${line + 1} -> ${text}`);
+          }
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(sourceFile);
+    }
+    expect(missingExtensions).toEqual([]);
+
+    const cliProbeOutput = execFileSync(
+      process.execPath,
+      [
+        '--experimental-strip-types',
+        '--input-type=module',
+        '-e',
+        [
+          "const auditProd = await import('./scripts/audit-prod.ts');",
+          "const bundledPackages = await import('./scripts/bundled-packages.ts');",
+          "const checkDeclarations = await import('./scripts/check-declarations.ts');",
+          "const checkWatch = await import('./scripts/check-watch.ts');",
+          'console.log(JSON.stringify({',
+          "  auditProd: typeof auditProd.buildProductionAuditSet === 'function',",
+          "  bundledPackages: typeof bundledPackages.resolveLockfilePackagePath === 'function',",
+          "  checkDeclarations: typeof checkDeclarations.checkDeclarations === 'function',",
+          "  checkWatch: typeof checkWatch.runCheckWatch === 'function',",
+          '}));',
+        ].join('\n'),
+      ],
+      {
+        cwd: repoRoot,
+        encoding: 'utf8',
+      },
+    );
+    expect(JSON.parse(cliProbeOutput.trim())).toEqual({
+      auditProd: true,
+      bundledPackages: true,
+      checkDeclarations: true,
+      checkWatch: true,
+    });
   }, 30_000);
 });
 

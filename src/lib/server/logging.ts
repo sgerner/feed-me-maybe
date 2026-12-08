@@ -3,8 +3,8 @@ import {
   MAX_DIAGNOSTIC_ERROR_LENGTH,
   redactBoundedSecrets,
   redactSecrets,
-} from './ai/redact';
-import { getDb } from './db';
+} from './ai/redact.ts';
+import { getDb } from './db/index.ts';
 
 type AppErrorDetails = Record<string, unknown>;
 
@@ -192,136 +192,70 @@ export function pruneOperationalHistory(now: number): void {
     db.prepare('DELETE FROM app_error_logs WHERE created_at < ?').run(cutoff);
     db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(now);
     db.prepare(
-      `DELETE FROM feed_fetch_logs
-       WHERE status NOT IN ('pending', 'fetching') AND created_at < ?
-         AND id NOT IN (
-           SELECT id FROM (
-             SELECT id, ROW_NUMBER() OVER (PARTITION BY feed_id ORDER BY created_at DESC, rowid DESC) AS newest
-             FROM feed_fetch_logs
-           ) WHERE newest = 1
-           UNION
-           SELECT id FROM (
-             SELECT id, ROW_NUMBER() OVER (PARTITION BY feed_id ORDER BY completed_at DESC, rowid DESC) AS newest
-             FROM feed_fetch_logs WHERE status = 'success'
-           ) WHERE newest = 1
-         )`,
+      `WITH keep_logs(id) AS MATERIALIZED (
+         SELECT (
+           SELECT ffl.id
+           FROM feed_fetch_logs ffl
+           WHERE ffl.feed_id = f.id
+           ORDER BY ffl.created_at DESC, ffl.rowid DESC
+           LIMIT 1
+         )
+         FROM feeds f
+         UNION
+         SELECT (
+           SELECT ffl.id
+           FROM feed_fetch_logs ffl
+           WHERE ffl.feed_id = f.id
+             AND ffl.status = 'success'
+           ORDER BY ffl.completed_at DESC, ffl.rowid DESC
+           LIMIT 1
+         )
+         FROM feeds f
+       )
+       DELETE FROM feed_fetch_logs
+       WHERE status NOT IN ('pending', 'fetching')
+         AND created_at < ?
+         AND id NOT IN (SELECT id FROM keep_logs WHERE id IS NOT NULL)`,
     ).run(cutoff);
     db.prepare(
-      `DELETE FROM webhook_deliveries
+      `WITH keep_deliveries(id) AS MATERIALIZED (
+         SELECT (
+           SELECT wd.id
+           FROM webhook_deliveries wd
+           WHERE wd.webhook_id = w.id
+             AND wd.status IN ('delivered', 'failed')
+           ORDER BY wd.updated_at DESC, wd.created_at DESC, wd.rowid DESC
+           LIMIT 1
+         )
+         FROM webhooks w
+         UNION
+         SELECT (
+           SELECT wd.id
+           FROM webhook_deliveries wd
+           WHERE wd.webhook_id = w.id
+             AND wd.status = 'delivered'
+           ORDER BY
+             CASE
+               WHEN wd.completed_at IS NOT NULL THEN wd.completed_at
+               WHEN wd.updated_at IS NOT NULL THEN wd.updated_at
+               ELSE wd.created_at
+             END DESC,
+             wd.updated_at DESC,
+             wd.created_at DESC,
+             wd.rowid DESC
+           LIMIT 1
+         )
+         FROM webhooks w
+       )
+       DELETE FROM webhook_deliveries
        WHERE status IN ('delivered', 'failed')
-         AND COALESCE(completed_at, updated_at, created_at) < ?
-         AND id NOT IN (
-           SELECT id FROM (
-             SELECT id, ROW_NUMBER() OVER (PARTITION BY webhook_id ORDER BY updated_at DESC, created_at DESC, rowid DESC) AS newest
-             FROM webhook_deliveries
-             WHERE status IN ('delivered', 'failed')
-           ) WHERE newest = 1
-           UNION
-           SELECT id FROM (
-             SELECT id, ROW_NUMBER() OVER (PARTITION BY webhook_id ORDER BY COALESCE(completed_at, updated_at, created_at) DESC, updated_at DESC, created_at DESC, rowid DESC) AS newest
-             FROM webhook_deliveries
-             WHERE status = 'delivered'
-           ) WHERE newest = 1
-         )`,
+         AND CASE
+           WHEN completed_at IS NOT NULL THEN completed_at
+           WHEN updated_at IS NOT NULL THEN updated_at
+           ELSE created_at
+         END < ?
+         AND id NOT IN (SELECT id FROM keep_deliveries WHERE id IS NOT NULL)`,
     ).run(cutoff);
-    db.prepare(
-      `UPDATE articles
-       SET body_origin = CASE
-         WHEN body_origin = 'extracted' THEN 'crawled'
-         WHEN EXISTS (
-           SELECT 1 FROM jobs j
-           WHERE j.type = 'article_crawl'
-             AND j.status = 'completed'
-             AND json_valid(j.payload) = 1
-             AND json_extract(j.payload, '$.articleId') = articles.id
-             AND json_valid(j.result) = 1
-             AND json_extract(j.result, '$.upgraded') = 1
-         ) THEN 'crawled'
-         WHEN COALESCE(TRIM(strip_html(COALESCE(content, ''))), '') = ''
-          AND COALESCE(TRIM(strip_html(COALESCE(summary, ''))), '') = ''
-          AND LOWER(COALESCE(content, '')) NOT LIKE '%<img%'
-          AND LOWER(COALESCE(content, '')) NOT LIKE '%<picture%'
-          AND LOWER(COALESCE(content, '')) NOT LIKE '%<video%'
-          AND LOWER(COALESCE(content, '')) NOT LIKE '%<audio%'
-          AND LOWER(COALESCE(content, '')) NOT LIKE '%<svg%'
-          AND LOWER(COALESCE(content, '')) NOT LIKE '%<iframe%'
-         THEN 'empty'
-         WHEN body_origin IN ('feed', 'feed_full') THEN 'full'
-         WHEN body_origin IN ('feed_summary', 'feed_excerpt') THEN 'summary'
-         WHEN EXISTS (
-           SELECT 1 FROM jobs j
-           WHERE j.type = 'article_crawl'
-             AND j.status = 'completed'
-             AND json_valid(j.payload) = 1
-             AND json_extract(j.payload, '$.articleId') = articles.id
-             AND json_valid(j.result) = 1
-             AND json_extract(j.result, '$.upgraded') = 0
-         )
-          AND length(TRIM(strip_html(COALESCE(content, '')))) <= 1200
-          AND (
-            length(TRIM(strip_html(COALESCE(content, '')))) <
-              length(TRIM(strip_html(COALESCE(summary, '')))) + 50
-            OR (
-              LOWER(COALESCE(content, '')) NOT LIKE '%<p%</p>%<p%'
-              AND LOWER(COALESCE(content, '')) NOT LIKE '%<h1%'
-              AND LOWER(COALESCE(content, '')) NOT LIKE '%<h2%'
-              AND LOWER(COALESCE(content, '')) NOT LIKE '%<h3%'
-              AND LOWER(COALESCE(content, '')) NOT LIKE '%<h4%'
-              AND LOWER(COALESCE(content, '')) NOT LIKE '%<h5%'
-              AND LOWER(COALESCE(content, '')) NOT LIKE '%<h6%'
-              AND LOWER(COALESCE(content, '')) NOT LIKE '%<ul%'
-              AND LOWER(COALESCE(content, '')) NOT LIKE '%<ol%'
-              AND LOWER(COALESCE(content, '')) NOT LIKE '%<pre%'
-              AND LOWER(COALESCE(content, '')) NOT LIKE '%<blockquote%'
-              AND LOWER(COALESCE(content, '')) NOT LIKE '%<table%'
-              AND LOWER(COALESCE(content, '')) NOT LIKE '%<figure%'
-            )
-          )
-          AND LOWER(COALESCE(content, '')) NOT LIKE '%<img%'
-          AND LOWER(COALESCE(content, '')) NOT LIKE '%<picture%'
-          AND LOWER(COALESCE(content, '')) NOT LIKE '%<video%'
-          AND LOWER(COALESCE(content, '')) NOT LIKE '%<audio%'
-          AND LOWER(COALESCE(content, '')) NOT LIKE '%<svg%'
-          AND LOWER(COALESCE(content, '')) NOT LIKE '%<iframe%'
-         THEN 'summary'
-         WHEN (
-           length(TRIM(strip_html(COALESCE(content, '')))) <=
-             length(TRIM(strip_html(COALESCE(summary, ''))))
-           OR (
-             length(TRIM(strip_html(COALESCE(summary, '')))) >= 480
-             AND length(rtrim(rtrim(TRIM(strip_html(COALESCE(summary, ''))), '.'), '…')) >= 470
-             AND length(TRIM(strip_html(COALESCE(content, '')))) <= 1200
-             AND substr(
-               TRIM(strip_html(COALESCE(content, ''))),
-               1,
-               length(rtrim(rtrim(TRIM(strip_html(COALESCE(summary, ''))), '.'), '…'))
-             ) = rtrim(rtrim(TRIM(strip_html(COALESCE(summary, ''))), '.'), '…')
-             AND LOWER(COALESCE(content, '')) NOT LIKE '%<p%</p>%<p%'
-             AND LOWER(COALESCE(content, '')) NOT LIKE '%<h1%'
-             AND LOWER(COALESCE(content, '')) NOT LIKE '%<h2%'
-             AND LOWER(COALESCE(content, '')) NOT LIKE '%<h3%'
-             AND LOWER(COALESCE(content, '')) NOT LIKE '%<h4%'
-             AND LOWER(COALESCE(content, '')) NOT LIKE '%<h5%'
-             AND LOWER(COALESCE(content, '')) NOT LIKE '%<h6%'
-             AND LOWER(COALESCE(content, '')) NOT LIKE '%<ul%'
-             AND LOWER(COALESCE(content, '')) NOT LIKE '%<ol%'
-             AND LOWER(COALESCE(content, '')) NOT LIKE '%<pre%'
-             AND LOWER(COALESCE(content, '')) NOT LIKE '%<blockquote%'
-             AND LOWER(COALESCE(content, '')) NOT LIKE '%<table%'
-             AND LOWER(COALESCE(content, '')) NOT LIKE '%<figure%'
-           )
-         )
-          AND LOWER(COALESCE(content, '')) NOT LIKE '%<img%'
-          AND LOWER(COALESCE(content, '')) NOT LIKE '%<picture%'
-          AND LOWER(COALESCE(content, '')) NOT LIKE '%<video%'
-          AND LOWER(COALESCE(content, '')) NOT LIKE '%<audio%'
-          AND LOWER(COALESCE(content, '')) NOT LIKE '%<svg%'
-          AND LOWER(COALESCE(content, '')) NOT LIKE '%<iframe%'
-         THEN 'summary'
-         ELSE 'full'
-       END
-       WHERE COALESCE(body_origin, '') NOT IN ('empty', 'summary', 'full', 'crawled')`,
-    ).run();
     db.prepare('DELETE FROM article_score_history WHERE created_at < ?').run(
       scoreHistoryCutoff,
     );
@@ -374,6 +308,18 @@ export function pruneOperationalHistory(now: number): void {
                        OR lower(COALESCE(keep_ai.error_message, '')) LIKE '%truncat%'
                        OR lower(COALESCE(keep_ai.error_message, '')) LIKE '%output limit%'
                        OR lower(COALESCE(keep_ai.error_message, '')) LIKE '%token limit%'
+                       OR EXISTS (
+                         SELECT 1 FROM article_ai_metadata am_failed
+                         WHERE am_failed.article_id = a.id
+                           AND (
+                             am_failed.analysis_status = 'failed'
+                             OR (
+                               am_failed.analysis_status = 'ready'
+                               AND am_failed.processed_at IS NULL
+                               AND COALESCE(am_failed.analysis_error, '') != ''
+                             )
+                           )
+                       )
                      )
                      AND NOT EXISTS (
                        SELECT 1 FROM jobs newer_ai

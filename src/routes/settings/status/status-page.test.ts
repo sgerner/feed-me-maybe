@@ -1462,4 +1462,121 @@ describe('settings status page load', () => {
       'must-not-leak',
     );
   });
+
+  it('clears stale unreadable-secret webhook.test failures from activeWebhookFailures once APP_SECRET recovers', async () => {
+    const originalSecret = process.env.APP_SECRET;
+    process.env.APP_SECRET = 'c'.repeat(32);
+    const { protectSecretEnvelope } = await import('#lib/server/ai/crypto.ts');
+    const { UNREADABLE_SECRET_ERROR } =
+      await import('#lib/server/webhook-credentials.ts');
+
+    try {
+      const encryptedSecret = protectSecretEnvelope('status-webhook-secret');
+      const now = 1_700_600_000_000;
+
+      mockGetDb.mockReturnValue({
+        prepare: vi.fn((sql: string) => ({
+          get: vi.fn(() => {
+            if (sql.includes('FROM feeds')) return { c: 0 };
+            if (sql.includes('COUNT(jev_score)')) {
+              return { total: 0, scored: 0, missing: 0 };
+            }
+            if (sql.includes('FROM articles')) return { c: 0 };
+            if (sql.includes('FROM webhook_deliveries')) {
+              if (
+                sql.includes("status IN ('delivered', 'retrying', 'failed')")
+              ) {
+                return {
+                  id: 'test-del-1',
+                  webhook_id: 'hook-recovered',
+                  event_type: 'webhook.test',
+                  status: 'failed',
+                  attempts: 0,
+                  max_attempts: 1,
+                  response_status: null,
+                  duration_ms: 0,
+                  error_message: UNREADABLE_SECRET_ERROR,
+                  next_retry_at: null,
+                  completed_at: now + 10,
+                  created_at: now + 10,
+                  updated_at: now + 10,
+                };
+              }
+              if (sql.includes('COUNT(*) AS count')) {
+                return { count: 0 };
+              }
+              if (sql.includes('ORDER BY updated_at DESC')) {
+                return undefined;
+              }
+              return {
+                queued: 0,
+                processing: 0,
+                retrying: 0,
+                delivered: 0,
+                failed: 1,
+              };
+            }
+            if (sql.includes("status = 'queued'")) return { c: 0 };
+            return undefined;
+          }),
+          all: vi.fn(() => {
+            if (sql.includes('FROM webhooks')) {
+              return [
+                {
+                  id: 'hook-recovered',
+                  name: 'Recovered Webhook',
+                  url: 'https://hooks.example/recovered',
+                  preset: 'json',
+                  events: JSON.stringify(['article.saved']),
+                  secret: encryptedSecret,
+                  headers: null,
+                  enabled: 1,
+                  created_at: now,
+                  updated_at: now,
+                },
+              ];
+            }
+            if (sql.includes('FROM app_error_logs')) {
+              return [
+                {
+                  message: UNREADABLE_SECRET_ERROR,
+                  details: JSON.stringify({
+                    webhookId: 'hook-recovered',
+                    deliveryId: 'test-del-1',
+                    event: 'webhook.test',
+                  }),
+                  created_at: now + 10,
+                },
+              ];
+            }
+            return [];
+          }),
+        })),
+      });
+      mockIsJevConfigured.mockReturnValue(false);
+      mockIsRankingProviderConfigured.mockReturnValue(false);
+      mockIsSubqConfigured.mockReturnValue(false);
+      mockGetRankingProvider.mockReturnValue('none');
+
+      // Under mismatched APP_SECRET, status page surfaces the active webhook failure
+      process.env.APP_SECRET = 'd'.repeat(32);
+      const mismatchedResult = (await load(
+        eventWithSession('user-session'),
+      )) as Exclude<Awaited<ReturnType<typeof load>>, void>;
+      expect(mismatchedResult.webhooks?.activeFailures).toHaveLength(1);
+      expect(mismatchedResult.webhooks?.activeFailures?.[0]).toMatchObject({
+        id: 'hook-recovered',
+        errorMessage: UNREADABLE_SECRET_ERROR,
+      });
+
+      // After restoring APP_SECRET, activeWebhookFailures is empty for the recovered webhook
+      process.env.APP_SECRET = 'c'.repeat(32);
+      const recoveredResult = (await load(
+        eventWithSession('user-session'),
+      )) as Exclude<Awaited<ReturnType<typeof load>>, void>;
+      expect(recoveredResult.webhooks?.activeFailures).toEqual([]);
+    } finally {
+      process.env.APP_SECRET = originalSecret;
+    }
+  });
 });

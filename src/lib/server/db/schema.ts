@@ -148,7 +148,7 @@ export const articles = sqliteTable(
     const recoveryOrderExpr = sql`CASE WHEN ${table.hiddenAt} IS NOT NULL THEN ${table.hiddenAt} WHEN ${table.rejectedAt} IS NOT NULL THEN ${table.rejectedAt} ELSE ${table.fetchedAt} END DESC`;
     const effectivePublicationExpr = sql`CASE WHEN ${table.publishedAt} IS NOT NULL THEN ${table.publishedAt} ELSE ${table.fetchedAt} END`;
     const savedWatermarkTs = sql`(CASE WHEN ${table.savedAt} IS NOT NULL THEN ${table.savedAt} ELSE 0 END)`;
-    const savedFallbackWatermarkTs = sql`(CASE WHEN ${table.saved} = 1 THEN CASE WHEN ${table.updatedAt} IS NOT NULL THEN ${table.updatedAt} WHEN ${table.createdAt} IS NOT NULL THEN ${table.createdAt} WHEN ${table.fetchedAt} IS NOT NULL THEN ${table.fetchedAt} ELSE 0 END ELSE 0 END)`;
+    const savedFallbackWatermarkTs = sql`(CASE WHEN ${table.saved} = 1 THEN CASE WHEN ${table.savedAt} IS NOT NULL THEN ${table.savedAt} WHEN ${table.createdAt} IS NOT NULL THEN ${table.createdAt} WHEN ${table.fetchedAt} IS NOT NULL THEN ${table.fetchedAt} ELSE 0 END ELSE 0 END)`;
     const rejectedWatermarkTs = sql`(CASE WHEN ${table.rejectedAt} IS NOT NULL THEN ${table.rejectedAt} ELSE 0 END)`;
     const unclearedReadWatermarkTs = sql`(CASE WHEN ${table.clearedAt} IS NULL AND ${table.readAt} IS NOT NULL THEN ${table.readAt} ELSE 0 END)`;
     const maxSavedWatermarkPair = sql`(CASE WHEN ${savedWatermarkTs} >= ${savedFallbackWatermarkTs} THEN ${savedWatermarkTs} ELSE ${savedFallbackWatermarkTs} END)`;
@@ -193,7 +193,7 @@ export const articles = sqliteTable(
         )
         .where(sql`${table.read} = 0`),
       uniqueIndex('idx_articles_feed_url_noguid')
-        .on(table.feedId, table.url)
+        .on(table.feedId, table.url, sql`LOWER(TRIM(${table.title}))`)
         .where(sql`${table.guid} IS NULL OR ${table.guid} = ''`),
       index('idx_articles_feed_url_lookup').on(table.feedId, table.url),
       index('idx_articles_url').on(table.url),
@@ -378,6 +378,12 @@ export const feedFetchLogs = sqliteTable(
       sql`${table.createdAt} DESC`,
     ),
     index('idx_fetch_logs_status').on(table.status),
+    index('idx_fetch_logs_prunable_created')
+      .on(table.createdAt)
+      .where(sql`${table.status} NOT IN ('pending', 'fetching')`),
+    index('idx_fetch_logs_feed_success_completed')
+      .on(table.feedId, sql`${table.completedAt} DESC`)
+      .where(sql`${table.status} = 'success'`),
   ],
 );
 
@@ -447,7 +453,7 @@ export const jobs = sqliteTable(
         sql`${table.createdAt} DESC`,
       ),
       index('idx_jobs_prunable_completed')
-        .on(table.completedAt)
+        .on(table.status, table.completedAt)
         .where(
           sql`${table.type} IN ('feed_fetch', 'article_crawl', 'ai_process', 'webhook_deliver', 'jev_process') AND ${table.status} IN ('completed', 'failed')`,
         ),
@@ -610,7 +616,11 @@ export const webhookDeliveries = sqliteTable(
       table.status,
       sql`${table.updatedAt} DESC`,
     ),
-    index('idx_webhook_deliveries_completed').on(table.completedAt),
+    index('idx_webhook_deliveries_completed')
+      .on(
+        sql`CASE WHEN ${table.completedAt} IS NOT NULL THEN ${table.completedAt} WHEN ${table.updatedAt} IS NOT NULL THEN ${table.updatedAt} ELSE ${table.createdAt} END`,
+      )
+      .where(sql`${table.status} IN ('delivered', 'failed')`),
   ],
 );
 

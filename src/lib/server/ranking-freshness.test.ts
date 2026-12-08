@@ -1652,6 +1652,170 @@ describe('ranking freshness after explicit feedback', () => {
     }
   });
 
+  it('drains unanalyzed unread rows in flushRankingRefreshQueue when no AI wave runs and holds them while an AI wave is active', async () => {
+    const originalSecret = process.env.APP_SECRET;
+    process.env.APP_SECRET = 'test-app-secret-which-is-at-least-32-characters';
+    const { encrypt } = await import('./ai/crypto');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const jevMod = await import('./ai/jev');
+    const { flushRankingRefreshQueue } = await import('./ranking-freshness');
+    const db = getDb();
+    const now = Date.now();
+
+    const isJevSpy = vi
+      .spyOn(jevMod, 'isRankingProviderConfigured')
+      .mockReturnValue(true);
+
+    try {
+      const creds = encrypt(JSON.stringify({ apiKey: 'sk-rf-wave-test' }));
+      db.prepare(
+        `INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at)
+         VALUES ('rf-wave-ai-cfg', 'test-provider', 'test-model', ?, ?, 1, ?, ?)`,
+      ).run(creds.encrypted, creds.nonce, now, now);
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
+         VALUES ('rf-wave-feed', 'https://rf-wave.example/rss', 'RF Wave', 1, 0, ?, ?)`,
+      ).run(now, now);
+
+      const insArt = db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, content, read, saved, fetched_at, created_at, updated_at)
+         VALUES (?, 'rf-wave-feed', ?, ?, 'Summary text for wave readiness test.', '<p>Summary text for wave readiness test.</p>', 0, 0, ?, ?, ?)`,
+      );
+      const insQueue = db.prepare(
+        `INSERT INTO ranking_refresh_queue (article_id, requested_revision, not_before, created_at)
+         VALUES (?, 1, ?, ?)`,
+      );
+      const insAiDone = db.prepare(
+        `INSERT INTO article_ai_metadata (id, article_id, analysis_status, processed_at, created_at)
+         VALUES (?, ?, 'ready', ?, ?)`,
+      );
+
+      // Queue 33 unanalyzed unread rows ahead of 2 AI-ready rows (> 32-row scan limit).
+      const unanalyzedIds: string[] = [];
+      for (let i = 0; i < 33; i += 1) {
+        const id = `rf-wave-unanalyzed-${String(i).padStart(2, '0')}`;
+        unanalyzedIds.push(id);
+        insArt.run(
+          id,
+          `https://rf-wave.example/u/${i}`,
+          `Unanalyzed ${i}`,
+          now - i,
+          now,
+          now,
+        );
+        insQueue.run(id, now - 1000 + i, now - 1000 + i);
+      }
+
+      const readyIds = ['rf-wave-ready-00', 'rf-wave-ready-01'];
+      for (let i = 0; i < readyIds.length; i += 1) {
+        const id = readyIds[i];
+        insArt.run(
+          id,
+          `https://rf-wave.example/r/${i}`,
+          `Ready ${i}`,
+          now - 100 - i,
+          now,
+          now,
+        );
+        insAiDone.run(`meta-${id}`, id, now, now);
+        insQueue.run(id, now - 500 + i, now - 500 + i);
+      }
+
+      // With no active ai_process wave, flushRankingRefreshQueue should drain all
+      // 33 unanalyzed rows and then enqueue the AI-ready rows behind them.
+      let totalFlushed = 0;
+      for (let tick = 0; tick < 12; tick += 1) {
+        const flushed = await flushRankingRefreshQueue(now, 8);
+        if (flushed === 0) break;
+        totalFlushed += flushed;
+        db.prepare(
+          "UPDATE jobs SET status = 'completed', completed_at = ? WHERE type = 'jev_process' AND status = 'queued'",
+        ).run(now);
+      }
+
+      expect(totalFlushed).toBe(35);
+      expect(
+        db.prepare('SELECT COUNT(*) FROM ranking_refresh_queue').pluck().get(),
+      ).toBe(0);
+
+      const enqueuedArticleIds = db
+        .prepare(
+          "SELECT json_extract(payload, '$.articleId') FROM jobs WHERE type = 'jev_process' ORDER BY rowid ASC",
+        )
+        .pluck()
+        .all() as string[];
+      expect(enqueuedArticleIds).toHaveLength(35);
+      expect(enqueuedArticleIds.slice(0, 33)).toEqual(unanalyzedIds);
+      expect(enqueuedArticleIds.slice(33)).toEqual(readyIds);
+
+      // While an active ai_process wave is running, unanalyzed unread rows stay
+      // held in ranking_refresh_queue while AI-ready rows still flush.
+      insArt.run(
+        'rf-wave-active-target',
+        'https://rf-wave.example/active-target',
+        'Active Wave Target',
+        now,
+        now,
+        now,
+      );
+      insArt.run(
+        'rf-wave-held-unanalyzed',
+        'https://rf-wave.example/held',
+        'Held Unanalyzed',
+        now,
+        now,
+        now,
+      );
+      insArt.run(
+        'rf-wave-ready-during-wave',
+        'https://rf-wave.example/ready-during-wave',
+        'Ready During Wave',
+        now,
+        now,
+        now,
+      );
+      insAiDone.run(
+        'meta-rf-wave-ready-during-wave',
+        'rf-wave-ready-during-wave',
+        now,
+        now,
+      );
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
+         VALUES ('rf-wave-active-ai-job', 'ai_process', 'processing', ?, 1, 3, ?)`,
+      ).run(
+        JSON.stringify({
+          articleId: 'rf-wave-active-target',
+          feedId: 'rf-wave-feed',
+        }),
+        now,
+      );
+      insQueue.run('rf-wave-held-unanalyzed', now - 200, now - 200);
+      insQueue.run('rf-wave-ready-during-wave', now - 100, now - 100);
+
+      const flushedDuringWave = await flushRankingRefreshQueue(now, 8);
+      expect(flushedDuringWave).toBe(1);
+
+      const remainingDuringWave = db
+        .prepare('SELECT article_id FROM ranking_refresh_queue')
+        .pluck()
+        .all();
+      expect(remainingDuringWave).toEqual(['rf-wave-held-unanalyzed']);
+
+      const queuedDuringWave = db
+        .prepare(
+          "SELECT json_extract(payload, '$.articleId') FROM jobs WHERE type = 'jev_process' AND status = 'queued'",
+        )
+        .pluck()
+        .all();
+      expect(queuedDuringWave).toEqual(['rf-wave-ready-during-wave']);
+    } finally {
+      isJevSpy.mockRestore();
+      if (originalSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = originalSecret;
+    }
+  });
+
   it('excludes unscored candidates with active crawl or AI jobs in getFeedbackTargets and releases when AI is disabled', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { encrypt } = await import('#lib/server/ai/crypto.ts');
@@ -3349,6 +3513,667 @@ describe('ranking freshness after explicit feedback', () => {
         analysis_error: '',
         settled: 1,
       });
+    } finally {
+      if (prevSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = prevSecret;
+    }
+  });
+
+  it('persists requestIdentity before LLM calls so lease-expired ai_process jobs settle accurately for unchanged articles, re-run on in-flight edits, and enforce cooldown + aiBackfillRecovery cap + config visibility for pre-identity expirations', async () => {
+    const prevSecret = process.env.APP_SECRET;
+    process.env.APP_SECRET = 'test-secret-key-for-persisted-identity-32chars!!';
+    try {
+      const { getDb } = await import('./db');
+      const { encrypt } = await import('./ai/crypto');
+      const { processArticle } = await import('./ai/processor');
+      const {
+        enqueueAiBackfill,
+        isArticleReadyForRanking,
+        recoverAbandonedJobs,
+        refillAiBackfillWave,
+        runDueJobs,
+      } = await import('./feed/job-queue');
+      const { sqlAiFailedJobMatchesCurrentRefresh } =
+        await import('./feed/enrichment-sql');
+      const { GET: getAiConfig } =
+        await import('../../routes/api/ai/config/+server');
+
+      const db = getDb();
+      const baseNow = Date.now();
+      const encrypted = encrypt(
+        JSON.stringify({ apiKey: 'sk-persisted-identity-test-key' }),
+      );
+
+      db.prepare(
+        `INSERT INTO provider_configs
+         (id, provider_id, api_key_encrypted, api_key_nonce, model_id, custom_base_url, enabled, created_at, updated_at)
+         VALUES ('cfg-persist-id', 'custom', ?, ?, 'gpt-4o-mini', 'https://custom-llm.example/v1', 1, ?, ?)`,
+      ).run(
+        encrypted.encrypted,
+        encrypted.nonce,
+        baseNow - 60_000,
+        baseNow - 60_000,
+      );
+      db.prepare(
+        `INSERT INTO app_settings (key, value, updated_at)
+         VALUES ('ai_enabled', 'true', ?)
+         ON CONFLICT(key) DO UPDATE SET value = 'true', updated_at = excluded.updated_at`,
+      ).run(baseNow - 60_000);
+
+      const createBarrier = <T>() => {
+        let resolve!: (value: T) => void;
+        const promise = new Promise<T>((res) => {
+          resolve = res;
+        });
+        return { promise, resolve };
+      };
+
+      const buildChatCompletionResponse = (summaryText: string) =>
+        new Response(
+          JSON.stringify({
+            choices: [
+              {
+                finish_reason: 'stop',
+                message: {
+                  content: JSON.stringify({
+                    summary: summaryText,
+                    topics: ['databases'],
+                    entities: ['SQLite'],
+                    contentType: 'analysis',
+                    relevanceScore: 0.9,
+                    noveltyScore: 0.85,
+                    qualityScore: 0.92,
+                    likelyUserInterest: 'high',
+                    signals: ['technical_depth'],
+                    explanation: 'Deterministic test analysis.',
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+
+      let nextAiHandler: () => Promise<Response> = async () =>
+        buildChatCompletionResponse('Initial ready summary v1');
+
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+        const url = String(input);
+        if (url.includes('/chat/completions')) {
+          return nextAiHandler();
+        }
+        return new Response(
+          JSON.stringify({ answers: { would_open: { noul: 0.91 } } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      });
+
+      // --- AC1: Unchanged ready article expires on final attempt AFTER persisting requestIdentity ---
+      db.prepare(
+        `INSERT INTO articles
+         (id, feed_id, guid, url, title, summary, content, read, saved, hidden, jev_score, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+         VALUES ('art-unchanged-expiry', 'fresh-feed', 'guid-unchanged-expiry', 'https://example.com/unchanged-expiry', 'Unchanged Expiry Article', 'Summary', '<p>Initial body v1 for unchanged expiry.</p>', 0, 0, 0, 0.8, 0.7, 0.75, ?, ?, ?)`,
+      ).run(baseNow - 50_000, baseNow - 50_000, baseNow - 50_000);
+      await processArticle('art-unchanged-expiry');
+
+      // Update content to v2 and mark ready row stale (refresh needed)
+      db.prepare(
+        `UPDATE articles
+         SET content = '<p>Updated body v2 entering hung final attempt.</p>',
+             updated_at = ?
+         WHERE id = 'art-unchanged-expiry'`,
+      ).run(baseNow - 10_000);
+      db.prepare(
+        "UPDATE article_ai_metadata SET processed_at = NULL, analysis_error = '' WHERE article_id = 'art-unchanged-expiry'",
+      ).run();
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, scheduled_at, created_at)
+         VALUES ('job-unchanged-final', 'ai_process', 'queued', '{"articleId":"art-unchanged-expiry","feedId":"fresh-feed"}', 2, 3, ?, ?)`,
+      ).run(baseNow, baseNow);
+
+      const enteredLlm1 = createBarrier<void>();
+      let rejectLlm1!: (reason: Error) => void;
+      const releaseLlm1 = new Promise<Response>((_, reject) => {
+        rejectLlm1 = reject;
+      });
+      nextAiHandler = async () => {
+        enteredLlm1.resolve();
+        return releaseLlm1;
+      };
+
+      const runPromise1 = runDueJobs({
+        now: baseNow,
+        maxJobs: 1,
+        types: ['ai_process'],
+      });
+      await enteredLlm1.promise;
+
+      // Verify requestIdentity and secretFingerprint were persisted onto the processing row before LLM returned
+      const inFlightRow1 = db
+        .prepare(
+          "SELECT status, result FROM jobs WHERE id = 'job-unchanged-final'",
+        )
+        .get() as { status: string; result: string | null };
+      expect(inFlightRow1.status).toBe('processing');
+      const inFlightResult1 = JSON.parse(inFlightRow1.result ?? '{}') as Record<
+        string,
+        unknown
+      >;
+      expect(inFlightResult1.requestIdentity).toBe(true);
+      expect(typeof inFlightResult1.promptHash).toBe('string');
+      expect((inFlightResult1.promptHash as string).length).toBeGreaterThan(0);
+      expect(typeof inFlightResult1.modelScope).toBe('string');
+      expect(typeof inFlightResult1.secretFingerprint).toBe('string');
+
+      // Expire lease on the unchanged article
+      recoverAbandonedJobs(baseNow + 600_000);
+
+      const settledJob1 = db
+        .prepare(
+          "SELECT status, result FROM jobs WHERE id = 'job-unchanged-final'",
+        )
+        .get() as { status: string; result: string };
+      expect(settledJob1.status).toBe('failed');
+      const settledResult1 = JSON.parse(settledJob1.result) as Record<
+        string,
+        unknown
+      >;
+      expect(settledResult1.requestIdentity).toBe(true);
+      expect(settledResult1.identityUnavailable).toBeUndefined();
+      expect(settledResult1.promptHash).toBe(inFlightResult1.promptHash);
+
+      const metaAfter1 = db
+        .prepare(
+          "SELECT analysis_status, processed_at, analysis_error FROM article_ai_metadata WHERE article_id = 'art-unchanged-expiry'",
+        )
+        .get() as {
+        analysis_status: string;
+        processed_at: number | null;
+        analysis_error: string;
+      };
+      expect(metaAfter1.analysis_status).toBe('ready');
+      expect(metaAfter1.processed_at).toBeNull();
+      expect(metaAfter1.analysis_error).toContain(
+        'Recovered abandoned ai_process',
+      );
+      expect(
+        isArticleReadyForRanking('art-unchanged-expiry', { waveAware: true }),
+      ).toBe(true);
+
+      const configAfter1 = (await (
+        await getAiConfig({ locals: { sessionId: 'test-sess' } } as never)
+      ).json()) as {
+        analysisCounts: { failed: number };
+        aiJobCounts: { failed: number };
+        recentFailures: Array<{ article_id: string; analysis_error: string }>;
+      };
+      expect(configAfter1.analysisCounts.failed).toBe(1);
+      expect(configAfter1.aiJobCounts.failed).toBe(1);
+      expect(
+        configAfter1.recentFailures.some(
+          (f) => f.article_id === 'art-unchanged-expiry',
+        ),
+      ).toBe(true);
+      expect(
+        enqueueAiBackfill({
+          now: baseNow + 601_000,
+          includeFailed: false,
+          onlyWhenIdle: true,
+        }),
+      ).toBe(0);
+
+      // Abort hung LLM call so runPromise1 finishes cleanly
+      rejectLlm1(new Error('Request aborted after worker lease expiry'));
+      await runPromise1;
+
+      // Clean up AC1 article so counts stay isolated for AC2
+      db.prepare(
+        "DELETE FROM jobs WHERE json_extract(payload, '$.articleId') = 'art-unchanged-expiry'",
+      ).run();
+      db.prepare(
+        "DELETE FROM article_ai_metadata WHERE article_id = 'art-unchanged-expiry'",
+      ).run();
+      db.prepare(
+        "DELETE FROM articles WHERE id = 'art-unchanged-expiry'",
+      ).run();
+
+      // --- AC2: In-flight article edit before final-attempt lease expiry triggers a fresh job ---
+      const editBase = baseNow + 700_000;
+      db.prepare(
+        `INSERT INTO articles
+         (id, feed_id, guid, url, title, summary, content, read, saved, hidden, jev_score, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+         VALUES ('art-edit-inflight-persist', 'fresh-feed', 'guid-edit-inflight', 'https://example.com/edit-inflight', 'Inflight Edit Persist', 'Summary', '<p>Original v1 content.</p>', 0, 0, 0, 0.8, 0.7, 0.75, ?, ?, ?)`,
+      ).run(editBase - 50_000, editBase - 50_000, editBase - 50_000);
+      nextAiHandler = async () =>
+        buildChatCompletionResponse('Initial summary v1');
+      await processArticle('art-edit-inflight-persist');
+
+      db.prepare(
+        `UPDATE articles
+         SET content = '<p>Revision v2 entering hung final attempt.</p>',
+             updated_at = ?
+         WHERE id = 'art-edit-inflight-persist'`,
+      ).run(editBase - 10_000);
+      db.prepare(
+        "UPDATE article_ai_metadata SET processed_at = NULL, analysis_error = '' WHERE article_id = 'art-edit-inflight-persist'",
+      ).run();
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, scheduled_at, created_at)
+         VALUES ('job-edit-inflight-final', 'ai_process', 'queued', '{"articleId":"art-edit-inflight-persist","feedId":"fresh-feed"}', 2, 3, ?, ?)`,
+      ).run(editBase, editBase);
+
+      const enteredLlm2 = createBarrier<void>();
+      let rejectLlm2!: (reason: Error) => void;
+      const releaseLlm2 = new Promise<Response>((_, reject) => {
+        rejectLlm2 = reject;
+      });
+      nextAiHandler = async () => {
+        enteredLlm2.resolve();
+        return releaseLlm2;
+      };
+
+      const runPromise2 = runDueJobs({
+        now: editBase,
+        maxJobs: 1,
+        types: ['ai_process'],
+      });
+      await enteredLlm2.promise;
+
+      // Edit article to v3 while hung in-flight
+      db.prepare(
+        `UPDATE articles
+         SET content = '<p>Revision v3 edited while final attempt was hung.</p>',
+             updated_at = ?
+         WHERE id = 'art-edit-inflight-persist'`,
+      ).run(editBase + 5_000);
+
+      recoverAbandonedJobs(editBase + 600_000);
+
+      const settledJob2 = db
+        .prepare(
+          "SELECT status, result FROM jobs WHERE id = 'job-edit-inflight-final'",
+        )
+        .get() as { status: string; result: string };
+      expect(settledJob2.status).toBe('failed');
+      const settledResult2 = JSON.parse(settledJob2.result) as Record<
+        string,
+        unknown
+      >;
+      expect(settledResult2.requestIdentity).toBe(true);
+      expect(
+        db
+          .prepare(
+            `SELECT ${sqlAiFailedJobMatchesCurrentRefresh('j', 'a', '+a.id')} AS matches
+             FROM jobs j
+             JOIN articles a ON a.id = 'art-edit-inflight-persist'
+             WHERE j.id = 'job-edit-inflight-final'`,
+          )
+          .get(),
+      ).toEqual({ matches: 0 });
+      expect(
+        isArticleReadyForRanking('art-edit-inflight-persist', {
+          waveAware: true,
+        }),
+      ).toBe(false);
+      expect(
+        enqueueAiBackfill({
+          now: editBase + 601_000,
+          includeFailed: false,
+          onlyWhenIdle: true,
+        }),
+      ).toBe(1);
+
+      rejectLlm2(new Error('Request aborted after worker lease expiry'));
+      await runPromise2;
+
+      // Clean up AC2 article
+      db.prepare(
+        "DELETE FROM jobs WHERE json_extract(payload, '$.articleId') = 'art-edit-inflight-persist'",
+      ).run();
+      db.prepare(
+        "DELETE FROM article_ai_metadata WHERE article_id = 'art-edit-inflight-persist'",
+      ).run();
+      db.prepare(
+        "DELETE FROM articles WHERE id = 'art-edit-inflight-persist'",
+      ).run();
+
+      // --- AC3: Pre-identity expiry honors 1-hour cooldown, aiBackfillRecovery cap, and surfaces in GET /api/ai/config ---
+      const preIdBase = editBase + 1_400_000;
+      db.prepare(
+        `INSERT INTO articles
+         (id, feed_id, guid, url, title, summary, content, read, saved, hidden, jev_score, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+         VALUES ('art-pre-identity-expiry', 'fresh-feed', 'guid-pre-id', 'https://example.com/pre-id', 'Pre-Identity Expiry Article', 'Summary', '<p>Initial body v1.</p>', 0, 0, 0, 0.8, 0.7, 0.75, ?, ?, ?)`,
+      ).run(preIdBase - 50_000, preIdBase - 50_000, preIdBase - 50_000);
+      nextAiHandler = async () =>
+        buildChatCompletionResponse('Initial pre-id summary');
+      await processArticle('art-pre-identity-expiry');
+
+      db.prepare(
+        `UPDATE articles
+         SET content = '<p>Updated body v2 before pre-identity crash.</p>',
+             updated_at = ?
+         WHERE id = 'art-pre-identity-expiry'`,
+      ).run(preIdBase - 10_000);
+      db.prepare(
+        "UPDATE article_ai_metadata SET processed_at = NULL, analysis_error = '' WHERE article_id = 'art-pre-identity-expiry'",
+      ).run();
+      // Final-attempt processing job with NO persisted requestIdentity (simulates crash before LLM call)
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, started_at, created_at)
+         VALUES ('job-pre-id-final', 'ai_process', 'processing', '{"articleId":"art-pre-identity-expiry","feedId":"fresh-feed"}', 3, 3, ?, ?)`,
+      ).run(preIdBase, preIdBase);
+
+      recoverAbandonedJobs(preIdBase + 600_000);
+
+      const preIdJob = db
+        .prepare(
+          "SELECT status, result FROM jobs WHERE id = 'job-pre-id-final'",
+        )
+        .get() as { status: string; result: string };
+      expect(preIdJob.status).toBe('failed');
+      const preIdResult = JSON.parse(preIdJob.result) as Record<
+        string,
+        unknown
+      >;
+      expect(preIdResult.identityUnavailable).toBe(true);
+
+      // GET /api/ai/config surfaces active identityUnavailable failure
+      const configAfterPreId = (await (
+        await getAiConfig({ locals: { sessionId: 'test-sess' } } as never)
+      ).json()) as {
+        analysisCounts: { failed: number };
+        aiJobCounts: { failed: number };
+        recentFailures: Array<{ article_id: string }>;
+      };
+      expect(configAfterPreId.analysisCounts.failed).toBe(1);
+      expect(configAfterPreId.aiJobCounts.failed).toBe(1);
+      expect(
+        configAfterPreId.recentFailures.some(
+          (f) => f.article_id === 'art-pre-identity-expiry',
+        ),
+      ).toBe(true);
+
+      // Within 1-hour cooldown: backfill does NOT re-queue
+      expect(
+        refillAiBackfillWave({ now: preIdBase + 600_000 + 30 * 60_000 }),
+      ).toBe(0);
+
+      // After 1-hour cooldown: backfill queues 1 recovery job marked aiBackfillRecovery: true
+      const afterCooldown = preIdBase + 600_000 + 61 * 60_000;
+      expect(refillAiBackfillWave({ now: afterCooldown })).toBe(1);
+      const recoveryJob = db
+        .prepare(
+          `SELECT id, payload FROM jobs
+           WHERE type = 'ai_process' AND status = 'queued'
+             AND json_extract(payload, '$.articleId') = 'art-pre-identity-expiry'`,
+        )
+        .get() as { id: string; payload: string };
+      expect(JSON.parse(recoveryJob.payload)).toMatchObject({
+        articleId: 'art-pre-identity-expiry',
+        aiBackfillRecovery: true,
+      });
+
+      // Simulate recovery job also expiring before persisting requestIdentity
+      db.prepare(
+        `UPDATE jobs
+         SET status = 'processing', attempts = 3, started_at = ?
+         WHERE id = ?`,
+      ).run(afterCooldown + 1_000, recoveryJob.id);
+      recoverAbandonedJobs(afterCooldown + 601_000);
+
+      // Even 2 hours later, aiBackfillRecovery cap prevents another retry
+      expect(
+        refillAiBackfillWave({
+          now: afterCooldown + 601_000 + 2 * 60 * 60_000,
+        }),
+      ).toBe(0);
+
+      // --- Non-exhausted requeue strips persisted requestIdentity so next attempt starts clean ---
+      const requeueBase = afterCooldown + 601_000 + 3 * 60 * 60_000;
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, started_at, created_at)
+         VALUES ('job-requeue-strip', 'ai_process', 'processing', '{"articleId":"art-pre-identity-expiry","feedId":"fresh-feed"}', '{"requestIdentity":true,"promptHash":"stale-hash","modelScope":"custom\\ngpt-4o-mini\\nhttps://custom-llm.example/v1","configRevision":1,"secretFingerprint":"fp-1"}', 1, 3, ?, ?)`,
+      ).run(requeueBase, requeueBase);
+      recoverAbandonedJobs(requeueBase + 600_000);
+      const requeuedRow = db
+        .prepare(
+          "SELECT status, result FROM jobs WHERE id = 'job-requeue-strip'",
+        )
+        .get() as { status: string; result: string };
+      expect(requeuedRow.status).toBe('queued');
+      const requeuedResult = JSON.parse(requeuedRow.result) as Record<
+        string,
+        unknown
+      >;
+      expect(requeuedResult.requestIdentity).toBeUndefined();
+      expect(requeuedResult.promptHash).toBeUndefined();
+      expect(requeuedResult.secretFingerprint).toBe('fp-1');
+    } finally {
+      if (prevSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = prevSecret;
+    }
+  });
+
+  it('retains 31-day-old terminally failed ready-refresh jobs during pruneOperationalHistory and preserves analysis_error in markTrackedReadyRowsWithChangedPromptsStale even when failed jobs are missing', async () => {
+    const prevSecret = process.env.APP_SECRET;
+    process.env.APP_SECRET = 'test-secret-key-for-prune-retention-32chars!!';
+    try {
+      const { getDb } = await import('./db');
+      const { encrypt } = await import('./ai/crypto');
+      const { processArticle } = await import('./ai/processor');
+      const { markTrackedReadyRowsWithChangedPromptsStale } =
+        await import('./ai/prompt-snapshots');
+      const { enqueueAiBackfill, isArticleReadyForRanking } =
+        await import('./feed/job-queue');
+      const { pruneOperationalHistory } = await import('./logging');
+      const { GET: getAiConfig } =
+        await import('../../routes/api/ai/config/+server');
+
+      const db = getDb();
+      const DAY_MS = 24 * 60 * 60 * 1000;
+      const t0 = Date.now() - 40 * DAY_MS;
+      const encrypted = encrypt(
+        JSON.stringify({ apiKey: 'sk-prune-retention-test-key' }),
+      );
+
+      db.prepare(
+        `INSERT INTO provider_configs
+         (id, provider_id, api_key_encrypted, api_key_nonce, model_id, custom_base_url, enabled, created_at, updated_at)
+         VALUES ('cfg-prune-ret', 'custom', ?, ?, 'gpt-4o-mini', 'https://custom-llm.example/v1', 1, ?, ?)`,
+      ).run(encrypted.encrypted, encrypted.nonce, t0, t0);
+      db.prepare(
+        `INSERT INTO app_settings (key, value, updated_at)
+         VALUES ('ai_enabled', 'true', ?)
+         ON CONFLICT(key) DO UPDATE SET value = 'true', updated_at = excluded.updated_at`,
+      ).run(t0);
+
+      vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            choices: [
+              {
+                finish_reason: 'stop',
+                message: {
+                  content: JSON.stringify({
+                    summary: 'Good v1 summary before refresh failure',
+                    topics: ['systems'],
+                    entities: ['SQLite'],
+                    contentType: 'analysis',
+                    relevanceScore: 0.88,
+                    noveltyScore: 0.82,
+                    qualityScore: 0.9,
+                    likelyUserInterest: 'high',
+                    signals: ['technical_depth'],
+                    explanation: 'Baseline summary.',
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+
+      // Active unread article with ready metadata
+      db.prepare(
+        `INSERT INTO articles
+         (id, feed_id, guid, url, title, summary, content, read, saved, hidden, jev_score, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+         VALUES ('art-prune-active-ready', 'fresh-feed', 'guid-prune-active', 'https://example.com/prune-active', 'Prune Active Ready', 'Summary', '<p>Original v1 text for pruning test.</p>', 0, 0, 0, 0.85, 0.7, 0.78, ?, ?, ?)`,
+      ).run(t0, t0, t0);
+      await processArticle('art-prune-active-ready');
+
+      // Read+unsaved article (inactive) should still have its 31-day-old failed job pruned
+      db.prepare(
+        `INSERT INTO articles
+         (id, feed_id, guid, url, title, summary, content, read, saved, hidden, jev_score, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+         VALUES ('art-prune-read-inactive', 'fresh-feed', 'guid-prune-read', 'https://example.com/prune-read', 'Prune Read Inactive', 'Summary', '<p>Read article body.</p>', 1, 0, 0, 0.85, 0.7, 0.78, ?, ?, ?)`,
+      ).run(t0, t0, t0);
+      db.prepare(
+        `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, analysis_error, processed_at, created_at)
+         VALUES ('meta-prune-read', 'art-prune-read-inactive', 'Old summary', 'ready', 'Old refresh error', NULL, ?)`,
+      ).run(t0);
+
+      // Update active article to v2 and record terminal refresh failure 31 days ago
+      const failedAt = Date.now() - 31 * DAY_MS;
+      db.prepare(
+        `UPDATE articles
+         SET content = '<p>Updated v2 text whose refresh failed 31 days ago.</p>',
+             updated_at = ?
+         WHERE id = 'art-prune-active-ready'`,
+      ).run(failedAt - 1_000);
+      db.prepare(
+        `UPDATE article_ai_metadata
+         SET processed_at = NULL, analysis_error = 'HTTP 503 provider outage'
+         WHERE article_id = 'art-prune-active-ready'`,
+      ).run();
+
+      const livePromptHash = db
+        .prepare(
+          `SELECT article_prompt_hash(title, author, categories, summary, content) AS h
+           FROM articles WHERE id = 'art-prune-active-ready'`,
+        )
+        .get() as { h: string };
+      const failedResultJson = JSON.stringify({
+        requestIdentity: true,
+        promptHash: livePromptHash.h,
+        modelScope: 'custom\ngpt-4o-mini\nhttps://custom-llm.example/v1',
+        configRevision: 0,
+      });
+
+      // Insert an older duplicate failed job + the latest failed job (both 31+ days old)
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, created_at, completed_at)
+         VALUES
+           ('job-prune-older-dup', 'ai_process', 'failed', '{"articleId":"art-prune-active-ready","feedId":"fresh-feed"}', ?, 'Earlier error', 3, 3, ?, ?),
+           ('job-prune-latest-keep', 'ai_process', 'failed', '{"articleId":"art-prune-active-ready","feedId":"fresh-feed"}', ?, 'HTTP 503 provider outage', 3, 3, ?, ?),
+           ('job-prune-inactive-drop', 'ai_process', 'failed', '{"articleId":"art-prune-read-inactive","feedId":"fresh-feed"}', ?, 'Old refresh error', 3, 3, ?, ?)`,
+      ).run(
+        failedResultJson,
+        failedAt - 10_000,
+        failedAt - 10_000,
+        failedResultJson,
+        failedAt,
+        failedAt,
+        failedResultJson,
+        failedAt,
+        failedAt,
+      );
+
+      const pruneNow = Date.now();
+      pruneOperationalHistory(pruneNow);
+
+      // Latest failed job for active ready article is retained; older duplicate & read-inactive job are pruned
+      expect(
+        db
+          .prepare(
+            "SELECT id FROM jobs WHERE id IN ('job-prune-older-dup', 'job-prune-latest-keep', 'job-prune-inactive-drop') ORDER BY id",
+          )
+          .all(),
+      ).toEqual([{ id: 'job-prune-latest-keep' }]);
+
+      // markTrackedReadyRowsWithChangedPromptsStale preserves analysis_error, ranking stays ready, config reports failure, backfill does not retry
+      expect(
+        markTrackedReadyRowsWithChangedPromptsStale(db, pruneNow + 1_000, [
+          'art-prune-active-ready',
+        ]),
+      ).toBe(0);
+      expect(
+        db
+          .prepare(
+            "SELECT analysis_error, processed_at FROM article_ai_metadata WHERE article_id = 'art-prune-active-ready'",
+          )
+          .get(),
+      ).toEqual({
+        analysis_error: 'HTTP 503 provider outage',
+        processed_at: null,
+      });
+      expect(
+        isArticleReadyForRanking('art-prune-active-ready', { waveAware: true }),
+      ).toBe(true);
+      expect(
+        enqueueAiBackfill({
+          now: pruneNow + 2_000,
+          includeFailed: false,
+          onlyWhenIdle: true,
+        }),
+      ).toBe(0);
+
+      const configAfterPrune = (await (
+        await getAiConfig({ locals: { sessionId: 'test-sess' } } as never)
+      ).json()) as {
+        analysisCounts: { failed: number };
+        aiJobCounts: { failed: number };
+        recentFailures: Array<{ article_id: string }>;
+      };
+      expect(configAfterPrune.analysisCounts.failed).toBeGreaterThanOrEqual(1);
+      expect(configAfterPrune.aiJobCounts.failed).toBe(1);
+      expect(
+        configAfterPrune.recentFailures.some(
+          (f) => f.article_id === 'art-prune-active-ready',
+        ),
+      ).toBe(true);
+
+      // --- Requirement 6: Even if the failed job row is missing, analysis_error is preserved until updated_at advances or a new crawl upgrade occurs ---
+      db.prepare("DELETE FROM jobs WHERE id = 'job-prune-latest-keep'").run();
+      expect(
+        markTrackedReadyRowsWithChangedPromptsStale(db, pruneNow + 3_000, [
+          'art-prune-active-ready',
+        ]),
+      ).toBe(0);
+      expect(
+        db
+          .prepare(
+            "SELECT analysis_error FROM article_ai_metadata WHERE article_id = 'art-prune-active-ready'",
+          )
+          .get(),
+      ).toEqual({ analysis_error: 'HTTP 503 provider outage' });
+
+      // Still preserved on repeated scans when unchanged
+      expect(
+        markTrackedReadyRowsWithChangedPromptsStale(db, pruneNow + 4_000, [
+          'art-prune-active-ready',
+        ]),
+      ).toBe(0);
+
+      // Once articles.updated_at advances after the failure, analysis_error IS cleared so refresh can proceed
+      db.prepare(
+        `UPDATE articles
+         SET content = '<p>Brand new v3 publisher update after failure.</p>',
+             updated_at = ?
+         WHERE id = 'art-prune-active-ready'`,
+      ).run(pruneNow + 5_000);
+      expect(
+        markTrackedReadyRowsWithChangedPromptsStale(db, pruneNow + 6_000, [
+          'art-prune-active-ready',
+        ]),
+      ).toBe(1);
+      expect(
+        db
+          .prepare(
+            "SELECT analysis_error FROM article_ai_metadata WHERE article_id = 'art-prune-active-ready'",
+          )
+          .get(),
+      ).toEqual({ analysis_error: '' });
     } finally {
       if (prevSecret === undefined) delete process.env.APP_SECRET;
       else process.env.APP_SECRET = prevSecret;

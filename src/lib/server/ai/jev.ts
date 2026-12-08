@@ -9,7 +9,7 @@ import {
   hasInlineError,
   isObjectRecord,
   readNonOkProviderHttpError,
-} from './provider-error';
+} from './provider-error.ts';
 import fs from 'node:fs';
 import { buildRankingPreferenceInput } from '#lib/server/ai/preference-input.ts';
 import { getDb } from '#lib/server/db/index.ts';
@@ -445,7 +445,9 @@ function buildState(article: ArticleJevRow): Record<string, unknown> {
   const ageHours = publishedAt
     ? Math.max(0, (Date.now() - publishedAt) / (60 * 60 * 1000))
     : null;
-  const categories = parseJsonTextArray(article.categories, 8);
+  const categories = parseJsonTextArray(article.categories, 8)
+    .map((item) => compactText(item, 120))
+    .filter(Boolean);
   const topics = hasReadyAnalysis
     ? parseJsonTextArray(article.ai_topics, 8)
     : [];
@@ -455,6 +457,9 @@ function buildState(article: ArticleJevRow): Record<string, unknown> {
   const signals = hasReadyAnalysis
     ? parseJsonTextArray(article.ai_signals, 8)
     : [];
+  const compactedAiSummary = hasReadyAnalysis
+    ? compactText(article.ai_summary, 1400)
+    : '';
 
   return buildRankingPreferenceInput(
     buildSafeDecisionInput({
@@ -464,10 +469,7 @@ function buildState(article: ArticleJevRow): Record<string, unknown> {
         author: compactText(article.author, 120),
         source: compactText(sanitizeOutboundUrl(article.feed_title || ''), 120),
         source_category: compactText(article.feed_category, 80),
-        summary: compactText(
-          (hasReadyAnalysis && article.ai_summary) || article.summary,
-          1400,
-        ),
+        summary: compactedAiSummary || compactText(article.summary, 1400),
         content_excerpt: compactText(article.content, 2200),
         categories,
         topics,

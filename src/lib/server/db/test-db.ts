@@ -2,8 +2,8 @@ import { mkdtempSync, rmSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
-import { closeDb, getDb } from './index';
-import { initializeDatabase } from './migrate';
+import { closeDb, getDb } from './index.ts';
+import { initializeDatabase } from './migrate.ts';
 
 export type TestDbHandle = {
   db: Database.Database;
@@ -65,7 +65,8 @@ export function createTestDb(prefix = 'feed-me-maybe-test-'): TestDbHandle {
       DELETE FROM app_settings
         WHERE key IN (
           'ai_secret_key_fingerprint',
-          'provider_cooldown_ai_process_secret_fingerprint'
+          'provider_cooldown_ai_process_secret_fingerprint',
+          'last_history_prune_at'
         );
       DELETE FROM webhook_deliveries;
       DELETE FROM webhooks;

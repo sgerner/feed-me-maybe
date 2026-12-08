@@ -22,7 +22,10 @@ vi.mock('#lib/server/ai/jev.ts', async (importOriginal) => ({
   ...(await importOriginal<typeof import('#lib/server/ai/jev.ts')>()),
   ...jevMocks,
 }));
-vi.mock('#lib/server/ai/processor.ts', () => aiMocks);
+vi.mock('#lib/server/ai/processor.ts', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('#lib/server/ai/processor.ts')>()),
+  ...aiMocks,
+}));
 
 describe('feed job queue', () => {
   let testDb: TestDbHandle;
@@ -132,7 +135,9 @@ describe('feed job queue', () => {
       processed: 1,
       completed: 1,
     });
-    expect(aiMocks.processArticle).toHaveBeenCalledWith('paused-ai-article');
+    expect(aiMocks.processArticle).toHaveBeenCalledWith('paused-ai-article', {
+      isFinalAttempt: false,
+    });
   });
 
   it('runs a bounded set of feed fetches concurrently', async () => {
@@ -1404,7 +1409,9 @@ describe('feed job queue', () => {
     expect(result.completed).toBe(1);
     expect(getJob(deferred.id)?.status).toBe('queued');
     expect(getJob(aiJob.id)?.status).toBe('completed');
-    expect(aiMocks.processArticle).toHaveBeenCalledWith('ai-behind-deferred');
+    expect(aiMocks.processArticle).toHaveBeenCalledWith('ai-behind-deferred', {
+      isFinalAttempt: false,
+    });
   });
 
   it('separates feed budget from AI/Jev budget and prioritizes fresh feed fetches over retries', async () => {
@@ -1931,7 +1938,9 @@ describe('feed job queue', () => {
       expect(getJob(crawlJob.id)?.status).toBe('failed');
       expect(getJob(aiJob.id)?.status).toBe('completed');
       expect(getJob(jevJob.id)?.status).toBe('completed');
-      expect(aiMocks.processArticle).toHaveBeenCalledWith('art-crawl-fail');
+      expect(aiMocks.processArticle).toHaveBeenCalledWith('art-crawl-fail', {
+        isFinalAttempt: false,
+      });
       expect(jevMocks.processJevArticle).toHaveBeenCalledWith('art-crawl-fail');
 
       // Preserves feed teaser and does NOT increment feed error_count
@@ -2055,7 +2064,7 @@ describe('feed job queue', () => {
     expect(aiMocks.processArticle).not.toHaveBeenCalledWith('hoq-ready');
     expect(aiMocks.processArticle).toHaveBeenCalledWith(
       'hoq-historic-unsaved',
-      { interactive: true },
+      { interactive: true, isFinalAttempt: false },
     );
   });
 
@@ -4294,15 +4303,15 @@ describe('feed job queue', () => {
     const db = getDb();
     const baseAt = 150_000_000;
 
-    // Lookup index (14), Reddit comments_url (15), recovery visibility indexes (16), article_body_origin_provenance (17), visible_chronological_article_indexes (22), ai_cache_lookup_and_status_indexes (23), feed_redirect_and_poll_suspension_lifecycle (222), and webhook_delivery_and_job_covering_indexes (223) coexist.
+    // Lookup index (14), Reddit comments_url (15), recovery visibility indexes (16), article_body_origin_provenance (17), visible_chronological_article_indexes (22), ai_cache_lookup_and_status_indexes (23), feed_redirect_and_poll_suspension_lifecycle (222), webhook_delivery_and_job_covering_indexes (223), and operational_history_retention_indexes (229) coexist.
     expect(
       db
         .prepare(
-          'SELECT version FROM schema_migrations WHERE version IN (14, 15, 16, 17, 22, 23, 156, 222, 223) ORDER BY version',
+          'SELECT version FROM schema_migrations WHERE version IN (14, 15, 16, 17, 22, 23, 156, 222, 223, 229) ORDER BY version',
         )
         .pluck()
         .all(),
-    ).toEqual([14, 15, 16, 17, 22, 23, 156, 222, 223]);
+    ).toEqual([14, 15, 16, 17, 22, 23, 156, 222, 223, 229]);
 
     // Startup reclaim also recovers null started_at processing rows immediately
     db.prepare(
@@ -9292,6 +9301,70 @@ describe('feed job queue', () => {
     ]);
   });
 
+  it('blocks retryFailedJevJobs and returns HTTP 409 from POST /api/feeds/jev-retry when the active ranking provider is unconfigured', async () => {
+    jevMocks.isRankingProviderConfigured.mockReturnValue(false);
+    const { getJob, retryFailedJevJobs } = await import('./job-queue');
+    const { POST: jevRetryPost } =
+      await import('../../../routes/api/feeds/jev-retry/+server');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES ('feed-jev-unconfigured', 'https://unconfigured.example/rss', 'Unconfigured Feed', 1, ?, ?)`,
+    ).run(now, now);
+
+    db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, hidden, jev_score, rejected, jev_error, jev_processed_at, fetched_at, created_at, updated_at)
+       VALUES
+         ('art-jev-unconfigured', 'feed-jev-unconfigured', 'https://unconfigured.example/1', 'Unconfigured Story', 0, NULL, 0, 'Provider HTTP 502', ?, ?, ?, ?)`,
+    ).run(now - 1_000, now, now, now);
+
+    db.prepare(
+      `INSERT INTO jobs
+         (id, type, status, payload, attempts, max_attempts, error_message, completed_at, created_at)
+       VALUES ('jev-job-unconfigured', 'jev_process', 'failed', ?, 3, 3, 'Provider HTTP 502', ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'art-jev-unconfigured',
+        feedId: 'feed-jev-unconfigured',
+      }),
+      now - 1_000,
+      now - 5_000,
+    );
+
+    expect(retryFailedJevJobs({ limit: 10, now })).toBe(0);
+    expect(getJob('jev-job-unconfigured')).toMatchObject({
+      status: 'failed',
+      attempts: 3,
+      errorMessage: 'Provider HTTP 502',
+    });
+
+    const response = await jevRetryPost({
+      locals: { sessionId: 'sess-jev' },
+      request: new Request('http://localhost/api/feeds/jev-retry', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ limit: 10 }),
+      }),
+    } as never);
+    expect(response.status).toBe(409);
+    const payload = (await response.json()) as { error?: string };
+    expect(payload.error).toContain('ranking provider');
+
+    expect(getJob('jev-job-unconfigured')).toMatchObject({
+      status: 'failed',
+      attempts: 3,
+      errorMessage: 'Provider HTTP 502',
+    });
+    const articleRow = db
+      .prepare('SELECT jev_error FROM articles WHERE id = ?')
+      .get('art-jev-unconfigured') as { jev_error: string } | undefined;
+    expect(articleRow?.jev_error).toBe('Provider HTTP 502');
+  });
+
   it('deduplicates multi-attempt lease recovery errors, settles hung and Retry-After 10th-error polls terminally, and preserves retryAt floors for forced retries', async () => {
     const {
       enqueueFeedFetch,
@@ -12919,5 +12992,529 @@ describe('feed job queue', () => {
     for (const jobId of [...jevJobIds, fifthJobId]) {
       expect(getJob(jobId)?.status).toBe('completed');
     }
+  });
+
+  it('filters ineligible read unsaved articles in enqueueAiRetryBatch while preserving interactive: true for interactive read retries', async () => {
+    const { enqueueAiRetryBatch } = await import('./job-queue');
+    const { RECENT_AI_STALE_UPGRADE_WINDOW_MS } =
+      await import('./enrichment-sql');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+    const staleOldTs = now - RECENT_AI_STALE_UPGRADE_WINDOW_MS - 60_000;
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES ('feed-retry-read', 'https://retry-read.example/rss', 'Retry Read Feed', 1, ?, ?)`,
+    ).run(now, now);
+
+    const insertArticle = db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, read, saved, hidden, published_at, fetched_at, created_at, updated_at)
+       VALUES (?, 'feed-retry-read', ?, ?, 'Summary', '<p>Body text</p>', ?, ?, 0, ?, ?, ?, ?)`,
+    );
+    const insertMeta = db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, analysis_error, processed_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    );
+
+    // 1. Read unsaved failed without interactive -> ineligible.
+    insertArticle.run(
+      'art-jq-read-ineligible',
+      'https://retry-read.example/1',
+      'Read Ineligible',
+      1,
+      0,
+      now,
+      now,
+      now,
+      now,
+    );
+    insertMeta.run(
+      'meta-jq-read-ineligible',
+      'art-jq-read-ineligible',
+      '',
+      'failed',
+      'HTTP 503',
+      now,
+      now,
+    );
+
+    // 2. Read unsaved stale >7-day ready without interactive -> ineligible.
+    insertArticle.run(
+      'art-jq-read-stale-ready',
+      'https://retry-read.example/2',
+      'Read Stale Ready',
+      1,
+      0,
+      staleOldTs,
+      staleOldTs,
+      staleOldTs,
+      staleOldTs,
+    );
+    insertMeta.run(
+      'meta-jq-read-stale-ready',
+      'art-jq-read-stale-ready',
+      'Ready summary',
+      'ready',
+      '',
+      null,
+      staleOldTs,
+    );
+
+    // 3. Read unsaved with interactive: true -> eligible and preserves interactive: true.
+    insertArticle.run(
+      'art-jq-read-interactive',
+      'https://retry-read.example/3',
+      'Read Interactive',
+      1,
+      0,
+      now,
+      now,
+      now,
+      now,
+    );
+    insertMeta.run(
+      'meta-jq-read-interactive',
+      'art-jq-read-interactive',
+      '',
+      'failed',
+      'HTTP 503',
+      now,
+      now,
+    );
+
+    // 4. Read saved -> eligible without interactive: true.
+    insertArticle.run(
+      'art-jq-read-saved',
+      'https://retry-read.example/4',
+      'Read Saved',
+      1,
+      1,
+      now,
+      now,
+      now,
+      now,
+    );
+
+    // 5. Unread unsaved -> eligible without interactive: true.
+    insertArticle.run(
+      'art-jq-unread',
+      'https://retry-read.example/5',
+      'Unread',
+      0,
+      0,
+      now,
+      now,
+      now,
+      now,
+    );
+
+    const queuedIds = enqueueAiRetryBatch(
+      [
+        {
+          articleId: 'art-jq-read-ineligible',
+          feedId: 'feed-retry-read',
+          manual: true,
+        },
+        {
+          articleId: 'art-jq-read-stale-ready',
+          feedId: 'feed-retry-read',
+          manual: true,
+        },
+        {
+          articleId: 'art-jq-read-interactive',
+          feedId: 'feed-retry-read',
+          interactive: true,
+          manual: true,
+        },
+        {
+          articleId: 'art-jq-read-saved',
+          feedId: 'feed-retry-read',
+          interactive: true,
+          manual: true,
+        },
+        {
+          articleId: 'art-jq-unread',
+          feedId: 'feed-retry-read',
+          interactive: true,
+          manual: true,
+        },
+        {
+          articleId: 'art-jq-synthetic-unseeded',
+          feedId: 'feed-retry-read',
+          interactive: true,
+        },
+      ],
+      { now, limit: 25, db },
+    );
+
+    expect(queuedIds).toEqual([
+      'art-jq-read-interactive',
+      'art-jq-read-saved',
+      'art-jq-unread',
+      'art-jq-synthetic-unseeded',
+    ]);
+
+    const payloadByArticleId = new Map(
+      (
+        db
+          .prepare(
+            "SELECT payload FROM jobs WHERE type = 'ai_process' AND status = 'queued'",
+          )
+          .all() as Array<{ payload: string }>
+      ).map((row) => {
+        const parsed = JSON.parse(row.payload) as {
+          articleId: string;
+          interactive?: boolean;
+        };
+        return [parsed.articleId, parsed] as const;
+      }),
+    );
+
+    expect(payloadByArticleId.get('art-jq-read-interactive')?.interactive).toBe(
+      true,
+    );
+    expect(
+      payloadByArticleId.get('art-jq-read-saved')?.interactive,
+    ).toBeUndefined();
+    expect(
+      payloadByArticleId.get('art-jq-unread')?.interactive,
+    ).toBeUndefined();
+    expect(
+      payloadByArticleId.get('art-jq-synthetic-unseeded')?.interactive,
+    ).toBe(true);
+  });
+
+  it('guards queueFallbackScoringAfterTerminalCrawl against terminally failed ready refreshes and permanent truncation failures', async () => {
+    const { queueFallbackScoringAfterTerminalCrawl } =
+      await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { hashPromptEquivalenceInput } =
+      await import('#lib/server/ai/prompts.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, title, url, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-fallback-guards',
+      'Fallback Guards Feed',
+      'https://fallback-guards.example/rss',
+      now,
+      now,
+    );
+
+    // 1. Ready row with terminal refresh failure (processed_at NULL, non-empty analysis_error,
+    //    matching failed ai_process job).
+    const termTitle = 'Terminally Failed Ready Refresh';
+    const termSummary = 'Readable summary for terminal refresh failure.';
+    const termContent = '<p>Readable body for terminal refresh failure.</p>';
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, guid, title, url, summary, content, published_at, fetched_at, updated_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'art-ready-term-fail',
+      'feed-fallback-guards',
+      'guid-ready-term-fail',
+      termTitle,
+      'https://fallback-guards.example/term-fail',
+      termSummary,
+      termContent,
+      now,
+      now,
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, provider_id, model_id, custom_base_url, analysis_status, analysis_error, processed_at, created_at)
+       VALUES ('meta-ready-term-fail', 'art-ready-term-fail', 'Existing ready summary', 'test-provider', 'test-model', '', 'ready', 'HTTP 400 invalid request', NULL, ?)`,
+    ).run(now);
+    const termPromptHash = hashPromptEquivalenceInput({
+      title: termTitle,
+      author: null,
+      categories: null,
+      summary: termSummary,
+      content: termContent,
+    });
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, completed_at, created_at)
+       VALUES ('ai-fail-term-ready', 'ai_process', 'failed', ?, ?, 'HTTP 400 invalid request', 3, 3, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'art-ready-term-fail',
+        feedId: 'feed-fallback-guards',
+      }),
+      JSON.stringify({
+        requestIdentity: true,
+        promptHash: termPromptHash,
+        modelScope: 'test-provider\ntest-model\n',
+      }),
+      now,
+      now,
+    );
+
+    queueFallbackScoringAfterTerminalCrawl('art-ready-term-fail', {
+      now: now + 100,
+    });
+
+    expect(
+      db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM jobs
+           WHERE type = 'ai_process' AND status IN ('queued', 'processing')
+             AND json_extract(payload, '$.articleId') = 'art-ready-term-fail'`,
+        )
+        .get(),
+    ).toEqual({ cnt: 0 });
+    expect(
+      db
+        .prepare(
+          "SELECT analysis_error, processed_at FROM article_ai_metadata WHERE article_id = 'art-ready-term-fail'",
+        )
+        .get(),
+    ).toEqual({
+      analysis_error: 'HTTP 400 invalid request',
+      processed_at: null,
+    });
+
+    // 2. Ready row with permanent truncation failure (even without a failed ai_process job).
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, guid, title, url, summary, content, published_at, fetched_at, updated_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'art-ready-trunc-fail',
+      'feed-fallback-guards',
+      'guid-ready-trunc-fail',
+      'Permanent Truncation Ready Refresh',
+      'https://fallback-guards.example/trunc-fail',
+      'Readable summary for truncation failure.',
+      '<p>Readable body for truncation failure.</p>',
+      now,
+      now,
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, provider_id, model_id, custom_base_url, analysis_status, analysis_error, processed_at, created_at)
+       VALUES ('meta-ready-trunc-fail', 'art-ready-trunc-fail', 'Existing ready summary', 'test-provider', 'test-model', '', 'ready', 'Response truncated at output limit', NULL, ?)`,
+    ).run(now);
+
+    queueFallbackScoringAfterTerminalCrawl('art-ready-trunc-fail', {
+      now: now + 200,
+    });
+
+    expect(
+      db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM jobs
+           WHERE type = 'ai_process' AND status IN ('queued', 'processing')
+             AND json_extract(payload, '$.articleId') = 'art-ready-trunc-fail'`,
+        )
+        .get(),
+    ).toEqual({ cnt: 0 });
+    expect(
+      db
+        .prepare(
+          "SELECT analysis_error, processed_at FROM article_ai_metadata WHERE article_id = 'art-ready-trunc-fail'",
+        )
+        .get(),
+    ).toEqual({
+      analysis_error: 'Response truncated at output limit',
+      processed_at: null,
+    });
+  });
+
+  it('scans past explicitly hidden saved rows and unchanged-prompt ready rows in enqueueAiBackfill({ limit: 1 })', async () => {
+    const { enqueueAiBackfill } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { recordPromptSnapshot } =
+      await import('#lib/server/ai/prompt-snapshots.ts');
+    const { normalizeArticlePromptInput, normalizeArticleRankingInput } =
+      await import('#lib/server/ai/prompts.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, title, url, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-skip-scan',
+      'Skip Scan Feed',
+      'https://skip-scan.example/rss',
+      now,
+      now,
+    );
+
+    // Scenario A: 5 explicitly hidden saved rows ahead of 1 eligible unread article
+    // (queryLimit = limit * 4 = 4, so pass 1 is 100% JS-skipped).
+    for (let i = 0; i < 5; i += 1) {
+      const id = `art-explicit-hide-saved-${i}`;
+      const ts = now - i * 1_000;
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, guid, title, url, summary, content, read, saved, hidden, published_at, fetched_at, updated_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 0, 1, 1, ?, ?, ?, ?)`,
+      ).run(
+        id,
+        'feed-skip-scan',
+        `guid-${id}`,
+        `Hidden Saved ${i}`,
+        `https://skip-scan.example/${id}`,
+        'Readable summary.',
+        '<p>Readable body for hidden saved article.</p>',
+        ts,
+        ts,
+        ts,
+        ts,
+      );
+      db.prepare(
+        `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+         VALUES (?, ?, 'hide', ?, '{}')`,
+      ).run(`int-hide-${i}`, id, ts);
+    }
+
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, guid, title, url, summary, content, read, saved, hidden, published_at, fetched_at, updated_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?)`,
+    ).run(
+      'art-eligible-behind-hidden',
+      'feed-skip-scan',
+      'guid-eligible-behind-hidden',
+      'Eligible Unread Behind Hidden Saved',
+      'https://skip-scan.example/eligible-behind-hidden',
+      'Readable unread summary.',
+      '<p>Readable unread body.</p>',
+      now - 10_000,
+      now - 10_000,
+      now - 10_000,
+      now - 10_000,
+    );
+
+    expect(
+      enqueueAiBackfill({
+        now: now + 1_000,
+        limit: 1,
+        includeFailed: false,
+      }),
+    ).toBe(1);
+    expect(
+      db
+        .prepare(
+          `SELECT json_extract(payload, '$.articleId') AS article_id
+           FROM jobs WHERE type = 'ai_process' AND status = 'queued'`,
+        )
+        .all(),
+    ).toEqual([{ article_id: 'art-eligible-behind-hidden' }]);
+
+    // Clean up for Scenario B: 5 unchanged-prompt ready rows with newer upgraded crawl
+    // ahead of 1 eligible unread article.
+    db.prepare("DELETE FROM jobs WHERE type = 'ai_process'").run();
+    db.prepare('DELETE FROM user_interactions').run();
+    db.prepare('DELETE FROM article_ai_metadata').run();
+    db.prepare('DELETE FROM articles').run();
+
+    for (let i = 0; i < 5; i += 1) {
+      const id = `art-unchanged-ready-${i}`;
+      const ts = now - i * 1_000;
+      const title = `Unchanged Ready ${i}`;
+      const summary = 'Readable summary.';
+      const content = '<p>Unchanged readable body content.</p>';
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, guid, title, url, summary, content, read, saved, hidden, published_at, fetched_at, updated_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?)`,
+      ).run(
+        id,
+        'feed-skip-scan',
+        `guid-${id}`,
+        title,
+        `https://skip-scan.example/${id}`,
+        summary,
+        content,
+        ts,
+        ts,
+        ts,
+        ts,
+      );
+      const metaId = `meta-${id}`;
+      db.prepare(
+        `INSERT INTO article_ai_metadata (id, article_id, summary, provider_id, model_id, custom_base_url, analysis_status, analysis_error, processed_at, created_at)
+         VALUES (?, ?, 'Existing summary', 'test-provider', 'test-model', '', 'ready', '', ?, ?)`,
+      ).run(metaId, id, ts, ts);
+      recordPromptSnapshot(
+        db,
+        id,
+        {
+          metadataId: metaId,
+          createdAt: ts,
+          revision: 0,
+          promptInput: normalizeArticlePromptInput({
+            title,
+            author: null,
+            publishedAge: 'today',
+            categories: [],
+            summary,
+            content,
+          }),
+          rankingInput: normalizeArticleRankingInput({
+            title,
+            author: null,
+            categories: [],
+            summary,
+            aiSummary: 'Existing summary',
+            content,
+          }),
+          modelScope: {
+            providerId: 'test-provider',
+            modelId: 'test-model',
+            customBaseUrl: '',
+          },
+          verifiedArticleUpdatedAt: ts,
+        },
+        ts,
+      );
+      // Upgraded crawl after processed_at causes SQL to select the ready row,
+      // while JS hasMatchingPersistedPromptSnapshot skips it.
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+         VALUES (?, 'article_crawl', 'completed', ?, ?, 1, 3, ?, ?)`,
+      ).run(
+        `crawl-unchanged-${i}`,
+        JSON.stringify({ articleId: id, feedId: 'feed-skip-scan' }),
+        JSON.stringify({ upgraded: true }),
+        ts + 500,
+        ts + 400,
+      );
+    }
+
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, guid, title, url, summary, content, read, saved, hidden, published_at, fetched_at, updated_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?)`,
+    ).run(
+      'art-eligible-behind-ready',
+      'feed-skip-scan',
+      'guid-eligible-behind-ready',
+      'Eligible Unread Behind Unchanged Ready',
+      'https://skip-scan.example/eligible-behind-ready',
+      'Readable unread summary.',
+      '<p>Readable unread body.</p>',
+      now - 10_000,
+      now - 10_000,
+      now - 10_000,
+      now - 10_000,
+    );
+
+    expect(
+      enqueueAiBackfill({
+        now: now + 2_000,
+        limit: 1,
+        includeFailed: false,
+      }),
+    ).toBe(1);
+    expect(
+      db
+        .prepare(
+          `SELECT json_extract(payload, '$.articleId') AS article_id
+           FROM jobs WHERE type = 'ai_process' AND status = 'queued'`,
+        )
+        .all(),
+    ).toEqual([{ article_id: 'art-eligible-behind-ready' }]);
   });
 });

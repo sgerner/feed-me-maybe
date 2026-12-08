@@ -297,6 +297,12 @@ describe('private environment configuration and guarded loader', () => {
         import { JEV_DECISION_QUESTIONS } from '#lib/server/ai/decision-input.ts';
         import { buildRankingPreferenceInput } from '#lib/server/ai/preference-input.ts';
         import { redactSecrets } from '#lib/server/ai/redact.ts';
+        import { createAiClient } from '#lib/server/ai/client.ts';
+        import { getAiConfigRevision } from '#lib/server/ai/runtime.ts';
+        import { initializeDatabase } from '#lib/server/db/migrate.ts';
+        import { sanitizeErrorDetails } from '#lib/server/logging.ts';
+        import { validateCssSelector } from '#lib/server/archive.ts';
+        import { listSavedSearches } from '#lib/server/saved-searches.ts';
 
         const db = getDb();
         const encrypted = encrypt('standalone-secret-payload');
@@ -311,6 +317,12 @@ describe('private environment configuration and guarded loader', () => {
           hasWouldOpenQuestion: Boolean(JEV_DECISION_QUESTIONS.would_open),
           hasPreferenceHelper: typeof buildRankingPreferenceInput === 'function',
           hasRedactHelper: typeof redactSecrets === 'function',
+          hasAiClientHelper: typeof createAiClient === 'function',
+          hasAiRuntimeHelper: typeof getAiConfigRevision === 'function',
+          hasMigrateHelper: typeof initializeDatabase === 'function',
+          hasLoggingHelper: typeof sanitizeErrorDetails === 'function',
+          hasArchiveHelper: typeof validateCssSelector === 'function',
+          hasSavedSearchesHelper: typeof listSavedSearches === 'function',
         };
         closeDb();
         console.log(JSON.stringify(output));
@@ -351,6 +363,12 @@ describe('private environment configuration and guarded loader', () => {
         hasWouldOpenQuestion: true,
         hasPreferenceHelper: true,
         hasRedactHelper: true,
+        hasAiClientHelper: true,
+        hasAiRuntimeHelper: true,
+        hasMigrateHelper: true,
+        hasLoggingHelper: true,
+        hasArchiveHelper: true,
+        hasSavedSearchesHelper: true,
       });
 
       const summaryOutput = execFileSync(

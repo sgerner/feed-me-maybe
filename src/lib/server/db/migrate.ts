@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { getDb, registerDbFunctions } from './index';
+import { getDb, registerDbFunctions } from './index.ts';
 import { refreshTrackedPromptSnapshotForEquivalentChurn } from '#lib/server/ai/prompt-snapshots.ts';
 import {
   coerceText,
@@ -24,6 +24,20 @@ type Migration = {
   name: string;
   apply: (db: Database) => void;
 };
+
+const ARTICLE_STATE_WATERMARK_SAVED_TS =
+  '(CASE WHEN saved_at IS NOT NULL THEN saved_at ELSE 0 END)';
+const ARTICLE_STATE_WATERMARK_SAVED_FALLBACK_TS =
+  '(CASE WHEN saved = 1 THEN CASE WHEN saved_at IS NOT NULL THEN saved_at WHEN created_at IS NOT NULL THEN created_at WHEN fetched_at IS NOT NULL THEN fetched_at ELSE 0 END ELSE 0 END)';
+const ARTICLE_STATE_WATERMARK_REJECTED_TS =
+  '(CASE WHEN rejected_at IS NOT NULL THEN rejected_at ELSE 0 END)';
+const ARTICLE_STATE_WATERMARK_UNCLEARED_READ_TS =
+  '(CASE WHEN cleared_at IS NULL AND read_at IS NOT NULL THEN read_at ELSE 0 END)';
+const ARTICLE_STATE_WATERMARK_MAX_SAVED_PAIR = `(CASE WHEN ${ARTICLE_STATE_WATERMARK_SAVED_TS} >= ${ARTICLE_STATE_WATERMARK_SAVED_FALLBACK_TS} THEN ${ARTICLE_STATE_WATERMARK_SAVED_TS} ELSE ${ARTICLE_STATE_WATERMARK_SAVED_FALLBACK_TS} END)`;
+const ARTICLE_STATE_WATERMARK_MAX_READ_REJECT_PAIR = `(CASE WHEN ${ARTICLE_STATE_WATERMARK_REJECTED_TS} >= ${ARTICLE_STATE_WATERMARK_UNCLEARED_READ_TS} THEN ${ARTICLE_STATE_WATERMARK_REJECTED_TS} ELSE ${ARTICLE_STATE_WATERMARK_UNCLEARED_READ_TS} END)`;
+const ARTICLE_STATE_WATERMARK_EXPR = `CASE WHEN ${ARTICLE_STATE_WATERMARK_MAX_SAVED_PAIR} >= ${ARTICLE_STATE_WATERMARK_MAX_READ_REJECT_PAIR} THEN ${ARTICLE_STATE_WATERMARK_MAX_SAVED_PAIR} ELSE ${ARTICLE_STATE_WATERMARK_MAX_READ_REJECT_PAIR} END`;
+const ARTICLE_STATE_WATERMARK_PREDICATE =
+  'saved = 1 OR saved_at IS NOT NULL OR rejected_at IS NOT NULL OR (cleared_at IS NULL AND read_at IS NOT NULL)';
 
 function hasColumn(db: Database, table: string, column: string): boolean {
   const columns = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{
@@ -65,7 +79,7 @@ function hasExistingAiMetadataOutput(meta: {
   );
 }
 
-function repairPostV18MetadataAndSearchTitles(db: Database): void {
+export function repairPostV18MetadataAndSearchTitles(db: Database): void {
   const now = Date.now();
 
   const strandedRows = db
@@ -210,88 +224,90 @@ function repairPostV18MetadataAndSearchTitles(db: Database): void {
     !/strip_html\s*\(\s*(?:coalesce\s*\(\s*)?a\.title/i.test(feedTriggerSql);
 
   if (triggersNeedRepair) {
-    db.exec(`
-      DROP TRIGGER IF EXISTS articles_search_after_insert;
-      DROP TRIGGER IF EXISTS articles_search_after_update;
-      DROP TRIGGER IF EXISTS articles_search_after_delete;
-      DROP TRIGGER IF EXISTS feeds_search_after_update;
+    db.transaction(() => {
+      db.exec(`
+        DROP TRIGGER IF EXISTS articles_search_after_insert;
+        DROP TRIGGER IF EXISTS articles_search_after_update;
+        DROP TRIGGER IF EXISTS articles_search_after_delete;
+        DROP TRIGGER IF EXISTS feeds_search_after_update;
 
-      CREATE TRIGGER articles_search_after_insert
-      AFTER INSERT ON articles
-      BEGIN
-        DELETE FROM article_search
-        WHERE rowid IN (SELECT fts_rowid FROM article_search_map WHERE article_id = NEW.id);
-        DELETE FROM article_search_map WHERE article_id = NEW.id;
-        INSERT INTO article_search_map(article_id)
-        SELECT NEW.id FROM feeds f WHERE f.id = NEW.feed_id;
-        INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category)
-        SELECT m.fts_rowid, NEW.id, strip_html(COALESCE(NEW.title, '')), COALESCE(NEW.author, ''),
-               strip_html(COALESCE(NEW.summary, '')), strip_html(COALESCE(NEW.content, '')),
-               COALESCE(f.title, ''),
-               TRIM(COALESCE(f.category, '') || ' ' || COALESCE(NEW.categories, ''))
-        FROM feeds f
-        JOIN article_search_map m ON m.article_id = NEW.id
-        WHERE f.id = NEW.feed_id;
-      END;
+        CREATE TRIGGER articles_search_after_insert
+        AFTER INSERT ON articles
+        BEGIN
+          DELETE FROM article_search
+          WHERE rowid IN (SELECT fts_rowid FROM article_search_map WHERE article_id = NEW.id);
+          DELETE FROM article_search_map WHERE article_id = NEW.id;
+          INSERT INTO article_search_map(article_id)
+          SELECT NEW.id FROM feeds f WHERE f.id = NEW.feed_id;
+          INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category)
+          SELECT m.fts_rowid, NEW.id, strip_html(COALESCE(NEW.title, '')), COALESCE(NEW.author, ''),
+                 strip_html(COALESCE(NEW.summary, '')), strip_html(COALESCE(NEW.content, '')),
+                 COALESCE(f.title, ''),
+                 TRIM(COALESCE(f.category, '') || ' ' || COALESCE(NEW.categories, ''))
+          FROM feeds f
+          JOIN article_search_map m ON m.article_id = NEW.id
+          WHERE f.id = NEW.feed_id;
+        END;
 
-      CREATE TRIGGER articles_search_after_update
-      AFTER UPDATE OF id, feed_id, title, author, summary, content, categories ON articles
-      WHEN OLD.id IS NOT NEW.id
-        OR OLD.feed_id IS NOT NEW.feed_id
-        OR OLD.title IS NOT NEW.title
-        OR OLD.author IS NOT NEW.author
-        OR OLD.summary IS NOT NEW.summary
-        OR OLD.content IS NOT NEW.content
-        OR OLD.categories IS NOT NEW.categories
-      BEGIN
-        DELETE FROM article_search
-        WHERE rowid IN (SELECT fts_rowid FROM article_search_map WHERE article_id IN (OLD.id, NEW.id));
-        DELETE FROM article_search_map WHERE article_id IN (OLD.id, NEW.id);
-        INSERT INTO article_search_map(article_id)
-        SELECT NEW.id FROM feeds f WHERE f.id = NEW.feed_id;
-        INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category)
-        SELECT m.fts_rowid, NEW.id, strip_html(COALESCE(NEW.title, '')), COALESCE(NEW.author, ''),
-               strip_html(COALESCE(NEW.summary, '')), strip_html(COALESCE(NEW.content, '')),
-               COALESCE(f.title, ''),
-               TRIM(COALESCE(f.category, '') || ' ' || COALESCE(NEW.categories, ''))
-        FROM feeds f
-        JOIN article_search_map m ON m.article_id = NEW.id
-        WHERE f.id = NEW.feed_id;
-      END;
+        CREATE TRIGGER articles_search_after_update
+        AFTER UPDATE OF id, feed_id, title, author, summary, content, categories ON articles
+        WHEN OLD.id IS NOT NEW.id
+          OR OLD.feed_id IS NOT NEW.feed_id
+          OR OLD.title IS NOT NEW.title
+          OR OLD.author IS NOT NEW.author
+          OR OLD.summary IS NOT NEW.summary
+          OR OLD.content IS NOT NEW.content
+          OR OLD.categories IS NOT NEW.categories
+        BEGIN
+          DELETE FROM article_search
+          WHERE rowid IN (SELECT fts_rowid FROM article_search_map WHERE article_id IN (OLD.id, NEW.id));
+          DELETE FROM article_search_map WHERE article_id IN (OLD.id, NEW.id);
+          INSERT INTO article_search_map(article_id)
+          SELECT NEW.id FROM feeds f WHERE f.id = NEW.feed_id;
+          INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category)
+          SELECT m.fts_rowid, NEW.id, strip_html(COALESCE(NEW.title, '')), COALESCE(NEW.author, ''),
+                 strip_html(COALESCE(NEW.summary, '')), strip_html(COALESCE(NEW.content, '')),
+                 COALESCE(f.title, ''),
+                 TRIM(COALESCE(f.category, '') || ' ' || COALESCE(NEW.categories, ''))
+          FROM feeds f
+          JOIN article_search_map m ON m.article_id = NEW.id
+          WHERE f.id = NEW.feed_id;
+        END;
 
-      CREATE TRIGGER articles_search_after_delete
-      AFTER DELETE ON articles
-      BEGIN
-        DELETE FROM article_search
-        WHERE rowid IN (SELECT fts_rowid FROM article_search_map WHERE article_id = OLD.id);
-        DELETE FROM article_search_map WHERE article_id = OLD.id;
-      END;
+        CREATE TRIGGER articles_search_after_delete
+        AFTER DELETE ON articles
+        BEGIN
+          DELETE FROM article_search
+          WHERE rowid IN (SELECT fts_rowid FROM article_search_map WHERE article_id = OLD.id);
+          DELETE FROM article_search_map WHERE article_id = OLD.id;
+        END;
 
-      CREATE TRIGGER feeds_search_after_update
-      AFTER UPDATE OF title, category ON feeds
-      WHEN OLD.title IS NOT NEW.title OR OLD.category IS NOT NEW.category
-      BEGIN
-        DELETE FROM article_search
-        WHERE rowid IN (
-          SELECT m.fts_rowid
-          FROM article_search_map m
-          JOIN articles a ON a.id = m.article_id
-          WHERE a.feed_id = OLD.id
-        );
-        DELETE FROM article_search_map
-        WHERE article_id IN (SELECT id FROM articles WHERE feed_id = OLD.id);
-        INSERT INTO article_search_map(article_id)
-        SELECT a.id FROM articles a WHERE a.feed_id = NEW.id;
-        INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category)
-        SELECT m.fts_rowid, a.id, strip_html(COALESCE(a.title, '')), COALESCE(a.author, ''),
-               strip_html(COALESCE(a.summary, '')), strip_html(COALESCE(a.content, '')),
-               COALESCE(NEW.title, ''),
-               TRIM(COALESCE(NEW.category, '') || ' ' || COALESCE(a.categories, ''))
-        FROM articles a
-        JOIN article_search_map m ON m.article_id = a.id
-        WHERE a.feed_id = NEW.id;
-      END;
-    `);
+        CREATE TRIGGER feeds_search_after_update
+        AFTER UPDATE OF title, category ON feeds
+        WHEN OLD.title IS NOT NEW.title OR OLD.category IS NOT NEW.category
+        BEGIN
+          DELETE FROM article_search
+          WHERE rowid IN (
+            SELECT m.fts_rowid
+            FROM article_search_map m
+            JOIN articles a ON a.id = m.article_id
+            WHERE a.feed_id = OLD.id
+          );
+          DELETE FROM article_search_map
+          WHERE article_id IN (SELECT id FROM articles WHERE feed_id = OLD.id);
+          INSERT INTO article_search_map(article_id)
+          SELECT a.id FROM articles a WHERE a.feed_id = NEW.id;
+          INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category)
+          SELECT m.fts_rowid, a.id, strip_html(COALESCE(a.title, '')), COALESCE(a.author, ''),
+                 strip_html(COALESCE(a.summary, '')), strip_html(COALESCE(a.content, '')),
+                 COALESCE(NEW.title, ''),
+                 TRIM(COALESCE(NEW.category, '') || ' ' || COALESCE(a.categories, ''))
+          FROM articles a
+          JOIN article_search_map m ON m.article_id = a.id
+          WHERE a.feed_id = NEW.id;
+        END;
+      `);
+    })();
   }
 
   const dirtySearchRows = db
@@ -1983,33 +1999,6 @@ const migrations: Migration[] = [
     },
   },
   {
-    version: 224,
-    name: 'article_score_history',
-    apply: (db) => {
-      db.prepare(
-        `CREATE TABLE IF NOT EXISTS article_score_history (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          article_id TEXT NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
-          before_score REAL NOT NULL,
-          after_score REAL NOT NULL,
-          base_watermark INTEGER NOT NULL DEFAULT 0,
-          reason TEXT NOT NULL DEFAULT '',
-          trigger_article_id TEXT,
-          created_at INTEGER NOT NULL
-        )`,
-      ).run();
-      db.prepare(
-        'CREATE INDEX IF NOT EXISTS idx_article_score_history_lookup ON article_score_history(article_id, id, before_score)',
-      ).run();
-      db.prepare(
-        'CREATE INDEX IF NOT EXISTS idx_article_score_history_trigger_open ON article_score_history(trigger_article_id, id) WHERE trigger_article_id IS NOT NULL',
-      ).run();
-      db.prepare(
-        'CREATE INDEX IF NOT EXISTS idx_article_score_history_created_at ON article_score_history(created_at)',
-      ).run();
-    },
-  },
-  {
     version: 156,
     name: 'webhooks_presets_and_durable_deliveries',
     apply: (db) => {
@@ -2103,6 +2092,33 @@ const migrations: Migration[] = [
     },
   },
   {
+    version: 224,
+    name: 'article_score_history',
+    apply: (db) => {
+      db.prepare(
+        `CREATE TABLE IF NOT EXISTS article_score_history (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          article_id TEXT NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
+          before_score REAL NOT NULL,
+          after_score REAL NOT NULL,
+          base_watermark INTEGER NOT NULL DEFAULT 0,
+          reason TEXT NOT NULL DEFAULT '',
+          trigger_article_id TEXT,
+          created_at INTEGER NOT NULL
+        )`,
+      ).run();
+      db.prepare(
+        'CREATE INDEX IF NOT EXISTS idx_article_score_history_lookup ON article_score_history(article_id, id, before_score)',
+      ).run();
+      db.prepare(
+        'CREATE INDEX IF NOT EXISTS idx_article_score_history_trigger_open ON article_score_history(trigger_article_id, id) WHERE trigger_article_id IS NOT NULL',
+      ).run();
+      db.prepare(
+        'CREATE INDEX IF NOT EXISTS idx_article_score_history_created_at ON article_score_history(created_at)',
+      ).run();
+    },
+  },
+  {
     version: 225,
     name: 'read_tokens_and_outbound_syndication',
     apply: (db) => {
@@ -2130,22 +2146,11 @@ const migrations: Migration[] = [
     apply: (db) => {
       // Saved rows must not advance the state watermark when feed polling or
       // full-text crawling touches updated_at, so the expression index changes.
-      const savedTs =
-        '(CASE WHEN saved_at IS NOT NULL THEN saved_at ELSE 0 END)';
-      const savedFallbackTs =
-        '(CASE WHEN saved = 1 THEN CASE WHEN saved_at IS NOT NULL THEN saved_at WHEN created_at IS NOT NULL THEN created_at WHEN fetched_at IS NOT NULL THEN fetched_at ELSE 0 END ELSE 0 END)';
-      const rejectedTs =
-        '(CASE WHEN rejected_at IS NOT NULL THEN rejected_at ELSE 0 END)';
-      const unclearedReadTs =
-        '(CASE WHEN cleared_at IS NULL AND read_at IS NOT NULL THEN read_at ELSE 0 END)';
-      const maxSavedPair = `(CASE WHEN ${savedTs} >= ${savedFallbackTs} THEN ${savedTs} ELSE ${savedFallbackTs} END)`;
-      const maxReadRejectPair = `(CASE WHEN ${rejectedTs} >= ${unclearedReadTs} THEN ${rejectedTs} ELSE ${unclearedReadTs} END)`;
-      const articleStateWatermarkExpr = `CASE WHEN ${maxSavedPair} >= ${maxReadRejectPair} THEN ${maxSavedPair} ELSE ${maxReadRejectPair} END`;
       db.exec(`
         DROP INDEX IF EXISTS idx_articles_state_watermark;
         CREATE INDEX idx_articles_state_watermark
-          ON articles (${articleStateWatermarkExpr} DESC)
-          WHERE saved = 1 OR saved_at IS NOT NULL OR rejected_at IS NOT NULL OR (cleared_at IS NULL AND read_at IS NOT NULL);
+          ON articles (${ARTICLE_STATE_WATERMARK_EXPR} DESC)
+          WHERE ${ARTICLE_STATE_WATERMARK_PREDICATE};
       `);
     },
   },
@@ -2178,6 +2183,47 @@ const migrations: Migration[] = [
       `);
     },
   },
+  {
+    version: 229,
+    name: 'operational_history_retention_indexes',
+    apply: (db) => {
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_fetch_logs_prunable_created
+          ON feed_fetch_logs (created_at)
+          WHERE status NOT IN ('pending', 'fetching');
+        CREATE INDEX IF NOT EXISTS idx_fetch_logs_feed_success_completed
+          ON feed_fetch_logs (feed_id, completed_at DESC)
+          WHERE status = 'success';
+        DROP INDEX IF EXISTS idx_webhook_deliveries_completed;
+        CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_completed
+          ON webhook_deliveries (
+            CASE
+              WHEN completed_at IS NOT NULL THEN completed_at
+              WHEN updated_at IS NOT NULL THEN updated_at
+              ELSE created_at
+            END
+          )
+          WHERE status IN ('delivered', 'failed');
+        DROP INDEX IF EXISTS idx_jobs_prunable_completed;
+        CREATE INDEX IF NOT EXISTS idx_jobs_prunable_completed
+          ON jobs (status, completed_at)
+          WHERE type IN ('feed_fetch', 'article_crawl', 'ai_process', 'webhook_deliver', 'jev_process')
+            AND status IN ('completed', 'failed');
+      `);
+    },
+  },
+  {
+    version: 230,
+    name: 'scope_noguid_article_uniqueness_by_title',
+    apply: (db) => {
+      db.exec(`
+        DROP INDEX IF EXISTS idx_articles_feed_url_noguid;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_articles_feed_url_noguid
+          ON articles(feed_id, url, LOWER(TRIM(title)))
+          WHERE guid IS NULL OR guid = '';
+      `);
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {
@@ -2189,13 +2235,32 @@ function parseStoredValue(value: string | null | undefined): unknown {
   }
 }
 
-function runVersionedMigrations(): void {
+export function sortMigrations<T extends { version: number }>(
+  migrationList: readonly T[],
+): T[] {
+  const ordered = [...migrationList].sort((a, b) => a.version - b.version);
+  const seenVersions = new Set<number>();
+  for (const migration of ordered) {
+    if (seenVersions.has(migration.version)) {
+      throw new Error(
+        `Duplicate schema migration version: ${migration.version}`,
+      );
+    }
+    seenVersions.add(migration.version);
+  }
+  return ordered;
+}
+
+export function runVersionedMigrations(
+  migrationList: readonly Migration[] = migrations,
+): void {
   const db = getDb();
   db.prepare(
     'CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL)',
   ).run();
 
-  for (const migration of migrations) {
+  const orderedMigrations = sortMigrations(migrationList);
+  for (const migration of orderedMigrations) {
     const applied = db
       .prepare('SELECT 1 FROM schema_migrations WHERE version = ?')
       .get(migration.version);
@@ -2386,7 +2451,7 @@ export function initializeDatabase(): void {
     'CREATE INDEX IF NOT EXISTS idx_articles_search_counts ON articles(read, hidden, rejected, thumbs_down, saved, feed_id, COALESCE(published_at, fetched_at), categories, id) WHERE read = 0',
   ).run();
   db.prepare(
-    "CREATE UNIQUE INDEX IF NOT EXISTS idx_articles_feed_url_noguid ON articles(feed_id, url) WHERE guid IS NULL OR guid = ''",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_articles_feed_url_noguid ON articles(feed_id, url, LOWER(TRIM(title))) WHERE guid IS NULL OR guid = ''",
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_articles_feed_url_lookup ON articles(feed_id, url)',
@@ -2413,6 +2478,12 @@ export function initializeDatabase(): void {
     'CREATE INDEX IF NOT EXISTS idx_fetch_logs_status ON feed_fetch_logs(status)',
   ).run();
   db.prepare(
+    "CREATE INDEX IF NOT EXISTS idx_fetch_logs_prunable_created ON feed_fetch_logs (created_at) WHERE status NOT IN ('pending', 'fetching')",
+  ).run();
+  db.prepare(
+    "CREATE INDEX IF NOT EXISTS idx_fetch_logs_feed_success_completed ON feed_fetch_logs (feed_id, completed_at DESC) WHERE status = 'success'",
+  ).run();
+  db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, scheduled_at)',
   ).run();
   db.prepare(
@@ -2425,7 +2496,7 @@ export function initializeDatabase(): void {
      )`,
   ).run();
   db.prepare(
-    "CREATE INDEX IF NOT EXISTS idx_jobs_prunable_completed ON jobs (completed_at) WHERE type IN ('feed_fetch', 'article_crawl', 'ai_process', 'webhook_deliver', 'jev_process') AND status IN ('completed', 'failed')",
+    "CREATE INDEX IF NOT EXISTS idx_jobs_prunable_completed ON jobs (status, completed_at) WHERE type IN ('feed_fetch', 'article_crawl', 'ai_process', 'webhook_deliver', 'jev_process') AND status IN ('completed', 'failed')",
   ).run();
   db.prepare(
     `CREATE INDEX IF NOT EXISTS idx_jobs_active_delivery_lookup
@@ -2459,7 +2530,15 @@ export function initializeDatabase(): void {
     'CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_webhook_status_updated ON webhook_deliveries (webhook_id, status, updated_at DESC)',
   ).run();
   db.prepare(
-    'CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_completed ON webhook_deliveries (completed_at)',
+    `CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_completed
+      ON webhook_deliveries (
+        CASE
+          WHEN completed_at IS NOT NULL THEN completed_at
+          WHEN updated_at IS NOT NULL THEN updated_at
+          ELSE created_at
+        END
+      )
+      WHERE status IN ('delivered', 'failed')`,
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_app_error_logs_created ON app_error_logs (created_at)',
@@ -2497,17 +2576,6 @@ export function initializeDatabase(): void {
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_articles_feed_recovery_uncleared_order ON articles (feed_id, COALESCE(hidden_at, rejected_at, fetched_at) DESC, id DESC) WHERE cleared_at IS NULL AND (hidden = 1 OR rejected = 1 OR thumbs_down = 1)',
   ).run();
-  const savedWatermarkTs =
-    '(CASE WHEN saved_at IS NOT NULL THEN saved_at ELSE 0 END)';
-  const savedFallbackWatermarkTs =
-    '(CASE WHEN saved = 1 THEN CASE WHEN updated_at IS NOT NULL THEN updated_at WHEN created_at IS NOT NULL THEN created_at WHEN fetched_at IS NOT NULL THEN fetched_at ELSE 0 END ELSE 0 END)';
-  const rejectedWatermarkTs =
-    '(CASE WHEN rejected_at IS NOT NULL THEN rejected_at ELSE 0 END)';
-  const unclearedReadWatermarkTs =
-    '(CASE WHEN cleared_at IS NULL AND read_at IS NOT NULL THEN read_at ELSE 0 END)';
-  const maxSavedWatermarkPair = `(CASE WHEN ${savedWatermarkTs} >= ${savedFallbackWatermarkTs} THEN ${savedWatermarkTs} ELSE ${savedFallbackWatermarkTs} END)`;
-  const maxReadRejectWatermarkPair = `(CASE WHEN ${rejectedWatermarkTs} >= ${unclearedReadWatermarkTs} THEN ${rejectedWatermarkTs} ELSE ${unclearedReadWatermarkTs} END)`;
-  const articleStateWatermarkExpr = `CASE WHEN ${maxSavedWatermarkPair} >= ${maxReadRejectWatermarkPair} THEN ${maxSavedWatermarkPair} ELSE ${maxReadRejectWatermarkPair} END`;
   db.prepare(
     `CREATE INDEX IF NOT EXISTS idx_article_state_history_watermark
       ON article_state_history (
@@ -2524,8 +2592,8 @@ export function initializeDatabase(): void {
   ).run();
   db.prepare(
     `CREATE INDEX IF NOT EXISTS idx_articles_state_watermark
-      ON articles (${articleStateWatermarkExpr} DESC)
-      WHERE saved = 1 OR saved_at IS NOT NULL OR rejected_at IS NOT NULL OR (cleared_at IS NULL AND read_at IS NOT NULL)`,
+      ON articles (${ARTICLE_STATE_WATERMARK_EXPR} DESC)
+      WHERE ${ARTICLE_STATE_WATERMARK_PREDICATE}`,
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_pref_type_label ON user_preference_memory(type, label)',

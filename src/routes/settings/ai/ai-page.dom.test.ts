@@ -1015,4 +1015,71 @@ describe('AI settings model search combobox and listbox accessibility', () => {
       'Configuration saved. Background AI processing is active.',
     );
   });
+
+  it('suppresses non-HTTP(S) provider docsUrl links while rendering safe HTTPS documentation links', async () => {
+    const providers: AiProvider[] = [
+      {
+        id: 'unsafe-docs',
+        name: 'Unsafe Docs Provider',
+        baseUrl: 'https://api.unsafe.example/v1',
+        docsUrl: 'javascript:alert(1)',
+        requiredEnvVars: ['UNSAFE_API_KEY'],
+        models: [createModel('unsafe-chat', 'Unsafe Chat')],
+      },
+      {
+        id: 'safe-docs',
+        name: 'Safe Docs Provider',
+        baseUrl: 'https://api.safe.example/v1',
+        docsUrl: 'https://docs.safe.example/reference',
+        requiredEnvVars: ['SAFE_API_KEY'],
+        models: [createModel('safe-chat', 'Safe Chat')],
+      },
+    ];
+
+    const { target } = await mountAiSettingsPage(providers, {
+      configResponse: {
+        aiEnabled: true,
+        aiConfigured: true,
+        configs: [
+          {
+            id: 'cfg-unsafe-docs',
+            provider_id: 'unsafe-docs',
+            model_id: 'unsafe-chat',
+            enabled: 1,
+            has_api_key: true,
+            model_available: true,
+          },
+        ],
+      },
+    });
+
+    const unsafeAnchor = Array.from(target.querySelectorAll('a')).find((link) =>
+      link.textContent?.includes('View Documentation'),
+    );
+    expect(unsafeAnchor).toBeUndefined();
+
+    const safeMount = await mountAiSettingsPage(providers, {
+      configResponse: {
+        aiEnabled: true,
+        aiConfigured: true,
+        configs: [
+          {
+            id: 'cfg-safe-docs',
+            provider_id: 'safe-docs',
+            model_id: 'safe-chat',
+            enabled: 1,
+            has_api_key: true,
+            model_available: true,
+          },
+        ],
+      },
+    });
+
+    const safeAnchor = Array.from(safeMount.target.querySelectorAll('a')).find(
+      (link) => link.textContent?.includes('View Documentation'),
+    );
+    expect(safeAnchor?.getAttribute('href')).toBe(
+      'https://docs.safe.example/reference',
+    );
+  });
 });

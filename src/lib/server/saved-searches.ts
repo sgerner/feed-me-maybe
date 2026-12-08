@@ -11,7 +11,7 @@ import {
   type ParsedSearchQuery,
   type SearchMatchCounts,
   type SearchSort,
-} from './search';
+} from './search.ts';
 
 export type SavedSearch = {
   id: string;

@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import {
   chmodSync,
@@ -46,6 +46,36 @@ function extractOnlineBackupShellScript(): string {
   if (!codeBlock) {
     throw new Error(
       'Missing online backup sh snippet in docs/backup-restore.md',
+    );
+  }
+  return codeBlock;
+}
+
+function extractSwarmBackupShellScript(): string {
+  const docPath = resolve(process.cwd(), 'docs/backup-restore.md');
+  const doc = readFileSync(docPath, 'utf8');
+  const section = doc
+    .split('### CapRover / Docker Swarm (Offline File Copy)')[1]
+    ?.split('### Method 3: SQLite Online Backup')[0];
+  const codeBlock = section?.match(/```bash\n([\s\S]*?)```/)?.[1];
+  if (!codeBlock) {
+    throw new Error(
+      'Missing Swarm offline backup bash snippet in docs/backup-restore.md',
+    );
+  }
+  return codeBlock;
+}
+
+function extractSwarmRestoreShellScript(): string {
+  const docPath = resolve(process.cwd(), 'docs/backup-restore.md');
+  const doc = readFileSync(docPath, 'utf8');
+  const section = doc
+    .split('### CapRover / Docker Swarm')[2]
+    ?.split('### From Local Development')[0];
+  const codeBlock = section?.match(/```bash\n([\s\S]*?)```/)?.[1];
+  if (!codeBlock) {
+    throw new Error(
+      'Missing Swarm restore bash snippet in docs/backup-restore.md',
     );
   }
   return codeBlock;
@@ -398,6 +428,489 @@ process.exit(2);
   };
 }
 
+interface SwarmMockMount {
+  type: 'volume' | 'bind';
+  name: string;
+  source: string;
+  destination: string;
+  rw: boolean;
+}
+
+interface SwarmMockContainer {
+  id: string;
+  name: string;
+  service: string | null;
+  nodeId: string;
+  status: 'running' | 'exited' | 'created';
+  mounts: SwarmMockMount[];
+}
+
+interface SwarmMockState {
+  nodeId: string;
+  serviceName: string;
+  replicas: number;
+  mountType: 'volume' | 'bind';
+  volumeName: string;
+  dataDir: string;
+  nextHelperSeq: number;
+  containers: Record<string, SwarmMockContainer>;
+  history: string[][];
+  chownCalls: string[][];
+}
+
+function createSwarmDockerHarness(
+  directory: string,
+  options: {
+    dataDir: string;
+    initialReplicas?: number;
+    taskMode?: 'running' | 'stopped' | 'none';
+    mountType?: 'volume' | 'bind';
+    volumeName?: string;
+  },
+): {
+  runBackup: (runOptions?: {
+    cwd?: string;
+    shell?: '/bin/sh' | 'bash';
+    failOn?: 'start' | 'exec';
+  }) => { status: number; stdout: string; stderr: string };
+  runRestore: (
+    restoreSource: string,
+    runOptions?: {
+      cwd?: string;
+      shell?: '/bin/sh' | 'bash';
+      failOn?: 'start' | 'exec';
+    },
+  ) => { status: number; stdout: string; stderr: string };
+  readState: () => SwarmMockState;
+} {
+  const binDir = join(directory, 'mock-swarm-bin');
+  const unmountedDir = join(directory, 'mock-swarm-unmounted');
+  mkdirSync(binDir, { recursive: true });
+  mkdirSync(unmountedDir, { recursive: true });
+
+  const statePath = join(directory, 'mock-swarm-state.json');
+  const backupScriptPath = join(directory, 'swarm-backup.sh');
+  const restoreScriptPath = join(directory, 'swarm-restore.sh');
+  writeFileSync(backupScriptPath, extractSwarmBackupShellScript(), 'utf8');
+  writeFileSync(restoreScriptPath, extractSwarmRestoreShellScript(), 'utf8');
+  chmodSync(backupScriptPath, 0o755);
+  chmodSync(restoreScriptPath, 0o755);
+
+  const nodeId = 'swarm-node-1';
+  const serviceName = 'srv-captain--feed';
+  const mountType = options.mountType ?? 'volume';
+  const volumeName = options.volumeName ?? 'captain--feed-data';
+  const taskMode = options.taskMode ?? 'running';
+  const initialReplicas =
+    options.initialReplicas ?? (taskMode === 'running' ? 1 : 0);
+
+  const dataMount: SwarmMockMount = {
+    type: mountType,
+    name: mountType === 'volume' ? volumeName : '',
+    source: options.dataDir,
+    destination: '/app/data',
+    rw: true,
+  };
+
+  const containers: Record<string, SwarmMockContainer> = {};
+  if (taskMode === 'running' || taskMode === 'stopped') {
+    containers['task-container-1'] = {
+      id: 'task-container-1',
+      name: `${serviceName}.1.abc123`,
+      service: serviceName,
+      nodeId,
+      status: taskMode === 'running' ? 'running' : 'exited',
+      mounts: [dataMount],
+    };
+  }
+
+  const initialState: SwarmMockState = {
+    nodeId,
+    serviceName,
+    replicas: initialReplicas,
+    mountType,
+    volumeName,
+    dataDir: options.dataDir,
+    nextHelperSeq: 1,
+    containers,
+    history: [],
+    chownCalls: [],
+  };
+  writeFileSync(statePath, JSON.stringify(initialState, null, 2), 'utf8');
+
+  const chownShimPath = join(binDir, 'chown');
+  writeFileSync(
+    chownShimPath,
+    `#!/bin/sh
+"${process.execPath}" -e '
+  const fs = require("node:fs");
+  const state = JSON.parse(fs.readFileSync(process.env.MOCK_SWARM_STATE, "utf8"));
+  state.chownCalls.push(process.argv.slice(1));
+  fs.writeFileSync(process.env.MOCK_SWARM_STATE, JSON.stringify(state, null, 2));
+' -- "$@"
+`,
+    'utf8',
+  );
+  chmodSync(chownShimPath, 0o755);
+
+  const dockerShimMjs = join(binDir, 'swarm-docker-shim.mjs');
+  writeFileSync(
+    dockerShimMjs,
+    `import { spawnSync } from 'node:child_process';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+const statePath = process.env.MOCK_SWARM_STATE;
+const unmountedDir = process.env.MOCK_SWARM_UNMOUNTED;
+const failOn = process.env.MOCK_SWARM_FAIL_ON || '';
+const args = process.argv.slice(2);
+
+function loadState() {
+  return JSON.parse(readFileSync(statePath, 'utf8'));
+}
+
+function saveState(state) {
+  writeFileSync(statePath, JSON.stringify(state, null, 2), 'utf8');
+}
+
+const state = loadState();
+state.history.push(args);
+saveState(state);
+
+const sub = args[0];
+
+if (sub === 'info') {
+  process.stdout.write(state.nodeId + '\\n');
+  process.exit(0);
+}
+
+if (sub === 'node') {
+  if (args[1] === 'ls') {
+    process.stdout.write(state.nodeId + '\\n');
+    process.exit(0);
+  }
+  if (args[1] === 'inspect') {
+    process.stdout.write('ready active true\\n');
+    process.exit(0);
+  }
+}
+
+if (sub === 'volume' && args[1] === 'inspect') {
+  const name = args[args.length - 1];
+  if (state.mountType === 'volume' && name === state.volumeName) {
+    process.stdout.write(state.dataDir + '\\n');
+    process.exit(0);
+  }
+  process.stderr.write('No such volume: ' + name + '\\n');
+  process.exit(1);
+}
+
+if (sub === 'service') {
+  if (args[1] === 'inspect') {
+    const fmtIdx = args.indexOf('-f');
+    const fmt = fmtIdx !== -1 ? args[fmtIdx + 1] : '';
+    const svc = args[args.length - 1];
+    if (svc !== state.serviceName) {
+      process.stderr.write('No such service: ' + svc + '\\n');
+      process.exit(1);
+    }
+    if (fmt.includes('.Replicas')) {
+      process.stdout.write(String(state.replicas) + '\\n');
+      process.exit(0);
+    }
+    if (fmt.includes('.Mounts')) {
+      const src =
+        state.mountType === 'volume' ? state.volumeName : state.dataDir;
+      process.stdout.write(state.mountType + '|' + src + '|false\\n');
+      process.exit(0);
+    }
+  }
+  if (args[1] === 'scale') {
+    const spec = args[2] ?? '';
+    const eq = spec.indexOf('=');
+    const svc = spec.slice(0, eq);
+    const count = Number.parseInt(spec.slice(eq + 1), 10);
+    if (svc !== state.serviceName || !Number.isInteger(count) || count < 0) {
+      process.stderr.write('Invalid scale spec: ' + spec + '\\n');
+      process.exit(1);
+    }
+    state.replicas = count;
+    for (const c of Object.values(state.containers)) {
+      if (c.service === svc) {
+        c.status = count === 0 ? 'exited' : 'running';
+      }
+    }
+    saveState(state);
+    process.exit(0);
+  }
+}
+
+if (sub === 'ps') {
+  const includeAll = args.includes('-a') || args.includes('--all');
+  let serviceFilter = null;
+  for (let i = 1; i < args.length; i++) {
+    if (args[i] === '--filter' && args[i + 1]) {
+      const f = args[i + 1];
+      const prefix = 'label=com.docker.swarm.service.name=';
+      if (f.startsWith(prefix)) {
+        serviceFilter = f.slice(prefix.length);
+      }
+      i++;
+    }
+  }
+  const matching = Object.values(state.containers).filter((c) => {
+    if (serviceFilter && c.service !== serviceFilter) return false;
+    if (!includeAll && c.status !== 'running') return false;
+    return true;
+  });
+  for (const c of matching) {
+    process.stdout.write(c.id + '\\n');
+  }
+  process.exit(0);
+}
+
+if (sub === 'inspect') {
+  const fmtIdx = args.indexOf('-f');
+  const fmt = fmtIdx !== -1 ? args[fmtIdx + 1] : '';
+  const target = args[args.length - 1];
+  const container = state.containers[target];
+  if (!container) {
+    process.stderr.write('No such container: ' + target + '\\n');
+    process.exit(1);
+  }
+  if (fmt.includes('com.docker.swarm.node.id')) {
+    process.stdout.write(container.nodeId + '\\n');
+    process.exit(0);
+  }
+  if (fmt.includes('.Mounts')) {
+    const m = container.mounts.find((entry) => entry.destination === '/app/data');
+    if (m) {
+      process.stdout.write(
+        [m.type, m.name, m.source, String(m.rw)].join('|') + '\\n',
+      );
+    }
+    process.exit(0);
+  }
+}
+
+if (sub === 'create') {
+  let name = '';
+  const mounts = [];
+  for (let i = 1; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '--name') {
+      name = args[++i] ?? '';
+      continue;
+    }
+    if (arg === '--volumes-from') {
+      const srcId = args[++i] ?? '';
+      const srcContainer = state.containers[srcId];
+      if (!srcContainer) {
+        process.stderr.write('No such --volumes-from container: ' + srcId + '\\n');
+        process.exit(1);
+      }
+      for (const m of srcContainer.mounts) {
+        mounts.push({ ...m });
+      }
+      continue;
+    }
+    if (arg === '--mount') {
+      const spec = args[++i] ?? '';
+      const parts = Object.fromEntries(
+        spec.split(',').map((kv) => {
+          const idx = kv.indexOf('=');
+          return [kv.slice(0, idx), kv.slice(idx + 1)];
+        }),
+      );
+      if (parts.type === 'volume') {
+        if (parts.source !== state.volumeName) {
+          process.stderr.write('Unknown volume in --mount: ' + parts.source + '\\n');
+          process.exit(1);
+        }
+        mounts.push({
+          type: 'volume',
+          name: parts.source,
+          source: state.dataDir,
+          destination: parts.target,
+          rw: true,
+        });
+      } else if (parts.type === 'bind') {
+        mounts.push({
+          type: 'bind',
+          name: '',
+          source: parts.source,
+          destination: parts.target,
+          rw: true,
+        });
+      } else {
+        process.stderr.write('Unsupported --mount type: ' + parts.type + '\\n');
+        process.exit(1);
+      }
+      continue;
+    }
+    if (arg === '-v') {
+      const spec = args[++i] ?? '';
+      const segments = spec.split(':');
+      const hostPath = segments[0] ?? '';
+      const containerPath = segments[1] ?? '';
+      const mode = segments[2] ?? 'rw';
+      mounts.push({
+        type: 'bind',
+        name: '',
+        source: hostPath,
+        destination: containerPath,
+        rw: mode !== 'ro',
+      });
+      continue;
+    }
+  }
+  const helperId = 'helper-' + state.nextHelperSeq++;
+  state.containers[helperId] = {
+    id: helperId,
+    name,
+    service: null,
+    nodeId: state.nodeId,
+    status: 'created',
+    mounts,
+  };
+  saveState(state);
+  process.stdout.write(helperId + '\\n');
+  process.exit(0);
+}
+
+if (sub === 'start') {
+  const id = args[1] ?? '';
+  const container = state.containers[id];
+  if (!container) {
+    process.stderr.write('No such container: ' + id + '\\n');
+    process.exit(1);
+  }
+  if (failOn === 'start') {
+    process.stderr.write('Injected docker start failure\\n');
+    process.exit(1);
+  }
+  container.status = 'running';
+  saveState(state);
+  process.stdout.write(id + '\\n');
+  process.exit(0);
+}
+
+if (sub === 'exec') {
+  const id = args[1] ?? '';
+  const container = state.containers[id];
+  if (!container || container.status !== 'running') {
+    process.stderr.write('Container not running: ' + id + '\\n');
+    process.exit(1);
+  }
+  if (failOn === 'exec') {
+    process.stderr.write('Injected docker exec failure\\n');
+    process.exit(1);
+  }
+  const shCmd = args[2];
+  const shFlags = args[3];
+  const inlineScript = args[4] ?? '';
+  if (shCmd !== 'sh' || shFlags !== '-ec') {
+    process.stderr.write('Unexpected docker exec command: ' + args.slice(2).join(' ') + '\\n');
+    process.exit(2);
+  }
+  const byDest = new Map(container.mounts.map((m) => [m.destination, m.source]));
+  const pathMap = {
+    '/app/data': byDest.get('/app/data') ?? join(unmountedDir, 'app-data'),
+    '/backup.db': byDest.get('/backup.db') ?? join(unmountedDir, 'backup.db'),
+    '/backup': byDest.get('/backup') ?? join(unmountedDir, 'backup'),
+    '/source': byDest.get('/source') ?? join(unmountedDir, 'source'),
+  };
+  const rewritten = inlineScript.replace(
+    /\\/app\\/data|\\/backup\\.db|\\/backup|\\/source/g,
+    (match) => pathMap[match] ?? match,
+  );
+  const res = spawnSync('/bin/sh', ['-ec', rewritten], {
+    cwd: process.cwd(),
+    env: process.env,
+    encoding: 'utf8',
+    stdio: ['ignore', 'inherit', 'inherit'],
+  });
+  if (res.error) throw res.error;
+  process.exit(res.status ?? 1);
+}
+
+if (sub === 'rm') {
+  const id = args[args.length - 1] ?? '';
+  delete state.containers[id];
+  saveState(state);
+  process.stdout.write(id + '\\n');
+  process.exit(0);
+}
+
+process.stderr.write('Unsupported docker args: ' + args.join(' ') + '\\n');
+process.exit(2);
+`,
+    'utf8',
+  );
+
+  const dockerWrapper = join(binDir, 'docker');
+  writeFileSync(
+    dockerWrapper,
+    `#!/bin/sh\nexec "${process.execPath}" "${dockerShimMjs}" "$@"\n`,
+    'utf8',
+  );
+  chmodSync(dockerWrapper, 0o755);
+
+  function execScript(
+    scriptPath: string,
+    scriptArgs: string[],
+    runOptions?: {
+      cwd?: string;
+      shell?: '/bin/sh' | 'bash';
+      failOn?: 'start' | 'exec';
+    },
+  ): { status: number; stdout: string; stderr: string } {
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      PATH: `${binDir}:${process.env.PATH ?? ''}`,
+      MOCK_SWARM_STATE: statePath,
+      MOCK_SWARM_UNMOUNTED: unmountedDir,
+      MOCK_SWARM_FAIL_ON: runOptions?.failOn ?? '',
+    };
+    try {
+      const stdout = execFileSync(
+        runOptions?.shell ?? '/bin/sh',
+        [scriptPath, ...scriptArgs],
+        {
+          cwd: runOptions?.cwd ?? directory,
+          env,
+          encoding: 'utf8',
+          stdio: 'pipe',
+        },
+      );
+      return { status: 0, stdout, stderr: '' };
+    } catch (error) {
+      const execErr = error as {
+        status?: number;
+        stdout?: string;
+        stderr?: string;
+      };
+      return {
+        status: execErr.status ?? 1,
+        stdout: String(execErr.stdout ?? ''),
+        stderr: String(execErr.stderr ?? ''),
+      };
+    }
+  }
+
+  return {
+    runBackup(runOptions) {
+      return execScript(backupScriptPath, [], runOptions);
+    },
+    runRestore(restoreSource, runOptions) {
+      return execScript(restoreScriptPath, [restoreSource], runOptions);
+    },
+    readState() {
+      return JSON.parse(readFileSync(statePath, 'utf8')) as SwarmMockState;
+    },
+  };
+}
+
 describe('Database initialization', () => {
   let testDb: TestDbHandle;
 
@@ -539,6 +1052,8 @@ describe('Database initialization', () => {
         226,
         227,
         228,
+        229,
+        230,
       ];
       expect(versions).toEqual(expectedVersions);
       expect(db.pragma('table_info(articles)')).toEqual(
@@ -722,7 +1237,8 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228,
+        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229,
+        230,
       ]);
       expect(db.pragma('table_info(feeds)')).toEqual(
         expect.arrayContaining([
@@ -827,7 +1343,8 @@ describe('Database initialization', () => {
 
       const defaultOut = dockerHarness.run();
       expect(defaultOut).toContain("integrity: 'ok'");
-      expect(defaultOut).toContain('schemaVersion: 228');
+      expect(defaultOut).toContain('schemaVersion: 230');
+      expect(defaultOut).toContain('schemaMigrationCount: 36');
       expect(defaultOut).toContain('savedArticles: 2');
       expect(dockerHarness.readInvocations().at(-1)).toMatchObject({
         containerName: 'feed-me-maybe',
@@ -837,7 +1354,8 @@ describe('Database initialization', () => {
 
       const healthyOut = dockerHarness.run(readonlySnapshot);
       expect(healthyOut).toContain("integrity: 'ok'");
-      expect(healthyOut).toContain('schemaVersion: 228');
+      expect(healthyOut).toContain('schemaVersion: 230');
+      expect(healthyOut).toContain('schemaMigrationCount: 36');
       expect(healthyOut).toContain('savedArticles: 2');
       expect(healthyOut).toContain(readonlySnapshot);
       expect(dockerHarness.readInvocations().at(-1)).toMatchObject({
@@ -846,6 +1364,32 @@ describe('Database initialization', () => {
         cmd: 'node',
       });
       expect(readdirSync(readonlyDir)).toEqual(['backup.db']);
+
+      const missingMigrationPath = join(directory, 'missing-migration.db');
+      copyFileSync(stagedPath, missingMigrationPath);
+      const missingMigrationDb = new Database(missingMigrationPath);
+      try {
+        missingMigrationDb
+          .prepare('DELETE FROM schema_migrations WHERE version IN (156, 223)')
+          .run();
+      } finally {
+        missingMigrationDb.close();
+      }
+      expect(() => dockerHarness.run(missingMigrationPath)).toThrow(
+        /schema_migrations verification failed/,
+      );
+
+      const emptyMigrationsPath = join(directory, 'empty-migrations.db');
+      copyFileSync(stagedPath, emptyMigrationsPath);
+      const emptyMigrationsDb = new Database(emptyMigrationsPath);
+      try {
+        emptyMigrationsDb.prepare('DELETE FROM schema_migrations').run();
+      } finally {
+        emptyMigrationsDb.close();
+      }
+      expect(() => dockerHarness.run(emptyMigrationsPath)).toThrow(
+        /schema_migrations verification failed/,
+      );
 
       const missingFtsPath = join(directory, 'missing-fts.db');
       copyFileSync(stagedPath, missingFtsPath);
@@ -1680,7 +2224,8 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228,
+        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229,
+        230,
       ]);
       expect(upgraded.pragma('integrity_check', { simple: true })).toBe('ok');
 
@@ -1899,7 +2444,8 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228,
+        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229,
+        230,
       ]);
       expect(
         secondStartup
@@ -2260,6 +2806,8 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
           226,
           227,
           228,
+          229,
+          230,
         ]);
 
         const insFeed = rawV16.prepare(
@@ -2381,7 +2929,8 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228,
+        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229,
+        230,
       ]);
       expect(
         db
@@ -2646,6 +3195,8 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
           226,
           227,
           228,
+          229,
+          230,
         ]);
 
         const now = Date.now();
@@ -2962,7 +3513,8 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
 
       const expectedVersions = [
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228,
+        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229,
+        230,
       ];
       expect(
         firstCombined
@@ -3393,6 +3945,289 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
     }
   });
 
+  it('preserves uncheckpointed .db-wal rows across documented Swarm offline backup and directory restore', () => {
+    const directory = mkdtempSync(join(tmpdir(), 'feed-swarm-wal-'));
+    try {
+      const liveDataDir = join(directory, 'live-data');
+      const backupWorkDir = join(directory, 'backup-work');
+      mkdirSync(liveDataDir, { recursive: true });
+      mkdirSync(backupWorkDir, { recursive: true });
+
+      const liveDbPath = join(liveDataDir, 'feed-me-maybe.db');
+      const liveDb = new Database(liveDbPath);
+      try {
+        liveDb.pragma('journal_mode = WAL');
+        liveDb.pragma('wal_autocheckpoint = 0');
+        liveDb.exec('CREATE TABLE items (id TEXT PRIMARY KEY, title TEXT);');
+        liveDb
+          .prepare('INSERT INTO items VALUES (?, ?)')
+          .run('row-1', 'Checkpointed row');
+        liveDb.pragma('wal_checkpoint(TRUNCATE)');
+        liveDb
+          .prepare('INSERT INTO items VALUES (?, ?)')
+          .run('row-2', 'Uncheckpointed WAL row 1');
+        liveDb
+          .prepare('INSERT INTO items VALUES (?, ?)')
+          .run('row-3', 'Uncheckpointed WAL row 2');
+
+        const harness = createSwarmDockerHarness(directory, {
+          dataDir: liveDataDir,
+          initialReplicas: 1,
+          taskMode: 'running',
+        });
+
+        const backupRes = harness.runBackup({ cwd: backupWorkDir });
+        expect(backupRes.status).toBe(0);
+
+        const backupDirs = readdirSync(join(backupWorkDir, 'backups'));
+        expect(backupDirs).toHaveLength(1);
+        const backupDir = join(backupWorkDir, 'backups', backupDirs[0]);
+        expect(readdirSync(backupDir)).toEqual(
+          expect.arrayContaining(['feed-me-maybe.db', 'feed-me-maybe.db-wal']),
+        );
+
+        liveDb.close();
+
+        // Simulate corrupt/stale database and sidecars before Swarm restore.
+        writeFileSync(join(liveDataDir, 'feed-me-maybe.db'), 'corrupt-db');
+        writeFileSync(join(liveDataDir, 'feed-me-maybe.db-wal'), 'stale-wal');
+        writeFileSync(join(liveDataDir, 'feed-me-maybe.db-shm'), 'stale-shm');
+
+        const restoreRes = harness.runRestore(backupDir);
+        expect(restoreRes.status).toBe(0);
+
+        const state = harness.readState();
+        expect(state.replicas).toBe(1);
+        expect(
+          Object.keys(state.containers).filter((id) =>
+            id.startsWith('helper-'),
+          ),
+        ).toEqual([]);
+        expect(state.chownCalls).toEqual([['-hR', '1000:1000', liveDataDir]]);
+
+        expect(readdirSync(liveDataDir).sort()).toEqual([
+          'feed-me-maybe.db',
+          'feed-me-maybe.db-wal',
+        ]);
+
+        const restored = new Database(liveDbPath, { readonly: true });
+        try {
+          expect(
+            restored.prepare('SELECT id, title FROM items ORDER BY id').all(),
+          ).toEqual([
+            { id: 'row-1', title: 'Checkpointed row' },
+            { id: 'row-2', title: 'Uncheckpointed WAL row 1' },
+            { id: 'row-3', title: 'Uncheckpointed WAL row 2' },
+          ]);
+        } finally {
+          restored.close();
+        }
+      } finally {
+        if (liveDb.open) {
+          liveDb.close();
+        }
+      }
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('clears stale WAL and SHM sidecars when restoring a standalone .db file via the documented Swarm script', () => {
+    const directory = mkdtempSync(join(tmpdir(), 'feed-swarm-standalone-'));
+    try {
+      const liveDataDir = join(directory, 'live-data');
+      mkdirSync(liveDataDir, { recursive: true });
+
+      const standaloneDbPath = join(directory, 'feed-me-maybe-20250101.db');
+      const standaloneDb = new Database(standaloneDbPath);
+      try {
+        standaloneDb.pragma('journal_mode = DELETE');
+        standaloneDb.exec(
+          'CREATE TABLE items (id TEXT PRIMARY KEY, title TEXT);',
+        );
+        standaloneDb
+          .prepare('INSERT INTO items VALUES (?, ?)')
+          .run('snap-1', 'Standalone snapshot row');
+      } finally {
+        standaloneDb.close();
+      }
+
+      // Populate live /app/data with stale WAL and SHM sidecars.
+      writeFileSync(join(liveDataDir, 'feed-me-maybe.db'), 'stale-db');
+      writeFileSync(join(liveDataDir, 'feed-me-maybe.db-wal'), 'stale-wal');
+      writeFileSync(join(liveDataDir, 'feed-me-maybe.db-shm'), 'stale-shm');
+
+      const harness = createSwarmDockerHarness(directory, {
+        dataDir: liveDataDir,
+        initialReplicas: 1,
+        taskMode: 'running',
+      });
+
+      const restoreRes = harness.runRestore(standaloneDbPath, {
+        shell: 'bash',
+      });
+      expect(restoreRes.status).toBe(0);
+
+      expect(readdirSync(liveDataDir)).toEqual(['feed-me-maybe.db']);
+      const restored = new Database(join(liveDataDir, 'feed-me-maybe.db'), {
+        readonly: true,
+      });
+      try {
+        expect(restored.prepare('SELECT id, title FROM items').all()).toEqual([
+          { id: 'snap-1', title: 'Standalone snapshot row' },
+        ]);
+      } finally {
+        restored.close();
+      }
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('recovers a stopped or crash-looping Swarm service from a stopped task container or service mount spec', () => {
+    const directory = mkdtempSync(join(tmpdir(), 'feed-swarm-deadlock-'));
+    try {
+      const snapshotPath = join(directory, 'snapshot.db');
+      const snapDb = new Database(snapshotPath);
+      try {
+        snapDb.pragma('journal_mode = DELETE');
+        snapDb.exec('CREATE TABLE items (id TEXT PRIMARY KEY, title TEXT);');
+        snapDb
+          .prepare('INSERT INTO items VALUES (?, ?)')
+          .run('recovered-1', 'Recovered row');
+      } finally {
+        snapDb.close();
+      }
+
+      const scenarios: Array<{
+        name: string;
+        taskMode: 'stopped' | 'none';
+        mountType: 'volume' | 'bind';
+      }> = [
+        { name: 'stopped-task', taskMode: 'stopped', mountType: 'volume' },
+        { name: 'service-spec-volume', taskMode: 'none', mountType: 'volume' },
+        { name: 'service-spec-bind', taskMode: 'none', mountType: 'bind' },
+      ];
+
+      for (const scenario of scenarios) {
+        const scenarioDir = join(directory, scenario.name);
+        const liveDataDir = join(scenarioDir, 'live-data');
+        mkdirSync(liveDataDir, { recursive: true });
+        writeFileSync(join(liveDataDir, 'feed-me-maybe.db'), 'corrupt-db');
+        writeFileSync(join(liveDataDir, 'feed-me-maybe.db-wal'), 'stale-wal');
+
+        const harness = createSwarmDockerHarness(scenarioDir, {
+          dataDir: liveDataDir,
+          initialReplicas: 0,
+          taskMode: scenario.taskMode,
+          mountType: scenario.mountType,
+        });
+
+        const restoreRes = harness.runRestore(snapshotPath);
+        expect(restoreRes.status).toBe(0);
+
+        const state = harness.readState();
+        expect(state.replicas).toBe(1);
+        expect(
+          Object.keys(state.containers).filter((id) =>
+            id.startsWith('helper-'),
+          ),
+        ).toEqual([]);
+
+        const restored = new Database(join(liveDataDir, 'feed-me-maybe.db'), {
+          readonly: true,
+        });
+        try {
+          expect(restored.prepare('SELECT id, title FROM items').all()).toEqual(
+            [{ id: 'recovered-1', title: 'Recovered row' }],
+          );
+        } finally {
+          restored.close();
+        }
+      }
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('removes helper container and restores initial replicas via EXIT trap when either Swarm script fails mid-run', () => {
+    const directory = mkdtempSync(join(tmpdir(), 'feed-swarm-trap-'));
+    try {
+      // 1. Mid-run failure in Swarm backup script after scaling to 0.
+      const backupScenarioDir = join(directory, 'backup-fail');
+      const backupDataDir = join(backupScenarioDir, 'live-data');
+      mkdirSync(backupDataDir, { recursive: true });
+      writeFileSync(join(backupDataDir, 'feed-me-maybe.db'), 'db-bytes');
+
+      const backupHarness = createSwarmDockerHarness(backupScenarioDir, {
+        dataDir: backupDataDir,
+        initialReplicas: 2,
+        taskMode: 'running',
+      });
+      const backupRes = backupHarness.runBackup({
+        cwd: backupScenarioDir,
+        failOn: 'exec',
+      });
+      expect(backupRes.status).not.toBe(0);
+
+      const backupState = backupHarness.readState();
+      expect(backupState.replicas).toBe(2);
+      expect(
+        Object.keys(backupState.containers).filter((id) =>
+          id.startsWith('helper-'),
+        ),
+      ).toEqual([]);
+      expect(backupState.history).toContainEqual([
+        'service',
+        'scale',
+        'srv-captain--feed=0',
+      ]);
+      expect(backupState.history).toContainEqual([
+        'service',
+        'scale',
+        'srv-captain--feed=2',
+      ]);
+
+      // 2. Mid-run failure in Swarm restore script after scaling to 0.
+      const restoreScenarioDir = join(directory, 'restore-fail');
+      const restoreDataDir = join(restoreScenarioDir, 'live-data');
+      mkdirSync(restoreDataDir, { recursive: true });
+      const snapshotPath = join(restoreScenarioDir, 'snapshot.db');
+      writeFileSync(snapshotPath, 'snapshot-bytes');
+
+      const restoreHarness = createSwarmDockerHarness(restoreScenarioDir, {
+        dataDir: restoreDataDir,
+        initialReplicas: 2,
+        taskMode: 'running',
+      });
+      const restoreRes = restoreHarness.runRestore(snapshotPath, {
+        cwd: restoreScenarioDir,
+        failOn: 'start',
+      });
+      expect(restoreRes.status).not.toBe(0);
+
+      const restoreState = restoreHarness.readState();
+      expect(restoreState.replicas).toBe(2);
+      expect(
+        Object.keys(restoreState.containers).filter((id) =>
+          id.startsWith('helper-'),
+        ),
+      ).toEqual([]);
+      expect(restoreState.history).toContainEqual([
+        'service',
+        'scale',
+        'srv-captain--feed=0',
+      ]);
+      expect(restoreState.history).toContainEqual([
+        'service',
+        'scale',
+        'srv-captain--feed=2',
+      ]);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it('upgrades a v13 schema database cleanly to include migration 222 columns', async () => {
     const upgradeDir = mkdtempSync(join(tmpdir(), 'feed-db-v13-upgrade-'));
     const v13DbPath = join(upgradeDir, 'legacy-v13.db');
@@ -3520,7 +4355,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
       .all();
     expect(afterUpgradeVersions).toEqual([
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
-      22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228,
+      22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229, 230,
     ]);
     const upgradedIndexes = db
       .prepare(
@@ -3698,7 +4533,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
         .all(),
     ).toEqual([
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
-      22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228,
+      22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229, 230,
     ]);
   });
 
@@ -4065,7 +4900,8 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228,
+        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229,
+        230,
       ]);
 
       expect(
@@ -4217,7 +5053,8 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228,
+        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229,
+        230,
       ]);
     } finally {
       closeDb();
@@ -4374,7 +5211,8 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
       const upgradedDb = getDb();
       const expectedUpgradedVersions = [
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228,
+        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229,
+        230,
       ];
 
       expect(
@@ -4665,5 +5503,484 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
       .pluck()
       .get() as string;
     expect(indexSql).toContain("'jev_process'");
+  });
+
+  it('executes migrations in ascending version order, rejects duplicates, and recovers interrupted upgrades', async () => {
+    const { getDb } = await import('./index');
+    const { initializeDatabase, runVersionedMigrations, sortMigrations } =
+      await import('./migrate');
+
+    // 1. Fresh DB inserts schema_migrations in strictly ascending rowid order
+    const freshHandle = createTestDb('feed-me-maybe-asc-migrations-');
+    try {
+      const byRowid = freshHandle.db
+        .prepare('SELECT version FROM schema_migrations ORDER BY rowid')
+        .pluck()
+        .all() as number[];
+      const byVersion = freshHandle.db
+        .prepare('SELECT version FROM schema_migrations ORDER BY version')
+        .pluck()
+        .all() as number[];
+      expect(byRowid).toEqual(byVersion);
+      expect(byRowid.indexOf(223)).toBeLessThan(byRowid.indexOf(224));
+      expect(byRowid.indexOf(156)).toBeLessThan(byRowid.indexOf(224));
+    } finally {
+      freshHandle.cleanup();
+    }
+
+    // 2. sortMigrations returns a sorted shallow copy and rejects duplicate versions
+    const unsorted = [
+      { version: 902, name: 'second', apply: () => {} },
+      { version: 901, name: 'first', apply: () => {} },
+    ];
+    const sorted = sortMigrations(unsorted);
+    expect(sorted.map((m) => m.version)).toEqual([901, 902]);
+    expect(unsorted.map((m) => m.version)).toEqual([902, 901]);
+    expect(() =>
+      sortMigrations([
+        { version: 901, name: 'a', apply: () => {} },
+        { version: 901, name: 'b', apply: () => {} },
+      ]),
+    ).toThrow(/Duplicate schema migration version: 901/);
+
+    // 3. runVersionedMigrations sorts out-of-order lists before applying
+    const appliedOrder: number[] = [];
+    const customHandle = createTestDb('feed-me-maybe-custom-migrations-');
+    try {
+      runVersionedMigrations([
+        {
+          version: 9002,
+          name: 'custom_second',
+          apply: () => {
+            appliedOrder.push(9002);
+          },
+        },
+        {
+          version: 9001,
+          name: 'custom_first',
+          apply: () => {
+            appliedOrder.push(9001);
+          },
+        },
+      ]);
+      expect(appliedOrder).toEqual([9001, 9002]);
+      expect(() =>
+        runVersionedMigrations([
+          { version: 9003, name: 'dup_a', apply: () => {} },
+          { version: 9003, name: 'dup_b', apply: () => {} },
+        ]),
+      ).toThrow(/Duplicate schema migration version: 9003/);
+    } finally {
+      customHandle.cleanup();
+    }
+
+    // 4. Interrupted upgrade with 224 present but 156..223 missing applies missing
+    //    lower-numbered migrations in ascending order without re-running 224
+    const db = getDb();
+    const v224Before = db
+      .prepare('SELECT applied_at FROM schema_migrations WHERE version = 224')
+      .get() as { applied_at: number };
+    db.prepare(
+      'DELETE FROM schema_migrations WHERE version IN (156, 162, 172, 222, 223)',
+    ).run();
+
+    initializeDatabase();
+
+    const restoredVersions = db
+      .prepare(
+        'SELECT version FROM schema_migrations WHERE version IN (156, 162, 172, 222, 223) ORDER BY rowid',
+      )
+      .pluck()
+      .all() as number[];
+    expect(restoredVersions).toEqual([156, 162, 172, 222, 223]);
+    const v224After = db
+      .prepare('SELECT applied_at FROM schema_migrations WHERE version = 224')
+      .get() as { applied_at: number };
+    expect(v224After.applied_at).toBe(v224Before.applied_at);
+  });
+
+  it('recreates idx_articles_state_watermark without updated_at when dropped after v226', async () => {
+    const { getDb } = await import('./index');
+    const { initializeDatabase } = await import('./migrate');
+    const db = getDb();
+
+    db.exec('DROP INDEX IF EXISTS idx_articles_state_watermark');
+    expect(
+      db
+        .prepare(
+          "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_articles_state_watermark'",
+        )
+        .get(),
+    ).toBeUndefined();
+
+    initializeDatabase();
+
+    const indexSql = db
+      .prepare(
+        "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_articles_state_watermark'",
+      )
+      .pluck()
+      .get() as string | undefined;
+    expect(indexSql).toBeDefined();
+    expect(indexSql).not.toMatch(/updated_at/i);
+    expect(indexSql).toContain('saved_at');
+  });
+
+  it('rolls back FTS5 trigger repair atomically when trigger recreation fails', async () => {
+    const { registerDbFunctions } = await import('./index');
+    const { repairPostV18MetadataAndSearchTitles } = await import('./migrate');
+    const memDb = new Database(':memory:');
+    try {
+      registerDbFunctions(memDb);
+      memDb.exec(`
+        CREATE TABLE article_ai_metadata (
+          id TEXT PRIMARY KEY,
+          article_id TEXT NOT NULL,
+          analysis_status TEXT NOT NULL DEFAULT 'ready',
+          summary TEXT DEFAULT '',
+          created_at INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE articles (
+          id TEXT PRIMARY KEY,
+          feed_id TEXT NOT NULL,
+          title TEXT DEFAULT '',
+          author TEXT DEFAULT '',
+          summary TEXT DEFAULT '',
+          content TEXT DEFAULT '',
+          categories TEXT DEFAULT ''
+        );
+        CREATE TABLE article_search_map (
+          fts_rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+          article_id TEXT NOT NULL UNIQUE
+        );
+        CREATE VIRTUAL TABLE article_search USING fts5(
+          article_id UNINDEXED,
+          title,
+          author,
+          summary,
+          content,
+          feed_title,
+          category
+        );
+        CREATE TRIGGER articles_search_after_insert
+        AFTER INSERT ON articles
+        BEGIN
+          SELECT 1;
+        END;
+        CREATE TRIGGER articles_search_after_update
+        AFTER UPDATE OF title ON articles
+        BEGIN
+          SELECT 2;
+        END;
+        CREATE TRIGGER articles_search_after_delete
+        AFTER DELETE ON articles
+        BEGIN
+          SELECT 3;
+        END;
+      `);
+
+      // feeds table is absent, so recreating feeds_search_after_update fails
+      // after the four DROP TRIGGER statements and three article triggers execute.
+      expect(() => repairPostV18MetadataAndSearchTitles(memDb)).toThrow(
+        /no such table:.*feeds/i,
+      );
+
+      const triggers = memDb
+        .prepare(
+          "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' ORDER BY name",
+        )
+        .all() as Array<{ name: string; sql: string }>;
+      expect(triggers.map((t) => t.name)).toEqual([
+        'articles_search_after_delete',
+        'articles_search_after_insert',
+        'articles_search_after_update',
+      ]);
+      expect(
+        triggers.find((t) => t.name === 'articles_search_after_insert')?.sql,
+      ).toContain('SELECT 1');
+    } finally {
+      memDb.close();
+    }
+  });
+
+  it('upgrades operational retention indexes via migration 229 and remains idempotent across restarts', async () => {
+    const { getDb } = await import('./index');
+    const { initializeDatabase } = await import('./migrate');
+    const db = getDb();
+
+    db.exec(`
+      DROP INDEX IF EXISTS idx_fetch_logs_prunable_created;
+      DROP INDEX IF EXISTS idx_fetch_logs_feed_success_completed;
+      DROP INDEX IF EXISTS idx_webhook_deliveries_completed;
+      CREATE INDEX idx_webhook_deliveries_completed
+        ON webhook_deliveries (completed_at);
+      DROP INDEX IF EXISTS idx_jobs_prunable_completed;
+      CREATE INDEX idx_jobs_prunable_completed
+        ON jobs (completed_at)
+        WHERE type IN ('feed_fetch', 'article_crawl', 'ai_process', 'webhook_deliver', 'jev_process') AND status IN ('completed', 'failed');
+      DELETE FROM schema_migrations WHERE version = 229;
+    `);
+
+    initializeDatabase();
+    // Second startup must remain idempotent
+    initializeDatabase();
+
+    expect(
+      db
+        .prepare(
+          'SELECT version, name FROM schema_migrations WHERE version = 229',
+        )
+        .get(),
+    ).toEqual({
+      version: 229,
+      name: 'operational_history_retention_indexes',
+    });
+
+    const getIndexSql = (name: string) =>
+      db
+        .prepare(
+          "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?",
+        )
+        .pluck()
+        .get(name) as string | undefined;
+
+    expect(getIndexSql('idx_fetch_logs_prunable_created')).toContain(
+      "status NOT IN ('pending', 'fetching')",
+    );
+    expect(getIndexSql('idx_fetch_logs_feed_success_completed')).toContain(
+      "status = 'success'",
+    );
+    expect(getIndexSql('idx_webhook_deliveries_completed')).toContain('CASE');
+    expect(getIndexSql('idx_webhook_deliveries_completed')).toContain(
+      "status IN ('delivered', 'failed')",
+    );
+    expect(getIndexSql('idx_jobs_prunable_completed')).toContain(
+      '(status, completed_at)',
+    );
+    expect(getIndexSql('idx_jobs_prunable_completed')).toContain(
+      "'jev_process'",
+    );
+  });
+
+  it('prunes operational history without full table scans before and after ANALYZE while preserving retention rules', async () => {
+    const { getDb } = await import('./index');
+    const { pruneOperationalHistory } = await import('#lib/server/logging.ts');
+    const db = getDb();
+    const now = 1_750_000_000_000;
+    const dayMs = 24 * 60 * 60 * 1000;
+    const fortyDaysAgo = now - 40 * dayMs;
+    const thirtyFiveDaysAgo = now - 35 * dayMs;
+    const thirtyOneDaysAgo = now - 31 * dayMs;
+
+    // Seed feeds, fetch logs (including same-ms tie-break by rowid), webhooks, deliveries (including NULL completed_at), articles, and jobs
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES ('ret-feed-1', 'https://ret-1.example/rss', 'Retention Feed 1', 1, ?, ?),
+              ('ret-feed-empty', 'https://ret-empty.example/rss', 'Empty Feed', 1, ?, ?)`,
+    ).run(fortyDaysAgo, fortyDaysAgo, fortyDaysAgo, fortyDaysAgo);
+
+    db.prepare(
+      `INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, completed_at, created_at)
+       VALUES ('ret-ffl-old-err', 'ret-feed-1', 'error', ?, ?, ?),
+              ('ret-ffl-old-ok-1', 'ret-feed-1', 'success', ?, ?, ?),
+              ('ret-ffl-newest-ok', 'ret-feed-1', 'success', ?, ?, ?),
+              ('ret-ffl-tie-newer-rowid', 'ret-feed-1', 'error', ?, ?, ?)`,
+    ).run(
+      fortyDaysAgo,
+      fortyDaysAgo,
+      fortyDaysAgo,
+      thirtyFiveDaysAgo,
+      thirtyFiveDaysAgo,
+      thirtyFiveDaysAgo,
+      thirtyOneDaysAgo,
+      thirtyOneDaysAgo,
+      thirtyOneDaysAgo,
+      thirtyOneDaysAgo,
+      thirtyOneDaysAgo,
+      thirtyOneDaysAgo,
+    );
+
+    db.prepare(
+      `INSERT INTO webhooks (id, url, name, events, enabled, created_at, updated_at)
+       VALUES ('ret-hook-1', 'https://ret-hook.example/wh', 'Retention Hook', '["article.saved"]', 1, ?, ?),
+              ('ret-hook-empty', 'https://ret-hook-empty.example/wh', 'Empty Hook', '["article.saved"]', 1, ?, ?)`,
+    ).run(fortyDaysAgo, fortyDaysAgo, fortyDaysAgo, fortyDaysAgo);
+
+    db.prepare(
+      `INSERT INTO webhook_deliveries (id, webhook_id, job_id, event_type, payload, status, attempts, max_attempts, completed_at, created_at, updated_at)
+       VALUES ('ret-wd-null-completed-old', 'ret-hook-1', NULL, 'article.saved', '{}', 'failed', 4, 4, NULL, ?, ?),
+              ('ret-wd-old-ok', 'ret-hook-1', NULL, 'article.saved', '{}', 'delivered', 1, 4, ?, ?, ?),
+              ('ret-wd-latest-ok', 'ret-hook-1', NULL, 'article.saved', '{}', 'delivered', 1, 4, ?, ?, ?),
+              ('ret-wd-latest-fail-null', 'ret-hook-1', NULL, 'article.saved', '{}', 'failed', 4, 4, NULL, ?, ?)`,
+    ).run(
+      fortyDaysAgo,
+      fortyDaysAgo,
+      thirtyFiveDaysAgo,
+      thirtyFiveDaysAgo,
+      thirtyFiveDaysAgo,
+      thirtyOneDaysAgo - 1000,
+      thirtyOneDaysAgo - 1000,
+      thirtyOneDaysAgo - 1000,
+      thirtyOneDaysAgo,
+      thirtyOneDaysAgo,
+    );
+
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, fetched_at, read, saved, jev_score, created_at, updated_at)
+       VALUES ('ret-art-1', 'ret-feed-1', 'https://ret-1.example/a1', 'Retention Article', 'Summary', '<p>Summary</p>', 'summary', ?, 0, 0, NULL, ?, ?)`,
+    ).run(fortyDaysAgo, fortyDaysAgo, fortyDaysAgo);
+
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, completed_at, created_at)
+       VALUES ('ret-job-old-fetch', 'feed_fetch', 'completed', '{"feedId":"ret-feed-1"}', '{}', ?, ?),
+              ('ret-job-crawl-tombstone', 'article_crawl', 'completed', '{"articleId":"ret-art-1"}', '{"upgraded":false}', ?, ?),
+              ('ret-job-jev-tombstone', 'jev_process', 'completed', '{"articleId":"ret-art-1","backfill":true}', '{"processed":1}', ?, ?)`,
+    ).run(
+      thirtyFiveDaysAgo,
+      thirtyFiveDaysAgo,
+      thirtyFiveDaysAgo,
+      thirtyFiveDaysAgo,
+      thirtyFiveDaysAgo,
+      thirtyFiveDaysAgo,
+    );
+
+    const origPrepare = db.prepare.bind(db);
+    const capturedSqls: string[] = [];
+    const prepSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      if (!sql.trim().startsWith('EXPLAIN')) {
+        capturedSqls.push(sql);
+      }
+      return origPrepare(sql);
+    }) as typeof db.prepare);
+
+    try {
+      pruneOperationalHistory(now);
+    } finally {
+      prepSpy.mockRestore();
+    }
+
+    // No UPDATE articles scan inside pruneOperationalHistory
+    expect(capturedSqls.some((sql) => /UPDATE\s+articles/i.test(sql))).toBe(
+      false,
+    );
+
+    const fflSql = capturedSqls.find((sql) =>
+      sql.includes('DELETE FROM feed_fetch_logs'),
+    );
+    const wdSql = capturedSqls.find((sql) =>
+      sql.includes('DELETE FROM webhook_deliveries'),
+    );
+    const jobsSql = capturedSqls.find((sql) =>
+      sql.includes('DELETE FROM jobs'),
+    );
+    expect(fflSql).toBeDefined();
+    expect(wdSql).toBeDefined();
+    expect(jobsSql).toBeDefined();
+
+    const cutoff = now - 30 * dayMs;
+    const assertIndexedPlans = () => {
+      const fflPlan = (
+        db.prepare(`EXPLAIN QUERY PLAN ${fflSql!}`).all(cutoff) as Array<{
+          detail: string;
+        }>
+      ).map((r) => r.detail);
+      expect(
+        fflPlan.some((d) => d.includes('idx_fetch_logs_prunable_created')),
+      ).toBe(true);
+      expect(
+        fflPlan.some((d) => d.includes('idx_fetch_logs_feed_created')),
+      ).toBe(true);
+      expect(
+        fflPlan.some((d) =>
+          d.includes('idx_fetch_logs_feed_success_completed'),
+        ),
+      ).toBe(true);
+      expect(
+        fflPlan.some((d) => /^SCAN (?:feed_fetch_logs|ffl)\b/.test(d)),
+      ).toBe(false);
+
+      const wdPlan = (
+        db.prepare(`EXPLAIN QUERY PLAN ${wdSql!}`).all(cutoff) as Array<{
+          detail: string;
+        }>
+      ).map((r) => r.detail);
+      expect(
+        wdPlan.some((d) => d.includes('idx_webhook_deliveries_completed')),
+      ).toBe(true);
+      expect(
+        wdPlan.some((d) => /^SCAN (?:webhook_deliveries|wd)\b/.test(d)),
+      ).toBe(false);
+
+      const jobsPlan = (
+        db.prepare(`EXPLAIN QUERY PLAN ${jobsSql!}`).all(cutoff) as Array<{
+          detail: string;
+        }>
+      ).map((r) => r.detail);
+      expect(
+        jobsPlan.some((d) => d.includes('idx_jobs_prunable_completed')),
+      ).toBe(true);
+      expect(jobsPlan.some((d) => /^SCAN jobs\b/.test(d))).toBe(false);
+    };
+
+    assertIndexedPlans();
+
+    // Seed realistic recent rows so ANALYZE reflects a populated database rather than a 2-row table
+    const insertRecentLog = db.prepare(
+      `INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, completed_at, created_at)
+       VALUES (?, 'ret-feed-1', 'success', ?, ?, ?)`,
+    );
+    const insertRecentDelivery = db.prepare(
+      `INSERT INTO webhook_deliveries (id, webhook_id, job_id, event_type, payload, status, attempts, max_attempts, completed_at, created_at, updated_at)
+       VALUES (?, 'ret-hook-1', NULL, 'article.saved', '{}', 'delivered', 1, 4, ?, ?, ?)`,
+    );
+    const insertRecentJob = db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, completed_at, created_at)
+       VALUES (?, 'feed_fetch', 'completed', '{"feedId":"ret-feed-1"}', '{}', ?, ?)`,
+    );
+    for (let i = 0; i < 60; i++) {
+      const ts = now - dayMs + i * 1_000;
+      insertRecentLog.run(`ret-recent-ffl-${i}`, ts, ts, ts);
+      insertRecentDelivery.run(`ret-recent-wd-${i}`, ts, ts, ts);
+      insertRecentJob.run(`ret-recent-job-${i}`, ts, ts);
+    }
+    db.exec('ANALYZE');
+    assertIndexedPlans();
+    db.exec(`
+      DELETE FROM feed_fetch_logs WHERE id LIKE 'ret-recent-ffl-%';
+      DELETE FROM webhook_deliveries WHERE id LIKE 'ret-recent-wd-%';
+      DELETE FROM jobs WHERE id LIKE 'ret-recent-job-%';
+    `);
+
+    // Retention rules verified:
+    // - feed_fetch_logs keeps newest overall by rowid DESC + newest success
+    expect(
+      db
+        .prepare(
+          "SELECT id FROM feed_fetch_logs WHERE feed_id = 'ret-feed-1' ORDER BY id",
+        )
+        .pluck()
+        .all(),
+    ).toEqual(['ret-ffl-newest-ok', 'ret-ffl-tie-newer-rowid']);
+
+    // - webhook_deliveries prunes old NULL completed_at row and old delivered row,
+    //   retains newest terminal (even with NULL completed_at) and newest delivered
+    expect(
+      db
+        .prepare(
+          "SELECT id FROM webhook_deliveries WHERE webhook_id = 'ret-hook-1' ORDER BY id",
+        )
+        .pluck()
+        .all(),
+    ).toEqual(['ret-wd-latest-fail-null', 'ret-wd-latest-ok']);
+
+    // - jobs prunes old feed_fetch while keeping article_crawl and jev_process tombstones
+    expect(
+      db
+        .prepare("SELECT id FROM jobs WHERE id LIKE 'ret-job-%' ORDER BY id")
+        .pluck()
+        .all(),
+    ).toEqual(['ret-job-crawl-tombstone', 'ret-job-jev-tombstone']);
   });
 });

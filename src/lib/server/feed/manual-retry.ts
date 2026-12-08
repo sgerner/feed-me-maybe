@@ -7,6 +7,7 @@ export type ManualRetryPostOptions = {
   maxLimit: number;
   allowFeedId?: boolean;
   ensureInitialized?: boolean;
+  beforeRetry?: () => Response | null | undefined;
   retry: (params: { limit: number; feedId?: string }) => number;
 };
 
@@ -16,6 +17,7 @@ export async function handleManualRetryPost({
   maxLimit,
   allowFeedId = false,
   ensureInitialized = false,
+  beforeRetry,
   retry,
 }: ManualRetryPostOptions): Promise<Response> {
   if (!locals.sessionId) {
@@ -70,6 +72,10 @@ export async function handleManualRetryPost({
 
   if (ensureInitialized) {
     ensureDatabaseInitialized();
+  }
+  const blockedResponse = beforeRetry?.();
+  if (blockedResponse) {
+    return blockedResponse;
   }
   const retried = retry({
     ...(feedId ? { feedId } : {}),

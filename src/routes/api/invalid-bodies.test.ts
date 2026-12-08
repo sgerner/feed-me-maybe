@@ -42,13 +42,17 @@ const routes: Array<[string, string, Handler]> = [
 
 describe('API routes with JSON object bodies', () => {
   let testDb: TestDbHandle;
+  const originalJevApiKey = process.env.JEV_API_KEY;
 
   beforeAll(() => {
+    process.env.JEV_API_KEY = 'test-jev-key';
     testDb = createTestDb('feed-me-maybe-invalid-bodies-');
   });
 
   afterAll(() => {
     testDb.cleanup();
+    if (originalJevApiKey === undefined) delete process.env.JEV_API_KEY;
+    else process.env.JEV_API_KEY = originalJevApiKey;
   });
 
   function send(

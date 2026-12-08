@@ -358,4 +358,135 @@ describe('POST /api/ai/test', () => {
       else process.env.APP_SECRET = previousSecret;
     }
   });
+
+  it('forwards model capability flags and expands probe token budget for reasoning models like deepseek/deepseek-r1 and o3-mini', async () => {
+    const { getProvider } = await import('#lib/server/ai/models-dev.ts');
+    vi.mocked(getProvider).mockImplementation((async (id: string) => {
+      if (id === 'openrouter') {
+        return {
+          id: 'openrouter',
+          name: 'OpenRouter',
+          baseUrl: 'https://openrouter.ai/api/v1',
+          requiredEnvVars: ['OPENROUTER_API_KEY'],
+          models: [
+            {
+              id: 'deepseek/deepseek-r1',
+              name: 'DeepSeek R1',
+              contextWindow: 128_000,
+              inputPrice: 0.55,
+              outputPrice: 2.19,
+              reasoning: true,
+              structuredOutput: true,
+              temperature: true,
+            },
+          ],
+        };
+      }
+      if (id === 'openai') {
+        return {
+          id: 'openai',
+          name: 'OpenAI',
+          baseUrl: 'https://api.openai.com/v1',
+          requiredEnvVars: ['OPENAI_API_KEY'],
+          models: [
+            {
+              id: 'o3-mini',
+              name: 'o3-mini',
+              contextWindow: 200_000,
+              inputPrice: 1.1,
+              outputPrice: 4.4,
+              reasoning: true,
+              structuredOutput: true,
+              temperature: false,
+            },
+          ],
+        };
+      }
+      return undefined;
+    }) as never);
+
+    const observedBodies: Array<Record<string, unknown>> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        const parsed = JSON.parse(String(init?.body)) as Record<
+          string,
+          unknown
+        >;
+        observedBodies.push(parsed);
+        const budget = Number(
+          parsed.max_completion_tokens ?? parsed.max_tokens ?? 0,
+        );
+        if (budget <= 64) {
+          return Response.json({
+            model: parsed.model,
+            choices: [
+              {
+                finish_reason: 'length',
+                message: {
+                  content: '',
+                  reasoning: 'Thinking about Ping...',
+                },
+              },
+            ],
+          });
+        }
+        return Response.json({
+          model: parsed.model,
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content: 'OK',
+                reasoning: 'Short thought.',
+              },
+            },
+          ],
+        });
+      }),
+    );
+
+    const r1Res = await postTest({
+      providerId: 'openrouter',
+      modelId: 'deepseek/deepseek-r1',
+      config: { OPENROUTER_API_KEY: 'sk-or-test-key' },
+      customBaseUrl: '',
+    });
+    expect(r1Res.status).toBe(200);
+    const r1Payload = await r1Res.json();
+    expect(r1Payload).toMatchObject({
+      ok: true,
+      status: 200,
+      model: 'deepseek/deepseek-r1',
+      error: null,
+    });
+    expect(observedBodies[0]).toMatchObject({
+      model: 'deepseek/deepseek-r1',
+      max_tokens: 1024,
+      reasoning: { effort: 'low' },
+    });
+    expect(observedBodies[0]).not.toHaveProperty('max_completion_tokens');
+
+    const o3Res = await postTest({
+      providerId: 'openai',
+      modelId: 'o3-mini',
+      config: { OPENAI_API_KEY: 'sk-openai-test-key' },
+      customBaseUrl: '',
+    });
+    expect(o3Res.status).toBe(200);
+    const o3Payload = await o3Res.json();
+    expect(o3Payload).toMatchObject({
+      ok: true,
+      status: 200,
+      model: 'o3-mini',
+      error: null,
+    });
+    expect(observedBodies[1]).toMatchObject({
+      model: 'o3-mini',
+      max_completion_tokens: 1024,
+      reasoning_effort: 'low',
+    });
+    expect(observedBodies[1]).not.toHaveProperty('max_tokens');
+    expect(observedBodies[1]).not.toHaveProperty('temperature');
+  });
 });

@@ -72,12 +72,36 @@ app name, replace `srv-captain--feed` below (see
 ```bash
 set -eu
 service=srv-captain--feed
+helper_id=''
+scaled_down=0
+initial_replicas=1
+cleanup() {
+  if [ -n "$helper_id" ]; then
+    docker rm -f "$helper_id" >/dev/null 2>&1 || true
+    helper_id=''
+  fi
+  if [ "$scaled_down" -eq 1 ]; then
+    docker service scale "${service}=${initial_replicas}" >/dev/null 2>&1 || true
+    scaled_down=0
+  fi
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
 
 # Prove this manager is the only ready, active node in the cluster.
 swarm_node=$(docker info --format '{{.Swarm.NodeID}}')
 test -n "$swarm_node"
 test "$(docker node ls -q | wc -l | tr -d '[:space:]')" = 1
 test "$(docker node inspect -f '{{.Status.State}} {{.Spec.Availability}} {{.ManagerStatus.Leader}}' "$swarm_node")" = 'ready active true'
+
+# Record the initial replica count before scaling down.
+initial_replicas=$(docker service inspect -f '{{if .Spec.Mode.Replicated}}{{.Spec.Mode.Replicated.Replicas}}{{end}}' "$service")
+case "$initial_replicas" in
+  ''|*[!0-9]*)
+    echo "Could not determine replicated replica count for $service" >&2
+    exit 1
+    ;;
+esac
 
 # Capture the one running task and confirm it is on this node.
 task_containers=$(docker ps --filter "label=com.docker.swarm.service.name=$service" --format '{{.ID}}')
@@ -95,6 +119,7 @@ mkdir -p "$backup_dir"
 helper_name="feed-data-helper-$$"
 helper_id=$(docker create --name "$helper_name" --volumes-from "$task_container" -v "$backup_dir:/backup" alpine sleep infinity)
 
+scaled_down=1
 docker service scale "${service}=0"
 test "$(docker info --format '{{.Swarm.NodeID}}')" = "$swarm_node"
 test "$(docker node ls -q | wc -l | tr -d '[:space:]')" = 1
@@ -105,7 +130,9 @@ test "$helper_data_mount" = "$task_data_mount"
 
 docker exec "$helper_id" sh -ec 'test -s /app/data/feed-me-maybe.db; cp -a /app/data/. /backup/'
 docker rm -f "$helper_id" >/dev/null
-docker service scale "${service}=1"
+helper_id=''
+docker service scale "${service}=${initial_replicas}"
+scaled_down=0
 ```
 
 ### Method 3: SQLite Online Backup (No Downtime)
@@ -267,38 +294,114 @@ docker start feed-me-maybe
 
 ### CapRover / Docker Swarm
 
-This offline restore supports a **single-node CapRover Swarm only**. The
-preflight proves this manager is the sole ready, active node, and that the
-captured task is on it. After scaling the service to zero, the local running
-container check is therefore cluster-wide. A helper is created from the
-captured task before it exits; restore proceeds only after its `/app/data`
-mount matches the captured task mount. Do not use this workflow on a
-multi-node cluster. Replace `srv-captain--feed` if the CapRover app name
-differs from `feed`.
+This offline restore supports a **single-node CapRover Swarm only**. Point
+`restore_source` (or pass it as `$1`) to either an offline file-copy backup
+directory (preserving any companion `feed-me-maybe.db-wal`) or a standalone
+`.db` snapshot from Method 3. The preflight proves this manager is the sole
+ready, active node, records the initial replica count, and resolves `/app/data`
+from the running task, a stopped task container, or the service's mount spec so
+recovery still works when the service is stopped or crash-looping. After scaling
+the service to zero, the local running container check is therefore
+cluster-wide, and restore proceeds only after the helper's `/app/data` mount
+matches the resolved mount. An exit trap removes any helper container and
+restores the prior replica count if a command fails mid-run. Do not use this
+workflow on a multi-node cluster. Replace `srv-captain--feed` if the CapRover
+app name differs from `feed`.
 
 ```bash
-# Capture and check the sole manager and its running task before scaling down.
+# Capture and check the sole manager and /app/data mount before scaling down.
 set -eu
 service=srv-captain--feed
+restore_source=${1:-"$(pwd)/backups/feed-me-maybe-20250101-120000"}
+helper_id=''
+scaled_down=0
+initial_replicas=1
+cleanup() {
+  if [ -n "$helper_id" ]; then
+    docker rm -f "$helper_id" >/dev/null 2>&1 || true
+    helper_id=''
+  fi
+  if [ "$scaled_down" -eq 1 ]; then
+    docker service scale "${service}=${initial_replicas}" >/dev/null 2>&1 || true
+    scaled_down=0
+  fi
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+# Accept either a backup directory or a standalone .db file.
+if [ -d "$restore_source" ]; then
+  restore_source=$(cd "$restore_source" && pwd)
+  test -s "$restore_source/feed-me-maybe.db"
+  restore_mount="${restore_source}:/source:ro"
+else
+  test -f "$restore_source"
+  test -s "$restore_source"
+  restore_dir=$(cd "$(dirname "$restore_source")" && pwd)
+  restore_source="${restore_dir}/$(basename "$restore_source")"
+  restore_mount="${restore_source}:/backup.db:ro"
+fi
+
+# Prove this manager is the only ready, active node in the cluster.
 swarm_node=$(docker info --format '{{.Swarm.NodeID}}')
 test -n "$swarm_node"
 test "$(docker node ls -q | wc -l | tr -d '[:space:]')" = 1
 test "$(docker node inspect -f '{{.Status.State}} {{.Spec.Availability}} {{.ManagerStatus.Leader}}' "$swarm_node")" = 'ready active true'
 
+# Record the initial replica count before scaling down.
+initial_replicas=$(docker service inspect -f '{{if .Spec.Mode.Replicated}}{{.Spec.Mode.Replicated.Replicas}}{{end}}' "$service")
+case "$initial_replicas" in
+  ''|*[!0-9]*)
+    echo "Could not determine replicated replica count for $service" >&2
+    exit 1
+    ;;
+esac
+
+# Resolve /app/data from a running task, a stopped task, or the service spec.
 task_containers=$(docker ps --filter "label=com.docker.swarm.service.name=$service" --format '{{.ID}}')
-test -n "$task_containers"
-test "$(printf '%s\n' "$task_containers" | wc -l | tr -d '[:space:]')" = 1
-task_container=$task_containers
-task_node=$(docker inspect -f '{{index .Config.Labels "com.docker.swarm.node.id"}}' "$task_container")
-test "$task_node" = "$swarm_node"
-task_data_mount=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/app/data"}}{{printf "%s|%s|%s|%t" .Type .Name .Source .RW}}{{end}}{{end}}' "$task_container")
-test -n "$task_data_mount"
+task_container=''
+if [ -n "$task_containers" ]; then
+  test "$(printf '%s\n' "$task_containers" | wc -l | tr -d '[:space:]')" = 1
+  task_container=$task_containers
+else
+  stopped_tasks=$(docker ps -a --filter "label=com.docker.swarm.service.name=$service" --format '{{.ID}}')
+  task_container=$(printf '%s\n' "$stopped_tasks" | head -n 1)
+fi
 
-restore_file="$(pwd)/feed-me-maybe-20250101.db"
-test -s "$restore_file"
 helper_name="feed-data-helper-$$"
-helper_id=$(docker create --name "$helper_name" --volumes-from "$task_container" -v "$restore_file:/backup.db:ro" alpine sleep infinity)
+if [ -n "$task_container" ]; then
+  task_node=$(docker inspect -f '{{index .Config.Labels "com.docker.swarm.node.id"}}' "$task_container")
+  test "$task_node" = "$swarm_node"
+  task_data_mount=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/app/data"}}{{printf "%s|%s|%s|%t" .Type .Name .Source .RW}}{{end}}{{end}}' "$task_container")
+  test -n "$task_data_mount"
+  helper_id=$(docker create --name "$helper_name" --volumes-from "$task_container" -v "$restore_mount" alpine sleep infinity)
+else
+  service_mount=$(docker service inspect -f '{{range .Spec.TaskTemplate.ContainerSpec.Mounts}}{{if eq .Target "/app/data"}}{{printf "%s|%s|%t" .Type .Source .ReadOnly}}{{end}}{{end}}' "$service")
+  test -n "$service_mount"
+  mount_type=${service_mount%%|*}
+  mount_rest=${service_mount#*|}
+  mount_source=${mount_rest%%|*}
+  mount_ro=${mount_rest#*|}
+  test -n "$mount_source"
+  test "$mount_ro" = false
+  case "$mount_type" in
+    volume)
+      volume_mountpoint=$(docker volume inspect -f '{{.Mountpoint}}' "$mount_source")
+      test -n "$volume_mountpoint"
+      task_data_mount="volume|${mount_source}|${volume_mountpoint}|true"
+      ;;
+    bind)
+      task_data_mount="bind||${mount_source}|true"
+      ;;
+    *)
+      echo "Unsupported /app/data mount type: $mount_type" >&2
+      exit 1
+      ;;
+  esac
+  helper_id=$(docker create --name "$helper_name" --mount "type=${mount_type},source=${mount_source},target=/app/data" -v "$restore_mount" alpine sleep infinity)
+fi
 
+scaled_down=1
 docker service scale "${service}=0"
 test "$(docker info --format '{{.Swarm.NodeID}}')" = "$swarm_node"
 test "$(docker node ls -q | wc -l | tr -d '[:space:]')" = 1
@@ -307,15 +410,31 @@ docker start "$helper_id" >/dev/null
 helper_data_mount=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/app/data"}}{{printf "%s|%s|%s|%t" .Type .Name .Source .RW}}{{end}}{{end}}' "$helper_id")
 test "$helper_data_mount" = "$task_data_mount"
 
-docker exec "$helper_id" sh -ec 'test -s /backup.db
-    mkdir -p /app/data
-    cp /backup.db /app/data/feed-me-maybe.db.restore
-    rm -f /app/data/feed-me-maybe.db-wal /app/data/feed-me-maybe.db-shm
-    mv /app/data/feed-me-maybe.db.restore /app/data/feed-me-maybe.db
+docker exec "$helper_id" sh -ec 'mkdir -p /app/data
+    if [ -d /source ]; then
+      test -s /source/feed-me-maybe.db
+      cp /source/feed-me-maybe.db /app/data/feed-me-maybe.db.restore
+      rm -f /app/data/feed-me-maybe.db-wal /app/data/feed-me-maybe.db-shm
+      mv /app/data/feed-me-maybe.db.restore /app/data/feed-me-maybe.db
+      if [ -f /source/feed-me-maybe.db-wal ]; then
+        cp /source/feed-me-maybe.db-wal /app/data/feed-me-maybe.db-wal
+      fi
+    else
+      test -s /backup.db
+      cp /backup.db /app/data/feed-me-maybe.db.restore
+      rm -f /app/data/feed-me-maybe.db-wal /app/data/feed-me-maybe.db-shm
+      mv /app/data/feed-me-maybe.db.restore /app/data/feed-me-maybe.db
+    fi
     chown -hR 1000:1000 /app/data'
 
 docker rm -f "$helper_id" >/dev/null
-docker service scale "${service}=1"
+helper_id=''
+if [ "$initial_replicas" -gt 0 ]; then
+  docker service scale "${service}=${initial_replicas}"
+else
+  docker service scale "${service}=1"
+fi
+scaled_down=0
 ```
 
 The database backup does not contain `APP_SECRET`. Back up `APP_SECRET`
@@ -579,9 +698,35 @@ docker exec -e BACKUP_DB="${BACKUP_DB:-/app/data/feed-me-maybe.db}" feed-me-mayb
     if (integrity !== 'ok') {
       throw new Error('SQLite integrity_check failed: ' + JSON.stringify(integrity));
     }
-    const schemaVersion =
-      db.prepare('SELECT MAX(version) AS version FROM schema_migrations').get()
-        ?.version ?? null;
+    const expectedMigrationVersions = [
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+      21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228,
+    ];
+    const schemaMigrationCount = db
+      .prepare('SELECT COUNT(*) AS count FROM schema_migrations')
+      .get().count;
+    const appliedMigrationVersions = db
+      .prepare('SELECT version FROM schema_migrations ORDER BY version')
+      .pluck()
+      .all();
+    const schemaVersion = appliedMigrationVersions.at(-1) ?? null;
+    const appliedVersionSet = new Set(appliedMigrationVersions);
+    const missingMigrations =
+      schemaVersion === null
+        ? expectedMigrationVersions
+        : expectedMigrationVersions.filter(
+            (version) => version <= schemaVersion && !appliedVersionSet.has(version),
+          );
+    if (
+      schemaMigrationCount === 0 ||
+      schemaMigrationCount !== appliedMigrationVersions.length ||
+      missingMigrations.length > 0
+    ) {
+      throw new Error(
+        'schema_migrations verification failed: ' +
+          JSON.stringify({ schemaVersion, schemaMigrationCount, missingMigrations }),
+      );
+    }
     const counts = Object.fromEntries(
       ['feeds', 'articles', 'sessions', 'article_search_map', 'article_search'].map((table) => [
         table,
@@ -756,7 +901,7 @@ docker exec -e BACKUP_DB="${BACKUP_DB:-/app/data/feed-me-maybe.db}" feed-me-mayb
       }
     }
     db.exec('COMMIT');
-    console.log({ dbPath, integrity, schemaVersion, ...counts, activeArticles, savedArticles, verifiedSecrets, matchToken: sampleToken, matchCount });
+    console.log({ dbPath, integrity, schemaVersion, schemaMigrationCount, ...counts, activeArticles, savedArticles, verifiedSecrets, matchToken: sampleToken, matchCount });
   } catch (error) {
     if (db.inTransaction) {
       db.exec('ROLLBACK');
