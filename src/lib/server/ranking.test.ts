@@ -1541,4 +1541,98 @@ describe('snapshot score watermarks on ranked continuation pages', () => {
     ).toBe(0);
     expect(getScoreHistoryWatermark(db)).toBe(watermarkBeforePrune);
   });
+
+  it('preserves feed_rank diversity positions and returns Page 2 saved bookmarks when clearing a feed mid-pagination', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { clearFeedArticles } = await import('./feed-management');
+    const { getServerStateRevision } = await import('./state-revision');
+    const { queryGlobalArticlePage } = await import('./ranking');
+    const db = getDb();
+    const snapshotAt = Date.now() - 5_000;
+    const feedId = 'clear-mid-pagination-feed';
+
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      feedId,
+      'https://clear-mid-pagination.example/rss',
+      'Clear Mid Pagination Feed',
+      snapshotAt - 10_000,
+      snapshotAt - 10_000,
+    );
+
+    const insertArticle = db.prepare(
+      `INSERT OR REPLACE INTO articles (
+         id, feed_id, url, title, heuristic_score, read, saved, hidden, published_at, fetched_at, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?, ?)`,
+    );
+
+    // At snapshotAt:
+    //   cp-1: score 90, feed_rank 1 -> effective 90.0 (Page 1)
+    //   cp-2: score 88, feed_rank 2 -> effective 85.5 (Page 1)
+    //   cp-3: score 86, feed_rank 3 -> effective 81.0 (Page 2, saved=1)
+    // If cp-1 & cp-2 were dropped from preWindowWhere after clearFeedArticles,
+    // cp-3 would jump to feed_rank 1 (effective 86.0 > cursor 85.5) and be skipped!
+    insertArticle.run(
+      'cp-1',
+      feedId,
+      'https://clear-mid-pagination.example/1',
+      'Story 1',
+      90,
+      0,
+      snapshotAt - 3_000,
+      snapshotAt - 3_000,
+      snapshotAt - 3_000,
+      snapshotAt - 3_000,
+    );
+    insertArticle.run(
+      'cp-2',
+      feedId,
+      'https://clear-mid-pagination.example/2',
+      'Story 2',
+      88,
+      0,
+      snapshotAt - 2_000,
+      snapshotAt - 2_000,
+      snapshotAt - 2_000,
+      snapshotAt - 2_000,
+    );
+    insertArticle.run(
+      'cp-3',
+      feedId,
+      'https://clear-mid-pagination.example/3',
+      'Saved Story 3',
+      86,
+      1,
+      snapshotAt - 1_000,
+      snapshotAt - 1_000,
+      snapshotAt - 1_000,
+      snapshotAt - 1_000,
+    );
+
+    const page1 = queryGlobalArticlePage<{ id: string }>(db, {
+      feedId,
+      sort: 'ranked',
+      unreadOnly: true,
+      snapshotAt,
+      limit: 2,
+    });
+    expect(page1.articles.map((a) => a.id)).toEqual(['cp-1', 'cp-2']);
+    expect(page1.hasMore).toBe(true);
+    expect(page1.nextCursor).toBeTruthy();
+
+    const clearResult = clearFeedArticles(feedId);
+    expect(clearResult).toEqual({ cleared: 2, preservedSaved: 1 });
+    expect(getServerStateRevision(db)).toBeGreaterThan(page1.snapshotRevision);
+
+    const page2 = queryGlobalArticlePage<{ id: string }>(db, {
+      feedId,
+      sort: 'ranked',
+      unreadOnly: true,
+      cursor: page1.nextCursor!,
+      limit: 2,
+    });
+    expect(page2.articles.map((a) => a.id)).toEqual(['cp-3']);
+    expect(page2.hasMore).toBe(false);
+  });
 });

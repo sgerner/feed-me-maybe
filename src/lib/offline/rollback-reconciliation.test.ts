@@ -1615,4 +1615,331 @@ describe('full-stack SQLite backup rollback & post-restore client reconciliation
 
     nowSpy.mockRestore();
   });
+
+  it('runs static/offline.js rollback recovery alongside an HTTP 409 conflict while preserving conflict reporting, and skips recovery on HTTP 401/403 auth blocks', async () => {
+    const offlineHtml = readFileSync(
+      resolve(process.cwd(), 'static/offline.html'),
+      'utf8',
+    );
+    const offlineScript = readFileSync(
+      resolve(process.cwd(), 'static/offline.js'),
+      'utf8',
+    );
+
+    const runFallbackScenario = async (otherStatus: 409 | 401 | 403) => {
+      const {
+        document: fallbackDoc,
+        Element,
+        HTMLElement,
+        HTMLAnchorElement,
+        HTMLInputElement,
+        Node,
+        DOMParser,
+      } = parseHTML(offlineHtml);
+      Object.defineProperty(fallbackDoc, 'cookie', {
+        configurable: true,
+        get: () => 'feed-me-maybe-csrf=csrf-token-1',
+      });
+      Object.defineProperty(fallbackDoc, 'visibilityState', {
+        configurable: true,
+        get: () => 'visible',
+      });
+
+      const idbStores: Record<string, Map<string, Record<string, unknown>>> = {
+        meta: new Map([
+          ['active-scope', { key: 'active-scope', value: 'admin' }],
+          [
+            'server-state-watermark:admin',
+            { key: 'server-state-watermark:admin', value: 2_000 },
+          ],
+        ]),
+        articles: new Map([
+          [
+            'admin:art-post-backup-bookmark',
+            {
+              key: 'admin:art-post-backup-bookmark',
+              scope: 'admin',
+              id: 'art-post-backup-bookmark',
+              url: 'https://example.com/art-post-backup-bookmark',
+              title: 'Post-backup Bookmark',
+              saved: true,
+              saved_at: 2_000,
+              syncedServerStateAt: 2_000,
+              cacheVersion: 'v1',
+              cachedAt: 2_000,
+              updatedAt: 2_000,
+            },
+          ],
+        ]),
+        digests: new Map(),
+        outbox: new Map([
+          [
+            'mut-404-save',
+            {
+              id: 'mut-404-save',
+              idempotencyKey: 'idem-404-save',
+              scope: 'admin',
+              articleId: 'art-missing-404',
+              type: 'save',
+              dedupeKey: 'art-missing-404:save',
+              sequence: 1,
+              queuedAt: 2_000,
+              attempts: 0,
+              nextAttemptAt: 0,
+              state: 'pending',
+            },
+          ],
+          [
+            'mut-other-status',
+            {
+              id: 'mut-other-status',
+              idempotencyKey: 'idem-other-status',
+              scope: 'admin',
+              articleId: 'art-other-status',
+              type: 'hide',
+              dedupeKey: 'art-other-status:hide',
+              sequence: 2,
+              queuedAt: 2_001,
+              attempts: 0,
+              nextAttemptAt: 0,
+              state: 'pending',
+            },
+          ],
+        ]),
+      };
+
+      const keyPaths: Record<string, string> = {
+        meta: 'key',
+        articles: 'key',
+        digests: 'key',
+        outbox: 'id',
+      };
+      const makeIdbReq = <T>(compute: () => T, track: () => () => void) => {
+        const done = track();
+        let handler: (() => void) | undefined;
+        const result = compute();
+        const req = {
+          result,
+          get onsuccess() {
+            return handler;
+          },
+          set onsuccess(fn: (() => void) | undefined) {
+            handler = fn;
+            if (typeof fn === 'function') {
+              queueMicrotask(() => {
+                fn();
+                done();
+              });
+            } else {
+              done();
+            }
+          },
+        };
+        queueMicrotask(() => {
+          if (!handler) done();
+        });
+        return req;
+      };
+      const fakeIndexedDB = {
+        open: () => {
+          const req: Record<string, unknown> = {
+            result: {
+              objectStoreNames: { contains: () => true },
+              transaction: () => {
+                let pending = 0;
+                let finished = false;
+                const tx: Record<string, unknown> = {};
+                const maybeComplete = () => {
+                  if (finished || pending > 0) return;
+                  finished = true;
+                  queueMicrotask(() => {
+                    if (typeof tx.oncomplete === 'function') tx.oncomplete();
+                  });
+                };
+                const track = () => {
+                  pending += 1;
+                  let released = false;
+                  return () => {
+                    if (released) return;
+                    released = true;
+                    pending -= 1;
+                    maybeComplete();
+                  };
+                };
+                tx.objectStore = (name: string) => {
+                  const s = idbStores[name]!;
+                  const kp = keyPaths[name]!;
+                  return {
+                    get: (k: string) => makeIdbReq(() => s.get(k), track),
+                    getAll: () =>
+                      makeIdbReq(() => Array.from(s.values()), track),
+                    put: (val: Record<string, unknown>) => {
+                      s.set(String(val[kp]), val);
+                      return makeIdbReq(() => val[kp], track);
+                    },
+                    delete: (k: string) => {
+                      s.delete(k);
+                      return makeIdbReq(() => undefined, track);
+                    },
+                  };
+                };
+                queueMicrotask(maybeComplete);
+                return tx;
+              },
+            },
+          };
+          queueMicrotask(() => {
+            if (typeof req.onsuccess === 'function') req.onsuccess();
+          });
+          return req;
+        },
+      };
+
+      let offlineArticlesFetches = 0;
+      const replayedRecoverySaves: string[] = [];
+      const mockFetch = async (
+        input: RequestInfo | URL,
+        init?: RequestInit,
+      ) => {
+        const url = String(input);
+        if (url === '/api/offline/articles') {
+          offlineArticlesFetches += 1;
+          return Response.json({
+            articles: [],
+            savedArticles: [],
+            savedArticleIds: [],
+            serverStateAt: 1_000,
+          });
+        }
+        if (url === '/api/interactions') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as {
+            articleId?: string;
+            type?: string;
+          };
+          if (body.articleId === 'art-missing-404') {
+            return Response.json({ error: 'Not found' }, { status: 404 });
+          }
+          if (body.articleId === 'art-other-status') {
+            return Response.json(
+              {
+                error:
+                  otherStatus === 409
+                    ? 'Article state version conflict'
+                    : 'Unauthorized',
+              },
+              { status: otherStatus },
+            );
+          }
+          if (
+            body.articleId === 'art-post-backup-bookmark' &&
+            body.type === 'save'
+          ) {
+            replayedRecoverySaves.push(body.articleId);
+            return Response.json({ ok: true, serverStateAt: 2_500 });
+          }
+        }
+        return Response.json({ ok: true });
+      };
+
+      const windowListeners = new Map<string, Array<() => void>>();
+      const fakeLocation = {
+        pathname: '/saved',
+        search: '',
+        hash: '',
+        origin: 'http://localhost',
+        reload: () => undefined,
+      };
+      const fakeWindow = {
+        location: fakeLocation,
+        addEventListener: (type: string, cb: () => void) => {
+          const list = windowListeners.get(type) ?? [];
+          list.push(cb);
+          windowListeners.set(type, list);
+        },
+      };
+      const fakeNavigator = { onLine: false };
+      const SafeURL = class extends URL {
+        constructor(input: string | URL, base?: string | URL) {
+          super(input, base ?? 'http://localhost');
+        }
+      };
+      const runOfflineScript = new Function(
+        'window',
+        'document',
+        'location',
+        'navigator',
+        'indexedDB',
+        'Element',
+        'HTMLElement',
+        'HTMLAnchorElement',
+        'HTMLInputElement',
+        'Node',
+        'DOMParser',
+        'URL',
+        'URLSearchParams',
+        'fetch',
+        'AbortSignal',
+        offlineScript,
+      );
+      runOfflineScript(
+        fakeWindow,
+        fallbackDoc,
+        fakeLocation,
+        fakeNavigator,
+        fakeIndexedDB,
+        Element,
+        HTMLElement,
+        HTMLAnchorElement,
+        HTMLInputElement,
+        Node,
+        DOMParser,
+        SafeURL,
+        URLSearchParams,
+        mockFetch,
+        AbortSignal,
+      );
+      await new Promise((r) => setTimeout(r, 25));
+
+      fakeNavigator.onLine = true;
+      for (const cb of windowListeners.get('online') ?? []) cb();
+      await new Promise((r) => setTimeout(r, 60));
+
+      return {
+        offlineArticlesFetches,
+        replayedRecoverySaves,
+        outbox: Array.from(idbStores.outbox.values()),
+        statusText: fallbackDoc.getElementById('status')?.textContent ?? '',
+      };
+    };
+
+    // 1. 404 save rollback + HTTP 409 conflict: fetches /api/offline/articles, replays post-backup save, and preserves conflict reporting
+    const conflictOutcome = await runFallbackScenario(409);
+    expect(conflictOutcome.offlineArticlesFetches).toBe(1);
+    expect(conflictOutcome.replayedRecoverySaves).toEqual([
+      'art-post-backup-bookmark',
+    ]);
+    expect(
+      conflictOutcome.outbox.find((item) => item.id === 'mut-other-status'),
+    ).toMatchObject({
+      state: 'conflict',
+      blockedStatus: 409,
+    });
+    expect(conflictOutcome.statusText).toContain(
+      'Some offline actions need attention. Reload online to review.',
+    );
+
+    // 2. 404 save rollback + HTTP 401 auth block: skips /api/offline/articles until sign-in
+    const auth401Outcome = await runFallbackScenario(401);
+    expect(auth401Outcome.offlineArticlesFetches).toBe(0);
+    expect(auth401Outcome.replayedRecoverySaves).toEqual([]);
+    expect(auth401Outcome.statusText).toContain('Session expired');
+
+    // 3. 404 save rollback + HTTP 403 auth block: skips /api/offline/articles
+    const auth403Outcome = await runFallbackScenario(403);
+    expect(auth403Outcome.offlineArticlesFetches).toBe(0);
+    expect(auth403Outcome.replayedRecoverySaves).toEqual([]);
+    expect(auth403Outcome.statusText).toContain(
+      'Some offline actions need attention. Reload online to review.',
+    );
+  });
 });

@@ -2447,5 +2447,212 @@ describe('/api/offline/articles', () => {
     expect(openedHidden?.boosted).toBe(0);
     expect(openedHidden?.hide_on_open).toBe(1);
     expect(typeof openedHidden?.state_changed_at).toBe('number');
+    expect(Number.isFinite(boostedSaved?.offline_rank_score)).toBe(true);
+    expect(Number.isFinite(openedHidden?.offline_rank_score)).toBe(true);
+  });
+
+  it('computes diversified offline_rank_score for saved unread articles and finite rankingScoreExpression on all GET and POST payloads', async () => {
+    const { GET, POST } = await import('./+server');
+    const db = testDb.db;
+    const now = Date.now();
+    const oldPublished = now - 10 * 24 * 60 * 60 * 1000;
+
+    const prolificFeedId = insertTestFeed(db, {
+      id: 'feed-prolific',
+      title: 'Prolific Feed',
+      enabled: true,
+    });
+    const disabledFeedId = insertTestFeed(db, {
+      id: 'feed-disabled-saved',
+      title: 'Paused Feed',
+      enabled: false,
+    });
+
+    const insertScored = (params: {
+      id: string;
+      feedId: string;
+      title: string;
+      score: number;
+      read?: number;
+      saved?: number;
+      savedAt?: number | null;
+      readAt?: number | null;
+      hidden?: number;
+      hiddenAt?: number | null;
+    }) => {
+      db.prepare(
+        `INSERT INTO articles (
+          id, feed_id, guid, url, title, summary, content,
+          published_at, fetched_at, created_at, updated_at,
+          read, read_at, saved, saved_at, hidden, hidden_at,
+          heuristic_score, combined_score
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        params.id,
+        params.feedId,
+        `guid-${params.id}`,
+        `https://example.com/${params.id}`,
+        params.title,
+        'Summary',
+        '<p>Body</p>',
+        oldPublished,
+        oldPublished,
+        now,
+        now,
+        params.read ?? 0,
+        params.readAt ?? null,
+        params.saved ?? 0,
+        params.savedAt ?? null,
+        params.hidden ?? 0,
+        params.hiddenAt ?? null,
+        params.score,
+        params.score,
+      );
+    };
+
+    // Prolific feed: top unsaved unread (90, feed_rank=1), saved unread (80, feed_rank=2, -2.5 penalty),
+    // second unsaved unread (70, feed_rank=3, -5.0 penalty)
+    insertScored({
+      id: 'unsaved-rank-1',
+      feedId: prolificFeedId,
+      title: 'Unsaved Rank 1',
+      score: 90,
+    });
+    insertScored({
+      id: 'saved-unread-rank-2',
+      feedId: prolificFeedId,
+      title: 'Saved Unread Rank 2',
+      score: 80,
+      saved: 1,
+      savedAt: now - 1000,
+    });
+    insertScored({
+      id: 'unsaved-rank-3',
+      feedId: prolificFeedId,
+      title: 'Unsaved Rank 3',
+      score: 70,
+    });
+    // Saved read article: should use non-diversified rankingScoreExpression
+    insertScored({
+      id: 'saved-read',
+      feedId: prolificFeedId,
+      title: 'Saved Read',
+      score: 85,
+      read: 1,
+      readAt: now - 2000,
+      saved: 1,
+      savedAt: now - 2000,
+    });
+    // Saved unread from disabled feed: excluded from unread stream, gets rankingScoreExpression
+    insertScored({
+      id: 'saved-disabled-feed',
+      feedId: disabledFeedId,
+      title: 'Saved Disabled Feed',
+      score: 60,
+      saved: 1,
+      savedAt: now - 3000,
+    });
+    // Unsaved read history item
+    insertScored({
+      id: 'history-item',
+      feedId: prolificFeedId,
+      title: 'History Item',
+      score: 55,
+      read: 1,
+      readAt: now - 500,
+    });
+    // Unsaved hidden recovery item
+    insertScored({
+      id: 'recovery-item',
+      feedId: prolificFeedId,
+      title: 'Recovery Item',
+      score: 40,
+      hidden: 1,
+      hiddenAt: now - 500,
+    });
+
+    const getRes = await GET({
+      locals: { sessionId: 'sess-rank-score' },
+    } as unknown as Parameters<typeof GET>[0]);
+    expect(getRes.status).toBe(200);
+    const getBody = (await getRes.json()) as {
+      articles: OfflineArticle[];
+      savedArticles: OfflineArticle[];
+      historyArticles: OfflineArticle[];
+      recoveryArticles: OfflineArticle[];
+    };
+
+    const allGetRows = [
+      ...getBody.articles,
+      ...getBody.savedArticles,
+      ...getBody.historyArticles,
+      ...getBody.recoveryArticles,
+    ];
+    expect(allGetRows.length).toBeGreaterThanOrEqual(7);
+    for (const row of allGetRows) {
+      expect(typeof row.offline_rank_score).toBe('number');
+      expect(Number.isFinite(row.offline_rank_score)).toBe(true);
+    }
+
+    // Saved unread must not be duplicated into payload.articles
+    expect(getBody.articles.map((a) => a.id)).toEqual([
+      'unsaved-rank-1',
+      'unsaved-rank-3',
+    ]);
+
+    const unsaved1 = getBody.articles.find((a) => a.id === 'unsaved-rank-1')!;
+    const savedUnread2 = getBody.savedArticles.find(
+      (a) => a.id === 'saved-unread-rank-2',
+    )!;
+    const unsaved3 = getBody.articles.find((a) => a.id === 'unsaved-rank-3')!;
+    const savedRead = getBody.savedArticles.find((a) => a.id === 'saved-read')!;
+    const savedDisabled = getBody.savedArticles.find(
+      (a) => a.id === 'saved-disabled-feed',
+    )!;
+
+    // Diversified penalty spacing: rank 1 -> 0, rank 2 -> -2.5, rank 3 -> -5.0
+    // Score diffs: (90 - 0) - (80 - 2.5) = 12.5, (80 - 2.5) - (70 - 5.0) = 12.5
+    expect(
+      (unsaved1.offline_rank_score as number) -
+        (savedUnread2.offline_rank_score as number),
+    ).toBeCloseTo(12.5, 5);
+    expect(
+      (savedUnread2.offline_rank_score as number) -
+        (unsaved3.offline_rank_score as number),
+    ).toBeCloseTo(12.5, 5);
+
+    // Saved read (85, no diversity penalty) vs unsaved1 (90, rank 1 => no diversity penalty): diff = 5.0
+    expect(
+      (unsaved1.offline_rank_score as number) -
+        (savedRead.offline_rank_score as number),
+    ).toBeCloseTo(5.0, 5);
+    // Saved disabled feed (60, no diversity penalty) vs unsaved1 (90, no penalty): diff = 30.0
+    expect(
+      (unsaved1.offline_rank_score as number) -
+        (savedDisabled.offline_rank_score as number),
+    ).toBeCloseTo(30.0, 5);
+
+    const postRes = await POST({
+      locals: { sessionId: 'sess-rank-score' },
+      request: new Request('http://localhost/api/offline/articles', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ids: ['unsaved-rank-1', 'saved-read', 'saved-disabled-feed'],
+        }),
+      }),
+    } as never);
+    expect(postRes.status).toBe(200);
+    const postBody = (await postRes.json()) as { articles: OfflineArticle[] };
+    expect(postBody.articles).toHaveLength(3);
+    for (const row of postBody.articles) {
+      expect(typeof row.offline_rank_score).toBe('number');
+      expect(Number.isFinite(row.offline_rank_score)).toBe(true);
+    }
+    const postById = new Map(postBody.articles.map((a) => [a.id, a]));
+    expect(
+      (postById.get('unsaved-rank-1')!.offline_rank_score as number) -
+        (postById.get('saved-read')!.offline_rank_score as number),
+    ).toBeCloseTo(5.0, 5);
   });
 });

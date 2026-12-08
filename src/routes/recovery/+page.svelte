@@ -338,9 +338,10 @@
       scrollSnapshotTimer = null;
     }
     if (loading || offlineFallback) return;
-    const domScroll = scrollContainerEl
-      ? Math.max(0, Math.round(scrollContainerEl.scrollTop))
-      : lastKnownScrollTop;
+    const domScroll =
+      !restoringRecoveryScroll && scrollContainerEl
+        ? Math.max(0, Math.round(scrollContainerEl.scrollTop))
+        : lastKnownScrollTop;
     lastKnownScrollTop = domScroll;
     writeRecoverySnapshot(domScroll, awaitingReaderReturn);
   }
@@ -1135,27 +1136,61 @@
     });
   }
 
+  async function openRecoveryCachedArticle(article: RecoveryArticle) {
+    if (!openCachedArticle) {
+      addToast('Could not open article offline', 'error');
+      return;
+    }
+    const cached =
+      article.cached ??
+      (await getCachedArticles(offlineScope())
+        .then((list) => list.find((item) => item.id === article.id))
+        .catch(() => undefined));
+    await openCachedArticle(
+      cached ??
+        toOfflineCacheArticle(article, [...feeds, ...layoutFeedMetadata()]),
+      { origin: recoverySource },
+    );
+  }
+
   async function navigateToRecoveryReader(article: RecoveryArticle) {
+    const container =
+      scrollContainerEl ??
+      document.querySelector<HTMLElement>('#main-content, main');
+    scrollContainerEl = container;
     flushRecoverySnapshot(true);
     const writtenQueue = writeRecoveryReaderQueue();
     if ((offlineFallback || navigator.onLine === false) && openCachedArticle) {
-      const cached =
-        article.cached ??
-        (await getCachedArticles(offlineScope())
-          .then((list) => list.find((item) => item.id === article.id))
-          .catch(() => undefined));
-      await openCachedArticle(
-        cached ??
-          toOfflineCacheArticle(article, [...feeds, ...layoutFeedMetadata()]),
-        { origin: recoverySource },
-      );
+      await openRecoveryCachedArticle(article);
       return;
     }
-    await goto(
-      recoveryArticleHref(article.id, {
-        queued: canSkipServerNeighbors(writtenQueue, article.id),
-      }),
-    );
+    const previousScrollTop = container?.scrollTop ?? 0;
+    const previousScrollLeft = container?.scrollLeft ?? 0;
+    restoringRecoveryScroll = true;
+    if (container) {
+      container.scrollTop = 0;
+      container.scrollLeft = 0;
+    }
+    await tick();
+    try {
+      await goto(
+        recoveryArticleHref(article.id, {
+          queued: canSkipServerNeighbors(writtenQueue, article.id),
+        }),
+      );
+    } catch (err) {
+      console.error('Failed to navigate to recovery article', err);
+      if (container) {
+        container.scrollTop = previousScrollTop;
+        container.scrollLeft = previousScrollLeft;
+      }
+      lastKnownScrollTop = Math.max(0, Math.round(previousScrollTop));
+      restoringRecoveryScroll = false;
+      writeRecoverySnapshot(previousScrollTop, false);
+      await openRecoveryCachedArticle(article);
+    } finally {
+      restoringRecoveryScroll = false;
+    }
   }
 
   async function openRecoveryArticle(

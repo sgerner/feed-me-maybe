@@ -370,6 +370,105 @@
       : null;
   }
 
+  const openDatabaseBlockedTimeoutMs = 5_000;
+
+  /**
+   * @param {unknown} error
+   * @returns {boolean}
+   */
+  function isInvalidStateError(error) {
+    return (
+      typeof error === 'object' &&
+      error !== null &&
+      'name' in error &&
+      /** @type {{ name?: unknown }} */ (error).name === 'InvalidStateError'
+    );
+  }
+
+  /**
+   * @param {IDBDatabase | null | undefined} database
+   */
+  function clearActiveDatabase(database) {
+    if (!database || activeDatabase === database) {
+      activeDatabase = null;
+    }
+    if (database && typeof database.close === 'function') {
+      try {
+        database.close();
+      } catch {
+        // Ignore close errors on broken database handles.
+      }
+    }
+  }
+
+  /**
+   * @template T
+   * @param {IDBDatabase} database
+   * @param {string | string[]} storeNames
+   * @param {IDBTransactionMode} mode
+   * @param {(tx: IDBTransaction) => (() => T) | void} setup
+   * @param {{ onError?: (error: unknown) => T }} [options]
+   * @returns {Promise<T>}
+   */
+  function runDatabaseTransaction(database, storeNames, mode, setup, options) {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      /**
+       * @param {T} value
+       */
+      const settleResolve = (value) => {
+        if (settled) return;
+        settled = true;
+        resolve(value);
+      };
+      /**
+       * @param {unknown} error
+       */
+      const settleFailure = (error) => {
+        if (settled) return;
+        settled = true;
+        if (isInvalidStateError(error)) {
+          clearActiveDatabase(database);
+        }
+        if (options && typeof options.onError === 'function') {
+          resolve(options.onError(error));
+          return;
+        }
+        reject(error);
+      };
+
+      /** @type {IDBTransaction} */
+      let tx;
+      /** @type {(() => T) | void} */
+      let readResult;
+      try {
+        tx = database.transaction(storeNames, mode);
+        readResult = setup(tx);
+      } catch (error) {
+        settleFailure(error);
+        return;
+      }
+
+      tx.oncomplete = () => {
+        try {
+          const value =
+            typeof readResult === 'function'
+              ? readResult()
+              : /** @type {T} */ (undefined);
+          settleResolve(value);
+        } catch (error) {
+          settleFailure(error);
+        }
+      };
+      tx.onerror = () => {
+        settleFailure(tx.error || new Error('IndexedDB transaction failed'));
+      };
+      tx.onabort = () => {
+        settleFailure(tx.error || new Error('IndexedDB transaction aborted'));
+      };
+    });
+  }
+
   /** @type {Map<string, Promise<void>>} */
   const outboxLockQueues = new Map();
 
@@ -381,7 +480,7 @@
    */
   function withOutboxLock(scope, fn) {
     if (!scope) {
-      return fn();
+      return Promise.resolve().then(fn);
     }
     const runSerialized = () => {
       const previous = outboxLockQueues.get(scope) || Promise.resolve();
@@ -463,23 +562,20 @@
     scope,
     retryUnauthorized = false,
   ) {
-    return withOutboxLock(
-      scope,
-      () =>
-        new Promise((resolve) => {
-          if (
-            !database ||
-            !scope ||
-            !database.objectStoreNames.contains('outbox')
-          ) {
-            resolve(0);
-            return;
-          }
-          const hasMeta = database.objectStoreNames.contains('meta');
-          const tx = database.transaction(
-            hasMeta ? ['meta', 'outbox'] : 'outbox',
-            'readwrite',
-          );
+    return withOutboxLock(scope, () => {
+      if (
+        !database ||
+        !scope ||
+        !database.objectStoreNames.contains('outbox')
+      ) {
+        return Promise.resolve(0);
+      }
+      const hasMeta = database.objectStoreNames.contains('meta');
+      return runDatabaseTransaction(
+        database,
+        hasMeta ? ['meta', 'outbox'] : 'outbox',
+        'readwrite',
+        (tx) => {
           const store = tx.objectStore('outbox');
           let pendingCount = 0;
           /**
@@ -544,10 +640,11 @@
             );
             req.onsuccess = () => processItems(req);
           }
-          tx.oncomplete = () => resolve(pendingCount);
-          tx.onerror = () => resolve(0);
-        }),
-    );
+          return () => pendingCount;
+        },
+        { onError: () => 0 },
+      );
+    });
   }
 
   /**
@@ -706,128 +803,135 @@
       return Promise.resolve(false);
     }
 
-    return new Promise((resolve) => {
-      let rollbackDetected = false;
-      const tx = database.transaction('meta', 'readwrite');
-      const metaStore = tx.objectStore('meta');
-      const scopeReq = /** @type {IDBRequest<OfflineMetaEntry | undefined>} */ (
-        metaStore.get('active-scope')
-      );
-      scopeReq.onsuccess = () => {
-        if (!isMetaScopeMatching(scopeReq.result, scope)) {
-          if (activeScope === scope) activeScope = null;
-          return;
-        }
-        const watermarkKey = `server-state-at:${scope}`;
-        const lineageKey = `server-state-lineage:${scope}`;
-        const revisionKey = `server-state-revision:${scope}`;
-        const anchorKey = `server-state-anchor:${scope}`;
-        const save404Key = `save-404-rollback:${scope}`;
-        const restoredAtKey = `rollback-restored-at:${scope}`;
-        const allMetaReq = /** @type {IDBRequest<OfflineMetaEntry[]>} */ (
-          metaStore.getAll()
-        );
-        allMetaReq.onsuccess = () => {
-          /** @type {Map<string, OfflineMetaEntry['value']>} */
-          const byKey = new Map();
-          for (const entry of allMetaReq.result || []) {
-            byKey.set(entry.key, entry.value);
+    return runDatabaseTransaction(
+      database,
+      'meta',
+      'readwrite',
+      (tx) => {
+        let rollbackDetected = false;
+        const metaStore = tx.objectStore('meta');
+        const scopeReq =
+          /** @type {IDBRequest<OfflineMetaEntry | undefined>} */ (
+            metaStore.get('active-scope')
+          );
+        scopeReq.onsuccess = () => {
+          if (!isMetaScopeMatching(scopeReq.result, scope)) {
+            if (activeScope === scope) activeScope = null;
+            return;
           }
-          const rawStoredWm = byKey.get(watermarkKey);
-          const storedWatermark =
-            typeof rawStoredWm === 'number' && Number.isFinite(rawStoredWm)
-              ? rawStoredWm
-              : null;
-          const storedLineage = normalizeMetaString(byKey.get(lineageKey));
-          const storedRevision = normalizeMetaRevision(byKey.get(revisionKey));
-          const storedAnchor = normalizeMetaString(byKey.get(anchorKey));
-
-          const observedPreWrite = prevWatermark ?? nextWatermark;
-          const watermarkRegressed =
-            observedPreWrite !== null &&
-            storedWatermark !== null &&
-            observedPreWrite < storedWatermark;
-          const lineageChanged =
-            storedLineage !== null &&
-            incomingLineage !== null &&
-            storedLineage !== incomingLineage &&
-            (storedWatermark !== null ||
-              storedRevision !== null ||
-              storedAnchor !== null);
-          const sameLineageRevisionRegressed =
-            observedPreRevision !== null &&
-            storedRevision !== null &&
-            observedPreRevision < storedRevision &&
-            (!storedLineage ||
-              !incomingLineage ||
-              storedLineage === incomingLineage);
-          const missingHistoryAnchor =
-            anchorPresent === false ||
-            (storedAnchor !== null &&
-              ((hasPrevAnchorField && prevAnchor === null) ||
-                (!hasPrevAnchorField &&
-                  hasNextAnchorField &&
-                  nextAnchor === null)));
-
-          rollbackDetected =
-            watermarkRegressed ||
-            lineageChanged ||
-            sameLineageRevisionRegressed ||
-            missingHistoryAnchor;
-          if (rollbackDetected) {
-            metaStore.put({ key: save404Key, value: 1 });
-            if (watermarkRegressed && observedPreWrite !== null) {
-              const existingRestored = byKey.get(restoredAtKey);
-              const nextRestored =
-                typeof existingRestored === 'number' &&
-                Number.isFinite(existingRestored) &&
-                existingRestored >= 0
-                  ? Math.min(existingRestored, observedPreWrite)
-                  : observedPreWrite;
-              metaStore.put({ key: restoredAtKey, value: nextRestored });
+          const watermarkKey = `server-state-at:${scope}`;
+          const lineageKey = `server-state-lineage:${scope}`;
+          const revisionKey = `server-state-revision:${scope}`;
+          const anchorKey = `server-state-anchor:${scope}`;
+          const save404Key = `save-404-rollback:${scope}`;
+          const restoredAtKey = `rollback-restored-at:${scope}`;
+          const allMetaReq = /** @type {IDBRequest<OfflineMetaEntry[]>} */ (
+            metaStore.getAll()
+          );
+          allMetaReq.onsuccess = () => {
+            /** @type {Map<string, OfflineMetaEntry['value']>} */
+            const byKey = new Map();
+            for (const entry of allMetaReq.result || []) {
+              byKey.set(entry.key, entry.value);
             }
-          }
-          if (
-            nextWatermark !== null &&
-            (rollbackDetected ||
-              storedWatermark === null ||
-              nextWatermark > storedWatermark)
-          ) {
-            metaStore.put({ key: watermarkKey, value: nextWatermark });
-          }
-          if (incomingLineage !== null) {
-            metaStore.put({ key: lineageKey, value: incomingLineage });
-          }
-          if (
-            nextRevision !== null &&
-            (rollbackDetected ||
-              storedRevision === null ||
-              nextRevision > storedRevision)
-          ) {
-            metaStore.put({ key: revisionKey, value: nextRevision });
-          }
-          const canAdvanceAnchor =
-            rollbackDetected ||
-            storedAnchor === null ||
-            anchorPresent === true ||
-            prevAnchor === storedAnchor ||
-            nextAnchor === storedAnchor;
-          if (canAdvanceAnchor) {
-            if (nextAnchor !== null) {
-              metaStore.put({ key: anchorKey, value: nextAnchor });
-            } else if (
-              rollbackDetected &&
-              hasNextAnchorField &&
-              storedAnchor !== null
+            const rawStoredWm = byKey.get(watermarkKey);
+            const storedWatermark =
+              typeof rawStoredWm === 'number' && Number.isFinite(rawStoredWm)
+                ? rawStoredWm
+                : null;
+            const storedLineage = normalizeMetaString(byKey.get(lineageKey));
+            const storedRevision = normalizeMetaRevision(
+              byKey.get(revisionKey),
+            );
+            const storedAnchor = normalizeMetaString(byKey.get(anchorKey));
+
+            const observedPreWrite = prevWatermark ?? nextWatermark;
+            const watermarkRegressed =
+              observedPreWrite !== null &&
+              storedWatermark !== null &&
+              observedPreWrite < storedWatermark;
+            const lineageChanged =
+              storedLineage !== null &&
+              incomingLineage !== null &&
+              storedLineage !== incomingLineage &&
+              (storedWatermark !== null ||
+                storedRevision !== null ||
+                storedAnchor !== null);
+            const sameLineageRevisionRegressed =
+              observedPreRevision !== null &&
+              storedRevision !== null &&
+              observedPreRevision < storedRevision &&
+              (!storedLineage ||
+                !incomingLineage ||
+                storedLineage === incomingLineage);
+            const missingHistoryAnchor =
+              anchorPresent === false ||
+              (storedAnchor !== null &&
+                ((hasPrevAnchorField && prevAnchor === null) ||
+                  (!hasPrevAnchorField &&
+                    hasNextAnchorField &&
+                    nextAnchor === null)));
+
+            rollbackDetected =
+              watermarkRegressed ||
+              lineageChanged ||
+              sameLineageRevisionRegressed ||
+              missingHistoryAnchor;
+            if (rollbackDetected) {
+              metaStore.put({ key: save404Key, value: 1 });
+              if (watermarkRegressed && observedPreWrite !== null) {
+                const existingRestored = byKey.get(restoredAtKey);
+                const nextRestored =
+                  typeof existingRestored === 'number' &&
+                  Number.isFinite(existingRestored) &&
+                  existingRestored >= 0
+                    ? Math.min(existingRestored, observedPreWrite)
+                    : observedPreWrite;
+                metaStore.put({ key: restoredAtKey, value: nextRestored });
+              }
+            }
+            if (
+              nextWatermark !== null &&
+              (rollbackDetected ||
+                storedWatermark === null ||
+                nextWatermark > storedWatermark)
             ) {
-              metaStore.put({ key: anchorKey, value: '' });
+              metaStore.put({ key: watermarkKey, value: nextWatermark });
             }
-          }
+            if (incomingLineage !== null) {
+              metaStore.put({ key: lineageKey, value: incomingLineage });
+            }
+            if (
+              nextRevision !== null &&
+              (rollbackDetected ||
+                storedRevision === null ||
+                nextRevision > storedRevision)
+            ) {
+              metaStore.put({ key: revisionKey, value: nextRevision });
+            }
+            const canAdvanceAnchor =
+              rollbackDetected ||
+              storedAnchor === null ||
+              anchorPresent === true ||
+              prevAnchor === storedAnchor ||
+              nextAnchor === storedAnchor;
+            if (canAdvanceAnchor) {
+              if (nextAnchor !== null) {
+                metaStore.put({ key: anchorKey, value: nextAnchor });
+              } else if (
+                rollbackDetected &&
+                hasNextAnchorField &&
+                storedAnchor !== null
+              ) {
+                metaStore.put({ key: anchorKey, value: '' });
+              }
+            }
+          };
         };
-      };
-      tx.oncomplete = () => resolve(rollbackDetected);
-      tx.onerror = () => resolve(false);
-    });
+        return () => rollbackDetected;
+      },
+      { onError: () => false },
+    );
   }
 
   /**
@@ -844,15 +948,18 @@
       return false;
     }
     /** @type {string | null} */
-    const storedAnchor = await new Promise((resolve) => {
-      const tx = database.transaction('meta', 'readonly');
-      const req = /** @type {IDBRequest<OfflineMetaEntry | undefined>} */ (
-        tx.objectStore('meta').get(`server-state-anchor:${scope}`)
-      );
-      tx.oncomplete = () =>
-        resolve(normalizeMetaString(req.result && req.result.value));
-      tx.onerror = () => resolve(null);
-    });
+    const storedAnchor = await runDatabaseTransaction(
+      database,
+      'meta',
+      'readonly',
+      (tx) => {
+        const req = /** @type {IDBRequest<OfflineMetaEntry | undefined>} */ (
+          tx.objectStore('meta').get(`server-state-anchor:${scope}`)
+        );
+        return () => normalizeMetaString(req.result && req.result.value);
+      },
+      { onError: () => null },
+    );
 
     /** @type {Response} */
     let response;
@@ -918,224 +1025,234 @@
     const hasIncomingAnchorField = 'stateHistoryAnchor' in snapshot;
     const incomingAnchor = normalizeMetaString(snapshot.stateHistoryAnchor);
 
-    return new Promise((resolve) => {
-      let queuedAny = false;
-      const tx = database.transaction(
-        ['meta', 'articles', 'outbox'],
-        'readwrite',
-      );
-      const metaStore = tx.objectStore('meta');
-      const articleStore = tx.objectStore('articles');
-      const outboxStore = tx.objectStore('outbox');
-      const scopeReq = /** @type {IDBRequest<OfflineMetaEntry | undefined>} */ (
-        metaStore.get('active-scope')
-      );
-      scopeReq.onsuccess = () => {
-        if (!isMetaScopeMatching(scopeReq.result, scope)) {
-          if (activeScope === scope) activeScope = null;
-          return;
-        }
-        const metaReq = /** @type {IDBRequest<OfflineMetaEntry[]>} */ (
-          metaStore.getAll()
-        );
-        const artReq = /** @type {IDBRequest<CachedArticle[]>} */ (
-          articleStore.getAll()
-        );
-        const outboxReq = /** @type {IDBRequest<OfflineMutation[]>} */ (
-          outboxStore.getAll()
-        );
-        outboxReq.onsuccess = () => {
-          /** @type {Map<string, OfflineMetaEntry['value']>} */
-          const byKey = new Map();
-          for (const entry of metaReq.result || []) {
-            byKey.set(entry.key, entry.value);
+    return runDatabaseTransaction(
+      database,
+      ['meta', 'articles', 'outbox'],
+      'readwrite',
+      (tx) => {
+        let queuedAny = false;
+        const metaStore = tx.objectStore('meta');
+        const articleStore = tx.objectStore('articles');
+        const outboxStore = tx.objectStore('outbox');
+        const scopeReq =
+          /** @type {IDBRequest<OfflineMetaEntry | undefined>} */ (
+            metaStore.get('active-scope')
+          );
+        scopeReq.onsuccess = () => {
+          if (!isMetaScopeMatching(scopeReq.result, scope)) {
+            if (activeScope === scope) activeScope = null;
+            return;
           }
-          const rawPrevWm = byKey.get(`server-state-at:${scope}`);
-          const prevWatermark =
-            typeof rawPrevWm === 'number' && Number.isFinite(rawPrevWm)
-              ? rawPrevWm
-              : null;
-          const rawLatched = byKey.get(`rollback-restored-at:${scope}`);
-          const latchedRestoredAt =
-            typeof rawLatched === 'number' &&
-            Number.isFinite(rawLatched) &&
-            rawLatched >= 0
-              ? Math.floor(rawLatched)
-              : null;
-          const regressed =
-            incomingWatermark !== null &&
-            prevWatermark !== null &&
-            incomingWatermark < prevWatermark;
-          const candidateIncomingRestored =
-            regressed && incomingWatermark !== null ? incomingWatermark : null;
-          const restoredWatermark =
-            latchedRestoredAt !== null
-              ? candidateIncomingRestored !== null
-                ? Math.min(latchedRestoredAt, candidateIncomingRestored)
-                : latchedRestoredAt
-              : candidateIncomingRestored;
+          const metaReq = /** @type {IDBRequest<OfflineMetaEntry[]>} */ (
+            metaStore.getAll()
+          );
+          const artReq = /** @type {IDBRequest<CachedArticle[]>} */ (
+            articleStore.getAll()
+          );
+          const outboxReq = /** @type {IDBRequest<OfflineMutation[]>} */ (
+            outboxStore.getAll()
+          );
+          outboxReq.onsuccess = () => {
+            /** @type {Map<string, OfflineMetaEntry['value']>} */
+            const byKey = new Map();
+            for (const entry of metaReq.result || []) {
+              byKey.set(entry.key, entry.value);
+            }
+            const rawPrevWm = byKey.get(`server-state-at:${scope}`);
+            const prevWatermark =
+              typeof rawPrevWm === 'number' && Number.isFinite(rawPrevWm)
+                ? rawPrevWm
+                : null;
+            const rawLatched = byKey.get(`rollback-restored-at:${scope}`);
+            const latchedRestoredAt =
+              typeof rawLatched === 'number' &&
+              Number.isFinite(rawLatched) &&
+              rawLatched >= 0
+                ? Math.floor(rawLatched)
+                : null;
+            const regressed =
+              incomingWatermark !== null &&
+              prevWatermark !== null &&
+              incomingWatermark < prevWatermark;
+            const candidateIncomingRestored =
+              regressed && incomingWatermark !== null
+                ? incomingWatermark
+                : null;
+            const restoredWatermark =
+              latchedRestoredAt !== null
+                ? candidateIncomingRestored !== null
+                  ? Math.min(latchedRestoredAt, candidateIncomingRestored)
+                  : latchedRestoredAt
+                : candidateIncomingRestored;
 
-          const scopedOutbox = (outboxReq.result || [])
-            .filter((item) => item.scope === scope)
-            .sort(compareMutations);
-          /** @type {Set<string>} */
-          const pendingSaveIds = new Set();
-          /** @type {Set<string>} */
-          const failedSaveIds = new Set();
-          /** @type {Map<string, OfflineMutation[]>} */
-          const activeByArticleId = new Map();
-          for (const item of scopedOutbox) {
-            if (item.type === 'save') {
-              if (item.state === 'pending' || item.state === 'processing') {
-                pendingSaveIds.add(item.articleId);
-              } else if (
-                item.state === 'blocked' &&
-                item.blockedStatus === 401
+            const scopedOutbox = (outboxReq.result || [])
+              .filter((item) => item.scope === scope)
+              .sort(compareMutations);
+            /** @type {Set<string>} */
+            const pendingSaveIds = new Set();
+            /** @type {Set<string>} */
+            const failedSaveIds = new Set();
+            /** @type {Map<string, OfflineMutation[]>} */
+            const activeByArticleId = new Map();
+            for (const item of scopedOutbox) {
+              if (item.type === 'save') {
+                if (item.state === 'pending' || item.state === 'processing') {
+                  pendingSaveIds.add(item.articleId);
+                } else if (
+                  item.state === 'blocked' &&
+                  item.blockedStatus === 401
+                ) {
+                  pendingSaveIds.add(item.articleId);
+                } else {
+                  failedSaveIds.add(item.articleId);
+                }
+              }
+              if (
+                item.state === 'pending' ||
+                item.state === 'processing' ||
+                (item.state === 'blocked' && item.blockedStatus === 401)
               ) {
-                pendingSaveIds.add(item.articleId);
-              } else {
-                failedSaveIds.add(item.articleId);
+                const list = activeByArticleId.get(item.articleId) || [];
+                list.push(item);
+                activeByArticleId.set(item.articleId, list);
               }
             }
-            if (
-              item.state === 'pending' ||
-              item.state === 'processing' ||
-              (item.state === 'blocked' && item.blockedStatus === 401)
-            ) {
-              const list = activeByArticleId.get(item.articleId) || [];
-              list.push(item);
-              activeByArticleId.set(item.articleId, list);
-            }
-          }
 
-          const scopedArticles = (artReq.result || []).filter(
-            (item) => item.scope === scope,
-          );
-          /** @type {CachedArticle[]} */
-          const candidates = [];
-          for (const article of scopedArticles) {
-            const clone = { ...article };
-            for (const mut of activeByArticleId.get(article.id) || []) {
-              applyActionToRecord(
-                clone,
-                mut.type,
-                mut.type === 'open'
-                  ? {
-                      hideOnOpen:
-                        typeof mut.hideOnOpen === 'boolean'
-                          ? mut.hideOnOpen
-                          : activeHideOnOpen,
-                    }
-                  : undefined,
-              );
-            }
-            if (clone.saved !== true) continue;
-            if (serverSavedIds.has(article.id)) continue;
-            if (
-              pendingSaveIds.has(article.id) ||
-              failedSaveIds.has(article.id)
-            ) {
-              if (!article.local_only) {
-                articleStore.put({ ...article, local_only: true });
+            const scopedArticles = (artReq.result || []).filter(
+              (item) => item.scope === scope,
+            );
+            /** @type {CachedArticle[]} */
+            const candidates = [];
+            for (const article of scopedArticles) {
+              const clone = { ...article };
+              for (const mut of activeByArticleId.get(article.id) || []) {
+                applyActionToRecord(
+                  clone,
+                  mut.type,
+                  mut.type === 'open'
+                    ? {
+                        hideOnOpen:
+                          typeof mut.hideOnOpen === 'boolean'
+                            ? mut.hideOnOpen
+                            : activeHideOnOpen,
+                      }
+                    : undefined,
+                );
               }
-              continue;
+              if (clone.saved !== true) continue;
+              if (serverSavedIds.has(article.id)) continue;
+              if (
+                pendingSaveIds.has(article.id) ||
+                failedSaveIds.has(article.id)
+              ) {
+                if (!article.local_only) {
+                  articleStore.put({ ...article, local_only: true });
+                }
+                continue;
+              }
+              const isPostBackup =
+                restoredWatermark === null
+                  ? true
+                  : typeof article.saved_at === 'number' &&
+                      Number.isFinite(article.saved_at)
+                    ? article.saved_at > restoredWatermark
+                    : typeof article.syncedServerStateAt === 'number' &&
+                        Number.isFinite(article.syncedServerStateAt)
+                      ? article.syncedServerStateAt > restoredWatermark
+                      : prevWatermark !== null
+                        ? prevWatermark > restoredWatermark
+                        : true;
+              if (isPostBackup) {
+                candidates.push(article);
+              }
             }
-            const isPostBackup =
-              restoredWatermark === null
-                ? true
-                : typeof article.saved_at === 'number' &&
-                    Number.isFinite(article.saved_at)
-                  ? article.saved_at > restoredWatermark
-                  : typeof article.syncedServerStateAt === 'number' &&
-                      Number.isFinite(article.syncedServerStateAt)
-                    ? article.syncedServerStateAt > restoredWatermark
-                    : prevWatermark !== null
-                      ? prevWatermark > restoredWatermark
-                      : true;
-            if (isPostBackup) {
-              candidates.push(article);
-            }
-          }
 
-          candidates.sort(
-            (a, b) =>
-              (b.saved_at || b.published_at || b.fetched_at || 0) -
-                (a.saved_at || a.published_at || a.fetched_at || 0) ||
-              String(b.id).localeCompare(String(a.id)),
-          );
-          const budget = Math.max(0, 100 - pendingSaveIds.size);
-          let nextSeq = Math.max(
-            Number(byKey.get(`outbox-sequence:${scope}`) || 0),
-            0,
-            ...scopedOutbox.map((item) => Number(item.sequence) || 0),
-          );
-          const now = Date.now();
-          for (const article of candidates.slice(0, budget)) {
-            nextSeq += 1;
-            queuedAny = true;
-            /** @type {OfflineMutation} */
-            const saveMut = {
-              id: createId('offline-mutation'),
-              idempotencyKey: createId('offline-idempotency'),
-              scope,
-              articleId: article.id,
-              type: 'save',
-              dedupeKey: `${article.id}:save`,
-              sequence: nextSeq,
-              queuedAt: now,
-              attempts: 0,
-              nextAttemptAt: now,
-              state: 'pending',
-            };
-            outboxStore.put(saveMut);
-            articleStore.put({
-              ...article,
-              saved: true,
-              local_only: true,
-              updatedAt: now,
-            });
-          }
-          if (queuedAny) {
-            metaStore.put({ key: `outbox-sequence:${scope}`, value: nextSeq });
-          }
-          metaStore.put({ key: `save-404-rollback:${scope}`, value: 0 });
-          if (latchedRestoredAt !== null) {
-            metaStore.put({ key: `rollback-restored-at:${scope}`, value: -1 });
-          }
-          if (incomingWatermark !== null) {
-            metaStore.put({
-              key: `server-state-at:${scope}`,
-              value: incomingWatermark,
-            });
-          }
-          if (incomingLineage !== null) {
-            metaStore.put({
-              key: `server-state-lineage:${scope}`,
-              value: incomingLineage,
-            });
-          }
-          if (incomingRevision !== null) {
-            metaStore.put({
-              key: `server-state-revision:${scope}`,
-              value: incomingRevision,
-            });
-          }
-          if (incomingAnchor !== null) {
-            metaStore.put({
-              key: `server-state-anchor:${scope}`,
-              value: incomingAnchor,
-            });
-          } else if (hasIncomingAnchorField) {
-            metaStore.put({
-              key: `server-state-anchor:${scope}`,
-              value: '',
-            });
-          }
+            candidates.sort(
+              (a, b) =>
+                (b.saved_at || b.published_at || b.fetched_at || 0) -
+                  (a.saved_at || a.published_at || a.fetched_at || 0) ||
+                String(b.id).localeCompare(String(a.id)),
+            );
+            const budget = Math.max(0, 100 - pendingSaveIds.size);
+            let nextSeq = Math.max(
+              Number(byKey.get(`outbox-sequence:${scope}`) || 0),
+              0,
+              ...scopedOutbox.map((item) => Number(item.sequence) || 0),
+            );
+            const now = Date.now();
+            for (const article of candidates.slice(0, budget)) {
+              nextSeq += 1;
+              queuedAny = true;
+              /** @type {OfflineMutation} */
+              const saveMut = {
+                id: createId('offline-mutation'),
+                idempotencyKey: createId('offline-idempotency'),
+                scope,
+                articleId: article.id,
+                type: 'save',
+                dedupeKey: `${article.id}:save`,
+                sequence: nextSeq,
+                queuedAt: now,
+                attempts: 0,
+                nextAttemptAt: now,
+                state: 'pending',
+              };
+              outboxStore.put(saveMut);
+              articleStore.put({
+                ...article,
+                saved: true,
+                local_only: true,
+                updatedAt: now,
+              });
+            }
+            if (queuedAny) {
+              metaStore.put({
+                key: `outbox-sequence:${scope}`,
+                value: nextSeq,
+              });
+            }
+            metaStore.put({ key: `save-404-rollback:${scope}`, value: 0 });
+            if (latchedRestoredAt !== null) {
+              metaStore.put({
+                key: `rollback-restored-at:${scope}`,
+                value: -1,
+              });
+            }
+            if (incomingWatermark !== null) {
+              metaStore.put({
+                key: `server-state-at:${scope}`,
+                value: incomingWatermark,
+              });
+            }
+            if (incomingLineage !== null) {
+              metaStore.put({
+                key: `server-state-lineage:${scope}`,
+                value: incomingLineage,
+              });
+            }
+            if (incomingRevision !== null) {
+              metaStore.put({
+                key: `server-state-revision:${scope}`,
+                value: incomingRevision,
+              });
+            }
+            if (incomingAnchor !== null) {
+              metaStore.put({
+                key: `server-state-anchor:${scope}`,
+                value: incomingAnchor,
+              });
+            } else if (hasIncomingAnchorField) {
+              metaStore.put({
+                key: `server-state-anchor:${scope}`,
+                value: '',
+              });
+            }
+          };
         };
-      };
-      tx.oncomplete = () => resolve(queuedAny);
-      tx.onerror = () => resolve(false);
-    });
+        return () => queuedAny;
+      },
+      { onError: () => false },
+    );
   }
 
   /**
@@ -1179,64 +1296,66 @@
 
       while (true) {
         const now = Date.now();
-        const batchState =
-          /** @type {{ validScope: boolean, storedAnchor: string | null, items: OfflineMutation[] }} */ (
-            await new Promise((resolve) => {
-              const hasMeta = database.objectStoreNames.contains('meta');
-              const tx = database.transaction(
-                hasMeta ? ['meta', 'outbox'] : 'outbox',
-                'readonly',
-              );
-              const scopeReq = hasMeta
-                ? /** @type {IDBRequest<OfflineMetaEntry | undefined>} */ (
-                    tx.objectStore('meta').get('active-scope')
-                  )
-                : null;
-              const anchorReq = hasMeta
-                ? /** @type {IDBRequest<OfflineMetaEntry | undefined>} */ (
-                    tx.objectStore('meta').get(`server-state-anchor:${scope}`)
-                  )
-                : null;
-              const req = /** @type {IDBRequest<OfflineMutation[]>} */ (
-                tx.objectStore('outbox').getAll()
-              );
-              tx.oncomplete = () => {
-                if (scopeReq && !isMetaScopeMatching(scopeReq.result, scope)) {
-                  if (activeScope === scope) activeScope = null;
-                  resolve({
-                    validScope: false,
-                    storedAnchor: null,
-                    items: [],
-                  });
-                  return;
-                }
-                resolve({
-                  validScope: true,
-                  storedAnchor: anchorReq
-                    ? normalizeMetaString(
-                        anchorReq.result && anchorReq.result.value,
-                      )
-                    : null,
-                  items: (req.result || [])
-                    .filter((item) => item.scope === scope)
-                    .map((item) =>
-                      item.state === 'processing' &&
-                      (item.processingAt || 0) + processingLeaseMs <= now
-                        ? {
-                            ...item,
-                            state: /** @type {const} */ ('pending'),
-                            processingAt: undefined,
-                            nextAttemptAt: now,
-                          }
-                        : item,
+        const hasMeta = database.objectStoreNames.contains('meta');
+        const batchState = await runDatabaseTransaction(
+          database,
+          hasMeta ? ['meta', 'outbox'] : 'outbox',
+          'readonly',
+          (tx) => {
+            const scopeReq = hasMeta
+              ? /** @type {IDBRequest<OfflineMetaEntry | undefined>} */ (
+                  tx.objectStore('meta').get('active-scope')
+                )
+              : null;
+            const anchorReq = hasMeta
+              ? /** @type {IDBRequest<OfflineMetaEntry | undefined>} */ (
+                  tx.objectStore('meta').get(`server-state-anchor:${scope}`)
+                )
+              : null;
+            const req = /** @type {IDBRequest<OfflineMutation[]>} */ (
+              tx.objectStore('outbox').getAll()
+            );
+            return () => {
+              if (scopeReq && !isMetaScopeMatching(scopeReq.result, scope)) {
+                if (activeScope === scope) activeScope = null;
+                return {
+                  validScope: false,
+                  storedAnchor: null,
+                  items: /** @type {OfflineMutation[]} */ ([]),
+                };
+              }
+              return {
+                validScope: true,
+                storedAnchor: anchorReq
+                  ? normalizeMetaString(
+                      anchorReq.result && anchorReq.result.value,
                     )
-                    .sort(compareMutations),
-                });
+                  : null,
+                items: (req.result || [])
+                  .filter((item) => item.scope === scope)
+                  .map((item) =>
+                    item.state === 'processing' &&
+                    (item.processingAt || 0) + processingLeaseMs <= now
+                      ? {
+                          ...item,
+                          state: /** @type {const} */ ('pending'),
+                          processingAt: undefined,
+                          nextAttemptAt: now,
+                        }
+                      : item,
+                  )
+                  .sort(compareMutations),
               };
-              tx.onerror = () =>
-                resolve({ validScope: false, storedAnchor: null, items: [] });
-            })
-          );
+            };
+          },
+          {
+            onError: () => ({
+              validScope: false,
+              storedAnchor: null,
+              items: /** @type {OfflineMutation[]} */ ([]),
+            }),
+          },
+        );
         if (!batchState.validScope) {
           return /** @type {OfflineReplayResult} */ ({
             state: 'idle',
@@ -1419,85 +1538,89 @@
           }
         }
 
-        const settledBatch =
-          /** @type {{ validScope: boolean, items: OfflineMutation[] }} */ (
-            await new Promise((resolve) => {
-              const hasMeta = database.objectStoreNames.contains('meta');
-              const stores = hasMeta ? ['outbox', 'meta'] : ['outbox'];
-              const tx = database.transaction(stores, 'readwrite');
-              const outboxStore = tx.objectStore('outbox');
-              const metaStore = hasMeta ? tx.objectStore('meta') : null;
-              let validScope = true;
-              /** @type {IDBRequest<OfflineMutation[]> | null} */
-              let allReq = null;
-              const finishReadAll = () => {
-                if (metaStore) {
-                  if (batchSynced > 0) {
-                    metaStore.put({
-                      key: `outbox-last-synced:${scope}`,
-                      value: Date.now(),
-                    });
-                  }
-                  if (newlyRetainedSaves > 0) {
-                    metaStore.put({
-                      key: `save-404-rollback:${scope}`,
-                      value: 1,
-                    });
+        const settleHasMeta = database.objectStoreNames.contains('meta');
+        const settleStores = settleHasMeta ? ['outbox', 'meta'] : ['outbox'];
+        const settledBatch = await runDatabaseTransaction(
+          database,
+          settleStores,
+          'readwrite',
+          (tx) => {
+            const outboxStore = tx.objectStore('outbox');
+            const metaStore = settleHasMeta ? tx.objectStore('meta') : null;
+            let validScope = true;
+            /** @type {IDBRequest<OfflineMutation[]> | null} */
+            let allReq = null;
+            const finishReadAll = () => {
+              if (metaStore) {
+                if (batchSynced > 0) {
+                  metaStore.put({
+                    key: `outbox-last-synced:${scope}`,
+                    value: Date.now(),
+                  });
+                }
+                if (newlyRetainedSaves > 0) {
+                  metaStore.put({
+                    key: `save-404-rollback:${scope}`,
+                    value: 1,
+                  });
+                }
+              }
+              allReq = /** @type {IDBRequest<OfflineMutation[]>} */ (
+                outboxStore.getAll()
+              );
+            };
+            const commitWrites = () => {
+              const existingReq = /** @type {IDBRequest<OfflineMutation[]>} */ (
+                outboxStore.getAll()
+              );
+              existingReq.onsuccess = () => {
+                const currentIds = new Set(
+                  (existingReq.result || []).map((entry) => entry.id),
+                );
+                for (const id of removedIds) {
+                  outboxStore.delete(id);
+                  currentIds.delete(id);
+                }
+                for (const item of updated) {
+                  if (currentIds.has(item.id)) {
+                    outboxStore.put(item);
                   }
                 }
-                allReq = /** @type {IDBRequest<OfflineMutation[]>} */ (
-                  outboxStore.getAll()
+                finishReadAll();
+              };
+            };
+            if (metaStore) {
+              const scopeReq =
+                /** @type {IDBRequest<OfflineMetaEntry | undefined>} */ (
+                  metaStore.get('active-scope')
                 );
-              };
-              const commitWrites = () => {
-                const existingReq =
-                  /** @type {IDBRequest<OfflineMutation[]>} */ (
-                    outboxStore.getAll()
-                  );
-                existingReq.onsuccess = () => {
-                  const currentIds = new Set(
-                    (existingReq.result || []).map((entry) => entry.id),
-                  );
-                  for (const id of removedIds) {
-                    outboxStore.delete(id);
-                    currentIds.delete(id);
-                  }
-                  for (const item of updated) {
-                    if (currentIds.has(item.id)) {
-                      outboxStore.put(item);
-                    }
-                  }
-                  finishReadAll();
-                };
-              };
-              if (metaStore) {
-                const scopeReq =
-                  /** @type {IDBRequest<OfflineMetaEntry | undefined>} */ (
-                    metaStore.get('active-scope')
-                  );
-                scopeReq.onsuccess = () => {
-                  if (!isMetaScopeMatching(scopeReq.result, scope)) {
-                    validScope = false;
-                    if (activeScope === scope) activeScope = null;
-                    return;
-                  }
-                  commitWrites();
-                };
-              } else {
+              scopeReq.onsuccess = () => {
+                if (!isMetaScopeMatching(scopeReq.result, scope)) {
+                  validScope = false;
+                  if (activeScope === scope) activeScope = null;
+                  return;
+                }
                 commitWrites();
-              }
-              tx.oncomplete = () =>
-                resolve({
-                  validScope,
-                  items: validScope
-                    ? ((allReq && allReq.result) || [])
-                        .filter((item) => item.scope === scope)
-                        .sort(compareMutations)
-                    : [],
-                });
-              tx.onerror = () => resolve({ validScope: false, items: [] });
-            })
-          );
+              };
+            } else {
+              commitWrites();
+            }
+            return () => ({
+              validScope,
+              items: validScope
+                ? ((allReq && allReq.result) || [])
+                    .filter((item) => item.scope === scope)
+                    .sort(compareMutations)
+                : /** @type {OfflineMutation[]} */ ([]),
+            });
+          },
+          {
+            onError: () => ({
+              validScope: false,
+              items: /** @type {OfflineMutation[]} */ ([]),
+            }),
+          },
+        );
         if (!settledBatch.validScope) {
           return /** @type {OfflineReplayResult} */ ({
             state: 'idle',
@@ -1548,6 +1671,7 @@
       return {
         state,
         needsSignIn,
+        authBlocked: hasAuthBlock,
         ...(newlyRetainedSaves > 0 || watermarkRollbackDetected
           ? { rollbackDetected: true }
           : {}),
@@ -1574,7 +1698,7 @@
    */
   async function replayOutboxDirectlyWithRollbackRecovery(database, scope) {
     let result = await replayOutboxDirectly(database, scope);
-    if (result.rollbackDetected && result.state !== 'blocked') {
+    if (result.rollbackDetected && !result.needsSignIn && !result.authBlocked) {
       const queuedRecoverySaves = await reconcileRollbackSavesDirectly(
         database,
         scope,
@@ -1585,6 +1709,8 @@
           ...followUp,
           rollbackDetected: true,
           synced: result.synced + followUp.synced,
+          blocked: result.blocked + followUp.blocked,
+          conflicts: result.conflicts + followUp.conflicts,
         };
       }
     }
@@ -1666,18 +1792,22 @@
     activeDatabase = database;
     let scope = activeScope;
     if (!scope && database.objectStoreNames.contains('meta')) {
-      scope = await new Promise((resolve) => {
-        const tx = database.transaction('meta', 'readonly');
-        const req = /** @type {IDBRequest<OfflineMetaEntry | undefined>} */ (
-          tx.objectStore('meta').get('active-scope')
-        );
-        tx.oncomplete = () => {
-          const raw = req.result && req.result.value;
-          const trimmed = typeof raw === 'string' ? raw.trim() : '';
-          resolve(trimmed || null);
-        };
-        tx.onerror = () => resolve(null);
-      });
+      scope = await runDatabaseTransaction(
+        database,
+        'meta',
+        'readonly',
+        (tx) => {
+          const req = /** @type {IDBRequest<OfflineMetaEntry | undefined>} */ (
+            tx.objectStore('meta').get('active-scope')
+          );
+          return () => {
+            const raw = req.result && req.result.value;
+            const trimmed = typeof raw === 'string' ? raw.trim() : '';
+            return trimmed || null;
+          };
+        },
+        { onError: () => null },
+      );
       activeScope = scope;
     }
     if (!scope) return;
@@ -1804,8 +1934,38 @@
    */
   function openDatabase() {
     return new Promise((resolve, reject) => {
-      const request = indexedDB.open(databaseName, 1);
+      let settled = false;
+      /** @type {ReturnType<typeof setTimeout> | null} */
+      let blockedTimer = null;
+
+      const clearBlockedTimer = () => {
+        if (blockedTimer !== null) {
+          clearTimeout(blockedTimer);
+          blockedTimer = null;
+        }
+      };
+
+      /**
+       * @param {unknown} error
+       */
+      const fail = (error) => {
+        if (settled) return;
+        settled = true;
+        clearBlockedTimer();
+        reject(error);
+      };
+
+      /** @type {IDBOpenDBRequest} */
+      let request;
+      try {
+        request = indexedDB.open(databaseName, 1);
+      } catch (error) {
+        fail(error);
+        return;
+      }
+
       request.onupgradeneeded = () => {
+        clearBlockedTimer();
         const database = request.result;
         addStore(database, 'meta', { keyPath: 'key' });
         addStore(database, 'articles', { keyPath: 'key' }, [
@@ -1823,8 +1983,43 @@
           ['by-scope-dedupe', ['scope', 'dedupeKey'], { unique: false }],
         ]);
       };
-      request.onsuccess = () => resolve(request.result);
-      request.onerror = () => reject(request.error);
+      request.onsuccess = () => {
+        const database = request.result;
+        clearBlockedTimer();
+        if (settled) {
+          if (database && typeof database.close === 'function') {
+            try {
+              database.close();
+            } catch {
+              // Ignore close errors on late-resolving open requests.
+            }
+          }
+          return;
+        }
+        settled = true;
+        database.onversionchange = () => {
+          clearActiveDatabase(database);
+        };
+        database.onclose = () => {
+          if (activeDatabase === database) {
+            activeDatabase = null;
+          }
+        };
+        resolve(database);
+      };
+      request.onerror = () => {
+        fail(request.error || new Error('Unable to open offline storage'));
+      };
+      request.onblocked = () => {
+        if (settled || blockedTimer !== null) return;
+        blockedTimer = setTimeout(() => {
+          fail(
+            new Error(
+              'Timed out waiting for another tab to release offline storage',
+            ),
+          );
+        }, openDatabaseBlockedTimeoutMs);
+      };
     });
   }
 
@@ -1898,132 +2093,136 @@
    * @returns {Promise<OfflineLibraryData>}
    */
   function readLibrary(database) {
-    return new Promise((resolve, reject) => {
-      if (
-        !database.objectStoreNames.contains('meta') ||
-        !database.objectStoreNames.contains('articles')
-      ) {
-        resolve({
-          database,
-          scope: null,
-          hideOnOpen: true,
-          articles: [],
-          digests: [],
-          outbox: [],
-          feeds: [],
-          defaultSort: 'ranked',
-          defaultFeedFilter: 'all',
-        });
-        return;
-      }
-      const hasOutbox = database.objectStoreNames.contains('outbox');
-      const storeNames = ['meta', 'articles', 'digests'];
-      if (hasOutbox) storeNames.push('outbox');
-      const transaction = database.transaction(storeNames, 'readonly');
-      const metaStore = transaction.objectStore('meta');
-      const scopeRequest =
-        /** @type {IDBRequest<OfflineMetaEntry | undefined>} */ (
-          metaStore.get('active-scope')
+    if (
+      !database.objectStoreNames.contains('meta') ||
+      !database.objectStoreNames.contains('articles')
+    ) {
+      return Promise.resolve({
+        database,
+        scope: null,
+        hideOnOpen: true,
+        articles: [],
+        digests: [],
+        outbox: [],
+        feeds: [],
+        defaultSort: 'ranked',
+        defaultFeedFilter: 'all',
+      });
+    }
+    const hasOutbox = database.objectStoreNames.contains('outbox');
+    const storeNames = ['meta', 'articles', 'digests'];
+    if (hasOutbox) storeNames.push('outbox');
+    return runDatabaseTransaction(
+      database,
+      storeNames,
+      'readonly',
+      (transaction) => {
+        const metaStore = transaction.objectStore('meta');
+        const scopeRequest =
+          /** @type {IDBRequest<OfflineMetaEntry | undefined>} */ (
+            metaStore.get('active-scope')
+          );
+        const allMetaRequest =
+          typeof metaStore.getAll === 'function'
+            ? /** @type {IDBRequest<OfflineMetaEntry[]>} */ (metaStore.getAll())
+            : null;
+        const articleRequest = /** @type {IDBRequest<CachedArticle[]>} */ (
+          transaction.objectStore('articles').getAll()
         );
-      const allMetaRequest =
-        typeof metaStore.getAll === 'function'
-          ? /** @type {IDBRequest<OfflineMetaEntry[]>} */ (metaStore.getAll())
+        const digestRequest = /** @type {IDBRequest<CachedDigest[]>} */ (
+          transaction.objectStore('digests').getAll()
+        );
+        const outboxRequest = hasOutbox
+          ? /** @type {IDBRequest<OfflineMutation[]>} */ (
+              transaction.objectStore('outbox').getAll()
+            )
           : null;
-      const articleRequest = /** @type {IDBRequest<CachedArticle[]>} */ (
-        transaction.objectStore('articles').getAll()
-      );
-      const digestRequest = /** @type {IDBRequest<CachedDigest[]>} */ (
-        transaction.objectStore('digests').getAll()
-      );
-      const outboxRequest = hasOutbox
-        ? /** @type {IDBRequest<OfflineMutation[]>} */ (
-            transaction.objectStore('outbox').getAll()
-          )
-        : null;
-      transaction.oncomplete = () => {
-        const rawScope = scopeRequest.result && scopeRequest.result.value;
-        const trimmedScope =
-          typeof rawScope === 'string' ? rawScope.trim() : '';
-        /** @type {SearchFeedMetadata[]} */
-        let feeds = [];
-        /** @type {'ranked' | 'newest' | 'oldest'} */
-        let defaultSort = 'ranked';
-        /** @type {'all' | 'unread'} */
-        let defaultFeedFilter = 'all';
-        let hideOnOpen = true;
-        if (
-          trimmedScope &&
-          allMetaRequest &&
-          Array.isArray(allMetaRequest.result)
-        ) {
-          const metaMap = new Map(
-            allMetaRequest.result
-              .filter((entry) => entry && typeof entry.key === 'string')
-              .map((entry) => [entry.key, entry.value]),
-          );
-          const storedHide = metaMap.get('hide-on-open:' + trimmedScope);
-          const storedSort = metaMap.get(
-            'default-article-sort:' + trimmedScope,
-          );
-          const storedFilter = metaMap.get(
-            'default-feed-filter:' + trimmedScope,
-          );
-          const rawSummary = metaMap.get('layout-feed-summary:' + trimmedScope);
-          /** @type {{ globalSettings?: { hideOnOpen?: boolean | number | string | null, defaultArticleSort?: string, defaultFeedFilter?: string } } | null} */
-          let parsedSummary = null;
-          if (typeof rawSummary === 'string' && rawSummary) {
-            try {
-              parsedSummary = JSON.parse(rawSummary);
-            } catch {
-              parsedSummary = null;
+        return () => {
+          const rawScope = scopeRequest.result && scopeRequest.result.value;
+          const trimmedScope =
+            typeof rawScope === 'string' ? rawScope.trim() : '';
+          /** @type {SearchFeedMetadata[]} */
+          let feeds = [];
+          /** @type {'ranked' | 'newest' | 'oldest'} */
+          let defaultSort = 'ranked';
+          /** @type {'all' | 'unread'} */
+          let defaultFeedFilter = 'all';
+          let hideOnOpen = true;
+          if (
+            trimmedScope &&
+            allMetaRequest &&
+            Array.isArray(allMetaRequest.result)
+          ) {
+            const metaMap = new Map(
+              allMetaRequest.result
+                .filter((entry) => entry && typeof entry.key === 'string')
+                .map((entry) => [entry.key, entry.value]),
+            );
+            const storedHide = metaMap.get('hide-on-open:' + trimmedScope);
+            const storedSort = metaMap.get(
+              'default-article-sort:' + trimmedScope,
+            );
+            const storedFilter = metaMap.get(
+              'default-feed-filter:' + trimmedScope,
+            );
+            const rawSummary = metaMap.get(
+              'layout-feed-summary:' + trimmedScope,
+            );
+            /** @type {{ globalSettings?: { hideOnOpen?: boolean | number | string | null, defaultArticleSort?: string, defaultFeedFilter?: string } } | null} */
+            let parsedSummary = null;
+            if (typeof rawSummary === 'string' && rawSummary) {
+              try {
+                parsedSummary = JSON.parse(rawSummary);
+              } catch {
+                parsedSummary = null;
+              }
+            }
+            const candidateHide =
+              storedHide !== undefined
+                ? storedHide
+                : parsedSummary?.globalSettings?.hideOnOpen;
+            hideOnOpen = parseStoredHideOnOpen(candidateHide);
+            const candidateSort =
+              storedSort !== undefined
+                ? storedSort
+                : parsedSummary?.globalSettings?.defaultArticleSort;
+            if (
+              candidateSort === 'newest' ||
+              candidateSort === 'oldest' ||
+              candidateSort === 'ranked'
+            ) {
+              defaultSort = candidateSort;
+            } else if (candidateSort === 'latest') {
+              defaultSort = 'newest';
+            }
+            const candidateFilter =
+              storedFilter !== undefined
+                ? storedFilter
+                : parsedSummary?.globalSettings?.defaultFeedFilter;
+            if (candidateFilter === 'unread' || candidateFilter === 'all') {
+              defaultFeedFilter = candidateFilter;
+            }
+            const feedMetaValue = metaMap.get(
+              'layout-feed-summary:' + trimmedScope,
+            );
+            if (feedMetaValue !== undefined) {
+              feeds = parseStoredFeedMetadata(feedMetaValue);
             }
           }
-          const candidateHide =
-            storedHide !== undefined
-              ? storedHide
-              : parsedSummary?.globalSettings?.hideOnOpen;
-          hideOnOpen = parseStoredHideOnOpen(candidateHide);
-          const candidateSort =
-            storedSort !== undefined
-              ? storedSort
-              : parsedSummary?.globalSettings?.defaultArticleSort;
-          if (
-            candidateSort === 'newest' ||
-            candidateSort === 'oldest' ||
-            candidateSort === 'ranked'
-          ) {
-            defaultSort = candidateSort;
-          } else if (candidateSort === 'latest') {
-            defaultSort = 'newest';
-          }
-          const candidateFilter =
-            storedFilter !== undefined
-              ? storedFilter
-              : parsedSummary?.globalSettings?.defaultFeedFilter;
-          if (candidateFilter === 'unread' || candidateFilter === 'all') {
-            defaultFeedFilter = candidateFilter;
-          }
-          const feedMetaValue = metaMap.get(
-            'layout-feed-summary:' + trimmedScope,
-          );
-          if (feedMetaValue !== undefined) {
-            feeds = parseStoredFeedMetadata(feedMetaValue);
-          }
-        }
-        resolve({
-          database,
-          scope: trimmedScope || null,
-          hideOnOpen,
-          articles: articleRequest.result || [],
-          digests: digestRequest.result || [],
-          outbox: outboxRequest ? outboxRequest.result || [] : [],
-          feeds,
-          defaultSort,
-          defaultFeedFilter,
-        });
-      };
-      transaction.onerror = () => reject(transaction.error);
-    });
+          return {
+            database,
+            scope: trimmedScope || null,
+            hideOnOpen,
+            articles: articleRequest.result || [],
+            digests: digestRequest.result || [],
+            outbox: outboxRequest ? outboxRequest.result || [] : [],
+            feeds,
+            defaultSort,
+            defaultFeedFilter,
+          };
+        };
+      },
+    );
   }
 
   /**
@@ -3058,377 +3257,361 @@
     if (!database || !scope || !article?.id) {
       return false;
     }
-    const txOutcome =
-      /** @type {{ queued: boolean, hasAuthBlock: boolean }} */ (
-        await withOutboxLock(
-          scope,
-          () =>
-            new Promise((resolve, reject) => {
-              let hasAuthBlock = false;
-              let queued = false;
-              const tx = database.transaction(
-                ['meta', 'articles', 'outbox'],
-                'readwrite',
-              );
-              const metaStore = tx.objectStore('meta');
-              const articleStore = tx.objectStore('articles');
-              const outboxStore = tx.objectStore('outbox');
-              const seqKey = `outbox-sequence:${scope}`;
-              const scopeReq =
-                /** @type {IDBRequest<OfflineMetaEntry | undefined>} */ (
-                  metaStore.get('active-scope')
-                );
+    const txOutcome = await withOutboxLock(scope, () =>
+      runDatabaseTransaction(
+        database,
+        ['meta', 'articles', 'outbox'],
+        'readwrite',
+        (tx) => {
+          let hasAuthBlock = false;
+          let queued = false;
+          const metaStore = tx.objectStore('meta');
+          const articleStore = tx.objectStore('articles');
+          const outboxStore = tx.objectStore('outbox');
+          const seqKey = `outbox-sequence:${scope}`;
+          const scopeReq =
+            /** @type {IDBRequest<OfflineMetaEntry | undefined>} */ (
+              metaStore.get('active-scope')
+            );
 
-              scopeReq.onsuccess = () => {
-                if (!isMetaScopeMatching(scopeReq.result, scope)) {
-                  if (activeScope === scope) activeScope = null;
+          scopeReq.onsuccess = () => {
+            if (!isMetaScopeMatching(scopeReq.result, scope)) {
+              if (activeScope === scope) activeScope = null;
+              return;
+            }
+            const seqReq =
+              /** @type {IDBRequest<OfflineMetaEntry | undefined>} */ (
+                metaStore.get(seqKey)
+              );
+            seqReq.onsuccess = () => {
+              const allOutboxReq =
+                /** @type {IDBRequest<OfflineMutation[]>} */ (
+                  outboxStore.getAll()
+                );
+              allOutboxReq.onsuccess = () => {
+                queued = true;
+                const wasArticleRejected =
+                  options?.preActionRejected !== undefined
+                    ? Boolean(options.preActionRejected)
+                    : Boolean(article.thumbs_down || article.rejected);
+                const existing = (allOutboxReq.result || [])
+                  .filter((item) => item.scope === scope)
+                  .sort(compareMutations);
+                const dedupeKey = `${article.id}:${dedupeGroupForType(type)}`;
+                let absorbedIntoIndex = -1;
+                for (let index = 0; index < existing.length; index += 1) {
+                  const item = existing[index];
+                  if (item.articleId !== article.id) continue;
+                  if (
+                    (type === 'read' && item.type === 'open') ||
+                    (type === 'thumbs_up' && item.type === 'boost') ||
+                    (type === 'hide' && item.type === 'thumbs_down') ||
+                    ((type === 'restore' || type === 'unhide') &&
+                      item.type === 'boost')
+                  ) {
+                    absorbedIntoIndex = index;
+                    break;
+                  }
+                }
+
+                if (absorbedIntoIndex >= 0) {
+                  /** @type {OfflineMutation | undefined} */
+                  let authSource;
+                  for (
+                    let index = existing.length - 1;
+                    index >= 0;
+                    index -= 1
+                  ) {
+                    if (index === absorbedIntoIndex) continue;
+                    const item = existing[index];
+                    if (item.articleId !== article.id) continue;
+                    if (
+                      (type === 'restore' || type === 'unhide') &&
+                      item.type === 'open'
+                    ) {
+                      if (
+                        !authSource &&
+                        item.state === 'blocked' &&
+                        item.blockedStatus === 401
+                      ) {
+                        authSource = item;
+                      }
+                      if (item.hideOnOpen !== false) {
+                        const updatedOpen = { ...item, hideOnOpen: false };
+                        existing[index] = updatedOpen;
+                        outboxStore.put(updatedOpen);
+                      }
+                      continue;
+                    }
+                    if (
+                      item.dedupeKey === dedupeKey ||
+                      supersedesOfflineType(type, item.type)
+                    ) {
+                      if (
+                        !authSource &&
+                        item.state === 'blocked' &&
+                        item.blockedStatus === 401
+                      ) {
+                        authSource = item;
+                      }
+                      outboxStore.delete(item.id);
+                      existing.splice(index, 1);
+                      if (index < absorbedIntoIndex) {
+                        absorbedIntoIndex -= 1;
+                      }
+                    }
+                  }
+                  const absorbed = existing[absorbedIntoIndex];
+                  const nextAbsorbed = withInheritedOfflineAuthBlock(
+                    absorbed,
+                    authSource,
+                  );
+                  if (nextAbsorbed !== absorbed) {
+                    existing[absorbedIntoIndex] = nextAbsorbed;
+                    outboxStore.put(nextAbsorbed);
+                  }
+                  hasAuthBlock = existing.some(
+                    (item) =>
+                      item.state === 'blocked' &&
+                      (item.blockedStatus === 401 ||
+                        item.blockedStatus === 403),
+                  );
+                  applyActionToRecord(article, type, options);
+                  articleStore.put(article);
                   return;
                 }
-                const seqReq =
-                  /** @type {IDBRequest<OfflineMetaEntry | undefined>} */ (
-                    metaStore.get(seqKey)
-                  );
-                seqReq.onsuccess = () => {
-                  const allOutboxReq =
-                    /** @type {IDBRequest<OfflineMutation[]>} */ (
-                      outboxStore.getAll()
-                    );
-                  allOutboxReq.onsuccess = () => {
-                    queued = true;
-                    const wasArticleRejected =
-                      options?.preActionRejected !== undefined
-                        ? Boolean(options.preActionRejected)
-                        : Boolean(article.thumbs_down || article.rejected);
-                    const existing = (allOutboxReq.result || [])
-                      .filter((item) => item.scope === scope)
-                      .sort(compareMutations);
-                    const dedupeKey = `${article.id}:${dedupeGroupForType(type)}`;
-                    let absorbedIntoIndex = -1;
-                    for (let index = 0; index < existing.length; index += 1) {
-                      const item = existing[index];
-                      if (item.articleId !== article.id) continue;
-                      if (
-                        (type === 'read' && item.type === 'open') ||
-                        (type === 'thumbs_up' && item.type === 'boost') ||
-                        (type === 'hide' && item.type === 'thumbs_down') ||
-                        ((type === 'restore' || type === 'unhide') &&
-                          item.type === 'boost')
-                      ) {
-                        absorbedIntoIndex = index;
-                        break;
-                      }
+
+                const hideGroupKey = `${article.id}:hide`;
+                const thumbsUpGroupKey = `${article.id}:thumbs_up`;
+                /** @type {OfflineMutation | undefined} */
+                let previousAuthBlocked;
+                let hasNewerHideGroup = false;
+                let hasNewerThumbsUpGroup = false;
+                let clearedRejection =
+                  type === 'thumbs_up' && wasArticleRejected;
+                let cancelledOpen = false;
+                /** @type {number[]} */
+                const rewrittenIndices = [];
+
+                /** @param {number} removeIndex */
+                const spliceExistingAt = (removeIndex) => {
+                  existing.splice(removeIndex, 1);
+                  for (let idx = 0; idx < rewrittenIndices.length; idx += 1) {
+                    if (rewrittenIndices[idx] > removeIndex) {
+                      rewrittenIndices[idx] -= 1;
                     }
-
-                    if (absorbedIntoIndex >= 0) {
-                      /** @type {OfflineMutation | undefined} */
-                      let authSource;
-                      for (
-                        let index = existing.length - 1;
-                        index >= 0;
-                        index -= 1
-                      ) {
-                        if (index === absorbedIntoIndex) continue;
-                        const item = existing[index];
-                        if (item.articleId !== article.id) continue;
-                        if (
-                          (type === 'restore' || type === 'unhide') &&
-                          item.type === 'open'
-                        ) {
-                          if (
-                            !authSource &&
-                            item.state === 'blocked' &&
-                            item.blockedStatus === 401
-                          ) {
-                            authSource = item;
-                          }
-                          if (item.hideOnOpen !== false) {
-                            const updatedOpen = { ...item, hideOnOpen: false };
-                            existing[index] = updatedOpen;
-                            outboxStore.put(updatedOpen);
-                          }
-                          continue;
-                        }
-                        if (
-                          item.dedupeKey === dedupeKey ||
-                          supersedesOfflineType(type, item.type)
-                        ) {
-                          if (
-                            !authSource &&
-                            item.state === 'blocked' &&
-                            item.blockedStatus === 401
-                          ) {
-                            authSource = item;
-                          }
-                          outboxStore.delete(item.id);
-                          existing.splice(index, 1);
-                          if (index < absorbedIntoIndex) {
-                            absorbedIntoIndex -= 1;
-                          }
-                        }
-                      }
-                      const absorbed = existing[absorbedIntoIndex];
-                      const nextAbsorbed = withInheritedOfflineAuthBlock(
-                        absorbed,
-                        authSource,
-                      );
-                      if (nextAbsorbed !== absorbed) {
-                        existing[absorbedIntoIndex] = nextAbsorbed;
-                        outboxStore.put(nextAbsorbed);
-                      }
-                      hasAuthBlock = existing.some(
-                        (item) =>
-                          item.state === 'blocked' &&
-                          (item.blockedStatus === 401 ||
-                            item.blockedStatus === 403),
-                      );
-                      applyActionToRecord(article, type, options);
-                      articleStore.put(article);
-                      return;
-                    }
-
-                    const hideGroupKey = `${article.id}:hide`;
-                    const thumbsUpGroupKey = `${article.id}:thumbs_up`;
-                    /** @type {OfflineMutation | undefined} */
-                    let previousAuthBlocked;
-                    let hasNewerHideGroup = false;
-                    let hasNewerThumbsUpGroup = false;
-                    let clearedRejection =
-                      type === 'thumbs_up' && wasArticleRejected;
-                    let cancelledOpen = false;
-                    /** @type {number[]} */
-                    const rewrittenIndices = [];
-
-                    /** @param {number} removeIndex */
-                    const spliceExistingAt = (removeIndex) => {
-                      existing.splice(removeIndex, 1);
-                      for (
-                        let idx = 0;
-                        idx < rewrittenIndices.length;
-                        idx += 1
-                      ) {
-                        if (rewrittenIndices[idx] > removeIndex) {
-                          rewrittenIndices[idx] -= 1;
-                        }
-                      }
-                    };
-
-                    for (
-                      let index = existing.length - 1;
-                      index >= 0;
-                      index -= 1
-                    ) {
-                      const item = existing[index];
-                      if (item.articleId !== article.id) continue;
-                      const itemIsHideGroup = item.dedupeKey === hideGroupKey;
-                      const itemIsThumbsUpGroup =
-                        item.dedupeKey === thumbsUpGroupKey;
-
-                      if (
-                        type === 'read' &&
-                        item.type === 'unread' &&
-                        !item.cancelledOpen
-                      ) {
-                        continue;
-                      }
-                      if (
-                        type === 'unthumbs_up' &&
-                        item.type === 'thumbs_up' &&
-                        !item.clearedRejection
-                      ) {
-                        if (
-                          !previousAuthBlocked &&
-                          item.state === 'blocked' &&
-                          item.blockedStatus === 401
-                        ) {
-                          previousAuthBlocked = item;
-                        }
-                        hasNewerThumbsUpGroup = true;
-                        continue;
-                      }
-                      if (
-                        type === 'unthumbs_up' &&
-                        (item.type === 'boost' ||
-                          (item.type === 'thumbs_up' && item.clearedRejection))
-                      ) {
-                        if (
-                          !previousAuthBlocked &&
-                          item.state === 'blocked' &&
-                          item.blockedStatus === 401
-                        ) {
-                          previousAuthBlocked = item;
-                        }
-                        if (!hasNewerHideGroup) {
-                          const rewritten = rewriteOfflineMutationType(
-                            item,
-                            'restore',
-                          );
-                          existing[index] = rewritten;
-                          outboxStore.put(rewritten);
-                          rewrittenIndices.push(index);
-                          hasNewerHideGroup = true;
-                        } else {
-                          outboxStore.delete(item.id);
-                          spliceExistingAt(index);
-                        }
-                        continue;
-                      }
-                      if (
-                        (type === 'restore' || type === 'unhide') &&
-                        item.type === 'thumbs_down'
-                      ) {
-                        if (
-                          !previousAuthBlocked &&
-                          item.state === 'blocked' &&
-                          item.blockedStatus === 401
-                        ) {
-                          previousAuthBlocked = item;
-                        }
-                        if (!hasNewerThumbsUpGroup) {
-                          const rewritten = rewriteOfflineMutationType(
-                            item,
-                            'unthumbs_up',
-                          );
-                          existing[index] = rewritten;
-                          outboxStore.put(rewritten);
-                          rewrittenIndices.push(index);
-                          hasNewerThumbsUpGroup = true;
-                        } else {
-                          outboxStore.delete(item.id);
-                          spliceExistingAt(index);
-                        }
-                        continue;
-                      }
-                      if (
-                        (type === 'hide' ||
-                          type === 'unhide' ||
-                          type === 'restore') &&
-                        item.type === 'open'
-                      ) {
-                        if (
-                          !previousAuthBlocked &&
-                          item.state === 'blocked' &&
-                          item.blockedStatus === 401
-                        ) {
-                          previousAuthBlocked = item;
-                        }
-                        if (item.hideOnOpen !== false) {
-                          const rewritten = { ...item, hideOnOpen: false };
-                          existing[index] = rewritten;
-                          outboxStore.put(rewritten);
-                        }
-                        continue;
-                      }
-                      if (
-                        type === 'hide' &&
-                        (item.type === 'boost' ||
-                          item.type === 'restore' ||
-                          item.type === 'unhide')
-                      ) {
-                        if (itemIsHideGroup) hasNewerHideGroup = true;
-                        if (itemIsThumbsUpGroup) hasNewerThumbsUpGroup = true;
-                        continue;
-                      }
-                      if (
-                        item.dedupeKey === dedupeKey ||
-                        supersedesOfflineType(type, item.type)
-                      ) {
-                        if (
-                          !previousAuthBlocked &&
-                          item.state === 'blocked' &&
-                          item.blockedStatus === 401
-                        ) {
-                          previousAuthBlocked = item;
-                        }
-                        if (
-                          type === 'thumbs_up' &&
-                          item.type === 'thumbs_down'
-                        ) {
-                          clearedRejection = true;
-                        }
-                        if (type === 'unread' && item.type === 'open') {
-                          cancelledOpen = true;
-                        }
-                        outboxStore.delete(item.id);
-                        spliceExistingAt(index);
-                        continue;
-                      }
-                      if (itemIsHideGroup) hasNewerHideGroup = true;
-                      if (itemIsThumbsUpGroup) hasNewerThumbsUpGroup = true;
-                    }
-
-                    for (const rwIndex of rewrittenIndices) {
-                      const currentRw = existing[rwIndex];
-                      const nextRw = withInheritedOfflineAuthBlock(
-                        currentRw,
-                        previousAuthBlocked,
-                      );
-                      if (nextRw !== currentRw) {
-                        existing[rwIndex] = nextRw;
-                        outboxStore.put(nextRw);
-                      }
-                    }
-
-                    const nextSeq =
-                      Math.max(
-                        Number((seqReq.result && seqReq.result.value) || 0),
-                        0,
-                        ...existing.map((item) => Number(item.sequence) || 0),
-                      ) + 1;
-                    const now = Date.now();
-                    const inheritAuthBlock =
-                      previousAuthBlocked?.state === 'blocked' &&
-                      previousAuthBlocked.blockedStatus === 401;
-                    /** @type {OfflineMutation} */
-                    const mutation = {
-                      id: createId('offline-mutation'),
-                      idempotencyKey: createId('offline-idempotency'),
-                      scope,
-                      articleId: article.id,
-                      type,
-                      ...(type === 'open' &&
-                      typeof options?.hideOnOpen === 'boolean'
-                        ? { hideOnOpen: options.hideOnOpen }
-                        : {}),
-                      ...(type === 'thumbs_up' && clearedRejection
-                        ? { clearedRejection: true }
-                        : {}),
-                      ...(type === 'unread' && cancelledOpen
-                        ? { cancelledOpen: true }
-                        : {}),
-                      dedupeKey,
-                      sequence: nextSeq,
-                      queuedAt: now,
-                      attempts: 0,
-                      nextAttemptAt: now,
-                      state: inheritAuthBlock ? 'blocked' : 'pending',
-                      ...(inheritAuthBlock
-                        ? {
-                            blockedStatus: 401,
-                            lastError:
-                              previousAuthBlocked?.lastError || 'Unauthorized',
-                          }
-                        : {}),
-                    };
-                    hasAuthBlock =
-                      inheritAuthBlock ||
-                      existing.some(
-                        (item) =>
-                          item.state === 'blocked' &&
-                          (item.blockedStatus === 401 ||
-                            item.blockedStatus === 403),
-                      );
-                    outboxStore.put(mutation);
-                    metaStore.put({ key: seqKey, value: nextSeq });
-                    applyActionToRecord(article, type, options);
-                    articleStore.put(article);
-                  };
+                  }
                 };
+
+                for (let index = existing.length - 1; index >= 0; index -= 1) {
+                  const item = existing[index];
+                  if (item.articleId !== article.id) continue;
+                  const itemIsHideGroup = item.dedupeKey === hideGroupKey;
+                  const itemIsThumbsUpGroup =
+                    item.dedupeKey === thumbsUpGroupKey;
+
+                  if (
+                    type === 'read' &&
+                    item.type === 'unread' &&
+                    !item.cancelledOpen
+                  ) {
+                    continue;
+                  }
+                  if (
+                    type === 'unthumbs_up' &&
+                    item.type === 'thumbs_up' &&
+                    !item.clearedRejection
+                  ) {
+                    if (
+                      !previousAuthBlocked &&
+                      item.state === 'blocked' &&
+                      item.blockedStatus === 401
+                    ) {
+                      previousAuthBlocked = item;
+                    }
+                    hasNewerThumbsUpGroup = true;
+                    continue;
+                  }
+                  if (
+                    type === 'unthumbs_up' &&
+                    (item.type === 'boost' ||
+                      (item.type === 'thumbs_up' && item.clearedRejection))
+                  ) {
+                    if (
+                      !previousAuthBlocked &&
+                      item.state === 'blocked' &&
+                      item.blockedStatus === 401
+                    ) {
+                      previousAuthBlocked = item;
+                    }
+                    if (!hasNewerHideGroup) {
+                      const rewritten = rewriteOfflineMutationType(
+                        item,
+                        'restore',
+                      );
+                      existing[index] = rewritten;
+                      outboxStore.put(rewritten);
+                      rewrittenIndices.push(index);
+                      hasNewerHideGroup = true;
+                    } else {
+                      outboxStore.delete(item.id);
+                      spliceExistingAt(index);
+                    }
+                    continue;
+                  }
+                  if (
+                    (type === 'restore' || type === 'unhide') &&
+                    item.type === 'thumbs_down'
+                  ) {
+                    if (
+                      !previousAuthBlocked &&
+                      item.state === 'blocked' &&
+                      item.blockedStatus === 401
+                    ) {
+                      previousAuthBlocked = item;
+                    }
+                    if (!hasNewerThumbsUpGroup) {
+                      const rewritten = rewriteOfflineMutationType(
+                        item,
+                        'unthumbs_up',
+                      );
+                      existing[index] = rewritten;
+                      outboxStore.put(rewritten);
+                      rewrittenIndices.push(index);
+                      hasNewerThumbsUpGroup = true;
+                    } else {
+                      outboxStore.delete(item.id);
+                      spliceExistingAt(index);
+                    }
+                    continue;
+                  }
+                  if (
+                    (type === 'hide' ||
+                      type === 'unhide' ||
+                      type === 'restore') &&
+                    item.type === 'open'
+                  ) {
+                    if (
+                      !previousAuthBlocked &&
+                      item.state === 'blocked' &&
+                      item.blockedStatus === 401
+                    ) {
+                      previousAuthBlocked = item;
+                    }
+                    if (item.hideOnOpen !== false) {
+                      const rewritten = { ...item, hideOnOpen: false };
+                      existing[index] = rewritten;
+                      outboxStore.put(rewritten);
+                    }
+                    continue;
+                  }
+                  if (
+                    type === 'hide' &&
+                    (item.type === 'boost' ||
+                      item.type === 'restore' ||
+                      item.type === 'unhide')
+                  ) {
+                    if (itemIsHideGroup) hasNewerHideGroup = true;
+                    if (itemIsThumbsUpGroup) hasNewerThumbsUpGroup = true;
+                    continue;
+                  }
+                  if (
+                    item.dedupeKey === dedupeKey ||
+                    supersedesOfflineType(type, item.type)
+                  ) {
+                    if (
+                      !previousAuthBlocked &&
+                      item.state === 'blocked' &&
+                      item.blockedStatus === 401
+                    ) {
+                      previousAuthBlocked = item;
+                    }
+                    if (type === 'thumbs_up' && item.type === 'thumbs_down') {
+                      clearedRejection = true;
+                    }
+                    if (type === 'unread' && item.type === 'open') {
+                      cancelledOpen = true;
+                    }
+                    outboxStore.delete(item.id);
+                    spliceExistingAt(index);
+                    continue;
+                  }
+                  if (itemIsHideGroup) hasNewerHideGroup = true;
+                  if (itemIsThumbsUpGroup) hasNewerThumbsUpGroup = true;
+                }
+
+                for (const rwIndex of rewrittenIndices) {
+                  const currentRw = existing[rwIndex];
+                  const nextRw = withInheritedOfflineAuthBlock(
+                    currentRw,
+                    previousAuthBlocked,
+                  );
+                  if (nextRw !== currentRw) {
+                    existing[rwIndex] = nextRw;
+                    outboxStore.put(nextRw);
+                  }
+                }
+
+                const nextSeq =
+                  Math.max(
+                    Number((seqReq.result && seqReq.result.value) || 0),
+                    0,
+                    ...existing.map((item) => Number(item.sequence) || 0),
+                  ) + 1;
+                const now = Date.now();
+                const inheritAuthBlock =
+                  previousAuthBlocked?.state === 'blocked' &&
+                  previousAuthBlocked.blockedStatus === 401;
+                /** @type {OfflineMutation} */
+                const mutation = {
+                  id: createId('offline-mutation'),
+                  idempotencyKey: createId('offline-idempotency'),
+                  scope,
+                  articleId: article.id,
+                  type,
+                  ...(type === 'open' &&
+                  typeof options?.hideOnOpen === 'boolean'
+                    ? { hideOnOpen: options.hideOnOpen }
+                    : {}),
+                  ...(type === 'thumbs_up' && clearedRejection
+                    ? { clearedRejection: true }
+                    : {}),
+                  ...(type === 'unread' && cancelledOpen
+                    ? { cancelledOpen: true }
+                    : {}),
+                  dedupeKey,
+                  sequence: nextSeq,
+                  queuedAt: now,
+                  attempts: 0,
+                  nextAttemptAt: now,
+                  state: inheritAuthBlock ? 'blocked' : 'pending',
+                  ...(inheritAuthBlock
+                    ? {
+                        blockedStatus: 401,
+                        lastError:
+                          previousAuthBlocked?.lastError || 'Unauthorized',
+                      }
+                    : {}),
+                };
+                hasAuthBlock =
+                  inheritAuthBlock ||
+                  existing.some(
+                    (item) =>
+                      item.state === 'blocked' &&
+                      (item.blockedStatus === 401 ||
+                        item.blockedStatus === 403),
+                  );
+                outboxStore.put(mutation);
+                metaStore.put({ key: seqKey, value: nextSeq });
+                applyActionToRecord(article, type, options);
+                articleStore.put(article);
               };
-              tx.oncomplete = () => resolve({ queued, hasAuthBlock });
-              tx.onerror = () => reject(tx.error);
-            }),
-        )
-      );
+            };
+          };
+          return () => ({ queued, hasAuthBlock });
+        },
+      ),
+    );
     if (txOutcome.queued && !txOutcome.hasAuthBlock) {
       void requestOfflineSync(scope).then((delegated) => {
         if (!delegated && navigator.onLine !== false) {
@@ -8098,8 +8281,8 @@
         right.timestamp === 0
       ) {
         const rankDiff =
-          (right.article.offline_rank_score ?? -Infinity) -
-          (left.article.offline_rank_score ?? -Infinity);
+          computeOfflinePersonalizedRankScore(right.article, nowMs) -
+          computeOfflinePersonalizedRankScore(left.article, nowMs);
         if (rankDiff !== 0) return rankDiff;
       }
       return right.article.id.localeCompare(left.article.id);
@@ -9101,12 +9284,24 @@
           item.cacheVersion === cacheVersion;
 
         /**
+         * @param {CachedArticle} article
+         * @returns {number}
+         */
+        const getSavedSortTimestamp = (article) =>
+          article.saved_at ??
+          article.updated_at ??
+          article.fetched_at ??
+          article.updatedAt ??
+          0;
+
+        /**
          * @param {CachedArticle[]} items
          * @param {string | null} sortMode
          * @returns {CachedArticle[]}
          */
-        const sortStreamArticles = (items, sortMode) =>
-          [...items].sort((left, right) => {
+        const sortStreamArticles = (items, sortMode) => {
+          const nowMs = Date.now();
+          return [...items].sort((left, right) => {
             if (sortMode === 'newest' || sortMode === 'recent') {
               return (
                 (right.published_at ||
@@ -9129,12 +9324,41 @@
               );
             }
             return (
-              (right.offline_rank_score ?? -Infinity) -
-                (left.offline_rank_score ?? -Infinity) ||
+              computeOfflinePersonalizedRankScore(right, nowMs) -
+                computeOfflinePersonalizedRankScore(left, nowMs) ||
               (right.published_at || right.fetched_at || 0) -
-                (left.published_at || left.fetched_at || 0)
+                (left.published_at || left.fetched_at || 0) ||
+              right.id.localeCompare(left.id)
             );
           });
+        };
+
+        /**
+         * @param {CachedArticle[]} items
+         * @param {string | null} sortMode
+         * @returns {CachedArticle[]}
+         */
+        const sortSavedArticles = (items, sortMode) => {
+          const nowMs = Date.now();
+          return [...items].sort((left, right) => {
+            if (sortMode === 'oldest') {
+              return (
+                getSavedSortTimestamp(left) - getSavedSortTimestamp(right) ||
+                left.id.localeCompare(right.id)
+              );
+            }
+            if (sortMode === 'ranked') {
+              const scoreDiff =
+                computeOfflinePersonalizedRankScore(right, nowMs) -
+                computeOfflinePersonalizedRankScore(left, nowMs);
+              if (scoreDiff !== 0) return scoreDiff;
+            }
+            return (
+              getSavedSortTimestamp(right) - getSavedSortTimestamp(left) ||
+              right.id.localeCompare(left.id)
+            );
+          });
+        };
 
         const initialSearchParams = new URLSearchParams(location.search);
         const isStreamPath =
@@ -9143,8 +9367,13 @@
          * @param {string | null} rawSort
          * @returns {string | null}
          */
-        const resolveEffectiveSort = (rawSort) =>
-          rawSort === 'ranked'
+        const resolveEffectiveSort = (rawSort) => {
+          if (path === '/saved') {
+            if (rawSort === 'ranked') return 'ranked';
+            if (rawSort === 'oldest') return 'oldest';
+            return 'newest';
+          }
+          return rawSort === 'ranked'
             ? 'ranked'
             : rawSort === 'newest' || rawSort === 'latest'
               ? 'newest'
@@ -9155,6 +9384,7 @@
                   : isStreamPath
                     ? defaultSort
                     : rawSort;
+        };
         const activeOutbox = (outbox || [])
           .filter(
             (item) =>
@@ -9467,8 +9697,14 @@
               renderArticles([], database, scope, renderCurrentRoute);
             }
           } else if (path === '/saved') {
+            const unreadOnly = liveParams.get('unread') === '1';
             renderArticles(
-              orderedStream.filter((article) => article.saved),
+              sortSavedArticles(
+                ownArticles.filter(
+                  (article) => article.saved && (!unreadOnly || !article.read),
+                ),
+                liveSort,
+              ),
               database,
               scope,
               renderCurrentRoute,
