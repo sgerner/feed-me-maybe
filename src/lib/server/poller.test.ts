@@ -1605,4 +1605,146 @@ describe('poller scheduling and startup reclaim', () => {
       else process.env.PROXY_BASE_URL = originalProxy;
     }
   });
+
+  it('persists last_history_prune_at and skips startup pruning on restarts within 24 hours', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { pollFeeds, stopPolling } = await import('./poller');
+    const logging = await import('#lib/server/logging.ts');
+    const db = getDb();
+    const baseNow = 1_750_000_000_000;
+    const hourMs = 60 * 60 * 1000;
+    const dayMs = 24 * hourMs;
+
+    const pruneSpy = vi.spyOn(logging, 'pruneOperationalHistory');
+    try {
+      await pollFeeds(baseNow);
+      expect(pruneSpy).toHaveBeenCalledTimes(1);
+      expect(pruneSpy).toHaveBeenLastCalledWith(baseNow);
+      expect(
+        db
+          .prepare(
+            "SELECT value FROM app_settings WHERE key = 'last_history_prune_at'",
+          )
+          .pluck()
+          .get(),
+      ).toBe(String(baseNow));
+
+      // Simulate server restart 2 hours later: cached schedule resets, DB skips startup prune
+      stopPolling();
+      await pollFeeds(baseNow + 2 * hourMs);
+      expect(pruneSpy).toHaveBeenCalledTimes(1);
+
+      // Still skipped just before 24 hours
+      await pollFeeds(baseNow + dayMs - 1);
+      expect(pruneSpy).toHaveBeenCalledTimes(1);
+
+      // Runs again once 24 hours have elapsed and updates persisted timestamp
+      await pollFeeds(baseNow + dayMs);
+      expect(pruneSpy).toHaveBeenCalledTimes(2);
+      expect(pruneSpy).toHaveBeenLastCalledWith(baseNow + dayMs);
+      expect(
+        db
+          .prepare(
+            "SELECT value FROM app_settings WHERE key = 'last_history_prune_at'",
+          )
+          .pluck()
+          .get(),
+      ).toBe(String(baseNow + dayMs));
+    } finally {
+      pruneSpy.mockRestore();
+    }
+  });
+
+  it('ignores future or invalid last_history_prune_at values so due pruning still runs', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { pollFeeds, stopPolling } = await import('./poller');
+    const logging = await import('#lib/server/logging.ts');
+    const db = getDb();
+    const baseNow = 1_750_000_000_000;
+
+    const pruneSpy = vi.spyOn(logging, 'pruneOperationalHistory');
+    try {
+      // Future timestamp (e.g. clock rolled back)
+      db.prepare(
+        `INSERT INTO app_settings (key, value, updated_at)
+         VALUES ('last_history_prune_at', ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      ).run(String(baseNow + 60_000), baseNow);
+      stopPolling();
+      await pollFeeds(baseNow);
+      expect(pruneSpy).toHaveBeenCalledTimes(1);
+      expect(
+        db
+          .prepare(
+            "SELECT value FROM app_settings WHERE key = 'last_history_prune_at'",
+          )
+          .pluck()
+          .get(),
+      ).toBe(String(baseNow));
+
+      // Invalid / corrupt value
+      db.prepare(
+        "UPDATE app_settings SET value = 'not-a-timestamp' WHERE key = 'last_history_prune_at'",
+      ).run();
+      stopPolling();
+      await pollFeeds(baseNow + 1_000);
+      expect(pruneSpy).toHaveBeenCalledTimes(2);
+      expect(
+        db
+          .prepare(
+            "SELECT value FROM app_settings WHERE key = 'last_history_prune_at'",
+          )
+          .pluck()
+          .get(),
+      ).toBe(String(baseNow + 1_000));
+    } finally {
+      pruneSpy.mockRestore();
+    }
+  });
+
+  it('advances in-memory prune schedule on error without persisting last_history_prune_at', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { pollFeeds, stopPolling } = await import('./poller');
+    const logging = await import('#lib/server/logging.ts');
+    const db = getDb();
+    const baseNow = 1_750_000_000_000;
+    const hourMs = 60 * 60 * 1000;
+
+    const pruneSpy = vi
+      .spyOn(logging, 'pruneOperationalHistory')
+      .mockImplementationOnce(() => {
+        throw new Error('simulated transient prune lock');
+      });
+    try {
+      await pollFeeds(baseNow);
+      expect(pruneSpy).toHaveBeenCalledTimes(1);
+      expect(
+        db
+          .prepare(
+            "SELECT value FROM app_settings WHERE key = 'last_history_prune_at'",
+          )
+          .pluck()
+          .get(),
+      ).toBeUndefined();
+
+      // Next poll in the same process does not tight-loop on transient failure
+      await pollFeeds(baseNow + hourMs);
+      expect(pruneSpy).toHaveBeenCalledTimes(1);
+
+      // After restart, unpersisted timestamp allows pruning to retry and persist on success
+      stopPolling();
+      await pollFeeds(baseNow + 2 * hourMs);
+      expect(pruneSpy).toHaveBeenCalledTimes(2);
+      expect(
+        db
+          .prepare(
+            "SELECT value FROM app_settings WHERE key = 'last_history_prune_at'",
+          )
+          .pluck()
+          .get(),
+      ).toBe(String(baseNow + 2 * hourMs));
+    } finally {
+      pruneSpy.mockRestore();
+    }
+  });
 });

@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import {
   chmodSync,
@@ -539,6 +539,7 @@ describe('Database initialization', () => {
         226,
         227,
         228,
+        229,
       ];
       expect(versions).toEqual(expectedVersions);
       expect(db.pragma('table_info(articles)')).toEqual(
@@ -722,7 +723,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228,
+        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229,
       ]);
       expect(db.pragma('table_info(feeds)')).toEqual(
         expect.arrayContaining([
@@ -827,8 +828,8 @@ describe('Database initialization', () => {
 
       const defaultOut = dockerHarness.run();
       expect(defaultOut).toContain("integrity: 'ok'");
-      expect(defaultOut).toContain('schemaVersion: 228');
-      expect(defaultOut).toContain('schemaMigrationCount: 34');
+      expect(defaultOut).toContain('schemaVersion: 229');
+      expect(defaultOut).toContain('schemaMigrationCount: 35');
       expect(defaultOut).toContain('savedArticles: 2');
       expect(dockerHarness.readInvocations().at(-1)).toMatchObject({
         containerName: 'feed-me-maybe',
@@ -838,8 +839,8 @@ describe('Database initialization', () => {
 
       const healthyOut = dockerHarness.run(readonlySnapshot);
       expect(healthyOut).toContain("integrity: 'ok'");
-      expect(healthyOut).toContain('schemaVersion: 228');
-      expect(healthyOut).toContain('schemaMigrationCount: 34');
+      expect(healthyOut).toContain('schemaVersion: 229');
+      expect(healthyOut).toContain('schemaMigrationCount: 35');
       expect(healthyOut).toContain('savedArticles: 2');
       expect(healthyOut).toContain(readonlySnapshot);
       expect(dockerHarness.readInvocations().at(-1)).toMatchObject({
@@ -1708,7 +1709,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228,
+        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229,
       ]);
       expect(upgraded.pragma('integrity_check', { simple: true })).toBe('ok');
 
@@ -1927,7 +1928,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228,
+        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229,
       ]);
       expect(
         secondStartup
@@ -2288,6 +2289,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
           226,
           227,
           228,
+          229,
         ]);
 
         const insFeed = rawV16.prepare(
@@ -2409,7 +2411,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228,
+        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229,
       ]);
       expect(
         db
@@ -2674,6 +2676,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
           226,
           227,
           228,
+          229,
         ]);
 
         const now = Date.now();
@@ -2990,7 +2993,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
 
       const expectedVersions = [
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228,
+        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229,
       ];
       expect(
         firstCombined
@@ -3548,7 +3551,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
       .all();
     expect(afterUpgradeVersions).toEqual([
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
-      22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228,
+      22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229,
     ]);
     const upgradedIndexes = db
       .prepare(
@@ -3726,7 +3729,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
         .all(),
     ).toEqual([
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
-      22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228,
+      22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229,
     ]);
   });
 
@@ -4093,7 +4096,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228,
+        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229,
       ]);
 
       expect(
@@ -4245,7 +4248,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228,
+        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229,
       ]);
     } finally {
       closeDb();
@@ -4402,7 +4405,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
       const upgradedDb = getDb();
       const expectedUpgradedVersions = [
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228,
+        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229,
       ];
 
       expect(
@@ -4891,5 +4894,286 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
     } finally {
       memDb.close();
     }
+  });
+
+  it('upgrades operational retention indexes via migration 229 and remains idempotent across restarts', async () => {
+    const { getDb } = await import('./index');
+    const { initializeDatabase } = await import('./migrate');
+    const db = getDb();
+
+    db.exec(`
+      DROP INDEX IF EXISTS idx_fetch_logs_prunable_created;
+      DROP INDEX IF EXISTS idx_fetch_logs_feed_success_completed;
+      DROP INDEX IF EXISTS idx_webhook_deliveries_completed;
+      CREATE INDEX idx_webhook_deliveries_completed
+        ON webhook_deliveries (completed_at);
+      DROP INDEX IF EXISTS idx_jobs_prunable_completed;
+      CREATE INDEX idx_jobs_prunable_completed
+        ON jobs (completed_at)
+        WHERE type IN ('feed_fetch', 'article_crawl', 'ai_process', 'webhook_deliver', 'jev_process') AND status IN ('completed', 'failed');
+      DELETE FROM schema_migrations WHERE version = 229;
+    `);
+
+    initializeDatabase();
+    // Second startup must remain idempotent
+    initializeDatabase();
+
+    expect(
+      db
+        .prepare(
+          'SELECT version, name FROM schema_migrations WHERE version = 229',
+        )
+        .get(),
+    ).toEqual({
+      version: 229,
+      name: 'operational_history_retention_indexes',
+    });
+
+    const getIndexSql = (name: string) =>
+      db
+        .prepare(
+          "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?",
+        )
+        .pluck()
+        .get(name) as string | undefined;
+
+    expect(getIndexSql('idx_fetch_logs_prunable_created')).toContain(
+      "status NOT IN ('pending', 'fetching')",
+    );
+    expect(getIndexSql('idx_fetch_logs_feed_success_completed')).toContain(
+      "status = 'success'",
+    );
+    expect(getIndexSql('idx_webhook_deliveries_completed')).toContain('CASE');
+    expect(getIndexSql('idx_webhook_deliveries_completed')).toContain(
+      "status IN ('delivered', 'failed')",
+    );
+    expect(getIndexSql('idx_jobs_prunable_completed')).toContain(
+      '(status, completed_at)',
+    );
+    expect(getIndexSql('idx_jobs_prunable_completed')).toContain(
+      "'jev_process'",
+    );
+  });
+
+  it('prunes operational history without full table scans before and after ANALYZE while preserving retention rules', async () => {
+    const { getDb } = await import('./index');
+    const { pruneOperationalHistory } = await import('#lib/server/logging.ts');
+    const db = getDb();
+    const now = 1_750_000_000_000;
+    const dayMs = 24 * 60 * 60 * 1000;
+    const fortyDaysAgo = now - 40 * dayMs;
+    const thirtyFiveDaysAgo = now - 35 * dayMs;
+    const thirtyOneDaysAgo = now - 31 * dayMs;
+
+    // Seed feeds, fetch logs (including same-ms tie-break by rowid), webhooks, deliveries (including NULL completed_at), articles, and jobs
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES ('ret-feed-1', 'https://ret-1.example/rss', 'Retention Feed 1', 1, ?, ?),
+              ('ret-feed-empty', 'https://ret-empty.example/rss', 'Empty Feed', 1, ?, ?)`,
+    ).run(fortyDaysAgo, fortyDaysAgo, fortyDaysAgo, fortyDaysAgo);
+
+    db.prepare(
+      `INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, completed_at, created_at)
+       VALUES ('ret-ffl-old-err', 'ret-feed-1', 'error', ?, ?, ?),
+              ('ret-ffl-old-ok-1', 'ret-feed-1', 'success', ?, ?, ?),
+              ('ret-ffl-newest-ok', 'ret-feed-1', 'success', ?, ?, ?),
+              ('ret-ffl-tie-newer-rowid', 'ret-feed-1', 'error', ?, ?, ?)`,
+    ).run(
+      fortyDaysAgo,
+      fortyDaysAgo,
+      fortyDaysAgo,
+      thirtyFiveDaysAgo,
+      thirtyFiveDaysAgo,
+      thirtyFiveDaysAgo,
+      thirtyOneDaysAgo,
+      thirtyOneDaysAgo,
+      thirtyOneDaysAgo,
+      thirtyOneDaysAgo,
+      thirtyOneDaysAgo,
+      thirtyOneDaysAgo,
+    );
+
+    db.prepare(
+      `INSERT INTO webhooks (id, url, name, events, enabled, created_at, updated_at)
+       VALUES ('ret-hook-1', 'https://ret-hook.example/wh', 'Retention Hook', '["article.saved"]', 1, ?, ?),
+              ('ret-hook-empty', 'https://ret-hook-empty.example/wh', 'Empty Hook', '["article.saved"]', 1, ?, ?)`,
+    ).run(fortyDaysAgo, fortyDaysAgo, fortyDaysAgo, fortyDaysAgo);
+
+    db.prepare(
+      `INSERT INTO webhook_deliveries (id, webhook_id, job_id, event_type, payload, status, attempts, max_attempts, completed_at, created_at, updated_at)
+       VALUES ('ret-wd-null-completed-old', 'ret-hook-1', NULL, 'article.saved', '{}', 'failed', 4, 4, NULL, ?, ?),
+              ('ret-wd-old-ok', 'ret-hook-1', NULL, 'article.saved', '{}', 'delivered', 1, 4, ?, ?, ?),
+              ('ret-wd-latest-ok', 'ret-hook-1', NULL, 'article.saved', '{}', 'delivered', 1, 4, ?, ?, ?),
+              ('ret-wd-latest-fail-null', 'ret-hook-1', NULL, 'article.saved', '{}', 'failed', 4, 4, NULL, ?, ?)`,
+    ).run(
+      fortyDaysAgo,
+      fortyDaysAgo,
+      thirtyFiveDaysAgo,
+      thirtyFiveDaysAgo,
+      thirtyFiveDaysAgo,
+      thirtyOneDaysAgo - 1000,
+      thirtyOneDaysAgo - 1000,
+      thirtyOneDaysAgo - 1000,
+      thirtyOneDaysAgo,
+      thirtyOneDaysAgo,
+    );
+
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, fetched_at, read, saved, jev_score, created_at, updated_at)
+       VALUES ('ret-art-1', 'ret-feed-1', 'https://ret-1.example/a1', 'Retention Article', 'Summary', '<p>Summary</p>', 'summary', ?, 0, 0, NULL, ?, ?)`,
+    ).run(fortyDaysAgo, fortyDaysAgo, fortyDaysAgo);
+
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, completed_at, created_at)
+       VALUES ('ret-job-old-fetch', 'feed_fetch', 'completed', '{"feedId":"ret-feed-1"}', '{}', ?, ?),
+              ('ret-job-crawl-tombstone', 'article_crawl', 'completed', '{"articleId":"ret-art-1"}', '{"upgraded":false}', ?, ?),
+              ('ret-job-jev-tombstone', 'jev_process', 'completed', '{"articleId":"ret-art-1","backfill":true}', '{"processed":1}', ?, ?)`,
+    ).run(
+      thirtyFiveDaysAgo,
+      thirtyFiveDaysAgo,
+      thirtyFiveDaysAgo,
+      thirtyFiveDaysAgo,
+      thirtyFiveDaysAgo,
+      thirtyFiveDaysAgo,
+    );
+
+    const origPrepare = db.prepare.bind(db);
+    const capturedSqls: string[] = [];
+    const prepSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      if (!sql.trim().startsWith('EXPLAIN')) {
+        capturedSqls.push(sql);
+      }
+      return origPrepare(sql);
+    }) as typeof db.prepare);
+
+    try {
+      pruneOperationalHistory(now);
+    } finally {
+      prepSpy.mockRestore();
+    }
+
+    // No UPDATE articles scan inside pruneOperationalHistory
+    expect(capturedSqls.some((sql) => /UPDATE\s+articles/i.test(sql))).toBe(
+      false,
+    );
+
+    const fflSql = capturedSqls.find((sql) =>
+      sql.includes('DELETE FROM feed_fetch_logs'),
+    );
+    const wdSql = capturedSqls.find((sql) =>
+      sql.includes('DELETE FROM webhook_deliveries'),
+    );
+    const jobsSql = capturedSqls.find((sql) =>
+      sql.includes('DELETE FROM jobs'),
+    );
+    expect(fflSql).toBeDefined();
+    expect(wdSql).toBeDefined();
+    expect(jobsSql).toBeDefined();
+
+    const cutoff = now - 30 * dayMs;
+    const assertIndexedPlans = () => {
+      const fflPlan = (
+        db.prepare(`EXPLAIN QUERY PLAN ${fflSql!}`).all(cutoff) as Array<{
+          detail: string;
+        }>
+      ).map((r) => r.detail);
+      expect(
+        fflPlan.some((d) => d.includes('idx_fetch_logs_prunable_created')),
+      ).toBe(true);
+      expect(
+        fflPlan.some((d) => d.includes('idx_fetch_logs_feed_created')),
+      ).toBe(true);
+      expect(
+        fflPlan.some((d) =>
+          d.includes('idx_fetch_logs_feed_success_completed'),
+        ),
+      ).toBe(true);
+      expect(
+        fflPlan.some((d) => /^SCAN (?:feed_fetch_logs|ffl)\b/.test(d)),
+      ).toBe(false);
+
+      const wdPlan = (
+        db.prepare(`EXPLAIN QUERY PLAN ${wdSql!}`).all(cutoff) as Array<{
+          detail: string;
+        }>
+      ).map((r) => r.detail);
+      expect(
+        wdPlan.some((d) => d.includes('idx_webhook_deliveries_completed')),
+      ).toBe(true);
+      expect(
+        wdPlan.some((d) => /^SCAN (?:webhook_deliveries|wd)\b/.test(d)),
+      ).toBe(false);
+
+      const jobsPlan = (
+        db.prepare(`EXPLAIN QUERY PLAN ${jobsSql!}`).all(cutoff) as Array<{
+          detail: string;
+        }>
+      ).map((r) => r.detail);
+      expect(
+        jobsPlan.some((d) => d.includes('idx_jobs_prunable_completed')),
+      ).toBe(true);
+      expect(jobsPlan.some((d) => /^SCAN jobs\b/.test(d))).toBe(false);
+    };
+
+    assertIndexedPlans();
+
+    // Seed realistic recent rows so ANALYZE reflects a populated database rather than a 2-row table
+    const insertRecentLog = db.prepare(
+      `INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, completed_at, created_at)
+       VALUES (?, 'ret-feed-1', 'success', ?, ?, ?)`,
+    );
+    const insertRecentDelivery = db.prepare(
+      `INSERT INTO webhook_deliveries (id, webhook_id, job_id, event_type, payload, status, attempts, max_attempts, completed_at, created_at, updated_at)
+       VALUES (?, 'ret-hook-1', NULL, 'article.saved', '{}', 'delivered', 1, 4, ?, ?, ?)`,
+    );
+    const insertRecentJob = db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, completed_at, created_at)
+       VALUES (?, 'feed_fetch', 'completed', '{"feedId":"ret-feed-1"}', '{}', ?, ?)`,
+    );
+    for (let i = 0; i < 60; i++) {
+      const ts = now - dayMs + i * 1_000;
+      insertRecentLog.run(`ret-recent-ffl-${i}`, ts, ts, ts);
+      insertRecentDelivery.run(`ret-recent-wd-${i}`, ts, ts, ts);
+      insertRecentJob.run(`ret-recent-job-${i}`, ts, ts);
+    }
+    db.exec('ANALYZE');
+    assertIndexedPlans();
+    db.exec(`
+      DELETE FROM feed_fetch_logs WHERE id LIKE 'ret-recent-ffl-%';
+      DELETE FROM webhook_deliveries WHERE id LIKE 'ret-recent-wd-%';
+      DELETE FROM jobs WHERE id LIKE 'ret-recent-job-%';
+    `);
+
+    // Retention rules verified:
+    // - feed_fetch_logs keeps newest overall by rowid DESC + newest success
+    expect(
+      db
+        .prepare(
+          "SELECT id FROM feed_fetch_logs WHERE feed_id = 'ret-feed-1' ORDER BY id",
+        )
+        .pluck()
+        .all(),
+    ).toEqual(['ret-ffl-newest-ok', 'ret-ffl-tie-newer-rowid']);
+
+    // - webhook_deliveries prunes old NULL completed_at row and old delivered row,
+    //   retains newest terminal (even with NULL completed_at) and newest delivered
+    expect(
+      db
+        .prepare(
+          "SELECT id FROM webhook_deliveries WHERE webhook_id = 'ret-hook-1' ORDER BY id",
+        )
+        .pluck()
+        .all(),
+    ).toEqual(['ret-wd-latest-fail-null', 'ret-wd-latest-ok']);
+
+    // - jobs prunes old feed_fetch while keeping article_crawl and jev_process tombstones
+    expect(
+      db
+        .prepare("SELECT id FROM jobs WHERE id LIKE 'ret-job-%' ORDER BY id")
+        .pluck()
+        .all(),
+    ).toEqual(['ret-job-crawl-tombstone', 'ret-job-jev-tombstone']);
   });
 });
