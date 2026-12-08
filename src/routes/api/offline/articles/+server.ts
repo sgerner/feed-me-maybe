@@ -24,7 +24,7 @@ import {
   chronologicalOrderByClause,
   diversifiedOrderByClause,
   diversifiedScoreExpression,
-  rankingOrderExpression,
+  rankingScoreExpression,
   savedOrderByClause,
 } from '#lib/server/ranking.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
@@ -156,19 +156,38 @@ export const GET: RequestHandler = async ({ locals, request, url }) => {
                    f.site_url AS feed_site_url, f.category AS feed_category,
                    f.open_mode AS feed_open_mode, f.enabled AS feed_enabled`;
   const aiSummaryJoin = `LEFT JOIN article_ai_metadata am ON am.article_id = a.id AND am.analysis_status = 'ready'`;
+  const referenceTimeMs = Date.now();
+  const scoreExpr = rankingScoreExpression('a', referenceTimeMs);
+  const offlineUnreadWhere = `
+    a.read = 0 AND f.enabled = 1
+    AND COALESCE(a.hidden, 0) = 0
+    AND COALESCE(a.rejected, 0) = 0
+    AND COALESCE(a.thumbs_down, 0) = 0
+    AND a.cleared_at IS NULL
+  `;
+  const unreadDiversityCte = buildFeedDiversityCte(offlineUnreadWhere, {
+    partitionBy: 'a.feed_id',
+    referenceTimeMs,
+  });
   const savedArticles = db
     .prepare(
-      `SELECT ${baseColumns},
+      `WITH ${unreadDiversityCte}
+       SELECT ${baseColumns},
               (${optionalHideReasonExpr}) AS hide_reason,
               CASE WHEN ${buildPureHideOnOpenWhereClause('a')} THEN 1 ELSE 0 END AS hide_on_open,
               CASE
                 WHEN a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1
                 THEN ${stateChangedExpr}
                 ELSE NULL
-              END AS state_changed_at
+              END AS state_changed_at,
+              CASE
+                WHEN r.id IS NOT NULL THEN ${diversifiedScoreExpression('r')}
+                ELSE (${scoreExpr})
+              END AS offline_rank_score
        FROM articles a
        JOIN feeds f ON f.id = a.feed_id
        ${aiSummaryJoin}
+       LEFT JOIN ranked_article_ids r ON r.id = a.id
        WHERE a.saved = 1
        ORDER BY ${savedOrderByClause('a')}
        LIMIT ?`,
@@ -191,7 +210,6 @@ export const GET: RequestHandler = async ({ locals, request, url }) => {
 
   const digests = getCachedOfflineDigests(DEFAULT_OFFLINE_LIMITS.digests);
   const candidateBriefingIds = collectBriefingCandidateArticleIds(digests);
-  const scoreExpr = rankingOrderExpression('a');
 
   let briefingReadArticles: OfflineArticle[] = [];
   if (candidateBriefingIds.length > 0) {
@@ -236,23 +254,18 @@ export const GET: RequestHandler = async ({ locals, request, url }) => {
     0,
     UNREAD_ARTICLE_LIMIT - briefingReadArticles.length,
   );
-  const offlineUnreadWhere = `
-    a.saved = 0 AND a.read = 0 AND f.enabled = 1
-    AND COALESCE(a.hidden, 0) = 0
-    AND COALESCE(a.rejected, 0) = 0
-    AND COALESCE(a.thumbs_down, 0) = 0
-    AND a.cleared_at IS NULL
-  `;
   const unreadArticles =
     unreadLimit > 0
       ? (db
           .prepare(
-            `WITH ${buildFeedDiversityCte(offlineUnreadWhere, { partitionBy: 'a.feed_id' })},
+            `WITH ${unreadDiversityCte},
              ranked_unread AS (
-               SELECT id, published_at, fetched_at,
-                      ${diversifiedScoreExpression()} AS offline_rank_score
-               FROM ranked_article_ids
-               ORDER BY ${diversifiedOrderByClause()}
+               SELECT r.id, r.published_at, r.fetched_at,
+                      ${diversifiedScoreExpression('r')} AS offline_rank_score
+               FROM ranked_article_ids r
+               JOIN articles a ON a.id = r.id
+               WHERE a.saved = 0
+               ORDER BY ${diversifiedOrderByClause('r')}
                LIMIT ?
              )
              SELECT ${baseColumns},
@@ -276,7 +289,8 @@ export const GET: RequestHandler = async ({ locals, request, url }) => {
     .prepare(
       `SELECT ${baseColumns},
               CASE WHEN a.hidden = 1 THEN 'hide_on_open' ELSE NULL END AS hide_reason,
-              CASE WHEN a.hidden = 1 THEN 1 ELSE 0 END AS hide_on_open
+              CASE WHEN a.hidden = 1 THEN 1 ELSE 0 END AS hide_on_open,
+              (${scoreExpr}) AS offline_rank_score
        FROM articles a
        JOIN feeds f ON f.id = a.feed_id
        ${aiSummaryJoin}
@@ -335,7 +349,8 @@ export const GET: RequestHandler = async ({ locals, request, url }) => {
        SELECT ${baseColumns},
               r.hide_reason AS hide_reason,
               CASE WHEN r.hide_reason = 'hide_on_open' THEN 1 ELSE 0 END AS hide_on_open,
-              r.state_changed_at AS state_changed_at
+              r.state_changed_at AS state_changed_at,
+              (${scoreExpr}) AS offline_rank_score
        FROM top_recovery r
        CROSS JOIN articles a ON a.id = r.id
        CROSS JOIN feeds f ON f.id = a.feed_id
@@ -420,6 +435,7 @@ export const POST: RequestHandler = async ({ locals, request }) => {
   }
 
   const hideReasonExpr = buildOptionalHideReasonExpression('a');
+  const scoreExpr = rankingScoreExpression('a', stateSnapshot.snapshotAt);
   const rows = db
     .prepare(
       `SELECT a.id, a.feed_id, a.url, a.external_url, a.comments_url, a.title, a.author,
@@ -433,6 +449,7 @@ export const POST: RequestHandler = async ({ locals, request }) => {
               CASE WHEN ${buildPureHideOnOpenWhereClause('a')} THEN 1 ELSE 0 END AS hide_on_open,
               CASE WHEN a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1 THEN COALESCE(a.hidden_at, a.rejected_at, a.fetched_at) ELSE NULL END AS state_changed_at,
               a.heuristic_score, a.combined_score,
+              (${scoreExpr}) AS offline_rank_score,
               f.title AS feed_title, f.url AS feed_url,
               f.site_url AS feed_site_url, f.category AS feed_category,
               f.open_mode AS feed_open_mode,
