@@ -65,6 +65,7 @@ vi.mock('#lib/constants/article-open-modes.ts', () => ({
 }));
 
 vi.mock('#lib/client/csrf.ts', () => ({
+  FEED_DISCOVERY_TIMEOUT_MS: 30_000,
   fetchWithCsrf: (...args: unknown[]) =>
     globalThis.__feedDetailTestMocks?.fetchWithCsrf(...args),
 }));
@@ -3081,5 +3082,375 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     expect(bannerNullMeta?.textContent).toContain(
       'https://error-fallback.example/feed.xml',
     );
+  });
+
+  it('clears connection test banners on Feed URL, proxy, candidate, and Change URL edits and aborts in-flight requests', async () => {
+    mocks.pageStore.url = new URL('http://localhost/feeds/feed-1?settings=1');
+    const target = mountFeedDetail({
+      proxyAvailable: true,
+      feed: {
+        id: 'feed-1',
+        url: 'https://alpha.example.com/rss.xml',
+        use_proxy: 0,
+      },
+    });
+    await flushUi();
+
+    const getTestBtn = () =>
+      target.querySelector('#feed-test-connection-btn') as HTMLButtonElement;
+    const getStatusBanner = () =>
+      target.querySelector(
+        '#feed-connection-test-status',
+      ) as HTMLElement | null;
+    const getFeedUrlInput = () =>
+      target.querySelector('input[inputmode="url"]') as HTMLInputElement;
+    const getUseProxyCheckbox = () => {
+      const label = Array.from(target.querySelectorAll('label')).find((el) =>
+        el.textContent?.includes('Fetch through proxy'),
+      );
+      return label?.querySelector('input[type="checkbox"]') as HTMLInputElement;
+    };
+
+    const okResponse = () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        httpStatus: 200,
+        format: 'rss',
+        itemCount: 5,
+        title: 'Alpha Feed',
+        usedProxy: false,
+        proxyBypassedForAuth: false,
+      }),
+    });
+
+    // 1. Editing Feed URL clears a visible success banner immediately
+    mocks.fetchWithCsrf.mockResolvedValueOnce(okResponse());
+    getTestBtn().click();
+    await flushUi();
+    expect(getStatusBanner()?.getAttribute('role')).toBe('status');
+    expect(
+      getStatusBanner()?.textContent?.replace(/\s+/g, ' ').trim(),
+    ).toContain('Connection verified: HTTP 200 OK');
+
+    const urlInput = getFeedUrlInput();
+    urlInput.value = 'https://alpha.example.com/atom.xml';
+    urlInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+    expect(getStatusBanner()).toBeNull();
+
+    // 2. Toggling Fetch through proxy clears a visible banner immediately
+    mocks.fetchWithCsrf.mockResolvedValueOnce(okResponse());
+    getTestBtn().click();
+    await flushUi();
+    expect(getStatusBanner()).not.toBeNull();
+
+    const proxyCheckbox = getUseProxyCheckbox();
+    proxyCheckbox.checked = true;
+    proxyCheckbox.dispatchEvent(new Event('change', { bubbles: true }));
+    await flushUi();
+    expect(getStatusBanner()).toBeNull();
+
+    // 3. Editing Feed URL during an in-flight connection test aborts the request and resets the button
+    let capturedSignal: AbortSignal | undefined;
+    let resolveInFlight!: (value: unknown) => void;
+    mocks.fetchWithCsrf.mockImplementationOnce(
+      (_url: string, init?: RequestInit) => {
+        capturedSignal = init?.signal ?? undefined;
+        return new Promise((resolve) => {
+          resolveInFlight = resolve;
+        });
+      },
+    );
+    getTestBtn().click();
+    await flushUi();
+    expect(getTestBtn().textContent?.trim()).toBe('Testing…');
+    expect(capturedSignal?.aborted).toBe(false);
+
+    urlInput.value = 'https://alpha.example.com/v2.xml';
+    urlInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(getTestBtn().textContent?.trim()).toBe('Test connection');
+    expect(getStatusBanner()).toBeNull();
+
+    // Late resolution of the aborted request never writes a stale banner
+    resolveInFlight(okResponse());
+    await flushUi();
+    expect(getStatusBanner()).toBeNull();
+
+    // 4. Candidate discovery: testing posts selectedCandidateUrl.trim(), changing candidate or clicking Change URL clears banner
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        multipleFeeds: true,
+        candidates: [
+          {
+            url: 'https://alpha.example.com/articles.xml',
+            title: 'Articles Feed',
+            format: 'rss',
+          },
+          {
+            url: 'https://alpha.example.com/podcast.xml',
+            title: 'Podcast Feed',
+            format: 'atom',
+          },
+        ],
+      }),
+    });
+    findButtonByText(target, 'Save Changes').click();
+    await flushUi();
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce(okResponse());
+    getTestBtn().click();
+    await flushUi();
+    const lastTestCall = mocks.fetchWithCsrf.mock.calls.at(-1) as [
+      string,
+      RequestInit & { timeoutMs?: number | null },
+    ];
+    expect(lastTestCall[0]).toBe('/api/feeds/feed-1/test');
+    expect(JSON.parse(String(lastTestCall[1].body))).toMatchObject({
+      url: 'https://alpha.example.com/articles.xml',
+    });
+    expect(getStatusBanner()).not.toBeNull();
+
+    // Switching candidate radio clears banner and tests the newly selected candidate URL
+    const radios = Array.from(
+      target.querySelectorAll<HTMLInputElement>(
+        'input[name="feed-settings-candidate"]',
+      ),
+    );
+    expect(radios).toHaveLength(2);
+    radios[1].checked = true;
+    radios[1].dispatchEvent(new Event('change', { bubbles: true }));
+    await flushUi();
+    expect(getStatusBanner()).toBeNull();
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce(okResponse());
+    getTestBtn().click();
+    await flushUi();
+    const secondCandidateCall = mocks.fetchWithCsrf.mock.calls.at(-1) as [
+      string,
+      RequestInit,
+    ];
+    expect(JSON.parse(String(secondCandidateCall[1].body))).toMatchObject({
+      url: 'https://alpha.example.com/podcast.xml',
+    });
+    expect(getStatusBanner()).not.toBeNull();
+
+    // Clicking "Change URL" (resetCandidateSelection) clears the banner immediately
+    findButtonByText(target, 'Change URL').click();
+    await flushUi();
+    expect(getStatusBanner()).toBeNull();
+  });
+
+  it('aborts pending connection test on feed switch and unmount without leaking results onto the next feed', async () => {
+    mocks.pageStore.url = new URL('http://localhost/feeds/feed-1?settings=1');
+    const target = document.getElementById('app') as HTMLElement;
+    const feedOneData = {
+      articles: [],
+      feedId: 'feed-1',
+      page: 1,
+      totalPages: 1,
+      unreadOnly: false,
+      sort: 'ranked',
+      showHiddenContent: false,
+      proxyAvailable: true,
+      feedCategories: ['Engineering', 'Security'],
+      userId: 'reader',
+      feed: {
+        id: 'feed-1',
+        url: 'https://one.example.com/rss.xml',
+        title: 'Feed One',
+        category: 'Engineering',
+        enabled: 1,
+        error_count: 0,
+        saved_count: 0,
+      },
+    };
+    const hostExports = svelteClient.mount(FeedDetailHostComponent, {
+      target,
+      props: { initialData: feedOneData },
+    }) as { setData: (nextData: unknown) => void };
+    mountedInstance = hostExports;
+    await flushUi();
+
+    let firstSignal: AbortSignal | undefined;
+    let resolveFirst!: (value: unknown) => void;
+    mocks.fetchWithCsrf.mockImplementationOnce(
+      (_url: string, init?: RequestInit) => {
+        firstSignal = init?.signal ?? undefined;
+        return new Promise((resolve) => {
+          resolveFirst = resolve;
+        });
+      },
+    );
+
+    const testBtn = () =>
+      target.querySelector('#feed-test-connection-btn') as HTMLButtonElement;
+    testBtn().click();
+    await flushUi();
+    expect(testBtn().textContent?.trim()).toBe('Testing…');
+    expect(firstSignal?.aborted).toBe(false);
+
+    // Switch to feed-2 while feed-1's connection test is still pending
+    mocks.pageStore.url = new URL('http://localhost/feeds/feed-2?settings=1');
+    hostExports.setData({
+      ...feedOneData,
+      feedId: 'feed-2',
+      feed: {
+        ...feedOneData.feed,
+        id: 'feed-2',
+        url: 'https://two.example.com/rss.xml',
+        title: 'Feed Two',
+      },
+    });
+    await flushUi();
+
+    expect(firstSignal?.aborted).toBe(true);
+    expect(testBtn().textContent?.trim()).toBe('Test connection');
+    expect(target.querySelector('#feed-connection-test-status')).toBeNull();
+
+    // Late response from feed-1 must never mutate feed-2 state
+    resolveFirst({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        httpStatus: 200,
+        format: 'rss',
+        itemCount: 3,
+        title: 'Feed One',
+        usedProxy: false,
+        proxyBypassedForAuth: false,
+      }),
+    });
+    await flushUi();
+    expect(target.querySelector('#feed-connection-test-status')).toBeNull();
+
+    // Unmounting during an active test aborts the controller cleanly
+    let secondSignal: AbortSignal | undefined;
+    mocks.fetchWithCsrf.mockImplementationOnce(
+      (_url: string, init?: RequestInit) => {
+        secondSignal = init?.signal ?? undefined;
+        return new Promise(() => {});
+      },
+    );
+    testBtn().click();
+    await flushUi();
+    expect(secondSignal?.aborted).toBe(false);
+
+    await svelteClient.unmount(mountedInstance);
+    mountedInstance = null;
+    expect(secondSignal?.aborted).toBe(true);
+  });
+
+  it('enforces the 30-second timeout, wraps long banners without truncate clipping, and shows accurate cookie-only credential bypass copy', async () => {
+    mocks.pageStore.url = new URL('http://localhost/feeds/feed-1?settings=1');
+    const target = mountFeedDetail({
+      proxyAvailable: true,
+      feed: {
+        id: 'feed-1',
+        url: 'https://private.example.com/rss.xml',
+        use_proxy: 1,
+        has_cookie_header: true,
+        auth_username: '',
+        has_auth_password: false,
+      },
+    });
+    await flushUi();
+
+    const testBtn = target.querySelector(
+      '#feed-test-connection-btn',
+    ) as HTMLButtonElement;
+
+    // 1. Timeout passes FEED_DISCOVERY_TIMEOUT_MS (30_000) and displays plain timeout error
+    mocks.fetchWithCsrf.mockRejectedValueOnce(
+      new DOMException(
+        'The operation was aborted due to timeout',
+        'TimeoutError',
+      ),
+    );
+    testBtn.click();
+    await flushUi();
+
+    const timeoutCall = mocks.fetchWithCsrf.mock.calls.at(-1) as [
+      string,
+      RequestInit & { timeoutMs?: number | null },
+    ];
+    expect(timeoutCall[1].timeoutMs).toBe(30_000);
+    expect(timeoutCall[1].signal).toBeInstanceOf(AbortSignal);
+
+    const timeoutBanner = target.querySelector(
+      '#feed-connection-test-status',
+    ) as HTMLElement;
+    expect(timeoutBanner.getAttribute('role')).toBe('alert');
+    expect(timeoutBanner.textContent).toContain(
+      'Connection test timed out after 30 seconds.',
+    );
+
+    // 2. Long HTTP error wraps without truncate clipping and includes accurate credential bypass note
+    const longError =
+      'Upstream server rejected the request after redirect to news.example.com/private/rss.xml. Check your Cookie Header or Basic Auth credentials and try again.';
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: false,
+        httpStatus: 403,
+        error: longError,
+        usedProxy: false,
+        proxyBypassedForAuth: true,
+      }),
+    });
+    testBtn.click();
+    await flushUi();
+
+    const errorBanner = target.querySelector(
+      '#feed-connection-test-status',
+    ) as HTMLElement;
+    expect(errorBanner.getAttribute('role')).toBe('alert');
+    expect(errorBanner.className).toContain('items-start');
+    const errorTextSpan = errorBanner.querySelector('span') as HTMLSpanElement;
+    expect(errorTextSpan.className).not.toContain('truncate');
+    expect(errorTextSpan.className).toContain('break-words');
+    expect(errorBanner.textContent?.replace(/\s+/g, ' ').trim()).toContain(
+      `Connection failed (HTTP 403): ${longError} (Direct request, proxy bypassed for credentials)`,
+    );
+    expect(errorBanner.textContent).not.toContain('bypassed for Basic Auth');
+
+    // 3. Success banner on a cookie-only feed also wraps cleanly and reports credential bypass copy
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        httpStatus: 200,
+        format: 'atom',
+        itemCount: 12,
+        title: 'Private Feed',
+        usedProxy: false,
+        proxyBypassedForAuth: true,
+      }),
+    });
+    testBtn.click();
+    await flushUi();
+
+    const successBanner = target.querySelector(
+      '#feed-connection-test-status',
+    ) as HTMLElement;
+    expect(successBanner.getAttribute('role')).toBe('status');
+    expect(successBanner.className).toContain('items-start');
+    const successTextSpan = successBanner.querySelector(
+      'span',
+    ) as HTMLSpanElement;
+    expect(successTextSpan.className).not.toContain('truncate');
+    expect(successTextSpan.className).toContain('break-words');
+    expect(successBanner.textContent).toContain(
+      '(Direct request, proxy bypassed for credentials)',
+    );
+    expect(successBanner.textContent).not.toContain('bypassed for Basic Auth');
   });
 });

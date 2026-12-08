@@ -32,7 +32,10 @@
     sanitizeDisplayHttpUrl,
     sanitizeExternalHttpUrl,
   } from '#lib/redirect-banner.ts';
-  import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import {
+    FEED_DISCOVERY_TIMEOUT_MS,
+    fetchWithCsrf,
+  } from '#lib/client/csrf.ts';
   import {
     clearSessionExpired,
     markSessionExpired,
@@ -319,6 +322,8 @@
   let testingConnection = $state(false);
   let connectionTestResult = $state<ConnectionTestResult | null>(null);
   let testConnectionButtonEl = $state<HTMLButtonElement | null>(null);
+  let activeConnectionTestRunId = 0;
+  let activeConnectionTestController: AbortController | null = null;
 
   let removeSelector = $state(initialBaseline.removeSelector);
   let reloadingArticles = $state(false);
@@ -368,6 +373,7 @@
 
   onDestroy(() => {
     unmounted = true;
+    clearConnectionTestResult();
   });
 
   const isSelectingCandidate = $derived(urlCandidates.length > 1);
@@ -454,6 +460,7 @@
 
   async function resetCandidateSelection() {
     if (saving) return;
+    clearConnectionTestResult();
     urlCandidates = [];
     selectedCandidateUrl = '';
     submittedDiscoveryUrl = '';
@@ -1010,6 +1017,7 @@
         cancelActiveClientSync(previousFeedId);
         syncStatusAnnouncement = '';
       }
+      clearConnectionTestResult();
       urlCandidates = [];
       selectedCandidateUrl = '';
       submittedDiscoveryUrl = '';
@@ -1205,6 +1213,7 @@
     saveErrorField = null;
     showSettings = true;
     if (prefillUrl && prefillUrl.trim().length > 0) {
+      clearConnectionTestResult();
       urlCandidates = [];
       selectedCandidateUrl = '';
       submittedDiscoveryUrl = '';
@@ -1443,6 +1452,12 @@
   }
 
   function clearConnectionTestResult() {
+    activeConnectionTestRunId += 1;
+    if (activeConnectionTestController) {
+      activeConnectionTestController.abort();
+      activeConnectionTestController = null;
+    }
+    testingConnection = false;
     if (connectionTestResult !== null) {
       connectionTestResult = null;
     }
@@ -1456,10 +1471,10 @@
   }
 
   function formatConnectionTestTransportNote(
-    result: Extract<ConnectionTestResult, { ok: true }>,
+    result: Pick<ConnectionTestResult, 'usedProxy' | 'proxyBypassedForAuth'>,
   ): string {
     if (result.proxyBypassedForAuth) {
-      return 'Direct request, proxy bypassed for Basic Auth';
+      return 'Direct request, proxy bypassed for credentials';
     }
     if (result.usedProxy) {
       return 'Via proxy';
@@ -1467,21 +1482,54 @@
     return 'Direct request';
   }
 
+  function isConnectionTestTimeoutError(error: unknown): boolean {
+    if (
+      typeof DOMException !== 'undefined' &&
+      error instanceof DOMException &&
+      error.name === 'TimeoutError'
+    ) {
+      return true;
+    }
+    if (error instanceof Error && error.name === 'TimeoutError') {
+      return true;
+    }
+    return (
+      typeof error === 'object' &&
+      error !== null &&
+      'name' in error &&
+      (error as { name?: unknown }).name === 'TimeoutError'
+    );
+  }
+
   async function testConnection() {
     if (testingConnection || saving) return;
-    const targetUrl = feedUrl.trim();
+    const testingCandidate = isSelectingCandidate;
+    const targetUrl = testingCandidate
+      ? selectedCandidateUrl.trim()
+      : feedUrl.trim();
     if (!targetUrl) {
       connectionTestResult = {
         ok: false,
-        error: 'Enter a public HTTP or HTTPS feed URL',
+        error: testingCandidate
+          ? 'Select an available feed stream to continue.'
+          : 'Enter a public HTTP or HTTPS feed URL',
         httpStatus: null,
         usedProxy: false,
         proxyBypassedForAuth: false,
       };
       return;
     }
+    const requestFeedId = pageData.feedId;
+    const runId = ++activeConnectionTestRunId;
+    const controller = new AbortController();
+    activeConnectionTestController = controller;
     testingConnection = true;
     connectionTestResult = null;
+    const isCurrentRun = () =>
+      !unmounted &&
+      runId === activeConnectionTestRunId &&
+      pageData.feedId === requestFeedId &&
+      !controller.signal.aborted;
     try {
       const payload: Record<string, unknown> = {
         url: targetUrl,
@@ -1507,12 +1555,14 @@
         payload.confirm_redirect = true;
       }
 
-      const res = await fetchWithCsrf(`/api/feeds/${pageData.feedId}/test`, {
+      const res = await fetchWithCsrf(`/api/feeds/${requestFeedId}/test`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
-        timeoutMs: null,
+        signal: controller.signal,
+        timeoutMs: FEED_DISCOVERY_TIMEOUT_MS,
       });
+      if (!isCurrentRun()) return;
       if (res.status === 401) {
         markSessionExpired();
         sessionExpired = true;
@@ -1535,7 +1585,7 @@
         usedProxy?: boolean;
         proxyBypassedForAuth?: boolean;
       } | null;
-      if (unmounted) return;
+      if (!isCurrentRun()) return;
       clearSessionExpired();
       sessionExpired = false;
       if (res.ok && data?.ok) {
@@ -1559,18 +1609,22 @@
           proxyBypassedForAuth: Boolean(data?.proxyBypassedForAuth),
         };
       }
-    } catch {
-      if (!unmounted) {
-        connectionTestResult = {
-          ok: false,
-          error: 'Connection test failed. Check your network and try again.',
-          httpStatus: null,
-          usedProxy: false,
-          proxyBypassedForAuth: false,
-        };
-      }
+    } catch (error) {
+      if (!isCurrentRun()) return;
+      connectionTestResult = {
+        ok: false,
+        error: isConnectionTestTimeoutError(error)
+          ? 'Connection test timed out after 30 seconds. Check the feed URL or upstream server and try again.'
+          : 'Connection test failed. Check your network and try again.',
+        httpStatus: null,
+        usedProxy: false,
+        proxyBypassedForAuth: false,
+      };
     } finally {
-      if (!unmounted) {
+      if (activeConnectionTestController === controller) {
+        activeConnectionTestController = null;
+      }
+      if (!unmounted && runId === activeConnectionTestRunId) {
         testingConnection = false;
       }
     }
@@ -1759,6 +1813,7 @@
         const firstUnsubscribed = discoveredCandidates.find(
           (candidate) => !candidate.alreadySubscribed,
         );
+        clearConnectionTestResult();
         urlCandidates = discoveredCandidates;
         submittedDiscoveryUrl = extractedUrl.cleanUrl;
         candidateFallbackAuth =
@@ -1804,7 +1859,7 @@
 
       if (!unmounted) {
         saveSuccess = true;
-        connectionTestResult = null;
+        clearConnectionTestResult();
         applySavedFeedState(data.feed);
         saving = false;
       }
@@ -3252,6 +3307,7 @@
                     bind:group={selectedCandidateUrl}
                     onchange={() => {
                       if (saving) return;
+                      clearConnectionTestResult();
                       saveError = '';
                     }}
                     class="mt-1 shrink-0 accent-primary-500"
@@ -3341,6 +3397,7 @@
                 spellcheck="false"
                 bind:value={feedUrl}
                 oninput={() => {
+                  clearConnectionTestResult();
                   saveError = '';
                   if (saveErrorField === 'url') {
                     saveErrorField = null;
@@ -3457,6 +3514,9 @@
               aria-disabled={pageData.proxyAvailable && saving
                 ? 'true'
                 : undefined}
+              onchange={() => {
+                clearConnectionTestResult();
+              }}
               onclick={(event) => {
                 if (pageData.proxyAvailable) {
                   guardAriaDisabledClick(event, saving);
@@ -3785,7 +3845,7 @@
             </label>
           </div>
 
-          <div class="mt-4 flex flex-wrap items-center gap-3">
+          <div class="mt-4 flex flex-wrap items-start gap-3">
             <button
               bind:this={testConnectionButtonEl}
               id="feed-test-connection-btn"
@@ -3811,7 +3871,7 @@
                 <div
                   id="feed-connection-test-status"
                   role="status"
-                  class="flex min-w-0 flex-1 items-center gap-2 rounded-sm border px-3 py-1.5 text-xs"
+                  class="flex min-w-0 flex-1 items-start gap-2 rounded-sm border px-3 py-2 text-xs leading-relaxed"
                   style="border-color: color-mix(in oklch, var(--color-success-500) 35%, transparent); background: color-mix(in oklch, var(--color-success-500) 12%, transparent); color: var(--color-success-300);"
                 >
                   <svg
@@ -3822,7 +3882,7 @@
                     fill="none"
                     stroke="currentColor"
                     stroke-width="2.2"
-                    class="shrink-0"
+                    class="mt-0.5 shrink-0"
                     aria-hidden="true"
                   >
                     <path
@@ -3831,7 +3891,7 @@
                       stroke-linejoin="round"
                     />
                   </svg>
-                  <span class="truncate">
+                  <span class="min-w-0 flex-1 break-words">
                     Connection verified: HTTP {connectionTestResult.httpStatus}
                     {connectionTestResult.httpStatus === 200 ? ' OK' : ''} · {formatConnectionTestFormatLabel(
                       connectionTestResult.format,
@@ -3847,7 +3907,7 @@
                 <div
                   id="feed-connection-test-status"
                   role="alert"
-                  class="flex min-w-0 flex-1 items-center gap-2 rounded-sm border px-3 py-1.5 text-xs"
+                  class="flex min-w-0 flex-1 items-start gap-2 rounded-sm border px-3 py-2 text-xs leading-relaxed"
                   style="border-color: color-mix(in oklch, var(--color-error-500) 35%, transparent); background: color-mix(in oklch, var(--color-error-500) 12%, transparent); color: var(--color-error-300);"
                 >
                   <svg
@@ -3858,17 +3918,20 @@
                     fill="none"
                     stroke="currentColor"
                     stroke-width="2"
-                    class="shrink-0"
+                    class="mt-0.5 shrink-0"
                     aria-hidden="true"
                   >
                     <circle cx="12" cy="12" r="10" />
                     <line x1="12" y1="8" x2="12" y2="12" />
                     <line x1="12" y1="16" x2="12.01" y2="16" />
                   </svg>
-                  <span class="truncate">
+                  <span class="min-w-0 flex-1 break-words">
                     Connection failed{connectionTestResult.httpStatus !== null
                       ? ` (HTTP ${connectionTestResult.httpStatus})`
-                      : ''}: {connectionTestResult.error}
+                      : ''}: {connectionTestResult.error}{connectionTestResult.proxyBypassedForAuth ||
+                    connectionTestResult.usedProxy
+                      ? ` (${formatConnectionTestTransportNote(connectionTestResult)})`
+                      : ''}
                   </span>
                 </div>
               {/if}
