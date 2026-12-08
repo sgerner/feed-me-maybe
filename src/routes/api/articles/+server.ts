@@ -1,6 +1,10 @@
 import { error } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { normalizeCategory } from '#lib/category.ts';
+import {
+  parseHistorySort,
+  parseStrictHistorySort,
+} from '#lib/history-filters.ts';
 import { hasReadApiAuth } from '#lib/server/auth/tokens.ts';
 import { buildOptionalHideReasonExpression } from '#lib/server/article-state.ts';
 import { getDb } from '#lib/server/db/index.ts';
@@ -285,17 +289,7 @@ export const GET: RequestHandler = async ({ locals, url }) => {
   if (rawCursor !== null) {
     try {
       if (historyOnly) {
-        if (
-          rawSort !== null &&
-          rawSort !== '' &&
-          rawSort !== 'newest' &&
-          rawSort !== 'latest'
-        ) {
-          throw new ArticleCursorError(
-            'History articles cursor only supports newest sort',
-          );
-        }
-        sort = 'newest';
+        sort = parseStrictHistorySort(rawSort);
       } else if (savedOnly) {
         sort = parseStrictSavedArticleSort(rawSort);
       } else {
@@ -331,9 +325,11 @@ export const GET: RequestHandler = async ({ locals, url }) => {
       );
     }
   } else {
-    sort = savedOnly
-      ? parseSavedArticleSort(rawSort)
-      : parseArticleSort(rawSort);
+    sort = historyOnly
+      ? parseHistorySort(rawSort)
+      : savedOnly
+        ? parseSavedArticleSort(rawSort)
+        : parseArticleSort(rawSort);
   }
 
   if (savedOnly) {
@@ -506,6 +502,57 @@ export const GET: RequestHandler = async ({ locals, url }) => {
   }
 
   if (historyOnly) {
+    const historyCategory =
+      normalizeCategory(url.searchParams.get('category')) || undefined;
+    const rawReadAfter = url.searchParams.get('readAfter');
+    if (
+      rawReadAfter !== null &&
+      rawReadAfter !== '' &&
+      !/^\d{1,13}$/.test(rawReadAfter)
+    ) {
+      return Response.json({ error: 'Invalid readAfter' }, { status: 400 });
+    }
+    const readAfter =
+      rawReadAfter !== null && rawReadAfter !== ''
+        ? Number(rawReadAfter)
+        : undefined;
+    if (
+      readAfter !== undefined &&
+      (!Number.isSafeInteger(readAfter) || readAfter < 0)
+    ) {
+      return Response.json({ error: 'Invalid readAfter' }, { status: 400 });
+    }
+
+    const rawReadBefore = url.searchParams.get('readBefore');
+    if (
+      rawReadBefore !== null &&
+      rawReadBefore !== '' &&
+      !/^\d{1,13}$/.test(rawReadBefore)
+    ) {
+      return Response.json({ error: 'Invalid readBefore' }, { status: 400 });
+    }
+    const readBefore =
+      rawReadBefore !== null && rawReadBefore !== ''
+        ? Number(rawReadBefore)
+        : undefined;
+    if (
+      readBefore !== undefined &&
+      (!Number.isSafeInteger(readBefore) || readBefore < 0)
+    ) {
+      return Response.json({ error: 'Invalid readBefore' }, { status: 400 });
+    }
+
+    if (
+      readAfter !== undefined &&
+      readBefore !== undefined &&
+      readAfter > readBefore
+    ) {
+      return Response.json(
+        { error: 'readAfter cannot be greater than readBefore' },
+        { status: 400 },
+      );
+    }
+
     try {
       return Response.json({
         ...listHistoryArticles({
@@ -517,6 +564,11 @@ export const GET: RequestHandler = async ({ locals, url }) => {
           cursor: decodedCursor,
           excludeIds,
           requestedIds: isArticleIdRequest ? requestedIds : undefined,
+          feedId: feedId?.trim() || undefined,
+          category: historyCategory,
+          readAfter,
+          readBefore,
+          sort: sort === 'oldest' ? 'oldest' : 'newest',
         }),
         ...statePayload,
       });

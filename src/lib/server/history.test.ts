@@ -615,4 +615,235 @@ describe('reading history query, routes, and offline snapshot', () => {
     } as unknown as Parameters<typeof loadLayout>[0]);
     expect(layoutDeps).toContain('app:reader-counts');
   });
+
+  it('filters history by feedId, category, and read date bounds, and supports oldest-first cursor pagination', async () => {
+    const { listHistoryArticles } = await import('./history');
+    const { load: loadHistoryPage } =
+      await import('../../routes/history/+page.server');
+    const db = testDb.db;
+    const base = Date.UTC(2026, 10, 15, 12, 0, 0);
+
+    const feedTech = insertTestFeed(db, {
+      id: 'feed-tech',
+      title: 'The Verge',
+      category: 'Tech',
+      now: base,
+    });
+    const feedDesign = insertTestFeed(db, {
+      id: 'feed-design',
+      title: 'CSS-Tricks',
+      category: 'Design',
+      now: base,
+    });
+
+    const seedRead = (
+      id: string,
+      feedId: string,
+      readAt: number,
+      saved = 0,
+    ) => {
+      insertTestArticle(db, {
+        id,
+        feedId,
+        title: `Story ${id}`,
+        fetchedAt: readAt - 1_000,
+        read: 1,
+        saved,
+        hidden: 0,
+        now: readAt,
+      });
+      db.prepare('UPDATE articles SET read_at = ? WHERE id = ?').run(
+        readAt,
+        id,
+      );
+    };
+
+    seedRead('h-1', feedTech, base - 10 * 86_400_000);
+    seedRead('h-2', feedDesign, base - 3 * 86_400_000, 1);
+    seedRead('h-3', feedTech, base - 2 * 86_400_000);
+    seedRead('h-4', feedDesign, base - 1_000);
+
+    // Feed filter
+    const byFeed = listHistoryArticles({ feedId: feedTech });
+    expect(byFeed.totalArticles).toBe(2);
+    expect(byFeed.articles.map((a) => a.id)).toEqual(['h-3', 'h-1']);
+
+    // Category filter (case-insensitive / trimmed)
+    const byCategory = listHistoryArticles({ category: '  design  ' });
+    expect(byCategory.totalArticles).toBe(2);
+    expect(byCategory.articles.map((a) => a.id)).toEqual(['h-4', 'h-2']);
+
+    // Date bounds filter
+    const byRange = listHistoryArticles({
+      readAfter: base - 4 * 86_400_000,
+      readBefore: base - 86_400_000,
+    });
+    expect(byRange.totalArticles).toBe(2);
+    expect(byRange.articles.map((a) => a.id)).toEqual(['h-3', 'h-2']);
+
+    // Oldest-first ordering & cursor pagination
+    const oldestPage1 = listHistoryArticles({
+      limit: 2,
+      sort: 'oldest',
+      snapshotAt: base,
+    });
+    expect(oldestPage1.totalArticles).toBe(4);
+    expect(oldestPage1.hasMore).toBe(true);
+    expect(oldestPage1.nextCursor).toBeTruthy();
+    expect(oldestPage1.articles.map((a) => a.id)).toEqual(['h-1', 'h-2']);
+
+    const oldestPage2 = listHistoryArticles({
+      limit: 2,
+      sort: 'oldest',
+      cursor: oldestPage1.nextCursor!,
+      snapshotAt: oldestPage1.snapshotAt,
+      snapshotRevision: oldestPage1.snapshotRevision,
+    });
+    expect(oldestPage2.hasMore).toBe(false);
+    expect(oldestPage2.articles.map((a) => a.id)).toEqual(['h-3', 'h-4']);
+
+    // Mismatched sort with oldest cursor must throw
+    expect(() =>
+      listHistoryArticles({
+        limit: 2,
+        sort: 'newest',
+        cursor: oldestPage1.nextCursor!,
+      }),
+    ).toThrow(/sort/i);
+
+    // Inverted readAfter > readBefore must throw
+    expect(() =>
+      listHistoryArticles({
+        readAfter: base,
+        readBefore: base - 1_000,
+      }),
+    ).toThrow(/readAfter/i);
+
+    // +page.server.ts forwards feedId, category, custom range, and sort=oldest
+    const pageData = (await loadHistoryPage({
+      locals: { sessionId: 'sess-1' },
+      url: new URL(
+        'http://localhost/history?category=Design&range=custom&from=2026-11-10&to=2026-11-16&sort=oldest',
+      ),
+    } as unknown as Parameters<typeof loadHistoryPage>[0])) as {
+      articles: Array<{ id: string }>;
+      category: string;
+      range: string;
+      from: string;
+      to: string;
+      sort: string;
+    };
+    expect(pageData.category).toBe('Design');
+    expect(pageData.range).toBe('custom');
+    expect(pageData.from).toBe('2026-11-10');
+    expect(pageData.to).toBe('2026-11-16');
+    expect(pageData.sort).toBe('oldest');
+    expect(pageData.articles.map((a) => a.id)).toEqual(['h-2', 'h-4']);
+  });
+
+  it('clears reading history in a transaction while preserving saved stories, unread counts, and row deduplication', async () => {
+    const { clearHistoryArticles, listHistoryArticles } =
+      await import('./history');
+    const { getServerStateRevision } = await import('./state-revision');
+    const db = testDb.db;
+    const now = Date.now();
+
+    const feedA = insertTestFeed(db, {
+      id: 'feed-a',
+      title: 'Feed A',
+      category: 'Tech',
+      now,
+    });
+    const feedB = insertTestFeed(db, {
+      id: 'feed-b',
+      title: 'Feed B',
+      category: 'News',
+      now,
+    });
+
+    insertTestArticle(db, {
+      id: 'a-read-unsaved',
+      feedId: feedA,
+      title: 'Read Unsaved A',
+      read: 1,
+      saved: 0,
+      hidden: 0,
+      now: now - 5_000,
+    });
+    insertTestArticle(db, {
+      id: 'a-read-saved',
+      feedId: feedA,
+      title: 'Read Saved A',
+      read: 1,
+      saved: 1,
+      hidden: 0,
+      now: now - 4_000,
+    });
+    insertTestArticle(db, {
+      id: 'a-unread',
+      feedId: feedA,
+      title: 'Unread A',
+      read: 0,
+      saved: 0,
+      hidden: 0,
+      now: now - 3_000,
+    });
+    insertTestArticle(db, {
+      id: 'b-read-unsaved',
+      feedId: feedB,
+      title: 'Read Unsaved B',
+      read: 1,
+      saved: 0,
+      hidden: 0,
+      now: now - 2_000,
+    });
+    db.prepare('UPDATE articles SET read_at = updated_at WHERE read = 1').run();
+
+    const revBefore = getServerStateRevision(db);
+    const versionBefore = (
+      db
+        .prepare('SELECT state_version FROM articles WHERE id = ?')
+        .get('a-read-unsaved') as { state_version: number }
+    ).state_version;
+
+    // Scoped clear for feedA only
+    const scopedResult = clearHistoryArticles({ feedId: feedA });
+    expect(scopedResult).toEqual({ cleared: 1, preservedSaved: 1 });
+    expect(getServerStateRevision(db)).toBeGreaterThan(revBefore);
+
+    // Row is not deleted and read remains 1, cleared_at is set, state_version incremented
+    const clearedRow = db
+      .prepare(
+        'SELECT read, saved, cleared_at, state_version FROM articles WHERE id = ?',
+      )
+      .get('a-read-unsaved') as {
+      read: number;
+      saved: number;
+      cleared_at: number | null;
+      state_version: number;
+    };
+    expect(clearedRow.read).toBe(1);
+    expect(clearedRow.saved).toBe(0);
+    expect(clearedRow.cleared_at).not.toBeNull();
+    expect(clearedRow.state_version).toBe(versionBefore + 1);
+
+    // Unread story untouched
+    const unreadRow = db
+      .prepare('SELECT read, cleared_at FROM articles WHERE id = ?')
+      .get('a-unread') as { read: number; cleared_at: number | null };
+    expect(unreadRow).toEqual({ read: 0, cleared_at: null });
+
+    // Saved story preserved in history and feedB untouched
+    expect(listHistoryArticles().articles.map((a) => a.id)).toEqual([
+      'b-read-unsaved',
+      'a-read-saved',
+    ]);
+
+    // Unscoped clear removes remaining unsaved read stories and keeps saved
+    const fullResult = clearHistoryArticles();
+    expect(fullResult).toEqual({ cleared: 1, preservedSaved: 1 });
+    expect(listHistoryArticles().articles.map((a) => a.id)).toEqual([
+      'a-read-saved',
+    ]);
+  });
 });

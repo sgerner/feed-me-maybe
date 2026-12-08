@@ -916,4 +916,214 @@ describe('/history +page.svelte pagination, offline shelf fallback, sign-out cle
     expect(env.container.textContent).toContain('0 saved articles');
     expect(env.container.querySelector('#article-saved-solo-1')).toBeNull();
   });
+
+  it('navigates on feed, category, date range, and sort changes, forwards filters on load more, and confirms clear while preserving saved stories', async () => {
+    pageState.page.data = {
+      ...pageState.page.data,
+      feeds: [
+        {
+          id: 'feed-tech',
+          title: 'The Verge',
+          url: 'https://theverge.com/rss',
+          category: 'Tech',
+        },
+        {
+          id: 'feed-design',
+          title: 'CSS-Tricks',
+          url: 'https://css-tricks.com/feed',
+          category: 'Design',
+        },
+      ],
+      feedCategories: ['Design', 'Tech'],
+    };
+
+    const unsavedArticle: OfflineArticle & { read_at: number } = {
+      id: 'hist-unsaved-1',
+      url: 'https://theverge.com/1',
+      title: 'Unsaved Read Story',
+      feed_id: 'feed-tech',
+      feed_title: 'The Verge',
+      feed_category: 'Tech',
+      feed_enabled: true,
+      read: true,
+      read_at: 2_000,
+      saved: false,
+      thumbs_up: false,
+      hidden: false,
+    };
+    const savedArticle: OfflineArticle & { read_at: number } = {
+      id: 'hist-saved-1',
+      url: 'https://css-tricks.com/1',
+      title: 'Saved Read Story',
+      feed_id: 'feed-design',
+      feed_title: 'CSS-Tricks',
+      feed_category: 'Design',
+      feed_enabled: true,
+      read: true,
+      read_at: 3_000,
+      saved: true,
+      thumbs_up: false,
+      hidden: false,
+    };
+
+    await cacheHistoryArticles('reader', [unsavedArticle, savedArticle]);
+
+    const fetchMock = vi.fn(async () =>
+      Response.json({
+        articles: [],
+        hasMore: false,
+        nextCursor: null,
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const reactiveData = createReactiveBox({
+      articles: [savedArticle, unsavedArticle],
+      page: 1,
+      totalPages: 2,
+      totalArticles: 2,
+      initialHasMore: true,
+      nextCursor: 'cursor-oldest-2' as string | null,
+      snapshotAt: 10_000,
+      snapshotRevision: 5,
+      offlineFallback: false,
+      feedId: 'feed-tech',
+      category: 'Tech',
+      range: '7d' as const,
+      from: '',
+      to: '',
+      sort: 'oldest' as const,
+      readAfter: 1_000,
+      readBefore: undefined as number | undefined,
+    });
+
+    mounted = mount(HistoryPage, {
+      target: mainEl,
+      props: {
+        get data() {
+          return reactiveData.current;
+        },
+      },
+    });
+    flushSync();
+
+    // Load more forwards active filters and sort=oldest
+    expect(triggerSentinelIntersect).toBeTypeOf('function');
+    triggerSentinelIntersect!();
+    flushSync();
+    await vi.waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+    const requestedUrl = new URL(
+      String((fetchMock.mock.calls[0] as unknown[])[0]),
+    );
+    expect(requestedUrl.searchParams.get('history')).toBe('1');
+    expect(requestedUrl.searchParams.get('feedId')).toBe('feed-tech');
+    expect(requestedUrl.searchParams.get('category')).toBe('Tech');
+    expect(requestedUrl.searchParams.get('readAfter')).toBe('1000');
+    expect(requestedUrl.searchParams.get('sort')).toBe('oldest');
+
+    // Sort pill navigates to newest (omitting default sort)
+    const newestBtn = Array.from(env.container.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Newest',
+    ) as HTMLButtonElement;
+    newestBtn.click();
+    flushSync();
+    expect(navMocks.goto).toHaveBeenCalledWith(
+      '/history?feedId=feed-tech&category=Tech&range=7d',
+      { replace: true, reset: false },
+    );
+
+    // Date range pill navigates with updated preset
+    const thirtyDaysBtn = Array.from(
+      env.container.querySelectorAll('button'),
+    ).find((btn) => btn.textContent?.trim() === '30 days') as HTMLButtonElement;
+    thirtyDaysBtn.click();
+    flushSync();
+    expect(navMocks.goto).toHaveBeenCalledWith(
+      '/history?feedId=feed-tech&category=Tech&range=30d&sort=oldest',
+      { replace: true, reset: false },
+    );
+
+    // Reset filters returns to /history
+    const resetBtn = env.container.querySelector(
+      '[data-reset-history-filters]',
+    ) as HTMLButtonElement;
+    expect(resetBtn).toBeTruthy();
+    resetBtn.click();
+    flushSync();
+    expect(navMocks.goto).toHaveBeenCalledWith('/history', {
+      replace: true,
+      reset: false,
+    });
+
+    // Clear history opens confirmation dialog mentioning saved stories stay intact
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        success: true,
+        cleared: 1,
+        preservedSaved: 1,
+      }),
+    );
+
+    const clearTrigger = env.container.querySelector(
+      '[data-clear-history]',
+    ) as HTMLButtonElement;
+    expect(clearTrigger.disabled).toBe(false);
+    clearTrigger.click();
+    flushSync();
+
+    const dialog = env.container.querySelector(
+      '[role="alertdialog"]',
+    ) as HTMLElement;
+    expect(dialog).toBeTruthy();
+    expect(dialog.textContent).toContain('Saved stories stay intact');
+
+    // Cancel closes dialog without calling API
+    const cancelBtn = Array.from(dialog.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Cancel',
+    ) as HTMLButtonElement;
+    cancelBtn.click();
+    flushSync();
+    expect(env.container.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(csrfMocks.fetchWithCsrf).not.toHaveBeenCalled();
+
+    // Confirm calls POST /api/history/clear, removes unsaved from DOM & offline cache, keeps saved, and shows toast
+    clearTrigger.click();
+    flushSync();
+    const confirmDialog = env.container.querySelector(
+      '[role="alertdialog"]',
+    ) as HTMLElement;
+    const confirmBtn = Array.from(
+      confirmDialog.querySelectorAll('button'),
+    ).find(
+      (btn) => btn.textContent?.trim() === 'Clear history',
+    ) as HTMLButtonElement;
+    confirmBtn.click();
+    flushSync();
+
+    await vi.waitFor(() => {
+      expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledWith(
+        '/api/history/clear',
+        expect.objectContaining({
+          method: 'POST',
+        }),
+      );
+      expect(env.container.querySelector('[role="alertdialog"]')).toBeNull();
+      expect(env.container.textContent).not.toContain('Unsaved Read Story');
+      expect(env.container.textContent).toContain('Saved Read Story');
+    });
+
+    const cachedAfterClear = await getCachedHistoryArticles('reader', 50);
+    expect(cachedAfterClear.map((a) => a.id)).toEqual(['hist-saved-1']);
+    expect(getToasts().some((t) => t.message.includes('Cleared 1 story'))).toBe(
+      true,
+    );
+
+    // Offline disables Clear history button
+    vi.stubGlobal('navigator', { onLine: false });
+    env.window.dispatchEvent(new env.window.Event('offline'));
+    flushSync();
+    expect(clearTrigger.disabled).toBe(true);
+  });
 });
