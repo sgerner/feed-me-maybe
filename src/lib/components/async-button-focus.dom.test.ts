@@ -4378,7 +4378,7 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
 
       const retryBtn = findButtonByText(bulkRegion, 'Retry');
       const exportBulkLink = Array.from(bulkRegion.querySelectorAll('a')).find(
-        (a) => a.textContent?.trim() === 'Export OPML',
+        (a) => a.textContent?.trim().startsWith('Export OPML'),
       ) as HTMLAnchorElement;
       const bulkCategoryInput = bulkRegion.querySelector(
         'input[aria-label="Category for selected feeds"]',
