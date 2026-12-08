@@ -8098,8 +8098,8 @@
         right.timestamp === 0
       ) {
         const rankDiff =
-          (right.article.offline_rank_score ?? -Infinity) -
-          (left.article.offline_rank_score ?? -Infinity);
+          computeOfflinePersonalizedRankScore(right.article, nowMs) -
+          computeOfflinePersonalizedRankScore(left.article, nowMs);
         if (rankDiff !== 0) return rankDiff;
       }
       return right.article.id.localeCompare(left.article.id);
@@ -9101,12 +9101,24 @@
           item.cacheVersion === cacheVersion;
 
         /**
+         * @param {CachedArticle} article
+         * @returns {number}
+         */
+        const getSavedSortTimestamp = (article) =>
+          article.saved_at ??
+          article.updated_at ??
+          article.fetched_at ??
+          article.updatedAt ??
+          0;
+
+        /**
          * @param {CachedArticle[]} items
          * @param {string | null} sortMode
          * @returns {CachedArticle[]}
          */
-        const sortStreamArticles = (items, sortMode) =>
-          [...items].sort((left, right) => {
+        const sortStreamArticles = (items, sortMode) => {
+          const nowMs = Date.now();
+          return [...items].sort((left, right) => {
             if (sortMode === 'newest' || sortMode === 'recent') {
               return (
                 (right.published_at ||
@@ -9129,12 +9141,41 @@
               );
             }
             return (
-              (right.offline_rank_score ?? -Infinity) -
-                (left.offline_rank_score ?? -Infinity) ||
+              computeOfflinePersonalizedRankScore(right, nowMs) -
+                computeOfflinePersonalizedRankScore(left, nowMs) ||
               (right.published_at || right.fetched_at || 0) -
-                (left.published_at || left.fetched_at || 0)
+                (left.published_at || left.fetched_at || 0) ||
+              right.id.localeCompare(left.id)
             );
           });
+        };
+
+        /**
+         * @param {CachedArticle[]} items
+         * @param {string | null} sortMode
+         * @returns {CachedArticle[]}
+         */
+        const sortSavedArticles = (items, sortMode) => {
+          const nowMs = Date.now();
+          return [...items].sort((left, right) => {
+            if (sortMode === 'oldest') {
+              return (
+                getSavedSortTimestamp(left) - getSavedSortTimestamp(right) ||
+                left.id.localeCompare(right.id)
+              );
+            }
+            if (sortMode === 'ranked') {
+              const scoreDiff =
+                computeOfflinePersonalizedRankScore(right, nowMs) -
+                computeOfflinePersonalizedRankScore(left, nowMs);
+              if (scoreDiff !== 0) return scoreDiff;
+            }
+            return (
+              getSavedSortTimestamp(right) - getSavedSortTimestamp(left) ||
+              right.id.localeCompare(left.id)
+            );
+          });
+        };
 
         const initialSearchParams = new URLSearchParams(location.search);
         const isStreamPath =
@@ -9143,8 +9184,13 @@
          * @param {string | null} rawSort
          * @returns {string | null}
          */
-        const resolveEffectiveSort = (rawSort) =>
-          rawSort === 'ranked'
+        const resolveEffectiveSort = (rawSort) => {
+          if (path === '/saved') {
+            if (rawSort === 'ranked') return 'ranked';
+            if (rawSort === 'oldest') return 'oldest';
+            return 'newest';
+          }
+          return rawSort === 'ranked'
             ? 'ranked'
             : rawSort === 'newest' || rawSort === 'latest'
               ? 'newest'
@@ -9155,6 +9201,7 @@
                   : isStreamPath
                     ? defaultSort
                     : rawSort;
+        };
         const activeOutbox = (outbox || [])
           .filter(
             (item) =>
@@ -9467,8 +9514,14 @@
               renderArticles([], database, scope, renderCurrentRoute);
             }
           } else if (path === '/saved') {
+            const unreadOnly = liveParams.get('unread') === '1';
             renderArticles(
-              orderedStream.filter((article) => article.saved),
+              sortSavedArticles(
+                ownArticles.filter(
+                  (article) => article.saved && (!unreadOnly || !article.read),
+                ),
+                liveSort,
+              ),
               database,
               scope,
               renderCurrentRoute,

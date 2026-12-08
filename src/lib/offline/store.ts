@@ -1009,11 +1009,44 @@ function sortArticles(a: CachedArticle, b: CachedArticle): number {
   return bDate - aDate || b.updatedAt - a.updatedAt || a.id.localeCompare(b.id);
 }
 
+function getSavedSortTimestamp(article: CachedArticle): number {
+  return (
+    article.saved_at ??
+    article.updated_at ??
+    article.fetched_at ??
+    article.updatedAt
+  );
+}
+
+function sortSavedArticlesByRank(a: CachedArticle, b: CachedArticle): number {
+  const aScore = getArticleRankScore(a);
+  const bScore = getArticleRankScore(b);
+  if (aScore !== null || bScore !== null) {
+    const scoreDiff = (bScore ?? -Infinity) - (aScore ?? -Infinity);
+    if (scoreDiff !== 0) return scoreDiff;
+  }
+  const aDate = getSavedSortTimestamp(a);
+  const bDate = getSavedSortTimestamp(b);
+  return bDate - aDate || b.id.localeCompare(a.id);
+}
+
 function compareCachedArticlesBySort(
   a: CachedArticle,
   b: CachedArticle,
   sort: OfflineArticleSort,
+  savedOnly = false,
 ): number {
+  if (savedOnly) {
+    if (sort === 'ranked') {
+      return sortSavedArticlesByRank(a, b);
+    }
+    const aDate = getSavedSortTimestamp(a);
+    const bDate = getSavedSortTimestamp(b);
+    if (sort === 'oldest') {
+      return aDate - bDate || a.id.localeCompare(b.id);
+    }
+    return bDate - aDate || b.id.localeCompare(a.id);
+  }
   if (sort === 'newest') {
     const aDate = a.published_at ?? a.fetched_at ?? a.updatedAt;
     const bDate = b.published_at ?? b.fetched_at ?? b.updatedAt;
@@ -2317,16 +2350,17 @@ export async function getCachedArticles(
 ): Promise<CachedArticle[]> {
   const scope = normalizeOfflineScope(userScope);
   const categoryKey = normalizeCategoryKey(options.category);
-  const sort = options.sort ?? 'ranked';
+  const savedOnly = Boolean(options.savedOnly);
+  const sort = options.sort ?? (savedOnly ? 'newest' : 'ranked');
   const articles = (await getScopedArticles(scope))
     .filter((article) => {
-      if (options.savedOnly && article.saved !== true) return false;
-      if (!options.savedOnly && article.cleared_at != null && !article.saved) {
+      if (savedOnly && article.saved !== true) return false;
+      if (!savedOnly && article.cleared_at != null && !article.saved) {
         return false;
       }
       if (
         options.visibleOnly &&
-        !options.savedOnly &&
+        !savedOnly &&
         !matchesOfflineVisibility(article, {
           category: options.category,
           feedId: options.feedId,
@@ -2347,7 +2381,7 @@ export async function getCachedArticles(
       }
       return true;
     })
-    .sort((a, b) => compareCachedArticlesBySort(a, b, sort));
+    .sort((a, b) => compareCachedArticlesBySort(a, b, sort, savedOnly));
   return options.limit === undefined
     ? articles
     : articles.slice(0, Math.max(0, options.limit));

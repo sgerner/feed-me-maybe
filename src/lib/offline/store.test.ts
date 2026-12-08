@@ -549,6 +549,7 @@ describe('offline article cache', () => {
           title: 'Saved One',
           published_at: 2_000,
           saved: true,
+          saved_at: 2_000,
           feed_category: 'Tech',
         },
         {
@@ -557,6 +558,7 @@ describe('offline article cache', () => {
           title: 'Saved Two',
           published_at: 1_000,
           saved: true,
+          saved_at: 1_000,
           feed_category: 'Design',
         },
       ],
@@ -1697,12 +1699,14 @@ describe('offline article cache', () => {
           url: 'https://example.com/saved-1',
           title: 'Saved Page 1',
           saved: true,
+          saved_at: 2_000,
         },
         {
           id: 'saved-page-2',
           url: 'https://example.com/saved-2',
           title: 'Saved Page 2',
           saved: true,
+          saved_at: 1_000,
         },
       ],
     });
@@ -5456,5 +5460,132 @@ describe('offline article cache', () => {
     expect(
       (await getCachedSavedArticles('reader')).map((item) => item.id),
     ).not.toContain('art-queued-save');
+  });
+
+  it('defaults saved queries to newest by saved_at/updated_at/fetched_at, ranks saved read+unread uniformly, and ranks saved unread in streams', async () => {
+    await cacheArticles('reader', [
+      {
+        id: 'saved-read-high-rank-oldest-save',
+        url: 'https://example.com/saved-read-high',
+        title: 'Saved Read High Rank Oldest Save',
+        read: true,
+        saved: true,
+        published_at: 5_000,
+        fetched_at: 1_000,
+        saved_at: 1_000,
+        offline_rank_score: 95,
+      },
+      {
+        id: 'saved-unread-mid-rank-newest-save',
+        url: 'https://example.com/saved-unread-mid',
+        title: 'Saved Unread Mid Rank Newest Save',
+        read: false,
+        saved: true,
+        published_at: 1_000,
+        fetched_at: 2_000,
+        saved_at: 4_000,
+        offline_rank_score: 75,
+      },
+      {
+        id: 'saved-unread-low-rank-updated-fallback',
+        url: 'https://example.com/saved-updated-fallback',
+        title: 'Saved Unread Updated Fallback',
+        read: false,
+        saved: true,
+        published_at: 9_000,
+        fetched_at: 1_500,
+        updated_at: 3_000,
+        saved_at: null,
+        offline_rank_score: 40,
+      },
+      {
+        id: 'saved-read-mid-rank-fetched-fallback',
+        url: 'https://example.com/saved-fetched-fallback',
+        title: 'Saved Read Fetched Fallback',
+        read: true,
+        saved: true,
+        published_at: 8_000,
+        fetched_at: 2_000,
+        updated_at: null,
+        saved_at: null,
+        offline_rank_score: 60,
+      },
+      {
+        id: 'unsaved-unread-top',
+        url: 'https://example.com/unsaved-top',
+        title: 'Unsaved Unread Top',
+        read: false,
+        saved: false,
+        published_at: 2_000,
+        fetched_at: 2_000,
+        offline_rank_score: 85,
+      },
+      {
+        id: 'unsaved-unread-bottom',
+        url: 'https://example.com/unsaved-bottom',
+        title: 'Unsaved Unread Bottom',
+        read: false,
+        saved: false,
+        published_at: 6_000,
+        fetched_at: 6_000,
+        offline_rank_score: 50,
+      },
+    ]);
+
+    // Default getCachedSavedArticles and getCachedArticles({ savedOnly: true }) use newest by saved_at -> updated_at -> fetched_at
+    const defaultSavedIds = [
+      'saved-unread-mid-rank-newest-save',
+      'saved-unread-low-rank-updated-fallback',
+      'saved-read-mid-rank-fetched-fallback',
+      'saved-read-high-rank-oldest-save',
+    ];
+    expect(
+      (await getCachedSavedArticles('reader')).map((item) => item.id),
+    ).toEqual(defaultSavedIds);
+    expect(
+      (await getCachedArticles('reader', { savedOnly: true })).map(
+        (item) => item.id,
+      ),
+    ).toEqual(defaultSavedIds);
+    expect(
+      (
+        await getCachedArticles('reader', { savedOnly: true, sort: 'newest' })
+      ).map((item) => item.id),
+    ).toEqual(defaultSavedIds);
+
+    // oldest orders ascending by saved_at -> updated_at -> fetched_at
+    expect(
+      (
+        await getCachedArticles('reader', { savedOnly: true, sort: 'oldest' })
+      ).map((item) => item.id),
+    ).toEqual([...defaultSavedIds].reverse());
+
+    // ranked on savedOnly orders uniformly by offline_rank_score without unread-first grouping
+    expect(
+      (
+        await getCachedArticles('reader', { savedOnly: true, sort: 'ranked' })
+      ).map((item) => item.id),
+    ).toEqual([
+      'saved-read-high-rank-oldest-save',
+      'saved-unread-mid-rank-newest-save',
+      'saved-read-mid-rank-fetched-fallback',
+      'saved-unread-low-rank-updated-fallback',
+    ]);
+
+    // Stream sorting (savedOnly: false, unreadOnly: true) ranks saved unread alongside unsaved unread by offline_rank_score
+    expect(
+      (
+        await getCachedArticles('reader', {
+          visibleOnly: true,
+          unreadOnly: true,
+          sort: 'ranked',
+        })
+      ).map((item) => item.id),
+    ).toEqual([
+      'unsaved-unread-top',
+      'saved-unread-mid-rank-newest-save',
+      'unsaved-unread-bottom',
+      'saved-unread-low-rank-updated-fallback',
+    ]);
   });
 });

@@ -1157,12 +1157,14 @@ describe('offline PWA contract', () => {
             id: 'sv-1',
             title: 'Saved One',
             saved: true,
+            saved_at: 2_000,
             offline_rank_score: 20,
           },
           {
             id: 'sv-2',
             title: 'Saved Two',
             saved: true,
+            saved_at: 1_000,
             offline_rank_score: 10,
           },
         ],
@@ -5006,6 +5008,129 @@ describe('offline PWA contract', () => {
           blockedStatus: 401,
           lastError: 'Expired session',
         },
+      ]);
+    });
+
+    it('defaults /saved to newest by saved_at, ranks /saved?sort=ranked uniformly, and uses finite rank fallback on streams in static/offline.js', async () => {
+      const savedFixtures = [
+        {
+          id: 'sv-read-top',
+          title: 'Saved Read Top Rank',
+          read: true,
+          saved: true,
+          published_at: 9_000,
+          fetched_at: 1_000,
+          saved_at: 1_000,
+          offline_rank_score: 95,
+        },
+        {
+          id: 'sv-unread-newest',
+          title: 'Saved Unread Newest Bookmark',
+          read: false,
+          saved: true,
+          published_at: 1_000,
+          fetched_at: 2_000,
+          saved_at: 4_000,
+          offline_rank_score: 70,
+        },
+        {
+          id: 'sv-updated-fallback',
+          title: 'Saved Updated Fallback',
+          read: false,
+          saved: true,
+          published_at: 8_000,
+          fetched_at: 1_500,
+          updated_at: 3_000,
+          saved_at: null,
+          offline_rank_score: 40,
+        },
+      ];
+
+      // 1. /saved defaults to newest by saved_at (ignoring default-article-sort=ranked)
+      const savedDefaultEnv = await bootOfflinePage({
+        pathname: '/saved',
+        metaEntries: [{ key: 'default-article-sort:admin', value: 'ranked' }],
+        articles: savedFixtures,
+      });
+      expect(
+        Array.from(savedDefaultEnv.results.querySelectorAll('article')).map(
+          (el) => el.getAttribute('data-article-id'),
+        ),
+      ).toEqual(['sv-unread-newest', 'sv-updated-fallback', 'sv-read-top']);
+
+      // 2. /saved?sort=oldest sorts ascending by saved_at
+      const savedOldestEnv = await bootOfflinePage({
+        pathname: '/saved',
+        search: '?sort=oldest',
+        articles: savedFixtures,
+      });
+      expect(
+        Array.from(savedOldestEnv.results.querySelectorAll('article')).map(
+          (el) => el.getAttribute('data-article-id'),
+        ),
+      ).toEqual(['sv-read-top', 'sv-updated-fallback', 'sv-unread-newest']);
+
+      // 3. /saved?sort=ranked sorts read and unread bookmarks uniformly by offline_rank_score
+      const savedRankedEnv = await bootOfflinePage({
+        pathname: '/saved',
+        search: '?sort=ranked',
+        articles: savedFixtures,
+      });
+      expect(
+        Array.from(savedRankedEnv.results.querySelectorAll('article')).map(
+          (el) => el.getAttribute('data-article-id'),
+        ),
+      ).toEqual(['sv-read-top', 'sv-unread-newest', 'sv-updated-fallback']);
+
+      // 4. /inbox ranks saved unread alongside unsaved unread and falls back to a finite score when offline_rank_score is absent
+      const now = Date.now();
+      const inboxEnv = await bootOfflinePage({
+        pathname: '/inbox',
+        articles: [
+          {
+            id: 'unsaved-high',
+            title: 'Unsaved High',
+            read: false,
+            saved: false,
+            published_at: now - 10_000,
+            offline_rank_score: 90,
+          },
+          {
+            id: 'saved-unread-mid',
+            title: 'Saved Unread Mid',
+            read: false,
+            saved: true,
+            published_at: now - 20_000,
+            offline_rank_score: 80,
+          },
+          {
+            id: 'missing-rank-finite',
+            title: 'Missing Rank Finite Fallback',
+            read: false,
+            saved: false,
+            published_at: now - 30_000,
+            combined_score: 50,
+            offline_rank_score: null,
+          },
+          {
+            id: 'unsaved-low',
+            title: 'Unsaved Low',
+            read: false,
+            saved: false,
+            published_at: now - 40_000,
+            offline_rank_score: 10,
+          },
+        ],
+      });
+      expect(
+        Array.from(inboxEnv.results.querySelectorAll('article')).map((el) =>
+          el.getAttribute('data-article-id'),
+        ),
+      ).toEqual([
+        'unsaved-high',
+        'saved-unread-mid',
+        'missing-rank-finite',
+        'unsaved-low',
       ]);
     });
   });
