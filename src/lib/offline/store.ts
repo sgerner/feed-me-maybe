@@ -6559,34 +6559,19 @@ export async function applyMutationsToCachedArticles(
       (item) => item.type === 'unsave' && item.rollbackFailedSave,
     );
     let queuedSaveArticleIds = new Set<string>();
-    if (explicitUnsaveIds.size > 0 || hasFailedSaveRollback) {
+    if (hasFailedSaveRollback) {
       const pending = await getAllRecords<OfflineMutation>('outbox');
       if (generation !== clearGeneration) return;
-      if (explicitUnsaveIds.size > 0) {
-        const removedSaveIds = pending
+      queuedSaveArticleIds = new Set(
+        pending
           .filter(
             (mutation) =>
               mutation.scope === scope &&
-              explicitUnsaveIds.has(mutation.articleId) &&
+              !explicitUnsaveIds.has(mutation.articleId) &&
               mutation.type === 'save',
           )
-          .map((mutation) => mutation.id);
-        if (removedSaveIds.length > 0) {
-          await replaceRecords('outbox', [], removedSaveIds);
-        }
-      }
-      if (hasFailedSaveRollback) {
-        queuedSaveArticleIds = new Set(
-          pending
-            .filter(
-              (mutation) =>
-                mutation.scope === scope &&
-                !explicitUnsaveIds.has(mutation.articleId) &&
-                mutation.type === 'save',
-            )
-            .map((mutation) => mutation.articleId),
-        );
-      }
+          .map((mutation) => mutation.articleId),
+      );
     }
     const protectedOnlineSaveKeys = hasFailedSaveRollback
       ? getProtectedOnlineSaveKeys(scope)

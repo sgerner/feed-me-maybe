@@ -1671,6 +1671,7 @@
       return {
         state,
         needsSignIn,
+        authBlocked: hasAuthBlock,
         ...(newlyRetainedSaves > 0 || watermarkRollbackDetected
           ? { rollbackDetected: true }
           : {}),
@@ -1697,7 +1698,7 @@
    */
   async function replayOutboxDirectlyWithRollbackRecovery(database, scope) {
     let result = await replayOutboxDirectly(database, scope);
-    if (result.rollbackDetected && result.state !== 'blocked') {
+    if (result.rollbackDetected && !result.needsSignIn && !result.authBlocked) {
       const queuedRecoverySaves = await reconcileRollbackSavesDirectly(
         database,
         scope,
@@ -1708,6 +1709,8 @@
           ...followUp,
           rollbackDetected: true,
           synced: result.synced + followUp.synced,
+          blocked: result.blocked + followUp.blocked,
+          conflicts: result.conflicts + followUp.conflicts,
         };
       }
     }

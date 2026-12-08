@@ -5450,11 +5450,63 @@ describe('offline article cache', () => {
       (await getCachedSavedArticles('reader')).map((item) => item.id),
     ).not.toContain('art-fresh-failed-save');
 
-    // 4. Explicit user 'unsave' still removes the queued 'save' from outbox and sets saved: false
-    await applyMutationToCachedArticle('reader', 'art-queued-save', 'unsave');
-    expect(await getOfflineMutations('reader')).toEqual([]);
+    // 4. Explicit user 'unsave' in store.ts updates cached article state with zero writes to the outbox store,
+    //    leaving both pending and processing 'save' mutations untouched (outbox.ts owns locked outbox writes).
+    const processingSave = {
+      id: 'offline-mutation-processing-save',
+      idempotencyKey: 'idem-processing-save',
+      scope: 'reader',
+      articleId: 'art-processing-save',
+      type: 'save' as const,
+      dedupeKey: 'art-processing-save:save',
+      sequence: 2,
+      queuedAt: Date.now(),
+      attempts: 1,
+      nextAttemptAt: Date.now(),
+      state: 'processing' as const,
+      processingAt: Date.now(),
+    };
+    await cacheArticles('reader', [
+      {
+        id: 'art-processing-save',
+        url: 'https://example.com/art-processing-save',
+        title: 'Processing Offline Save',
+        saved: true,
+      },
+    ]);
+    await memory.putRecords('outbox', [processingSave]);
+    const replaceSpy = vi.spyOn(memory, 'replaceRecords');
+    const putSpy = vi.spyOn(memory, 'putRecords');
+    try {
+      await applyMutationToCachedArticle('reader', 'art-queued-save', 'unsave');
+      await applyMutationToCachedArticle(
+        'reader',
+        'art-processing-save',
+        'unsave',
+      );
+      expect(
+        replaceSpy.mock.calls.filter(([storeName]) => storeName === 'outbox'),
+      ).toEqual([]);
+      expect(
+        putSpy.mock.calls.filter(([storeName]) => storeName === 'outbox'),
+      ).toEqual([]);
+    } finally {
+      replaceSpy.mockRestore();
+      putSpy.mockRestore();
+    }
+    expect(
+      (await getOfflineMutations('reader')).map(
+        (m) => `${m.articleId}:${m.type}:${m.state}`,
+      ),
+    ).toEqual([
+      'art-queued-save:save:pending',
+      'art-processing-save:save:processing',
+    ]);
     expect(
       (await getCachedSavedArticles('reader')).map((item) => item.id),
     ).not.toContain('art-queued-save');
+    expect(
+      (await getCachedSavedArticles('reader')).map((item) => item.id),
+    ).not.toContain('art-processing-save');
   });
 });

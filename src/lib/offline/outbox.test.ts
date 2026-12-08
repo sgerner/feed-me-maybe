@@ -84,6 +84,7 @@ vi.mock('$app/navigation', () => ({
 }));
 
 import {
+  OFFLINE_OUTBOX_CHANGED_EVENT,
   OFFLINE_OUTBOX_CHANGE_EVENT,
   buildInteractionRequest,
   calculateRetryDelay,
@@ -804,15 +805,8 @@ describe('offline mutation outbox', () => {
     expect(removedByBoost).toEqual([queuedHide.id]);
     expect([...memory.stores.get('outbox')!.keys()]).toEqual([queuedSave.id]);
 
-    // Verify all 6 post-open actions clear queued open and all 4 post-boost visibility actions clear queued boost
-    for (const postOpen of [
-      'unread',
-      'read',
-      'hide',
-      'unhide',
-      'restore',
-      'thumbs_down',
-    ] as const) {
+    // Verify read/unread/thumbs_down clear queued open, while hide/unhide/restore preserve open with hideOnOpen: false
+    for (const postOpen of ['unread', 'read', 'thumbs_down'] as const) {
       const entry = mutation(10, `open-${postOpen}`, 'open', {
         hideOnOpen: true,
       });
@@ -824,6 +818,46 @@ describe('offline mutation outbox', () => {
           postOpen,
         ),
       ).toEqual([entry.id]);
+      expect(memory.stores.get('outbox')!.has(entry.id)).toBe(false);
+    }
+    for (const visibilityAction of ['hide', 'unhide', 'restore'] as const) {
+      const entry = mutation(15, `open-${visibilityAction}`, 'open', {
+        hideOnOpen: true,
+      });
+      await memory.putRecords('outbox', [entry]);
+      const target = new EventTarget();
+      vi.stubGlobal('dispatchEvent', target.dispatchEvent.bind(target));
+      const receivedChangeEvents: OfflineOutboxChangeDetail[] = [];
+      const receivedChangedEvents: Array<{ scope?: string } | undefined> = [];
+      target.addEventListener(OFFLINE_OUTBOX_CHANGE_EVENT, (event) => {
+        receivedChangeEvents.push(
+          (event as CustomEvent<OfflineOutboxChangeDetail>).detail,
+        );
+      });
+      target.addEventListener(OFFLINE_OUTBOX_CHANGED_EVENT, (event) => {
+        receivedChangedEvents.push(
+          (event as CustomEvent<{ scope?: string } | undefined>).detail,
+        );
+      });
+      try {
+        expect(
+          await clearSupersededOfflineMutations(
+            'test-user',
+            `open-${visibilityAction}`,
+            visibilityAction,
+          ),
+        ).toEqual([]);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+      expect(memory.stores.get('outbox')!.get(entry.id)).toMatchObject({
+        id: entry.id,
+        type: 'open',
+        hideOnOpen: false,
+      });
+      expect(receivedChangeEvents).toHaveLength(1);
+      expect(receivedChangeEvents[0]?.scope).toBe('test-user');
+      expect(receivedChangedEvents).toEqual([{ scope: 'test-user' }]);
     }
     for (const postBoost of [
       'hide',
@@ -2718,20 +2752,50 @@ describe('offline mutation outbox', () => {
         expect(outcome.mode).toBe('online');
       }
 
-      // All 10 stale open and boost entries were cleared immediately
-      expect(await getOfflineMutations('test-user')).toEqual([]);
+      // Stale unread/read/thumbs_down open and all boost entries were cleared immediately;
+      // hide/unhide/restore preserved queued open with hideOnOpen: false so reading history survives replay.
+      const remainingBeforeReplay = await getOfflineMutations('test-user');
+      expect(
+        remainingBeforeReplay.map((entry) => ({
+          articleId: entry.articleId,
+          type: entry.type,
+          hideOnOpen: entry.hideOnOpen,
+        })),
+      ).toEqual([
+        {
+          articleId: 'live-after-open-hide',
+          type: 'open',
+          hideOnOpen: false,
+        },
+        {
+          articleId: 'live-after-open-unhide',
+          type: 'open',
+          hideOnOpen: false,
+        },
+        {
+          articleId: 'live-after-open-restore',
+          type: 'open',
+          hideOnOpen: false,
+        },
+      ]);
 
-      // Subsequent outbox replay encounters zero conflicts
+      // Subsequent outbox replay drains the 3 rewritten open mutations with zero conflicts
       const replayStatus = await replayOfflineMutations('test-user', {
         fetchImpl,
         now: baseTime + 5_000,
       });
       expect(replayStatus).toMatchObject({
         state: 'idle',
+        synced: 3,
         remaining: 0,
         conflicts: 0,
       });
       expect(seen409Count).toBe(0);
+      for (const visibilityAction of ['hide', 'unhide', 'restore'] as const) {
+        const sql = getArticleState(`live-after-open-${visibilityAction}`)!;
+        expect(sql.read).toBe(visibilityAction !== 'hide');
+        expect(sql.hidden).toBe(visibilityAction === 'hide');
+      }
 
       // Live snapshot hydration / cacheArticles never reverts any article via applyPendingIntentFromIndex
       const liveServerSnapshot = [
@@ -3561,5 +3625,143 @@ describe('offline mutation outbox', () => {
     } finally {
       testDb.cleanup();
     }
+  });
+
+  it('acquires withOutboxLock on online unsave via executeArticleTriage (200 and 404), skips processing saves, removes pending saves, and dispatches outbox events', async () => {
+    const { executeArticleTriage } = await import('#lib/client/triage.ts');
+    const lockNames: string[] = [];
+    const changeEvents: OfflineOutboxChangeDetail[] = [];
+    const changedEvents: Array<{ scope?: string } | undefined> = [];
+    const onChange = (event: Event) => {
+      changeEvents.push(
+        (event as CustomEvent<OfflineOutboxChangeDetail>).detail,
+      );
+    };
+    const onChanged = (event: Event) => {
+      changedEvents.push(
+        (event as CustomEvent<{ scope?: string } | undefined>).detail,
+      );
+    };
+
+    const pendingSave200 = mutation(1, 'art-unsave-200', 'save', {
+      state: 'pending',
+    });
+    const processingSave200 = mutation(2, 'art-unsave-processing', 'save', {
+      state: 'processing',
+      processingAt: Date.now(),
+    });
+    const pendingSave404 = mutation(3, 'art-unsave-404', 'save', {
+      state: 'pending',
+    });
+    const processingSave404 = mutation(4, 'art-unsave-404-processing', 'save', {
+      state: 'processing',
+      processingAt: Date.now(),
+    });
+
+    await cacheArticles('test-user', [
+      {
+        id: 'art-unsave-200',
+        url: 'https://example.com/art-unsave-200',
+        title: 'Unsave 200',
+        saved: true,
+      },
+      {
+        id: 'art-unsave-processing',
+        url: 'https://example.com/art-unsave-processing',
+        title: 'Unsave Processing',
+        saved: true,
+      },
+      {
+        id: 'art-unsave-404',
+        url: 'https://example.com/art-unsave-404',
+        title: 'Unsave 404',
+        saved: true,
+      },
+      {
+        id: 'art-unsave-404-processing',
+        url: 'https://example.com/art-unsave-404-processing',
+        title: 'Unsave 404 Processing',
+        saved: true,
+      },
+    ]);
+    await memory.putRecords('outbox', [
+      pendingSave200,
+      processingSave200,
+      pendingSave404,
+      processingSave404,
+    ]);
+
+    vi.stubGlobal('navigator', {
+      onLine: true,
+      locks: {
+        request: async <T>(name: string, callback: () => Promise<T>) => {
+          lockNames.push(name);
+          return callback();
+        },
+      },
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          articleId?: string;
+        };
+        if (body.articleId?.includes('404')) {
+          return new Response(JSON.stringify({ error: 'Not found' }), {
+            status: 404,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return Response.json({
+          operationId: 'op-unsave',
+          changes: [{ changed: true, after: { saved: false } }],
+        });
+      }),
+    );
+    const target = new EventTarget();
+    vi.stubGlobal('dispatchEvent', target.dispatchEvent.bind(target));
+    target.addEventListener(OFFLINE_OUTBOX_CHANGE_EVENT, onChange);
+    target.addEventListener(OFFLINE_OUTBOX_CHANGED_EVENT, onChanged);
+    try {
+      await executeArticleTriage({
+        scope: 'test-user',
+        articleId: 'art-unsave-200',
+        action: 'unsave',
+      });
+      await executeArticleTriage({
+        scope: 'test-user',
+        articleId: 'art-unsave-processing',
+        action: 'unsave',
+      });
+      await executeArticleTriage({
+        scope: 'test-user',
+        articleId: 'art-unsave-404',
+        action: 'unsave',
+      });
+      await executeArticleTriage({
+        scope: 'test-user',
+        articleId: 'art-unsave-404-processing',
+        action: 'unsave',
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+
+    expect(lockNames).toEqual([
+      'feed-me-maybe-outbox:test-user',
+      'feed-me-maybe-outbox:test-user',
+      'feed-me-maybe-outbox:test-user',
+      'feed-me-maybe-outbox:test-user',
+    ]);
+    // Both non-processing saves were removed; both processing saves remain untouched
+    expect(
+      (await getOfflineMutations('test-user')).map((item) => item.id),
+    ).toEqual([processingSave200.id, processingSave404.id]);
+    // Outbox change notifications fired for the two removals (200 and 404)
+    expect(changeEvents).toHaveLength(2);
+    expect(changedEvents).toEqual([
+      { scope: 'test-user' },
+      { scope: 'test-user' },
+    ]);
   });
 });
