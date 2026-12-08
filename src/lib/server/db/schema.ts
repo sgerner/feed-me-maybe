@@ -137,6 +137,12 @@ export const articles = sqliteTable(
     jevError: text('jev_error').notNull().default(''),
     combinedScore: real('combined_score').default(0),
     rankingRefreshedAt: integer('ranking_refreshed_at', { mode: 'timestamp' }),
+    readingProgressRatio: real('reading_progress_ratio'),
+    readingCheckpointHeadingId: text('reading_checkpoint_heading_id'),
+    readingCheckpointHeadingText: text('reading_checkpoint_heading_text'),
+    readingCheckpointUpdatedAt: integer('reading_checkpoint_updated_at', {
+      mode: 'timestamp',
+    }),
     createdAt: integer('created_at', { mode: 'timestamp' }).notNull(),
     updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull(),
   },
@@ -169,6 +175,11 @@ export const articles = sqliteTable(
       index('idx_articles_saved_order')
         .on(savedOrderExpr, sql`${table.id} DESC`)
         .where(sql`${table.saved} = 1`),
+      index('idx_articles_saved_in_progress_order')
+        .on(savedOrderExpr, sql`${table.id} DESC`)
+        .where(
+          sql`${table.saved} = 1 AND ${table.readingProgressRatio} >= 0.05 AND ${table.readingProgressRatio} < 0.95`,
+        ),
       index('idx_articles_read_order')
         .on(table.read, readOrderExpr, sql`${table.id} DESC`)
         .where(sql`${table.read} = 1`),

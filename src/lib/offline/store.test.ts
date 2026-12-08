@@ -5898,4 +5898,96 @@ describe('offline article cache', () => {
       replaceSpy.mockRestore();
     }
   });
+
+  it('filters cached saved articles by inProgressOnly and applies reading_checkpoint monotonically by updatedAt', async () => {
+    await activateOfflineUser('reader');
+    const { enqueueOfflineMutation } = await import('./outbox');
+    await cacheArticles('reader', [
+      {
+        id: 'saved-unstarted',
+        url: 'https://example.com/saved-unstarted',
+        title: 'Unstarted',
+        saved: true,
+        saved_at: 1_000,
+      },
+      {
+        id: 'saved-mid',
+        url: 'https://example.com/saved-mid',
+        title: 'Mid Progress',
+        saved: true,
+        saved_at: 2_000,
+        reading_progress_ratio: 0.42,
+        reading_checkpoint_heading_id: 'platform-dynamics',
+        reading_checkpoint_heading_text: 'Platform dynamics',
+        reading_checkpoint_updated_at: 5_000,
+      },
+      {
+        id: 'saved-finished',
+        url: 'https://example.com/saved-finished',
+        title: 'Finished',
+        saved: true,
+        saved_at: 3_000,
+        reading_progress_ratio: 0.96,
+        reading_checkpoint_updated_at: 5_000,
+      },
+      {
+        id: 'unsaved-mid',
+        url: 'https://example.com/unsaved-mid',
+        title: 'Unsaved Mid',
+        saved: false,
+        reading_progress_ratio: 0.5,
+        reading_checkpoint_updated_at: 5_000,
+      },
+    ]);
+
+    const inProgress = await getCachedArticles('reader', {
+      savedOnly: true,
+      inProgressOnly: true,
+    });
+    expect(inProgress.map((a) => a.id)).toEqual(['saved-mid']);
+
+    // Stale checkpoint update (older updatedAt) is ignored
+    await enqueueOfflineMutation('reader', {
+      articleId: 'saved-mid',
+      type: 'reading_checkpoint',
+      checkpoint: {
+        ratio: 0.15,
+        headingId: 'old-heading',
+        headingText: 'Old heading',
+        updatedAt: 4_000,
+      },
+    });
+    const afterStale = await getCachedArticles('reader', {
+      savedOnly: true,
+      inProgressOnly: true,
+    });
+    expect(afterStale[0]).toMatchObject({
+      id: 'saved-mid',
+      reading_progress_ratio: 0.42,
+      reading_checkpoint_heading_text: 'Platform dynamics',
+      reading_checkpoint_updated_at: 5_000,
+    });
+
+    // Newer checkpoint update (newer updatedAt) advances cached state
+    await enqueueOfflineMutation('reader', {
+      articleId: 'saved-mid',
+      type: 'reading_checkpoint',
+      checkpoint: {
+        ratio: 0.71,
+        headingId: 'new-heading',
+        headingText: 'New heading',
+        updatedAt: 6_000,
+      },
+    });
+    const afterNewer = await getCachedArticles('reader', {
+      savedOnly: true,
+      inProgressOnly: true,
+    });
+    expect(afterNewer[0]).toMatchObject({
+      id: 'saved-mid',
+      reading_progress_ratio: 0.71,
+      reading_checkpoint_heading_text: 'New heading',
+      reading_checkpoint_updated_at: 6_000,
+    });
+  });
 });

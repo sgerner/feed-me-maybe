@@ -30,6 +30,7 @@ import {
   type OfflineMutation,
   type OfflineMutationState,
   type OfflineMutationType,
+  type OfflineReadingCheckpoint,
   type OfflineReplayedAfterState,
   type OfflineReplayResult,
   type OfflineSyncStatus,
@@ -158,6 +159,35 @@ export function coalesceMutations(
   const ordered = orderMutations(mutations);
   const kept: OfflineMutation[] = [];
   for (const mutation of ordered) {
+    if (mutation.type === 'reading_checkpoint') {
+      const incomingTs = mutation.checkpoint?.updatedAt ?? mutation.queuedAt;
+      let existingIndex = -1;
+      for (let index = kept.length - 1; index >= 0; index -= 1) {
+        const candidate = kept[index];
+        if (
+          candidate.scope === mutation.scope &&
+          candidate.articleId === mutation.articleId &&
+          candidate.type === 'reading_checkpoint'
+        ) {
+          existingIndex = index;
+          break;
+        }
+      }
+      if (existingIndex >= 0) {
+        const existing = kept[existingIndex];
+        const existingTs = existing.checkpoint?.updatedAt ?? existing.queuedAt;
+        if (existingTs > incomingTs) {
+          kept[existingIndex] = withInheritedAuthBlock(existing, mutation);
+          continue;
+        }
+        kept.splice(existingIndex, 1);
+        kept.push(withInheritedAuthBlock(mutation, existing));
+        continue;
+      }
+      kept.push(mutation);
+      continue;
+    }
+
     let absorbedIntoIndex = -1;
     for (let index = 0; index < kept.length; index += 1) {
       const candidate = kept[index];
@@ -789,6 +819,7 @@ function buildMutation(
     blockedStatus?: number;
     lastError?: string;
     clearedRejection?: boolean;
+    checkpoint?: OfflineReadingCheckpoint;
   } = {},
 ): OfflineMutation {
   const {
@@ -797,6 +828,7 @@ function buildMutation(
     blockedStatus,
     lastError,
     clearedRejection,
+    checkpoint,
   } = options;
   const normalizedKey =
     typeof idempotencyKey === 'string' &&
@@ -811,6 +843,7 @@ function buildMutation(
     scope,
     articleId,
     type,
+    ...(type === 'reading_checkpoint' && checkpoint ? { checkpoint } : {}),
     ...(type === 'open' && typeof hideOnOpen === 'boolean'
       ? { hideOnOpen }
       : {}),
@@ -912,6 +945,14 @@ export function buildInteractionRequest(
       articleId: mutation.articleId,
       type: mutation.type,
       queuedAt: mutation.queuedAt,
+      ...(mutation.type === 'reading_checkpoint' && mutation.checkpoint
+        ? {
+            ratio: mutation.checkpoint.ratio,
+            headingId: mutation.checkpoint.headingId,
+            headingText: mutation.checkpoint.headingText,
+            updatedAt: mutation.checkpoint.updatedAt,
+          }
+        : {}),
       ...(mutation.type === 'open' && typeof mutation.hideOnOpen === 'boolean'
         ? { hideOnOpen: mutation.hideOnOpen }
         : {}),
@@ -925,6 +966,7 @@ export function buildInteractionRequest(
 export interface OfflineMutationInput {
   articleId: string;
   type: OfflineMutationType;
+  checkpoint?: OfflineReadingCheckpoint;
   idempotencyKey?: string;
   queuedAt?: number;
   visibleArticleIds?: string[];
@@ -960,6 +1002,7 @@ export async function enqueueOfflineMutations(
       return {
         articleId,
         type: input.type,
+        checkpoint: input.checkpoint,
         idempotencyKey: input.idempotencyKey,
         queuedAt: input.queuedAt,
         visibleArticleIds: normalizeVisibleArticleIds(input.visibleArticleIds),
@@ -985,6 +1028,7 @@ export async function enqueueOfflineMutations(
             idempotencyKey: item.idempotencyKey,
             blockedStatus: item.blockedStatus,
             lastError: item.lastError,
+            checkpoint: item.checkpoint,
           },
         ),
       );
@@ -1104,6 +1148,7 @@ export async function enqueueOfflineMutations(
                   blockedStatus: item.blockedStatus,
                   lastError: item.lastError,
                   clearedRejection,
+                  checkpoint: item.checkpoint,
                 },
               ),
             );
@@ -1120,7 +1165,7 @@ export async function enqueueOfflineMutations(
             }
           }
           const cachedArticleMutations = normalizedInputs.map(
-            ({ articleId, type, hideOnOpen, articleSnapshot }) => {
+            ({ articleId, type, hideOnOpen, articleSnapshot, checkpoint }) => {
               if (type === 'boost') {
                 activeBoostArticleIds.add(articleId);
                 return {
@@ -1146,6 +1191,7 @@ export async function enqueueOfflineMutations(
                 articleId,
                 type,
                 hideOnOpen,
+                checkpoint,
                 fallbackArticle: articleSnapshot,
                 ...(supersededBoost ? { restorePreBoost: true } : {}),
               };

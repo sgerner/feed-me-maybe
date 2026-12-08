@@ -34,6 +34,7 @@ export const load: PageServerLoad = async ({ locals, url, request }) => {
     parseInt(url?.searchParams.get('page') || '1', 10) || 1,
   );
   const unreadOnly = url?.searchParams.get('unread') === '1';
+  const inProgressOnly = url?.searchParams.get('inProgress') === '1';
   const sort = parseSavedArticleSort(url?.searchParams.get('sort'));
   const limit = 25;
   const offset = (page - 1) * limit;
@@ -45,9 +46,16 @@ export const load: PageServerLoad = async ({ locals, url, request }) => {
   const stateAnchorPresent = verifyClientStateAnchor(clientAnchor, db);
   const snapshotAt = snapshot.snapshotAt;
   const snapshotRevision = snapshot.revision;
-  const whereClause = unreadOnly
-    ? 'a.saved = 1 AND +a.read = 0'
-    : 'a.saved = 1';
+  const whereParts = ['a.saved = 1'];
+  if (unreadOnly) {
+    whereParts.push('+a.read = 0');
+  }
+  if (inProgressOnly) {
+    whereParts.push(
+      'a.reading_progress_ratio >= 0.05 AND a.reading_progress_ratio < 0.95',
+    );
+  }
+  const whereClause = whereParts.join(' AND ');
   const cursorScoreSelect =
     sort === 'ranked'
       ? `${rankingScoreExpression('a', snapshotAt)} AS _cursor_score,`
@@ -79,6 +87,8 @@ export const load: PageServerLoad = async ({ locals, url, request }) => {
            a.image_url, a.published_at, a.fetched_at, a.updated_at, a.saved, a.read, a.read_at,
            a.hidden, a.rejected, a.thumbs_up, a.boosted, a.thumbs_down,
            a.cleared_at, a.heuristic_score, a.combined_score,
+           a.reading_progress_ratio, a.reading_checkpoint_heading_id,
+           a.reading_checkpoint_heading_text, a.reading_checkpoint_updated_at,
            (${hideReasonExpr}) as hide_reason,
            (${stateChangedExpr}) as state_changed_at,
            CASE WHEN ${buildPureHideOnOpenWhereClause('a')} THEN 1 ELSE 0 END AS hide_on_open,
@@ -131,6 +141,7 @@ export const load: PageServerLoad = async ({ locals, url, request }) => {
     initialHasMore,
     nextCursor,
     unreadOnly,
+    inProgressOnly,
     sort,
     snapshotAt,
     snapshotRevision,

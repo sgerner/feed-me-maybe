@@ -227,6 +227,10 @@
     heuristic_score?: number | null;
     combined_score?: number | null;
     offline_rank_score?: number | null;
+    reading_progress_ratio?: number | null;
+    reading_checkpoint_heading_id?: string | null;
+    reading_checkpoint_heading_text?: string | null;
+    reading_checkpoint_updated_at?: number | null;
     local_only?: boolean;
   };
 
@@ -249,6 +253,7 @@
     onSnapshotCountDelta,
     matchesArticleFilter = undefined,
     unreadOnly = false,
+    inProgressOnly = false,
     savedOnly = false,
     historyOnly = false,
     removeOnUnsave = false,
@@ -284,6 +289,7 @@
     onSnapshotCountDelta?: (delta: number) => void;
     matchesArticleFilter?: (article: Article) => boolean;
     unreadOnly?: boolean;
+    inProgressOnly?: boolean;
     savedOnly?: boolean;
     historyOnly?: boolean;
     removeOnUnsave?: boolean;
@@ -2428,6 +2434,7 @@
             visibleOnly: !savedOnly,
             showHidden: feedbackMode === 'boost',
             unreadOnly: effectiveOfflineUnreadOnly,
+            inProgressOnly,
             feedId,
             category: savedOnly ? '' : categoryFilter,
             feedCategoryById,
@@ -4201,6 +4208,24 @@
       {@const overflowMaxHeight = overflowMenuMaxHeights[article.id] ?? null}
       {@const isOverflowOpen = openOverflowArticleId === article.id}
       {@const discussionHref = resolveArticleDiscussionUrl(article)}
+      {@const showSavedProgress =
+        isSaved &&
+        typeof article.reading_progress_ratio === 'number' &&
+        Number.isFinite(article.reading_progress_ratio) &&
+        article.reading_progress_ratio >= 0.05 &&
+        article.reading_progress_ratio < 0.95}
+      {@const readingProgressPercent = showSavedProgress
+        ? Math.min(
+            94,
+            Math.max(
+              5,
+              Math.round((article.reading_progress_ratio ?? 0) * 100),
+            ),
+          )
+        : null}
+      {@const readingProgressHeading = showSavedProgress
+        ? article.reading_checkpoint_heading_text?.trim() || null
+        : null}
       <div
         class="article-card-wrapper relative overflow-x-clip md:rounded-sm"
         class:z-[35]={isOverflowOpen}
@@ -4343,9 +4368,27 @@
                 </svg>
                 {timeAgo(articleDate)}
               </span>
-              {#if !isBoostReview && article.read}
+              {#if showSavedProgress && readingProgressPercent !== null}
                 <span
-                  class="inline-flex items-center gap-1 text-[11px] font-medium text-surface-300"
+                  data-reading-progress-cue
+                  class="ml-auto inline-flex max-w-[16rem] items-center gap-1 truncate rounded-full bg-primary-500/15 px-2 py-0.5 text-[11px] font-medium text-primary-300"
+                  title={readingProgressHeading
+                    ? `${readingProgressPercent}% · ${readingProgressHeading}`
+                    : `${readingProgressPercent}% read`}
+                >
+                  <span class="shrink-0 tabular-nums">
+                    {readingProgressPercent}%
+                  </span>
+                  {#if readingProgressHeading}
+                    <span aria-hidden="true" class="shrink-0 opacity-70">
+                      ·
+                    </span>
+                    <span class="truncate">{readingProgressHeading}</span>
+                  {/if}
+                </span>
+              {:else if !isBoostReview && article.read}
+                <span
+                  class="ml-auto inline-flex items-center gap-1 text-[11px] font-medium text-surface-300"
                 >
                   <svg
                     xmlns="http://www.w3.org/2000/svg"
@@ -5025,6 +5068,22 @@
               </div>
             {/if}
           </div>
+          {#if showSavedProgress && readingProgressPercent !== null}
+            <div
+              data-reading-progress-bar
+              role="progressbar"
+              aria-label="Reading progress"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={readingProgressPercent}
+              class="relative z-20 h-[3px] w-full overflow-hidden rounded-b-[inherit] bg-white/[0.06]"
+            >
+              <div
+                class="h-full bg-primary-500 transition-[width] duration-200"
+                style="width: {readingProgressPercent}%;"
+              ></div>
+            </div>
+          {/if}
         </article>
       </div>
     {/each}

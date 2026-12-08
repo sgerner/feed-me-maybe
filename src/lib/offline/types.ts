@@ -29,7 +29,15 @@ export type OfflineMutationType =
   | 'unthumbs_up'
   | 'thumbs_down'
   | 'boost'
-  | 'restore';
+  | 'restore'
+  | 'reading_checkpoint';
+
+export interface OfflineReadingCheckpoint {
+  ratio: number;
+  headingId: string | null;
+  headingText: string | null;
+  updatedAt: number;
+}
 
 export interface OfflineGlobalSettings {
   articleOpenMode: string;
@@ -93,6 +101,10 @@ export interface OfflineArticle {
   heuristic_score?: number | null;
   combined_score?: number | null;
   offline_rank_score?: number | null;
+  reading_progress_ratio?: number | null;
+  reading_checkpoint_heading_id?: string | null;
+  reading_checkpoint_heading_text?: string | null;
+  reading_checkpoint_updated_at?: number | null;
   local_only?: boolean;
   syncedServerStateAt?: number | null;
 }
@@ -100,6 +112,7 @@ export interface OfflineArticle {
 export interface GetCachedArticlesOptions {
   savedOnly?: boolean;
   unreadOnly?: boolean;
+  inProgressOnly?: boolean;
   visibleOnly?: boolean;
   showHidden?: boolean;
   feedId?: string | null;
@@ -199,6 +212,7 @@ export interface OfflineMutation {
   scope: string;
   articleId: string;
   type: OfflineMutationType;
+  checkpoint?: OfflineReadingCheckpoint;
   hideOnOpen?: boolean;
   visibleArticleIds?: string[];
   clearedRejection?: boolean;
