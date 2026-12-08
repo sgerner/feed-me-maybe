@@ -12,6 +12,7 @@ import { getFeedArticles } from '#lib/server/feed/articles.ts';
 import { applySettingsMutation } from '#lib/server/settings.ts';
 import { GET as getArticlesApi } from '../../routes/api/articles/+server.ts';
 import { load as loadArticleReader } from '../../routes/articles/[id]/+page.server.ts';
+import { searchArticles } from '#lib/server/search.ts';
 
 function seedFeed(db: ReturnType<typeof getDb>, id: string, now: number) {
   db.prepare(
@@ -474,5 +475,116 @@ describe('auto-hide attribution persistence and hidden feed pagination', () => {
       previous: 'hidden-44',
       next: null,
     });
+  });
+
+  it('exposes matched_features on /articles/[id] loader and hideReason + matchedFeatures on searchArticles for preference_model hides', async () => {
+    const db = getDb();
+    const now = Date.now();
+    seedFeed(db, 'feed-reader-search', now);
+
+    db.prepare(
+      `INSERT INTO user_preference_memory
+       (id, type, label, polarity, strength, raw_mass, evidence_count, last_reinforced, created_at)
+       VALUES (?, 'topic', 'topic:crypto', 'negative', 0.9, 1.8, 3, ?, ?)`,
+    ).run('pref-reader-crypto', now, now);
+
+    seedArticle(db, {
+      id: 'pref-hidden-story',
+      feedId: 'feed-reader-search',
+      title: 'Crypto Sync Engine Story',
+      publishedAt: now - 1000,
+      hidden: 1,
+      now,
+    });
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES (?, ?, 'hide', ?, ?)`,
+    ).run(
+      'ui-pref-hidden-story',
+      'pref-hidden-story',
+      now - 500,
+      JSON.stringify({
+        auto: true,
+        reason: 'preference_model',
+        matchedFeatures: [
+          {
+            id: 'pref-reader-crypto',
+            type: 'topic',
+            label: 'topic:crypto',
+            contribution: -1.4,
+          },
+        ],
+      }),
+    );
+
+    seedArticle(db, {
+      id: 'manual-hidden-story',
+      feedId: 'feed-reader-search',
+      title: 'Manual Hidden Sync Story',
+      publishedAt: now - 2000,
+      hidden: 1,
+      now,
+    });
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES (?, ?, 'hide', ?, ?)`,
+    ).run('ui-manual-hidden-story', 'manual-hidden-story', now - 400, '{}');
+
+    // Reader server loader attaches matched_features for preference_model hides
+    const readerPref = (await loadArticleReader({
+      params: { id: 'pref-hidden-story' },
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/articles/pref-hidden-story'),
+    } as never)) as {
+      article: {
+        hide_reason: string | null;
+        matched_features?: Array<{
+          id: string;
+          label: string;
+          active: boolean;
+        }>;
+      };
+    };
+    expect(readerPref.article.hide_reason).toBe('preference_model');
+    expect(readerPref.article.matched_features).toEqual([
+      expect.objectContaining({
+        id: 'pref-reader-crypto',
+        label: 'topic:crypto',
+        active: true,
+      }),
+    ]);
+
+    // Reader server loader omits matched_features for manually hidden articles
+    const readerManual = (await loadArticleReader({
+      params: { id: 'manual-hidden-story' },
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/articles/manual-hidden-story'),
+    } as never)) as {
+      article: {
+        hide_reason: string | null;
+        matched_features?: unknown;
+      };
+    };
+    expect(readerManual.article.hide_reason).toBe('manual_hide');
+    expect(readerManual.article.matched_features).toBeUndefined();
+
+    // searchArticles exposes hideReason and batch-resolved matchedFeatures
+    const searchRes = searchArticles({ query: 'is:hidden' });
+    const prefSearchRow = searchRes.articles.find(
+      (a) => a.id === 'pref-hidden-story',
+    );
+    const manualSearchRow = searchRes.articles.find(
+      (a) => a.id === 'manual-hidden-story',
+    );
+    expect(prefSearchRow?.hideReason).toBe('preference_model');
+    expect(prefSearchRow?.matchedFeatures).toEqual([
+      expect.objectContaining({
+        id: 'pref-reader-crypto',
+        label: 'topic:crypto',
+        active: true,
+      }),
+    ]);
+    expect(manualSearchRow?.hideReason).toBe('manual_hide');
+    expect(manualSearchRow?.matchedFeatures).toBeUndefined();
   });
 });

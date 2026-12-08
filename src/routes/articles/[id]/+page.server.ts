@@ -36,6 +36,7 @@ import {
 import {
   getArticleHideReason,
   hasExplicitHide,
+  resolveAutoHideAttributionForArticles,
 } from '#lib/server/preferences.ts';
 import {
   applyArticleState,
@@ -549,6 +550,14 @@ export const load: PageServerLoad = async ({
   if (readerState) Object.assign(article, readerState);
   article.explicitly_hidden = hasExplicitHide(params.id);
   article.hide_reason = getArticleHideReason(params.id);
+  if (article.hide_reason === 'preference_model') {
+    const matchedFeatures = resolveAutoHideAttributionForArticles(db, [
+      params.id,
+    ]).get(params.id);
+    if (matchedFeatures && matchedFeatures.length > 0) {
+      article.matched_features = matchedFeatures;
+    }
+  }
 
   const effectiveMode = resolveEffectiveOpenMode(
     db,
