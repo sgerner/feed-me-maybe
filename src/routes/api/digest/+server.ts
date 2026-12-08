@@ -4,6 +4,7 @@ import {
   DigestQueryError,
   DigestSnapshotNotFoundError,
   getWeeklyDigestArticles,
+  hasDigestSnapshot,
   parseDigestQuery,
   projectDigestResponse,
 } from '#lib/server/digest.ts';
@@ -45,11 +46,43 @@ export const GET: RequestHandler = async ({ locals, url, request }) => {
   }
 };
 
-export const HEAD: RequestHandler = async (event) => {
-  const response = await GET(event);
-  return new Response(null, {
-    status: response.status,
-    statusText: response.statusText,
-    headers: response.headers,
-  });
+export const HEAD: RequestHandler = async ({ locals, url }) => {
+  if (!hasReadApiAuth(locals)) {
+    return new Response(null, {
+      status: 401,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }
+
+  try {
+    const query = parseDigestQuery(url);
+    if (query.signature && !hasDigestSnapshot(query.signature)) {
+      return new Response(null, {
+        status: 404,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response(null, {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  } catch (err) {
+    if (err instanceof DigestQueryError) {
+      return new Response(null, {
+        status: 400,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (err instanceof Error && err.message.startsWith('days must be')) {
+      return new Response(null, {
+        status: 400,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    console.error('[api] Failed to probe weekly digest:', err);
+    return new Response(null, {
+      status: 500,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }
 };

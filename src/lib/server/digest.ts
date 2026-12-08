@@ -2462,7 +2462,11 @@ async function buildWeeklyDigestRaw(
   startedRevision: number,
   signal?: AbortSignal,
   expectedConfigRevision?: string,
-): Promise<{ raw: WeeklyDigestRaw; source: 'ai' | 'empty' | 'fallback' }> {
+): Promise<{
+  raw: WeeklyDigestRaw;
+  source: 'ai' | 'empty' | 'fallback';
+  skippedDueToCooldown?: boolean;
+}> {
   if (articles.length === 0) {
     return {
       raw: buildDeterministicBriefing(articles, now, clusters, windowDays),
@@ -2472,13 +2476,14 @@ async function buildWeeklyDigestRaw(
 
   const db = getDb();
   const { prompt, includedArticleIds, corpus } = promptCandidate;
-
-  if (
-    digestClient &&
+  const canAttemptAi =
+    Boolean(digestClient) &&
     corpus.length > 0 &&
-    getAiConfigRevision(db) === startedRevision &&
-    getProviderCooldown(AI_PROCESS_JOB_TYPE, undefined, now) <= now
-  ) {
+    getAiConfigRevision(db) === startedRevision;
+  const cooldownActive =
+    canAttemptAi && getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now) > now;
+
+  if (canAttemptAi && digestClient && !cooldownActive) {
     try {
       const promptedArticleIds = new Set(includedArticleIds);
       for (const item of corpus) {
@@ -2550,6 +2555,7 @@ async function buildWeeklyDigestRaw(
   return {
     raw: buildDeterministicBriefing(articles, now, clusters, windowDays),
     source: 'fallback',
+    ...(cooldownActive ? { skippedDueToCooldown: true } : {}),
   };
 }
 
@@ -3420,6 +3426,16 @@ export type InitialDigestPageData =
     }
   | Record<string, never>;
 
+export function hasDigestSnapshot(signature: string): boolean {
+  const normalizedSignature = signature.trim();
+  if (!normalizedSignature) {
+    return false;
+  }
+  const db = getDb();
+  const history = loadHistory(db);
+  return findSnapshotBySignature(db, normalizedSignature, history) !== null;
+}
+
 export function getInitialDigestPageData(
   query: DigestQuery,
 ): InitialDigestPageData {
@@ -3611,41 +3627,49 @@ export async function getWeeklyDigestArticles(
     flightController: AbortController,
   ): Promise<WeeklyDigestResult> => {
     let digestClient: Awaited<ReturnType<typeof getConfiguredAiClient>> = null;
+    let skippedDueToCooldown = false;
     if (
       !isEmptyWindow &&
       allowAiSynthesis &&
-      getAiConfigRevision(db) === startedRevision &&
-      getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now) <= now
+      getAiConfigRevision(db) === startedRevision
     ) {
-      try {
-        digestClient =
-          !aiState.enabled &&
-          forceRefresh &&
-          'getManualAiClient' in aiRuntime &&
-          typeof aiRuntime.getManualAiClient === 'function'
-            ? await aiRuntime.getManualAiClient()
-            : await getConfiguredAiClient();
-      } catch (error) {
+      if (getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now) > now) {
+        skippedDueToCooldown = true;
+      } else {
+        try {
+          digestClient =
+            !aiState.enabled &&
+            forceRefresh &&
+            'getManualAiClient' in aiRuntime &&
+            typeof aiRuntime.getManualAiClient === 'function'
+              ? await aiRuntime.getManualAiClient()
+              : await getConfiguredAiClient();
+        } catch (error) {
+          if (flightController.signal.aborted) {
+            throw flightController.signal.reason instanceof Error
+              ? flightController.signal.reason
+              : new DOMException('Aborted', 'AbortError');
+          }
+          if (error instanceof Error && error.name === 'AbortError') {
+            throw error;
+          }
+          console.warn(
+            '[digest] AI client lookup failed; using deterministic fallback',
+            error,
+          );
+        }
         if (flightController.signal.aborted) {
           throw flightController.signal.reason instanceof Error
             ? flightController.signal.reason
             : new DOMException('Aborted', 'AbortError');
         }
-        if (error instanceof Error && error.name === 'AbortError') {
-          throw error;
-        }
-        console.warn(
-          '[digest] AI client lookup failed; using deterministic fallback',
-          error,
-        );
-      }
-      if (flightController.signal.aborted) {
-        throw flightController.signal.reason instanceof Error
-          ? flightController.signal.reason
-          : new DOMException('Aborted', 'AbortError');
       }
     }
-    const { raw, source } = await buildWeeklyDigestRaw(
+    const {
+      raw,
+      source,
+      skippedDueToCooldown: rawSkippedDueToCooldown,
+    } = await buildWeeklyDigestRaw(
       allArticles,
       now,
       windowDays,
@@ -3656,6 +3680,9 @@ export async function getWeeklyDigestArticles(
       flightController.signal,
       allowAiSynthesis ? startedConfigRevision : undefined,
     );
+    if (rawSkippedDueToCooldown) {
+      skippedDueToCooldown = true;
+    }
     if (flightController.signal.aborted) {
       throw flightController.signal.reason instanceof Error
         ? flightController.signal.reason
@@ -3699,6 +3726,10 @@ export async function getWeeklyDigestArticles(
           isHistorical: false,
         },
       );
+
+    if (skippedDueToCooldown && source === 'fallback' && allowAiSynthesis) {
+      return buildCandidateResult(raw, false, loadHistory(db));
+    }
 
     const persisted = db
       .transaction(() => {
