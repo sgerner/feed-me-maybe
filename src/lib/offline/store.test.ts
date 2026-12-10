@@ -4881,10 +4881,34 @@ describe('offline article cache', () => {
         feed_id: 'feed-retired',
         feed_enabled: false,
         url: 'https://retired.example/4',
-        title: 'Paused Hidden',
+        title: 'Paused Auto-Hidden',
         read: false,
         saved: false,
         hidden: true,
+        hide_reason: 'preference_model',
+      },
+      {
+        id: 'paused-manual-hidden',
+        feed_id: 'feed-retired',
+        feed_enabled: false,
+        url: 'https://retired.example/4b',
+        title: 'Paused Manual Hidden',
+        read: false,
+        saved: false,
+        hidden: true,
+        hide_reason: 'manual_hide',
+      },
+      {
+        id: 'paused-hide-on-open',
+        feed_id: 'feed-retired',
+        feed_enabled: false,
+        url: 'https://retired.example/4c',
+        title: 'Paused Hide On Open',
+        read: true,
+        saved: false,
+        hidden: true,
+        hide_on_open: true,
+        hide_reason: 'hide_on_open',
       },
       {
         id: 'paused-rejected',
@@ -4926,13 +4950,7 @@ describe('offline article cache', () => {
       )
         .map((item) => item.id)
         .sort(),
-    ).toEqual([
-      'paused-hidden',
-      'paused-read',
-      'paused-rejected',
-      'paused-saved',
-      'paused-unread',
-    ]);
+    ).toEqual(['paused-hidden']);
   });
 
   it('migrates CachedDigest id, key, and payload.category on category rename and prunes ungrouped category digests', async () => {
@@ -5989,5 +6007,135 @@ describe('offline article cache', () => {
       reading_checkpoint_heading_text: 'New heading',
       reading_checkpoint_updated_at: 6_000,
     });
+  });
+
+  it('preserves and sanitizes matched_features for preference_model rows and clears them when hide_reason changes', async () => {
+    const validFeature = {
+      id: 'pref-topic-1',
+      type: 'topic',
+      label: 'topic:crypto',
+      contribution: -1.75,
+      active: true,
+    };
+
+    await cacheArticles('reader', [
+      {
+        id: 'auto-hidden-1',
+        url: 'https://example.com/auto-hidden-1',
+        title: 'Auto Hidden Story',
+        hidden: true,
+        hide_reason: 'preference_model',
+        matched_features: [
+          validFeature,
+          // Invalid entries should be dropped by sanitization
+          {
+            id: '',
+            type: 'topic',
+            label: 'bad',
+            contribution: -1,
+            active: true,
+          },
+          {
+            id: 'pref-nan',
+            type: 'topic',
+            label: 'bad-num',
+            contribution: Number.NaN,
+            active: true,
+          },
+        ],
+      },
+      {
+        id: 'manual-hidden-1',
+        url: 'https://example.com/manual-hidden-1',
+        title: 'Manual Hidden Story',
+        hidden: true,
+        hide_reason: 'manual_hide',
+        matched_features: [validFeature],
+      },
+    ]);
+
+    const findCached = async (id: string) =>
+      (await getCachedArticles('reader')).find((item) => item.id === id);
+
+    const initialAuto = await findCached('auto-hidden-1');
+    expect(initialAuto?.matched_features).toEqual([validFeature]);
+
+    const initialManual = await findCached('manual-hidden-1');
+    expect(initialManual?.matched_features).toBeUndefined();
+
+    // Partial incoming update omitting matched_features preserves existing valid features
+    await cacheArticles('reader', [
+      {
+        id: 'auto-hidden-1',
+        url: 'https://example.com/auto-hidden-1',
+        title: 'Auto Hidden Story',
+        hidden: true,
+        hide_reason: 'preference_model',
+        read: true,
+      },
+    ]);
+    expect((await findCached('auto-hidden-1'))?.matched_features).toEqual([
+      validFeature,
+    ]);
+
+    // Updating matched_features (e.g. active -> false) is detected and persisted
+    const archivedFeature = { ...validFeature, active: false };
+    await cacheArticles('reader', [
+      {
+        id: 'auto-hidden-1',
+        url: 'https://example.com/auto-hidden-1',
+        title: 'Auto Hidden Story',
+        hidden: true,
+        hide_reason: 'preference_model',
+        matched_features: [archivedFeature],
+      },
+    ]);
+    expect((await findCached('auto-hidden-1'))?.matched_features).toEqual([
+      archivedFeature,
+    ]);
+
+    // Unhiding / restoring clears matched_features
+    await cacheArticles('reader', [
+      {
+        id: 'auto-hidden-1',
+        url: 'https://example.com/auto-hidden-1',
+        title: 'Auto Hidden Story',
+        hidden: false,
+        hide_reason: null,
+      },
+    ]);
+    expect(
+      (await findCached('auto-hidden-1'))?.matched_features,
+    ).toBeUndefined();
+
+    // Rejecting an auto-hidden article also clears matched_features
+    await cacheArticles('reader', [
+      {
+        id: 'auto-hidden-2',
+        url: 'https://example.com/auto-hidden-2',
+        title: 'Auto Hidden Then Rejected',
+        hidden: true,
+        hide_reason: 'preference_model',
+        matched_features: [validFeature],
+      },
+    ]);
+    expect((await findCached('auto-hidden-2'))?.matched_features).toEqual([
+      validFeature,
+    ]);
+
+    await cacheArticles('reader', [
+      {
+        id: 'auto-hidden-2',
+        url: 'https://example.com/auto-hidden-2',
+        title: 'Auto Hidden Then Rejected',
+        hidden: true,
+        rejected: true,
+        thumbs_down: true,
+        hide_reason: 'rejected',
+      },
+    ]);
+    expect(
+      (await findCached('auto-hidden-2'))?.matched_features,
+    ).toBeUndefined();
   });
 });

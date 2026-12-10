@@ -19,6 +19,7 @@ import {
   readOrderExpression,
 } from '#lib/server/history.ts';
 import { ARTICLE_CRAWL_JOB_TYPE } from '#lib/server/feed/job-queue.ts';
+import { resolveAutoHideAttributionForArticles } from '#lib/server/preferences.ts';
 import {
   buildFeedDiversityCte,
   chronologicalOrderByClause,
@@ -33,6 +34,7 @@ import {
   verifyClientStateAnchor,
 } from '#lib/server/state-revision.ts';
 import { safeFeedSiteUrl } from '#lib/utils/article-links.ts';
+import type { AutoHideAttributionFeature } from '#lib/utils/preference-format.ts';
 
 const SAVED_ARTICLE_LIMIT = DEFAULT_OFFLINE_LIMITS.savedArticles;
 const UNREAD_ARTICLE_LIMIT = DEFAULT_OFFLINE_LIMITS.articles;
@@ -58,12 +60,45 @@ function normalizeOfflineSummarySlice(
   return cleaned.replace(/&[#a-zA-Z0-9]{0,31}$/, '');
 }
 
-function normalizeOfflineArticleRow<T extends OfflineArticle>(row: T): T {
+function normalizeOfflineArticleRow<T extends OfflineArticle>(
+  row: T,
+  attributionByArticleId?: ReadonlyMap<string, AutoHideAttributionFeature[]>,
+): T {
+  const matchedFeatures =
+    row.hide_reason === 'preference_model'
+      ? attributionByArticleId?.get(row.id)
+      : undefined;
   return {
     ...row,
     summary: normalizeOfflineSummarySlice(row.summary),
     feed_site_url: safeFeedSiteUrl(row.feed_site_url),
+    ...(matchedFeatures && matchedFeatures.length > 0
+      ? { matched_features: matchedFeatures }
+      : {}),
   };
+}
+
+function collectPreferenceModelArticleIds(
+  ...groups: ReadonlyArray<
+    ReadonlyArray<Pick<OfflineArticle, 'id' | 'hide_reason'>>
+  >
+): string[] {
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  for (const group of groups) {
+    for (const row of group) {
+      if (
+        row.hide_reason !== 'preference_model' ||
+        !row.id ||
+        seen.has(row.id)
+      ) {
+        continue;
+      }
+      seen.add(row.id);
+      ids.push(row.id);
+    }
+  }
+  return ids;
 }
 
 const NO_STORE_HEADERS = {
@@ -365,6 +400,17 @@ export const GET: RequestHandler = async ({ locals, request, url }) => {
       MAX_BODY_CHARS,
     ) as OfflineArticle[];
 
+  const preferenceHiddenIds = collectPreferenceModelArticleIds(
+    articles,
+    savedArticles,
+    historyArticles,
+    recoveryArticles,
+  );
+  const attributionByArticleId =
+    preferenceHiddenIds.length > 0
+      ? resolveAutoHideAttributionForArticles(db, preferenceHiddenIds)
+      : undefined;
+
   const stateSnapshot = captureStateSnapshot(db, Date.now());
   const snapshotAt = stateSnapshot.snapshotAt;
   const serverRevision = stateSnapshot.revision;
@@ -373,12 +419,20 @@ export const GET: RequestHandler = async ({ locals, request, url }) => {
 
   return Response.json(
     {
-      articles: articles.map(normalizeOfflineArticleRow),
-      savedArticles: savedArticles.map(normalizeOfflineArticleRow),
+      articles: articles.map((row) =>
+        normalizeOfflineArticleRow(row, attributionByArticleId),
+      ),
+      savedArticles: savedArticles.map((row) =>
+        normalizeOfflineArticleRow(row, attributionByArticleId),
+      ),
       savedArticleIds,
-      historyArticles: historyArticles.map(normalizeOfflineArticleRow),
+      historyArticles: historyArticles.map((row) =>
+        normalizeOfflineArticleRow(row, attributionByArticleId),
+      ),
       digests,
-      recoveryArticles: recoveryArticles.map(normalizeOfflineArticleRow),
+      recoveryArticles: recoveryArticles.map((row) =>
+        normalizeOfflineArticleRow(row, attributionByArticleId),
+      ),
       snapshotAt,
       serverStateAt,
       serverRevision,
@@ -483,8 +537,14 @@ export const POST: RequestHandler = async ({ locals, request }) => {
     OfflineArticle & { crawl_status?: 'pending' | 'failed' | 'idle' | null }
   >;
 
+  const preferenceHiddenIds = collectPreferenceModelArticleIds(rows);
+  const attributionByArticleId =
+    preferenceHiddenIds.length > 0
+      ? resolveAutoHideAttributionForArticles(db, preferenceHiddenIds)
+      : undefined;
+
   const articles = rows.map((row) => ({
-    ...normalizeOfflineArticleRow(row),
+    ...normalizeOfflineArticleRow(row, attributionByArticleId),
     crawl_status: row.crawl_status ?? 'idle',
   }));
 

@@ -37,6 +37,7 @@ import {
   inferDigestSynthesisStatus,
   WEEKLY_DIGEST_LIMIT,
 } from '#lib/digest-types.ts';
+import type { AutoHideAttributionFeature } from '#lib/utils/preference-format.ts';
 import {
   DEFAULT_OFFLINE_LIMITS,
   OFFLINE_CACHE_VERSION,
@@ -631,6 +632,61 @@ function preserveHideReason(
   return incoming.hide_reason ?? previous?.hide_reason;
 }
 
+function sanitizeMatchedFeatures(
+  raw: unknown,
+): AutoHideAttributionFeature[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const valid: AutoHideAttributionFeature[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const candidate = item as Record<string, unknown>;
+    const id = typeof candidate.id === 'string' ? candidate.id.trim() : '';
+    const type =
+      typeof candidate.type === 'string' ? candidate.type.trim() : '';
+    const label =
+      typeof candidate.label === 'string' ? candidate.label.trim() : '';
+    const contribution =
+      typeof candidate.contribution === 'number' &&
+      Number.isFinite(candidate.contribution)
+        ? candidate.contribution
+        : NaN;
+    if (!id || !type || !label || !Number.isFinite(contribution)) continue;
+    valid.push({
+      id,
+      type,
+      label,
+      contribution,
+      active: Boolean(candidate.active),
+    });
+  }
+  return valid.length > 0 ? valid : undefined;
+}
+
+function areMatchedFeaturesEqual(
+  leftInput: AutoHideAttributionFeature[] | null | undefined,
+  rightInput: AutoHideAttributionFeature[] | null | undefined,
+): boolean {
+  const left = leftInput ?? null;
+  const right = rightInput ?? null;
+  if (left === right) return true;
+  if (!left || !right) return false;
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i += 1) {
+    const a = left[i]!;
+    const b = right[i]!;
+    if (
+      a.id !== b.id ||
+      a.type !== b.type ||
+      a.label !== b.label ||
+      a.contribution !== b.contribution ||
+      Boolean(a.active) !== Boolean(b.active)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function mergeArticleWithPrevious(
   incoming: OfflineArticle,
   previous?: OfflineArticle,
@@ -650,6 +706,21 @@ function mergeArticleWithPrevious(
     },
     previous,
   );
+  const { matched_features: _droppedMatchedFeatures, ...withExtraBase } =
+    withExtra;
+  void _droppedMatchedFeatures;
+  const rawMatchedFeatures =
+    hideReason === 'preference_model'
+      ? extra && 'matched_features' in extra
+        ? extra.matched_features
+        : incoming.matched_features !== undefined
+          ? incoming.matched_features
+          : previous?.matched_features
+      : undefined;
+  const matchedFeatures =
+    hideReason === 'preference_model'
+      ? sanitizeMatchedFeatures(rawMatchedFeatures)
+      : undefined;
   const stateChangedAt =
     withExtra.state_changed_at !== undefined
       ? withExtra.state_changed_at
@@ -719,12 +790,15 @@ function mergeArticleWithPrevious(
       (incoming.reading_progress_ratio === undefined &&
         incomingCheckpointAt === 0));
   return {
-    ...withExtra,
+    ...withExtraBase,
     content: nextContent,
     ...(nextAiSummary !== undefined ? { ai_summary: nextAiSummary } : {}),
     ...(nextBodyOrigin !== undefined ? { body_origin: nextBodyOrigin } : {}),
     ...(savedAt !== undefined ? { saved_at: savedAt } : {}),
     ...(hideReason !== undefined ? { hide_reason: hideReason } : {}),
+    ...(matchedFeatures !== undefined
+      ? { matched_features: matchedFeatures }
+      : {}),
     ...(stateChangedAt !== undefined
       ? { state_changed_at: stateChangedAt }
       : {}),
@@ -915,6 +989,10 @@ function hasCachedArticleChanged(
     (previous.boosted ?? null) !== (next.boosted ?? null) ||
     Boolean(previous.thumbs_down) !== Boolean(next.thumbs_down) ||
     (previous.hide_reason ?? null) !== (next.hide_reason ?? null) ||
+    !areMatchedFeaturesEqual(
+      previous.matched_features,
+      next.matched_features,
+    ) ||
     (previous.state_changed_at ?? null) !== (next.state_changed_at ?? null) ||
     (previous.reading_progress_ratio ?? null) !==
       (next.reading_progress_ratio ?? null) ||
@@ -944,6 +1022,7 @@ function normalizeArticleFlags<T extends OfflineArticle>(article: T): T {
     author_highlight: _authorHighlight,
     category_highlight: _categoryHighlight,
     preBoostState: rawPreBoostState,
+    matched_features: rawMatchedFeatures,
     ...rest
   } = article as T & {
     title_highlight?: unknown;
@@ -953,6 +1032,7 @@ function normalizeArticleFlags<T extends OfflineArticle>(article: T): T {
     author_highlight?: unknown;
     category_highlight?: unknown;
     preBoostState?: OfflinePreBoostState | null;
+    matched_features?: unknown;
   };
   void _titleHighlight;
   void _summaryHighlight;
@@ -973,6 +1053,10 @@ function normalizeArticleFlags<T extends OfflineArticle>(article: T): T {
         : isValidOfflineHideReason(article.hide_reason)
           ? article.hide_reason
           : null;
+  const normalizedMatchedFeatures =
+    normalizedHideReason === 'preference_model'
+      ? sanitizeMatchedFeatures(rawMatchedFeatures)
+      : undefined;
   const normalizedPreBoost: OfflinePreBoostState | undefined = rawPreBoostState
     ? {
         hidden: Boolean(rawPreBoostState.hidden),
@@ -1019,6 +1103,9 @@ function normalizeArticleFlags<T extends OfflineArticle>(article: T): T {
         ? { rejected: true }
         : {}),
     ...(hasHideReason ? { hide_reason: normalizedHideReason } : {}),
+    ...(normalizedMatchedFeatures !== undefined
+      ? { matched_features: normalizedMatchedFeatures }
+      : {}),
     read: Boolean(article.read),
     saved: Boolean(article.saved),
     hidden,

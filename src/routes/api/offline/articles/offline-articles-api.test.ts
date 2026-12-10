@@ -2680,4 +2680,217 @@ describe('/api/offline/articles', () => {
         (postById.get('saved-read')!.offline_rank_score as number),
     ).toBeCloseTo(5.0, 5);
   });
+
+  it('resolves matched_features in GET and POST only for preference_model auto-hidden rows', async () => {
+    const { POST } = await import('./+server');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    insertTestFeed(db, {
+      id: 'feed-attr',
+      url: 'https://attr.example/rss.xml',
+      title: 'Attribution Feed',
+    });
+
+    db.prepare(
+      `INSERT INTO user_preference_memory (
+        id, type, label, polarity, strength, raw_mass, evidence_count, last_reinforced, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'pref-crypto',
+      'topic',
+      'topic:crypto',
+      'negative',
+      2.4,
+      2.4,
+      4,
+      now,
+      now,
+    );
+
+    const persistedMatched = [
+      {
+        id: 'pref-crypto',
+        type: 'topic',
+        label: 'topic:crypto',
+        contribution: -1.65,
+      },
+    ];
+
+    insertTestArticle(db, {
+      id: 'attr-auto-recovery',
+      feedId: 'feed-attr',
+      title: 'Auto-Hidden Recovery Story',
+      hidden: 1,
+      now: now - 100,
+    });
+    insertTestArticle(db, {
+      id: 'attr-auto-saved',
+      feedId: 'feed-attr',
+      title: 'Auto-Hidden Saved Story',
+      saved: 1,
+      hidden: 1,
+      now: now - 90,
+    });
+    insertTestArticle(db, {
+      id: 'attr-manual',
+      feedId: 'feed-attr',
+      title: 'Manually Hidden Story',
+      hidden: 1,
+      now: now - 80,
+    });
+    insertTestArticle(db, {
+      id: 'attr-rejected',
+      feedId: 'feed-attr',
+      title: 'Rejected Story',
+      hidden: 1,
+      rejected: 1,
+      thumbsDown: 1,
+      now: now - 70,
+    });
+    insertTestArticle(db, {
+      id: 'attr-visible',
+      feedId: 'feed-attr',
+      title: 'Visible Story',
+      hidden: 0,
+    });
+
+    const insertInteraction = db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES (?, ?, ?, ?, ?)`,
+    );
+    insertInteraction.run(
+      'ui-attr-auto-recovery',
+      'attr-auto-recovery',
+      'hide',
+      now - 100,
+      JSON.stringify({
+        auto: true,
+        reason: 'preference_model',
+        matchedFeatures: persistedMatched,
+      }),
+    );
+    insertInteraction.run(
+      'ui-attr-auto-saved',
+      'attr-auto-saved',
+      'hide',
+      now - 90,
+      JSON.stringify({
+        auto: true,
+        reason: 'preference_model',
+        matchedFeatures: persistedMatched,
+      }),
+    );
+    insertInteraction.run(
+      'ui-attr-manual',
+      'attr-manual',
+      'hide',
+      now - 80,
+      JSON.stringify({
+        auto: false,
+        reason: 'manual_hide',
+      }),
+    );
+    insertInteraction.run(
+      'ui-attr-rejected',
+      'attr-rejected',
+      'hide',
+      now - 70,
+      JSON.stringify({
+        auto: true,
+        reason: 'preference_model',
+        matchedFeatures: persistedMatched,
+      }),
+    );
+
+    const getRes = await GET({
+      locals: { sessionId: 'sess-attr-get' },
+      request: new Request('http://localhost/api/offline/articles'),
+      url: new URL('http://localhost/api/offline/articles'),
+    } as never);
+    expect(getRes.status).toBe(200);
+    const getBody = (await getRes.json()) as {
+      articles: OfflineArticle[];
+      savedArticles: OfflineArticle[];
+      recoveryArticles: OfflineArticle[];
+    };
+
+    const recoveryAuto = getBody.recoveryArticles.find(
+      (a) => a.id === 'attr-auto-recovery',
+    );
+    expect(recoveryAuto?.hide_reason).toBe('preference_model');
+    expect(recoveryAuto?.matched_features).toEqual([
+      {
+        id: 'pref-crypto',
+        type: 'topic',
+        label: 'topic:crypto',
+        contribution: -1.65,
+        active: true,
+      },
+    ]);
+
+    const savedAuto = getBody.savedArticles.find(
+      (a) => a.id === 'attr-auto-saved',
+    );
+    expect(savedAuto?.hide_reason).toBe('preference_model');
+    expect(savedAuto?.matched_features).toEqual([
+      {
+        id: 'pref-crypto',
+        type: 'topic',
+        label: 'topic:crypto',
+        contribution: -1.65,
+        active: true,
+      },
+    ]);
+
+    const recoveryManual = getBody.recoveryArticles.find(
+      (a) => a.id === 'attr-manual',
+    );
+    expect(recoveryManual?.hide_reason).toBe('manual_hide');
+    expect(recoveryManual?.matched_features).toBeUndefined();
+
+    const recoveryRejected = getBody.recoveryArticles.find(
+      (a) => a.id === 'attr-rejected',
+    );
+    expect(recoveryRejected?.hide_reason).toBe('rejected');
+    expect(recoveryRejected?.matched_features).toBeUndefined();
+
+    const visibleArticle = getBody.articles.find(
+      (a) => a.id === 'attr-visible',
+    );
+    expect(visibleArticle?.matched_features).toBeUndefined();
+
+    const postRes = await POST({
+      locals: { sessionId: 'sess-attr-post' },
+      request: new Request('http://localhost/api/offline/articles', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ids: [
+            'attr-auto-recovery',
+            'attr-manual',
+            'attr-rejected',
+            'attr-visible',
+          ],
+        }),
+      }),
+    } as never);
+    expect(postRes.status).toBe(200);
+    const postBody = (await postRes.json()) as { articles: OfflineArticle[] };
+    const postById = new Map(postBody.articles.map((a) => [a.id, a]));
+
+    expect(postById.get('attr-auto-recovery')?.matched_features).toEqual([
+      {
+        id: 'pref-crypto',
+        type: 'topic',
+        label: 'topic:crypto',
+        contribution: -1.65,
+        active: true,
+      },
+    ]);
+    expect(postById.get('attr-manual')?.matched_features).toBeUndefined();
+    expect(postById.get('attr-rejected')?.matched_features).toBeUndefined();
+    expect(postById.get('attr-visible')?.matched_features).toBeUndefined();
+  });
 });

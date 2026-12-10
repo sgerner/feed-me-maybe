@@ -1,3 +1,5 @@
+import type { AutoHideAttributionFeature } from '#lib/utils/preference-format.ts';
+
 /**
  * Versioned client-side storage contract for the authenticated offline reader.
  *
@@ -98,6 +100,7 @@ export interface OfflineArticle {
   boosted?: boolean | null;
   thumbs_down?: boolean | null;
   hide_reason?: OfflineHideReason | null;
+  matched_features?: AutoHideAttributionFeature[];
   state_changed_at?: number | null;
   heuristic_score?: number | null;
   combined_score?: number | null;
