@@ -825,6 +825,9 @@ export function createAiClient(config: AiClientConfig) {
   }
 
   return {
+    get isReasoning(): boolean {
+      return Boolean(isReasoning);
+    },
     completeChat,
     completeChatWithMeta,
     analyzeArticle,

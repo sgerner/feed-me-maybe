@@ -1611,4 +1611,31 @@ describe('AI provider network restrictions', () => {
     await evictedClient.completeChat('Sys', 'Hi', 64, { jsonMode: true });
     expect(firstModelAttempts).toBe(4);
   });
+
+  it('exposes a read-only isReasoning boolean property on the client object', () => {
+    const reasoningClient = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'o4-mini',
+      isReasoning: true,
+    });
+    const standardClient = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'gpt-4o-mini',
+      isReasoning: false,
+    });
+    const defaultClient = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'gpt-4o-mini',
+    });
+
+    expect(reasoningClient.isReasoning).toBe(true);
+    expect(standardClient.isReasoning).toBe(false);
+    expect(defaultClient.isReasoning).toBe(false);
+    expect(() => {
+      (reasoningClient as { isReasoning: boolean }).isReasoning = false;
+    }).toThrow(TypeError);
+  });
 });
