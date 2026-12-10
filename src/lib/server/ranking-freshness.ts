@@ -1060,52 +1060,42 @@ export function refreshRankingAfterGlobalProfileMutation(
            WHERE articles.rowid = computed.target_rowid`,
         ).run();
       } else {
-        const recentCandidateRows = db
-          .prepare(
-            `SELECT a.id FROM articles a
-             JOIN feeds f ON f.id = a.feed_id
-             WHERE a.fetched_at >= ?
-               AND f.enabled = 1
-               AND a.cleared_at IS NULL
-               AND COALESCE(a.hidden, 0) = 0
-               AND COALESCE(a.thumbs_down, 0) = 0
-               AND COALESCE(a.rejected, 0) = 0
-             ORDER BY a.fetched_at DESC, a.id DESC
-             LIMIT ?`,
-          )
-          .all(activeCutoff, RECENT_AFFECTED_SCAN_LIMIT) as Array<{
-          id: string;
-        }>;
-
+        let overridesJson = '{}';
         if (hasPreferences) {
+          const recentCandidateRows = db
+            .prepare(
+              `SELECT a.id FROM articles a
+               JOIN feeds f ON f.id = a.feed_id
+               WHERE a.fetched_at >= ?
+                 AND f.enabled = 1
+                 AND a.cleared_at IS NULL
+                 AND COALESCE(a.hidden, 0) = 0
+                 AND COALESCE(a.thumbs_down, 0) = 0
+                 AND COALESCE(a.rejected, 0) = 0
+               ORDER BY a.fetched_at DESC, a.id DESC
+               LIMIT ?`,
+            )
+            .all(activeCutoff, RECENT_AFFECTED_SCAN_LIMIT) as Array<{
+            id: string;
+          }>;
+
           applyPreferenceModelToArticles(
             recentCandidateRows.map((row) => row.id),
             { skipHeuristicUpdate: true, now, db },
           );
+
+          const allArticleIds = (
+            db.prepare('SELECT id FROM articles').all() as Array<{ id: string }>
+          ).map((row) => row.id);
+
+          const personalizedScores = calculateHeuristicScoresForArticles(
+            allArticleIds,
+            { interactionsCleared, now, db },
+          );
+          overridesJson = JSON.stringify(
+            Object.fromEntries(personalizedScores),
+          );
         }
-
-        const savedArticles = db
-          .prepare(
-            `SELECT id FROM articles
-             WHERE saved = 1
-               AND COALESCE(hidden, 0) = 0
-               AND COALESCE(thumbs_down, 0) = 0
-               AND COALESCE(rejected, 0) = 0`,
-          )
-          .all() as Array<{ id: string }>;
-
-        const personalizedScores = calculateHeuristicScoresForArticles(
-          [
-            ...recentCandidateRows.map((row) => row.id),
-            ...savedArticles.map((row) => row.id),
-            ...extraUnhiddenIds,
-            ...reconciled.remainingAutoHiddenIds,
-          ],
-          { interactionsCleared, now, db },
-        );
-        const overridesJson = JSON.stringify(
-          Object.fromEntries(personalizedScores),
-        );
 
         if (interactionsCleared) {
           db.prepare(

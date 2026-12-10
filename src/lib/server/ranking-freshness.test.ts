@@ -4179,4 +4179,159 @@ describe('ranking freshness after explicit feedback', () => {
       else process.env.APP_SECRET = prevSecret;
     }
   });
+
+  it('recomputes personalized heuristic scores for older non-saved articles beyond 300 rows and 60 days on preference deletion and restoration while bounding ranking_refresh_queue', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applySettingsMutation } = await import('./settings');
+    const db = getDb();
+    const now = Date.now();
+    const dayMs = 86_400_000;
+
+    // Seed 405 recent filler articles (> 300 active window cap and > 400 SQLite IN chunk size)
+    // plus older non-saved articles beyond 300 rows and beyond 60 days, plus an explicitly hidden older article.
+    const insertArticle = db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, summary, categories, jev_score, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+       VALUES (?, 'fresh-feed', ?, ?, '', ?, 0.8, 50, 71, ?, ?, ?)`,
+    );
+    db.transaction(() => {
+      for (let i = 0; i < 405; i++) {
+        const id = `recent-filler-${String(i).padStart(3, '0')}`;
+        insertArticle.run(
+          id,
+          `https://example.com/${id}`,
+          `General news item ${i}`,
+          '[]',
+          now - i * 1_000,
+          now,
+          now,
+        );
+      }
+      // Beyond 300 recent rows (within 60 days, but older than the top 300)
+      insertArticle.run(
+        'beyond-300-nonsaved',
+        'https://example.com/beyond-300-nonsaved',
+        'Rust compiler internals deep dive',
+        '["Rust"]',
+        now - 10 * dayMs,
+        now,
+        now,
+      );
+      // Beyond 60 days and non-saved
+      insertArticle.run(
+        'beyond-60d-nonsaved',
+        'https://example.com/beyond-60d-nonsaved',
+        'Rust compiler benchmarks and WebAssembly notes',
+        '["Rust"]',
+        now - 90 * dayMs,
+        now,
+        now,
+      );
+      // Beyond 60 days, non-saved, explicitly hidden by user
+      insertArticle.run(
+        'beyond-60d-explicit-hide',
+        'https://example.com/beyond-60d-explicit-hide',
+        'Rust compiler migration guide',
+        '["Rust"]',
+        now - 95 * dayMs,
+        now,
+        now,
+      );
+    })();
+
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES ('hide-old-explicit', 'beyond-60d-explicit-hide', 'hide', ?, '{}')`,
+    ).run(now - 5 * dayMs);
+
+    // Seed two active positive preferences: 'topic:rust' (matches our older articles) and 'topic:quantum' (to be deleted first)
+    db.prepare(
+      `INSERT INTO user_preference_memory
+         (id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, explanation, created_at)
+       VALUES
+         ('pref-rust', 'topic:rust', 'topic', 'positive', 0.9, 0.9, 5, ?, '', ?),
+         ('pref-quantum', 'topic:quantum', 'topic', 'positive', 0.8, 0.8, 4, ?, '', ?)`,
+    ).run(now, now, now, now);
+
+    const getHeuristicScore = (id: string): number =>
+      (
+        db
+          .prepare('SELECT heuristic_score FROM articles WHERE id = ?')
+          .get(id) as { heuristic_score: number }
+      ).heuristic_score;
+
+    // 1. Delete one preference while another active preference ('pref-rust') remains.
+    // Older non-saved articles matching 'rust' must receive updated personalized heuristic scores (> 50),
+    // while ranking_refresh_queue stays capped at the 300-row active window.
+    const deleteQuantum = applySettingsMutation(
+      'delete_pref_pref-quantum',
+      'true',
+    );
+    expect(deleteQuantum.success).toBe(true);
+
+    const scoreBeyond300AfterDelete = getHeuristicScore('beyond-300-nonsaved');
+    const scoreBeyond60dAfterDelete = getHeuristicScore('beyond-60d-nonsaved');
+    const scoreHiddenAfterDelete = getHeuristicScore(
+      'beyond-60d-explicit-hide',
+    );
+
+    expect(scoreBeyond300AfterDelete).toBeGreaterThan(50);
+    expect(scoreBeyond60dAfterDelete).toBeGreaterThan(50);
+    // Explicitly hidden article still receives both the -10 hide penalty and the positive preference adjustment
+    expect(scoreHiddenAfterDelete).toBeCloseTo(
+      scoreBeyond300AfterDelete - 10,
+      5,
+    );
+
+    const queueCountAfterDelete = (
+      db
+        .prepare('SELECT COUNT(*) AS count FROM ranking_refresh_queue')
+        .get() as { count: number }
+    ).count;
+    expect(queueCountAfterDelete).toBe(300);
+    expect(
+      db
+        .prepare(
+          `SELECT article_id FROM ranking_refresh_queue
+           WHERE article_id IN ('beyond-300-nonsaved', 'beyond-60d-nonsaved', 'beyond-60d-explicit-hide')`,
+        )
+        .all(),
+    ).toEqual([]);
+
+    // 2. Delete the last remaining active preference ('pref-rust').
+    // With hasPreferences = false, all articles reset to the SQL base formula (with explicit hide penalty).
+    const deleteRust = applySettingsMutation('delete_pref_pref-rust', 'true');
+    expect(deleteRust.success).toBe(true);
+
+    expect(getHeuristicScore('beyond-300-nonsaved')).toBe(50);
+    expect(getHeuristicScore('beyond-60d-nonsaved')).toBe(50);
+    expect(getHeuristicScore('beyond-60d-explicit-hide')).toBe(40);
+
+    // 3. Restore 'pref-rust' from archive via applySettingsMutation.
+    // Older non-saved articles must regain their personalized heuristic scores while the queue stays bounded.
+    const restoreRust = applySettingsMutation('restore_pref_pref-rust', 'true');
+    expect(restoreRust.success).toBe(true);
+
+    expect(getHeuristicScore('beyond-300-nonsaved')).toBeGreaterThan(50);
+    expect(getHeuristicScore('beyond-60d-nonsaved')).toBeGreaterThan(50);
+    expect(getHeuristicScore('beyond-60d-explicit-hide')).toBeCloseTo(
+      getHeuristicScore('beyond-300-nonsaved') - 10,
+      5,
+    );
+
+    const queueCountAfterRestore = (
+      db
+        .prepare('SELECT COUNT(*) AS count FROM ranking_refresh_queue')
+        .get() as { count: number }
+    ).count;
+    expect(queueCountAfterRestore).toBe(300);
+    expect(
+      db
+        .prepare(
+          `SELECT article_id FROM ranking_refresh_queue
+           WHERE article_id IN ('beyond-300-nonsaved', 'beyond-60d-nonsaved', 'beyond-60d-explicit-hide')`,
+        )
+        .all(),
+    ).toEqual([]);
+  });
 });
