@@ -190,7 +190,12 @@ import * as readerQueue from '#lib/reader-queue.ts';
 import * as articleLinks from '#lib/utils/article-links.ts';
 import * as keyboardShortcuts from '#lib/utils/keyboard-shortcuts.ts';
 import { clearSessionExpired, markSessionExpired } from '#lib/client/auth.ts';
-import { OFFLINE_SYNC_RECONCILED_EVENT } from '#lib/client/triage.ts';
+import {
+  OFFLINE_STORAGE_FULL_TOAST_MESSAGE,
+  OFFLINE_SYNC_RECONCILED_EVENT,
+} from '#lib/client/triage.ts';
+import { OFFLINE_OUTBOX_CHANGED_EVENT } from '#lib/client/mutation-lifecycle.ts';
+import { getServerStateWatermark } from '#lib/offline/index.ts';
 
 type ToastAction = {
   label: string;
@@ -3482,5 +3487,161 @@ describe('/recovery +page.svelte restores beyond the 100-item cached slice', () 
     );
     await flushUi();
     expect(recoveryFetches).toBe(3);
+  });
+
+  it('emits outbox-changed on offline recovery restore/boost, invalidates reader counts on offline undo, surfaces boost warnings with fallback watermark, and shows storage-full toast on QuotaExceededError', async () => {
+    const items = [
+      makeRecoveryArticle(0),
+      makeRecoveryArticle(1),
+      makeRecoveryArticle(2),
+    ];
+    let undoStatus = 503;
+    const boostCreatedAt = 1_700_500_000_000;
+
+    mocks.fetchWithCsrf.mockImplementation(
+      async (url: string, init?: RequestInit) => {
+        if (url.startsWith('/api/article-state/recovery')) {
+          return Response.json({
+            articles: items,
+            nextCursor: null,
+            reasonCounts: {
+              actionable: 2,
+              all: 3,
+              preference_model: 1,
+              manual_hide: 1,
+              rejected: 1,
+              hide_on_open: 0,
+            },
+            feeds: [
+              {
+                id: 'feed-alpha',
+                title: 'Alpha Tech',
+                enabled: true,
+                count: 3,
+              },
+            ],
+          });
+        }
+        if (url === '/api/article-state' && init?.method === 'POST') {
+          const body = JSON.parse(String(init.body)) as {
+            articleIds: string[];
+            action: 'restore' | 'boost';
+          };
+          return Response.json({
+            operationId: `op-${body.action}-${body.articleIds[0]}`,
+            ...(body.action === 'boost'
+              ? { warning: '  Preference model update delayed  ' }
+              : {}),
+            changes: body.articleIds.map((articleId) => ({
+              articleId,
+              changed: true,
+              createdAt: boostCreatedAt,
+            })),
+          });
+        }
+        if (url === '/api/article-state/undo' && init?.method === 'POST') {
+          return new Response(
+            JSON.stringify({ error: 'Service unavailable' }),
+            {
+              status: undoStatus,
+              headers: { 'Content-Type': 'application/json' },
+            },
+          );
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      },
+    );
+
+    const outboxEvents: Array<{ scope?: string }> = [];
+    const onOutboxChanged = (event: Event) => {
+      outboxEvents.push(
+        ((event as CustomEvent<{ scope?: string }>).detail ?? {}) as {
+          scope?: string;
+        },
+      );
+    };
+    dom.window.addEventListener(OFFLINE_OUTBOX_CHANGED_EVENT, onOutboxChanged);
+
+    try {
+      const target = dom.document.getElementById('app')!;
+      mountedInstance = mount(RecoveryPageComponent, {
+        target,
+        context: new Map([['refreshFeedSidebar', vi.fn()]]),
+      }) as Record<string, unknown>;
+      await flushUi();
+
+      // 1. Online boost surfaces trimmed result.warning and advances fallback watermark
+      (
+        target.querySelector(`#boost-${items[0].id}`) as HTMLButtonElement
+      ).click();
+      await flushUi();
+
+      expect(
+        toastCalls.some(
+          (call) =>
+            call.message === 'Preference model update delayed' &&
+            call.type === 'warning',
+        ),
+      ).toBe(true);
+      expect(await getServerStateWatermark('reader')).toBe(boostCreatedAt);
+
+      // 2. Offline undo invalidates reader counts and emits outbox-changed
+      const undoToast = [...toastCalls]
+        .reverse()
+        .find((call) => call.action?.label === 'Undo');
+      expect(undoToast?.action).toBeDefined();
+      mocks.invalidate.mockClear();
+      outboxEvents.length = 0;
+      undoStatus = 503;
+
+      await undoToast!.action!.run();
+      await flushUi();
+
+      expect(mocks.invalidate).toHaveBeenCalledWith('app:reader-counts');
+      expect(outboxEvents).toEqual([{ scope: 'reader' }]);
+
+      // 3. Offline restore emits feed-me-maybe:outbox-changed after queuing
+      (navigator as { onLine: boolean }).onLine = false;
+      outboxEvents.length = 0;
+      (
+        target.querySelector(`#restore-${items[1].id}`) as HTMLButtonElement
+      ).click();
+      await flushUi();
+      expect(outboxEvents).toEqual([{ scope: 'reader' }]);
+
+      // 4. QuotaExceededError on offline recovery mutation shows storage-full toast
+      const quotaSpy = vi
+        .spyOn(memory, 'commitOutboxBatch')
+        .mockRejectedValue(
+          new DOMException('Quota exceeded', 'QuotaExceededError'),
+        );
+      toastCalls.length = 0;
+      (
+        target.querySelector(`#restore-${items[0].id}`) as HTMLButtonElement
+      ).click();
+      await flushUi();
+
+      expect(toastCalls.at(-1)).toMatchObject({
+        message: OFFLINE_STORAGE_FULL_TOAST_MESSAGE,
+        type: 'error',
+      });
+
+      // 5. QuotaExceededError on offline recovery undo shows storage-full toast
+      toastCalls.length = 0;
+      await undoToast!.action!.run();
+      await flushUi();
+
+      expect(toastCalls.at(-1)).toMatchObject({
+        message: OFFLINE_STORAGE_FULL_TOAST_MESSAGE,
+        type: 'error',
+      });
+      quotaSpy.mockRestore();
+    } finally {
+      (navigator as { onLine: boolean }).onLine = true;
+      dom.window.removeEventListener(
+        OFFLINE_OUTBOX_CHANGED_EVENT,
+        onOutboxChanged,
+      );
+    }
   });
 });
