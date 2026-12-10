@@ -1,8 +1,8 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import adapter from '@sveltejs/adapter-node';
 import { vitePreprocess } from '@sveltejs/vite-plugin-svelte';
-import { defineConfig, type PluginOption } from 'vite';
+import { defineConfig, minifySync, type Plugin, type PluginOption } from 'vite';
 import tailwindcss from '@tailwindcss/vite';
 import { withPwa } from '@vite-pwa/sveltekit';
 import { createBundledPackagesPlugins } from './scripts/bundled-packages.ts';
@@ -316,6 +316,81 @@ function immutableAssetsSwPlugin(rootDir = process.cwd()): PluginOption {
   };
 }
 
+export const MINIFY_OFFLINE_SCRIPT_PLUGIN_NAME =
+  'feed-me-maybe:minify-offline-script';
+
+export function minifyOfflineScriptSource(
+  source: string,
+  filename = 'offline.js',
+): string {
+  const result = minifySync(filename, source, {
+    module: false,
+    compress: true,
+    mangle: true,
+    sourcemap: false,
+  });
+
+  if (result.errors.length > 0) {
+    const details = result.errors
+      .map((err) =>
+        err.codeframe ? `${err.message}\n${err.codeframe}` : err.message,
+      )
+      .join('\n');
+    throw new Error(`Failed to minify ${filename}:\n${details}`);
+  }
+
+  if (!result.code || result.code.trim().length === 0) {
+    throw new Error(`Minified output for ${filename} is empty`);
+  }
+
+  return result.code;
+}
+
+export function minifyBuiltOfflineScript(clientOutDir: string): {
+  rawBytes: number;
+  minifiedBytes: number;
+} {
+  const offlineJsPath = path.resolve(clientOutDir, 'offline.js');
+  if (!existsSync(offlineJsPath)) {
+    throw new Error(
+      `Expected built offline script at ${offlineJsPath} before minification`,
+    );
+  }
+
+  const source = readFileSync(offlineJsPath, 'utf8');
+  const minified = minifyOfflineScriptSource(source, 'offline.js');
+  writeFileSync(offlineJsPath, minified, 'utf8');
+
+  return {
+    rawBytes: Buffer.byteLength(source, 'utf8'),
+    minifiedBytes: Buffer.byteLength(minified, 'utf8'),
+  };
+}
+
+export function minifyOfflineScriptPlugin(): Plugin {
+  return {
+    name: MINIFY_OFFLINE_SCRIPT_PLUGIN_NAME,
+    apply: 'build',
+    applyToEnvironment(environment) {
+      return environment.config.consumer === 'client';
+    },
+    writeBundle(outputOptions) {
+      if (this.environment && this.environment.config.consumer !== 'client') {
+        return;
+      }
+      const outDir =
+        outputOptions.dir ??
+        (this.environment
+          ? path.resolve(
+              this.environment.config.root,
+              this.environment.config.build.outDir,
+            )
+          : path.resolve(process.cwd(), '.svelte-kit/output/client'));
+      minifyBuiltOfflineScript(outDir);
+    },
+  };
+}
+
 export default defineConfig({
   server: {
     port: 5373,
@@ -484,6 +559,7 @@ export default defineConfig({
         // The custom worker owns only precaching and offline coordination.
       },
     ),
+    minifyOfflineScriptPlugin(),
     bundledPackages.svelteKitBuildPlugin(),
   ],
 });

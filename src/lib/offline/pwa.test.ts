@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import vm from 'node:vm';
 import { parseHTML } from 'linkedom';
+import { minifySync } from 'vite';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   collectCurrentDocumentImmutablePaths,
@@ -561,6 +562,7 @@ describe('offline PWA contract', () => {
       outbox?: Array<Record<string, unknown>>;
       windowExtras?: Record<string, unknown>;
       navigatorExtras?: Record<string, unknown>;
+      offlineScript?: string;
     }
 
     async function bootOfflinePage(options: TestOfflineEnvOptions = {}) {
@@ -569,10 +571,9 @@ describe('offline PWA contract', () => {
         resolve(root, 'static/offline.html'),
         'utf8',
       );
-      const offlineScript = readFileSync(
-        resolve(root, 'static/offline.js'),
-        'utf8',
-      );
+      const offlineScript =
+        options.offlineScript ??
+        readFileSync(resolve(root, 'static/offline.js'), 'utf8');
       const parsed = parseHTML(offlineHtml);
       const {
         document,
@@ -5132,6 +5133,140 @@ describe('offline PWA contract', () => {
         'missing-rank-finite',
         'unsaved-low',
       ]);
+    });
+
+    it('preserves identical DOM behavior for stream rendering, search, recovery, and outbox replay when minified with Oxc', async () => {
+      const rawSource = readFileSync(
+        resolve(root, 'static/offline.js'),
+        'utf8',
+      );
+      const minifiedResult = minifySync('offline.js', rawSource, {
+        module: false,
+        compress: true,
+        mangle: true,
+        sourcemap: false,
+      });
+      expect(minifiedResult.errors).toEqual([]);
+      const minifiedScript = minifiedResult.code;
+      expect(minifiedScript.length).toBeGreaterThan(0);
+
+      const sampleArticles: Array<Record<string, unknown>> = [
+        {
+          id: 'min-art-1',
+          feed_id: 'feed-sys',
+          feed_title: 'Systems Weekly',
+          title: 'Distributed Systems Deep Dive',
+          summary: 'Notes on consensus and replication.',
+          rank_score: 0.9,
+          published_at: 1_700_000_200,
+          is_read: 0,
+          is_saved: 0,
+        },
+        {
+          id: 'min-art-2',
+          feed_id: 'feed-sec',
+          feed_title: 'Security Dispatch',
+          title: 'Filtered Security Story',
+          summary: 'Hidden by user rules.',
+          rank_score: 0.4,
+          published_at: 1_700_000_100,
+          is_read: 0,
+          is_saved: 0,
+          hidden: true,
+          hidden_at: 1_700_000_150,
+          hide_reason: 'hidden',
+        },
+      ];
+
+      const runScenario = async (offlineScript: string) => {
+        const inboxEnv = await bootOfflinePage({
+          pathname: '/inbox',
+          onLine: false,
+          scope: 'alice',
+          articles: sampleArticles,
+          offlineScript,
+        });
+        const inboxLinks = Array.from(
+          inboxEnv.results.querySelectorAll('a[href^="/articles/"]'),
+        ).map((link) => link.textContent?.trim());
+
+        const searchEnv = await bootOfflinePage({
+          pathname: '/search',
+          search: '?q=consensus',
+          onLine: false,
+          scope: 'alice',
+          articles: sampleArticles,
+          offlineScript,
+        });
+        const searchLinks = Array.from(
+          searchEnv.results.querySelectorAll('a[href^="/articles/"]'),
+        ).map((link) => link.textContent?.trim());
+
+        const recoveryEnv = await bootOfflinePage({
+          pathname: '/recovery',
+          onLine: false,
+          scope: 'alice',
+          articles: sampleArticles,
+          offlineScript,
+        });
+        const recoveryLinks = Array.from(
+          recoveryEnv.results.querySelectorAll('a[href^="/articles/"]'),
+        ).map((link) => link.textContent?.trim());
+
+        const replayedUrls: string[] = [];
+        const replayEnv = await bootOfflinePage({
+          pathname: '/',
+          onLine: false,
+          scope: 'alice',
+          cookie: 'feed-me-maybe-csrf=tok-1',
+          withServiceWorker: false,
+          fetchImpl: vi.fn<typeof fetch>(async (input) => {
+            replayedUrls.push(String(input));
+            return Response.json({ ok: true });
+          }),
+          articles: sampleArticles,
+          offlineScript,
+        });
+        const saveButton = replayEnv.results.querySelector(
+          'button[data-action="save"]',
+        ) as HTMLButtonElement;
+        saveButton.click();
+        await replayEnv.flush();
+        const queuedCount = replayEnv.outboxStore.size;
+        replayEnv.setOnline(true);
+        await vi.waitFor(() => {
+          expect(replayEnv.outboxStore.size).toBe(0);
+        });
+
+        return {
+          inboxHeading: inboxEnv.heading.textContent,
+          inboxLinks,
+          searchLinks,
+          recoveryLinks,
+          queuedCount,
+          replayedUrls,
+          replayStatus: replayEnv.status.textContent,
+        };
+      };
+
+      const rawOutcome = await runScenario(rawSource);
+      const minifiedOutcome = await runScenario(minifiedScript);
+
+      expect(minifiedOutcome).toEqual(rawOutcome);
+      expect(minifiedOutcome.inboxLinks).toEqual([
+        'Distributed Systems Deep Dive',
+      ]);
+      expect(minifiedOutcome.searchLinks).toEqual([
+        'Distributed Systems Deep Dive',
+      ]);
+      expect(minifiedOutcome.recoveryLinks).toEqual([
+        'Filtered Security Story',
+      ]);
+      expect(minifiedOutcome.queuedCount).toBe(1);
+      expect(minifiedOutcome.replayedUrls).toEqual(['/api/interactions']);
+      expect(minifiedOutcome.replayStatus).toContain(
+        '1 offline action synced.',
+      );
     });
   });
 
