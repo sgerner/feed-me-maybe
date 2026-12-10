@@ -1611,4 +1611,250 @@ describe('AI provider network restrictions', () => {
     await evictedClient.completeChat('Sys', 'Hi', 64, { jsonMode: true });
     expect(firstModelAttempts).toBe(4);
   });
+
+  it('recovers from sequential multi-parameter 400 chains and max_tokens rejections in one call', async () => {
+    const observedBodies: Array<Record<string, unknown>> = [];
+    const fetchMock = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      observedBodies.push(parsed);
+      if ('temperature' in parsed) {
+        return new Response(
+          JSON.stringify({
+            error: {
+              message: "Unsupported parameter: 'temperature' is not supported",
+            },
+          }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if ('response_format' in parsed) {
+        return new Response(
+          JSON.stringify({
+            error: {
+              message: "Unsupported parameter: 'response_format'",
+            },
+          }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if ('max_tokens' in parsed) {
+        return new Response(
+          JSON.stringify({
+            error: {
+              message:
+                "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.",
+            },
+          }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return Response.json({
+        choices: [
+          {
+            finish_reason: 'stop',
+            message: { content: JSON.stringify(validAnalysis) },
+          },
+        ],
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const client = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'gpt-5-unlisted-reasoning',
+      providerId: 'openai',
+      isReasoning: false,
+    });
+
+    const result = await client.analyzeArticle({ title: 'Multi-step chain' });
+    expect(result.summary).toBe(validAnalysis.summary);
+    expect(observedBodies).toHaveLength(4);
+    expect(observedBodies[0]).toHaveProperty('temperature');
+    expect(observedBodies[0]).toHaveProperty('response_format');
+    expect(observedBodies[0]).toHaveProperty('max_tokens');
+
+    expect(observedBodies[1]).not.toHaveProperty('temperature');
+    expect(observedBodies[1]).toHaveProperty('response_format');
+    expect(observedBodies[1]).toHaveProperty('max_tokens');
+
+    expect(observedBodies[2]).not.toHaveProperty('temperature');
+    expect(observedBodies[2]).not.toHaveProperty('response_format');
+    expect(observedBodies[2]).toHaveProperty('max_tokens');
+
+    expect(observedBodies[3]).not.toHaveProperty('temperature');
+    expect(observedBodies[3]).not.toHaveProperty('response_format');
+    expect(observedBodies[3]).not.toHaveProperty('max_tokens');
+    expect(observedBodies[3]).toHaveProperty('max_completion_tokens');
+
+    // Subsequent call reuses all cached overrides in a single fetch
+    await client.analyzeArticle({ title: 'Cached chain reuse' });
+    expect(observedBodies).toHaveLength(5);
+    expect(observedBodies[4]).not.toHaveProperty('temperature');
+    expect(observedBodies[4]).not.toHaveProperty('response_format');
+    expect(observedBodies[4]).not.toHaveProperty('max_tokens');
+    expect(observedBodies[4]).toHaveProperty('max_completion_tokens');
+  });
+
+  it('prevents oscillation when a provider rejects both max_tokens and max_completion_tokens', async () => {
+    const observedBodies: Array<Record<string, unknown>> = [];
+    const fetchMock = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      observedBodies.push(parsed);
+      if ('max_tokens' in parsed) {
+        return new Response(
+          JSON.stringify({
+            error: { message: "Unsupported parameter: 'max_tokens'" },
+          }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          error: {
+            message: "Unsupported parameter: 'max_completion_tokens'",
+          },
+        }),
+        { status: 400, headers: { 'Content-Type': 'application/json' } },
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    // 1. Starts with max_tokens -> flips once to max_completion_tokens -> stops
+    const defaultClient = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'oscillate-from-max-tokens',
+      providerId: 'custom',
+    });
+    await expect(
+      defaultClient.completeChat('Sys', 'Hi', 128),
+    ).rejects.toMatchObject({ status: 400 });
+    expect(observedBodies).toHaveLength(2);
+    expect(observedBodies[0]).toHaveProperty('max_tokens', 128);
+    expect(observedBodies[1]).toHaveProperty('max_completion_tokens', 128);
+
+    // Subsequent call already has useMaxCompletionTokens cached and does not flip back
+    await expect(
+      defaultClient.completeChat('Sys', 'Hi again', 128),
+    ).rejects.toMatchObject({ status: 400 });
+    expect(observedBodies).toHaveLength(3);
+    expect(observedBodies[2]).toHaveProperty('max_completion_tokens', 128);
+
+    // 2. Starts with max_completion_tokens -> flips once to max_tokens -> stops
+    const reasoningClient = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'oscillate-from-max-completion-tokens',
+      providerId: 'openai',
+      supportsTemperature: false,
+      isReasoning: true,
+    });
+    await expect(
+      reasoningClient.completeChat('Sys', 'Hi', 128),
+    ).rejects.toMatchObject({ status: 400 });
+    expect(observedBodies).toHaveLength(5);
+    expect(observedBodies[3]).toHaveProperty('max_completion_tokens', 128);
+    expect(observedBodies[4]).toHaveProperty('max_tokens', 128);
+  });
+
+  it('recovers from inline gateway 400 errors returned in HTTP 200 envelopes', async () => {
+    const observedBodies: Array<Record<string, unknown>> = [];
+    const fetchMock = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      observedBodies.push(parsed);
+      if ('response_format' in parsed) {
+        return Response.json({
+          error: {
+            code: 400,
+            message: "Provider error: 'response_format' is not supported",
+          },
+        });
+      }
+      if ('reasoning' in parsed) {
+        return Response.json({
+          choices: [
+            {
+              error: {
+                code: 400,
+                message: "Unsupported parameter: 'reasoning'",
+              },
+            },
+          ],
+        });
+      }
+      return Response.json({
+        choices: [{ finish_reason: 'stop', message: { content: 'ok' } }],
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const client = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'gateway-inline-model',
+      providerId: 'openrouter',
+      isReasoning: true,
+    });
+
+    const text = await client.completeChat('Sys', 'Hello', 128, {
+      jsonMode: true,
+    });
+    expect(text).toBe('ok');
+    expect(observedBodies).toHaveLength(3);
+    expect(observedBodies[0]).toHaveProperty('response_format');
+    expect(observedBodies[0]).toHaveProperty('reasoning');
+    expect(observedBodies[1]).not.toHaveProperty('response_format');
+    expect(observedBodies[1]).toHaveProperty('reasoning');
+    expect(observedBodies[2]).not.toHaveProperty('response_format');
+    expect(observedBodies[2]).not.toHaveProperty('reasoning');
+  });
+
+  it('persists partial fallback overrides even when a later attempt fails', async () => {
+    const observedBodies: Array<Record<string, unknown>> = [];
+    let failSecondAttempt = true;
+    const fetchMock = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      observedBodies.push(parsed);
+      if ('temperature' in parsed) {
+        return new Response(
+          JSON.stringify({
+            error: { message: "Unsupported parameter: 'temperature'" },
+          }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (failSecondAttempt) {
+        failSecondAttempt = false;
+        return new Response(
+          JSON.stringify({ error: { message: 'Temporary upstream failure' } }),
+          { status: 500, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return Response.json({
+        choices: [{ finish_reason: 'stop', message: { content: 'recovered' } }],
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const client = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'partial-cache-model',
+      providerId: 'custom',
+    });
+
+    await expect(
+      client.completeChat('Sys', 'First try', 128),
+    ).rejects.toMatchObject({ status: 500 });
+    expect(observedBodies).toHaveLength(2);
+    expect(observedBodies[0]).toHaveProperty('temperature');
+    expect(observedBodies[1]).not.toHaveProperty('temperature');
+
+    // Next call starts with temperature already omitted from the cached partial override
+    const text = await client.completeChat('Sys', 'Second try', 128);
+    expect(text).toBe('recovered');
+    expect(observedBodies).toHaveLength(3);
+    expect(observedBodies[2]).not.toHaveProperty('temperature');
+  });
 });

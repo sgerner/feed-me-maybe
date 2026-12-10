@@ -6138,40 +6138,90 @@ describe('feed job queue', () => {
   it('resets queued ai_process retry backoffs and clears provider cooldown when advanceAiConfigRevision runs', async () => {
     const { advanceAiConfigRevision, getAiConfigRevision } =
       await import('#lib/server/ai/config-revision.ts');
+    const { createAiClient, resetAiCapabilityFallbackCache } =
+      await import('#lib/server/ai/client.ts');
     const { enqueueAiProcess, getJob, getNextQueuedJobAt } =
       await import('./job-queue');
     const { getDb } = await import('#lib/server/db/index.ts');
     const db = getDb();
     const now = 500_000;
 
-    const job = enqueueAiProcess('backoff-art', { now })!;
-    db.prepare(
-      'UPDATE jobs SET attempts = 2, scheduled_at = ?, error_message = ? WHERE id = ?',
-    ).run(now + 120_000, 'Prior provider rate limit', job.id);
-    db.prepare(
-      "INSERT INTO app_settings (key, value, updated_at) VALUES ('provider_cooldown_ai_process', ?, ?)",
-    ).run(String(now + 120_000), now);
+    const observedBodies: Array<Record<string, unknown>> = [];
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async (_url: unknown, init?: RequestInit) => {
+        const parsed = JSON.parse(String(init?.body)) as Record<
+          string,
+          unknown
+        >;
+        observedBodies.push(parsed);
+        if ('response_format' in parsed && observedBodies.length === 1) {
+          return new Response(
+            JSON.stringify({
+              error: { message: "Unsupported parameter: 'response_format'" },
+            }),
+            { status: 400, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return Response.json({
+          choices: [{ finish_reason: 'stop', message: { content: 'ok' } }],
+        });
+      });
 
-    expect(getNextQueuedJobAt()).toBe(now + 120_000);
-    expect(getAiConfigRevision(db)).toBe(0);
+    try {
+      const client = createAiClient({
+        baseUrl: 'https://1.1.1.1/v1',
+        apiKey: 'secret',
+        model: 'config-reset-model',
+        providerId: 'custom',
+      });
+      await client.completeChat('Sys', 'Prime cache', 64, { jsonMode: true });
+      expect(observedBodies).toHaveLength(2);
+      expect(observedBodies[0]).toHaveProperty('response_format');
+      expect(observedBodies[1]).not.toHaveProperty('response_format');
 
-    const nextRev = advanceAiConfigRevision(now + 50, db);
-    expect(nextRev).toBe(1);
-    expect(getAiConfigRevision(db)).toBe(1);
-    expect(
-      db
-        .prepare(
-          "SELECT value FROM app_settings WHERE key = 'provider_cooldown_ai_process'",
-        )
-        .get(),
-    ).toBeUndefined();
-    expect(getJob(job.id)).toMatchObject({
-      status: 'queued',
-      attempts: 0,
-      scheduledAt: now + 50,
-      errorMessage: '',
-    });
-    expect(getNextQueuedJobAt()).toBe(now + 50);
+      // Cached fallback omits response_format before config revision advances
+      await client.completeChat('Sys', 'Use cache', 64, { jsonMode: true });
+      expect(observedBodies).toHaveLength(3);
+      expect(observedBodies[2]).not.toHaveProperty('response_format');
+
+      const job = enqueueAiProcess('backoff-art', { now })!;
+      db.prepare(
+        'UPDATE jobs SET attempts = 2, scheduled_at = ?, error_message = ? WHERE id = ?',
+      ).run(now + 120_000, 'Prior provider rate limit', job.id);
+      db.prepare(
+        "INSERT INTO app_settings (key, value, updated_at) VALUES ('provider_cooldown_ai_process', ?, ?)",
+      ).run(String(now + 120_000), now);
+
+      expect(getNextQueuedJobAt()).toBe(now + 120_000);
+      expect(getAiConfigRevision(db)).toBe(0);
+
+      const nextRev = advanceAiConfigRevision(now + 50, db);
+      expect(nextRev).toBe(1);
+      expect(getAiConfigRevision(db)).toBe(1);
+      expect(
+        db
+          .prepare(
+            "SELECT value FROM app_settings WHERE key = 'provider_cooldown_ai_process'",
+          )
+          .get(),
+      ).toBeUndefined();
+      expect(getJob(job.id)).toMatchObject({
+        status: 'queued',
+        attempts: 0,
+        scheduledAt: now + 50,
+        errorMessage: '',
+      });
+      expect(getNextQueuedJobAt()).toBe(now + 50);
+
+      // Capability fallback cache was cleared after advanceAiConfigRevision committed
+      await client.completeChat('Sys', 'After reset', 64, { jsonMode: true });
+      expect(observedBodies).toHaveLength(4);
+      expect(observedBodies[3]).toHaveProperty('response_format');
+    } finally {
+      fetchSpy.mockRestore();
+      resetAiCapabilityFallbackCache();
+    }
   });
 
   it('ignores stale 401/429 errors and immediately requeues interrupted ai_process jobs when ai_config_revision advances mid-flight', async () => {

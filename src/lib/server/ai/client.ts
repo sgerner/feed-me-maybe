@@ -24,6 +24,7 @@ import { redactSecrets } from './redact.ts';
 const MAX_JSON_OBJECT_CANDIDATES = 32;
 const MAX_JSON_CANDIDATE_CHARS = 64 * 1024;
 const MAX_CAPABILITY_CACHE_ENTRIES = 256;
+const MAX_PARAMETER_FALLBACK_RETRIES = 6;
 const ARTICLE_ANALYSIS_MAX_TOKENS = 768;
 const ARTICLE_ANALYSIS_DEEPSEEK_MAX_TOKENS = 1024;
 const ARTICLE_ANALYSIS_REASONING_MAX_TOKENS = 2048;
@@ -31,6 +32,7 @@ const ARTICLE_ANALYSIS_REASONING_MAX_TOKENS = 2048;
 type CapabilityFallbackOverride = {
   omitResponseFormat?: boolean;
   useMaxTokens?: boolean;
+  useMaxCompletionTokens?: boolean;
   omitReasoningEffort?: boolean;
   omitReasoning?: boolean;
   omitThinking?: boolean;
@@ -99,6 +101,7 @@ function isOpenRouterEndpoint(providerId: string, baseUrl: string): boolean {
 function detectParameterFallback(
   error: ProviderHttpError,
   requestBody: Record<string, unknown>,
+  currentOverride: CapabilityFallbackOverride = {},
 ): CapabilityFallbackOverride | null {
   if (error.status !== 400) return null;
   const message = error.message;
@@ -110,11 +113,20 @@ function detectParameterFallback(
   ) {
     patch.omitResponseFormat = true;
   }
+  const canSwitchTokenLimitParam =
+    !currentOverride.useMaxTokens && !currentOverride.useMaxCompletionTokens;
   if (
+    canSwitchTokenLimitParam &&
     'max_completion_tokens' in requestBody &&
     /\bmax_completion_tokens\b/i.test(message)
   ) {
     patch.useMaxTokens = true;
+  } else if (
+    canSwitchTokenLimitParam &&
+    'max_tokens' in requestBody &&
+    /\bmax_tokens\b/i.test(message)
+  ) {
+    patch.useMaxCompletionTokens = true;
   }
   if (
     'reasoning_effort' in requestBody &&
@@ -501,7 +513,10 @@ export function createAiClient(config: AiClientConfig) {
       ],
     };
 
-    if (isOpenAi && isReasoning && !override.useMaxTokens) {
+    if (
+      (isOpenAi && isReasoning && !override.useMaxTokens) ||
+      override.useMaxCompletionTokens
+    ) {
       requestBody.max_completion_tokens = maxTokens;
     } else {
       requestBody.max_tokens = maxTokens;
@@ -565,9 +580,27 @@ export function createAiClient(config: AiClientConfig) {
       ...defaultHeaders,
     };
 
+    type ChatCompletionEnvelope = {
+      model?: unknown;
+      usage?: unknown;
+      error?: unknown;
+      errors?: unknown[];
+      choices?: Array<{
+        finish_reason?: string | null;
+        error?: unknown;
+        message?: {
+          content?: unknown;
+          reasoning_content?: unknown;
+          reasoning?: unknown;
+          reasoning_details?: unknown;
+          refusal?: unknown;
+        };
+      }>;
+    };
+
     async function sendAttempt(
       requestBody: Record<string, unknown>,
-    ): Promise<{ res: Response; rawBody: string }> {
+    ): Promise<ChatCompletionEnvelope> {
       const { response: attemptRes } = await fetchSafe(
         endpoint,
         {
@@ -594,97 +627,95 @@ export function createAiClient(config: AiClientConfig) {
         attemptRes,
         MAX_JSON_RESPONSE_BYTES,
       );
-      return { res: attemptRes, rawBody: attemptBody };
+      let parsedBody: unknown;
+      try {
+        parsedBody = JSON.parse(attemptBody);
+      } catch {
+        const detail = redactSecrets(
+          attemptBody.slice(0, 300).replace(/\s+/g, ' ').trim(),
+          [apiKey],
+        );
+        throw new Error(
+          `AI provider returned invalid JSON response${detail ? `: ${detail}` : ''}`,
+        );
+      }
+      if (!isObjectRecord(parsedBody)) {
+        throw new Error('AI provider returned invalid response envelope');
+      }
+
+      const envelope = parsedBody as ChatCompletionEnvelope;
+      const attemptChoice = Array.isArray(envelope.choices)
+        ? envelope.choices[0]
+        : undefined;
+      const inlineError = hasInlineError(envelope.error)
+        ? envelope.error
+        : hasInlineError(attemptChoice?.error)
+          ? attemptChoice?.error
+          : Array.isArray(envelope.errors) &&
+              envelope.errors.length > 0 &&
+              hasInlineError(envelope.errors[0])
+            ? envelope.errors[0]
+            : undefined;
+      if (inlineError !== undefined) {
+        throw buildInlineProviderHttpError(inlineError, attemptRes.headers, {
+          providerLabel: 'AI provider',
+          extraSecrets: [apiKey],
+        });
+      }
+
+      return envelope;
     }
 
-    let res: Response;
-    let rawBody: string;
+    let data: ChatCompletionEnvelope;
     try {
-      const initialBody = buildRequestBody(
-        systemPrompt,
-        userPrompt,
-        maxTokens,
-        options,
-        cachedOverride,
-      );
-      try {
-        ({ res, rawBody } = await sendAttempt(initialBody));
-      } catch (error) {
-        if (error instanceof ProviderHttpError && !signal.aborted) {
-          const fallbackPatch = detectParameterFallback(error, initialBody);
-          if (fallbackPatch) {
-            const retryOverride: CapabilityFallbackOverride = {
-              ...cachedOverride,
-              ...fallbackPatch,
-            };
-            const retryBody = buildRequestBody(
-              systemPrompt,
-              userPrompt,
-              maxTokens,
-              options,
-              retryOverride,
-            );
-            ({ res, rawBody } = await sendAttempt(retryBody));
-            setCapabilityFallbackOverride(capabilityCacheKey, retryOverride);
-          } else {
+      let currentOverride: CapabilityFallbackOverride = { ...cachedOverride };
+      for (let attempt = 0; ; attempt += 1) {
+        const requestBody = buildRequestBody(
+          systemPrompt,
+          userPrompt,
+          maxTokens,
+          options,
+          currentOverride,
+        );
+        try {
+          data = await sendAttempt(requestBody);
+          break;
+        } catch (error) {
+          if (
+            !(error instanceof ProviderHttpError) ||
+            signal.aborted ||
+            attempt >= MAX_PARAMETER_FALLBACK_RETRIES
+          ) {
             throw error;
           }
-        } else {
-          throw error;
+          const fallbackPatch = detectParameterFallback(
+            error,
+            requestBody,
+            currentOverride,
+          );
+          if (!fallbackPatch) {
+            throw error;
+          }
+          const hasNewFlag = (
+            Object.keys(fallbackPatch) as Array<
+              keyof CapabilityFallbackOverride
+            >
+          ).some((key) => fallbackPatch[key] && !currentOverride[key]);
+          if (!hasNewFlag) {
+            throw error;
+          }
+          currentOverride = {
+            ...currentOverride,
+            ...fallbackPatch,
+          };
+          setCapabilityFallbackOverride(capabilityCacheKey, currentOverride);
         }
       }
     } finally {
       clearTimeout(timeoutId);
     }
-    let parsedBody: unknown;
-    try {
-      parsedBody = JSON.parse(rawBody);
-    } catch {
-      const detail = redactSecrets(
-        rawBody.slice(0, 300).replace(/\s+/g, ' ').trim(),
-        [apiKey],
-      );
-      throw new Error(
-        `AI provider returned invalid JSON response${detail ? `: ${detail}` : ''}`,
-      );
-    }
-    if (!isObjectRecord(parsedBody)) {
-      throw new Error('AI provider returned invalid response envelope');
-    }
 
-    const data = parsedBody as {
-      model?: unknown;
-      usage?: unknown;
-      error?: unknown;
-      errors?: unknown[];
-      choices?: Array<{
-        finish_reason?: string | null;
-        error?: unknown;
-        message?: {
-          content?: unknown;
-          reasoning_content?: unknown;
-          reasoning?: unknown;
-          reasoning_details?: unknown;
-          refusal?: unknown;
-        };
-      }>;
-    };
     const choice = Array.isArray(data.choices) ? data.choices[0] : undefined;
-    const inlineError = hasInlineError(data.error)
-      ? data.error
-      : hasInlineError(choice?.error)
-        ? choice?.error
-        : Array.isArray(data.errors) &&
-            data.errors.length > 0 &&
-            hasInlineError(data.errors[0])
-          ? data.errors[0]
-          : undefined;
-    if (inlineError !== undefined) {
-      throw buildInlineProviderHttpError(inlineError, res.headers, {
-        providerLabel: 'AI provider',
-        extraSecrets: [apiKey],
-      });
-    }
 
     const finishReason = choice?.finish_reason ?? null;
     const content = choice?.message?.content;
