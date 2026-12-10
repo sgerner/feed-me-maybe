@@ -5298,7 +5298,10 @@
     {/if}
 
     {#if !isArticleView}
-      <PWABanner />
+      <PWABanner
+        offline={offlineState !== 'online'}
+        suppressed={toasts.length > 0}
+      />
     {/if}
     <QuickJumpModal
       bind:open={showQuickJump}
