@@ -121,6 +121,7 @@ import {
   clearOfflinePrivateData,
   enqueueOfflineMutation,
   getCachedHistoryArticles,
+  waitForInFlightOnlineSaves,
 } from '#lib/offline/index.ts';
 import HistoryPage from './+page.svelte';
 import SavedPage from '../saved/+page.svelte';
@@ -231,6 +232,9 @@ describe('/history +page.svelte pagination, offline shelf fallback, sign-out cle
       await unmount(mounted);
       mounted = null;
     }
+    await waitForInFlightOnlineSaves('reader');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    memory.reset();
     for (const toast of [...getToasts()]) {
       removeToast(toast.id);
     }
