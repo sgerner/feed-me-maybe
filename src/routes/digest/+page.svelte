@@ -1646,6 +1646,7 @@
     const targetArticle = findDigestArticle(digest, articleId);
     if (!targetArticle) return;
 
+    const originQueryKey = currentDigestQueryKey;
     const action = resolveEffectiveTriageAction(targetArticle, requested);
     const shouldRemove = action === 'hide' || action === 'thumbs_down';
     let triageUndo: DigestTriageUndoRecord | null = null;
@@ -1817,29 +1818,37 @@
           void cacheArticles(scope, [previousOfflineSnapshot]).catch(
             () => undefined,
           );
-          if (triageUndo) {
-            digest = undoDigestTriage(digest, triageUndo);
-          }
-          const mergedDigest = $state.snapshot(digest);
-          if (
-            mergedDigest.totalArticles > 0 &&
-            mergedDigest.synthesisStatus !== 'empty' &&
-            mergedDigest.synthesisStatus !== 'fallback'
-          ) {
-            void cacheDigest(
-              scope,
-              buildCacheDigestRecord(
-                mergedDigest,
-                mergedDigest.windowDays || selectedDays,
-              ),
-              {},
-              { preserveArticleOrder: true },
-            ).catch(() => undefined);
+          if (currentDigestQueryKey === originQueryKey) {
+            if (triageUndo) {
+              digest = undoDigestTriage(digest, triageUndo);
+            }
+            if (!usingScopedOfflineFallback) {
+              const mergedDigest = $state.snapshot(digest);
+              if (
+                mergedDigest.totalArticles > 0 &&
+                mergedDigest.synthesisStatus !== 'empty' &&
+                mergedDigest.synthesisStatus !== 'fallback'
+              ) {
+                void cacheDigest(
+                  scope,
+                  buildCacheDigestRecord(
+                    mergedDigest,
+                    mergedDigest.windowDays || selectedDays,
+                  ),
+                  {},
+                  { preserveArticleOrder: true },
+                ).catch(() => undefined);
+              }
+            }
           }
           void reconcileCachedDigestsInStore(scope).catch(() => undefined);
         },
       });
-      if (hasResolvedDigest) {
+      if (
+        hasResolvedDigest &&
+        currentDigestQueryKey === originQueryKey &&
+        !usingScopedOfflineFallback
+      ) {
         const snapshotDigest = $state.snapshot(digest);
         if (
           snapshotDigest.totalArticles > 0 &&
@@ -1859,48 +1868,54 @@
       }
       void reconcileCachedDigestsInStore(scope).catch(() => undefined);
     } catch (err) {
-      if (triageUndo) {
-        digest = undoDigestTriage(digest, triageUndo);
-      }
-      if (wasFocusedOnRemovedArticle) {
-        await tick();
-        const visibleAfterRestore = getVisibleDigestCardElements();
-        const restoredCard =
-          (removedCardKey
-            ? visibleAfterRestore.find(
-                (el) => el.dataset.digestCard === removedCardKey,
-              )
-            : undefined) ??
-          visibleAfterRestore.find(
-            (el) => el.dataset.articleId === articleId,
-          ) ??
-          null;
-        const restoredLink =
-          restoredCard?.querySelector<HTMLElement>(
-            '[data-digest-primary-link]',
-          ) ?? null;
-        if (focusGuard?.hadFocus) {
-          if (
-            focusGuard.restore(
-              [
-                () => restoredLink,
-                () =>
-                  (digestHeadingEl?.isConnected ? digestHeadingEl : null) ??
-                  findElementById('digest-heading'),
-                () => refreshButtonEl,
-              ],
-              { preventScroll: true },
-            )
-          ) {
-            focusedCardKey = restoredCard?.dataset.digestCard ?? removedCardKey;
+      if (currentDigestQueryKey === originQueryKey) {
+        if (triageUndo) {
+          digest = undoDigestTriage(digest, triageUndo);
+        }
+        if (wasFocusedOnRemovedArticle) {
+          await tick();
+          if (currentDigestQueryKey === originQueryKey) {
+            const visibleAfterRestore = getVisibleDigestCardElements();
+            const restoredCard =
+              (removedCardKey
+                ? visibleAfterRestore.find(
+                    (el) => el.dataset.digestCard === removedCardKey,
+                  )
+                : undefined) ??
+              visibleAfterRestore.find(
+                (el) => el.dataset.articleId === articleId,
+              ) ??
+              null;
+            const restoredLink =
+              restoredCard?.querySelector<HTMLElement>(
+                '[data-digest-primary-link]',
+              ) ?? null;
+            if (focusGuard?.hadFocus) {
+              if (
+                focusGuard.restore(
+                  [
+                    () => restoredLink,
+                    () =>
+                      (digestHeadingEl?.isConnected ? digestHeadingEl : null) ??
+                      findElementById('digest-heading'),
+                    () => refreshButtonEl,
+                  ],
+                  { preventScroll: true },
+                )
+              ) {
+                focusedCardKey =
+                  restoredCard?.dataset.digestCard ?? removedCardKey;
+              }
+            } else if (
+              handoffTargetEl &&
+              typeof document !== 'undefined' &&
+              document.activeElement === handoffTargetEl &&
+              focusElement(restoredLink, { preventScroll: true })
+            ) {
+              focusedCardKey =
+                restoredCard?.dataset.digestCard ?? removedCardKey;
+            }
           }
-        } else if (
-          handoffTargetEl &&
-          typeof document !== 'undefined' &&
-          document.activeElement === handoffTargetEl &&
-          focusElement(restoredLink, { preventScroll: true })
-        ) {
-          focusedCardKey = restoredCard?.dataset.digestCard ?? removedCardKey;
         }
       }
       console.error('Briefing triage action failed', err);
