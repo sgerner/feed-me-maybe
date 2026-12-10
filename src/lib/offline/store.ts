@@ -856,6 +856,7 @@ function makeCachedArticle(
   article: OfflineArticle & {
     syncedServerStateAt?: number | null;
     preBoostState?: OfflinePreBoostState | null;
+    mirroredOutboxSequence?: number | null;
   },
   previous?: CachedArticle,
   timestamp: number = now(),
@@ -931,7 +932,9 @@ function hasCachedArticleChanged(
     Boolean(previous.local_only) !== Boolean(next.local_only) ||
     (previous.syncedServerStateAt ?? null) !==
       (next.syncedServerStateAt ?? null) ||
-    !arePreBoostStatesEqual(previous.preBoostState, next.preBoostState)
+    !arePreBoostStatesEqual(previous.preBoostState, next.preBoostState) ||
+    (previous.mirroredOutboxSequence ?? null) !==
+      (next.mirroredOutboxSequence ?? null)
   );
 }
 
@@ -2801,6 +2804,49 @@ export async function cacheSavedArticles(
   if (shouldReplay && generation === clearGeneration) dispatchOutboxReplay();
 }
 
+async function getScopedArticlesWithPendingIntent(
+  scope: string,
+): Promise<CachedArticle[]> {
+  const [articles, outbox, { hideOnOpen }] = await Promise.all([
+    getScopedArticles(scope),
+    getAllRecords<OfflineMutation>('outbox'),
+    getOfflineGlobalSettingsInternal(scope),
+  ]);
+  const activeByArticleId = buildActiveMutationsByArticleId(scope, outbox);
+  if (activeByArticleId.size === 0) {
+    return articles;
+  }
+  return articles.map((article) => {
+    const articleMutations = activeByArticleId.get(article.id);
+    if (!articleMutations || articleMutations.length === 0) {
+      return article;
+    }
+    const mirroredSequence =
+      typeof article.mirroredOutboxSequence === 'number' &&
+      Number.isFinite(article.mirroredOutboxSequence)
+        ? article.mirroredOutboxSequence
+        : 0;
+    if (mirroredSequence <= 0) {
+      return applyPendingIntentFromIndex(
+        article,
+        activeByArticleId,
+        hideOnOpen,
+      );
+    }
+    const unmirrored = articleMutations.filter(
+      (mutation) => mutation.sequence > mirroredSequence,
+    );
+    if (unmirrored.length === 0) {
+      return article;
+    }
+    return applyPendingIntentFromIndex(
+      article,
+      new Map([[article.id, unmirrored]]),
+      hideOnOpen,
+    );
+  });
+}
+
 export async function getCachedArticles(
   userScope: string,
   options: GetCachedArticlesOptions = {},
@@ -2809,7 +2855,7 @@ export async function getCachedArticles(
   const categoryKey = normalizeCategoryKey(options.category);
   const savedOnly = Boolean(options.savedOnly);
   const sort = options.sort ?? (savedOnly ? 'newest' : 'ranked');
-  const articles = (await getScopedArticles(scope))
+  const articles = (await getScopedArticlesWithPendingIntent(scope))
     .filter((article) => {
       if (savedOnly && article.saved !== true) return false;
       if (!savedOnly && article.cleared_at != null && !article.saved) {
@@ -2852,7 +2898,7 @@ export async function getCachedArticleById(
   const normalizedId = articleId.trim();
   if (!normalizedId) return null;
   const scope = normalizeOfflineScope(userScope);
-  const articles = await getScopedArticles(scope);
+  const articles = await getScopedArticlesWithPendingIntent(scope);
   return articles.find((article) => article.id === normalizedId) ?? null;
 }
 
@@ -3023,7 +3069,7 @@ export async function getCachedHistoryArticles(
     limit === undefined
       ? DEFAULT_OFFLINE_LIMITS.historyArticles
       : Math.max(0, Math.floor(limit));
-  const articles = (await getScopedArticles(scope))
+  const articles = (await getScopedArticlesWithPendingIntent(scope))
     .filter((article) => matchesOfflineVisibility(article, 'history'))
     .sort(sortHistoryArticles);
   return articles.slice(0, maxItems);
@@ -7126,6 +7172,7 @@ export async function applyMutationsToCachedArticles(
     restorePreBoost?: boolean;
     rollbackFailedSave?: boolean;
     previousSaved?: boolean;
+    outboxSequence?: number;
   }>,
   expectedGeneration = clearGeneration,
 ): Promise<void> {
@@ -7140,9 +7187,14 @@ export async function applyMutationsToCachedArticles(
   return serialize(async () => {
     const scope = await resolveWritableScopeInternal(userScope, generation);
     if (!scope || generation !== clearGeneration) return;
-    const needsDefaultHideOnOpen = mutations.some(
-      (item) => item.type === 'open' && item.hideOnOpen === undefined,
-    );
+    const outbox = await getAllRecords<OfflineMutation>('outbox');
+    if (generation !== clearGeneration) return;
+    const activeByArticleId = buildActiveMutationsByArticleId(scope, outbox);
+    const needsDefaultHideOnOpen =
+      activeByArticleId.size > 0 ||
+      mutations.some(
+        (item) => item.type === 'open' && item.hideOnOpen === undefined,
+      );
     const defaultHideOnOpen = needsDefaultHideOnOpen
       ? (await getOfflineGlobalSettingsInternal(scope)).hideOnOpen
       : undefined;
@@ -7154,21 +7206,18 @@ export async function applyMutationsToCachedArticles(
     const hasFailedSaveRollback = mutations.some(
       (item) => item.type === 'unsave' && item.rollbackFailedSave,
     );
-    let queuedSaveArticleIds = new Set<string>();
-    if (hasFailedSaveRollback) {
-      const pending = await getAllRecords<OfflineMutation>('outbox');
-      if (generation !== clearGeneration) return;
-      queuedSaveArticleIds = new Set(
-        pending
-          .filter(
-            (mutation) =>
-              mutation.scope === scope &&
-              !explicitUnsaveIds.has(mutation.articleId) &&
-              mutation.type === 'save',
-          )
-          .map((mutation) => mutation.articleId),
-      );
-    }
+    const queuedSaveArticleIds = hasFailedSaveRollback
+      ? new Set(
+          outbox
+            .filter(
+              (mutation) =>
+                mutation.scope === scope &&
+                !explicitUnsaveIds.has(mutation.articleId) &&
+                mutation.type === 'save',
+            )
+            .map((mutation) => mutation.articleId),
+        )
+      : new Set<string>();
     const protectedOnlineSaveKeys = hasFailedSaveRollback
       ? getProtectedOnlineSaveKeys(scope)
       : null;
@@ -7185,6 +7234,7 @@ export async function applyMutationsToCachedArticles(
       restorePreBoost,
       rollbackFailedSave,
       previousSaved,
+      outboxSequence,
     } of mutations) {
       const original = byId.get(articleId);
       const current = changed.get(articleId) ?? original;
@@ -7226,10 +7276,42 @@ export async function applyMutationsToCachedArticles(
           : current
         : fallbackArticle;
       if (!base) continue;
+      const currentMirroredSequence =
+        typeof current?.mirroredOutboxSequence === 'number' &&
+        Number.isFinite(current.mirroredOutboxSequence)
+          ? current.mirroredOutboxSequence
+          : 0;
+      const validOutboxSequence =
+        typeof outboxSequence === 'number' &&
+        Number.isFinite(outboxSequence) &&
+        outboxSequence > 0
+          ? outboxSequence
+          : 0;
+      const articleActive = activeByArticleId.get(articleId);
+      const maxActiveSequence =
+        articleActive && articleActive.length > 0
+          ? articleActive[articleActive.length - 1].sequence
+          : 0;
+      const missedEarlier = articleActive
+        ? articleActive.filter(
+            (mutation) =>
+              mutation.sequence > currentMirroredSequence &&
+              (validOutboxSequence === 0 ||
+                mutation.sequence < validOutboxSequence),
+          )
+        : [];
+      const caughtUpBase =
+        missedEarlier.length > 0
+          ? applyPendingIntentFromIndex(
+              base,
+              new Map([[articleId, missedEarlier]]),
+              defaultHideOnOpen,
+            )
+          : base;
       const effectiveHideOnOpen = hideOnOpen ?? defaultHideOnOpen;
       const nextPreBoostState =
         type === 'boost'
-          ? (current?.preBoostState ?? capturePreBoostState(base))
+          ? (current?.preBoostState ?? capturePreBoostState(caughtUpBase))
           : type === 'unthumbs_up' ||
               type === 'thumbs_up' ||
               type === 'thumbs_down' ||
@@ -7238,7 +7320,7 @@ export async function applyMutationsToCachedArticles(
               type === 'restore'
             ? null
             : (current?.preBoostState ?? null);
-      const rawApplied = applyMutationToArticle(base, type, {
+      const rawApplied = applyMutationToArticle(caughtUpBase, type, {
         ...(effectiveHideOnOpen !== undefined
           ? { hideOnOpen: effectiveHideOnOpen }
           : {}),
@@ -7248,11 +7330,18 @@ export async function applyMutationsToCachedArticles(
         type === 'unthumbs_up' && restorePreBoost && current?.preBoostState
           ? restorePreBoostVisibility(rawApplied, current.preBoostState)
           : rawApplied;
+      const nextMirroredOutboxSequence = Math.max(
+        currentMirroredSequence,
+        validOutboxSequence > 0 ? validOutboxSequence : maxActiveSequence,
+      );
       const updated = makeCachedArticle(
         scope,
         {
           ...applied,
           preBoostState: nextPreBoostState,
+          ...(nextMirroredOutboxSequence > 0
+            ? { mirroredOutboxSequence: nextMirroredOutboxSequence }
+            : {}),
           ...(type === 'unsave'
             ? {
                 local_only: false,

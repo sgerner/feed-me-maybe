@@ -83,6 +83,7 @@ import {
   cacheOfflineSnapshot,
   cacheSavedArticles,
   clearOfflinePrivateData,
+  getCachedArticleById,
   getCachedArticles,
   getCachedDigests,
   getCachedLayoutFeedSummary,
@@ -5989,5 +5990,271 @@ describe('offline article cache', () => {
       reading_checkpoint_heading_text: 'New heading',
       reading_checkpoint_updated_at: 6_000,
     });
+  });
+
+  it('overlays pending, processing, 401-blocked, and retained 404 save outbox mutations in sequence order across all cached article readers without mutating stored rows', async () => {
+    await activateOfflineUser('reader');
+    await persistOfflineGlobalSettings('reader', { hideOnOpen: true });
+    await cacheArticles('reader', [
+      {
+        id: 'art-seq',
+        url: 'https://example.com/art-seq',
+        title: 'Sequence Article',
+        read: false,
+        hidden: false,
+        saved: false,
+      },
+      {
+        id: 'art-processing-hide',
+        url: 'https://example.com/art-processing-hide',
+        title: 'Processing Hide',
+        read: false,
+        hidden: false,
+        saved: false,
+      },
+      {
+        id: 'art-401-read',
+        url: 'https://example.com/art-401-read',
+        title: '401 Blocked Read',
+        read: false,
+        hidden: false,
+        saved: false,
+      },
+      {
+        id: 'art-404-save',
+        url: 'https://example.com/art-404-save',
+        title: 'Retained 404 Save',
+        read: false,
+        hidden: false,
+        saved: false,
+      },
+      {
+        id: 'art-open-hide',
+        url: 'https://example.com/art-open-hide',
+        title: 'Open Auto-Hide',
+        read: false,
+        hidden: false,
+        saved: false,
+      },
+      {
+        id: 'art-ignored',
+        url: 'https://example.com/art-ignored',
+        title: 'Ignored Failed And Foreign Scope',
+        read: false,
+        hidden: false,
+        saved: false,
+      },
+    ]);
+
+    const rawBefore = memory.stores
+      .get('articles')!
+      .get('reader\u0000art-seq') as CachedArticle;
+    expect(rawBefore.saved).toBe(false);
+    expect(rawBefore.read).toBe(false);
+
+    // Seed outbox directly (simulating a committed outbox batch whose article cache mirror failed or was interrupted)
+    await memory.putRecords('outbox', [
+      // Out-of-order insertion to verify sequence ordering: save (seq 1) then unsave (seq 2) then save (seq 3) + read (seq 4)
+      {
+        id: 'mut-seq-3',
+        idempotencyKey: 'idem-seq-3',
+        scope: 'reader',
+        articleId: 'art-seq',
+        type: 'save',
+        dedupeKey: 'art-seq:save',
+        sequence: 3,
+        queuedAt: 3_000,
+        attempts: 0,
+        nextAttemptAt: 0,
+        state: 'pending',
+      },
+      {
+        id: 'mut-seq-1',
+        idempotencyKey: 'idem-seq-1',
+        scope: 'reader',
+        articleId: 'art-seq',
+        type: 'save',
+        dedupeKey: 'art-seq:save:1',
+        sequence: 1,
+        queuedAt: 1_000,
+        attempts: 0,
+        nextAttemptAt: 0,
+        state: 'pending',
+      },
+      {
+        id: 'mut-seq-2',
+        idempotencyKey: 'idem-seq-2',
+        scope: 'reader',
+        articleId: 'art-seq',
+        type: 'unsave',
+        dedupeKey: 'art-seq:unsave',
+        sequence: 2,
+        queuedAt: 2_000,
+        attempts: 0,
+        nextAttemptAt: 0,
+        state: 'pending',
+      },
+      {
+        id: 'mut-seq-4',
+        idempotencyKey: 'idem-seq-4',
+        scope: 'reader',
+        articleId: 'art-seq',
+        type: 'read',
+        dedupeKey: 'art-seq:read',
+        sequence: 4,
+        queuedAt: 4_000,
+        attempts: 0,
+        nextAttemptAt: 0,
+        state: 'pending',
+      },
+      {
+        id: 'mut-processing-hide',
+        idempotencyKey: 'idem-processing-hide',
+        scope: 'reader',
+        articleId: 'art-processing-hide',
+        type: 'hide',
+        dedupeKey: 'art-processing-hide:hide',
+        sequence: 5,
+        queuedAt: 5_000,
+        attempts: 1,
+        nextAttemptAt: 0,
+        state: 'processing',
+      },
+      {
+        id: 'mut-401-read',
+        idempotencyKey: 'idem-401-read',
+        scope: 'reader',
+        articleId: 'art-401-read',
+        type: 'read',
+        dedupeKey: 'art-401-read:read',
+        sequence: 6,
+        queuedAt: 6_000,
+        attempts: 1,
+        nextAttemptAt: 0,
+        state: 'blocked',
+        blockedStatus: 401,
+      },
+      {
+        id: 'mut-404-save',
+        idempotencyKey: 'idem-404-save',
+        scope: 'reader',
+        articleId: 'art-404-save',
+        type: 'save',
+        dedupeKey: 'art-404-save:save',
+        sequence: 7,
+        queuedAt: 7_000,
+        attempts: 1,
+        nextAttemptAt: 0,
+        state: 'blocked',
+        blockedStatus: 404,
+      },
+      {
+        id: 'mut-open-hide',
+        idempotencyKey: 'idem-open-hide',
+        scope: 'reader',
+        articleId: 'art-open-hide',
+        type: 'open',
+        dedupeKey: 'art-open-hide:open',
+        sequence: 8,
+        queuedAt: 8_000,
+        attempts: 0,
+        nextAttemptAt: 0,
+        state: 'pending',
+      },
+      // Conflict mutation, non-401/non-404-save blocked mutation, and foreign scope mutation must be ignored
+      {
+        id: 'mut-conflict-hide',
+        idempotencyKey: 'idem-conflict-hide',
+        scope: 'reader',
+        articleId: 'art-ignored',
+        type: 'hide',
+        dedupeKey: 'art-ignored:hide:conflict',
+        sequence: 9,
+        queuedAt: 9_000,
+        attempts: 3,
+        nextAttemptAt: 0,
+        state: 'conflict',
+      },
+      {
+        id: 'mut-404-hide',
+        idempotencyKey: 'idem-404-hide',
+        scope: 'reader',
+        articleId: 'art-ignored',
+        type: 'hide',
+        dedupeKey: 'art-ignored:hide:404',
+        sequence: 10,
+        queuedAt: 10_000,
+        attempts: 1,
+        nextAttemptAt: 0,
+        state: 'blocked',
+        blockedStatus: 404,
+      },
+      {
+        id: 'mut-other-scope',
+        idempotencyKey: 'idem-other-scope',
+        scope: 'other-user',
+        articleId: 'art-ignored',
+        type: 'hide',
+        dedupeKey: 'art-ignored:hide:other',
+        sequence: 11,
+        queuedAt: 11_000,
+        attempts: 0,
+        nextAttemptAt: 0,
+        state: 'pending',
+      },
+    ] satisfies OfflineMutation[]);
+
+    const visible = await getCachedArticles('reader', { visibleOnly: true });
+    expect(visible.map((article) => article.id).sort()).toEqual([
+      'art-401-read',
+      'art-404-save',
+      'art-ignored',
+      'art-seq',
+    ]);
+
+    const saved = await getCachedSavedArticles('reader');
+    expect(saved.map((article) => article.id).sort()).toEqual([
+      'art-404-save',
+      'art-seq',
+    ]);
+
+    const history = await getCachedHistoryArticles('reader');
+    expect(history.map((article) => article.id)).toEqual([
+      'art-open-hide',
+      'art-401-read',
+      'art-seq',
+    ]);
+
+    const openArticle = await getCachedArticleById('reader', 'art-open-hide');
+    expect(openArticle).toMatchObject({
+      id: 'art-open-hide',
+      read: true,
+      hidden: true,
+      hide_on_open: true,
+      hide_reason: 'hide_on_open',
+    });
+
+    const seqArticle = await getCachedArticleById('reader', 'art-seq');
+    expect(seqArticle).toMatchObject({
+      id: 'art-seq',
+      saved: true,
+      read: true,
+      read_at: 4_000,
+    });
+
+    const ignoredArticle = await getCachedArticleById('reader', 'art-ignored');
+    expect(ignoredArticle).toMatchObject({
+      id: 'art-ignored',
+      hidden: false,
+      read: false,
+      saved: false,
+    });
+
+    // Verify stored row was not mutated in place
+    const rawAfter = memory.stores
+      .get('articles')!
+      .get('reader\u0000art-seq') as CachedArticle;
+    expect(rawAfter.saved).toBe(false);
+    expect(rawAfter.read).toBe(false);
   });
 });

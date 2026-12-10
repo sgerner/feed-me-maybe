@@ -1165,7 +1165,11 @@ export async function enqueueOfflineMutations(
             }
           }
           const cachedArticleMutations = normalizedInputs.map(
-            ({ articleId, type, hideOnOpen, articleSnapshot, checkpoint }) => {
+            (
+              { articleId, type, hideOnOpen, articleSnapshot, checkpoint },
+              index,
+            ) => {
+              const outboxSequence = batchBuilt[index]?.sequence;
               if (type === 'boost') {
                 activeBoostArticleIds.add(articleId);
                 return {
@@ -1173,6 +1177,7 @@ export async function enqueueOfflineMutations(
                   type,
                   hideOnOpen,
                   fallbackArticle: articleSnapshot,
+                  ...(outboxSequence !== undefined ? { outboxSequence } : {}),
                 };
               }
               const supersededBoost =
@@ -1194,6 +1199,7 @@ export async function enqueueOfflineMutations(
                 checkpoint,
                 fallbackArticle: articleSnapshot,
                 ...(supersededBoost ? { restorePreBoost: true } : {}),
+                ...(outboxSequence !== undefined ? { outboxSequence } : {}),
               };
             },
           );

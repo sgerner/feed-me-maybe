@@ -151,6 +151,7 @@ export interface CachedArticle extends OfflineArticle {
   updatedAt: number;
   syncedServerStateAt?: number | null;
   preBoostState?: OfflinePreBoostState | null;
+  mirroredOutboxSequence?: number | null;
 }
 
 export interface CachedLayoutFeedItem {
