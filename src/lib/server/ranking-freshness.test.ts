@@ -435,6 +435,11 @@ describe('ranking freshness after explicit feedback', () => {
       }),
     );
     await processJevArticle('successor-fresh');
+    getDb()
+      .prepare(
+        "UPDATE jobs SET status = 'completed', completed_at = ? WHERE id = ?",
+      )
+      .run(Date.now(), first.id);
 
     const fetchSpy = vi.mocked(globalThis.fetch);
     await runDueJobs({ now: Date.now() + 1, maxJobs: 1 });
