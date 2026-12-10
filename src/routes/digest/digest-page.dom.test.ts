@@ -22,6 +22,7 @@ import {
   persistOfflineGlobalSettings,
 } from '#lib/offline/store.ts';
 import { getToasts, removeToast } from '#lib/stores/toast.svelte.ts';
+import { OFFLINE_STORAGE_FULL_TOAST_MESSAGE } from '#lib/client/triage.ts';
 import {
   SHORTCUT_SHELL_CONTEXT_KEY,
   type ShortcutKeyEvent,
@@ -120,12 +121,16 @@ vi.mock('#lib/offline/db.ts', async (importOriginal) => {
       sequenceKey: string,
       nextSequence: number,
     ) => {
-      const map = getBridge().stores.get('outbox');
+      const bridge = getBridge();
+      if (bridge.outboxWriteError) {
+        throw bridge.outboxWriteError;
+      }
+      const map = bridge.stores.get('outbox');
       if (map) {
         for (const key of removed) map.delete(key);
         for (const record of records) map.set(keyFor(record), record);
       }
-      getBridge().meta.set(sequenceKey, nextSequence);
+      bridge.meta.set(sequenceKey, nextSequence);
     },
     settleOutboxReplay: async (
       updated: Array<Record<string, unknown> & { id: string }>,
@@ -182,6 +187,7 @@ interface ClientBundleModule {
 interface MemoryOfflineDb {
   stores: Map<string, Map<string, unknown>>;
   meta: Map<string, string | number>;
+  outboxWriteError: Error | null;
   reset: () => void;
 }
 
@@ -240,14 +246,17 @@ function createMemoryOfflineDb(): MemoryOfflineDb {
     ['outbox', new Map()],
   ]);
   const meta = new Map<string, string | number>();
-  return {
+  const db: MemoryOfflineDb = {
     stores,
     meta,
+    outboxWriteError: null,
     reset() {
       for (const map of stores.values()) map.clear();
       meta.clear();
+      db.outboxWriteError = null;
     },
   };
+  return db;
 }
 
 function createMemoryStorage(): Storage {
@@ -5446,5 +5455,161 @@ describe('Calm Daily Briefing consolidated client controls, snapshots, offline b
     ]);
 
     await ctx.unmountPage();
+  });
+
+  it('rolls back optimistic external open state and shows OFFLINE_STORAGE_FULL_TOAST_MESSAGE when outbox persistence hits QuotaExceededError', async () => {
+    const now = 1_700_000_000_000;
+    const targetStory = {
+      ...makeDigestArticle(
+        'art-quota-open',
+        'feed-alpha',
+        'Alpha Systems',
+        'Quota Open Briefing Story',
+        95,
+        now,
+      ),
+      feed_open_mode: 'tab' as const,
+      external_url: 'https://publisher.example/quota-open',
+    };
+    const otherStory = {
+      ...makeDigestArticle(
+        'art-quota-other',
+        'feed-beta',
+        'Beta Policy',
+        'Other Briefing Story',
+        88,
+        now - 1_000,
+      ),
+      feed_open_mode: 'tab' as const,
+      external_url: 'https://publisher.example/quota-other',
+    };
+
+    const briefing = makeBriefingFixture({
+      generatedAt: now,
+      windowDays: 7,
+      headline: 'Quota Open Rollback Briefing',
+      allArticles: [targetStory, otherStory],
+      themes: [
+        {
+          name: 'Systems',
+          summary: 'Systems summary.',
+          articles: [targetStory, otherStory],
+        },
+      ],
+      missedStories: [],
+      topStories: [],
+      briefing: {
+        headline: 'Quota Open Rollback Briefing',
+        summary: 'Quota open rollback test.',
+        topSignal: [
+          {
+            article: targetStory,
+            reason: 'Lead story.',
+            status: 'new',
+            sourceCount: 1,
+            relatedArticleIds: ['art-quota-open'],
+          },
+          {
+            article: otherStory,
+            reason: 'Second story.',
+            status: 'ongoing',
+            sourceCount: 1,
+            relatedArticleIds: ['art-quota-other'],
+          },
+        ],
+        worthYourTime: [],
+        whatChanged: [],
+        uncertainty: [],
+      },
+      inclusionCounts: {
+        ...EMPTY_DIGEST_INCLUSION_COUNTS,
+        windowArticles: 2,
+        eligibleArticles: 2,
+        read: 0,
+        unread: 2,
+        visibleUnread: 2,
+        saved: 0,
+        deduplicatedArticles: 2,
+      },
+    });
+
+    const fetchMock = vi.fn(async (url: URL, init?: RequestInit) => {
+      if (url.pathname === '/api/digest') {
+        return Response.json(briefing);
+      }
+      if (url.pathname === '/api/interactions' && init?.method === 'POST') {
+        throw new TypeError('Failed to fetch');
+      }
+      return Response.json({ ok: true });
+    });
+
+    const ctx = await mountDigestPage(fetchMock, {
+      pageData: {
+        globalSettings: {
+          articleOpenMode: 'tab',
+          hideOnOpen: true,
+        },
+      },
+    });
+    await ctx.flushUi();
+
+    try {
+      const targetCard = ctx.target.querySelector(
+        'section[aria-labelledby="start-here"] article[data-article-id="art-quota-open"]',
+      ) as HTMLElement;
+      expect(targetCard).not.toBeNull();
+      const findReadToggle = (card: HTMLElement) =>
+        Array.from(card.querySelectorAll<HTMLButtonElement>('button')).find(
+          (btn) =>
+            (btn.getAttribute('aria-label') || btn.textContent || '')
+              .toLowerCase()
+              .includes('read'),
+        ) ?? null;
+
+      const readToggleBefore = findReadToggle(targetCard);
+      expect(readToggleBefore).not.toBeNull();
+      expect(readToggleBefore?.getAttribute('aria-pressed')).toBe('false');
+      expect(ctx.target.textContent).toContain('Read 0');
+      expect(ctx.target.textContent).toContain('Unread 2');
+      expect(ctx.target.textContent).toContain('0 hidden read included');
+
+      memoryOfflineDb.outboxWriteError = new DOMException(
+        'Quota exceeded',
+        'QuotaExceededError',
+      );
+
+      const primaryLink = targetCard.querySelector(
+        '[data-digest-primary-link]',
+      ) as HTMLAnchorElement;
+      expect(primaryLink).not.toBeNull();
+      primaryLink.focus();
+      ctx.pressShortcut('v');
+
+      await vi.waitFor(() => {
+        expect(
+          ctx.mod
+            .getToasts()
+            .some(
+              (t) =>
+                t.type === 'error' &&
+                t.message === OFFLINE_STORAGE_FULL_TOAST_MESSAGE,
+            ),
+        ).toBe(true);
+      });
+      await ctx.flushUi();
+
+      // Optimistic read, hiddenRead, and unread count were rolled back
+      const targetCardAfter = ctx.target.querySelector(
+        'section[aria-labelledby="start-here"] article[data-article-id="art-quota-open"]',
+      ) as HTMLElement;
+      const readToggleAfter = findReadToggle(targetCardAfter);
+      expect(readToggleAfter).not.toBeNull();
+      expect(readToggleAfter?.getAttribute('aria-pressed')).toBe('false');
+      expect(ctx.target.textContent).toContain('Read 0');
+      expect(ctx.target.textContent).toContain('Unread 2');
+      expect(ctx.target.textContent).toContain('0 hidden read included');
+    } finally {
+      await ctx.unmountPage();
+    }
   });
 });

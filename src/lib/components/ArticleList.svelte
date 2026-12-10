@@ -660,8 +660,14 @@
           item.id === previousArticle.id ? nextOpenedArticle : item,
         );
       }
-    } catch {
-      addToast('Could not queue this article as opened', 'error');
+    } catch (err) {
+      addToast(
+        resolveTriageErrorToastMessage(
+          err,
+          'Could not queue this article as opened',
+        ),
+        'error',
+      );
     }
   }
 
@@ -734,7 +740,7 @@
           void invalidate('app:reader-counts');
         },
       });
-    } catch {
+    } catch (err) {
       offlineRemovedArticles.delete(previousArticle.id);
       if (shouldRemove && articleIndex >= 0) {
         const next = [...articles];
@@ -750,7 +756,10 @@
           a.id === previousArticle.id ? previousArticle : a,
         );
       }
-      addToast('Could not mark article as opened', 'error');
+      addToast(
+        resolveTriageErrorToastMessage(err, 'Could not mark article as opened'),
+        'error',
+      );
       return;
     }
     if (outcome.mode === 'not_found') {
