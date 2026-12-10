@@ -1046,20 +1046,27 @@ describe('offline PWA contract', () => {
 
       expect(env.searchLabel.hidden).toBe(false);
 
-      // Typing in #query triggers renderArticles without stealing focus from #query
+      // Typing in #query triggers debounced renderArticles without stealing focus from #query
       env.query.focus();
       expect(env.document.activeElement).toBe(env.query);
 
-      env.query.value = 'nomatch';
-      env.query.dispatchEvent(new env.LinkedomEvent('input'));
-      expect(env.results.querySelector('p')?.textContent).toBe(
-        'No cached stories in this view.',
-      );
-      expect(env.document.activeElement).toBe(env.query);
+      vi.useFakeTimers();
+      try {
+        env.query.value = 'nomatch';
+        env.query.dispatchEvent(new env.LinkedomEvent('input'));
+        vi.advanceTimersByTime(150);
+        expect(env.results.querySelector('p')?.textContent).toBe(
+          'No cached stories in this view.',
+        );
+        expect(env.document.activeElement).toBe(env.query);
 
-      env.query.value = 'rust';
-      env.query.dispatchEvent(new env.LinkedomEvent('input'));
-      expect(env.document.activeElement).toBe(env.query);
+        env.query.value = 'rust';
+        env.query.dispatchEvent(new env.LinkedomEvent('input'));
+        vi.advanceTimersByTime(150);
+        expect(env.document.activeElement).toBe(env.query);
+      } finally {
+        vi.useRealTimers();
+      }
 
       const initialCard = env.results.querySelector('article')!;
       expect(initialCard.getAttribute('data-article-id')).toBe(specialId);
@@ -1814,53 +1821,63 @@ describe('offline PWA contract', () => {
       ).toEqual(['read-hide-on-open', 'read-older']);
       expect(env.status.textContent).toBe('2 cached matches');
 
-      // Comma-joined `is:unread,saved` resolves to last recognized state (`saved`), including paused feeds
-      env.query.value = 'is:unread,saved';
-      env.query.dispatchEvent(new env.LinkedomEvent('input'));
-      expect(
-        Array.from(env.results.querySelectorAll('article')).map((el) =>
-          el.getAttribute('data-article-id'),
-        ),
-      ).toEqual(['saved-paused']);
-
-      // `-is:hidden` excludes pure hide_on_open hidden stories as well (filter-only defaults to recent)
-      env.query.value = '-is:hidden';
-      env.query.dispatchEvent(new env.LinkedomEvent('input'));
-      expect(
-        Array.from(env.results.querySelectorAll('article')).map((el) =>
-          el.getAttribute('data-article-id'),
-        ),
-      ).toEqual(['unread-1', 'read-older']);
-
-      // `is:hidden` and `is:rejected` target recovery scopes explicitly (filter-only defaults to recent)
-      env.query.value = 'is:hidden';
-      env.query.dispatchEvent(new env.LinkedomEvent('input'));
-      expect(
-        Array.from(env.results.querySelectorAll('article')).map((el) =>
-          el.getAttribute('data-article-id'),
-        ),
-      ).toEqual(['read-hide-on-open', 'manual-hidden']);
-
-      env.query.value = 'is:rejected';
-      env.query.dispatchEvent(new env.LinkedomEvent('input'));
-      expect(
-        Array.from(env.results.querySelectorAll('article')).map((el) =>
-          el.getAttribute('data-article-id'),
-        ),
-      ).toEqual(['rejected-item']);
-
-      // Strict unsupported or empty `is:` / `-is:` / `NOT is:` tokens surface errors instead of matching or dropping
-      for (const [invalidQuery, expectedMessage] of [
-        ['is:starred', 'Unsupported is:starred filter'],
-        ['is:unread,unknown', 'Unsupported is:unknown filter'],
-        ['is:', 'is requires a value'],
-        ['-is:saved', 'Unsupported -is:saved filter'],
-        ['NOT is:saved', 'Unsupported -is:saved filter'],
-      ] as const) {
-        env.query.value = invalidQuery;
+      vi.useFakeTimers();
+      try {
+        // Comma-joined `is:unread,saved` resolves to last recognized state (`saved`), including paused feeds
+        env.query.value = 'is:unread,saved';
         env.query.dispatchEvent(new env.LinkedomEvent('input'));
-        expect(env.results.querySelectorAll('article').length).toBe(0);
-        expect(env.status.textContent).toBe(expectedMessage);
+        vi.advanceTimersByTime(150);
+        expect(
+          Array.from(env.results.querySelectorAll('article')).map((el) =>
+            el.getAttribute('data-article-id'),
+          ),
+        ).toEqual(['saved-paused']);
+
+        // `-is:hidden` excludes pure hide_on_open hidden stories as well (filter-only defaults to recent)
+        env.query.value = '-is:hidden';
+        env.query.dispatchEvent(new env.LinkedomEvent('input'));
+        vi.advanceTimersByTime(150);
+        expect(
+          Array.from(env.results.querySelectorAll('article')).map((el) =>
+            el.getAttribute('data-article-id'),
+          ),
+        ).toEqual(['unread-1', 'read-older']);
+
+        // `is:hidden` and `is:rejected` target recovery scopes explicitly (filter-only defaults to recent)
+        env.query.value = 'is:hidden';
+        env.query.dispatchEvent(new env.LinkedomEvent('input'));
+        vi.advanceTimersByTime(150);
+        expect(
+          Array.from(env.results.querySelectorAll('article')).map((el) =>
+            el.getAttribute('data-article-id'),
+          ),
+        ).toEqual(['read-hide-on-open', 'manual-hidden']);
+
+        env.query.value = 'is:rejected';
+        env.query.dispatchEvent(new env.LinkedomEvent('input'));
+        vi.advanceTimersByTime(150);
+        expect(
+          Array.from(env.results.querySelectorAll('article')).map((el) =>
+            el.getAttribute('data-article-id'),
+          ),
+        ).toEqual(['rejected-item']);
+
+        // Strict unsupported or empty `is:` / `-is:` / `NOT is:` tokens surface errors instead of matching or dropping
+        for (const [invalidQuery, expectedMessage] of [
+          ['is:starred', 'Unsupported is:starred filter'],
+          ['is:unread,unknown', 'Unsupported is:unknown filter'],
+          ['is:', 'is requires a value'],
+          ['-is:saved', 'Unsupported -is:saved filter'],
+          ['NOT is:saved', 'Unsupported -is:saved filter'],
+        ] as const) {
+          env.query.value = invalidQuery;
+          env.query.dispatchEvent(new env.LinkedomEvent('input'));
+          vi.advanceTimersByTime(150);
+          expect(env.results.querySelectorAll('article').length).toBe(0);
+          expect(env.status.textContent).toBe(expectedMessage);
+        }
+      } finally {
+        vi.useRealTimers();
       }
     });
 
@@ -3545,9 +3562,14 @@ describe('offline PWA contract', () => {
             : env;
 
         if (caseEnv === env) {
-          env.query.value = testCase.query;
-          env.query.dispatchEvent(new env.LinkedomEvent('input'));
-          await env.flush();
+          vi.useFakeTimers();
+          try {
+            env.query.value = testCase.query;
+            env.query.dispatchEvent(new env.LinkedomEvent('input'));
+            vi.advanceTimersByTime(150);
+          } finally {
+            vi.useRealTimers();
+          }
         }
 
         const renderedIds = Array.from(
@@ -3576,9 +3598,14 @@ describe('offline PWA contract', () => {
         ],
       });
       urlSyncEnv.query.focus();
-      urlSyncEnv.query.value = 'author:Lovelace';
-      urlSyncEnv.query.dispatchEvent(new urlSyncEnv.LinkedomEvent('input'));
-      await urlSyncEnv.flush();
+      vi.useFakeTimers();
+      try {
+        urlSyncEnv.query.value = 'author:Lovelace';
+        urlSyncEnv.query.dispatchEvent(new urlSyncEnv.LinkedomEvent('input'));
+        vi.advanceTimersByTime(150);
+      } finally {
+        vi.useRealTimers();
+      }
 
       expect(urlSyncEnv.fakeLocation.search).toBe(
         '?q=author%3ALovelace&sort=recent',
@@ -3780,9 +3807,14 @@ describe('offline PWA contract', () => {
         'recovery-query',
       ) as HTMLInputElement;
       recoveryQuery.focus();
-      recoveryQuery.value = 'author:Hopper OR author:Lovelace';
-      recoveryQuery.dispatchEvent(new env.LinkedomEvent('input'));
-      await env.flush();
+      vi.useFakeTimers();
+      try {
+        recoveryQuery.value = 'author:Hopper OR author:Lovelace';
+        recoveryQuery.dispatchEvent(new env.LinkedomEvent('input'));
+        vi.advanceTimersByTime(150);
+      } finally {
+        vi.useRealTimers();
+      }
 
       expect(env.document.activeElement).toBe(recoveryQuery);
       expect(env.fakeLocation.search).toBe(
@@ -5132,6 +5164,401 @@ describe('offline PWA contract', () => {
         'missing-rank-finite',
         'unsaved-low',
       ]);
+    });
+
+    it('uses lazy field access for scoped title: queries on /search and /recovery without touching summary or content on non-matches', async () => {
+      // Boot /recovery and verify title: scoped queries never read summary/content on non-matching recovery articles
+      let recoverySummaryReads = 0;
+      let recoveryContentReads = 0;
+      const recoveryEnv = await bootOfflinePage({
+        pathname: '/recovery',
+        search: '?reason=all&q=title:TargetRecovery',
+        articles: [
+          {
+            id: 'rec-hit',
+            title: 'TargetRecovery Story',
+            summary: '<p>Matched recovery summary</p>',
+            hidden: true,
+            hide_reason: 'manual_hide',
+            published_at: Date.now(),
+          },
+          {
+            id: 'rec-miss',
+            title: 'Unrelated Hidden Story',
+            summary: '<p>Should stay unread</p>',
+            content: '<p>Huge hidden body</p>',
+            hidden: true,
+            hide_reason: 'manual_hide',
+            published_at: Date.now() - 5000,
+          },
+        ],
+      });
+      const storedRecMiss = recoveryEnv.articleStore.get(
+        'admin\u0000rec-miss',
+      ) as Record<string, unknown>;
+      Object.defineProperty(storedRecMiss, 'summary', {
+        configurable: true,
+        enumerable: true,
+        get() {
+          recoverySummaryReads += 1;
+          return '<p>Should stay unread</p>';
+        },
+      });
+      Object.defineProperty(storedRecMiss, 'content', {
+        configurable: true,
+        enumerable: true,
+        get() {
+          recoveryContentReads += 1;
+          return '<p>Huge hidden body</p>';
+        },
+      });
+
+      recoveryEnv.fakeLocation.search = '?reason=all&q=title:TargetRecovery';
+      recoveryEnv.fakeWindow.dispatch('popstate');
+      expect(
+        Array.from(recoveryEnv.results.querySelectorAll('article')).map((el) =>
+          el.getAttribute('data-article-id'),
+        ),
+      ).toEqual(['rec-hit']);
+      expect(recoverySummaryReads).toBe(0);
+      expect(recoveryContentReads).toBe(0);
+
+      // Verify searchSummaryReads/searchContentReads stay 0 on /search when installing getters on stored non-match
+      let searchSummaryReads = 0;
+      let searchContentReads = 0;
+      const searchEnv = await bootOfflinePage({
+        pathname: '/search',
+        search: '?q=title:Rust',
+        articles: [
+          {
+            id: 's-hit',
+            title: 'Rust Ownership',
+            published_at: Date.now(),
+          },
+          {
+            id: 's-miss',
+            title: 'Go Channels',
+            published_at: Date.now() - 5000,
+          },
+        ],
+      });
+      const storedSearchMiss = searchEnv.articleStore.get(
+        'admin\u0000s-miss',
+      ) as Record<string, unknown>;
+      Object.defineProperty(storedSearchMiss, 'summary', {
+        configurable: true,
+        enumerable: true,
+        get() {
+          searchSummaryReads += 1;
+          return '<p>Heavy summary</p>';
+        },
+      });
+      Object.defineProperty(storedSearchMiss, 'content', {
+        configurable: true,
+        enumerable: true,
+        get() {
+          searchContentReads += 1;
+          return '<p>Heavy body</p>';
+        },
+      });
+      searchEnv.fakeLocation.search = '?q=title:Rust';
+      searchEnv.fakeWindow.dispatch('popstate');
+      expect(
+        Array.from(searchEnv.results.querySelectorAll('article')).map((el) =>
+          el.getAttribute('data-article-id'),
+        ),
+      ).toEqual(['s-hit']);
+      expect(searchSummaryReads).toBe(0);
+      expect(searchContentReads).toBe(0);
+    });
+
+    it('invalidates cached offline search tokens and excerpts when field length/hash changes or private-data-cleared fires', async () => {
+      const env = await bootOfflinePage({
+        pathname: '/search',
+        search: '?q=alpha',
+        articles: [
+          {
+            id: 'cache-art-1',
+            title: 'Alpha Original',
+            summary: '<p>First excerpt body</p>',
+            published_at: Date.now(),
+          },
+        ],
+      });
+
+      expect(
+        env.results.querySelector('article')?.getAttribute('data-article-id'),
+      ).toBe('cache-art-1');
+      expect(env.results.querySelector('article p')?.textContent).toBe(
+        'First excerpt body',
+      );
+
+      // Mutate same-length title (hash change) and different-length summary in-place
+      const stored = env.articleStore.get('admin\u0000cache-art-1') as Record<
+        string,
+        unknown
+      >;
+      stored.title = 'Gamma Original';
+      stored.summary = '<p>Updated excerpt after content mutation</p>';
+
+      env.fakeLocation.search = '?q=alpha';
+      env.fakeWindow.dispatch('popstate');
+      expect(env.results.querySelectorAll('article').length).toBe(0);
+
+      env.fakeLocation.search = '?q=gamma';
+      env.fakeWindow.dispatch('popstate');
+      expect(
+        env.results.querySelector('article')?.getAttribute('data-article-id'),
+      ).toBe('cache-art-1');
+      expect(env.results.querySelector('article p')?.textContent).toBe(
+        'Updated excerpt after content mutation',
+      );
+
+      // Clearing private data drops token & excerpt caches cleanly without breaking subsequent searches
+      env.fakeWindow.dispatch('feed-me-maybe:private-data-cleared');
+      stored.summary = '<p>Fresh excerpt post clear</p>';
+      env.fakeLocation.search = '?q=gamma';
+      env.fakeWindow.dispatch('popstate');
+      expect(
+        env.results.querySelector('article')?.getAttribute('data-article-id'),
+      ).toBe('cache-art-1');
+      expect(env.results.querySelector('article p')?.textContent).toBe(
+        'Fresh excerpt post clear',
+      );
+    });
+
+    it('paginates /search and /recovery in pages of 50 with Show more, preserves focus, and resets count on filter changes', async () => {
+      const now = Date.now();
+      const searchArticles = Array.from({ length: 120 }, (_, i) => ({
+        id: `pg-${String(i).padStart(3, '0')}`,
+        title: `Cache Pagination Story ${i} ${i < 80 ? 'Rust' : 'SQLite'}`,
+        summary: `<p>Excerpt ${i}</p>`,
+        published_at: now - i * 1000,
+      }));
+
+      const searchEnv = await bootOfflinePage({
+        pathname: '/search',
+        search: '?q=Cache',
+        articles: searchArticles,
+      });
+
+      expect(searchEnv.status.textContent).toBe('120 cached matches');
+      expect(searchEnv.results.querySelectorAll('article').length).toBe(50);
+      const showMore1 = searchEnv.results.querySelector(
+        'button[data-action="show-more"]',
+      ) as HTMLButtonElement;
+      expect(showMore1).toBeTruthy();
+      expect(showMore1.textContent).toContain('70 remaining');
+
+      // Clicking Show more expands to 100 cards and preserves focus on Show more
+      showMore1.focus();
+      showMore1.click();
+      expect(searchEnv.results.querySelectorAll('article').length).toBe(100);
+      const showMore2 = searchEnv.results.querySelector(
+        'button[data-action="show-more"]',
+      ) as HTMLButtonElement;
+      expect(showMore2).toBeTruthy();
+      expect(showMore2.textContent).toContain('20 remaining');
+      expect(searchEnv.document.activeElement).toBe(showMore2);
+
+      // Clicking Show more again reveals remaining 20 cards, removes Show more, and focuses first newly revealed card
+      showMore2.click();
+      expect(searchEnv.results.querySelectorAll('article').length).toBe(120);
+      expect(
+        searchEnv.results.querySelector('button[data-action="show-more"]'),
+      ).toBeNull();
+      const firstNewCardLink = searchEnv.results
+        .querySelectorAll('article')[100]
+        ?.querySelector('a');
+      expect(searchEnv.document.activeElement).toBe(firstNewCardLink);
+
+      // Changing query resets visible page count back to 50 while keeping focus on #query
+      searchEnv.query.focus();
+      vi.useFakeTimers();
+      try {
+        searchEnv.query.value = 'Rust';
+        searchEnv.query.dispatchEvent(new searchEnv.LinkedomEvent('input'));
+        vi.advanceTimersByTime(150);
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(searchEnv.status.textContent).toBe('80 cached matches');
+      expect(searchEnv.results.querySelectorAll('article').length).toBe(50);
+      expect(searchEnv.document.activeElement).toBe(searchEnv.query);
+
+      // Recovery pagination: 115 hidden items across 2 feeds and 2 reasons
+      const recoveryArticles = Array.from({ length: 115 }, (_, i) => ({
+        id: `rec-pg-${String(i).padStart(3, '0')}`,
+        title: `Hidden Pagination Story ${i}`,
+        summary: `<p>Hidden excerpt ${i}</p>`,
+        feed_id: i < 70 ? 'feed-a' : 'feed-b',
+        feed_title: i < 70 ? 'Feed A' : 'Feed B',
+        hidden: true,
+        hide_reason: i < 65 ? 'manual_hide' : 'preference_model',
+        state_changed_at: now - i * 1000,
+      }));
+      const recoveryEnv = await bootOfflinePage({
+        pathname: '/recovery',
+        articles: recoveryArticles,
+      });
+
+      expect(recoveryEnv.status.textContent).toBe(
+        '115 cached actionable recovery stories',
+      );
+      expect(recoveryEnv.results.querySelectorAll('article').length).toBe(50);
+      const recShowMore = recoveryEnv.results.querySelector(
+        'button[data-action="show-more"]',
+      ) as HTMLButtonElement;
+      expect(recShowMore).toBeTruthy();
+      recShowMore.focus();
+      recShowMore.click();
+      expect(recoveryEnv.results.querySelectorAll('article').length).toBe(100);
+      expect(recoveryEnv.document.activeElement).toBe(
+        recoveryEnv.results.querySelector('button[data-action="show-more"]'),
+      );
+
+      // Changing feed filter resets visible page count to 50 immediately
+      const recoveryFeed = recoveryEnv.document.getElementById(
+        'recovery-feed',
+      ) as HTMLSelectElement;
+      const feedAOption = recoveryFeed.querySelector(
+        'option[value="feed-a"]',
+      ) as HTMLOptionElement;
+      feedAOption.selected = true;
+      recoveryFeed.dispatchEvent(new recoveryEnv.LinkedomEvent('change'));
+      expect(recoveryEnv.results.querySelectorAll('article').length).toBe(50);
+
+      // Expand again, then clicking a reason filter resets visible page count to 50
+      (
+        recoveryEnv.results.querySelector(
+          'button[data-action="show-more"]',
+        ) as HTMLButtonElement
+      ).click();
+      expect(recoveryEnv.results.querySelectorAll('article').length).toBe(70);
+      const manualBtn = recoveryEnv.document.querySelector(
+        '#recovery-reasons button[data-reason="manual_hide"]',
+      ) as HTMLButtonElement;
+      manualBtn.click();
+      expect(recoveryEnv.results.querySelectorAll('article').length).toBe(50);
+    });
+
+    it('debounces #query and #recovery-query input by 150ms and cancels pending timers on popstate and feed change', async () => {
+      const env = await bootOfflinePage({
+        pathname: '/search',
+        articles: [
+          { id: 'd-rust', title: 'Rust Compiler', published_at: Date.now() },
+          {
+            id: 'd-sqlite',
+            title: 'SQLite Engine',
+            published_at: Date.now() - 1000,
+          },
+        ],
+      });
+
+      env.query.focus();
+      vi.useFakeTimers();
+      try {
+        env.query.value = 'nomatch';
+        env.query.dispatchEvent(new env.LinkedomEvent('input'));
+        // Before 150ms elapses, previous render remains intact
+        vi.advanceTimersByTime(100);
+        expect(env.results.querySelectorAll('article').length).toBe(2);
+
+        // Rapid follow-up keystroke resets the 150ms timer
+        env.query.value = 'sqlite';
+        env.query.dispatchEvent(new env.LinkedomEvent('input'));
+        vi.advanceTimersByTime(100);
+        expect(env.results.querySelectorAll('article').length).toBe(2);
+
+        vi.advanceTimersByTime(50);
+        expect(
+          Array.from(env.results.querySelectorAll('article')).map((el) =>
+            el.getAttribute('data-article-id'),
+          ),
+        ).toEqual(['d-sqlite']);
+        expect(env.document.activeElement).toBe(env.query);
+
+        // Pending input debounce is cancelled when popstate fires
+        env.query.value = 'nomatch';
+        env.query.dispatchEvent(new env.LinkedomEvent('input'));
+        env.fakeLocation.search = '?q=rust';
+        env.fakeWindow.dispatch('popstate');
+        expect(
+          Array.from(env.results.querySelectorAll('article')).map((el) =>
+            el.getAttribute('data-article-id'),
+          ),
+        ).toEqual(['d-rust']);
+        vi.advanceTimersByTime(200);
+        expect(
+          Array.from(env.results.querySelectorAll('article')).map((el) =>
+            el.getAttribute('data-article-id'),
+          ),
+        ).toEqual(['d-rust']);
+      } finally {
+        vi.useRealTimers();
+      }
+
+      // Recovery: #recovery-feed change cancels pending #recovery-query debounce
+      const recEnv = await bootOfflinePage({
+        pathname: '/recovery',
+        articles: [
+          {
+            id: 'r-f1',
+            title: 'Alpha Hidden',
+            feed_id: 'f1',
+            feed_title: 'Feed 1',
+            hidden: true,
+            hide_reason: 'manual_hide',
+            state_changed_at: Date.now(),
+          },
+          {
+            id: 'r-f2',
+            title: 'Beta Hidden',
+            feed_id: 'f2',
+            feed_title: 'Feed 2',
+            hidden: true,
+            hide_reason: 'manual_hide',
+            state_changed_at: Date.now() - 1000,
+          },
+        ],
+      });
+      const recQuery = recEnv.document.getElementById(
+        'recovery-query',
+      ) as HTMLInputElement;
+      const recFeed = recEnv.document.getElementById(
+        'recovery-feed',
+      ) as HTMLSelectElement;
+
+      vi.useFakeTimers();
+      try {
+        recQuery.value = 'Beta';
+        recQuery.dispatchEvent(new recEnv.LinkedomEvent('input'));
+        // Before 150ms, both recovery stories are still rendered
+        vi.advanceTimersByTime(80);
+        expect(recEnv.results.querySelectorAll('article').length).toBe(2);
+
+        // Changing #recovery-feed applies immediately and cancels pending debounce timer
+        const feed2Option = recFeed.querySelector(
+          'option[value="f2"]',
+        ) as HTMLOptionElement;
+        feed2Option.selected = true;
+        recFeed.dispatchEvent(new recEnv.LinkedomEvent('change'));
+        expect(
+          Array.from(recEnv.results.querySelectorAll('article')).map((el) =>
+            el.getAttribute('data-article-id'),
+          ),
+        ).toEqual(['r-f2']);
+
+        // Advancing past original debounce window does not re-render stale state
+        vi.advanceTimersByTime(200);
+        expect(
+          Array.from(recEnv.results.querySelectorAll('article')).map((el) =>
+            el.getAttribute('data-article-id'),
+          ),
+        ).toEqual(['r-f2']);
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 
