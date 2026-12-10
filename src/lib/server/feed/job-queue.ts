@@ -789,10 +789,40 @@ function clampRankingRefreshQueueNotBefore(
   ).run(articleId, settledAt, settledAt, articleId, articleId);
 }
 
+function isManualAiJobPayload(
+  payload?: JobPayload | Record<string, unknown>,
+): boolean {
+  if (!payload || typeof payload !== 'object') return false;
+  const record = payload as Record<string, unknown>;
+  return record.manual === true || record.manual === 1;
+}
+
+function getActiveAiModelScopeForJob(
+  db: DbConnection,
+  payload?: JobPayload | Record<string, unknown>,
+) {
+  if (
+    isManualAiJobPayload(payload) &&
+    'getManualAiModelScope' in aiRuntime &&
+    typeof aiRuntime.getManualAiModelScope === 'function'
+  ) {
+    return aiRuntime.getManualAiModelScope(db);
+  }
+  return getConfiguredAiModelScope(db);
+}
+
+function isManualAiConfiguredForDb(db: DbConnection): boolean {
+  return 'isManualAiConfigured' in aiRuntime &&
+    typeof aiRuntime.isManualAiConfigured === 'function'
+    ? aiRuntime.isManualAiConfigured(db)
+    : isAiProcessingConfigured(db);
+}
+
 function doesCapturedAiFailureMatchCurrentRefresh(
   db: DbConnection,
   articleId: string,
   failedResult?: Record<string, unknown>,
+  payload?: JobPayload | Record<string, unknown>,
 ): boolean {
   if (
     !articleId ||
@@ -810,7 +840,7 @@ function doesCapturedAiFailureMatchCurrentRefresh(
     return false;
   }
   const liveModelScope = serializePromptSnapshotModelScope(
-    getConfiguredAiModelScope(db),
+    getActiveAiModelScopeForJob(db, payload),
   );
   if (capturedModelScope !== liveModelScope) {
     return false;
@@ -1033,9 +1063,24 @@ function settleProcessingJobOutcome(
         db,
         aiArticleId,
         effectiveFailedResult,
+        payload,
       );
       const hasCapturedRequestIdentity =
         effectiveFailedResult?.requestIdentity === true;
+      const hasActiveIdentityUnavailableFailure =
+        effectiveFailedResult?.identityUnavailable === true &&
+        Boolean(
+          db
+            .prepare(
+              `SELECT 1
+               FROM jobs ai_failed
+               JOIN articles a ON a.id = ?
+               WHERE ai_failed.id = ?
+                 AND ${sqlAiIdentityUnavailableFailureActive('ai_failed', 'a', '+a.id')}
+               LIMIT 1`,
+            )
+            .get(aiArticleId, id),
+        );
       const safeAnalysisError =
         redactBoundedSecrets(message.trimStart(), MAX_DIAGNOSTIC_ERROR_LENGTH)
           .replace(/\s+/g, ' ')
@@ -1052,7 +1097,7 @@ function settleProcessingJobOutcome(
         ).run(safeAnalysisError, now, aiArticleId);
       }
       if (
-        appliesToCurrentRefresh &&
+        (appliesToCurrentRefresh || hasActiveIdentityUnavailableFailure) &&
         !message.includes(
           'Article content changed while AI analysis was running',
         )
@@ -1066,7 +1111,10 @@ function settleProcessingJobOutcome(
              AND COALESCE(analysis_error, '') = ''`,
         ).run(safeAnalysisError, aiArticleId);
         recordReadyRefreshFailureWatermark(db, aiArticleId, now);
-      } else if (!appliesToCurrentRefresh) {
+      } else if (
+        !appliesToCurrentRefresh &&
+        !hasActiveIdentityUnavailableFailure
+      ) {
         db.prepare(
           `UPDATE article_ai_metadata
            SET analysis_error = ''
@@ -4091,7 +4139,10 @@ export function queueFallbackScoringAfterTerminalCrawl(
                   AND (
                     (
                       ai_done.status = 'failed'
-                      AND ${sqlAiFailedJobMatchesCurrentRefresh('ai_done', 'a', '+a.id')}
+                      AND (
+                        ${sqlAiFailedJobMatchesCurrentRefresh('ai_done', 'a', '+a.id')}
+                        OR ${sqlAiIdentityUnavailableFailureActive('ai_done', 'a', '+a.id')}
+                      )
                     )
                     OR (
                       ai_done.status = 'completed'
@@ -9343,7 +9394,10 @@ export function getProviderCooldown(
       const mismatchedFp = cooldownFp
         ? cooldownFp !== currentFp
         : Boolean(savedFp && savedFp !== currentFp);
-      if (mismatchedFp && isAiProcessingConfigured(db)) {
+      if (
+        mismatchedFp &&
+        (isAiProcessingConfigured(db) || isManualAiConfiguredForDb(db))
+      ) {
         try {
           if (!db.readonly) {
             db.prepare('DELETE FROM app_settings WHERE key IN (?, ?)').run(
@@ -10897,7 +10951,9 @@ function failOrRetryJob(
         job.type === AI_PROCESS_JOB_TYPE &&
         aiRequestIdentity !== null &&
         aiRequestIdentity.modelScope !==
-          serializePromptSnapshotModelScope(getConfiguredAiModelScope(db));
+          serializePromptSnapshotModelScope(
+            getActiveAiModelScopeForJob(db, job.payload),
+          );
       if (
         !shouldSkipStaleModelCooldown &&
         isAiCooldownJobType(job.type) &&
