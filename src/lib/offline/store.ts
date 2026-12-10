@@ -743,6 +743,29 @@ function mergeArticleWithPrevious(
   };
 }
 
+function applyProtectedOnlineSave<T extends OfflineArticle>(
+  merged: T,
+  key: string,
+  onlineSaveKeys: ReadonlySet<string>,
+  previous?: OfflineArticle,
+): T {
+  if (!onlineSaveKeys.has(key)) {
+    return merged;
+  }
+  const savedAt =
+    typeof merged.saved_at === 'number' && Number.isFinite(merged.saved_at)
+      ? merged.saved_at
+      : typeof previous?.saved_at === 'number' &&
+          Number.isFinite(previous.saved_at)
+        ? previous.saved_at
+        : (merged.saved_at ?? previous?.saved_at);
+  return {
+    ...merged,
+    saved: true,
+    ...(savedAt !== undefined ? { saved_at: savedAt } : {}),
+  };
+}
+
 function resolveSavedWatermarkStamp(
   saved: boolean,
   localOnly: boolean,
@@ -1336,7 +1359,9 @@ function trimArticles(
 
   const strippedKeys = new Set<string>();
   const stripCandidatesInOrder = [
-    ...[...restRecovery].reverse(),
+    ...[...restRecovery]
+      .filter((article) => !protectedBodyKeys.has(article.key))
+      .reverse(),
     ...[...history]
       .filter((article) => !protectedBodyKeys.has(article.key))
       .reverse(),
@@ -2525,12 +2550,17 @@ export async function cacheArticles(
         const incomingRecord = article as OfflineArticle & {
           syncedServerStateAt?: number | null;
         };
-        const mergedBase = mergeArticleWithPrevious(article, previous, {
-          local_only: article.local_only ?? false,
-          ...(incomingRecord.syncedServerStateAt !== undefined
-            ? { syncedServerStateAt: incomingRecord.syncedServerStateAt }
-            : {}),
-        });
+        const mergedBase = applyProtectedOnlineSave(
+          mergeArticleWithPrevious(article, previous, {
+            local_only: article.local_only ?? false,
+            ...(incomingRecord.syncedServerStateAt !== undefined
+              ? { syncedServerStateAt: incomingRecord.syncedServerStateAt }
+              : {}),
+          }),
+          key,
+          onlineSaveKeys,
+          previous,
+        );
         const hasPendingBoost = hasActiveBoostMutation(
           article.id,
           activeByArticleId,
@@ -2897,6 +2927,11 @@ export async function reconcileArticlesWithOfflineState<
   const serverIds = new Set(
     articles.filter((item) => !item.local_only).map((item) => item.id),
   );
+  const incomingSavedIds = new Set(
+    articles
+      .filter((item) => !item.local_only && Boolean(item.saved))
+      .map((item) => item.id),
+  );
   const authoritativeSavedIds = Array.isArray(options.savedArticleIds)
     ? new Set(
         options.savedArticleIds.filter(
@@ -2910,7 +2945,9 @@ export async function reconcileArticlesWithOfflineState<
   const onlineSaveKeys = getProtectedOnlineSaveKeys(scope, {
     snapshotRevision: options.snapshotRevision,
     snapshotAt: options.snapshotAt ?? undefined,
-    incomingIds: knownServerSavedIds,
+    incomingIds: authoritativeSavedIds
+      ? new Set([...incomingSavedIds, ...authoritativeSavedIds])
+      : incomingSavedIds,
   });
 
   const reconciled: T[] = [];
@@ -2921,18 +2958,25 @@ export async function reconcileArticlesWithOfflineState<
     if (article.local_only && options.includeRetainedSaved) {
       continue;
     }
+    const key = scopedKey(scope, article.id);
     const cached = cachedById.get(article.id);
     const preserveRollbackLocalOnly =
       Boolean(cached?.local_only) &&
       typeof options.snapshotAt === 'number' &&
       options.snapshotAt > 0 &&
       (cached?.updatedAt ?? 0) > options.snapshotAt;
-    const resolved = applyPendingIntentFromIndex(
+    const mergedBase = applyProtectedOnlineSave(
       normalizeArticleFlags(
         mergeArticleWithPrevious(article, cached, {
           local_only: Boolean(article.local_only) || preserveRollbackLocalOnly,
         }),
       ),
+      key,
+      onlineSaveKeys,
+      cached,
+    );
+    const resolved = applyPendingIntentFromIndex(
+      mergedBase,
       activeByArticleId,
       defaultHideOnOpen,
     ) as unknown as T;
@@ -4743,17 +4787,22 @@ export async function cacheOfflineSnapshot(
         existingByKey.get(key),
         watermarkEval.incomingWatermark,
       );
-      const mergedBase = mergeArticleWithPrevious(article, previous, {
-        local_only: false,
-        ...(article.saved === undefined &&
-        !hasAuthoritativeSavedList &&
-        previous?.saved !== undefined
-          ? { saved: previous.saved }
-          : {}),
-        ...(syncedStamp !== undefined
-          ? { syncedServerStateAt: syncedStamp }
-          : {}),
-      });
+      const mergedBase = applyProtectedOnlineSave(
+        mergeArticleWithPrevious(article, previous, {
+          local_only: false,
+          ...(article.saved === undefined &&
+          !hasAuthoritativeSavedList &&
+          previous?.saved !== undefined
+            ? { saved: previous.saved }
+            : {}),
+          ...(syncedStamp !== undefined
+            ? { syncedServerStateAt: syncedStamp }
+            : {}),
+        }),
+        key,
+        onlineSaveKeys,
+        previous,
+      );
       const hasPendingBoost = hasActiveBoostMutation(
         article.id,
         activeByArticleId,
