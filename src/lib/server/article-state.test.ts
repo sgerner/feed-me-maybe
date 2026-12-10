@@ -5904,7 +5904,7 @@ describe('article state foundation', () => {
     expect(batchHitHistoryCount.c).toBe(2);
   });
 
-  it('preserves cleared_at when undoing save on history-cleared and legacy unhidden cleared articles and restores cleared articles on unread', async () => {
+  it('preserves cleared_at when undoing save on history-cleared and legacy unhidden cleared articles and preserves cleared hides on unread', async () => {
     const {
       applyArticleState,
       getArticleState,
@@ -6038,7 +6038,9 @@ describe('article state foundation', () => {
         .articles,
     ).toEqual([]);
 
-    // Marking a history-cleared non-rejected article unread restores it to visible unread state
+    // Marking a history-cleared article unread keeps hidden=1 and cleared_at intact
+    const historyClearedBeforeUnread = getArticleState('hc-mark-unread');
+    expect(historyClearedBeforeUnread?.clearedAt).not.toBeNull();
     const unreadHistoryOp = applyArticleState({
       articleIds: ['hc-mark-unread'],
       action: 'unread',
@@ -6046,20 +6048,31 @@ describe('article state foundation', () => {
     expect(getArticleState('hc-mark-unread')).toMatchObject({
       read: false,
       readAt: null,
+      hidden: true,
+      clearedAt: historyClearedBeforeUnread?.clearedAt,
+    });
+    expect(getArticleHideReason('hc-mark-unread', db)).toBe('cleared');
+
+    // Undoing unread restores read=true while keeping hidden=1 and cleared_at
+    undoArticleState(unreadHistoryOp.operationId);
+    expect(getArticleState('hc-mark-unread')).toMatchObject({
+      read: true,
+      hidden: true,
+      clearedAt: historyClearedBeforeUnread?.clearedAt,
+    });
+
+    // Explicitly restoring a history-cleared article unhides it and clears cleared_at
+    applyArticleState({
+      articleIds: ['hc-mark-unread'],
+      action: 'restore',
+    });
+    expect(getArticleState('hc-mark-unread')).toMatchObject({
       hidden: false,
       hiddenAt: null,
       clearedAt: null,
     });
 
-    // Undoing unread restores the cleared state
-    undoArticleState(unreadHistoryOp.operationId);
-    expect(getArticleState('hc-mark-unread')).toMatchObject({
-      read: true,
-      hidden: true,
-    });
-    expect(getArticleState('hc-mark-unread')?.clearedAt).not.toBeNull();
-
-    // Feed-cleared non-rejected article marked unread also restores to visible unread state
+    // Feed-cleared article marked unread also preserves hidden=1 and cleared_at
     insertArticle.run(
       'fc-mark-unread',
       feedId,
@@ -6081,11 +6094,12 @@ describe('article state foundation', () => {
       cleared: 1,
       preservedSaved: 0,
     });
-    expect(getArticleState('fc-mark-unread')).toMatchObject({
+    const feedClearedBeforeUnread = getArticleState('fc-mark-unread');
+    expect(feedClearedBeforeUnread).toMatchObject({
       read: true,
       hidden: true,
     });
-    expect(getArticleState('fc-mark-unread')?.clearedAt).not.toBeNull();
+    expect(feedClearedBeforeUnread?.clearedAt).not.toBeNull();
 
     applyArticleState({
       articleIds: ['fc-mark-unread'],
@@ -6094,42 +6108,9 @@ describe('article state foundation', () => {
     expect(getArticleState('fc-mark-unread')).toMatchObject({
       read: false,
       readAt: null,
-      hidden: false,
-      hiddenAt: null,
-      clearedAt: null,
-    });
-
-    // Cleared rejected article marked unread clears cleared_at and read without unhiding
-    insertArticle.run(
-      'hc-rejected-unread',
-      feedId,
-      'https://history-undo-unread.example/hc-rejected-unread',
-      'Cleared Rejected Unread',
-      1,
-      t0,
-      1,
-      t0 + 1_000,
-      t0 + 2_000,
-      1,
-      t0 + 1_000,
-      t0,
-      t0,
-      t0,
-      t0 + 2_000,
-    );
-    db.prepare(
-      'UPDATE articles SET thumbs_down = 1, rejected = 1 WHERE id = ?',
-    ).run('hc-rejected-unread');
-    applyArticleState({
-      articleIds: ['hc-rejected-unread'],
-      action: 'unread',
-    });
-    expect(getArticleState('hc-rejected-unread')).toMatchObject({
-      read: false,
-      readAt: null,
       hidden: true,
-      rejected: true,
-      clearedAt: null,
+      clearedAt: feedClearedBeforeUnread?.clearedAt,
     });
+    expect(getArticleHideReason('fc-mark-unread', db)).toBe('cleared');
   });
 });
