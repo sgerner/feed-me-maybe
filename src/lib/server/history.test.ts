@@ -739,6 +739,36 @@ describe('reading history query, routes, and offline snapshot', () => {
     expect(pageData.to).toBe('2026-11-16');
     expect(pageData.sort).toBe('oldest');
     expect(pageData.articles.map((a) => a.id)).toEqual(['h-2', 'h-4']);
+
+    // Inverted custom range returns zero articles instead of all-time history
+    const invertedPageData = (await loadHistoryPage({
+      locals: { sessionId: 'sess-1' },
+      url: new URL(
+        'http://localhost/history?range=custom&from=2026-05-10&to=2026-05-01',
+      ),
+    } as unknown as Parameters<typeof loadHistoryPage>[0])) as {
+      articles: Array<{ id: string }>;
+      totalArticles: number;
+      initialHasMore: boolean;
+      invalidCustomRange: boolean;
+      incompleteCustomRange: boolean;
+    };
+    expect(invertedPageData.articles).toEqual([]);
+    expect(invertedPageData.totalArticles).toBe(0);
+    expect(invertedPageData.initialHasMore).toBe(false);
+    expect(invertedPageData.invalidCustomRange).toBe(true);
+    expect(invertedPageData.incompleteCustomRange).toBe(false);
+
+    // Blank custom range reports incompleteCustomRange
+    const blankCustomPageData = (await loadHistoryPage({
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/history?range=custom'),
+    } as unknown as Parameters<typeof loadHistoryPage>[0])) as {
+      invalidCustomRange: boolean;
+      incompleteCustomRange: boolean;
+    };
+    expect(blankCustomPageData.invalidCustomRange).toBe(false);
+    expect(blankCustomPageData.incompleteCustomRange).toBe(true);
   });
 
   it('clears reading history in a transaction while preserving saved stories, unread counts, and row deduplication', async () => {
