@@ -122,9 +122,36 @@ vi.mock('./db', async (importOriginal) => {
     normalizeOfflineScope: (scope: string) => scope.trim(),
     scopedKey: (scope: string, id: string) => `${scope}\u0000${id}`,
     getMetaValue: vi.fn(async (key: string) => workerMocks.meta.get(key)),
+    getMetaValues: vi.fn(
+      async (keys: readonly string[]) =>
+        new Map(keys.map((key) => [key, workerMocks.meta.get(key)])),
+    ),
     putMetaValue: vi.fn(async (key: string, value: string | number) => {
       workerMocks.meta.set(key, value);
     }),
+    putMetaValues: vi.fn(
+      async (entries: ReadonlyArray<readonly [string, string | number]>) => {
+        for (const [key, value] of entries) workerMocks.meta.set(key, value);
+      },
+    ),
+    updateMetaValues: vi.fn(
+      async <T>(
+        readKeys: readonly string[],
+        compute: (values: ReadonlyMap<string, string | number | undefined>) => {
+          writes?: ReadonlyArray<readonly [string, string | number]>;
+          result: T;
+        },
+      ) => {
+        const snapshot = new Map(
+          readKeys.map((key) => [key, workerMocks.meta.get(key)]),
+        );
+        const { writes, result } = compute(snapshot);
+        if (writes) {
+          for (const [key, value] of writes) workerMocks.meta.set(key, value);
+        }
+        return result;
+      },
+    ),
     clearOfflineStores: vi.fn(async () => {
       workerMocks.meta.clear();
       for (const store of workerMocks.stores.values()) store.clear();

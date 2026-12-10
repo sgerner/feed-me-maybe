@@ -244,9 +244,13 @@ export function serverStateWatermarkKey(scope: string): string {
   return `server-state-at:${normalizeOfflineScope(scope)}`;
 }
 
+export type OfflineMetaValue = string | number;
+
+const NO_OFFLINE_DATABASE = Symbol('no-offline-database');
+
 export async function getMetaValue(
   key: string,
-): Promise<string | number | undefined> {
+): Promise<OfflineMetaValue | undefined> {
   return withOfflineDatabase(undefined, async (database) => {
     const transaction = database.transaction('meta', 'readonly');
     const result = await requestResult<OfflineMetaRecord | undefined>(
@@ -257,9 +261,35 @@ export async function getMetaValue(
   });
 }
 
+export async function getMetaValues(
+  keys: readonly string[],
+): Promise<Map<string, OfflineMetaValue | undefined>> {
+  const uniqueKeys = [...new Set(keys)];
+  const empty = new Map<string, OfflineMetaValue | undefined>(
+    uniqueKeys.map((key) => [key, undefined]),
+  );
+  if (uniqueKeys.length === 0) return empty;
+  return withOfflineDatabase(empty, async (database) => {
+    const transaction = database.transaction('meta', 'readonly');
+    const txDone = transactionComplete(transaction);
+    const store = transaction.objectStore('meta');
+    const results = await Promise.all(
+      uniqueKeys.map((key) =>
+        requestResult<OfflineMetaRecord | undefined>(store.get(key)),
+      ),
+    );
+    await txDone;
+    const values = new Map<string, OfflineMetaValue | undefined>();
+    for (let index = 0; index < uniqueKeys.length; index += 1) {
+      values.set(uniqueKeys[index], results[index]?.value);
+    }
+    return values;
+  });
+}
+
 export async function putMetaValue(
   key: string,
-  value: string | number,
+  value: OfflineMetaValue,
 ): Promise<void> {
   await withOfflineDatabase(undefined, async (database) => {
     const transaction = database.transaction('meta', 'readwrite');
@@ -268,6 +298,104 @@ export async function putMetaValue(
       .put({ key, value } satisfies OfflineMetaRecord);
     await transactionComplete(transaction);
   });
+}
+
+export async function putMetaValues(
+  entries: ReadonlyArray<readonly [string, OfflineMetaValue]>,
+): Promise<void> {
+  if (entries.length === 0) return;
+  await withOfflineDatabase(undefined, async (database) => {
+    const transaction = database.transaction('meta', 'readwrite');
+    const store = transaction.objectStore('meta');
+    for (const [key, value] of entries) {
+      store.put({ key, value } satisfies OfflineMetaRecord);
+    }
+    await transactionComplete(transaction);
+  });
+}
+
+export async function updateMetaValues<T>(
+  readKeys: readonly string[],
+  compute: (values: ReadonlyMap<string, OfflineMetaValue | undefined>) => {
+    writes?: ReadonlyArray<readonly [string, OfflineMetaValue]>;
+    result: T;
+  },
+): Promise<T> {
+  const uniqueKeys = [...new Set(readKeys)];
+  const outcome = await withOfflineDatabase<T | typeof NO_OFFLINE_DATABASE>(
+    NO_OFFLINE_DATABASE,
+    async (database) => {
+      const transaction = database.transaction('meta', 'readwrite');
+      const store = transaction.objectStore('meta');
+      const txDone = transactionComplete(transaction);
+      const readValues = new Map<string, OfflineMetaValue | undefined>();
+      let computed:
+        | {
+            writes?: ReadonlyArray<readonly [string, OfflineMetaValue]>;
+            result: T;
+          }
+        | undefined;
+      let computeError: unknown;
+      let hasComputeError = false;
+
+      const runComputeAndWrite = () => {
+        try {
+          computed = compute(readValues);
+          if (computed.writes) {
+            for (const [key, value] of computed.writes) {
+              store.put({ key, value } satisfies OfflineMetaRecord);
+            }
+          }
+        } catch (error) {
+          computeError = error;
+          hasComputeError = true;
+          try {
+            transaction.abort();
+          } catch {
+            // Ignore abort errors if the transaction already settled.
+          }
+        }
+      };
+
+      if (uniqueKeys.length === 0) {
+        runComputeAndWrite();
+      } else {
+        let remaining = uniqueKeys.length;
+        for (const key of uniqueKeys) {
+          const request = store.get(key) as IDBRequest<
+            OfflineMetaRecord | undefined
+          >;
+          request.onsuccess = () => {
+            readValues.set(key, request.result?.value);
+            remaining -= 1;
+            if (remaining === 0) {
+              runComputeAndWrite();
+            }
+          };
+        }
+      }
+
+      try {
+        await txDone;
+      } catch (txError) {
+        if (hasComputeError) {
+          throw computeError;
+        }
+        throw txError;
+      }
+      if (hasComputeError) {
+        throw computeError;
+      }
+      return computed!.result;
+    },
+  );
+  if (outcome === NO_OFFLINE_DATABASE) {
+    const empty = new Map<string, OfflineMetaValue | undefined>(
+      uniqueKeys.map((key) => [key, undefined]),
+    );
+    return compute(empty).result;
+  }
+  return outcome;
 }
 
 export async function clearOfflineStores(): Promise<void> {
