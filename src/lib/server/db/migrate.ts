@@ -2318,6 +2318,29 @@ const migrations: Migration[] = [
       `);
     },
   },
+  {
+    version: 232,
+    name: 'backfill_partial_indexes',
+    apply: (db) => {
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_articles_ai_unread_backfill
+          ON articles(feed_id, fetched_at DESC, id DESC)
+          WHERE cleared_at IS NULL
+            AND read = 0
+            AND hidden = 0
+            AND rejected = 0
+            AND thumbs_down = 0
+            AND saved = 0;
+        CREATE INDEX IF NOT EXISTS idx_articles_jev_feed_backfill
+          ON articles(feed_id, fetched_at DESC, id DESC)
+          WHERE jev_score IS NULL
+            AND cleared_at IS NULL
+            AND hidden = 0
+            AND rejected = 0
+            AND thumbs_down = 0;
+      `);
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {
@@ -2546,6 +2569,12 @@ export function initializeDatabase(): void {
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_articles_search_counts ON articles(read, hidden, rejected, thumbs_down, saved, feed_id, COALESCE(published_at, fetched_at), categories, id) WHERE read = 0',
+  ).run();
+  db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_articles_ai_unread_backfill ON articles(feed_id, fetched_at DESC, id DESC) WHERE cleared_at IS NULL AND read = 0 AND hidden = 0 AND rejected = 0 AND thumbs_down = 0 AND saved = 0',
+  ).run();
+  db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_articles_jev_feed_backfill ON articles(feed_id, fetched_at DESC, id DESC) WHERE jev_score IS NULL AND cleared_at IS NULL AND hidden = 0 AND rejected = 0 AND thumbs_down = 0',
   ).run();
   db.prepare(
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_articles_feed_url_noguid ON articles(feed_id, url, LOWER(TRIM(title))) WHERE guid IS NULL OR guid = ''",

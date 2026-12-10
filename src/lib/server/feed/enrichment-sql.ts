@@ -366,8 +366,8 @@ export function sqlAiFailedJobMatchesCurrentRefresh(
   jobAlias: string,
   articleAlias = 'a',
   activeArticleIdExpr = `+${articleAlias}.id`,
+  activeScopeSql = sqlActiveAiModelScope(),
 ): string {
-  const activeScopeSql = sqlActiveAiModelScope();
   return `(
     COALESCE(
       CASE WHEN json_valid(${jobAlias}.result) = 1
@@ -502,8 +502,8 @@ export function sqlArticleReadyRefreshTerminallyFailed(
   articleAlias = 'a',
   metaAlias = 'am',
   activeArticleIdExpr = `+${articleAlias}.id`,
+  activeScopeSql = sqlActiveAiModelScope(),
 ): string {
-  const activeScopeSql = sqlActiveAiModelScope();
   const metaScopeSql = sqlMetadataModelScope(metaAlias);
   return `(
     ${metaAlias}.analysis_status = 'ready'
@@ -533,6 +533,7 @@ export function sqlArticleReadyRefreshTerminallyFailed(
             'ai_latest_settled',
             articleAlias,
             activeArticleIdExpr,
+            activeScopeSql,
           )}
           AND (
             COALESCE(
@@ -568,7 +569,7 @@ export function sqlArticleReadyRefreshTerminallyFailed(
   )`;
 }
 
-function sqlArticleHasRecentStaleAiUpgrade(
+export function sqlArticleHasRecentStaleAiUpgrade(
   articleAlias = 'a',
   metaAlias = 'am',
   recentCutoffExpr?: string,
@@ -902,6 +903,7 @@ export function sqlArticleAiWaveHeld(
 export function sqlHasPermanentTruncationFailure(
   articleAlias = 'a',
   metaAlias = 'am',
+  activeScopeSql = sqlActiveAiModelScope(),
 ): string {
   return `(
     (
@@ -911,6 +913,7 @@ export function sqlHasPermanentTruncationFailure(
           articleAlias,
           metaAlias,
           `+${articleAlias}.id`,
+          activeScopeSql,
         )}
       )
       AND (
@@ -930,6 +933,7 @@ export function sqlHasPermanentTruncationFailure(
             'trunc',
             articleAlias,
             `+${articleAlias}.id`,
+            activeScopeSql,
           )}
         )
         AND (

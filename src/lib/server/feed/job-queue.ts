@@ -30,9 +30,10 @@ import {
 } from '#lib/server/ai/credentials.ts';
 import {
   canAnalyzeExistingArticle,
+  findIneligiblePendingAiMetadataArticleIds,
   hasInteractiveCrawlUpgrade,
-  settleAllIneligiblePendingAiMetadata,
   settlePendingAiMetadataAsSkipped,
+  settlePendingAiMetadataIfIneligibleForArticles,
 } from '#lib/server/ai/eligibility.ts';
 import {
   hasMatchingPersistedPromptSnapshot,
@@ -47,13 +48,14 @@ import {
 } from '#lib/server/ai/runtime.ts';
 import {
   RECENT_AI_STALE_UPGRADE_WINDOW_MS,
+  sqlActiveAiModelScope,
   sqlAiFailedJobMatchesCurrentRefresh,
   sqlAiIdentityUnavailableFailureActive,
   sqlArticleAiUnsettled,
   sqlArticleAiWaveHeld,
   sqlArticleCrawlUnsettled,
   sqlArticleEligibleForBackgroundAi,
-  sqlArticleHasReadableText,
+  sqlArticleHasRecentStaleAiUpgrade,
   sqlArticleNeedsEligibleCrawl,
   sqlArticleReadyRefreshTerminallyFailed,
   sqlHasPermanentTruncationFailure,
@@ -8260,129 +8262,200 @@ export function enqueueJevBackfill(
   if (limit === 0) return 0;
 
   const db = getDb();
-  if (getRemainingUngatedJevQueueCapacity(db) === 0) return 0;
+  const prelockRemainingCapacity = getRemainingUngatedJevQueueCapacity(db);
+  const prelockBatchSize = Math.min(limit, prelockRemainingCapacity);
+  if (prelockBatchSize === 0) return 0;
 
   const now = options.now ?? Date.now();
   const aiProcessingEnabled = isAiProcessingConfigured();
+  const feedbackRevision = getRankingFeedbackRevision(db);
+  const latestFeedbackAt = getLatestRankingFeedbackTimestamp(db);
+  const failedCooldownCutoff = now - FAILED_JEV_BACKFILL_COOLDOWN_MS;
+
+  const jevTombstoneNotExistsSql = `NOT EXISTS (
+    SELECT 1 FROM jobs j
+    WHERE j.type = 'jev_process'
+      AND CASE WHEN json_valid(j.payload) = 1
+               THEN json_extract(j.payload, '$.articleId')
+          -- Remove column affinity so SQLite can seek the JSON expression index.
+          END = +a.id
+      AND (
+        j.status IN ('queued', 'processing')
+        OR (j.status = 'completed'
+            AND CASE WHEN json_valid(j.payload) = 1
+                     THEN json_extract(j.payload, '$.backfill') END = 1
+            AND CASE WHEN json_valid(j.result) = 1
+                     THEN COALESCE(json_extract(j.result, '$.skipped'), 0)
+                     ELSE 0 END != 1
+            AND CASE WHEN json_valid(j.result) = 1
+                     THEN COALESCE(json_extract(j.result, '$.processed'), 1)
+                     ELSE 1 END != 0
+            AND (
+              ? IS NULL
+              OR COALESCE(j.completed_at, j.created_at, 0) > ?
+              OR (
+                COALESCE(j.completed_at, j.created_at, 0) = ?
+                AND CASE WHEN json_valid(j.result) = 1
+                         THEN CAST(COALESCE(json_extract(j.result, '$.feedbackRevision'), -1) AS INTEGER)
+                         ELSE -1 END >= ?
+                AND CASE WHEN json_valid(j.result) = 1
+                         THEN CAST(COALESCE(json_extract(j.result, '$.feedbackTimestamp'), -1) AS INTEGER)
+                         ELSE -1 END >= ?
+              )
+            ))
+        OR (j.status = 'failed'
+            AND (
+              CASE WHEN json_valid(j.payload) = 1
+                   THEN json_extract(j.payload, '$.backfillRecovery') END = 1
+              OR COALESCE(j.completed_at, j.created_at) > ?
+            ))
+      )
+  )`;
+
+  const backfillRecoveryExpr = `CASE WHEN EXISTS (
+    SELECT 1 FROM jobs j
+    WHERE j.type = 'jev_process'
+      AND CASE WHEN json_valid(j.payload) = 1
+               THEN json_extract(j.payload, '$.articleId') END = +a.id
+      AND j.status = 'failed'
+      AND COALESCE(j.completed_at, j.created_at) <= ?
+  ) THEN 1 ELSE 0 END`;
+
+  const preCandidates = db
+    .prepare(
+      `WITH active_jev_counts AS (
+         SELECT
+           CASE WHEN json_valid(active_jev.payload) = 1
+                THEN json_extract(active_jev.payload, '$.feedId') END AS feed_id,
+           COUNT(*) AS active_count
+         FROM jobs active_jev
+         WHERE active_jev.type = 'jev_process'
+           AND active_jev.status IN ('queued', 'processing')
+           AND CASE WHEN json_valid(active_jev.payload) = 1
+                    THEN json_extract(active_jev.payload, '$.feedId') END IS NOT NULL
+           AND NOT EXISTS (
+             SELECT 1 FROM jobs crawl
+             WHERE crawl.type = 'article_crawl'
+               AND crawl.status IN ('queued', 'processing')
+               AND CASE WHEN json_valid(crawl.payload) = 1
+                        THEN json_extract(crawl.payload, '$.articleId') END =
+                   CASE WHEN json_valid(active_jev.payload) = 1
+                        THEN json_extract(active_jev.payload, '$.articleId') END
+           )
+         GROUP BY feed_id
+       )
+       SELECT id, feed_id, backfill_recovery
+       FROM (
+         SELECT a.id, a.feed_id, a.fetched_at,
+                ${backfillRecoveryExpr} AS backfill_recovery,
+                COALESCE(ajc.active_count, 0) + ROW_NUMBER() OVER (
+                  PARTITION BY a.feed_id
+                  ORDER BY a.fetched_at DESC, a.id DESC
+                ) AS feed_rank
+         FROM feeds f
+         CROSS JOIN articles a INDEXED BY idx_articles_jev_feed_backfill ON a.feed_id = f.id
+         LEFT JOIN active_jev_counts ajc ON ajc.feed_id = a.feed_id
+         WHERE f.enabled = 1
+           AND a.cleared_at IS NULL
+           AND a.jev_score IS NULL
+           AND a.hidden = 0
+           AND a.rejected = 0
+           AND a.thumbs_down = 0
+           AND NOT EXISTS (
+             SELECT 1 FROM ranking_refresh_queue r
+             WHERE r.article_id = a.id
+           )
+           AND NOT ${sqlArticleCrawlUnsettled('a', 'f')}
+           AND (? = 0 OR NOT ${sqlArticleAiWaveHeld('a')})
+           AND ${jevTombstoneNotExistsSql}
+       ) ranked
+       ORDER BY ranked.feed_rank ASC, ranked.fetched_at DESC, ranked.id DESC
+       LIMIT ?`,
+    )
+    .all(
+      failedCooldownCutoff,
+      aiProcessingEnabled ? 1 : 0,
+      latestFeedbackAt,
+      latestFeedbackAt,
+      latestFeedbackAt,
+      feedbackRevision,
+      latestFeedbackAt,
+      failedCooldownCutoff,
+      prelockBatchSize * 2,
+    ) as Array<{
+    id: string;
+    feed_id: string;
+    backfill_recovery: number;
+  }>;
+
+  if (preCandidates.length === 0) return 0;
+
+  const recheckStmt = db.prepare(
+    `SELECT a.id, a.feed_id,
+            ${backfillRecoveryExpr} AS backfill_recovery
+     FROM articles a
+     JOIN feeds f ON f.id = a.feed_id
+     WHERE a.id IN (SELECT value FROM json_each(?))
+       AND f.enabled = 1
+       AND a.cleared_at IS NULL
+       AND a.jev_score IS NULL
+       AND a.hidden = 0
+       AND a.rejected = 0
+       AND a.thumbs_down = 0
+       AND NOT EXISTS (
+         SELECT 1 FROM ranking_refresh_queue r
+         WHERE r.article_id = a.id
+       )
+       AND NOT ${sqlArticleCrawlUnsettled('a', 'f')}
+       AND (? = 0 OR NOT ${sqlArticleAiWaveHeld('a')})
+       AND ${jevTombstoneNotExistsSql}`,
+  );
+  const serializedCandidateIds = JSON.stringify(
+    preCandidates.map((candidate) => candidate.id),
+  );
+
   const enqueueTx = db.transaction(() => {
     const remainingCapacity = getRemainingUngatedJevQueueCapacity(db);
     const batchSize = Math.min(limit, remainingCapacity);
     if (batchSize === 0) return 0;
 
-    const feedbackRevision = getRankingFeedbackRevision(db);
-    const latestFeedbackAt = getLatestRankingFeedbackTimestamp(db);
+    const txFeedbackRevision = getRankingFeedbackRevision(db);
+    const txLatestFeedbackAt =
+      txFeedbackRevision === feedbackRevision
+        ? latestFeedbackAt
+        : getLatestRankingFeedbackTimestamp(db);
 
-    const candidates = db
-      .prepare(
-        `SELECT id, feed_id, backfill_recovery
-         FROM (
-           SELECT a.id, a.feed_id, a.fetched_at,
-                  CASE WHEN EXISTS (
-                    SELECT 1 FROM jobs j
-                    WHERE j.type = 'jev_process'
-                      AND CASE WHEN json_valid(j.payload) = 1
-                               THEN json_extract(j.payload, '$.articleId') END = +a.id
-                      AND j.status = 'failed'
-                      AND COALESCE(j.completed_at, j.created_at) <= ?
-                  ) THEN 1 ELSE 0 END AS backfill_recovery,
-                  (
-                    SELECT COUNT(*) FROM jobs active_jev
-                    WHERE active_jev.type = 'jev_process'
-                      AND active_jev.status IN ('queued', 'processing')
-                      AND CASE WHEN json_valid(active_jev.payload) = 1
-                               THEN json_extract(active_jev.payload, '$.feedId') END = a.feed_id
-                      AND NOT EXISTS (
-                        SELECT 1 FROM jobs crawl
-                        WHERE crawl.type = 'article_crawl'
-                          AND crawl.status IN ('queued', 'processing')
-                          AND CASE WHEN json_valid(crawl.payload) = 1
-                                   THEN json_extract(crawl.payload, '$.articleId') END =
-                              CASE WHEN json_valid(active_jev.payload) = 1
-                                   THEN json_extract(active_jev.payload, '$.articleId') END
-                      )
-                  ) + ROW_NUMBER() OVER (
-                    PARTITION BY a.feed_id
-                    ORDER BY a.fetched_at DESC, a.id DESC
-                  ) AS feed_rank
-           FROM articles a
-           JOIN feeds f ON f.id = a.feed_id
-           WHERE f.enabled = 1
-             AND a.cleared_at IS NULL
-             AND a.jev_score IS NULL
-             AND COALESCE(a.hidden, 0) = 0
-             AND COALESCE(a.rejected, 0) = 0
-             AND COALESCE(a.thumbs_down, 0) = 0
-             AND NOT EXISTS (
-               SELECT 1 FROM ranking_refresh_queue r
-               WHERE r.article_id = a.id
-             )
-             AND NOT ${sqlArticleCrawlUnsettled('a', 'f')}
-             AND (? = 0 OR NOT ${sqlArticleAiWaveHeld('a')})
-             AND NOT EXISTS (
-               SELECT 1 FROM jobs j
-               WHERE j.type = 'jev_process'
-                 AND CASE WHEN json_valid(j.payload) = 1
-                          THEN json_extract(j.payload, '$.articleId')
-                     -- Remove column affinity so SQLite can seek the JSON expression index.
-                     END = +a.id
-                 AND (
-                   j.status IN ('queued', 'processing')
-                   OR (j.status = 'completed'
-                       AND CASE WHEN json_valid(j.payload) = 1
-                                THEN json_extract(j.payload, '$.backfill') END = 1
-                       AND CASE WHEN json_valid(j.result) = 1
-                                THEN COALESCE(json_extract(j.result, '$.skipped'), 0)
-                                ELSE 0 END != 1
-                       AND CASE WHEN json_valid(j.result) = 1
-                                THEN COALESCE(json_extract(j.result, '$.processed'), 1)
-                                ELSE 1 END != 0
-                       AND (
-                         ? IS NULL
-                         OR COALESCE(j.completed_at, j.created_at, 0) > ?
-                         OR (
-                           COALESCE(j.completed_at, j.created_at, 0) = ?
-                           AND CASE WHEN json_valid(j.result) = 1
-                                    THEN CAST(COALESCE(json_extract(j.result, '$.feedbackRevision'), -1) AS INTEGER)
-                                    ELSE -1 END >= ?
-                           AND CASE WHEN json_valid(j.result) = 1
-                                    THEN CAST(COALESCE(json_extract(j.result, '$.feedbackTimestamp'), -1) AS INTEGER)
-                                    ELSE -1 END >= ?
-                         )
-                       ))
-                   OR (j.status = 'failed'
-                       AND (
-                         CASE WHEN json_valid(j.payload) = 1
-                              THEN json_extract(j.payload, '$.backfillRecovery') END = 1
-                         OR COALESCE(j.completed_at, j.created_at) > ?
-                       ))
-                 )
-             )
-         ) ranked
-         ORDER BY ranked.feed_rank ASC, ranked.fetched_at DESC, ranked.id DESC
-         LIMIT ?`,
-      )
-      .all(
-        now - FAILED_JEV_BACKFILL_COOLDOWN_MS,
-        aiProcessingEnabled ? 1 : 0,
-        latestFeedbackAt,
-        latestFeedbackAt,
-        latestFeedbackAt,
-        feedbackRevision,
-        latestFeedbackAt,
-        now - FAILED_JEV_BACKFILL_COOLDOWN_MS,
-        batchSize,
-      ) as Array<{
+    const verifiedRows = recheckStmt.all(
+      failedCooldownCutoff,
+      serializedCandidateIds,
+      aiProcessingEnabled ? 1 : 0,
+      txLatestFeedbackAt,
+      txLatestFeedbackAt,
+      txLatestFeedbackAt,
+      txFeedbackRevision,
+      txLatestFeedbackAt,
+      failedCooldownCutoff,
+    ) as Array<{
       id: string;
       feed_id: string;
       backfill_recovery: number;
     }>;
+    const verifiedById = new Map(verifiedRows.map((row) => [row.id, row]));
 
-    const payloads: JevProcessJobPayload[] = candidates.map((article) => ({
-      articleId: article.id,
-      feedId: article.feed_id,
-      backfill: true,
-      ...(article.backfill_recovery ? { backfillRecovery: true } : {}),
-    }));
+    const payloads: JevProcessJobPayload[] = [];
+    for (const candidate of preCandidates) {
+      if (payloads.length >= batchSize) break;
+      const verified = verifiedById.get(candidate.id);
+      if (!verified) continue;
+      payloads.push({
+        articleId: verified.id,
+        feedId: verified.feed_id,
+        backfill: true,
+        ...(verified.backfill_recovery ? { backfillRecovery: true } : {}),
+      });
+    }
+
+    if (payloads.length === 0) return 0;
 
     return insertQueuedJobsBatch(
       db,
@@ -8541,49 +8614,517 @@ export function enqueueAiBackfill(
   const respectFailureCooldown = options.respectFailureCooldown ?? onlyWhenIdle;
   const db = getDb();
   const now = options.now ?? Date.now();
+  const currentSecretFingerprint = getAiSecretKeyFingerprint();
+  const storedSecretFingerprint = readStoredAiSecretFingerprint(db);
+  const secretFingerprintChanged = Boolean(
+    currentSecretFingerprint &&
+    storedSecretFingerprint &&
+    storedSecretFingerprint !== currentSecretFingerprint,
+  );
+  const needsSecretFingerprintPersist = Boolean(
+    currentSecretFingerprint &&
+    storedSecretFingerprint !== currentSecretFingerprint,
+  );
+
   if (onlyWhenIdle) {
     if (
       countActiveJobsByType(db, AI_PROCESS_JOB_TYPE) > 0 ||
-      getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now) > now
+      (!secretFingerprintChanged &&
+        getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now) > now)
     ) {
       return 0;
     }
-  } else if (
-    getRemainingQueueCapacity(
-      db,
+  }
+  const prelockBatchSize = getRemainingQueueCapacity(
+    db,
+    AI_PROCESS_JOB_TYPE,
+    DEFAULT_AI_QUEUE_CAPACITY,
+    limit,
+  );
+  if (prelockBatchSize === 0) {
+    return 0;
+  }
+
+  const cooldownCutoff = now - FAILED_AI_BACKFILL_COOLDOWN_MS;
+
+  // Run read-only prompt-snapshot and pending-metadata checks outside any write
+  // lock; open short IMMEDIATE transactions only when state actually changes.
+  markTrackedReadyRowsWithChangedPromptsStale(db, now, {
+    wrapWritesInImmediate: true,
+  });
+  const ineligiblePendingIds = findIneligiblePendingAiMetadataArticleIds(
+    now,
+    db,
+  );
+  if (ineligiblePendingIds.length > 0) {
+    db.transaction(() => {
+      settlePendingAiMetadataIfIneligibleForArticles(
+        ineligiblePendingIds,
+        now,
+        db,
+      );
+    }).immediate();
+  }
+
+  const activeScopeExpr = '(SELECT active_model_scope FROM secret_ctx)';
+  const recentStaleCutoffSql = String(
+    Math.floor(now - RECENT_AI_STALE_UPGRADE_WINDOW_MS),
+  );
+  const eligibleStateSql = sqlArticleEligibleForBackgroundAi(
+    'a',
+    'am',
+    recentStaleCutoffSql,
+  );
+  const staleReadyStatusSql = `(
+    am.analysis_status = 'ready'
+    AND (
+      am.processed_at IS NULL
+      OR EXISTS (
+        SELECT 1 FROM jobs c
+        WHERE c.type = 'article_crawl'
+          AND c.status = 'completed'
+          AND CASE WHEN json_valid(c.payload) = 1
+                   THEN json_extract(c.payload, '$.articleId') END = +a.id
+          AND CASE WHEN json_valid(c.result) = 1
+                   THEN json_extract(c.result, '$.upgraded') END = 1
+          AND COALESCE(
+            CASE WHEN json_valid(c.result) = 1
+                 THEN json_extract(c.result, '$.promptUnchanged') END,
+            0
+          ) != 1
+          AND COALESCE(c.completed_at, c.created_at) > am.processed_at
+      )
+    )
+  )`;
+  const metadataCandidateSql = `(
+    (? = 1 AND (
+      am.article_id IS NULL
+      OR am.analysis_status IN ('pending', 'failed', 'skipped')
+      OR ${staleReadyStatusSql}
+    ))
+    OR (? = 0 AND (
+      am.analysis_status = 'pending'
+      OR (
+        ${staleReadyStatusSql}
+        AND (
+          NOT ${sqlArticleReadyRefreshTerminallyFailed('a', 'am', '+a.id', activeScopeExpr)}
+          OR (SELECT secret_changed FROM secret_ctx) = 1
+          OR EXISTS (
+            SELECT 1 FROM jobs ai_ready_secret_mismatch
+            WHERE ai_ready_secret_mismatch.type = 'ai_process'
+              AND ai_ready_secret_mismatch.status = 'failed'
+              AND CASE WHEN json_valid(ai_ready_secret_mismatch.payload) = 1
+                       THEN json_extract(ai_ready_secret_mismatch.payload, '$.articleId') END = +a.id
+              AND NOT ${sqlAiJobMatchesSecretContext('ai_ready_secret_mismatch')}
+          )
+        )
+      )
+      OR (
+        am.article_id IS NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM jobs ai_prior_fail
+          WHERE ai_prior_fail.type = ?
+            AND ai_prior_fail.status = 'failed'
+            AND CASE WHEN json_valid(ai_prior_fail.payload) = 1
+                     THEN json_extract(ai_prior_fail.payload, '$.articleId') END = +a.id
+            AND ${sqlAiJobMatchesSecretContext('ai_prior_fail')}
+            AND (
+              ${sqlAiFailedJobMatchesCurrentRefresh('ai_prior_fail', 'a', '+a.id', activeScopeExpr)}
+              OR ${sqlAiIdentityUnavailableFailureActive('ai_prior_fail', 'a', '+a.id')}
+            )
+        )
+      )
+    ))
+  )`;
+  const aiBackfillRecoverySql = `CASE WHEN (
+    (
+      (
+        am.analysis_status = 'failed'
+        OR ${sqlArticleReadyRefreshTerminallyFailed('a', 'am', '+a.id', activeScopeExpr)}
+      )
+      AND (SELECT secret_changed FROM secret_ctx) = 0
+      AND NOT EXISTS (
+        SELECT 1 FROM jobs j_prev_mismatch
+        WHERE j_prev_mismatch.type = 'ai_process'
+          AND j_prev_mismatch.status = 'failed'
+          AND CASE WHEN json_valid(j_prev_mismatch.payload) = 1
+                   THEN json_extract(j_prev_mismatch.payload, '$.articleId') END = +a.id
+          AND NOT ${sqlAiJobMatchesSecretContext('j_prev_mismatch')}
+      )
+    )
+    OR EXISTS (
+      SELECT 1 FROM jobs j_prev_fail
+      WHERE j_prev_fail.type = ?
+        AND j_prev_fail.status = 'failed'
+        AND CASE WHEN json_valid(j_prev_fail.payload) = 1
+                 THEN json_extract(j_prev_fail.payload, '$.articleId') END = +a.id
+        AND ${sqlAiJobMatchesSecretContext('j_prev_fail')}
+        AND (
+          ${sqlAiFailedJobMatchesCurrentRefresh('j_prev_fail', 'a', '+a.id', activeScopeExpr)}
+          OR ${sqlAiIdentityUnavailableFailureActive('j_prev_fail', 'a', '+a.id')}
+        )
+    )
+  ) THEN 1 ELSE 0 END`;
+  const commonTailFiltersSql = `
+    AND NOT EXISTS (
+      SELECT 1 FROM jobs ai
+      WHERE ai.type = ?
+        AND ai.status IN ('queued', 'processing')
+        AND CASE WHEN json_valid(ai.payload) = 1
+                 THEN json_extract(ai.payload, '$.articleId') END = +a.id
+    )
+    AND (
+      am.article_id IS NOT NULL
+      OR NOT EXISTS (
+        SELECT 1 FROM jobs ai_done
+        WHERE ai_done.type = ?
+          AND ai_done.status = 'completed'
+          AND CASE WHEN json_valid(ai_done.payload) = 1
+                   THEN json_extract(ai_done.payload, '$.articleId') END = +a.id
+          AND COALESCE(
+            CASE WHEN json_valid(ai_done.result) = 1
+                 THEN json_extract(ai_done.result, '$.skipped') END,
+            0
+          ) != 1
+      )
+    )
+    AND NOT ${sqlArticleCrawlUnsettled('a', 'f')}
+    AND NOT ${sqlHasPermanentTruncationFailure('a', 'am', activeScopeExpr)}
+    AND (
+      ? = 0
+      OR (
+        NOT (
+          am.analysis_status = 'failed'
+          AND (SELECT secret_changed FROM secret_ctx) = 0
+          AND COALESCE(am.processed_at, am.created_at, 0) > ?
+          AND NOT EXISTS (
+            SELECT 1 FROM jobs ai_meta_mismatch
+            WHERE ai_meta_mismatch.type = 'ai_process'
+              AND ai_meta_mismatch.status = 'failed'
+              AND CASE WHEN json_valid(ai_meta_mismatch.payload) = 1
+                       THEN json_extract(ai_meta_mismatch.payload, '$.articleId') END = +a.id
+              AND NOT ${sqlAiJobMatchesSecretContext('ai_meta_mismatch')}
+          )
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM jobs ai_fail
+          WHERE ai_fail.type = ?
+            AND ai_fail.status = 'failed'
+            AND CASE WHEN json_valid(ai_fail.payload) = 1
+                     THEN json_extract(ai_fail.payload, '$.articleId') END = +a.id
+            AND ${sqlAiJobMatchesSecretContext('ai_fail')}
+            AND (
+              ${sqlAiFailedJobMatchesCurrentRefresh('ai_fail', 'a', '+a.id', activeScopeExpr)}
+              OR ${sqlAiIdentityUnavailableFailureActive('ai_fail', 'a', '+a.id')}
+            )
+            AND (
+              COALESCE(ai_fail.completed_at, ai_fail.created_at) > ?
+              OR CASE WHEN json_valid(ai_fail.payload) = 1
+                      THEN json_extract(ai_fail.payload, '$.aiBackfillRecovery') END = 1
+            )
+        )
+      )
+    )`;
+
+  const selectCandidates = db.prepare(
+    `WITH secret_ctx(current_fp, secret_changed, active_model_scope) AS (
+       SELECT ?, ?, ${sqlActiveAiModelScope()}
+     )
+     SELECT id, feed_id, title, author, categories, summary, content,
+            hidden, saved, updated_at, metadata_id, metadata_created_at,
+            analysis_status, processed_at, ai_backfill_recovery
+     FROM (
+       SELECT a.id, a.feed_id, a.title, a.author, a.categories,
+              a.summary, a.content, a.hidden, a.saved, a.updated_at, u.fetched_at,
+              am.id AS metadata_id, am.created_at AS metadata_created_at,
+              am.analysis_status, am.processed_at,
+              ${aiBackfillRecoverySql} AS ai_backfill_recovery,
+              u.priority_tier,
+              ROW_NUMBER() OVER (
+                PARTITION BY a.feed_id, u.priority_tier
+                ORDER BY u.fetched_at DESC, u.article_id DESC
+              ) AS feed_rank
+       FROM (
+         SELECT a.id AS article_id, a.feed_id, a.fetched_at, 0 AS priority_tier
+         FROM feeds f
+         CROSS JOIN articles a INDEXED BY idx_articles_ai_unread_backfill ON a.feed_id = f.id
+         WHERE f.enabled = 1
+           AND a.cleared_at IS NULL
+           AND a.read = 0
+           AND a.hidden = 0
+           AND a.rejected = 0
+           AND a.thumbs_down = 0
+           AND a.saved = 0
+         UNION ALL
+         SELECT a.id AS article_id, a.feed_id, a.fetched_at, 0 AS priority_tier
+         FROM articles a
+         JOIN feeds f ON f.id = a.feed_id
+         WHERE a.saved = 1
+           AND a.cleared_at IS NULL
+           AND a.rejected = 0
+           AND a.thumbs_down = 0
+           AND f.enabled = 1
+         UNION ALL
+         SELECT a.id AS article_id, a.feed_id, a.fetched_at, 1 AS priority_tier
+         FROM article_ai_metadata am
+         JOIN articles a ON a.id = am.article_id
+         JOIN feeds f ON f.id = a.feed_id
+         WHERE am.analysis_status = 'ready'
+           AND am.processed_at IS NULL
+           AND a.read = 1
+           AND a.saved = 0
+           AND a.cleared_at IS NULL
+           AND a.rejected = 0
+           AND a.thumbs_down = 0
+           AND f.enabled = 1
+           AND ${sqlArticleHasRecentStaleAiUpgrade('a', 'am', recentStaleCutoffSql, { requireNullProcessedAt: true })}
+         UNION ALL
+         SELECT a.id AS article_id, a.feed_id, a.fetched_at, 1 AS priority_tier
+         FROM (
+           SELECT DISTINCT
+             CASE WHEN json_valid(c_recent.payload) = 1
+                  THEN json_extract(c_recent.payload, '$.articleId') END AS article_id
+           FROM jobs c_recent
+           WHERE c_recent.type = 'article_crawl'
+             AND c_recent.status = 'completed'
+             AND CASE WHEN json_valid(c_recent.result) = 1
+                      THEN json_extract(c_recent.result, '$.upgraded') END = 1
+             AND CASE WHEN json_valid(c_recent.result) = 1
+                      THEN json_extract(c_recent.result, '$.source') END IN ('app_open', 'manual', 'archive')
+             AND COALESCE(c_recent.completed_at, c_recent.created_at) >= ${recentStaleCutoffSql}
+         ) rc
+         JOIN articles a ON a.id = rc.article_id
+         JOIN feeds f ON f.id = a.feed_id
+         JOIN article_ai_metadata am ON am.article_id = a.id
+         WHERE am.analysis_status = 'ready'
+           AND am.processed_at IS NOT NULL
+           AND a.read = 1
+           AND a.saved = 0
+           AND a.cleared_at IS NULL
+           AND a.rejected = 0
+           AND a.thumbs_down = 0
+           AND f.enabled = 1
+           AND ${sqlArticleHasRecentStaleAiUpgrade('a', 'am', recentStaleCutoffSql)}
+       ) u
+       JOIN articles a ON a.id = u.article_id
+       JOIN feeds f ON f.id = a.feed_id
+       LEFT JOIN article_ai_metadata am ON am.article_id = a.id
+       WHERE ${metadataCandidateSql}
+         AND a.id NOT IN (SELECT value FROM json_each(?))
+         ${commonTailFiltersSql}
+         AND (
+           COALESCE(am.analysis_status, '') = 'pending'
+           OR TRIM(COALESCE(a.summary, '')) != ''
+           OR TRIM(COALESCE(a.content, '')) != ''
+         )
+     ) ranked
+     ORDER BY ranked.priority_tier ASC, ranked.feed_rank ASC, ranked.fetched_at DESC, ranked.id DESC
+     LIMIT ?`,
+  );
+
+  const targetCandidateCount = prelockBatchSize * 2;
+  const queryLimit = prelockBatchSize * 4;
+  const seenIds = new Set<string>();
+  const matchedCandidateIds: string[] = [];
+  const matchedCandidateMetaById = new Map<
+    string,
+    {
+      updated_at: number | null;
+      metadata_id: string | null;
+      metadata_created_at: number | null;
+    }
+  >();
+  const pendingToSkipIds: string[] = [];
+  const MAX_AI_BACKFILL_SCAN_PASSES = 10;
+  let passes = 0;
+
+  while (
+    matchedCandidateIds.length < targetCandidateCount &&
+    passes < MAX_AI_BACKFILL_SCAN_PASSES
+  ) {
+    passes += 1;
+    const seenBeforePass = seenIds.size;
+    const serializedSkipIds =
+      seenIds.size > 0 ? JSON.stringify([...seenIds]) : '[]';
+    const candidates = selectCandidates.all(
+      currentSecretFingerprint,
+      secretFingerprintChanged ? 1 : 0,
       AI_PROCESS_JOB_TYPE,
-      DEFAULT_AI_QUEUE_CAPACITY,
-      limit,
-    ) === 0
+      includeFailed ? 1 : 0,
+      includeFailed ? 1 : 0,
+      AI_PROCESS_JOB_TYPE,
+      serializedSkipIds,
+      AI_PROCESS_JOB_TYPE,
+      AI_PROCESS_JOB_TYPE,
+      respectFailureCooldown ? 1 : 0,
+      cooldownCutoff,
+      AI_PROCESS_JOB_TYPE,
+      cooldownCutoff,
+      queryLimit,
+    ) as Array<
+      AiBackfillCandidateRow & {
+        updated_at: number | null;
+        ai_backfill_recovery: number;
+      }
+    >;
+
+    if (candidates.length === 0) break;
+
+    for (const article of candidates) {
+      if (seenIds.has(article.id)) continue;
+      seenIds.add(article.id);
+      if (!hasArticleAnalysisText(article.summary, article.content)) {
+        if (article.analysis_status === 'pending') {
+          pendingToSkipIds.push(article.id);
+        }
+        continue;
+      }
+      if (
+        !canAnalyzeExistingArticle(article.id, {
+          interactive: false,
+          now,
+          db,
+        })
+      ) {
+        if (article.analysis_status === 'pending') {
+          pendingToSkipIds.push(article.id);
+        }
+        continue;
+      }
+      if (
+        article.analysis_status === 'ready' &&
+        article.processed_at != null &&
+        article.metadata_id &&
+        article.metadata_created_at != null &&
+        hasMatchingPersistedPromptSnapshot(db, article.id, {
+          metadataId: article.metadata_id,
+          metadataCreatedAt: article.metadata_created_at,
+          title: article.title,
+          author: article.author,
+          categories: article.categories,
+          summary: article.summary,
+          content: article.content,
+        })
+      ) {
+        continue;
+      }
+      matchedCandidateIds.push(article.id);
+      matchedCandidateMetaById.set(article.id, {
+        updated_at: article.updated_at,
+        metadata_id: article.metadata_id,
+        metadata_created_at: article.metadata_created_at,
+      });
+      if (matchedCandidateIds.length >= targetCandidateCount) break;
+    }
+
+    if (
+      matchedCandidateIds.length >= targetCandidateCount ||
+      candidates.length < queryLimit ||
+      seenIds.size === seenBeforePass
+    ) {
+      break;
+    }
+  }
+
+  if (
+    matchedCandidateIds.length === 0 &&
+    pendingToSkipIds.length === 0 &&
+    !needsSecretFingerprintPersist
   ) {
     return 0;
   }
-  const cooldownCutoff = now - FAILED_AI_BACKFILL_COOLDOWN_MS;
+
+  // Prepare write-phase statements outside the IMMEDIATE lock so SQLite
+  // compilation and planning never hold the write lock.
+  const matchedIdPlaceholders = matchedCandidateIds.map(() => '?').join(', ');
+  const recheckCandidates =
+    matchedCandidateIds.length > 0
+      ? db.prepare(
+          `WITH secret_ctx(current_fp, secret_changed, active_model_scope) AS (
+             SELECT ?, ?, ${sqlActiveAiModelScope()}
+           )
+           SELECT a.id, a.feed_id, a.read, a.hidden, a.saved, a.updated_at,
+                  am.id AS metadata_id, am.created_at AS metadata_created_at,
+                  am.analysis_status, am.processed_at,
+                  ${aiBackfillRecoverySql} AS ai_backfill_recovery
+           FROM articles a
+           JOIN feeds f ON f.id = a.feed_id
+           LEFT JOIN article_ai_metadata am ON am.article_id = a.id
+           WHERE a.id IN (${matchedIdPlaceholders})
+             AND f.enabled = 1
+             AND a.cleared_at IS NULL
+             AND a.rejected = 0
+             AND a.thumbs_down = 0
+             AND ${eligibleStateSql}
+             AND ${metadataCandidateSql}
+             ${commonTailFiltersSql}`,
+        )
+      : null;
+  const recheckArticleBody =
+    matchedCandidateIds.length > 0
+      ? db.prepare(
+          `SELECT title, author, categories, summary, content
+           FROM articles
+           WHERE id = ?`,
+        )
+      : null;
+  const insertQueuedJob =
+    matchedCandidateIds.length > 0 ? prepareQueuedJobInsert(db) : null;
+  const markReadyStale =
+    matchedCandidateIds.length > 0
+      ? db.prepare(
+          `UPDATE article_ai_metadata
+           SET analysis_error = '', processed_at = NULL
+           WHERE article_id = ? AND analysis_status = 'ready'`,
+        )
+      : null;
+  const resetMetadata =
+    matchedCandidateIds.length > 0
+      ? db.prepare(
+          `UPDATE article_ai_metadata
+           SET analysis_status = 'pending', analysis_error = '', processed_at = NULL
+           WHERE article_id = ? AND analysis_status IN ('failed', 'skipped')`,
+        )
+      : null;
+  const clearFailedJobs =
+    matchedCandidateIds.length > 0
+      ? db.prepare(
+          `DELETE FROM jobs
+           WHERE type = ? AND status = 'failed'
+             AND CASE WHEN json_valid(payload) = 1
+                      THEN json_extract(payload, '$.articleId') END = ?`,
+        )
+      : null;
 
   return db
     .transaction(() => {
-      const currentSecretFingerprint = getAiSecretKeyFingerprint();
-      const storedSecretFingerprint = readStoredAiSecretFingerprint(db);
-      const secretFingerprintChanged = Boolean(
-        currentSecretFingerprint &&
-        storedSecretFingerprint &&
-        storedSecretFingerprint !== currentSecretFingerprint,
-      );
       if (secretFingerprintChanged) {
         db.prepare('DELETE FROM app_settings WHERE key IN (?, ?)').run(
           `provider_cooldown_${AI_PROCESS_JOB_TYPE}`,
           AI_COOLDOWN_SECRET_FINGERPRINT_SETTING,
         );
       }
-      if (
-        currentSecretFingerprint &&
-        storedSecretFingerprint !== currentSecretFingerprint
-      ) {
+      if (needsSecretFingerprintPersist) {
         db.prepare(
           `INSERT INTO app_settings (key, value, updated_at)
            VALUES (?, ?, ?)
            ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
         ).run(AI_SECRET_KEY_FINGERPRINT_SETTING, currentSecretFingerprint, now);
+      }
+
+      for (const articleId of pendingToSkipIds) {
+        settlePendingAiMetadataAsSkipped(articleId, now, db);
+      }
+
+      if (
+        matchedCandidateIds.length === 0 ||
+        !recheckCandidates ||
+        !insertQueuedJob ||
+        !markReadyStale ||
+        !resetMetadata ||
+        !clearFailedJobs
+      ) {
+        return 0;
       }
 
       if (
@@ -8604,363 +9145,149 @@ export function enqueueAiBackfill(
       );
       if (batchSize === 0) return 0;
 
-      markTrackedReadyRowsWithChangedPromptsStale(db, now);
-      settleAllIneligiblePendingAiMetadata(now, db);
-
-      const recentStaleCutoffSql = String(
-        Math.floor(now - RECENT_AI_STALE_UPGRADE_WINDOW_MS),
-      );
-      const eligibleStateSql = sqlArticleEligibleForBackgroundAi(
-        'a',
-        'am',
-        recentStaleCutoffSql,
-      );
-      const priorityTierSql = `CASE
-        WHEN (COALESCE(a.hidden, 0) = 0 AND COALESCE(a.read, 0) = 0)
-          OR COALESCE(a.saved, 0) = 1
-        THEN 0
-        ELSE 1
-      END`;
-      const staleReadyStatusSql = `(
-        am.analysis_status = 'ready'
-        AND (
-          am.processed_at IS NULL
-          OR EXISTS (
-            SELECT 1 FROM jobs c
-            WHERE c.type = 'article_crawl'
-              AND c.status = 'completed'
-              AND CASE WHEN json_valid(c.payload) = 1
-                       THEN json_extract(c.payload, '$.articleId') END = +a.id
-              AND CASE WHEN json_valid(c.result) = 1
-                       THEN json_extract(c.result, '$.upgraded') END = 1
-              AND COALESCE(
-                CASE WHEN json_valid(c.result) = 1
-                     THEN json_extract(c.result, '$.promptUnchanged') END,
-                0
-              ) != 1
-              AND COALESCE(c.completed_at, c.created_at) > am.processed_at
-          )
-        )
-      )`;
-      const metadataCandidateSql = `(
-        (? = 1 AND (
-          am.article_id IS NULL
-          OR am.analysis_status IN ('pending', 'failed', 'skipped')
-          OR ${staleReadyStatusSql}
-        ))
-        OR (? = 0 AND (
-          am.analysis_status = 'pending'
-          OR (
-            ${staleReadyStatusSql}
-            AND (
-              NOT ${sqlArticleReadyRefreshTerminallyFailed('a', 'am', '+a.id')}
-              OR (SELECT secret_changed FROM secret_ctx) = 1
-              OR EXISTS (
-                SELECT 1 FROM jobs ai_ready_secret_mismatch
-                WHERE ai_ready_secret_mismatch.type = 'ai_process'
-                  AND ai_ready_secret_mismatch.status = 'failed'
-                  AND CASE WHEN json_valid(ai_ready_secret_mismatch.payload) = 1
-                           THEN json_extract(ai_ready_secret_mismatch.payload, '$.articleId') END = +a.id
-                  AND NOT ${sqlAiJobMatchesSecretContext('ai_ready_secret_mismatch')}
-              )
-            )
-          )
-          OR (
-            am.article_id IS NULL
-            AND NOT EXISTS (
-              SELECT 1 FROM jobs ai_prior_fail
-              WHERE ai_prior_fail.type = ?
-                AND ai_prior_fail.status = 'failed'
-                AND CASE WHEN json_valid(ai_prior_fail.payload) = 1
-                         THEN json_extract(ai_prior_fail.payload, '$.articleId') END = +a.id
-                AND ${sqlAiJobMatchesSecretContext('ai_prior_fail')}
-                AND (
-                  ${sqlAiFailedJobMatchesCurrentRefresh('ai_prior_fail', 'a', '+a.id')}
-                  OR ${sqlAiIdentityUnavailableFailureActive('ai_prior_fail', 'a', '+a.id')}
-                )
-            )
-          )
-        ))
-      )`;
-
-      const selectCandidates = db.prepare(
-        `WITH secret_ctx(current_fp, secret_changed) AS (SELECT ?, ?)
-         SELECT id, feed_id, title, author, categories, summary, content,
-                hidden, saved, metadata_id, metadata_created_at,
-                analysis_status, processed_at, ai_backfill_recovery
-         FROM (
-           SELECT a.id, a.feed_id, a.title, a.author, a.categories,
-                  a.summary, a.content, a.hidden, a.saved, a.fetched_at,
-                  am.id AS metadata_id, am.created_at AS metadata_created_at,
-                  am.analysis_status, am.processed_at,
-                    CASE WHEN (
-                      (
-                        (
-                          am.analysis_status = 'failed'
-                          OR ${sqlArticleReadyRefreshTerminallyFailed('a', 'am', '+a.id')}
-                        )
-                        AND (SELECT secret_changed FROM secret_ctx) = 0
-                        AND NOT EXISTS (
-                          SELECT 1 FROM jobs j_prev_mismatch
-                          WHERE j_prev_mismatch.type = 'ai_process'
-                            AND j_prev_mismatch.status = 'failed'
-                            AND CASE WHEN json_valid(j_prev_mismatch.payload) = 1
-                                     THEN json_extract(j_prev_mismatch.payload, '$.articleId') END = +a.id
-                            AND NOT ${sqlAiJobMatchesSecretContext('j_prev_mismatch')}
-                        )
-                      )
-                      OR EXISTS (
-                        SELECT 1 FROM jobs j_prev_fail
-                        WHERE j_prev_fail.type = ?
-                          AND j_prev_fail.status = 'failed'
-                          AND CASE WHEN json_valid(j_prev_fail.payload) = 1
-                                   THEN json_extract(j_prev_fail.payload, '$.articleId') END = +a.id
-                          AND ${sqlAiJobMatchesSecretContext('j_prev_fail')}
-                          AND (
-                            ${sqlAiFailedJobMatchesCurrentRefresh('j_prev_fail', 'a', '+a.id')}
-                            OR ${sqlAiIdentityUnavailableFailureActive('j_prev_fail', 'a', '+a.id')}
-                          )
-                      )
-                    ) THEN 1 ELSE 0 END AS ai_backfill_recovery,
-                  ${priorityTierSql} AS priority_tier,
-                  ROW_NUMBER() OVER (
-                    PARTITION BY a.feed_id, ${priorityTierSql}
-                    ORDER BY a.fetched_at DESC, a.id DESC
-                  ) AS feed_rank
-           FROM articles a
-           JOIN feeds f ON f.id = a.feed_id
-           LEFT JOIN article_ai_metadata am ON am.article_id = a.id
-           WHERE f.enabled = 1
-             AND a.cleared_at IS NULL
-             AND COALESCE(a.rejected, 0) = 0
-             AND COALESCE(a.thumbs_down, 0) = 0
-             AND ${eligibleStateSql}
-             AND ${metadataCandidateSql}
-             AND a.id NOT IN (SELECT value FROM json_each(?))
-             AND NOT EXISTS (
-               SELECT 1 FROM jobs ai
-               WHERE ai.type = ?
-                 AND ai.status IN ('queued', 'processing')
-                 AND CASE WHEN json_valid(ai.payload) = 1
-                          THEN json_extract(ai.payload, '$.articleId') END = +a.id
-             )
-             AND (
-               am.article_id IS NOT NULL
-               OR NOT EXISTS (
-                 SELECT 1 FROM jobs ai_done
-                 WHERE ai_done.type = ?
-                   AND ai_done.status = 'completed'
-                   AND CASE WHEN json_valid(ai_done.payload) = 1
-                            THEN json_extract(ai_done.payload, '$.articleId') END = +a.id
-                   AND COALESCE(
-                     CASE WHEN json_valid(ai_done.result) = 1
-                          THEN json_extract(ai_done.result, '$.skipped') END,
-                     0
-                   ) != 1
-               )
-             )
-             AND NOT ${sqlArticleCrawlUnsettled('a', 'f')}
-             AND NOT ${sqlHasPermanentTruncationFailure('a', 'am')}
-             AND (
-               ? = 0
-               OR (
-                 NOT (
-                   am.analysis_status = 'failed'
-                   AND (SELECT secret_changed FROM secret_ctx) = 0
-                   AND COALESCE(am.processed_at, am.created_at, 0) > ?
-                   AND NOT EXISTS (
-                     SELECT 1 FROM jobs ai_meta_mismatch
-                     WHERE ai_meta_mismatch.type = 'ai_process'
-                       AND ai_meta_mismatch.status = 'failed'
-                       AND CASE WHEN json_valid(ai_meta_mismatch.payload) = 1
-                                THEN json_extract(ai_meta_mismatch.payload, '$.articleId') END = +a.id
-                       AND NOT ${sqlAiJobMatchesSecretContext('ai_meta_mismatch')}
-                   )
-                 )
-                 AND NOT EXISTS (
-                   SELECT 1 FROM jobs ai_fail
-                   WHERE ai_fail.type = ?
-                     AND ai_fail.status = 'failed'
-                     AND CASE WHEN json_valid(ai_fail.payload) = 1
-                              THEN json_extract(ai_fail.payload, '$.articleId') END = +a.id
-                     AND ${sqlAiJobMatchesSecretContext('ai_fail')}
-                     AND (
-                       ${sqlAiFailedJobMatchesCurrentRefresh('ai_fail', 'a', '+a.id')}
-                       OR ${sqlAiIdentityUnavailableFailureActive('ai_fail', 'a', '+a.id')}
-                     )
-                     AND (
-                       COALESCE(ai_fail.completed_at, ai_fail.created_at) > ?
-                       OR CASE WHEN json_valid(ai_fail.payload) = 1
-                               THEN json_extract(ai_fail.payload, '$.aiBackfillRecovery') END = 1
-                     )
-                 )
-               )
-             )
-             AND CASE
-                   WHEN f.enabled = 1
-                    AND a.cleared_at IS NULL
-                    AND COALESCE(a.rejected, 0) = 0
-                    AND COALESCE(a.thumbs_down, 0) = 0
-                    AND ${eligibleStateSql}
-                    AND (
-                      am.article_id IS NULL
-                      OR am.analysis_status IN ('pending', 'failed', 'skipped')
-                      OR ${staleReadyStatusSql}
-                    )
-                   THEN (
-                     COALESCE(am.analysis_status, '') = 'pending'
-                     OR ${sqlArticleHasReadableText('a')}
-                   )
-                   ELSE 0
-                 END = 1
-         ) ranked
-         ORDER BY ranked.priority_tier ASC, ranked.feed_rank ASC, ranked.fetched_at DESC, ranked.id DESC
-         LIMIT ?`,
-      );
+      const verifiedRows = recheckCandidates.all(
+        currentSecretFingerprint,
+        secretFingerprintChanged ? 1 : 0,
+        AI_PROCESS_JOB_TYPE,
+        ...matchedCandidateIds,
+        includeFailed ? 1 : 0,
+        includeFailed ? 1 : 0,
+        AI_PROCESS_JOB_TYPE,
+        AI_PROCESS_JOB_TYPE,
+        AI_PROCESS_JOB_TYPE,
+        respectFailureCooldown ? 1 : 0,
+        cooldownCutoff,
+        AI_PROCESS_JOB_TYPE,
+        cooldownCutoff,
+      ) as Array<{
+        id: string;
+        feed_id: string;
+        read: number;
+        hidden: number;
+        saved: number;
+        updated_at: number | null;
+        metadata_id: string | null;
+        metadata_created_at: number | null;
+        analysis_status: string | null;
+        processed_at: number | null;
+        ai_backfill_recovery: number;
+      }>;
+      const verifiedById = new Map(verifiedRows.map((row) => [row.id, row]));
 
       let queued = 0;
-      const queryLimit = batchSize * 4;
-      const seenSkipIds = new Set<string>();
-      const MAX_AI_BACKFILL_SCAN_PASSES = 10;
-      let passes = 0;
-      const insertQueuedJob = prepareQueuedJobInsert(db);
-      const markReadyStale = db.prepare(
-        `UPDATE article_ai_metadata
-         SET analysis_error = '', processed_at = NULL
-         WHERE article_id = ? AND analysis_status = 'ready'`,
-      );
-      const resetMetadata = db.prepare(
-        `UPDATE article_ai_metadata
-         SET analysis_status = 'pending', analysis_error = '', processed_at = NULL
-         WHERE article_id = ? AND analysis_status IN ('failed', 'skipped')`,
-      );
-      const clearFailedJobs = db.prepare(
-        `DELETE FROM jobs
-         WHERE type = ? AND status = 'failed'
-           AND CASE WHEN json_valid(payload) = 1
-                    THEN json_extract(payload, '$.articleId') END = ?`,
-      );
+      for (const candidateId of matchedCandidateIds) {
+        if (queued >= batchSize) break;
+        const article = verifiedById.get(candidateId);
+        if (!article) continue;
 
-      while (queued < batchSize && passes < MAX_AI_BACKFILL_SCAN_PASSES) {
-        passes += 1;
-        const skippedBeforePass = seenSkipIds.size;
-        const serializedSkipIds =
-          seenSkipIds.size > 0 ? JSON.stringify([...seenSkipIds]) : '[]';
-        const candidates = selectCandidates.all(
-          currentSecretFingerprint,
-          secretFingerprintChanged ? 1 : 0,
-          AI_PROCESS_JOB_TYPE,
-          includeFailed ? 1 : 0,
-          includeFailed ? 1 : 0,
-          AI_PROCESS_JOB_TYPE,
-          serializedSkipIds,
-          AI_PROCESS_JOB_TYPE,
-          AI_PROCESS_JOB_TYPE,
-          respectFailureCooldown ? 1 : 0,
-          cooldownCutoff,
-          AI_PROCESS_JOB_TYPE,
-          cooldownCutoff,
-          queryLimit,
-        ) as Array<AiBackfillCandidateRow & { ai_backfill_recovery: number }>;
-
-        if (candidates.length === 0) break;
-
-        let settledPendingInPass = 0;
-        let queuedInPass = 0;
-
-        for (const article of candidates) {
-          if (seenSkipIds.has(article.id)) continue;
-          if (!hasArticleAnalysisText(article.summary, article.content)) {
-            seenSkipIds.add(article.id);
+        const prevMeta = matchedCandidateMetaById.get(candidateId);
+        const contentOrMetadataChanged =
+          !prevMeta ||
+          article.updated_at !== prevMeta.updated_at ||
+          (article.analysis_status === 'ready' &&
+            article.processed_at != null &&
+            (article.metadata_id !== prevMeta.metadata_id ||
+              article.metadata_created_at !== prevMeta.metadata_created_at));
+        let refreshedBody: {
+          title: string;
+          author: string | null;
+          categories: string | null;
+          summary: string | null;
+          content: string | null;
+        } | null = null;
+        if (contentOrMetadataChanged && recheckArticleBody) {
+          refreshedBody =
+            (recheckArticleBody.get(article.id) as {
+              title: string;
+              author: string | null;
+              categories: string | null;
+              summary: string | null;
+              content: string | null;
+            } | null) ?? null;
+          if (
+            !refreshedBody ||
+            !hasArticleAnalysisText(
+              refreshedBody.summary,
+              refreshedBody.content,
+            )
+          ) {
             if (article.analysis_status === 'pending') {
-              if (settlePendingAiMetadataAsSkipped(article.id, now, db)) {
-                settledPendingInPass += 1;
-              }
+              settlePendingAiMetadataAsSkipped(article.id, now, db);
             }
             continue;
           }
+        }
+        const needsExtraEligibilityCheck =
+          Boolean(article.hidden) || (Boolean(article.read) && !article.saved);
+        if (
+          needsExtraEligibilityCheck &&
+          !canAnalyzeExistingArticle(article.id, {
+            interactive: false,
+            now,
+            db,
+          })
+        ) {
+          if (article.analysis_status === 'pending') {
+            settlePendingAiMetadataAsSkipped(article.id, now, db);
+          }
+          continue;
+        }
+        const interactiveRefresh =
+          Boolean(article.hidden) &&
+          !article.saved &&
+          hasInteractiveCrawlUpgrade(article.id, db);
+        if (article.analysis_status === 'ready') {
           if (
-            !canAnalyzeExistingArticle(article.id, {
-              interactive: false,
-              now,
-              db,
+            refreshedBody &&
+            article.processed_at != null &&
+            article.metadata_id &&
+            article.metadata_created_at != null &&
+            hasMatchingPersistedPromptSnapshot(db, article.id, {
+              metadataId: article.metadata_id,
+              metadataCreatedAt: article.metadata_created_at,
+              title: refreshedBody.title,
+              author: refreshedBody.author,
+              categories: refreshedBody.categories,
+              summary: refreshedBody.summary,
+              content: refreshedBody.content,
             })
           ) {
-            seenSkipIds.add(article.id);
-            if (article.analysis_status === 'pending') {
-              if (settlePendingAiMetadataAsSkipped(article.id, now, db)) {
-                settledPendingInPass += 1;
-              }
-            }
             continue;
           }
-          const interactiveRefresh =
-            Boolean(article.hidden) &&
-            !article.saved &&
-            hasInteractiveCrawlUpgrade(article.id, db);
-          if (article.analysis_status === 'ready') {
-            if (
-              article.processed_at != null &&
-              article.metadata_id &&
-              article.metadata_created_at != null &&
-              hasMatchingPersistedPromptSnapshot(db, article.id, {
-                metadataId: article.metadata_id,
-                metadataCreatedAt: article.metadata_created_at,
-                title: article.title,
-                author: article.author,
-                categories: article.categories,
-                summary: article.summary,
-                content: article.content,
-              })
-            ) {
-              seenSkipIds.add(article.id);
-              continue;
-            }
-            if (
-              !article.hidden ||
-              (!hasExplicitHide(article.id, db) &&
-                (Boolean(article.saved) || interactiveRefresh))
-            ) {
-              markReadyStale.run(article.id);
-            }
-          }
-          clearFailedJobs.run(AI_PROCESS_JOB_TYPE, article.id);
-          insertQueuedJob({
-            type: AI_PROCESS_JOB_TYPE,
-            payload: {
-              articleId: article.id,
-              feedId: article.feed_id,
-              ...(interactiveRefresh ? { interactive: true } : {}),
-              ...(onlyWhenIdle && article.ai_backfill_recovery
-                ? { aiBackfillRecovery: true }
-                : {}),
-              ...(currentSecretFingerprint
-                ? { secretFingerprint: currentSecretFingerprint }
-                : {}),
-            } satisfies AiProcessJobPayload,
-            maxAttempts: DEFAULT_AI_PROCESS_MAX_ATTEMPTS,
-            now,
-          });
           if (
-            article.analysis_status === 'failed' ||
-            article.analysis_status === 'skipped'
+            !article.hidden ||
+            (!hasExplicitHide(article.id, db) &&
+              (Boolean(article.saved) || interactiveRefresh))
           ) {
-            resetMetadata.run(article.id);
+            markReadyStale.run(article.id);
           }
-          queued += 1;
-          queuedInPass += 1;
-          if (queued >= batchSize) break;
         }
-
-        const newSkipsInPass = seenSkipIds.size - skippedBeforePass;
+        clearFailedJobs.run(AI_PROCESS_JOB_TYPE, article.id);
+        insertQueuedJob({
+          type: AI_PROCESS_JOB_TYPE,
+          payload: {
+            articleId: article.id,
+            feedId: article.feed_id,
+            ...(interactiveRefresh ? { interactive: true } : {}),
+            ...(onlyWhenIdle && article.ai_backfill_recovery
+              ? { aiBackfillRecovery: true }
+              : {}),
+            ...(currentSecretFingerprint
+              ? { secretFingerprint: currentSecretFingerprint }
+              : {}),
+          } satisfies AiProcessJobPayload,
+          maxAttempts: DEFAULT_AI_PROCESS_MAX_ATTEMPTS,
+          now,
+        });
         if (
-          queued >= batchSize ||
-          candidates.length < queryLimit ||
-          settledPendingInPass + queuedInPass + newSkipsInPass === 0
+          article.analysis_status === 'failed' ||
+          article.analysis_status === 'skipped'
         ) {
-          break;
+          resetMetadata.run(article.id);
         }
+        queued += 1;
       }
+
       return queued;
     })
     .immediate();

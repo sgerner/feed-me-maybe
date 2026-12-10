@@ -51,6 +51,7 @@ export type PersistedPromptSnapshot = {
 export type MarkChangedPromptsStaleOptions = {
   articleIds?: readonly string[];
   feedIds?: readonly string[];
+  wrapWritesInImmediate?: boolean;
 };
 
 type VerifiedSnapshotState = {
@@ -846,6 +847,8 @@ export function markTrackedReadyRowsWithChangedPromptsStale(
     ? scope
     : scope?.articleIds;
   const rawFeedIds = isReadonlyStringArray(scope) ? undefined : scope?.feedIds;
+  const wrapWritesInImmediate =
+    !isReadonlyStringArray(scope) && scope?.wrapWritesInImmediate === true;
   const hasArticleFilter = rawArticleIds !== undefined;
   const hasFeedFilter = rawFeedIds !== undefined;
 
@@ -1215,56 +1218,71 @@ export function markTrackedReadyRowsWithChangedPromptsStale(
     }
   }
 
-  let newlyStaleCount = 0;
-  if (staleArticleIds.length > 0) {
-    // Exhausted mid-flight prompt mismatches already settled the last-good row.
-    const result = db
-      .prepare(
-        `UPDATE article_ai_metadata
-       SET analysis_error = '',
-           processed_at = NULL
-       WHERE article_id IN (SELECT value FROM json_each(?))
-         AND analysis_status = 'ready'
-         AND NOT EXISTS (
-           SELECT 1
-           FROM jobs j
-           WHERE j.type = 'ai_process'
-             AND j.status = 'failed'
-             AND instr(j.error_message, 'Article content changed while AI analysis was running') > 0
-             AND CASE WHEN json_valid(j.payload) = 1
-                      THEN j.payload ->> '$.articleId' END = article_ai_metadata.article_id
-             AND COALESCE(j.completed_at, j.created_at) >= article_ai_metadata.processed_at
-             AND COALESCE(
-               (SELECT a.updated_at
-                FROM articles a
-                WHERE a.id = article_ai_metadata.article_id),
-               0
-             ) <= COALESCE(j.completed_at, j.created_at)
-         )`,
-      )
-      .run(JSON.stringify(staleArticleIds));
-    newlyStaleCount = result.changes;
+  if (
+    staleArticleIds.length === 0 &&
+    clearedFailedReadyIds.length === 0 &&
+    deltaOps.length === 0
+  ) {
+    return 0;
   }
 
-  if (clearedFailedReadyIds.length > 0) {
-    const cleared = db
-      .prepare(
-        `UPDATE article_ai_metadata
-         SET analysis_error = ''
+  const applyWrites = (): number => {
+    let newlyStaleCount = 0;
+    if (staleArticleIds.length > 0) {
+      // Exhausted mid-flight prompt mismatches already settled the last-good row.
+      const result = db
+        .prepare(
+          `UPDATE article_ai_metadata
+         SET analysis_error = '',
+             processed_at = NULL
          WHERE article_id IN (SELECT value FROM json_each(?))
            AND analysis_status = 'ready'
-           AND processed_at IS NULL
-           AND COALESCE(analysis_error, '') != ''`,
-      )
-      .run(JSON.stringify(clearedFailedReadyIds));
-    newlyStaleCount += cleared.changes;
-  }
+           AND NOT EXISTS (
+             SELECT 1
+             FROM jobs j
+             WHERE j.type = 'ai_process'
+               AND j.status = 'failed'
+               AND instr(j.error_message, 'Article content changed while AI analysis was running') > 0
+               AND CASE WHEN json_valid(j.payload) = 1
+                        THEN j.payload ->> '$.articleId' END = article_ai_metadata.article_id
+               AND COALESCE(j.completed_at, j.created_at) >= article_ai_metadata.processed_at
+               AND COALESCE(
+                 (SELECT a.updated_at
+                  FROM articles a
+                  WHERE a.id = article_ai_metadata.article_id),
+                 0
+               ) <= COALESCE(j.completed_at, j.created_at)
+           )`,
+        )
+        .run(JSON.stringify(staleArticleIds));
+      newlyStaleCount = result.changes;
+    }
 
-  if (deltaOps.length > 0) {
-    persistDeltaOps(db, state, deltaOps, now);
-  }
+    if (clearedFailedReadyIds.length > 0) {
+      const cleared = db
+        .prepare(
+          `UPDATE article_ai_metadata
+           SET analysis_error = ''
+           WHERE article_id IN (SELECT value FROM json_each(?))
+             AND analysis_status = 'ready'
+             AND processed_at IS NULL
+             AND COALESCE(analysis_error, '') != ''`,
+        )
+        .run(JSON.stringify(clearedFailedReadyIds));
+      newlyStaleCount += cleared.changes;
+    }
 
-  return newlyStaleCount;
+    if (deltaOps.length > 0) {
+      persistDeltaOps(db, state, deltaOps, now);
+    }
+
+    return newlyStaleCount;
+  };
+
+  if (wrapWritesInImmediate && !db.inTransaction) {
+    return db.transaction(applyWrites).immediate();
+  }
+  return applyWrites();
 }
 
 export function clearPersistedPromptSnapshots(db = getDb()): void {
