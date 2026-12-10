@@ -2726,7 +2726,7 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
       const target = mountComponent(StatusPageClient, state);
       await flushUi();
 
-      // 1. Failing feed Retry: in-flight focus, sibling aria-disabled, HTTP 500 retention, HTTP 200 unmount fallback
+      // 1. Failing feed Retry: in-flight focus, concurrent sibling independence, HTTP 500 retention, HTTP 200 unmount fallback
       const failBtn1 = target.querySelector(
         'button[aria-label="Retry Failing Feed Alpha"]',
       ) as HTMLButtonElement;
@@ -2745,14 +2745,12 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
       expect(document.activeElement).toBe(failBtn1);
       expect(failBtn1.getAttribute('aria-busy')).toBe('true');
       expect(failBtn1.getAttribute('aria-disabled')).toBe('true');
-      expect(failBtn2.getAttribute('aria-disabled')).toBe('true');
+      expect(failBtn2.getAttribute('aria-disabled')).toBe('false');
       expect(failBtn2.hasAttribute('disabled')).toBe(false);
 
-      // Duplicate activations on self and sibling are blocked
+      // Duplicate activations on self are blocked while sibling remains interactive
       failBtn1.click();
       expect(pressKey(failBtn1, 'Enter').defaultPrevented).toBe(true);
-      failBtn2.click();
-      expect(pressKey(failBtn2, ' ').defaultPrevented).toBe(true);
       expect(mocks.syncFeed).toHaveBeenCalledTimes(1);
 
       // Simulate HTTP 500 error path (syncFeed returns 'failed', row stays mounted)
