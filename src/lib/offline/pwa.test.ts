@@ -3005,6 +3005,191 @@ describe('offline PWA contract', () => {
         value: 'bob',
       });
     });
+
+    it('serializes reading_checkpoint payloads and recovers stranded HTTP 400 checkpoints once in static/offline.js', async () => {
+      const postedBodies: Array<Record<string, unknown>> = [];
+      const fetchImpl = vi.fn<typeof fetch>(async (_input, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<
+          string,
+          unknown
+        >;
+        postedBodies.push(body);
+        if (body.articleId === 'art-still-invalid') {
+          return Response.json(
+            { error: 'headingId must be a string or null' },
+            { status: 400 },
+          );
+        }
+        if (
+          body.type === 'reading_checkpoint' &&
+          (typeof body.ratio !== 'number' ||
+            !Number.isFinite(body.ratio) ||
+            body.ratio < 0 ||
+            body.ratio > 1)
+        ) {
+          return Response.json(
+            { error: 'ratio must be a number between 0 and 1' },
+            { status: 400 },
+          );
+        }
+        return Response.json({ ok: true });
+      });
+
+      const env = await bootOfflinePage({
+        pathname: '/',
+        onLine: false,
+        scope: 'alice',
+        cookie: 'feed-me-maybe-csrf=valid-csrf',
+        withServiceWorker: false,
+        fetchImpl,
+        articles: [
+          { id: 'art-pending-cp', title: 'Pending Checkpoint Story' },
+          { id: 'art-stranded-cp', title: 'Stranded Checkpoint Story' },
+          { id: 'art-invalid-cp', title: 'Invalid Checkpoint Story' },
+          { id: 'art-still-invalid', title: 'Repeat 400 Checkpoint Story' },
+        ],
+        outbox: [
+          {
+            id: 'mut-pending-cp',
+            idempotencyKey: 'idem-pending-cp',
+            scope: 'alice',
+            articleId: 'art-pending-cp',
+            type: 'reading_checkpoint',
+            checkpoint: {
+              ratio: 0.45,
+              headingId: 'architecture',
+              headingText: 'Architecture',
+              updatedAt: 1700000100000,
+            },
+            dedupeKey: 'alice:art-pending-cp:reading_checkpoint',
+            sequence: 1,
+            queuedAt: 1700000100000,
+            attempts: 0,
+            nextAttemptAt: 0,
+            state: 'pending',
+          },
+          {
+            id: 'mut-stranded-cp',
+            idempotencyKey: 'idem-stranded-cp',
+            scope: 'alice',
+            articleId: 'art-stranded-cp',
+            type: 'reading_checkpoint',
+            checkpoint: {
+              ratio: 0.72,
+              headingId: 'benchmarks',
+              headingText: 'Benchmarks',
+              updatedAt: 1700000200000,
+            },
+            dedupeKey: 'alice:art-stranded-cp:reading_checkpoint',
+            sequence: 2,
+            queuedAt: 1700000200000,
+            attempts: 1,
+            nextAttemptAt: 0,
+            state: 'blocked',
+            blockedStatus: 400,
+            lastError: 'ratio must be a number between 0 and 1',
+          },
+          {
+            id: 'mut-invalid-cp',
+            idempotencyKey: 'idem-invalid-cp',
+            scope: 'alice',
+            articleId: 'art-invalid-cp',
+            type: 'reading_checkpoint',
+            checkpoint: {
+              ratio: 1.5,
+              headingId: null,
+              headingText: null,
+              updatedAt: 1700000300000,
+            },
+            dedupeKey: 'alice:art-invalid-cp:reading_checkpoint',
+            sequence: 3,
+            queuedAt: 1700000300000,
+            attempts: 1,
+            nextAttemptAt: 0,
+            state: 'blocked',
+            blockedStatus: 400,
+            lastError: 'ratio must be a number between 0 and 1',
+          },
+          {
+            id: 'mut-still-invalid',
+            idempotencyKey: 'idem-still-invalid',
+            scope: 'alice',
+            articleId: 'art-still-invalid',
+            type: 'reading_checkpoint',
+            checkpoint: {
+              ratio: 0.5,
+              headingId: null,
+              headingText: null,
+              updatedAt: 1700000400000,
+            },
+            dedupeKey: 'alice:art-still-invalid:reading_checkpoint',
+            sequence: 4,
+            queuedAt: 1700000400000,
+            attempts: 1,
+            nextAttemptAt: 0,
+            state: 'blocked',
+            blockedStatus: 400,
+            lastError: 'ratio must be a number between 0 and 1',
+          },
+        ],
+      });
+
+      env.setOnline(true);
+      await vi.waitFor(() => {
+        expect(postedBodies).toHaveLength(3);
+      });
+      await env.flush();
+
+      expect(postedBodies).toEqual([
+        {
+          articleId: 'art-pending-cp',
+          type: 'reading_checkpoint',
+          queuedAt: 1700000100000,
+          ratio: 0.45,
+          headingId: 'architecture',
+          headingText: 'Architecture',
+          updatedAt: 1700000100000,
+        },
+        {
+          articleId: 'art-stranded-cp',
+          type: 'reading_checkpoint',
+          queuedAt: 1700000200000,
+          ratio: 0.72,
+          headingId: 'benchmarks',
+          headingText: 'Benchmarks',
+          updatedAt: 1700000200000,
+        },
+        {
+          articleId: 'art-still-invalid',
+          type: 'reading_checkpoint',
+          queuedAt: 1700000400000,
+          ratio: 0.5,
+          headingId: null,
+          headingText: null,
+          updatedAt: 1700000400000,
+        },
+      ]);
+
+      // Pending and stranded valid checkpoints drained; invalid and repeat-400 entries stay blocked
+      expect(env.outboxStore.has('mut-pending-cp')).toBe(false);
+      expect(env.outboxStore.has('mut-stranded-cp')).toBe(false);
+      expect(env.outboxStore.get('mut-invalid-cp')).toMatchObject({
+        state: 'blocked',
+        blockedStatus: 400,
+      });
+      expect(env.outboxStore.get('mut-still-invalid')).toMatchObject({
+        state: 'blocked',
+        blockedStatus: 400,
+        recoveredCheckpoint400: true,
+      });
+
+      // A subsequent reconnect must NOT retry the already-recovered repeat-400 entry
+      env.setOnline(false);
+      await env.flush();
+      env.setOnline(true);
+      await env.flush();
+      expect(postedBodies).toHaveLength(3);
+    });
     it('updates category headings, respects sort=newest/oldest, and filters /feeds/[id]?unread=1 in static/offline.js', async () => {
       const catInboxEnv = await bootOfflinePage({
         pathname: '/inbox',

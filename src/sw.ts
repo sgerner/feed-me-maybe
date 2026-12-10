@@ -174,6 +174,59 @@ function buildOfflineArticlePayload(
     explicitly_hidden: explicitHide,
     rejected: Boolean(cached.rejected || cached.thumbs_down),
     archive_url: null,
+    reading_progress_ratio: cached.reading_progress_ratio ?? null,
+    reading_checkpoint_heading_id: cached.reading_checkpoint_heading_id ?? null,
+    reading_checkpoint_heading_text:
+      cached.reading_checkpoint_heading_text ?? null,
+    reading_checkpoint_updated_at: cached.reading_checkpoint_updated_at ?? null,
+  };
+}
+
+function normalizeOfflineCheckpointHeading(
+  value: unknown,
+  maxLength: number,
+): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  return trimmed.slice(0, maxLength);
+}
+
+function buildOfflineReadingCheckpoint(
+  cached: OfflineArticle | CachedArticle,
+): {
+  ratio: number;
+  headingId: string | null;
+  headingText: string | null;
+  updatedAt: number;
+} | null {
+  if (
+    typeof cached.reading_progress_ratio !== 'number' ||
+    !Number.isFinite(cached.reading_progress_ratio)
+  ) {
+    return null;
+  }
+  const ratio =
+    Math.round(
+      Math.min(1, Math.max(0, cached.reading_progress_ratio)) * 10000,
+    ) / 10000;
+  const updatedAt =
+    typeof cached.reading_checkpoint_updated_at === 'number' &&
+    Number.isFinite(cached.reading_checkpoint_updated_at) &&
+    cached.reading_checkpoint_updated_at > 0
+      ? Math.floor(cached.reading_checkpoint_updated_at)
+      : 0;
+  return {
+    ratio,
+    headingId: normalizeOfflineCheckpointHeading(
+      cached.reading_checkpoint_heading_id,
+      200,
+    ),
+    headingText: normalizeOfflineCheckpointHeading(
+      cached.reading_checkpoint_heading_text,
+      240,
+    ),
+    updatedAt,
   };
 }
 
@@ -484,6 +537,9 @@ export function buildOfflineSvelteKitDataResponse(
       uses: { params: ['id'], url: 1 },
     };
   } else if (articleDetailMatch && options.cachedArticle) {
+    const readingCheckpoint = buildOfflineReadingCheckpoint(
+      options.cachedArticle,
+    );
     pageNode = {
       type: 'data',
       data: flattenDevalueData({
@@ -495,6 +551,7 @@ export function buildOfflineSvelteKitDataResponse(
         markedReadOnOpen: false,
         crawlStatus: 'idle',
         offlineFallback: true,
+        ...(readingCheckpoint ? { readingCheckpoint } : {}),
       }),
       uses: { params: ['id'], url: 1 },
     };

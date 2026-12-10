@@ -113,6 +113,7 @@
     subscribeSessionAuth,
   } from '#lib/client/auth.ts';
   import { openUrlInBackgroundTab } from '#lib/client/article-card.ts';
+  import { notifyOutboxChangedEvent } from '#lib/client/mutation-lifecycle.ts';
   import { shouldRecordArticleOpen } from '#lib/client/open-article.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
@@ -1009,6 +1010,7 @@
   function queueOfflineReadingCheckpoint(
     articleId: string,
     checkpoint: OfflineReadingCheckpoint,
+    options: { blockedStatus?: number; lastError?: string } = {},
   ): void {
     const scope = offlineScope();
     const snapshot =
@@ -1019,7 +1021,19 @@
       checkpoint,
       queuedAt: checkpoint.updatedAt,
       ...(snapshot ? { articleSnapshot: snapshot } : {}),
-    }).catch(() => undefined);
+      ...(options.blockedStatus !== undefined
+        ? { blockedStatus: options.blockedStatus }
+        : {}),
+      ...(options.lastError !== undefined
+        ? { lastError: options.lastError }
+        : {}),
+    })
+      .catch(() => undefined)
+      .then(() => {
+        if (options.blockedStatus === 401) {
+          notifyOutboxChangedEvent(scope);
+        }
+      });
   }
 
   function flushReadingCheckpoint(options: { keepalive?: boolean } = {}): void {
@@ -1065,6 +1079,14 @@
             'reading_checkpoint',
             { checkpoint },
           ).catch(() => undefined);
+          return;
+        }
+        if (res.status === 401) {
+          markSessionExpired();
+          queueOfflineReadingCheckpoint(payload.articleId, checkpoint, {
+            blockedStatus: 401,
+            lastError: 'Unauthorized',
+          });
           return;
         }
         if (isTransientHttpStatus(res.status)) {

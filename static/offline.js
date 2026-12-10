@@ -683,6 +683,14 @@
       articleId: mutation.articleId,
       type: mutation.type,
       queuedAt: mutation.queuedAt,
+      ...(mutation.type === 'reading_checkpoint' && mutation.checkpoint
+        ? {
+            ratio: mutation.checkpoint.ratio,
+            headingId: mutation.checkpoint.headingId,
+            headingText: mutation.checkpoint.headingText,
+            updatedAt: mutation.checkpoint.updatedAt,
+          }
+        : {}),
       ...(Array.isArray(mutation.visibleArticleIds) &&
       mutation.visibleArticleIds.length
         ? { visibleArticleIds: mutation.visibleArticleIds }
@@ -1333,17 +1341,42 @@
                   : null,
                 items: (req.result || [])
                   .filter((item) => item.scope === scope)
-                  .map((item) =>
-                    item.state === 'processing' &&
-                    (item.processingAt || 0) + processingLeaseMs <= now
-                      ? {
-                          ...item,
-                          state: /** @type {const} */ ('pending'),
-                          processingAt: undefined,
-                          nextAttemptAt: now,
-                        }
-                      : item,
-                  )
+                  .map((item) => {
+                    if (
+                      item.state === 'processing' &&
+                      (item.processingAt || 0) + processingLeaseMs <= now
+                    ) {
+                      return {
+                        ...item,
+                        state: /** @type {const} */ ('pending'),
+                        processingAt: undefined,
+                        nextAttemptAt: now,
+                      };
+                    }
+                    if (
+                      item.type === 'reading_checkpoint' &&
+                      item.state === 'blocked' &&
+                      item.blockedStatus === 400 &&
+                      !item.recoveredCheckpoint400 &&
+                      item.checkpoint &&
+                      typeof item.checkpoint.ratio === 'number' &&
+                      Number.isFinite(item.checkpoint.ratio) &&
+                      item.checkpoint.ratio >= 0 &&
+                      item.checkpoint.ratio <= 1
+                    ) {
+                      return {
+                        ...item,
+                        attempts: 0,
+                        state: /** @type {const} */ ('pending'),
+                        processingAt: undefined,
+                        nextAttemptAt: now,
+                        lastError: undefined,
+                        blockedStatus: undefined,
+                        recoveredCheckpoint400: true,
+                      };
+                    }
+                    return item;
+                  })
                   .sort(compareMutations),
               };
             };

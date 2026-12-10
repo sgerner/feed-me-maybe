@@ -113,6 +113,7 @@ import {
   replayMutationBatch,
   replayOfflineMutations,
   requeueBlockedMutations,
+  requeueStrandedReadingCheckpoints,
   resetPendingOfflineMutations,
   retryBlockedOfflineMutations,
   type OfflineOutboxChangeDetail,
@@ -3992,5 +3993,123 @@ describe('offline mutation outbox', () => {
       headingText: 'Section 3',
       updatedAt: 3_000,
     });
+  });
+
+  it('recovers previously stranded HTTP 400 reading_checkpoint mutations once during replay while leaving invalid checkpoints blocked', async () => {
+    await activateOfflineUser('alice');
+    const strandedValid = mutation(
+      1,
+      'article-stranded',
+      'reading_checkpoint',
+      {
+        scope: 'alice',
+        state: 'blocked',
+        blockedStatus: 400,
+        lastError: 'ratio must be a number between 0 and 1',
+        checkpoint: {
+          ratio: 0.65,
+          headingId: 'sec-2',
+          headingText: 'Section 2',
+          updatedAt: 2_500,
+        },
+      },
+    );
+    const strandedRepeat400 = mutation(
+      2,
+      'article-repeat-400',
+      'reading_checkpoint',
+      {
+        scope: 'alice',
+        state: 'blocked',
+        blockedStatus: 400,
+        lastError: 'ratio must be a number between 0 and 1',
+        checkpoint: {
+          ratio: 0.4,
+          headingId: null,
+          headingText: null,
+          updatedAt: 2_600,
+        },
+      },
+    );
+    const invalidRatio = mutation(3, 'article-invalid', 'reading_checkpoint', {
+      scope: 'alice',
+      state: 'blocked',
+      blockedStatus: 400,
+      lastError: 'ratio must be a number between 0 and 1',
+      checkpoint: {
+        ratio: Number.NaN,
+        headingId: null,
+        headingText: null,
+        updatedAt: 2_700,
+      },
+    });
+    const nonCheckpoint400 = mutation(4, 'article-save-400', 'save', {
+      scope: 'alice',
+      state: 'blocked',
+      blockedStatus: 400,
+      lastError: 'Invalid request',
+    });
+
+    const requeued = requeueStrandedReadingCheckpoints(
+      [strandedValid, strandedRepeat400, invalidRatio, nonCheckpoint400],
+      5_000,
+    );
+    expect(requeued[0]).toMatchObject({
+      state: 'pending',
+      blockedStatus: undefined,
+      recoveredCheckpoint400: true,
+      nextAttemptAt: 5_000,
+    });
+    expect(requeued[1]).toMatchObject({
+      state: 'pending',
+      blockedStatus: undefined,
+      recoveredCheckpoint400: true,
+    });
+    expect(requeued[2]).toBe(invalidRatio);
+    expect(requeued[3]).toBe(nonCheckpoint400);
+
+    await memory.putRecords('outbox', [
+      strandedValid,
+      strandedRepeat400,
+      invalidRatio,
+      nonCheckpoint400,
+    ]);
+
+    const sentIds: string[] = [];
+    const fetchImpl = vi.fn<typeof fetch>(async (_input, init) => {
+      const payload = JSON.parse(String(init?.body ?? '{}')) as {
+        articleId: string;
+        ratio?: number;
+      };
+      sentIds.push(payload.articleId);
+      if (payload.articleId === 'article-repeat-400') {
+        return Response.json({ error: 'Still invalid' }, { status: 400 });
+      }
+      expect(payload.ratio).toBe(0.65);
+      return Response.json({ ok: true });
+    });
+
+    const firstResult = await replayOfflineMutations('alice', {
+      fetchImpl,
+      now: 10_000,
+    });
+    expect(firstResult.synced).toBe(1);
+    expect(sentIds).toEqual(['article-stranded', 'article-repeat-400']);
+
+    const remainingAfterFirst = await getOfflineMutations('alice');
+    expect(remainingAfterFirst.map((item) => item.articleId)).toEqual([
+      'article-repeat-400',
+      'article-invalid',
+      'article-save-400',
+    ]);
+    expect(remainingAfterFirst[0]).toMatchObject({
+      state: 'blocked',
+      blockedStatus: 400,
+      recoveredCheckpoint400: true,
+    });
+
+    // Second replay must not retry article-repeat-400 again
+    await replayOfflineMutations('alice', { fetchImpl, now: 20_000 });
+    expect(sentIds).toEqual(['article-stranded', 'article-repeat-400']);
   });
 });

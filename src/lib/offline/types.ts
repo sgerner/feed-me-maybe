@@ -225,6 +225,7 @@ export interface OfflineMutation {
   nextAttemptAt: number;
   state: OfflineMutationState;
   blockedStatus?: number;
+  recoveredCheckpoint400?: boolean;
   processingAt?: number;
   lastError?: string;
 }
