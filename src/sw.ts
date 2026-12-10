@@ -14,6 +14,13 @@ import {
 } from '@vite-pwa/workbox-swkit/precaching';
 import { registerRoute } from '@vite-pwa/workbox-swkit/routing';
 import { CacheFirst } from '@vite-pwa/workbox-swkit/strategies';
+import { normalizeCategory } from './lib/category';
+import {
+  parseHistoryDateRange,
+  parseHistorySort,
+  resolveHistoryDateBounds,
+  sanitizeHistoryDateInput,
+} from './lib/history-filters';
 import { getMetaValue } from './lib/offline/db';
 import {
   getOfflineMutations,
@@ -194,16 +201,15 @@ export function buildOfflineSvelteKitDataResponse(
   const feedDetailMatch = /^\/feeds\/([^/]+)$/.exec(routePath);
   const articleDetailMatch = /^\/articles\/([^/]+)$/.exec(routePath);
   const isStreamRoute =
-    routePath === '/' ||
-    routePath === '/inbox' ||
-    routePath === '/saved' ||
-    routePath === '/history';
+    routePath === '/' || routePath === '/inbox' || routePath === '/saved';
+  const isHistoryRoute = routePath === '/history';
   const isSearchRoute = routePath === '/search';
   const isFeedsListRoute = routePath === '/feeds';
   const isDigestRoute = routePath === '/digest';
   const isRecoveryRoute = routePath === '/recovery';
   if (
     !isStreamRoute &&
+    !isHistoryRoute &&
     !isSearchRoute &&
     !isFeedsListRoute &&
     !isDigestRoute &&
@@ -394,6 +400,48 @@ export function buildOfflineSvelteKitDataResponse(
         false,
         true,
       ],
+      uses: { url: 1 },
+    };
+  } else if (isHistoryRoute) {
+    const historyFeedId = url.searchParams.get('feedId')?.trim() || '';
+    const historyCategory = normalizeCategory(url.searchParams.get('category'));
+    const historyRange = parseHistoryDateRange(url.searchParams.get('range'));
+    const historyFrom =
+      historyRange === 'custom'
+        ? sanitizeHistoryDateInput(url.searchParams.get('from'))
+        : '';
+    const historyTo =
+      historyRange === 'custom'
+        ? sanitizeHistoryDateInput(url.searchParams.get('to'))
+        : '';
+    const historySort = parseHistorySort(url.searchParams.get('sort'));
+    const { readAfter, readBefore, invalidCustomRange } =
+      resolveHistoryDateBounds({
+        range: historyRange,
+        from: historyFrom,
+        to: historyTo,
+      });
+    pageNode = {
+      type: 'data',
+      data: flattenDevalueData({
+        articles: [],
+        page: 1,
+        totalPages: 1,
+        totalArticles: 0,
+        initialHasMore: false,
+        nextCursor: null,
+        snapshotAt: 0,
+        feedId: historyFeedId,
+        category: historyCategory,
+        range: historyRange,
+        from: historyFrom,
+        to: historyTo,
+        sort: historySort,
+        readAfter,
+        readBefore,
+        invalidCustomRange,
+        offlineFallback: true,
+      }),
       uses: { url: 1 },
     };
   } else if (isSearchRoute) {

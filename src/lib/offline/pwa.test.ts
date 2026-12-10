@@ -3076,6 +3076,120 @@ describe('offline PWA contract', () => {
         ),
       ).toEqual(['f1-unread-old', 'f1-unread-new']);
     });
+    it('filters and sorts /history by feedId, normalized category, preset/custom date range, and sort=oldest in static/offline.js', async () => {
+      const now = Date.now();
+      const dayMs = 86_400_000;
+      const historyArticles = [
+        {
+          id: 'hist-f1-older',
+          feed_id: 'feed-1',
+          feed_category: '  Systems ',
+          title: 'Feed 1 Older',
+          read: true,
+          read_at: now - 3 * dayMs,
+        },
+        {
+          id: 'hist-f1-newer',
+          feed_id: 'feed-1',
+          feed_category: 'systems',
+          title: 'Feed 1 Newer',
+          read: true,
+          read_at: now - 1 * dayMs,
+        },
+        {
+          id: 'hist-f1-stale',
+          feed_id: 'feed-1',
+          feed_category: 'Systems',
+          title: 'Feed 1 Stale',
+          read: true,
+          read_at: now - 15 * dayMs,
+        },
+        {
+          id: 'hist-f2-sys',
+          feed_id: 'feed-2',
+          feed_category: 'Systems',
+          title: 'Feed 2 Systems',
+          read: true,
+          read_at: now - 2 * dayMs,
+        },
+        {
+          id: 'hist-f1-design',
+          feed_id: 'feed-1',
+          feed_category: 'Design',
+          title: 'Feed 1 Design',
+          read: true,
+          read_at: now - 500,
+        },
+      ];
+
+      const presetOldestEnv = await bootOfflinePage({
+        pathname: '/history',
+        search: '?feedId=feed-1&category=SYSTEMS&range=7d&sort=oldest',
+        articles: historyArticles,
+      });
+      expect(
+        Array.from(presetOldestEnv.results.querySelectorAll('article')).map(
+          (el) => el.getAttribute('data-article-id'),
+        ),
+      ).toEqual(['hist-f1-older', 'hist-f1-newer']);
+
+      const customArticles = [
+        {
+          id: 'hist-apr-28',
+          feed_id: 'feed-1',
+          feed_category: 'Systems',
+          title: 'April 28',
+          read: true,
+          read_at: Date.UTC(2026, 3, 28, 12, 0, 0),
+        },
+        {
+          id: 'hist-may-02',
+          feed_id: 'feed-1',
+          feed_category: 'Systems',
+          title: 'May 2',
+          read: true,
+          read_at: Date.UTC(2026, 4, 2, 12, 0, 0),
+        },
+        {
+          id: 'hist-may-05',
+          feed_id: 'feed-1',
+          feed_category: 'Systems',
+          title: 'May 5',
+          read: true,
+          read_at: Date.UTC(2026, 4, 5, 18, 0, 0),
+        },
+        {
+          id: 'hist-may-12',
+          feed_id: 'feed-1',
+          feed_category: 'Systems',
+          title: 'May 12',
+          read: true,
+          read_at: Date.UTC(2026, 4, 12, 8, 0, 0),
+        },
+      ];
+
+      const customRangeEnv = await bootOfflinePage({
+        pathname: '/history',
+        search: '?range=custom&from=2026-05-01&to=2026-05-10&sort=oldest',
+        articles: customArticles,
+      });
+      expect(
+        Array.from(customRangeEnv.results.querySelectorAll('article')).map(
+          (el) => el.getAttribute('data-article-id'),
+        ),
+      ).toEqual(['hist-may-02', 'hist-may-05']);
+
+      const defaultNewestEnv = await bootOfflinePage({
+        pathname: '/history',
+        search: '?range=custom&from=2026-05-01&to=2026-05-10',
+        articles: customArticles,
+      });
+      expect(
+        Array.from(defaultNewestEnv.results.querySelectorAll('article')).map(
+          (el) => el.getAttribute('data-article-id'),
+        ),
+      ).toEqual(['hist-may-05', 'hist-may-02']);
+    });
     it('prefers live briefings on /digest while serving saved historical snapshots on /digest?signature=... in static/offline.js', async () => {
       const sharedDigests = [
         {

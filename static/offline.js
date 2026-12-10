@@ -6512,6 +6512,126 @@
     }
   }
 
+  const HISTORY_DAY_MS = 86_400_000;
+  const HISTORY_ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+  /**
+   * @param {string | null | undefined} value
+   * @returns {'newest' | 'oldest'}
+   */
+  function parseHistorySortValue(value) {
+    return value === 'oldest' ? 'oldest' : 'newest';
+  }
+
+  /**
+   * @param {string | null | undefined} value
+   * @returns {'all' | 'today' | '7d' | '30d' | 'custom'}
+   */
+  function parseHistoryDateRangeValue(value) {
+    if (
+      value === 'today' ||
+      value === '7d' ||
+      value === '30d' ||
+      value === 'custom'
+    ) {
+      return value;
+    }
+    return 'all';
+  }
+
+  /**
+   * @param {string | null | undefined} value
+   * @returns {string}
+   */
+  function sanitizeHistoryDateInputValue(value) {
+    if (typeof value !== 'string') return '';
+    const trimmed = value.trim();
+    const match = HISTORY_ISO_DATE_RE.exec(trimmed);
+    if (!match) return '';
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    const day = Number(match[3]);
+    const probe = new Date(Date.UTC(year, month - 1, day));
+    if (
+      probe.getUTCFullYear() !== year ||
+      probe.getUTCMonth() !== month - 1 ||
+      probe.getUTCDate() !== day
+    ) {
+      return '';
+    }
+    return trimmed;
+  }
+
+  /**
+   * @param {string | null | undefined} value
+   * @param {boolean} endOfDay
+   * @returns {number | undefined}
+   */
+  function parseHistoryDateInputMsValue(value, endOfDay) {
+    const clean = sanitizeHistoryDateInputValue(value);
+    if (!clean) return undefined;
+    const match = HISTORY_ISO_DATE_RE.exec(clean);
+    if (!match) return undefined;
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    const day = Number(match[3]);
+    return endOfDay
+      ? Date.UTC(year, month - 1, day, 23, 59, 59, 999)
+      : Date.UTC(year, month - 1, day, 0, 0, 0, 0);
+  }
+
+  /**
+   * @param {'all' | 'today' | '7d' | '30d' | 'custom'} range
+   * @param {string} from
+   * @param {string} to
+   * @param {number} now
+   * @returns {{ readAfter?: number; readBefore?: number; invalidCustomRange: boolean }}
+   */
+  function resolveHistoryDateBoundsValue(range, from, to, now) {
+    if (range === 'all') {
+      return { invalidCustomRange: false };
+    }
+    if (range === 'today') {
+      const date = new Date(now);
+      const startOfToday = Date.UTC(
+        date.getUTCFullYear(),
+        date.getUTCMonth(),
+        date.getUTCDate(),
+        0,
+        0,
+        0,
+        0,
+      );
+      return { readAfter: startOfToday, invalidCustomRange: false };
+    }
+    if (range === '7d') {
+      return {
+        readAfter: Math.max(0, now - 7 * HISTORY_DAY_MS),
+        invalidCustomRange: false,
+      };
+    }
+    if (range === '30d') {
+      return {
+        readAfter: Math.max(0, now - 30 * HISTORY_DAY_MS),
+        invalidCustomRange: false,
+      };
+    }
+    const readAfter = parseHistoryDateInputMsValue(from, false);
+    const readBefore = parseHistoryDateInputMsValue(to, true);
+    if (
+      readAfter !== undefined &&
+      readBefore !== undefined &&
+      readAfter > readBefore
+    ) {
+      return { invalidCustomRange: true };
+    }
+    return {
+      ...(readAfter !== undefined ? { readAfter } : {}),
+      ...(readBefore !== undefined ? { readBefore } : {}),
+      invalidCustomRange: false,
+    };
+  }
+
   /**
    * @param {string | null | undefined} value
    * @returns {string}
@@ -9710,9 +9830,32 @@
               renderCurrentRoute,
             );
           } else if (path === '/history') {
+            const historyFeedId = (liveParams.get('feedId') || '').trim();
+            const historyCategoryKey = normalizeCategoryKeyValue(
+              liveParams.get('category'),
+            );
+            const historyRange = parseHistoryDateRangeValue(
+              liveParams.get('range'),
+            );
+            const historyFrom =
+              historyRange === 'custom'
+                ? sanitizeHistoryDateInputValue(liveParams.get('from'))
+                : '';
+            const historyTo =
+              historyRange === 'custom'
+                ? sanitizeHistoryDateInputValue(liveParams.get('to'))
+                : '';
+            const historySort = parseHistorySortValue(liveParams.get('sort'));
+            const historyBounds = resolveHistoryDateBoundsValue(
+              historyRange,
+              historyFrom,
+              historyTo,
+              Date.now(),
+            );
+            const historyDir = historySort === 'oldest' ? 1 : -1;
             const historyItems = orderedStream
-              .filter(
-                (article) =>
+              .filter((article) => {
+                if (!(
                   Boolean(article.read) &&
                   article.cleared_at == null &&
                   !article.thumbs_down &&
@@ -9723,22 +9866,59 @@
                       article.hide_reason === 'hide_on_open',
                     ) &&
                       article.hide_reason !== 'manual_hide' &&
-                      article.hide_reason !== 'preference_model')),
-              )
-              .sort(
-                (left, right) =>
-                  (right.read_at ||
-                    right.updated_at ||
-                    right.fetched_at ||
-                    right.updatedAt ||
-                    0) -
-                    (left.read_at ||
-                      left.updated_at ||
-                      left.fetched_at ||
-                      left.updatedAt ||
-                      0) ||
-                  String(right.id || '').localeCompare(String(left.id || '')),
-              );
+                      article.hide_reason !== 'preference_model'))
+                )) {
+                  return false;
+                }
+                if (historyFeedId && article.feed_id !== historyFeedId) {
+                  return false;
+                }
+                if (
+                  historyCategoryKey &&
+                  normalizeCategoryKeyValue(article.feed_category) !==
+                    historyCategoryKey
+                ) {
+                  return false;
+                }
+                const readTs =
+                  article.read_at ||
+                  article.updated_at ||
+                  article.fetched_at ||
+                  article.updatedAt ||
+                  0;
+                if (
+                  historyBounds.readAfter !== undefined &&
+                  readTs < historyBounds.readAfter
+                ) {
+                  return false;
+                }
+                if (
+                  historyBounds.readBefore !== undefined &&
+                  readTs > historyBounds.readBefore
+                ) {
+                  return false;
+                }
+                return true;
+              })
+              .sort((left, right) => {
+                const leftRead =
+                  left.read_at ||
+                  left.updated_at ||
+                  left.fetched_at ||
+                  left.updatedAt ||
+                  0;
+                const rightRead =
+                  right.read_at ||
+                  right.updated_at ||
+                  right.fetched_at ||
+                  right.updatedAt ||
+                  0;
+                return (
+                  (leftRead - rightRead) * historyDir ||
+                  String(left.id || '').localeCompare(String(right.id || '')) *
+                    historyDir
+                );
+              });
             renderArticles(historyItems, database, scope, renderCurrentRoute);
           } else if (path === '/recovery') {
             renderRecoveryView();

@@ -404,6 +404,121 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
     }
   });
 
+  it('serializes /history/__data.json offline fallback filter contract with default newest sort and date bounds', async () => {
+    const fixedNow = Date.UTC(2026, 4, 15, 12, 0, 0);
+    vi.spyOn(Date, 'now').mockReturnValue(fixedNow);
+
+    const defaultRes = buildOfflineSvelteKitDataResponse(
+      new URL('https://reader.example.com/history/__data.json'),
+      { scope: 'reader' },
+    );
+    expect(defaultRes?.status).toBe(200);
+    const defaultJson = (await defaultRes!.json()) as {
+      nodes: [null, { type: string; data: unknown[] }];
+    };
+    expect(devalue.unflatten(defaultJson.nodes[1].data)).toEqual({
+      articles: [],
+      page: 1,
+      totalPages: 1,
+      totalArticles: 0,
+      initialHasMore: false,
+      nextCursor: null,
+      snapshotAt: 0,
+      feedId: '',
+      category: '',
+      range: 'all',
+      from: '',
+      to: '',
+      sort: 'newest',
+      invalidCustomRange: false,
+      offlineFallback: true,
+    });
+
+    const filteredRes = buildOfflineSvelteKitDataResponse(
+      new URL(
+        'https://reader.example.com/history/__data.json?feedId=%20feed-1%20&category=%20Systems%20&range=7d&sort=oldest',
+      ),
+      { scope: 'reader' },
+    );
+    const filteredJson = (await filteredRes!.json()) as {
+      nodes: [null, { type: string; data: unknown[] }];
+    };
+    expect(devalue.unflatten(filteredJson.nodes[1].data)).toEqual({
+      articles: [],
+      page: 1,
+      totalPages: 1,
+      totalArticles: 0,
+      initialHasMore: false,
+      nextCursor: null,
+      snapshotAt: 0,
+      feedId: 'feed-1',
+      category: 'Systems',
+      range: '7d',
+      from: '',
+      to: '',
+      sort: 'oldest',
+      readAfter: fixedNow - 7 * 86_400_000,
+      invalidCustomRange: false,
+      offlineFallback: true,
+    });
+
+    const customRes = buildOfflineSvelteKitDataResponse(
+      new URL(
+        'https://reader.example.com/history/__data.json?range=custom&from=2026-05-01&to=2026-05-10&sort=oldest',
+      ),
+      { scope: 'reader' },
+    );
+    const customJson = (await customRes!.json()) as {
+      nodes: [null, { type: string; data: unknown[] }];
+    };
+    expect(devalue.unflatten(customJson.nodes[1].data)).toEqual({
+      articles: [],
+      page: 1,
+      totalPages: 1,
+      totalArticles: 0,
+      initialHasMore: false,
+      nextCursor: null,
+      snapshotAt: 0,
+      feedId: '',
+      category: '',
+      range: 'custom',
+      from: '2026-05-01',
+      to: '2026-05-10',
+      sort: 'oldest',
+      readAfter: Date.UTC(2026, 4, 1, 0, 0, 0, 0),
+      readBefore: Date.UTC(2026, 4, 10, 23, 59, 59, 999),
+      invalidCustomRange: false,
+      offlineFallback: true,
+    });
+
+    const invalidCustomRes = buildOfflineSvelteKitDataResponse(
+      new URL(
+        'https://reader.example.com/history/__data.json?range=custom&from=2026-05-12&to=2026-05-01',
+      ),
+      { scope: 'reader' },
+    );
+    const invalidCustomJson = (await invalidCustomRes!.json()) as {
+      nodes: [null, { type: string; data: unknown[] }];
+    };
+    expect(devalue.unflatten(invalidCustomJson.nodes[1].data)).toEqual({
+      articles: [],
+      page: 1,
+      totalPages: 1,
+      totalArticles: 0,
+      initialHasMore: false,
+      nextCursor: null,
+      snapshotAt: 0,
+      feedId: '',
+      category: '',
+      range: 'custom',
+      from: '2026-05-12',
+      to: '2026-05-01',
+      sort: 'newest',
+      invalidCustomRange: true,
+      offlineFallback: true,
+    });
+  });
+
   it('leaves HTTP 401 responses untouched and reads layout summary from meta on network failure', async () => {
     const dataRoute = workerMocks.routes.find((entry) =>
       entry.match({

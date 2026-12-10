@@ -34,7 +34,11 @@
     shouldIgnoreStaleOfflineFallback,
     type OfflineArticle,
   } from '#lib/offline/index.ts';
-  import { addToast } from '#lib/stores/toast.svelte.ts';
+  import {
+    addToast,
+    getToasts,
+    removeToast,
+  } from '#lib/stores/toast.svelte.ts';
   import {
     SHELL_FEED_STATE_CONTEXT_KEY,
     type ShellFeedStateContext,
@@ -117,11 +121,14 @@
     ),
   );
   let privateDataCleared = $state(false);
+  let liveSnapshotUrlSearch = $state(
+    untrack(() => (!initialIsFallback ? pageStore.url.search : '')),
+  );
   let lastLoadedArticles: HistoryArticle[] | null = null;
   let lastFilterSignature = '';
-  let didInitialFallbackPass = false;
   let historyHydrationSeq = 0;
   const reconciledRemovedIds = new SvelteSet<string>();
+  const OFFLINE_SHELF_TOAST = 'Showing your saved offline reading shelf';
 
   let isOffline = $state(
     typeof navigator !== 'undefined' && navigator.onLine === false,
@@ -144,7 +151,10 @@
   const offlineScope = $derived(shellFeedState?.getUserId() || userId);
 
   const useFallbackUrlParams = $derived(
-    isFallbackData && !hasLiveHistorySnapshot && !privateDataCleared,
+    isFallbackData &&
+      !privateDataCleared &&
+      (!hasLiveHistorySnapshot ||
+        pageStore.url.search !== liveSnapshotUrlSearch),
   );
   const currentFeedId = $derived(
     typeof data.feedId === 'string'
@@ -388,6 +398,21 @@
     });
   }
 
+  function showOfflineShelfToast(): void {
+    if (getToasts().some((toast) => toast.message === OFFLINE_SHELF_TOAST)) {
+      return;
+    }
+    addToast(OFFLINE_SHELF_TOAST, 'info');
+  }
+
+  function clearOfflineShelfToast(): void {
+    for (const toast of [...getToasts()]) {
+      if (toast.message === OFFLINE_SHELF_TOAST) {
+        removeToast(toast.id);
+      }
+    }
+  }
+
   function rehydrateCachedHistory(scope: string): void {
     const seq = ++historyHydrationSeq;
     void getCachedHistoryArticles(scope, 50)
@@ -402,6 +427,9 @@
         const filtered = filterAndSortOfflineHistory(cached);
         articles = filtered;
         baseHistoryCount = filtered.length;
+        if (filtered.length > 0 && (isFallbackData || isOffline)) {
+          showOfflineShelfToast();
+        }
       })
       .catch(() => undefined);
   }
@@ -461,7 +489,8 @@
     if (!isFallbackData) {
       privateDataCleared = false;
       historyHydrationSeq += 1;
-      didInitialFallbackPass = false;
+      clearOfflineShelfToast();
+      liveSnapshotUrlSearch = pageStore.url.search;
       const nextRevision = data.snapshotRevision;
       if (
         viewChanged ||
@@ -498,21 +527,48 @@
     }
 
     resetSnapshotState();
-    if ((didInitialFallbackPass || viewChanged) && !privateDataCleared) {
+    if (!privateDataCleared) {
       rehydrateCachedHistory(offlineScope);
     }
-    didInitialFallbackPass = true;
   });
 
   $effect(() =>
     subscribePrivateDataCleared(() => {
       privateDataCleared = true;
       historyHydrationSeq += 1;
-      didInitialFallbackPass = false;
+      clearOfflineShelfToast();
       resetSnapshotState({ clearLastLoaded: true });
       confirmingClear = false;
     }),
   );
+
+  $effect(() => {
+    if (
+      typeof window === 'undefined' ||
+      privateDataCleared ||
+      !isFallbackData ||
+      hasLiveHistorySnapshot
+    ) {
+      return;
+    }
+
+    const scope = offlineScope;
+    const onOfflineArticlesChanged = () => {
+      if (privateDataCleared || hasLiveHistorySnapshot) return;
+      rehydrateCachedHistory(scope);
+    };
+
+    window.addEventListener(
+      OFFLINE_ARTICLES_CHANGED_EVENT,
+      onOfflineArticlesChanged,
+    );
+    return () => {
+      window.removeEventListener(
+        OFFLINE_ARTICLES_CHANGED_EVENT,
+        onOfflineArticlesChanged,
+      );
+    };
+  });
 
   $effect(() => {
     if (
@@ -868,7 +924,7 @@
       {/each}
     </select>
 
-    <div class="feed-sort-tabs" role="group" aria-label="Date range">
+    <div class="feed-sort-tabs flex-wrap" role="group" aria-label="Date range">
       {#each HISTORY_DATE_RANGE_OPTIONS as option (option.value)}
         <button
           type="button"
@@ -966,6 +1022,7 @@
       initialNextCursor={activeNextCursor}
       totalPages={activeTotalPages}
       historyOnly
+      allowOfflineFallback={false}
       hasLiveSnapshot={hasLiveHistorySnapshot}
       isOfflineFallback={isFallbackData && !hasLiveHistorySnapshot}
       onSnapshotCountDelta={applySnapshotCountDelta}

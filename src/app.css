@@ -1725,9 +1725,11 @@ main::-webkit-scrollbar-thumb,
 /* ── Feed Sort & Filter Tabs ── */
 .feed-sort-tabs {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: stretch;
   gap: 0.25rem;
   min-width: 0;
+  max-width: 100%;
   border-bottom: 1px solid
     color-mix(in oklch, var(--color-surface-100) 10%, transparent);
 }

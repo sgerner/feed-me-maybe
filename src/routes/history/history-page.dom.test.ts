@@ -1126,4 +1126,230 @@ describe('/history +page.svelte pagination, offline shelf fallback, sign-out cle
     flushSync();
     expect(clearTrigger.disabled).toBe(true);
   });
+
+  it('preserves active filters on initial offline mount, online-to-offline filter changes, and OFFLINE_ARTICLES_CHANGED_EVENT without reverting to unfiltered newest-first cache', async () => {
+    const now = Date.now();
+    const dayMs = 86_400_000;
+    await cacheHistoryArticles('reader', [
+      {
+        id: 'hist-feed1-old',
+        url: 'https://example.com/f1-old',
+        title: 'Feed 1 Older Recent Story',
+        feed_id: 'feed-1',
+        feed_title: 'Feed One',
+        feed_category: 'Systems',
+        feed_enabled: true,
+        read: true,
+        read_at: now - 3 * dayMs,
+        hidden: false,
+      },
+      {
+        id: 'hist-feed1-new',
+        url: 'https://example.com/f1-new',
+        title: 'Feed 1 Newer Recent Story',
+        feed_id: 'feed-1',
+        feed_title: 'Feed One',
+        feed_category: 'Systems',
+        feed_enabled: true,
+        read: true,
+        read_at: now - 1 * dayMs,
+        hidden: false,
+      },
+      {
+        id: 'hist-feed1-too-old',
+        url: 'https://example.com/f1-too-old',
+        title: 'Feed 1 Too Old Story',
+        feed_id: 'feed-1',
+        feed_title: 'Feed One',
+        feed_category: 'Systems',
+        feed_enabled: true,
+        read: true,
+        read_at: now - 20 * dayMs,
+        hidden: false,
+      },
+      {
+        id: 'hist-feed2-new',
+        url: 'https://example.com/f2-new',
+        title: 'Feed 2 Other Story',
+        feed_id: 'feed-2',
+        feed_title: 'Feed Two',
+        feed_category: 'Design',
+        feed_enabled: true,
+        read: true,
+        read_at: now - 1_000,
+        hidden: false,
+      },
+    ]);
+
+    // 1. Cold initial offline mount with filtered URL + fallback payload
+    vi.stubGlobal('navigator', { onLine: false });
+    pageState.page.url = new URL(
+      'http://localhost/history?feedId=feed-1&range=7d&sort=oldest',
+    );
+    pageState.page.data = {
+      ...pageState.page.data,
+      sessionId: 'offline',
+      offlineFallback: true,
+    };
+
+    mounted = mount(HistoryPage, {
+      target: mainEl,
+      props: {
+        data: {
+          articles: [],
+          page: 1,
+          totalPages: 1,
+          totalArticles: 0,
+          initialHasMore: false,
+          nextCursor: null,
+          snapshotAt: 0,
+          feedId: 'feed-1',
+          category: '',
+          range: '7d',
+          from: '',
+          to: '',
+          sort: 'oldest',
+          readAfter: now - 7 * dayMs,
+          invalidCustomRange: false,
+          offlineFallback: true,
+        },
+      },
+    });
+    flushSync();
+
+    await vi.waitFor(() => {
+      const renderedIds = Array.from(
+        env.container.querySelectorAll<HTMLElement>('[data-article-id]'),
+      ).map((el) => el.dataset.articleId);
+      expect(renderedIds).toEqual(['hist-feed1-old', 'hist-feed1-new']);
+    });
+    expect(env.container.textContent).toContain('2 read stories.');
+    expect(env.container.textContent).not.toContain('Feed 1 Too Old Story');
+    expect(env.container.textContent).not.toContain('Feed 2 Other Story');
+
+    // 2. OFFLINE_ARTICLES_CHANGED_EVENT re-applies filterAndSortOfflineHistory (not unfiltered newest-first)
+    await cacheHistoryArticles('reader', [
+      {
+        id: 'hist-feed1-mid',
+        url: 'https://example.com/f1-mid',
+        title: 'Feed 1 Middle Recent Story',
+        feed_id: 'feed-1',
+        feed_title: 'Feed One',
+        feed_category: 'Systems',
+        feed_enabled: true,
+        read: true,
+        read_at: now - 2 * dayMs,
+        hidden: false,
+      },
+      {
+        id: 'hist-feed2-latest',
+        url: 'https://example.com/f2-latest',
+        title: 'Feed 2 Brand New Story',
+        feed_id: 'feed-2',
+        feed_title: 'Feed Two',
+        feed_category: 'Design',
+        feed_enabled: true,
+        read: true,
+        read_at: now - 500,
+        hidden: false,
+      },
+    ]);
+    env.window.dispatchEvent(
+      new env.window.Event('feed-me-maybe:offline-articles-changed'),
+    );
+    flushSync();
+
+    await vi.waitFor(() => {
+      const renderedIds = Array.from(
+        env.container.querySelectorAll<HTMLElement>('[data-article-id]'),
+      ).map((el) => el.dataset.articleId);
+      expect(renderedIds).toEqual([
+        'hist-feed1-old',
+        'hist-feed1-mid',
+        'hist-feed1-new',
+      ]);
+    });
+    expect(env.container.textContent).toContain('3 read stories.');
+    expect(env.container.textContent).not.toContain('Feed 2 Brand New Story');
+
+    await unmount(mounted);
+    mounted = null;
+    mainEl.innerHTML = '';
+
+    // 3. Online-to-offline filter transition discards stale online snapshot and hydrates filtered cache
+    vi.stubGlobal('navigator', { onLine: true });
+    pageState.page.url = new URL('http://localhost/history');
+    pageState.page.data = {
+      ...pageState.page.data,
+      sessionId: 'sess-1',
+      offlineFallback: false,
+    };
+
+    const reactiveData = createReactiveBox({
+      articles: [
+        {
+          id: 'online-stale-story',
+          url: 'https://example.com/online-stale',
+          title: 'Stale Online Story',
+          feed_id: 'feed-2',
+          feed_title: 'Feed Two',
+          feed_category: 'Design',
+          feed_enabled: true,
+          read: true,
+          read_at: now - 100,
+          hidden: false,
+        },
+      ] as OfflineArticle[],
+      page: 1,
+      totalPages: 1,
+      totalArticles: 1,
+      initialHasMore: false,
+      nextCursor: null as string | null,
+      snapshotAt: now,
+      snapshotRevision: 1,
+      offlineFallback: false,
+    });
+
+    mounted = mount(HistoryPage, {
+      target: mainEl,
+      props: {
+        get data() {
+          return reactiveData.current;
+        },
+      },
+    });
+    flushSync();
+    expect(env.container.textContent).toContain('Stale Online Story');
+
+    // User loses connectivity and changes filters to feed-1 + 7d + oldest
+    vi.stubGlobal('navigator', { onLine: false });
+    pageState.page.url = new URL(
+      'http://localhost/history?feedId=feed-1&range=7d&sort=oldest',
+    );
+    reactiveData.current = {
+      articles: [],
+      page: 1,
+      totalPages: 1,
+      totalArticles: 0,
+      initialHasMore: false,
+      nextCursor: null,
+      snapshotAt: 0,
+      snapshotRevision: 0,
+      offlineFallback: true,
+    };
+    flushSync();
+
+    await vi.waitFor(() => {
+      const renderedIds = Array.from(
+        env.container.querySelectorAll<HTMLElement>('[data-article-id]'),
+      ).map((el) => el.dataset.articleId);
+      expect(renderedIds).toEqual([
+        'hist-feed1-old',
+        'hist-feed1-mid',
+        'hist-feed1-new',
+      ]);
+    });
+    expect(env.container.textContent).not.toContain('Stale Online Story');
+    expect(env.container.textContent).toContain('3 read stories.');
+  });
 });
