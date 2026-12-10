@@ -17,6 +17,33 @@ export const DEFAULT_OFFLINE_LIMITS = {
   articleBodyBytes: 12 * 1024 * 1024,
 } as const;
 
+export const OFFLINE_ARTICLE_IMAGE_CACHE_NAME =
+  'feed-me-maybe-article-images-v1';
+export const OFFLINE_ARTICLE_IMAGE_MAX_ENTRIES = 150;
+
+export interface OfflineStorageEstimate {
+  usageBytes: number | null;
+  quotaBytes: number | null;
+}
+
+export interface OfflineStorageSummary {
+  articleCount: number;
+  unreadArticleCount: number;
+  savedArticleCount: number;
+  digestCount: number;
+  imageCount: number | null;
+  lastSnapshotAt: number | null;
+  pendingOutboxCount: number;
+  storageEstimate: OfflineStorageEstimate | null;
+  limits: {
+    articles: number;
+    savedArticles: number;
+    digests: number;
+    images: number;
+    articleBodyBytes: number;
+  };
+}
+
 export type OfflineMutationType =
   | 'open'
   | 'read'

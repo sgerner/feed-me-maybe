@@ -82,6 +82,7 @@ import {
   cacheHistoryArticles,
   cacheOfflineSnapshot,
   cacheSavedArticles,
+  clearOfflineCache,
   clearOfflinePrivateData,
   getCachedArticles,
   getCachedDigests,
@@ -89,6 +90,7 @@ import {
   getCachedHistoryArticles,
   getCachedSavedArticles,
   getOfflineGlobalSettings,
+  getOfflineStorageSummary,
   getProtectedSavedState,
   persistOfflineGlobalSettings,
   reconcileCachedFeed,
@@ -5989,5 +5991,459 @@ describe('offline article cache', () => {
       reading_checkpoint_heading_text: 'New heading',
       reading_checkpoint_updated_at: 6_000,
     });
+  });
+
+  it('reports cached counts, limits, last snapshot time, pending outbox, image count, and storage estimate in getOfflineStorageSummary', async () => {
+    const { enqueueOfflineMutation } = await import('./outbox');
+    await activateOfflineUser('reader');
+    const snapshotAt = 1_750_000_000_000;
+    await cacheOfflineSnapshot('reader', {
+      snapshotAt,
+      articles: [
+        {
+          id: 'unread-1',
+          url: 'https://example.com/u1',
+          title: 'Unread 1',
+          read: false,
+        },
+        {
+          id: 'read-1',
+          url: 'https://example.com/r1',
+          title: 'Read 1',
+          read: true,
+        },
+      ],
+      savedArticles: [
+        {
+          id: 'saved-1',
+          url: 'https://example.com/s1',
+          title: 'Saved 1',
+          saved: true,
+          read: true,
+        },
+      ],
+      digests: [
+        {
+          id: 'digest-1',
+          generatedAt: snapshotAt,
+          payload: { ok: true },
+        },
+      ],
+    });
+    await enqueueOfflineMutation('reader', {
+      articleId: 'unread-1',
+      type: 'save',
+    });
+
+    const originalCaches = globalThis.caches;
+    const originalNavigator = globalThis.navigator;
+    try {
+      Object.defineProperty(globalThis, 'caches', {
+        configurable: true,
+        value: {
+          keys: vi.fn(async () => ['feed-me-maybe-article-images-v1']),
+          open: vi.fn(async () => ({
+            keys: vi.fn(async () => [
+              new Request('https://cdn.example.net/a.jpg'),
+              new Request('https://cdn.example.net/b.jpg'),
+            ]),
+          })),
+        },
+      });
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        value: {
+          onLine: true,
+          storage: {
+            estimate: vi.fn(async () => ({
+              usage: 9_850_000,
+              quota: 500_000_000,
+            })),
+          },
+        },
+      });
+
+      const summary = await getOfflineStorageSummary('reader');
+      expect(summary).toEqual({
+        articleCount: 3,
+        unreadArticleCount: 1,
+        savedArticleCount: 2,
+        digestCount: 1,
+        imageCount: 2,
+        lastSnapshotAt: snapshotAt,
+        pendingOutboxCount: 1,
+        storageEstimate: {
+          usageBytes: 9_850_000,
+          quotaBytes: 500_000_000,
+        },
+        limits: {
+          articles: 150,
+          savedArticles: 100,
+          digests: 8,
+          images: 150,
+          articleBodyBytes: 12 * 1024 * 1024,
+        },
+      });
+
+      // Gracefully omits imageCount and storageEstimate when unsupported
+      Object.defineProperty(globalThis, 'caches', {
+        configurable: true,
+        value: undefined,
+      });
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        value: { onLine: true },
+      });
+      const restricted = await getOfflineStorageSummary('reader');
+      expect(restricted.imageCount).toBeNull();
+      expect(restricted.storageEstimate).toBeNull();
+    } finally {
+      Object.defineProperty(globalThis, 'caches', {
+        configurable: true,
+        value: originalCaches,
+      });
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        value: originalNavigator,
+      });
+    }
+  });
+
+  it('clears scoped articles, digests, snapshot metadata, and image cache without signing out or deleting pending outbox mutations', async () => {
+    const { enqueueOfflineMutation } = await import('./outbox');
+    await activateOfflineUser('reader');
+    const snapshotAt = 1_750_000_123_000;
+    await cacheOfflineSnapshot('reader', {
+      snapshotAt,
+      articles: [
+        {
+          id: 'art-1',
+          url: 'https://example.com/1',
+          title: 'Article 1',
+          read: false,
+        },
+      ],
+      savedArticles: [
+        {
+          id: 'saved-1',
+          url: 'https://example.com/s1',
+          title: 'Saved 1',
+          saved: true,
+        },
+      ],
+      digests: [
+        {
+          id: 'digest-1',
+          generatedAt: snapshotAt,
+          payload: { summary: 'weekly' },
+        },
+      ],
+    });
+    await enqueueOfflineMutation('reader', {
+      articleId: 'art-1',
+      type: 'save',
+    });
+
+    const deletedCacheNames: string[] = [];
+    const postMessage = vi.fn();
+    const removeLocalItem = vi.fn();
+    const originalCaches = globalThis.caches;
+    const originalNavigator = globalThis.navigator;
+    const originalLocalStorage = globalThis.localStorage;
+    try {
+      Object.defineProperty(globalThis, 'caches', {
+        configurable: true,
+        value: {
+          keys: vi.fn(async () => ['feed-me-maybe-article-images-v1']),
+          delete: vi.fn(async (name: string) => {
+            deletedCacheNames.push(name);
+            return true;
+          }),
+          open: vi.fn(async () => ({ keys: vi.fn(async () => []) })),
+        },
+      });
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        value: {
+          onLine: true,
+          serviceWorker: {
+            controller: { postMessage },
+          },
+        },
+      });
+      Object.defineProperty(globalThis, 'localStorage', {
+        configurable: true,
+        value: {
+          length: 1,
+          key: () => 'feed-me-maybe:reading-progress',
+          removeItem: removeLocalItem,
+        },
+      });
+
+      await clearOfflineCache('reader');
+
+      expect(memory.meta.get('active-scope')).toBe('reader');
+      expect(await getCachedArticles('reader')).toHaveLength(0);
+      expect(await getCachedDigests('reader')).toHaveLength(0);
+      expect(deletedCacheNames).toEqual(['feed-me-maybe-article-images-v1']);
+      expect(postMessage).toHaveBeenCalledWith({
+        type: 'FEED_ME_MAYBE_CLEAR_PRIVATE_DATA',
+      });
+      expect(removeLocalItem).not.toHaveBeenCalled();
+
+      const summary = await getOfflineStorageSummary('reader');
+      expect(summary.articleCount).toBe(0);
+      expect(summary.savedArticleCount).toBe(0);
+      expect(summary.digestCount).toBe(0);
+      expect(summary.lastSnapshotAt).toBeNull();
+      expect(summary.pendingOutboxCount).toBe(1);
+    } finally {
+      Object.defineProperty(globalThis, 'caches', {
+        configurable: true,
+        value: originalCaches,
+      });
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        value: originalNavigator,
+      });
+      Object.defineProperty(globalThis, 'localStorage', {
+        configurable: true,
+        value: originalLocalStorage,
+      });
+    }
+  });
+
+  it('prefetches hero images for saved articles before unread articles with concurrency 4, skipping cached URLs and handling no-cors fallback', async () => {
+    await activateOfflineUser('reader');
+    const cachedEntries = new Map<string, Response>([
+      [
+        'https://cdn.example.net/already-cached.jpg',
+        new Response('cached', { status: 200 }),
+      ],
+    ]);
+    const fetchOrder: string[] = [];
+    let activeFetches = 0;
+    let maxConcurrentFetches = 0;
+
+    const originalCaches = globalThis.caches;
+    const originalLocation = globalThis.location;
+    try {
+      Object.defineProperty(globalThis, 'location', {
+        configurable: true,
+        value: new URL('https://app.example.com/settings'),
+      });
+      Object.defineProperty(globalThis, 'caches', {
+        configurable: true,
+        value: {
+          open: vi.fn(async () => ({
+            keys: vi.fn(async () =>
+              [...cachedEntries.keys()].map((url) => new Request(url)),
+            ),
+            match: vi.fn(async (url: string) => cachedEntries.get(url)),
+            put: vi.fn(async (url: string, response: Response) => {
+              cachedEntries.set(url, response);
+            }),
+          })),
+        },
+      });
+
+      const fetchImpl: typeof fetch = vi.fn(async (input, init) => {
+        const url = String(input);
+        if (url === '/api/offline/articles') {
+          return new Response(
+            JSON.stringify({
+              snapshotAt: 1_750_000_200_000,
+              savedArticles: [
+                {
+                  id: 's1',
+                  url: 'https://example.com/s1',
+                  title: 'Saved 1',
+                  saved: true,
+                  image_url: 'https://cdn.example.net/saved-1.jpg',
+                },
+                {
+                  id: 's2',
+                  url: 'https://example.com/s2',
+                  title: 'Saved 2',
+                  saved: true,
+                  image_url: 'https://cdn.example.net/already-cached.jpg',
+                },
+                {
+                  id: 's3',
+                  url: 'https://example.com/s3',
+                  title: 'Saved 3 (CORS blocked)',
+                  saved: true,
+                  image_url: 'https://cdn.example.net/cors-only-opaque.jpg',
+                },
+                {
+                  id: 's4',
+                  url: 'https://example.com/s4',
+                  title: 'Saved 4 (same origin ignored)',
+                  saved: true,
+                  image_url: 'https://app.example.com/local.png',
+                },
+              ],
+              articles: [
+                {
+                  id: 'u1',
+                  url: 'https://example.com/u1',
+                  title: 'Unread 1',
+                  image_url: 'https://cdn.example.net/unread-1.jpg',
+                },
+                {
+                  id: 'u2',
+                  url: 'https://example.com/u2',
+                  title: 'Unread 2',
+                  image_url: 'https://cdn.example.net/unread-2.jpg',
+                },
+                {
+                  id: 'u3',
+                  url: 'https://example.com/u3',
+                  title: 'Unread 3',
+                  image_url: 'https://cdn.example.net/unread-3.jpg',
+                },
+                {
+                  id: 'u4',
+                  url: 'https://example.com/u4',
+                  title: 'Unread 4',
+                  image_url: 'https://cdn.example.net/unread-4.jpg',
+                },
+              ],
+              digests: [],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+
+        if (
+          url === 'https://cdn.example.net/cors-only-opaque.jpg' &&
+          init?.mode === 'cors'
+        ) {
+          throw new TypeError('CORS blocked');
+        }
+
+        fetchOrder.push(`${url}:${init?.mode ?? 'default'}`);
+        activeFetches += 1;
+        maxConcurrentFetches = Math.max(maxConcurrentFetches, activeFetches);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        activeFetches -= 1;
+
+        if (init?.mode === 'no-cors') {
+          return {
+            type: 'opaque',
+            ok: false,
+            status: 0,
+          } as unknown as Response;
+        }
+        return new Response('img-bytes', { status: 200 });
+      });
+
+      const ok = await refreshOfflineArticleBodies('reader', fetchImpl);
+      expect(ok).toBe(true);
+      expect(maxConcurrentFetches).toBeLessThanOrEqual(4);
+      expect(fetchOrder[0]).toBe('https://cdn.example.net/saved-1.jpg:cors');
+      expect(fetchOrder).toContain(
+        'https://cdn.example.net/cors-only-opaque.jpg:no-cors',
+      );
+      expect(
+        fetchOrder.some((entry) => entry.includes('already-cached.jpg')),
+      ).toBe(false);
+      expect(fetchOrder.some((entry) => entry.includes('local.png'))).toBe(
+        false,
+      );
+      expect(cachedEntries.has('https://cdn.example.net/saved-1.jpg')).toBe(
+        true,
+      );
+      expect(
+        cachedEntries.has('https://cdn.example.net/cors-only-opaque.jpg'),
+      ).toBe(true);
+      expect(cachedEntries.has('https://cdn.example.net/unread-4.jpg')).toBe(
+        true,
+      );
+    } finally {
+      Object.defineProperty(globalThis, 'caches', {
+        configurable: true,
+        value: originalCaches,
+      });
+      Object.defineProperty(globalThis, 'location', {
+        configurable: true,
+        value: originalLocation,
+      });
+    }
+  });
+
+  it('aborts in-flight hero image prefetches when clearOfflineCache runs and never fails snapshot caching on image errors', async () => {
+    await activateOfflineUser('reader');
+    const cachedEntries = new Map<string, Response>();
+    let abortedSignal: AbortSignal | undefined;
+    let resolveStarted!: () => void;
+    const imageFetchStarted = new Promise<void>((resolve) => {
+      resolveStarted = resolve;
+    });
+
+    const originalCaches = globalThis.caches;
+    try {
+      Object.defineProperty(globalThis, 'caches', {
+        configurable: true,
+        value: {
+          keys: vi.fn(async () => ['feed-me-maybe-article-images-v1']),
+          delete: vi.fn(async () => {
+            cachedEntries.clear();
+            return true;
+          }),
+          open: vi.fn(async () => ({
+            keys: vi.fn(async () => []),
+            put: vi.fn(async (url: string, response: Response) => {
+              cachedEntries.set(url, response);
+            }),
+          })),
+        },
+      });
+
+      const fetchImpl: typeof fetch = vi.fn(async (input, init) => {
+        const url = String(input);
+        if (url === '/api/offline/articles') {
+          return new Response(
+            JSON.stringify({
+              snapshotAt: 1_750_000_300_000,
+              savedArticles: [
+                {
+                  id: 's1',
+                  url: 'https://example.com/s1',
+                  title: 'Saved 1',
+                  saved: true,
+                  image_url: 'https://cdn.example.net/slow-hero.jpg',
+                },
+              ],
+              articles: [],
+              digests: [],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+
+        abortedSignal = init?.signal ?? undefined;
+        resolveStarted();
+        return await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(new DOMException('Aborted', 'AbortError'));
+          });
+        });
+      });
+
+      const refreshPromise = refreshOfflineArticleBodies('reader', fetchImpl);
+      await imageFetchStarted;
+      await clearOfflineCache('reader');
+      const ok = await refreshPromise;
+
+      expect(ok).toBe(false);
+      expect(abortedSignal?.aborted).toBe(true);
+      expect(cachedEntries.size).toBe(0);
+    } finally {
+      Object.defineProperty(globalThis, 'caches', {
+        configurable: true,
+        value: originalCaches,
+      });
+    }
   });
 });
