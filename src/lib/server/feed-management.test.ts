@@ -1217,8 +1217,8 @@ describe('feed management', () => {
 
     const insertArticle = db.prepare(
       `INSERT OR REPLACE INTO articles
-         (id, feed_id, url, title, summary, content, read, read_at, saved, hidden, hidden_at, rejected, thumbs_down, state_version, published_at, fetched_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, 'Summary', '<p>Body</p>', ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)`,
+         (id, feed_id, url, title, summary, content, read, read_at, saved, hidden, hidden_at, rejected, rejected_at, thumbs_down, state_version, published_at, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 'Summary', '<p>Body</p>', ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)`,
     );
 
     insertArticle.run(
@@ -1232,6 +1232,7 @@ describe('feed management', () => {
       0,
       null,
       0,
+      null,
       0,
       now - 6_000,
       now - 6_000,
@@ -1249,6 +1250,7 @@ describe('feed management', () => {
       1,
       now - 5_000,
       0,
+      null,
       0,
       now - 5_000,
       now - 5_000,
@@ -1266,6 +1268,7 @@ describe('feed management', () => {
       1,
       now - 4_500,
       0,
+      null,
       0,
       now - 4_500,
       now - 4_500,
@@ -1283,6 +1286,7 @@ describe('feed management', () => {
       1,
       now - 4_000,
       1,
+      now - 4_000,
       1,
       now - 4_000,
       now - 4_000,
@@ -1300,6 +1304,7 @@ describe('feed management', () => {
       0,
       null,
       0,
+      null,
       0,
       now - 3_000,
       now - 3_000,
@@ -1317,6 +1322,7 @@ describe('feed management', () => {
       0,
       null,
       0,
+      null,
       0,
       now - 2_000,
       now - 2_000,
