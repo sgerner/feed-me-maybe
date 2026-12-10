@@ -5298,7 +5298,10 @@
     {/if}
 
     {#if !isArticleView}
-      <PWABanner />
+      <PWABanner
+        inert={(isMobileViewport && sidebarOpen) || showQuickJump}
+        fallbackFocusTarget={mainContentEl}
+      />
     {/if}
     <QuickJumpModal
       bind:open={showQuickJump}

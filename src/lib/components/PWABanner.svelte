@@ -1,10 +1,25 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { fly } from 'svelte/transition';
+  import {
+    createFocusGuard,
+    findElementById,
+    handoffFocus,
+    type FocusGuard,
+  } from '#lib/utils/focus.ts';
+
+  let {
+    inert = false,
+    fallbackFocusTarget = null,
+  }: {
+    inert?: boolean;
+    fallbackFocusTarget?: HTMLElement | null;
+  } = $props();
 
   let showBanner = $state(false);
   let platform = $state<'ios' | 'android' | 'other'>('other');
   let deferredPrompt = $state<any>(null);
+  let bannerEl = $state<HTMLDivElement | null>(null);
 
   function readDismissedFlag(): boolean {
     try {
@@ -80,29 +95,42 @@
     };
   });
 
+  async function dismissBanner(
+    guard: FocusGuard = createFocusGuard(() => bannerEl),
+  ) {
+    showBanner = false;
+    persistDismissedFlag();
+    await handoffFocus(
+      [() => fallbackFocusTarget, () => findElementById('main-content')],
+      { flush: tick, guard },
+    );
+  }
+
   async function handleInstall() {
+    const guard = createFocusGuard(() => bannerEl);
     if (platform === 'android' && deferredPrompt) {
       deferredPrompt.prompt();
       const { outcome } = await deferredPrompt.userChoice;
       if (outcome === 'accepted') {
-        dismiss();
+        await dismissBanner(guard);
       }
       deferredPrompt = null;
     } else {
       // For iOS or if prompt is missing, just dismiss (instructions already shown)
-      dismiss();
+      await dismissBanner(guard);
     }
   }
 
   function dismiss() {
-    showBanner = false;
-    persistDismissedFlag();
+    void dismissBanner();
   }
 </script>
 
 {#if showBanner}
   <div
+    bind:this={bannerEl}
     class="fixed bottom-20 left-4 right-4 z-[100] md:bottom-8 md:left-auto md:right-8 md:max-w-sm"
+    inert={inert || undefined}
     transition:fly={{ y: 100, duration: 500 }}
   >
     <div class="glass-card flex flex-col gap-4 p-5 shadow-2xl">
