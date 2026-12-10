@@ -2680,4 +2680,288 @@ describe('/api/offline/articles', () => {
         (postById.get('saved-read')!.offline_rank_score as number),
     ).toBeCloseTo(5.0, 5);
   });
+
+  it('returns composite ETag with private Vary headers, serves HTTP 304 on unchanged If-None-Match without running snapshot queries, and invalidates on any mutation', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState } = await import('#lib/server/article-state.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    insertTestFeed(db, {
+      id: 'etag-feed-1',
+      url: 'https://etag.example/rss.xml',
+      title: 'ETag Feed',
+    });
+    insertTestArticle(db, {
+      id: 'etag-art-1',
+      feedId: 'etag-feed-1',
+      url: 'https://etag.example/1',
+      title: 'ETag Article 1',
+      content: '<p>Initial body</p>',
+      fetchedAt: now,
+    });
+
+    const firstRes = await GET({
+      locals: { sessionId: 'sess-etag' },
+      request: new Request('http://localhost/api/offline/articles'),
+      url: new URL('http://localhost/api/offline/articles'),
+    } as never);
+
+    expect(firstRes.status).toBe(200);
+    const firstEtag = firstRes.headers.get('etag');
+    expect(firstEtag).toMatch(/^"[0-9a-f]{32}"$/);
+    expect(firstRes.headers.get('cache-control')).toBe(
+      'private, no-store, max-age=0',
+    );
+    expect(firstRes.headers.get('vary')).toBe('Cookie, If-None-Match');
+
+    // Unchanged request with matching strong ETag returns 304 with zero body bytes
+    // and skips the 400-article snapshot SQL queries.
+    const prepareSpy = vi.spyOn(db, 'prepare');
+    const notModifiedRes = await GET({
+      locals: { sessionId: 'sess-etag' },
+      request: new Request('http://localhost/api/offline/articles', {
+        headers: { 'If-None-Match': firstEtag! },
+      }),
+      url: new URL('http://localhost/api/offline/articles'),
+    } as never);
+    const executedSql = prepareSpy.mock.calls.map(([sql]) => String(sql));
+    prepareSpy.mockRestore();
+
+    expect(notModifiedRes.status).toBe(304);
+    expect(notModifiedRes.headers.get('etag')).toBe(firstEtag);
+    expect(notModifiedRes.headers.get('cache-control')).toBe(
+      'private, no-store, max-age=0',
+    );
+    expect(notModifiedRes.headers.get('vary')).toBe('Cookie, If-None-Match');
+    expect(await notModifiedRes.text()).toBe('');
+    expect(
+      executedSql.some(
+        (sql) =>
+          sql.includes('ranked_article_ids') || sql.includes('top_recovery'),
+      ),
+    ).toBe(false);
+
+    // Weak ETag form also matches per RFC 9110 weak comparison.
+    const weakRes = await GET({
+      locals: { sessionId: 'sess-etag' },
+      request: new Request('http://localhost/api/offline/articles', {
+        headers: { 'If-None-Match': `W/${firstEtag!}` },
+      }),
+      url: new URL('http://localhost/api/offline/articles'),
+    } as never);
+    expect(weakRes.status).toBe(304);
+
+    let currentEtag = firstEtag!;
+    const expectEtagChanged = async (label: string) => {
+      const res = await GET({
+        locals: { sessionId: 'sess-etag' },
+        request: new Request('http://localhost/api/offline/articles', {
+          headers: { 'If-None-Match': currentEtag },
+        }),
+        url: new URL('http://localhost/api/offline/articles'),
+      } as never);
+      expect(res.status, `expected 200 after ${label}`).toBe(200);
+      const nextEtag = res.headers.get('etag');
+      expect(nextEtag, `expected ETag after ${label}`).toBeTruthy();
+      expect(nextEtag, `expected ETag to change after ${label}`).not.toBe(
+        currentEtag,
+      );
+      currentEtag = nextEtag!;
+    };
+
+    // 1. Article insert
+    insertTestArticle(db, {
+      id: 'etag-art-2',
+      feedId: 'etag-feed-1',
+      url: 'https://etag.example/2',
+      title: 'ETag Article 2',
+      content: '<p>Second body</p>',
+      fetchedAt: now + 100,
+    });
+    await expectEtagChanged('article insert');
+
+    // 2. Crawl update
+    db.prepare(
+      "UPDATE articles SET content = ?, body_origin = 'crawled', updated_at = ? WHERE id = ?",
+    ).run('<p>Full crawled body</p>', now + 200, 'etag-art-1');
+    await expectEtagChanged('crawl update');
+
+    // 3. Read/save mutation
+    applyArticleState({
+      articleIds: ['etag-art-1'],
+      action: 'save',
+    });
+    await expectEtagChanged('save mutation');
+
+    // 4. Feed update
+    db.prepare('UPDATE feeds SET title = ?, updated_at = ? WHERE id = ?').run(
+      'ETag Feed Renamed',
+      now + 300,
+      'etag-feed-1',
+    );
+    await expectEtagChanged('feed update');
+
+    // 5. AI metadata summary update
+    db.prepare(
+      `INSERT INTO article_ai_metadata (
+         id, article_id, summary, analysis_status, processed_at, created_at
+       ) VALUES (?, ?, ?, 'ready', ?, ?)`,
+    ).run(
+      'ai-meta-1',
+      'etag-art-1',
+      'Concise AI summary',
+      now + 400,
+      now + 400,
+    );
+    await expectEtagChanged('AI summary update');
+
+    // 6. Digest cache update
+    db.prepare(
+      'INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+    ).run(
+      'weekly_digest_cache',
+      JSON.stringify({ generatedAt: now + 500 }),
+      now + 500,
+    );
+    await expectEtagChanged('digest cache update');
+  });
+
+  it('bypasses HTTP 304 on simulated server rollback when X-Offline-State-Anchor is missing from server history', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    insertTestFeed(db, {
+      id: 'rollback-etag-feed',
+      url: 'https://rollback.example/rss.xml',
+      title: 'Rollback Feed',
+    });
+    insertTestArticle(db, {
+      id: 'rollback-etag-art',
+      feedId: 'rollback-etag-feed',
+      url: 'https://rollback.example/1',
+      title: 'Rollback Article',
+      content: '<p>Body</p>',
+      fetchedAt: now,
+    });
+
+    const initialRes = await GET({
+      locals: { sessionId: 'sess-rollback-etag' },
+      request: new Request('http://localhost/api/offline/articles'),
+      url: new URL('http://localhost/api/offline/articles'),
+    } as never);
+    expect(initialRes.status).toBe(200);
+    const etag = initialRes.headers.get('etag')!;
+    expect(etag).toBeTruthy();
+
+    // Client sends matching ETag + an anchor that no longer exists after a DB rollback.
+    const rollbackRes = await GET({
+      locals: { sessionId: 'sess-rollback-etag' },
+      request: new Request('http://localhost/api/offline/articles', {
+        headers: {
+          'If-None-Match': etag,
+          'X-Offline-State-Anchor': 'missing-anchor-after-restore',
+        },
+      }),
+      url: new URL('http://localhost/api/offline/articles'),
+    } as never);
+
+    expect(rollbackRes.status).toBe(200);
+    expect(rollbackRes.headers.get('etag')).toBe(etag);
+    const body = (await rollbackRes.json()) as {
+      stateAnchorPresent?: boolean;
+      articles: OfflineArticle[];
+    };
+    expect(body.stateAnchorPresent).toBe(false);
+    expect(body.articles.map((a) => a.id)).toEqual(['rollback-etag-art']);
+  });
+
+  it('persists per-scope ETag in refreshOfflineArticleBodies, handles HTTP 304 without IndexedDB writes, and clears ETag on cold cache or clearOfflinePrivateData', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const {
+      activateOfflineUser,
+      clearOfflinePrivateData,
+      getCachedArticles,
+      refreshOfflineArticleBodies,
+    } = await import('#lib/offline/store.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    insertTestFeed(db, {
+      id: 'client-etag-feed',
+      url: 'https://client-etag.example/rss.xml',
+      title: 'Client ETag Feed',
+    });
+    insertTestArticle(db, {
+      id: 'client-etag-art-1',
+      feedId: 'client-etag-feed',
+      url: 'https://client-etag.example/1',
+      title: 'Client ETag Article 1',
+      content: '<p>Cached body</p>',
+      fetchedAt: now,
+    });
+
+    await activateOfflineUser('etag-user');
+
+    const sentHeaders: Array<Record<string, string>> = [];
+    const statuses: number[] = [];
+    const apiFetch: typeof fetch = async (input, init) => {
+      const headers = new Headers(init?.headers);
+      sentHeaders.push(Object.fromEntries(headers.entries()));
+      const req = new Request(
+        typeof input === 'string' ? `http://localhost${input}` : String(input),
+        {
+          method: init?.method ?? 'GET',
+          headers,
+          body: init?.body,
+        },
+      );
+      const res = await GET({
+        locals: { sessionId: 'sess-client-etag' },
+        request: req,
+        url: new URL(req.url),
+      } as never);
+      statuses.push(res.status);
+      return res;
+    };
+
+    // 1. Cold cache: no If-None-Match sent -> 200 -> ETag stored
+    expect(await refreshOfflineArticleBodies('etag-user', apiFetch)).toBe(true);
+    expect(statuses).toEqual([200]);
+    expect(sentHeaders[0]['if-none-match']).toBeUndefined();
+    const storedEtag = memory.meta.get('snapshot-etag:etag-user');
+    expect(typeof storedEtag).toBe('string');
+    expect(String(storedEtag)).toMatch(/^"[0-9a-f]{32}"$/);
+    expect((await getCachedArticles('etag-user')).map((a) => a.id)).toEqual([
+      'client-etag-art-1',
+    ]);
+
+    // 2. Warm unchanged cache: sends If-None-Match -> 304 -> no article/digest IndexedDB writes
+    const putRecordsSpy = vi.spyOn(memory, 'putRecords');
+    const replaceRecordsSpy = vi.spyOn(memory, 'replaceRecords');
+    expect(await refreshOfflineArticleBodies('etag-user', apiFetch)).toBe(true);
+    expect(statuses).toEqual([200, 304]);
+    expect(sentHeaders[1]['if-none-match']).toBe(storedEtag);
+    expect(putRecordsSpy).not.toHaveBeenCalled();
+    expect(replaceRecordsSpy).not.toHaveBeenCalled();
+    putRecordsSpy.mockRestore();
+    replaceRecordsSpy.mockRestore();
+
+    // 3. Zero cached articles in IndexedDB (cold cache with stale ETag in meta):
+    // clears stored ETag and fetches full HTTP 200 without If-None-Match.
+    memory.stores.get('articles')!.clear();
+    expect(await refreshOfflineArticleBodies('etag-user', apiFetch)).toBe(true);
+    expect(statuses).toEqual([200, 304, 200]);
+    expect(sentHeaders[2]['if-none-match']).toBeUndefined();
+    expect(memory.meta.get('snapshot-etag:etag-user')).toBe(storedEtag);
+
+    // 4. clearOfflinePrivateData clears stored ETag so re-activation fetches HTTP 200.
+    await clearOfflinePrivateData();
+    expect(memory.meta.get('snapshot-etag:etag-user')).toBeUndefined();
+    await activateOfflineUser('etag-user');
+    expect(await refreshOfflineArticleBodies('etag-user', apiFetch)).toBe(true);
+    expect(statuses).toEqual([200, 304, 200, 200]);
+    expect(sentHeaders[3]['if-none-match']).toBeUndefined();
+  });
 });

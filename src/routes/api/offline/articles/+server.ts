@@ -1,4 +1,6 @@
+import crypto from 'node:crypto';
 import { error } from '@sveltejs/kit';
+import type Database from 'better-sqlite3';
 import type { RequestHandler } from './$types';
 import type { WeeklyDigestResult } from '#lib/digest-types.ts';
 import {
@@ -31,6 +33,7 @@ import { readJsonObject } from '#lib/server/request-body.ts';
 import {
   captureStateSnapshot,
   verifyClientStateAnchor,
+  type StateSnapshot,
 } from '#lib/server/state-revision.ts';
 import { safeFeedSiteUrl } from '#lib/utils/article-links.ts';
 
@@ -71,6 +74,118 @@ const NO_STORE_HEADERS = {
   Pragma: 'no-cache',
   Vary: 'Cookie',
 } as const;
+
+const GET_SNAPSHOT_HEADERS = {
+  'Cache-Control': 'private, no-store, max-age=0',
+  Pragma: 'no-cache',
+  Vary: 'Cookie, If-None-Match',
+} as const;
+
+function normalizeEntityTag(tag: string): string {
+  const trimmed = tag.trim();
+  return trimmed.startsWith('W/') ? trimmed.slice(2).trim() : trimmed;
+}
+
+function ifNoneMatchMatches(
+  headerValue: string | null | undefined,
+  etag: string,
+): boolean {
+  if (!headerValue) return false;
+  const target = normalizeEntityTag(etag);
+  if (!target) return false;
+  for (const candidate of headerValue.split(',')) {
+    const trimmed = candidate.trim();
+    if (!trimmed) continue;
+    if (trimmed === '*' || normalizeEntityTag(trimmed) === target) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function computeOfflineSnapshotEtag(
+  db: Database.Database,
+  stateSnapshot: StateSnapshot,
+): string {
+  const articleStats = db
+    .prepare(
+      `SELECT
+         COUNT(*) AS article_count,
+         COALESCE(MAX(updated_at), 0) AS max_updated_at,
+         COALESCE(SUM(updated_at), 0) AS sum_updated_at,
+         COALESCE(MAX(fetched_at), 0) AS max_fetched_at
+       FROM articles`,
+    )
+    .get() as
+    | {
+        article_count: number | null;
+        max_updated_at: number | null;
+        sum_updated_at: number | null;
+        max_fetched_at: number | null;
+      }
+    | undefined;
+
+  const metaStats = db
+    .prepare(
+      `SELECT
+         (SELECT COUNT(*) FROM feeds) AS feed_count,
+         COALESCE((SELECT MAX(updated_at) FROM feeds), 0) AS max_feed_updated_at,
+         (SELECT COUNT(*) FROM article_ai_metadata WHERE analysis_status = 'ready') AS ai_ready_count,
+         COALESCE(
+           (SELECT MAX(COALESCE(processed_at, created_at))
+            FROM article_ai_metadata
+            WHERE analysis_status = 'ready'),
+           0
+         ) AS max_ai_ts,
+         (SELECT COUNT(*)
+          FROM app_settings
+          WHERE key = 'weekly_digest_cache'
+             OR key LIKE 'weekly_digest_cache:%'
+             OR key = 'calm_daily_briefing_history') AS digest_count,
+         COALESCE(
+           (SELECT MAX(updated_at)
+            FROM app_settings
+            WHERE key = 'weekly_digest_cache'
+               OR key LIKE 'weekly_digest_cache:%'
+               OR key = 'calm_daily_briefing_history'),
+           0
+         ) AS max_digest_updated_at`,
+    )
+    .get() as
+    | {
+        feed_count: number | null;
+        max_feed_updated_at: number | null;
+        ai_ready_count: number | null;
+        max_ai_ts: number | null;
+        digest_count: number | null;
+        max_digest_updated_at: number | null;
+      }
+    | undefined;
+
+  const fingerprint = [
+    stateSnapshot.stateLineageId,
+    stateSnapshot.revision,
+    stateSnapshot.scoreWatermark,
+    stateSnapshot.historyAnchor ?? '',
+    articleStats?.article_count ?? 0,
+    articleStats?.max_updated_at ?? 0,
+    articleStats?.sum_updated_at ?? 0,
+    articleStats?.max_fetched_at ?? 0,
+    metaStats?.feed_count ?? 0,
+    metaStats?.max_feed_updated_at ?? 0,
+    metaStats?.ai_ready_count ?? 0,
+    metaStats?.max_ai_ts ?? 0,
+    metaStats?.digest_count ?? 0,
+    metaStats?.max_digest_updated_at ?? 0,
+  ].join('|');
+
+  const digest = crypto
+    .createHash('sha256')
+    .update(fingerprint)
+    .digest('hex')
+    .slice(0, 32);
+  return `"${digest}"`;
+}
 
 function collectBriefingCandidateArticleIds(
   digests: OfflineDigest[],
@@ -139,6 +254,22 @@ export const GET: RequestHandler = async ({ locals, request, url }) => {
     request?.headers?.get('x-offline-state-anchor') ??
     url?.searchParams?.get('stateAnchor') ??
     url?.searchParams?.get('anchor');
+  const ifNoneMatch = request?.headers?.get('if-none-match');
+  const referenceTimeMs = Date.now();
+  const stateSnapshot = captureStateSnapshot(db, referenceTimeMs);
+  const stateAnchorPresent = verifyClientStateAnchor(clientAnchor, db);
+  const etag = computeOfflineSnapshotEtag(db, stateSnapshot);
+
+  if (stateAnchorPresent !== false && ifNoneMatchMatches(ifNoneMatch, etag)) {
+    return new Response(null, {
+      status: 304,
+      headers: {
+        ...GET_SNAPSHOT_HEADERS,
+        ETag: etag,
+      },
+    });
+  }
+
   const optionalHideReasonExpr = buildOptionalHideReasonExpression('a');
   const recoveryHideReasonExpr = buildRecoveryHideReasonExpression('a');
   const stateChangedExpr = 'COALESCE(a.hidden_at, a.rejected_at, a.fetched_at)';
@@ -158,7 +289,6 @@ export const GET: RequestHandler = async ({ locals, request, url }) => {
                    f.site_url AS feed_site_url, f.category AS feed_category,
                    f.open_mode AS feed_open_mode, f.enabled AS feed_enabled`;
   const aiSummaryJoin = `LEFT JOIN article_ai_metadata am ON am.article_id = a.id AND am.analysis_status = 'ready'`;
-  const referenceTimeMs = Date.now();
   const scoreExpr = rankingScoreExpression('a', referenceTimeMs);
   const offlineUnreadWhere = `
     a.read = 0 AND f.enabled = 1
@@ -365,11 +495,9 @@ export const GET: RequestHandler = async ({ locals, request, url }) => {
       MAX_BODY_CHARS,
     ) as OfflineArticle[];
 
-  const stateSnapshot = captureStateSnapshot(db, Date.now());
   const snapshotAt = stateSnapshot.snapshotAt;
   const serverRevision = stateSnapshot.revision;
   const serverStateAt = getServerStateWatermark();
-  const stateAnchorPresent = verifyClientStateAnchor(clientAnchor, db);
 
   return Response.json(
     {
@@ -387,7 +515,10 @@ export const GET: RequestHandler = async ({ locals, request, url }) => {
       ...(stateAnchorPresent !== undefined ? { stateAnchorPresent } : {}),
     },
     {
-      headers: NO_STORE_HEADERS,
+      headers: {
+        ...GET_SNAPSHOT_HEADERS,
+        ETag: etag,
+      },
     },
   );
 };

@@ -69,6 +69,11 @@ const SIDEBAR_OPEN_CATEGORIES_STORAGE_KEY =
   'feed-me-maybe:sidebar-open-categories';
 const cachedGlobalSettingsByScope = new Map<string, OfflineGlobalSettings>();
 const cachedStateAnchorByScope = new Map<string, string | null>();
+const cachedSnapshotEtagByScope = new Map<string, string | null>();
+
+function snapshotEtagMetaKey(scope: string): string {
+  return `snapshot-etag:${scope}`;
+}
 
 function hideOnOpenMetaKey(scope: string): string {
   return `hide-on-open:${scope}`;
@@ -333,6 +338,7 @@ async function activateOfflineUserInternal(
     activeGeneration = clearGeneration;
     cachedGlobalSettingsByScope.clear();
     cachedStateAnchorByScope.clear();
+    cachedSnapshotEtagByScope.clear();
     clearOnlineSaves();
     try {
       await clearOfflineStores();
@@ -2227,14 +2233,17 @@ async function evaluateServerWatermark(
   const lineageKey = `server-state-lineage:${scope}`;
   const revisionKey = `server-state-revision:${scope}`;
   const anchorKey = `server-state-anchor:${scope}`;
+  const etagKey = snapshotEtagMetaKey(scope);
   const save404Key = `save-404-rollback:${scope}`;
   const restoredAtKey = `rollback-restored-at:${scope}`;
-  const [prevValue, rawLineage, rawRevision, rawAnchor] = await Promise.all([
-    getMetaValue(watermarkKey),
-    getMetaValue(lineageKey),
-    getMetaValue(revisionKey),
-    getMetaValue(anchorKey),
-  ]);
+  const [prevValue, rawLineage, rawRevision, rawAnchor, rawEtag] =
+    await Promise.all([
+      getMetaValue(watermarkKey),
+      getMetaValue(lineageKey),
+      getMetaValue(revisionKey),
+      getMetaValue(anchorKey),
+      getMetaValue(etagKey),
+    ]);
   const prevWatermark =
     typeof prevValue === 'number' && Number.isFinite(prevValue)
       ? prevValue
@@ -2243,6 +2252,9 @@ async function evaluateServerWatermark(
   const storedRevision = normalizeMetaRevision(rawRevision);
   const storedAnchor = normalizeMetaString(rawAnchor);
   cachedStateAnchorByScope.set(scope, storedAnchor);
+  if (!cachedSnapshotEtagByScope.has(scope)) {
+    cachedSnapshotEtagByScope.set(scope, normalizeMetaString(rawEtag));
+  }
   const save404Rollback = (await getMetaValue(save404Key)) === 1;
   const rawLatchedRestored = await getMetaValue(restoredAtKey);
   const latchedRestoredAt =
@@ -6291,15 +6303,54 @@ export async function refreshOfflineArticleBodies(
     cachedStateAnchorByScope.set(normalizedScope, storedAnchor);
   }
 
+  const etagKey = snapshotEtagMetaKey(normalizedScope);
+  let storedEtag: string | null;
+  if (cachedSnapshotEtagByScope.has(normalizedScope)) {
+    storedEtag = cachedSnapshotEtagByScope.get(normalizedScope) ?? null;
+  } else {
+    const rawStoredEtag = await getMetaValue(etagKey);
+    if (generation !== clearGeneration) return false;
+    storedEtag = normalizeMetaString(rawStoredEtag);
+    cachedSnapshotEtagByScope.set(normalizedScope, storedEtag);
+  }
+
+  if (storedEtag) {
+    const existingBeforeFetch = await getScopedArticles(normalizedScope);
+    if (generation !== clearGeneration) return false;
+    if (existingBeforeFetch.length === 0) {
+      storedEtag = null;
+      cachedSnapshotEtagByScope.set(normalizedScope, null);
+      await putMetaValue(etagKey, '').catch(() => undefined);
+      if (generation !== clearGeneration) return false;
+    }
+  }
+
+  const requestHeaders: Record<string, string> = {};
+  if (storedAnchor) {
+    requestHeaders['X-Offline-State-Anchor'] = storedAnchor;
+  }
+  if (storedEtag) {
+    requestHeaders['If-None-Match'] = storedEtag;
+  }
+
   const response = await fetchImpl('/api/offline/articles', {
     credentials: 'include',
     cache: 'no-store',
-    ...(storedAnchor
-      ? { headers: { 'X-Offline-State-Anchor': storedAnchor } }
+    ...(Object.keys(requestHeaders).length > 0
+      ? { headers: requestHeaders }
       : {}),
     signal: AbortSignal.timeout(15_000),
   });
-  if (!response.ok || generation !== clearGeneration) return false;
+  if (generation !== clearGeneration) return false;
+  if (response.status === 304) {
+    const nextEtag = normalizeMetaString(response.headers?.get?.('etag'));
+    if (nextEtag && nextEtag !== storedEtag) {
+      cachedSnapshotEtagByScope.set(normalizedScope, nextEtag);
+      await putMetaValue(etagKey, nextEtag).catch(() => undefined);
+    }
+    return generation === clearGeneration;
+  }
+  if (!response.ok) return false;
 
   const payload: unknown = await response.json();
   if (generation !== clearGeneration) return false;
@@ -6541,6 +6592,12 @@ export async function refreshOfflineArticleBodies(
     {},
     generation,
   );
+  if (generation !== clearGeneration) return false;
+  const responseEtag = normalizeMetaString(response.headers?.get?.('etag'));
+  if (responseEtag) {
+    cachedSnapshotEtagByScope.set(normalizedScope, responseEtag);
+    await putMetaValue(etagKey, responseEtag).catch(() => undefined);
+  }
   return generation === clearGeneration;
 }
 
@@ -7376,6 +7433,7 @@ export async function clearOfflinePrivateData(): Promise<void> {
   inFlightClears += 1;
   cachedGlobalSettingsByScope.clear();
   cachedStateAnchorByScope.clear();
+  cachedSnapshotEtagByScope.clear();
   clearOnlineSaves();
   clearReaderWebStorage();
   try {
@@ -7383,6 +7441,7 @@ export async function clearOfflinePrivateData(): Promise<void> {
       let cleanupError: unknown;
       cachedGlobalSettingsByScope.clear();
       cachedStateAnchorByScope.clear();
+      cachedSnapshotEtagByScope.clear();
       clearOnlineSaves();
 
       removeReaderWebStorageEntries();
