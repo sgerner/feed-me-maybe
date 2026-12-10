@@ -1277,7 +1277,11 @@ async function mutateScopedOutbox<T>(
     existing: OfflineMutation[],
     generation: number,
     writableScope: string,
-  ) => Promise<{ value: T; nextMutations: OfflineMutation[] } | null>,
+  ) => Promise<{
+    value: T;
+    nextMutations: OfflineMutation[];
+    afterFencedWrite?: () => Promise<void>;
+  } | null>,
 ): Promise<T> {
   const generation = getClearGeneration();
   return serializeEnqueue(async () => {
@@ -1294,6 +1298,9 @@ async function mutateScopedOutbox<T>(
         },
       );
       if (!fenced.ok || !fenced.value) return null;
+      if (fenced.value.afterFencedWrite) {
+        await fenced.value.afterFencedWrite();
+      }
       return fenced.value;
     });
     if (!lockedResult || generation !== getClearGeneration()) return fallback;
@@ -1325,51 +1332,88 @@ async function removeScopedOutboxMutations(
   });
 }
 
-export async function clearSupersededOfflineMutations(
+export async function clearSupersededOfflineMutationsBatch(
   userScope: string,
-  articleId: string,
-  incomingType: OfflineMutationType,
+  targets: ReadonlyArray<{
+    articleId: string;
+    type: OfflineMutationType;
+  }>,
 ): Promise<string[]> {
-  const normalizedArticleId = articleId.trim();
-  if (!normalizedArticleId) return [];
-  const incomingDedupeKey = mutationDedupeKey(
-    normalizedArticleId,
-    incomingType,
-  );
-  const preservesOpenOnVisibility =
-    incomingType === 'hide' ||
-    incomingType === 'unhide' ||
-    incomingType === 'restore';
+  if (targets.length === 0) return [];
+  const targetsByArticle = new Map<
+    string,
+    Array<{
+      type: OfflineMutationType;
+      dedupeKey: string;
+      preservesOpenOnVisibility: boolean;
+    }>
+  >();
+  for (const target of targets) {
+    const normalizedArticleId = target.articleId.trim();
+    if (!normalizedArticleId) continue;
+    const normalizedTarget = {
+      type: target.type,
+      dedupeKey: mutationDedupeKey(normalizedArticleId, target.type),
+      preservesOpenOnVisibility:
+        target.type === 'hide' ||
+        target.type === 'unhide' ||
+        target.type === 'restore',
+    };
+    const articleTargets = targetsByArticle.get(normalizedArticleId);
+    if (articleTargets) {
+      articleTargets.push(normalizedTarget);
+    } else {
+      targetsByArticle.set(normalizedArticleId, [normalizedTarget]);
+    }
+  }
+  if (targetsByArticle.size === 0) return [];
+
   return mutateScopedOutbox(
     userScope,
     [],
     async (existing, generation, writableScope) => {
-      const removedMutations: OfflineMutation[] = [];
+      const removedIds: string[] = [];
       const rewrittenById = new Map<string, OfflineMutation>();
+      const restorePreBoostArticleIds = new Set<string>();
+
       for (const mutation of existing) {
-        if (
-          mutation.articleId !== normalizedArticleId ||
-          mutation.state === 'processing'
-        ) {
-          continue;
-        }
-        if (preservesOpenOnVisibility && mutation.type === 'open') {
-          if (mutation.hideOnOpen !== false) {
-            rewrittenById.set(mutation.id, {
-              ...mutation,
-              hideOnOpen: false,
-            });
+        if (mutation.state === 'processing') continue;
+        const articleTargets = targetsByArticle.get(mutation.articleId);
+        if (!articleTargets) continue;
+
+        let current = mutation;
+        let wasRewritten = false;
+        let wasRemoved = false;
+
+        for (const target of articleTargets) {
+          if (target.preservesOpenOnVisibility && current.type === 'open') {
+            if (current.hideOnOpen !== false) {
+              current = {
+                ...current,
+                hideOnOpen: false,
+              };
+              wasRewritten = true;
+            }
+            continue;
           }
-          continue;
+          if (
+            current.dedupeKey === target.dedupeKey ||
+            supersedesMutationType(target.type, current.type)
+          ) {
+            wasRemoved = true;
+            removedIds.push(mutation.id);
+            if (target.type === 'unthumbs_up' && current.type === 'boost') {
+              restorePreBoostArticleIds.add(mutation.articleId);
+            }
+            break;
+          }
         }
-        if (
-          mutation.dedupeKey === incomingDedupeKey ||
-          supersedesMutationType(incomingType, mutation.type)
-        ) {
-          removedMutations.push(mutation);
+
+        if (!wasRemoved && wasRewritten) {
+          rewrittenById.set(mutation.id, current);
         }
       }
-      const removedIds = removedMutations.map((mutation) => mutation.id);
+
       const rewrittenMutations = [...rewrittenById.values()];
       if (
         (removedIds.length === 0 && rewrittenMutations.length === 0) ||
@@ -1379,30 +1423,42 @@ export async function clearSupersededOfflineMutations(
       }
       const removedSet = new Set(removedIds);
       await replaceRecords('outbox', rewrittenMutations, removedIds);
-      if (
-        incomingType === 'unthumbs_up' &&
-        removedMutations.some((mutation) => mutation.type === 'boost')
-      ) {
-        await applyMutationsToCachedArticles(
-          writableScope,
-          [
-            {
-              articleId: normalizedArticleId,
-              type: 'unthumbs_up',
+      const restorePreBoostMutations =
+        restorePreBoostArticleIds.size > 0
+          ? [...restorePreBoostArticleIds].map((articleId) => ({
+              articleId,
+              type: 'unthumbs_up' as const,
               restorePreBoost: true,
-            },
-          ],
-          generation,
-        );
-      }
+            }))
+          : [];
       return {
         value: removedIds,
         nextMutations: existing
           .filter((mutation) => !removedSet.has(mutation.id))
           .map((mutation) => rewrittenById.get(mutation.id) ?? mutation),
+        ...(restorePreBoostMutations.length > 0
+          ? {
+              afterFencedWrite: () =>
+                applyMutationsToCachedArticles(
+                  writableScope,
+                  restorePreBoostMutations,
+                  generation,
+                ),
+            }
+          : {}),
       };
     },
   );
+}
+
+export async function clearSupersededOfflineMutations(
+  userScope: string,
+  articleId: string,
+  incomingType: OfflineMutationType,
+): Promise<string[]> {
+  return clearSupersededOfflineMutationsBatch(userScope, [
+    { articleId, type: incomingType },
+  ]);
 }
 
 export async function resetPendingOfflineMutations(

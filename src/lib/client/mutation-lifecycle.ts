@@ -1,7 +1,5 @@
-import {
-  clearSupersededOfflineMutations,
-  type OfflineMutationType,
-} from '#lib/offline/index.ts';
+import * as offline from '#lib/offline/index.ts';
+import type { OfflineMutationType } from '#lib/offline/index.ts';
 
 export const OFFLINE_OUTBOX_CHANGED_EVENT = 'feed-me-maybe:outbox-changed';
 
@@ -56,29 +54,56 @@ export function notifyOutboxChangedEvent(scope: string): void {
   }
 }
 
+function resolveDefaultBatchClearFn():
+  typeof offline.clearSupersededOfflineMutationsBatch | undefined {
+  try {
+    const fn = offline.clearSupersededOfflineMutationsBatch;
+    return typeof fn === 'function' ? fn : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function settleSupersededOfflineMutations(
   scope: string,
   targets: ReadonlyArray<SupersededMutationTarget>,
   options?: {
-    clearSupersededMutations?: typeof clearSupersededOfflineMutations;
+    clearSupersededMutations?: typeof offline.clearSupersededOfflineMutations;
+    clearSupersededMutationsBatch?: typeof offline.clearSupersededOfflineMutationsBatch;
   },
 ): Promise<string[]> {
   if (targets.length === 0) return [];
-  const clearFn =
-    options?.clearSupersededMutations ?? clearSupersededOfflineMutations;
   const removedIds: string[] = [];
   const seenRemoved = new Set<string>();
-
-  for (const target of targets) {
-    const removed = await Promise.resolve(
-      clearFn(scope, target.articleId, target.type),
-    ).catch(() => []);
-    if (!Array.isArray(removed)) continue;
+  const recordRemoved = (removed: unknown): void => {
+    if (!Array.isArray(removed)) return;
     for (const id of removed) {
       if (typeof id === 'string' && !seenRemoved.has(id)) {
         seenRemoved.add(id);
         removedIds.push(id);
       }
+    }
+  };
+
+  const batchFn =
+    targets.length > 1 && !options?.clearSupersededMutations
+      ? (options?.clearSupersededMutationsBatch ?? resolveDefaultBatchClearFn())
+      : undefined;
+
+  if (typeof batchFn === 'function') {
+    const removed = await Promise.resolve()
+      .then(() => batchFn(scope, targets))
+      .catch(() => []);
+    recordRemoved(removed);
+  } else {
+    const clearFn =
+      options?.clearSupersededMutations ??
+      offline.clearSupersededOfflineMutations;
+    for (const target of targets) {
+      const removed = await Promise.resolve()
+        .then(() => clearFn(scope, target.articleId, target.type))
+        .catch(() => []);
+      recordRemoved(removed);
     }
   }
 

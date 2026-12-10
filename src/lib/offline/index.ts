@@ -67,6 +67,7 @@ export {
 } from './online-saves';
 export {
   clearSupersededOfflineMutations,
+  clearSupersededOfflineMutationsBatch,
   dismissBlockedOfflineMutations,
   enqueueOfflineMutation,
   enqueueOfflineMutations,
