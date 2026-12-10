@@ -96,8 +96,12 @@ export {
   isTransientResponse,
 } from './transient';
 export {
-  applyMutationToArticle,
   buildOfflineDataEnvelope,
+  type OfflineDataEnvelope,
+  type OfflineDataEnvelopeOptions,
+} from './data-envelope';
+export {
+  applyMutationToArticle,
   hasSyntheticOfflineFallback,
   isArticleInProgress,
   isValidOfflineHideReason,

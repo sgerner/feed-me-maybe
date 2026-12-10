@@ -1,4 +1,3 @@
-import { stripTypeScriptTypes } from 'node:module';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import vm from 'node:vm';
@@ -9,6 +8,7 @@ import {
   isServiceWorkerRegistrationAllowed,
   registerAuthenticatedServiceWorker,
 } from '../client/pwa.ts';
+import { buildOfflineDataEnvelope } from './data-envelope.ts';
 import {
   IMMUTABLE_CHUNKS_CACHE_NAME,
   pruneImmutableChunkCache,
@@ -65,6 +65,10 @@ describe('offline PWA contract', () => {
   it('keeps the custom worker authenticated-navigation safe', () => {
     const viteConfig = readFileSync(resolve(root, 'vite.config.ts'), 'utf8');
     const serviceWorker = readFileSync(resolve(root, 'src/sw.ts'), 'utf8');
+    const dataEnvelope = readFileSync(
+      resolve(root, 'src/lib/offline/data-envelope.ts'),
+      'utf8',
+    );
     const clientPwa = readFileSync(
       resolve(root, 'src/lib/client/pwa.ts'),
       'utf8',
@@ -100,16 +104,16 @@ describe('offline PWA contract', () => {
     expect(serviceWorker).toContain("'sync'");
     expect(serviceWorker).toContain("request.mode === 'navigate'");
     expect(serviceWorker).toContain("matchPrecache('/offline')");
-    expect(serviceWorker).toContain("routePath === '/history'");
-    expect(serviceWorker).toContain("routePath === '/search'");
-    expect(serviceWorker).toContain('savedSearches: 1');
+    expect(serviceWorker).toContain('buildOfflineDataEnvelope');
+    expect(dataEnvelope).toContain("routePath === '/history'");
+    expect(dataEnvelope).toContain("routePath === '/search'");
+    expect(dataEnvelope).toContain('savedSearches: 1');
     expect(serviceWorker).toContain('return await fetch(request)');
     expect(serviceWorker).toContain(
       "const PRIVATE_CACHE_NAMES = ['feed-me-maybe-article-images-v1'];",
     );
     expect(serviceWorker).toContain('PRIVATE_CACHE_NAMES.includes(name)');
     expect(serviceWorker).not.toContain('startsWith(PRIVATE_CACHE_PREFIX)');
-    expect(serviceWorker).toContain("routePath === '/history'");
 
     expect(layoutSvelte).toContain('registerAuthenticatedServiceWorker({');
     expect(layoutSvelte).toContain('sessionId: effectiveSessionId');
@@ -5299,52 +5303,24 @@ describe('offline PWA contract', () => {
       cleanup();
     });
 
-    it('returns devalue-compatible offline __data.json envelopes in src/sw.ts for stream, search, feeds, and feed detail routes with activeScope userId', async () => {
+    it('returns devalue-compatible offline __data.json envelopes from data-envelope for stream, search, feeds, and feed detail routes with activeScope userId', async () => {
       const { unflatten } = await import('devalue');
-      const swSource = readFileSync(resolve(root, 'src/sw.ts'), 'utf8');
-      const fnStart = swSource.indexOf(
-        'function buildOfflineSvelteKitDataResponse(',
-      );
-      const fnEnd = swSource.indexOf(
-        '// Keep authenticated SSR navigations',
-        fnStart,
-      );
-      expect(fnStart).toBeGreaterThan(-1);
-      expect(fnEnd).toBeGreaterThan(fnStart);
-      const flattenStart = swSource.indexOf('function flattenDevalueData(');
-      const flattenEnd = swSource.indexOf(
-        'function buildOfflineArticlePayload(',
-        flattenStart,
-      );
-      expect(flattenStart).toBeGreaterThan(-1);
-      expect(flattenEnd).toBeGreaterThan(flattenStart);
-      const fnJs = stripTypeScriptTypes(
-        swSource.slice(flattenStart, flattenEnd) +
-          swSource.slice(fnStart, fnEnd),
-      );
-      const buildResponse = vm.runInNewContext(
-        fnJs + '\nbuildOfflineSvelteKitDataResponse;',
-        { URL, Response },
-      ) as (url: URL, options: { scope: string }) => Response | null;
       const buildFallback = (url: URL, scope: string) =>
-        buildResponse(url, { scope });
+        buildOfflineDataEnvelope(url, { scope });
 
-      const inboxRes = buildFallback(
+      const inboxJson = buildFallback(
         new URL(
           'http://localhost/inbox/__data.json?category=Systems&sort=newest&x-sveltekit-invalidated=11',
         ),
         'user-42',
       );
-      expect(inboxRes).not.toBeNull();
-      const inboxJson = (await inboxRes!.json()) as {
-        nodes: Array<{ data: unknown[] } | null>;
-      };
-      expect(unflatten(inboxJson.nodes[0]!.data)).toMatchObject({
+      expect(inboxJson).not.toBeNull();
+      expect(unflatten(inboxJson!.nodes[0]!.data as unknown[])).toMatchObject({
         sessionId: 'offline',
         userId: 'user-42',
         feeds: [],
       });
-      expect(unflatten(inboxJson.nodes[1]!.data)).toEqual({
+      expect(unflatten(inboxJson!.nodes[1]!.data as unknown[])).toEqual({
         category: 'Systems',
         sort: 'newest',
         articles: [],
@@ -5356,49 +5332,40 @@ describe('offline PWA contract', () => {
         offlineFallback: true,
       });
 
-      const searchRes = buildFallback(
+      const searchJson = buildFallback(
         new URL(
           'http://localhost/search/__data.json?q=category%3ASystems&x-sveltekit-invalidated=11',
         ),
         'user-42',
       );
-      const searchJson = (await searchRes!.json()) as {
-        nodes: Array<{ data: unknown[] } | null>;
-      };
-      expect(unflatten(searchJson.nodes[0]!.data)).toMatchObject({
+      expect(unflatten(searchJson!.nodes[0]!.data as unknown[])).toMatchObject({
         userId: 'user-42',
       });
-      expect(unflatten(searchJson.nodes[1]!.data)).toEqual({
+      expect(unflatten(searchJson!.nodes[1]!.data as unknown[])).toEqual({
         savedSearches: [],
         offlineFallback: true,
       });
 
-      const feedsRes = buildFallback(
+      const feedsJson = buildFallback(
         new URL(
           'http://localhost/feeds/__data.json?x-sveltekit-invalidated=01',
         ),
         'user-42',
       );
-      const feedsJson = (await feedsRes!.json()) as {
-        nodes: Array<{ data: unknown[] } | null>;
-      };
-      expect(feedsJson.nodes[0]).toBeNull();
-      expect(unflatten(feedsJson.nodes[1]!.data)).toEqual({
+      expect(feedsJson!.nodes[0]).toBeNull();
+      expect(unflatten(feedsJson!.nodes[1]!.data as unknown[])).toEqual({
         feeds: [],
         userId: 'user-42',
         offlineFallback: true,
       });
 
-      const detailRes = buildFallback(
+      const detailJson = buildFallback(
         new URL(
           'http://localhost/feeds/feed%20alpha/__data.json?unread=1&sort=oldest',
         ),
         'user-42',
       );
-      const detailJson = (await detailRes!.json()) as {
-        nodes: Array<{ data: unknown[] } | null>;
-      };
-      expect(unflatten(detailJson.nodes[1]!.data)).toEqual({
+      expect(unflatten(detailJson!.nodes[1]!.data as unknown[])).toEqual({
         feed: {
           id: 'feed alpha',
           error_count: 0,
@@ -5418,17 +5385,14 @@ describe('offline PWA contract', () => {
         offlineFallback: true,
       });
 
-      const digestRes = buildFallback(
+      const digestJson = buildFallback(
         new URL(
           'http://localhost/digest/__data.json?category=Tech&x-sveltekit-invalidated=01',
         ),
         'user-42',
       );
-      const digestJson = (await digestRes!.json()) as {
-        nodes: Array<{ data: unknown[] } | null>;
-      };
-      expect(digestJson.nodes[0]).toBeNull();
-      expect(unflatten(digestJson.nodes[1]!.data)).toEqual({
+      expect(digestJson!.nodes[0]).toBeNull();
+      expect(unflatten(digestJson!.nodes[1]!.data as unknown[])).toEqual({
         windowDays: 7,
         category: 'Tech',
         feedId: null,

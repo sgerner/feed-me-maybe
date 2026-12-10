@@ -1,8 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import * as devalue from 'devalue';
 import {
   applyMutationToArticle,
-  buildOfflineDataEnvelope,
   createOfflineId,
   hasSyntheticOfflineFallback,
   matchesOfflineVisibility,
@@ -41,88 +39,6 @@ describe('offline article visibility', () => {
     );
   });
 
-  it('builds offlineFallback envelopes for all nine offline routes and returns null for online-only routes', () => {
-    const digestEnvelope = buildOfflineDataEnvelope(
-      new URL(
-        'https://reader.example.com/digest/__data.json?days=3&feedId=feed-eng&x-sveltekit-invalidated=11',
-      ),
-      { userId: 'reader', articleOpenMode: 'reader', hideOnOpen: false },
-    );
-    expect(digestEnvelope).not.toBeNull();
-    expect(
-      devalue.unflatten(digestEnvelope!.nodes[0]!.data as unknown[]),
-    ).toMatchObject({
-      sessionId: 'offline',
-      userId: 'reader',
-      globalSettings: { articleOpenMode: 'reader', hideOnOpen: false },
-      offlineFallback: true,
-    });
-    expect(
-      devalue.unflatten(digestEnvelope!.nodes[1].data as unknown[]),
-    ).toEqual({
-      windowDays: 3,
-      category: null,
-      feedId: 'feed-eng',
-      offlineFallback: true,
-    });
-
-    const recoveryEnvelope = buildOfflineDataEnvelope(
-      new URL('https://reader.example.com/recovery/__data.json'),
-      { userId: 'reader' },
-    );
-    expect(
-      devalue.unflatten(recoveryEnvelope!.nodes[1].data as unknown[]),
-    ).toEqual({
-      offlineFallback: true,
-    });
-
-    const searchEnvelope = buildOfflineDataEnvelope(
-      new URL('https://reader.example.com/search/__data.json'),
-      { userId: 'reader' },
-    );
-    expect(
-      devalue.unflatten(searchEnvelope!.nodes[1].data as unknown[]),
-    ).toEqual({
-      savedSearches: [],
-      offlineFallback: true,
-    });
-
-    const feedsEnvelope = buildOfflineDataEnvelope(
-      new URL('https://reader.example.com/feeds/__data.json'),
-      { userId: 'reader' },
-    );
-    expect(
-      devalue.unflatten(feedsEnvelope!.nodes[1].data as unknown[]),
-    ).toEqual({
-      feeds: [],
-      userId: 'reader',
-      offlineFallback: true,
-    });
-
-    const feedDetailEnvelope = buildOfflineDataEnvelope(
-      new URL('https://reader.example.com/feeds/feed-1/__data.json?unread=1'),
-      { userId: 'reader' },
-    );
-    expect(
-      devalue.unflatten(feedDetailEnvelope!.nodes[1].data as unknown[]),
-    ).toMatchObject({
-      feedId: 'feed-1',
-      unreadOnly: true,
-      snapshotAt: 0,
-      offlineFallback: true,
-    });
-
-    expect(
-      buildOfflineDataEnvelope(
-        new URL('https://reader.example.com/settings/__data.json'),
-      ),
-    ).toBeNull();
-    expect(
-      buildOfflineDataEnvelope(
-        new URL('https://reader.example.com/articles/art-1/__data.json'),
-      ),
-    ).toBeNull();
-  });
   it('ignores same-view synthetic fallback payloads when a live snapshot or recovered shelf is active', () => {
     expect(
       shouldIgnoreStaleOfflineFallback({
