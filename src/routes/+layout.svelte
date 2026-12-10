@@ -201,6 +201,7 @@
   let mobileSyncStatusEl = $state<HTMLDivElement | null>(null);
   let sidebarOpener: HTMLElement | null = null;
   let showShortcuts = $state(false);
+  let shortcutsPreviouslyFocused = $state<HTMLElement | null>(null);
   let showQuickJump = $state(false);
   let quickJumpPreviouslyFocused = $state<HTMLElement | null>(null);
   let pendingQuickJumpFocus = false;
@@ -1996,18 +1997,22 @@
     }
   }
 
-  function openAddFeedModal() {
+  function openAddFeedModal(options?: {
+    previouslyFocused?: HTMLElement | null;
+  }) {
     suppressAddFeedCleanupFocus = false;
     addFeedBusy = false;
     addFeedPreviouslyFocused =
-      isMobileViewport && sidebarOpen
-        ? mobileMoreButtonEl
-        : (document.activeElement as HTMLElement | null);
+      options?.previouslyFocused !== undefined
+        ? options.previouslyFocused
+        : isMobileViewport && sidebarOpen
+          ? mobileMoreButtonEl
+          : (document.activeElement as HTMLElement | null);
     if (isMobileViewport && sidebarOpen) closeSidebar(false);
     showAddFeedModal = true;
   }
 
-  setContext('openAddFeed', openAddFeedModal);
+  setContext('openAddFeed', () => openAddFeedModal());
 
   function guardSyncStatusFocus(mutate: () => void) {
     const hadStatusFocus =
@@ -2667,6 +2672,23 @@
     }
   });
 
+  $effect(() => {
+    if (!showShortcuts) {
+      shortcutsPreviouslyFocused = null;
+    }
+  });
+
+  function openShortcutsModal(previouslyFocused?: HTMLElement | null) {
+    shortcutsPreviouslyFocused =
+      previouslyFocused !== undefined
+        ? previouslyFocused
+        : isMobileViewport && sidebarOpen
+          ? mobileMoreButtonEl
+          : (document.activeElement as HTMLElement | null);
+    if (isMobileViewport && sidebarOpen) closeSidebar(false);
+    showShortcuts = true;
+  }
+
   function openQuickJumpModal() {
     suppressQuickJumpCleanupFocus = false;
     pendingQuickJumpFocus = false;
@@ -2714,10 +2736,12 @@
   function handleQuickJumpCommand(commandId: string) {
     if (isMobileViewport && sidebarOpen) closeSidebar(false);
     switch (commandId) {
-      case 'add-feed':
+      case 'add-feed': {
+        const previouslyFocused = quickJumpPreviouslyFocused;
         suppressQuickJumpCleanupFocus = true;
-        openAddFeedModal();
+        openAddFeedModal({ previouslyFocused });
         break;
+      }
       case 'sync-feeds':
         if (!syncing && !isOffline()) {
           void handleManualSync();
@@ -2727,10 +2751,12 @@
         sidebarUnreadOnly = !sidebarUnreadOnly;
         setSidebarUnreadOnly(sidebarUnreadOnly);
         break;
-      case 'shortcuts':
+      case 'shortcuts': {
+        const previouslyFocused = quickJumpPreviouslyFocused;
         suppressQuickJumpCleanupFocus = true;
-        showShortcuts = true;
+        openShortcutsModal(previouslyFocused);
         break;
+      }
     }
   }
 
@@ -2860,7 +2886,7 @@
         return true;
       }
       if (action === 'help') {
-        showShortcuts = true;
+        openShortcutsModal();
       } else if (action === 'add-feed') {
         openAddFeedModal();
       } else if (action === 'sync') {
@@ -3935,7 +3961,7 @@
                 <button
                   type="button"
                   class="nav-icon-button"
-                  onclick={openAddFeedModal}
+                  onclick={() => openAddFeedModal()}
                   aria-label="Add feed"
                 >
                   <svg
@@ -4348,7 +4374,7 @@
               <button
                 type="button"
                 class="nav-item bg-transparent text-left"
-                onclick={() => (showShortcuts = true)}
+                onclick={() => openShortcutsModal()}
               >
                 <span class="flex h-5 w-5 items-center justify-center">
                   <svg
@@ -5326,6 +5352,8 @@
       bind:open={showShortcuts}
       reader={isArticleView}
       readerMode={activeReaderMode}
+      previouslyFocused={shortcutsPreviouslyFocused}
+      fallbackFocus={() => mainContentEl}
     />
   </div>
 {:else}
