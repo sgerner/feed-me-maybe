@@ -2000,4 +2000,127 @@ describe('/search +page.svelte combobox semantics and loading focus preservation
       });
     }
   });
+
+  it('reloads active search results and refreshes counts when archiving and undoing a preference chip', async () => {
+    const firstHiddenArticle = {
+      ...makeSearchArticle({
+        id: 'art-hidden-search-sync-1',
+        feedId: 'feed-alpha',
+        feedTitle: 'Alpha Tech',
+        title: 'First Auto-Hidden Story',
+      }),
+      hidden: 1,
+      hideReason: 'preference_model',
+      matchedFeatures: [
+        {
+          id: 'pref-crypto',
+          type: 'topic',
+          label: 'topic:crypto',
+          contribution: -1.4,
+          active: true,
+        },
+      ],
+    };
+    const secondHiddenArticle = {
+      ...makeSearchArticle({
+        id: 'art-hidden-search-sync-2',
+        feedId: 'feed-alpha',
+        feedTitle: 'Alpha Tech',
+        title: 'Second Auto-Hidden Story',
+      }),
+      hidden: 1,
+      hideReason: 'preference_model',
+      matchedFeatures: [
+        {
+          id: 'pref-sponsored',
+          type: 'phrase',
+          label: 'phrase:sponsored',
+          contribution: -1.1,
+          active: true,
+        },
+      ],
+    };
+
+    let currentArticles = [firstHiddenArticle, secondHiddenArticle];
+    let searchFetchCount = 0;
+
+    const ctx = await mountSearchPage({
+      initialUrl: 'http://localhost/search?q=is%3Ahidden',
+      onSearchFetch: () => {
+        searchFetchCount += 1;
+        return Response.json({
+          articles: currentArticles,
+          total: currentArticles.length,
+          nextCursor: null,
+          sort: 'relevance',
+        });
+      },
+    });
+    const { document, flushUi } = ctx;
+    await flushUi();
+
+    expect(searchFetchCount).toBe(1);
+    expect(
+      document.querySelector('[data-article-id="art-hidden-search-sync-1"]'),
+    ).not.toBeNull();
+    expect(
+      document.querySelector('[data-article-id="art-hidden-search-sync-2"]'),
+    ).not.toBeNull();
+    expect(document.body.textContent).toContain('2 matches');
+
+    navMocks.invalidate.mockClear();
+    csrfMocks.fetchWithCsrf.mockImplementationOnce(async () => {
+      currentArticles = [secondHiddenArticle];
+      return new Response(JSON.stringify({ success: true, restoredCount: 1 }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+
+    const archiveBtn = document.querySelector<HTMLButtonElement>(
+      '[data-article-id="art-hidden-search-sync-1"] [data-pref-id="pref-crypto"] button',
+    );
+    expect(archiveBtn).not.toBeNull();
+    archiveBtn!.focus();
+    archiveBtn!.click();
+    await flushUi();
+
+    expect(navMocks.invalidate).toHaveBeenCalledWith('app:reader-counts');
+    expect(searchFetchCount).toBe(2);
+    expect(
+      document.querySelector('[data-article-id="art-hidden-search-sync-1"]'),
+    ).toBeNull();
+    expect(
+      document.querySelector('[data-article-id="art-hidden-search-sync-2"]'),
+    ).not.toBeNull();
+    expect(document.body.textContent).toContain('1 match');
+    expect(document.activeElement).not.toBe(document.body);
+
+    const undoToast = getToasts().find(
+      (toast) => toast.action?.label === 'Undo',
+    );
+    expect(undoToast?.action?.run).toBeTypeOf('function');
+
+    navMocks.invalidate.mockClear();
+    csrfMocks.fetchWithCsrf.mockImplementationOnce(async () => {
+      currentArticles = [firstHiddenArticle, secondHiddenArticle];
+      return new Response(JSON.stringify({ success: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+
+    await undoToast!.action!.run();
+    await flushUi();
+
+    expect(navMocks.invalidate).toHaveBeenCalledWith('app:reader-counts');
+    expect(searchFetchCount).toBe(3);
+    expect(
+      document.querySelector('[data-article-id="art-hidden-search-sync-1"]'),
+    ).not.toBeNull();
+    expect(
+      document.querySelector('[data-article-id="art-hidden-search-sync-2"]'),
+    ).not.toBeNull();
+    expect(document.body.textContent).toContain('2 matches');
+  });
 });

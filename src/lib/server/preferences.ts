@@ -2152,6 +2152,7 @@ export function isArticleExemptFromAutoHide(
        WHERE article_id = ?
          AND action IN ('restore', 'unhide', 'unreject', 'boost', 'thumbs_up')
          AND undone_at IS NULL
+         AND before_state IS NOT after_state
        LIMIT 1`,
     )
     .get(articleId);
@@ -3617,7 +3618,8 @@ function autoHideScoredArticlesBatch(
          FROM article_state_history
          WHERE article_id IN (${placeholders})
            AND action IN ('restore', 'unhide', 'unreject', 'boost', 'thumbs_up')
-           AND undone_at IS NULL`,
+           AND undone_at IS NULL
+           AND before_state IS NOT after_state`,
       )
       .all(...chunk) as Array<{ article_id: string }>;
     for (const row of restoredHistory) {

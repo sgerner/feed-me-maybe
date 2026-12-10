@@ -1035,6 +1035,7 @@
       allowIncompleteStrip?: boolean;
       preserveError?: boolean;
       trigger?: HTMLElement | null;
+      silent?: boolean;
     } = {},
   ): Promise<boolean> {
     const focusGuard = options.trigger
@@ -1049,12 +1050,16 @@
     loadMoreUnauthorized = false;
     const controller = new AbortController();
     searchController = controller;
-    loading = true;
+    if (!options.silent) {
+      loading = true;
+    }
     if (!options.preserveError) {
       errorMessage = '';
     }
     searchUnauthorized = false;
-    statusAnnouncement = 'Searching your library.';
+    if (!options.silent) {
+      statusAnnouncement = 'Searching your library.';
+    }
     if (focusGuard?.hadFocus) {
       focusGuard.focusInterim(
         () =>
@@ -3536,6 +3541,15 @@
       )}
       matchesArticleFilter={matchesActiveSearchArticle}
       onSnapshotCountDelta={handleSnapshotCountDelta}
+      onPreferenceMutation={async () => {
+        invalidateReaderCounts();
+        if (
+          !offlineResults &&
+          (typeof navigator === 'undefined' || navigator.onLine !== false)
+        ) {
+          await runSearch(false, { silent: true });
+        }
+      }}
       queuePagination={searchQueuePagination}
       streamOrigin={activeSearchOrigin}
       emptyTitle={offlineResults

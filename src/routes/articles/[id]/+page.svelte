@@ -2058,21 +2058,25 @@
           () => articleTitleEl,
           () => backToListLinkEl,
         ],
-        onArchived: () => {
+        onArchived: async () => {
           matchedFeatures =
             updateAttributionFeaturesActiveState(
               matchedFeatures,
               feature,
               false,
             ) ?? [];
+          invalidateReaderCounts();
+          await refreshAll().catch(() => {});
         },
-        onRestored: () => {
+        onRestored: async () => {
           matchedFeatures =
             updateAttributionFeaturesActiveState(
               matchedFeatures,
               feature,
               true,
             ) ?? [];
+          invalidateReaderCounts();
+          await refreshAll().catch(() => {});
         },
         onAnnounce: (message) => {
           attributionStatusAnnouncement = message;
