@@ -19,7 +19,7 @@ import {
   ProviderHttpError,
   readNonOkProviderHttpError,
 } from './provider-error.ts';
-import { redactSecrets } from './redact.ts';
+import { MAX_DIAGNOSTIC_ERROR_LENGTH, redactBoundedSecrets } from './redact.ts';
 
 const MAX_JSON_OBJECT_CANDIDATES = 32;
 const MAX_JSON_CANDIDATE_CHARS = 64 * 1024;
@@ -640,10 +640,14 @@ export function createAiClient(config: AiClientConfig) {
     try {
       parsedBody = JSON.parse(rawBody);
     } catch {
-      const detail = redactSecrets(
-        rawBody.slice(0, 300).replace(/\s+/g, ' ').trim(),
+      const detail = redactBoundedSecrets(
+        rawBody.trimStart(),
+        MAX_DIAGNOSTIC_ERROR_LENGTH,
         [apiKey],
-      );
+      )
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 300);
       throw new Error(
         `AI provider returned invalid JSON response${detail ? `: ${detail}` : ''}`,
       );
@@ -727,9 +731,14 @@ export function createAiClient(config: AiClientConfig) {
     const refusal = coerceText(choice?.message?.refusal) || arrayRefusal;
     if (refusal || finishReason === 'content_filter') {
       const redactedRefusal = refusal
-        ? redactSecrets(refusal.replace(/\s+/g, ' ').trim().slice(0, 300), [
-            apiKey,
-          ])
+        ? redactBoundedSecrets(
+            refusal.trimStart(),
+            MAX_DIAGNOSTIC_ERROR_LENGTH,
+            [apiKey],
+          )
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 300)
         : '';
       throw new AiRefusalError(
         redactedRefusal
