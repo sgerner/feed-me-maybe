@@ -1022,4 +1022,67 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
     };
     expect(recoverySkipJson.nodes[1]).toEqual({ type: 'skip' });
   });
+
+  it('aborts a hanging /__data.json fetch after 10s timeout and returns synthetic offline devalue envelope', async () => {
+    vi.useFakeTimers();
+    try {
+      workerMocks.meta.set('active-scope', 'admin');
+      const dataRoute = workerMocks.routes.find((route) =>
+        route.match({
+          request: new Request('https://reader.example.com/search/__data.json'),
+          url: new URL('https://reader.example.com/search/__data.json'),
+        }),
+      );
+      expect(dataRoute).toBeDefined();
+      const runDataHandler = dataRoute!.handler as (ctx: {
+        request: Request;
+        url: URL;
+      }) => Promise<Response>;
+
+      let capturedSignal: AbortSignal | undefined;
+      const fetchSpy = vi
+        .spyOn(globalThis, 'fetch')
+        .mockImplementation((_input, init) => {
+          capturedSignal = init?.signal ?? undefined;
+          return new Promise<Response>((_resolve, reject) => {
+            capturedSignal?.addEventListener(
+              'abort',
+              () => reject(capturedSignal?.reason ?? new Error('aborted')),
+              { once: true },
+            );
+          });
+        });
+
+      const url = new URL(
+        'https://reader.example.com/search/__data.json?x-sveltekit-invalidated=11',
+      );
+      const responsePromise = runDataHandler({
+        request: new Request(url),
+        url,
+      });
+
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(capturedSignal).toBeDefined();
+      expect(capturedSignal!.aborted).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(10_000);
+      const response = await responsePromise;
+
+      expect(capturedSignal!.aborted).toBe(true);
+      expect(response.status).toBe(200);
+      expect(response.headers.get('Content-Type')).toBe('application/json');
+      const payload = (await response.json()) as {
+        type: string;
+        nodes: Array<{ type: string; data?: unknown[] } | null>;
+      };
+      expect(payload.type).toBe('data');
+      expect(devalue.unflatten(payload.nodes[0]!.data!)).toMatchObject({
+        userId: 'admin',
+        sessionId: 'offline',
+        offlineFallback: true,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

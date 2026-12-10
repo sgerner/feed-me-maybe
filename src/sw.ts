@@ -538,13 +538,19 @@ registerRoute(
 // Keep client-side SvelteKit route transitions inside the live PWA shell when
 // offline by returning an empty uncached devalue envelope on network error,
 // allowing the target route component to hydrate its reading shelf from IndexedDB.
+const DATA_JSON_NETWORK_TIMEOUT_MS = 10_000;
+
 registerRoute(
   ({ url }) =>
     url.origin === self.location.origin &&
     url.pathname.endsWith('/__data.json'),
   async ({ request, url }) => {
     try {
-      return await fetch(request);
+      const timeoutSignal = AbortSignal.timeout(DATA_JSON_NETWORK_TIMEOUT_MS);
+      const signal = request.signal
+        ? AbortSignal.any([request.signal, timeoutSignal])
+        : timeoutSignal;
+      return await fetch(request, { signal });
     } catch {
       const activeScope = await getMetaValue('active-scope').catch(
         () => undefined,

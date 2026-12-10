@@ -3483,4 +3483,116 @@ describe('/recovery +page.svelte restores beyond the 100-item cached slice', () 
     await flushUi();
     expect(recoveryFetches).toBe(3);
   });
+
+  it('uses shallow goto with page state on reason, feed, search query, and reset filter changes', async () => {
+    const mocks = globalThis.__recoveryPageTestMocks!;
+    mocks.fetchWithCsrf.mockImplementation(async (url: string) => {
+      if (url.startsWith('/api/article-state/recovery')) {
+        return new Response(
+          JSON.stringify({
+            articles: [],
+            nextCursor: null,
+            reasonCounts: {
+              actionable: 1,
+              all: 1,
+              preference_model: 1,
+              manual_hide: 0,
+              rejected: 0,
+              hide_on_open: 0,
+              cleared: 0,
+            },
+            feeds: [{ id: 'feed-alpha', title: 'Alpha Feed', count: 1 }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    const target = dom.document.getElementById('app')!;
+    mountedInstance = mount(RecoveryPageComponent, { target });
+    await flushUi();
+    mocks.goto.mockClear();
+
+    // 1. Reason filter change
+    const manualHideBtn = target.querySelector<HTMLButtonElement>(
+      '[data-reason-filter="manual_hide"]',
+    );
+    expect(manualHideBtn).not.toBeNull();
+    manualHideBtn!.click();
+    await flushUi();
+
+    expect(mocks.goto).toHaveBeenLastCalledWith(
+      '/recovery?reason=manual_hide',
+      {
+        state: undefined,
+        shallow: true,
+        replace: true,
+        reset: false,
+      },
+    );
+
+    // 2. Feed filter change
+    const feedSelect = target.querySelector<HTMLSelectElement>(
+      '#recovery-feed-filter',
+    );
+    expect(feedSelect).not.toBeNull();
+    Object.defineProperty(feedSelect!, 'value', {
+      value: 'feed-alpha',
+      writable: true,
+      configurable: true,
+    });
+    feedSelect!.dispatchEvent(new dom.Event('change', { bubbles: true }));
+    await flushUi();
+
+    expect(mocks.goto).toHaveBeenLastCalledWith(
+      '/recovery?reason=manual_hide&feedId=feed-alpha',
+      {
+        state: undefined,
+        shallow: true,
+        replace: true,
+        reset: false,
+      },
+    );
+
+    // 3. Search query change
+    const searchEl = target.querySelector<HTMLInputElement>('#recovery-search');
+    expect(searchEl).not.toBeNull();
+    searchEl!.value = 'quantum';
+    searchEl!.dispatchEvent(new dom.Event('input', { bubbles: true }));
+    searchEl!
+      .closest('form')!
+      .dispatchEvent(
+        new dom.Event('submit', { bubbles: true, cancelable: true }),
+      );
+    await flushUi();
+
+    expect(mocks.goto).toHaveBeenLastCalledWith(
+      '/recovery?reason=manual_hide&feedId=feed-alpha&q=quantum',
+      {
+        state: undefined,
+        shallow: true,
+        replace: true,
+        reset: false,
+      },
+    );
+
+    // 4. Reset all filters
+    const resetBtn = Array.from(target.querySelectorAll('button')).find((btn) =>
+      /reset filters/i.test(btn.textContent ?? ''),
+    );
+    expect(resetBtn).toBeDefined();
+    mocks.page.url = new URL(
+      'http://localhost/recovery?reason=manual_hide&feedId=feed-alpha&q=quantum',
+    );
+    resetBtn!.click();
+    await flushUi();
+
+    expect(mocks.goto).toHaveBeenLastCalledWith('/recovery', {
+      state: undefined,
+      shallow: true,
+      replace: true,
+      reset: false,
+    });
+  });
 });

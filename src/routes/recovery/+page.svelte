@@ -538,6 +538,8 @@
     if (target !== current) {
       try {
         await goto(target, {
+          state: pageStore.state,
+          shallow: true,
           replace: true,
           reset: false,
         });
