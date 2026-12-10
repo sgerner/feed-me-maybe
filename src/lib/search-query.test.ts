@@ -12,6 +12,7 @@ import {
   buildSearchQuery,
   canonicalizeSearchQuery,
   clearOfflineSearchTokenCache,
+  clearQueryFilters,
   deriveToolbarStateFromQuery,
   extractStandaloneNegation,
   findActiveSavedSearchId,
@@ -35,6 +36,7 @@ import {
   searchCachedArticles,
   SearchQueryError,
   setQueryCategoryFilter,
+  setQueryCustomDateRange,
   setQueryStateFilter,
   shouldRemoveArticleFromStream,
   shouldRemoveOfflineUpdatedArticle,
@@ -2164,5 +2166,108 @@ describe('lazy offline field tokenization and revision/hash token cache', () => 
       feeds,
     });
     expect(dupIdResult.articles.map((a) => a.id)).toEqual(['eng-a-1']);
+  });
+
+  it('derives customDateFrom and customDateTo from after:, before:, and date: tokens', () => {
+    expect(
+      deriveToolbarStateFromQuery(
+        'sveltekit after:2026-11-01 before:2026-12-01',
+      ),
+    ).toMatchObject({
+      datePreset: 'custom',
+      customDateFrom: '2026-11-01',
+      customDateTo: '2026-12-01',
+    });
+
+    expect(
+      deriveToolbarStateFromQuery('sveltekit date:2026-11-05/2026-11-20'),
+    ).toMatchObject({
+      datePreset: 'custom',
+      customDateFrom: '2026-11-05',
+      customDateTo: '2026-11-20',
+    });
+
+    expect(
+      deriveToolbarStateFromQuery('sveltekit date:2026-11-15'),
+    ).toMatchObject({
+      datePreset: 'custom',
+      customDateFrom: '2026-11-15',
+      customDateTo: '2026-11-15',
+    });
+
+    expect(
+      deriveToolbarStateFromQuery('sveltekit before:2026-12-01'),
+    ).toMatchObject({
+      datePreset: 'custom',
+      customDateFrom: '',
+      customDateTo: '2026-12-01',
+    });
+
+    // Rolling preset clears custom date inputs when no before: bound exists
+    expect(
+      deriveToolbarStateFromQuery('sveltekit after:2026-11-01 after:7d'),
+    ).toMatchObject({
+      datePreset: '7d',
+      customDateFrom: '',
+      customDateTo: '',
+    });
+
+    // Invalid calendar dates do not populate visual pickers
+    expect(
+      deriveToolbarStateFromQuery('sveltekit after:2026-02-30'),
+    ).toMatchObject({
+      datePreset: 'custom',
+      customDateFrom: '',
+      customDateTo: '',
+    });
+  });
+
+  it('serializes custom date ranges with setQueryCustomDateRange and resets filters with clearQueryFilters', () => {
+    expect(
+      setQueryCustomDateRange(
+        'sveltekit after:7d is:unread',
+        '2026-11-01',
+        '2026-12-01',
+      ),
+    ).toBe('sveltekit is:unread after:2026-11-01 before:2026-12-01');
+
+    expect(
+      setQueryCustomDateRange(
+        'sveltekit after:2026-11-01 before:2026-12-01',
+        '2026-11-10',
+        '',
+      ),
+    ).toBe('sveltekit after:2026-11-10');
+
+    expect(
+      setQueryCustomDateRange(
+        'sveltekit date:2026-11-01/2026-12-01',
+        '',
+        '2026-12-15',
+      ),
+    ).toBe('sveltekit before:2026-12-15');
+
+    // Inverted range leaves query unchanged
+    expect(
+      setQueryCustomDateRange(
+        'sveltekit is:unread',
+        '2026-12-10',
+        '2026-12-01',
+      ),
+    ).toBe('sveltekit is:unread');
+
+    // clearQueryFilters removes filter operators and unwraps scopes while keeping plain terms
+    const reset = clearQueryFilters(
+      'sveltekit title:"remote functions" is:unread feed:f1 category:Tech after:2026-11-01 before:2026-12-01 -feed:f2 NOT spam',
+    );
+    expect(reset).toBe('sveltekit "remote functions"');
+    expect(deriveToolbarStateFromQuery(reset).activeFilterCount).toBe(0);
+
+    // Filter-only query resets to empty string
+    expect(clearQueryFilters('is:saved after:7d category:Tech')).toBe('');
+
+    // Preserves valid OR between plain terms and strips orphaned OR
+    expect(clearQueryFilters('rust OR wasm is:unread')).toBe('rust OR wasm');
+    expect(clearQueryFilters('is:unread OR rust OR after:7d')).toBe('rust');
   });
 });

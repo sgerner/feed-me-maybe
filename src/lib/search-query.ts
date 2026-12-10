@@ -1685,8 +1685,37 @@ export type DerivedSearchToolbarState = {
   feedValue: string;
   categoryValue: string;
   datePreset: SearchDatePresetValue;
+  customDateFrom: string;
+  customDateTo: string;
   activeFilterCount: number;
 };
+
+function extractIsoDateOnly(
+  rawValue: string,
+  operator: 'after' | 'before' | 'date' = 'date',
+): string {
+  let normalized = unquoteSearchValue(rawValue).trim();
+  if (!normalized) return '';
+  if (operator !== 'before' && normalized.endsWith('/')) {
+    normalized = normalized.slice(0, -1).trim();
+  } else if (operator === 'before' && normalized.startsWith('/')) {
+    normalized = normalized.slice(1).trim();
+  }
+  const match = normalized.match(STRICT_ISO_DATE_ONLY_RE);
+  if (!match) return '';
+  const year = Number.parseInt(match[1], 10);
+  const month = Number.parseInt(match[2], 10);
+  const day = Number.parseInt(match[3], 10);
+  if (
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > daysInUtcMonth(year, month - 1)
+  ) {
+    return '';
+  }
+  return `${match[1]}-${match[2]}-${match[3]}`;
+}
 
 function isUnquotedOperatorToken(
   token: string,
@@ -1792,6 +1821,8 @@ export function deriveToolbarStateFromQuery(
   let categoryValue = '';
   let afterPreset: SearchDatePresetValue = '';
   let hasBeforeBound = false;
+  let customDateFrom = '';
+  let customDateTo = '';
   const positiveScopes = new Set<SearchScope>();
   let hasExclusions = false;
 
@@ -1850,6 +1881,8 @@ export function deriveToolbarStateFromQuery(
       const detected = normalizeDatePresetToken('after', op.value);
       if (detected) {
         afterPreset = detected;
+        customDateFrom =
+          detected === 'custom' ? extractIsoDateOnly(op.value, 'after') : '';
       }
       continue;
     }
@@ -1857,6 +1890,7 @@ export function deriveToolbarStateFromQuery(
     if (op.name === 'before') {
       if (op.value.trim()) {
         hasBeforeBound = true;
+        customDateTo = extractIsoDateOnly(op.value, 'before');
       }
       continue;
     }
@@ -1870,18 +1904,32 @@ export function deriveToolbarStateFromQuery(
         const endPart = trimmedVal.slice(slashIndex + 1).trim();
         if (!startPart && !endPart) {
           afterPreset = 'custom';
+          customDateFrom = '';
+          customDateTo = '';
         } else {
           afterPreset = startPart
             ? normalizeDatePresetToken('after', startPart)
             : '';
+          customDateFrom = startPart
+            ? extractIsoDateOnly(startPart, 'date')
+            : '';
           hasBeforeBound = Boolean(endPart);
+          customDateTo = endPart ? extractIsoDateOnly(endPart, 'date') : '';
         }
       } else if (STRICT_ISO_DATE_ONLY_RE.test(trimmedVal)) {
         afterPreset = 'custom';
         hasBeforeBound = true;
+        const exactDay = extractIsoDateOnly(trimmedVal, 'date');
+        customDateFrom = exactDay;
+        customDateTo = exactDay;
       } else {
         afterPreset = normalizeDatePresetToken('after', trimmedVal);
         hasBeforeBound = false;
+        customDateFrom =
+          afterPreset === 'custom'
+            ? extractIsoDateOnly(trimmedVal, 'date')
+            : '';
+        customDateTo = '';
       }
       continue;
     }
@@ -1922,6 +1970,8 @@ export function deriveToolbarStateFromQuery(
     feedValue,
     categoryValue,
     datePreset,
+    customDateFrom: datePreset === 'custom' ? customDateFrom : '',
+    customDateTo: datePreset === 'custom' ? customDateTo : '',
     activeFilterCount,
   };
 }
@@ -2043,6 +2093,74 @@ export function setQueryDatePreset(
   }
   if (preset) {
     kept.push(`after:${preset}`);
+  }
+  return kept.join(' ').trim();
+}
+
+export function setQueryCustomDateRange(
+  rawQuery: string,
+  fromDate: string,
+  toDate: string,
+): string {
+  const validFrom = extractIsoDateOnly(fromDate, 'after');
+  const validTo = extractIsoDateOnly(toDate, 'before');
+  if (validFrom && validTo && validFrom > validTo) {
+    return rawQuery.trim();
+  }
+  const tokens = tokenizeSearchInput(rawQuery);
+  const kept: string[] = [];
+  for (const token of tokens) {
+    const op = isUnquotedOperatorToken(token);
+    if (
+      op &&
+      !op.negated &&
+      (op.name === 'after' || op.name === 'before' || op.name === 'date')
+    ) {
+      continue;
+    }
+    kept.push(token);
+  }
+  if (validFrom) {
+    kept.push(`after:${validFrom}`);
+  }
+  if (validTo) {
+    kept.push(`before:${validTo}`);
+  }
+  return kept.join(' ').trim();
+}
+
+export function clearQueryFilters(rawQuery: string): string {
+  const tokens = tokenizeSearchInput(rawQuery);
+  const kept: string[] = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (token === 'OR') {
+      if (kept.length > 0 && kept[kept.length - 1] !== 'OR') {
+        kept.push(token);
+      }
+      continue;
+    }
+    if (token === 'NOT') {
+      if (i + 1 < tokens.length) {
+        i += 1;
+      }
+      continue;
+    }
+    if (token.startsWith('-') && token.length > 1) {
+      continue;
+    }
+    const op = isUnquotedOperatorToken(token);
+    if (op) {
+      const opScope = scopeFromOperatorName(op.name);
+      if (opScope && op.value) {
+        kept.push(quoteSearchTokenIfNeeded(op.value));
+      }
+      continue;
+    }
+    kept.push(token);
+  }
+  while (kept.length > 0 && kept[kept.length - 1] === 'OR') {
+    kept.pop();
   }
   return kept.join(' ').trim();
 }
