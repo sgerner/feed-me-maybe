@@ -1126,4 +1126,231 @@ describe('/history +page.svelte pagination, offline shelf fallback, sign-out cle
     flushSync();
     expect(clearTrigger.disabled).toBe(true);
   });
+
+  it('hands off focus when Clear history drops historyCount to 0, returns focus when saved stories remain, and handles dialog cancel when disabled', async () => {
+    const unsavedArticle: OfflineArticle & { read_at: number } = {
+      id: 'hist-focus-unsaved-1',
+      url: 'https://example.com/focus-unsaved-1',
+      title: 'Focus Unsaved Story',
+      feed_id: 'feed-1',
+      feed_title: 'Feed One',
+      feed_enabled: true,
+      read: true,
+      read_at: 2_000,
+      saved: false,
+      thumbs_up: false,
+      hidden: false,
+    };
+    const savedArticle: OfflineArticle & { read_at: number } = {
+      id: 'hist-focus-saved-1',
+      url: 'https://example.com/focus-saved-1',
+      title: 'Focus Saved Story',
+      feed_id: 'feed-1',
+      feed_title: 'Feed One',
+      feed_enabled: true,
+      read: true,
+      read_at: 3_000,
+      saved: true,
+      thumbs_up: false,
+      hidden: false,
+    };
+
+    const reactiveData = createReactiveBox({
+      articles: [unsavedArticle],
+      page: 1,
+      totalPages: 1,
+      totalArticles: 1,
+      initialHasMore: false,
+      nextCursor: null as string | null,
+      snapshotAt: 20_000,
+      snapshotRevision: 10,
+      offlineFallback: false,
+    });
+
+    mounted = mount(HistoryPage, {
+      target: mainEl,
+      props: {
+        get data() {
+          return reactiveData.current;
+        },
+      },
+    });
+    flushSync();
+
+    const clearTrigger = env.container.querySelector(
+      '[data-clear-history]',
+    ) as HTMLButtonElement;
+    const searchReadLink = env.container.querySelector(
+      'a[href="/search?q=is%3Aread"]',
+    ) as HTMLAnchorElement;
+    expect(clearTrigger).toBeTruthy();
+    expect(searchReadLink).toBeTruthy();
+
+    // 1. Cancel while Clear history is enabled restores focus to Clear history
+    clearTrigger.focus();
+    clearTrigger.click();
+    flushSync();
+    let dialog = env.container.querySelector(
+      '[role="alertdialog"]',
+    ) as HTMLElement;
+    expect(dialog).toBeTruthy();
+    let cancelBtn = Array.from(dialog.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Cancel',
+    ) as HTMLButtonElement;
+    cancelBtn.focus();
+    cancelBtn.click();
+    flushSync();
+    await vi.waitFor(() => {
+      expect(env.container.querySelector('[role="alertdialog"]')).toBeNull();
+      expect(env.document.activeElement).toBe(clearTrigger);
+    });
+
+    // 2. Cancel when Clear history becomes disabled falls back to Search read
+    clearTrigger.focus();
+    clearTrigger.click();
+    flushSync();
+    dialog = env.container.querySelector('[role="alertdialog"]') as HTMLElement;
+    vi.stubGlobal('navigator', { onLine: false });
+    env.window.dispatchEvent(new env.window.Event('offline'));
+    flushSync();
+    expect(clearTrigger.disabled).toBe(true);
+    cancelBtn = Array.from(dialog.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Cancel',
+    ) as HTMLButtonElement;
+    cancelBtn.focus();
+    cancelBtn.click();
+    flushSync();
+    await vi.waitFor(() => {
+      expect(env.container.querySelector('[role="alertdialog"]')).toBeNull();
+      expect(env.document.activeElement).toBe(searchReadLink);
+    });
+
+    // Restore online state
+    vi.stubGlobal('navigator', { onLine: true });
+    env.window.dispatchEvent(new env.window.Event('online'));
+    flushSync();
+    expect(clearTrigger.disabled).toBe(false);
+
+    // 3. Confirming Clear history when historyCount drops to 0 moves focus to Search read
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        success: true,
+        cleared: 1,
+        preservedSaved: 0,
+      }),
+    );
+    clearTrigger.focus();
+    clearTrigger.click();
+    flushSync();
+    dialog = env.container.querySelector('[role="alertdialog"]') as HTMLElement;
+    let confirmBtn = Array.from(dialog.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Clear history',
+    ) as HTMLButtonElement;
+    confirmBtn.focus();
+    confirmBtn.click();
+    flushSync();
+    await vi.waitFor(() => {
+      expect(env.container.querySelector('[role="alertdialog"]')).toBeNull();
+      expect(clearTrigger.disabled).toBe(true);
+      expect(env.document.activeElement).toBe(searchReadLink);
+    });
+
+    // 4. Confirming Clear history when saved items remain returns focus to Clear history
+    reactiveData.current = {
+      ...reactiveData.current,
+      articles: [savedArticle, unsavedArticle],
+      totalArticles: 2,
+      snapshotAt: 25_000,
+      snapshotRevision: 11,
+    };
+    flushSync();
+    await tick();
+    expect(clearTrigger.disabled).toBe(false);
+
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        success: true,
+        cleared: 1,
+        preservedSaved: 1,
+      }),
+    );
+    clearTrigger.focus();
+    clearTrigger.click();
+    flushSync();
+    dialog = env.container.querySelector('[role="alertdialog"]') as HTMLElement;
+    confirmBtn = Array.from(dialog.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Clear history',
+    ) as HTMLButtonElement;
+    confirmBtn.focus();
+    confirmBtn.click();
+    flushSync();
+    await vi.waitFor(() => {
+      expect(env.container.querySelector('[role="alertdialog"]')).toBeNull();
+      expect(clearTrigger.disabled).toBe(false);
+      expect(env.document.activeElement).toBe(clearTrigger);
+    });
+  });
+
+  it('hands off focus to Filter by feed when Reset filters unmounts on /history', async () => {
+    const reactiveData = createReactiveBox({
+      articles: [],
+      page: 1,
+      totalPages: 1,
+      totalArticles: 0,
+      initialHasMore: false,
+      nextCursor: null as string | null,
+      snapshotAt: 30_000,
+      snapshotRevision: 12,
+      offlineFallback: false,
+      feedId: 'feed-tech',
+      category: '',
+      range: '7d' as '7d' | 'all',
+      from: '',
+      to: '',
+      sort: 'oldest' as 'oldest' | 'newest',
+    });
+
+    navMocks.goto.mockImplementationOnce(async () => {
+      reactiveData.current = {
+        ...reactiveData.current,
+        feedId: '',
+        category: '',
+        range: 'all',
+        from: '',
+        to: '',
+        sort: 'newest',
+      };
+      flushSync();
+    });
+
+    mounted = mount(HistoryPage, {
+      target: mainEl,
+      props: {
+        get data() {
+          return reactiveData.current;
+        },
+      },
+    });
+    flushSync();
+
+    const resetBtn = env.container.querySelector(
+      '[data-reset-history-filters]',
+    ) as HTMLButtonElement;
+    const feedSelect = env.container.querySelector(
+      'select[aria-label="Filter by feed"]',
+    ) as HTMLSelectElement;
+    expect(resetBtn).toBeTruthy();
+    expect(feedSelect).toBeTruthy();
+
+    resetBtn.focus();
+    resetBtn.click();
+    flushSync();
+
+    await vi.waitFor(() => {
+      expect(
+        env.container.querySelector('[data-reset-history-filters]'),
+      ).toBeNull();
+      expect(env.document.activeElement).toBe(feedSelect);
+    });
+  });
 });

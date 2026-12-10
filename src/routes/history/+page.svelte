@@ -36,6 +36,12 @@
   } from '#lib/offline/index.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import {
+    createFocusGuard,
+    findElementById,
+    handoffFocus,
+    runWithFocusHandoff,
+  } from '#lib/utils/focus.ts';
+  import {
     SHELL_FEED_STATE_CONTEXT_KEY,
     type ShellFeedStateContext,
   } from '#lib/utils/sidebar-state.ts';
@@ -129,6 +135,10 @@
   let confirmingClear = $state(false);
   let clearingHistory = $state(false);
   let clearButtonEl = $state<HTMLButtonElement | null>(null);
+  let clearConfirmDialogEl = $state<HTMLDivElement | null>(null);
+  let searchReadLinkEl = $state<HTMLAnchorElement | null>(null);
+  let feedFilterSelectEl = $state<HTMLSelectElement | null>(null);
+  let resetFiltersButtonEl = $state<HTMLButtonElement | null>(null);
   let customFromInput = $state(
     untrack(() => sanitizeHistoryDateInput(data.from)),
   );
@@ -652,14 +662,57 @@
     navigateWithFilters({ sort: nextSort });
   }
 
-  function resetFilters(): void {
-    customFromInput = '';
-    customToInput = '';
-    void goto('/history', { replace: true, reset: false });
+  function getClearHistoryFallbackTargets() {
+    return [
+      () => clearButtonEl,
+      () => searchReadLinkEl,
+      () => feedFilterSelectEl,
+      () => findElementById('main-content'),
+    ];
   }
 
-  async function confirmClearHistory(): Promise<void> {
+  async function resetFilters(
+    trigger?: HTMLButtonElement | null,
+  ): Promise<void> {
+    const focusGuard = createFocusGuard(
+      trigger ?? (() => resetFiltersButtonEl),
+    );
+    await runWithFocusHandoff(
+      async () => {
+        customFromInput = '';
+        customToInput = '';
+        await goto('/history', { replace: true, reset: false });
+      },
+      [
+        () => feedFilterSelectEl,
+        () => searchReadLinkEl,
+        () => findElementById('main-content'),
+      ],
+      { guard: focusGuard, flush: tick },
+    );
+  }
+
+  async function cancelClearHistory(): Promise<void> {
+    if (clearingHistory) return;
+    const focusGuard = createFocusGuard([clearButtonEl, clearConfirmDialogEl]);
+    await runWithFocusHandoff(
+      () => {
+        confirmingClear = false;
+      },
+      getClearHistoryFallbackTargets(),
+      { guard: focusGuard, flush: tick },
+    );
+  }
+
+  async function confirmClearHistory(
+    triggerEl?: HTMLButtonElement | null,
+  ): Promise<void> {
     if (clearingHistory || isOffline) return;
+    const focusGuard = createFocusGuard([
+      triggerEl,
+      clearButtonEl,
+      clearConfirmDialogEl,
+    ]);
     clearingHistory = true;
 
     const clearScope: {
@@ -754,10 +807,10 @@
       } catch {
         // Keep optimistic cleared state if background refresh fails.
       }
-      await tick();
-      if (clearButtonEl && !clearButtonEl.disabled) {
-        clearButtonEl.focus();
-      }
+      await handoffFocus(getClearHistoryFallbackTargets(), {
+        guard: focusGuard,
+        flush: tick,
+      });
     }
   }
 </script>
@@ -807,7 +860,11 @@
         </svg>
         <span>Clear history</span>
       </button>
-      <a href="/search?q=is%3Aread" class="btn preset-tonal no-underline">
+      <a
+        bind:this={searchReadLinkEl}
+        href="/search?q=is%3Aread"
+        class="btn preset-tonal no-underline"
+      >
         Search read
       </a>
     {/snippet}
@@ -815,6 +872,7 @@
 
   {#if confirmingClear}
     <FeedConfirmDialog
+      bind:element={clearConfirmDialogEl}
       idPrefix="history-clear-confirm"
       heading={hasScopeFilters
         ? 'Clear filtered reading history?'
@@ -828,17 +886,13 @@
       busy={clearingHistory}
       class="mb-4"
       onConfirm={confirmClearHistory}
-      onCancel={() => {
-        if (!clearingHistory) {
-          confirmingClear = false;
-          void tick().then(() => clearButtonEl?.focus());
-        }
-      }}
+      onCancel={cancelClearHistory}
     />
   {/if}
 
   <FeedToolbar>
     <select
+      bind:this={feedFilterSelectEl}
       aria-label="Filter by feed"
       onchange={handleFeedChange}
       class="select glass-input h-9 !w-auto max-w-[13rem] py-0 pr-8 pl-2.5 text-xs"
@@ -885,9 +939,10 @@
     {#if hasActiveFilters}
       <button
         type="button"
+        bind:this={resetFiltersButtonEl}
         data-reset-history-filters
         class="btn preset-tonal h-9 px-3 text-xs"
-        onclick={resetFilters}
+        onclick={(event) => void resetFilters(event.currentTarget)}
       >
         Reset filters
       </button>
