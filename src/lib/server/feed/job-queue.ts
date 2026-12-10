@@ -78,7 +78,6 @@ import {
   isSavedArticleBlockedFromCrawlRetry,
   sqlCrawlJobArticleIdExpr,
   sqlEligibleCrawlJobPredicate,
-  sqlFailedCrawlNeedsRetryBody,
   sqlIsLatestArticleCrawlJob,
 } from '#lib/server/feed/crawl-eligibility.ts';
 import { stripHtml } from '#lib/server/normalization.ts';
@@ -6143,7 +6142,6 @@ export function retryFailedArticleCrawls(
                  AND j.status = 'failed'
                 WHERE f.id = ?
                   AND ${eligibleRetryWhere}
-                  AND ${sqlFailedCrawlNeedsRetryBody('a', 'f', 'j')}
                   AND ${sqlIsLatestArticleCrawlJob('j', 'a')}
                 ORDER BY COALESCE(j.completed_at, j.created_at) DESC, j.rowid DESC
               `,
@@ -6167,7 +6165,6 @@ export function retryFailedArticleCrawls(
                 WHERE j.type = ?
                   AND j.status = 'failed'
                   AND ${eligibleRetryWhere}
-                  AND ${sqlFailedCrawlNeedsRetryBody('a', 'f', 'j')}
                   AND ${sqlIsLatestArticleCrawlJob('j', 'a')}
                 ORDER BY COALESCE(j.completed_at, j.created_at) DESC, j.rowid DESC
               `,
