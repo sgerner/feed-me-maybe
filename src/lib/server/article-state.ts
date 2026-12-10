@@ -680,6 +680,13 @@ function stateAfterAction(
     case 'unread':
       after.read = false;
       after.readAt = null;
+      if ((before.clearedAt ?? null) !== null) {
+        after.clearedAt = null;
+        if (!before.rejected && !before.thumbsDown) {
+          after.hidden = false;
+          after.hiddenAt = null;
+        }
+      }
       break;
     case 'save':
       after.saved = true;
@@ -2640,9 +2647,7 @@ export function undoArticleState(
         pendingArticleRestores.push({
           id: row.article_id,
           state: restoredState,
-          clearedAt: restoredState.hidden
-            ? (restoredState.clearedAt ?? null)
-            : null,
+          clearedAt: restoredState.clearedAt ?? null,
         });
         if (!restoredState.hidden && current.hidden) {
           autoHideArticlesToClear.push(row.article_id);

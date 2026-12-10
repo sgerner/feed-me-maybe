@@ -405,6 +405,7 @@ export function appendSearchFilterClauses(
     // and read stories hidden solely via automatic hide_on_open remain searchable
     // in default keyword and is:read queries.
     if (!filters.hidden && !filters.rejected && !filters.saved) {
+      whereParts.push('a.cleared_at IS NULL');
       if (anchorArticleId) {
         whereParts.push(
           '(COALESCE(a.rejected, 0) = 0 OR a.id = ?)',
@@ -711,7 +712,7 @@ export function buildBatchCountQuery(
     outerWhere.push(
       alwaysUnread
         ? 'a.hidden = 0'
-        : `(a.hidden = 0 OR (a.read = 1 AND ${buildPureHideOnOpenWhereClause('a')}))`,
+        : `a.cleared_at IS NULL AND (a.hidden = 0 OR (a.read = 1 AND ${buildPureHideOnOpenWhereClause('a')}))`,
     );
   }
   if (alwaysNotRejected) {
@@ -800,6 +801,15 @@ export function buildBatchCountQuery(
     }
     if (filters.excludeHidden) {
       conds.push('a.hidden = 0');
+      if (
+        !filters.hidden &&
+        !filters.rejected &&
+        !filters.saved &&
+        !alwaysVisible &&
+        !alwaysUnread
+      ) {
+        conds.push('a.cleared_at IS NULL');
+      }
     } else if (
       !filters.hidden &&
       !filters.rejected &&
@@ -809,7 +819,7 @@ export function buildBatchCountQuery(
       conds.push(
         alwaysUnread
           ? 'a.hidden = 0'
-          : `(a.hidden = 0 OR (a.read = 1 AND ${buildPureHideOnOpenWhereClause('a')}))`,
+          : `a.cleared_at IS NULL AND (a.hidden = 0 OR (a.read = 1 AND ${buildPureHideOnOpenWhereClause('a')}))`,
       );
     }
     if (filters.hidden) {

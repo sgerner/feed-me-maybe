@@ -846,4 +846,155 @@ describe('reading history query, routes, and offline snapshot', () => {
       'a-read-saved',
     ]);
   });
+
+  it('unifies clearHistoryArticles with hidden=1, hidden_at, cleared hide reason, and recovery exclusion while preserving saved and unread rows', async () => {
+    const { clearHistoryArticles, listHistoryArticles } =
+      await import('./history');
+    const { listRecoveryArticles } = await import('./article-state');
+    const { getArticleHideReason } = await import('./preferences');
+    const db = testDb.db;
+    const now = Date.now();
+    const feedId = insertTestFeed(db, {
+      id: 'feed-clear-hidden-invariant',
+      title: 'Invariant Feed',
+      now,
+    });
+
+    insertTestArticle(db, {
+      id: 'hist-clear-visible-read',
+      feedId,
+      title: 'Visible Read Story',
+      read: 1,
+      saved: 0,
+      hidden: 0,
+      now: now - 5_000,
+    });
+    insertTestArticle(db, {
+      id: 'hist-clear-hide-on-open',
+      feedId,
+      title: 'Hide On Open Story',
+      read: 1,
+      saved: 0,
+      hidden: 1,
+      now: now - 4_000,
+    });
+    const existingHiddenAt = now - 4_000;
+    db.prepare('UPDATE articles SET hidden_at = ? WHERE id = ?').run(
+      existingHiddenAt,
+      'hist-clear-hide-on-open',
+    );
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES (?, ?, 'hide', ?, ?)`,
+    ).run(
+      'ui-hoo-clear-invariant',
+      'hist-clear-hide-on-open',
+      existingHiddenAt,
+      JSON.stringify({ auto: true, reason: 'hide_on_open' }),
+    );
+    insertTestArticle(db, {
+      id: 'hist-clear-saved-read',
+      feedId,
+      title: 'Saved Read Story',
+      read: 1,
+      saved: 1,
+      hidden: 0,
+      now: now - 3_000,
+    });
+    insertTestArticle(db, {
+      id: 'hist-clear-unread',
+      feedId,
+      title: 'Unread Story',
+      read: 0,
+      saved: 0,
+      hidden: 0,
+      now: now - 2_000,
+    });
+    db.prepare('UPDATE articles SET read_at = updated_at WHERE read = 1').run();
+
+    const clearResult = clearHistoryArticles({ feedId });
+    expect(clearResult).toEqual({ cleared: 2, preservedSaved: 1 });
+
+    const visibleCleared = db
+      .prepare(
+        'SELECT read, saved, hidden, hidden_at, cleared_at FROM articles WHERE id = ?',
+      )
+      .get('hist-clear-visible-read') as {
+      read: number;
+      saved: number;
+      hidden: number;
+      hidden_at: number | null;
+      cleared_at: number | null;
+    };
+    expect(visibleCleared.read).toBe(1);
+    expect(visibleCleared.saved).toBe(0);
+    expect(visibleCleared.hidden).toBe(1);
+    expect(visibleCleared.hidden_at).not.toBeNull();
+    expect(visibleCleared.cleared_at).not.toBeNull();
+
+    const hooCleared = db
+      .prepare(
+        'SELECT read, hidden, hidden_at, cleared_at FROM articles WHERE id = ?',
+      )
+      .get('hist-clear-hide-on-open') as {
+      read: number;
+      hidden: number;
+      hidden_at: number | null;
+      cleared_at: number | null;
+    };
+    expect(hooCleared.read).toBe(1);
+    expect(hooCleared.hidden).toBe(1);
+    expect(hooCleared.hidden_at).toBe(existingHiddenAt);
+    expect(hooCleared.cleared_at).not.toBeNull();
+
+    const savedRow = db
+      .prepare(
+        'SELECT read, saved, hidden, hidden_at, cleared_at FROM articles WHERE id = ?',
+      )
+      .get('hist-clear-saved-read') as {
+      read: number;
+      saved: number;
+      hidden: number;
+      hidden_at: number | null;
+      cleared_at: number | null;
+    };
+    expect(savedRow).toEqual({
+      read: 1,
+      saved: 1,
+      hidden: 0,
+      hidden_at: null,
+      cleared_at: null,
+    });
+
+    const unreadRow = db
+      .prepare(
+        'SELECT read, hidden, hidden_at, cleared_at FROM articles WHERE id = ?',
+      )
+      .get('hist-clear-unread') as {
+      read: number;
+      hidden: number;
+      hidden_at: number | null;
+      cleared_at: number | null;
+    };
+    expect(unreadRow).toEqual({
+      read: 0,
+      hidden: 0,
+      hidden_at: null,
+      cleared_at: null,
+    });
+
+    expect(getArticleHideReason('hist-clear-visible-read', db)).toBe('cleared');
+    expect(getArticleHideReason('hist-clear-hide-on-open', db)).toBe('cleared');
+    expect(listHistoryArticles({ feedId }).articles.map((a) => a.id)).toEqual([
+      'hist-clear-saved-read',
+    ]);
+
+    const recovery = listRecoveryArticles({
+      reason: 'all',
+      feedId,
+      includeCounts: true,
+    });
+    expect(recovery.articles).toEqual([]);
+    expect(recovery.reasonCounts?.all).toBe(0);
+  });
 });
