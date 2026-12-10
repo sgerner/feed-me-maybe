@@ -24,6 +24,7 @@
     isErroredFeed,
     resolveFeedDisplayStatus,
     retryFailedCrawls,
+    syncFeed,
     type OpmlImportResult,
   } from '#lib/feeds.ts';
   import {
@@ -176,6 +177,8 @@
   let editingCategoryValue = $state('');
   let savingCategory = $state(false);
   let retryingCrawlFeedId = $state<string | null>(null);
+  let refreshingFeedId = $state<string | null>(null);
+  let togglingFeedId = $state<string | null>(null);
   let renamingGroupCategory = $state<string | null>(null);
   let renamingGroupValue = $state('');
   let groupActionPending = $state<string | null>(null);
@@ -269,6 +272,107 @@
         () => feedsHeadingEl,
       ]);
     }
+  }
+
+  async function handleRefreshFeed(feed: Feed, triggerEl?: HTMLElement | null) {
+    if (
+      !feed.enabled ||
+      isConfigSuspendedFeed(feed) ||
+      refreshingFeedId !== null ||
+      isFeedMutationBusy()
+    ) {
+      return;
+    }
+    const focusGuard = createFocusGuard(triggerEl);
+    refreshingFeedId = feed.id;
+    try {
+      const outcome = await syncFeed(feed.id);
+      if (outcome !== false && outcome !== 'canceled') {
+        try {
+          await refreshAll();
+        } catch {
+          // Preserve refresh toast if background reload fails.
+        }
+      }
+    } finally {
+      refreshingFeedId = null;
+      await tick();
+      focusGuard.retain([
+        () => findElementById(`feed-refresh-${feed.id}`),
+        () => findElementById(`feed-card-link-${feed.id}`),
+        () => searchInputEl,
+        () => feedsHeadingEl,
+      ]);
+    }
+  }
+
+  async function handleToggleFeedEnabled(
+    feed: Feed,
+    triggerEl?: HTMLElement | null,
+  ) {
+    if (isFeedMutationBusy()) return;
+    const focusGuard = createFocusGuard(triggerEl);
+    const nextEnabled = !feed.enabled;
+    const label = feedLabel(feed);
+    const offlineMessage = nextEnabled
+      ? 'Cannot resume feed while offline. Reconnect and try again.'
+      : 'Cannot pause feed while offline. Reconnect and try again.';
+    const restoreTargets = [
+      () => findElementById(`feed-toggle-enabled-${feed.id}`),
+      () => findElementById(`feed-card-link-${feed.id}`),
+      () => searchInputEl,
+      () => feedsHeadingEl,
+    ];
+    if (
+      await blockOfflineFeedMutation(offlineMessage, focusGuard, restoreTargets)
+    ) {
+      return;
+    }
+
+    let updated = false;
+    let mutationId: number | null = null;
+    togglingFeedId = feed.id;
+    try {
+      await requestFeedMutationJson(
+        `/api/feeds/${feed.id}`,
+        'PATCH',
+        { enabled: nextEnabled },
+        nextEnabled ? 'Failed to resume feed' : 'Failed to pause feed',
+      );
+      mutationId = beginLocalFeedMutation({
+        type: 'set_enabled',
+        feedIds: [feed.id],
+        enabled: nextEnabled,
+      });
+      if (!nextEnabled) {
+        cancelFeedSync([feed.id]);
+      }
+      await syncOfflineFeedsBestEffort(
+        [feed.id],
+        { type: 'update', enabled: nextEnabled },
+        { resumed: nextEnabled },
+      );
+      addToast(nextEnabled ? `Resumed ${label}` : `Paused ${label}`, 'success');
+      updated = true;
+    } catch (error) {
+      addToast(
+        formatFeedMutationError(
+          error,
+          nextEnabled ? 'Failed to resume feed' : 'Failed to pause feed',
+          offlineMessage,
+        ),
+        'error',
+      );
+    } finally {
+      togglingFeedId = null;
+    }
+
+    if (updated) {
+      await refreshFeedsAfterMutation(mutationId);
+    }
+
+    await tick();
+    focusGuard.restore(restoreTargets);
   }
 
   function isOffline(): boolean {
@@ -955,7 +1059,9 @@
   }
 
   function isFeedMutationBusy(): boolean {
-    return Boolean(groupActionPending || savingCategory || batchPending);
+    return Boolean(
+      groupActionPending || savingCategory || batchPending || togglingFeedId,
+    );
   }
 
   function resolveSubmitFocusContext(event: SubmitEvent) {
@@ -2221,7 +2327,7 @@
   {#if selectedIds.length > 0}
     <div
       bind:this={bulkActionsEl}
-      class="glass-card mb-6 flex flex-col gap-3 p-4 lg:flex-row lg:items-center lg:justify-between"
+      class="glass-card sticky top-3 z-20 mb-6 flex flex-col gap-3 p-4 shadow-lg backdrop-blur-xl lg:flex-row lg:items-center lg:justify-between"
       role="region"
       aria-label="Bulk feed actions"
       in:fly={{ y: -8, duration: 180 }}
@@ -2578,6 +2684,15 @@
   {/snippet}
 
   {#snippet feedCard(feed: Feed, index: number)}
+    {@const isEnabled = Boolean(feed.enabled)}
+    {@const isRefreshing = refreshingFeedId === feed.id}
+    {@const isToggling = togglingFeedId === feed.id}
+    {@const refreshDisabled =
+      !isEnabled ||
+      isConfigSuspendedFeed(feed) ||
+      refreshingFeedId !== null ||
+      isFeedMutationBusy()}
+    {@const toggleDisabled = isFeedMutationBusy()}
     <div
       class="glass-card glass-card-hover group flex min-h-44 min-w-0 flex-col p-4"
       in:fly={{
@@ -2813,6 +2928,81 @@
           </button>
         </div>
       {/if}
+
+      <div
+        class="mt-3 flex flex-wrap items-center justify-end gap-1.5 border-t border-white/10 pt-3"
+      >
+        <button
+          id="feed-refresh-{feed.id}"
+          type="button"
+          class="btn preset-tonal inline-flex min-h-6 min-w-6 items-center justify-center gap-1.5 px-2.5 py-1 text-xs {isRefreshing
+            ? 'text-primary-300'
+            : ''}"
+          aria-label={isRefreshing
+            ? `Refreshing ${feedLabel(feed)}`
+            : `Refresh ${feedLabel(feed)}`}
+          aria-disabled={refreshDisabled}
+          aria-busy={isRefreshing}
+          onclick={(event) => {
+            if (guardAriaDisabledClick(event, refreshDisabled)) return;
+            void handleRefreshFeed(feed, event.currentTarget);
+          }}
+          onkeydown={(event) =>
+            guardAriaDisabledKeydown(event, refreshDisabled)}
+        >
+          {#if isRefreshing}
+            <svg
+              class="h-3.5 w-3.5 shrink-0 animate-spin"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              aria-hidden="true"
+            >
+              <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+              <polyline points="21 3 21 9 15 9" />
+            </svg>
+            <span>Refreshing…</span>
+          {:else}
+            Refresh
+          {/if}
+        </button>
+        <button
+          id="feed-toggle-enabled-{feed.id}"
+          type="button"
+          class="btn inline-flex min-h-6 min-w-6 items-center justify-center px-2.5 py-1 text-xs {isEnabled
+            ? 'preset-tonal'
+            : 'border border-primary-400/40 bg-primary-500/20 text-primary-200 hover:bg-primary-500/30'}"
+          aria-label={isEnabled
+            ? isToggling
+              ? `Pausing ${feedLabel(feed)}`
+              : `Pause ${feedLabel(feed)}`
+            : isToggling
+              ? `Resuming ${feedLabel(feed)}`
+              : `Resume ${feedLabel(feed)}`}
+          aria-disabled={toggleDisabled}
+          aria-busy={isToggling}
+          onclick={(event) => {
+            if (guardAriaDisabledClick(event, toggleDisabled)) return;
+            void handleToggleFeedEnabled(feed, event.currentTarget);
+          }}
+          onkeydown={(event) => guardAriaDisabledKeydown(event, toggleDisabled)}
+        >
+          {#if isEnabled}
+            {isToggling ? 'Pausing…' : 'Pause'}
+          {:else}
+            {isToggling ? 'Resuming…' : 'Resume'}
+          {/if}
+        </button>
+        <a
+          id="feed-settings-{feed.id}"
+          href="/feeds/{feed.id}?settings=1"
+          class="btn preset-tonal inline-flex min-h-6 min-w-6 items-center justify-center px-2.5 py-1 text-xs no-underline"
+          aria-label="Settings for {feedLabel(feed)}"
+        >
+          Settings
+        </a>
+      </div>
     </div>
   {/snippet}
 

@@ -68,6 +68,8 @@ vi.mock('#lib/feeds.ts', async (importOriginal) => {
       globalThis.__feedsPageTestMocks?.cancelFeedSync(...args),
     retryFailedCrawls: (...args: unknown[]) =>
       globalThis.__feedsPageTestMocks?.retryFailedCrawls(...args),
+    syncFeed: (...args: unknown[]) =>
+      globalThis.__feedsPageTestMocks?.syncFeed(...args),
   };
 });
 
@@ -154,6 +156,8 @@ type TestFeed = {
   unread_count: number;
   saved_count?: number;
   visible_count: number;
+  auth_password_unreadable?: boolean;
+  cookie_header_unreadable?: boolean;
   total_items?: number;
   last_published_at?: number | null;
   last_activity_at?: number | null;
@@ -176,6 +180,7 @@ type FeedsPageMocks = {
   buildOpmlExportHref: typeof buildOpmlExportHref;
   cancelFeedSync: Mock<(...args: any[]) => any>;
   retryFailedCrawls: Mock<(...args: any[]) => any>;
+  syncFeed: Mock<(...args: any[]) => any>;
   getCachedArticles: Mock<(...args: any[]) => any>;
   getCachedLayoutFeedSummary: Mock<(...args: any[]) => any>;
   hasSyntheticOfflineFallback: typeof hasSyntheticOfflineFallback;
@@ -461,6 +466,12 @@ function sampleFeeds(
     unread_count: item.unread_count ?? 1,
     saved_count: item.saved_count ?? 0,
     visible_count: item.visible_count ?? 5,
+    ...(item.auth_password_unreadable !== undefined
+      ? { auth_password_unreadable: item.auth_password_unreadable }
+      : {}),
+    ...(item.cookie_header_unreadable !== undefined
+      ? { cookie_header_unreadable: item.cookie_header_unreadable }
+      : {}),
     ...(item.total_items !== undefined
       ? { total_items: item.total_items }
       : {}),
@@ -608,6 +619,7 @@ describe('feeds page batch delete alertdialog accessibility', () => {
       buildOpmlExportHref,
       cancelFeedSync: vi.fn(),
       retryFailedCrawls: vi.fn().mockResolvedValue(true),
+      syncFeed: vi.fn().mockResolvedValue('synced'),
       getCachedArticles: vi.fn().mockResolvedValue([]),
       getCachedLayoutFeedSummary: vi.fn().mockResolvedValue(null),
       hasSyntheticOfflineFallback,
@@ -3282,5 +3294,288 @@ describe('feeds page batch delete alertdialog accessibility', () => {
       json: async () => ({ success: true }),
     });
     await flushUi();
+  });
+
+  it('renders inline Refresh, Pause/Resume, and Settings quick actions and pins the bulk actions bar', async () => {
+    const feeds = sampleFeeds([
+      {
+        id: 'feed-active',
+        url: 'https://lobste.rs/rss',
+        title: 'Lobsters',
+        category: 'Engineering',
+        enabled: 1,
+      },
+      {
+        id: 'feed-paused',
+        url: 'https://jvns.ca/atom.xml',
+        title: 'Julia Evans',
+        category: 'Engineering',
+        enabled: 0,
+      },
+      {
+        id: 'feed-suspended',
+        url: 'https://private.example.com/feed.xml',
+        title: 'Private Feed',
+        category: 'Engineering',
+        enabled: 1,
+        auth_password_unreadable: true,
+      },
+    ]);
+    const target = mountFeedsPage(feeds);
+
+    // Active feed card controls
+    const activeRefresh = document.getElementById(
+      'feed-refresh-feed-active',
+    ) as HTMLButtonElement;
+    const activeToggle = document.getElementById(
+      'feed-toggle-enabled-feed-active',
+    ) as HTMLButtonElement;
+    const activeSettings = document.getElementById(
+      'feed-settings-feed-active',
+    ) as HTMLAnchorElement;
+
+    expect(activeRefresh.textContent?.trim()).toBe('Refresh');
+    expect(activeRefresh.getAttribute('aria-disabled')).toBe('false');
+    expect(activeRefresh.getAttribute('aria-busy')).toBe('false');
+    expect(activeRefresh.hasAttribute('aria-pressed')).toBe(false);
+
+    expect(activeToggle.textContent?.trim()).toBe('Pause');
+    expect(activeToggle.getAttribute('aria-disabled')).toBe('false');
+    expect(activeToggle.hasAttribute('aria-pressed')).toBe(false);
+
+    expect(activeSettings.textContent?.trim()).toBe('Settings');
+    expect(activeSettings.getAttribute('href')).toBe(
+      '/feeds/feed-active?settings=1',
+    );
+
+    // Paused feed disables Refresh and shows Resume
+    const pausedRefresh = document.getElementById(
+      'feed-refresh-feed-paused',
+    ) as HTMLButtonElement;
+    const pausedToggle = document.getElementById(
+      'feed-toggle-enabled-feed-paused',
+    ) as HTMLButtonElement;
+    expect(pausedRefresh.getAttribute('aria-disabled')).toBe('true');
+    expect(pausedToggle.textContent?.trim()).toBe('Resume');
+    expect(pausedToggle.hasAttribute('aria-pressed')).toBe(false);
+
+    pausedRefresh.click();
+    await flushUi();
+    expect(mocks.syncFeed).not.toHaveBeenCalled();
+
+    // Config-suspended feed disables Refresh so users go through Settings
+    const suspendedRefresh = document.getElementById(
+      'feed-refresh-feed-suspended',
+    ) as HTMLButtonElement;
+    expect(suspendedRefresh.getAttribute('aria-disabled')).toBe('true');
+    suspendedRefresh.click();
+    await flushUi();
+    expect(mocks.syncFeed).not.toHaveBeenCalled();
+
+    // Selecting a feed reveals the sticky bulk actions bar
+    const checkbox = target.querySelector(
+      'input[aria-label="Select Lobsters"]',
+    ) as HTMLInputElement;
+    toggleCheckbox(checkbox, true);
+    await flushUi();
+
+    const bulkRegion = target.querySelector(
+      '[aria-label="Bulk feed actions"]',
+    ) as HTMLElement;
+    expect(bulkRegion).not.toBeNull();
+    expect(bulkRegion.className).toContain('sticky');
+    expect(bulkRegion.className).toContain('top-3');
+    expect(bulkRegion.className).toContain('z-20');
+    expect(bulkRegion.className).toContain('shadow-lg');
+    expect(bulkRegion.className).toContain('backdrop-blur-xl');
+  });
+
+  it('refreshes a single feed with busy state, data reload, and focus retention', async () => {
+    mountFeedsPage();
+
+    let resolveSync!: (value: string) => void;
+    mocks.syncFeed.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveSync = resolve;
+        }),
+    );
+
+    const refreshBtn1 = document.getElementById(
+      'feed-refresh-feed-1',
+    ) as HTMLButtonElement;
+    const refreshBtn2 = document.getElementById(
+      'feed-refresh-feed-2',
+    ) as HTMLButtonElement;
+
+    refreshBtn1.focus();
+    refreshBtn1.click();
+    await flushUi();
+
+    expect(mocks.syncFeed).toHaveBeenCalledTimes(1);
+    expect(mocks.syncFeed).toHaveBeenCalledWith('feed-1');
+    expect(refreshBtn1.getAttribute('aria-busy')).toBe('true');
+    expect(refreshBtn1.getAttribute('aria-disabled')).toBe('true');
+    expect(refreshBtn1.textContent?.replace(/\s+/g, ' ').trim()).toBe(
+      'Refreshing…',
+    );
+    expect(refreshBtn2.getAttribute('aria-disabled')).toBe('true');
+
+    // Overlapping click on another feed's Refresh is ignored while busy
+    refreshBtn2.click();
+    await flushUi();
+    expect(mocks.syncFeed).toHaveBeenCalledTimes(1);
+
+    resolveSync('synced');
+    await flushUi();
+
+    expect(mocks.refreshAll).toHaveBeenCalledTimes(1);
+    expect(refreshBtn1.getAttribute('aria-busy')).toBe('false');
+    expect(refreshBtn1.getAttribute('aria-disabled')).toBe('false');
+    expect(document.activeElement).toBe(refreshBtn1);
+  });
+
+  it('pauses and resumes individual feeds via PATCH, cancels syncs on pause, blocks concurrent mutations, and restores focus', async () => {
+    const feeds = sampleFeeds([
+      {
+        id: 'feed-1',
+        url: 'https://alpha.example.com/rss.xml',
+        title: 'Alpha News',
+        category: 'Tech',
+        enabled: 1,
+      },
+      {
+        id: 'feed-2',
+        url: 'https://beta.example.com/feed.xml',
+        title: 'Beta Dispatch',
+        category: 'Tech',
+        enabled: 0,
+      },
+    ]);
+    mountFeedsPage(feeds);
+
+    let resolvePause!: (value: unknown) => void;
+    mocks.fetchWithCsrf.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolvePause = resolve;
+        }),
+    );
+
+    const pauseBtn = document.getElementById(
+      'feed-toggle-enabled-feed-1',
+    ) as HTMLButtonElement;
+    const resumeBtn = document.getElementById(
+      'feed-toggle-enabled-feed-2',
+    ) as HTMLButtonElement;
+
+    pauseBtn.focus();
+    pauseBtn.click();
+    await flushUi();
+
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledTimes(1);
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledWith(
+      '/api/feeds/feed-1',
+      expect.objectContaining({
+        method: 'PATCH',
+        body: JSON.stringify({ enabled: false }),
+      }),
+    );
+    expect(pauseBtn.getAttribute('aria-busy')).toBe('true');
+    expect(pauseBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(resumeBtn.getAttribute('aria-disabled')).toBe('true');
+
+    // Concurrent mutation while togglingFeedId is active is blocked
+    resumeBtn.click();
+    await flushUi();
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledTimes(1);
+
+    resolvePause({
+      ok: true,
+      status: 200,
+      json: async () => ({ success: true }),
+    });
+    await flushUi();
+
+    expect(mocks.cancelFeedSync).toHaveBeenCalledWith(['feed-1']);
+    expect(mocks.syncOfflineFeedAction).toHaveBeenCalledWith(
+      'admin',
+      ['feed-1'],
+      { type: 'update', enabled: false },
+      { resumed: false },
+    );
+    expect(mocks.addToast).toHaveBeenCalledWith('Paused Alpha News', 'success');
+    expect(mocks.refreshAll).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(
+      document.getElementById('feed-toggle-enabled-feed-1'),
+    );
+
+    // Resume the paused feed
+    mocks.cancelFeedSync.mockClear();
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({ success: true }),
+    });
+
+    const resumeTarget = document.getElementById(
+      'feed-toggle-enabled-feed-2',
+    ) as HTMLButtonElement;
+    resumeTarget.focus();
+    resumeTarget.click();
+    await flushUi();
+
+    expect(mocks.fetchWithCsrf).toHaveBeenLastCalledWith(
+      '/api/feeds/feed-2',
+      expect.objectContaining({
+        method: 'PATCH',
+        body: JSON.stringify({ enabled: true }),
+      }),
+    );
+    expect(mocks.cancelFeedSync).not.toHaveBeenCalled();
+    expect(mocks.syncOfflineFeedAction).toHaveBeenLastCalledWith(
+      'admin',
+      ['feed-2'],
+      { type: 'update', enabled: true },
+      { resumed: true },
+    );
+    expect(mocks.addToast).toHaveBeenCalledWith(
+      'Resumed Beta Dispatch',
+      'success',
+    );
+    expect(document.activeElement).toBe(
+      document.getElementById('feed-toggle-enabled-feed-2'),
+    );
+  });
+
+  it('blocks per-feed Pause/Resume when offline and restores focus', async () => {
+    mountFeedsPage();
+
+    const originalOnLine = navigator.onLine;
+    Object.defineProperty(navigator, 'onLine', {
+      configurable: true,
+      get: () => false,
+    });
+
+    try {
+      const pauseBtn = document.getElementById(
+        'feed-toggle-enabled-feed-1',
+      ) as HTMLButtonElement;
+      pauseBtn.focus();
+      pauseBtn.click();
+      await flushUi();
+
+      expect(mocks.fetchWithCsrf).not.toHaveBeenCalled();
+      expect(mocks.addToast).toHaveBeenCalledWith(
+        'Cannot pause feed while offline. Reconnect and try again.',
+        'error',
+      );
+      expect(document.activeElement).toBe(pauseBtn);
+    } finally {
+      Object.defineProperty(navigator, 'onLine', {
+        configurable: true,
+        get: () => originalOnLine,
+      });
+    }
   });
 });
