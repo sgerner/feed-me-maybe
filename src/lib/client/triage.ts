@@ -501,7 +501,7 @@ export function dispatchOfflineSyncReconciled(scope: string): void {
   );
 }
 
-export function resolveCompensatingTriageUndoMutations(
+function resolveCompensatingTriageUndoMutations(
   action: TriageAction,
   before?: (ArticleStatePayload & { rejected?: boolean }) | null,
   previousSnapshot?: OfflineArticle,

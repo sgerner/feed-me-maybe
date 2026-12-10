@@ -16,12 +16,12 @@ export type DigestActiveFeed = {
   count: number;
 };
 
-export type DigestStoryPlacement = {
+type DigestStoryPlacement = {
   index: number;
   story: DigestStory;
 };
 
-export type DigestThemePlacement = {
+type DigestThemePlacement = {
   themeIndex: number;
   themeName: string;
   themeSummary: string;
@@ -30,13 +30,13 @@ export type DigestThemePlacement = {
   prunedTheme: boolean;
 };
 
-export type DigestFeedDelta = {
+type DigestFeedDelta = {
   feedId: string;
   title: string;
   countDelta: number;
 };
 
-export type DigestCountDeltas = {
+type DigestCountDeltas = {
   totalArticles: number;
   eligibleArticles: number;
   deduplicatedArticles: number;
@@ -242,7 +242,7 @@ function countArticles(articles: readonly DigestArticle[]): {
   return { read, unread, saved, hiddenRead };
 }
 
-export function patchDigestArticleForAction(
+function patchDigestArticleForAction(
   article: DigestArticle,
   action: TriageAction,
 ): DigestArticle {
