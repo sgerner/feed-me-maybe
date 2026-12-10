@@ -2680,4 +2680,311 @@ describe('/api/offline/articles', () => {
         (postById.get('saved-read')!.offline_rank_score as number),
     ).toBeCloseTo(5.0, 5);
   });
+
+  it('evaluates unreadDiversityCte at most once across unreadLimit > 0, unreadLimit = 0, and zero saved unread cases while preserving diversified scores', async () => {
+    const { GET } = await import('./+server');
+    const db = testDb.db;
+    const now = Date.now();
+    const oldPublished = now - 10 * 24 * 60 * 60 * 1000;
+
+    const prolificFeedId = insertTestFeed(db, {
+      id: 'feed-cte-prolific',
+      title: 'CTE Prolific Feed',
+      enabled: true,
+    });
+    const otherFeedId = insertTestFeed(db, {
+      id: 'feed-cte-other',
+      title: 'CTE Other Feed',
+      enabled: true,
+    });
+    const disabledFeedId = insertTestFeed(db, {
+      id: 'feed-cte-disabled',
+      title: 'CTE Disabled Feed',
+      enabled: false,
+    });
+
+    const insertScored = (params: {
+      id: string;
+      feedId: string;
+      score: number;
+      publishedAt?: number;
+      read?: number;
+      saved?: number;
+      savedAt?: number | null;
+      hidden?: number;
+      rejected?: number;
+      thumbsDown?: number;
+      clearedAt?: number | null;
+    }) => {
+      const ts = params.publishedAt ?? oldPublished;
+      db.prepare(
+        `INSERT INTO articles (
+          id, feed_id, guid, url, title, summary, content,
+          published_at, fetched_at, created_at, updated_at,
+          read, saved, saved_at, hidden, rejected, thumbs_down, cleared_at,
+          heuristic_score, combined_score
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        params.id,
+        params.feedId,
+        `guid-${params.id}`,
+        `https://example.com/${params.id}`,
+        `Title ${params.id}`,
+        'Summary',
+        '<p>Body</p>',
+        ts,
+        ts,
+        now,
+        now,
+        params.read ?? 0,
+        params.saved ?? 0,
+        params.savedAt ?? null,
+        params.hidden ?? 0,
+        params.rejected ?? 0,
+        params.thumbsDown ?? 0,
+        params.clearedAt ?? null,
+        params.score,
+        params.score,
+      );
+    };
+
+    const runInstrumentedGet = async () => {
+      const origPrepare = db.prepare.bind(db);
+      const cteSqls: string[] = [];
+      const ctePlans: string[] = [];
+      const savedPlans: string[] = [];
+
+      const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+        sql: string,
+      ) => {
+        const stmt = origPrepare(sql);
+        const isCteQuery = sql.includes('ranked_article_ids AS');
+        const isSavedQuery =
+          sql.includes('WHERE a.saved = 1') && sql.includes('LIMIT ?');
+        if (!isCteQuery && !isSavedQuery) {
+          return stmt;
+        }
+        const eqpStmt = origPrepare(`EXPLAIN QUERY PLAN ${sql}`);
+        return new Proxy(stmt, {
+          get(target, prop, receiver) {
+            const val = Reflect.get(target, prop, receiver);
+            if (prop === 'all') {
+              return (...args: unknown[]) => {
+                const plan = (
+                  eqpStmt.all(...args) as Array<{ detail: string }>
+                ).map((p) => p.detail);
+                if (isCteQuery) {
+                  cteSqls.push(sql);
+                  ctePlans.push(...plan);
+                }
+                if (isSavedQuery) {
+                  savedPlans.push(...plan);
+                }
+                return (val as (...a: unknown[]) => unknown).apply(
+                  target,
+                  args,
+                );
+              };
+            }
+            return typeof val === 'function' ? val.bind(target) : val;
+          },
+        });
+      }) as typeof db.prepare);
+
+      try {
+        const res = await GET({
+          locals: { sessionId: 'sess-cte-dedupe' },
+        } as unknown as Parameters<typeof GET>[0]);
+        expect(res.status).toBe(200);
+        const body = (await res.json()) as {
+          articles: OfflineArticle[];
+          savedArticles: OfflineArticle[];
+        };
+        return { body, cteSqls, ctePlans, savedPlans };
+      } finally {
+        prepareSpy.mockRestore();
+      }
+    };
+
+    // Seed prolific feed:
+    //   unsaved-1 (90, feed_rank=1 -> -0.0)
+    //   saved-unread-2 (80, feed_rank=2 -> -2.5)
+    //   unsaved-3 (70, feed_rank=3 -> -5.0)
+    // Plus another enabled feed:
+    //   other-unsaved-1 (78, feed_rank=1 -> -0.0) -> ranks between unsaved-1 (90) and unsaved-3 (65)
+    // Plus ineligible saved articles (must keep fallback rankingScoreExpression, no diversity penalty):
+    //   saved-read (85), saved-disabled (60), saved-hidden (62), saved-rejected (64), saved-cleared (66)
+    insertScored({ id: 'unsaved-1', feedId: prolificFeedId, score: 90 });
+    insertScored({
+      id: 'saved-unread-2',
+      feedId: prolificFeedId,
+      score: 80,
+      saved: 1,
+      savedAt: now - 1000,
+    });
+    insertScored({ id: 'unsaved-3', feedId: prolificFeedId, score: 70 });
+    insertScored({ id: 'other-unsaved-1', feedId: otherFeedId, score: 78 });
+    insertScored({
+      id: 'saved-read',
+      feedId: prolificFeedId,
+      score: 85,
+      read: 1,
+      saved: 1,
+      savedAt: now - 2000,
+    });
+    insertScored({
+      id: 'saved-disabled',
+      feedId: disabledFeedId,
+      score: 60,
+      saved: 1,
+      savedAt: now - 3000,
+    });
+    insertScored({
+      id: 'saved-hidden',
+      feedId: prolificFeedId,
+      score: 62,
+      saved: 1,
+      savedAt: now - 4000,
+      hidden: 1,
+    });
+    insertScored({
+      id: 'saved-rejected',
+      feedId: prolificFeedId,
+      score: 64,
+      saved: 1,
+      savedAt: now - 5000,
+      rejected: 1,
+    });
+    insertScored({
+      id: 'saved-cleared',
+      feedId: prolificFeedId,
+      score: 66,
+      saved: 1,
+      savedAt: now - 6000,
+      clearedAt: now - 100,
+    });
+
+    // Case 1: unreadLimit > 0 and eligibleSavedUnreadIds is non-empty
+    const case1 = await runInstrumentedGet();
+    expect(case1.cteSqls).toHaveLength(1);
+    expect(
+      case1.ctePlans.filter((d) =>
+        d.includes('MATERIALIZE ranked_article_ids'),
+      ),
+    ).toHaveLength(1);
+    expect(case1.savedPlans.join('\n')).toContain('idx_articles_saved_order');
+    expect(case1.savedPlans.join('\n')).not.toContain('ranked_article_ids');
+
+    // Exact unread ordering: unsaved-1 (90) > other-unsaved-1 (78) > unsaved-3 (70 - 5 = 65)
+    expect(case1.body.articles.map((a) => a.id)).toEqual([
+      'unsaved-1',
+      'other-unsaved-1',
+      'unsaved-3',
+    ]);
+    const c1ById = new Map(
+      [...case1.body.articles, ...case1.body.savedArticles].map((a) => [
+        a.id,
+        a.offline_rank_score as number,
+      ]),
+    );
+    expect(
+      c1ById.get('unsaved-1')! - c1ById.get('saved-unread-2')!,
+    ).toBeCloseTo(12.5, 5);
+    expect(
+      c1ById.get('saved-unread-2')! - c1ById.get('unsaved-3')!,
+    ).toBeCloseTo(12.5, 5);
+    expect(
+      c1ById.get('unsaved-1')! - c1ById.get('other-unsaved-1')!,
+    ).toBeCloseTo(12.0, 5);
+    expect(c1ById.get('unsaved-1')! - c1ById.get('saved-read')!).toBeCloseTo(
+      5.0,
+      5,
+    );
+    expect(
+      c1ById.get('unsaved-1')! - c1ById.get('saved-disabled')!,
+    ).toBeCloseTo(30.0, 5);
+    expect(c1ById.get('unsaved-1')! - c1ById.get('saved-hidden')!).toBeCloseTo(
+      28.0,
+      5,
+    );
+    expect(
+      c1ById.get('unsaved-1')! - c1ById.get('saved-rejected')!,
+    ).toBeCloseTo(26.0, 5);
+    expect(c1ById.get('unsaved-1')! - c1ById.get('saved-cleared')!).toBeCloseTo(
+      24.0,
+      5,
+    );
+
+    // Case 2: unreadLimit === 0 and eligibleSavedUnreadIds is non-empty
+    const originalArticleLimit = DEFAULT_OFFLINE_LIMITS.articles;
+    (DEFAULT_OFFLINE_LIMITS as { articles: number }).articles = 0;
+    try {
+      const case2 = await runInstrumentedGet();
+      expect(case2.cteSqls).toHaveLength(1);
+      expect(case2.cteSqls[0]).toContain(
+        'a.feed_id IN (SELECT value FROM json_each(?))',
+      );
+      expect(case2.body.articles).toEqual([]);
+      const c2Saved = new Map(
+        case2.body.savedArticles.map((a) => [
+          a.id,
+          a.offline_rank_score as number,
+        ]),
+      );
+      // saved-unread-2 still gets -2.5 penalty relative to saved-read (85 vs 77.5 => diff 7.5)
+      expect(
+        c2Saved.get('saved-read')! - c2Saved.get('saved-unread-2')!,
+      ).toBeCloseTo(7.5, 5);
+      expect(
+        c2Saved.get('saved-read')! - c2Saved.get('saved-disabled')!,
+      ).toBeCloseTo(25.0, 5);
+    } finally {
+      (DEFAULT_OFFLINE_LIMITS as { articles: number }).articles =
+        originalArticleLimit;
+    }
+
+    // Mark the only eligible saved unread article as read so eligibleSavedUnreadIds is empty
+    db.prepare(
+      `UPDATE articles SET read = 1 WHERE id = 'saved-unread-2'`,
+    ).run();
+
+    // Case 3: unreadLimit > 0 and eligibleSavedUnreadIds is empty
+    const case3 = await runInstrumentedGet();
+    expect(case3.cteSqls).toHaveLength(1);
+    // Now unsaved-3 moves from feed_rank=3 (-5.0) to feed_rank=2 (-2.5 => 67.5)
+    expect(case3.body.articles.map((a) => a.id)).toEqual([
+      'unsaved-1',
+      'other-unsaved-1',
+      'unsaved-3',
+    ]);
+    const c3ById = new Map(
+      [...case3.body.articles, ...case3.body.savedArticles].map((a) => [
+        a.id,
+        a.offline_rank_score as number,
+      ]),
+    );
+    expect(c3ById.get('unsaved-1')! - c3ById.get('unsaved-3')!).toBeCloseTo(
+      22.5,
+      5,
+    );
+    expect(c3ById.get('unsaved-1')! - c3ById.get('saved-read')!).toBeCloseTo(
+      5.0,
+      5,
+    );
+
+    // Case 4: unreadLimit === 0 and eligibleSavedUnreadIds is empty -> skip CTE completely
+    (DEFAULT_OFFLINE_LIMITS as { articles: number }).articles = 0;
+    try {
+      const case4 = await runInstrumentedGet();
+      expect(case4.cteSqls).toHaveLength(0);
+      expect(case4.body.articles).toEqual([]);
+      expect(case4.body.savedArticles.length).toBeGreaterThanOrEqual(5);
+      for (const row of case4.body.savedArticles) {
+        expect(Number.isFinite(row.offline_rank_score)).toBe(true);
+      }
+    } finally {
+      (DEFAULT_OFFLINE_LIMITS as { articles: number }).articles =
+        originalArticleLimit;
+    }
+  });
 });

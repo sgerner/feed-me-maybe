@@ -35,7 +35,6 @@ import {
 import { safeFeedSiteUrl } from '#lib/utils/article-links.ts';
 
 const SAVED_ARTICLE_LIMIT = DEFAULT_OFFLINE_LIMITS.savedArticles;
-const UNREAD_ARTICLE_LIMIT = DEFAULT_OFFLINE_LIMITS.articles;
 const RECOVERY_ARTICLE_LIMIT = DEFAULT_OFFLINE_LIMITS.recoveryArticles;
 const BRIEFING_READ_ARTICLE_LIMIT = 25;
 const BRIEFING_CANDIDATE_ID_LIMIT = 80;
@@ -167,14 +166,9 @@ export const GET: RequestHandler = async ({ locals, request, url }) => {
     AND COALESCE(a.thumbs_down, 0) = 0
     AND a.cleared_at IS NULL
   `;
-  const unreadDiversityCte = buildFeedDiversityCte(offlineUnreadWhere, {
-    partitionBy: 'a.feed_id',
-    referenceTimeMs,
-  });
   const savedArticles = db
     .prepare(
-      `WITH ${unreadDiversityCte}
-       SELECT ${baseColumns},
+      `SELECT ${baseColumns},
               (${optionalHideReasonExpr}) AS hide_reason,
               CASE WHEN ${buildPureHideOnOpenWhereClause('a')} THEN 1 ELSE 0 END AS hide_on_open,
               CASE
@@ -182,19 +176,28 @@ export const GET: RequestHandler = async ({ locals, request, url }) => {
                 THEN ${stateChangedExpr}
                 ELSE NULL
               END AS state_changed_at,
-              CASE
-                WHEN r.id IS NOT NULL THEN ${diversifiedScoreExpression('r')}
-                ELSE (${scoreExpr})
-              END AS offline_rank_score
+              (${scoreExpr}) AS offline_rank_score
        FROM articles a
        JOIN feeds f ON f.id = a.feed_id
        ${aiSummaryJoin}
-       LEFT JOIN ranked_article_ids r ON r.id = a.id
        WHERE a.saved = 1
        ORDER BY ${savedOrderByClause('a')}
        LIMIT ?`,
     )
     .all(MAX_BODY_CHARS, SAVED_ARTICLE_LIMIT) as OfflineArticle[];
+  const eligibleSavedUnreadRows = savedArticles.filter(
+    (row) =>
+      row.read != null &&
+      Number(row.read) === 0 &&
+      Number(row.feed_enabled ?? 0) === 1 &&
+      Number(row.hidden ?? 0) === 0 &&
+      Number(row.rejected ?? 0) === 0 &&
+      Number(row.thumbs_down ?? 0) === 0 &&
+      row.cleared_at == null,
+  );
+  const eligibleSavedUnreadIds = eligibleSavedUnreadRows.map((row) =>
+    String(row.id),
+  );
   const savedArticleIds =
     savedArticles.length < SAVED_ARTICLE_LIMIT
       ? savedArticles.map((row) => String(row.id))
@@ -254,35 +257,155 @@ export const GET: RequestHandler = async ({ locals, request, url }) => {
 
   const unreadLimit = Math.max(
     0,
-    UNREAD_ARTICLE_LIMIT - briefingReadArticles.length,
+    DEFAULT_OFFLINE_LIMITS.articles - briefingReadArticles.length,
   );
-  const unreadArticles =
-    unreadLimit > 0
-      ? (db
-          .prepare(
-            `WITH ${unreadDiversityCte},
-             ranked_unread AS (
-               SELECT r.id, r.published_at, r.fetched_at,
-                      ${diversifiedScoreExpression('r')} AS offline_rank_score
-               FROM ranked_article_ids r
-               JOIN articles a ON a.id = r.id
-               WHERE a.saved = 0
-               ORDER BY ${diversifiedOrderByClause('r')}
-               LIMIT ?
-             )
-             SELECT ${baseColumns},
-                    NULL AS hide_reason,
-                    0 AS hide_on_open,
-                    r.offline_rank_score AS offline_rank_score
-             FROM ranked_unread r
+  let unreadArticles: OfflineArticle[] = [];
+  if (unreadLimit > 0 && eligibleSavedUnreadIds.length === 0) {
+    const unreadDiversityCte = buildFeedDiversityCte(offlineUnreadWhere, {
+      partitionBy: 'a.feed_id',
+      referenceTimeMs,
+    });
+    unreadArticles = db
+      .prepare(
+        `WITH ${unreadDiversityCte},
+         ranked_unread AS (
+           SELECT r.id, r.published_at, r.fetched_at,
+                  ${diversifiedScoreExpression('r')} AS offline_rank_score
+           FROM ranked_article_ids r
+           JOIN articles a ON a.id = r.id
+           WHERE a.saved = 0
+           ORDER BY ${diversifiedOrderByClause('r')}
+           LIMIT ?
+         )
+         SELECT ${baseColumns},
+                NULL AS hide_reason,
+                0 AS hide_on_open,
+                r.offline_rank_score AS offline_rank_score
+         FROM ranked_unread r
+         JOIN articles a ON a.id = r.id
+         JOIN feeds f ON f.id = a.feed_id
+         ${aiSummaryJoin}
+         ORDER BY r.offline_rank_score DESC,
+                  ${chronologicalOrderByClause('newest', 'r')}`,
+      )
+      .all(unreadLimit, MAX_BODY_CHARS) as OfflineArticle[];
+  } else if (eligibleSavedUnreadIds.length > 0) {
+    const savedScoreById = new Map<string, number>();
+    if (unreadLimit > 0) {
+      const unreadDiversityCte = buildFeedDiversityCte(offlineUnreadWhere, {
+        partitionBy: 'a.feed_id',
+        referenceTimeMs,
+      });
+      const combinedRows = db
+        .prepare(
+          `WITH ${unreadDiversityCte},
+           ranked_unread AS (
+             SELECT r.id,
+                    ${diversifiedScoreExpression('r')} AS offline_rank_score
+             FROM ranked_article_ids r
              JOIN articles a ON a.id = r.id
+             WHERE a.saved = 0
+             ORDER BY ${diversifiedOrderByClause('r')}
+             LIMIT ?
+           )
+           SELECT 'unread' AS row_kind,
+                  r.id,
+                  r.offline_rank_score
+           FROM ranked_unread r
+           UNION ALL
+           SELECT 'saved' AS row_kind,
+                  r.id,
+                  ${diversifiedScoreExpression('r')} AS offline_rank_score
+           FROM ranked_article_ids r
+           WHERE r.id IN (SELECT value FROM json_each(?))`,
+        )
+        .all(unreadLimit, JSON.stringify(eligibleSavedUnreadIds)) as Array<{
+        row_kind: 'unread' | 'saved';
+        id: string;
+        offline_rank_score: number;
+      }>;
+
+      const unreadOrder = new Map<string, number>();
+      const unreadScoreById = new Map<string, number>();
+      const unreadIds: string[] = [];
+      for (const row of combinedRows) {
+        if (row.row_kind === 'unread') {
+          unreadOrder.set(row.id, unreadIds.length);
+          unreadScoreById.set(row.id, row.offline_rank_score);
+          unreadIds.push(row.id);
+        } else {
+          savedScoreById.set(row.id, row.offline_rank_score);
+        }
+      }
+
+      if (unreadIds.length > 0) {
+        const hydratedUnread = db
+          .prepare(
+            `SELECT ${baseColumns},
+                    NULL AS hide_reason,
+                    0 AS hide_on_open
+             FROM articles a
              JOIN feeds f ON f.id = a.feed_id
              ${aiSummaryJoin}
-             ORDER BY r.offline_rank_score DESC,
-                      ${chronologicalOrderByClause('newest', 'r')}`,
+             WHERE a.id IN (SELECT value FROM json_each(?))`,
           )
-          .all(unreadLimit, MAX_BODY_CHARS) as OfflineArticle[])
-      : [];
+          .all(MAX_BODY_CHARS, JSON.stringify(unreadIds)) as OfflineArticle[];
+        unreadArticles = hydratedUnread
+          .map((row) => ({
+            ...row,
+            offline_rank_score:
+              unreadScoreById.get(row.id) ?? row.offline_rank_score,
+          }))
+          .sort(
+            (left, right) =>
+              (unreadOrder.get(left.id) ?? Number.MAX_SAFE_INTEGER) -
+              (unreadOrder.get(right.id) ?? Number.MAX_SAFE_INTEGER),
+          );
+      }
+    } else {
+      const eligibleSavedFeedIds = [
+        ...new Set(
+          eligibleSavedUnreadRows
+            .map((row) => row.feed_id)
+            .filter(
+              (feedId): feedId is string =>
+                typeof feedId === 'string' && feedId.length > 0,
+            ),
+        ),
+      ];
+      if (eligibleSavedFeedIds.length > 0) {
+        const scopedSavedDiversityCte = buildFeedDiversityCte(
+          `${offlineUnreadWhere} AND a.feed_id IN (SELECT value FROM json_each(?))`,
+          {
+            partitionBy: 'a.feed_id',
+            referenceTimeMs,
+          },
+        );
+        const savedScoreRows = db
+          .prepare(
+            `WITH ${scopedSavedDiversityCte}
+             SELECT r.id,
+                    ${diversifiedScoreExpression('r')} AS offline_rank_score
+             FROM ranked_article_ids r
+             WHERE r.id IN (SELECT value FROM json_each(?))`,
+          )
+          .all(
+            JSON.stringify(eligibleSavedFeedIds),
+            JSON.stringify(eligibleSavedUnreadIds),
+          ) as Array<{ id: string; offline_rank_score: number }>;
+        for (const row of savedScoreRows) {
+          savedScoreById.set(row.id, row.offline_rank_score);
+        }
+      }
+    }
+
+    for (const row of savedArticles) {
+      const diversifiedScore = savedScoreById.get(String(row.id));
+      if (diversifiedScore !== undefined) {
+        row.offline_rank_score = diversifiedScore;
+      }
+    }
+  }
 
   const articles = [...unreadArticles, ...briefingReadArticles];
 
