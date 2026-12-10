@@ -231,6 +231,7 @@ describe('/history +page.svelte pagination, offline shelf fallback, sign-out cle
       await unmount(mounted);
       mounted = null;
     }
+    await clearOfflinePrivateData();
     for (const toast of [...getToasts()]) {
       removeToast(toast.id);
     }

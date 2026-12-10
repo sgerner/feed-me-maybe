@@ -688,15 +688,19 @@ export async function enqueueTriageMutations(
   mutations: ReadonlyArray<TriageOutboxMutationInput>,
 ): Promise<void> {
   if (mutations.length === 0) return;
-  const enqueueBatch = getOfflineExport('enqueueOfflineMutations');
-  if (typeof enqueueBatch === 'function') {
-    await (enqueueBatch as typeof offline.enqueueOfflineMutations)(
-      scope,
-      mutations,
-    );
+  if (mutations.length === 1) {
+    await enqueueOfflineMutation(scope, mutations[0]);
   } else {
-    for (const mutation of mutations) {
-      await enqueueOfflineMutation(scope, mutation);
+    const enqueueBatch = getOfflineExport('enqueueOfflineMutations');
+    if (typeof enqueueBatch === 'function') {
+      await (enqueueBatch as typeof offline.enqueueOfflineMutations)(
+        scope,
+        mutations,
+      );
+    } else {
+      for (const mutation of mutations) {
+        await enqueueOfflineMutation(scope, mutation);
+      }
     }
   }
   notifyOutboxChangedEvent(scope);
@@ -710,6 +714,7 @@ async function postTriageRequest<
   body: Record<string, unknown>;
   idempotencyKey?: string;
   anchorResolution?: 'peek' | 'async';
+  syncWatermark?: boolean;
   extractFallbackWatermark?: (data: TData) => number | undefined;
 }): Promise<TriageTransportResult<TData>> {
   const {
@@ -718,6 +723,7 @@ async function postTriageRequest<
     body,
     idempotencyKey,
     anchorResolution = 'async',
+    syncWatermark = true,
     extractFallbackWatermark,
   } = options;
 
@@ -774,11 +780,9 @@ async function postTriageRequest<
 
   const data = (await res.json()) as TData;
   const fallbackWatermark = extractFallbackWatermark?.(data);
-  const effectiveWatermark = await syncMutationWatermark(
-    scope,
-    data,
-    fallbackWatermark,
-  );
+  const effectiveWatermark = syncWatermark
+    ? await syncMutationWatermark(scope, data, fallbackWatermark)
+    : resolveEffectiveWatermark(data, fallbackWatermark);
 
   return {
     kind: 'ok',
@@ -795,6 +799,7 @@ export async function submitArticleStateMutation(
     queuedAt: number;
     visibleArticleIds?: string[];
     anchorResolution?: 'peek' | 'async';
+    syncWatermark?: boolean;
   } & (
     | { articleId: string; articleIds?: never }
     | { articleIds: string[]; articleId?: never }
@@ -807,6 +812,7 @@ export async function submitArticleStateMutation(
     queuedAt,
     visibleArticleIds,
     anchorResolution,
+    syncWatermark,
   } = options;
   const targetPayload =
     'articleIds' in options && Array.isArray(options.articleIds)
@@ -817,6 +823,7 @@ export async function submitArticleStateMutation(
     scope,
     idempotencyKey,
     anchorResolution,
+    syncWatermark,
     body: {
       ...targetPayload,
       action: toStateAction(action),
@@ -953,6 +960,7 @@ export async function executeArticleTriage(options: {
       idempotencyKey: intent.idempotencyKey,
       queuedAt: intent.queuedAt,
       anchorResolution: 'peek',
+      syncWatermark: false,
       ...(visibleArticleIds?.length ? { visibleArticleIds } : {}),
     });
   } catch (error) {
@@ -1041,6 +1049,7 @@ export async function executeArticleTriage(options: {
       void updatePromise;
     }
   }
+  await syncMutationWatermark(scope, result, effectiveWatermark);
 
   finishOnlineSave?.({
     committed: after ? after.saved : true,
