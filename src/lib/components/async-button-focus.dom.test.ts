@@ -4620,9 +4620,19 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
       const onboardingTarget = mountComponent(OnboardingPageClient, {});
       await flushUi();
 
+      const importFromUrlBtn = findButtonByText(
+        onboardingTarget,
+        'Import from URL',
+      );
+      expect(importFromUrlBtn).not.toBeNull();
+      importFromUrlBtn.click();
+      await flushUi();
+
       const onboardingInput = onboardingTarget.querySelector(
         '#onboarding-remote-opml-url',
       ) as HTMLInputElement;
+      expect(onboardingInput).not.toBeNull();
+      expect(document.activeElement).toBe(onboardingInput);
       onboardingInput.value = 'https://example.com/onboarding.opml';
       onboardingInput.dispatchEvent(new Event('input', { bubbles: true }));
       onboardingInput.focus();

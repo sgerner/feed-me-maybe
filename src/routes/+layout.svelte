@@ -5282,6 +5282,7 @@
             idPrefix="modal-feed"
             categories={modalCategories}
             proxyAvailable={Boolean(data.proxyAvailable)}
+            compact={true}
             submitLabel="Add Feed"
             submittingLabel="Adding..."
             allowAddAnother={true}
