@@ -519,6 +519,51 @@ describe('offline mutation outbox', () => {
     expect(memory.outboxWrites).toBe(0);
     expect(outboxStore.size).toBe(0);
     expect(events).toEqual([]);
+
+    // Mid-flight clear during post-fence pre-boost restore aborts without writing cached articles or emitting stale events
+    await activateOfflineUser('test-user');
+    await cacheArticles('test-user', [
+      {
+        id: 'fenced-post-boost',
+        url: 'https://example.com/fenced-post-boost',
+        title: 'Fenced Post-Boost Article',
+        hidden: true,
+        hide_on_open: false,
+        hide_reason: 'rejected',
+        thumbs_up: false,
+        boosted: false,
+        thumbs_down: true,
+        rejected: true,
+      },
+    ]);
+    await enqueueOfflineMutation('test-user', {
+      articleId: 'fenced-post-boost',
+      type: 'boost',
+      queuedAt: 1_000,
+    });
+    events.length = 0;
+    memory.articleWrites = 0;
+    const articlesStore = memory.stores.get('articles')!;
+    const originalArticleValues = articlesStore.values.bind(articlesStore);
+    let postFenceClearDone: Promise<void> | undefined;
+    vi.spyOn(articlesStore, 'values').mockImplementationOnce(() => {
+      const snapshot = [...originalArticleValues()];
+      postFenceClearDone = clearOfflinePrivateData();
+      return snapshot.values();
+    });
+    expect(
+      await clearSupersededOfflineMutations(
+        'test-user',
+        'fenced-post-boost',
+        'unthumbs_up',
+      ),
+    ).toEqual([]);
+    await postFenceClearDone;
+    vi.restoreAllMocks();
+    expect(memory.articleWrites).toBe(0);
+    expect(outboxStore.size).toBe(0);
+    expect(articlesStore.size).toBe(0);
+    expect(events).toEqual([]);
   });
 
   it('builds a replay request with a stable idempotency identity', () => {
@@ -888,6 +933,134 @@ describe('offline mutation outbox', () => {
         ),
       ).toEqual([entry.id]);
     }
+  });
+
+  it('restores pre-boost cached article state on unthumbs_up without deadlocking subsequent offline storage operations', async () => {
+    await activateOfflineUser('test-user');
+    await cacheArticles('test-user', [
+      {
+        id: 'boosted-then-unliked',
+        url: 'https://example.com/boosted-then-unliked',
+        title: 'Boosted Then Unliked Story',
+        hidden: true,
+        hide_on_open: false,
+        hide_reason: 'rejected',
+        thumbs_up: false,
+        boosted: false,
+        thumbs_down: true,
+        rejected: true,
+      },
+    ]);
+
+    const queuedBoost = await enqueueOfflineMutation('test-user', {
+      articleId: 'boosted-then-unliked',
+      type: 'boost',
+      queuedAt: 1_000,
+    });
+
+    const boostedBefore = (await getCachedArticles('test-user')).find(
+      (item) => item.id === 'boosted-then-unliked',
+    );
+    expect(boostedBefore).toMatchObject({
+      hidden: false,
+      thumbs_up: true,
+      boosted: true,
+      thumbs_down: false,
+      rejected: false,
+    });
+    expect(boostedBefore?.preBoostState).toBeDefined();
+
+    const removed = await clearSupersededOfflineMutations(
+      'test-user',
+      'boosted-then-unliked',
+      'unthumbs_up',
+    );
+    expect(removed).toEqual([queuedBoost.id]);
+    expect(await getOfflineMutations('test-user')).toEqual([]);
+
+    const restored = (await getCachedArticles('test-user')).find(
+      (item) => item.id === 'boosted-then-unliked',
+    );
+    expect(restored).toMatchObject({
+      hidden: true,
+      hide_on_open: false,
+      hide_reason: 'rejected',
+      thumbs_up: false,
+      boosted: false,
+      thumbs_down: true,
+      rejected: true,
+    });
+    expect(restored?.preBoostState).toBeUndefined();
+
+    // Subsequent serialized store operations must resolve without hanging
+    await cacheArticles('test-user', [
+      {
+        id: 'after-unlike-cache',
+        url: 'https://example.com/after-unlike-cache',
+        title: 'After Unlike Cache Story',
+        hidden: false,
+      },
+    ]);
+    const followUpMutation = await enqueueOfflineMutation('test-user', {
+      articleId: 'after-unlike-cache',
+      type: 'save',
+      queuedAt: 2_000,
+    });
+    expect(followUpMutation.articleId).toBe('after-unlike-cache');
+    expect(
+      (await getCachedArticles('test-user')).find(
+        (item) => item.id === 'after-unlike-cache',
+      ),
+    ).toMatchObject({
+      id: 'after-unlike-cache',
+      saved: true,
+    });
+
+    // A failure during post-fence cache mirroring is non-fatal and still emits outbox change events
+    await cacheArticles('test-user', [
+      {
+        id: 'boosted-mirror-failure',
+        url: 'https://example.com/boosted-mirror-failure',
+        title: 'Boosted Mirror Failure Story',
+        hidden: true,
+        hide_on_open: false,
+        hide_reason: 'rejected',
+        thumbs_up: false,
+        boosted: false,
+        thumbs_down: true,
+        rejected: true,
+      },
+    ]);
+    const queuedBoostForError = await enqueueOfflineMutation('test-user', {
+      articleId: 'boosted-mirror-failure',
+      type: 'boost',
+      queuedAt: 3_000,
+    });
+    const events: OfflineOutboxChangeDetail[] = [];
+    vi.stubGlobal('dispatchEvent', (event: Event) => {
+      if (event.type === OFFLINE_OUTBOX_CHANGE_EVENT) {
+        events.push((event as CustomEvent<OfflineOutboxChangeDetail>).detail);
+      }
+      return true;
+    });
+    const origReplaceRecords = memory.replaceRecords.bind(memory);
+    vi.spyOn(memory, 'replaceRecords').mockImplementation(
+      async (name, records, removed) => {
+        if (name === 'articles') {
+          throw new Error('simulated cache mirror failure');
+        }
+        return origReplaceRecords(name, records, removed);
+      },
+    );
+    expect(
+      await clearSupersededOfflineMutations(
+        'test-user',
+        'boosted-mirror-failure',
+        'unthumbs_up',
+      ),
+    ).toEqual([queuedBoostForError.id]);
+    expect(events).toHaveLength(1);
+    expect(events[0]?.scope).toBe('test-user');
   });
 
   it('preserves captured hideOnOpen intent and idempotencyKey when hideOnOpen changes while offline across 503 backoff, 401 auth recovery, and 409 conflict retries', async () => {

@@ -1277,7 +1277,11 @@ async function mutateScopedOutbox<T>(
     existing: OfflineMutation[],
     generation: number,
     writableScope: string,
-  ) => Promise<{ value: T; nextMutations: OfflineMutation[] } | null>,
+  ) => Promise<{
+    value: T;
+    nextMutations: OfflineMutation[];
+    afterFence?: () => Promise<void>;
+  } | null>,
 ): Promise<T> {
   const generation = getClearGeneration();
   return serializeEnqueue(async () => {
@@ -1294,6 +1298,11 @@ async function mutateScopedOutbox<T>(
         },
       );
       if (!fenced.ok || !fenced.value) return null;
+      if (fenced.value.afterFence) {
+        if (generation !== getClearGeneration()) return null;
+        await fenced.value.afterFence();
+        if (generation !== getClearGeneration()) return null;
+      }
       return fenced.value;
     });
     if (!lockedResult || generation !== getClearGeneration()) return fallback;
@@ -1379,27 +1388,35 @@ export async function clearSupersededOfflineMutations(
       }
       const removedSet = new Set(removedIds);
       await replaceRecords('outbox', rewrittenMutations, removedIds);
-      if (
+      const shouldRestorePreBoost =
         incomingType === 'unthumbs_up' &&
-        removedMutations.some((mutation) => mutation.type === 'boost')
-      ) {
-        await applyMutationsToCachedArticles(
-          writableScope,
-          [
-            {
-              articleId: normalizedArticleId,
-              type: 'unthumbs_up',
-              restorePreBoost: true,
-            },
-          ],
-          generation,
-        );
-      }
+        removedMutations.some((mutation) => mutation.type === 'boost');
       return {
         value: removedIds,
         nextMutations: existing
           .filter((mutation) => !removedSet.has(mutation.id))
           .map((mutation) => rewrittenById.get(mutation.id) ?? mutation),
+        ...(shouldRestorePreBoost
+          ? {
+              afterFence: async () => {
+                try {
+                  await applyMutationsToCachedArticles(
+                    writableScope,
+                    [
+                      {
+                        articleId: normalizedArticleId,
+                        type: 'unthumbs_up',
+                        restorePreBoost: true,
+                      },
+                    ],
+                    generation,
+                  );
+                } catch {
+                  // Cache mirroring is non-fatal after the outbox commit succeeds.
+                }
+              },
+            }
+          : {}),
       };
     },
   );
