@@ -232,6 +232,67 @@ describe('quick-jump utilities', () => {
     expect(generalResults[0]?.id).toBe('view:settings');
   });
 
+  it('disables all six /settings* views with Offline badges when offline while keeping supported views enabled', () => {
+    const settingsIds = [
+      'view:settings',
+      'view:settings-ai',
+      'view:settings-memory',
+      'view:settings-webhooks',
+      'view:settings-tokens',
+      'view:settings-status',
+    ];
+    const supportedViewIds = [
+      'view:all',
+      'view:inbox',
+      'view:search',
+      'view:saved',
+      'view:history',
+      'view:digest',
+      'view:feeds',
+      'view:recovery',
+    ];
+
+    const offlineItems = buildQuickJumpItems({
+      feeds,
+      feedCategories: ['AI'],
+      savedSearches,
+      currentUrl: new URL('http://localhost/inbox'),
+      offline: true,
+    });
+
+    for (const id of settingsIds) {
+      const item = offlineItems.find((entry) => entry.id === id);
+      expect(item).toMatchObject({
+        id,
+        kind: 'view',
+        badge: 'Offline',
+        disabled: true,
+      });
+    }
+
+    for (const id of supportedViewIds) {
+      const item = offlineItems.find((entry) => entry.id === id);
+      expect(item).toBeTruthy();
+      expect(item?.disabled).toBeUndefined();
+      expect(item?.badge).toBeUndefined();
+    }
+
+    const onlineItems = buildQuickJumpItems({
+      feeds,
+      feedCategories: ['AI'],
+      savedSearches,
+      currentUrl: new URL('http://localhost/inbox'),
+      offline: false,
+    });
+
+    for (const id of settingsIds) {
+      const item = onlineItems.find((entry) => entry.id === id);
+      expect(item).toBeTruthy();
+      expect(item?.disabled).toBeUndefined();
+      expect(item?.badge).toBeUndefined();
+    }
+  });
+
   it('includes and filters command items with disabled state and command priority', () => {
     const items = buildQuickJumpItems({
       feeds: [],
