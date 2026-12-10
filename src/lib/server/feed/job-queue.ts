@@ -3600,6 +3600,15 @@ function appendGroupedRow<T>(map: Map<string, T[]>, key: string, row: T): void {
   list.push(row);
 }
 
+function isSkippedCompletedCrawlJob(
+  row: Pick<SettledCrawlJobSummary, 'status' | 'result'>,
+): boolean {
+  return (
+    row.status === 'completed' &&
+    parseJsonObject(row.result).status === 'skipped'
+  );
+}
+
 function isSettledArticleCrawlBlockedByCooldown(
   latestSettled: SettledCrawlJobSummary,
   settings: CrawlExtractionSettings,
@@ -3608,10 +3617,10 @@ function isSettledArticleCrawlBlockedByCooldown(
   if (!doesCrawlPayloadMatchSettings(latestSettled.payload, settings)) {
     return false;
   }
-  if (latestSettled.status === 'completed') {
-    return true;
-  }
   const parsedResult = parseJsonObject(latestSettled.result);
+  if (latestSettled.status === 'completed') {
+    return parsedResult.status !== 'skipped';
+  }
   if (
     parsedResult.retryable === true &&
     parsedResult.permanent !== true &&
@@ -3911,6 +3920,14 @@ export function hasBlockingArticleCrawlJob(
           AND status IN ('completed', 'failed')
           AND CASE WHEN json_valid(payload) = 1
                    THEN json_extract(payload, '$.articleId') END = ?
+          AND (
+            status = 'failed'
+            OR COALESCE(
+              CASE WHEN json_valid(result) = 1
+                   THEN json_extract(result, '$.status') END,
+              ''
+            ) != 'skipped'
+          )
         ORDER BY COALESCE(completed_at, created_at) DESC, rowid DESC
         LIMIT 1
       `,
@@ -5410,7 +5427,6 @@ export function enqueueUnreadStubCrawlsForFeeds(
             allowUnauthenticatedReextract: group.allowUnauthReextract,
             legacyContentMaxChars: 1200,
             authFingerprintExpr: '?',
-            blockSkippedCompleted: true,
             transientFailureNowExpr: '?',
             transientCooldownMs: ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS,
           });
@@ -5647,10 +5663,17 @@ export function enqueueUnreadStubCrawlsForFeeds(
         ) {
           continue;
         }
+        const latestNonSkippedSettled = settledRows.find(
+          (row) => !isSkippedCompletedCrawlJob(row),
+        );
         if (
           !entry.force &&
-          settledRows.length > 0 &&
-          isSettledArticleCrawlBlockedByCooldown(settledRows[0], settings, now)
+          latestNonSkippedSettled &&
+          isSettledArticleCrawlBlockedByCooldown(
+            latestNonSkippedSettled,
+            settings,
+            now,
+          )
         ) {
           continue;
         }
@@ -5990,7 +6013,8 @@ export function enqueueArticleCrawlBackfill(
           result: string | null;
         }>;
         const latestCompleted = settledRows.find(
-          (row) => row.status === 'completed',
+          (row) =>
+            row.status === 'completed' && !isSkippedCompletedCrawlJob(row),
         );
         const latestCompletedPayload = latestCompleted
           ? parseJsonObject(latestCompleted.payload)
@@ -6957,12 +6981,15 @@ export function enqueueArticleCrawlBatch(
         }
 
         const settledRows = settledByArticleId.get(articleId) ?? [];
+        const latestNonSkippedSettled = settledRows.find(
+          (row) => !isSkippedCompletedCrawlJob(row),
+        );
         if (
           !forceOverwrite &&
           !force &&
-          settledRows.length > 0 &&
+          latestNonSkippedSettled &&
           isSettledArticleCrawlBlockedByCooldown(
-            settledRows[0],
+            latestNonSkippedSettled,
             meta.settings,
             now,
           )

@@ -13517,4 +13517,785 @@ describe('feed job queue', () => {
         .all(),
     ).toEqual([{ article_id: 'art-eligible-behind-ready' }]);
   });
+
+  it('re-enqueues skipped crawls in place after pausing and resuming 16 full-text feeds across stub, batch, and backfill entrypoints without starving older healthy feeds', async () => {
+    const {
+      enqueueArticleCrawlBackfill,
+      enqueueArticleCrawlBatch,
+      enqueueUnreadStubCrawlsForFeed,
+      runDueJobs,
+    } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    const insFeed = db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 1, ?, ?)`,
+    );
+    const insArticle = db.prepare(
+      `INSERT INTO articles (id, feed_id, guid, title, url, summary, content, body_origin, read, saved, hidden, published_at, fetched_at, updated_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, '', 'summary', 0, 0, 0, ?, ?, ?, ?)`,
+    );
+    const insCrawlJob = db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, scheduled_at, created_at)
+       VALUES (?, 'article_crawl', 'queued', ?, '{}', '', 0, 3, ?, ?)`,
+    );
+
+    // Seed 16 paused full-text feeds with queued crawl jobs
+    for (let i = 0; i < 16; i += 1) {
+      const feedId = `feed-paused-skip-${i}`;
+      const articleId = `art-paused-skip-${i}`;
+      const jobId = `crawl-paused-skip-${i}`;
+      const ts = now - (16 - i) * 1_000;
+      insFeed.run(feedId, `https://${feedId}.example/rss`, feedId, 0, ts, ts);
+      insArticle.run(
+        articleId,
+        feedId,
+        `guid-${articleId}`,
+        `Paused Article ${i}`,
+        `https://${feedId}.example/a/${i}`,
+        `Summary ${i}`,
+        ts,
+        ts,
+        ts,
+        ts,
+      );
+      insCrawlJob.run(
+        jobId,
+        JSON.stringify({
+          articleId,
+          feedId,
+          cssSelector: '',
+          removeSelector: '',
+          useProxy: false,
+        }),
+        now - 100,
+        ts,
+      );
+    }
+
+    // Drain queued crawls while feeds are paused -> all 16 persist status='completed', result.status='skipped'
+    await runDueJobs({ now, maxJobs: 25 });
+
+    const skippedRows = db
+      .prepare(
+        `SELECT id, status, result, attempts FROM jobs
+         WHERE id LIKE 'crawl-paused-skip-%' ORDER BY id ASC`,
+      )
+      .all() as Array<{
+      id: string;
+      status: string;
+      result: string;
+      attempts: number;
+    }>;
+    expect(skippedRows).toHaveLength(16);
+    for (const row of skippedRows) {
+      expect(row.status).toBe('completed');
+      expect(row.attempts).toBe(1);
+      expect(JSON.parse(row.result)).toMatchObject({
+        status: 'skipped',
+        upgraded: false,
+        reason: 'feed_inactive',
+      });
+    }
+
+    // Resume all 16 feeds
+    db.prepare(
+      "UPDATE feeds SET enabled = 1, updated_at = ? WHERE id LIKE 'feed-paused-skip-%'",
+    ).run(now + 500);
+
+    // 1. enqueueUnreadStubCrawlsForFeed re-enqueues feed 0 in place
+    expect(
+      enqueueUnreadStubCrawlsForFeed('feed-paused-skip-0', {
+        now: now + 1_000,
+      }),
+    ).toBe(1);
+    const stubRequeued = db
+      .prepare(
+        `SELECT id, status, result, attempts FROM jobs
+         WHERE json_extract(payload, '$.articleId') = 'art-paused-skip-0'`,
+      )
+      .all() as Array<{
+      id: string;
+      status: string;
+      result: string;
+      attempts: number;
+    }>;
+    expect(stubRequeued).toEqual([
+      {
+        id: 'crawl-paused-skip-0',
+        status: 'queued',
+        result: '{}',
+        attempts: 0,
+      },
+    ]);
+
+    // 2. enqueueArticleCrawlBatch re-enqueues feed 1 in place
+    expect(
+      enqueueArticleCrawlBatch(['art-paused-skip-1'], { now: now + 1_000 }),
+    ).toBe(1);
+    const batchRequeued = db
+      .prepare(
+        `SELECT id, status, result, attempts FROM jobs
+         WHERE json_extract(payload, '$.articleId') = 'art-paused-skip-1'`,
+      )
+      .all() as Array<{
+      id: string;
+      status: string;
+      result: string;
+      attempts: number;
+    }>;
+    expect(batchRequeued).toEqual([
+      {
+        id: 'crawl-paused-skip-1',
+        status: 'queued',
+        result: '{}',
+        attempts: 0,
+      },
+    ]);
+
+    // Reset feeds 0 and 1 back to skipped so all 16 newer skipped rows compete
+    // against an older eligible healthy feed in enqueueArticleCrawlBackfill.
+    db.prepare(
+      `UPDATE jobs
+       SET status = 'completed',
+           result = ?,
+           attempts = 1,
+           completed_at = ?
+       WHERE id IN ('crawl-paused-skip-0', 'crawl-paused-skip-1')`,
+    ).run(
+      JSON.stringify({
+        status: 'skipped',
+        upgraded: false,
+        reason: 'feed_inactive',
+      }),
+      now,
+    );
+
+    const olderTs = now - 60_000;
+    insFeed.run(
+      'feed-healthy-older',
+      'https://feed-healthy-older.example/rss',
+      'Healthy Older Feed',
+      1,
+      olderTs,
+      olderTs,
+    );
+    insArticle.run(
+      'art-healthy-older',
+      'feed-healthy-older',
+      'guid-healthy-older',
+      'Older Healthy Article',
+      'https://feed-healthy-older.example/a/older',
+      'Older healthy summary',
+      olderTs,
+      olderTs,
+      olderTs,
+      olderTs,
+    );
+
+    // 3. enqueueArticleCrawlBackfill drains all 16 skipped rows (reusing them in place)
+    // across queue-capacity waves and reaches the older healthy feed without starvation.
+    expect(enqueueArticleCrawlBackfill({ now: now + 2_000, limit: 8 })).toBe(8);
+    const wave1QueuedIds = db
+      .prepare(
+        `SELECT id FROM jobs
+         WHERE id LIKE 'crawl-paused-skip-%' AND status = 'queued'`,
+      )
+      .pluck()
+      .all() as string[];
+    expect(wave1QueuedIds).toHaveLength(8);
+    for (const id of wave1QueuedIds) {
+      const row = db
+        .prepare('SELECT status, result, attempts FROM jobs WHERE id = ?')
+        .get(id) as { status: string; result: string; attempts: number };
+      expect(row).toEqual({ status: 'queued', result: '{}', attempts: 0 });
+    }
+    // Settle wave 1 crawls so queue capacity opens for wave 2
+    db.prepare(
+      `UPDATE jobs
+       SET status = 'completed',
+           result = '{"status":"upgraded","upgraded":true}',
+           attempts = 1,
+           completed_at = ?
+       WHERE id IN (SELECT value FROM json_each(?))`,
+    ).run(now + 2_050, JSON.stringify(wave1QueuedIds));
+
+    expect(enqueueArticleCrawlBackfill({ now: now + 2_100, limit: 8 })).toBe(8);
+    const wave2QueuedIds = db
+      .prepare(
+        `SELECT id FROM jobs
+         WHERE id LIKE 'crawl-paused-skip-%' AND status = 'queued'`,
+      )
+      .pluck()
+      .all() as string[];
+    expect(wave2QueuedIds).toHaveLength(8);
+    for (const id of wave2QueuedIds) {
+      const row = db
+        .prepare('SELECT status, result, attempts FROM jobs WHERE id = ?')
+        .get(id) as { status: string; result: string; attempts: number };
+      expect(row).toEqual({ status: 'queued', result: '{}', attempts: 0 });
+    }
+    // Settle wave 2 crawls so queue capacity opens for the older healthy feed
+    db.prepare(
+      `UPDATE jobs
+       SET status = 'completed',
+           result = '{"status":"upgraded","upgraded":true}',
+           attempts = 1,
+           completed_at = ?
+       WHERE id IN (SELECT value FROM json_each(?))`,
+    ).run(now + 2_150, JSON.stringify(wave2QueuedIds));
+
+    expect(enqueueArticleCrawlBackfill({ now: now + 2_200, limit: 8 })).toBe(1);
+
+    expect(new Set([...wave1QueuedIds, ...wave2QueuedIds]).size).toBe(16);
+    const totalPausedCrawlRows = db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM jobs
+         WHERE type = 'article_crawl'
+           AND json_extract(payload, '$.articleId') LIKE 'art-paused-skip-%'`,
+      )
+      .get() as { cnt: number };
+    expect(totalPausedCrawlRows.cnt).toBe(16);
+
+    const healthyQueued = db
+      .prepare(
+        `SELECT status, result, attempts FROM jobs
+         WHERE type = 'article_crawl'
+           AND json_extract(payload, '$.articleId') = 'art-healthy-older'`,
+      )
+      .all();
+    expect(healthyQueued).toEqual([
+      { status: 'queued', result: '{}', attempts: 0 },
+    ]);
+  });
+
+  it('unblocks queued ai_process and jev_process jobs after unhiding a skipped-crawl article and settling its re-enqueued crawl', async () => {
+    const {
+      claimNextJob,
+      enqueueAiProcess,
+      enqueueArticleCrawlBackfill,
+      enqueueJevProcess,
+      getNextQueuedJobAt,
+      runDueJobs,
+    } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+    jevMocks.isJevConfigured.mockReturnValue(true);
+
+    try {
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
+         VALUES ('feed-unhide', 'https://unhide.example/rss', 'Unhide Feed', 1, 1, ?, ?)`,
+      ).run(now - 5_000, now - 5_000);
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, guid, title, url, summary, content, body_origin, read, saved, hidden, published_at, fetched_at, updated_at, created_at)
+         VALUES ('art-unhide', 'feed-unhide', 'guid-unhide', 'Hidden Article', 'https://unhide.example/a/1', 'Short summary', '', 'summary', 0, 0, 1, ?, ?, ?, ?)`,
+      ).run(now - 5_000, now - 5_000, now - 5_000, now - 5_000);
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, scheduled_at, created_at)
+         VALUES ('crawl-unhide', 'article_crawl', 'queued', ?, '{}', '', 0, 3, ?, ?)`,
+      ).run(
+        JSON.stringify({
+          articleId: 'art-unhide',
+          feedId: 'feed-unhide',
+          cssSelector: '',
+          removeSelector: '',
+          useProxy: false,
+        }),
+        now - 1_000,
+        now - 1_000,
+      );
+
+      // Run while article is hidden -> crawl settles as skipped (article_hidden)
+      await runDueJobs({ now, maxJobs: 10 });
+      const skippedRow = db
+        .prepare('SELECT status, result, attempts FROM jobs WHERE id = ?')
+        .get('crawl-unhide') as {
+        status: string;
+        result: string;
+        attempts: number;
+      };
+      expect(skippedRow.status).toBe('completed');
+      expect(skippedRow.attempts).toBe(1);
+      expect(JSON.parse(skippedRow.result)).toMatchObject({
+        status: 'skipped',
+        reason: 'article_hidden',
+      });
+
+      // Unhide article and queue AI + Jev jobs
+      db.prepare(
+        "UPDATE articles SET hidden = 0, updated_at = ? WHERE id = 'art-unhide'",
+      ).run(now + 500);
+      const aiJob = enqueueAiProcess('art-unhide', { now: now + 600 });
+      const jevJob = enqueueJevProcess('art-unhide', { now: now + 600 });
+      expect(aiJob).not.toBeNull();
+      expect(jevJob).not.toBeNull();
+
+      // While crawl is still needed (skipped does not block SQL eligibility), AI and Jev wait for crawl
+      expect(getNextQueuedJobAt()).toBeNull();
+      expect(claimNextJob(now + 1_000)).toBeNull();
+
+      // Backfill re-enqueues the skipped crawl in place
+      expect(enqueueArticleCrawlBackfill({ now: now + 1_000, limit: 10 })).toBe(
+        1,
+      );
+      const requeuedRow = db
+        .prepare('SELECT id, status, result, attempts FROM jobs WHERE id = ?')
+        .get('crawl-unhide') as {
+        id: string;
+        status: string;
+        result: string;
+        attempts: number;
+      };
+      expect(requeuedRow).toEqual({
+        id: 'crawl-unhide',
+        status: 'queued',
+        result: '{}',
+        attempts: 0,
+      });
+
+      // Settle the re-enqueued crawl as upgraded with full body text
+      db.prepare(
+        `UPDATE articles
+         SET content = '<p>Full extracted publisher body text for AI and Jev.</p>',
+             body_origin = 'crawled',
+             updated_at = ?
+         WHERE id = 'art-unhide'`,
+      ).run(now + 1_500);
+      db.prepare(
+        `UPDATE jobs
+         SET status = 'completed',
+             result = ?,
+             attempts = 1,
+             completed_at = ?
+         WHERE id = 'crawl-unhide'`,
+      ).run(
+        JSON.stringify({ status: 'upgraded', upgraded: true }),
+        now + 1_500,
+      );
+
+      // AI job is now scheduled and claimable
+      expect(getNextQueuedJobAt()).not.toBeNull();
+      const claimedAi = claimNextJob(now + 2_000);
+      expect(claimedAi?.type).toBe('ai_process');
+      expect(claimedAi?.id).toBe(aiJob?.id);
+
+      // Complete AI job -> Jev job is now scheduled and claimable
+      db.prepare(
+        `UPDATE jobs SET status = 'completed', result = '{}', completed_at = ? WHERE id = ?`,
+      ).run(now + 2_500, aiJob!.id);
+
+      expect(getNextQueuedJobAt()).not.toBeNull();
+      const claimedJev = claimNextJob(now + 3_000);
+      expect(claimedJev?.type).toBe('jev_process');
+      expect(claimedJev?.id).toBe(jevJob?.id);
+    } finally {
+      jevMocks.isJevConfigured.mockReturnValue(false);
+    }
+  });
+
+  it('preserves older permanent 404 failures, active transient cooldowns, non-skipped completed crawls, and saved-body exclusions behind newer skipped crawls', async () => {
+    const {
+      enqueueArticleCrawlBackfill,
+      enqueueArticleCrawlBatch,
+      enqueueUnreadStubCrawlsForFeed,
+      hasBlockingArticleCrawlJob,
+    } = await import('./job-queue');
+    const { sqlArticleNeedsEligibleCrawl } = await import('./enrichment-sql');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+    const settings = {
+      cssSelector: '',
+      removeSelector: '',
+      useProxy: false,
+      authFingerprint: '',
+    };
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
+       VALUES ('feed-preserve', 'https://preserve.example/rss', 'Preserve Feed', 1, 1, ?, ?)`,
+    ).run(now - 20_000, now - 20_000);
+
+    const insArticle = db.prepare(
+      `INSERT INTO articles (id, feed_id, guid, title, url, summary, content, body_origin, read, saved, hidden, published_at, fetched_at, updated_at, created_at)
+       VALUES (?, 'feed-preserve', ?, ?, ?, 'Stub summary', ?, 'summary', 0, ?, 0, ?, ?, ?, ?)`,
+    );
+    const insJob = db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, scheduled_at, completed_at, created_at)
+       VALUES (?, 'article_crawl', ?, ?, ?, ?, 1, 3, ?, ?, ?)`,
+    );
+
+    const basePayload = (articleId: string) =>
+      JSON.stringify({
+        articleId,
+        feedId: 'feed-preserve',
+        cssSelector: '',
+        removeSelector: '',
+        useProxy: false,
+      });
+
+    // 1. Older permanent 404 + newer skipped crawl
+    insArticle.run(
+      'art-older-404',
+      'guid-older-404',
+      'Older 404',
+      'https://preserve.example/404',
+      '',
+      0,
+      now - 10_000,
+      now - 10_000,
+      now - 10_000,
+      now - 10_000,
+    );
+    insJob.run(
+      'crawl-404-old',
+      'failed',
+      basePayload('art-older-404'),
+      JSON.stringify({ permanent: true, httpStatus: 404 }),
+      'HTTP 404',
+      now - 8_000,
+      now - 8_000,
+      now - 8_000,
+    );
+    insJob.run(
+      'crawl-404-newer-skipped',
+      'completed',
+      basePayload('art-older-404'),
+      JSON.stringify({
+        status: 'skipped',
+        upgraded: false,
+        reason: 'feed_inactive',
+      }),
+      '',
+      now - 2_000,
+      now - 2_000,
+      now - 2_000,
+    );
+
+    // 2. Older transient failure with active cooldown + newer skipped crawl
+    insArticle.run(
+      'art-older-transient',
+      'guid-older-transient',
+      'Older Transient',
+      'https://preserve.example/503',
+      '',
+      0,
+      now - 10_000,
+      now - 10_000,
+      now - 10_000,
+      now - 10_000,
+    );
+    insJob.run(
+      'crawl-transient-old',
+      'failed',
+      basePayload('art-older-transient'),
+      JSON.stringify({
+        retryable: true,
+        permanent: false,
+        cooldownUntil: now + 60_000,
+      }),
+      'HTTP 503',
+      now - 8_000,
+      now - 8_000,
+      now - 8_000,
+    );
+    insJob.run(
+      'crawl-transient-newer-skipped',
+      'completed',
+      basePayload('art-older-transient'),
+      JSON.stringify({
+        status: 'skipped',
+        upgraded: false,
+        reason: 'feed_inactive',
+      }),
+      '',
+      now - 2_000,
+      now - 2_000,
+      now - 2_000,
+    );
+
+    // 3. Non-skipped completed crawls ('upgraded' and 'unchanged')
+    for (const statusName of ['upgraded', 'unchanged'] as const) {
+      const artId = `art-completed-${statusName}`;
+      insArticle.run(
+        artId,
+        `guid-${artId}`,
+        `Completed ${statusName}`,
+        `https://preserve.example/${statusName}`,
+        '',
+        0,
+        now - 10_000,
+        now - 10_000,
+        now - 10_000,
+        now - 10_000,
+      );
+      insJob.run(
+        `crawl-${statusName}`,
+        'completed',
+        basePayload(artId),
+        JSON.stringify({
+          status: statusName,
+          upgraded: statusName === 'upgraded',
+        }),
+        '',
+        now - 5_000,
+        now - 5_000,
+        now - 5_000,
+      );
+    }
+
+    // 4. Saved article with non-empty body text and a skipped crawl
+    insArticle.run(
+      'art-saved-body',
+      'guid-saved-body',
+      'Saved With Body',
+      'https://preserve.example/saved',
+      '<p>Already saved full text</p>',
+      1,
+      now - 10_000,
+      now - 10_000,
+      now - 10_000,
+      now - 10_000,
+    );
+    insJob.run(
+      'crawl-saved-skipped',
+      'completed',
+      basePayload('art-saved-body'),
+      JSON.stringify({
+        status: 'skipped',
+        upgraded: false,
+        reason: 'article_saved',
+      }),
+      '',
+      now - 2_000,
+      now - 2_000,
+      now - 2_000,
+    );
+
+    // Older permanent 404 remains blocked despite newer skipped row
+    expect(hasBlockingArticleCrawlJob('art-older-404', settings, db, now)).toBe(
+      true,
+    );
+    const needsCrawlDefault = db
+      .prepare(
+        `SELECT CASE WHEN ${sqlArticleNeedsEligibleCrawl('a', 'f')} THEN 1 ELSE 0 END AS eligible
+         FROM articles a JOIN feeds f ON f.id = a.feed_id WHERE a.id = ?`,
+      )
+      .get('art-older-404') as { eligible: number };
+    expect(needsCrawlDefault.eligible).toBe(0);
+
+    const needsCrawlOptions = db
+      .prepare(
+        `SELECT CASE WHEN ${sqlArticleNeedsEligibleCrawl('a', 'f', {
+          requireArticleUrl: false,
+          authFingerprintExpr: '?',
+          transientFailureNowExpr: '?',
+        })} THEN 1 ELSE 0 END AS eligible
+         FROM articles a JOIN feeds f ON f.id = a.feed_id WHERE a.id = ?`,
+      )
+      .get(now, '', 'art-older-404') as { eligible: number };
+    expect(needsCrawlOptions.eligible).toBe(0);
+
+    // Active transient cooldown remains blocked until cooldown expires
+    expect(
+      hasBlockingArticleCrawlJob('art-older-transient', settings, db, now),
+    ).toBe(true);
+    expect(
+      hasBlockingArticleCrawlJob(
+        'art-older-transient',
+        settings,
+        db,
+        now + 61_000,
+      ),
+    ).toBe(false);
+
+    // Non-skipped completed statuses ('upgraded' and 'unchanged') remain blocking
+    expect(
+      hasBlockingArticleCrawlJob('art-completed-upgraded', settings, db, now),
+    ).toBe(true);
+    expect(
+      hasBlockingArticleCrawlJob('art-completed-unchanged', settings, db, now),
+    ).toBe(true);
+
+    // None of the blocked or saved-body articles re-enqueue at `now`
+    expect(enqueueUnreadStubCrawlsForFeed('feed-preserve', { now })).toBe(0);
+    expect(
+      enqueueArticleCrawlBatch(
+        [
+          'art-older-404',
+          'art-older-transient',
+          'art-completed-upgraded',
+          'art-completed-unchanged',
+        ],
+        { now },
+      ),
+    ).toBe(0);
+    expect(enqueueArticleCrawlBackfill({ now, limit: 10 })).toBe(0);
+
+    // Once transient cooldown expires, ONLY art-older-transient becomes eligible (not art-older-404 or saved)
+    expect(
+      enqueueUnreadStubCrawlsForFeed('feed-preserve', { now: now + 61_000 }),
+    ).toBe(1);
+    const queuedAfterCooldown = db
+      .prepare(
+        `SELECT json_extract(payload, '$.articleId') AS article_id
+         FROM jobs WHERE type = 'article_crawl' AND status = 'queued'`,
+      )
+      .all();
+    expect(queuedAfterCooldown).toEqual([
+      { article_id: 'art-older-transient' },
+    ]);
+  });
+
+  it('retains idx_jobs_article_lookup without table scans in ANALYZEd EXPLAIN QUERY PLAN for enqueueUnreadStubCrawlsForFeeds and enqueueArticleCrawlBackfill', async () => {
+    const { enqueueArticleCrawlBackfill, enqueueUnreadStubCrawlsForFeeds } =
+      await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    const insFeed = db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
+       VALUES (?, ?, ?, 1, 1, ?, ?)`,
+    );
+    const insArticle = db.prepare(
+      `INSERT INTO articles (id, feed_id, guid, title, url, summary, content, body_origin, read, saved, hidden, published_at, fetched_at, updated_at, created_at)
+       VALUES (?, ?, ?, ?, ?, 'Summary text', '', 'summary', 0, 0, 0, ?, ?, ?, ?)`,
+    );
+    const insJob = db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, scheduled_at, completed_at, created_at)
+       VALUES (?, 'article_crawl', ?, ?, ?, '', 1, 3, ?, ?, ?)`,
+    );
+
+    // Populate enough rows so ANALYZE produces realistic sqlite_stat1 cardinality
+    for (let f = 0; f < 4; f += 1) {
+      const feedId = `feed-eqp-${f}`;
+      insFeed.run(
+        feedId,
+        `https://${feedId}.example/rss`,
+        feedId,
+        now - 100_000,
+        now - 100_000,
+      );
+      for (let a = 0; a < 20; a += 1) {
+        const artId = `art-eqp-${f}-${a}`;
+        const ts = now - (f * 20 + a) * 1_000;
+        insArticle.run(
+          artId,
+          feedId,
+          `guid-${artId}`,
+          `Article ${f}-${a}`,
+          `https://${feedId}.example/${a}`,
+          ts,
+          ts,
+          ts,
+          ts,
+        );
+        const status = a % 3 === 0 ? 'failed' : 'completed';
+        const result =
+          a % 3 === 0
+            ? JSON.stringify({ permanent: true, httpStatus: 404 })
+            : a % 3 === 1
+              ? JSON.stringify({
+                  status: 'skipped',
+                  upgraded: false,
+                  reason: 'feed_inactive',
+                })
+              : JSON.stringify({ status: 'upgraded', upgraded: true });
+        insJob.run(
+          `crawl-eqp-${f}-${a}`,
+          status,
+          JSON.stringify({
+            articleId: artId,
+            feedId,
+            cssSelector: '',
+            removeSelector: '',
+            useProxy: false,
+          }),
+          result,
+          ts,
+          ts,
+          ts,
+        );
+      }
+    }
+
+    db.exec('ANALYZE');
+
+    const origPrepare = db.prepare.bind(db);
+    const capturedStubPlans: string[][] = [];
+    const capturedBackfillPlans: string[][] = [];
+
+    const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      const trimmed = sql.trim();
+      const stmt = origPrepare(sql);
+      if (!trimmed.startsWith('EXPLAIN') && trimmed.includes('crawl_latest')) {
+        const isBackfill =
+          trimmed.includes('PARTITION BY u.feed_id') ||
+          trimmed.includes('WHERE a.id = ?');
+        const eqpStmt = origPrepare(`EXPLAIN QUERY PLAN ${sql}`);
+        return new Proxy(stmt, {
+          get(target, prop, receiver) {
+            const val = Reflect.get(target, prop, receiver);
+            if (prop === 'all' || prop === 'get') {
+              return (...args: unknown[]) => {
+                const details = (
+                  eqpStmt.all(...args) as Array<{ detail: string }>
+                ).map((r) => r.detail);
+                if (isBackfill) {
+                  capturedBackfillPlans.push(details);
+                } else {
+                  capturedStubPlans.push(details);
+                }
+                return (val as (...a: unknown[]) => unknown).apply(
+                  target,
+                  args,
+                );
+              };
+            }
+            return typeof val === 'function' ? val.bind(target) : val;
+          },
+        });
+      }
+      return stmt;
+    }) as typeof db.prepare);
+
+    try {
+      // Capture single-feed and multi-feed enqueueUnreadStubCrawlsForFeeds plans
+      enqueueUnreadStubCrawlsForFeeds([{ feedId: 'feed-eqp-0', limit: 2 }], {
+        now: now + 1_000,
+      });
+      enqueueUnreadStubCrawlsForFeeds(
+        [
+          { feedId: 'feed-eqp-1', limit: 2 },
+          { feedId: 'feed-eqp-2', limit: 2 },
+        ],
+        { now: now + 1_100 },
+      );
+
+      // Capture enqueueArticleCrawlBackfill candidate + recheck plans
+      enqueueArticleCrawlBackfill({ now: now + 1_200, limit: 4 });
+    } finally {
+      prepareSpy.mockRestore();
+    }
+
+    expect(capturedStubPlans.length).toBeGreaterThanOrEqual(2);
+    expect(capturedBackfillPlans.length).toBeGreaterThanOrEqual(2);
+
+    for (const plan of [...capturedStubPlans, ...capturedBackfillPlans]) {
+      const joined = plan.join('\n');
+      expect(joined).toContain(
+        'SEARCH crawl_latest USING INDEX idx_jobs_article_lookup',
+      );
+      expect(joined).not.toMatch(
+        /\bSCAN\s+(?:jobs|crawl_latest|crawl_done|articles|a|a2)(?!\s+USING\s+(?:COVERING\s+)?INDEX)\b/,
+      );
+    }
+  });
 });
