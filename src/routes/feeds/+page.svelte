@@ -132,6 +132,8 @@
 
   type UngroupCategoryConfirmation = {
     category: string;
+    totalCount: number;
+    visibleCount: number;
     updated: Array<{ search: SavedSearchSummary; nextQuery: string }>;
     deleted: SavedSearchSummary[];
   };
@@ -232,6 +234,8 @@
   };
   let pendingFeedMutations = $state.raw<PendingLocalFeedMutation[]>([]);
   let lastObservedServerFeeds: Feed[] | undefined = undefined;
+  let lastSelectionFilterQuery = '';
+  let lastSelectionFilterStatus: StatusFilter = 'all';
 
   const shellFeedState = getContext<ShellFeedStateContext | undefined>(
     SHELL_FEED_STATE_CONTEXT_KEY,
@@ -486,13 +490,6 @@
 
   $effect.pre(() => {
     const validIds = new Set(effectiveFeeds.map((feed) => feed.id));
-    const pruned = selectedIds.filter((id) => validIds.has(id));
-    if (pruned.length !== selectedIds.length) {
-      selectedIds = pruned;
-      if (pruned.length === 0) {
-        confirmingBatchDelete = false;
-      }
-    }
     if (editingCategoryFeedId && !validIds.has(editingCategoryFeedId)) {
       const editInput = findElementById(
         `feed-category-input-${editingCategoryFeedId}`,
@@ -712,6 +709,31 @@
     }),
   );
 
+  $effect.pre(() => {
+    const filterChanged =
+      query !== lastSelectionFilterQuery ||
+      statusFilter !== lastSelectionFilterStatus;
+    lastSelectionFilterQuery = query;
+    lastSelectionFilterStatus = statusFilter;
+
+    const validIds = new Set(effectiveFeeds.map((feed) => feed.id));
+    const visibleIds = new Set(filteredFeeds.map((feed) => feed.id));
+    const pruned = selectedIds.filter((id) => visibleIds.has(id));
+    if (pruned.length !== selectedIds.length) {
+      const removedHiddenCount = selectedIds.filter(
+        (id) => validIds.has(id) && !visibleIds.has(id),
+      ).length;
+      selectedIds = pruned;
+      confirmingBatchDelete = false;
+      if (filterChanged && removedHiddenCount > 0) {
+        addToast(
+          `Cleared ${removedHiddenCount} hidden ${removedHiddenCount === 1 ? 'selection' : 'selections'}`,
+          'info',
+        );
+      }
+    }
+  });
+
   function compareFeedTitle(a: Feed, b: Feed): number {
     return feedLabel(a).localeCompare(feedLabel(b), undefined, {
       sensitivity: 'base',
@@ -908,6 +930,17 @@
   );
   const selectedSavedCount = $derived(
     selectedFeeds.reduce((sum, feed) => sum + Number(feed.saved_count || 0), 0),
+  );
+  const selectedCategorizedCount = $derived(
+    selectedFeeds.filter((feed) => normalizeCategory(feed.category).length > 0)
+      .length,
+  );
+  const normalizedBatchCategory = $derived(normalizeCategory(batchCategory));
+  const setCategoryDisabled = $derived(
+    batchPending || normalizedBatchCategory.length === 0,
+  );
+  const clearCategoryDisabled = $derived(
+    batchPending || selectedCategorizedCount === 0,
   );
   const allFilteredSelected = $derived(
     filteredFeeds.length > 0 &&
@@ -1224,32 +1257,43 @@
     }
   }
 
-  function formatUngroupSavedSearchDescription(
+  function formatUngroupDescription(
     confirmation: UngroupCategoryConfirmation,
   ): string {
-    const { category, updated, deleted } = confirmation;
-    if (updated.length > 0) {
-      const previews = updated
+    const { category, totalCount, visibleCount } = confirmation;
+    const hiddenCount = Math.max(0, totalCount - visibleCount);
+    const totalLabel = totalCount === 1 ? '1 feed' : `${totalCount} feeds`;
+    if (hiddenCount > 0) {
+      const hiddenLabel = hiddenCount === 1 ? '1 feed' : `${hiddenCount} feeds`;
+      return `Ungrouping ${category} moves all ${totalLabel} in this category to Unsorted, including ${hiddenLabel} hidden by your current filter.`;
+    }
+    return `Ungrouping ${category} moves ${totalCount === 1 ? '1 feed' : `all ${totalLabel}`} in this category to Unsorted.`;
+  }
+
+  function formatUngroupWarning(
+    confirmation: UngroupCategoryConfirmation,
+  ): string {
+    const parts: string[] = [];
+    if (confirmation.updated.length > 0) {
+      const previews = confirmation.updated
         .map(({ search, nextQuery }) => `"${search.name}" → ${nextQuery}`)
         .join(', ');
-      return `Ungrouping ${category} will strip category: filters from ${updated.length === 1 ? '1 saved search' : `${updated.length} saved searches`} (${previews}).`;
+      parts.push(
+        `This will strip category: filters from ${confirmation.updated.length === 1 ? '1 saved search' : `${confirmation.updated.length} saved searches`} (${previews}).`,
+      );
     }
-    return `Ungrouping ${category} affects ${deleted.length === 1 ? '1 saved search' : `${deleted.length} saved searches`} scoped only to this category.`;
+    if (confirmation.deleted.length > 0) {
+      const names = confirmation.deleted
+        .map((search) => `"${search.name}"`)
+        .join(', ');
+      parts.push(
+        `${confirmation.deleted.length === 1 ? '1 category-only saved search' : `${confirmation.deleted.length} category-only saved searches`} will be deleted because no other search terms remain: ${names}.`,
+      );
+    }
+    return parts.join(' ');
   }
 
-  function formatUngroupSavedSearchWarning(
-    confirmation: UngroupCategoryConfirmation,
-  ): string {
-    const { deleted } = confirmation;
-    if (deleted.length === 0) return '';
-    const names = deleted.map((search) => `"${search.name}"`).join(', ');
-    return `${deleted.length === 1 ? '1 category-only saved search' : `${deleted.length} category-only saved searches`} will be deleted because no other search terms remain: ${names}.`;
-  }
-
-  function requestUngroupCategory(
-    category: string,
-    triggerEl?: HTMLElement | null,
-  ) {
+  function requestUngroupCategory(category: string, visibleCount: number) {
     if (isFeedMutationBusy()) return;
     const sourceCategory = normalizeCategory(category);
     const sourceKey = normalizeCategoryKey(sourceCategory);
@@ -1266,13 +1310,16 @@
       sourceCategory,
       { caseInsensitive: !hasAlternateCaseCategory },
     );
-    if (preview.updated.length === 0 && preview.deleted.length === 0) {
-      confirmingUngroupCategory = null;
-      void ungroupCategory(category, triggerEl);
-      return;
-    }
+    const totalCount = Math.max(
+      totalCategoryCounts[sourceCategory] ??
+        totalCategoryCounts[category] ??
+        visibleCount,
+      visibleCount,
+    );
     confirmingUngroupCategory = {
       category,
+      totalCount,
+      visibleCount,
       updated: preview.updated,
       deleted: preview.deleted,
     };
@@ -1307,9 +1354,11 @@
     ]);
     const offlineMessage =
       'Cannot ungroup category while offline. Reconnect and try again.';
+    if (isOffline()) {
+      confirmingUngroupCategory = null;
+    }
     if (
       await blockOfflineFeedMutation(offlineMessage, focusGuard, [
-        triggerEl,
         () =>
           findElementById(`feed-group-ungroup-btn-${groupDomKey(category)}`),
         () => searchInputEl,
@@ -1475,6 +1524,7 @@
     action:
       'enable' | 'disable' | 'retry' | 'refresh' | 'set_category' | 'delete',
     triggerEl?: HTMLElement | null,
+    categoryOverride?: string,
   ) {
     if (selectedIds.length === 0 || isFeedMutationBusy()) return;
     const activeTrigger = isFocusWithin(bulkActionsEl)
@@ -1521,7 +1571,10 @@
       effectiveFeeds.some(
         (feed) => targetFeedIdSet.has(feed.id) && !feed.enabled,
       );
-    const nextBatchCategory = normalizeCategory(batchCategory);
+    const nextBatchCategory =
+      categoryOverride !== undefined
+        ? normalizeCategory(categoryOverride)
+        : normalizeCategory(batchCategory);
     let succeeded = false;
     let mutationId: number | null = null;
     batchPending = true;
@@ -1598,7 +1651,9 @@
             : action === 'disable'
               ? `Paused ${count} ${count === 1 ? 'feed' : 'feeds'}`
               : action === 'set_category'
-                ? `Updated category for ${count} ${count === 1 ? 'feed' : 'feeds'}`
+                ? nextBatchCategory
+                  ? `Updated category for ${count} ${count === 1 ? 'feed' : 'feeds'}`
+                  : `Cleared category for ${count} ${count === 1 ? 'feed' : 'feeds'}`
                 : `Deleted ${count} ${count === 1 ? 'feed' : 'feeds'}`;
       addToast(label, 'success');
       resetSelectionState();
@@ -2367,15 +2422,24 @@
         >
           Export OPML ({selectedIds.length})
         </a>
+        <span
+          aria-hidden="true"
+          class="mx-0.5 hidden h-4 w-px bg-white/15 sm:inline-block"
+        ></span>
         <form
           class="flex items-center gap-2"
           onsubmit={(event) => {
             event.preventDefault();
+            if (setCategoryDisabled) return;
             const submitter =
               'submitter' in event && event.submitter instanceof HTMLElement
                 ? event.submitter
                 : event.currentTarget;
-            void runBatchAction('set_category', submitter);
+            void runBatchAction(
+              'set_category',
+              submitter,
+              normalizedBatchCategory,
+            );
           }}
         >
           <input
@@ -2383,28 +2447,43 @@
             class="input glass-input w-40 py-1.5 text-xs"
             list="feed-categories"
             bind:value={batchCategory}
-            placeholder="Category (empty clears)"
+            placeholder="Category name"
             aria-label="Category for selected feeds"
             readonly={batchPending}
             aria-disabled={batchPending ? 'true' : undefined}
             onkeydown={(event) =>
-              guardAriaDisabledKeydown(event, batchPending, {
+              guardAriaDisabledKeydown(event, setCategoryDisabled, {
                 keys: ['Enter'],
               })}
           />
           <button
             type="submit"
             class="btn preset-tonal px-3 py-1.5 text-xs"
-            aria-disabled={batchPending}
+            aria-disabled={setCategoryDisabled}
             aria-busy={batchPending}
             onclick={(event) => {
-              if (guardAriaDisabledClick(event, batchPending)) return;
+              if (guardAriaDisabledClick(event, setCategoryDisabled)) return;
             }}
-            onkeydown={(event) => guardAriaDisabledKeydown(event, batchPending)}
+            onkeydown={(event) =>
+              guardAriaDisabledKeydown(event, setCategoryDisabled)}
           >
             Set category
           </button>
         </form>
+        <button
+          type="button"
+          class="btn preset-tonal px-3 py-1.5 text-xs"
+          aria-disabled={clearCategoryDisabled}
+          aria-busy={batchPending}
+          onclick={(event) => {
+            if (guardAriaDisabledClick(event, clearCategoryDisabled)) return;
+            void runBatchAction('set_category', event.currentTarget, '');
+          }}
+          onkeydown={(event) =>
+            guardAriaDisabledKeydown(event, clearCategoryDisabled)}
+        >
+          Clear category
+        </button>
         <button
           type="button"
           class="btn preset-tonal-error px-3 py-1.5 text-xs"
@@ -2447,10 +2526,8 @@
       idPrefix="confirm-ungroup-category"
       tone="warning"
       heading={`Confirm ungrouping ${confirmingUngroupCategory.category}`}
-      description={formatUngroupSavedSearchDescription(
-        confirmingUngroupCategory,
-      )}
-      warning={formatUngroupSavedSearchWarning(confirmingUngroupCategory)}
+      description={formatUngroupDescription(confirmingUngroupCategory)}
+      warning={formatUngroupWarning(confirmingUngroupCategory)}
       confirmLabel="Confirm ungroup"
       busyLabel="Ungrouping…"
       busy={groupActionPending === confirmingUngroupCategory.category}
@@ -2532,19 +2609,31 @@
     feeds: Feed[],
     isNamedCategory: boolean,
     allInGroupSelected: boolean,
+    totalInCategory = feeds.length,
   )}
     {@const pending = groupActionPending === category}
+    {@const isFilteredCategory = totalInCategory > feeds.length}
+    {@const selectLabel = isFilteredCategory
+      ? allInGroupSelected
+        ? 'Deselect shown'
+        : 'Select shown'
+      : allInGroupSelected
+        ? 'Deselect all'
+        : 'Select all'}
     <button
       type="button"
       class="btn preset-tonal px-2.5 py-1 text-xs"
       onclick={() => toggleSelectCategoryFeeds(feeds)}
-      aria-label="{allInGroupSelected
-        ? 'Deselect all'
-        : 'Select all'} in {category}"
+      aria-label="{selectLabel} in {category}"
     >
-      {allInGroupSelected ? 'Deselect all' : 'Select all'}
+      {selectLabel}
     </button>
     {#if isNamedCategory && renamingGroupCategory !== category}
+      <span
+        aria-hidden="true"
+        data-category-action-divider
+        class="mx-0.5 h-4 w-px bg-white/15"
+      ></span>
       <button
         id="feed-group-rename-btn-{groupDomKey(category)}"
         type="button"
@@ -2562,12 +2651,12 @@
       <button
         id="feed-group-ungroup-btn-{groupDomKey(category)}"
         type="button"
-        class="btn preset-tonal px-2.5 py-1 text-xs"
+        class="btn preset-tonal-warning border border-warning-500/40 px-2.5 py-1 text-xs"
         aria-disabled={pending}
         aria-busy={pending}
         onclick={(event) => {
           if (guardAriaDisabledClick(event, pending)) return;
-          requestUngroupCategory(category, event.currentTarget);
+          requestUngroupCategory(category, feeds.length);
         }}
         onkeydown={(event) => guardAriaDisabledKeydown(event, pending)}
         aria-label="Ungroup {category}"
@@ -2879,6 +2968,7 @@
                 feeds,
                 isNamedCategory,
                 allInGroupSelected,
+                totalInCategory,
               )}
             </div>
           </div>
@@ -2925,6 +3015,7 @@
                   feeds,
                   true,
                   allInGroupSelected,
+                  totalInCategory,
                 )}
               </div>
             </div>
