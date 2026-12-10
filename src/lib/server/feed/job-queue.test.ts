@@ -272,30 +272,42 @@ describe('feed job queue', () => {
   it.each([401, 429] as const)(
     'pauses the affected scoring lane after HTTP %s',
     async (status) => {
-      const { enqueueAiProcess, runDueJobs, getJob, getNextQueuedJobAt } =
-        await import('./job-queue');
+      const {
+        enqueueAiProcess,
+        runDueJobs,
+        getJob,
+        getNextQueuedJobAt,
+        MAX_CONCURRENT_AI_PROCESS,
+      } = await import('./job-queue');
       const { ProviderHttpError } =
         await import('#lib/server/ai/provider-error.ts');
       const retryAt = Date.now() + 120_000;
-      aiMocks.processArticle.mockRejectedValueOnce(
-        new Error('Wrapped request failure', {
-          cause: new ProviderHttpError(
-            'Provider rejected request',
-            status,
-            retryAt,
-          ),
-        }),
+      const providerError = new Error('Wrapped request failure', {
+        cause: new ProviderHttpError(
+          'Provider rejected request',
+          status,
+          retryAt,
+        ),
+      });
+      for (let i = 0; i < MAX_CONCURRENT_AI_PROCESS; i += 1) {
+        aiMocks.processArticle.mockRejectedValueOnce(providerError);
+      }
+      const queuedJobs = Array.from(
+        { length: MAX_CONCURRENT_AI_PROCESS + 1 },
+        (_, i) => enqueueAiProcess(`lane-pause-${status}-${i}`)!,
       );
-      const first = enqueueAiProcess('one')!;
-      const second = enqueueAiProcess('two')!;
-      await runDueJobs({ maxJobs: 4 });
+      const first = queuedJobs[0];
+      const overflow = queuedJobs[MAX_CONCURRENT_AI_PROCESS];
+      await runDueJobs({ maxJobs: MAX_CONCURRENT_AI_PROCESS + 2 });
 
-      expect(aiMocks.processArticle).toHaveBeenCalledTimes(1);
+      expect(aiMocks.processArticle).toHaveBeenCalledTimes(
+        MAX_CONCURRENT_AI_PROCESS,
+      );
       expect(getJob(first.id)).toMatchObject({
         status: status === 401 ? 'failed' : 'queued',
         attempts: 1,
       });
-      expect(getJob(second.id)).toMatchObject({
+      expect(getJob(overflow.id)).toMatchObject({
         status: 'queued',
         attempts: 0,
       });
@@ -2731,6 +2743,7 @@ describe('feed job queue', () => {
       getProviderCooldown,
       runDueJobs,
       AI_PROCESS_JOB_TYPE,
+      MAX_CONCURRENT_AI_PROCESS,
     } = await import('./job-queue');
     const actualProcessor = await vi.importActual<
       typeof import('#lib/server/ai/processor.ts')
@@ -2762,7 +2775,11 @@ describe('feed job queue', () => {
     db.prepare(
       'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
     ).run('feed-or', 'https://example.com/or.xml', 'OR Feed', now, now);
-    for (const id of ['or-art-1', 'or-art-2']) {
+    const articleIds = Array.from(
+      { length: MAX_CONCURRENT_AI_PROCESS + 1 },
+      (_, i) => `or-art-${i + 1}`,
+    );
+    for (const id of articleIds) {
       db.prepare(
         'INSERT INTO articles (id, feed_id, url, title, content, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
       ).run(
@@ -2801,7 +2818,7 @@ describe('feed job queue', () => {
           });
         }
         completionCalls += 1;
-        if (completionCalls === 1) {
+        if (completionCalls <= MAX_CONCURRENT_AI_PROCESS) {
           return Response.json({ error: { code: 429 } });
         }
         return Response.json({
@@ -2819,37 +2836,41 @@ describe('feed job queue', () => {
     );
 
     try {
-      const first = enqueueAiProcess('or-art-1', { feedId: 'feed-or', now })!;
-      const second = enqueueAiProcess('or-art-2', { feedId: 'feed-or', now })!;
+      const queuedJobs = articleIds.map((id) =>
+        enqueueAiProcess(id, { feedId: 'feed-or', now })!,
+      );
+      const first = queuedJobs[0];
+      const overflow = queuedJobs[MAX_CONCURRENT_AI_PROCESS];
 
-      await runDueJobs({ now, maxJobs: 4 });
+      await runDueJobs({ now, maxJobs: MAX_CONCURRENT_AI_PROCESS + 2 });
 
-      expect(completionCalls).toBe(1);
+      expect(completionCalls).toBe(MAX_CONCURRENT_AI_PROCESS);
       const cooldown = getProviderCooldown(AI_PROCESS_JOB_TYPE, db);
       expect(cooldown).toBeGreaterThanOrEqual(now + 60_000);
       expect(getJob(first.id)).toMatchObject({
         status: 'queued',
         attempts: 1,
       });
-      expect(getJob(second.id)).toMatchObject({
+      expect(getJob(overflow.id)).toMatchObject({
         status: 'queued',
         attempts: 0,
       });
 
       const duringCooldown = await runDueJobs({
         now: now + 30_000,
-        maxJobs: 4,
+        maxJobs: MAX_CONCURRENT_AI_PROCESS + 2,
       });
       expect(duringCooldown.processed).toBe(0);
-      expect(completionCalls).toBe(1);
+      expect(completionCalls).toBe(MAX_CONCURRENT_AI_PROCESS);
 
       const afterCooldown = await runDueJobs({
         now: cooldown + 1_000,
-        maxJobs: 4,
+        maxJobs: MAX_CONCURRENT_AI_PROCESS + 2,
       });
-      expect(afterCooldown.completed).toBe(2);
-      expect(getJob(first.id)?.status).toBe('completed');
-      expect(getJob(second.id)?.status).toBe('completed');
+      expect(afterCooldown.completed).toBe(articleIds.length);
+      for (const job of queuedJobs) {
+        expect(getJob(job.id)?.status).toBe('completed');
+      }
     } finally {
       vi.unstubAllGlobals();
     }
@@ -13516,5 +13537,844 @@ describe('feed job queue', () => {
         )
         .all(),
     ).toEqual([{ article_id: 'art-eligible-behind-ready' }]);
+  });
+
+  it('runs up to MAX_CONCURRENT_AI_PROCESS ai_process and MAX_CONCURRENT_JEV_PROCESS jev_process jobs concurrently', async () => {
+    const {
+      enqueueAiProcess,
+      enqueueJevProcess,
+      runDueJobs,
+      JEV_PROCESS_JOB_TYPE,
+      MAX_CONCURRENT_AI_PROCESS,
+      MAX_CONCURRENT_JEV_PROCESS,
+    } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    expect(MAX_CONCURRENT_AI_PROCESS).toBe(3);
+    expect(MAX_CONCURRENT_JEV_PROCESS).toBe(2);
+
+    // 1. Verify bounded concurrent ai_process execution (peak === 3)
+    jevMocks.isRankingProviderConfigured.mockReturnValue(false);
+    let inFlightAi = 0;
+    let peakAi = 0;
+    const aiGates: Array<() => void> = [];
+    let releaseInitialAiWave!: () => void;
+    const initialAiWaveReady = new Promise<void>((resolve) => {
+      releaseInitialAiWave = resolve;
+    });
+
+    aiMocks.processArticle.mockImplementation((async () => {
+      inFlightAi += 1;
+      peakAi = Math.max(peakAi, inFlightAi);
+      if (aiGates.length < MAX_CONCURRENT_AI_PROCESS) {
+        await new Promise<void>((resolve) => {
+          aiGates.push(resolve);
+          if (aiGates.length === MAX_CONCURRENT_AI_PROCESS) {
+            releaseInitialAiWave();
+          }
+        });
+      }
+      inFlightAi -= 1;
+    }) as () => Promise<void>);
+
+    for (let i = 1; i <= 5; i += 1) {
+      enqueueAiProcess(`conc-ai-${i}`);
+    }
+
+    const aiRunPromise = runDueJobs({ maxJobs: 10 });
+    await initialAiWaveReady;
+    expect(inFlightAi).toBe(MAX_CONCURRENT_AI_PROCESS);
+    for (const release of aiGates) release();
+    const aiResult = await aiRunPromise;
+
+    expect(aiResult.completed).toBe(5);
+    expect(peakAi).toBe(MAX_CONCURRENT_AI_PROCESS);
+
+    // 2. Verify bounded concurrent jev_process execution (peak === 2)
+    jevMocks.isRankingProviderConfigured.mockReturnValue(true);
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-conc-jev',
+      'https://conc-jev.example/rss',
+      'Conc Jev',
+      now,
+      now,
+    );
+    for (let i = 1; i <= 4; i += 1) {
+      const id = `conc-jev-${i}`;
+      db.prepare(
+        'INSERT INTO articles (id, feed_id, url, title, content, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      ).run(
+        id,
+        'feed-conc-jev',
+        `https://conc-jev.example/${id}`,
+        `Story ${id}`,
+        'Readable content.',
+        now,
+        now,
+        now,
+      );
+      expect(enqueueJevProcess(id, { now: now + i })).not.toBeNull();
+    }
+
+    let inFlightJev = 0;
+    let peakJev = 0;
+    const jevGates: Array<() => void> = [];
+    let releaseInitialJevWave!: () => void;
+    const initialJevWaveReady = new Promise<void>((resolve) => {
+      releaseInitialJevWave = resolve;
+    });
+
+    jevMocks.processJevArticle.mockImplementation((async () => {
+      inFlightJev += 1;
+      peakJev = Math.max(peakJev, inFlightJev);
+      if (jevGates.length < MAX_CONCURRENT_JEV_PROCESS) {
+        await new Promise<void>((resolve) => {
+          jevGates.push(resolve);
+          if (jevGates.length === MAX_CONCURRENT_JEV_PROCESS) {
+            releaseInitialJevWave();
+          }
+        });
+      }
+      inFlightJev -= 1;
+    }) as () => Promise<undefined>);
+
+    const jevRunPromise = runDueJobs({
+      types: [JEV_PROCESS_JOB_TYPE],
+      now: now + 100,
+      maxJobs: 10,
+    });
+    await initialJevWaveReady;
+    expect(inFlightJev).toBe(MAX_CONCURRENT_JEV_PROCESS);
+    for (const release of jevGates) release();
+    const jevResult = await jevRunPromise;
+
+    expect(jevResult.completed).toBe(4);
+    expect(peakJev).toBe(MAX_CONCURRENT_JEV_PROCESS);
+  });
+
+  it('prioritizes interactive and manual ai_process jobs ahead of queued background jobs on open slots', async () => {
+    const {
+      enqueueAiProcess,
+      runDueJobs,
+      wakeActiveWorker,
+      AI_PROCESS_JOB_TYPE,
+      MAX_CONCURRENT_AI_PROCESS,
+    } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = 30_000_000;
+
+    jevMocks.isRankingProviderConfigured.mockReturnValue(false);
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run('feed-prio', 'https://prio.example/rss', 'Priority Feed', now, now);
+
+    const startedOrder: string[] = [];
+    const gates = new Map<string, () => void>();
+    const waiters = new Map<string, () => void>();
+
+    function waitForStart(articleId: string): Promise<void> {
+      if (startedOrder.includes(articleId)) return Promise.resolve();
+      return new Promise<void>((resolve) => {
+        waiters.set(articleId, resolve);
+      });
+    }
+
+    aiMocks.processArticle.mockImplementation((async (articleId?: string) => {
+      const id = articleId ?? '';
+      startedOrder.push(id);
+      waiters.get(id)?.();
+      waiters.delete(id);
+      await new Promise<void>((resolve) => {
+        gates.set(id, resolve);
+      });
+    }) as () => Promise<void>);
+
+    // Fill all 3 concurrent AI slots with background jobs and leave 2 background jobs queued on the same feed.
+    for (let i = 1; i <= MAX_CONCURRENT_AI_PROCESS + 2; i += 1) {
+      enqueueAiProcess(`bg-${i}`, { feedId: 'feed-prio', now: now + i });
+    }
+
+    const runPromise = runDueJobs({ now: now + 100, maxJobs: 10 });
+    await Promise.all([
+      waitForStart('bg-1'),
+      waitForStart('bg-2'),
+      waitForStart('bg-3'),
+    ]);
+
+    // Enqueue interactive and manual jobs on the SAME feed after the queued background jobs.
+    enqueueAiProcess('interactive-1', {
+      feedId: 'feed-prio',
+      now: now + 50,
+      interactive: true,
+    });
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
+       VALUES (?, ?, 'queued', ?, 0, 3, ?)`,
+    ).run(
+      'manual-job-1',
+      AI_PROCESS_JOB_TYPE,
+      JSON.stringify({
+        articleId: 'manual-1',
+        feedId: 'feed-prio',
+        manual: true,
+      }),
+      now + 51,
+    );
+    wakeActiveWorker();
+
+    // Free two slots while bg-1 remains stalled; interactive-1 and manual-1 must claim them ahead of bg-4 and bg-5.
+    gates.get('bg-2')?.();
+    gates.get('bg-3')?.();
+    await Promise.all([
+      waitForStart('interactive-1'),
+      waitForStart('manual-1'),
+    ]);
+
+    expect(startedOrder.slice(0, 5)).toEqual([
+      'bg-1',
+      'bg-2',
+      'bg-3',
+      'interactive-1',
+      'manual-1',
+    ]);
+    // bg-1 is still stalled while interactive-1 and manual-1 already started.
+    expect(startedOrder).not.toContain('bg-4');
+
+    // Release remaining jobs so runDueJobs completes cleanly.
+    gates.get('interactive-1')?.();
+    gates.get('manual-1')?.();
+    await Promise.all([waitForStart('bg-4'), waitForStart('bg-5')]);
+    gates.get('bg-4')?.();
+    gates.get('bg-5')?.();
+    gates.get('bg-1')?.();
+
+    const result = await runPromise;
+    expect(result.completed).toBe(MAX_CONCURRENT_AI_PROCESS + 4);
+  });
+
+  it('prevents concurrent same-article ai_process or jev_process execution and defers jev_process behind active ai_process', async () => {
+    const {
+      enqueueAiProcess,
+      enqueueJevProcess,
+      getJob,
+      runDueJobs,
+      AI_PROCESS_JOB_TYPE,
+      JEV_PROCESS_JOB_TYPE,
+    } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = 40_000_000;
+
+    // 1. Two queued ai_process jobs for the same article never run concurrently,
+    // while a distinct article can run concurrently in another slot.
+    jevMocks.isRankingProviderConfigured.mockReturnValue(false);
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
+       VALUES (?, ?, 'queued', ?, 0, 3, ?)`,
+    ).run(
+      'dup-ai-1',
+      AI_PROCESS_JOB_TYPE,
+      JSON.stringify({ articleId: 'same-ai-art' }),
+      now,
+    );
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
+       VALUES (?, ?, 'queued', ?, 0, 3, ?)`,
+    ).run(
+      'dup-ai-2',
+      AI_PROCESS_JOB_TYPE,
+      JSON.stringify({ articleId: 'same-ai-art' }),
+      now + 1,
+    );
+    enqueueAiProcess('other-ai-art', { now: now + 2 });
+
+    const activeAiByArticle = new Map<string, number>();
+    let maxSameArticleAi = 0;
+    let peakTotalAi = 0;
+    let totalActiveAi = 0;
+    let releaseFirstSameAi!: () => void;
+    let firstSameAiBlocked = false;
+    let bothDistinctActive!: () => void;
+    const distinctReady = new Promise<void>((resolve) => {
+      bothDistinctActive = resolve;
+    });
+
+    aiMocks.processArticle.mockImplementation((async (articleId?: string) => {
+      const id = articleId ?? '';
+      totalActiveAi += 1;
+      peakTotalAi = Math.max(peakTotalAi, totalActiveAi);
+      const nextCount = (activeAiByArticle.get(id) ?? 0) + 1;
+      activeAiByArticle.set(id, nextCount);
+      maxSameArticleAi = Math.max(maxSameArticleAi, nextCount);
+      if (id === 'same-ai-art' && !firstSameAiBlocked) {
+        firstSameAiBlocked = true;
+        await new Promise<void>((resolve) => {
+          releaseFirstSameAi = resolve;
+        });
+      } else if (id === 'other-ai-art') {
+        bothDistinctActive();
+      }
+      activeAiByArticle.set(id, (activeAiByArticle.get(id) ?? 1) - 1);
+      totalActiveAi -= 1;
+    }) as () => Promise<void>);
+
+    const aiDupRun = runDueJobs({ now: now + 10, maxJobs: 10 });
+    await distinctReady;
+    // Wait a tick to ensure dup-ai-2 is not claimed while dup-ai-1 is still active.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(maxSameArticleAi).toBe(1);
+    releaseFirstSameAi();
+    const aiDupRes = await aiDupRun;
+    expect(aiDupRes.completed).toBe(3);
+    expect(maxSameArticleAi).toBe(1);
+    expect(peakTotalAi).toBe(2);
+
+    // 2. Two queued jev_process jobs for the same article never run concurrently,
+    // and jev_process never runs concurrently with an active ai_process for the same article.
+    jevMocks.isRankingProviderConfigured.mockReturnValue(true);
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run('feed-overlap', 'https://overlap.example/rss', 'Overlap', now, now);
+    for (const id of ['same-jev-art', 'overlap-art']) {
+      db.prepare(
+        'INSERT INTO articles (id, feed_id, url, title, content, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      ).run(
+        id,
+        'feed-overlap',
+        `https://overlap.example/${id}`,
+        `Story ${id}`,
+        'Readable content.',
+        now,
+        now,
+        now,
+      );
+    }
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
+       VALUES (?, ?, 'queued', ?, 0, 4, ?)`,
+    ).run(
+      'dup-jev-1',
+      JEV_PROCESS_JOB_TYPE,
+      JSON.stringify({ articleId: 'same-jev-art', feedId: 'feed-overlap' }),
+      now + 20,
+    );
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
+       VALUES (?, ?, 'queued', ?, 0, 4, ?)`,
+    ).run(
+      'dup-jev-2',
+      JEV_PROCESS_JOB_TYPE,
+      JSON.stringify({ articleId: 'same-jev-art', feedId: 'feed-overlap' }),
+      now + 21,
+    );
+    const overlapAiJob = enqueueAiProcess('overlap-art', {
+      feedId: 'feed-overlap',
+      now: now + 22,
+    })!;
+    const overlapJevJob = enqueueJevProcess('overlap-art', {
+      feedId: 'feed-overlap',
+      now: now + 23,
+    })!;
+    expect(overlapJevJob).not.toBeNull();
+
+    const activeJevByArticle = new Map<string, number>();
+    let maxSameArticleJev = 0;
+    let overlapAiActive = false;
+    let overlapJevRanWhileAiActive = false;
+    let releaseOverlapAi!: () => void;
+    let overlapAiStarted!: () => void;
+    const overlapAiReady = new Promise<void>((resolve) => {
+      overlapAiStarted = resolve;
+    });
+    let releaseFirstSameJev!: () => void;
+    let firstSameJevBlocked = false;
+    let firstSameJevStarted!: () => void;
+    const firstSameJevReady = new Promise<void>((resolve) => {
+      firstSameJevStarted = resolve;
+    });
+
+    aiMocks.processArticle.mockImplementation((async (articleId?: string) => {
+      if (articleId === 'overlap-art') {
+        overlapAiActive = true;
+        overlapAiStarted();
+        await new Promise<void>((resolve) => {
+          releaseOverlapAi = resolve;
+        });
+        overlapAiActive = false;
+      }
+    }) as () => Promise<void>);
+
+    jevMocks.processJevArticle.mockImplementation((async (
+      articleId?: string,
+    ) => {
+      const id = articleId ?? '';
+      if (id === 'overlap-art' && overlapAiActive) {
+        overlapJevRanWhileAiActive = true;
+      }
+      const nextCount = (activeJevByArticle.get(id) ?? 0) + 1;
+      activeJevByArticle.set(id, nextCount);
+      maxSameArticleJev = Math.max(maxSameArticleJev, nextCount);
+      if (id === 'same-jev-art' && !firstSameJevBlocked) {
+        firstSameJevBlocked = true;
+        firstSameJevStarted();
+        await new Promise<void>((resolve) => {
+          releaseFirstSameJev = resolve;
+        });
+      }
+      activeJevByArticle.set(id, (activeJevByArticle.get(id) ?? 1) - 1);
+    }) as () => Promise<undefined>);
+
+    const overlapRun = runDueJobs({ now: now + 30, maxJobs: 10 });
+    await Promise.all([overlapAiReady, firstSameJevReady]);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(maxSameArticleJev).toBe(1);
+    expect(overlapJevRanWhileAiActive).toBe(false);
+    releaseOverlapAi();
+    releaseFirstSameJev();
+    const overlapRes = await overlapRun;
+    expect(overlapRes.completed).toBeGreaterThanOrEqual(4);
+    expect(getJob('dup-jev-1')?.status).toBe('completed');
+    expect(getJob('dup-jev-2')?.status).toBe('completed');
+    expect(getJob(overlapAiJob.id)?.status).toBe('completed');
+    expect(getJob(overlapJevJob.id)?.status).toBe('completed');
+    expect(maxSameArticleJev).toBe(1);
+    expect(overlapJevRanWhileAiActive).toBe(false);
+  });
+
+  it('decrements activeAiCount and activeJevCount accurately on mid-run lease recovery without underflow', async () => {
+    const {
+      enqueueAiProcess,
+      enqueueJevProcess,
+      runDueJobs,
+      AI_PROCESS_JOB_TYPE,
+      JEV_PROCESS_JOB_TYPE,
+      AI_PROCESS_LEASE_MS,
+      JEV_PROCESS_LEASE_MS,
+    } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+
+    let currentNow = 50_000_000;
+    const dateNowSpy = vi
+      .spyOn(Date, 'now')
+      .mockImplementation(() => currentNow);
+
+    try {
+      // 1. Mid-run lease recovery for ai_process with multiple slots active
+      jevMocks.isRankingProviderConfigured.mockReturnValue(false);
+      const aiGates = new Map<string, () => void>();
+      const aiWaiters = new Map<string, () => void>();
+      const aiStarted: string[] = [];
+
+      function waitForAi(id: string): Promise<void> {
+        if (aiStarted.includes(id)) return Promise.resolve();
+        return new Promise<void>((resolve) => {
+          aiWaiters.set(id, resolve);
+        });
+      }
+
+      aiMocks.processArticle.mockImplementation((async (articleId?: string) => {
+        const id = articleId ?? '';
+        aiStarted.push(id);
+        aiWaiters.get(id)?.();
+        aiWaiters.delete(id);
+        if (id === 'ai-after') return;
+        await new Promise<void>((resolve) => {
+          aiGates.set(id, resolve);
+        });
+      }) as () => Promise<void>);
+
+      enqueueAiProcess('ai-hung', { now: currentNow });
+      enqueueAiProcess('ai-ok-1', { now: currentNow + 1 });
+      enqueueAiProcess('ai-ok-2', { now: currentNow + 2 });
+      enqueueAiProcess('ai-after', { now: currentNow + 3 });
+
+      currentNow += 10;
+      const aiRun = runDueJobs({
+        types: [AI_PROCESS_JOB_TYPE],
+        maxJobs: 10,
+      });
+      await Promise.all([
+        waitForAi('ai-hung'),
+        waitForAi('ai-ok-1'),
+        waitForAi('ai-ok-2'),
+      ]);
+
+      // Expire leases and finish ai-ok-1 so the loop triggers mid-run lease recovery.
+      currentNow += AI_PROCESS_LEASE_MS + 1_000;
+      aiGates.get('ai-ok-1')?.();
+      await waitForAi('ai-after');
+      aiGates.get('ai-ok-2')?.();
+      const aiRes = await aiRun;
+      // Late settlement of the recovered hung task must not throw or underflow.
+      aiGates.get('ai-hung')?.();
+
+      expect(aiRes.recovered.jobsRequeued).toBeGreaterThanOrEqual(1);
+      expect(aiStarted).toContain('ai-after');
+
+      // 2. Mid-run lease recovery for jev_process with multiple slots active
+      aiMocks.processArticle.mockReset().mockResolvedValue(undefined);
+      jevMocks.isRankingProviderConfigured.mockReturnValue(true);
+      currentNow = 60_000_000;
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+      ).run(
+        'feed-lease-jev',
+        'https://lease-jev.example/rss',
+        'Lease Jev',
+        currentNow,
+        currentNow,
+      );
+      for (const id of ['jev-hung', 'jev-ok', 'jev-after']) {
+        db.prepare(
+          'INSERT INTO articles (id, feed_id, url, title, content, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        ).run(
+          id,
+          'feed-lease-jev',
+          `https://lease-jev.example/${id}`,
+          `Story ${id}`,
+          'Readable content.',
+          currentNow,
+          currentNow,
+          currentNow,
+        );
+      }
+
+      const jevGates = new Map<string, () => void>();
+      const jevWaiters = new Map<string, () => void>();
+      const jevStarted: string[] = [];
+
+      function waitForJev(id: string): Promise<void> {
+        if (jevStarted.includes(id)) return Promise.resolve();
+        return new Promise<void>((resolve) => {
+          jevWaiters.set(id, resolve);
+        });
+      }
+
+      jevMocks.processJevArticle.mockImplementation((async (
+        articleId?: string,
+      ) => {
+        const id = articleId ?? '';
+        jevStarted.push(id);
+        jevWaiters.get(id)?.();
+        jevWaiters.delete(id);
+        if (id === 'jev-after') return;
+        await new Promise<void>((resolve) => {
+          jevGates.set(id, resolve);
+        });
+      }) as () => Promise<undefined>);
+
+      expect(enqueueJevProcess('jev-hung', { now: currentNow })).not.toBeNull();
+      expect(
+        enqueueJevProcess('jev-ok', { now: currentNow + 1 }),
+      ).not.toBeNull();
+      expect(
+        enqueueJevProcess('jev-after', { now: currentNow + 2 }),
+      ).not.toBeNull();
+
+      currentNow += 10;
+      const jevRun = runDueJobs({
+        types: [JEV_PROCESS_JOB_TYPE],
+        maxJobs: 10,
+      });
+      await Promise.all([waitForJev('jev-hung'), waitForJev('jev-ok')]);
+
+      currentNow += JEV_PROCESS_LEASE_MS + 1_000;
+      jevGates.get('jev-ok')?.();
+      await waitForJev('jev-after');
+      const jevRes = await jevRun;
+      jevGates.get('jev-hung')?.();
+
+      expect(jevRes.recovered.jobsRequeued).toBeGreaterThanOrEqual(1);
+      expect(jevStarted).toContain('jev-after');
+    } finally {
+      dateNowSpy.mockRestore();
+    }
+  });
+
+  it('blocks subsequent claims after HTTP 429 cooldown while letting already in-flight concurrent jobs finish', async () => {
+    const {
+      enqueueAiProcess,
+      enqueueJevProcess,
+      getJob,
+      getProviderCooldown,
+      runDueJobs,
+      AI_PROCESS_JOB_TYPE,
+      JEV_PROCESS_JOB_TYPE,
+      MAX_CONCURRENT_AI_PROCESS,
+      MAX_CONCURRENT_JEV_PROCESS,
+    } = await import('./job-queue');
+    const { ProviderHttpError } =
+      await import('#lib/server/ai/provider-error.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = 70_000_000;
+    const retryAt = now + 90_000;
+
+    // 1. AI lane: 3 in-flight, slot 1 gets 429, slots 2 & 3 finish normally, jobs 4 & 5 stay queued.
+    jevMocks.isRankingProviderConfigured.mockReturnValue(false);
+    const aiResolvers: Array<() => void> = [];
+    let aiWaveReady!: () => void;
+    const allAiInFlight = new Promise<void>((resolve) => {
+      aiWaveReady = resolve;
+    });
+    let aiCalls = 0;
+
+    aiMocks.processArticle.mockImplementation((async (articleId?: string) => {
+      aiCalls += 1;
+      await new Promise<void>((resolve) => {
+        aiResolvers.push(resolve);
+        if (aiResolvers.length === MAX_CONCURRENT_AI_PROCESS) aiWaveReady();
+      });
+      if (articleId === 'ai-429-1') {
+        throw new ProviderHttpError('Too many requests', 429, retryAt);
+      }
+    }) as () => Promise<void>);
+
+    const aiJobs = Array.from(
+      { length: MAX_CONCURRENT_AI_PROCESS + 2 },
+      (_, i) => enqueueAiProcess(`ai-429-${i + 1}`, { now: now + i })!,
+    );
+    const aiRun = runDueJobs({ now: now + 10, maxJobs: 10 });
+    await allAiInFlight;
+    // Settle slot 1 with 429 first so cooldown is persisted before slots 2 & 3 release.
+    aiResolvers[0]();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    aiResolvers[1]();
+    aiResolvers[2]();
+    await aiRun;
+
+    expect(aiCalls).toBe(MAX_CONCURRENT_AI_PROCESS);
+    expect(getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now + 10)).toBe(
+      retryAt,
+    );
+    expect(getJob(aiJobs[0].id)).toMatchObject({
+      status: 'queued',
+      attempts: 1,
+    });
+    expect(getJob(aiJobs[1].id)?.status).toBe('completed');
+    expect(getJob(aiJobs[2].id)?.status).toBe('completed');
+    expect(getJob(aiJobs[3].id)).toMatchObject({
+      status: 'queued',
+      attempts: 0,
+    });
+    expect(getJob(aiJobs[4].id)).toMatchObject({
+      status: 'queued',
+      attempts: 0,
+    });
+
+    // 2. Jev lane: 2 in-flight, slot 1 gets 429, slot 2 finishes normally, jobs 3 & 4 stay queued.
+    jevMocks.isRankingProviderConfigured.mockReturnValue(true);
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run('feed-429-jev', 'https://429-jev.example/rss', '429 Jev', now, now);
+    const jevJobs = Array.from(
+      { length: MAX_CONCURRENT_JEV_PROCESS + 2 },
+      (_, i) => {
+        const id = `jev-429-${i + 1}`;
+        db.prepare(
+          'INSERT INTO articles (id, feed_id, url, title, content, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        ).run(
+          id,
+          'feed-429-jev',
+          `https://429-jev.example/${id}`,
+          `Story ${id}`,
+          'Readable content.',
+          now,
+          now,
+          now,
+        );
+        return enqueueJevProcess(id, { now: now + i })!;
+      },
+    );
+
+    const jevResolvers: Array<() => void> = [];
+    let jevWaveReady!: () => void;
+    const allJevInFlight = new Promise<void>((resolve) => {
+      jevWaveReady = resolve;
+    });
+    let jevCalls = 0;
+
+    jevMocks.processJevArticle.mockImplementation((async (
+      articleId?: string,
+    ) => {
+      jevCalls += 1;
+      await new Promise<void>((resolve) => {
+        jevResolvers.push(resolve);
+        if (jevResolvers.length === MAX_CONCURRENT_JEV_PROCESS) jevWaveReady();
+      });
+      if (articleId === 'jev-429-1') {
+        throw new ProviderHttpError('Ranking rate limited', 429, retryAt);
+      }
+    }) as () => Promise<undefined>);
+
+    const jevRun = runDueJobs({
+      types: [JEV_PROCESS_JOB_TYPE],
+      now: now + 10,
+      maxJobs: 10,
+    });
+    await allJevInFlight;
+    jevResolvers[0]();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    jevResolvers[1]();
+    await jevRun;
+
+    expect(jevCalls).toBe(MAX_CONCURRENT_JEV_PROCESS);
+    expect(getProviderCooldown(JEV_PROCESS_JOB_TYPE, db, now + 10)).toBe(
+      retryAt,
+    );
+    expect(getJob(jevJobs[0].id)).toMatchObject({
+      status: 'queued',
+      attempts: 1,
+    });
+    expect(getJob(jevJobs[1].id)?.status).toBe('completed');
+    expect(getJob(jevJobs[2].id)).toMatchObject({
+      status: 'queued',
+      attempts: 0,
+    });
+    expect(getJob(jevJobs[3].id)).toMatchObject({
+      status: 'queued',
+      attempts: 0,
+    });
+  });
+
+  it('benchmark: drains 25-article AI wave, unblocks interactive open behind a stalled job, and halves 4-article Jev batch time', async () => {
+    const {
+      enqueueAiProcess,
+      enqueueJevProcess,
+      runDueJobs,
+      wakeActiveWorker,
+      AI_PROCESS_JOB_TYPE,
+      JEV_PROCESS_JOB_TYPE,
+      MAX_CONCURRENT_AI_PROCESS,
+      MAX_CONCURRENT_JEV_PROCESS,
+    } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    // Deterministic 100:1 scaled async simulation:
+    // 2s simulated = 20ms, 20s simulated = 200ms (serial 25-article wave = 680ms, concurrent-3 ~ 240ms).
+    const scaleMs = 10; // 1 simulated second = 10ms
+    const nowMs = () => Number(process.hrtime.bigint() / 1_000_000n);
+
+    // 1. 25-article AI backfill wave (24 x 2s + 1 x 20s tail)
+    jevMocks.isRankingProviderConfigured.mockReturnValue(false);
+    let aiInFlight = 0;
+    let peakAi = 0;
+    aiMocks.processArticle.mockImplementation((async (articleId?: string) => {
+      aiInFlight += 1;
+      peakAi = Math.max(peakAi, aiInFlight);
+      const delayMs = articleId === 'bench-ai-1' ? 20 * scaleMs : 2 * scaleMs;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      aiInFlight -= 1;
+    }) as () => Promise<void>);
+
+    for (let i = 1; i <= 25; i += 1) {
+      enqueueAiProcess(`bench-ai-${i}`);
+    }
+    const aiStart = nowMs();
+    const aiWaveRes = await runDueJobs({
+      types: [AI_PROCESS_JOB_TYPE],
+      maxJobs: 30,
+    });
+    const aiElapsedMs = nowMs() - aiStart;
+
+    expect(aiWaveRes.completed).toBe(25);
+    expect(peakAi).toBe(MAX_CONCURRENT_AI_PROCESS);
+    // Serial would take (20 + 24*2) * 10ms = 680ms; concurrent-3 finishes well below 500ms.
+    expect(aiElapsedMs).toBeLessThan(500);
+
+    // 2. Interactive article open behind one stalled 30s background AI job starts immediately
+    let releaseStalled!: () => void;
+    let stalledStarted!: () => void;
+    const stalledReady = new Promise<void>((resolve) => {
+      stalledStarted = resolve;
+    });
+    let interactiveStartedBeforeStalledFinished = false;
+    let stalledFinished = false;
+
+    aiMocks.processArticle.mockImplementation((async (articleId?: string) => {
+      if (articleId === 'bench-stalled-bg') {
+        stalledStarted();
+        await new Promise<void>((resolve) => {
+          releaseStalled = resolve;
+        });
+        stalledFinished = true;
+        return;
+      }
+      if (articleId === 'bench-interactive-open') {
+        interactiveStartedBeforeStalledFinished = !stalledFinished;
+        releaseStalled();
+      }
+    }) as () => Promise<void>);
+
+    enqueueAiProcess('bench-stalled-bg');
+    const interactiveRun = runDueJobs({
+      types: [AI_PROCESS_JOB_TYPE],
+      maxJobs: 5,
+    });
+    await stalledReady;
+    enqueueAiProcess('bench-interactive-open', { interactive: true });
+    wakeActiveWorker();
+    const interactiveRes = await interactiveRun;
+
+    expect(interactiveRes.completed).toBe(2);
+    expect(interactiveStartedBeforeStalledFinished).toBe(true);
+
+    // 3. 4-article Jev ranking batch (4 x 2s)
+    jevMocks.isRankingProviderConfigured.mockReturnValue(true);
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-bench-jev',
+      'https://bench-jev.example/rss',
+      'Bench Jev',
+      now,
+      now,
+    );
+    for (let i = 1; i <= 4; i += 1) {
+      const id = `bench-jev-${i}`;
+      db.prepare(
+        'INSERT INTO articles (id, feed_id, url, title, content, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      ).run(
+        id,
+        'feed-bench-jev',
+        `https://bench-jev.example/${id}`,
+        `Story ${id}`,
+        'Readable content.',
+        now,
+        now,
+        now,
+      );
+      expect(enqueueJevProcess(id, { now: now + i })).not.toBeNull();
+    }
+
+    let jevInFlight = 0;
+    let peakJev = 0;
+    jevMocks.processJevArticle.mockImplementation((async () => {
+      jevInFlight += 1;
+      peakJev = Math.max(peakJev, jevInFlight);
+      await new Promise((resolve) => setTimeout(resolve, 2 * scaleMs));
+      jevInFlight -= 1;
+    }) as () => Promise<undefined>);
+
+    const jevStart = nowMs();
+    const jevRes = await runDueJobs({
+      types: [JEV_PROCESS_JOB_TYPE],
+      now: now + 100,
+      maxJobs: 10,
+    });
+    const jevElapsedMs = nowMs() - jevStart;
+
+    expect(jevRes.completed).toBe(4);
+    expect(peakJev).toBe(MAX_CONCURRENT_JEV_PROCESS);
+    // Serial would take 4 * 20ms = 80ms; concurrent-2 takes ~40ms (generous CI margin < 120ms while peakJev === 2 enforces parallelism).
+    expect(jevElapsedMs).toBeLessThan(120);
   });
 });

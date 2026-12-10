@@ -108,9 +108,11 @@ export const ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS = 5 * 60 * 1000;
 export const MAX_MANUAL_CRAWL_RETRY_BATCH = 25;
 export const MAX_MANUAL_JEV_RETRY_BATCH = 25;
 export const DEFAULT_AI_PROCESS_MAX_ATTEMPTS = 3;
+export const MAX_CONCURRENT_AI_PROCESS = 3;
 export const DEFAULT_AI_QUEUE_CAPACITY = 25;
 export const DEFAULT_AI_BACKFILL_BATCH_SIZE = 25;
 const DEFAULT_JEV_PROCESS_MAX_ATTEMPTS = 4;
+export const MAX_CONCURRENT_JEV_PROCESS = 2;
 export const DEFAULT_WEBHOOK_DELIVER_MAX_ATTEMPTS = 4;
 const MAX_CONCURRENT_WEBHOOK_DELIVERIES = 4;
 export const DEFAULT_JEV_QUEUE_CAPACITY = 4;
@@ -10104,6 +10106,11 @@ export function claimNextJob(
                      ) AS resolved_feed_id,
                      CASE
                        WHEN j.type = ? AND json_valid(j.payload) = 1
+                         AND (
+                           json_extract(j.payload, '$.interactive') = 1
+                           OR json_extract(j.payload, '$.manual') = 1
+                         ) THEN 1
+                       WHEN j.type = ? AND json_valid(j.payload) = 1
                          AND json_extract(j.payload, '$.feedback') = 1 THEN 2
                        WHEN j.type = ? THEN 3
                        ELSE 2
@@ -10111,6 +10118,11 @@ export function claimNextJob(
                      ROW_NUMBER() OVER (
                        PARTITION BY j.type,
                          CASE
+                           WHEN j.type = ? AND json_valid(j.payload) = 1
+                             AND (
+                               json_extract(j.payload, '$.interactive') = 1
+                               OR json_extract(j.payload, '$.manual') = 1
+                             ) THEN 1
                            WHEN j.type = ? AND json_valid(j.payload) = 1
                              AND json_extract(j.payload, '$.feedback') = 1 THEN 1
                            ELSE 0
@@ -10151,6 +10163,16 @@ export function claimNextJob(
                   j.type NOT IN (?, ?)
                   OR (
                     NOT EXISTS (
+                      SELECT 1 FROM jobs active_same_type
+                      WHERE active_same_type.type = j.type
+                        AND active_same_type.status IN ('queued', 'processing')
+                        AND active_same_type.status = 'processing'
+                        AND CASE WHEN json_valid(active_same_type.payload) = 1
+                                 THEN json_extract(active_same_type.payload, '$.articleId') END =
+                            CASE WHEN json_valid(j.payload) = 1
+                                 THEN json_extract(j.payload, '$.articleId') END
+                    )
+                    AND NOT EXISTS (
                       SELECT 1 FROM jobs active_crawl
                       WHERE active_crawl.type = ?
                         AND active_crawl.status IN ('queued', 'processing')
@@ -10211,8 +10233,10 @@ export function claimNextJob(
           `,
         )
         .all(
+          AI_PROCESS_JOB_TYPE,
           JEV_PROCESS_JOB_TYPE,
           JEV_PROCESS_JOB_TYPE,
+          AI_PROCESS_JOB_TYPE,
           JEV_PROCESS_JOB_TYPE,
           now,
           FEED_FETCH_JOB_TYPE,
@@ -10238,7 +10262,9 @@ export function claimNextJob(
           const laneKey =
             candidate.type === JEV_PROCESS_JOB_TYPE && candidate.tier === 2
               ? 'jev_process_feedback'
-              : candidate.type;
+              : candidate.type === AI_PROCESS_JOB_TYPE && candidate.tier === 1
+                ? 'ai_process_interactive'
+                : candidate.type;
           return {
             row: candidate,
             laneKey,
@@ -11675,8 +11701,8 @@ async function runDueJobsInternal(
   let activeFeeds = 0;
   let activeCrawls = 0;
   let activeWebhooks = 0;
-  let activeAi = false;
-  let activeJev = false;
+  let activeAiCount = 0;
+  let activeJevCount = 0;
   let crawlBackfillDirty = false;
   let aiBackfillDirty = false;
   let jevBackfillDirty = false;
@@ -11725,10 +11751,10 @@ async function runDueJobsInternal(
     } else if (task.isWebhook) {
       activeWebhooks = Math.max(0, activeWebhooks - 1);
     } else if (task.isJev) {
-      activeJev = false;
+      activeJevCount = Math.max(0, activeJevCount - 1);
       jevBackfillDirty = true;
     } else {
-      activeAi = false;
+      activeAiCount = Math.max(0, activeAiCount - 1);
       aiBackfillDirty = true;
       jevBackfillDirty = true;
     }
@@ -11782,10 +11808,12 @@ async function runDueJobsInternal(
       const canClaimScoring = () =>
         control.scoringProcessed < control.scoringBudget;
       const canClaimAi = () =>
-        isTypeAllowed(AI_PROCESS_JOB_TYPE) && !activeAi && canClaimScoring();
+        isTypeAllowed(AI_PROCESS_JOB_TYPE) &&
+        activeAiCount < MAX_CONCURRENT_AI_PROCESS &&
+        canClaimScoring();
       const canClaimJev = () =>
         isTypeAllowed(JEV_PROCESS_JOB_TYPE) &&
-        !activeJev &&
+        activeJevCount < MAX_CONCURRENT_JEV_PROCESS &&
         canClaimScoring() &&
         isRankingProviderConfigured() &&
         control.jevProcessed < control.jevBudget;
@@ -11959,9 +11987,9 @@ async function runDueJobsInternal(
         control.scoringProcessed += 1;
         if (isJev) {
           control.jevProcessed += 1;
-          activeJev = true;
+          activeJevCount += 1;
         } else {
-          activeAi = true;
+          activeAiCount += 1;
         }
       }
       const task: ActiveJobTask = {
