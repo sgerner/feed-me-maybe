@@ -879,6 +879,7 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
       archiveFailed: true,
       markedReadOnOpen: false,
       crawlStatus: 'idle',
+      readingCheckpoint: null,
       offlineFallback: true,
     });
 
@@ -1021,5 +1022,60 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
       nodes: Array<{ type: string; data?: unknown[] } | null>;
     };
     expect(recoverySkipJson.nodes[1]).toEqual({ type: 'skip' });
+  });
+
+  it('preserves reading checkpoint fields, ai_summary, archive_url, and readingCheckpoint on offline /articles/[id]/__data.json', async () => {
+    const checkpointArticle: OfflineArticle = {
+      id: 'art-checkpoint-1',
+      url: 'https://example.com/long-read',
+      title: 'Long Offline Essay',
+      content: '<h2 id="sec-2">Deep Dive</h2><p>Body text</p>',
+      saved: true,
+      read: true,
+      ai_summary: 'Concise AI summary of the essay.',
+      archive_url: 'https://archive.today/example-long-read',
+      reading_progress_ratio: 0.48,
+      reading_checkpoint_heading_id: 'sec-2',
+      reading_checkpoint_heading_text: 'Deep Dive',
+      reading_checkpoint_updated_at: 1_700_000_500_000,
+    };
+
+    const response = buildOfflineSvelteKitDataResponse(
+      new URL(
+        'https://reader.example.com/articles/art-checkpoint-1/__data.json?x-sveltekit-invalidated=01',
+      ),
+      {
+        scope: 'admin',
+        cachedArticle: checkpointArticle,
+      },
+    );
+    expect(response).not.toBeNull();
+    const payload = (await response!.json()) as {
+      nodes: Array<{ type: string; data?: unknown[] } | null>;
+    };
+    expect(devalue.unflatten(payload.nodes[1]!.data!)).toEqual({
+      article: expect.objectContaining({
+        id: 'art-checkpoint-1',
+        ai_summary: 'Concise AI summary of the essay.',
+        archive_url: 'https://archive.today/example-long-read',
+        reading_progress_ratio: 0.48,
+        reading_checkpoint_heading_id: 'sec-2',
+        reading_checkpoint_heading_text: 'Deep Dive',
+        reading_checkpoint_updated_at: 1_700_000_500_000,
+      }),
+      effectiveMode: 'app',
+      neighbors: { previous: null, next: null },
+      returnPath: '/',
+      archiveFailed: false,
+      markedReadOnOpen: false,
+      crawlStatus: 'idle',
+      readingCheckpoint: {
+        ratio: 0.48,
+        headingId: 'sec-2',
+        headingText: 'Deep Dive',
+        updatedAt: 1_700_000_500_000,
+      },
+      offlineFallback: true,
+    });
   });
 });

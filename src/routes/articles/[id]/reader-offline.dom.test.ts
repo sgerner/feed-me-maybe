@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setupDomTestEnv, type DomTestEnv } from '#lib/test-utils/dom.ts';
 import { createReactiveBox } from '#lib/test-utils/reactive-props.svelte.ts';
 import { getToasts, removeToast } from '#lib/stores/toast.svelte.ts';
+import { clearSessionExpired, isSessionExpired } from '#lib/client/auth.ts';
 import { SHORTCUT_SHELL_CONTEXT_KEY } from '#lib/utils/keyboard-shortcuts.ts';
 import type { OfflineArticle } from '#lib/offline/types.ts';
 
@@ -735,6 +736,163 @@ describe('offline reader transitions, neighbor filtering, dismissals, and mode g
         ).not.toHaveBeenCalled();
       }
     } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('preserves cached reading checkpoint fields through offline IndexedDB hydration and shows the resume banner', async () => {
+    offlineState.articles.set(
+      'art-hydrated-cp',
+      makeArticle('art-hydrated-cp', 'Cached Long Read', {
+        saved: true,
+        content:
+          '<h2 id="chapter-2">Chapter 2: Deep Dive</h2><p>' +
+          'Long paragraph content. '.repeat(60) +
+          '</p>',
+        reading_progress_ratio: 0.52,
+        reading_checkpoint_heading_id: 'chapter-2',
+        reading_checkpoint_heading_text: 'Chapter 2: Deep Dive',
+        reading_checkpoint_updated_at: 1_700_000_900_000,
+      }),
+    );
+    pageState.page.url = new URL(
+      'http://localhost/articles/art-hydrated-cp?from=%2Fsaved',
+    );
+    Object.defineProperty(globalThis.navigator, 'onLine', {
+      value: false,
+      configurable: true,
+    });
+
+    try {
+      const main = document.createElement('main');
+      main.id = 'main-content';
+      env.container.appendChild(main);
+
+      mounted = mount(ReaderPage, {
+        target: main,
+        props: {
+          data: {
+            article: {
+              id: 'art-hydrated-cp',
+              url: 'https://example.com/art-hydrated-cp',
+              title: 'Cached Long Read',
+              content: '<p>Placeholder</p>',
+              saved: true,
+              explicitly_hidden: false,
+            },
+            effectiveMode: 'app' as const,
+            neighbors: { previous: null, next: null },
+            returnPath: '/saved',
+            archiveFailed: false,
+            markedReadOnOpen: false,
+            crawlStatus: 'idle' as const,
+            readingCheckpoint: null,
+            offlineFallback: true,
+          },
+        },
+      });
+      flushSync();
+      await tick();
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      flushSync();
+
+      expect(env.container.textContent).toContain('Resume');
+      expect(env.container.textContent).toContain('52%');
+      expect(env.container.textContent).toContain('Chapter 2: Deep Dive');
+    } finally {
+      Object.defineProperty(globalThis.navigator, 'onLine', {
+        value: true,
+        configurable: true,
+      });
+    }
+  });
+
+  it('marks session expired and queues a 401-blocked reading_checkpoint when online checkpoint save returns HTTP 401', async () => {
+    Object.defineProperty(globalThis.navigator, 'onLine', {
+      value: true,
+      configurable: true,
+    });
+    clearSessionExpired();
+    expect(isSessionExpired()).toBe(false);
+    vi.useFakeTimers();
+    try {
+      const article = makeArticle('art-cp-401', 'Expiring Session Story', {
+        saved: true,
+        content:
+          '<h2 id="part-1">Part 1</h2><p>' +
+          'Long article text. '.repeat(80) +
+          '</p>',
+      });
+      pageState.page.url = new URL(
+        'http://localhost/articles/art-cp-401?from=%2Fsaved',
+      );
+      csrfMocks.fetchWithCsrf.mockImplementation(async (input) => {
+        if (String(input) === '/api/interactions') {
+          return new Response(JSON.stringify({ error: 'Unauthorized' }), {
+            status: 401,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      });
+
+      const main = document.createElement('main');
+      main.id = 'main-content';
+      env.container.appendChild(main);
+
+      mounted = mount(ReaderPage, {
+        target: main,
+        props: {
+          data: {
+            article: { ...article, explicitly_hidden: false },
+            effectiveMode: 'app' as const,
+            neighbors: { previous: null, next: null },
+            returnPath: '/saved',
+            archiveFailed: false,
+            markedReadOnOpen: false,
+            crawlStatus: 'idle' as const,
+          },
+        },
+      });
+      flushSync();
+      await tick();
+      await vi.advanceTimersByTimeAsync(100);
+
+      Object.defineProperty(main, 'scrollHeight', {
+        value: 2000,
+        configurable: true,
+      });
+      Object.defineProperty(main, 'clientHeight', {
+        value: 500,
+        configurable: true,
+      });
+      main.scrollTop = 750;
+      main.dispatchEvent(new Event('scroll'));
+
+      // Advance past rAF coalescing and checkpoint debounce
+      await vi.advanceTimersByTimeAsync(2500);
+      await tick();
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(isSessionExpired()).toBe(true);
+      expect(offlineState.outbox).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            articleId: 'art-cp-401',
+            type: 'reading_checkpoint',
+            blockedStatus: 401,
+            checkpoint: expect.objectContaining({
+              ratio: 0.5,
+            }),
+          }),
+        ]),
+      );
+    } finally {
+      clearSessionExpired();
       vi.useRealTimers();
     }
   });

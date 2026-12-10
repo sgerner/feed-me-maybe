@@ -1980,6 +1980,7 @@ export async function retryBlockedOfflineMutations(
           ...(typeof mutation.hideOnOpen === 'boolean'
             ? { hideOnOpen: mutation.hideOnOpen }
             : {}),
+          ...(mutation.checkpoint ? { checkpoint: mutation.checkpoint } : {}),
         })),
         generation,
       );
