@@ -229,6 +229,7 @@
   let suppressAddFeedCleanupFocus = false;
   let stopOfflineSync: (() => void) | null = null;
   let loggingOut = $state(false);
+  let logoutButtonEl = $state<HTMLButtonElement | null>(null);
   let signedOut = $state(false);
   let signedOutSessionId = $state<string | null>(null);
   let {
@@ -2397,7 +2398,9 @@
 
   async function logout() {
     if (loggingOut) return;
+    const focusGuard = createFocusGuard(() => logoutButtonEl);
     loggingOut = true;
+    let loggedOut = false;
     try {
       const scope = userId;
       await performLogout({
@@ -2407,6 +2410,7 @@
           stopOfflineSync = null;
         },
         onServerLoggedOut: () => {
+          loggedOut = true;
           clearReaderSessionState();
           setSessionArticleSort(null);
           sessionSortRevision += 1;
@@ -2443,8 +2447,14 @@
           void refreshOfflineStatus(scope);
         },
       });
+    } catch {
+      addToast('Failed to log out. Please try again.', 'error');
     } finally {
       loggingOut = false;
+      if (!loggedOut && focusGuard.hadFocus) {
+        await tick();
+        focusGuard.retain();
+      }
     }
   }
 
@@ -4379,13 +4389,17 @@
                 <span>Keyboard Shortcuts</span>
               </button>
 
-              <button
-                class="nav-item bg-transparent text-left"
+              <SpinnerButton
+                bind:buttonEl={logoutButtonEl}
+                baseClass="nav-item bg-transparent text-left"
+                iconClass="flex h-5 w-5 items-center justify-center"
+                spinnerClass="animate-spin text-primary-500"
+                busy={loggingOut}
+                label="Log out"
+                busyLabel="Logging out..."
                 onclick={logout}
-                disabled={loggingOut}
-                type="button"
               >
-                <span class="flex h-5 w-5 items-center justify-center">
+                {#snippet icon()}
                   <svg
                     xmlns="http://www.w3.org/2000/svg"
                     width="18"
@@ -4396,14 +4410,14 @@
                     stroke-width="2"
                     stroke-linecap="round"
                     stroke-linejoin="round"
+                    aria-hidden="true"
                   >
                     <path d="M10 17l5-5-5-5" /><path d="M15 12H3" /><path
                       d="M21 19V5a2 2 0 0 0-2-2h-6"
                     />
                   </svg>
-                </span>
-                <span>Log out</span>
-              </button>
+                {/snippet}
+              </SpinnerButton>
             </div>
 
             <div

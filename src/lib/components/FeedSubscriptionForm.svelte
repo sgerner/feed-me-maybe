@@ -941,8 +941,10 @@
 
   async function resumeSubscribedFeed(candidate: FeedPreviewCandidate) {
     if (!candidate.feedId || formDisabled || resumingFeedId !== null) return;
+    const focusGuard = captureFormFocusGuard();
     resumingFeedId = candidate.feedId;
     feedError = '';
+    let resumed = false;
     try {
       const response = await fetchWithCsrf(`/api/feeds/${candidate.feedId}`, {
         method: 'PATCH',
@@ -969,6 +971,7 @@
             ? { ...entry, enabled: true, pollSuspendedReason: null }
             : entry,
         );
+        resumed = true;
         addToast(`Resumed ${candidate.title}`, 'success');
       }
     } catch {
@@ -980,6 +983,28 @@
       if (!unmounted) {
         resumingFeedId = null;
       }
+    }
+    if (resumed && !unmounted) {
+      const targetHref = `/feeds/${candidate.feedId}`;
+      await handoffFormFocus(
+        [
+          () => {
+            if (!formEl) return null;
+            const links = Array.from(
+              formEl.querySelectorAll<HTMLAnchorElement>('a'),
+            );
+            return (
+              links.find((link) => link.getAttribute('href') === targetHref) ??
+              null
+            );
+          },
+          () => changeUrlButtonEl,
+          () => submitButtonEl,
+          () => urlInputEl,
+          () => cancelButtonEl,
+        ],
+        focusGuard,
+      );
     }
   }
 </script>
@@ -1014,15 +1039,15 @@
         Open feed
       </a>
       {#if canResume}
-        <button
-          type="button"
-          class="inline-flex items-center rounded-sm border border-warning-400/40 bg-warning-500/15 px-2 py-1 text-xs font-medium text-warning-200 transition hover:border-warning-400/60 hover:bg-warning-500/25 disabled:cursor-not-allowed disabled:opacity-60"
-          disabled={formDisabled || resumingFeedId !== null}
-          aria-busy={isResuming ? 'true' : undefined}
+        <SpinnerButton
+          baseClass="inline-flex items-center gap-1.5 rounded-sm border border-warning-400/40 bg-warning-500/15 px-2 py-1 text-xs font-medium text-warning-200 transition hover:border-warning-400/60 hover:bg-warning-500/25"
+          spinnerClass="h-3 w-3 animate-spin"
+          busy={isResuming}
+          ariaDisabled={formDisabled || resumingFeedId !== null}
+          label="Resume"
+          busyLabel="Resuming…"
           onclick={() => void resumeSubscribedFeed(candidate)}
-        >
-          {isResuming ? 'Resuming…' : 'Resume'}
-        </button>
+        />
       {/if}
     </div>
   {/if}

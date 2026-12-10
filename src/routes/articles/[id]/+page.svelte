@@ -5835,6 +5835,11 @@
     summarizeController?.abort();
     const controller = new AbortController();
     summarizeController = controller;
+    if (
+      focusOrigin?.closest('[data-summarize-error], [data-ai-summary-stale]')
+    ) {
+      focusGuard.focusInterim(() => summarizeArticleButtonEl);
+    }
     summarizing = true;
     summarizeError = '';
     summarizeUnauthorized = false;
