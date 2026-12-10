@@ -2165,4 +2165,73 @@ describe('lazy offline field tokenization and revision/hash token cache', () => 
     });
     expect(dupIdResult.articles.map((a) => a.id)).toEqual(['eng-a-1']);
   });
+
+  it('matches server rankingScoreExpression 1-day/3-day/7-day boosts and 10.0 decay cap when server rank scores are absent', () => {
+    const DAY_MS = 86_400_000;
+    const now = 1_750_000_000_000;
+    const corpus: CachedSearchableArticle[] = [
+      {
+        id: 'boost-1d',
+        url: 'https://example.com/boost-1d',
+        title: 'Freshness benchmark story',
+        published_at: now - 0.5 * DAY_MS,
+        // 50 + 8 - 0.5/45 = 57.989
+        combined_score: 50,
+      },
+      {
+        id: 'boost-3d',
+        url: 'https://example.com/boost-3d',
+        title: 'Freshness benchmark story',
+        published_at: now - 2 * DAY_MS,
+        // 52 + 4 - 2/45 = 55.956
+        combined_score: 52,
+      },
+      {
+        id: 'boost-7d',
+        url: 'https://example.com/boost-7d',
+        title: 'Freshness benchmark story',
+        published_at: now - 6 * DAY_MS,
+        // 50 + 2 - 6/45 = 51.867
+        combined_score: 50,
+      },
+      {
+        id: 'no-boost-10d',
+        url: 'https://example.com/no-boost-10d',
+        title: 'Freshness benchmark story',
+        published_at: now - 10 * DAY_MS,
+        // 51 + 0 - 10/45 = 50.778 (loses to boost-7d only with +2 7-day boost)
+        combined_score: 51,
+      },
+      {
+        id: 'capped-decay-900d',
+        url: 'https://example.com/capped-decay-900d',
+        title: 'Freshness benchmark story',
+        published_at: now - 900 * DAY_MS,
+        // 60 + 0 - min(10, 20) = 50.0 (would be 42.0 if capped at 18)
+        combined_score: 60,
+      },
+      {
+        id: 'below-capped-20d',
+        url: 'https://example.com/below-capped-20d',
+        title: 'Freshness benchmark story',
+        published_at: now - 20 * DAY_MS,
+        // 48 + 0 - 20/45 = 47.556 (loses to capped-decay-900d only with cap 10)
+        combined_score: 48,
+      },
+    ];
+
+    const result = searchCachedArticles(corpus, {
+      query: 'freshness benchmark',
+      sort: 'relevance',
+      now,
+    });
+    expect(result.articles.map((a) => a.id)).toEqual([
+      'boost-1d',
+      'boost-3d',
+      'boost-7d',
+      'no-boost-10d',
+      'capped-decay-900d',
+      'below-capped-20d',
+    ]);
+  });
 });

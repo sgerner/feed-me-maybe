@@ -2617,6 +2617,8 @@ describe('/api/offline/articles', () => {
     for (const row of allGetRows) {
       expect(typeof row.offline_rank_score).toBe('number');
       expect(Number.isFinite(row.offline_rank_score)).toBe(true);
+      expect(typeof row.offline_base_rank_score).toBe('number');
+      expect(Number.isFinite(row.offline_base_rank_score)).toBe(true);
     }
 
     // Saved unread must not be duplicated into payload.articles
@@ -2646,10 +2648,32 @@ describe('/api/offline/articles', () => {
         (unsaved3.offline_rank_score as number),
     ).toBeCloseTo(12.5, 5);
 
+    // Base rank scores omit feed diversity penalties: 90 - 80 = 10.0, 80 - 70 = 10.0
+    expect(
+      (unsaved1.offline_base_rank_score as number) -
+        (savedUnread2.offline_base_rank_score as number),
+    ).toBeCloseTo(10.0, 5);
+    expect(
+      (savedUnread2.offline_base_rank_score as number) -
+        (unsaved3.offline_base_rank_score as number),
+    ).toBeCloseTo(10.0, 5);
+    expect(savedUnread2.offline_base_rank_score as number).toBeCloseTo(
+      (savedUnread2.offline_rank_score as number) + 2.5,
+      5,
+    );
+    expect(unsaved3.offline_base_rank_score as number).toBeCloseTo(
+      (unsaved3.offline_rank_score as number) + 5.0,
+      5,
+    );
+
     // Saved read (85, no diversity penalty) vs unsaved1 (90, rank 1 => no diversity penalty): diff = 5.0
     expect(
       (unsaved1.offline_rank_score as number) -
         (savedRead.offline_rank_score as number),
+    ).toBeCloseTo(5.0, 5);
+    expect(
+      (unsaved1.offline_base_rank_score as number) -
+        (savedRead.offline_base_rank_score as number),
     ).toBeCloseTo(5.0, 5);
     // Saved disabled feed (60, no diversity penalty) vs unsaved1 (90, no penalty): diff = 30.0
     expect(
@@ -2657,27 +2681,93 @@ describe('/api/offline/articles', () => {
         (savedDisabled.offline_rank_score as number),
     ).toBeCloseTo(30.0, 5);
 
+    // POST targeted refresh for rank-2 saved unread and rank-3 unsaved unread preserves feed diversity
     const postRes = await POST({
       locals: { sessionId: 'sess-rank-score' },
       request: new Request('http://localhost/api/offline/articles', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          ids: ['unsaved-rank-1', 'saved-read', 'saved-disabled-feed'],
+          ids: [
+            'unsaved-rank-1',
+            'saved-unread-rank-2',
+            'unsaved-rank-3',
+            'saved-read',
+            'saved-disabled-feed',
+          ],
         }),
       }),
     } as never);
     expect(postRes.status).toBe(200);
     const postBody = (await postRes.json()) as { articles: OfflineArticle[] };
-    expect(postBody.articles).toHaveLength(3);
+    expect(postBody.articles).toHaveLength(5);
     for (const row of postBody.articles) {
       expect(typeof row.offline_rank_score).toBe('number');
       expect(Number.isFinite(row.offline_rank_score)).toBe(true);
+      expect(typeof row.offline_base_rank_score).toBe('number');
+      expect(Number.isFinite(row.offline_base_rank_score)).toBe(true);
     }
     const postById = new Map(postBody.articles.map((a) => [a.id, a]));
     expect(
       (postById.get('unsaved-rank-1')!.offline_rank_score as number) -
         (postById.get('saved-read')!.offline_rank_score as number),
     ).toBeCloseTo(5.0, 5);
+    expect(
+      (postById.get('unsaved-rank-1')!.offline_rank_score as number) -
+        (postById.get('saved-unread-rank-2')!.offline_rank_score as number),
+    ).toBeCloseTo(12.5, 5);
+    expect(
+      (postById.get('saved-unread-rank-2')!.offline_rank_score as number) -
+        (postById.get('unsaved-rank-3')!.offline_rank_score as number),
+    ).toBeCloseTo(12.5, 5);
+    expect(
+      (postById.get('saved-unread-rank-2')!.offline_base_rank_score as number) -
+        (postById.get('saved-unread-rank-2')!.offline_rank_score as number),
+    ).toBeCloseTo(2.5, 5);
+    expect(
+      (postById.get('unsaved-rank-3')!.offline_base_rank_score as number) -
+        (postById.get('unsaved-rank-3')!.offline_rank_score as number),
+    ).toBeCloseTo(5.0, 5);
+
+    // Unread saved and read saved with equal base scores get identical offline_base_rank_score
+    insertScored({
+      id: 'saved-unread-equal',
+      feedId: prolificFeedId,
+      title: 'Saved Unread Equal Base',
+      score: 65,
+      read: 0,
+      saved: 1,
+    });
+    insertScored({
+      id: 'saved-read-equal',
+      feedId: prolificFeedId,
+      title: 'Saved Read Equal Base',
+      score: 65,
+      read: 1,
+      saved: 1,
+    });
+    const equalRes = await GET({
+      locals: { sessionId: 'sess-rank-score' },
+    } as unknown as Parameters<typeof GET>[0]);
+    const equalBody = (await equalRes.json()) as {
+      savedArticles: OfflineArticle[];
+    };
+    const eqUnread = equalBody.savedArticles.find(
+      (a) => a.id === 'saved-unread-equal',
+    )!;
+    const eqRead = equalBody.savedArticles.find(
+      (a) => a.id === 'saved-read-equal',
+    )!;
+    expect(eqUnread.offline_base_rank_score).toBeCloseTo(
+      eqRead.offline_base_rank_score as number,
+      5,
+    );
+    expect(eqUnread.offline_rank_score as number).toBeLessThan(
+      eqUnread.offline_base_rank_score as number,
+    );
+    expect(eqRead.offline_rank_score).toBeCloseTo(
+      eqRead.offline_base_rank_score as number,
+      5,
+    );
   });
 });

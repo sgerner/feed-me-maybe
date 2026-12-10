@@ -78,6 +78,7 @@ import {
   applyMutationToCachedArticle,
   cacheArticles,
   cacheDigest,
+  reconcileDismissedArticlesFromServer,
   cacheLayoutFeedSummary,
   cacheHistoryArticles,
   cacheOfflineSnapshot,
@@ -5989,5 +5990,160 @@ describe('offline article cache', () => {
       reading_checkpoint_heading_text: 'New heading',
       reading_checkpoint_updated_at: 6_000,
     });
+  });
+
+  it('sorts saved articles by offline_base_rank_score, keeps stream diversity, and preserves diversified scores across un-diversified merges', async () => {
+    await cacheArticles('reader', [
+      {
+        id: 'saved-unread-penalized',
+        feed_id: 'prolific',
+        url: 'https://example.com/saved-unread-penalized',
+        title: 'Saved Unread Penalized',
+        read: false,
+        saved: true,
+        saved_at: 2_000,
+        published_at: 2_000,
+        offline_base_rank_score: 90,
+        offline_rank_score: 75,
+      },
+      {
+        id: 'saved-read-lower-base',
+        feed_id: 'other',
+        url: 'https://example.com/saved-read-lower-base',
+        title: 'Saved Read Lower Base',
+        read: true,
+        saved: true,
+        saved_at: 3_000,
+        published_at: 3_000,
+        offline_base_rank_score: 82,
+        offline_rank_score: 82,
+      },
+      {
+        id: 'saved-legacy-no-base',
+        feed_id: 'legacy',
+        url: 'https://example.com/saved-legacy-no-base',
+        title: 'Saved Legacy No Base',
+        read: true,
+        saved: true,
+        saved_at: 1_000,
+        published_at: 1_000,
+        offline_rank_score: 85,
+      },
+      {
+        id: 'unsaved-unread-mid',
+        feed_id: 'other',
+        url: 'https://example.com/unsaved-unread-mid',
+        title: 'Unsaved Unread Mid',
+        read: false,
+        saved: false,
+        published_at: 4_000,
+        offline_base_rank_score: 80,
+        offline_rank_score: 80,
+      },
+    ]);
+
+    // Saved ranked view uses offline_base_rank_score (90 > 85 fallback > 82)
+    const savedRanked = await getCachedArticles('reader', {
+      savedOnly: true,
+      sort: 'ranked',
+    });
+    expect(savedRanked.map((a) => a.id)).toEqual([
+      'saved-unread-penalized',
+      'saved-legacy-no-base',
+      'saved-read-lower-base',
+    ]);
+
+    // Stream ranked view still uses diversified offline_rank_score (80 > 75)
+    const streamRanked = await getCachedArticles('reader', {
+      visibleOnly: true,
+      unreadOnly: true,
+      sort: 'ranked',
+    });
+    expect(streamRanked.map((a) => a.id)).toEqual([
+      'unsaved-unread-mid',
+      'saved-unread-penalized',
+    ]);
+
+    // Un-diversified targeted update (missing offline_base_rank_score) must not overwrite cached diversified offline_rank_score
+    await cacheArticles('reader', [
+      {
+        id: 'saved-unread-penalized',
+        feed_id: 'prolific',
+        url: 'https://example.com/saved-unread-penalized',
+        title: 'Saved Unread Penalized',
+        read: false,
+        saved: true,
+        offline_rank_score: 90,
+      },
+    ]);
+    const afterUndiversified = await getCachedArticles('reader', {
+      visibleOnly: true,
+      unreadOnly: true,
+      sort: 'ranked',
+    });
+    expect(afterUndiversified.map((a) => a.id)).toEqual([
+      'unsaved-unread-mid',
+      'saved-unread-penalized',
+    ]);
+    const kept = afterUndiversified.find(
+      (a) => a.id === 'saved-unread-penalized',
+    )!;
+    expect(kept.offline_rank_score).toBe(75);
+    expect(kept.offline_base_rank_score).toBe(90);
+
+    // Reconciling via POST with an un-diversified payload preserves diversified score, while a diversified payload updates it
+    await reconcileDismissedArticlesFromServer(
+      'reader',
+      ['saved-unread-penalized'],
+      {
+        fetchImpl: async () =>
+          Response.json({
+            articles: [
+              {
+                id: 'saved-unread-penalized',
+                feed_id: 'prolific',
+                url: 'https://example.com/saved-unread-penalized',
+                title: 'Saved Unread Penalized',
+                read: false,
+                saved: true,
+                offline_rank_score: 90,
+              },
+            ],
+          }),
+      },
+    );
+    const afterUndivReconcile = (
+      await getCachedArticles('reader', { savedOnly: true, sort: 'ranked' })
+    ).find((a) => a.id === 'saved-unread-penalized')!;
+    expect(afterUndivReconcile.offline_rank_score).toBe(75);
+    expect(afterUndivReconcile.offline_base_rank_score).toBe(90);
+
+    // Authoritative diversified update (with both offline_base_rank_score and offline_rank_score) updates both
+    await reconcileDismissedArticlesFromServer(
+      'reader',
+      ['saved-unread-penalized'],
+      {
+        fetchImpl: async () =>
+          Response.json({
+            articles: [
+              {
+                id: 'saved-unread-penalized',
+                feed_id: 'prolific',
+                url: 'https://example.com/saved-unread-penalized',
+                title: 'Saved Unread Penalized',
+                read: false,
+                saved: true,
+                offline_base_rank_score: 91,
+                offline_rank_score: 88.5,
+              },
+            ],
+          }),
+      },
+    );
+    const afterDivReconcile = (
+      await getCachedArticles('reader', { savedOnly: true, sort: 'ranked' })
+    ).find((a) => a.id === 'saved-unread-penalized')!;
+    expect(afterDivReconcile.offline_base_rank_score).toBe(91);
+    expect(afterDivReconcile.offline_rank_score).toBe(88.5);
   });
 });

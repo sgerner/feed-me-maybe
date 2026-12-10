@@ -7875,10 +7875,31 @@
     }
     const ageMs = nowMs - pubTs;
     const recentBoost =
-      ageMs <= 86_400_000 ? 8 : ageMs <= 3 * 86_400_000 ? 4 : 0;
+      ageMs <= 86_400_000
+        ? 8
+        : ageMs <= 3 * 86_400_000
+          ? 4
+          : ageMs <= 7 * 86_400_000
+            ? 2
+            : 0;
     const ageDays = Math.max(0, ageMs / 86_400_000);
-    const decay = Math.min(18, ageDays / 45);
+    const decay = Math.min(10, ageDays / 45);
     return baseScore + recentBoost - decay;
+  }
+
+  /**
+   * @param {CachedSearchableArticle} article
+   * @param {number} nowMs
+   * @returns {number}
+   */
+  function computeOfflineSavedRankScore(article, nowMs) {
+    if (
+      typeof article.offline_base_rank_score === 'number' &&
+      Number.isFinite(article.offline_base_rank_score)
+    ) {
+      return article.offline_base_rank_score;
+    }
+    return computeOfflinePersonalizedRankScore(article, nowMs);
   }
 
   /**
@@ -9323,6 +9344,9 @@
                     0) || left.id.localeCompare(right.id)
               );
             }
+            const leftUnread = !left.read && isVisibleInFeed(left) ? 1 : 0;
+            const rightUnread = !right.read && isVisibleInFeed(right) ? 1 : 0;
+            if (leftUnread !== rightUnread) return rightUnread - leftUnread;
             return (
               computeOfflinePersonalizedRankScore(right, nowMs) -
                 computeOfflinePersonalizedRankScore(left, nowMs) ||
@@ -9349,8 +9373,8 @@
             }
             if (sortMode === 'ranked') {
               const scoreDiff =
-                computeOfflinePersonalizedRankScore(right, nowMs) -
-                computeOfflinePersonalizedRankScore(left, nowMs);
+                computeOfflineSavedRankScore(right, nowMs) -
+                computeOfflineSavedRankScore(left, nowMs);
               if (scoreDiff !== 0) return scoreDiff;
             }
             return (

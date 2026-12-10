@@ -2391,6 +2391,7 @@ export type CachedSearchableArticle = {
   rejected?: boolean | number | null;
   heuristic_score?: number | null;
   combined_score?: number | null;
+  offline_base_rank_score?: number | null;
   offline_rank_score?: number | null;
   rank_score?: number | null;
 };
@@ -3261,9 +3262,16 @@ function computeOfflinePersonalizedRankScore(
     return baseScore;
   }
   const ageMs = nowMs - pubTs;
-  const recentBoost = ageMs <= 86_400_000 ? 8 : ageMs <= 3 * 86_400_000 ? 4 : 0;
+  const recentBoost =
+    ageMs <= 86_400_000
+      ? 8
+      : ageMs <= 3 * 86_400_000
+        ? 4
+        : ageMs <= 7 * 86_400_000
+          ? 2
+          : 0;
   const ageDays = Math.max(0, ageMs / 86_400_000);
-  const decay = Math.min(18, ageDays / 45);
+  const decay = Math.min(10, ageDays / 45);
   return baseScore + recentBoost - decay;
 }
 

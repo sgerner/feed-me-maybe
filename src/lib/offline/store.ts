@@ -718,6 +718,48 @@ function mergeArticleWithPrevious(
     (previousCheckpointAt > incomingCheckpointAt ||
       (incoming.reading_progress_ratio === undefined &&
         incomingCheckpointAt === 0));
+  const incomingBaseRankScore =
+    extra && 'offline_base_rank_score' in extra
+      ? extra.offline_base_rank_score
+      : incoming.offline_base_rank_score;
+  const incomingRankScore =
+    extra && 'offline_rank_score' in extra
+      ? extra.offline_rank_score
+      : incoming.offline_rank_score;
+  const incomingHasBaseRankScore =
+    typeof incomingBaseRankScore === 'number' &&
+    Number.isFinite(incomingBaseRankScore);
+  const incomingHasRankScore =
+    typeof incomingRankScore === 'number' && Number.isFinite(incomingRankScore);
+  const previousHasBaseRankScore =
+    typeof previous?.offline_base_rank_score === 'number' &&
+    Number.isFinite(previous.offline_base_rank_score);
+  const previousHasRankScore =
+    typeof previous?.offline_rank_score === 'number' &&
+    Number.isFinite(previous.offline_rank_score);
+  const nextBaseRankScore = incomingHasBaseRankScore
+    ? incomingBaseRankScore
+    : previousHasBaseRankScore
+      ? previous.offline_base_rank_score
+      : withExtra.offline_base_rank_score;
+  const previousHasDiversifiedScore =
+    previousHasRankScore &&
+    previousHasBaseRankScore &&
+    (previous.offline_rank_score as number) <
+      (previous.offline_base_rank_score as number);
+  const isStillUnreadVisible =
+    !withExtra.read && matchesOfflineVisibility(withExtra);
+  const preserveDiversifiedRankScore =
+    previousHasRankScore &&
+    (!incomingHasRankScore ||
+      (!incomingHasBaseRankScore &&
+        isStillUnreadVisible &&
+        previousHasDiversifiedScore));
+  const nextRankScore = preserveDiversifiedRankScore
+    ? previous.offline_rank_score
+    : incomingHasRankScore
+      ? incomingRankScore
+      : withExtra.offline_rank_score;
   return {
     ...withExtra,
     content: nextContent,
@@ -727,6 +769,12 @@ function mergeArticleWithPrevious(
     ...(hideReason !== undefined ? { hide_reason: hideReason } : {}),
     ...(stateChangedAt !== undefined
       ? { state_changed_at: stateChangedAt }
+      : {}),
+    ...(nextBaseRankScore !== undefined
+      ? { offline_base_rank_score: nextBaseRankScore }
+      : {}),
+    ...(nextRankScore !== undefined
+      ? { offline_rank_score: nextRankScore }
       : {}),
     ...(preservePreviousCheckpoint
       ? {
@@ -926,6 +974,8 @@ function hasCachedArticleChanged(
       (next.reading_checkpoint_updated_at ?? null) ||
     (previous.heuristic_score ?? null) !== (next.heuristic_score ?? null) ||
     (previous.combined_score ?? null) !== (next.combined_score ?? null) ||
+    (previous.offline_base_rank_score ?? null) !==
+      (next.offline_base_rank_score ?? null) ||
     (previous.offline_rank_score ?? null) !==
       (next.offline_rank_score ?? null) ||
     Boolean(previous.local_only) !== Boolean(next.local_only) ||
@@ -1074,9 +1124,19 @@ function getSavedSortTimestamp(article: CachedArticle): number {
   );
 }
 
+function getSavedArticleRankScore(article: OfflineArticle): number | null {
+  if (
+    typeof article.offline_base_rank_score === 'number' &&
+    Number.isFinite(article.offline_base_rank_score)
+  ) {
+    return article.offline_base_rank_score;
+  }
+  return getArticleRankScore(article);
+}
+
 function sortSavedArticlesByRank(a: CachedArticle, b: CachedArticle): number {
-  const aScore = getArticleRankScore(a);
-  const bScore = getArticleRankScore(b);
+  const aScore = getSavedArticleRankScore(a);
+  const bScore = getSavedArticleRankScore(b);
   if (aScore !== null || bScore !== null) {
     const scoreDiff = (bScore ?? -Infinity) - (aScore ?? -Infinity);
     if (scoreDiff !== 0) return scoreDiff;

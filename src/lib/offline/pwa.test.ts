@@ -5132,6 +5132,113 @@ describe('offline PWA contract', () => {
         'missing-rank-finite',
         'unsaved-low',
       ]);
+
+      // 5. /saved?sort=ranked prefers offline_base_rank_score over diversified offline_rank_score
+      const savedBaseEnv = await bootOfflinePage({
+        pathname: '/saved',
+        search: '?sort=ranked',
+        articles: [
+          {
+            id: 'sv-unread-penalized',
+            title: 'Saved Unread Penalized',
+            read: false,
+            saved: true,
+            saved_at: now - 30_000,
+            offline_base_rank_score: 92,
+            offline_rank_score: 77,
+          },
+          {
+            id: 'sv-read-mid',
+            title: 'Saved Read Mid',
+            read: true,
+            saved: true,
+            saved_at: now - 10_000,
+            offline_base_rank_score: 85,
+            offline_rank_score: 85,
+          },
+          {
+            id: 'sv-legacy-fallback',
+            title: 'Saved Legacy Fallback',
+            read: true,
+            saved: true,
+            saved_at: now - 20_000,
+            offline_rank_score: 88,
+          },
+        ],
+      });
+      expect(
+        Array.from(savedBaseEnv.results.querySelectorAll('article')).map((el) =>
+          el.getAttribute('data-article-id'),
+        ),
+      ).toEqual(['sv-unread-penalized', 'sv-legacy-fallback', 'sv-read-mid']);
+
+      // 6. Ranked stream groups unread visible ahead of read and applies 7-day (+2) boost & 10.0 decay cap
+      const DAY_MS = 86_400_000;
+      const streamFallbackEnv = await bootOfflinePage({
+        pathname: '/',
+        search: '?sort=ranked',
+        articles: [
+          {
+            id: 'read-high-score',
+            title: 'Read High Score',
+            read: true,
+            saved: false,
+            published_at: now - 1_000,
+            offline_rank_score: 99,
+          },
+          {
+            id: 'unread-6d-boosted',
+            title: 'Unread 6-Day Boosted',
+            read: false,
+            saved: false,
+            // combined_score 50 + 2 (7-day boost) - 6/45 (~0.133) = ~51.867
+            published_at: now - 6 * DAY_MS,
+            combined_score: 50,
+            offline_rank_score: null,
+          },
+          {
+            id: 'unread-10d-unboosted',
+            title: 'Unread 10-Day Unboosted',
+            read: false,
+            saved: false,
+            // combined_score 51 + 0 - 10/45 (~0.222) = ~50.778
+            published_at: now - 10 * DAY_MS,
+            combined_score: 51,
+            offline_rank_score: null,
+          },
+          {
+            id: 'unread-900d-capped-decay',
+            title: 'Unread 900-Day Capped Decay',
+            read: false,
+            saved: false,
+            // combined_score 60 + 0 - min(10, 900/45=20) = 50.0 (would be 42.0 under old cap 18)
+            published_at: now - 900 * DAY_MS,
+            combined_score: 60,
+            offline_rank_score: null,
+          },
+          {
+            id: 'unread-20d-below-capped',
+            title: 'Unread 20-Day Below Capped',
+            read: false,
+            saved: false,
+            // combined_score 48 + 0 - 20/45 (~0.444) = ~47.556
+            published_at: now - 20 * DAY_MS,
+            combined_score: 48,
+            offline_rank_score: null,
+          },
+        ],
+      });
+      expect(
+        Array.from(streamFallbackEnv.results.querySelectorAll('article')).map(
+          (el) => el.getAttribute('data-article-id'),
+        ),
+      ).toEqual([
+        'unread-6d-boosted',
+        'unread-10d-unboosted',
+        'unread-900d-capped-decay',
+        'unread-20d-below-capped',
+        'read-high-score',
+      ]);
     });
   });
 
@@ -5617,8 +5724,8 @@ describe('offline PWA contract', () => {
         ),
       ).toEqual([
         'Older High Ranked Story',
-        'Read Latest Story',
         'Newer Chronological Story',
+        'Read Latest Story',
       ]);
     });
 
