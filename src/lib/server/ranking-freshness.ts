@@ -68,20 +68,23 @@ export function getLatestRankingFeedbackTimestamp(db = getDb()): number | null {
          SELECT MAX(archived_at) AS ts
          FROM user_preference_memory_archive
          UNION ALL
-         SELECT MAX(timestamp) AS ts
-         FROM user_interactions
-         WHERE interaction_type IN (
-           'open', 'read', 'save', 'unsave', 'hide', 'unhide',
-           'thumbs_up', 'unthumbs_up', 'thumbs_down', 'boost',
-           'restore', 'unreject'
+         SELECT timestamp AS ts
+         FROM (
+           SELECT timestamp
+           FROM user_interactions
+           WHERE +interaction_type IN (
+             'open', 'read', 'save', 'unsave', 'hide', 'unhide',
+             'thumbs_up', 'unthumbs_up', 'thumbs_down', 'boost',
+             'restore', 'unreject'
+           )
+             AND CASE
+               WHEN json_valid(metadata) = 1 AND (metadata ->> '$.auto') IS NOT NULL
+               THEN (metadata ->> '$.auto')
+               ELSE 0
+             END = 0
+           ORDER BY timestamp DESC
+           LIMIT 1
          )
-           AND COALESCE(
-             json_extract(
-               CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
-               '$.auto'
-             ),
-             0
-           ) = 0
        )`,
     )
     .get(FEEDBACK_REVISION_SETTING) as
@@ -185,11 +188,11 @@ function getFeedbackTargets(
        JOIN feeds f ON f.id = a.feed_id
        WHERE f.enabled = 1
          AND a.cleared_at IS NULL
-         AND COALESCE(a.read, 0) = 0
+         AND a.read = 0
          AND a.jev_score IS NULL
-         AND COALESCE(a.hidden, 0) = 0
-         AND COALESCE(a.rejected, 0) = 0
-         AND COALESCE(a.thumbs_down, 0) = 0
+         AND a.hidden = 0
+         AND a.rejected = 0
+         AND a.thumbs_down = 0
          AND a.fetched_at >= ?
          AND NOT ${sqlArticleCrawlUnsettled('a', 'f')}
          AND (? = 0 OR NOT ${sqlArticleAiWaveHeld('a')})
@@ -206,10 +209,10 @@ function getFeedbackTargets(
        JOIN feeds f ON f.id = a.feed_id
        WHERE f.enabled = 1
          AND a.cleared_at IS NULL
-         AND COALESCE(a.read, 0) = 0
-         AND COALESCE(a.hidden, 0) = 0
-         AND COALESCE(a.rejected, 0) = 0
-         AND COALESCE(a.thumbs_down, 0) = 0
+         AND a.read = 0
+         AND a.hidden = 0
+         AND a.rejected = 0
+         AND a.thumbs_down = 0
          AND a.fetched_at >= ?
          AND (
            a.jev_score IS NOT NULL

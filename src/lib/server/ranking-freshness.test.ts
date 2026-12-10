@@ -4179,4 +4179,213 @@ describe('ranking freshness after explicit feedback', () => {
       else process.env.APP_SECRET = prevSecret;
     }
   });
+
+  it('uses idx_articles_unread_visible_fetched in getFeedbackTargets without scanning articles or outer temp B-tree sort', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { refreshRankingAfterFeedback } = await import('./ranking-freshness');
+    const db = getDb();
+    const now = Date.now();
+
+    const insertArticle = db.prepare(`
+      INSERT INTO articles (
+        id, feed_id, url, title, read, hidden, rejected, thumbs_down,
+        cleared_at, jev_score, heuristic_score, combined_score,
+        fetched_at, created_at, updated_at
+      ) VALUES (?, 'fresh-feed', ?, ?, ?, ?, ?, ?, ?, ?, 50, ?, ?, ?, ?)
+    `);
+
+    db.transaction(() => {
+      // Seed historical read/hidden/rejected/cleared rows to ensure planner prefers partial index
+      for (let i = 0; i < 600; i += 1) {
+        const ts = now - (i + 1) * 60_000;
+        const isUnreadVisible = i % 10 === 0;
+        insertArticle.run(
+          `plan-art-${String(i).padStart(4, '0')}`,
+          `https://example.com/plan-${i}`,
+          `Compiler release note ${i}`,
+          isUnreadVisible ? 0 : 1,
+          !isUnreadVisible && i % 3 === 0 ? 1 : 0,
+          !isUnreadVisible && i % 7 === 0 ? 1 : 0,
+          !isUnreadVisible && i % 11 === 0 ? 1 : 0,
+          !isUnreadVisible && i % 2 === 0 ? ts + 10 : null,
+          i % 4 === 0 ? null : 0.75,
+          i % 4 === 0 ? null : 68,
+          ts,
+          ts,
+          ts,
+        );
+      }
+    })();
+
+    db.exec('ANALYZE');
+
+    const recentCutoff = now - 60 * 24 * 60 * 60 * 1000;
+    const affectedPlanRows: Array<{ parent: number; detail: string }> = [];
+    const origPrepare = db.prepare.bind(db);
+    const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      if (
+        /SELECT\s+a\.id,\s*a\.feed_id\s+FROM\s+articles\s+a/i.test(sql) &&
+        /ORDER BY a\.fetched_at DESC,\s*a\.id DESC/i.test(sql)
+      ) {
+        const plan = origPrepare(`EXPLAIN QUERY PLAN ${sql}`).all(
+          recentCutoff,
+          0,
+          300,
+        ) as Array<{ parent: number; detail: string }>;
+        affectedPlanRows.push(...plan);
+      }
+      return origPrepare(sql);
+    }) as typeof db.prepare);
+
+    let result: ReturnType<typeof refreshRankingAfterFeedback>;
+    try {
+      result = refreshRankingAfterFeedback({
+        articleIds: ['plan-art-0000'],
+        type: 'thumbs_up',
+        wakePoller: false,
+      });
+    } finally {
+      prepareSpy.mockRestore();
+    }
+
+    expect(result.refreshedArticleIds).toContain('plan-art-0000');
+    expect(result.refreshedArticleIds).toContain('plan-art-0010');
+    expect(result.refreshedArticleIds).not.toContain('plan-art-0001');
+    expect(affectedPlanRows.length).toBeGreaterThan(0);
+
+    const topLevelDetails = affectedPlanRows
+      .filter((row) => row.parent === 0)
+      .map((row) => row.detail);
+    expect(
+      topLevelDetails.some((detail) =>
+        /SEARCH a USING INDEX idx_articles_unread_visible_fetched \(fetched_at>\?\)/i.test(
+          detail,
+        ),
+      ),
+    ).toBe(true);
+    expect(topLevelDetails.some((detail) => /\bSCAN a\b/i.test(detail))).toBe(
+      false,
+    );
+    expect(
+      topLevelDetails.some((detail) =>
+        /USE TEMP B-TREE FOR ORDER BY/i.test(detail),
+      ),
+    ).toBe(false);
+  });
+
+  it('uses idx_user_interactions_manual_watermark in getLatestRankingFeedbackTimestamp and preserves exact watermark semantics', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { getLatestRankingFeedbackTimestamp } =
+      await import('./ranking-freshness');
+    const db = getDb();
+    const baseTime = 1_720_000_000_000;
+
+    await article('wm-art');
+
+    const insertInteraction = db.prepare(`
+      INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+      VALUES (?, 'wm-art', ?, ?, ?)
+    `);
+    db.transaction(() => {
+      for (let i = 0; i < 500; i += 1) {
+        insertInteraction.run(
+          `wm-ui-${i}`,
+          i % 2 === 0 ? 'read' : 'open',
+          baseTime + i * 10,
+          i % 3 === 0 ? '{"auto":true}' : '{"operation_id":"op"}',
+        );
+      }
+      // Latest rows: an auto interaction (must be ignored) and a non-feedback type (must be ignored)
+      insertInteraction.run(
+        'wm-ui-manual-latest',
+        'save',
+        baseTime + 10_000,
+        '{"operation_id":"manual"}',
+      );
+      insertInteraction.run(
+        'wm-ui-auto-newer',
+        'hide',
+        baseTime + 20_000,
+        '{"auto":true,"reason":"hide_on_open"}',
+      );
+      insertInteraction.run(
+        'wm-ui-auto-int-newer',
+        'hide',
+        baseTime + 25_000,
+        '{"auto":1}',
+      );
+      insertInteraction.run(
+        'wm-ui-non-feedback-newer',
+        'reading_checkpoint',
+        baseTime + 30_000,
+        '{"ratio":0.5}',
+      );
+    })();
+
+    db.exec('ANALYZE');
+
+    const watermarkPlans: string[] = [];
+    const origPrepare = db.prepare.bind(db);
+    const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      if (/AS latest_feedback_at FROM/i.test(sql)) {
+        const plan = origPrepare(`EXPLAIN QUERY PLAN ${sql}`).all(
+          'ranking_feedback_revision',
+        ) as Array<{ detail: string }>;
+        watermarkPlans.push(...plan.map((row) => row.detail));
+      }
+      return origPrepare(sql);
+    }) as typeof db.prepare);
+
+    let latestTs: number | null;
+    try {
+      latestTs = getLatestRankingFeedbackTimestamp(db);
+    } finally {
+      prepareSpy.mockRestore();
+    }
+
+    expect(latestTs).toBe(baseTime + 10_000);
+    expect(
+      watermarkPlans.some((detail) =>
+        /SCAN user_interactions USING INDEX idx_user_interactions_manual_watermark/i.test(
+          detail,
+        ),
+      ),
+    ).toBe(true);
+    expect(
+      watermarkPlans.some((detail) =>
+        /idx_user_interactions_type_article/i.test(detail),
+      ),
+    ).toBe(false);
+
+    // Malformed JSON and NULL metadata are treated as non-auto (manual)
+    insertInteraction.run(
+      'wm-ui-invalid-json',
+      'thumbs_up',
+      baseTime + 40_000,
+      'not-valid-json',
+    );
+    expect(getLatestRankingFeedbackTimestamp(db)).toBe(baseTime + 40_000);
+
+    insertInteraction.run('wm-ui-null-meta', 'boost', baseTime + 50_000, null);
+    expect(getLatestRankingFeedbackTimestamp(db)).toBe(baseTime + 50_000);
+
+    // Other branches (app_settings, user_preference_memory, user_preference_memory_archive) still win when newer
+    db.prepare(
+      `INSERT INTO user_preference_memory
+         (id, label, type, polarity, strength, evidence_count, last_reinforced, explanation, created_at)
+       VALUES ('wm-pref', 'topic:systems', 'topic', 'positive', 0.8, 2, ?, '', ?)`,
+    ).run(baseTime + 60_000, baseTime);
+    expect(getLatestRankingFeedbackTimestamp(db)).toBe(baseTime + 60_000);
+
+    db.prepare(
+      `INSERT INTO app_settings (key, value, updated_at)
+       VALUES ('ranking_feedback_revision', '3', ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    ).run(baseTime + 70_000);
+    expect(getLatestRankingFeedbackTimestamp(db)).toBe(baseTime + 70_000);
+  });
 });
