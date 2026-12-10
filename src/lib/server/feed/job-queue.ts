@@ -2428,6 +2428,7 @@ type JobRunControl = {
   nowFloor: number;
   startedAtWallClock: number;
   dirtyBackfill: boolean;
+  draining: boolean;
   onParkCallbacks: Set<() => void>;
   wake?: () => void;
 };
@@ -11336,6 +11337,12 @@ function isTargetableFeedJob(
   );
 }
 
+export function drainActiveWorker(): void {
+  if (!activeRun || !runControl) return;
+  runControl.draining = true;
+  runControl.wake?.();
+}
+
 export function wakeActiveWorker(
   options: {
     maxJobs?: number;
@@ -11345,7 +11352,7 @@ export function wakeActiveWorker(
     types?: readonly string[];
   } = {},
 ): boolean {
-  if (!activeRun || !runControl) return false;
+  if (!activeRun || !runControl || runControl.draining) return false;
   const effectiveNow = advanceControlClock(runControl, options.now);
   const claimableJobId = isTargetableFeedJob(options.jobId, effectiveNow)
     ? options.jobId
@@ -11578,17 +11585,21 @@ async function runDueJobsInternal(
     await import('#lib/server/ranking-freshness.ts');
   control.dirtyBackfill = false;
   const startupNow = getNow();
-  if (isTypeAllowed(ARTICLE_CRAWL_JOB_TYPE)) {
-    enqueueArticleCrawlBackfill({ now: startupNow });
-  }
-  if (isTypeAllowed(AI_PROCESS_JOB_TYPE)) {
-    refillAiBackfillWave({ now: startupNow });
-  }
-  if (isTypeAllowed(JEV_PROCESS_JOB_TYPE)) {
-    // Preference refreshes use their own durable lane and claim Jev capacity
-    // before ordinary unscored-article backfill.
-    await flushRankingRefreshQueue(startupNow, DEFAULT_JEV_QUEUE_CAPACITY);
-    enqueueJevBackfill({ now: getNow() });
+  if (!control.draining) {
+    if (isTypeAllowed(ARTICLE_CRAWL_JOB_TYPE)) {
+      enqueueArticleCrawlBackfill({ now: startupNow });
+    }
+    if (isTypeAllowed(AI_PROCESS_JOB_TYPE)) {
+      refillAiBackfillWave({ now: startupNow });
+    }
+    if (isTypeAllowed(JEV_PROCESS_JOB_TYPE)) {
+      // Preference refreshes use their own durable lane and claim Jev capacity
+      // before ordinary unscored-article backfill.
+      await flushRankingRefreshQueue(startupNow, DEFAULT_JEV_QUEUE_CAPACITY);
+      if (!control.draining) {
+        enqueueJevBackfill({ now: getNow() });
+      }
+    }
   }
   const result: RunJobsResult = {
     processed: 0,
@@ -11599,7 +11610,7 @@ async function runDueJobsInternal(
   };
 
   function promoteReadyFeedFollowUp(feedId: string, settledNow: number): void {
-    if (!feedId) return;
+    if (!feedId || control.draining) return;
     const followUp = readActiveJobByStatus(
       FEED_FETCH_JOB_TYPE,
       'feedId',
@@ -11736,6 +11747,9 @@ async function runDueJobsInternal(
 
   try {
     while (!workerFailure) {
+      if (control.draining) {
+        break;
+      }
       if (activeTasks.size > 0) {
         const checkNow = getNow();
         let anyLeaseExpired = false;
@@ -11822,6 +11836,9 @@ async function runDueJobsInternal(
             scoringNow,
             DEFAULT_JEV_QUEUE_CAPACITY,
           );
+          if (control.draining) {
+            break;
+          }
           if (control.jevProcessed < control.jevBudget) {
             enqueueJevBackfill({ now: getNow() });
           }
@@ -11992,6 +12009,9 @@ async function runDueJobsInternal(
     await Promise.allSettled(pending);
   }
   if (workerFailure) throw workerFailure.error;
+  if (control.draining) {
+    return result;
+  }
 
   if (control.dirtyBackfill) {
     control.dirtyBackfill = false;
@@ -12037,6 +12057,9 @@ export function runDueJobs(
   options: RunJobsOptions = {},
 ): Promise<RunJobsResult> {
   const budget = Math.max(1, Math.floor(options.maxJobs ?? 16));
+  if (activeRun && runControl?.draining) {
+    return activeRun;
+  }
   if (
     activeRun &&
     wakeActiveWorker({
@@ -12075,6 +12098,7 @@ export function runDueJobs(
     nowFloor: initialNow,
     startedAtWallClock,
     dirtyBackfill: false,
+    draining: false,
     onParkCallbacks: new Set(options.onPark ? [options.onPark] : []),
   };
   const currentControl = runControl;
