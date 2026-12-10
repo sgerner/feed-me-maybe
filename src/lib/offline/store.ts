@@ -67,6 +67,8 @@ const LAYOUT_SUMMARY_KEY_PREFIX = 'layout-feed-summary:';
 const READING_PROGRESS_STORAGE_KEY = 'feed-me-maybe:reading-progress';
 const SIDEBAR_OPEN_CATEGORIES_STORAGE_KEY =
   'feed-me-maybe:sidebar-open-categories';
+export const SAVED_FEED_TOKEN_CALLOUT_DISMISSED_STORAGE_KEY =
+  'feed-me-maybe:saved-feed-token-callout-dismissed';
 const cachedGlobalSettingsByScope = new Map<string, OfflineGlobalSettings>();
 const cachedStateAnchorByScope = new Map<string, string | null>();
 
@@ -254,6 +256,9 @@ function removeReaderWebStorageEntries(): void {
   try {
     host.localStorage?.removeItem(READING_PROGRESS_STORAGE_KEY);
     host.localStorage?.removeItem(SIDEBAR_OPEN_CATEGORIES_STORAGE_KEY);
+    host.localStorage?.removeItem(
+      SAVED_FEED_TOKEN_CALLOUT_DISMISSED_STORAGE_KEY,
+    );
   } catch {
     // Ignore storage access errors in restricted contexts.
   }
@@ -1446,6 +1451,22 @@ function getFailedSaveArticleIds(
           mutation.type === 'save' &&
           !isActiveOutboxMutation(mutation) &&
           !isRetainedMissingSave(mutation),
+      )
+      .map((mutation) => mutation.articleId),
+  );
+}
+
+function getPendingReadingCheckpointArticleIds(
+  scope: string,
+  mutations: OfflineMutation[],
+): Set<string> {
+  return new Set(
+    mutations
+      .filter(
+        (mutation) =>
+          mutation.scope === scope &&
+          isActiveOutboxMutation(mutation) &&
+          mutation.type === 'reading_checkpoint',
       )
       .map((mutation) => mutation.articleId),
   );
@@ -2894,6 +2915,10 @@ export async function reconcileArticlesWithOfflineState<
   const cachedById = new Map(cachedArticles.map((item) => [item.id, item]));
   const pendingSaveIds = getPendingSaveArticleIds(scope, pending);
   const failedSaveIds = getFailedSaveArticleIds(scope, pending);
+  const pendingReadingCheckpointIds = getPendingReadingCheckpointArticleIds(
+    scope,
+    pending,
+  );
   const serverIds = new Set(
     articles.filter((item) => !item.local_only).map((item) => item.id),
   );
@@ -2979,7 +3004,9 @@ export async function reconcileArticlesWithOfflineState<
             ? true
             : Boolean(original.local_only) ||
               pendingSaveIds.has(resolved.id) ||
-              isOnlineSaved),
+              isOnlineSaved ||
+              (Boolean(options.inProgressOnly) &&
+                pendingReadingCheckpointIds.has(resolved.id))),
       )
       .map(
         ({ resolved }) => ({ ...resolved, local_only: true }) as unknown as T,

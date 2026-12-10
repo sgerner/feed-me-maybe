@@ -5990,4 +5990,149 @@ describe('offline article cache', () => {
       reading_checkpoint_updated_at: 6_000,
     });
   });
+
+  it('retains cached saved articles with pending reading_checkpoint mutations in reconcileArticlesWithOfflineState when inProgressOnly is true without resurrecting unsaved items or duplicating server items', async () => {
+    await activateOfflineUser('reader');
+    const { enqueueOfflineMutation } = await import('./outbox');
+    const { reconcileArticlesWithOfflineState } = await import('./store');
+
+    await cacheArticles('reader', [
+      {
+        id: 'server-in-progress',
+        url: 'https://example.com/server-in-progress',
+        title: 'Server In Progress',
+        saved: true,
+        saved_at: 3_000,
+        reading_progress_ratio: 0.42,
+        reading_checkpoint_heading_id: 'sec-1',
+        reading_checkpoint_heading_text: 'Section 1',
+        reading_checkpoint_updated_at: 4_000,
+      },
+      {
+        id: 'offline-checkpoint-saved',
+        url: 'https://example.com/offline-checkpoint-saved',
+        title: 'Offline Checkpointed Saved',
+        saved: true,
+        saved_at: 2_000,
+      },
+      {
+        id: 'offline-checkpoint-finished',
+        url: 'https://example.com/offline-checkpoint-finished',
+        title: 'Offline Finished Saved',
+        saved: true,
+        saved_at: 1_500,
+      },
+      {
+        id: 'offline-checkpoint-unsaved',
+        url: 'https://example.com/offline-checkpoint-unsaved',
+        title: 'Offline Checkpointed Unsaved',
+        saved: false,
+      },
+      {
+        id: 'offline-checkpoint-pending-unsave',
+        url: 'https://example.com/offline-checkpoint-pending-unsave',
+        title: 'Offline Checkpointed Pending Unsave',
+        saved: true,
+        saved_at: 1_000,
+      },
+    ]);
+
+    await enqueueOfflineMutation('reader', {
+      articleId: 'server-in-progress',
+      type: 'reading_checkpoint',
+      checkpoint: {
+        ratio: 0.55,
+        headingId: 'sec-2',
+        headingText: 'Section 2',
+        updatedAt: 5_000,
+      },
+    });
+    await enqueueOfflineMutation('reader', {
+      articleId: 'offline-checkpoint-saved',
+      type: 'reading_checkpoint',
+      checkpoint: {
+        ratio: 0.28,
+        headingId: 'queued-offline',
+        headingText: 'Queued offline',
+        updatedAt: 5_000,
+      },
+    });
+    await enqueueOfflineMutation('reader', {
+      articleId: 'offline-checkpoint-finished',
+      type: 'reading_checkpoint',
+      checkpoint: {
+        ratio: 0.97,
+        headingId: 'end',
+        headingText: 'End',
+        updatedAt: 5_000,
+      },
+    });
+    await enqueueOfflineMutation('reader', {
+      articleId: 'offline-checkpoint-unsaved',
+      type: 'reading_checkpoint',
+      checkpoint: {
+        ratio: 0.35,
+        headingId: 'unsaved-sec',
+        headingText: 'Unsaved section',
+        updatedAt: 5_000,
+      },
+    });
+    await enqueueOfflineMutation('reader', {
+      articleId: 'offline-checkpoint-pending-unsave',
+      type: 'reading_checkpoint',
+      checkpoint: {
+        ratio: 0.4,
+        headingId: 'unsave-sec',
+        headingText: 'Unsave section',
+        updatedAt: 5_000,
+      },
+    });
+    await enqueueOfflineMutation('reader', {
+      articleId: 'offline-checkpoint-pending-unsave',
+      type: 'unsave',
+    });
+
+    const serverSnapshot = [
+      {
+        id: 'server-in-progress',
+        url: 'https://example.com/server-in-progress',
+        title: 'Server In Progress',
+        saved: true,
+        saved_at: 3_000,
+        reading_progress_ratio: 0.42,
+        reading_checkpoint_heading_id: 'sec-1',
+        reading_checkpoint_heading_text: 'Section 1',
+        reading_checkpoint_updated_at: 4_000,
+      },
+    ];
+
+    const reconciled = await reconcileArticlesWithOfflineState(
+      'reader',
+      serverSnapshot,
+      {
+        savedOnly: true,
+        inProgressOnly: true,
+        includeRetainedSaved: true,
+        isFullSavedSnapshot: false,
+      },
+    );
+
+    expect(reconciled.map((article) => article.id)).toEqual([
+      'server-in-progress',
+      'offline-checkpoint-saved',
+    ]);
+    expect(reconciled[0]).toMatchObject({
+      id: 'server-in-progress',
+      local_only: false,
+      reading_progress_ratio: 0.55,
+      reading_checkpoint_heading_text: 'Section 2',
+    });
+    expect(reconciled[1]).toMatchObject({
+      id: 'offline-checkpoint-saved',
+      local_only: true,
+      saved: true,
+      reading_progress_ratio: 0.28,
+      reading_checkpoint_heading_text: 'Queued offline',
+    });
+  });
 });
