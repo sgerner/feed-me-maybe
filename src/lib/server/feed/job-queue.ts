@@ -2,19 +2,19 @@ import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { AiTruncationError } from '#lib/server/ai/client.ts';
 import {
+  collectErrorChain,
   DEFAULT_MAX_RETRY_DELAY_MS,
   extractAiAttemptRequestIdentity,
+  isPermanentAiError,
   ProviderHttpError,
   type AiAttemptRequestIdentity,
 } from '#lib/server/ai/provider-error.ts';
+import { runCoordinatedAiArticle } from '#lib/server/ai/flight-coordinator.ts';
 import {
   MAX_DIAGNOSTIC_ERROR_LENGTH,
   redactBoundedSecrets,
 } from '#lib/server/ai/redact.ts';
-import {
-  isPermanentSafeFetchError,
-  SafeFetchError,
-} from '#lib/server/network.ts';
+import { SafeFetchError } from '#lib/server/network.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import { recordAppError } from '#lib/server/logging.ts';
 import { isRankingProviderConfigured } from '#lib/server/ai/jev.ts';
@@ -10482,21 +10482,6 @@ class FeedJobError extends Error {
   }
 }
 
-function collectErrorChain(error: unknown): unknown[] {
-  const seen = new Set<unknown>();
-  const chain: unknown[] = [];
-  let current: unknown = error;
-  while (current !== undefined && current !== null && !seen.has(current)) {
-    seen.add(current);
-    chain.push(current);
-    current =
-      typeof current === 'object' && 'cause' in current
-        ? (current as { cause?: unknown }).cause
-        : undefined;
-  }
-  return chain;
-}
-
 function requeueStaleAiJob(job: JobRecord, now: number, db = getDb()): boolean {
   if (!isActiveJobAttempt(job, db)) {
     return false;
@@ -10621,11 +10606,7 @@ function failOrRetryJob(
     typeof errorMeta?.status === 'number' ? errorMeta.status : null;
   const webhookDurationMs =
     typeof errorMeta?.durationMs === 'number' ? errorMeta.durationMs : null;
-  const permanentCause =
-    permanentFlag ||
-    Boolean(providerRejection?.permanent) ||
-    isPermanentSafeFetchError(networkError) ||
-    ssrfBlocked;
+  const permanentCause = isPermanentAiError(error) || ssrfBlocked;
   const payloadFeedId = getFeedFetchPayloadId(job.type, job.payload);
   const unforcedSuspendedFeed = Boolean(
     payloadFeedId &&
@@ -10939,6 +10920,7 @@ function failOrRetryJob(
 async function executeJob(
   job: JobRecord,
   now: number | (() => number) = Date.now,
+  leaseSignal?: AbortSignal,
 ): Promise<Record<string, unknown>> {
   const payload = job.payload as Record<string, unknown>;
   const getJobNow = typeof now === 'function' ? now : () => now;
@@ -11125,27 +11107,43 @@ async function executeJob(
       ...(manual ? { manual: true } : {}),
       ...(!isFinalAttempt ? { isFinalAttempt: false } : {}),
     };
-    const runProcessArticle = () =>
-      Object.keys(processOptions).length > 0
-        ? processorModule.processArticle(articleId, processOptions)
-        : processorModule.processArticle(articleId);
-    const runWithIdentity = () =>
-      'observeAiAttemptRequestIdentity' in processorModule &&
-      typeof processorModule.observeAiAttemptRequestIdentity === 'function'
-        ? processorModule.observeAiAttemptRequestIdentity(
-            persistAttemptIdentity,
-            runProcessArticle,
-          )
-        : runProcessArticle();
-    const observed =
-      'observeAiArticleRun' in processorModule &&
-      typeof processorModule.observeAiArticleRun === 'function'
-        ? await processorModule.observeAiArticleRun(runWithIdentity)
-        : {
-            value: await runWithIdentity(),
-            entered: false,
-            committed: false,
-          };
+    const observed = await runCoordinatedAiArticle({
+      articleId,
+      force: false,
+      kind: 'worker',
+      signal: leaseSignal,
+      onRequestIdentity: persistAttemptIdentity,
+      run: async ({ onRequestIdentity }) => {
+        const startedRevision = getAiConfigRevision(db);
+        const runProcessArticle = () =>
+          Object.keys(processOptions).length > 0
+            ? processorModule.processArticle(articleId, processOptions)
+            : processorModule.processArticle(articleId);
+        const runWithIdentity = () =>
+          'observeAiAttemptRequestIdentity' in processorModule &&
+          typeof processorModule.observeAiAttemptRequestIdentity === 'function'
+            ? processorModule.observeAiAttemptRequestIdentity(
+                onRequestIdentity,
+                runProcessArticle,
+              )
+            : runProcessArticle();
+        const result =
+          'observeAiArticleRun' in processorModule &&
+          typeof processorModule.observeAiArticleRun === 'function'
+            ? await processorModule.observeAiArticleRun(runWithIdentity)
+            : {
+                value: await runWithIdentity(),
+                entered: false,
+                committed: false,
+              };
+        return {
+          telemetry: result.value,
+          entered: result.entered,
+          committed: result.committed,
+          startedRevision,
+        };
+      },
+    });
     const settledAt = getJobNow();
     clampRankingRefreshQueueNotBefore(db, articleId, settledAt);
     const metaRow = db
@@ -11176,7 +11174,7 @@ async function executeJob(
     if (observed.entered && !observed.committed) {
       return { articleId, processed: false, skipped: true, aborted: true };
     }
-    const telemetry = observed.value;
+    const telemetry = observed.telemetry;
     return {
       articleId,
       processed: true,
@@ -11429,6 +11427,7 @@ type ActiveJobTask = {
   isWebhook: boolean;
   isJev: boolean;
   released: boolean;
+  leaseController?: AbortController;
   disposition?: SettledJobOutcome['disposition'];
   output?: Record<string, unknown>;
 };
@@ -11436,6 +11435,7 @@ type ActiveJobTask = {
 async function settleClaimedJobWithOutput(
   job: JobRecord,
   getNow: () => number,
+  leaseSignal?: AbortSignal,
 ): Promise<SettledJobOutcome> {
   const payloadObj = job.payload as Record<string, unknown>;
   const payloadFeedId =
@@ -11453,7 +11453,7 @@ async function settleClaimedJobWithOutput(
   const startedAiRevision =
     job.type === AI_PROCESS_JOB_TYPE ? getAiConfigRevision() : null;
   try {
-    const output = await executeJob(job, getNow);
+    const output = await executeJob(job, getNow, leaseSignal);
     const finishNow = getNow();
     if (
       startedAiRevision !== null &&
@@ -11652,7 +11652,11 @@ async function runDueJobsInternal(
   async function processJob(task: ActiveJobTask) {
     const { job } = task;
     try {
-      const settled = await settleClaimedJobWithOutput(job, getNow);
+      const settled = await settleClaimedJobWithOutput(
+        job,
+        getNow,
+        task.leaseController?.signal,
+      );
       if (task.released) return;
       task.disposition = settled.disposition;
       task.output = settled.output;
@@ -11757,6 +11761,7 @@ async function runDueJobsInternal(
           const db = getDb();
           for (const [work, task] of activeTasks.entries()) {
             if (!task.released && !isActiveJobAttempt(task.job, db)) {
+              task.leaseController?.abort();
               releaseTaskSlot(task, checkNow);
               pending.delete(work);
               activeTasks.delete(work);
@@ -11971,6 +11976,9 @@ async function runDueJobsInternal(
         isWebhook,
         isJev,
         released: false,
+        ...(job.type === AI_PROCESS_JOB_TYPE
+          ? { leaseController: new AbortController() }
+          : {}),
       };
       const work = processJob(task)
         .catch((error: unknown) => {

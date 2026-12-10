@@ -43,8 +43,12 @@ describe('POST /api/articles/[id]/summarize', () => {
     testDb = createTestDb('feed-me-maybe-summarize-api-');
   });
 
-  beforeEach(() => {
+  beforeEach(async () => {
     testDb.reset();
+    const { getDb } = await import('#lib/server/db/index.ts');
+    getDb()
+      .prepare("DELETE FROM app_settings WHERE key LIKE 'provider_cooldown_%'")
+      .run();
     broadcastMock.mockReset();
     vi.spyOn(dns, 'lookup').mockResolvedValue([
       { address: '93.184.216.34', family: 4 },
@@ -372,5 +376,557 @@ describe('POST /api/articles/[id]/summarize', () => {
     } as never);
     expect(duringCooldown.status).toBe(429);
     expect(cooldownFetch).not.toHaveBeenCalled();
+  });
+
+  it('coalesces a manual force: false request with a background ai_process worker so fetch runs once and both observe the committed summary', async () => {
+    const db = await seedProviderAndArticle({ aiEnabled: 'true' });
+    const { enqueueAiProcess, getJob, runDueJobs } =
+      await import('#lib/server/feed/job-queue.ts');
+    const { POST } = await import('./+server');
+
+    let markFetchEntered!: () => void;
+    const fetchEntered = new Promise<void>((resolve) => {
+      markFetchEntered = resolve;
+    });
+    let releaseFetch!: () => void;
+    const fetchGate = new Promise<void>((resolve) => {
+      releaseFetch = resolve;
+    });
+
+    const fetchMock = vi.fn(async () => {
+      markFetchEntered();
+      await fetchGate;
+      return Response.json({
+        model: 'gpt-4o-mini',
+        usage: { prompt_tokens: 100, completion_tokens: 30, total_tokens: 130 },
+        choices: [
+          {
+            finish_reason: 'stop',
+            message: {
+              content: JSON.stringify({
+                summary: 'Shared summary from coordinated flight.',
+                topics: ['Go'],
+                entities: [],
+                contentType: 'analysis',
+                relevanceScore: 0.9,
+                noveltyScore: 0.8,
+                qualityScore: 0.9,
+                likelyUserInterest: 'high',
+                signals: [],
+                explanation: 'Coordinated flight test.',
+              }),
+            },
+          },
+        ],
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const job = enqueueAiProcess('art-1', {
+      feedId: 'feed-1',
+      interactive: true,
+      now: Date.now(),
+    })!;
+    expect(job).not.toBeNull();
+
+    const workerPromise = runDueJobs({
+      now: Date.now() + 100,
+      maxJobs: 1,
+      types: ['ai_process'],
+    });
+
+    await fetchEntered;
+
+    const manualPromise = POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-1' },
+      request: new Request('http://localhost/api/articles/art-1/summarize', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ force: false }),
+      }),
+      url: new URL('http://localhost/api/articles/art-1/summarize'),
+    } as never);
+
+    // Give the manual request a microtask turn to attach to the active flight
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    releaseFetch();
+
+    const [workerResult, manualRes] = await Promise.all([
+      workerPromise,
+      manualPromise,
+    ]);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(workerResult.completed).toBe(1);
+    expect(getJob(job.id)?.status).toBe('completed');
+    expect(manualRes.status).toBe(200);
+    expect(
+      ((await manualRes.json()) as { ai_summary: string }).ai_summary,
+    ).toBe('Shared summary from coordinated flight.');
+
+    const meta = db
+      .prepare(
+        'SELECT summary, analysis_status FROM article_ai_metadata WHERE article_id = ?',
+      )
+      .get('art-1') as { summary: string; analysis_status: string };
+    expect(meta).toEqual({
+      summary: 'Shared summary from coordinated flight.',
+      analysis_status: 'ready',
+    });
+  });
+
+  it('serializes a concurrent force: true request after an active force: false flight instead of coalescing onto it', async () => {
+    await seedProviderAndArticle({ aiEnabled: 'false' });
+    const { POST } = await import('./+server');
+
+    let markFirstEntered!: () => void;
+    const firstEntered = new Promise<void>((resolve) => {
+      markFirstEntered = resolve;
+    });
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+
+    let callCount = 0;
+    const fetchMock = vi.fn(async () => {
+      callCount += 1;
+      const attempt = callCount;
+      if (attempt === 1) {
+        markFirstEntered();
+        await firstGate;
+      }
+      return Response.json({
+        model: 'gpt-4o-mini',
+        usage: { prompt_tokens: 100, completion_tokens: 30, total_tokens: 130 },
+        choices: [
+          {
+            finish_reason: 'stop',
+            message: {
+              content: JSON.stringify({
+                summary:
+                  attempt === 1
+                    ? 'First unforced summary.'
+                    : 'Fresh forced regeneration summary.',
+                topics: ['Go'],
+                entities: [],
+                contentType: 'analysis',
+                relevanceScore: 0.9,
+                noveltyScore: 0.8,
+                qualityScore: 0.9,
+                likelyUserInterest: 'high',
+                signals: [],
+                explanation: 'Serialized force test.',
+              }),
+            },
+          },
+        ],
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const unforcedPromise = POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-1' },
+      request: new Request('http://localhost/api/articles/art-1/summarize', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ force: false }),
+      }),
+      url: new URL('http://localhost/api/articles/art-1/summarize'),
+    } as never);
+
+    await firstEntered;
+
+    const forcedPromise = POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-1' },
+      request: new Request('http://localhost/api/articles/art-1/summarize', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ force: true }),
+      }),
+      url: new URL('http://localhost/api/articles/art-1/summarize'),
+    } as never);
+
+    // Forced request must wait for the unforced flight to settle before invoking fetch again
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    releaseFirst();
+
+    const [unforcedRes, forcedRes] = await Promise.all([
+      unforcedPromise,
+      forcedPromise,
+    ]);
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(unforcedRes.status).toBe(200);
+    expect(forcedRes.status).toBe(200);
+    expect(
+      ((await unforcedRes.json()) as { ai_summary: string }).ai_summary,
+    ).toBe('First unforced summary.');
+    expect(
+      ((await forcedRes.json()) as { ai_summary: string }).ai_summary,
+    ).toBe('Fresh forced regeneration summary.');
+  });
+
+  it('aborts upstream fetch on solo request.signal abort without setting cooldown or clobbering a ready summary, and preserves shared flights when another waiter remains', async () => {
+    const db = await seedProviderAndArticle({ aiEnabled: 'false' });
+    const { AI_PROCESS_JOB_TYPE, getProviderCooldown } =
+      await import('#lib/server/feed/job-queue.ts');
+    const { POST } = await import('./+server');
+
+    // Seed an existing ready summary first
+    mockAnalysisResponse('Existing ready summary before cancel.');
+    const initial = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-1' },
+      request: new Request('http://localhost/api/articles/art-1/summarize', {
+        method: 'POST',
+      }),
+      url: new URL('http://localhost/api/articles/art-1/summarize'),
+    } as never);
+    expect(initial.status).toBe(200);
+
+    // 1. Solo manual request aborted -> aborts upstream fetch signal, no cooldown, preserves ready row
+    let upstreamSignal: AbortSignal | undefined;
+    let markSoloEntered!: () => void;
+    const soloEntered = new Promise<void>((resolve) => {
+      markSoloEntered = resolve;
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((_input: unknown, init?: RequestInit) => {
+        upstreamSignal = init?.signal ?? undefined;
+        markSoloEntered();
+        return new Promise<Response>((_resolve, reject) => {
+          const onAbort = () => {
+            reject(new DOMException('The operation was aborted', 'AbortError'));
+          };
+          if (upstreamSignal?.aborted) {
+            onAbort();
+            return;
+          }
+          upstreamSignal?.addEventListener('abort', onAbort, { once: true });
+        });
+      }),
+    );
+
+    const soloController = new AbortController();
+    const soloPromise = POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-1' },
+      request: new Request('http://localhost/api/articles/art-1/summarize', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ force: true }),
+        signal: soloController.signal,
+      }),
+      url: new URL('http://localhost/api/articles/art-1/summarize'),
+    } as never);
+
+    await soloEntered;
+    expect(upstreamSignal).toBeDefined();
+    expect(upstreamSignal?.aborted).toBe(false);
+
+    soloController.abort();
+    const soloRes = await soloPromise;
+    expect(soloRes.status).toBe(499);
+    expect(upstreamSignal?.aborted).toBe(true);
+    expect(getProviderCooldown(AI_PROCESS_JOB_TYPE, db, Date.now())).toBe(0);
+
+    const preservedMeta = db
+      .prepare(
+        'SELECT summary, analysis_status, analysis_error FROM article_ai_metadata WHERE article_id = ?',
+      )
+      .get('art-1') as {
+      summary: string;
+      analysis_status: string;
+      analysis_error: string;
+    };
+    expect(preservedMeta).toEqual({
+      summary: 'Existing ready summary before cancel.',
+      analysis_status: 'ready',
+      analysis_error: '',
+    });
+
+    // 2. Two coalesced manual requests: aborting one detaches only that caller while the other gets 200 OK
+    let sharedSignal: AbortSignal | undefined;
+    let markSharedEntered!: () => void;
+    const sharedEntered = new Promise<void>((resolve) => {
+      markSharedEntered = resolve;
+    });
+    let releaseShared!: () => void;
+    const sharedGate = new Promise<void>((resolve) => {
+      releaseShared = resolve;
+    });
+
+    const sharedFetchMock = vi.fn(
+      async (_input: unknown, init?: RequestInit) => {
+        sharedSignal = init?.signal ?? undefined;
+        markSharedEntered();
+        await sharedGate;
+        return Response.json({
+          model: 'gpt-4o-mini',
+          usage: {
+            prompt_tokens: 80,
+            completion_tokens: 20,
+            total_tokens: 100,
+          },
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content: JSON.stringify({
+                  summary: 'Completed summary for remaining waiter.',
+                  topics: ['Go'],
+                  entities: [],
+                  contentType: 'analysis',
+                  relevanceScore: 0.9,
+                  noveltyScore: 0.8,
+                  qualityScore: 0.9,
+                  likelyUserInterest: 'high',
+                  signals: [],
+                  explanation: 'Coalesced abort test.',
+                }),
+              },
+            },
+          ],
+        });
+      },
+    );
+    vi.stubGlobal('fetch', sharedFetchMock);
+
+    const waiter1Controller = new AbortController();
+    const waiter2Controller = new AbortController();
+
+    const waiter1Promise = POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-1' },
+      request: new Request('http://localhost/api/articles/art-1/summarize', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ force: true }),
+        signal: waiter1Controller.signal,
+      }),
+      url: new URL('http://localhost/api/articles/art-1/summarize'),
+    } as never);
+
+    await sharedEntered;
+
+    const waiter2Promise = POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-1' },
+      request: new Request('http://localhost/api/articles/art-1/summarize', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ force: false }),
+        signal: waiter2Controller.signal,
+      }),
+      url: new URL('http://localhost/api/articles/art-1/summarize'),
+    } as never);
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    waiter1Controller.abort();
+    const waiter1Res = await waiter1Promise;
+    expect(waiter1Res.status).toBe(499);
+    expect(sharedSignal?.aborted).toBe(false);
+
+    releaseShared();
+    const waiter2Res = await waiter2Promise;
+    expect(sharedFetchMock).toHaveBeenCalledTimes(1);
+    expect(waiter2Res.status).toBe(200);
+    expect(
+      ((await waiter2Res.json()) as { ai_summary: string }).ai_summary,
+    ).toBe('Completed summary for remaining waiter.');
+  });
+
+  it('returns 409 on mid-flight AI config revision change and returns a non-200 error when force: true enters without committing', async () => {
+    const db = await seedProviderAndArticle({ aiEnabled: 'false' });
+    const { advanceAiConfigRevision } =
+      await import('#lib/server/ai/config-revision.ts');
+    const aiRuntime = await import('#lib/server/ai/runtime.ts');
+    const { POST } = await import('./+server');
+
+    // Seed an existing ready summary first
+    mockAnalysisResponse('Stale ready summary that must not be returned.');
+    const initial = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-1' },
+      request: new Request('http://localhost/api/articles/art-1/summarize', {
+        method: 'POST',
+      }),
+      url: new URL('http://localhost/api/articles/art-1/summarize'),
+    } as never);
+    expect(initial.status).toBe(200);
+
+    // 1. Config revision changes mid-flight during force: true regeneration -> 409 with retryable: true
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        advanceAiConfigRevision(Date.now(), db);
+        return Response.json({
+          model: 'gpt-4o-mini',
+          usage: {
+            prompt_tokens: 90,
+            completion_tokens: 25,
+            total_tokens: 115,
+          },
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content: JSON.stringify({
+                  summary: 'Summary from old config revision.',
+                  topics: ['Go'],
+                  entities: [],
+                  contentType: 'analysis',
+                  relevanceScore: 0.9,
+                  noveltyScore: 0.8,
+                  qualityScore: 0.9,
+                  likelyUserInterest: 'high',
+                  signals: [],
+                  explanation: 'Revision drift test.',
+                }),
+              },
+            },
+          ],
+        });
+      }),
+    );
+
+    const driftRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-1' },
+      request: new Request('http://localhost/api/articles/art-1/summarize', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ force: true }),
+      }),
+      url: new URL('http://localhost/api/articles/art-1/summarize'),
+    } as never);
+    expect(driftRes.status).toBe(409);
+    expect(await driftRes.json()).toMatchObject({
+      retryable: true,
+    });
+
+    // 2. Null client with preserveReady: true enters processArticle without committing -> non-200 error
+    vi.spyOn(aiRuntime, 'getManualAiClient').mockResolvedValueOnce(null);
+    const nullClientRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-1' },
+      request: new Request('http://localhost/api/articles/art-1/summarize', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ force: true }),
+      }),
+      url: new URL('http://localhost/api/articles/art-1/summarize'),
+    } as never);
+    expect(nullClientRes.status).toBe(502);
+    const nullClientBody = (await nullClientRes.json()) as {
+      error?: string;
+      ai_summary?: string;
+    };
+    expect(nullClientBody.ai_summary).toBeUndefined();
+    expect(nullClientBody.error).toBeTruthy();
+
+    // Preserved ready summary still intact in DB
+    const stillReady = db
+      .prepare(
+        'SELECT summary, analysis_status FROM article_ai_metadata WHERE article_id = ?',
+      )
+      .get('art-1') as { summary: string; analysis_status: string };
+    expect(stillReady).toEqual({
+      summary: 'Stale ready summary that must not be returned.',
+      analysis_status: 'ready',
+    });
+  });
+
+  it('returns retryable: false for AiTruncationError, AiRefusalError, and permanent SafeFetchError', async () => {
+    await seedProviderAndArticle({ aiEnabled: 'false' });
+    const aiRuntime = await import('#lib/server/ai/runtime.ts');
+    const { AiRefusalError, AiTruncationError } =
+      await import('#lib/server/ai/client.ts');
+    const { SafeFetchError } = await import('#lib/server/network.ts');
+    const { POST } = await import('./+server');
+
+    const permanentErrors = [
+      new AiTruncationError(
+        'AI provider returned truncated JSON at output token limit',
+      ),
+      new AiRefusalError('AI provider refused to summarize this article'),
+      new SafeFetchError(
+        'Private network URLs are not allowed',
+        'private_network',
+      ),
+    ];
+
+    for (const permanentError of permanentErrors) {
+      vi.spyOn(aiRuntime, 'getManualAiClient').mockResolvedValueOnce({
+        analyzeArticleWithMeta: async () => {
+          throw permanentError;
+        },
+        analyzeArticle: async () => {
+          throw permanentError;
+        },
+        completeChat: async () => {
+          throw permanentError;
+        },
+        completeChatWithMeta: async () => {
+          throw permanentError;
+        },
+      });
+
+      const res = await POST({
+        locals: { sessionId: 'sess-1' },
+        params: { id: 'art-1' },
+        request: new Request('http://localhost/api/articles/art-1/summarize', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ force: true }),
+        }),
+        url: new URL('http://localhost/api/articles/art-1/summarize'),
+      } as never);
+
+      expect(res.status).toBe(502);
+      const body = (await res.json()) as {
+        error: string;
+        retryable?: boolean;
+      };
+      expect(body.retryable).toBe(false);
+    }
+
+    // Transient SafeFetchError (dns_failure) remains retryable: true
+    vi.spyOn(aiRuntime, 'getManualAiClient').mockResolvedValueOnce({
+      analyzeArticleWithMeta: async () => {
+        throw new SafeFetchError('Temporary DNS lookup failure', 'dns_failure');
+      },
+      analyzeArticle: async () => {
+        throw new SafeFetchError('Temporary DNS lookup failure', 'dns_failure');
+      },
+      completeChat: async () => {
+        throw new SafeFetchError('Temporary DNS lookup failure', 'dns_failure');
+      },
+      completeChatWithMeta: async () => {
+        throw new SafeFetchError('Temporary DNS lookup failure', 'dns_failure');
+      },
+    });
+
+    const dnsRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-1' },
+      request: new Request('http://localhost/api/articles/art-1/summarize', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ force: true }),
+      }),
+      url: new URL('http://localhost/api/articles/art-1/summarize'),
+    } as never);
+    expect(dnsRes.status).toBe(502);
+    expect(((await dnsRes.json()) as { retryable?: boolean }).retryable).toBe(
+      true,
+    );
   });
 });

@@ -787,6 +787,7 @@ export function createAiClient(config: AiClientConfig) {
 
   async function analyzeArticleWithMeta(
     input: ArticleAnalysisInput,
+    options: { signal?: AbortSignal } = {},
   ): Promise<ArticleAnalysisWithMeta> {
     const analysisMaxTokens = isReasoning
       ? ARTICLE_ANALYSIS_REASONING_MAX_TOKENS
@@ -797,7 +798,7 @@ export function createAiClient(config: AiClientConfig) {
       ARTICLE_ANALYSIS_SYSTEM_PROMPT,
       buildArticleAnalysisPrompt(input),
       analysisMaxTokens,
-      { jsonMode: true },
+      { jsonMode: true, signal: options.signal },
     );
     let parsed: unknown;
     try {
@@ -819,8 +820,9 @@ export function createAiClient(config: AiClientConfig) {
 
   async function analyzeArticle(
     input: ArticleAnalysisInput,
+    options: { signal?: AbortSignal } = {},
   ): Promise<Partial<ArticleScore>> {
-    const result = await analyzeArticleWithMeta(input);
+    const result = await analyzeArticleWithMeta(input, options);
     return result.analysis;
   }
 

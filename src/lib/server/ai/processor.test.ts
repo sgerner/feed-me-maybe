@@ -5356,4 +5356,65 @@ describe('article enrichment', () => {
     expect(afterFinalAttempt.analysis_error).toBe('');
     expect(afterFinalAttempt.processed_at).not.toBeNull();
   });
+
+  it('forwards AbortSignal from processArticle to analyzeArticleWithMeta and preserves ready metadata without marking failed on abort', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES ('feed-abort-test', 'https://abort.example/rss', 'Abort Feed', 1, ?, ?)`,
+    ).run(now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, guid, title, url, summary, content, published_at, fetched_at, updated_at, created_at)
+       VALUES ('art-abort-test', 'feed-abort-test', 'guid-abort-test', 'Abortable Article', 'https://abort.example/post', 'Short summary.', '<p>Readable body text.</p>', ?, ?, ?, ?)`,
+    ).run(now, now, now, now);
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, analysis_error, processed_at, created_at)
+       VALUES ('meta-abort-test', 'art-abort-test', 'Existing ready summary.', 'ready', '', ?, ?)`,
+    ).run(now, now);
+
+    const runtime = await import('./runtime');
+    const { observeAiArticleRun, processArticle } = await import('./processor');
+
+    let receivedSignal: AbortSignal | undefined;
+    const controller = new AbortController();
+    vi.mocked(runtime.getConfiguredAiClient).mockResolvedValueOnce({
+      analyzeArticleWithMeta: async (
+        _input: unknown,
+        options?: { signal?: AbortSignal },
+      ) => {
+        receivedSignal = options?.signal;
+        controller.abort();
+        throw new DOMException('Aborted', 'AbortError');
+      },
+    } as never);
+
+    const observed = await observeAiArticleRun(() =>
+      processArticle('art-abort-test', {
+        force: true,
+        signal: controller.signal,
+      }),
+    );
+
+    expect(receivedSignal).toBe(controller.signal);
+    expect(observed.entered).toBe(true);
+    expect(observed.committed).toBe(false);
+    expect(observed.value).toBeUndefined();
+
+    const row = db
+      .prepare(
+        "SELECT summary, analysis_status, analysis_error FROM article_ai_metadata WHERE article_id = 'art-abort-test'",
+      )
+      .get() as {
+      summary: string;
+      analysis_status: string;
+      analysis_error: string;
+    };
+    expect(row).toEqual({
+      summary: 'Existing ready summary.',
+      analysis_status: 'ready',
+      analysis_error: '',
+    });
+  });
 });
