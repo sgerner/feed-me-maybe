@@ -2045,6 +2045,7 @@ function recoverProcessingJobsInternal(
             `
             UPDATE feeds
             SET last_fetch_status = 'error',
+                last_fetch_at = MAX(COALESCE(last_fetch_at, 0), ?),
                 last_error = ?,
                 error_count = MAX(COALESCE(error_count, 0), 1),
                 poll_suspended_reason = CASE
@@ -2055,12 +2056,13 @@ function recoverProcessingJobsInternal(
                 updated_at = ?
             WHERE id = ?
           `,
-          ).run(errorMessage, now, feedId);
+          ).run(now, errorMessage, now, feedId);
         } else {
           db.prepare(
             `
             UPDATE feeds
             SET last_fetch_status = 'error',
+                last_fetch_at = MAX(COALESCE(last_fetch_at, 0), ?),
                 last_error = ?,
                 error_count = CASE
                   WHEN COALESCE(error_count, 0) = 0 THEN 1
@@ -2082,6 +2084,7 @@ function recoverProcessingJobsInternal(
             WHERE id = ?
           `,
           ).run(
+            now,
             errorMessage,
             shouldIncrementErrorCount,
             shouldIncrementErrorCount,
