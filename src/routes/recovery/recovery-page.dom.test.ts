@@ -4352,4 +4352,142 @@ describe('/recovery +page.svelte restores beyond the 100-item cached slice', () 
       reset: false,
     });
   });
+
+  it('hands off focus from #recovery-offline-refresh-button on silent online and OFFLINE_SYNC_RECONCILED_EVENT refreshes without stealing focus from #recovery-search', async () => {
+    const now = Date.now();
+    const cachedArticle: recoveryClient.RecoveryArticle = {
+      ...makeRecoveryArticle(30, now),
+      id: 'rec-focus-cached',
+      title: 'Cached Focus Story',
+    };
+    const liveArticle: recoveryClient.RecoveryArticle = {
+      ...makeRecoveryArticle(31, now),
+      id: 'rec-focus-live',
+      title: 'Live Focus Story',
+    };
+
+    await cacheArticles('reader', [
+      recoveryClient.toOfflineCacheArticle(cachedArticle, [
+        { id: 'feed-alpha', title: 'Alpha Tech', enabled: true },
+      ]),
+    ]);
+
+    let shouldFail = true;
+    mocks.fetchWithCsrf.mockImplementation(async (url: string) => {
+      if (url.startsWith('/api/article-state/recovery')) {
+        if (shouldFail) {
+          return new Response(JSON.stringify({ error: 'Offline' }), {
+            status: 503,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            articles: [liveArticle],
+            nextCursor: null,
+            reasonCounts: {
+              actionable: 1,
+              all: 1,
+              preference_model: 1,
+              manual_hide: 0,
+              rejected: 0,
+              hide_on_open: 0,
+            },
+            feeds: [
+              {
+                id: 'feed-alpha',
+                title: 'Alpha Tech',
+                enabled: true,
+                count: 1,
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    const target = dom.document.getElementById('app')!;
+
+    // Case 1: online while focused on #recovery-offline-refresh-button moves focus to first live article title
+    (navigator as { onLine: boolean }).onLine = false;
+    mountedInstance = mount(RecoveryPageComponent, { target });
+    await flushUi();
+
+    const refreshBtn1 = target.querySelector(
+      '#recovery-offline-refresh-button',
+    ) as HTMLButtonElement | null;
+    expect(refreshBtn1).not.toBeNull();
+    refreshBtn1!.focus();
+    expect(dom.document.activeElement).toBe(refreshBtn1);
+
+    shouldFail = false;
+    (navigator as { onLine: boolean }).onLine = true;
+    dom.window.dispatchEvent(new dom.Event('online'));
+    await flushUi();
+
+    expect(target.querySelector('[data-offline-banner]')).toBeNull();
+    const liveTitleLink1 = target.querySelector(
+      '#recovery-title-rec-focus-live',
+    ) as HTMLAnchorElement | null;
+    expect(liveTitleLink1).not.toBeNull();
+    expect(dom.document.activeElement).toBe(liveTitleLink1);
+
+    await unmount(mountedInstance);
+    mountedInstance = null;
+
+    // Case 2: OFFLINE_SYNC_RECONCILED_EVENT while focused on #recovery-offline-refresh-button moves focus to first live article title
+    shouldFail = true;
+    (navigator as { onLine: boolean }).onLine = true;
+    mountedInstance = mount(RecoveryPageComponent, { target });
+    await flushUi();
+
+    const refreshBtn2 = target.querySelector(
+      '#recovery-offline-refresh-button',
+    ) as HTMLButtonElement | null;
+    expect(refreshBtn2).not.toBeNull();
+    refreshBtn2!.focus();
+    expect(dom.document.activeElement).toBe(refreshBtn2);
+
+    shouldFail = false;
+    dom.window.dispatchEvent(
+      new dom.CustomEvent(OFFLINE_SYNC_RECONCILED_EVENT, {
+        detail: { scope: 'reader' },
+      }),
+    );
+    await flushUi();
+
+    expect(target.querySelector('[data-offline-banner]')).toBeNull();
+    const liveTitleLink2 = target.querySelector(
+      '#recovery-title-rec-focus-live',
+    ) as HTMLAnchorElement | null;
+    expect(liveTitleLink2).not.toBeNull();
+    expect(dom.document.activeElement).toBe(liveTitleLink2);
+
+    await unmount(mountedInstance);
+    mountedInstance = null;
+
+    // Case 3: online while focused on #recovery-search keeps focus on #recovery-search
+    shouldFail = true;
+    (navigator as { onLine: boolean }).onLine = false;
+    mountedInstance = mount(RecoveryPageComponent, { target });
+    await flushUi();
+
+    expect(target.querySelector('[data-offline-banner]')).not.toBeNull();
+    const searchInput = target.querySelector(
+      '#recovery-search',
+    ) as HTMLInputElement | null;
+    expect(searchInput).not.toBeNull();
+    searchInput!.focus();
+    expect(dom.document.activeElement).toBe(searchInput);
+
+    shouldFail = false;
+    (navigator as { onLine: boolean }).onLine = true;
+    dom.window.dispatchEvent(new dom.Event('online'));
+    await flushUi();
+
+    expect(target.querySelector('[data-offline-banner]')).toBeNull();
+    expect(dom.document.activeElement).toBe(searchInput);
+  });
 });

@@ -146,7 +146,10 @@
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import { registerAuthenticatedServiceWorker } from '#lib/client/pwa.ts';
   import { syncFeeds } from '#lib/feeds.ts';
-  import { parseArticleUpdatedPayload } from '#lib/client/reader-crawl.ts';
+  import {
+    parseArticleUpdatedPayload,
+    type ArticleUpdatedEventDetail,
+  } from '#lib/client/reader-crawl.ts';
   import {
     safeExternalArticleUrl,
     shouldRecordArticleOpen,
@@ -175,6 +178,7 @@
     dismissBlockedOfflineMutations,
     enqueueOfflineMutation,
     getOfflineSyncStatus,
+    getCachedArticleById,
     getCachedArticles,
     getCachedLayoutFeedSummary,
     hasSyntheticOfflineFallback,
@@ -3456,6 +3460,44 @@
         .catch(() => {});
     }
 
+    function reconcileUpgradedOfflineArticle(
+      detail: ArticleUpdatedEventDetail,
+    ) {
+      const scope = userId;
+      const generation = getClearGeneration();
+      if (detail.content) {
+        void getCachedArticleById(scope, detail.articleId)
+          .then((existing) => {
+            if (
+              disposed ||
+              userId !== scope ||
+              getClearGeneration() !== generation
+            ) {
+              return;
+            }
+            if (!existing) {
+              reconcileCachedReaderArticle(detail.articleId);
+              return;
+            }
+            const updated: OfflineArticle = {
+              ...existing,
+              content: detail.content,
+              body_origin: detail.bodyOrigin ?? 'crawled',
+              ...(detail.imageUrl && !existing.image_url
+                ? { image_url: detail.imageUrl }
+                : {}),
+              ...(typeof detail.aiSummary === 'string'
+                ? { ai_summary: detail.aiSummary }
+                : {}),
+            };
+            void cacheArticles(scope, [updated]).catch(() => {});
+          })
+          .catch(() => {});
+        return;
+      }
+      reconcileCachedReaderArticle(detail.articleId);
+    }
+
     function connect() {
       if (disposed || eventSource || !canUseLiveUpdates()) return;
 
@@ -3520,6 +3562,7 @@
           const detail = parseArticleUpdatedPayload(JSON.parse(event.data));
           if (!detail) return;
 
+          let handledUpgradeInReader = false;
           if (
             cachedReader?.open &&
             cachedArticle?.id === detail.articleId &&
@@ -3543,8 +3586,13 @@
               };
               cachedArticle = updatedCached;
               void cacheArticles(userId, [updatedCached]).catch(() => {});
-            } else if (detail.upgraded) {
+              if (detail.upgraded && detail.content) {
+                handledUpgradeInReader = true;
+              }
+            }
+            if (detail.upgraded && !detail.content) {
               reconcileCachedReaderArticle(detail.articleId);
+              handledUpgradeInReader = true;
             }
           }
 
@@ -3552,8 +3600,8 @@
             new CustomEvent('feed-me-maybe:article-updated', { detail }),
           );
 
-          if (detail.upgraded) {
-            scheduleOfflineArticleBodyRefresh(userId);
+          if (detail.upgraded && !handledUpgradeInReader) {
+            reconcileUpgradedOfflineArticle(detail);
           }
         } catch (err) {
           console.error('[sse] Error handling article_updated event:', err);
