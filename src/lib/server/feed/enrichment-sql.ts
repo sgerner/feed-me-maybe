@@ -13,7 +13,6 @@ export type CrawlEligibilitySqlOptions = {
   allowUnauthenticatedReextract?: boolean;
   legacyContentMaxChars?: number;
   authFingerprintExpr?: string;
-  blockSkippedCompleted?: boolean;
   transientFailureNowExpr?: string;
   transientCooldownMs?: number;
 };
@@ -87,17 +86,17 @@ export function sqlArticleNeedsEligibleCrawl(
           AND crawl_latest.status IN ('completed', 'failed')
           AND CASE WHEN json_valid(crawl_latest.payload) = 1
                    THEN json_extract(crawl_latest.payload, '$.articleId') END = +${articleAlias}.id
+          AND (
+            crawl_latest.status = 'failed'
+            OR COALESCE(
+              CASE WHEN json_valid(crawl_latest.result) = 1
+                   THEN json_extract(crawl_latest.result, '$.status') END,
+              ''
+            ) != 'skipped'
+          )
         ORDER BY COALESCE(crawl_latest.completed_at, crawl_latest.created_at) DESC, crawl_latest.rowid DESC
         LIMIT 1
       )
-        AND (
-          crawl_done.status = 'failed'
-          OR COALESCE(
-            CASE WHEN json_valid(crawl_done.result) = 1
-                 THEN json_extract(crawl_done.result, '$.status') END,
-            ''
-          ) != 'skipped'
-        )
         AND TRIM(COALESCE(
           CASE WHEN json_valid(crawl_done.payload) = 1
                THEN json_extract(crawl_done.payload, '$.cssSelector') END,
@@ -201,17 +200,6 @@ export function sqlArticleNeedsEligibleCrawl(
         )
       )`);
 
-  const completedBlocksClause = options.blockSkippedCompleted
-    ? "crawl_done.status = 'completed'"
-    : `(
-          crawl_done.status = 'completed'
-          AND COALESCE(
-            CASE WHEN json_valid(crawl_done.result) = 1
-                 THEN json_extract(crawl_done.result, '$.status') END,
-            ''
-          ) != 'skipped'
-        )`;
-
   const failedBlocksClause = options.transientFailureNowExpr
     ? `(
           crawl_done.status = 'failed'
@@ -260,12 +248,20 @@ export function sqlArticleNeedsEligibleCrawl(
           AND crawl_latest.status IN ('completed', 'failed')
           AND CASE WHEN json_valid(crawl_latest.payload) = 1
                    THEN json_extract(crawl_latest.payload, '$.articleId') END = +${articleAlias}.id
+          AND (
+            crawl_latest.status = 'failed'
+            OR COALESCE(
+              CASE WHEN json_valid(crawl_latest.result) = 1
+                   THEN json_extract(crawl_latest.result, '$.status') END,
+              ''
+            ) != 'skipped'
+          )
         ORDER BY COALESCE(crawl_latest.completed_at, crawl_latest.created_at) DESC, crawl_latest.rowid DESC
         LIMIT 1
       )
         AND (
           ${failedBlocksClause}
-          OR ${completedBlocksClause}
+          OR crawl_done.status = 'completed'
         )
         ${authMatchClause}
         AND TRIM(COALESCE(
@@ -366,8 +362,8 @@ export function sqlAiFailedJobMatchesCurrentRefresh(
   jobAlias: string,
   articleAlias = 'a',
   activeArticleIdExpr = `+${articleAlias}.id`,
+  activeScopeSql = sqlActiveAiModelScope(),
 ): string {
-  const activeScopeSql = sqlActiveAiModelScope();
   return `(
     COALESCE(
       CASE WHEN json_valid(${jobAlias}.result) = 1
@@ -502,8 +498,8 @@ export function sqlArticleReadyRefreshTerminallyFailed(
   articleAlias = 'a',
   metaAlias = 'am',
   activeArticleIdExpr = `+${articleAlias}.id`,
+  activeScopeSql = sqlActiveAiModelScope(),
 ): string {
-  const activeScopeSql = sqlActiveAiModelScope();
   const metaScopeSql = sqlMetadataModelScope(metaAlias);
   return `(
     ${metaAlias}.analysis_status = 'ready'
@@ -529,25 +525,35 @@ export function sqlArticleReadyRefreshTerminallyFailed(
           LIMIT 1
         )
           AND ai_latest_settled.status = 'failed'
-          AND ${sqlAiFailedJobMatchesCurrentRefresh(
-            'ai_latest_settled',
-            articleAlias,
-            activeArticleIdExpr,
-          )}
           AND (
-            COALESCE(
-              CASE WHEN json_valid(ai_latest_settled.result) = 1
-                   THEN json_extract(ai_latest_settled.result, '$.requestIdentity') END,
-              0
-            ) IN (1, true)
-            OR COALESCE(
-              CASE WHEN json_valid(ai_latest_settled.result) = 1
-                   THEN json_extract(ai_latest_settled.result, '$.modelScope') END,
-              ''
-            ) != ''
-            OR ${metaScopeSql} = ''
-            OR ${activeScopeSql} = ''
-            OR ${metaScopeSql} = ${activeScopeSql}
+            (
+              ${sqlAiFailedJobMatchesCurrentRefresh(
+                'ai_latest_settled',
+                articleAlias,
+                activeArticleIdExpr,
+                activeScopeSql,
+              )}
+              AND (
+                COALESCE(
+                  CASE WHEN json_valid(ai_latest_settled.result) = 1
+                       THEN json_extract(ai_latest_settled.result, '$.requestIdentity') END,
+                  0
+                ) IN (1, true)
+                OR COALESCE(
+                  CASE WHEN json_valid(ai_latest_settled.result) = 1
+                       THEN json_extract(ai_latest_settled.result, '$.modelScope') END,
+                  ''
+                ) != ''
+                OR ${metaScopeSql} = ''
+                OR ${activeScopeSql} = ''
+                OR ${metaScopeSql} = ${activeScopeSql}
+              )
+            )
+            OR ${sqlAiIdentityUnavailableFailureActive(
+              'ai_latest_settled',
+              articleAlias,
+              activeArticleIdExpr,
+            )}
           )
       )
       OR (
@@ -568,7 +574,7 @@ export function sqlArticleReadyRefreshTerminallyFailed(
   )`;
 }
 
-function sqlArticleHasRecentStaleAiUpgrade(
+export function sqlArticleHasRecentStaleAiUpgrade(
   articleAlias = 'a',
   metaAlias = 'am',
   recentCutoffExpr?: string,
@@ -767,11 +773,18 @@ export function sqlArticlePendingAiEnrichment(
             AND (
               (
                 ai_done.status = 'failed'
-                AND ${sqlAiFailedJobMatchesCurrentRefresh(
-                  'ai_done',
-                  articleAlias,
-                  `+${articleAlias}.id`,
-                )}
+                AND (
+                  ${sqlAiFailedJobMatchesCurrentRefresh(
+                    'ai_done',
+                    articleAlias,
+                    `+${articleAlias}.id`,
+                  )}
+                  OR ${sqlAiIdentityUnavailableFailureActive(
+                    'ai_done',
+                    articleAlias,
+                    `+${articleAlias}.id`,
+                  )}
+                )
               )
               OR (
                 ai_done.status = 'completed'
@@ -872,11 +885,18 @@ export function sqlArticleAiWaveHeld(
               AND (
                 (
                   ai_done.status = 'failed'
-                  AND ${sqlAiFailedJobMatchesCurrentRefresh(
-                    'ai_done',
-                    articleAlias,
-                    activeArticleIdExpr,
-                  )}
+                  AND (
+                    ${sqlAiFailedJobMatchesCurrentRefresh(
+                      'ai_done',
+                      articleAlias,
+                      activeArticleIdExpr,
+                    )}
+                    OR ${sqlAiIdentityUnavailableFailureActive(
+                      'ai_done',
+                      articleAlias,
+                      activeArticleIdExpr,
+                    )}
+                  )
                 )
                 OR (
                   ai_done.status = 'completed'
@@ -902,6 +922,7 @@ export function sqlArticleAiWaveHeld(
 export function sqlHasPermanentTruncationFailure(
   articleAlias = 'a',
   metaAlias = 'am',
+  activeScopeSql = sqlActiveAiModelScope(),
 ): string {
   return `(
     (
@@ -911,6 +932,7 @@ export function sqlHasPermanentTruncationFailure(
           articleAlias,
           metaAlias,
           `+${articleAlias}.id`,
+          activeScopeSql,
         )}
       )
       AND (
@@ -930,6 +952,7 @@ export function sqlHasPermanentTruncationFailure(
             'trunc',
             articleAlias,
             `+${articleAlias}.id`,
+            activeScopeSql,
           )}
         )
         AND (

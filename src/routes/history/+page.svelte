@@ -34,10 +34,15 @@
     shouldIgnoreStaleOfflineFallback,
     type OfflineArticle,
   } from '#lib/offline/index.ts';
-  import { addToast } from '#lib/stores/toast.svelte.ts';
+  import {
+    addToast,
+    getToasts,
+    removeToast,
+  } from '#lib/stores/toast.svelte.ts';
   import {
     createFocusGuard,
     findElementById,
+    focusContentElement,
     handoffFocus,
     runWithFocusHandoff,
   } from '#lib/utils/focus.ts';
@@ -80,6 +85,7 @@
       readAfter?: number;
       readBefore?: number;
       invalidCustomRange?: boolean;
+      incompleteCustomRange?: boolean;
     };
   } = $props();
 
@@ -125,15 +131,17 @@
   let privateDataCleared = $state(false);
   let lastLoadedArticles: HistoryArticle[] | null = null;
   let lastFilterSignature = '';
-  let didInitialFallbackPass = false;
   let historyHydrationSeq = 0;
   const reconciledRemovedIds = new SvelteSet<string>();
+
+  const OFFLINE_SHELF_TOAST = 'Showing your saved offline reading shelf';
 
   let isOffline = $state(
     typeof navigator !== 'undefined' && navigator.onLine === false,
   );
   let confirmingClear = $state(false);
   let clearingHistory = $state(false);
+  let historyRootEl = $state<HTMLDivElement | null>(null);
   let clearButtonEl = $state<HTMLButtonElement | null>(null);
   let clearConfirmDialogEl = $state<HTMLDivElement | null>(null);
   let searchReadLinkEl = $state<HTMLAnchorElement | null>(null);
@@ -215,6 +223,11 @@
       customToInput.length > 0 &&
       customFromInput > customToInput,
   );
+  const customRangeIncomplete = $derived(
+    currentRange === 'custom' &&
+      customFromInput.length === 0 &&
+      customToInput.length === 0,
+  );
 
   const resolvedClientBounds = $derived.by(() =>
     resolveHistoryDateBounds({
@@ -244,10 +257,11 @@
   const hasScopeFilters = $derived(
     currentFeedId.length > 0 ||
       currentCategory.length > 0 ||
-      currentRange !== 'all',
+      effectiveReadAfter !== undefined ||
+      effectiveReadBefore !== undefined,
   );
   const hasActiveFilters = $derived(
-    hasScopeFilters || currentSort !== 'newest',
+    hasScopeFilters || currentRange !== 'all' || currentSort !== 'newest',
   );
   const filterSignature = $derived(
     `${currentFeedId}:${currentCategory}:${currentRange}:${currentFrom}:${currentTo}:${currentSort}`,
@@ -329,8 +343,61 @@
     clearingHistory ||
       isOffline ||
       (isFallbackData && !hasLiveHistorySnapshot) ||
-      historyCount === 0,
+      historyCount === 0 ||
+      customRangeInvalid ||
+      customRangeIncomplete ||
+      Boolean(data.invalidCustomRange) ||
+      resolvedClientBounds.invalidCustomRange ||
+      resolvedClientBounds.incompleteCustomRange,
   );
+
+  function formatScopeDate(isoDate: string): string {
+    const clean = sanitizeHistoryDateInput(isoDate);
+    if (!clean) return '';
+    const [yearStr, monthStr, dayStr] = clean.split('-');
+    const date = new Date(
+      Date.UTC(Number(yearStr), Number(monthStr) - 1, Number(dayStr)),
+    );
+    return new Intl.DateTimeFormat('en-US', {
+      month: 'short',
+      day: 'numeric',
+      year: 'numeric',
+      timeZone: 'UTC',
+    }).format(date);
+  }
+
+  const activeClearScopeItems = $derived.by(() => {
+    const items: string[] = [];
+    if (currentFeedId) {
+      const feedLabel =
+        feedOptions.find((feed) => feed.id === currentFeedId)?.title ||
+        currentFeedId;
+      items.push(feedLabel);
+    }
+    if (currentCategory) {
+      items.push(currentCategory);
+    }
+    if (effectiveReadAfter !== undefined || effectiveReadBefore !== undefined) {
+      if (currentRange === 'today') {
+        items.push('Today');
+      } else if (currentRange === '7d') {
+        items.push('Last 7 days');
+      } else if (currentRange === '30d') {
+        items.push('Last 30 days');
+      } else if (currentRange === 'custom') {
+        const fromLabel = formatScopeDate(currentFrom);
+        const toLabel = formatScopeDate(currentTo);
+        if (fromLabel && toLabel) {
+          items.push(`${fromLabel} to ${toLabel}`);
+        } else if (fromLabel) {
+          items.push(`From ${fromLabel}`);
+        } else if (toLabel) {
+          items.push(`Through ${toLabel}`);
+        }
+      }
+    }
+    return items;
+  });
 
   const loadMoreSearchParams = $derived.by(() => {
     const params: Record<string, string> = {
@@ -371,6 +438,9 @@
   function filterAndSortOfflineHistory(
     items: HistoryArticle[],
   ): HistoryArticle[] {
+    if (resolvedClientBounds.invalidCustomRange || data.invalidCustomRange) {
+      return [];
+    }
     const categoryKey = normalizeCategoryKey(currentCategory);
     const filtered = items.filter((article) => {
       if (currentFeedId && article.feed_id !== currentFeedId) return false;
@@ -398,6 +468,21 @@
     });
   }
 
+  function showOfflineShelfToast(): void {
+    if (getToasts().some((toast) => toast.message === OFFLINE_SHELF_TOAST)) {
+      return;
+    }
+    addToast(OFFLINE_SHELF_TOAST, 'info');
+  }
+
+  function clearOfflineShelfToast(): void {
+    for (const toast of getToasts()) {
+      if (toast.message === OFFLINE_SHELF_TOAST) {
+        removeToast(toast.id);
+      }
+    }
+  }
+
   function rehydrateCachedHistory(scope: string): void {
     const seq = ++historyHydrationSeq;
     void getCachedHistoryArticles(scope, 50)
@@ -412,6 +497,9 @@
         const filtered = filterAndSortOfflineHistory(cached);
         articles = filtered;
         baseHistoryCount = filtered.length;
+        if (filtered.length > 0 && (isFallbackData || isOffline)) {
+          showOfflineShelfToast();
+        }
       })
       .catch(() => undefined);
   }
@@ -471,7 +559,6 @@
     if (!isFallbackData) {
       privateDataCleared = false;
       historyHydrationSeq += 1;
-      didInitialFallbackPass = false;
       const nextRevision = data.snapshotRevision;
       if (
         viewChanged ||
@@ -508,21 +595,46 @@
     }
 
     resetSnapshotState();
-    if ((didInitialFallbackPass || viewChanged) && !privateDataCleared) {
+    if (!privateDataCleared) {
       rehydrateCachedHistory(offlineScope);
     }
-    didInitialFallbackPass = true;
   });
 
   $effect(() =>
     subscribePrivateDataCleared(() => {
       privateDataCleared = true;
       historyHydrationSeq += 1;
-      didInitialFallbackPass = false;
       resetSnapshotState({ clearLastLoaded: true });
       confirmingClear = false;
+      clearOfflineShelfToast();
     }),
   );
+
+  $effect(() => {
+    if (
+      typeof window === 'undefined' ||
+      privateDataCleared ||
+      !isFallbackData ||
+      hasLiveHistorySnapshot
+    ) {
+      return;
+    }
+
+    const scope = offlineScope;
+    const onOfflineArticlesChanged = () => {
+      rehydrateCachedHistory(scope);
+    };
+    window.addEventListener(
+      OFFLINE_ARTICLES_CHANGED_EVENT,
+      onOfflineArticlesChanged,
+    );
+    return () => {
+      window.removeEventListener(
+        OFFLINE_ARTICLES_CHANGED_EVENT,
+        onOfflineArticlesChanged,
+      );
+    };
+  });
 
   $effect(() => {
     if (
@@ -630,6 +742,8 @@
     if (nextRange !== 'custom') {
       customFromInput = '';
       customToInput = '';
+    } else if (!customFromInput && !customToInput) {
+      confirmingClear = false;
     }
     navigateWithFilters({
       range: nextRange,
@@ -648,7 +762,11 @@
     const nextFrom = field === 'from' ? clean : customFromInput;
     const nextTo = field === 'to' ? clean : customToInput;
     if (nextFrom && nextTo && nextFrom > nextTo) {
+      confirmingClear = false;
       return;
+    }
+    if (!nextFrom && !nextTo) {
+      confirmingClear = false;
     }
     navigateWithFilters({
       range: 'custom',
@@ -707,7 +825,7 @@
   async function confirmClearHistory(
     triggerEl?: HTMLButtonElement | null,
   ): Promise<void> {
-    if (clearingHistory || isOffline) return;
+    if (isClearDisabled) return;
     const focusGuard = createFocusGuard([
       triggerEl,
       clearButtonEl,
@@ -715,27 +833,32 @@
     ]);
     clearingHistory = true;
 
-    const clearScope: {
+    const clearFilters: {
       feedId?: string;
       category?: string;
       readAfter?: number;
       readBefore?: number;
     } = {};
-    if (currentFeedId) clearScope.feedId = currentFeedId;
-    if (currentCategory) clearScope.category = currentCategory;
+    if (currentFeedId) clearFilters.feedId = currentFeedId;
+    if (currentCategory) clearFilters.category = currentCategory;
     if (effectiveReadAfter !== undefined) {
-      clearScope.readAfter = effectiveReadAfter;
+      clearFilters.readAfter = effectiveReadAfter;
     }
     if (effectiveReadBefore !== undefined) {
-      clearScope.readBefore = effectiveReadBefore;
+      clearFilters.readBefore = effectiveReadBefore;
     }
+
+    const clearPayload = {
+      scope: hasScopeFilters ? ('filtered' as const) : ('all' as const),
+      ...clearFilters,
+    };
 
     let clearedOk = false;
     try {
       const response = await fetchWithCsrf('/api/history/clear', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(clearScope),
+        body: JSON.stringify(clearPayload),
       });
       const result = (await response.json().catch(() => ({}))) as {
         success?: boolean;
@@ -758,7 +881,7 @@
       const cleared = Number(result.cleared ?? 0);
       const preservedSaved = Number(result.preservedSaved ?? 0);
 
-      await clearCachedHistoryArticles(offlineScope, clearScope).catch(
+      await clearCachedHistoryArticles(offlineScope, clearFilters).catch(
         () => undefined,
       );
 
@@ -807,10 +930,29 @@
       } catch {
         // Keep optimistic cleared state if background refresh fails.
       }
-      await handoffFocus(getClearHistoryFallbackTargets(), {
-        guard: focusGuard,
-        flush: tick,
-      });
+      await tick();
+      if (focusGuard.shouldRestore()) {
+        if (clearButtonEl && !clearButtonEl.disabled) {
+          clearButtonEl.focus({ preventScroll: true });
+        } else {
+          const emptyStateRegion = historyRootEl?.querySelector<HTMLElement>(
+            '.stream-focus-region[role="region"]',
+          );
+          if (emptyStateRegion && focusContentElement(emptyStateRegion)) {
+            // Focus moved to the empty-state region.
+          } else {
+            const headerHeading =
+              historyRootEl?.querySelector<HTMLElement>('h1');
+            if (headerHeading && focusContentElement(headerHeading)) {
+              // Focus moved to the History heading.
+            } else {
+              await handoffFocus(getClearHistoryFallbackTargets(), {
+                guard: focusGuard,
+              });
+            }
+          }
+        }
+      }
     }
   }
 </script>
@@ -823,7 +965,7 @@
   />
 </svelte:head>
 
-<div class="mx-auto max-w-7xl">
+<div class="mx-auto max-w-7xl" bind:this={historyRootEl}>
   <StreamHeader
     eyebrow="Reading history"
     title="History"
@@ -870,16 +1012,41 @@
     {/snippet}
   </StreamHeader>
 
+  {#snippet clearScopeDetails()}
+    <div
+      class="flex flex-wrap items-center gap-1.5 text-xs text-surface-300"
+      data-history-clear-scope
+    >
+      <span class="font-medium text-surface-300">Scope:</span>
+      {#each activeClearScopeItems as item, index (item)}
+        {#if index > 0}
+          <span aria-hidden="true" class="text-surface-400">·</span>
+        {/if}
+        <span
+          class="inline-flex items-center rounded-full border border-surface-500/40 bg-surface-800/70 px-2.5 py-0.5 text-xs font-medium text-surface-100"
+        >
+          {item}
+        </span>
+      {/each}
+    </div>
+  {/snippet}
+
   {#if confirmingClear}
     <FeedConfirmDialog
       bind:element={clearConfirmDialogEl}
       idPrefix="history-clear-confirm"
       heading={hasScopeFilters
         ? 'Clear filtered reading history?'
-        : 'Clear reading history?'}
+        : 'Clear all reading history?'}
       description={hasScopeFilters
-        ? 'Remove matching read stories from your reading history? Saved stories stay intact in History and Saved.'
-        : 'Remove all read stories from your reading history? Saved stories stay intact in History and Saved.'}
+        ? `Remove ${historyCount} matching read ${historyCount === 1 ? 'story' : 'stories'} from your reading history? Saved stories stay intact in History and Saved.`
+        : `Remove all ${historyCount} read ${historyCount === 1 ? 'story' : 'stories'} from your reading history? Saved stories stay intact in History and Saved.`}
+      details={hasScopeFilters && activeClearScopeItems.length > 0
+        ? clearScopeDetails
+        : undefined}
+      warning={hasScopeFilters
+        ? ''
+        : 'No filters are active — this clears all non-saved reading history across every feed and date range.'}
       confirmLabel="Clear history"
       busyLabel="Clearing…"
       tone="danger"
@@ -1006,6 +1173,14 @@
             <span class="text-xs text-error-300" role="alert">
               Start date must be on or before end date.
             </span>
+          {:else if customRangeIncomplete}
+            <span
+              class="text-xs text-surface-300"
+              role="status"
+              data-history-custom-range-hint
+            >
+              Choose a From or To date to filter and clear a custom range.
+            </span>
           {/if}
         </div>
       {/if}
@@ -1021,16 +1196,21 @@
       initialNextCursor={activeNextCursor}
       totalPages={activeTotalPages}
       historyOnly
+      allowOfflineFallback={false}
       hasLiveSnapshot={hasLiveHistorySnapshot}
       isOfflineFallback={isFallbackData && !hasLiveHistorySnapshot}
       onSnapshotCountDelta={applySnapshotCountDelta}
       {loadMoreSearchParams}
-      emptyTitle={hasScopeFilters
-        ? 'No matching reading history'
-        : 'No reading history yet'}
-      emptyMessage={hasScopeFilters
-        ? 'Try widening your date range or resetting the active filters.'
-        : 'Stories you open or mark as read appear here from newest to oldest.'}
+      emptyTitle={customRangeInvalid || data.invalidCustomRange
+        ? 'Invalid custom date range'
+        : hasScopeFilters
+          ? 'No matching reading history'
+          : 'No reading history yet'}
+      emptyMessage={customRangeInvalid || data.invalidCustomRange
+        ? 'Start date must be on or before end date. Adjust the custom dates or reset filters.'
+        : hasScopeFilters
+          ? 'Try widening your date range or resetting the active filters.'
+          : 'Stories you open or mark as read appear here from newest to oldest.'}
       emptyCtaHref={null}
     />
   {/key}

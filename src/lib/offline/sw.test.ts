@@ -122,9 +122,36 @@ vi.mock('./db', async (importOriginal) => {
     normalizeOfflineScope: (scope: string) => scope.trim(),
     scopedKey: (scope: string, id: string) => `${scope}\u0000${id}`,
     getMetaValue: vi.fn(async (key: string) => workerMocks.meta.get(key)),
+    getMetaValues: vi.fn(
+      async (keys: readonly string[]) =>
+        new Map(keys.map((key) => [key, workerMocks.meta.get(key)])),
+    ),
     putMetaValue: vi.fn(async (key: string, value: string | number) => {
       workerMocks.meta.set(key, value);
     }),
+    putMetaValues: vi.fn(
+      async (entries: ReadonlyArray<readonly [string, string | number]>) => {
+        for (const [key, value] of entries) workerMocks.meta.set(key, value);
+      },
+    ),
+    updateMetaValues: vi.fn(
+      async <T>(
+        readKeys: readonly string[],
+        compute: (values: ReadonlyMap<string, string | number | undefined>) => {
+          writes?: ReadonlyArray<readonly [string, string | number]>;
+          result: T;
+        },
+      ) => {
+        const snapshot = new Map(
+          readKeys.map((key) => [key, workerMocks.meta.get(key)]),
+        );
+        const { writes, result } = compute(snapshot);
+        if (writes) {
+          for (const [key, value] of writes) workerMocks.meta.set(key, value);
+        }
+        return result;
+      },
+    ),
     clearOfflineStores: vi.fn(async () => {
       workerMocks.meta.clear();
       for (const store of workerMocks.stores.values()) store.clear();
@@ -1021,5 +1048,176 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
       nodes: Array<{ type: string; data?: unknown[] } | null>;
     };
     expect(recoverySkipJson.nodes[1]).toEqual({ type: 'skip' });
+  });
+
+  it('aborts a hanging /__data.json fetch after 10s timeout and returns synthetic offline devalue envelope', async () => {
+    vi.useFakeTimers();
+    try {
+      workerMocks.meta.set('active-scope', 'admin');
+      const dataRoute = workerMocks.routes.find((route) =>
+        route.match({
+          request: new Request('https://reader.example.com/search/__data.json'),
+          url: new URL('https://reader.example.com/search/__data.json'),
+        }),
+      );
+      expect(dataRoute).toBeDefined();
+      const runDataHandler = dataRoute!.handler as (ctx: {
+        request: Request;
+        url: URL;
+      }) => Promise<Response>;
+
+      let capturedSignal: AbortSignal | undefined;
+      const fetchSpy = vi
+        .spyOn(globalThis, 'fetch')
+        .mockImplementation((_input, init) => {
+          capturedSignal = init?.signal ?? undefined;
+          return new Promise<Response>((_resolve, reject) => {
+            capturedSignal?.addEventListener(
+              'abort',
+              () => reject(capturedSignal?.reason ?? new Error('aborted')),
+              { once: true },
+            );
+          });
+        });
+
+      const url = new URL(
+        'https://reader.example.com/search/__data.json?x-sveltekit-invalidated=11',
+      );
+      const responsePromise = runDataHandler({
+        request: new Request(url),
+        url,
+      });
+
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(capturedSignal).toBeDefined();
+      expect(capturedSignal!.aborted).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(10_000);
+      const response = await responsePromise;
+
+      expect(capturedSignal!.aborted).toBe(true);
+      expect(response.status).toBe(200);
+      expect(response.headers.get('Content-Type')).toBe('application/json');
+      const payload = (await response.json()) as {
+        type: string;
+        nodes: Array<{ type: string; data?: unknown[] } | null>;
+      };
+      expect(payload.type).toBe('data');
+      expect(devalue.unflatten(payload.nodes[0]!.data!)).toMatchObject({
+        userId: 'admin',
+        sessionId: 'offline',
+        offlineFallback: true,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('preserves cached reading checkpoint columns and readingCheckpoint node on /articles/[id]/__data.json', async () => {
+    const cachedWithCheckpoint: OfflineArticle = {
+      id: 'art-checkpoint',
+      url: 'https://example.com/art-checkpoint',
+      title: 'Longform Checkpoint Story',
+      content: '<p>Full body</p>',
+      body_origin: 'crawled',
+      feed_id: 'feed-1',
+      feed_title: 'Systems Weekly',
+      read: false,
+      saved: true,
+      hidden: false,
+      hide_reason: null,
+      thumbs_up: false,
+      thumbs_down: false,
+      ai_summary: 'Cached article summary',
+      archive_url: 'https://example.com/archive/art-checkpoint',
+      reading_progress_ratio: 0.6345,
+      reading_checkpoint_heading_id: 'deep-dive',
+      reading_checkpoint_heading_text: 'Deep dive',
+      reading_checkpoint_updated_at: 1700001234567,
+    };
+
+    const response = buildOfflineSvelteKitDataResponse(
+      new URL(
+        'https://reader.example.com/articles/art-checkpoint/__data.json?from=%2Fsaved&x-sveltekit-invalidated=01',
+      ),
+      {
+        scope: 'admin',
+        cachedArticle: cachedWithCheckpoint,
+      },
+    );
+    expect(response).not.toBeNull();
+    const payload = (await response!.json()) as {
+      nodes: Array<{ type: string; data?: unknown[] } | null>;
+    };
+    const pageData = devalue.unflatten(payload.nodes[1]!.data!) as Record<
+      string,
+      unknown
+    >;
+
+    expect(pageData.article).toMatchObject({
+      id: 'art-checkpoint',
+      ai_summary: 'Cached article summary',
+      archive_url: 'https://example.com/archive/art-checkpoint',
+      reading_progress_ratio: 0.6345,
+      reading_checkpoint_heading_id: 'deep-dive',
+      reading_checkpoint_heading_text: 'Deep dive',
+      reading_checkpoint_updated_at: 1700001234567,
+    });
+    expect(pageData.readingCheckpoint).toEqual({
+      ratio: 0.6345,
+      headingId: 'deep-dive',
+      headingText: 'Deep dive',
+      updatedAt: 1700001234567,
+    });
+
+    // Without a finite reading_progress_ratio, checkpoint columns are null and readingCheckpoint is omitted
+    const withoutCheckpointResponse = buildOfflineSvelteKitDataResponse(
+      new URL(
+        'https://reader.example.com/articles/art-no-cp/__data.json?x-sveltekit-invalidated=01',
+      ),
+      {
+        scope: 'admin',
+        cachedArticle: {
+          ...cachedWithCheckpoint,
+          id: 'art-no-cp',
+          reading_progress_ratio: null,
+          reading_checkpoint_heading_id: null,
+          reading_checkpoint_heading_text: null,
+          reading_checkpoint_updated_at: null,
+        },
+      },
+    );
+    const withoutCheckpointPayload =
+      (await withoutCheckpointResponse!.json()) as {
+        nodes: Array<{ type: string; data?: unknown[] } | null>;
+      };
+    const withoutCheckpointData = devalue.unflatten(
+      withoutCheckpointPayload.nodes[1]!.data!,
+    ) as Record<string, unknown>;
+    expect(withoutCheckpointData.article).toMatchObject({
+      reading_progress_ratio: null,
+      reading_checkpoint_heading_id: null,
+      reading_checkpoint_heading_text: null,
+      reading_checkpoint_updated_at: null,
+    });
+    expect('readingCheckpoint' in withoutCheckpointData).toBe(false);
+  });
+
+  it('registers feed-me-maybe-article-images-v1 with maxEntries 150, 30-day maxAgeSeconds, and purgeOnQuotaError', () => {
+    const imageCacheConfig = workerMocks.cacheFirstConfigs.find(
+      (config) => config.cacheName === 'feed-me-maybe-article-images-v1',
+    );
+    expect(imageCacheConfig).toBeDefined();
+    const plugins = imageCacheConfig?.plugins as Array<{
+      options?: Record<string, unknown>;
+    }>;
+    const expirationPlugin = plugins.find(
+      (plugin) => plugin.options && 'maxEntries' in plugin.options,
+    );
+    expect(expirationPlugin?.options).toEqual({
+      maxEntries: 150,
+      maxAgeSeconds: 30 * 24 * 60 * 60,
+      purgeOnQuotaError: true,
+    });
   });
 });

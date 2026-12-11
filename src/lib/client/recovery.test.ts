@@ -961,4 +961,69 @@ describe('recovery client helpers', () => {
     expect(hiddenEmptyState.showResetFilters).toBe(true);
     expect(hiddenEmptyState.heading).toBe('No matching recovery articles');
   });
+
+  it('round-trips matchedFeatures for preference_model articles and clears them for non-preference_model rows', () => {
+    const matchedFeatures = [
+      {
+        id: 'pref-1',
+        type: 'topic',
+        label: 'topic:crypto',
+        contribution: -1.5,
+        active: true,
+      },
+    ];
+
+    const cachedAutoHidden: RecoveryCachedArticle = {
+      id: 'rec-auto-1',
+      url: 'https://example.com/rec-auto-1',
+      title: 'Auto-Hidden Recovery Story',
+      feed_id: 'feed-alpha',
+      feed_title: 'Alpha Feed',
+      read: false,
+      saved: false,
+      hidden: true,
+      rejected: false,
+      thumbs_down: false,
+      hide_reason: 'preference_model',
+      matched_features: matchedFeatures,
+      state_changed_at: 2_000,
+    };
+
+    const recoveryItem = mapCachedToRecoveryArticle(cachedAutoHidden);
+    expect(recoveryItem.hideReason).toBe('preference_model');
+    expect(recoveryItem.matchedFeatures).toEqual(matchedFeatures);
+
+    const roundTripped = toOfflineCacheArticle(recoveryItem);
+    expect(roundTripped.hide_reason).toBe('preference_model');
+    expect(roundTripped.matched_features).toEqual(matchedFeatures);
+
+    // Non-preference_model cached item must not expose matchedFeatures
+    const cachedManual: RecoveryCachedArticle = {
+      ...cachedAutoHidden,
+      id: 'rec-manual-1',
+      hide_reason: 'manual_hide',
+    };
+    const manualRecovery = mapCachedToRecoveryArticle(cachedManual);
+    expect(manualRecovery.hideReason).toBe('manual_hide');
+    expect(manualRecovery.matchedFeatures).toBeUndefined();
+
+    // Converting a restored or rejected RecoveryArticle clears stale cached matched_features
+    const restoredCached = toOfflineCacheArticle({
+      ...recoveryItem,
+      hidden: false,
+      hideReason: undefined,
+      matchedFeatures: undefined,
+    });
+    expect(restoredCached.hide_reason).toBeNull();
+    expect(restoredCached.matched_features).toBeUndefined();
+
+    const rejectedCached = toOfflineCacheArticle({
+      ...recoveryItem,
+      rejected: true,
+      thumbsDown: true,
+      hideReason: 'rejected',
+    });
+    expect(rejectedCached.hide_reason).toBe('rejected');
+    expect(rejectedCached.matched_features).toBeUndefined();
+  });
 });

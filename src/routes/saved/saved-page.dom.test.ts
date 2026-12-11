@@ -1,12 +1,13 @@
-import { flushSync, mount, unmount } from 'svelte';
+import { flushSync, mount, tick, unmount } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setupDomTestEnv, type DomTestEnv } from '#lib/test-utils/dom.ts';
 import type { OfflineArticle } from '#lib/offline/index.ts';
+import { SESSION_FEED_TOKEN_STORAGE_KEY } from '#lib/syndication.ts';
 
 const memory = vi.hoisted(() => {
   const stores = new Map<string, Map<string, unknown>>();
   const meta = new Map<string, string | number>();
-  const keyFor = (record: unknown) => {
+  const keyFor = (_store: string, record: unknown) => {
     const value = record as { key?: string; id?: string };
     return value.key ?? value.id ?? '';
   };
@@ -30,8 +31,30 @@ const memory = vi.hoisted(() => {
     async getMetaValue(key: string) {
       return meta.get(key);
     },
+    async getMetaValues(keys: readonly string[]) {
+      return new Map(keys.map((key) => [key, meta.get(key)]));
+    },
     async putMetaValue(key: string, value: string | number) {
       meta.set(key, value);
+    },
+    async putMetaValues(
+      entries: ReadonlyArray<readonly [string, string | number]>,
+    ) {
+      for (const [key, value] of entries) meta.set(key, value);
+    },
+    async updateMetaValues<T>(
+      readKeys: readonly string[],
+      compute: (values: ReadonlyMap<string, string | number | undefined>) => {
+        writes?: ReadonlyArray<readonly [string, string | number]>;
+        result: T;
+      },
+    ) {
+      const snapshot = new Map(readKeys.map((key) => [key, meta.get(key)]));
+      const { writes, result } = compute(snapshot);
+      if (writes) {
+        for (const [key, value] of writes) meta.set(key, value);
+      }
+      return result;
     },
     async clearOfflineStores() {
       for (const records of stores.values()) records.clear();
@@ -39,12 +62,12 @@ const memory = vi.hoisted(() => {
     },
     async putRecords(name: string, records: unknown[]) {
       const store = stores.get(name)!;
-      for (const record of records) store.set(keyFor(record), record);
+      for (const record of records) store.set(keyFor(name, record), record);
     },
     async replaceRecords(name: string, records: unknown[], removed: string[]) {
       const store = stores.get(name)!;
       for (const key of removed) store.delete(key);
-      for (const record of records) store.set(keyFor(record), record);
+      for (const record of records) store.set(keyFor(name, record), record);
     },
     async commitOutboxBatch(
       records: unknown[],
@@ -54,7 +77,7 @@ const memory = vi.hoisted(() => {
     ) {
       const store = stores.get('outbox')!;
       for (const key of removed) store.delete(key);
-      for (const record of records) store.set(keyFor(record), record);
+      for (const record of records) store.set(keyFor('outbox', record), record);
       meta.set(sequenceKey, nextSequence);
     },
     async settleOutboxReplay() {},
@@ -102,51 +125,96 @@ vi.mock('#lib/offline/db.ts', async (importOriginal) => {
     withQuotaRecovery: actual.withQuotaRecovery,
   });
 });
+vi.mock('#lib/offline/db', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('#lib/offline/db.ts')>();
+  return Object.assign(memory, {
+    MAX_QUOTA_EVICTION_PASSES: actual.MAX_QUOTA_EVICTION_PASSES,
+    isQuotaExceededError: actual.isQuotaExceededError,
+    withQuotaRecovery: actual.withQuotaRecovery,
+  });
+});
 
+import {
+  activateOfflineUser,
+  cacheArticles,
+  enqueueOfflineMutation,
+  OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
+  SAVED_FEED_TOKEN_CALLOUT_DISMISSED_STORAGE_KEY,
+} from '#lib/offline/index.ts';
 import SavedPage from './+page.svelte';
 
-function createStorageMock(): Storage {
-  const store = new Map<string, string>();
+class MemoryStorage implements Storage {
+  private entries = new Map<string, string>();
+
+  get length(): number {
+    return this.entries.size;
+  }
+
+  clear(): void {
+    this.entries.clear();
+  }
+
+  getItem(key: string): string | null {
+    return this.entries.has(key) ? this.entries.get(key)! : null;
+  }
+
+  key(index: number): string | null {
+    return [...this.entries.keys()][index] ?? null;
+  }
+
+  removeItem(key: string): void {
+    this.entries.delete(key);
+  }
+
+  setItem(key: string, value: string): void {
+    this.entries.set(key, String(value));
+  }
+}
+
+function makeSavedArticle(
+  id: string,
+  overrides: Partial<OfflineArticle> = {},
+): OfflineArticle {
   return {
-    get length() {
-      return store.size;
-    },
-    clear() {
-      store.clear();
-    },
-    getItem(key: string) {
-      return store.get(key) ?? null;
-    },
-    key(index: number) {
-      return [...store.keys()][index] ?? null;
-    },
-    removeItem(key: string) {
-      store.delete(key);
-    },
-    setItem(key: string, value: string) {
-      store.set(key, String(value));
-    },
+    id,
+    feed_id: 'feed-1',
+    feed_title: 'Systems Weekly',
+    url: `https://example.com/${id}`,
+    title: `Article ${id}`,
+    summary: `Summary for ${id}`,
+    saved: true,
+    saved_at: 1_710_000_000_000,
+    read: false,
+    hidden: false,
+    published_at: 1_710_000_000_000,
+    fetched_at: 1_710_000_000_000,
+    updated_at: 1_710_000_000_000,
+    ...overrides,
   };
 }
 
-describe('/saved +page.svelte feed token notice focus handoff', () => {
+async function flushMicrotasks(turns = 8): Promise<void> {
+  for (let i = 0; i < turns; i += 1) {
+    await tick();
+    await Promise.resolve();
+  }
+}
+
+describe('/saved page callout dismissal, header feed actions, offline in-progress reconciliation, and focus handoff', () => {
   let env: DomTestEnv;
-  let mainEl: HTMLElement;
-  let mounted: Record<string, unknown> | null = null;
+  let localStorageMock: MemoryStorage;
+  let sessionStorageMock: MemoryStorage;
+  let mounted: ReturnType<typeof mount> | null = null;
 
   beforeEach(() => {
-    memory.reset();
     env = setupDomTestEnv();
-    Object.defineProperty(env.window, 'location', {
-      value: new URL('http://localhost/saved'),
-      configurable: true,
-    });
-    pageState.page.url = new URL('http://localhost/saved');
-    mainEl = env.document.createElement('main');
-    mainEl.id = 'main-content';
-    env.container.appendChild(mainEl);
-    vi.stubGlobal('localStorage', createStorageMock());
-    vi.stubGlobal('sessionStorage', createStorageMock());
+    memory.reset();
+    navMocks.goto.mockReset();
+    csrfMocks.fetchWithCsrf.mockReset();
+    localStorageMock = new MemoryStorage();
+    sessionStorageMock = new MemoryStorage();
+    vi.stubGlobal('localStorage', localStorageMock);
+    vi.stubGlobal('sessionStorage', sessionStorageMock);
     vi.stubGlobal('navigator', { onLine: true });
     vi.stubGlobal(
       'IntersectionObserver',
@@ -156,6 +224,17 @@ describe('/saved +page.svelte feed token notice focus handoff', () => {
         disconnect() {}
       },
     );
+    Object.defineProperty(env.window, 'localStorage', {
+      value: localStorageMock,
+      configurable: true,
+      writable: true,
+    });
+    Object.defineProperty(env.window, 'sessionStorage', {
+      value: sessionStorageMock,
+      configurable: true,
+      writable: true,
+    });
+    pageState.page.url = new URL('http://localhost/saved');
   });
 
   afterEach(async () => {
@@ -168,19 +247,326 @@ describe('/saved +page.svelte feed token notice focus handoff', () => {
     vi.clearAllMocks();
   });
 
-  it('moves focus to the first saved article card link when dismissing the feed token notice', async () => {
-    const firstArticle: OfflineArticle = {
-      id: 'saved-focus-1',
-      url: 'https://example.com/saved-focus-1',
-      title: 'First Saved Story',
-      feed_id: 'feed-1',
-      feed_title: 'Feed One',
-      feed_enabled: true,
-      read: false,
-      saved: true,
-      thumbs_up: false,
-      hidden: false,
+  it('persists feed token callout dismissal across remounts, uses neutral tonal styling, and resets on private data clear', async () => {
+    const baseData = {
+      articles: [makeSavedArticle('a-1')],
+      page: 1,
+      totalPages: 1,
+      totalArticles: 1,
+      initialHasMore: false,
+      nextCursor: null,
+      unreadOnly: false,
+      inProgressOnly: false,
+      sort: 'newest' as const,
+      snapshotAt: 1_710_000_000_000,
     };
+
+    mounted = mount(SavedPage, {
+      target: env.container,
+      props: { data: baseData },
+    });
+    flushSync();
+    await flushMicrotasks();
+
+    const callout = env.container.querySelector(
+      '[data-saved-feed-token-callout]',
+    );
+    expect(callout).not.toBeNull();
+    expect(callout?.className).toContain('border-white/10');
+    expect(callout?.className).not.toContain('border-l-warning-400');
+
+    const builderLink = callout?.querySelector('a');
+    expect(builderLink?.textContent?.trim()).toBe('Open Feed URL Builder');
+    expect(builderLink?.className).toContain('preset-tonal');
+    expect(builderLink?.className).not.toContain('preset-filled-primary-500');
+
+    const dismissButton = callout?.querySelector('button');
+    expect(dismissButton?.textContent?.trim()).toBe('Dismiss');
+    dismissButton?.click();
+    flushSync();
+    await flushMicrotasks();
+
+    expect(
+      env.container.querySelector('[data-saved-feed-token-callout]'),
+    ).toBeNull();
+    expect(
+      localStorageMock.getItem(SAVED_FEED_TOKEN_CALLOUT_DISMISSED_STORAGE_KEY),
+    ).toBe('1');
+
+    // Simulate reload / navigation by unmounting and remounting
+    await unmount(mounted);
+    mounted = null;
+    env.container.innerHTML = '';
+
+    mounted = mount(SavedPage, {
+      target: env.container,
+      props: { data: baseData },
+    });
+    flushSync();
+    await flushMicrotasks();
+
+    expect(
+      env.container.querySelector('[data-saved-feed-token-callout]'),
+    ).toBeNull();
+
+    // Private data clear resets the stored dismissal key and cached feed token
+    sessionStorageMock.setItem(
+      SESSION_FEED_TOKEN_STORAGE_KEY,
+      'fmm_secret_token_123456',
+    );
+    env.window.dispatchEvent(
+      new env.window.Event(OFFLINE_PRIVATE_DATA_CLEARED_EVENT),
+    );
+    flushSync();
+    await flushMicrotasks();
+
+    expect(
+      localStorageMock.getItem(SAVED_FEED_TOKEN_CALLOUT_DISMISSED_STORAGE_KEY),
+    ).toBeNull();
+    expect(
+      env.container.querySelector('[data-saved-feed-token-callout]'),
+    ).not.toBeNull();
+  });
+
+  it('guards against restricted localStorage errors without throwing', async () => {
+    const throwingStorage: Storage = {
+      length: 0,
+      clear() {
+        throw new Error('storage disabled');
+      },
+      getItem() {
+        throw new Error('storage disabled');
+      },
+      key() {
+        throw new Error('storage disabled');
+      },
+      removeItem() {
+        throw new Error('storage disabled');
+      },
+      setItem() {
+        throw new Error('storage disabled');
+      },
+    };
+    vi.stubGlobal('localStorage', throwingStorage);
+    Object.defineProperty(env.window, 'localStorage', {
+      value: throwingStorage,
+      configurable: true,
+      writable: true,
+    });
+
+    mounted = mount(SavedPage, {
+      target: env.container,
+      props: {
+        data: {
+          articles: [],
+          page: 1,
+          totalPages: 1,
+          totalArticles: 0,
+          initialHasMore: false,
+          nextCursor: null,
+          snapshotAt: 1_710_000_000_000,
+        },
+      },
+    });
+    flushSync();
+    await flushMicrotasks();
+
+    const dismissButton = env.container.querySelector(
+      '[data-saved-feed-token-callout] button',
+    ) as HTMLButtonElement | null;
+    expect(dismissButton).not.toBeNull();
+    expect(() => {
+      dismissButton?.click();
+      flushSync();
+    }).not.toThrow();
+    expect(
+      env.container.querySelector('[data-saved-feed-token-callout]'),
+    ).toBeNull();
+
+    expect(() => {
+      env.window.dispatchEvent(
+        new env.window.Event(OFFLINE_PRIVATE_DATA_CLEARED_EVENT),
+      );
+      flushSync();
+    }).not.toThrow();
+    expect(
+      env.container.querySelector('[data-saved-feed-token-callout]'),
+    ).not.toBeNull();
+  });
+
+  it('hides Copy feed URL, relabels Get feed URL to All saved feed URL, and scopes callout copy on /saved?inProgress=1', async () => {
+    sessionStorageMock.setItem(
+      SESSION_FEED_TOKEN_STORAGE_KEY,
+      'fmm_valid_token_987654',
+    );
+    pageState.page.url = new URL('http://localhost/saved?inProgress=1');
+
+    mounted = mount(SavedPage, {
+      target: env.container,
+      props: {
+        data: {
+          articles: [],
+          page: 1,
+          totalPages: 1,
+          totalArticles: 0,
+          initialHasMore: false,
+          nextCursor: null,
+          unreadOnly: false,
+          inProgressOnly: true,
+          sort: 'newest',
+          snapshotAt: 1_710_000_000_000,
+        },
+      },
+    });
+    flushSync();
+    await flushMicrotasks();
+
+    expect(env.container.querySelector('[data-copy-saved-feed]')).toBeNull();
+    expect(
+      env.container
+        .querySelector('[data-get-saved-feed-url]')
+        ?.textContent?.trim(),
+    ).toBe('All saved feed URL');
+    expect(
+      env.container
+        .querySelector('[data-get-saved-feed-url]')
+        ?.getAttribute('href'),
+    ).toBe('/settings/tokens?stream=saved&format=rss');
+
+    // Without cached token on /saved?inProgress=1, callout clarifies RSS exports all saved articles
+    await unmount(mounted);
+    mounted = null;
+    env.container.innerHTML = '';
+    sessionStorageMock.clear();
+
+    mounted = mount(SavedPage, {
+      target: env.container,
+      props: {
+        data: {
+          articles: [],
+          page: 1,
+          totalPages: 1,
+          totalArticles: 0,
+          initialHasMore: false,
+          nextCursor: null,
+          unreadOnly: false,
+          inProgressOnly: true,
+          sort: 'newest',
+          snapshotAt: 1_710_000_000_000,
+        },
+      },
+    });
+    flushSync();
+    await flushMicrotasks();
+
+    const calloutText =
+      env.container.querySelector('[data-saved-feed-token-callout] p')
+        ?.textContent ?? '';
+    expect(calloutText).toContain('all saved articles');
+    expect(calloutText).toContain('In progress');
+
+    // On /saved (all) with a cached token, Copy feed URL renders and header link says Get feed URL
+    await unmount(mounted);
+    mounted = null;
+    env.container.innerHTML = '';
+    sessionStorageMock.setItem(
+      SESSION_FEED_TOKEN_STORAGE_KEY,
+      'fmm_valid_token_987654',
+    );
+    pageState.page.url = new URL('http://localhost/saved');
+
+    mounted = mount(SavedPage, {
+      target: env.container,
+      props: {
+        data: {
+          articles: [],
+          page: 1,
+          totalPages: 1,
+          totalArticles: 0,
+          initialHasMore: false,
+          nextCursor: null,
+          unreadOnly: false,
+          inProgressOnly: false,
+          sort: 'newest',
+          snapshotAt: 1_710_000_000_000,
+        },
+      },
+    });
+    flushSync();
+    await flushMicrotasks();
+
+    expect(
+      env.container.querySelector('[data-copy-saved-feed]'),
+    ).not.toBeNull();
+    expect(
+      env.container
+        .querySelector('[data-get-saved-feed-url]')
+        ?.textContent?.trim(),
+    ).toBe('Get feed URL');
+  });
+
+  it('reconciles and displays a saved article with a queued offline reading_checkpoint on /saved?inProgress=1 before sync completes', async () => {
+    await activateOfflineUser('reader');
+    const serverInProgress = makeSavedArticle('srv-1', {
+      title: 'Server Synced In Progress',
+      reading_progress_ratio: 0.42,
+      reading_checkpoint_heading_id: 'sync-sec',
+      reading_checkpoint_heading_text: 'Reconciling local checkpoints',
+      reading_checkpoint_updated_at: 1_710_000_001_000,
+    });
+    const offlineCheckpointed = makeSavedArticle('offline-1', {
+      title: 'Local-First Checkpoints in Browser Storage',
+      saved: true,
+    });
+
+    await cacheArticles('reader', [serverInProgress, offlineCheckpointed]);
+    await enqueueOfflineMutation('reader', {
+      articleId: 'offline-1',
+      type: 'reading_checkpoint',
+      checkpoint: {
+        ratio: 0.28,
+        headingId: 'queued-offline',
+        headingText: 'Queued offline',
+        updatedAt: 1_710_000_005_000,
+      },
+    });
+
+    pageState.page.url = new URL('http://localhost/saved?inProgress=1');
+    mounted = mount(SavedPage, {
+      target: env.container,
+      props: {
+        data: {
+          articles: [serverInProgress],
+          page: 1,
+          totalPages: 1,
+          totalArticles: 1,
+          initialHasMore: false,
+          nextCursor: null,
+          unreadOnly: false,
+          inProgressOnly: true,
+          sort: 'newest',
+          snapshotAt: 1_710_000_002_000,
+        },
+      },
+    });
+    flushSync();
+    await flushMicrotasks(15);
+
+    expect(env.container.textContent).toContain('Server Synced In Progress');
+    expect(env.container.textContent).toContain(
+      'Local-First Checkpoints in Browser Storage',
+    );
+    expect(env.container.textContent).toContain('2 in-progress saved articles');
+  });
+
+  it('moves focus to the first saved article card link when dismissing the feed token notice', async () => {
+    const mainEl = env.document.createElement('main');
+    mainEl.id = 'main-content';
+    env.container.appendChild(mainEl);
+
+    const firstArticle = makeSavedArticle('saved-focus-1', {
+      title: 'First Saved Story',
+    });
 
     mounted = mount(SavedPage, {
       target: mainEl,
@@ -225,9 +611,16 @@ describe('/saved +page.svelte feed token notice focus handoff', () => {
       ).toBeNull();
       expect(env.document.activeElement).toBe(firstCardAnchor);
     });
+    expect(
+      localStorageMock.getItem(SAVED_FEED_TOKEN_CALLOUT_DISMISSED_STORAGE_KEY),
+    ).toBe('1');
   });
 
   it('moves focus to the All filter button when dismissing the feed token notice on an empty saved list', async () => {
+    const mainEl = env.document.createElement('main');
+    mainEl.id = 'main-content';
+    env.container.appendChild(mainEl);
+
     mounted = mount(SavedPage, {
       target: mainEl,
       props: {
@@ -273,5 +666,8 @@ describe('/saved +page.svelte feed token notice focus handoff', () => {
       ).toBeNull();
       expect(env.document.activeElement).toBe(allFilterBtn);
     });
+    expect(
+      localStorageMock.getItem(SAVED_FEED_TOKEN_CALLOUT_DISMISSED_STORAGE_KEY),
+    ).toBe('1');
   });
 });

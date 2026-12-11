@@ -98,9 +98,6 @@ vi.mock('#lib/offline/index.ts', async (importOriginal) => {
     ...offlineMocks,
   };
 });
-vi.mock('#lib/components/PWABanner.svelte', () => ({
-  default: () => {},
-}));
 vi.mock('#lib/components/KeyboardShortcuts.svelte', () => ({
   default: () => {},
 }));
@@ -671,5 +668,132 @@ describe('+layout.svelte sidebar icon gating in DOM', () => {
       'https://ai.example/favicon.ico',
       'https://root.example/favicon.ico',
     ]);
+  });
+
+  it('sets inert on the mounted PWABanner container when mobile #app-sidebar or QuickJumpModal opens and removes it on close', async () => {
+    const uaSpy = vi
+      .spyOn(navigator, 'userAgent', 'get')
+      .mockReturnValue(
+        'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36',
+      );
+    try {
+      isMobileMatches = true;
+      const children = createRawSnippet(() => ({
+        render: () => '<section>Mobile Inbox</section>',
+      }));
+
+      mounted = mount(Layout, {
+        target: domEnv.container,
+        props: {
+          data: { ...baseLayoutData },
+          children,
+        },
+      });
+      flushSync();
+      await tick();
+
+      const promptEvent = new Event('beforeinstallprompt', {
+        cancelable: true,
+      }) as Event & {
+        prompt: () => void;
+        userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
+      };
+      promptEvent.prompt = vi.fn();
+      promptEvent.userChoice = new Promise(() => undefined);
+      domEnv.window.dispatchEvent(promptEvent);
+      flushSync();
+      await tick();
+
+      const bannerContainer = domEnv.container.querySelector<HTMLDivElement>(
+        '[role="region"][aria-label="Install Feed Me Maybe"]',
+      );
+      expect(bannerContainer).not.toBeNull();
+      expect(bannerContainer!.className).toContain('z-40');
+      expect(bannerContainer!.className).not.toContain('z-[100]');
+      expect(bannerContainer!.className).toContain('--fmm-mobile-nav-height');
+      expect(isElementInert(bannerContainer)).toBe(false);
+
+      const dismissButton = bannerContainer!.querySelector<HTMLButtonElement>(
+        'button[aria-label="Dismiss"]',
+      );
+      expect(dismissButton).not.toBeNull();
+
+      // Opening mobile #app-sidebar drawer marks PWABanner inert
+      const moreBtn = Array.from(
+        domEnv.container.querySelectorAll<HTMLButtonElement>(
+          '.mobile-core-nav button',
+        ),
+      ).find((btn) => btn.textContent?.includes('More'));
+      expect(moreBtn).toBeDefined();
+
+      moreBtn!.click();
+      flushSync();
+      await tick();
+      expect(isElementInert(bannerContainer)).toBe(true);
+
+      // Closing mobile #app-sidebar drawer restores PWABanner interactivity
+      const closeSidebarBtn = domEnv.container.querySelector<HTMLButtonElement>(
+        '#app-sidebar button[aria-label="Close navigation"]',
+      );
+      expect(closeSidebarBtn).not.toBeNull();
+      closeSidebarBtn!.click();
+      flushSync();
+      await tick();
+      expect(isElementInert(bannerContainer)).toBe(false);
+
+      // Opening QuickJumpModal marks PWABanner inert and keeps focus inside modal on Escape
+      domEnv.document.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'k',
+          ctrlKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      flushSync();
+      await tick();
+      const quickJumpDialog = domEnv.container.querySelector(
+        '[data-quick-jump-dialog]',
+      );
+      expect(quickJumpDialog).not.toBeNull();
+      expect(isElementInert(bannerContainer)).toBe(true);
+
+      // Closing QuickJumpModal via Escape leaves PWABanner visible and restores interactivity
+      quickJumpDialog!.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'Escape',
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      flushSync();
+      await tick();
+      expect(
+        domEnv.container.querySelector('[data-quick-jump-dialog]'),
+      ).toBeNull();
+      expect(
+        domEnv.container.querySelector(
+          '[role="region"][aria-label="Install Feed Me Maybe"]',
+        ),
+      ).not.toBeNull();
+      expect(isElementInert(bannerContainer)).toBe(false);
+
+      // Dismissing PWABanner from keyboard hands focus off to #main-content
+      const mainContent = domEnv.container.querySelector('#main-content');
+      expect(mainContent).not.toBeNull();
+      dismissButton!.focus();
+      expect(domEnv.document.activeElement).toBe(dismissButton);
+      dismissButton!.click();
+      flushSync();
+      await tick();
+      expect(domEnv.document.activeElement).toBe(mainContent);
+      expect(
+        domEnv.container.querySelector(
+          '[role="region"][aria-label="Install Feed Me Maybe"]',
+        ),
+      ).toBeNull();
+    } finally {
+      uaSpy.mockRestore();
+    }
   });
 });

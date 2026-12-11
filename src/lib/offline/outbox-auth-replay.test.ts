@@ -27,8 +27,30 @@ const memory = vi.hoisted(() => {
     async getMetaValue(key: string) {
       return meta.get(key);
     },
+    async getMetaValues(keys: readonly string[]) {
+      return new Map(keys.map((key) => [key, meta.get(key)]));
+    },
     async putMetaValue(key: string, value: string | number) {
       meta.set(key, value);
+    },
+    async putMetaValues(
+      entries: ReadonlyArray<readonly [string, string | number]>,
+    ) {
+      for (const [key, value] of entries) meta.set(key, value);
+    },
+    async updateMetaValues<T>(
+      readKeys: readonly string[],
+      compute: (values: ReadonlyMap<string, string | number | undefined>) => {
+        writes?: ReadonlyArray<readonly [string, string | number]>;
+        result: T;
+      },
+    ) {
+      const snapshot = new Map(readKeys.map((key) => [key, meta.get(key)]));
+      const { writes, result } = compute(snapshot);
+      if (writes) {
+        for (const [key, value] of writes) meta.set(key, value);
+      }
+      return result;
     },
     async clearOfflineStores() {
       for (const records of stores.values()) records.clear();
@@ -76,8 +98,10 @@ import {
   getOfflineMutations,
   getOfflineSyncStatus,
   replayOfflineMutations,
+  retryBlockedOfflineMutations,
   retryUnauthorizedMutations,
 } from './outbox';
+import { cacheArticles, getCachedArticles } from './store';
 import { installOfflineSync } from './sync';
 
 describe('offline outbox 401 re-authentication replay', () => {
@@ -319,5 +343,88 @@ describe('offline outbox 401 re-authentication replay', () => {
       expect(await getOfflineMutations('admin')).toEqual([]);
       stop();
     }
+  });
+
+  it('mirrors mutation.checkpoint onto cached articles when retryBlockedOfflineMutations requeues a 401-blocked reading_checkpoint', async () => {
+    await cacheArticles('admin', [
+      {
+        id: 'article-cp-retry',
+        url: 'https://example.com/cp-retry',
+        title: 'Checkpoint Retry Story',
+        saved: true,
+        reading_progress_ratio: 0.1,
+        reading_checkpoint_heading_id: 'intro',
+        reading_checkpoint_heading_text: 'Introduction',
+        reading_checkpoint_updated_at: 1_000,
+      },
+    ]);
+
+    await enqueueOfflineMutation('admin', {
+      articleId: 'article-cp-retry',
+      type: 'reading_checkpoint',
+      queuedAt: 2_000,
+      blockedStatus: 401,
+      checkpoint: {
+        ratio: 0.62,
+        headingId: 'section-3',
+        headingText: 'Section 3',
+        updatedAt: 2_000,
+      },
+    });
+
+    // Simulate the cached article losing the optimistic checkpoint before retry
+    const rawKey = memory.scopedKey('admin', 'article-cp-retry');
+    const existing = memory.stores.get('articles')!.get(rawKey) as Record<
+      string,
+      unknown
+    >;
+    memory.stores.get('articles')!.set(rawKey, {
+      ...existing,
+      reading_progress_ratio: 0.1,
+      reading_checkpoint_heading_id: 'intro',
+      reading_checkpoint_heading_text: 'Introduction',
+      reading_checkpoint_updated_at: 1_000,
+    });
+
+    const postedBodies: Array<Record<string, unknown>> = [];
+    const result = await retryBlockedOfflineMutations('admin', {
+      now: 3_000,
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        if (url === '/api/interactions') {
+          postedBodies.push(JSON.parse(String(init?.body ?? '{}')));
+          return new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        // Fail snapshot refresh so we directly inspect the cached article updated by applyMutationsToCachedArticles
+        return new Response(JSON.stringify({ error: 'Offline' }), {
+          status: 503,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      },
+    });
+
+    expect(result.synced).toBe(1);
+    expect(postedBodies).toEqual([
+      expect.objectContaining({
+        articleId: 'article-cp-retry',
+        type: 'reading_checkpoint',
+        ratio: 0.62,
+        headingId: 'section-3',
+        headingText: 'Section 3',
+        updatedAt: 2_000,
+      }),
+    ]);
+
+    const cached = await getCachedArticles('admin');
+    expect(cached[0]).toMatchObject({
+      id: 'article-cp-retry',
+      reading_progress_ratio: 0.62,
+      reading_checkpoint_heading_id: 'section-3',
+      reading_checkpoint_heading_text: 'Section 3',
+      reading_checkpoint_updated_at: 2_000,
+    });
   });
 });

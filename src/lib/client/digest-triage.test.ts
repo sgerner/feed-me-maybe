@@ -8,9 +8,12 @@ import type { OfflineArticle } from '#lib/offline/index.ts';
 import {
   applyDigestTriage,
   applyOfflineArticleUpdateToDigest,
+  applyOptimisticDigestOpen,
   deriveDigestActiveFeeds,
   findDigestArticle,
+  getDigestBriefingIdentity,
   isBoundedDigest,
+  matchesDigestBriefingIdentity,
   undoDigestTriage,
 } from './digest-triage.ts';
 
@@ -480,5 +483,255 @@ describe('digest-triage reducer', () => {
       { feedId: 'feed-alpha', title: 'Alpha Systems', count: 1 },
     ]);
     expect(updated.themes.map((t) => t.name)).toEqual(['Grid']);
+  });
+
+  it('rejects removal and non-removal undo when any briefing identity field differs', () => {
+    const storyA = makeArticle({
+      id: 'art-a',
+      feed_id: 'feed-beta',
+      feed_title: 'Beta Policy',
+      saved: 0,
+    });
+    const storyB = makeArticle({
+      id: 'art-b',
+      feed_id: 'feed-alpha',
+      feed_title: 'Alpha Systems',
+      saved: 0,
+    });
+    const sourceDigest = makeDigest([storyA, storyB], {
+      windowDays: 7,
+      category: 'tech',
+      feedId: null,
+      signature: 'sig-source',
+      isHistorical: false,
+      generatedAt: 1_700_600_000_000,
+      themes: [
+        { name: 'Policy', summary: 'Policy', articles: [storyA] },
+        { name: 'Grid', summary: 'Grid', articles: [storyB] },
+      ],
+    });
+
+    const sourceIdentity = getDigestBriefingIdentity(sourceDigest);
+    expect(sourceIdentity).toEqual({
+      windowDays: 7,
+      category: 'tech',
+      feedId: null,
+      signature: 'sig-source',
+      isHistorical: false,
+      generatedAt: 1_700_600_000_000,
+    });
+    expect(matchesDigestBriefingIdentity(sourceDigest, sourceIdentity)).toBe(
+      true,
+    );
+
+    const hideResult = applyDigestTriage(sourceDigest, 'art-a', 'hide');
+    expect(hideResult.undo?.briefingIdentity).toEqual(sourceIdentity);
+
+    const saveResult = applyDigestTriage(sourceDigest, 'art-b', 'save');
+    expect(saveResult.undo?.briefingIdentity).toEqual(sourceIdentity);
+
+    const mismatchedOverrides: Array<Partial<WeeklyDigestResult>> = [
+      { windowDays: 14 },
+      { category: 'science' },
+      { feedId: 'feed-alpha' },
+      { signature: 'sig-other' },
+      { isHistorical: true },
+      { generatedAt: 1_700_700_000_000 },
+    ];
+
+    for (const override of mismatchedOverrides) {
+      const otherRemovalTarget = makeDigest([storyB], {
+        windowDays: 7,
+        category: 'tech',
+        feedId: null,
+        signature: 'sig-source',
+        isHistorical: false,
+        generatedAt: 1_700_600_000_000,
+        ...override,
+      });
+      expect(
+        matchesDigestBriefingIdentity(otherRemovalTarget, sourceIdentity),
+      ).toBe(false);
+      expect(undoDigestTriage(otherRemovalTarget, hideResult.undo!)).toBe(
+        otherRemovalTarget,
+      );
+
+      const otherNonRemovalTarget = makeDigest(
+        [makeArticle({ ...storyB, saved: 1 })],
+        {
+          windowDays: 7,
+          category: 'tech',
+          feedId: null,
+          signature: 'sig-source',
+          isHistorical: false,
+          generatedAt: 1_700_600_000_000,
+          ...override,
+        },
+      );
+      expect(undoDigestTriage(otherNonRemovalTarget, saveResult.undo!)).toBe(
+        otherNonRemovalTarget,
+      );
+    }
+
+    // Returning to the exact same briefing identity restores normally
+    const restoredHide = undoDigestTriage(hideResult.digest, hideResult.undo!);
+    expect(restoredHide.allArticles.map((a) => a.id)).toEqual([
+      'art-a',
+      'art-b',
+    ]);
+    const restoredSave = undoDigestTriage(saveResult.digest, saveResult.undo!);
+    expect(findDigestArticle(restoredSave, 'art-b')?.saved).toBe(0);
+  });
+
+  describe('applyOptimisticDigestOpen', () => {
+    it('recounts unbounded digests and patches stories, themes, and briefing collections', () => {
+      const storyA = makeArticle({ id: 'art-a', read: 0, saved: 1, hidden: 0 });
+      const storyB = makeArticle({ id: 'art-b', read: 0, saved: 0, hidden: 0 });
+      const storyEntry = {
+        article: storyA,
+        reason: 'Key signal',
+        status: 'new' as const,
+        sourceCount: 1,
+        relatedArticleIds: ['art-a'],
+      };
+      const initial = makeDigest([storyA, storyB], {
+        topStories: [storyEntry],
+        missedStories: [storyEntry],
+        themes: [{ name: 'Policy', summary: 'Policy', articles: [storyA] }],
+        briefing: {
+          headline: 'Briefing',
+          summary: 'Summary',
+          topSignal: [storyEntry],
+          worthYourTime: [storyEntry],
+          whatChanged: [storyEntry],
+          uncertainty: [],
+        },
+      });
+
+      const updated = applyOptimisticDigestOpen(initial, 'art-a', false);
+
+      expect(updated.allArticles[0].read).toBe(1);
+      expect(updated.allArticles[0].hidden).toBe(0);
+      expect(updated.topStories[0].article.read).toBe(1);
+      expect(updated.missedStories[0].article.read).toBe(1);
+      expect(updated.themes[0].articles[0].read).toBe(1);
+      expect(updated.briefing.topSignal[0].article.read).toBe(1);
+      expect(updated.briefing.worthYourTime[0].article.read).toBe(1);
+      expect(updated.briefing.whatChanged[0].article.read).toBe(1);
+      expect(updated.unreadArticles).toBe(1);
+      expect(updated.savedArticles).toBe(1);
+      expect(updated.inclusionCounts.read).toBe(1);
+      expect(updated.inclusionCounts.unread).toBe(1);
+      expect(updated.inclusionCounts.visibleUnread).toBe(1);
+      expect(updated.inclusionCounts.saved).toBe(1);
+      expect(updated.inclusionCounts.hiddenRead).toBe(0);
+    });
+
+    it('uses bounded deltas when totalArticles exceeds allArticles.length even if eligibleArticles does not', () => {
+      const storyA = makeArticle({ id: 'art-a', read: 0, saved: 0, hidden: 0 });
+      const storyB = makeArticle({ id: 'art-b', read: 1, saved: 1, hidden: 0 });
+      const bounded = makeDigest([storyA, storyB], {
+        totalArticles: 25,
+        unreadArticles: 15,
+        savedArticles: 4,
+        inclusionCounts: {
+          ...EMPTY_DIGEST_INCLUSION_COUNTS,
+          eligibleArticles: 2,
+          read: 10,
+          unread: 15,
+          visibleUnread: 15,
+          saved: 4,
+          hiddenRead: 2,
+        },
+      });
+
+      expect(isBoundedDigest(bounded)).toBe(true);
+
+      const updated = applyOptimisticDigestOpen(bounded, 'art-a', false);
+      expect(updated.allArticles[0].read).toBe(1);
+      expect(updated.unreadArticles).toBe(14);
+      expect(updated.savedArticles).toBe(4);
+      expect(updated.inclusionCounts.read).toBe(11);
+      expect(updated.inclusionCounts.unread).toBe(14);
+      expect(updated.inclusionCounts.visibleUnread).toBe(14);
+      expect(updated.inclusionCounts.saved).toBe(4);
+      expect(updated.inclusionCounts.hiddenRead).toBe(2);
+    });
+
+    it('sets hidden and increments hiddenRead when willAutoHide is true across unbounded and bounded digests', () => {
+      const storyA = makeArticle({ id: 'art-a', read: 0, hidden: 0 });
+      const storyB = makeArticle({ id: 'art-b', read: 1, hidden: 0 });
+      const unbounded = makeDigest([storyA, storyB]);
+
+      const afterUnbounded = applyOptimisticDigestOpen(
+        unbounded,
+        'art-a',
+        true,
+      );
+      expect(afterUnbounded.allArticles[0].read).toBe(1);
+      expect(afterUnbounded.allArticles[0].hidden).toBe(1);
+      expect(afterUnbounded.inclusionCounts.read).toBe(2);
+      expect(afterUnbounded.inclusionCounts.unread).toBe(0);
+      expect(afterUnbounded.inclusionCounts.hiddenRead).toBe(1);
+
+      const bounded = makeDigest([storyA, storyB], {
+        totalArticles: 40,
+        unreadArticles: 20,
+        savedArticles: 3,
+        inclusionCounts: {
+          ...EMPTY_DIGEST_INCLUSION_COUNTS,
+          eligibleArticles: 40,
+          read: 20,
+          unread: 20,
+          visibleUnread: 20,
+          saved: 3,
+          hiddenRead: 5,
+        },
+      });
+
+      const afterBounded = applyOptimisticDigestOpen(bounded, 'art-a', true);
+      expect(afterBounded.allArticles[0].read).toBe(1);
+      expect(afterBounded.allArticles[0].hidden).toBe(1);
+      expect(afterBounded.inclusionCounts.read).toBe(21);
+      expect(afterBounded.inclusionCounts.unread).toBe(19);
+      expect(afterBounded.inclusionCounts.hiddenRead).toBe(6);
+
+      // Re-opening an already read & hidden article does not double-count
+      const afterRepeat = applyOptimisticDigestOpen(
+        afterBounded,
+        'art-a',
+        true,
+      );
+      expect(afterRepeat.inclusionCounts.read).toBe(21);
+      expect(afterRepeat.inclusionCounts.unread).toBe(19);
+      expect(afterRepeat.inclusionCounts.hiddenRead).toBe(6);
+    });
+
+    it('falls back to EMPTY_DIGEST_INCLUSION_COUNTS when inclusionCounts is missing, preserves undefined briefing, and no-ops on missing article', () => {
+      const storyA = makeArticle({ id: 'art-a', read: 0, saved: 0, hidden: 0 });
+      const storyB = makeArticle({ id: 'art-b', read: 0, saved: 1, hidden: 0 });
+      const withoutCounts = {
+        ...makeDigest([storyA, storyB]),
+        briefing: undefined,
+        inclusionCounts: undefined,
+      } as unknown as WeeklyDigestResult;
+
+      expect(applyOptimisticDigestOpen(withoutCounts, 'missing', true)).toBe(
+        withoutCounts,
+      );
+
+      const updated = applyOptimisticDigestOpen(withoutCounts, 'art-a', true);
+      expect(updated.briefing).toBeUndefined();
+      expect(updated.unreadArticles).toBe(1);
+      expect(updated.savedArticles).toBe(1);
+      expect(updated.inclusionCounts).toEqual({
+        ...EMPTY_DIGEST_INCLUSION_COUNTS,
+        read: 1,
+        unread: 1,
+        visibleUnread: 1,
+        saved: 1,
+        hiddenRead: 1,
+      });
+    });
   });
 });
