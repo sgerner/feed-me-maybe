@@ -8,8 +8,6 @@ import {
   type SearchSort,
 } from '#lib/search-query.ts';
 
-export type { SearchSort };
-
 export type SavedSearchItem = {
   id: string;
   name: string;

@@ -45,6 +45,7 @@ export {
   refreshOfflineArticleBodies,
   resolveWritableScope,
   runFencedScopeWrite,
+  SAVED_FEED_TOKEN_CALLOUT_DISMISSED_STORAGE_KEY,
   scheduleOfflineArticleBodyRefresh,
   shouldSkipWaitingForUpgradedClients,
   syncOfflineFeedAction,

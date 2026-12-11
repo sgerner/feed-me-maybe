@@ -117,8 +117,30 @@ const memory = vi.hoisted(() => {
     async getMetaValue(key: string) {
       return meta.get(key);
     },
+    async getMetaValues(keys: readonly string[]) {
+      return new Map(keys.map((key) => [key, meta.get(key)]));
+    },
     async putMetaValue(key: string, value: string | number) {
       meta.set(key, value);
+    },
+    async putMetaValues(
+      entries: ReadonlyArray<readonly [string, string | number]>,
+    ) {
+      for (const [key, value] of entries) meta.set(key, value);
+    },
+    async updateMetaValues<T>(
+      readKeys: readonly string[],
+      compute: (values: ReadonlyMap<string, string | number | undefined>) => {
+        writes?: ReadonlyArray<readonly [string, string | number]>;
+        result: T;
+      },
+    ) {
+      const snapshot = new Map(readKeys.map((key) => [key, meta.get(key)]));
+      const { writes, result } = compute(snapshot);
+      if (writes) {
+        for (const [key, value] of writes) meta.set(key, value);
+      }
+      return result;
     },
     async clearOfflineStores() {
       for (const records of stores.values()) records.clear();
@@ -190,7 +212,12 @@ import * as readerQueue from '#lib/reader-queue.ts';
 import * as articleLinks from '#lib/utils/article-links.ts';
 import * as keyboardShortcuts from '#lib/utils/keyboard-shortcuts.ts';
 import { clearSessionExpired, markSessionExpired } from '#lib/client/auth.ts';
-import { OFFLINE_SYNC_RECONCILED_EVENT } from '#lib/client/triage.ts';
+import {
+  OFFLINE_STORAGE_FULL_TOAST_MESSAGE,
+  OFFLINE_SYNC_RECONCILED_EVENT,
+} from '#lib/client/triage.ts';
+import { OFFLINE_OUTBOX_CHANGED_EVENT } from '#lib/offline/outbox.ts';
+import { getServerStateWatermark } from '#lib/offline/index.ts';
 
 type ToastAction = {
   label: string;
@@ -3482,6 +3509,736 @@ describe('/recovery +page.svelte restores beyond the 100-item cached slice', () 
     );
     await flushUi();
     expect(recoveryFetches).toBe(3);
+  });
+
+  it('emits outbox-changed on offline recovery restore/boost, invalidates reader counts on offline undo, surfaces boost warnings with fallback watermark, and shows storage-full toast on QuotaExceededError', async () => {
+    const items = [
+      makeRecoveryArticle(0),
+      makeRecoveryArticle(1),
+      makeRecoveryArticle(2),
+    ];
+    let undoStatus = 503;
+    const boostCreatedAt = 1_700_500_000_000;
+
+    mocks.fetchWithCsrf.mockImplementation(
+      async (url: string, init?: RequestInit) => {
+        if (url.startsWith('/api/article-state/recovery')) {
+          return Response.json({
+            articles: items,
+            nextCursor: null,
+            reasonCounts: {
+              actionable: 2,
+              all: 3,
+              preference_model: 1,
+              manual_hide: 1,
+              rejected: 1,
+              hide_on_open: 0,
+            },
+            feeds: [
+              {
+                id: 'feed-alpha',
+                title: 'Alpha Tech',
+                enabled: true,
+                count: 3,
+              },
+            ],
+          });
+        }
+        if (url === '/api/article-state' && init?.method === 'POST') {
+          const body = JSON.parse(String(init.body)) as {
+            articleIds: string[];
+            action: 'restore' | 'boost';
+          };
+          return Response.json({
+            operationId: `op-${body.action}-${body.articleIds[0]}`,
+            ...(body.action === 'boost'
+              ? { warning: '  Preference model update delayed  ' }
+              : {}),
+            changes: body.articleIds.map((articleId) => ({
+              articleId,
+              changed: true,
+              createdAt: boostCreatedAt,
+            })),
+          });
+        }
+        if (url === '/api/article-state/undo' && init?.method === 'POST') {
+          return new Response(
+            JSON.stringify({ error: 'Service unavailable' }),
+            {
+              status: undoStatus,
+              headers: { 'Content-Type': 'application/json' },
+            },
+          );
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      },
+    );
+
+    const outboxEvents: Array<{ scope?: string }> = [];
+    const onOutboxChanged = (event: Event) => {
+      outboxEvents.push(
+        ((event as CustomEvent<{ scope?: string }>).detail ?? {}) as {
+          scope?: string;
+        },
+      );
+    };
+    dom.window.addEventListener(OFFLINE_OUTBOX_CHANGED_EVENT, onOutboxChanged);
+
+    try {
+      const target = dom.document.getElementById('app')!;
+      mountedInstance = mount(RecoveryPageComponent, {
+        target,
+        context: new Map([['refreshFeedSidebar', vi.fn()]]),
+      }) as Record<string, unknown>;
+      await flushUi();
+
+      // 1. Online boost surfaces trimmed result.warning and advances fallback watermark
+      (
+        target.querySelector(`#boost-${items[0].id}`) as HTMLButtonElement
+      ).click();
+      await flushUi();
+
+      expect(
+        toastCalls.some(
+          (call) =>
+            call.message === 'Preference model update delayed' &&
+            call.type === 'warning',
+        ),
+      ).toBe(true);
+      expect(await getServerStateWatermark('reader')).toBe(boostCreatedAt);
+
+      // 2. Offline undo invalidates reader counts and emits outbox-changed
+      const undoToast = [...toastCalls]
+        .reverse()
+        .find((call) => call.action?.label === 'Undo');
+      expect(undoToast?.action).toBeDefined();
+      mocks.invalidate.mockClear();
+      outboxEvents.length = 0;
+      undoStatus = 503;
+
+      await undoToast!.action!.run();
+      await flushUi();
+
+      expect(mocks.invalidate).toHaveBeenCalledWith('app:reader-counts');
+      expect(outboxEvents).toEqual([{ scope: 'reader' }]);
+
+      // 3. Offline restore emits feed-me-maybe:outbox-changed after queuing
+      (navigator as { onLine: boolean }).onLine = false;
+      outboxEvents.length = 0;
+      (
+        target.querySelector(`#restore-${items[1].id}`) as HTMLButtonElement
+      ).click();
+      await flushUi();
+      expect(outboxEvents).toEqual([{ scope: 'reader' }]);
+
+      // 4. QuotaExceededError on offline recovery mutation shows storage-full toast
+      const quotaSpy = vi
+        .spyOn(memory, 'commitOutboxBatch')
+        .mockRejectedValue(
+          new DOMException('Quota exceeded', 'QuotaExceededError'),
+        );
+      toastCalls.length = 0;
+      (
+        target.querySelector(`#restore-${items[0].id}`) as HTMLButtonElement
+      ).click();
+      await flushUi();
+
+      expect(toastCalls.at(-1)).toMatchObject({
+        message: OFFLINE_STORAGE_FULL_TOAST_MESSAGE,
+        type: 'error',
+      });
+
+      // 5. QuotaExceededError on offline recovery undo shows storage-full toast
+      toastCalls.length = 0;
+      await undoToast!.action!.run();
+      await flushUi();
+
+      expect(toastCalls.at(-1)).toMatchObject({
+        message: OFFLINE_STORAGE_FULL_TOAST_MESSAGE,
+        type: 'error',
+      });
+      quotaSpy.mockRestore();
+    } finally {
+      (navigator as { onLine: boolean }).onLine = true;
+      dom.window.removeEventListener(
+        OFFLINE_OUTBOX_CHANGED_EVENT,
+        onOutboxChanged,
+      );
+    }
+  });
+
+  it('keeps offline-restored article absent from DOM and sessionStorage across pre-replay reconnect and refreshes on post-replay OFFLINE_SYNC_RECONCILED_EVENT', async () => {
+    const now = 1_700_000_000_000;
+    const restoredArticle: recoveryClient.RecoveryArticle = {
+      ...makeRecoveryArticle(30, now),
+      id: 'rec-off-restore-1',
+      title: 'Offline Restored Story',
+      hideReason: 'preference_model',
+    };
+    const remainingArticle: recoveryClient.RecoveryArticle = {
+      ...makeRecoveryArticle(31, now - 1000),
+      id: 'rec-off-restore-2',
+      title: 'Still Hidden Story',
+      hideReason: 'preference_model',
+    };
+    const postSyncArticle: recoveryClient.RecoveryArticle = {
+      ...makeRecoveryArticle(32, now - 2000),
+      id: 'rec-off-restore-3',
+      title: 'Authoritative Post-Sync Story',
+      hideReason: 'manual_hide',
+    };
+
+    await cacheArticles('reader', [
+      recoveryClient.toOfflineCacheArticle(restoredArticle, [
+        { id: 'feed-alpha', title: 'Alpha Tech', enabled: true },
+      ]),
+      recoveryClient.toOfflineCacheArticle(remainingArticle, [
+        { id: 'feed-alpha', title: 'Alpha Tech', enabled: true },
+      ]),
+    ]);
+
+    (navigator as { onLine: boolean }).onLine = false;
+    let replayed = false;
+    let recoveryFetches = 0;
+    mocks.fetchWithCsrf.mockImplementation(async (url: string) => {
+      if (url.startsWith('/api/article-state/recovery')) {
+        recoveryFetches += 1;
+        if (!replayed) {
+          // Pre-replay server payload still includes the offline-restored article
+          return new Response(
+            JSON.stringify({
+              articles: [restoredArticle, remainingArticle],
+              nextCursor: null,
+              reasonCounts: {
+                actionable: 2,
+                all: 2,
+                preference_model: 2,
+                manual_hide: 0,
+                rejected: 0,
+                hide_on_open: 0,
+              },
+              feeds: [
+                {
+                  id: 'feed-alpha',
+                  title: 'Alpha Tech',
+                  enabled: true,
+                  count: 2,
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            articles: [remainingArticle, postSyncArticle],
+            nextCursor: null,
+            reasonCounts: {
+              actionable: 2,
+              all: 2,
+              preference_model: 1,
+              manual_hide: 1,
+              rejected: 0,
+              hide_on_open: 0,
+            },
+            feeds: [
+              {
+                id: 'feed-alpha',
+                title: 'Alpha Tech',
+                enabled: true,
+                count: 2,
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    const target = dom.document.getElementById('app')!;
+    mountedInstance = mount(RecoveryPageComponent, { target });
+    await flushUi();
+
+    expect(recoveryFetches).toBe(0);
+    expect(target.querySelector('[data-offline-banner]')).not.toBeNull();
+    expect(target.textContent).toContain('Offline Restored Story');
+    expect(target.textContent).toContain('Still Hidden Story');
+
+    // Restore article offline -> queues pending restore mutation
+    const restoreBtn = target.querySelector(
+      '#restore-rec-off-restore-1',
+    ) as HTMLButtonElement | null;
+    expect(restoreBtn).not.toBeNull();
+    restoreBtn!.click();
+    await flushUi();
+
+    expect(target.textContent).not.toContain('Offline Restored Story');
+    expect(target.textContent).toContain('Still Hidden Story');
+
+    // Reconnect with pre-replay server response
+    (navigator as { onLine: boolean }).onLine = true;
+    dom.window.dispatchEvent(new dom.Event('online'));
+    await flushUi();
+
+    expect(recoveryFetches).toBe(1);
+    expect(target.querySelector('[data-offline-banner]')).toBeNull();
+    expect(target.textContent).not.toContain('Offline Restored Story');
+    expect(target.textContent).toContain('Still Hidden Story');
+    expect(
+      target.querySelector('[data-reason-filter="actionable"]')?.textContent,
+    ).toContain('1');
+
+    const preReplaySnapshotRaw = sessionStorage.getItem(
+      'feed-me-maybe:recovery-snapshot:/recovery',
+    );
+    expect(preReplaySnapshotRaw).not.toBeNull();
+    const preReplaySnapshot = JSON.parse(preReplaySnapshotRaw!);
+    expect(preReplaySnapshot.articles.map((a: { id: string }) => a.id)).toEqual(
+      ['rec-off-restore-2'],
+    );
+    expect(preReplaySnapshot.reasonCounts.actionable).toBe(1);
+    expect(preReplaySnapshot.reasonCounts.preference_model).toBe(1);
+
+    // Outbox replay completes and layout dispatches OFFLINE_SYNC_RECONCILED_EVENT while offlineFallback is false
+    memory.stores.get('outbox')!.clear();
+    replayed = true;
+    dom.window.dispatchEvent(
+      new dom.CustomEvent(OFFLINE_SYNC_RECONCILED_EVENT, {
+        detail: { scope: 'reader' },
+      }),
+    );
+    await flushUi();
+
+    expect(recoveryFetches).toBe(2);
+    expect(target.textContent).not.toContain('Offline Restored Story');
+    expect(target.textContent).toContain('Still Hidden Story');
+    expect(target.textContent).toContain('Authoritative Post-Sync Story');
+    expect(
+      target.querySelector('[data-reason-filter="actionable"]')?.textContent,
+    ).toContain('2');
+
+    const postReplaySnapshot = JSON.parse(
+      sessionStorage.getItem('feed-me-maybe:recovery-snapshot:/recovery')!,
+    );
+    expect(
+      postReplaySnapshot.articles.map((a: { id: string }) => a.id),
+    ).toEqual(['rec-off-restore-2', 'rec-off-restore-3']);
+    expect(postReplaySnapshot.reasonCounts.actionable).toBe(2);
+    expect(postReplaySnapshot.reasonCounts.manual_hide).toBe(1);
+  });
+
+  it('keeps offline Keep & Boost article absent from DOM and sessionStorage across pre-replay reconnect and post-replay OFFLINE_SYNC_RECONCILED_EVENT', async () => {
+    const now = 1_700_000_000_000;
+    const boostedArticle: recoveryClient.RecoveryArticle = {
+      ...makeRecoveryArticle(40, now),
+      id: 'rec-off-boost-1',
+      title: 'Offline Boosted Story',
+      hideReason: 'preference_model',
+    };
+    const remainingArticle: recoveryClient.RecoveryArticle = {
+      ...makeRecoveryArticle(41, now - 1000),
+      id: 'rec-off-boost-2',
+      title: 'Remaining Hidden Story',
+      hideReason: 'manual_hide',
+    };
+
+    await cacheArticles('reader', [
+      recoveryClient.toOfflineCacheArticle(boostedArticle, [
+        { id: 'feed-alpha', title: 'Alpha Tech', enabled: true },
+      ]),
+      recoveryClient.toOfflineCacheArticle(remainingArticle, [
+        { id: 'feed-alpha', title: 'Alpha Tech', enabled: true },
+      ]),
+    ]);
+
+    (navigator as { onLine: boolean }).onLine = false;
+    let replayed = false;
+    let recoveryFetches = 0;
+    mocks.fetchWithCsrf.mockImplementation(async (url: string) => {
+      if (url.startsWith('/api/article-state/recovery')) {
+        recoveryFetches += 1;
+        return new Response(
+          JSON.stringify({
+            articles: replayed
+              ? [remainingArticle]
+              : [boostedArticle, remainingArticle],
+            nextCursor: null,
+            reasonCounts: replayed
+              ? {
+                  actionable: 1,
+                  all: 1,
+                  preference_model: 0,
+                  manual_hide: 1,
+                  rejected: 0,
+                  hide_on_open: 0,
+                }
+              : {
+                  actionable: 2,
+                  all: 2,
+                  preference_model: 1,
+                  manual_hide: 1,
+                  rejected: 0,
+                  hide_on_open: 0,
+                },
+            feeds: [
+              {
+                id: 'feed-alpha',
+                title: 'Alpha Tech',
+                enabled: true,
+                count: replayed ? 1 : 2,
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    const target = dom.document.getElementById('app')!;
+    mountedInstance = mount(RecoveryPageComponent, { target });
+    await flushUi();
+
+    const boostBtn = target.querySelector(
+      '#boost-rec-off-boost-1',
+    ) as HTMLButtonElement | null;
+    expect(boostBtn).not.toBeNull();
+    boostBtn!.click();
+    await flushUi();
+
+    expect(target.textContent).not.toContain('Offline Boosted Story');
+
+    // Reconnect while server still returns pre-replay payload
+    (navigator as { onLine: boolean }).onLine = true;
+    dom.window.dispatchEvent(new dom.Event('online'));
+    await flushUi();
+
+    expect(recoveryFetches).toBe(1);
+    expect(target.querySelector('[data-offline-banner]')).toBeNull();
+    expect(target.textContent).not.toContain('Offline Boosted Story');
+    expect(target.textContent).toContain('Remaining Hidden Story');
+
+    const preReplaySnapshot = JSON.parse(
+      sessionStorage.getItem('feed-me-maybe:recovery-snapshot:/recovery')!,
+    );
+    expect(preReplaySnapshot.articles.map((a: { id: string }) => a.id)).toEqual(
+      ['rec-off-boost-2'],
+    );
+    expect(preReplaySnapshot.reasonCounts.actionable).toBe(1);
+    expect(preReplaySnapshot.reasonCounts.preference_model).toBe(0);
+
+    // Post-replay OFFLINE_SYNC_RECONCILED_EVENT refreshes with offlineFallback === false
+    memory.stores.get('outbox')!.clear();
+    replayed = true;
+    dom.window.dispatchEvent(
+      new dom.CustomEvent(OFFLINE_SYNC_RECONCILED_EVENT, {
+        detail: { scope: 'reader' },
+      }),
+    );
+    await flushUi();
+
+    expect(recoveryFetches).toBe(2);
+    expect(target.textContent).not.toContain('Offline Boosted Story');
+    expect(target.textContent).toContain('Remaining Hidden Story');
+    const postReplaySnapshot = JSON.parse(
+      sessionStorage.getItem('feed-me-maybe:recovery-snapshot:/recovery')!,
+    );
+    expect(
+      postReplaySnapshot.articles.map((a: { id: string }) => a.id),
+    ).toEqual(['rec-off-boost-2']);
+    expect(postReplaySnapshot.reasonCounts.actionable).toBe(1);
+  });
+
+  it('filters pending restore and 401-blocked boost outbox entries on live loadRecovery and decrements reasonCounts', async () => {
+    const now = 1_700_000_000_000;
+    const pendingRestoreArticle: recoveryClient.RecoveryArticle = {
+      ...makeRecoveryArticle(50, now),
+      id: 'rec-pending-restore',
+      title: 'Pending Restore Story',
+      hideReason: 'manual_hide',
+    };
+    const blockedBoostArticle: recoveryClient.RecoveryArticle = {
+      ...makeRecoveryArticle(51, now - 1000),
+      id: 'rec-blocked-boost',
+      title: 'Blocked 401 Boost Story',
+      hideReason: 'preference_model',
+    };
+    const untouchedArticle: recoveryClient.RecoveryArticle = {
+      ...makeRecoveryArticle(52, now - 2000),
+      id: 'rec-untouched',
+      title: 'Untouched Hidden Story',
+      hideReason: 'preference_model',
+    };
+
+    await enqueueOfflineMutations('reader', [
+      {
+        articleId: 'rec-pending-restore',
+        type: 'restore',
+        queuedAt: now,
+      },
+      {
+        articleId: 'rec-blocked-boost',
+        type: 'boost',
+        queuedAt: now + 1,
+        blockedStatus: 401,
+      },
+    ]);
+
+    (navigator as { onLine: boolean }).onLine = true;
+    mocks.fetchWithCsrf.mockImplementation(async (url: string) => {
+      if (url.startsWith('/api/article-state/recovery')) {
+        return new Response(
+          JSON.stringify({
+            articles: [
+              pendingRestoreArticle,
+              blockedBoostArticle,
+              untouchedArticle,
+            ],
+            nextCursor: null,
+            reasonCounts: {
+              actionable: 3,
+              all: 3,
+              preference_model: 2,
+              manual_hide: 1,
+              rejected: 0,
+              hide_on_open: 0,
+            },
+            feeds: [
+              {
+                id: 'feed-alpha',
+                title: 'Alpha Tech',
+                enabled: true,
+                count: 3,
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    const target = dom.document.getElementById('app')!;
+    mountedInstance = mount(RecoveryPageComponent, { target });
+    await flushUi();
+
+    expect(target.textContent).not.toContain('Pending Restore Story');
+    expect(target.textContent).not.toContain('Blocked 401 Boost Story');
+    expect(target.textContent).toContain('Untouched Hidden Story');
+    expect(
+      target.querySelector('[data-reason-filter="actionable"]')?.textContent,
+    ).toContain('1');
+    expect(
+      target.querySelector('[data-reason-filter="preference_model"]')
+        ?.textContent,
+    ).toContain('1');
+    expect(
+      target.querySelector('[data-reason-filter="manual_hide"]')?.textContent,
+    ).toContain('0');
+    expect(
+      target.querySelector('[data-reason-filter="all"]')?.textContent,
+    ).toContain('1');
+  });
+
+  it('refreshes live recovery on OFFLINE_SYNC_RECONCILED_EVENT when offlineFallback is false while preserving scope, offline, and session-expiration guards', async () => {
+    const now = 1_700_000_000_000;
+    const initialArticle: recoveryClient.RecoveryArticle = {
+      ...makeRecoveryArticle(60, now),
+      id: 'rec-live-sync-1',
+      title: 'Initial Live Story',
+    };
+    const refreshedArticle: recoveryClient.RecoveryArticle = {
+      ...makeRecoveryArticle(61, now + 1000),
+      id: 'rec-live-sync-2',
+      title: 'Post-Sync Refreshed Story',
+    };
+
+    (navigator as { onLine: boolean }).onLine = true;
+    let recoveryFetches = 0;
+    mocks.fetchWithCsrf.mockImplementation(async (url: string) => {
+      if (url.startsWith('/api/article-state/recovery')) {
+        recoveryFetches += 1;
+        const item = recoveryFetches === 1 ? initialArticle : refreshedArticle;
+        return new Response(
+          JSON.stringify({
+            articles: [item],
+            nextCursor: null,
+            reasonCounts: {
+              actionable: 1,
+              all: 1,
+              preference_model: 1,
+              manual_hide: 0,
+              rejected: 0,
+              hide_on_open: 0,
+            },
+            feeds: [
+              {
+                id: 'feed-alpha',
+                title: 'Alpha Tech',
+                enabled: true,
+                count: 1,
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    const target = dom.document.getElementById('app')!;
+    mountedInstance = mount(RecoveryPageComponent, { target });
+    await flushUi();
+
+    expect(recoveryFetches).toBe(1);
+    expect(target.querySelector('[data-offline-banner]')).toBeNull();
+    expect(target.textContent).toContain('Initial Live Story');
+
+    // Mismatched scope is ignored
+    dom.window.dispatchEvent(
+      new dom.CustomEvent(OFFLINE_SYNC_RECONCILED_EVENT, {
+        detail: { scope: 'other-user' },
+      }),
+    );
+    await flushUi();
+    expect(recoveryFetches).toBe(1);
+
+    // Offline browser is ignored
+    (navigator as { onLine: boolean }).onLine = false;
+    dom.window.dispatchEvent(
+      new dom.CustomEvent(OFFLINE_SYNC_RECONCILED_EVENT, {
+        detail: { scope: 'reader' },
+      }),
+    );
+    await flushUi();
+    expect(recoveryFetches).toBe(1);
+    (navigator as { onLine: boolean }).onLine = true;
+
+    // Expired session is ignored
+    markSessionExpired();
+    dom.window.dispatchEvent(
+      new dom.CustomEvent(OFFLINE_SYNC_RECONCILED_EVENT, {
+        detail: { scope: 'reader' },
+      }),
+    );
+    await flushUi();
+    expect(recoveryFetches).toBe(1);
+    clearSessionExpired();
+
+    // Matching scope online and authorized triggers silent live refresh even with offlineFallback === false
+    dom.window.dispatchEvent(
+      new dom.CustomEvent(OFFLINE_SYNC_RECONCILED_EVENT, {
+        detail: { scope: 'reader' },
+      }),
+    );
+    await flushUi();
+    expect(recoveryFetches).toBe(2);
+    expect(target.textContent).toContain('Post-Sync Refreshed Story');
+    expect(target.textContent).not.toContain('Initial Live Story');
+  });
+
+  it('drops stale loadRecovery responses after awaiting reconciliation and falls back safely when IndexedDB throws', async () => {
+    const now = 1_700_000_000_000;
+    const staleArticle: recoveryClient.RecoveryArticle = {
+      ...makeRecoveryArticle(70, now),
+      id: 'rec-stale-1',
+      title: 'Stale Actionable Story',
+      hideReason: 'preference_model',
+    };
+    const newerArticle: recoveryClient.RecoveryArticle = {
+      ...makeRecoveryArticle(71, now - 1000),
+      id: 'rec-newer-manual',
+      title: 'Newer Manual Story',
+      hideReason: 'manual_hide',
+    };
+
+    (navigator as { onLine: boolean }).onLine = true;
+    mocks.fetchWithCsrf.mockImplementation(async (url: string) => {
+      if (url.startsWith('/api/article-state/recovery')) {
+        const isManual = url.includes('reason=manual_hide');
+        return new Response(
+          JSON.stringify({
+            articles: [isManual ? newerArticle : staleArticle],
+            nextCursor: null,
+            reasonCounts: {
+              actionable: 2,
+              all: 2,
+              preference_model: 1,
+              manual_hide: 1,
+              rejected: 0,
+              hide_on_open: 0,
+            },
+            feeds: [
+              {
+                id: 'feed-alpha',
+                title: 'Alpha Tech',
+                enabled: true,
+                count: 2,
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    // Pause the first outbox read during reconciliation to simulate a slow IDB read
+    const originalGetAllRecords = memory.getAllRecords;
+    const reconcileGate: { release: (() => void) | null } = { release: null };
+    const firstReconcileStarted = new Promise<void>((resolve) => {
+      let pausedOnce = false;
+      memory.getAllRecords = async (name: string) => {
+        if (name === 'outbox' && !pausedOnce) {
+          pausedOnce = true;
+          resolve();
+          await new Promise<void>((release) => {
+            reconcileGate.release = release;
+          });
+        }
+        return originalGetAllRecords(name);
+      };
+    });
+
+    try {
+      const target = dom.document.getElementById('app')!;
+      mountedInstance = mount(RecoveryPageComponent, { target });
+      await firstReconcileStarted;
+
+      // Switch filter while the first request is awaiting reconcileArticlesWithOfflineState
+      const manualBtn = target.querySelector(
+        '[data-reason-filter="manual_hide"]',
+      ) as HTMLButtonElement | null;
+      expect(manualBtn).not.toBeNull();
+      manualBtn!.click();
+      await flushUi();
+
+      expect(target.textContent).toContain('Newer Manual Story');
+
+      // Now release the stale request's reconciliation -> sequence check must drop it
+      reconcileGate.release?.();
+      await flushUi();
+      expect(target.textContent).toContain('Newer Manual Story');
+      expect(target.textContent).not.toContain('Stale Actionable Story');
+
+      // IndexedDB unavailable during reconciliation -> safely falls back to fetched server articles
+      memory.getAllRecords = async () => {
+        throw new Error('IndexedDB unavailable');
+      };
+      const actionableBtn = target.querySelector(
+        '[data-reason-filter="actionable"]',
+      ) as HTMLButtonElement | null;
+      expect(actionableBtn).not.toBeNull();
+      actionableBtn!.click();
+      await flushUi();
+
+      expect(target.textContent).toContain('Stale Actionable Story');
+      expect(target.querySelector('[data-offline-banner]')).toBeNull();
+    } finally {
+      reconcileGate.release?.();
+      memory.getAllRecords = originalGetAllRecords;
+    }
   });
 
   it('uses shallow goto with page state on reason, feed, search query, and reset filter changes', async () => {

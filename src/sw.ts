@@ -14,7 +14,7 @@ import {
 } from '@vite-pwa/workbox-swkit/precaching';
 import { registerRoute } from '@vite-pwa/workbox-swkit/routing';
 import { CacheFirst } from '@vite-pwa/workbox-swkit/strategies';
-import { getMetaValue } from './lib/offline/db';
+import { getMetaValue, getMetaValues } from './lib/offline/db';
 import {
   getOfflineMutations,
   replayOfflineMutations,
@@ -174,6 +174,59 @@ function buildOfflineArticlePayload(
     explicitly_hidden: explicitHide,
     rejected: Boolean(cached.rejected || cached.thumbs_down),
     archive_url: null,
+    reading_progress_ratio: cached.reading_progress_ratio ?? null,
+    reading_checkpoint_heading_id: cached.reading_checkpoint_heading_id ?? null,
+    reading_checkpoint_heading_text:
+      cached.reading_checkpoint_heading_text ?? null,
+    reading_checkpoint_updated_at: cached.reading_checkpoint_updated_at ?? null,
+  };
+}
+
+function normalizeOfflineCheckpointHeading(
+  value: unknown,
+  maxLength: number,
+): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  return trimmed.slice(0, maxLength);
+}
+
+function buildOfflineReadingCheckpoint(
+  cached: OfflineArticle | CachedArticle,
+): {
+  ratio: number;
+  headingId: string | null;
+  headingText: string | null;
+  updatedAt: number;
+} | null {
+  if (
+    typeof cached.reading_progress_ratio !== 'number' ||
+    !Number.isFinite(cached.reading_progress_ratio)
+  ) {
+    return null;
+  }
+  const ratio =
+    Math.round(
+      Math.min(1, Math.max(0, cached.reading_progress_ratio)) * 10000,
+    ) / 10000;
+  const updatedAt =
+    typeof cached.reading_checkpoint_updated_at === 'number' &&
+    Number.isFinite(cached.reading_checkpoint_updated_at) &&
+    cached.reading_checkpoint_updated_at > 0
+      ? Math.floor(cached.reading_checkpoint_updated_at)
+      : 0;
+  return {
+    ratio,
+    headingId: normalizeOfflineCheckpointHeading(
+      cached.reading_checkpoint_heading_id,
+      200,
+    ),
+    headingText: normalizeOfflineCheckpointHeading(
+      cached.reading_checkpoint_heading_text,
+      240,
+    ),
+    updatedAt,
   };
 }
 
@@ -484,6 +537,9 @@ export function buildOfflineSvelteKitDataResponse(
       uses: { params: ['id'], url: 1 },
     };
   } else if (articleDetailMatch && options.cachedArticle) {
+    const readingCheckpoint = buildOfflineReadingCheckpoint(
+      options.cachedArticle,
+    );
     pageNode = {
       type: 'data',
       data: flattenDevalueData({
@@ -495,6 +551,7 @@ export function buildOfflineSvelteKitDataResponse(
         markedReadOnOpen: false,
         crawlStatus: 'idle',
         offlineFallback: true,
+        ...(readingCheckpoint ? { readingCheckpoint } : {}),
       }),
       uses: { params: ['id'], url: 1 },
     };
@@ -569,37 +626,35 @@ registerRoute(
             targetArticleId = '';
           }
         }
-        const [
-          layoutSummary,
-          storedHideOnOpen,
-          storedOpenMode,
-          cachedArticle,
-          storedDefaultSort,
-          storedDefaultFilter,
-        ] = await Promise.all([
-          invalidated.startsWith('1')
+        const includeLayoutMeta = invalidated.startsWith('1');
+        const hideOnOpenKey = `hide-on-open:${activeScope}`;
+        const openModeKey = `article-open-mode:${activeScope}`;
+        const defaultSortKey = `default-article-sort:${activeScope}`;
+        const defaultFilterKey = `default-feed-filter:${activeScope}`;
+        const metaKeys = includeLayoutMeta
+          ? [hideOnOpenKey, openModeKey, defaultSortKey, defaultFilterKey]
+          : [defaultSortKey, defaultFilterKey];
+        const [layoutSummary, metaValues, cachedArticle] = await Promise.all([
+          includeLayoutMeta
             ? getCachedLayoutFeedSummary(activeScope).catch(() => null)
             : Promise.resolve(null),
-          invalidated.startsWith('1')
-            ? getMetaValue(`hide-on-open:${activeScope}`).catch(() => undefined)
-            : Promise.resolve(undefined),
-          invalidated.startsWith('1')
-            ? getMetaValue(`article-open-mode:${activeScope}`).catch(
-                () => undefined,
-              )
-            : Promise.resolve(undefined),
+          getMetaValues(metaKeys).catch(
+            () => new Map<string, string | number | undefined>(),
+          ),
           targetArticleId
             ? getCachedArticleById(activeScope, targetArticleId).catch(
                 () => null,
               )
             : Promise.resolve(null),
-          getMetaValue(`default-article-sort:${activeScope}`).catch(
-            () => undefined,
-          ),
-          getMetaValue(`default-feed-filter:${activeScope}`).catch(
-            () => undefined,
-          ),
         ]);
+        const storedHideOnOpen = includeLayoutMeta
+          ? metaValues.get(hideOnOpenKey)
+          : undefined;
+        const storedOpenMode = includeLayoutMeta
+          ? metaValues.get(openModeKey)
+          : undefined;
+        const storedDefaultSort = metaValues.get(defaultSortKey);
+        const storedDefaultFilter = metaValues.get(defaultFilterKey);
         const fallback = buildOfflineSvelteKitDataResponse(url, {
           scope: activeScope,
           layoutSummary,

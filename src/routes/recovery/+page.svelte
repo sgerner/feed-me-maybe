@@ -1,12 +1,7 @@
 <script lang="ts">
   import { getContext, onDestroy, onMount, tick, untrack } from 'svelte';
   import { SvelteSet, SvelteURLSearchParams } from 'svelte/reactivity';
-  import {
-    beforeNavigate,
-    goto,
-    invalidate,
-    refreshAll,
-  } from '$app/navigation';
+  import { beforeNavigate, goto, refreshAll } from '$app/navigation';
   import { page as pageStore } from '$app/state';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import PaginationControl from '#lib/components/PaginationControl.svelte';
@@ -18,19 +13,18 @@
     redirectToLoginOnUnauthorized,
     subscribeSessionAuth,
   } from '#lib/client/auth.ts';
-  import { fetchWithCsrf } from '#lib/client/csrf.ts';
-  import { OFFLINE_SYNC_RECONCILED_EVENT } from '#lib/client/triage.ts';
+  import {
+    enqueueTriageMutations,
+    invalidateReaderCounts,
+    OFFLINE_SYNC_RECONCILED_EVENT,
+    resolveTriageErrorToastMessage,
+    submitArticleStateMutation,
+    submitArticleStateUndo,
+  } from '#lib/client/triage.ts';
   import {
     createMutationIntentMetadata,
-    notifyOutboxChangedEvent,
     settleSupersededOfflineMutations,
   } from '#lib/client/mutation-lifecycle.ts';
-  import {
-    extractMutationWatermarkMetadata,
-    getStoredStateAnchorHeader,
-    hasMutationWatermarkPayload,
-    recordMutationWatermarkAndRefreshIfRolledBack,
-  } from '#lib/client/watermark-sync.ts';
   import LoadingState from '#lib/components/LoadingState.svelte';
   import SpinnerButton from '#lib/components/SpinnerButton.svelte';
   import AutoHideAttribution from '#lib/components/AutoHideAttribution.svelte';
@@ -84,7 +78,6 @@
   import {
     applyMutationsToCachedArticles,
     cacheArticles,
-    enqueueOfflineMutations,
     getCachedArticles,
     reconcileArticlesWithOfflineState,
     type OfflineArticle,
@@ -791,13 +784,25 @@
       };
       if (sequence !== requestSequence) return false;
 
+      const incomingRaw = payload.articles || [];
+      const incomingCursor = payload.nextCursor ?? null;
+      const knownFeeds: Array<RecoveryFeedOption | SearchFeedMetadata> = [
+        ...layoutFeedMetadata(),
+        ...(Array.isArray(payload.feeds) ? payload.feeds : feeds),
+      ];
+      const reconciled = await reconcileRecoveryArticles(incomingRaw, {
+        knownFeeds,
+        reason: selectedReason,
+        kind: selectedKind,
+      });
+      if (sequence !== requestSequence) return false;
+
       const wasOfflineFallback = offlineFallback;
       offlineFallback = false;
       if (!append) {
         errorMessage = '';
       }
-      const incoming = payload.articles || [];
-      const incomingCursor = payload.nextCursor ?? null;
+      const incoming = reconciled.articles;
       if (!append && wasOfflineFallback && selectedIds.size > 0) {
         const incomingIdSet = new SvelteSet(incoming.map((item) => item.id));
         for (const id of [...selectedIds]) {
@@ -806,14 +811,10 @@
           }
         }
       }
-      if (incoming.length > 0) {
-        const knownFeeds = [
-          ...(Array.isArray(payload.feeds) ? payload.feeds : feeds),
-          ...layoutFeedMetadata(),
-        ];
+      if (incomingRaw.length > 0) {
         void cacheArticles(
           offlineScope(),
-          incoming.map((item) => toOfflineCacheArticle(item, knownFeeds)),
+          incomingRaw.map((item) => toOfflineCacheArticle(item, knownFeeds)),
         ).catch(() => undefined);
       }
       let firstNewItemId: string | null = null;
@@ -847,6 +848,7 @@
       if (!append && Array.isArray(payload.feeds)) {
         feeds = payload.feeds;
       }
+      applyRecoveryReconciliationAdjustments(reconciled);
       writeRecoverySnapshot(append ? undefined : 0);
       if (!silent || wasOfflineFallback) {
         statusAnnouncement = buildLoadedAnnouncement(articles.length, false);
@@ -1218,6 +1220,125 @@
     }
   }
 
+  type RecoveryReconciliationResult = {
+    articles: RecoveryArticle[];
+    removed: RecoveryArticle[];
+    reasonChanges: Array<{
+      previous: RecoveryArticle;
+      next: RecoveryArticle;
+    }>;
+    prunedIds: string[];
+    applied: boolean;
+  };
+
+  async function reconcileRecoveryArticles(
+    items: RecoveryArticle[],
+    options: {
+      knownFeeds: ReadonlyArray<RecoveryFeedOption | SearchFeedMetadata>;
+      reason: RecoveryReasonFilter;
+      kind: 'hidden' | null;
+    },
+  ): Promise<RecoveryReconciliationResult> {
+    if (items.length === 0) {
+      return {
+        articles: [],
+        removed: [],
+        reasonChanges: [],
+        prunedIds: [],
+        applied: true,
+      };
+    }
+    try {
+      const offlineInputs = items.map((item) =>
+        toOfflineCacheArticle(item, options.knownFeeds),
+      );
+      const reconciledRaw = await reconcileArticlesWithOfflineState(
+        offlineScope(),
+        offlineInputs,
+      );
+      const reconciledById = new Map(
+        reconciledRaw.map((entry) => [entry.id, entry]),
+      );
+      const feedMetaById = new Map<string, SearchFeedMetadata>(
+        options.knownFeeds
+          .filter((feed) => Boolean(feed?.id))
+          .map((feed) => [feed.id, feed]),
+      );
+      const nextKept: RecoveryArticle[] = [];
+      const removed: RecoveryArticle[] = [];
+      const reasonChanges: Array<{
+        previous: RecoveryArticle;
+        next: RecoveryArticle;
+      }> = [];
+      const prunedIds: string[] = [];
+
+      for (const original of items) {
+        const updated = reconciledById.get(original.id);
+        if (!updated) {
+          prunedIds.push(original.id);
+          removed.push(original);
+          continue;
+        }
+        const stillHiddenOrRejected =
+          updated.cleared_at == null &&
+          Boolean(updated.hidden || updated.thumbs_down || updated.rejected);
+        if (!stillHiddenOrRejected) {
+          prunedIds.push(original.id);
+          removed.push(original);
+          continue;
+        }
+        const candidate: RecoveryArticle = {
+          ...original,
+          ...mapCachedToRecoveryArticle(updated, feedMetaById),
+          stateChangedAt: original.stateChangedAt,
+        };
+        if (effectiveHideReason(original) !== effectiveHideReason(candidate)) {
+          reasonChanges.push({ previous: original, next: candidate });
+        }
+        const matchesFilter = matchesActiveRecoveryFilter(candidate, {
+          reason: options.reason,
+          kind: options.kind,
+        });
+        if (!matchesFilter) {
+          prunedIds.push(original.id);
+          continue;
+        }
+        nextKept.push(candidate);
+      }
+
+      return {
+        articles: nextKept,
+        removed,
+        reasonChanges,
+        prunedIds,
+        applied: true,
+      };
+    } catch {
+      return {
+        articles: items,
+        removed: [],
+        reasonChanges: [],
+        prunedIds: [],
+        applied: false,
+      };
+    }
+  }
+
+  function applyRecoveryReconciliationAdjustments(
+    result: RecoveryReconciliationResult,
+  ): void {
+    for (const id of result.prunedIds) {
+      selectedIds.delete(id);
+    }
+    if (result.removed.length > 0) {
+      adjustLocalCounts(result.removed, -1);
+    }
+    for (const change of result.reasonChanges) {
+      adjustLocalCounts([change.previous], -1);
+      adjustLocalCounts([change.next], 1);
+    }
+  }
+
   function resolveRecoveryExternalUrl(article: RecoveryArticle): string {
     return resolveArticlePrimaryExternalUrl({
       url: article.url,
@@ -1379,8 +1500,7 @@
         blockedStatus !== undefined ? { blockedStatus } : undefined,
       );
       if (compensating.length === 0) return;
-      await enqueueOfflineMutations(scope, compensating);
-      notifyOutboxChangedEvent(scope);
+      await enqueueTriageMutations(scope, compensating);
 
       if (blockedStatus === 401) {
         markSessionExpired();
@@ -1424,6 +1544,8 @@
         writeRecoveryReaderQueue();
       }
 
+      invalidateReaderCounts();
+
       const count = snapshotArticles.length;
       const actionNoun = actionKind === 'boost' ? 'boost' : 'restore';
       statusAnnouncement =
@@ -1439,76 +1561,26 @@
     };
 
     try {
-      if (navigator.onLine === false) {
-        await queueCompensatingUndo();
-        return;
-      }
-      const anchorHeaders = await getStoredStateAnchorHeader(scope);
-      const undoRes = await fetchWithCsrf('/api/article-state/undo', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...anchorHeaders,
-        },
-        body: JSON.stringify({ operationId }),
+      const undoTransport = await submitArticleStateUndo({
+        scope,
+        operationId,
       });
-      if (undoRes.status === 401) {
+      if (undoTransport.kind === 'unauthorized') {
         await queueCompensatingUndo(401);
         return;
       }
-      if (!undoRes.ok) {
-        if (isTransientHttpStatus(undoRes.status)) {
-          await queueCompensatingUndo();
-          return;
-        }
-        const errPayload = (await undoRes
-          .clone()
-          .json()
-          .catch(() => null)) as Record<string, unknown> | null;
-        if (hasMutationWatermarkPayload(errPayload)) {
-          await recordMutationWatermarkAndRefreshIfRolledBack(
-            scope,
-            typeof errPayload?.previousServerStateAt === 'number'
-              ? errPayload.previousServerStateAt
-              : undefined,
-            typeof errPayload?.serverStateAt === 'number'
-              ? errPayload.serverStateAt
-              : undefined,
-            extractMutationWatermarkMetadata(errPayload),
-          );
-        }
+      if (undoTransport.kind === 'transient') {
+        await queueCompensatingUndo();
+        return;
+      }
+      if (undoTransport.kind === 'http_error') {
         throw new Error(
           actionKind === 'boost'
             ? 'Could not undo this boost.'
             : 'Could not undo this restore.',
         );
       }
-      const outcome = (await undoRes.json()) as {
-        restoredArticleIds?: string[];
-        conflicts?: string[];
-        previousServerStateAt?: number;
-        serverStateAt?: number;
-        previousServerRevision?: number;
-        serverRevision?: number;
-        stateLineageId?: string | null;
-        previousStateHistoryAnchor?: string | null;
-        stateHistoryAnchor?: string | null;
-        stateAnchorPresent?: boolean;
-      };
-      if (
-        hasMutationWatermarkPayload(
-          outcome as unknown as Record<string, unknown>,
-        )
-      ) {
-        await recordMutationWatermarkAndRefreshIfRolledBack(
-          scope,
-          outcome.previousServerStateAt,
-          outcome.serverStateAt,
-          extractMutationWatermarkMetadata(
-            outcome as unknown as Record<string, unknown>,
-          ),
-        );
-      }
+      const outcome = undoTransport.data;
       const revertedIds = new SvelteSet(outcome.restoredArticleIds || []);
       if (revertedIds.size === 0) {
         addToast(
@@ -1570,7 +1642,7 @@
         }
       }
 
-      void invalidate('app:reader-counts');
+      invalidateReaderCounts();
 
       const count = revertedIds.size;
       const actionNoun = actionKind === 'boost' ? 'boost' : 'restore';
@@ -1596,18 +1668,13 @@
         );
       }
     } catch (error) {
-      if (navigator.onLine === false || isTransientNetworkError(error)) {
-        try {
-          await queueCompensatingUndo();
-          return;
-        } catch {
-          // Fall through to error toast below.
-        }
-      }
       addToast(
-        actionKind === 'boost'
-          ? 'Could not undo this boost'
-          : 'Could not undo this restore',
+        resolveTriageErrorToastMessage(
+          error,
+          actionKind === 'boost'
+            ? 'Could not undo this boost'
+            : 'Could not undo this restore',
+        ),
         'error',
       );
     }
@@ -1680,7 +1747,7 @@
 
     const queueOfflineMutation = async () => {
       const scope = offlineScope();
-      await enqueueOfflineMutations(
+      await enqueueTriageMutations(
         scope,
         targetIds.map((articleId) => ({
           articleId,
@@ -1723,26 +1790,17 @@
       }
 
       const scope = offlineScope();
-      const anchorHeaders = await getStoredStateAnchorHeader(scope);
-      const response = await fetchWithCsrf('/api/article-state', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Idempotency-Key': intent.idempotencyKey,
-          ...anchorHeaders,
-        },
-        body: JSON.stringify({
-          articleIds: targetIds,
-          action,
-          idempotencyKey: intent.idempotencyKey,
-          queuedAt: intent.queuedAt,
-        }),
+      const transport = await submitArticleStateMutation({
+        scope,
+        articleIds: targetIds,
+        action,
+        idempotencyKey: intent.idempotencyKey,
+        queuedAt: intent.queuedAt,
       });
-      if (response.status === 401) {
+      if (transport.kind === 'unauthorized') {
         markSessionExpired();
         recoveryUnauthorized = true;
-        const scope = offlineScope();
-        await enqueueOfflineMutations(
+        await enqueueTriageMutations(
           scope,
           targetIds.map((articleId) => ({
             articleId,
@@ -1752,7 +1810,6 @@
             blockedStatus: 401,
           })),
         );
-        notifyOutboxChangedEvent(scope);
         clearPending();
         await removeArticlesAndRefocus(pendingArticles, focusGuard, {
           skipAutoAppend: true,
@@ -1768,56 +1825,25 @@
         await redirectToLoginOnUnauthorized();
         return;
       }
-      if (!response.ok) {
-        if (isTransientHttpStatus(response.status)) {
-          await queueOfflineMutation();
-          return;
-        }
-        const errPayload = (await response
-          .clone()
-          .json()
-          .catch(() => null)) as Record<string, unknown> | null;
-        if (hasMutationWatermarkPayload(errPayload)) {
-          await recordMutationWatermarkAndRefreshIfRolledBack(
-            scope,
-            typeof errPayload?.previousServerStateAt === 'number'
-              ? errPayload.previousServerStateAt
-              : undefined,
-            typeof errPayload?.serverStateAt === 'number'
-              ? errPayload.serverStateAt
-              : undefined,
-            extractMutationWatermarkMetadata(errPayload),
-          );
-        }
-        const message = await responseErrorMessage(
-          response,
+      if (transport.kind === 'transient') {
+        await queueOfflineMutation();
+        return;
+      }
+      if (transport.kind === 'http_error') {
+        const fallbackMessage =
           action === 'boost'
             ? targetIds.length === 1
               ? 'Could not boost this article.'
               : 'Could not boost selected articles.'
             : targetIds.length === 1
               ? 'Could not restore this article.'
-              : 'Could not restore selected articles.',
-        );
-        const httpError = new Error(message);
-        (httpError as Error & { isHttpError?: boolean }).isHttpError = true;
-        throw httpError;
+              : 'Could not restore selected articles.';
+        throw new Error(transport.message ?? fallbackMessage);
       }
       clearSessionExpired();
       recoveryUnauthorized = false;
 
-      const result = (await response.json()) as {
-        operationId?: string;
-        changes?: Array<{ articleId: string; changed: boolean }>;
-        previousServerStateAt?: number;
-        serverStateAt?: number;
-        previousServerRevision?: number;
-        serverRevision?: number;
-        stateLineageId?: string | null;
-        previousStateHistoryAnchor?: string | null;
-        stateHistoryAnchor?: string | null;
-        stateAnchorPresent?: boolean;
-      };
+      const result = transport.data;
 
       await settleSupersededOfflineMutations(
         scope,
@@ -1830,21 +1856,7 @@
           type: action,
         })),
       ).catch(() => undefined);
-      if (
-        hasMutationWatermarkPayload(
-          result as unknown as Record<string, unknown>,
-        )
-      ) {
-        await recordMutationWatermarkAndRefreshIfRolledBack(
-          scope,
-          result.previousServerStateAt,
-          result.serverStateAt,
-          extractMutationWatermarkMetadata(
-            result as unknown as Record<string, unknown>,
-          ),
-        );
-      }
-      void invalidate('app:reader-counts');
+      invalidateReaderCounts();
 
       const snapshotArticles = pendingArticles.map((item) => ({ ...item }));
       clearPending();
@@ -1887,23 +1899,22 @@
       } else {
         addToast(toastLabel, 'success');
       }
-    } catch (error) {
-      if (navigator.onLine === false || isTransientNetworkError(error)) {
-        try {
-          await queueOfflineMutation();
-          return;
-        } catch {
-          // Fall through to error toast below.
-        }
+
+      if (
+        action === 'boost' &&
+        typeof result.warning === 'string' &&
+        result.warning.trim()
+      ) {
+        addToast(result.warning.trim(), 'warning');
       }
-      addToast(
+    } catch (error) {
+      const fallbackMessage =
         error instanceof Error
           ? error.message
           : action === 'boost'
             ? 'Keep & boost failed'
-            : 'Restore failed',
-        'error',
-      );
+            : 'Restore failed';
+      addToast(resolveTriageErrorToastMessage(error, fallbackMessage), 'error');
       clearPending();
       await tick();
       focusGuard.retain([
@@ -2182,69 +2193,22 @@
           enabled: feed.enabled,
         })),
       ];
-      const feedMetaById = new Map(
-        knownFeeds.filter((feed) => Boolean(feed?.id)).map((f) => [f.id, f]),
-      );
       void (async () => {
-        try {
-          const offlineInputs = kept.map((item) =>
-            toOfflineCacheArticle(item, knownFeeds),
-          );
-          const reconciledRaw = await reconcileArticlesWithOfflineState(
-            offlineScope(),
-            offlineInputs,
-          );
-          if (restoreSequence !== requestSequence) return;
-          const reconciledById = new Map(
-            reconciledRaw.map((entry) => [entry.id, entry]),
-          );
-          const nextKept: RecoveryArticle[] = [];
-          for (const original of kept) {
-            const updated = reconciledById.get(original.id);
-            if (!updated) {
-              selectedIds.delete(original.id);
-              adjustLocalCounts([original], -1);
-              continue;
-            }
-            const stillHiddenOrRejected =
-              updated.cleared_at == null &&
-              Boolean(
-                updated.hidden || updated.thumbs_down || updated.rejected,
-              );
-            if (!stillHiddenOrRejected) {
-              selectedIds.delete(original.id);
-              adjustLocalCounts([original], -1);
-              continue;
-            }
-            const candidate: RecoveryArticle = {
-              ...original,
-              ...mapCachedToRecoveryArticle(updated, feedMetaById),
-              stateChangedAt: original.stateChangedAt,
-            };
-            if (
-              effectiveHideReason(original) !== effectiveHideReason(candidate)
-            ) {
-              adjustLocalCounts([original], -1);
-              adjustLocalCounts([candidate], 1);
-            }
-            const matchesFilter = matchesActiveRecoveryFilter(candidate, {
-              reason: activeReason,
-              kind: activeKind,
-            });
-            if (!matchesFilter) {
-              selectedIds.delete(original.id);
-              continue;
-            }
-            nextKept.push(candidate);
-          }
-          articles = nextKept;
-          statusAnnouncement = buildLoadedAnnouncement(nextKept.length, false);
-          writeRecoveryReaderQueue();
-          writeRecoverySnapshot(snapshot.scrollTop, false);
-          await restoreRecoveryScrollPosition(snapshot.scrollTop);
-        } catch {
-          // Keep snapshot articles when IndexedDB is unavailable.
-        }
+        const reconciled = await reconcileRecoveryArticles(kept, {
+          knownFeeds,
+          reason: activeReason,
+          kind: activeKind,
+        });
+        if (!reconciled.applied || restoreSequence !== requestSequence) return;
+        applyRecoveryReconciliationAdjustments(reconciled);
+        articles = reconciled.articles;
+        statusAnnouncement = buildLoadedAnnouncement(
+          reconciled.articles.length,
+          false,
+        );
+        writeRecoveryReaderQueue();
+        writeRecoverySnapshot(snapshot.scrollTop, false);
+        await restoreRecoveryScrollPosition(snapshot.scrollTop);
       })();
     }
     return true;
@@ -2345,12 +2309,7 @@
       const detailScope = (event as CustomEvent<{ scope?: string } | undefined>)
         .detail?.scope;
       if (detailScope && detailScope !== offlineScope()) return;
-      if (
-        offlineFallback &&
-        !browserOffline &&
-        !recoveryUnauthorized &&
-        !isSessionExpired()
-      ) {
+      if (!browserOffline && !recoveryUnauthorized && !isSessionExpired()) {
         void refreshLiveRecovery({ silent: true });
       }
     };

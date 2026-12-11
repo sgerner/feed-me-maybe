@@ -326,7 +326,10 @@ describe('sidebar split folder rows, active category navigation, and Manage feed
       inboxMobileNav.querySelectorAll('a.mobile-core-nav-link-active'),
     );
     expect(inboxActiveMobile).toHaveLength(1);
-    expect(inboxActiveMobile[0]?.textContent?.trim()).toBe('Unread');
+    expect(inboxActiveMobile[0]?.textContent).toContain('Unread');
+    expect(inboxActiveMobile[0]?.getAttribute('aria-label')).toBe(
+      'Unread, 6 unread',
+    );
     expect(inboxActiveMobile[0]?.getAttribute('aria-current')).toBe('page');
   });
 

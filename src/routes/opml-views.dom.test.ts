@@ -617,11 +617,27 @@ describe('OPML structured summary and full error disclosure across /settings and
     expect(dom.target.textContent).toContain('Added feeds (4)');
     expect(dom.target.textContent).toContain('Continue (4)');
 
-    // Inline remote OPML URL form on /onboarding submits trimmed URL via importOpmlUrl
+    // Remote OPML URL form is collapsed behind Import from URL on /onboarding and moves focus to input when expanded
+    expect(
+      dom.document.getElementById('onboarding-remote-opml-url'),
+    ).toBeNull();
+    const importFromUrlBtn = Array.from(
+      dom.target.querySelectorAll<HTMLButtonElement>('button'),
+    ).find(
+      (btn) =>
+        btn.textContent?.replace(/\s+/g, ' ').trim() === 'Import from URL',
+    );
+    expect(importFromUrlBtn).toBeDefined();
+    expect(importFromUrlBtn!.getAttribute('aria-expanded')).toBe('false');
+    importFromUrlBtn!.click();
+    await flushUi();
+    expect(importFromUrlBtn!.getAttribute('aria-expanded')).toBe('true');
+
     const onboardingUrlInput = dom.document.getElementById(
       'onboarding-remote-opml-url',
     ) as HTMLInputElement | null;
     expect(onboardingUrlInput).not.toBeNull();
+    expect(dom.document.activeElement).toBe(onboardingUrlInput);
     onboardingUrlInput!.value = 'https://remote.example/onboarding.opml';
     onboardingUrlInput!.dispatchEvent(new Event('input', { bubbles: true }));
     await flushUi();

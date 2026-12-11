@@ -561,4 +561,35 @@ describe('reader manual summarization UX, error recovery, focus, and offline cac
       'You are offline. Reconnect to generate an AI summary.',
     );
   });
+
+  it('hides the Retry button when a 502 summarize error returns retryable: false (e.g. truncation, refusal, or safe-fetch block)', async () => {
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json(
+        {
+          error: 'AI provider returned truncated JSON at output token limit',
+          retryable: false,
+        },
+        { status: 502 },
+      ),
+    );
+
+    mountReader({
+      article: makeArticle(),
+      canSummarize: true,
+      effectiveMode: 'app',
+    });
+
+    const summarizeBtn = host.querySelector<HTMLButtonElement>(
+      '[data-summarize-article]',
+    )!;
+    summarizeBtn.click();
+    await flushAsync();
+
+    const alert = host.querySelector('[data-summarize-error]');
+    expect(alert).not.toBeNull();
+    expect(alert!.textContent).toContain(
+      'AI provider returned truncated JSON at output token limit',
+    );
+    expect(alert!.querySelector('[data-retry-summarize]')).toBeNull();
+  });
 });

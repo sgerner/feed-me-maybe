@@ -8,11 +8,11 @@ import {
 export const READING_PROGRESS_STORAGE_KEY = 'feed-me-maybe:reading-progress';
 export const MAX_READING_PROGRESS_ENTRIES = 200;
 export const READING_PROGRESS_DEBOUNCE_MS = 150;
-export const ACTIVE_HEADING_OFFSET_PX = 96;
-export const SAVED_READ_COMPLETION_RATIO = 0.95;
+const ACTIVE_HEADING_OFFSET_PX = 96;
+const SAVED_READ_COMPLETION_RATIO = 0.95;
 export const READING_CHECKPOINT_DEBOUNCE_MS = 1_000;
-export const RESUME_CHECKPOINT_MIN_RATIO = 0.05;
-export const RESUME_CHECKPOINT_MIN_DELTA = 0.05;
+const RESUME_CHECKPOINT_MIN_RATIO = 0.05;
+const RESUME_CHECKPOINT_MIN_DELTA = 0.05;
 export const DETOUR_SCROLL_THRESHOLD_PX = 4;
 
 export type SavedReadingProgress = {
@@ -374,7 +374,7 @@ export function createScrollFrameCoalescer(
   };
 }
 
-export function escapeCssIdent(value: string): string {
+function escapeCssIdent(value: string): string {
   if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
     return CSS.escape(value);
   }
@@ -523,7 +523,7 @@ export function computeSpeechComfortBottomLimit(
   return limit;
 }
 
-export function normalizeHeadingComparisonText(
+function normalizeHeadingComparisonText(
   value: string | null | undefined,
 ): string {
   return (value ?? '')

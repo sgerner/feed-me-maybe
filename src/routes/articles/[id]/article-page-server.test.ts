@@ -1666,4 +1666,224 @@ describe('/articles/[id]/+page.server load', () => {
       .get() as { count: number };
     expect(queuedAiJobs.count).toBe(0);
   });
+
+  it('projects mode-aware HTML columns and allowlists client article keys across app, archive, iframe, and proxy modes', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { load } = await import('./+page.server');
+    const db = getDb();
+    const now = Date.now();
+
+    const OMITTED_KEYS = [
+      'guid',
+      'normalized_title',
+      'saved_at',
+      'hidden_at',
+      'rejected_at',
+      'updated_at',
+      'heuristic_score',
+      'jev_score',
+      'jev_processed_at',
+      'jev_error',
+      'combined_score',
+      'ranking_refreshed_at',
+      'created_at',
+      'state_version',
+      'cleared_at',
+      'feed_fetch_full_text',
+      'feed_css_selector',
+      'feed_remove_selector',
+      'feed_auth_username',
+      'feed_auth_password',
+      'feed_cookie_header',
+      'feed_poll_suspended_reason',
+      'reading_progress_ratio',
+      'reading_checkpoint_heading_id',
+      'reading_checkpoint_heading_text',
+      'reading_checkpoint_updated_at',
+    ];
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, open_mode, fetch_full_text, css_selector, remove_selector, created_at, updated_at)
+       VALUES ('feed-proj', 'https://proj.example/rss', 'Projection Feed', 1, 'app', 0, '.body', '.ads', ?, ?)`,
+    ).run(now, now);
+
+    const feedHtml = '<p>Original feed HTML body.</p>';
+    const crawledHtml = '<p>Crawled publisher full text body.</p>';
+    const archiveHtml = '<p>Stored archive mirror snapshot body.</p>';
+
+    // Non-crawled article with duplicate feed_content and stored archive_content
+    db.prepare(
+      `INSERT INTO articles (
+         id, feed_id, guid, url, title, normalized_title, summary,
+         content, feed_content, archive_content, archive_title, archive_url,
+         body_origin, heuristic_score, jev_score, combined_score,
+         fetched_at, created_at, updated_at
+       ) VALUES (
+         'art-non-crawled', 'feed-proj', 'guid-1', 'https://proj.example/1', 'Non-Crawled Story', 'non crawled story', 'Summary text.',
+         ?, ?, ?, 'Archived Title', 'https://archive.ph/snap-1',
+         'full', 50, 0.8, 75, ?, ?, ?
+       )`,
+    ).run(feedHtml, feedHtml, archiveHtml, now, now, now);
+
+    // Crawled article with distinct content, feed_content, and archive_content
+    db.prepare(
+      `INSERT INTO articles (
+         id, feed_id, guid, url, title, normalized_title, summary,
+         content, feed_content, archive_content, archive_title, archive_url,
+         body_origin, fetched_at, created_at, updated_at
+       ) VALUES (
+         'art-crawled', 'feed-proj', 'guid-2', 'https://proj.example/2', 'Crawled Story', 'crawled story', 'Summary text.',
+         ?, ?, ?, 'Archived Crawled Title', 'https://archive.ph/snap-2',
+         'crawled', ?, ?, ?
+       )`,
+    ).run(crawledHtml, feedHtml, archiveHtml, now, now, now);
+
+    // 1. app mode, non-crawled: includes content, omits feed_content and archive_content, sets has_archive_content = true
+    const appNonCrawled = (await load({
+      params: { id: 'art-non-crawled' },
+      locals: { sessionId: 'sess-proj' },
+      url: new URL('http://localhost/articles/art-non-crawled?mode=app'),
+    } as never)) as { article: Record<string, unknown>; effectiveMode: string };
+    expect(appNonCrawled.effectiveMode).toBe('app');
+    expect(appNonCrawled.article.content).toBe(feedHtml);
+    expect('feed_content' in appNonCrawled.article).toBe(false);
+    expect('archive_content' in appNonCrawled.article).toBe(false);
+    expect(appNonCrawled.article.has_archive_content).toBe(true);
+    for (const key of OMITTED_KEYS) {
+      expect(key in appNonCrawled.article).toBe(false);
+    }
+
+    // 2. app mode, crawled: includes content and feed_content, omits archive_content, sets has_archive_content = true
+    const appCrawled = (await load({
+      params: { id: 'art-crawled' },
+      locals: { sessionId: 'sess-proj' },
+      url: new URL('http://localhost/articles/art-crawled?mode=app'),
+    } as never)) as { article: Record<string, unknown> };
+    expect(appCrawled.article.content).toBe(crawledHtml);
+    expect(appCrawled.article.feed_content).toBe(feedHtml);
+    expect('archive_content' in appCrawled.article).toBe(false);
+    expect(appCrawled.article.has_archive_content).toBe(true);
+
+    // 3. archive mode: includes content and archive_content, and feed_content only for crawled articles
+    const archiveNonCrawled = (await load({
+      params: { id: 'art-non-crawled' },
+      locals: { sessionId: 'sess-proj' },
+      url: new URL('http://localhost/articles/art-non-crawled?mode=archive'),
+    } as never)) as { article: Record<string, unknown> };
+    expect(archiveNonCrawled.article.content).toBe(feedHtml);
+    expect(archiveNonCrawled.article.archive_content).toBe(archiveHtml);
+    expect(archiveNonCrawled.article.has_archive_content).toBe(true);
+    expect('feed_content' in archiveNonCrawled.article).toBe(false);
+
+    const archiveCrawled = (await load({
+      params: { id: 'art-crawled' },
+      locals: { sessionId: 'sess-proj' },
+      url: new URL('http://localhost/articles/art-crawled?mode=archive'),
+    } as never)) as { article: Record<string, unknown> };
+    expect(archiveCrawled.article.content).toBe(crawledHtml);
+    expect(archiveCrawled.article.feed_content).toBe(feedHtml);
+    expect(archiveCrawled.article.archive_content).toBe(archiveHtml);
+
+    // 4. iframe and proxy modes: omit all three HTML body columns
+    for (const embeddedMode of ['iframe', 'proxy'] as const) {
+      const embedded = (await load({
+        params: { id: 'art-crawled' },
+        locals: { sessionId: 'sess-proj' },
+        url: new URL(
+          `http://localhost/articles/art-crawled?mode=${embeddedMode}`,
+        ),
+      } as never)) as {
+        article: Record<string, unknown>;
+        effectiveMode: string;
+      };
+      expect(embedded.effectiveMode).toBe(embeddedMode);
+      expect('content' in embedded.article).toBe(false);
+      expect('feed_content' in embedded.article).toBe(false);
+      expect('archive_content' in embedded.article).toBe(false);
+      expect(embedded.article.has_archive_content).toBe(true);
+      for (const key of OMITTED_KEYS) {
+        expect(key in embedded.article).toBe(false);
+      }
+    }
+
+    // 5. Global article_open_mode = 'iframe' without ?mode= param also omits HTML bodies
+    db.prepare("UPDATE feeds SET open_mode = '' WHERE id = 'feed-proj'").run();
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('article_open_mode', 'iframe', ?)",
+    ).run(now);
+    const globalIframe = (await load({
+      params: { id: 'art-crawled' },
+      locals: { sessionId: 'sess-proj' },
+      url: new URL('http://localhost/articles/art-crawled'),
+    } as never)) as { article: Record<string, unknown>; effectiveMode: string };
+    expect(globalIframe.effectiveMode).toBe('iframe');
+    expect('content' in globalIframe.article).toBe(false);
+    expect('feed_content' in globalIframe.article).toBe(false);
+    expect('archive_content' in globalIframe.article).toBe(false);
+  });
+
+  it('preserves pre-upgrade content in feed_content during inline app-mode crawl and checks server content for AI in iframe mode', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { load } = await import('./+page.server');
+    const db = getDb();
+    const now = Date.now();
+
+    // 1. Inline app-mode crawl upgrade preserves pre-upgrade content in feed_content
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
+       VALUES ('feed-upgrade-preserve', 'https://upgrade.example/rss', 'Upgrade Feed', 1, 1, ?, ?)`,
+    ).run(now, now);
+    const originalTeaserHtml = '<p>Original RSS teaser paragraph.</p>';
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, feed_content, body_origin, fetched_at, created_at, updated_at)
+       VALUES ('art-upgrade-preserve', 'feed-upgrade-preserve', 'https://upgrade.example/1', 'Upgrade Story', 'Original RSS teaser paragraph.', ?, ?, 'summary', ?, ?, ?)`,
+    ).run(originalTeaserHtml, originalTeaserHtml, now, now, now);
+
+    vi.spyOn(archiveMod, 'fetchPublisherArticle').mockResolvedValueOnce({
+      title: 'Upgrade Story',
+      content:
+        '<p>Original RSS teaser paragraph.</p><p>Expanded full publisher body text with multiple detailed paragraphs for the reader view.</p>',
+    });
+
+    const upgraded = (await load({
+      params: { id: 'art-upgrade-preserve' },
+      locals: { sessionId: 'sess-upgrade' },
+      url: new URL('http://localhost/articles/art-upgrade-preserve?mode=app'),
+    } as never)) as { article: Record<string, unknown> };
+
+    expect(upgraded.article.body_origin).toBe('crawled');
+    expect(upgraded.article.content).toContain('Expanded full publisher body');
+    expect(upgraded.article.feed_content).toBe(originalTeaserHtml);
+
+    // 2. iframe mode with empty summary and non-empty DB content still queues interactive AI without serializing content
+    const creds = encrypt(JSON.stringify({ OPENAI_API_KEY: 'sk-iframe-ai' }));
+    db.prepare(
+      `INSERT INTO provider_configs
+         (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at)
+       VALUES ('cfg-iframe-ai', 'openai', 'gpt-4o-mini', ?, ?, NULL, 1, ?, ?)`,
+    ).run(creds.encrypted, creds.nonce, now, now);
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'true', ?)",
+    ).run(now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, fetched_at, created_at, updated_at)
+       VALUES ('art-iframe-ai', 'feed-upgrade-preserve', 'https://upgrade.example/2', 'Iframe AI Story', '', '<p>Substantial server-only article text for AI analysis.</p>', 'full', ?, ?, ?)`,
+    ).run(now, now, now);
+
+    const iframeLoaded = (await load({
+      params: { id: 'art-iframe-ai' },
+      locals: { sessionId: 'sess-upgrade' },
+      url: new URL('http://localhost/articles/art-iframe-ai?mode=iframe'),
+    } as never)) as { article: Record<string, unknown> };
+
+    expect('content' in iframeLoaded.article).toBe(false);
+    const queuedAi = db
+      .prepare(
+        "SELECT COUNT(*) AS count FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'art-iframe-ai'",
+      )
+      .get() as { count: number };
+    expect(queuedAi.count).toBe(1);
+  });
 });
