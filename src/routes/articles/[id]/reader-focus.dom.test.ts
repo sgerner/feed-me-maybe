@@ -2190,4 +2190,103 @@ describe('Reader speech and toolbar focus retention', () => {
     expect(ctx.target.querySelector('[data-auto-hide-banner]')).toBeNull();
     expect(ctx.document.activeElement).not.toBe(ctx.document.body);
   });
+
+  it('refreshes server state and reader counts on preference archive and undo restore', async () => {
+    const cryptoFeature = {
+      id: 'pref-crypto-sync',
+      type: 'topic' as const,
+      label: 'topic:crypto',
+      contribution: -1.5,
+      active: true,
+    };
+    const hiddenArticle = createSampleArticle({
+      id: 'art-hidden-sync-1',
+      title: 'Synced Auto-Hidden Story',
+      hidden: true,
+      explicitly_hidden: false,
+      hide_reason: 'preference_model',
+      matched_features: [cryptoFeature],
+    });
+    const restoredArticle = createSampleArticle({
+      id: 'art-hidden-sync-1',
+      title: 'Synced Auto-Hidden Story',
+      hidden: false,
+      explicitly_hidden: false,
+      hide_reason: null,
+      matched_features: [],
+    });
+
+    const ctx = await mountReader({ article: hiddenArticle });
+    await ctx.flushUi();
+
+    ctx.mocks.refreshAll.mockClear();
+    ctx.mocks.invalidate.mockClear();
+    ctx.mocks.addToast.mockClear();
+
+    let refreshStep = 0;
+    ctx.mocks.refreshAll.mockImplementation(async () => {
+      refreshStep += 1;
+      if (refreshStep === 1) {
+        ctx.props.setArticle(restoredArticle);
+      } else {
+        ctx.props.setArticle(hiddenArticle);
+      }
+    });
+
+    const banner = ctx.target.querySelector<HTMLElement>(
+      '[data-auto-hide-banner]',
+    );
+    expect(banner).not.toBeNull();
+    const archiveBtn = banner!.querySelector<HTMLButtonElement>(
+      '[data-pref-id="pref-crypto-sync"] button',
+    );
+    expect(archiveBtn).not.toBeNull();
+
+    ctx.mocks.fetchWithCsrf.mockResolvedValueOnce(
+      new Response(JSON.stringify({ success: true, restoredCount: 1 }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    archiveBtn!.focus();
+    archiveBtn!.click();
+    await ctx.flushUi();
+
+    expect(ctx.mocks.refreshAll).toHaveBeenCalledTimes(1);
+    expect(ctx.mocks.invalidate).toHaveBeenCalledWith('app:reader-counts');
+    expect(ctx.target.querySelector('[data-auto-hide-banner]')).toBeNull();
+    expect(ctx.document.activeElement).not.toBe(ctx.document.body);
+
+    const toastCall = ctx.mocks.addToast.mock.calls.find(
+      (call) =>
+        typeof call[3] === 'object' &&
+        call[3] !== null &&
+        (call[3] as { label?: string }).label === 'Undo',
+    );
+    expect(toastCall).toBeDefined();
+    const undoAction = toastCall![3] as { run: () => Promise<void> };
+
+    ctx.mocks.invalidate.mockClear();
+    ctx.mocks.fetchWithCsrf.mockResolvedValueOnce(
+      new Response(JSON.stringify({ success: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    await undoAction.run();
+    await ctx.flushUi();
+
+    expect(ctx.mocks.refreshAll).toHaveBeenCalledTimes(2);
+    expect(ctx.mocks.invalidate).toHaveBeenCalledWith('app:reader-counts');
+    const restoredBanner = ctx.target.querySelector<HTMLElement>(
+      '[data-auto-hide-banner]',
+    );
+    expect(restoredBanner).not.toBeNull();
+    const restoredChip = restoredBanner!.querySelector<HTMLElement>(
+      '[data-pref-id="pref-crypto-sync"]',
+    );
+    expect(restoredChip?.getAttribute('data-attribution-active')).toBe('true');
+  });
 });

@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import {
   applyOperatorSuggestionToQuery,
+  clearQueryFilters,
   deriveToolbarStateFromQuery,
   getSearchOperatorSuggestions,
   parseSearchQuery,
   setQueryCategoryFilter,
+  setQueryCustomDateRange,
   setQueryDatePreset,
   setQueryFeedFilter,
   setQueryScope,
@@ -39,6 +41,8 @@ describe('search-dsl two-way toolbar sync, suggestions, and offline matcher', ()
       feedValue: 'feed-nature',
       categoryValue: 'Science',
       datePreset: '7d',
+      customDateFrom: '',
+      customDateTo: '',
       activeFilterCount: 6,
     });
 
@@ -90,6 +94,20 @@ describe('search-dsl two-way toolbar sync, suggestions, and offline matcher', ()
     );
     q = toggleQueryFeedExclusion(q, 'Ars Technica');
     expect(q).toBe('quantum is:saved category:Tech after:P1Y');
+
+    // Custom date range mutator and filter reset
+    q = setQueryCustomDateRange(q, '2026-11-01', '2026-12-01');
+    expect(q).toBe(
+      'quantum is:saved category:Tech after:2026-11-01 before:2026-12-01',
+    );
+    expect(
+      deriveToolbarStateFromQuery(q, SAMPLE_FEEDS, SAMPLE_CATEGORIES),
+    ).toMatchObject({
+      datePreset: 'custom',
+      customDateFrom: '2026-11-01',
+      customDateTo: '2026-12-01',
+    });
+    expect(clearQueryFilters(q)).toBe('quantum');
   });
 
   it('provides inline operator and value suggestions at the active cursor position', () => {

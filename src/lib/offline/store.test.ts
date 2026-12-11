@@ -27,8 +27,30 @@ const memory = vi.hoisted(() => {
     async getMetaValue(key: string) {
       return meta.get(key);
     },
+    async getMetaValues(keys: readonly string[]) {
+      return new Map(keys.map((key) => [key, meta.get(key)]));
+    },
     async putMetaValue(key: string, value: string | number) {
       meta.set(key, value);
+    },
+    async putMetaValues(
+      entries: ReadonlyArray<readonly [string, string | number]>,
+    ) {
+      for (const [key, value] of entries) meta.set(key, value);
+    },
+    async updateMetaValues<T>(
+      readKeys: readonly string[],
+      compute: (values: ReadonlyMap<string, string | number | undefined>) => {
+        writes?: ReadonlyArray<readonly [string, string | number]>;
+        result: T;
+      },
+    ) {
+      const snapshot = new Map(readKeys.map((key) => [key, meta.get(key)]));
+      const { writes, result } = compute(snapshot);
+      if (writes) {
+        for (const [key, value] of writes) meta.set(key, value);
+      }
+      return result;
     },
     async clearOfflineStores() {
       for (const records of stores.values()) records.clear();
@@ -78,6 +100,7 @@ import {
   applyMutationToCachedArticle,
   cacheArticles,
   cacheDigest,
+  reconcileDismissedArticlesFromServer,
   cacheLayoutFeedSummary,
   cacheHistoryArticles,
   cacheOfflineSnapshot,
@@ -91,6 +114,7 @@ import {
   getOfflineGlobalSettings,
   getProtectedSavedState,
   persistOfflineGlobalSettings,
+  reconcileArticlesWithOfflineState,
   reconcileCachedFeed,
   reconcileCachedFeeds,
   reconcileCachedFeedUpdates,
@@ -553,6 +577,413 @@ describe('offline article cache', () => {
     clearSettledOnlineSave('reader', 'fresh-bookmark');
     await cacheSavedArticles('reader', [], {
       snapshotAt: Date.now() + 5_000,
+    });
+    expect(await getCachedSavedArticles('reader')).toEqual([]);
+  });
+
+  it('preserves in-flight and settled online saves when cacheOfflineSnapshot receives stale saved: 0 rows', async () => {
+    const savedAt = 1_700_000_000_000;
+    await cacheArticles('reader', [
+      {
+        id: 'snapshot-online-save',
+        url: 'https://example.com/snapshot-online-save',
+        title: 'Snapshot Online Save',
+        content: '<p>Full cached body for snapshot online save</p>',
+        saved: true,
+        saved_at: savedAt,
+      },
+    ]);
+
+    const finishSave = beginOnlineSave('reader', 'snapshot-online-save');
+
+    // Stale snapshot with numeric saved: 0 arrives while online save is in flight
+    await cacheOfflineSnapshot('reader', {
+      articles: [
+        {
+          id: 'snapshot-online-save',
+          url: 'https://example.com/snapshot-online-save',
+          title: 'Snapshot Online Save',
+          content: null,
+          saved: 0 as unknown as boolean,
+          saved_at: null,
+        },
+      ],
+      savedArticles: [],
+      savedArticleIds: [],
+      serverRevision: 10,
+      snapshotAt: Date.now() - 2_000,
+    });
+
+    expect(await getCachedSavedArticles('reader')).toMatchObject([
+      {
+        id: 'snapshot-online-save',
+        saved: true,
+        saved_at: savedAt,
+        content: '<p>Full cached body for snapshot online save</p>',
+      },
+    ]);
+
+    // Save settles at serverRevision 12; another stale snapshot at revision 11 arrives with saved: 0
+    finishSave({ committed: true, serverRevision: 12 });
+    await cacheOfflineSnapshot('reader', {
+      articles: [
+        {
+          id: 'snapshot-online-save',
+          url: 'https://example.com/snapshot-online-save',
+          title: 'Snapshot Online Save',
+          content: null,
+          saved: 0 as unknown as boolean,
+          saved_at: null,
+        },
+      ],
+      savedArticles: [],
+      savedArticleIds: [],
+      serverRevision: 11,
+      snapshotAt: Date.now() - 1_000,
+    });
+
+    expect(await getCachedSavedArticles('reader')).toMatchObject([
+      {
+        id: 'snapshot-online-save',
+        saved: true,
+        saved_at: savedAt,
+        content: '<p>Full cached body for snapshot online save</p>',
+      },
+    ]);
+
+    // Authoritative newer snapshot at serverRevision 12+ with saved: 0 clears the settled save
+    await cacheOfflineSnapshot('reader', {
+      articles: [
+        {
+          id: 'snapshot-online-save',
+          url: 'https://example.com/snapshot-online-save',
+          title: 'Snapshot Online Save',
+          saved: 0 as unknown as boolean,
+          saved_at: null,
+        },
+      ],
+      savedArticles: [],
+      savedArticleIds: [],
+      serverRevision: 13,
+      snapshotAt: Date.now() + 1_000,
+    });
+
+    expect(await getCachedSavedArticles('reader')).toEqual([]);
+    const articlesAfterAuthoritativeUnsave = await getCachedArticles('reader');
+    expect(
+      articlesAfterAuthoritativeUnsave.find(
+        (item) => item.id === 'snapshot-online-save',
+      )?.saved,
+    ).toBe(false);
+  });
+
+  it('preserves online saves in cacheArticles and prevents nonSaved eviction under tight article limits', async () => {
+    const savedAt = 1_700_000_001_000;
+    await cacheArticles('reader', [
+      {
+        id: 'cache-articles-online-save',
+        url: 'https://example.com/cache-articles-online-save',
+        title: 'Protected Online Save',
+        content: '<p>Cached body that must survive article limit trimming</p>',
+        published_at: 100,
+        saved: true,
+        saved_at: savedAt,
+      },
+    ]);
+
+    const finishSave = beginOnlineSave('reader', 'cache-articles-online-save');
+
+    // Stale feed payload returns saved: 0 along with a newer non-saved article under articles: 1 limit
+    await cacheArticles(
+      'reader',
+      [
+        {
+          id: 'cache-articles-online-save',
+          url: 'https://example.com/cache-articles-online-save',
+          title: 'Protected Online Save',
+          content: null,
+          published_at: 100,
+          saved: 0 as unknown as boolean,
+          saved_at: null,
+        },
+        {
+          id: 'newer-unsaved-article',
+          url: 'https://example.com/newer-unsaved-article',
+          title: 'Newer Unsaved Article',
+          published_at: 500,
+          saved: 0 as unknown as boolean,
+        },
+      ],
+      { articles: 1, savedArticles: 1 },
+    );
+
+    const cachedSaved = await getCachedSavedArticles('reader');
+    expect(cachedSaved).toMatchObject([
+      {
+        id: 'cache-articles-online-save',
+        saved: true,
+        saved_at: savedAt,
+        content: '<p>Cached body that must survive article limit trimming</p>',
+      },
+    ]);
+    const allCached = await getCachedArticles('reader');
+    expect(new Set(allCached.map((item) => item.id))).toEqual(
+      new Set(['cache-articles-online-save', 'newer-unsaved-article']),
+    );
+
+    finishSave({ committed: true, serverRevision: 20 });
+  });
+
+  it('preserves in-flight and settled online saves in reconcileArticlesWithOfflineState when incoming rows have saved: 0', async () => {
+    const savedAt = 1_700_000_002_000;
+    await cacheArticles('reader', [
+      {
+        id: 'reconcile-online-save',
+        url: 'https://example.com/reconcile-online-save',
+        title: 'Reconcile Online Save',
+        saved: true,
+        saved_at: savedAt,
+      },
+    ]);
+
+    const finishSave = beginOnlineSave('reader', 'reconcile-online-save');
+
+    // While in flight: incoming row with saved: 0 must stay saved: true
+    const whileInFlight = await reconcileArticlesWithOfflineState(
+      'reader',
+      [
+        {
+          id: 'reconcile-online-save',
+          url: 'https://example.com/reconcile-online-save',
+          title: 'Reconcile Online Save',
+          saved: 0 as unknown as boolean,
+          saved_at: null,
+        },
+      ],
+      { snapshotRevision: 4, snapshotAt: Date.now() - 2_000 },
+    );
+    expect(whileInFlight).toMatchObject([
+      {
+        id: 'reconcile-online-save',
+        saved: true,
+        saved_at: savedAt,
+      },
+    ]);
+
+    // After settling at revision 6: stale incoming row at revision 5 with saved: 0 must NOT be treated as materialized saved
+    finishSave({ committed: true, serverRevision: 6 });
+    const whileSettledStale = await reconcileArticlesWithOfflineState(
+      'reader',
+      [
+        {
+          id: 'reconcile-online-save',
+          url: 'https://example.com/reconcile-online-save',
+          title: 'Reconcile Online Save',
+          saved: 0 as unknown as boolean,
+          saved_at: null,
+        },
+      ],
+      { snapshotRevision: 5, snapshotAt: Date.now() - 1_000 },
+    );
+    expect(whileSettledStale).toMatchObject([
+      {
+        id: 'reconcile-online-save',
+        saved: true,
+        saved_at: savedAt,
+      },
+    ]);
+
+    // After clearSettledOnlineSave, incoming saved: 0 is honored
+    clearSettledOnlineSave('reader', 'reconcile-online-save');
+    const afterClear = await reconcileArticlesWithOfflineState(
+      'reader',
+      [
+        {
+          id: 'reconcile-online-save',
+          url: 'https://example.com/reconcile-online-save',
+          title: 'Reconcile Online Save',
+          saved: 0 as unknown as boolean,
+          saved_at: null,
+        },
+      ],
+      { snapshotRevision: 7, snapshotAt: Date.now() + 1_000 },
+    );
+    expect(afterClear).toMatchObject([
+      {
+        id: 'reconcile-online-save',
+        saved: false,
+      },
+    ]);
+  });
+
+  it('keeps non-null body on protected recovery articles under tight articleBodyBytes limits', async () => {
+    const recoveryBody = `<p>${'recovery-protected-content-'.repeat(20)}</p>`;
+    const otherRecoveryBody = `<p>${'other-recovery-content-'.repeat(20)}</p>`;
+
+    // Seed two recovery articles before the optimistic saved: true write finishes (restRecovery + protectedBodyKeys race)
+    await cacheArticles('reader', [
+      {
+        id: 'recovery-online-save',
+        url: 'https://example.com/recovery-online-save',
+        title: 'Protected Recovery Article',
+        content: recoveryBody,
+        hidden: true,
+        hide_reason: 'manual_hide',
+        saved: false,
+        state_changed_at: 100,
+      },
+      {
+        id: 'recovery-unprotected',
+        url: 'https://example.com/recovery-unprotected',
+        title: 'Unprotected Recovery Article',
+        content: otherRecoveryBody,
+        hidden: true,
+        hide_reason: 'manual_hide',
+        saved: false,
+        state_changed_at: 200,
+      },
+    ]);
+
+    const finishSave = beginOnlineSave('reader', 'recovery-online-save');
+
+    // Trigger trimArticles via an unrelated cacheArticles write with articleBodyBytes smaller than both bodies
+    await cacheArticles(
+      'reader',
+      [
+        {
+          id: 'recent-unrelated',
+          url: 'https://example.com/recent-unrelated',
+          title: 'Recent Unrelated',
+          content: '<p>small</p>',
+          saved: false,
+        },
+      ],
+      { articleBodyBytes: 64 },
+    );
+
+    const afterRestRecoveryTrim = await getCachedArticles('reader', {
+      showHidden: true,
+    });
+    expect(
+      afterRestRecoveryTrim.find((item) => item.id === 'recovery-online-save')
+        ?.content,
+    ).toBe(recoveryBody);
+    expect(
+      afterRestRecoveryTrim.find((item) => item.id === 'recovery-unprotected')
+        ?.content,
+    ).toBeNull();
+
+    // Also verify stale snapshot recoveryArticles with saved: 0 keeps saved: true and non-null content under tight body budget
+    await cacheOfflineSnapshot(
+      'reader',
+      {
+        articles: [],
+        recoveryArticles: [
+          {
+            id: 'recovery-online-save',
+            url: 'https://example.com/recovery-online-save',
+            title: 'Protected Recovery Article',
+            content: null,
+            hidden: true,
+            hide_reason: 'manual_hide',
+            saved: 0 as unknown as boolean,
+          },
+        ],
+        savedArticles: [],
+        savedArticleIds: [],
+        serverRevision: 1,
+        snapshotAt: Date.now() - 1_000,
+      },
+      { articleBodyBytes: 64 },
+    );
+
+    const savedRecovery = await getCachedSavedArticles('reader');
+    expect(savedRecovery).toMatchObject([
+      {
+        id: 'recovery-online-save',
+        saved: true,
+        content: recoveryBody,
+      },
+    ]);
+
+    finishSave({ committed: true, serverRevision: 2 });
+  });
+
+  it('lets an active offline unsave outbox mutation override an online save across all merge paths', async () => {
+    const savedAt = 1_700_000_003_000;
+    await cacheArticles('reader', [
+      {
+        id: 'online-then-offline-unsave',
+        url: 'https://example.com/online-then-offline-unsave',
+        title: 'Online Save Then Offline Unsave',
+        saved: true,
+        saved_at: savedAt,
+      },
+    ]);
+
+    const finishSave = beginOnlineSave('reader', 'online-then-offline-unsave');
+    finishSave({ committed: true, serverRevision: 10 });
+
+    const unsaveMutation: OfflineMutation = {
+      id: 'mut-offline-unsave',
+      idempotencyKey: 'idem-offline-unsave',
+      scope: 'reader',
+      articleId: 'online-then-offline-unsave',
+      type: 'unsave',
+      dedupeKey: 'online-then-offline-unsave:save',
+      sequence: 1,
+      queuedAt: Date.now(),
+      attempts: 0,
+      nextAttemptAt: Date.now(),
+      state: 'pending',
+    };
+    memory.stores.get('outbox')!.set(unsaveMutation.id, unsaveMutation);
+
+    // 1. reconcileArticlesWithOfflineState
+    const reconciled = await reconcileArticlesWithOfflineState(
+      'reader',
+      [
+        {
+          id: 'online-then-offline-unsave',
+          url: 'https://example.com/online-then-offline-unsave',
+          title: 'Online Save Then Offline Unsave',
+          saved: 0 as unknown as boolean,
+        },
+      ],
+      { snapshotRevision: 9, snapshotAt: Date.now() - 1_000 },
+    );
+    expect(reconciled).toMatchObject([
+      {
+        id: 'online-then-offline-unsave',
+        saved: false,
+      },
+    ]);
+
+    // 2. cacheArticles
+    await cacheArticles('reader', [
+      {
+        id: 'online-then-offline-unsave',
+        url: 'https://example.com/online-then-offline-unsave',
+        title: 'Online Save Then Offline Unsave',
+        saved: 0 as unknown as boolean,
+      },
+    ]);
+    expect(await getCachedSavedArticles('reader')).toEqual([]);
+
+    // 3. cacheOfflineSnapshot
+    await cacheOfflineSnapshot('reader', {
+      articles: [
+        {
+          id: 'online-then-offline-unsave',
+          url: 'https://example.com/online-then-offline-unsave',
+          title: 'Online Save Then Offline Unsave',
+          saved: 0 as unknown as boolean,
+        },
+      ],
+      savedArticles: [],
+      savedArticleIds: [],
+      serverRevision: 9,
+      snapshotAt: Date.now() - 1_000,
     });
     expect(await getCachedSavedArticles('reader')).toEqual([]);
   });
@@ -5989,5 +6420,305 @@ describe('offline article cache', () => {
       reading_checkpoint_heading_text: 'New heading',
       reading_checkpoint_updated_at: 6_000,
     });
+  });
+
+  it('retains cached saved articles with pending reading_checkpoint mutations in reconcileArticlesWithOfflineState when inProgressOnly is true without resurrecting unsaved items or duplicating server items', async () => {
+    await activateOfflineUser('reader');
+    const { enqueueOfflineMutation } = await import('./outbox');
+    const { reconcileArticlesWithOfflineState } = await import('./store');
+
+    await cacheArticles('reader', [
+      {
+        id: 'server-in-progress',
+        url: 'https://example.com/server-in-progress',
+        title: 'Server In Progress',
+        saved: true,
+        saved_at: 3_000,
+        reading_progress_ratio: 0.42,
+        reading_checkpoint_heading_id: 'sec-1',
+        reading_checkpoint_heading_text: 'Section 1',
+        reading_checkpoint_updated_at: 4_000,
+      },
+      {
+        id: 'offline-checkpoint-saved',
+        url: 'https://example.com/offline-checkpoint-saved',
+        title: 'Offline Checkpointed Saved',
+        saved: true,
+        saved_at: 2_000,
+      },
+      {
+        id: 'offline-checkpoint-finished',
+        url: 'https://example.com/offline-checkpoint-finished',
+        title: 'Offline Finished Saved',
+        saved: true,
+        saved_at: 1_500,
+      },
+      {
+        id: 'offline-checkpoint-unsaved',
+        url: 'https://example.com/offline-checkpoint-unsaved',
+        title: 'Offline Checkpointed Unsaved',
+        saved: false,
+      },
+      {
+        id: 'offline-checkpoint-pending-unsave',
+        url: 'https://example.com/offline-checkpoint-pending-unsave',
+        title: 'Offline Checkpointed Pending Unsave',
+        saved: true,
+        saved_at: 1_000,
+      },
+    ]);
+
+    await enqueueOfflineMutation('reader', {
+      articleId: 'server-in-progress',
+      type: 'reading_checkpoint',
+      checkpoint: {
+        ratio: 0.55,
+        headingId: 'sec-2',
+        headingText: 'Section 2',
+        updatedAt: 5_000,
+      },
+    });
+    await enqueueOfflineMutation('reader', {
+      articleId: 'offline-checkpoint-saved',
+      type: 'reading_checkpoint',
+      checkpoint: {
+        ratio: 0.28,
+        headingId: 'queued-offline',
+        headingText: 'Queued offline',
+        updatedAt: 5_000,
+      },
+    });
+    await enqueueOfflineMutation('reader', {
+      articleId: 'offline-checkpoint-finished',
+      type: 'reading_checkpoint',
+      checkpoint: {
+        ratio: 0.97,
+        headingId: 'end',
+        headingText: 'End',
+        updatedAt: 5_000,
+      },
+    });
+    await enqueueOfflineMutation('reader', {
+      articleId: 'offline-checkpoint-unsaved',
+      type: 'reading_checkpoint',
+      checkpoint: {
+        ratio: 0.35,
+        headingId: 'unsaved-sec',
+        headingText: 'Unsaved section',
+        updatedAt: 5_000,
+      },
+    });
+    await enqueueOfflineMutation('reader', {
+      articleId: 'offline-checkpoint-pending-unsave',
+      type: 'reading_checkpoint',
+      checkpoint: {
+        ratio: 0.4,
+        headingId: 'unsave-sec',
+        headingText: 'Unsave section',
+        updatedAt: 5_000,
+      },
+    });
+    await enqueueOfflineMutation('reader', {
+      articleId: 'offline-checkpoint-pending-unsave',
+      type: 'unsave',
+    });
+
+    const serverSnapshot = [
+      {
+        id: 'server-in-progress',
+        url: 'https://example.com/server-in-progress',
+        title: 'Server In Progress',
+        saved: true,
+        saved_at: 3_000,
+        reading_progress_ratio: 0.42,
+        reading_checkpoint_heading_id: 'sec-1',
+        reading_checkpoint_heading_text: 'Section 1',
+        reading_checkpoint_updated_at: 4_000,
+      },
+    ];
+
+    const reconciled = await reconcileArticlesWithOfflineState(
+      'reader',
+      serverSnapshot,
+      {
+        savedOnly: true,
+        inProgressOnly: true,
+        includeRetainedSaved: true,
+        isFullSavedSnapshot: false,
+      },
+    );
+
+    expect(reconciled.map((article) => article.id)).toEqual([
+      'server-in-progress',
+      'offline-checkpoint-saved',
+    ]);
+    expect(reconciled[0]).toMatchObject({
+      id: 'server-in-progress',
+      local_only: false,
+      reading_progress_ratio: 0.55,
+      reading_checkpoint_heading_text: 'Section 2',
+    });
+    expect(reconciled[1]).toMatchObject({
+      id: 'offline-checkpoint-saved',
+      local_only: true,
+      saved: true,
+      reading_progress_ratio: 0.28,
+      reading_checkpoint_heading_text: 'Queued offline',
+    });
+  });
+
+  it('sorts saved articles by offline_base_rank_score, keeps stream diversity, and preserves diversified scores across un-diversified merges', async () => {
+    await cacheArticles('reader', [
+      {
+        id: 'saved-unread-penalized',
+        feed_id: 'prolific',
+        url: 'https://example.com/saved-unread-penalized',
+        title: 'Saved Unread Penalized',
+        read: false,
+        saved: true,
+        saved_at: 2_000,
+        published_at: 2_000,
+        offline_base_rank_score: 90,
+        offline_rank_score: 75,
+      },
+      {
+        id: 'saved-read-lower-base',
+        feed_id: 'other',
+        url: 'https://example.com/saved-read-lower-base',
+        title: 'Saved Read Lower Base',
+        read: true,
+        saved: true,
+        saved_at: 3_000,
+        published_at: 3_000,
+        offline_base_rank_score: 82,
+        offline_rank_score: 82,
+      },
+      {
+        id: 'saved-legacy-no-base',
+        feed_id: 'legacy',
+        url: 'https://example.com/saved-legacy-no-base',
+        title: 'Saved Legacy No Base',
+        read: true,
+        saved: true,
+        saved_at: 1_000,
+        published_at: 1_000,
+        offline_rank_score: 85,
+      },
+      {
+        id: 'unsaved-unread-mid',
+        feed_id: 'other',
+        url: 'https://example.com/unsaved-unread-mid',
+        title: 'Unsaved Unread Mid',
+        read: false,
+        saved: false,
+        published_at: 4_000,
+        offline_base_rank_score: 80,
+        offline_rank_score: 80,
+      },
+    ]);
+
+    // Saved ranked view uses offline_base_rank_score (90 > 85 fallback > 82)
+    const savedRanked = await getCachedArticles('reader', {
+      savedOnly: true,
+      sort: 'ranked',
+    });
+    expect(savedRanked.map((a) => a.id)).toEqual([
+      'saved-unread-penalized',
+      'saved-legacy-no-base',
+      'saved-read-lower-base',
+    ]);
+
+    // Stream ranked view still uses diversified offline_rank_score (80 > 75)
+    const streamRanked = await getCachedArticles('reader', {
+      visibleOnly: true,
+      unreadOnly: true,
+      sort: 'ranked',
+    });
+    expect(streamRanked.map((a) => a.id)).toEqual([
+      'unsaved-unread-mid',
+      'saved-unread-penalized',
+    ]);
+
+    // Un-diversified targeted update (missing offline_base_rank_score) must not overwrite cached diversified offline_rank_score
+    await cacheArticles('reader', [
+      {
+        id: 'saved-unread-penalized',
+        feed_id: 'prolific',
+        url: 'https://example.com/saved-unread-penalized',
+        title: 'Saved Unread Penalized',
+        read: false,
+        saved: true,
+        offline_rank_score: 90,
+      },
+    ]);
+    const afterUndiversified = await getCachedArticles('reader', {
+      visibleOnly: true,
+      unreadOnly: true,
+      sort: 'ranked',
+    });
+    expect(afterUndiversified.map((a) => a.id)).toEqual([
+      'unsaved-unread-mid',
+      'saved-unread-penalized',
+    ]);
+    const kept = afterUndiversified.find(
+      (a) => a.id === 'saved-unread-penalized',
+    )!;
+    expect(kept.offline_rank_score).toBe(75);
+    expect(kept.offline_base_rank_score).toBe(90);
+
+    // Reconciling via POST with an un-diversified payload preserves diversified score, while a diversified payload updates it
+    await reconcileDismissedArticlesFromServer(
+      'reader',
+      ['saved-unread-penalized'],
+      {
+        fetchImpl: async () =>
+          Response.json({
+            articles: [
+              {
+                id: 'saved-unread-penalized',
+                feed_id: 'prolific',
+                url: 'https://example.com/saved-unread-penalized',
+                title: 'Saved Unread Penalized',
+                read: false,
+                saved: true,
+                offline_rank_score: 90,
+              },
+            ],
+          }),
+      },
+    );
+    const afterUndivReconcile = (
+      await getCachedArticles('reader', { savedOnly: true, sort: 'ranked' })
+    ).find((a) => a.id === 'saved-unread-penalized')!;
+    expect(afterUndivReconcile.offline_rank_score).toBe(75);
+    expect(afterUndivReconcile.offline_base_rank_score).toBe(90);
+
+    // Authoritative diversified update (with both offline_base_rank_score and offline_rank_score) updates both
+    await reconcileDismissedArticlesFromServer(
+      'reader',
+      ['saved-unread-penalized'],
+      {
+        fetchImpl: async () =>
+          Response.json({
+            articles: [
+              {
+                id: 'saved-unread-penalized',
+                feed_id: 'prolific',
+                url: 'https://example.com/saved-unread-penalized',
+                title: 'Saved Unread Penalized',
+                read: false,
+                saved: true,
+                offline_base_rank_score: 91,
+                offline_rank_score: 88.5,
+              },
+            ],
+          }),
+      },
+    );
+    const afterDivReconcile = (
+      await getCachedArticles('reader', { savedOnly: true, sort: 'ranked' })
+    ).find((a) => a.id === 'saved-unread-penalized')!;
+    expect(afterDivReconcile.offline_base_rank_score).toBe(91);
+    expect(afterDivReconcile.offline_rank_score).toBe(88.5);
   });
 });

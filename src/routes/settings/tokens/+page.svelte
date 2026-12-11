@@ -9,6 +9,7 @@
     readSessionFeedToken,
     writeSessionFeedToken,
   } from '#lib/client/feed-token-session.ts';
+  import SpinnerButton from '#lib/components/SpinnerButton.svelte';
   import { parseSavedArticleSort } from '#lib/constants/article-sort.ts';
   import { OFFLINE_PRIVATE_DATA_CLEARED_EVENT } from '#lib/offline/index.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
@@ -21,6 +22,13 @@
     type SyndicationFormat,
     type SyndicationStreamKind,
   } from '#lib/syndication.ts';
+  import {
+    createFocusGuard,
+    escapeDismiss,
+    findElementById,
+    guardAriaDisabledClick,
+    guardAriaDisabledKeydown,
+  } from '#lib/utils/focus.ts';
 
   type TokenRecord = {
     id: string;
@@ -138,6 +146,8 @@
   let createError = $state('');
   let createErrorField = $state<'name' | 'scope' | 'form' | null>(null);
   let isCreating = $state(false);
+  let createFormEl = $state<HTMLFormElement | null>(null);
+  let createSubmitBtnEl = $state<HTMLButtonElement | null>(null);
 
   let revealedSecret = $state<string | null>(null);
   let revealedToken = $state<TokenRecord | null>(null);
@@ -379,11 +389,26 @@
       return;
     }
 
+    const form =
+      (event.currentTarget as HTMLFormElement | null) ?? createFormEl;
+    const activeEl =
+      typeof document !== 'undefined'
+        ? (document.activeElement as HTMLElement | null)
+        : null;
+    const submitOrigin =
+      (activeEl && activeEl !== form && form?.contains(activeEl)
+        ? activeEl
+        : null) ??
+      event.submitter ??
+      createSubmitBtnEl;
+    const focusGuard = createFocusGuard(submitOrigin ?? form);
+
     isCreating = true;
     createError = '';
     createErrorField = null;
     actionError = '';
 
+    let created = false;
     try {
       const res = await fetchWithCsrf('/api/tokens', {
         method: 'POST',
@@ -405,21 +430,19 @@
         createError = body.error || 'Failed to create read token.';
         createErrorField = body.field ?? 'form';
         addToast(createError, 'error');
-        return;
+      } else {
+        created = true;
+        revealedSecret = body.secret;
+        revealedToken = body.token;
+        copiedSecret = false;
+        builderToken = body.secret;
+        if (body.token.scope === 'feeds') {
+          writeSessionFeedToken(body.secret);
+        }
+        tokenName = '';
+        addToast(`Created token "${body.token.name}"`, 'success');
+        await refreshAll();
       }
-
-      revealedSecret = body.secret;
-      revealedToken = body.token;
-      copiedSecret = false;
-      builderToken = body.secret;
-      if (body.token.scope === 'feeds') {
-        writeSessionFeedToken(body.secret);
-      }
-      tokenName = '';
-      addToast(`Created token "${body.token.name}"`, 'success');
-      await refreshAll();
-      await tick();
-      document.getElementById('created-token-secret-heading')?.focus();
     } catch {
       createError =
         'Could not create token. Check your connection and try again.';
@@ -427,6 +450,20 @@
       addToast(createError, 'error');
     } finally {
       isCreating = false;
+    }
+
+    await tick();
+    if (created) {
+      focusGuard.restore([
+        () => findElementById('created-token-secret-heading'),
+        () => createSubmitBtnEl,
+        () => findElementById('token-name'),
+      ]);
+    } else {
+      focusGuard.retain([
+        () => createSubmitBtnEl,
+        () => findElementById('token-name'),
+      ]);
     }
   }
 
@@ -443,11 +480,18 @@
     return 'RSS Reader (Saved)';
   }
 
-  async function handleCreateAndAttachFeedsToken() {
+  async function handleCreateAndAttachFeedsToken(trigger?: HTMLElement | null) {
     if (isCreatingBuilderToken) return;
+    const focusGuard = createFocusGuard(
+      trigger ??
+        document.querySelector<HTMLButtonElement>(
+          '[data-create-and-attach-token]',
+        ),
+    );
     isCreatingBuilderToken = true;
     builderTokenError = '';
 
+    let created = false;
     try {
       const res = await fetchWithCsrf('/api/tokens', {
         method: 'POST',
@@ -467,20 +511,16 @@
       if (!res.ok || !body.secret || !body.token) {
         builderTokenError = body.error || 'Failed to create feeds token.';
         addToast(builderTokenError, 'error');
-        return;
+      } else {
+        created = true;
+        builderToken = body.secret;
+        writeSessionFeedToken(body.secret);
+        revealedSecret = body.secret;
+        revealedToken = body.token;
+        copiedSecret = false;
+        addToast(`Created and attached "${body.token.name}"`, 'success');
+        await refreshAll();
       }
-
-      builderToken = body.secret;
-      writeSessionFeedToken(body.secret);
-      revealedSecret = body.secret;
-      revealedToken = body.token;
-      copiedSecret = false;
-      addToast(`Created and attached "${body.token.name}"`, 'success');
-      await refreshAll();
-      await tick();
-      document
-        .querySelector<HTMLButtonElement>('[data-copy-builder-feed-url]')
-        ?.focus();
     } catch {
       builderTokenError =
         'Could not create feeds token. Check your connection and try again.';
@@ -488,6 +528,40 @@
     } finally {
       isCreatingBuilderToken = false;
     }
+
+    await tick();
+    if (created) {
+      focusGuard.restore([
+        () =>
+          document.querySelector<HTMLButtonElement>(
+            '[data-copy-builder-feed-url]',
+          ),
+        () =>
+          document.querySelector<HTMLButtonElement>(
+            '[data-create-and-attach-token]',
+          ),
+      ]);
+    } else {
+      focusGuard.retain([
+        () =>
+          document.querySelector<HTMLButtonElement>(
+            '[data-create-and-attach-token]',
+          ),
+        () => findElementById('builder-token'),
+      ]);
+    }
+  }
+
+  async function dismissRevealedSecret(trigger?: HTMLElement | null) {
+    const focusGuard = createFocusGuard(trigger);
+    revealedSecret = null;
+    revealedToken = null;
+    await tick();
+    focusGuard.restore([
+      () => findElementById('create-token-heading'),
+      () => findElementById('token-name'),
+      () => findElementById('active-tokens-heading'),
+    ]);
   }
 
   async function handleCopySecret() {
@@ -534,6 +608,7 @@
   }
 
   async function cancelRevoke(id: string) {
+    if (revokingId === id) return;
     confirmingRevokeId = null;
     await tick();
     document
@@ -541,12 +616,22 @@
       ?.focus();
   }
 
-  async function confirmRevoke(token: TokenRecord) {
+  async function confirmRevoke(
+    token: TokenRecord,
+    trigger?: HTMLElement | null,
+  ) {
     if (revokingId === token.id) return;
     const index = tokens.findIndex((item) => item.id === token.id);
+    const focusGuard = createFocusGuard(
+      trigger ??
+        document.querySelector<HTMLButtonElement>(
+          `[data-token-confirm-revoke="${token.id}"]`,
+        ),
+    );
     revokingId = token.id;
     actionError = '';
 
+    let revoked = false;
     try {
       const res = await fetchWithCsrf(
         `/api/tokens/${encodeURIComponent(token.id)}`,
@@ -558,41 +643,56 @@
         const message = err.error || 'Failed to revoke token.';
         actionError = message;
         addToast(message, 'error');
-        return;
+      } else {
+        revoked = true;
+        if (
+          revealedToken?.id === token.id ||
+          readSessionFeedToken().startsWith(token.tokenPrefix)
+        ) {
+          clearSessionFeedToken();
+        }
+        if (
+          builderToken.trim().startsWith(token.tokenPrefix) ||
+          (revealedToken?.id === token.id && builderToken === revealedSecret)
+        ) {
+          builderToken = '';
+        }
+        if (revealedToken?.id === token.id) {
+          revealedSecret = null;
+          revealedToken = null;
+        }
+        confirmingRevokeId = null;
+        addToast(`Revoked token "${token.name}"`, 'success');
+        await refreshAll();
       }
-
-      if (
-        revealedToken?.id === token.id ||
-        readSessionFeedToken().startsWith(token.tokenPrefix)
-      ) {
-        clearSessionFeedToken();
-      }
-      if (
-        builderToken.trim().startsWith(token.tokenPrefix) ||
-        (revealedToken?.id === token.id && builderToken === revealedSecret)
-      ) {
-        builderToken = '';
-      }
-      if (revealedToken?.id === token.id) {
-        revealedSecret = null;
-        revealedToken = null;
-      }
-      confirmingRevokeId = null;
-      addToast(`Revoked token "${token.name}"`, 'success');
-      await refreshAll();
-      await tick();
-      const revokeButtons = Array.from(
-        document.querySelectorAll<HTMLButtonElement>('[data-token-revoke]'),
-      );
-      (
-        revokeButtons[Math.min(index, revokeButtons.length - 1)] ||
-        document.getElementById('active-tokens-heading')
-      )?.focus();
     } catch {
       actionError = 'Failed to revoke token.';
       addToast(actionError, 'error');
     } finally {
       revokingId = null;
+    }
+
+    await tick();
+    if (revoked) {
+      focusGuard.restore([
+        () => {
+          const revokeButtons = Array.from(
+            document.querySelectorAll<HTMLButtonElement>('[data-token-revoke]'),
+          );
+          return (
+            revokeButtons[Math.min(index, revokeButtons.length - 1)] ?? null
+          );
+        },
+        () => findElementById('active-tokens-heading'),
+      ]);
+    } else {
+      focusGuard.retain([
+        () =>
+          document.querySelector<HTMLButtonElement>(
+            `[data-token-confirm-revoke="${token.id}"]`,
+          ),
+        () => findElementById('active-tokens-heading'),
+      ]);
     }
   }
 </script>
@@ -657,10 +757,7 @@
           <button
             type="button"
             class="btn preset-tonal h-9 px-3 text-xs"
-            onclick={() => {
-              revealedSecret = null;
-              revealedToken = null;
-            }}
+            onclick={(event) => void dismissRevealedSecret(event.currentTarget)}
           >
             Dismiss
           </button>
@@ -701,6 +798,7 @@
     </p>
 
     <form
+      bind:this={createFormEl}
       class="grid gap-4"
       onsubmit={handleCreateToken}
       aria-describedby={createError && createErrorField === 'form'
@@ -775,13 +873,14 @@
       {/if}
 
       <div>
-        <button
+        <SpinnerButton
+          bind:buttonEl={createSubmitBtnEl}
           type="submit"
-          class="btn preset-filled-primary-500 h-10 px-4 text-sm"
-          disabled={isCreating}
-        >
-          {isCreating ? 'Creating token…' : 'Create token'}
-        </button>
+          busy={isCreating}
+          label="Create token"
+          busyLabel="Creating token…"
+          baseClass="btn preset-filled-primary-500 inline-flex h-10 items-center justify-center gap-2 px-4 text-sm"
+        />
       </div>
     </form>
   </section>
@@ -858,25 +957,53 @@
 
             <div class="flex shrink-0 flex-wrap items-center gap-2">
               {#if confirmingRevokeId === token.id}
-                <button
-                  type="button"
-                  data-token-confirm-revoke={token.id}
-                  aria-label={`Confirm revoke ${token.name}`}
-                  class="btn preset-filled-error-500 h-8 px-3 text-xs"
-                  disabled={revokingId === token.id}
-                  onclick={() => void confirmRevoke(token)}
+                <div
+                  class="flex flex-wrap items-center gap-2"
+                  role="group"
+                  aria-label={`Confirm revoking token ${token.name}`}
+                  use:escapeDismiss={{
+                    enabled: revokingId !== token.id,
+                    onEscape: () => {
+                      if (
+                        revokingId === token.id ||
+                        document.querySelector('[aria-modal="true"]')
+                      ) {
+                        return;
+                      }
+                      void cancelRevoke(token.id);
+                    },
+                  }}
                 >
-                  {revokingId === token.id ? 'Revoking…' : 'Confirm revoke'}
-                </button>
-                <button
-                  type="button"
-                  aria-label={`Cancel revoke ${token.name}`}
-                  class="btn preset-tonal h-8 px-3 text-xs"
-                  disabled={revokingId === token.id}
-                  onclick={() => void cancelRevoke(token.id)}
-                >
-                  Cancel
-                </button>
+                  <SpinnerButton
+                    data-token-confirm-revoke={token.id}
+                    busy={revokingId === token.id}
+                    label="Confirm revoke"
+                    busyLabel="Revoking…"
+                    aria-label={`Confirm revoke ${token.name}`}
+                    baseClass="btn preset-filled-error-500 inline-flex h-8 items-center justify-center gap-1.5 px-3 text-xs"
+                    onclick={(event) =>
+                      void confirmRevoke(token, event.currentTarget)}
+                  />
+                  <button
+                    type="button"
+                    aria-disabled={revokingId === token.id}
+                    aria-label={`Cancel revoke ${token.name}`}
+                    class="btn preset-tonal h-8 px-3 text-xs"
+                    onclick={(event) => {
+                      if (
+                        guardAriaDisabledClick(event, revokingId === token.id)
+                      ) {
+                        return;
+                      }
+                      void cancelRevoke(token.id);
+                    }}
+                    onkeydown={(event) => {
+                      guardAriaDisabledKeydown(event, revokingId === token.id);
+                    }}
+                  >
+                    Cancel
+                  </button>
+                </div>
               {:else}
                 <button
                   type="button"
@@ -1197,17 +1324,16 @@
             autocomplete="off"
             class="input glass-input flex-1 font-mono text-xs"
           />
-          <button
+          <SpinnerButton
             type="button"
             data-create-and-attach-token
-            class="btn preset-tonal-primary h-9 shrink-0 px-3.5 text-xs"
-            disabled={isCreatingBuilderToken}
-            onclick={() => void handleCreateAndAttachFeedsToken()}
-          >
-            {isCreatingBuilderToken
-              ? 'Creating feeds token…'
-              : 'Create and attach feeds token'}
-          </button>
+            busy={isCreatingBuilderToken}
+            label="Create and attach feeds token"
+            busyLabel="Creating feeds token…"
+            baseClass="btn preset-tonal-primary inline-flex h-9 shrink-0 items-center justify-center gap-1.5 px-3.5 text-xs"
+            onclick={(event) =>
+              void handleCreateAndAttachFeedsToken(event.currentTarget)}
+          />
         </div>
         {#if builderTokenError}
           <p class="text-xs text-error-300" role="alert">
@@ -1280,7 +1406,11 @@
       <code>/api/articles</code>, <code>/api/search</code>,
       <code>/api/searches</code>, and <code>/api/digest</code>.
     </p>
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
     <pre
+      role="region"
+      aria-labelledby="api-usage-heading"
+      tabindex="0"
       class="overflow-x-auto rounded-sm border border-white/10 bg-surface-950/70 p-3 font-mono text-xs text-surface-200"><code
         >curl -H "Authorization: Bearer fmm_your_token" \
   "{currentOrigin}/api/articles?saved=1&amp;limit=25"

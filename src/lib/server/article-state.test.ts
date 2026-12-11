@@ -5913,4 +5913,214 @@ describe('article state foundation', () => {
       .get('alias-batch-hit-1', 'alias-batch-hit-2') as { c: number };
     expect(batchHitHistoryCount.c).toBe(2);
   });
+
+  it('preserves cleared_at when undoing save on history-cleared and legacy unhidden cleared articles and preserves cleared hides on unread', async () => {
+    const {
+      applyArticleState,
+      getArticleState,
+      listRecoveryArticles,
+      undoArticleState,
+    } = await import('#lib/server/article-state.ts');
+    const { clearFeedArticles } =
+      await import('#lib/server/feed-management.ts');
+    const { clearHistoryArticles, listHistoryArticles } =
+      await import('#lib/server/history.ts');
+    const { getArticleHideReason } = await import('#lib/server/preferences.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const t0 = Date.now() - 20_000;
+    const feedId = 'feed-history-undo-unread';
+
+    db.prepare(
+      `INSERT OR REPLACE INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES (?, 'https://history-undo-unread.example/rss', 'History Undo Unread Feed', 1, ?, ?)`,
+    ).run(feedId, t0, t0);
+
+    const insertArticle = db.prepare(
+      `INSERT OR REPLACE INTO articles (
+         id, feed_id, url, title, read, read_at, saved, saved_at,
+         hidden, hidden_at, cleared_at, rejected, rejected_at,
+         thumbs_up, boosted, thumbs_down, state_version,
+         published_at, fetched_at, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, 0, 0, 0, 1, ?, ?, ?, ?)`,
+    );
+
+    // 1. Newly history-cleared article (via clearHistoryArticles -> hidden=1, cleared_at!=null)
+    insertArticle.run(
+      'hc-undo-save',
+      feedId,
+      'https://history-undo-unread.example/hc-undo-save',
+      'History Cleared Undo Save',
+      1,
+      t0,
+      0,
+      null,
+      null,
+      0,
+      null,
+      t0,
+      t0,
+      t0,
+      t0,
+    );
+    // 2. Newly history-cleared article that will be marked unread
+    insertArticle.run(
+      'hc-mark-unread',
+      feedId,
+      'https://history-undo-unread.example/hc-mark-unread',
+      'History Cleared Mark Unread',
+      1,
+      t0,
+      0,
+      null,
+      null,
+      0,
+      null,
+      t0,
+      t0,
+      t0,
+      t0,
+    );
+    expect(clearHistoryArticles({ feedId })).toEqual({
+      cleared: 2,
+      preservedSaved: 0,
+    });
+
+    // 3. Legacy unhidden cleared article (hidden=0, read=1, cleared_at!=null)
+    const legacyClearedAt = t0 + 2_000;
+    insertArticle.run(
+      'hc-legacy-undo-save',
+      feedId,
+      'https://history-undo-unread.example/hc-legacy-undo-save',
+      'Legacy Unhidden Cleared Undo Save',
+      1,
+      t0,
+      0,
+      null,
+      legacyClearedAt,
+      0,
+      null,
+      t0,
+      t0,
+      t0,
+      legacyClearedAt,
+    );
+
+    // Save + undo on newly history-cleared article preserves cleared_at and hidden=1
+    const newlyClearedBefore = getArticleState('hc-undo-save');
+    expect(newlyClearedBefore?.hidden).toBe(true);
+    expect(newlyClearedBefore?.clearedAt).not.toBeNull();
+    const saveNewOp = applyArticleState({
+      articleIds: ['hc-undo-save'],
+      action: 'save',
+    });
+    expect(getArticleState('hc-undo-save')).toMatchObject({
+      saved: true,
+      clearedAt: null,
+    });
+    undoArticleState(saveNewOp.operationId);
+    expect(getArticleState('hc-undo-save')).toMatchObject({
+      saved: false,
+      hidden: true,
+      clearedAt: newlyClearedBefore?.clearedAt,
+    });
+    expect(getArticleHideReason('hc-undo-save', db)).toBe('cleared');
+
+    // Save + undo on legacy unhidden cleared article preserves cleared_at so it stays out of /history
+    const saveLegacyOp = applyArticleState({
+      articleIds: ['hc-legacy-undo-save'],
+      action: 'save',
+    });
+    expect(getArticleState('hc-legacy-undo-save')).toMatchObject({
+      saved: true,
+      clearedAt: null,
+    });
+    undoArticleState(saveLegacyOp.operationId);
+    expect(getArticleState('hc-legacy-undo-save')).toMatchObject({
+      saved: false,
+      hidden: false,
+      clearedAt: legacyClearedAt,
+    });
+
+    expect(listHistoryArticles({ feedId }).articles).toEqual([]);
+    expect(
+      listRecoveryArticles({ reason: 'all', feedId, includeCounts: true })
+        .articles,
+    ).toEqual([]);
+
+    // Marking a history-cleared article unread keeps hidden=1 and cleared_at intact
+    const historyClearedBeforeUnread = getArticleState('hc-mark-unread');
+    expect(historyClearedBeforeUnread?.clearedAt).not.toBeNull();
+    const unreadHistoryOp = applyArticleState({
+      articleIds: ['hc-mark-unread'],
+      action: 'unread',
+    });
+    expect(getArticleState('hc-mark-unread')).toMatchObject({
+      read: false,
+      readAt: null,
+      hidden: true,
+      clearedAt: historyClearedBeforeUnread?.clearedAt,
+    });
+    expect(getArticleHideReason('hc-mark-unread', db)).toBe('cleared');
+
+    // Undoing unread restores read=true while keeping hidden=1 and cleared_at
+    undoArticleState(unreadHistoryOp.operationId);
+    expect(getArticleState('hc-mark-unread')).toMatchObject({
+      read: true,
+      hidden: true,
+      clearedAt: historyClearedBeforeUnread?.clearedAt,
+    });
+
+    // Explicitly restoring a history-cleared article unhides it and clears cleared_at
+    applyArticleState({
+      articleIds: ['hc-mark-unread'],
+      action: 'restore',
+    });
+    expect(getArticleState('hc-mark-unread')).toMatchObject({
+      hidden: false,
+      hiddenAt: null,
+      clearedAt: null,
+    });
+
+    // Feed-cleared article marked unread also preserves hidden=1 and cleared_at
+    insertArticle.run(
+      'fc-mark-unread',
+      feedId,
+      'https://history-undo-unread.example/fc-mark-unread',
+      'Feed Cleared Mark Unread',
+      0,
+      null,
+      0,
+      null,
+      null,
+      0,
+      null,
+      t0,
+      t0,
+      t0,
+      t0,
+    );
+    expect(clearFeedArticles(feedId)).toEqual({
+      cleared: 1,
+      preservedSaved: 0,
+    });
+    const feedClearedBeforeUnread = getArticleState('fc-mark-unread');
+    expect(feedClearedBeforeUnread).toMatchObject({
+      read: true,
+      hidden: true,
+    });
+    expect(feedClearedBeforeUnread?.clearedAt).not.toBeNull();
+
+    applyArticleState({
+      articleIds: ['fc-mark-unread'],
+      action: 'unread',
+    });
+    expect(getArticleState('fc-mark-unread')).toMatchObject({
+      read: false,
+      readAt: null,
+      hidden: true,
+      clearedAt: feedClearedBeforeUnread?.clearedAt,
+    });
+    expect(getArticleHideReason('fc-mark-unread', db)).toBe('cleared');
+  });
 });
