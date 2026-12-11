@@ -137,6 +137,7 @@ describe('feed job queue', () => {
     });
     expect(aiMocks.processArticle).toHaveBeenCalledWith('paused-ai-article', {
       isFinalAttempt: false,
+      signal: expect.any(AbortSignal),
     });
   });
 
@@ -1423,6 +1424,7 @@ describe('feed job queue', () => {
     expect(getJob(aiJob.id)?.status).toBe('completed');
     expect(aiMocks.processArticle).toHaveBeenCalledWith('ai-behind-deferred', {
       isFinalAttempt: false,
+      signal: expect.any(AbortSignal),
     });
   });
 
@@ -1952,6 +1954,7 @@ describe('feed job queue', () => {
       expect(getJob(jevJob.id)?.status).toBe('completed');
       expect(aiMocks.processArticle).toHaveBeenCalledWith('art-crawl-fail', {
         isFinalAttempt: false,
+        signal: expect.any(AbortSignal),
       });
       expect(jevMocks.processJevArticle).toHaveBeenCalledWith('art-crawl-fail');
 
@@ -2076,7 +2079,11 @@ describe('feed job queue', () => {
     expect(aiMocks.processArticle).not.toHaveBeenCalledWith('hoq-ready');
     expect(aiMocks.processArticle).toHaveBeenCalledWith(
       'hoq-historic-unsaved',
-      { interactive: true, isFinalAttempt: false },
+      {
+        interactive: true,
+        isFinalAttempt: false,
+        signal: expect.any(AbortSignal),
+      },
     );
   });
 
@@ -15923,5 +15930,205 @@ describe('feed job queue', () => {
         process.env.JEV_API_KEY = prevJevApiKey;
       }
     }
+  });
+
+  it('forwards coordinator flightSignal to processArticle and aborts it when the worker lease expires', async () => {
+    const {
+      AI_PROCESS_LEASE_MS,
+      enqueueAiProcess,
+      getJob,
+      runDueJobs,
+      wakeActiveWorker,
+    } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+
+    vi.useFakeTimers();
+    const baseNow = Date.UTC(2026, 6, 1, 12, 0, 0);
+    vi.setSystemTime(baseNow);
+
+    let capturedSignal: AbortSignal | undefined;
+    let markEntered!: () => void;
+    const entered = new Promise<void>((resolve) => {
+      markEntered = resolve;
+    });
+    let releaseAttempt!: () => void;
+    const attemptGate = new Promise<void>((resolve) => {
+      releaseAttempt = resolve;
+    });
+
+    try {
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, last_fetch_at, created_at, updated_at)
+         VALUES ('feed-lease-abort', 'https://lease-abort.example/rss', 'Lease Abort Feed', 1, ?, ?, ?)`,
+      ).run(baseNow, baseNow, baseNow);
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, published_at, fetched_at, created_at, updated_at)
+         VALUES ('art-lease-abort', 'feed-lease-abort', 'https://lease-abort.example/a1', 'Lease Abort Article', 'Readable summary text.', '<p>Readable body text.</p>', 'feed', ?, ?, ?, ?)`,
+      ).run(baseNow, baseNow, baseNow, baseNow);
+
+      const job = enqueueAiProcess('art-lease-abort', {
+        feedId: 'feed-lease-abort',
+        now: baseNow,
+      })!;
+      expect(job).toBeTruthy();
+
+      aiMocks.processArticle.mockImplementationOnce(
+        async (_articleId?: string, options?: { signal?: AbortSignal }) => {
+          capturedSignal = options?.signal;
+          markEntered();
+          await attemptGate;
+        },
+      );
+
+      const workerPromise = runDueJobs({
+        now: baseNow,
+        maxJobs: 1,
+        types: ['ai_process'],
+      });
+
+      await entered;
+      expect(capturedSignal).toBeInstanceOf(AbortSignal);
+      expect(capturedSignal?.aborted).toBe(false);
+
+      // Advance past the AI lease timeout and wake the active worker so mid-flight
+      // lease recovery reclaims the expired job and aborts its leaseController.
+      const afterLease = baseNow + AI_PROCESS_LEASE_MS + 1_000;
+      vi.setSystemTime(afterLease);
+      wakeActiveWorker({ now: afterLease, maxJobs: 1, types: ['ai_process'] });
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(capturedSignal?.aborted).toBe(true);
+      expect(getJob(job.id)?.status).toBe('queued');
+
+      releaseAttempt();
+      await workerPromise;
+    } finally {
+      releaseAttempt();
+      vi.useRealTimers();
+    }
+  });
+
+  it('isolates cross-revision flights so a new-revision worker job waits without keeping the stale flight alive and settles cleanly on the new revision', async () => {
+    const { enqueueAiProcess, getJob, runDueJobs } =
+      await import('./job-queue');
+    const { isAbortError, runCoordinatedAiArticle } =
+      await import('#lib/server/ai/flight-coordinator.ts');
+    const { advanceAiConfigRevision, getAiConfigRevision } =
+      await import('#lib/server/ai/config-revision.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, last_fetch_at, created_at, updated_at)
+       VALUES ('feed-rev-iso', 'https://rev-iso.example/rss', 'Rev Iso Feed', 1, ?, ?, ?)`,
+    ).run(now, now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, published_at, fetched_at, created_at, updated_at)
+       VALUES ('art-rev-iso', 'feed-rev-iso', 'https://rev-iso.example/a1', 'Rev Iso Article', 'Readable summary text.', '<p>Readable body text.</p>', 'feed', ?, ?, ?, ?)`,
+    ).run(now, now, now, now);
+
+    const rev1 = getAiConfigRevision(db);
+    let rev1FlightSignal: AbortSignal | undefined;
+    let markRev1Entered!: () => void;
+    const rev1Entered = new Promise<void>((resolve) => {
+      markRev1Entered = resolve;
+    });
+    let releaseRev1!: () => void;
+    const rev1Gate = new Promise<void>((resolve) => {
+      releaseRev1 = resolve;
+    });
+
+    const rev1CallerController = new AbortController();
+    const rev1FlightPromise = runCoordinatedAiArticle({
+      articleId: 'art-rev-iso',
+      force: false,
+      revision: rev1,
+      kind: 'manual',
+      signal: rev1CallerController.signal,
+      run: async ({ signal }) => {
+        rev1FlightSignal = signal;
+        markRev1Entered();
+        await rev1Gate;
+        return {
+          telemetry: undefined,
+          entered: true,
+          committed: false,
+          startedRevision: rev1,
+        };
+      },
+    });
+    void rev1FlightPromise.catch(() => undefined);
+
+    await rev1Entered;
+    expect(rev1FlightSignal?.aborted).toBe(false);
+
+    // Advance AI config revision to rev2 before the worker job claims & runs.
+    const rev2 = advanceAiConfigRevision(now + 10, db);
+    expect(rev2).toBeGreaterThan(rev1);
+
+    let rev2Signal: AbortSignal | undefined;
+    aiMocks.processArticle.mockImplementationOnce(
+      async (_articleId?: string, options?: { signal?: AbortSignal }) => {
+        rev2Signal = options?.signal;
+      },
+    );
+
+    const job = enqueueAiProcess('art-rev-iso', {
+      feedId: 'feed-rev-iso',
+      now: now + 20,
+    })!;
+    expect(job).toBeTruthy();
+
+    const workerPromise = runDueJobs({
+      now: now + 20,
+      maxJobs: 1,
+      types: ['ai_process'],
+    });
+
+    // Give the worker time to enter runCoordinatedAiArticle and wait on rev1.
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(aiMocks.processArticle).not.toHaveBeenCalled();
+
+    // Also verify a waiter whose signal aborts while waiting on a mismatched-revision
+    // flight rejects immediately and never starts a new flight.
+    const abortedWaiterController = new AbortController();
+    const abortedWaiterRun = vi.fn(async () => ({
+      telemetry: undefined,
+      entered: true,
+      committed: true,
+      startedRevision: rev2 + 1,
+    }));
+    const abortedWaiterPromise = runCoordinatedAiArticle({
+      articleId: 'art-rev-iso',
+      force: false,
+      revision: rev2 + 1,
+      kind: 'worker',
+      signal: abortedWaiterController.signal,
+      run: abortedWaiterRun,
+    });
+    abortedWaiterController.abort();
+    await expect(abortedWaiterPromise).rejects.toSatisfy(isAbortError);
+    expect(abortedWaiterRun).not.toHaveBeenCalled();
+
+    // Disconnecting the original rev1 caller must immediately abort rev1FlightSignal
+    // because the waiting rev2 worker did not increment workerLeases.
+    rev1CallerController.abort();
+    await expect(rev1FlightPromise).rejects.toSatisfy(isAbortError);
+    expect(rev1FlightSignal?.aborted).toBe(true);
+
+    // Once rev1 settles, the rev2 worker runs a fresh flight and completes cleanly.
+    releaseRev1();
+    const result = await workerPromise;
+
+    expect(aiMocks.processArticle).toHaveBeenCalledTimes(1);
+    expect(rev2Signal).toBeInstanceOf(AbortSignal);
+    expect(rev2Signal?.aborted).toBe(false);
+    expect(result.completed).toBe(1);
+    expect(getJob(job.id)).toMatchObject({
+      status: 'completed',
+      attempts: 1,
+    });
   });
 });

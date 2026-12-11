@@ -931,4 +931,98 @@ describe('POST /api/articles/[id]/summarize', () => {
       true,
     );
   });
+
+  it('waits for an active older-revision flight instead of joining it and returns 200 with the new revision summary', async () => {
+    const db = await seedProviderAndArticle({ aiEnabled: 'false' });
+    const { advanceAiConfigRevision } =
+      await import('#lib/server/ai/config-revision.ts');
+    const { POST } = await import('./+server');
+
+    let markFirstEntered!: () => void;
+    const firstEntered = new Promise<void>((resolve) => {
+      markFirstEntered = resolve;
+    });
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+
+    let callCount = 0;
+    const fetchMock = vi.fn(async () => {
+      callCount += 1;
+      const attempt = callCount;
+      if (attempt === 1) {
+        markFirstEntered();
+        await firstGate;
+      }
+      return Response.json({
+        model: 'gpt-4o-mini',
+        usage: { prompt_tokens: 80, completion_tokens: 20, total_tokens: 100 },
+        choices: [
+          {
+            finish_reason: 'stop',
+            message: {
+              content: JSON.stringify({
+                summary:
+                  attempt === 1
+                    ? 'Stale revision 1 summary.'
+                    : 'Fresh revision 2 summary.',
+                topics: ['Go'],
+                entities: [],
+                contentType: 'analysis',
+                relevanceScore: 0.9,
+                noveltyScore: 0.8,
+                qualityScore: 0.9,
+                likelyUserInterest: 'high',
+                signals: [],
+                explanation: 'Cross-revision manual summarize test.',
+              }),
+            },
+          },
+        ],
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const rev1Promise = POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-1' },
+      request: new Request('http://localhost/api/articles/art-1/summarize', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ force: false }),
+      }),
+      url: new URL('http://localhost/api/articles/art-1/summarize'),
+    } as never);
+
+    await firstEntered;
+
+    // Bump AI config revision while rev1 flight is still in progress.
+    advanceAiConfigRevision(Date.now() + 10, db);
+
+    const rev2Promise = POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-1' },
+      request: new Request('http://localhost/api/articles/art-1/summarize', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ force: false }),
+      }),
+      url: new URL('http://localhost/api/articles/art-1/summarize'),
+    } as never);
+
+    // rev2 request must wait for rev1 to settle rather than attaching or starting concurrently.
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    releaseFirst();
+
+    const [rev1Res, rev2Res] = await Promise.all([rev1Promise, rev2Promise]);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(rev1Res.status).toBe(409);
+    expect(rev2Res.status).toBe(200);
+    expect(((await rev2Res.json()) as { ai_summary: string }).ai_summary).toBe(
+      'Fresh revision 2 summary.',
+    );
+  });
 });

@@ -11358,6 +11358,7 @@ async function executeJob(
   job: JobRecord,
   now: number | (() => number) = Date.now,
   leaseSignal?: AbortSignal,
+  onAiFlightStartedRevision?: (revision: number) => void,
 ): Promise<Record<string, unknown>> {
   const payload = job.payload as Record<string, unknown>;
   const getJobNow = typeof now === 'function' ? now : () => now;
@@ -11547,15 +11548,17 @@ async function executeJob(
     const observed = await runCoordinatedAiArticle({
       articleId,
       force: false,
+      revision: getAiConfigRevision(db),
       kind: 'worker',
       signal: leaseSignal,
       onRequestIdentity: persistAttemptIdentity,
-      run: async ({ onRequestIdentity }) => {
+      run: async ({ signal: flightSignal, onRequestIdentity }) => {
         const startedRevision = getAiConfigRevision(db);
         const runProcessArticle = () =>
-          Object.keys(processOptions).length > 0
-            ? processorModule.processArticle(articleId, processOptions)
-            : processorModule.processArticle(articleId);
+          processorModule.processArticle(articleId, {
+            ...processOptions,
+            signal: flightSignal,
+          });
         const runWithIdentity = () =>
           'observeAiAttemptRequestIdentity' in processorModule &&
           typeof processorModule.observeAiAttemptRequestIdentity === 'function'
@@ -11581,6 +11584,7 @@ async function executeJob(
         };
       },
     });
+    onAiFlightStartedRevision?.(observed.startedRevision);
     const settledAt = getJobNow();
     clampRankingRefreshQueueNotBefore(db, articleId, settledAt);
     const metaRow = db
@@ -11895,12 +11899,19 @@ async function settleClaimedJobWithOutput(
       : '';
   const startedAiRevision =
     job.type === AI_PROCESS_JOB_TYPE ? getAiConfigRevision() : null;
+  let observedAiFlightRevision: number | null = null;
   try {
-    const output = await executeJob(job, getNow, leaseSignal);
+    const output = await executeJob(job, getNow, leaseSignal, (revision) => {
+      observedAiFlightRevision = revision;
+    });
     const finishNow = getNow();
+    const currentAiRevision =
+      startedAiRevision !== null ? getAiConfigRevision() : null;
     if (
       startedAiRevision !== null &&
-      (getAiConfigRevision() !== startedAiRevision ||
+      (currentAiRevision !== startedAiRevision ||
+        (observedAiFlightRevision !== null &&
+          currentAiRevision !== observedAiFlightRevision) ||
         hasUnreadableActiveAiCredentials())
     ) {
       if (output.skipped === true && output.aborted !== true) {
