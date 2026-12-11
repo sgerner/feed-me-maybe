@@ -14,7 +14,7 @@ import {
 } from '@vite-pwa/workbox-swkit/precaching';
 import { registerRoute } from '@vite-pwa/workbox-swkit/routing';
 import { CacheFirst } from '@vite-pwa/workbox-swkit/strategies';
-import { getMetaValue } from './lib/offline/db';
+import { getMetaValue, getMetaValues } from './lib/offline/db';
 import {
   getOfflineMutations,
   replayOfflineMutations,
@@ -114,37 +114,35 @@ registerRoute(
             targetArticleId = '';
           }
         }
-        const [
-          layoutSummary,
-          storedHideOnOpen,
-          storedOpenMode,
-          cachedArticle,
-          storedDefaultSort,
-          storedDefaultFilter,
-        ] = await Promise.all([
-          invalidated.startsWith('1')
+        const includeLayoutMeta = invalidated.startsWith('1');
+        const hideOnOpenKey = `hide-on-open:${activeScope}`;
+        const openModeKey = `article-open-mode:${activeScope}`;
+        const defaultSortKey = `default-article-sort:${activeScope}`;
+        const defaultFilterKey = `default-feed-filter:${activeScope}`;
+        const metaKeys = includeLayoutMeta
+          ? [hideOnOpenKey, openModeKey, defaultSortKey, defaultFilterKey]
+          : [defaultSortKey, defaultFilterKey];
+        const [layoutSummary, metaValues, cachedArticle] = await Promise.all([
+          includeLayoutMeta
             ? getCachedLayoutFeedSummary(activeScope).catch(() => null)
             : Promise.resolve(null),
-          invalidated.startsWith('1')
-            ? getMetaValue(`hide-on-open:${activeScope}`).catch(() => undefined)
-            : Promise.resolve(undefined),
-          invalidated.startsWith('1')
-            ? getMetaValue(`article-open-mode:${activeScope}`).catch(
-                () => undefined,
-              )
-            : Promise.resolve(undefined),
+          getMetaValues(metaKeys).catch(
+            () => new Map<string, string | number | undefined>(),
+          ),
           targetArticleId
             ? getCachedArticleById(activeScope, targetArticleId).catch(
                 () => null,
               )
             : Promise.resolve(null),
-          getMetaValue(`default-article-sort:${activeScope}`).catch(
-            () => undefined,
-          ),
-          getMetaValue(`default-feed-filter:${activeScope}`).catch(
-            () => undefined,
-          ),
         ]);
+        const storedHideOnOpen = includeLayoutMeta
+          ? metaValues.get(hideOnOpenKey)
+          : undefined;
+        const storedOpenMode = includeLayoutMeta
+          ? metaValues.get(openModeKey)
+          : undefined;
+        const storedDefaultSort = metaValues.get(defaultSortKey);
+        const storedDefaultFilter = metaValues.get(defaultFilterKey);
         const fallback = buildOfflineSvelteKitDataResponse(url, {
           scope: activeScope,
           layoutSummary,
@@ -212,7 +210,7 @@ registerRoute(
     plugins: [
       new CacheableResponsePlugin({ statuses: [0, 200] }),
       new ExpirationPlugin({
-        maxEntries: 80,
+        maxEntries: 150,
         maxAgeSeconds: 30 * 24 * 60 * 60,
         purgeOnQuotaError: true,
       }),

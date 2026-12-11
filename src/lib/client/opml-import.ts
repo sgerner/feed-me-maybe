@@ -13,7 +13,7 @@ import {
   type FocusTargetResolver,
 } from '#lib/utils/focus.ts';
 
-export type OpmlDismissRestoreTarget = 'file' | 'url';
+type OpmlDismissRestoreTarget = 'file' | 'url';
 
 export type OpmlImportControllerConfig = {
   getUserScope: () => string;

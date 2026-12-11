@@ -1,6 +1,7 @@
 import { getDb } from '#lib/server/db/index.ts';
 import { building } from '$app/env';
 import {
+  drainActiveWorker,
   enqueueFeedFetch,
   getNextQueuedJobAt,
   reclaimInterruptedProcessingJobs,
@@ -79,14 +80,16 @@ export function stopPolling(): void {
     pollTimer = null;
   }
   pollTimerDueAt = null;
+  drainActiveWorker();
 }
 
 export function wakePoller(): void {
-  wakeActiveWorker(
-    pollStarted || activePollCycles > 0
-      ? { maxJobs: DEFAULT_JOB_BATCH_SIZE }
-      : {},
-  );
+  if (!pollStarted) {
+    if (activePollCycles > 0) return;
+    wakeActiveWorker({});
+    return;
+  }
+  wakeActiveWorker({ maxJobs: DEFAULT_JOB_BATCH_SIZE });
   if (activePollCycles > 0) {
     wakeRequested = true;
   }

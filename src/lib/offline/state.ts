@@ -210,7 +210,12 @@ export function matchesOfflineVisibility(
     return false;
   }
   if (showHidden) {
-    return true;
+    return (
+      isHidden &&
+      !isRejected &&
+      !isPureHideOnOpen &&
+      article.hide_reason === 'preference_model'
+    );
   }
   if (filter === 'searchable') {
     return !isRejected && (!isHidden || (isRead && isPureHideOnOpen));
@@ -318,8 +323,10 @@ function stampHistoryCachedIfEligible(next: OfflineArticle): OfflineArticle {
 }
 
 function clearHiddenAndRejectedFields(article: OfflineArticle): OfflineArticle {
+  const { matched_features: _droppedMatchedFeatures, ...rest } = article;
+  void _droppedMatchedFeatures;
   return stampHistoryCachedIfEligible({
-    ...article,
+    ...rest,
     thumbs_down: false,
     rejected: false,
     hidden: false,
@@ -398,15 +405,18 @@ export function applyMutationToArticle(
         ? { ...next, history_cached: true }
         : next;
     }
-    case 'hide':
+    case 'hide': {
+      const { matched_features: _droppedMatchedFeatures, ...rest } = article;
+      void _droppedMatchedFeatures;
       return {
-        ...article,
+        ...rest,
         hidden: true,
         hide_on_open: false,
         history_cached: false,
         hide_reason:
           article.thumbs_down || article.rejected ? 'rejected' : 'manual_hide',
       };
+    }
     case 'unhide':
       return clearHiddenAndRejectedFields(article);
     case 'thumbs_up': {
@@ -442,9 +452,11 @@ export function applyMutationToArticle(
         thumbs_up: true,
         ...(article.boosted !== undefined ? { boosted: true } : {}),
       });
-    case 'thumbs_down':
+    case 'thumbs_down': {
+      const { matched_features: _droppedMatchedFeatures, ...rest } = article;
+      void _droppedMatchedFeatures;
       return {
-        ...article,
+        ...rest,
         thumbs_down: true,
         rejected: true,
         thumbs_up: false,
@@ -454,6 +466,7 @@ export function applyMutationToArticle(
         history_cached: false,
         hide_reason: 'rejected',
       };
+    }
     case 'restore':
       return clearHiddenAndRejectedFields(article);
     case 'reading_checkpoint': {

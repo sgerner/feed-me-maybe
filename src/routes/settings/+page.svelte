@@ -15,6 +15,14 @@
   import { createOpmlImportController } from '#lib/client/opml-import.ts';
   import type { OpmlImportResult } from '#lib/feeds.ts';
   import {
+    clearOfflineCache,
+    getOfflineStorageSummary,
+    OFFLINE_ARTICLES_CHANGED_EVENT,
+    OFFLINE_OUTBOX_CHANGED_EVENT,
+    refreshCachedSnapshot,
+    type OfflineStorageSummary,
+  } from '#lib/offline/index.ts';
+  import {
     createFocusGuard,
     escapeDismiss,
     findElementById,
@@ -124,6 +132,130 @@
   let preferredSpeechVoice = $state('');
   let speechAutoAdvance = $state(DEFAULT_SPEECH_AUTO_ADVANCE);
 
+  let offlineSummary = $state<OfflineStorageSummary | null>(null);
+  let loadingOfflineSummary = $state(true);
+  let isOnline = $state(true);
+  let syncingOffline = $state(false);
+  let clearingOfflineCache = $state(false);
+  let confirmingClearOfflineCache = $state(false);
+  let offlineStatusMessage = $state('');
+  let offlineStatusError = $state(false);
+  let syncOfflineButtonEl = $state<HTMLButtonElement | null>(null);
+  let clearOfflineButtonEl = $state<HTMLButtonElement | null>(null);
+
+  function formatOfflineBytes(bytes: number): string {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    if (bytes < 1024 * 1024 * 1024) {
+      return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    }
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+
+  function formatLastSynced(timestamp: number | null): string {
+    if (!timestamp) return 'Not synced yet';
+    const diffSec = Math.max(0, Math.floor((Date.now() - timestamp) / 1000));
+    if (diffSec < 45) return 'Last synced just now';
+    if (diffSec < 3600) {
+      const mins = Math.max(1, Math.round(diffSec / 60));
+      return `Last synced ${mins} ${mins === 1 ? 'minute' : 'minutes'} ago`;
+    }
+    if (diffSec < 86400) {
+      const hrs = Math.round(diffSec / 3600);
+      return `Last synced ${hrs} ${hrs === 1 ? 'hour' : 'hours'} ago`;
+    }
+    return `Last synced ${new Date(timestamp).toLocaleDateString()}`;
+  }
+
+  async function refreshOfflineSummary(): Promise<void> {
+    const scope = String(data.userId || 'admin');
+    try {
+      offlineSummary = await getOfflineStorageSummary(scope);
+    } catch {
+      // Keep the previous summary if storage inspection fails transiently.
+    } finally {
+      loadingOfflineSummary = false;
+    }
+  }
+
+  async function syncOfflineSnapshot(
+    triggerEl?: HTMLElement | null,
+  ): Promise<void> {
+    if (syncingOffline || clearingOfflineCache || !isOnline) return;
+    const scope = String(data.userId || 'admin');
+    const focusGuard = createFocusGuard(
+      triggerEl ?? (() => syncOfflineButtonEl),
+    );
+    syncingOffline = true;
+    offlineStatusError = false;
+    offlineStatusMessage = 'Downloading latest articles and hero images…';
+    try {
+      const ok = await refreshCachedSnapshot(scope, { force: true });
+      await refreshOfflineSummary();
+      if (ok) {
+        offlineStatusMessage =
+          'Snapshot up to date. Hero images for saved and unread articles are ready offline.';
+      } else {
+        offlineStatusError = true;
+        offlineStatusMessage = !isOnline
+          ? 'You are offline. Connect to the internet to sync a fresh snapshot.'
+          : 'Could not sync offline snapshot. Try again in a moment.';
+      }
+    } catch {
+      offlineStatusError = true;
+      offlineStatusMessage =
+        'Could not sync offline snapshot. Try again in a moment.';
+    } finally {
+      syncingOffline = false;
+      await tick();
+      focusGuard.retain();
+    }
+  }
+
+  async function promptClearOfflineCache(): Promise<void> {
+    if (clearingOfflineCache || syncingOffline) return;
+    confirmingClearOfflineCache = true;
+    await tick();
+    document.getElementById('confirm-clear-offline-cache')?.focus();
+  }
+
+  async function cancelClearOfflineCache(): Promise<void> {
+    if (clearingOfflineCache) return;
+    confirmingClearOfflineCache = false;
+    await tick();
+    clearOfflineButtonEl?.focus();
+  }
+
+  async function confirmClearOfflineCache(
+    triggerEl?: HTMLElement | null,
+  ): Promise<void> {
+    if (clearingOfflineCache || syncingOffline) return;
+    const scope = String(data.userId || 'admin');
+    const pendingBeforeClear = offlineSummary?.pendingOutboxCount ?? 0;
+    const focusGuard = createFocusGuard(
+      triggerEl ?? (() => findElementById('confirm-clear-offline-cache')),
+    );
+    clearingOfflineCache = true;
+    offlineStatusError = false;
+    offlineStatusMessage = '';
+    try {
+      await clearOfflineCache(scope);
+      await refreshOfflineSummary();
+      offlineStatusMessage =
+        pendingBeforeClear > 0
+          ? `Offline cache cleared. ${pendingBeforeClear} pending offline ${pendingBeforeClear === 1 ? 'change stays' : 'changes stay'} queued until synced.`
+          : 'Offline cache cleared. You are still signed in.';
+    } catch {
+      offlineStatusError = true;
+      offlineStatusMessage = 'Could not clear offline cache on this device.';
+    } finally {
+      clearingOfflineCache = false;
+      confirmingClearOfflineCache = false;
+      await tick();
+      focusGuard.restore(() => clearOfflineButtonEl);
+    }
+  }
+
   const groupedSpeechVoices = $derived(
     groupSpeechVoicesByLanguage(
       speechVoices,
@@ -145,9 +277,25 @@
     preferredSpeechVoice = readStoredSpeechVoice();
     speechAutoAdvance = readStoredSpeechAutoAdvance();
     speechVoices = getAvailableSpeechVoices();
+    isOnline =
+      typeof navigator === 'undefined' ? true : navigator.onLine !== false;
+    void refreshOfflineSummary();
 
     const refreshVoices = () => {
       speechVoices = getAvailableSpeechVoices();
+    };
+    const handleOnline = () => {
+      isOnline = true;
+      if (offlineStatusError) {
+        offlineStatusError = false;
+        offlineStatusMessage = '';
+      }
+    };
+    const handleOffline = () => {
+      isOnline = false;
+    };
+    const handleOfflineDataChanged = () => {
+      void refreshOfflineSummary();
     };
     const syncSpeechPreferences = (event?: Event) => {
       if (
@@ -172,6 +320,16 @@
       SPEECH_PREFERENCES_CHANGED_EVENT,
       syncSpeechPreferences,
     );
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    window.addEventListener(
+      OFFLINE_ARTICLES_CHANGED_EVENT,
+      handleOfflineDataChanged,
+    );
+    window.addEventListener(
+      OFFLINE_OUTBOX_CHANGED_EVENT,
+      handleOfflineDataChanged,
+    );
 
     return () => {
       if (synth && typeof synth.removeEventListener === 'function') {
@@ -181,6 +339,16 @@
       window.removeEventListener(
         SPEECH_PREFERENCES_CHANGED_EVENT,
         syncSpeechPreferences,
+      );
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+      window.removeEventListener(
+        OFFLINE_ARTICLES_CHANGED_EVENT,
+        handleOfflineDataChanged,
+      );
+      window.removeEventListener(
+        OFFLINE_OUTBOX_CHANGED_EVENT,
+        handleOfflineDataChanged,
       );
     };
   });
@@ -666,6 +834,242 @@
         </label>
       </div>
     </div>
+  </section>
+
+  <section
+    class="glass-card p-5"
+    aria-labelledby="offline-storage-heading"
+    in:fly={{ y: 12, duration: 300, delay: 80 }}
+  >
+    <div class="mb-4">
+      <h2
+        id="offline-storage-heading"
+        class="text-sm font-semibold text-surface-100"
+      >
+        Offline storage and sync
+      </h2>
+      <p class="mt-1 text-xs leading-5 text-surface-300">
+        Verify local offline readiness, download the latest snapshot with hero
+        images, or clear cached data on this device.
+      </p>
+    </div>
+
+    <div class="rounded-lg border border-white/10 bg-surface-950/40 p-4">
+      <div
+        class="mb-3 border-b border-white/10 pb-3 text-xs text-surface-300"
+        data-offline-connection-summary
+      >
+        {isOnline ? 'Online' : 'Offline'} · {loadingOfflineSummary &&
+        !offlineSummary
+          ? 'Checking local storage…'
+          : formatLastSynced(offlineSummary?.lastSnapshotAt ?? null)}
+      </div>
+      <dl class="grid grid-cols-1 gap-x-8 gap-y-2.5 text-xs sm:grid-cols-2">
+        <div class="flex items-center justify-between gap-3">
+          <dt class="text-surface-300">Unread articles</dt>
+          <dd class="font-medium text-surface-100 tabular-nums">
+            {offlineSummary?.unreadArticleCount ?? 0} / {offlineSummary?.limits
+              .articles ?? 150}
+          </dd>
+        </div>
+        {#if offlineSummary?.imageCount !== null && offlineSummary?.imageCount !== undefined}
+          <div class="flex items-center justify-between gap-3">
+            <dt class="text-surface-300">Hero images cached</dt>
+            <dd class="font-medium text-surface-100 tabular-nums">
+              {offlineSummary.imageCount} / {offlineSummary.limits.images}
+            </dd>
+          </div>
+        {/if}
+        <div class="flex items-center justify-between gap-3">
+          <dt class="text-surface-300">Saved articles</dt>
+          <dd class="font-medium text-surface-100 tabular-nums">
+            {offlineSummary?.savedArticleCount ?? 0} / {offlineSummary?.limits
+              .savedArticles ?? 100}
+          </dd>
+        </div>
+        {#if offlineSummary?.storageEstimate?.usageBytes !== null && offlineSummary?.storageEstimate?.usageBytes !== undefined}
+          <div class="flex items-center justify-between gap-3">
+            <dt class="text-surface-300">Estimated storage</dt>
+            <dd class="font-medium text-surface-100 tabular-nums">
+              {formatOfflineBytes(offlineSummary.storageEstimate.usageBytes)} used
+            </dd>
+          </div>
+        {/if}
+        <div class="flex items-center justify-between gap-3">
+          <dt class="text-surface-300">Weekly digests</dt>
+          <dd class="font-medium text-surface-100 tabular-nums">
+            {offlineSummary?.digestCount ?? 0} / {offlineSummary?.limits
+              .digests ?? 8}
+          </dd>
+        </div>
+        <div class="flex items-center justify-between gap-3">
+          <dt class="text-surface-300">Pending changes</dt>
+          <dd class="font-medium text-surface-100 tabular-nums">
+            {offlineSummary?.pendingOutboxCount ?? 0} queued
+          </dd>
+        </div>
+      </dl>
+    </div>
+
+    <div
+      class="mt-4 flex flex-wrap items-center gap-3 border-t border-white/10 pt-4"
+    >
+      <button
+        bind:this={syncOfflineButtonEl}
+        id="sync-offline-snapshot-trigger"
+        type="button"
+        class="btn preset-filled-primary-500 inline-flex min-h-11 items-center gap-2 text-sm"
+        aria-disabled={!isOnline || syncingOffline || clearingOfflineCache}
+        aria-busy={syncingOffline}
+        aria-describedby="offline-storage-status"
+        onclick={(event) => {
+          if (
+            guardAriaDisabledClick(
+              event,
+              !isOnline || syncingOffline || clearingOfflineCache,
+            )
+          ) {
+            return;
+          }
+          void syncOfflineSnapshot(event.currentTarget);
+        }}
+        onkeydown={(event) =>
+          guardAriaDisabledKeydown(
+            event,
+            !isOnline || syncingOffline || clearingOfflineCache,
+          )}
+      >
+        <svg
+          xmlns="http://www.w3.org/2000/svg"
+          width="14"
+          height="14"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          aria-hidden="true"
+        >
+          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline
+            points="7 10 12 15 17 10"
+          /><line x1="12" y1="15" x2="12" y2="3" />
+        </svg>
+        {syncingOffline ? 'Syncing snapshot…' : 'Sync now for offline'}
+      </button>
+      <button
+        bind:this={clearOfflineButtonEl}
+        id="clear-offline-cache-trigger"
+        type="button"
+        class="btn preset-tonal inline-flex min-h-11 items-center gap-2 border border-white/15 text-sm"
+        aria-disabled={clearingOfflineCache || syncingOffline}
+        aria-busy={clearingOfflineCache}
+        onclick={(event) => {
+          if (
+            guardAriaDisabledClick(
+              event,
+              clearingOfflineCache || syncingOffline,
+            )
+          ) {
+            return;
+          }
+          void promptClearOfflineCache();
+        }}
+        onkeydown={(event) =>
+          guardAriaDisabledKeydown(
+            event,
+            clearingOfflineCache || syncingOffline,
+          )}
+      >
+        <svg
+          xmlns="http://www.w3.org/2000/svg"
+          width="14"
+          height="14"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          aria-hidden="true"
+        >
+          <polyline points="3 6 5 6 21 6" /><path
+            d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"
+          />
+        </svg>
+        {clearingOfflineCache ? 'Clearing…' : 'Clear offline cache'}
+      </button>
+    </div>
+
+    {#if confirmingClearOfflineCache}
+      <div
+        class="mt-3 flex flex-wrap items-center justify-between gap-3 rounded border border-warning-500/30 bg-warning-500/10 p-3 text-xs text-surface-200"
+        role="group"
+        aria-label="Confirm clearing offline cache"
+        use:escapeDismiss={{
+          enabled: !clearingOfflineCache,
+          onEscape: () => void cancelClearOfflineCache(),
+        }}
+      >
+        <span>
+          Clear downloaded articles, weekly digests, and cached hero images on
+          this device? You will stay signed in.
+          {#if (offlineSummary?.pendingOutboxCount ?? 0) > 0}
+            Your {offlineSummary?.pendingOutboxCount} pending offline {offlineSummary?.pendingOutboxCount ===
+            1
+              ? 'change'
+              : 'changes'} will stay queued until synced.
+          {/if}
+        </span>
+        <div class="flex items-center gap-2">
+          <button
+            type="button"
+            id="confirm-clear-offline-cache"
+            class="btn preset-filled-primary-500 px-3 py-1.5 text-xs"
+            aria-disabled={clearingOfflineCache}
+            aria-busy={clearingOfflineCache}
+            onclick={(event) => {
+              if (guardAriaDisabledClick(event, clearingOfflineCache)) return;
+              void confirmClearOfflineCache(event.currentTarget);
+            }}
+            onkeydown={(event) =>
+              guardAriaDisabledKeydown(event, clearingOfflineCache)}
+          >
+            {clearingOfflineCache ? 'Clearing…' : 'Confirm clear'}
+          </button>
+          <button
+            type="button"
+            class="btn preset-tonal px-3 py-1.5 text-xs"
+            aria-disabled={clearingOfflineCache}
+            onclick={(event) => {
+              if (guardAriaDisabledClick(event, clearingOfflineCache)) return;
+              void cancelClearOfflineCache();
+            }}
+            onkeydown={(event) =>
+              guardAriaDisabledKeydown(event, clearingOfflineCache)}
+          >
+            Cancel
+          </button>
+        </div>
+      </div>
+    {/if}
+
+    <p
+      id="offline-storage-status"
+      class="mt-3 text-xs leading-5 {offlineStatusError
+        ? 'text-error-300'
+        : 'text-surface-300'}"
+      role="status"
+      aria-live="polite"
+    >
+      {#if offlineStatusMessage}
+        {offlineStatusMessage}
+      {:else if !isOnline}
+        You are offline. Connect to the internet to sync a fresh snapshot.
+      {:else if offlineSummary?.lastSnapshotAt}
+        Snapshot up to date. Hero images for saved and unread articles are ready
+        offline.
+      {:else}
+        Sync now to download recent articles and hero images for offline
+        reading.
+      {/if}
+    </p>
   </section>
 
   <details

@@ -3,6 +3,7 @@ import * as devalue from 'devalue';
 import {
   buildOfflineArticlePayload,
   buildOfflineDataEnvelope,
+  buildOfflineReadingCheckpoint,
   flattenDevalueData,
   validateOfflineReturnPath,
 } from './data-envelope';
@@ -99,6 +100,64 @@ describe('offline data-envelope synthesis', () => {
     );
     expect(rejected.explicitly_hidden).toBe(false);
     expect(rejected.rejected).toBe(true);
+    expect(rejected.reading_progress_ratio).toBeNull();
+    expect(rejected.reading_checkpoint_heading_id).toBeNull();
+    expect(rejected.reading_checkpoint_heading_text).toBeNull();
+    expect(rejected.reading_checkpoint_updated_at).toBeNull();
+
+    const withCheckpoint = buildOfflineArticlePayload(
+      makeCachedArticle({
+        reading_progress_ratio: 0.425,
+        reading_checkpoint_heading_id: 'sec-2',
+        reading_checkpoint_heading_text: 'Section Two',
+        reading_checkpoint_updated_at: 1_700_000_500,
+      }),
+    );
+    expect(withCheckpoint.reading_progress_ratio).toBe(0.425);
+    expect(withCheckpoint.reading_checkpoint_heading_id).toBe('sec-2');
+    expect(withCheckpoint.reading_checkpoint_heading_text).toBe('Section Two');
+    expect(withCheckpoint.reading_checkpoint_updated_at).toBe(1_700_000_500);
+  });
+
+  it('normalizes cached reading checkpoints and omits them when progress ratio is not finite', () => {
+    expect(buildOfflineReadingCheckpoint(makeCachedArticle())).toBeNull();
+    expect(
+      buildOfflineReadingCheckpoint(
+        makeCachedArticle({ reading_progress_ratio: Number.NaN }),
+      ),
+    ).toBeNull();
+
+    expect(
+      buildOfflineReadingCheckpoint(
+        makeCachedArticle({
+          reading_progress_ratio: 1.5,
+          reading_checkpoint_heading_id: `  ${'a'.repeat(210)}  `,
+          reading_checkpoint_heading_text: `  ${'b'.repeat(250)}  `,
+          reading_checkpoint_updated_at: -5,
+        }),
+      ),
+    ).toEqual({
+      ratio: 1,
+      headingId: 'a'.repeat(200),
+      headingText: 'b'.repeat(240),
+      updatedAt: 0,
+    });
+
+    expect(
+      buildOfflineReadingCheckpoint(
+        makeCachedArticle({
+          reading_progress_ratio: 0.63456,
+          reading_checkpoint_heading_id: '   ',
+          reading_checkpoint_heading_text: 'Deep dive',
+          reading_checkpoint_updated_at: 1_700_001_234.9,
+        }),
+      ),
+    ).toEqual({
+      ratio: 0.6346,
+      headingId: null,
+      headingText: 'Deep dive',
+      updatedAt: 1_700_001_234,
+    });
   });
 
   it('synthesizes authoritative offline envelopes for all supported routes and rejects unsupported ones', () => {
@@ -246,7 +305,15 @@ describe('offline data-envelope synthesis', () => {
       new URL(
         'https://reader.example.com/articles/art-1/__data.json?from=%2Finbox%3Fsort%3Dnewest&mode=archive',
       ),
-      { cachedArticle: makeCachedArticle({ id: 'art-1' }) },
+      {
+        cachedArticle: makeCachedArticle({
+          id: 'art-1',
+          reading_progress_ratio: 0.6345,
+          reading_checkpoint_heading_id: 'deep-dive',
+          reading_checkpoint_heading_text: 'Deep dive',
+          reading_checkpoint_updated_at: 1_700_001_234_567,
+        }),
+      },
     );
     expect(articleEnvelope).not.toBeNull();
     expect(
@@ -259,11 +326,30 @@ describe('offline data-envelope synthesis', () => {
       markedReadOnOpen: false,
       crawlStatus: 'idle',
       offlineFallback: true,
+      readingCheckpoint: {
+        ratio: 0.6345,
+        headingId: 'deep-dive',
+        headingText: 'Deep dive',
+        updatedAt: 1_700_001_234_567,
+      },
       article: {
         id: 'art-1',
         title: 'Offline Ready Article',
+        reading_progress_ratio: 0.6345,
+        reading_checkpoint_heading_id: 'deep-dive',
+        reading_checkpoint_heading_text: 'Deep dive',
+        reading_checkpoint_updated_at: 1_700_001_234_567,
       },
     });
+
+    const articleWithoutCheckpoint = buildOfflineDataEnvelope(
+      new URL('https://reader.example.com/articles/art-1/__data.json'),
+      { cachedArticle: makeCachedArticle({ id: 'art-1' }) },
+    );
+    const articleWithoutCheckpointData = devalue.unflatten(
+      articleWithoutCheckpoint!.nodes[1]!.data as unknown[],
+    ) as Record<string, unknown>;
+    expect('readingCheckpoint' in articleWithoutCheckpointData).toBe(false);
 
     expect(
       buildOfflineDataEnvelope(
