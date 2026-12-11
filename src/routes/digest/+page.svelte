@@ -96,6 +96,7 @@
   import {
     applyDigestTriage,
     applyOfflineArticleUpdateToDigest,
+    applyOptimisticDigestOpen,
     findDigestArticle,
     undoDigestTriage,
     type DigestTriageUndoRecord,
@@ -1443,107 +1444,6 @@
       thumbs_up: isTrue(article.thumbs_up),
       thumbs_down: isTrue(article.thumbs_down),
       ...overrides,
-    };
-  }
-
-  function applyOptimisticDigestOpen(
-    current: WeeklyDigest,
-    articleId: string,
-    willAutoHide: boolean,
-  ): WeeklyDigest {
-    const targetBefore = findDigestArticle(current, articleId);
-    if (!targetBefore) return current;
-
-    const patchOpenArticle = (item: DigestArticle): DigestArticle =>
-      item.id === articleId
-        ? {
-            ...item,
-            read: 1,
-            ...(willAutoHide ? { hidden: 1 } : {}),
-          }
-        : item;
-
-    const patchOpenStories = (
-      stories: DigestStory[] | undefined,
-    ): DigestStory[] =>
-      (stories || []).map((story) =>
-        story.article.id === articleId
-          ? { ...story, article: patchOpenArticle(story.article) }
-          : story,
-      );
-
-    const hasInAll = current.allArticles.some((item) => item.id === articleId);
-    const nextAllArticles = current.allArticles.map(patchOpenArticle);
-    const nextThemes = (current.themes || []).map((theme) => ({
-      ...theme,
-      articles: theme.articles.map(patchOpenArticle),
-    }));
-
-    const wasRead = isTrue(targetBefore.read);
-    const wasHiddenRead = wasRead && isTrue(targetBefore.hidden);
-    const nowHiddenRead = isTrue(targetBefore.hidden) || willAutoHide;
-    const unreadDelta = wasRead ? 0 : 1;
-    const hiddenReadDelta = !wasHiddenRead && nowHiddenRead ? 1 : 0;
-
-    let readCount: number;
-    let unreadCount: number;
-    let savedCount: number;
-    let hiddenReadCount: number;
-
-    if (
-      hasInAll &&
-      nextAllArticles.length >=
-        (current.inclusionCounts?.eligibleArticles ?? current.totalArticles)
-    ) {
-      readCount = 0;
-      unreadCount = 0;
-      savedCount = 0;
-      hiddenReadCount = 0;
-      for (const item of nextAllArticles) {
-        if (isTrue(item.read)) {
-          readCount += 1;
-          if (isTrue(item.hidden)) hiddenReadCount += 1;
-        } else {
-          unreadCount += 1;
-        }
-        if (isTrue(item.saved)) savedCount += 1;
-      }
-    } else {
-      readCount = (current.inclusionCounts?.read ?? 0) + unreadDelta;
-      unreadCount = Math.max(
-        0,
-        (current.inclusionCounts?.unread ?? current.unreadArticles) -
-          unreadDelta,
-      );
-      savedCount = current.inclusionCounts?.saved ?? current.savedArticles;
-      hiddenReadCount =
-        (current.inclusionCounts?.hiddenRead ?? 0) + hiddenReadDelta;
-    }
-
-    return {
-      ...current,
-      unreadArticles: unreadCount,
-      savedArticles: savedCount,
-      allArticles: nextAllArticles,
-      topStories: patchOpenStories(current.topStories),
-      missedStories: patchOpenStories(current.missedStories),
-      themes: nextThemes,
-      briefing: current.briefing
-        ? {
-            ...current.briefing,
-            topSignal: patchOpenStories(current.briefing.topSignal),
-            worthYourTime: patchOpenStories(current.briefing.worthYourTime),
-            whatChanged: patchOpenStories(current.briefing.whatChanged),
-          }
-        : current.briefing,
-      inclusionCounts: {
-        ...current.inclusionCounts,
-        read: readCount,
-        unread: unreadCount,
-        visibleUnread: unreadCount,
-        saved: savedCount,
-        hiddenRead: hiddenReadCount,
-      },
     };
   }
 
@@ -4318,6 +4218,10 @@
             {/if}
             <div class="mt-4 max-h-72 space-y-1.5 overflow-y-auto pr-1">
               {#each displayedActiveFeeds as feed (feed.feedId)}
+                {@const feedTitle = formatFeedTitle(
+                  feed.title,
+                  'Unknown Feed',
+                ).replace(/\s+/g, ' ')}
                 <button
                   type="button"
                   class="flex min-h-7 w-full items-center justify-between gap-3 rounded-lg px-2 py-1.5 text-left text-sm transition hover:bg-surface-200/10 {activeFeedId ===
@@ -4325,14 +4229,13 @@
                     ? 'bg-primary-500/15 text-primary-200'
                     : ''}"
                   aria-pressed={activeFeedId === feed.feedId}
-                  aria-label="{feed.title}, filter included stories by source ({feed.count} {feed.count ===
-                  1
+                  aria-label="{feedTitle} {feed.count} {feed.count === 1
                     ? 'story'
-                    : 'stories'})"
+                    : 'stories'}, filter included stories by source"
                   onclick={(event) =>
                     void filterBySource(
                       feed.feedId,
-                      feed.title,
+                      feedTitle,
                       event.currentTarget,
                     )}
                 >
@@ -4341,8 +4244,9 @@
                       ? 'font-medium text-primary-200'
                       : 'text-surface-200'}"
                   >
-                    {feed.title}
-                  </span><span
+                    {feedTitle}
+                  </span>
+                  <span
                     aria-hidden="true"
                     class="flex-none rounded-full bg-surface-200/10 px-2 py-0.5 text-xs text-surface-300"
                   >

@@ -12,6 +12,7 @@ import {
   buildSearchQuery,
   canonicalizeSearchQuery,
   clearOfflineSearchTokenCache,
+  clearQueryFilters,
   deriveToolbarStateFromQuery,
   extractStandaloneNegation,
   findActiveSavedSearchId,
@@ -35,6 +36,7 @@ import {
   searchCachedArticles,
   SearchQueryError,
   setQueryCategoryFilter,
+  setQueryCustomDateRange,
   setQueryStateFilter,
   shouldRemoveArticleFromStream,
   shouldRemoveOfflineUpdatedArticle,
@@ -2164,5 +2166,177 @@ describe('lazy offline field tokenization and revision/hash token cache', () => 
       feeds,
     });
     expect(dupIdResult.articles.map((a) => a.id)).toEqual(['eng-a-1']);
+  });
+
+  it('derives customDateFrom and customDateTo from after:, before:, and date: tokens', () => {
+    expect(
+      deriveToolbarStateFromQuery(
+        'sveltekit after:2026-11-01 before:2026-12-01',
+      ),
+    ).toMatchObject({
+      datePreset: 'custom',
+      customDateFrom: '2026-11-01',
+      customDateTo: '2026-12-01',
+    });
+
+    expect(
+      deriveToolbarStateFromQuery('sveltekit date:2026-11-05/2026-11-20'),
+    ).toMatchObject({
+      datePreset: 'custom',
+      customDateFrom: '2026-11-05',
+      customDateTo: '2026-11-20',
+    });
+
+    expect(
+      deriveToolbarStateFromQuery('sveltekit date:2026-11-15'),
+    ).toMatchObject({
+      datePreset: 'custom',
+      customDateFrom: '2026-11-15',
+      customDateTo: '2026-11-15',
+    });
+
+    expect(
+      deriveToolbarStateFromQuery('sveltekit before:2026-12-01'),
+    ).toMatchObject({
+      datePreset: 'custom',
+      customDateFrom: '',
+      customDateTo: '2026-12-01',
+    });
+
+    // Rolling preset clears custom date inputs when no before: bound exists
+    expect(
+      deriveToolbarStateFromQuery('sveltekit after:2026-11-01 after:7d'),
+    ).toMatchObject({
+      datePreset: '7d',
+      customDateFrom: '',
+      customDateTo: '',
+    });
+
+    // Invalid calendar dates do not populate visual pickers
+    expect(
+      deriveToolbarStateFromQuery('sveltekit after:2026-02-30'),
+    ).toMatchObject({
+      datePreset: 'custom',
+      customDateFrom: '',
+      customDateTo: '',
+    });
+  });
+
+  it('serializes custom date ranges with setQueryCustomDateRange and resets filters with clearQueryFilters', () => {
+    expect(
+      setQueryCustomDateRange(
+        'sveltekit after:7d is:unread',
+        '2026-11-01',
+        '2026-12-01',
+      ),
+    ).toBe('sveltekit is:unread after:2026-11-01 before:2026-12-01');
+
+    expect(
+      setQueryCustomDateRange(
+        'sveltekit after:2026-11-01 before:2026-12-01',
+        '2026-11-10',
+        '',
+      ),
+    ).toBe('sveltekit after:2026-11-10');
+
+    expect(
+      setQueryCustomDateRange(
+        'sveltekit date:2026-11-01/2026-12-01',
+        '',
+        '2026-12-15',
+      ),
+    ).toBe('sveltekit before:2026-12-15');
+
+    // Inverted range leaves query unchanged
+    expect(
+      setQueryCustomDateRange(
+        'sveltekit is:unread',
+        '2026-12-10',
+        '2026-12-01',
+      ),
+    ).toBe('sveltekit is:unread');
+
+    // clearQueryFilters removes filter operators and unwraps scopes while keeping plain terms
+    const reset = clearQueryFilters(
+      'sveltekit title:"remote functions" is:unread feed:f1 category:Tech after:2026-11-01 before:2026-12-01 -feed:f2 NOT spam',
+    );
+    expect(reset).toBe('sveltekit "remote functions"');
+    expect(deriveToolbarStateFromQuery(reset).activeFilterCount).toBe(0);
+
+    // Filter-only query resets to empty string
+    expect(clearQueryFilters('is:saved after:7d category:Tech')).toBe('');
+
+    // Preserves valid OR between plain terms and strips orphaned OR
+    expect(clearQueryFilters('rust OR wasm is:unread')).toBe('rust OR wasm');
+    expect(clearQueryFilters('is:unread OR rust OR after:7d')).toBe('rust');
+  });
+
+  it('matches server rankingScoreExpression 1-day/3-day/7-day boosts and 10.0 decay cap when server rank scores are absent', () => {
+    const DAY_MS = 86_400_000;
+    const now = 1_750_000_000_000;
+    const corpus: CachedSearchableArticle[] = [
+      {
+        id: 'boost-1d',
+        url: 'https://example.com/boost-1d',
+        title: 'Freshness benchmark story',
+        published_at: now - 0.5 * DAY_MS,
+        // 50 + 8 - 0.5/45 = 57.989
+        combined_score: 50,
+      },
+      {
+        id: 'boost-3d',
+        url: 'https://example.com/boost-3d',
+        title: 'Freshness benchmark story',
+        published_at: now - 2 * DAY_MS,
+        // 52 + 4 - 2/45 = 55.956
+        combined_score: 52,
+      },
+      {
+        id: 'boost-7d',
+        url: 'https://example.com/boost-7d',
+        title: 'Freshness benchmark story',
+        published_at: now - 6 * DAY_MS,
+        // 50 + 2 - 6/45 = 51.867
+        combined_score: 50,
+      },
+      {
+        id: 'no-boost-10d',
+        url: 'https://example.com/no-boost-10d',
+        title: 'Freshness benchmark story',
+        published_at: now - 10 * DAY_MS,
+        // 51 + 0 - 10/45 = 50.778 (loses to boost-7d only with +2 7-day boost)
+        combined_score: 51,
+      },
+      {
+        id: 'capped-decay-900d',
+        url: 'https://example.com/capped-decay-900d',
+        title: 'Freshness benchmark story',
+        published_at: now - 900 * DAY_MS,
+        // 60 + 0 - min(10, 20) = 50.0 (would be 42.0 if capped at 18)
+        combined_score: 60,
+      },
+      {
+        id: 'below-capped-20d',
+        url: 'https://example.com/below-capped-20d',
+        title: 'Freshness benchmark story',
+        published_at: now - 20 * DAY_MS,
+        // 48 + 0 - 20/45 = 47.556 (loses to capped-decay-900d only with cap 10)
+        combined_score: 48,
+      },
+    ];
+
+    const result = searchCachedArticles(corpus, {
+      query: 'freshness benchmark',
+      sort: 'relevance',
+      now,
+    });
+    expect(result.articles.map((a) => a.id)).toEqual([
+      'boost-1d',
+      'boost-3d',
+      'boost-7d',
+      'no-boost-10d',
+      'capped-decay-900d',
+      'below-capped-20d',
+    ]);
   });
 });

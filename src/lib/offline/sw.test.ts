@@ -122,9 +122,36 @@ vi.mock('./db', async (importOriginal) => {
     normalizeOfflineScope: (scope: string) => scope.trim(),
     scopedKey: (scope: string, id: string) => `${scope}\u0000${id}`,
     getMetaValue: vi.fn(async (key: string) => workerMocks.meta.get(key)),
+    getMetaValues: vi.fn(
+      async (keys: readonly string[]) =>
+        new Map(keys.map((key) => [key, workerMocks.meta.get(key)])),
+    ),
     putMetaValue: vi.fn(async (key: string, value: string | number) => {
       workerMocks.meta.set(key, value);
     }),
+    putMetaValues: vi.fn(
+      async (entries: ReadonlyArray<readonly [string, string | number]>) => {
+        for (const [key, value] of entries) workerMocks.meta.set(key, value);
+      },
+    ),
+    updateMetaValues: vi.fn(
+      async <T>(
+        readKeys: readonly string[],
+        compute: (values: ReadonlyMap<string, string | number | undefined>) => {
+          writes?: ReadonlyArray<readonly [string, string | number]>;
+          result: T;
+        },
+      ) => {
+        const snapshot = new Map(
+          readKeys.map((key) => [key, workerMocks.meta.get(key)]),
+        );
+        const { writes, result } = compute(snapshot);
+        if (writes) {
+          for (const [key, value] of writes) workerMocks.meta.set(key, value);
+        }
+        return result;
+      },
+    ),
     clearOfflineStores: vi.fn(async () => {
       workerMocks.meta.clear();
       for (const store of workerMocks.stores.values()) store.clear();
@@ -431,6 +458,7 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
       to: '',
       sort: 'newest',
       invalidCustomRange: false,
+      incompleteCustomRange: false,
       offlineFallback: true,
     });
 
@@ -459,6 +487,7 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
       sort: 'oldest',
       readAfter: fixedNow - 7 * 86_400_000,
       invalidCustomRange: false,
+      incompleteCustomRange: false,
       offlineFallback: true,
     });
 
@@ -488,6 +517,7 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
       readAfter: Date.UTC(2026, 4, 1, 0, 0, 0, 0),
       readBefore: Date.UTC(2026, 4, 10, 23, 59, 59, 999),
       invalidCustomRange: false,
+      incompleteCustomRange: false,
       offlineFallback: true,
     });
 
@@ -515,6 +545,7 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
       to: '2026-05-01',
       sort: 'newest',
       invalidCustomRange: true,
+      incompleteCustomRange: false,
       offlineFallback: true,
     });
   });
@@ -1136,5 +1167,91 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
       nodes: Array<{ type: string; data?: unknown[] } | null>;
     };
     expect(recoverySkipJson.nodes[1]).toEqual({ type: 'skip' });
+  });
+
+  it('preserves cached reading checkpoint columns and readingCheckpoint node on /articles/[id]/__data.json', async () => {
+    const cachedWithCheckpoint: OfflineArticle = {
+      id: 'art-checkpoint',
+      url: 'https://example.com/art-checkpoint',
+      title: 'Longform Checkpoint Story',
+      content: '<p>Full body</p>',
+      body_origin: 'crawled',
+      feed_id: 'feed-1',
+      feed_title: 'Systems Weekly',
+      read: false,
+      saved: true,
+      hidden: false,
+      hide_reason: null,
+      thumbs_up: false,
+      thumbs_down: false,
+      reading_progress_ratio: 0.6345,
+      reading_checkpoint_heading_id: 'deep-dive',
+      reading_checkpoint_heading_text: 'Deep dive',
+      reading_checkpoint_updated_at: 1700001234567,
+    };
+
+    const response = buildOfflineSvelteKitDataResponse(
+      new URL(
+        'https://reader.example.com/articles/art-checkpoint/__data.json?from=%2Fsaved&x-sveltekit-invalidated=01',
+      ),
+      {
+        scope: 'admin',
+        cachedArticle: cachedWithCheckpoint,
+      },
+    );
+    expect(response).not.toBeNull();
+    const payload = (await response!.json()) as {
+      nodes: Array<{ type: string; data?: unknown[] } | null>;
+    };
+    const pageData = devalue.unflatten(payload.nodes[1]!.data!) as Record<
+      string,
+      unknown
+    >;
+
+    expect(pageData.article).toMatchObject({
+      id: 'art-checkpoint',
+      reading_progress_ratio: 0.6345,
+      reading_checkpoint_heading_id: 'deep-dive',
+      reading_checkpoint_heading_text: 'Deep dive',
+      reading_checkpoint_updated_at: 1700001234567,
+    });
+    expect(pageData.readingCheckpoint).toEqual({
+      ratio: 0.6345,
+      headingId: 'deep-dive',
+      headingText: 'Deep dive',
+      updatedAt: 1700001234567,
+    });
+
+    // Without a finite reading_progress_ratio, checkpoint columns are null and readingCheckpoint is omitted
+    const withoutCheckpointResponse = buildOfflineSvelteKitDataResponse(
+      new URL(
+        'https://reader.example.com/articles/art-no-cp/__data.json?x-sveltekit-invalidated=01',
+      ),
+      {
+        scope: 'admin',
+        cachedArticle: {
+          ...cachedWithCheckpoint,
+          id: 'art-no-cp',
+          reading_progress_ratio: null,
+          reading_checkpoint_heading_id: null,
+          reading_checkpoint_heading_text: null,
+          reading_checkpoint_updated_at: null,
+        },
+      },
+    );
+    const withoutCheckpointPayload =
+      (await withoutCheckpointResponse!.json()) as {
+        nodes: Array<{ type: string; data?: unknown[] } | null>;
+      };
+    const withoutCheckpointData = devalue.unflatten(
+      withoutCheckpointPayload.nodes[1]!.data!,
+    ) as Record<string, unknown>;
+    expect(withoutCheckpointData.article).toMatchObject({
+      reading_progress_ratio: null,
+      reading_checkpoint_heading_id: null,
+      reading_checkpoint_heading_text: null,
+      reading_checkpoint_updated_at: null,
+    });
+    expect('readingCheckpoint' in withoutCheckpointData).toBe(false);
   });
 });

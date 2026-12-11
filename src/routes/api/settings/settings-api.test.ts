@@ -1949,11 +1949,17 @@ describe('settings API mutations', () => {
         hasAiAnalysis: true,
       }),
     });
+    const expectedArchiveHiddenHeuristic =
+      calculateHeuristicScore('sp-archive-hidden');
+    expect(expectedArchiveHiddenHeuristic).toBeGreaterThan(40);
+    expect(expectedArchiveHiddenHeuristic).toBeLessThan(
+      expectedRecentHeuristic,
+    );
     expect(
       db
         .prepare('SELECT heuristic_score FROM articles WHERE id = ?')
         .get('sp-archive-hidden'),
-    ).toEqual({ heuristic_score: 40 });
+    ).toEqual({ heuristic_score: expectedArchiveHiddenHeuristic });
 
     db.prepare('UPDATE _sp_writes SET writes = 0').run();
     const sqlAfterClear: string[] = [];
@@ -2310,9 +2316,7 @@ describe('settings API mutations', () => {
       const actual = db
         .prepare('SELECT heuristic_score FROM articles WHERE id = ?')
         .get(id) as { heuristic_score: number };
-      const expected =
-        id === 'p-manual-hidden' ? 40 : calculateHeuristicScore(id, { db });
-      expect(actual.heuristic_score).toBe(expected);
+      expect(actual.heuristic_score).toBe(calculateHeuristicScore(id, { db }));
     }
     assertCombinedParityAll();
 

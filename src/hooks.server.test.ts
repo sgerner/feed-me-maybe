@@ -716,4 +716,183 @@ describe('hooks.server handle auth and CSRF cookies', () => {
       expect(bypassResolve).toHaveBeenCalledTimes(1);
     }
   });
+
+  it('keeps the raw session cookie out of authenticated /settings and /settings/__data.json and sets Cache-Control: private, no-store', async () => {
+    const previousPassword = process.env.APP_PASSWORD;
+    process.env.APP_PASSWORD = 'settings-isolation-password';
+    try {
+      const { handle } = await import('./hooks.server');
+      const { POST: apiLogin } = await import('./routes/api/login/+server');
+      const { load: loadLayout } = await import('./routes/+layout.server');
+      const { load: loadSettings } =
+        await import('./routes/settings/+page.server');
+      const { deriveClientSessionId, getSessionCookieName } =
+        await import('#lib/server/auth/session.ts');
+
+      // 1. Authenticate via POST /api/login and extract raw HttpOnly session cookie
+      const loginUrl = new URL('http://localhost/api/login');
+      const loginEvent = {
+        cookies: createMockCookies(),
+        locals: {},
+        request: new Request(loginUrl, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ password: 'settings-isolation-password' }),
+        }),
+        url: loginUrl,
+        getClientAddress: () => '127.0.0.1',
+      };
+      const loginRes = await handle({
+        event: loginEvent as unknown as Parameters<typeof handle>[0]['event'],
+        resolve: async () =>
+          apiLogin(loginEvent as unknown as Parameters<typeof apiLogin>[0]),
+      });
+      expect(loginRes.status).toBe(200);
+      const rawSessionId = loginRes.headers
+        .getSetCookie()
+        .find((header) => header.startsWith(`${getSessionCookieName()}=`))
+        ?.split(';')[0]
+        ?.slice(`${getSessionCookieName()}=`.length);
+      expect(rawSessionId).toBeTruthy();
+
+      const expectedClientSessionId = deriveClientSessionId(rawSessionId!);
+      expect(expectedClientSessionId).not.toBe(rawSessionId);
+
+      const authCookies = createMockCookies({
+        [getSessionCookieName()]: rawSessionId!,
+        'feed-me-maybe-csrf': 'active-csrf-token',
+      });
+
+      // 2. Authenticated GET /settings HTML response
+      const settingsUrl = new URL('http://localhost/settings');
+      const settingsEvent = {
+        cookies: authCookies,
+        locals: {} as App.Locals,
+        request: new Request(settingsUrl, {
+          headers: { accept: 'text/html' },
+        }),
+        url: settingsUrl,
+      };
+      const settingsHtmlRes = await handle({
+        event: settingsEvent as unknown as Parameters<
+          typeof handle
+        >[0]['event'],
+        resolve: async (resolvedEvent) => {
+          const layoutData = await loadLayout({
+            locals: resolvedEvent.locals,
+            depends: () => undefined,
+            url: resolvedEvent.url,
+          } as unknown as Parameters<typeof loadLayout>[0]);
+          const pageData = await loadSettings({
+            locals: resolvedEvent.locals,
+          } as unknown as Parameters<typeof loadSettings>[0]);
+          const html = `<!doctype html><html><body><script>window.__DATA__=${JSON.stringify(
+            { layoutData, pageData },
+          )}</script></body></html>`;
+          return new Response(html, {
+            status: 200,
+            headers: { 'Content-Type': 'text/html; charset=utf-8' },
+          });
+        },
+      });
+      expect(settingsHtmlRes.status).toBe(200);
+      expect(settingsHtmlRes.headers.get('Cache-Control')).toBe(
+        'private, no-store',
+      );
+      const settingsHtmlBody = await settingsHtmlRes.text();
+      expect(settingsHtmlBody).not.toContain(rawSessionId!);
+      expect(settingsHtmlBody).toContain(expectedClientSessionId);
+
+      // 3. Authenticated GET /settings/__data.json response (including immutable headers fallback)
+      const settingsDataUrl = new URL('http://localhost/settings/__data.json');
+      const settingsDataEvent = {
+        cookies: authCookies,
+        locals: {} as App.Locals,
+        request: new Request(settingsDataUrl, {
+          headers: { accept: 'application/json' },
+        }),
+        url: settingsDataUrl,
+      };
+      const settingsDataRes = await handle({
+        event: settingsDataEvent as unknown as Parameters<
+          typeof handle
+        >[0]['event'],
+        resolve: async (resolvedEvent) => {
+          const layoutData = await loadLayout({
+            locals: resolvedEvent.locals,
+            depends: () => undefined,
+            url: resolvedEvent.url,
+          } as unknown as Parameters<typeof loadLayout>[0]);
+          const pageData = await loadSettings({
+            locals: resolvedEvent.locals,
+          } as unknown as Parameters<typeof loadSettings>[0]);
+          const payload = JSON.stringify({
+            type: 'data',
+            nodes: [
+              { type: 'data', data: layoutData },
+              { type: 'data', data: pageData },
+            ],
+          });
+          const res = new Response(payload, {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+          vi.spyOn(res.headers, 'set').mockImplementation(() => {
+            throw new TypeError('Headers are immutable');
+          });
+          return res;
+        },
+      });
+      expect(settingsDataRes.status).toBe(200);
+      expect(settingsDataRes.headers.get('Cache-Control')).toBe(
+        'private, no-store',
+      );
+      const settingsDataBody = await settingsDataRes.text();
+      expect(settingsDataBody).not.toContain(rawSessionId!);
+      expect(settingsDataBody).toContain(expectedClientSessionId);
+
+      // 4. Preserve explicit Cache-Control headers set by routes and do not override PWA assets
+      testDb.db
+        .prepare(
+          "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('setup_complete', 'true', ?)",
+        )
+        .run(Date.now());
+      const explicitCacheUrl = new URL('http://localhost/api/events');
+      const explicitCacheRes = await handle({
+        event: {
+          cookies: authCookies,
+          locals: {},
+          request: new Request(explicitCacheUrl),
+          url: explicitCacheUrl,
+        } as unknown as Parameters<typeof handle>[0]['event'],
+        resolve: async () =>
+          new Response('data: ok\n\n', {
+            status: 200,
+            headers: { 'Cache-Control': 'no-cache, no-transform' },
+          }),
+      });
+      expect(explicitCacheRes.headers.get('Cache-Control')).toBe(
+        'no-cache, no-transform',
+      );
+
+      const swUrl = new URL('http://localhost/service-worker.js');
+      const swRes = await handle({
+        event: {
+          cookies: authCookies,
+          locals: {},
+          request: new Request(swUrl),
+          url: swUrl,
+        } as unknown as Parameters<typeof handle>[0]['event'],
+        resolve: async () =>
+          new Response('// sw', {
+            status: 200,
+            headers: { 'Content-Type': 'application/javascript' },
+          }),
+      });
+      expect(swRes.headers.get('Cache-Control')).toBeNull();
+    } finally {
+      if (previousPassword === undefined) delete process.env.APP_PASSWORD;
+      else process.env.APP_PASSWORD = previousPassword;
+    }
+  });
 });
