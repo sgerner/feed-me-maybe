@@ -2553,19 +2553,24 @@ async function buildWeeklyDigestRaw(
         const extracted = completion.text
           ? extractDigestJson(completion.text)
           : null;
+        const parsed =
+          extracted !== null
+            ? normalizeCalmBriefingResponse(extracted, promptedArticleIds)
+            : null;
+        if (parsed) return { raw: parsed, source: 'ai' };
+        if (completion.finishReason === 'length') {
+          console.warn(
+            '[digest] AI briefing response truncated at output token limit',
+            {
+              model: completion.model ?? null,
+              finishReason: completion.finishReason,
+            },
+          );
+          throw new AiTruncationError(
+            'AI provider returned truncated digest JSON at output token limit',
+          );
+        }
         if (extracted === null) {
-          if (completion.finishReason === 'length') {
-            console.warn(
-              '[digest] AI briefing response truncated at output token limit',
-              {
-                model: completion.model ?? null,
-                finishReason: completion.finishReason,
-              },
-            );
-            throw new AiTruncationError(
-              'AI provider returned truncated digest JSON at output token limit',
-            );
-          }
           console.warn(
             '[digest] AI briefing returned unparseable JSON; using deterministic fallback',
             {
@@ -2574,12 +2579,6 @@ async function buildWeeklyDigestRaw(
             },
           );
           applyDigestBackoffCooldown();
-        } else {
-          const parsed = normalizeCalmBriefingResponse(
-            extracted,
-            promptedArticleIds,
-          );
-          if (parsed) return { raw: parsed, source: 'ai' };
         }
       }
     } catch (error) {

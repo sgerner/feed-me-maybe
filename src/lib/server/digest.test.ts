@@ -6709,4 +6709,140 @@ describe('weekly digest', () => {
       clientSpy.mockRestore();
     }
   });
+
+  it('logs truncation warning, throws AiTruncationError, and applies 15-minute cooldown when truncated digest JSON contains a balanced nested topSignal story', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const aiRuntime = await import('#lib/server/ai/runtime.ts');
+    const { AiTruncationError } = await import('#lib/server/ai/client.ts');
+    const { AI_PROCESS_JOB_TYPE, getProviderCooldown } =
+      await import('#lib/server/feed/job-queue.ts');
+    const { extractDigestJson, getWeeklyDigestArticles } =
+      await import('./digest');
+    const db = getDb();
+    const now = Date.UTC(2026, 11, 10, 14, 0, 0);
+
+    db.prepare(
+      'INSERT INTO provider_configs (id, provider_id, model_id, custom_base_url, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'trunc-nested-cfg',
+      'custom',
+      'deepseek-reasoner',
+      'http://127.0.0.1:11434/v1',
+      now,
+      now,
+    );
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'true', ?)",
+    ).run(now);
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-trunc-nested',
+      'https://example.com/trunc-nested.xml',
+      'Trunc Nested Feed',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, summary, read, published_at, fetched_at, heuristic_score, combined_score, created_at, updated_at)
+       VALUES ('trunc-nested-art-1', 'feed-trunc-nested', 'https://example.com/trunc-nested-1', 'Nested Object Digest Input', 'Triggers truncated JSON containing a balanced nested story.', 0, ?, ?, 90, 90, ?, ?)`,
+    ).run(now - 2_000, now - 2_000, now, now);
+
+    const truncatedNestedJson =
+      '{"headline":"Truncated after nested story","summary":"Cut off mid-stream","topSignal":[{"articleId":"trunc-nested-art-1","reason":"Balanced nested story object."}],"themes":[{"name":"Incomplete';
+    expect(extractDigestJson(truncatedNestedJson)).toEqual({
+      articleId: 'trunc-nested-art-1',
+      reason: 'Balanced nested story object.',
+    });
+
+    const completeChatWithMeta = vi
+      .fn()
+      // 1. Complete response whose JSON fails briefing normalization keeps fallback without cooldown
+      .mockResolvedValueOnce({
+        text: JSON.stringify({
+          articleId: 'trunc-nested-art-1',
+          reason: 'Not a full briefing envelope.',
+        }),
+        model: 'deepseek-reasoner',
+        finishReason: 'stop',
+      })
+      // 2. Truncated response with a balanced nested topSignal object must log, throw AiTruncationError, and set cooldown
+      .mockResolvedValueOnce({
+        text: truncatedNestedJson,
+        model: 'deepseek-reasoner',
+        finishReason: 'length',
+      });
+
+    const clientSpy = vi
+      .spyOn(aiRuntime, 'getConfiguredAiClient')
+      .mockResolvedValue({
+        isReasoning: true,
+        completeChatWithMeta,
+      } as unknown as Awaited<
+        ReturnType<typeof aiRuntime.getConfiguredAiClient>
+      >);
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    try {
+      // 1. Non-truncated schema mismatch falls back without truncation warning or cooldown
+      const invalidComplete = await getWeeklyDigestArticles({
+        now,
+        windowDays: 7,
+        forceRefresh: true,
+      });
+      expect(invalidComplete.aiGenerated).toBe(false);
+      expect(invalidComplete.synthesisStatus).toBe('fallback');
+      expect(completeChatWithMeta).toHaveBeenCalledTimes(1);
+      expect(getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now)).toBe(0);
+      expect(
+        warnSpy.mock.calls.some(
+          (args) =>
+            typeof args[0] === 'string' && args[0].includes('truncated'),
+        ),
+      ).toBe(false);
+
+      // 2. Truncated response with balanced nested story object logs warning, throws AiTruncationError, and sets 15m cooldown
+      const truncNow = now + 60 * 1000;
+      const truncated = await getWeeklyDigestArticles({
+        now: truncNow,
+        windowDays: 7,
+        forceRefresh: true,
+      });
+      expect(truncated.aiGenerated).toBe(false);
+      expect(truncated.synthesisStatus).toBe('fallback');
+      expect(completeChatWithMeta).toHaveBeenCalledTimes(2);
+      expect(
+        warnSpy.mock.calls.some(
+          (args) =>
+            args[0] ===
+              '[digest] AI briefing response truncated at output token limit' &&
+            typeof args[1] === 'object' &&
+            args[1] !== null &&
+            (args[1] as { model?: string; finishReason?: string }).model ===
+              'deepseek-reasoner' &&
+            (args[1] as { finishReason?: string }).finishReason === 'length',
+        ),
+      ).toBe(true);
+      expect(
+        warnSpy.mock.calls.some((args) => args[1] instanceof AiTruncationError),
+      ).toBe(true);
+      expect(getProviderCooldown(AI_PROCESS_JOB_TYPE, db, truncNow)).toBe(
+        truncNow + 15 * 60 * 1000,
+      );
+
+      // 3. Past FALLBACK_CACHE_RETRY_MS (5m), cooldown still blocks another AI attempt
+      const fiveMinLater = truncNow + 5 * 60 * 1000 + 1;
+      const blockedAtFiveMin = await getWeeklyDigestArticles({
+        now: fiveMinLater,
+        windowDays: 7,
+        forceRefresh: false,
+      });
+      expect(blockedAtFiveMin.aiGenerated).toBe(false);
+      expect(completeChatWithMeta).toHaveBeenCalledTimes(2);
+    } finally {
+      warnSpy.mockRestore();
+      clientSpy.mockRestore();
+    }
+  });
 });
