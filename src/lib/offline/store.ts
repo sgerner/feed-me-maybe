@@ -4915,11 +4915,18 @@ export async function reconcileCachedDigestsInStore(
   });
 }
 
+let latestSnapshotCommit: symbol | undefined;
+
+function snapshotEtagKey(scope: string): string {
+  return `snapshot-etag:${scope}`;
+}
+
 export async function cacheOfflineSnapshot(
   userScope: string,
   snapshot: OfflineLibrarySnapshot,
   limits: OfflineStorageLimits = {},
   expectedGeneration = clearGeneration,
+  etag?: string,
 ): Promise<void> {
   if (
     expectedGeneration !== clearGeneration ||
@@ -4932,7 +4939,8 @@ export async function cacheOfflineSnapshot(
 
   const generation = expectedGeneration;
   let shouldReplay = false;
-  let acceptedSnapshot = false;
+  let acceptedScope: string | undefined;
+  const commit = Symbol();
   await serialize(async () => {
     const timestamp = now();
     const scope = await resolveWritableScopeInternal(userScope, generation);
@@ -4955,6 +4963,7 @@ export async function cacheOfflineSnapshot(
     );
     if (generation !== clearGeneration) return;
 
+    const etagKey = snapshotEtagKey(scope);
     if (
       typeof snapshot.snapshotAt === 'number' &&
       Number.isFinite(snapshot.snapshotAt) &&
@@ -4966,8 +4975,8 @@ export async function cacheOfflineSnapshot(
       const shouldUpdateSavedSnapshot =
         watermarkEval.isRollback || Array.isArray(snapshot.savedArticles);
       const readKeys = shouldUpdateSavedSnapshot
-        ? [snapshotKey, savedSnapshotKey]
-        : [snapshotKey];
+        ? [snapshotKey, savedSnapshotKey, etagKey]
+        : [snapshotKey, etagKey];
       const acceptedSnapshotMeta = await updateMetaValues(
         readKeys,
         (values) => {
@@ -4987,6 +4996,7 @@ export async function cacheOfflineSnapshot(
           const writes: Array<readonly [string, OfflineMetaValue]> = [
             [snapshotKey, normalizedSnapshotAt],
           ];
+          if (values.get(etagKey)) writes.push([etagKey, '']);
           if (shouldUpdateSavedSnapshot) {
             const prevSavedAt = values.get(savedSnapshotKey);
             if (
@@ -5002,14 +5012,17 @@ export async function cacheOfflineSnapshot(
         },
       );
       if (!acceptedSnapshotMeta || generation !== clearGeneration) return;
-    } else if (watermarkEval.isRollback) {
-      await putMetaValues([
-        [`last-snapshot-at:${scope}`, 0],
-        [`last-saved-snapshot-at:${scope}`, 0],
-      ]);
+    } else {
+      if (watermarkEval.isRollback) {
+        await putMetaValues([
+          [`last-snapshot-at:${scope}`, 0],
+          [`last-saved-snapshot-at:${scope}`, 0],
+        ]);
+      }
+      if (await getMetaValue(etagKey)) await putMetaValue(etagKey, '');
+      if (generation !== clearGeneration) return;
     }
-
-    acceptedSnapshot = true;
+    latestSnapshotCommit = commit;
     const existing = await getScopedArticles(scope);
     const pending = await getAllRecords<OfflineMutation>('outbox');
     if (generation !== clearGeneration) return;
@@ -5301,11 +5314,12 @@ export async function cacheOfflineSnapshot(
     );
     if (generation !== clearGeneration) return;
     await commitArticleChanges(existing, kept);
+    acceptedScope = scope;
   });
 
   if (shouldReplay && generation === clearGeneration) dispatchOutboxReplay();
 
-  if (acceptedSnapshot && generation === clearGeneration) {
+  if (acceptedScope && generation === clearGeneration) {
     for (const digest of [...(snapshot.digests ?? [])].reverse()) {
       if (generation !== clearGeneration) break;
       await cacheDigest(
@@ -5316,6 +5330,18 @@ export async function cacheOfflineSnapshot(
         generation,
       );
     }
+  }
+  if (etag && acceptedScope) {
+    const scope = acceptedScope;
+    await serialize(async () => {
+      if (
+        generation === clearGeneration &&
+        latestSnapshotCommit === commit &&
+        inFlightClears === 0
+      ) {
+        await putMetaValue(snapshotEtagKey(scope), etag);
+      }
+    });
   }
 }
 
@@ -6699,27 +6725,41 @@ export async function refreshOfflineArticleBodies(
     return false;
   }
 
-  let storedAnchor: string | null;
-  if (cachedStateAnchorByScope.has(normalizedScope)) {
-    storedAnchor = cachedStateAnchorByScope.get(normalizedScope) ?? null;
-  } else {
-    const rawStoredAnchor = await getMetaValue(
-      `server-state-anchor:${normalizedScope}`,
-    );
-    if (generation !== clearGeneration) return false;
-    storedAnchor = normalizeMetaString(rawStoredAnchor);
-    cachedStateAnchorByScope.set(normalizedScope, storedAnchor);
-  }
+  const anchorKey = `server-state-anchor:${normalizedScope}`;
+  const etagKey = snapshotEtagKey(normalizedScope);
+  const { meta, commit } = await serialize(async () => ({
+    meta: await getMetaValues([ACTIVE_SCOPE_KEY, anchorKey, etagKey]),
+    commit: latestSnapshotCommit,
+  }));
+  const storedAnchor = normalizeMetaString(meta.get(anchorKey));
+  const storedEtag = normalizeMetaString(meta.get(etagKey));
+  const conditionalEtag =
+    storedEtag &&
+    meta.get(ACTIVE_SCOPE_KEY) === normalizedScope &&
+    (await getScopedArticles(normalizedScope)).length > 0
+      ? storedEtag
+      : null;
+  if (generation !== clearGeneration) return false;
 
   const response = await fetchImpl('/api/offline/articles', {
     credentials: 'include',
     cache: 'no-store',
-    ...(storedAnchor
-      ? { headers: { 'X-Offline-State-Anchor': storedAnchor } }
-      : {}),
+    headers: {
+      ...(storedAnchor ? { 'X-Offline-State-Anchor': storedAnchor } : {}),
+      ...(conditionalEtag ? { 'If-None-Match': conditionalEtag } : {}),
+    },
     signal: AbortSignal.timeout(15_000),
   });
-  if (!response.ok || generation !== clearGeneration) return false;
+  if (generation !== clearGeneration) return false;
+  if (response.status === 304) {
+    return (
+      conditionalEtag !== null &&
+      commit === latestSnapshotCommit &&
+      inFlightClears === 0 &&
+      (inFlightActivations === 0 || latestRequestedScope === normalizedScope)
+    );
+  }
+  if (!response.ok) return false;
 
   const payload: unknown = await response.json();
   if (generation !== clearGeneration) return false;
@@ -6960,6 +7000,9 @@ export async function refreshOfflineArticleBodies(
     },
     {},
     generation,
+    reconcileIds.length === 0
+      ? (response.headers.get('etag') ?? undefined)
+      : undefined,
   );
   if (generation !== clearGeneration) return false;
 

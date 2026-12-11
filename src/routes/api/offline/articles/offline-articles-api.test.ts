@@ -3324,4 +3324,290 @@ describe('/api/offline/articles', () => {
         originalArticleLimit;
     }
   });
+
+  it('bypasses HTTP 304 on simulated server rollback when X-Offline-State-Anchor is missing from server history', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    insertTestFeed(db, {
+      id: 'rollback-etag-feed',
+      url: 'https://rollback.example/rss.xml',
+      title: 'Rollback Feed',
+    });
+    insertTestArticle(db, {
+      id: 'rollback-etag-art',
+      feedId: 'rollback-etag-feed',
+      url: 'https://rollback.example/1',
+      title: 'Rollback Article',
+      content: '<p>Body</p>',
+      fetchedAt: now,
+    });
+
+    const initialRes = await GET({
+      locals: { sessionId: 'sess-rollback-etag' },
+      request: new Request('http://localhost/api/offline/articles'),
+      url: new URL('http://localhost/api/offline/articles'),
+    } as never);
+    expect(initialRes.status).toBe(200);
+    const etag = initialRes.headers.get('etag')!;
+    expect(etag).toBeTruthy();
+
+    // Client sends matching ETag + an anchor that no longer exists after a DB rollback.
+    const rollbackRes = await GET({
+      locals: { sessionId: 'sess-rollback-etag' },
+      request: new Request('http://localhost/api/offline/articles', {
+        headers: {
+          'If-None-Match': etag,
+          'X-Offline-State-Anchor': 'missing-anchor-after-restore',
+        },
+      }),
+      url: new URL('http://localhost/api/offline/articles'),
+    } as never);
+
+    expect(rollbackRes.status).toBe(200);
+    expect(rollbackRes.headers.get('etag')).toBe(etag);
+    const body = (await rollbackRes.json()) as {
+      stateAnchorPresent?: boolean;
+      articles: OfflineArticle[];
+    };
+    expect(body.stateAnchorPresent).toBe(false);
+    expect(body.articles.map((a) => a.id)).toEqual(['rollback-etag-art']);
+  });
+
+  it('persists per-scope ETag in refreshOfflineArticleBodies, handles HTTP 304 without IndexedDB writes, and invalidates on failed writes or sign-out', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const {
+      activateOfflineUser,
+      clearOfflinePrivateData,
+      getCachedArticles,
+      refreshOfflineArticleBodies,
+    } = await import('#lib/offline/store.ts');
+    const db = getDb();
+    const now = 1_800_000_000_000;
+
+    insertTestFeed(db, {
+      id: 'client-etag-feed',
+      url: 'https://client-etag.example/rss.xml',
+      title: 'Client ETag Feed',
+    });
+    insertTestArticle(db, {
+      id: 'client-etag-art-1',
+      feedId: 'client-etag-feed',
+      url: 'https://client-etag.example/1',
+      title: 'Client ETag Article 1',
+      content: '<p>Cached body</p>',
+      fetchedAt: now,
+    });
+
+    await activateOfflineUser('etag-user');
+
+    const sentHeaders: Array<Record<string, string>> = [];
+    const statuses: number[] = [];
+    const apiFetch: typeof fetch = async (input, init) => {
+      const headers = new Headers(init?.headers);
+      sentHeaders.push(Object.fromEntries(headers.entries()));
+      const req = new Request(
+        typeof input === 'string' ? `http://localhost${input}` : String(input),
+        {
+          method: init?.method ?? 'GET',
+          headers,
+          body: init?.body,
+        },
+      );
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+      try {
+        const res = await GET({
+          locals: { sessionId: 'sess-client-etag' },
+          request: req,
+          url: new URL(req.url),
+        } as never);
+        statuses.push(res.status);
+        return res;
+      } finally {
+        clock.mockRestore();
+      }
+    };
+
+    // 1. Cold cache: no If-None-Match sent -> 200 -> ETag stored
+    expect(await refreshOfflineArticleBodies('etag-user', apiFetch)).toBe(true);
+    expect(statuses).toEqual([200]);
+    expect(sentHeaders[0]['if-none-match']).toBeUndefined();
+    const storedEtag = memory.meta.get('snapshot-etag:etag-user');
+    expect(typeof storedEtag).toBe('string');
+    expect(String(storedEtag)).toMatch(/^W\/"[0-9a-f]{64}"$/);
+    expect((await getCachedArticles('etag-user')).map((a) => a.id)).toEqual([
+      'client-etag-art-1',
+    ]);
+
+    // 2. Warm unchanged cache: sends If-None-Match -> 304 -> no article/digest IndexedDB writes
+    const putRecordsSpy = vi.spyOn(memory, 'putRecords');
+    const replaceRecordsSpy = vi.spyOn(memory, 'replaceRecords');
+    expect(await refreshOfflineArticleBodies('etag-user', apiFetch)).toBe(true);
+    expect(statuses).toEqual([200, 304]);
+    expect(sentHeaders[1]['if-none-match']).toBe(storedEtag);
+    expect(putRecordsSpy).not.toHaveBeenCalled();
+    expect(replaceRecordsSpy).not.toHaveBeenCalled();
+    putRecordsSpy.mockRestore();
+    replaceRecordsSpy.mockRestore();
+
+    // 3. Zero cached articles in IndexedDB (cold cache with stale ETag in meta):
+    // clears stored ETag and fetches full HTTP 200 without If-None-Match.
+    memory.stores.get('articles')!.clear();
+    expect(await refreshOfflineArticleBodies('etag-user', apiFetch)).toBe(true);
+    expect(statuses).toEqual([200, 304, 200]);
+    expect(sentHeaders[2]['if-none-match']).toBeUndefined();
+    expect(memory.meta.get('snapshot-etag:etag-user')).toBe(storedEtag);
+
+    // Rejecting the article transaction must invalidate the previous validator.
+    db.prepare('UPDATE articles SET title = ? WHERE id = ?').run(
+      'Updated title',
+      'client-etag-art-1',
+    );
+    const failedWrite = vi
+      .spyOn(memory, 'replaceRecords')
+      .mockRejectedValueOnce(new Error('article write failed'));
+    try {
+      await expect(
+        refreshOfflineArticleBodies('etag-user', apiFetch),
+      ).rejects.toThrow('article write failed');
+      expect(memory.meta.get('snapshot-etag:etag-user')).toBe('');
+    } finally {
+      failedWrite.mockRestore();
+    }
+    expect(await refreshOfflineArticleBodies('etag-user', apiFetch)).toBe(true);
+    expect(sentHeaders[4]['if-none-match']).toBeUndefined();
+    expect((await getCachedArticles('etag-user'))[0].title).toBe(
+      'Updated title',
+    );
+
+    // Sign-out during an in-flight 304 must discard the response and validator.
+    const signedOut = await refreshOfflineArticleBodies(
+      'etag-user',
+      async (input, init) => {
+        const response = await apiFetch(input, init);
+        await clearOfflinePrivateData();
+        return response;
+      },
+    );
+    expect(signedOut).toBe(false);
+    expect(memory.meta.get('snapshot-etag:etag-user')).toBeUndefined();
+    await activateOfflineUser('etag-user');
+    expect(await refreshOfflineArticleBodies('etag-user', apiFetch)).toBe(true);
+    expect(statuses).toEqual([200, 304, 200, 200, 200, 304, 200]);
+    expect(sentHeaders[6]['if-none-match']).toBeUndefined();
+  });
+
+  it('invalidates ETag and serves HTTP 200 on a fixed database when the clock advances across a ranking recency boundary', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const HOUR_MS = 3_600_000;
+    const t0 = 1_800_000_000_000;
+
+    insertTestFeed(db, {
+      id: 'clock-feed-a',
+      url: 'https://clock-a.example/rss.xml',
+      title: 'Clock Feed A',
+    });
+    insertTestFeed(db, {
+      id: 'clock-feed-b',
+      url: 'https://clock-b.example/rss.xml',
+      title: 'Clock Feed B',
+    });
+
+    // At t0:
+    // - fresh-art is 23h old (+8 recency boost) with score 50 -> ~58
+    // - steady-art is 40h old (+4 recency boost) with score 52 -> ~56
+    // Ordering at t0: ['fresh-art', 'steady-art']
+    //
+    // At t0 + 2h (ZERO DB writes):
+    // - fresh-art is 25h old (crosses 24h boundary -> +4 boost) -> ~54
+    // - steady-art is 42h old (still +4 boost) -> ~56
+    // Ordering at t0 + 2h: ['steady-art', 'fresh-art']
+    insertTestArticle(db, {
+      id: 'fresh-art',
+      feedId: 'clock-feed-a',
+      url: 'https://clock-a.example/1',
+      title: 'Fresh Article Crossing 24h Boundary',
+      content: '<p>Fresh body</p>',
+      publishedAt: t0 - 23 * HOUR_MS,
+      fetchedAt: t0 - 23 * HOUR_MS,
+      heuristicScore: 50,
+    });
+    insertTestArticle(db, {
+      id: 'steady-art',
+      feedId: 'clock-feed-b',
+      url: 'https://clock-b.example/1',
+      title: 'Steady Article Staying in 72h Bucket',
+      content: '<p>Steady body</p>',
+      publishedAt: t0 - 40 * HOUR_MS,
+      fetchedAt: t0 - 40 * HOUR_MS,
+      heuristicScore: 52,
+    });
+
+    let currentNow = t0;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => currentNow);
+    try {
+      // 1. Initial GET at t0 -> 200 with ['fresh-art', 'steady-art']
+      const res1 = await GET({
+        locals: { sessionId: 'sess-clock-boundary' },
+        request: new Request('http://localhost/api/offline/articles'),
+        url: new URL('http://localhost/api/offline/articles'),
+      } as never);
+      expect(res1.status).toBe(200);
+      const etag1 = res1.headers.get('etag');
+      expect(etag1).toMatch(/^W\/"[0-9a-f]{64}"$/);
+      const body1 = (await res1.json()) as { articles: OfflineArticle[] };
+      expect(body1.articles.map((a) => a.id)).toEqual([
+        'fresh-art',
+        'steady-art',
+      ]);
+
+      // 2. Same clock and database -> 304
+      currentNow = t0;
+      const res2 = await GET({
+        locals: { sessionId: 'sess-clock-boundary' },
+        request: new Request('http://localhost/api/offline/articles', {
+          headers: { 'If-None-Match': etag1!.replace(/^W\//, '') },
+        }),
+        url: new URL('http://localhost/api/offline/articles'),
+      } as never);
+      expect(res2.status).toBe(304);
+      expect(await res2.text()).toBe('');
+      expect(res2.headers.get('etag')).toBe(etag1);
+
+      // 3. Clock advance across 24h ranking boundary (+2h, ZERO DB writes) -> 200 with swapped order & new ETag
+      currentNow = t0 + 2 * HOUR_MS;
+      const res3 = await GET({
+        locals: { sessionId: 'sess-clock-boundary' },
+        request: new Request('http://localhost/api/offline/articles', {
+          headers: { 'If-None-Match': etag1! },
+        }),
+        url: new URL('http://localhost/api/offline/articles'),
+      } as never);
+      expect(res3.status).toBe(200);
+      const etag2 = res3.headers.get('etag');
+      expect(etag2).toMatch(/^W\/"[0-9a-f]{64}"$/);
+      expect(etag2).not.toBe(etag1);
+      const body3 = (await res3.json()) as { articles: OfflineArticle[] };
+      expect(body3.articles.map((a) => a.id)).toEqual([
+        'steady-art',
+        'fresh-art',
+      ]);
+
+      // 4. Subsequent request with updated ETag at t0 + 2h -> 304
+      currentNow = t0 + 2 * HOUR_MS;
+      const res4 = await GET({
+        locals: { sessionId: 'sess-clock-boundary' },
+        request: new Request('http://localhost/api/offline/articles', {
+          headers: { 'If-None-Match': etag2! },
+        }),
+        url: new URL('http://localhost/api/offline/articles'),
+      } as never);
+      expect(res4.status).toBe(304);
+      expect(res4.headers.get('etag')).toBe(etag2);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
 });
