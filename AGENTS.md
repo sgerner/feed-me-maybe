@@ -4,7 +4,7 @@
 
 Self-hosted AI-powered RSS reader built with SvelteKit 3, Svelte 5 (runes), SQLite (`better-sqlite3`), Drizzle ORM schema definitions, Workbox PWA (`@vite-pwa/sveltekit`), an optional Cloudflare Worker proxy (`reddit-proxy/`), and TypeScript/Python evaluation utilities (`scripts/`).
 
-This repository runs two required GitHub Actions jobs in [`.github/workflows/ci.yml`](.github/workflows/ci.yml): `verify` and `docker`. Run the matching checks locally before opening or updating a pull request.
+This repository runs two required GitHub Actions jobs in [`.github/workflows/ci.yml`](.github/workflows/ci.yml): `verify` and `docker`. Run the matching `verify` checks locally before opening or updating a pull request. Local Docker verification is optional. The hosted `verify` and `docker` jobs must pass before merging.
 
 ## Runtime Isolation Boundaries
 
@@ -37,7 +37,7 @@ python -m pip install --require-hashes --only-binary :all: -r requirements-dev.t
 
 `package.json` invokes `ruff` and `mypy` directly rather than `python3 -m ...` so standalone binaries, `.venv/bin`, and CI runners resolve tools consistently on `PATH`.
 
-- **Docker** (including Docker Compose v2 via `docker compose`, and `curl` on the host): Required for `jobs.docker` container smoke verification (`npm run test:container`).
+- **Docker** (including Docker Compose v2 via `docker compose`, and `curl` on the host): Optional for running the container smoke check locally (`npm run test:container`).
 - **Test secret**: Set `APP_SECRET` to a random value of at least 32 characters when running tests locally (`vitest.config.ts` isolates `.env` loading to `src/`, so a root `.env` file is not loaded during Vitest runs):
 
 ```bash
@@ -77,7 +77,7 @@ npm run format         # Runs prettier --write . && npm run format:python
 npm run format:python  # Runs ruff format scripts
 ```
 
-Run the same verification sequence as `.github/workflows/ci.yml` (`jobs.verify` and `jobs.docker`) before opening or updating a pull request:
+Run the same verification sequence as `.github/workflows/ci.yml` (`jobs.verify`) before opening or updating a pull request:
 
 ```bash
 npm ci --ignore-scripts --no-audit --no-fund
@@ -98,16 +98,15 @@ npm run db:generate && npm run db:migrate
 # Run Vitest (including reddit-proxy in workerd) and Python unit tests
 APP_SECRET=ci-only-test-key-not-for-production npm test
 
-# Build the SvelteKit application, audit shipped/bundled production packages, dry-run bundle the Cloudflare Worker, and smoke-check the Docker image
+# Build the SvelteKit application, audit shipped/bundled production packages, and dry-run bundle the Cloudflare Worker
 APP_SECRET=ci-only-test-key-not-for-production npm run build
 npm run audit:prod
 npm run build:worker
-docker build -t feed-me-maybe:ci . && npm run test:container
 ```
 
 ### Container Smoke Check (`jobs.docker`)
 
-`vite build` sets `$app/env` `building = true`, which skips runtime startup hooks in `src/hooks.server.ts`, `docker-entrypoint.sh`, SQLite initialization in `/app/data`, and externalized `node_modules` resolution. Always run the container smoke check when touching `Dockerfile`, `docker-entrypoint.sh`, `package.json` dependencies, authentication, or server startup code:
+`vite build` sets `$app/env` `building = true`, which skips runtime startup hooks in `src/hooks.server.ts`, `docker-entrypoint.sh`, SQLite initialization in `/app/data`, and externalized `node_modules` resolution. The hosted Docker job runs the build and smoke check on pull requests and must pass before merging. For faster feedback, you can run the smoke check locally when touching `Dockerfile`, `docker-entrypoint.sh`, `package.json` dependencies, authentication, or server startup code:
 
 ```bash
 bash scripts/smoke-container.sh --manifests-only
