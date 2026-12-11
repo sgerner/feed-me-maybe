@@ -212,6 +212,16 @@ export const articles = sqliteTable(
       index('idx_articles_jev_backfill')
         .on(table.fetchedAt, table.id)
         .where(sql`${table.jevScore} IS NULL`),
+      index('idx_articles_ai_unread_backfill')
+        .on(table.feedId, sql`${table.fetchedAt} DESC`, sql`${table.id} DESC`)
+        .where(
+          sql`${table.clearedAt} IS NULL AND ${table.read} = 0 AND ${table.hidden} = 0 AND ${table.rejected} = 0 AND ${table.thumbsDown} = 0 AND ${table.saved} = 0`,
+        ),
+      index('idx_articles_jev_feed_backfill')
+        .on(table.feedId, sql`${table.fetchedAt} DESC`, sql`${table.id} DESC`)
+        .where(
+          sql`${table.jevScore} IS NULL AND ${table.clearedAt} IS NULL AND ${table.hidden} = 0 AND ${table.rejected} = 0 AND ${table.thumbsDown} = 0`,
+        ),
       index('idx_articles_jev_recent_scored')
         .on(table.fetchedAt, table.id)
         .where(sql`${table.jevScore} IS NOT NULL`),

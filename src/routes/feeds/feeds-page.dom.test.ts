@@ -70,6 +70,8 @@ vi.mock('#lib/feeds.ts', async (importOriginal) => {
       globalThis.__feedsPageTestMocks?.retryFailedCrawls(...args),
     syncFeed: (...args: unknown[]) =>
       globalThis.__feedsPageTestMocks?.syncFeed(...args),
+    syncFeeds: (...args: unknown[]) =>
+      globalThis.__feedsPageTestMocks?.syncFeeds(...args),
   };
 });
 
@@ -181,6 +183,7 @@ type FeedsPageMocks = {
   cancelFeedSync: Mock<(...args: any[]) => any>;
   retryFailedCrawls: Mock<(...args: any[]) => any>;
   syncFeed: Mock<(...args: any[]) => any>;
+  syncFeeds: Mock<(...args: any[]) => any>;
   getCachedArticles: Mock<(...args: any[]) => any>;
   getCachedLayoutFeedSummary: Mock<(...args: any[]) => any>;
   hasSyntheticOfflineFallback: typeof hasSyntheticOfflineFallback;
@@ -620,6 +623,7 @@ describe('feeds page batch delete alertdialog accessibility', () => {
       cancelFeedSync: vi.fn(),
       retryFailedCrawls: vi.fn().mockResolvedValue(true),
       syncFeed: vi.fn().mockResolvedValue('synced'),
+      syncFeeds: vi.fn().mockResolvedValue(true),
       getCachedArticles: vi.fn().mockResolvedValue([]),
       getCachedLayoutFeedSummary: vi.fn().mockResolvedValue(null),
       hasSyntheticOfflineFallback,
@@ -3922,5 +3926,44 @@ describe('feeds page batch delete alertdialog accessibility', () => {
         }),
       }),
     );
+  });
+
+  it('triggers global feed refresh via Refresh all button in header, guards double-clicks, and refreshes on success', async () => {
+    let resolveSync!: (ok: boolean) => void;
+    mocks.syncFeeds.mockImplementationOnce(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveSync = resolve;
+        }),
+    );
+
+    const target = mountFeedsPage();
+    const refreshBtn = findButtonByText(target, 'Refresh all');
+    refreshBtn.focus();
+    refreshBtn.click();
+    await flushUi();
+
+    expect(mocks.syncFeeds).toHaveBeenCalledTimes(1);
+    expect(refreshBtn.getAttribute('aria-busy')).toBe('true');
+    expect(refreshBtn.getAttribute('aria-disabled')).toBe('true');
+
+    // Second click while in flight is ignored
+    refreshBtn.click();
+    await flushUi();
+    expect(mocks.syncFeeds).toHaveBeenCalledTimes(1);
+
+    resolveSync(true);
+    await flushUi();
+
+    expect(refreshBtn.getAttribute('aria-disabled')).toBe('false');
+    expect(mocks.refreshAll).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(refreshBtn);
+
+    // Failed or offline syncFeeds returning false skips refreshAll
+    mocks.syncFeeds.mockResolvedValueOnce(false);
+    refreshBtn.click();
+    await flushUi();
+    expect(mocks.syncFeeds).toHaveBeenCalledTimes(2);
+    expect(mocks.refreshAll).toHaveBeenCalledTimes(1);
   });
 });

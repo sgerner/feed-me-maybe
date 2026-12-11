@@ -254,8 +254,18 @@ export function toOfflineCacheArticle(
     article.cached?.summary !== undefined
       ? article.cached.summary
       : article.summary;
+  const {
+    matched_features: cachedMatchedFeatures,
+    ...cachedWithoutMatchedFeatures
+  } = article.cached ?? {};
+  const resolvedMatchedFeatures =
+    isHiddenOrRejected && reason === 'preference_model'
+      ? article.matchedFeatures !== undefined
+        ? article.matchedFeatures
+        : cachedMatchedFeatures
+      : undefined;
   return {
-    ...article.cached,
+    ...cachedWithoutMatchedFeatures,
     id: article.id,
     url: article.url,
     ...(resolvedExternalUrl !== undefined
@@ -285,6 +295,10 @@ export function toOfflineCacheArticle(
       ? { boosted: article.boosted }
       : {}),
     hide_reason: isHiddenOrRejected ? reason : null,
+    ...(Array.isArray(resolvedMatchedFeatures) &&
+    resolvedMatchedFeatures.length > 0
+      ? { matched_features: resolvedMatchedFeatures }
+      : {}),
     ...(article.stateChangedAt !== undefined
       ? { state_changed_at: article.stateChangedAt }
       : {}),
@@ -322,6 +336,11 @@ export function mapCachedToRecoveryArticle(
     thumbsUp: Boolean(item.thumbs_up),
     ...(item.boosted !== undefined ? { boosted: Boolean(item.boosted) } : {}),
     hideReason,
+    ...(hideReason === 'preference_model' &&
+    Array.isArray(item.matched_features) &&
+    item.matched_features.length > 0
+      ? { matchedFeatures: item.matched_features }
+      : {}),
     stateChangedAt:
       item.state_changed_at ??
       item.updatedAt ??

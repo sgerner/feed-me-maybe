@@ -4773,6 +4773,56 @@
     }
   }
 
+  function handleSourceTablistKeydown(event: KeyboardEvent) {
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) {
+      return;
+    }
+    if (
+      event.key !== 'ArrowLeft' &&
+      event.key !== 'ArrowRight' &&
+      event.key !== 'Home' &&
+      event.key !== 'End'
+    ) {
+      return;
+    }
+
+    const tablist = event.currentTarget;
+    if (!(tablist instanceof HTMLElement)) {
+      return;
+    }
+
+    const tabs = Array.from(
+      tablist.querySelectorAll<HTMLButtonElement>('[role="tab"]'),
+    );
+    if (tabs.length === 0) {
+      return;
+    }
+
+    const targetEl = event.target instanceof Node ? event.target : null;
+    const currentIndex = tabs.findIndex(
+      (tab) =>
+        tab === document.activeElement ||
+        (targetEl !== null && (tab === targetEl || tab.contains(targetEl))),
+    );
+    if (currentIndex === -1) {
+      return;
+    }
+
+    let nextIndex = currentIndex;
+    if (event.key === 'ArrowRight') {
+      nextIndex = (currentIndex + 1) % tabs.length;
+    } else if (event.key === 'ArrowLeft') {
+      nextIndex = (currentIndex - 1 + tabs.length) % tabs.length;
+    } else if (event.key === 'Home') {
+      nextIndex = 0;
+    } else if (event.key === 'End') {
+      nextIndex = tabs.length - 1;
+    }
+
+    event.preventDefault();
+    tabs[nextIndex]?.focus();
+  }
+
   function handleReaderShortcut(event: ShortcutKeyEvent): boolean {
     const speechAction = resolveReaderSpeechShortcut(event, {
       isReaderMode,
@@ -6313,13 +6363,18 @@
             <div
               role="tablist"
               aria-label="Article content source"
+              tabindex="-1"
               class="inline-flex items-center rounded-lg border p-0.5"
               style="background: color-mix(in oklch, var(--color-surface-950) 72%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 10%, transparent);"
+              onkeydown={handleSourceTablistKeydown}
             >
               <button
+                id="reader-source-tab-feed"
                 type="button"
                 role="tab"
                 aria-selected={activeContentSource === 'feed'}
+                aria-controls="reader-article-panel"
+                tabindex={activeContentSource === 'feed' ? 0 : -1}
                 class="rounded-md px-3 py-1.5 text-xs font-medium transition-colors"
                 style={activeContentSource === 'feed'
                   ? 'background: color-mix(in oklch, var(--color-primary-500) 18%, transparent); color: var(--color-primary-200); border: 1px solid color-mix(in oklch, var(--color-primary-400) 32%, transparent);'
@@ -6331,9 +6386,12 @@
                 Feed HTML
               </button>
               <button
+                id="reader-source-tab-full"
                 type="button"
                 role="tab"
                 aria-selected={activeContentSource === 'full'}
+                aria-controls="reader-article-panel"
+                tabindex={activeContentSource === 'full' ? 0 : -1}
                 class="rounded-md px-3 py-1.5 text-xs font-medium transition-colors"
                 style={activeContentSource === 'full'
                   ? 'background: color-mix(in oklch, var(--color-primary-500) 18%, transparent); color: var(--color-primary-200); border: 1px solid color-mix(in oklch, var(--color-primary-400) 32%, transparent);'
@@ -6349,9 +6407,12 @@
                 Full text
               </button>
               <button
+                id="reader-source-tab-archive"
                 type="button"
                 role="tab"
                 aria-selected={activeContentSource === 'archive'}
+                aria-controls="reader-article-panel"
+                tabindex={activeContentSource === 'archive' ? 0 : -1}
                 class="rounded-md px-3 py-1.5 text-xs font-medium transition-colors"
                 style={activeContentSource === 'archive'
                   ? 'background: color-mix(in oklch, var(--color-primary-500) 18%, transparent); color: var(--color-primary-200); border: 1px solid color-mix(in oklch, var(--color-primary-400) 32%, transparent);'
@@ -7192,6 +7253,11 @@
         {/if}
 
         <div
+          id="reader-article-panel"
+          role={showSourceSwitcher ? 'tabpanel' : undefined}
+          aria-labelledby={showSourceSwitcher
+            ? `reader-source-tab-${activeContentSource}`
+            : undefined}
           class="prose prose-glass max-w-none min-w-0 overflow-x-auto break-words"
           bind:this={articleContentEl}
           style="font-size: {(fontScale * 1.125).toFixed(3)}rem;"
@@ -8199,7 +8265,7 @@
                 type="button"
                 class="action-btn min-h-11 w-full rounded-full px-3"
                 onclick={() => void jumpToReaderOutline()}
-                aria-controls="reader-outline-list"
+                aria-controls={outlineOpen ? 'reader-outline-list' : undefined}
                 aria-label={`Outline (${outlineHeadings.length}) — jump to table of contents`}
                 title="Jump to table of contents"
               >

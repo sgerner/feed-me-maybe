@@ -10364,18 +10364,33 @@
                   : defaultFeedFilter === 'unread';
             const showHidden = liveParams.get('showHidden') === '1';
             renderArticles(
-              orderedStream.filter(
-                (article) =>
-                  (article.cleared_at == null || Boolean(article.saved)) &&
-                  typeof article.feed_id === 'string' &&
-                  article.feed_id.length > 0 &&
-                  '/feeds/' + encodeURIComponent(article.feed_id) === path &&
-                  (showHidden ||
-                    (!article.hidden &&
-                      !article.thumbs_down &&
-                      !article.rejected)) &&
-                  (!unreadOnly || !article.read),
-              ),
+              orderedStream.filter((article) => {
+                if (article.cleared_at != null && !article.saved) return false;
+                if (
+                  typeof article.feed_id !== 'string' ||
+                  article.feed_id.length === 0 ||
+                  '/feeds/' + encodeURIComponent(article.feed_id) !== path
+                ) {
+                  return false;
+                }
+                const isHidden = Boolean(article.hidden);
+                const isRejected = Boolean(
+                  article.thumbs_down || article.rejected,
+                );
+                const isPureHideOnOpen =
+                  (Boolean(article.hide_on_open) ||
+                    article.hide_reason === 'hide_on_open') &&
+                  article.hide_reason !== 'manual_hide' &&
+                  article.hide_reason !== 'preference_model' &&
+                  article.hide_reason !== 'rejected';
+                const matchesVisibility = showHidden
+                  ? isHidden &&
+                    !isRejected &&
+                    !isPureHideOnOpen &&
+                    article.hide_reason === 'preference_model'
+                  : !isHidden && !isRejected;
+                return matchesVisibility && (!unreadOnly || !article.read);
+              }),
               database,
               scope,
               renderCurrentRoute,
