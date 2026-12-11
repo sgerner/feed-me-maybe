@@ -227,6 +227,7 @@
     feed_content?: string | null;
     archive_content?: string | null;
     archive_title?: string | null;
+    has_archive_content?: boolean | number | null;
     body_origin?: string | null;
     image_url?: string | null;
     feed_title?: string | null;
@@ -732,6 +733,9 @@
   const hasLoadedArchiveSnapshot = $derived(
     archiveSnapshotConfirmed || Boolean(archiveHtmlContent),
   );
+  const hasAvailableArchiveSnapshot = $derived(
+    hasLoadedArchiveSnapshot || Boolean(article.has_archive_content),
+  );
   const hasFeedHtmlSource = $derived(
     Boolean(feedHtmlContent || article.summary?.trim()),
   );
@@ -749,7 +753,7 @@
     const availableSources =
       (hasFeedHtmlSource ? 1 : 0) +
       (hasLoadedFullText ? 1 : 0) +
-      (hasLoadedArchiveSnapshot ? 1 : 0);
+      (hasAvailableArchiveSnapshot ? 1 : 0);
     return (
       availableSources >= 2 ||
       mode === 'archive' ||
@@ -1662,6 +1666,9 @@
       feed_content: fallback?.feed_content ?? null,
       archive_content: fallback?.archive_content ?? null,
       archive_title: fallback?.archive_title ?? null,
+      has_archive_content:
+        fallback?.has_archive_content ??
+        Boolean(fallback?.archive_content?.trim()),
       body_origin: source.body_origin ?? fallback?.body_origin ?? null,
       image_url: source.image_url ?? fallback?.image_url ?? null,
       feed_title: source.feed_title ?? fallback?.feed_title ?? null,
@@ -6322,7 +6329,10 @@
                   if (hasLoadedArchiveSnapshot) {
                     selectedContentSource = 'archive';
                   } else {
-                    void loadFullText({ force: true, targetMode: 'archive' });
+                    void loadFullText({
+                      force: !article.has_archive_content,
+                      targetMode: 'archive',
+                    });
                   }
                 }}
               >

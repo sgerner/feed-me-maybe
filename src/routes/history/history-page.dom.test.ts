@@ -890,6 +890,7 @@ describe('/history +page.svelte pagination, offline shelf fallback, sign-out cle
     flushSync();
     await vi.waitFor(() => {
       expect(env.container.textContent).toContain('1 saved article');
+      expect(memory.stores.get('articles')?.size).toBe(1);
     });
 
     const soloUnsaveBtn = env.container.querySelector(

@@ -4938,7 +4938,7 @@ describe('article enrichment', () => {
       processed_at: null,
     });
 
-    // 3. Error before provider call (getConfiguredAiClient throws permanent 400) -> identity unavailable, does not terminally settle ready refresh
+    // 3. Error before provider call (getConfiguredAiClient throws permanent 400) -> active identityUnavailable failure records analysis_error and unblocks ranking
     vi.mocked(runtime.getConfiguredAiClient).mockRejectedValueOnce(
       new ProviderHttpError('Pre-call client initialization failure', 400),
     );
@@ -4978,12 +4978,13 @@ describe('article enrichment', () => {
         )
         .get(),
     ).toEqual({
-      analysis_error: '',
+      analysis_error:
+        'AI analysis failed for art-precall-identity: Pre-call client initialization failure',
       processed_at: null,
     });
     expect(
       isArticleReadyForRanking('art-precall-identity', { waveAware: true }),
-    ).toBe(false);
+    ).toBe(true);
   });
 
   it('rejects empty, whitespace-only, and HTML-only summaries in processArticle even when contentType and scores are populated', async () => {

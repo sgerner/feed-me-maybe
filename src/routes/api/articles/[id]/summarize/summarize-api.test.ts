@@ -865,6 +865,7 @@ describe('POST /api/articles/[id]/summarize', () => {
 
     for (const permanentError of permanentErrors) {
       vi.spyOn(aiRuntime, 'getManualAiClient').mockResolvedValueOnce({
+        isReasoning: false,
         analyzeArticleWithMeta: async () => {
           throw permanentError;
         },
@@ -900,6 +901,7 @@ describe('POST /api/articles/[id]/summarize', () => {
 
     // Transient SafeFetchError (dns_failure) remains retryable: true
     vi.spyOn(aiRuntime, 'getManualAiClient').mockResolvedValueOnce({
+      isReasoning: false,
       analyzeArticleWithMeta: async () => {
         throw new SafeFetchError('Temporary DNS lookup failure', 'dns_failure');
       },

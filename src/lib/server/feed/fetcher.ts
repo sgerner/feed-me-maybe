@@ -1792,6 +1792,67 @@ function extractRssChannelSelfUrl(
   }
 }
 
+function preservesQueryParams(source: URL, candidate: URL): boolean {
+  const checkedKeys = new Set<string>();
+  for (const key of source.searchParams.keys()) {
+    if (checkedKeys.has(key)) continue;
+    checkedKeys.add(key);
+    const sourceValues = source.searchParams.getAll(key).sort();
+    const candidateValues = candidate.searchParams.getAll(key).sort();
+    if (
+      sourceValues.length !== candidateValues.length ||
+      sourceValues.some((value, index) => value !== candidateValues[index])
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function collectFeedItemIdentifiers(
+  items: readonly FetchedItem[],
+): Set<string> {
+  const ids = new Set<string>();
+  for (const item of items) {
+    const guid = item.guid?.trim();
+    if (guid) ids.add(`guid:${guid}`);
+    const normalizedUrl = normalizeFeedSourceUrl(item.url);
+    if (normalizedUrl) ids.add(`url:${normalizedUrl}`);
+  }
+  return ids;
+}
+
+function matchesVerifiedFeedIdentity(
+  parent: {
+    format: FeedFormat;
+    title?: string;
+    items: readonly FetchedItem[];
+  },
+  candidate: FetchResult,
+): boolean {
+  if (
+    !candidate.success ||
+    candidate.httpStatus !== 200 ||
+    candidate.format !== parent.format
+  ) {
+    return false;
+  }
+  const parentTitle = parent.title?.trim().toLowerCase() || '';
+  const candidateTitle = candidate.title?.trim().toLowerCase() || '';
+  if (parentTitle && candidateTitle && parentTitle === candidateTitle) {
+    return true;
+  }
+  const parentIds = collectFeedItemIdentifiers(parent.items);
+  if (parentIds.size === 0) return false;
+  const candidateIds = collectFeedItemIdentifiers(candidate.items);
+  for (const id of parentIds) {
+    if (candidateIds.has(id)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function resolveCanonicalSelfSubscriptionUrl(input: {
   rawSelfUrl: unknown;
   parsedUrl: URL;
@@ -1818,6 +1879,12 @@ function resolveCanonicalSelfSubscriptionUrl(input: {
     if (
       !input.permanentRedirect &&
       selfParsed.origin !== input.parsedUrl.origin
+    ) {
+      return null;
+    }
+    if (
+      !preservesQueryParams(input.parsedUrl, selfParsed) ||
+      !preservesQueryParams(finalParsed, selfParsed)
     ) {
       return null;
     }
@@ -2139,7 +2206,7 @@ export async function fetchFeed(
           let candidateUseProxy = Boolean(options.proxyBaseUrl);
           let candidateAutoEnabledProxy = false;
           let candidateResult = await fetchFeed(candidate.url, {
-            adoptSelfLink: true,
+            adoptSelfLink: false,
             deadline: candidateDeadline,
             proxyBaseUrl: options.proxyBaseUrl,
             ...(options.userAgent ? { userAgent: options.userAgent } : {}),
@@ -2164,7 +2231,7 @@ export async function fetchFeed(
               AbortSignal.timeout(15000),
             ]);
             const proxiedResult = await fetchFeed(candidate.url, {
-              adoptSelfLink: true,
+              adoptSelfLink: false,
               deadline: proxyDeadline,
               proxyBaseUrl: options.fallbackProxyBaseUrl,
               ...(options.userAgent ? { userAgent: options.userAgent } : {}),
@@ -2320,16 +2387,6 @@ export async function fetchFeed(
         format = 'rss';
       }
     }
-
-    const effectiveSubscriptionUrl =
-      options.discover || options.adoptSelfLink
-        ? (resolveCanonicalSelfSubscriptionUrl({
-            rawSelfUrl: result.selfUrl,
-            parsedUrl,
-            finalUrl,
-            permanentRedirect,
-          }) ?? subscriptionUrl)
-        : subscriptionUrl;
 
     const newEtag = response.headers.get('etag') || undefined;
     const newLastModified = response.headers.get('last-modified') || undefined;
@@ -2508,6 +2565,64 @@ export async function fetchFeed(
     const channelLink = extractXmlLink(result.link);
     const channelImageUrl =
       extractXmlLink(result.image?.url) || coerceText(result.image?.url);
+
+    let effectiveSubscriptionUrl = subscriptionUrl;
+    if (options.discover || options.adoptSelfLink) {
+      const candidateSelfUrl = resolveCanonicalSelfSubscriptionUrl({
+        rawSelfUrl: result.selfUrl,
+        parsedUrl,
+        finalUrl,
+        permanentRedirect,
+      });
+      if (
+        candidateSelfUrl &&
+        normalizeFeedSourceUrl(candidateSelfUrl) !==
+          normalizeFeedSourceUrl(subscriptionUrl) &&
+        !overallDeadline.aborted
+      ) {
+        const initialOriginMatches = (() => {
+          try {
+            return new URL(finalUrl).origin === parsedUrl.origin;
+          } catch {
+            return false;
+          }
+        })();
+        const candidateMatchesInitialOrigin = (() => {
+          try {
+            return new URL(candidateSelfUrl).origin === parsedUrl.origin;
+          } catch {
+            return false;
+          }
+        })();
+        const forwardSensitiveHeaders =
+          initialOriginMatches && candidateMatchesInitialOrigin;
+        const verificationDeadline = AbortSignal.any([
+          overallDeadline,
+          AbortSignal.timeout(10000),
+        ]);
+        const verified = await fetchFeed(candidateSelfUrl, {
+          discover: false,
+          adoptSelfLink: false,
+          deadline: verificationDeadline,
+          proxyBaseUrl: options.proxyBaseUrl,
+          ...(options.userAgent ? { userAgent: options.userAgent } : {}),
+          ...(forwardSensitiveHeaders && options.authorization
+            ? { authorization: options.authorization }
+            : {}),
+          ...(forwardSensitiveHeaders && options.cookie
+            ? { cookie: options.cookie }
+            : {}),
+        });
+        if (
+          matchesVerifiedFeedIdentity(
+            { format, title: coercedTitle, items },
+            verified,
+          )
+        ) {
+          effectiveSubscriptionUrl = candidateSelfUrl;
+        }
+      }
+    }
 
     return {
       success: true,
