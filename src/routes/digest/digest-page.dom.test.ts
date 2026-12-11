@@ -6168,6 +6168,741 @@ describe('Calm Daily Briefing consolidated client controls, snapshots, offline b
     await ctx.unmountPage();
   });
 
+  it('skips DOM splicing and target cache overwrite on Undo after refreshing the same window to a new briefing identity', async () => {
+    const storyA = makeDigestArticle(
+      'art-a',
+      'feed-beta',
+      'Beta Policy',
+      'Beta Policy Roundup',
+      90,
+    );
+    const storyB = makeDigestArticle(
+      'art-b',
+      'feed-alpha',
+      'Alpha Systems',
+      'Regional Grid Storage',
+      85,
+    );
+    const storyFresh = makeDigestArticle(
+      'art-fresh',
+      'feed-delta',
+      'Delta Hardware',
+      'Refreshed 7-Day Hardware Lead',
+      95,
+    );
+
+    const briefing7Initial = makeBriefingFixture({
+      windowDays: 7,
+      signature: 'sig-7d-v1',
+      generatedAt: 1_700_600_000_000,
+      totalArticles: 2,
+      totalFeeds: 2,
+      unreadArticles: 2,
+      savedArticles: 0,
+      deduplicatedArticles: 2,
+      activeFeeds: [
+        { feedId: 'feed-alpha', title: 'Alpha Systems', count: 1 },
+        { feedId: 'feed-beta', title: 'Beta Policy', count: 1 },
+      ],
+      allArticles: [storyA, storyB],
+      themes: [
+        {
+          name: 'Policy Briefs',
+          summary: 'Regulatory filings',
+          articles: [storyA],
+        },
+        {
+          name: 'Grid Storage',
+          summary: 'Battery deployments',
+          articles: [storyB],
+        },
+      ],
+      topStories: [],
+      missedStories: [],
+      briefing: {
+        headline: '7-Day Briefing v1',
+        summary: 'Initial weekly summary',
+        topSignal: [
+          {
+            article: storyA,
+            reason: 'Policy update',
+            status: 'new',
+            sourceCount: 1,
+            relatedArticleIds: ['art-a'],
+          },
+          {
+            article: storyB,
+            reason: 'Grid storage update',
+            status: 'ongoing',
+            sourceCount: 1,
+            relatedArticleIds: ['art-b'],
+          },
+        ],
+        worthYourTime: [],
+        whatChanged: [],
+        uncertainty: [],
+      },
+      inclusionCounts: {
+        ...EMPTY_DIGEST_INCLUSION_COUNTS,
+        windowArticles: 2,
+        eligibleArticles: 2,
+        read: 0,
+        unread: 2,
+        visibleUnread: 2,
+        saved: 0,
+        deduplicatedArticles: 2,
+      },
+    });
+
+    const briefing7Refreshed = makeBriefingFixture({
+      windowDays: 7,
+      signature: 'sig-7d-v2',
+      generatedAt: 1_700_600_120_000,
+      totalArticles: 1,
+      totalFeeds: 1,
+      unreadArticles: 1,
+      savedArticles: 0,
+      deduplicatedArticles: 1,
+      activeFeeds: [
+        { feedId: 'feed-delta', title: 'Delta Hardware', count: 1 },
+      ],
+      allArticles: [storyFresh],
+      themes: [
+        {
+          name: 'Hardware Dispatch',
+          summary: 'Fresh silicon notes',
+          articles: [storyFresh],
+        },
+      ],
+      topStories: [],
+      missedStories: [],
+      briefing: {
+        headline: '7-Day Briefing v2',
+        summary: 'Refreshed weekly summary',
+        topSignal: [
+          {
+            article: storyFresh,
+            reason: 'Hardware breakthrough',
+            status: 'new',
+            sourceCount: 1,
+            relatedArticleIds: ['art-fresh'],
+          },
+        ],
+        worthYourTime: [],
+        whatChanged: [],
+        uncertainty: [],
+      },
+      inclusionCounts: {
+        ...EMPTY_DIGEST_INCLUSION_COUNTS,
+        windowArticles: 1,
+        eligibleArticles: 1,
+        read: 0,
+        unread: 1,
+        visibleUnread: 1,
+        saved: 0,
+        deduplicatedArticles: 1,
+      },
+    });
+
+    let undoRequests = 0;
+    const ctx = await mountDigestPage(async (url) => {
+      if (url.pathname === '/api/digest') {
+        const isRefresh = url.searchParams.get('refresh') === '1';
+        return Response.json(isRefresh ? briefing7Refreshed : briefing7Initial);
+      }
+      if (url.pathname === '/api/article-state') {
+        return Response.json({
+          operationId: 'op-hide-a-v1',
+          changes: [{ changed: true }],
+        });
+      }
+      if (url.pathname === '/api/article-state/undo') {
+        undoRequests += 1;
+        return Response.json({ restoredArticleIds: ['art-a'] });
+      }
+      return Response.json({ ok: true });
+    });
+    await ctx.flushUi();
+
+    // 1. Hide story A in the initial 7-day briefing (sig-7d-v1)
+    const cardA = ctx.target.querySelector(
+      'section[aria-labelledby="start-here"] article[data-article-id="art-a"]',
+    ) as HTMLElement;
+    const hideBtnA = Array.from(
+      cardA.querySelectorAll<HTMLButtonElement>('button'),
+    ).find((btn) =>
+      (btn.getAttribute('aria-label') || btn.textContent || '')
+        .toLowerCase()
+        .includes('hide'),
+    );
+    ctx.activateButton(hideBtnA!);
+    await ctx.flushUi();
+
+    const undoToast = ctx.mod
+      .getToasts()
+      .find((t) => t.action?.label === 'Undo');
+    expect(undoToast).toBeDefined();
+
+    // 2. Refresh the same 7-day window (same query key) to a new briefing identity (sig-7d-v2)
+    const refreshBtn = ctx.findButtonByAriaLabel('Refresh briefing');
+    ctx.activateButton(refreshBtn);
+    await ctx.flushUi();
+
+    expect(
+      ctx.target.querySelector(
+        'section[aria-labelledby="start-here"] article[data-article-id="art-fresh"]',
+      ),
+    ).not.toBeNull();
+    expect(
+      ctx.target.querySelector('article[data-article-id="art-a"]'),
+    ).toBeNull();
+
+    // 3. Click Undo from the earlier v1 toast -> identity mismatch guards DOM & cache
+    await undoToast!.action!.run();
+    await ctx.flushUi();
+
+    expect(undoRequests).toBe(1);
+    expect(
+      ctx.target.querySelector('article[data-article-id="art-a"]'),
+    ).toBeNull();
+    expect(
+      ctx.target.querySelector(
+        'section[aria-labelledby="start-here"] article[data-article-id="art-fresh"]',
+      ),
+    ).not.toBeNull();
+    expect(ctx.target.textContent).not.toContain('Policy Briefs');
+    expect(ctx.target.textContent).not.toContain('Beta Policy Roundup');
+    expect(ctx.target.textContent).toContain('Sources (1)');
+
+    // IndexedDB cache for briefing-7 retains only the refreshed v2 briefing
+    const cachedDigests = (await ctx.mod.getCachedDigests('reader')) as Array<{
+      id: string;
+      payload: {
+        allArticles: Array<{ id: string }>;
+        totalArticles?: number;
+        themes?: Array<{ name: string }>;
+      };
+    }>;
+    const cached7 = cachedDigests.find((d) => d.id === 'briefing-7')?.payload;
+    expect(cached7?.allArticles.map((a) => a.id)).toEqual(['art-fresh']);
+    expect(cached7?.totalArticles).toBe(1);
+    expect(cached7?.themes?.map((t) => t.name)).toEqual(['Hardware Dispatch']);
+
+    // Offline article state for art-a was still restored by onUndo
+    const cachedArticles = (await getCachedArticles('reader')) as Array<{
+      id: string;
+      hidden?: boolean;
+    }>;
+    const restoredOfflineA = cachedArticles.find((a) => a.id === 'art-a');
+    expect(restoredOfflineA?.hidden).toBe(false);
+
+    await ctx.unmountPage();
+  });
+
+  it('skips failure rollback and focus restoration when an in-flight triage request fails after switching scopes', async () => {
+    const storyGlobal: DigestArticle = {
+      ...makeDigestArticle(
+        'art-global-1',
+        'feed-policy',
+        'Grid Policy Dispatch',
+        'Global Policy Story',
+        90,
+      ),
+      feed_category: 'Policy',
+    };
+    const storyGlobal2: DigestArticle = {
+      ...makeDigestArticle(
+        'art-global-2',
+        'feed-policy',
+        'Grid Policy Dispatch',
+        'Second Policy Story',
+        85,
+      ),
+      feed_category: 'Policy',
+    };
+    const storyEng: DigestArticle = {
+      ...makeDigestArticle(
+        'art-eng-1',
+        'feed-eng-1',
+        'Systems Journal',
+        'Engineering Scoped Story',
+        93,
+      ),
+      feed_category: 'Engineering',
+    };
+
+    const globalFixture = makeBriefingFixture({
+      windowDays: 7,
+      totalArticles: 2,
+      totalFeeds: 1,
+      unreadArticles: 2,
+      savedArticles: 0,
+      deduplicatedArticles: 2,
+      activeFeeds: [
+        { feedId: 'feed-policy', title: 'Grid Policy Dispatch', count: 2 },
+      ],
+      allArticles: [storyGlobal, storyGlobal2],
+      themes: [
+        {
+          name: 'Policy Theme',
+          summary: 'Policy updates',
+          articles: [storyGlobal, storyGlobal2],
+        },
+      ],
+      topStories: [],
+      missedStories: [],
+      briefing: {
+        headline: 'Global Briefing',
+        summary: 'All feeds',
+        topSignal: [
+          {
+            article: storyGlobal,
+            reason: 'Policy lead',
+            status: 'new',
+            sourceCount: 1,
+            relatedArticleIds: ['art-global-1'],
+          },
+          {
+            article: storyGlobal2,
+            reason: 'Policy follow-up',
+            status: 'ongoing',
+            sourceCount: 1,
+            relatedArticleIds: ['art-global-2'],
+          },
+        ],
+        worthYourTime: [],
+        whatChanged: [],
+        uncertainty: [],
+      },
+      inclusionCounts: {
+        ...EMPTY_DIGEST_INCLUSION_COUNTS,
+        windowArticles: 2,
+        eligibleArticles: 2,
+        read: 0,
+        unread: 2,
+        visibleUnread: 2,
+        saved: 0,
+        deduplicatedArticles: 2,
+      },
+    });
+
+    const engFixture = makeBriefingFixture({
+      windowDays: 7,
+      category: 'Engineering',
+      totalArticles: 1,
+      totalFeeds: 1,
+      unreadArticles: 1,
+      savedArticles: 0,
+      deduplicatedArticles: 1,
+      activeFeeds: [
+        { feedId: 'feed-eng-1', title: 'Systems Journal', count: 1 },
+      ],
+      allArticles: [storyEng],
+      themes: [
+        {
+          name: 'Engineering Theme',
+          summary: 'Systems notes',
+          articles: [storyEng],
+        },
+      ],
+      topStories: [],
+      missedStories: [],
+      briefing: {
+        headline: 'Engineering Briefing',
+        summary: 'Engineering scope',
+        topSignal: [
+          {
+            article: storyEng,
+            reason: 'Systems lead',
+            status: 'new',
+            sourceCount: 1,
+            relatedArticleIds: ['art-eng-1'],
+          },
+        ],
+        worthYourTime: [],
+        whatChanged: [],
+        uncertainty: [],
+      },
+      inclusionCounts: {
+        ...EMPTY_DIGEST_INCLUSION_COUNTS,
+        windowArticles: 1,
+        eligibleArticles: 1,
+        read: 0,
+        unread: 1,
+        visibleUnread: 1,
+        saved: 0,
+        deduplicatedArticles: 1,
+      },
+    });
+
+    let resolveArticleState!: (res: Response) => void;
+    const pendingArticleState = new Promise<Response>((resolve) => {
+      resolveArticleState = resolve;
+    });
+    const errorSpy = vi
+      .spyOn(console, 'error')
+      .mockImplementation(() => undefined);
+
+    try {
+      const ctx = await mountDigestPage(
+        async (url) => {
+          if (url.pathname === '/api/digest') {
+            return Response.json(
+              url.searchParams.get('category') === 'Engineering'
+                ? engFixture
+                : globalFixture,
+            );
+          }
+          if (url.pathname === '/api/article-state') {
+            return pendingArticleState;
+          }
+          return Response.json({ ok: true });
+        },
+        {
+          pageData: {
+            userId: 'reader',
+            feedCategories: ['Engineering', 'Policy'],
+            feeds: [
+              {
+                id: 'feed-eng-1',
+                title: 'Systems Journal',
+                category: 'Engineering',
+              },
+              {
+                id: 'feed-policy',
+                title: 'Grid Policy Dispatch',
+                category: 'Policy',
+              },
+            ],
+          },
+        },
+      );
+      await ctx.flushUi();
+
+      // Focus storyGlobal's card and start hiding it (request remains in-flight)
+      const cardGlobal = ctx.target.querySelector(
+        'section[aria-labelledby="start-here"] article[data-article-id="art-global-1"]',
+      ) as HTMLElement;
+      const primaryGlobalLink = cardGlobal.querySelector(
+        '[data-digest-primary-link]',
+      ) as HTMLElement;
+      primaryGlobalLink.focus();
+
+      const hideBtnGlobal = Array.from(
+        cardGlobal.querySelectorAll<HTMLButtonElement>('button'),
+      ).find((btn) =>
+        (btn.getAttribute('aria-label') || btn.textContent || '')
+          .toLowerCase()
+          .includes('hide'),
+      );
+      expect(hideBtnGlobal).toBeDefined();
+      ctx.activateButton(hideBtnGlobal!);
+      await ctx.flushUi();
+
+      // Switch scope to Category: Engineering while the hide request is still in-flight
+      const scopeSelect = ctx.target.querySelector(
+        '#briefing-scope',
+      ) as HTMLSelectElement;
+      scopeSelect.value = 'category:Engineering';
+      scopeSelect.dispatchEvent(
+        new ctx.target.ownerDocument.defaultView!.Event('change', {
+          bubbles: true,
+        }),
+      );
+      await ctx.flushUi();
+
+      const engLink = ctx.target.querySelector(
+        'section[aria-labelledby="start-here"] article[data-article-id="art-eng-1"] [data-digest-primary-link]',
+      ) as HTMLElement;
+      expect(engLink).not.toBeNull();
+      engLink.focus();
+      expect(ctx.target.ownerDocument.activeElement).toBe(engLink);
+
+      // Fail the in-flight triage request from the previous view with a non-transient error
+      resolveArticleState(new Response(null, { status: 400 }));
+      await ctx.flushUi();
+
+      // Engineering view must NOT contain the rolled-back global story and must retain focus
+      expect(ctx.target.textContent).toContain('Engineering Scoped Story');
+      expect(ctx.target.textContent).not.toContain('Global Policy Story');
+      expect(ctx.target.ownerDocument.activeElement).toBe(engLink);
+      expect(
+        ctx.mod.getToasts().some((t) => t.message === 'Action failed'),
+      ).toBe(true);
+
+      await ctx.unmountPage();
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it('skips writing a scoped cache record on offline triage and undo inside a scoped offline fallback and keeps the banner visible across offline reloads', async () => {
+    const engStory1: DigestArticle = {
+      ...makeDigestArticle(
+        'art-eng-1',
+        'feed-eng-1',
+        'Systems Journal',
+        'Zero-copy SQLite WAL snapshots under load',
+        94,
+      ),
+      feed_category: 'Engineering',
+      read: 0,
+    };
+    const engStory2: DigestArticle = {
+      ...makeDigestArticle(
+        'art-eng-2',
+        'feed-eng-2',
+        'Compiler Weekly',
+        'Incremental Cranelift codegen pass',
+        88,
+      ),
+      feed_category: 'Engineering',
+      read: 0,
+    };
+    const policyStory: DigestArticle = {
+      ...makeDigestArticle(
+        'art-policy-1',
+        'feed-policy',
+        'Grid Policy Dispatch',
+        'Interconnection queue reform finalized',
+        91,
+      ),
+      feed_category: 'Policy',
+      read: 0,
+    };
+
+    const globalSevenDay = makeBriefingFixture({
+      windowDays: 7,
+      totalArticles: 3,
+      totalFeeds: 3,
+      unreadArticles: 3,
+      savedArticles: 0,
+      deduplicatedArticles: 3,
+      activeFeeds: [
+        { feedId: 'feed-eng-1', title: 'Systems Journal', count: 1 },
+        { feedId: 'feed-eng-2', title: 'Compiler Weekly', count: 1 },
+        { feedId: 'feed-policy', title: 'Grid Policy Dispatch', count: 1 },
+      ],
+      allArticles: [engStory1, engStory2, policyStory],
+      themes: [
+        {
+          name: 'Engineering Systems',
+          summary: 'Storage and compilers',
+          articles: [engStory1, engStory2],
+        },
+        {
+          name: 'Grid Policy',
+          summary: 'Interconnection rules',
+          articles: [policyStory],
+        },
+      ],
+      topStories: [],
+      missedStories: [],
+      briefing: {
+        headline: 'Global Weekly Briefing',
+        summary: 'All feeds cached',
+        topSignal: [
+          {
+            article: engStory1,
+            reason: 'WAL snapshots',
+            status: 'new',
+            sourceCount: 1,
+            relatedArticleIds: ['art-eng-1'],
+          },
+          {
+            article: engStory2,
+            reason: 'Cranelift pass',
+            status: 'ongoing',
+            sourceCount: 1,
+            relatedArticleIds: ['art-eng-2'],
+          },
+          {
+            article: policyStory,
+            reason: 'Grid reform',
+            status: 'new',
+            sourceCount: 1,
+            relatedArticleIds: ['art-policy-1'],
+          },
+        ],
+        worthYourTime: [],
+        whatChanged: [],
+        uncertainty: [],
+      },
+      inclusionCounts: {
+        ...EMPTY_DIGEST_INCLUSION_COUNTS,
+        windowArticles: 3,
+        eligibleArticles: 3,
+        read: 0,
+        unread: 3,
+        visibleUnread: 3,
+        saved: 0,
+        deduplicatedArticles: 3,
+      },
+    });
+
+    let isOffline = false;
+    const ctx = await mountDigestPage(
+      async () => {
+        if (isOffline) {
+          throw new TypeError('Failed to fetch');
+        }
+        return Response.json(globalSevenDay);
+      },
+      {
+        pageData: {
+          userId: 'reader',
+          feedCategories: ['Engineering', 'Policy'],
+          feeds: [
+            {
+              id: 'feed-eng-1',
+              title: 'Systems Journal',
+              category: 'Engineering',
+            },
+            {
+              id: 'feed-eng-2',
+              title: 'Compiler Weekly',
+              category: 'Engineering',
+            },
+            {
+              id: 'feed-policy',
+              title: 'Grid Policy Dispatch',
+              category: 'Policy',
+            },
+          ],
+        },
+      },
+    );
+    await ctx.flushUi();
+
+    // Go offline and switch to uncached Category: Engineering -> Scoped offline cache fallback
+    isOffline = true;
+    vi.stubGlobal('navigator', { onLine: false });
+    const scopeSelect = ctx.target.querySelector(
+      '#briefing-scope',
+    ) as HTMLSelectElement;
+    scopeSelect.value = 'category:Engineering';
+    scopeSelect.dispatchEvent(
+      new ctx.target.ownerDocument.defaultView!.Event('change', {
+        bubbles: true,
+      }),
+    );
+    await ctx.flushUi();
+
+    expect(
+      ctx.target.querySelector('[data-offline-banner]')?.textContent,
+    ).toContain('Scoped offline cache');
+    expect(
+      ctx.target
+        .querySelector('[data-offline-banner] button')
+        ?.textContent?.trim(),
+    ).toBe('All feeds');
+
+    // Mark engStory1 as read offline inside the scoped fallback
+    const cardEng1 = ctx.target.querySelector(
+      'section[aria-labelledby="start-here"] article[data-article-id="art-eng-1"]',
+    ) as HTMLElement;
+    const readBtnEng1 = Array.from(
+      cardEng1.querySelectorAll<HTMLButtonElement>('button'),
+    ).find((btn) =>
+      (btn.getAttribute('aria-label') || btn.textContent || '')
+        .toLowerCase()
+        .includes('read'),
+    );
+    expect(readBtnEng1).toBeDefined();
+    ctx.activateButton(readBtnEng1!);
+    await ctx.flushUi();
+
+    // Hide engStory2 offline -> verify offline undo also skips writing a scoped cache record
+    const cardEng2 = ctx.target.querySelector(
+      'section[aria-labelledby="start-here"] article[data-article-id="art-eng-2"]',
+    ) as HTMLElement;
+    const hideBtnEng2 = Array.from(
+      cardEng2.querySelectorAll<HTMLButtonElement>('button'),
+    ).find((btn) =>
+      (btn.getAttribute('aria-label') || btn.textContent || '')
+        .toLowerCase()
+        .includes('hide'),
+    );
+    expect(hideBtnEng2).toBeDefined();
+    ctx.activateButton(hideBtnEng2!);
+    await ctx.flushUi();
+
+    const offlineUndoToast = ctx.mod
+      .getToasts()
+      .find((t) => t.action?.label === 'Undo');
+    if (offlineUndoToast?.action) {
+      await offlineUndoToast.action.run();
+      await ctx.flushUi();
+    }
+
+    // No synthetic scoped cache record should exist in IndexedDB
+    const cachedDigests = (await ctx.mod.getCachedDigests('reader')) as Array<{
+      id: string;
+      payload: {
+        allArticles: Array<{ id: string; read?: number }>;
+      };
+    }>;
+    expect(
+      cachedDigests.find((d) => d.id === 'briefing-cat-Engineering-7'),
+    ).toBeUndefined();
+
+    // Global cached briefing must still be reconciled with engStory1's read state
+    const cachedGlobal = cachedDigests.find(
+      (d) => d.id === 'briefing-7',
+    )?.payload;
+    expect(
+      cachedGlobal?.allArticles.find((a) => a.id === 'art-eng-1')?.read,
+    ).toBe(1);
+
+    // Banner and reset button remain visible
+    expect(
+      ctx.target.querySelector('[data-offline-banner]')?.textContent,
+    ).toContain('Scoped offline cache');
+    expect(
+      ctx.target
+        .querySelector('[data-offline-banner] button')
+        ?.textContent?.trim(),
+    ).toBe('All feeds');
+
+    // Re-enter Category: Engineering while still offline (simulates offline reload)
+    const bannerResetBtn = ctx.target.querySelector(
+      '[data-offline-banner] button',
+    ) as HTMLButtonElement;
+    ctx.activateButton(bannerResetBtn);
+    await ctx.flushUi();
+
+    scopeSelect.value = 'category:Engineering';
+    scopeSelect.dispatchEvent(
+      new ctx.target.ownerDocument.defaultView!.Event('change', {
+        bubbles: true,
+      }),
+    );
+    await ctx.flushUi();
+
+    // Still uses scoped offline fallback banner + reset button and reflects reconciled read state
+    expect(
+      ctx.target.querySelector('[data-offline-banner]')?.textContent,
+    ).toContain('Scoped offline cache');
+    expect(
+      ctx.target
+        .querySelector('[data-offline-banner] button')
+        ?.textContent?.trim(),
+    ).toBe('All feeds');
+    const reloadedCardEng1 = ctx.target.querySelector(
+      'section[aria-labelledby="start-here"] article[data-article-id="art-eng-1"]',
+    ) as HTMLElement;
+    const reloadedReadBtn = Array.from(
+      reloadedCardEng1.querySelectorAll<HTMLButtonElement>('button'),
+    ).find((btn) =>
+      (btn.getAttribute('aria-label') || btn.textContent || '')
+        .toLowerCase()
+        .includes('read'),
+    );
+    expect(reloadedReadBtn?.getAttribute('aria-pressed')).toBe('true');
+
+    await ctx.unmountPage();
+  });
+
   it('matches visible label prefixes on Sources panel buttons for singular, plural, and whitespace-padded titles and keeps names stable when toggled', async () => {
     const now = 1_700_000_000_000;
     const pluralA = makeDigestArticle(

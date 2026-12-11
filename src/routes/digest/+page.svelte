@@ -96,6 +96,7 @@
   import {
     applyDigestTriage,
     applyOfflineArticleUpdateToDigest,
+    applyOptimisticDigestOpen,
     findDigestArticle,
     getDigestBriefingIdentity,
     matchesDigestBriefingIdentity,
@@ -1448,107 +1449,6 @@
     };
   }
 
-  function applyOptimisticDigestOpen(
-    current: WeeklyDigest,
-    articleId: string,
-    willAutoHide: boolean,
-  ): WeeklyDigest {
-    const targetBefore = findDigestArticle(current, articleId);
-    if (!targetBefore) return current;
-
-    const patchOpenArticle = (item: DigestArticle): DigestArticle =>
-      item.id === articleId
-        ? {
-            ...item,
-            read: 1,
-            ...(willAutoHide ? { hidden: 1 } : {}),
-          }
-        : item;
-
-    const patchOpenStories = (
-      stories: DigestStory[] | undefined,
-    ): DigestStory[] =>
-      (stories || []).map((story) =>
-        story.article.id === articleId
-          ? { ...story, article: patchOpenArticle(story.article) }
-          : story,
-      );
-
-    const hasInAll = current.allArticles.some((item) => item.id === articleId);
-    const nextAllArticles = current.allArticles.map(patchOpenArticle);
-    const nextThemes = (current.themes || []).map((theme) => ({
-      ...theme,
-      articles: theme.articles.map(patchOpenArticle),
-    }));
-
-    const wasRead = isTrue(targetBefore.read);
-    const wasHiddenRead = wasRead && isTrue(targetBefore.hidden);
-    const nowHiddenRead = isTrue(targetBefore.hidden) || willAutoHide;
-    const unreadDelta = wasRead ? 0 : 1;
-    const hiddenReadDelta = !wasHiddenRead && nowHiddenRead ? 1 : 0;
-
-    let readCount: number;
-    let unreadCount: number;
-    let savedCount: number;
-    let hiddenReadCount: number;
-
-    if (
-      hasInAll &&
-      nextAllArticles.length >=
-        (current.inclusionCounts?.eligibleArticles ?? current.totalArticles)
-    ) {
-      readCount = 0;
-      unreadCount = 0;
-      savedCount = 0;
-      hiddenReadCount = 0;
-      for (const item of nextAllArticles) {
-        if (isTrue(item.read)) {
-          readCount += 1;
-          if (isTrue(item.hidden)) hiddenReadCount += 1;
-        } else {
-          unreadCount += 1;
-        }
-        if (isTrue(item.saved)) savedCount += 1;
-      }
-    } else {
-      readCount = (current.inclusionCounts?.read ?? 0) + unreadDelta;
-      unreadCount = Math.max(
-        0,
-        (current.inclusionCounts?.unread ?? current.unreadArticles) -
-          unreadDelta,
-      );
-      savedCount = current.inclusionCounts?.saved ?? current.savedArticles;
-      hiddenReadCount =
-        (current.inclusionCounts?.hiddenRead ?? 0) + hiddenReadDelta;
-    }
-
-    return {
-      ...current,
-      unreadArticles: unreadCount,
-      savedArticles: savedCount,
-      allArticles: nextAllArticles,
-      topStories: patchOpenStories(current.topStories),
-      missedStories: patchOpenStories(current.missedStories),
-      themes: nextThemes,
-      briefing: current.briefing
-        ? {
-            ...current.briefing,
-            topSignal: patchOpenStories(current.briefing.topSignal),
-            worthYourTime: patchOpenStories(current.briefing.worthYourTime),
-            whatChanged: patchOpenStories(current.briefing.whatChanged),
-          }
-        : current.briefing,
-      inclusionCounts: {
-        ...current.inclusionCounts,
-        read: readCount,
-        unread: unreadCount,
-        visibleUnread: unreadCount,
-        saved: savedCount,
-        hiddenRead: hiddenReadCount,
-      },
-    };
-  }
-
   async function recordDigestExternalOpen(
     article: DigestArticle,
   ): Promise<void> {
@@ -1648,9 +1548,13 @@
     const targetArticle = findDigestArticle(digest, articleId);
     if (!targetArticle) return;
 
+    const originQueryKey = currentDigestQueryKey;
+    const sourceIdentity = getDigestBriefingIdentity(digest);
+    const isSameOriginBriefing = () =>
+      currentDigestQueryKey === originQueryKey &&
+      matchesDigestBriefingIdentity(digest, sourceIdentity);
     const action = resolveEffectiveTriageAction(targetArticle, requested);
     const shouldRemove = action === 'hide' || action === 'thumbs_down';
-    const sourceIdentity = getDigestBriefingIdentity(digest);
     let triageUndo: DigestTriageUndoRecord | null = null;
     const previousOfflineSnapshot = toOfflineSnapshot(targetArticle);
     const visibleCardsBefore = getVisibleDigestCardElements();
@@ -1820,25 +1724,27 @@
           void cacheArticles(scope, [previousOfflineSnapshot]).catch(
             () => undefined,
           );
-          if (matchesDigestBriefingIdentity(digest, sourceIdentity)) {
+          if (isSameOriginBriefing()) {
             if (triageUndo) {
               digest = undoDigestTriage(digest, triageUndo);
             }
-            const mergedDigest = $state.snapshot(digest);
-            if (
-              mergedDigest.totalArticles > 0 &&
-              mergedDigest.synthesisStatus !== 'empty' &&
-              mergedDigest.synthesisStatus !== 'fallback'
-            ) {
-              void cacheDigest(
-                scope,
-                buildCacheDigestRecord(
-                  mergedDigest,
-                  mergedDigest.windowDays || selectedDays,
-                ),
-                {},
-                { preserveArticleOrder: true },
-              ).catch(() => undefined);
+            if (!usingScopedOfflineFallback) {
+              const mergedDigest = $state.snapshot(digest);
+              if (
+                mergedDigest.totalArticles > 0 &&
+                mergedDigest.synthesisStatus !== 'empty' &&
+                mergedDigest.synthesisStatus !== 'fallback'
+              ) {
+                void cacheDigest(
+                  scope,
+                  buildCacheDigestRecord(
+                    mergedDigest,
+                    mergedDigest.windowDays || selectedDays,
+                  ),
+                  {},
+                  { preserveArticleOrder: true },
+                ).catch(() => undefined);
+              }
             }
           }
           void reconcileCachedDigestsInStore(scope).catch(() => undefined);
@@ -1846,7 +1752,8 @@
       });
       if (
         hasResolvedDigest &&
-        matchesDigestBriefingIdentity(digest, sourceIdentity)
+        isSameOriginBriefing() &&
+        !usingScopedOfflineFallback
       ) {
         const snapshotDigest = $state.snapshot(digest);
         if (
@@ -1867,52 +1774,54 @@
       }
       void reconcileCachedDigestsInStore(scope).catch(() => undefined);
     } catch (err) {
-      const sameBriefing = matchesDigestBriefingIdentity(
-        digest,
-        sourceIdentity,
-      );
-      if (sameBriefing && triageUndo) {
-        digest = undoDigestTriage(digest, triageUndo);
-      }
-      if (sameBriefing && wasFocusedOnRemovedArticle) {
-        await tick();
-        const visibleAfterRestore = getVisibleDigestCardElements();
-        const restoredCard =
-          (removedCardKey
-            ? visibleAfterRestore.find(
-                (el) => el.dataset.digestCard === removedCardKey,
-              )
-            : undefined) ??
-          visibleAfterRestore.find(
-            (el) => el.dataset.articleId === articleId,
-          ) ??
-          null;
-        const restoredLink =
-          restoredCard?.querySelector<HTMLElement>(
-            '[data-digest-primary-link]',
-          ) ?? null;
-        if (focusGuard?.hadFocus) {
-          if (
-            focusGuard.restore(
-              [
-                () => restoredLink,
-                () =>
-                  (digestHeadingEl?.isConnected ? digestHeadingEl : null) ??
-                  findElementById('digest-heading'),
-                () => refreshButtonEl,
-              ],
-              { preventScroll: true },
-            )
-          ) {
-            focusedCardKey = restoredCard?.dataset.digestCard ?? removedCardKey;
+      if (isSameOriginBriefing()) {
+        if (triageUndo) {
+          digest = undoDigestTriage(digest, triageUndo);
+        }
+        if (wasFocusedOnRemovedArticle) {
+          await tick();
+          if (isSameOriginBriefing()) {
+            const visibleAfterRestore = getVisibleDigestCardElements();
+            const restoredCard =
+              (removedCardKey
+                ? visibleAfterRestore.find(
+                    (el) => el.dataset.digestCard === removedCardKey,
+                  )
+                : undefined) ??
+              visibleAfterRestore.find(
+                (el) => el.dataset.articleId === articleId,
+              ) ??
+              null;
+            const restoredLink =
+              restoredCard?.querySelector<HTMLElement>(
+                '[data-digest-primary-link]',
+              ) ?? null;
+            if (focusGuard?.hadFocus) {
+              if (
+                focusGuard.restore(
+                  [
+                    () => restoredLink,
+                    () =>
+                      (digestHeadingEl?.isConnected ? digestHeadingEl : null) ??
+                      findElementById('digest-heading'),
+                    () => refreshButtonEl,
+                  ],
+                  { preventScroll: true },
+                )
+              ) {
+                focusedCardKey =
+                  restoredCard?.dataset.digestCard ?? removedCardKey;
+              }
+            } else if (
+              handoffTargetEl &&
+              typeof document !== 'undefined' &&
+              document.activeElement === handoffTargetEl &&
+              focusElement(restoredLink, { preventScroll: true })
+            ) {
+              focusedCardKey =
+                restoredCard?.dataset.digestCard ?? removedCardKey;
+            }
           }
-        } else if (
-          handoffTargetEl &&
-          typeof document !== 'undefined' &&
-          document.activeElement === handoffTargetEl &&
-          focusElement(restoredLink, { preventScroll: true })
-        ) {
-          focusedCardKey = restoredCard?.dataset.digestCard ?? removedCardKey;
         }
       }
       console.error('Briefing triage action failed', err);

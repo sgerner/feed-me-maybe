@@ -336,6 +336,25 @@ function collectStoryPlacements(
   return placements;
 }
 
+type DigestStoryListKey =
+  | 'topStories'
+  | 'missedStories'
+  | 'topSignal'
+  | 'worthYourTime'
+  | 'whatChanged';
+
+type ArticleStatusCounts = {
+  read: number;
+  unread: number;
+  saved: number;
+  hiddenRead: number;
+};
+
+function insertAtClampedIndex<T>(items: T[], index: number, value: T): void {
+  const insertAt = Math.max(0, Math.min(index, items.length));
+  items.splice(insertAt, 0, value);
+}
+
 function reinsertStories(
   stories: readonly DigestStory[] | undefined,
   placements: readonly DigestStoryPlacement[],
@@ -345,16 +364,218 @@ function reinsertStories(
   if (placements.length === 0) return result;
   if (result.some((story) => story.article.id === articleId)) return result;
   for (const placement of placements) {
-    const insertAt = Math.max(0, Math.min(placement.index, result.length));
-    result.splice(insertAt, 0, cloneStory(placement.story));
+    insertAtClampedIndex(result, placement.index, cloneStory(placement.story));
   }
   return result;
+}
+
+function patchMatchingStories(
+  stories: readonly DigestStory[] | undefined,
+  articleId: string,
+  patchArticle: (article: DigestArticle) => DigestArticle,
+): DigestStory[] {
+  return (stories || []).map((story) =>
+    story.article.id === articleId
+      ? { ...story, article: patchArticle(story.article) }
+      : story,
+  );
+}
+
+function mapDigestStoryCollections(
+  current: WeeklyDigest,
+  transform: (
+    stories: readonly DigestStory[] | undefined,
+    key: DigestStoryListKey,
+  ) => DigestStory[],
+): Pick<WeeklyDigest, 'topStories' | 'missedStories' | 'briefing'> {
+  return {
+    topStories: transform(current.topStories, 'topStories'),
+    missedStories: transform(current.missedStories, 'missedStories'),
+    briefing: current.briefing
+      ? {
+          ...current.briefing,
+          topSignal: transform(current.briefing.topSignal, 'topSignal'),
+          worthYourTime: transform(
+            current.briefing.worthYourTime,
+            'worthYourTime',
+          ),
+          whatChanged: transform(current.briefing.whatChanged, 'whatChanged'),
+        }
+      : current.briefing,
+  };
 }
 
 function baseInclusionCounts(current: WeeklyDigest): DigestInclusionCounts {
   return current.inclusionCounts
     ? { ...current.inclusionCounts }
     : { ...EMPTY_DIGEST_INCLUSION_COUNTS };
+}
+
+function resolveStatusCountsFromTransition(
+  current: WeeklyDigest,
+  prevCounts: DigestInclusionCounts,
+  nextAllArticles: readonly DigestArticle[],
+  canRecount: boolean,
+  targetBefore: DigestArticle,
+  targetAfter: DigestArticle | null,
+): ArticleStatusCounts {
+  if (canRecount) {
+    return countArticles(nextAllArticles);
+  }
+
+  const prevRead = prevCounts.read ?? 0;
+  const prevUnread = prevCounts.unread ?? current.unreadArticles;
+  const prevSaved = prevCounts.saved ?? current.savedArticles;
+  const prevHiddenRead = prevCounts.hiddenRead ?? 0;
+
+  const wasRead = isTrue(targetBefore.read);
+  const wasSaved = isTrue(targetBefore.saved);
+  const wasHiddenRead = wasRead && isTrue(targetBefore.hidden);
+
+  if (!targetAfter) {
+    return {
+      read: Math.max(0, prevRead - (wasRead ? 1 : 0)),
+      unread: Math.max(0, prevUnread - (wasRead ? 0 : 1)),
+      saved: Math.max(0, prevSaved - (wasSaved ? 1 : 0)),
+      hiddenRead: Math.max(0, prevHiddenRead - (wasHiddenRead ? 1 : 0)),
+    };
+  }
+
+  const nowRead = isTrue(targetAfter.read);
+  const nowSaved = isTrue(targetAfter.saved);
+  const nowHiddenRead = nowRead && isTrue(targetAfter.hidden);
+
+  return {
+    read: Math.max(0, prevRead + (nowRead ? 1 : 0) - (wasRead ? 1 : 0)),
+    unread: Math.max(0, prevUnread + (nowRead ? 0 : 1) - (wasRead ? 0 : 1)),
+    saved: Math.max(0, prevSaved + (nowSaved ? 1 : 0) - (wasSaved ? 1 : 0)),
+    hiddenRead: Math.max(
+      0,
+      prevHiddenRead + (nowHiddenRead ? 1 : 0) - (wasHiddenRead ? 1 : 0),
+    ),
+  };
+}
+
+function resolveStatusCountsFromUndoDeltas(
+  current: WeeklyDigest,
+  prevCounts: DigestInclusionCounts,
+  nextAllArticles: readonly DigestArticle[],
+  canRecount: boolean,
+  deltas: DigestCountDeltas,
+): ArticleStatusCounts {
+  if (canRecount) {
+    return countArticles(nextAllArticles);
+  }
+
+  return {
+    read: Math.max(0, (prevCounts.read ?? 0) - deltas.read),
+    unread: Math.max(
+      0,
+      (prevCounts.unread ?? current.unreadArticles) - deltas.unread,
+    ),
+    saved: Math.max(
+      0,
+      (prevCounts.saved ?? current.savedArticles) - deltas.saved,
+    ),
+    hiddenRead: Math.max(0, (prevCounts.hiddenRead ?? 0) - deltas.hiddenRead),
+  };
+}
+
+function buildInclusionCounts(
+  prevCounts: DigestInclusionCounts,
+  statusCounts: ArticleStatusCounts,
+  totals?: {
+    eligibleArticles: number;
+    deduplicatedArticles: number;
+    duplicateArticles: number;
+  },
+): DigestInclusionCounts {
+  return {
+    ...prevCounts,
+    ...(totals ?? {}),
+    read: statusCounts.read,
+    unread: statusCounts.unread,
+    visibleUnread: statusCounts.unread,
+    saved: statusCounts.saved,
+    hiddenRead: statusCounts.hiddenRead,
+  };
+}
+
+function updateDigestActiveFeeds(
+  current: WeeklyDigest,
+  nextAllArticles: readonly DigestArticle[],
+  canDeriveFromArticles: boolean,
+  delta: DigestFeedDelta | null,
+): { activeFeeds: DigestActiveFeed[]; totalFeeds: number } {
+  if (canDeriveFromArticles) {
+    const fallbackTitles: Record<string, string> | undefined = delta?.feedId
+      ? Object.assign(Object.create(null) as Record<string, string>, {
+          [delta.feedId]: delta.title,
+        })
+      : undefined;
+    const activeFeeds = deriveDigestActiveFeeds(
+      nextAllArticles,
+      current.activeFeeds,
+      fallbackTitles,
+    );
+    return { activeFeeds, totalFeeds: activeFeeds.length };
+  }
+
+  if (delta && delta.feedId && delta.countDelta !== 0) {
+    return applyFeedDelta(
+      current.activeFeeds,
+      current.totalFeeds,
+      delta.feedId,
+      delta.title,
+      delta.countDelta,
+    );
+  }
+
+  return {
+    activeFeeds: current.activeFeeds,
+    totalFeeds: current.totalFeeds,
+  };
+}
+
+function applyInPlaceArticleUpdate(
+  current: WeeklyDigest,
+  articleId: string,
+  patchArticle: (article: DigestArticle) => DigestArticle,
+): WeeklyDigest {
+  const targetBefore = findDigestArticle(current, articleId);
+  if (!targetBefore) return current;
+
+  const patchItem = (item: DigestArticle): DigestArticle =>
+    item.id === articleId ? patchArticle(item) : item;
+
+  const bounded = isBoundedDigest(current);
+  const hasInAll = current.allArticles.some((item) => item.id === articleId);
+  const nextAllArticles = current.allArticles.map(patchItem);
+  const nextThemes = (current.themes || []).map((theme) => ({
+    ...theme,
+    articles: theme.articles.map(patchItem),
+  }));
+  const prevCounts = baseInclusionCounts(current);
+  const statusCounts = resolveStatusCountsFromTransition(
+    current,
+    prevCounts,
+    nextAllArticles,
+    !bounded && hasInAll,
+    targetBefore,
+    patchArticle(targetBefore),
+  );
+
+  return {
+    ...current,
+    unreadArticles: statusCounts.unread,
+    savedArticles: statusCounts.saved,
+    allArticles: nextAllArticles,
+    themes: nextThemes,
+    ...mapDigestStoryCollections(current, (stories) =>
+      patchMatchingStories(stories, articleId, patchArticle),
+    ),
+    inclusionCounts: buildInclusionCounts(prevCounts, statusCounts),
+  };
 }
 
 export function applyDigestTriage(
@@ -399,19 +620,13 @@ export function applyDigestTriage(
           : item,
       );
 
-  const updateStories = (
-    stories: readonly DigestStory[] | undefined,
-  ): DigestStory[] =>
+  const storyCollections = mapDigestStoryCollections(current, (stories) =>
     shouldRemove
       ? (stories || []).filter((story) => story.article.id !== articleId)
-      : (stories || []).map((story) =>
-          story.article.id === articleId
-            ? {
-                ...story,
-                article: patchDigestArticleForAction(story.article, action),
-              }
-            : story,
-        );
+      : patchMatchingStories(stories, articleId, (item) =>
+          patchDigestArticleForAction(item, action),
+        ),
+  );
 
   const themePlacements: DigestThemePlacement[] = [];
   const nextThemes: DigestTheme[] = [];
@@ -478,27 +693,15 @@ export function applyDigestTriage(
       }
     : null;
 
-  let nextActiveFeeds = current.activeFeeds;
-  let nextTotalFeeds = current.totalFeeds;
-  if (shouldRemove) {
-    if (!bounded && hasInAll) {
-      nextActiveFeeds = deriveDigestActiveFeeds(
-        nextAllArticles,
-        current.activeFeeds,
-      );
-      nextTotalFeeds = nextActiveFeeds.length;
-    } else if (targetBefore.feed_id) {
-      const updatedFeeds = applyFeedDelta(
-        current.activeFeeds,
-        current.totalFeeds,
-        targetBefore.feed_id,
-        feedTitle,
-        -1,
-      );
-      nextActiveFeeds = updatedFeeds.activeFeeds;
-      nextTotalFeeds = updatedFeeds.totalFeeds;
-    }
-  }
+  const { activeFeeds: nextActiveFeeds, totalFeeds: nextTotalFeeds } =
+    shouldRemove
+      ? updateDigestActiveFeeds(
+          current,
+          nextAllArticles,
+          !bounded && hasInAll,
+          feedDelta,
+        )
+      : { activeFeeds: current.activeFeeds, totalFeeds: current.totalFeeds };
 
   const prevCounts = baseInclusionCounts(current);
   const prevTotalArticles = current.totalArticles;
@@ -518,78 +721,31 @@ export function applyDigestTriage(
   const nextDeduplicated = Math.max(0, prevDeduplicated - removedCount);
   const nextDuplicate = Math.max(0, nextEligible - nextDeduplicated);
 
-  let readCount: number;
-  let unreadCount: number;
-  let savedCount: number;
-  let hiddenReadCount: number;
-
-  if (!bounded && hasInAll) {
-    const counted = countArticles(nextAllArticles);
-    readCount = counted.read;
-    unreadCount = counted.unread;
-    savedCount = counted.saved;
-    hiddenReadCount = counted.hiddenRead;
-  } else {
-    const wasRead = isTrue(targetBefore.read);
-    const wasSaved = isTrue(targetBefore.saved);
-    const wasHiddenRead = wasRead && isTrue(targetBefore.hidden);
-    if (shouldRemove) {
-      readCount = Math.max(0, prevRead - (wasRead ? 1 : 0));
-      unreadCount = Math.max(0, prevUnread - (wasRead ? 0 : 1));
-      savedCount = Math.max(0, prevSaved - (wasSaved ? 1 : 0));
-      hiddenReadCount = Math.max(0, prevHiddenRead - (wasHiddenRead ? 1 : 0));
-    } else {
-      const targetAfter = patchDigestArticleForAction(targetBefore, action);
-      const nowRead = isTrue(targetAfter.read);
-      const nowSaved = isTrue(targetAfter.saved);
-      const nowHiddenRead = nowRead && isTrue(targetAfter.hidden);
-      readCount = Math.max(0, prevRead + (nowRead ? 1 : 0) - (wasRead ? 1 : 0));
-      unreadCount = Math.max(
-        0,
-        prevUnread + (nowRead ? 0 : 1) - (wasRead ? 0 : 1),
-      );
-      savedCount = Math.max(
-        0,
-        prevSaved + (nowSaved ? 1 : 0) - (wasSaved ? 1 : 0),
-      );
-      hiddenReadCount = Math.max(
-        0,
-        prevHiddenRead + (nowHiddenRead ? 1 : 0) - (wasHiddenRead ? 1 : 0),
-      );
-    }
-  }
+  const statusCounts = resolveStatusCountsFromTransition(
+    current,
+    prevCounts,
+    nextAllArticles,
+    !bounded && hasInAll,
+    targetBefore,
+    shouldRemove ? null : patchDigestArticleForAction(targetBefore, action),
+  );
 
   const nextDigest: WeeklyDigest = {
     ...current,
     totalArticles: nextTotalArticles,
     totalFeeds: nextTotalFeeds,
-    unreadArticles: unreadCount,
-    savedArticles: savedCount,
+    unreadArticles: statusCounts.unread,
+    savedArticles: statusCounts.saved,
     deduplicatedArticles: nextDeduplicated,
     activeFeeds: nextActiveFeeds,
     allArticles: nextAllArticles,
-    topStories: updateStories(current.topStories),
-    missedStories: updateStories(current.missedStories),
+    ...storyCollections,
     themes: nextThemes,
-    briefing: current.briefing
-      ? {
-          ...current.briefing,
-          topSignal: updateStories(current.briefing.topSignal),
-          worthYourTime: updateStories(current.briefing.worthYourTime),
-          whatChanged: updateStories(current.briefing.whatChanged),
-        }
-      : current.briefing,
-    inclusionCounts: {
-      ...prevCounts,
+    inclusionCounts: buildInclusionCounts(prevCounts, statusCounts, {
       eligibleArticles: nextEligible,
-      read: readCount,
-      unread: unreadCount,
-      visibleUnread: unreadCount,
-      saved: savedCount,
-      hiddenRead: hiddenReadCount,
       deduplicatedArticles: nextDeduplicated,
       duplicateArticles: nextDuplicate,
-    },
+    }),
   };
 
   const undo: DigestTriageUndoRecord = {
@@ -610,10 +766,10 @@ export function applyDigestTriage(
       totalArticles: nextTotalArticles - prevTotalArticles,
       eligibleArticles: nextEligible - prevEligible,
       deduplicatedArticles: nextDeduplicated - prevDeduplicated,
-      read: readCount - prevRead,
-      unread: unreadCount - prevUnread,
-      saved: savedCount - prevSaved,
-      hiddenRead: hiddenReadCount - prevHiddenRead,
+      read: statusCounts.read - prevRead,
+      unread: statusCounts.unread - prevUnread,
+      saved: statusCounts.saved - prevSaved,
+      hiddenRead: statusCounts.hiddenRead - prevHiddenRead,
     },
   };
 
@@ -627,105 +783,11 @@ export function undoDigestTriage(
   if (!matchesDigestBriefingIdentity(current, undo.briefingIdentity)) {
     return current;
   }
-  const prevCounts = baseInclusionCounts(current);
-  const bounded = isBoundedDigest(current);
 
   if (!undo.removed) {
-    const currentArticle = findDigestArticle(current, undo.articleId);
-    if (!currentArticle) return current;
-
-    const patchRevert = (item: DigestArticle): DigestArticle =>
-      item.id === undo.articleId
-        ? revertDigestArticleForAction(item, undo.previousArticle, undo.action)
-        : item;
-
-    const patchStories = (
-      stories: readonly DigestStory[] | undefined,
-    ): DigestStory[] =>
-      (stories || []).map((story) =>
-        story.article.id === undo.articleId
-          ? { ...story, article: patchRevert(story.article) }
-          : story,
-      );
-
-    const hasInAll = current.allArticles.some(
-      (item) => item.id === undo.articleId,
+    return applyInPlaceArticleUpdate(current, undo.articleId, (item) =>
+      revertDigestArticleForAction(item, undo.previousArticle, undo.action),
     );
-    const nextAllArticles = current.allArticles.map(patchRevert);
-    const nextThemes = (current.themes || []).map((theme) => ({
-      ...theme,
-      articles: theme.articles.map(patchRevert),
-    }));
-
-    let readCount: number;
-    let unreadCount: number;
-    let savedCount: number;
-    let hiddenReadCount: number;
-
-    if (!bounded && hasInAll) {
-      const counted = countArticles(nextAllArticles);
-      readCount = counted.read;
-      unreadCount = counted.unread;
-      savedCount = counted.saved;
-      hiddenReadCount = counted.hiddenRead;
-    } else {
-      const revertedArticle = patchRevert(currentArticle);
-      const wasRead = isTrue(currentArticle.read);
-      const nowRead = isTrue(revertedArticle.read);
-      const wasSaved = isTrue(currentArticle.saved);
-      const nowSaved = isTrue(revertedArticle.saved);
-      const wasHiddenRead = wasRead && isTrue(currentArticle.hidden);
-      const nowHiddenRead = nowRead && isTrue(revertedArticle.hidden);
-
-      readCount = Math.max(
-        0,
-        (prevCounts.read ?? 0) + (nowRead ? 1 : 0) - (wasRead ? 1 : 0),
-      );
-      unreadCount = Math.max(
-        0,
-        (prevCounts.unread ?? current.unreadArticles) +
-          (nowRead ? 0 : 1) -
-          (wasRead ? 0 : 1),
-      );
-      savedCount = Math.max(
-        0,
-        (prevCounts.saved ?? current.savedArticles) +
-          (nowSaved ? 1 : 0) -
-          (wasSaved ? 1 : 0),
-      );
-      hiddenReadCount = Math.max(
-        0,
-        (prevCounts.hiddenRead ?? 0) +
-          (nowHiddenRead ? 1 : 0) -
-          (wasHiddenRead ? 1 : 0),
-      );
-    }
-
-    return {
-      ...current,
-      unreadArticles: unreadCount,
-      savedArticles: savedCount,
-      allArticles: nextAllArticles,
-      topStories: patchStories(current.topStories),
-      missedStories: patchStories(current.missedStories),
-      themes: nextThemes,
-      briefing: current.briefing
-        ? {
-            ...current.briefing,
-            topSignal: patchStories(current.briefing.topSignal),
-            worthYourTime: patchStories(current.briefing.worthYourTime),
-            whatChanged: patchStories(current.briefing.whatChanged),
-          }
-        : current.briefing,
-      inclusionCounts: {
-        ...prevCounts,
-        read: readCount,
-        unread: unreadCount,
-        visibleUnread: unreadCount,
-        saved: savedCount,
-        hiddenRead: hiddenReadCount,
-      },
-    };
   }
 
   // Removal undo: guard against duplicate re-insertion
@@ -733,13 +795,16 @@ export function undoDigestTriage(
     return current;
   }
 
+  const prevCounts = baseInclusionCounts(current);
+  const bounded = isBoundedDigest(current);
+
   const nextAllArticles = [...current.allArticles];
   if (undo.allArticlesIndex >= 0) {
-    const insertAt = Math.max(
-      0,
-      Math.min(undo.allArticlesIndex, nextAllArticles.length),
+    insertAtClampedIndex(
+      nextAllArticles,
+      undo.allArticlesIndex,
+      cloneArticle(undo.previousArticle),
     );
-    nextAllArticles.splice(insertAt, 0, cloneArticle(undo.previousArticle));
   }
 
   const nextThemes = (current.themes || []).map((theme) => ({
@@ -755,22 +820,14 @@ export function undoDigestTriage(
       if (
         !existingTheme.articles.some((item) => item.id === placement.article.id)
       ) {
-        const insertAt = Math.max(
-          0,
-          Math.min(placement.articleIndex, existingTheme.articles.length),
-        );
-        existingTheme.articles.splice(
-          insertAt,
-          0,
+        insertAtClampedIndex(
+          existingTheme.articles,
+          placement.articleIndex,
           cloneArticle(placement.article),
         );
       }
     } else {
-      const insertThemeAt = Math.max(
-        0,
-        Math.min(placement.themeIndex, nextThemes.length),
-      );
-      nextThemes.splice(insertThemeAt, 0, {
+      insertAtClampedIndex(nextThemes, placement.themeIndex, {
         name: placement.themeName,
         summary: placement.themeSummary,
         articles: [cloneArticle(placement.article)],
@@ -778,30 +835,15 @@ export function undoDigestTriage(
     }
   }
 
-  let nextActiveFeeds = current.activeFeeds;
-  let nextTotalFeeds = current.totalFeeds;
-  if (!bounded && undo.allArticlesIndex >= 0) {
-    const fallbackTitles: Record<string, string> = Object.create(null);
-    if (undo.feedDelta?.feedId) {
-      fallbackTitles[undo.feedDelta.feedId] = undo.feedDelta.title;
-    }
-    nextActiveFeeds = deriveDigestActiveFeeds(
+  const { activeFeeds: nextActiveFeeds, totalFeeds: nextTotalFeeds } =
+    updateDigestActiveFeeds(
+      current,
       nextAllArticles,
-      current.activeFeeds,
-      fallbackTitles,
+      !bounded && undo.allArticlesIndex >= 0,
+      undo.feedDelta
+        ? { ...undo.feedDelta, countDelta: -undo.feedDelta.countDelta }
+        : null,
     );
-    nextTotalFeeds = nextActiveFeeds.length;
-  } else if (undo.feedDelta && undo.feedDelta.countDelta !== 0) {
-    const updatedFeeds = applyFeedDelta(
-      current.activeFeeds,
-      current.totalFeeds,
-      undo.feedDelta.feedId,
-      undo.feedDelta.title,
-      -undo.feedDelta.countDelta,
-    );
-    nextActiveFeeds = updatedFeeds.activeFeeds;
-    nextTotalFeeds = updatedFeeds.totalFeeds;
-  }
 
   const nextTotalArticles = Math.max(
     0,
@@ -820,84 +862,32 @@ export function undoDigestTriage(
   );
   const nextDuplicate = Math.max(0, nextEligible - nextDeduplicated);
 
-  let readCount: number;
-  let unreadCount: number;
-  let savedCount: number;
-  let hiddenReadCount: number;
-
-  if (!bounded && undo.allArticlesIndex >= 0) {
-    const counted = countArticles(nextAllArticles);
-    readCount = counted.read;
-    unreadCount = counted.unread;
-    savedCount = counted.saved;
-    hiddenReadCount = counted.hiddenRead;
-  } else {
-    readCount = Math.max(0, (prevCounts.read ?? 0) - undo.countDeltas.read);
-    unreadCount = Math.max(
-      0,
-      (prevCounts.unread ?? current.unreadArticles) - undo.countDeltas.unread,
-    );
-    savedCount = Math.max(
-      0,
-      (prevCounts.saved ?? current.savedArticles) - undo.countDeltas.saved,
-    );
-    hiddenReadCount = Math.max(
-      0,
-      (prevCounts.hiddenRead ?? 0) - undo.countDeltas.hiddenRead,
-    );
-  }
+  const statusCounts = resolveStatusCountsFromUndoDeltas(
+    current,
+    prevCounts,
+    nextAllArticles,
+    !bounded && undo.allArticlesIndex >= 0,
+    undo.countDeltas,
+  );
 
   return {
     ...current,
     totalArticles: nextTotalArticles,
     totalFeeds: nextTotalFeeds,
-    unreadArticles: unreadCount,
-    savedArticles: savedCount,
+    unreadArticles: statusCounts.unread,
+    savedArticles: statusCounts.saved,
     deduplicatedArticles: nextDeduplicated,
     activeFeeds: nextActiveFeeds,
     allArticles: nextAllArticles,
-    topStories: reinsertStories(
-      current.topStories,
-      undo.topStories,
-      undo.articleId,
-    ),
-    missedStories: reinsertStories(
-      current.missedStories,
-      undo.missedStories,
-      undo.articleId,
+    ...mapDigestStoryCollections(current, (stories, key) =>
+      reinsertStories(stories, undo[key], undo.articleId),
     ),
     themes: nextThemes,
-    briefing: current.briefing
-      ? {
-          ...current.briefing,
-          topSignal: reinsertStories(
-            current.briefing.topSignal,
-            undo.topSignal,
-            undo.articleId,
-          ),
-          worthYourTime: reinsertStories(
-            current.briefing.worthYourTime,
-            undo.worthYourTime,
-            undo.articleId,
-          ),
-          whatChanged: reinsertStories(
-            current.briefing.whatChanged,
-            undo.whatChanged,
-            undo.articleId,
-          ),
-        }
-      : current.briefing,
-    inclusionCounts: {
-      ...prevCounts,
+    inclusionCounts: buildInclusionCounts(prevCounts, statusCounts, {
       eligibleArticles: nextEligible,
-      read: readCount,
-      unread: unreadCount,
-      visibleUnread: unreadCount,
-      saved: savedCount,
-      hiddenRead: hiddenReadCount,
       deduplicatedArticles: nextDeduplicated,
       duplicateArticles: nextDuplicate,
-    },
+    }),
   };
 }
 
@@ -919,116 +909,34 @@ export function applyOfflineArticleUpdateToDigest(
     return applyDigestTriage(current, updated.id, 'hide').digest;
   }
 
-  const targetBefore = findDigestArticle(current, updated.id);
-  if (!targetBefore) return current;
+  return applyInPlaceArticleUpdate(current, updated.id, (item) => ({
+    ...item,
+    read: updated.read === undefined ? item.read : updated.read ? 1 : 0,
+    saved: updated.saved === undefined ? item.saved : updated.saved ? 1 : 0,
+    hidden: updated.hidden === undefined ? item.hidden : updated.hidden ? 1 : 0,
+    thumbs_up:
+      updated.thumbs_up === undefined
+        ? item.thumbs_up
+        : updated.thumbs_up
+          ? 1
+          : 0,
+    thumbs_down:
+      updated.thumbs_down === undefined
+        ? item.thumbs_down
+        : updated.thumbs_down
+          ? 1
+          : 0,
+  }));
+}
 
-  const patchItem = (item: DigestArticle): DigestArticle => {
-    if (item.id !== updated.id) return item;
-    return {
-      ...item,
-      read: updated.read === undefined ? item.read : updated.read ? 1 : 0,
-      saved: updated.saved === undefined ? item.saved : updated.saved ? 1 : 0,
-      hidden:
-        updated.hidden === undefined ? item.hidden : updated.hidden ? 1 : 0,
-      thumbs_up:
-        updated.thumbs_up === undefined
-          ? item.thumbs_up
-          : updated.thumbs_up
-            ? 1
-            : 0,
-      thumbs_down:
-        updated.thumbs_down === undefined
-          ? item.thumbs_down
-          : updated.thumbs_down
-            ? 1
-            : 0,
-    };
-  };
-
-  const patchStories = (
-    stories: readonly DigestStory[] | undefined,
-  ): DigestStory[] =>
-    (stories || []).map((story) =>
-      story.article.id === updated.id
-        ? { ...story, article: patchItem(story.article) }
-        : story,
-    );
-
-  const bounded = isBoundedDigest(current);
-  const hasInAll = current.allArticles.some((item) => item.id === updated.id);
-  const nextAllArticles = current.allArticles.map(patchItem);
-  const prevCounts = baseInclusionCounts(current);
-
-  let readCount: number;
-  let unreadCount: number;
-  let savedCount: number;
-  let hiddenReadCount: number;
-
-  if (!bounded && hasInAll) {
-    const counted = countArticles(nextAllArticles);
-    readCount = counted.read;
-    unreadCount = counted.unread;
-    savedCount = counted.saved;
-    hiddenReadCount = counted.hiddenRead;
-  } else {
-    const targetAfter = patchItem(targetBefore);
-    const wasRead = isTrue(targetBefore.read);
-    const nowRead = isTrue(targetAfter.read);
-    const wasSaved = isTrue(targetBefore.saved);
-    const nowSaved = isTrue(targetAfter.saved);
-    const wasHiddenRead = wasRead && isTrue(targetBefore.hidden);
-    const nowHiddenRead = nowRead && isTrue(targetAfter.hidden);
-
-    readCount = Math.max(
-      0,
-      (prevCounts.read ?? 0) + (nowRead ? 1 : 0) - (wasRead ? 1 : 0),
-    );
-    unreadCount = Math.max(
-      0,
-      (prevCounts.unread ?? current.unreadArticles) +
-        (nowRead ? 0 : 1) -
-        (wasRead ? 0 : 1),
-    );
-    savedCount = Math.max(
-      0,
-      (prevCounts.saved ?? current.savedArticles) +
-        (nowSaved ? 1 : 0) -
-        (wasSaved ? 1 : 0),
-    );
-    hiddenReadCount = Math.max(
-      0,
-      (prevCounts.hiddenRead ?? 0) +
-        (nowHiddenRead ? 1 : 0) -
-        (wasHiddenRead ? 1 : 0),
-    );
-  }
-
-  return {
-    ...current,
-    unreadArticles: unreadCount,
-    savedArticles: savedCount,
-    allArticles: nextAllArticles,
-    topStories: patchStories(current.topStories),
-    missedStories: patchStories(current.missedStories),
-    themes: (current.themes || []).map((theme) => ({
-      ...theme,
-      articles: theme.articles.map(patchItem),
-    })),
-    briefing: current.briefing
-      ? {
-          ...current.briefing,
-          topSignal: patchStories(current.briefing.topSignal),
-          worthYourTime: patchStories(current.briefing.worthYourTime),
-          whatChanged: patchStories(current.briefing.whatChanged),
-        }
-      : current.briefing,
-    inclusionCounts: {
-      ...prevCounts,
-      read: readCount,
-      unread: unreadCount,
-      visibleUnread: unreadCount,
-      saved: savedCount,
-      hiddenRead: hiddenReadCount,
-    },
-  };
+export function applyOptimisticDigestOpen(
+  current: WeeklyDigest,
+  articleId: string,
+  willAutoHide: boolean,
+): WeeklyDigest {
+  return applyInPlaceArticleUpdate(current, articleId, (item) => ({
+    ...item,
+    read: 1,
+    ...(willAutoHide ? { hidden: 1 } : {}),
+  }));
 }
