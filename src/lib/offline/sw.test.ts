@@ -1135,4 +1135,22 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
     });
     expect('readingCheckpoint' in withoutCheckpointData).toBe(false);
   });
+
+  it('registers feed-me-maybe-article-images-v1 with maxEntries 150, 30-day maxAgeSeconds, and purgeOnQuotaError', () => {
+    const imageCacheConfig = workerMocks.cacheFirstConfigs.find(
+      (config) => config.cacheName === 'feed-me-maybe-article-images-v1',
+    );
+    expect(imageCacheConfig).toBeDefined();
+    const plugins = imageCacheConfig?.plugins as Array<{
+      options?: Record<string, unknown>;
+    }>;
+    const expirationPlugin = plugins.find(
+      (plugin) => plugin.options && 'maxEntries' in plugin.options,
+    );
+    expect(expirationPlugin?.options).toEqual({
+      maxEntries: 150,
+      maxAgeSeconds: 30 * 24 * 60 * 60,
+      purgeOnQuotaError: true,
+    });
+  });
 });

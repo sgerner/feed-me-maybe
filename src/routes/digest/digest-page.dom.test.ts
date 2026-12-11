@@ -22,6 +22,7 @@ import {
   persistOfflineGlobalSettings,
 } from '#lib/offline/store.ts';
 import { getToasts, removeToast } from '#lib/stores/toast.svelte.ts';
+import { OFFLINE_STORAGE_FULL_TOAST_MESSAGE } from '#lib/client/triage.ts';
 import {
   SHORTCUT_SHELL_CONTEXT_KEY,
   type ShortcutKeyEvent,
@@ -144,12 +145,16 @@ vi.mock('#lib/offline/db.ts', async (importOriginal) => {
       sequenceKey: string,
       nextSequence: number,
     ) => {
-      const map = getBridge().stores.get('outbox');
+      const bridge = getBridge();
+      if (bridge.outboxWriteError) {
+        throw bridge.outboxWriteError;
+      }
+      const map = bridge.stores.get('outbox');
       if (map) {
         for (const key of removed) map.delete(key);
         for (const record of records) map.set(keyFor(record), record);
       }
-      getBridge().meta.set(sequenceKey, nextSequence);
+      bridge.meta.set(sequenceKey, nextSequence);
     },
     settleOutboxReplay: async (
       updated: Array<Record<string, unknown> & { id: string }>,
@@ -206,6 +211,7 @@ interface ClientBundleModule {
 interface MemoryOfflineDb {
   stores: Map<string, Map<string, unknown>>;
   meta: Map<string, string | number>;
+  outboxWriteError: Error | null;
   reset: () => void;
 }
 
@@ -264,14 +270,17 @@ function createMemoryOfflineDb(): MemoryOfflineDb {
     ['outbox', new Map()],
   ]);
   const meta = new Map<string, string | number>();
-  return {
+  const db: MemoryOfflineDb = {
     stores,
     meta,
+    outboxWriteError: null,
     reset() {
       for (const map of stores.values()) map.clear();
       meta.clear();
+      db.outboxWriteError = null;
     },
   };
+  return db;
 }
 
 function createMemoryStorage(): Storage {
@@ -5625,5 +5634,868 @@ describe('Calm Daily Briefing consolidated client controls, snapshots, offline b
     assertAllVisibleLabelsMatchAccessibleNames(ctx.target);
 
     await ctx.unmountPage();
+  });
+
+  it('ignores in-memory undo and cacheDigest writes after switching windows while reconciling IndexedDB', async () => {
+    const storyA = makeDigestArticle(
+      'art-7d-a',
+      'feed-beta',
+      'Beta Policy',
+      'Seven-Day Policy Brief',
+      90,
+    );
+    const storyB = makeDigestArticle(
+      'art-7d-b',
+      'feed-alpha',
+      'Alpha Systems',
+      'Seven-Day Grid Update',
+      85,
+    );
+    const story1d = makeDigestArticle(
+      'art-1d-c',
+      'feed-gamma',
+      'Gamma Research',
+      'One-Day Quantum Breakthrough',
+      92,
+    );
+
+    const sevenDayFixture = makeBriefingFixture({
+      windowDays: 7,
+      totalArticles: 2,
+      totalFeeds: 2,
+      unreadArticles: 2,
+      savedArticles: 0,
+      deduplicatedArticles: 2,
+      activeFeeds: [
+        { feedId: 'feed-alpha', title: 'Alpha Systems', count: 1 },
+        { feedId: 'feed-beta', title: 'Beta Policy', count: 1 },
+      ],
+      allArticles: [storyA, storyB],
+      themes: [
+        {
+          name: 'Policy Briefs',
+          summary: 'Regulatory filings',
+          articles: [storyA],
+        },
+      ],
+      topStories: [],
+      missedStories: [],
+      briefing: {
+        headline: 'Past 7 Days Briefing',
+        summary: 'Weekly summary',
+        topSignal: [
+          {
+            article: storyA,
+            reason: 'Policy update',
+            status: 'new',
+            sourceCount: 1,
+            relatedArticleIds: ['art-7d-a'],
+          },
+          {
+            article: storyB,
+            reason: 'Grid update',
+            status: 'ongoing',
+            sourceCount: 1,
+            relatedArticleIds: ['art-7d-b'],
+          },
+        ],
+        worthYourTime: [],
+        whatChanged: [],
+        uncertainty: [],
+      },
+      inclusionCounts: {
+        ...EMPTY_DIGEST_INCLUSION_COUNTS,
+        windowArticles: 2,
+        eligibleArticles: 2,
+        read: 0,
+        unread: 2,
+        visibleUnread: 2,
+        saved: 0,
+        deduplicatedArticles: 2,
+      },
+    });
+
+    const oneDayFixture = makeBriefingFixture({
+      windowDays: 1,
+      totalArticles: 1,
+      totalFeeds: 1,
+      unreadArticles: 1,
+      savedArticles: 0,
+      deduplicatedArticles: 1,
+      activeFeeds: [
+        { feedId: 'feed-gamma', title: 'Gamma Research', count: 1 },
+      ],
+      allArticles: [story1d],
+      themes: [
+        {
+          name: 'Quantum Research',
+          summary: 'Lab milestones',
+          articles: [story1d],
+        },
+      ],
+      topStories: [],
+      missedStories: [],
+      briefing: {
+        headline: 'Past 24 Hours Briefing',
+        summary: 'Daily summary',
+        topSignal: [
+          {
+            article: story1d,
+            reason: 'Quantum milestone',
+            status: 'new',
+            sourceCount: 1,
+            relatedArticleIds: ['art-1d-c'],
+          },
+        ],
+        worthYourTime: [],
+        whatChanged: [],
+        uncertainty: [],
+      },
+      inclusionCounts: {
+        ...EMPTY_DIGEST_INCLUSION_COUNTS,
+        windowArticles: 1,
+        eligibleArticles: 1,
+        read: 0,
+        unread: 1,
+        visibleUnread: 1,
+        saved: 0,
+        deduplicatedArticles: 1,
+      },
+    });
+
+    const ctx = await mountDigestPage(async (url) => {
+      if (url.pathname === '/api/digest') {
+        const days = Number(url.searchParams.get('days') || '7');
+        return Response.json(days === 1 ? oneDayFixture : sevenDayFixture);
+      }
+      if (url.pathname === '/api/article-state') {
+        return Response.json({
+          operationId: 'op-cross-window',
+          changes: [{ changed: true }],
+        });
+      }
+      if (url.pathname === '/api/article-state/undo') {
+        return Response.json({ restoredArticleIds: ['art-7d-a'] });
+      }
+      return Response.json({ ok: true });
+    });
+    await ctx.flushUi();
+
+    // Hide storyA on Past 7 days -> generates an Undo toast
+    const cardA = ctx.target.querySelector(
+      'section[aria-labelledby="start-here"] article[data-article-id="art-7d-a"]',
+    ) as HTMLElement;
+    const hideBtnA = Array.from(
+      cardA.querySelectorAll<HTMLButtonElement>('button'),
+    ).find((btn) =>
+      (btn.getAttribute('aria-label') || btn.textContent || '')
+        .toLowerCase()
+        .includes('hide'),
+    );
+    expect(hideBtnA).toBeDefined();
+    ctx.activateButton(hideBtnA!);
+    await ctx.flushUi();
+
+    const undoToast = ctx.mod
+      .getToasts()
+      .find((t) => t.action?.label === 'Undo');
+    expect(undoToast).toBeDefined();
+
+    // Switch window to Past 24 hours before clicking Undo
+    const windowSelect = ctx.target.querySelector(
+      '#briefing-window',
+    ) as HTMLSelectElement;
+    windowSelect.value = '1';
+    windowSelect.dispatchEvent(
+      new ctx.target.ownerDocument.defaultView!.Event('change', {
+        bubbles: true,
+      }),
+    );
+    await ctx.flushUi();
+
+    expect(ctx.target.textContent).toContain('One-Day Quantum Breakthrough');
+    expect(ctx.target.textContent).not.toContain('Seven-Day Policy Brief');
+
+    // Trigger Undo from the earlier Past 7 days toast
+    await undoToast!.action!.run();
+    await ctx.flushUi();
+
+    // Active Past 24 hours view must remain intact (no spliced 7d story or theme)
+    expect(ctx.target.textContent).toContain('One-Day Quantum Breakthrough');
+    expect(ctx.target.textContent).not.toContain('Seven-Day Policy Brief');
+    expect(ctx.target.textContent).not.toContain('Policy Briefs');
+
+    // IndexedDB cache for Past 24 hours must remain unpolluted
+    const cachedDigests = (await ctx.mod.getCachedDigests('reader')) as Array<{
+      id: string;
+      payload: {
+        allArticles: Array<{ id: string }>;
+        themes?: Array<{ name: string }>;
+      };
+    }>;
+    const cached1d = cachedDigests.find((d) => d.id === 'briefing-1')?.payload;
+    expect(cached1d?.allArticles.map((a) => a.id)).toEqual(['art-1d-c']);
+    expect(cached1d?.themes?.map((t) => t.name)).toEqual(['Quantum Research']);
+
+    // Reverted article snapshot must still be written to IndexedDB articles store
+    const cachedArticles = await getCachedArticles('reader');
+    const revertedArt = cachedArticles.find((a) => a.id === 'art-7d-a');
+    expect(revertedArt).toBeDefined();
+    expect(revertedArt?.hidden).toBe(false);
+
+    await ctx.unmountPage();
+  });
+
+  it('skips failure rollback and focus restoration when an in-flight triage request fails after switching scopes', async () => {
+    const storyGlobal: DigestArticle = {
+      ...makeDigestArticle(
+        'art-global-1',
+        'feed-policy',
+        'Grid Policy Dispatch',
+        'Global Policy Story',
+        90,
+      ),
+      feed_category: 'Policy',
+    };
+    const storyGlobal2: DigestArticle = {
+      ...makeDigestArticle(
+        'art-global-2',
+        'feed-policy',
+        'Grid Policy Dispatch',
+        'Second Policy Story',
+        85,
+      ),
+      feed_category: 'Policy',
+    };
+    const storyEng: DigestArticle = {
+      ...makeDigestArticle(
+        'art-eng-1',
+        'feed-eng-1',
+        'Systems Journal',
+        'Engineering Scoped Story',
+        93,
+      ),
+      feed_category: 'Engineering',
+    };
+
+    const globalFixture = makeBriefingFixture({
+      windowDays: 7,
+      totalArticles: 2,
+      totalFeeds: 1,
+      unreadArticles: 2,
+      savedArticles: 0,
+      deduplicatedArticles: 2,
+      activeFeeds: [
+        { feedId: 'feed-policy', title: 'Grid Policy Dispatch', count: 2 },
+      ],
+      allArticles: [storyGlobal, storyGlobal2],
+      themes: [
+        {
+          name: 'Policy Theme',
+          summary: 'Policy updates',
+          articles: [storyGlobal, storyGlobal2],
+        },
+      ],
+      topStories: [],
+      missedStories: [],
+      briefing: {
+        headline: 'Global Briefing',
+        summary: 'All feeds',
+        topSignal: [
+          {
+            article: storyGlobal,
+            reason: 'Policy lead',
+            status: 'new',
+            sourceCount: 1,
+            relatedArticleIds: ['art-global-1'],
+          },
+          {
+            article: storyGlobal2,
+            reason: 'Policy follow-up',
+            status: 'ongoing',
+            sourceCount: 1,
+            relatedArticleIds: ['art-global-2'],
+          },
+        ],
+        worthYourTime: [],
+        whatChanged: [],
+        uncertainty: [],
+      },
+      inclusionCounts: {
+        ...EMPTY_DIGEST_INCLUSION_COUNTS,
+        windowArticles: 2,
+        eligibleArticles: 2,
+        read: 0,
+        unread: 2,
+        visibleUnread: 2,
+        saved: 0,
+        deduplicatedArticles: 2,
+      },
+    });
+
+    const engFixture = makeBriefingFixture({
+      windowDays: 7,
+      category: 'Engineering',
+      totalArticles: 1,
+      totalFeeds: 1,
+      unreadArticles: 1,
+      savedArticles: 0,
+      deduplicatedArticles: 1,
+      activeFeeds: [
+        { feedId: 'feed-eng-1', title: 'Systems Journal', count: 1 },
+      ],
+      allArticles: [storyEng],
+      themes: [
+        {
+          name: 'Engineering Theme',
+          summary: 'Systems notes',
+          articles: [storyEng],
+        },
+      ],
+      topStories: [],
+      missedStories: [],
+      briefing: {
+        headline: 'Engineering Briefing',
+        summary: 'Engineering scope',
+        topSignal: [
+          {
+            article: storyEng,
+            reason: 'Systems lead',
+            status: 'new',
+            sourceCount: 1,
+            relatedArticleIds: ['art-eng-1'],
+          },
+        ],
+        worthYourTime: [],
+        whatChanged: [],
+        uncertainty: [],
+      },
+      inclusionCounts: {
+        ...EMPTY_DIGEST_INCLUSION_COUNTS,
+        windowArticles: 1,
+        eligibleArticles: 1,
+        read: 0,
+        unread: 1,
+        visibleUnread: 1,
+        saved: 0,
+        deduplicatedArticles: 1,
+      },
+    });
+
+    let resolveArticleState!: (res: Response) => void;
+    const pendingArticleState = new Promise<Response>((resolve) => {
+      resolveArticleState = resolve;
+    });
+
+    const ctx = await mountDigestPage(
+      async (url) => {
+        if (url.pathname === '/api/digest') {
+          return Response.json(
+            url.searchParams.get('category') === 'Engineering'
+              ? engFixture
+              : globalFixture,
+          );
+        }
+        if (url.pathname === '/api/article-state') {
+          return pendingArticleState;
+        }
+        return Response.json({ ok: true });
+      },
+      {
+        pageData: {
+          userId: 'reader',
+          feedCategories: ['Engineering', 'Policy'],
+          feeds: [
+            {
+              id: 'feed-eng-1',
+              title: 'Systems Journal',
+              category: 'Engineering',
+            },
+            {
+              id: 'feed-policy',
+              title: 'Grid Policy Dispatch',
+              category: 'Policy',
+            },
+          ],
+        },
+      },
+    );
+    await ctx.flushUi();
+
+    // Focus storyGlobal's card and start hiding it (request remains in-flight)
+    const cardGlobal = ctx.target.querySelector(
+      'section[aria-labelledby="start-here"] article[data-article-id="art-global-1"]',
+    ) as HTMLElement;
+    const primaryGlobalLink = cardGlobal.querySelector(
+      '[data-digest-primary-link]',
+    ) as HTMLElement;
+    primaryGlobalLink.focus();
+
+    const hideBtnGlobal = Array.from(
+      cardGlobal.querySelectorAll<HTMLButtonElement>('button'),
+    ).find((btn) =>
+      (btn.getAttribute('aria-label') || btn.textContent || '')
+        .toLowerCase()
+        .includes('hide'),
+    );
+    expect(hideBtnGlobal).toBeDefined();
+    ctx.activateButton(hideBtnGlobal!);
+    await ctx.flushUi();
+
+    // Switch scope to Category: Engineering while the hide request is still in-flight
+    const scopeSelect = ctx.target.querySelector(
+      '#briefing-scope',
+    ) as HTMLSelectElement;
+    scopeSelect.value = 'category:Engineering';
+    scopeSelect.dispatchEvent(
+      new ctx.target.ownerDocument.defaultView!.Event('change', {
+        bubbles: true,
+      }),
+    );
+    await ctx.flushUi();
+
+    const engLink = ctx.target.querySelector(
+      'section[aria-labelledby="start-here"] article[data-article-id="art-eng-1"] [data-digest-primary-link]',
+    ) as HTMLElement;
+    expect(engLink).not.toBeNull();
+    engLink.focus();
+    expect(ctx.target.ownerDocument.activeElement).toBe(engLink);
+
+    // Fail the in-flight triage request from the previous view with a non-transient error
+    resolveArticleState(new Response(null, { status: 400 }));
+    await ctx.flushUi();
+
+    // Engineering view must NOT contain the rolled-back global story and must retain focus
+    expect(ctx.target.textContent).toContain('Engineering Scoped Story');
+    expect(ctx.target.textContent).not.toContain('Global Policy Story');
+    expect(ctx.target.ownerDocument.activeElement).toBe(engLink);
+    expect(ctx.mod.getToasts().some((t) => t.message === 'Action failed')).toBe(
+      true,
+    );
+
+    await ctx.unmountPage();
+  });
+
+  it('skips writing a scoped cache record on offline triage and undo inside a scoped offline fallback and keeps the banner visible across offline reloads', async () => {
+    const engStory1: DigestArticle = {
+      ...makeDigestArticle(
+        'art-eng-1',
+        'feed-eng-1',
+        'Systems Journal',
+        'Zero-copy SQLite WAL snapshots under load',
+        94,
+      ),
+      feed_category: 'Engineering',
+      read: 0,
+    };
+    const engStory2: DigestArticle = {
+      ...makeDigestArticle(
+        'art-eng-2',
+        'feed-eng-2',
+        'Compiler Weekly',
+        'Incremental Cranelift codegen pass',
+        88,
+      ),
+      feed_category: 'Engineering',
+      read: 0,
+    };
+    const policyStory: DigestArticle = {
+      ...makeDigestArticle(
+        'art-policy-1',
+        'feed-policy',
+        'Grid Policy Dispatch',
+        'Interconnection queue reform finalized',
+        91,
+      ),
+      feed_category: 'Policy',
+      read: 0,
+    };
+
+    const globalSevenDay = makeBriefingFixture({
+      windowDays: 7,
+      totalArticles: 3,
+      totalFeeds: 3,
+      unreadArticles: 3,
+      savedArticles: 0,
+      deduplicatedArticles: 3,
+      activeFeeds: [
+        { feedId: 'feed-eng-1', title: 'Systems Journal', count: 1 },
+        { feedId: 'feed-eng-2', title: 'Compiler Weekly', count: 1 },
+        { feedId: 'feed-policy', title: 'Grid Policy Dispatch', count: 1 },
+      ],
+      allArticles: [engStory1, engStory2, policyStory],
+      themes: [
+        {
+          name: 'Engineering Systems',
+          summary: 'Storage and compilers',
+          articles: [engStory1, engStory2],
+        },
+        {
+          name: 'Grid Policy',
+          summary: 'Interconnection rules',
+          articles: [policyStory],
+        },
+      ],
+      topStories: [],
+      missedStories: [],
+      briefing: {
+        headline: 'Global Weekly Briefing',
+        summary: 'All feeds cached',
+        topSignal: [
+          {
+            article: engStory1,
+            reason: 'WAL snapshots',
+            status: 'new',
+            sourceCount: 1,
+            relatedArticleIds: ['art-eng-1'],
+          },
+          {
+            article: engStory2,
+            reason: 'Cranelift pass',
+            status: 'ongoing',
+            sourceCount: 1,
+            relatedArticleIds: ['art-eng-2'],
+          },
+          {
+            article: policyStory,
+            reason: 'Grid reform',
+            status: 'new',
+            sourceCount: 1,
+            relatedArticleIds: ['art-policy-1'],
+          },
+        ],
+        worthYourTime: [],
+        whatChanged: [],
+        uncertainty: [],
+      },
+      inclusionCounts: {
+        ...EMPTY_DIGEST_INCLUSION_COUNTS,
+        windowArticles: 3,
+        eligibleArticles: 3,
+        read: 0,
+        unread: 3,
+        visibleUnread: 3,
+        saved: 0,
+        deduplicatedArticles: 3,
+      },
+    });
+
+    let isOffline = false;
+    const ctx = await mountDigestPage(
+      async () => {
+        if (isOffline) {
+          throw new TypeError('Failed to fetch');
+        }
+        return Response.json(globalSevenDay);
+      },
+      {
+        pageData: {
+          userId: 'reader',
+          feedCategories: ['Engineering', 'Policy'],
+          feeds: [
+            {
+              id: 'feed-eng-1',
+              title: 'Systems Journal',
+              category: 'Engineering',
+            },
+            {
+              id: 'feed-eng-2',
+              title: 'Compiler Weekly',
+              category: 'Engineering',
+            },
+            {
+              id: 'feed-policy',
+              title: 'Grid Policy Dispatch',
+              category: 'Policy',
+            },
+          ],
+        },
+      },
+    );
+    await ctx.flushUi();
+
+    // Go offline and switch to uncached Category: Engineering -> Scoped offline cache fallback
+    isOffline = true;
+    vi.stubGlobal('navigator', { onLine: false });
+    const scopeSelect = ctx.target.querySelector(
+      '#briefing-scope',
+    ) as HTMLSelectElement;
+    scopeSelect.value = 'category:Engineering';
+    scopeSelect.dispatchEvent(
+      new ctx.target.ownerDocument.defaultView!.Event('change', {
+        bubbles: true,
+      }),
+    );
+    await ctx.flushUi();
+
+    expect(
+      ctx.target.querySelector('[data-offline-banner]')?.textContent,
+    ).toContain('Scoped offline cache');
+    expect(
+      ctx.target
+        .querySelector('[data-offline-banner] button')
+        ?.textContent?.trim(),
+    ).toBe('All feeds');
+
+    // Mark engStory1 as read offline inside the scoped fallback
+    const cardEng1 = ctx.target.querySelector(
+      'section[aria-labelledby="start-here"] article[data-article-id="art-eng-1"]',
+    ) as HTMLElement;
+    const readBtnEng1 = Array.from(
+      cardEng1.querySelectorAll<HTMLButtonElement>('button'),
+    ).find((btn) =>
+      (btn.getAttribute('aria-label') || btn.textContent || '')
+        .toLowerCase()
+        .includes('read'),
+    );
+    expect(readBtnEng1).toBeDefined();
+    ctx.activateButton(readBtnEng1!);
+    await ctx.flushUi();
+
+    // Hide engStory2 offline -> verify offline undo also skips writing a scoped cache record
+    const cardEng2 = ctx.target.querySelector(
+      'section[aria-labelledby="start-here"] article[data-article-id="art-eng-2"]',
+    ) as HTMLElement;
+    const hideBtnEng2 = Array.from(
+      cardEng2.querySelectorAll<HTMLButtonElement>('button'),
+    ).find((btn) =>
+      (btn.getAttribute('aria-label') || btn.textContent || '')
+        .toLowerCase()
+        .includes('hide'),
+    );
+    expect(hideBtnEng2).toBeDefined();
+    ctx.activateButton(hideBtnEng2!);
+    await ctx.flushUi();
+
+    const offlineUndoToast = ctx.mod
+      .getToasts()
+      .find((t) => t.action?.label === 'Undo');
+    if (offlineUndoToast?.action) {
+      await offlineUndoToast.action.run();
+      await ctx.flushUi();
+    }
+
+    // No synthetic scoped cache record should exist in IndexedDB
+    const cachedDigests = (await ctx.mod.getCachedDigests('reader')) as Array<{
+      id: string;
+      payload: {
+        allArticles: Array<{ id: string; read?: number }>;
+      };
+    }>;
+    expect(
+      cachedDigests.find((d) => d.id === 'briefing-cat-Engineering-7'),
+    ).toBeUndefined();
+
+    // Global cached briefing must still be reconciled with engStory1's read state
+    const cachedGlobal = cachedDigests.find(
+      (d) => d.id === 'briefing-7',
+    )?.payload;
+    expect(
+      cachedGlobal?.allArticles.find((a) => a.id === 'art-eng-1')?.read,
+    ).toBe(1);
+
+    // Banner and reset button remain visible
+    expect(
+      ctx.target.querySelector('[data-offline-banner]')?.textContent,
+    ).toContain('Scoped offline cache');
+    expect(
+      ctx.target
+        .querySelector('[data-offline-banner] button')
+        ?.textContent?.trim(),
+    ).toBe('All feeds');
+
+    // Re-enter Category: Engineering while still offline (simulates offline reload)
+    const bannerResetBtn = ctx.target.querySelector(
+      '[data-offline-banner] button',
+    ) as HTMLButtonElement;
+    ctx.activateButton(bannerResetBtn);
+    await ctx.flushUi();
+
+    scopeSelect.value = 'category:Engineering';
+    scopeSelect.dispatchEvent(
+      new ctx.target.ownerDocument.defaultView!.Event('change', {
+        bubbles: true,
+      }),
+    );
+    await ctx.flushUi();
+
+    // Still uses scoped offline fallback banner + reset button and reflects reconciled read state
+    expect(
+      ctx.target.querySelector('[data-offline-banner]')?.textContent,
+    ).toContain('Scoped offline cache');
+    expect(
+      ctx.target
+        .querySelector('[data-offline-banner] button')
+        ?.textContent?.trim(),
+    ).toBe('All feeds');
+    const reloadedCardEng1 = ctx.target.querySelector(
+      'section[aria-labelledby="start-here"] article[data-article-id="art-eng-1"]',
+    ) as HTMLElement;
+    const reloadedReadBtn = Array.from(
+      reloadedCardEng1.querySelectorAll<HTMLButtonElement>('button'),
+    ).find((btn) =>
+      (btn.getAttribute('aria-label') || btn.textContent || '')
+        .toLowerCase()
+        .includes('read'),
+    );
+    expect(reloadedReadBtn?.getAttribute('aria-pressed')).toBe('true');
+
+    await ctx.unmountPage();
+  });
+
+  it('rolls back optimistic external open state and shows OFFLINE_STORAGE_FULL_TOAST_MESSAGE when outbox persistence hits QuotaExceededError', async () => {
+    const now = 1_700_000_000_000;
+    const targetStory = {
+      ...makeDigestArticle(
+        'art-quota-open',
+        'feed-alpha',
+        'Alpha Systems',
+        'Quota Open Briefing Story',
+        95,
+        now,
+      ),
+      feed_open_mode: 'tab' as const,
+      external_url: 'https://publisher.example/quota-open',
+    };
+    const otherStory = {
+      ...makeDigestArticle(
+        'art-quota-other',
+        'feed-beta',
+        'Beta Policy',
+        'Other Briefing Story',
+        88,
+        now - 1_000,
+      ),
+      feed_open_mode: 'tab' as const,
+      external_url: 'https://publisher.example/quota-other',
+    };
+
+    const briefing = makeBriefingFixture({
+      generatedAt: now,
+      windowDays: 7,
+      headline: 'Quota Open Rollback Briefing',
+      allArticles: [targetStory, otherStory],
+      themes: [
+        {
+          name: 'Systems',
+          summary: 'Systems summary.',
+          articles: [targetStory, otherStory],
+        },
+      ],
+      missedStories: [],
+      topStories: [],
+      briefing: {
+        headline: 'Quota Open Rollback Briefing',
+        summary: 'Quota open rollback test.',
+        topSignal: [
+          {
+            article: targetStory,
+            reason: 'Lead story.',
+            status: 'new',
+            sourceCount: 1,
+            relatedArticleIds: ['art-quota-open'],
+          },
+          {
+            article: otherStory,
+            reason: 'Second story.',
+            status: 'ongoing',
+            sourceCount: 1,
+            relatedArticleIds: ['art-quota-other'],
+          },
+        ],
+        worthYourTime: [],
+        whatChanged: [],
+        uncertainty: [],
+      },
+      inclusionCounts: {
+        ...EMPTY_DIGEST_INCLUSION_COUNTS,
+        windowArticles: 2,
+        eligibleArticles: 2,
+        read: 0,
+        unread: 2,
+        visibleUnread: 2,
+        saved: 0,
+        deduplicatedArticles: 2,
+      },
+    });
+
+    const fetchMock = vi.fn(async (url: URL, init?: RequestInit) => {
+      if (url.pathname === '/api/digest') {
+        return Response.json(briefing);
+      }
+      if (url.pathname === '/api/interactions' && init?.method === 'POST') {
+        throw new TypeError('Failed to fetch');
+      }
+      return Response.json({ ok: true });
+    });
+
+    const ctx = await mountDigestPage(fetchMock, {
+      pageData: {
+        globalSettings: {
+          articleOpenMode: 'tab',
+          hideOnOpen: true,
+        },
+      },
+    });
+    await ctx.flushUi();
+
+    try {
+      const targetCard = ctx.target.querySelector(
+        'section[aria-labelledby="start-here"] article[data-article-id="art-quota-open"]',
+      ) as HTMLElement;
+      expect(targetCard).not.toBeNull();
+      const findReadToggle = (card: HTMLElement) =>
+        Array.from(card.querySelectorAll<HTMLButtonElement>('button')).find(
+          (btn) =>
+            (btn.getAttribute('aria-label') || btn.textContent || '')
+              .toLowerCase()
+              .includes('read'),
+        ) ?? null;
+
+      const readToggleBefore = findReadToggle(targetCard);
+      expect(readToggleBefore).not.toBeNull();
+      expect(readToggleBefore?.getAttribute('aria-pressed')).toBe('false');
+      expect(ctx.target.textContent).toContain('Read 0');
+      expect(ctx.target.textContent).toContain('Unread 2');
+      expect(ctx.target.textContent).toContain('0 hidden read included');
+
+      memoryOfflineDb.outboxWriteError = new DOMException(
+        'Quota exceeded',
+        'QuotaExceededError',
+      );
+
+      const primaryLink = targetCard.querySelector(
+        '[data-digest-primary-link]',
+      ) as HTMLAnchorElement;
+      expect(primaryLink).not.toBeNull();
+      primaryLink.focus();
+      ctx.pressShortcut('v');
+
+      await vi.waitFor(() => {
+        expect(
+          ctx.mod
+            .getToasts()
+            .some(
+              (t) =>
+                t.type === 'error' &&
+                t.message === OFFLINE_STORAGE_FULL_TOAST_MESSAGE,
+            ),
+        ).toBe(true);
+      });
+      await ctx.flushUi();
+
+      // Optimistic read, hiddenRead, and unread count were rolled back
+      const targetCardAfter = ctx.target.querySelector(
+        'section[aria-labelledby="start-here"] article[data-article-id="art-quota-open"]',
+      ) as HTMLElement;
+      const readToggleAfter = findReadToggle(targetCardAfter);
+      expect(readToggleAfter).not.toBeNull();
+      expect(readToggleAfter?.getAttribute('aria-pressed')).toBe('false');
+      expect(ctx.target.textContent).toContain('Read 0');
+      expect(ctx.target.textContent).toContain('Unread 2');
+      expect(ctx.target.textContent).toContain('0 hidden read included');
+    } finally {
+      await ctx.unmountPage();
+    }
   });
 });

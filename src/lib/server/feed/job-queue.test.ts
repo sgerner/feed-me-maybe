@@ -6159,40 +6159,90 @@ describe('feed job queue', () => {
   it('resets queued ai_process retry backoffs and clears provider cooldown when advanceAiConfigRevision runs', async () => {
     const { advanceAiConfigRevision, getAiConfigRevision } =
       await import('#lib/server/ai/config-revision.ts');
+    const { createAiClient, resetAiCapabilityFallbackCache } =
+      await import('#lib/server/ai/client.ts');
     const { enqueueAiProcess, getJob, getNextQueuedJobAt } =
       await import('./job-queue');
     const { getDb } = await import('#lib/server/db/index.ts');
     const db = getDb();
     const now = 500_000;
 
-    const job = enqueueAiProcess('backoff-art', { now })!;
-    db.prepare(
-      'UPDATE jobs SET attempts = 2, scheduled_at = ?, error_message = ? WHERE id = ?',
-    ).run(now + 120_000, 'Prior provider rate limit', job.id);
-    db.prepare(
-      "INSERT INTO app_settings (key, value, updated_at) VALUES ('provider_cooldown_ai_process', ?, ?)",
-    ).run(String(now + 120_000), now);
+    const observedBodies: Array<Record<string, unknown>> = [];
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async (_url: unknown, init?: RequestInit) => {
+        const parsed = JSON.parse(String(init?.body)) as Record<
+          string,
+          unknown
+        >;
+        observedBodies.push(parsed);
+        if ('response_format' in parsed && observedBodies.length === 1) {
+          return new Response(
+            JSON.stringify({
+              error: { message: "Unsupported parameter: 'response_format'" },
+            }),
+            { status: 400, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return Response.json({
+          choices: [{ finish_reason: 'stop', message: { content: 'ok' } }],
+        });
+      });
 
-    expect(getNextQueuedJobAt()).toBe(now + 120_000);
-    expect(getAiConfigRevision(db)).toBe(0);
+    try {
+      const client = createAiClient({
+        baseUrl: 'https://1.1.1.1/v1',
+        apiKey: 'secret',
+        model: 'config-reset-model',
+        providerId: 'custom',
+      });
+      await client.completeChat('Sys', 'Prime cache', 64, { jsonMode: true });
+      expect(observedBodies).toHaveLength(2);
+      expect(observedBodies[0]).toHaveProperty('response_format');
+      expect(observedBodies[1]).not.toHaveProperty('response_format');
 
-    const nextRev = advanceAiConfigRevision(now + 50, db);
-    expect(nextRev).toBe(1);
-    expect(getAiConfigRevision(db)).toBe(1);
-    expect(
-      db
-        .prepare(
-          "SELECT value FROM app_settings WHERE key = 'provider_cooldown_ai_process'",
-        )
-        .get(),
-    ).toBeUndefined();
-    expect(getJob(job.id)).toMatchObject({
-      status: 'queued',
-      attempts: 0,
-      scheduledAt: now + 50,
-      errorMessage: '',
-    });
-    expect(getNextQueuedJobAt()).toBe(now + 50);
+      // Cached fallback omits response_format before config revision advances
+      await client.completeChat('Sys', 'Use cache', 64, { jsonMode: true });
+      expect(observedBodies).toHaveLength(3);
+      expect(observedBodies[2]).not.toHaveProperty('response_format');
+
+      const job = enqueueAiProcess('backoff-art', { now })!;
+      db.prepare(
+        'UPDATE jobs SET attempts = 2, scheduled_at = ?, error_message = ? WHERE id = ?',
+      ).run(now + 120_000, 'Prior provider rate limit', job.id);
+      db.prepare(
+        "INSERT INTO app_settings (key, value, updated_at) VALUES ('provider_cooldown_ai_process', ?, ?)",
+      ).run(String(now + 120_000), now);
+
+      expect(getNextQueuedJobAt()).toBe(now + 120_000);
+      expect(getAiConfigRevision(db)).toBe(0);
+
+      const nextRev = advanceAiConfigRevision(now + 50, db);
+      expect(nextRev).toBe(1);
+      expect(getAiConfigRevision(db)).toBe(1);
+      expect(
+        db
+          .prepare(
+            "SELECT value FROM app_settings WHERE key = 'provider_cooldown_ai_process'",
+          )
+          .get(),
+      ).toBeUndefined();
+      expect(getJob(job.id)).toMatchObject({
+        status: 'queued',
+        attempts: 0,
+        scheduledAt: now + 50,
+        errorMessage: '',
+      });
+      expect(getNextQueuedJobAt()).toBe(now + 50);
+
+      // Capability fallback cache was cleared after advanceAiConfigRevision committed
+      await client.completeChat('Sys', 'After reset', 64, { jsonMode: true });
+      expect(observedBodies).toHaveLength(4);
+      expect(observedBodies[3]).toHaveProperty('response_format');
+    } finally {
+      fetchSpy.mockRestore();
+      resetAiCapabilityFallbackCache();
+    }
   });
 
   it('ignores stale 401/429 errors and immediately requeues interrupted ai_process jobs when ai_config_revision advances mid-flight', async () => {
@@ -12278,14 +12328,16 @@ describe('feed job queue', () => {
     try {
       expect(refillAiBackfillWave({ now })).toBe(1);
 
-      const joinedStripInputs = seenStripInputs.join('\n');
-      expect(joinedStripInputs).toContain('MARKER_UNREAD_OK');
-      expect(joinedStripInputs).not.toContain('MARKER_PAUSED');
-      expect(joinedStripInputs).not.toContain('MARKER_CLEARED');
-      expect(joinedStripInputs).not.toContain('MARKER_DISLIKED');
-      expect(joinedStripInputs).not.toContain('MARKER_REJECTED');
-      expect(joinedStripInputs).not.toContain('MARKER_HIST_READ');
-      expect(joinedStripInputs).not.toContain('MARKER_SETTLED_READY');
+      // SQL no longer invokes strip_html; JS hasArticleAnalysisText filters candidates outside the write lock.
+      expect(seenStripInputs).toEqual([]);
+      expect(
+        db
+          .prepare(
+            `SELECT json_extract(payload, '$.articleId') AS article_id
+             FROM jobs WHERE type = 'ai_process' AND status = 'queued'`,
+          )
+          .all(),
+      ).toEqual([{ article_id: 'guard-unread-ok' }]);
 
       expect(capturedCandidateSql.length).toBeGreaterThan(0);
       db.exec('ANALYZE');
@@ -12294,6 +12346,7 @@ describe('feed job queue', () => {
       ).all(...capturedCandidateArgs) as Array<{ detail: string }>;
       const planDetails = planRows.map((r) => r.detail).join('\n');
       expect(planDetails).not.toContain('idx_articles_search_counts');
+      expect(planDetails).toContain('idx_articles_ai_unread_backfill');
     } finally {
       prepareSpy.mockRestore();
       db.function('strip_html', { deterministic: true }, (html: unknown) =>
@@ -15501,5 +15554,374 @@ describe('feed job queue', () => {
     expect(peakJev).toBe(MAX_CONCURRENT_JEV_PROCESS);
     // Serial would take 4 * 20ms = 80ms; concurrent-2 takes ~40ms (generous CI margin < 120ms while peakJev === 2 enforces parallelism).
     expect(jevElapsedMs).toBeLessThan(120);
+  });
+
+  it('moves AI and Jev backfill candidate scans outside IMMEDIATE locks, uses partial indexes, revalidates concurrent mutations, and clears cooldown on secret rotation with zero candidates', async () => {
+    const { enqueueAiBackfill, enqueueJevBackfill, refillAiBackfillWave } =
+      await import('./job-queue');
+    const { AI_SECRET_KEY_FINGERPRINT_SETTING, getAiSecretKeyFingerprint } =
+      await import('#lib/server/ai/credentials.ts');
+    const { clearPersistedPromptSnapshots } =
+      await import('#lib/server/ai/prompt-snapshots.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    clearPersistedPromptSnapshots(db);
+    const now = 950_000_000;
+    const prevJevApiKey = process.env.JEV_API_KEY;
+    process.env.JEV_API_KEY = 'test-jev-lock-key';
+
+    db.prepare(
+      `INSERT INTO provider_configs (
+         id, provider_id, model_id, api_key_encrypted, api_key_nonce,
+         custom_base_url, enabled, created_at, updated_at
+       ) VALUES ('lock-ai-prov', 'openai', 'gpt-4o-mini', '', '', 'http://127.0.0.1:11434/v1', 1, ?, ?)`,
+    ).run(now, now);
+    db.prepare(
+      `INSERT OR REPLACE INTO app_settings (key, value, updated_at)
+       VALUES ('ai_enabled', 'true', ?), ('ranking_provider', 'jev', ?)`,
+    ).run(now, now);
+
+    // Pre-seed current secret fingerprint so steady-state idle calls need 0 writes.
+    const currentFp = getAiSecretKeyFingerprint();
+    if (currentFp) {
+      db.prepare(
+        `INSERT OR REPLACE INTO app_settings (key, value, updated_at)
+         VALUES (?, ?, ?)`,
+      ).run(AI_SECRET_KEY_FINGERPRINT_SETTING, currentFp, now);
+    }
+
+    const insertFeed = db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
+       VALUES (?, ?, ?, 1, 0, ?, ?)`,
+    );
+    const insertArticle = db.prepare(
+      `INSERT INTO articles (
+         id, feed_id, url, title, summary, content, body_origin,
+         read, saved, hidden, rejected, thumbs_down, jev_score,
+         published_at, fetched_at, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, 'full', ?, ?, 0, 0, 0, ?, ?, ?, ?, ?)`,
+    );
+    const insertReadyMeta = db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, processed_at, created_at)
+       VALUES (?, ?, 'Ready summary', 'ready', ?, ?)`,
+    );
+
+    db.transaction(() => {
+      for (let f = 0; f < 3; f += 1) {
+        insertFeed.run(
+          `lock-feed-${f}`,
+          `https://lock-${f}.example/rss.xml`,
+          `Lock Feed ${f}`,
+          now,
+          now,
+        );
+        for (let i = 0; i < 30; i += 1) {
+          const id = `lock-hist-${f}-${i}`;
+          const ts = now - (i + 10) * 1_000 - f;
+          insertArticle.run(
+            id,
+            `lock-feed-${f}`,
+            `https://lock-${f}.example/hist/${i}`,
+            `Historical ${f}-${i}`,
+            'Historical summary',
+            '<p>Historical body text.</p>',
+            1,
+            0,
+            0.7,
+            ts,
+            ts,
+            now,
+            now,
+          );
+          insertReadyMeta.run(`meta-${id}`, id, now - 5_000, now - 5_000);
+        }
+      }
+    })();
+
+    const origTx = db.transaction.bind(db);
+    const origPrepare = db.prepare.bind(db);
+    let immediateLocks = 0;
+    let inImmediate = false;
+    let candidateScanInsideImmediate = false;
+    let beforeImmediateHook: (() => void) | null = null;
+    const aiPlans: string[][] = [];
+    const jevPlans: string[][] = [];
+
+    const txSpy = vi.spyOn(db, 'transaction').mockImplementation(((
+      fn: (...args: unknown[]) => unknown,
+    ) => {
+      const wrapped = origTx(fn);
+      const wrapper = ((...args: unknown[]) =>
+        wrapped(...args)) as typeof wrapped;
+      wrapper.deferred = wrapped.deferred.bind(wrapped);
+      wrapper.exclusive = wrapped.exclusive.bind(wrapped);
+      wrapper.immediate = ((...args: unknown[]) => {
+        if (beforeImmediateHook) {
+          const hook = beforeImmediateHook;
+          beforeImmediateHook = null;
+          hook();
+        }
+        immediateLocks += 1;
+        inImmediate = true;
+        try {
+          return wrapped.immediate(...args);
+        } finally {
+          inImmediate = false;
+        }
+      }) as typeof wrapped.immediate;
+      return wrapper;
+    }) as typeof db.transaction);
+
+    const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      const trimmed = sql.trim();
+      const stmt = origPrepare(sql);
+      const isAiCandidateQuery =
+        !trimmed.startsWith('EXPLAIN') &&
+        trimmed.includes('priority_tier') &&
+        trimmed.includes('UNION ALL');
+      const isJevCandidateQuery =
+        !trimmed.startsWith('EXPLAIN') &&
+        trimmed.includes('active_jev_counts') &&
+        trimmed.includes('feed_rank');
+      if (isAiCandidateQuery || isJevCandidateQuery) {
+        const eqpStmt = origPrepare(`EXPLAIN QUERY PLAN ${sql}`);
+        return new Proxy(stmt, {
+          get(target, prop, receiver) {
+            const val = Reflect.get(target, prop, receiver);
+            if (prop === 'all') {
+              return (...args: unknown[]) => {
+                if (inImmediate) {
+                  candidateScanInsideImmediate = true;
+                }
+                const details = (
+                  eqpStmt.all(...args) as Array<{ detail: string }>
+                ).map((entry) => entry.detail);
+                if (isAiCandidateQuery) aiPlans.push(details);
+                if (isJevCandidateQuery) jevPlans.push(details);
+                return (val as (...a: unknown[]) => unknown).apply(
+                  target,
+                  args,
+                );
+              };
+            }
+            return typeof val === 'function' ? val.bind(target) : val;
+          },
+        });
+      }
+      return stmt;
+    }) as typeof db.prepare);
+
+    try {
+      // 1. Idle AI and Jev backfills take ZERO IMMEDIATE locks and use partial indexes (before & after ANALYZE).
+      for (const phase of ['pre-analyze', 'post-analyze'] as const) {
+        if (phase === 'post-analyze') db.exec('ANALYZE');
+        immediateLocks = 0;
+        aiPlans.length = 0;
+        jevPlans.length = 0;
+        expect(refillAiBackfillWave({ now })).toBe(0);
+        expect(enqueueJevBackfill({ now })).toBe(0);
+        expect(immediateLocks).toBe(0);
+        expect(candidateScanInsideImmediate).toBe(false);
+        expect(aiPlans.length).toBe(1);
+        expect(
+          aiPlans[0].some((d) => d.includes('idx_articles_ai_unread_backfill')),
+        ).toBe(true);
+        expect(aiPlans[0].some((d) => /^SCAN a$/.test(d))).toBe(false);
+        expect(jevPlans.length).toBe(1);
+        expect(
+          jevPlans[0].some((d) => d.includes('idx_articles_jev_feed_backfill')),
+        ).toBe(true);
+        expect(
+          jevPlans[0].some((d) => d.includes('MATERIALIZE active_jev_counts')),
+        ).toBe(true);
+        expect(jevPlans[0].some((d) => /^SCAN a$/.test(d))).toBe(false);
+      }
+
+      // 2. Secret fingerprint change with ZERO candidates still clears stale cooldown and persists new fingerprint.
+      db.prepare(
+        `INSERT OR REPLACE INTO app_settings (key, value, updated_at)
+         VALUES (?, 'stale-secret-fp', ?),
+                ('provider_cooldown_ai_process', ?, ?),
+                ('provider_cooldown_ai_process_secret_fingerprint', 'stale-secret-fp', ?)`,
+      ).run(
+        AI_SECRET_KEY_FINGERPRINT_SETTING,
+        now,
+        String(now + 60_000),
+        now,
+        now,
+      );
+      immediateLocks = 0;
+      expect(enqueueAiBackfill({ now, limit: 10 })).toBe(0);
+      expect(immediateLocks).toBe(1);
+      expect(
+        db
+          .prepare(
+            "SELECT key FROM app_settings WHERE key IN ('provider_cooldown_ai_process', 'provider_cooldown_ai_process_secret_fingerprint')",
+          )
+          .all(),
+      ).toEqual([]);
+      expect(
+        db
+          .prepare('SELECT value FROM app_settings WHERE key = ?')
+          .get(AI_SECRET_KEY_FINGERPRINT_SETTING),
+      ).toEqual({ value: currentFp });
+
+      // 3. Active AI backfill runs candidate scan outside IMMEDIATE and skips concurrently read row on point revalidation.
+      insertArticle.run(
+        'lock-ai-f0-newest',
+        'lock-feed-0',
+        'https://lock-0.example/ai-1',
+        'AI F0 Newest',
+        'Readable AI summary 1',
+        '<p>Readable AI content 1.</p>',
+        0,
+        0,
+        0.5,
+        now,
+        now,
+        now,
+        now,
+      );
+      insertArticle.run(
+        'lock-ai-f1-newest',
+        'lock-feed-1',
+        'https://lock-1.example/ai-2',
+        'AI F1 Newest',
+        'Readable AI summary 2',
+        '<p>Readable AI content 2.</p>',
+        0,
+        0,
+        0.5,
+        now - 100,
+        now - 100,
+        now,
+        now,
+      );
+      insertArticle.run(
+        'lock-ai-f0-second',
+        'lock-feed-0',
+        'https://lock-0.example/ai-3',
+        'AI F0 Second',
+        'Readable AI summary 3',
+        '<p>Readable AI content 3.</p>',
+        0,
+        0,
+        0.5,
+        now - 200,
+        now - 200,
+        now,
+        now,
+      );
+
+      immediateLocks = 0;
+      candidateScanInsideImmediate = false;
+      beforeImmediateHook = () => {
+        // Simulate concurrent user marking the top candidate read between read and write phases.
+        db.prepare('UPDATE articles SET read = 1 WHERE id = ?').run(
+          'lock-ai-f0-newest',
+        );
+      };
+      expect(enqueueAiBackfill({ now, limit: 2 })).toBe(2);
+      expect(immediateLocks).toBe(1);
+      expect(candidateScanInsideImmediate).toBe(false);
+      expect(
+        db
+          .prepare(
+            `SELECT json_extract(payload, '$.articleId') AS article_id
+             FROM jobs WHERE type = 'ai_process' AND status = 'queued'
+             ORDER BY rowid ASC`,
+          )
+          .all(),
+      ).toEqual([
+        { article_id: 'lock-ai-f1-newest' },
+        { article_id: 'lock-ai-f0-second' },
+      ]);
+
+      // 4. Active Jev backfill runs candidate scan outside IMMEDIATE, preserves feed interleaving,
+      //    and skips a concurrently scored row during point revalidation.
+      db.exec(`DELETE FROM jobs WHERE type = 'ai_process'`);
+      insertArticle.run(
+        'lock-jev-f0-newest',
+        'lock-feed-0',
+        'https://lock-0.example/jev-1',
+        'Jev F0 Newest',
+        'Summary',
+        '<p>Body</p>',
+        1,
+        0,
+        null,
+        now,
+        now,
+        now,
+        now,
+      );
+      insertArticle.run(
+        'lock-jev-f1-newest',
+        'lock-feed-1',
+        'https://lock-1.example/jev-2',
+        'Jev F1 Newest',
+        'Summary',
+        '<p>Body</p>',
+        1,
+        0,
+        null,
+        now - 100,
+        now - 100,
+        now,
+        now,
+      );
+      insertArticle.run(
+        'lock-jev-f2-newest',
+        'lock-feed-2',
+        'https://lock-2.example/jev-3',
+        'Jev F2 Newest',
+        'Summary',
+        '<p>Body</p>',
+        1,
+        0,
+        null,
+        now - 200,
+        now - 200,
+        now,
+        now,
+      );
+      insertReadyMeta.run('meta-jev-1', 'lock-jev-f0-newest', now, now);
+      insertReadyMeta.run('meta-jev-2', 'lock-jev-f1-newest', now, now);
+      insertReadyMeta.run('meta-jev-3', 'lock-jev-f2-newest', now, now);
+
+      immediateLocks = 0;
+      candidateScanInsideImmediate = false;
+      beforeImmediateHook = () => {
+        // Simulate concurrent worker scoring the top Jev candidate before IMMEDIATE starts.
+        db.prepare('UPDATE articles SET jev_score = 0.91 WHERE id = ?').run(
+          'lock-jev-f0-newest',
+        );
+      };
+      expect(enqueueJevBackfill({ now, limit: 2 })).toBe(2);
+      expect(immediateLocks).toBe(1);
+      expect(candidateScanInsideImmediate).toBe(false);
+      expect(
+        db
+          .prepare(
+            `SELECT json_extract(payload, '$.articleId') AS article_id
+             FROM jobs WHERE type = 'jev_process' AND status = 'queued'
+             ORDER BY rowid ASC`,
+          )
+          .all(),
+      ).toEqual([
+        { article_id: 'lock-jev-f1-newest' },
+        { article_id: 'lock-jev-f2-newest' },
+      ]);
+    } finally {
+      txSpy.mockRestore();
+      prepareSpy.mockRestore();
+      if (prevJevApiKey === undefined) {
+        delete process.env.JEV_API_KEY;
+      } else {
+        process.env.JEV_API_KEY = prevJevApiKey;
+      }
+    }
   });
 });

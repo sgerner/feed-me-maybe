@@ -2507,14 +2507,51 @@ describe('offline PWA contract', () => {
             hidden: false,
           },
           {
-            id: 'paused-hidden-1',
+            id: 'paused-auto-hidden-1',
             feed_id: 'feed-paused',
             feed_title: 'Paused Feed',
             feed_enabled: 0,
-            title: 'Hidden Paused Story',
+            title: 'Auto-Hidden Paused Story',
             url: 'https://paused.example/2',
             read: false,
             hidden: true,
+            hide_reason: 'preference_model',
+          },
+          {
+            id: 'paused-manual-hidden-1',
+            feed_id: 'feed-paused',
+            feed_title: 'Paused Feed',
+            feed_enabled: 0,
+            title: 'Manual Hidden Paused Story',
+            url: 'https://paused.example/3',
+            read: false,
+            hidden: true,
+            hide_reason: 'manual_hide',
+          },
+          {
+            id: 'paused-hide-on-open-1',
+            feed_id: 'feed-paused',
+            feed_title: 'Paused Feed',
+            feed_enabled: 0,
+            title: 'Hide On Open Paused Story',
+            url: 'https://paused.example/4',
+            read: false,
+            hidden: true,
+            hide_on_open: true,
+            hide_reason: 'hide_on_open',
+          },
+          {
+            id: 'paused-rejected-1',
+            feed_id: 'feed-paused',
+            feed_title: 'Paused Feed',
+            feed_enabled: 0,
+            title: 'Rejected Paused Story',
+            url: 'https://paused.example/5',
+            read: false,
+            hidden: true,
+            rejected: true,
+            thumbs_down: true,
+            hide_reason: 'preference_model',
           },
         ],
       });
@@ -2523,7 +2560,7 @@ describe('offline PWA contract', () => {
         Array.from(pausedShowHiddenEnv.results.querySelectorAll('article'))
           .map((el) => el.getAttribute('data-article-id'))
           .sort(),
-      ).toEqual(['paused-hidden-1', 'paused-story-1']);
+      ).toEqual(['paused-auto-hidden-1']);
     });
     it('preserves keyboard focus across connection transitions while draining queued actions in FIFO order', async () => {
       const replayedOrder: string[] = [];

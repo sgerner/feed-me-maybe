@@ -1579,4 +1579,89 @@ describe('settings status page load', () => {
       process.env.APP_SECRET = originalSecret;
     }
   });
+
+  it('renders Retry all failing and Retry all suspended with retryable counts and hides Retry all suspended when all suspended feeds are config-suspended', async () => {
+    const { render } = await import('svelte/server');
+    const { default: StatusPage } = await import('./+page.svelte');
+
+    const mixedRendered = render(StatusPage, {
+      props: {
+        data: {
+          feedCount: 6,
+          articleCount: 20,
+          jobCount: 1,
+          failingFeeds: [
+            {
+              id: 'f-1',
+              title: 'Lobsters',
+              last_error: 'HTTP 503',
+              error_count: 3,
+            },
+            {
+              id: 'f-2',
+              title: 'Daring Fireball',
+              last_error: 'Timeout',
+              error_count: 1,
+            },
+          ],
+          suspendedFeeds: [
+            {
+              id: 's-retry',
+              title: 'Stratechery',
+              last_error: 'HTTP 502',
+              error_count: 6,
+              poll_suspended_reason: 'error_limit',
+            },
+            {
+              id: 's-auth',
+              title: 'Private Newsletter',
+              last_error: 'Cross-origin redirect',
+              error_count: 1,
+              poll_suspended_reason: 'auth_redirect',
+            },
+            {
+              id: 's-410',
+              title: 'Old Tech Blog',
+              last_error: 'HTTP 410 Gone',
+              error_count: 1,
+              poll_suspended_reason: 'gone_410',
+            },
+          ],
+        },
+      },
+    });
+
+    expect(mixedRendered.body).toContain('Retry all failing (2)');
+    expect(mixedRendered.body).toContain('Retry all suspended (1)');
+
+    const configOnlyRendered = render(StatusPage, {
+      props: {
+        data: {
+          feedCount: 2,
+          articleCount: 5,
+          jobCount: 0,
+          failingFeeds: [],
+          suspendedFeeds: [
+            {
+              id: 's-auth',
+              title: 'Private Newsletter',
+              last_error: 'Cross-origin redirect',
+              error_count: 1,
+              poll_suspended_reason: 'auth_redirect',
+            },
+            {
+              id: 's-creds',
+              title: 'Protected Feed',
+              last_error: 'Credentials unreadable',
+              error_count: 1,
+              poll_suspended_reason: 'credentials_unreadable',
+            },
+          ],
+        },
+      },
+    });
+
+    expect(configOnlyRendered.body).not.toContain('Retry all failing');
+    expect(configOnlyRendered.body).not.toContain('Retry all suspended');
+  });
 });

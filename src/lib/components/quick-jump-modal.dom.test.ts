@@ -735,12 +735,15 @@ describe('QuickJumpModal focus, ARIA semantics, and +layout integration', () => 
       env.document.getElementById('modal-feed-url'),
     );
 
-    // Close Add Feed modal
+    // Close Add Feed modal and restore focus to pre-Quick-Jump opener
     dispatchKey(env.document.activeElement as HTMLElement, 'Escape');
     await settleFocus();
+    expect(
+      env.container.querySelector('[aria-labelledby="add-feed-title"]'),
+    ).toBeNull();
+    expect(env.document.activeElement).toBe(pageBtn);
 
     // 2. Keyboard shortcuts command hands focus into KeyboardShortcuts dialog
-    pageBtn.focus();
     dispatchKey(pageBtn, 'k', { ctrlKey: true });
     flushSync();
     env.flushRaf();
@@ -763,9 +766,15 @@ describe('QuickJumpModal focus, ARIA semantics, and +layout integration', () => 
         shortcutsDialog.contains(env.document.activeElement),
     ).toBe(true);
 
-    // Close Keyboard Shortcuts modal
+    // Close Keyboard Shortcuts modal and restore focus to pre-Quick-Jump opener
     dispatchKey(shortcutsDialog, 'Escape');
     await settleFocus();
+    expect(
+      env.container.querySelector(
+        '[aria-labelledby="keyboard-shortcuts-title"]',
+      ),
+    ).toBeNull();
+    expect(env.document.activeElement).toBe(pageBtn);
 
     // 3. Toggle unread-only sources command updates sidebar toggle and badge Off -> On
     pageBtn.focus();
@@ -1049,5 +1058,120 @@ describe('QuickJumpModal focus, ARIA semantics, and +layout integration', () => 
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it('falls back to #main-content when a Quick Jump opener disconnects and restores direct ? shortcut focus', async () => {
+    const routeSnippet = createRawSnippet(() => ({
+      render: () =>
+        '<div id="route-host"><button id="page-btn" type="button">Page Action</button><button id="ephemeral-add-btn" type="button">Ephemeral Add</button><button id="ephemeral-shortcuts-btn" type="button">Ephemeral Shortcuts</button></div>',
+    }));
+
+    mounted = mount(Layout, {
+      target: env.container,
+      props: {
+        data: {
+          userId: 'admin',
+          sessionId: 'sess-live',
+          feeds: sampleFeeds as never[],
+          totalFeeds: sampleFeeds.length,
+          pausedFeeds: 0,
+          feedCategories: ['AI', 'Tech'],
+          pinnedSearches: sampleSearches,
+          savedSearches: sampleSearches,
+          globalSettings: {
+            articleOpenMode: 'app' as const,
+            hideOnOpen: false,
+          },
+        },
+        children: routeSnippet,
+      },
+    });
+    await settleFocus();
+
+    const mainContent = env.document.getElementById(
+      'main-content',
+    ) as HTMLElement;
+    const pageBtn = env.document.getElementById(
+      'page-btn',
+    ) as HTMLButtonElement;
+    const ephemeralAddBtn = env.document.getElementById(
+      'ephemeral-add-btn',
+    ) as HTMLButtonElement;
+    const ephemeralShortcutsBtn = env.document.getElementById(
+      'ephemeral-shortcuts-btn',
+    ) as HTMLButtonElement;
+
+    // 1. Disconnected opener falls back to #main-content when closing Add Feed from Quick Jump
+    ephemeralAddBtn.focus();
+    dispatchKey(ephemeralAddBtn, 'k', { ctrlKey: true });
+    flushSync();
+    env.flushRaf();
+
+    const addFeedOpt = env.document.getElementById(
+      'quick-jump-opt-command%3Aadd-feed',
+    ) as HTMLButtonElement;
+    addFeedOpt.click();
+    await settleFocus();
+    env.flushRaf();
+
+    ephemeralAddBtn.remove();
+    dispatchKey(env.document.activeElement as HTMLElement, 'Escape');
+    await settleFocus();
+    expect(
+      env.container.querySelector('[aria-labelledby="add-feed-title"]'),
+    ).toBeNull();
+    expect(env.document.activeElement).toBe(mainContent);
+
+    // 2. Disconnected opener falls back to #main-content when closing Keyboard Shortcuts from Quick Jump
+    ephemeralShortcutsBtn.focus();
+    dispatchKey(ephemeralShortcutsBtn, 'k', { ctrlKey: true });
+    flushSync();
+    env.flushRaf();
+
+    const shortcutsOpt = env.document.getElementById(
+      'quick-jump-opt-command%3Ashortcuts',
+    ) as HTMLButtonElement;
+    shortcutsOpt.click();
+    await settleFocus();
+    env.flushRaf();
+
+    const shortcutsFromQuickJump = env.container.querySelector(
+      '[aria-labelledby="keyboard-shortcuts-title"]',
+    ) as HTMLElement;
+    expect(shortcutsFromQuickJump).toBeTruthy();
+
+    ephemeralShortcutsBtn.remove();
+    dispatchKey(shortcutsFromQuickJump, 'Escape');
+    await settleFocus();
+    expect(
+      env.container.querySelector(
+        '[aria-labelledby="keyboard-shortcuts-title"]',
+      ),
+    ).toBeNull();
+    expect(env.document.activeElement).toBe(mainContent);
+
+    // 3. Direct '?' shortcut opens Keyboard Shortcuts and restores focus to #page-btn on Escape
+    pageBtn.focus();
+    dispatchKey(pageBtn, '?');
+    await settleFocus();
+    env.flushRaf();
+
+    const directShortcutsDialog = env.container.querySelector(
+      '[aria-labelledby="keyboard-shortcuts-title"]',
+    ) as HTMLElement;
+    expect(directShortcutsDialog).toBeTruthy();
+    expect(
+      directShortcutsDialog === env.document.activeElement ||
+        directShortcutsDialog.contains(env.document.activeElement),
+    ).toBe(true);
+
+    dispatchKey(directShortcutsDialog, 'Escape');
+    await settleFocus();
+    expect(
+      env.container.querySelector(
+        '[aria-labelledby="keyboard-shortcuts-title"]',
+      ),
+    ).toBeNull();
+    expect(env.document.activeElement).toBe(pageBtn);
   });
 });

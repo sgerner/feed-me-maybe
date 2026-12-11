@@ -15,6 +15,7 @@
   import FeedConfirmDialog from '#lib/components/FeedConfirmDialog.svelte';
   import FeedIcon from '#lib/components/FeedIcon.svelte';
   import OpmlImportSummary from '#lib/components/OpmlImportSummary.svelte';
+  import SpinnerButton from '#lib/components/SpinnerButton.svelte';
   import { isConfigSuspendedReason } from '#lib/redirect-banner.ts';
   import StreamHeader from '#lib/components/StreamHeader.svelte';
   import {
@@ -25,6 +26,7 @@
     resolveFeedDisplayStatus,
     retryFailedCrawls,
     syncFeed,
+    syncFeeds,
     type OpmlImportResult,
   } from '#lib/feeds.ts';
   import {
@@ -283,6 +285,7 @@
       !feed.enabled ||
       isConfigSuspendedFeed(feed) ||
       refreshingFeedId !== null ||
+      refreshingAllFeeds ||
       isFeedMutationBusy()
     ) {
       return;
@@ -377,6 +380,37 @@
 
     await tick();
     focusGuard.restore(restoreTargets);
+  }
+
+  let refreshingAllFeeds = $state(false);
+
+  async function handleRefreshAllFeeds(trigger?: HTMLElement | null) {
+    if (
+      refreshingAllFeeds ||
+      refreshingFeedId !== null ||
+      isFeedMutationBusy() ||
+      isOffline()
+    ) {
+      return;
+    }
+    const focusGuard = createFocusGuard(trigger);
+    refreshingAllFeeds = true;
+    try {
+      const ok = await syncFeeds();
+      if (ok) {
+        try {
+          await refreshAll();
+        } catch {
+          // Preserve sync toast if background reload fails.
+        }
+      }
+    } catch {
+      // Ensure unexpected sync rejections do not prevent focus restoration.
+    } finally {
+      refreshingAllFeeds = false;
+      await tick();
+      focusGuard.retain([() => feedsHeadingEl, () => searchInputEl]);
+    }
   }
 
   function isOffline(): boolean {
@@ -2062,7 +2096,7 @@
       </a>
     </div>
   {/if}
-  <StreamHeader eyebrow="Manage your feeds">
+  <StreamHeader eyebrow="Manage your feeds" class="lg:flex-col!">
     {#snippet heading()}
       <h1
         id="feeds-heading"
@@ -2096,6 +2130,16 @@
       >
         Add feed
       </button>
+      <SpinnerButton
+        baseClass="btn preset-tonal"
+        busy={refreshingAllFeeds}
+        ariaDisabled={shouldUseOfflineFeedShelf ||
+          refreshingFeedId !== null ||
+          isFeedMutationBusy()}
+        label="Refresh all"
+        busyLabel="Refreshing…"
+        onclick={(event) => void handleRefreshAllFeeds(event.currentTarget)}
+      />
       <button
         bind:this={importOpmlButtonEl}
         type="button"
@@ -2780,6 +2824,7 @@
       !isEnabled ||
       isConfigSuspendedFeed(feed) ||
       refreshingFeedId !== null ||
+      refreshingAllFeeds ||
       isFeedMutationBusy()}
     {@const toggleDisabled = isFeedMutationBusy()}
     <div

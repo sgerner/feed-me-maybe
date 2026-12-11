@@ -271,7 +271,7 @@ export async function submitArticleOpenIntent(options: {
       queuedAt: capturedAt,
       hideOnOpen,
       articleSnapshot: article,
-    }).catch(() => undefined);
+    });
     return { mode: 'queued', idempotencyKey };
   }
 
@@ -286,7 +286,7 @@ export async function submitArticleOpenIntent(options: {
       articleSnapshot: article,
       blockedStatus: 401,
       lastError: 'Unauthorized',
-    }).catch(() => undefined);
+    });
     notifyOutboxChangedEvent(scope);
     notifyToast('Session expired — action saved. Sign in to sync.', 'warning');
     return { mode: 'queued', idempotencyKey };
@@ -335,7 +335,7 @@ export async function submitArticleOpenIntent(options: {
         queuedAt: capturedAt,
         hideOnOpen,
         articleSnapshot: article,
-      }).catch(() => undefined);
+      });
       return { mode: 'queued', idempotencyKey };
     }
     const errPayload = (await res

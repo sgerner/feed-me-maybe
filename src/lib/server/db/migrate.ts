@@ -2333,6 +2333,29 @@ const migrations: Migration[] = [
       `);
     },
   },
+  {
+    version: 233,
+    name: 'backfill_partial_indexes',
+    apply: (db) => {
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_articles_ai_unread_backfill
+          ON articles(feed_id, fetched_at DESC, id DESC)
+          WHERE cleared_at IS NULL
+            AND read = 0
+            AND hidden = 0
+            AND rejected = 0
+            AND thumbs_down = 0
+            AND saved = 0;
+        CREATE INDEX IF NOT EXISTS idx_articles_jev_feed_backfill
+          ON articles(feed_id, fetched_at DESC, id DESC)
+          WHERE jev_score IS NULL
+            AND cleared_at IS NULL
+            AND hidden = 0
+            AND rejected = 0
+            AND thumbs_down = 0;
+      `);
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {

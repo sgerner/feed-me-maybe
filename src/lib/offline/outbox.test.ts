@@ -145,7 +145,10 @@ import {
   activateOfflineUser,
   cacheArticles,
   clearOfflinePrivateData,
+  getCachedArticleById,
   getCachedArticles,
+  getCachedHistoryArticles,
+  getCachedSavedArticles,
   persistOfflineGlobalSettings,
 } from './store';
 import { installOfflineSync } from './sync';
@@ -3908,6 +3911,17 @@ describe('offline mutation outbox', () => {
       await vi.waitFor(() => {
         expect(syncRegister).toHaveBeenCalledTimes(1);
       });
+
+      const byId = await getCachedArticleById('test-user', 'art-mirror-quota');
+      expect(byId?.read).toBe(true);
+      const unread = await getCachedArticles('test-user', { unreadOnly: true });
+      expect(unread.map((article) => article.id)).not.toContain(
+        'art-mirror-quota',
+      );
+      const history = await getCachedHistoryArticles('test-user');
+      expect(history.map((article) => article.id)).toContain(
+        'art-mirror-quota',
+      );
     } finally {
       putSpy.mockRestore();
       if (originalDispatch) {
@@ -3920,6 +3934,178 @@ describe('offline mutation outbox', () => {
       } else {
         delete (globalThis as Record<string, unknown>).navigator;
       }
+    }
+  });
+
+  it('overlays hidden, downvoted, saved, and read outbox mutations across all cached article readers when mirroring hits QuotaExceededError', async () => {
+    await activateOfflineUser('test-user');
+    await cacheArticles('test-user', [
+      {
+        id: 'art-quota-hide',
+        url: 'https://example.com/art-quota-hide',
+        title: 'Hide Under Quota',
+        read: false,
+        hidden: false,
+        saved: false,
+      },
+      {
+        id: 'art-quota-downvote',
+        url: 'https://example.com/art-quota-downvote',
+        title: 'Downvote Under Quota',
+        read: false,
+        hidden: false,
+        thumbs_down: false,
+        saved: false,
+      },
+      {
+        id: 'art-quota-save',
+        url: 'https://example.com/art-quota-save',
+        title: 'Save Under Quota',
+        read: false,
+        hidden: false,
+        saved: false,
+      },
+      {
+        id: 'art-quota-read',
+        url: 'https://example.com/art-quota-read',
+        title: 'Read Under Quota',
+        read: false,
+        hidden: false,
+        saved: false,
+      },
+    ]);
+
+    const putSpy = vi
+      .spyOn(memory, 'putRecords')
+      .mockImplementation(async (name, records) => {
+        if (name === 'articles') {
+          throw new DOMException('Storage full', 'QuotaExceededError');
+        }
+        const store = memory.stores.get(name)!;
+        for (const record of records) {
+          const val = record as { key?: string; id?: string };
+          store.set(val.key ?? val.id ?? '', record);
+        }
+      });
+
+    try {
+      await enqueueOfflineMutations('test-user', [
+        { articleId: 'art-quota-hide', type: 'hide' },
+        { articleId: 'art-quota-downvote', type: 'thumbs_down' },
+        { articleId: 'art-quota-save', type: 'save' },
+        { articleId: 'art-quota-read', type: 'read' },
+      ]);
+
+      const visible = await getCachedArticles('test-user', {
+        visibleOnly: true,
+      });
+      expect(visible.map((article) => article.id).sort()).toEqual([
+        'art-quota-read',
+        'art-quota-save',
+      ]);
+
+      const saved = await getCachedSavedArticles('test-user');
+      expect(saved.map((article) => article.id)).toEqual(['art-quota-save']);
+      expect(saved[0]?.saved).toBe(true);
+
+      const history = await getCachedHistoryArticles('test-user');
+      expect(history.map((article) => article.id)).toEqual(['art-quota-read']);
+
+      const hiddenById = await getCachedArticleById(
+        'test-user',
+        'art-quota-hide',
+      );
+      expect(hiddenById).toMatchObject({
+        id: 'art-quota-hide',
+        hidden: true,
+        hide_reason: 'manual_hide',
+      });
+
+      const downvotedById = await getCachedArticleById(
+        'test-user',
+        'art-quota-downvote',
+      );
+      expect(downvotedById).toMatchObject({
+        id: 'art-quota-downvote',
+        thumbs_down: true,
+        rejected: true,
+        hidden: true,
+        hide_reason: 'rejected',
+      });
+
+      const savedById = await getCachedArticleById(
+        'test-user',
+        'art-quota-save',
+      );
+      expect(savedById?.saved).toBe(true);
+
+      const readById = await getCachedArticleById(
+        'test-user',
+        'art-quota-read',
+      );
+      expect(readById?.read).toBe(true);
+    } finally {
+      putSpy.mockRestore();
+    }
+  });
+
+  it('preserves an earlier unmirrored save mutation when a subsequent mutation mirror succeeds', async () => {
+    await activateOfflineUser('test-user');
+    await cacheArticles('test-user', [
+      {
+        id: 'art-partial-mirror',
+        url: 'https://example.com/art-partial-mirror',
+        title: 'Partial Mirror Recovery',
+        read: false,
+        hidden: false,
+        saved: false,
+      },
+    ]);
+
+    let failArticleMirror = true;
+    const putSpy = vi
+      .spyOn(memory, 'putRecords')
+      .mockImplementation(async (name, records) => {
+        if (name === 'articles' && failArticleMirror) {
+          throw new DOMException('Storage full', 'QuotaExceededError');
+        }
+        const store = memory.stores.get(name)!;
+        for (const record of records) {
+          const val = record as { key?: string; id?: string };
+          store.set(val.key ?? val.id ?? '', record);
+        }
+      });
+
+    try {
+      await enqueueOfflineMutations('test-user', [
+        { articleId: 'art-partial-mirror', type: 'save' },
+      ]);
+      expect(
+        (await getCachedSavedArticles('test-user')).map((a) => a.id),
+      ).toEqual(['art-partial-mirror']);
+
+      failArticleMirror = false;
+      await enqueueOfflineMutations('test-user', [
+        { articleId: 'art-partial-mirror', type: 'read' },
+      ]);
+
+      const byId = await getCachedArticleById(
+        'test-user',
+        'art-partial-mirror',
+      );
+      expect(byId).toMatchObject({
+        id: 'art-partial-mirror',
+        saved: true,
+        read: true,
+      });
+      expect(
+        (await getCachedSavedArticles('test-user')).map((a) => a.id),
+      ).toEqual(['art-partial-mirror']);
+      expect(
+        (await getCachedHistoryArticles('test-user')).map((a) => a.id),
+      ).toEqual(['art-partial-mirror']);
+    } finally {
+      putSpy.mockRestore();
     }
   });
 
