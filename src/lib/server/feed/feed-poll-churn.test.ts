@@ -752,12 +752,14 @@ describe('end-to-end feed poll, crawl, and prompt equivalence billing guardrails
         read: number;
         hidden: number;
         ai_summary: string | null;
-        jev_score: number | null;
       };
     };
     expect(visibleReaderPage.article.read).toBe(1);
     expect(visibleReaderPage.article.hidden).toBe(0);
-    expect(visibleReaderPage.article.jev_score).toBe(0.85);
+    const visibleReaderScore = db
+      .prepare('SELECT jev_score FROM articles WHERE id = ?')
+      .get('art-visible-reader') as { jev_score: number | null };
+    expect(visibleReaderScore.jev_score).toBe(0.85);
     expect(visibleReaderPage.article.ai_summary).toBe(
       'Last-good teaser summary',
     );

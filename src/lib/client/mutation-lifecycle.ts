@@ -1,7 +1,7 @@
 import * as offline from '#lib/offline/index.ts';
 import type { OfflineMutationType } from '#lib/offline/index.ts';
 
-export const OFFLINE_OUTBOX_CHANGED_EVENT = 'feed-me-maybe:outbox-changed';
+const OFFLINE_OUTBOX_CHANGED_EVENT = 'feed-me-maybe:outbox-changed';
 
 export type MutationIntentMetadata = {
   idempotencyKey: string;
@@ -13,7 +13,7 @@ export type SupersededMutationTarget = {
   type: OfflineMutationType;
 };
 
-export function createMutationIdempotencyKey(seed: string): string {
+function createMutationIdempotencyKey(seed: string): string {
   const prefix = seed.trim().slice(0, 64) || 'mutation';
   const uuid =
     globalThis.crypto?.randomUUID?.() ||

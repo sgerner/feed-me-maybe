@@ -1,4 +1,4 @@
-export const SW_UPDATE_CHECK_INTERVAL_MS = 60_000;
+const SW_UPDATE_CHECK_INTERVAL_MS = 60_000;
 
 export interface RegisterAuthenticatedSwOptions {
   enabled?: boolean;

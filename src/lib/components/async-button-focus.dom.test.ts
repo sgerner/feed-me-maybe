@@ -15,6 +15,7 @@ import {
 } from 'vitest';
 import { createReactiveProps } from '#lib/test-utils/reactive-props.svelte.ts';
 import LayoutClient from '../../routes/+layout.svelte';
+import ArticleReaderPageClient from '../../routes/articles/[id]/+page.svelte';
 import FeedDetailPageClient from '../../routes/feeds/[id]/+page.svelte';
 import FeedsPageClient from '../../routes/feeds/+page.svelte';
 import OnboardingPageClient from '../../routes/onboarding/+page.svelte';
@@ -23,6 +24,7 @@ import AiSettingsPageClient from '../../routes/settings/ai/+page.svelte';
 import MemoryPageClient from '../../routes/settings/memory/+page.svelte';
 import StatusPageClient from '../../routes/settings/status/+page.svelte';
 import ArticleListClient from './ArticleList.svelte';
+import ArticleSortPillsClient from './ArticleSortPills.svelte';
 import FeedSubscriptionFormClient from './FeedSubscriptionForm.svelte';
 import ModalHeaderClient from './ModalHeader.svelte';
 import PaginationControlClient from './PaginationControl.svelte';
@@ -62,6 +64,7 @@ vi.mock('$app/navigation', () => ({
     globalThis.__asyncButtonFocusMocks?.refreshAll(...args),
   afterNavigate: (...args: unknown[]) =>
     globalThis.__asyncButtonFocusMocks?.afterNavigate(...args),
+  beforeNavigate: () => undefined,
 }));
 
 vi.mock('$app/state', () => ({
@@ -175,7 +178,9 @@ vi.mock('#lib/client/auth.ts', () => ({
   markSessionExpired: () => false,
   clearSessionExpired: () => false,
   subscribeSessionAuth: () => () => undefined,
-  performLogout: async () => undefined,
+  performLogout: (...args: unknown[]) =>
+    globalThis.__asyncButtonFocusMocks?.performLogout(...args) ??
+    Promise.resolve(undefined),
 }));
 
 vi.mock('#lib/client/pwa.ts', () => ({
@@ -286,6 +291,7 @@ type TestMocks = {
   importOpmlUrl: Mock<(...args: any[]) => any>;
   reconcileOpmlOfflineCache: Mock<(...args: any[]) => any>;
   fetchWithCsrf: Mock<(...args: any[]) => any>;
+  performLogout: Mock<(...args: any[]) => any>;
   addToast: Mock<(...args: any[]) => any>;
   getCachedArticles: Mock<(...args: any[]) => any>;
   onRestorePaginationFocus: Mock<(...args: any[]) => any>;
@@ -704,6 +710,7 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
         status: 200,
         json: async () => ({}),
       }),
+      performLogout: vi.fn().mockResolvedValue(true),
       addToast: vi.fn(),
       getCachedArticles: vi.fn().mockResolvedValue([]),
       onRestorePaginationFocus: vi.fn(),
@@ -2726,7 +2733,7 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
       const target = mountComponent(StatusPageClient, state);
       await flushUi();
 
-      // 1. Failing feed Retry: in-flight focus, sibling aria-disabled, HTTP 500 retention, HTTP 200 unmount fallback
+      // 1. Failing feed Retry: in-flight focus, concurrent sibling independence, HTTP 500 retention, HTTP 200 unmount fallback
       const failBtn1 = target.querySelector(
         'button[aria-label="Retry Failing Feed Alpha"]',
       ) as HTMLButtonElement;
@@ -2745,14 +2752,12 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
       expect(document.activeElement).toBe(failBtn1);
       expect(failBtn1.getAttribute('aria-busy')).toBe('true');
       expect(failBtn1.getAttribute('aria-disabled')).toBe('true');
-      expect(failBtn2.getAttribute('aria-disabled')).toBe('true');
+      expect(failBtn2.getAttribute('aria-disabled')).toBe('false');
       expect(failBtn2.hasAttribute('disabled')).toBe(false);
 
-      // Duplicate activations on self and sibling are blocked
+      // Duplicate activations on self are blocked while sibling remains interactive
       failBtn1.click();
       expect(pressKey(failBtn1, 'Enter').defaultPrevented).toBe(true);
-      failBtn2.click();
-      expect(pressKey(failBtn2, ' ').defaultPrevented).toBe(true);
       expect(mocks.syncFeed).toHaveBeenCalledTimes(1);
 
       // Simulate HTTP 500 error path (syncFeed returns 'failed', row stays mounted)
@@ -4620,9 +4625,19 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
       const onboardingTarget = mountComponent(OnboardingPageClient, {});
       await flushUi();
 
+      const importFromUrlBtn = findButtonByText(
+        onboardingTarget,
+        'Import from URL',
+      );
+      expect(importFromUrlBtn).not.toBeNull();
+      importFromUrlBtn.click();
+      await flushUi();
+
       const onboardingInput = onboardingTarget.querySelector(
         '#onboarding-remote-opml-url',
       ) as HTMLInputElement;
+      expect(onboardingInput).not.toBeNull();
+      expect(document.activeElement).toBe(onboardingInput);
       onboardingInput.value = 'https://example.com/onboarding.opml';
       onboardingInput.dispatchEvent(new Event('input', { bubbles: true }));
       onboardingInput.focus();
@@ -4750,6 +4765,419 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
       expect(settingsSubmit.getAttribute('aria-disabled')).toBe('true');
       expect(document.activeElement).toBe(settingsSubmit);
       expect(document.activeElement).not.toBe(document.body);
+    });
+  });
+
+  describe('SpinnerButton and createFocusGuard across Resume, Save as default, Reader summarize, and Log out', () => {
+    it('keeps FeedSubscriptionForm Resume focused during PATCH, hands off to Open feed on success, and retains focus on error', async () => {
+      const pausedCandidate = {
+        url: 'https://paused.example.com/feed.xml',
+        title: 'Paused Tech Feed',
+        siteUrl: 'https://paused.example.com',
+        description: 'A paused feed',
+        type: 'rss' as const,
+        format: 'rss' as const,
+        totalItems: 12,
+        postsLast30Days: 4,
+        latestPostAt: Date.now() - 86_400_000,
+        isDormant: false,
+        alreadySubscribed: true,
+        feedId: 'feed-paused-1',
+        enabled: false,
+        pollSuspendedReason: null,
+      };
+
+      const target = mountComponent(FeedSubscriptionFormClient, {
+        idPrefix: 'resume-focus-test',
+        initialPreviewUrl: 'https://paused.example.com',
+        initialPreviewCandidates: [pausedCandidate],
+      });
+      await flushUi();
+
+      const resumeBtn = findButtonByText(target, 'Resume');
+      const openFeedLink = target.querySelector(
+        'a[href="/feeds/feed-paused-1"]',
+      ) as HTMLAnchorElement;
+      expect(openFeedLink).not.toBeNull();
+      expect(resumeBtn.hasAttribute('disabled')).toBe(false);
+      expect(resumeBtn.getAttribute('aria-disabled')).toBe('false');
+
+      resumeBtn.focus();
+      expect(document.activeElement).toBe(resumeBtn);
+
+      // Failure path: keeps focus on Resume while busy and after error
+      const failDeferred = createDeferred<{
+        ok: boolean;
+        status: number;
+        json: () => Promise<Record<string, unknown>>;
+      }>();
+      mocks.fetchWithCsrf.mockReturnValueOnce(failDeferred.promise);
+
+      resumeBtn.click();
+      await flushUi();
+
+      expect(document.activeElement).toBe(resumeBtn);
+      expect(document.activeElement).not.toBe(document.body);
+      expect(resumeBtn.hasAttribute('disabled')).toBe(false);
+      expect(resumeBtn.getAttribute('aria-disabled')).toBe('true');
+      expect(resumeBtn.getAttribute('aria-busy')).toBe('true');
+      expect(resumeBtn.textContent?.trim()).toBe('Resuming…');
+
+      // Duplicate clicks blocked while busy
+      resumeBtn.click();
+      expect(mocks.fetchWithCsrf).toHaveBeenCalledTimes(1);
+
+      failDeferred.resolve({
+        ok: false,
+        status: 500,
+        json: async () => ({ error: 'Failed to resume' }),
+      });
+      await flushUi();
+
+      expect(resumeBtn.isConnected).toBe(true);
+      expect(document.activeElement).toBe(resumeBtn);
+      expect(resumeBtn.getAttribute('aria-busy')).toBe('false');
+      expect(resumeBtn.getAttribute('aria-disabled')).toBe('false');
+
+      // Success path: unmounts Resume when canResume turns false and hands off focus to Open feed
+      const successDeferred = createDeferred<{
+        ok: boolean;
+        status: number;
+        json: () => Promise<Record<string, unknown>>;
+      }>();
+      mocks.fetchWithCsrf.mockReturnValueOnce(successDeferred.promise);
+
+      resumeBtn.click();
+      await flushUi();
+
+      expect(document.activeElement).toBe(resumeBtn);
+      expect(resumeBtn.getAttribute('aria-disabled')).toBe('true');
+      expect(resumeBtn.getAttribute('aria-busy')).toBe('true');
+
+      successDeferred.resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true }),
+      });
+      await flushUi();
+
+      expect(resumeBtn.isConnected).toBe(false);
+      expect(document.activeElement).toBe(openFeedLink);
+      expect(document.activeElement).not.toBe(document.body);
+    });
+
+    it('keeps ArticleSortPills Save as default focused during POST, moves focus to active sort pill on success, and retains focus on error', async () => {
+      const target = mountComponent(ArticleSortPillsClient, {
+        sort: 'newest',
+        defaultSort: 'ranked',
+        enableSaveDefault: true,
+      });
+      await flushUi();
+
+      const saveBtn = target.querySelector(
+        '[data-save-stream-default]',
+      ) as HTMLButtonElement;
+      const activeSortPill = target.querySelector(
+        'button[aria-pressed="true"]',
+      ) as HTMLButtonElement;
+      expect(saveBtn).not.toBeNull();
+      expect(activeSortPill).not.toBeNull();
+      expect(saveBtn.hasAttribute('disabled')).toBe(false);
+      expect(saveBtn.getAttribute('aria-disabled')).toBe('false');
+
+      saveBtn.focus();
+      expect(document.activeElement).toBe(saveBtn);
+
+      // Failure path: focus stays on Save as default
+      const failDeferred = createDeferred<{
+        ok: boolean;
+        status: number;
+        json: () => Promise<Record<string, unknown>>;
+      }>();
+      mocks.fetchWithCsrf.mockReturnValueOnce(failDeferred.promise);
+
+      saveBtn.click();
+      await flushUi();
+
+      expect(document.activeElement).toBe(saveBtn);
+      expect(document.activeElement).not.toBe(document.body);
+      expect(saveBtn.hasAttribute('disabled')).toBe(false);
+      expect(saveBtn.getAttribute('aria-disabled')).toBe('true');
+      expect(saveBtn.getAttribute('aria-busy')).toBe('true');
+      expect(saveBtn.textContent?.trim()).toBe('Saving…');
+
+      // Duplicate clicks blocked while busy
+      saveBtn.click();
+      expect(mocks.fetchWithCsrf).toHaveBeenCalledTimes(1);
+
+      failDeferred.resolve({
+        ok: false,
+        status: 500,
+        json: async () => ({ error: 'Save failed' }),
+      });
+      await flushUi();
+
+      expect(saveBtn.isConnected).toBe(true);
+      expect(document.activeElement).toBe(saveBtn);
+      expect(saveBtn.getAttribute('aria-busy')).toBe('false');
+      expect(saveBtn.getAttribute('aria-disabled')).toBe('false');
+
+      // Success path: unmounts Save as default and moves focus to active sort pill
+      const successDeferred = createDeferred<{
+        ok: boolean;
+        status: number;
+        json: () => Promise<Record<string, unknown>>;
+      }>();
+      mocks.fetchWithCsrf.mockReturnValueOnce(successDeferred.promise);
+
+      saveBtn.click();
+      await flushUi();
+
+      expect(document.activeElement).toBe(saveBtn);
+      expect(saveBtn.getAttribute('aria-disabled')).toBe('true');
+      expect(saveBtn.getAttribute('aria-busy')).toBe('true');
+
+      successDeferred.resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          success: true,
+          defaultArticleSort: 'newest',
+          defaultFeedFilter: 'all',
+        }),
+      });
+      await flushUi();
+
+      expect(saveBtn.isConnected).toBe(false);
+      expect(document.activeElement).toBe(activeSortPill);
+      expect(document.activeElement).not.toBe(document.body);
+    });
+
+    it('moves interim focus to summarizeArticleButtonEl when activating Retry or Regenerate in the article reader', async () => {
+      mocks.page.url = new URL('http://localhost/articles/art-focus-1');
+      const target = mountComponent(ArticleReaderPageClient, {
+        data: {
+          article: {
+            id: 'art-focus-1',
+            feed_id: 'feed-1',
+            feed_title: 'Test Feed',
+            title: 'Focus Guard Reader Article',
+            url: 'https://example.com/article-1',
+            author: 'Author',
+            published_at: Date.now() - 3600_000,
+            summary: '<p>Short feed summary paragraph.</p>',
+            content: null,
+            ai_summary: 'Initial summary based on short excerpt.',
+            read: false,
+            saved: false,
+            hidden: false,
+            thumbs_up: false,
+            thumbs_down: false,
+            rejected: false,
+            crawl_status: 'idle',
+            full_text_fetched_at: null,
+            archive_url: null,
+            archive_content: null,
+            archive_title: null,
+          },
+          canSummarize: true,
+          hasFullText: false,
+          mode: 'app',
+          proxyAvailable: false,
+          globalSettings: { articleOpenMode: 'app', hideOnOpen: false },
+          userId: 'admin',
+          sessionId: 'test-session',
+        },
+      });
+      await flushUi();
+
+      const summarizeBtn = target.querySelector(
+        '[data-summarize-article]',
+      ) as HTMLButtonElement;
+      expect(summarizeBtn).not.toBeNull();
+
+      // 1. Trigger a summarize error so [data-retry-summarize] mounts
+      mocks.fetchWithCsrf.mockResolvedValueOnce({
+        ok: false,
+        status: 503,
+        json: async () => ({ error: 'Temporary AI outage', retryable: true }),
+      });
+
+      summarizeBtn.focus();
+      summarizeBtn.click();
+      await flushUi();
+
+      const retryBtn = target.querySelector(
+        '[data-retry-summarize]',
+      ) as HTMLButtonElement;
+      expect(retryBtn).not.toBeNull();
+
+      retryBtn.focus();
+      expect(document.activeElement).toBe(retryBtn);
+
+      const retryDeferred = createDeferred<{
+        ok: boolean;
+        status: number;
+        json: () => Promise<Record<string, unknown>>;
+      }>();
+      mocks.fetchWithCsrf.mockReturnValueOnce(retryDeferred.promise);
+
+      retryBtn.click();
+      await flushUi();
+
+      // Retry unmounted immediately, and interim focus moved to summarizeArticleButtonEl (never body)
+      expect(retryBtn.isConnected).toBe(false);
+      expect(document.activeElement).toBe(summarizeBtn);
+      expect(document.activeElement).not.toBe(document.body);
+      expect(summarizeBtn.getAttribute('aria-disabled')).toBe('true');
+      expect(summarizeBtn.getAttribute('aria-busy')).toBe('true');
+
+      retryDeferred.resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ai_summary: 'Fresh summary after retry.',
+        }),
+      });
+      await flushUi();
+
+      expect(document.activeElement).toBe(summarizeBtn);
+      expect(summarizeBtn.getAttribute('aria-busy')).toBe('false');
+
+      // 2. Upgrade body via Fetch full text so [data-regenerate-summary] mounts
+      const fetchFullTextBtn = findButtonByText(target, 'Fetch full text');
+      mocks.fetchWithCsrf.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          content: '<p>Full upgraded body content from publisher.</p>',
+          ai_summary: null,
+        }),
+      });
+
+      fetchFullTextBtn.click();
+      await flushUi();
+
+      const regenerateBtn = target.querySelector(
+        '[data-regenerate-summary]',
+      ) as HTMLButtonElement;
+      expect(regenerateBtn).not.toBeNull();
+
+      regenerateBtn.focus();
+      expect(document.activeElement).toBe(regenerateBtn);
+
+      const regenDeferred = createDeferred<{
+        ok: boolean;
+        status: number;
+        json: () => Promise<Record<string, unknown>>;
+      }>();
+      mocks.fetchWithCsrf.mockReturnValueOnce(regenDeferred.promise);
+
+      regenerateBtn.click();
+      await flushUi();
+
+      // Regenerate unmounted immediately, and interim focus moved to summarizeArticleButtonEl (never body)
+      expect(regenerateBtn.isConnected).toBe(false);
+      expect(document.activeElement).toBe(summarizeBtn);
+      expect(document.activeElement).not.toBe(document.body);
+      expect(summarizeBtn.getAttribute('aria-disabled')).toBe('true');
+      expect(summarizeBtn.getAttribute('aria-busy')).toBe('true');
+
+      regenDeferred.resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ai_summary: 'Regenerated full-body summary.',
+        }),
+      });
+      await flushUi();
+
+      expect(document.activeElement).toBe(summarizeBtn);
+      expect(summarizeBtn.getAttribute('aria-busy')).toBe('false');
+    });
+
+    it('keeps sidebar Log out focused with aria-disabled and aria-busy during performLogout and retains focus on abort or error', async () => {
+      const childrenSnippet = svelteClient.createRawSnippet(() => ({
+        render: () => '<div><p>Main content</p></div>',
+      }));
+
+      const target = mountComponent(LayoutClient, {
+        data: {
+          sessionId: 'test-session',
+          userId: 'admin',
+          feeds: [],
+          pinnedSearches: [],
+          totalFeeds: 1,
+          pausedFeeds: 0,
+        },
+        children: childrenSnippet,
+      });
+      await flushUi();
+
+      const sidebar = target.querySelector('#app-sidebar') as HTMLElement;
+      const moreToggle = findButtonByText(sidebar, 'More');
+      moreToggle.click();
+      await flushUi();
+
+      const logoutBtn = findButtonByText(sidebar, 'Log out');
+      expect(logoutBtn.hasAttribute('disabled')).toBe(false);
+      expect(logoutBtn.getAttribute('aria-disabled')).toBe('false');
+
+      logoutBtn.focus();
+      expect(document.activeElement).toBe(logoutBtn);
+
+      // Abort path
+      const abortDeferred = createDeferred<boolean>();
+      mocks.performLogout.mockImplementationOnce(
+        async (opts?: { onAborted?: () => void }) => {
+          const result = await abortDeferred.promise;
+          opts?.onAborted?.();
+          return result;
+        },
+      );
+
+      logoutBtn.click();
+      await flushUi();
+
+      expect(document.activeElement).toBe(logoutBtn);
+      expect(document.activeElement).not.toBe(document.body);
+      expect(logoutBtn.hasAttribute('disabled')).toBe(false);
+      expect(logoutBtn.getAttribute('aria-disabled')).toBe('true');
+      expect(logoutBtn.getAttribute('aria-busy')).toBe('true');
+      expect(logoutBtn.textContent?.trim()).toBe('Logging out...');
+
+      // Duplicate click and keyboard activation blocked while busy
+      logoutBtn.click();
+      expect(pressKey(logoutBtn, 'Enter').defaultPrevented).toBe(true);
+      expect(pressKey(logoutBtn, ' ').defaultPrevented).toBe(true);
+      expect(mocks.performLogout).toHaveBeenCalledTimes(1);
+
+      abortDeferred.resolve(false);
+      await flushUi();
+
+      expect(document.activeElement).toBe(logoutBtn);
+      expect(document.activeElement).not.toBe(document.body);
+      expect(logoutBtn.getAttribute('aria-busy')).toBe('false');
+      expect(logoutBtn.getAttribute('aria-disabled')).toBe('false');
+      expect(logoutBtn.textContent?.trim()).toBe('Log out');
+
+      // Error path: rejecting performLogout still retains focus on Log out
+      const errorDeferred = createDeferred<boolean>();
+      mocks.performLogout.mockReturnValueOnce(errorDeferred.promise);
+
+      logoutBtn.click();
+      await flushUi();
+
+      expect(document.activeElement).toBe(logoutBtn);
+      expect(logoutBtn.getAttribute('aria-busy')).toBe('true');
+
+      errorDeferred.reject(new Error('Network error'));
+      await flushUi();
+
+      expect(document.activeElement).toBe(logoutBtn);
+      expect(document.activeElement).not.toBe(document.body);
+      expect(logoutBtn.getAttribute('aria-busy')).toBe('false');
+      expect(logoutBtn.getAttribute('aria-disabled')).toBe('false');
     });
   });
 });

@@ -412,6 +412,33 @@ export function settlePendingAiMetadataIfIneligible(
   );
 }
 
+export function findIneligiblePendingAiMetadataArticleIds(
+  now = Date.now(),
+  db: Database.Database = getDb(),
+): string[] {
+  const rows = db
+    .prepare(
+      `SELECT article_id
+       FROM article_ai_metadata
+       WHERE analysis_status = 'pending'`,
+    )
+    .all() as Array<{ article_id: string }>;
+  if (rows.length === 0) return [];
+  const ineligibleIds: string[] = [];
+  for (const row of rows) {
+    if (
+      !canAnalyzeExistingArticle(row.article_id, {
+        interactive: false,
+        now,
+        db,
+      })
+    ) {
+      ineligibleIds.push(row.article_id);
+    }
+  }
+  return ineligibleIds;
+}
+
 export function settleAllIneligiblePendingAiMetadata(
   now = Date.now(),
   db: Database.Database = getDb(),

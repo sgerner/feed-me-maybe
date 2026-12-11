@@ -34,8 +34,30 @@ const memory = vi.hoisted(() => {
     async getMetaValue(key: string) {
       return meta.get(key);
     },
+    async getMetaValues(keys: readonly string[]) {
+      return new Map(keys.map((key) => [key, meta.get(key)]));
+    },
     async putMetaValue(key: string, value: string | number) {
       meta.set(key, value);
+    },
+    async putMetaValues(
+      entries: ReadonlyArray<readonly [string, string | number]>,
+    ) {
+      for (const [key, value] of entries) meta.set(key, value);
+    },
+    async updateMetaValues<T>(
+      readKeys: readonly string[],
+      compute: (values: ReadonlyMap<string, string | number | undefined>) => {
+        writes?: ReadonlyArray<readonly [string, string | number]>;
+        result: T;
+      },
+    ) {
+      const snapshot = new Map(readKeys.map((key) => [key, meta.get(key)]));
+      const { writes, result } = compute(snapshot);
+      if (writes) {
+        for (const [key, value] of writes) meta.set(key, value);
+      }
+      return result;
     },
     async clearOfflineStores() {
       for (const records of stores.values()) records.clear();
@@ -118,6 +140,7 @@ import {
   replayMutationBatch,
   replayOfflineMutations,
   requeueBlockedMutations,
+  requeueStrandedReadingCheckpoints,
   resetPendingOfflineMutations,
   retryBlockedOfflineMutations,
   type OfflineOutboxChangeDetail,
@@ -127,7 +150,10 @@ import {
   activateOfflineUser,
   cacheArticles,
   clearOfflinePrivateData,
+  getCachedArticleById,
   getCachedArticles,
+  getCachedHistoryArticles,
+  getCachedSavedArticles,
   persistOfflineGlobalSettings,
 } from './store';
 import { installOfflineSync } from './sync';
@@ -524,6 +550,51 @@ describe('offline mutation outbox', () => {
     expect(memory.outboxWrites).toBe(0);
     expect(outboxStore.size).toBe(0);
     expect(events).toEqual([]);
+
+    // Mid-flight clear during post-fence pre-boost restore aborts without writing cached articles or emitting stale events
+    await activateOfflineUser('test-user');
+    await cacheArticles('test-user', [
+      {
+        id: 'fenced-post-boost',
+        url: 'https://example.com/fenced-post-boost',
+        title: 'Fenced Post-Boost Article',
+        hidden: true,
+        hide_on_open: false,
+        hide_reason: 'rejected',
+        thumbs_up: false,
+        boosted: false,
+        thumbs_down: true,
+        rejected: true,
+      },
+    ]);
+    await enqueueOfflineMutation('test-user', {
+      articleId: 'fenced-post-boost',
+      type: 'boost',
+      queuedAt: 1_000,
+    });
+    events.length = 0;
+    memory.articleWrites = 0;
+    const articlesStore = memory.stores.get('articles')!;
+    const originalArticleValues = articlesStore.values.bind(articlesStore);
+    let postFenceClearDone: Promise<void> | undefined;
+    vi.spyOn(articlesStore, 'values').mockImplementationOnce(() => {
+      const snapshot = [...originalArticleValues()];
+      postFenceClearDone = clearOfflinePrivateData();
+      return snapshot.values();
+    });
+    expect(
+      await clearSupersededOfflineMutations(
+        'test-user',
+        'fenced-post-boost',
+        'unthumbs_up',
+      ),
+    ).toEqual([]);
+    await postFenceClearDone;
+    vi.restoreAllMocks();
+    expect(memory.articleWrites).toBe(0);
+    expect(outboxStore.size).toBe(0);
+    expect(articlesStore.size).toBe(0);
+    expect(events).toEqual([]);
   });
 
   it('builds a replay request with a stable idempotency identity', () => {
@@ -893,6 +964,134 @@ describe('offline mutation outbox', () => {
         ),
       ).toEqual([entry.id]);
     }
+  });
+
+  it('restores pre-boost cached article state on unthumbs_up without deadlocking subsequent offline storage operations', async () => {
+    await activateOfflineUser('test-user');
+    await cacheArticles('test-user', [
+      {
+        id: 'boosted-then-unliked',
+        url: 'https://example.com/boosted-then-unliked',
+        title: 'Boosted Then Unliked Story',
+        hidden: true,
+        hide_on_open: false,
+        hide_reason: 'rejected',
+        thumbs_up: false,
+        boosted: false,
+        thumbs_down: true,
+        rejected: true,
+      },
+    ]);
+
+    const queuedBoost = await enqueueOfflineMutation('test-user', {
+      articleId: 'boosted-then-unliked',
+      type: 'boost',
+      queuedAt: 1_000,
+    });
+
+    const boostedBefore = (await getCachedArticles('test-user')).find(
+      (item) => item.id === 'boosted-then-unliked',
+    );
+    expect(boostedBefore).toMatchObject({
+      hidden: false,
+      thumbs_up: true,
+      boosted: true,
+      thumbs_down: false,
+      rejected: false,
+    });
+    expect(boostedBefore?.preBoostState).toBeDefined();
+
+    const removed = await clearSupersededOfflineMutations(
+      'test-user',
+      'boosted-then-unliked',
+      'unthumbs_up',
+    );
+    expect(removed).toEqual([queuedBoost.id]);
+    expect(await getOfflineMutations('test-user')).toEqual([]);
+
+    const restored = (await getCachedArticles('test-user')).find(
+      (item) => item.id === 'boosted-then-unliked',
+    );
+    expect(restored).toMatchObject({
+      hidden: true,
+      hide_on_open: false,
+      hide_reason: 'rejected',
+      thumbs_up: false,
+      boosted: false,
+      thumbs_down: true,
+      rejected: true,
+    });
+    expect(restored?.preBoostState).toBeUndefined();
+
+    // Subsequent serialized store operations must resolve without hanging
+    await cacheArticles('test-user', [
+      {
+        id: 'after-unlike-cache',
+        url: 'https://example.com/after-unlike-cache',
+        title: 'After Unlike Cache Story',
+        hidden: false,
+      },
+    ]);
+    const followUpMutation = await enqueueOfflineMutation('test-user', {
+      articleId: 'after-unlike-cache',
+      type: 'save',
+      queuedAt: 2_000,
+    });
+    expect(followUpMutation.articleId).toBe('after-unlike-cache');
+    expect(
+      (await getCachedArticles('test-user')).find(
+        (item) => item.id === 'after-unlike-cache',
+      ),
+    ).toMatchObject({
+      id: 'after-unlike-cache',
+      saved: true,
+    });
+
+    // A failure during post-fence cache mirroring is non-fatal and still emits outbox change events
+    await cacheArticles('test-user', [
+      {
+        id: 'boosted-mirror-failure',
+        url: 'https://example.com/boosted-mirror-failure',
+        title: 'Boosted Mirror Failure Story',
+        hidden: true,
+        hide_on_open: false,
+        hide_reason: 'rejected',
+        thumbs_up: false,
+        boosted: false,
+        thumbs_down: true,
+        rejected: true,
+      },
+    ]);
+    const queuedBoostForError = await enqueueOfflineMutation('test-user', {
+      articleId: 'boosted-mirror-failure',
+      type: 'boost',
+      queuedAt: 3_000,
+    });
+    const events: OfflineOutboxChangeDetail[] = [];
+    vi.stubGlobal('dispatchEvent', (event: Event) => {
+      if (event.type === OFFLINE_OUTBOX_CHANGE_EVENT) {
+        events.push((event as CustomEvent<OfflineOutboxChangeDetail>).detail);
+      }
+      return true;
+    });
+    const origReplaceRecords = memory.replaceRecords.bind(memory);
+    vi.spyOn(memory, 'replaceRecords').mockImplementation(
+      async (name, records, removed) => {
+        if (name === 'articles') {
+          throw new Error('simulated cache mirror failure');
+        }
+        return origReplaceRecords(name, records, removed);
+      },
+    );
+    expect(
+      await clearSupersededOfflineMutations(
+        'test-user',
+        'boosted-mirror-failure',
+        'unthumbs_up',
+      ),
+    ).toEqual([queuedBoostForError.id]);
+    expect(events).toHaveLength(1);
+    expect(events[0]?.scope).toBe('test-user');
   });
 
   it('preserves captured hideOnOpen intent and idempotencyKey when hideOnOpen changes while offline across 503 backoff, 401 auth recovery, and 409 conflict retries', async () => {
@@ -3717,6 +3916,17 @@ describe('offline mutation outbox', () => {
       await vi.waitFor(() => {
         expect(syncRegister).toHaveBeenCalledTimes(1);
       });
+
+      const byId = await getCachedArticleById('test-user', 'art-mirror-quota');
+      expect(byId?.read).toBe(true);
+      const unread = await getCachedArticles('test-user', { unreadOnly: true });
+      expect(unread.map((article) => article.id)).not.toContain(
+        'art-mirror-quota',
+      );
+      const history = await getCachedHistoryArticles('test-user');
+      expect(history.map((article) => article.id)).toContain(
+        'art-mirror-quota',
+      );
     } finally {
       putSpy.mockRestore();
       if (originalDispatch) {
@@ -3729,6 +3939,178 @@ describe('offline mutation outbox', () => {
       } else {
         delete (globalThis as Record<string, unknown>).navigator;
       }
+    }
+  });
+
+  it('overlays hidden, downvoted, saved, and read outbox mutations across all cached article readers when mirroring hits QuotaExceededError', async () => {
+    await activateOfflineUser('test-user');
+    await cacheArticles('test-user', [
+      {
+        id: 'art-quota-hide',
+        url: 'https://example.com/art-quota-hide',
+        title: 'Hide Under Quota',
+        read: false,
+        hidden: false,
+        saved: false,
+      },
+      {
+        id: 'art-quota-downvote',
+        url: 'https://example.com/art-quota-downvote',
+        title: 'Downvote Under Quota',
+        read: false,
+        hidden: false,
+        thumbs_down: false,
+        saved: false,
+      },
+      {
+        id: 'art-quota-save',
+        url: 'https://example.com/art-quota-save',
+        title: 'Save Under Quota',
+        read: false,
+        hidden: false,
+        saved: false,
+      },
+      {
+        id: 'art-quota-read',
+        url: 'https://example.com/art-quota-read',
+        title: 'Read Under Quota',
+        read: false,
+        hidden: false,
+        saved: false,
+      },
+    ]);
+
+    const putSpy = vi
+      .spyOn(memory, 'putRecords')
+      .mockImplementation(async (name, records) => {
+        if (name === 'articles') {
+          throw new DOMException('Storage full', 'QuotaExceededError');
+        }
+        const store = memory.stores.get(name)!;
+        for (const record of records) {
+          const val = record as { key?: string; id?: string };
+          store.set(val.key ?? val.id ?? '', record);
+        }
+      });
+
+    try {
+      await enqueueOfflineMutations('test-user', [
+        { articleId: 'art-quota-hide', type: 'hide' },
+        { articleId: 'art-quota-downvote', type: 'thumbs_down' },
+        { articleId: 'art-quota-save', type: 'save' },
+        { articleId: 'art-quota-read', type: 'read' },
+      ]);
+
+      const visible = await getCachedArticles('test-user', {
+        visibleOnly: true,
+      });
+      expect(visible.map((article) => article.id).sort()).toEqual([
+        'art-quota-read',
+        'art-quota-save',
+      ]);
+
+      const saved = await getCachedSavedArticles('test-user');
+      expect(saved.map((article) => article.id)).toEqual(['art-quota-save']);
+      expect(saved[0]?.saved).toBe(true);
+
+      const history = await getCachedHistoryArticles('test-user');
+      expect(history.map((article) => article.id)).toEqual(['art-quota-read']);
+
+      const hiddenById = await getCachedArticleById(
+        'test-user',
+        'art-quota-hide',
+      );
+      expect(hiddenById).toMatchObject({
+        id: 'art-quota-hide',
+        hidden: true,
+        hide_reason: 'manual_hide',
+      });
+
+      const downvotedById = await getCachedArticleById(
+        'test-user',
+        'art-quota-downvote',
+      );
+      expect(downvotedById).toMatchObject({
+        id: 'art-quota-downvote',
+        thumbs_down: true,
+        rejected: true,
+        hidden: true,
+        hide_reason: 'rejected',
+      });
+
+      const savedById = await getCachedArticleById(
+        'test-user',
+        'art-quota-save',
+      );
+      expect(savedById?.saved).toBe(true);
+
+      const readById = await getCachedArticleById(
+        'test-user',
+        'art-quota-read',
+      );
+      expect(readById?.read).toBe(true);
+    } finally {
+      putSpy.mockRestore();
+    }
+  });
+
+  it('preserves an earlier unmirrored save mutation when a subsequent mutation mirror succeeds', async () => {
+    await activateOfflineUser('test-user');
+    await cacheArticles('test-user', [
+      {
+        id: 'art-partial-mirror',
+        url: 'https://example.com/art-partial-mirror',
+        title: 'Partial Mirror Recovery',
+        read: false,
+        hidden: false,
+        saved: false,
+      },
+    ]);
+
+    let failArticleMirror = true;
+    const putSpy = vi
+      .spyOn(memory, 'putRecords')
+      .mockImplementation(async (name, records) => {
+        if (name === 'articles' && failArticleMirror) {
+          throw new DOMException('Storage full', 'QuotaExceededError');
+        }
+        const store = memory.stores.get(name)!;
+        for (const record of records) {
+          const val = record as { key?: string; id?: string };
+          store.set(val.key ?? val.id ?? '', record);
+        }
+      });
+
+    try {
+      await enqueueOfflineMutations('test-user', [
+        { articleId: 'art-partial-mirror', type: 'save' },
+      ]);
+      expect(
+        (await getCachedSavedArticles('test-user')).map((a) => a.id),
+      ).toEqual(['art-partial-mirror']);
+
+      failArticleMirror = false;
+      await enqueueOfflineMutations('test-user', [
+        { articleId: 'art-partial-mirror', type: 'read' },
+      ]);
+
+      const byId = await getCachedArticleById(
+        'test-user',
+        'art-partial-mirror',
+      );
+      expect(byId).toMatchObject({
+        id: 'art-partial-mirror',
+        saved: true,
+        read: true,
+      });
+      expect(
+        (await getCachedSavedArticles('test-user')).map((a) => a.id),
+      ).toEqual(['art-partial-mirror']);
+      expect(
+        (await getCachedHistoryArticles('test-user')).map((a) => a.id),
+      ).toEqual(['art-partial-mirror']);
+    } finally {
+      putSpy.mockRestore();
     }
   });
 
@@ -4232,5 +4614,123 @@ describe('offline mutation outbox', () => {
         },
       ),
     ).toEqual([]);
+  });
+
+  it('recovers previously stranded HTTP 400 reading_checkpoint mutations once during replay while leaving invalid checkpoints blocked', async () => {
+    await activateOfflineUser('alice');
+    const strandedValid = mutation(
+      1,
+      'article-stranded',
+      'reading_checkpoint',
+      {
+        scope: 'alice',
+        state: 'blocked',
+        blockedStatus: 400,
+        lastError: 'ratio must be a number between 0 and 1',
+        checkpoint: {
+          ratio: 0.65,
+          headingId: 'sec-2',
+          headingText: 'Section 2',
+          updatedAt: 2_500,
+        },
+      },
+    );
+    const strandedRepeat400 = mutation(
+      2,
+      'article-repeat-400',
+      'reading_checkpoint',
+      {
+        scope: 'alice',
+        state: 'blocked',
+        blockedStatus: 400,
+        lastError: 'ratio must be a number between 0 and 1',
+        checkpoint: {
+          ratio: 0.4,
+          headingId: null,
+          headingText: null,
+          updatedAt: 2_600,
+        },
+      },
+    );
+    const invalidRatio = mutation(3, 'article-invalid', 'reading_checkpoint', {
+      scope: 'alice',
+      state: 'blocked',
+      blockedStatus: 400,
+      lastError: 'ratio must be a number between 0 and 1',
+      checkpoint: {
+        ratio: Number.NaN,
+        headingId: null,
+        headingText: null,
+        updatedAt: 2_700,
+      },
+    });
+    const nonCheckpoint400 = mutation(4, 'article-save-400', 'save', {
+      scope: 'alice',
+      state: 'blocked',
+      blockedStatus: 400,
+      lastError: 'Invalid request',
+    });
+
+    const requeued = requeueStrandedReadingCheckpoints(
+      [strandedValid, strandedRepeat400, invalidRatio, nonCheckpoint400],
+      5_000,
+    );
+    expect(requeued[0]).toMatchObject({
+      state: 'pending',
+      blockedStatus: undefined,
+      recoveredCheckpoint400: true,
+      nextAttemptAt: 5_000,
+    });
+    expect(requeued[1]).toMatchObject({
+      state: 'pending',
+      blockedStatus: undefined,
+      recoveredCheckpoint400: true,
+    });
+    expect(requeued[2]).toBe(invalidRatio);
+    expect(requeued[3]).toBe(nonCheckpoint400);
+
+    await memory.putRecords('outbox', [
+      strandedValid,
+      strandedRepeat400,
+      invalidRatio,
+      nonCheckpoint400,
+    ]);
+
+    const sentIds: string[] = [];
+    const fetchImpl = vi.fn<typeof fetch>(async (_input, init) => {
+      const payload = JSON.parse(String(init?.body ?? '{}')) as {
+        articleId: string;
+        ratio?: number;
+      };
+      sentIds.push(payload.articleId);
+      if (payload.articleId === 'article-repeat-400') {
+        return Response.json({ error: 'Still invalid' }, { status: 400 });
+      }
+      expect(payload.ratio).toBe(0.65);
+      return Response.json({ ok: true });
+    });
+
+    const firstResult = await replayOfflineMutations('alice', {
+      fetchImpl,
+      now: 10_000,
+    });
+    expect(firstResult.synced).toBe(1);
+    expect(sentIds).toEqual(['article-stranded', 'article-repeat-400']);
+
+    const remainingAfterFirst = await getOfflineMutations('alice');
+    expect(remainingAfterFirst.map((item) => item.articleId)).toEqual([
+      'article-repeat-400',
+      'article-invalid',
+      'article-save-400',
+    ]);
+    expect(remainingAfterFirst[0]).toMatchObject({
+      state: 'blocked',
+      blockedStatus: 400,
+      recoveredCheckpoint400: true,
+    });
+
+    // Second replay must not retry article-repeat-400 again
+    await replayOfflineMutations('alice', { fetchImpl, now: 20_000 });
+    expect(sentIds).toEqual(['article-stranded', 'article-repeat-400']);
   });
 });
