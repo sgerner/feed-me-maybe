@@ -22,6 +22,7 @@
   } from '#lib/client/open-article.ts';
   import {
     executeArticleTriage,
+    resolveTriageErrorToastMessage,
     type TriageAction,
   } from '#lib/client/triage.ts';
   import {
@@ -1449,6 +1450,119 @@
     };
   }
 
+  function rollbackOptimisticDigestOpen(
+    current: WeeklyDigest,
+    previousArticle: DigestArticle,
+    willAutoHide: boolean,
+  ): WeeklyDigest {
+    const targetCurrent = findDigestArticle(current, previousArticle.id);
+    if (!targetCurrent) return current;
+
+    const patchRevertArticle = (item: DigestArticle): DigestArticle =>
+      item.id === previousArticle.id
+        ? {
+            ...item,
+            read: previousArticle.read,
+            ...(willAutoHide ? { hidden: previousArticle.hidden } : {}),
+          }
+        : item;
+
+    const patchRevertStories = (
+      stories: DigestStory[] | undefined,
+    ): DigestStory[] =>
+      (stories || []).map((story) =>
+        story.article.id === previousArticle.id
+          ? { ...story, article: patchRevertArticle(story.article) }
+          : story,
+      );
+
+    const hasInAll = current.allArticles.some(
+      (item) => item.id === previousArticle.id,
+    );
+    const nextAllArticles = current.allArticles.map(patchRevertArticle);
+    const nextThemes = (current.themes || []).map((theme) => ({
+      ...theme,
+      articles: theme.articles.map(patchRevertArticle),
+    }));
+
+    let readCount: number;
+    let unreadCount: number;
+    let savedCount: number;
+    let hiddenReadCount: number;
+
+    if (
+      hasInAll &&
+      nextAllArticles.length >=
+        (current.inclusionCounts?.eligibleArticles ?? current.totalArticles)
+    ) {
+      readCount = 0;
+      unreadCount = 0;
+      savedCount = 0;
+      hiddenReadCount = 0;
+      for (const item of nextAllArticles) {
+        if (isTrue(item.read)) {
+          readCount += 1;
+          if (isTrue(item.hidden)) hiddenReadCount += 1;
+        } else {
+          unreadCount += 1;
+        }
+        if (isTrue(item.saved)) savedCount += 1;
+      }
+    } else {
+      const revertedArticle = patchRevertArticle(targetCurrent);
+      const wasRead = isTrue(targetCurrent.read);
+      const nowRead = isTrue(revertedArticle.read);
+      const wasHiddenRead = wasRead && isTrue(targetCurrent.hidden);
+      const nowHiddenRead = nowRead && isTrue(revertedArticle.hidden);
+
+      readCount = Math.max(
+        0,
+        (current.inclusionCounts?.read ?? 0) +
+          (nowRead ? 1 : 0) -
+          (wasRead ? 1 : 0),
+      );
+      unreadCount = Math.max(
+        0,
+        (current.inclusionCounts?.unread ?? current.unreadArticles) +
+          (nowRead ? 0 : 1) -
+          (wasRead ? 0 : 1),
+      );
+      savedCount = current.inclusionCounts?.saved ?? current.savedArticles;
+      hiddenReadCount = Math.max(
+        0,
+        (current.inclusionCounts?.hiddenRead ?? 0) +
+          (nowHiddenRead ? 1 : 0) -
+          (wasHiddenRead ? 1 : 0),
+      );
+    }
+
+    return {
+      ...current,
+      unreadArticles: unreadCount,
+      savedArticles: savedCount,
+      allArticles: nextAllArticles,
+      topStories: patchRevertStories(current.topStories),
+      missedStories: patchRevertStories(current.missedStories),
+      themes: nextThemes,
+      briefing: current.briefing
+        ? {
+            ...current.briefing,
+            topSignal: patchRevertStories(current.briefing.topSignal),
+            worthYourTime: patchRevertStories(current.briefing.worthYourTime),
+            whatChanged: patchRevertStories(current.briefing.whatChanged),
+          }
+        : current.briefing,
+      inclusionCounts: {
+        ...current.inclusionCounts,
+        read: readCount,
+        unread: unreadCount,
+        visibleUnread: unreadCount,
+        saved: savedCount,
+        hiddenRead: hiddenReadCount,
+      },
+    };
+  }
+
   async function recordDigestExternalOpen(
     article: DigestArticle,
   ): Promise<void> {
@@ -1477,21 +1591,40 @@
       allowHidden: false,
     });
 
+    const originQueryKey = currentDigestQueryKey;
+    const originGeneratedAt = digest.generatedAt;
     digest = applyOptimisticDigestOpen(
       digest,
       previousArticle.id,
       transition.willAutoHide,
     );
 
-    await submitArticleOpenIntent({
-      scope: offlineScope(),
-      article: toOfflineSnapshot(previousArticle),
-      hideOnOpen,
-      isOnline: !isOffline,
-      onSynced: () => {
-        void invalidate('app:reader-counts');
-      },
-    });
+    try {
+      await submitArticleOpenIntent({
+        scope: offlineScope(),
+        article: toOfflineSnapshot(previousArticle),
+        hideOnOpen,
+        isOnline: !isOffline,
+        onSynced: () => {
+          void invalidate('app:reader-counts');
+        },
+      });
+    } catch (err) {
+      if (
+        currentDigestQueryKey === originQueryKey &&
+        digest.generatedAt === originGeneratedAt
+      ) {
+        digest = rollbackOptimisticDigestOpen(
+          digest,
+          previousArticle,
+          transition.willAutoHide,
+        );
+      }
+      addToast(
+        resolveTriageErrorToastMessage(err, 'Could not mark article as opened'),
+        'error',
+      );
+    }
   }
 
   function getVisibleDigestCardElements(): HTMLElement[] {

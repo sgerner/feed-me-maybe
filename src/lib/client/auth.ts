@@ -4,8 +4,6 @@ import {
   clearSessionExpired,
   isSessionExpired,
   markSessionExpired,
-  SESSION_AUTH_CHANGE_EVENT,
-  type SessionAuthChangeDetail,
   subscribeSessionAuth,
 } from '#lib/client/session-auth.ts';
 import type { OfflineMutation } from '#lib/offline/index.ts';
@@ -16,8 +14,6 @@ export {
   clearSessionExpired,
   isSessionExpired,
   markSessionExpired,
-  SESSION_AUTH_CHANGE_EVENT,
-  type SessionAuthChangeDetail,
   subscribeSessionAuth,
 };
 
@@ -67,7 +63,7 @@ export function isUnauthorizedError(
   );
 }
 
-export function currentReturnToPath(): string {
+function currentReturnToPath(): string {
   const loc =
     (typeof window !== 'undefined' ? window.location : undefined) ??
     (typeof location !== 'undefined' ? location : undefined);
@@ -128,7 +124,7 @@ function defaultConfirmUnsynced(unsyncedCount: number | null): boolean {
   return window.confirm(message);
 }
 
-export async function exitAuthenticatedShell(): Promise<void> {
+async function exitAuthenticatedShell(): Promise<void> {
   if (
     typeof window !== 'undefined' &&
     typeof window.location?.assign === 'function'

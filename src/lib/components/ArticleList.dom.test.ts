@@ -2117,4 +2117,146 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
     expect(doneCard.querySelector('[data-reading-progress-cue]')).toBeNull();
     expect(doneCard.querySelector('[data-reading-progress-bar]')).toBeNull();
   });
+
+  it('rolls back optimistic external open and shows OFFLINE_STORAGE_FULL_TOAST_MESSAGE when fallback outbox persistence hits QuotaExceededError', async () => {
+    csrfMocks.fetchWithCsrf.mockRejectedValueOnce(
+      new TypeError('Failed to fetch'),
+    );
+    const windowOpenSpy = vi
+      .spyOn(env.window, 'open')
+      .mockImplementation(() => null);
+    offlineMocks.enqueueOfflineMutation.mockRejectedValueOnce(
+      new DOMException('Quota exceeded', 'QuotaExceededError'),
+    );
+
+    const onSnapshotCountDelta = vi.fn();
+    const prevGlobalSettings = pageState.page.data.globalSettings;
+
+    try {
+      pageState.page.data.globalSettings = {
+        articleOpenMode: 'tab',
+        hideOnOpen: true,
+      };
+
+      const target = env.document.createElement('div');
+      env.document.body.appendChild(target);
+      mounted = mount(ArticleList, {
+        target,
+        props: {
+          onSnapshotCountDelta,
+          articles: [
+            {
+              id: 'open-quota-1',
+              feed_id: 'feed-1',
+              feed_title: 'Systems Daily',
+              title: 'External Open Quota Story',
+              url: 'https://publisher.example.com/open-quota-1',
+              fetched_at: 1_500_000,
+              read: false,
+              saved: false,
+              hidden: false,
+              thumbs_up: false,
+              thumbs_down: false,
+            },
+          ],
+        },
+      });
+      await tick();
+
+      const cardLink = target.querySelector(
+        '#article-open-quota-1 a[href="https://publisher.example.com/open-quota-1"]',
+      ) as HTMLAnchorElement;
+      expect(cardLink).toBeTruthy();
+
+      dispatchPointerMouseEvent(env, cardLink, 'click', { button: 0 });
+
+      await vi.waitFor(() => {
+        expect(
+          getToasts().some(
+            (t) =>
+              t.type === 'error' &&
+              t.message === OFFLINE_STORAGE_FULL_TOAST_MESSAGE,
+          ),
+        ).toBe(true);
+      });
+
+      // Optimistic removal was rolled back so the card remains mounted and unread
+      await vi.waitFor(() => {
+        expect(target.querySelector('#article-open-quota-1')).toBeTruthy();
+      });
+      expect(onSnapshotCountDelta).toHaveBeenCalledWith(-1);
+      expect(onSnapshotCountDelta).toHaveBeenCalledWith(1);
+    } finally {
+      pageState.page.data.globalSettings = prevGlobalSettings;
+      windowOpenSpy.mockRestore();
+    }
+  });
+
+  it('shows OFFLINE_STORAGE_FULL_TOAST_MESSAGE when openOfflineArticleInModal hits QuotaExceededError', async () => {
+    const originalOnLine = Object.getOwnPropertyDescriptor(navigator, 'onLine');
+    Object.defineProperty(navigator, 'onLine', {
+      configurable: true,
+      value: false,
+    });
+    offlineMocks.enqueueOfflineMutation.mockRejectedValueOnce(
+      new DOMException('Quota exceeded', 'QuotaExceededError'),
+    );
+    const openCachedArticle = vi.fn(async () => undefined);
+
+    try {
+      const target = env.document.createElement('div');
+      env.document.body.appendChild(target);
+      mounted = mount(ArticleList, {
+        target,
+        context: new Map<unknown, unknown>([
+          ['openCachedArticle', openCachedArticle],
+        ]),
+        props: {
+          articles: [
+            {
+              id: 'offline-modal-quota-1',
+              feed_id: 'feed-1',
+              feed_title: 'Systems Daily',
+              title: 'Offline Modal Quota Story',
+              url: 'https://publisher.example.com/offline-modal-quota-1',
+              fetched_at: 1_500_000,
+              read: false,
+              saved: false,
+              hidden: false,
+              thumbs_up: false,
+              thumbs_down: false,
+            },
+          ],
+        },
+      });
+      await tick();
+
+      const cardLink = target.querySelector(
+        '#article-offline-modal-quota-1 a',
+      ) as HTMLAnchorElement;
+      expect(cardLink).toBeTruthy();
+
+      cardLink.click();
+
+      await vi.waitFor(() => {
+        expect(
+          getToasts().some(
+            (t) =>
+              t.type === 'error' &&
+              t.message === OFFLINE_STORAGE_FULL_TOAST_MESSAGE,
+          ),
+        ).toBe(true);
+      });
+      expect(openCachedArticle).toHaveBeenCalledTimes(1);
+    } finally {
+      if (originalOnLine) {
+        Object.defineProperty(navigator, 'onLine', originalOnLine);
+      } else {
+        Object.defineProperty(navigator, 'onLine', {
+          configurable: true,
+          value: true,
+        });
+      }
+    }
+  });
 });

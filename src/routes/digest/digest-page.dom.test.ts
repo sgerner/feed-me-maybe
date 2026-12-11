@@ -22,6 +22,7 @@ import {
   persistOfflineGlobalSettings,
 } from '#lib/offline/store.ts';
 import { getToasts, removeToast } from '#lib/stores/toast.svelte.ts';
+import { OFFLINE_STORAGE_FULL_TOAST_MESSAGE } from '#lib/client/triage.ts';
 import {
   SHORTCUT_SHELL_CONTEXT_KEY,
   type ShortcutKeyEvent,
@@ -90,8 +91,32 @@ vi.mock('#lib/offline/db.ts', async (importOriginal) => {
       ...(getBridge().stores.get(name)?.values() ?? []),
     ],
     getMetaValue: async (key: string) => getBridge().meta.get(key),
+    getMetaValues: async (keys: readonly string[]) =>
+      new Map(keys.map((key) => [key, getBridge().meta.get(key)])),
     putMetaValue: async (key: string, value: string | number) => {
       getBridge().meta.set(key, value);
+    },
+    putMetaValues: async (
+      entries: ReadonlyArray<readonly [string, string | number]>,
+    ) => {
+      for (const [key, value] of entries) getBridge().meta.set(key, value);
+    },
+    updateMetaValues: async <T>(
+      readKeys: readonly string[],
+      compute: (values: ReadonlyMap<string, string | number | undefined>) => {
+        writes?: ReadonlyArray<readonly [string, string | number]>;
+        result: T;
+      },
+    ) => {
+      const bridgeMeta = getBridge().meta;
+      const snapshot = new Map(
+        readKeys.map((key) => [key, bridgeMeta.get(key)]),
+      );
+      const { writes, result } = compute(snapshot);
+      if (writes) {
+        for (const [key, value] of writes) bridgeMeta.set(key, value);
+      }
+      return result;
     },
     clearOfflineStores: async () => {
       getBridge().reset();
@@ -120,12 +145,16 @@ vi.mock('#lib/offline/db.ts', async (importOriginal) => {
       sequenceKey: string,
       nextSequence: number,
     ) => {
-      const map = getBridge().stores.get('outbox');
+      const bridge = getBridge();
+      if (bridge.outboxWriteError) {
+        throw bridge.outboxWriteError;
+      }
+      const map = bridge.stores.get('outbox');
       if (map) {
         for (const key of removed) map.delete(key);
         for (const record of records) map.set(keyFor(record), record);
       }
-      getBridge().meta.set(sequenceKey, nextSequence);
+      bridge.meta.set(sequenceKey, nextSequence);
     },
     settleOutboxReplay: async (
       updated: Array<Record<string, unknown> & { id: string }>,
@@ -182,6 +211,7 @@ interface ClientBundleModule {
 interface MemoryOfflineDb {
   stores: Map<string, Map<string, unknown>>;
   meta: Map<string, string | number>;
+  outboxWriteError: Error | null;
   reset: () => void;
 }
 
@@ -240,14 +270,17 @@ function createMemoryOfflineDb(): MemoryOfflineDb {
     ['outbox', new Map()],
   ]);
   const meta = new Map<string, string | number>();
-  return {
+  const db: MemoryOfflineDb = {
     stores,
     meta,
+    outboxWriteError: null,
     reset() {
       for (const map of stores.values()) map.clear();
       meta.clear();
+      db.outboxWriteError = null;
     },
   };
+  return db;
 }
 
 function createMemoryStorage(): Storage {
@@ -6399,6 +6432,367 @@ describe('Calm Daily Briefing consolidated client controls, snapshots, offline b
     await ctx.unmountPage();
   });
 
+  it('matches visible label prefixes on Sources panel buttons for singular, plural, and whitespace-padded titles and keeps names stable when toggled', async () => {
+    const now = 1_700_000_000_000;
+    const pluralA = makeDigestArticle(
+      'src-plural-1',
+      'feed-systems',
+      'Systems Engineering Weekly',
+      'Kernel Queue Tuning',
+      0.95,
+      now,
+    );
+    const pluralB = makeDigestArticle(
+      'src-plural-2',
+      'feed-systems',
+      'Systems Engineering Weekly',
+      'Storage Engine Compaction',
+      0.91,
+      now - 60_000,
+    );
+    const singular = makeDigestArticle(
+      'src-singular-1',
+      'feed-solo',
+      'Solo Dispatch',
+      'Single Story Briefing',
+      0.88,
+      now - 120_000,
+    );
+    const paddedA = makeDigestArticle(
+      'src-padded-1',
+      'feed-padded',
+      '  Extra   Spaces Daily  ',
+      'Padded Feed Story One',
+      0.84,
+      now - 180_000,
+    );
+    const paddedB = makeDigestArticle(
+      'src-padded-2',
+      'feed-padded',
+      '  Extra   Spaces Daily  ',
+      'Padded Feed Story Two',
+      0.8,
+      now - 240_000,
+    );
+
+    const fixture = makeBriefingFixture({
+      generatedAt: now,
+      totalArticles: 5,
+      totalFeeds: 3,
+      activeFeeds: [
+        {
+          feedId: 'feed-systems',
+          title: 'Systems Engineering Weekly',
+          count: 2,
+        },
+        {
+          feedId: 'feed-padded',
+          title: '  Extra   Spaces Daily  ',
+          count: 2,
+        },
+        {
+          feedId: 'feed-solo',
+          title: 'Solo Dispatch',
+          count: 1,
+        },
+      ],
+      allArticles: [pluralA, pluralB, singular, paddedA, paddedB],
+    });
+
+    const ctx = await mountDigestPage(async (url) => {
+      if (url.pathname === '/api/digest') return Response.json(fixture);
+      return Response.json({ ok: true });
+    });
+    await ctx.flushUi();
+
+    assertAllVisibleLabelsMatchAccessibleNames(ctx.target);
+
+    const pluralBtn = ctx.findButtonByAriaLabel(
+      'Systems Engineering Weekly 2 stories, filter included stories by source',
+    );
+    const singularBtn = ctx.findButtonByAriaLabel(
+      'Solo Dispatch 1 story, filter included stories by source',
+    );
+    const paddedBtn = ctx.findButtonByAriaLabel(
+      'Extra Spaces Daily 2 stories, filter included stories by source',
+    );
+
+    const expectedCases = [
+      {
+        button: pluralBtn,
+        visibleText: 'Systems Engineering Weekly 2',
+        ariaLabel:
+          'Systems Engineering Weekly 2 stories, filter included stories by source',
+      },
+      {
+        button: singularBtn,
+        visibleText: 'Solo Dispatch 1',
+        ariaLabel: 'Solo Dispatch 1 story, filter included stories by source',
+      },
+      {
+        button: paddedBtn,
+        visibleText: 'Extra Spaces Daily 2',
+        ariaLabel:
+          'Extra Spaces Daily 2 stories, filter included stories by source',
+      },
+    ];
+
+    for (const { button, visibleText, ariaLabel } of expectedCases) {
+      expect(button.textContent?.replace(/\s+/g, ' ').trim()).toBe(visibleText);
+      expect(button.getAttribute('aria-label')).toBe(ariaLabel);
+      expect(hasExactVisibleLabelPrefix(ariaLabel, visibleText)).toBe(true);
+      expect(button.getAttribute('aria-pressed')).toBe('false');
+    }
+
+    // Toggling aria-pressed preserves accessible name and visible text
+    ctx.activateButton(pluralBtn);
+    await ctx.flushUi();
+    expect(pluralBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(pluralBtn.getAttribute('aria-label')).toBe(
+      'Systems Engineering Weekly 2 stories, filter included stories by source',
+    );
+    expect(pluralBtn.textContent?.replace(/\s+/g, ' ').trim()).toBe(
+      'Systems Engineering Weekly 2',
+    );
+    assertAllVisibleLabelsMatchAccessibleNames(ctx.target);
+
+    // Toggling a singular source button also keeps its name stable
+    ctx.activateButton(singularBtn);
+    await ctx.flushUi();
+    expect(pluralBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(singularBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(singularBtn.getAttribute('aria-label')).toBe(
+      'Solo Dispatch 1 story, filter included stories by source',
+    );
+    expect(singularBtn.textContent?.replace(/\s+/g, ' ').trim()).toBe(
+      'Solo Dispatch 1',
+    );
+    assertAllVisibleLabelsMatchAccessibleNames(ctx.target);
+
+    // Clearing filters resets aria-pressed without changing the label
+    ctx.activateButton(
+      ctx.target.querySelector('[data-clear-all-filters]') as HTMLButtonElement,
+    );
+    await ctx.flushUi();
+    expect(singularBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(singularBtn.getAttribute('aria-label')).toBe(
+      'Solo Dispatch 1 story, filter included stories by source',
+    );
+    assertAllVisibleLabelsMatchAccessibleNames(ctx.target);
+
+    await ctx.unmountPage();
+  });
+
+  it('ignores in-memory undo and cacheDigest writes after switching windows while reconciling IndexedDB', async () => {
+    const storyA = makeDigestArticle(
+      'art-7d-a',
+      'feed-beta',
+      'Beta Policy',
+      'Seven-Day Policy Brief',
+      90,
+    );
+    const storyB = makeDigestArticle(
+      'art-7d-b',
+      'feed-alpha',
+      'Alpha Systems',
+      'Seven-Day Grid Update',
+      85,
+    );
+    const story1d = makeDigestArticle(
+      'art-1d-c',
+      'feed-gamma',
+      'Gamma Research',
+      'One-Day Quantum Breakthrough',
+      92,
+    );
+
+    const sevenDayFixture = makeBriefingFixture({
+      windowDays: 7,
+      totalArticles: 2,
+      totalFeeds: 2,
+      unreadArticles: 2,
+      savedArticles: 0,
+      deduplicatedArticles: 2,
+      activeFeeds: [
+        { feedId: 'feed-alpha', title: 'Alpha Systems', count: 1 },
+        { feedId: 'feed-beta', title: 'Beta Policy', count: 1 },
+      ],
+      allArticles: [storyA, storyB],
+      themes: [
+        {
+          name: 'Policy Briefs',
+          summary: 'Regulatory filings',
+          articles: [storyA],
+        },
+      ],
+      topStories: [],
+      missedStories: [],
+      briefing: {
+        headline: 'Past 7 Days Briefing',
+        summary: 'Weekly summary',
+        topSignal: [
+          {
+            article: storyA,
+            reason: 'Policy update',
+            status: 'new',
+            sourceCount: 1,
+            relatedArticleIds: ['art-7d-a'],
+          },
+          {
+            article: storyB,
+            reason: 'Grid update',
+            status: 'ongoing',
+            sourceCount: 1,
+            relatedArticleIds: ['art-7d-b'],
+          },
+        ],
+        worthYourTime: [],
+        whatChanged: [],
+        uncertainty: [],
+      },
+      inclusionCounts: {
+        ...EMPTY_DIGEST_INCLUSION_COUNTS,
+        windowArticles: 2,
+        eligibleArticles: 2,
+        read: 0,
+        unread: 2,
+        visibleUnread: 2,
+        saved: 0,
+        deduplicatedArticles: 2,
+      },
+    });
+
+    const oneDayFixture = makeBriefingFixture({
+      windowDays: 1,
+      totalArticles: 1,
+      totalFeeds: 1,
+      unreadArticles: 1,
+      savedArticles: 0,
+      deduplicatedArticles: 1,
+      activeFeeds: [
+        { feedId: 'feed-gamma', title: 'Gamma Research', count: 1 },
+      ],
+      allArticles: [story1d],
+      themes: [
+        {
+          name: 'Quantum Research',
+          summary: 'Lab milestones',
+          articles: [story1d],
+        },
+      ],
+      topStories: [],
+      missedStories: [],
+      briefing: {
+        headline: 'Past 24 Hours Briefing',
+        summary: 'Daily summary',
+        topSignal: [
+          {
+            article: story1d,
+            reason: 'Quantum milestone',
+            status: 'new',
+            sourceCount: 1,
+            relatedArticleIds: ['art-1d-c'],
+          },
+        ],
+        worthYourTime: [],
+        whatChanged: [],
+        uncertainty: [],
+      },
+      inclusionCounts: {
+        ...EMPTY_DIGEST_INCLUSION_COUNTS,
+        windowArticles: 1,
+        eligibleArticles: 1,
+        read: 0,
+        unread: 1,
+        visibleUnread: 1,
+        saved: 0,
+        deduplicatedArticles: 1,
+      },
+    });
+
+    const ctx = await mountDigestPage(async (url) => {
+      if (url.pathname === '/api/digest') {
+        const days = Number(url.searchParams.get('days') || '7');
+        return Response.json(days === 1 ? oneDayFixture : sevenDayFixture);
+      }
+      if (url.pathname === '/api/article-state') {
+        return Response.json({
+          operationId: 'op-cross-window',
+          changes: [{ changed: true }],
+        });
+      }
+      if (url.pathname === '/api/article-state/undo') {
+        return Response.json({ restoredArticleIds: ['art-7d-a'] });
+      }
+      return Response.json({ ok: true });
+    });
+    await ctx.flushUi();
+
+    // Hide storyA on Past 7 days -> generates an Undo toast
+    const cardA = ctx.target.querySelector(
+      'section[aria-labelledby="start-here"] article[data-article-id="art-7d-a"]',
+    ) as HTMLElement;
+    const hideBtnA = Array.from(
+      cardA.querySelectorAll<HTMLButtonElement>('button'),
+    ).find((btn) =>
+      (btn.getAttribute('aria-label') || btn.textContent || '')
+        .toLowerCase()
+        .includes('hide'),
+    );
+    expect(hideBtnA).toBeDefined();
+    ctx.activateButton(hideBtnA!);
+    await ctx.flushUi();
+
+    const undoToast = ctx.mod
+      .getToasts()
+      .find((t) => t.action?.label === 'Undo');
+    expect(undoToast).toBeDefined();
+
+    // Switch window to Past 24 hours before clicking Undo
+    const windowSelect = ctx.target.querySelector(
+      '#briefing-window',
+    ) as HTMLSelectElement;
+    windowSelect.value = '1';
+    windowSelect.dispatchEvent(
+      new ctx.target.ownerDocument.defaultView!.Event('change', {
+        bubbles: true,
+      }),
+    );
+    await ctx.flushUi();
+
+    expect(ctx.target.textContent).toContain('One-Day Quantum Breakthrough');
+    expect(ctx.target.textContent).not.toContain('Seven-Day Policy Brief');
+
+    // Trigger Undo from the earlier Past 7 days toast
+    await undoToast!.action!.run();
+    await ctx.flushUi();
+
+    // Active Past 24 hours view must remain intact (no spliced 7d story or theme)
+    expect(ctx.target.textContent).toContain('One-Day Quantum Breakthrough');
+    expect(ctx.target.textContent).not.toContain('Seven-Day Policy Brief');
+    expect(ctx.target.textContent).not.toContain('Policy Briefs');
+
+    // IndexedDB cache for Past 24 hours must remain unpolluted
+    const cachedDigests = (await ctx.mod.getCachedDigests('reader')) as Array<{
+      id: string;
+      payload: {
+        allArticles: Array<{ id: string }>;
+        themes?: Array<{ name: string }>;
+      };
+    }>;
+    const cached1d = cachedDigests.find((d) => d.id === 'briefing-1')?.payload;
+    expect(cached1d?.allArticles.map((a) => a.id)).toEqual(['art-1d-c']);
+    expect(cached1d?.themes?.map((t) => t.name)).toEqual(['Quantum Research']);
+
+    // Reverted article snapshot must still be written to IndexedDB articles store
+    const cachedArticles = await getCachedArticles('reader');
+    const revertedArt = cachedArticles.find((a) => a.id === 'art-7d-a');
+    expect(revertedArt).toBeDefined();
+    expect(revertedArt?.hidden).toBe(false);
+
+    await ctx.unmountPage();
+  });
+
   it('skips failure rollback and focus restoration when an in-flight triage request fails after switching scopes', async () => {
     const storyGlobal: DigestArticle = {
       ...makeDigestArticle(
@@ -6539,101 +6933,94 @@ describe('Calm Daily Briefing consolidated client controls, snapshots, offline b
     const pendingArticleState = new Promise<Response>((resolve) => {
       resolveArticleState = resolve;
     });
-    const errorSpy = vi
-      .spyOn(console, 'error')
-      .mockImplementation(() => undefined);
 
-    try {
-      const ctx = await mountDigestPage(
-        async (url) => {
-          if (url.pathname === '/api/digest') {
-            return Response.json(
-              url.searchParams.get('category') === 'Engineering'
-                ? engFixture
-                : globalFixture,
-            );
-          }
-          if (url.pathname === '/api/article-state') {
-            return pendingArticleState;
-          }
-          return Response.json({ ok: true });
+    const ctx = await mountDigestPage(
+      async (url) => {
+        if (url.pathname === '/api/digest') {
+          return Response.json(
+            url.searchParams.get('category') === 'Engineering'
+              ? engFixture
+              : globalFixture,
+          );
+        }
+        if (url.pathname === '/api/article-state') {
+          return pendingArticleState;
+        }
+        return Response.json({ ok: true });
+      },
+      {
+        pageData: {
+          userId: 'reader',
+          feedCategories: ['Engineering', 'Policy'],
+          feeds: [
+            {
+              id: 'feed-eng-1',
+              title: 'Systems Journal',
+              category: 'Engineering',
+            },
+            {
+              id: 'feed-policy',
+              title: 'Grid Policy Dispatch',
+              category: 'Policy',
+            },
+          ],
         },
-        {
-          pageData: {
-            userId: 'reader',
-            feedCategories: ['Engineering', 'Policy'],
-            feeds: [
-              {
-                id: 'feed-eng-1',
-                title: 'Systems Journal',
-                category: 'Engineering',
-              },
-              {
-                id: 'feed-policy',
-                title: 'Grid Policy Dispatch',
-                category: 'Policy',
-              },
-            ],
-          },
-        },
-      );
-      await ctx.flushUi();
+      },
+    );
+    await ctx.flushUi();
 
-      // Focus storyGlobal's card and start hiding it (request remains in-flight)
-      const cardGlobal = ctx.target.querySelector(
-        'section[aria-labelledby="start-here"] article[data-article-id="art-global-1"]',
-      ) as HTMLElement;
-      const primaryGlobalLink = cardGlobal.querySelector(
-        '[data-digest-primary-link]',
-      ) as HTMLElement;
-      primaryGlobalLink.focus();
+    // Focus storyGlobal's card and start hiding it (request remains in-flight)
+    const cardGlobal = ctx.target.querySelector(
+      'section[aria-labelledby="start-here"] article[data-article-id="art-global-1"]',
+    ) as HTMLElement;
+    const primaryGlobalLink = cardGlobal.querySelector(
+      '[data-digest-primary-link]',
+    ) as HTMLElement;
+    primaryGlobalLink.focus();
 
-      const hideBtnGlobal = Array.from(
-        cardGlobal.querySelectorAll<HTMLButtonElement>('button'),
-      ).find((btn) =>
-        (btn.getAttribute('aria-label') || btn.textContent || '')
-          .toLowerCase()
-          .includes('hide'),
-      );
-      expect(hideBtnGlobal).toBeDefined();
-      ctx.activateButton(hideBtnGlobal!);
-      await ctx.flushUi();
+    const hideBtnGlobal = Array.from(
+      cardGlobal.querySelectorAll<HTMLButtonElement>('button'),
+    ).find((btn) =>
+      (btn.getAttribute('aria-label') || btn.textContent || '')
+        .toLowerCase()
+        .includes('hide'),
+    );
+    expect(hideBtnGlobal).toBeDefined();
+    ctx.activateButton(hideBtnGlobal!);
+    await ctx.flushUi();
 
-      // Switch scope to Category: Engineering while the hide request is still in-flight
-      const scopeSelect = ctx.target.querySelector(
-        '#briefing-scope',
-      ) as HTMLSelectElement;
-      scopeSelect.value = 'category:Engineering';
-      scopeSelect.dispatchEvent(
-        new ctx.target.ownerDocument.defaultView!.Event('change', {
-          bubbles: true,
-        }),
-      );
-      await ctx.flushUi();
+    // Switch scope to Category: Engineering while the hide request is still in-flight
+    const scopeSelect = ctx.target.querySelector(
+      '#briefing-scope',
+    ) as HTMLSelectElement;
+    scopeSelect.value = 'category:Engineering';
+    scopeSelect.dispatchEvent(
+      new ctx.target.ownerDocument.defaultView!.Event('change', {
+        bubbles: true,
+      }),
+    );
+    await ctx.flushUi();
 
-      const engLink = ctx.target.querySelector(
-        'section[aria-labelledby="start-here"] article[data-article-id="art-eng-1"] [data-digest-primary-link]',
-      ) as HTMLElement;
-      expect(engLink).not.toBeNull();
-      engLink.focus();
-      expect(ctx.target.ownerDocument.activeElement).toBe(engLink);
+    const engLink = ctx.target.querySelector(
+      'section[aria-labelledby="start-here"] article[data-article-id="art-eng-1"] [data-digest-primary-link]',
+    ) as HTMLElement;
+    expect(engLink).not.toBeNull();
+    engLink.focus();
+    expect(ctx.target.ownerDocument.activeElement).toBe(engLink);
 
-      // Fail the in-flight triage request from the previous view with a non-transient error
-      resolveArticleState(new Response(null, { status: 400 }));
-      await ctx.flushUi();
+    // Fail the in-flight triage request from the previous view with a non-transient error
+    resolveArticleState(new Response(null, { status: 400 }));
+    await ctx.flushUi();
 
-      // Engineering view must NOT contain the rolled-back global story and must retain focus
-      expect(ctx.target.textContent).toContain('Engineering Scoped Story');
-      expect(ctx.target.textContent).not.toContain('Global Policy Story');
-      expect(ctx.target.ownerDocument.activeElement).toBe(engLink);
-      expect(
-        ctx.mod.getToasts().some((t) => t.message === 'Action failed'),
-      ).toBe(true);
+    // Engineering view must NOT contain the rolled-back global story and must retain focus
+    expect(ctx.target.textContent).toContain('Engineering Scoped Story');
+    expect(ctx.target.textContent).not.toContain('Global Policy Story');
+    expect(ctx.target.ownerDocument.activeElement).toBe(engLink);
+    expect(ctx.mod.getToasts().some((t) => t.message === 'Action failed')).toBe(
+      true,
+    );
 
-      await ctx.unmountPage();
-    } finally {
-      errorSpy.mockRestore();
-    }
+    await ctx.unmountPage();
   });
 
   it('skips writing a scoped cache record on offline triage and undo inside a scoped offline fallback and keeps the banner visible across offline reloads', async () => {
@@ -6903,154 +7290,159 @@ describe('Calm Daily Briefing consolidated client controls, snapshots, offline b
     await ctx.unmountPage();
   });
 
-  it('matches visible label prefixes on Sources panel buttons for singular, plural, and whitespace-padded titles and keeps names stable when toggled', async () => {
+  it('rolls back optimistic external open state and shows OFFLINE_STORAGE_FULL_TOAST_MESSAGE when outbox persistence hits QuotaExceededError', async () => {
     const now = 1_700_000_000_000;
-    const pluralA = makeDigestArticle(
-      'src-plural-1',
-      'feed-systems',
-      'Systems Engineering Weekly',
-      'Kernel Queue Tuning',
-      0.95,
-      now,
-    );
-    const pluralB = makeDigestArticle(
-      'src-plural-2',
-      'feed-systems',
-      'Systems Engineering Weekly',
-      'Storage Engine Compaction',
-      0.91,
-      now - 60_000,
-    );
-    const singular = makeDigestArticle(
-      'src-singular-1',
-      'feed-solo',
-      'Solo Dispatch',
-      'Single Story Briefing',
-      0.88,
-      now - 120_000,
-    );
-    const paddedA = makeDigestArticle(
-      'src-padded-1',
-      'feed-padded',
-      '  Extra   Spaces Daily  ',
-      'Padded Feed Story One',
-      0.84,
-      now - 180_000,
-    );
-    const paddedB = makeDigestArticle(
-      'src-padded-2',
-      'feed-padded',
-      '  Extra   Spaces Daily  ',
-      'Padded Feed Story Two',
-      0.8,
-      now - 240_000,
-    );
+    const targetStory = {
+      ...makeDigestArticle(
+        'art-quota-open',
+        'feed-alpha',
+        'Alpha Systems',
+        'Quota Open Briefing Story',
+        95,
+        now,
+      ),
+      feed_open_mode: 'tab' as const,
+      external_url: 'https://publisher.example/quota-open',
+    };
+    const otherStory = {
+      ...makeDigestArticle(
+        'art-quota-other',
+        'feed-beta',
+        'Beta Policy',
+        'Other Briefing Story',
+        88,
+        now - 1_000,
+      ),
+      feed_open_mode: 'tab' as const,
+      external_url: 'https://publisher.example/quota-other',
+    };
 
-    const fixture = makeBriefingFixture({
+    const briefing = makeBriefingFixture({
       generatedAt: now,
-      totalArticles: 5,
-      totalFeeds: 3,
-      activeFeeds: [
+      windowDays: 7,
+      headline: 'Quota Open Rollback Briefing',
+      allArticles: [targetStory, otherStory],
+      themes: [
         {
-          feedId: 'feed-systems',
-          title: 'Systems Engineering Weekly',
-          count: 2,
-        },
-        {
-          feedId: 'feed-padded',
-          title: '  Extra   Spaces Daily  ',
-          count: 2,
-        },
-        {
-          feedId: 'feed-solo',
-          title: 'Solo Dispatch',
-          count: 1,
+          name: 'Systems',
+          summary: 'Systems summary.',
+          articles: [targetStory, otherStory],
         },
       ],
-      allArticles: [pluralA, pluralB, singular, paddedA, paddedB],
+      missedStories: [],
+      topStories: [],
+      briefing: {
+        headline: 'Quota Open Rollback Briefing',
+        summary: 'Quota open rollback test.',
+        topSignal: [
+          {
+            article: targetStory,
+            reason: 'Lead story.',
+            status: 'new',
+            sourceCount: 1,
+            relatedArticleIds: ['art-quota-open'],
+          },
+          {
+            article: otherStory,
+            reason: 'Second story.',
+            status: 'ongoing',
+            sourceCount: 1,
+            relatedArticleIds: ['art-quota-other'],
+          },
+        ],
+        worthYourTime: [],
+        whatChanged: [],
+        uncertainty: [],
+      },
+      inclusionCounts: {
+        ...EMPTY_DIGEST_INCLUSION_COUNTS,
+        windowArticles: 2,
+        eligibleArticles: 2,
+        read: 0,
+        unread: 2,
+        visibleUnread: 2,
+        saved: 0,
+        deduplicatedArticles: 2,
+      },
     });
 
-    const ctx = await mountDigestPage(async (url) => {
-      if (url.pathname === '/api/digest') return Response.json(fixture);
+    const fetchMock = vi.fn(async (url: URL, init?: RequestInit) => {
+      if (url.pathname === '/api/digest') {
+        return Response.json(briefing);
+      }
+      if (url.pathname === '/api/interactions' && init?.method === 'POST') {
+        throw new TypeError('Failed to fetch');
+      }
       return Response.json({ ok: true });
     });
+
+    const ctx = await mountDigestPage(fetchMock, {
+      pageData: {
+        globalSettings: {
+          articleOpenMode: 'tab',
+          hideOnOpen: true,
+        },
+      },
+    });
     await ctx.flushUi();
 
-    assertAllVisibleLabelsMatchAccessibleNames(ctx.target);
+    try {
+      const targetCard = ctx.target.querySelector(
+        'section[aria-labelledby="start-here"] article[data-article-id="art-quota-open"]',
+      ) as HTMLElement;
+      expect(targetCard).not.toBeNull();
+      const findReadToggle = (card: HTMLElement) =>
+        Array.from(card.querySelectorAll<HTMLButtonElement>('button')).find(
+          (btn) =>
+            (btn.getAttribute('aria-label') || btn.textContent || '')
+              .toLowerCase()
+              .includes('read'),
+        ) ?? null;
 
-    const pluralBtn = ctx.findButtonByAriaLabel(
-      'Systems Engineering Weekly 2 stories, filter included stories by source',
-    );
-    const singularBtn = ctx.findButtonByAriaLabel(
-      'Solo Dispatch 1 story, filter included stories by source',
-    );
-    const paddedBtn = ctx.findButtonByAriaLabel(
-      'Extra Spaces Daily 2 stories, filter included stories by source',
-    );
+      const readToggleBefore = findReadToggle(targetCard);
+      expect(readToggleBefore).not.toBeNull();
+      expect(readToggleBefore?.getAttribute('aria-pressed')).toBe('false');
+      expect(ctx.target.textContent).toContain('Read 0');
+      expect(ctx.target.textContent).toContain('Unread 2');
+      expect(ctx.target.textContent).toContain('0 hidden read included');
 
-    const expectedCases = [
-      {
-        button: pluralBtn,
-        visibleText: 'Systems Engineering Weekly 2',
-        ariaLabel:
-          'Systems Engineering Weekly 2 stories, filter included stories by source',
-      },
-      {
-        button: singularBtn,
-        visibleText: 'Solo Dispatch 1',
-        ariaLabel: 'Solo Dispatch 1 story, filter included stories by source',
-      },
-      {
-        button: paddedBtn,
-        visibleText: 'Extra Spaces Daily 2',
-        ariaLabel:
-          'Extra Spaces Daily 2 stories, filter included stories by source',
-      },
-    ];
+      memoryOfflineDb.outboxWriteError = new DOMException(
+        'Quota exceeded',
+        'QuotaExceededError',
+      );
 
-    for (const { button, visibleText, ariaLabel } of expectedCases) {
-      expect(button.textContent?.replace(/\s+/g, ' ').trim()).toBe(visibleText);
-      expect(button.getAttribute('aria-label')).toBe(ariaLabel);
-      expect(hasExactVisibleLabelPrefix(ariaLabel, visibleText)).toBe(true);
-      expect(button.getAttribute('aria-pressed')).toBe('false');
+      const primaryLink = targetCard.querySelector(
+        '[data-digest-primary-link]',
+      ) as HTMLAnchorElement;
+      expect(primaryLink).not.toBeNull();
+      primaryLink.focus();
+      ctx.pressShortcut('v');
+
+      await vi.waitFor(() => {
+        expect(
+          ctx.mod
+            .getToasts()
+            .some(
+              (t) =>
+                t.type === 'error' &&
+                t.message === OFFLINE_STORAGE_FULL_TOAST_MESSAGE,
+            ),
+        ).toBe(true);
+      });
+      await ctx.flushUi();
+
+      // Optimistic read, hiddenRead, and unread count were rolled back
+      const targetCardAfter = ctx.target.querySelector(
+        'section[aria-labelledby="start-here"] article[data-article-id="art-quota-open"]',
+      ) as HTMLElement;
+      const readToggleAfter = findReadToggle(targetCardAfter);
+      expect(readToggleAfter).not.toBeNull();
+      expect(readToggleAfter?.getAttribute('aria-pressed')).toBe('false');
+      expect(ctx.target.textContent).toContain('Read 0');
+      expect(ctx.target.textContent).toContain('Unread 2');
+      expect(ctx.target.textContent).toContain('0 hidden read included');
+    } finally {
+      await ctx.unmountPage();
     }
-
-    // Toggling aria-pressed preserves accessible name and visible text
-    ctx.activateButton(pluralBtn);
-    await ctx.flushUi();
-    expect(pluralBtn.getAttribute('aria-pressed')).toBe('true');
-    expect(pluralBtn.getAttribute('aria-label')).toBe(
-      'Systems Engineering Weekly 2 stories, filter included stories by source',
-    );
-    expect(pluralBtn.textContent?.replace(/\s+/g, ' ').trim()).toBe(
-      'Systems Engineering Weekly 2',
-    );
-    assertAllVisibleLabelsMatchAccessibleNames(ctx.target);
-
-    // Toggling a singular source button also keeps its name stable
-    ctx.activateButton(singularBtn);
-    await ctx.flushUi();
-    expect(pluralBtn.getAttribute('aria-pressed')).toBe('false');
-    expect(singularBtn.getAttribute('aria-pressed')).toBe('true');
-    expect(singularBtn.getAttribute('aria-label')).toBe(
-      'Solo Dispatch 1 story, filter included stories by source',
-    );
-    expect(singularBtn.textContent?.replace(/\s+/g, ' ').trim()).toBe(
-      'Solo Dispatch 1',
-    );
-    assertAllVisibleLabelsMatchAccessibleNames(ctx.target);
-
-    // Clearing filters resets aria-pressed without changing the label
-    ctx.activateButton(
-      ctx.target.querySelector('[data-clear-all-filters]') as HTMLButtonElement,
-    );
-    await ctx.flushUi();
-    expect(singularBtn.getAttribute('aria-pressed')).toBe('false');
-    expect(singularBtn.getAttribute('aria-label')).toBe(
-      'Solo Dispatch 1 story, filter included stories by source',
-    );
-    assertAllVisibleLabelsMatchAccessibleNames(ctx.target);
-
-    await ctx.unmountPage();
   });
 });

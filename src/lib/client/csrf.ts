@@ -6,7 +6,7 @@ const CSRF_HEADER_NAME = 'x-csrf-token';
  * same-origin Fetch Metadata, but the explicit token keeps native browsers
  * and installed PWAs consistent when Origin is omitted.
  */
-export function getCsrfToken(): string | null {
+function getCsrfToken(): string | null {
   if (typeof document === 'undefined' || typeof document.cookie !== 'string') {
     return null;
   }
@@ -26,7 +26,7 @@ export function getCsrfToken(): string | null {
   }
 }
 
-export function csrfHeaders(headers?: HeadersInit): Headers {
+function csrfHeaders(headers?: HeadersInit): Headers {
   const next = new Headers(headers);
   const token = getCsrfToken();
   if (token) next.set(CSRF_HEADER_NAME, token);

@@ -239,8 +239,6 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
       article: {
         content: string;
         ai_summary: string | null;
-        jev_score: number | null;
-        combined_score: number | null;
         read: number;
         hidden: number;
       };
@@ -250,8 +248,14 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
     expect(readyLoaded.article.read).toBe(1);
     expect(readyLoaded.article.hidden).toBe(1);
     expect(readyLoaded.article.ai_summary).toBe('Preserved ready AI summary.');
-    expect(readyLoaded.article.jev_score).toBe(0.9);
-    expect(readyLoaded.article.combined_score).toBeGreaterThanOrEqual(80);
+    const readyScores = db
+      .prepare('SELECT jev_score, combined_score FROM articles WHERE id = ?')
+      .get('art-hoo-ready') as {
+      jev_score: number | null;
+      combined_score: number | null;
+    };
+    expect(readyScores.jev_score).toBe(0.9);
+    expect(readyScores.combined_score).toBeGreaterThanOrEqual(80);
     expect(readyLoaded.article.content).not.toContain('<script');
     expect(readyLoaded.article.content).not.toContain('onerror');
 
