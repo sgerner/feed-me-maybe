@@ -2583,6 +2583,212 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     });
   });
 
+  it('preserves resumeCheckpoint banner and pending debounced checkpoint when liking and unliking an unsaved article, while unsaving a saved article cancels both', async () => {
+    const unsavedFetchCalls: Array<{ url: string; body: unknown }> = [];
+    const unsavedMounted = await mountReaderPage({
+      prefersReducedMotion: true,
+      articleOverrides: {
+        id: 'art-unsaved-like-cp',
+        saved: false,
+        read: false,
+        thumbs_up: false,
+      },
+      storedReadingProgress: {
+        'art-unsaved-like-cp': {
+          ratio: 0.1,
+          scrollTop: 80,
+          updatedAt: 1_700_000_000_000,
+        },
+      },
+      pageDataOverrides: {
+        markedReadOnOpen: false,
+        readingCheckpoint: {
+          ratio: 0.75,
+          headingId: 'deep-dive',
+          headingText: 'Deep Dive',
+          updatedAt: 1_700_000_050_000,
+        },
+      },
+      fetchImpl: async (input, init) => {
+        const url = typeof input === 'string' ? input : String(input);
+        const body =
+          typeof init?.body === 'string' ? JSON.parse(init.body) : null;
+        unsavedFetchCalls.push({ url, body });
+        if (url === '/api/article-state') {
+          const action = (body as { action?: string } | null)?.action;
+          return Response.json({
+            updatedCount: 1,
+            after: {
+              read: false,
+              saved: false,
+              hidden: false,
+              thumbsUp: action === 'thumbs_up',
+              boosted: false,
+              thumbsDown: false,
+            },
+          });
+        }
+        return Response.json({ success: true });
+      },
+    });
+
+    const {
+      target: unsavedTarget,
+      mainEl: unsavedMainEl,
+      Event: UnsavedEvent,
+      flushUi: flushUnsavedUi,
+    } = unsavedMounted;
+    expect(unsavedMainEl).not.toBeNull();
+    unsavedMainEl!.scrollHeight = 1400;
+    unsavedMainEl!.clientHeight = 400; // maxScroll = 1000
+    await flushUnsavedUi();
+    await new Promise((r) => setTimeout(r, 15));
+    await flushUnsavedUi();
+
+    expect(
+      unsavedTarget.querySelector('[data-reading-checkpoint-banner]'),
+    ).not.toBeNull();
+
+    // Schedule a debounced checkpoint below the banner auto-dismiss threshold
+    await new Promise((r) => setTimeout(r, 90));
+    unsavedMainEl!.scrollTop = 250; // 25% of maxScroll (1000)
+    unsavedMainEl!.dispatchEvent(new UnsavedEvent('scroll'));
+    await new Promise((r) => setTimeout(r, 30));
+    await flushUnsavedUi();
+
+    // Like and then unlike the unsaved article while the checkpoint is pending
+    const likeBtn = unsavedTarget.querySelector(
+      'button[aria-label="Like article"]',
+    ) as HTMLButtonElement;
+    expect(likeBtn).not.toBeNull();
+    likeBtn.click();
+    await new Promise((r) => setTimeout(r, 20));
+    await flushUnsavedUi();
+
+    expect(likeBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(
+      unsavedTarget.querySelector('[data-reading-checkpoint-banner]'),
+    ).not.toBeNull();
+
+    likeBtn.click();
+    await new Promise((r) => setTimeout(r, 20));
+    await flushUnsavedUi();
+
+    expect(likeBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(
+      unsavedTarget.querySelector('[data-reading-checkpoint-banner]'),
+    ).not.toBeNull();
+    expect(
+      unsavedFetchCalls
+        .filter((c) => c.url === '/api/article-state')
+        .map((c) => (c.body as { action?: string } | null)?.action),
+    ).toEqual(['thumbs_up', 'unthumbs_up']);
+
+    // Wait for 1s checkpoint debounce to flush POST /api/interactions
+    await new Promise((r) => setTimeout(r, 1_050));
+    const unsavedCheckpointCall = unsavedFetchCalls.find(
+      (c) =>
+        c.url === '/api/interactions' &&
+        (c.body as { type?: string } | null)?.type === 'reading_checkpoint',
+    );
+    expect(unsavedCheckpointCall).toBeDefined();
+    expect(unsavedCheckpointCall?.body).toMatchObject({
+      articleId: 'art-unsaved-like-cp',
+      type: 'reading_checkpoint',
+      ratio: 0.25,
+    });
+
+    // Now verify unsaving a saved article still cancels both the banner and pending checkpoint
+    const savedFetchCalls: Array<{ url: string; body: unknown }> = [];
+    const savedMounted = await mountReaderPage({
+      prefersReducedMotion: true,
+      articleOverrides: {
+        id: 'art-saved-unsave-cp',
+        saved: true,
+        read: false,
+      },
+      storedReadingProgress: {
+        'art-saved-unsave-cp': {
+          ratio: 0.1,
+          scrollTop: 80,
+          updatedAt: 1_700_000_000_000,
+        },
+      },
+      pageDataOverrides: {
+        markedReadOnOpen: false,
+        readingCheckpoint: {
+          ratio: 0.75,
+          headingId: 'deep-dive',
+          headingText: 'Deep Dive',
+          updatedAt: 1_700_000_050_000,
+        },
+      },
+      fetchImpl: async (input, init) => {
+        const url = typeof input === 'string' ? input : String(input);
+        const body =
+          typeof init?.body === 'string' ? JSON.parse(init.body) : null;
+        savedFetchCalls.push({ url, body });
+        if (url === '/api/article-state') {
+          return Response.json({
+            updatedCount: 1,
+            after: {
+              read: false,
+              saved: false,
+              hidden: false,
+              thumbsUp: false,
+              boosted: false,
+              thumbsDown: false,
+            },
+          });
+        }
+        return Response.json({ success: true });
+      },
+    });
+
+    const {
+      target: savedTarget,
+      mainEl: savedMainEl,
+      Event: SavedEvent,
+      flushUi: flushSavedUi,
+    } = savedMounted;
+    expect(savedMainEl).not.toBeNull();
+    savedMainEl!.scrollHeight = 1400;
+    savedMainEl!.clientHeight = 400; // maxScroll = 1000
+    await flushSavedUi();
+    await new Promise((r) => setTimeout(r, 15));
+    await flushSavedUi();
+
+    expect(
+      savedTarget.querySelector('[data-reading-checkpoint-banner]'),
+    ).not.toBeNull();
+
+    await new Promise((r) => setTimeout(r, 90));
+    savedMainEl!.scrollTop = 250; // 25% of maxScroll (1000)
+    savedMainEl!.dispatchEvent(new SavedEvent('scroll'));
+    await new Promise((r) => setTimeout(r, 30));
+    await flushSavedUi();
+
+    const saveBtn = savedTarget.querySelector(
+      'button[aria-label="Save article"]',
+    ) as HTMLButtonElement;
+    expect(saveBtn).not.toBeNull();
+    saveBtn.click();
+    await flushSavedUi();
+
+    expect(saveBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(
+      savedTarget.querySelector('[data-reading-checkpoint-banner]'),
+    ).toBeNull();
+
+    await new Promise((r) => setTimeout(r, 1_050));
+    const savedCheckpointCall = savedFetchCalls.find(
+      (c) =>
+        c.url === '/api/interactions' &&
+        (c.body as { type?: string } | null)?.type === 'reading_checkpoint',
+    );
+    expect(savedCheckpointCall).toBeUndefined();
+  });
+
   it('syncs loaded DOM image.currentSrc to fallbackSrc and falls back on lightbox stage and thumbnail onerror without retry loops', async () => {
     const { target, Event, dispatchPrimaryClick, flushUi } =
       await mountReaderPage({
