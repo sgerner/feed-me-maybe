@@ -3191,17 +3191,26 @@ describe('Feed Fetcher', () => {
       'fetch',
       vi.fn(async (input: string | URL) => {
         const target = String(input);
-        if (target === 'https://social.example/@alice') {
+        if (
+          target === 'https://social.example/@alice' ||
+          target === 'https://social.example/@alice.rss'
+        ) {
           return new Response(rssWithSelf, {
             headers: { 'content-type': 'application/rss+xml' },
           });
         }
-        if (target === 'https://atom.example/about') {
+        if (
+          target === 'https://atom.example/about' ||
+          target === 'https://atom.example/index.atom'
+        ) {
           return new Response(atomWithSelf, {
             headers: { 'content-type': 'application/atom+xml' },
           });
         }
-        if (target === 'https://json.example/') {
+        if (
+          target === 'https://json.example/' ||
+          target === 'https://json.example/feed.json'
+        ) {
           return new Response(jsonWithSelf, {
             headers: { 'content-type': 'application/feed+json' },
           });
@@ -3435,7 +3444,10 @@ describe('Feed Fetcher', () => {
           },
         });
       }
-      if (target === 'https://new.example/blog/atom.xml') {
+      if (
+        target === 'https://new.example/blog/atom.xml' ||
+        target === 'https://new.example/blog/canonical.xml'
+      ) {
         return new Response(atomFeed, {
           status: 200,
           headers: { 'content-type': 'application/atom+xml; charset=utf-8' },
@@ -3550,5 +3562,417 @@ describe('Feed Fetcher', () => {
       httpStatus: 502,
     });
     expect(transient.permanentFailure).toBeUndefined();
+  });
+
+  it('guards query parameters, verifies differing self-links without recursion, and preserves distinct HTML autodiscovery streams', async () => {
+    const requestedUrls: string[] = [];
+    const seenHeadersByUrl = new Map<
+      string,
+      { authorization: string | null; cookie: string | null }
+    >();
+
+    const tokenizedRss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
+        <channel>
+          <title>Private Tokenized Feed</title>
+          <atom:link href="https://private.example/feed.xml" rel="self" type="application/rss+xml" />
+          <item>
+            <guid>priv-1</guid>
+            <title>Secret Post</title>
+            <link>https://private.example/posts/1</link>
+          </item>
+        </channel>
+      </rss>`;
+
+    const filteredAtom = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Security Updates</title>
+        <link rel="self" type="application/atom+xml" href="https://filter.example/feed.atom" />
+        <entry>
+          <id>sec-1</id>
+          <title>Security Advisory</title>
+          <link href="https://filter.example/advisories/1" />
+        </entry>
+      </feed>`;
+
+    const alteredQueryAtom = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Altered Query Feed</title>
+        <link rel="self" type="application/atom+xml" href="https://filter.example/feed.atom?category=all" />
+        <entry>
+          <id>sec-2</id>
+          <title>Filtered Entry</title>
+          <link href="https://filter.example/advisories/2" />
+        </entry>
+      </feed>`;
+
+    const reorderedQueryAtom = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Reordered Query Feed</title>
+        <link rel="self" type="application/atom+xml" href="https://filter.example/canonical.atom?b=2&amp;a=1" />
+        <entry>
+          <id>reordered-1</id>
+          <title>Reordered Entry</title>
+          <link href="https://filter.example/reordered/1" />
+        </entry>
+      </feed>`;
+
+    const staleJson404 = JSON.stringify({
+      version: 'https://jsonfeed.org/version/1.1',
+      title: 'Static JSON Blog',
+      home_page_url: 'https://static.example/',
+      feed_url: 'https://static.example/dead-feed.json',
+      items: [
+        {
+          id: 'static-1',
+          url: 'https://static.example/post-1',
+          title: 'Static Post',
+        },
+      ],
+    });
+
+    const staleJsonHtml = JSON.stringify({
+      version: 'https://jsonfeed.org/version/1.1',
+      title: 'Static JSON HTML Self',
+      home_page_url: 'https://static.example/',
+      feed_url: 'https://static.example/not-a-feed',
+      items: [
+        {
+          id: 'static-2',
+          url: 'https://static.example/post-2',
+          title: 'Static Post 2',
+        },
+      ],
+    });
+
+    const formatMismatchRss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
+        <channel>
+          <title>Format Mismatch</title>
+          <atom:link href="https://mismatch.example/atom.xml" rel="self" type="application/rss+xml" />
+          <item>
+            <guid>mm-1</guid>
+            <title>Post</title>
+            <link>https://mismatch.example/1</link>
+          </item>
+        </channel>
+      </rss>`;
+
+    const formatMismatchAtom = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Format Mismatch</title>
+        <entry>
+          <id>mm-1</id>
+          <title>Post</title>
+          <link href="https://mismatch.example/1" />
+        </entry>
+      </feed>`;
+
+    const identityMismatchRss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
+        <channel>
+          <title>Original Stream</title>
+          <atom:link href="https://mismatch.example/other.xml" rel="self" type="application/rss+xml" />
+          <item>
+            <guid>orig-1</guid>
+            <title>Original Item</title>
+            <link>https://mismatch.example/orig-1</link>
+          </item>
+        </channel>
+      </rss>`;
+
+    const unrelatedRss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0">
+        <channel>
+          <title>Completely Different Feed</title>
+          <item>
+            <guid>other-99</guid>
+            <title>Other Item</title>
+            <link>https://mismatch.example/other-99</link>
+          </item>
+        </channel>
+      </rss>`;
+
+    const chainedSelfStep1 = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
+        <channel>
+          <title>Chained Feed</title>
+          <atom:link href="https://chain.example/hop-1.rss" rel="self" type="application/rss+xml" />
+          <item>
+            <guid>chain-1</guid>
+            <title>Chained Post</title>
+            <link>https://chain.example/posts/1</link>
+          </item>
+        </channel>
+      </rss>`;
+
+    const chainedSelfStep2 = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
+        <channel>
+          <title>Chained Feed</title>
+          <atom:link href="https://chain.example/hop-2.rss" rel="self" type="application/rss+xml" />
+          <item>
+            <guid>chain-1</guid>
+            <title>Chained Post</title>
+            <link>https://chain.example/posts/1</link>
+          </item>
+        </channel>
+      </rss>`;
+
+    const multiFeedHtml = `<!doctype html>
+      <html>
+        <head>
+          <title>Multi Stream Blog</title>
+          <link rel="alternate" type="application/rss+xml" title="Posts" href="/posts.xml" />
+          <link rel="alternate" type="application/rss+xml" title="Comments" href="/comments.xml" />
+        </head>
+        <body>Hello</body>
+      </html>`;
+
+    const postsWithTemplateSelf = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
+        <channel>
+          <title>Multi Stream Blog - Posts</title>
+          <atom:link href="https://multi.example/feed.xml" rel="self" type="application/rss+xml" />
+          <item>
+            <guid>post-1</guid>
+            <title>First Post</title>
+            <link>https://multi.example/posts/1</link>
+          </item>
+        </channel>
+      </rss>`;
+
+    const commentsWithTemplateSelf = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
+        <channel>
+          <title>Multi Stream Blog - Comments</title>
+          <atom:link href="https://multi.example/feed.xml" rel="self" type="application/rss+xml" />
+          <item>
+            <guid>comment-1</guid>
+            <title>First Comment</title>
+            <link>https://multi.example/comments/1</link>
+          </item>
+        </channel>
+      </rss>`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL, init?: RequestInit) => {
+        const target = String(input);
+        requestedUrls.push(target);
+        const headers = new Headers(init?.headers);
+        seenHeadersByUrl.set(target, {
+          authorization: headers.get('authorization'),
+          cookie: headers.get('cookie'),
+        });
+
+        if (target === 'https://private.example/feed.xml?token=secret123') {
+          return new Response(tokenizedRss, {
+            headers: { 'content-type': 'application/rss+xml' },
+          });
+        }
+        if (target === 'https://private.example/feed.xml') {
+          return new Response('Unauthorized', { status: 401 });
+        }
+        if (target === 'https://filter.example/feed.atom?category=security') {
+          return new Response(filteredAtom, {
+            headers: { 'content-type': 'application/atom+xml' },
+          });
+        }
+        if (
+          target === 'https://filter.example/altered.atom?category=security'
+        ) {
+          return new Response(alteredQueryAtom, {
+            headers: { 'content-type': 'application/atom+xml' },
+          });
+        }
+        if (
+          target === 'https://filter.example/feed.atom?a=1&b=2' ||
+          target === 'https://filter.example/canonical.atom?b=2&a=1'
+        ) {
+          return new Response(reorderedQueryAtom, {
+            headers: { 'content-type': 'application/atom+xml' },
+          });
+        }
+        if (target === 'https://static.example/feed.json') {
+          return new Response(staleJson404, {
+            headers: { 'content-type': 'application/feed+json' },
+          });
+        }
+        if (target === 'https://static.example/dead-feed.json') {
+          return new Response('Not Found', { status: 404 });
+        }
+        if (target === 'https://static.example/feed-html-self.json') {
+          return new Response(staleJsonHtml, {
+            headers: { 'content-type': 'application/feed+json' },
+          });
+        }
+        if (target === 'https://static.example/not-a-feed') {
+          return new Response('<html><body>Home</body></html>', {
+            headers: { 'content-type': 'text/html' },
+          });
+        }
+        if (target === 'https://mismatch.example/rss.xml') {
+          return new Response(formatMismatchRss, {
+            headers: { 'content-type': 'application/rss+xml' },
+          });
+        }
+        if (target === 'https://mismatch.example/atom.xml') {
+          return new Response(formatMismatchAtom, {
+            headers: { 'content-type': 'application/atom+xml' },
+          });
+        }
+        if (target === 'https://mismatch.example/orig.xml') {
+          return new Response(identityMismatchRss, {
+            headers: { 'content-type': 'application/rss+xml' },
+          });
+        }
+        if (target === 'https://mismatch.example/other.xml') {
+          return new Response(unrelatedRss, {
+            headers: { 'content-type': 'application/rss+xml' },
+          });
+        }
+        if (target === 'https://chain.example/@alice') {
+          return new Response(chainedSelfStep1, {
+            headers: { 'content-type': 'application/rss+xml' },
+          });
+        }
+        if (target === 'https://chain.example/hop-1.rss') {
+          return new Response(chainedSelfStep2, {
+            headers: { 'content-type': 'application/rss+xml' },
+          });
+        }
+        if (target === 'https://chain.example/hop-2.rss') {
+          throw new Error('Verification probe must not chain self-link probes');
+        }
+        if (target === 'https://multi.example/') {
+          return new Response(multiFeedHtml, {
+            headers: { 'content-type': 'text/html' },
+          });
+        }
+        if (target === 'https://multi.example/posts.xml') {
+          return new Response(postsWithTemplateSelf, {
+            headers: { 'content-type': 'application/rss+xml' },
+          });
+        }
+        if (target === 'https://multi.example/comments.xml') {
+          return new Response(commentsWithTemplateSelf, {
+            headers: { 'content-type': 'application/rss+xml' },
+          });
+        }
+        if (target === 'https://multi.example/feed.xml') {
+          return new Response(postsWithTemplateSelf, {
+            headers: { 'content-type': 'application/rss+xml' },
+          });
+        }
+        throw new Error(`Unexpected fetch: ${target}`);
+      }),
+    );
+
+    const { fetchFeed } = await import('./fetcher');
+
+    // 1. Tokenized RSS feed keeps ?token=secret123 and does not adopt tokenless rel="self"
+    const tokenized = await fetchFeed(
+      'https://private.example/feed.xml?token=secret123',
+      { discover: true },
+    );
+    expect(tokenized.success).toBe(true);
+    expect(tokenized.subscriptionUrl).toBe(
+      'https://private.example/feed.xml?token=secret123',
+    );
+    expect(requestedUrls).not.toContain('https://private.example/feed.xml');
+    const tokenizedPoll = await fetchFeed(tokenized.subscriptionUrl!);
+    expect(tokenizedPoll.success).toBe(true);
+    expect(tokenizedPoll.items[0]?.guid).toBe('priv-1');
+
+    // 2. Query-filtered Atom feed keeps ?category=security when rel="self" drops or alters query params
+    const filtered = await fetchFeed(
+      'https://filter.example/feed.atom?category=security',
+      { discover: true },
+    );
+    expect(filtered.success).toBe(true);
+    expect(filtered.subscriptionUrl).toBe(
+      'https://filter.example/feed.atom?category=security',
+    );
+    const filteredPoll = await fetchFeed(filtered.subscriptionUrl!);
+    expect(filteredPoll.success).toBe(true);
+    expect(filteredPoll.items.map((i) => i.guid)).toEqual(['sec-1']);
+
+    const altered = await fetchFeed(
+      'https://filter.example/altered.atom?category=security',
+      { discover: true },
+    );
+    expect(altered.success).toBe(true);
+    expect(altered.subscriptionUrl).toBe(
+      'https://filter.example/altered.atom?category=security',
+    );
+
+    // Reordered query params with matching verified feed are still adopted
+    const reordered = await fetchFeed(
+      'https://filter.example/feed.atom?a=1&b=2',
+      { discover: true },
+    );
+    expect(reordered.success).toBe(true);
+    expect(reordered.subscriptionUrl).toBe(
+      'https://filter.example/canonical.atom?b=2&a=1',
+    );
+
+    // 3. Stale JSON Feed feed_url returning 404 or non-feed HTML falls back to verified fetched URL
+    const json404 = await fetchFeed('https://static.example/feed.json', {
+      discover: true,
+    });
+    expect(json404.success).toBe(true);
+    expect(json404.subscriptionUrl).toBe('https://static.example/feed.json');
+    const json404Poll = await fetchFeed(json404.subscriptionUrl!);
+    expect(json404Poll.success).toBe(true);
+
+    const jsonHtml = await fetchFeed(
+      'https://static.example/feed-html-self.json',
+      { discover: true },
+    );
+    expect(jsonHtml.success).toBe(true);
+    expect(jsonHtml.subscriptionUrl).toBe(
+      'https://static.example/feed-html-self.json',
+    );
+
+    // 4. Format mismatch or identity mismatch falls back to verified fetched URL
+    const formatMismatch = await fetchFeed('https://mismatch.example/rss.xml', {
+      discover: true,
+    });
+    expect(formatMismatch.success).toBe(true);
+    expect(formatMismatch.subscriptionUrl).toBe(
+      'https://mismatch.example/rss.xml',
+    );
+
+    const identityMismatch = await fetchFeed(
+      'https://mismatch.example/orig.xml',
+      { discover: true },
+    );
+    expect(identityMismatch.success).toBe(true);
+    expect(identityMismatch.subscriptionUrl).toBe(
+      'https://mismatch.example/orig.xml',
+    );
+
+    // 5. Verification probe does not recurse/chain self-links and forwards same-origin auth headers
+    const chained = await fetchFeed('https://chain.example/@alice', {
+      discover: true,
+      authorization: 'Bearer secret-token',
+      cookie: 'sid=abc',
+    });
+    expect(chained.success).toBe(true);
+    expect(chained.subscriptionUrl).toBe('https://chain.example/hop-1.rss');
+    expect(seenHeadersByUrl.get('https://chain.example/hop-1.rss')).toEqual({
+      authorization: 'Bearer secret-token',
+      cookie: 'sid=abc',
+    });
+    expect(requestedUrls).not.toContain('https://chain.example/hop-2.rss');
+
+    // 6. HTML autodiscovery with shared template rel="self" keeps both advertised streams distinct
+    const multi = await fetchFeed('https://multi.example/', { discover: true });
+    expect(multi.success).toBe(true);
+    expect(multi.discoveredFeeds?.map((f) => f.url)).toEqual([
+      'https://multi.example/posts.xml',
+      'https://multi.example/comments.xml',
+    ]);
   });
 });

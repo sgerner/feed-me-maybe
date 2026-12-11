@@ -558,6 +558,384 @@ describe('feed management', () => {
     });
   });
 
+  it('aligns getFeedHealth, getAllFeedHealth, and dispatchFeedCrawlRetry on retry-body eligibility', async () => {
+    const { vi } = await import('vitest');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const jobQueue = await import('#lib/server/feed/job-queue.ts');
+    const poller = await import('#lib/server/poller.ts');
+    const { dispatchFeedCrawlRetry, getAllFeedHealth, getFeedHealth } =
+      await import('./feed-management');
+
+    const runDueJobsSpy = vi.spyOn(jobQueue, 'runDueJobs').mockResolvedValue({
+      processed: 0,
+      completed: 0,
+      retried: 0,
+      failed: 0,
+      recovered: {
+        jobsRequeued: 0,
+        jobsFailed: 0,
+        fetchLogsRecovered: 0,
+      },
+    });
+    const scheduleNextPollSpy = vi
+      .spyOn(poller, 'scheduleNextPoll')
+      .mockImplementation(() => {});
+    const wakePollerSpy = vi
+      .spyOn(poller, 'wakePoller')
+      .mockImplementation(() => {});
+
+    try {
+      const db = getDb();
+      const now = Date.now();
+
+      const insertFeed = db.prepare(
+        `INSERT OR REPLACE INTO feeds (
+           id, url, enabled, fetch_full_text, css_selector, remove_selector,
+           poll_interval_mins, error_count, last_fetch_status, last_fetch_at,
+           last_error, created_at, updated_at
+         ) VALUES (?, ?, 1, 1, ?, ?, 15, 0, 'success', ?, '', ?, ?)`,
+      );
+      insertFeed.run(
+        'feed-rb-unretryable',
+        'https://example.com/rb-unretryable',
+        '',
+        '',
+        now - 2 * 60_000,
+        now,
+        now,
+      );
+      insertFeed.run(
+        'feed-rb-selector',
+        'https://example.com/rb-selector',
+        'article.main',
+        '',
+        now - 2 * 60_000,
+        now,
+        now,
+      );
+      insertFeed.run(
+        'feed-rb-remove-selector',
+        'https://example.com/rb-remove-selector',
+        '',
+        '.ads',
+        now - 2 * 60_000,
+        now,
+        now,
+      );
+      insertFeed.run(
+        'feed-rb-force',
+        'https://example.com/rb-force',
+        '',
+        '',
+        now - 2 * 60_000,
+        now,
+        now,
+      );
+      insertFeed.run(
+        'feed-rb-mixed',
+        'https://example.com/rb-mixed',
+        '',
+        '',
+        now - 2 * 60_000,
+        now,
+        now,
+      );
+
+      const insertArticle = db.prepare(
+        `INSERT INTO articles (
+           id, feed_id, url, title, summary, content, body_origin,
+           read, saved, hidden, cleared_at, fetched_at, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, 'Stub', ?, ?, 0, 0, 0, NULL, ?, ?, ?)`,
+      );
+      const insertJob = db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, error_message, attempts, max_attempts, completed_at, created_at)
+         VALUES (?, 'article_crawl', ?, ?, ?, 1, 3, ?, ?)`,
+      );
+
+      // 1. Unretryable failed crawls on non-empty full and crawled bodies (no selectors),
+      //    plus an active queued crawl on a full article that must still count as pending.
+      insertArticle.run(
+        'rb-full-fail',
+        'feed-rb-unretryable',
+        'https://example.com/rb-full-fail',
+        'Full Fail',
+        '<p>Already full article content.</p>',
+        'full',
+        now,
+        now,
+        now,
+      );
+      insertArticle.run(
+        'rb-crawled-fail',
+        'feed-rb-unretryable',
+        'https://example.com/rb-crawled-fail',
+        'Crawled Fail',
+        '<p>Already crawled content.</p>',
+        'crawled',
+        now,
+        now,
+        now,
+      );
+      insertArticle.run(
+        'rb-full-queued',
+        'feed-rb-unretryable',
+        'https://example.com/rb-full-queued',
+        'Full Queued',
+        '<p>Full body with queued crawl.</p>',
+        'full',
+        now,
+        now,
+        now,
+      );
+      insertJob.run(
+        'job-rb-full-fail',
+        'failed',
+        JSON.stringify({ articleId: 'rb-full-fail' }),
+        'Unretryable full error',
+        now - 1_000,
+        now - 2_000,
+      );
+      insertJob.run(
+        'job-rb-crawled-fail',
+        'failed',
+        JSON.stringify({ articleId: 'rb-crawled-fail' }),
+        'Unretryable crawled error',
+        now - 500,
+        now - 1_500,
+      );
+      insertJob.run(
+        'job-rb-full-queued',
+        'queued',
+        JSON.stringify({ articleId: 'rb-full-queued' }),
+        '',
+        null,
+        now,
+      );
+
+      // 2. Feed with css_selector: non-empty full is retryable, crawled is not.
+      insertArticle.run(
+        'rb-sel-full',
+        'feed-rb-selector',
+        'https://example.com/rb-sel-full',
+        'Selector Full',
+        '<p>Full content before selector extraction.</p>',
+        'full',
+        now,
+        now,
+        now,
+      );
+      insertArticle.run(
+        'rb-sel-crawled',
+        'feed-rb-selector',
+        'https://example.com/rb-sel-crawled',
+        'Selector Crawled',
+        '<p>Already crawled with selector.</p>',
+        'crawled',
+        now,
+        now,
+        now,
+      );
+      insertJob.run(
+        'job-rb-sel-full',
+        'failed',
+        JSON.stringify({ articleId: 'rb-sel-full' }),
+        'Selector retryable error',
+        now - 2_000,
+        now - 3_000,
+      );
+      insertJob.run(
+        'job-rb-sel-crawled',
+        'failed',
+        JSON.stringify({ articleId: 'rb-sel-crawled' }),
+        'Selector crawled newer error',
+        now - 1_000,
+        now - 2_000,
+      );
+
+      // 3. Feed with remove_selector: non-empty full is retryable.
+      insertArticle.run(
+        'rb-rmsel-full',
+        'feed-rb-remove-selector',
+        'https://example.com/rb-rmsel-full',
+        'Remove Selector Full',
+        '<p>Full content with ads.</p>',
+        'full',
+        now,
+        now,
+        now,
+      );
+      insertJob.run(
+        'job-rb-rmsel-full',
+        'failed',
+        JSON.stringify({ articleId: 'rb-rmsel-full' }),
+        'Remove selector retryable error',
+        now - 1_000,
+        now - 2_000,
+      );
+
+      // 4. Forced failed crawls on full and crawled articles remain counted and retryable.
+      insertArticle.run(
+        'rb-force-full',
+        'feed-rb-force',
+        'https://example.com/rb-force-full',
+        'Force Full',
+        '<p>Full content forced.</p>',
+        'full',
+        now,
+        now,
+        now,
+      );
+      insertArticle.run(
+        'rb-force-crawled',
+        'feed-rb-force',
+        'https://example.com/rb-force-crawled',
+        'Force Crawled',
+        '<p>Crawled content forced.</p>',
+        'crawled',
+        now,
+        now,
+        now,
+      );
+      insertJob.run(
+        'job-rb-force-full',
+        'failed',
+        JSON.stringify({ articleId: 'rb-force-full', force: true }),
+        'Forced full error',
+        now - 2_000,
+        now - 3_000,
+      );
+      insertJob.run(
+        'job-rb-force-crawled',
+        'failed',
+        JSON.stringify({
+          articleId: 'rb-force-crawled',
+          forceOverwrite: true,
+        }),
+        'Forced crawled error',
+        now - 1_000,
+        now - 2_000,
+      );
+
+      // 5. Mixed feed: newer unretryable full failure, older retryable empty-full and summary failures.
+      insertArticle.run(
+        'rb-mixed-unretryable',
+        'feed-rb-mixed',
+        'https://example.com/rb-mixed-unretryable',
+        'Mixed Unretryable',
+        '<p>Non-empty full body.</p>',
+        'full',
+        now,
+        now,
+        now,
+      );
+      insertArticle.run(
+        'rb-mixed-empty-full',
+        'feed-rb-mixed',
+        'https://example.com/rb-mixed-empty-full',
+        'Mixed Empty Full',
+        '<p>   </p>',
+        'full',
+        now,
+        now,
+        now,
+      );
+      insertArticle.run(
+        'rb-mixed-summary',
+        'feed-rb-mixed',
+        'https://example.com/rb-mixed-summary',
+        'Mixed Summary',
+        '<p>Short summary</p>',
+        'summary',
+        now,
+        now,
+        now,
+      );
+      insertJob.run(
+        'job-rb-mixed-unretryable',
+        'failed',
+        JSON.stringify({ articleId: 'rb-mixed-unretryable' }),
+        'Newer unretryable error',
+        now - 500,
+        now - 1_000,
+      );
+      insertJob.run(
+        'job-rb-mixed-empty-full',
+        'failed',
+        JSON.stringify({ articleId: 'rb-mixed-empty-full' }),
+        'Older retryable empty-full error',
+        now - 2_000,
+        now - 3_000,
+      );
+      insertJob.run(
+        'job-rb-mixed-summary',
+        'failed',
+        JSON.stringify({ articleId: 'rb-mixed-summary' }),
+        'Oldest retryable summary error',
+        now - 4_000,
+        now - 5_000,
+      );
+
+      const expectedByFeed: Record<
+        string,
+        {
+          crawlFailureCount: number;
+          crawlPendingCount: number;
+          lastCrawlError: string;
+        }
+      > = {
+        'feed-rb-unretryable': {
+          crawlFailureCount: 0,
+          crawlPendingCount: 1,
+          lastCrawlError: '',
+        },
+        'feed-rb-selector': {
+          crawlFailureCount: 1,
+          crawlPendingCount: 0,
+          lastCrawlError: 'Selector retryable error',
+        },
+        'feed-rb-remove-selector': {
+          crawlFailureCount: 1,
+          crawlPendingCount: 0,
+          lastCrawlError: 'Remove selector retryable error',
+        },
+        'feed-rb-force': {
+          crawlFailureCount: 2,
+          crawlPendingCount: 0,
+          lastCrawlError: 'Forced crawled error',
+        },
+        'feed-rb-mixed': {
+          crawlFailureCount: 2,
+          crawlPendingCount: 0,
+          lastCrawlError: 'Older retryable empty-full error',
+        },
+      };
+
+      const allHealth = getAllFeedHealth(now);
+      for (const [feedId, expected] of Object.entries(expectedByFeed)) {
+        expect(getFeedHealth(feedId, now)).toMatchObject(expected);
+        expect(allHealth.find((h) => h.feedId === feedId)).toMatchObject(
+          expected,
+        );
+      }
+
+      for (const [feedId, expected] of Object.entries(expectedByFeed)) {
+        const retryResult = dispatchFeedCrawlRetry(feedId);
+        expect(retryResult.retriedCrawls).toBe(expected.crawlFailureCount);
+        expect(retryResult.queued).toBe(expected.crawlFailureCount > 0);
+        expect(retryResult.health).toMatchObject({
+          crawlFailureCount: 0,
+          crawlPendingCount:
+            expected.crawlPendingCount + expected.crawlFailureCount,
+          lastCrawlError: '',
+        });
+      }
+    } finally {
+      runDueJobsSpy.mockRestore();
+      scheduleNextPollSpy.mockRestore();
+      wakePollerSpy.mockRestore();
+    }
+  });
+
   it('normalizes multi-feed discovery candidates while preserving descriptive link titles and formats', async () => {
     const fetcher = await import('#lib/server/feed/fetcher.ts');
     const { vi } = await import('vitest');
