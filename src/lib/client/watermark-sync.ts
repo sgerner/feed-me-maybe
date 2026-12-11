@@ -8,7 +8,7 @@ function getOfflineExport(key: string): unknown {
   }
 }
 
-export function peekStoredStateAnchor(scope: string): string | null {
+function peekStoredStateAnchor(scope: string): string | null {
   const peekAnchor = getOfflineExport('getCachedServerStateAnchor');
   if (typeof peekAnchor !== 'function') {
     return null;
@@ -30,9 +30,7 @@ export function peekStoredStateAnchorHeader(
   return anchor ? { 'X-Offline-State-Anchor': anchor } : {};
 }
 
-export async function getStoredStateAnchor(
-  scope: string,
-): Promise<string | null> {
+async function getStoredStateAnchor(scope: string): Promise<string | null> {
   const cached = peekStoredStateAnchor(scope);
   if (cached !== null) {
     return cached;

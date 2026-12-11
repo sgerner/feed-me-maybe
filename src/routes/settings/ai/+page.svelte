@@ -45,6 +45,7 @@
   let message = $state('');
   let messageIsError = $state(false);
   let registryError = $state('');
+  let configLoadError = $state('');
   let saving = $state(false);
   let testingConnection = $state(false);
   let testResult = $state<{
@@ -60,6 +61,12 @@
   let savedConfigMissingCredentials = $state(false);
   let savingAiEnabled = $state(false);
   let aiStatusMessage = $state('');
+  let toggleFeedback = $state<{ message: string; isError: boolean } | null>(
+    null,
+  );
+  let retryFeedback = $state<{ message: string; isError: boolean } | null>(
+    null,
+  );
   let analysisCounts = $state({
     pending: 0,
     ready: 0,
@@ -267,13 +274,17 @@
   ) {
     const isManualRetry = Boolean(options.manual);
     if (retryingRegistry || (isManualRetry && loading)) return;
+    const hadRegistryError = Boolean(registryError);
     const focusGuard = isManualRetry ? createFocusGuard(options.trigger) : null;
     if (isManualRetry) {
       retryingRegistry = true;
-      aiStatusMessage = 'Retrying model registry…';
+      aiStatusMessage = hadRegistryError
+        ? 'Retrying model registry…'
+        : 'Retrying AI settings…';
     } else {
       loading = true;
       registryError = '';
+      configLoadError = '';
     }
     message = '';
     messageIsError = false;
@@ -313,30 +324,42 @@
       }
       registryError = nextRegistryError;
 
+      let nextConfigLoadError = '';
       if (configResult.status === 'fulfilled' && configResult.value.ok) {
-        applyConfigData(await configResult.value.json());
-        searchQuery =
-          hasSavedConfig && !isCustomAiProviderId(selectedProviderId)
-            ? customModelId.trim() || selectedModel?.name || effectiveModelId
-            : '';
-        activeModelIndex = -1;
-        modelSuggestionsDismissed = Boolean(searchQuery);
+        try {
+          applyConfigData(await configResult.value.json());
+          searchQuery =
+            hasSavedConfig && !isCustomAiProviderId(selectedProviderId)
+              ? customModelId.trim() || selectedModel?.name || effectiveModelId
+              : '';
+          activeModelIndex = -1;
+          modelSuggestionsDismissed = Boolean(searchQuery);
+        } catch {
+          nextConfigLoadError = 'Could not load AI settings.';
+        }
       } else {
-        message = 'Could not load AI settings.';
-        messageIsError = true;
+        nextConfigLoadError = 'Could not load AI settings.';
       }
+      configLoadError = nextConfigLoadError;
 
-      if (hasSavedCredential && !messageIsError) {
+      if (hasSavedCredential && !messageIsError && !nextConfigLoadError) {
         message = STORED_CREDENTIAL_MESSAGE;
       }
       if (isManualRetry) {
-        aiStatusMessage = nextRegistryError
-          ? nextRegistryError
-          : 'Model registry loaded.';
+        if (nextRegistryError && nextConfigLoadError) {
+          aiStatusMessage = `${nextRegistryError} ${nextConfigLoadError}`;
+        } else if (nextRegistryError) {
+          aiStatusMessage = nextRegistryError;
+        } else if (nextConfigLoadError) {
+          aiStatusMessage = nextConfigLoadError;
+        } else {
+          aiStatusMessage = hadRegistryError
+            ? 'Model registry loaded.'
+            : 'AI settings loaded.';
+        }
       }
     } catch {
-      message = 'Failed to load AI settings.';
-      messageIsError = true;
+      configLoadError = 'Failed to load AI settings.';
       if (isManualRetry) {
         aiStatusMessage = 'Failed to load AI settings.';
       }
@@ -396,7 +419,7 @@
     const nextEnabled = input.checked;
     const previousEnabled = aiEnabled;
     savingAiEnabled = true;
-    aiStatusMessage = '';
+    toggleFeedback = null;
     try {
       const response = await fetchWithCsrf('/api/ai/config', {
         method: 'POST',
@@ -405,13 +428,19 @@
       });
       if (!response.ok) throw new Error('Failed to update AI processing.');
       aiEnabled = nextEnabled;
-      aiStatusMessage = nextEnabled
-        ? 'Background AI processing is enabled.'
-        : 'Background AI processing is paused.';
+      toggleFeedback = {
+        message: nextEnabled
+          ? 'Background AI processing is enabled.'
+          : 'Background AI processing is paused.',
+        isError: false,
+      };
     } catch {
       aiEnabled = previousEnabled;
       input.checked = previousEnabled;
-      aiStatusMessage = 'Could not update AI processing.';
+      toggleFeedback = {
+        message: 'Could not update AI processing.',
+        isError: true,
+      };
     } finally {
       savingAiEnabled = false;
     }
@@ -420,24 +449,39 @@
   async function retryFailedAnalyses() {
     if (retryingFailures) return;
     retryingFailures = true;
-    aiStatusMessage = '';
+    retryFeedback = null;
     try {
       const response = await fetchWithCsrf('/api/ai/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ retryFailed: true }),
       });
-      const result = await response.json();
-      if (!response.ok) throw new Error(result.error || 'Retry failed.');
+      const result = (await response.json().catch(() => ({}))) as {
+        error?: unknown;
+        queued?: number;
+      };
+      if (!response.ok) {
+        const errorText =
+          typeof result.error === 'string' && result.error.trim()
+            ? result.error.trim()
+            : 'Retry failed.';
+        throw new Error(errorText);
+      }
       await refreshAiSettings();
-      aiStatusMessage = result.queued
-        ? `Queued ${result.queued} failed or skipped article analyses for retry.`
-        : 'No failed or skipped analyses are available to retry.';
+      retryFeedback = {
+        message: result.queued
+          ? `Queued ${result.queued} failed or skipped article analyses for retry.`
+          : 'No failed or skipped analyses are available to retry.',
+        isError: false,
+      };
     } catch (error) {
-      aiStatusMessage =
-        error instanceof Error
-          ? error.message
-          : 'Could not retry failed analyses.';
+      retryFeedback = {
+        message:
+          error instanceof Error
+            ? error.message
+            : 'Could not retry failed analyses.',
+        isError: true,
+      };
     } finally {
       retryingFailures = false;
     }
@@ -750,16 +794,23 @@
   </a>. Search for any model to get started.
 </p>
 
-{#if registryError}
+{#if registryError || configLoadError}
   <div
     class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-sm border border-error-500/20 bg-error-500/10 px-4 py-3 text-sm text-error-300"
     role="alert"
   >
     <span>
-      {registryError} Custom and local OpenAI-compatible endpoints remain available.
+      {#if registryError && configLoadError}
+        {registryError}
+        {configLoadError} Custom and local OpenAI-compatible endpoints remain available.
+      {:else if registryError}
+        {registryError} Custom and local OpenAI-compatible endpoints remain available.
+      {:else}
+        {configLoadError}
+      {/if}
     </span>
     <div class="flex flex-wrap items-center gap-2">
-      {#if !isCustomProvider}
+      {#if registryError && !isCustomProvider}
         <button
           type="button"
           class="btn preset-tonal btn-sm"
@@ -830,6 +881,20 @@
           <span>{aiEnabled ? 'Enabled' : 'Paused'}</span>
         </label>
       </div>
+
+      {#if toggleFeedback}
+        <div
+          id="ai-toggle-feedback"
+          class="rounded-sm border px-4 py-3 text-sm {toggleFeedback.isError
+            ? 'border-error-500/30 bg-error-500/10 text-error-200'
+            : 'border-success-500/30 bg-success-500/10 text-success-200'}"
+          role={toggleFeedback.isError ? 'alert' : 'status'}
+          aria-live={toggleFeedback.isError ? 'assertive' : 'polite'}
+          aria-atomic="true"
+        >
+          {toggleFeedback.message}
+        </div>
+      {/if}
 
       {#if !aiConfigured}
         <div
@@ -902,6 +967,20 @@
         </span>
       </div>
 
+      {#if retryFeedback}
+        <div
+          id="ai-retry-feedback"
+          class="rounded-sm border px-4 py-3 text-sm {retryFeedback.isError
+            ? 'border-error-500/30 bg-error-500/10 text-error-200'
+            : 'border-success-500/30 bg-success-500/10 text-success-200'}"
+          role={retryFeedback.isError ? 'alert' : 'status'}
+          aria-live={retryFeedback.isError ? 'assertive' : 'polite'}
+          aria-atomic="true"
+        >
+          {retryFeedback.message}
+        </div>
+      {/if}
+
       <div>
         <h4 class="text-sm font-bold text-white">Recent enrichment failures</h4>
         {#if recentFailures.length === 0}
@@ -910,14 +989,23 @@
           </p>
         {:else}
           <ul class="mt-3 divide-y divide-white/10">
-            {#each recentFailures as failure (failure.article_id)}
+            {#each recentFailures as failure, index (failure.article_id || index)}
               <li class="py-3">
                 <div
                   class="flex flex-wrap items-baseline justify-between gap-2"
                 >
-                  <span class="text-sm font-medium text-white">
-                    {failure.title}
-                  </span>
+                  {#if failure.article_id}
+                    <a
+                      href="/articles/{failure.article_id}"
+                      class="text-sm font-medium text-white underline decoration-white/40 underline-offset-2 hover:decoration-white"
+                    >
+                      {failure.title?.trim() || 'Untitled article'}
+                    </a>
+                  {:else}
+                    <span class="text-sm font-medium text-white">
+                      {failure.title?.trim() || 'Untitled article'}
+                    </span>
+                  {/if}
                   <span class="text-xs uppercase tracking-wide opacity-60">
                     {failure.analysis_status} · {failure.feed_title}
                   </span>

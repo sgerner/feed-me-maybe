@@ -2640,9 +2640,7 @@ export function undoArticleState(
         pendingArticleRestores.push({
           id: row.article_id,
           state: restoredState,
-          clearedAt: restoredState.hidden
-            ? (restoredState.clearedAt ?? null)
-            : null,
+          clearedAt: restoredState.clearedAt ?? null,
         });
         if (!restoredState.hidden && current.hidden) {
           autoHideArticlesToClear.push(row.article_id);

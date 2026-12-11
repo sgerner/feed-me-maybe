@@ -3280,6 +3280,79 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     expect(gotoMock).toHaveBeenCalledWith('/feeds/feed-77');
   });
 
+  it('shows Archive tab in app mode when has_archive_content is true and loads stored archive on first click with force omitted', async () => {
+    const contentRequests: Array<{ url: string; body: unknown }> = [];
+    const { target, flushUi } = await mountReaderPage({
+      pageUrl: 'http://localhost/articles/art-lazy-arch?mode=app',
+      title: 'Original App Headline',
+      summary: 'Feed summary text.',
+      content: '<p>Original feed body in app mode.</p>',
+      pageDataOverrides: {
+        effectiveMode: 'app',
+        archiveFailed: false,
+      },
+      articleOverrides: {
+        id: 'art-lazy-arch',
+        body_origin: 'full',
+        archive_content: undefined,
+        has_archive_content: true,
+        archive_title: 'Stored Archive Headline',
+        archive_url: 'https://archive.ph/lazy-1',
+      },
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        if (url === '/api/articles/art-lazy-arch/content') {
+          const parsedBody =
+            typeof init?.body === 'string' ? JSON.parse(init.body) : null;
+          contentRequests.push({ url, body: parsedBody });
+          return Response.json({
+            content: '<p>Lazy-loaded stored archive HTML body.</p>',
+            archiveContent: '<p>Lazy-loaded stored archive HTML body.</p>',
+            archiveTitle: 'Stored Archive Headline',
+            archiveUrl: 'https://archive.ph/lazy-1',
+            ai_summary: null,
+          });
+        }
+        return Response.json({ ok: true });
+      },
+    });
+
+    const getTab = (label: string) =>
+      Array.from(
+        target.querySelectorAll<HTMLButtonElement>(
+          '[role="tablist"][aria-label="Article content source"] [role="tab"]',
+        ),
+      ).find((b) => b.textContent?.trim() === label);
+
+    const archiveTab = getTab('Archive');
+    expect(archiveTab).toBeDefined();
+    expect(archiveTab?.getAttribute('aria-selected')).toBe('false');
+
+    // First click fetches stored archive without force: true
+    archiveTab!.click();
+    await flushUi();
+    expect(contentRequests).toEqual([
+      {
+        url: '/api/articles/art-lazy-arch/content',
+        body: { mode: 'archive' },
+      },
+    ]);
+    expect(getTab('Archive')?.getAttribute('aria-selected')).toBe('true');
+    expect(target.querySelector('h1')?.textContent?.trim()).toBe(
+      'Stored Archive Headline',
+    );
+    expect(target.textContent).toContain(
+      'Lazy-loaded stored archive HTML body.',
+    );
+
+    // Switching away and back reuses loaded archive without re-fetching
+    getTab('Feed HTML')!.click();
+    await flushUi();
+    getTab('Archive')!.click();
+    await flushUi();
+    expect(contentRequests).toHaveLength(1);
+  });
+
   it('exposes complete source tablist/tabpanel ARIA semantics, roving tabindex, manual keyboard navigation, and conditional overflow Outline aria-controls', async () => {
     const fetchMock = vi.fn(async () => Response.json({ ok: true }));
     const { target, flushUi, triggerShortcut } = await mountReaderPage({

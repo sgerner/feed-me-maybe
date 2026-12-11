@@ -212,3 +212,61 @@ export function recordScoreChangesFromBeforeMap(
   }
   return deltas.length;
 }
+
+/**
+ * Resolves the pre-open `article_score_history` watermark for an article after
+ * its most recent `unread` transition so ranked neighbor queries can
+ * reconstruct pre-open scores when opening or interacting with the article
+ * mutated scores.
+ */
+export function resolvePreOpenScoreWatermark(
+  db: Database.Database,
+  articleId: string,
+): number | undefined {
+  const row = db
+    .prepare(
+      `
+      WITH bounds AS (
+        SELECT COALESCE(
+          (
+            SELECT MAX(id)
+            FROM article_score_history
+            WHERE article_id = ?
+              AND reason = 'unread'
+          ),
+          0
+        ) AS last_unread_id
+      )
+      SELECT COALESCE(
+        (
+          SELECT sh.base_watermark
+          FROM article_score_history sh, bounds
+          WHERE sh.id > bounds.last_unread_id
+            AND (sh.article_id = ? OR sh.trigger_article_id = ?)
+            AND sh.reason IN ('open', 'read')
+          ORDER BY sh.id ASC
+          LIMIT 1
+        ),
+        (
+          SELECT sh.base_watermark
+          FROM article_score_history sh, bounds
+          WHERE sh.id > bounds.last_unread_id
+            AND sh.article_id = ?
+            AND sh.reason IN ('thumbs_up', 'boost', 'save', 'thumbs_down', 'hide', 'hide_on_open')
+          ORDER BY sh.id ASC
+          LIMIT 1
+        )
+      ) AS pre_open_watermark
+    `,
+    )
+    .get(articleId, articleId, articleId, articleId) as
+    { pre_open_watermark: number | null } | undefined;
+
+  const candidateWatermark = row?.pre_open_watermark;
+  return typeof candidateWatermark === 'number' &&
+    Number.isSafeInteger(candidateWatermark) &&
+    candidateWatermark >= 0 &&
+    getScoreHistoryWatermark(db) > candidateWatermark
+    ? candidateWatermark
+    : undefined;
+}

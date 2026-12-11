@@ -3474,7 +3474,7 @@
           </label>
           {#if !pageData.proxyAvailable}
             <p class="text-xs" style="color: var(--color-surface-300);">
-              Set <code>PROXY_BASE_URL</code> to enable proxy fetching for this feed.
+              Proxy fetching is not enabled on this server.
             </p>
           {:else if useProxy && hasConfiguredSensitiveHeaders}
             <p class="text-xs" style="color: var(--color-warning-300);">

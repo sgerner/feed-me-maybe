@@ -44,6 +44,31 @@ const feedsMocks = vi.hoisted(() => ({
   syncFeed: vi.fn(async () => undefined),
 }));
 
+const offlineMocks = vi.hoisted(() => ({
+  clearOfflineCache: vi.fn(async () => undefined),
+  getOfflineStorageSummary: vi.fn(async () => ({
+    articleCount: 0,
+    unreadArticleCount: 0,
+    savedArticleCount: 0,
+    digestCount: 0,
+    imageCount: null as number | null,
+    lastSnapshotAt: null as number | null,
+    pendingOutboxCount: 0,
+    storageEstimate: null as {
+      usageBytes: number | null;
+      quotaBytes: number | null;
+    } | null,
+    limits: {
+      articles: 150,
+      savedArticles: 100,
+      digests: 8,
+      images: 150,
+      articleBodyBytes: 12 * 1024 * 1024,
+    },
+  })),
+  refreshCachedSnapshot: vi.fn(async () => true),
+}));
+
 vi.mock('$app/env', () => ({
   browser: true,
   building: false,
@@ -71,6 +96,14 @@ vi.mock('#lib/client/csrf.ts', () => ({
 }));
 
 vi.mock('#lib/feeds.ts', () => feedsMocks);
+
+vi.mock('#lib/offline/index.ts', () => ({
+  OFFLINE_ARTICLES_CHANGED_EVENT: 'feed-me-maybe:offline-articles-changed',
+  OFFLINE_OUTBOX_CHANGED_EVENT: 'feed-me-maybe:offline-outbox-changed',
+  clearOfflineCache: offlineMocks.clearOfflineCache,
+  getOfflineStorageSummary: offlineMocks.getOfflineStorageSummary,
+  refreshCachedSnapshot: offlineMocks.refreshCachedSnapshot,
+}));
 
 import SettingsGeneralPage from './+page.svelte';
 import SettingsMemoryPage from './memory/+page.svelte';
@@ -850,5 +883,241 @@ describe('Settings inline feedback, memory archive controls, and status retry in
     await tick();
     expect(importUrlBtn!.getAttribute('aria-disabled')).toBe('false');
     expect(importUrlBtn!.getAttribute('aria-busy')).toBe('false');
+  });
+
+  it('renders offline readiness summary, handles manual sync, offline disablement, and Escape-dismissible cache clear confirmation', async () => {
+    const initialSummary = {
+      articleCount: 145,
+      unreadArticleCount: 142,
+      savedArticleCount: 64,
+      digestCount: 4,
+      imageCount: 118,
+      lastSnapshotAt: Date.now() - 2 * 60 * 1000,
+      pendingOutboxCount: 2,
+      storageEstimate: {
+        usageBytes: 9.4 * 1024 * 1024,
+        quotaBytes: 512 * 1024 * 1024,
+      },
+      limits: {
+        articles: 150,
+        savedArticles: 100,
+        digests: 8,
+        images: 150,
+        articleBodyBytes: 12 * 1024 * 1024,
+      },
+    };
+    const syncedSummary = {
+      ...initialSummary,
+      unreadArticleCount: 148,
+      imageCount: 132,
+      lastSnapshotAt: Date.now(),
+    };
+    const clearedSummary = {
+      ...initialSummary,
+      articleCount: 0,
+      unreadArticleCount: 0,
+      savedArticleCount: 0,
+      digestCount: 0,
+      imageCount: 0,
+      lastSnapshotAt: null,
+      pendingOutboxCount: 2,
+      storageEstimate: {
+        usageBytes: 512 * 1024,
+        quotaBytes: 512 * 1024 * 1024,
+      },
+    };
+
+    offlineMocks.getOfflineStorageSummary.mockResolvedValueOnce(initialSummary);
+
+    let finishSync!: (ok: boolean) => void;
+    offlineMocks.refreshCachedSnapshot.mockImplementationOnce(
+      () =>
+        new Promise<boolean>((resolve) => {
+          finishSync = resolve;
+        }),
+    );
+
+    mounted = mount(SettingsGeneralPage, {
+      target: domEnv.container,
+      props: {
+        data: {
+          userId: 'admin',
+          pollInterval: 15,
+          articleOpenMode: 'app',
+          hideOnOpen: false,
+          rankingProvider: 'jev',
+          rankingProviderConfigured: { jev: true, subq: false },
+        } as never,
+        form: null,
+      },
+    });
+    flushSync();
+    await tick();
+    await Promise.resolve();
+    flushSync();
+    await tick();
+
+    const offlineSection = domEnv.container.querySelector(
+      'section[aria-labelledby="offline-storage-heading"]',
+    );
+    expect(offlineSection).not.toBeNull();
+    expect(offlineSection?.textContent).toContain('Offline storage and sync');
+    expect(offlineSection?.textContent).toContain('Online');
+    expect(offlineSection?.textContent).toContain('142 / 150');
+    expect(offlineSection?.textContent).toContain('64 / 100');
+    expect(offlineSection?.textContent).toContain('4 / 8');
+    expect(offlineSection?.textContent).toContain('118 / 150');
+    expect(offlineSection?.textContent).toContain('9.4 MB used');
+    expect(offlineSection?.textContent).toContain('2 queued');
+
+    // Trigger manual sync while online
+    const syncBtn = domEnv.container.querySelector<HTMLButtonElement>(
+      '#sync-offline-snapshot-trigger',
+    );
+    const statusLine = domEnv.container.querySelector<HTMLElement>(
+      '#offline-storage-status',
+    );
+    expect(syncBtn).not.toBeNull();
+    expect(statusLine?.getAttribute('aria-live')).toBe('polite');
+
+    offlineMocks.getOfflineStorageSummary.mockResolvedValueOnce(syncedSummary);
+    syncBtn!.click();
+    flushSync();
+    await tick();
+
+    expect(offlineMocks.refreshCachedSnapshot).toHaveBeenCalledWith('admin', {
+      force: true,
+    });
+    expect(syncBtn!.getAttribute('aria-busy')).toBe('true');
+    expect(syncBtn!.getAttribute('aria-disabled')).toBe('true');
+    expect(statusLine?.textContent).toContain('Downloading latest articles');
+
+    finishSync(true);
+    await Promise.resolve();
+    await Promise.resolve();
+    flushSync();
+    await tick();
+
+    expect(syncBtn!.getAttribute('aria-busy')).toBe('false');
+    expect(offlineSection?.textContent).toContain('148 / 150');
+    expect(offlineSection?.textContent).toContain('132 / 150');
+    expect(statusLine?.textContent).toContain('Snapshot up to date');
+
+    // Clear offline cache inline confirmation + Escape dismissal
+    const clearBtn = domEnv.container.querySelector<HTMLButtonElement>(
+      '#clear-offline-cache-trigger',
+    );
+    expect(clearBtn).not.toBeNull();
+    clearBtn!.click();
+    flushSync();
+    await tick();
+
+    const confirmGroup = domEnv.container.querySelector<HTMLElement>(
+      'div[aria-label="Confirm clearing offline cache"]',
+    );
+    expect(confirmGroup).not.toBeNull();
+    expect(confirmGroup?.textContent).toContain(
+      '2 pending offline changes will stay queued',
+    );
+
+    // Pressing Escape dismisses confirmation without clearing
+    confirmGroup!.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }),
+    );
+    flushSync();
+    await tick();
+    expect(
+      domEnv.container.querySelector(
+        'div[aria-label="Confirm clearing offline cache"]',
+      ),
+    ).toBeNull();
+    expect(offlineMocks.clearOfflineCache).not.toHaveBeenCalled();
+
+    // Open again and confirm clear
+    offlineMocks.getOfflineStorageSummary.mockResolvedValueOnce(clearedSummary);
+    clearBtn!.click();
+    flushSync();
+    await tick();
+    const confirmClearBtn = domEnv.container.querySelector<HTMLButtonElement>(
+      '#confirm-clear-offline-cache',
+    );
+    expect(confirmClearBtn).not.toBeNull();
+    confirmClearBtn!.click();
+    await Promise.resolve();
+    await Promise.resolve();
+    flushSync();
+    await tick();
+
+    expect(offlineMocks.clearOfflineCache).toHaveBeenCalledWith('admin');
+    expect(offlineSection?.textContent).toContain('0 / 150');
+    expect(offlineSection?.textContent).toContain('0 / 100');
+    expect(offlineSection?.textContent).toContain('2 queued');
+    expect(statusLine?.textContent).toContain('Offline cache cleared');
+
+    // Going offline disables manual sync and explains requirement
+    window.dispatchEvent(new Event('offline'));
+    flushSync();
+    await tick();
+    expect(syncBtn!.getAttribute('aria-disabled')).toBe('true');
+    syncBtn!.click();
+    flushSync();
+    expect(offlineMocks.refreshCachedSnapshot).toHaveBeenCalledTimes(1);
+
+    // Auto-refreshes when offline events fire
+    offlineMocks.getOfflineStorageSummary.mockResolvedValueOnce(initialSummary);
+    window.dispatchEvent(
+      new CustomEvent('feed-me-maybe:offline-articles-changed'),
+    );
+    await Promise.resolve();
+    flushSync();
+    await tick();
+    expect(offlineMocks.getOfflineStorageSummary).toHaveBeenCalledTimes(4);
+  });
+
+  it('gracefully omits hero image and storage estimate rows when unsupported', async () => {
+    offlineMocks.getOfflineStorageSummary.mockResolvedValueOnce({
+      articleCount: 10,
+      unreadArticleCount: 8,
+      savedArticleCount: 2,
+      digestCount: 1,
+      imageCount: null,
+      lastSnapshotAt: null,
+      pendingOutboxCount: 0,
+      storageEstimate: null,
+      limits: {
+        articles: 150,
+        savedArticles: 100,
+        digests: 8,
+        images: 150,
+        articleBodyBytes: 12 * 1024 * 1024,
+      },
+    });
+
+    mounted = mount(SettingsGeneralPage, {
+      target: domEnv.container,
+      props: {
+        data: {
+          userId: 'admin',
+          pollInterval: 15,
+          articleOpenMode: 'app',
+          hideOnOpen: false,
+          rankingProvider: 'jev',
+          rankingProviderConfigured: { jev: true, subq: false },
+        } as never,
+        form: null,
+      },
+    });
+    flushSync();
+    await tick();
+    await Promise.resolve();
+    flushSync();
+    await tick();
+
+    const offlineSection = domEnv.container.querySelector(
+      'section[aria-labelledby="offline-storage-heading"]',
+    );
+    expect(offlineSection?.textContent).toContain('8 / 150');
+    expect(offlineSection?.textContent).not.toContain('Hero images cached');
+    expect(offlineSection?.textContent).not.toContain('Estimated storage');
   });
 });

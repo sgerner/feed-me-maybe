@@ -29,7 +29,7 @@ export const load: PageServerLoad = async ({ locals, url }) => {
       : '';
   const sort = parseHistorySort(url.searchParams.get('sort'));
   const snapshotAt = Date.now();
-  const { readAfter, readBefore, invalidCustomRange } =
+  const { readAfter, readBefore, invalidCustomRange, incompleteCustomRange } =
     resolveHistoryDateBounds({
       range,
       from,
@@ -37,16 +37,27 @@ export const load: PageServerLoad = async ({ locals, url }) => {
       now: snapshotAt,
     });
 
-  const result = listHistoryArticles({
-    page,
-    limit: 25,
-    snapshotAt,
-    feedId: feedId || undefined,
-    category: category || undefined,
-    readAfter,
-    readBefore,
-    sort,
-  });
+  const result = invalidCustomRange
+    ? {
+        articles: [],
+        page,
+        totalPages: 1,
+        totalArticles: 0,
+        hasMore: false,
+        nextCursor: null,
+        snapshotAt,
+        snapshotRevision: undefined,
+      }
+    : listHistoryArticles({
+        page,
+        limit: 25,
+        snapshotAt,
+        feedId: feedId || undefined,
+        category: category || undefined,
+        readAfter,
+        readBefore,
+        sort,
+      });
 
   return {
     articles: result.articles,
@@ -66,5 +77,6 @@ export const load: PageServerLoad = async ({ locals, url }) => {
     readAfter,
     readBefore,
     invalidCustomRange,
+    incompleteCustomRange,
   };
 };

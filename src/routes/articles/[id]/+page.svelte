@@ -113,6 +113,7 @@
     subscribeSessionAuth,
   } from '#lib/client/auth.ts';
   import { openUrlInBackgroundTab } from '#lib/client/article-card.ts';
+  import { notifyOutboxChangedEvent } from '#lib/client/mutation-lifecycle.ts';
   import { shouldRecordArticleOpen } from '#lib/client/open-article.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
@@ -227,6 +228,7 @@
     feed_content?: string | null;
     archive_content?: string | null;
     archive_title?: string | null;
+    has_archive_content?: boolean | number | null;
     body_origin?: string | null;
     image_url?: string | null;
     feed_title?: string | null;
@@ -732,6 +734,9 @@
   const hasLoadedArchiveSnapshot = $derived(
     archiveSnapshotConfirmed || Boolean(archiveHtmlContent),
   );
+  const hasAvailableArchiveSnapshot = $derived(
+    hasLoadedArchiveSnapshot || Boolean(article.has_archive_content),
+  );
   const hasFeedHtmlSource = $derived(
     Boolean(feedHtmlContent || article.summary?.trim()),
   );
@@ -749,7 +754,7 @@
     const availableSources =
       (hasFeedHtmlSource ? 1 : 0) +
       (hasLoadedFullText ? 1 : 0) +
-      (hasLoadedArchiveSnapshot ? 1 : 0);
+      (hasAvailableArchiveSnapshot ? 1 : 0);
     return (
       availableSources >= 2 ||
       mode === 'archive' ||
@@ -1009,6 +1014,7 @@
   function queueOfflineReadingCheckpoint(
     articleId: string,
     checkpoint: OfflineReadingCheckpoint,
+    options: { blockedStatus?: number; lastError?: string } = {},
   ): void {
     const scope = offlineScope();
     const snapshot =
@@ -1019,7 +1025,19 @@
       checkpoint,
       queuedAt: checkpoint.updatedAt,
       ...(snapshot ? { articleSnapshot: snapshot } : {}),
-    }).catch(() => undefined);
+      ...(options.blockedStatus !== undefined
+        ? { blockedStatus: options.blockedStatus }
+        : {}),
+      ...(options.lastError !== undefined
+        ? { lastError: options.lastError }
+        : {}),
+    })
+      .catch(() => undefined)
+      .then(() => {
+        if (options.blockedStatus === 401) {
+          notifyOutboxChangedEvent(scope);
+        }
+      });
   }
 
   function flushReadingCheckpoint(options: { keepalive?: boolean } = {}): void {
@@ -1065,6 +1083,14 @@
             'reading_checkpoint',
             { checkpoint },
           ).catch(() => undefined);
+          return;
+        }
+        if (res.status === 401) {
+          markSessionExpired();
+          queueOfflineReadingCheckpoint(payload.articleId, checkpoint, {
+            blockedStatus: 401,
+            lastError: 'Unauthorized',
+          });
           return;
         }
         if (isTransientHttpStatus(res.status)) {
@@ -1662,6 +1688,9 @@
       feed_content: fallback?.feed_content ?? null,
       archive_content: fallback?.archive_content ?? null,
       archive_title: fallback?.archive_title ?? null,
+      has_archive_content:
+        fallback?.has_archive_content ??
+        Boolean(fallback?.archive_content?.trim()),
       body_origin: source.body_origin ?? fallback?.body_origin ?? null,
       image_url: source.image_url ?? fallback?.image_url ?? null,
       feed_title: source.feed_title ?? fallback?.feed_title ?? null,
@@ -2058,21 +2087,25 @@
           () => articleTitleEl,
           () => backToListLinkEl,
         ],
-        onArchived: () => {
+        onArchived: async () => {
           matchedFeatures =
             updateAttributionFeaturesActiveState(
               matchedFeatures,
               feature,
               false,
             ) ?? [];
+          invalidateReaderCounts();
+          await refreshAll().catch(() => {});
         },
-        onRestored: () => {
+        onRestored: async () => {
           matchedFeatures =
             updateAttributionFeaturesActiveState(
               matchedFeatures,
               feature,
               true,
             ) ?? [];
+          invalidateReaderCounts();
+          await refreshAll().catch(() => {});
         },
         onAnnounce: (message) => {
           attributionStatusAnnouncement = message;
@@ -5885,6 +5918,11 @@
     summarizeController?.abort();
     const controller = new AbortController();
     summarizeController = controller;
+    if (
+      focusOrigin?.closest('[data-summarize-error], [data-ai-summary-stale]')
+    ) {
+      focusGuard.focusInterim(() => summarizeArticleButtonEl);
+    }
     summarizing = true;
     summarizeError = '';
     summarizeUnauthorized = false;
@@ -6383,7 +6421,10 @@
                   if (hasLoadedArchiveSnapshot) {
                     selectedContentSource = 'archive';
                   } else {
-                    void loadFullText({ force: true, targetMode: 'archive' });
+                    void loadFullText({
+                      force: !article.has_archive_content,
+                      targetMode: 'archive',
+                    });
                   }
                 }}
               >
