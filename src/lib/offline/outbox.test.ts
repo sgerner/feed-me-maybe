@@ -4733,4 +4733,130 @@ describe('offline mutation outbox', () => {
       ),
     ).toEqual([]);
   });
+
+  it('resets cached reading checkpoints to server state when dismissing blocked reading_checkpoint mutations and keeps them cleared after snapshot refresh', async () => {
+    await activateOfflineUser('test-user');
+    await cacheArticles('test-user', [
+      {
+        id: 'cp-older-server',
+        url: 'https://example.com/cp-older-server',
+        title: 'Checkpoint Older Server',
+        saved: true,
+        reading_progress_ratio: 0.88,
+        reading_checkpoint_heading_id: 'local-blocked',
+        reading_checkpoint_heading_text: 'Local Blocked',
+        reading_checkpoint_updated_at: 9_000,
+      },
+      {
+        id: 'cp-null-server',
+        url: 'https://example.com/cp-null-server',
+        title: 'Checkpoint Null Server',
+        saved: true,
+        reading_progress_ratio: 0.64,
+        reading_checkpoint_heading_id: 'local-null-blocked',
+        reading_checkpoint_heading_text: 'Local Null Blocked',
+        reading_checkpoint_updated_at: 8_500,
+      },
+    ]);
+
+    await memory.putRecords('outbox', [
+      mutation(1, 'cp-older-server', 'reading_checkpoint', {
+        scope: 'test-user',
+        state: 'blocked',
+        blockedStatus: 400,
+        lastError: 'Invalid checkpoint',
+        checkpoint: {
+          ratio: 0.88,
+          headingId: 'local-blocked',
+          headingText: 'Local Blocked',
+          updatedAt: 9_000,
+        },
+      }),
+      mutation(2, 'cp-null-server', 'reading_checkpoint', {
+        scope: 'test-user',
+        state: 'blocked',
+        blockedStatus: 400,
+        lastError: 'Invalid checkpoint',
+        checkpoint: {
+          ratio: 0.64,
+          headingId: 'local-null-blocked',
+          headingText: 'Local Null Blocked',
+          updatedAt: 8_500,
+        },
+      }),
+    ]);
+
+    const serverOlderArticle = {
+      id: 'cp-older-server',
+      url: 'https://example.com/cp-older-server',
+      title: 'Checkpoint Older Server',
+      saved: true,
+      reading_progress_ratio: 0.3,
+      reading_checkpoint_heading_id: 'server-sec',
+      reading_checkpoint_heading_text: 'Server Section',
+      reading_checkpoint_updated_at: 3_000,
+    };
+    const serverNullArticle = {
+      id: 'cp-null-server',
+      url: 'https://example.com/cp-null-server',
+      title: 'Checkpoint Null Server',
+      saved: true,
+      reading_progress_ratio: null,
+      reading_checkpoint_heading_id: null,
+      reading_checkpoint_heading_text: null,
+      reading_checkpoint_updated_at: null,
+    };
+
+    const methods: string[] = [];
+    const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      methods.push(`${method} ${url}`);
+      if (url === '/api/offline/articles' && method === 'POST') {
+        return Response.json({
+          articles: [serverOlderArticle, serverNullArticle],
+        });
+      }
+      if (url === '/api/offline/articles' && method === 'GET') {
+        return Response.json({
+          snapshotAt: 10_000,
+          savedArticles: [serverOlderArticle, serverNullArticle],
+          articles: [],
+          digests: [],
+        });
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    const result = await dismissBlockedOfflineMutations('test-user', {
+      fetchImpl,
+    });
+    expect(result).toEqual({
+      dismissed: 2,
+      remaining: 0,
+      refreshed: true,
+    });
+    expect(methods).toEqual([
+      'POST /api/offline/articles',
+      'GET /api/offline/articles',
+    ]);
+    expect(await getOfflineMutations('test-user')).toEqual([]);
+
+    expect(
+      await getCachedArticleById('test-user', 'cp-older-server'),
+    ).toMatchObject({
+      reading_progress_ratio: 0.3,
+      reading_checkpoint_heading_id: 'server-sec',
+      reading_checkpoint_heading_text: 'Server Section',
+      reading_checkpoint_updated_at: 3_000,
+    });
+    expect(
+      await getCachedArticleById('test-user', 'cp-null-server'),
+    ).toMatchObject({
+      reading_progress_ratio: null,
+      reading_checkpoint_heading_id: null,
+      reading_checkpoint_heading_text: null,
+      reading_checkpoint_updated_at: null,
+    });
+  });
 });
