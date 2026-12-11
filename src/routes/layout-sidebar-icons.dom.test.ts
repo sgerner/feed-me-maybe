@@ -704,14 +704,19 @@ describe('+layout.svelte sidebar icon gating in DOM', () => {
       flushSync();
       await tick();
 
-      const dismissButton = domEnv.container.querySelector<HTMLButtonElement>(
+      const bannerContainer = domEnv.container.querySelector<HTMLDivElement>(
+        '[role="region"][aria-label="Install Feed Me Maybe"]',
+      );
+      expect(bannerContainer).not.toBeNull();
+      expect(bannerContainer!.className).toContain('z-40');
+      expect(bannerContainer!.className).not.toContain('z-[100]');
+      expect(bannerContainer!.className).toContain('--fmm-mobile-nav-height');
+      expect(isElementInert(bannerContainer)).toBe(false);
+
+      const dismissButton = bannerContainer!.querySelector<HTMLButtonElement>(
         'button[aria-label="Dismiss"]',
       );
       expect(dismissButton).not.toBeNull();
-      const bannerContainer = dismissButton!.closest('.glass-card')
-        ?.parentElement as HTMLElement | null;
-      expect(bannerContainer).not.toBeNull();
-      expect(isElementInert(bannerContainer)).toBe(false);
 
       // Opening mobile #app-sidebar drawer marks PWABanner inert
       const moreBtn = Array.from(
@@ -736,7 +741,7 @@ describe('+layout.svelte sidebar icon gating in DOM', () => {
       await tick();
       expect(isElementInert(bannerContainer)).toBe(false);
 
-      // Opening QuickJumpModal marks PWABanner inert
+      // Opening QuickJumpModal marks PWABanner inert and keeps focus inside modal on Escape
       domEnv.document.dispatchEvent(
         new KeyboardEvent('keydown', {
           key: 'k',
@@ -753,7 +758,7 @@ describe('+layout.svelte sidebar icon gating in DOM', () => {
       expect(quickJumpDialog).not.toBeNull();
       expect(isElementInert(bannerContainer)).toBe(true);
 
-      // Closing QuickJumpModal restores PWABanner interactivity
+      // Closing QuickJumpModal via Escape leaves PWABanner visible and restores interactivity
       quickJumpDialog!.dispatchEvent(
         new KeyboardEvent('keydown', {
           key: 'Escape',
@@ -766,6 +771,11 @@ describe('+layout.svelte sidebar icon gating in DOM', () => {
       expect(
         domEnv.container.querySelector('[data-quick-jump-dialog]'),
       ).toBeNull();
+      expect(
+        domEnv.container.querySelector(
+          '[role="region"][aria-label="Install Feed Me Maybe"]',
+        ),
+      ).not.toBeNull();
       expect(isElementInert(bannerContainer)).toBe(false);
 
       // Dismissing PWABanner from keyboard hands focus off to #main-content
@@ -777,6 +787,11 @@ describe('+layout.svelte sidebar icon gating in DOM', () => {
       flushSync();
       await tick();
       expect(domEnv.document.activeElement).toBe(mainContent);
+      expect(
+        domEnv.container.querySelector(
+          '[role="region"][aria-label="Install Feed Me Maybe"]',
+        ),
+      ).toBeNull();
     } finally {
       uaSpy.mockRestore();
     }

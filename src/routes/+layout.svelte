@@ -5301,6 +5301,8 @@
       <PWABanner
         inert={(isMobileViewport && sidebarOpen) || showQuickJump}
         fallbackFocusTarget={mainContentEl}
+        offline={offlineState !== 'online'}
+        suppressed={toasts.length > 0}
       />
     {/if}
     <QuickJumpModal
