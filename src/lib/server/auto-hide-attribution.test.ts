@@ -240,7 +240,7 @@ describe('auto-hide attribution persistence and hidden feed pagination', () => {
     expect(batchMeta.matchedFeatures).toHaveLength(3);
   });
 
-  it('exposes persisted & fallback attribution on recovery and feed queries, and marks archived chips inactive with undo', () => {
+  it('exposes live attribution on recovery and feed queries, removes archived chips, and restores them on undo', () => {
     const db = getDb();
     const now = Date.now();
     seedFeed(db, 'feed-rec', now);
@@ -333,7 +333,7 @@ describe('auto-hide attribution persistence and hidden feed pagination', () => {
     expect(feedHidden.articles[0]?.matched_features).toHaveLength(3);
 
     // Archive pref-topic-crypto: reconciles reconciled-hidden (restoredCount >= 1)
-    // while persisted-hidden stays auto-hidden with topic:crypto chip marked inactive
+    // while persisted-hidden stays auto-hidden with only remaining active triggers
     const deleteRes = applySettingsMutation(
       'delete_pref_pref-topic-crypto',
       'true',
@@ -351,8 +351,14 @@ describe('auto-hide attribution persistence and hidden feed pagination', () => {
     ]);
     const persistedChips =
       attributionAfterArchive.get('persisted-hidden') ?? [];
-    const archivedChip = persistedChips.find((f) => f.label === 'topic:crypto');
-    expect(archivedChip?.active).toBe(false);
+    expect(
+      persistedChips.find((f) => f.label === 'topic:crypto'),
+    ).toBeUndefined();
+    expect(persistedChips.map((f) => f.label).sort()).toEqual([
+      'content_type:podcast',
+      'topic:sponsored',
+    ]);
+    expect(persistedChips.every((f) => f.active)).toBe(true);
 
     // Restore via undo
     const restoreRes = applySettingsMutation(
@@ -363,16 +369,26 @@ describe('auto-hide attribution persistence and hidden feed pagination', () => {
     const attributionAfterRestore = resolveAutoHideAttributionForArticles(db, [
       'persisted-hidden',
     ]);
-    const restoredChip = (
-      attributionAfterRestore.get('persisted-hidden') ?? []
-    ).find((f) => f.label === 'topic:crypto');
+    const restoredChips = attributionAfterRestore.get('persisted-hidden') ?? [];
+    const restoredChip = restoredChips.find((f) => f.label === 'topic:crypto');
     expect(restoredChip?.active).toBe(true);
+    expect(restoredChips).toHaveLength(3);
+    expect(restoredChips.every((f) => f.active)).toBe(true);
   });
 
   it('paginates 45 auto-hidden stories via /api/articles and traverses all 45 via reader neighbors', async () => {
     const db = getDb();
     const now = Date.now();
     seedFeed(db, 'feed-45', now);
+
+    seedNegativePreference(db, {
+      id: 'pref-markets-45',
+      type: 'topic',
+      label: 'topic:markets',
+      strength: 0.9,
+      evidenceCount: 5,
+      now,
+    });
 
     for (let i = 1; i <= 45; i += 1) {
       const id = `hidden-${String(i).padStart(2, '0')}`;
@@ -383,6 +399,7 @@ describe('auto-hide attribution persistence and hidden feed pagination', () => {
         title: `Auto Hidden Story ${i}`,
         publishedAt: ts,
         hidden: 1,
+        topics: ['markets'],
         now,
       });
       db.prepare(
@@ -494,6 +511,7 @@ describe('auto-hide attribution persistence and hidden feed pagination', () => {
       title: 'Crypto Sync Engine Story',
       publishedAt: now - 1000,
       hidden: 1,
+      topics: ['crypto'],
       now,
     });
     db.prepare(
@@ -586,5 +604,238 @@ describe('auto-hide attribution persistence and hidden feed pagination', () => {
     ]);
     expect(manualSearchRow?.hideReason).toBe('manual_hide');
     expect(manualSearchRow?.matchedFeatures).toBeUndefined();
+  });
+
+  it('promotes the fourth active negative preference after archiving the first three across all callers', async () => {
+    const db = getDb();
+    const now = Date.now();
+    seedFeed(db, 'feed-overflow', now);
+
+    seedNegativePreference(db, {
+      id: 'pref-overflow-1',
+      type: 'topic',
+      label: 'topic:sponsored',
+      strength: 0.98,
+      evidenceCount: 6,
+      now,
+    });
+    seedNegativePreference(db, {
+      id: 'pref-overflow-2',
+      type: 'topic',
+      label: 'topic:markets',
+      strength: 0.95,
+      evidenceCount: 5,
+      now,
+    });
+    seedNegativePreference(db, {
+      id: 'pref-overflow-3',
+      type: 'topic',
+      label: 'topic:crypto',
+      strength: 0.9,
+      evidenceCount: 5,
+      now,
+    });
+    seedNegativePreference(db, {
+      id: 'pref-overflow-4',
+      type: 'topic',
+      label: 'topic:webinar',
+      strength: 0.55,
+      evidenceCount: 4,
+      now,
+    });
+
+    seedArticle(db, {
+      id: 'four-trigger-story',
+      feedId: 'feed-overflow',
+      title: 'Overflow Markets Webinar Recap',
+      author: 'Sponsor Desk',
+      publishedAt: now - 1000,
+      topics: ['sponsored', 'markets', 'crypto', 'webinar'],
+      now,
+    });
+    applyPreferenceModelToArticle('four-trigger-story', { db, now });
+
+    const initial =
+      resolveAutoHideAttributionForArticles(db, ['four-trigger-story'], {
+        now,
+      }).get('four-trigger-story') ?? [];
+    expect(initial).toHaveLength(3);
+    expect(initial.map((f) => f.id)).toEqual([
+      'pref-overflow-1',
+      'pref-overflow-2',
+      'pref-overflow-3',
+    ]);
+    expect(initial.every((f) => f.active)).toBe(true);
+
+    // Archive the first three preferences; keep the story marked auto-hidden to
+    // verify live attribution surfaces the 4th active preference immediately
+    expect(
+      applySettingsMutation('delete_pref_pref-overflow-1', 'true').success,
+    ).toBe(true);
+    expect(
+      applySettingsMutation('delete_pref_pref-overflow-2', 'true').success,
+    ).toBe(true);
+    expect(
+      applySettingsMutation('delete_pref_pref-overflow-3', 'true').success,
+    ).toBe(true);
+
+    // Ensure article remains auto-hidden (reconciliation may unhide if score
+    // drops below threshold; force hidden + active interaction to test all 4 callers)
+    db.prepare('UPDATE articles SET hidden = 1 WHERE id = ?').run(
+      'four-trigger-story',
+    );
+    db.prepare(
+      `UPDATE user_interactions
+       SET metadata = json_remove(metadata, '$.undone_at')
+       WHERE article_id = ? AND interaction_type = 'hide'`,
+    ).run('four-trigger-story');
+
+    const expectedFourth = [
+      expect.objectContaining({
+        id: 'pref-overflow-4',
+        type: 'topic',
+        label: 'topic:webinar',
+        active: true,
+      }),
+    ];
+
+    const resolved =
+      resolveAutoHideAttributionForArticles(db, ['four-trigger-story'], {
+        now,
+      }).get('four-trigger-story') ?? [];
+    expect(resolved).toEqual(expectedFourth);
+
+    const readerRes = (await loadArticleReader({
+      params: { id: 'four-trigger-story' },
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/articles/four-trigger-story'),
+    } as never)) as {
+      article: { matched_features?: unknown[] };
+    };
+    expect(readerRes.article.matched_features).toEqual(expectedFourth);
+
+    const feedRes = getFeedArticles({
+      feedId: 'feed-overflow',
+      showHiddenContent: true,
+    });
+    expect(feedRes.articles[0]?.matched_features).toEqual(expectedFourth);
+
+    const searchRes = searchArticles({ query: 'is:hidden' });
+    const searchRow = searchRes.articles.find(
+      (a) => a.id === 'four-trigger-story',
+    );
+    expect(searchRow?.matchedFeatures).toEqual(expectedFourth);
+
+    const recoveryRes = listRecoveryArticles({ reason: 'preference_model' });
+    const recoveryRow = recoveryRes.articles.find(
+      (a) => a.id === 'four-trigger-story',
+    );
+    expect(recoveryRow?.matchedFeatures).toEqual(expectedFourth);
+  });
+
+  it('excludes features flipped from negative to positive and never labels them inactive across all callers', async () => {
+    const db = getDb();
+    const now = Date.now();
+    seedFeed(db, 'feed-flip', now);
+
+    seedNegativePreference(db, {
+      id: 'pref-flip-crypto-neg',
+      type: 'topic',
+      label: 'topic:crypto',
+      strength: 0.7,
+      evidenceCount: 4,
+      now,
+    });
+    seedNegativePreference(db, {
+      id: 'pref-flip-podcast-neg',
+      type: 'content_type',
+      label: 'content_type:podcast',
+      strength: 0.95,
+      evidenceCount: 6,
+      now,
+    });
+    seedNegativePreference(db, {
+      id: 'pref-flip-sponsored-neg',
+      type: 'topic',
+      label: 'topic:sponsored',
+      strength: 0.9,
+      evidenceCount: 5,
+      now,
+    });
+
+    seedArticle(db, {
+      id: 'flipped-pref-story',
+      feedId: 'feed-flip',
+      title: 'Flipped Crypto Sponsored Podcast',
+      publishedAt: now - 1000,
+      topics: ['crypto', 'sponsored'],
+      contentType: 'podcast',
+      now,
+    });
+    applyPreferenceModelToArticle('flipped-pref-story', { db, now });
+
+    // Flip topic:crypto net polarity to positive by adding a stronger positive preference
+    db.prepare(
+      `INSERT INTO user_preference_memory
+        (id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, created_at)
+       VALUES (?, 'topic:crypto', 'topic', 'positive', 0.98, 3.0, 8, ?, ?)`,
+    ).run('pref-flip-crypto-pos', now, now);
+
+    const resolved =
+      resolveAutoHideAttributionForArticles(db, ['flipped-pref-story'], {
+        now,
+      }).get('flipped-pref-story') ?? [];
+    expect(resolved.find((f) => f.label === 'topic:crypto')).toBeUndefined();
+    expect(resolved.every((f) => f.active)).toBe(true);
+    expect(resolved.map((f) => f.label).sort()).toEqual([
+      'content_type:podcast',
+      'topic:sponsored',
+    ]);
+
+    const readerRes = (await loadArticleReader({
+      params: { id: 'flipped-pref-story' },
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/articles/flipped-pref-story'),
+    } as never)) as {
+      article: {
+        matched_features?: Array<{ label: string; active: boolean }>;
+      };
+    };
+    expect(
+      readerRes.article.matched_features?.find(
+        (f) => f.label === 'topic:crypto',
+      ),
+    ).toBeUndefined();
+    expect(readerRes.article.matched_features?.every((f) => f.active)).toBe(
+      true,
+    );
+
+    const feedRes = getFeedArticles({
+      feedId: 'feed-flip',
+      showHiddenContent: true,
+    });
+    const feedFeatures = feedRes.articles[0]?.matched_features ?? [];
+    expect(
+      feedFeatures.find((f) => f.label === 'topic:crypto'),
+    ).toBeUndefined();
+    expect(feedFeatures.every((f) => f.active)).toBe(true);
+
+    const searchRes = searchArticles({ query: 'is:hidden' });
+    const searchFeatures =
+      searchRes.articles.find((a) => a.id === 'flipped-pref-story')
+        ?.matchedFeatures ?? [];
+    expect(
+      searchFeatures.find((f) => f.label === 'topic:crypto'),
+    ).toBeUndefined();
+    expect(searchFeatures.every((f) => f.active)).toBe(true);
+
+    const recoveryRes = listRecoveryArticles({ reason: 'preference_model' });
+    const recoveryFeatures =
+      recoveryRes.articles.find((a) => a.id === 'flipped-pref-story')
+        ?.matchedFeatures ?? [];
+    expect(
+      recoveryFeatures.find((f) => f.label === 'topic:crypto'),
+    ).toBeUndefined();
+    expect(recoveryFeatures.every((f) => f.active)).toBe(true);
   });
 });

@@ -45,8 +45,30 @@ const memory = vi.hoisted(() => {
     async getMetaValue(key: string) {
       return meta.get(key);
     },
+    async getMetaValues(keys: readonly string[]) {
+      return new Map(keys.map((key) => [key, meta.get(key)]));
+    },
     async putMetaValue(key: string, value: string | number) {
       meta.set(key, value);
+    },
+    async putMetaValues(
+      entries: ReadonlyArray<readonly [string, string | number]>,
+    ) {
+      for (const [key, value] of entries) meta.set(key, value);
+    },
+    async updateMetaValues<T>(
+      readKeys: readonly string[],
+      compute: (values: ReadonlyMap<string, string | number | undefined>) => {
+        writes?: ReadonlyArray<readonly [string, string | number]>;
+        result: T;
+      },
+    ) {
+      const snapshot = new Map(readKeys.map((key) => [key, meta.get(key)]));
+      const { writes, result } = compute(snapshot);
+      if (writes) {
+        for (const [key, value] of writes) meta.set(key, value);
+      }
+      return result;
     },
     async clearOfflineStores() {
       for (const records of stores.values()) records.clear();
@@ -2617,6 +2639,8 @@ describe('/api/offline/articles', () => {
     for (const row of allGetRows) {
       expect(typeof row.offline_rank_score).toBe('number');
       expect(Number.isFinite(row.offline_rank_score)).toBe(true);
+      expect(typeof row.offline_base_rank_score).toBe('number');
+      expect(Number.isFinite(row.offline_base_rank_score)).toBe(true);
     }
 
     // Saved unread must not be duplicated into payload.articles
@@ -2646,10 +2670,32 @@ describe('/api/offline/articles', () => {
         (unsaved3.offline_rank_score as number),
     ).toBeCloseTo(12.5, 5);
 
+    // Base rank scores omit feed diversity penalties: 90 - 80 = 10.0, 80 - 70 = 10.0
+    expect(
+      (unsaved1.offline_base_rank_score as number) -
+        (savedUnread2.offline_base_rank_score as number),
+    ).toBeCloseTo(10.0, 5);
+    expect(
+      (savedUnread2.offline_base_rank_score as number) -
+        (unsaved3.offline_base_rank_score as number),
+    ).toBeCloseTo(10.0, 5);
+    expect(savedUnread2.offline_base_rank_score as number).toBeCloseTo(
+      (savedUnread2.offline_rank_score as number) + 2.5,
+      5,
+    );
+    expect(unsaved3.offline_base_rank_score as number).toBeCloseTo(
+      (unsaved3.offline_rank_score as number) + 5.0,
+      5,
+    );
+
     // Saved read (85, no diversity penalty) vs unsaved1 (90, rank 1 => no diversity penalty): diff = 5.0
     expect(
       (unsaved1.offline_rank_score as number) -
         (savedRead.offline_rank_score as number),
+    ).toBeCloseTo(5.0, 5);
+    expect(
+      (unsaved1.offline_base_rank_score as number) -
+        (savedRead.offline_base_rank_score as number),
     ).toBeCloseTo(5.0, 5);
     // Saved disabled feed (60, no diversity penalty) vs unsaved1 (90, no penalty): diff = 30.0
     expect(
@@ -2657,27 +2703,625 @@ describe('/api/offline/articles', () => {
         (savedDisabled.offline_rank_score as number),
     ).toBeCloseTo(30.0, 5);
 
+    // POST targeted refresh for rank-2 saved unread and rank-3 unsaved unread preserves feed diversity
     const postRes = await POST({
       locals: { sessionId: 'sess-rank-score' },
       request: new Request('http://localhost/api/offline/articles', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          ids: ['unsaved-rank-1', 'saved-read', 'saved-disabled-feed'],
+          ids: [
+            'unsaved-rank-1',
+            'saved-unread-rank-2',
+            'unsaved-rank-3',
+            'saved-read',
+            'saved-disabled-feed',
+          ],
         }),
       }),
     } as never);
     expect(postRes.status).toBe(200);
     const postBody = (await postRes.json()) as { articles: OfflineArticle[] };
-    expect(postBody.articles).toHaveLength(3);
+    expect(postBody.articles).toHaveLength(5);
     for (const row of postBody.articles) {
       expect(typeof row.offline_rank_score).toBe('number');
       expect(Number.isFinite(row.offline_rank_score)).toBe(true);
+      expect(typeof row.offline_base_rank_score).toBe('number');
+      expect(Number.isFinite(row.offline_base_rank_score)).toBe(true);
     }
     const postById = new Map(postBody.articles.map((a) => [a.id, a]));
     expect(
       (postById.get('unsaved-rank-1')!.offline_rank_score as number) -
         (postById.get('saved-read')!.offline_rank_score as number),
     ).toBeCloseTo(5.0, 5);
+    expect(
+      (postById.get('unsaved-rank-1')!.offline_rank_score as number) -
+        (postById.get('saved-unread-rank-2')!.offline_rank_score as number),
+    ).toBeCloseTo(12.5, 5);
+    expect(
+      (postById.get('saved-unread-rank-2')!.offline_rank_score as number) -
+        (postById.get('unsaved-rank-3')!.offline_rank_score as number),
+    ).toBeCloseTo(12.5, 5);
+    expect(
+      (postById.get('saved-unread-rank-2')!.offline_base_rank_score as number) -
+        (postById.get('saved-unread-rank-2')!.offline_rank_score as number),
+    ).toBeCloseTo(2.5, 5);
+    expect(
+      (postById.get('unsaved-rank-3')!.offline_base_rank_score as number) -
+        (postById.get('unsaved-rank-3')!.offline_rank_score as number),
+    ).toBeCloseTo(5.0, 5);
+
+    // Unread saved and read saved with equal base scores get identical offline_base_rank_score
+    insertScored({
+      id: 'saved-unread-equal',
+      feedId: prolificFeedId,
+      title: 'Saved Unread Equal Base',
+      score: 65,
+      read: 0,
+      saved: 1,
+    });
+    insertScored({
+      id: 'saved-read-equal',
+      feedId: prolificFeedId,
+      title: 'Saved Read Equal Base',
+      score: 65,
+      read: 1,
+      saved: 1,
+    });
+    const equalRes = await GET({
+      locals: { sessionId: 'sess-rank-score' },
+    } as unknown as Parameters<typeof GET>[0]);
+    const equalBody = (await equalRes.json()) as {
+      savedArticles: OfflineArticle[];
+    };
+    const eqUnread = equalBody.savedArticles.find(
+      (a) => a.id === 'saved-unread-equal',
+    )!;
+    const eqRead = equalBody.savedArticles.find(
+      (a) => a.id === 'saved-read-equal',
+    )!;
+    expect(eqUnread.offline_base_rank_score).toBeCloseTo(
+      eqRead.offline_base_rank_score as number,
+      5,
+    );
+    expect(eqUnread.offline_rank_score as number).toBeLessThan(
+      eqUnread.offline_base_rank_score as number,
+    );
+    expect(eqRead.offline_rank_score).toBeCloseTo(
+      eqRead.offline_base_rank_score as number,
+      5,
+    );
+  });
+
+  it('resolves matched_features in GET and POST only for preference_model auto-hidden rows', async () => {
+    const { POST } = await import('./+server');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    insertTestFeed(db, {
+      id: 'feed-attr',
+      url: 'https://attr.example/rss.xml',
+      title: 'Attribution Feed',
+    });
+
+    db.prepare(
+      `INSERT INTO user_preference_memory (
+        id, type, label, polarity, strength, raw_mass, evidence_count, last_reinforced, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'pref-crypto',
+      'topic',
+      'topic:crypto',
+      'negative',
+      2.4,
+      2.4,
+      4,
+      now,
+      now,
+    );
+
+    const persistedMatched = [
+      {
+        id: 'pref-crypto',
+        type: 'topic',
+        label: 'topic:crypto',
+        contribution: -1.65,
+      },
+    ];
+
+    insertTestArticle(db, {
+      id: 'attr-auto-recovery',
+      feedId: 'feed-attr',
+      title: 'Auto-Hidden Recovery Story',
+      hidden: 1,
+      now: now - 100,
+    });
+    insertTestArticle(db, {
+      id: 'attr-auto-saved',
+      feedId: 'feed-attr',
+      title: 'Auto-Hidden Saved Story',
+      saved: 1,
+      hidden: 1,
+      now: now - 90,
+    });
+    insertTestArticle(db, {
+      id: 'attr-manual',
+      feedId: 'feed-attr',
+      title: 'Manually Hidden Story',
+      hidden: 1,
+      now: now - 80,
+    });
+    insertTestArticle(db, {
+      id: 'attr-rejected',
+      feedId: 'feed-attr',
+      title: 'Rejected Story',
+      hidden: 1,
+      rejected: 1,
+      thumbsDown: 1,
+      now: now - 70,
+    });
+    insertTestArticle(db, {
+      id: 'attr-visible',
+      feedId: 'feed-attr',
+      title: 'Visible Story',
+      hidden: 0,
+    });
+
+    const insertTopics = db.prepare(
+      `INSERT INTO article_ai_metadata (article_id, analysis_status, topics, created_at)
+       VALUES (?, 'ready', ?, ?)`,
+    );
+    for (const articleId of [
+      'attr-auto-recovery',
+      'attr-auto-saved',
+      'attr-rejected',
+    ]) {
+      insertTopics.run(articleId, JSON.stringify(['crypto']), now);
+    }
+
+    const insertInteraction = db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES (?, ?, ?, ?, ?)`,
+    );
+    insertInteraction.run(
+      'ui-attr-auto-recovery',
+      'attr-auto-recovery',
+      'hide',
+      now - 100,
+      JSON.stringify({
+        auto: true,
+        reason: 'preference_model',
+        matchedFeatures: persistedMatched,
+      }),
+    );
+    insertInteraction.run(
+      'ui-attr-auto-saved',
+      'attr-auto-saved',
+      'hide',
+      now - 90,
+      JSON.stringify({
+        auto: true,
+        reason: 'preference_model',
+        matchedFeatures: persistedMatched,
+      }),
+    );
+    insertInteraction.run(
+      'ui-attr-manual',
+      'attr-manual',
+      'hide',
+      now - 80,
+      JSON.stringify({
+        auto: false,
+        reason: 'manual_hide',
+      }),
+    );
+    insertInteraction.run(
+      'ui-attr-rejected',
+      'attr-rejected',
+      'hide',
+      now - 70,
+      JSON.stringify({
+        auto: true,
+        reason: 'preference_model',
+        matchedFeatures: persistedMatched,
+      }),
+    );
+
+    const getRes = await GET({
+      locals: { sessionId: 'sess-attr-get' },
+      request: new Request('http://localhost/api/offline/articles'),
+      url: new URL('http://localhost/api/offline/articles'),
+    } as never);
+    expect(getRes.status).toBe(200);
+    const getBody = (await getRes.json()) as {
+      articles: OfflineArticle[];
+      savedArticles: OfflineArticle[];
+      recoveryArticles: OfflineArticle[];
+    };
+
+    const recoveryAuto = getBody.recoveryArticles.find(
+      (a) => a.id === 'attr-auto-recovery',
+    );
+    expect(recoveryAuto?.hide_reason).toBe('preference_model');
+    expect(recoveryAuto?.matched_features).toEqual([
+      {
+        id: 'pref-crypto',
+        type: 'topic',
+        label: 'topic:crypto',
+        contribution: expect.any(Number),
+        active: true,
+      },
+    ]);
+
+    const savedAuto = getBody.savedArticles.find(
+      (a) => a.id === 'attr-auto-saved',
+    );
+    expect(savedAuto?.hide_reason).toBe('preference_model');
+    expect(savedAuto?.matched_features).toEqual([
+      {
+        id: 'pref-crypto',
+        type: 'topic',
+        label: 'topic:crypto',
+        contribution: expect.any(Number),
+        active: true,
+      },
+    ]);
+
+    const recoveryManual = getBody.recoveryArticles.find(
+      (a) => a.id === 'attr-manual',
+    );
+    expect(recoveryManual?.hide_reason).toBe('manual_hide');
+    expect(recoveryManual?.matched_features).toBeUndefined();
+
+    const recoveryRejected = getBody.recoveryArticles.find(
+      (a) => a.id === 'attr-rejected',
+    );
+    expect(recoveryRejected?.hide_reason).toBe('rejected');
+    expect(recoveryRejected?.matched_features).toBeUndefined();
+
+    const visibleArticle = getBody.articles.find(
+      (a) => a.id === 'attr-visible',
+    );
+    expect(visibleArticle?.matched_features).toBeUndefined();
+
+    const postRes = await POST({
+      locals: { sessionId: 'sess-attr-post' },
+      request: new Request('http://localhost/api/offline/articles', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ids: [
+            'attr-auto-recovery',
+            'attr-manual',
+            'attr-rejected',
+            'attr-visible',
+          ],
+        }),
+      }),
+    } as never);
+    expect(postRes.status).toBe(200);
+    const postBody = (await postRes.json()) as { articles: OfflineArticle[] };
+    const postById = new Map(postBody.articles.map((a) => [a.id, a]));
+
+    expect(postById.get('attr-auto-recovery')?.matched_features).toEqual([
+      {
+        id: 'pref-crypto',
+        type: 'topic',
+        label: 'topic:crypto',
+        contribution: expect.any(Number),
+        active: true,
+      },
+    ]);
+    expect(postById.get('attr-manual')?.matched_features).toBeUndefined();
+    expect(postById.get('attr-rejected')?.matched_features).toBeUndefined();
+    expect(postById.get('attr-visible')?.matched_features).toBeUndefined();
+  });
+
+  it('evaluates unreadDiversityCte at most once across unreadLimit > 0, unreadLimit = 0, and zero saved unread cases while preserving diversified scores', async () => {
+    const { GET } = await import('./+server');
+    const db = testDb.db;
+    const now = Date.now();
+    const oldPublished = now - 10 * 24 * 60 * 60 * 1000;
+
+    const prolificFeedId = insertTestFeed(db, {
+      id: 'feed-cte-prolific',
+      title: 'CTE Prolific Feed',
+      enabled: true,
+    });
+    const otherFeedId = insertTestFeed(db, {
+      id: 'feed-cte-other',
+      title: 'CTE Other Feed',
+      enabled: true,
+    });
+    const disabledFeedId = insertTestFeed(db, {
+      id: 'feed-cte-disabled',
+      title: 'CTE Disabled Feed',
+      enabled: false,
+    });
+
+    const insertScored = (params: {
+      id: string;
+      feedId: string;
+      score: number;
+      publishedAt?: number;
+      read?: number;
+      saved?: number;
+      savedAt?: number | null;
+      hidden?: number;
+      rejected?: number;
+      thumbsDown?: number;
+      clearedAt?: number | null;
+    }) => {
+      const ts = params.publishedAt ?? oldPublished;
+      db.prepare(
+        `INSERT INTO articles (
+          id, feed_id, guid, url, title, summary, content,
+          published_at, fetched_at, created_at, updated_at,
+          read, saved, saved_at, hidden, rejected, thumbs_down, cleared_at,
+          heuristic_score, combined_score
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        params.id,
+        params.feedId,
+        `guid-${params.id}`,
+        `https://example.com/${params.id}`,
+        `Title ${params.id}`,
+        'Summary',
+        '<p>Body</p>',
+        ts,
+        ts,
+        now,
+        now,
+        params.read ?? 0,
+        params.saved ?? 0,
+        params.savedAt ?? null,
+        params.hidden ?? 0,
+        params.rejected ?? 0,
+        params.thumbsDown ?? 0,
+        params.clearedAt ?? null,
+        params.score,
+        params.score,
+      );
+    };
+
+    const runInstrumentedGet = async () => {
+      const origPrepare = db.prepare.bind(db);
+      const cteSqls: string[] = [];
+      const ctePlans: string[] = [];
+      const savedPlans: string[] = [];
+
+      const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+        sql: string,
+      ) => {
+        const stmt = origPrepare(sql);
+        const isCteQuery = sql.includes('ranked_article_ids AS');
+        const isSavedQuery =
+          sql.includes('WHERE a.saved = 1') && sql.includes('LIMIT ?');
+        if (!isCteQuery && !isSavedQuery) {
+          return stmt;
+        }
+        const eqpStmt = origPrepare(`EXPLAIN QUERY PLAN ${sql}`);
+        return new Proxy(stmt, {
+          get(target, prop, receiver) {
+            const val = Reflect.get(target, prop, receiver);
+            if (prop === 'all') {
+              return (...args: unknown[]) => {
+                const plan = (
+                  eqpStmt.all(...args) as Array<{ detail: string }>
+                ).map((p) => p.detail);
+                if (isCteQuery) {
+                  cteSqls.push(sql);
+                  ctePlans.push(...plan);
+                }
+                if (isSavedQuery) {
+                  savedPlans.push(...plan);
+                }
+                return (val as (...a: unknown[]) => unknown).apply(
+                  target,
+                  args,
+                );
+              };
+            }
+            return typeof val === 'function' ? val.bind(target) : val;
+          },
+        });
+      }) as typeof db.prepare);
+
+      try {
+        const res = await GET({
+          locals: { sessionId: 'sess-cte-dedupe' },
+        } as unknown as Parameters<typeof GET>[0]);
+        expect(res.status).toBe(200);
+        const body = (await res.json()) as {
+          articles: OfflineArticle[];
+          savedArticles: OfflineArticle[];
+        };
+        return { body, cteSqls, ctePlans, savedPlans };
+      } finally {
+        prepareSpy.mockRestore();
+      }
+    };
+
+    // Seed prolific feed:
+    //   unsaved-1 (90, feed_rank=1 -> -0.0)
+    //   saved-unread-2 (80, feed_rank=2 -> -2.5)
+    //   unsaved-3 (70, feed_rank=3 -> -5.0)
+    // Plus another enabled feed:
+    //   other-unsaved-1 (78, feed_rank=1 -> -0.0) -> ranks between unsaved-1 (90) and unsaved-3 (65)
+    // Plus ineligible saved articles (must keep fallback rankingScoreExpression, no diversity penalty):
+    //   saved-read (85), saved-disabled (60), saved-hidden (62), saved-rejected (64), saved-cleared (66)
+    insertScored({ id: 'unsaved-1', feedId: prolificFeedId, score: 90 });
+    insertScored({
+      id: 'saved-unread-2',
+      feedId: prolificFeedId,
+      score: 80,
+      saved: 1,
+      savedAt: now - 1000,
+    });
+    insertScored({ id: 'unsaved-3', feedId: prolificFeedId, score: 70 });
+    insertScored({ id: 'other-unsaved-1', feedId: otherFeedId, score: 78 });
+    insertScored({
+      id: 'saved-read',
+      feedId: prolificFeedId,
+      score: 85,
+      read: 1,
+      saved: 1,
+      savedAt: now - 2000,
+    });
+    insertScored({
+      id: 'saved-disabled',
+      feedId: disabledFeedId,
+      score: 60,
+      saved: 1,
+      savedAt: now - 3000,
+    });
+    insertScored({
+      id: 'saved-hidden',
+      feedId: prolificFeedId,
+      score: 62,
+      saved: 1,
+      savedAt: now - 4000,
+      hidden: 1,
+    });
+    insertScored({
+      id: 'saved-rejected',
+      feedId: prolificFeedId,
+      score: 64,
+      saved: 1,
+      savedAt: now - 5000,
+      rejected: 1,
+    });
+    insertScored({
+      id: 'saved-cleared',
+      feedId: prolificFeedId,
+      score: 66,
+      saved: 1,
+      savedAt: now - 6000,
+      clearedAt: now - 100,
+    });
+
+    // Case 1: unreadLimit > 0 and eligibleSavedUnreadIds is non-empty
+    const case1 = await runInstrumentedGet();
+    expect(case1.cteSqls).toHaveLength(1);
+    expect(
+      case1.ctePlans.filter((d) =>
+        d.includes('MATERIALIZE ranked_article_ids'),
+      ),
+    ).toHaveLength(1);
+    expect(case1.savedPlans.join('\n')).toContain('idx_articles_saved_order');
+    expect(case1.savedPlans.join('\n')).not.toContain('ranked_article_ids');
+
+    // Exact unread ordering: unsaved-1 (90) > other-unsaved-1 (78) > unsaved-3 (70 - 5 = 65)
+    expect(case1.body.articles.map((a) => a.id)).toEqual([
+      'unsaved-1',
+      'other-unsaved-1',
+      'unsaved-3',
+    ]);
+    const c1ById = new Map(
+      [...case1.body.articles, ...case1.body.savedArticles].map((a) => [
+        a.id,
+        a.offline_rank_score as number,
+      ]),
+    );
+    expect(
+      c1ById.get('unsaved-1')! - c1ById.get('saved-unread-2')!,
+    ).toBeCloseTo(12.5, 5);
+    expect(
+      c1ById.get('saved-unread-2')! - c1ById.get('unsaved-3')!,
+    ).toBeCloseTo(12.5, 5);
+    expect(
+      c1ById.get('unsaved-1')! - c1ById.get('other-unsaved-1')!,
+    ).toBeCloseTo(12.0, 5);
+    expect(c1ById.get('unsaved-1')! - c1ById.get('saved-read')!).toBeCloseTo(
+      5.0,
+      5,
+    );
+    expect(
+      c1ById.get('unsaved-1')! - c1ById.get('saved-disabled')!,
+    ).toBeCloseTo(30.0, 5);
+    expect(c1ById.get('unsaved-1')! - c1ById.get('saved-hidden')!).toBeCloseTo(
+      28.0,
+      5,
+    );
+    expect(
+      c1ById.get('unsaved-1')! - c1ById.get('saved-rejected')!,
+    ).toBeCloseTo(26.0, 5);
+    expect(c1ById.get('unsaved-1')! - c1ById.get('saved-cleared')!).toBeCloseTo(
+      24.0,
+      5,
+    );
+
+    // Case 2: unreadLimit === 0 and eligibleSavedUnreadIds is non-empty
+    const originalArticleLimit = DEFAULT_OFFLINE_LIMITS.articles;
+    (DEFAULT_OFFLINE_LIMITS as { articles: number }).articles = 0;
+    try {
+      const case2 = await runInstrumentedGet();
+      expect(case2.cteSqls).toHaveLength(1);
+      expect(case2.cteSqls[0]).toContain(
+        'a.feed_id IN (SELECT value FROM json_each(?))',
+      );
+      expect(case2.body.articles).toEqual([]);
+      const c2Saved = new Map(
+        case2.body.savedArticles.map((a) => [
+          a.id,
+          a.offline_rank_score as number,
+        ]),
+      );
+      // saved-unread-2 still gets -2.5 penalty relative to saved-read (85 vs 77.5 => diff 7.5)
+      expect(
+        c2Saved.get('saved-read')! - c2Saved.get('saved-unread-2')!,
+      ).toBeCloseTo(7.5, 5);
+      expect(
+        c2Saved.get('saved-read')! - c2Saved.get('saved-disabled')!,
+      ).toBeCloseTo(25.0, 5);
+    } finally {
+      (DEFAULT_OFFLINE_LIMITS as { articles: number }).articles =
+        originalArticleLimit;
+    }
+
+    // Mark the only eligible saved unread article as read so eligibleSavedUnreadIds is empty
+    db.prepare(
+      `UPDATE articles SET read = 1 WHERE id = 'saved-unread-2'`,
+    ).run();
+
+    // Case 3: unreadLimit > 0 and eligibleSavedUnreadIds is empty
+    const case3 = await runInstrumentedGet();
+    expect(case3.cteSqls).toHaveLength(1);
+    // Now unsaved-3 moves from feed_rank=3 (-5.0) to feed_rank=2 (-2.5 => 67.5)
+    expect(case3.body.articles.map((a) => a.id)).toEqual([
+      'unsaved-1',
+      'other-unsaved-1',
+      'unsaved-3',
+    ]);
+    const c3ById = new Map(
+      [...case3.body.articles, ...case3.body.savedArticles].map((a) => [
+        a.id,
+        a.offline_rank_score as number,
+      ]),
+    );
+    expect(c3ById.get('unsaved-1')! - c3ById.get('unsaved-3')!).toBeCloseTo(
+      22.5,
+      5,
+    );
+    expect(c3ById.get('unsaved-1')! - c3ById.get('saved-read')!).toBeCloseTo(
+      5.0,
+      5,
+    );
+
+    // Case 4: unreadLimit === 0 and eligibleSavedUnreadIds is empty -> skip CTE completely
+    (DEFAULT_OFFLINE_LIMITS as { articles: number }).articles = 0;
+    try {
+      const case4 = await runInstrumentedGet();
+      expect(case4.cteSqls).toHaveLength(0);
+      expect(case4.body.articles).toEqual([]);
+      expect(case4.body.savedArticles.length).toBeGreaterThanOrEqual(5);
+      for (const row of case4.body.savedArticles) {
+        expect(Number.isFinite(row.offline_rank_score)).toBe(true);
+      }
+    } finally {
+      (DEFAULT_OFFLINE_LIMITS as { articles: number }).articles =
+        originalArticleLimit;
+    }
   });
 });

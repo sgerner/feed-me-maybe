@@ -161,7 +161,8 @@ const FOOTNOTE_BACKLINK_CHAR_RE = /\u21a9[\ufe0e\ufe0f]?/gu;
 const FOOTNOTE_BACKREF_HREF_RE = /^#(?:user-content-)?fnref/i;
 const NO_SPACE_BEFORE_RE = /^[.,!?;:)\]}»”’—–-]/u;
 const NO_SPACE_AFTER_RE = /[([{«“‘—–-]$/u;
-const SPEECH_SKIP_IGNORED_SELECTOR = 'pre, table';
+const SPEECH_SKIP_IGNORED_SELECTOR =
+  'pre, table, [role="tab"], [role="tablist"]';
 
 type ElementCheckLike = {
   tagName?: unknown;

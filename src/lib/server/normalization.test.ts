@@ -242,6 +242,14 @@ describe('provider value normalization', () => {
       '   <!-- lead comment --> <script>const x = "a > b";</script><style>.c{display:none}</style> <div>First\n\tsecond   third &nbsp; fourth</div>',
       'Price <10 &amp; >5 with 🦀🚀 emojis and &unknownentity; plus &#x26; end',
       '<span>İstanbul &amp; Москва</span><!-- unclosed tail',
+      'Alpha<!-->Beta<!--->Gamma',
+      '<script src="/bundle.js" /><style href="/theme.css" /><p>After self-closing</p>',
+      '<span title="a > b">Alpha</span> <img alt=\'1 > 0\' src="x" /> <script data-expr="x > y">alert(1)</script><style media="(width > 600px)">body > p { color: red; }</style>Beta',
+      'Visible <div class="unclosed" data-x="1"',
+      'Visible </section',
+      'Visible <script>alert("unclosed")',
+      'Visible <style>.hidden { display: none;',
+      'Trailing literal <',
     ];
 
     for (const sample of samples) {

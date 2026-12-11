@@ -1,6 +1,5 @@
 import { fetchWithCsrf } from '#lib/client/csrf.ts';
 import {
-  createMutationIdempotencyKey,
   createMutationIntentMetadata,
   notifyOutboxChangedEvent,
   settleSupersededOfflineMutations,
@@ -178,10 +177,6 @@ export function resolveOpenCardTransition<T extends OpenCardArticle>(options: {
   };
 }
 
-export function createOpenIdempotencyKey(articleId: string): string {
-  return createMutationIdempotencyKey(articleId);
-}
-
 /**
  * Shared idempotent `'open'` intent dispatcher for external/new-tab opens
  * (`mode === 'tab'`, `forceTab`, modified primary clicks, middle-button
@@ -276,7 +271,7 @@ export async function submitArticleOpenIntent(options: {
       queuedAt: capturedAt,
       hideOnOpen,
       articleSnapshot: article,
-    }).catch(() => undefined);
+    });
     return { mode: 'queued', idempotencyKey };
   }
 
@@ -291,7 +286,7 @@ export async function submitArticleOpenIntent(options: {
       articleSnapshot: article,
       blockedStatus: 401,
       lastError: 'Unauthorized',
-    }).catch(() => undefined);
+    });
     notifyOutboxChangedEvent(scope);
     notifyToast('Session expired — action saved. Sign in to sync.', 'warning');
     return { mode: 'queued', idempotencyKey };
@@ -340,7 +335,7 @@ export async function submitArticleOpenIntent(options: {
         queuedAt: capturedAt,
         hideOnOpen,
         articleSnapshot: article,
-      }).catch(() => undefined);
+      });
       return { mode: 'queued', idempotencyKey };
     }
     const errPayload = (await res

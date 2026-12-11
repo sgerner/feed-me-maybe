@@ -1,8 +1,8 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import { fade, fly } from 'svelte/transition';
   import ModalHeader from '#lib/components/ModalHeader.svelte';
-  import { attachFocusTrap } from '#lib/utils/focus-trap.ts';
+  import { attachFocusTrap, type MaybeGetter } from '#lib/utils/focus-trap.ts';
   import {
     getSingleKeyShortcutsEnabled,
     SINGLE_KEY_SHORTCUTS_CHANGE_EVENT,
@@ -13,10 +13,14 @@
     open = $bindable(false),
     reader = false,
     readerMode = null,
+    previouslyFocused = null,
+    fallbackFocus,
   }: {
     open?: boolean;
     reader?: boolean;
     readerMode?: 'app' | 'iframe' | 'proxy' | 'archive' | null;
+    previouslyFocused?: HTMLElement | null;
+    fallbackFocus?: MaybeGetter<HTMLElement | null | undefined>;
   } = $props();
   let dialogEl = $state<HTMLDivElement | null>(null);
   let singleKeyShortcutsEnabled = $state(true);
@@ -179,6 +183,8 @@
       container: () => dialogEl,
       initialFocus: 'container',
       initialFocusTiming: 'raf',
+      previouslyFocused: untrack(() => previouslyFocused),
+      fallbackFocus: untrack(() => fallbackFocus),
       onEscape: () => {
         open = false;
       },
