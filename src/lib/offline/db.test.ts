@@ -495,6 +495,72 @@ describe('offline IndexedDB resilience', () => {
         },
       },
       {
+        name: 'getMetaValues',
+        initial: {
+          meta: new Map([
+            ['active-scope', { key: 'active-scope', value: 'admin' }],
+            [
+              'server-state-at:admin',
+              { key: 'server-state-at:admin', value: 42 },
+            ],
+          ]),
+        },
+        run: () =>
+          getMetaValues(['active-scope', 'server-state-at:admin', 'missing']),
+        verify: (result) => {
+          const values = result as Map<string, string | number | undefined>;
+          expect(values.get('active-scope')).toBe('admin');
+          expect(values.get('server-state-at:admin')).toBe(42);
+          expect(values.get('missing')).toBeUndefined();
+        },
+      },
+      {
+        name: 'putMetaValues',
+        run: () =>
+          putMetaValues([
+            ['active-scope', 'admin'],
+            ['cache-version', 'v1'],
+          ]),
+        verify: (_result, freshDb) => {
+          expect(freshDb.stores.get('meta')?.get('active-scope')).toEqual({
+            key: 'active-scope',
+            value: 'admin',
+          });
+          expect(freshDb.stores.get('meta')?.get('cache-version')).toEqual({
+            key: 'cache-version',
+            value: 'v1',
+          });
+        },
+      },
+      {
+        name: 'updateMetaValues',
+        initial: {
+          meta: new Map([
+            [
+              'server-state-at:admin',
+              { key: 'server-state-at:admin', value: 10 },
+            ],
+          ]),
+        },
+        run: () =>
+          updateMetaValues(['server-state-at:admin'], (values) => {
+            const next = Number(values.get('server-state-at:admin') ?? 0) + 5;
+            return {
+              writes: [['server-state-at:admin', next]],
+              result: next,
+            };
+          }),
+        verify: (result, freshDb) => {
+          expect(result).toBe(15);
+          expect(
+            freshDb.stores.get('meta')?.get('server-state-at:admin'),
+          ).toEqual({
+            key: 'server-state-at:admin',
+            value: 15,
+          });
+        },
+      },
+      {
         name: 'getAllRecords',
         initial: {
           articles: new Map([[sampleArticle.key, sampleArticle]]),
@@ -885,7 +951,7 @@ describe('offline IndexedDB resilience', () => {
       },
     );
 
-    // 4. Batched helper sanity checks (getMetaValues, putMetaValues, updateMetaValues, persistOfflineGlobalSettings)
+    // 4. Batched helper sanity checks (getMetaValues, putMetaValues, updateMetaValues)
     await putMetaValues([
       ['batch-a', 'val-a'],
       ['batch-b', 42],
@@ -901,18 +967,266 @@ describe('offline IndexedDB resilience', () => {
     });
     expect(updatedVal).toBe(50);
 
-    await expect(
-      updateMetaValues(['batch-a'], () => {
-        throw new Error('compute boom');
-      }),
-    ).rejects.toThrow('compute boom');
+    fakeDb.onclose?.();
+  });
 
-    await persistOfflineGlobalSettings('atomic-user', {
+  it('batches recordServerMutationWatermark into 1 readwrite meta transaction for steady-state and rollback paths', async () => {
+    const fakeDb = createInMemoryFakeDb();
+    vi.stubGlobal('indexedDB', {
+      open: vi.fn(() => {
+        const req: Record<string, unknown> = {
+          result: fakeDb,
+          onupgradeneeded: null,
+          onsuccess: null,
+          onerror: null,
+          onblocked: null,
+        };
+        queueMicrotask(() => {
+          (req.onsuccess as (() => void) | null)?.();
+        });
+        return req;
+      }),
+    });
+
+    const countMetaTransactions = () =>
+      fakeDb.transaction.mock.calls.filter(([names]) =>
+        Array.isArray(names) ? names.includes('meta') : names === 'meta',
+      );
+
+    await activateOfflineUser('tx-user');
+
+    // Steady-state mutation watermark advance
+    fakeDb.transaction.mockClear();
+    const steadyRollback = await recordServerMutationWatermark(
+      'tx-user',
+      1000,
+      1005,
+      {
+        previousServerRevision: 10,
+        serverRevision: 11,
+        stateLineageId: 'lineage-1',
+        previousStateHistoryAnchor: 'anchor-10',
+        stateHistoryAnchor: 'anchor-11',
+        stateAnchorPresent: true,
+      },
+    );
+    expect(steadyRollback).toBe(false);
+    const steadyCalls = countMetaTransactions();
+    expect(steadyCalls).toHaveLength(1);
+    expect(steadyCalls[0]?.[1]).toBe('readwrite');
+    expect(fakeDb.stores.get('meta')?.get('server-state-at:tx-user')).toEqual({
+      key: 'server-state-at:tx-user',
+      value: 1005,
+    });
+    expect(
+      fakeDb.stores.get('meta')?.get('server-state-revision:tx-user'),
+    ).toEqual({
+      key: 'server-state-revision:tx-user',
+      value: 11,
+    });
+    expect(
+      fakeDb.stores.get('meta')?.get('server-state-anchor:tx-user'),
+    ).toEqual({
+      key: 'server-state-anchor:tx-user',
+      value: 'anchor-11',
+    });
+
+    // Rollback detection path (regressed watermark + missing anchor)
+    fakeDb.transaction.mockClear();
+    const detectedRollback = await recordServerMutationWatermark(
+      'tx-user',
+      900,
+      905,
+      {
+        previousServerRevision: 8,
+        serverRevision: 9,
+        stateLineageId: 'lineage-1',
+        previousStateHistoryAnchor: null,
+        stateHistoryAnchor: 'anchor-9',
+        stateAnchorPresent: false,
+      },
+    );
+    expect(detectedRollback).toBe(true);
+    const rollbackCalls = countMetaTransactions();
+    expect(rollbackCalls).toHaveLength(1);
+    expect(rollbackCalls[0]?.[1]).toBe('readwrite');
+    expect(fakeDb.stores.get('meta')?.get('save-404-rollback:tx-user')).toEqual(
+      {
+        key: 'save-404-rollback:tx-user',
+        value: 1,
+      },
+    );
+    expect(
+      fakeDb.stores.get('meta')?.get('rollback-restored-at:tx-user'),
+    ).toEqual({
+      key: 'rollback-restored-at:tx-user',
+      value: 900,
+    });
+    expect(fakeDb.stores.get('meta')?.get('server-state-at:tx-user')).toEqual({
+      key: 'server-state-at:tx-user',
+      value: 905,
+    });
+
+    fakeDb.onclose?.();
+  });
+
+  it('batches evaluateServerWatermark into 1 readwrite meta transaction for steady-state and rollback-clear paths', async () => {
+    const fakeDb = createInMemoryFakeDb({
+      meta: new Map([
+        ['active-scope', { key: 'active-scope', value: 'eval-user' }],
+        [
+          'server-state-at:eval-user',
+          { key: 'server-state-at:eval-user', value: 1000 },
+        ],
+        [
+          'server-state-lineage:eval-user',
+          { key: 'server-state-lineage:eval-user', value: 'lineage-1' },
+        ],
+        [
+          'server-state-revision:eval-user',
+          { key: 'server-state-revision:eval-user', value: 10 },
+        ],
+        [
+          'server-state-anchor:eval-user',
+          { key: 'server-state-anchor:eval-user', value: 'anchor-10' },
+        ],
+      ]),
+    });
+    vi.stubGlobal('indexedDB', {
+      open: vi.fn(() => {
+        const req: Record<string, unknown> = {
+          result: fakeDb,
+          onupgradeneeded: null,
+          onsuccess: null,
+          onerror: null,
+          onblocked: null,
+        };
+        queueMicrotask(() => {
+          (req.onsuccess as (() => void) | null)?.();
+        });
+        return req;
+      }),
+    });
+
+    const countMetaTransactions = () =>
+      fakeDb.transaction.mock.calls.filter(([names]) =>
+        Array.isArray(names) ? names.includes('meta') : names === 'meta',
+      );
+
+    // Steady-state evaluation
+    fakeDb.transaction.mockClear();
+    const steadyEval = await evaluateServerWatermark(
+      'eval-user',
+      1020,
+      getClearGeneration(),
+      {
+        serverRevision: 12,
+        stateLineageId: 'lineage-1',
+        stateHistoryAnchor: 'anchor-12',
+        stateAnchorPresent: true,
+        hasIncomingAnchorField: true,
+      },
+    );
+    expect(steadyEval).toEqual({
+      isRollback: false,
+      restoredWatermark: null,
+      previousWatermark: 1000,
+      incomingWatermark: 1020,
+    });
+    const steadyCalls = countMetaTransactions();
+    expect(steadyCalls).toHaveLength(1);
+    expect(steadyCalls[0]?.[1]).toBe('readwrite');
+
+    // Latch rollback flags and verify rollback-clear path runs in 1 readwrite meta tx
+    fakeDb.stores.get('meta')!.set('save-404-rollback:eval-user', {
+      key: 'save-404-rollback:eval-user',
+      value: 1,
+    });
+    fakeDb.stores.get('meta')!.set('rollback-restored-at:eval-user', {
+      key: 'rollback-restored-at:eval-user',
+      value: 850,
+    });
+
+    fakeDb.transaction.mockClear();
+    const rollbackEval = await evaluateServerWatermark(
+      'eval-user',
+      900,
+      getClearGeneration(),
+      {
+        serverRevision: 9,
+        stateLineageId: 'lineage-1',
+        stateHistoryAnchor: 'anchor-9',
+        stateAnchorPresent: true,
+        hasIncomingAnchorField: true,
+      },
+    );
+    expect(rollbackEval).toEqual({
+      isRollback: true,
+      restoredWatermark: 850,
+      previousWatermark: 1020,
+      incomingWatermark: 900,
+    });
+    const rollbackCalls = countMetaTransactions();
+    expect(rollbackCalls).toHaveLength(1);
+    expect(rollbackCalls[0]?.[1]).toBe('readwrite');
+    expect(
+      fakeDb.stores.get('meta')?.get('save-404-rollback:eval-user'),
+    ).toEqual({
+      key: 'save-404-rollback:eval-user',
+      value: 0,
+    });
+    expect(
+      fakeDb.stores.get('meta')?.get('rollback-restored-at:eval-user'),
+    ).toEqual({
+      key: 'rollback-restored-at:eval-user',
+      value: -1,
+    });
+
+    fakeDb.onclose?.();
+  });
+
+  it('batches persistOfflineGlobalSettings metadata reads and writes and aborts updateMetaValues on compute throw', async () => {
+    const fakeDb = createInMemoryFakeDb({
+      meta: new Map([
+        ['active-scope', { key: 'active-scope', value: 'prefs-user' }],
+      ]),
+    });
+    vi.stubGlobal('indexedDB', {
+      open: vi.fn(() => {
+        const req: Record<string, unknown> = {
+          result: fakeDb,
+          onupgradeneeded: null,
+          onsuccess: null,
+          onerror: null,
+          onblocked: null,
+        };
+        queueMicrotask(() => {
+          (req.onsuccess as (() => void) | null)?.();
+        });
+        return req;
+      }),
+    });
+
+    fakeDb.transaction.mockClear();
+    await persistOfflineGlobalSettings('prefs-user', {
       hideOnOpen: true,
       articleOpenMode: 'reader',
       defaultArticleSort: 'newest',
       defaultFeedFilter: 'unread',
     });
+    const metaModes = fakeDb.transaction.mock.calls
+      .filter(([names]) =>
+        Array.isArray(names) ? names.includes('meta') : names === 'meta',
+      )
+      .map(([, mode]) => mode);
+    // 1 readonly (active-scope) + 1 readonly (4 settings keys) + 1 readwrite (4 settings keys)
+    expect(metaModes).toEqual(['readonly', 'readonly', 'readwrite']);
+
+    await expect(
+      updateMetaValues(['active-scope'], () => {
+        throw new Error('compute boom');
+      }),
+    ).rejects.toThrow('compute boom');
 
     fakeDb.onclose?.();
   });

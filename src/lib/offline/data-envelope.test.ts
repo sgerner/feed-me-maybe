@@ -1,0 +1,285 @@
+import { describe, expect, it } from 'vitest';
+import * as devalue from 'devalue';
+import {
+  buildOfflineArticlePayload,
+  buildOfflineDataEnvelope,
+  flattenDevalueData,
+  validateOfflineReturnPath,
+} from './data-envelope';
+import type { OfflineArticle } from './types';
+
+function makeCachedArticle(
+  overrides: Partial<OfflineArticle> = {},
+): OfflineArticle {
+  return {
+    id: 'art-1',
+    feed_id: 'feed-1',
+    url: 'https://example.com/posts/1',
+    title: 'Offline Ready Article',
+    author: 'Ada',
+    summary: 'Short summary',
+    content: '<p>Full body</p>',
+    body_origin: 'rss',
+    published_at: 1_700_000_000,
+    fetched_at: 1_700_000_100,
+    feed_title: 'Systems Weekly',
+    feed_url: 'https://example.com/feed.xml',
+    feed_site_url: 'https://example.com',
+    feed_category: 'Systems',
+    feed_enabled: true,
+    feed_open_mode: 'app',
+    read: false,
+    read_at: null,
+    thumbs_up: false,
+    boosted: false,
+    thumbs_down: false,
+    saved: false,
+    hidden: false,
+    hide_reason: null,
+    rejected: false,
+    ...overrides,
+  };
+}
+
+describe('offline data-envelope synthesis', () => {
+  it('validates offline return paths and rejects unsafe or disallowed destinations', () => {
+    expect(validateOfflineReturnPath(null)).toBe('/');
+    expect(validateOfflineReturnPath('/inbox?sort=newest')).toBe(
+      '/inbox?sort=newest',
+    );
+    expect(validateOfflineReturnPath('/feeds/feed%20alpha?unread=1')).toBe(
+      '/feeds/feed%20alpha?unread=1',
+    );
+    expect(validateOfflineReturnPath('https://evil.example/inbox')).toBe('/');
+    expect(validateOfflineReturnPath('//evil.example/inbox')).toBe('/');
+    expect(validateOfflineReturnPath('/settings')).toBe('/');
+    expect(validateOfflineReturnPath('/feeds/a/b')).toBe('/');
+  });
+
+  it('flattens nested objects, arrays, and edge primitives into devalue-compatible payloads', () => {
+    const flattened = flattenDevalueData({
+      title: 'Hello',
+      repeat: 'Hello',
+      count: 3,
+      negZero: -0,
+      notANumber: Number.NaN,
+      omitted: undefined,
+      items: [1, undefined, { flag: true }],
+      empty: null,
+    });
+    expect(devalue.unflatten(flattened)).toEqual({
+      title: 'Hello',
+      repeat: 'Hello',
+      count: 3,
+      negZero: null,
+      notANumber: null,
+      items: [1, null, { flag: true }],
+      empty: null,
+    });
+  });
+
+  it('builds normalized offline article payloads with explicit hide and rejection flags', () => {
+    const manualHidden = buildOfflineArticlePayload(
+      makeCachedArticle({ hidden: true, hide_reason: 'manual_hide' }),
+    );
+    expect(manualHidden.explicitly_hidden).toBe(true);
+    expect(manualHidden.rejected).toBe(false);
+
+    const openHidden = buildOfflineArticlePayload(
+      makeCachedArticle({
+        hidden: true,
+        hide_on_open: true,
+        hide_reason: 'hide_on_open',
+      }),
+    );
+    expect(openHidden.explicitly_hidden).toBe(false);
+
+    const rejected = buildOfflineArticlePayload(
+      makeCachedArticle({ hidden: true, thumbs_down: true }),
+    );
+    expect(rejected.explicitly_hidden).toBe(false);
+    expect(rejected.rejected).toBe(true);
+  });
+
+  it('synthesizes authoritative offline envelopes for all supported routes and rejects unsupported ones', () => {
+    const digestEnvelope = buildOfflineDataEnvelope(
+      new URL(
+        'https://reader.example.com/digest/__data.json?days=3&feedId=feed-eng&x-sveltekit-invalidated=11',
+      ),
+      {
+        userId: 'reader',
+        articleOpenMode: 'reader',
+        layoutSummary: {
+          totalFeeds: 7,
+          pausedFeeds: 2,
+          feedCategories: ['Systems', 'Tech'],
+        },
+      },
+    );
+    expect(digestEnvelope).not.toBeNull();
+    expect(
+      devalue.unflatten(digestEnvelope!.nodes[0]!.data as unknown[]),
+    ).toEqual({
+      feeds: [],
+      totalFeeds: 7,
+      pausedFeeds: 2,
+      feedCategories: ['Systems', 'Tech'],
+      pinnedSearches: [],
+      savedSearches: [],
+      sessionId: 'offline',
+      userId: 'reader',
+      globalSettings: { articleOpenMode: 'reader', hideOnOpen: false },
+      offlineFallback: true,
+    });
+    expect(
+      devalue.unflatten(digestEnvelope!.nodes[1]!.data as unknown[]),
+    ).toEqual({
+      windowDays: 3,
+      category: null,
+      feedId: 'feed-eng',
+      offlineFallback: true,
+    });
+
+    const recoveryEnvelope = buildOfflineDataEnvelope(
+      new URL(
+        'https://reader.example.com/recovery/__data.json?x-sveltekit-invalidated=11',
+      ),
+      { userId: 'reader' },
+    );
+    expect(recoveryEnvelope).not.toBeNull();
+    expect(recoveryEnvelope!.nodes[0]).not.toBeNull();
+    expect(recoveryEnvelope!.nodes[1]).toBeNull();
+
+    const recoverySkipped = buildOfflineDataEnvelope(
+      new URL(
+        'https://reader.example.com/recovery/__data.json?x-sveltekit-invalidated=10',
+      ),
+      { userId: 'reader' },
+    );
+    expect(recoverySkipped!.nodes[1]).toEqual({ type: 'skip' });
+
+    const savedEnvelope = buildOfflineDataEnvelope(
+      new URL('https://reader.example.com/saved/__data.json'),
+      { defaultArticleSort: 'oldest' },
+    );
+    const savedData = devalue.unflatten(
+      savedEnvelope!.nodes[1]!.data as unknown[],
+    ) as Record<string, unknown>;
+    expect(savedData).toEqual({
+      category: '',
+      sort: 'newest',
+      articles: [],
+      page: 1,
+      totalPages: 1,
+      totalArticles: 0,
+      initialHasMore: false,
+      snapshotAt: 0,
+      offlineFallback: true,
+    });
+    expect('snapshotRevision' in savedData).toBe(false);
+
+    const searchEnvelope = buildOfflineDataEnvelope(
+      new URL('https://reader.example.com/search/__data.json'),
+      { userId: 'reader' },
+    );
+    expect(
+      devalue.unflatten(searchEnvelope!.nodes[1]!.data as unknown[]),
+    ).toEqual({
+      savedSearches: [],
+      offlineFallback: true,
+    });
+
+    const feedsEnvelope = buildOfflineDataEnvelope(
+      new URL('https://reader.example.com/feeds/__data.json'),
+      { scope: 'reader-scope' },
+    );
+    expect(
+      devalue.unflatten(feedsEnvelope!.nodes[1]!.data as unknown[]),
+    ).toEqual({
+      feeds: [],
+      userId: 'reader-scope',
+      offlineFallback: true,
+    });
+
+    const feedDetailDefaultEnvelope = buildOfflineDataEnvelope(
+      new URL('https://reader.example.com/feeds/feed-1/__data.json'),
+      {
+        defaultArticleSort: 'oldest',
+        defaultFeedFilter: 'unread',
+      },
+    );
+    expect(
+      devalue.unflatten(feedDetailDefaultEnvelope!.nodes[1]!.data as unknown[]),
+    ).toMatchObject({
+      feedId: 'feed-1',
+      unreadOnly: true,
+      sort: 'oldest',
+      snapshotAt: 0,
+      offlineFallback: true,
+    });
+
+    const feedDetailFalseEnvelope = buildOfflineDataEnvelope(
+      new URL(
+        'https://reader.example.com/feeds/feed-1/__data.json?unread=false',
+      ),
+      { defaultFeedFilter: 'unread' },
+    );
+    expect(
+      devalue.unflatten(feedDetailFalseEnvelope!.nodes[1]!.data as unknown[]),
+    ).toMatchObject({
+      unreadOnly: false,
+    });
+
+    const feedDetailTrueEnvelope = buildOfflineDataEnvelope(
+      new URL(
+        'https://reader.example.com/feeds/feed-1/__data.json?unread=true',
+      ),
+      { defaultFeedFilter: 'all' },
+    );
+    expect(
+      devalue.unflatten(feedDetailTrueEnvelope!.nodes[1]!.data as unknown[]),
+    ).toMatchObject({
+      unreadOnly: true,
+    });
+
+    const articleEnvelope = buildOfflineDataEnvelope(
+      new URL(
+        'https://reader.example.com/articles/art-1/__data.json?from=%2Finbox%3Fsort%3Dnewest&mode=archive',
+      ),
+      { cachedArticle: makeCachedArticle({ id: 'art-1' }) },
+    );
+    expect(articleEnvelope).not.toBeNull();
+    expect(
+      devalue.unflatten(articleEnvelope!.nodes[1]!.data as unknown[]),
+    ).toMatchObject({
+      effectiveMode: 'app',
+      neighbors: { previous: null, next: null },
+      returnPath: '/inbox?sort=newest',
+      archiveFailed: true,
+      markedReadOnOpen: false,
+      crawlStatus: 'idle',
+      offlineFallback: true,
+      article: {
+        id: 'art-1',
+        title: 'Offline Ready Article',
+      },
+    });
+
+    expect(
+      buildOfflineDataEnvelope(
+        new URL('https://reader.example.com/settings/__data.json'),
+      ),
+    ).toBeNull();
+    expect(
+      buildOfflineDataEnvelope(
+        new URL('https://reader.example.com/articles/art-1/__data.json'),
+      ),
+    ).toBeNull();
+    expect(
+      buildOfflineDataEnvelope(
+        new URL('https://reader.example.com/articles/art-1/__data.json'),
+        { cachedArticle: makeCachedArticle({ id: 'art-2' }) },
+      ),
+    ).toBeNull();
+  });
+});

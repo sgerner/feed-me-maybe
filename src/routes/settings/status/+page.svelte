@@ -1,11 +1,14 @@
 <script lang="ts">
   import { tick } from 'svelte';
+  import { SvelteSet } from 'svelte/reactivity';
   import { refreshAll } from '$app/navigation';
   import { fly } from 'svelte/transition';
+  import { redirectToLoginOnUnauthorized } from '#lib/client/auth.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import SpinnerButton from '#lib/components/SpinnerButton.svelte';
   import { retryFailedCrawls, syncFeed } from '#lib/feeds.ts';
   import { isConfigSuspendedReason } from '#lib/redirect-banner.ts';
+  import { addToast } from '#lib/stores/toast.svelte.ts';
   import { createFocusGuard, findElementById } from '#lib/utils/focus.ts';
   type RecentJob = {
     id?: string;
@@ -212,11 +215,19 @@
     return feed.last_error ? `${prefix} · ${feed.last_error}` : prefix;
   }
 
-  let refreshing = $state<string | null>(null);
+  const refreshingFeedIds = new SvelteSet<string>();
+  let retryingFailing = $state(false);
+  let retryingSuspended = $state(false);
   let retryingCrawls = $state(false);
   let retryingJev = $state(false);
   let jevRetryMessage = $state('');
   let jevRetryFailed = $state(false);
+
+  const retryableSuspendedCount = $derived(
+    (pageData.suspendedFeeds ?? []).filter(
+      (feed) => !isConfigSuspendedReason(feed.poll_suspended_reason),
+    ).length,
+  );
 
   const activeRankingProviderConfigured = $derived(
     Boolean(pageData.jev?.activeProviderConfigured ?? pageData.jev?.configured),
@@ -292,9 +303,9 @@
   }
 
   async function retryFeed(id: string, trigger?: HTMLElement | null) {
-    if (refreshing) return;
+    if (refreshingFeedIds.has(id)) return;
     const focusGuard = createFocusGuard(trigger);
-    refreshing = id;
+    refreshingFeedIds.add(id);
     try {
       const result = await syncFeed(id);
       if (result) {
@@ -307,12 +318,112 @@
     } catch {
       // Ensure unexpected sync rejections do not prevent focus restoration.
     } finally {
-      refreshing = null;
+      refreshingFeedIds.delete(id);
       await tick();
       focusGuard.retain([
         () => findElementById(`status-feed-link-${id}`),
         () => findElementById('main-content'),
       ]);
+    }
+  }
+
+  async function handleBulkRetryFeeds(
+    statusFilter: 'errored' | 'suspended',
+    trigger?: HTMLElement | null,
+  ) {
+    if (statusFilter === 'errored') {
+      if (retryingFailing || !(pageData.failingFeeds?.length ?? 0)) return;
+    } else if (retryingSuspended || retryableSuspendedCount === 0) {
+      return;
+    }
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      addToast('You are offline. Reconnect to retry feeds.', 'warning');
+      return;
+    }
+
+    const focusGuard = createFocusGuard(trigger);
+    if (statusFilter === 'errored') {
+      retryingFailing = true;
+    } else {
+      retryingSuspended = true;
+    }
+
+    try {
+      const response = await fetchWithCsrf('/api/feeds/batch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'retry', statusFilter }),
+        timeoutMs: null,
+      });
+      if (response.status === 401) {
+        await redirectToLoginOnUnauthorized();
+        return;
+      }
+      const payload = (await response.json().catch(() => null)) as {
+        queued?: unknown;
+        updated?: unknown;
+        error?: unknown;
+      } | null;
+      if (!response.ok) {
+        throw new Error(
+          typeof payload?.error === 'string' && payload.error
+            ? payload.error
+            : `Failed to retry ${statusFilter === 'errored' ? 'failing' : 'suspended'} feeds.`,
+        );
+      }
+
+      const queued =
+        typeof payload?.queued === 'number' &&
+        Number.isFinite(payload.queued) &&
+        payload.queued > 0
+          ? Math.floor(payload.queued)
+          : 0;
+      const updated =
+        typeof payload?.updated === 'number' &&
+        Number.isFinite(payload.updated) &&
+        payload.updated > 0
+          ? Math.floor(payload.updated)
+          : 0;
+      const groupLabel = statusFilter === 'errored' ? 'failing' : 'suspended';
+
+      if (queued > 0) {
+        addToast(
+          `Queued ${queued} ${groupLabel} ${queued === 1 ? 'feed' : 'feeds'} for retry`,
+          'success',
+        );
+      } else if (updated > 0) {
+        addToast(
+          `Retried ${updated} ${groupLabel} ${updated === 1 ? 'feed' : 'feeds'}`,
+          'info',
+        );
+      } else {
+        addToast(
+          `No ${statusFilter === 'errored' ? 'failing' : 'retryable suspended'} feeds to retry`,
+          'info',
+        );
+      }
+
+      try {
+        await refreshAll();
+      } catch {
+        // Preserve retry toast even if background reload fails.
+      }
+    } catch (error) {
+      addToast(
+        error instanceof Error && error.message
+          ? error.message
+          : `Failed to retry ${statusFilter === 'errored' ? 'failing' : 'suspended'} feeds.`,
+        'error',
+      );
+    } finally {
+      if (statusFilter === 'errored') {
+        retryingFailing = false;
+      } else {
+        retryingSuspended = false;
+      }
+      await tick();
+      focusGuard.retain(() => findElementById('main-content'));
     }
   }
 
@@ -495,7 +606,17 @@
 {/if}
 
 {#if pageData.failingFeeds?.length}
-  <h3 class="mb-3 mt-8 text-sm font-semibold">Failing feeds</h3>
+  <div class="mb-3 mt-8 flex flex-wrap items-center justify-between gap-3">
+    <h3 class="text-sm font-semibold">Failing feeds</h3>
+    <SpinnerButton
+      baseClass="btn preset-filled-surface-200-800 px-3 py-1.5 text-xs"
+      busy={retryingFailing}
+      label="Retry all failing ({pageData.failingFeeds.length})"
+      busyLabel="Retrying…"
+      onclick={(event) =>
+        void handleBulkRetryFeeds('errored', event.currentTarget)}
+    />
+  </div>
   <ul class="glass-card divide-y divide-white/10 px-3">
     {#each pageData.failingFeeds as feed (feed.id)}
       {@const displayErrorCount = Math.max(1, Number(feed.error_count || 0))}
@@ -517,8 +638,8 @@
         <SpinnerButton
           baseClass="btn preset-filled-surface-200-800"
           aria-label="Retry {feed.title || 'Untitled feed'}"
-          busy={refreshing === feed.id}
-          ariaDisabled={refreshing !== null}
+          busy={refreshingFeedIds.has(feed.id)}
+          ariaDisabled={retryingFailing}
           label="Retry"
           busyLabel="Queuing…"
           onclick={(event) => void retryFeed(feed.id, event.currentTarget)}
@@ -529,7 +650,19 @@
 {/if}
 
 {#if pageData.suspendedFeeds?.length}
-  <h3 class="mb-3 mt-8 text-sm font-semibold">Suspended feeds</h3>
+  <div class="mb-3 mt-8 flex flex-wrap items-center justify-between gap-3">
+    <h3 class="text-sm font-semibold">Suspended feeds</h3>
+    {#if retryableSuspendedCount > 0}
+      <SpinnerButton
+        baseClass="btn preset-filled-surface-200-800 px-3 py-1.5 text-xs"
+        busy={retryingSuspended}
+        label="Retry all suspended ({retryableSuspendedCount})"
+        busyLabel="Retrying…"
+        onclick={(event) =>
+          void handleBulkRetryFeeds('suspended', event.currentTarget)}
+      />
+    {/if}
+  </div>
   <ul class="glass-card divide-y divide-white/10 px-3">
     {#each pageData.suspendedFeeds as feed (feed.id)}
       <li
@@ -594,8 +727,8 @@
             <SpinnerButton
               baseClass="btn preset-filled-surface-200-800"
               aria-label="Retry {feed.title || 'Untitled feed'}"
-              busy={refreshing === feed.id}
-              ariaDisabled={refreshing !== null}
+              busy={refreshingFeedIds.has(feed.id)}
+              ariaDisabled={retryingSuspended}
               label="Retry"
               busyLabel="Queuing…"
               onclick={(event) => void retryFeed(feed.id, event.currentTarget)}

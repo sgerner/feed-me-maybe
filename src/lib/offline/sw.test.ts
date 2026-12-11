@@ -431,6 +431,121 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
     }
   });
 
+  it('serializes /history/__data.json offline fallback filter contract with default newest sort and date bounds', async () => {
+    const fixedNow = Date.UTC(2026, 4, 15, 12, 0, 0);
+    vi.spyOn(Date, 'now').mockReturnValue(fixedNow);
+
+    const defaultRes = buildOfflineSvelteKitDataResponse(
+      new URL('https://reader.example.com/history/__data.json'),
+      { scope: 'reader' },
+    );
+    expect(defaultRes?.status).toBe(200);
+    const defaultJson = (await defaultRes!.json()) as {
+      nodes: [null, { type: string; data: unknown[] }];
+    };
+    expect(devalue.unflatten(defaultJson.nodes[1].data)).toEqual({
+      articles: [],
+      page: 1,
+      totalPages: 1,
+      totalArticles: 0,
+      initialHasMore: false,
+      nextCursor: null,
+      snapshotAt: 0,
+      feedId: '',
+      category: '',
+      range: 'all',
+      from: '',
+      to: '',
+      sort: 'newest',
+      invalidCustomRange: false,
+      offlineFallback: true,
+    });
+
+    const filteredRes = buildOfflineSvelteKitDataResponse(
+      new URL(
+        'https://reader.example.com/history/__data.json?feedId=%20feed-1%20&category=%20Systems%20&range=7d&sort=oldest',
+      ),
+      { scope: 'reader' },
+    );
+    const filteredJson = (await filteredRes!.json()) as {
+      nodes: [null, { type: string; data: unknown[] }];
+    };
+    expect(devalue.unflatten(filteredJson.nodes[1].data)).toEqual({
+      articles: [],
+      page: 1,
+      totalPages: 1,
+      totalArticles: 0,
+      initialHasMore: false,
+      nextCursor: null,
+      snapshotAt: 0,
+      feedId: 'feed-1',
+      category: 'Systems',
+      range: '7d',
+      from: '',
+      to: '',
+      sort: 'oldest',
+      readAfter: fixedNow - 7 * 86_400_000,
+      invalidCustomRange: false,
+      offlineFallback: true,
+    });
+
+    const customRes = buildOfflineSvelteKitDataResponse(
+      new URL(
+        'https://reader.example.com/history/__data.json?range=custom&from=2026-05-01&to=2026-05-10&sort=oldest',
+      ),
+      { scope: 'reader' },
+    );
+    const customJson = (await customRes!.json()) as {
+      nodes: [null, { type: string; data: unknown[] }];
+    };
+    expect(devalue.unflatten(customJson.nodes[1].data)).toEqual({
+      articles: [],
+      page: 1,
+      totalPages: 1,
+      totalArticles: 0,
+      initialHasMore: false,
+      nextCursor: null,
+      snapshotAt: 0,
+      feedId: '',
+      category: '',
+      range: 'custom',
+      from: '2026-05-01',
+      to: '2026-05-10',
+      sort: 'oldest',
+      readAfter: Date.UTC(2026, 4, 1, 0, 0, 0, 0),
+      readBefore: Date.UTC(2026, 4, 10, 23, 59, 59, 999),
+      invalidCustomRange: false,
+      offlineFallback: true,
+    });
+
+    const invalidCustomRes = buildOfflineSvelteKitDataResponse(
+      new URL(
+        'https://reader.example.com/history/__data.json?range=custom&from=2026-05-12&to=2026-05-01',
+      ),
+      { scope: 'reader' },
+    );
+    const invalidCustomJson = (await invalidCustomRes!.json()) as {
+      nodes: [null, { type: string; data: unknown[] }];
+    };
+    expect(devalue.unflatten(invalidCustomJson.nodes[1].data)).toEqual({
+      articles: [],
+      page: 1,
+      totalPages: 1,
+      totalArticles: 0,
+      initialHasMore: false,
+      nextCursor: null,
+      snapshotAt: 0,
+      feedId: '',
+      category: '',
+      range: 'custom',
+      from: '2026-05-12',
+      to: '2026-05-01',
+      sort: 'newest',
+      invalidCustomRange: true,
+      offlineFallback: true,
+    });
+  });
+
   it('leaves HTTP 401 responses untouched and reads layout summary from meta on network failure', async () => {
     const dataRoute = workerMocks.routes.find((entry) =>
       entry.match({
@@ -1048,5 +1163,176 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
       nodes: Array<{ type: string; data?: unknown[] } | null>;
     };
     expect(recoverySkipJson.nodes[1]).toEqual({ type: 'skip' });
+  });
+
+  it('aborts a hanging /__data.json fetch after 10s timeout and returns synthetic offline devalue envelope', async () => {
+    vi.useFakeTimers();
+    try {
+      workerMocks.meta.set('active-scope', 'admin');
+      const dataRoute = workerMocks.routes.find((route) =>
+        route.match({
+          request: new Request('https://reader.example.com/search/__data.json'),
+          url: new URL('https://reader.example.com/search/__data.json'),
+        }),
+      );
+      expect(dataRoute).toBeDefined();
+      const runDataHandler = dataRoute!.handler as (ctx: {
+        request: Request;
+        url: URL;
+      }) => Promise<Response>;
+
+      let capturedSignal: AbortSignal | undefined;
+      const fetchSpy = vi
+        .spyOn(globalThis, 'fetch')
+        .mockImplementation((_input, init) => {
+          capturedSignal = init?.signal ?? undefined;
+          return new Promise<Response>((_resolve, reject) => {
+            capturedSignal?.addEventListener(
+              'abort',
+              () => reject(capturedSignal?.reason ?? new Error('aborted')),
+              { once: true },
+            );
+          });
+        });
+
+      const url = new URL(
+        'https://reader.example.com/search/__data.json?x-sveltekit-invalidated=11',
+      );
+      const responsePromise = runDataHandler({
+        request: new Request(url),
+        url,
+      });
+
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(capturedSignal).toBeDefined();
+      expect(capturedSignal!.aborted).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(10_000);
+      const response = await responsePromise;
+
+      expect(capturedSignal!.aborted).toBe(true);
+      expect(response.status).toBe(200);
+      expect(response.headers.get('Content-Type')).toBe('application/json');
+      const payload = (await response.json()) as {
+        type: string;
+        nodes: Array<{ type: string; data?: unknown[] } | null>;
+      };
+      expect(payload.type).toBe('data');
+      expect(devalue.unflatten(payload.nodes[0]!.data!)).toMatchObject({
+        userId: 'admin',
+        sessionId: 'offline',
+        offlineFallback: true,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('preserves cached reading checkpoint columns and readingCheckpoint node on /articles/[id]/__data.json', async () => {
+    const cachedWithCheckpoint: OfflineArticle = {
+      id: 'art-checkpoint',
+      url: 'https://example.com/art-checkpoint',
+      title: 'Longform Checkpoint Story',
+      content: '<p>Full body</p>',
+      body_origin: 'crawled',
+      feed_id: 'feed-1',
+      feed_title: 'Systems Weekly',
+      read: false,
+      saved: true,
+      hidden: false,
+      hide_reason: null,
+      thumbs_up: false,
+      thumbs_down: false,
+      ai_summary: 'Cached article summary',
+      archive_url: 'https://example.com/archive/art-checkpoint',
+      reading_progress_ratio: 0.6345,
+      reading_checkpoint_heading_id: 'deep-dive',
+      reading_checkpoint_heading_text: 'Deep dive',
+      reading_checkpoint_updated_at: 1700001234567,
+    };
+
+    const response = buildOfflineSvelteKitDataResponse(
+      new URL(
+        'https://reader.example.com/articles/art-checkpoint/__data.json?from=%2Fsaved&x-sveltekit-invalidated=01',
+      ),
+      {
+        scope: 'admin',
+        cachedArticle: cachedWithCheckpoint,
+      },
+    );
+    expect(response).not.toBeNull();
+    const payload = (await response!.json()) as {
+      nodes: Array<{ type: string; data?: unknown[] } | null>;
+    };
+    const pageData = devalue.unflatten(payload.nodes[1]!.data!) as Record<
+      string,
+      unknown
+    >;
+
+    expect(pageData.article).toMatchObject({
+      id: 'art-checkpoint',
+      ai_summary: 'Cached article summary',
+      archive_url: 'https://example.com/archive/art-checkpoint',
+      reading_progress_ratio: 0.6345,
+      reading_checkpoint_heading_id: 'deep-dive',
+      reading_checkpoint_heading_text: 'Deep dive',
+      reading_checkpoint_updated_at: 1700001234567,
+    });
+    expect(pageData.readingCheckpoint).toEqual({
+      ratio: 0.6345,
+      headingId: 'deep-dive',
+      headingText: 'Deep dive',
+      updatedAt: 1700001234567,
+    });
+
+    // Without a finite reading_progress_ratio, checkpoint columns are null and readingCheckpoint is omitted
+    const withoutCheckpointResponse = buildOfflineSvelteKitDataResponse(
+      new URL(
+        'https://reader.example.com/articles/art-no-cp/__data.json?x-sveltekit-invalidated=01',
+      ),
+      {
+        scope: 'admin',
+        cachedArticle: {
+          ...cachedWithCheckpoint,
+          id: 'art-no-cp',
+          reading_progress_ratio: null,
+          reading_checkpoint_heading_id: null,
+          reading_checkpoint_heading_text: null,
+          reading_checkpoint_updated_at: null,
+        },
+      },
+    );
+    const withoutCheckpointPayload =
+      (await withoutCheckpointResponse!.json()) as {
+        nodes: Array<{ type: string; data?: unknown[] } | null>;
+      };
+    const withoutCheckpointData = devalue.unflatten(
+      withoutCheckpointPayload.nodes[1]!.data!,
+    ) as Record<string, unknown>;
+    expect(withoutCheckpointData.article).toMatchObject({
+      reading_progress_ratio: null,
+      reading_checkpoint_heading_id: null,
+      reading_checkpoint_heading_text: null,
+      reading_checkpoint_updated_at: null,
+    });
+    expect('readingCheckpoint' in withoutCheckpointData).toBe(false);
+  });
+
+  it('registers feed-me-maybe-article-images-v1 with maxEntries 150, 30-day maxAgeSeconds, and purgeOnQuotaError', () => {
+    const imageCacheConfig = workerMocks.cacheFirstConfigs.find(
+      (config) => config.cacheName === 'feed-me-maybe-article-images-v1',
+    );
+    expect(imageCacheConfig).toBeDefined();
+    const plugins = imageCacheConfig?.plugins as Array<{
+      options?: Record<string, unknown>;
+    }>;
+    const expirationPlugin = plugins.find(
+      (plugin) => plugin.options && 'maxEntries' in plugin.options,
+    );
+    expect(expirationPlugin?.options).toEqual({
+      maxEntries: 150,
+      maxAgeSeconds: 30 * 24 * 60 * 60,
+      purgeOnQuotaError: true,
+    });
   });
 });

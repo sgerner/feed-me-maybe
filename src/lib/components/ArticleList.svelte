@@ -226,6 +226,7 @@
     rejected?: boolean | null;
     heuristic_score?: number | null;
     combined_score?: number | null;
+    offline_base_rank_score?: number | null;
     offline_rank_score?: number | null;
     reading_progress_ratio?: number | null;
     reading_checkpoint_heading_id?: string | null;
@@ -300,7 +301,7 @@
     onPreferenceMutation?: (info: {
       action: 'archive' | 'restore';
       restoredCount?: number;
-    }) => void;
+    }) => void | Promise<void>;
     emptyTitle?: string;
     emptyMessage?: string;
     emptyCtaHref?: string | null;
@@ -660,8 +661,14 @@
           item.id === previousArticle.id ? nextOpenedArticle : item,
         );
       }
-    } catch {
-      addToast('Could not queue this article as opened', 'error');
+    } catch (err) {
+      addToast(
+        resolveTriageErrorToastMessage(
+          err,
+          'Could not queue this article as opened',
+        ),
+        'error',
+      );
     }
   }
 
@@ -734,7 +741,7 @@
           void invalidate('app:reader-counts');
         },
       });
-    } catch {
+    } catch (err) {
       offlineRemovedArticles.delete(previousArticle.id);
       if (shouldRemove && articleIndex >= 0) {
         const next = [...articles];
@@ -750,7 +757,10 @@
           a.id === previousArticle.id ? previousArticle : a,
         );
       }
-      addToast('Could not mark article as opened', 'error');
+      addToast(
+        resolveTriageErrorToastMessage(err, 'Could not mark article as opened'),
+        'error',
+      );
       return;
     }
     if (outcome.mode === 'not_found') {
@@ -1055,14 +1065,14 @@
           },
           () => resolveEmptyStateFocusTarget(),
         ],
-        onArchived: ({ restoredCount }) => {
+        onArchived: async ({ restoredCount }) => {
           skipEffectFocusCapture = true;
           updateLoadedAttributionActiveState(feature, false);
-          onPreferenceMutation?.({ action: 'archive', restoredCount });
+          await onPreferenceMutation?.({ action: 'archive', restoredCount });
         },
-        onRestored: () => {
+        onRestored: async () => {
           updateLoadedAttributionActiveState(feature, true);
-          onPreferenceMutation?.({ action: 'restore' });
+          await onPreferenceMutation?.({ action: 'restore' });
         },
       });
     } finally {
@@ -3049,6 +3059,7 @@
     if (
       liveUpdatesDisposed ||
       suppressStorageWrites ||
+      articles !== previousArticles ||
       requestPaginationKey !== buildPaginationKey()
     ) {
       return;

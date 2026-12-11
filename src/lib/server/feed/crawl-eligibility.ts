@@ -355,7 +355,10 @@ export function sqlEligibleCrawlJobPredicate(
     AND ${sqlSavedArticleAllowsCrawlJob(articleAlias, jobAlias)}
     AND (
       ${jobAlias}.status != 'failed'
-      OR ${sqlCrawlResultAllowsRetry(jobAlias, { includePermanent })}
+      OR (
+        ${sqlCrawlResultAllowsRetry(jobAlias, { includePermanent })}
+        AND ${sqlFailedCrawlNeedsRetryBody(articleAlias, feedAlias, jobAlias)}
+      )
     )
   )`;
 }
@@ -441,6 +444,5 @@ export function sqlRetryableFailedCrawlWhereClause(
       feedAlias,
       includePermanent,
     })}
-    AND ${sqlFailedCrawlNeedsRetryBody(articleAlias, feedAlias, jobAlias)}
     AND ${sqlIsLatestArticleCrawlJob(jobAlias, articleAlias)}`;
 }

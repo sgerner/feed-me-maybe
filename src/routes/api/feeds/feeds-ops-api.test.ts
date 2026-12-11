@@ -6108,4 +6108,160 @@ describe('feed settings, refresh, and batch APIs', () => {
       { id: 'batch-err-limit', poll_suspended_reason: null },
     ]);
   });
+
+  it('supports statusFilter errored and suspended in POST /api/feeds/batch with config-suspended exclusion and zero-match handling', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { POST: batchPost } = await import('./batch/+server');
+
+    const db = getDb();
+    const now = Date.now();
+
+    // Zero-match when no errored or suspended feeds exist
+    const emptyErroredRes = await batchPost(
+      requestEvent('POST', { action: 'retry', statusFilter: 'errored' }),
+    );
+    expect(emptyErroredRes.status).toBe(200);
+    expect(await emptyErroredRes.json()).toEqual({
+      success: true,
+      action: 'retry',
+      updated: 0,
+      queued: 0,
+    });
+
+    const emptySuspendedRes = await batchPost(
+      requestEvent('POST', { action: 'retry', statusFilter: 'suspended' }),
+    );
+    expect(emptySuspendedRes.status).toBe(200);
+    expect(await emptySuspendedRes.json()).toEqual({
+      success: true,
+      action: 'retry',
+      updated: 0,
+      queued: 0,
+    });
+
+    // Seed failing, healthy, paused, retryable suspended, and config-suspended feeds
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, error_count, last_error, last_fetch_status, poll_suspended_reason, created_at, updated_at)
+       VALUES
+         ('err-count', 'https://err-count.example/rss', 'Err Count', 1, 2, 'HTTP 503', 'error', NULL, ?, ?),
+         ('err-status', 'https://err-status.example/rss', 'Err Status', 1, 0, 'Timeout', 'error', NULL, ?, ?),
+         ('err-paused', 'https://err-paused.example/rss', 'Err Paused', 0, 3, 'HTTP 500', 'error', NULL, ?, ?),
+         ('healthy-feed', 'https://healthy.example/rss', 'Healthy', 1, 0, NULL, 'ok', NULL, ?, ?),
+         ('susp-retryable', 'https://susp-retryable.example/rss', 'Auto Paused', 1, 6, 'HTTP 502', 'error', 'error_limit', ?, ?),
+         ('susp-410', 'https://susp-410.example/rss', 'Gone 410', 1, 1, 'HTTP 410', 'error', 'gone_410', ?, ?),
+         ('susp-auth', 'https://susp-auth.example/rss', 'Auth Redirect', 1, 1, 'Redirect', 'error', 'auth_redirect', ?, ?),
+         ('susp-dup', 'https://susp-dup.example/rss', 'Dup Redirect', 1, 1, 'Duplicate', 'error', 'duplicate_redirect', ?, ?),
+         ('susp-creds', 'https://susp-creds.example/rss', 'Unreadable Creds', 1, 1, 'Unreadable', 'error', 'credentials_unreadable', ?, ?)`,
+    ).run(
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+    );
+
+    // 1. statusFilter: 'errored' retries only enabled non-suspended failing feeds
+    pollerMocks.wakePoller.mockClear();
+    const erroredRes = await batchPost(
+      requestEvent('POST', { action: 'retry', statusFilter: 'errored' }),
+    );
+    expect(erroredRes.status).toBe(200);
+    expect(await erroredRes.json()).toEqual({
+      success: true,
+      action: 'retry',
+      updated: 2,
+      queued: 2,
+    });
+    expect(pollerMocks.wakePoller).toHaveBeenCalledTimes(1);
+
+    const erroredAfter = db
+      .prepare(
+        `SELECT id, error_count, last_fetch_status, poll_suspended_reason
+         FROM feeds
+         WHERE id IN ('err-count', 'err-status', 'err-paused', 'susp-retryable')
+         ORDER BY id`,
+      )
+      .all();
+    expect(erroredAfter).toEqual([
+      {
+        id: 'err-count',
+        error_count: 0,
+        last_fetch_status: 'never',
+        poll_suspended_reason: null,
+      },
+      {
+        id: 'err-paused',
+        error_count: 3,
+        last_fetch_status: 'error',
+        poll_suspended_reason: null,
+      },
+      {
+        id: 'err-status',
+        error_count: 0,
+        last_fetch_status: 'never',
+        poll_suspended_reason: null,
+      },
+      {
+        id: 'susp-retryable',
+        error_count: 6,
+        last_fetch_status: 'error',
+        poll_suspended_reason: 'error_limit',
+      },
+    ]);
+
+    // 2. statusFilter: 'suspended' retries only retryable suspended feeds and excludes all config-suspended reasons
+    pollerMocks.wakePoller.mockClear();
+    const suspendedRes = await batchPost(
+      requestEvent('POST', { action: 'retry', statusFilter: 'suspended' }),
+    );
+    expect(suspendedRes.status).toBe(200);
+    expect(await suspendedRes.json()).toEqual({
+      success: true,
+      action: 'retry',
+      updated: 1,
+      queued: 1,
+    });
+    expect(pollerMocks.wakePoller).toHaveBeenCalledTimes(1);
+
+    const suspendedAfter = db
+      .prepare(
+        `SELECT id, poll_suspended_reason
+         FROM feeds
+         WHERE id IN ('susp-retryable', 'susp-410', 'susp-auth', 'susp-dup', 'susp-creds')
+         ORDER BY id`,
+      )
+      .all();
+    expect(suspendedAfter).toEqual([
+      { id: 'susp-410', poll_suspended_reason: 'gone_410' },
+      { id: 'susp-auth', poll_suspended_reason: 'auth_redirect' },
+      { id: 'susp-creds', poll_suspended_reason: 'credentials_unreadable' },
+      { id: 'susp-dup', poll_suspended_reason: 'duplicate_redirect' },
+      { id: 'susp-retryable', poll_suspended_reason: null },
+    ]);
+
+    // 3. Calling statusFilter: 'suspended' again when only config-suspended feeds remain returns zero-match
+    const remainingSuspendedRes = await batchPost(
+      requestEvent('POST', { action: 'retry', statusFilter: 'suspended' }),
+    );
+    expect(remainingSuspendedRes.status).toBe(200);
+    expect(await remainingSuspendedRes.json()).toEqual({
+      success: true,
+      action: 'retry',
+      updated: 0,
+      queued: 0,
+    });
+  });
 });

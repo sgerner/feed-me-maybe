@@ -7342,8 +7342,11 @@ describe('feed ingester identity and duplicate handling', () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { broadcast } = await import('#lib/server/realtime.ts');
     const db = getDb();
-    const t1 = Date.now() - 10_000;
+    const t1 = Date.now() - 20_000;
     const t2 = t1 + 5_000;
+    const t3 = t2 + 5_000;
+    const t4 = t3 + 5_000;
+    const t5 = t4 + 5_000;
 
     db.prepare(
       'INSERT INTO feeds (id, url, title, source_type, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
@@ -7372,6 +7375,12 @@ describe('feed ingester identity and duplicate handling', () => {
     const poll1 = await ingestFeed({ feedId: 'feed-static-guid', now: t1 });
     expect(poll1.articlesNew).toBe(1);
 
+    const day1OriginalId = (
+      db
+        .prepare("SELECT id FROM articles WHERE feed_id = 'feed-static-guid'")
+        .get() as { id: string }
+    ).id;
+
     db.prepare(
       "UPDATE articles SET read = 1, saved = 1 WHERE feed_id = 'feed-static-guid'",
     ).run();
@@ -7393,11 +7402,63 @@ describe('feed ingester identity and duplicate handling', () => {
     const poll2 = await ingestFeed({ feedId: 'feed-static-guid', now: t2 });
     expect(poll2.articlesNew).toBe(1);
 
+    vi.mocked(broadcast).mockClear();
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        {
+          guid: 'daily-briefing',
+          url: 'https://example.com/briefing/day-3',
+          title: 'Day 3 Briefing',
+          summary: 'Summary for day 3.',
+          content: '<p>Body for day 3.</p>',
+          categories: [],
+        },
+      ],
+    });
+    const poll3 = await ingestFeed({ feedId: 'feed-static-guid', now: t3 });
+    expect(poll3.articlesNew).toBe(1);
+
+    vi.mocked(broadcast).mockClear();
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        {
+          guid: 'daily-briefing',
+          url: 'https://example.com/briefing/day-4',
+          title: 'Day 4 Briefing',
+          summary: 'Summary for day 4.',
+          content: '<p>Body for day 4.</p>',
+          categories: [],
+        },
+      ],
+    });
+    const poll4 = await ingestFeed({ feedId: 'feed-static-guid', now: t4 });
+    expect(poll4.articlesNew).toBe(1);
+
+    // Re-emitting Day 1 with the demoted GUID reconciles in place without restoring guid
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        {
+          guid: 'daily-briefing',
+          url: 'https://example.com/briefing/day-1',
+          title: 'Day 1 Briefing',
+          summary: 'Summary for day 1.',
+          content: '<p>Saved body for day 1.</p>',
+          categories: [],
+        },
+      ],
+    });
+    const poll5 = await ingestFeed({ feedId: 'feed-static-guid', now: t5 });
+    expect(poll5.articlesNew).toBe(0);
+
     const rows = db
       .prepare(
-        'SELECT guid, url, title, summary, content, read, saved FROM articles WHERE feed_id = ? ORDER BY fetched_at ASC',
+        'SELECT id, guid, url, title, summary, content, read, saved FROM articles WHERE feed_id = ? ORDER BY fetched_at ASC',
       )
       .all('feed-static-guid') as Array<{
+      id: string;
       guid: string;
       url: string;
       title: string;
@@ -7406,8 +7467,9 @@ describe('feed ingester identity and duplicate handling', () => {
       read: number;
       saved: number;
     }>;
-    expect(rows).toHaveLength(2);
+    expect(rows).toHaveLength(4);
     expect(rows[0]).toMatchObject({
+      id: day1OriginalId,
       guid: '',
       url: 'https://example.com/briefing/day-1',
       title: 'Day 1 Briefing',
@@ -7425,11 +7487,29 @@ describe('feed ingester identity and duplicate handling', () => {
       read: 0,
       saved: 0,
     });
+    expect(rows[2]).toMatchObject({
+      guid: '',
+      url: 'https://example.com/briefing/day-3',
+      title: 'Day 3 Briefing',
+      summary: 'Summary for day 3.',
+      content: '<p>Body for day 3.</p>',
+      read: 0,
+      saved: 0,
+    });
+    expect(rows[3]).toMatchObject({
+      guid: '',
+      url: 'https://example.com/briefing/day-4',
+      title: 'Day 4 Briefing',
+      summary: 'Summary for day 4.',
+      content: '<p>Body for day 4.</p>',
+      read: 0,
+      saved: 0,
+    });
 
     const feedRow = db
       .prepare('SELECT last_changed_at FROM feeds WHERE id = ?')
       .get('feed-static-guid') as { last_changed_at: number | null };
-    expect(feedRow.last_changed_at).toBe(t2);
+    expect(feedRow.last_changed_at).toBe(t4);
     expect(vi.mocked(broadcast)).toHaveBeenCalledWith(
       'new_articles',
       expect.objectContaining({ feedId: 'feed-static-guid', count: 1 }),
@@ -7505,6 +7585,54 @@ describe('feed ingester identity and duplicate handling', () => {
       (await ingestFeed({ feedId: 'feed-rolling-atom' })).articlesNew,
     ).toBe(1);
 
+    // Poll 3: Post 103 takes slot 1 and Post 102 shifts down into slot 2
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        {
+          guid: 'urn:slot:1',
+          url: 'https://example.com/post-103',
+          title: 'Post 103',
+          summary: 'Summary 103',
+          categories: [],
+        },
+        {
+          guid: 'urn:slot:2',
+          url: 'https://example.com/post-102',
+          title: 'Post 102',
+          summary: 'Summary 102',
+          categories: [],
+        },
+      ],
+    });
+    expect(
+      (await ingestFeed({ feedId: 'feed-rolling-atom' })).articlesNew,
+    ).toBe(1);
+
+    // Poll 4: Post 104 takes slot 1 and Post 103 shifts down into slot 2
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        {
+          guid: 'urn:slot:1',
+          url: 'https://example.com/post-104',
+          title: 'Post 104',
+          summary: 'Summary 104',
+          categories: [],
+        },
+        {
+          guid: 'urn:slot:2',
+          url: 'https://example.com/post-103',
+          title: 'Post 103',
+          summary: 'Summary 103',
+          categories: [],
+        },
+      ],
+    });
+    expect(
+      (await ingestFeed({ feedId: 'feed-rolling-atom' })).articlesNew,
+    ).toBe(1);
+
     const rows = db
       .prepare(
         'SELECT guid, url, title, read, saved FROM articles WHERE feed_id = ? ORDER BY title ASC',
@@ -7538,7 +7666,173 @@ describe('feed ingester identity and duplicate handling', () => {
         read: 0,
         saved: 0,
       },
+      {
+        guid: '',
+        url: 'https://example.com/post-103',
+        title: 'Post 103',
+        read: 0,
+        saved: 0,
+      },
+      {
+        guid: '',
+        url: 'https://example.com/post-104',
+        title: 'Post 104',
+        read: 0,
+        saved: 0,
+      },
     ]);
+  });
+
+  it('keeps legacy-ID demoted rows intact on Poll 3 and later polls when a GUID is reused', async () => {
+    const crypto = await import('node:crypto');
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const t1 = Date.now() - 20_000;
+    const t2 = t1 + 5_000;
+    const t3 = t2 + 5_000;
+    const t4 = t3 + 5_000;
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, source_type, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run(
+      'feed-legacy-static-guid',
+      'https://example.com/legacy-static-guid.xml',
+      'Legacy Static GUID Feed',
+      'rss',
+      t1,
+      t1,
+    );
+
+    const reusedGuid = 'legacy-daily-briefing';
+    const legacyId = crypto
+      .createHash('sha256')
+      .update(reusedGuid)
+      .digest('hex')
+      .substring(0, 32);
+
+    // Seed Poll 1 row with a legacy primary key (sha256(guid).slice(0, 32))
+    db.prepare(
+      `INSERT INTO articles (
+        id, feed_id, guid, url, title, summary, content, read, saved, fetched_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?, ?)`,
+    ).run(
+      legacyId,
+      'feed-legacy-static-guid',
+      reusedGuid,
+      'https://example.com/legacy-briefing/day-1',
+      'Legacy Day 1',
+      'Legacy summary 1',
+      '<p>Legacy saved body 1</p>',
+      t1,
+      t1,
+      t1,
+    );
+
+    // Poll 2: detects cross-poll reuse and demotes the legacy row's guid to ''
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        {
+          guid: reusedGuid,
+          url: 'https://example.com/legacy-briefing/day-2',
+          title: 'Legacy Day 2',
+          summary: 'Legacy summary 2',
+          content: '<p>Legacy body 2</p>',
+          categories: [],
+        },
+      ],
+    });
+    expect(
+      (await ingestFeed({ feedId: 'feed-legacy-static-guid', now: t2 }))
+        .articlesNew,
+    ).toBe(1);
+
+    // Poll 3: must detect the demoted legacy row via existingById and insert Day 3 cleanly
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        {
+          guid: reusedGuid,
+          url: 'https://example.com/legacy-briefing/day-3',
+          title: 'Legacy Day 3',
+          summary: 'Legacy summary 3',
+          content: '<p>Legacy body 3</p>',
+          categories: [],
+        },
+      ],
+    });
+    expect(
+      (await ingestFeed({ feedId: 'feed-legacy-static-guid', now: t3 }))
+        .articlesNew,
+    ).toBe(1);
+
+    // Poll 4: continues inserting cleanly without overwriting the legacy row
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        {
+          guid: reusedGuid,
+          url: 'https://example.com/legacy-briefing/day-4',
+          title: 'Legacy Day 4',
+          summary: 'Legacy summary 4',
+          content: '<p>Legacy body 4</p>',
+          categories: [],
+        },
+      ],
+    });
+    expect(
+      (await ingestFeed({ feedId: 'feed-legacy-static-guid', now: t4 }))
+        .articlesNew,
+    ).toBe(1);
+
+    const rows = db
+      .prepare(
+        'SELECT id, guid, url, title, summary, content, read, saved FROM articles WHERE feed_id = ? ORDER BY fetched_at ASC',
+      )
+      .all('feed-legacy-static-guid') as Array<{
+      id: string;
+      guid: string;
+      url: string;
+      title: string;
+      summary: string;
+      content: string;
+      read: number;
+      saved: number;
+    }>;
+    expect(rows).toHaveLength(4);
+    expect(rows[0]).toMatchObject({
+      id: legacyId,
+      guid: '',
+      url: 'https://example.com/legacy-briefing/day-1',
+      title: 'Legacy Day 1',
+      summary: 'Legacy summary 1',
+      content: '<p>Legacy saved body 1</p>',
+      read: 1,
+      saved: 1,
+    });
+    expect(rows[1]).toMatchObject({
+      guid: '',
+      url: 'https://example.com/legacy-briefing/day-2',
+      title: 'Legacy Day 2',
+      read: 0,
+      saved: 0,
+    });
+    expect(rows[2]).toMatchObject({
+      guid: '',
+      url: 'https://example.com/legacy-briefing/day-3',
+      title: 'Legacy Day 3',
+      read: 0,
+      saved: 0,
+    });
+    expect(rows[3]).toMatchObject({
+      guid: '',
+      url: 'https://example.com/legacy-briefing/day-4',
+      title: 'Legacy Day 4',
+      read: 0,
+      saved: 0,
+    });
   });
 
   it('inserts distinct guid-less and stripped-GUID articles sharing a URL when titles differ and deduplicates matching titles', async () => {

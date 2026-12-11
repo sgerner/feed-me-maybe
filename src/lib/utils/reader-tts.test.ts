@@ -618,6 +618,60 @@ describe('resolveReaderSpeechShortcut and target guards', () => {
     ).toBeNull();
   });
 
+  it('ignores ArrowLeft/ArrowRight when focus or target sits on role="tab" or inside role="tablist"', () => {
+    const { document } = parseHTML(
+      `<div role="tablist" id="source-tablist" aria-label="Article content source">
+        <button id="tab-feed" type="button" role="tab" aria-selected="true"><span>Feed HTML</span></button>
+        <button id="tab-full" type="button" role="tab" aria-selected="false">Full text</button>
+      </div>`,
+    );
+    const tablistEl = document.getElementById('source-tablist')!;
+    const feedTab = document.getElementById('tab-feed')!;
+    const feedTabLabel = feedTab.querySelector('span')!;
+
+    expect(isSpeechSkipIgnoredTarget(feedTab)).toBe(true);
+    expect(isSpeechSkipIgnoredTarget(feedTabLabel)).toBe(true);
+    expect(isSpeechSkipIgnoredTarget(tablistEl)).toBe(true);
+
+    expect(
+      resolveReaderSpeechShortcut(
+        makeEvent('ArrowRight', { target: feedTab }),
+        baseContext,
+      ),
+    ).toBeNull();
+    expect(
+      resolveReaderSpeechShortcut(
+        makeEvent('ArrowLeft', { target: feedTabLabel }),
+        baseContext,
+      ),
+    ).toBeNull();
+    expect(
+      resolveReaderSpeechShortcut(makeEvent('ArrowRight'), {
+        ...baseContext,
+        doc: {
+          activeElement: feedTab,
+          querySelector: () => null,
+        },
+      }),
+    ).toBeNull();
+    expect(
+      resolveReaderSpeechShortcut(makeEvent('ArrowLeft'), {
+        ...baseContext,
+        doc: {
+          activeElement: tablistEl,
+          querySelector: () => null,
+        },
+      }),
+    ).toBeNull();
+    // Non-arrow Read Aloud shortcuts like 'p' still work while focused on a tab
+    expect(
+      resolveReaderSpeechShortcut(
+        makeEvent('p', { target: feedTab }),
+        baseContext,
+      ),
+    ).toBe('toggle');
+  });
+
   it('blocks shortcuts on editable inputs, modals, open menus, modifiers, non-reader mode, and disabled single-key preference', () => {
     expect(
       resolveReaderSpeechShortcut(
