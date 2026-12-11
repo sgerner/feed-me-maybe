@@ -18,7 +18,7 @@ export const OFFLINE_ARCHIVE_PREFERENCE_MESSAGE =
 export const OFFLINE_RESTORE_PREFERENCE_MESSAGE =
   "You're offline. Reconnect to restore this preference.";
 
-export function isAttributionOffline(offline?: boolean): boolean {
+function isAttributionOffline(offline?: boolean): boolean {
   return (
     offline === true ||
     (typeof navigator !== 'undefined' && navigator.onLine === false)
@@ -86,7 +86,7 @@ function findNextAttributionControl(
   return container.querySelector<HTMLElement>('button, a[href]');
 }
 
-export function buildAttributionFocusTargets(options: {
+function buildAttributionFocusTargets(options: {
   featureId: string;
   container?: HTMLElement | null;
   fallbackTargets?: ReadonlyArray<FocusTargetResolver>;
@@ -99,7 +99,7 @@ export function buildAttributionFocusTargets(options: {
   ];
 }
 
-export async function restoreAttributionFocus(
+async function restoreAttributionFocus(
   focusGuard: FocusGuard,
   options: {
     featureId: string;

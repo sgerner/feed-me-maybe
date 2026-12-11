@@ -1,5 +1,6 @@
 import { getDb } from '#lib/server/db/index.ts';
 import { redactSecrets } from '#lib/server/ai/redact.ts';
+import { deriveClientSessionId } from '#lib/server/auth/session.ts';
 import { hasConfiguredProxy } from '#lib/server/proxy.ts';
 import {
   listSavedSearches,
@@ -134,7 +135,7 @@ export const load: LayoutServerLoad = async ({ locals, depends, url }) => {
     feedCategories: categoryRows.map((row) => row.category),
     pinnedSearches,
     savedSearches,
-    sessionId: locals.sessionId,
+    sessionId: deriveClientSessionId(locals.sessionId),
     setupComplete,
     proxyAvailable: hasConfiguredProxy(),
     // This app currently has one local account by default; honour session-bound

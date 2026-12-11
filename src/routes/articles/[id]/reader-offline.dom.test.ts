@@ -3,9 +3,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setupDomTestEnv, type DomTestEnv } from '#lib/test-utils/dom.ts';
 import { createReactiveBox } from '#lib/test-utils/reactive-props.svelte.ts';
 import { getToasts, removeToast } from '#lib/stores/toast.svelte.ts';
-import { clearSessionExpired, isSessionExpired } from '#lib/client/auth.ts';
 import { SHORTCUT_SHELL_CONTEXT_KEY } from '#lib/utils/keyboard-shortcuts.ts';
-import type { OfflineArticle } from '#lib/offline/types.ts';
+import { clearSessionExpired, isSessionExpired } from '#lib/client/auth.ts';
+import {
+  OFFLINE_OUTBOX_CHANGED_EVENT,
+  requeueUnauthorizedMutations,
+} from '#lib/offline/outbox.ts';
+import type { OfflineArticle, OfflineMutation } from '#lib/offline/types.ts';
 
 const navMocks = vi.hoisted(() => ({
   beforeNavigate: vi.fn(),
@@ -807,90 +811,198 @@ describe('offline reader transitions, neighbor filtering, dismissals, and mode g
     }
   });
 
-  it('marks session expired and queues a 401-blocked reading_checkpoint when online checkpoint save returns HTTP 401', async () => {
-    Object.defineProperty(globalThis.navigator, 'onLine', {
-      value: true,
+  it('restores resumeCheckpoint and displays the resume banner during offline navigation when cached checkpoint data exists', async () => {
+    Object.defineProperty(globalThis, 'navigator', {
       configurable: true,
+      writable: true,
+      value: { onLine: false, userAgent: 'Linkedom' },
     });
-    clearSessionExpired();
-    expect(isSessionExpired()).toBe(false);
+
+    const main = env.document.createElement('main');
+    main.id = 'main-content';
+    Object.defineProperties(main, {
+      scrollHeight: { configurable: true, writable: true, value: 2000 },
+      clientHeight: { configurable: true, writable: true, value: 1000 },
+      scrollTop: { configurable: true, writable: true, value: 0 },
+      scrollLeft: { configurable: true, writable: true, value: 0 },
+    });
+    env.container.appendChild(main);
+
+    const cachedArticle = makeArticle('art-1', 'Offline Resume Story', {
+      content:
+        '<h2 id="intro">Intro</h2><p>First paragraph.</p><h2 id="details">Details</h2><p>Second paragraph.</p>',
+      reading_progress_ratio: 0.58,
+      reading_checkpoint_heading_id: 'details',
+      reading_checkpoint_heading_text: 'Details',
+      reading_checkpoint_updated_at: 1700001234567,
+    });
+    offlineState.articles.set('art-1', cachedArticle);
+
+    const dataBox = createReactiveBox({
+      article: { ...cachedArticle, explicitly_hidden: false },
+      effectiveMode: 'app' as const,
+      neighbors: { previous: null, next: null },
+      returnPath: '/inbox',
+      archiveFailed: false,
+      markedReadOnOpen: false,
+      crawlStatus: 'idle' as const,
+      offlineFallback: true,
+      readingCheckpoint: {
+        ratio: 0.58,
+        headingId: 'details',
+        headingText: 'Details',
+        updatedAt: 1700001234567,
+      },
+    });
+
+    mounted = mount(ReaderPage, {
+      target: main,
+      props: {
+        get data() {
+          return dataBox.current;
+        },
+      },
+    });
+    flushSync();
+    await tick();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    flushSync();
+
+    const banner = main.querySelector('[data-reading-checkpoint-banner]');
+    expect(banner).not.toBeNull();
+    expect(banner?.textContent).toContain('Details');
+    expect(banner?.textContent).toContain('58%');
+  });
+
+  it('queues reading_checkpoint with blockedStatus 401, marks session expired, and notifies outbox listeners on HTTP 401 while ignoring HTTP 400 and 404', async () => {
     vi.useFakeTimers();
+    clearSessionExpired();
     try {
-      const article = makeArticle('art-cp-401', 'Expiring Session Story', {
-        saved: true,
-        content:
-          '<h2 id="part-1">Part 1</h2><p>' +
-          'Long article text. '.repeat(80) +
-          '</p>',
-      });
-      pageState.page.url = new URL(
-        'http://localhost/articles/art-cp-401?from=%2Fsaved',
-      );
-      csrfMocks.fetchWithCsrf.mockImplementation(async (input) => {
-        if (String(input) === '/api/interactions') {
-          return new Response(JSON.stringify({ error: 'Unauthorized' }), {
-            status: 401,
-            headers: { 'Content-Type': 'application/json' },
-          });
-        }
-        return new Response(JSON.stringify({ ok: true }), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        });
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        writable: true,
+        value: { onLine: true, userAgent: 'Linkedom' },
       });
 
-      const main = document.createElement('main');
+      const main = env.document.createElement('main');
       main.id = 'main-content';
+      Object.defineProperties(main, {
+        scrollHeight: { configurable: true, writable: true, value: 2000 },
+        clientHeight: { configurable: true, writable: true, value: 1000 },
+        scrollTop: { configurable: true, writable: true, value: 0 },
+        scrollLeft: { configurable: true, writable: true, value: 0 },
+      });
       env.container.appendChild(main);
+
+      const outboxEvents: Array<Record<string, unknown>> = [];
+      const onOutboxChanged = (event: Event) => {
+        outboxEvents.push(
+          (event as CustomEvent<Record<string, unknown>>).detail ?? {},
+        );
+      };
+      env.window.addEventListener(
+        OFFLINE_OUTBOX_CHANGED_EVENT,
+        onOutboxChanged,
+      );
+
+      const longArticle = makeArticle('art-1', 'Expired Session Story', {
+        content:
+          '<h2 id="sec-1">Section One</h2><p>Paragraph 1</p><h2 id="sec-2">Section Two</h2><p>Paragraph 2</p>',
+      });
+      offlineState.articles.set('art-1', longArticle);
+
+      const dataBox = createReactiveBox({
+        article: { ...longArticle, explicitly_hidden: false },
+        effectiveMode: 'app' as const,
+        neighbors: { previous: null, next: null },
+        returnPath: '/inbox',
+        archiveFailed: false,
+        markedReadOnOpen: false,
+        crawlStatus: 'idle' as const,
+      });
 
       mounted = mount(ReaderPage, {
         target: main,
         props: {
-          data: {
-            article: { ...article, explicitly_hidden: false },
-            effectiveMode: 'app' as const,
-            neighbors: { previous: null, next: null },
-            returnPath: '/saved',
-            archiveFailed: false,
-            markedReadOnOpen: false,
-            crawlStatus: 'idle' as const,
+          get data() {
+            return dataBox.current;
           },
         },
       });
       flushSync();
-      await tick();
-      await vi.advanceTimersByTimeAsync(100);
+      await vi.advanceTimersByTimeAsync(120);
 
-      Object.defineProperty(main, 'scrollHeight', {
-        value: 2000,
-        configurable: true,
-      });
-      Object.defineProperty(main, 'clientHeight', {
-        value: 500,
-        configurable: true,
-      });
-      main.scrollTop = 750;
-      main.dispatchEvent(new Event('scroll'));
-
-      // Advance past rAF coalescing and checkpoint debounce
-      await vi.advanceTimersByTimeAsync(2500);
-      await tick();
-      await Promise.resolve();
-      await Promise.resolve();
+      // 1. HTTP 401 marks session expired, queues blockedStatus: 401 + lastError: 'Unauthorized', and notifies outbox listeners
+      csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: 'Unauthorized' }), {
+          status: 401,
+        }),
+      );
+      main.scrollTop = 400;
+      main.dispatchEvent(new env.window.Event('scroll'));
+      await vi.advanceTimersByTimeAsync(1_600);
 
       expect(isSessionExpired()).toBe(true);
-      expect(offlineState.outbox).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({
-            articleId: 'art-cp-401',
-            type: 'reading_checkpoint',
-            blockedStatus: 401,
-            checkpoint: expect.objectContaining({
-              ratio: 0.5,
-            }),
-          }),
-        ]),
+      expect(offlineState.outbox).toHaveLength(1);
+      expect(offlineState.outbox[0]).toMatchObject({
+        articleId: 'art-1',
+        type: 'reading_checkpoint',
+        blockedStatus: 401,
+        lastError: 'Unauthorized',
+        checkpoint: expect.objectContaining({
+          ratio: 0.4,
+        }),
+      });
+      expect(outboxEvents).toEqual([{ scope: 'admin' }]);
+
+      // Verify requeueUnauthorizedMutations resumes the queued 401 checkpoint after sign-in
+      const queuedMutation: OfflineMutation = {
+        id: 'mut-401-cp',
+        idempotencyKey: 'idem-401-cp',
+        scope: 'admin',
+        articleId: 'art-1',
+        type: 'reading_checkpoint',
+        checkpoint: offlineState.outbox[0]
+          .checkpoint as OfflineMutation['checkpoint'],
+        dedupeKey: 'admin:art-1:reading_checkpoint',
+        sequence: 1,
+        queuedAt: Number(offlineState.outbox[0].queuedAt),
+        attempts: 0,
+        nextAttemptAt: 0,
+        state: 'blocked',
+        blockedStatus: 401,
+        lastError: 'Unauthorized',
+      };
+      const resumed = requeueUnauthorizedMutations([queuedMutation], 50_000);
+      expect(resumed[0]).toMatchObject({
+        state: 'pending',
+        blockedStatus: undefined,
+        lastError: undefined,
+        nextAttemptAt: 50_000,
+      });
+
+      // 2. HTTP 400 and HTTP 404 must NOT queue checkpoints or mark session expired
+      clearSessionExpired();
+      offlineState.outbox.length = 0;
+      outboxEvents.length = 0;
+
+      csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: 'Bad request' }), { status: 400 }),
       );
+      main.scrollTop = 600;
+      main.dispatchEvent(new env.window.Event('scroll'));
+      await vi.advanceTimersByTimeAsync(1_600);
+
+      csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: 'Not found' }), { status: 404 }),
+      );
+      main.scrollTop = 800;
+      main.dispatchEvent(new env.window.Event('scroll'));
+      await vi.advanceTimersByTimeAsync(1_600);
+
+      expect(isSessionExpired()).toBe(false);
+      expect(offlineState.outbox).toHaveLength(0);
+      expect(outboxEvents).toHaveLength(0);
     } finally {
       clearSessionExpired();
       vi.useRealTimers();

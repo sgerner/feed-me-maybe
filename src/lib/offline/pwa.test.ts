@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import vm from 'node:vm';
 import { parseHTML } from 'linkedom';
+import { minifySync } from 'vite';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   collectCurrentDocumentImmutablePaths,
@@ -561,6 +562,7 @@ describe('offline PWA contract', () => {
       outbox?: Array<Record<string, unknown>>;
       windowExtras?: Record<string, unknown>;
       navigatorExtras?: Record<string, unknown>;
+      offlineScript?: string;
     }
 
     async function bootOfflinePage(options: TestOfflineEnvOptions = {}) {
@@ -569,10 +571,9 @@ describe('offline PWA contract', () => {
         resolve(root, 'static/offline.html'),
         'utf8',
       );
-      const offlineScript = readFileSync(
-        resolve(root, 'static/offline.js'),
-        'utf8',
-      );
+      const offlineScript =
+        options.offlineScript ??
+        readFileSync(resolve(root, 'static/offline.js'), 'utf8');
       const parsed = parseHTML(offlineHtml);
       const {
         document,
@@ -1046,20 +1047,27 @@ describe('offline PWA contract', () => {
 
       expect(env.searchLabel.hidden).toBe(false);
 
-      // Typing in #query triggers renderArticles without stealing focus from #query
+      // Typing in #query triggers debounced renderArticles without stealing focus from #query
       env.query.focus();
       expect(env.document.activeElement).toBe(env.query);
 
-      env.query.value = 'nomatch';
-      env.query.dispatchEvent(new env.LinkedomEvent('input'));
-      expect(env.results.querySelector('p')?.textContent).toBe(
-        'No cached stories in this view.',
-      );
-      expect(env.document.activeElement).toBe(env.query);
+      vi.useFakeTimers();
+      try {
+        env.query.value = 'nomatch';
+        env.query.dispatchEvent(new env.LinkedomEvent('input'));
+        vi.advanceTimersByTime(150);
+        expect(env.results.querySelector('p')?.textContent).toBe(
+          'No cached stories in this view.',
+        );
+        expect(env.document.activeElement).toBe(env.query);
 
-      env.query.value = 'rust';
-      env.query.dispatchEvent(new env.LinkedomEvent('input'));
-      expect(env.document.activeElement).toBe(env.query);
+        env.query.value = 'rust';
+        env.query.dispatchEvent(new env.LinkedomEvent('input'));
+        vi.advanceTimersByTime(150);
+        expect(env.document.activeElement).toBe(env.query);
+      } finally {
+        vi.useRealTimers();
+      }
 
       const initialCard = env.results.querySelector('article')!;
       expect(initialCard.getAttribute('data-article-id')).toBe(specialId);
@@ -1814,53 +1822,63 @@ describe('offline PWA contract', () => {
       ).toEqual(['read-hide-on-open', 'read-older']);
       expect(env.status.textContent).toBe('2 cached matches');
 
-      // Comma-joined `is:unread,saved` resolves to last recognized state (`saved`), including paused feeds
-      env.query.value = 'is:unread,saved';
-      env.query.dispatchEvent(new env.LinkedomEvent('input'));
-      expect(
-        Array.from(env.results.querySelectorAll('article')).map((el) =>
-          el.getAttribute('data-article-id'),
-        ),
-      ).toEqual(['saved-paused']);
-
-      // `-is:hidden` excludes pure hide_on_open hidden stories as well (filter-only defaults to recent)
-      env.query.value = '-is:hidden';
-      env.query.dispatchEvent(new env.LinkedomEvent('input'));
-      expect(
-        Array.from(env.results.querySelectorAll('article')).map((el) =>
-          el.getAttribute('data-article-id'),
-        ),
-      ).toEqual(['unread-1', 'read-older']);
-
-      // `is:hidden` and `is:rejected` target recovery scopes explicitly (filter-only defaults to recent)
-      env.query.value = 'is:hidden';
-      env.query.dispatchEvent(new env.LinkedomEvent('input'));
-      expect(
-        Array.from(env.results.querySelectorAll('article')).map((el) =>
-          el.getAttribute('data-article-id'),
-        ),
-      ).toEqual(['read-hide-on-open', 'manual-hidden']);
-
-      env.query.value = 'is:rejected';
-      env.query.dispatchEvent(new env.LinkedomEvent('input'));
-      expect(
-        Array.from(env.results.querySelectorAll('article')).map((el) =>
-          el.getAttribute('data-article-id'),
-        ),
-      ).toEqual(['rejected-item']);
-
-      // Strict unsupported or empty `is:` / `-is:` / `NOT is:` tokens surface errors instead of matching or dropping
-      for (const [invalidQuery, expectedMessage] of [
-        ['is:starred', 'Unsupported is:starred filter'],
-        ['is:unread,unknown', 'Unsupported is:unknown filter'],
-        ['is:', 'is requires a value'],
-        ['-is:saved', 'Unsupported -is:saved filter'],
-        ['NOT is:saved', 'Unsupported -is:saved filter'],
-      ] as const) {
-        env.query.value = invalidQuery;
+      vi.useFakeTimers();
+      try {
+        // Comma-joined `is:unread,saved` resolves to last recognized state (`saved`), including paused feeds
+        env.query.value = 'is:unread,saved';
         env.query.dispatchEvent(new env.LinkedomEvent('input'));
-        expect(env.results.querySelectorAll('article').length).toBe(0);
-        expect(env.status.textContent).toBe(expectedMessage);
+        vi.advanceTimersByTime(150);
+        expect(
+          Array.from(env.results.querySelectorAll('article')).map((el) =>
+            el.getAttribute('data-article-id'),
+          ),
+        ).toEqual(['saved-paused']);
+
+        // `-is:hidden` excludes pure hide_on_open hidden stories as well (filter-only defaults to recent)
+        env.query.value = '-is:hidden';
+        env.query.dispatchEvent(new env.LinkedomEvent('input'));
+        vi.advanceTimersByTime(150);
+        expect(
+          Array.from(env.results.querySelectorAll('article')).map((el) =>
+            el.getAttribute('data-article-id'),
+          ),
+        ).toEqual(['unread-1', 'read-older']);
+
+        // `is:hidden` and `is:rejected` target recovery scopes explicitly (filter-only defaults to recent)
+        env.query.value = 'is:hidden';
+        env.query.dispatchEvent(new env.LinkedomEvent('input'));
+        vi.advanceTimersByTime(150);
+        expect(
+          Array.from(env.results.querySelectorAll('article')).map((el) =>
+            el.getAttribute('data-article-id'),
+          ),
+        ).toEqual(['read-hide-on-open', 'manual-hidden']);
+
+        env.query.value = 'is:rejected';
+        env.query.dispatchEvent(new env.LinkedomEvent('input'));
+        vi.advanceTimersByTime(150);
+        expect(
+          Array.from(env.results.querySelectorAll('article')).map((el) =>
+            el.getAttribute('data-article-id'),
+          ),
+        ).toEqual(['rejected-item']);
+
+        // Strict unsupported or empty `is:` / `-is:` / `NOT is:` tokens surface errors instead of matching or dropping
+        for (const [invalidQuery, expectedMessage] of [
+          ['is:starred', 'Unsupported is:starred filter'],
+          ['is:unread,unknown', 'Unsupported is:unknown filter'],
+          ['is:', 'is requires a value'],
+          ['-is:saved', 'Unsupported -is:saved filter'],
+          ['NOT is:saved', 'Unsupported -is:saved filter'],
+        ] as const) {
+          env.query.value = invalidQuery;
+          env.query.dispatchEvent(new env.LinkedomEvent('input'));
+          vi.advanceTimersByTime(150);
+          expect(env.results.querySelectorAll('article').length).toBe(0);
+          expect(env.status.textContent).toBe(expectedMessage);
+        }
+      } finally {
+        vi.useRealTimers();
       }
     });
 
@@ -3005,6 +3023,191 @@ describe('offline PWA contract', () => {
         value: 'bob',
       });
     });
+
+    it('serializes reading_checkpoint payloads and recovers stranded HTTP 400 checkpoints once in static/offline.js', async () => {
+      const postedBodies: Array<Record<string, unknown>> = [];
+      const fetchImpl = vi.fn<typeof fetch>(async (_input, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<
+          string,
+          unknown
+        >;
+        postedBodies.push(body);
+        if (body.articleId === 'art-still-invalid') {
+          return Response.json(
+            { error: 'headingId must be a string or null' },
+            { status: 400 },
+          );
+        }
+        if (
+          body.type === 'reading_checkpoint' &&
+          (typeof body.ratio !== 'number' ||
+            !Number.isFinite(body.ratio) ||
+            body.ratio < 0 ||
+            body.ratio > 1)
+        ) {
+          return Response.json(
+            { error: 'ratio must be a number between 0 and 1' },
+            { status: 400 },
+          );
+        }
+        return Response.json({ ok: true });
+      });
+
+      const env = await bootOfflinePage({
+        pathname: '/',
+        onLine: false,
+        scope: 'alice',
+        cookie: 'feed-me-maybe-csrf=valid-csrf',
+        withServiceWorker: false,
+        fetchImpl,
+        articles: [
+          { id: 'art-pending-cp', title: 'Pending Checkpoint Story' },
+          { id: 'art-stranded-cp', title: 'Stranded Checkpoint Story' },
+          { id: 'art-invalid-cp', title: 'Invalid Checkpoint Story' },
+          { id: 'art-still-invalid', title: 'Repeat 400 Checkpoint Story' },
+        ],
+        outbox: [
+          {
+            id: 'mut-pending-cp',
+            idempotencyKey: 'idem-pending-cp',
+            scope: 'alice',
+            articleId: 'art-pending-cp',
+            type: 'reading_checkpoint',
+            checkpoint: {
+              ratio: 0.45,
+              headingId: 'architecture',
+              headingText: 'Architecture',
+              updatedAt: 1700000100000,
+            },
+            dedupeKey: 'alice:art-pending-cp:reading_checkpoint',
+            sequence: 1,
+            queuedAt: 1700000100000,
+            attempts: 0,
+            nextAttemptAt: 0,
+            state: 'pending',
+          },
+          {
+            id: 'mut-stranded-cp',
+            idempotencyKey: 'idem-stranded-cp',
+            scope: 'alice',
+            articleId: 'art-stranded-cp',
+            type: 'reading_checkpoint',
+            checkpoint: {
+              ratio: 0.72,
+              headingId: 'benchmarks',
+              headingText: 'Benchmarks',
+              updatedAt: 1700000200000,
+            },
+            dedupeKey: 'alice:art-stranded-cp:reading_checkpoint',
+            sequence: 2,
+            queuedAt: 1700000200000,
+            attempts: 1,
+            nextAttemptAt: 0,
+            state: 'blocked',
+            blockedStatus: 400,
+            lastError: 'ratio must be a number between 0 and 1',
+          },
+          {
+            id: 'mut-invalid-cp',
+            idempotencyKey: 'idem-invalid-cp',
+            scope: 'alice',
+            articleId: 'art-invalid-cp',
+            type: 'reading_checkpoint',
+            checkpoint: {
+              ratio: 1.5,
+              headingId: null,
+              headingText: null,
+              updatedAt: 1700000300000,
+            },
+            dedupeKey: 'alice:art-invalid-cp:reading_checkpoint',
+            sequence: 3,
+            queuedAt: 1700000300000,
+            attempts: 1,
+            nextAttemptAt: 0,
+            state: 'blocked',
+            blockedStatus: 400,
+            lastError: 'ratio must be a number between 0 and 1',
+          },
+          {
+            id: 'mut-still-invalid',
+            idempotencyKey: 'idem-still-invalid',
+            scope: 'alice',
+            articleId: 'art-still-invalid',
+            type: 'reading_checkpoint',
+            checkpoint: {
+              ratio: 0.5,
+              headingId: null,
+              headingText: null,
+              updatedAt: 1700000400000,
+            },
+            dedupeKey: 'alice:art-still-invalid:reading_checkpoint',
+            sequence: 4,
+            queuedAt: 1700000400000,
+            attempts: 1,
+            nextAttemptAt: 0,
+            state: 'blocked',
+            blockedStatus: 400,
+            lastError: 'ratio must be a number between 0 and 1',
+          },
+        ],
+      });
+
+      env.setOnline(true);
+      await vi.waitFor(() => {
+        expect(postedBodies).toHaveLength(3);
+      });
+      await env.flush();
+
+      expect(postedBodies).toEqual([
+        {
+          articleId: 'art-pending-cp',
+          type: 'reading_checkpoint',
+          queuedAt: 1700000100000,
+          ratio: 0.45,
+          headingId: 'architecture',
+          headingText: 'Architecture',
+          updatedAt: 1700000100000,
+        },
+        {
+          articleId: 'art-stranded-cp',
+          type: 'reading_checkpoint',
+          queuedAt: 1700000200000,
+          ratio: 0.72,
+          headingId: 'benchmarks',
+          headingText: 'Benchmarks',
+          updatedAt: 1700000200000,
+        },
+        {
+          articleId: 'art-still-invalid',
+          type: 'reading_checkpoint',
+          queuedAt: 1700000400000,
+          ratio: 0.5,
+          headingId: null,
+          headingText: null,
+          updatedAt: 1700000400000,
+        },
+      ]);
+
+      // Pending and stranded valid checkpoints drained; invalid and repeat-400 entries stay blocked
+      expect(env.outboxStore.has('mut-pending-cp')).toBe(false);
+      expect(env.outboxStore.has('mut-stranded-cp')).toBe(false);
+      expect(env.outboxStore.get('mut-invalid-cp')).toMatchObject({
+        state: 'blocked',
+        blockedStatus: 400,
+      });
+      expect(env.outboxStore.get('mut-still-invalid')).toMatchObject({
+        state: 'blocked',
+        blockedStatus: 400,
+        recoveredCheckpoint400: true,
+      });
+
+      // A subsequent reconnect must NOT retry the already-recovered repeat-400 entry
+      env.setOnline(false);
+      await env.flush();
+      env.setOnline(true);
+      await env.flush();
+      expect(postedBodies).toHaveLength(3);
+    });
     it('updates category headings, respects sort=newest/oldest, and filters /feeds/[id]?unread=1 in static/offline.js', async () => {
       const catInboxEnv = await bootOfflinePage({
         pathname: '/inbox',
@@ -3545,9 +3748,14 @@ describe('offline PWA contract', () => {
             : env;
 
         if (caseEnv === env) {
-          env.query.value = testCase.query;
-          env.query.dispatchEvent(new env.LinkedomEvent('input'));
-          await env.flush();
+          vi.useFakeTimers();
+          try {
+            env.query.value = testCase.query;
+            env.query.dispatchEvent(new env.LinkedomEvent('input'));
+            vi.advanceTimersByTime(150);
+          } finally {
+            vi.useRealTimers();
+          }
         }
 
         const renderedIds = Array.from(
@@ -3576,9 +3784,14 @@ describe('offline PWA contract', () => {
         ],
       });
       urlSyncEnv.query.focus();
-      urlSyncEnv.query.value = 'author:Lovelace';
-      urlSyncEnv.query.dispatchEvent(new urlSyncEnv.LinkedomEvent('input'));
-      await urlSyncEnv.flush();
+      vi.useFakeTimers();
+      try {
+        urlSyncEnv.query.value = 'author:Lovelace';
+        urlSyncEnv.query.dispatchEvent(new urlSyncEnv.LinkedomEvent('input'));
+        vi.advanceTimersByTime(150);
+      } finally {
+        vi.useRealTimers();
+      }
 
       expect(urlSyncEnv.fakeLocation.search).toBe(
         '?q=author%3ALovelace&sort=recent',
@@ -3780,9 +3993,14 @@ describe('offline PWA contract', () => {
         'recovery-query',
       ) as HTMLInputElement;
       recoveryQuery.focus();
-      recoveryQuery.value = 'author:Hopper OR author:Lovelace';
-      recoveryQuery.dispatchEvent(new env.LinkedomEvent('input'));
-      await env.flush();
+      vi.useFakeTimers();
+      try {
+        recoveryQuery.value = 'author:Hopper OR author:Lovelace';
+        recoveryQuery.dispatchEvent(new env.LinkedomEvent('input'));
+        vi.advanceTimersByTime(150);
+      } finally {
+        vi.useRealTimers();
+      }
 
       expect(env.document.activeElement).toBe(recoveryQuery);
       expect(env.fakeLocation.search).toBe(
@@ -5132,6 +5350,642 @@ describe('offline PWA contract', () => {
         'missing-rank-finite',
         'unsaved-low',
       ]);
+
+      // 5. /saved?sort=ranked prefers offline_base_rank_score over diversified offline_rank_score
+      const savedBaseEnv = await bootOfflinePage({
+        pathname: '/saved',
+        search: '?sort=ranked',
+        articles: [
+          {
+            id: 'sv-unread-penalized',
+            title: 'Saved Unread Penalized',
+            read: false,
+            saved: true,
+            saved_at: now - 30_000,
+            offline_base_rank_score: 92,
+            offline_rank_score: 77,
+          },
+          {
+            id: 'sv-read-mid',
+            title: 'Saved Read Mid',
+            read: true,
+            saved: true,
+            saved_at: now - 10_000,
+            offline_base_rank_score: 85,
+            offline_rank_score: 85,
+          },
+          {
+            id: 'sv-legacy-fallback',
+            title: 'Saved Legacy Fallback',
+            read: true,
+            saved: true,
+            saved_at: now - 20_000,
+            offline_rank_score: 88,
+          },
+        ],
+      });
+      expect(
+        Array.from(savedBaseEnv.results.querySelectorAll('article')).map((el) =>
+          el.getAttribute('data-article-id'),
+        ),
+      ).toEqual(['sv-unread-penalized', 'sv-legacy-fallback', 'sv-read-mid']);
+
+      // 6. Ranked stream groups unread visible ahead of read and applies 7-day (+2) boost & 10.0 decay cap
+      const DAY_MS = 86_400_000;
+      const streamFallbackEnv = await bootOfflinePage({
+        pathname: '/',
+        search: '?sort=ranked',
+        articles: [
+          {
+            id: 'read-high-score',
+            title: 'Read High Score',
+            read: true,
+            saved: false,
+            published_at: now - 1_000,
+            offline_rank_score: 99,
+          },
+          {
+            id: 'unread-6d-boosted',
+            title: 'Unread 6-Day Boosted',
+            read: false,
+            saved: false,
+            // combined_score 50 + 2 (7-day boost) - 6/45 (~0.133) = ~51.867
+            published_at: now - 6 * DAY_MS,
+            combined_score: 50,
+            offline_rank_score: null,
+          },
+          {
+            id: 'unread-10d-unboosted',
+            title: 'Unread 10-Day Unboosted',
+            read: false,
+            saved: false,
+            // combined_score 51 + 0 - 10/45 (~0.222) = ~50.778
+            published_at: now - 10 * DAY_MS,
+            combined_score: 51,
+            offline_rank_score: null,
+          },
+          {
+            id: 'unread-900d-capped-decay',
+            title: 'Unread 900-Day Capped Decay',
+            read: false,
+            saved: false,
+            // combined_score 60 + 0 - min(10, 900/45=20) = 50.0 (would be 42.0 under old cap 18)
+            published_at: now - 900 * DAY_MS,
+            combined_score: 60,
+            offline_rank_score: null,
+          },
+          {
+            id: 'unread-20d-below-capped',
+            title: 'Unread 20-Day Below Capped',
+            read: false,
+            saved: false,
+            // combined_score 48 + 0 - 20/45 (~0.444) = ~47.556
+            published_at: now - 20 * DAY_MS,
+            combined_score: 48,
+            offline_rank_score: null,
+          },
+        ],
+      });
+      expect(
+        Array.from(streamFallbackEnv.results.querySelectorAll('article')).map(
+          (el) => el.getAttribute('data-article-id'),
+        ),
+      ).toEqual([
+        'unread-6d-boosted',
+        'unread-10d-unboosted',
+        'unread-900d-capped-decay',
+        'unread-20d-below-capped',
+        'read-high-score',
+      ]);
+    });
+
+    it('uses lazy field access for scoped title: queries on /search and /recovery without touching summary or content on non-matches', async () => {
+      // Boot /recovery and verify title: scoped queries never read summary/content on non-matching recovery articles
+      let recoverySummaryReads = 0;
+      let recoveryContentReads = 0;
+      const recoveryEnv = await bootOfflinePage({
+        pathname: '/recovery',
+        search: '?reason=all&q=title:TargetRecovery',
+        articles: [
+          {
+            id: 'rec-hit',
+            title: 'TargetRecovery Story',
+            summary: '<p>Matched recovery summary</p>',
+            hidden: true,
+            hide_reason: 'manual_hide',
+            published_at: Date.now(),
+          },
+          {
+            id: 'rec-miss',
+            title: 'Unrelated Hidden Story',
+            summary: '<p>Should stay unread</p>',
+            content: '<p>Huge hidden body</p>',
+            hidden: true,
+            hide_reason: 'manual_hide',
+            published_at: Date.now() - 5000,
+          },
+        ],
+      });
+      const storedRecMiss = recoveryEnv.articleStore.get(
+        'admin\u0000rec-miss',
+      ) as Record<string, unknown>;
+      Object.defineProperty(storedRecMiss, 'summary', {
+        configurable: true,
+        enumerable: true,
+        get() {
+          recoverySummaryReads += 1;
+          return '<p>Should stay unread</p>';
+        },
+      });
+      Object.defineProperty(storedRecMiss, 'content', {
+        configurable: true,
+        enumerable: true,
+        get() {
+          recoveryContentReads += 1;
+          return '<p>Huge hidden body</p>';
+        },
+      });
+
+      recoveryEnv.fakeLocation.search = '?reason=all&q=title:TargetRecovery';
+      recoveryEnv.fakeWindow.dispatch('popstate');
+      expect(
+        Array.from(recoveryEnv.results.querySelectorAll('article')).map((el) =>
+          el.getAttribute('data-article-id'),
+        ),
+      ).toEqual(['rec-hit']);
+      expect(recoverySummaryReads).toBe(0);
+      expect(recoveryContentReads).toBe(0);
+
+      // Verify searchSummaryReads/searchContentReads stay 0 on /search when installing getters on stored non-match
+      let searchSummaryReads = 0;
+      let searchContentReads = 0;
+      const searchEnv = await bootOfflinePage({
+        pathname: '/search',
+        search: '?q=title:Rust',
+        articles: [
+          {
+            id: 's-hit',
+            title: 'Rust Ownership',
+            published_at: Date.now(),
+          },
+          {
+            id: 's-miss',
+            title: 'Go Channels',
+            published_at: Date.now() - 5000,
+          },
+        ],
+      });
+      const storedSearchMiss = searchEnv.articleStore.get(
+        'admin\u0000s-miss',
+      ) as Record<string, unknown>;
+      Object.defineProperty(storedSearchMiss, 'summary', {
+        configurable: true,
+        enumerable: true,
+        get() {
+          searchSummaryReads += 1;
+          return '<p>Heavy summary</p>';
+        },
+      });
+      Object.defineProperty(storedSearchMiss, 'content', {
+        configurable: true,
+        enumerable: true,
+        get() {
+          searchContentReads += 1;
+          return '<p>Heavy body</p>';
+        },
+      });
+      searchEnv.fakeLocation.search = '?q=title:Rust';
+      searchEnv.fakeWindow.dispatch('popstate');
+      expect(
+        Array.from(searchEnv.results.querySelectorAll('article')).map((el) =>
+          el.getAttribute('data-article-id'),
+        ),
+      ).toEqual(['s-hit']);
+      expect(searchSummaryReads).toBe(0);
+      expect(searchContentReads).toBe(0);
+    });
+
+    it('invalidates cached offline search tokens and excerpts when field length/hash changes or private-data-cleared fires', async () => {
+      const env = await bootOfflinePage({
+        pathname: '/search',
+        search: '?q=alpha',
+        articles: [
+          {
+            id: 'cache-art-1',
+            title: 'Alpha Original',
+            summary: '<p>First excerpt body</p>',
+            published_at: Date.now(),
+          },
+        ],
+      });
+
+      expect(
+        env.results.querySelector('article')?.getAttribute('data-article-id'),
+      ).toBe('cache-art-1');
+      expect(env.results.querySelector('article p')?.textContent).toBe(
+        'First excerpt body',
+      );
+
+      // Mutate same-length title (hash change) and different-length summary in-place
+      const stored = env.articleStore.get('admin\u0000cache-art-1') as Record<
+        string,
+        unknown
+      >;
+      stored.title = 'Gamma Original';
+      stored.summary = '<p>Updated excerpt after content mutation</p>';
+
+      env.fakeLocation.search = '?q=alpha';
+      env.fakeWindow.dispatch('popstate');
+      expect(env.results.querySelectorAll('article').length).toBe(0);
+
+      env.fakeLocation.search = '?q=gamma';
+      env.fakeWindow.dispatch('popstate');
+      expect(
+        env.results.querySelector('article')?.getAttribute('data-article-id'),
+      ).toBe('cache-art-1');
+      expect(env.results.querySelector('article p')?.textContent).toBe(
+        'Updated excerpt after content mutation',
+      );
+
+      // Clearing private data drops token & excerpt caches cleanly without breaking subsequent searches
+      env.fakeWindow.dispatch('feed-me-maybe:private-data-cleared');
+      stored.summary = '<p>Fresh excerpt post clear</p>';
+      env.fakeLocation.search = '?q=gamma';
+      env.fakeWindow.dispatch('popstate');
+      expect(
+        env.results.querySelector('article')?.getAttribute('data-article-id'),
+      ).toBe('cache-art-1');
+      expect(env.results.querySelector('article p')?.textContent).toBe(
+        'Fresh excerpt post clear',
+      );
+    });
+
+    it('paginates /search and /recovery in pages of 50 with Show more, preserves focus, and resets count on filter changes', async () => {
+      const now = Date.now();
+      const searchArticles = Array.from({ length: 120 }, (_, i) => ({
+        id: `pg-${String(i).padStart(3, '0')}`,
+        title: `Cache Pagination Story ${i} ${i < 80 ? 'Rust' : 'SQLite'}`,
+        summary: `<p>Excerpt ${i}</p>`,
+        published_at: now - i * 1000,
+      }));
+
+      const searchEnv = await bootOfflinePage({
+        pathname: '/search',
+        search: '?q=Cache',
+        articles: searchArticles,
+      });
+
+      expect(searchEnv.status.textContent).toBe('120 cached matches');
+      expect(searchEnv.results.querySelectorAll('article').length).toBe(50);
+      const showMore1 = searchEnv.results.querySelector(
+        'button[data-action="show-more"]',
+      ) as HTMLButtonElement;
+      expect(showMore1).toBeTruthy();
+      expect(showMore1.textContent).toContain('70 remaining');
+
+      // Clicking Show more expands to 100 cards and preserves focus on Show more
+      showMore1.focus();
+      showMore1.click();
+      expect(searchEnv.results.querySelectorAll('article').length).toBe(100);
+      const showMore2 = searchEnv.results.querySelector(
+        'button[data-action="show-more"]',
+      ) as HTMLButtonElement;
+      expect(showMore2).toBeTruthy();
+      expect(showMore2.textContent).toContain('20 remaining');
+      expect(searchEnv.document.activeElement).toBe(showMore2);
+
+      // Clicking Show more again reveals remaining 20 cards, removes Show more, and focuses first newly revealed card
+      showMore2.click();
+      expect(searchEnv.results.querySelectorAll('article').length).toBe(120);
+      expect(
+        searchEnv.results.querySelector('button[data-action="show-more"]'),
+      ).toBeNull();
+      const firstNewCardLink = searchEnv.results
+        .querySelectorAll('article')[100]
+        ?.querySelector('a');
+      expect(searchEnv.document.activeElement).toBe(firstNewCardLink);
+
+      // Changing query resets visible page count back to 50 while keeping focus on #query
+      searchEnv.query.focus();
+      vi.useFakeTimers();
+      try {
+        searchEnv.query.value = 'Rust';
+        searchEnv.query.dispatchEvent(new searchEnv.LinkedomEvent('input'));
+        vi.advanceTimersByTime(150);
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(searchEnv.status.textContent).toBe('80 cached matches');
+      expect(searchEnv.results.querySelectorAll('article').length).toBe(50);
+      expect(searchEnv.document.activeElement).toBe(searchEnv.query);
+
+      // Recovery pagination: 115 hidden items across 2 feeds and 2 reasons
+      const recoveryArticles = Array.from({ length: 115 }, (_, i) => ({
+        id: `rec-pg-${String(i).padStart(3, '0')}`,
+        title: `Hidden Pagination Story ${i}`,
+        summary: `<p>Hidden excerpt ${i}</p>`,
+        feed_id: i < 70 ? 'feed-a' : 'feed-b',
+        feed_title: i < 70 ? 'Feed A' : 'Feed B',
+        hidden: true,
+        hide_reason: i < 65 ? 'manual_hide' : 'preference_model',
+        state_changed_at: now - i * 1000,
+      }));
+      const recoveryEnv = await bootOfflinePage({
+        pathname: '/recovery',
+        articles: recoveryArticles,
+      });
+
+      expect(recoveryEnv.status.textContent).toBe(
+        '115 cached actionable recovery stories',
+      );
+      expect(recoveryEnv.results.querySelectorAll('article').length).toBe(50);
+      const recShowMore = recoveryEnv.results.querySelector(
+        'button[data-action="show-more"]',
+      ) as HTMLButtonElement;
+      expect(recShowMore).toBeTruthy();
+      recShowMore.focus();
+      recShowMore.click();
+      expect(recoveryEnv.results.querySelectorAll('article').length).toBe(100);
+      expect(recoveryEnv.document.activeElement).toBe(
+        recoveryEnv.results.querySelector('button[data-action="show-more"]'),
+      );
+
+      // Changing feed filter resets visible page count to 50 immediately
+      const recoveryFeed = recoveryEnv.document.getElementById(
+        'recovery-feed',
+      ) as HTMLSelectElement;
+      const feedAOption = recoveryFeed.querySelector(
+        'option[value="feed-a"]',
+      ) as HTMLOptionElement;
+      feedAOption.selected = true;
+      recoveryFeed.dispatchEvent(new recoveryEnv.LinkedomEvent('change'));
+      expect(recoveryEnv.results.querySelectorAll('article').length).toBe(50);
+
+      // Expand again, then clicking a reason filter resets visible page count to 50
+      (
+        recoveryEnv.results.querySelector(
+          'button[data-action="show-more"]',
+        ) as HTMLButtonElement
+      ).click();
+      expect(recoveryEnv.results.querySelectorAll('article').length).toBe(70);
+      const manualBtn = recoveryEnv.document.querySelector(
+        '#recovery-reasons button[data-reason="manual_hide"]',
+      ) as HTMLButtonElement;
+      manualBtn.click();
+      expect(recoveryEnv.results.querySelectorAll('article').length).toBe(50);
+    });
+
+    it('debounces #query and #recovery-query input by 150ms and cancels pending timers on popstate and feed change', async () => {
+      const env = await bootOfflinePage({
+        pathname: '/search',
+        articles: [
+          { id: 'd-rust', title: 'Rust Compiler', published_at: Date.now() },
+          {
+            id: 'd-sqlite',
+            title: 'SQLite Engine',
+            published_at: Date.now() - 1000,
+          },
+        ],
+      });
+
+      env.query.focus();
+      vi.useFakeTimers();
+      try {
+        env.query.value = 'nomatch';
+        env.query.dispatchEvent(new env.LinkedomEvent('input'));
+        // Before 150ms elapses, previous render remains intact
+        vi.advanceTimersByTime(100);
+        expect(env.results.querySelectorAll('article').length).toBe(2);
+
+        // Rapid follow-up keystroke resets the 150ms timer
+        env.query.value = 'sqlite';
+        env.query.dispatchEvent(new env.LinkedomEvent('input'));
+        vi.advanceTimersByTime(100);
+        expect(env.results.querySelectorAll('article').length).toBe(2);
+
+        vi.advanceTimersByTime(50);
+        expect(
+          Array.from(env.results.querySelectorAll('article')).map((el) =>
+            el.getAttribute('data-article-id'),
+          ),
+        ).toEqual(['d-sqlite']);
+        expect(env.document.activeElement).toBe(env.query);
+
+        // Pending input debounce is cancelled when popstate fires
+        env.query.value = 'nomatch';
+        env.query.dispatchEvent(new env.LinkedomEvent('input'));
+        env.fakeLocation.search = '?q=rust';
+        env.fakeWindow.dispatch('popstate');
+        expect(
+          Array.from(env.results.querySelectorAll('article')).map((el) =>
+            el.getAttribute('data-article-id'),
+          ),
+        ).toEqual(['d-rust']);
+        vi.advanceTimersByTime(200);
+        expect(
+          Array.from(env.results.querySelectorAll('article')).map((el) =>
+            el.getAttribute('data-article-id'),
+          ),
+        ).toEqual(['d-rust']);
+      } finally {
+        vi.useRealTimers();
+      }
+
+      // Recovery: #recovery-feed change cancels pending #recovery-query debounce
+      const recEnv = await bootOfflinePage({
+        pathname: '/recovery',
+        articles: [
+          {
+            id: 'r-f1',
+            title: 'Alpha Hidden',
+            feed_id: 'f1',
+            feed_title: 'Feed 1',
+            hidden: true,
+            hide_reason: 'manual_hide',
+            state_changed_at: Date.now(),
+          },
+          {
+            id: 'r-f2',
+            title: 'Beta Hidden',
+            feed_id: 'f2',
+            feed_title: 'Feed 2',
+            hidden: true,
+            hide_reason: 'manual_hide',
+            state_changed_at: Date.now() - 1000,
+          },
+        ],
+      });
+      const recQuery = recEnv.document.getElementById(
+        'recovery-query',
+      ) as HTMLInputElement;
+      const recFeed = recEnv.document.getElementById(
+        'recovery-feed',
+      ) as HTMLSelectElement;
+
+      vi.useFakeTimers();
+      try {
+        recQuery.value = 'Beta';
+        recQuery.dispatchEvent(new recEnv.LinkedomEvent('input'));
+        // Before 150ms, both recovery stories are still rendered
+        vi.advanceTimersByTime(80);
+        expect(recEnv.results.querySelectorAll('article').length).toBe(2);
+
+        // Changing #recovery-feed applies immediately and cancels pending debounce timer
+        const feed2Option = recFeed.querySelector(
+          'option[value="f2"]',
+        ) as HTMLOptionElement;
+        feed2Option.selected = true;
+        recFeed.dispatchEvent(new recEnv.LinkedomEvent('change'));
+        expect(
+          Array.from(recEnv.results.querySelectorAll('article')).map((el) =>
+            el.getAttribute('data-article-id'),
+          ),
+        ).toEqual(['r-f2']);
+
+        // Advancing past original debounce window does not re-render stale state
+        vi.advanceTimersByTime(200);
+        expect(
+          Array.from(recEnv.results.querySelectorAll('article')).map((el) =>
+            el.getAttribute('data-article-id'),
+          ),
+        ).toEqual(['r-f2']);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('preserves identical DOM behavior for stream rendering, search, recovery, and outbox replay when minified with Oxc', async () => {
+      const rawSource = readFileSync(
+        resolve(root, 'static/offline.js'),
+        'utf8',
+      );
+      const minifiedResult = minifySync('offline.js', rawSource, {
+        module: false,
+        compress: true,
+        mangle: true,
+        sourcemap: false,
+      });
+      expect(minifiedResult.errors).toEqual([]);
+      const minifiedScript = minifiedResult.code;
+      expect(minifiedScript.length).toBeGreaterThan(0);
+
+      const sampleArticles: Array<Record<string, unknown>> = [
+        {
+          id: 'min-art-1',
+          feed_id: 'feed-sys',
+          feed_title: 'Systems Weekly',
+          title: 'Distributed Systems Deep Dive',
+          summary: 'Notes on consensus and replication.',
+          rank_score: 0.9,
+          published_at: 1_700_000_200,
+          is_read: 0,
+          is_saved: 0,
+        },
+        {
+          id: 'min-art-2',
+          feed_id: 'feed-sec',
+          feed_title: 'Security Dispatch',
+          title: 'Filtered Security Story',
+          summary: 'Hidden by user rules.',
+          rank_score: 0.4,
+          published_at: 1_700_000_100,
+          is_read: 0,
+          is_saved: 0,
+          hidden: true,
+          hidden_at: 1_700_000_150,
+          hide_reason: 'hidden',
+        },
+      ];
+
+      const runScenario = async (offlineScript: string) => {
+        const inboxEnv = await bootOfflinePage({
+          pathname: '/inbox',
+          onLine: false,
+          scope: 'alice',
+          articles: sampleArticles,
+          offlineScript,
+        });
+        const inboxLinks = Array.from(
+          inboxEnv.results.querySelectorAll('a[href^="/articles/"]'),
+        ).map((link) => link.textContent?.trim());
+
+        const searchEnv = await bootOfflinePage({
+          pathname: '/search',
+          search: '?q=consensus',
+          onLine: false,
+          scope: 'alice',
+          articles: sampleArticles,
+          offlineScript,
+        });
+        const searchLinks = Array.from(
+          searchEnv.results.querySelectorAll('a[href^="/articles/"]'),
+        ).map((link) => link.textContent?.trim());
+
+        const recoveryEnv = await bootOfflinePage({
+          pathname: '/recovery',
+          onLine: false,
+          scope: 'alice',
+          articles: sampleArticles,
+          offlineScript,
+        });
+        const recoveryLinks = Array.from(
+          recoveryEnv.results.querySelectorAll('a[href^="/articles/"]'),
+        ).map((link) => link.textContent?.trim());
+
+        const replayedUrls: string[] = [];
+        const replayEnv = await bootOfflinePage({
+          pathname: '/',
+          onLine: false,
+          scope: 'alice',
+          cookie: 'feed-me-maybe-csrf=tok-1',
+          withServiceWorker: false,
+          fetchImpl: vi.fn<typeof fetch>(async (input) => {
+            replayedUrls.push(String(input));
+            return Response.json({ ok: true });
+          }),
+          articles: sampleArticles,
+          offlineScript,
+        });
+        const saveButton = replayEnv.results.querySelector(
+          'button[data-action="save"]',
+        ) as HTMLButtonElement;
+        saveButton.click();
+        await replayEnv.flush();
+        const queuedCount = replayEnv.outboxStore.size;
+        replayEnv.setOnline(true);
+        await vi.waitFor(() => {
+          expect(replayEnv.outboxStore.size).toBe(0);
+        });
+
+        return {
+          inboxHeading: inboxEnv.heading.textContent,
+          inboxLinks,
+          searchLinks,
+          recoveryLinks,
+          queuedCount,
+          replayedUrls,
+          replayStatus: replayEnv.status.textContent,
+        };
+      };
+
+      const rawOutcome = await runScenario(rawSource);
+      const minifiedOutcome = await runScenario(minifiedScript);
+
+      expect(minifiedOutcome).toEqual(rawOutcome);
+      expect(minifiedOutcome.inboxLinks).toEqual([
+        'Distributed Systems Deep Dive',
+      ]);
+      expect(minifiedOutcome.searchLinks).toEqual([
+        'Distributed Systems Deep Dive',
+      ]);
+      expect(minifiedOutcome.recoveryLinks).toEqual([
+        'Filtered Security Story',
+      ]);
+      expect(minifiedOutcome.queuedCount).toBe(1);
+      expect(minifiedOutcome.replayedUrls).toEqual(['/api/interactions']);
+      expect(minifiedOutcome.replayStatus).toContain(
+        '1 offline action synced.',
+      );
     });
 
     it('replays reading_checkpoint with valid checkpoint fields, preserves checkpoints across Like/Unlike/Boost, and filters /saved?inProgress=1 in static/offline.js', async () => {
@@ -6000,8 +6854,8 @@ describe('offline PWA contract', () => {
         ),
       ).toEqual([
         'Older High Ranked Story',
-        'Read Latest Story',
         'Newer Chronological Story',
+        'Read Latest Story',
       ]);
     });
 

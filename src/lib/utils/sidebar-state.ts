@@ -51,7 +51,7 @@ export type SidebarFeedGroup<T extends SidebarFeedItem = SidebarFeedItem> = {
 const BROWSE_SOURCES_OPEN_KEY = 'feed-me-maybe:sidebar-browse-open';
 const OPEN_CATEGORIES_KEY = 'feed-me-maybe:sidebar-open-categories';
 const SIDEBAR_UNREAD_ONLY_KEY = 'feed-me-maybe:sidebar-unread-only';
-export const SESSION_ARTICLE_SORT_KEY = 'feed-me-maybe:session-article-sort';
+const SESSION_ARTICLE_SORT_KEY = 'feed-me-maybe:session-article-sort';
 
 export const SIDEBAR_STATE_CHANGE_EVENT = 'feed-me-maybe:sidebar-state-change';
 export const FEED_STATE_SYNC_EVENT = 'feed-me-maybe:feed-state-sync';
@@ -274,7 +274,7 @@ export function setSessionArticleSort(sort: ArticleStreamSort | null): void {
   }
 }
 
-export function isFeedStreamPathname(pathname: string): boolean {
+function isFeedStreamPathname(pathname: string): boolean {
   if (!pathname.startsWith('/feeds/')) return false;
   const segment = pathname.slice('/feeds/'.length).split('/')[0] || '';
   return segment.length > 0;

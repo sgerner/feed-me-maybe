@@ -1,13 +1,16 @@
 <script lang="ts">
+  import { tick } from 'svelte';
   import { goto, refreshAll } from '$app/navigation';
   import { page as pageStore } from '$app/state';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import SpinnerButton from '#lib/components/SpinnerButton.svelte';
   import {
     ARTICLE_SORT_OPTIONS,
     type ArticleSort,
     type FeedFilter,
   } from '#lib/constants/article-sort.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
+  import { createFocusGuard, handoffFocus } from '#lib/utils/focus.ts';
 
   let {
     sort,
@@ -61,6 +64,8 @@
   let optimisticSavedSort = $state<ArticleSort | null>(null);
   let optimisticSavedFeedFilter = $state<FeedFilter | null>(null);
   let savingDefault = $state(false);
+  let sortTabsEl = $state<HTMLDivElement | null>(null);
+  let saveDefaultButtonEl = $state<HTMLButtonElement | null>(null);
 
   $effect(() => {
     void serverDefaultSort;
@@ -104,6 +109,7 @@
 
   async function saveStreamDefaults() {
     if (savingDefault) return;
+    const focusGuard = createFocusGuard(() => saveDefaultButtonEl);
     savingDefault = true;
     const nextSort = sort;
     const nextFeedFilter = feedFilter ?? effectiveDefaultFeedFilter;
@@ -151,6 +157,19 @@
         );
       }
       addToast('Saved as default', 'success');
+      if (!showSaveDefaultButton) {
+        await handoffFocus(
+          [
+            () =>
+              sortTabsEl?.querySelector<HTMLButtonElement>(
+                'button[aria-pressed="true"]',
+              ) ?? null,
+            () =>
+              sortTabsEl?.querySelector<HTMLButtonElement>('button') ?? null,
+          ],
+          { flush: tick, guard: focusGuard },
+        );
+      }
       try {
         await refreshAll();
       } catch {
@@ -164,7 +183,12 @@
   }
 </script>
 
-<div class="feed-sort-tabs" role="group" aria-label={ariaLabel}>
+<div
+  bind:this={sortTabsEl}
+  class="feed-sort-tabs"
+  role="group"
+  aria-label={ariaLabel}
+>
   {#each ARTICLE_SORT_OPTIONS as option (option.value)}
     <button
       type="button"
@@ -178,13 +202,14 @@
   {/each}
 </div>
 {#if showSaveDefaultButton}
-  <button
-    type="button"
+  <SpinnerButton
+    bind:buttonEl={saveDefaultButtonEl}
     data-save-stream-default
-    class="btn preset-tonal inline-flex min-h-9 items-center gap-1.5 px-2.5 text-xs"
-    disabled={savingDefault}
+    baseClass="btn preset-tonal inline-flex min-h-9 items-center gap-1.5 px-2.5 text-xs"
+    spinnerClass="h-3.5 w-3.5 animate-spin"
+    busy={savingDefault}
+    label="Save as default"
+    busyLabel="Saving…"
     onclick={() => void saveStreamDefaults()}
-  >
-    {savingDefault ? 'Saving…' : 'Save as default'}
-  </button>
+  />
 {/if}

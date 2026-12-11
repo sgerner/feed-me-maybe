@@ -248,11 +248,13 @@ describe('FeedSubscriptionForm DOM behavior', () => {
     );
     expect(checkboxes.every((box) => box.disabled && !box.checked)).toBe(true);
 
-    const submitBtn = env.container.querySelector(
-      'button[type="submit"]',
-    ) as HTMLButtonElement;
-    expect(submitBtn.hasAttribute('disabled')).toBe(false);
-    expect(submitBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(env.container.querySelector('button[type="submit"]')).toBeNull();
+    expect(env.document.getElementById('modal-feed-title')).toBeNull();
+    expect(env.document.getElementById('modal-feed-category')).toBeNull();
+    expect(env.document.getElementById('modal-feed-open-mode')).toBeNull();
+    expect(
+      env.document.getElementById('modal-feed-extraction-toggle'),
+    ).toBeNull();
     expect(env.container.textContent).toContain('already subscribed to every');
 
     const buttons = Array.from(
@@ -1362,5 +1364,217 @@ describe('FeedSubscriptionForm DOM behavior', () => {
       ).find((b) => b.textContent?.trim() === 'Resume');
       expect(remainingResume).toBeUndefined();
     });
+  });
+
+  it('hides proxy switch and PROXY_BASE_URL copy when proxyAvailable is false', () => {
+    mounted = mount(FeedSubscriptionForm, {
+      target: env.container,
+      props: {
+        idPrefix: 'no-proxy-feed',
+        proxyAvailable: false,
+      },
+    });
+    flushSync();
+
+    expect(env.document.getElementById('no-proxy-feed-use-proxy')).toBeNull();
+    expect(env.container.textContent).not.toContain('Fetch through proxy');
+    expect(env.container.textContent).not.toContain('PROXY_BASE_URL');
+  });
+
+  it('collapses secondary fields under Advanced options in compact mode, shows Configured badge, and auto-expands on 401/403 and invalid CSS selector errors', async () => {
+    csrfMocks.fetchWithCsrf
+      .mockResolvedValueOnce(
+        Response.json(
+          {
+            error: 'HTTP 401 Unauthorized',
+            field: 'url',
+            httpStatus: 401,
+          },
+          { status: 422 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          requestedUrl: 'https://compact.example.com/feed.xml',
+          sourceType: 'rss',
+          candidates: [
+            makePreviewCandidate({
+              url: 'https://compact.example.com/feed.xml',
+              title: 'Compact Feed',
+              alreadySubscribed: false,
+            }),
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json(
+          {
+            error: 'Invalid CSS selector syntax',
+            field: 'css_selector',
+          },
+          { status: 400 },
+        ),
+      );
+
+    mounted = mount(FeedSubscriptionForm, {
+      target: env.container,
+      props: {
+        idPrefix: 'compact-feed',
+        compact: true,
+        proxyAvailable: false,
+      },
+    });
+    flushSync();
+
+    // Compact mode renders Feed URL, concise helper copy, collapsed Advanced options, and Preview feed
+    const urlInput = env.document.getElementById(
+      'compact-feed-url',
+    ) as HTMLInputElement;
+    expect(urlInput).toBeTruthy();
+    expect(
+      env.document
+        .getElementById('compact-feed-url-help')
+        ?.textContent?.replace(/\s+/g, ' ')
+        .trim(),
+    ).toContain(
+      'Works with RSS, Atom, JSON Feed, websites, YouTube, Reddit, or Mastodon.',
+    );
+
+    const advancedToggle = env.document.getElementById(
+      'compact-feed-advanced-toggle',
+    ) as HTMLButtonElement;
+    expect(advancedToggle).toBeTruthy();
+    expect(advancedToggle.getAttribute('aria-expanded')).toBe('false');
+    expect(advancedToggle.textContent).not.toContain('Configured');
+    expect(env.document.getElementById('compact-feed-title')).toBeNull();
+    expect(env.document.getElementById('compact-feed-category')).toBeNull();
+    expect(env.document.getElementById('compact-feed-open-mode')).toBeNull();
+    expect(
+      env.document.getElementById('compact-feed-extraction-toggle'),
+    ).toBeNull();
+
+    // Expanding Advanced options reveals secondary fields (still hiding unavailable proxy switch)
+    advancedToggle.click();
+    flushSync();
+    expect(advancedToggle.getAttribute('aria-expanded')).toBe('true');
+    const categoryInput = env.document.getElementById(
+      'compact-feed-category',
+    ) as HTMLInputElement;
+    expect(categoryInput).toBeTruthy();
+    expect(env.document.getElementById('compact-feed-use-proxy')).toBeNull();
+    expect(env.container.textContent).not.toContain('PROXY_BASE_URL');
+
+    setInputValue(categoryInput, 'Engineering');
+    flushSync();
+    expect(advancedToggle.textContent).toContain('Configured');
+
+    // Collapse Advanced options before triggering 401 auth challenge
+    advancedToggle.click();
+    flushSync();
+    expect(advancedToggle.getAttribute('aria-expanded')).toBe('false');
+    expect(advancedToggle.textContent).toContain('Configured');
+
+    setInputValue(urlInput, 'https://compact.example.com/feed.xml');
+    flushSync();
+
+    const form = env.container.querySelector('form') as HTMLFormElement;
+    const submitBtn = env.document.getElementById(
+      'compact-feed-submit',
+    ) as HTMLButtonElement;
+    submitBtn.focus();
+    form.dispatchEvent(
+      new Event('submit', { bubbles: true, cancelable: true }),
+    );
+
+    // 401 error auto-expands Advanced options + Authentication & headers and focuses username
+    await vi.waitFor(() => {
+      flushSync();
+      expect(advancedToggle.getAttribute('aria-expanded')).toBe('true');
+      const usernameInput = env.document.getElementById(
+        'compact-feed-auth-username',
+      ) as HTMLInputElement | null;
+      expect(usernameInput).toBeTruthy();
+      expect(env.document.activeElement).toBe(usernameInput);
+    });
+
+    // Configure an invalid CSS selector, collapse Advanced options, preview, then submit
+    const extractionToggle = env.document.getElementById(
+      'compact-feed-extraction-toggle',
+    ) as HTMLButtonElement;
+    extractionToggle.click();
+    flushSync();
+    const cssInput = env.document.getElementById(
+      'compact-feed-css-selector',
+    ) as HTMLInputElement;
+    setInputValue(cssInput, 'article [broken');
+    flushSync();
+
+    extractionToggle.click();
+    advancedToggle.click();
+    flushSync();
+    expect(advancedToggle.getAttribute('aria-expanded')).toBe('false');
+
+    submitBtn.focus();
+    form.dispatchEvent(
+      new Event('submit', { bubbles: true, cancelable: true }),
+    );
+    await vi.waitFor(() => {
+      flushSync();
+      expect(env.container.textContent).toContain('Feed preview');
+    });
+    await tick();
+    flushSync();
+
+    // Confirm triggers 400 css_selector error -> auto-expands Advanced options + Full-text extraction and focuses css selector
+    submitBtn.focus();
+    form.dispatchEvent(
+      new Event('submit', { bubbles: true, cancelable: true }),
+    );
+    await vi.waitFor(() => {
+      flushSync();
+      expect(advancedToggle.getAttribute('aria-expanded')).toBe('true');
+      const reopenedCssInput = env.document.getElementById(
+        'compact-feed-css-selector',
+      ) as HTMLInputElement | null;
+      expect(reopenedCssInput).toBeTruthy();
+      expect(reopenedCssInput?.getAttribute('aria-invalid')).toBe('true');
+      expect(env.document.activeElement).toBe(reopenedCssInput);
+    });
+  });
+
+  it('hides configuration fields, Advanced options, Add another checkbox, and disabled submit button for single already-subscribed candidate', async () => {
+    mounted = mount(FeedSubscriptionForm, {
+      target: env.container,
+      props: {
+        idPrefix: 'already-sub-feed',
+        compact: true,
+        allowAddAnother: true,
+        initialPreviewUrl: 'https://subscribed.example.com/feed.xml',
+        initialPreviewCandidates: [
+          makePreviewCandidate({
+            url: 'https://subscribed.example.com/feed.xml',
+            title: 'Already Subscribed Feed',
+            alreadySubscribed: true,
+            feedId: 'feed-existing-1',
+            enabled: false,
+          }),
+        ],
+      },
+    });
+    flushSync();
+
+    expect(
+      env.document.getElementById('already-sub-feed-advanced-toggle'),
+    ).toBeNull();
+    expect(env.document.getElementById('already-sub-feed-title')).toBeNull();
+    expect(env.document.getElementById('already-sub-feed-category')).toBeNull();
+    expect(
+      env.document.getElementById('already-sub-feed-add-another'),
+    ).toBeNull();
+    expect(env.document.getElementById('already-sub-feed-submit')).toBeNull();
+    expect(env.container.textContent).not.toContain('Already subscribed');
+    expect(env.container.textContent).toContain('Open feed');
+    expect(env.container.textContent).toContain('Resume');
+    expect(env.container.textContent).toContain('Change URL');
   });
 });

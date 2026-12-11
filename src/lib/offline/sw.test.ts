@@ -122,9 +122,36 @@ vi.mock('./db', async (importOriginal) => {
     normalizeOfflineScope: (scope: string) => scope.trim(),
     scopedKey: (scope: string, id: string) => `${scope}\u0000${id}`,
     getMetaValue: vi.fn(async (key: string) => workerMocks.meta.get(key)),
+    getMetaValues: vi.fn(
+      async (keys: readonly string[]) =>
+        new Map(keys.map((key) => [key, workerMocks.meta.get(key)])),
+    ),
     putMetaValue: vi.fn(async (key: string, value: string | number) => {
       workerMocks.meta.set(key, value);
     }),
+    putMetaValues: vi.fn(
+      async (entries: ReadonlyArray<readonly [string, string | number]>) => {
+        for (const [key, value] of entries) workerMocks.meta.set(key, value);
+      },
+    ),
+    updateMetaValues: vi.fn(
+      async <T>(
+        readKeys: readonly string[],
+        compute: (values: ReadonlyMap<string, string | number | undefined>) => {
+          writes?: ReadonlyArray<readonly [string, string | number]>;
+          result: T;
+        },
+      ) => {
+        const snapshot = new Map(
+          readKeys.map((key) => [key, workerMocks.meta.get(key)]),
+        );
+        const { writes, result } = compute(snapshot);
+        if (writes) {
+          for (const [key, value] of writes) workerMocks.meta.set(key, value);
+        }
+        return result;
+      },
+    ),
     clearOfflineStores: vi.fn(async () => {
       workerMocks.meta.clear();
       for (const store of workerMocks.stores.values()) store.clear();
@@ -879,7 +906,6 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
       archiveFailed: true,
       markedReadOnOpen: false,
       crawlStatus: 'idle',
-      readingCheckpoint: null,
       offlineFallback: true,
     });
 
@@ -1024,58 +1050,93 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
     expect(recoverySkipJson.nodes[1]).toEqual({ type: 'skip' });
   });
 
-  it('preserves reading checkpoint fields, ai_summary, archive_url, and readingCheckpoint on offline /articles/[id]/__data.json', async () => {
-    const checkpointArticle: OfflineArticle = {
-      id: 'art-checkpoint-1',
-      url: 'https://example.com/long-read',
-      title: 'Long Offline Essay',
-      content: '<h2 id="sec-2">Deep Dive</h2><p>Body text</p>',
+  it('preserves cached reading checkpoint columns, ai_summary, archive_url, and readingCheckpoint node on /articles/[id]/__data.json', async () => {
+    const cachedWithCheckpoint: OfflineArticle = {
+      id: 'art-checkpoint',
+      url: 'https://example.com/art-checkpoint',
+      title: 'Longform Checkpoint Story',
+      content: '<p>Full body</p>',
+      body_origin: 'crawled',
+      feed_id: 'feed-1',
+      feed_title: 'Systems Weekly',
+      read: false,
       saved: true,
-      read: true,
+      hidden: false,
+      hide_reason: null,
+      thumbs_up: false,
+      thumbs_down: false,
       ai_summary: 'Concise AI summary of the essay.',
       archive_url: 'https://archive.today/example-long-read',
-      reading_progress_ratio: 0.48,
-      reading_checkpoint_heading_id: 'sec-2',
-      reading_checkpoint_heading_text: 'Deep Dive',
-      reading_checkpoint_updated_at: 1_700_000_500_000,
+      reading_progress_ratio: 0.6345,
+      reading_checkpoint_heading_id: 'deep-dive',
+      reading_checkpoint_heading_text: 'Deep dive',
+      reading_checkpoint_updated_at: 1700001234567,
     };
 
     const response = buildOfflineSvelteKitDataResponse(
       new URL(
-        'https://reader.example.com/articles/art-checkpoint-1/__data.json?x-sveltekit-invalidated=01',
+        'https://reader.example.com/articles/art-checkpoint/__data.json?from=%2Fsaved&x-sveltekit-invalidated=01',
       ),
       {
         scope: 'admin',
-        cachedArticle: checkpointArticle,
+        cachedArticle: cachedWithCheckpoint,
       },
     );
     expect(response).not.toBeNull();
     const payload = (await response!.json()) as {
       nodes: Array<{ type: string; data?: unknown[] } | null>;
     };
-    expect(devalue.unflatten(payload.nodes[1]!.data!)).toEqual({
-      article: expect.objectContaining({
-        id: 'art-checkpoint-1',
-        ai_summary: 'Concise AI summary of the essay.',
-        archive_url: 'https://archive.today/example-long-read',
-        reading_progress_ratio: 0.48,
-        reading_checkpoint_heading_id: 'sec-2',
-        reading_checkpoint_heading_text: 'Deep Dive',
-        reading_checkpoint_updated_at: 1_700_000_500_000,
-      }),
-      effectiveMode: 'app',
-      neighbors: { previous: null, next: null },
-      returnPath: '/',
-      archiveFailed: false,
-      markedReadOnOpen: false,
-      crawlStatus: 'idle',
-      readingCheckpoint: {
-        ratio: 0.48,
-        headingId: 'sec-2',
-        headingText: 'Deep Dive',
-        updatedAt: 1_700_000_500_000,
-      },
-      offlineFallback: true,
+    const pageData = devalue.unflatten(payload.nodes[1]!.data!) as Record<
+      string,
+      unknown
+    >;
+
+    expect(pageData.article).toMatchObject({
+      id: 'art-checkpoint',
+      ai_summary: 'Concise AI summary of the essay.',
+      archive_url: 'https://archive.today/example-long-read',
+      reading_progress_ratio: 0.6345,
+      reading_checkpoint_heading_id: 'deep-dive',
+      reading_checkpoint_heading_text: 'Deep dive',
+      reading_checkpoint_updated_at: 1700001234567,
     });
+    expect(pageData.readingCheckpoint).toEqual({
+      ratio: 0.6345,
+      headingId: 'deep-dive',
+      headingText: 'Deep dive',
+      updatedAt: 1700001234567,
+    });
+
+    // Without a finite reading_progress_ratio, checkpoint columns are null and readingCheckpoint is omitted
+    const withoutCheckpointResponse = buildOfflineSvelteKitDataResponse(
+      new URL(
+        'https://reader.example.com/articles/art-no-cp/__data.json?x-sveltekit-invalidated=01',
+      ),
+      {
+        scope: 'admin',
+        cachedArticle: {
+          ...cachedWithCheckpoint,
+          id: 'art-no-cp',
+          reading_progress_ratio: null,
+          reading_checkpoint_heading_id: null,
+          reading_checkpoint_heading_text: null,
+          reading_checkpoint_updated_at: null,
+        },
+      },
+    );
+    const withoutCheckpointPayload =
+      (await withoutCheckpointResponse!.json()) as {
+        nodes: Array<{ type: string; data?: unknown[] } | null>;
+      };
+    const withoutCheckpointData = devalue.unflatten(
+      withoutCheckpointPayload.nodes[1]!.data!,
+    ) as Record<string, unknown>;
+    expect(withoutCheckpointData.article).toMatchObject({
+      reading_progress_ratio: null,
+      reading_checkpoint_heading_id: null,
+      reading_checkpoint_heading_text: null,
+      reading_checkpoint_updated_at: null,
+    });
+    expect('readingCheckpoint' in withoutCheckpointData).toBe(false);
   });
 });

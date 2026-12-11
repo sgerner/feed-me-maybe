@@ -1064,6 +1064,273 @@ describe('/search +page.svelte fallback, live updates, pin toggle, and undo dele
     expect(firstAnchor).not.toBeNull();
     expect(env.document.activeElement).toBe(firstAnchor);
   });
+
+  it('supports custom date pickers, blocks invalid from > to ranges with an alert, and resets filters while preserving search terms', async () => {
+    fetchMock.mockImplementation(async () =>
+      jsonResponse({
+        articles: [],
+        total: 0,
+        nextCursor: null,
+        sort: 'recent',
+      }),
+    );
+
+    mounted = mount(SearchPage, { target: mainEl });
+    await flushAsync();
+
+    const searchInput =
+      mainEl.querySelector<HTMLInputElement>('#search-query')!;
+    setInputValue(searchInput, 'sveltekit is:unread');
+    await flushAsync();
+
+    const dateSelect = mainEl.querySelector<HTMLSelectElement>(
+      '#search-date-select',
+    )!;
+    expect(
+      [...dateSelect.querySelectorAll('option')].map((o) => o.value),
+    ).toContain('custom');
+
+    // Select Custom range -> reveals From and To date inputs without firing search yet
+    dateSelect.value = 'custom';
+    dateSelect.dispatchEvent(new env.window.Event('change', { bubbles: true }));
+    await flushAsync();
+
+    const fromInput =
+      mainEl.querySelector<HTMLInputElement>('#search-date-from')!;
+    const toInput = mainEl.querySelector<HTMLInputElement>('#search-date-to')!;
+    expect(fromInput).not.toBeNull();
+    expect(toInput).not.toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // Set valid From date -> updates query and runs search
+    fromInput.value = '2026-11-01';
+    fromInput.dispatchEvent(new env.window.Event('change', { bubbles: true }));
+    await flushAsync();
+
+    expect(searchInput.value).toBe('sveltekit is:unread after:2026-11-01');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Set invalid To date (from > to) -> blocks search and renders role="alert"
+    fetchMock.mockClear();
+    toInput.value = '2026-10-15';
+    toInput.dispatchEvent(new env.window.Event('change', { bubbles: true }));
+    await flushAsync();
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(searchInput.value).toBe('sveltekit is:unread after:2026-11-01');
+    const alert = mainEl.querySelector(
+      '[data-search-custom-range] [role="alert"]',
+    );
+    expect(alert?.textContent).toContain(
+      'Start date must be on or before end date.',
+    );
+
+    // Fix To date -> clears alert, updates query, and runs search
+    toInput.value = '2026-12-01';
+    toInput.dispatchEvent(new env.window.Event('change', { bubbles: true }));
+    await flushAsync();
+
+    expect(
+      mainEl.querySelector('[data-search-custom-range] [role="alert"]'),
+    ).toBeNull();
+    expect(searchInput.value).toBe(
+      'sveltekit is:unread after:2026-11-01 before:2026-12-01',
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Click Reset filters -> removes filter operators while keeping plain term and re-runs search
+    fetchMock.mockClear();
+    const resetBtn = mainEl.querySelector<HTMLButtonElement>(
+      '[data-reset-search-filters]',
+    )!;
+    expect(resetBtn).not.toBeNull();
+    resetBtn.click();
+    await flushAsync();
+
+    expect(searchInput.value).toBe('sveltekit');
+    expect(mainEl.querySelector('#search-date-from')).toBeNull();
+    expect(mainEl.querySelector('[data-reset-search-filters]')).toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(String(fetchMock.mock.calls[0]?.[0])).toContain('q=sveltekit');
+
+    // Filter-only query reset clears results without firing a new search
+    setInputValue(searchInput, 'is:saved after:7d');
+    await flushAsync();
+    fetchMock.mockClear();
+    const resetFilterOnlyBtn = mainEl.querySelector<HTMLButtonElement>(
+      '[data-reset-search-filters]',
+    )!;
+    expect(resetFilterOnlyBtn).not.toBeNull();
+    resetFilterOnlyBtn.click();
+    await flushAsync();
+
+    expect(searchInput.value).toBe('');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('persists, replays, removes, and clears recent searches and responds to private-data clearing', async () => {
+    fetchMock.mockImplementation(async () =>
+      jsonResponse({
+        articles: [
+          {
+            id: 'a-1',
+            title: 'Rust Async Runtime',
+            url: 'https://example.com/rust-async',
+            feed_id: 'f1',
+            feed_title: 'Systems Daily',
+            published_at: Date.now(),
+          },
+        ],
+        total: 1,
+        nextCursor: null,
+        sort: 'relevance',
+      }),
+    );
+
+    mounted = mount(SearchPage, { target: mainEl });
+    await flushAsync();
+
+    const searchInput =
+      mainEl.querySelector<HTMLInputElement>('#search-query')!;
+    const form = searchInput.closest('form')!;
+
+    // Execute two searches
+    setInputValue(searchInput, 'rust async');
+    form.dispatchEvent(
+      new env.window.Event('submit', { bubbles: true, cancelable: true }),
+    );
+    await flushAsync();
+
+    setInputValue(searchInput, 'is:saved after:7d');
+    form.dispatchEvent(
+      new env.window.Event('submit', { bubbles: true, cancelable: true }),
+    );
+    await flushAsync();
+
+    // Verify deduplicated localStorage persistence under user scope
+    const stored = JSON.parse(
+      localStorage.getItem('feed-me-maybe:recent-searches:reader') || '[]',
+    ) as string[];
+    expect(stored).toEqual(['is:saved after:7d', 'rust async']);
+
+    // Focus search input -> Recent row appears above #search-operator-suggestions
+    searchInput.dispatchEvent(new env.window.Event('focus'));
+    await flushAsync();
+
+    const recentRow = mainEl.querySelector('[data-recent-searches]');
+    expect(recentRow).not.toBeNull();
+    expect(recentRow?.textContent).toContain('Recent:');
+    expect(recentRow?.textContent).toContain('is:saved after:7d');
+    expect(recentRow?.textContent).toContain('rust async');
+
+    // Replay a recent chip
+    fetchMock.mockClear();
+    const replayBtn = [...recentRow!.querySelectorAll('button')].find(
+      (btn) => btn.textContent?.trim() === 'rust async',
+    )!;
+    replayBtn.click();
+    await flushAsync();
+
+    expect(searchInput.value).toBe('rust async');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Re-focus and remove a single recent chip
+    searchInput.dispatchEvent(new env.window.Event('focus'));
+    await flushAsync();
+
+    const removeBtn = mainEl.querySelector<HTMLButtonElement>(
+      'button[aria-label="Remove recent search is:saved after:7d"]',
+    )!;
+    expect(removeBtn).not.toBeNull();
+    removeBtn.click();
+    await flushAsync();
+
+    expect(
+      JSON.parse(
+        localStorage.getItem('feed-me-maybe:recent-searches:reader') || '[]',
+      ),
+    ).toEqual(['rust async']);
+
+    // Clear all button removes remaining recent searches
+    const clearBtn = mainEl.querySelector<HTMLButtonElement>(
+      '[data-clear-recent-searches]',
+    )!;
+    expect(clearBtn).not.toBeNull();
+    clearBtn.click();
+    await flushAsync();
+
+    expect(
+      localStorage.getItem('feed-me-maybe:recent-searches:reader'),
+    ).toBeNull();
+    expect(mainEl.querySelector('[data-recent-searches]')).toBeNull();
+
+    // Re-record a search then verify OFFLINE_PRIVATE_DATA_CLEARED_EVENT wipes it
+    setInputValue(searchInput, 'domain:lwn.net');
+    form.dispatchEvent(
+      new env.window.Event('submit', { bubbles: true, cancelable: true }),
+    );
+    await flushAsync();
+    expect(
+      JSON.parse(
+        localStorage.getItem('feed-me-maybe:recent-searches:reader') || '[]',
+      ),
+    ).toEqual(['domain:lwn.net']);
+
+    env.window.dispatchEvent(
+      new env.window.CustomEvent(
+        offlineMocks.OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
+      ),
+    );
+    await flushAsync();
+
+    expect(
+      localStorage.getItem('feed-me-maybe:recent-searches:reader'),
+    ).toBeNull();
+    expect(mainEl.querySelector('[data-recent-searches]')).toBeNull();
+  });
+
+  it('degrades gracefully when localStorage throws during search', async () => {
+    vi.stubGlobal('localStorage', {
+      length: 0,
+      clear() {
+        throw new Error('QuotaExceededError');
+      },
+      getItem() {
+        throw new Error('SecurityError');
+      },
+      key() {
+        return null;
+      },
+      removeItem() {
+        throw new Error('SecurityError');
+      },
+      setItem() {
+        throw new Error('QuotaExceededError');
+      },
+    });
+    fetchMock.mockImplementation(async () =>
+      jsonResponse({
+        articles: [],
+        total: 0,
+        nextCursor: null,
+        sort: 'recent',
+      }),
+    );
+
+    mounted = mount(SearchPage, { target: mainEl });
+    await flushAsync();
+
+    const searchInput =
+      mainEl.querySelector<HTMLInputElement>('#search-query')!;
+    const form = searchInput.closest('form')!;
+    setInputValue(searchInput, 'sveltekit');
+    form.dispatchEvent(
+      new env.window.Event('submit', { bubbles: true, cancelable: true }),
+    );
+    await flushAsync();
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
 });
 
 interface Deferred<T> {
@@ -1999,5 +2266,128 @@ describe('/search +page.svelte combobox semantics and loading focus preservation
         value: prevOnLine,
       });
     }
+  });
+
+  it('reloads active search results and refreshes counts when archiving and undoing a preference chip', async () => {
+    const firstHiddenArticle = {
+      ...makeSearchArticle({
+        id: 'art-hidden-search-sync-1',
+        feedId: 'feed-alpha',
+        feedTitle: 'Alpha Tech',
+        title: 'First Auto-Hidden Story',
+      }),
+      hidden: 1,
+      hideReason: 'preference_model',
+      matchedFeatures: [
+        {
+          id: 'pref-crypto',
+          type: 'topic',
+          label: 'topic:crypto',
+          contribution: -1.4,
+          active: true,
+        },
+      ],
+    };
+    const secondHiddenArticle = {
+      ...makeSearchArticle({
+        id: 'art-hidden-search-sync-2',
+        feedId: 'feed-alpha',
+        feedTitle: 'Alpha Tech',
+        title: 'Second Auto-Hidden Story',
+      }),
+      hidden: 1,
+      hideReason: 'preference_model',
+      matchedFeatures: [
+        {
+          id: 'pref-sponsored',
+          type: 'phrase',
+          label: 'phrase:sponsored',
+          contribution: -1.1,
+          active: true,
+        },
+      ],
+    };
+
+    let currentArticles = [firstHiddenArticle, secondHiddenArticle];
+    let searchFetchCount = 0;
+
+    const ctx = await mountSearchPage({
+      initialUrl: 'http://localhost/search?q=is%3Ahidden',
+      onSearchFetch: () => {
+        searchFetchCount += 1;
+        return Response.json({
+          articles: currentArticles,
+          total: currentArticles.length,
+          nextCursor: null,
+          sort: 'relevance',
+        });
+      },
+    });
+    const { document, flushUi } = ctx;
+    await flushUi();
+
+    expect(searchFetchCount).toBe(1);
+    expect(
+      document.querySelector('[data-article-id="art-hidden-search-sync-1"]'),
+    ).not.toBeNull();
+    expect(
+      document.querySelector('[data-article-id="art-hidden-search-sync-2"]'),
+    ).not.toBeNull();
+    expect(document.body.textContent).toContain('2 matches');
+
+    navMocks.invalidate.mockClear();
+    csrfMocks.fetchWithCsrf.mockImplementationOnce(async () => {
+      currentArticles = [secondHiddenArticle];
+      return new Response(JSON.stringify({ success: true, restoredCount: 1 }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+
+    const archiveBtn = document.querySelector<HTMLButtonElement>(
+      '[data-article-id="art-hidden-search-sync-1"] [data-pref-id="pref-crypto"] button',
+    );
+    expect(archiveBtn).not.toBeNull();
+    archiveBtn!.focus();
+    archiveBtn!.click();
+    await flushUi();
+
+    expect(navMocks.invalidate).toHaveBeenCalledWith('app:reader-counts');
+    expect(searchFetchCount).toBe(2);
+    expect(
+      document.querySelector('[data-article-id="art-hidden-search-sync-1"]'),
+    ).toBeNull();
+    expect(
+      document.querySelector('[data-article-id="art-hidden-search-sync-2"]'),
+    ).not.toBeNull();
+    expect(document.body.textContent).toContain('1 match');
+    expect(document.activeElement).not.toBe(document.body);
+
+    const undoToast = getToasts().find(
+      (toast) => toast.action?.label === 'Undo',
+    );
+    expect(undoToast?.action?.run).toBeTypeOf('function');
+
+    navMocks.invalidate.mockClear();
+    csrfMocks.fetchWithCsrf.mockImplementationOnce(async () => {
+      currentArticles = [firstHiddenArticle, secondHiddenArticle];
+      return new Response(JSON.stringify({ success: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+
+    await undoToast!.action!.run();
+    await flushUi();
+
+    expect(navMocks.invalidate).toHaveBeenCalledWith('app:reader-counts');
+    expect(searchFetchCount).toBe(3);
+    expect(
+      document.querySelector('[data-article-id="art-hidden-search-sync-1"]'),
+    ).not.toBeNull();
+    expect(
+      document.querySelector('[data-article-id="art-hidden-search-sync-2"]'),
+    ).not.toBeNull();
+    expect(document.body.textContent).toContain('2 matches');
   });
 });
