@@ -1755,7 +1755,7 @@ describe('fetchRedditSource', () => {
     }
   });
 
-  it('preserves empty HTTP 200 RSS result across JSON fallback failures and skips RSS conditional headers on JSON probe', async () => {
+  it('preserves empty HTTP 200 RSS result across JSON fallback failures without persisting RSS validators and skips RSS conditional headers on JSON probe', async () => {
     const emptyRssResult = {
       success: true,
       httpStatus: 200,
@@ -1768,6 +1768,16 @@ describe('fetchRedditSource', () => {
       lastModified: 'Sun, 06 Dec 2026 03:00:00 GMT',
       items: [],
     };
+    const emptyRssResultWithoutValidators = {
+      success: true,
+      httpStatus: 200,
+      format: 'atom' as const,
+      title: 'search results : rarequery',
+      description: 'Search results for rarequery',
+      link: 'https://www.reddit.com/search?q=rarequery',
+      imageUrl: 'https://www.redditstatic.com/icon.png',
+      items: [],
+    };
     const source = normalizeRedditUrl(
       'https://www.reddit.com/search?q=rarequery',
     );
@@ -1778,10 +1788,12 @@ describe('fetchRedditSource', () => {
 
     const jsonFailureCases: Array<{
       name: string;
+      expected: typeof emptyRssResult | typeof emptyRssResultWithoutValidators;
       mockImpl: () => Promise<unknown>;
     }> = [
       {
         name: 'HTTP 403',
+        expected: emptyRssResultWithoutValidators,
         mockImpl: async () =>
           new Response('Blocked', {
             status: 403,
@@ -1790,6 +1802,7 @@ describe('fetchRedditSource', () => {
       },
       {
         name: 'HTTP 429',
+        expected: emptyRssResultWithoutValidators,
         mockImpl: async () =>
           new Response('Rate limited', {
             status: 429,
@@ -1798,10 +1811,12 @@ describe('fetchRedditSource', () => {
       },
       {
         name: 'HTTP 404',
+        expected: emptyRssResultWithoutValidators,
         mockImpl: async () => new Response('Not found', { status: 404 }),
       },
       {
         name: 'HTTP 503',
+        expected: emptyRssResultWithoutValidators,
         mockImpl: async () =>
           new Response('Service unavailable', {
             status: 503,
@@ -1810,10 +1825,12 @@ describe('fetchRedditSource', () => {
       },
       {
         name: 'HTTP 304',
+        expected: emptyRssResultWithoutValidators,
         mockImpl: async () => new Response(null, { status: 304 }),
       },
       {
         name: 'HTML block page',
+        expected: emptyRssResultWithoutValidators,
         mockImpl: async () =>
           new Response('<html><body>Blocked</body></html>', {
             status: 200,
@@ -1822,6 +1839,7 @@ describe('fetchRedditSource', () => {
       },
       {
         name: 'malformed JSON',
+        expected: emptyRssResultWithoutValidators,
         mockImpl: async () =>
           new Response('{not valid json', {
             status: 200,
@@ -1830,6 +1848,7 @@ describe('fetchRedditSource', () => {
       },
       {
         name: 'Reddit API error object',
+        expected: emptyRssResultWithoutValidators,
         mockImpl: async () =>
           new Response(JSON.stringify({ error: 403, message: 'Forbidden' }), {
             status: 200,
@@ -1838,18 +1857,21 @@ describe('fetchRedditSource', () => {
       },
       {
         name: 'network error',
+        expected: emptyRssResultWithoutValidators,
         mockImpl: async () => {
           throw new Error('ECONNRESET');
         },
       },
       {
         name: 'abort during JSON probe',
+        expected: emptyRssResultWithoutValidators,
         mockImpl: async () => {
           throw new DOMException('Aborted', 'AbortError');
         },
       },
       {
-        name: 'empty HTTP 200 JSON',
+        name: 'empty HTTP 200 JSON preserves RSS validators and ignores JSON validators',
+        expected: emptyRssResult,
         mockImpl: async () =>
           new Response(JSON.stringify({ data: { children: [] } }), {
             status: 200,
@@ -1869,7 +1891,7 @@ describe('fetchRedditSource', () => {
 
       const result = await fetchRedditSource(source, requestOptions);
 
-      expect(result, testCase.name).toEqual(emptyRssResult);
+      expect(result, testCase.name).toEqual(testCase.expected);
       expect(mockFetch, testCase.name).toHaveBeenCalledTimes(1);
       const init = mockFetch.mock.calls[0]?.[1] as RequestInit | undefined;
       const sentHeaders = new Headers(init?.headers);
@@ -1878,7 +1900,7 @@ describe('fetchRedditSource', () => {
     }
   });
 
-  it('returns empty HTTP 200 RSS result when deadline aborts before JSON probe', async () => {
+  it('returns empty HTTP 200 RSS result without validators when deadline aborts before JSON probe', async () => {
     const controller = new AbortController();
     const emptyRssResult = {
       success: true,
@@ -1903,15 +1925,21 @@ describe('fetchRedditSource', () => {
       deadline: controller.signal,
     });
 
-    expect(result).toEqual(emptyRssResult);
-    expect(mockFetch).not.toHaveBeenCalled();
-  });
-
-  it('keeps empty RSS channel metadata as fallback when JSON probe returns populated items', async () => {
-    vi.mocked(fetchFeed).mockResolvedValueOnce({
+    expect(result).toEqual({
       success: true,
       httpStatus: 200,
       format: 'atom',
+      title: 'search results : slowquery',
+      items: [],
+    });
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it('keeps empty RSS channel metadata as fallback when JSON probe returns populated items and scopes validators to JSON', async () => {
+    const emptyRssResult = {
+      success: true,
+      httpStatus: 200,
+      format: 'atom' as const,
       title: 'search results : rarequery',
       description: 'Search feed description',
       link: 'https://www.reddit.com/search?q=rarequery',
@@ -1919,58 +1947,88 @@ describe('fetchRedditSource', () => {
       etag: 'W/"empty-rss-etag-2"',
       lastModified: 'Sun, 06 Dec 2026 05:00:00 GMT',
       items: [],
+    };
+    const populatedJsonBody = JSON.stringify({
+      data: {
+        children: [
+          {
+            kind: 't3',
+            data: {
+              id: 'search1',
+              title: 'Matched Post',
+              permalink: '/r/test/comments/search1/matched_post/',
+              is_self: true,
+            },
+          },
+        ],
+      },
     });
 
-    const mockFetch = vi.fn().mockResolvedValue(
-      new Response(
-        JSON.stringify({
-          data: {
-            children: [
-              {
-                kind: 't3',
-                data: {
-                  id: 'search1',
-                  title: 'Matched Post',
-                  permalink: '/r/test/comments/search1/matched_post/',
-                  is_self: true,
-                },
-              },
-            ],
-          },
-        }),
-        {
-          status: 200,
-          headers: { 'content-type': 'application/json' },
-        },
-      ),
+    vi.mocked(fetchFeed).mockResolvedValueOnce({ ...emptyRssResult });
+    const mockHeaderlessJson = vi.fn().mockResolvedValue(
+      new Response(populatedJsonBody, {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
     );
-    vi.stubGlobal('fetch', mockFetch);
+    vi.stubGlobal('fetch', mockHeaderlessJson);
 
     const source = normalizeRedditUrl(
       'https://www.reddit.com/search?q=rarequery',
     );
-    const result = await fetchRedditSource(source, {
+    const headerlessResult = await fetchRedditSource(source, {
       etag: 'W/"cached-rss-etag"',
       lastModified: 'Sat, 05 Dec 2026 00:00:00 GMT',
     });
 
-    expect(result).toMatchObject({
+    expect(headerlessResult).toMatchObject({
       success: true,
       httpStatus: 200,
       title: 'search results : rarequery',
       description: 'Search feed description',
       link: 'https://www.reddit.com/search?q=rarequery',
       imageUrl: 'https://www.redditstatic.com/icon.png',
-      etag: 'W/"empty-rss-etag-2"',
-      lastModified: 'Sun, 06 Dec 2026 05:00:00 GMT',
     });
-    expect(result.items).toHaveLength(1);
-    expect(result.items[0]?.title).toBe('Matched Post');
+    expect(headerlessResult.etag).toBeUndefined();
+    expect(headerlessResult.lastModified).toBeUndefined();
+    expect(headerlessResult.items).toHaveLength(1);
+    expect(headerlessResult.items[0]?.title).toBe('Matched Post');
     const sentHeaders = new Headers(
-      (mockFetch.mock.calls[0]?.[1] as RequestInit | undefined)?.headers,
+      (mockHeaderlessJson.mock.calls[0]?.[1] as RequestInit | undefined)
+        ?.headers,
     );
     expect(sentHeaders.has('if-none-match')).toBe(false);
     expect(sentHeaders.has('if-modified-since')).toBe(false);
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({ ...emptyRssResult });
+    const mockValidatedJson = vi.fn().mockResolvedValue(
+      new Response(populatedJsonBody, {
+        status: 200,
+        headers: {
+          'content-type': 'application/json',
+          etag: '"json-populated-etag"',
+          'last-modified': 'Sun, 06 Dec 2026 06:00:00 GMT',
+        },
+      }),
+    );
+    vi.stubGlobal('fetch', mockValidatedJson);
+
+    const validatedResult = await fetchRedditSource(source, {
+      etag: 'W/"cached-rss-etag"',
+      lastModified: 'Sat, 05 Dec 2026 00:00:00 GMT',
+    });
+
+    expect(validatedResult).toMatchObject({
+      success: true,
+      httpStatus: 200,
+      title: 'search results : rarequery',
+      description: 'Search feed description',
+      link: 'https://www.reddit.com/search?q=rarequery',
+      imageUrl: 'https://www.redditstatic.com/icon.png',
+      etag: '"json-populated-etag"',
+      lastModified: 'Sun, 06 Dec 2026 06:00:00 GMT',
+    });
+    expect(validatedResult.items).toHaveLength(1);
   });
 });
 
@@ -2812,5 +2870,142 @@ describe('Reddit bidirectional .rss/.json ingestion and publisher crawl integrat
     expect(secondArchiveLoad.article.archive_url).toBe(
       'https://archive.example/snapshot/1',
     );
+  });
+
+  it('preserves JSON fallback eligibility across polls when empty RSS 200 has validators and JSON initially fails before recovering', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { ingestFeed } = await import('#lib/server/feed/ingester.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    const EMPTY_SEARCH_ATOM_XML = `<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>search results : flakyjson</title>
+</feed>`;
+    const RSS_ETAG = 'W/"flaky-empty-rss-v1"';
+    const RSS_LAST_MODIFIED = 'Sun, 06 Dec 2026 03:00:00 GMT';
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, source_type, enabled, created_at, updated_at)
+       VALUES (?, ?, ?, 'reddit', 1, ?, ?)`,
+    ).run(
+      'feed-flaky-json',
+      'https://www.reddit.com/search?q=flakyjson',
+      'search: flakyjson',
+      now,
+      now,
+    );
+
+    let jsonRecovered = false;
+    const twoPollFetchSpy = vi
+      .fn()
+      .mockImplementation(async (input: unknown, init?: RequestInit) => {
+        const url = String(input);
+        const reqHeaders = new Headers(init?.headers);
+        if (url.includes('.rss')) {
+          if (
+            reqHeaders.get('if-none-match') === RSS_ETAG ||
+            reqHeaders.get('if-modified-since') === RSS_LAST_MODIFIED
+          ) {
+            return new Response(null, { status: 304 });
+          }
+          return new Response(EMPTY_SEARCH_ATOM_XML, {
+            status: 200,
+            headers: {
+              'content-type': 'application/atom+xml; charset=UTF-8',
+              etag: RSS_ETAG,
+              'last-modified': RSS_LAST_MODIFIED,
+            },
+          });
+        }
+
+        if (!jsonRecovered) {
+          return new Response('Service Unavailable', {
+            status: 503,
+            headers: { 'content-type': 'text/plain', 'retry-after': '60' },
+          });
+        }
+
+        return new Response(
+          JSON.stringify({
+            data: {
+              children: [
+                {
+                  kind: 't3',
+                  data: {
+                    id: 'rec1',
+                    name: 't3_rec1',
+                    title: 'Recovered JSON Post',
+                    permalink: '/r/rust/comments/rec1/recovered_json_post/',
+                    is_self: true,
+                    subreddit: 'rust',
+                  },
+                },
+              ],
+            },
+          }),
+          {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          },
+        );
+      });
+    vi.stubGlobal('fetch', twoPollFetchSpy);
+
+    // Poll 1: empty RSS 200 with validators + failed JSON 503 succeeds without persisting RSS validators
+    const firstPoll = await ingestFeed({ feedId: 'feed-flaky-json' });
+    expect(firstPoll).toMatchObject({
+      success: true,
+      articlesFound: 0,
+      articlesNew: 0,
+    });
+    expect(twoPollFetchSpy).toHaveBeenCalledTimes(2);
+    expect(
+      db
+        .prepare(
+          'SELECT etag, last_modified_header, error_count, last_fetch_status FROM feeds WHERE id = ?',
+        )
+        .get('feed-flaky-json'),
+    ).toEqual({
+      etag: null,
+      last_modified_header: null,
+      error_count: 0,
+      last_fetch_status: 'success',
+    });
+
+    // Poll 2: unchanged RSS (would return 304 if sent Poll 1's RSS validators) + recovered populated JSON
+    jsonRecovered = true;
+    twoPollFetchSpy.mockClear();
+    const secondPoll = await ingestFeed({ feedId: 'feed-flaky-json' });
+    expect(secondPoll).toMatchObject({
+      success: true,
+      articlesFound: 1,
+      articlesNew: 1,
+    });
+    expect(twoPollFetchSpy).toHaveBeenCalledTimes(2);
+    expect(String(twoPollFetchSpy.mock.calls[0]?.[0])).toContain('.rss');
+    expect(String(twoPollFetchSpy.mock.calls[1]?.[0])).toContain('.json');
+    const secondPollRssHeaders = new Headers(
+      (twoPollFetchSpy.mock.calls[0]?.[1] as RequestInit | undefined)?.headers,
+    );
+    expect(secondPollRssHeaders.has('if-none-match')).toBe(false);
+    expect(secondPollRssHeaders.has('if-modified-since')).toBe(false);
+
+    // RSS validators still must not leak onto the populated JSON result
+    expect(
+      db
+        .prepare('SELECT etag, last_modified_header FROM feeds WHERE id = ?')
+        .get('feed-flaky-json'),
+    ).toEqual({
+      etag: null,
+      last_modified_header: null,
+    });
+
+    const ingestedArticles = db
+      .prepare('SELECT guid, title FROM articles WHERE feed_id = ?')
+      .all('feed-flaky-json');
+    expect(ingestedArticles).toEqual([
+      { guid: 't3_rec1', title: 'Recovered JSON Post' },
+    ]);
   });
 });
