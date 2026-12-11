@@ -4128,13 +4128,23 @@ describe('article state foundation', () => {
         locals: { sessionId: 'sess' },
         url: new URL('http://localhost/articles/reopen-restored-1'),
       } as never)) as {
-        article: { read: number; hidden: number; state_version: number };
+        article: { read: number; hidden: number };
       };
-      expect(loadedRestored.article).toMatchObject(restoredSnapshot);
+      expect(loadedRestored.article).toMatchObject({
+        read: restoredSnapshot.read,
+        hidden: restoredSnapshot.hidden,
+      });
       expect(queryCount).toBeLessThan(80);
     } finally {
       prepareSpy.mockRestore();
     }
+    expect(
+      db
+        .prepare(
+          'SELECT read, hidden, state_version FROM articles WHERE id = ?',
+        )
+        .get('reopen-restored-1'),
+    ).toEqual(restoredSnapshot);
 
     const keyedNoOpOpen = applyArticleState({
       articleIds: ['reopen-restored-1'],

@@ -23,6 +23,8 @@ import {
   effectiveTimestampExpression,
   rankingScoreExpression,
 } from '#lib/server/ranking.ts';
+import { resolvePreOpenScoreWatermark } from '#lib/server/score-history.ts';
+import { getScoreHistoryWatermark } from '#lib/server/state-revision.ts';
 import {
   EMPTY_SEARCH_QUERY_MESSAGE,
   extractStandaloneNegation,
@@ -112,7 +114,12 @@ type SearchCursor = {
   timestamp: number;
   id: string;
   snapshotAt?: number;
+  shId?: number;
 };
+
+function isNonNegativeSafeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
 
 function encodeCursor(cursor: SearchCursor): string {
   return Buffer.from(JSON.stringify(cursor)).toString('base64url');
@@ -131,7 +138,9 @@ function decodeCursor(value: string, sort: SearchSort): SearchCursor {
       (sort === 'relevance' &&
         (!Number.isFinite(cursor.rank) ||
           !Number.isFinite(cursor.snapshotAt))) ||
-      (cursor.snapshotAt !== undefined && !Number.isFinite(cursor.snapshotAt))
+      (cursor.snapshotAt !== undefined &&
+        !Number.isFinite(cursor.snapshotAt)) ||
+      (cursor.shId !== undefined && !isNonNegativeSafeInt(cursor.shId))
     ) {
       throw new Error('invalid');
     }
@@ -157,10 +166,13 @@ function sortDateExpression(parsed: ParsedSearchQuery): string {
 const WEIGHTED_BM25_EXPRESSION =
   'bm25(article_search, 0.0, 8.0, 2.0, 3.0, 1.5, 0.35, 0.25)';
 
-function hybridRelevanceExpression(alias = 'a'): string {
+function hybridRelevanceExpression(
+  alias = 'a',
+  scoreWatermark?: number,
+): string {
   const rawLexical = `MAX(0.0, -(${WEIGHTED_BM25_EXPRESSION}))`;
   const normalizedLexical = `((${rawLexical}) / ((${rawLexical}) + 1.5))`;
-  const boundedEffective = `MIN(100.0, MAX(0.0, ${effectiveScoreExpression(alias)}))`;
+  const boundedEffective = `MIN(100.0, MAX(0.0, ${effectiveScoreExpression(alias, scoreWatermark)}))`;
   return `(60.0 * ${normalizedLexical} + 0.4 * ${boundedEffective})`;
 }
 
@@ -961,18 +973,39 @@ export function searchArticles(
     : [];
 
   const db = getDb();
+  const currentScoreWatermark =
+    sort === 'relevance' ? getScoreHistoryWatermark(db) : undefined;
+  const snapshotShId =
+    sort === 'relevance'
+      ? decodedCursor
+        ? decodedCursor.shId
+        : currentScoreWatermark
+      : undefined;
+  const scoreWatermark =
+    sort === 'relevance' &&
+    decodedCursor &&
+    isNonNegativeSafeInt(snapshotShId) &&
+    currentScoreWatermark !== undefined &&
+    currentScoreWatermark > snapshotShId
+      ? snapshotShId
+      : undefined;
+
+  const totalWhere =
+    sort === 'relevance' ? `${parts.where} AND a.fetched_at <= ?` : parts.where;
+  const totalParams =
+    sort === 'relevance' ? [...parts.params, snapshotAt] : parts.params;
   const totalRow = options.cursor
     ? null
     : (db
-        .prepare(`SELECT COUNT(*) AS total ${parts.from} WHERE ${parts.where}`)
-        .get(...parts.params) as { total: number });
+        .prepare(`SELECT COUNT(*) AS total ${parts.from} WHERE ${totalWhere}`)
+        .get(...totalParams) as { total: number });
 
   // Defer highlight() and snippet() evaluation until after LIMIT so FTS5 only
   // formats the paginated page rather than every matched row entering ORDER BY.
   let rows: Record<string, unknown>[];
   if (parts.hasPositiveFts) {
     if (sort === 'relevance') {
-      const scoreExpr = hybridRelevanceExpression('a');
+      const scoreExpr = hybridRelevanceExpression('a', scoreWatermark);
       rows = db
         .prepare(
           `WITH scored AS MATERIALIZED (
@@ -981,7 +1014,7 @@ export function searchArticles(
                     ${scoreExpr} AS relevance,
                     ${expression} AS effective_date
              ${parts.from}
-             WHERE ${parts.where}
+             WHERE ${parts.where} AND a.fetched_at <= ?
            ),
            matched AS (
              SELECT search_rowid, id, relevance, effective_date
@@ -1003,6 +1036,7 @@ export function searchArticles(
         )
         .all(
           ...parts.params,
+          snapshotAt,
           ...relevanceCursorParams,
           limit + 1,
           parsed.text,
@@ -1038,7 +1072,7 @@ export function searchArticles(
         ) as Record<string, unknown>[];
     }
   } else if (sort === 'relevance') {
-    const scoreExpr = rankingScoreExpression('a', snapshotAt);
+    const scoreExpr = rankingScoreExpression('a', snapshotAt, scoreWatermark);
     rows = db
       .prepare(
         `WITH scored AS MATERIALIZED (
@@ -1046,7 +1080,7 @@ export function searchArticles(
                   ${scoreExpr} AS relevance,
                   ${expression} AS effective_date
            ${parts.from}
-           WHERE ${parts.where}
+           WHERE ${parts.where} AND a.fetched_at <= ?
          ),
          matched AS (
            SELECT id, relevance, effective_date
@@ -1064,10 +1098,12 @@ export function searchArticles(
          JOIN feeds f ON f.id = a.feed_id
          ORDER BY m.relevance DESC, m.effective_date DESC, a.id DESC`,
       )
-      .all(...parts.params, ...relevanceCursorParams, limit + 1) as Record<
-      string,
-      unknown
-    >[];
+      .all(
+        ...parts.params,
+        snapshotAt,
+        ...relevanceCursorParams,
+        limit + 1,
+      ) as Record<string, unknown>[];
   } else {
     const recentFrom = parts.from.replace(
       /^FROM\s+articles a JOIN feeds f\b/i,
@@ -1158,6 +1194,10 @@ export function searchArticles(
           ),
           id: String(last.id),
           snapshotAt: sort === 'relevance' ? snapshotAt : undefined,
+          shId:
+            sort === 'relevance' && isNonNegativeSafeInt(snapshotShId)
+              ? snapshotShId
+              : undefined,
         })
       : null;
 
@@ -1359,11 +1399,17 @@ export function findSearchNeighbors(
       });
     }
 
+    const scoreWatermark =
+      sort === 'relevance' &&
+      target.read !== 0 &&
+      hadPriorUnreadArticleState(db, articleId)
+        ? resolvePreOpenScoreWatermark(db, articleId)
+        : undefined;
     const scoreExpr =
       sort === 'relevance'
         ? anchoredParts.hasPositiveFts
-          ? hybridRelevanceExpression('a')
-          : rankingScoreExpression('a', Date.now())
+          ? hybridRelevanceExpression('a', scoreWatermark)
+          : rankingScoreExpression('a', Date.now(), scoreWatermark)
         : null;
     const matchedCte = scoreExpr
       ? `matched AS MATERIALIZED (
