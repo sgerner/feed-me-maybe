@@ -27,6 +27,7 @@ type FakeUtterance = {
   text: string;
   rate: number;
   lang: string;
+  voice: SpeechSynthesisVoice | null;
   onstart: (() => void) | null;
   onpause: (() => void) | null;
   onresume: (() => void) | null;
@@ -77,7 +78,7 @@ function assertAllVisibleLabelsMatchAccessibleNames(root: ParentNode) {
 
 function installReaderDom(
   env: DomTestEnv,
-  options: { reducedMotion?: boolean } = {},
+  options: { reducedMotion?: boolean; voices?: SpeechSynthesisVoice[] } = {},
 ) {
   const { window, document } = env;
   const localStorage = createMemoryStorage();
@@ -91,6 +92,7 @@ function installReaderDom(
     text: string;
     rate = 1;
     lang = '';
+    voice: SpeechSynthesisVoice | null = null;
     onstart: (() => void) | null = null;
     onpause: (() => void) | null = null;
     onresume: (() => void) | null = null;
@@ -112,6 +114,7 @@ function installReaderDom(
     get pending() {
       return false;
     },
+    getVoices: vi.fn(() => options.voices ?? []),
     cancel: vi.fn(() => {
       synthSpeaking = false;
       synthPaused = false;
@@ -384,10 +387,16 @@ describe('Reader speech More menu controls and completed-article playback restar
     options: {
       reducedMotion?: boolean;
       savedProgress?: { ratio: number; scrollTop: number; updatedAt: number };
+      voices?: SpeechSynthesisVoice[];
+      language?: string | null;
+      feed_language?: string | null;
     } = {},
   ) {
     const env = setupDomTestEnv();
-    const dom = installReaderDom(env, { reducedMotion: options.reducedMotion });
+    const dom = installReaderDom(env, {
+      reducedMotion: options.reducedMotion,
+      voices: options.voices,
+    });
     cleanupFns.push(() => dom.restore());
 
     if (options.savedProgress) {
@@ -411,6 +420,8 @@ describe('Reader speech More menu controls and completed-article playback restar
             url: 'https://example.com/art-1',
             title: 'Calm Tablet Typography',
             content: paragraphsHtml,
+            language: options.language ?? null,
+            feed_language: options.feed_language ?? null,
             saved: false,
             read: false,
             thumbs_up: false,
@@ -594,5 +605,73 @@ describe('Reader speech More menu controls and completed-article playback restar
       top: 0,
       behavior: 'smooth',
     });
+  });
+
+  it('emits lang and dir="auto" on reader containers and selects matching non-English voice in Automatic mode', async () => {
+    const voices = [
+      {
+        voiceURI: 'voice-en',
+        name: 'English Voice',
+        lang: 'en-US',
+        default: true,
+        localService: true,
+      },
+      {
+        voiceURI: 'voice-fr',
+        name: 'French Voice',
+        lang: 'fr-FR',
+        default: false,
+        localService: true,
+      },
+    ] as unknown as SpeechSynthesisVoice[];
+
+    const { dom, click } = await mountReaderPage({
+      language: 'fr-fr',
+      feed_language: 'de',
+      voices,
+    });
+    const contentEl = dom.target.querySelector('#reader-article-panel')!;
+    const readerEl = contentEl.closest('[style*="--reader-font-scale"]')!;
+
+    expect(readerEl.getAttribute('lang')).toBe('fr-FR');
+    expect(readerEl.getAttribute('dir')).toBe('auto');
+    expect(contentEl.getAttribute('lang')).toBe('fr-FR');
+    expect(contentEl.getAttribute('dir')).toBe('auto');
+
+    click(dom.target.querySelector('button[aria-label="Read article aloud"]'));
+    const spoken = dom.utterances[dom.utterances.length - 1];
+    expect(spoken?.voice?.voiceURI).toBe('voice-fr');
+    expect(spoken?.lang).toBe('fr-FR');
+    click(dom.target.querySelector('button[aria-label="Stop reading aloud"]'));
+  });
+
+  it('falls back to feed_language and omits lang while preserving dir="auto" for invalid/missing tags', async () => {
+    const feedFallback = await mountReaderPage({
+      language: null,
+      feed_language: 'ar',
+    });
+    const arContentEl = feedFallback.dom.target.querySelector(
+      '#reader-article-panel',
+    )!;
+    const arReaderEl = arContentEl.closest('[style*="--reader-font-scale"]')!;
+    expect(arReaderEl.getAttribute('lang')).toBe('ar');
+    expect(arReaderEl.getAttribute('dir')).toBe('auto');
+    expect(arContentEl.getAttribute('lang')).toBe('ar');
+    expect(arContentEl.getAttribute('dir')).toBe('auto');
+
+    const invalidOnly = await mountReaderPage({
+      language: 'und',
+      feed_language: 'qaa',
+    });
+    const noLangContentEl = invalidOnly.dom.target.querySelector(
+      '#reader-article-panel',
+    )!;
+    const noLangReaderEl = noLangContentEl.closest(
+      '[style*="--reader-font-scale"]',
+    )!;
+    expect(noLangReaderEl.hasAttribute('lang')).toBe(false);
+    expect(noLangReaderEl.getAttribute('dir')).toBe('auto');
+    expect(noLangContentEl.hasAttribute('lang')).toBe(false);
+    expect(noLangContentEl.getAttribute('dir')).toBe('auto');
   });
 });

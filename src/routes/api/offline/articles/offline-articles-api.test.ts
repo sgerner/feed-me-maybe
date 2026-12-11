@@ -3610,4 +3610,61 @@ describe('/api/offline/articles', () => {
       nowSpy.mockRestore();
     }
   });
+
+  it('returns normalized language and feed_language on both GET and POST offline article payloads', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { GET, POST } = await import('./+server.ts');
+    const db = getDb();
+    const now = Date.now();
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, language, created_at, updated_at)
+       VALUES ('feed-off-lang', 'https://offline-lang.example/feed.xml', 'RTL Feed', 'ar-eg', ?, ?)`,
+    ).run(now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, language, saved, saved_at, fetched_at, created_at, updated_at)
+       VALUES ('art-off-lang-1', 'feed-off-lang', 'https://offline-lang.example/1', 'Arabic Story', 'Summary', '<p>Body</p>', 'he-il', 1, ?, ?, ?, ?)`,
+    ).run(now, now, now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, language, saved, saved_at, fetched_at, created_at, updated_at)
+       VALUES ('art-off-lang-2', 'feed-off-lang', 'https://offline-lang.example/2', 'Invalid Lang Story', 'Summary', '<p>Body</p>', 'und', 0, NULL, ?, ?, ?)`,
+    ).run(now - 1000, now - 1000, now - 1000);
+
+    const getRes = await GET({
+      locals: { sessionId: 'sess-off-lang' },
+      request: new Request('http://localhost/api/offline/articles'),
+      url: new URL('http://localhost/api/offline/articles'),
+    } as never);
+    expect(getRes.status).toBe(200);
+    const getBody = (await getRes.json()) as {
+      articles: OfflineArticle[];
+      savedArticles?: OfflineArticle[];
+    };
+    const combinedGet = [
+      ...(getBody.articles ?? []),
+      ...(getBody.savedArticles ?? []),
+    ];
+    const art1 = combinedGet.find((a) => a.id === 'art-off-lang-1');
+    const art2 = combinedGet.find((a) => a.id === 'art-off-lang-2');
+    expect(art1?.language).toBe('he-IL');
+    expect(art1?.feed_language).toBe('ar-EG');
+    expect(art2?.language).toBeNull();
+    expect(art2?.feed_language).toBe('ar-EG');
+
+    const postRes = await POST({
+      locals: { sessionId: 'sess-off-lang' },
+      request: new Request('http://localhost/api/offline/articles', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids: ['art-off-lang-1', 'art-off-lang-2'] }),
+      }),
+    } as never);
+    expect(postRes.status).toBe(200);
+    const postBody = (await postRes.json()) as { articles: OfflineArticle[] };
+    const postArt1 = postBody.articles.find((a) => a.id === 'art-off-lang-1');
+    const postArt2 = postBody.articles.find((a) => a.id === 'art-off-lang-2');
+    expect(postArt1?.language).toBe('he-IL');
+    expect(postArt1?.feed_language).toBe('ar-EG');
+    expect(postArt2?.language).toBeNull();
+    expect(postArt2?.feed_language).toBe('ar-EG');
+  });
 });

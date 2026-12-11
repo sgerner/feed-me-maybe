@@ -3,6 +3,7 @@ import type { PageServerLoad } from './$types';
 import type { ReaderCrawlStatus } from '#lib/client/reader-crawl.ts';
 import type { ArticleOpenMode } from '#lib/constants/article-open-modes.ts';
 import { validateStreamOrigin } from '#lib/reader-queue.ts';
+import { normalizeBcp47Tag } from '#lib/utils/language.ts';
 import {
   hasPreferenceModelAutoHide,
   isArticleEligibleForInteractiveAi,
@@ -126,10 +127,18 @@ function buildClientArticlePayload(
     has_archive_content: Boolean(article.has_archive_content),
     body_origin: article.body_origin,
     image_url: article.image_url,
+    language:
+      typeof article.language === 'string'
+        ? normalizeBcp47Tag(article.language)
+        : null,
     feed_title: article.feed_title,
     feed_url: article.feed_url,
     feed_site_url: article.feed_site_url,
     feed_category: article.feed_category,
+    feed_language:
+      typeof article.feed_language === 'string'
+        ? normalizeBcp47Tag(article.feed_language)
+        : null,
     feed_use_proxy: article.feed_use_proxy,
     feed_open_mode: article.feed_open_mode,
     published_at: article.published_at,
@@ -544,12 +553,12 @@ export const load: PageServerLoad = async ({
            ${hasArchiveContentExpr},
            ${archiveMetaExpr},
            ${bodyOriginExpr},
-           a.image_url, a.external_url, a.comments_url, a.categories,
+           a.image_url, a.external_url, a.comments_url, a.language, a.categories,
            a.published_at, a.fetched_at, a.read, a.read_at, a.saved,
            a.hidden, a.cleared_at, a.thumbs_up, a.boosted, a.thumbs_down,
            a.rejected, a.state_version, a.created_at,
            f.title as feed_title, f.url as feed_url, f.site_url as feed_site_url,
-           f.category as feed_category,
+           f.category as feed_category, f.language as feed_language,
            f.use_proxy as feed_use_proxy, f.open_mode as feed_open_mode,
            f.fetch_full_text as feed_fetch_full_text, f.css_selector as feed_css_selector,
            f.remove_selector as feed_remove_selector,

@@ -6525,6 +6525,59 @@ describe('offline PWA contract', () => {
         'Queued Midpoint Story',
       ]);
     });
+
+    it('sets lang and dir="auto" on .article-body in static/offline.js from language and feed_language', async () => {
+      const explicitEnv = await bootOfflinePage({
+        pathname: '/articles/offline-lang-ar',
+        articles: [
+          {
+            id: 'offline-lang-ar',
+            url: 'https://example.com/ar',
+            title: 'مقال عربي',
+            content: '<p>مرحبا بالعالم</p>',
+            language: 'ar',
+            feed_language: 'fr',
+          },
+        ],
+      });
+      const arBody = explicitEnv.results.querySelector('.article-body')!;
+      expect(arBody.getAttribute('lang')).toBe('ar');
+      expect(arBody.getAttribute('dir')).toBe('auto');
+
+      const feedFallbackEnv = await bootOfflinePage({
+        pathname: '/articles/offline-lang-feed',
+        articles: [
+          {
+            id: 'offline-lang-feed',
+            url: 'https://example.com/fr',
+            title: 'Article francais',
+            content: '<p>Bonjour le monde</p>',
+            language: null,
+            feed_language: 'fr-FR',
+          },
+        ],
+      });
+      const frBody = feedFallbackEnv.results.querySelector('.article-body')!;
+      expect(frBody.getAttribute('lang')).toBe('fr-FR');
+      expect(frBody.getAttribute('dir')).toBe('auto');
+
+      const noLangEnv = await bootOfflinePage({
+        pathname: '/articles/offline-lang-none',
+        articles: [
+          {
+            id: 'offline-lang-none',
+            url: 'https://example.com/none',
+            title: 'No Language',
+            content: '<p>Plain text</p>',
+            language: null,
+            feed_language: null,
+          },
+        ],
+      });
+      const noneBody = noLangEnv.results.querySelector('.article-body')!;
+      expect(noneBody.hasAttribute('lang')).toBe(false);
+      expect(noneBody.getAttribute('dir')).toBe('auto');
+    });
   });
 
   describe('post-login service worker registration and immutable chunk pruning', () => {

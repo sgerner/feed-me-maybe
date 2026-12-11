@@ -48,6 +48,7 @@ import {
   type ArticleWebhookPayload,
 } from '#lib/server/webhook-payload.ts';
 import { broadcast } from '#lib/server/realtime.ts';
+import { normalizeBcp47Tag } from '#lib/utils/language.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 import { recordAppError } from '#lib/server/logging.ts';
 import {
@@ -1360,6 +1361,8 @@ export function commitFetchedFeedResult(options: {
 
   const coercedTitle = coerceText(fetchResult.title) || undefined;
   const coercedDescription = coerceText(fetchResult.description) || undefined;
+  const normalizedFeedLanguage = normalizeBcp47Tag(fetchResult.language);
+  const supportsFeedLanguage = hasFeedColumn('language');
 
   const metadataUpdates: string[] = [];
   const metadataValues: (string | number | null)[] = [];
@@ -1409,6 +1412,10 @@ export function commitFetchedFeedResult(options: {
     metadataUpdates.push('icon_url = ?');
     metadataValues.push(redactUrlCredentials(fetchResult.imageUrl));
   }
+  if (supportsFeedLanguage && normalizedFeedLanguage) {
+    metadataUpdates.push('language = ?');
+    metadataValues.push(normalizedFeedLanguage);
+  }
 
   metadataUpdates.push('etag = ?', 'last_modified_header = ?');
   metadataValues.push(
@@ -1436,6 +1443,7 @@ export function commitFetchedFeedResult(options: {
   const supportsUseProxy = hasFeedColumn('use_proxy');
   const supportsSourceType = hasFeedColumn('source_type');
   const supportsCommentsUrl = hasArticleColumn('comments_url');
+  const supportsArticleLanguage = hasArticleColumn('language');
   const supportsFetchFullText = hasFeedColumn('fetch_full_text');
   let commitTimestamp = startedAt;
   let aiPromptMutated = false;
@@ -1576,6 +1584,7 @@ export function commitFetchedFeedResult(options: {
         external_url: string | null;
         body_origin: string | null;
         comments_url: string | null;
+        language: string | null;
       };
 
       const existingRows = db
@@ -1598,7 +1607,8 @@ export function commitFetchedFeedResult(options: {
                  author, categories,
                  ${supportsExternalUrl ? 'external_url' : "'' AS external_url"},
                  ${supportsBodyOrigin ? 'body_origin' : "'' AS body_origin"},
-                 ${supportsCommentsUrl ? 'comments_url' : "'' AS comments_url"}
+                 ${supportsCommentsUrl ? 'comments_url' : "'' AS comments_url"},
+                 ${supportsArticleLanguage ? 'language' : 'NULL AS language'}
           FROM articles WHERE feed_id = ?
         `,
         )
@@ -2502,6 +2512,19 @@ export function commitFetchedFeedResult(options: {
           needsUpdate = true;
         }
 
+        const resolvedItemLanguage =
+          normalizeBcp47Tag(item.language) ?? normalizedFeedLanguage ?? null;
+        if (
+          supportsArticleLanguage &&
+          !existing.language &&
+          resolvedItemLanguage
+        ) {
+          articleUpdates.push('language = ?');
+          params.push(resolvedItemLanguage);
+          existing.language = resolvedItemLanguage;
+          needsUpdate = true;
+        }
+
         let prevContent: string | null = null;
         if (textOrMetaMutated || shouldUpgradeContent) {
           prevContent = existing.has_content ? getStoredContent() : null;
@@ -2977,6 +3000,7 @@ export function commitFetchedFeedResult(options: {
         'image_url',
         ...(supportsExternalUrl ? ['external_url'] : []),
         ...(supportsCommentsUrl ? ['comments_url'] : []),
+        ...(supportsArticleLanguage ? ['language'] : []),
         'categories',
         'published_at',
         'fetched_at',
@@ -3039,6 +3063,8 @@ export function commitFetchedFeedResult(options: {
         const boundedAuthor = item.author
           ? item.author.slice(0, MAX_AUTHOR_LENGTH)
           : '';
+        const resolvedArticleLanguage =
+          normalizeBcp47Tag(item.language) ?? normalizedFeedLanguage ?? null;
 
         pendingInsertRows.push([
           articleId,
@@ -3054,6 +3080,7 @@ export function commitFetchedFeedResult(options: {
           item.imageUrl || '',
           ...(supportsExternalUrl ? [item.externalUrl || ''] : []),
           ...(supportsCommentsUrl ? [item.commentsUrl || ''] : []),
+          ...(supportsArticleLanguage ? [resolvedArticleLanguage] : []),
           JSON.stringify(item.categories),
           storedPublishedAt,
           fetchedAt,
@@ -3104,6 +3131,7 @@ export function commitFetchedFeedResult(options: {
           external_url: item.externalUrl || null,
           body_origin: bodyOrigin,
           comments_url: item.commentsUrl || null,
+          language: resolvedArticleLanguage,
         };
         existingById.set(articleId, inserted);
         addToUrlIndex(normalizedUrl, inserted);

@@ -41,6 +41,7 @@ import {
   inferBodyOriginFromText,
   type ArticleBodyOrigin,
 } from './body-origin.ts';
+import { normalizeBcp47Tag } from '#lib/utils/language.ts';
 
 export type { ArticleBodyOrigin } from './body-origin.ts';
 
@@ -71,6 +72,7 @@ export interface FetchResult {
   description?: string;
   link?: string;
   imageUrl?: string;
+  language?: string;
   format?: FeedFormat;
   discoveredFeeds?: DiscoveredFeedLinkResult[];
   items: FetchedItem[];
@@ -95,6 +97,7 @@ export interface FetchedItem {
   imageUrl?: string;
   externalUrl?: string;
   commentsUrl?: string;
+  language?: string;
   categories: string[];
   publishedAt?: Date;
 }
@@ -184,12 +187,14 @@ export function attachLazySanitizedBodies(
 const parser: FeedParser = new Parser({
   timeout: 15000,
   customFields: {
+    feed: ['language', 'dc:language'],
     item: [
       ['description', 'rssDescription'],
       ['media:content', 'mediaContent', { keepArray: true }],
       ['media:thumbnail', 'mediaThumbnail', { keepArray: true }],
       ['dc:creator', 'dcCreator'],
       ['dc:date', 'dcDate'],
+      ['dc:language', 'dcLanguage'],
     ],
   },
 });
@@ -1250,6 +1255,19 @@ function parseAtom(
     index: ElementIndex,
     name: string,
   ): readonly Element[] => index.media.get(name) ?? emptyElements;
+  const resolveDeclaredXmlLang = (element: Element): string | undefined => {
+    for (
+      let ancestor: Element | null = element;
+      ancestor;
+      ancestor = ancestor.parentElement
+    ) {
+      const rawLang = getAttr(ancestor, 'xml:lang');
+      if (rawLang !== undefined) {
+        return normalizeBcp47Tag(rawLang) ?? undefined;
+      }
+    }
+    return undefined;
+  };
   const resolveDeclaredXmlBase = (
     element: Element,
     fallbackBase: string,
@@ -1485,11 +1503,13 @@ function parseAtom(
   const feedDeclaredBase = resolveDeclaredXmlBase(root, baseUrl) || baseUrl;
   const feedAuthor = firstAuthorName(atomChildren(feedIndex, 'author'));
   const feedImageRaw = text(feedIndex, 'logo') || text(feedIndex, 'icon');
+  const feedLanguage = resolveDeclaredXmlLang(root);
   return {
     title: atomPlainText(feedIndex, 'title'),
     description: atomPlainText(feedIndex, 'subtitle'),
     link: link(feedIndex),
     selfUrl: selfLink(feedIndex) || undefined,
+    language: feedLanguage,
     image: {
       url: safeHttpUrl(feedImageRaw, feedDeclaredBase) || feedImageRaw,
     },
@@ -1556,6 +1576,7 @@ function parseAtom(
           link: entryLink,
           externalUrl: redditFooterLinks.externalUrl,
           commentsUrl: entryCommentsUrl,
+          language: resolveDeclaredXmlLang(entry),
           baseUrl: entryDeclaredBase,
           author:
             firstAuthorName(atomChildren(entryIndex, 'author')) ?? feedAuthor,
@@ -1598,6 +1619,7 @@ function parseJsonFeed(source: string) {
     description: coerceText(feed.description),
     link: coerceText(feed.home_page_url),
     selfUrl: coerceText(feed.feed_url) || undefined,
+    language: normalizeBcp47Tag(coerceText(feed.language)) ?? undefined,
     image: { url: coerceText(feed.icon) },
     items: feed.items.flatMap((entry: unknown) => {
       if (!entry || typeof entry !== 'object') return [];
@@ -1630,6 +1652,7 @@ function parseJsonFeed(source: string) {
           summary: derivedSummary,
           explicitSummary,
           content: contentHtmlRaw || htmlText(contentTextRaw),
+          language: normalizeBcp47Tag(coerceText(item.language)) ?? undefined,
           mediaContent: { url: item.image || item.banner_image },
           categories: item.tags,
           pubDate: date,
@@ -2366,6 +2389,9 @@ export async function fetchFeed(
       description?: unknown;
       link?: unknown;
       selfUrl?: unknown;
+      language?: unknown;
+      dcLanguage?: unknown;
+      'dc:language'?: unknown;
       image?: { url?: unknown };
       items?: Array<Record<string, unknown>>;
     };
@@ -2542,6 +2568,11 @@ export async function fetchFeed(
             imageUrl: safeImageUrl || undefined,
             externalUrl: resolvedExternalUrl,
             commentsUrl: commentsUrl || undefined,
+            language:
+              normalizeBcp47Tag(coerceText(item.language)) ??
+              normalizeBcp47Tag(coerceText(item.dcLanguage)) ??
+              normalizeBcp47Tag(coerceText(item['dc:language'])) ??
+              undefined,
             categories: normalizeTextArray(item.categories),
             publishedAt: parsePublicationDate(
               item.pubDate,
@@ -2565,6 +2596,11 @@ export async function fetchFeed(
     const channelLink = extractXmlLink(result.link);
     const channelImageUrl =
       extractXmlLink(result.image?.url) || coerceText(result.image?.url);
+    const feedLanguage =
+      normalizeBcp47Tag(coerceText(result.language)) ??
+      normalizeBcp47Tag(coerceText(result.dcLanguage)) ??
+      normalizeBcp47Tag(coerceText(result['dc:language'])) ??
+      undefined;
 
     let effectiveSubscriptionUrl = subscriptionUrl;
     if (options.discover || options.adoptSelfLink) {
@@ -2634,6 +2670,7 @@ export async function fetchFeed(
       description: coercedDescription,
       link: safeHttpUrl(channelLink, finalUrl) || undefined,
       imageUrl: safeHttpUrl(channelImageUrl, finalUrl) || undefined,
+      ...(feedLanguage ? { language: feedLanguage } : {}),
       format,
       items,
       etag: newEtag,

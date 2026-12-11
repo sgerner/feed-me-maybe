@@ -8030,4 +8030,91 @@ describe('feed ingester identity and duplicate handling', () => {
       title: 'Brand New Story',
     });
   });
+
+  it('persists normalized feeds.language, explicit articles.language, inherits feed language, and stores null for invalid/missing tags', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { commitFetchedFeedResult } = await import('./ingester.ts');
+    const db = getDb();
+    const now = Date.now();
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, created_at, updated_at)
+       VALUES ('feed-lang-fr', 'https://lang.example/fr.xml', 'French Feed', ?, ?)`,
+    ).run(now, now);
+
+    const res = commitFetchedFeedResult({
+      feedId: 'feed-lang-fr',
+      fetchResult: {
+        success: true,
+        language: 'fr-fr',
+        items: [
+          {
+            guid: 'lang-explicit',
+            url: 'https://lang.example/explicit',
+            title: 'Deutsches Beispiel',
+            language: 'de-de',
+            categories: [],
+          },
+          {
+            guid: 'lang-inherited',
+            url: 'https://lang.example/inherited',
+            title: 'Article en francais',
+            categories: [],
+          },
+          {
+            guid: 'lang-invalid-fallback',
+            url: 'https://lang.example/invalid-item',
+            title: 'Fallback to feed language',
+            language: 'und',
+            categories: [],
+          },
+        ],
+      },
+    });
+    expect(res.articlesNew).toBe(3);
+
+    const feedRow = db
+      .prepare('SELECT language FROM feeds WHERE id = ?')
+      .get('feed-lang-fr') as { language: string | null };
+    expect(feedRow.language).toBe('fr-FR');
+
+    const articleRows = db
+      .prepare(
+        'SELECT guid, language FROM articles WHERE feed_id = ? ORDER BY guid',
+      )
+      .all('feed-lang-fr') as Array<{ guid: string; language: string | null }>;
+    expect(articleRows).toEqual([
+      { guid: 'lang-explicit', language: 'de-DE' },
+      { guid: 'lang-inherited', language: 'fr-FR' },
+      { guid: 'lang-invalid-fallback', language: 'fr-FR' },
+    ]);
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, created_at, updated_at)
+       VALUES ('feed-lang-none', 'https://lang.example/none.xml', 'Undetermined Feed', ?, ?)`,
+    ).run(now, now);
+    commitFetchedFeedResult({
+      feedId: 'feed-lang-none',
+      fetchResult: {
+        success: true,
+        language: 'und',
+        items: [
+          {
+            guid: 'no-lang',
+            url: 'https://lang.example/no-lang',
+            title: 'No Language',
+            language: 'qaa',
+            categories: [],
+          },
+        ],
+      },
+    });
+    const noLangFeed = db
+      .prepare('SELECT language FROM feeds WHERE id = ?')
+      .get('feed-lang-none') as { language: string | null };
+    expect(noLangFeed.language).toBeNull();
+    const noLangArticle = db
+      .prepare('SELECT language FROM articles WHERE feed_id = ?')
+      .get('feed-lang-none') as { language: string | null };
+    expect(noLangArticle.language).toBeNull();
+  });
 });
