@@ -2,19 +2,19 @@ import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { AiTruncationError } from '#lib/server/ai/client.ts';
 import {
+  collectErrorChain,
   DEFAULT_MAX_RETRY_DELAY_MS,
   extractAiAttemptRequestIdentity,
+  isPermanentAiError,
   ProviderHttpError,
   type AiAttemptRequestIdentity,
 } from '#lib/server/ai/provider-error.ts';
+import { runCoordinatedAiArticle } from '#lib/server/ai/flight-coordinator.ts';
 import {
   MAX_DIAGNOSTIC_ERROR_LENGTH,
   redactBoundedSecrets,
 } from '#lib/server/ai/redact.ts';
-import {
-  isPermanentSafeFetchError,
-  SafeFetchError,
-} from '#lib/server/network.ts';
+import { SafeFetchError } from '#lib/server/network.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import { recordAppError } from '#lib/server/logging.ts';
 import { isRankingProviderConfigured } from '#lib/server/ai/jev.ts';
@@ -78,7 +78,6 @@ import {
   isSavedArticleBlockedFromCrawlRetry,
   sqlCrawlJobArticleIdExpr,
   sqlEligibleCrawlJobPredicate,
-  sqlFailedCrawlNeedsRetryBody,
   sqlIsLatestArticleCrawlJob,
 } from '#lib/server/feed/crawl-eligibility.ts';
 import { stripHtml } from '#lib/server/normalization.ts';
@@ -791,10 +790,40 @@ function clampRankingRefreshQueueNotBefore(
   ).run(articleId, settledAt, settledAt, articleId, articleId);
 }
 
+function isManualAiJobPayload(
+  payload?: JobPayload | Record<string, unknown>,
+): boolean {
+  if (!payload || typeof payload !== 'object') return false;
+  const record = payload as Record<string, unknown>;
+  return record.manual === true || record.manual === 1;
+}
+
+function getActiveAiModelScopeForJob(
+  db: DbConnection,
+  payload?: JobPayload | Record<string, unknown>,
+) {
+  if (
+    isManualAiJobPayload(payload) &&
+    'getManualAiModelScope' in aiRuntime &&
+    typeof aiRuntime.getManualAiModelScope === 'function'
+  ) {
+    return aiRuntime.getManualAiModelScope(db);
+  }
+  return getConfiguredAiModelScope(db);
+}
+
+function isManualAiConfiguredForDb(db: DbConnection): boolean {
+  return 'isManualAiConfigured' in aiRuntime &&
+    typeof aiRuntime.isManualAiConfigured === 'function'
+    ? aiRuntime.isManualAiConfigured(db)
+    : isAiProcessingConfigured(db);
+}
+
 function doesCapturedAiFailureMatchCurrentRefresh(
   db: DbConnection,
   articleId: string,
   failedResult?: Record<string, unknown>,
+  payload?: JobPayload | Record<string, unknown>,
 ): boolean {
   if (
     !articleId ||
@@ -812,7 +841,7 @@ function doesCapturedAiFailureMatchCurrentRefresh(
     return false;
   }
   const liveModelScope = serializePromptSnapshotModelScope(
-    getConfiguredAiModelScope(db),
+    getActiveAiModelScopeForJob(db, payload),
   );
   if (capturedModelScope !== liveModelScope) {
     return false;
@@ -1035,9 +1064,24 @@ function settleProcessingJobOutcome(
         db,
         aiArticleId,
         effectiveFailedResult,
+        payload,
       );
       const hasCapturedRequestIdentity =
         effectiveFailedResult?.requestIdentity === true;
+      const hasActiveIdentityUnavailableFailure =
+        effectiveFailedResult?.identityUnavailable === true &&
+        Boolean(
+          db
+            .prepare(
+              `SELECT 1
+               FROM jobs ai_failed
+               JOIN articles a ON a.id = ?
+               WHERE ai_failed.id = ?
+                 AND ${sqlAiIdentityUnavailableFailureActive('ai_failed', 'a', '+a.id')}
+               LIMIT 1`,
+            )
+            .get(aiArticleId, id),
+        );
       const safeAnalysisError =
         redactBoundedSecrets(message.trimStart(), MAX_DIAGNOSTIC_ERROR_LENGTH)
           .replace(/\s+/g, ' ')
@@ -1054,7 +1098,7 @@ function settleProcessingJobOutcome(
         ).run(safeAnalysisError, now, aiArticleId);
       }
       if (
-        appliesToCurrentRefresh &&
+        (appliesToCurrentRefresh || hasActiveIdentityUnavailableFailure) &&
         !message.includes(
           'Article content changed while AI analysis was running',
         )
@@ -1068,7 +1112,10 @@ function settleProcessingJobOutcome(
              AND COALESCE(analysis_error, '') = ''`,
         ).run(safeAnalysisError, aiArticleId);
         recordReadyRefreshFailureWatermark(db, aiArticleId, now);
-      } else if (!appliesToCurrentRefresh) {
+      } else if (
+        !appliesToCurrentRefresh &&
+        !hasActiveIdentityUnavailableFailure
+      ) {
         db.prepare(
           `UPDATE article_ai_metadata
            SET analysis_error = ''
@@ -2047,6 +2094,7 @@ function recoverProcessingJobsInternal(
             `
             UPDATE feeds
             SET last_fetch_status = 'error',
+                last_fetch_at = MAX(COALESCE(last_fetch_at, 0), ?),
                 last_error = ?,
                 error_count = MAX(COALESCE(error_count, 0), 1),
                 poll_suspended_reason = CASE
@@ -2057,12 +2105,13 @@ function recoverProcessingJobsInternal(
                 updated_at = ?
             WHERE id = ?
           `,
-          ).run(errorMessage, now, feedId);
+          ).run(now, errorMessage, now, feedId);
         } else {
           db.prepare(
             `
             UPDATE feeds
             SET last_fetch_status = 'error',
+                last_fetch_at = MAX(COALESCE(last_fetch_at, 0), ?),
                 last_error = ?,
                 error_count = CASE
                   WHEN COALESCE(error_count, 0) = 0 THEN 1
@@ -2084,6 +2133,7 @@ function recoverProcessingJobsInternal(
             WHERE id = ?
           `,
           ).run(
+            now,
             errorMessage,
             shouldIncrementErrorCount,
             shouldIncrementErrorCount,
@@ -2430,6 +2480,7 @@ type JobRunControl = {
   nowFloor: number;
   startedAtWallClock: number;
   dirtyBackfill: boolean;
+  draining: boolean;
   onParkCallbacks: Set<() => void>;
   wake?: () => void;
 };
@@ -4093,7 +4144,10 @@ export function queueFallbackScoringAfterTerminalCrawl(
                   AND (
                     (
                       ai_done.status = 'failed'
-                      AND ${sqlAiFailedJobMatchesCurrentRefresh('ai_done', 'a', '+a.id')}
+                      AND (
+                        ${sqlAiFailedJobMatchesCurrentRefresh('ai_done', 'a', '+a.id')}
+                        OR ${sqlAiIdentityUnavailableFailureActive('ai_done', 'a', '+a.id')}
+                      )
                     )
                     OR (
                       ai_done.status = 'completed'
@@ -6145,7 +6199,6 @@ export function retryFailedArticleCrawls(
                  AND j.status = 'failed'
                 WHERE f.id = ?
                   AND ${eligibleRetryWhere}
-                  AND ${sqlFailedCrawlNeedsRetryBody('a', 'f', 'j')}
                   AND ${sqlIsLatestArticleCrawlJob('j', 'a')}
                 ORDER BY COALESCE(j.completed_at, j.created_at) DESC, j.rowid DESC
               `,
@@ -6169,7 +6222,6 @@ export function retryFailedArticleCrawls(
                 WHERE j.type = ?
                   AND j.status = 'failed'
                   AND ${eligibleRetryWhere}
-                  AND ${sqlFailedCrawlNeedsRetryBody('a', 'f', 'j')}
                   AND ${sqlIsLatestArticleCrawlJob('j', 'a')}
                 ORDER BY COALESCE(j.completed_at, j.created_at) DESC, j.rowid DESC
               `,
@@ -9345,7 +9397,10 @@ export function getProviderCooldown(
       const mismatchedFp = cooldownFp
         ? cooldownFp !== currentFp
         : Boolean(savedFp && savedFp !== currentFp);
-      if (mismatchedFp && isAiProcessingConfigured(db)) {
+      if (
+        mismatchedFp &&
+        (isAiProcessingConfigured(db) || isManualAiConfiguredForDb(db))
+      ) {
         try {
           if (!db.readonly) {
             db.prepare('DELETE FROM app_settings WHERE key IN (?, ?)').run(
@@ -10508,21 +10563,6 @@ class FeedJobError extends Error {
   }
 }
 
-function collectErrorChain(error: unknown): unknown[] {
-  const seen = new Set<unknown>();
-  const chain: unknown[] = [];
-  let current: unknown = error;
-  while (current !== undefined && current !== null && !seen.has(current)) {
-    seen.add(current);
-    chain.push(current);
-    current =
-      typeof current === 'object' && 'cause' in current
-        ? (current as { cause?: unknown }).cause
-        : undefined;
-  }
-  return chain;
-}
-
 function requeueStaleAiJob(job: JobRecord, now: number, db = getDb()): boolean {
   if (!isActiveJobAttempt(job, db)) {
     return false;
@@ -10647,11 +10687,7 @@ function failOrRetryJob(
     typeof errorMeta?.status === 'number' ? errorMeta.status : null;
   const webhookDurationMs =
     typeof errorMeta?.durationMs === 'number' ? errorMeta.durationMs : null;
-  const permanentCause =
-    permanentFlag ||
-    Boolean(providerRejection?.permanent) ||
-    isPermanentSafeFetchError(networkError) ||
-    ssrfBlocked;
+  const permanentCause = isPermanentAiError(error) || ssrfBlocked;
   const payloadFeedId = getFeedFetchPayloadId(job.type, job.payload);
   const unforcedSuspendedFeed = Boolean(
     payloadFeedId &&
@@ -10923,7 +10959,9 @@ function failOrRetryJob(
         job.type === AI_PROCESS_JOB_TYPE &&
         aiRequestIdentity !== null &&
         aiRequestIdentity.modelScope !==
-          serializePromptSnapshotModelScope(getConfiguredAiModelScope(db));
+          serializePromptSnapshotModelScope(
+            getActiveAiModelScopeForJob(db, job.payload),
+          );
       if (
         !shouldSkipStaleModelCooldown &&
         isAiCooldownJobType(job.type) &&
@@ -10965,6 +11003,7 @@ function failOrRetryJob(
 async function executeJob(
   job: JobRecord,
   now: number | (() => number) = Date.now,
+  leaseSignal?: AbortSignal,
 ): Promise<Record<string, unknown>> {
   const payload = job.payload as Record<string, unknown>;
   const getJobNow = typeof now === 'function' ? now : () => now;
@@ -11151,27 +11190,43 @@ async function executeJob(
       ...(manual ? { manual: true } : {}),
       ...(!isFinalAttempt ? { isFinalAttempt: false } : {}),
     };
-    const runProcessArticle = () =>
-      Object.keys(processOptions).length > 0
-        ? processorModule.processArticle(articleId, processOptions)
-        : processorModule.processArticle(articleId);
-    const runWithIdentity = () =>
-      'observeAiAttemptRequestIdentity' in processorModule &&
-      typeof processorModule.observeAiAttemptRequestIdentity === 'function'
-        ? processorModule.observeAiAttemptRequestIdentity(
-            persistAttemptIdentity,
-            runProcessArticle,
-          )
-        : runProcessArticle();
-    const observed =
-      'observeAiArticleRun' in processorModule &&
-      typeof processorModule.observeAiArticleRun === 'function'
-        ? await processorModule.observeAiArticleRun(runWithIdentity)
-        : {
-            value: await runWithIdentity(),
-            entered: false,
-            committed: false,
-          };
+    const observed = await runCoordinatedAiArticle({
+      articleId,
+      force: false,
+      kind: 'worker',
+      signal: leaseSignal,
+      onRequestIdentity: persistAttemptIdentity,
+      run: async ({ onRequestIdentity }) => {
+        const startedRevision = getAiConfigRevision(db);
+        const runProcessArticle = () =>
+          Object.keys(processOptions).length > 0
+            ? processorModule.processArticle(articleId, processOptions)
+            : processorModule.processArticle(articleId);
+        const runWithIdentity = () =>
+          'observeAiAttemptRequestIdentity' in processorModule &&
+          typeof processorModule.observeAiAttemptRequestIdentity === 'function'
+            ? processorModule.observeAiAttemptRequestIdentity(
+                onRequestIdentity,
+                runProcessArticle,
+              )
+            : runProcessArticle();
+        const result =
+          'observeAiArticleRun' in processorModule &&
+          typeof processorModule.observeAiArticleRun === 'function'
+            ? await processorModule.observeAiArticleRun(runWithIdentity)
+            : {
+                value: await runWithIdentity(),
+                entered: false,
+                committed: false,
+              };
+        return {
+          telemetry: result.value,
+          entered: result.entered,
+          committed: result.committed,
+          startedRevision,
+        };
+      },
+    });
     const settledAt = getJobNow();
     clampRankingRefreshQueueNotBefore(db, articleId, settledAt);
     const metaRow = db
@@ -11202,7 +11257,7 @@ async function executeJob(
     if (observed.entered && !observed.committed) {
       return { articleId, processed: false, skipped: true, aborted: true };
     }
-    const telemetry = observed.value;
+    const telemetry = observed.telemetry;
     return {
       articleId,
       processed: true,
@@ -11362,6 +11417,12 @@ function isTargetableFeedJob(
   );
 }
 
+export function drainActiveWorker(): void {
+  if (!activeRun || !runControl) return;
+  runControl.draining = true;
+  runControl.wake?.();
+}
+
 export function wakeActiveWorker(
   options: {
     maxJobs?: number;
@@ -11371,7 +11432,7 @@ export function wakeActiveWorker(
     types?: readonly string[];
   } = {},
 ): boolean {
-  if (!activeRun || !runControl) return false;
+  if (!activeRun || !runControl || runControl.draining) return false;
   const effectiveNow = advanceControlClock(runControl, options.now);
   const claimableJobId = isTargetableFeedJob(options.jobId, effectiveNow)
     ? options.jobId
@@ -11455,6 +11516,7 @@ type ActiveJobTask = {
   isWebhook: boolean;
   isJev: boolean;
   released: boolean;
+  leaseController?: AbortController;
   disposition?: SettledJobOutcome['disposition'];
   output?: Record<string, unknown>;
 };
@@ -11462,6 +11524,7 @@ type ActiveJobTask = {
 async function settleClaimedJobWithOutput(
   job: JobRecord,
   getNow: () => number,
+  leaseSignal?: AbortSignal,
 ): Promise<SettledJobOutcome> {
   const payloadObj = job.payload as Record<string, unknown>;
   const payloadFeedId =
@@ -11479,7 +11542,7 @@ async function settleClaimedJobWithOutput(
   const startedAiRevision =
     job.type === AI_PROCESS_JOB_TYPE ? getAiConfigRevision() : null;
   try {
-    const output = await executeJob(job, getNow);
+    const output = await executeJob(job, getNow, leaseSignal);
     const finishNow = getNow();
     if (
       startedAiRevision !== null &&
@@ -11604,17 +11667,21 @@ async function runDueJobsInternal(
     await import('#lib/server/ranking-freshness.ts');
   control.dirtyBackfill = false;
   const startupNow = getNow();
-  if (isTypeAllowed(ARTICLE_CRAWL_JOB_TYPE)) {
-    enqueueArticleCrawlBackfill({ now: startupNow });
-  }
-  if (isTypeAllowed(AI_PROCESS_JOB_TYPE)) {
-    refillAiBackfillWave({ now: startupNow });
-  }
-  if (isTypeAllowed(JEV_PROCESS_JOB_TYPE)) {
-    // Preference refreshes use their own durable lane and claim Jev capacity
-    // before ordinary unscored-article backfill.
-    await flushRankingRefreshQueue(startupNow, DEFAULT_JEV_QUEUE_CAPACITY);
-    enqueueJevBackfill({ now: getNow() });
+  if (!control.draining) {
+    if (isTypeAllowed(ARTICLE_CRAWL_JOB_TYPE)) {
+      enqueueArticleCrawlBackfill({ now: startupNow });
+    }
+    if (isTypeAllowed(AI_PROCESS_JOB_TYPE)) {
+      refillAiBackfillWave({ now: startupNow });
+    }
+    if (isTypeAllowed(JEV_PROCESS_JOB_TYPE)) {
+      // Preference refreshes use their own durable lane and claim Jev capacity
+      // before ordinary unscored-article backfill.
+      await flushRankingRefreshQueue(startupNow, DEFAULT_JEV_QUEUE_CAPACITY);
+      if (!control.draining) {
+        enqueueJevBackfill({ now: getNow() });
+      }
+    }
   }
   const result: RunJobsResult = {
     processed: 0,
@@ -11625,7 +11692,7 @@ async function runDueJobsInternal(
   };
 
   function promoteReadyFeedFollowUp(feedId: string, settledNow: number): void {
-    if (!feedId) return;
+    if (!feedId || control.draining) return;
     const followUp = readActiveJobByStatus(
       FEED_FETCH_JOB_TYPE,
       'feedId',
@@ -11678,7 +11745,11 @@ async function runDueJobsInternal(
   async function processJob(task: ActiveJobTask) {
     const { job } = task;
     try {
-      const settled = await settleClaimedJobWithOutput(job, getNow);
+      const settled = await settleClaimedJobWithOutput(
+        job,
+        getNow,
+        task.leaseController?.signal,
+      );
       if (task.released) return;
       task.disposition = settled.disposition;
       task.output = settled.output;
@@ -11762,6 +11833,9 @@ async function runDueJobsInternal(
 
   try {
     while (!workerFailure) {
+      if (control.draining) {
+        break;
+      }
       if (activeTasks.size > 0) {
         const checkNow = getNow();
         let anyLeaseExpired = false;
@@ -11783,6 +11857,7 @@ async function runDueJobsInternal(
           const db = getDb();
           for (const [work, task] of activeTasks.entries()) {
             if (!task.released && !isActiveJobAttempt(task.job, db)) {
+              task.leaseController?.abort();
               releaseTaskSlot(task, checkNow);
               pending.delete(work);
               activeTasks.delete(work);
@@ -11850,6 +11925,9 @@ async function runDueJobsInternal(
             scoringNow,
             DEFAULT_JEV_QUEUE_CAPACITY,
           );
+          if (control.draining) {
+            break;
+          }
           if (control.jevProcessed < control.jevBudget) {
             enqueueJevBackfill({ now: getNow() });
           }
@@ -11999,6 +12077,9 @@ async function runDueJobsInternal(
         isWebhook,
         isJev,
         released: false,
+        ...(job.type === AI_PROCESS_JOB_TYPE
+          ? { leaseController: new AbortController() }
+          : {}),
       };
       const work = processJob(task)
         .catch((error: unknown) => {
@@ -12020,6 +12101,9 @@ async function runDueJobsInternal(
     await Promise.allSettled(pending);
   }
   if (workerFailure) throw workerFailure.error;
+  if (control.draining) {
+    return result;
+  }
 
   if (control.dirtyBackfill) {
     control.dirtyBackfill = false;
@@ -12065,6 +12149,9 @@ export function runDueJobs(
   options: RunJobsOptions = {},
 ): Promise<RunJobsResult> {
   const budget = Math.max(1, Math.floor(options.maxJobs ?? 16));
+  if (activeRun && runControl?.draining) {
+    return activeRun;
+  }
   if (
     activeRun &&
     wakeActiveWorker({
@@ -12103,6 +12190,7 @@ export function runDueJobs(
     nowFloor: initialNow,
     startedAtWallClock,
     dirtyBackfill: false,
+    draining: false,
     onParkCallbacks: new Set(options.onPark ? [options.onPark] : []),
   };
   const currentControl = runControl;

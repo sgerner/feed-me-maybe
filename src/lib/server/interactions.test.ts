@@ -348,11 +348,14 @@ describe('interaction side effects', () => {
       locals: { sessionId: 'sess' },
       url: new URL('http://localhost/articles/article-load-1'),
     } as never)) as {
-      article: { hidden: number; read: number; state_version: number };
+      article: { hidden: number; read: number };
     };
     expect(loaded.article.read).toBe(1);
     expect(loaded.article.hidden).toBe(1);
-    expect(loaded.article.state_version).toBeGreaterThan(0);
+    const loadedState = db
+      .prepare('SELECT state_version FROM articles WHERE id = ?')
+      .get('article-load-1') as { state_version: number };
+    expect(loadedState.state_version).toBeGreaterThan(0);
 
     recordInteraction('article-load-1', 'boost');
     recordInteraction('article-load-1', 'boost');
@@ -549,7 +552,6 @@ describe('interaction side effects', () => {
         article: {
           read: number;
           hidden: number;
-          jev_score: number | null;
           ai_summary: string | null;
         };
         neighbors: {
@@ -564,7 +566,10 @@ describe('interaction side effects', () => {
       expect(loaded.neighbors.previous).toBe('consol-prev');
       expect(loaded.neighbors.next).toBe('consol-next');
       // Ready AI metadata and jev_score preserved on hide_on_open upgrade
-      expect(loaded.article.jev_score).toBe(0.95);
+      const preservedScore = db
+        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .get('consol-curr') as { jev_score: number | null };
+      expect(preservedScore.jev_score).toBe(0.95);
       expect(loaded.article.ai_summary).toBe('Ready teaser AI summary');
 
       // Digest candidate selection still sees preserved score & ready AI summary
