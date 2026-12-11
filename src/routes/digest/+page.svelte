@@ -97,6 +97,8 @@
     applyDigestTriage,
     applyOfflineArticleUpdateToDigest,
     findDigestArticle,
+    getDigestBriefingIdentity,
+    matchesDigestBriefingIdentity,
     undoDigestTriage,
     type DigestTriageUndoRecord,
   } from '#lib/client/digest-triage.ts';
@@ -1648,6 +1650,7 @@
 
     const action = resolveEffectiveTriageAction(targetArticle, requested);
     const shouldRemove = action === 'hide' || action === 'thumbs_down';
+    const sourceIdentity = getDigestBriefingIdentity(digest);
     let triageUndo: DigestTriageUndoRecord | null = null;
     const previousOfflineSnapshot = toOfflineSnapshot(targetArticle);
     const visibleCardsBefore = getVisibleDigestCardElements();
@@ -1817,29 +1820,34 @@
           void cacheArticles(scope, [previousOfflineSnapshot]).catch(
             () => undefined,
           );
-          if (triageUndo) {
-            digest = undoDigestTriage(digest, triageUndo);
-          }
-          const mergedDigest = $state.snapshot(digest);
-          if (
-            mergedDigest.totalArticles > 0 &&
-            mergedDigest.synthesisStatus !== 'empty' &&
-            mergedDigest.synthesisStatus !== 'fallback'
-          ) {
-            void cacheDigest(
-              scope,
-              buildCacheDigestRecord(
-                mergedDigest,
-                mergedDigest.windowDays || selectedDays,
-              ),
-              {},
-              { preserveArticleOrder: true },
-            ).catch(() => undefined);
+          if (matchesDigestBriefingIdentity(digest, sourceIdentity)) {
+            if (triageUndo) {
+              digest = undoDigestTriage(digest, triageUndo);
+            }
+            const mergedDigest = $state.snapshot(digest);
+            if (
+              mergedDigest.totalArticles > 0 &&
+              mergedDigest.synthesisStatus !== 'empty' &&
+              mergedDigest.synthesisStatus !== 'fallback'
+            ) {
+              void cacheDigest(
+                scope,
+                buildCacheDigestRecord(
+                  mergedDigest,
+                  mergedDigest.windowDays || selectedDays,
+                ),
+                {},
+                { preserveArticleOrder: true },
+              ).catch(() => undefined);
+            }
           }
           void reconcileCachedDigestsInStore(scope).catch(() => undefined);
         },
       });
-      if (hasResolvedDigest) {
+      if (
+        hasResolvedDigest &&
+        matchesDigestBriefingIdentity(digest, sourceIdentity)
+      ) {
         const snapshotDigest = $state.snapshot(digest);
         if (
           snapshotDigest.totalArticles > 0 &&
@@ -1859,10 +1867,14 @@
       }
       void reconcileCachedDigestsInStore(scope).catch(() => undefined);
     } catch (err) {
-      if (triageUndo) {
+      const sameBriefing = matchesDigestBriefingIdentity(
+        digest,
+        sourceIdentity,
+      );
+      if (sameBriefing && triageUndo) {
         digest = undoDigestTriage(digest, triageUndo);
       }
-      if (wasFocusedOnRemovedArticle) {
+      if (sameBriefing && wasFocusedOnRemovedArticle) {
         await tick();
         const visibleAfterRestore = getVisibleDigestCardElements();
         const restoredCard =

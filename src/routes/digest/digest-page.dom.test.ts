@@ -5447,4 +5447,720 @@ describe('Calm Daily Briefing consolidated client controls, snapshots, offline b
 
     await ctx.unmountPage();
   });
+
+  it('skips DOM splicing and target cache overwrite on Undo after switching briefings while still restoring offline article state', async () => {
+    const storyA = makeDigestArticle(
+      'art-a',
+      'feed-beta',
+      'Beta Policy',
+      'Beta Policy Roundup',
+      90,
+    );
+    const storyB = makeDigestArticle(
+      'art-b',
+      'feed-alpha',
+      'Alpha Systems',
+      'Regional Grid Storage',
+      85,
+    );
+    const storyC = makeDigestArticle(
+      'art-c',
+      'feed-gamma',
+      'Gamma Climate',
+      'Two-Week Ocean Currents',
+      80,
+    );
+
+    const briefing7 = makeBriefingFixture({
+      windowDays: 7,
+      signature: 'sig-7d',
+      generatedAt: 1_700_600_000_000,
+      totalArticles: 2,
+      totalFeeds: 2,
+      unreadArticles: 2,
+      savedArticles: 0,
+      deduplicatedArticles: 2,
+      activeFeeds: [
+        { feedId: 'feed-alpha', title: 'Alpha Systems', count: 1 },
+        { feedId: 'feed-beta', title: 'Beta Policy', count: 1 },
+      ],
+      allArticles: [storyA, storyB],
+      themes: [
+        {
+          name: 'Policy Briefs',
+          summary: 'Regulatory filings',
+          articles: [storyA],
+        },
+        {
+          name: 'Grid Storage',
+          summary: 'Battery deployments',
+          articles: [storyB],
+        },
+      ],
+      topStories: [],
+      missedStories: [],
+      briefing: {
+        headline: '7-Day Briefing',
+        summary: 'Weekly summary',
+        topSignal: [
+          {
+            article: storyA,
+            reason: 'Policy update',
+            status: 'new',
+            sourceCount: 1,
+            relatedArticleIds: ['art-a'],
+          },
+          {
+            article: storyB,
+            reason: 'Grid storage update',
+            status: 'ongoing',
+            sourceCount: 1,
+            relatedArticleIds: ['art-b'],
+          },
+        ],
+        worthYourTime: [],
+        whatChanged: [],
+        uncertainty: [],
+      },
+      inclusionCounts: {
+        ...EMPTY_DIGEST_INCLUSION_COUNTS,
+        windowArticles: 2,
+        eligibleArticles: 2,
+        read: 0,
+        unread: 2,
+        visibleUnread: 2,
+        saved: 0,
+        deduplicatedArticles: 2,
+      },
+    });
+
+    const briefing14 = makeBriefingFixture({
+      windowDays: 14,
+      signature: 'sig-14d',
+      generatedAt: 1_700_600_005_000,
+      totalArticles: 1,
+      totalFeeds: 1,
+      unreadArticles: 1,
+      savedArticles: 0,
+      deduplicatedArticles: 1,
+      activeFeeds: [{ feedId: 'feed-gamma', title: 'Gamma Climate', count: 1 }],
+      allArticles: [storyC],
+      themes: [
+        {
+          name: 'Ocean Systems',
+          summary: 'Current measurements',
+          articles: [storyC],
+        },
+      ],
+      topStories: [],
+      missedStories: [],
+      briefing: {
+        headline: '14-Day Briefing',
+        summary: 'Two-week summary',
+        topSignal: [
+          {
+            article: storyC,
+            reason: 'Ocean update',
+            status: 'new',
+            sourceCount: 1,
+            relatedArticleIds: ['art-c'],
+          },
+        ],
+        worthYourTime: [],
+        whatChanged: [],
+        uncertainty: [],
+      },
+      inclusionCounts: {
+        ...EMPTY_DIGEST_INCLUSION_COUNTS,
+        windowArticles: 1,
+        eligibleArticles: 1,
+        read: 0,
+        unread: 1,
+        visibleUnread: 1,
+        saved: 0,
+        deduplicatedArticles: 1,
+      },
+    });
+
+    let undoRequests = 0;
+    const ctx = await mountDigestPage(async (url, init) => {
+      if (url.pathname === '/api/digest') {
+        const days = url.searchParams.get('days');
+        return Response.json(days === '14' ? briefing14 : briefing7);
+      }
+      if (url.pathname === '/api/article-state') {
+        return Response.json({
+          operationId: 'op-hide-a',
+          changes: [{ changed: true }],
+        });
+      }
+      if (url.pathname === '/api/article-state/undo') {
+        undoRequests += 1;
+        const parsed = JSON.parse(String(init?.body || '{}')) as {
+          operationId?: string;
+        };
+        expect(parsed.operationId).toBe('op-hide-a');
+        return Response.json({ restoredArticleIds: ['art-a'] });
+      }
+      return Response.json({ ok: true });
+    });
+    await ctx.flushUi();
+
+    // 1. Hide story A in the 7-day briefing
+    const cardA = ctx.target.querySelector(
+      'section[aria-labelledby="start-here"] article[data-article-id="art-a"]',
+    ) as HTMLElement;
+    const hideBtnA = Array.from(
+      cardA.querySelectorAll<HTMLButtonElement>('button'),
+    ).find((btn) =>
+      (btn.getAttribute('aria-label') || btn.textContent || '')
+        .toLowerCase()
+        .includes('hide'),
+    );
+    ctx.activateButton(hideBtnA!);
+    await ctx.flushUi();
+
+    const undoToast = ctx.mod
+      .getToasts()
+      .find((t) => t.action?.label === 'Undo');
+    expect(undoToast).toBeDefined();
+
+    // 2. Switch in-place to the 14-day briefing while the Undo toast is open
+    const windowSelect = ctx.target.querySelector(
+      '#briefing-window',
+    ) as HTMLSelectElement;
+    windowSelect.value = '14';
+    windowSelect.dispatchEvent(new ctx.Event('change', { bubbles: true }));
+    await ctx.flushUi();
+
+    expect(
+      ctx.target.querySelector(
+        'section[aria-labelledby="start-here"] article[data-article-id="art-c"]',
+      ),
+    ).not.toBeNull();
+    expect(
+      ctx.target.querySelector('article[data-article-id="art-a"]'),
+    ).toBeNull();
+
+    // 3. Click Undo from the earlier 7-day briefing toast
+    await undoToast!.action!.run();
+    await ctx.flushUi();
+
+    expect(undoRequests).toBe(1);
+
+    // 14-day briefing DOM remains completely uncorrupted
+    expect(
+      ctx.target.querySelector('article[data-article-id="art-a"]'),
+    ).toBeNull();
+    expect(
+      ctx.target.querySelector(
+        'section[aria-labelledby="start-here"] article[data-article-id="art-c"]',
+      ),
+    ).not.toBeNull();
+    expect(ctx.target.textContent).not.toContain('Policy Briefs');
+    expect(ctx.target.textContent).not.toContain('Beta Policy Roundup');
+    expect(ctx.target.textContent).toContain('Sources (1)');
+
+    // IndexedDB cache for briefing-14 remains clean (only art-c)
+    const cachedDigests = (await ctx.mod.getCachedDigests('reader')) as Array<{
+      id: string;
+      payload: {
+        allArticles: Array<{ id: string }>;
+        totalArticles?: number;
+        totalFeeds?: number;
+        themes?: Array<{ name: string }>;
+      };
+    }>;
+    const cached14 = cachedDigests.find((d) => d.id === 'briefing-14')?.payload;
+    expect(cached14?.allArticles.map((a) => a.id)).toEqual(['art-c']);
+    expect(cached14?.totalArticles).toBe(1);
+    expect(cached14?.totalFeeds).toBe(1);
+    expect(cached14?.themes?.map((t) => t.name)).toEqual(['Ocean Systems']);
+
+    // Offline article state for art-a was still restored by onUndo
+    const cachedArticles = (await getCachedArticles('reader')) as Array<{
+      id: string;
+      hidden?: boolean;
+    }>;
+    const restoredOfflineA = cachedArticles.find((a) => a.id === 'art-a');
+    expect(restoredOfflineA?.hidden).toBe(false);
+
+    await ctx.unmountPage();
+  });
+
+  it('skips rollback splicing when an in-flight triage request fails after switching briefings', async () => {
+    const storyA = makeDigestArticle(
+      'art-a',
+      'feed-beta',
+      'Beta Policy',
+      'Beta Policy Roundup',
+      90,
+    );
+    const storyB = makeDigestArticle(
+      'art-b',
+      'feed-alpha',
+      'Alpha Systems',
+      'Regional Grid Storage',
+      85,
+    );
+    const storyC = makeDigestArticle(
+      'art-c',
+      'feed-gamma',
+      'Gamma Climate',
+      'Two-Week Ocean Currents',
+      80,
+    );
+
+    const briefing7 = makeBriefingFixture({
+      windowDays: 7,
+      signature: 'sig-7d',
+      generatedAt: 1_700_600_000_000,
+      totalArticles: 2,
+      totalFeeds: 2,
+      unreadArticles: 2,
+      savedArticles: 0,
+      deduplicatedArticles: 2,
+      activeFeeds: [
+        { feedId: 'feed-alpha', title: 'Alpha Systems', count: 1 },
+        { feedId: 'feed-beta', title: 'Beta Policy', count: 1 },
+      ],
+      allArticles: [storyA, storyB],
+      themes: [
+        {
+          name: 'Policy Briefs',
+          summary: 'Regulatory filings',
+          articles: [storyA],
+        },
+      ],
+      topStories: [],
+      missedStories: [],
+      briefing: {
+        headline: '7-Day Briefing',
+        summary: 'Weekly summary',
+        topSignal: [
+          {
+            article: storyA,
+            reason: 'Policy update',
+            status: 'new',
+            sourceCount: 1,
+            relatedArticleIds: ['art-a'],
+          },
+        ],
+        worthYourTime: [],
+        whatChanged: [],
+        uncertainty: [],
+      },
+      inclusionCounts: {
+        ...EMPTY_DIGEST_INCLUSION_COUNTS,
+        windowArticles: 2,
+        eligibleArticles: 2,
+        read: 0,
+        unread: 2,
+        visibleUnread: 2,
+        saved: 0,
+        deduplicatedArticles: 2,
+      },
+    });
+
+    const briefing14 = makeBriefingFixture({
+      windowDays: 14,
+      signature: 'sig-14d',
+      generatedAt: 1_700_600_005_000,
+      totalArticles: 1,
+      totalFeeds: 1,
+      unreadArticles: 1,
+      savedArticles: 0,
+      deduplicatedArticles: 1,
+      activeFeeds: [{ feedId: 'feed-gamma', title: 'Gamma Climate', count: 1 }],
+      allArticles: [storyC],
+      themes: [
+        {
+          name: 'Ocean Systems',
+          summary: 'Current measurements',
+          articles: [storyC],
+        },
+      ],
+      topStories: [],
+      missedStories: [],
+      briefing: {
+        headline: '14-Day Briefing',
+        summary: 'Two-week summary',
+        topSignal: [
+          {
+            article: storyC,
+            reason: 'Ocean update',
+            status: 'new',
+            sourceCount: 1,
+            relatedArticleIds: ['art-c'],
+          },
+        ],
+        worthYourTime: [],
+        whatChanged: [],
+        uncertainty: [],
+      },
+      inclusionCounts: {
+        ...EMPTY_DIGEST_INCLUSION_COUNTS,
+        windowArticles: 1,
+        eligibleArticles: 1,
+        read: 0,
+        unread: 1,
+        visibleUnread: 1,
+        saved: 0,
+        deduplicatedArticles: 1,
+      },
+    });
+
+    let failArticleState: ((res: Response) => void) | null = null;
+    const errorSpy = vi
+      .spyOn(console, 'error')
+      .mockImplementation(() => undefined);
+
+    try {
+      const ctx = await mountDigestPage(async (url) => {
+        if (url.pathname === '/api/digest') {
+          const days = url.searchParams.get('days');
+          return Response.json(days === '14' ? briefing14 : briefing7);
+        }
+        if (url.pathname === '/api/article-state') {
+          return await new Promise<Response>((resolve) => {
+            failArticleState = resolve;
+          });
+        }
+        return Response.json({ ok: true });
+      });
+      await ctx.flushUi();
+
+      // 1. Trigger Hide on story A (request remains in-flight)
+      const cardA = ctx.target.querySelector(
+        'section[aria-labelledby="start-here"] article[data-article-id="art-a"]',
+      ) as HTMLElement;
+      const hideBtnA = Array.from(
+        cardA.querySelectorAll<HTMLButtonElement>('button'),
+      ).find((btn) =>
+        (btn.getAttribute('aria-label') || btn.textContent || '')
+          .toLowerCase()
+          .includes('hide'),
+      );
+      ctx.activateButton(hideBtnA!);
+      await ctx.flushUi();
+
+      expect(failArticleState).not.toBeNull();
+
+      // 2. Switch to 14-day briefing before the triage request settles
+      const windowSelect = ctx.target.querySelector(
+        '#briefing-window',
+      ) as HTMLSelectElement;
+      windowSelect.value = '14';
+      windowSelect.dispatchEvent(new ctx.Event('change', { bubbles: true }));
+      await ctx.flushUi();
+
+      expect(
+        ctx.target.querySelector('article[data-article-id="art-c"]'),
+      ).not.toBeNull();
+
+      // 3. Fail the in-flight triage request
+      failArticleState!(
+        Response.json({ error: 'Database unavailable' }, { status: 500 }),
+      );
+      await ctx.flushUi();
+
+      // 14-day briefing DOM and IndexedDB cache remain uncorrupted
+      expect(
+        ctx.target.querySelector('article[data-article-id="art-a"]'),
+      ).toBeNull();
+      expect(
+        ctx.target.querySelector(
+          'section[aria-labelledby="start-here"] article[data-article-id="art-c"]',
+        ),
+      ).not.toBeNull();
+      expect(ctx.target.textContent).not.toContain('Policy Briefs');
+      expect(ctx.target.textContent).not.toContain('Beta Policy Roundup');
+      expect(ctx.target.textContent).toContain('Sources (1)');
+
+      const cachedDigests = (await ctx.mod.getCachedDigests(
+        'reader',
+      )) as Array<{
+        id: string;
+        payload: {
+          allArticles: Array<{ id: string }>;
+          totalArticles?: number;
+        };
+      }>;
+      const cached14 = cachedDigests.find(
+        (d) => d.id === 'briefing-14',
+      )?.payload;
+      expect(cached14?.allArticles.map((a) => a.id)).toEqual(['art-c']);
+      expect(cached14?.totalArticles).toBe(1);
+
+      await ctx.unmountPage();
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it('restores the hidden article in place if the reader switches briefings and returns to the exact same briefing before clicking Undo', async () => {
+    const storyA = makeDigestArticle(
+      'art-a',
+      'feed-beta',
+      'Beta Policy',
+      'Beta Policy Roundup',
+      90,
+    );
+    const storyB = makeDigestArticle(
+      'art-b',
+      'feed-alpha',
+      'Alpha Systems',
+      'Regional Grid Storage',
+      85,
+    );
+    const storyC = makeDigestArticle(
+      'art-c',
+      'feed-gamma',
+      'Gamma Climate',
+      'Two-Week Ocean Currents',
+      80,
+    );
+
+    const briefing7Initial = makeBriefingFixture({
+      windowDays: 7,
+      signature: 'sig-7d',
+      generatedAt: 1_700_600_000_000,
+      totalArticles: 2,
+      totalFeeds: 2,
+      unreadArticles: 2,
+      savedArticles: 0,
+      deduplicatedArticles: 2,
+      activeFeeds: [
+        { feedId: 'feed-alpha', title: 'Alpha Systems', count: 1 },
+        { feedId: 'feed-beta', title: 'Beta Policy', count: 1 },
+      ],
+      allArticles: [storyA, storyB],
+      themes: [
+        {
+          name: 'Policy Briefs',
+          summary: 'Regulatory filings',
+          articles: [storyA],
+        },
+        {
+          name: 'Grid Storage',
+          summary: 'Battery deployments',
+          articles: [storyB],
+        },
+      ],
+      topStories: [],
+      missedStories: [],
+      briefing: {
+        headline: '7-Day Briefing',
+        summary: 'Weekly summary',
+        topSignal: [
+          {
+            article: storyA,
+            reason: 'Policy update',
+            status: 'new',
+            sourceCount: 1,
+            relatedArticleIds: ['art-a'],
+          },
+          {
+            article: storyB,
+            reason: 'Grid storage update',
+            status: 'ongoing',
+            sourceCount: 1,
+            relatedArticleIds: ['art-b'],
+          },
+        ],
+        worthYourTime: [],
+        whatChanged: [],
+        uncertainty: [],
+      },
+      inclusionCounts: {
+        ...EMPTY_DIGEST_INCLUSION_COUNTS,
+        windowArticles: 2,
+        eligibleArticles: 2,
+        read: 0,
+        unread: 2,
+        visibleUnread: 2,
+        saved: 0,
+        deduplicatedArticles: 2,
+      },
+    });
+
+    const briefing7AfterHide = makeBriefingFixture({
+      windowDays: 7,
+      signature: 'sig-7d',
+      generatedAt: 1_700_600_000_000,
+      totalArticles: 1,
+      totalFeeds: 1,
+      unreadArticles: 1,
+      savedArticles: 0,
+      deduplicatedArticles: 1,
+      activeFeeds: [{ feedId: 'feed-alpha', title: 'Alpha Systems', count: 1 }],
+      allArticles: [storyB],
+      themes: [
+        {
+          name: 'Grid Storage',
+          summary: 'Battery deployments',
+          articles: [storyB],
+        },
+      ],
+      topStories: [],
+      missedStories: [],
+      briefing: {
+        headline: '7-Day Briefing',
+        summary: 'Weekly summary',
+        topSignal: [
+          {
+            article: storyB,
+            reason: 'Grid storage update',
+            status: 'ongoing',
+            sourceCount: 1,
+            relatedArticleIds: ['art-b'],
+          },
+        ],
+        worthYourTime: [],
+        whatChanged: [],
+        uncertainty: [],
+      },
+      inclusionCounts: {
+        ...EMPTY_DIGEST_INCLUSION_COUNTS,
+        windowArticles: 2,
+        eligibleArticles: 1,
+        read: 0,
+        unread: 1,
+        visibleUnread: 1,
+        saved: 0,
+        deduplicatedArticles: 1,
+      },
+    });
+
+    const briefing14 = makeBriefingFixture({
+      windowDays: 14,
+      signature: 'sig-14d',
+      generatedAt: 1_700_600_005_000,
+      totalArticles: 1,
+      totalFeeds: 1,
+      unreadArticles: 1,
+      savedArticles: 0,
+      deduplicatedArticles: 1,
+      activeFeeds: [{ feedId: 'feed-gamma', title: 'Gamma Climate', count: 1 }],
+      allArticles: [storyC],
+      themes: [
+        {
+          name: 'Ocean Systems',
+          summary: 'Current measurements',
+          articles: [storyC],
+        },
+      ],
+      topStories: [],
+      missedStories: [],
+      briefing: {
+        headline: '14-Day Briefing',
+        summary: 'Two-week summary',
+        topSignal: [
+          {
+            article: storyC,
+            reason: 'Ocean update',
+            status: 'new',
+            sourceCount: 1,
+            relatedArticleIds: ['art-c'],
+          },
+        ],
+        worthYourTime: [],
+        whatChanged: [],
+        uncertainty: [],
+      },
+      inclusionCounts: {
+        ...EMPTY_DIGEST_INCLUSION_COUNTS,
+        windowArticles: 1,
+        eligibleArticles: 1,
+        read: 0,
+        unread: 1,
+        visibleUnread: 1,
+        saved: 0,
+        deduplicatedArticles: 1,
+      },
+    });
+
+    let hiddenOnServer = false;
+    const ctx = await mountDigestPage(async (url) => {
+      if (url.pathname === '/api/digest') {
+        const days = url.searchParams.get('days');
+        if (days === '14') return Response.json(briefing14);
+        return Response.json(
+          hiddenOnServer ? briefing7AfterHide : briefing7Initial,
+        );
+      }
+      if (url.pathname === '/api/article-state') {
+        hiddenOnServer = true;
+        return Response.json({
+          operationId: 'op-hide-a',
+          changes: [{ changed: true }],
+        });
+      }
+      if (url.pathname === '/api/article-state/undo') {
+        hiddenOnServer = false;
+        return Response.json({ restoredArticleIds: ['art-a'] });
+      }
+      return Response.json({ ok: true });
+    });
+    await ctx.flushUi();
+
+    // 1. Hide story A in 7-day briefing
+    const cardA = ctx.target.querySelector(
+      'section[aria-labelledby="start-here"] article[data-article-id="art-a"]',
+    ) as HTMLElement;
+    const hideBtnA = Array.from(
+      cardA.querySelectorAll<HTMLButtonElement>('button'),
+    ).find((btn) =>
+      (btn.getAttribute('aria-label') || btn.textContent || '')
+        .toLowerCase()
+        .includes('hide'),
+    );
+    ctx.activateButton(hideBtnA!);
+    await ctx.flushUi();
+
+    const undoToast = ctx.mod
+      .getToasts()
+      .find((t) => t.action?.label === 'Undo');
+    expect(undoToast).toBeDefined();
+
+    // 2. Switch to 14-day briefing, then back to the exact same 7-day briefing
+    const windowSelect = ctx.target.querySelector(
+      '#briefing-window',
+    ) as HTMLSelectElement;
+    windowSelect.value = '14';
+    windowSelect.dispatchEvent(new ctx.Event('change', { bubbles: true }));
+    await ctx.flushUi();
+
+    windowSelect.value = '7';
+    windowSelect.dispatchEvent(new ctx.Event('change', { bubbles: true }));
+    await ctx.flushUi();
+
+    expect(
+      ctx.target.querySelector('article[data-article-id="art-a"]'),
+    ).toBeNull();
+
+    // 3. Click Undo -> restores story A in place because identity matches
+    await undoToast!.action!.run();
+    await ctx.flushUi();
+
+    expect(
+      ctx.target.querySelector(
+        'section[aria-labelledby="start-here"] article[data-article-id="art-a"]',
+      ),
+    ).not.toBeNull();
+    expect(ctx.target.textContent).toContain('Policy Briefs');
+
+    const cachedDigests = (await ctx.mod.getCachedDigests('reader')) as Array<{
+      id: string;
+      payload: {
+        allArticles: Array<{ id: string }>;
+        totalArticles?: number;
+      };
+    }>;
+    const cached7 = cachedDigests.find((d) => d.id === 'briefing-7')?.payload;
+    expect(cached7?.allArticles.map((a) => a.id)).toEqual(['art-a', 'art-b']);
+    expect(cached7?.totalArticles).toBe(2);
+
+    await ctx.unmountPage();
+  });
 });

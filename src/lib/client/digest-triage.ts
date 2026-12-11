@@ -46,10 +46,20 @@ export type DigestCountDeltas = {
   hiddenRead: number;
 };
 
+export type DigestBriefingIdentity = {
+  windowDays: number;
+  category: string | null;
+  feedId: string | null;
+  signature: string;
+  isHistorical: boolean;
+  generatedAt: number;
+};
+
 export type DigestTriageUndoRecord = {
   articleId: string;
   action: TriageAction;
   removed: boolean;
+  briefingIdentity: DigestBriefingIdentity;
   previousArticle: DigestArticle;
   allArticlesIndex: number;
   topStories: DigestStoryPlacement[];
@@ -61,6 +71,34 @@ export type DigestTriageUndoRecord = {
   feedDelta: DigestFeedDelta | null;
   countDeltas: DigestCountDeltas;
 };
+
+export function getDigestBriefingIdentity(
+  digest: WeeklyDigest,
+): DigestBriefingIdentity {
+  return {
+    windowDays: digest.windowDays,
+    category: digest.category ?? null,
+    feedId: digest.feedId ?? null,
+    signature: digest.signature ?? '',
+    isHistorical: Boolean(digest.isHistorical),
+    generatedAt: digest.generatedAt,
+  };
+}
+
+export function matchesDigestBriefingIdentity(
+  digest: WeeklyDigest,
+  identity: DigestBriefingIdentity,
+): boolean {
+  const current = getDigestBriefingIdentity(digest);
+  return (
+    current.windowDays === identity.windowDays &&
+    current.category === identity.category &&
+    current.feedId === identity.feedId &&
+    current.signature === identity.signature &&
+    current.isHistorical === identity.isHistorical &&
+    current.generatedAt === identity.generatedAt
+  );
+}
 
 export type DigestTriageResult = {
   digest: WeeklyDigest;
@@ -558,6 +596,7 @@ export function applyDigestTriage(
     articleId,
     action,
     removed: shouldRemove,
+    briefingIdentity: getDigestBriefingIdentity(current),
     previousArticle,
     allArticlesIndex,
     topStories: topStoryPlacements,
@@ -585,6 +624,9 @@ export function undoDigestTriage(
   current: WeeklyDigest,
   undo: DigestTriageUndoRecord,
 ): WeeklyDigest {
+  if (!matchesDigestBriefingIdentity(current, undo.briefingIdentity)) {
+    return current;
+  }
   const prevCounts = baseInclusionCounts(current);
   const bounded = isBoundedDigest(current);
 
