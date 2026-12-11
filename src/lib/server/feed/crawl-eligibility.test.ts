@@ -1043,9 +1043,9 @@ describe('unified crawl eligibility across status, feed health, retries, and wor
       now,
     );
 
-    // Feed health counts failed forced re-extractions (and excludes saved forceOverwrite)
+    // Feed health counts failed forced re-extractions (and excludes non-forced crawled & saved forceOverwrite)
     expect(getFeedHealth('feed-reextract-1', now + 2_000)).toMatchObject({
-      crawlFailureCount: 3, // feed health also includes non-forced failed job on feed 1
+      crawlFailureCount: 2,
     });
     expect(getFeedHealth('feed-reextract-2', now + 2_000)).toMatchObject({
       crawlFailureCount: 2,

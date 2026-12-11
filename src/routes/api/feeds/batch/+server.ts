@@ -4,7 +4,10 @@ import {
   removeCategoryFromSearchQuery,
   renameCategoryInSearchQuery,
 } from '#lib/search-query.ts';
-import { isPermanentConfigSuspendedReason } from '#lib/redirect-banner.ts';
+import {
+  isConfigSuspendedReason,
+  isPermanentConfigSuspendedReason,
+} from '#lib/redirect-banner.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   CREDENTIALS_UNREADABLE_SUSPENDED_REASON,
@@ -252,10 +255,42 @@ export const POST: RequestHandler = async ({ request, locals }) => {
   }
 
   let resolvedFeedIds: string[];
-  if (body.feedIds === undefined && body.statusFilter === 'dormant') {
-    resolvedFeedIds = getAllFeedHealth(now)
-      .filter((entry) => entry.status === 'dormant')
-      .map((entry) => entry.feedId);
+  if (
+    body.feedIds === undefined &&
+    (body.statusFilter === 'dormant' ||
+      body.statusFilter === 'errored' ||
+      body.statusFilter === 'suspended')
+  ) {
+    if (body.statusFilter === 'dormant') {
+      resolvedFeedIds = getAllFeedHealth(now)
+        .filter((entry) => entry.status === 'dormant')
+        .map((entry) => entry.feedId);
+    } else if (body.statusFilter === 'errored') {
+      resolvedFeedIds = (
+        db
+          .prepare(
+            `SELECT id FROM feeds
+             WHERE enabled = 1
+               AND COALESCE(poll_suspended_reason, '') = ''
+               AND (error_count > 0 OR last_fetch_status = 'error')
+             ORDER BY id ASC`,
+          )
+          .all() as Array<{ id: string }>
+      ).map((row) => row.id);
+    } else {
+      resolvedFeedIds = (
+        db
+          .prepare(
+            `SELECT id, poll_suspended_reason FROM feeds
+             WHERE enabled = 1
+               AND COALESCE(poll_suspended_reason, '') != ''
+             ORDER BY id ASC`,
+          )
+          .all() as Array<{ id: string; poll_suspended_reason: string | null }>
+      )
+        .filter((row) => !isConfigSuspendedReason(row.poll_suspended_reason))
+        .map((row) => row.id);
+    }
     if (resolvedFeedIds.length === 0) {
       return Response.json({
         success: true,

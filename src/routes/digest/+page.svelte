@@ -22,6 +22,7 @@
   } from '#lib/client/open-article.ts';
   import {
     executeArticleTriage,
+    resolveTriageErrorToastMessage,
     type TriageAction,
   } from '#lib/client/triage.ts';
   import {
@@ -96,6 +97,7 @@
   import {
     applyDigestTriage,
     applyOfflineArticleUpdateToDigest,
+    applyOptimisticDigestOpen,
     findDigestArticle,
     undoDigestTriage,
     type DigestTriageUndoRecord,
@@ -1446,44 +1448,40 @@
     };
   }
 
-  function applyOptimisticDigestOpen(
+  function rollbackOptimisticDigestOpen(
     current: WeeklyDigest,
-    articleId: string,
+    previousArticle: DigestArticle,
     willAutoHide: boolean,
   ): WeeklyDigest {
-    const targetBefore = findDigestArticle(current, articleId);
-    if (!targetBefore) return current;
+    const targetCurrent = findDigestArticle(current, previousArticle.id);
+    if (!targetCurrent) return current;
 
-    const patchOpenArticle = (item: DigestArticle): DigestArticle =>
-      item.id === articleId
+    const patchRevertArticle = (item: DigestArticle): DigestArticle =>
+      item.id === previousArticle.id
         ? {
             ...item,
-            read: 1,
-            ...(willAutoHide ? { hidden: 1 } : {}),
+            read: previousArticle.read,
+            ...(willAutoHide ? { hidden: previousArticle.hidden } : {}),
           }
         : item;
 
-    const patchOpenStories = (
+    const patchRevertStories = (
       stories: DigestStory[] | undefined,
     ): DigestStory[] =>
       (stories || []).map((story) =>
-        story.article.id === articleId
-          ? { ...story, article: patchOpenArticle(story.article) }
+        story.article.id === previousArticle.id
+          ? { ...story, article: patchRevertArticle(story.article) }
           : story,
       );
 
-    const hasInAll = current.allArticles.some((item) => item.id === articleId);
-    const nextAllArticles = current.allArticles.map(patchOpenArticle);
+    const hasInAll = current.allArticles.some(
+      (item) => item.id === previousArticle.id,
+    );
+    const nextAllArticles = current.allArticles.map(patchRevertArticle);
     const nextThemes = (current.themes || []).map((theme) => ({
       ...theme,
-      articles: theme.articles.map(patchOpenArticle),
+      articles: theme.articles.map(patchRevertArticle),
     }));
-
-    const wasRead = isTrue(targetBefore.read);
-    const wasHiddenRead = wasRead && isTrue(targetBefore.hidden);
-    const nowHiddenRead = isTrue(targetBefore.hidden) || willAutoHide;
-    const unreadDelta = wasRead ? 0 : 1;
-    const hiddenReadDelta = !wasHiddenRead && nowHiddenRead ? 1 : 0;
 
     let readCount: number;
     let unreadCount: number;
@@ -1509,15 +1507,31 @@
         if (isTrue(item.saved)) savedCount += 1;
       }
     } else {
-      readCount = (current.inclusionCounts?.read ?? 0) + unreadDelta;
+      const revertedArticle = patchRevertArticle(targetCurrent);
+      const wasRead = isTrue(targetCurrent.read);
+      const nowRead = isTrue(revertedArticle.read);
+      const wasHiddenRead = wasRead && isTrue(targetCurrent.hidden);
+      const nowHiddenRead = nowRead && isTrue(revertedArticle.hidden);
+
+      readCount = Math.max(
+        0,
+        (current.inclusionCounts?.read ?? 0) +
+          (nowRead ? 1 : 0) -
+          (wasRead ? 1 : 0),
+      );
       unreadCount = Math.max(
         0,
-        (current.inclusionCounts?.unread ?? current.unreadArticles) -
-          unreadDelta,
+        (current.inclusionCounts?.unread ?? current.unreadArticles) +
+          (nowRead ? 0 : 1) -
+          (wasRead ? 0 : 1),
       );
       savedCount = current.inclusionCounts?.saved ?? current.savedArticles;
-      hiddenReadCount =
-        (current.inclusionCounts?.hiddenRead ?? 0) + hiddenReadDelta;
+      hiddenReadCount = Math.max(
+        0,
+        (current.inclusionCounts?.hiddenRead ?? 0) +
+          (nowHiddenRead ? 1 : 0) -
+          (wasHiddenRead ? 1 : 0),
+      );
     }
 
     return {
@@ -1525,15 +1539,15 @@
       unreadArticles: unreadCount,
       savedArticles: savedCount,
       allArticles: nextAllArticles,
-      topStories: patchOpenStories(current.topStories),
-      missedStories: patchOpenStories(current.missedStories),
+      topStories: patchRevertStories(current.topStories),
+      missedStories: patchRevertStories(current.missedStories),
       themes: nextThemes,
       briefing: current.briefing
         ? {
             ...current.briefing,
-            topSignal: patchOpenStories(current.briefing.topSignal),
-            worthYourTime: patchOpenStories(current.briefing.worthYourTime),
-            whatChanged: patchOpenStories(current.briefing.whatChanged),
+            topSignal: patchRevertStories(current.briefing.topSignal),
+            worthYourTime: patchRevertStories(current.briefing.worthYourTime),
+            whatChanged: patchRevertStories(current.briefing.whatChanged),
           }
         : current.briefing,
       inclusionCounts: {
@@ -1575,21 +1589,40 @@
       allowHidden: false,
     });
 
+    const originQueryKey = currentDigestQueryKey;
+    const originGeneratedAt = digest.generatedAt;
     digest = applyOptimisticDigestOpen(
       digest,
       previousArticle.id,
       transition.willAutoHide,
     );
 
-    await submitArticleOpenIntent({
-      scope: offlineScope(),
-      article: toOfflineSnapshot(previousArticle),
-      hideOnOpen,
-      isOnline: !isOffline,
-      onSynced: () => {
-        void invalidate('app:reader-counts');
-      },
-    });
+    try {
+      await submitArticleOpenIntent({
+        scope: offlineScope(),
+        article: toOfflineSnapshot(previousArticle),
+        hideOnOpen,
+        isOnline: !isOffline,
+        onSynced: () => {
+          void invalidate('app:reader-counts');
+        },
+      });
+    } catch (err) {
+      if (
+        currentDigestQueryKey === originQueryKey &&
+        digest.generatedAt === originGeneratedAt
+      ) {
+        digest = rollbackOptimisticDigestOpen(
+          digest,
+          previousArticle,
+          transition.willAutoHide,
+        );
+      }
+      addToast(
+        resolveTriageErrorToastMessage(err, 'Could not mark article as opened'),
+        'error',
+      );
+    }
   }
 
   function getVisibleDigestCardElements(): HTMLElement[] {
@@ -1646,6 +1679,7 @@
     const targetArticle = findDigestArticle(digest, articleId);
     if (!targetArticle) return;
 
+    const originQueryKey = currentDigestQueryKey;
     const action = resolveEffectiveTriageAction(targetArticle, requested);
     const shouldRemove = action === 'hide' || action === 'thumbs_down';
     let triageUndo: DigestTriageUndoRecord | null = null;
@@ -1817,29 +1851,37 @@
           void cacheArticles(scope, [previousOfflineSnapshot]).catch(
             () => undefined,
           );
-          if (triageUndo) {
-            digest = undoDigestTriage(digest, triageUndo);
-          }
-          const mergedDigest = $state.snapshot(digest);
-          if (
-            mergedDigest.totalArticles > 0 &&
-            mergedDigest.synthesisStatus !== 'empty' &&
-            mergedDigest.synthesisStatus !== 'fallback'
-          ) {
-            void cacheDigest(
-              scope,
-              buildCacheDigestRecord(
-                mergedDigest,
-                mergedDigest.windowDays || selectedDays,
-              ),
-              {},
-              { preserveArticleOrder: true },
-            ).catch(() => undefined);
+          if (currentDigestQueryKey === originQueryKey) {
+            if (triageUndo) {
+              digest = undoDigestTriage(digest, triageUndo);
+            }
+            if (!usingScopedOfflineFallback) {
+              const mergedDigest = $state.snapshot(digest);
+              if (
+                mergedDigest.totalArticles > 0 &&
+                mergedDigest.synthesisStatus !== 'empty' &&
+                mergedDigest.synthesisStatus !== 'fallback'
+              ) {
+                void cacheDigest(
+                  scope,
+                  buildCacheDigestRecord(
+                    mergedDigest,
+                    mergedDigest.windowDays || selectedDays,
+                  ),
+                  {},
+                  { preserveArticleOrder: true },
+                ).catch(() => undefined);
+              }
+            }
           }
           void reconcileCachedDigestsInStore(scope).catch(() => undefined);
         },
       });
-      if (hasResolvedDigest) {
+      if (
+        hasResolvedDigest &&
+        currentDigestQueryKey === originQueryKey &&
+        !usingScopedOfflineFallback
+      ) {
         const snapshotDigest = $state.snapshot(digest);
         if (
           snapshotDigest.totalArticles > 0 &&
@@ -1859,48 +1901,54 @@
       }
       void reconcileCachedDigestsInStore(scope).catch(() => undefined);
     } catch (err) {
-      if (triageUndo) {
-        digest = undoDigestTriage(digest, triageUndo);
-      }
-      if (wasFocusedOnRemovedArticle) {
-        await tick();
-        const visibleAfterRestore = getVisibleDigestCardElements();
-        const restoredCard =
-          (removedCardKey
-            ? visibleAfterRestore.find(
-                (el) => el.dataset.digestCard === removedCardKey,
-              )
-            : undefined) ??
-          visibleAfterRestore.find(
-            (el) => el.dataset.articleId === articleId,
-          ) ??
-          null;
-        const restoredLink =
-          restoredCard?.querySelector<HTMLElement>(
-            '[data-digest-primary-link]',
-          ) ?? null;
-        if (focusGuard?.hadFocus) {
-          if (
-            focusGuard.restore(
-              [
-                () => restoredLink,
-                () =>
-                  (digestHeadingEl?.isConnected ? digestHeadingEl : null) ??
-                  findElementById('digest-heading'),
-                () => refreshButtonEl,
-              ],
-              { preventScroll: true },
-            )
-          ) {
-            focusedCardKey = restoredCard?.dataset.digestCard ?? removedCardKey;
+      if (currentDigestQueryKey === originQueryKey) {
+        if (triageUndo) {
+          digest = undoDigestTriage(digest, triageUndo);
+        }
+        if (wasFocusedOnRemovedArticle) {
+          await tick();
+          if (currentDigestQueryKey === originQueryKey) {
+            const visibleAfterRestore = getVisibleDigestCardElements();
+            const restoredCard =
+              (removedCardKey
+                ? visibleAfterRestore.find(
+                    (el) => el.dataset.digestCard === removedCardKey,
+                  )
+                : undefined) ??
+              visibleAfterRestore.find(
+                (el) => el.dataset.articleId === articleId,
+              ) ??
+              null;
+            const restoredLink =
+              restoredCard?.querySelector<HTMLElement>(
+                '[data-digest-primary-link]',
+              ) ?? null;
+            if (focusGuard?.hadFocus) {
+              if (
+                focusGuard.restore(
+                  [
+                    () => restoredLink,
+                    () =>
+                      (digestHeadingEl?.isConnected ? digestHeadingEl : null) ??
+                      findElementById('digest-heading'),
+                    () => refreshButtonEl,
+                  ],
+                  { preventScroll: true },
+                )
+              ) {
+                focusedCardKey =
+                  restoredCard?.dataset.digestCard ?? removedCardKey;
+              }
+            } else if (
+              handoffTargetEl &&
+              typeof document !== 'undefined' &&
+              document.activeElement === handoffTargetEl &&
+              focusElement(restoredLink, { preventScroll: true })
+            ) {
+              focusedCardKey =
+                restoredCard?.dataset.digestCard ?? removedCardKey;
+            }
           }
-        } else if (
-          handoffTargetEl &&
-          typeof document !== 'undefined' &&
-          document.activeElement === handoffTargetEl &&
-          focusElement(restoredLink, { preventScroll: true })
-        ) {
-          focusedCardKey = restoredCard?.dataset.digestCard ?? removedCardKey;
         }
       }
       console.error('Briefing triage action failed', err);

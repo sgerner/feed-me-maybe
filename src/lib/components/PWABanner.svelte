@@ -1,10 +1,33 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { getContext, onMount } from 'svelte';
   import { fly } from 'svelte/transition';
+  import { getToasts } from '#lib/stores/toast.svelte.ts';
+  import {
+    hasShortcutModifiers,
+    isModalTargetOrOpen,
+    SHORTCUT_SHELL_CONTEXT_KEY,
+    type ShortcutShellContext,
+  } from '#lib/utils/keyboard-shortcuts.ts';
+
+  let {
+    suppressed = false,
+    offline = false,
+  }: {
+    suppressed?: boolean;
+    offline?: boolean;
+  } = $props();
+
+  const toasts = getToasts();
+  const shortcutShell = getContext<ShortcutShellContext | undefined>(
+    SHORTCUT_SHELL_CONTEXT_KEY,
+  );
 
   let showBanner = $state(false);
   let platform = $state<'ios' | 'android' | 'other'>('other');
   let deferredPrompt = $state<any>(null);
+  let bannerEl = $state<HTMLDivElement | null>(null);
+
+  const isVisible = $derived(showBanner && !suppressed && toasts.length === 0);
 
   function readDismissedFlag(): boolean {
     try {
@@ -24,6 +47,37 @@
       }
     } catch {
       // Ignore storage exceptions in private or sandboxed browser contexts.
+    }
+  }
+
+  function prefersReducedMotion(): boolean {
+    if (typeof window === 'undefined') return false;
+    return Boolean(
+      window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches,
+    );
+  }
+
+  function getBannerTransitionParams(): { y: number; duration: number } {
+    return prefersReducedMotion()
+      ? { y: 0, duration: 0 }
+      : { y: 100, duration: 500 };
+  }
+
+  function shouldRestoreFocusToMain(): boolean {
+    if (typeof document === 'undefined' || !bannerEl) return false;
+    const activeElement = document.activeElement;
+    return activeElement instanceof Node && bannerEl.contains(activeElement);
+  }
+
+  function focusMainContent(): void {
+    if (shortcutShell) {
+      shortcutShell.focusMainContent();
+      return;
+    }
+    if (typeof document === 'undefined') return;
+    const mainContent = document.getElementById('main-content');
+    if (mainContent instanceof HTMLElement) {
+      mainContent.focus({ preventScroll: true });
     }
   }
 
@@ -55,6 +109,16 @@
       // Show our custom banner
       showBanner = true;
     };
+    const handleAppInstalled = () => {
+      if (iosTimer !== null) {
+        clearTimeout(iosTimer);
+        iosTimer = null;
+      }
+      deferredPrompt = null;
+      dismiss();
+    };
+
+    window.addEventListener('appinstalled', handleAppInstalled);
 
     if (isIOS) {
       platform = 'ios';
@@ -73,6 +137,7 @@
         clearTimeout(iosTimer);
         iosTimer = null;
       }
+      window.removeEventListener('appinstalled', handleAppInstalled);
       window.removeEventListener(
         'beforeinstallprompt',
         handleBeforeInstallPrompt,
@@ -80,14 +145,43 @@
     };
   });
 
+  $effect(() => {
+    if (!isVisible || typeof document === 'undefined') return;
+
+    const handleKeydown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      if (
+        event.defaultPrevented ||
+        event.repeat ||
+        event.shiftKey ||
+        hasShortcutModifiers(event)
+      ) {
+        return;
+      }
+      if (isModalTargetOrOpen(event.target, document)) return;
+
+      event.preventDefault();
+      dismiss();
+    };
+
+    document.addEventListener('keydown', handleKeydown);
+    return () => {
+      document.removeEventListener('keydown', handleKeydown);
+    };
+  });
+
   async function handleInstall() {
     if (platform === 'android' && deferredPrompt) {
-      deferredPrompt.prompt();
-      const { outcome } = await deferredPrompt.userChoice;
-      if (outcome === 'accepted') {
+      const promptEvent = deferredPrompt;
+      try {
+        await promptEvent.prompt();
+        await promptEvent.userChoice;
+      } catch {
+        // Dismiss cleanly if the browser install prompt throws or rejects.
+      } finally {
+        deferredPrompt = null;
         dismiss();
       }
-      deferredPrompt = null;
     } else {
       // For iOS or if prompt is missing, just dismiss (instructions already shown)
       dismiss();
@@ -95,15 +189,24 @@
   }
 
   function dismiss() {
+    const restoreFocus = shouldRestoreFocusToMain();
     showBanner = false;
     persistDismissedFlag();
+    if (restoreFocus) {
+      focusMainContent();
+    }
   }
 </script>
 
-{#if showBanner}
+{#if isVisible}
   <div
-    class="fixed bottom-20 left-4 right-4 z-[100] md:bottom-8 md:left-auto md:right-8 md:max-w-sm"
-    transition:fly={{ y: 100, duration: 500 }}
+    bind:this={bannerEl}
+    role="region"
+    aria-label="Install Feed Me Maybe"
+    class="fixed left-4 right-4 z-40 md:bottom-8 md:left-auto md:right-8 md:max-w-sm {offline
+      ? 'bottom-[calc(var(--fmm-mobile-nav-height)+var(--fmm-mobile-status-height)+1rem+env(safe-area-inset-bottom))]'
+      : 'bottom-[calc(var(--fmm-mobile-nav-height)+1rem+env(safe-area-inset-bottom))]'}"
+    transition:fly={getBannerTransitionParams()}
   >
     <div class="glass-card flex flex-col gap-4 p-5 shadow-2xl">
       <div class="flex items-start justify-between">

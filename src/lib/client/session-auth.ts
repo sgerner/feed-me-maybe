@@ -1,9 +1,3 @@
-export const SESSION_AUTH_CHANGE_EVENT = 'feed-me-maybe:session-auth-change';
-
-export type SessionAuthChangeDetail = {
-  expired: boolean;
-};
-
 type SessionAuthListener = (expired: boolean) => void;
 
 let sessionExpiredState = false;

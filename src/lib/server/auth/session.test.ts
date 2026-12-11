@@ -13,6 +13,7 @@ import { getDb } from '#lib/server/db/index.ts';
 import {
   clearSessionCookie,
   createSession,
+  deriveClientSessionId,
   getSessionCookieName,
   SESSION_MAX_AGE_MS,
   SESSION_RENEWAL_INTERVAL_MS,
@@ -349,5 +350,52 @@ describe('adaptive cookie security and sliding 30-day sessions', () => {
         }),
       }),
     ]);
+  });
+
+  it('derives a one-way s_-prefixed client session fingerprint that never equals raw sessionId or offline', () => {
+    const previousAppSecret = process.env.APP_SECRET;
+    try {
+      process.env.APP_SECRET =
+        'secret-a-for-client-session-fingerprint-32chars';
+      const rawA = '11111111-2222-4333-8444-555555555555';
+      const rawB = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+
+      const derivedA1 = deriveClientSessionId(rawA);
+      const derivedA2 = deriveClientSessionId(rawA);
+      const derivedB = deriveClientSessionId(rawB);
+      const derivedOffline = deriveClientSessionId('offline');
+
+      expect(derivedA1).toMatch(/^s_[A-Za-z0-9_-]{32,}$/);
+      expect(derivedA1).toBe(derivedA2);
+      expect(derivedA1).not.toBe(rawA);
+      expect(derivedA1).not.toBe('offline');
+      expect(derivedA1).not.toContain(rawA);
+      expect(derivedB).toMatch(/^s_[A-Za-z0-9_-]{32,}$/);
+      expect(derivedB).not.toBe(derivedA1);
+      expect(derivedOffline).toMatch(/^s_[A-Za-z0-9_-]{32,}$/);
+      expect(derivedOffline).not.toBe('offline');
+
+      // Rotating APP_SECRET changes the derived fingerprint
+      process.env.APP_SECRET =
+        'secret-b-for-client-session-fingerprint-32chars';
+      const derivedARotated = deriveClientSessionId(rawA);
+      expect(derivedARotated).toMatch(/^s_[A-Za-z0-9_-]{32,}$/);
+      expect(derivedARotated).not.toBe(derivedA1);
+      expect(derivedARotated).not.toBe(rawA);
+
+      // Empty/unset APP_SECRET still derives a deterministic process-scoped token
+      process.env.APP_SECRET = '';
+      const fallbackA1 = deriveClientSessionId(rawA);
+      const fallbackA2 = deriveClientSessionId(rawA);
+      const fallbackB = deriveClientSessionId(rawB);
+      expect(fallbackA1).toMatch(/^s_[A-Za-z0-9_-]{32,}$/);
+      expect(fallbackA1).toBe(fallbackA2);
+      expect(fallbackA1).not.toBe(rawA);
+      expect(fallbackA1).not.toBe('offline');
+      expect(fallbackA1).not.toBe(fallbackB);
+    } finally {
+      if (previousAppSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = previousAppSecret;
+    }
   });
 });
