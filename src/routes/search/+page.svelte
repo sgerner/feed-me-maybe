@@ -49,11 +49,13 @@
   } from '#lib/offline/index.ts';
   import {
     applyOperatorSuggestionToQuery,
+    clearQueryFilters,
     deriveToolbarStateFromQuery,
     getSearchOperatorSuggestions,
     parseSearchQuery,
     SearchQueryError,
     setQueryCategoryFilter,
+    setQueryCustomDateRange,
     setQueryDatePreset,
     setQueryFeedFilter,
     setQueryScope,
@@ -164,6 +166,8 @@
   const MAX_SNAPSHOT_ITEMS = 250;
   const SEARCH_SNAPSHOT_KEY_PREFIX = 'feed-me-maybe:search-snapshot:';
   const ARTICLE_LIST_SCROLL_KEY_PREFIX = 'feed-me-maybe:article-list-scroll:';
+  const RECENT_SEARCHES_KEY_PREFIX = 'feed-me-maybe:recent-searches:';
+  const MAX_RECENT_SEARCHES = 8;
 
   const FILTERS = SEARCH_STATE_FILTERS;
 
@@ -177,7 +181,7 @@
   ];
 
   const DATE_PRESET_OPTIONS: ReadonlyArray<{
-    value: Exclude<SearchDatePresetValue, 'custom'>;
+    value: SearchDatePresetValue;
     label: string;
   }> = [
     { value: '', label: 'Any time' },
@@ -185,6 +189,7 @@
     { value: '7d', label: 'Last 7 days' },
     { value: '30d', label: 'Last 30 days' },
     { value: 'P1Y', label: 'Past year' },
+    { value: 'custom', label: 'Custom range' },
   ];
 
   const SORT_OPTIONS: Array<{ value: SearchSort; label: string }> = [
@@ -270,6 +275,10 @@
   let showSavedSearchDetails = $state(initialSavedSearches.length > 0);
   let autoExpandedSavedSearches = initialSavedSearches.length > 0;
   let showFilters = $state(true);
+  let customDateMode = $state(false);
+  let customDateFromInput = $state('');
+  let customDateToInput = $state('');
+  let recentSearches = $state<string[]>([]);
   let saveSearchName = $state('');
   let saveSearchPinned = $state(true);
   let pendingRelevanceRefreshCount = $state(0);
@@ -370,6 +379,22 @@
   const activeFeed = $derived(derivedToolbar.feedValue);
   const activeCategory = $derived(derivedToolbar.categoryValue);
   const activeDatePreset = $derived(derivedToolbar.datePreset);
+  const showCustomDateRange = $derived(
+    customDateMode || activeDatePreset === 'custom',
+  );
+  const selectedDatePreset = $derived<SearchDatePresetValue>(
+    showCustomDateRange ? 'custom' : activeDatePreset,
+  );
+  const customDateRangeInvalid = $derived(
+    Boolean(
+      customDateFromInput &&
+      customDateToInput &&
+      customDateFromInput > customDateToInput,
+    ),
+  );
+  const hasResettableFilters = $derived(
+    derivedToolbar.activeFilterCount > 0 || customDateMode,
+  );
   const activeFeedOption = $derived(
     activeFeed
       ? (availableFeeds.find(
@@ -407,6 +432,137 @@
   const showOperatorSuggestions = $derived(
     inputFocused && !suggestionsDismissed && operatorSuggestions.length > 0,
   );
+  const showRecentSearches = $derived(
+    inputFocused && !suggestionsDismissed && recentSearches.length > 0,
+  );
+  const showFocusPanel = $derived(
+    showOperatorSuggestions || showRecentSearches,
+  );
+
+  $effect(() => {
+    const preset = derivedToolbar.datePreset;
+    const derivedFrom = derivedToolbar.customDateFrom;
+    const derivedTo = derivedToolbar.customDateTo;
+    if (preset === 'custom') {
+      customDateMode = true;
+      customDateFromInput = derivedFrom;
+      customDateToInput = derivedTo;
+    } else if (preset !== '') {
+      customDateMode = false;
+      customDateFromInput = '';
+      customDateToInput = '';
+    } else if (!untrack(() => customDateMode)) {
+      customDateFromInput = '';
+      customDateToInput = '';
+    }
+  });
+
+  function recentSearchesStorageKey(scope = offlineScope()): string {
+    return `${RECENT_SEARCHES_KEY_PREFIX}${scope}`;
+  }
+
+  function normalizeRecentSearchList(raw: unknown): string[] {
+    if (!Array.isArray(raw)) return [];
+    const seen = new SvelteSet<string>();
+    const normalized: string[] = [];
+    for (const item of raw) {
+      if (typeof item !== 'string') continue;
+      const trimmed = item.trim();
+      if (!trimmed) continue;
+      const key = trimmed.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      normalized.push(trimmed);
+      if (normalized.length >= MAX_RECENT_SEARCHES) break;
+    }
+    return normalized;
+  }
+
+  function readRecentSearches(scope = offlineScope()): string[] {
+    if (typeof localStorage === 'undefined') return [];
+    try {
+      const raw = localStorage.getItem(recentSearchesStorageKey(scope));
+      if (!raw) return [];
+      return normalizeRecentSearchList(JSON.parse(raw));
+    } catch {
+      return [];
+    }
+  }
+
+  function writeRecentSearches(items: string[], scope = offlineScope()): void {
+    if (typeof localStorage === 'undefined') return;
+    try {
+      const key = recentSearchesStorageKey(scope);
+      if (items.length === 0) {
+        localStorage.removeItem(key);
+      } else {
+        localStorage.setItem(key, JSON.stringify(items));
+      }
+    } catch {
+      // Ignore storage failures in private browsing or quota-exhausted environments.
+    }
+  }
+
+  function recordRecentSearch(rawQuery: string): void {
+    const trimmed = rawQuery.trim();
+    if (!trimmed) return;
+    const lower = trimmed.toLowerCase();
+    const next = [
+      trimmed,
+      ...recentSearches.filter((item) => item.toLowerCase() !== lower),
+    ].slice(0, MAX_RECENT_SEARCHES);
+    recentSearches = next;
+    writeRecentSearches(next);
+  }
+
+  function removeRecentSearch(targetQuery: string): void {
+    const lower = targetQuery.trim().toLowerCase();
+    const next = recentSearches.filter((item) => item.toLowerCase() !== lower);
+    recentSearches = next;
+    writeRecentSearches(next);
+  }
+
+  function clearRecentSearches(): void {
+    recentSearches = [];
+    writeRecentSearches([]);
+  }
+
+  function clearAllRecentSearchesStorage(): void {
+    recentSearches = [];
+    if (typeof localStorage === 'undefined') return;
+    try {
+      const keysToRemove: string[] = [];
+      for (let i = 0; i < localStorage.length; i += 1) {
+        const key = localStorage.key(i);
+        if (key && key.startsWith(RECENT_SEARCHES_KEY_PREFIX)) {
+          keysToRemove.push(key);
+        }
+      }
+      for (const key of keysToRemove) {
+        localStorage.removeItem(key);
+      }
+      localStorage.removeItem(recentSearchesStorageKey());
+    } catch {
+      // Ignore storage failures in private browsing or restricted environments.
+    }
+  }
+
+  function applyRecentSearch(recentQuery: string): void {
+    const trimmed = recentQuery.trim();
+    if (!trimmed) return;
+    query = trimmed;
+    cursorIndex = trimmed.length;
+    suggestionsDismissed = true;
+    activeSuggestionIndex = -1;
+    showFilters = true;
+    resetSearchScrollAndSnapshot();
+    void runSearch(true, { allowIncompleteStrip: true });
+  }
+
+  $effect(() => {
+    const scope = offlineScope();
+    recentSearches = readRecentSearches(scope);
+  });
 
   afterNavigate((navigation) => {
     if (navigation.to?.url.pathname !== '/search') {
@@ -883,7 +1039,7 @@
       selectOperatorSuggestion(operatorSuggestions[activeSuggestionIndex]);
       return;
     }
-    if (event.key === 'Escape' && showOperatorSuggestions) {
+    if (event.key === 'Escape' && showFocusPanel) {
       event.preventDefault();
       suggestionsDismissed = true;
       activeSuggestionIndex = -1;
@@ -1006,6 +1162,9 @@
       statusAnnouncement = result.articles.length
         ? `Showing ${result.total} ${result.total === 1 ? 'cached match' : 'cached matches'} from your offline reading shelf.`
         : 'No cached stories match this search.';
+      if (searchQuery.trim()) {
+        recordRecentSearch(searchQuery);
+      }
       if (updateUrl) {
         await syncSearchUrl(params);
       }
@@ -1035,6 +1194,7 @@
       allowIncompleteStrip?: boolean;
       preserveError?: boolean;
       trigger?: HTMLElement | null;
+      silent?: boolean;
     } = {},
   ): Promise<boolean> {
     const focusGuard = options.trigger
@@ -1049,12 +1209,16 @@
     loadMoreUnauthorized = false;
     const controller = new AbortController();
     searchController = controller;
-    loading = true;
+    if (!options.silent) {
+      loading = true;
+    }
     if (!options.preserveError) {
       errorMessage = '';
     }
     searchUnauthorized = false;
-    statusAnnouncement = 'Searching your library.';
+    if (!options.silent) {
+      statusAnnouncement = 'Searching your library.';
+    }
     if (focusGuard?.hadFocus) {
       focusGuard.focusInterim(
         () =>
@@ -1135,6 +1299,9 @@
       lastKnownScrollTop = 0;
       awaitingReaderReturnFlag = false;
       writeSearchSnapshot(0, false);
+      if (searchQuery.trim()) {
+        recordRecentSearch(searchQuery);
+      }
 
       if (updateUrl) {
         await syncSearchUrl(params);
@@ -1289,6 +1456,7 @@
     cachedFeedToken = readSessionFeedToken();
     const handlePrivateDataCleared = () => {
       cachedFeedToken = '';
+      clearAllRecentSearchesStorage();
     };
     window.addEventListener(
       OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
@@ -1871,7 +2039,18 @@
   }
 
   function applyDatePreset(nextDate: SearchDatePresetValue) {
-    if (nextDate === 'custom') return;
+    if (nextDate === 'custom') {
+      customDateMode = true;
+      if (activeDatePreset !== 'custom' && activeDatePreset !== '') {
+        query = setQueryDatePreset(query, '');
+        cursorIndex = query.length;
+      }
+      showFilters = true;
+      return;
+    }
+    customDateMode = false;
+    customDateFromInput = '';
+    customDateToInput = '';
     query = setQueryDatePreset(query, nextDate);
     cursorIndex = query.length;
     showFilters = true;
@@ -1879,6 +2058,66 @@
       resetSearchScrollAndSnapshot();
       void runSearch(true, { allowIncompleteStrip: true });
     }
+  }
+
+  function sanitizeSearchDateInput(value: string): string {
+    const trimmed = value.trim();
+    return /^\d{4}-\d{2}-\d{2}$/.test(trimmed) ? trimmed : '';
+  }
+
+  function handleCustomDateChange(field: 'from' | 'to', value: string) {
+    const clean = sanitizeSearchDateInput(value);
+    if (field === 'from') {
+      customDateFromInput = clean;
+    } else {
+      customDateToInput = clean;
+    }
+    const nextFrom = field === 'from' ? clean : customDateFromInput;
+    const nextTo = field === 'to' ? clean : customDateToInput;
+    if (nextFrom && nextTo && nextFrom > nextTo) {
+      return;
+    }
+    customDateMode = true;
+    query = setQueryCustomDateRange(query, nextFrom, nextTo);
+    cursorIndex = query.length;
+    showFilters = true;
+    if (buildSearchQuery(true) || searched) {
+      resetSearchScrollAndSnapshot();
+      void runSearch(true, { allowIncompleteStrip: true });
+    }
+  }
+
+  function resetSearchFilters() {
+    customDateMode = false;
+    customDateFromInput = '';
+    customDateToInput = '';
+    const nextQuery = clearQueryFilters(query);
+    query = nextQuery;
+    cursorIndex = nextQuery.length;
+    showFilters = true;
+    resetSearchScrollAndSnapshot();
+    if (buildSearchQuery(true)) {
+      void runSearch(true, { allowIncompleteStrip: true });
+      return;
+    }
+    searchSequence += 1;
+    searchController?.abort();
+    loadMoreController?.abort();
+    resetLiveSearchState();
+    loading = false;
+    loadingMore = false;
+    activeSearchQuery = '';
+    articles = [];
+    baseTotal = 0;
+    snapshotCountDelta = 0;
+    nextCursor = null;
+    boundedNextCursor = null;
+    searched = false;
+    offlineResults = false;
+    errorMessage = '';
+    loadMoreError = '';
+    statusAnnouncement = 'Filters reset.';
+    void syncSearchUrl(new SvelteURLSearchParams());
   }
 
   async function toggleSourceFeed(
@@ -2312,6 +2551,9 @@
       loadingMore = false;
       query = '';
       cursorIndex = 0;
+      customDateMode = false;
+      customDateFromInput = '';
+      customDateToInput = '';
       suggestionsDismissed = false;
       activeSuggestionIndex = -1;
       preferredSort = rawUrlSort;
@@ -2729,48 +2971,117 @@
     </div>
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div
-      class="mt-2 rounded-sm border border-white/10 bg-surface-900/80 p-2 backdrop-blur-md {showOperatorSuggestions
-        ? 'flex flex-wrap items-start gap-1.5'
+      class="mt-2 rounded-sm border border-white/10 bg-surface-900/80 p-2 backdrop-blur-md {showFocusPanel
+        ? 'flex flex-col gap-2'
         : 'hidden'}"
-      hidden={!showOperatorSuggestions}
+      hidden={!showFocusPanel}
       onmousedown={(event) => event.preventDefault()}
     >
-      <span
-        class="shrink-0 px-1.5 py-1.5 text-[11px] font-semibold leading-none text-surface-400"
-      >
-        Operators:
-      </span>
-      <div
-        id="search-operator-suggestions"
-        role="listbox"
-        aria-label="Search operator suggestions"
-        class="flex min-w-0 flex-1 flex-wrap items-center gap-1.5"
-      >
-        {#if showOperatorSuggestions}
-          {#each operatorSuggestions as suggestion, idx (suggestion.label)}
-            <button
-              id="search-suggestion-{idx}"
-              type="button"
-              role="option"
-              tabindex="-1"
-              aria-selected={activeSuggestionIndex === idx}
-              title={suggestion.description}
-              class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition {activeSuggestionIndex ===
-              idx
-                ? 'border-primary-400/50 bg-primary-500/20 text-primary-100'
-                : 'border-white/10 bg-white/5 text-surface-200 hover:border-primary-400/40 hover:bg-primary-500/15'}"
-              onmousedown={(event) => event.preventDefault()}
-              onclick={() => selectOperatorSuggestion(suggestion)}
+      {#if showRecentSearches}
+        <div
+          class="flex flex-wrap items-center justify-between gap-2"
+          data-recent-searches
+        >
+          <div class="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+            <span
+              class="shrink-0 px-1.5 py-1 text-[11px] font-semibold leading-none text-surface-400"
             >
-              <code class="font-mono text-[11px] text-primary-300">
-                {suggestion.label}
-              </code>
-              <span class="hidden text-[11px] text-surface-400 sm:inline">
-                {suggestion.description}
+              Recent:
+            </span>
+            {#each recentSearches as recentQuery (recentQuery)}
+              <span
+                class="inline-flex max-w-full items-center gap-1 rounded-full border border-white/10 bg-white/5 pl-2.5 pr-1 py-0.5 text-xs text-surface-200 transition hover:border-primary-400/40 hover:bg-primary-500/15"
+              >
+                <button
+                  type="button"
+                  tabindex="-1"
+                  class="max-w-56 truncate py-0.5 text-left font-mono text-[11px] text-primary-200 hover:text-primary-100"
+                  onmousedown={(event) => event.preventDefault()}
+                  onclick={() => applyRecentSearch(recentQuery)}
+                >
+                  {recentQuery}
+                </button>
+                <button
+                  type="button"
+                  tabindex="-1"
+                  aria-label="Remove recent search {recentQuery}"
+                  class="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-surface-400 transition hover:bg-white/10 hover:text-surface-100"
+                  onmousedown={(event) => event.preventDefault()}
+                  onclick={() => removeRecentSearch(recentQuery)}
+                >
+                  <svg
+                    xmlns="http://www.w3.org/2000/svg"
+                    width="12"
+                    height="12"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    aria-hidden="true"
+                  >
+                    <path d="M18 6 6 18" /><path d="m6 6 12 12" />
+                  </svg>
+                </button>
               </span>
-            </button>
-          {/each}
-        {/if}
+            {/each}
+          </div>
+          <button
+            type="button"
+            tabindex="-1"
+            data-clear-recent-searches
+            class="shrink-0 px-1.5 py-1 text-[11px] font-medium text-surface-400 transition hover:text-surface-100"
+            onmousedown={(event) => event.preventDefault()}
+            onclick={clearRecentSearches}
+          >
+            Clear
+          </button>
+        </div>
+      {/if}
+      <div
+        class="{showOperatorSuggestions
+          ? 'flex flex-wrap items-start gap-1.5'
+          : 'hidden'} {showRecentSearches && showOperatorSuggestions
+          ? 'border-t border-white/10 pt-2'
+          : ''}"
+        hidden={!showOperatorSuggestions}
+      >
+        <span
+          class="shrink-0 px-1.5 py-1.5 text-[11px] font-semibold leading-none text-surface-400"
+        >
+          Operators:
+        </span>
+        <div
+          id="search-operator-suggestions"
+          role="listbox"
+          aria-label="Search operator suggestions"
+          class="flex min-w-0 flex-1 flex-wrap items-center gap-1.5"
+        >
+          {#if showOperatorSuggestions}
+            {#each operatorSuggestions as suggestion, idx (suggestion.label)}
+              <button
+                id="search-suggestion-{idx}"
+                type="button"
+                role="option"
+                tabindex="-1"
+                aria-selected={activeSuggestionIndex === idx}
+                title={suggestion.description}
+                class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition {activeSuggestionIndex ===
+                idx
+                  ? 'border-primary-400/50 bg-primary-500/20 text-primary-100'
+                  : 'border-white/10 bg-white/5 text-surface-200 hover:border-primary-400/40 hover:bg-primary-500/15'}"
+                onmousedown={(event) => event.preventDefault()}
+                onclick={() => selectOperatorSuggestion(suggestion)}
+              >
+                <code class="font-mono text-[11px] text-primary-300">
+                  {suggestion.label}
+                </code>
+                <span class="hidden text-[11px] text-surface-400 sm:inline">
+                  {suggestion.description}
+                </span>
+              </button>
+            {/each}
+          {/if}
+        </div>
       </div>
     </div>
   </form>
@@ -2942,21 +3253,102 @@
             <select
               id="search-date-select"
               class="select glass-input h-8 px-2.5 py-0 text-xs"
-              value={activeDatePreset}
+              value={selectedDatePreset}
               onchange={(event) =>
                 applyDatePreset(
                   event.currentTarget.value as SearchDatePresetValue,
                 )}
             >
               {#each DATE_PRESET_OPTIONS as option (option.value)}
-                <option value={option.value}>{option.label}</option>
+                <option
+                  value={option.value}
+                  selected={selectedDatePreset === option.value}
+                >
+                  {option.label}
+                </option>
               {/each}
-              {#if activeDatePreset === 'custom'}
-                <option value="custom">Custom date</option>
-              {/if}
             </select>
           </label>
         </div>
+
+        {#if showCustomDateRange || hasResettableFilters}
+          <div
+            class="flex w-full flex-wrap items-center justify-between gap-2 border-t border-white/10 pt-2.5"
+          >
+            {#if showCustomDateRange}
+              <div
+                class="flex flex-wrap items-center gap-2 text-xs text-surface-300"
+                data-search-custom-range
+              >
+                <label
+                  class="inline-flex items-center gap-1.5"
+                  for="search-date-from"
+                >
+                  <span class="font-medium text-surface-200">From</span>
+                  <input
+                    id="search-date-from"
+                    type="date"
+                    aria-label="Published from date"
+                    value={customDateFromInput}
+                    onchange={(event) =>
+                      handleCustomDateChange(
+                        'from',
+                        (event.currentTarget as HTMLInputElement).value,
+                      )}
+                    class="input glass-input h-8 !w-auto px-2.5 py-0 text-xs"
+                  />
+                </label>
+                <label
+                  class="inline-flex items-center gap-1.5"
+                  for="search-date-to"
+                >
+                  <span class="font-medium text-surface-200">To</span>
+                  <input
+                    id="search-date-to"
+                    type="date"
+                    aria-label="Published to date"
+                    value={customDateToInput}
+                    onchange={(event) =>
+                      handleCustomDateChange(
+                        'to',
+                        (event.currentTarget as HTMLInputElement).value,
+                      )}
+                    class="input glass-input h-8 !w-auto px-2.5 py-0 text-xs"
+                  />
+                </label>
+                {#if customDateRangeInvalid}
+                  <span class="text-xs text-error-300" role="alert">
+                    Start date must be on or before end date.
+                  </span>
+                {/if}
+              </div>
+            {/if}
+
+            {#if hasResettableFilters}
+              <button
+                type="button"
+                data-reset-search-filters
+                class="btn preset-tonal inline-flex h-8 items-center gap-1.5 px-3 text-xs sm:ml-auto"
+                onclick={resetSearchFilters}
+              >
+                <svg
+                  xmlns="http://www.w3.org/2000/svg"
+                  width="13"
+                  height="13"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  aria-hidden="true"
+                >
+                  <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+                  <path d="M3 3v5h5" />
+                </svg>
+                <span>Reset filters</span>
+              </button>
+            {/if}
+          </div>
+        {/if}
       </div>
     {/snippet}
   </FeedToolbar>
@@ -3536,6 +3928,15 @@
       )}
       matchesArticleFilter={matchesActiveSearchArticle}
       onSnapshotCountDelta={handleSnapshotCountDelta}
+      onPreferenceMutation={async () => {
+        invalidateReaderCounts();
+        if (
+          !offlineResults &&
+          (typeof navigator === 'undefined' || navigator.onLine !== false)
+        ) {
+          await runSearch(false, { silent: true });
+        }
+      }}
       queuePagination={searchQueuePagination}
       streamOrigin={activeSearchOrigin}
       emptyTitle={offlineResults

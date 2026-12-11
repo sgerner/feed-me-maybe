@@ -86,9 +86,9 @@ export type RecoveryArticle = {
   cached?: RecoveryCachedArticle;
 };
 
-export const MAX_RECOVERY_EXCERPT_CHARS = 280;
+const MAX_RECOVERY_EXCERPT_CHARS = 280;
 
-export function formatRecoveryExcerpt(
+function formatRecoveryExcerpt(
   value: string | null | undefined,
 ): string | null {
   const plain = stripSearchHtml(value);
@@ -134,7 +134,7 @@ export function effectiveHideReason(article: RecoveryArticle): HideReason {
   );
 }
 
-export function matchesActiveReason(
+function matchesActiveReason(
   reason: HideReason,
   filter: RecoveryReasonFilter,
 ): boolean {

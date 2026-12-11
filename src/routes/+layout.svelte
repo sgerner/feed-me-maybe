@@ -229,6 +229,7 @@
   let suppressAddFeedCleanupFocus = false;
   let stopOfflineSync: (() => void) | null = null;
   let loggingOut = $state(false);
+  let logoutButtonEl = $state<HTMLButtonElement | null>(null);
   let signedOut = $state(false);
   let signedOutSessionId = $state<string | null>(null);
   let {
@@ -384,6 +385,48 @@
   const activeShellFeeds = $derived(
     shellFeeds.filter((feed) => feed.enabled !== false && feed.enabled !== 0),
   );
+  function normalizeNavCount(value: unknown): number {
+    if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+      return 0;
+    }
+    return Math.trunc(value);
+  }
+  const totalUnreadCount = $derived(
+    activeShellFeeds.reduce(
+      (sum, feed) => sum + normalizeNavCount(feed.unread_count),
+      0,
+    ),
+  );
+  const totalSavedCount = $derived(
+    shellFeeds.reduce(
+      (sum, feed) => sum + normalizeNavCount(feed.saved_count),
+      0,
+    ),
+  );
+  function getPrimaryNavBadge(href: string): {
+    count: number;
+    mobileText: string;
+    ariaLabel: string;
+    variant: 'primary' | 'neutral';
+  } | null {
+    if (href === '/inbox' && totalUnreadCount > 0) {
+      return {
+        count: totalUnreadCount,
+        mobileText: totalUnreadCount > 99 ? '99+' : String(totalUnreadCount),
+        ariaLabel: `Unread, ${totalUnreadCount} unread`,
+        variant: 'primary',
+      };
+    }
+    if (href === '/saved' && totalSavedCount > 0) {
+      return {
+        count: totalSavedCount,
+        mobileText: totalSavedCount > 99 ? '99+' : String(totalSavedCount),
+        ariaLabel: `Saved, ${totalSavedCount} saved`,
+        variant: 'neutral',
+      };
+    }
+    return null;
+  }
   const shellPausedFeedCount = $derived(
     shellFeeds.filter((feed) => feed.enabled === false || feed.enabled === 0)
       .length,
@@ -2397,7 +2440,9 @@
 
   async function logout() {
     if (loggingOut) return;
+    const focusGuard = createFocusGuard(() => logoutButtonEl);
     loggingOut = true;
+    let loggedOut = false;
     try {
       const scope = userId;
       await performLogout({
@@ -2407,6 +2452,7 @@
           stopOfflineSync = null;
         },
         onServerLoggedOut: () => {
+          loggedOut = true;
           clearReaderSessionState();
           setSessionArticleSort(null);
           sessionSortRevision += 1;
@@ -2443,8 +2489,14 @@
           void refreshOfflineStatus(scope);
         },
       });
+    } catch {
+      addToast('Failed to log out. Please try again.', 'error');
     } finally {
       loggingOut = false;
+      if (!loggedOut && focusGuard.hadFocus) {
+        await tick();
+        focusGuard.retain();
+      }
     }
   }
 
@@ -3819,6 +3871,7 @@
             aria-label="Primary navigation"
           >
             {#each navItems as item (item.href)}
+              {@const badge = getPrimaryNavBadge(item.href)}
               <a
                 href={withPreservedArticleSort(item.href, page.url, {
                   defaultSort: defaultArticleSort,
@@ -3827,11 +3880,23 @@
                 class={'nav-item' +
                   (isCurrentNavItem(item.href) ? ' nav-item-active' : '')}
                 aria-current={isCurrentNavItem(item.href) ? 'page' : undefined}
+                aria-label={badge?.ariaLabel}
               >
                 <span class="flex h-5 w-5 items-center justify-center">
                   {@render navIcon(item.href)}
                 </span>
                 <span class="min-w-0 flex-1 truncate">{item.label}</span>
+                {#if badge}
+                  <span
+                    aria-hidden="true"
+                    data-nav-badge={item.href}
+                    class={badge.variant === 'primary'
+                      ? 'shrink-0 rounded-full bg-primary-500/15 px-1.5 py-0.5 text-[10px] font-bold tabular-nums text-primary-300'
+                      : 'shrink-0 rounded-full bg-white/10 px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-surface-200'}
+                  >
+                    {badge.count}
+                  </span>
+                {/if}
               </a>
             {/each}
 
@@ -4382,13 +4447,17 @@
                 <span>Keyboard Shortcuts</span>
               </button>
 
-              <button
-                class="nav-item bg-transparent text-left"
+              <SpinnerButton
+                bind:buttonEl={logoutButtonEl}
+                baseClass="nav-item bg-transparent text-left"
+                iconClass="flex h-5 w-5 items-center justify-center"
+                spinnerClass="animate-spin text-primary-500"
+                busy={loggingOut}
+                label="Log out"
+                busyLabel="Logging out..."
                 onclick={logout}
-                disabled={loggingOut}
-                type="button"
               >
-                <span class="flex h-5 w-5 items-center justify-center">
+                {#snippet icon()}
                   <svg
                     xmlns="http://www.w3.org/2000/svg"
                     width="18"
@@ -4399,14 +4468,14 @@
                     stroke-width="2"
                     stroke-linecap="round"
                     stroke-linejoin="round"
+                    aria-hidden="true"
                   >
                     <path d="M10 17l5-5-5-5" /><path d="M15 12H3" /><path
                       d="M21 19V5a2 2 0 0 0-2-2h-6"
                     />
                   </svg>
-                </span>
-                <span>Log out</span>
-              </button>
+                {/snippet}
+              </SpinnerButton>
             </div>
 
             <div
@@ -4536,6 +4605,7 @@
         inert={(isMobileViewport && sidebarOpen) || showQuickJump}
       >
         {#each mobileCoreItems as item (item.href)}
+          {@const badge = getPrimaryNavBadge(item.href)}
           <a
             href={withPreservedArticleSort(item.href, page.url, {
               defaultSort: defaultArticleSort,
@@ -4554,9 +4624,22 @@
             })
               ? 'page'
               : undefined}
+            aria-label={badge?.ariaLabel}
           >
             <span class="mobile-core-nav-icon">
               {@render navIcon(item.href)}
+              {#if badge}
+                <span
+                  aria-hidden="true"
+                  data-mobile-nav-badge={item.href}
+                  class={'mobile-core-nav-badge' +
+                    (badge.variant === 'neutral'
+                      ? ' mobile-core-nav-badge-neutral'
+                      : '')}
+                >
+                  {badge.mobileText}
+                </span>
+              {/if}
             </span>
             <span>{item.label}</span>
           </a>
@@ -5285,6 +5368,7 @@
             idPrefix="modal-feed"
             categories={modalCategories}
             proxyAvailable={Boolean(data.proxyAvailable)}
+            compact={true}
             submitLabel="Add Feed"
             submittingLabel="Adding..."
             allowAddAnother={true}
@@ -5301,7 +5385,10 @@
     {/if}
 
     {#if !isArticleView}
-      <PWABanner />
+      <PWABanner
+        offline={offlineState !== 'online'}
+        suppressed={toasts.length > 0}
+      />
     {/if}
     <QuickJumpModal
       bind:open={showQuickJump}

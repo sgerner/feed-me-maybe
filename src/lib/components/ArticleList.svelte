@@ -226,6 +226,7 @@
     rejected?: boolean | null;
     heuristic_score?: number | null;
     combined_score?: number | null;
+    offline_base_rank_score?: number | null;
     offline_rank_score?: number | null;
     reading_progress_ratio?: number | null;
     reading_checkpoint_heading_id?: string | null;
@@ -300,7 +301,7 @@
     onPreferenceMutation?: (info: {
       action: 'archive' | 'restore';
       restoredCount?: number;
-    }) => void;
+    }) => void | Promise<void>;
     emptyTitle?: string;
     emptyMessage?: string;
     emptyCtaHref?: string | null;
@@ -1055,14 +1056,14 @@
           },
           () => resolveEmptyStateFocusTarget(),
         ],
-        onArchived: ({ restoredCount }) => {
+        onArchived: async ({ restoredCount }) => {
           skipEffectFocusCapture = true;
           updateLoadedAttributionActiveState(feature, false);
-          onPreferenceMutation?.({ action: 'archive', restoredCount });
+          await onPreferenceMutation?.({ action: 'archive', restoredCount });
         },
-        onRestored: () => {
+        onRestored: async () => {
           updateLoadedAttributionActiveState(feature, true);
-          onPreferenceMutation?.({ action: 'restore' });
+          await onPreferenceMutation?.({ action: 'restore' });
         },
       });
     } finally {

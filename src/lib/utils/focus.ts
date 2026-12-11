@@ -23,13 +23,7 @@ export type FocusableElement = {
   ) => void;
 };
 
-export type FocusTarget = FocusableElement;
-
-export type FocusContainerLike = {
-  contains?: (other: Node | null) => boolean;
-};
-
-export type QueryableElement = FocusableElement & {
+type QueryableElement = FocusableElement & {
   querySelector?: (selector: string) => unknown;
   querySelectorAll?: (selector: string) => Iterable<unknown>;
 };
@@ -712,7 +706,7 @@ export function findElementById(
   return focusable;
 }
 
-export type ArticleCardControlKind =
+type ArticleCardControlKind =
   'anchor' | 'action-link' | 'summary' | 'menu-item' | 'action-button';
 
 export type ArticleCardControlDescriptor = {

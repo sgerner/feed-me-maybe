@@ -13,7 +13,6 @@ export type CrawlEligibilitySqlOptions = {
   allowUnauthenticatedReextract?: boolean;
   legacyContentMaxChars?: number;
   authFingerprintExpr?: string;
-  blockSkippedCompleted?: boolean;
   transientFailureNowExpr?: string;
   transientCooldownMs?: number;
 };
@@ -87,17 +86,17 @@ export function sqlArticleNeedsEligibleCrawl(
           AND crawl_latest.status IN ('completed', 'failed')
           AND CASE WHEN json_valid(crawl_latest.payload) = 1
                    THEN json_extract(crawl_latest.payload, '$.articleId') END = +${articleAlias}.id
+          AND (
+            crawl_latest.status = 'failed'
+            OR COALESCE(
+              CASE WHEN json_valid(crawl_latest.result) = 1
+                   THEN json_extract(crawl_latest.result, '$.status') END,
+              ''
+            ) != 'skipped'
+          )
         ORDER BY COALESCE(crawl_latest.completed_at, crawl_latest.created_at) DESC, crawl_latest.rowid DESC
         LIMIT 1
       )
-        AND (
-          crawl_done.status = 'failed'
-          OR COALESCE(
-            CASE WHEN json_valid(crawl_done.result) = 1
-                 THEN json_extract(crawl_done.result, '$.status') END,
-            ''
-          ) != 'skipped'
-        )
         AND TRIM(COALESCE(
           CASE WHEN json_valid(crawl_done.payload) = 1
                THEN json_extract(crawl_done.payload, '$.cssSelector') END,
@@ -201,17 +200,6 @@ export function sqlArticleNeedsEligibleCrawl(
         )
       )`);
 
-  const completedBlocksClause = options.blockSkippedCompleted
-    ? "crawl_done.status = 'completed'"
-    : `(
-          crawl_done.status = 'completed'
-          AND COALESCE(
-            CASE WHEN json_valid(crawl_done.result) = 1
-                 THEN json_extract(crawl_done.result, '$.status') END,
-            ''
-          ) != 'skipped'
-        )`;
-
   const failedBlocksClause = options.transientFailureNowExpr
     ? `(
           crawl_done.status = 'failed'
@@ -260,12 +248,20 @@ export function sqlArticleNeedsEligibleCrawl(
           AND crawl_latest.status IN ('completed', 'failed')
           AND CASE WHEN json_valid(crawl_latest.payload) = 1
                    THEN json_extract(crawl_latest.payload, '$.articleId') END = +${articleAlias}.id
+          AND (
+            crawl_latest.status = 'failed'
+            OR COALESCE(
+              CASE WHEN json_valid(crawl_latest.result) = 1
+                   THEN json_extract(crawl_latest.result, '$.status') END,
+              ''
+            ) != 'skipped'
+          )
         ORDER BY COALESCE(crawl_latest.completed_at, crawl_latest.created_at) DESC, crawl_latest.rowid DESC
         LIMIT 1
       )
         AND (
           ${failedBlocksClause}
-          OR ${completedBlocksClause}
+          OR crawl_done.status = 'completed'
         )
         ${authMatchClause}
         AND TRIM(COALESCE(

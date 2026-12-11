@@ -2505,6 +2505,197 @@ describe('personal search engine', () => {
     expect(oldestCursor.snapshotAt).toBeUndefined();
   });
 
+  it('excludes both newly history-cleared and legacy unhidden cleared rows from default, is:read, and -is:hidden search and batch counts while preserving saved articles', async () => {
+    const { getDb } = await import('./db');
+    const { clearHistoryArticles } = await import('./history');
+    const {
+      buildBatchCountQuery,
+      countSearchMatchesBatch,
+      parseSearchQuery,
+      searchArticles,
+    } = await import('./search');
+    const db = getDb();
+    const now = Date.now();
+    const feedId = 'feed-history-clear-search';
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, site_url, title, category, enabled, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 1, ?, ?)`,
+    ).run(
+      feedId,
+      'https://history-clear-search.example/rss',
+      'https://history-clear-search.example',
+      'History Clear Search Feed',
+      'Tech',
+      now,
+      now,
+    );
+
+    const insertArticle = db.prepare(
+      `INSERT INTO articles (
+         id, feed_id, url, title, summary, content, read, read_at, saved, saved_at,
+         hidden, hidden_at, rejected, thumbs_down, cleared_at,
+         published_at, fetched_at, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?)`,
+    );
+
+    // 1. Newly read article that will be cleared via clearHistoryArticles (becomes hidden=1, cleared_at!=null)
+    insertArticle.run(
+      'hc-newly-cleared',
+      feedId,
+      'https://history-clear-search.example/newly-cleared',
+      'QuasarProbe Newly History Cleared',
+      'QuasarProbe summary',
+      'QuasarProbe body',
+      1,
+      now - 4_000,
+      0,
+      null,
+      0,
+      null,
+      null,
+      now - 4_000,
+      now - 4_000,
+      now - 4_000,
+      now - 4_000,
+    );
+    // 2. Legacy unhidden cleared row (hidden=0, read=1, cleared_at!=null)
+    insertArticle.run(
+      'hc-legacy-unhidden-cleared',
+      feedId,
+      'https://history-clear-search.example/legacy-cleared',
+      'QuasarProbe Legacy Unhidden Cleared',
+      'QuasarProbe summary',
+      'QuasarProbe body',
+      1,
+      now - 3_000,
+      0,
+      null,
+      0,
+      null,
+      now - 2_000,
+      now - 3_000,
+      now - 3_000,
+      now - 3_000,
+      now - 3_000,
+    );
+    // 3. Saved read article (preserved across clearHistoryArticles and searchable)
+    insertArticle.run(
+      'hc-saved-read',
+      feedId,
+      'https://history-clear-search.example/saved-read',
+      'QuasarProbe Saved Read',
+      'QuasarProbe summary',
+      'QuasarProbe body',
+      1,
+      now - 2_000,
+      1,
+      now - 2_000,
+      0,
+      null,
+      null,
+      now - 2_000,
+      now - 2_000,
+      now - 2_000,
+      now - 2_000,
+    );
+
+    expect(clearHistoryArticles({ feedId })).toEqual({
+      cleared: 1,
+      preservedSaved: 1,
+    });
+
+    // Default keyword search, is:read, and -is:hidden exclude both newly cleared and legacy unhidden cleared rows
+    expect(
+      searchArticles({ query: 'QuasarProbe', sort: 'recent' }).articles.map(
+        (a) => a.id,
+      ),
+    ).toEqual(['hc-saved-read']);
+    expect(
+      searchArticles({
+        query: 'QuasarProbe is:read',
+        sort: 'recent',
+      }).articles.map((a) => a.id),
+    ).toEqual(['hc-saved-read']);
+    expect(
+      searchArticles({
+        query: 'QuasarProbe -is:hidden',
+        sort: 'recent',
+      }).articles.map((a) => a.id),
+    ).toEqual(['hc-saved-read']);
+    expect(
+      searchArticles({
+        query: 'QuasarProbe is:saved',
+        sort: 'recent',
+      }).articles.map((a) => a.id),
+    ).toEqual(['hc-saved-read']);
+
+    // If only cleared rows match a keyword, search and batch counts return zero
+    expect(
+      searchArticles({
+        query: 'QuasarProbe -Saved',
+        sort: 'recent',
+      }).articles,
+    ).toEqual([]);
+    expect(
+      searchArticles({
+        query: 'QuasarProbe -Saved is:read',
+        sort: 'recent',
+      }).articles,
+    ).toEqual([]);
+
+    const batchQueries = [
+      parseSearchQuery('QuasarProbe -Saved'),
+      parseSearchQuery('QuasarProbe -Saved is:read'),
+      parseSearchQuery('QuasarProbe -Saved -is:hidden'),
+      parseSearchQuery('QuasarProbe is:saved'),
+    ];
+    expect(
+      countSearchMatchesBatch(batchQueries, { includeTotal: true }),
+    ).toEqual([
+      { unreadCount: 0, totalCount: 0 },
+      { unreadCount: 0, totalCount: 0 },
+      { unreadCount: 0, totalCount: 0 },
+      { unreadCount: 0, totalCount: 1 },
+    ]);
+
+    expect(
+      countSearchMatchesBatch(
+        [
+          parseSearchQuery('QuasarProbe -Saved'),
+          parseSearchQuery('QuasarProbe -Saved is:read'),
+        ],
+        { includeTotal: true },
+      ),
+    ).toEqual([
+      { unreadCount: 0, totalCount: 0 },
+      { unreadCount: 0, totalCount: 0 },
+    ]);
+
+    expect(
+      countSearchMatchesBatch(
+        [parseSearchQuery('QuasarProbe -Saved is:read')],
+        { includeTotal: false, includeReadOnlyTotal: true },
+      ),
+    ).toEqual([{ unreadCount: 0, totalCount: 0 }]);
+
+    // Unread-only batch counts still use COVERING INDEX idx_articles_search_counts
+    const unreadBatchPlan = buildBatchCountQuery(
+      [parseSearchQuery(`feed:${feedId}`)],
+      { includeTotal: false },
+    );
+    const planDetails = (
+      db
+        .prepare(`EXPLAIN QUERY PLAN ${unreadBatchPlan.sql}`)
+        .all(...unreadBatchPlan.params) as Array<{ detail: string }>
+    ).map((row) => row.detail);
+    expect(
+      planDetails.some((detail) =>
+        detail.includes('COVERING INDEX idx_articles_search_counts'),
+      ),
+    ).toBe(true);
+  });
+
   it('upgrades a populated v16/v17 database to v18/v19 with HTML normalization before the single FTS rebuild, stays idempotent on second startup, and preserves FTS and read-scope ordering across rowid churn', async () => {
     const { closeDb, getDb } = await import('#lib/server/db/index.ts');
     const { initializeDatabase } = await import('#lib/server/db/migrate.ts');

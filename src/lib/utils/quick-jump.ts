@@ -57,7 +57,7 @@ export type QuickJumpNavigationItem = QuickJumpBaseItem & {
   href: string;
 };
 
-export type QuickJumpCommandItem = QuickJumpBaseItem & {
+type QuickJumpCommandItem = QuickJumpBaseItem & {
   kind: 'command';
   commandId: string;
 };
