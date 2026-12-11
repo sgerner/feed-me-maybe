@@ -529,25 +529,34 @@ export function sqlArticleReadyRefreshTerminallyFailed(
           LIMIT 1
         )
           AND ai_latest_settled.status = 'failed'
-          AND ${sqlAiFailedJobMatchesCurrentRefresh(
-            'ai_latest_settled',
-            articleAlias,
-            activeArticleIdExpr,
-          )}
           AND (
-            COALESCE(
-              CASE WHEN json_valid(ai_latest_settled.result) = 1
-                   THEN json_extract(ai_latest_settled.result, '$.requestIdentity') END,
-              0
-            ) IN (1, true)
-            OR COALESCE(
-              CASE WHEN json_valid(ai_latest_settled.result) = 1
-                   THEN json_extract(ai_latest_settled.result, '$.modelScope') END,
-              ''
-            ) != ''
-            OR ${metaScopeSql} = ''
-            OR ${activeScopeSql} = ''
-            OR ${metaScopeSql} = ${activeScopeSql}
+            (
+              ${sqlAiFailedJobMatchesCurrentRefresh(
+                'ai_latest_settled',
+                articleAlias,
+                activeArticleIdExpr,
+              )}
+              AND (
+                COALESCE(
+                  CASE WHEN json_valid(ai_latest_settled.result) = 1
+                       THEN json_extract(ai_latest_settled.result, '$.requestIdentity') END,
+                  0
+                ) IN (1, true)
+                OR COALESCE(
+                  CASE WHEN json_valid(ai_latest_settled.result) = 1
+                       THEN json_extract(ai_latest_settled.result, '$.modelScope') END,
+                  ''
+                ) != ''
+                OR ${metaScopeSql} = ''
+                OR ${activeScopeSql} = ''
+                OR ${metaScopeSql} = ${activeScopeSql}
+              )
+            )
+            OR ${sqlAiIdentityUnavailableFailureActive(
+              'ai_latest_settled',
+              articleAlias,
+              activeArticleIdExpr,
+            )}
           )
       )
       OR (
@@ -767,11 +776,18 @@ export function sqlArticlePendingAiEnrichment(
             AND (
               (
                 ai_done.status = 'failed'
-                AND ${sqlAiFailedJobMatchesCurrentRefresh(
-                  'ai_done',
-                  articleAlias,
-                  `+${articleAlias}.id`,
-                )}
+                AND (
+                  ${sqlAiFailedJobMatchesCurrentRefresh(
+                    'ai_done',
+                    articleAlias,
+                    `+${articleAlias}.id`,
+                  )}
+                  OR ${sqlAiIdentityUnavailableFailureActive(
+                    'ai_done',
+                    articleAlias,
+                    `+${articleAlias}.id`,
+                  )}
+                )
               )
               OR (
                 ai_done.status = 'completed'
@@ -872,11 +888,18 @@ export function sqlArticleAiWaveHeld(
               AND (
                 (
                   ai_done.status = 'failed'
-                  AND ${sqlAiFailedJobMatchesCurrentRefresh(
-                    'ai_done',
-                    articleAlias,
-                    activeArticleIdExpr,
-                  )}
+                  AND (
+                    ${sqlAiFailedJobMatchesCurrentRefresh(
+                      'ai_done',
+                      articleAlias,
+                      activeArticleIdExpr,
+                    )}
+                    OR ${sqlAiIdentityUnavailableFailureActive(
+                      'ai_done',
+                      articleAlias,
+                      activeArticleIdExpr,
+                    )}
+                  )
                 )
                 OR (
                   ai_done.status = 'completed'

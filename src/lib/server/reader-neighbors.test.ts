@@ -3056,4 +3056,121 @@ describe('stream-aware reader server neighbors', () => {
       next: 'sv-1',
     });
   });
+
+  it('reconstructs pre-open scores for /search relevance neighbors across keyword and filter-only queries', async () => {
+    const { applyArticleState } = await import('#lib/server/article-state.ts');
+    const { resolveStreamNeighbors } =
+      await import('#lib/server/reader-neighbors.ts');
+    const {
+      captureEffectiveScores,
+      recordScoreChangesFromBeforeMap,
+      withScoreMutationContext,
+    } = await import('#lib/server/score-history.ts');
+    const db = testDb.db;
+    const now = Date.now();
+    const baseTime = now - 60_000;
+    const feedId = insertTestFeed(db, {
+      id: 'search-ranked-feed',
+      title: 'Search Ranked Feed',
+      category: 'Tech',
+      now,
+    });
+
+    const fixtures = [
+      { id: 'sr-1', score: 90 },
+      { id: 'sr-2', score: 70 },
+      { id: 'sr-3', score: 50 },
+    ] as const;
+
+    for (const item of fixtures) {
+      insertTestArticle(db, {
+        id: item.id,
+        feedId,
+        title: 'Spectroscopy calibration notes',
+        summary: 'Spectroscopy calibration summary.',
+        content: 'Spectroscopy calibration body.',
+        heuristicScore: item.score,
+        publishedAt: baseTime,
+        fetchedAt: baseTime,
+        read: 0,
+        now,
+      });
+      db.prepare('UPDATE articles SET combined_score = ? WHERE id = ?').run(
+        item.score,
+        item.id,
+      );
+    }
+
+    const seed = {
+      id: 'sr-2',
+      feed_id: feedId,
+      published_at: baseTime,
+      fetched_at: baseTime,
+    };
+
+    // Before open: [sr-1 (90), sr-2 (70), sr-3 (50)]
+    expect(
+      resolveStreamNeighbors(db, seed, '/search?q=spectroscopy&sort=relevance')
+        .neighbors,
+    ).toEqual({
+      previous: 'sr-1',
+      next: 'sr-3',
+    });
+    expect(
+      resolveStreamNeighbors(db, seed, '/search?q=is%3Aunread&sort=relevance')
+        .neighbors,
+    ).toEqual({
+      previous: 'sr-1',
+      next: 'sr-3',
+    });
+
+    // Opening sr-2 marks it read and mutates scores so live order would invert to [sr-2 (99), sr-3 (95), sr-1 (90)]
+    applyArticleState({ articleIds: ['sr-2'], action: 'read' });
+    withScoreMutationContext(
+      { db, reason: 'open', triggerArticleId: 'sr-2' },
+      () => {
+        const before = captureEffectiveScores(db, ['sr-2', 'sr-3']);
+        db.prepare(
+          'UPDATE articles SET heuristic_score = ?, combined_score = ? WHERE id = ?',
+        ).run(99, 99, 'sr-2');
+        db.prepare(
+          'UPDATE articles SET heuristic_score = ?, combined_score = ? WHERE id = ?',
+        ).run(95, 95, 'sr-3');
+        recordScoreChangesFromBeforeMap(db, before, {
+          reason: 'open',
+          triggerArticleId: 'sr-2',
+          now: Date.now(),
+        });
+      },
+    );
+
+    // Reloading /search reader preserves pre-open neighbors for both keyword and filter-only relevance
+    expect(
+      resolveStreamNeighbors(db, seed, '/search?q=spectroscopy&sort=relevance')
+        .neighbors,
+    ).toEqual({
+      previous: 'sr-1',
+      next: 'sr-3',
+    });
+    expect(
+      resolveStreamNeighbors(db, seed, '/search?q=is%3Aunread&sort=relevance')
+        .neighbors,
+    ).toEqual({
+      previous: 'sr-1',
+      next: 'sr-3',
+    });
+
+    // Marking sr-2 unread starts a fresh cycle using the updated live scores [sr-2 (99), sr-3 (95), sr-1 (90)]
+    applyArticleState({ articleIds: ['sr-2'], action: 'unread' });
+    db.prepare(
+      'UPDATE articles SET heuristic_score = ?, combined_score = ? WHERE id = ?',
+    ).run(99, 99, 'sr-2');
+    expect(
+      resolveStreamNeighbors(db, seed, '/search?q=spectroscopy&sort=relevance')
+        .neighbors,
+    ).toEqual({
+      previous: null,
+      next: 'sr-3',
+    });
+  });
 });

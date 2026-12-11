@@ -13567,4 +13567,348 @@ describe('feed job queue', () => {
         .all(),
     ).toEqual([{ article_id: 'art-eligible-behind-ready' }]);
   });
+
+  it('anchors last_fetch_at monotonically during runtime lease recovery so getNextQueuedJobAt and pollFeeds honor error backoff while preserving startup reclaim and superseded refreshes', async () => {
+    const {
+      enqueueFeedFetch,
+      FEED_FETCH_LEASE_MS,
+      getJob,
+      getNextQueuedJobAt,
+      getRetryDelayMs,
+      reclaimInterruptedProcessingJobs,
+      recoverAbandonedJobs,
+    } = await import('./job-queue');
+    const { getEffectivePollIntervalMins } =
+      await import('#lib/server/feed-management.ts');
+    const { pollFeeds } = await import('#lib/server/poller.ts');
+    const fetcher = await import('./fetcher');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+
+    const fetchSpy = vi.spyOn(fetcher, 'fetchFeed');
+    try {
+      let clock = 500_000_000;
+
+      // 1. Exhausted 4-attempt lease expiry with a stale last_fetch_at anchors
+      // last_fetch_at to the recovery timestamp and delays the next poll by error backoff.
+      const staleLastFetchAt = clock - 3 * 60 * 60_000;
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, poll_interval_mins, error_count, last_fetch_status, last_fetch_at, created_at, updated_at)
+         VALUES ('feed-stale-4-leases', 'https://stale-leases.example/rss', 'Stale Leases', 1, 15, 0, 'success', ?, ?, ?)`,
+      ).run(staleLastFetchAt, staleLastFetchAt, staleLastFetchAt);
+
+      const staleJob = enqueueFeedFetch('feed-stale-4-leases', { now: clock });
+      let staleFinalRecoveryAt = 0;
+      for (let attempt = 1; attempt <= 4; attempt++) {
+        db.prepare(
+          `UPDATE jobs
+           SET status = 'processing',
+               attempts = ?,
+               started_at = ?,
+               scheduled_at = ?
+           WHERE id = ?`,
+        ).run(attempt, clock, clock, staleJob.id);
+        db.prepare(
+          `INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, created_at)
+           VALUES (?, 'feed-stale-4-leases', 'fetching', ?, ?)`,
+        ).run(`stale-lease-log-${attempt}`, clock, clock);
+        clock += FEED_FETCH_LEASE_MS + 1_000;
+        staleFinalRecoveryAt = clock;
+        recoverAbandonedJobs(clock);
+        if (attempt < 4) {
+          clock += getRetryDelayMs(attempt) + 1_000;
+        }
+      }
+
+      expect(getJob(staleJob.id)?.status).toBe('failed');
+      expect(
+        db
+          .prepare(
+            'SELECT last_fetch_status, last_fetch_at, error_count, poll_suspended_reason FROM feeds WHERE id = ?',
+          )
+          .get('feed-stale-4-leases'),
+      ).toEqual({
+        last_fetch_status: 'error',
+        last_fetch_at: staleFinalRecoveryAt,
+        error_count: 1,
+        poll_suspended_reason: null,
+      });
+
+      const expectedStaleBackoffMs =
+        getEffectivePollIntervalMins(15, 0, undefined, 1, 'error') * 60_000;
+      expect(expectedStaleBackoffMs).toBe(30 * 60_000);
+      expect(getNextQueuedJobAt(staleFinalRecoveryAt + 1_000)).toBe(
+        staleFinalRecoveryAt + expectedStaleBackoffMs,
+      );
+
+      const stalePollBeforeBackoff = await pollFeeds(
+        staleFinalRecoveryAt + 60_000,
+      );
+      expect(stalePollBeforeBackoff.due).toBe(0);
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      // Disable the first feed so getNextQueuedJobAt isolates subsequent scenarios
+      db.prepare('UPDATE feeds SET enabled = 0 WHERE id = ?').run(
+        'feed-stale-4-leases',
+      );
+
+      // 2. Never-fetched feed (last_fetch_at = NULL) across exhausted 4-attempt lease expiry
+      // and the exhausted-with-existing-error-log branch both anchor last_fetch_at.
+      clock += 60_000;
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, poll_interval_mins, error_count, last_fetch_at, created_at, updated_at)
+         VALUES ('feed-null-4-leases', 'https://null-leases.example/rss', 'Null Leases', 1, 15, 0, NULL, ?, ?)`,
+      ).run(clock, clock);
+
+      const nullJob = enqueueFeedFetch('feed-null-4-leases', { now: clock });
+      let nullFinalRecoveryAt = 0;
+      for (let attempt = 1; attempt <= 4; attempt++) {
+        db.prepare(
+          `UPDATE jobs
+           SET status = 'processing',
+               attempts = ?,
+               started_at = ?,
+               scheduled_at = ?
+           WHERE id = ?`,
+        ).run(attempt, clock, clock, nullJob.id);
+        db.prepare(
+          `INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, created_at)
+           VALUES (?, 'feed-null-4-leases', 'fetching', ?, ?)`,
+        ).run(`null-lease-log-${attempt}`, clock, clock);
+        clock += FEED_FETCH_LEASE_MS + 1_000;
+        nullFinalRecoveryAt = clock;
+        recoverAbandonedJobs(clock);
+        if (attempt < 4) {
+          clock += getRetryDelayMs(attempt) + 1_000;
+        }
+      }
+
+      expect(getJob(nullJob.id)?.status).toBe('failed');
+      expect(
+        db
+          .prepare(
+            'SELECT last_fetch_status, last_fetch_at, error_count FROM feeds WHERE id = ?',
+          )
+          .get('feed-null-4-leases'),
+      ).toEqual({
+        last_fetch_status: 'error',
+        last_fetch_at: nullFinalRecoveryAt,
+        error_count: 1,
+      });
+      expect(getNextQueuedJobAt(nullFinalRecoveryAt + 1_000)).toBe(
+        nullFinalRecoveryAt + expectedStaleBackoffMs,
+      );
+      expect((await pollFeeds(nullFinalRecoveryAt + 60_000)).due).toBe(0);
+      expect(fetchSpy).not.toHaveBeenCalled();
+      db.prepare('UPDATE feeds SET enabled = 0 WHERE id = ?').run(
+        'feed-null-4-leases',
+      );
+
+      // 2b. Exhausted job with an already-recorded error fetch log (!recoveredLog && !missingErrorRow && exhausted)
+      clock += 60_000;
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, poll_interval_mins, error_count, last_fetch_at, created_at, updated_at)
+         VALUES ('feed-exhausted-existing-err', 'https://exhausted-err.example/rss', 'Exhausted Err', 1, 15, 0, NULL, ?, ?)`,
+      ).run(clock, clock);
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, scheduled_at, started_at, created_at)
+         VALUES ('job-exhausted-existing-err', 'feed_fetch', 'processing', ?, '{}', '', 4, 4, ?, ?, ?)`,
+      ).run(
+        JSON.stringify({ feedId: 'feed-exhausted-existing-err' }),
+        clock,
+        clock,
+        clock,
+      );
+      db.prepare(
+        `INSERT INTO feed_fetch_logs (id, feed_id, status, error_message, started_at, completed_at, created_at)
+         VALUES ('log-exhausted-existing-err', 'feed-exhausted-existing-err', 'error', 'Upstream 503', ?, ?, ?)`,
+      ).run(clock, clock + 1_000, clock + 1_000);
+      clock += FEED_FETCH_LEASE_MS + 1_000;
+      const exhaustedErrRecoveryAt = clock;
+      recoverAbandonedJobs(exhaustedErrRecoveryAt);
+      expect(
+        db
+          .prepare(
+            'SELECT last_fetch_status, last_fetch_at, error_count FROM feeds WHERE id = ?',
+          )
+          .get('feed-exhausted-existing-err'),
+      ).toEqual({
+        last_fetch_status: 'error',
+        last_fetch_at: exhaustedErrRecoveryAt,
+        error_count: 1,
+      });
+      expect(getNextQueuedJobAt(exhaustedErrRecoveryAt + 1_000)).toBe(
+        exhaustedErrRecoveryAt + expectedStaleBackoffMs,
+      );
+      expect((await pollFeeds(exhaustedErrRecoveryAt + 60_000)).due).toBe(0);
+      expect(fetchSpy).not.toHaveBeenCalled();
+      db.prepare('UPDATE feeds SET enabled = 0 WHERE id = ?').run(
+        'feed-exhausted-existing-err',
+      );
+
+      // 3. Orphaned 'fetching' log without a processing job anchors last_fetch_at
+      // during pollFeeds' recovery step so the feed is not immediately re-enqueued.
+      clock += 60_000;
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, poll_interval_mins, error_count, last_fetch_at, created_at, updated_at)
+         VALUES ('feed-orphan-fetching', 'https://orphan-fetching.example/rss', 'Orphan Fetching', 1, 15, 0, NULL, ?, ?)`,
+      ).run(clock, clock);
+      db.prepare(
+        `INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, created_at)
+         VALUES ('orphan-fetching-log', 'feed-orphan-fetching', 'fetching', ?, ?)`,
+      ).run(clock, clock);
+      clock += FEED_FETCH_LEASE_MS + 1_000;
+      const orphanRecoveryAt = clock;
+
+      const orphanPollRes = await pollFeeds(orphanRecoveryAt);
+      expect(orphanPollRes.due).toBe(0);
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(
+        db
+          .prepare(
+            'SELECT last_fetch_status, last_fetch_at, error_count FROM feeds WHERE id = ?',
+          )
+          .get('feed-orphan-fetching'),
+      ).toEqual({
+        last_fetch_status: 'error',
+        last_fetch_at: orphanRecoveryAt,
+        error_count: 1,
+      });
+      expect(getNextQueuedJobAt(orphanRecoveryAt + 1_000)).toBe(
+        orphanRecoveryAt + expectedStaleBackoffMs,
+      );
+      db.prepare('UPDATE feeds SET enabled = 0 WHERE id = ?').run(
+        'feed-orphan-fetching',
+      );
+
+      // 4. Clock skew: monotonic MAX(COALESCE(last_fetch_at, 0), ?) never moves last_fetch_at backward.
+      clock += 60_000;
+      const futureLastFetchAt = clock + FEED_FETCH_LEASE_MS + 120_000;
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, poll_interval_mins, error_count, last_fetch_at, created_at, updated_at)
+         VALUES ('feed-clock-skew', 'https://clock-skew.example/rss', 'Clock Skew', 1, 15, 0, ?, ?, ?)`,
+      ).run(futureLastFetchAt, clock, clock);
+      db.prepare(
+        `INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, created_at)
+         VALUES ('skew-orphan-log', 'feed-clock-skew', 'fetching', ?, ?)`,
+      ).run(clock, clock);
+      clock += FEED_FETCH_LEASE_MS + 1_000;
+      recoverAbandonedJobs(clock);
+      expect(
+        db
+          .prepare('SELECT last_fetch_at FROM feeds WHERE id = ?')
+          .pluck()
+          .get('feed-clock-skew'),
+      ).toBe(futureLastFetchAt);
+      db.prepare('UPDATE feeds SET enabled = 0 WHERE id = ?').run(
+        'feed-clock-skew',
+      );
+
+      // 5. Startup reclaim (ignoreLease: true) and superseded refreshes preserve last_fetch_at untouched.
+      clock += 60_000;
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, poll_interval_mins, error_count, last_fetch_status, last_fetch_at, created_at, updated_at)
+         VALUES ('feed-startup-reclaim', 'https://startup-reclaim.example/rss', 'Startup Reclaim', 1, 15, 0, 'fetching', NULL, ?, ?),
+                ('feed-superseded-null', 'https://superseded-null.example/rss', 'Superseded Null', 1, 15, 0, 'fetching', NULL, ?, ?)`,
+      ).run(clock, clock, clock, clock);
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, scheduled_at, started_at, created_at)
+         VALUES ('startup-null-proc', 'feed_fetch', 'processing', ?, '{}', '', 1, 4, ?, ?, ?),
+                ('sup-null-proc', 'feed_fetch', 'processing', ?, '{}', '', 4, 4, ?, ?, ?),
+                ('sup-null-next', 'feed_fetch', 'queued', ?, '{}', '', 0, 4, ?, NULL, ?)`,
+      ).run(
+        JSON.stringify({ feedId: 'feed-startup-reclaim' }),
+        clock,
+        clock,
+        clock,
+        JSON.stringify({ feedId: 'feed-superseded-null' }),
+        clock,
+        clock,
+        clock,
+        JSON.stringify({
+          feedId: 'feed-superseded-null',
+          force: true,
+          supersedeProcessing: true,
+        }),
+        clock + 50,
+        clock + 50,
+      );
+      db.prepare(
+        `INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, created_at)
+         VALUES ('startup-null-log', 'feed-startup-reclaim', 'fetching', ?, ?),
+                ('sup-null-log', 'feed-superseded-null', 'fetching', ?, ?)`,
+      ).run(clock, clock, clock, clock);
+
+      reclaimInterruptedProcessingJobs(clock + 100);
+      expect(
+        db
+          .prepare('SELECT last_fetch_at FROM feeds WHERE id = ?')
+          .pluck()
+          .get('feed-startup-reclaim'),
+      ).toBeNull();
+
+      // Re-arm superseded processing job to test runtime recoverAbandonedJobs on supersededFeeds
+      db.prepare(
+        `UPDATE jobs SET status = 'processing', started_at = ? WHERE id = 'sup-null-proc'`,
+      ).run(clock);
+      db.prepare(
+        `INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, created_at)
+         VALUES ('sup-null-log-2', 'feed-superseded-null', 'fetching', ?, ?)`,
+      ).run(clock, clock);
+      clock += FEED_FETCH_LEASE_MS + 1_000;
+      recoverAbandonedJobs(clock);
+      expect(
+        db
+          .prepare('SELECT last_fetch_at FROM feeds WHERE id = ?')
+          .pluck()
+          .get('feed-superseded-null'),
+      ).toBeNull();
+      db.prepare(
+        "DELETE FROM jobs WHERE id IN ('startup-null-proc', 'sup-null-next')",
+      ).run();
+      db.prepare(
+        "UPDATE feeds SET enabled = 0 WHERE id IN ('feed-startup-reclaim', 'feed-superseded-null')",
+      ).run();
+
+      // 6. Hitting error_count = 10 during lease recovery still suspends unforced polling
+      // with poll_suspended_reason = 'error_limit' while recording last_fetch_at.
+      clock += 60_000;
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, poll_interval_mins, error_count, last_fetch_at, created_at, updated_at)
+         VALUES ('feed-10th-lease-ts', 'https://ten-lease-ts.example/rss', 'Ten Lease TS', 1, 15, 9, NULL, ?, ?)`,
+      ).run(clock, clock);
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, scheduled_at, started_at, created_at)
+         VALUES ('job-10th-lease-ts', 'feed_fetch', 'processing', ?, '{}', '', 1, 4, ?, ?, ?)`,
+      ).run(
+        JSON.stringify({ feedId: 'feed-10th-lease-ts' }),
+        clock,
+        clock,
+        clock,
+      );
+      db.prepare(
+        `INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, created_at)
+         VALUES ('log-10th-lease-ts', 'feed-10th-lease-ts', 'fetching', ?, ?)`,
+      ).run(clock, clock);
+      clock += FEED_FETCH_LEASE_MS + 1_000;
+      const tenthRecoveryAt = clock;
+      recoverAbandonedJobs(tenthRecoveryAt);
+      expect(
+        db
+          .prepare(
+            'SELECT last_fetch_status, last_fetch_at, error_count, poll_suspended_reason FROM feeds WHERE id = ?',
+          )
+          .get('feed-10th-lease-ts'),
+      ).toEqual({
+        last_fetch_status: 'error',
+        last_fetch_at: tenthRecoveryAt,
+        error_count: 10,
+        poll_suspended_reason: 'error_limit',
+      });
+      expect((await pollFeeds(tenthRecoveryAt + 24 * 60 * 60_000)).due).toBe(0);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
 });
