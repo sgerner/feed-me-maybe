@@ -52,6 +52,14 @@ export const POST: RequestHandler = async ({ locals, request }) => {
     body = parsed as Record<string, unknown>;
   }
 
+  const scope = body.scope;
+  if (scope !== 'filtered' && scope !== 'all') {
+    return Response.json(
+      { error: "Clear scope must be 'filtered' or 'all'" },
+      { status: 400 },
+    );
+  }
+
   let feedId: string | undefined;
   if (body.feedId !== undefined && body.feedId !== null && body.feedId !== '') {
     if (typeof body.feedId !== 'string') {
@@ -104,6 +112,26 @@ export const POST: RequestHandler = async ({ locals, request }) => {
   ) {
     return Response.json(
       { error: 'readAfter cannot be greater than readBefore' },
+      { status: 400 },
+    );
+  }
+
+  const hasFilters =
+    feedId !== undefined ||
+    category !== undefined ||
+    parsedReadAfter.value !== undefined ||
+    parsedReadBefore.value !== undefined;
+
+  if (scope === 'filtered' && !hasFilters) {
+    return Response.json(
+      { error: 'Filtered history clear requires at least one active filter' },
+      { status: 400 },
+    );
+  }
+
+  if (scope === 'all' && hasFilters) {
+    return Response.json(
+      { error: 'All-history clear cannot include filter fields' },
       { status: 400 },
     );
   }

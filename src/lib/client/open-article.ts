@@ -1,6 +1,5 @@
 import { fetchWithCsrf } from '#lib/client/csrf.ts';
 import {
-  createMutationIdempotencyKey,
   createMutationIntentMetadata,
   notifyOutboxChangedEvent,
   settleSupersededOfflineMutations,
@@ -176,10 +175,6 @@ export function resolveOpenCardTransition<T extends OpenCardArticle>(options: {
     willAutoHide,
     nextArticle,
   };
-}
-
-export function createOpenIdempotencyKey(articleId: string): string {
-  return createMutationIdempotencyKey(articleId);
 }
 
 /**
