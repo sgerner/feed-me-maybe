@@ -697,13 +697,17 @@ function installLinkedomDom() {
   };
 }
 
+const WORD_OR_NUMBER_CHAR = /[\p{L}\p{N}]/u;
+
 function assertAllVisibleLabelsMatchAccessibleNames(root: ParentNode) {
   for (const el of root.querySelectorAll('button, a, summary')) {
     const ariaLabel = el.getAttribute('aria-label');
     if (!ariaLabel) continue;
     const clone = el.cloneNode(true) as HTMLElement;
     for (const hidden of clone.querySelectorAll('[aria-hidden="true"]')) {
-      hidden.remove();
+      if (!WORD_OR_NUMBER_CHAR.test(hidden.textContent ?? '')) {
+        hidden.remove();
+      }
     }
     const visibleText = (clone.textContent ?? '').replace(/\s+/g, ' ').trim();
     if (!visibleText) continue;
@@ -5611,5 +5615,156 @@ describe('Calm Daily Briefing consolidated client controls, snapshots, offline b
     } finally {
       await ctx.unmountPage();
     }
+  });
+
+  it('matches visible label prefixes on Sources panel buttons for singular, plural, and whitespace-padded titles and keeps names stable when toggled', async () => {
+    const now = 1_700_000_000_000;
+    const pluralA = makeDigestArticle(
+      'src-plural-1',
+      'feed-systems',
+      'Systems Engineering Weekly',
+      'Kernel Queue Tuning',
+      0.95,
+      now,
+    );
+    const pluralB = makeDigestArticle(
+      'src-plural-2',
+      'feed-systems',
+      'Systems Engineering Weekly',
+      'Storage Engine Compaction',
+      0.91,
+      now - 60_000,
+    );
+    const singular = makeDigestArticle(
+      'src-singular-1',
+      'feed-solo',
+      'Solo Dispatch',
+      'Single Story Briefing',
+      0.88,
+      now - 120_000,
+    );
+    const paddedA = makeDigestArticle(
+      'src-padded-1',
+      'feed-padded',
+      '  Extra   Spaces Daily  ',
+      'Padded Feed Story One',
+      0.84,
+      now - 180_000,
+    );
+    const paddedB = makeDigestArticle(
+      'src-padded-2',
+      'feed-padded',
+      '  Extra   Spaces Daily  ',
+      'Padded Feed Story Two',
+      0.8,
+      now - 240_000,
+    );
+
+    const fixture = makeBriefingFixture({
+      generatedAt: now,
+      totalArticles: 5,
+      totalFeeds: 3,
+      activeFeeds: [
+        {
+          feedId: 'feed-systems',
+          title: 'Systems Engineering Weekly',
+          count: 2,
+        },
+        {
+          feedId: 'feed-padded',
+          title: '  Extra   Spaces Daily  ',
+          count: 2,
+        },
+        {
+          feedId: 'feed-solo',
+          title: 'Solo Dispatch',
+          count: 1,
+        },
+      ],
+      allArticles: [pluralA, pluralB, singular, paddedA, paddedB],
+    });
+
+    const ctx = await mountDigestPage(async (url) => {
+      if (url.pathname === '/api/digest') return Response.json(fixture);
+      return Response.json({ ok: true });
+    });
+    await ctx.flushUi();
+
+    assertAllVisibleLabelsMatchAccessibleNames(ctx.target);
+
+    const pluralBtn = ctx.findButtonByAriaLabel(
+      'Systems Engineering Weekly 2 stories, filter included stories by source',
+    );
+    const singularBtn = ctx.findButtonByAriaLabel(
+      'Solo Dispatch 1 story, filter included stories by source',
+    );
+    const paddedBtn = ctx.findButtonByAriaLabel(
+      'Extra Spaces Daily 2 stories, filter included stories by source',
+    );
+
+    const expectedCases = [
+      {
+        button: pluralBtn,
+        visibleText: 'Systems Engineering Weekly 2',
+        ariaLabel:
+          'Systems Engineering Weekly 2 stories, filter included stories by source',
+      },
+      {
+        button: singularBtn,
+        visibleText: 'Solo Dispatch 1',
+        ariaLabel: 'Solo Dispatch 1 story, filter included stories by source',
+      },
+      {
+        button: paddedBtn,
+        visibleText: 'Extra Spaces Daily 2',
+        ariaLabel:
+          'Extra Spaces Daily 2 stories, filter included stories by source',
+      },
+    ];
+
+    for (const { button, visibleText, ariaLabel } of expectedCases) {
+      expect(button.textContent?.replace(/\s+/g, ' ').trim()).toBe(visibleText);
+      expect(button.getAttribute('aria-label')).toBe(ariaLabel);
+      expect(hasExactVisibleLabelPrefix(ariaLabel, visibleText)).toBe(true);
+      expect(button.getAttribute('aria-pressed')).toBe('false');
+    }
+
+    // Toggling aria-pressed preserves accessible name and visible text
+    ctx.activateButton(pluralBtn);
+    await ctx.flushUi();
+    expect(pluralBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(pluralBtn.getAttribute('aria-label')).toBe(
+      'Systems Engineering Weekly 2 stories, filter included stories by source',
+    );
+    expect(pluralBtn.textContent?.replace(/\s+/g, ' ').trim()).toBe(
+      'Systems Engineering Weekly 2',
+    );
+    assertAllVisibleLabelsMatchAccessibleNames(ctx.target);
+
+    // Toggling a singular source button also keeps its name stable
+    ctx.activateButton(singularBtn);
+    await ctx.flushUi();
+    expect(pluralBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(singularBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(singularBtn.getAttribute('aria-label')).toBe(
+      'Solo Dispatch 1 story, filter included stories by source',
+    );
+    expect(singularBtn.textContent?.replace(/\s+/g, ' ').trim()).toBe(
+      'Solo Dispatch 1',
+    );
+    assertAllVisibleLabelsMatchAccessibleNames(ctx.target);
+
+    // Clearing filters resets aria-pressed without changing the label
+    ctx.activateButton(
+      ctx.target.querySelector('[data-clear-all-filters]') as HTMLButtonElement,
+    );
+    await ctx.flushUi();
+    expect(singularBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(singularBtn.getAttribute('aria-label')).toBe(
+      'Solo Dispatch 1 story, filter included stories by source',
+    );
+    assertAllVisibleLabelsMatchAccessibleNames(ctx.target);
+
+    await ctx.unmountPage();
   });
 });
