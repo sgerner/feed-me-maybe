@@ -1582,7 +1582,31 @@ describe('POST /api/articles/[id]/content', () => {
     });
     expect(fetchPublisherArticle).not.toHaveBeenCalled();
 
-    // 2. Full archived snapshot -> 200, writes only archive columns, returns archiveUrl, and does not create/settle article_crawl jobs
+    // 2. Subsequent mode: 'archive' without force returns stored archive snapshot with zero mirror calls
+    vi.mocked(fetchArchivedArticle).mockClear();
+    const cachedRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-api-archive' },
+      url: new URL('http://localhost/api/articles/art-api-archive/content'),
+      request: new Request(
+        'http://localhost/api/articles/art-api-archive/content',
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ mode: 'archive' }),
+        },
+      ),
+    } as Parameters<typeof POST>[0]);
+    expect(cachedRes.status).toBe(200);
+    expect(fetchArchivedArticle).not.toHaveBeenCalled();
+    expect(await cachedRes.json()).toMatchObject({
+      content: '<p>Short mirror snippet.</p>',
+      archiveContent: '<p>Short mirror snippet.</p>',
+      archiveUrl: 'https://archive.is/newest/https://example.com/posts/arch-1',
+      archiveTitle: 'Archive API Story',
+    });
+
+    // 3. Full archived snapshot with force: true -> 200, writes only archive columns, returns archiveUrl, and does not create/settle article_crawl jobs
     vi.mocked(fetchArchivedArticle).mockResolvedValueOnce({
       archiveUrl:
         'https://archive.is/20260701/https://example.com/posts/arch-1',
@@ -1601,7 +1625,7 @@ describe('POST /api/articles/[id]/content', () => {
         {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ mode: 'archive' }),
+          body: JSON.stringify({ mode: 'archive', force: true }),
         },
       ),
     } as Parameters<typeof POST>[0]);
