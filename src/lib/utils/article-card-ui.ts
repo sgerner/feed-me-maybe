@@ -9,7 +9,7 @@ export const SWIPE_DIRECTION_RATIO = 1.2;
 export const SWIPE_ACTION_THRESHOLD = 60;
 export const SWIPE_LONG_LEFT_THRESHOLD = 140;
 export const MAX_SWIPE_OFFSET = 180;
-export const SWIPE_DAMPING = 0.8;
+const SWIPE_DAMPING = 0.8;
 export const OVERFLOW_FOCUS_SCROLL_GUARD_MS = 250;
 
 export type CardSwipeDirection =
@@ -34,7 +34,7 @@ export type CardSwipeIndicator =
       opacity: number;
     };
 
-export type OverflowMenuSummaryLike = {
+type OverflowMenuSummaryLike = {
   isConnected?: boolean;
   tagName?: string;
   focus?: (options?: { preventScroll?: boolean }) => void;

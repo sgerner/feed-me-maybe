@@ -782,13 +782,25 @@
       };
       if (sequence !== requestSequence) return false;
 
+      const incomingRaw = payload.articles || [];
+      const incomingCursor = payload.nextCursor ?? null;
+      const knownFeeds: Array<RecoveryFeedOption | SearchFeedMetadata> = [
+        ...layoutFeedMetadata(),
+        ...(Array.isArray(payload.feeds) ? payload.feeds : feeds),
+      ];
+      const reconciled = await reconcileRecoveryArticles(incomingRaw, {
+        knownFeeds,
+        reason: selectedReason,
+        kind: selectedKind,
+      });
+      if (sequence !== requestSequence) return false;
+
       const wasOfflineFallback = offlineFallback;
       offlineFallback = false;
       if (!append) {
         errorMessage = '';
       }
-      const incoming = payload.articles || [];
-      const incomingCursor = payload.nextCursor ?? null;
+      const incoming = reconciled.articles;
       if (!append && wasOfflineFallback && selectedIds.size > 0) {
         const incomingIdSet = new SvelteSet(incoming.map((item) => item.id));
         for (const id of [...selectedIds]) {
@@ -797,14 +809,10 @@
           }
         }
       }
-      if (incoming.length > 0) {
-        const knownFeeds = [
-          ...(Array.isArray(payload.feeds) ? payload.feeds : feeds),
-          ...layoutFeedMetadata(),
-        ];
+      if (incomingRaw.length > 0) {
         void cacheArticles(
           offlineScope(),
-          incoming.map((item) => toOfflineCacheArticle(item, knownFeeds)),
+          incomingRaw.map((item) => toOfflineCacheArticle(item, knownFeeds)),
         ).catch(() => undefined);
       }
       let firstNewItemId: string | null = null;
@@ -838,6 +846,7 @@
       if (!append && Array.isArray(payload.feeds)) {
         feeds = payload.feeds;
       }
+      applyRecoveryReconciliationAdjustments(reconciled);
       writeRecoverySnapshot(append ? undefined : 0);
       if (!silent || wasOfflineFallback) {
         statusAnnouncement = buildLoadedAnnouncement(articles.length, false);
@@ -1206,6 +1215,125 @@
           ? { ...feed, count: Math.max(0, feed.count + feedDeltas[feed.id]) }
           : feed,
       );
+    }
+  }
+
+  type RecoveryReconciliationResult = {
+    articles: RecoveryArticle[];
+    removed: RecoveryArticle[];
+    reasonChanges: Array<{
+      previous: RecoveryArticle;
+      next: RecoveryArticle;
+    }>;
+    prunedIds: string[];
+    applied: boolean;
+  };
+
+  async function reconcileRecoveryArticles(
+    items: RecoveryArticle[],
+    options: {
+      knownFeeds: ReadonlyArray<RecoveryFeedOption | SearchFeedMetadata>;
+      reason: RecoveryReasonFilter;
+      kind: 'hidden' | null;
+    },
+  ): Promise<RecoveryReconciliationResult> {
+    if (items.length === 0) {
+      return {
+        articles: [],
+        removed: [],
+        reasonChanges: [],
+        prunedIds: [],
+        applied: true,
+      };
+    }
+    try {
+      const offlineInputs = items.map((item) =>
+        toOfflineCacheArticle(item, options.knownFeeds),
+      );
+      const reconciledRaw = await reconcileArticlesWithOfflineState(
+        offlineScope(),
+        offlineInputs,
+      );
+      const reconciledById = new Map(
+        reconciledRaw.map((entry) => [entry.id, entry]),
+      );
+      const feedMetaById = new Map<string, SearchFeedMetadata>(
+        options.knownFeeds
+          .filter((feed) => Boolean(feed?.id))
+          .map((feed) => [feed.id, feed]),
+      );
+      const nextKept: RecoveryArticle[] = [];
+      const removed: RecoveryArticle[] = [];
+      const reasonChanges: Array<{
+        previous: RecoveryArticle;
+        next: RecoveryArticle;
+      }> = [];
+      const prunedIds: string[] = [];
+
+      for (const original of items) {
+        const updated = reconciledById.get(original.id);
+        if (!updated) {
+          prunedIds.push(original.id);
+          removed.push(original);
+          continue;
+        }
+        const stillHiddenOrRejected =
+          updated.cleared_at == null &&
+          Boolean(updated.hidden || updated.thumbs_down || updated.rejected);
+        if (!stillHiddenOrRejected) {
+          prunedIds.push(original.id);
+          removed.push(original);
+          continue;
+        }
+        const candidate: RecoveryArticle = {
+          ...original,
+          ...mapCachedToRecoveryArticle(updated, feedMetaById),
+          stateChangedAt: original.stateChangedAt,
+        };
+        if (effectiveHideReason(original) !== effectiveHideReason(candidate)) {
+          reasonChanges.push({ previous: original, next: candidate });
+        }
+        const matchesFilter = matchesActiveRecoveryFilter(candidate, {
+          reason: options.reason,
+          kind: options.kind,
+        });
+        if (!matchesFilter) {
+          prunedIds.push(original.id);
+          continue;
+        }
+        nextKept.push(candidate);
+      }
+
+      return {
+        articles: nextKept,
+        removed,
+        reasonChanges,
+        prunedIds,
+        applied: true,
+      };
+    } catch {
+      return {
+        articles: items,
+        removed: [],
+        reasonChanges: [],
+        prunedIds: [],
+        applied: false,
+      };
+    }
+  }
+
+  function applyRecoveryReconciliationAdjustments(
+    result: RecoveryReconciliationResult,
+  ): void {
+    for (const id of result.prunedIds) {
+      selectedIds.delete(id);
+    }
+    if (result.removed.length > 0) {
+      adjustLocalCounts(result.removed, -1);
+    }
+    for (const change of result.reasonChanges) {
+      adjustLocalCounts([change.previous], -1);
+      adjustLocalCounts([change.next], 1);
     }
   }
 
@@ -2063,69 +2191,22 @@
           enabled: feed.enabled,
         })),
       ];
-      const feedMetaById = new Map(
-        knownFeeds.filter((feed) => Boolean(feed?.id)).map((f) => [f.id, f]),
-      );
       void (async () => {
-        try {
-          const offlineInputs = kept.map((item) =>
-            toOfflineCacheArticle(item, knownFeeds),
-          );
-          const reconciledRaw = await reconcileArticlesWithOfflineState(
-            offlineScope(),
-            offlineInputs,
-          );
-          if (restoreSequence !== requestSequence) return;
-          const reconciledById = new Map(
-            reconciledRaw.map((entry) => [entry.id, entry]),
-          );
-          const nextKept: RecoveryArticle[] = [];
-          for (const original of kept) {
-            const updated = reconciledById.get(original.id);
-            if (!updated) {
-              selectedIds.delete(original.id);
-              adjustLocalCounts([original], -1);
-              continue;
-            }
-            const stillHiddenOrRejected =
-              updated.cleared_at == null &&
-              Boolean(
-                updated.hidden || updated.thumbs_down || updated.rejected,
-              );
-            if (!stillHiddenOrRejected) {
-              selectedIds.delete(original.id);
-              adjustLocalCounts([original], -1);
-              continue;
-            }
-            const candidate: RecoveryArticle = {
-              ...original,
-              ...mapCachedToRecoveryArticle(updated, feedMetaById),
-              stateChangedAt: original.stateChangedAt,
-            };
-            if (
-              effectiveHideReason(original) !== effectiveHideReason(candidate)
-            ) {
-              adjustLocalCounts([original], -1);
-              adjustLocalCounts([candidate], 1);
-            }
-            const matchesFilter = matchesActiveRecoveryFilter(candidate, {
-              reason: activeReason,
-              kind: activeKind,
-            });
-            if (!matchesFilter) {
-              selectedIds.delete(original.id);
-              continue;
-            }
-            nextKept.push(candidate);
-          }
-          articles = nextKept;
-          statusAnnouncement = buildLoadedAnnouncement(nextKept.length, false);
-          writeRecoveryReaderQueue();
-          writeRecoverySnapshot(snapshot.scrollTop, false);
-          await restoreRecoveryScrollPosition(snapshot.scrollTop);
-        } catch {
-          // Keep snapshot articles when IndexedDB is unavailable.
-        }
+        const reconciled = await reconcileRecoveryArticles(kept, {
+          knownFeeds,
+          reason: activeReason,
+          kind: activeKind,
+        });
+        if (!reconciled.applied || restoreSequence !== requestSequence) return;
+        applyRecoveryReconciliationAdjustments(reconciled);
+        articles = reconciled.articles;
+        statusAnnouncement = buildLoadedAnnouncement(
+          reconciled.articles.length,
+          false,
+        );
+        writeRecoveryReaderQueue();
+        writeRecoverySnapshot(snapshot.scrollTop, false);
+        await restoreRecoveryScrollPosition(snapshot.scrollTop);
       })();
     }
     return true;
@@ -2226,12 +2307,7 @@
       const detailScope = (event as CustomEvent<{ scope?: string } | undefined>)
         .detail?.scope;
       if (detailScope && detailScope !== offlineScope()) return;
-      if (
-        offlineFallback &&
-        !browserOffline &&
-        !recoveryUnauthorized &&
-        !isSessionExpired()
-      ) {
+      if (!browserOffline && !recoveryUnauthorized && !isSessionExpired()) {
         void refreshLiveRecovery({ silent: true });
       }
     };

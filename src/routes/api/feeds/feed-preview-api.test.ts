@@ -2711,7 +2711,10 @@ describe('POST /api/feeds/preview and cached POST /api/feeds confirmation', () =
             headers: { 'content-type': 'application/rss+xml' },
           });
         }
-        if (target === 'https://negotiated.example/@alice') {
+        if (
+          target === 'https://negotiated.example/@alice' ||
+          target === 'https://negotiated.example/@alice.rss'
+        ) {
           return new Response(
             rssXml('Alice Negotiated', 'https://negotiated.example/@alice.rss'),
             { headers: { 'content-type': 'application/rss+xml' } },
@@ -2983,5 +2986,114 @@ describe('POST /api/feeds/preview and cached POST /api/feeds confirmation', () =
         pollSuspendedReason: 'HTTP 401 Unauthorized',
       }),
     ]);
+  });
+
+  it('persists tokenized feed query parameters through discoverAndValidateFeedSource and keeps distinct platform streams with shared template self-links', async () => {
+    const dns = await import('node:dns/promises');
+    const actualFetcher = await vi.importActual<
+      typeof import('#lib/server/feed/fetcher.ts')
+    >('#lib/server/feed/fetcher.ts');
+    const { fetchFeed } = await import('#lib/server/feed/fetcher.ts');
+    const dnsLookupSpy = vi
+      .spyOn(dns.default, 'lookup')
+      .mockImplementation((async () => [
+        { address: '93.184.216.34', family: 4 },
+      ]) as never);
+    vi.mocked(fetchFeed).mockImplementation(actualFetcher.fetchFeed);
+
+    const originalFetch = globalThis.fetch;
+    const tokenizedRss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
+        <channel>
+          <title>Member Token Feed</title>
+          <atom:link href="https://member.example/feed.xml" rel="self" type="application/rss+xml" />
+          <item>
+            <guid>member-1</guid>
+            <title>Member Post</title>
+            <link>https://member.example/posts/1</link>
+          </item>
+        </channel>
+      </rss>`;
+
+    const sharedTemplateAtom = (title: string, id: string) =>
+      `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>${title}</title>
+        <link rel="self" type="application/atom+xml" href="https://github.com/miniflux/v2/shared.atom" />
+        <entry>
+          <id>${id}</id>
+          <title>${title} Entry</title>
+          <link href="https://github.com/miniflux/v2/entry/${id}" />
+        </entry>
+      </feed>`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL) => {
+        const target = String(input);
+        if (target === 'https://member.example/feed.xml?token=secret123') {
+          return new Response(tokenizedRss, {
+            headers: { 'content-type': 'application/rss+xml' },
+          });
+        }
+        if (target === 'https://member.example/feed.xml') {
+          return new Response('Forbidden', { status: 403 });
+        }
+        if (target === 'https://github.com/miniflux/v2/releases.atom') {
+          return new Response(sharedTemplateAtom('Releases', 'rel-1'), {
+            headers: { 'content-type': 'application/atom+xml' },
+          });
+        }
+        if (target === 'https://github.com/miniflux/v2/commits.atom') {
+          return new Response(sharedTemplateAtom('Commits', 'com-1'), {
+            headers: { 'content-type': 'application/atom+xml' },
+          });
+        }
+        if (target === 'https://github.com/miniflux/v2/tags.atom') {
+          return new Response(sharedTemplateAtom('Tags', 'tag-1'), {
+            headers: { 'content-type': 'application/atom+xml' },
+          });
+        }
+        return new Response('Not Found', { status: 404 });
+      }),
+    );
+
+    try {
+      const { discoverAndValidateFeedSource } =
+        await import('#lib/server/feed-management.ts');
+
+      // 1. Tokenized RSS feed keeps ?token=secret123 through discoverAndValidateFeedSource and follow-up poll
+      const discoveredTokenFeed = await discoverAndValidateFeedSource({
+        url: 'https://member.example/feed.xml?token=secret123',
+      });
+      expect(discoveredTokenFeed.ok).toBe(true);
+      if (discoveredTokenFeed.ok) {
+        expect(discoveredTokenFeed.normalizedUrl).toBe(
+          'https://member.example/feed.xml?token=secret123',
+        );
+        const poll = await actualFetcher.fetchFeed(
+          discoveredTokenFeed.normalizedUrl,
+        );
+        expect(poll.success).toBe(true);
+        expect(poll.items[0]?.guid).toBe('member-1');
+      }
+
+      // 2. Platform probes keep distinct streams even when feeds share a template rel="self"
+      const ghDiscovered = await discoverAndValidateFeedSource({
+        url: 'https://github.com/miniflux/v2',
+      });
+      expect(ghDiscovered.ok).toBe(true);
+      if (ghDiscovered.ok) {
+        expect(ghDiscovered.candidates.map((c) => c.url)).toEqual([
+          'https://github.com/miniflux/v2/releases.atom',
+          'https://github.com/miniflux/v2/commits.atom',
+          'https://github.com/miniflux/v2/tags.atom',
+        ]);
+      }
+    } finally {
+      vi.stubGlobal('fetch', originalFetch);
+      dnsLookupSpy.mockRestore();
+      vi.mocked(fetchFeed).mockReset();
+    }
   });
 });
