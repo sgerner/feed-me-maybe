@@ -952,4 +952,226 @@ describe('QuickJumpModal focus, ARIA semantics, and +layout integration', () => 
     ).toBeNull();
     expect(env.document.activeElement).toBe(pageBtn);
   });
+
+  it('disables /settings* views with muted Offline badges when QuickJumpModal is offline and blocks click and Enter navigation', async () => {
+    const onNavigate = vi.fn();
+    const onSelect = vi.fn();
+
+    mounted = mount(QuickJumpModal, {
+      target: env.container,
+      props: {
+        open: true,
+        feeds: sampleFeeds,
+        feedCategories: ['AI', 'Tech'],
+        savedSearches: sampleSearches,
+        currentUrl: new URL('http://localhost/inbox'),
+        offline: true,
+        onNavigate,
+        onSelect,
+      },
+    });
+    flushSync();
+    env.flushRaf();
+
+    const settingsIds = [
+      'view:settings',
+      'view:settings-ai',
+      'view:settings-memory',
+      'view:settings-webhooks',
+      'view:settings-tokens',
+      'view:settings-status',
+    ];
+
+    for (const id of settingsIds) {
+      const opt = env.document.getElementById(
+        `quick-jump-opt-${encodeURIComponent(id)}`,
+      ) as HTMLButtonElement;
+      expect(opt).toBeTruthy();
+      expect(opt.getAttribute('aria-disabled')).toBe('true');
+      expect(opt.textContent).toContain('Offline');
+      const badge = opt.querySelector('span.rounded-full');
+      expect(badge?.textContent?.trim()).toBe('Offline');
+      expect(badge?.className).toContain('text-surface-300');
+      expect(badge?.className).not.toContain('text-primary-300');
+    }
+
+    // Clicking a disabled settings view does not navigate or close the modal
+    const settingsAiOpt = env.document.getElementById(
+      'quick-jump-opt-view%3Asettings-ai',
+    ) as HTMLButtonElement;
+    settingsAiOpt.click();
+    await settleFocus();
+
+    expect(navMocks.goto).not.toHaveBeenCalled();
+    expect(onNavigate).not.toHaveBeenCalled();
+    expect(onSelect).not.toHaveBeenCalled();
+    expect(
+      env.container.querySelector('[data-quick-jump-dialog]'),
+    ).toBeTruthy();
+
+    // Filtering to Settings: AI keeps it reachable via keyboard but Enter is blocked
+    const input = env.document.getElementById(
+      'quick-jump-input',
+    ) as HTMLInputElement;
+    setInputValue(input, 'Settings: AI');
+    flushSync();
+
+    expect(input.getAttribute('aria-activedescendant')).toBe(
+      'quick-jump-opt-view%3Asettings-ai',
+    );
+    dispatchKey(input, 'Enter');
+    await settleFocus();
+
+    expect(navMocks.goto).not.toHaveBeenCalled();
+    expect(onNavigate).not.toHaveBeenCalled();
+    expect(onSelect).not.toHaveBeenCalled();
+    expect(
+      env.container.querySelector('[data-quick-jump-dialog]'),
+    ).toBeTruthy();
+
+    // Supported offline reading routes remain enabled and navigable
+    setInputValue(input, '');
+    flushSync();
+    const savedOpt = env.document.getElementById(
+      'quick-jump-opt-view%3Asaved',
+    ) as HTMLButtonElement;
+    expect(savedOpt.getAttribute('aria-disabled')).toBeNull();
+    savedOpt.click();
+    await settleFocus();
+
+    expect(onNavigate).toHaveBeenCalledOnce();
+    expect(onSelect).toHaveBeenCalledOnce();
+    expect(navMocks.goto).toHaveBeenCalledWith('/saved');
+    expect(env.container.querySelector('[data-quick-jump-dialog]')).toBeNull();
+  });
+
+  it('disables add-feed, sync-feeds, and /settings* in +layout.svelte while offline and re-enables them immediately on online recovery', async () => {
+    const navigatorStub = { userAgent: 'Linkedom', onLine: false };
+    vi.stubGlobal('navigator', navigatorStub);
+
+    try {
+      const routeSnippet = createRawSnippet(() => ({
+        render: () =>
+          '<div id="route-host"><button id="page-btn" type="button">Page Action</button></div>',
+      }));
+
+      mounted = mount(Layout, {
+        target: env.container,
+        props: {
+          data: {
+            userId: 'admin',
+            sessionId: 'sess-live',
+            feeds: sampleFeeds as never[],
+            totalFeeds: sampleFeeds.length,
+            pausedFeeds: 0,
+            feedCategories: ['AI', 'Tech'],
+            pinnedSearches: sampleSearches,
+            savedSearches: sampleSearches,
+            globalSettings: {
+              articleOpenMode: 'app' as const,
+              hideOnOpen: false,
+            },
+          },
+          children: routeSnippet,
+        },
+      });
+      await settleFocus();
+
+      const pageBtn = env.document.getElementById(
+        'page-btn',
+      ) as HTMLButtonElement;
+      pageBtn.focus();
+
+      dispatchKey(pageBtn, 'k', { ctrlKey: true });
+      flushSync();
+      env.flushRaf();
+
+      const addFeedOffline = env.document.getElementById(
+        'quick-jump-opt-command%3Aadd-feed',
+      ) as HTMLButtonElement;
+      const syncFeedsOffline = env.document.getElementById(
+        'quick-jump-opt-command%3Async-feeds',
+      ) as HTMLButtonElement;
+      const settingsGeneralOffline = env.document.getElementById(
+        'quick-jump-opt-view%3Asettings',
+      ) as HTMLButtonElement;
+
+      expect(addFeedOffline.getAttribute('aria-disabled')).toBe('true');
+      expect(addFeedOffline.textContent).toContain('Offline');
+      expect(syncFeedsOffline.getAttribute('aria-disabled')).toBe('true');
+      expect(syncFeedsOffline.textContent).toContain('Offline');
+      expect(settingsGeneralOffline.getAttribute('aria-disabled')).toBe('true');
+      expect(settingsGeneralOffline.textContent).toContain('Offline');
+
+      // Clicking disabled add-feed or settings while offline does nothing
+      addFeedOffline.click();
+      await settleFocus();
+      expect(
+        env.container.querySelector('[aria-labelledby="add-feed-title"]'),
+      ).toBeNull();
+      expect(
+        env.container.querySelector('[data-quick-jump-dialog]'),
+      ).toBeTruthy();
+
+      settingsGeneralOffline.click();
+      await settleFocus();
+      expect(navMocks.goto).not.toHaveBeenCalled();
+      expect(
+        env.container.querySelector('[data-quick-jump-dialog]'),
+      ).toBeTruthy();
+
+      // Pressing Enter on filtered disabled Add feed does nothing
+      const input = env.document.getElementById(
+        'quick-jump-input',
+      ) as HTMLInputElement;
+      setInputValue(input, 'Add feed');
+      flushSync();
+      expect(input.getAttribute('aria-activedescendant')).toBe(
+        'quick-jump-opt-command%3Aadd-feed',
+      );
+      dispatchKey(input, 'Enter');
+      await settleFocus();
+      expect(
+        env.container.querySelector('[aria-labelledby="add-feed-title"]'),
+      ).toBeNull();
+      expect(
+        env.container.querySelector('[data-quick-jump-dialog]'),
+      ).toBeTruthy();
+
+      // Clear filter and recover connectivity while Quick Jump is still open
+      setInputValue(input, '');
+      flushSync();
+      navigatorStub.onLine = true;
+      env.window.dispatchEvent(new Event('online'));
+      await settleFocus();
+
+      const addFeedOnline = env.document.getElementById(
+        'quick-jump-opt-command%3Aadd-feed',
+      ) as HTMLButtonElement;
+      const syncFeedsOnline = env.document.getElementById(
+        'quick-jump-opt-command%3Async-feeds',
+      ) as HTMLButtonElement;
+      const settingsAiOnline = env.document.getElementById(
+        'quick-jump-opt-view%3Asettings-ai',
+      ) as HTMLButtonElement;
+
+      expect(addFeedOnline.getAttribute('aria-disabled')).toBeNull();
+      expect(addFeedOnline.textContent).not.toContain('Offline');
+      expect(addFeedOnline.textContent).toContain('+');
+      expect(syncFeedsOnline.getAttribute('aria-disabled')).toBeNull();
+      expect(settingsAiOnline.getAttribute('aria-disabled')).toBeNull();
+      expect(settingsAiOnline.textContent).not.toContain('Offline');
+
+      // Selecting Settings: AI now navigates normally
+      settingsAiOnline.click();
+      await settleFocus();
+
+      expect(navMocks.goto).toHaveBeenCalledWith('/settings/ai');
+      expect(
+        env.container.querySelector('[data-quick-jump-dialog]'),
+      ).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

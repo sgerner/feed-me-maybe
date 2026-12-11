@@ -2706,7 +2706,8 @@
       id: 'add-feed',
       label: 'Add feed',
       subtitle: 'Command · Subscribe to a new RSS or Atom feed',
-      badge: '+',
+      badge: isOffline() ? 'Offline' : '+',
+      disabled: isOffline(),
       keywords: ['subscribe', 'new feed', 'rss', 'atom', 'url', 'add'],
     },
     {
@@ -2737,9 +2738,11 @@
     if (isMobileViewport && sidebarOpen) closeSidebar(false);
     switch (commandId) {
       case 'add-feed': {
-        const previouslyFocused = quickJumpPreviouslyFocused;
-        suppressQuickJumpCleanupFocus = true;
-        openAddFeedModal({ previouslyFocused });
+        if (!isOffline()) {
+          const previouslyFocused = quickJumpPreviouslyFocused;
+          suppressQuickJumpCleanupFocus = true;
+          openAddFeedModal({ previouslyFocused });
+        }
         break;
       }
       case 'sync-feeds':
@@ -5336,6 +5339,7 @@
       {sidebarUnreadOnly}
       defaultSort={defaultArticleSort}
       {defaultFeedFilter}
+      offline={isOffline()}
       onSelect={() => {
         if (isMobileViewport && sidebarOpen) closeSidebar(false);
       }}
