@@ -269,6 +269,7 @@ export interface OfflineLibrarySnapshot {
   stateLineageId?: string | null;
   stateHistoryAnchor?: string | null;
   stateAnchorPresent?: boolean | null;
+  snapshotEtag?: string | null;
 }
 
 export interface OfflineSyncStatus {

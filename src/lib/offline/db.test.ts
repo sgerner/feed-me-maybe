@@ -4,18 +4,28 @@ import {
   commitOutboxBatch,
   getAllRecords,
   getMetaValue,
+  getMetaValues,
   isQuotaExceededError,
   MAX_QUOTA_EVICTION_PASSES,
   OFFLINE_DB_OPEN_BLOCKED_TIMEOUT_MS,
   OFFLINE_STORE_NAMES,
   openOfflineDatabase,
   putMetaValue,
+  putMetaValues,
   putRecords,
   replaceRecords,
   settleOutboxReplay,
+  updateMetaValues,
   withQuotaRecovery,
 } from './db';
-import { activateOfflineUser, resolveWritableScope } from './store';
+import {
+  activateOfflineUser,
+  evaluateServerWatermark,
+  getClearGeneration,
+  persistOfflineGlobalSettings,
+  recordServerMutationWatermark,
+  resolveWritableScope,
+} from './store';
 import type { CachedArticle, OfflineMutation } from './types';
 
 function makeStoreNameList(names: readonly string[]): DOMStringList {
@@ -57,78 +67,89 @@ function createInMemoryFakeDb(
     onversionchange: null as (() => void) | null,
     onclose: null as (() => void) | null,
     close: vi.fn(),
-    transaction: vi.fn((_names: string | string[]) => {
-      let pending = 0;
-      let completed = false;
-      const tx: Record<string, unknown> = {
-        oncomplete: null,
-        onerror: null,
-        onabort: null,
-      };
-      const maybeComplete = () => {
-        if (completed || pending > 0) return;
-        completed = true;
-        queueMicrotask(() => {
-          (tx.oncomplete as (() => void) | null)?.();
-        });
-      };
-      const makeReq = <T>(getValue: () => T) => {
-        pending += 1;
-        let done = false;
-        const finish = () => {
-          if (done) return;
-          done = true;
-          pending -= 1;
-          maybeComplete();
-        };
-        const result = getValue();
-        let onsuccessHandler: (() => void) | null = null;
-        const req: Record<string, unknown> = {
-          result,
+    transaction: vi.fn(
+      (_names: string | string[], _mode?: IDBTransactionMode) => {
+        let pending = 0;
+        let completed = false;
+        let aborted = false;
+        const tx: Record<string, unknown> = {
+          oncomplete: null,
           onerror: null,
-          get onsuccess() {
-            return onsuccessHandler;
+          onabort: null,
+          abort: () => {
+            if (completed || aborted) return;
+            aborted = true;
+            completed = true;
+            queueMicrotask(() => {
+              (tx.onabort as (() => void) | null)?.();
+            });
           },
-          set onsuccess(fn: (() => void) | null) {
-            onsuccessHandler = fn;
-            if (typeof fn === 'function') {
-              queueMicrotask(() => {
-                fn();
+        };
+        const maybeComplete = () => {
+          if (completed || aborted || pending > 0) return;
+          completed = true;
+          queueMicrotask(() => {
+            (tx.oncomplete as (() => void) | null)?.();
+          });
+        };
+        const makeReq = <T>(getValue: () => T) => {
+          pending += 1;
+          let done = false;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            pending -= 1;
+            maybeComplete();
+          };
+          const result = getValue();
+          let onsuccessHandler: (() => void) | null = null;
+          const req: Record<string, unknown> = {
+            result,
+            onerror: null,
+            get onsuccess() {
+              return onsuccessHandler;
+            },
+            set onsuccess(fn: (() => void) | null) {
+              onsuccessHandler = fn;
+              if (typeof fn === 'function') {
+                queueMicrotask(() => {
+                  fn();
+                  finish();
+                });
+              } else {
                 finish();
-              });
-            } else {
-              finish();
-            }
-          },
+              }
+            },
+          };
+          queueMicrotask(() => {
+            if (!onsuccessHandler) finish();
+          });
+          return req;
         };
-        queueMicrotask(() => {
-          if (!onsuccessHandler) finish();
-        });
-        return req;
-      };
-      tx.objectStore = (storeName: string) => {
-        const store = stores.get(storeName)!;
-        const keyPath = keyPaths[storeName]!;
-        return {
-          get: (key: string) => makeReq(() => store.get(key)),
-          getAll: () => makeReq(() => [...store.values()]),
-          put: (value: Record<string, unknown>) => {
-            store.set(String(value[keyPath]), value);
-            return makeReq(() => value[keyPath]);
-          },
-          delete: (key: string) => {
-            store.delete(key);
-            return makeReq(() => undefined);
-          },
-          clear: () => {
-            store.clear();
-            return makeReq(() => undefined);
-          },
+        tx.objectStore = (storeName: string) => {
+          const store = stores.get(storeName)!;
+          const keyPath = keyPaths[storeName]!;
+          return {
+            get: (key: string) => makeReq(() => store.get(key)),
+            getAll: () => makeReq(() => [...store.values()]),
+            put: (value: Record<string, unknown>) => {
+              store.set(String(value[keyPath]), value);
+              return makeReq(() => value[keyPath]);
+            },
+            delete: (key: string) => {
+              store.delete(key);
+              return makeReq(() => undefined);
+            },
+            clear: () => {
+              store.clear();
+              return makeReq(() => undefined);
+            },
+          };
         };
-      };
-      queueMicrotask(maybeComplete);
-      return tx;
-    }),
+        queueMicrotask(maybeComplete);
+        return tx;
+      },
+    ),
   };
 
   return db;
@@ -713,5 +734,186 @@ describe('offline IndexedDB resilience', () => {
     });
 
     freshDb.onclose?.();
+  });
+
+  it('batches watermark, anchor, snapshot timestamp, and ETag updates atomically in 1 readwrite meta transaction', async () => {
+    const fakeDb = createInMemoryFakeDb({
+      meta: new Map([
+        ['active-scope', { key: 'active-scope', value: 'atomic-user' }],
+        [
+          'server-state-at:atomic-user',
+          { key: 'server-state-at:atomic-user', value: 1000 },
+        ],
+        [
+          'server-state-lineage:atomic-user',
+          { key: 'server-state-lineage:atomic-user', value: 'lineage-1' },
+        ],
+        [
+          'server-state-revision:atomic-user',
+          { key: 'server-state-revision:atomic-user', value: 10 },
+        ],
+        [
+          'server-state-anchor:atomic-user',
+          { key: 'server-state-anchor:atomic-user', value: 'anchor-10' },
+        ],
+        [
+          'last-snapshot-at:atomic-user',
+          { key: 'last-snapshot-at:atomic-user', value: 2000 },
+        ],
+        [
+          'snapshot-etag:atomic-user',
+          { key: 'snapshot-etag:atomic-user', value: 'W/"etag-10"' },
+        ],
+      ]),
+    });
+    vi.stubGlobal('indexedDB', {
+      open: vi.fn(() => {
+        const req: Record<string, unknown> = {
+          result: fakeDb,
+          onupgradeneeded: null,
+          onsuccess: null,
+          onerror: null,
+          onblocked: null,
+        };
+        queueMicrotask(() => {
+          (req.onsuccess as (() => void) | null)?.();
+        });
+        return req;
+      }),
+    });
+
+    const countMetaTransactions = () =>
+      fakeDb.transaction.mock.calls.filter(([names]) =>
+        Array.isArray(names) ? names.includes('meta') : names === 'meta',
+      );
+
+    // 1. Accepted snapshot commits watermark, anchor, snapshotAt, and ETag in 1 readwrite meta tx
+    fakeDb.transaction.mockClear();
+    const acceptedEval = await evaluateServerWatermark(
+      'atomic-user',
+      1050,
+      getClearGeneration(),
+      {
+        serverRevision: 11,
+        stateLineageId: 'lineage-1',
+        stateHistoryAnchor: 'anchor-11',
+        stateAnchorPresent: true,
+        hasIncomingAnchorField: true,
+        snapshotEtag: 'W/"etag-11"',
+        checkSnapshotAt: true,
+        snapshotAt: 2100,
+        updateSavedSnapshotAt: true,
+      },
+    );
+    expect(acceptedEval).toEqual({
+      isRollback: false,
+      restoredWatermark: null,
+      previousWatermark: 1000,
+      incomingWatermark: 1050,
+      snapshotAccepted: true,
+    });
+    expect(countMetaTransactions()).toHaveLength(1);
+    expect(countMetaTransactions()[0]?.[1]).toBe('readwrite');
+    expect(
+      fakeDb.stores.get('meta')?.get('server-state-at:atomic-user'),
+    ).toEqual({
+      key: 'server-state-at:atomic-user',
+      value: 1050,
+    });
+    expect(
+      fakeDb.stores.get('meta')?.get('server-state-anchor:atomic-user'),
+    ).toEqual({
+      key: 'server-state-anchor:atomic-user',
+      value: 'anchor-11',
+    });
+    expect(fakeDb.stores.get('meta')?.get('snapshot-etag:atomic-user')).toEqual(
+      {
+        key: 'snapshot-etag:atomic-user',
+        value: 'W/"etag-11"',
+      },
+    );
+
+    // 2. Stale snapshotAt (< 2100, non-rollback) does NOT overwrite snapshot-etag
+    fakeDb.transaction.mockClear();
+    const staleEval = await evaluateServerWatermark(
+      'atomic-user',
+      1050,
+      getClearGeneration(),
+      {
+        serverRevision: 11,
+        stateLineageId: 'lineage-1',
+        stateHistoryAnchor: 'anchor-11',
+        stateAnchorPresent: true,
+        hasIncomingAnchorField: true,
+        snapshotEtag: 'W/"stale-etag"',
+        checkSnapshotAt: true,
+        snapshotAt: 1900,
+        updateSavedSnapshotAt: true,
+      },
+    );
+    expect(staleEval.snapshotAccepted).toBe(false);
+    expect(countMetaTransactions()).toHaveLength(1);
+    expect(fakeDb.stores.get('meta')?.get('snapshot-etag:atomic-user')).toEqual(
+      {
+        key: 'snapshot-etag:atomic-user',
+        value: 'W/"etag-11"',
+      },
+    );
+
+    // 3. Rollback via recordServerMutationWatermark atomically clears snapshot-etag in 1 readwrite meta tx
+    fakeDb.transaction.mockClear();
+    const rollbackDetected = await recordServerMutationWatermark(
+      'atomic-user',
+      900,
+      905,
+      {
+        previousServerRevision: 8,
+        serverRevision: 9,
+        stateLineageId: 'lineage-1',
+        previousStateHistoryAnchor: null,
+        stateHistoryAnchor: 'anchor-9',
+        stateAnchorPresent: false,
+      },
+    );
+    expect(rollbackDetected).toBe(true);
+    expect(countMetaTransactions()).toHaveLength(1);
+    expect(countMetaTransactions()[0]?.[1]).toBe('readwrite');
+    expect(fakeDb.stores.get('meta')?.get('snapshot-etag:atomic-user')).toEqual(
+      {
+        key: 'snapshot-etag:atomic-user',
+        value: '',
+      },
+    );
+
+    // 4. Batched helper sanity checks (getMetaValues, putMetaValues, updateMetaValues, persistOfflineGlobalSettings)
+    await putMetaValues([
+      ['batch-a', 'val-a'],
+      ['batch-b', 42],
+    ]);
+    const readMap = await getMetaValues(['batch-a', 'batch-b', 'missing']);
+    expect(readMap.get('batch-a')).toBe('val-a');
+    expect(readMap.get('batch-b')).toBe(42);
+    expect(readMap.get('missing')).toBeUndefined();
+
+    const updatedVal = await updateMetaValues(['batch-b'], (values) => {
+      const next = Number(values.get('batch-b') ?? 0) + 8;
+      return { writes: [['batch-b', next]], result: next };
+    });
+    expect(updatedVal).toBe(50);
+
+    await expect(
+      updateMetaValues(['batch-a'], () => {
+        throw new Error('compute boom');
+      }),
+    ).rejects.toThrow('compute boom');
+
+    await persistOfflineGlobalSettings('atomic-user', {
+      hideOnOpen: true,
+      articleOpenMode: 'reader',
+      defaultArticleSort: 'newest',
+      defaultFeedFilter: 'unread',
+    });
+
+    fakeDb.onclose?.();
   });
 });

@@ -90,8 +90,31 @@ vi.mock('#lib/offline/db.ts', async (importOriginal) => {
       ...(getBridge().stores.get(name)?.values() ?? []),
     ],
     getMetaValue: async (key: string) => getBridge().meta.get(key),
+    getMetaValues: async (keys: readonly string[]) =>
+      new Map(keys.map((key) => [key, getBridge().meta.get(key)])),
     putMetaValue: async (key: string, value: string | number) => {
       getBridge().meta.set(key, value);
+    },
+    putMetaValues: async (
+      entries: ReadonlyArray<readonly [string, string | number]>,
+    ) => {
+      const meta = getBridge().meta;
+      for (const [key, value] of entries) meta.set(key, value);
+    },
+    updateMetaValues: async <T>(
+      readKeys: readonly string[],
+      compute: (values: ReadonlyMap<string, string | number | undefined>) => {
+        writes?: ReadonlyArray<readonly [string, string | number]>;
+        result: T;
+      },
+    ) => {
+      const meta = getBridge().meta;
+      const snapshot = new Map(readKeys.map((key) => [key, meta.get(key)]));
+      const { writes, result } = compute(snapshot);
+      if (writes) {
+        for (const [key, value] of writes) meta.set(key, value);
+      }
+      return result;
     },
     clearOfflineStores: async () => {
       getBridge().reset();

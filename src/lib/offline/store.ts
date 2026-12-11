@@ -3,13 +3,17 @@ import {
   clearOfflineStores,
   getAllRecords,
   getMetaValue,
+  getMetaValues,
   MAX_QUOTA_EVICTION_PASSES,
   normalizeOfflineScope,
   putMetaValue,
+  putMetaValues,
   putRecords,
   replaceRecords,
   scopedKey,
+  updateMetaValues,
   withQuotaRecovery,
+  type OfflineMetaValue,
 } from './db';
 import {
   clearOnlineSaves,
@@ -328,14 +332,12 @@ async function activateOfflineUserInternal(
     return scope;
   }
 
-  let activeGeneration = expectedGeneration;
-
   // Account switches and re-activations after sign-out are hard privacy
   // boundaries. A single-origin PWA must not leave a prior account's data
   // available to the next one.
   if (previousScope !== undefined && previousScope !== scope) {
     clearGeneration += 1;
-    activeGeneration = clearGeneration;
+    const activeGeneration = clearGeneration;
     cachedGlobalSettingsByScope.clear();
     cachedStateAnchorByScope.clear();
     cachedSnapshotEtagByScope.clear();
@@ -354,11 +356,10 @@ async function activateOfflineUserInternal(
 
   failedSignOutFence = false;
   if (previousScope !== scope) {
-    await putMetaValue(ACTIVE_SCOPE_KEY, scope);
-    if (activeGeneration !== clearGeneration || inFlightClears > 0) {
-      return scope;
-    }
-    await putMetaValue('cache-version', OFFLINE_CACHE_VERSION);
+    await putMetaValues([
+      [ACTIVE_SCOPE_KEY, scope],
+      ['cache-version', OFFLINE_CACHE_VERSION],
+    ]);
   }
   return scope;
 }
@@ -366,13 +367,20 @@ async function activateOfflineUserInternal(
 async function getOfflineGlobalSettingsInternal(
   scope: string,
 ): Promise<OfflineGlobalSettings> {
-  const [rawHideOnOpen, rawOpenMode, rawDefaultSort, rawDefaultFilter] =
-    await Promise.all([
-      getMetaValue(hideOnOpenMetaKey(scope)),
-      getMetaValue(articleOpenModeMetaKey(scope)),
-      getMetaValue(defaultArticleSortMetaKey(scope)),
-      getMetaValue(defaultFeedFilterMetaKey(scope)),
-    ]);
+  const hideOnOpenKey = hideOnOpenMetaKey(scope);
+  const openModeKey = articleOpenModeMetaKey(scope);
+  const defaultSortKey = defaultArticleSortMetaKey(scope);
+  const defaultFilterKey = defaultFeedFilterMetaKey(scope);
+  const values = await getMetaValues([
+    hideOnOpenKey,
+    openModeKey,
+    defaultSortKey,
+    defaultFilterKey,
+  ]);
+  const rawHideOnOpen = values.get(hideOnOpenKey);
+  const rawOpenMode = values.get(openModeKey);
+  const rawDefaultSort = values.get(defaultSortKey);
+  const rawDefaultFilter = values.get(defaultFilterKey);
   const cached = cachedGlobalSettingsByScope.get(scope);
   const resolved: OfflineGlobalSettings = {
     articleOpenMode:
@@ -449,16 +457,12 @@ export async function persistOfflineGlobalSettings(
           : current.defaultFeedFilter,
     };
     cachedGlobalSettingsByScope.set(scope, next);
-    await putMetaValue(
-      hideOnOpenMetaKey(scope),
-      next.hideOnOpen ? 'true' : 'false',
-    );
-    await putMetaValue(articleOpenModeMetaKey(scope), next.articleOpenMode);
-    await putMetaValue(
-      defaultArticleSortMetaKey(scope),
-      next.defaultArticleSort,
-    );
-    await putMetaValue(defaultFeedFilterMetaKey(scope), next.defaultFeedFilter);
+    await putMetaValues([
+      [hideOnOpenMetaKey(scope), next.hideOnOpen ? 'true' : 'false'],
+      [articleOpenModeMetaKey(scope), next.articleOpenMode],
+      [defaultArticleSortMetaKey(scope), next.defaultArticleSort],
+      [defaultFeedFilterMetaKey(scope), next.defaultFeedFilter],
+    ]);
     return next;
   });
 }
@@ -516,11 +520,13 @@ async function resolveWritableScopeInternal(
     return null;
   }
   if (currentActiveScope === undefined) {
-    await putMetaValue(ACTIVE_SCOPE_KEY, scope);
+    await putMetaValues([
+      [ACTIVE_SCOPE_KEY, scope],
+      ['cache-version', OFFLINE_CACHE_VERSION],
+    ]);
     if (expectedGeneration !== clearGeneration || inFlightClears > 0) {
       return null;
     }
-    await putMetaValue('cache-version', OFFLINE_CACHE_VERSION);
   }
   return scope;
 }
@@ -2065,32 +2071,23 @@ export async function recordServerMutationWatermark(
     return false;
   }
   return serialize(async () => {
-    const scope = await resolveWritableScopeInternal(
-      userScope,
-      expectedGeneration,
-    );
-    if (!scope || expectedGeneration !== clearGeneration) return false;
+    const scope = normalizeOfflineScope(userScope);
+    if (
+      expectedGeneration !== clearGeneration ||
+      inFlightClears > 0 ||
+      (inFlightActivations > 0 &&
+        latestRequestedScope !== null &&
+        latestRequestedScope !== scope)
+    ) {
+      return false;
+    }
     const watermarkKey = `server-state-at:${scope}`;
     const lineageKey = `server-state-lineage:${scope}`;
     const revisionKey = `server-state-revision:${scope}`;
     const anchorKey = `server-state-anchor:${scope}`;
+    const etagKey = snapshotEtagMetaKey(scope);
     const save404Key = `save-404-rollback:${scope}`;
     const restoredAtKey = `rollback-restored-at:${scope}`;
-    const [prevValue, rawLineage, rawRevision, rawAnchor] = await Promise.all([
-      getMetaValue(watermarkKey),
-      getMetaValue(lineageKey),
-      getMetaValue(revisionKey),
-      getMetaValue(anchorKey),
-    ]);
-    if (expectedGeneration !== clearGeneration) return false;
-    const storedWatermark =
-      typeof prevValue === 'number' && Number.isFinite(prevValue)
-        ? prevValue
-        : null;
-    const storedLineage = normalizeMetaString(rawLineage);
-    const storedRevision = normalizeMetaRevision(rawRevision);
-    const storedAnchor = normalizeMetaString(rawAnchor);
-    cachedStateAnchorByScope.set(scope, storedAnchor);
 
     const normalizedPrev =
       typeof previousServerStateAt === 'number' &&
@@ -2119,92 +2116,181 @@ export async function recordServerMutationWatermark(
       typeof meta?.stateAnchorPresent === 'boolean'
         ? meta.stateAnchorPresent
         : null;
-
     const observedPreWrite = normalizedPrev ?? normalizedNext;
-    const watermarkRegressed =
-      observedPreWrite !== null &&
-      storedWatermark !== null &&
-      observedPreWrite < storedWatermark;
-    const lineageChanged =
-      storedLineage !== null &&
-      incomingLineage !== null &&
-      storedLineage !== incomingLineage &&
-      (storedWatermark !== null ||
-        storedRevision !== null ||
-        storedAnchor !== null);
-    const sameLineageRevisionRegressed =
-      observedPreRevision !== null &&
-      storedRevision !== null &&
-      observedPreRevision < storedRevision &&
-      (!storedLineage || !incomingLineage || storedLineage === incomingLineage);
-    const missingHistoryAnchor =
-      anchorPresent === false ||
-      (storedAnchor !== null &&
-        ((hasPrevAnchorField && prevAnchor === null) ||
-          (!hasPrevAnchorField && hasNextAnchorField && nextAnchor === null)));
 
-    const rollbackDetected =
-      watermarkRegressed ||
-      lineageChanged ||
-      sameLineageRevisionRegressed ||
-      missingHistoryAnchor;
-    if (rollbackDetected) {
-      await putMetaValue(save404Key, 1);
-      if (expectedGeneration !== clearGeneration) return false;
-      if (watermarkRegressed && observedPreWrite !== null) {
-        const existingRestored = await getMetaValue(restoredAtKey);
-        if (expectedGeneration !== clearGeneration) return false;
-        const nextRestored =
-          typeof existingRestored === 'number' &&
-          Number.isFinite(existingRestored) &&
-          existingRestored >= 0
-            ? Math.min(existingRestored, observedPreWrite)
-            : observedPreWrite;
-        await putMetaValue(restoredAtKey, nextRestored);
-      }
-    }
+    const outcome = await updateMetaValues(
+      [
+        ACTIVE_SCOPE_KEY,
+        watermarkKey,
+        lineageKey,
+        revisionKey,
+        anchorKey,
+        etagKey,
+        restoredAtKey,
+      ],
+      (values) => {
+        if (
+          expectedGeneration !== clearGeneration ||
+          inFlightClears > 0 ||
+          (inFlightActivations > 0 &&
+            latestRequestedScope !== null &&
+            latestRequestedScope !== scope)
+        ) {
+          return {
+            result: {
+              rollbackDetected: false,
+              shouldUpdateAnchor: false,
+              nextCachedAnchor: null as string | null,
+              shouldClearEtag: false,
+            },
+          };
+        }
+        const currentActiveScope = values.get(ACTIVE_SCOPE_KEY);
+        if (currentActiveScope !== undefined && currentActiveScope !== scope) {
+          return {
+            result: {
+              rollbackDetected: false,
+              shouldUpdateAnchor: false,
+              nextCachedAnchor: null as string | null,
+              shouldClearEtag: false,
+            },
+          };
+        }
+        if (currentActiveScope === undefined && failedSignOutFence) {
+          return {
+            result: {
+              rollbackDetected: false,
+              shouldUpdateAnchor: false,
+              nextCachedAnchor: null as string | null,
+              shouldClearEtag: false,
+            },
+          };
+        }
 
-    if (normalizedNext !== null && expectedGeneration === clearGeneration) {
-      if (
-        rollbackDetected ||
-        storedWatermark === null ||
-        normalizedNext > storedWatermark
-      ) {
-        await putMetaValue(watermarkKey, normalizedNext);
+        const writes: Array<readonly [string, OfflineMetaValue]> = [];
+        if (currentActiveScope === undefined) {
+          writes.push([ACTIVE_SCOPE_KEY, scope]);
+          writes.push(['cache-version', OFFLINE_CACHE_VERSION]);
+        }
+
+        const prevValue = values.get(watermarkKey);
+        const storedWatermark =
+          typeof prevValue === 'number' && Number.isFinite(prevValue)
+            ? prevValue
+            : null;
+        const storedLineage = normalizeMetaString(values.get(lineageKey));
+        const storedRevision = normalizeMetaRevision(values.get(revisionKey));
+        const storedAnchor = normalizeMetaString(values.get(anchorKey));
+        const storedEtag = normalizeMetaString(values.get(etagKey));
+
+        const watermarkRegressed =
+          observedPreWrite !== null &&
+          storedWatermark !== null &&
+          observedPreWrite < storedWatermark;
+        const lineageChanged =
+          storedLineage !== null &&
+          incomingLineage !== null &&
+          storedLineage !== incomingLineage &&
+          (storedWatermark !== null ||
+            storedRevision !== null ||
+            storedAnchor !== null);
+        const sameLineageRevisionRegressed =
+          observedPreRevision !== null &&
+          storedRevision !== null &&
+          observedPreRevision < storedRevision &&
+          (!storedLineage ||
+            !incomingLineage ||
+            storedLineage === incomingLineage);
+        const missingHistoryAnchor =
+          anchorPresent === false ||
+          (storedAnchor !== null &&
+            ((hasPrevAnchorField && prevAnchor === null) ||
+              (!hasPrevAnchorField &&
+                hasNextAnchorField &&
+                nextAnchor === null)));
+
+        const rollbackDetected =
+          watermarkRegressed ||
+          lineageChanged ||
+          sameLineageRevisionRegressed ||
+          missingHistoryAnchor;
+        if (rollbackDetected) {
+          writes.push([save404Key, 1]);
+          if (storedEtag !== null) {
+            writes.push([etagKey, '']);
+          }
+          if (watermarkRegressed && observedPreWrite !== null) {
+            const existingRestored = values.get(restoredAtKey);
+            const nextRestored =
+              typeof existingRestored === 'number' &&
+              Number.isFinite(existingRestored) &&
+              existingRestored >= 0
+                ? Math.min(existingRestored, observedPreWrite)
+                : observedPreWrite;
+            writes.push([restoredAtKey, nextRestored]);
+          }
+        }
+
+        if (
+          normalizedNext !== null &&
+          (rollbackDetected ||
+            storedWatermark === null ||
+            normalizedNext > storedWatermark)
+        ) {
+          writes.push([watermarkKey, normalizedNext]);
+        }
+        if (incomingLineage !== null) {
+          writes.push([lineageKey, incomingLineage]);
+        }
+        if (
+          nextRevision !== null &&
+          (rollbackDetected ||
+            storedRevision === null ||
+            nextRevision > storedRevision)
+        ) {
+          writes.push([revisionKey, nextRevision]);
+        }
+
+        let nextCachedAnchor: string | null = storedAnchor;
+        const canAdvanceAnchor =
+          rollbackDetected ||
+          storedAnchor === null ||
+          anchorPresent === true ||
+          prevAnchor === storedAnchor ||
+          nextAnchor === storedAnchor;
+        if (canAdvanceAnchor) {
+          if (nextAnchor !== null) {
+            writes.push([anchorKey, nextAnchor]);
+            nextCachedAnchor = nextAnchor;
+          } else if (
+            rollbackDetected &&
+            hasNextAnchorField &&
+            storedAnchor !== null
+          ) {
+            writes.push([anchorKey, '']);
+            nextCachedAnchor = null;
+          }
+        }
+
+        return {
+          writes,
+          result: {
+            rollbackDetected,
+            shouldUpdateAnchor: true,
+            nextCachedAnchor,
+            shouldClearEtag: rollbackDetected,
+          },
+        };
+      },
+    );
+
+    if (outcome.shouldUpdateAnchor && expectedGeneration === clearGeneration) {
+      cachedStateAnchorByScope.set(scope, outcome.nextCachedAnchor);
+      if (outcome.shouldClearEtag) {
+        cachedSnapshotEtagByScope.set(scope, null);
       }
     }
-    if (incomingLineage !== null && expectedGeneration === clearGeneration) {
-      await putMetaValue(lineageKey, incomingLineage);
-    }
-    if (nextRevision !== null && expectedGeneration === clearGeneration) {
-      if (
-        rollbackDetected ||
-        storedRevision === null ||
-        nextRevision > storedRevision
-      ) {
-        await putMetaValue(revisionKey, nextRevision);
-      }
-    }
-    const canAdvanceAnchor =
-      rollbackDetected ||
-      storedAnchor === null ||
-      anchorPresent === true ||
-      prevAnchor === storedAnchor ||
-      nextAnchor === storedAnchor;
-    if (expectedGeneration === clearGeneration && canAdvanceAnchor) {
-      if (nextAnchor !== null) {
-        await putMetaValue(anchorKey, nextAnchor);
-        cachedStateAnchorByScope.set(scope, nextAnchor);
-      } else if (
-        rollbackDetected &&
-        hasNextAnchorField &&
-        storedAnchor !== null
-      ) {
-        await putMetaValue(anchorKey, '');
-        cachedStateAnchorByScope.set(scope, null);
-      }
-    }
-    return rollbackDetected;
+    return outcome.rollbackDetected;
   });
 }
 
@@ -2213,6 +2299,7 @@ interface WatermarkEvaluation {
   restoredWatermark: number | null;
   previousWatermark: number | null;
   incomingWatermark: number | null;
+  snapshotAccepted?: boolean;
 }
 
 interface EvaluateWatermarkMetadata {
@@ -2221,9 +2308,13 @@ interface EvaluateWatermarkMetadata {
   stateHistoryAnchor?: string | null;
   stateAnchorPresent?: boolean | null;
   hasIncomingAnchorField?: boolean;
+  snapshotEtag?: string | null;
+  checkSnapshotAt?: boolean;
+  snapshotAt?: number | null;
+  updateSavedSnapshotAt?: boolean;
 }
 
-async function evaluateServerWatermark(
+export async function evaluateServerWatermark(
   scope: string,
   serverStateAt: number | null | undefined,
   expectedGeneration: number,
@@ -2236,33 +2327,8 @@ async function evaluateServerWatermark(
   const etagKey = snapshotEtagMetaKey(scope);
   const save404Key = `save-404-rollback:${scope}`;
   const restoredAtKey = `rollback-restored-at:${scope}`;
-  const [prevValue, rawLineage, rawRevision, rawAnchor, rawEtag] =
-    await Promise.all([
-      getMetaValue(watermarkKey),
-      getMetaValue(lineageKey),
-      getMetaValue(revisionKey),
-      getMetaValue(anchorKey),
-      getMetaValue(etagKey),
-    ]);
-  const prevWatermark =
-    typeof prevValue === 'number' && Number.isFinite(prevValue)
-      ? prevValue
-      : null;
-  const storedLineage = normalizeMetaString(rawLineage);
-  const storedRevision = normalizeMetaRevision(rawRevision);
-  const storedAnchor = normalizeMetaString(rawAnchor);
-  cachedStateAnchorByScope.set(scope, storedAnchor);
-  if (!cachedSnapshotEtagByScope.has(scope)) {
-    cachedSnapshotEtagByScope.set(scope, normalizeMetaString(rawEtag));
-  }
-  const save404Rollback = (await getMetaValue(save404Key)) === 1;
-  const rawLatchedRestored = await getMetaValue(restoredAtKey);
-  const latchedRestoredAt =
-    typeof rawLatchedRestored === 'number' &&
-    Number.isFinite(rawLatchedRestored) &&
-    rawLatchedRestored >= 0
-      ? Math.floor(rawLatchedRestored)
-      : null;
+  const snapshotKey = `last-snapshot-at:${scope}`;
+  const savedSnapshotKey = `last-saved-snapshot-at:${scope}`;
 
   const hasIncoming =
     typeof serverStateAt === 'number' &&
@@ -2272,89 +2338,218 @@ async function evaluateServerWatermark(
   const incomingRevision = normalizeMetaRevision(meta?.serverRevision);
   const incomingLineage = normalizeMetaString(meta?.stateLineageId);
   const incomingAnchor = normalizeMetaString(meta?.stateHistoryAnchor);
+  const incomingEtag = normalizeMetaString(meta?.snapshotEtag);
   const anchorPresent =
     typeof meta?.stateAnchorPresent === 'boolean'
       ? meta.stateAnchorPresent
       : null;
+  const checkSnapshotAt = Boolean(meta?.checkSnapshotAt);
+  const incomingSnapshotAt =
+    typeof meta?.snapshotAt === 'number' &&
+    Number.isFinite(meta.snapshotAt) &&
+    meta.snapshotAt > 0
+      ? Math.floor(meta.snapshotAt)
+      : null;
+  const updateSavedSnapshotAt = Boolean(meta?.updateSavedSnapshotAt);
 
-  const regressed =
-    normalizedIncoming !== null &&
-    prevWatermark !== null &&
-    normalizedIncoming < prevWatermark;
-  const lineageChanged =
-    storedLineage !== null &&
-    incomingLineage !== null &&
-    storedLineage !== incomingLineage &&
-    (prevWatermark !== null ||
-      storedRevision !== null ||
-      storedAnchor !== null);
-  const sameLineageRevisionRegressed =
-    incomingRevision !== null &&
-    storedRevision !== null &&
-    incomingRevision < storedRevision &&
-    (!storedLineage || !incomingLineage || storedLineage === incomingLineage);
-  const missingHistoryAnchor =
-    anchorPresent === false ||
-    (storedAnchor !== null &&
-      Boolean(meta?.hasIncomingAnchorField) &&
-      incomingAnchor === null);
-  const isRollback =
-    regressed ||
-    lineageChanged ||
-    sameLineageRevisionRegressed ||
-    missingHistoryAnchor ||
-    save404Rollback ||
-    latchedRestoredAt !== null;
+  const readKeys = checkSnapshotAt
+    ? [
+        watermarkKey,
+        lineageKey,
+        revisionKey,
+        anchorKey,
+        etagKey,
+        save404Key,
+        restoredAtKey,
+        snapshotKey,
+        savedSnapshotKey,
+      ]
+    : [
+        watermarkKey,
+        lineageKey,
+        revisionKey,
+        anchorKey,
+        etagKey,
+        save404Key,
+        restoredAtKey,
+      ];
 
-  const candidateIncomingRestored =
-    regressed && normalizedIncoming !== null ? normalizedIncoming : null;
-  const restoredWatermark =
-    latchedRestoredAt !== null
-      ? candidateIncomingRestored !== null
-        ? Math.min(latchedRestoredAt, candidateIncomingRestored)
-        : latchedRestoredAt
-      : candidateIncomingRestored;
+  const outcome = await updateMetaValues(readKeys, (values) => {
+    const prevValue = values.get(watermarkKey);
+    const prevWatermark =
+      typeof prevValue === 'number' && Number.isFinite(prevValue)
+        ? prevValue
+        : null;
+    const storedLineage = normalizeMetaString(values.get(lineageKey));
+    const storedRevision = normalizeMetaRevision(values.get(revisionKey));
+    const storedAnchor = normalizeMetaString(values.get(anchorKey));
+    const storedEtag = normalizeMetaString(values.get(etagKey));
+    const save404Rollback = values.get(save404Key) === 1;
+    const rawLatchedRestored = values.get(restoredAtKey);
+    const latchedRestoredAt =
+      typeof rawLatchedRestored === 'number' &&
+      Number.isFinite(rawLatchedRestored) &&
+      rawLatchedRestored >= 0
+        ? Math.floor(rawLatchedRestored)
+        : null;
 
-  if (expectedGeneration !== clearGeneration) {
-    return {
-      isRollback: false,
-      restoredWatermark: null,
-      previousWatermark: prevWatermark,
-      incomingWatermark: normalizedIncoming,
-    };
-  }
-  if (save404Rollback) {
-    await putMetaValue(save404Key, 0);
-  }
-  if (latchedRestoredAt !== null && expectedGeneration === clearGeneration) {
-    await putMetaValue(restoredAtKey, -1);
-  }
-  if (normalizedIncoming !== null && expectedGeneration === clearGeneration) {
-    await putMetaValue(watermarkKey, normalizedIncoming);
-  }
-  if (incomingLineage !== null && expectedGeneration === clearGeneration) {
-    await putMetaValue(lineageKey, incomingLineage);
-  }
-  if (incomingRevision !== null && expectedGeneration === clearGeneration) {
-    await putMetaValue(revisionKey, incomingRevision);
-  }
-  if (expectedGeneration === clearGeneration) {
+    const regressed =
+      normalizedIncoming !== null &&
+      prevWatermark !== null &&
+      normalizedIncoming < prevWatermark;
+    const lineageChanged =
+      storedLineage !== null &&
+      incomingLineage !== null &&
+      storedLineage !== incomingLineage &&
+      (prevWatermark !== null ||
+        storedRevision !== null ||
+        storedAnchor !== null);
+    const sameLineageRevisionRegressed =
+      incomingRevision !== null &&
+      storedRevision !== null &&
+      incomingRevision < storedRevision &&
+      (!storedLineage || !incomingLineage || storedLineage === incomingLineage);
+    const missingHistoryAnchor =
+      anchorPresent === false ||
+      (storedAnchor !== null &&
+        Boolean(meta?.hasIncomingAnchorField) &&
+        incomingAnchor === null);
+    const isRollback =
+      regressed ||
+      lineageChanged ||
+      sameLineageRevisionRegressed ||
+      missingHistoryAnchor ||
+      save404Rollback ||
+      latchedRestoredAt !== null;
+
+    const candidateIncomingRestored =
+      regressed && normalizedIncoming !== null ? normalizedIncoming : null;
+    const restoredWatermark =
+      latchedRestoredAt !== null
+        ? candidateIncomingRestored !== null
+          ? Math.min(latchedRestoredAt, candidateIncomingRestored)
+          : latchedRestoredAt
+        : candidateIncomingRestored;
+
+    if (expectedGeneration !== clearGeneration) {
+      return {
+        result: {
+          evaluation: {
+            isRollback: false,
+            restoredWatermark: null,
+            previousWatermark: prevWatermark,
+            incomingWatermark: normalizedIncoming,
+            ...(checkSnapshotAt ? { snapshotAccepted: false } : {}),
+          } satisfies WatermarkEvaluation,
+          shouldUpdateCaches: false,
+          nextCachedAnchor: storedAnchor,
+          nextCachedEtag: storedEtag,
+        },
+      };
+    }
+
+    const writes: Array<readonly [string, OfflineMetaValue]> = [];
+    if (save404Rollback) {
+      writes.push([save404Key, 0]);
+    }
+    if (latchedRestoredAt !== null) {
+      writes.push([restoredAtKey, -1]);
+    }
+    if (normalizedIncoming !== null) {
+      writes.push([watermarkKey, normalizedIncoming]);
+    }
+    if (incomingLineage !== null) {
+      writes.push([lineageKey, incomingLineage]);
+    }
+    if (incomingRevision !== null) {
+      writes.push([revisionKey, incomingRevision]);
+    }
+
+    let nextCachedAnchor: string | null = storedAnchor;
     if (incomingAnchor !== null) {
-      await putMetaValue(anchorKey, incomingAnchor);
-      cachedStateAnchorByScope.set(scope, incomingAnchor);
+      writes.push([anchorKey, incomingAnchor]);
+      nextCachedAnchor = incomingAnchor;
     } else if (meta?.hasIncomingAnchorField) {
       if (storedAnchor !== null) {
-        await putMetaValue(anchorKey, '');
+        writes.push([anchorKey, '']);
       }
-      cachedStateAnchorByScope.set(scope, null);
+      nextCachedAnchor = null;
     }
+
+    let snapshotAccepted = true;
+    let nextCachedEtag: string | null = storedEtag;
+    if (checkSnapshotAt) {
+      if (incomingSnapshotAt !== null) {
+        const prevSnapshotAt = values.get(snapshotKey);
+        if (
+          !isRollback &&
+          typeof prevSnapshotAt === 'number' &&
+          Number.isFinite(prevSnapshotAt) &&
+          incomingSnapshotAt < prevSnapshotAt
+        ) {
+          snapshotAccepted = false;
+        } else {
+          writes.push([snapshotKey, incomingSnapshotAt]);
+          if (isRollback || updateSavedSnapshotAt) {
+            const prevSavedAt = values.get(savedSnapshotKey);
+            if (
+              isRollback ||
+              typeof prevSavedAt !== 'number' ||
+              !Number.isFinite(prevSavedAt) ||
+              incomingSnapshotAt > prevSavedAt
+            ) {
+              writes.push([savedSnapshotKey, incomingSnapshotAt]);
+            }
+          }
+        }
+      } else if (isRollback) {
+        writes.push([snapshotKey, 0]);
+        writes.push([savedSnapshotKey, 0]);
+      }
+
+      if (snapshotAccepted) {
+        if (incomingEtag !== null) {
+          writes.push([etagKey, incomingEtag]);
+          nextCachedEtag = incomingEtag;
+        } else if (isRollback) {
+          if (storedEtag !== null) {
+            writes.push([etagKey, '']);
+          }
+          nextCachedEtag = null;
+        }
+      }
+    } else if (incomingEtag !== null) {
+      writes.push([etagKey, incomingEtag]);
+      nextCachedEtag = incomingEtag;
+    } else if (isRollback) {
+      if (storedEtag !== null) {
+        writes.push([etagKey, '']);
+      }
+      nextCachedEtag = null;
+    }
+
+    return {
+      writes,
+      result: {
+        evaluation: {
+          isRollback,
+          restoredWatermark: isRollback ? restoredWatermark : null,
+          previousWatermark: prevWatermark,
+          incomingWatermark: normalizedIncoming,
+          ...(checkSnapshotAt ? { snapshotAccepted } : {}),
+        } satisfies WatermarkEvaluation,
+        shouldUpdateCaches: true,
+        nextCachedAnchor,
+        nextCachedEtag,
+      },
+    };
+  });
+
+  if (outcome.shouldUpdateCaches && expectedGeneration === clearGeneration) {
+    cachedStateAnchorByScope.set(scope, outcome.nextCachedAnchor);
+    cachedSnapshotEtagByScope.set(scope, outcome.nextCachedEtag);
   }
-  return {
-    isRollback,
-    restoredWatermark: isRollback ? restoredWatermark : null,
-    previousWatermark: prevWatermark,
-    incomingWatermark: normalizedIncoming,
-  };
+  return outcome.evaluation;
 }
 
 function isPostBackupSavedArticle(
@@ -2647,17 +2842,29 @@ export async function cacheSavedArticles(
       options.snapshotAt > 0
     ) {
       const savedSnapshotKey = `last-saved-snapshot-at:${scope}`;
-      const prevSavedAt = await getMetaValue(savedSnapshotKey);
-      if (generation !== clearGeneration) return;
-      if (
-        !watermarkEval.isRollback &&
-        typeof prevSavedAt === 'number' &&
-        Number.isFinite(prevSavedAt) &&
-        options.snapshotAt < prevSavedAt
-      ) {
-        return;
-      }
-      await putMetaValue(savedSnapshotKey, Math.floor(options.snapshotAt));
+      const incomingSnapshotAt = options.snapshotAt;
+      const acceptedSavedSnapshot = await updateMetaValues(
+        [savedSnapshotKey],
+        (values) => {
+          if (generation !== clearGeneration) {
+            return { result: false };
+          }
+          const prevSavedAt = values.get(savedSnapshotKey);
+          if (
+            !watermarkEval.isRollback &&
+            typeof prevSavedAt === 'number' &&
+            Number.isFinite(prevSavedAt) &&
+            incomingSnapshotAt < prevSavedAt
+          ) {
+            return { result: false };
+          }
+          return {
+            writes: [[savedSnapshotKey, Math.floor(incomingSnapshotAt)]],
+            result: true,
+          };
+        },
+      );
+      if (!acceptedSavedSnapshot || generation !== clearGeneration) return;
     } else if (watermarkEval.isRollback) {
       await putMetaValue(`last-saved-snapshot-at:${scope}`, 0);
     }
@@ -4564,46 +4771,17 @@ export async function cacheOfflineSnapshot(
         stateHistoryAnchor: snapshot.stateHistoryAnchor,
         stateAnchorPresent: snapshot.stateAnchorPresent,
         hasIncomingAnchorField: 'stateHistoryAnchor' in snapshot,
+        snapshotEtag: snapshot.snapshotEtag,
+        checkSnapshotAt: true,
+        snapshotAt: snapshot.snapshotAt,
+        updateSavedSnapshotAt: Array.isArray(snapshot.savedArticles),
       },
     );
-    if (generation !== clearGeneration) return;
-
     if (
-      typeof snapshot.snapshotAt === 'number' &&
-      Number.isFinite(snapshot.snapshotAt) &&
-      snapshot.snapshotAt > 0
+      generation !== clearGeneration ||
+      watermarkEval.snapshotAccepted === false
     ) {
-      const snapshotKey = `last-snapshot-at:${scope}`;
-      const prevSnapshotAt = await getMetaValue(snapshotKey);
-      if (generation !== clearGeneration) return;
-      if (
-        !watermarkEval.isRollback &&
-        typeof prevSnapshotAt === 'number' &&
-        Number.isFinite(prevSnapshotAt) &&
-        snapshot.snapshotAt < prevSnapshotAt
-      ) {
-        return;
-      }
-      const normalizedSnapshotAt = Math.floor(snapshot.snapshotAt);
-      await putMetaValue(snapshotKey, normalizedSnapshotAt);
-      if (watermarkEval.isRollback || Array.isArray(snapshot.savedArticles)) {
-        const savedSnapshotKey = `last-saved-snapshot-at:${scope}`;
-        const prevSavedAt = await getMetaValue(savedSnapshotKey);
-        if (generation !== clearGeneration) return;
-        if (
-          watermarkEval.isRollback ||
-          typeof prevSavedAt !== 'number' ||
-          !Number.isFinite(prevSavedAt) ||
-          normalizedSnapshotAt > prevSavedAt
-        ) {
-          await putMetaValue(savedSnapshotKey, normalizedSnapshotAt);
-        }
-      }
-    } else if (watermarkEval.isRollback) {
-      await putMetaValue(`last-snapshot-at:${scope}`, 0);
-      if (generation === clearGeneration) {
-        await putMetaValue(`last-saved-snapshot-at:${scope}`, 0);
-      }
+      return;
     }
 
     acceptedSnapshot = true;
@@ -6291,26 +6469,22 @@ export async function refreshOfflineArticleBodies(
     return false;
   }
 
-  let storedAnchor: string | null;
-  if (cachedStateAnchorByScope.has(normalizedScope)) {
-    storedAnchor = cachedStateAnchorByScope.get(normalizedScope) ?? null;
-  } else {
-    const rawStoredAnchor = await getMetaValue(
-      `server-state-anchor:${normalizedScope}`,
-    );
-    if (generation !== clearGeneration) return false;
-    storedAnchor = normalizeMetaString(rawStoredAnchor);
-    cachedStateAnchorByScope.set(normalizedScope, storedAnchor);
-  }
-
+  const anchorKey = `server-state-anchor:${normalizedScope}`;
   const etagKey = snapshotEtagMetaKey(normalizedScope);
+  let storedAnchor: string | null;
   let storedEtag: string | null;
-  if (cachedSnapshotEtagByScope.has(normalizedScope)) {
+  if (
+    cachedStateAnchorByScope.has(normalizedScope) &&
+    cachedSnapshotEtagByScope.has(normalizedScope)
+  ) {
+    storedAnchor = cachedStateAnchorByScope.get(normalizedScope) ?? null;
     storedEtag = cachedSnapshotEtagByScope.get(normalizedScope) ?? null;
   } else {
-    const rawStoredEtag = await getMetaValue(etagKey);
+    const metaValues = await getMetaValues([anchorKey, etagKey]);
     if (generation !== clearGeneration) return false;
-    storedEtag = normalizeMetaString(rawStoredEtag);
+    storedAnchor = normalizeMetaString(metaValues.get(anchorKey));
+    storedEtag = normalizeMetaString(metaValues.get(etagKey));
+    cachedStateAnchorByScope.set(normalizedScope, storedAnchor);
     cachedSnapshotEtagByScope.set(normalizedScope, storedEtag);
   }
 
@@ -6320,7 +6494,18 @@ export async function refreshOfflineArticleBodies(
     if (existingBeforeFetch.length === 0) {
       storedEtag = null;
       cachedSnapshotEtagByScope.set(normalizedScope, null);
-      await putMetaValue(etagKey, '').catch(() => undefined);
+      await serialize(async () => {
+        await updateMetaValues([ACTIVE_SCOPE_KEY, etagKey], (values) => {
+          if (
+            generation !== clearGeneration ||
+            inFlightClears > 0 ||
+            values.get(ACTIVE_SCOPE_KEY) !== normalizedScope
+          ) {
+            return { result: undefined };
+          }
+          return { writes: [[etagKey, '']], result: undefined };
+        });
+      }).catch(() => undefined);
       if (generation !== clearGeneration) return false;
     }
   }
@@ -6345,8 +6530,24 @@ export async function refreshOfflineArticleBodies(
   if (response.status === 304) {
     const nextEtag = normalizeMetaString(response.headers?.get?.('etag'));
     if (nextEtag && nextEtag !== storedEtag) {
-      cachedSnapshotEtagByScope.set(normalizedScope, nextEtag);
-      await putMetaValue(etagKey, nextEtag).catch(() => undefined);
+      await serialize(async () => {
+        const updated = await updateMetaValues(
+          [ACTIVE_SCOPE_KEY, etagKey],
+          (values) => {
+            if (
+              generation !== clearGeneration ||
+              inFlightClears > 0 ||
+              values.get(ACTIVE_SCOPE_KEY) !== normalizedScope
+            ) {
+              return { result: false };
+            }
+            return { writes: [[etagKey, nextEtag]], result: true };
+          },
+        );
+        if (updated && generation === clearGeneration) {
+          cachedSnapshotEtagByScope.set(normalizedScope, nextEtag);
+        }
+      }).catch(() => undefined);
     }
     return generation === clearGeneration;
   }
@@ -6554,6 +6755,7 @@ export async function refreshOfflineArticleBodies(
   }
 
   if (generation !== clearGeneration) return false;
+  const responseEtag = normalizeMetaString(response.headers?.get?.('etag'));
   await cacheOfflineSnapshot(
     normalizedScope,
     {
@@ -6588,16 +6790,11 @@ export async function refreshOfflineArticleBodies(
       ...(typeof snapshot.stateAnchorPresent === 'boolean'
         ? { stateAnchorPresent: snapshot.stateAnchorPresent }
         : {}),
+      ...(responseEtag ? { snapshotEtag: responseEtag } : {}),
     },
     {},
     generation,
   );
-  if (generation !== clearGeneration) return false;
-  const responseEtag = normalizeMetaString(response.headers?.get?.('etag'));
-  if (responseEtag) {
-    cachedSnapshotEtagByScope.set(normalizedScope, responseEtag);
-    await putMetaValue(etagKey, responseEtag).catch(() => undefined);
-  }
   return generation === clearGeneration;
 }
 

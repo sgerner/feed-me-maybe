@@ -23,7 +23,6 @@ import {
 import { ARTICLE_CRAWL_JOB_TYPE } from '#lib/server/feed/job-queue.ts';
 import {
   buildFeedDiversityCte,
-  chronologicalOrderByClause,
   diversifiedOrderByClause,
   diversifiedScoreExpression,
   rankingScoreExpression,
@@ -103,9 +102,36 @@ function ifNoneMatchMatches(
   return false;
 }
 
+const RECENCY_BUCKET_24H_MS = 86_400_000;
+const RECENCY_BUCKET_72H_MS = 259_200_000;
+const RECENCY_BUCKET_7D_MS = 604_800_000;
+
+function recencyBucket(
+  publishedAt: number | null | undefined,
+  referenceTimeMs: number,
+): number {
+  if (typeof publishedAt !== 'number' || !Number.isFinite(publishedAt)) {
+    return 0;
+  }
+  const nowSecMs = Math.floor(referenceTimeMs / 1000) * 1000;
+  if (publishedAt >= nowSecMs - RECENCY_BUCKET_24H_MS) return 3;
+  if (publishedAt >= nowSecMs - RECENCY_BUCKET_72H_MS) return 2;
+  if (publishedAt >= nowSecMs - RECENCY_BUCKET_7D_MS) return 1;
+  return 0;
+}
+
+interface SnapshotOrderProjection {
+  unreadOrder: string[];
+  briefingOrder: string[];
+  savedChronOrder: string[];
+  savedRankedOrder: string[];
+  combinedUnreadOrder: string[];
+}
+
 function computeOfflineSnapshotEtag(
   db: Database.Database,
   stateSnapshot: StateSnapshot,
+  projection: SnapshotOrderProjection,
 ): string {
   const articleStats = db
     .prepare(
@@ -177,6 +203,11 @@ function computeOfflineSnapshotEtag(
     metaStats?.max_ai_ts ?? 0,
     metaStats?.digest_count ?? 0,
     metaStats?.max_digest_updated_at ?? 0,
+    projection.unreadOrder.join(','),
+    projection.briefingOrder.join(','),
+    projection.savedChronOrder.join(','),
+    projection.savedRankedOrder.join(','),
+    projection.combinedUnreadOrder.join(','),
   ].join('|');
 
   const digest = crypto
@@ -184,7 +215,7 @@ function computeOfflineSnapshotEtag(
     .update(fingerprint)
     .digest('hex')
     .slice(0, 32);
-  return `"${digest}"`;
+  return `W/"${digest}"`;
 }
 
 function collectBriefingCandidateArticleIds(
@@ -258,7 +289,145 @@ export const GET: RequestHandler = async ({ locals, request, url }) => {
   const referenceTimeMs = Date.now();
   const stateSnapshot = captureStateSnapshot(db, referenceTimeMs);
   const stateAnchorPresent = verifyClientStateAnchor(clientAnchor, db);
-  const etag = computeOfflineSnapshotEtag(db, stateSnapshot);
+
+  const scoreExpr = rankingScoreExpression('a', referenceTimeMs);
+  const offlineUnreadWhere = `
+    a.read = 0 AND f.enabled = 1
+    AND COALESCE(a.hidden, 0) = 0
+    AND COALESCE(a.rejected, 0) = 0
+    AND COALESCE(a.thumbs_down, 0) = 0
+    AND a.cleared_at IS NULL
+  `;
+  const unreadDiversityCte = buildFeedDiversityCte(offlineUnreadWhere, {
+    partitionBy: 'a.feed_id',
+    referenceTimeMs,
+  });
+
+  const digests = getCachedOfflineDigests(DEFAULT_OFFLINE_LIMITS.digests);
+  const candidateBriefingIds = collectBriefingCandidateArticleIds(digests);
+
+  let selectedBriefingReadRows: Array<{
+    id: string;
+    published_at: number | null;
+  }> = [];
+  if (candidateBriefingIds.length > 0) {
+    const placeholders = candidateBriefingIds.map(() => '?').join(', ');
+    const candidateRows = db
+      .prepare(
+        `SELECT a.id, a.published_at
+         FROM articles a
+         JOIN feeds f ON f.id = a.feed_id
+         WHERE a.id IN (${placeholders})
+          AND a.saved = 0
+          AND a.read = 1
+          AND f.enabled = 1
+          AND (COALESCE(a.hidden, 0) = 0 OR ${buildPureHideOnOpenWhereClause('a')})
+          AND COALESCE(a.rejected, 0) = 0
+          AND COALESCE(a.thumbs_down, 0) = 0
+          AND a.cleared_at IS NULL`,
+      )
+      .all(...candidateBriefingIds) as Array<{
+      id: string;
+      published_at: number | null;
+    }>;
+    const priorityMap = new Map(
+      candidateBriefingIds.map((id, idx) => [id, idx]),
+    );
+    selectedBriefingReadRows = candidateRows
+      .sort(
+        (left, right) =>
+          (priorityMap.get(left.id) ?? Number.MAX_SAFE_INTEGER) -
+          (priorityMap.get(right.id) ?? Number.MAX_SAFE_INTEGER),
+      )
+      .slice(0, BRIEFING_READ_ARTICLE_LIMIT);
+  }
+
+  const unreadLimit = Math.max(
+    0,
+    UNREAD_ARTICLE_LIMIT - selectedBriefingReadRows.length,
+  );
+  const rankedUnreadRows =
+    unreadLimit > 0
+      ? (db
+          .prepare(
+            `WITH ${unreadDiversityCte}
+             SELECT r.id, r.published_at, r.fetched_at,
+                    ${diversifiedScoreExpression('r')} AS offline_rank_score
+             FROM ranked_article_ids r
+             JOIN articles a ON a.id = r.id
+             WHERE a.saved = 0
+             ORDER BY ${diversifiedOrderByClause('r')}
+             LIMIT ?`,
+          )
+          .all(unreadLimit) as Array<{
+          id: string;
+          published_at: number | null;
+          fetched_at: number | null;
+          offline_rank_score: number;
+        }>)
+      : [];
+
+  const savedProjectionRows = db
+    .prepare(
+      `WITH ${unreadDiversityCte}
+       SELECT a.id, a.published_at, a.fetched_at,
+              COALESCE(a.saved_at, a.updated_at, a.fetched_at) AS saved_ts,
+              CASE
+                WHEN r.id IS NOT NULL THEN ${diversifiedScoreExpression('r')}
+                ELSE (${scoreExpr})
+              END AS offline_rank_score,
+              CASE WHEN r.id IS NOT NULL THEN 1 ELSE 0 END AS is_ranked_unread
+       FROM articles a
+       JOIN feeds f ON f.id = a.feed_id
+       LEFT JOIN ranked_article_ids r ON r.id = a.id
+       WHERE a.saved = 1
+       ORDER BY ${savedOrderByClause('a')}
+       LIMIT ?`,
+    )
+    .all(SAVED_ARTICLE_LIMIT) as Array<{
+    id: string;
+    published_at: number | null;
+    fetched_at: number | null;
+    saved_ts: number | null;
+    offline_rank_score: number;
+    is_ranked_unread: number;
+  }>;
+
+  const savedRankedOrder = [...savedProjectionRows]
+    .sort(
+      (left, right) =>
+        right.offline_rank_score - left.offline_rank_score ||
+        (right.saved_ts ?? 0) - (left.saved_ts ?? 0) ||
+        (left.id < right.id ? 1 : left.id > right.id ? -1 : 0),
+    )
+    .map((row) => row.id);
+
+  const combinedUnreadOrder = [
+    ...rankedUnreadRows,
+    ...savedProjectionRows.filter((row) => row.is_ranked_unread === 1),
+  ]
+    .sort(
+      (left, right) =>
+        right.offline_rank_score - left.offline_rank_score ||
+        (right.published_at ?? right.fetched_at ?? 0) -
+          (left.published_at ?? left.fetched_at ?? 0) ||
+        (left.id < right.id ? 1 : left.id > right.id ? -1 : 0),
+    )
+    .map((row) => row.id);
+
+  const etag = computeOfflineSnapshotEtag(db, stateSnapshot, {
+    unreadOrder: rankedUnreadRows.map(
+      (row) => `${row.id}:${recencyBucket(row.published_at, referenceTimeMs)}`,
+    ),
+    briefingOrder: selectedBriefingReadRows.map(
+      (row) => `${row.id}:${recencyBucket(row.published_at, referenceTimeMs)}`,
+    ),
+    savedChronOrder: savedProjectionRows.map(
+      (row) => `${row.id}:${recencyBucket(row.published_at, referenceTimeMs)}`,
+    ),
+    savedRankedOrder,
+    combinedUnreadOrder,
+  });
 
   if (stateAnchorPresent !== false && ifNoneMatchMatches(ifNoneMatch, etag)) {
     return new Response(null, {
@@ -289,42 +458,39 @@ export const GET: RequestHandler = async ({ locals, request, url }) => {
                    f.site_url AS feed_site_url, f.category AS feed_category,
                    f.open_mode AS feed_open_mode, f.enabled AS feed_enabled`;
   const aiSummaryJoin = `LEFT JOIN article_ai_metadata am ON am.article_id = a.id AND am.analysis_status = 'ready'`;
-  const scoreExpr = rankingScoreExpression('a', referenceTimeMs);
-  const offlineUnreadWhere = `
-    a.read = 0 AND f.enabled = 1
-    AND COALESCE(a.hidden, 0) = 0
-    AND COALESCE(a.rejected, 0) = 0
-    AND COALESCE(a.thumbs_down, 0) = 0
-    AND a.cleared_at IS NULL
-  `;
-  const unreadDiversityCte = buildFeedDiversityCte(offlineUnreadWhere, {
-    partitionBy: 'a.feed_id',
-    referenceTimeMs,
-  });
-  const savedArticles = db
-    .prepare(
-      `WITH ${unreadDiversityCte}
-       SELECT ${baseColumns},
-              (${optionalHideReasonExpr}) AS hide_reason,
-              CASE WHEN ${buildPureHideOnOpenWhereClause('a')} THEN 1 ELSE 0 END AS hide_on_open,
-              CASE
-                WHEN a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1
-                THEN ${stateChangedExpr}
-                ELSE NULL
-              END AS state_changed_at,
-              CASE
-                WHEN r.id IS NOT NULL THEN ${diversifiedScoreExpression('r')}
-                ELSE (${scoreExpr})
-              END AS offline_rank_score
-       FROM articles a
-       JOIN feeds f ON f.id = a.feed_id
-       ${aiSummaryJoin}
-       LEFT JOIN ranked_article_ids r ON r.id = a.id
-       WHERE a.saved = 1
-       ORDER BY ${savedOrderByClause('a')}
-       LIMIT ?`,
-    )
-    .all(MAX_BODY_CHARS, SAVED_ARTICLE_LIMIT) as OfflineArticle[];
+
+  const savedArticles: OfflineArticle[] = [];
+  if (savedProjectionRows.length > 0) {
+    const savedRows = db
+      .prepare(
+        `SELECT ${baseColumns},
+                (${optionalHideReasonExpr}) AS hide_reason,
+                CASE WHEN ${buildPureHideOnOpenWhereClause('a')} THEN 1 ELSE 0 END AS hide_on_open,
+                CASE
+                  WHEN a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1
+                  THEN ${stateChangedExpr}
+                  ELSE NULL
+                END AS state_changed_at
+         FROM articles a
+         JOIN feeds f ON f.id = a.feed_id
+         ${aiSummaryJoin}
+         WHERE a.id IN (SELECT value FROM json_each(?))`,
+      )
+      .all(
+        MAX_BODY_CHARS,
+        JSON.stringify(savedProjectionRows.map((row) => row.id)),
+      ) as OfflineArticle[];
+    const savedById = new Map(savedRows.map((row) => [row.id, row]));
+    for (const proj of savedProjectionRows) {
+      const hydrated = savedById.get(proj.id);
+      if (hydrated) {
+        savedArticles.push({
+          ...hydrated,
+          offline_rank_score: proj.offline_rank_score,
+        });
+      }
+    }
+  }
   const savedArticleIds =
     savedArticles.length < SAVED_ARTICLE_LIMIT
       ? savedArticles.map((row) => String(row.id))
@@ -340,12 +506,8 @@ export const GET: RequestHandler = async ({ locals, request, url }) => {
             .all() as Array<{ id: string }>
         ).map((row) => String(row.id));
 
-  const digests = getCachedOfflineDigests(DEFAULT_OFFLINE_LIMITS.digests);
-  const candidateBriefingIds = collectBriefingCandidateArticleIds(digests);
-
   let briefingReadArticles: OfflineArticle[] = [];
-  if (candidateBriefingIds.length > 0) {
-    const placeholders = candidateBriefingIds.map(() => '?').join(', ');
+  if (selectedBriefingReadRows.length > 0) {
     const rows = db
       .prepare(
         `SELECT ${baseColumns},
@@ -360,59 +522,45 @@ export const GET: RequestHandler = async ({ locals, request, url }) => {
          FROM articles a
          JOIN feeds f ON f.id = a.feed_id
          ${aiSummaryJoin}
-         WHERE a.id IN (${placeholders})
-          AND a.saved = 0
-          AND a.read = 1
-          AND f.enabled = 1
-          AND (COALESCE(a.hidden, 0) = 0 OR ${buildPureHideOnOpenWhereClause('a')})
-          AND COALESCE(a.rejected, 0) = 0
-          AND COALESCE(a.thumbs_down, 0) = 0
-          AND a.cleared_at IS NULL`,
+         WHERE a.id IN (SELECT value FROM json_each(?))`,
       )
-      .all(MAX_BODY_CHARS, ...candidateBriefingIds) as OfflineArticle[];
-    const priorityMap = new Map(
-      candidateBriefingIds.map((id, idx) => [id, idx]),
-    );
-    briefingReadArticles = rows
-      .sort(
-        (left, right) =>
-          (priorityMap.get(left.id) ?? Number.MAX_SAFE_INTEGER) -
-          (priorityMap.get(right.id) ?? Number.MAX_SAFE_INTEGER),
-      )
-      .slice(0, BRIEFING_READ_ARTICLE_LIMIT);
+      .all(
+        MAX_BODY_CHARS,
+        JSON.stringify(selectedBriefingReadRows.map((row) => row.id)),
+      ) as OfflineArticle[];
+    const briefingById = new Map(rows.map((row) => [row.id, row]));
+    briefingReadArticles = selectedBriefingReadRows
+      .map((proj) => briefingById.get(proj.id) ?? null)
+      .filter((row): row is OfflineArticle => row !== null);
   }
 
-  const unreadLimit = Math.max(
-    0,
-    UNREAD_ARTICLE_LIMIT - briefingReadArticles.length,
-  );
-  const unreadArticles =
-    unreadLimit > 0
-      ? (db
-          .prepare(
-            `WITH ${unreadDiversityCte},
-             ranked_unread AS (
-               SELECT r.id, r.published_at, r.fetched_at,
-                      ${diversifiedScoreExpression('r')} AS offline_rank_score
-               FROM ranked_article_ids r
-               JOIN articles a ON a.id = r.id
-               WHERE a.saved = 0
-               ORDER BY ${diversifiedOrderByClause('r')}
-               LIMIT ?
-             )
-             SELECT ${baseColumns},
-                    NULL AS hide_reason,
-                    0 AS hide_on_open,
-                    r.offline_rank_score AS offline_rank_score
-             FROM ranked_unread r
-             JOIN articles a ON a.id = r.id
-             JOIN feeds f ON f.id = a.feed_id
-             ${aiSummaryJoin}
-             ORDER BY r.offline_rank_score DESC,
-                      ${chronologicalOrderByClause('newest', 'r')}`,
-          )
-          .all(unreadLimit, MAX_BODY_CHARS) as OfflineArticle[])
-      : [];
+  const unreadArticles: OfflineArticle[] = [];
+  if (rankedUnreadRows.length > 0) {
+    const rows = db
+      .prepare(
+        `SELECT ${baseColumns},
+                NULL AS hide_reason,
+                0 AS hide_on_open
+         FROM articles a
+         JOIN feeds f ON f.id = a.feed_id
+         ${aiSummaryJoin}
+         WHERE a.id IN (SELECT value FROM json_each(?))`,
+      )
+      .all(
+        MAX_BODY_CHARS,
+        JSON.stringify(rankedUnreadRows.map((row) => row.id)),
+      ) as OfflineArticle[];
+    const unreadById = new Map(rows.map((row) => [row.id, row]));
+    for (const proj of rankedUnreadRows) {
+      const hydrated = unreadById.get(proj.id);
+      if (hydrated) {
+        unreadArticles.push({
+          ...hydrated,
+          offline_rank_score: proj.offline_rank_score,
+        });
+      }
+    }
+  }
 
   const articles = [...unreadArticles, ...briefingReadArticles];
 
