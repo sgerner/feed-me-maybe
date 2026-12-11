@@ -99,6 +99,8 @@
     applyOfflineArticleUpdateToDigest,
     applyOptimisticDigestOpen,
     findDigestArticle,
+    getDigestBriefingIdentity,
+    matchesDigestBriefingIdentity,
     undoDigestTriage,
     type DigestTriageUndoRecord,
   } from '#lib/client/digest-triage.ts';
@@ -1590,7 +1592,7 @@
     });
 
     const originQueryKey = currentDigestQueryKey;
-    const originGeneratedAt = digest.generatedAt;
+    const originBriefing = getDigestBriefingIdentity(digest);
     digest = applyOptimisticDigestOpen(
       digest,
       previousArticle.id,
@@ -1610,7 +1612,7 @@
     } catch (err) {
       if (
         currentDigestQueryKey === originQueryKey &&
-        digest.generatedAt === originGeneratedAt
+        matchesDigestBriefingIdentity(digest, originBriefing)
       ) {
         digest = rollbackOptimisticDigestOpen(
           digest,
@@ -1680,6 +1682,10 @@
     if (!targetArticle) return;
 
     const originQueryKey = currentDigestQueryKey;
+    const sourceIdentity = getDigestBriefingIdentity(digest);
+    const isSameOriginBriefing = () =>
+      currentDigestQueryKey === originQueryKey &&
+      matchesDigestBriefingIdentity(digest, sourceIdentity);
     const action = resolveEffectiveTriageAction(targetArticle, requested);
     const shouldRemove = action === 'hide' || action === 'thumbs_down';
     let triageUndo: DigestTriageUndoRecord | null = null;
@@ -1851,7 +1857,7 @@
           void cacheArticles(scope, [previousOfflineSnapshot]).catch(
             () => undefined,
           );
-          if (currentDigestQueryKey === originQueryKey) {
+          if (isSameOriginBriefing()) {
             if (triageUndo) {
               digest = undoDigestTriage(digest, triageUndo);
             }
@@ -1879,7 +1885,7 @@
       });
       if (
         hasResolvedDigest &&
-        currentDigestQueryKey === originQueryKey &&
+        isSameOriginBriefing() &&
         !usingScopedOfflineFallback
       ) {
         const snapshotDigest = $state.snapshot(digest);
@@ -1901,13 +1907,13 @@
       }
       void reconcileCachedDigestsInStore(scope).catch(() => undefined);
     } catch (err) {
-      if (currentDigestQueryKey === originQueryKey) {
+      if (isSameOriginBriefing()) {
         if (triageUndo) {
           digest = undoDigestTriage(digest, triageUndo);
         }
         if (wasFocusedOnRemovedArticle) {
           await tick();
-          if (currentDigestQueryKey === originQueryKey) {
+          if (isSameOriginBriefing()) {
             const visibleAfterRestore = getVisibleDigestCardElements();
             const restoredCard =
               (removedCardKey

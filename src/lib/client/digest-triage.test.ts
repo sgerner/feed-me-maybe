@@ -11,7 +11,9 @@ import {
   applyOptimisticDigestOpen,
   deriveDigestActiveFeeds,
   findDigestArticle,
+  getDigestBriefingIdentity,
   isBoundedDigest,
+  matchesDigestBriefingIdentity,
   undoDigestTriage,
 } from './digest-triage.ts';
 
@@ -481,6 +483,104 @@ describe('digest-triage reducer', () => {
       { feedId: 'feed-alpha', title: 'Alpha Systems', count: 1 },
     ]);
     expect(updated.themes.map((t) => t.name)).toEqual(['Grid']);
+  });
+
+  it('rejects removal and non-removal undo when any briefing identity field differs', () => {
+    const storyA = makeArticle({
+      id: 'art-a',
+      feed_id: 'feed-beta',
+      feed_title: 'Beta Policy',
+      saved: 0,
+    });
+    const storyB = makeArticle({
+      id: 'art-b',
+      feed_id: 'feed-alpha',
+      feed_title: 'Alpha Systems',
+      saved: 0,
+    });
+    const sourceDigest = makeDigest([storyA, storyB], {
+      windowDays: 7,
+      category: 'tech',
+      feedId: null,
+      signature: 'sig-source',
+      isHistorical: false,
+      generatedAt: 1_700_600_000_000,
+      themes: [
+        { name: 'Policy', summary: 'Policy', articles: [storyA] },
+        { name: 'Grid', summary: 'Grid', articles: [storyB] },
+      ],
+    });
+
+    const sourceIdentity = getDigestBriefingIdentity(sourceDigest);
+    expect(sourceIdentity).toEqual({
+      windowDays: 7,
+      category: 'tech',
+      feedId: null,
+      signature: 'sig-source',
+      isHistorical: false,
+      generatedAt: 1_700_600_000_000,
+    });
+    expect(matchesDigestBriefingIdentity(sourceDigest, sourceIdentity)).toBe(
+      true,
+    );
+
+    const hideResult = applyDigestTriage(sourceDigest, 'art-a', 'hide');
+    expect(hideResult.undo?.briefingIdentity).toEqual(sourceIdentity);
+
+    const saveResult = applyDigestTriage(sourceDigest, 'art-b', 'save');
+    expect(saveResult.undo?.briefingIdentity).toEqual(sourceIdentity);
+
+    const mismatchedOverrides: Array<Partial<WeeklyDigestResult>> = [
+      { windowDays: 14 },
+      { category: 'science' },
+      { feedId: 'feed-alpha' },
+      { signature: 'sig-other' },
+      { isHistorical: true },
+      { generatedAt: 1_700_700_000_000 },
+    ];
+
+    for (const override of mismatchedOverrides) {
+      const otherRemovalTarget = makeDigest([storyB], {
+        windowDays: 7,
+        category: 'tech',
+        feedId: null,
+        signature: 'sig-source',
+        isHistorical: false,
+        generatedAt: 1_700_600_000_000,
+        ...override,
+      });
+      expect(
+        matchesDigestBriefingIdentity(otherRemovalTarget, sourceIdentity),
+      ).toBe(false);
+      expect(undoDigestTriage(otherRemovalTarget, hideResult.undo!)).toBe(
+        otherRemovalTarget,
+      );
+
+      const otherNonRemovalTarget = makeDigest(
+        [makeArticle({ ...storyB, saved: 1 })],
+        {
+          windowDays: 7,
+          category: 'tech',
+          feedId: null,
+          signature: 'sig-source',
+          isHistorical: false,
+          generatedAt: 1_700_600_000_000,
+          ...override,
+        },
+      );
+      expect(undoDigestTriage(otherNonRemovalTarget, saveResult.undo!)).toBe(
+        otherNonRemovalTarget,
+      );
+    }
+
+    // Returning to the exact same briefing identity restores normally
+    const restoredHide = undoDigestTriage(hideResult.digest, hideResult.undo!);
+    expect(restoredHide.allArticles.map((a) => a.id)).toEqual([
+      'art-a',
+      'art-b',
+    ]);
+    const restoredSave = undoDigestTriage(saveResult.digest, saveResult.undo!);
+    expect(findDigestArticle(restoredSave, 'art-b')?.saved).toBe(0);
   });
 
   describe('applyOptimisticDigestOpen', () => {

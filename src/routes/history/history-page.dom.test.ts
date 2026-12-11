@@ -257,6 +257,7 @@ describe('/history +page.svelte pagination, offline shelf fallback, sign-out cle
     for (const toast of [...getToasts()]) {
       removeToast(toast.id);
     }
+    await clearOfflinePrivateData();
     env.cleanup();
     vi.unstubAllGlobals();
     vi.clearAllMocks();

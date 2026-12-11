@@ -15,6 +15,8 @@ import {
 } from '#lib/test-utils/dom.ts';
 import { createReactiveBox } from '#lib/test-utils/reactive-props.svelte.ts';
 import { getToasts, removeToast } from '#lib/stores/toast.svelte.ts';
+import { clearSessionExpired, markSessionExpired } from '#lib/client/auth.ts';
+import { OFFLINE_SYNC_RECONCILED_EVENT } from '#lib/client/triage.ts';
 
 const beforeNavigateCallbacks = vi.hoisted(
   () =>
@@ -238,6 +240,7 @@ describe('/search +page.svelte fallback, live updates, pin toggle, and undo dele
     fetchMock = vi.fn();
     vi.stubGlobal('fetch', fetchMock);
     csrfMocks.fetchWithCsrf.mockReset();
+    offlineMocks.getCachedArticles.mockReset().mockResolvedValue([]);
 
     navMocks.goto.mockImplementation(async (target: string | URL) => {
       const resolved = new URL(String(target), 'http://localhost');
@@ -339,7 +342,12 @@ describe('/search +page.svelte fallback, live updates, pin toggle, and undo dele
 
     expect(navMocks.goto).toHaveBeenCalledWith(
       '/search?q=quantum&sort=relevance',
-      { replace: true, reset: false },
+      {
+        state: reactivePage.current.state,
+        shallow: true,
+        replace: true,
+        reset: false,
+      },
     );
     const searchInput = mainEl.querySelector(
       '#search-query',
@@ -2265,6 +2273,223 @@ describe('/search +page.svelte combobox semantics and loading focus preservation
         configurable: true,
         value: prevOnLine,
       });
+    }
+  });
+
+  it('uses shallow goto online/offline, keeps cached results when goto rejects, falls back on transient 5xx with cached articles, and supports reconnect + manual refresh', async () => {
+    clearSessionExpired();
+    const cachedStories = [
+      {
+        id: 'cached-quantum-1',
+        feed_id: 'feed-quanta',
+        feed_title: 'Quanta Magazine',
+        title: 'Cached Quantum Memory Story',
+        summary: 'Fault-tolerant qubit lattice architecture.',
+        url: 'https://example.com/cached-quantum-1',
+        published_at: 1700000100000,
+        read: false,
+        saved: false,
+        hidden: false,
+      },
+    ];
+    offlineMocks.getCachedArticles.mockResolvedValue(cachedStories);
+
+    let searchFetches = 0;
+    let nextSearchResponse: () => Promise<Response> | Response = () =>
+      new Response(JSON.stringify({ error: 'Bad gateway' }), {
+        status: 502,
+        headers: { 'Content-Type': 'application/json' },
+      });
+
+    const { document, input, typeQuery, flushUi } = await mountSearchPage({
+      onSearchFetch: () => {
+        searchFetches += 1;
+        return nextSearchResponse();
+      },
+    });
+
+    // 1. Transient 502 with cached articles falls back to cached matches + shallow goto even when goto rejects
+    navMocks.goto.mockRejectedValueOnce(new Error('router state unavailable'));
+    typeQuery('quantum');
+    const submitButton = document.getElementById(
+      'search-submit-button',
+    ) as HTMLButtonElement;
+    submitButton.click();
+    await flushUi();
+
+    expect(searchFetches).toBe(1);
+    expect(navMocks.goto).toHaveBeenCalledWith(
+      '/search?q=quantum&sort=relevance',
+      {
+        state: expect.anything(),
+        shallow: true,
+        replace: true,
+        reset: false,
+      },
+    );
+    const notice = document.querySelector('[data-offline-search-notice]');
+    expect(notice).not.toBeNull();
+    expect(notice!.textContent).toContain('Cached stories:');
+    expect(notice!.textContent?.replace(/\s+/g, ' ')).toContain(
+      'while the server is unreachable',
+    );
+    expect(document.body.textContent).toContain('Cached Quantum Memory Story');
+    expect(document.getElementById('search-retry-button')).toBeNull();
+
+    // 2. Offline event updates banner copy to offline state
+    const prevOnLine = navigator.onLine;
+    Object.defineProperty(navigator, 'onLine', {
+      configurable: true,
+      value: false,
+    });
+    try {
+      window.dispatchEvent(new Event('offline'));
+      await flushUi();
+      expect(
+        document.querySelector('[data-offline-search-notice]')?.textContent,
+      ).toContain('You’re offline.');
+
+      // 3. Online event while server returns 504 triggers silent refresh and keeps cached results
+      Object.defineProperty(navigator, 'onLine', {
+        configurable: true,
+        value: true,
+      });
+      nextSearchResponse = () =>
+        new Response(JSON.stringify({ error: 'Gateway timeout' }), {
+          status: 504,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      window.dispatchEvent(new Event('online'));
+      await flushUi();
+      expect(searchFetches).toBe(2);
+      expect(
+        document.querySelector('[data-offline-search-notice]'),
+      ).not.toBeNull();
+      expect(document.body.textContent).toContain(
+        'Cached Quantum Memory Story',
+      );
+
+      // 4. Expired session blocks automatic reconnect refresh
+      markSessionExpired();
+      window.dispatchEvent(
+        new CustomEvent(OFFLINE_SYNC_RECONCILED_EVENT, {
+          detail: { scope: 'reader-1' },
+        }),
+      );
+      await flushUi();
+      expect(searchFetches).toBe(2);
+      clearSessionExpired();
+
+      // 5. Manual click on Refresh live search shows busy spinner, retries /api/search, and clears notice on success
+      const refreshBtn = document.getElementById(
+        'search-offline-refresh-button',
+      ) as HTMLButtonElement | null;
+      expect(refreshBtn).not.toBeNull();
+      expect(refreshBtn!.textContent).toContain('Refresh live search');
+      refreshBtn!.focus();
+      expect(document.activeElement).toBe(refreshBtn);
+
+      const liveRefreshDeferred = createDeferred<Response>();
+      nextSearchResponse = () => liveRefreshDeferred.promise;
+      refreshBtn!.click();
+      flushSync();
+
+      expect(searchFetches).toBe(3);
+      expect(refreshBtn!.getAttribute('aria-busy')).toBe('true');
+      expect(refreshBtn!.textContent).toContain('Refreshing…');
+
+      liveRefreshDeferred.resolve(
+        new Response(
+          JSON.stringify({
+            articles: [
+              {
+                id: 'live-quantum-1',
+                feed_id: 'feed-quanta',
+                feed_title: 'Quanta Magazine',
+                title: 'Live Quantum Search Result',
+                summary: 'Fresh server match.',
+                url: 'https://example.com/live-quantum-1',
+                published_at: 1700000200000,
+              },
+            ],
+            total: 1,
+            sort: 'relevance',
+            nextCursor: null,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+      await flushUi();
+
+      expect(document.querySelector('[data-offline-search-notice]')).toBeNull();
+      expect(document.body.textContent).toContain('Live Quantum Search Result');
+      expect(document.activeElement).not.toBe(document.body);
+
+      // 6. 401 unauthorized never falls back to cached search even when cache is populated
+      nextSearchResponse = () =>
+        new Response(JSON.stringify({ error: 'Unauthorized' }), {
+          status: 401,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      typeQuery('quantum unauthorized');
+      submitButton.click();
+      await flushUi();
+
+      expect(document.querySelector('[data-offline-search-notice]')).toBeNull();
+      expect(document.getElementById('search-retry-button')).not.toBeNull();
+      expect(document.body.textContent).toContain('Session expired');
+
+      // 7. Re-enter cached fallback via 503 and verify OFFLINE_SYNC_RECONCILED_EVENT refreshes live results
+      clearSessionExpired();
+      nextSearchResponse = () =>
+        new Response(JSON.stringify({ error: 'Service unavailable' }), {
+          status: 503,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      typeQuery('quantum');
+      submitButton.click();
+      await flushUi();
+      expect(
+        document.querySelector('[data-offline-search-notice]'),
+      ).not.toBeNull();
+
+      nextSearchResponse = () =>
+        new Response(
+          JSON.stringify({
+            articles: [
+              {
+                id: 'reconciled-quantum-1',
+                feed_id: 'feed-quanta',
+                feed_title: 'Quanta Magazine',
+                title: 'Reconciled Quantum Story',
+                summary: 'Back online after sync.',
+                url: 'https://example.com/reconciled-quantum-1',
+                published_at: 1700000300000,
+              },
+            ],
+            total: 1,
+            sort: 'relevance',
+            nextCursor: null,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      window.dispatchEvent(
+        new CustomEvent(OFFLINE_SYNC_RECONCILED_EVENT, {
+          detail: { scope: 'reader-1' },
+        }),
+      );
+      await flushUi();
+
+      expect(document.querySelector('[data-offline-search-notice]')).toBeNull();
+      expect(document.body.textContent).toContain('Reconciled Quantum Story');
+      expect(input.value).toBe('quantum');
+    } finally {
+      Object.defineProperty(navigator, 'onLine', {
+        configurable: true,
+        value: prevOnLine,
+      });
+      offlineMocks.getCachedArticles.mockReset().mockResolvedValue([]);
+      clearSessionExpired();
     }
   });
 

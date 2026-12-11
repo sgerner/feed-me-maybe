@@ -1,7 +1,13 @@
 <script lang="ts">
-  import { getContext, onMount } from 'svelte';
+  import { getContext, onMount, tick } from 'svelte';
   import { fly } from 'svelte/transition';
   import { getToasts } from '#lib/stores/toast.svelte.ts';
+  import {
+    createFocusGuard,
+    findElementById,
+    focusFirstConnected,
+    type FocusGuard,
+  } from '#lib/utils/focus.ts';
   import {
     hasShortcutModifiers,
     isModalTargetOrOpen,
@@ -10,9 +16,13 @@
   } from '#lib/utils/keyboard-shortcuts.ts';
 
   let {
+    inert = false,
+    fallbackFocusTarget = null,
     suppressed = false,
     offline = false,
   }: {
+    inert?: boolean;
+    fallbackFocusTarget?: HTMLElement | null;
     suppressed?: boolean;
     offline?: boolean;
   } = $props();
@@ -61,24 +71,6 @@
     return prefersReducedMotion()
       ? { y: 0, duration: 0 }
       : { y: 100, duration: 500 };
-  }
-
-  function shouldRestoreFocusToMain(): boolean {
-    if (typeof document === 'undefined' || !bannerEl) return false;
-    const activeElement = document.activeElement;
-    return activeElement instanceof Node && bannerEl.contains(activeElement);
-  }
-
-  function focusMainContent(): void {
-    if (shortcutShell) {
-      shortcutShell.focusMainContent();
-      return;
-    }
-    if (typeof document === 'undefined') return;
-    const mainContent = document.getElementById('main-content');
-    if (mainContent instanceof HTMLElement) {
-      mainContent.focus({ preventScroll: true });
-    }
   }
 
   onMount(() => {
@@ -146,7 +138,7 @@
   });
 
   $effect(() => {
-    if (!isVisible || typeof document === 'undefined') return;
+    if (!isVisible || inert || typeof document === 'undefined') return;
 
     const handleKeydown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return;
@@ -170,7 +162,46 @@
     };
   });
 
+  async function dismissBanner(
+    guard: FocusGuard = createFocusGuard(() => bannerEl),
+  ) {
+    showBanner = false;
+    persistDismissedFlag();
+    if (!guard.hadFocus) {
+      return;
+    }
+    if (
+      inert ||
+      (typeof document !== 'undefined' && isModalTargetOrOpen(null, document))
+    ) {
+      return;
+    }
+    await tick();
+    if (
+      inert ||
+      !guard.shouldRestore() ||
+      (typeof document !== 'undefined' && isModalTargetOrOpen(null, document))
+    ) {
+      return;
+    }
+    if (fallbackFocusTarget) {
+      const focused = focusFirstConnected(
+        [() => fallbackFocusTarget, () => findElementById('main-content')],
+        { preventScroll: true },
+      );
+      if (focused) return;
+    }
+    if (shortcutShell) {
+      shortcutShell.focusMainContent();
+      return;
+    }
+    focusFirstConnected([() => findElementById('main-content')], {
+      preventScroll: true,
+    });
+  }
+
   async function handleInstall() {
+    const guard = createFocusGuard(() => bannerEl);
     if (platform === 'android' && deferredPrompt) {
       const promptEvent = deferredPrompt;
       try {
@@ -180,21 +211,16 @@
         // Dismiss cleanly if the browser install prompt throws or rejects.
       } finally {
         deferredPrompt = null;
-        dismiss();
+        await dismissBanner(guard);
       }
     } else {
       // For iOS or if prompt is missing, just dismiss (instructions already shown)
-      dismiss();
+      await dismissBanner(guard);
     }
   }
 
   function dismiss() {
-    const restoreFocus = shouldRestoreFocusToMain();
-    showBanner = false;
-    persistDismissedFlag();
-    if (restoreFocus) {
-      focusMainContent();
-    }
+    void dismissBanner();
   }
 </script>
 
@@ -203,6 +229,7 @@
     bind:this={bannerEl}
     role="region"
     aria-label="Install Feed Me Maybe"
+    inert={inert || undefined}
     class="fixed left-4 right-4 z-40 md:bottom-8 md:left-auto md:right-8 md:max-w-sm {offline
       ? 'bottom-[calc(var(--fmm-mobile-nav-height)+var(--fmm-mobile-status-height)+1rem+env(safe-area-inset-bottom))]'
       : 'bottom-[calc(var(--fmm-mobile-nav-height)+1rem+env(safe-area-inset-bottom))]'}"

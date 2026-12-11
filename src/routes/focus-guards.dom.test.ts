@@ -483,7 +483,7 @@ describe('Memory and Search client navigation contracts', () => {
     ).toBe('2 preferences restored.');
   });
 
-  it('syncs offline /search URLs with shallow goto({ state, shallow: true, replace: true }) without duplicate searches or snapshot writes', async () => {
+  it('syncs offline /search URLs with shallow goto({ state, shallow: true, replace: true, reset: false }) without duplicate searches or snapshot writes', async () => {
     const target = prepareMount('http://localhost/search');
     vi.stubGlobal('navigator', { userAgent: 'Linkedom', onLine: false });
     const onlineFetchSpy = vi.fn(async () => {
@@ -516,6 +516,7 @@ describe('Memory and Search client navigation contracts', () => {
           state?: Record<string, unknown>;
           shallow?: boolean;
           replace?: boolean;
+          reset?: boolean;
         },
       ) => {
         const nextUrl = new URL(String(gotoTarget), 'http://localhost');
@@ -590,6 +591,7 @@ describe('Memory and Search client navigation contracts', () => {
         state: initialState,
         shallow: true,
         replace: true,
+        reset: false,
       },
     );
     expect(offlineMocks.getCachedArticles).toHaveBeenCalledTimes(1);
@@ -674,6 +676,7 @@ describe('Memory and Search client navigation contracts', () => {
         state: initialState,
         shallow: true,
         replace: true,
+        reset: false,
       },
     );
     expect(

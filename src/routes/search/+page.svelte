@@ -13,6 +13,7 @@
   import {
     buildSignInHref,
     clearSessionExpired,
+    isSessionExpired,
     markSessionExpired,
     subscribeSessionAuth,
   } from '#lib/client/auth.ts';
@@ -37,11 +38,13 @@
   import {
     invalidateReaderCounts,
     matchesSearchStateFilters,
+    OFFLINE_SYNC_RECONCILED_EVENT,
     type ReaderHideReason,
   } from '#lib/client/triage.ts';
   import type { AutoHideAttributionFeature } from '#lib/utils/preference-format.ts';
   import {
     getCachedArticles,
+    isTransientHttpStatus,
     OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
     reconcileArticlesWithOfflineState,
     searchCachedArticles,
@@ -261,6 +264,10 @@
   let loadingMore = $state(false);
   let searched = $state(false);
   let offlineResults = $state(false);
+  let browserOffline = $state(
+    typeof navigator !== 'undefined' && navigator.onLine === false,
+  );
+  let refreshingLive = $state(false);
   let errorMessage = $state('');
   let searchUnauthorized = $state(false);
   let loadMoreError = $state('');
@@ -291,6 +298,7 @@
   let searchSubmitButtonEl = $state<HTMLButtonElement | null>(null);
   let matchingFeedsEl = $state<HTMLDivElement | null>(null);
   let retrySearchButtonEl = $state<HTMLButtonElement | null>(null);
+  let offlineRefreshButtonEl = $state<HTMLButtonElement | null>(null);
   let inputFocused = $state(false);
   let suggestionsDismissed = $state(false);
   let cursorIndex = $state(0);
@@ -308,6 +316,7 @@
     () => pageData?.savedSearches ?? pageStore.data?.savedSearches,
   );
   let searchSequence = 0;
+  let refreshLiveSequence = 0;
   let searchController: AbortController | null = null;
   let loadMoreController: AbortController | null = null;
   let liveSearchController: AbortController | null = null;
@@ -615,9 +624,56 @@
       );
     };
     window.addEventListener(FEED_STATE_SYNC_EVENT, handleFeedStateSync);
+    const syncBrowserOffline = () => {
+      browserOffline =
+        typeof navigator !== 'undefined' && navigator.onLine === false;
+    };
+    syncBrowserOffline();
+    const handleOnline = () => {
+      syncBrowserOffline();
+      if (
+        searched &&
+        offlineResults &&
+        !browserOffline &&
+        !searchUnauthorized &&
+        !isSessionExpired()
+      ) {
+        void refreshLiveSearch({ silent: true });
+      }
+    };
+    const handleOffline = () => {
+      syncBrowserOffline();
+    };
+    const handleOfflineSyncReconciled = (event: Event) => {
+      syncBrowserOffline();
+      const detailScope = (event as CustomEvent<{ scope?: string } | undefined>)
+        .detail?.scope;
+      if (detailScope && detailScope !== offlineScope()) return;
+      if (
+        searched &&
+        offlineResults &&
+        !browserOffline &&
+        !searchUnauthorized &&
+        !isSessionExpired()
+      ) {
+        void refreshLiveSearch({ silent: true });
+      }
+    };
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    window.addEventListener(
+      OFFLINE_SYNC_RECONCILED_EVENT,
+      handleOfflineSyncReconciled,
+    );
     return () => {
       unsubscribeSessionAuth();
       window.removeEventListener(FEED_STATE_SYNC_EVENT, handleFeedStateSync);
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+      window.removeEventListener(
+        OFFLINE_SYNC_RECONCILED_EVENT,
+        handleOfflineSyncReconciled,
+      );
     };
   });
 
@@ -1110,19 +1166,17 @@
         : `${pageStore.url.pathname}${pageStore.url.search}`;
     if (target === current) return;
     lastAppliedUrlSearch = nextSearch;
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-      try {
-        await goto(target, {
-          state: pageStore.state,
-          shallow: true,
-          replace: true,
-        });
-      } catch {
-        // Non-navigation test contexts may not have a router state.
-      }
-      return;
+    try {
+      await goto(target, {
+        state: pageStore.state,
+        shallow: true,
+        replace: true,
+        reset: false,
+      });
+    } catch {
+      // Non-navigation test contexts or transient router errors should not
+      // disrupt search results or throw uncaught rejections.
     }
-    await goto(target, { replace: true, reset: false });
   }
 
   async function runOfflineCachedSearch(options: {
@@ -1131,10 +1185,13 @@
     requestedSort: SearchSort;
     updateUrl: boolean;
     params: SvelteURLSearchParams;
+    cachedArticles?: OfflineArticle[];
   }): Promise<boolean> {
     const { sequence, searchQuery, requestedSort, updateUrl, params } = options;
     try {
-      const cached = await getCachedArticles(offlineScope()).catch(() => []);
+      const cached =
+        options.cachedArticles ??
+        (await getCachedArticles(offlineScope()).catch(() => []));
       if (sequence !== searchSequence) return false;
       const result = searchCachedArticles(cached, {
         query: searchQuery,
@@ -1165,10 +1222,6 @@
       if (searchQuery.trim()) {
         recordRecentSearch(searchQuery);
       }
-      if (updateUrl) {
-        await syncSearchUrl(params);
-      }
-      return sequence === searchSequence;
     } catch (offlineError) {
       if (sequence !== searchSequence) return false;
       offlineResults = false;
@@ -1186,6 +1239,14 @@
       }
       return true;
     }
+    if (updateUrl) {
+      try {
+        await syncSearchUrl(params);
+      } catch {
+        // Keep cached search results intact if router URL sync fails.
+      }
+    }
+    return sequence === searchSequence;
   }
 
   async function runSearch(
@@ -1193,8 +1254,8 @@
     options: {
       allowIncompleteStrip?: boolean;
       preserveError?: boolean;
-      trigger?: HTMLElement | null;
       silent?: boolean;
+      trigger?: HTMLElement | null;
     } = {},
   ): Promise<boolean> {
     const focusGuard = options.trigger
@@ -1211,14 +1272,12 @@
     searchController = controller;
     if (!options.silent) {
       loading = true;
+      statusAnnouncement = 'Searching your library.';
     }
     if (!options.preserveError) {
       errorMessage = '';
     }
     searchUnauthorized = false;
-    if (!options.silent) {
-      statusAnnouncement = 'Searching your library.';
-    }
     if (focusGuard?.hadFocus) {
       focusGuard.focusInterim(
         () =>
@@ -1261,6 +1320,23 @@
           searchUnauthorized = true;
           httpErrorMessage =
             'Session expired — sign in to search your library.';
+        } else if (isTransientHttpStatus(response.status)) {
+          const [cached, fallbackErrorMessage] = await Promise.all([
+            getCachedArticles(offlineScope()).catch(() => []),
+            responseError(response, 'Search is unavailable right now.'),
+          ]);
+          if (sequence !== searchSequence) return false;
+          if (cached.length > 0) {
+            return await runOfflineCachedSearch({
+              sequence,
+              searchQuery,
+              requestedSort,
+              updateUrl,
+              params,
+              cachedArticles: cached,
+            });
+          }
+          httpErrorMessage = fallbackErrorMessage;
         } else {
           httpErrorMessage = await responseError(
             response,
@@ -1339,6 +1415,49 @@
             () => searchInputEl ?? findElementById('search-query'),
           ]);
         }
+      }
+    }
+  }
+
+  async function refreshLiveSearch(
+    options: { silent?: boolean; trigger?: HTMLElement | null } = {},
+  ): Promise<void> {
+    const { silent = false, trigger } = options;
+    if (silent && refreshingLive) return;
+    const focusGuard = !silent
+      ? createFocusGuard(
+          trigger ??
+            (() =>
+              offlineRefreshButtonEl ??
+              findElementById('search-offline-refresh-button')),
+        )
+      : null;
+    const refreshSeq = ++refreshLiveSequence;
+    refreshingLive = true;
+    if (!silent) {
+      statusAnnouncement = 'Refreshing live search results.';
+    }
+    try {
+      const settled = await runSearch(false, { silent: true });
+      if (!settled || !focusGuard) return;
+      await tick();
+      if (offlineResults) {
+        focusGuard.restore([
+          () =>
+            offlineRefreshButtonEl ??
+            findElementById('search-offline-refresh-button'),
+          () => searchInputEl ?? findElementById('search-query'),
+        ]);
+      } else {
+        focusGuard.restore([
+          () => (articles[0] ? findArticleCardAnchor(articles[0].id) : null),
+          () => retrySearchButtonEl ?? findElementById('search-retry-button'),
+          () => searchInputEl ?? findElementById('search-query'),
+        ]);
+      }
+    } finally {
+      if (refreshSeq === refreshLiveSequence) {
+        refreshingLive = false;
       }
     }
   }
@@ -3767,15 +3886,54 @@
 
   {#if searched && offlineResults}
     <div
-      class="mb-5 flex flex-wrap items-center justify-between gap-2 rounded-sm border border-warning-400/30 bg-warning-500/10 px-4 py-2.5 text-xs text-warning-200"
+      class="mb-5 flex flex-col gap-3 rounded-xl border border-warning-400/35 bg-warning-500/10 p-3.5 text-xs text-warning-200 sm:flex-row sm:items-center sm:justify-between"
       role="status"
       data-offline-search-notice
     >
-      <span>
-        <strong class="font-semibold text-warning-100">Cached stories:</strong>
-        Offline search checks your synced reading shelf (recent unread, saved, and
-        cached stories), not your full server archive.
-      </span>
+      <div class="flex flex-col gap-1">
+        <p class="text-sm font-semibold text-warning-100">Cached stories:</p>
+        <p class="leading-relaxed text-warning-200/90">
+          {#if browserOffline}
+            You’re offline. Showing matches from your synced reading shelf, not
+            your full server archive.
+          {:else}
+            Showing matches from your synced reading shelf while the server is
+            unreachable.
+          {/if}
+        </p>
+      </div>
+      <SpinnerButton
+        id="search-offline-refresh-button"
+        data-offline-refresh
+        bind:buttonEl={offlineRefreshButtonEl}
+        baseClass="btn preset-tonal inline-flex min-h-11 w-full flex-none items-center justify-center gap-2 sm:w-auto"
+        busy={refreshingLive}
+        label="Refresh live search"
+        busyLabel="Refreshing…"
+        onclick={(event) =>
+          void refreshLiveSearch({ trigger: event.currentTarget })}
+      >
+        {#snippet icon()}
+          <svg
+            aria-hidden="true"
+            xmlns="http://www.w3.org/2000/svg"
+            width="16"
+            height="16"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            class="text-warning-300"
+          >
+            <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+            <path d="M3 3v5h5" />
+            <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
+            <path d="M16 16h5v5" />
+          </svg>
+        {/snippet}
+      </SpinnerButton>
     </div>
   {/if}
 

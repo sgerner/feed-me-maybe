@@ -15,17 +15,20 @@ const memory = vi.hoisted(() => {
   const api = {
     stores,
     meta,
+    outboxReads: 0,
     outboxWrites: 0,
     articleWrites: 0,
     reset() {
       for (const records of stores.values()) records.clear();
       meta.clear();
+      api.outboxReads = 0;
       api.outboxWrites = 0;
       api.articleWrites = 0;
     },
     normalizeOfflineScope: (scope: string) => scope.trim(),
     scopedKey: (scope: string, id: string) => `${scope}\u0000${id}`,
     async getAllRecords(name: string) {
+      if (name === 'outbox') api.outboxReads += 1;
       return [...(stores.get(name)?.values() ?? [])];
     },
     async getMetaValue(key: string) {
@@ -118,12 +121,14 @@ vi.mock('$app/navigation', () => ({
   refreshAll: vi.fn(async () => undefined),
 }));
 
+import { settleSupersededOfflineMutations } from '#lib/client/mutation-lifecycle.ts';
 import {
   OFFLINE_OUTBOX_CHANGED_EVENT,
   OFFLINE_OUTBOX_CHANGE_EVENT,
   buildInteractionRequest,
   calculateRetryDelay,
   clearSupersededOfflineMutations,
+  clearSupersededOfflineMutationsBatch,
   coalesceMutations,
   dismissBlockedOfflineMutations,
   enqueueOfflineMutation,
@@ -4492,5 +4497,240 @@ describe('offline mutation outbox', () => {
     // Second replay must not retry article-repeat-400 again
     await replayOfflineMutations('alice', { fetchImpl, now: 20_000 });
     expect(sentIds).toEqual(['article-stranded', 'article-repeat-400']);
+  });
+
+  it('batches superseded outbox clearing across multiple articles, open rewrites, processing entries, and per-article target sequences', async () => {
+    const openRewritten = mutation(1, 'article-rewrite', 'open', {
+      hideOnOpen: true,
+    });
+    const openRewrittenThenRemoved = mutation(
+      2,
+      'article-rewrite-then-remove',
+      'open',
+      { hideOnOpen: true },
+    );
+    const processingHide = mutation(3, 'article-processing', 'hide', {
+      state: 'processing',
+    });
+    const queuedHide = mutation(4, 'article-remove', 'hide');
+    const unrelatedSave = mutation(5, 'article-remove', 'save');
+    const untouchedRead = mutation(6, 'article-other', 'read');
+    await memory.putRecords('outbox', [
+      openRewritten,
+      openRewrittenThenRemoved,
+      processingHide,
+      queuedHide,
+      unrelatedSave,
+      untouchedRead,
+    ]);
+
+    const removed = await clearSupersededOfflineMutationsBatch('test-user', [
+      { articleId: '   ', type: 'restore' },
+      { articleId: 'article-rewrite', type: 'restore' },
+      { articleId: 'article-rewrite-then-remove', type: 'hide' },
+      { articleId: 'article-rewrite-then-remove', type: 'unread' },
+      { articleId: 'article-processing', type: 'restore' },
+      { articleId: 'article-remove', type: 'restore' },
+    ]);
+
+    expect(removed).toEqual([openRewrittenThenRemoved.id, queuedHide.id]);
+    const remaining = [...memory.stores.get('outbox')!.values()] as Array<
+      Pick<OfflineMutation, 'id' | 'type' | 'hideOnOpen' | 'state'>
+    >;
+    expect(remaining.map((item) => item.id)).toEqual([
+      openRewritten.id,
+      processingHide.id,
+      unrelatedSave.id,
+      untouchedRead.id,
+    ]);
+    expect(memory.stores.get('outbox')!.get(openRewritten.id)).toMatchObject({
+      id: openRewritten.id,
+      type: 'open',
+      hideOnOpen: false,
+    });
+    expect(memory.stores.get('outbox')!.has(openRewrittenThenRemoved.id)).toBe(
+      false,
+    );
+    expect(memory.stores.get('outbox')!.get(processingHide.id)).toMatchObject({
+      id: processingHide.id,
+      state: 'processing',
+    });
+  });
+
+  it('preserves per-article target order for boost restorePreBoost cache updates in batched superseded clearing', async () => {
+    await cacheArticles('test-user', [
+      {
+        id: 'boost-unthumbs-first',
+        feed_id: 'feed-1',
+        url: 'https://example.com/boost-unthumbs-first',
+        title: 'Unthumbs Then Hide',
+        hidden: true,
+        hide_on_open: false,
+        hide_reason: 'rejected',
+        thumbs_up: false,
+        boosted: false,
+        thumbs_down: true,
+        rejected: true,
+      },
+      {
+        id: 'boost-hide-first',
+        feed_id: 'feed-1',
+        url: 'https://example.com/boost-hide-first',
+        title: 'Hide Then Unthumbs',
+        hidden: true,
+        hide_on_open: false,
+        hide_reason: 'rejected',
+        thumbs_up: false,
+        boosted: false,
+        thumbs_down: true,
+        rejected: true,
+      },
+    ]);
+
+    const boostUnthumbsFirst = await enqueueOfflineMutation('test-user', {
+      articleId: 'boost-unthumbs-first',
+      type: 'boost',
+      queuedAt: 1_000,
+    });
+    const boostHideFirst = await enqueueOfflineMutation('test-user', {
+      articleId: 'boost-hide-first',
+      type: 'boost',
+      queuedAt: 1_050,
+    });
+
+    memory.articleWrites = 0;
+    const removed = await clearSupersededOfflineMutationsBatch('test-user', [
+      // unthumbs_up runs first -> removes boost and triggers restorePreBoost
+      { articleId: 'boost-unthumbs-first', type: 'unthumbs_up' },
+      { articleId: 'boost-unthumbs-first', type: 'hide' },
+      // hide runs first -> removes boost without triggering restorePreBoost
+      { articleId: 'boost-hide-first', type: 'hide' },
+      { articleId: 'boost-hide-first', type: 'unthumbs_up' },
+    ]);
+
+    expect(removed).toEqual([boostUnthumbsFirst.id, boostHideFirst.id]);
+    expect(memory.articleWrites).toBe(1);
+
+    const cached = await getCachedArticles('test-user');
+    const byId = new Map(cached.map((article) => [article.id, article]));
+    expect(byId.get('boost-unthumbs-first')).toMatchObject({
+      hidden: true,
+      hide_reason: 'rejected',
+      thumbs_up: false,
+      boosted: false,
+      thumbs_down: true,
+      rejected: true,
+    });
+    expect(byId.get('boost-hide-first')).toMatchObject({
+      hidden: false,
+      thumbs_up: true,
+      boosted: true,
+      thumbs_down: false,
+      rejected: false,
+    });
+  });
+
+  it('acquires the outbox lock once and reads/writes outbox once when settling a multi-article batch', async () => {
+    const queued = Array.from({ length: 25 }, (_, index) =>
+      mutation(index + 1, `batch-article-${index}`, 'hide'),
+    );
+    await memory.putRecords('outbox', queued);
+
+    let lockAcquisitions = 0;
+    const lockRequest = vi.fn(
+      async (_name: string, callback: () => Promise<unknown>) => {
+        lockAcquisitions += 1;
+        return callback();
+      },
+    );
+    vi.stubGlobal('navigator', {
+      locks: { request: lockRequest },
+    });
+
+    memory.outboxReads = 0;
+    memory.outboxWrites = 0;
+    try {
+      const removed = await settleSupersededOfflineMutations(
+        'test-user',
+        queued.map((item) => ({ articleId: item.articleId, type: 'restore' })),
+      );
+      expect(removed).toEqual(queued.map((item) => item.id));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+
+    expect(lockAcquisitions).toBe(1);
+    expect(memory.outboxReads).toBe(1);
+    expect(memory.outboxWrites).toBe(1);
+    expect(memory.stores.get('outbox')!.size).toBe(0);
+  });
+
+  it('routes settleSupersededOfflineMutations overrides and fallbacks safely and swallows rejections', async () => {
+    const clearSingle = vi.fn(async () => ['single-1']);
+    const clearBatch = vi.fn(async () => ['batch-1', 'batch-1', 'batch-2']);
+
+    // Single target uses per-target clear even when batch override is passed
+    expect(
+      await settleSupersededOfflineMutations(
+        'test-user',
+        [{ articleId: 'a1', type: 'restore' }],
+        {
+          clearSupersededMutations: clearSingle,
+          clearSupersededMutationsBatch: clearBatch,
+        },
+      ),
+    ).toEqual(['single-1']);
+    expect(clearSingle).toHaveBeenCalledTimes(1);
+    expect(clearBatch).not.toHaveBeenCalled();
+
+    // Multi-target with explicit clearSupersededMutations falls back to per-target loop
+    clearSingle.mockClear();
+    expect(
+      await settleSupersededOfflineMutations(
+        'test-user',
+        [
+          { articleId: 'a1', type: 'restore' },
+          { articleId: 'a2', type: 'restore' },
+        ],
+        {
+          clearSupersededMutations: clearSingle,
+          clearSupersededMutationsBatch: clearBatch,
+        },
+      ),
+    ).toEqual(['single-1']);
+    expect(clearSingle).toHaveBeenCalledTimes(2);
+    expect(clearBatch).not.toHaveBeenCalled();
+
+    // Multi-target without clearSupersededMutations calls batch override once and deduplicates IDs
+    expect(
+      await settleSupersededOfflineMutations(
+        'test-user',
+        [
+          { articleId: 'a1', type: 'restore' },
+          { articleId: 'a2', type: 'restore' },
+        ],
+        {
+          clearSupersededMutationsBatch: clearBatch,
+        },
+      ),
+    ).toEqual(['batch-1', 'batch-2']);
+    expect(clearBatch).toHaveBeenCalledTimes(1);
+
+    // Rejected batch promise is swallowed and returns []
+    const rejectingBatch = vi.fn(async () => {
+      throw new Error('idb failure');
+    });
+    expect(
+      await settleSupersededOfflineMutations(
+        'test-user',
+        [
+          { articleId: 'a1', type: 'restore' },
+          { articleId: 'a2', type: 'restore' },
+        ],
+        {
+          clearSupersededMutationsBatch: rejectingBatch,
+        },
+      ),
+    ).toEqual([]);
   });
 });
