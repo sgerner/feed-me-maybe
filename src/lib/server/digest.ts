@@ -10,7 +10,10 @@ import {
 } from '#lib/server/ai/config-revision.ts';
 import * as aiRuntime from '#lib/server/ai/runtime.ts';
 import { getConfiguredAiClient } from '#lib/server/ai/runtime.ts';
-import { parseLlmJsonObject } from '#lib/server/ai/client.ts';
+import {
+  AiTruncationError,
+  parseLlmJsonObject,
+} from '#lib/server/ai/client.ts';
 import { ProviderHttpError } from '#lib/server/ai/provider-error.ts';
 import {
   AI_PROCESS_JOB_TYPE,
@@ -87,6 +90,9 @@ export const CALM_BRIEFING_MIN_DAYS = 1;
 export const CALM_BRIEFING_MAX_DAYS = 30;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const FALLBACK_CACHE_RETRY_MS = 5 * 60 * 1000;
+const DIGEST_TRUNCATION_COOLDOWN_MS = 15 * 60 * 1000;
+const WEEKLY_DIGEST_MAX_TOKENS = 1400;
+const WEEKLY_DIGEST_REASONING_MAX_TOKENS = 4096;
 const WEEKLY_DIGEST_CACHE_KEY = 'weekly_digest_cache';
 const CALM_BRIEFING_HISTORY_KEY = 'calm_daily_briefing_history';
 const CALM_BRIEFING_HISTORY_LIMIT = 12;
@@ -2501,6 +2507,20 @@ async function buildWeeklyDigestRaw(
   const cooldownActive =
     canAttemptAi && getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now) > now;
 
+  const applyDigestBackoffCooldown = () => {
+    if (
+      getAiConfigRevision(db) === startedRevision &&
+      (!expectedConfigRevision ||
+        isAiConfigRevisionCurrent(getDb(), expectedConfigRevision))
+    ) {
+      setProviderCooldown(
+        AI_PROCESS_JOB_TYPE,
+        Math.min(now + DIGEST_TRUNCATION_COOLDOWN_MS, now + MAX_RETRY_DELAY_MS),
+        now,
+      );
+    }
+  };
+
   if (canAttemptAi && digestClient && !cooldownActive) {
     try {
       const promptedArticleIds = new Set(includedArticleIds);
@@ -2519,19 +2539,48 @@ async function buildWeeklyDigestRaw(
           if (safeRelatedId) promptedArticleIds.add(safeRelatedId);
         }
       }
-      const response = await digestClient.completeChat(
+      const digestMaxTokens = digestClient.isReasoning
+        ? WEEKLY_DIGEST_REASONING_MAX_TOKENS
+        : WEEKLY_DIGEST_MAX_TOKENS;
+      const completion = await digestClient.completeChatWithMeta(
         WEEKLY_DIGEST_SYSTEM_PROMPT,
         prompt,
-        1400,
+        digestMaxTokens,
         { jsonMode: true, signal },
       );
 
-      if (response && getAiConfigRevision(db) === startedRevision) {
-        const parsed = normalizeCalmBriefingResponse(
-          extractDigestJson(response),
-          promptedArticleIds,
-        );
-        if (parsed) return { raw: parsed, source: 'ai' };
+      if (completion && getAiConfigRevision(db) === startedRevision) {
+        const extracted = completion.text
+          ? extractDigestJson(completion.text)
+          : null;
+        if (extracted === null) {
+          if (completion.finishReason === 'length') {
+            console.warn(
+              '[digest] AI briefing response truncated at output token limit',
+              {
+                model: completion.model ?? null,
+                finishReason: completion.finishReason,
+              },
+            );
+            throw new AiTruncationError(
+              'AI provider returned truncated digest JSON at output token limit',
+            );
+          }
+          console.warn(
+            '[digest] AI briefing returned unparseable JSON; using deterministic fallback',
+            {
+              model: completion.model ?? null,
+              finishReason: completion.finishReason ?? null,
+            },
+          );
+          applyDigestBackoffCooldown();
+        } else {
+          const parsed = normalizeCalmBriefingResponse(
+            extracted,
+            promptedArticleIds,
+          );
+          if (parsed) return { raw: parsed, source: 'ai' };
+        }
       }
     } catch (error) {
       if (signal?.aborted) {
@@ -2545,6 +2594,12 @@ async function buildWeeklyDigestRaw(
         error instanceof ProviderHttpError
           ? error
           : error instanceof Error && error.cause instanceof ProviderHttpError
+            ? error.cause
+            : null;
+      const truncationError =
+        error instanceof AiTruncationError
+          ? error
+          : error instanceof Error && error.cause instanceof AiTruncationError
             ? error.cause
             : null;
       if (
@@ -2562,6 +2617,8 @@ async function buildWeeklyDigestRaw(
           ),
           now,
         );
+      } else if (truncationError) {
+        applyDigestBackoffCooldown();
       }
       console.warn(
         '[digest] AI briefing failed; using deterministic fallback',

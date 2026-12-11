@@ -2316,6 +2316,195 @@ describe('personal search engine', () => {
     });
   });
 
+  it('preserves ranked keyword and filter-only pagination across mid-session score mutations and ingestion', async () => {
+    const { searchArticles, SearchQueryError } = await import('./search');
+    const {
+      captureEffectiveScores,
+      recordScoreChangesFromBeforeMap,
+      withScoreMutationContext,
+    } = await import('./score-history');
+    const db = testDb.db;
+
+    db.prepare('DELETE FROM articles').run();
+    const baseTime = now - 60_000;
+    const insertArticle = db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, url, title, author, summary, content, categories,
+         published_at, fetched_at, read, saved, hidden, thumbs_down,
+         heuristic_score, combined_score, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, ?, ?, ?)`,
+    );
+
+    const rankedFixtures = [
+      { id: 'rk-1', score: 90 },
+      { id: 'rk-2', score: 80 },
+      { id: 'rk-3', score: 70 },
+      { id: 'rk-4', score: 60 },
+    ] as const;
+
+    for (const item of rankedFixtures) {
+      insertArticle.run(
+        item.id,
+        'feed-science',
+        `https://example.com/${item.id}`,
+        'Photonics lattice benchmark',
+        'Ada Lovelace',
+        'Photonics lattice benchmark summary.',
+        'Photonics lattice benchmark content.',
+        '["research"]',
+        baseTime,
+        baseTime,
+        item.score,
+        item.score,
+        baseTime,
+        baseTime,
+      );
+    }
+
+    const decodeRawCursor = (cursor: string) =>
+      JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')) as Record<
+        string,
+        unknown
+      >;
+
+    // 1. Keyword relevance pagination captures shId and snapshotAt
+    const kwPage1 = searchArticles({
+      query: 'photonics',
+      sort: 'relevance',
+      limit: 2,
+    });
+    expect(kwPage1.articles.map((a) => a.id)).toEqual(['rk-1', 'rk-2']);
+    expect(kwPage1.nextCursor).toBeTruthy();
+    const kwCursor1 = decodeRawCursor(kwPage1.nextCursor!);
+    expect(typeof kwCursor1.shId).toBe('number');
+    expect(Number.isSafeInteger(kwCursor1.shId)).toBe(true);
+    expect(kwCursor1.shId as number).toBeGreaterThanOrEqual(0);
+    expect(typeof kwCursor1.snapshotAt).toBe('number');
+
+    // Filter-only relevance pagination also captures shId and snapshotAt
+    const filterPage1 = searchArticles({
+      query: 'is:unread',
+      sort: 'relevance',
+      limit: 2,
+    });
+    expect(filterPage1.articles.map((a) => a.id)).toEqual(['rk-1', 'rk-2']);
+    expect(filterPage1.nextCursor).toBeTruthy();
+    const filterCursor1 = decodeRawCursor(filterPage1.nextCursor!);
+    expect(filterCursor1.shId).toBe(kwCursor1.shId);
+
+    // Mid-session score mutation: invert rk-1/rk-3/rk-4 scores via score history
+    withScoreMutationContext({ db, reason: 'background' }, () => {
+      const before = captureEffectiveScores(db, ['rk-1', 'rk-3', 'rk-4']);
+      db.prepare(
+        'UPDATE articles SET heuristic_score = ?, combined_score = ? WHERE id = ?',
+      ).run(15, 15, 'rk-1');
+      db.prepare(
+        'UPDATE articles SET heuristic_score = ?, combined_score = ? WHERE id = ?',
+      ).run(92, 92, 'rk-3');
+      db.prepare(
+        'UPDATE articles SET heuristic_score = ?, combined_score = ? WHERE id = ?',
+      ).run(99, 99, 'rk-4');
+      recordScoreChangesFromBeforeMap(db, before, {
+        reason: 'background',
+        now: Date.now(),
+      });
+    });
+
+    // Mid-session ingestion: a newer high-scoring match arrives after snapshotAt
+    const futureFetchedAt =
+      Math.max(
+        kwCursor1.snapshotAt as number,
+        filterCursor1.snapshotAt as number,
+      ) + 5_000;
+    insertArticle.run(
+      'rk-new',
+      'feed-science',
+      'https://example.com/rk-new',
+      'Photonics lattice benchmark',
+      'Ada Lovelace',
+      'Photonics lattice benchmark summary.',
+      'Photonics lattice benchmark content.',
+      '["research"]',
+      baseTime,
+      futureFetchedAt,
+      100,
+      100,
+      futureFetchedAt,
+      futureFetchedAt,
+    );
+
+    // Continuation pages preserve pre-mutation ordering and exclude rk-new
+    const kwPage2 = searchArticles({
+      query: 'photonics',
+      sort: 'relevance',
+      limit: 2,
+      cursor: kwPage1.nextCursor!,
+    });
+    expect(kwPage2.articles.map((a) => a.id)).toEqual(['rk-3', 'rk-4']);
+    expect(kwPage2.nextCursor).toBeNull();
+
+    const filterPage2 = searchArticles({
+      query: 'is:unread',
+      sort: 'relevance',
+      limit: 2,
+      cursor: filterPage1.nextCursor!,
+    });
+    expect(filterPage2.articles.map((a) => a.id)).toEqual(['rk-3', 'rk-4']);
+    expect(filterPage2.nextCursor).toBeNull();
+
+    // 2. Legacy cursor without shId still decodes, falls back to live scores, and still enforces snapshotAt
+    const legacyCursorPayload = { ...filterCursor1 };
+    delete legacyCursorPayload.shId;
+    const legacyCursor = Buffer.from(
+      JSON.stringify(legacyCursorPayload),
+    ).toString('base64url');
+    const legacyPage2 = searchArticles({
+      query: 'is:unread',
+      sort: 'relevance',
+      limit: 2,
+      cursor: legacyCursor,
+    });
+    // Live scores: rk-4 (99) > rk-3 (92) > rk-2 (80) > rk-1 (15); only rk-1 is below rk-2's cursor rank,
+    // and rk-new is excluded by a.fetched_at <= snapshotAt.
+    expect(legacyPage2.articles.map((a) => a.id)).toEqual(['rk-1']);
+
+    // 3. Invalid shId values are rejected
+    for (const badShId of [-1, 1.5, '0', null]) {
+      const invalidCursor = Buffer.from(
+        JSON.stringify({ ...kwCursor1, shId: badShId }),
+      ).toString('base64url');
+      expect(() =>
+        searchArticles({
+          query: 'photonics',
+          sort: 'relevance',
+          limit: 2,
+          cursor: invalidCursor,
+        }),
+      ).toThrow(SearchQueryError);
+    }
+
+    // 4. Chronological cursors omit shId and snapshotAt
+    const recentPage1 = searchArticles({
+      query: 'is:unread',
+      sort: 'recent',
+      limit: 2,
+    });
+    expect(recentPage1.nextCursor).toBeTruthy();
+    const recentCursor = decodeRawCursor(recentPage1.nextCursor!);
+    expect(recentCursor.shId).toBeUndefined();
+    expect(recentCursor.snapshotAt).toBeUndefined();
+
+    const oldestPage1 = searchArticles({
+      query: 'is:unread',
+      sort: 'oldest',
+      limit: 2,
+    });
+    expect(oldestPage1.nextCursor).toBeTruthy();
+    const oldestCursor = decodeRawCursor(oldestPage1.nextCursor!);
+    expect(oldestCursor.shId).toBeUndefined();
+    expect(oldestCursor.snapshotAt).toBeUndefined();
+  });
+
   it('upgrades a populated v16/v17 database to v18/v19 with HTML normalization before the single FTS rebuild, stays idempotent on second startup, and preserves FTS and read-scope ordering across rowid churn', async () => {
     const { closeDb, getDb } = await import('#lib/server/db/index.ts');
     const { initializeDatabase } = await import('#lib/server/db/migrate.ts');
