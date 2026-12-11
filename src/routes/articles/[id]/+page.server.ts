@@ -14,7 +14,9 @@ import { getDb } from '#lib/server/db/index.ts';
 import {
   crawlAndSaveArticleFullText,
   findVerifiedArchiveCrawl,
+  hasArticleArchiveColumns,
   hasArticleBodyOriginColumn,
+  hasArticleFeedContentColumn,
   hasNonEmptyArticleBody,
   readReaderVisibleAiSummary,
   readSchemaTolerantFeedPublisherAuth,
@@ -58,20 +60,13 @@ function refreshArticleUpgradeState(
   article: Record<string, unknown>,
   articleId: string,
 ): void {
-  const bodyOriginSelect = hasArticleBodyOriginColumn(db)
-    ? ', a.body_origin'
-    : '';
-  const refreshed = db
-    .prepare(
-      `
-        SELECT a.heuristic_score, a.jev_score, a.combined_score, a.updated_at${bodyOriginSelect}
-        FROM articles a
-        WHERE a.id = ?
-      `,
-    )
-    .get(articleId) as Record<string, unknown> | undefined;
-  if (refreshed) {
-    Object.assign(article, refreshed);
+  if (hasArticleBodyOriginColumn(db)) {
+    const refreshed = db
+      .prepare('SELECT body_origin FROM articles WHERE id = ?')
+      .get(articleId) as { body_origin: string } | undefined;
+    if (refreshed) {
+      article.body_origin = refreshed.body_origin;
+    }
   }
   article.ai_summary = readReaderVisibleAiSummary(articleId, db);
 }
@@ -87,19 +82,73 @@ function isReaderRenderMode(value: unknown): value is ReaderRenderMode {
   );
 }
 
-function resolveEffectiveOpenMode(
-  db: ReturnType<typeof getDb>,
-  requestedMode: string | null,
-  feedOpenMode: unknown,
-): ReaderRenderMode {
-  if (isReaderRenderMode(requestedMode)) return requestedMode;
-  if (requestedMode === 'tab') return 'app';
-  if (isReaderRenderMode(feedOpenMode)) return feedOpenMode;
-  if (feedOpenMode === 'tab') return 'app';
+function resolveGlobalOpenMode(db: ReturnType<typeof getDb>): ReaderRenderMode {
   const globalRow = db
     .prepare("SELECT value FROM app_settings WHERE key = 'article_open_mode'")
     .get() as { value: string | null } | undefined;
   return isReaderRenderMode(globalRow?.value) ? globalRow.value : 'app';
+}
+
+function resolveExplicitOpenMode(
+  requestedMode: string | null,
+): ReaderRenderMode | null {
+  if (isReaderRenderMode(requestedMode)) return requestedMode;
+  if (requestedMode === 'tab') return 'app';
+  return null;
+}
+
+function buildClientArticlePayload(
+  article: Record<string, unknown>,
+  effectiveMode: ReaderRenderMode,
+): Record<string, unknown> {
+  const includeContent = effectiveMode === 'app' || effectiveMode === 'archive';
+  const includeFeedContent =
+    includeContent && article.body_origin === 'crawled';
+  const includeArchiveContent = effectiveMode === 'archive';
+
+  return {
+    id: article.id,
+    feed_id: article.feed_id,
+    url: article.url,
+    external_url: article.external_url,
+    comments_url: article.comments_url,
+    title: article.title,
+    author: article.author,
+    categories: article.categories,
+    summary: article.summary,
+    ...(includeContent ? { content: article.content } : {}),
+    ...(includeFeedContent ? { feed_content: article.feed_content } : {}),
+    ...(includeArchiveContent
+      ? { archive_content: article.archive_content }
+      : {}),
+    archive_title: article.archive_title,
+    archive_url: article.archive_url,
+    has_archive_content: Boolean(article.has_archive_content),
+    body_origin: article.body_origin,
+    image_url: article.image_url,
+    feed_title: article.feed_title,
+    feed_url: article.feed_url,
+    feed_site_url: article.feed_site_url,
+    feed_category: article.feed_category,
+    feed_use_proxy: article.feed_use_proxy,
+    feed_open_mode: article.feed_open_mode,
+    published_at: article.published_at,
+    fetched_at: article.fetched_at,
+    read: article.read,
+    read_at: article.read_at,
+    ai_summary: article.ai_summary,
+    thumbs_up: article.thumbs_up,
+    boosted: article.boosted,
+    thumbs_down: article.thumbs_down,
+    saved: article.saved,
+    hidden: article.hidden,
+    hide_reason: article.hide_reason,
+    explicitly_hidden: article.explicitly_hidden,
+    rejected: article.rejected,
+    ...(article.matched_features
+      ? { matched_features: article.matched_features }
+      : {}),
+  };
 }
 
 function parseJobResultRecord(
@@ -378,6 +427,13 @@ async function resolveAppModeCrawl(
     },
   );
   if (outcome.status === 'upgraded') {
+    if (
+      article.body_origin !== 'crawled' &&
+      !hasNonEmptyArticleBody(article.feed_content) &&
+      hasNonEmptyArticleBody(article.content)
+    ) {
+      article.feed_content = article.content;
+    }
     article.content = outcome.content;
     article.body_origin = 'crawled';
     if (!article.image_url && outcome.imageUrl) {
@@ -440,10 +496,59 @@ export const load: PageServerLoad = async ({
   }
 
   const db = getDb();
+  const explicitMode = resolveExplicitOpenMode(url.searchParams.get('mode'));
+  const globalMode = explicitMode ?? resolveGlobalOpenMode(db);
+  const hasBodyOrigin = hasArticleBodyOriginColumn(db);
+  const hasFeedContent = hasArticleFeedContentColumn(db);
+  const hasArchiveColumns = hasArticleArchiveColumns(db);
+
+  const effectiveModeSql = explicitMode
+    ? `'${explicitMode}'`
+    : `CASE WHEN f.open_mode IN ('app', 'iframe', 'proxy', 'archive') THEN f.open_mode WHEN f.open_mode = 'tab' THEN 'app' ELSE '${globalMode}' END`;
+  const contentExpr =
+    explicitMode === 'app' || explicitMode === 'archive'
+      ? 'a.content'
+      : explicitMode === 'iframe' || explicitMode === 'proxy'
+        ? 'NULL AS content'
+        : `CASE WHEN (${effectiveModeSql}) IN ('app', 'archive') THEN a.content ELSE NULL END AS content`;
+  const feedContentExpr =
+    !hasFeedContent || !hasBodyOrigin
+      ? 'NULL AS feed_content'
+      : explicitMode === 'app' || explicitMode === 'archive'
+        ? "CASE WHEN a.body_origin = 'crawled' THEN a.feed_content ELSE NULL END AS feed_content"
+        : explicitMode === 'iframe' || explicitMode === 'proxy'
+          ? 'NULL AS feed_content'
+          : `CASE WHEN (${effectiveModeSql}) IN ('app', 'archive') AND a.body_origin = 'crawled' THEN a.feed_content ELSE NULL END AS feed_content`;
+  const archiveContentExpr = !hasArchiveColumns
+    ? 'NULL AS archive_content'
+    : explicitMode === 'archive'
+      ? 'a.archive_content'
+      : explicitMode !== null
+        ? 'NULL AS archive_content'
+        : `CASE WHEN (${effectiveModeSql}) = 'archive' THEN a.archive_content ELSE NULL END AS archive_content`;
+  const hasArchiveContentExpr = hasArchiveColumns
+    ? "CASE WHEN length(trim(COALESCE(a.archive_content, ''))) > 0 THEN 1 ELSE 0 END AS has_archive_content"
+    : '0 AS has_archive_content';
+  const archiveMetaExpr = hasArchiveColumns
+    ? 'a.archive_title, a.archive_url'
+    : "'' AS archive_title, '' AS archive_url";
+  const bodyOriginExpr = hasBodyOrigin ? 'a.body_origin' : "'' AS body_origin";
+
   const article = db
     .prepare(
       `
-    SELECT a.*, f.title as feed_title, f.url as feed_url, f.site_url as feed_site_url,
+    SELECT a.id, a.feed_id, a.url, a.title, a.author, a.summary,
+           ${contentExpr},
+           ${feedContentExpr},
+           ${archiveContentExpr},
+           ${hasArchiveContentExpr},
+           ${archiveMetaExpr},
+           ${bodyOriginExpr},
+           a.image_url, a.external_url, a.comments_url, a.categories,
+           a.published_at, a.fetched_at, a.read, a.read_at, a.saved,
+           a.hidden, a.cleared_at, a.thumbs_up, a.boosted, a.thumbs_down,
+           a.rejected, a.state_version, a.created_at,
+           f.title as feed_title, f.url as feed_url, f.site_url as feed_site_url,
            f.category as feed_category,
            f.use_proxy as feed_use_proxy, f.open_mode as feed_open_mode,
            f.fetch_full_text as feed_fetch_full_text, f.css_selector as feed_css_selector,
@@ -462,6 +567,14 @@ export const load: PageServerLoad = async ({
   if (!article) {
     throw error(404, 'Article not found');
   }
+
+  const effectiveMode: ReaderRenderMode =
+    explicitMode ??
+    (isReaderRenderMode(article.feed_open_mode)
+      ? article.feed_open_mode
+      : article.feed_open_mode === 'tab'
+        ? 'app'
+        : globalMode);
 
   article.feed_site_url = safeFeedSiteUrl(article.feed_site_url);
   article.ai_summary = readReaderVisibleAiSummary(params.id, db);
@@ -540,11 +653,11 @@ export const load: PageServerLoad = async ({
     ? getServerStateWatermark()
     : previousServerStateAt;
 
-  // Read state, scores, and explicit-hide flag after `open` so `read = 1` and
+  // Read state and explicit-hide flag after `open` so `read = 1` and
   // any `hide_on_open` state are already committed before extraction runs.
   const readerState = db
     .prepare(
-      'SELECT read, read_at, saved, saved_at, hidden, hidden_at, thumbs_up, thumbs_down, rejected, rejected_at, cleared_at, heuristic_score, jev_score, combined_score, state_version, updated_at, boosted FROM articles WHERE id = ?',
+      'SELECT read, read_at, saved, hidden, thumbs_up, thumbs_down, rejected, cleared_at, state_version, boosted FROM articles WHERE id = ?',
     )
     .get(params.id);
   if (readerState) Object.assign(article, readerState);
@@ -559,11 +672,6 @@ export const load: PageServerLoad = async ({
     }
   }
 
-  const effectiveMode = resolveEffectiveOpenMode(
-    db,
-    url.searchParams.get('mode'),
-    article.feed_open_mode,
-  );
   let crawlStatus: ReaderCrawlStatus = 'idle';
   let upgradedReaderContent = false;
   if (effectiveMode === 'app') {
@@ -685,6 +793,7 @@ export const load: PageServerLoad = async ({
               article.archive_content = sanitizedArchivedContent;
               article.archive_title = nextArchiveTitle;
               article.archive_url = nextArchiveUrl;
+              article.has_archive_content = true;
               if (!article.image_url && archived.imageUrl) {
                 article.image_url = archived.imageUrl;
               }
@@ -701,11 +810,6 @@ export const load: PageServerLoad = async ({
     }
   }
 
-  delete article.feed_auth_username;
-  delete article.feed_auth_password;
-  delete article.feed_cookie_header;
-  delete article.feed_poll_suspended_reason;
-
   if (
     !upgradedReaderContent &&
     (Boolean(article.read) || Boolean(article.saved)) &&
@@ -716,56 +820,71 @@ export const load: PageServerLoad = async ({
     !article.cleared_at &&
     !article.rejected &&
     !article.thumbs_down &&
-    isAiProcessingConfigured() &&
-    hasArticleAnalysisText(
-      typeof article.summary === 'string' ? article.summary : null,
-      typeof article.content === 'string' ? article.content : null,
-    ) &&
-    isArticleEligibleForInteractiveAi(params.id, db)
+    isAiProcessingConfigured()
   ) {
-    const settledReadyMeta = db
-      .prepare(
-        `SELECT 1 FROM article_ai_metadata
-         WHERE article_id = ?
-           AND analysis_status = 'ready'
-           AND processed_at IS NOT NULL
-         LIMIT 1`,
-      )
-      .get(params.id);
-    const hasActiveCrawl = settledReadyMeta
-      ? true
-      : db
-          .prepare(
-            `
-              SELECT 1 FROM jobs
-              WHERE type = ?
-                AND status IN ('queued', 'processing')
-                AND CASE WHEN json_valid(payload) = 1
-                         THEN json_extract(payload, '$.articleId') END = ?
-              LIMIT 1
-            `,
-          )
-          .get(ARTICLE_CRAWL_JOB_TYPE, params.id);
-    if (!settledReadyMeta && !hasActiveCrawl) {
-      db.prepare(
-        `
-          UPDATE article_ai_metadata
-          SET analysis_status = 'pending',
-              analysis_error = '',
-              processed_at = NULL
-          WHERE article_id = ?
-            AND analysis_status IN ('failed', 'skipped')
-        `,
-      ).run(params.id);
-      if (
-        enqueueAiProcess(params.id, {
-          feedId: String(article.feed_id || ''),
-          interactive: true,
-        })
-      ) {
-        wakePoller();
+    const summaryText =
+      typeof article.summary === 'string' ? article.summary : null;
+    let contentForAnalysis =
+      typeof article.content === 'string' ? article.content : null;
+    if (
+      !hasArticleAnalysisText(summaryText, contentForAnalysis) &&
+      effectiveMode !== 'app' &&
+      effectiveMode !== 'archive'
+    ) {
+      const contentRow = db
+        .prepare('SELECT content FROM articles WHERE id = ?')
+        .get(params.id) as { content: string | null } | undefined;
+      contentForAnalysis =
+        typeof contentRow?.content === 'string' ? contentRow.content : null;
+    }
+    if (
+      hasArticleAnalysisText(summaryText, contentForAnalysis) &&
+      isArticleEligibleForInteractiveAi(params.id, db)
+    ) {
+      const settledReadyMeta = db
+        .prepare(
+          `SELECT 1 FROM article_ai_metadata
+           WHERE article_id = ?
+             AND analysis_status = 'ready'
+             AND processed_at IS NOT NULL
+           LIMIT 1`,
+        )
+        .get(params.id);
+      const hasActiveCrawl = settledReadyMeta
+        ? true
+        : db
+            .prepare(
+              `
+                SELECT 1 FROM jobs
+                WHERE type = ?
+                  AND status IN ('queued', 'processing')
+                  AND CASE WHEN json_valid(payload) = 1
+                           THEN json_extract(payload, '$.articleId') END = ?
+                LIMIT 1
+              `,
+            )
+            .get(ARTICLE_CRAWL_JOB_TYPE, params.id);
+      if (!settledReadyMeta && !hasActiveCrawl) {
+        db.prepare(
+          `
+            UPDATE article_ai_metadata
+            SET analysis_status = 'pending',
+                analysis_error = '',
+                processed_at = NULL
+            WHERE article_id = ?
+              AND analysis_status IN ('failed', 'skipped')
+          `,
+        ).run(params.id);
+        if (
+          enqueueAiProcess(params.id, {
+            feedId: String(article.feed_id || ''),
+            interactive: true,
+          })
+        ) {
+          wakePoller();
+        }
+        article.ai_summary = readReaderVisibleAiSummary(params.id, db);
       }
-      article.ai_summary = readReaderVisibleAiSummary(params.id, db);
     }
   }
 
@@ -777,7 +896,7 @@ export const load: PageServerLoad = async ({
       : isAiProcessingConfigured(db);
 
   return {
-    article,
+    article: buildClientArticlePayload(article, effectiveMode),
     effectiveMode,
     neighbors,
     returnPath,

@@ -1,3 +1,5 @@
+import type { AutoHideAttributionFeature } from '#lib/utils/preference-format.ts';
+
 /**
  * Versioned client-side storage contract for the authenticated offline reader.
  *
@@ -16,6 +18,33 @@ export const DEFAULT_OFFLINE_LIMITS = {
   digests: 8,
   articleBodyBytes: 12 * 1024 * 1024,
 } as const;
+
+export const OFFLINE_ARTICLE_IMAGE_CACHE_NAME =
+  'feed-me-maybe-article-images-v1';
+export const OFFLINE_ARTICLE_IMAGE_MAX_ENTRIES = 150;
+
+export interface OfflineStorageEstimate {
+  usageBytes: number | null;
+  quotaBytes: number | null;
+}
+
+export interface OfflineStorageSummary {
+  articleCount: number;
+  unreadArticleCount: number;
+  savedArticleCount: number;
+  digestCount: number;
+  imageCount: number | null;
+  lastSnapshotAt: number | null;
+  pendingOutboxCount: number;
+  storageEstimate: OfflineStorageEstimate | null;
+  limits: {
+    articles: number;
+    savedArticles: number;
+    digests: number;
+    images: number;
+    articleBodyBytes: number;
+  };
+}
 
 export type OfflineMutationType =
   | 'open'
@@ -98,9 +127,11 @@ export interface OfflineArticle {
   boosted?: boolean | null;
   thumbs_down?: boolean | null;
   hide_reason?: OfflineHideReason | null;
+  matched_features?: AutoHideAttributionFeature[];
   state_changed_at?: number | null;
   heuristic_score?: number | null;
   combined_score?: number | null;
+  offline_base_rank_score?: number | null;
   offline_rank_score?: number | null;
   reading_progress_ratio?: number | null;
   reading_checkpoint_heading_id?: string | null;
@@ -226,6 +257,7 @@ export interface OfflineMutation {
   nextAttemptAt: number;
   state: OfflineMutationState;
   blockedStatus?: number;
+  recoveredCheckpoint400?: boolean;
   processingAt?: number;
   lastError?: string;
 }

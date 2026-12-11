@@ -4,9 +4,9 @@ const CARD_INTERACTIVE_SELECTOR =
   'a.article-card-link, a, button, summary, [data-article-overflow], [data-card-action-cluster], [data-card-action]';
 const OPEN_OVERFLOW_SELECTOR = '[data-article-overflow][open]';
 
-export const DEFAULT_SWIPE_COOLDOWN_MS = 300;
-export const DEFAULT_DISMISS_SUPPRESS_TIMEOUT_MS = 500;
-export const DEFAULT_POST_POINTER_UP_WINDOW_MS = 100;
+const DEFAULT_SWIPE_COOLDOWN_MS = 300;
+const DEFAULT_DISMISS_SUPPRESS_TIMEOUT_MS = 500;
+const DEFAULT_POST_POINTER_UP_WINDOW_MS = 100;
 export const DEFAULT_OVERFLOW_MENU_GAP_PX = 8;
 export const MIN_OVERFLOW_MENU_MAX_HEIGHT_PX = 58;
 
@@ -15,7 +15,7 @@ type ElementLike = {
   parentElement?: ElementLike | null;
 };
 
-export type DetailsElementLike = {
+type DetailsElementLike = {
   open: boolean;
 };
 
@@ -43,7 +43,7 @@ export type CardBodyMouseEventLike = {
   target?: unknown;
 };
 
-export type SuppressibleEventLike = {
+type SuppressibleEventLike = {
   preventDefault?: () => void;
   stopPropagation?: () => void;
   stopImmediatePropagation?: () => void;

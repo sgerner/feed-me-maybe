@@ -46,9 +46,7 @@ export function formatFeedTitle(
   return value?.trim() || fallback;
 }
 
-export function normalizeThemes(
-  themes: DigestTheme[] | undefined,
-): DigestTheme[] {
+function normalizeThemes(themes: DigestTheme[] | undefined): DigestTheme[] {
   if (!Array.isArray(themes)) return [];
   const byKey: Record<string, DigestTheme> = Object.create(null);
   const orderedKeys: string[] = [];
@@ -90,7 +88,7 @@ export function normalizeThemes(
   return orderedKeys.map((key) => byKey[key]);
 }
 
-export function normalizeHistory(
+function normalizeHistory(
   history: DigestHistoryEntry[] | undefined,
 ): DigestHistoryEntry[] {
   if (!Array.isArray(history)) return [];
@@ -187,7 +185,7 @@ export function isAuthoritativeBriefingPayload(
   return status === 'ai' || status === 'heuristic';
 }
 
-export function getCachedDigestTimestamp(
+function getCachedDigestTimestamp(
   item: Pick<CachedDigest, 'payload' | 'generatedAt' | 'updatedAt'>,
 ): number {
   const payload = item.payload as Partial<WeeklyDigest> | null | undefined;
@@ -206,7 +204,7 @@ export function getCachedDigestTimestamp(
   return item.updatedAt || 0;
 }
 
-export function compareCachedBriefings<
+function compareCachedBriefings<
   T extends Pick<CachedDigest, 'payload' | 'generatedAt' | 'updatedAt'>,
 >(a: T, b: T): number {
   const payloadA = a.payload as Partial<WeeklyDigest> | null | undefined;
@@ -299,7 +297,7 @@ export function selectCachedBriefing<
   return undefined;
 }
 
-export type BriefingRequestKey = number | string;
+type BriefingRequestKey = number | string;
 
 export type BriefingRequestTracker = {
   begin: (key: BriefingRequestKey) => {

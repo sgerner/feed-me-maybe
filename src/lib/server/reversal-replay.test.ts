@@ -2292,7 +2292,8 @@ describe('cross-entrypoint reversal and idempotent replay', () => {
     const { applyArticleState, undoArticleState } =
       await import('#lib/server/article-state.ts');
     const { applySettingsMutation } = await import('#lib/server/settings.ts');
-    const { hasExplicitHide } = await import('#lib/server/preferences.ts');
+    const { calculateHeuristicScore, hasExplicitHide } =
+      await import('#lib/server/preferences.ts');
     const now = Date.now();
 
     vi.useFakeTimers();
@@ -2450,13 +2451,18 @@ describe('cross-entrypoint reversal and idempotent replay', () => {
       expect(
         hasExplicitHide('pr-two-topics', db, { excludeTrainingReset: true }),
       ).toBe(true);
+      const expectedTwoTopicsScore = calculateHeuristicScore('pr-two-topics', {
+        db,
+        now: now + 3000,
+      });
+      expect(expectedTwoTopicsScore).toBeLessThan(40);
       expect(
         (
           db
             .prepare('SELECT heuristic_score FROM articles WHERE id = ?')
             .get('pr-two-topics') as { heuristic_score: number }
         ).heuristic_score,
-      ).toBe(40);
+      ).toBe(expectedTwoTopicsScore);
 
       // Delta-free retained row remains stamped after restore_pref_*
       const deltaFreeAfterFull = JSON.parse(

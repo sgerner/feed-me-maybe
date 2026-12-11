@@ -1,13 +1,19 @@
 import type { RequestHandler } from './$types';
 import { UNREADABLE_AI_CREDENTIALS_ERROR } from '#lib/server/ai/credentials.ts';
 import {
+  isAbortError,
+  runCoordinatedAiArticle,
+  type AiArticleFlightOutcome,
+} from '#lib/server/ai/flight-coordinator.ts';
+import {
+  observeAiArticleRun,
   processArticle,
-  type ProcessArticleTelemetry,
 } from '#lib/server/ai/processor.ts';
 import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
 import {
+  extractProviderHttpError,
+  isPermanentAiError,
   MAX_RETRY_DELAY_MS,
-  ProviderHttpError,
 } from '#lib/server/ai/provider-error.ts';
 import { redactBoundedSecrets } from '#lib/server/ai/redact.ts';
 import {
@@ -40,28 +46,6 @@ type SummarizeFlightResult =
       retryAt?: number;
     };
 
-const inFlightSummarizations = new Map<
-  string,
-  Promise<SummarizeFlightResult>
->();
-
-function extractProviderHttpError(error: unknown): ProviderHttpError | null {
-  const seen = new Set<unknown>();
-  let current: unknown = error;
-  while (current !== undefined && current !== null && !seen.has(current)) {
-    seen.add(current);
-    if (current instanceof ProviderHttpError) {
-      return current;
-    }
-    if (typeof current === 'object' && 'cause' in current) {
-      current = (current as { cause?: unknown }).cause;
-    } else {
-      break;
-    }
-  }
-  return null;
-}
-
 function sanitizeSummarizeError(error: unknown): string {
   const raw = error instanceof Error ? error.message : String(error ?? '');
   const stripped = raw.replace(/^AI analysis failed for [^:]+:\s*/i, '');
@@ -75,18 +59,47 @@ function sanitizeSummarizeError(error: unknown): string {
 async function runSummarizeFlight(
   articleId: string,
   force: boolean,
+  signal?: AbortSignal,
 ): Promise<SummarizeFlightResult> {
   const db = getDb();
-  const startedRevision = getAiConfigRevision(db);
-  let telemetry: ProcessArticleTelemetry | void;
+  const requestStartedRevision = getAiConfigRevision(db);
+  let observed: AiArticleFlightOutcome;
 
   try {
-    telemetry = await processArticle(articleId, {
-      interactive: true,
-      manual: true,
+    observed = await runCoordinatedAiArticle({
+      articleId,
       force,
+      kind: 'manual',
+      signal,
+      run: async ({ signal: flightSignal, onRequestIdentity }) => {
+        const flightStartedRevision = getAiConfigRevision(db);
+        const runResult = await observeAiArticleRun(() =>
+          processArticle(articleId, {
+            interactive: true,
+            manual: true,
+            force,
+            signal: flightSignal,
+            onRequestIdentity,
+          }),
+        );
+        return {
+          telemetry: runResult.value,
+          entered: runResult.entered,
+          committed: runResult.committed,
+          startedRevision: flightStartedRevision,
+        };
+      },
     });
   } catch (error) {
+    if (signal?.aborted || isAbortError(error)) {
+      return {
+        ok: false,
+        status: 499,
+        error: 'Summarization request was cancelled.',
+        retryable: true,
+      };
+    }
+
     const providerError = extractProviderHttpError(error);
     const failedAt = Date.now();
     let retryAt: number | undefined;
@@ -94,7 +107,7 @@ async function runSummarizeFlight(
     if (
       providerError &&
       [400, 401, 402, 403, 404, 429].includes(providerError.status) &&
-      getAiConfigRevision(db) === startedRevision
+      getAiConfigRevision(db) === requestStartedRevision
     ) {
       retryAt = Math.min(
         Math.max(failedAt + 60_000, providerError.retryAt ?? 0),
@@ -110,7 +123,7 @@ async function runSummarizeFlight(
         : providerError && [401, 402, 403].includes(providerError.status)
           ? 502
           : 502;
-    const retryable = providerError ? !providerError.permanent : true;
+    const retryable = !isPermanentAiError(error);
 
     return {
       ok: false,
@@ -121,6 +134,56 @@ async function runSummarizeFlight(
     };
   }
 
+  if (signal?.aborted || observed.aborted) {
+    return {
+      ok: false,
+      status: 499,
+      error: 'Summarization request was cancelled.',
+      retryable: true,
+    };
+  }
+
+  const currentRevision = getAiConfigRevision(db);
+  if (
+    currentRevision !== observed.startedRevision ||
+    currentRevision !== requestStartedRevision
+  ) {
+    return {
+      ok: false,
+      status: 409,
+      error: 'AI provider configuration changed while summarizing. Try again.',
+      retryable: true,
+    };
+  }
+
+  if (observed.entered && !observed.committed) {
+    const metaRow = db
+      .prepare(
+        'SELECT analysis_status, analysis_error FROM article_ai_metadata WHERE article_id = ?',
+      )
+      .get(articleId) as
+      | { analysis_status: string | null; analysis_error: string | null }
+      | undefined;
+    const rawError =
+      metaRow?.analysis_status !== 'ready'
+        ? metaRow?.analysis_error?.trim() || ''
+        : '';
+    const safeError = rawError
+      ? redactBoundedSecrets(rawError, 2000)
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 500)
+      : 'AI provider did not return a summary for this article.';
+
+    return {
+      ok: false,
+      status: metaRow?.analysis_status === 'skipped' ? 422 : 502,
+      error: safeError,
+      retryable: metaRow?.analysis_status !== 'skipped',
+    };
+  }
+
+  const telemetry = observed.telemetry;
   const aiSummary = readReaderVisibleAiSummary(articleId, db);
   if (aiSummary) {
     return {
@@ -139,15 +202,6 @@ async function runSummarizeFlight(
     .get(articleId) as
     | { analysis_status: string | null; analysis_error: string | null }
     | undefined;
-
-  if (getAiConfigRevision(db) !== startedRevision) {
-    return {
-      ok: false,
-      status: 409,
-      error: 'AI provider configuration changed while summarizing. Try again.',
-      retryable: true,
-    };
-  }
 
   const rawError = metaRow?.analysis_error?.trim() || '';
   const safeError = rawError
@@ -241,17 +295,7 @@ export const POST: RequestHandler = async ({
     );
   }
 
-  let flight = inFlightSummarizations.get(params.id);
-  if (!flight) {
-    flight = runSummarizeFlight(params.id, force).finally(() => {
-      if (inFlightSummarizations.get(params.id) === flight) {
-        inFlightSummarizations.delete(params.id);
-      }
-    });
-    inFlightSummarizations.set(params.id, flight);
-  }
-
-  const outcome = await flight;
+  const outcome = await runSummarizeFlight(params.id, force, request?.signal);
   if (!outcome.ok) {
     return Response.json(
       {

@@ -1747,4 +1747,210 @@ describe('poller scheduling and startup reclaim', () => {
       pruneSpy.mockRestore();
     }
   });
+
+  it('drains only in-flight jobs and skips mid-loop and exit backfills when stopPolling is called mid-batch', async () => {
+    vi.useRealTimers();
+    const originalSecret = process.env.APP_SECRET;
+    process.env.APP_SECRET = 'test-app-secret-which-is-at-least-32-characters';
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const ingester = await import('#lib/server/feed/ingester.ts');
+    const jevMod = await import('#lib/server/ai/jev.ts');
+    const rankingFreshness = await import('#lib/server/ranking-freshness.ts');
+    const { pollFeeds, startPolling, stopPolling } = await import('./poller');
+    const db = getDb();
+    const now = Date.now();
+
+    const creds = encrypt(JSON.stringify({ apiKey: 'test-ai-key' }));
+    db.prepare(
+      'INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'drain-ai-cfg',
+      'test-provider',
+      'test-model',
+      creds.encrypted,
+      creds.nonce,
+      now,
+      now,
+    );
+
+    const insertFeed = db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, fetch_full_text, last_fetch_at, created_at, updated_at) VALUES (?, ?, ?, 1, 1, NULL, ?, ?)',
+    );
+    for (let i = 0; i < 6; i += 1) {
+      insertFeed.run(
+        `feed-drain-${i}`,
+        `https://drain-${i}.example/rss`,
+        `Drain Feed ${i}`,
+        now,
+        now,
+      );
+    }
+
+    let releasePaused!: () => void;
+    const pauseGate = new Promise<void>((resolve) => {
+      releasePaused = resolve;
+    });
+    const startedFeeds: string[] = [];
+
+    const ingestSpy = vi
+      .spyOn(ingester, 'ingestFeed')
+      .mockImplementation(async ({ feedId }) => {
+        startedFeeds.push(feedId);
+        if (startedFeeds.length <= 3) {
+          await pauseGate;
+        }
+        return { success: true, articlesFound: 1, articlesNew: 1 };
+      });
+    const isJevConfiguredSpy = vi
+      .spyOn(jevMod, 'isRankingProviderConfigured')
+      .mockReturnValue(true);
+    const flushRankingSpy = vi.spyOn(
+      rankingFreshness,
+      'flushRankingRefreshQueue',
+    );
+
+    try {
+      startPolling();
+      const cyclePromise = pollFeeds(now);
+
+      await vi.waitFor(() => {
+        expect(startedFeeds).toHaveLength(3);
+      });
+
+      // Seed backfill-eligible article after startup backfill so any post-stop
+      // mid-loop or exit backfill would enqueue crawl/AI/Jev jobs or flush ranking.
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, content, read, saved, fetched_at, created_at, updated_at)
+         VALUES ('drain-backfill-art', 'feed-drain-0', 'https://drain-0.example/post-1', 'Drain Backfill', 'Teaser', '<p>Teaser</p>', 0, 0, ?, ?, ?)`,
+      ).run(now, now, now);
+      flushRankingSpy.mockClear();
+
+      stopPolling();
+      releasePaused();
+
+      const cycle = await cyclePromise;
+      expect(cycle.worker.processed).toBe(3);
+      expect(cycle.worker.completed).toBe(3);
+      expect(startedFeeds).toHaveLength(3);
+
+      const feedJobCounts = db
+        .prepare(
+          "SELECT status, COUNT(*) as count FROM jobs WHERE type = 'feed_fetch' GROUP BY status ORDER BY status ASC",
+        )
+        .all() as Array<{ status: string; count: number }>;
+      expect(feedJobCounts).toEqual([
+        { status: 'completed', count: 3 },
+        { status: 'queued', count: 3 },
+      ]);
+
+      expect(flushRankingSpy).not.toHaveBeenCalled();
+      const backfillJobCount = db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type IN ('article_crawl', 'ai_process', 'jev_process')",
+        )
+        .pluck()
+        .get();
+      expect(backfillJobCount).toBe(0);
+    } finally {
+      releasePaused();
+      ingestSpy.mockRestore();
+      isJevConfiguredSpy.mockRestore();
+      flushRankingSpy.mockRestore();
+      if (originalSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = originalSecret;
+    }
+  });
+
+  it('ignores wakePoller and runDueJobs budget expansion after stopPolling while a poll cycle is draining', async () => {
+    vi.useRealTimers();
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const ingester = await import('#lib/server/feed/ingester.ts');
+    const { enqueueFeedFetch, runDueJobs, wakeActiveWorker } =
+      await import('#lib/server/feed/job-queue.ts');
+    const { pollFeeds, startPolling, stopPolling, wakePoller } =
+      await import('./poller');
+    const db = getDb();
+    const now = Date.now();
+
+    const insertFeed = db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, last_fetch_at, created_at, updated_at) VALUES (?, ?, ?, 1, NULL, ?, ?)',
+    );
+    for (let i = 0; i < 24; i += 1) {
+      insertFeed.run(
+        `feed-wake-drain-${i}`,
+        `https://wake-drain-${i}.example/rss`,
+        `Wake Drain ${i}`,
+        now,
+        now,
+      );
+    }
+
+    let releasePaused!: () => void;
+    const pauseGate = new Promise<void>((resolve) => {
+      releasePaused = resolve;
+    });
+    const startedFeeds: string[] = [];
+
+    const ingestSpy = vi
+      .spyOn(ingester, 'ingestFeed')
+      .mockImplementation(async ({ feedId }) => {
+        startedFeeds.push(feedId);
+        if (startedFeeds.length <= 3) {
+          await pauseGate;
+        }
+        return { success: true, articlesFound: 0, articlesNew: 0 };
+      });
+
+    try {
+      startPolling();
+      const cyclePromise = pollFeeds(now);
+
+      await vi.waitFor(() => {
+        expect(startedFeeds).toHaveLength(3);
+      });
+
+      stopPolling();
+
+      for (let i = 0; i < 4; i += 1) {
+        const lateFeedId = `feed-wake-late-${i}`;
+        insertFeed.run(
+          lateFeedId,
+          `https://wake-late-${i}.example/rss`,
+          `Wake Late ${i}`,
+          now,
+          now,
+        );
+        enqueueFeedFetch(lateFeedId, { now });
+      }
+
+      wakePoller();
+      expect(wakeActiveWorker({ maxJobs: 24 })).toBe(false);
+      const duplicateRunPromise = runDueJobs({ maxJobs: 24 });
+
+      releasePaused();
+      const [cycle, duplicateResult] = await Promise.all([
+        cyclePromise,
+        duplicateRunPromise,
+      ]);
+
+      expect(cycle.worker.processed).toBe(3);
+      expect(cycle.worker.completed).toBe(3);
+      expect(duplicateResult).toEqual(cycle.worker);
+      expect(startedFeeds).toHaveLength(3);
+
+      const feedJobCounts = db
+        .prepare(
+          "SELECT status, COUNT(*) as count FROM jobs WHERE type = 'feed_fetch' GROUP BY status ORDER BY status ASC",
+        )
+        .all() as Array<{ status: string; count: number }>;
+      expect(feedJobCounts).toEqual([
+        { status: 'completed', count: 3 },
+        { status: 'queued', count: 25 },
+      ]);
+    } finally {
+      releasePaused();
+      ingestSpy.mockRestore();
+    }
+  });
 });

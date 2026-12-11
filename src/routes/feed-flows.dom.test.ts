@@ -2556,4 +2556,135 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
       vi.unstubAllGlobals();
     }
   });
+
+  it('shows plain proxy-unavailable copy in feed settings and mounts compact FeedSubscriptionForm in onboarding and Add New Feed modal', async () => {
+    // 1. Feed settings page with proxyAvailable: false shows plain copy without PROXY_BASE_URL
+    pageState.page.url = new URL('http://localhost/feeds/feed-1');
+    mounted = mount(FeedDetailPage, {
+      target: env.container,
+      props: {
+        data: {
+          articles: [],
+          feed: {
+            id: 'feed-1',
+            url: 'https://example.com/rss.xml',
+            title: 'Example Stream',
+            category: 'Tech',
+            enabled: true,
+            error_count: 0,
+            use_proxy: 0,
+            fetch_full_text: 0,
+            css_selector: '',
+          },
+          feedId: 'feed-1',
+          page: 1,
+          totalPages: 1,
+          proxyAvailable: false,
+        },
+      },
+    });
+    flushSync();
+
+    const settingsBtn = env.container.querySelector(
+      'button[aria-label="Settings"]',
+    ) as HTMLButtonElement;
+    settingsBtn.click();
+    flushSync();
+
+    expect(env.container.textContent).toContain(
+      'Proxy fetching is not enabled on this server.',
+    );
+    expect(env.container.textContent).not.toContain('PROXY_BASE_URL');
+
+    await unmount(mounted);
+    mounted = null;
+
+    // 2. Onboarding Step 1 mounts compact FeedSubscriptionForm with collapsed Advanced options and collapsed Import from URL
+    pageState.page.url = new URL('http://localhost/onboarding');
+    pageState.page.data = {
+      userId: 'admin',
+      feedCategories: ['Tech'],
+      proxyAvailable: false,
+    };
+    mounted = mount(OnboardingPage, {
+      target: env.container,
+    });
+    flushSync();
+
+    const onboardingAdvancedToggle = env.document.getElementById(
+      'onboarding-feed-advanced-toggle',
+    ) as HTMLButtonElement;
+    expect(onboardingAdvancedToggle).toBeTruthy();
+    expect(onboardingAdvancedToggle.getAttribute('aria-expanded')).toBe(
+      'false',
+    );
+    expect(env.document.getElementById('onboarding-feed-title')).toBeNull();
+    expect(
+      env.document.getElementById('onboarding-remote-opml-url'),
+    ).toBeNull();
+    expect(env.container.textContent).not.toContain('PROXY_BASE_URL');
+
+    await unmount(mounted);
+    mounted = null;
+
+    // 3. Add New Feed modal mounts compact FeedSubscriptionForm with collapsed Advanced options
+    const originalEventSource = globalThis.EventSource;
+    if (typeof globalThis.EventSource === 'undefined') {
+      (globalThis as unknown as Record<string, unknown>).EventSource = class {
+        addEventListener() {}
+        removeEventListener() {}
+        close() {}
+      };
+    }
+    try {
+      let openAddFeed: (() => void) | undefined;
+      const children = createRawSnippet(() => ({
+        render: () => '<div>Reader</div>',
+        setup: () => {
+          openAddFeed = getContext<() => void>('openAddFeed');
+        },
+      }));
+
+      pageState.page.url = new URL('http://localhost/');
+      mounted = mount(Layout, {
+        target: env.container,
+        props: {
+          children,
+          data: {
+            sessionId: 'sess-1',
+            userId: 'admin',
+            feeds: [],
+            pinnedSearches: [],
+            totalFeeds: 0,
+            pausedFeeds: 0,
+            feedCategories: ['Tech'],
+            proxyAvailable: false,
+            globalSettings: {
+              articleOpenMode: 'app',
+              hideOnOpen: false,
+            },
+          },
+        },
+      });
+      flushSync();
+
+      openAddFeed!();
+      flushSync();
+      env.flushRaf();
+
+      const modalAdvancedToggle = env.document.getElementById(
+        'modal-feed-advanced-toggle',
+      ) as HTMLButtonElement;
+      expect(modalAdvancedToggle).toBeTruthy();
+      expect(modalAdvancedToggle.getAttribute('aria-expanded')).toBe('false');
+      expect(env.document.getElementById('modal-feed-title')).toBeNull();
+      expect(env.container.textContent).not.toContain('PROXY_BASE_URL');
+    } finally {
+      if (originalEventSource === undefined) {
+        delete (globalThis as unknown as Record<string, unknown>).EventSource;
+      } else {
+        globalThis.EventSource = originalEventSource;
+      }
+    }
+  });
 });

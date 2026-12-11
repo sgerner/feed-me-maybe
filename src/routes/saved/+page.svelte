@@ -29,6 +29,7 @@
     OFFLINE_ARTICLES_CHANGED_EVENT,
     reconcileArticlesWithOfflineState,
     refreshOfflineArticleBodies,
+    SAVED_FEED_TOKEN_CALLOUT_DISMISSED_STORAGE_KEY,
     shouldIgnoreStaleOfflineFallback,
     type OfflineArticle,
     waitForInFlightOnlineSaves,
@@ -325,11 +326,54 @@
     resetSnapshotState();
   });
 
+  function readFeedTokenCalloutDismissed(): boolean {
+    if (typeof window === 'undefined' || typeof localStorage === 'undefined') {
+      return false;
+    }
+    try {
+      return (
+        localStorage.getItem(SAVED_FEED_TOKEN_CALLOUT_DISMISSED_STORAGE_KEY) ===
+        '1'
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  function writeFeedTokenCalloutDismissed(): void {
+    if (typeof window === 'undefined' || typeof localStorage === 'undefined') {
+      return;
+    }
+    try {
+      localStorage.setItem(SAVED_FEED_TOKEN_CALLOUT_DISMISSED_STORAGE_KEY, '1');
+    } catch {
+      // Ignore restricted localStorage errors.
+    }
+  }
+
+  function clearFeedTokenCalloutDismissed(): void {
+    if (typeof window === 'undefined' || typeof localStorage === 'undefined') {
+      return;
+    }
+    try {
+      localStorage.removeItem(SAVED_FEED_TOKEN_CALLOUT_DISMISSED_STORAGE_KEY);
+    } catch {
+      // Ignore restricted localStorage errors.
+    }
+  }
+
+  function dismissFeedTokenCallout(): void {
+    feedTokenCalloutDismissed = true;
+    writeFeedTokenCalloutDismissed();
+  }
+
   $effect(() =>
     subscribePrivateDataCleared(() => {
       privateDataCleared = true;
       resetSnapshotState({ clearLastLoaded: true });
       cachedFeedToken = '';
+      feedTokenCalloutDismissed = false;
+      clearFeedTokenCalloutDismissed();
     }),
   );
 
@@ -339,11 +383,12 @@
 
   let cachedFeedToken = $state(readSessionFeedToken());
   let copiedSavedFeed = $state(false);
-  let feedTokenCalloutDismissed = $state(false);
+  let feedTokenCalloutDismissed = $state(readFeedTokenCalloutDismissed());
 
   $effect(() => {
     if (typeof window === 'undefined') return;
     cachedFeedToken = readSessionFeedToken();
+    feedTokenCalloutDismissed = readFeedTokenCalloutDismissed();
   });
 
   const savedFeedTokensHref = $derived(
@@ -356,7 +401,7 @@
   );
 
   const savedFeedUrl = $derived(
-    cachedFeedToken
+    cachedFeedToken && !currentInProgressOnly
       ? buildSyndicationUrl(page.url.origin, {
           stream: 'saved',
           format: 'rss',
@@ -374,6 +419,12 @@
         : currentSort === 'ranked'
           ? 'Ranked'
           : null;
+    if (currentInProgressOnly) {
+      if (sortLabel) {
+        return `External RSS feeds export all saved articles (In progress is a local filter). Open the builder with ${sortLabel} sort pre-filled.`;
+      }
+      return 'External RSS feeds export all saved articles (In progress is a local filter). Dismissing hides this notice.';
+    }
     if (currentUnreadOnly && sortLabel) {
       return `External RSS readers need a feed token. Open the builder with Unread and ${sortLabel} filters pre-filled.`;
     }
@@ -507,8 +558,7 @@
           savedOnly: true,
           unreadOnly: unreadFiltered,
           inProgressOnly: inProgressFiltered,
-          includeRetainedSaved:
-            currentPage === 1 && !unreadFiltered && !inProgressFiltered,
+          includeRetainedSaved: currentPage === 1 && !unreadFiltered,
           isFullSavedSnapshot: isFullSinglePage || hasFullSavedIdList,
           ...(hasFullSavedIdList
             ? { savedArticleIds: currentSavedArticleIds }
@@ -683,7 +733,9 @@
           <path d="M6 11a7 7 0 0 1 7 7" />
           <circle cx="5" cy="18" r="1" />
         </svg>
-        <span>Get feed URL</span>
+        <span>
+          {currentInProgressOnly ? 'All saved feed URL' : 'Get feed URL'}
+        </span>
       </a>
       {#if savedFeedUrl}
         <button
@@ -744,7 +796,7 @@
     <section
       aria-label="Feed token notice"
       data-saved-feed-token-callout
-      class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-white/10 border-l-2 border-l-warning-400/80 bg-white/[0.035] px-3.5 py-2.5 backdrop-blur-md"
+      class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-white/10 bg-white/[0.03] px-3.5 py-2.5 backdrop-blur-md"
     >
       <div class="flex min-w-0 items-center gap-2.5">
         <svg
@@ -757,28 +809,26 @@
           stroke-width="1.75"
           stroke-linecap="round"
           stroke-linejoin="round"
-          class="shrink-0 text-warning-400"
+          class="shrink-0 text-surface-400"
           aria-hidden="true"
         >
-          <path
-            d="M15.75 5.25a3 3 0 0 1 3 3m3 0a6 6 0 0 1-7.029 5.912c-.563-.097-1.159.026-1.563.43L10.5 17.25H8.25v2.25H6v2.25H2.25v-2.818c0-.597.237-1.17.659-1.591l6.499-6.499c.404-.404.527-1 .43-1.563A6 6 0 1 1 21.75 8.25z"
-          />
+          <circle cx="12" cy="12" r="10" />
+          <path d="M12 16v-4" />
+          <path d="M12 8h.01" />
         </svg>
         <p class="text-xs text-surface-200">{savedFeedCalloutText}</p>
       </div>
       <div class="flex shrink-0 items-center gap-2">
         <a
           href={savedFeedTokensHref}
-          class="btn preset-filled-primary-500 h-8 px-3 text-xs no-underline"
+          class="btn preset-tonal h-8 px-3 text-xs no-underline"
         >
           Open Feed URL Builder
         </a>
         <button
           type="button"
           class="btn preset-tonal h-8 px-2.5 text-xs"
-          onclick={() => {
-            feedTokenCalloutDismissed = true;
-          }}
+          onclick={dismissFeedTokenCallout}
         >
           Dismiss
         </button>

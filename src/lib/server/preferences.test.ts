@@ -1550,7 +1550,7 @@ describe('preference learning model', () => {
     db.prepare(
       `INSERT INTO article_state_history
         (id, operation_id, idempotency_key, article_id, action, before_state, after_state, created_at, undone_at)
-       VALUES ('ash-bp-1', 'op-bp-1', 'idem-bp-1', 'bp-restored-history', 'restore', '{}', '{}', ?, NULL)`,
+       VALUES ('ash-bp-1', 'op-bp-1', 'idem-bp-1', 'bp-restored-history', 'restore', '{"hidden":true}', '{"hidden":false}', ?, NULL)`,
     ).run(now);
 
     const hiddenIds = applyPreferenceModelToArticles(
@@ -1628,5 +1628,108 @@ describe('preference learning model', () => {
       expect(feature.id.length).toBeGreaterThan(0);
       expect(feature.contribution).toBeLessThan(0);
     }
+  });
+
+  it('ignores no-op unhide history rows when checking auto-hide exemptions', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState } = await import('./article-state');
+    const {
+      applyPreferenceModelToArticles,
+      isArticleExemptFromAutoHide,
+      updatePreferenceMemoryFromInteractions,
+    } = await import('./preferences');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-noop-unhide',
+      'https://example.com/noop-unhide.xml',
+      'No-Op Unhide Feed',
+      now,
+      now,
+    );
+
+    const insArt = db.prepare(
+      `INSERT OR REPLACE INTO articles
+        (id, feed_id, url, title, summary, categories, read, saved, hidden, thumbs_up, heuristic_score, fetched_at, created_at, updated_at)
+       VALUES (?, 'feed-noop-unhide', ?, ?, 'Sponsored sweepstakes giveaway', '["sweepstakes_spam","casino_promo"]', 0, 0, ?, 0, 50, ?, ?, ?)`,
+    );
+
+    insArt.run(
+      'nu-train',
+      'https://example.com/nu-train',
+      'Sweepstakes Giveaway Promo',
+      0,
+      now,
+      now,
+      now,
+    );
+    updatePreferenceMemoryFromInteractions(
+      Array.from({ length: 4 }, () => ({
+        articleId: 'nu-train',
+        type: 'thumbs_down' as const,
+      })),
+    );
+
+    insArt.run(
+      'nu-already-visible',
+      'https://example.com/nu-already-visible',
+      'Sweepstakes Giveaway Visible',
+      0,
+      now,
+      now,
+      now,
+    );
+    insArt.run(
+      'nu-really-hidden',
+      'https://example.com/nu-really-hidden',
+      'Sweepstakes Giveaway Hidden',
+      1,
+      now,
+      now,
+      now,
+    );
+
+    const noopResult = applyArticleState({
+      articleIds: ['nu-already-visible'],
+      action: 'unhide',
+      idempotencyKey: 'idem-nu-noop-1',
+    });
+    expect(noopResult.changes).toHaveLength(1);
+    expect(noopResult.changes[0].changed).toBe(false);
+
+    // Idempotency replay row is preserved with identical before_state and after_state
+    const noopHistory = db
+      .prepare(
+        `SELECT before_state, after_state
+         FROM article_state_history
+         WHERE article_id = ? AND action = 'unhide' AND undone_at IS NULL`,
+      )
+      .get('nu-already-visible') as
+      { before_state: string; after_state: string } | undefined;
+    expect(noopHistory).toBeDefined();
+    expect(noopHistory!.before_state).toBe(noopHistory!.after_state);
+
+    // No-op unhide does not exempt the article from future auto-hides
+    expect(isArticleExemptFromAutoHide('nu-already-visible', db)).toBe(false);
+
+    // Real unhide on a hidden article still exempts it
+    const realResult = applyArticleState({
+      articleIds: ['nu-really-hidden'],
+      action: 'unhide',
+      idempotencyKey: 'idem-nu-real-1',
+    });
+    expect(realResult.changes).toHaveLength(1);
+    expect(realResult.changes[0].changed).toBe(true);
+    expect(isArticleExemptFromAutoHide('nu-really-hidden', db)).toBe(true);
+
+    // Batched preference evaluation also respects the no-op vs real unhide distinction
+    const hiddenIds = applyPreferenceModelToArticles(
+      ['nu-already-visible', 'nu-really-hidden'],
+      { db, now },
+    );
+    expect([...hiddenIds]).toEqual(['nu-already-visible']);
   });
 });

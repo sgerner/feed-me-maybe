@@ -1,4 +1,5 @@
 import { getDb } from '#lib/server/db/index.ts';
+import { resetAiCapabilityFallbackCache } from './client.ts';
 
 export const AI_CONFIG_REVISION_SETTING = 'ai_config_revision';
 
@@ -91,5 +92,7 @@ export function advanceAiConfigRevision(
     return getAiConfigRevision(db);
   });
 
-  return tx();
+  const nextRevision = tx();
+  resetAiCapabilityFallbackCache();
+  return nextRevision;
 }
