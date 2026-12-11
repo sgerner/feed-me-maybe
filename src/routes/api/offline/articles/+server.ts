@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { error } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import type { WeeklyDigestResult } from '#lib/digest-types.ts';
@@ -553,32 +554,52 @@ export const GET: RequestHandler = async ({ locals, request, url }) => {
   const serverStateAt = getServerStateWatermark();
   const stateAnchorPresent = verifyClientStateAnchor(clientAnchor, db);
 
+  const snapshot = {
+    articles: articles.map((row) =>
+      normalizeOfflineArticleRow(row, attributionByArticleId),
+    ),
+    savedArticles: savedArticles.map((row) =>
+      normalizeOfflineArticleRow(row, attributionByArticleId),
+    ),
+    savedArticleIds,
+    historyArticles: historyArticles.map((row) =>
+      normalizeOfflineArticleRow(row, attributionByArticleId),
+    ),
+    digests,
+    recoveryArticles: recoveryArticles.map((row) =>
+      normalizeOfflineArticleRow(row, attributionByArticleId),
+    ),
+    serverStateAt,
+    serverRevision,
+    stateLineageId: stateSnapshot.stateLineageId,
+    stateHistoryAnchor: stateSnapshot.historyAnchor,
+  };
+  // The capture timestamp and the client's anchor check are request metadata.
+  // Hash the returned rows, including both scores, without repeating any query.
+  const etag = `W/"${createHash('sha256')
+    .update(JSON.stringify(snapshot))
+    .digest('hex')}"`;
+  const headers = { ...NO_STORE_HEADERS, ETag: etag };
+  const candidates = request?.headers.get('if-none-match')?.split(',') ?? [];
+  if (
+    stateAnchorPresent !== false &&
+    candidates.some((tag) => {
+      const candidate = tag.trim();
+      return (
+        candidate === '*' || candidate.replace(/^W\//, '') === etag.slice(2)
+      );
+    })
+  ) {
+    return new Response(null, { status: 304, headers });
+  }
+
   return Response.json(
     {
-      articles: articles.map((row) =>
-        normalizeOfflineArticleRow(row, attributionByArticleId),
-      ),
-      savedArticles: savedArticles.map((row) =>
-        normalizeOfflineArticleRow(row, attributionByArticleId),
-      ),
-      savedArticleIds,
-      historyArticles: historyArticles.map((row) =>
-        normalizeOfflineArticleRow(row, attributionByArticleId),
-      ),
-      digests,
-      recoveryArticles: recoveryArticles.map((row) =>
-        normalizeOfflineArticleRow(row, attributionByArticleId),
-      ),
+      ...snapshot,
       snapshotAt,
-      serverStateAt,
-      serverRevision,
-      stateLineageId: stateSnapshot.stateLineageId,
-      stateHistoryAnchor: stateSnapshot.historyAnchor,
       ...(stateAnchorPresent !== undefined ? { stateAnchorPresent } : {}),
     },
-    {
-      headers: NO_STORE_HEADERS,
-    },
+    { headers },
   );
 };
 

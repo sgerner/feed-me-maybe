@@ -3292,19 +3292,19 @@ describe('offline article cache', () => {
       expect.arrayContaining(['newer-unread', 'newer-saved']),
     );
 
-    // Start an in-flight /api/offline/articles refresh before logout, then clear private data before it settles
-    let resolveResponse!: (value: Response) => void;
-    const delayedFetch = vi.fn<typeof fetch>(
-      () =>
-        new Promise<Response>((resolve) => {
-          resolveResponse = resolve;
-        }),
-    );
+    // Wait until the request is in flight before signing out.
+    const requestStarted = Promise.withResolvers<void>();
+    const pendingResponse = Promise.withResolvers<Response>();
+    const delayedFetch = vi.fn<typeof fetch>(() => {
+      requestStarted.resolve();
+      return pendingResponse.promise;
+    });
 
     const refreshPromise = refreshOfflineArticleBodies('reader', delayedFetch);
+    await requestStarted.promise;
     await clearOfflinePrivateData();
 
-    resolveResponse(
+    pendingResponse.resolve(
       Response.json({
         snapshotAt: 1_700_000_200_000,
         articles: [
