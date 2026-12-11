@@ -70,6 +70,8 @@ vi.mock('#lib/feeds.ts', async (importOriginal) => {
       globalThis.__feedsPageTestMocks?.retryFailedCrawls(...args),
     syncFeed: (...args: unknown[]) =>
       globalThis.__feedsPageTestMocks?.syncFeed(...args),
+    syncFeeds: (...args: unknown[]) =>
+      globalThis.__feedsPageTestMocks?.syncFeeds(...args),
   };
 });
 
@@ -181,6 +183,7 @@ type FeedsPageMocks = {
   cancelFeedSync: Mock<(...args: any[]) => any>;
   retryFailedCrawls: Mock<(...args: any[]) => any>;
   syncFeed: Mock<(...args: any[]) => any>;
+  syncFeeds: Mock<(...args: any[]) => any>;
   getCachedArticles: Mock<(...args: any[]) => any>;
   getCachedLayoutFeedSummary: Mock<(...args: any[]) => any>;
   hasSyntheticOfflineFallback: typeof hasSyntheticOfflineFallback;
@@ -620,6 +623,7 @@ describe('feeds page batch delete alertdialog accessibility', () => {
       cancelFeedSync: vi.fn(),
       retryFailedCrawls: vi.fn().mockResolvedValue(true),
       syncFeed: vi.fn().mockResolvedValue('synced'),
+      syncFeeds: vi.fn().mockResolvedValue(true),
       getCachedArticles: vi.fn().mockResolvedValue([]),
       getCachedLayoutFeedSummary: vi.fn().mockResolvedValue(null),
       hasSyntheticOfflineFallback,
@@ -1944,6 +1948,10 @@ describe('feeds page batch delete alertdialog accessibility', () => {
     ungroupBtn.click();
     await flushUi();
 
+    const confirmUngroupBtn = findButtonByText(target, 'Confirm ungroup');
+    confirmUngroupBtn.click();
+    await flushUi();
+
     expect(mocks.syncOfflineFeedAction).toHaveBeenLastCalledWith(
       'reader-scope',
       ['feed-1', 'feed-2'],
@@ -2107,6 +2115,10 @@ describe('feeds page batch delete alertdialog accessibility', () => {
     ) as HTMLButtonElement;
     ungroupBtn.focus();
     ungroupBtn.click();
+    await flushUi();
+
+    expect(document.querySelector('[role="alertdialog"]')).not.toBeNull();
+    findButtonByText(document, 'Confirm ungroup').click();
     await flushUi();
 
     expect(mocks.fetchWithCsrf).not.toHaveBeenCalled();
@@ -3577,5 +3589,381 @@ describe('feeds page batch delete alertdialog accessibility', () => {
         get: () => originalOnLine,
       });
     }
+  });
+
+  it('always opens FeedConfirmDialog for Ungroup with total and hidden feed counts, cancels cleanly, and restores focus', async () => {
+    const target = mountFeedsPage(
+      sampleFeeds([
+        {
+          id: 'tech-1',
+          url: 'https://tech1.example/rss',
+          title: 'Daring Fireball',
+          category: 'Tech',
+          enabled: 0,
+        },
+        {
+          id: 'tech-2',
+          url: 'https://tech2.example/rss',
+          title: 'Lobsters',
+          category: 'Tech',
+          enabled: 0,
+        },
+        {
+          id: 'tech-3',
+          url: 'https://tech3.example/rss',
+          title: 'LWN',
+          category: 'Tech',
+          enabled: 1,
+        },
+        {
+          id: 'tech-4',
+          url: 'https://tech4.example/rss',
+          title: 'Ars Technica',
+          category: 'Tech',
+          enabled: 1,
+        },
+      ]),
+    );
+
+    // Unfiltered: Ungroup still opens FeedConfirmDialog even with no saved searches
+    const ungroupBtn = document.getElementById(
+      'feed-group-ungroup-btn-Tech',
+    ) as HTMLButtonElement;
+    ungroupBtn.focus();
+    ungroupBtn.click();
+    await flushUi();
+
+    expect(mocks.fetchWithCsrf).not.toHaveBeenCalled();
+    const unfilteredDialog = target.querySelector(
+      '[role="alertdialog"]',
+    ) as HTMLElement;
+    expect(unfilteredDialog).not.toBeNull();
+    expect(unfilteredDialog.textContent).toContain('Confirm ungrouping Tech');
+    expect(unfilteredDialog.textContent).toContain(
+      'Ungrouping Tech moves all 4 feeds in this category to Unsorted.',
+    );
+
+    // Cancel sends no request and restores focus to Ungroup button
+    findButtonByText(unfilteredDialog, 'Cancel').click();
+    await flushUi();
+    expect(target.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(mocks.fetchWithCsrf).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(ungroupBtn);
+
+    // Filter to Paused (2 of 4 visible -> 2 hidden)
+    findButtonByText(target, 'Paused (2)').click();
+    await flushUi();
+
+    const filteredUngroupBtn = document.getElementById(
+      'feed-group-ungroup-btn-Tech',
+    ) as HTMLButtonElement;
+    filteredUngroupBtn.focus();
+    filteredUngroupBtn.click();
+    await flushUi();
+
+    expect(mocks.fetchWithCsrf).not.toHaveBeenCalled();
+    const filteredDialog = target.querySelector(
+      '[role="alertdialog"]',
+    ) as HTMLElement;
+    expect(filteredDialog).not.toBeNull();
+    expect(filteredDialog.textContent).toContain(
+      'Ungrouping Tech moves all 4 feeds in this category to Unsorted, including 2 feeds hidden by your current filter.',
+    );
+
+    findButtonByText(filteredDialog, 'Cancel').click();
+    await flushUi();
+    expect(target.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(mocks.fetchWithCsrf).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(filteredUngroupBtn);
+  });
+
+  it('visually separates Select shown from Rename and warning-styled Ungroup across category and flat sorts when filtered', async () => {
+    const target = mountFeedsPage(
+      sampleFeeds([
+        {
+          id: 'tech-1',
+          url: 'https://tech1.example/rss',
+          title: 'Paused Tech',
+          category: 'Tech',
+          enabled: 0,
+        },
+        {
+          id: 'tech-2',
+          url: 'https://tech2.example/rss',
+          title: 'Active Tech',
+          category: 'Tech',
+          enabled: 1,
+        },
+      ]),
+    );
+
+    // Unfiltered category sort shows Select all
+    const techSectionUnfiltered = target.querySelector(
+      '[data-feed-category-section="Tech"]',
+    ) as HTMLElement;
+    expect(
+      techSectionUnfiltered.querySelector('[aria-label="Select all in Tech"]'),
+    ).not.toBeNull();
+    const ungroupBtn = document.getElementById(
+      'feed-group-ungroup-btn-Tech',
+    ) as HTMLButtonElement;
+    expect(ungroupBtn.className).toContain('preset-tonal-warning');
+    expect(
+      techSectionUnfiltered.querySelector('[data-category-action-divider]'),
+    ).not.toBeNull();
+
+    // Filter to Paused -> category header switches to Select shown / Deselect shown
+    findButtonByText(target, 'Paused (1)').click();
+    await flushUi();
+
+    const techSectionFiltered = target.querySelector(
+      '[data-feed-category-section="Tech"]',
+    ) as HTMLElement;
+    const selectShownCatBtn = techSectionFiltered.querySelector(
+      '[aria-label="Select shown in Tech"]',
+    ) as HTMLButtonElement;
+    expect(selectShownCatBtn).not.toBeNull();
+    expect(selectShownCatBtn.textContent?.trim()).toBe('Select shown');
+    expect(
+      techSectionFiltered.querySelector('[data-category-action-divider]'),
+    ).not.toBeNull();
+
+    // Selecting toggles label to Deselect shown
+    selectShownCatBtn.click();
+    await flushUi();
+    expect(
+      techSectionFiltered.querySelector(
+        '[aria-label="Deselect shown in Tech"]',
+      ),
+    ).not.toBeNull();
+
+    // Switch to flat sort (Errors) -> same separation and Select/Deselect shown label
+    findButtonByText(target, 'Errors').click();
+    await flushUi();
+
+    const flatCategories = target.querySelector(
+      'section[aria-label="Categories"]',
+    ) as HTMLElement;
+    expect(
+      flatCategories.querySelector('[aria-label="Deselect shown in Tech"]'),
+    ).not.toBeNull();
+    expect(
+      flatCategories.querySelector('[data-category-action-divider]'),
+    ).not.toBeNull();
+    const flatUngroupBtn = flatCategories.querySelector(
+      '[aria-label="Ungroup Tech"]',
+    ) as HTMLButtonElement;
+    expect(flatUngroupBtn.className).toContain('preset-tonal-warning');
+  });
+
+  it('prunes hidden selections on query and statusFilter changes, resets batch delete confirmation, and notifies via info toast', async () => {
+    const target = mountFeedsPage(
+      sampleFeeds([
+        {
+          id: 'feed-a',
+          url: 'https://a.example/rss',
+          title: 'Alpha Paused',
+          category: 'Tech',
+          enabled: 0,
+        },
+        {
+          id: 'feed-b',
+          url: 'https://b.example/rss',
+          title: 'Beta Active',
+          category: 'Tech',
+          enabled: 1,
+        },
+        {
+          id: 'feed-c',
+          url: 'https://c.example/rss',
+          title: 'Gamma Active',
+          category: 'News',
+          enabled: 1,
+        },
+      ]),
+    );
+
+    // Select all 3 feeds and open batch delete confirmation
+    findButtonByText(target, 'Select shown').click();
+    await flushUi();
+    findButtonByText(target, 'Delete').click();
+    await flushUi();
+    expect(target.querySelector('[role="alertdialog"]')).not.toBeNull();
+
+    // Switch status filter to Paused -> drops 2 active feeds, resets delete dialog, shows info toast
+    findButtonByText(target, 'Paused (1)').click();
+    await flushUi();
+
+    expect(target.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(mocks.addToast).toHaveBeenLastCalledWith(
+      'Cleared 2 hidden selections',
+      'info',
+    );
+    const bulkRegion = target.querySelector(
+      '[aria-label="Bulk feed actions"]',
+    ) as HTMLElement;
+    expect(bulkRegion.textContent?.replace(/\s+/g, ' ')).toContain(
+      '1 feed selected',
+    );
+
+    // Subsequent bulk action only sends visible selected feed ID
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ updated: 1 }),
+    });
+    findButtonByText(bulkRegion, 'Clear category').click();
+    await flushUi();
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledWith(
+      '/api/feeds/batch',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          feedIds: ['feed-a'],
+          action: 'set_category',
+          category: '',
+        }),
+      }),
+    );
+
+    // Reset to All, select all 3 again, and narrow via search query
+    findButtonByText(target, 'All (3)').click();
+    await flushUi();
+    findButtonByText(target, 'Select shown').click();
+    await flushUi();
+
+    const searchInput = target.querySelector(
+      'input[placeholder="Search feeds"]',
+    ) as HTMLInputElement;
+    setInputValue(searchInput, 'Gamma');
+    await flushUi();
+
+    expect(mocks.addToast).toHaveBeenLastCalledWith(
+      'Cleared 2 hidden selections',
+      'info',
+    );
+    expect(
+      target
+        .querySelector('[aria-label="Bulk feed actions"]')
+        ?.textContent?.replace(/\s+/g, ' '),
+    ).toContain('1 feed selected');
+  });
+
+  it('disables Set category when batchCategory is empty and exposes a separate Clear category action guarded by categorized selections', async () => {
+    const target = mountFeedsPage(
+      sampleFeeds([
+        {
+          id: 'feed-unsorted',
+          url: 'https://unsorted.example/rss',
+          title: 'Unsorted Feed',
+          category: null,
+          enabled: 1,
+        },
+        {
+          id: 'feed-tech',
+          url: 'https://tech.example/rss',
+          title: 'Tech Feed',
+          category: 'Tech',
+          enabled: 1,
+        },
+      ]),
+    );
+
+    // Select only the uncategorized feed
+    const unsortedCheckbox = target.querySelector(
+      'input[aria-label="Select Unsorted Feed"]',
+    ) as HTMLInputElement;
+    toggleCheckbox(unsortedCheckbox, true);
+    await flushUi();
+
+    const bulkRegion = target.querySelector(
+      '[aria-label="Bulk feed actions"]',
+    ) as HTMLElement;
+    const categoryInput = bulkRegion.querySelector(
+      'input[aria-label="Category for selected feeds"]',
+    ) as HTMLInputElement;
+    expect(categoryInput.getAttribute('placeholder')).toBe('Category name');
+
+    const setCategoryBtn = findButtonByText(bulkRegion, 'Set category');
+    const clearCategoryBtn = findButtonByText(bulkRegion, 'Clear category');
+    expect(setCategoryBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(clearCategoryBtn.getAttribute('aria-disabled')).toBe('true');
+
+    // Clicking Set category, pressing Enter with empty/whitespace input, or clicking disabled Clear category makes no request
+    setCategoryBtn.click();
+    dispatchEnterSubmit(categoryInput);
+    setInputValue(categoryInput, '   ');
+    await flushUi();
+    expect(setCategoryBtn.getAttribute('aria-disabled')).toBe('true');
+    setCategoryBtn.click();
+    dispatchEnterSubmit(categoryInput);
+    clearCategoryBtn.click();
+    await flushUi();
+    expect(mocks.fetchWithCsrf).not.toHaveBeenCalled();
+
+    // Now also select the categorized feed -> Clear category becomes enabled
+    const techCheckbox = target.querySelector(
+      'input[aria-label="Select Tech Feed"]',
+    ) as HTMLInputElement;
+    toggleCheckbox(techCheckbox, true);
+    await flushUi();
+
+    expect(clearCategoryBtn.getAttribute('aria-disabled')).toBe('false');
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ updated: 2 }),
+    });
+    clearCategoryBtn.click();
+    await flushUi();
+
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledWith(
+      '/api/feeds/batch',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          feedIds: ['feed-unsorted', 'feed-tech'],
+          action: 'set_category',
+          category: '',
+        }),
+      }),
+    );
+  });
+
+  it('triggers global feed refresh via Refresh all button in header, guards double-clicks, and refreshes on success', async () => {
+    let resolveSync!: (ok: boolean) => void;
+    mocks.syncFeeds.mockImplementationOnce(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveSync = resolve;
+        }),
+    );
+
+    const target = mountFeedsPage();
+    const refreshBtn = findButtonByText(target, 'Refresh all');
+    refreshBtn.focus();
+    refreshBtn.click();
+    await flushUi();
+
+    expect(mocks.syncFeeds).toHaveBeenCalledTimes(1);
+    expect(refreshBtn.getAttribute('aria-busy')).toBe('true');
+    expect(refreshBtn.getAttribute('aria-disabled')).toBe('true');
+
+    // Second click while in flight is ignored
+    refreshBtn.click();
+    await flushUi();
+    expect(mocks.syncFeeds).toHaveBeenCalledTimes(1);
+
+    resolveSync(true);
+    await flushUi();
+
+    expect(refreshBtn.getAttribute('aria-disabled')).toBe('false');
+    expect(mocks.refreshAll).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(refreshBtn);
+
+    // Failed or offline syncFeeds returning false skips refreshAll
+    mocks.syncFeeds.mockResolvedValueOnce(false);
+    refreshBtn.click();
+    await flushUi();
+    expect(mocks.syncFeeds).toHaveBeenCalledTimes(2);
+    expect(mocks.refreshAll).toHaveBeenCalledTimes(1);
   });
 });

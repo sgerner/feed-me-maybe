@@ -733,6 +733,42 @@ export function resetPendingMutations(
   );
 }
 
+export function isRecoverableStrandedReadingCheckpoint(
+  mutation: OfflineMutation,
+): boolean {
+  return (
+    mutation.type === 'reading_checkpoint' &&
+    mutation.state === 'blocked' &&
+    mutation.blockedStatus === 400 &&
+    !mutation.recoveredCheckpoint400 &&
+    Boolean(mutation.checkpoint) &&
+    typeof mutation.checkpoint?.ratio === 'number' &&
+    Number.isFinite(mutation.checkpoint.ratio) &&
+    mutation.checkpoint.ratio >= 0 &&
+    mutation.checkpoint.ratio <= 1
+  );
+}
+
+export function requeueStrandedReadingCheckpoints(
+  mutations: OfflineMutation[],
+  now = Date.now(),
+): OfflineMutation[] {
+  return mutations.map((mutation) =>
+    isRecoverableStrandedReadingCheckpoint(mutation)
+      ? {
+          ...mutation,
+          attempts: 0,
+          nextAttemptAt: now,
+          state: 'pending',
+          processingAt: undefined,
+          lastError: undefined,
+          blockedStatus: undefined,
+          recoveredCheckpoint400: true,
+        }
+      : mutation,
+  );
+}
+
 export function requeueUnauthorizedMutations(
   mutations: OfflineMutation[],
   now = Date.now(),
@@ -1165,7 +1201,11 @@ export async function enqueueOfflineMutations(
             }
           }
           const cachedArticleMutations = normalizedInputs.map(
-            ({ articleId, type, hideOnOpen, articleSnapshot, checkpoint }) => {
+            (
+              { articleId, type, hideOnOpen, articleSnapshot, checkpoint },
+              index,
+            ) => {
+              const outboxSequence = batchBuilt[index]?.sequence;
               if (type === 'boost') {
                 activeBoostArticleIds.add(articleId);
                 return {
@@ -1173,6 +1213,7 @@ export async function enqueueOfflineMutations(
                   type,
                   hideOnOpen,
                   fallbackArticle: articleSnapshot,
+                  ...(outboxSequence !== undefined ? { outboxSequence } : {}),
                 };
               }
               const supersededBoost =
@@ -1194,6 +1235,7 @@ export async function enqueueOfflineMutations(
                 checkpoint,
                 fallbackArticle: articleSnapshot,
                 ...(supersededBoost ? { restorePreBoost: true } : {}),
+                ...(outboxSequence !== undefined ? { outboxSequence } : {}),
               };
             },
           );
@@ -1277,7 +1319,11 @@ async function mutateScopedOutbox<T>(
     existing: OfflineMutation[],
     generation: number,
     writableScope: string,
-  ) => Promise<{ value: T; nextMutations: OfflineMutation[] } | null>,
+  ) => Promise<{
+    value: T;
+    nextMutations: OfflineMutation[];
+    afterFence?: () => Promise<void>;
+  } | null>,
 ): Promise<T> {
   const generation = getClearGeneration();
   return serializeEnqueue(async () => {
@@ -1294,6 +1340,11 @@ async function mutateScopedOutbox<T>(
         },
       );
       if (!fenced.ok || !fenced.value) return null;
+      if (fenced.value.afterFence) {
+        if (generation !== getClearGeneration()) return null;
+        await fenced.value.afterFence();
+        if (generation !== getClearGeneration()) return null;
+      }
       return fenced.value;
     });
     if (!lockedResult || generation !== getClearGeneration()) return fallback;
@@ -1325,51 +1376,88 @@ async function removeScopedOutboxMutations(
   });
 }
 
-export async function clearSupersededOfflineMutations(
+export async function clearSupersededOfflineMutationsBatch(
   userScope: string,
-  articleId: string,
-  incomingType: OfflineMutationType,
+  targets: ReadonlyArray<{
+    articleId: string;
+    type: OfflineMutationType;
+  }>,
 ): Promise<string[]> {
-  const normalizedArticleId = articleId.trim();
-  if (!normalizedArticleId) return [];
-  const incomingDedupeKey = mutationDedupeKey(
-    normalizedArticleId,
-    incomingType,
-  );
-  const preservesOpenOnVisibility =
-    incomingType === 'hide' ||
-    incomingType === 'unhide' ||
-    incomingType === 'restore';
+  if (targets.length === 0) return [];
+  const targetsByArticle = new Map<
+    string,
+    Array<{
+      type: OfflineMutationType;
+      dedupeKey: string;
+      preservesOpenOnVisibility: boolean;
+    }>
+  >();
+  for (const target of targets) {
+    const normalizedArticleId = target.articleId.trim();
+    if (!normalizedArticleId) continue;
+    const normalizedTarget = {
+      type: target.type,
+      dedupeKey: mutationDedupeKey(normalizedArticleId, target.type),
+      preservesOpenOnVisibility:
+        target.type === 'hide' ||
+        target.type === 'unhide' ||
+        target.type === 'restore',
+    };
+    const articleTargets = targetsByArticle.get(normalizedArticleId);
+    if (articleTargets) {
+      articleTargets.push(normalizedTarget);
+    } else {
+      targetsByArticle.set(normalizedArticleId, [normalizedTarget]);
+    }
+  }
+  if (targetsByArticle.size === 0) return [];
+
   return mutateScopedOutbox(
     userScope,
     [],
     async (existing, generation, writableScope) => {
-      const removedMutations: OfflineMutation[] = [];
+      const removedIds: string[] = [];
       const rewrittenById = new Map<string, OfflineMutation>();
+      const restorePreBoostArticleIds = new Set<string>();
+
       for (const mutation of existing) {
-        if (
-          mutation.articleId !== normalizedArticleId ||
-          mutation.state === 'processing'
-        ) {
-          continue;
-        }
-        if (preservesOpenOnVisibility && mutation.type === 'open') {
-          if (mutation.hideOnOpen !== false) {
-            rewrittenById.set(mutation.id, {
-              ...mutation,
-              hideOnOpen: false,
-            });
+        if (mutation.state === 'processing') continue;
+        const articleTargets = targetsByArticle.get(mutation.articleId);
+        if (!articleTargets) continue;
+
+        let current = mutation;
+        let wasRewritten = false;
+        let wasRemoved = false;
+
+        for (const target of articleTargets) {
+          if (target.preservesOpenOnVisibility && current.type === 'open') {
+            if (current.hideOnOpen !== false) {
+              current = {
+                ...current,
+                hideOnOpen: false,
+              };
+              wasRewritten = true;
+            }
+            continue;
           }
-          continue;
+          if (
+            current.dedupeKey === target.dedupeKey ||
+            supersedesMutationType(target.type, current.type)
+          ) {
+            wasRemoved = true;
+            removedIds.push(mutation.id);
+            if (target.type === 'unthumbs_up' && current.type === 'boost') {
+              restorePreBoostArticleIds.add(mutation.articleId);
+            }
+            break;
+          }
         }
-        if (
-          mutation.dedupeKey === incomingDedupeKey ||
-          supersedesMutationType(incomingType, mutation.type)
-        ) {
-          removedMutations.push(mutation);
+
+        if (!wasRemoved && wasRewritten) {
+          rewrittenById.set(mutation.id, current);
         }
       }
-      const removedIds = removedMutations.map((mutation) => mutation.id);
+
       const rewrittenMutations = [...rewrittenById.values()];
       if (
         (removedIds.length === 0 && rewrittenMutations.length === 0) ||
@@ -1379,30 +1467,47 @@ export async function clearSupersededOfflineMutations(
       }
       const removedSet = new Set(removedIds);
       await replaceRecords('outbox', rewrittenMutations, removedIds);
-      if (
-        incomingType === 'unthumbs_up' &&
-        removedMutations.some((mutation) => mutation.type === 'boost')
-      ) {
-        await applyMutationsToCachedArticles(
-          writableScope,
-          [
-            {
-              articleId: normalizedArticleId,
-              type: 'unthumbs_up',
+      const restorePreBoostMutations =
+        restorePreBoostArticleIds.size > 0
+          ? [...restorePreBoostArticleIds].map((articleId) => ({
+              articleId,
+              type: 'unthumbs_up' as const,
               restorePreBoost: true,
-            },
-          ],
-          generation,
-        );
-      }
+            }))
+          : [];
       return {
         value: removedIds,
         nextMutations: existing
           .filter((mutation) => !removedSet.has(mutation.id))
           .map((mutation) => rewrittenById.get(mutation.id) ?? mutation),
+        ...(restorePreBoostMutations.length > 0
+          ? {
+              afterFence: async () => {
+                try {
+                  await applyMutationsToCachedArticles(
+                    writableScope,
+                    restorePreBoostMutations,
+                    generation,
+                  );
+                } catch {
+                  // Cache mirroring is non-fatal after the outbox commit succeeds.
+                }
+              },
+            }
+          : {}),
       };
     },
   );
+}
+
+export async function clearSupersededOfflineMutations(
+  userScope: string,
+  articleId: string,
+  incomingType: OfflineMutationType,
+): Promise<string[]> {
+  return clearSupersededOfflineMutationsBatch(userScope, [
+    { articleId, type: incomingType },
+  ]);
 }
 
 export async function resetPendingOfflineMutations(
@@ -1544,6 +1649,7 @@ async function replayScopedMutations(
     options.resumeUnauthorized || options.retryUnauthorized,
   );
   let pendingAuthResume = shouldResumeUnauthorized;
+  let pendingCheckpoint400Recovery = true;
 
   while (remainingBudget > 0) {
     if (generation !== getClearGeneration()) {
@@ -1552,10 +1658,14 @@ async function replayScopedMutations(
     const all = await getOfflineMutations(scope);
     const currentTime = options.now ?? Date.now();
     lastBatchTime = currentTime;
-    const candidates = pendingAuthResume
+    let candidates = pendingAuthResume
       ? requeueUnauthorizedMutations(all, currentTime)
       : all;
     pendingAuthResume = false;
+    if (pendingCheckpoint400Recovery) {
+      candidates = requeueStrandedReadingCheckpoints(candidates, currentTime);
+      pendingCheckpoint400Recovery = false;
+    }
     const replayedByMutationId = new Map<
       string,
       {
@@ -1980,6 +2090,7 @@ export async function retryBlockedOfflineMutations(
           ...(typeof mutation.hideOnOpen === 'boolean'
             ? { hideOnOpen: mutation.hideOnOpen }
             : {}),
+          ...(mutation.checkpoint ? { checkpoint: mutation.checkpoint } : {}),
         })),
         generation,
       );

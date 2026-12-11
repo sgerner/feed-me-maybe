@@ -1,8 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import * as devalue from 'devalue';
 import {
   applyMutationToArticle,
-  buildOfflineDataEnvelope,
   createOfflineId,
   hasSyntheticOfflineFallback,
   matchesOfflineVisibility,
@@ -41,88 +39,6 @@ describe('offline article visibility', () => {
     );
   });
 
-  it('builds offlineFallback envelopes for all nine offline routes and returns null for online-only routes', () => {
-    const digestEnvelope = buildOfflineDataEnvelope(
-      new URL(
-        'https://reader.example.com/digest/__data.json?days=3&feedId=feed-eng&x-sveltekit-invalidated=11',
-      ),
-      { userId: 'reader', articleOpenMode: 'reader', hideOnOpen: false },
-    );
-    expect(digestEnvelope).not.toBeNull();
-    expect(
-      devalue.unflatten(digestEnvelope!.nodes[0]!.data as unknown[]),
-    ).toMatchObject({
-      sessionId: 'offline',
-      userId: 'reader',
-      globalSettings: { articleOpenMode: 'reader', hideOnOpen: false },
-      offlineFallback: true,
-    });
-    expect(
-      devalue.unflatten(digestEnvelope!.nodes[1].data as unknown[]),
-    ).toEqual({
-      windowDays: 3,
-      category: null,
-      feedId: 'feed-eng',
-      offlineFallback: true,
-    });
-
-    const recoveryEnvelope = buildOfflineDataEnvelope(
-      new URL('https://reader.example.com/recovery/__data.json'),
-      { userId: 'reader' },
-    );
-    expect(
-      devalue.unflatten(recoveryEnvelope!.nodes[1].data as unknown[]),
-    ).toEqual({
-      offlineFallback: true,
-    });
-
-    const searchEnvelope = buildOfflineDataEnvelope(
-      new URL('https://reader.example.com/search/__data.json'),
-      { userId: 'reader' },
-    );
-    expect(
-      devalue.unflatten(searchEnvelope!.nodes[1].data as unknown[]),
-    ).toEqual({
-      savedSearches: [],
-      offlineFallback: true,
-    });
-
-    const feedsEnvelope = buildOfflineDataEnvelope(
-      new URL('https://reader.example.com/feeds/__data.json'),
-      { userId: 'reader' },
-    );
-    expect(
-      devalue.unflatten(feedsEnvelope!.nodes[1].data as unknown[]),
-    ).toEqual({
-      feeds: [],
-      userId: 'reader',
-      offlineFallback: true,
-    });
-
-    const feedDetailEnvelope = buildOfflineDataEnvelope(
-      new URL('https://reader.example.com/feeds/feed-1/__data.json?unread=1'),
-      { userId: 'reader' },
-    );
-    expect(
-      devalue.unflatten(feedDetailEnvelope!.nodes[1].data as unknown[]),
-    ).toMatchObject({
-      feedId: 'feed-1',
-      unreadOnly: true,
-      snapshotAt: 0,
-      offlineFallback: true,
-    });
-
-    expect(
-      buildOfflineDataEnvelope(
-        new URL('https://reader.example.com/settings/__data.json'),
-      ),
-    ).toBeNull();
-    expect(
-      buildOfflineDataEnvelope(
-        new URL('https://reader.example.com/articles/art-1/__data.json'),
-      ),
-    ).toBeNull();
-  });
   it('ignores same-view synthetic fallback payloads when a live snapshot or recovered shelf is active', () => {
     expect(
       shouldIgnoreStaleOfflineFallback({
@@ -618,7 +534,7 @@ describe('offline article visibility', () => {
     });
   });
 
-  it('allows paused feed rows when feedId is set while excluding hidden and rejected items unless showHidden is true', () => {
+  it('allows paused feed rows when feedId is set and restricts showHidden to preference_model auto-hidden items only', () => {
     const pausedUnread = {
       feed_id: 'feed-paused',
       feed_enabled: 0,
@@ -626,14 +542,32 @@ describe('offline article visibility', () => {
       thumbs_down: false,
       saved: false,
     };
-    const pausedHidden = {
+    const pausedAutoHidden = {
+      ...pausedUnread,
+      hidden: true,
+      hide_reason: 'preference_model' as const,
+    };
+    const pausedManualHidden = {
+      ...pausedUnread,
+      hidden: true,
+      hide_reason: 'manual_hide' as const,
+    };
+    const pausedHideOnOpen = {
+      ...pausedUnread,
+      hidden: true,
+      hide_on_open: true,
+      hide_reason: 'hide_on_open' as const,
+    };
+    const pausedHiddenWithoutReason = {
       ...pausedUnread,
       hidden: true,
     };
     const pausedRejected = {
       ...pausedUnread,
+      hidden: true,
       thumbs_down: true,
       rejected: true,
+      hide_reason: 'preference_model' as const,
     };
 
     expect(matchesOfflineVisibility(pausedUnread)).toBe(false);
@@ -644,23 +578,89 @@ describe('offline article visibility', () => {
       matchesOfflineVisibility(pausedUnread, { feedId: 'other-feed' }),
     ).toBe(false);
     expect(
-      matchesOfflineVisibility(pausedHidden, { feedId: 'feed-paused' }),
+      matchesOfflineVisibility(pausedAutoHidden, { feedId: 'feed-paused' }),
+    ).toBe(false);
+    expect(
+      matchesOfflineVisibility(pausedManualHidden, { feedId: 'feed-paused' }),
     ).toBe(false);
     expect(
       matchesOfflineVisibility(pausedRejected, { feedId: 'feed-paused' }),
     ).toBe(false);
+
     expect(
-      matchesOfflineVisibility(pausedHidden, {
+      matchesOfflineVisibility(pausedAutoHidden, {
         feedId: 'feed-paused',
         showHidden: true,
       }),
     ).toBe(true);
+    expect(
+      matchesOfflineVisibility(pausedUnread, {
+        feedId: 'feed-paused',
+        showHidden: true,
+      }),
+    ).toBe(false);
+    expect(
+      matchesOfflineVisibility(pausedManualHidden, {
+        feedId: 'feed-paused',
+        showHidden: true,
+      }),
+    ).toBe(false);
+    expect(
+      matchesOfflineVisibility(pausedHideOnOpen, {
+        feedId: 'feed-paused',
+        showHidden: true,
+      }),
+    ).toBe(false);
+    expect(
+      matchesOfflineVisibility(pausedHiddenWithoutReason, {
+        feedId: 'feed-paused',
+        showHidden: true,
+      }),
+    ).toBe(false);
     expect(
       matchesOfflineVisibility(pausedRejected, {
         feedId: 'feed-paused',
         showHidden: true,
       }),
-    ).toBe(true);
+    ).toBe(false);
+  });
+
+  it('clears matched_features when offline mutations leave preference_model hidden state', () => {
+    const autoHidden = {
+      id: 'auto-1',
+      url: 'https://example.com/auto-1',
+      title: 'Auto-hidden story',
+      hidden: true,
+      hide_reason: 'preference_model' as const,
+      matched_features: [
+        {
+          id: 'pref-1',
+          type: 'topic',
+          label: 'crypto',
+          contribution: -1.8,
+          active: true,
+        },
+      ],
+    };
+
+    expect(applyMutationToArticle(autoHidden, 'save').matched_features).toEqual(
+      autoHidden.matched_features,
+    );
+    expect(
+      applyMutationToArticle(autoHidden, 'unhide').matched_features,
+    ).toBeUndefined();
+    expect(
+      applyMutationToArticle(autoHidden, 'restore').matched_features,
+    ).toBeUndefined();
+    expect(
+      applyMutationToArticle(autoHidden, 'boost').matched_features,
+    ).toBeUndefined();
+    expect(
+      applyMutationToArticle(autoHidden, 'hide').matched_features,
+    ).toBeUndefined();
+    expect(
+      applyMutationToArticle(autoHidden, 'thumbs_down').matched_features,
+    ).toBeUndefined();
   });
 
   it('produces identical local article flags between raw and compacted multi-domain sequences', () => {

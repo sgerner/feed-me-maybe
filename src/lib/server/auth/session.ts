@@ -3,14 +3,39 @@ import { readPrivateEnv } from '#lib/server/env.ts';
 import crypto from 'node:crypto';
 
 const SESSION_COOKIE_NAME = 'feed-me-maybe-session';
+const CLIENT_SESSION_ID_DOMAIN = 'feed-me-maybe:client-session-id:v1';
+const CLIENT_SESSION_ID_PREFIX = 's_';
 export const SESSION_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 export const SESSION_RENEWAL_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const POST_LOGIN_READER_RETURN_TTL_MS = 60 * 1000;
 const MAX_POST_LOGIN_READER_RETURNS = 1_000;
+let fallbackClientSessionKey: Buffer | null = null;
 const postLoginReaderReturns = new Map<
   string,
   { articleId: string; expiresAt: number }
 >();
+
+function getClientSessionSigningKey(): Buffer {
+  const secret = readPrivateEnv('APP_SECRET')?.trim();
+  if (secret) {
+    return crypto
+      .createHmac('sha256', secret)
+      .update(CLIENT_SESSION_ID_DOMAIN, 'utf8')
+      .digest();
+  }
+  if (!fallbackClientSessionKey) {
+    fallbackClientSessionKey = crypto.randomBytes(32);
+  }
+  return fallbackClientSessionKey;
+}
+
+export function deriveClientSessionId(sessionId: string): string {
+  const digest = crypto
+    .createHmac('sha256', getClientSessionSigningKey())
+    .update(sessionId, 'utf8')
+    .digest('base64url');
+  return `${CLIENT_SESSION_ID_PREFIX}${digest}`;
+}
 
 function prunePostLoginReaderReturns(nowMs: number): void {
   for (const [key, entry] of postLoginReaderReturns) {

@@ -529,6 +529,102 @@ describe('submitArticleOpenIntent', () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it('propagates enqueueMutation storage failures on network, HTTP 401, and transient HTTP fallbacks without emitting saved toast or outbox-changed', async () => {
+    const dispatchEvent = vi.fn();
+    vi.stubGlobal('window', { dispatchEvent });
+    const quotaError = new DOMException('Quota exceeded', 'QuotaExceededError');
+    const enqueueMutation = vi.fn(async () => {
+      throw quotaError;
+    });
+    const notifyToast = vi.fn();
+    const { clearSessionExpired, isSessionExpired } =
+      await import('#lib/client/session-auth.ts');
+
+    try {
+      // 1. Network error fallback propagates QuotaExceededError
+      clearSessionExpired();
+      await expect(
+        submitArticleOpenIntent({
+          scope: 'user-1',
+          article: sampleArticle,
+          hideOnOpen: true,
+          idempotencyKey: 'article-ext-1:net-quota',
+          isOnline: true,
+          fetchImpl: async () => {
+            throw new TypeError('Failed to fetch');
+          },
+          enqueueMutation: enqueueMutation as never,
+          notifyToast: notifyToast as never,
+        }),
+      ).rejects.toBe(quotaError);
+      expect(notifyToast).not.toHaveBeenCalled();
+      expect(dispatchEvent).not.toHaveBeenCalled();
+
+      // 2. HTTP 401 fallback marks session expired, propagates QuotaExceededError,
+      //    and does not emit outbox-changed or the saved warning toast
+      clearSessionExpired();
+      await expect(
+        submitArticleOpenIntent({
+          scope: 'user-1',
+          article: sampleArticle,
+          hideOnOpen: true,
+          idempotencyKey: 'article-ext-1:401-quota',
+          isOnline: true,
+          fetchImpl: async () =>
+            Response.json({ error: 'Unauthorized' }, { status: 401 }),
+          enqueueMutation: enqueueMutation as never,
+          notifyToast: notifyToast as never,
+        }),
+      ).rejects.toBe(quotaError);
+      expect(isSessionExpired()).toBe(true);
+      expect(notifyToast).not.toHaveBeenCalled();
+      expect(dispatchEvent).not.toHaveBeenCalled();
+
+      // 3. Transient HTTP status (e.g. 502) fallback propagates QuotaExceededError
+      clearSessionExpired();
+      await expect(
+        submitArticleOpenIntent({
+          scope: 'user-1',
+          article: sampleArticle,
+          hideOnOpen: true,
+          idempotencyKey: 'article-ext-1:502-quota',
+          isOnline: true,
+          fetchImpl: async () => new Response('Bad gateway', { status: 502 }),
+          enqueueMutation: enqueueMutation as never,
+          notifyToast: notifyToast as never,
+        }),
+      ).rejects.toBe(quotaError);
+      expect(notifyToast).not.toHaveBeenCalled();
+      expect(dispatchEvent).not.toHaveBeenCalled();
+
+      // 4. HTTP 200 success path still resolves online even if applyCachedMutation rejects
+      const applyCachedMutation = vi.fn(async () => {
+        throw quotaError;
+      });
+      const onSynced = vi.fn();
+      const onlineResult = await submitArticleOpenIntent({
+        scope: 'user-1',
+        article: sampleArticle,
+        hideOnOpen: true,
+        idempotencyKey: 'article-ext-1:200-cache-quota',
+        isOnline: true,
+        fetchImpl: async () =>
+          Response.json({ success: true, read: true, hidden: true }),
+        applyCachedMutation: applyCachedMutation as never,
+        clearSupersededMutations: (async () => []) as never,
+        onSynced,
+      });
+      expect(onlineResult).toEqual({
+        mode: 'online',
+        idempotencyKey: 'article-ext-1:200-cache-quota',
+      });
+      expect(onSynced).toHaveBeenCalledOnce();
+    } finally {
+      clearSessionExpired();
+      vi.unstubAllGlobals();
+    }
+  });
 });
 
 describe('safeExternalArticleUrl', () => {

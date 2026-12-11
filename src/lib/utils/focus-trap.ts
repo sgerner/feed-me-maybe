@@ -41,8 +41,8 @@ export type FocusTrapKeydownOptions = {
   doc?: Pick<FocusTrapDocument, 'activeElement'> | null;
 };
 
-export type InitialFocusTarget = 'container' | 'first' | false;
-export type InitialFocusTiming = 'raf' | 'tick';
+type InitialFocusTarget = 'container' | 'first' | false;
+type InitialFocusTiming = 'raf' | 'tick';
 
 export type AttachFocusTrapOptions = FocusTrapKeydownOptions & {
   initialFocus?: InitialFocusTarget;

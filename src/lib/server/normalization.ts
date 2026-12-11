@@ -259,6 +259,58 @@ function findRawTagEnd(source: string, searchFrom: number): number {
   return -1;
 }
 
+function findMarkupConstructEnd(source: string, lt: number): number {
+  if (lt + 1 >= source.length) {
+    return -1;
+  }
+
+  if (source.startsWith('<!--', lt)) {
+    if (source.charCodeAt(lt + 4) === 0x3e) {
+      return lt + 5;
+    }
+    if (
+      source.charCodeAt(lt + 4) === 0x2d &&
+      source.charCodeAt(lt + 5) === 0x3e
+    ) {
+      return lt + 6;
+    }
+    const commentEnd = source.indexOf('-->', lt + 4);
+    return commentEnd === -1 ? source.length : commentEnd + 3;
+  }
+
+  const rawTagName: 'script' | 'style' | null =
+    matchesAsciiWord(source, lt + 1, 'script') &&
+    !isTagNameContinuation(source.charCodeAt(lt + 7))
+      ? 'script'
+      : matchesAsciiWord(source, lt + 1, 'style') &&
+          !isTagNameContinuation(source.charCodeAt(lt + 6))
+        ? 'style'
+        : null;
+
+  if (rawTagName !== null) {
+    const attrStart = lt + 1 + rawTagName.length;
+    const tagEnd = findRawTagEnd(source, attrStart);
+    if (tagEnd === -1) {
+      return source.length;
+    }
+    if (isSelfClosingTagEnd(source, attrStart, tagEnd)) {
+      return tagEnd + 1;
+    }
+    const closeEnd = findRawTextCloseEnd(source, tagEnd + 1, rawTagName);
+    return closeEnd === -1 ? source.length : closeEnd;
+  }
+
+  const c1 = source.charCodeAt(lt + 1);
+  const tagNameChar = c1 === 0x2f ? source.charCodeAt(lt + 2) : c1;
+  if (isAsciiAlpha(tagNameChar) || tagNameChar === 0x21) {
+    const gtSearchStart = c1 === 0x2f ? lt + 3 : lt + 2;
+    const tagEnd = findRawTagEnd(source, gtSearchStart);
+    return tagEnd === -1 ? source.length : tagEnd + 1;
+  }
+
+  return -1;
+}
+
 export function stripHtml(value: string): string {
   let firstLt = value.indexOf('<');
   if (firstLt === -1) {
@@ -278,97 +330,12 @@ export function stripHtml(value: string): string {
       break;
     }
 
-    if (value.startsWith('<!--', lt)) {
+    const constructEnd = findMarkupConstructEnd(value, lt);
+    if (constructEnd !== -1) {
       if (lt > textStart) chunks.push(value.slice(textStart, lt));
       chunks.push(' ');
-      if (value.charCodeAt(lt + 4) === 0x3e) {
-        textStart = lt + 5;
-        scanPos = textStart;
-        continue;
-      }
-      if (
-        value.charCodeAt(lt + 4) === 0x2d &&
-        value.charCodeAt(lt + 5) === 0x3e
-      ) {
-        textStart = lt + 6;
-        scanPos = textStart;
-        continue;
-      }
-      const commentEnd = value.indexOf('-->', lt + 4);
-      if (commentEnd === -1) {
-        textStart = value.length;
-        break;
-      }
-      textStart = commentEnd + 3;
-      scanPos = textStart;
-      continue;
-    }
-
-    if (
-      matchesAsciiWord(value, lt + 1, 'script') &&
-      !isTagNameContinuation(value.charCodeAt(lt + 7))
-    ) {
-      if (lt > textStart) chunks.push(value.slice(textStart, lt));
-      chunks.push(' ');
-      const tagEnd = findRawTagEnd(value, lt + 7);
-      if (tagEnd === -1) {
-        textStart = value.length;
-        break;
-      }
-      if (isSelfClosingTagEnd(value, lt + 7, tagEnd)) {
-        textStart = tagEnd + 1;
-        scanPos = textStart;
-        continue;
-      }
-      const closeEnd = findRawTextCloseEnd(value, tagEnd + 1, 'script');
-      if (closeEnd === -1) {
-        textStart = value.length;
-        break;
-      }
-      textStart = closeEnd;
-      scanPos = textStart;
-      continue;
-    }
-
-    if (
-      matchesAsciiWord(value, lt + 1, 'style') &&
-      !isTagNameContinuation(value.charCodeAt(lt + 6))
-    ) {
-      if (lt > textStart) chunks.push(value.slice(textStart, lt));
-      chunks.push(' ');
-      const tagEnd = findRawTagEnd(value, lt + 6);
-      if (tagEnd === -1) {
-        textStart = value.length;
-        break;
-      }
-      if (isSelfClosingTagEnd(value, lt + 6, tagEnd)) {
-        textStart = tagEnd + 1;
-        scanPos = textStart;
-        continue;
-      }
-      const closeEnd = findRawTextCloseEnd(value, tagEnd + 1, 'style');
-      if (closeEnd === -1) {
-        textStart = value.length;
-        break;
-      }
-      textStart = closeEnd;
-      scanPos = textStart;
-      continue;
-    }
-
-    const c1 = value.charCodeAt(lt + 1);
-    const tagNameChar = c1 === 0x2f ? value.charCodeAt(lt + 2) : c1;
-    if (isAsciiAlpha(tagNameChar) || tagNameChar === 0x21) {
-      if (lt > textStart) chunks.push(value.slice(textStart, lt));
-      chunks.push(' ');
-      const gtSearchStart = c1 === 0x2f ? lt + 3 : lt + 2;
-      const tagEnd = findRawTagEnd(value, gtSearchStart);
-      if (tagEnd === -1) {
-        textStart = value.length;
-        break;
-      }
-      textStart = tagEnd + 1;
-      scanPos = textStart;
+      textStart = constructEnd;
+      scanPos = constructEnd;
       continue;
     }
 
@@ -540,93 +507,11 @@ export function stripHtmlPrefix(value: string, maxChars: number): string {
       break;
     }
 
-    if (value.startsWith('<!--', lt)) {
+    const constructEnd = findMarkupConstructEnd(value, lt);
+    if (constructEnd !== -1) {
       if (out.length > 0) pendingSpace = true;
-      if (value.charCodeAt(lt + 4) === 0x3e) {
-        textStart = lt + 5;
-        scanPos = textStart;
-        continue;
-      }
-      if (
-        value.charCodeAt(lt + 4) === 0x2d &&
-        value.charCodeAt(lt + 5) === 0x3e
-      ) {
-        textStart = lt + 6;
-        scanPos = textStart;
-        continue;
-      }
-      const commentEnd = value.indexOf('-->', lt + 4);
-      if (commentEnd === -1) {
-        textStart = value.length;
-        break;
-      }
-      textStart = commentEnd + 3;
-      scanPos = textStart;
-      continue;
-    }
-
-    if (
-      matchesAsciiWord(value, lt + 1, 'script') &&
-      !isTagNameContinuation(value.charCodeAt(lt + 7))
-    ) {
-      if (out.length > 0) pendingSpace = true;
-      const tagEnd = findRawTagEnd(value, lt + 7);
-      if (tagEnd === -1) {
-        textStart = value.length;
-        break;
-      }
-      if (isSelfClosingTagEnd(value, lt + 7, tagEnd)) {
-        textStart = tagEnd + 1;
-        scanPos = textStart;
-        continue;
-      }
-      const closeEnd = findRawTextCloseEnd(value, tagEnd + 1, 'script');
-      if (closeEnd === -1) {
-        textStart = value.length;
-        break;
-      }
-      textStart = closeEnd;
-      scanPos = textStart;
-      continue;
-    }
-
-    if (
-      matchesAsciiWord(value, lt + 1, 'style') &&
-      !isTagNameContinuation(value.charCodeAt(lt + 6))
-    ) {
-      if (out.length > 0) pendingSpace = true;
-      const tagEnd = findRawTagEnd(value, lt + 6);
-      if (tagEnd === -1) {
-        textStart = value.length;
-        break;
-      }
-      if (isSelfClosingTagEnd(value, lt + 6, tagEnd)) {
-        textStart = tagEnd + 1;
-        scanPos = textStart;
-        continue;
-      }
-      const closeEnd = findRawTextCloseEnd(value, tagEnd + 1, 'style');
-      if (closeEnd === -1) {
-        textStart = value.length;
-        break;
-      }
-      textStart = closeEnd;
-      scanPos = textStart;
-      continue;
-    }
-
-    const c1 = value.charCodeAt(lt + 1);
-    const tagNameChar = c1 === 0x2f ? value.charCodeAt(lt + 2) : c1;
-    if (isAsciiAlpha(tagNameChar) || tagNameChar === 0x21) {
-      if (out.length > 0) pendingSpace = true;
-      const gtSearchStart = c1 === 0x2f ? lt + 3 : lt + 2;
-      const tagEnd = findRawTagEnd(value, gtSearchStart);
-      if (tagEnd === -1) {
-        textStart = value.length;
-        break;
-      }
-      textStart = tagEnd + 1;
-      scanPos = textStart;
+      textStart = constructEnd;
+      scanPos = constructEnd;
       continue;
     }
 

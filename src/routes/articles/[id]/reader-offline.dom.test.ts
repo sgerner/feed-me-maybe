@@ -4,7 +4,12 @@ import { setupDomTestEnv, type DomTestEnv } from '#lib/test-utils/dom.ts';
 import { createReactiveBox } from '#lib/test-utils/reactive-props.svelte.ts';
 import { getToasts, removeToast } from '#lib/stores/toast.svelte.ts';
 import { SHORTCUT_SHELL_CONTEXT_KEY } from '#lib/utils/keyboard-shortcuts.ts';
-import type { OfflineArticle } from '#lib/offline/types.ts';
+import { clearSessionExpired, isSessionExpired } from '#lib/client/auth.ts';
+import {
+  OFFLINE_OUTBOX_CHANGED_EVENT,
+  requeueUnauthorizedMutations,
+} from '#lib/offline/outbox.ts';
+import type { OfflineArticle, OfflineMutation } from '#lib/offline/types.ts';
 
 const navMocks = vi.hoisted(() => ({
   beforeNavigate: vi.fn(),
@@ -735,6 +740,271 @@ describe('offline reader transitions, neighbor filtering, dismissals, and mode g
         ).not.toHaveBeenCalled();
       }
     } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('restores resumeCheckpoint and displays the resume banner during offline navigation when cached checkpoint data exists', async () => {
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      writable: true,
+      value: { onLine: false, userAgent: 'Linkedom' },
+    });
+
+    const main = env.document.createElement('main');
+    main.id = 'main-content';
+    Object.defineProperties(main, {
+      scrollHeight: { configurable: true, writable: true, value: 2000 },
+      clientHeight: { configurable: true, writable: true, value: 1000 },
+      scrollTop: { configurable: true, writable: true, value: 0 },
+      scrollLeft: { configurable: true, writable: true, value: 0 },
+    });
+    env.container.appendChild(main);
+
+    const cachedArticle = makeArticle('art-1', 'Offline Resume Story', {
+      content:
+        '<h2 id="intro">Intro</h2><p>First paragraph.</p><h2 id="details">Details</h2><p>Second paragraph.</p>',
+      reading_progress_ratio: 0.58,
+      reading_checkpoint_heading_id: 'details',
+      reading_checkpoint_heading_text: 'Details',
+      reading_checkpoint_updated_at: 1700001234567,
+    });
+    offlineState.articles.set('art-1', cachedArticle);
+
+    const dataBox = createReactiveBox({
+      article: { ...cachedArticle, explicitly_hidden: false },
+      effectiveMode: 'app' as const,
+      neighbors: { previous: null, next: null },
+      returnPath: '/inbox',
+      archiveFailed: false,
+      markedReadOnOpen: false,
+      crawlStatus: 'idle' as const,
+      offlineFallback: true,
+      readingCheckpoint: {
+        ratio: 0.58,
+        headingId: 'details',
+        headingText: 'Details',
+        updatedAt: 1700001234567,
+      },
+    });
+
+    mounted = mount(ReaderPage, {
+      target: main,
+      props: {
+        get data() {
+          return dataBox.current;
+        },
+      },
+    });
+    flushSync();
+    await tick();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    flushSync();
+
+    const banner = main.querySelector('[data-reading-checkpoint-banner]');
+    expect(banner).not.toBeNull();
+    expect(banner?.textContent).toContain('Details');
+    expect(banner?.textContent).toContain('58%');
+  });
+
+  it('preserves cached reading checkpoint fields through offline IndexedDB hydration and shows the resume banner', async () => {
+    offlineState.articles.set(
+      'art-hydrated-cp',
+      makeArticle('art-hydrated-cp', 'Cached Long Read', {
+        saved: true,
+        content:
+          '<h2 id="chapter-2">Chapter 2: Deep Dive</h2><p>' +
+          'Long paragraph content. '.repeat(60) +
+          '</p>',
+        reading_progress_ratio: 0.52,
+        reading_checkpoint_heading_id: 'chapter-2',
+        reading_checkpoint_heading_text: 'Chapter 2: Deep Dive',
+        reading_checkpoint_updated_at: 1_700_000_900_000,
+      }),
+    );
+    pageState.page.url = new URL(
+      'http://localhost/articles/art-hydrated-cp?from=%2Fsaved',
+    );
+    Object.defineProperty(globalThis.navigator, 'onLine', {
+      value: false,
+      configurable: true,
+    });
+
+    try {
+      const main = document.createElement('main');
+      main.id = 'main-content';
+      env.container.appendChild(main);
+
+      mounted = mount(ReaderPage, {
+        target: main,
+        props: {
+          data: {
+            article: {
+              id: 'art-hydrated-cp',
+              url: 'https://example.com/art-hydrated-cp',
+              title: 'Cached Long Read',
+              content: '<p>Placeholder</p>',
+              saved: true,
+              explicitly_hidden: false,
+            },
+            effectiveMode: 'app' as const,
+            neighbors: { previous: null, next: null },
+            returnPath: '/saved',
+            archiveFailed: false,
+            markedReadOnOpen: false,
+            crawlStatus: 'idle' as const,
+            readingCheckpoint: null,
+            offlineFallback: true,
+          },
+        },
+      });
+      flushSync();
+      await tick();
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      flushSync();
+
+      expect(env.container.textContent).toContain('Resume');
+      expect(env.container.textContent).toContain('52%');
+      expect(env.container.textContent).toContain('Chapter 2: Deep Dive');
+    } finally {
+      Object.defineProperty(globalThis.navigator, 'onLine', {
+        value: true,
+        configurable: true,
+      });
+    }
+  });
+
+  it('queues reading_checkpoint with blockedStatus 401, marks session expired, and notifies outbox listeners on HTTP 401 while ignoring HTTP 400 and 404', async () => {
+    vi.useFakeTimers();
+    clearSessionExpired();
+    try {
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        writable: true,
+        value: { onLine: true, userAgent: 'Linkedom' },
+      });
+
+      const main = env.document.createElement('main');
+      main.id = 'main-content';
+      Object.defineProperties(main, {
+        scrollHeight: { configurable: true, writable: true, value: 2000 },
+        clientHeight: { configurable: true, writable: true, value: 1000 },
+        scrollTop: { configurable: true, writable: true, value: 0 },
+        scrollLeft: { configurable: true, writable: true, value: 0 },
+      });
+      env.container.appendChild(main);
+
+      const outboxEvents: Array<Record<string, unknown>> = [];
+      const onOutboxChanged = (event: Event) => {
+        outboxEvents.push(
+          (event as CustomEvent<Record<string, unknown>>).detail ?? {},
+        );
+      };
+      env.window.addEventListener(
+        OFFLINE_OUTBOX_CHANGED_EVENT,
+        onOutboxChanged,
+      );
+
+      const longArticle = makeArticle('art-1', 'Expired Session Story', {
+        content:
+          '<h2 id="sec-1">Section One</h2><p>Paragraph 1</p><h2 id="sec-2">Section Two</h2><p>Paragraph 2</p>',
+      });
+      offlineState.articles.set('art-1', longArticle);
+
+      const dataBox = createReactiveBox({
+        article: { ...longArticle, explicitly_hidden: false },
+        effectiveMode: 'app' as const,
+        neighbors: { previous: null, next: null },
+        returnPath: '/inbox',
+        archiveFailed: false,
+        markedReadOnOpen: false,
+        crawlStatus: 'idle' as const,
+      });
+
+      mounted = mount(ReaderPage, {
+        target: main,
+        props: {
+          get data() {
+            return dataBox.current;
+          },
+        },
+      });
+      flushSync();
+      await vi.advanceTimersByTimeAsync(120);
+
+      // 1. HTTP 401 marks session expired, queues blockedStatus: 401 + lastError: 'Unauthorized', and notifies outbox listeners
+      csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: 'Unauthorized' }), {
+          status: 401,
+        }),
+      );
+      main.scrollTop = 400;
+      main.dispatchEvent(new env.window.Event('scroll'));
+      await vi.advanceTimersByTimeAsync(1_600);
+
+      expect(isSessionExpired()).toBe(true);
+      expect(offlineState.outbox).toHaveLength(1);
+      expect(offlineState.outbox[0]).toMatchObject({
+        articleId: 'art-1',
+        type: 'reading_checkpoint',
+        blockedStatus: 401,
+        lastError: 'Unauthorized',
+        checkpoint: expect.objectContaining({
+          ratio: 0.4,
+        }),
+      });
+      expect(outboxEvents).toEqual([{ scope: 'admin' }]);
+
+      // Verify requeueUnauthorizedMutations resumes the queued 401 checkpoint after sign-in
+      const queuedMutation: OfflineMutation = {
+        id: 'mut-401-cp',
+        idempotencyKey: 'idem-401-cp',
+        scope: 'admin',
+        articleId: 'art-1',
+        type: 'reading_checkpoint',
+        checkpoint: offlineState.outbox[0]
+          .checkpoint as OfflineMutation['checkpoint'],
+        dedupeKey: 'admin:art-1:reading_checkpoint',
+        sequence: 1,
+        queuedAt: Number(offlineState.outbox[0].queuedAt),
+        attempts: 0,
+        nextAttemptAt: 0,
+        state: 'blocked',
+        blockedStatus: 401,
+        lastError: 'Unauthorized',
+      };
+      const resumed = requeueUnauthorizedMutations([queuedMutation], 50_000);
+      expect(resumed[0]).toMatchObject({
+        state: 'pending',
+        blockedStatus: undefined,
+        lastError: undefined,
+        nextAttemptAt: 50_000,
+      });
+
+      // 2. HTTP 400 and HTTP 404 must NOT queue checkpoints or mark session expired
+      clearSessionExpired();
+      offlineState.outbox.length = 0;
+      outboxEvents.length = 0;
+
+      csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: 'Bad request' }), { status: 400 }),
+      );
+      main.scrollTop = 600;
+      main.dispatchEvent(new env.window.Event('scroll'));
+      await vi.advanceTimersByTimeAsync(1_600);
+
+      csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: 'Not found' }), { status: 404 }),
+      );
+      main.scrollTop = 800;
+      main.dispatchEvent(new env.window.Event('scroll'));
+      await vi.advanceTimersByTimeAsync(1_600);
+
+      expect(isSessionExpired()).toBe(false);
+      expect(offlineState.outbox).toHaveLength(0);
+      expect(outboxEvents).toHaveLength(0);
+    } finally {
+      clearSessionExpired();
       vi.useRealTimers();
     }
   });

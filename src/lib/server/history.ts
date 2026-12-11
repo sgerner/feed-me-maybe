@@ -567,7 +567,8 @@ export function clearHistoryArticles(
       const result = db
         .prepare(
           `UPDATE articles
-           SET cleared_at = ?, updated_at = ?, state_version = state_version + 1
+           SET hidden = 1, hidden_at = COALESCE(hidden_at, ?),
+               cleared_at = ?, updated_at = ?, state_version = state_version + 1
            WHERE id IN (
              SELECT a.id
              FROM articles a
@@ -575,7 +576,7 @@ export function clearHistoryArticles(
              WHERE ${whereSql} AND COALESCE(a.saved, 0) = 0
            )`,
         )
-        .run(now, now, ...params);
+        .run(now, now, now, ...params);
 
       if (result.changes > 0) {
         bumpServerStateRevision(db, now);
