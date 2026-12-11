@@ -1434,7 +1434,10 @@ export async function fetchRedditSource(
     };
   }
 
-  // If RSS failed or returned nothing, try the JSON API as a fallback
+  // If RSS failed or returned nothing, try the JSON API as a fallback.
+  // Never forward RSS conditional validators to `.json` and never persist
+  // `.json` validators into the shared feed fields (which are sent to `.rss`
+  // on the next poll).
   const jsonUrl = buildRedditJsonFallbackUrl(source.fetchUrl);
   const headers: Record<string, string> = {
     'User-Agent': userAgent,
@@ -1442,14 +1445,6 @@ export async function fetchRedditSource(
     ...(options.authorization ? { Authorization: options.authorization } : {}),
     ...(options.cookie ? { Cookie: options.cookie } : {}),
   };
-  if (!hasEmptyRssFallback) {
-    if (options.etag) {
-      headers['If-None-Match'] = options.etag;
-    }
-    if (options.lastModified) {
-      headers['If-Modified-Since'] = options.lastModified;
-    }
-  }
 
   try {
     const { response } = await fetchSafe(
@@ -1473,16 +1468,6 @@ export async function fetchRedditSource(
       },
     );
 
-    const jsonEtag = response.headers.get('etag')?.trim() || undefined;
-    const jsonLastModified =
-      response.headers.get('last-modified')?.trim() || undefined;
-    const resolvedEtag = hasEmptyRssFallback
-      ? jsonEtag
-      : jsonEtag || options.etag?.trim() || undefined;
-    const resolvedLastModified = hasEmptyRssFallback
-      ? jsonLastModified
-      : jsonLastModified || options.lastModified?.trim() || undefined;
-
     if (response.status === 304) {
       await response.body?.cancel();
       if (emptyRssFallbackResult) {
@@ -1493,8 +1478,6 @@ export async function fetchRedditSource(
         items: [],
         notModified: true,
         httpStatus: 304,
-        ...(resolvedEtag ? { etag: resolvedEtag } : {}),
-        ...(resolvedLastModified ? { lastModified: resolvedLastModified } : {}),
       };
     }
 
@@ -1607,8 +1590,8 @@ export async function fetchRedditSource(
 
     const { items, title } = parseRedditJson(json);
 
-    if (hasEmptyRssFallback && items.length === 0) {
-      return rssResult;
+    if (emptyRssFallbackResult && items.length === 0) {
+      return emptyRssFallbackResult;
     }
 
     const rssMetadata = hasEmptyRssFallback
@@ -1632,8 +1615,6 @@ export async function fetchRedditSource(
         source.username ||
         'Reddit',
       ...rssMetadata,
-      ...(resolvedEtag ? { etag: resolvedEtag } : {}),
-      ...(resolvedLastModified ? { lastModified: resolvedLastModified } : {}),
     };
   } catch (err: unknown) {
     if (emptyRssFallbackResult) {

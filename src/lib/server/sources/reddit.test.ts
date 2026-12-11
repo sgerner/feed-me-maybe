@@ -1228,7 +1228,7 @@ describe('fetchRedditSource', () => {
     }
   });
 
-  it('requests raw_json=1, sends conditional headers, handles HTTP 304, and preserves cached validators on JSON fallback', async () => {
+  it('requests raw_json=1, omits RSS conditional headers on JSON fallback, handles HTTP 304, and never returns JSON or RSS validators from JSON fallback', async () => {
     const mock304 = vi
       .fn()
       .mockResolvedValue(new Response(null, { status: 304 }));
@@ -1242,21 +1242,21 @@ describe('fetchRedditSource', () => {
 
     expect(mock304).toHaveBeenCalledWith(
       'https://www.reddit.com/r/test/top.json?t=week&limit=25&raw_json=1',
-      expect.objectContaining({
-        headers: expect.objectContaining({
-          'If-None-Match': 'W/"rss-etag-1"',
-          'If-Modified-Since': 'Wed, 01 Dec 2026 00:00:00 GMT',
-        }),
-      }),
+      expect.any(Object),
     );
+    const mock304Headers = new Headers(
+      (mock304.mock.calls[0]?.[1] as RequestInit | undefined)?.headers,
+    );
+    expect(mock304Headers.has('if-none-match')).toBe(false);
+    expect(mock304Headers.has('if-modified-since')).toBe(false);
     expect(notModifiedResult).toMatchObject({
       success: true,
       notModified: true,
       httpStatus: 304,
       items: [],
-      etag: 'W/"rss-etag-1"',
-      lastModified: 'Wed, 01 Dec 2026 00:00:00 GMT',
     });
+    expect(notModifiedResult.etag).toBeUndefined();
+    expect(notModifiedResult.lastModified).toBeUndefined();
 
     const mock200WithoutValidators = vi.fn().mockResolvedValue({
       ok: true,
@@ -1288,8 +1288,8 @@ describe('fetchRedditSource', () => {
       lastModified: 'Wed, 01 Dec 2026 00:00:00 GMT',
     });
     expect(preservedResult.success).toBe(true);
-    expect(preservedResult.etag).toBe('W/"rss-etag-1"');
-    expect(preservedResult.lastModified).toBe('Wed, 01 Dec 2026 00:00:00 GMT');
+    expect(preservedResult.etag).toBeUndefined();
+    expect(preservedResult.lastModified).toBeUndefined();
 
     const mock200WithNewValidators = vi.fn().mockResolvedValue({
       ok: true,
@@ -1308,8 +1308,8 @@ describe('fetchRedditSource', () => {
       lastModified: 'Wed, 01 Dec 2026 00:00:00 GMT',
     });
     expect(rotatedResult.success).toBe(true);
-    expect(rotatedResult.etag).toBe('"json-etag-2"');
-    expect(rotatedResult.lastModified).toBe('Wed, 01 Dec 2026 01:00:00 GMT');
+    expect(rotatedResult.etag).toBeUndefined();
+    expect(rotatedResult.lastModified).toBeUndefined();
   });
 
   it('extracts externalUrl and commentsUrl from Atom footer after <!-- SC_ON --> while ignoring spoofed markdown links, self posts, unsafe schemes, and pathological inputs', async () => {
@@ -1624,7 +1624,7 @@ describe('fetchRedditSource', () => {
     }
   });
 
-  it('preserves validators on headerless .rss 304 and resolves .json fallback validators from .json first, then rssResult, then options', async () => {
+  it('preserves validators on headerless .rss 304 and strips validators on zero-item .rss 200 + empty .json 200 so fallback stays eligible', async () => {
     const source = normalizeRedditUrl('https://www.reddit.com/search?q=quiet');
     const neverCalledFetch = vi.fn();
     vi.stubGlobal('fetch', neverCalledFetch);
@@ -1649,7 +1649,7 @@ describe('fetchRedditSource', () => {
     });
     expect(neverCalledFetch).not.toHaveBeenCalled();
 
-    // Zero-item .rss HTTP 200 + headerless .json HTTP 200 preserves rssResult validators over options
+    // Zero-item .rss HTTP 200 + empty .json HTTP 200 strips validators so next poll stays eligible for JSON fallback
     vi.mocked(fetchFeed).mockResolvedValueOnce({
       success: true,
       httpStatus: 200,
@@ -1673,9 +1673,9 @@ describe('fetchRedditSource', () => {
     expect(emptyRssValidators).toMatchObject({
       success: true,
       items: [],
-      etag: 'W/"fresh-rss-empty-etag"',
-      lastModified: 'Sun, 06 Dec 2026 01:00:00 GMT',
     });
+    expect(emptyRssValidators.etag).toBeUndefined();
+    expect(emptyRssValidators.lastModified).toBeUndefined();
   });
 
   it('collapses Atom /comments/ thread entries lazily into one t3_ post with <=500-char Top comments', async () => {
@@ -1870,8 +1870,8 @@ describe('fetchRedditSource', () => {
         },
       },
       {
-        name: 'empty HTTP 200 JSON preserves RSS validators and ignores JSON validators',
-        expected: emptyRssResult,
+        name: 'empty HTTP 200 JSON strips RSS and JSON validators to preserve fallback eligibility',
+        expected: emptyRssResultWithoutValidators,
         mockImpl: async () =>
           new Response(JSON.stringify({ data: { children: [] } }), {
             status: 200,
@@ -1935,7 +1935,7 @@ describe('fetchRedditSource', () => {
     expect(mockFetch).not.toHaveBeenCalled();
   });
 
-  it('keeps empty RSS channel metadata as fallback when JSON probe returns populated items and scopes validators to JSON', async () => {
+  it('keeps empty RSS channel metadata as fallback when JSON probe returns populated items without leaking JSON or RSS validators', async () => {
     const emptyRssResult = {
       success: true,
       httpStatus: 200,
@@ -2025,9 +2025,9 @@ describe('fetchRedditSource', () => {
       description: 'Search feed description',
       link: 'https://www.reddit.com/search?q=rarequery',
       imageUrl: 'https://www.redditstatic.com/icon.png',
-      etag: '"json-populated-etag"',
-      lastModified: 'Sun, 06 Dec 2026 06:00:00 GMT',
     });
+    expect(validatedResult.etag).toBeUndefined();
+    expect(validatedResult.lastModified).toBeUndefined();
     expect(validatedResult.items).toHaveLength(1);
   });
 });
@@ -2243,13 +2243,39 @@ describe('Reddit bidirectional .rss/.json ingestion and publisher crawl integrat
       'UPDATE articles SET read = 1, jev_score = 0.88 WHERE feed_id = ?',
     ).run('feed-rss-first');
 
+    const feedAfterRss200 = db
+      .prepare(
+        'SELECT etag, last_modified_header, error_count, last_fetch_status FROM feeds WHERE id = ?',
+      )
+      .get('feed-rss-first');
+    expect(feedAfterRss200).toEqual({
+      etag: 'W/"sub-etag-v1"',
+      last_modified_header: 'Sun, 01 Mar 2026 12:00:00 GMT',
+      error_count: 0,
+      last_fetch_status: 'success',
+    });
+
     mode = 'rss-blocked-json-200';
+    fetchSpy.mockClear();
     const subSecond = await ingestFeed({ feedId: 'feed-rss-first' });
     expect(subSecond).toMatchObject({
       success: true,
       articlesFound: 2,
       articlesNew: 0,
     });
+    // RSS received the stored RSS validators, while JSON fallback did not
+    const blockedRssHeaders = new Headers(
+      (fetchSpy.mock.calls[0]?.[1] as RequestInit | undefined)?.headers,
+    );
+    expect(blockedRssHeaders.get('if-none-match')).toBe('W/"sub-etag-v1"');
+    expect(blockedRssHeaders.get('if-modified-since')).toBe(
+      'Sun, 01 Mar 2026 12:00:00 GMT',
+    );
+    const jsonFallbackHeaders = new Headers(
+      (fetchSpy.mock.calls[1]?.[1] as RequestInit | undefined)?.headers,
+    );
+    expect(jsonFallbackHeaders.has('if-none-match')).toBe(false);
+    expect(jsonFallbackHeaders.has('if-modified-since')).toBe(false);
 
     const subRows = db
       .prepare(
@@ -2288,8 +2314,8 @@ describe('Reddit bidirectional .rss/.json ingestion and publisher crawl integrat
       )
       .get('feed-rss-first');
     expect(feedAfterJson200).toEqual({
-      etag: 'W/"sub-etag-v1"',
-      last_modified_header: 'Sun, 01 Mar 2026 12:00:00 GMT',
+      etag: null,
+      last_modified_header: null,
       error_count: 0,
       last_fetch_status: 'success',
     });
@@ -2303,10 +2329,11 @@ describe('Reddit bidirectional .rss/.json ingestion and publisher crawl integrat
     });
     const json304Call = fetchSpy.mock.calls.at(-1);
     expect(String(json304Call?.[0])).toContain('raw_json=1');
-    expect(json304Call?.[1]?.headers).toMatchObject({
-      'If-None-Match': 'W/"sub-etag-v1"',
-      'If-Modified-Since': 'Sun, 01 Mar 2026 12:00:00 GMT',
-    });
+    const json304Headers = new Headers(
+      (json304Call?.[1] as RequestInit | undefined)?.headers,
+    );
+    expect(json304Headers.has('if-none-match')).toBe(false);
+    expect(json304Headers.has('if-modified-since')).toBe(false);
 
     db.prepare(
       `INSERT INTO feeds (id, url, title, source_type, enabled, created_at, updated_at)
@@ -2429,7 +2456,7 @@ describe('Reddit bidirectional .rss/.json ingestion and publisher crawl integrat
     });
   });
 
-  it('succeeds in one poll on .rss 429 -> .json 200, persists zero-item .rss validators for conditional 304 polls, and collapses /comments/ threads across .rss and .json switches', async () => {
+  it('succeeds in one poll on .rss 429 -> .json 200, keeps zero-item .rss feeds eligible for .json probes without storing validators, and collapses /comments/ threads across .rss and .json switches', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { ingestFeed } = await import('#lib/server/feed/ingester.ts');
     const { discoverAndValidateFeedSource } =
@@ -2477,7 +2504,7 @@ describe('Reddit bidirectional .rss/.json ingestion and publisher crawl integrat
       articlesNew: 2,
     });
 
-    // 2. Zero-item Reddit feed stores .rss validators in SQLite and short-circuits subsequent polls on .rss HTTP 304
+    // 2. Zero-item Reddit feed omits .rss validators in SQLite so subsequent polls do not 304-skip .json fallback
     const EMPTY_SEARCH_ATOM_XML = `<?xml version="1.0" encoding="UTF-8"?>
 <feed xmlns="http://www.w3.org/2005/Atom">
   <title>search results : rarequery</title>
@@ -2501,7 +2528,7 @@ describe('Reddit bidirectional .rss/.json ingestion and publisher crawl integrat
         const reqHeaders = new Headers(init?.headers);
         if (url.includes('.rss')) {
           if (
-            reqHeaders.get('if-none-match') === 'W/"quiet-rss-v1"' &&
+            reqHeaders.get('if-none-match') === 'W/"quiet-rss-v1"' ||
             reqHeaders.get('if-modified-since') ===
               'Sun, 06 Dec 2026 02:00:00 GMT'
           ) {
@@ -2535,8 +2562,8 @@ describe('Reddit bidirectional .rss/.json ingestion and publisher crawl integrat
         .prepare('SELECT etag, last_modified_header FROM feeds WHERE id = ?')
         .get('feed-quiet-search'),
     ).toEqual({
-      etag: 'W/"quiet-rss-v1"',
-      last_modified_header: 'Sun, 06 Dec 2026 02:00:00 GMT',
+      etag: null,
+      last_modified_header: null,
     });
 
     quietFetchSpy.mockClear();
@@ -2546,14 +2573,9 @@ describe('Reddit bidirectional .rss/.json ingestion and publisher crawl integrat
       articlesFound: 0,
       articlesNew: 0,
     });
-    expect(quietFetchSpy).toHaveBeenCalledTimes(1);
+    expect(quietFetchSpy).toHaveBeenCalledTimes(2);
     expect(String(quietFetchSpy.mock.calls[0]?.[0])).toContain('.rss');
-
-    quietFetchSpy.mockClear();
-    const quietThird = await ingestFeed({ feedId: 'feed-quiet-search' });
-    expect(quietThird.success).toBe(true);
-    expect(quietFetchSpy).toHaveBeenCalledTimes(1);
-    expect(String(quietFetchSpy.mock.calls[0]?.[0])).toContain('.rss');
+    expect(String(quietFetchSpy.mock.calls[1]?.[0])).toContain('.json');
 
     // 3. Single-thread /r/<sub>/comments/<id> subscription stores one t3_ article with Top comments and zero t1_ rows across .rss <-> .json switches
     const THREAD_ATOM_XML = `<?xml version="1.0" encoding="UTF-8"?>
@@ -3007,5 +3029,336 @@ describe('Reddit bidirectional .rss/.json ingestion and publisher crawl integrat
     expect(ingestedArticles).toEqual([
       { guid: 't3_rec1', title: 'Recovered JSON Post' },
     ]);
+  });
+
+  it('preserves JSON fallback eligibility across polls when empty RSS 200 + empty JSON 200 transitions to populated JSON', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { ingestFeed } = await import('#lib/server/feed/ingester.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    const EMPTY_SEARCH_ATOM_XML = `<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>search results : quiettransition</title>
+</feed>`;
+    const RSS_ETAG = 'W/"empty-success-rss-v1"';
+    const RSS_LAST_MODIFIED = 'Sun, 06 Dec 2026 04:00:00 GMT';
+    const JSON_ETAG = '"empty-success-json-v1"';
+    const JSON_LAST_MODIFIED = 'Sun, 06 Dec 2026 04:05:00 GMT';
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, source_type, enabled, created_at, updated_at)
+       VALUES (?, ?, ?, 'reddit', 1, ?, ?)`,
+    ).run(
+      'feed-empty-success-transition',
+      'https://www.reddit.com/search?q=quiettransition',
+      'search: quiettransition',
+      now,
+      now,
+    );
+
+    let jsonHasItems = false;
+    const transitionFetchSpy = vi
+      .fn()
+      .mockImplementation(async (input: unknown, init?: RequestInit) => {
+        const url = String(input);
+        const reqHeaders = new Headers(init?.headers);
+        if (url.includes('.rss')) {
+          if (
+            reqHeaders.get('if-none-match') === RSS_ETAG ||
+            reqHeaders.get('if-modified-since') === RSS_LAST_MODIFIED
+          ) {
+            return new Response(null, { status: 304 });
+          }
+          return new Response(EMPTY_SEARCH_ATOM_XML, {
+            status: 200,
+            headers: {
+              'content-type': 'application/atom+xml; charset=UTF-8',
+              etag: RSS_ETAG,
+              'last-modified': RSS_LAST_MODIFIED,
+            },
+          });
+        }
+
+        if (!jsonHasItems) {
+          return new Response(JSON.stringify({ data: { children: [] } }), {
+            status: 200,
+            headers: {
+              'content-type': 'application/json',
+              etag: JSON_ETAG,
+              'last-modified': JSON_LAST_MODIFIED,
+            },
+          });
+        }
+
+        return new Response(
+          JSON.stringify({
+            data: {
+              children: [
+                {
+                  kind: 't3',
+                  data: {
+                    id: 'trans1',
+                    name: 't3_trans1',
+                    title: 'Newly Indexed JSON Post',
+                    permalink: '/r/rust/comments/trans1/newly_indexed_json/',
+                    is_self: true,
+                    subreddit: 'rust',
+                  },
+                },
+              ],
+            },
+          }),
+          {
+            status: 200,
+            headers: {
+              'content-type': 'application/json',
+              etag: '"populated-json-v2"',
+              'last-modified': 'Sun, 06 Dec 2026 04:10:00 GMT',
+            },
+          },
+        );
+      });
+    vi.stubGlobal('fetch', transitionFetchSpy);
+
+    // Poll 1: empty RSS 200 + empty JSON 200 succeeds without storing either representation's validators
+    const poll1 = await ingestFeed({ feedId: 'feed-empty-success-transition' });
+    expect(poll1).toMatchObject({
+      success: true,
+      articlesFound: 0,
+      articlesNew: 0,
+    });
+    expect(transitionFetchSpy).toHaveBeenCalledTimes(2);
+    const poll1JsonHeaders = new Headers(
+      (transitionFetchSpy.mock.calls[1]?.[1] as RequestInit | undefined)
+        ?.headers,
+    );
+    expect(poll1JsonHeaders.has('if-none-match')).toBe(false);
+    expect(poll1JsonHeaders.has('if-modified-since')).toBe(false);
+    expect(
+      db
+        .prepare(
+          'SELECT etag, last_modified_header, error_count, last_fetch_status FROM feeds WHERE id = ?',
+        )
+        .get('feed-empty-success-transition'),
+    ).toEqual({
+      etag: null,
+      last_modified_header: null,
+      error_count: 0,
+      last_fetch_status: 'success',
+    });
+
+    // Poll 2: unchanged empty RSS (would return 304 if sent Poll 1 validators) + now-populated JSON
+    jsonHasItems = true;
+    transitionFetchSpy.mockClear();
+    const poll2 = await ingestFeed({ feedId: 'feed-empty-success-transition' });
+    expect(poll2).toMatchObject({
+      success: true,
+      articlesFound: 1,
+      articlesNew: 1,
+    });
+    expect(transitionFetchSpy).toHaveBeenCalledTimes(2);
+    expect(String(transitionFetchSpy.mock.calls[0]?.[0])).toContain('.rss');
+    expect(String(transitionFetchSpy.mock.calls[1]?.[0])).toContain('.json');
+    const poll2RssHeaders = new Headers(
+      (transitionFetchSpy.mock.calls[0]?.[1] as RequestInit | undefined)
+        ?.headers,
+    );
+    const poll2JsonHeaders = new Headers(
+      (transitionFetchSpy.mock.calls[1]?.[1] as RequestInit | undefined)
+        ?.headers,
+    );
+    expect(poll2RssHeaders.has('if-none-match')).toBe(false);
+    expect(poll2RssHeaders.has('if-modified-since')).toBe(false);
+    expect(poll2JsonHeaders.has('if-none-match')).toBe(false);
+    expect(poll2JsonHeaders.has('if-modified-since')).toBe(false);
+    expect(
+      db
+        .prepare('SELECT etag, last_modified_header FROM feeds WHERE id = ?')
+        .get('feed-empty-success-transition'),
+    ).toEqual({
+      etag: null,
+      last_modified_header: null,
+    });
+    expect(
+      db
+        .prepare('SELECT guid, title FROM articles WHERE feed_id = ?')
+        .all('feed-empty-success-transition'),
+    ).toEqual([{ guid: 't3_trans1', title: 'Newly Indexed JSON Post' }]);
+  });
+
+  it('never leaks populated JSON fallback validators to RSS or RSS validators to JSON across consecutive polls', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { ingestFeed } = await import('#lib/server/feed/ingester.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    const EMPTY_SEARCH_ATOM_XML = `<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>search results : isolatedvalidators</title>
+</feed>`;
+    const RSS_ETAG = 'W/"isolated-rss-v1"';
+    const RSS_LAST_MODIFIED = 'Sun, 06 Dec 2026 05:00:00 GMT';
+    const JSON_ETAG = '"isolated-json-v1"';
+    const JSON_LAST_MODIFIED = 'Sun, 06 Dec 2026 05:05:00 GMT';
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, source_type, enabled, created_at, updated_at)
+       VALUES (?, ?, ?, 'reddit', 1, ?, ?)`,
+    ).run(
+      'feed-isolated-validators',
+      'https://www.reddit.com/search?q=isolatedvalidators',
+      'search: isolatedvalidators',
+      now,
+      now,
+    );
+
+    let pollNumber = 0;
+    const isolatedFetchSpy = vi
+      .fn()
+      .mockImplementation(async (input: unknown, init?: RequestInit) => {
+        const url = String(input);
+        const reqHeaders = new Headers(init?.headers);
+        if (url.includes('.rss')) {
+          // If a JSON validator ever reached RSS, fail loudly with a bogus 304
+          if (
+            reqHeaders.get('if-none-match') === JSON_ETAG ||
+            reqHeaders.get('if-modified-since') === JSON_LAST_MODIFIED
+          ) {
+            return new Response(null, { status: 304 });
+          }
+          if (pollNumber === 1) {
+            return new Response(EMPTY_SEARCH_ATOM_XML, {
+              status: 200,
+              headers: {
+                'content-type': 'application/atom+xml; charset=UTF-8',
+                etag: RSS_ETAG,
+                'last-modified': RSS_LAST_MODIFIED,
+              },
+            });
+          }
+          if (pollNumber === 2) {
+            return new Response(SUBREDDIT_ATOM_XML, {
+              status: 200,
+              headers: {
+                'content-type': 'application/atom+xml; charset=UTF-8',
+                etag: RSS_ETAG,
+                'last-modified': RSS_LAST_MODIFIED,
+              },
+            });
+          }
+          // Poll 3: RSS returns 403 after Poll 2 stored RSS validators
+          return new Response('Forbidden', {
+            status: 403,
+            headers: { 'content-type': 'text/plain' },
+          });
+        }
+
+        // If an RSS validator ever reached JSON, fail loudly with a bogus 304
+        if (
+          reqHeaders.get('if-none-match') === RSS_ETAG ||
+          reqHeaders.get('if-modified-since') === RSS_LAST_MODIFIED
+        ) {
+          return new Response(null, { status: 304 });
+        }
+        return new Response(
+          JSON.stringify({
+            data: {
+              children: [
+                {
+                  kind: 't3',
+                  data: {
+                    id: `iso${pollNumber}`,
+                    name: `t3_iso${pollNumber}`,
+                    title: `JSON Fallback Post ${pollNumber}`,
+                    permalink: `/r/rust/comments/iso${pollNumber}/json_fallback/`,
+                    is_self: true,
+                    subreddit: 'rust',
+                  },
+                },
+              ],
+            },
+          }),
+          {
+            status: 200,
+            headers: {
+              'content-type': 'application/json',
+              etag: JSON_ETAG,
+              'last-modified': JSON_LAST_MODIFIED,
+            },
+          },
+        );
+      });
+    vi.stubGlobal('fetch', isolatedFetchSpy);
+
+    // Poll 1: empty RSS 200 + populated JSON 200 with JSON validators -> ingests JSON item without persisting JSON validators
+    pollNumber = 1;
+    const poll1 = await ingestFeed({ feedId: 'feed-isolated-validators' });
+    expect(poll1).toMatchObject({
+      success: true,
+      articlesFound: 1,
+      articlesNew: 1,
+    });
+    expect(
+      db
+        .prepare('SELECT etag, last_modified_header FROM feeds WHERE id = ?')
+        .get('feed-isolated-validators'),
+    ).toEqual({
+      etag: null,
+      last_modified_header: null,
+    });
+
+    // Poll 2: RSS must NOT receive Poll 1's JSON validators, and populated RSS 200 stores RSS validators
+    pollNumber = 2;
+    isolatedFetchSpy.mockClear();
+    const poll2 = await ingestFeed({ feedId: 'feed-isolated-validators' });
+    expect(poll2).toMatchObject({
+      success: true,
+      articlesFound: 2,
+      articlesNew: 2,
+    });
+    expect(isolatedFetchSpy).toHaveBeenCalledTimes(1);
+    const poll2RssHeaders = new Headers(
+      (isolatedFetchSpy.mock.calls[0]?.[1] as RequestInit | undefined)?.headers,
+    );
+    expect(poll2RssHeaders.has('if-none-match')).toBe(false);
+    expect(poll2RssHeaders.has('if-modified-since')).toBe(false);
+    expect(
+      db
+        .prepare('SELECT etag, last_modified_header FROM feeds WHERE id = ?')
+        .get('feed-isolated-validators'),
+    ).toEqual({
+      etag: RSS_ETAG,
+      last_modified_header: RSS_LAST_MODIFIED,
+    });
+
+    // Poll 3: RSS fails with 403 (after receiving Poll 2's RSS validators); JSON fallback must NOT receive RSS validators and must NOT persist JSON validators
+    pollNumber = 3;
+    isolatedFetchSpy.mockClear();
+    const poll3 = await ingestFeed({ feedId: 'feed-isolated-validators' });
+    expect(poll3).toMatchObject({
+      success: true,
+      articlesFound: 1,
+      articlesNew: 1,
+    });
+    expect(isolatedFetchSpy).toHaveBeenCalledTimes(2);
+    const poll3RssHeaders = new Headers(
+      (isolatedFetchSpy.mock.calls[0]?.[1] as RequestInit | undefined)?.headers,
+    );
+    const poll3JsonHeaders = new Headers(
+      (isolatedFetchSpy.mock.calls[1]?.[1] as RequestInit | undefined)?.headers,
+    );
+    expect(poll3RssHeaders.get('if-none-match')).toBe(RSS_ETAG);
+    expect(poll3RssHeaders.get('if-modified-since')).toBe(RSS_LAST_MODIFIED);
+    expect(poll3JsonHeaders.has('if-none-match')).toBe(false);
+    expect(poll3JsonHeaders.has('if-modified-since')).toBe(false);
+    expect(
+      db
+        .prepare('SELECT etag, last_modified_header FROM feeds WHERE id = ?')
+        .get('feed-isolated-validators'),
+    ).toEqual({
+      etag: null,
+      last_modified_header: null,
+    });
   });
 });
