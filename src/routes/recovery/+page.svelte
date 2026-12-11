@@ -139,6 +139,7 @@
   let batchBoostButtonEl = $state<HTMLButtonElement | null>(null);
   let loadMoreButtonEl = $state<HTMLButtonElement | null>(null);
   let retryRecoveryButtonEl = $state<HTMLButtonElement | null>(null);
+  let offlineBannerEl = $state<HTMLDivElement | null>(null);
   let offlineRefreshButtonEl = $state<HTMLButtonElement | null>(null);
   let nextCursor = $state<string | null>(null);
   let boundedNextCursor = $state<string | null>(null);
@@ -926,14 +927,13 @@
     options: { silent?: boolean; trigger?: HTMLElement | null } = {},
   ) {
     const { silent = false, trigger } = options;
-    const focusGuard = !silent
-      ? createFocusGuard(
-          trigger ??
-            (() =>
-              offlineRefreshButtonEl ??
-              findElementById('recovery-offline-refresh-button')),
-        )
-      : null;
+    const focusGuard = createFocusGuard([
+      offlineBannerEl,
+      trigger,
+      () =>
+        offlineRefreshButtonEl ??
+        findElementById('recovery-offline-refresh-button'),
+    ]);
     const refreshSeq = ++refreshLiveSequence;
     refreshingLive = true;
     if (!silent) {
@@ -944,7 +944,7 @@
         silent: true,
         bypassSyntheticFallback: true,
       });
-      if (!settled || !focusGuard) return;
+      if (!settled) return;
       await tick();
       if (offlineFallback) {
         focusGuard.restore([
@@ -2593,6 +2593,7 @@
 
   {#if offlineFallback}
     <div
+      bind:this={offlineBannerEl}
       data-offline-banner
       class="mb-6 flex flex-col gap-3 rounded-2xl border border-secondary-400/30 bg-secondary-500/10 p-4 text-sm text-surface-100 sm:flex-row sm:items-center sm:justify-between"
       role="status"

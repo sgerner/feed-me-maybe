@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { getContext, untrack } from 'svelte';
+  import { getContext, tick, untrack } from 'svelte';
   import { goto } from '$app/navigation';
   import { page } from '$app/state';
   import { SvelteSet } from 'svelte/reactivity';
@@ -42,6 +42,12 @@
     buildSyndicationUrl,
     buildTokensSettingsHref,
   } from '#lib/syndication.ts';
+  import {
+    createFocusGuard,
+    findArticleCardAnchor,
+    findElementById,
+    runWithFocusHandoff,
+  } from '#lib/utils/focus.ts';
   import {
     SHELL_FEED_STATE_CONTEXT_KEY,
     type ShellFeedStateContext,
@@ -362,11 +368,6 @@
     }
   }
 
-  function dismissFeedTokenCallout(): void {
-    feedTokenCalloutDismissed = true;
-    writeFeedTokenCalloutDismissed();
-  }
-
   $effect(() =>
     subscribePrivateDataCleared(() => {
       privateDataCleared = true;
@@ -384,6 +385,38 @@
   let cachedFeedToken = $state(readSessionFeedToken());
   let copiedSavedFeed = $state(false);
   let feedTokenCalloutDismissed = $state(readFeedTokenCalloutDismissed());
+  let feedTokenCalloutEl = $state<HTMLElement | null>(null);
+  let dismissFeedTokenButtonEl = $state<HTMLButtonElement | null>(null);
+  let allFilterButtonEl = $state<HTMLButtonElement | null>(null);
+  let getFeedUrlLinkEl = $state<HTMLAnchorElement | null>(null);
+
+  async function dismissFeedTokenCallout(
+    trigger?: HTMLButtonElement | null,
+  ): Promise<void> {
+    const focusGuard = createFocusGuard([
+      feedTokenCalloutEl,
+      trigger ?? (() => dismissFeedTokenButtonEl),
+    ]);
+    await runWithFocusHandoff(
+      () => {
+        feedTokenCalloutDismissed = true;
+        writeFeedTokenCalloutDismissed();
+      },
+      [
+        () => {
+          for (const item of articles) {
+            const anchor = findArticleCardAnchor(item.id);
+            if (anchor) return anchor;
+          }
+          return null;
+        },
+        () => allFilterButtonEl,
+        () => getFeedUrlLinkEl,
+        () => findElementById('main-content'),
+      ],
+      { guard: focusGuard, flush: tick },
+    );
+  }
 
   $effect(() => {
     if (typeof window === 'undefined') return;
@@ -713,6 +746,7 @@
   >
     {#snippet actions()}
       <a
+        bind:this={getFeedUrlLinkEl}
         href={savedFeedTokensHref}
         data-get-saved-feed-url
         class="btn preset-tonal inline-flex items-center gap-1.5 no-underline"
@@ -756,6 +790,7 @@
     <div class="feed-sort-tabs" role="group" aria-label="Filter saved articles">
       <button
         type="button"
+        bind:this={allFilterButtonEl}
         class="feed-sort-tab"
         class:feed-sort-tab-active={!currentUnreadOnly &&
           !currentInProgressOnly}
@@ -794,6 +829,7 @@
   </FeedToolbar>
   {#if !cachedFeedToken && !feedTokenCalloutDismissed}
     <section
+      bind:this={feedTokenCalloutEl}
       aria-label="Feed token notice"
       data-saved-feed-token-callout
       class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-white/10 bg-white/[0.03] px-3.5 py-2.5 backdrop-blur-md"
@@ -827,8 +863,9 @@
         </a>
         <button
           type="button"
+          bind:this={dismissFeedTokenButtonEl}
           class="btn preset-tonal h-8 px-2.5 text-xs"
-          onclick={dismissFeedTokenCallout}
+          onclick={(event) => void dismissFeedTokenCallout(event.currentTarget)}
         >
           Dismiss
         </button>

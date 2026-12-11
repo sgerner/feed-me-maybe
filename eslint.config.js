@@ -316,7 +316,7 @@ const SHARED_OFFLINE_RESTRICTED_REGEXES = [
   SERVER_MODULE_REGEX,
   BROWSER_MODULE_REGEX,
   ALL_OFFLINE_MODULE_REGEX,
-  '^\\./(?:db|index|outbox|state|store|sync|types)(?:\\.[tj]s)?$|^\\./?$',
+  '^\\./(?:data-envelope|db|index|outbox|state|store|sync|types)(?:\\.[tj]s)?$|^\\./?$',
   SERVICE_WORKER_ENTRY_REGEX,
   CLOUDFLARE_WORKER_REGEX,
   TEST_HARNESS_REGEX,
@@ -771,6 +771,7 @@ export default [
   // Worker-safe offline modules shared between Browser and Service Worker
   {
     files: [
+      'src/lib/offline/data-envelope.ts',
       'src/lib/offline/db.ts',
       'src/lib/offline/outbox.ts',
       'src/lib/offline/state.ts',

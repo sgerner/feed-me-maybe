@@ -143,6 +143,7 @@ import {
   clearOfflinePrivateData,
   enqueueOfflineMutation,
   getCachedHistoryArticles,
+  waitForInFlightOnlineSaves,
 } from '#lib/offline/index.ts';
 import HistoryPage from './+page.svelte';
 import SavedPage from '../saved/+page.svelte';
@@ -253,7 +254,8 @@ describe('/history +page.svelte pagination, offline shelf fallback, sign-out cle
       await unmount(mounted);
       mounted = null;
     }
-    await clearOfflinePrivateData();
+    await waitForInFlightOnlineSaves('reader');
+    await new Promise((resolve) => setTimeout(resolve, 0));
     for (const toast of [...getToasts()]) {
       removeToast(toast.id);
     }
@@ -1450,5 +1452,459 @@ describe('/history +page.svelte pagination, offline shelf fallback, sign-out cle
     expect(env.container.textContent).toContain('3 read stories.');
     expect(env.container.textContent).not.toContain('Science Story Read');
     expect(env.container.textContent).not.toContain('Design Story Read');
+  });
+
+  it('preserves active filters on initial offline mount, online-to-offline filter changes, and OFFLINE_ARTICLES_CHANGED_EVENT without reverting to unfiltered newest-first cache', async () => {
+    const now = Date.now();
+    const dayMs = 86_400_000;
+    await cacheHistoryArticles('reader', [
+      {
+        id: 'hist-feed1-old',
+        url: 'https://example.com/f1-old',
+        title: 'Feed 1 Older Recent Story',
+        feed_id: 'feed-1',
+        feed_title: 'Feed One',
+        feed_category: 'Systems',
+        feed_enabled: true,
+        read: true,
+        read_at: now - 3 * dayMs,
+        hidden: false,
+      },
+      {
+        id: 'hist-feed1-new',
+        url: 'https://example.com/f1-new',
+        title: 'Feed 1 Newer Recent Story',
+        feed_id: 'feed-1',
+        feed_title: 'Feed One',
+        feed_category: 'Systems',
+        feed_enabled: true,
+        read: true,
+        read_at: now - 1 * dayMs,
+        hidden: false,
+      },
+      {
+        id: 'hist-feed1-too-old',
+        url: 'https://example.com/f1-too-old',
+        title: 'Feed 1 Too Old Story',
+        feed_id: 'feed-1',
+        feed_title: 'Feed One',
+        feed_category: 'Systems',
+        feed_enabled: true,
+        read: true,
+        read_at: now - 20 * dayMs,
+        hidden: false,
+      },
+      {
+        id: 'hist-feed2-new',
+        url: 'https://example.com/f2-new',
+        title: 'Feed 2 Other Story',
+        feed_id: 'feed-2',
+        feed_title: 'Feed Two',
+        feed_category: 'Design',
+        feed_enabled: true,
+        read: true,
+        read_at: now - 1_000,
+        hidden: false,
+      },
+    ]);
+
+    // 1. Cold initial offline mount with filtered URL + fallback payload
+    vi.stubGlobal('navigator', { onLine: false });
+    pageState.page.url = new URL(
+      'http://localhost/history?feedId=feed-1&range=7d&sort=oldest',
+    );
+    pageState.page.data = {
+      ...pageState.page.data,
+      sessionId: 'offline',
+      offlineFallback: true,
+    };
+
+    mounted = mount(HistoryPage, {
+      target: mainEl,
+      props: {
+        data: {
+          articles: [],
+          page: 1,
+          totalPages: 1,
+          totalArticles: 0,
+          initialHasMore: false,
+          nextCursor: null,
+          snapshotAt: 0,
+          feedId: 'feed-1',
+          category: '',
+          range: '7d',
+          from: '',
+          to: '',
+          sort: 'oldest',
+          readAfter: now - 7 * dayMs,
+          invalidCustomRange: false,
+          offlineFallback: true,
+        },
+      },
+    });
+    flushSync();
+
+    await vi.waitFor(() => {
+      const renderedIds = Array.from(
+        env.container.querySelectorAll<HTMLElement>('[data-article-id]'),
+      ).map((el) => el.dataset.articleId);
+      expect(renderedIds).toEqual(['hist-feed1-old', 'hist-feed1-new']);
+    });
+    expect(env.container.textContent).toContain('2 read stories.');
+    expect(env.container.textContent).not.toContain('Feed 1 Too Old Story');
+    expect(env.container.textContent).not.toContain('Feed 2 Other Story');
+
+    // 2. OFFLINE_ARTICLES_CHANGED_EVENT re-applies filterAndSortOfflineHistory (not unfiltered newest-first)
+    await cacheHistoryArticles('reader', [
+      {
+        id: 'hist-feed1-mid',
+        url: 'https://example.com/f1-mid',
+        title: 'Feed 1 Middle Recent Story',
+        feed_id: 'feed-1',
+        feed_title: 'Feed One',
+        feed_category: 'Systems',
+        feed_enabled: true,
+        read: true,
+        read_at: now - 2 * dayMs,
+        hidden: false,
+      },
+      {
+        id: 'hist-feed2-latest',
+        url: 'https://example.com/f2-latest',
+        title: 'Feed 2 Brand New Story',
+        feed_id: 'feed-2',
+        feed_title: 'Feed Two',
+        feed_category: 'Design',
+        feed_enabled: true,
+        read: true,
+        read_at: now - 500,
+        hidden: false,
+      },
+    ]);
+    env.window.dispatchEvent(
+      new env.window.Event('feed-me-maybe:offline-articles-changed'),
+    );
+    flushSync();
+
+    await vi.waitFor(() => {
+      const renderedIds = Array.from(
+        env.container.querySelectorAll<HTMLElement>('[data-article-id]'),
+      ).map((el) => el.dataset.articleId);
+      expect(renderedIds).toEqual([
+        'hist-feed1-old',
+        'hist-feed1-mid',
+        'hist-feed1-new',
+      ]);
+    });
+    expect(env.container.textContent).toContain('3 read stories.');
+    expect(env.container.textContent).not.toContain('Feed 2 Brand New Story');
+
+    await unmount(mounted);
+    mounted = null;
+    mainEl.innerHTML = '';
+
+    // 3. Online-to-offline filter transition discards stale online snapshot and hydrates filtered cache
+    vi.stubGlobal('navigator', { onLine: true });
+    pageState.page.url = new URL('http://localhost/history');
+    pageState.page.data = {
+      ...pageState.page.data,
+      sessionId: 'sess-1',
+      offlineFallback: false,
+    };
+
+    const reactiveData = createReactiveBox({
+      articles: [
+        {
+          id: 'online-stale-story',
+          url: 'https://example.com/online-stale',
+          title: 'Stale Online Story',
+          feed_id: 'feed-2',
+          feed_title: 'Feed Two',
+          feed_category: 'Design',
+          feed_enabled: true,
+          read: true,
+          read_at: now - 100,
+          hidden: false,
+        },
+      ] as OfflineArticle[],
+      page: 1,
+      totalPages: 1,
+      totalArticles: 1,
+      initialHasMore: false,
+      nextCursor: null as string | null,
+      snapshotAt: now,
+      snapshotRevision: 1,
+      offlineFallback: false,
+    });
+
+    mounted = mount(HistoryPage, {
+      target: mainEl,
+      props: {
+        get data() {
+          return reactiveData.current;
+        },
+      },
+    });
+    flushSync();
+    expect(env.container.textContent).toContain('Stale Online Story');
+
+    // User loses connectivity and changes filters to feed-1 + 7d + oldest
+    vi.stubGlobal('navigator', { onLine: false });
+    pageState.page.url = new URL(
+      'http://localhost/history?feedId=feed-1&range=7d&sort=oldest',
+    );
+    reactiveData.current = {
+      articles: [],
+      page: 1,
+      totalPages: 1,
+      totalArticles: 0,
+      initialHasMore: false,
+      nextCursor: null,
+      snapshotAt: 0,
+      snapshotRevision: 0,
+      offlineFallback: true,
+    };
+    flushSync();
+
+    await vi.waitFor(() => {
+      const renderedIds = Array.from(
+        env.container.querySelectorAll<HTMLElement>('[data-article-id]'),
+      ).map((el) => el.dataset.articleId);
+      expect(renderedIds).toEqual([
+        'hist-feed1-old',
+        'hist-feed1-mid',
+        'hist-feed1-new',
+      ]);
+    });
+    expect(env.container.textContent).not.toContain('Stale Online Story');
+    expect(env.container.textContent).toContain('3 read stories.');
+  });
+  it('hands off focus when Clear history drops historyCount to 0, returns focus when saved stories remain, and handles dialog cancel when disabled', async () => {
+    const unsavedArticle: OfflineArticle & { read_at: number } = {
+      id: 'hist-focus-unsaved-1',
+      url: 'https://example.com/focus-unsaved-1',
+      title: 'Focus Unsaved Story',
+      feed_id: 'feed-1',
+      feed_title: 'Feed One',
+      feed_enabled: true,
+      read: true,
+      read_at: 2_000,
+      saved: false,
+      thumbs_up: false,
+      hidden: false,
+    };
+    const savedArticle: OfflineArticle & { read_at: number } = {
+      id: 'hist-focus-saved-1',
+      url: 'https://example.com/focus-saved-1',
+      title: 'Focus Saved Story',
+      feed_id: 'feed-1',
+      feed_title: 'Feed One',
+      feed_enabled: true,
+      read: true,
+      read_at: 3_000,
+      saved: true,
+      thumbs_up: false,
+      hidden: false,
+    };
+
+    const reactiveData = createReactiveBox({
+      articles: [unsavedArticle],
+      page: 1,
+      totalPages: 1,
+      totalArticles: 1,
+      initialHasMore: false,
+      nextCursor: null as string | null,
+      snapshotAt: 20_000,
+      snapshotRevision: 10,
+      offlineFallback: false,
+    });
+
+    mounted = mount(HistoryPage, {
+      target: mainEl,
+      props: {
+        get data() {
+          return reactiveData.current;
+        },
+      },
+    });
+    flushSync();
+
+    const clearTrigger = env.container.querySelector(
+      '[data-clear-history]',
+    ) as HTMLButtonElement;
+    const searchReadLink = env.container.querySelector(
+      'a[href="/search?q=is%3Aread"]',
+    ) as HTMLAnchorElement;
+    expect(clearTrigger).toBeTruthy();
+    expect(searchReadLink).toBeTruthy();
+
+    // 1. Cancel while Clear history is enabled restores focus to Clear history
+    clearTrigger.focus();
+    clearTrigger.click();
+    flushSync();
+    let dialog = env.container.querySelector(
+      '[role="alertdialog"]',
+    ) as HTMLElement;
+    expect(dialog).toBeTruthy();
+    let cancelBtn = Array.from(dialog.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Cancel',
+    ) as HTMLButtonElement;
+    cancelBtn.focus();
+    cancelBtn.click();
+    flushSync();
+    await vi.waitFor(() => {
+      expect(env.container.querySelector('[role="alertdialog"]')).toBeNull();
+      expect(env.document.activeElement).toBe(clearTrigger);
+    });
+
+    // 2. Cancel when Clear history becomes disabled falls back to Search read
+    clearTrigger.focus();
+    clearTrigger.click();
+    flushSync();
+    dialog = env.container.querySelector('[role="alertdialog"]') as HTMLElement;
+    vi.stubGlobal('navigator', { onLine: false });
+    env.window.dispatchEvent(new env.window.Event('offline'));
+    flushSync();
+    expect(clearTrigger.disabled).toBe(true);
+    cancelBtn = Array.from(dialog.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Cancel',
+    ) as HTMLButtonElement;
+    cancelBtn.focus();
+    cancelBtn.click();
+    flushSync();
+    await vi.waitFor(() => {
+      expect(env.container.querySelector('[role="alertdialog"]')).toBeNull();
+      expect(env.document.activeElement).toBe(searchReadLink);
+    });
+
+    // Restore online state
+    vi.stubGlobal('navigator', { onLine: true });
+    env.window.dispatchEvent(new env.window.Event('online'));
+    flushSync();
+    expect(clearTrigger.disabled).toBe(false);
+
+    // 3. Confirming Clear history when historyCount drops to 0 moves focus to Search read
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        success: true,
+        cleared: 1,
+        preservedSaved: 0,
+      }),
+    );
+    clearTrigger.focus();
+    clearTrigger.click();
+    flushSync();
+    dialog = env.container.querySelector('[role="alertdialog"]') as HTMLElement;
+    let confirmBtn = Array.from(dialog.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Clear history',
+    ) as HTMLButtonElement;
+    confirmBtn.focus();
+    confirmBtn.click();
+    flushSync();
+    await vi.waitFor(() => {
+      expect(env.container.querySelector('[role="alertdialog"]')).toBeNull();
+      expect(clearTrigger.disabled).toBe(true);
+      expect(env.document.activeElement).toBe(
+        env.container.querySelector('.stream-focus-region[role="region"]'),
+      );
+    });
+
+    // 4. Confirming Clear history when saved items remain returns focus to Clear history
+    reactiveData.current = {
+      ...reactiveData.current,
+      articles: [savedArticle, unsavedArticle],
+      totalArticles: 2,
+      snapshotAt: 25_000,
+      snapshotRevision: 11,
+    };
+    flushSync();
+    await tick();
+    expect(clearTrigger.disabled).toBe(false);
+
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        success: true,
+        cleared: 1,
+        preservedSaved: 1,
+      }),
+    );
+    clearTrigger.focus();
+    clearTrigger.click();
+    flushSync();
+    dialog = env.container.querySelector('[role="alertdialog"]') as HTMLElement;
+    confirmBtn = Array.from(dialog.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Clear history',
+    ) as HTMLButtonElement;
+    confirmBtn.focus();
+    confirmBtn.click();
+    flushSync();
+    await vi.waitFor(() => {
+      expect(env.container.querySelector('[role="alertdialog"]')).toBeNull();
+      expect(clearTrigger.disabled).toBe(false);
+      expect(env.document.activeElement).toBe(clearTrigger);
+    });
+  });
+
+  it('hands off focus to Filter by feed when Reset filters unmounts on /history', async () => {
+    const reactiveData = createReactiveBox({
+      articles: [],
+      page: 1,
+      totalPages: 1,
+      totalArticles: 0,
+      initialHasMore: false,
+      nextCursor: null as string | null,
+      snapshotAt: 30_000,
+      snapshotRevision: 12,
+      offlineFallback: false,
+      feedId: 'feed-tech',
+      category: '',
+      range: '7d' as '7d' | 'all',
+      from: '',
+      to: '',
+      sort: 'oldest' as 'oldest' | 'newest',
+    });
+
+    navMocks.goto.mockImplementationOnce(async () => {
+      reactiveData.current = {
+        ...reactiveData.current,
+        feedId: '',
+        category: '',
+        range: 'all',
+        from: '',
+        to: '',
+        sort: 'newest',
+      };
+      flushSync();
+    });
+
+    mounted = mount(HistoryPage, {
+      target: mainEl,
+      props: {
+        get data() {
+          return reactiveData.current;
+        },
+      },
+    });
+    flushSync();
+
+    const resetBtn = env.container.querySelector(
+      '[data-reset-history-filters]',
+    ) as HTMLButtonElement;
+    const feedSelect = env.container.querySelector(
+      'select[aria-label="Filter by feed"]',
+    ) as HTMLSelectElement;
+    expect(resetBtn).toBeTruthy();
+    expect(feedSelect).toBeTruthy();
+
+    resetBtn.focus();
+    resetBtn.click();
+    flushSync();
+
+    await vi.waitFor(() => {
+      expect(
+        env.container.querySelector('[data-reset-history-filters]'),
+      ).toBeNull();
+      expect(env.document.activeElement).toBe(feedSelect);
+    });
   });
 });

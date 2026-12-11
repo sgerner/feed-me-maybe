@@ -556,3 +556,150 @@ describe('/saved page callout dismissal, header feed actions, and offline in-pro
     expect(env.container.textContent).toContain('2 in-progress saved articles');
   });
 });
+
+describe('/saved +page.svelte feed token notice focus handoff', () => {
+  let env: DomTestEnv;
+  let mainEl: HTMLElement;
+  let mounted: Record<string, unknown> | null = null;
+
+  beforeEach(() => {
+    memory.reset();
+    env = setupDomTestEnv();
+    Object.defineProperty(env.window, 'location', {
+      value: new URL('http://localhost/saved'),
+      configurable: true,
+    });
+    pageState.page.url = new URL('http://localhost/saved');
+    mainEl = env.document.createElement('main');
+    mainEl.id = 'main-content';
+    env.container.appendChild(mainEl);
+    vi.stubGlobal('localStorage', new MemoryStorage());
+    vi.stubGlobal('sessionStorage', new MemoryStorage());
+    vi.stubGlobal('navigator', { onLine: true });
+    vi.stubGlobal(
+      'IntersectionObserver',
+      class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+  });
+
+  afterEach(async () => {
+    if (mounted) {
+      await unmount(mounted);
+      mounted = null;
+    }
+    env.cleanup();
+    vi.unstubAllGlobals();
+    vi.clearAllMocks();
+  });
+
+  it('moves focus to the first saved article card link when dismissing the feed token notice', async () => {
+    const firstArticle: OfflineArticle = {
+      id: 'saved-focus-1',
+      url: 'https://example.com/saved-focus-1',
+      title: 'First Saved Story',
+      feed_id: 'feed-1',
+      feed_title: 'Feed One',
+      feed_enabled: true,
+      read: false,
+      saved: true,
+      thumbs_up: false,
+      hidden: false,
+    };
+
+    mounted = mount(SavedPage, {
+      target: mainEl,
+      props: {
+        data: {
+          articles: [firstArticle],
+          page: 1,
+          totalPages: 1,
+          totalArticles: 1,
+          initialHasMore: false,
+          nextCursor: null,
+          snapshotAt: 1_727_000_020_000,
+          snapshotRevision: 1,
+          serverStateAt: 1_727_000_020_000,
+          offlineFallback: false,
+        },
+      },
+    });
+    flushSync();
+
+    const callout = env.container.querySelector(
+      '[data-saved-feed-token-callout]',
+    ) as HTMLElement;
+    expect(callout).toBeTruthy();
+    const dismissBtn = Array.from(callout.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Dismiss',
+    ) as HTMLButtonElement;
+    expect(dismissBtn).toBeTruthy();
+
+    const firstCardAnchor = env.container.querySelector(
+      '#article-saved-focus-1 .article-card-link',
+    ) as HTMLAnchorElement;
+    expect(firstCardAnchor).toBeTruthy();
+
+    dismissBtn.focus();
+    dismissBtn.click();
+    flushSync();
+
+    await vi.waitFor(() => {
+      expect(
+        env.container.querySelector('[data-saved-feed-token-callout]'),
+      ).toBeNull();
+      expect(env.document.activeElement).toBe(firstCardAnchor);
+    });
+  });
+
+  it('moves focus to the All filter button when dismissing the feed token notice on an empty saved list', async () => {
+    mounted = mount(SavedPage, {
+      target: mainEl,
+      props: {
+        data: {
+          articles: [],
+          page: 1,
+          totalPages: 1,
+          totalArticles: 0,
+          initialHasMore: false,
+          nextCursor: null,
+          snapshotAt: 1_727_000_020_000,
+          snapshotRevision: 1,
+          serverStateAt: 1_727_000_020_000,
+          offlineFallback: false,
+        },
+      },
+    });
+    flushSync();
+
+    const callout = env.container.querySelector(
+      '[data-saved-feed-token-callout]',
+    ) as HTMLElement;
+    expect(callout).toBeTruthy();
+    const dismissBtn = Array.from(callout.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Dismiss',
+    ) as HTMLButtonElement;
+    expect(dismissBtn).toBeTruthy();
+
+    const allFilterBtn = Array.from(
+      env.container.querySelectorAll(
+        '[aria-label="Filter saved articles"] button',
+      ),
+    ).find((btn) => btn.textContent?.trim() === 'All') as HTMLButtonElement;
+    expect(allFilterBtn).toBeTruthy();
+
+    dismissBtn.focus();
+    dismissBtn.click();
+    flushSync();
+
+    await vi.waitFor(() => {
+      expect(
+        env.container.querySelector('[data-saved-feed-token-callout]'),
+      ).toBeNull();
+      expect(env.document.activeElement).toBe(allFilterBtn);
+    });
+  });
+});

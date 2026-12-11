@@ -39,7 +39,12 @@
     getToasts,
     removeToast,
   } from '#lib/stores/toast.svelte.ts';
-  import { focusContentElement } from '#lib/utils/focus.ts';
+  import {
+    createFocusGuard,
+    findElementById,
+    focusContentElement,
+    runWithFocusHandoff,
+  } from '#lib/utils/focus.ts';
   import {
     SHELL_FEED_STATE_CONTEXT_KEY,
     type ShellFeedStateContext,
@@ -123,11 +128,13 @@
     ),
   );
   let privateDataCleared = $state(false);
+  let liveSnapshotUrlSearch = $state(
+    untrack(() => (!initialIsFallback ? pageStore.url.search : '')),
+  );
   let lastLoadedArticles: HistoryArticle[] | null = null;
   let lastFilterSignature = '';
   let historyHydrationSeq = 0;
   const reconciledRemovedIds = new SvelteSet<string>();
-
   const OFFLINE_SHELF_TOAST = 'Showing your saved offline reading shelf';
 
   let isOffline = $state(
@@ -137,7 +144,10 @@
   let clearingHistory = $state(false);
   let historyRootEl = $state<HTMLDivElement | null>(null);
   let clearButtonEl = $state<HTMLButtonElement | null>(null);
+  let clearConfirmDialogEl = $state<HTMLDivElement | null>(null);
   let searchReadLinkEl = $state<HTMLAnchorElement | null>(null);
+  let feedFilterSelectEl = $state<HTMLSelectElement | null>(null);
+  let resetFiltersButtonEl = $state<HTMLButtonElement | null>(null);
   let customFromInput = $state(
     untrack(() => sanitizeHistoryDateInput(data.from)),
   );
@@ -153,7 +163,10 @@
   const offlineScope = $derived(shellFeedState?.getUserId() || userId);
 
   const useFallbackUrlParams = $derived(
-    isFallbackData && !hasLiveHistorySnapshot && !privateDataCleared,
+    isFallbackData &&
+      !privateDataCleared &&
+      (!hasLiveHistorySnapshot ||
+        pageStore.url.search !== liveSnapshotUrlSearch),
   );
   const currentFeedId = $derived(
     typeof data.feedId === 'string'
@@ -467,7 +480,7 @@
   }
 
   function clearOfflineShelfToast(): void {
-    for (const toast of getToasts()) {
+    for (const toast of [...getToasts()]) {
       if (toast.message === OFFLINE_SHELF_TOAST) {
         removeToast(toast.id);
       }
@@ -550,6 +563,8 @@
     if (!isFallbackData) {
       privateDataCleared = false;
       historyHydrationSeq += 1;
+      clearOfflineShelfToast();
+      liveSnapshotUrlSearch = pageStore.url.search;
       const nextRevision = data.snapshotRevision;
       if (
         viewChanged ||
@@ -613,8 +628,10 @@
 
     const scope = offlineScope;
     const onOfflineArticlesChanged = () => {
+      if (privateDataCleared || hasLiveHistorySnapshot) return;
       rehydrateCachedHistory(scope);
     };
+
     window.addEventListener(
       OFFLINE_ARTICLES_CHANGED_EVENT,
       onOfflineArticlesChanged,
@@ -771,14 +788,57 @@
     navigateWithFilters({ sort: nextSort });
   }
 
-  function resetFilters(): void {
-    customFromInput = '';
-    customToInput = '';
-    void goto('/history', { replace: true, reset: false });
+  function getClearHistoryFallbackTargets() {
+    return [
+      () => clearButtonEl,
+      () => searchReadLinkEl,
+      () => feedFilterSelectEl,
+      () => findElementById('main-content'),
+    ];
   }
 
-  async function confirmClearHistory(): Promise<void> {
+  async function resetFilters(
+    trigger?: HTMLButtonElement | null,
+  ): Promise<void> {
+    const focusGuard = createFocusGuard(
+      trigger ?? (() => resetFiltersButtonEl),
+    );
+    await runWithFocusHandoff(
+      async () => {
+        customFromInput = '';
+        customToInput = '';
+        await goto('/history', { replace: true, reset: false });
+      },
+      [
+        () => feedFilterSelectEl,
+        () => searchReadLinkEl,
+        () => findElementById('main-content'),
+      ],
+      { guard: focusGuard, flush: tick },
+    );
+  }
+
+  async function cancelClearHistory(): Promise<void> {
+    if (clearingHistory) return;
+    const focusGuard = createFocusGuard([clearButtonEl, clearConfirmDialogEl]);
+    await runWithFocusHandoff(
+      () => {
+        confirmingClear = false;
+      },
+      getClearHistoryFallbackTargets(),
+      { guard: focusGuard, flush: tick },
+    );
+  }
+
+  async function confirmClearHistory(
+    triggerEl?: HTMLButtonElement | null,
+  ): Promise<void> {
     if (isClearDisabled) return;
+    const focusGuard = createFocusGuard([
+      triggerEl,
+      clearButtonEl,
+      clearConfirmDialogEl,
+    ]);
     clearingHistory = true;
 
     const clearFilters: {
@@ -879,6 +939,7 @@
         // Keep optimistic cleared state if background refresh fails.
       }
       await tick();
+      if (!focusGuard.hadFocus || !focusGuard.shouldRestore()) return;
       if (clearButtonEl && !clearButtonEl.disabled) {
         clearButtonEl.focus();
       } else {
@@ -946,8 +1007,8 @@
         <span>Clear history</span>
       </button>
       <a
-        href="/search?q=is%3Aread"
         bind:this={searchReadLinkEl}
+        href="/search?q=is%3Aread"
         class="btn preset-tonal no-underline"
       >
         Search read
@@ -976,6 +1037,7 @@
 
   {#if confirmingClear}
     <FeedConfirmDialog
+      bind:element={clearConfirmDialogEl}
       idPrefix="history-clear-confirm"
       heading={hasScopeFilters
         ? 'Clear filtered reading history?'
@@ -995,17 +1057,13 @@
       busy={clearingHistory}
       class="mb-4"
       onConfirm={confirmClearHistory}
-      onCancel={() => {
-        if (!clearingHistory) {
-          confirmingClear = false;
-          void tick().then(() => clearButtonEl?.focus());
-        }
-      }}
+      onCancel={cancelClearHistory}
     />
   {/if}
 
   <FeedToolbar>
     <select
+      bind:this={feedFilterSelectEl}
       aria-label="Filter by feed"
       onchange={handleFeedChange}
       class="select glass-input h-9 !w-auto max-w-[13rem] py-0 pr-8 pl-2.5 text-xs"
@@ -1035,7 +1093,7 @@
       {/each}
     </select>
 
-    <div class="feed-sort-tabs" role="group" aria-label="Date range">
+    <div class="feed-sort-tabs flex-wrap" role="group" aria-label="Date range">
       {#each HISTORY_DATE_RANGE_OPTIONS as option (option.value)}
         <button
           type="button"
@@ -1052,9 +1110,10 @@
     {#if hasActiveFilters}
       <button
         type="button"
+        bind:this={resetFiltersButtonEl}
         data-reset-history-filters
         class="btn preset-tonal h-9 px-3 text-xs"
-        onclick={resetFilters}
+        onclick={(event) => void resetFilters(event.currentTarget)}
       >
         Reset filters
       </button>
