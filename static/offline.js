@@ -696,14 +696,6 @@
       mutation.visibleArticleIds.length
         ? { visibleArticleIds: mutation.visibleArticleIds }
         : {}),
-      ...(String(mutation.type) === 'reading_checkpoint' && mutation.checkpoint
-        ? {
-            ratio: mutation.checkpoint.ratio,
-            headingId: mutation.checkpoint.headingId,
-            headingText: mutation.checkpoint.headingText,
-            updatedAt: mutation.checkpoint.updatedAt,
-          }
-        : {}),
       ...(String(mutation.type) === 'open' &&
       'hideOnOpen' in mutation &&
       typeof mutation.hideOnOpen === 'boolean'
