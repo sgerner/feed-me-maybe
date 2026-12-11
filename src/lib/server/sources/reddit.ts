@@ -1411,9 +1411,13 @@ export async function fetchRedditSource(
     return rssResult;
   }
 
+  const hasEmptyRssFallback = rssResult.success;
   const fallbackRetryAt = !rssResult.success ? rssResult.retryAt : undefined;
 
   if (deadline.aborted) {
+    if (hasEmptyRssFallback) {
+      return rssResult;
+    }
     return {
       success: false,
       items: [],
@@ -1430,11 +1434,13 @@ export async function fetchRedditSource(
     ...(options.authorization ? { Authorization: options.authorization } : {}),
     ...(options.cookie ? { Cookie: options.cookie } : {}),
   };
-  if (options.etag) {
-    headers['If-None-Match'] = options.etag;
-  }
-  if (options.lastModified) {
-    headers['If-Modified-Since'] = options.lastModified;
+  if (!hasEmptyRssFallback) {
+    if (options.etag) {
+      headers['If-None-Match'] = options.etag;
+    }
+    if (options.lastModified) {
+      headers['If-Modified-Since'] = options.lastModified;
+    }
   }
 
   try {
@@ -1472,6 +1478,9 @@ export async function fetchRedditSource(
 
     if (response.status === 304) {
       await response.body?.cancel();
+      if (hasEmptyRssFallback) {
+        return rssResult;
+      }
       return {
         success: true,
         items: [],
@@ -1480,6 +1489,11 @@ export async function fetchRedditSource(
         ...(resolvedEtag ? { etag: resolvedEtag } : {}),
         ...(resolvedLastModified ? { lastModified: resolvedLastModified } : {}),
       };
+    }
+
+    if (hasEmptyRssFallback && !response.ok) {
+      await response.body?.cancel();
+      return rssResult;
     }
 
     const resolvedRetryAt =
@@ -1538,6 +1552,9 @@ export async function fetchRedditSource(
       !contentType.includes('application/json') &&
       text.trim().startsWith('<')
     ) {
+      if (hasEmptyRssFallback) {
+        return rssResult;
+      }
       return {
         success: false,
         items: [],
@@ -1551,6 +1568,9 @@ export async function fetchRedditSource(
     try {
       json = JSON.parse(text);
     } catch {
+      if (hasEmptyRssFallback) {
+        return rssResult;
+      }
       return {
         success: false,
         items: [],
@@ -1562,6 +1582,9 @@ export async function fetchRedditSource(
 
     // Reddit sometimes returns error objects instead of listings
     if (json && (json.error || json.reason || json.message)) {
+      if (hasEmptyRssFallback) {
+        return rssResult;
+      }
       const rawErrorDetail = String(json.message || json.reason || json.error);
       const errorDetail = redactBoundedSecrets(
         rawErrorDetail,
@@ -1577,15 +1600,38 @@ export async function fetchRedditSource(
 
     const { items, title } = parseRedditJson(json);
 
+    if (hasEmptyRssFallback && items.length === 0) {
+      return rssResult;
+    }
+
+    const rssMetadata = hasEmptyRssFallback
+      ? {
+          ...(rssResult.description
+            ? { description: rssResult.description }
+            : {}),
+          ...(rssResult.link ? { link: rssResult.link } : {}),
+          ...(rssResult.imageUrl ? { imageUrl: rssResult.imageUrl } : {}),
+        }
+      : {};
+
     return {
       success: true,
       httpStatus: response.status,
       items,
-      title: title || source.subreddit || source.username || 'Reddit',
+      title:
+        title ||
+        (hasEmptyRssFallback ? rssResult.title?.trim() : undefined) ||
+        source.subreddit ||
+        source.username ||
+        'Reddit',
+      ...rssMetadata,
       ...(resolvedEtag ? { etag: resolvedEtag } : {}),
       ...(resolvedLastModified ? { lastModified: resolvedLastModified } : {}),
     };
   } catch (err: unknown) {
+    if (hasEmptyRssFallback) {
+      return rssResult;
+    }
     const caughtResult = buildCaughtFetchErrorResult(
       err,
       'Unknown Reddit fetch error',
