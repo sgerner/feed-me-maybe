@@ -6183,13 +6183,6 @@
      */
     const navigateToOfflineNeighbor = (targetArticle, autoStart) => {
       path = '/articles/' + encodeURIComponent(targetArticle.id);
-      if (window.location) {
-        try {
-          window.location.pathname = path;
-        } catch {
-          // Ignore read-only location.pathname in real browsers.
-        }
-      }
       try {
         const hist =
           typeof window !== 'undefined' && 'history' in window && window.history
