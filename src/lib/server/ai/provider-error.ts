@@ -1,5 +1,6 @@
 import { redactSecrets } from '#lib/server/ai/redact.ts';
 import {
+  isPermanentSafeFetchError,
   readResponseText,
   retryAtFromHeader as parseNetworkRetryAtFromHeader,
 } from '#lib/server/network.ts';
@@ -22,6 +23,50 @@ export class ProviderHttpError extends Error {
       ![408, 425, 429].includes(this.status)
     );
   }
+}
+
+export function collectErrorChain(error: unknown): unknown[] {
+  const seen = new Set<unknown>();
+  const chain: unknown[] = [];
+  let current: unknown = error;
+  while (current !== undefined && current !== null && !seen.has(current)) {
+    seen.add(current);
+    chain.push(current);
+    current =
+      typeof current === 'object' && 'cause' in current
+        ? (current as { cause?: unknown }).cause
+        : undefined;
+  }
+  return chain;
+}
+
+export function extractProviderHttpError(
+  error: unknown,
+): ProviderHttpError | null {
+  for (const item of collectErrorChain(error)) {
+    if (item instanceof ProviderHttpError) {
+      return item;
+    }
+  }
+  return null;
+}
+
+export function isPermanentAiError(error: unknown): boolean {
+  for (const item of collectErrorChain(error)) {
+    if (item instanceof ProviderHttpError && item.permanent) {
+      return true;
+    }
+    if (
+      item instanceof Error &&
+      (item as { permanent?: unknown }).permanent === true
+    ) {
+      return true;
+    }
+    if (isPermanentSafeFetchError(item)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export type AiAttemptRequestIdentity = {

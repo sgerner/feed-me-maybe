@@ -112,10 +112,11 @@ export function resolveHistoryDateBounds(options: {
   readAfter?: number;
   readBefore?: number;
   invalidCustomRange: boolean;
+  incompleteCustomRange: boolean;
 } {
   const now = options.now ?? Date.now();
   if (options.range === 'all') {
-    return { invalidCustomRange: false };
+    return { invalidCustomRange: false, incompleteCustomRange: false };
   }
   if (options.range === 'today') {
     const date = new Date(now);
@@ -128,18 +129,24 @@ export function resolveHistoryDateBounds(options: {
       0,
       0,
     );
-    return { readAfter: startOfToday, invalidCustomRange: false };
+    return {
+      readAfter: startOfToday,
+      invalidCustomRange: false,
+      incompleteCustomRange: false,
+    };
   }
   if (options.range === '7d') {
     return {
       readAfter: Math.max(0, now - 7 * DAY_MS),
       invalidCustomRange: false,
+      incompleteCustomRange: false,
     };
   }
   if (options.range === '30d') {
     return {
       readAfter: Math.max(0, now - 30 * DAY_MS),
       invalidCustomRange: false,
+      incompleteCustomRange: false,
     };
   }
 
@@ -150,12 +157,15 @@ export function resolveHistoryDateBounds(options: {
     readBefore !== undefined &&
     readAfter > readBefore
   ) {
-    return { invalidCustomRange: true };
+    return { invalidCustomRange: true, incompleteCustomRange: false };
   }
+  const incompleteCustomRange =
+    readAfter === undefined && readBefore === undefined;
   return {
     ...(readAfter !== undefined ? { readAfter } : {}),
     ...(readBefore !== undefined ? { readBefore } : {}),
     invalidCustomRange: false,
+    incompleteCustomRange,
   };
 }
 

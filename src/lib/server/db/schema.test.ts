@@ -77,6 +77,7 @@ describe('Drizzle schema parity with runtime migrations', () => {
         expect.arrayContaining([
           'idx_articles_url',
           'idx_articles_normalized_title',
+          'idx_articles_unread_visible_fetched',
           'idx_article_ai_metadata_status_recency',
           'idx_articles_recovery_uncleared_order',
           'idx_articles_feed_recovery_uncleared_order',
@@ -399,6 +400,67 @@ describe('Drizzle schema parity with runtime migrations', () => {
       expect(indexSql).toBeDefined();
       expect(indexSql).toContain('reading_progress_ratio');
     } finally {
+      runtimeHandle.cleanup();
+    }
+  });
+
+  it('creates idx_articles_unread_visible_fetched in migration 232 matching Drizzle schema DDL and stays idempotent', async () => {
+    const emptySnapshot = await generateSQLiteDrizzleJson({});
+    const currentSnapshot = await generateSQLiteDrizzleJson(schema);
+    const statements = await generateSQLiteMigration(
+      emptySnapshot,
+      currentSnapshot,
+    );
+
+    const drizzleDb = new Database(':memory:');
+    const runtimeHandle = createTestDb('feed-me-maybe-mig-232-');
+    try {
+      for (const statement of statements) {
+        drizzleDb.exec(statement);
+      }
+
+      const db = runtimeHandle.db;
+      db.exec('DROP INDEX IF EXISTS idx_articles_unread_visible_fetched');
+      db.prepare('DELETE FROM schema_migrations WHERE version = 232').run();
+
+      const { initializeDatabase } = await import('./migrate');
+      initializeDatabase();
+      // Second startup must remain idempotent
+      initializeDatabase();
+
+      const drizzleSql = drizzleDb
+        .prepare(
+          "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_articles_unread_visible_fetched'",
+        )
+        .pluck()
+        .get() as string | undefined;
+      const runtimeSql = db
+        .prepare(
+          "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_articles_unread_visible_fetched'",
+        )
+        .pluck()
+        .get() as string | undefined;
+
+      expect(drizzleSql).toBeDefined();
+      expect(runtimeSql).toBeDefined();
+
+      const normalizeIndexSql = (sqlText: string) =>
+        sqlText
+          .replace(/`/g, '')
+          .replace(/"/g, '')
+          .replace(/\barticles\./gi, '')
+          .replace(/\s*\(\s*/g, '(')
+          .replace(/\s*\)\s*/g, ')')
+          .replace(/\s*,\s*/g, ', ')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .toLowerCase();
+
+      expect(normalizeIndexSql(drizzleSql!)).toBe(
+        normalizeIndexSql(runtimeSql!),
+      );
+    } finally {
+      drizzleDb.close();
       runtimeHandle.cleanup();
     }
   });

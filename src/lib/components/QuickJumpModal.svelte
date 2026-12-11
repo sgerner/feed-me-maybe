@@ -30,6 +30,7 @@
     sidebarUnreadOnly = false,
     defaultSort = 'ranked',
     defaultFeedFilter = 'all',
+    offline = false,
     onSelect,
     onCommand,
     previouslyFocused = null,
@@ -47,6 +48,7 @@
     sidebarUnreadOnly?: boolean;
     defaultSort?: ArticleStreamSort;
     defaultFeedFilter?: FeedStreamFilter;
+    offline?: boolean;
     onSelect?: () => void;
     onCommand?: (commandId: string) => void | Promise<void>;
     previouslyFocused?: HTMLElement | null;
@@ -82,6 +84,7 @@
       sidebarUnreadOnly,
       defaultSort,
       defaultFeedFilter,
+      offline,
     }),
   );
 
@@ -152,9 +155,8 @@
   }
 
   async function selectItem(item: QuickJumpItem | null): Promise<void> {
-    if (!item) return;
+    if (!item || item.disabled) return;
     if (item.kind === 'command') {
-      if (item.disabled) return;
       const opener = lastOpener;
       navigatedOnClose = true;
       open = false;
@@ -383,8 +385,7 @@
         class="min-h-0 flex-1 space-y-1 overflow-y-auto pr-1"
       >
         {#each displayedItems as item, index (item.id)}
-          {@const isDisabled =
-            item.kind === 'command' && Boolean(item.disabled)}
+          {@const isDisabled = Boolean(item.disabled)}
           {@const isFallbackSeparator =
             Boolean(searchFallbackItem) &&
             item.id === searchFallbackItem?.id &&
@@ -431,7 +432,7 @@
                       ? 'text-primary-300'
                       : 'text-surface-300')
                   : 'shrink-0 rounded-full bg-white/5 px-2 py-0.5 text-[11px] font-medium ' +
-                    (item.badge === 'Paused'
+                    (item.badge === 'Paused' || item.badge === 'Offline'
                       ? 'text-surface-300'
                       : 'text-primary-300')}
               >

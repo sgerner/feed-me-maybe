@@ -276,7 +276,7 @@ async function probeSynthesizedSpecs(input: {
       ]);
 
       let result = await fetchFeed(spec.url, {
-        adoptSelfLink: true,
+        adoptSelfLink: false,
         deadline: attemptDeadline,
         proxyBaseUrl: initialUseProxy ? effectiveProxyBaseUrl : undefined,
         ...(userAgent ? { userAgent } : {}),
@@ -299,7 +299,7 @@ async function probeSynthesizedSpecs(input: {
           AbortSignal.timeout(PLATFORM_ATTEMPT_TIMEOUT_MS),
         ]);
         const proxied = await fetchFeed(spec.url, {
-          adoptSelfLink: true,
+          adoptSelfLink: false,
           deadline: proxyDeadline,
           proxyBaseUrl: effectiveProxyBaseUrl,
           ...(userAgent ? { userAgent } : {}),

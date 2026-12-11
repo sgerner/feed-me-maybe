@@ -97,6 +97,20 @@ export const POST: RequestHandler = async ({
   );
 
   if (mode === 'archive') {
+    if (!force && hasNonEmptyArticleBody(article.archive_content)) {
+      const storedArchiveTitle = article.archive_title?.trim() || '';
+      const storedArchiveUrl = article.archive_url?.trim() || '';
+      const storedImageUrl = article.image_url?.trim() || '';
+      return Response.json({
+        content: article.archive_content,
+        archiveContent: article.archive_content,
+        ...(storedArchiveTitle ? { archiveTitle: storedArchiveTitle } : {}),
+        ...(storedImageUrl ? { imageUrl: storedImageUrl } : {}),
+        ...(storedArchiveUrl ? { archiveUrl: storedArchiveUrl } : {}),
+        ai_summary: readReaderVisibleAiSummary(params.id, db),
+      });
+    }
+
     const targetUrl = getArticlePublisherTargetUrl(article);
     if (!targetUrl) {
       return Response.json(

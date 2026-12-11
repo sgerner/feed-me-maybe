@@ -36,6 +36,7 @@ import {
   applyTriageActionToArticle,
   canRestoreReaderArticle,
   deriveInitialReaderHideReason,
+  enqueueTriageMutations,
   executeArticleTriage,
   getCardTriageActions,
   isOpenHiddenReaderState,
@@ -45,6 +46,9 @@ import {
   resolveReaderToggleRead,
   sendArticleToExternalService,
   shareArticleLink,
+  submitArticleStateMutation,
+  submitArticleStateUndo,
+  syncMutationWatermark,
   toOfflineMutationType,
   toStateAction,
   triageActionLabel,
@@ -1448,5 +1452,123 @@ describe('shared client triage helper', () => {
     expect((dispatchEvent.mock.calls[0]?.[0] as CustomEvent).detail).toEqual({
       scope: 'user-1',
     });
+  });
+
+  it('supports single-ID and batch payloads, explicit 401/transient classification, and fallback watermark advancement in submitArticleStateMutation and submitArticleStateUndo', async () => {
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        operationId: 'op-batch-1',
+        warning: '  Webhook delivery delayed  ',
+        changes: [
+          { articleId: 'a-1', changed: true, createdAt: 1_700_000_010_000 },
+          { articleId: 'a-2', changed: true, createdAt: 1_700_000_020_500.9 },
+        ],
+      }),
+    );
+
+    const batchRes = await submitArticleStateMutation({
+      scope: 'user-1',
+      articleIds: ['a-1', 'a-2'],
+      action: 'boost',
+      idempotencyKey: 'batch-key-1',
+      queuedAt: 1_700_000_000_000,
+    });
+    expect(batchRes.kind).toBe('ok');
+    if (batchRes.kind === 'ok') {
+      expect(batchRes.effectiveWatermark).toBe(1_700_000_020_500);
+      expect(batchRes.data.warning).toBe('  Webhook delivery delayed  ');
+    }
+    expect(mocks.advanceServerStateWatermark).toHaveBeenCalledWith(
+      'user-1',
+      1_700_000_020_500,
+    );
+    const [, batchInit] = mocks.fetchWithCsrf.mock.calls[0] as [
+      string,
+      RequestInit,
+    ];
+    expect(JSON.parse(String(batchInit.body))).toEqual({
+      articleIds: ['a-1', 'a-2'],
+      action: 'boost',
+      idempotencyKey: 'batch-key-1',
+      queuedAt: 1_700_000_000_000,
+    });
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401 }),
+    );
+    const unauthorizedRes = await submitArticleStateMutation({
+      scope: 'user-1',
+      articleId: 'a-1',
+      action: 'restore',
+      idempotencyKey: 'single-key-1',
+      queuedAt: 1_700_000_000_001,
+    });
+    expect(unauthorizedRes).toEqual({ kind: 'unauthorized' });
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      new Response('Service Unavailable', { status: 503 }),
+    );
+    const transientRes = await submitArticleStateUndo({
+      scope: 'user-1',
+      operationId: 'op-batch-1',
+    });
+    expect(transientRes).toEqual({
+      kind: 'transient',
+      reason: 'http',
+      status: 503,
+    });
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: 'Invalid operation' }), {
+        status: 400,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    const errorRes = await submitArticleStateUndo({
+      scope: 'user-1',
+      operationId: 'op-invalid',
+    });
+    expect(errorRes).toEqual({
+      kind: 'http_error',
+      status: 400,
+      payload: { error: 'Invalid operation' },
+      message: 'Invalid operation',
+    });
+
+    vi.stubGlobal('navigator', { onLine: false });
+    const offlineUndo = await submitArticleStateUndo({
+      scope: 'user-1',
+      operationId: 'op-offline',
+    });
+    expect(offlineUndo).toEqual({ kind: 'transient', reason: 'offline' });
+  });
+
+  it('always emits feed-me-maybe:outbox-changed from enqueueTriageMutations and advances fallback watermark in syncMutationWatermark', async () => {
+    const dispatchEvent = vi.fn();
+    vi.stubGlobal('window', { dispatchEvent });
+
+    await enqueueTriageMutations('user-1', []);
+    expect(mocks.enqueueOfflineMutation).not.toHaveBeenCalled();
+    expect(dispatchEvent).not.toHaveBeenCalled();
+
+    await enqueueTriageMutations('user-1', [
+      { articleId: 'a-1', type: 'restore' },
+      { articleId: 'a-2', type: 'boost' },
+    ]);
+    expect(mocks.enqueueOfflineMutation).toHaveBeenCalledTimes(2);
+    expect(dispatchEvent).toHaveBeenCalledTimes(1);
+    expect((dispatchEvent.mock.calls[0]?.[0] as CustomEvent).type).toBe(
+      'feed-me-maybe:outbox-changed',
+    );
+    expect((dispatchEvent.mock.calls[0]?.[0] as CustomEvent).detail).toEqual({
+      scope: 'user-1',
+    });
+
+    const watermark = await syncMutationWatermark('user-1', {}, 1_700_000_123);
+    expect(watermark).toBe(1_700_000_123);
+    expect(mocks.advanceServerStateWatermark).toHaveBeenCalledWith(
+      'user-1',
+      1_700_000_123,
+    );
   });
 });

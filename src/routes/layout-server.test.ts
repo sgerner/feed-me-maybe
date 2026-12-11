@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { deriveClientSessionId } from '#lib/server/auth/session.ts';
 import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
 import { load } from './+layout.server';
 
@@ -238,7 +239,7 @@ describe('+layout.server load feed counts', () => {
     }
   });
 
-  it('propagates session-bound userId across user switches while keeping admin fallback when signed out', async () => {
+  it('propagates session-bound userId and derived session fingerprint across user switches while keeping admin fallback when signed out', async () => {
     const aliceLayout = (await load({
       locals: { sessionId: 'sess-alice', userId: 'alice' },
       depends: () => undefined,
@@ -246,7 +247,10 @@ describe('+layout.server load feed counts', () => {
       sessionId?: string;
       userId: string;
     };
-    expect(aliceLayout.sessionId).toBe('sess-alice');
+    expect(aliceLayout.sessionId).toBe(deriveClientSessionId('sess-alice'));
+    expect(aliceLayout.sessionId).toBeTruthy();
+    expect(aliceLayout.sessionId).not.toBe('sess-alice');
+    expect(aliceLayout.sessionId).not.toBe('offline');
     expect(aliceLayout.userId).toBe('alice');
 
     const bobLayout = (await load({
@@ -256,8 +260,21 @@ describe('+layout.server load feed counts', () => {
       sessionId?: string;
       userId: string;
     };
-    expect(bobLayout.sessionId).toBe('sess-bob');
+    expect(bobLayout.sessionId).toBe(deriveClientSessionId('sess-bob'));
+    expect(bobLayout.sessionId).toBeTruthy();
+    expect(bobLayout.sessionId).not.toBe('sess-bob');
+    expect(bobLayout.sessionId).not.toBe('offline');
+    expect(bobLayout.sessionId).not.toBe(aliceLayout.sessionId);
     expect(bobLayout.userId).toBe('bob');
+
+    const offlineSentinelLayout = (await load({
+      locals: { sessionId: 'offline', userId: 'admin' },
+      depends: () => undefined,
+    } as unknown as Parameters<typeof load>[0])) as {
+      sessionId?: string;
+    };
+    expect(offlineSentinelLayout.sessionId).toBeTruthy();
+    expect(offlineSentinelLayout.sessionId).not.toBe('offline');
 
     const signedOutLayout = (await load({
       locals: {},

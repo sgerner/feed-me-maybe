@@ -59,10 +59,15 @@ describe('AI settings model search combobox and listbox accessibility', () => {
     providers: AiProvider[] = createProvidersFixture(),
     options: {
       configResponse?: Record<string, unknown>;
+      configResponseFn?: () => Response | Promise<Response>;
       providersResponse?: () => Response | Promise<Response>;
       onPostConfig?: (
         body: Record<string, unknown>,
-      ) => Record<string, unknown> | void;
+      ) =>
+        | Response
+        | Record<string, unknown>
+        | void
+        | Promise<Response | Record<string, unknown> | void>;
       onPostTest?: (
         body: Record<string, unknown>,
       ) => Response | Promise<Response> | Record<string, unknown>;
@@ -130,7 +135,10 @@ describe('AI settings model search combobox and listbox accessibility', () => {
           const parsedBody = init.body
             ? (JSON.parse(String(init.body)) as Record<string, unknown>)
             : {};
-          const nextConfig = options.onPostConfig?.(parsedBody);
+          const nextConfig = await options.onPostConfig?.(parsedBody);
+          if (nextConfig instanceof Response) {
+            return nextConfig;
+          }
           if (nextConfig) {
             currentConfigResponse = nextConfig;
           } else if (parsedBody.clear) {
@@ -141,6 +149,9 @@ describe('AI settings model search combobox and listbox accessibility', () => {
             };
           }
           return Response.json({ success: true });
+        }
+        if (options.configResponseFn) {
+          return await options.configResponseFn();
         }
         return Response.json(currentConfigResponse);
       }),
@@ -1081,5 +1092,313 @@ describe('AI settings model search combobox and listbox accessibility', () => {
     expect(safeAnchor?.getAttribute('href')).toBe(
       'https://docs.safe.example/reference',
     );
+  });
+
+  it('shows visible inline status on background AI toggle success and reverts with a visible alert on failure without sr-only duplication', async () => {
+    let failNextToggle = false;
+    const { target } = await mountAiSettingsPage(createProvidersFixture(), {
+      configResponse: {
+        aiEnabled: true,
+        aiConfigured: true,
+        configs: [
+          {
+            id: 'cfg-1',
+            provider_id: 'openai',
+            model_id: 'gpt-model-01',
+            enabled: 1,
+            has_api_key: true,
+            model_available: true,
+          },
+        ],
+      },
+      onPostConfig(body) {
+        if (typeof body.enabled === 'boolean') {
+          if (failNextToggle) {
+            return Response.json({ error: 'Database locked' }, { status: 500 });
+          }
+          return Response.json({ success: true });
+        }
+      },
+    });
+
+    const processingSection = target.querySelector(
+      'section[aria-labelledby="ai-processing-heading"]',
+    ) as HTMLElement;
+    const toggle = processingSection.querySelector(
+      'input[aria-label="Enable background AI processing"]',
+    ) as HTMLInputElement;
+    const srOnly = processingSection.querySelector(
+      'p.sr-only[role="status"]',
+    ) as HTMLElement;
+    expect(toggle.checked).toBe(true);
+
+    // Pause background AI processing -> visible role="status" feedback inside processing card
+    toggle.checked = false;
+    toggle.dispatchEvent(new Event('change', { bubbles: true }));
+    flushSync();
+    await new Promise((resolveTimer) => setTimeout(resolveTimer, 25));
+    flushSync();
+
+    const successFeedback = processingSection.querySelector(
+      '#ai-toggle-feedback',
+    ) as HTMLElement | null;
+    expect(successFeedback).not.toBeNull();
+    expect(successFeedback?.classList.contains('sr-only')).toBe(false);
+    expect(successFeedback?.getAttribute('role')).toBe('status');
+    expect(successFeedback?.getAttribute('aria-live')).toBe('polite');
+    expect(successFeedback?.textContent?.trim()).toBe(
+      'Background AI processing is paused.',
+    );
+    expect(toggle.checked).toBe(false);
+    expect(srOnly.textContent?.trim()).toBe('');
+
+    // Failing re-enable -> reverts checkbox and renders visible role="alert" feedback
+    failNextToggle = true;
+    toggle.checked = true;
+    toggle.dispatchEvent(new Event('change', { bubbles: true }));
+    flushSync();
+    await new Promise((resolveTimer) => setTimeout(resolveTimer, 25));
+    flushSync();
+
+    const errorFeedback = processingSection.querySelector(
+      '#ai-toggle-feedback',
+    ) as HTMLElement | null;
+    expect(errorFeedback).not.toBeNull();
+    expect(errorFeedback?.classList.contains('sr-only')).toBe(false);
+    expect(errorFeedback?.getAttribute('role')).toBe('alert');
+    expect(errorFeedback?.getAttribute('aria-live')).toBe('assertive');
+    expect(errorFeedback?.textContent?.trim()).toBe(
+      'Could not update AI processing.',
+    );
+    expect(toggle.checked).toBe(false);
+    expect(srOnly.textContent?.trim()).toBe('');
+  });
+
+  it('displays visible inline retry counts on HTTP 200 and server error messages on HTTP 409 or network errors', async () => {
+    let retryMode: 'queued' | 'none' | 'conflict' | 'network' = 'queued';
+    const { target } = await mountAiSettingsPage(createProvidersFixture(), {
+      configResponse: {
+        aiEnabled: true,
+        aiConfigured: true,
+        analysisCounts: { pending: 0, ready: 14, failed: 3, skipped: 1 },
+        aiJobCounts: { queued: 0, processing: 0, failed: 2 },
+        configs: [
+          {
+            id: 'cfg-retry',
+            provider_id: 'openai',
+            model_id: 'gpt-model-01',
+            enabled: 1,
+            has_api_key: true,
+            model_available: true,
+          },
+        ],
+      },
+      onPostConfig(body) {
+        if (body.retryFailed === true) {
+          if (retryMode === 'queued') {
+            return Response.json({ success: true, queued: 3 });
+          }
+          if (retryMode === 'none') {
+            return Response.json({ success: true, queued: 0 });
+          }
+          if (retryMode === 'conflict') {
+            return Response.json(
+              {
+                error:
+                  'Choose a supported model or add a custom base URL before retrying.',
+              },
+              { status: 409 },
+            );
+          }
+          return Promise.reject(new Error('Network connection lost.'));
+        }
+      },
+    });
+
+    const processingSection = target.querySelector(
+      'section[aria-labelledby="ai-processing-heading"]',
+    ) as HTMLElement;
+    const srOnly = processingSection.querySelector(
+      'p.sr-only[role="status"]',
+    ) as HTMLElement;
+    const getRetryButton = () =>
+      Array.from(processingSection.querySelectorAll('button')).find((btn) =>
+        btn.textContent?.includes('Retry failed or skipped analyses'),
+      ) as HTMLButtonElement;
+
+    // HTTP 200 with queued count
+    getRetryButton().dispatchEvent(new Event('click', { bubbles: true }));
+    flushSync();
+    await new Promise((resolveTimer) => setTimeout(resolveTimer, 25));
+    flushSync();
+
+    let feedback = processingSection.querySelector(
+      '#ai-retry-feedback',
+    ) as HTMLElement | null;
+    expect(feedback?.getAttribute('role')).toBe('status');
+    expect(feedback?.getAttribute('aria-live')).toBe('polite');
+    expect(feedback?.textContent?.trim()).toBe(
+      'Queued 3 failed or skipped article analyses for retry.',
+    );
+    expect(srOnly.textContent?.trim()).toBe('');
+
+    // HTTP 200 with 0 queued
+    retryMode = 'none';
+    getRetryButton().dispatchEvent(new Event('click', { bubbles: true }));
+    flushSync();
+    await new Promise((resolveTimer) => setTimeout(resolveTimer, 25));
+    flushSync();
+
+    feedback = processingSection.querySelector(
+      '#ai-retry-feedback',
+    ) as HTMLElement | null;
+    expect(feedback?.getAttribute('role')).toBe('status');
+    expect(feedback?.textContent?.trim()).toBe(
+      'No failed or skipped analyses are available to retry.',
+    );
+
+    // HTTP 409 configuration blocker
+    retryMode = 'conflict';
+    getRetryButton().dispatchEvent(new Event('click', { bubbles: true }));
+    flushSync();
+    await new Promise((resolveTimer) => setTimeout(resolveTimer, 25));
+    flushSync();
+
+    feedback = processingSection.querySelector(
+      '#ai-retry-feedback',
+    ) as HTMLElement | null;
+    expect(feedback?.getAttribute('role')).toBe('alert');
+    expect(feedback?.getAttribute('aria-live')).toBe('assertive');
+    expect(feedback?.textContent?.trim()).toBe(
+      'Choose a supported model or add a custom base URL before retrying.',
+    );
+    expect(srOnly.textContent?.trim()).toBe('');
+
+    // Network failure
+    retryMode = 'network';
+    getRetryButton().dispatchEvent(new Event('click', { bubbles: true }));
+    flushSync();
+    await new Promise((resolveTimer) => setTimeout(resolveTimer, 25));
+    flushSync();
+
+    feedback = processingSection.querySelector(
+      '#ai-retry-feedback',
+    ) as HTMLElement | null;
+    expect(feedback?.getAttribute('role')).toBe('alert');
+    expect(feedback?.textContent?.trim()).toBe('Network connection lost.');
+    expect(srOnly.textContent?.trim()).toBe('');
+  });
+
+  it('shows a top recovery banner with a working Retry button when /api/ai/config fails while /api/ai/providers succeeds', async () => {
+    let configCalls = 0;
+    const { document, target, input } = await mountAiSettingsPage(
+      createProvidersFixture(),
+      {
+        configResponseFn() {
+          configCalls += 1;
+          if (configCalls === 1) {
+            return Response.json(
+              { error: 'Temporary failure' },
+              { status: 503 },
+            );
+          }
+          return Response.json({
+            aiEnabled: true,
+            aiConfigured: true,
+            configs: [
+              {
+                id: 'cfg-recovered',
+                provider_id: 'anthropic',
+                model_id: 'claude-3-5-sonnet',
+                custom_base_url: null,
+                enabled: 1,
+                has_api_key: true,
+                model_available: true,
+              },
+            ],
+          });
+        },
+      },
+    );
+
+    const topAlert = target.querySelector(
+      '[role="alert"]',
+    ) as HTMLElement | null;
+    expect(topAlert).not.toBeNull();
+    expect(topAlert?.textContent).toContain('Could not load AI settings.');
+    expect(topAlert?.textContent).not.toContain('Use custom endpoint');
+
+    const retryButton = Array.from(topAlert!.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Retry',
+    ) as HTMLButtonElement | undefined;
+    expect(retryButton).toBeDefined();
+
+    retryButton!.focus();
+    retryButton!.dispatchEvent(new Event('click', { bubbles: true }));
+    flushSync();
+    await new Promise((resolveTimer) => setTimeout(resolveTimer, 25));
+    flushSync();
+
+    expect(configCalls).toBe(2);
+    expect(target.querySelector('[role="alert"]')).toBeNull();
+    expect(input.value).toBe('Claude 3.5 Sonnet');
+    expect(document.activeElement).toBe(input);
+  });
+
+  it('renders recent enrichment failure titles as links to /articles/{article_id} with Untitled article fallback', async () => {
+    const { target } = await mountAiSettingsPage(createProvidersFixture(), {
+      configResponse: {
+        aiEnabled: true,
+        aiConfigured: true,
+        analysisCounts: { pending: 0, ready: 10, failed: 2, skipped: 1 },
+        aiJobCounts: { queued: 0, processing: 0, failed: 2 },
+        recentFailures: [
+          {
+            article_id: 'art-123',
+            title: 'SQLite 3.49 release notes',
+            feed_title: 'SQLite News',
+            analysis_status: 'failed',
+            analysis_error: 'Rate limit exceeded (HTTP 429).',
+            processed_at: 1700000000000,
+          },
+          {
+            article_id: 'art-456',
+            title: '   ',
+            feed_title: 'Systems Weekly',
+            analysis_status: 'skipped',
+            analysis_error: 'No readable body text.',
+            processed_at: 1700000001000,
+          },
+          {
+            article_id: '',
+            title: 'Orphaned failure entry',
+            feed_title: 'Unknown Feed',
+            analysis_status: 'failed',
+            analysis_error: 'Provider timeout.',
+            processed_at: 1700000002000,
+          },
+        ],
+        configs: [],
+      },
+    });
+
+    const processingSection = target.querySelector(
+      'section[aria-labelledby="ai-processing-heading"]',
+    ) as HTMLElement;
+    const links = Array.from(processingSection.querySelectorAll('ul a'));
+    expect(links).toHaveLength(2);
+
+    expect(links[0].getAttribute('href')).toBe('/articles/art-123');
+    expect(links[0].textContent?.trim()).toBe('SQLite 3.49 release notes');
+    expect(links[0].classList.contains('underline')).toBe(true);
+
+    expect(links[1].getAttribute('href')).toBe('/articles/art-456');
+    expect(links[1].textContent?.trim()).toBe('Untitled article');
+    expect(links[1].classList.contains('underline')).toBe(true);
+
+    const items = Array.from(processingSection.querySelectorAll('ul li'));
+    expect(items).toHaveLength(3);
+    expect(items[2].querySelector('a')).toBeNull();
+    expect(items[2].textContent).toContain('Orphaned failure entry');
   });
 });

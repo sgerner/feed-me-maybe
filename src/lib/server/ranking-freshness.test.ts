@@ -435,6 +435,11 @@ describe('ranking freshness after explicit feedback', () => {
       }),
     );
     await processJevArticle('successor-fresh');
+    getDb()
+      .prepare(
+        "UPDATE jobs SET status = 'completed', completed_at = ? WHERE id = ?",
+      )
+      .run(Date.now(), first.id);
 
     const fetchSpy = vi.mocked(globalThis.fetch);
     await runDueJobs({ now: Date.now() + 1, maxJobs: 1 });
@@ -4178,5 +4183,983 @@ describe('ranking freshness after explicit feedback', () => {
       if (prevSecret === undefined) delete process.env.APP_SECRET;
       else process.env.APP_SECRET = prevSecret;
     }
+  });
+
+  it('resolves manual AI model scopes under ai_enabled = false for cooldowns, ready-row errors, pending lease recovery, and APP_SECRET cooldown self-healing', async () => {
+    const prevSecret = process.env.APP_SECRET;
+    process.env.APP_SECRET =
+      'manual-scope-test-secret-0123456789abcdef0123456789abcdef';
+    try {
+      const { getDb } = await import('#lib/server/db/index.ts');
+      const { encrypt } = await import('#lib/server/ai/crypto.ts');
+      const {
+        AI_PROCESS_JOB_TYPE,
+        getProviderCooldown,
+        recoverAbandonedJobs,
+        runDueJobs,
+        setProviderCooldown,
+      } = await import('#lib/server/feed/job-queue.ts');
+      const {
+        getManualAiModelScope,
+        isAiProcessingConfigured,
+        isManualAiConfigured,
+      } = await import('#lib/server/ai/runtime.ts');
+      const { serializePromptSnapshotModelScope } =
+        await import('#lib/server/ai/prompt-snapshots.ts');
+      const { hashPromptEquivalenceInput } =
+        await import('#lib/server/ai/prompts.ts');
+
+      const db = getDb();
+      const now = Date.now();
+
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+         VALUES ('manual-feed', 'https://manual-scope.example/rss', 'Manual Scope Feed', 1, ?, ?)`,
+      ).run(now, now);
+
+      const enc = encrypt(
+        JSON.stringify({ OPENAI_API_KEY: 'sk-manual-scope-secret-key' }),
+      );
+      db.prepare(
+        `INSERT INTO provider_configs
+         (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at)
+         VALUES ('prov-manual', 'custom', 'gpt-4o-mini', ?, ?, 'https://manual-llm.example/v1', 1, ?, ?)`,
+      ).run(enc.encrypted, enc.nonce, now, now);
+
+      // Background AI is OFF; manual AI is still configured.
+      db.prepare(
+        `INSERT OR REPLACE INTO app_settings (key, value, updated_at)
+         VALUES ('ai_enabled', 'false', ?)`,
+      ).run(now);
+      expect(isAiProcessingConfigured(db)).toBe(false);
+      expect(isManualAiConfigured(db)).toBe(true);
+
+      const manualScopeKey = serializePromptSnapshotModelScope(
+        getManualAiModelScope(db),
+      );
+      expect(manualScopeKey).toContain('gpt-4o-mini');
+
+      // Insert articles for manual retry scenarios
+      const insertArticle = db.prepare(
+        `INSERT INTO articles
+         (id, feed_id, guid, url, title, summary, content, read, saved, hidden, fetched_at, created_at, updated_at)
+         VALUES (?, 'manual-feed', ?, ?, ?, 'Summary', ?, 0, 0, 0, ?, ?, ?)`,
+      );
+      insertArticle.run(
+        'art-manual-429-a',
+        'guid-manual-429-a',
+        'https://manual-scope.example/429-a',
+        'Manual 429 Article A',
+        '<p>Manual retry body A with enough text for AI analysis.</p>',
+        now,
+        now,
+        now,
+      );
+      insertArticle.run(
+        'art-manual-429-b',
+        'guid-manual-429-b',
+        'https://manual-scope.example/429-b',
+        'Manual 429 Article B',
+        '<p>Manual retry body B with enough text for AI analysis.</p>',
+        now,
+        now,
+        now,
+      );
+      insertArticle.run(
+        'art-manual-401-ready',
+        'guid-manual-401-ready',
+        'https://manual-scope.example/401-ready',
+        'Manual 401 Ready Article',
+        '<p>Updated stale ready body for manual 401 test.</p>',
+        now,
+        now,
+        now,
+      );
+      db.prepare(
+        `INSERT INTO article_ai_metadata
+         (id, article_id, provider_id, model_id, summary, analysis_status, analysis_error, processed_at, created_at)
+         VALUES ('meta-manual-401-ready', 'art-manual-401-ready', 'custom', 'gpt-4o-mini', 'Prior ready summary', 'ready', '', NULL, ?)`,
+      ).run(now - 5_000);
+
+      // 1. HTTP 429 on manual retry under ai_enabled = 'false' sets cooldown and pauses second queued manual job
+      let providerCalls = 0;
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+        providerCalls += 1;
+        return new Response(
+          JSON.stringify({ error: { message: 'Rate limit exceeded' } }),
+          {
+            status: 429,
+            headers: {
+              'Content-Type': 'application/json',
+              'Retry-After': '120',
+            },
+          },
+        );
+      });
+
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, scheduled_at, created_at)
+         VALUES ('job-manual-429-a', 'ai_process', 'queued', '{"articleId":"art-manual-429-a","feedId":"manual-feed","manual":true}', 0, 3, ?, ?),
+                ('job-manual-429-b', 'ai_process', 'queued', '{"articleId":"art-manual-429-b","feedId":"manual-feed","manual":true}', 0, 3, ?, ?)`,
+      ).run(now, now, now + 1, now + 1);
+
+      // Establish the cooldown before allowing another concurrent slot to claim.
+      await runDueJobs({ now: now + 10, maxJobs: 1, types: ['ai_process'] });
+      await runDueJobs({ now: now + 11, maxJobs: 5, types: ['ai_process'] });
+      expect(providerCalls).toBe(1);
+      const cooldownAfter429 = getProviderCooldown(
+        AI_PROCESS_JOB_TYPE,
+        db,
+        now + 10,
+      );
+      expect(cooldownAfter429).toBeGreaterThan(now + 10);
+      expect(
+        db
+          .prepare("SELECT status FROM jobs WHERE id = 'job-manual-429-b'")
+          .get(),
+      ).toEqual({ status: 'queued' });
+
+      // 2. HTTP 401 terminal failure on stale ready row sets cooldown, preserves ready fields, and stores redacted analysis_error
+      db.prepare(
+        "DELETE FROM jobs WHERE id IN ('job-manual-429-a', 'job-manual-429-b')",
+      ).run();
+      db.prepare(
+        "DELETE FROM app_settings WHERE key = 'provider_cooldown_ai_process'",
+      ).run();
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+        return new Response(
+          JSON.stringify({
+            error: {
+              message:
+                'Unauthorized for key sk-manual-scope-secret-key on provider',
+            },
+          }),
+          { status: 401, headers: { 'Content-Type': 'application/json' } },
+        );
+      });
+
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, scheduled_at, created_at)
+         VALUES ('job-manual-401-ready', 'ai_process', 'queued', '{"articleId":"art-manual-401-ready","feedId":"manual-feed","manual":true}', 2, 3, ?, ?)`,
+      ).run(now + 5_000, now + 5_000);
+
+      await runDueJobs({
+        now: now + 5_010,
+        maxJobs: 1,
+        types: ['ai_process'],
+      });
+      expect(
+        getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now + 5_010),
+      ).toBeGreaterThan(now + 5_010);
+
+      const readyMetaAfter401 = db
+        .prepare(
+          "SELECT summary, model_id, analysis_status, analysis_error, processed_at FROM article_ai_metadata WHERE article_id = 'art-manual-401-ready'",
+        )
+        .get() as {
+        summary: string;
+        model_id: string;
+        analysis_status: string;
+        analysis_error: string;
+        processed_at: number | null;
+      };
+      expect(readyMetaAfter401.summary).toBe('Prior ready summary');
+      expect(readyMetaAfter401.model_id).toBe('gpt-4o-mini');
+      expect(readyMetaAfter401.analysis_status).toBe('ready');
+      expect(readyMetaAfter401.processed_at).toBeNull();
+      expect(readyMetaAfter401.analysis_error).toContain('401');
+      expect(readyMetaAfter401.analysis_error).not.toContain(
+        'sk-manual-scope-secret-key',
+      );
+
+      // 3. Lease expiry on a pending article after persisting requestIdentity under ai_enabled = 'false' transitions metadata to 'failed'
+      insertArticle.run(
+        'art-manual-pending-lease',
+        'guid-manual-pending-lease',
+        'https://manual-scope.example/pending-lease',
+        'Manual Pending Lease Article',
+        '<p>Pending manual article whose worker expires after persisting requestIdentity.</p>',
+        now,
+        now,
+        now,
+      );
+      db.prepare(
+        `INSERT INTO article_ai_metadata
+         (id, article_id, summary, analysis_status, analysis_error, processed_at, created_at)
+         VALUES ('meta-manual-pending-lease', 'art-manual-pending-lease', '', 'pending', '', NULL, ?)`,
+      ).run(now);
+      const pendingPromptHash = hashPromptEquivalenceInput(
+        db
+          .prepare(
+            "SELECT title, author, categories, summary, content FROM articles WHERE id = 'art-manual-pending-lease'",
+          )
+          .get() as {
+          title: string;
+          author: string | null;
+          categories: string | null;
+          summary: string | null;
+          content: string | null;
+        },
+      );
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, started_at, created_at)
+         VALUES ('job-manual-pending-lease', 'ai_process', 'processing', '{"articleId":"art-manual-pending-lease","feedId":"manual-feed","manual":true}', ?, 3, 3, ?, ?)`,
+      ).run(
+        JSON.stringify({
+          requestIdentity: true,
+          promptHash: pendingPromptHash,
+          modelScope: manualScopeKey,
+          configRevision: 1,
+        }),
+        now,
+        now,
+      );
+
+      recoverAbandonedJobs(now + 600_000);
+      const pendingAfterLease = db
+        .prepare(
+          "SELECT analysis_status, analysis_error, processed_at FROM article_ai_metadata WHERE article_id = 'art-manual-pending-lease'",
+        )
+        .get() as {
+        analysis_status: string;
+        analysis_error: string;
+        processed_at: number | null;
+      };
+      expect(pendingAfterLease.analysis_status).toBe('failed');
+      expect(pendingAfterLease.analysis_error).not.toBe('');
+      expect(pendingAfterLease.processed_at).not.toBeNull();
+
+      // 4. Rotating APP_SECRET while ai_enabled = 'false' clears stale cooldown when isManualAiConfigured(db) is true
+      // Switch active provider to a loopback config (which stays usable after APP_SECRET rotation)
+      db.prepare(
+        `UPDATE provider_configs
+         SET custom_base_url = 'http://127.0.0.1:11434/v1',
+             api_key_encrypted = NULL,
+             api_key_nonce = NULL
+         WHERE id = 'prov-manual'`,
+      ).run();
+      setProviderCooldown(AI_PROCESS_JOB_TYPE, now + 120_000, now);
+      expect(getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now + 1_000)).toBe(
+        now + 120_000,
+      );
+
+      // Rotate APP_SECRET
+      process.env.APP_SECRET =
+        'rotated-manual-secret-fedcba9876543210fedcba9876543210';
+      expect(isAiProcessingConfigured(db)).toBe(false);
+      expect(isManualAiConfigured(db)).toBe(true);
+      expect(getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now + 2_000)).toBe(0);
+    } finally {
+      if (prevSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = prevSecret;
+    }
+  });
+
+  it('settles active identityUnavailable failures cleanly, unblocks Jev ranking, stops backfill re-enqueues, and preserves idx_jobs_article_lookup after ANALYZE', async () => {
+    const prevSecret = process.env.APP_SECRET;
+    process.env.APP_SECRET =
+      'identity-unavail-secret-0123456789abcdef0123456789abcdef';
+    try {
+      const { getDb } = await import('#lib/server/db/index.ts');
+      const { encrypt } = await import('#lib/server/ai/crypto.ts');
+      const {
+        enqueueAiBackfill,
+        enqueueAiForEligibleArticles,
+        isArticleReadyForRanking,
+        queueFallbackScoringAfterTerminalCrawl,
+        recoverAbandonedJobs,
+      } = await import('#lib/server/feed/job-queue.ts');
+      const {
+        sqlArticleAiWaveHeld,
+        sqlArticlePendingAiEnrichment,
+        sqlArticleReadyRefreshTerminallyFailed,
+      } = await import('#lib/server/feed/enrichment-sql.ts');
+      const {
+        markTrackedReadyRowsWithChangedPromptsStale,
+        recordPromptSnapshot,
+      } = await import('#lib/server/ai/prompt-snapshots.ts');
+      const { normalizeArticlePromptInput } =
+        await import('#lib/server/ai/prompts.ts');
+      const { flushRankingRefreshQueue, markArticleForRankingRefresh } =
+        await import('#lib/server/ranking-freshness.ts');
+
+      const db = getDb();
+      const now = Date.now();
+
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+         VALUES ('idunavail-feed', 'https://idunavail.example/rss', 'Identity Unavailable Feed', 1, ?, ?)`,
+      ).run(now, now);
+
+      const enc = encrypt(
+        JSON.stringify({ OPENAI_API_KEY: 'sk-idunavail-test-key' }),
+      );
+      db.prepare(
+        `INSERT INTO provider_configs
+         (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at)
+         VALUES ('prov-idunavail', 'custom', 'gpt-4o-mini', ?, ?, 'https://idunavail-llm.example/v1', 1, ?, ?)`,
+      ).run(enc.encrypted, enc.nonce, now, now);
+      db.prepare(
+        `INSERT OR REPLACE INTO app_settings (key, value, updated_at)
+         VALUES ('ai_enabled', 'true', ?)`,
+      ).run(now);
+
+      // 1. Stale ready article hitting terminal identityUnavailable failure
+      db.prepare(
+        `INSERT INTO articles
+         (id, feed_id, guid, url, title, summary, content, read, saved, hidden, jev_score, fetched_at, created_at, updated_at)
+         VALUES ('art-idunavail-ready', 'idunavail-feed', 'guid-idunavail-ready', 'https://idunavail.example/ready', 'Stale Ready Identity Unavailable', 'Summary', '<p>Updated body content before pre-identity terminal failure.</p>', 0, 0, 0, NULL, ?, ?, ?)`,
+      ).run(now - 20_000, now - 20_000, now - 10_000);
+      db.prepare(
+        `INSERT INTO article_ai_metadata
+         (id, article_id, provider_id, model_id, summary, analysis_status, analysis_error, processed_at, created_at)
+         VALUES ('meta-idunavail-ready', 'art-idunavail-ready', 'custom', 'gpt-4o-mini', 'Preserved ready summary', 'ready', '', NULL, ?)`,
+      ).run(now - 30_000);
+      recordPromptSnapshot(
+        db,
+        'art-idunavail-ready',
+        {
+          metadataId: 'meta-idunavail-ready',
+          createdAt: now - 30_000,
+          revision: 1,
+          promptInput: normalizeArticlePromptInput({
+            title: 'Stale Ready Identity Unavailable',
+            author: null,
+            categories: null,
+            summary: 'Old summary',
+            content: '<p>Old body content before update.</p>',
+          }),
+          rankingInput: {
+            title: 'Stale Ready Identity Unavailable',
+            author: '',
+            categories: '',
+            summary: 'Preserved ready summary',
+            contentExcerpt: 'Old body content before update.',
+          },
+          modelScope: {
+            providerId: 'custom',
+            modelId: 'gpt-4o-mini',
+            customBaseUrl: 'https://idunavail-llm.example/v1',
+          },
+          verifiedArticleUpdatedAt: now - 30_000,
+        },
+        now - 30_000,
+      );
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, started_at, created_at)
+         VALUES ('job-idunavail-ready-final', 'ai_process', 'processing', '{"articleId":"art-idunavail-ready","feedId":"idunavail-feed"}', 3, 3, ?, ?)`,
+      ).run(now, now);
+
+      recoverAbandonedJobs(now + 600_000);
+
+      const readyMeta = db
+        .prepare(
+          "SELECT summary, model_id, analysis_status, analysis_error, processed_at FROM article_ai_metadata WHERE article_id = 'art-idunavail-ready'",
+        )
+        .get() as {
+        summary: string;
+        model_id: string;
+        analysis_status: string;
+        analysis_error: string;
+        processed_at: number | null;
+      };
+      expect(readyMeta.summary).toBe('Preserved ready summary');
+      expect(readyMeta.model_id).toBe('gpt-4o-mini');
+      expect(readyMeta.analysis_status).toBe('ready');
+      expect(readyMeta.processed_at).toBeNull();
+      expect(readyMeta.analysis_error).not.toBe('');
+
+      // Watermark recorded so markTrackedReadyRowsWithChangedPromptsStale does not wipe analysis_error
+      expect(
+        markTrackedReadyRowsWithChangedPromptsStale(db, now + 601_000, [
+          'art-idunavail-ready',
+        ]),
+      ).toBe(0);
+      expect(
+        db
+          .prepare(
+            "SELECT analysis_error FROM article_ai_metadata WHERE article_id = 'art-idunavail-ready'",
+          )
+          .get(),
+      ).toEqual({ analysis_error: readyMeta.analysis_error });
+
+      // SQL predicates and ranking readiness
+      const readyPredicateRow = db
+        .prepare(
+          `SELECT ${sqlArticleReadyRefreshTerminallyFailed('a', 'am', '+a.id')} AS terminally_failed,
+                  ${sqlArticlePendingAiEnrichment('a')} AS pending_ai,
+                  ${sqlArticleAiWaveHeld('a')} AS wave_held
+           FROM articles a
+           JOIN article_ai_metadata am ON am.article_id = a.id
+           WHERE a.id = 'art-idunavail-ready'`,
+        )
+        .get() as {
+        terminally_failed: number;
+        pending_ai: number;
+        wave_held: number;
+      };
+      expect(readyPredicateRow).toEqual({
+        terminally_failed: 1,
+        pending_ai: 0,
+        wave_held: 0,
+      });
+      expect(
+        isArticleReadyForRanking('art-idunavail-ready', { waveAware: true }),
+      ).toBe(true);
+
+      // Neither enqueueAiBackfill({ includeFailed: false }) nor enqueueAiForEligibleArticles re-enqueues it
+      expect(
+        enqueueAiBackfill({
+          now: now + 602_000,
+          includeFailed: false,
+          onlyWhenIdle: false,
+        }),
+      ).toBe(0);
+      expect(
+        enqueueAiForEligibleArticles(['art-idunavail-ready'], {
+          now: now + 602_000,
+        }),
+      ).toBe(0);
+
+      // 2. No-metadata article with active identityUnavailable failure
+      db.prepare(
+        `INSERT INTO articles
+         (id, feed_id, guid, url, title, summary, content, read, saved, hidden, jev_score, fetched_at, created_at, updated_at)
+         VALUES ('art-idunavail-nometa', 'idunavail-feed', 'guid-idunavail-nometa', 'https://idunavail.example/nometa', 'No-Meta Identity Unavailable', 'Summary', '<p>No metadata article hitting identityUnavailable terminal failure.</p>', 0, 0, 0, NULL, ?, ?, ?)`,
+      ).run(now - 20_000, now - 20_000, now - 10_000);
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, started_at, created_at)
+         VALUES ('job-idunavail-nometa-final', 'ai_process', 'processing', '{"articleId":"art-idunavail-nometa","feedId":"idunavail-feed"}', 3, 3, ?, ?)`,
+      ).run(now, now);
+
+      recoverAbandonedJobs(now + 600_000);
+
+      // Add an active wave sentinel so sqlArticleAiWaveHeld exercises the no-metadata branch
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, scheduled_at, created_at)
+         VALUES ('job-wave-sentinel-idunavail', 'ai_process', 'queued', '{"articleId":"other-wave-article"}', 0, 3, ?, ?)`,
+      ).run(now + 3_600_000, now);
+
+      const noMetaPredicateRow = db
+        .prepare(
+          `SELECT ${sqlArticlePendingAiEnrichment('a')} AS pending_ai,
+                  ${sqlArticleAiWaveHeld('a')} AS wave_held
+           FROM articles a
+           WHERE a.id = 'art-idunavail-nometa'`,
+        )
+        .get() as { pending_ai: number; wave_held: number };
+      expect(noMetaPredicateRow).toEqual({ pending_ai: 0, wave_held: 0 });
+      expect(
+        isArticleReadyForRanking('art-idunavail-nometa', { waveAware: true }),
+      ).toBe(true);
+
+      // Settled-AI check in queueFallbackScoringAfterTerminalCrawl does not re-enqueue ai_process
+      queueFallbackScoringAfterTerminalCrawl('art-idunavail-nometa', {
+        now: now + 603_000,
+      });
+      const activeAiForNoMeta = db
+        .prepare(
+          `SELECT COUNT(*) AS count FROM jobs
+           WHERE type = 'ai_process' AND status IN ('queued', 'processing')
+             AND json_extract(payload, '$.articleId') = 'art-idunavail-nometa'`,
+        )
+        .get() as { count: number };
+      expect(activeAiForNoMeta.count).toBe(0);
+
+      // 3. Populate tables, run ANALYZE, and verify EXPLAIN QUERY PLAN uses idx_jobs_article_lookup without SCAN jobs
+      const insertNoiseArticle = db.prepare(
+        `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, read, saved, hidden, fetched_at, created_at, updated_at)
+         VALUES (?, 'idunavail-feed', ?, ?, ?, 'Summary', '<p>Body text for query plan stats.</p>', 0, 0, 0, ?, ?, ?)`,
+      );
+      const insertNoiseJob = db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+         VALUES (?, 'ai_process', 'failed', ?, '{"identityUnavailable":true}', 3, 3, ?, ?)`,
+      );
+      for (let i = 0; i < 40; i += 1) {
+        const artId = `art-eqp-noise-${i}`;
+        insertNoiseArticle.run(
+          artId,
+          `guid-eqp-${i}`,
+          `https://idunavail.example/eqp-${i}`,
+          `EQP Noise ${i}`,
+          now - i * 1000,
+          now - i * 1000,
+          now - i * 1000,
+        );
+        insertNoiseJob.run(
+          `job-eqp-noise-${i}`,
+          JSON.stringify({ articleId: artId, feedId: 'idunavail-feed' }),
+          now - i * 1000,
+          now - i * 1000,
+        );
+      }
+      markArticleForRankingRefresh('art-idunavail-ready', now + 600_000);
+      db.exec('ANALYZE');
+
+      const assertUsesJobsIndex = (sql: string, params: unknown[] = []) => {
+        const planRows = db
+          .prepare(`EXPLAIN QUERY PLAN ${sql}`)
+          .all(...params) as Array<{ detail: string }>;
+        const details = planRows.map((row) => row.detail);
+        expect(details.some((d) => /SCAN jobs\b/i.test(d))).toBe(false);
+        expect(details.some((d) => d.includes('idx_jobs_article_lookup'))).toBe(
+          true,
+        );
+      };
+
+      assertUsesJobsIndex(
+        `SELECT a.id FROM articles a
+         JOIN article_ai_metadata am ON am.article_id = a.id
+         WHERE ${sqlArticleReadyRefreshTerminallyFailed('a', 'am', '+a.id')}`,
+      );
+      assertUsesJobsIndex(
+        `SELECT a.id FROM articles a
+         WHERE ${sqlArticlePendingAiEnrichment('a')}`,
+      );
+      assertUsesJobsIndex(
+        `SELECT a.id FROM articles a
+         WHERE ${sqlArticleAiWaveHeld('a')}`,
+      );
+
+      // Capture real SQL from enqueueAiBackfill({ includeFailed: false }), enqueueAiForEligibleArticles, and getFeedbackTargets
+      const origPrepare = db.prepare.bind(db);
+      const capturedPlans: Array<{ label: string; details: string[] }> = [];
+      let currentLabel = '';
+      const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+        sql: string,
+      ) => {
+        const stmt = origPrepare(sql);
+        if (
+          currentLabel &&
+          /^\s*(?:WITH|SELECT)\b/i.test(sql) &&
+          sql.includes('jobs')
+        ) {
+          const origAll = stmt.all.bind(stmt);
+          const origGet = stmt.get.bind(stmt);
+          stmt.all = ((...args: unknown[]) => {
+            const rows = origPrepare(`EXPLAIN QUERY PLAN ${sql}`).all(
+              ...args,
+            ) as Array<{ detail: string }>;
+            capturedPlans.push({
+              label: currentLabel,
+              details: rows.map((r) => r.detail),
+            });
+            return origAll(...args);
+          }) as typeof stmt.all;
+          stmt.get = ((...args: unknown[]) => {
+            const rows = origPrepare(`EXPLAIN QUERY PLAN ${sql}`).all(
+              ...args,
+            ) as Array<{ detail: string }>;
+            capturedPlans.push({
+              label: currentLabel,
+              details: rows.map((r) => r.detail),
+            });
+            return origGet(...args);
+          }) as typeof stmt.get;
+        }
+        return stmt;
+      }) as typeof db.prepare);
+
+      try {
+        currentLabel = 'enqueueAiBackfill';
+        enqueueAiBackfill({
+          now: now + 605_000,
+          includeFailed: false,
+          onlyWhenIdle: false,
+        });
+        currentLabel = 'enqueueAiForEligibleArticles';
+        enqueueAiForEligibleArticles(['art-idunavail-ready'], {
+          now: now + 605_000,
+        });
+        currentLabel = 'flushRankingRefreshQueue';
+        await flushRankingRefreshQueue(now + 605_000);
+        currentLabel = 'queueFallbackScoringAfterTerminalCrawl';
+        queueFallbackScoringAfterTerminalCrawl('art-idunavail-nometa', {
+          now: now + 605_000,
+        });
+      } finally {
+        prepareSpy.mockRestore();
+      }
+
+      expect(capturedPlans.length).toBeGreaterThanOrEqual(4);
+      for (const plan of capturedPlans) {
+        expect(
+          plan.details.some((d) => /SCAN jobs\b/i.test(d)),
+          `${plan.label} should not SCAN jobs:\n${plan.details.join('\n')}`,
+        ).toBe(false);
+      }
+      expect(
+        capturedPlans.some((plan) =>
+          plan.details.some((d) => d.includes('idx_jobs_article_lookup')),
+        ),
+      ).toBe(true);
+    } finally {
+      if (prevSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = prevSecret;
+    }
+  });
+
+  it('uses idx_articles_unread_visible_fetched in getFeedbackTargets without scanning articles or outer temp B-tree sort', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { refreshRankingAfterFeedback } = await import('./ranking-freshness');
+    const db = getDb();
+    const now = Date.now();
+
+    const insertArticle = db.prepare(`
+      INSERT INTO articles (
+        id, feed_id, url, title, read, hidden, rejected, thumbs_down,
+        cleared_at, jev_score, heuristic_score, combined_score,
+        fetched_at, created_at, updated_at
+      ) VALUES (?, 'fresh-feed', ?, ?, ?, ?, ?, ?, ?, ?, 50, ?, ?, ?, ?)
+    `);
+
+    db.transaction(() => {
+      // Seed historical read/hidden/rejected/cleared rows to ensure planner prefers partial index
+      for (let i = 0; i < 600; i += 1) {
+        const ts = now - (i + 1) * 60_000;
+        const isUnreadVisible = i % 10 === 0;
+        insertArticle.run(
+          `plan-art-${String(i).padStart(4, '0')}`,
+          `https://example.com/plan-${i}`,
+          `Compiler release note ${i}`,
+          isUnreadVisible ? 0 : 1,
+          !isUnreadVisible && i % 3 === 0 ? 1 : 0,
+          !isUnreadVisible && i % 7 === 0 ? 1 : 0,
+          !isUnreadVisible && i % 11 === 0 ? 1 : 0,
+          !isUnreadVisible && i % 2 === 0 ? ts + 10 : null,
+          i % 4 === 0 ? null : 0.75,
+          i % 4 === 0 ? null : 68,
+          ts,
+          ts,
+          ts,
+        );
+      }
+    })();
+
+    db.exec('ANALYZE');
+
+    const recentCutoff = now - 60 * 24 * 60 * 60 * 1000;
+    const affectedPlanRows: Array<{ parent: number; detail: string }> = [];
+    const origPrepare = db.prepare.bind(db);
+    const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      if (
+        /SELECT\s+a\.id,\s*a\.feed_id\s+FROM\s+articles\s+a/i.test(sql) &&
+        /ORDER BY a\.fetched_at DESC,\s*a\.id DESC/i.test(sql)
+      ) {
+        const plan = origPrepare(`EXPLAIN QUERY PLAN ${sql}`).all(
+          recentCutoff,
+          0,
+          300,
+        ) as Array<{ parent: number; detail: string }>;
+        affectedPlanRows.push(...plan);
+      }
+      return origPrepare(sql);
+    }) as typeof db.prepare);
+
+    let result: ReturnType<typeof refreshRankingAfterFeedback>;
+    try {
+      result = refreshRankingAfterFeedback({
+        articleIds: ['plan-art-0000'],
+        type: 'thumbs_up',
+        wakePoller: false,
+      });
+    } finally {
+      prepareSpy.mockRestore();
+    }
+
+    expect(result.refreshedArticleIds).toContain('plan-art-0000');
+    expect(result.refreshedArticleIds).toContain('plan-art-0010');
+    expect(result.refreshedArticleIds).not.toContain('plan-art-0001');
+    expect(affectedPlanRows.length).toBeGreaterThan(0);
+
+    const topLevelDetails = affectedPlanRows
+      .filter((row) => row.parent === 0)
+      .map((row) => row.detail);
+    expect(
+      topLevelDetails.some((detail) =>
+        /SEARCH a USING INDEX idx_articles_unread_visible_fetched \(fetched_at>\?\)/i.test(
+          detail,
+        ),
+      ),
+    ).toBe(true);
+    expect(topLevelDetails.some((detail) => /\bSCAN a\b/i.test(detail))).toBe(
+      false,
+    );
+    expect(
+      topLevelDetails.some((detail) =>
+        /USE TEMP B-TREE FOR ORDER BY/i.test(detail),
+      ),
+    ).toBe(false);
+  });
+
+  it('uses idx_user_interactions_manual_watermark in getLatestRankingFeedbackTimestamp and preserves exact watermark semantics', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { getLatestRankingFeedbackTimestamp } =
+      await import('./ranking-freshness');
+    const db = getDb();
+    const baseTime = 1_720_000_000_000;
+
+    await article('wm-art');
+
+    const insertInteraction = db.prepare(`
+      INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+      VALUES (?, 'wm-art', ?, ?, ?)
+    `);
+    db.transaction(() => {
+      for (let i = 0; i < 500; i += 1) {
+        insertInteraction.run(
+          `wm-ui-${i}`,
+          i % 2 === 0 ? 'read' : 'open',
+          baseTime + i * 10,
+          i % 3 === 0 ? '{"auto":true}' : '{"operation_id":"op"}',
+        );
+      }
+      // Latest rows: an auto interaction (must be ignored) and a non-feedback type (must be ignored)
+      insertInteraction.run(
+        'wm-ui-manual-latest',
+        'save',
+        baseTime + 10_000,
+        '{"operation_id":"manual"}',
+      );
+      insertInteraction.run(
+        'wm-ui-auto-newer',
+        'hide',
+        baseTime + 20_000,
+        '{"auto":true,"reason":"hide_on_open"}',
+      );
+      insertInteraction.run(
+        'wm-ui-auto-int-newer',
+        'hide',
+        baseTime + 25_000,
+        '{"auto":1}',
+      );
+      insertInteraction.run(
+        'wm-ui-non-feedback-newer',
+        'reading_checkpoint',
+        baseTime + 30_000,
+        '{"ratio":0.5}',
+      );
+    })();
+
+    db.exec('ANALYZE');
+
+    const watermarkPlans: string[] = [];
+    const origPrepare = db.prepare.bind(db);
+    const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      if (/AS latest_feedback_at FROM/i.test(sql)) {
+        const plan = origPrepare(`EXPLAIN QUERY PLAN ${sql}`).all(
+          'ranking_feedback_revision',
+        ) as Array<{ detail: string }>;
+        watermarkPlans.push(...plan.map((row) => row.detail));
+      }
+      return origPrepare(sql);
+    }) as typeof db.prepare);
+
+    let latestTs: number | null;
+    try {
+      latestTs = getLatestRankingFeedbackTimestamp(db);
+    } finally {
+      prepareSpy.mockRestore();
+    }
+
+    expect(latestTs).toBe(baseTime + 10_000);
+    expect(
+      watermarkPlans.some((detail) =>
+        /SCAN user_interactions USING INDEX idx_user_interactions_manual_watermark/i.test(
+          detail,
+        ),
+      ),
+    ).toBe(true);
+    expect(
+      watermarkPlans.some((detail) =>
+        /idx_user_interactions_type_article/i.test(detail),
+      ),
+    ).toBe(false);
+
+    // Malformed JSON and NULL metadata are treated as non-auto (manual)
+    insertInteraction.run(
+      'wm-ui-invalid-json',
+      'thumbs_up',
+      baseTime + 40_000,
+      'not-valid-json',
+    );
+    expect(getLatestRankingFeedbackTimestamp(db)).toBe(baseTime + 40_000);
+
+    insertInteraction.run('wm-ui-null-meta', 'boost', baseTime + 50_000, null);
+    expect(getLatestRankingFeedbackTimestamp(db)).toBe(baseTime + 50_000);
+
+    // Other branches (app_settings, user_preference_memory, user_preference_memory_archive) still win when newer
+    db.prepare(
+      `INSERT INTO user_preference_memory
+         (id, label, type, polarity, strength, evidence_count, last_reinforced, explanation, created_at)
+       VALUES ('wm-pref', 'topic:systems', 'topic', 'positive', 0.8, 2, ?, '', ?)`,
+    ).run(baseTime + 60_000, baseTime);
+    expect(getLatestRankingFeedbackTimestamp(db)).toBe(baseTime + 60_000);
+
+    db.prepare(
+      `INSERT INTO app_settings (key, value, updated_at)
+       VALUES ('ranking_feedback_revision', '3', ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    ).run(baseTime + 70_000);
+    expect(getLatestRankingFeedbackTimestamp(db)).toBe(baseTime + 70_000);
+  });
+
+  it('recomputes personalized heuristic scores for older non-saved articles beyond 300 rows and 60 days on preference deletion and restoration while bounding ranking_refresh_queue', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applySettingsMutation } = await import('./settings');
+    const db = getDb();
+    const now = Date.now();
+    const dayMs = 86_400_000;
+
+    // Seed 405 recent filler articles (> 300 active window cap and > 400 SQLite IN chunk size)
+    // plus older non-saved articles beyond 300 rows and beyond 60 days, plus an explicitly hidden older article.
+    const insertArticle = db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, summary, categories, jev_score, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+       VALUES (?, 'fresh-feed', ?, ?, '', ?, 0.8, 50, 71, ?, ?, ?)`,
+    );
+    db.transaction(() => {
+      for (let i = 0; i < 405; i++) {
+        const id = `recent-filler-${String(i).padStart(3, '0')}`;
+        insertArticle.run(
+          id,
+          `https://example.com/${id}`,
+          `General news item ${i}`,
+          '[]',
+          now - i * 1_000,
+          now,
+          now,
+        );
+      }
+      // Beyond 300 recent rows (within 60 days, but older than the top 300)
+      insertArticle.run(
+        'beyond-300-nonsaved',
+        'https://example.com/beyond-300-nonsaved',
+        'Rust compiler internals deep dive',
+        '["Rust"]',
+        now - 10 * dayMs,
+        now,
+        now,
+      );
+      // Beyond 60 days and non-saved
+      insertArticle.run(
+        'beyond-60d-nonsaved',
+        'https://example.com/beyond-60d-nonsaved',
+        'Rust compiler benchmarks and WebAssembly notes',
+        '["Rust"]',
+        now - 90 * dayMs,
+        now,
+        now,
+      );
+      // Beyond 60 days, non-saved, explicitly hidden by user
+      insertArticle.run(
+        'beyond-60d-explicit-hide',
+        'https://example.com/beyond-60d-explicit-hide',
+        'Rust compiler migration guide',
+        '["Rust"]',
+        now - 95 * dayMs,
+        now,
+        now,
+      );
+    })();
+
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES ('hide-old-explicit', 'beyond-60d-explicit-hide', 'hide', ?, '{}')`,
+    ).run(now - 5 * dayMs);
+
+    // Seed two active positive preferences: 'topic:rust' (matches our older articles) and 'topic:quantum' (to be deleted first)
+    db.prepare(
+      `INSERT INTO user_preference_memory
+         (id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, explanation, created_at)
+       VALUES
+         ('pref-rust', 'topic:rust', 'topic', 'positive', 0.9, 0.9, 5, ?, '', ?),
+         ('pref-quantum', 'topic:quantum', 'topic', 'positive', 0.8, 0.8, 4, ?, '', ?)`,
+    ).run(now, now, now, now);
+
+    const getHeuristicScore = (id: string): number =>
+      (
+        db
+          .prepare('SELECT heuristic_score FROM articles WHERE id = ?')
+          .get(id) as { heuristic_score: number }
+      ).heuristic_score;
+
+    // 1. Delete one preference while another active preference ('pref-rust') remains.
+    // Older non-saved articles matching 'rust' must receive updated personalized heuristic scores (> 50),
+    // while ranking_refresh_queue stays capped at the 300-row active window.
+    const deleteQuantum = applySettingsMutation(
+      'delete_pref_pref-quantum',
+      'true',
+    );
+    expect(deleteQuantum.success).toBe(true);
+
+    const scoreBeyond300AfterDelete = getHeuristicScore('beyond-300-nonsaved');
+    const scoreBeyond60dAfterDelete = getHeuristicScore('beyond-60d-nonsaved');
+    const scoreHiddenAfterDelete = getHeuristicScore(
+      'beyond-60d-explicit-hide',
+    );
+
+    expect(scoreBeyond300AfterDelete).toBeGreaterThan(50);
+    expect(scoreBeyond60dAfterDelete).toBeGreaterThan(50);
+    // Explicitly hidden article still receives both the -10 hide penalty and the positive preference adjustment
+    expect(scoreHiddenAfterDelete).toBeCloseTo(
+      scoreBeyond300AfterDelete - 10,
+      5,
+    );
+
+    const queueCountAfterDelete = (
+      db
+        .prepare('SELECT COUNT(*) AS count FROM ranking_refresh_queue')
+        .get() as { count: number }
+    ).count;
+    expect(queueCountAfterDelete).toBe(300);
+    expect(
+      db
+        .prepare(
+          `SELECT article_id FROM ranking_refresh_queue
+           WHERE article_id IN ('beyond-300-nonsaved', 'beyond-60d-nonsaved', 'beyond-60d-explicit-hide')`,
+        )
+        .all(),
+    ).toEqual([]);
+
+    // 2. Delete the last remaining active preference ('pref-rust').
+    // With hasPreferences = false, all articles reset to the SQL base formula (with explicit hide penalty).
+    const deleteRust = applySettingsMutation('delete_pref_pref-rust', 'true');
+    expect(deleteRust.success).toBe(true);
+
+    expect(getHeuristicScore('beyond-300-nonsaved')).toBe(50);
+    expect(getHeuristicScore('beyond-60d-nonsaved')).toBe(50);
+    expect(getHeuristicScore('beyond-60d-explicit-hide')).toBe(40);
+
+    // 3. Restore 'pref-rust' from archive via applySettingsMutation.
+    // Older non-saved articles must regain their personalized heuristic scores while the queue stays bounded.
+    const restoreRust = applySettingsMutation('restore_pref_pref-rust', 'true');
+    expect(restoreRust.success).toBe(true);
+
+    expect(getHeuristicScore('beyond-300-nonsaved')).toBeGreaterThan(50);
+    expect(getHeuristicScore('beyond-60d-nonsaved')).toBeGreaterThan(50);
+    expect(getHeuristicScore('beyond-60d-explicit-hide')).toBeCloseTo(
+      getHeuristicScore('beyond-300-nonsaved') - 10,
+      5,
+    );
+
+    const queueCountAfterRestore = (
+      db
+        .prepare('SELECT COUNT(*) AS count FROM ranking_refresh_queue')
+        .get() as { count: number }
+    ).count;
+    expect(queueCountAfterRestore).toBe(300);
+    expect(
+      db
+        .prepare(
+          `SELECT article_id FROM ranking_refresh_queue
+           WHERE article_id IN ('beyond-300-nonsaved', 'beyond-60d-nonsaved', 'beyond-60d-explicit-hide')`,
+        )
+        .all(),
+    ).toEqual([]);
   });
 });

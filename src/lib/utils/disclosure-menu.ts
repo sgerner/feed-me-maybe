@@ -155,7 +155,7 @@ function resolveDetailsElement(
   return null;
 }
 
-export function findDisclosureSummary(
+function findDisclosureSummary(
   details: HTMLDetailsElement | null | undefined,
 ): HTMLElement | null {
   if (!details) return null;

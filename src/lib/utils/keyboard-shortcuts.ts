@@ -250,7 +250,7 @@ export const SHORTCUT_SHELL_CONTEXT_KEY = 'feed-me-maybe:shortcut-shell';
 export type ShortcutGlobalAction =
   'help' | 'add-feed' | 'sync' | 'search' | 'toggle-unread';
 
-export type ShortcutMenuElementLike = {
+type ShortcutMenuElementLike = {
   open?: boolean;
   contains?: (node: unknown) => boolean;
   removeAttribute?: (name: string) => void;
