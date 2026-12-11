@@ -827,6 +827,110 @@ describe('AI provider network restrictions', () => {
     expect(filterErr.permanent).toBe(true);
   });
 
+  it('redacts secrets crossing the 300-character truncation boundary in invalid JSON and refusal errors', async () => {
+    const apiKey = 'boundary-secret-token-9876543210';
+    const leakedPrefix = apiKey.slice(0, 8);
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(`   \n${'x'.repeat(285)}${apiKey} trailing`, {
+            status: 200,
+            headers: { 'Content-Type': 'text/plain' },
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response(`${'y'.repeat(295)}${apiKey}`, {
+            status: 200,
+            headers: { 'Content-Type': 'text/plain' },
+          }),
+        )
+        .mockResolvedValueOnce(
+          Response.json({
+            choices: [
+              {
+                finish_reason: 'stop',
+                message: {
+                  content: null,
+                  refusal: `  \n${'r'.repeat(285)}${apiKey} refused`,
+                },
+              },
+            ],
+          }),
+        )
+        .mockResolvedValueOnce(
+          Response.json({
+            choices: [
+              {
+                finish_reason: 'stop',
+                message: {
+                  content: null,
+                  refusal: `${'q'.repeat(295)}${apiKey}`,
+                },
+              },
+            ],
+          }),
+        ),
+    );
+
+    const client = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey,
+      model: 'gpt-4o-mini',
+    });
+
+    const invalidJsonErr = await client
+      .completeChat('System.', 'Hello')
+      .catch((e: unknown) => e);
+    expect(invalidJsonErr).toBeInstanceOf(Error);
+    const invalidJsonMessage = (invalidJsonErr as Error).message;
+    const invalidJsonPrefix = 'AI provider returned invalid JSON response: ';
+    expect(invalidJsonMessage.startsWith(invalidJsonPrefix)).toBe(true);
+    expect(invalidJsonMessage).toContain('[REDACTED]');
+    expect(invalidJsonMessage).not.toContain(apiKey);
+    expect(invalidJsonMessage).not.toContain(leakedPrefix);
+    expect(
+      invalidJsonMessage.slice(invalidJsonPrefix.length).length,
+    ).toBeLessThanOrEqual(300);
+
+    const tightInvalidJsonErr = await client
+      .completeChat('System.', 'Hello')
+      .catch((e: unknown) => e);
+    expect(tightInvalidJsonErr).toBeInstanceOf(Error);
+    const tightInvalidJsonMessage = (tightInvalidJsonErr as Error).message;
+    expect(tightInvalidJsonMessage).not.toContain(apiKey);
+    expect(tightInvalidJsonMessage).not.toContain(apiKey.slice(0, 5));
+    expect(
+      tightInvalidJsonMessage.slice(invalidJsonPrefix.length).length,
+    ).toBeLessThanOrEqual(300);
+
+    const refusalErr = await client
+      .completeChat('System.', 'Hello')
+      .catch((e: unknown) => e);
+    expect(refusalErr).toBeInstanceOf(AiRefusalError);
+    const refusalMessage = (refusalErr as Error).message;
+    const refusalPrefix = 'AI provider refused request: ';
+    expect(refusalMessage.startsWith(refusalPrefix)).toBe(true);
+    expect(refusalMessage).toContain('[REDACTED]');
+    expect(refusalMessage).not.toContain(apiKey);
+    expect(refusalMessage).not.toContain(leakedPrefix);
+    expect(
+      refusalMessage.slice(refusalPrefix.length).length,
+    ).toBeLessThanOrEqual(300);
+
+    const tightRefusalErr = await client
+      .completeChat('System.', 'Hello')
+      .catch((e: unknown) => e);
+    expect(tightRefusalErr).toBeInstanceOf(AiRefusalError);
+    const tightRefusalMessage = (tightRefusalErr as Error).message;
+    expect(tightRefusalMessage).not.toContain(apiKey);
+    expect(tightRefusalMessage).not.toContain(apiKey.slice(0, 5));
+    expect(
+      tightRefusalMessage.slice(refusalPrefix.length).length,
+    ).toBeLessThanOrEqual(300);
+  });
+
   it('caps HTTP 200 inline error X-RateLimit-Reset and retryAfter durations at DEFAULT_MAX_RETRY_DELAY_MS', async () => {
     vi.stubGlobal(
       'fetch',
@@ -1610,5 +1714,32 @@ describe('AI provider network restrictions', () => {
     });
     await evictedClient.completeChat('Sys', 'Hi', 64, { jsonMode: true });
     expect(firstModelAttempts).toBe(4);
+  });
+
+  it('exposes a read-only isReasoning boolean property on the client object', () => {
+    const reasoningClient = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'o4-mini',
+      isReasoning: true,
+    });
+    const standardClient = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'gpt-4o-mini',
+      isReasoning: false,
+    });
+    const defaultClient = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'gpt-4o-mini',
+    });
+
+    expect(reasoningClient.isReasoning).toBe(true);
+    expect(standardClient.isReasoning).toBe(false);
+    expect(defaultClient.isReasoning).toBe(false);
+    expect(() => {
+      (reasoningClient as { isReasoning: boolean }).isReasoning = false;
+    }).toThrow(TypeError);
   });
 });

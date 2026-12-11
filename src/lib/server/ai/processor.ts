@@ -783,11 +783,13 @@ export async function processArticle(
     manual?: boolean;
     force?: boolean;
     isFinalAttempt?: boolean;
+    signal?: AbortSignal;
     onRequestIdentity?: (identity: AiAttemptRequestIdentity) => void;
   } = {},
 ): Promise<ProcessArticleTelemetry | void> {
   const observer = aiArticleRunObserverStorage.getStore();
   if (observer) observer.entered = true;
+  if (options.signal?.aborted) return;
   const db = getDb();
   const manual = options.manual === true;
   const force = options.force === true;
@@ -935,6 +937,7 @@ export async function processArticle(
       const preCallModelScopeKey =
         serializePromptSnapshotModelScope(readModelScope());
       if (
+        options.signal?.aborted ||
         getAiConfigRevision(db) !== startedRevision ||
         preCallModelScopeKey !== startedModelScopeKey
       ) {
@@ -960,14 +963,23 @@ export async function processArticle(
         'analyzeArticleWithMeta' in client &&
         typeof client.analyzeArticleWithMeta === 'function'
       ) {
-        const result = await client.analyzeArticleWithMeta(input);
+        const result = options.signal
+          ? await client.analyzeArticleWithMeta(input, {
+              signal: options.signal,
+            })
+          : await client.analyzeArticleWithMeta(input);
         analysis = result.analysis;
         model = result.model;
         usage = result.usage;
       } else {
-        analysis = await client.analyzeArticle(input);
+        analysis = options.signal
+          ? await client.analyzeArticle(input, { signal: options.signal })
+          : await client.analyzeArticle(input);
       }
     } catch (error) {
+      if (options.signal?.aborted) {
+        return;
+      }
       if (!isConfigured() || getAiConfigRevision(db) !== startedRevision) {
         return;
       }
@@ -987,6 +999,10 @@ export async function processArticle(
         ? attachAiAttemptRequestIdentity(wrapped, requestIdentity)
         : wrapped;
     }
+  }
+
+  if (options.signal?.aborted) {
+    return;
   }
 
   if (!hasMeaningfulAnalysis(analysis)) {
@@ -1024,6 +1040,7 @@ export async function processArticle(
   const commitOutcome = db
     .transaction((): 'committed' | 'aborted' | 'prompt_changed' => {
       if (
+        options.signal?.aborted ||
         !isConfigured() ||
         getAiConfigRevision(db) !== startedRevision ||
         serializePromptSnapshotModelScope(readModelScope()) !==

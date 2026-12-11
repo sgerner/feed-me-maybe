@@ -104,6 +104,7 @@ export interface OfflineArticle {
   state_changed_at?: number | null;
   heuristic_score?: number | null;
   combined_score?: number | null;
+  offline_base_rank_score?: number | null;
   offline_rank_score?: number | null;
   reading_progress_ratio?: number | null;
   reading_checkpoint_heading_id?: string | null;
@@ -228,6 +229,7 @@ export interface OfflineMutation {
   nextAttemptAt: number;
   state: OfflineMutationState;
   blockedStatus?: number;
+  recoveredCheckpoint400?: boolean;
   processingAt?: number;
   lastError?: string;
 }

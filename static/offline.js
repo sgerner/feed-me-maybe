@@ -683,6 +683,14 @@
       articleId: mutation.articleId,
       type: mutation.type,
       queuedAt: mutation.queuedAt,
+      ...(mutation.type === 'reading_checkpoint' && mutation.checkpoint
+        ? {
+            ratio: mutation.checkpoint.ratio,
+            headingId: mutation.checkpoint.headingId,
+            headingText: mutation.checkpoint.headingText,
+            updatedAt: mutation.checkpoint.updatedAt,
+          }
+        : {}),
       ...(Array.isArray(mutation.visibleArticleIds) &&
       mutation.visibleArticleIds.length
         ? { visibleArticleIds: mutation.visibleArticleIds }
@@ -1333,17 +1341,42 @@
                   : null,
                 items: (req.result || [])
                   .filter((item) => item.scope === scope)
-                  .map((item) =>
-                    item.state === 'processing' &&
-                    (item.processingAt || 0) + processingLeaseMs <= now
-                      ? {
-                          ...item,
-                          state: /** @type {const} */ ('pending'),
-                          processingAt: undefined,
-                          nextAttemptAt: now,
-                        }
-                      : item,
-                  )
+                  .map((item) => {
+                    if (
+                      item.state === 'processing' &&
+                      (item.processingAt || 0) + processingLeaseMs <= now
+                    ) {
+                      return {
+                        ...item,
+                        state: /** @type {const} */ ('pending'),
+                        processingAt: undefined,
+                        nextAttemptAt: now,
+                      };
+                    }
+                    if (
+                      item.type === 'reading_checkpoint' &&
+                      item.state === 'blocked' &&
+                      item.blockedStatus === 400 &&
+                      !item.recoveredCheckpoint400 &&
+                      item.checkpoint &&
+                      typeof item.checkpoint.ratio === 'number' &&
+                      Number.isFinite(item.checkpoint.ratio) &&
+                      item.checkpoint.ratio >= 0 &&
+                      item.checkpoint.ratio <= 1
+                    ) {
+                      return {
+                        ...item,
+                        attempts: 0,
+                        state: /** @type {const} */ ('pending'),
+                        processingAt: undefined,
+                        nextAttemptAt: now,
+                        lastError: undefined,
+                        blockedStatus: undefined,
+                        recoveredCheckpoint400: true,
+                      };
+                    }
+                    return item;
+                  })
                   .sort(compareMutations),
               };
             };
@@ -2294,6 +2327,356 @@
       .replace(/ *\n */g, '\n')
       .replace(/\n{3,}/g, '\n\n')
       .trim();
+  }
+
+  const OFFLINE_RESULTS_PAGE_SIZE = 50;
+  const OFFLINE_SEARCH_INPUT_DEBOUNCE_MS = 150;
+  const OFFLINE_SEARCH_TOKEN_CACHE_LIMIT = 512;
+  const OFFLINE_PRIVATE_DATA_CLEARED_EVENT_NAME =
+    'feed-me-maybe:private-data-cleared';
+  /** @type {readonly string[]} */
+  const EMPTY_SEARCH_TOKENS = Object.freeze([]);
+
+  /**
+   * @typedef {{
+   *   length: number,
+   *   hash: number,
+   *   tokens: readonly string[]
+   * }} FieldTokenCacheSlot
+   */
+
+  /**
+   * @typedef {{
+   *   title?: FieldTokenCacheSlot,
+   *   author?: FieldTokenCacheSlot,
+   *   summary?: FieldTokenCacheSlot,
+   *   content?: FieldTokenCacheSlot,
+   *   feedTitle?: FieldTokenCacheSlot,
+   *   category?: FieldTokenCacheSlot
+   * }} ArticleTokenCacheRecord
+   */
+
+  /**
+   * @typedef {{
+   *   length: number,
+   *   hash: number,
+   *   excerpt: string
+   * }} ArticleExcerptCacheRecord
+   */
+
+  /** @type {WeakMap<object, ArticleTokenCacheRecord>} */
+  let articleTokenCacheByObject = new WeakMap();
+  /** @type {Map<string, ArticleTokenCacheRecord>} */
+  const articleTokenCacheByKey = new Map();
+  /** @type {WeakMap<object, ArticleExcerptCacheRecord>} */
+  let articleExcerptCacheByObject = new WeakMap();
+  /** @type {Map<string, ArticleExcerptCacheRecord>} */
+  const articleExcerptCacheByKey = new Map();
+
+  function clearOfflineSearchCaches() {
+    articleTokenCacheByKey.clear();
+    articleTokenCacheByObject = new WeakMap();
+    articleExcerptCacheByKey.clear();
+    articleExcerptCacheByObject = new WeakMap();
+  }
+
+  if (
+    typeof window !== 'undefined' &&
+    typeof window.addEventListener === 'function'
+  ) {
+    window.addEventListener(
+      OFFLINE_PRIVATE_DATA_CLEARED_EVENT_NAME,
+      clearOfflineSearchCaches,
+    );
+  }
+
+  /**
+   * @param {string} value
+   * @returns {number}
+   */
+  function hashSearchText53(value) {
+    const len = value.length;
+    let h1 = 0xdeadbeef ^ len;
+    let h2 = 0x41c6ce57 ^ len;
+    let i = 0;
+    const limit = len - 3;
+    for (; i < limit; i += 4) {
+      const w1 = (value.charCodeAt(i) << 16) | value.charCodeAt(i + 1);
+      const w2 = (value.charCodeAt(i + 2) << 16) | value.charCodeAt(i + 3);
+      h1 = Math.imul(h1 ^ w1, 2654435761);
+      h2 = Math.imul(h2 ^ w2, 1597334677);
+    }
+    for (; i < len; i += 1) {
+      const ch = value.charCodeAt(i);
+      h1 = Math.imul(h1 ^ ch, 2654435761);
+      h2 = Math.imul(h2 ^ ch, 1597334677);
+    }
+    h1 =
+      Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^
+      Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+    h2 =
+      Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^
+      Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+    return 4294967296 * (2097151 & h2) + (h1 >>> 0);
+  }
+
+  /**
+   * @param {Pick<CachedSearchableArticle, 'id' | 'scope'>} article
+   * @returns {string | null}
+   */
+  function getArticleTokenCacheKey(article) {
+    if (typeof article.id !== 'string' || article.id.trim().length === 0) {
+      return null;
+    }
+    const scope = typeof article.scope === 'string' ? article.scope : '';
+    return `${scope.length}:${scope}\0${article.id}`;
+  }
+
+  /**
+   * @param {string} key
+   * @returns {ArticleTokenCacheRecord | undefined}
+   */
+  function getLruTokenCacheRecord(key) {
+    const existing = articleTokenCacheByKey.get(key);
+    if (existing === undefined) return undefined;
+    articleTokenCacheByKey.delete(key);
+    articleTokenCacheByKey.set(key, existing);
+    return existing;
+  }
+
+  /**
+   * @param {string} key
+   * @param {ArticleTokenCacheRecord} record
+   */
+  function setLruTokenCacheRecord(key, record) {
+    if (articleTokenCacheByKey.has(key)) {
+      articleTokenCacheByKey.delete(key);
+    } else if (
+      articleTokenCacheByKey.size >= OFFLINE_SEARCH_TOKEN_CACHE_LIMIT
+    ) {
+      const oldestKey = articleTokenCacheByKey.keys().next().value;
+      if (oldestKey !== undefined) {
+        articleTokenCacheByKey.delete(oldestKey);
+      }
+    }
+    articleTokenCacheByKey.set(key, record);
+  }
+
+  /**
+   * @param {CachedSearchableArticle} article
+   * @returns {ArticleTokenCacheRecord}
+   */
+  function getOrCreateArticleTokenCacheRecord(article) {
+    const cacheKey = getArticleTokenCacheKey(article);
+    let record = articleTokenCacheByObject.get(article);
+
+    if (cacheKey !== null) {
+      const keyedRecord = getLruTokenCacheRecord(cacheKey);
+      if (keyedRecord !== undefined) {
+        if (record !== keyedRecord) {
+          record = keyedRecord;
+          articleTokenCacheByObject.set(article, record);
+        }
+        return record;
+      }
+      if (record === undefined) {
+        record = {};
+        articleTokenCacheByObject.set(article, record);
+      }
+      setLruTokenCacheRecord(cacheKey, record);
+      return record;
+    }
+
+    if (record === undefined) {
+      record = {};
+      articleTokenCacheByObject.set(article, record);
+    }
+    return record;
+  }
+
+  /**
+   * @param {ArticleTokenCacheRecord} record
+   * @param {keyof ArticleTokenCacheRecord} field
+   * @param {string | null | undefined} rawValue
+   * @returns {readonly string[]}
+   */
+  function resolveCachedFieldTokens(record, field, rawValue) {
+    if (typeof rawValue !== 'string' || rawValue.length === 0) {
+      return EMPTY_SEARCH_TOKENS;
+    }
+    const length = rawValue.length;
+    const hash = hashSearchText53(rawValue);
+    const slot = record[field];
+    if (slot !== undefined && slot.length === length && slot.hash === hash) {
+      return slot.tokens;
+    }
+    const stripped = stripSearchHtml(rawValue);
+    const tokens =
+      stripped.length === 0
+        ? EMPTY_SEARCH_TOKENS
+        : tokenizeNormalizedWords(stripped);
+    record[field] = { length, hash, tokens };
+    return tokens;
+  }
+
+  /**
+   * @param {CachedSearchableArticle} article
+   * @param {SearchFeedMetadata | undefined} fallbackFeed
+   * @param {() => string} getResolvedFeedCategory
+   * @returns {TokenizedArticleFields}
+   */
+  function createLazyTokenizedArticleFields(
+    article,
+    fallbackFeed,
+    getResolvedFeedCategory,
+  ) {
+    /** @type {ArticleTokenCacheRecord | undefined} */
+    let record;
+    /** @type {readonly string[] | undefined} */
+    let titleTokens;
+    /** @type {readonly string[] | undefined} */
+    let authorTokens;
+    /** @type {readonly string[] | undefined} */
+    let summaryTokens;
+    /** @type {readonly string[] | undefined} */
+    let contentTokens;
+    /** @type {readonly string[] | undefined} */
+    let feedTitleTokens;
+    /** @type {readonly string[] | undefined} */
+    let categoryTokens;
+
+    const ensureRecord = () => {
+      if (record === undefined) {
+        record = getOrCreateArticleTokenCacheRecord(article);
+      }
+      return record;
+    };
+
+    return {
+      get title() {
+        if (titleTokens === undefined) {
+          titleTokens = resolveCachedFieldTokens(
+            ensureRecord(),
+            'title',
+            article.title,
+          );
+        }
+        return titleTokens;
+      },
+      get author() {
+        if (authorTokens === undefined) {
+          authorTokens = resolveCachedFieldTokens(
+            ensureRecord(),
+            'author',
+            article.author,
+          );
+        }
+        return authorTokens;
+      },
+      get summary() {
+        if (summaryTokens === undefined) {
+          summaryTokens = resolveCachedFieldTokens(
+            ensureRecord(),
+            'summary',
+            article.summary,
+          );
+        }
+        return summaryTokens;
+      },
+      get content() {
+        if (contentTokens === undefined) {
+          contentTokens = resolveCachedFieldTokens(
+            ensureRecord(),
+            'content',
+            article.content,
+          );
+        }
+        return contentTokens;
+      },
+      get feedTitle() {
+        if (feedTitleTokens === undefined) {
+          const resolvedFeedTitle = (
+            article.feed_title ??
+            fallbackFeed?.title ??
+            ''
+          ).trim();
+          feedTitleTokens = resolveCachedFieldTokens(
+            ensureRecord(),
+            'feedTitle',
+            resolvedFeedTitle,
+          );
+        }
+        return feedTitleTokens;
+      },
+      get category() {
+        if (categoryTokens === undefined) {
+          const resolvedFeedCategory = getResolvedFeedCategory();
+          const itemCategories = article.categories ?? '';
+          const rawCategory =
+            resolvedFeedCategory.length > 0 || itemCategories.length > 0
+              ? `${resolvedFeedCategory} ${itemCategories}`
+              : '';
+          categoryTokens = resolveCachedFieldTokens(
+            ensureRecord(),
+            'category',
+            rawCategory,
+          );
+        }
+        return categoryTokens;
+      },
+    };
+  }
+
+  /**
+   * @param {CachedArticle} article
+   * @returns {string}
+   */
+  function getCachedArticleExcerpt(article) {
+    const raw = article.summary || article.content;
+    if (typeof raw !== 'string' || raw.length === 0) {
+      return '';
+    }
+    const length = raw.length;
+    const hash = hashSearchText53(raw);
+    const cacheKey = getArticleTokenCacheKey(article);
+
+    let cached = articleExcerptCacheByObject.get(article);
+    if (cacheKey !== null) {
+      const keyed = articleExcerptCacheByKey.get(cacheKey);
+      if (keyed !== undefined) {
+        articleExcerptCacheByKey.delete(cacheKey);
+        articleExcerptCacheByKey.set(cacheKey, keyed);
+        cached = keyed;
+        articleExcerptCacheByObject.set(article, keyed);
+      }
+    }
+
+    if (
+      cached !== undefined &&
+      cached.length === length &&
+      cached.hash === hash
+    ) {
+      return cached.excerpt;
+    }
+
+    const excerpt = readableText(raw).slice(0, 280);
+    /** @type {ArticleExcerptCacheRecord} */
+    const nextRecord = { length, hash, excerpt };
+    articleExcerptCacheByObject.set(article, nextRecord);
+    if (cacheKey !== null) {
+      if (articleExcerptCacheByKey.has(cacheKey)) {
+        articleExcerptCacheByKey.delete(cacheKey);
+      } else if (
+        articleExcerptCacheByKey.size >= OFFLINE_SEARCH_TOKEN_CACHE_LIMIT
+      ) {
+        const oldestKey = articleExcerptCacheByKey.keys().next().value;
+        if (oldestKey !== undefined) {
+          articleExcerptCacheByKey.delete(oldestKey);
+        }
+      }
+      articleExcerptCacheByKey.set(cacheKey, nextRecord);
+    }
+    return excerpt;
   }
 
   const SAFE_TAGS = new Set([
@@ -3891,14 +4274,24 @@
     return !article.hidden && !article.thumbs_down && !article.rejected;
   }
 
+  let articleListPaginationKey = '';
+  let articleListVisibleLimit = OFFLINE_RESULTS_PAGE_SIZE;
+
   /**
    * @param {CachedArticle[]} articles
    * @param {IDBDatabase} database
    * @param {string | null} scope
    * @param {() => void} rerender
+   * @param {string} [paginationKey]
    */
-  function renderArticles(articles, database, scope, rerender) {
+  function renderArticles(articles, database, scope, rerender, paginationKey) {
     if (!results) return;
+    const resolvedKey = paginationKey ?? '';
+    if (resolvedKey !== articleListPaginationKey) {
+      articleListPaginationKey = resolvedKey;
+      articleListVisibleLimit = OFFLINE_RESULTS_PAGE_SIZE;
+    }
+
     const guard = createFocusGuard(results);
     const active = guard.hadFocus ? document.activeElement : null;
     const previousCards = guard.hadFocus
@@ -3923,9 +4316,14 @@
       guard.restore([empty, heading]);
       return;
     }
+
+    const visibleArticles = articles.slice(0, articleListVisibleLimit);
+    const remainingCount = articles.length - visibleArticles.length;
+    const fragment = document.createDocumentFragment();
+
     /** @type {HTMLElement[]} */
     const renderedCards = [];
-    for (const article of articles) {
+    for (const article of visibleArticles) {
       const card = document.createElement('article');
       card.setAttribute('data-article-id', article.id);
       const title = document.createElement('h2');
@@ -3938,16 +4336,44 @@
         card.append(feed);
       }
       const excerpt = document.createElement('p');
-      excerpt.textContent = readableText(
-        article.summary || article.content,
-      ).slice(0, 280);
+      excerpt.textContent = getCachedArticleExcerpt(article);
       card.append(excerpt);
       card.append(createActionBar(database, scope, article, rerender));
-      results.append(card);
+      fragment.append(card);
       renderedCards.push(card);
     }
 
+    /** @type {HTMLButtonElement | null} */
+    let showMoreBtn = null;
+    if (remainingCount > 0) {
+      const moreWrap = document.createElement('div');
+      moreWrap.className = 'actions';
+      showMoreBtn = document.createElement('button');
+      showMoreBtn.type = 'button';
+      showMoreBtn.setAttribute('data-action', 'show-more');
+      showMoreBtn.textContent = `Show more (${remainingCount} remaining)`;
+      showMoreBtn.addEventListener('click', () => {
+        articleListVisibleLimit += OFFLINE_RESULTS_PAGE_SIZE;
+        renderArticles(articles, database, scope, rerender, resolvedKey);
+      });
+      moreWrap.append(showMoreBtn);
+      fragment.append(moreWrap);
+    }
+
+    results.append(fragment);
+
     if (guard.shouldRestore()) {
+      if (focusedAction === 'show-more') {
+        const firstNewCard = renderedCards[previousCards.length] || null;
+        const lastCard = renderedCards[renderedCards.length - 1] || null;
+        guard.restore([
+          showMoreBtn,
+          firstNewCard ? firstNewCard.querySelector('a') : null,
+          lastCard ? lastCard.querySelector('a') : null,
+          heading,
+        ]);
+        return;
+      }
       const keptCard = findByAttribute(
         results,
         'article',
@@ -6473,16 +6899,18 @@
 
   /**
    * @typedef {{
-   *   title: string[],
-   *   author: string[],
-   *   summary: string[],
-   *   content: string[],
-   *   feedTitle: string[],
-   *   category: string[]
+   *   title: readonly string[],
+   *   author: readonly string[],
+   *   summary: readonly string[],
+   *   content: readonly string[],
+   *   feedTitle: readonly string[],
+   *   category: readonly string[]
    * }} TokenizedArticleFields
    */
 
-  /** @type {ReadonlyArray<{ key: keyof TokenizedArticleFields, weight: number }>} */
+  /** @typedef {{ key: keyof TokenizedArticleFields, weight: number }} FieldWeightEntry */
+
+  /** @type {readonly FieldWeightEntry[]} */
   const SEARCH_FIELD_WEIGHTS = [
     { key: 'title', weight: 8 },
     { key: 'author', weight: 5 },
@@ -6491,6 +6919,16 @@
     { key: 'category', weight: 1.5 },
     { key: 'content', weight: 1 },
   ];
+
+  const TITLE_FIELD_WEIGHTS = SEARCH_FIELD_WEIGHTS.filter(
+    (entry) => entry.key === 'title',
+  );
+  const AUTHOR_FIELD_WEIGHTS = SEARCH_FIELD_WEIGHTS.filter(
+    (entry) => entry.key === 'author',
+  );
+  const CONTENT_FIELD_WEIGHTS = SEARCH_FIELD_WEIGHTS.filter(
+    (entry) => entry.key === 'summary' || entry.key === 'content',
+  );
 
   /** @type {ReadonlyArray<{ value: RecoveryReasonFilter, label: string }>} */
   const RECOVERY_REASON_OPTIONS = [
@@ -7721,22 +8159,127 @@
   }
 
   /**
+   * @typedef {{
+   *   readonly target: FtsFieldTarget,
+   *   readonly foldedPhrase: readonly string[],
+   *   readonly negated: boolean,
+   *   readonly candidateWeights: readonly FieldWeightEntry[]
+   * }} CompiledFtsClause
+   */
+
+  /**
+   * @typedef {{
+   *   readonly negatedClauses: readonly CompiledFtsClause[],
+   *   readonly orGroups: ReadonlyArray<readonly CompiledFtsClause[]>,
+   *   readonly hasPositiveClauses: boolean,
+   *   readonly uniquePositiveClauses: readonly CompiledFtsClause[]
+   * }} CompiledOfflineFtsPlan
+   */
+
+  /** @type {WeakMap<readonly FtsTokenEntry[], CompiledOfflineFtsPlan>} */
+  const compiledFtsPlanCache = new WeakMap();
+
+  /**
+   * @param {FtsFieldTarget} target
+   * @returns {readonly FieldWeightEntry[]}
+   */
+  function candidateWeightsForTarget(target) {
+    if (target === 'title') return TITLE_FIELD_WEIGHTS;
+    if (target === 'author') return AUTHOR_FIELD_WEIGHTS;
+    if (target === 'content') return CONTENT_FIELD_WEIGHTS;
+    return SEARCH_FIELD_WEIGHTS;
+  }
+
+  /**
    * @param {FtsClauseItem} item
+   * @returns {CompiledFtsClause}
+   */
+  function compileFtsClause(item) {
+    const foldedPhrase = item.words
+      .map((word) => foldSearchDiacritics(word))
+      .filter(Boolean);
+    return {
+      target: item.target,
+      foldedPhrase,
+      negated: item.negated,
+      candidateWeights: candidateWeightsForTarget(item.target),
+    };
+  }
+
+  /**
+   * @param {readonly FtsTokenEntry[]} entries
+   * @returns {CompiledOfflineFtsPlan}
+   */
+  function getCompiledOfflineFtsPlan(entries) {
+    const cached = compiledFtsPlanCache.get(entries);
+    if (cached !== undefined) return cached;
+
+    /** @type {CompiledFtsClause[]} */
+    const negatedClauses = [];
+    /** @type {CompiledFtsClause[][]} */
+    const orGroups = [];
+    /** @type {CompiledFtsClause[]} */
+    const positiveClauses = [];
+    let pendingOr = false;
+
+    for (const entry of entries) {
+      if (entry.kind === 'or') {
+        if (orGroups.length > 0) pendingOr = true;
+        continue;
+      }
+      const compiled = compileFtsClause(entry);
+      if (entry.negated) {
+        negatedClauses.push(compiled);
+        pendingOr = false;
+        continue;
+      }
+      positiveClauses.push(compiled);
+      if (pendingOr && orGroups.length > 0) {
+        orGroups[orGroups.length - 1].push(compiled);
+      } else {
+        orGroups.push([compiled]);
+      }
+      pendingOr = false;
+    }
+
+    /** @type {Set<string>} */
+    const seen = new Set();
+    /** @type {CompiledFtsClause[]} */
+    const uniquePositiveClauses = [];
+    for (const clause of positiveClauses) {
+      if (clause.foldedPhrase.length === 0) continue;
+      const signature = `${clause.target}:${clause.foldedPhrase.join(' ')}`;
+      if (seen.has(signature)) continue;
+      seen.add(signature);
+      uniquePositiveClauses.push(clause);
+    }
+
+    /** @type {CompiledOfflineFtsPlan} */
+    const plan = {
+      negatedClauses,
+      orGroups,
+      hasPositiveClauses: positiveClauses.length > 0,
+      uniquePositiveClauses,
+    };
+    compiledFtsPlanCache.set(entries, plan);
+    return plan;
+  }
+
+  /**
+   * @param {CompiledFtsClause} clause
    * @param {TokenizedArticleFields} fields
    * @returns {boolean}
    */
-  function clauseMatchesFields(item, fields) {
-    const phrase = item.words
-      .map((w) => foldSearchDiacritics(w))
-      .filter(Boolean);
+  function clauseMatchesFields(clause, fields) {
+    const phrase = clause.foldedPhrase;
     if (phrase.length === 0) return true;
-    if (item.target === 'title') {
+    if (clause.target === 'title') {
       return countPhraseOccurrences(fields.title, phrase) > 0;
     }
-    if (item.target === 'author') {
+    if (clause.target === 'author') {
       return countPhraseOccurrences(fields.author, phrase) > 0;
     }
-    if (item.target === 'content') {
+    if (clause.target === 'content') {
       return (
         countPhraseOccurrences(fields.summary, phrase) > 0 ||
         countPhraseOccurrences(fields.content, phrase) > 0
@@ -7751,56 +8294,24 @@
   }
 
   /**
-   * @param {readonly FtsTokenEntry[]} entries
+   * @param {CompiledOfflineFtsPlan} plan
    * @param {TokenizedArticleFields} fields
-   * @returns {{ matched: boolean, positiveClauses: FtsClauseItem[] }}
+   * @returns {boolean}
    */
-  function evaluateOfflineFtsClauses(entries, fields) {
-    if (entries.length === 0) {
-      return { matched: true, positiveClauses: [] };
-    }
-
-    for (const entry of entries) {
-      if (
-        entry.kind === 'term' &&
-        entry.negated &&
-        clauseMatchesFields(entry, fields)
-      ) {
-        return { matched: false, positiveClauses: [] };
+  function evaluateOfflineFtsClauses(plan, fields) {
+    for (const negated of plan.negatedClauses) {
+      if (clauseMatchesFields(negated, fields)) {
+        return false;
       }
     }
 
-    /** @type {FtsClauseItem[][]} */
-    const orGroups = [];
-    /** @type {FtsClauseItem[]} */
-    const positiveClauses = [];
-    let pendingOr = false;
-
-    for (const entry of entries) {
-      if (entry.kind === 'or') {
-        if (orGroups.length > 0) pendingOr = true;
-        continue;
-      }
-      if (entry.negated) {
-        pendingOr = false;
-        continue;
-      }
-      positiveClauses.push(entry);
-      if (pendingOr && orGroups.length > 0) {
-        orGroups[orGroups.length - 1].push(entry);
-      } else {
-        orGroups.push([entry]);
-      }
-      pendingOr = false;
-    }
-
-    for (const group of orGroups) {
-      if (!group.some((item) => clauseMatchesFields(item, fields))) {
-        return { matched: false, positiveClauses };
+    for (const group of plan.orGroups) {
+      if (!group.some((clause) => clauseMatchesFields(clause, fields))) {
+        return false;
       }
     }
 
-    return { matched: true, positiveClauses };
+    return true;
   }
 
   /**
@@ -7875,49 +8386,50 @@
     }
     const ageMs = nowMs - pubTs;
     const recentBoost =
-      ageMs <= 86_400_000 ? 8 : ageMs <= 3 * 86_400_000 ? 4 : 0;
+      ageMs <= 86_400_000
+        ? 8
+        : ageMs <= 3 * 86_400_000
+          ? 4
+          : ageMs <= 7 * 86_400_000
+            ? 2
+            : 0;
     const ageDays = Math.max(0, ageMs / 86_400_000);
-    const decay = Math.min(18, ageDays / 45);
+    const decay = Math.min(10, ageDays / 45);
     return baseScore + recentBoost - decay;
   }
 
   /**
+   * @param {CachedSearchableArticle} article
+   * @param {number} nowMs
+   * @returns {number}
+   */
+  function computeOfflineSavedRankScore(article, nowMs) {
+    if (
+      typeof article.offline_base_rank_score === 'number' &&
+      Number.isFinite(article.offline_base_rank_score)
+    ) {
+      return article.offline_base_rank_score;
+    }
+    return computeOfflinePersonalizedRankScore(article, nowMs);
+  }
+
+  /**
    * @param {TokenizedArticleFields} fields
-   * @param {readonly FtsClauseItem[]} positiveClauses
+   * @param {readonly CompiledFtsClause[]} uniquePositiveClauses
    * @param {number} personalizedRank
    * @returns {number}
    */
   function scorePositiveFtsRelevance(
     fields,
-    positiveClauses,
+    uniquePositiveClauses,
     personalizedRank,
   ) {
-    /** @type {Set<string>} */
-    const seen = new Set();
     let lexicalScore = 0;
 
-    for (const clause of positiveClauses) {
-      const phrase = clause.words
-        .map((w) => foldSearchDiacritics(w))
-        .filter(Boolean);
-      if (phrase.length === 0) continue;
-      const signature = `${clause.target}:${phrase.join(' ')}`;
-      if (seen.has(signature)) continue;
-      seen.add(signature);
-
-      const candidateWeights =
-        clause.target === 'title'
-          ? SEARCH_FIELD_WEIGHTS.filter((w) => w.key === 'title')
-          : clause.target === 'author'
-            ? SEARCH_FIELD_WEIGHTS.filter((w) => w.key === 'author')
-            : clause.target === 'content'
-              ? SEARCH_FIELD_WEIGHTS.filter(
-                  (w) => w.key === 'summary' || w.key === 'content',
-                )
-              : SEARCH_FIELD_WEIGHTS;
-
+    for (const clause of uniquePositiveClauses) {
+      const phrase = clause.foldedPhrase;
       let matchedAny = false;
-      for (const { key, weight } of candidateWeights) {
+      for (const { key, weight } of clause.candidateWeights) {
         const count = countPhraseOccurrences(fields[key], phrase);
         if (count > 0) {
           matchedAny = true;
@@ -7941,6 +8453,7 @@
    *   sort: SearchSort,
    *   nowMs: number,
    *   constrainToVisibleStream: boolean,
+   *   ftsPlan?: CompiledOfflineFtsPlan,
    *   feedMatchModes?: Map<string, FeedPredicateMatchMode>
    * }} options
    * @returns {{ matched: boolean, score: number, sortTimestamp: number }}
@@ -8040,24 +8553,30 @@
       return { matched: false, score: 0, sortTimestamp: 0 };
     }
 
-    const resolvedFeedTitle = (
-      article.feed_title ??
-      fallbackFeed?.title ??
-      ''
-    ).trim();
-    const resolvedFeedCategory = normalizeCategoryValue(
-      article.feed_category ?? fallbackFeed?.category ?? '',
-    );
+    /** @type {string | undefined} */
+    let cachedResolvedFeedCategory;
+    const getResolvedFeedCategory = () => {
+      if (cachedResolvedFeedCategory === undefined) {
+        cachedResolvedFeedCategory = normalizeCategoryValue(
+          article.feed_category ?? fallbackFeed?.category ?? '',
+        );
+      }
+      return cachedResolvedFeedCategory;
+    };
 
     if (
       filters.category &&
-      !matchesCategoryPredicate(article, filters.category, resolvedFeedCategory)
+      !matchesCategoryPredicate(
+        article,
+        filters.category,
+        getResolvedFeedCategory(),
+      )
     ) {
       return { matched: false, score: 0, sortTimestamp: 0 };
     }
     if (
       filters.excludeCategories?.some((c) =>
-        matchesCategoryPredicate(article, c, resolvedFeedCategory),
+        matchesCategoryPredicate(article, c, getResolvedFeedCategory()),
       )
     ) {
       return { matched: false, score: 0, sortTimestamp: 0 };
@@ -8075,18 +8594,20 @@
       }
     }
 
-    const lowerUrl = (article.url || '').toLowerCase();
-    if (
-      filters.url?.some((sub) => !lowerUrl.includes(sub.trim().toLowerCase()))
-    ) {
-      return { matched: false, score: 0, sortTimestamp: 0 };
-    }
-    if (
-      filters.excludeUrl?.some((sub) =>
-        lowerUrl.includes(sub.trim().toLowerCase()),
-      )
-    ) {
-      return { matched: false, score: 0, sortTimestamp: 0 };
+    if (filters.url?.length || filters.excludeUrl?.length) {
+      const lowerUrl = (article.url || '').toLowerCase();
+      if (
+        filters.url?.some((sub) => !lowerUrl.includes(sub.trim().toLowerCase()))
+      ) {
+        return { matched: false, score: 0, sortTimestamp: 0 };
+      }
+      if (
+        filters.excludeUrl?.some((sub) =>
+          lowerUrl.includes(sub.trim().toLowerCase()),
+        )
+      ) {
+        return { matched: false, score: 0, sortTimestamp: 0 };
+      }
     }
 
     if (
@@ -8103,24 +8624,18 @@
     }
 
     const entries = parsed.ftsEntries ?? [];
+    const ftsPlan =
+      options.ftsPlan ??
+      (entries.length > 0 ? getCompiledOfflineFtsPlan(entries) : undefined);
     let score = 0;
 
-    if (entries.length > 0) {
-      /** @type {TokenizedArticleFields} */
-      const fields = {
-        title: tokenizeNormalizedWords(stripSearchHtml(article.title)),
-        author: tokenizeNormalizedWords(stripSearchHtml(article.author)),
-        summary: tokenizeNormalizedWords(stripSearchHtml(article.summary)),
-        content: tokenizeNormalizedWords(stripSearchHtml(article.content)),
-        feedTitle: tokenizeNormalizedWords(stripSearchHtml(resolvedFeedTitle)),
-        category: tokenizeNormalizedWords(
-          stripSearchHtml(
-            `${resolvedFeedCategory} ${article.categories ?? ''}`,
-          ),
-        ),
-      };
-      const evaluated = evaluateOfflineFtsClauses(entries, fields);
-      if (!evaluated.matched) {
+    if (ftsPlan !== undefined) {
+      const fields = createLazyTokenizedArticleFields(
+        article,
+        fallbackFeed,
+        getResolvedFeedCategory,
+      );
+      if (!evaluateOfflineFtsClauses(ftsPlan, fields)) {
         return { matched: false, score: 0, sortTimestamp: 0 };
       }
       if (sort === 'relevance') {
@@ -8128,14 +8643,13 @@
           article,
           nowMs,
         );
-        score =
-          evaluated.positiveClauses.length > 0
-            ? scorePositiveFtsRelevance(
-                fields,
-                evaluated.positiveClauses,
-                personalized,
-              )
-            : personalized;
+        score = ftsPlan.hasPositiveClauses
+          ? scorePositiveFtsRelevance(
+              fields,
+              ftsPlan.uniquePositiveClauses,
+              personalized,
+            )
+          : personalized;
       }
     } else if (sort === 'relevance') {
       score = computeOfflinePersonalizedRankScore(article, nowMs);
@@ -8171,6 +8685,9 @@
       parsed.text || hasSearchFilters(parsed.filters),
     );
     const sort = resolveOfflineSearchSort(parsed, options.sort);
+    const entries = parsed.ftsEntries ?? [];
+    const ftsPlan =
+      entries.length > 0 ? getCompiledOfflineFtsPlan(entries) : undefined;
 
     /** @type {Map<string, SearchFeedMetadata>} */
     const feedMap = new Map();
@@ -8249,6 +8766,7 @@
         sort,
         nowMs,
         constrainToVisibleStream,
+        ftsPlan,
         feedMatchModes,
       });
       if (!evaluation.matched) continue;
@@ -8441,11 +8959,18 @@
           : null;
     return {
       id: article.id,
+      scope: cached?.scope ?? null,
       url: article.url,
       title: article.title,
-      author: cached?.author ?? null,
-      summary: cached?.summary ?? null,
-      content: cached?.content ?? null,
+      get author() {
+        return cached?.author ?? null;
+      },
+      get summary() {
+        return cached?.summary ?? null;
+      },
+      get content() {
+        return cached?.content ?? null;
+      },
       categories: cached?.categories ?? null,
       published_at: cached?.published_at ?? null,
       fetched_at: cached?.fetched_at ?? null,
@@ -9323,6 +9848,9 @@
                     0) || left.id.localeCompare(right.id)
               );
             }
+            const leftUnread = !left.read && isVisibleInFeed(left) ? 1 : 0;
+            const rightUnread = !right.read && isVisibleInFeed(right) ? 1 : 0;
+            if (leftUnread !== rightUnread) return rightUnread - leftUnread;
             return (
               computeOfflinePersonalizedRankScore(right, nowMs) -
                 computeOfflinePersonalizedRankScore(left, nowMs) ||
@@ -9349,8 +9877,8 @@
             }
             if (sortMode === 'ranked') {
               const scoreDiff =
-                computeOfflinePersonalizedRankScore(right, nowMs) -
-                computeOfflinePersonalizedRankScore(left, nowMs);
+                computeOfflineSavedRankScore(right, nowMs) -
+                computeOfflineSavedRankScore(left, nowMs);
               if (scoreDiff !== 0) return scoreDiff;
             }
             return (
@@ -9438,6 +9966,25 @@
         let recoveryAppliedQuery = initialRecoveryFilters.appliedQuery;
         /** @type {RecoveryFeedOption[]} */
         let previousRecoveryFeeds = [];
+        let recoveryPaginationKey = '';
+        let recoveryVisibleLimit = OFFLINE_RESULTS_PAGE_SIZE;
+        /** @type {ReturnType<typeof setTimeout> | undefined} */
+        let searchRenderTimer;
+
+        const cancelPendingSearchRender = () => {
+          if (searchRenderTimer !== undefined) {
+            clearTimeout(searchRenderTimer);
+            searchRenderTimer = undefined;
+          }
+        };
+
+        const scheduleDebouncedRouteRender = () => {
+          cancelPendingSearchRender();
+          searchRenderTimer = setTimeout(() => {
+            searchRenderTimer = undefined;
+            renderCurrentRoute();
+          }, OFFLINE_SEARCH_INPUT_DEBOUNCE_MS);
+        };
 
         const syncRecoveryLocation = () => {
           const nextSearch = buildRecoveryUrlSearch({
@@ -9449,9 +9996,151 @@
           replaceOfflineUrl(`/recovery${nextSearch}`);
         };
 
+        /**
+         * @param {Array<RecoveryArticle & { cached: CachedArticle }>} recoveryItems
+         */
+        const renderRecoveryCards = (recoveryItems) => {
+          if (!results) return;
+          const guard = createFocusGuard(results);
+          const active = guard.hadFocus ? document.activeElement : null;
+          const previousCards = guard.hadFocus
+            ? Array.from(results.querySelectorAll('article'))
+            : [];
+          const previousIndex = active
+            ? previousCards.findIndex((card) => isNodeWithin(card, active))
+            : -1;
+          const focusedCard =
+            previousIndex >= 0 ? previousCards[previousIndex] : null;
+          const focusedArticleId = focusedCard
+            ? focusedCard.getAttribute('data-article-id')
+            : null;
+          const focusedAction = active ? findActionName(active, results) : null;
+
+          results.replaceChildren();
+          if (!recoveryItems.length) {
+            const empty = document.createElement('p');
+            empty.tabIndex = -1;
+            empty.textContent = 'No cached stories in this view.';
+            results.append(empty);
+            guard.restore([empty, heading]);
+            return;
+          }
+
+          const visibleRecoveryItems = recoveryItems.slice(
+            0,
+            recoveryVisibleLimit,
+          );
+          const remainingCount =
+            recoveryItems.length - visibleRecoveryItems.length;
+          const fragment = document.createDocumentFragment();
+
+          /** @type {HTMLElement[]} */
+          const renderedCards = [];
+          for (const item of visibleRecoveryItems) {
+            const article = item.cached;
+            const card = document.createElement('article');
+            card.setAttribute('data-article-id', article.id);
+
+            const title = document.createElement('h2');
+            title.append(makeArticleLink(article));
+            card.append(title);
+
+            const reason = effectiveRecoveryHideReason(item);
+            const metaParts = [
+              item.feedTitle || 'Unknown source',
+              recoveryReasonLabel(reason),
+            ];
+            const relTime = formatRelativeRecoveryTime(item.stateChangedAt);
+            if (relTime) metaParts.push(relTime);
+
+            const meta = document.createElement('p');
+            meta.className = 'feed';
+            meta.setAttribute('data-hide-reason', reason);
+            meta.textContent = metaParts.join(' · ');
+            card.append(meta);
+
+            const excerpt = document.createElement('p');
+            excerpt.textContent = getCachedArticleExcerpt(article);
+            card.append(excerpt);
+
+            card.append(
+              createActionBar(database, scope, article, renderCurrentRoute),
+            );
+            fragment.append(card);
+            renderedCards.push(card);
+          }
+
+          /** @type {HTMLButtonElement | null} */
+          let showMoreBtn = null;
+          if (remainingCount > 0) {
+            const moreWrap = document.createElement('div');
+            moreWrap.className = 'actions';
+            showMoreBtn = document.createElement('button');
+            showMoreBtn.type = 'button';
+            showMoreBtn.setAttribute('data-action', 'show-more');
+            showMoreBtn.textContent = `Show more (${remainingCount} remaining)`;
+            showMoreBtn.addEventListener('click', () => {
+              recoveryVisibleLimit += OFFLINE_RESULTS_PAGE_SIZE;
+              renderRecoveryCards(recoveryItems);
+            });
+            moreWrap.append(showMoreBtn);
+            fragment.append(moreWrap);
+          }
+
+          results.append(fragment);
+
+          if (guard.shouldRestore()) {
+            if (focusedAction === 'show-more') {
+              const firstNewCard = renderedCards[previousCards.length] || null;
+              const lastCard = renderedCards[renderedCards.length - 1] || null;
+              guard.restore([
+                showMoreBtn,
+                firstNewCard ? firstNewCard.querySelector('a') : null,
+                lastCard ? lastCard.querySelector('a') : null,
+                heading,
+              ]);
+              return;
+            }
+            const keptCard = findByAttribute(
+              results,
+              'article',
+              'data-article-id',
+              focusedArticleId,
+            );
+            if (keptCard) {
+              const matchingButton = findByAttribute(
+                keptCard,
+                'button',
+                'data-action',
+                focusedAction,
+              );
+              guard.restore([
+                matchingButton,
+                keptCard.querySelector('a'),
+                heading,
+              ]);
+            } else {
+              const neighborIndex =
+                previousIndex >= 0
+                  ? Math.min(previousIndex, renderedCards.length - 1)
+                  : 0;
+              const neighborCard = renderedCards[neighborIndex] || null;
+              guard.restore([
+                neighborCard ? neighborCard.querySelector('a') : null,
+                heading,
+              ]);
+            }
+          }
+        };
+
         const renderRecoveryView = () => {
           if (recoveryControls) {
             recoveryControls.hidden = false;
+          }
+          const nextRecoveryKey = `${recoveryKind ?? ''}\0${recoveryReason}\0${recoveryFeedId}\0${recoveryAppliedQuery}`;
+          if (nextRecoveryKey !== recoveryPaginationKey) {
+            recoveryPaginationKey = nextRecoveryKey;
+            recoveryVisibleLimit = OFFLINE_RESULTS_PAGE_SIZE;
           }
           const projected = projectOfflineRecoveryArticles(
             ownArticles,
@@ -9494,6 +10183,7 @@
                 btn.type = 'button';
                 btn.setAttribute('data-reason', option.value);
                 btn.addEventListener('click', () => {
+                  cancelPendingSearchRender();
                   recoveryKind = null;
                   recoveryReason = option.value;
                   syncRecoveryLocation();
@@ -9533,108 +10223,13 @@
             }
           }
 
-          if (!results) return;
-          const guard = createFocusGuard(results);
-          const active = guard.hadFocus ? document.activeElement : null;
-          const previousCards = guard.hadFocus
-            ? Array.from(results.querySelectorAll('article'))
-            : [];
-          const previousIndex = active
-            ? previousCards.findIndex((card) => isNodeWithin(card, active))
-            : -1;
-          const focusedCard =
-            previousIndex >= 0 ? previousCards[previousIndex] : null;
-          const focusedArticleId = focusedCard
-            ? focusedCard.getAttribute('data-article-id')
-            : null;
-          const focusedAction = active ? findActionName(active, results) : null;
-
-          results.replaceChildren();
-          if (!recoveryItems.length) {
-            const empty = document.createElement('p');
-            empty.tabIndex = -1;
-            empty.textContent = 'No cached stories in this view.';
-            results.append(empty);
-            guard.restore([empty, heading]);
-            return;
-          }
-
-          /** @type {HTMLElement[]} */
-          const renderedCards = [];
-          for (const item of recoveryItems) {
-            const article = item.cached;
-            const card = document.createElement('article');
-            card.setAttribute('data-article-id', article.id);
-
-            const title = document.createElement('h2');
-            title.append(makeArticleLink(article));
-            card.append(title);
-
-            const reason = effectiveRecoveryHideReason(item);
-            const metaParts = [
-              item.feedTitle || 'Unknown source',
-              recoveryReasonLabel(reason),
-            ];
-            const relTime = formatRelativeRecoveryTime(item.stateChangedAt);
-            if (relTime) metaParts.push(relTime);
-
-            const meta = document.createElement('p');
-            meta.className = 'feed';
-            meta.setAttribute('data-hide-reason', reason);
-            meta.textContent = metaParts.join(' · ');
-            card.append(meta);
-
-            const excerpt = document.createElement('p');
-            excerpt.textContent = readableText(
-              article.summary || article.content,
-            ).slice(0, 280);
-            card.append(excerpt);
-
-            card.append(
-              createActionBar(database, scope, article, renderCurrentRoute),
-            );
-            results.append(card);
-            renderedCards.push(card);
-          }
-
-          if (guard.shouldRestore()) {
-            const keptCard = findByAttribute(
-              results,
-              'article',
-              'data-article-id',
-              focusedArticleId,
-            );
-            if (keptCard) {
-              const matchingButton = findByAttribute(
-                keptCard,
-                'button',
-                'data-action',
-                focusedAction,
-              );
-              guard.restore([
-                matchingButton,
-                keptCard.querySelector('a'),
-                heading,
-              ]);
-            } else {
-              const neighborIndex =
-                previousIndex >= 0
-                  ? Math.min(previousIndex, renderedCards.length - 1)
-                  : 0;
-              const neighborCard = renderedCards[neighborIndex] || null;
-              guard.restore([
-                neighborCard ? neighborCard.querySelector('a') : null,
-                heading,
-              ]);
-            }
-          }
+          renderRecoveryCards(recoveryItems);
         };
 
         const renderCurrentRoute = () => {
+          cancelPendingSearchRender();
           const liveParams = new URLSearchParams(location.search);
           const liveSort = resolveEffectiveSort(liveParams.get('sort'));
-          const orderedStream = sortStreamArticles(ownArticles, liveSort);
-          const visible = orderedStream.filter(isVisibleInFeed);
           if (!path.startsWith('/articles/')) {
             cleanupOfflineReaderController();
           }
@@ -9654,6 +10249,7 @@
               searchLabel.hidden = false;
             }
             const rawSearch = query ? query.value.trim() : '';
+            const searchPaginationKey = `${path}\0${rawSearch}\0${liveSort ?? ''}`;
             try {
               const preParsed = parseOfflineSearchQuery(rawSearch);
               /** @type {SearchSort | undefined} */
@@ -9686,6 +10282,7 @@
                 database,
                 scope,
                 renderCurrentRoute,
+                searchPaginationKey,
               );
             } catch (error) {
               if (status) {
@@ -9694,7 +10291,13 @@
                     ? error.message
                     : 'Offline search is unavailable right now.';
               }
-              renderArticles([], database, scope, renderCurrentRoute);
+              renderArticles(
+                [],
+                database,
+                scope,
+                renderCurrentRoute,
+                searchPaginationKey,
+              );
             }
           } else if (path === '/saved') {
             const unreadOnly = liveParams.get('unread') === '1';
@@ -9708,8 +10311,10 @@
               database,
               scope,
               renderCurrentRoute,
+              `${path}\0${location.search}`,
             );
           } else if (path === '/history') {
+            const orderedStream = sortStreamArticles(ownArticles, liveSort);
             const historyItems = orderedStream
               .filter(
                 (article) =>
@@ -9739,10 +10344,17 @@
                       0) ||
                   String(right.id || '').localeCompare(String(left.id || '')),
               );
-            renderArticles(historyItems, database, scope, renderCurrentRoute);
+            renderArticles(
+              historyItems,
+              database,
+              scope,
+              renderCurrentRoute,
+              `${path}\0${location.search}`,
+            );
           } else if (path === '/recovery') {
             renderRecoveryView();
           } else if (path.startsWith('/feeds/')) {
+            const orderedStream = sortStreamArticles(ownArticles, liveSort);
             const rawUnread = liveParams.get('unread');
             const unreadOnly =
               rawUnread === '1' || rawUnread === 'true'
@@ -9782,10 +10394,13 @@
               database,
               scope,
               renderCurrentRoute,
+              `${path}\0${location.search}`,
             );
           } else if (isLoginPath) {
             renderOfflineLoginNotice();
           } else {
+            const orderedStream = sortStreamArticles(ownArticles, liveSort);
+            const visible = orderedStream.filter(isVisibleInFeed);
             const rawCategory = (liveParams.get('category') || '').trim();
             const categoryFilter = rawCategory.toLowerCase();
             if (heading && rawCategory) {
@@ -9807,6 +10422,7 @@
               database,
               scope,
               renderCurrentRoute,
+              `${path}\0${location.search}`,
             );
           }
         };
@@ -9823,9 +10439,10 @@
             }
             const qs = params.toString();
             replaceOfflineUrl(qs ? `/search?${qs}` : '/search');
-            renderCurrentRoute();
+            scheduleDebouncedRouteRender();
           });
           window.addEventListener('popstate', () => {
+            cancelPendingSearchRender();
             query.value = new URLSearchParams(location.search).get('q') || '';
             renderCurrentRoute();
           });
@@ -9835,17 +10452,19 @@
             recoveryQuery.addEventListener('input', () => {
               recoveryAppliedQuery = recoveryQuery.value.trim();
               syncRecoveryLocation();
-              renderCurrentRoute();
+              scheduleDebouncedRouteRender();
             });
           }
           if (recoveryFeed) {
             recoveryFeed.addEventListener('change', () => {
+              cancelPendingSearchRender();
               recoveryFeedId = recoveryFeed.value;
               syncRecoveryLocation();
               renderCurrentRoute();
             });
           }
           window.addEventListener('popstate', () => {
+            cancelPendingSearchRender();
             const nextFilters = parseRecoveryUrlFiltersWithKind(
               new URLSearchParams(location.search),
             );

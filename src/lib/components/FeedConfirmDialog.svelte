@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, tick } from 'svelte';
+  import { onMount, tick, type Snippet } from 'svelte';
   import {
     guardAriaDisabledClick,
     guardAriaDisabledKeydown,
@@ -15,6 +15,7 @@
     idPrefix,
     heading,
     description,
+    details,
     warning = '',
     confirmLabel,
     busyLabel = confirmLabel,
@@ -29,6 +30,7 @@
     idPrefix: string;
     heading: string;
     description: string;
+    details?: Snippet;
     warning?: string;
     confirmLabel: string;
     busyLabel?: string;
@@ -44,8 +46,14 @@
 
   const headingId = $derived(`${idPrefix}-heading`);
   const descriptionId = $derived(`${idPrefix}-description`);
+  const detailsId = $derived(`${idPrefix}-details`);
   const warningId = $derived(`${idPrefix}-warning`);
   const hasWarning = $derived(warning.trim().length > 0);
+  const describedByIds = $derived(
+    [descriptionId, details ? detailsId : null, hasWarning ? warningId : null]
+      .filter((id): id is string => Boolean(id))
+      .join(' '),
+  );
 
   onMount(() => {
     cancelButtonEl?.focus();
@@ -89,9 +97,7 @@
     : 'border-error-500/30 bg-error-500/10'} {extraClass}"
   role="alertdialog"
   aria-labelledby={headingId}
-  aria-describedby={hasWarning
-    ? `${descriptionId} ${warningId}`
-    : descriptionId}
+  aria-describedby={describedByIds}
 >
   <div class="text-sm text-surface-100">
     <h2
@@ -105,6 +111,11 @@
     <p id={descriptionId} class="mt-1">
       {description}
     </p>
+    {#if details}
+      <div id={detailsId} class="mt-2">
+        {@render details()}
+      </div>
+    {/if}
     {#if hasWarning}
       <p id={warningId} class="mt-1 text-xs font-medium text-warning-300">
         {warning}

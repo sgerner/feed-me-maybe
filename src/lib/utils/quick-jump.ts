@@ -48,6 +48,7 @@ type QuickJumpBaseItem = {
   label: string;
   subtitle: string;
   badge?: string;
+  disabled?: boolean;
   keywords: string[];
 };
 
@@ -56,10 +57,9 @@ export type QuickJumpNavigationItem = QuickJumpBaseItem & {
   href: string;
 };
 
-export type QuickJumpCommandItem = QuickJumpBaseItem & {
+type QuickJumpCommandItem = QuickJumpBaseItem & {
   kind: 'command';
   commandId: string;
-  disabled?: boolean;
 };
 
 export type QuickJumpItem = QuickJumpNavigationItem | QuickJumpCommandItem;
@@ -70,6 +70,7 @@ const VIEW_DEFINITIONS: ReadonlyArray<{
   href: string;
   subtitle: string;
   keywords: string[];
+  requiresOnline?: boolean;
 }> = [
   {
     id: 'view:all',
@@ -132,6 +133,7 @@ const VIEW_DEFINITIONS: ReadonlyArray<{
     label: 'Settings: General',
     href: '/settings',
     subtitle: 'Settings · General preferences & reading',
+    requiresOnline: true,
     keywords: [
       'settings',
       'general',
@@ -146,6 +148,7 @@ const VIEW_DEFINITIONS: ReadonlyArray<{
     label: 'Settings: AI',
     href: '/settings/ai',
     subtitle: 'Settings · AI providers & models',
+    requiresOnline: true,
     keywords: [
       'settings',
       'ai',
@@ -162,6 +165,7 @@ const VIEW_DEFINITIONS: ReadonlyArray<{
     label: 'Settings: Memory',
     href: '/settings/memory',
     subtitle: 'Settings · AI reader memory & interests',
+    requiresOnline: true,
     keywords: ['settings', 'memory', 'interests', 'topics', 'profile'],
   },
   {
@@ -169,6 +173,7 @@ const VIEW_DEFINITIONS: ReadonlyArray<{
     label: 'Settings: Webhooks',
     href: '/settings/webhooks',
     subtitle: 'Settings · Webhooks & external services',
+    requiresOnline: true,
     keywords: [
       'settings',
       'webhooks',
@@ -182,6 +187,7 @@ const VIEW_DEFINITIONS: ReadonlyArray<{
     label: 'Settings: Tokens',
     href: '/settings/tokens',
     subtitle: 'Settings · API tokens & access keys',
+    requiresOnline: true,
     keywords: ['settings', 'tokens', 'api', 'keys', 'access'],
   },
   {
@@ -189,6 +195,7 @@ const VIEW_DEFINITIONS: ReadonlyArray<{
     label: 'Settings: System',
     href: '/settings/status',
     subtitle: 'Settings · System status & diagnostics',
+    requiresOnline: true,
     keywords: [
       'settings',
       'system',
@@ -236,6 +243,7 @@ export function buildQuickJumpItems(options: {
   sidebarUnreadOnly?: boolean;
   defaultSort?: ArticleStreamSort;
   defaultFeedFilter?: FeedStreamFilter;
+  offline?: boolean;
 }): QuickJumpItem[] {
   const {
     feeds,
@@ -246,6 +254,7 @@ export function buildQuickJumpItems(options: {
     sidebarUnreadOnly = false,
     defaultSort = 'ranked',
     defaultFeedFilter = 'all',
+    offline = false,
   } = options;
   const preferUnreadCategory =
     Boolean(sidebarUnreadOnly) ||
@@ -332,14 +341,18 @@ export function buildQuickJumpItems(options: {
     ],
   }));
 
-  const viewItems: QuickJumpNavigationItem[] = VIEW_DEFINITIONS.map((view) => ({
-    id: view.id,
-    kind: 'view',
-    label: view.label,
-    subtitle: view.subtitle,
-    href: withPreservedArticleSort(view.href, currentUrl, { defaultSort }),
-    keywords: ['view', 'page', ...view.keywords],
-  }));
+  const viewItems: QuickJumpNavigationItem[] = VIEW_DEFINITIONS.map((view) => {
+    const isOfflineDisabled = Boolean(offline && view.requiresOnline);
+    return {
+      id: view.id,
+      kind: 'view',
+      label: view.label,
+      subtitle: view.subtitle,
+      ...(isOfflineDisabled ? { badge: 'Offline', disabled: true } : {}),
+      href: withPreservedArticleSort(view.href, currentUrl, { defaultSort }),
+      keywords: ['view', 'page', ...view.keywords],
+    };
+  });
 
   const feedItems: QuickJumpNavigationItem[] = [...feeds]
     .sort((left, right) =>

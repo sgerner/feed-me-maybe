@@ -316,7 +316,7 @@ export const handle: Handle = async ({ event, resolve }) => {
     }
   }
 
-  const response = await resolve(event);
+  let response = await resolve(event);
   if (
     event.url.pathname === '/login' &&
     event.request.method === 'POST' &&
@@ -332,11 +332,27 @@ export const handle: Handle = async ({ event, resolve }) => {
     );
     try {
       response.headers.append('Set-Cookie', rotatedCsrf);
-      return response;
     } catch {
       const headers = new Headers(response.headers);
       headers.append('Set-Cookie', rotatedCsrf);
-      return new Response(response.body, {
+      response = new Response(response.body, {
+        status: response.status,
+        statusText: response.statusText,
+        headers,
+      });
+    }
+  }
+  if (
+    event.locals.sessionId &&
+    !isPwaAssetPath(event.url.pathname) &&
+    !response.headers.has('Cache-Control')
+  ) {
+    try {
+      response.headers.set('Cache-Control', PRIVATE_NO_STORE_CACHE_CONTROL);
+    } catch {
+      const headers = new Headers(response.headers);
+      headers.set('Cache-Control', PRIVATE_NO_STORE_CACHE_CONTROL);
+      response = new Response(response.body, {
         status: response.status,
         statusText: response.statusText,
         headers,
