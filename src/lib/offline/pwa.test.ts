@@ -6024,6 +6024,389 @@ describe('offline PWA contract', () => {
         '1 offline action synced.',
       );
     });
+
+    it('replays reading_checkpoint with valid checkpoint fields, preserves checkpoints across Like/Unlike/Boost, and filters /saved?inProgress=1 in static/offline.js', async () => {
+      // 1. Replaying a queued reading_checkpoint sends ratio, headingId, headingText, updatedAt and succeeds with HTTP 200
+      const postedPayloads: Array<Record<string, unknown>> = [];
+      const replayEnv = await bootOfflinePage({
+        pathname: '/saved',
+        onLine: true,
+        articles: [
+          {
+            id: 'art-cp-1',
+            title: 'Longform Saved Essay',
+            saved: true,
+            read: false,
+            thumbs_up: false,
+            boosted: false,
+            reading_progress_ratio: 0.1,
+            reading_checkpoint_updated_at: 1_000,
+          },
+        ],
+        outbox: [
+          {
+            id: 'mut-cp-1',
+            articleId: 'art-cp-1',
+            type: 'reading_checkpoint',
+            dedupeKey: 'art-cp-1:reading_checkpoint',
+            sequence: 1,
+            queuedAt: 2_000,
+            attempts: 0,
+            nextAttemptAt: 0,
+            state: 'pending',
+            checkpoint: {
+              ratio: 0.54,
+              headingId: 'section-two',
+              headingText: 'Section Two',
+              updatedAt: 2_000,
+            },
+          },
+        ],
+        fetchImpl: async (input, init) => {
+          const url = String(input);
+          if (url === '/api/interactions') {
+            const payload = JSON.parse(String(init?.body ?? '{}')) as Record<
+              string,
+              unknown
+            >;
+            postedPayloads.push(payload);
+            if (
+              typeof payload.ratio !== 'number' ||
+              !Number.isFinite(payload.ratio) ||
+              payload.ratio < 0 ||
+              payload.ratio > 1
+            ) {
+              return new Response(
+                JSON.stringify({ error: 'ratio must be between 0 and 1' }),
+                {
+                  status: 400,
+                  headers: { 'content-type': 'application/json' },
+                },
+              );
+            }
+            return new Response(JSON.stringify({ ok: true }), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+          return new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        },
+      });
+      await replayEnv.flush();
+      await replayEnv.flush();
+
+      expect(postedPayloads).toEqual([
+        expect.objectContaining({
+          articleId: 'art-cp-1',
+          type: 'reading_checkpoint',
+          ratio: 0.54,
+          headingId: 'section-two',
+          headingText: 'Section Two',
+          updatedAt: 2_000,
+        }),
+      ]);
+      expect(replayEnv.outboxStore.size).toBe(0);
+
+      // 2. Queueing Like (thumbs_up), Unlike (unthumbs_up), and Boost (boost) in static/offline.js leaves queued reading_checkpoint intact in IndexedDB
+      const dedupeOfflineScript = readFileSync(
+        resolve(root, 'static/offline.js'),
+        'utf8',
+      );
+      expect(dedupeOfflineScript).toContain(
+        "if (type === 'reading_checkpoint') return 'reading_checkpoint';",
+      );
+      const dedupeHtml = readFileSync(
+        resolve(root, 'static/offline.html'),
+        'utf8',
+      );
+      const dedupeDom = parseHTML(dedupeHtml);
+      const dedupeArticles = new Map<string, Record<string, unknown>>([
+        [
+          'admin\u0000art-cp-2',
+          {
+            key: 'admin\u0000art-cp-2',
+            id: 'art-cp-2',
+            scope: 'admin',
+            cacheVersion: 'v1',
+            title: 'Preserved Checkpoint Story',
+            url: 'https://example.com/art-cp-2',
+            saved: true,
+            read: false,
+            thumbs_up: false,
+            boosted: false,
+            thumbs_down: false,
+            hidden: false,
+            updatedAt: 1_000,
+          },
+        ],
+      ]);
+      const dedupeOutbox = new Map<string, Record<string, unknown>>([
+        [
+          'mut-cp-2',
+          {
+            id: 'mut-cp-2',
+            idempotencyKey: 'mut-cp-2-key',
+            scope: 'admin',
+            articleId: 'art-cp-2',
+            type: 'reading_checkpoint',
+            dedupeKey: 'art-cp-2:reading_checkpoint',
+            sequence: 1,
+            queuedAt: 2_500,
+            attempts: 0,
+            nextAttemptAt: 0,
+            state: 'pending',
+            checkpoint: {
+              ratio: 0.42,
+              headingId: 'part-2',
+              headingText: 'Part 2',
+              updatedAt: 2_500,
+            },
+          },
+        ],
+      ]);
+      const dedupeMeta = new Map<string, Record<string, unknown>>([
+        ['active-scope', { key: 'active-scope', value: 'admin' }],
+        ['outbox-seq:admin', { key: 'outbox-seq:admin', value: 1 }],
+      ]);
+      const dedupeIdb = {
+        open: () => {
+          const db = {
+            objectStoreNames: { contains: () => true },
+            transaction: () => {
+              const tx: Record<string, unknown> = {
+                objectStore: (name: string) => {
+                  const store =
+                    name === 'articles'
+                      ? dedupeArticles
+                      : name === 'outbox'
+                        ? dedupeOutbox
+                        : name === 'meta'
+                          ? dedupeMeta
+                          : new Map<string, Record<string, unknown>>();
+                  return {
+                    get: (k: string) => ({ result: store.get(k) }),
+                    getAll: () => ({ result: Array.from(store.values()) }),
+                    put: (v: Record<string, unknown>) => {
+                      const key = String(v.key ?? v.id);
+                      store.set(key, v);
+                      return { result: key };
+                    },
+                    delete: (k: string) => {
+                      store.delete(k);
+                      return { result: undefined };
+                    },
+                  };
+                },
+              };
+              queueMicrotask(() => {
+                if (typeof tx.oncomplete === 'function') tx.oncomplete();
+              });
+              return tx;
+            },
+          };
+          const req: Record<string, unknown> = { result: db };
+          queueMicrotask(() => {
+            if (typeof req.onsuccess === 'function') req.onsuccess();
+          });
+          return req;
+        },
+      };
+      let exposedQueueOfflineAction:
+        | ((
+            db: unknown,
+            scope: string,
+            article: Record<string, unknown>,
+            type: string,
+          ) => Promise<boolean>)
+        | undefined;
+      const instrumentedScript = dedupeOfflineScript.replace(
+        '  openDatabase()\n    .then(readLibrary)',
+        '  __exposeQueue(queueOfflineAction, () => activeDatabase);\n  openDatabase()\n    .then(readLibrary)',
+      );
+      const fakeLoc = {
+        pathname: '/saved',
+        search: '',
+        origin: 'http://localhost:4173',
+        reload: () => undefined,
+      };
+      const SafeUrlCtor = class extends URL {
+        constructor(input: string | URL, base?: string | URL) {
+          super(input, base ?? 'http://localhost:4173');
+        }
+      };
+      let getExposedDb: (() => unknown) | undefined;
+      new Function(
+        'window',
+        'document',
+        'location',
+        'navigator',
+        'indexedDB',
+        'Element',
+        'HTMLElement',
+        'HTMLAnchorElement',
+        'HTMLInputElement',
+        'Node',
+        'DOMParser',
+        'URL',
+        'URLSearchParams',
+        '__exposeQueue',
+        instrumentedScript,
+      )(
+        { location: fakeLoc, addEventListener: () => undefined },
+        dedupeDom.document,
+        fakeLoc,
+        { onLine: false },
+        dedupeIdb,
+        dedupeDom.Element,
+        dedupeDom.HTMLElement,
+        dedupeDom.HTMLAnchorElement,
+        dedupeDom.HTMLInputElement,
+        dedupeDom.Node,
+        dedupeDom.DOMParser,
+        SafeUrlCtor,
+        URLSearchParams,
+        (fn: typeof exposedQueueOfflineAction, dbGetter: () => unknown) => {
+          exposedQueueOfflineAction = fn;
+          getExposedDb = dbGetter;
+        },
+      );
+      await new Promise((r) => setTimeout(r, 20));
+      const exposedDb = getExposedDb?.();
+      expect(exposedQueueOfflineAction).toBeTypeOf('function');
+      expect(exposedDb).toBeDefined();
+
+      const targetArticle = dedupeArticles.get('admin\u0000art-cp-2')!;
+      await exposedQueueOfflineAction!(
+        exposedDb,
+        'admin',
+        targetArticle,
+        'thumbs_up',
+      );
+      expect(dedupeOutbox.has('mut-cp-2')).toBe(true);
+
+      await exposedQueueOfflineAction!(
+        exposedDb,
+        'admin',
+        targetArticle,
+        'boost',
+      );
+      expect(dedupeOutbox.has('mut-cp-2')).toBe(true);
+
+      await exposedQueueOfflineAction!(
+        exposedDb,
+        'admin',
+        targetArticle,
+        'unthumbs_up',
+      );
+      expect(dedupeOutbox.has('mut-cp-2')).toBe(true);
+      expect(
+        Array.from(dedupeOutbox.values()).map((entry) => entry.type),
+      ).toContain('reading_checkpoint');
+
+      // 3. /saved?inProgress=1 applies queued reading_checkpoint monotonically and filters to [0.05, 0.95)
+      const inProgressEnv = await bootOfflinePage({
+        pathname: '/saved',
+        search: '?inProgress=1',
+        onLine: false,
+        articles: [
+          {
+            id: 'saved-barely-started',
+            title: 'Barely Started Story',
+            saved: true,
+            saved_at: 5_000,
+            reading_progress_ratio: 0.04,
+            reading_checkpoint_updated_at: 1_000,
+          },
+          {
+            id: 'saved-lower-bound',
+            title: 'Lower Bound In-Progress Story',
+            saved: true,
+            saved_at: 4_000,
+            reading_progress_ratio: 0.05,
+            reading_checkpoint_updated_at: 1_000,
+          },
+          {
+            id: 'saved-queued-mid',
+            title: 'Queued Midpoint Story',
+            saved: true,
+            saved_at: 3_000,
+            reading_progress_ratio: 0.01,
+            reading_checkpoint_updated_at: 1_000,
+          },
+          {
+            id: 'saved-stale-outbox',
+            title: 'Newer Cached Finished Story',
+            saved: true,
+            saved_at: 2_500,
+            reading_progress_ratio: 0.96,
+            reading_checkpoint_updated_at: 5_000,
+          },
+          {
+            id: 'saved-upper-bound',
+            title: 'Finished Story At 95%',
+            saved: true,
+            saved_at: 2_000,
+            reading_progress_ratio: 0.95,
+            reading_checkpoint_updated_at: 1_000,
+          },
+          {
+            id: 'unsaved-mid',
+            title: 'Unsaved Midpoint Story',
+            saved: false,
+            reading_progress_ratio: 0.5,
+            reading_checkpoint_updated_at: 1_000,
+          },
+        ],
+        outbox: [
+          {
+            id: 'mut-cp-queued-mid',
+            articleId: 'saved-queued-mid',
+            type: 'reading_checkpoint',
+            dedupeKey: 'saved-queued-mid:reading_checkpoint',
+            sequence: 1,
+            queuedAt: 2_000,
+            attempts: 0,
+            nextAttemptAt: 0,
+            state: 'pending',
+            checkpoint: {
+              ratio: 0.45,
+              headingId: 'mid',
+              headingText: 'Midpoint',
+              updatedAt: 2_000,
+            },
+          },
+          {
+            id: 'mut-cp-stale',
+            articleId: 'saved-stale-outbox',
+            type: 'reading_checkpoint',
+            dedupeKey: 'saved-stale-outbox:reading_checkpoint',
+            sequence: 2,
+            queuedAt: 2_000,
+            attempts: 0,
+            nextAttemptAt: 0,
+            state: 'pending',
+            checkpoint: {
+              ratio: 0.4,
+              headingId: 'old',
+              headingText: 'Old Position',
+              updatedAt: 2_000,
+            },
+          },
+        ],
+      });
+      await inProgressEnv.flush();
+
+      const renderedTitles = Array.from(
+        inProgressEnv.results.querySelectorAll('a[href^="/articles/"]'),
+      ).map((link) => link.textContent?.trim());
+      expect(renderedTitles).toEqual([
+        'Lower Bound In-Progress Story',
+        'Queued Midpoint Story',
+      ]);
+    });
   });
 
   describe('post-login service worker registration and immutable chunk pruning', () => {

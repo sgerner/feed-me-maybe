@@ -4,6 +4,7 @@
   /** @typedef {import('../src/lib/offline/types.ts').OfflineHideReason} OfflineHideReason */
   /** @typedef {import('../src/lib/offline/types.ts').OfflineMutation} OfflineMutation */
   /** @typedef {import('../src/lib/offline/types.ts').OfflineMutationType} OfflineMutationType */
+  /** @typedef {import('../src/lib/offline/types.ts').OfflineReadingCheckpoint} OfflineReadingCheckpoint */
   /** @typedef {import('../src/lib/offline/types.ts').OfflineReplayResult} OfflineReplayResult */
   /** @typedef {import('../src/lib/offline/types.ts').OfflineSyncStatus} OfflineSyncStatus */
   /** @typedef {import('../src/lib/search-query.ts').SearchFilters} SearchFilters */
@@ -695,6 +696,14 @@
       mutation.visibleArticleIds.length
         ? { visibleArticleIds: mutation.visibleArticleIds }
         : {}),
+      ...(String(mutation.type) === 'reading_checkpoint' && mutation.checkpoint
+        ? {
+            ratio: mutation.checkpoint.ratio,
+            headingId: mutation.checkpoint.headingId,
+            headingText: mutation.checkpoint.headingText,
+            updatedAt: mutation.checkpoint.updatedAt,
+          }
+        : {}),
       ...(String(mutation.type) === 'open' &&
       'hideOnOpen' in mutation &&
       typeof mutation.hideOnOpen === 'boolean'
@@ -1144,7 +1153,12 @@
                             ? mut.hideOnOpen
                             : activeHideOnOpen,
                       }
-                    : undefined,
+                    : mut.type === 'reading_checkpoint'
+                      ? {
+                          checkpoint: mut.checkpoint,
+                          timestamp: mut.queuedAt,
+                        }
+                      : undefined,
                 );
               }
               if (clone.saved !== true) continue;
@@ -3387,13 +3401,28 @@
   }
 
   /**
+   * @param {CachedArticle | null | undefined} article
+   * @returns {boolean}
+   */
+  function isArticleInProgress(article) {
+    const ratio = article?.reading_progress_ratio;
+    return (
+      typeof ratio === 'number' &&
+      Number.isFinite(ratio) &&
+      ratio >= 0.05 &&
+      ratio < 0.95
+    );
+  }
+
+  /**
    * @param {OfflineMutationType} type
-   * @returns {'open' | 'read' | 'save' | 'hide' | 'thumbs_up'}
+   * @returns {'open' | 'read' | 'save' | 'hide' | 'thumbs_up' | 'reading_checkpoint'}
    */
   function dedupeGroupForType(type) {
     if (type === 'open') return 'open';
     if (type === 'read' || type === 'unread') return 'read';
     if (type === 'save' || type === 'unsave') return 'save';
+    if (type === 'reading_checkpoint') return 'reading_checkpoint';
     if (
       type === 'hide' ||
       type === 'unhide' ||
@@ -3455,7 +3484,7 @@
   /**
    * @param {CachedArticle} article
    * @param {OfflineMutationType} type
-   * @param {{ hideOnOpen?: boolean }} [options]
+   * @param {{ hideOnOpen?: boolean, checkpoint?: OfflineReadingCheckpoint, timestamp?: number }} [options]
    */
   function applyActionToRecord(article, type, options) {
     const isHistoryEligible = () => {
@@ -3575,6 +3604,32 @@
       article.hide_on_open = false;
       article.history_cached = false;
       article.hide_reason = 'rejected';
+    } else if (type === 'reading_checkpoint') {
+      const checkpoint = options && options.checkpoint;
+      if (!checkpoint) return;
+      const incomingUpdatedAt =
+        typeof checkpoint.updatedAt === 'number' &&
+        Number.isFinite(checkpoint.updatedAt) &&
+        checkpoint.updatedAt > 0
+          ? Math.floor(checkpoint.updatedAt)
+          : options &&
+              typeof options.timestamp === 'number' &&
+              Number.isFinite(options.timestamp) &&
+              options.timestamp > 0
+            ? Math.floor(options.timestamp)
+            : Date.now();
+      const existingUpdatedAt =
+        typeof article.reading_checkpoint_updated_at === 'number' &&
+        Number.isFinite(article.reading_checkpoint_updated_at)
+          ? article.reading_checkpoint_updated_at
+          : 0;
+      if (existingUpdatedAt > incomingUpdatedAt) {
+        return;
+      }
+      article.reading_progress_ratio = checkpoint.ratio;
+      article.reading_checkpoint_heading_id = checkpoint.headingId;
+      article.reading_checkpoint_heading_text = checkpoint.headingText;
+      article.reading_checkpoint_updated_at = incomingUpdatedAt;
     }
     article.updatedAt = Date.now();
   }
@@ -9775,6 +9830,11 @@
             ? mutation.hideOnOpen
             : defaultHideOnOpen;
         applyActionToRecord(article, 'open', { hideOnOpen: shouldHide });
+      } else if (mutation.type === 'reading_checkpoint') {
+        applyActionToRecord(article, 'reading_checkpoint', {
+          checkpoint: mutation.checkpoint,
+          timestamp: mutation.queuedAt,
+        });
       } else {
         applyActionToRecord(article, mutation.type);
       }
@@ -10301,10 +10361,14 @@
             }
           } else if (path === '/saved') {
             const unreadOnly = liveParams.get('unread') === '1';
+            const inProgressOnly = liveParams.get('inProgress') === '1';
             renderArticles(
               sortSavedArticles(
                 ownArticles.filter(
-                  (article) => article.saved && (!unreadOnly || !article.read),
+                  (article) =>
+                    article.saved &&
+                    (!unreadOnly || !article.read) &&
+                    (!inProgressOnly || isArticleInProgress(article)),
                 ),
                 liveSort,
               ),

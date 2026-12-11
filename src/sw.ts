@@ -164,7 +164,7 @@ function buildOfflineArticlePayload(
     feed_open_mode: cached.feed_open_mode ?? 'app',
     read: Boolean(cached.read),
     read_at: cached.read_at ?? null,
-    ai_summary: null,
+    ai_summary: cached.ai_summary ?? null,
     thumbs_up: Boolean(cached.thumbs_up),
     boosted: Boolean(cached.boosted),
     thumbs_down: Boolean(cached.thumbs_down),
@@ -173,7 +173,7 @@ function buildOfflineArticlePayload(
     hide_reason: cached.hide_reason ?? null,
     explicitly_hidden: explicitHide,
     rejected: Boolean(cached.rejected || cached.thumbs_down),
-    archive_url: null,
+    archive_url: cached.archive_url ?? null,
     reading_progress_ratio: cached.reading_progress_ratio ?? null,
     reading_checkpoint_heading_id: cached.reading_checkpoint_heading_id ?? null,
     reading_checkpoint_heading_text:
@@ -595,13 +595,19 @@ registerRoute(
 // Keep client-side SvelteKit route transitions inside the live PWA shell when
 // offline by returning an empty uncached devalue envelope on network error,
 // allowing the target route component to hydrate its reading shelf from IndexedDB.
+const DATA_JSON_NETWORK_TIMEOUT_MS = 10_000;
+
 registerRoute(
   ({ url }) =>
     url.origin === self.location.origin &&
     url.pathname.endsWith('/__data.json'),
   async ({ request, url }) => {
     try {
-      return await fetch(request);
+      const timeoutSignal = AbortSignal.timeout(DATA_JSON_NETWORK_TIMEOUT_MS);
+      const signal = request.signal
+        ? AbortSignal.any([request.signal, timeoutSignal])
+        : timeoutSignal;
+      return await fetch(request, { signal });
     } catch {
       const activeScope = await getMetaValue('active-scope').catch(
         () => undefined,

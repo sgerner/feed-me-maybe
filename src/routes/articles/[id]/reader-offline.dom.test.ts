@@ -807,6 +807,73 @@ describe('offline reader transitions, neighbor filtering, dismissals, and mode g
     expect(banner?.textContent).toContain('58%');
   });
 
+  it('preserves cached reading checkpoint fields through offline IndexedDB hydration and shows the resume banner', async () => {
+    offlineState.articles.set(
+      'art-hydrated-cp',
+      makeArticle('art-hydrated-cp', 'Cached Long Read', {
+        saved: true,
+        content:
+          '<h2 id="chapter-2">Chapter 2: Deep Dive</h2><p>' +
+          'Long paragraph content. '.repeat(60) +
+          '</p>',
+        reading_progress_ratio: 0.52,
+        reading_checkpoint_heading_id: 'chapter-2',
+        reading_checkpoint_heading_text: 'Chapter 2: Deep Dive',
+        reading_checkpoint_updated_at: 1_700_000_900_000,
+      }),
+    );
+    pageState.page.url = new URL(
+      'http://localhost/articles/art-hydrated-cp?from=%2Fsaved',
+    );
+    Object.defineProperty(globalThis.navigator, 'onLine', {
+      value: false,
+      configurable: true,
+    });
+
+    try {
+      const main = document.createElement('main');
+      main.id = 'main-content';
+      env.container.appendChild(main);
+
+      mounted = mount(ReaderPage, {
+        target: main,
+        props: {
+          data: {
+            article: {
+              id: 'art-hydrated-cp',
+              url: 'https://example.com/art-hydrated-cp',
+              title: 'Cached Long Read',
+              content: '<p>Placeholder</p>',
+              saved: true,
+              explicitly_hidden: false,
+            },
+            effectiveMode: 'app' as const,
+            neighbors: { previous: null, next: null },
+            returnPath: '/saved',
+            archiveFailed: false,
+            markedReadOnOpen: false,
+            crawlStatus: 'idle' as const,
+            readingCheckpoint: null,
+            offlineFallback: true,
+          },
+        },
+      });
+      flushSync();
+      await tick();
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      flushSync();
+
+      expect(env.container.textContent).toContain('Resume');
+      expect(env.container.textContent).toContain('52%');
+      expect(env.container.textContent).toContain('Chapter 2: Deep Dive');
+    } finally {
+      Object.defineProperty(globalThis.navigator, 'onLine', {
+        value: true,
+        configurable: true,
+      });
+    }
+  });
+
   it('queues reading_checkpoint with blockedStatus 401, marks session expired, and notifies outbox listeners on HTTP 401 while ignoring HTTP 400 and 404', async () => {
     vi.useFakeTimers();
     clearSessionExpired();

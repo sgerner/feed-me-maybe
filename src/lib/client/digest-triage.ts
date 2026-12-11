@@ -16,12 +16,12 @@ export type DigestActiveFeed = {
   count: number;
 };
 
-type DigestStoryPlacement = {
+export type DigestStoryPlacement = {
   index: number;
   story: DigestStory;
 };
 
-type DigestThemePlacement = {
+export type DigestThemePlacement = {
   themeIndex: number;
   themeName: string;
   themeSummary: string;
@@ -30,13 +30,13 @@ type DigestThemePlacement = {
   prunedTheme: boolean;
 };
 
-type DigestFeedDelta = {
+export type DigestFeedDelta = {
   feedId: string;
   title: string;
   countDelta: number;
 };
 
-type DigestCountDeltas = {
+export type DigestCountDeltas = {
   totalArticles: number;
   eligibleArticles: number;
   deduplicatedArticles: number;
@@ -46,10 +46,20 @@ type DigestCountDeltas = {
   hiddenRead: number;
 };
 
+export type DigestBriefingIdentity = {
+  windowDays: number;
+  category: string | null;
+  feedId: string | null;
+  signature: string;
+  isHistorical: boolean;
+  generatedAt: number;
+};
+
 export type DigestTriageUndoRecord = {
   articleId: string;
   action: TriageAction;
   removed: boolean;
+  briefingIdentity: DigestBriefingIdentity;
   previousArticle: DigestArticle;
   allArticlesIndex: number;
   topStories: DigestStoryPlacement[];
@@ -61,6 +71,34 @@ export type DigestTriageUndoRecord = {
   feedDelta: DigestFeedDelta | null;
   countDeltas: DigestCountDeltas;
 };
+
+export function getDigestBriefingIdentity(
+  digest: WeeklyDigest,
+): DigestBriefingIdentity {
+  return {
+    windowDays: digest.windowDays,
+    category: digest.category ?? null,
+    feedId: digest.feedId ?? null,
+    signature: digest.signature ?? '',
+    isHistorical: Boolean(digest.isHistorical),
+    generatedAt: digest.generatedAt,
+  };
+}
+
+export function matchesDigestBriefingIdentity(
+  digest: WeeklyDigest,
+  identity: DigestBriefingIdentity,
+): boolean {
+  const current = getDigestBriefingIdentity(digest);
+  return (
+    current.windowDays === identity.windowDays &&
+    current.category === identity.category &&
+    current.feedId === identity.feedId &&
+    current.signature === identity.signature &&
+    current.isHistorical === identity.isHistorical &&
+    current.generatedAt === identity.generatedAt
+  );
+}
 
 export type DigestTriageResult = {
   digest: WeeklyDigest;
@@ -242,7 +280,7 @@ function countArticles(articles: readonly DigestArticle[]): {
   return { read, unread, saved, hiddenRead };
 }
 
-function patchDigestArticleForAction(
+export function patchDigestArticleForAction(
   article: DigestArticle,
   action: TriageAction,
 ): DigestArticle {
@@ -714,6 +752,7 @@ export function applyDigestTriage(
     articleId,
     action,
     removed: shouldRemove,
+    briefingIdentity: getDigestBriefingIdentity(current),
     previousArticle,
     allArticlesIndex,
     topStories: topStoryPlacements,
@@ -741,6 +780,10 @@ export function undoDigestTriage(
   current: WeeklyDigest,
   undo: DigestTriageUndoRecord,
 ): WeeklyDigest {
+  if (!matchesDigestBriefingIdentity(current, undo.briefingIdentity)) {
+    return current;
+  }
+
   if (!undo.removed) {
     return applyInPlaceArticleUpdate(current, undo.articleId, (item) =>
       revertDigestArticleForAction(item, undo.previousArticle, undo.action),

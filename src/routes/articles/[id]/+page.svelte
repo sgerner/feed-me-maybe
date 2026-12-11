@@ -256,6 +256,10 @@
     rejected?: boolean | null;
     archive_url?: string | null;
     feed_remove_selector?: string | null;
+    reading_progress_ratio?: number | null;
+    reading_checkpoint_heading_id?: string | null;
+    reading_checkpoint_heading_text?: string | null;
+    reading_checkpoint_updated_at?: number | null;
   };
 
   let {
@@ -1024,6 +1028,9 @@
       type: 'reading_checkpoint',
       checkpoint,
       queuedAt: checkpoint.updatedAt,
+      ...(options.blockedStatus !== undefined
+        ? { blockedStatus: options.blockedStatus }
+        : {}),
       ...(snapshot ? { articleSnapshot: snapshot } : {}),
       ...(options.blockedStatus !== undefined
         ? { blockedStatus: options.blockedStatus }
@@ -1714,6 +1721,22 @@
       explicitly_hidden: explicitHide,
       rejected: Boolean(source.rejected || source.thumbs_down),
       archive_url: fallback?.archive_url ?? null,
+      reading_progress_ratio:
+        source.reading_progress_ratio ??
+        fallback?.reading_progress_ratio ??
+        null,
+      reading_checkpoint_heading_id:
+        source.reading_checkpoint_heading_id ??
+        fallback?.reading_checkpoint_heading_id ??
+        null,
+      reading_checkpoint_heading_text:
+        source.reading_checkpoint_heading_text ??
+        fallback?.reading_checkpoint_heading_text ??
+        null,
+      reading_checkpoint_updated_at:
+        source.reading_checkpoint_updated_at ??
+        fallback?.reading_checkpoint_updated_at ??
+        null,
     };
   }
 
@@ -1823,6 +1846,13 @@
             nextOpened,
             incomingArticle,
           );
+          if (
+            !resumeCheckpoint &&
+            checkpointDismissedForId !== targetId &&
+            typeof offlineHydratedArticle.reading_progress_ratio === 'number'
+          ) {
+            void restoreArticleScrollProgress(targetId);
+          }
         }
       })();
     }

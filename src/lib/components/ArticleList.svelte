@@ -3059,6 +3059,7 @@
     if (
       liveUpdatesDisposed ||
       suppressStorageWrites ||
+      articles !== previousArticles ||
       requestPaginationKey !== buildPaginationKey()
     ) {
       return;
