@@ -489,4 +489,88 @@ describe('POST /api/ai/test', () => {
     expect(observedBodies[1]).not.toHaveProperty('max_tokens');
     expect(observedBodies[1]).not.toHaveProperty('temperature');
   });
+
+  it('redacts secrets crossing truncation boundaries in probe errors (400 chars) and resolved model names (200 chars)', async () => {
+    const candidateSecret = 'probe-boundary-secret-1234567890';
+    const leakedPrefix = candidateSecret.slice(0, 8);
+
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockRejectedValueOnce(
+          new Error(`   \n${'e'.repeat(385)}${candidateSecret} failed`),
+        )
+        .mockRejectedValueOnce(
+          new Error(`${'f'.repeat(395)}${candidateSecret}`),
+        )
+        .mockResolvedValueOnce(
+          Response.json({
+            model: `  ${'m'.repeat(185)}${candidateSecret}-v1  `,
+            choices: [{ finish_reason: 'stop', message: { content: 'OK' } }],
+          }),
+        )
+        .mockResolvedValueOnce(
+          Response.json({
+            model: `${'n'.repeat(195)}${candidateSecret}`,
+            choices: [{ finish_reason: 'stop', message: { content: 'OK' } }],
+          }),
+        )
+        .mockResolvedValueOnce(
+          Response.json({
+            model: '   ',
+            choices: [{ finish_reason: 'stop', message: { content: 'OK' } }],
+          }),
+        ),
+    );
+
+    const probeBody = {
+      providerId: 'openai',
+      modelId: 'gpt-4o-mini',
+      config: { OPENAI_API_KEY: candidateSecret },
+      customBaseUrl: '',
+    };
+
+    const errRes = await postTest(probeBody);
+    expect(errRes.status).toBe(200);
+    const errPayload = await errRes.json();
+    expect(errPayload.ok).toBe(false);
+    expect(errPayload.error).toContain('[REDACTED]');
+    expect(errPayload.error).not.toContain(candidateSecret);
+    expect(errPayload.error).not.toContain(leakedPrefix);
+    expect(errPayload.error.length).toBeLessThanOrEqual(400);
+
+    const tightErrRes = await postTest(probeBody);
+    expect(tightErrRes.status).toBe(200);
+    const tightErrPayload = await tightErrRes.json();
+    expect(tightErrPayload.ok).toBe(false);
+    expect(tightErrPayload.error).not.toContain(candidateSecret);
+    expect(tightErrPayload.error).not.toContain(candidateSecret.slice(0, 5));
+    expect(tightErrPayload.error.length).toBeLessThanOrEqual(400);
+
+    const modelRes = await postTest(probeBody);
+    expect(modelRes.status).toBe(200);
+    const modelPayload = await modelRes.json();
+    expect(modelPayload.ok).toBe(true);
+    expect(modelPayload.model).toContain('[REDACTED]');
+    expect(modelPayload.model).not.toContain(candidateSecret);
+    expect(modelPayload.model).not.toContain(leakedPrefix);
+    expect(modelPayload.model.length).toBeLessThanOrEqual(200);
+
+    const tightModelRes = await postTest(probeBody);
+    expect(tightModelRes.status).toBe(200);
+    const tightModelPayload = await tightModelRes.json();
+    expect(tightModelPayload.ok).toBe(true);
+    expect(tightModelPayload.model).not.toContain(candidateSecret);
+    expect(tightModelPayload.model).not.toContain(candidateSecret.slice(0, 5));
+    expect(tightModelPayload.model.length).toBeLessThanOrEqual(200);
+
+    const blankModelRes = await postTest(probeBody);
+    expect(blankModelRes.status).toBe(200);
+    const blankModelPayload = await blankModelRes.json();
+    expect(blankModelPayload).toMatchObject({
+      ok: true,
+      model: 'gpt-4o-mini',
+    });
+  });
 });

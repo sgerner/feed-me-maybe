@@ -7,7 +7,10 @@ import {
   resolveProviderApiKey,
 } from '#lib/server/ai/credentials.ts';
 import { ProviderHttpError } from '#lib/server/ai/provider-error.ts';
-import { redactSecrets } from '#lib/server/ai/redact.ts';
+import {
+  MAX_DIAGNOSTIC_ERROR_LENGTH,
+  redactBoundedSecrets,
+} from '#lib/server/ai/redact.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
 
 const CONNECTION_TEST_TIMEOUT_MS = 10_000;
@@ -60,9 +63,14 @@ function formatProbeError(
     rawMessage = 'AI connection test failed.';
   }
 
-  return redactSecrets(rawMessage.replace(/\s+/g, ' ').trim().slice(0, 400), [
-    ...secrets,
-  ]);
+  return redactBoundedSecrets(
+    rawMessage.trimStart(),
+    MAX_DIAGNOSTIC_ERROR_LENGTH,
+    secrets,
+  )
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 400);
 }
 
 function validationFailureResponse(status: number, error: string): Response {
@@ -180,10 +188,11 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       { signal: AbortSignal.timeout(CONNECTION_TEST_TIMEOUT_MS) },
     );
     const durationMs = Math.max(0, Date.now() - startedAt);
-    const resolvedModel = redactSecrets(
-      (completion.model || modelIdValue).trim().slice(0, 200),
+    const resolvedModel = redactBoundedSecrets(
+      (completion.model || modelIdValue).trim(),
+      200,
       allSecrets,
-    );
+    ).trim();
     return Response.json({
       ok: true,
       status: 200,
