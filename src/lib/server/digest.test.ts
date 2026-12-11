@@ -1188,7 +1188,7 @@ describe('weekly digest', () => {
       const clientSpy = vi
         .spyOn(aiClientModule, 'getConfiguredAiClient')
         .mockResolvedValueOnce({
-          completeChat: vi
+          completeChatWithMeta: vi
             .fn()
             .mockRejectedValueOnce(
               new ProviderHttpError('Rate limited', 429, year2083),
@@ -2051,13 +2051,13 @@ describe('weekly digest', () => {
     const originalSecret = process.env.APP_SECRET;
     process.env.APP_SECRET = 'test-app-secret-which-is-at-least-32-characters';
 
-    const completeChatMock = vi.fn();
+    const completeChatWithMetaMock = vi.fn();
     const aiSpy = vi
       .spyOn(runtimeModule, 'getConfiguredAiClient')
       .mockImplementation(
         async () =>
           ({
-            completeChat: completeChatMock,
+            completeChatWithMeta: completeChatWithMetaMock,
           }) as unknown as Awaited<
             ReturnType<typeof runtimeModule.getConfiguredAiClient>
           >,
@@ -2101,8 +2101,8 @@ describe('weekly digest', () => {
         now,
       );
 
-      completeChatMock.mockResolvedValueOnce(
-        JSON.stringify({
+      completeChatWithMetaMock.mockResolvedValueOnce({
+        text: JSON.stringify({
           headline: 'Grounded Weekly Signal',
           summary: 'One key resilience development this week.',
           takeaways: ['Resilience safeguards held steady.'],
@@ -2124,7 +2124,8 @@ describe('weekly digest', () => {
             },
           ],
         }),
-      );
+        finishReason: 'stop',
+      });
 
       const initialRes = await GET({
         locals: { sessionId: 'sess' },
@@ -2136,7 +2137,7 @@ describe('weekly digest', () => {
       expect(initialBody.aiGenerated).toBe(true);
       expect(initialBody.headline).toBe('Grounded Weekly Signal');
 
-      completeChatMock.mockRejectedValue(
+      completeChatWithMetaMock.mockRejectedValue(
         new ProviderHttpError('Service Unavailable', 503),
       );
 
@@ -2559,8 +2560,8 @@ describe('weekly digest', () => {
       );
     }
 
-    const completeChat = vi.fn(async () =>
-      JSON.stringify({
+    const completeChat = vi.fn(async () => ({
+      text: JSON.stringify({
         headline: 'Synthesized Briefing',
         summary: 'Calm synthesis of the prompted sixty stories.',
         takeaways: ['Key development one.', 'Key development two.'],
@@ -2594,10 +2595,11 @@ describe('weekly digest', () => {
           },
         ],
       }),
-    );
+      finishReason: 'stop',
+    }));
     const clientSpy = vi
       .spyOn(clientModule, 'createAiClient')
-      .mockReturnValue({ completeChat } as never);
+      .mockReturnValue({ completeChatWithMeta: completeChat } as never);
     const providerSpy = vi
       .spyOn(modelsDevModule, 'getProvider')
       .mockImplementation(async (id: string) =>
@@ -2746,8 +2748,8 @@ describe('weekly digest', () => {
       expect(completeChat).toHaveBeenCalledTimes(4);
 
       // 5. Folding a corroborating sibling into a prompted story's cluster invalidates cache AND expands promptedArticleIds!
-      completeChat.mockImplementationOnce(async () =>
-        JSON.stringify({
+      completeChat.mockImplementationOnce(async () => ({
+        text: JSON.stringify({
           headline: 'Corroborated Briefing',
           summary: 'Includes sibling coverage from second feed.',
           takeaways: ['Two feeds corroborated the lead story.'],
@@ -2781,7 +2783,8 @@ describe('weekly digest', () => {
             },
           ],
         }),
-      );
+        finishReason: 'stop',
+      }));
       db.prepare(
         `INSERT INTO articles
            (id, feed_id, url, title, summary, read, saved, hidden,
@@ -3755,7 +3758,10 @@ describe('weekly digest', () => {
     const clientSpy = vi
       .spyOn(runtimeModule, 'getConfiguredAiClient')
       .mockResolvedValueOnce({
-        completeChat: vi.fn(async () => makeBriefingJson('Loopback Headline')),
+        completeChatWithMeta: vi.fn(async () => ({
+          text: makeBriefingJson('Loopback Headline'),
+          finishReason: 'stop',
+        })),
       } as never);
 
     try {
@@ -3773,7 +3779,7 @@ describe('weekly digest', () => {
       ).run('qwen2.5');
       advanceAiConfigRevision(now + 100, db);
       clientSpy.mockResolvedValueOnce({
-        completeChat: vi.fn(async () => {
+        completeChatWithMeta: vi.fn(async () => {
           db.prepare(
             'UPDATE provider_configs SET model_id = ? WHERE enabled = 1',
           ).run('gemma2');
@@ -3814,18 +3820,22 @@ describe('weekly digest', () => {
       // 3. Stale 200 OK after provider/model config switches mid-flight does not overwrite weekly_digest_cache, so next call invokes Provider B
       clientSpy
         .mockResolvedValueOnce({
-          completeChat: vi.fn(async () => {
+          completeChatWithMeta: vi.fn(async () => {
             db.prepare(
               'UPDATE provider_configs SET model_id = ? WHERE enabled = 1',
             ).run('mistral-nemo');
             advanceAiConfigRevision(now + 300, db);
-            return makeBriefingJson('Stale Provider A Headline');
+            return {
+              text: makeBriefingJson('Stale Provider A Headline'),
+              finishReason: 'stop',
+            };
           }),
         } as never)
         .mockResolvedValueOnce({
-          completeChat: vi.fn(async () =>
-            makeBriefingJson('Fresh Provider B Headline'),
-          ),
+          completeChatWithMeta: vi.fn(async () => ({
+            text: makeBriefingJson('Fresh Provider B Headline'),
+            finishReason: 'stop',
+          })),
         } as never);
 
       const discardedStaleAi = await getWeeklyDigestArticles({
@@ -4473,34 +4483,37 @@ describe('weekly digest', () => {
       .mockImplementation(
         async () =>
           ({
-            completeChat: vi.fn(async () => {
+            completeChatWithMeta: vi.fn(async () => {
               aiCallCount += 1;
-              return JSON.stringify({
-                headline: `AI Synthesis #${aiCallCount}`,
-                summary: 'Grounded synthesis of the top candidates.',
-                takeaways: ['Key engineering takeaway.'],
-                topSignal: [
-                  {
-                    articleId: 'q-story-01',
-                    reason: 'Leads the ranked window.',
-                  },
-                ],
-                worthYourTime: [
-                  {
-                    articleId: 'q-story-02',
-                    reason: 'Strong secondary signal.',
-                  },
-                ],
-                whatChanged: [],
-                uncertainty: [],
-                themes: [
-                  {
-                    name: 'Systems',
-                    summary: 'Core engineering updates.',
-                    articleIds: ['q-story-01', 'q-story-02'],
-                  },
-                ],
-              });
+              return {
+                text: JSON.stringify({
+                  headline: `AI Synthesis #${aiCallCount}`,
+                  summary: 'Grounded synthesis of the top candidates.',
+                  takeaways: ['Key engineering takeaway.'],
+                  topSignal: [
+                    {
+                      articleId: 'q-story-01',
+                      reason: 'Leads the ranked window.',
+                    },
+                  ],
+                  worthYourTime: [
+                    {
+                      articleId: 'q-story-02',
+                      reason: 'Strong secondary signal.',
+                    },
+                  ],
+                  whatChanged: [],
+                  uncertainty: [],
+                  themes: [
+                    {
+                      name: 'Systems',
+                      summary: 'Core engineering updates.',
+                      articleIds: ['q-story-01', 'q-story-02'],
+                    },
+                  ],
+                }),
+                finishReason: 'stop',
+              };
             }),
           }) as never,
       );
@@ -5179,7 +5192,7 @@ describe('weekly digest', () => {
           ({
             providerId: 'openai',
             modelId: 'gpt-4o-mini',
-            completeChat: vi.fn(async () => {
+            completeChatWithMeta: vi.fn(async () => {
               completeCalls += 1;
               if (nextAiBehavior === 'http-503') {
                 throw new ProviderHttpError(
@@ -5188,19 +5201,25 @@ describe('weekly digest', () => {
                 );
               }
               if (nextAiBehavior === 'malformed') {
-                return 'not valid json {{{';
+                return { text: 'not valid json {{{', finishReason: 'stop' };
               }
               if (nextAiBehavior === 'ai-2') {
-                return buildAiJson('Recovered AI Synthesis Headline', [
+                return {
+                  text: buildAiJson('Recovered AI Synthesis Headline', [
+                    'slot-art-1',
+                    'slot-art-2',
+                    'slot-art-3',
+                  ]),
+                  finishReason: 'stop',
+                };
+              }
+              return {
+                text: buildAiJson('Original Preserved AI Headline', [
                   'slot-art-1',
                   'slot-art-2',
-                  'slot-art-3',
-                ]);
-              }
-              return buildAiJson('Original Preserved AI Headline', [
-                'slot-art-1',
-                'slot-art-2',
-              ]);
+                ]),
+                finishReason: 'stop',
+              };
             }),
           }) as unknown as Awaited<
             ReturnType<typeof runtimeModule.getConfiguredAiClient>
@@ -5463,8 +5482,8 @@ describe('weekly digest', () => {
           ({
             providerId: 'openai',
             modelId: 'gpt-4o-mini',
-            completeChat: vi.fn(async () =>
-              JSON.stringify({
+            completeChatWithMeta: vi.fn(async () => ({
+              text: JSON.stringify({
                 headline: 'Preserved AI Briefing Before Pause',
                 summary: 'AI summary preserved across pause.',
                 takeaways: ['Compiler coloring improved spill counts.'],
@@ -5482,7 +5501,8 @@ describe('weekly digest', () => {
                 whatChanged: [],
                 uncertainty: [],
               }),
-            ),
+              finishReason: 'stop',
+            })),
           }) as unknown as Awaited<
             ReturnType<typeof runtimeModule.getConfiguredAiClient>
           >,
@@ -6103,8 +6123,8 @@ describe('weekly digest', () => {
       now,
     );
 
-    const completeChat = vi.fn().mockResolvedValue(
-      JSON.stringify({
+    const completeChat = vi.fn().mockResolvedValue({
+      text: JSON.stringify({
         headline: 'AI Resumed After Cooldown',
         summary: 'Synthesis ran immediately after cooldown expiration.',
         takeaways: ['Cooldown fallback did not write fallbackRetry.'],
@@ -6126,11 +6146,12 @@ describe('weekly digest', () => {
         whatChanged: [],
         uncertainty: [],
       }),
-    );
+      finishReason: 'stop',
+    });
     const clientSpy = vi
       .spyOn(aiRuntime, 'getConfiguredAiClient')
       .mockResolvedValue({
-        completeChat,
+        completeChatWithMeta: completeChat,
       } as unknown as Awaited<
         ReturnType<typeof aiRuntime.getConfiguredAiClient>
       >);
@@ -6185,7 +6206,7 @@ describe('weekly digest', () => {
         "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('provider_cooldown_ai_process', ?, ?)",
       ).run(String(raceNow + 60_000), raceNow);
       return {
-        completeChat,
+        completeChatWithMeta: completeChat,
       } as unknown as Awaited<
         ReturnType<typeof aiRuntime.getConfiguredAiClient>
       >;
@@ -6380,5 +6401,312 @@ describe('weekly digest', () => {
     expect(
       (resumedOffline[1]?.payload as { aiGenerated?: boolean }).aiGenerated,
     ).toBe(true);
+  });
+
+  it('passes 4096 max tokens to completeChatWithMeta for reasoning models and 1400 for non-reasoning models', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const aiRuntime = await import('#lib/server/ai/runtime.ts');
+    const { getWeeklyDigestArticles } = await import('./digest');
+    const db = getDb();
+    const now = Date.UTC(2026, 11, 10, 10, 0, 0);
+
+    db.prepare(
+      'INSERT INTO provider_configs (id, provider_id, model_id, custom_base_url, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'cap-cfg',
+      'custom',
+      'o4-mini',
+      'http://127.0.0.1:11434/v1',
+      now,
+      now,
+    );
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'true', ?)",
+    ).run(now);
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run('feed-cap', 'https://example.com/cap.xml', 'Cap Feed', now, now);
+    db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, summary, read, published_at, fetched_at, heuristic_score, combined_score, created_at, updated_at)
+       VALUES ('cap-art-1', 'feed-cap', 'https://example.com/cap-1', 'Reasoning Token Budget', 'Ensures reasoning models have room to emit JSON.', 0, ?, ?, 90, 90, ?, ?)`,
+    ).run(now - 2_000, now - 2_000, now, now);
+
+    const makeValidJson = (headline: string) =>
+      JSON.stringify({
+        headline,
+        summary: 'Valid digest synthesis.',
+        takeaways: ['Takeaway one.'],
+        themes: [
+          {
+            name: 'AI',
+            summary: 'Reasoning budgets.',
+            articleIds: ['cap-art-1'],
+          },
+        ],
+        topSignal: [{ articleId: 'cap-art-1', reason: 'Key story.' }],
+        worthYourTime: [],
+        whatChanged: [],
+        uncertainty: [],
+      });
+
+    const reasoningComplete = vi.fn(async () => ({
+      text: makeValidJson('Reasoning Briefing'),
+      model: 'o4-mini',
+      finishReason: 'stop',
+    }));
+    const standardComplete = vi.fn(async () => ({
+      text: makeValidJson('Standard Briefing'),
+      model: 'gpt-4o-mini',
+      finishReason: 'stop',
+    }));
+
+    const clientSpy = vi
+      .spyOn(aiRuntime, 'getConfiguredAiClient')
+      .mockResolvedValueOnce({
+        isReasoning: true,
+        completeChatWithMeta: reasoningComplete,
+      } as unknown as Awaited<
+        ReturnType<typeof aiRuntime.getConfiguredAiClient>
+      >)
+      .mockResolvedValueOnce({
+        isReasoning: false,
+        completeChatWithMeta: standardComplete,
+      } as unknown as Awaited<
+        ReturnType<typeof aiRuntime.getConfiguredAiClient>
+      >);
+
+    try {
+      const reasoningResult = await getWeeklyDigestArticles({
+        now,
+        windowDays: 7,
+        forceRefresh: true,
+      });
+      expect(reasoningResult.aiGenerated).toBe(true);
+      expect(reasoningResult.headline).toBe('Reasoning Briefing');
+      expect(reasoningComplete).toHaveBeenCalledTimes(1);
+      expect(reasoningComplete).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.any(String),
+        4096,
+        expect.objectContaining({ jsonMode: true }),
+      );
+
+      const standardResult = await getWeeklyDigestArticles({
+        now: now + 1_000,
+        windowDays: 7,
+        forceRefresh: true,
+      });
+      expect(standardResult.aiGenerated).toBe(true);
+      expect(standardResult.headline).toBe('Standard Briefing');
+      expect(standardComplete).toHaveBeenCalledTimes(1);
+      expect(standardComplete).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.any(String),
+        1400,
+        expect.objectContaining({ jsonMode: true }),
+      );
+    } finally {
+      clientSpy.mockRestore();
+    }
+  });
+
+  it('logs a truncation warning, applies bounded cooldown backoff on finishReason length, prevents 5-minute retries, and clears immediately on config revision change', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const aiRuntime = await import('#lib/server/ai/runtime.ts');
+    const { advanceAiConfigRevision } =
+      await import('#lib/server/ai/config-revision.ts');
+    const { AiTruncationError } = await import('#lib/server/ai/client.ts');
+    const { AI_PROCESS_JOB_TYPE, getProviderCooldown } =
+      await import('#lib/server/feed/job-queue.ts');
+    const { getWeeklyDigestArticles } = await import('./digest');
+    const db = getDb();
+    const now = Date.UTC(2026, 11, 10, 12, 0, 0);
+
+    db.prepare(
+      'INSERT INTO provider_configs (id, provider_id, model_id, custom_base_url, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'trunc-cfg',
+      'custom',
+      'deepseek-reasoner',
+      'http://127.0.0.1:11434/v1',
+      now,
+      now,
+    );
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'true', ?)",
+    ).run(now);
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-trunc',
+      'https://example.com/trunc.xml',
+      'Trunc Feed',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, summary, read, published_at, fetched_at, heuristic_score, combined_score, created_at, updated_at)
+       VALUES ('trunc-art-1', 'feed-trunc', 'https://example.com/trunc-1', 'Long Digest Input', 'Triggers truncated JSON output.', 0, ?, ?, 90, 90, ?, ?)`,
+    ).run(now - 2_000, now - 2_000, now, now);
+
+    const validJson = JSON.stringify({
+      headline: 'Recovered After Model Switch',
+      summary: 'Full valid briefing after switching models.',
+      takeaways: ['Recovered cleanly.'],
+      themes: [
+        {
+          name: 'Recovery',
+          summary: 'Clean synthesis.',
+          articleIds: ['trunc-art-1'],
+        },
+      ],
+      topSignal: [{ articleId: 'trunc-art-1', reason: 'Lead story.' }],
+      worthYourTime: [],
+      whatChanged: [],
+      uncertainty: [],
+    });
+
+    const completeChatWithMeta = vi
+      .fn()
+      // 1. Partial JSON with finishReason: 'length'
+      .mockResolvedValueOnce({
+        text: '{"headline":"Cut off mid-stream","summary":"incomplete',
+        model: 'deepseek-reasoner',
+        finishReason: 'length',
+      })
+      // 2. Recovered response after config change clears cooldown
+      .mockResolvedValueOnce({
+        text: validJson,
+        model: 'gpt-4o-mini',
+        finishReason: 'stop',
+      })
+      // 3. Direct AiTruncationError thrown by completeChatWithMeta
+      .mockRejectedValueOnce(
+        new AiTruncationError(
+          'AI provider returned no final message content; reasoning consumed the output limit',
+        ),
+      )
+      // 4. Stale mid-flight truncation after config revision advances must NOT set cooldown
+      .mockImplementationOnce(async () => {
+        db.prepare(
+          'UPDATE provider_configs SET model_id = ? WHERE enabled = 1',
+        ).run('claude-sonnet');
+        advanceAiConfigRevision(now + 40 * 60 * 1000, db);
+        return {
+          text: '{"headline":"Stale truncated',
+          model: 'deepseek-reasoner',
+          finishReason: 'length',
+        };
+      });
+
+    const clientSpy = vi
+      .spyOn(aiRuntime, 'getConfiguredAiClient')
+      .mockResolvedValue({
+        isReasoning: true,
+        completeChatWithMeta,
+      } as unknown as Awaited<
+        ReturnType<typeof aiRuntime.getConfiguredAiClient>
+      >);
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    try {
+      // 1. Partial JSON with finishReason === 'length' logs warning, sets 15m cooldown, and returns fallback
+      const truncated = await getWeeklyDigestArticles({
+        now,
+        windowDays: 7,
+        forceRefresh: true,
+      });
+      expect(truncated.aiGenerated).toBe(false);
+      expect(truncated.synthesisStatus).toBe('fallback');
+      expect(completeChatWithMeta).toHaveBeenCalledTimes(1);
+      expect(completeChatWithMeta.mock.calls[0]?.[2]).toBe(4096);
+      expect(
+        warnSpy.mock.calls.some(
+          (args) =>
+            typeof args[0] === 'string' &&
+            args[0].includes('truncated') &&
+            typeof args[1] === 'object' &&
+            args[1] !== null &&
+            (args[1] as { model?: string; finishReason?: string }).model ===
+              'deepseek-reasoner' &&
+            (args[1] as { finishReason?: string }).finishReason === 'length',
+        ),
+      ).toBe(true);
+      expect(
+        warnSpy.mock.calls.some((args) => args[1] instanceof AiTruncationError),
+      ).toBe(true);
+
+      const cooldownDue = getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now);
+      expect(cooldownDue).toBe(now + 15 * 60 * 1000);
+
+      // 2. Five minutes later (past FALLBACK_CACHE_RETRY_MS = 5m), cooldown still prevents another AI attempt
+      const fiveMinLater = now + 5 * 60 * 1000 + 1;
+      const blockedAtFiveMin = await getWeeklyDigestArticles({
+        now: fiveMinLater,
+        windowDays: 7,
+        forceRefresh: false,
+      });
+      expect(blockedAtFiveMin.aiGenerated).toBe(false);
+      expect(completeChatWithMeta).toHaveBeenCalledTimes(1);
+
+      // 3. Changing model / advancing AI config revision immediately clears the cooldown
+      const switchNow = now + 6 * 60 * 1000;
+      db.prepare(
+        'UPDATE provider_configs SET model_id = ? WHERE enabled = 1',
+      ).run('gpt-4o-mini');
+      advanceAiConfigRevision(switchNow, db);
+      expect(getProviderCooldown(AI_PROCESS_JOB_TYPE, db, switchNow)).toBe(0);
+
+      const recovered = await getWeeklyDigestArticles({
+        now: switchNow,
+        windowDays: 7,
+        forceRefresh: false,
+      });
+      expect(recovered.aiGenerated).toBe(true);
+      expect(recovered.headline).toBe('Recovered After Model Switch');
+      expect(completeChatWithMeta).toHaveBeenCalledTimes(2);
+
+      // 4. Direct AiTruncationError from completeChatWithMeta also triggers 15m cooldown and blocks 5m retry
+      db.prepare(
+        "DELETE FROM app_settings WHERE key LIKE 'weekly_digest_cache%'",
+      ).run();
+      const directTruncNow = now + 10 * 60 * 1000;
+      const directTruncFallback = await getWeeklyDigestArticles({
+        now: directTruncNow,
+        windowDays: 7,
+        forceRefresh: true,
+      });
+      expect(directTruncFallback.aiGenerated).toBe(false);
+      expect(completeChatWithMeta).toHaveBeenCalledTimes(3);
+      expect(getProviderCooldown(AI_PROCESS_JOB_TYPE, db, directTruncNow)).toBe(
+        directTruncNow + 15 * 60 * 1000,
+      );
+
+      const blockedAfterDirectTrunc = await getWeeklyDigestArticles({
+        now: directTruncNow + 5 * 60 * 1000 + 1,
+        windowDays: 7,
+        forceRefresh: false,
+      });
+      expect(blockedAfterDirectTrunc.aiGenerated).toBe(false);
+      expect(completeChatWithMeta).toHaveBeenCalledTimes(3);
+
+      // 5. After 15m cooldown expires, stale mid-flight truncation after config revision change must NOT poison cooldown
+      const afterExpiryNow = directTruncNow + 15 * 60 * 1000 + 1;
+      const staleTrunc = await getWeeklyDigestArticles({
+        now: afterExpiryNow,
+        windowDays: 7,
+        forceRefresh: false,
+      });
+      expect(staleTrunc.aiGenerated).toBe(false);
+      expect(completeChatWithMeta).toHaveBeenCalledTimes(4);
+      expect(getProviderCooldown(AI_PROCESS_JOB_TYPE, db, afterExpiryNow)).toBe(
+        0,
+      );
+    } finally {
+      warnSpy.mockRestore();
+      clientSpy.mockRestore();
+    }
   });
 });

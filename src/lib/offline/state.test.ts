@@ -618,7 +618,7 @@ describe('offline article visibility', () => {
     });
   });
 
-  it('allows paused feed rows when feedId is set while excluding hidden and rejected items unless showHidden is true', () => {
+  it('allows paused feed rows when feedId is set and restricts showHidden to preference_model auto-hidden items only', () => {
     const pausedUnread = {
       feed_id: 'feed-paused',
       feed_enabled: 0,
@@ -626,14 +626,32 @@ describe('offline article visibility', () => {
       thumbs_down: false,
       saved: false,
     };
-    const pausedHidden = {
+    const pausedAutoHidden = {
+      ...pausedUnread,
+      hidden: true,
+      hide_reason: 'preference_model' as const,
+    };
+    const pausedManualHidden = {
+      ...pausedUnread,
+      hidden: true,
+      hide_reason: 'manual_hide' as const,
+    };
+    const pausedHideOnOpen = {
+      ...pausedUnread,
+      hidden: true,
+      hide_on_open: true,
+      hide_reason: 'hide_on_open' as const,
+    };
+    const pausedHiddenWithoutReason = {
       ...pausedUnread,
       hidden: true,
     };
     const pausedRejected = {
       ...pausedUnread,
+      hidden: true,
       thumbs_down: true,
       rejected: true,
+      hide_reason: 'preference_model' as const,
     };
 
     expect(matchesOfflineVisibility(pausedUnread)).toBe(false);
@@ -644,23 +662,89 @@ describe('offline article visibility', () => {
       matchesOfflineVisibility(pausedUnread, { feedId: 'other-feed' }),
     ).toBe(false);
     expect(
-      matchesOfflineVisibility(pausedHidden, { feedId: 'feed-paused' }),
+      matchesOfflineVisibility(pausedAutoHidden, { feedId: 'feed-paused' }),
+    ).toBe(false);
+    expect(
+      matchesOfflineVisibility(pausedManualHidden, { feedId: 'feed-paused' }),
     ).toBe(false);
     expect(
       matchesOfflineVisibility(pausedRejected, { feedId: 'feed-paused' }),
     ).toBe(false);
+
     expect(
-      matchesOfflineVisibility(pausedHidden, {
+      matchesOfflineVisibility(pausedAutoHidden, {
         feedId: 'feed-paused',
         showHidden: true,
       }),
     ).toBe(true);
+    expect(
+      matchesOfflineVisibility(pausedUnread, {
+        feedId: 'feed-paused',
+        showHidden: true,
+      }),
+    ).toBe(false);
+    expect(
+      matchesOfflineVisibility(pausedManualHidden, {
+        feedId: 'feed-paused',
+        showHidden: true,
+      }),
+    ).toBe(false);
+    expect(
+      matchesOfflineVisibility(pausedHideOnOpen, {
+        feedId: 'feed-paused',
+        showHidden: true,
+      }),
+    ).toBe(false);
+    expect(
+      matchesOfflineVisibility(pausedHiddenWithoutReason, {
+        feedId: 'feed-paused',
+        showHidden: true,
+      }),
+    ).toBe(false);
     expect(
       matchesOfflineVisibility(pausedRejected, {
         feedId: 'feed-paused',
         showHidden: true,
       }),
-    ).toBe(true);
+    ).toBe(false);
+  });
+
+  it('clears matched_features when offline mutations leave preference_model hidden state', () => {
+    const autoHidden = {
+      id: 'auto-1',
+      url: 'https://example.com/auto-1',
+      title: 'Auto-hidden story',
+      hidden: true,
+      hide_reason: 'preference_model' as const,
+      matched_features: [
+        {
+          id: 'pref-1',
+          type: 'topic',
+          label: 'crypto',
+          contribution: -1.8,
+          active: true,
+        },
+      ],
+    };
+
+    expect(applyMutationToArticle(autoHidden, 'save').matched_features).toEqual(
+      autoHidden.matched_features,
+    );
+    expect(
+      applyMutationToArticle(autoHidden, 'unhide').matched_features,
+    ).toBeUndefined();
+    expect(
+      applyMutationToArticle(autoHidden, 'restore').matched_features,
+    ).toBeUndefined();
+    expect(
+      applyMutationToArticle(autoHidden, 'boost').matched_features,
+    ).toBeUndefined();
+    expect(
+      applyMutationToArticle(autoHidden, 'hide').matched_features,
+    ).toBeUndefined();
+    expect(
+      applyMutationToArticle(autoHidden, 'thumbs_down').matched_features,
+    ).toBeUndefined();
   });
 
   it('produces identical local article flags between raw and compacted multi-domain sequences', () => {

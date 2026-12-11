@@ -3279,4 +3279,261 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     await flushUi();
     expect(gotoMock).toHaveBeenCalledWith('/feeds/feed-77');
   });
+
+  it('shows Archive tab in app mode when has_archive_content is true and loads stored archive on first click with force omitted', async () => {
+    const contentRequests: Array<{ url: string; body: unknown }> = [];
+    const { target, flushUi } = await mountReaderPage({
+      pageUrl: 'http://localhost/articles/art-lazy-arch?mode=app',
+      title: 'Original App Headline',
+      summary: 'Feed summary text.',
+      content: '<p>Original feed body in app mode.</p>',
+      pageDataOverrides: {
+        effectiveMode: 'app',
+        archiveFailed: false,
+      },
+      articleOverrides: {
+        id: 'art-lazy-arch',
+        body_origin: 'full',
+        archive_content: undefined,
+        has_archive_content: true,
+        archive_title: 'Stored Archive Headline',
+        archive_url: 'https://archive.ph/lazy-1',
+      },
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        if (url === '/api/articles/art-lazy-arch/content') {
+          const parsedBody =
+            typeof init?.body === 'string' ? JSON.parse(init.body) : null;
+          contentRequests.push({ url, body: parsedBody });
+          return Response.json({
+            content: '<p>Lazy-loaded stored archive HTML body.</p>',
+            archiveContent: '<p>Lazy-loaded stored archive HTML body.</p>',
+            archiveTitle: 'Stored Archive Headline',
+            archiveUrl: 'https://archive.ph/lazy-1',
+            ai_summary: null,
+          });
+        }
+        return Response.json({ ok: true });
+      },
+    });
+
+    const getTab = (label: string) =>
+      Array.from(
+        target.querySelectorAll<HTMLButtonElement>(
+          '[role="tablist"][aria-label="Article content source"] [role="tab"]',
+        ),
+      ).find((b) => b.textContent?.trim() === label);
+
+    const archiveTab = getTab('Archive');
+    expect(archiveTab).toBeDefined();
+    expect(archiveTab?.getAttribute('aria-selected')).toBe('false');
+
+    // First click fetches stored archive without force: true
+    archiveTab!.click();
+    await flushUi();
+    expect(contentRequests).toEqual([
+      {
+        url: '/api/articles/art-lazy-arch/content',
+        body: { mode: 'archive' },
+      },
+    ]);
+    expect(getTab('Archive')?.getAttribute('aria-selected')).toBe('true');
+    expect(target.querySelector('h1')?.textContent?.trim()).toBe(
+      'Stored Archive Headline',
+    );
+    expect(target.textContent).toContain(
+      'Lazy-loaded stored archive HTML body.',
+    );
+
+    // Switching away and back reuses loaded archive without re-fetching
+    getTab('Feed HTML')!.click();
+    await flushUi();
+    getTab('Archive')!.click();
+    await flushUi();
+    expect(contentRequests).toHaveLength(1);
+  });
+
+  it('exposes complete source tablist/tabpanel ARIA semantics, roving tabindex, manual keyboard navigation, and conditional overflow Outline aria-controls', async () => {
+    const fetchMock = vi.fn(async () => Response.json({ ok: true }));
+    const { target, flushUi, triggerShortcut } = await mountReaderPage({
+      pageUrl: 'http://localhost/articles/art-1?mode=app',
+      title: 'Accessible Reader Article',
+      summary: 'Summary text.',
+      content:
+        '<h2>First Section</h2><p>Paragraph one for reading.</p><h2>Second Section</h2><p>Paragraph two for reading.</p>',
+      pageDataOverrides: {
+        effectiveMode: 'app',
+        archiveFailed: false,
+      },
+      articleOverrides: {
+        feed_content:
+          '<h2>Feed Intro</h2><p>Original feed body.</p><h2>Feed Details</h2><p>More feed text.</p>',
+        archive_content: null,
+        body_origin: 'crawled',
+      },
+      fetchImpl: fetchMock,
+    });
+
+    const tablist = target.querySelector<HTMLElement>(
+      '[role="tablist"][aria-label="Article content source"]',
+    )!;
+    const feedTab = target.querySelector<HTMLButtonElement>(
+      '#reader-source-tab-feed',
+    )!;
+    const fullTab = target.querySelector<HTMLButtonElement>(
+      '#reader-source-tab-full',
+    )!;
+    const archiveTab = target.querySelector<HTMLButtonElement>(
+      '#reader-source-tab-archive',
+    )!;
+    const panel = target.querySelector<HTMLElement>('#reader-article-panel')!;
+
+    expect(tablist).not.toBeNull();
+    expect(feedTab).not.toBeNull();
+    expect(fullTab).not.toBeNull();
+    expect(archiveTab).not.toBeNull();
+    expect(panel).not.toBeNull();
+
+    // Initial active source is 'full'
+    expect(feedTab.getAttribute('aria-controls')).toBe('reader-article-panel');
+    expect(fullTab.getAttribute('aria-controls')).toBe('reader-article-panel');
+    expect(archiveTab.getAttribute('aria-controls')).toBe(
+      'reader-article-panel',
+    );
+    expect(feedTab.getAttribute('tabindex')).toBe('-1');
+    expect(fullTab.getAttribute('tabindex')).toBe('0');
+    expect(archiveTab.getAttribute('tabindex')).toBe('-1');
+    expect(panel.getAttribute('role')).toBe('tabpanel');
+    expect(panel.getAttribute('aria-labelledby')).toBe(
+      'reader-source-tab-full',
+    );
+
+    // Keyboard navigation moves focus with wrap-around and keeps manual activation (no fetch)
+    fetchMock.mockClear();
+    fullTab.focus();
+    expect(document.activeElement).toBe(fullTab);
+
+    const rightEvent = new KeyboardEvent('keydown', {
+      key: 'ArrowRight',
+      bubbles: true,
+      cancelable: true,
+    });
+    fullTab.dispatchEvent(rightEvent);
+    expect(rightEvent.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(archiveTab);
+    expect(fullTab.getAttribute('aria-selected')).toBe('true');
+    expect(archiveTab.getAttribute('aria-selected')).toBe('false');
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // Wrap from Archive -> Feed HTML
+    const wrapRightEvent = new KeyboardEvent('keydown', {
+      key: 'ArrowRight',
+      bubbles: true,
+      cancelable: true,
+    });
+    archiveTab.dispatchEvent(wrapRightEvent);
+    expect(wrapRightEvent.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(feedTab);
+
+    // Wrap from Feed HTML -> Archive via ArrowLeft
+    const wrapLeftEvent = new KeyboardEvent('keydown', {
+      key: 'ArrowLeft',
+      bubbles: true,
+      cancelable: true,
+    });
+    feedTab.dispatchEvent(wrapLeftEvent);
+    expect(wrapLeftEvent.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(archiveTab);
+
+    // Home -> Feed HTML, End -> Archive
+    const homeEvent = new KeyboardEvent('keydown', {
+      key: 'Home',
+      bubbles: true,
+      cancelable: true,
+    });
+    archiveTab.dispatchEvent(homeEvent);
+    expect(homeEvent.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(feedTab);
+
+    const endEvent = new KeyboardEvent('keydown', {
+      key: 'End',
+      bubbles: true,
+      cancelable: true,
+    });
+    feedTab.dispatchEvent(endEvent);
+    expect(endEvent.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(archiveTab);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // Clicking Feed HTML updates roving tabindex and panel aria-labelledby
+    feedTab.click();
+    await flushUi();
+    expect(feedTab.getAttribute('tabindex')).toBe('0');
+    expect(fullTab.getAttribute('tabindex')).toBe('-1');
+    expect(archiveTab.getAttribute('tabindex')).toBe('-1');
+    expect(panel.getAttribute('aria-labelledby')).toBe(
+      'reader-source-tab-feed',
+    );
+
+    // Overflow menu Outline button omits aria-controls while #reader-outline-list is unmounted
+    const overflowOutlineBtn = target.querySelector<HTMLButtonElement>(
+      '#reader-more-actions button[title="Jump to table of contents"]',
+    )!;
+    expect(overflowOutlineBtn).not.toBeNull();
+    expect(target.querySelector('#reader-outline-list')).toBeNull();
+    expect(overflowOutlineBtn.hasAttribute('aria-controls')).toBe(false);
+
+    // Opening the inline table of contents mounts #reader-outline-list and links aria-controls
+    const inlineOutlineToggle = target.querySelector<HTMLButtonElement>(
+      'nav[aria-label="Table of contents"] > button',
+    )!;
+    inlineOutlineToggle.click();
+    await flushUi();
+    expect(target.querySelector('#reader-outline-list')).not.toBeNull();
+    expect(overflowOutlineBtn.getAttribute('aria-controls')).toBe(
+      'reader-outline-list',
+    );
+
+    // During active Read Aloud, ArrowLeft/ArrowRight shortcuts do not intercept focused source tabs
+    const readAloudBtn = target.querySelector<HTMLButtonElement>(
+      '.reader-bar-primary button[aria-label="Read article aloud"]',
+    )!;
+    readAloudBtn.click();
+    await flushUi();
+    feedTab.focus();
+    expect(triggerShortcut('ArrowRight', { target: feedTab }).handled).toBe(
+      false,
+    );
+    expect(triggerShortcut('ArrowLeft', { target: feedTab }).handled).toBe(
+      false,
+    );
+  });
+
+  it('omits role="tabpanel" and aria-labelledby on #reader-article-panel when the source switcher is hidden', async () => {
+    const { target } = await mountReaderPage({
+      pageUrl: 'http://localhost/articles/art-1?mode=app',
+      title: 'Single Source Article',
+      summary: null,
+      content: '<p>Feed-only body content.</p>',
+      pageDataOverrides: {
+        effectiveMode: 'app',
+        archiveFailed: false,
+      },
+      articleOverrides: {
+        feed_content: '<p>Feed-only body content.</p>',
+        archive_content: null,
+        body_origin: 'feed',
+      },
+    });
+
+    expect(
+      target.querySelector(
+        '[role="tablist"][aria-label="Article content source"]',
+      ),
+    ).toBeNull();
+    const panel = target.querySelector<HTMLElement>('#reader-article-panel')!;
+    expect(panel).not.toBeNull();
+    expect(panel.hasAttribute('role')).toBe(false);
+    expect(panel.hasAttribute('aria-labelledby')).toBe(false);
+  });
 });

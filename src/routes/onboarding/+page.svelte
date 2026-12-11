@@ -77,10 +77,12 @@
     }
   });
   let importedFeedCount = $state(0);
+  let showRemoteOpml = $state(false);
   let remoteOpmlUrl = $state('');
   let remoteOpmlInputEl = $state<HTMLInputElement | null>(null);
   let remoteOpmlSubmitEl = $state<HTMLButtonElement | null>(null);
   let importOpmlButtonEl = $state<HTMLButtonElement | null>(null);
+  let importFromUrlButtonEl = $state<HTMLButtonElement | null>(null);
   let continueButtonEl = $state<HTMLButtonElement | null>(null);
   let skipButtonEl = $state<HTMLButtonElement | null>(null);
   let backButtonEl = $state<HTMLButtonElement | null>(null);
@@ -108,6 +110,7 @@
     await runWithFocusHandoff(
       () => {
         step = 2;
+        showRemoteOpml = false;
         opmlError = '';
         setupError = '';
         if (!preserveImportStatus) {
@@ -295,6 +298,21 @@
     openOpmlImportPicker(buildOnboardingOpmlOptions(() => importOpmlButtonEl));
   }
 
+  async function toggleRemoteOpml() {
+    if (stepOneBusy) return;
+    if (showRemoteOpml) {
+      showRemoteOpml = false;
+      return;
+    }
+    await runWithFocusHandoff(
+      () => {
+        showRemoteOpml = true;
+      },
+      [() => remoteOpmlInputEl, () => importFromUrlButtonEl],
+      { flush: tick },
+    );
+  }
+
   async function importRemoteOpml(event: SubmitEvent) {
     event.preventDefault();
     const trimmed = remoteOpmlUrl.trim();
@@ -403,6 +421,7 @@
         idPrefix="onboarding-feed"
         categories={onboardingCategories}
         proxyAvailable={Boolean(page.data.proxyAvailable)}
+        compact={true}
         submitLabel="Add feed"
         submittingLabel="Adding feed..."
         disabled={importing}
@@ -464,24 +483,79 @@
       {/if}
 
       <div class="mt-5 space-y-3 border-t border-white/10 pt-5">
-        <div class="flex flex-col gap-2.5 sm:flex-row sm:items-center">
-          <button
-            bind:this={importOpmlButtonEl}
-            type="button"
-            class="action-btn min-h-11 shrink-0 px-4 py-2"
-            aria-disabled={stepOneBusy}
-            aria-busy={importing}
-            onclick={(event) => {
-              if (guardAriaDisabledClick(event, stepOneBusy)) return;
-              importOpml();
-            }}
-            onkeydown={(event) => guardAriaDisabledKeydown(event, stepOneBusy)}
-            aria-describedby={opmlError ? 'opml-error' : undefined}
-          >
-            {#if importing}Importing...{:else}Import OPML{/if}
-          </button>
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div class="flex flex-wrap items-center gap-3">
+            <button
+              bind:this={importOpmlButtonEl}
+              type="button"
+              class="action-btn min-h-11 shrink-0 px-4 py-2"
+              aria-disabled={stepOneBusy}
+              aria-busy={importing}
+              onclick={(event) => {
+                if (guardAriaDisabledClick(event, stepOneBusy)) return;
+                importOpml();
+              }}
+              onkeydown={(event) =>
+                guardAriaDisabledKeydown(event, stepOneBusy)}
+              aria-describedby={opmlError ? 'opml-error' : undefined}
+            >
+              {#if importing}Importing...{:else}Import OPML{/if}
+            </button>
+            <button
+              bind:this={importFromUrlButtonEl}
+              type="button"
+              class="min-h-11 px-2 py-2 text-xs font-medium text-surface-300 transition hover:text-surface-100"
+              aria-expanded={showRemoteOpml}
+              aria-controls="onboarding-remote-opml-form"
+              aria-disabled={stepOneBusy}
+              onclick={(event) => {
+                if (guardAriaDisabledClick(event, stepOneBusy)) return;
+                void toggleRemoteOpml();
+              }}
+              onkeydown={(event) =>
+                guardAriaDisabledKeydown(event, stepOneBusy)}
+            >
+              Import from URL
+            </button>
+          </div>
+          {#if hasAddedFeeds}
+            <button
+              bind:this={continueButtonEl}
+              type="button"
+              class="btn preset-filled-primary-500 min-h-11 px-5"
+              aria-disabled={stepOneBusy}
+              onclick={(event) => {
+                if (guardAriaDisabledClick(event, stepOneBusy)) return;
+                void finishFeeds(Boolean(feedImportResult));
+              }}
+              onkeydown={(event) =>
+                guardAriaDisabledKeydown(event, stepOneBusy)}
+            >
+              {addedFeeds.length > 0
+                ? `Continue (${addedFeeds.length})`
+                : 'Continue'}
+            </button>
+          {:else}
+            <button
+              bind:this={skipButtonEl}
+              type="button"
+              class="min-h-11 px-2 py-2 text-sm text-surface-300 underline decoration-surface-500 underline-offset-4 hover:text-surface-100"
+              aria-disabled={stepOneBusy}
+              onclick={(event) => {
+                if (guardAriaDisabledClick(event, stepOneBusy)) return;
+                void finishFeeds();
+              }}
+              onkeydown={(event) =>
+                guardAriaDisabledKeydown(event, stepOneBusy)}
+            >
+              I'll add feeds later
+            </button>
+          {/if}
+        </div>
+        {#if showRemoteOpml}
           <form
-            class="flex flex-1 items-center gap-2"
+            id="onboarding-remote-opml-form"
+            class="flex items-center gap-2"
             onsubmit={(event) => void importRemoteOpml(event)}
           >
             <label class="sr-only" for="onboarding-remote-opml-url">
@@ -527,42 +601,7 @@
               Import URL
             </button>
           </form>
-        </div>
-        <div class="flex items-center justify-end">
-          {#if hasAddedFeeds}
-            <button
-              bind:this={continueButtonEl}
-              type="button"
-              class="btn preset-filled-primary-500 min-h-11 px-5"
-              aria-disabled={stepOneBusy}
-              onclick={(event) => {
-                if (guardAriaDisabledClick(event, stepOneBusy)) return;
-                void finishFeeds(Boolean(feedImportResult));
-              }}
-              onkeydown={(event) =>
-                guardAriaDisabledKeydown(event, stepOneBusy)}
-            >
-              {addedFeeds.length > 0
-                ? `Continue (${addedFeeds.length})`
-                : 'Continue'}
-            </button>
-          {:else}
-            <button
-              bind:this={skipButtonEl}
-              type="button"
-              class="min-h-11 px-2 py-2 text-sm text-surface-300 underline decoration-surface-500 underline-offset-4 hover:text-surface-100"
-              aria-disabled={stepOneBusy}
-              onclick={(event) => {
-                if (guardAriaDisabledClick(event, stepOneBusy)) return;
-                void finishFeeds();
-              }}
-              onkeydown={(event) =>
-                guardAriaDisabledKeydown(event, stepOneBusy)}
-            >
-              I'll add feeds later
-            </button>
-          {/if}
-        </div>
+        {/if}
       </div>
       {#if feedImportResult}
         <OpmlImportSummary

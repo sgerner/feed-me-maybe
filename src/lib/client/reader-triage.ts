@@ -33,18 +33,12 @@ export type ReaderStateSnapshot = {
 
 const inFlightReaderTriagePromises = new Set<Promise<void>>();
 
-export function trackInFlightReaderTriage(
-  promise: Promise<void>,
-): Promise<void> {
+function trackInFlightReaderTriage(promise: Promise<void>): Promise<void> {
   inFlightReaderTriagePromises.add(promise);
   void promise.finally(() => {
     inFlightReaderTriagePromises.delete(promise);
   });
   return promise;
-}
-
-export function getInFlightReaderTriageCount(): number {
-  return inFlightReaderTriagePromises.size;
 }
 
 export async function waitForInFlightReaderTriage(

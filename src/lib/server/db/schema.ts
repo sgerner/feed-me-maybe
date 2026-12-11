@@ -225,6 +225,11 @@ export const articles = sqliteTable(
       index('idx_articles_jev_recent_scored')
         .on(table.fetchedAt, table.id)
         .where(sql`${table.jevScore} IS NOT NULL`),
+      index('idx_articles_unread_visible_fetched')
+        .on(sql`${table.fetchedAt} DESC`, sql`${table.id} DESC`)
+        .where(
+          sql`${table.clearedAt} IS NULL AND ${table.read} = 0 AND ${table.hidden} = 0 AND ${table.rejected} = 0 AND ${table.thumbsDown} = 0`,
+        ),
       index('idx_articles_recovery_order')
         .on(recoveryOrderExpr, sql`${table.id} DESC`)
         .where(

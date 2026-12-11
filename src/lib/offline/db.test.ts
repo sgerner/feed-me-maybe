@@ -4,18 +4,28 @@ import {
   commitOutboxBatch,
   getAllRecords,
   getMetaValue,
+  getMetaValues,
   isQuotaExceededError,
   MAX_QUOTA_EVICTION_PASSES,
   OFFLINE_DB_OPEN_BLOCKED_TIMEOUT_MS,
   OFFLINE_STORE_NAMES,
   openOfflineDatabase,
   putMetaValue,
+  putMetaValues,
   putRecords,
   replaceRecords,
   settleOutboxReplay,
+  updateMetaValues,
   withQuotaRecovery,
 } from './db';
-import { activateOfflineUser, resolveWritableScope } from './store';
+import {
+  activateOfflineUser,
+  evaluateServerWatermark,
+  getClearGeneration,
+  persistOfflineGlobalSettings,
+  recordServerMutationWatermark,
+  resolveWritableScope,
+} from './store';
 import type { CachedArticle, OfflineMutation } from './types';
 
 function makeStoreNameList(names: readonly string[]): DOMStringList {
@@ -57,78 +67,89 @@ function createInMemoryFakeDb(
     onversionchange: null as (() => void) | null,
     onclose: null as (() => void) | null,
     close: vi.fn(),
-    transaction: vi.fn((_names: string | string[]) => {
-      let pending = 0;
-      let completed = false;
-      const tx: Record<string, unknown> = {
-        oncomplete: null,
-        onerror: null,
-        onabort: null,
-      };
-      const maybeComplete = () => {
-        if (completed || pending > 0) return;
-        completed = true;
-        queueMicrotask(() => {
-          (tx.oncomplete as (() => void) | null)?.();
-        });
-      };
-      const makeReq = <T>(getValue: () => T) => {
-        pending += 1;
-        let done = false;
-        const finish = () => {
-          if (done) return;
-          done = true;
-          pending -= 1;
-          maybeComplete();
-        };
-        const result = getValue();
-        let onsuccessHandler: (() => void) | null = null;
-        const req: Record<string, unknown> = {
-          result,
+    transaction: vi.fn(
+      (_names: string | string[], _mode?: IDBTransactionMode) => {
+        let pending = 0;
+        let completed = false;
+        let aborted = false;
+        const tx: Record<string, unknown> = {
+          oncomplete: null,
           onerror: null,
-          get onsuccess() {
-            return onsuccessHandler;
+          onabort: null,
+          abort: () => {
+            if (completed || aborted) return;
+            aborted = true;
+            completed = true;
+            queueMicrotask(() => {
+              (tx.onabort as (() => void) | null)?.();
+            });
           },
-          set onsuccess(fn: (() => void) | null) {
-            onsuccessHandler = fn;
-            if (typeof fn === 'function') {
-              queueMicrotask(() => {
-                fn();
+        };
+        const maybeComplete = () => {
+          if (completed || aborted || pending > 0) return;
+          completed = true;
+          queueMicrotask(() => {
+            (tx.oncomplete as (() => void) | null)?.();
+          });
+        };
+        const makeReq = <T>(getValue: () => T) => {
+          pending += 1;
+          let done = false;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            pending -= 1;
+            maybeComplete();
+          };
+          const result = getValue();
+          let onsuccessHandler: (() => void) | null = null;
+          const req: Record<string, unknown> = {
+            result,
+            onerror: null,
+            get onsuccess() {
+              return onsuccessHandler;
+            },
+            set onsuccess(fn: (() => void) | null) {
+              onsuccessHandler = fn;
+              if (typeof fn === 'function') {
+                queueMicrotask(() => {
+                  fn();
+                  finish();
+                });
+              } else {
                 finish();
-              });
-            } else {
-              finish();
-            }
-          },
+              }
+            },
+          };
+          queueMicrotask(() => {
+            if (!onsuccessHandler) finish();
+          });
+          return req;
         };
-        queueMicrotask(() => {
-          if (!onsuccessHandler) finish();
-        });
-        return req;
-      };
-      tx.objectStore = (storeName: string) => {
-        const store = stores.get(storeName)!;
-        const keyPath = keyPaths[storeName]!;
-        return {
-          get: (key: string) => makeReq(() => store.get(key)),
-          getAll: () => makeReq(() => [...store.values()]),
-          put: (value: Record<string, unknown>) => {
-            store.set(String(value[keyPath]), value);
-            return makeReq(() => value[keyPath]);
-          },
-          delete: (key: string) => {
-            store.delete(key);
-            return makeReq(() => undefined);
-          },
-          clear: () => {
-            store.clear();
-            return makeReq(() => undefined);
-          },
+        tx.objectStore = (storeName: string) => {
+          const store = stores.get(storeName)!;
+          const keyPath = keyPaths[storeName]!;
+          return {
+            get: (key: string) => makeReq(() => store.get(key)),
+            getAll: () => makeReq(() => [...store.values()]),
+            put: (value: Record<string, unknown>) => {
+              store.set(String(value[keyPath]), value);
+              return makeReq(() => value[keyPath]);
+            },
+            delete: (key: string) => {
+              store.delete(key);
+              return makeReq(() => undefined);
+            },
+            clear: () => {
+              store.clear();
+              return makeReq(() => undefined);
+            },
+          };
         };
-      };
-      queueMicrotask(maybeComplete);
-      return tx;
-    }),
+        queueMicrotask(maybeComplete);
+        return tx;
+      },
+    ),
   };
 
   return db;
@@ -474,6 +495,72 @@ describe('offline IndexedDB resilience', () => {
         },
       },
       {
+        name: 'getMetaValues',
+        initial: {
+          meta: new Map([
+            ['active-scope', { key: 'active-scope', value: 'admin' }],
+            [
+              'server-state-at:admin',
+              { key: 'server-state-at:admin', value: 42 },
+            ],
+          ]),
+        },
+        run: () =>
+          getMetaValues(['active-scope', 'server-state-at:admin', 'missing']),
+        verify: (result) => {
+          const values = result as Map<string, string | number | undefined>;
+          expect(values.get('active-scope')).toBe('admin');
+          expect(values.get('server-state-at:admin')).toBe(42);
+          expect(values.get('missing')).toBeUndefined();
+        },
+      },
+      {
+        name: 'putMetaValues',
+        run: () =>
+          putMetaValues([
+            ['active-scope', 'admin'],
+            ['cache-version', 'v1'],
+          ]),
+        verify: (_result, freshDb) => {
+          expect(freshDb.stores.get('meta')?.get('active-scope')).toEqual({
+            key: 'active-scope',
+            value: 'admin',
+          });
+          expect(freshDb.stores.get('meta')?.get('cache-version')).toEqual({
+            key: 'cache-version',
+            value: 'v1',
+          });
+        },
+      },
+      {
+        name: 'updateMetaValues',
+        initial: {
+          meta: new Map([
+            [
+              'server-state-at:admin',
+              { key: 'server-state-at:admin', value: 10 },
+            ],
+          ]),
+        },
+        run: () =>
+          updateMetaValues(['server-state-at:admin'], (values) => {
+            const next = Number(values.get('server-state-at:admin') ?? 0) + 5;
+            return {
+              writes: [['server-state-at:admin', next]],
+              result: next,
+            };
+          }),
+        verify: (result, freshDb) => {
+          expect(result).toBe(15);
+          expect(
+            freshDb.stores.get('meta')?.get('server-state-at:admin'),
+          ).toEqual({
+            key: 'server-state-at:admin',
+            value: 15,
+          });
+        },
+      },
+      {
         name: 'getAllRecords',
         initial: {
           articles: new Map([[sampleArticle.key, sampleArticle]]),
@@ -713,5 +800,266 @@ describe('offline IndexedDB resilience', () => {
     });
 
     freshDb.onclose?.();
+  });
+
+  it('batches recordServerMutationWatermark into 1 readwrite meta transaction for steady-state and rollback paths', async () => {
+    const fakeDb = createInMemoryFakeDb();
+    vi.stubGlobal('indexedDB', {
+      open: vi.fn(() => {
+        const req: Record<string, unknown> = {
+          result: fakeDb,
+          onupgradeneeded: null,
+          onsuccess: null,
+          onerror: null,
+          onblocked: null,
+        };
+        queueMicrotask(() => {
+          (req.onsuccess as (() => void) | null)?.();
+        });
+        return req;
+      }),
+    });
+
+    const countMetaTransactions = () =>
+      fakeDb.transaction.mock.calls.filter(([names]) =>
+        Array.isArray(names) ? names.includes('meta') : names === 'meta',
+      );
+
+    await activateOfflineUser('tx-user');
+
+    // Steady-state mutation watermark advance
+    fakeDb.transaction.mockClear();
+    const steadyRollback = await recordServerMutationWatermark(
+      'tx-user',
+      1000,
+      1005,
+      {
+        previousServerRevision: 10,
+        serverRevision: 11,
+        stateLineageId: 'lineage-1',
+        previousStateHistoryAnchor: 'anchor-10',
+        stateHistoryAnchor: 'anchor-11',
+        stateAnchorPresent: true,
+      },
+    );
+    expect(steadyRollback).toBe(false);
+    const steadyCalls = countMetaTransactions();
+    expect(steadyCalls).toHaveLength(1);
+    expect(steadyCalls[0]?.[1]).toBe('readwrite');
+    expect(fakeDb.stores.get('meta')?.get('server-state-at:tx-user')).toEqual({
+      key: 'server-state-at:tx-user',
+      value: 1005,
+    });
+    expect(
+      fakeDb.stores.get('meta')?.get('server-state-revision:tx-user'),
+    ).toEqual({
+      key: 'server-state-revision:tx-user',
+      value: 11,
+    });
+    expect(
+      fakeDb.stores.get('meta')?.get('server-state-anchor:tx-user'),
+    ).toEqual({
+      key: 'server-state-anchor:tx-user',
+      value: 'anchor-11',
+    });
+
+    // Rollback detection path (regressed watermark + missing anchor)
+    fakeDb.transaction.mockClear();
+    const detectedRollback = await recordServerMutationWatermark(
+      'tx-user',
+      900,
+      905,
+      {
+        previousServerRevision: 8,
+        serverRevision: 9,
+        stateLineageId: 'lineage-1',
+        previousStateHistoryAnchor: null,
+        stateHistoryAnchor: 'anchor-9',
+        stateAnchorPresent: false,
+      },
+    );
+    expect(detectedRollback).toBe(true);
+    const rollbackCalls = countMetaTransactions();
+    expect(rollbackCalls).toHaveLength(1);
+    expect(rollbackCalls[0]?.[1]).toBe('readwrite');
+    expect(fakeDb.stores.get('meta')?.get('save-404-rollback:tx-user')).toEqual(
+      {
+        key: 'save-404-rollback:tx-user',
+        value: 1,
+      },
+    );
+    expect(
+      fakeDb.stores.get('meta')?.get('rollback-restored-at:tx-user'),
+    ).toEqual({
+      key: 'rollback-restored-at:tx-user',
+      value: 900,
+    });
+    expect(fakeDb.stores.get('meta')?.get('server-state-at:tx-user')).toEqual({
+      key: 'server-state-at:tx-user',
+      value: 905,
+    });
+
+    fakeDb.onclose?.();
+  });
+
+  it('batches evaluateServerWatermark into 1 readwrite meta transaction for steady-state and rollback-clear paths', async () => {
+    const fakeDb = createInMemoryFakeDb({
+      meta: new Map([
+        ['active-scope', { key: 'active-scope', value: 'eval-user' }],
+        [
+          'server-state-at:eval-user',
+          { key: 'server-state-at:eval-user', value: 1000 },
+        ],
+        [
+          'server-state-lineage:eval-user',
+          { key: 'server-state-lineage:eval-user', value: 'lineage-1' },
+        ],
+        [
+          'server-state-revision:eval-user',
+          { key: 'server-state-revision:eval-user', value: 10 },
+        ],
+        [
+          'server-state-anchor:eval-user',
+          { key: 'server-state-anchor:eval-user', value: 'anchor-10' },
+        ],
+      ]),
+    });
+    vi.stubGlobal('indexedDB', {
+      open: vi.fn(() => {
+        const req: Record<string, unknown> = {
+          result: fakeDb,
+          onupgradeneeded: null,
+          onsuccess: null,
+          onerror: null,
+          onblocked: null,
+        };
+        queueMicrotask(() => {
+          (req.onsuccess as (() => void) | null)?.();
+        });
+        return req;
+      }),
+    });
+
+    const countMetaTransactions = () =>
+      fakeDb.transaction.mock.calls.filter(([names]) =>
+        Array.isArray(names) ? names.includes('meta') : names === 'meta',
+      );
+
+    // Steady-state evaluation
+    fakeDb.transaction.mockClear();
+    const steadyEval = await evaluateServerWatermark(
+      'eval-user',
+      1020,
+      getClearGeneration(),
+      {
+        serverRevision: 12,
+        stateLineageId: 'lineage-1',
+        stateHistoryAnchor: 'anchor-12',
+        stateAnchorPresent: true,
+        hasIncomingAnchorField: true,
+      },
+    );
+    expect(steadyEval).toEqual({
+      isRollback: false,
+      restoredWatermark: null,
+      previousWatermark: 1000,
+      incomingWatermark: 1020,
+    });
+    const steadyCalls = countMetaTransactions();
+    expect(steadyCalls).toHaveLength(1);
+    expect(steadyCalls[0]?.[1]).toBe('readwrite');
+
+    // Latch rollback flags and verify rollback-clear path runs in 1 readwrite meta tx
+    fakeDb.stores.get('meta')!.set('save-404-rollback:eval-user', {
+      key: 'save-404-rollback:eval-user',
+      value: 1,
+    });
+    fakeDb.stores.get('meta')!.set('rollback-restored-at:eval-user', {
+      key: 'rollback-restored-at:eval-user',
+      value: 850,
+    });
+
+    fakeDb.transaction.mockClear();
+    const rollbackEval = await evaluateServerWatermark(
+      'eval-user',
+      900,
+      getClearGeneration(),
+      {
+        serverRevision: 9,
+        stateLineageId: 'lineage-1',
+        stateHistoryAnchor: 'anchor-9',
+        stateAnchorPresent: true,
+        hasIncomingAnchorField: true,
+      },
+    );
+    expect(rollbackEval).toEqual({
+      isRollback: true,
+      restoredWatermark: 850,
+      previousWatermark: 1020,
+      incomingWatermark: 900,
+    });
+    const rollbackCalls = countMetaTransactions();
+    expect(rollbackCalls).toHaveLength(1);
+    expect(rollbackCalls[0]?.[1]).toBe('readwrite');
+    expect(
+      fakeDb.stores.get('meta')?.get('save-404-rollback:eval-user'),
+    ).toEqual({
+      key: 'save-404-rollback:eval-user',
+      value: 0,
+    });
+    expect(
+      fakeDb.stores.get('meta')?.get('rollback-restored-at:eval-user'),
+    ).toEqual({
+      key: 'rollback-restored-at:eval-user',
+      value: -1,
+    });
+
+    fakeDb.onclose?.();
+  });
+
+  it('batches persistOfflineGlobalSettings metadata reads and writes and aborts updateMetaValues on compute throw', async () => {
+    const fakeDb = createInMemoryFakeDb({
+      meta: new Map([
+        ['active-scope', { key: 'active-scope', value: 'prefs-user' }],
+      ]),
+    });
+    vi.stubGlobal('indexedDB', {
+      open: vi.fn(() => {
+        const req: Record<string, unknown> = {
+          result: fakeDb,
+          onupgradeneeded: null,
+          onsuccess: null,
+          onerror: null,
+          onblocked: null,
+        };
+        queueMicrotask(() => {
+          (req.onsuccess as (() => void) | null)?.();
+        });
+        return req;
+      }),
+    });
+
+    fakeDb.transaction.mockClear();
+    await persistOfflineGlobalSettings('prefs-user', {
+      hideOnOpen: true,
+      articleOpenMode: 'reader',
+      defaultArticleSort: 'newest',
+      defaultFeedFilter: 'unread',
+    });
+    const metaModes = fakeDb.transaction.mock.calls
+      .filter(([names]) =>
+        Array.isArray(names) ? names.includes('meta') : names === 'meta',
+      )
+      .map(([, mode]) => mode);
+    // 1 readonly (active-scope) + 1 readonly (4 settings keys) + 1 readwrite (4 settings keys)
+    expect(metaModes).toEqual(['readonly', 'readonly', 'readwrite']);
+
+    await expect(
+      updateMetaValues(['active-scope'], () => {
+        throw new Error('compute boom');
+      }),
+    ).rejects.toThrow('compute boom');
+
+    fakeDb.onclose?.();
   });
 });

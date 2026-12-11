@@ -1754,7 +1754,23 @@ export function commitFetchedFeedResult(options: {
           continue;
         }
         const existing = existingByGuid.get(candidateGuid);
-        if (!existing) continue;
+        if (!existing) {
+          const demotedByArticleId = existingById.get(
+            generateArticleId(feedId, '', '', candidateGuid),
+          );
+          const demotedByLegacyId = existingById.get(
+            legacyArticleId('', '', candidateGuid),
+          );
+          if (
+            (demotedByArticleId &&
+              !normalizeGuid(demotedByArticleId.guid || undefined)) ||
+            (demotedByLegacyId &&
+              !normalizeGuid(demotedByLegacyId.guid || undefined))
+          ) {
+            nonUniqueGuids.add(candidateGuid);
+          }
+          continue;
+        }
         const existingUrl = normalizeArticleUrl(existing.url);
         const incomingUrl = urls.values().next().value;
         const incomingTitle = titles?.values().next().value ?? '';
@@ -1919,6 +1935,20 @@ export function commitFetchedFeedResult(options: {
         return undefined;
       };
 
+      const findExistingByIdForGuidItem = (
+        prepared: PreparedItem,
+      ): ExistingArticle | undefined => {
+        const byArticleId = existingById.get(prepared.articleId);
+        if (byArticleId && normalizeGuid(byArticleId.guid || undefined)) {
+          return byArticleId;
+        }
+        const byLegacyId = existingById.get(prepared.legacyId);
+        if (byLegacyId && normalizeGuid(byLegacyId.guid || undefined)) {
+          return byLegacyId;
+        }
+        return undefined;
+      };
+
       const matchedPairs: Array<{
         existing: ExistingArticle;
         prepared: PreparedItem;
@@ -1926,8 +1956,7 @@ export function commitFetchedFeedResult(options: {
       for (const prepared of preparedItems) {
         const match = prepared.guid
           ? findGuidMatch(prepared.guid) ||
-            existingById.get(prepared.articleId) ||
-            existingById.get(prepared.legacyId) ||
+            findExistingByIdForGuidItem(prepared) ||
             findUrlMatch(
               prepared.normalizedUrl,
               prepared.item.title,
@@ -2926,9 +2955,7 @@ export function commitFetchedFeedResult(options: {
           continue;
         }
         const guidMatch =
-          findGuidMatch(prepared.guid) ||
-          existingById.get(prepared.articleId) ||
-          existingById.get(prepared.legacyId);
+          findGuidMatch(prepared.guid) || findExistingByIdForGuidItem(prepared);
         if (guidMatch) {
           reconcileExisting(guidMatch, prepared);
         } else {
@@ -2984,8 +3011,9 @@ export function commitFetchedFeedResult(options: {
           prepared;
         const existing =
           findUrlMatch(normalizedUrl, item.title, guid) ||
-          existingById.get(articleId) ||
-          existingById.get(legacyId);
+          (guid
+            ? findExistingByIdForGuidItem(prepared)
+            : existingById.get(articleId) || existingById.get(legacyId));
         if (existing) {
           flushPendingInserts();
           reconcileExisting(existing, prepared);

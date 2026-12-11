@@ -1,7 +1,22 @@
-import { describe, expect, it } from 'vitest';
 import {
+  copyFileSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { gzipSync } from 'node:zlib';
+import type { Plugin, PluginOption } from 'vite';
+import { describe, expect, it } from 'vitest';
+import viteConfig, {
   collectBuildImmutableUrls,
   collectOfflinePrecacheAllowlist,
+  MINIFY_OFFLINE_SCRIPT_PLUGIN_NAME,
+  minifyBuiltOfflineScript,
+  minifyOfflineScriptSource,
   normalizeSvelteKitPrecacheUrl,
   OFFLINE_SHELL_ROUTES,
   transformOfflinePrecacheManifest,
@@ -294,5 +309,128 @@ export const dictionary = {
       '/_app/immutable/entry/start.buildB.js',
       '/_app/immutable/nodes/13.buildB.js',
     ]);
+  });
+});
+
+function flattenPlugins(options: PluginOption[] | undefined): Plugin[] {
+  const plugins: Plugin[] = [];
+  const visit = (option: PluginOption): void => {
+    if (!option) return;
+    if (Array.isArray(option)) {
+      for (const nested of option) visit(nested);
+      return;
+    }
+    if (typeof option === 'object' && 'name' in option) {
+      plugins.push(option);
+    }
+  };
+  for (const option of options ?? []) visit(option);
+  return plugins;
+}
+
+describe('offline.js production minification plugin', () => {
+  it('registers a build-only client plugin in vite.config.ts that minifies static/offline.js below size budgets without JSDoc or sourcemaps', async () => {
+    const plugins = flattenPlugins(viteConfig.plugins);
+    const minifyPlugin = plugins.find(
+      (plugin) => plugin.name === MINIFY_OFFLINE_SCRIPT_PLUGIN_NAME,
+    );
+
+    expect(minifyPlugin).toBeDefined();
+    expect(minifyPlugin?.apply).toBe('build');
+    expect(typeof minifyPlugin?.applyToEnvironment).toBe('function');
+    expect(
+      minifyPlugin?.applyToEnvironment?.({
+        name: 'client',
+        config: { consumer: 'client' },
+      } as Parameters<NonNullable<Plugin['applyToEnvironment']>>[0]),
+    ).toBe(true);
+    expect(
+      minifyPlugin?.applyToEnvironment?.({
+        name: 'ssr',
+        config: { consumer: 'server' },
+      } as Parameters<NonNullable<Plugin['applyToEnvironment']>>[0]),
+    ).toBe(false);
+
+    const tempDir = mkdtempSync(
+      path.join(os.tmpdir(), 'fmm-offline-minify-test-'),
+    );
+    try {
+      const sourcePath = path.resolve(process.cwd(), 'static/offline.js');
+      const targetPath = path.join(tempDir, 'offline.js');
+      copyFileSync(sourcePath, targetPath);
+
+      const rawSource = readFileSync(sourcePath, 'utf8');
+      const rawBytes = Buffer.byteLength(rawSource, 'utf8');
+      expect(rawSource).toContain('/** @typedef');
+
+      const writeBundleHook = minifyPlugin?.writeBundle;
+      const writeBundleFn =
+        typeof writeBundleHook === 'function'
+          ? writeBundleHook
+          : writeBundleHook?.handler;
+      expect(typeof writeBundleFn).toBe('function');
+
+      await writeBundleFn?.call(
+        {
+          environment: {
+            name: 'client',
+            config: {
+              consumer: 'client',
+              root: tempDir,
+              build: { outDir: tempDir },
+            },
+          },
+        } as never,
+        { dir: tempDir } as never,
+        {} as never,
+      );
+
+      const minified = readFileSync(targetPath, 'utf8');
+      const minifiedBytes = Buffer.byteLength(minified, 'utf8');
+      const gzippedBytes = gzipSync(Buffer.from(minified, 'utf8')).byteLength;
+
+      expect(minifiedBytes).toBeGreaterThan(0);
+      expect(minifiedBytes).toBeLessThan(120 * 1024);
+      expect(minifiedBytes).toBeLessThan(rawBytes * 0.5);
+      expect(gzippedBytes).toBeLessThan(40 * 1024);
+
+      expect(minified).not.toContain('/**');
+      expect(minified).not.toContain('@typedef');
+      expect(minified).not.toContain('@param');
+      expect(minified).not.toContain('sourceMappingURL');
+      expect(minified).not.toMatch(/^\s*import\s+/m);
+      expect(minified).not.toMatch(/^\s*export\s+/m);
+      expect(readdirSync(tempDir)).toEqual(['offline.js']);
+
+      expect(() => new Function(minified)).not.toThrow();
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('fails the build when offline.js is missing, invalid JavaScript, or produces empty output', () => {
+    const tempDir = mkdtempSync(
+      path.join(os.tmpdir(), 'fmm-offline-minify-err-'),
+    );
+    try {
+      expect(() => minifyBuiltOfflineScript(tempDir)).toThrow(
+        /Expected built offline script/,
+      );
+
+      writeFileSync(
+        path.join(tempDir, 'offline.js'),
+        'function broken( { return 1; }',
+        'utf8',
+      );
+      expect(() => minifyBuiltOfflineScript(tempDir)).toThrow(
+        /Failed to minify offline\.js/,
+      );
+
+      expect(() =>
+        minifyOfflineScriptSource('/* only a comment */\n', 'offline.js'),
+      ).toThrow(/Minified output for offline\.js is empty/);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
   });
 });

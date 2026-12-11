@@ -2320,6 +2320,21 @@ const migrations: Migration[] = [
   },
   {
     version: 232,
+    name: 'unread_visible_fetched_partial_index',
+    apply: (db) => {
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_articles_unread_visible_fetched
+          ON articles(fetched_at DESC, id DESC)
+          WHERE cleared_at IS NULL
+            AND read = 0
+            AND hidden = 0
+            AND rejected = 0
+            AND thumbs_down = 0;
+      `);
+    },
+  },
+  {
+    version: 233,
     name: 'backfill_partial_indexes',
     apply: (db) => {
       db.exec(`
@@ -2587,6 +2602,9 @@ export function initializeDatabase(): void {
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_articles_normalized_title ON articles(normalized_title)',
+  ).run();
+  db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_articles_unread_visible_fetched ON articles(fetched_at DESC, id DESC) WHERE cleared_at IS NULL AND read = 0 AND hidden = 0 AND rejected = 0 AND thumbs_down = 0',
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_article_ai_metadata_status_recency ON article_ai_metadata(analysis_status, COALESCE(processed_at, created_at) DESC)',

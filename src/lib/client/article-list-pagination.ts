@@ -163,7 +163,7 @@ export type FetchNextArticlesPageResult<T extends PaginatableArticle> =
       status: number;
     };
 
-export const MAX_OVERLAPPING_CURSOR_PAGES = 3;
+const MAX_OVERLAPPING_CURSOR_PAGES = 3;
 
 export async function fetchNextArticlesPage<T extends PaginatableArticle>(
   options: FetchNextArticlesPageOptions<T>,

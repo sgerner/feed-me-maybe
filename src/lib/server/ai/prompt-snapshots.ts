@@ -917,7 +917,12 @@ export function markTrackedReadyRowsWithChangedPromptsStale(
                 WHEN json_valid(result) = 1
                 THEN json_extract(result, '$.identityUnavailable')
               END AS identity_unavailable,
-              COALESCE(completed_at, created_at, 0) AS failed_at
+              CASE
+                WHEN json_valid(result) = 1
+                THEN json_extract(result, '$.attemptStartedAt')
+              END AS attempt_started_at,
+              COALESCE(completed_at, created_at, 0) AS failed_at,
+              COALESCE(created_at, 0) AS created_at
        FROM jobs
        WHERE type = 'ai_process'
          AND status = 'failed'
@@ -932,14 +937,31 @@ export function markTrackedReadyRowsWithChangedPromptsStale(
       | {
           prompt_hash: string | null;
           identity_unavailable: number | boolean | null;
+          attempt_started_at: number | null;
           failed_at: number;
+          created_at: number;
         }
       | undefined;
     if (
       failedJob?.identity_unavailable === 1 ||
       failedJob?.identity_unavailable === true
     ) {
-      return currentHash !== snapshot.p;
+      if (currentHash === snapshot.p) {
+        return false;
+      }
+      const attemptBaseline =
+        typeof failedJob.attempt_started_at === 'number' &&
+        Number.isFinite(failedJob.attempt_started_at)
+          ? failedJob.attempt_started_at
+          : failedJob.created_at;
+      const updatedAfterAttempt =
+        articleUpdatedAt !== null &&
+        Number.isFinite(articleUpdatedAt) &&
+        articleUpdatedAt > attemptBaseline;
+      if (updatedAfterAttempt) {
+        return true;
+      }
+      return readLatestCrawlUpgradeAt(articleId) > attemptBaseline;
     }
     if (failedJob?.prompt_hash) {
       return currentHash !== failedJob.prompt_hash;
