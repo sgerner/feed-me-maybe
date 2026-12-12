@@ -97,4 +97,3 @@ npm run test:container
 5. Stops both containers cleanly with `docker stop -t 5`, inspects `.State.Status`, `.State.ExitCode`, and `.State.OOMKilled` to require `exited:0:false` on each, and removes temporary resources (or dumps health state and `docker logs` to `stderr` and exits `1` on failure).
 
 Tip: If `feed-me-maybe:ci` has not been built yet, `npm run test:container` builds it automatically. After local edits, run `BUILD_IMAGE=1 npm run test:container` (or `docker build -t feed-me-maybe:ci . && npm run test:container`) so you test the latest image.
-
