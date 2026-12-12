@@ -1886,4 +1886,39 @@ describe('/articles/[id]/+page.server load', () => {
       .get() as { count: number };
     expect(queuedAi.count).toBe(1);
   });
+
+  it('selects and serializes normalized article language and feed_language', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { load } = await import('./+page.server.ts');
+    const db = getDb();
+    const now = Date.now();
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, language, created_at, updated_at)
+       VALUES ('feed-lang-page', 'https://lang.example/feed.xml', 'Le Monde', 'fr-fr', ?, ?)`,
+    ).run(now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, language, fetched_at, created_at, updated_at)
+       VALUES ('art-lang-explicit', 'feed-lang-page', 'https://lang.example/1', 'Bonjour', 'Resume', '<p>Contenu</p>', 'ja-jp', ?, ?, ?)`,
+    ).run(now, now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, language, fetched_at, created_at, updated_at)
+       VALUES ('art-lang-invalid', 'feed-lang-page', 'https://lang.example/2', 'Fallback', 'Resume', '<p>Contenu</p>', 'und', ?, ?, ?)`,
+    ).run(now, now, now);
+
+    const explicitLoaded = (await load({
+      params: { id: 'art-lang-explicit' },
+      locals: { sessionId: 'sess-lang' },
+      url: new URL('http://localhost/articles/art-lang-explicit'),
+    } as never)) as { article: Record<string, unknown> };
+    expect(explicitLoaded.article.language).toBe('ja-JP');
+    expect(explicitLoaded.article.feed_language).toBe('fr-FR');
+
+    const invalidLoaded = (await load({
+      params: { id: 'art-lang-invalid' },
+      locals: { sessionId: 'sess-lang' },
+      url: new URL('http://localhost/articles/art-lang-invalid'),
+    } as never)) as { article: Record<string, unknown> };
+    expect(invalidLoaded.article.language).toBeNull();
+    expect(invalidLoaded.article.feed_language).toBe('fr-FR');
+  });
 });

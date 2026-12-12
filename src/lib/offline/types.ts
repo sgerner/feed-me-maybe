@@ -103,6 +103,7 @@ export interface OfflineArticle {
   content?: string | null;
   body_origin?: string | null;
   image_url?: string | null;
+  language?: string | null;
   categories?: string | null;
   published_at?: number | null;
   fetched_at?: number | null;
@@ -112,6 +113,7 @@ export interface OfflineArticle {
   feed_url?: string | null;
   feed_site_url?: string | null;
   feed_category?: string | null;
+  feed_language?: string | null;
   feed_open_mode?: string | null;
   feed_enabled?: boolean | number | null;
   cleared_at?: number | null;

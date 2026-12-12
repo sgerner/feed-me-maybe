@@ -2356,6 +2356,14 @@ const migrations: Migration[] = [
       `);
     },
   },
+  {
+    version: 234,
+    name: 'feed_and_article_language',
+    apply: (db) => {
+      ensureColumn(db, 'feeds', 'language', 'TEXT');
+      ensureColumn(db, 'articles', 'language', 'TEXT');
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {

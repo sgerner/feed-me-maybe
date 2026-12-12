@@ -1081,6 +1081,7 @@ function hasCachedArticleChanged(
     (previous.content ?? null) !== (next.content ?? null) ||
     (previous.body_origin ?? null) !== (next.body_origin ?? null) ||
     (previous.image_url ?? null) !== (next.image_url ?? null) ||
+    (previous.language ?? null) !== (next.language ?? null) ||
     (previous.categories ?? null) !== (next.categories ?? null) ||
     (previous.published_at ?? null) !== (next.published_at ?? null) ||
     (previous.fetched_at ?? null) !== (next.fetched_at ?? null) ||
@@ -1090,6 +1091,7 @@ function hasCachedArticleChanged(
     (previous.feed_url ?? null) !== (next.feed_url ?? null) ||
     (previous.feed_site_url ?? null) !== (next.feed_site_url ?? null) ||
     (previous.feed_category ?? null) !== (next.feed_category ?? null) ||
+    (previous.feed_language ?? null) !== (next.feed_language ?? null) ||
     (previous.feed_open_mode ?? null) !== (next.feed_open_mode ?? null) ||
     (previous.feed_enabled ?? null) !== (next.feed_enabled ?? null) ||
     (previous.cleared_at ?? null) !== (next.cleared_at ?? null) ||

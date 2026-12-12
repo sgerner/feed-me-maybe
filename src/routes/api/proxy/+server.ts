@@ -15,11 +15,7 @@ import {
   fetchSafe,
   readResponseText,
 } from '#lib/server/network.ts';
-
-const BCP47_TAG_RE = /^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{1,8})*$/;
-const NON_SPECIFIC_LANGUAGE_SUBTAGS = new Set(['und', 'mul', 'mis', 'zxx']);
-const PRIVATE_USE_PRIMARY_RE = /^q[a-t][a-z]$/i;
-const MAX_LANGUAGE_TAG_LENGTH = 64;
+import { normalizeBcp47Tag } from '#lib/utils/language.ts';
 
 function safeOrigin(value: string): string {
   try {
@@ -70,40 +66,6 @@ function buildProxyHtmlDocument(
     `<body>${bodyHtml}</body>`,
     '</html>',
   ].join('');
-}
-function normalizeBcp47Tag(raw: string | null | undefined): string | null {
-  if (!raw) return null;
-  const trimmed = raw.trim();
-  if (
-    !trimmed ||
-    trimmed.length > MAX_LANGUAGE_TAG_LENGTH ||
-    !BCP47_TAG_RE.test(trimmed)
-  ) {
-    return null;
-  }
-
-  try {
-    const [canonical] = Intl.getCanonicalLocales(trimmed);
-    if (
-      !canonical ||
-      canonical.length > MAX_LANGUAGE_TAG_LENGTH ||
-      !BCP47_TAG_RE.test(canonical)
-    ) {
-      return null;
-    }
-
-    const primary = canonical.split('-', 1)[0].toLowerCase();
-    if (
-      NON_SPECIFIC_LANGUAGE_SUBTAGS.has(primary) ||
-      PRIVATE_USE_PRIMARY_RE.test(primary)
-    ) {
-      return null;
-    }
-
-    return canonical;
-  } catch {
-    return null;
-  }
 }
 
 function extractRootHtmlLang(rawHtml: string): string | null {
