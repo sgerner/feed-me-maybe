@@ -23,6 +23,7 @@ export type SavedProviderSummary = {
   model_id?: string;
   custom_base_url: string | null;
   has_api_key: boolean;
+  credentials_unreadable?: boolean;
 };
 
 export type ProviderSelectionTransitionInput = {
@@ -100,12 +101,14 @@ export function buildSaveAiConfigPayload(input: {
   customBaseUrlEdited: boolean;
   savedProviderId: string;
   savedProviders?: SavedProviderSummary[];
+  replaceUnreadableCredentials?: boolean;
 }): {
   providerId: string;
   modelId: string;
   config: Record<string, string>;
   customBaseUrl: string;
   confirmCustomBaseUrl?: true;
+  replaceUnreadableCredentials?: true;
 } {
   const isCustomProvider = isCustomAiProviderId(input.selectedProviderId);
   const isDifferingFromSaved =
@@ -136,6 +139,9 @@ export function buildSaveAiConfigPayload(input: {
     ),
     customBaseUrl: effectiveCustomBaseUrl,
     ...(shouldConfirmCustomBaseUrl ? { confirmCustomBaseUrl: true } : {}),
+    ...(input.replaceUnreadableCredentials
+      ? { replaceUnreadableCredentials: true }
+      : {}),
   };
 }
 

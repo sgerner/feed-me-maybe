@@ -7,6 +7,7 @@ import { getDb } from '#lib/server/db/index.ts';
 import {
   hasProviderCredentials,
   inspectProviderCredentials,
+  isNamedCredentialKey,
   isProviderCredentialsUnreadable,
   type ProviderCredentialInspection,
   resolveCanonicalCredential,
@@ -103,6 +104,7 @@ export type AiConfigRequestPayload = {
   config?: unknown;
   customBaseUrl?: unknown;
   confirmCustomBaseUrl?: unknown;
+  replaceUnreadableCredentials?: unknown;
 };
 
 export type UnreadableCredentialsPolicy =
@@ -133,6 +135,7 @@ export type ValidatedAiConfigRequest = {
   catalogUnavailable: boolean;
   validatedBaseUrl: string | null;
   resolvedBaseUrl: string;
+  replaceUnreadableCredentials: boolean;
 };
 
 export type InvalidAiConfigRequest = {
@@ -148,8 +151,14 @@ export async function resolveValidatedAiConfigRequest(
   payload: AiConfigRequestPayload,
   options: ValidateAiConfigRequestOptions,
 ): Promise<ResolveValidatedAiConfigRequestResult> {
-  const { providerId, modelId, config, customBaseUrl, confirmCustomBaseUrl } =
-    payload;
+  const {
+    providerId,
+    modelId,
+    config,
+    customBaseUrl,
+    confirmCustomBaseUrl,
+    replaceUnreadableCredentials,
+  } = payload;
   const {
     unreadableCredentialsPolicy,
     requireResolvedBaseUrl = false,
@@ -182,7 +191,9 @@ export async function resolveValidatedAiConfigRequest(
         Array.isArray(config))) ||
     (customBaseUrl !== undefined && typeof customBaseUrl !== 'string') ||
     (confirmCustomBaseUrl !== undefined &&
-      typeof confirmCustomBaseUrl !== 'boolean')
+      typeof confirmCustomBaseUrl !== 'boolean') ||
+    (replaceUnreadableCredentials !== undefined &&
+      typeof replaceUnreadableCredentials !== 'boolean')
   ) {
     return {
       ok: false,
@@ -209,11 +220,15 @@ export async function resolveValidatedAiConfigRequest(
     )
     .all() as StoredProviderConfigRow[];
 
+  const hasUnreadableRows = allConfigRows.some((row) =>
+    isProviderCredentialsUnreadable(row.api_key_encrypted, row.api_key_nonce),
+  );
+  const shouldReplaceUnreadable = replaceUnreadableCredentials === true;
+
   if (
     unreadableCredentialsPolicy === 'all_rows' &&
-    allConfigRows.some((row) =>
-      isProviderCredentialsUnreadable(row.api_key_encrypted, row.api_key_nonce),
-    )
+    hasUnreadableRows &&
+    !shouldReplaceUnreadable
   ) {
     return {
       ok: false,
@@ -353,6 +368,42 @@ export async function resolveValidatedAiConfigRequest(
   }
 
   if (
+    unreadableCredentialsPolicy === 'all_rows' &&
+    hasUnreadableRows &&
+    shouldReplaceUnreadable &&
+    !isLoopbackUrl(validatedBaseUrl)
+  ) {
+    const requiredEnvVars = provider?.requiredEnvVars ?? [];
+    const namedCredentialVars = requiredEnvVars.filter((envVar) =>
+      isNamedCredentialKey(envVar),
+    );
+    const hasCanonicalCredential = Boolean(
+      resolveCanonicalCredential(safeConfig, requiredEnvVars),
+    );
+    const missingRequiredEnvVars = requiredEnvVars.filter((envVar) => {
+      if (safeConfig[envVar]) return false;
+      if (
+        isNamedCredentialKey(envVar) &&
+        namedCredentialVars.length === 1 &&
+        Boolean(safeConfig.apiKey)
+      ) {
+        return false;
+      }
+      return true;
+    });
+    if (!hasCanonicalCredential || missingRequiredEnvVars.length > 0) {
+      return {
+        ok: false,
+        status: 400,
+        error:
+          missingRequiredEnvVars.length > 0
+            ? `Enter all required credentials (${missingRequiredEnvVars.join(', ')}) before replacing unreadable AI settings.`
+            : 'Enter a provider credential before replacing unreadable AI settings.',
+      };
+    }
+  }
+
+  if (
     unreadableCredentialsPolicy === 'target_without_incoming_credential' &&
     inspectedExisting.isUnreadable &&
     !resolveCanonicalCredential(safeConfig, provider?.requiredEnvVars ?? [])
@@ -381,5 +432,6 @@ export async function resolveValidatedAiConfigRequest(
     catalogUnavailable,
     validatedBaseUrl,
     resolvedBaseUrl,
+    replaceUnreadableCredentials: shouldReplaceUnreadable,
   };
 }

@@ -25,13 +25,16 @@ import {
   AI_SECRET_KEY_FINGERPRINT_SETTING,
   decryptProviderCredentials,
   getAiSecretKeyFingerprint,
-  hasProviderCredentials,
   hasUsableProviderAuth,
+  inspectProviderCredentials,
   isProviderCredentialsUnreadable,
   mergeProviderCredentials,
   UNREADABLE_AI_CREDENTIALS_ERROR,
 } from '#lib/server/ai/credentials.ts';
-import { advanceAiConfigRevision } from '#lib/server/ai/config-revision.ts';
+import {
+  advanceAiConfigRevision,
+  getAiConfigRevision,
+} from '#lib/server/ai/config-revision.ts';
 import {
   canAnalyzeExistingArticle,
   hasInteractiveCrawlUpgrade,
@@ -666,6 +669,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     config,
     customBaseUrl,
     confirmCustomBaseUrl,
+    replaceUnreadableCredentials,
     enabled,
     clear,
   } = body as {
@@ -674,6 +678,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     config?: unknown;
     customBaseUrl?: unknown;
     confirmCustomBaseUrl?: unknown;
+    replaceUnreadableCredentials?: unknown;
     enabled?: unknown;
     clear?: unknown;
   };
@@ -756,6 +761,8 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     return Response.json({ success: true, cleared: true });
   }
 
+  const confirmedRevision =
+    replaceUnreadableCredentials === true ? getAiConfigRevision() : null;
   const validation = await resolveValidatedAiConfigRequest(
     {
       providerId,
@@ -763,6 +770,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       config,
       customBaseUrl,
       confirmCustomBaseUrl,
+      replaceUnreadableCredentials,
     },
     {
       unreadableCredentialsPolicy: 'all_rows',
@@ -785,9 +793,11 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     safeConfig,
     previousActive,
     existing,
+    inspectedExisting,
     existingCredentials,
     provider,
     validatedBaseUrl,
+    replaceUnreadableCredentials: allowReplaceUnreadable,
   } = validation;
 
   const lastConfiguredModelRow = db
@@ -822,6 +832,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
   }
 
   const credentialsChanged =
+    inspectedExisting.isUnreadable ||
     JSON.stringify(existingCredentials) !== JSON.stringify(credentialsToStore);
   let encrypted: string | undefined;
   let nonce: string | undefined;
@@ -853,27 +864,63 @@ export const POST: RequestHandler = async ({ request, locals }) => {
   const now = Date.now();
   const secretFingerprint = getAiSecretKeyFingerprint();
   let conflictDetectedInTx = false;
+  let staleConfirmation = false;
   db.transaction(() => {
+    if (
+      confirmedRevision !== null &&
+      getAiConfigRevision(db) !== confirmedRevision
+    ) {
+      staleConfirmation = true;
+      return;
+    }
     const currentRows = db
-      .prepare('SELECT api_key_encrypted, api_key_nonce FROM provider_configs')
+      .prepare(
+        'SELECT id, api_key_encrypted, api_key_nonce FROM provider_configs',
+      )
       .all() as Array<{
+      id: string;
       api_key_encrypted: string | null;
       api_key_nonce: string | null;
     }>;
-    if (
-      currentRows.some((row) =>
+    const unreadableRowIds = currentRows
+      .filter((row) =>
         isProviderCredentialsUnreadable(
           row.api_key_encrypted,
           row.api_key_nonce,
         ),
       )
+      .map((row) => row.id);
+    if (
+      unreadableRowIds.length > 0 &&
+      (!allowReplaceUnreadable ||
+        (!isLoopbackUrl(validatedBaseUrl) &&
+          (encrypted === undefined || nonce === undefined)))
     ) {
       conflictDetectedInTx = true;
       return;
     }
 
+    const purgedUnreadableRows = unreadableRowIds.length > 0;
+    let existingDeleted = false;
+    if (purgedUnreadableRows) {
+      const deleteUnreadableRow = db.prepare(
+        'DELETE FROM provider_configs WHERE id = ?',
+      );
+      for (const id of unreadableRowIds) {
+        deleteUnreadableRow.run(id);
+        if (existing && id === existing.id) {
+          existingDeleted = true;
+        }
+      }
+      clearPersistedPromptSnapshots(db);
+      db.prepare(
+        `DELETE FROM app_settings
+         WHERE key IN (?, 'provider_cooldown_ai_process_secret_fingerprint')`,
+      ).run(AI_SECRET_KEY_FINGERPRINT_SETTING);
+    }
+
     let activeId: string;
-    if (existing) {
+    if (existing && !existingDeleted) {
       activeId = existing.id;
       if (encrypted !== undefined && nonce !== undefined) {
         db.prepare(
@@ -933,7 +980,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       "DELETE FROM app_settings WHERE key = 'provider_cooldown_ai_process_secret_fingerprint'",
     ).run();
 
-    if (configChanged) {
+    if (configChanged || purgedUnreadableRows) {
       advanceAiConfigRevision(now, db);
     } else {
       db.prepare(
@@ -947,6 +994,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       });
     } else if (
       configChanged ||
+      purgedUnreadableRows ||
       Object.keys(safeConfig).length > 0 ||
       (previousActive &&
         (previousActive.custom_base_url ?? null) !== validatedBaseUrl)
@@ -956,6 +1004,15 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       });
     }
   })();
+  if (staleConfirmation) {
+    return Response.json(
+      {
+        error:
+          'AI settings changed during confirmation. Reload settings and try again.',
+      },
+      { status: 409 },
+    );
+  }
   if (conflictDetectedInTx) {
     return Response.json(
       { error: UNREADABLE_AI_CREDENTIALS_ERROR },
@@ -997,13 +1054,18 @@ export const GET: RequestHandler = async ({ locals }) => {
       custom_base_url: string | null;
       enabled: number;
       has_api_key: boolean;
+      credentials_unreadable: boolean;
     }
   >();
+  const unreadableProviderIdSet = new Set<string>();
   for (const row of allSavedRows) {
-    const hasKey = hasProviderCredentials(
+    const inspected = inspectProviderCredentials(
       row.api_key_encrypted,
       row.api_key_nonce,
     );
+    if (inspected.isUnreadable) {
+      unreadableProviderIdSet.add(row.provider_id);
+    }
     const prev = savedByProvider.get(row.provider_id);
     if (!prev) {
       savedByProvider.set(row.provider_id, {
@@ -1012,27 +1074,39 @@ export const GET: RequestHandler = async ({ locals }) => {
         model_id: row.model_id,
         custom_base_url: row.custom_base_url,
         enabled: row.enabled,
-        has_api_key: hasKey,
+        has_api_key: inspected.hasCredentials,
+        credentials_unreadable: inspected.isUnreadable,
       });
-    } else if (!prev.has_api_key && hasKey) {
-      prev.has_api_key = true;
+    } else {
+      if (!prev.has_api_key && inspected.hasCredentials) {
+        prev.has_api_key = true;
+      }
+      if (inspected.isUnreadable) {
+        prev.credentials_unreadable = true;
+      }
     }
   }
+  const unreadableProviderIds = Array.from(unreadableProviderIdSet);
+  const hasUnreadableCredentials = unreadableProviderIds.length > 0;
   const configRows = allSavedRows
     .filter((row) => row.enabled === 1)
     .slice(0, 1);
-  const configs = configRows.map((config) => ({
-    id: config.id,
-    provider_id: config.provider_id,
-    model_id: config.model_id,
-    custom_base_url: config.custom_base_url,
-    enabled: config.enabled,
-    has_api_key: hasProviderCredentials(
+  const configs = configRows.map((config) => {
+    const inspected = inspectProviderCredentials(
       config.api_key_encrypted,
       config.api_key_nonce,
-    ),
-    model_available: false,
-  }));
+    );
+    return {
+      id: config.id,
+      provider_id: config.provider_id,
+      model_id: config.model_id,
+      custom_base_url: config.custom_base_url,
+      enabled: config.enabled,
+      has_api_key: inspected.hasCredentials,
+      credentials_unreadable: inspected.isUnreadable,
+      model_available: false,
+    };
+  });
   const activeIsCustom = Boolean(
     configs[0] && isCustomAiProviderId(configs[0].provider_id),
   );
@@ -1347,6 +1421,8 @@ export const GET: RequestHandler = async ({ locals }) => {
   return Response.json({
     configs,
     savedProviders: Array.from(savedByProvider.values()),
+    hasUnreadableCredentials,
+    unreadableProviderIds,
     aiEnabled: setting?.value !== 'false',
     aiConfigured: configRows.some(
       (row, index) =>

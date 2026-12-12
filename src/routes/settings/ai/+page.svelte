@@ -59,6 +59,8 @@
   let aiConfigured = $state(false);
   let savedConfigModelUnavailable = $state(false);
   let savedConfigMissingCredentials = $state(false);
+  let hasUnreadableCredentials = $state(false);
+  let unreadableProviderIds = $state<string[]>([]);
   let savingAiEnabled = $state(false);
   let aiStatusMessage = $state('');
   let toggleFeedback = $state<{ message: string; isError: boolean } | null>(
@@ -84,6 +86,18 @@
   let confirmingClearConfig = $state(false);
   let clearTriggerEl = $state<HTMLButtonElement | null>(null);
   let clearConfirmButtonEl = $state<HTMLButtonElement | null>(null);
+  let confirmingReplaceUnreadable = $state(false);
+  let replaceConfirmOrigin = $state<'alert' | 'form'>('form');
+  let replaceTriggerEl = $state<HTMLButtonElement | null>(null);
+  let replaceConfirmButtonEl = $state<HTMLButtonElement | null>(null);
+  const hasPersistedConfig = $derived(
+    hasSavedConfig || hasUnreadableCredentials || savedProviders.length > 0,
+  );
+  const unreadableProvidersLabel = $derived(
+    unreadableProviderIds.length > 0
+      ? unreadableProviderIds.join(', ')
+      : savedProviderId || 'the saved provider',
+  );
   let recentFailures = $state<
     Array<{
       article_id: string;
@@ -180,6 +194,16 @@
       ? data.recentFailures
       : [];
 
+    hasUnreadableCredentials = Boolean(data.hasUnreadableCredentials);
+    unreadableProviderIds = Array.isArray(data.unreadableProviderIds)
+      ? data.unreadableProviderIds
+          .map((id: unknown) => String(id ?? '').trim())
+          .filter((id: string) => id.length > 0)
+      : [];
+    if (!hasUnreadableCredentials) {
+      confirmingReplaceUnreadable = false;
+    }
+
     const configs = Array.isArray(data.configs) ? data.configs : [];
     const rawSavedProviders = Array.isArray(data.savedProviders)
       ? data.savedProviders
@@ -190,11 +214,13 @@
         model_id?: string;
         custom_base_url?: string | null;
         has_api_key?: boolean;
+        credentials_unreadable?: boolean;
       }) => ({
         provider_id: String(item.provider_id ?? ''),
         model_id: item.model_id ? String(item.model_id) : undefined,
         custom_base_url: item.custom_base_url ?? null,
         has_api_key: Boolean(item.has_api_key),
+        credentials_unreadable: Boolean(item.credentials_unreadable),
       }),
     );
     const cfg =
@@ -649,7 +675,33 @@
     }
   }
 
-  async function saveConfig() {
+  function requestReplaceUnreadableSave(
+    origin: 'alert' | 'form',
+    event?: MouseEvent,
+  ) {
+    if (saving || testingConnection) return;
+    confirmingClearConfig = false;
+    replaceConfirmOrigin = origin;
+    replaceTriggerEl =
+      (event?.currentTarget as HTMLButtonElement | null) ?? null;
+    confirmingReplaceUnreadable = true;
+    void tick().then(() => replaceConfirmButtonEl?.focus());
+  }
+
+  function cancelReplaceUnreadableSave() {
+    if (saving) return;
+    confirmingReplaceUnreadable = false;
+    void tick().then(() =>
+      focusFirstAvailable([
+        () => replaceTriggerEl,
+        () => findElementById('ai-model-search'),
+      ]),
+    );
+  }
+
+  async function saveConfig(
+    options: { replaceUnreadableCredentials?: boolean } = {},
+  ) {
     if (saving) return;
     message = '';
     messageIsError = false;
@@ -662,6 +714,7 @@
       customBaseUrlEdited,
       savedProviderId,
       savedProviders,
+      replaceUnreadableCredentials: options.replaceUnreadableCredentials,
     });
     try {
       const res = await fetchWithCsrf('/api/ai/config', {
@@ -690,13 +743,15 @@
       messageIsError = true;
     } finally {
       saving = false;
+      confirmingReplaceUnreadable = false;
     }
   }
 
   function requestClearSelectedModel(event?: MouseEvent) {
     if (saving) return;
+    confirmingReplaceUnreadable = false;
     const trigger = (event?.currentTarget as HTMLButtonElement | null) ?? null;
-    if (!hasSavedConfig) {
+    if (!hasPersistedConfig) {
       void clearSelectedModel(trigger);
       return;
     }
@@ -721,7 +776,7 @@
     const focusGuard = createFocusGuard(
       triggerEl ?? clearConfirmButtonEl ?? clearTriggerEl,
     );
-    if (!hasSavedConfig) {
+    if (!hasPersistedConfig) {
       confirmingClearConfig = false;
       selectedProviderId = '';
       selectedModelId = '';
@@ -896,7 +951,102 @@
         </div>
       {/if}
 
-      {#if !aiConfigured}
+      {#if hasUnreadableCredentials}
+        <div
+          id="ai-unreadable-credentials-alert"
+          class="rounded-sm border border-error-500/30 bg-error-500/10 p-4 text-sm"
+          role="alert"
+        >
+          <h4 class="text-sm font-semibold text-error-100">
+            Saved AI credentials are unreadable
+          </h4>
+          <p class="mt-1 leading-relaxed text-error-200/90">
+            Stored credentials for {unreadableProvidersLabel} cannot be decrypted
+            with the current APP_SECRET. Restore APP_SECRET to keep existing keys,
+            or choose a recovery option below.
+          </p>
+          <div class="mt-3.5 flex flex-wrap items-center gap-2.5">
+            {#if selectedProvider}
+              <button
+                type="button"
+                class="btn preset-filled-primary-500 btn-sm"
+                aria-disabled={saving || testingConnection}
+                onclick={(event) => {
+                  if (
+                    guardAriaDisabledClick(event, saving || testingConnection)
+                  )
+                    return;
+                  requestReplaceUnreadableSave('alert', event);
+                }}
+                onkeydown={(event) =>
+                  guardAriaDisabledKeydown(event, saving || testingConnection)}
+              >
+                Replace &amp; save new key
+              </button>
+            {/if}
+            <button
+              type="button"
+              class="btn preset-tonal-error btn-sm"
+              aria-disabled={saving}
+              onclick={(event) => {
+                if (guardAriaDisabledClick(event, saving)) return;
+                requestClearSelectedModel(event);
+              }}
+              onkeydown={(event) => guardAriaDisabledKeydown(event, saving)}
+            >
+              Clear saved AI settings
+            </button>
+          </div>
+          <p class="mt-2.5 text-xs text-error-200/75">
+            Replacing removes unreadable stored rows atomically when you confirm
+            your next save.
+          </p>
+          {#if confirmingReplaceUnreadable && replaceConfirmOrigin === 'alert'}
+            <div
+              class="mt-3.5 flex flex-wrap items-center justify-between gap-3 rounded-sm border border-error-500/30 bg-error-500/15 px-3.5 py-3"
+              role="region"
+              aria-label="Confirm replacing unreadable AI credentials"
+              use:escapeDismiss={{
+                enabled: !saving,
+                onEscape: () => cancelReplaceUnreadableSave(),
+              }}
+            >
+              <p class="text-sm text-white">
+                Atomically remove unreadable stored credentials for {unreadableProvidersLabel}
+                and save the current configuration?
+              </p>
+              <div class="flex items-center gap-2">
+                <button
+                  type="button"
+                  class="btn preset-filled-primary-500 btn-sm"
+                  bind:this={replaceConfirmButtonEl}
+                  aria-disabled={saving}
+                  aria-busy={saving}
+                  onclick={(event) => {
+                    if (guardAriaDisabledClick(event, saving)) return;
+                    void saveConfig({ replaceUnreadableCredentials: true });
+                  }}
+                  onkeydown={(event) => guardAriaDisabledKeydown(event, saving)}
+                >
+                  Confirm replace &amp; save
+                </button>
+                <button
+                  type="button"
+                  class="btn preset-tonal btn-sm"
+                  aria-disabled={saving}
+                  onclick={(event) => {
+                    if (guardAriaDisabledClick(event, saving)) return;
+                    cancelReplaceUnreadableSave();
+                  }}
+                  onkeydown={(event) => guardAriaDisabledKeydown(event, saving)}
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          {/if}
+        </div>
+      {:else if !aiConfigured}
         <div
           class="flex flex-wrap items-center justify-between gap-3 rounded-sm border border-white/10 bg-white/5 px-3 py-2.5 text-sm"
         >
@@ -1547,6 +1697,51 @@
           </div>
         {/if}
 
+        {#if confirmingReplaceUnreadable && replaceConfirmOrigin === 'form'}
+          <div
+            class="flex flex-wrap items-center justify-between gap-3 rounded-sm border border-error-500/30 bg-error-500/10 p-4"
+            role="region"
+            aria-label="Confirm replacing unreadable AI credentials"
+            use:escapeDismiss={{
+              enabled: !saving,
+              onEscape: () => cancelReplaceUnreadableSave(),
+            }}
+          >
+            <p class="text-sm text-white">
+              Atomically remove unreadable stored credentials for {unreadableProvidersLabel}
+              and save the current configuration?
+            </p>
+            <div class="flex items-center gap-2">
+              <button
+                type="button"
+                class="btn preset-filled-primary-500 btn-sm"
+                bind:this={replaceConfirmButtonEl}
+                aria-disabled={saving}
+                aria-busy={saving}
+                onclick={(event) => {
+                  if (guardAriaDisabledClick(event, saving)) return;
+                  void saveConfig({ replaceUnreadableCredentials: true });
+                }}
+                onkeydown={(event) => guardAriaDisabledKeydown(event, saving)}
+              >
+                Confirm replace &amp; save
+              </button>
+              <button
+                type="button"
+                class="btn preset-tonal btn-sm"
+                aria-disabled={saving}
+                onclick={(event) => {
+                  if (guardAriaDisabledClick(event, saving)) return;
+                  cancelReplaceUnreadableSave();
+                }}
+                onkeydown={(event) => guardAriaDisabledKeydown(event, saving)}
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        {/if}
+
         <div class="flex flex-wrap items-center justify-between gap-3 pt-4">
           <div class="flex flex-wrap items-center gap-3">
             <button
@@ -1557,7 +1752,11 @@
               onclick={(event) => {
                 if (guardAriaDisabledClick(event, saving || testingConnection))
                   return;
-                void saveConfig();
+                if (hasUnreadableCredentials) {
+                  requestReplaceUnreadableSave('form', event);
+                } else {
+                  void saveConfig();
+                }
               }}
               onkeydown={(event) =>
                 guardAriaDisabledKeydown(event, saving || testingConnection)}
@@ -1593,7 +1792,9 @@
                   />
                 </svg>
               {/if}
-              Save Configuration
+              {hasUnreadableCredentials
+                ? 'Replace & Save Configuration'
+                : 'Save Configuration'}
             </button>
 
             <button

@@ -212,9 +212,7 @@
   let lastLoadedArticles: OfflineArticle[] | null = null;
   let lastViewKey = '';
 
-  function resetSnapshotState(
-    options: { clearLastLoaded?: boolean } = {},
-  ): void {
+  function resetSnapshotState(): void {
     savedSnapshotAt = null;
     savedSnapshotRevision = undefined;
     liveServerSnapshot = [];
@@ -231,13 +229,13 @@
     reconciledRemovedIds.clear();
     initialReconcileDone = false;
     baseSavedCount = 0;
-    if (options.clearLastLoaded) {
-      lastLoadedArticles = null;
-    }
     articles = [];
   }
 
   $effect(() => {
+    // A private-data clear ends this view's session. Ignore late page data
+    // until the reader mounts a new view.
+    if (privateDataCleared) return;
     const urlUnread = page.url.searchParams.get('unread') === '1';
     const urlInProgress = page.url.searchParams.get('inProgress') === '1';
     const urlSort = parseSavedArticleSort(page.url.searchParams.get('sort'));
@@ -284,7 +282,6 @@
     if (loadedArticles === lastLoadedArticles && !viewChanged) return;
     lastLoadedArticles = loadedArticles;
     if (!isFallbackPageData) {
-      privateDataCleared = false;
       if (
         viewChanged ||
         data.snapshotAt !== savedSnapshotAt ||
@@ -371,7 +368,7 @@
   $effect(() =>
     subscribePrivateDataCleared(() => {
       privateDataCleared = true;
-      resetSnapshotState({ clearLastLoaded: true });
+      resetSnapshotState();
       cachedFeedToken = '';
       feedTokenCalloutDismissed = false;
       clearFeedTokenCalloutDismissed();
