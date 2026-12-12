@@ -860,8 +860,18 @@ describe('offline PWA contract', () => {
           : {}),
       };
       const baseOrigin = options.origin ?? 'http://localhost:4173';
+      let locationPathname = options.pathname ?? '/';
+      const locationNavigations: string[] = [];
       const fakeLocation = {
-        pathname: options.pathname ?? '/',
+        get pathname() {
+          return locationPathname;
+        },
+        set pathname(next: string) {
+          locationNavigations.push(next);
+          throw new Error(
+            `Unexpected location.pathname navigation to ${next}; use history.replaceState instead`,
+          );
+        },
         search: options.search ?? '',
         hash: options.hash ?? '',
         origin: baseOrigin,
@@ -883,7 +893,7 @@ describe('offline PWA contract', () => {
           const next = String(url);
           historyCalls.push(next);
           const parsedUrl = new URL(next, baseOrigin);
-          fakeLocation.pathname = parsedUrl.pathname;
+          locationPathname = parsedUrl.pathname;
           fakeLocation.search = parsedUrl.search;
           fakeLocation.hash = parsedUrl.hash;
         },
@@ -958,6 +968,7 @@ describe('offline PWA contract', () => {
         fakeNavigator,
         fakeWindow,
         fakeLocation,
+        locationNavigations,
         historyCalls,
         scrolledIds,
         metaStore,
@@ -4511,7 +4522,6 @@ describe('offline PWA contract', () => {
           speechSynthesis: synth,
           SpeechSynthesisUtterance: MockUtterance,
           MediaMetadata: MockMediaMetadata,
-          history: { replaceState: vi.fn() },
         },
         articles: [
           {
@@ -4632,6 +4642,9 @@ describe('offline PWA contract', () => {
       utterances.at(-1)?.onend?.();
       await env.flush();
 
+      expect(env.locationNavigations).toEqual([]);
+      expect(env.historyCalls).toContain('/articles/off-2');
+      expect(env.fakeLocation.pathname).toBe('/articles/off-2');
       expect(env.heading.textContent).toBe('Second Offline Essay');
       expect(utterances.at(-1)?.text).toBe('Second Offline Essay');
       // Single-heading/no-heading article omits Table of contents
@@ -4648,6 +4661,152 @@ describe('offline PWA contract', () => {
       expect(synth.cancel).toHaveBeenCalled();
       expect(mediaSession.playbackState).toBe('none');
       expect(mediaSession.metadata).toBeNull();
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
+    it('navigates between offline neighbors via MediaSession nexttrack and previoustrack using history.replaceState without location.pathname writes', async () => {
+      const fetchSpy = vi.fn(async () => {
+        throw new Error('Unexpected network request while offline');
+      });
+      const localMap = new Map<string, string>();
+      const sessionMap = new Map<string, string>();
+      const makeStore = (map: Map<string, string>) => ({
+        get length() {
+          return map.size;
+        },
+        clear: () => map.clear(),
+        getItem: (k: string) => map.get(k) ?? null,
+        key: (i: number) => Array.from(map.keys())[i] ?? null,
+        removeItem: (k: string) => {
+          map.delete(k);
+        },
+        setItem: (k: string, v: string) => {
+          map.set(k, String(v));
+        },
+      });
+
+      const utterances: Array<{
+        text: string;
+        onend: (() => void) | null;
+        onerror: (() => void) | null;
+      }> = [];
+      const synth = {
+        paused: false,
+        getVoices: () => [],
+        cancel: vi.fn(),
+        pause: vi.fn(),
+        resume: vi.fn(),
+        speak: vi.fn((u) => {
+          utterances.push(u);
+        }),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      };
+      class MockUtterance {
+        text: string;
+        rate = 1;
+        lang = '';
+        voice: unknown = null;
+        onend: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        constructor(text = '') {
+          this.text = text;
+        }
+      }
+      const mediaActions = new Map<string, (() => void) | null>();
+      const mediaSession = {
+        metadata: null as unknown,
+        playbackState: 'none',
+        setActionHandler: (action: string, handler: (() => void) | null) => {
+          mediaActions.set(action, handler);
+        },
+      };
+      class MockMediaMetadata {
+        title: string;
+        artist: string;
+        album: string;
+        artwork: unknown[];
+        constructor(init: Record<string, unknown>) {
+          this.title = String(init.title ?? '');
+          this.artist = String(init.artist ?? '');
+          this.album = String(init.album ?? '');
+          this.artwork = Array.isArray(init.artwork) ? init.artwork : [];
+        }
+      }
+
+      sessionMap.set(
+        'feed-me-maybe:reader-queue',
+        JSON.stringify({ ids: ['off-1', 'off-2'] }),
+      );
+
+      const env = await bootOfflinePage({
+        pathname: '/articles/off-1',
+        hash: '#stale-heading',
+        onLine: false,
+        fetchImpl: fetchSpy as unknown as typeof fetch,
+        navigatorExtras: {
+          language: 'en-US',
+          mediaSession,
+        },
+        windowExtras: {
+          localStorage: makeStore(localMap),
+          sessionStorage: makeStore(sessionMap),
+          speechSynthesis: synth,
+          SpeechSynthesisUtterance: MockUtterance,
+          MediaMetadata: MockMediaMetadata,
+        },
+        articles: [
+          {
+            id: 'off-1',
+            title: 'First Offline Essay',
+            feed_title: 'Systems Weekly',
+            url: 'https://example.com/off-1',
+            offline_rank_score: 20,
+            content: '<p>First essay body.</p>',
+          },
+          {
+            id: 'off-2',
+            title: 'Second Offline Essay',
+            feed_title: 'Systems Weekly',
+            url: 'https://example.com/off-2',
+            offline_rank_score: 10,
+            content: '<p>Second essay body.</p>',
+          },
+        ],
+      });
+
+      const listenBtn = env.results.querySelector(
+        '[data-offline-speech-toggle]',
+      ) as HTMLButtonElement;
+      listenBtn.click();
+
+      expect(utterances.at(-1)?.text).toBe('First Offline Essay');
+      expect(mediaSession.playbackState).toBe('playing');
+      expect(mediaActions.get('nexttrack')).toBeTypeOf('function');
+
+      // MediaSession nexttrack jumps in-place without location.pathname navigation and restarts speech
+      mediaActions.get('nexttrack')?.();
+      await env.flush();
+
+      expect(env.locationNavigations).toEqual([]);
+      expect(env.historyCalls).toEqual(['/articles/off-2']);
+      expect(env.fakeLocation.pathname).toBe('/articles/off-2');
+      expect(env.fakeLocation.hash).toBe('');
+      expect(env.heading.textContent).toBe('Second Offline Essay');
+      expect(utterances.at(-1)?.text).toBe('Second Offline Essay');
+      expect(mediaSession.playbackState).toBe('playing');
+      expect(mediaActions.get('previoustrack')).toBeTypeOf('function');
+
+      // MediaSession previoustrack jumps back in-place without location.pathname navigation and restarts speech
+      mediaActions.get('previoustrack')?.();
+      await env.flush();
+
+      expect(env.locationNavigations).toEqual([]);
+      expect(env.historyCalls).toEqual(['/articles/off-2', '/articles/off-1']);
+      expect(env.fakeLocation.pathname).toBe('/articles/off-1');
+      expect(env.heading.textContent).toBe('First Offline Essay');
+      expect(utterances.at(-1)?.text).toBe('First Offline Essay');
+      expect(mediaSession.playbackState).toBe('playing');
       expect(fetchSpy).not.toHaveBeenCalled();
     });
 

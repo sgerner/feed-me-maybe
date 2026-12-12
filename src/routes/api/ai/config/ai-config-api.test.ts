@@ -4458,4 +4458,76 @@ describe('AI configuration API', () => {
       summary: 'Recovered retry summary.',
     });
   });
+
+  it('keeps GET aiCooldownUntil null during provider_cooldown_ai_digest and clears digest cooldown on save and clear branches', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const {
+      AI_DIGEST_COOLDOWN_TYPE,
+      getProviderCooldown,
+      setProviderCooldown,
+    } = await import('#lib/server/feed/job-queue.ts');
+    const { GET, POST } = await import('./+server');
+    const db = getDb();
+    const now = Date.now();
+
+    // 1. Clearing when no provider_configs exist still deletes provider_cooldown_ai_digest
+    setProviderCooldown(AI_DIGEST_COOLDOWN_TYPE, now + 15 * 60 * 1000, now);
+    expect(getProviderCooldown(AI_DIGEST_COOLDOWN_TYPE, db, now)).toBe(
+      now + 15 * 60 * 1000,
+    );
+
+    const emptyClearRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      request: new Request('http://localhost/api/ai/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ clear: true }),
+      }),
+    } as never);
+    expect(emptyClearRes.status).toBe(200);
+    expect(getProviderCooldown(AI_DIGEST_COOLDOWN_TYPE, db, now)).toBe(0);
+
+    // 2. Save a provider config, set digest cooldown, and confirm GET reports aiCooldownUntil: null
+    const saveRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      request: new Request('http://localhost/api/ai/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          providerId: 'custom',
+          modelId: 'llama3.2',
+          customBaseUrl: 'http://127.0.0.1:11434/v1',
+          config: {},
+        }),
+      }),
+    } as never);
+    expect(saveRes.status).toBe(200);
+
+    setProviderCooldown(AI_DIGEST_COOLDOWN_TYPE, now + 15 * 60 * 1000, now);
+    const getRes = await GET({
+      locals: { sessionId: 'sess-1' },
+    } as never);
+    expect(getRes.status).toBe(200);
+    expect(
+      ((await getRes.json()) as { aiCooldownUntil: number | null })
+        .aiCooldownUntil,
+    ).toBeNull();
+
+    // 3. Re-saving unchanged config clears provider_cooldown_ai_digest
+    const unchangedSaveRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      request: new Request('http://localhost/api/ai/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          providerId: 'custom',
+          modelId: 'llama3.2',
+          customBaseUrl: 'http://127.0.0.1:11434/v1',
+          config: {},
+        }),
+      }),
+    } as never);
+    expect(unchangedSaveRes.status).toBe(200);
+    expect(getProviderCooldown(AI_DIGEST_COOLDOWN_TYPE, db, now)).toBe(0);
+  });
 });

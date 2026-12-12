@@ -7592,4 +7592,171 @@ describe('offline article cache', () => {
       });
     }
   });
+
+  it('replaces local checkpoints with authoritative server values during reconcileDismissedArticlesFromServer while preserving normal monotonic merges', async () => {
+    await activateOfflineUser('reader');
+    await cacheArticles('reader', [
+      {
+        id: 'dismiss-older-server',
+        url: 'https://example.com/dismiss-older-server',
+        title: 'Dismiss Older Server',
+        saved: true,
+        reading_progress_ratio: 0.85,
+        reading_checkpoint_heading_id: 'local-sec',
+        reading_checkpoint_heading_text: 'Local Section',
+        reading_checkpoint_updated_at: 9_000,
+      },
+      {
+        id: 'dismiss-null-server',
+        url: 'https://example.com/dismiss-null-server',
+        title: 'Dismiss Null Server',
+        saved: true,
+        reading_progress_ratio: 0.72,
+        reading_checkpoint_heading_id: 'local-null',
+        reading_checkpoint_heading_text: 'Local Null',
+        reading_checkpoint_updated_at: 8_000,
+      },
+      {
+        id: 'dismiss-with-active-pending',
+        url: 'https://example.com/dismiss-with-active-pending',
+        title: 'Dismiss With Active Pending',
+        saved: true,
+        reading_progress_ratio: 0.9,
+        reading_checkpoint_heading_id: 'dismissed-sec',
+        reading_checkpoint_heading_text: 'Dismissed Section',
+        reading_checkpoint_updated_at: 9_500,
+      },
+      {
+        id: 'dismiss-missing-from-server',
+        url: 'https://example.com/dismiss-missing-from-server',
+        title: 'Dismiss Missing From Server',
+        saved: false,
+        reading_progress_ratio: 0.65,
+        reading_checkpoint_heading_id: 'gone-sec',
+        reading_checkpoint_heading_text: 'Gone Section',
+        reading_checkpoint_updated_at: 7_000,
+      },
+    ]);
+
+    // Normal cacheArticles merge must still preserve the newer local checkpoint monotonically
+    await cacheArticles('reader', [
+      {
+        id: 'dismiss-older-server',
+        url: 'https://example.com/dismiss-older-server',
+        title: 'Dismiss Older Server',
+        saved: true,
+        reading_progress_ratio: 0.25,
+        reading_checkpoint_heading_id: 'server-sec',
+        reading_checkpoint_heading_text: 'Server Section',
+        reading_checkpoint_updated_at: 2_000,
+      },
+    ]);
+    expect(
+      await getCachedArticleById('reader', 'dismiss-older-server'),
+    ).toMatchObject({
+      reading_progress_ratio: 0.85,
+      reading_checkpoint_heading_id: 'local-sec',
+      reading_checkpoint_heading_text: 'Local Section',
+      reading_checkpoint_updated_at: 9_000,
+    });
+
+    // Queue an active (non-dismissed) reading_checkpoint mutation on dismiss-with-active-pending
+    await memory.putRecords('outbox', [
+      {
+        id: 'mut-active-cp',
+        scope: 'reader',
+        articleId: 'dismiss-with-active-pending',
+        type: 'reading_checkpoint',
+        queuedAt: 6_000,
+        sequence: 1,
+        attempts: 0,
+        nextAttemptAt: 6_000,
+        state: 'pending',
+        checkpoint: {
+          ratio: 0.55,
+          headingId: 'active-sec',
+          headingText: 'Active Section',
+          updatedAt: 6_000,
+        },
+      },
+    ]);
+
+    const applied = await reconcileDismissedArticlesFromServer(
+      'reader',
+      [
+        'dismiss-older-server',
+        'dismiss-null-server',
+        'dismiss-with-active-pending',
+        'dismiss-missing-from-server',
+      ],
+      {
+        fetchImpl: async () =>
+          Response.json({
+            articles: [
+              {
+                id: 'dismiss-older-server',
+                url: 'https://example.com/dismiss-older-server',
+                title: 'Dismiss Older Server',
+                saved: true,
+                reading_progress_ratio: 0.25,
+                reading_checkpoint_heading_id: 'server-sec',
+                reading_checkpoint_heading_text: 'Server Section',
+                reading_checkpoint_updated_at: 2_000,
+              },
+              {
+                // Server omits checkpoint fields (or returns null) -> must reset to null
+                id: 'dismiss-null-server',
+                url: 'https://example.com/dismiss-null-server',
+                title: 'Dismiss Null Server',
+                saved: true,
+              },
+              {
+                id: 'dismiss-with-active-pending',
+                url: 'https://example.com/dismiss-with-active-pending',
+                title: 'Dismiss With Active Pending',
+                saved: true,
+                reading_progress_ratio: 0.15,
+                reading_checkpoint_heading_id: 'old-server',
+                reading_checkpoint_heading_text: 'Old Server',
+                reading_checkpoint_updated_at: 1_500,
+              },
+            ],
+          }),
+      },
+    );
+    expect(applied).toBe(true);
+
+    expect(
+      await getCachedArticleById('reader', 'dismiss-older-server'),
+    ).toMatchObject({
+      reading_progress_ratio: 0.25,
+      reading_checkpoint_heading_id: 'server-sec',
+      reading_checkpoint_heading_text: 'Server Section',
+      reading_checkpoint_updated_at: 2_000,
+    });
+    expect(
+      await getCachedArticleById('reader', 'dismiss-null-server'),
+    ).toMatchObject({
+      reading_progress_ratio: null,
+      reading_checkpoint_heading_id: null,
+      reading_checkpoint_heading_text: null,
+      reading_checkpoint_updated_at: null,
+    });
+    expect(
+      await getCachedArticleById('reader', 'dismiss-with-active-pending'),
+    ).toMatchObject({
+      reading_progress_ratio: 0.55,
+      reading_checkpoint_heading_id: 'active-sec',
+      reading_checkpoint_heading_text: 'Active Section',
+      reading_checkpoint_updated_at: 6_000,
+    });
+    expect(
+      await getCachedArticleById('reader', 'dismiss-missing-from-server'),
+    ).toMatchObject({
+      reading_progress_ratio: null,
+      reading_checkpoint_heading_id: null,
+      reading_checkpoint_heading_text: null,
+      reading_checkpoint_updated_at: null,
+    });
+  });
 });

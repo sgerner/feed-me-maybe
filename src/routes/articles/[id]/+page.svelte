@@ -5083,7 +5083,7 @@
     hidden = optimistic.hidden;
     explicitlyHidden = optimistic.explicitlyHidden;
     hideReason = optimistic.hideReason;
-    if (!optimistic.saved) {
+    if (prevSaved && !optimistic.saved) {
       cancelReadingCheckpoint();
       resumeCheckpoint = null;
     }

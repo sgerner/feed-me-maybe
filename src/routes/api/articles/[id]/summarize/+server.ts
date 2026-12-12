@@ -69,6 +69,7 @@ async function runSummarizeFlight(
     observed = await runCoordinatedAiArticle({
       articleId,
       force,
+      revision: requestStartedRevision,
       kind: 'manual',
       signal,
       run: async ({ signal: flightSignal, onRequestIdentity }) => {

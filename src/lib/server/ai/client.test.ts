@@ -1865,12 +1865,13 @@ describe('AI provider network restrictions', () => {
     expect(observedBodies[0]).toHaveProperty('max_tokens', 128);
     expect(observedBodies[1]).toHaveProperty('max_completion_tokens', 128);
 
-    // Subsequent call already has useMaxCompletionTokens cached and does not flip back
+    // Subsequent call starts from uncached default (since prior retry failed) and still does not oscillate
     await expect(
       defaultClient.completeChat('Sys', 'Hi again', 128),
     ).rejects.toMatchObject({ status: 400 });
-    expect(observedBodies).toHaveLength(3);
-    expect(observedBodies[2]).toHaveProperty('max_completion_tokens', 128);
+    expect(observedBodies).toHaveLength(4);
+    expect(observedBodies[2]).toHaveProperty('max_tokens', 128);
+    expect(observedBodies[3]).toHaveProperty('max_completion_tokens', 128);
 
     // 2. Starts with max_completion_tokens -> flips once to max_tokens -> stops
     const reasoningClient = createAiClient({
@@ -1884,9 +1885,9 @@ describe('AI provider network restrictions', () => {
     await expect(
       reasoningClient.completeChat('Sys', 'Hi', 128),
     ).rejects.toMatchObject({ status: 400 });
-    expect(observedBodies).toHaveLength(5);
-    expect(observedBodies[3]).toHaveProperty('max_completion_tokens', 128);
-    expect(observedBodies[4]).toHaveProperty('max_tokens', 128);
+    expect(observedBodies).toHaveLength(6);
+    expect(observedBodies[4]).toHaveProperty('max_completion_tokens', 128);
+    expect(observedBodies[5]).toHaveProperty('max_tokens', 128);
   });
 
   it('recovers from inline gateway 400 errors returned in HTTP 200 envelopes', async () => {
@@ -1941,7 +1942,7 @@ describe('AI provider network restrictions', () => {
     expect(observedBodies[2]).not.toHaveProperty('reasoning');
   });
 
-  it('persists partial fallback overrides even when a later attempt fails', async () => {
+  it('does not cache fallback overrides when a retry fails and caches them once a retry succeeds', async () => {
     const observedBodies: Array<Record<string, unknown>> = [];
     let failSecondAttempt = true;
     const fetchMock = vi.fn(async (_url: unknown, init?: RequestInit) => {
@@ -1982,10 +1983,309 @@ describe('AI provider network restrictions', () => {
     expect(observedBodies[0]).toHaveProperty('temperature');
     expect(observedBodies[1]).not.toHaveProperty('temperature');
 
-    // Next call starts with temperature already omitted from the cached partial override
+    // Next call repeats discovery because the failed retry was not cached, then caches on success
     const text = await client.completeChat('Sys', 'Second try', 128);
     expect(text).toBe('recovered');
+    expect(observedBodies).toHaveLength(4);
+    expect(observedBodies[2]).toHaveProperty('temperature');
+    expect(observedBodies[3]).not.toHaveProperty('temperature');
+
+    // Third call reuses the verified cached override directly in a single fetch
+    const cachedText = await client.completeChat('Sys', 'Third try', 128);
+    expect(cachedText).toBe('recovered');
+    expect(observedBodies).toHaveLength(5);
+    expect(observedBodies[4]).not.toHaveProperty('temperature');
+  });
+
+  it('ignores context-length HTTP 400 errors mentioning max_tokens or max_completion_tokens without poisoning the cache', async () => {
+    const observedBodies: Array<Record<string, unknown>> = [];
+    let failFirstStandard = true;
+    let failFirstReasoning = true;
+    const fetchMock = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      observedBodies.push(parsed);
+
+      if (parsed.model === 'standard-context-model') {
+        if ('max_completion_tokens' in parsed) {
+          return new Response(
+            JSON.stringify({
+              error: { message: "Unknown field 'max_completion_tokens'" },
+            }),
+            { status: 400, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (failFirstStandard) {
+          failFirstStandard = false;
+          return new Response(
+            JSON.stringify({
+              error: {
+                message:
+                  "This model's maximum context length is 8192 tokens. However, you requested 9000 tokens (8232 in the messages, 768 in the completion). Please reduce the length of the messages or max_tokens.",
+              },
+            }),
+            { status: 400, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+      }
+
+      if (parsed.model === 'o3-context-model') {
+        if ('max_tokens' in parsed) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                message:
+                  "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.",
+              },
+            }),
+            { status: 400, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (failFirstReasoning) {
+          failFirstReasoning = false;
+          return new Response(
+            JSON.stringify({
+              error: {
+                message:
+                  "'max_tokens' or 'max_completion_tokens' is too large: 2048. This model's maximum context length is 4096 tokens and your request has 3500 input tokens.",
+              },
+            }),
+            { status: 400, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+      }
+
+      return Response.json({
+        choices: [{ finish_reason: 'stop', message: { content: 'ok' } }],
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const standardClient = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'standard-context-model',
+      providerId: 'custom',
+    });
+    await expect(
+      standardClient.completeChat('Sys', 'Oversized prompt', 768),
+    ).rejects.toMatchObject({ status: 400 });
+    expect(observedBodies).toHaveLength(1);
+    expect(observedBodies[0]).toHaveProperty('max_tokens', 768);
+    expect(observedBodies[0]).not.toHaveProperty('max_completion_tokens');
+
+    // Subsequent normal request still sends max_tokens and succeeds in 1 fetch
+    await expect(
+      standardClient.completeChat('Sys', 'Short prompt', 768),
+    ).resolves.toBe('ok');
+    expect(observedBodies).toHaveLength(2);
+    expect(observedBodies[1]).toHaveProperty('max_tokens', 768);
+    expect(observedBodies[1]).not.toHaveProperty('max_completion_tokens');
+
+    const reasoningClient = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'o3-context-model',
+      providerId: 'openai',
+      supportsTemperature: false,
+      isReasoning: true,
+    });
+    await expect(
+      reasoningClient.completeChat('Sys', 'Oversized reasoning prompt', 2048),
+    ).rejects.toMatchObject({ status: 400 });
     expect(observedBodies).toHaveLength(3);
-    expect(observedBodies[2]).not.toHaveProperty('temperature');
+    expect(observedBodies[2]).toHaveProperty('max_completion_tokens', 2048);
+    expect(observedBodies[2]).not.toHaveProperty('max_tokens');
+
+    // Subsequent normal request still sends max_completion_tokens and succeeds in 1 fetch
+    await expect(
+      reasoningClient.completeChat('Sys', 'Short reasoning prompt', 2048),
+    ).resolves.toBe('ok');
+    expect(observedBodies).toHaveLength(4);
+    expect(observedBodies[3]).toHaveProperty('max_completion_tokens', 2048);
+    expect(observedBodies[3]).not.toHaveProperty('max_tokens');
+  });
+
+  it('ignores value-range HTTP 400 errors on lenient endpoints without swapping token-limit parameters', async () => {
+    const observedBodies: Array<Record<string, unknown>> = [];
+    const fetchMock = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      observedBodies.push(parsed);
+
+      if (typeof parsed.max_tokens === 'number' && parsed.max_tokens > 1024) {
+        return new Response(
+          JSON.stringify({
+            error: {
+              message:
+                "Invalid value for 'max_tokens': must be <= 1024 (value 4096 is not supported)",
+            },
+          }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+
+      if (
+        typeof parsed.max_completion_tokens === 'number' &&
+        parsed.max_completion_tokens > 1024
+      ) {
+        return new Response(
+          JSON.stringify({
+            error: {
+              message:
+                "max_completion_tokens exceeds the model's maximum output tokens (1024)",
+            },
+          }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+
+      // Lenient endpoint would silently accept the alternate parameter if swapped
+      return Response.json({
+        choices: [{ finish_reason: 'stop', message: { content: 'ok' } }],
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const lenientStandard = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'lenient-range-standard',
+      providerId: 'custom',
+    });
+    await expect(
+      lenientStandard.completeChat('Sys', 'Hi', 4096),
+    ).rejects.toMatchObject({ status: 400 });
+    expect(observedBodies).toHaveLength(1);
+    expect(observedBodies[0]).toHaveProperty('max_tokens', 4096);
+
+    await expect(lenientStandard.completeChat('Sys', 'Hi', 512)).resolves.toBe(
+      'ok',
+    );
+    expect(observedBodies).toHaveLength(2);
+    expect(observedBodies[1]).toHaveProperty('max_tokens', 512);
+    expect(observedBodies[1]).not.toHaveProperty('max_completion_tokens');
+
+    const lenientReasoning = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'lenient-range-reasoning',
+      providerId: 'openai',
+      supportsTemperature: false,
+      isReasoning: true,
+    });
+    await expect(
+      lenientReasoning.completeChat('Sys', 'Hi', 4096),
+    ).rejects.toMatchObject({ status: 400 });
+    expect(observedBodies).toHaveLength(3);
+    expect(observedBodies[2]).toHaveProperty('max_completion_tokens', 4096);
+
+    await expect(lenientReasoning.completeChat('Sys', 'Hi', 512)).resolves.toBe(
+      'ok',
+    );
+    expect(observedBodies).toHaveLength(4);
+    expect(observedBodies[3]).toHaveProperty('max_completion_tokens', 512);
+    expect(observedBodies[3]).not.toHaveProperty('max_tokens');
+  });
+
+  it('still swaps token-limit parameters on non-standard unsupported-parameter phrasing and leaves cache clean on failed retries', async () => {
+    const observedBodies: Array<Record<string, unknown>> = [];
+    const fetchMock = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      observedBodies.push(parsed);
+
+      if (parsed.model === 'unrecognized-arg-model') {
+        if ('max_completion_tokens' in parsed) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                message:
+                  'Unrecognized request argument supplied: max_completion_tokens',
+              },
+            }),
+            { status: 400, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+      }
+
+      if (parsed.model === 'use-alternate-model') {
+        if ('max_tokens' in parsed) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                message:
+                  "Parameter 'max_tokens' is deprecated for this model; please use 'max_completion_tokens' instead.",
+              },
+            }),
+            { status: 400, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+      }
+
+      if (parsed.model === 'failed-swap-retry-model') {
+        if ('max_tokens' in parsed) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                message: "Extra inputs are not permitted: 'max_tokens'",
+              },
+            }),
+            { status: 400, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({ error: { message: 'Upstream unavailable' } }),
+          { status: 500, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+
+      return Response.json({
+        choices: [{ finish_reason: 'stop', message: { content: 'ok' } }],
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const unrecognizedClient = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'unrecognized-arg-model',
+      providerId: 'openai',
+      supportsTemperature: false,
+      isReasoning: true,
+    });
+    await expect(
+      unrecognizedClient.completeChat('Sys', 'Hi', 256),
+    ).resolves.toBe('ok');
+    expect(observedBodies[0]).toHaveProperty('max_completion_tokens', 256);
+    expect(observedBodies[1]).toHaveProperty('max_tokens', 256);
+
+    const useAlternateClient = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'use-alternate-model',
+      providerId: 'custom',
+    });
+    await expect(
+      useAlternateClient.completeChat('Sys', 'Hi', 256),
+    ).resolves.toBe('ok');
+    expect(observedBodies[2]).toHaveProperty('max_tokens', 256);
+    expect(observedBodies[3]).toHaveProperty('max_completion_tokens', 256);
+
+    const failedRetryClient = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'failed-swap-retry-model',
+      providerId: 'custom',
+    });
+    await expect(
+      failedRetryClient.completeChat('Sys', 'Hi', 256),
+    ).rejects.toMatchObject({ status: 500 });
+    expect(observedBodies[4]).toHaveProperty('max_tokens', 256);
+    expect(observedBodies[5]).toHaveProperty('max_completion_tokens', 256);
+
+    // Next call starts with max_tokens again because the failed retry did not poison the cache
+    await expect(
+      failedRetryClient.completeChat('Sys', 'Hi again', 256),
+    ).rejects.toMatchObject({ status: 500 });
+    expect(observedBodies[6]).toHaveProperty('max_tokens', 256);
+    expect(observedBodies[7]).toHaveProperty('max_completion_tokens', 256);
   });
 });

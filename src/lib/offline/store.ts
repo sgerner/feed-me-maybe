@@ -722,7 +722,9 @@ function mergeArticleWithPrevious(
   incoming: OfflineArticle,
   previous?: OfflineArticle,
   extra?: Partial<CachedArticle>,
+  options?: { authoritativeCheckpoint?: boolean },
 ): OfflineArticle & { syncedServerStateAt?: number | null } {
+  const authoritativeCheckpoint = options?.authoritativeCheckpoint === true;
   const mergedFields = mergeDefinedArticleFields(previous, incoming);
   const withExtra = extra
     ? mergeDefinedArticleFields(mergedFields, extra as OfflineArticle)
@@ -814,6 +816,7 @@ function mergeArticleWithPrevious(
       ? previous.reading_checkpoint_updated_at
       : 0;
   const preservePreviousCheckpoint =
+    !authoritativeCheckpoint &&
     previous !== undefined &&
     typeof previous.reading_progress_ratio === 'number' &&
     Number.isFinite(previous.reading_progress_ratio) &&
@@ -891,7 +894,17 @@ function mergeArticleWithPrevious(
           reading_checkpoint_updated_at:
             previous.reading_checkpoint_updated_at ?? null,
         }
-      : {}),
+      : authoritativeCheckpoint
+        ? {
+            reading_progress_ratio: incoming.reading_progress_ratio ?? null,
+            reading_checkpoint_heading_id:
+              incoming.reading_checkpoint_heading_id ?? null,
+            reading_checkpoint_heading_text:
+              incoming.reading_checkpoint_heading_text ?? null,
+            reading_checkpoint_updated_at:
+              incoming.reading_checkpoint_updated_at ?? null,
+          }
+        : {}),
     ...(syncedServerStateAt !== undefined ? { syncedServerStateAt } : {}),
   };
 }
@@ -7866,16 +7879,21 @@ export async function reconcileDismissedArticlesFromServer(
           previous,
           latestServerStateAt ?? null,
         );
-        const mergedBase = mergeArticleWithPrevious(found, previous, {
-          local_only: false,
-          saved: serverSaved,
-          ...(serverSaved ? {} : { saved_at: null }),
-          ...(syncedStamp !== undefined
-            ? { syncedServerStateAt: syncedStamp }
-            : !serverSaved && previous?.syncedServerStateAt !== undefined
-              ? { syncedServerStateAt: null }
-              : {}),
-        });
+        const mergedBase = mergeArticleWithPrevious(
+          found,
+          previous,
+          {
+            local_only: false,
+            saved: serverSaved,
+            ...(serverSaved ? {} : { saved_at: null }),
+            ...(syncedStamp !== undefined
+              ? { syncedServerStateAt: syncedStamp }
+              : !serverSaved && previous?.syncedServerStateAt !== undefined
+                ? { syncedServerStateAt: null }
+                : {}),
+          },
+          { authoritativeCheckpoint: true },
+        );
         const withLocalIntent = applyPendingIntentFromIndex(
           mergedBase,
           activeByArticleId,
@@ -7920,6 +7938,10 @@ export async function reconcileDismissedArticlesFromServer(
         saved: false,
         saved_at: null,
         local_only: false,
+        reading_progress_ratio: null,
+        reading_checkpoint_heading_id: null,
+        reading_checkpoint_heading_text: null,
+        reading_checkpoint_updated_at: null,
         ...(previous.syncedServerStateAt !== undefined
           ? { syncedServerStateAt: null }
           : {}),

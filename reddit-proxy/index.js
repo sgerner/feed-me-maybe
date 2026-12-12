@@ -131,17 +131,23 @@ function parseIpv6Hextets(address) {
   ];
 }
 
-/** @param {string} address */
-function ipv4FromMappedIpv6(address) {
-  const hextets = parseIpv6Hextets(address);
-  if (
-    !hextets ||
-    !hextets.slice(0, 5).every((part) => part === 0) ||
-    hextets[5] !== 0xffff
-  )
+/** @param {number[]} hextets */
+function ipv4FromMappedIpv6(hextets) {
+  if (!hextets.slice(0, 5).every((part) => part === 0) || hextets[5] !== 0xffff)
     return null;
 
   return `${hextets[6] >> 8}.${hextets[6] & 255}.${hextets[7] >> 8}.${hextets[7] & 255}`;
+}
+
+/** @param {number[]} hextets */
+function isPrivateIpv6(hextets) {
+  return (
+    hextets.slice(0, 6).every((part) => part === 0) ||
+    (hextets[0] & 0xfe00) === 0xfc00 ||
+    (hextets[0] & 0xffc0) === 0xfe80 ||
+    (hextets[0] & 0xff00) === 0xff00 ||
+    (hextets[0] === 0x2001 && hextets[1] === 0x0db8)
+  );
 }
 
 export const isSafeTargetUrl =
@@ -173,16 +179,12 @@ export const isSafeTargetUrl =
       if (/^\d+(?:\.\d+){3}$/.test(hostname) && isPrivateIpv4(hostname))
         return false;
       if (hostname.includes(':')) {
-        const mappedIpv4 = ipv4FromMappedIpv6(hostname);
+        const hextets = parseIpv6Hextets(hostname);
+        if (!hextets) return false;
+        const mappedIpv4 = ipv4FromMappedIpv6(hextets);
         if (mappedIpv4 !== null) return !isPrivateIpv4(mappedIpv4);
-        if (!parseIpv6Hextets(hostname)) return false;
+        return !isPrivateIpv6(hextets);
       }
-      if (
-        hostname === '::1' ||
-        hostname === '::' ||
-        /^(?:fc|fd|fe8|fe9|fea|feb|ff)/.test(hostname)
-      )
-        return false;
       return true;
     }
   );

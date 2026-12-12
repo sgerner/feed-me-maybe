@@ -3610,4 +3610,166 @@ describe('/api/offline/articles', () => {
       nowSpy.mockRestore();
     }
   });
+
+  it('returns reading checkpoints and ready AI summary fallback on POST /api/offline/articles and preserves them when caching SSE upgrades', async () => {
+    const { POST } = await import('./+server');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { activateOfflineUser, cacheArticles, getCachedArticleById } =
+      await import('#lib/offline/store.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    insertTestFeed(db, {
+      id: 'post-parity-feed',
+      url: 'https://post-parity.example/rss.xml',
+      title: 'Post Parity Feed',
+    });
+
+    insertTestArticle(db, {
+      id: 'post-ready-ai',
+      feedId: 'post-parity-feed',
+      url: 'https://post-parity.example/ready-ai',
+      title: 'Ready AI Summary Article',
+      summary: 'Raw RSS summary that should not win.',
+      content: '<p>Full crawled article body.</p>',
+      saved: 1,
+      publishedAt: now - 10_000,
+      fetchedAt: now - 10_000,
+    });
+    db.prepare(
+      `UPDATE articles
+          SET body_origin = 'crawled',
+              reading_progress_ratio = 0.42,
+              reading_checkpoint_heading_id = 'architecture',
+              reading_checkpoint_heading_text = 'Architecture',
+              reading_checkpoint_updated_at = ?
+        WHERE id = 'post-ready-ai'`,
+    ).run(now - 2_000);
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, created_at)
+       VALUES ('am-post-ready', 'post-ready-ai', '  Ready AI summary from metadata.  ', 'ready', ?)`,
+    ).run(now - 1_000);
+
+    insertTestArticle(db, {
+      id: 'post-whitespace-ai',
+      feedId: 'post-parity-feed',
+      url: 'https://post-parity.example/whitespace-ai',
+      title: 'Whitespace AI Summary Article',
+      summary: 'Raw fallback for whitespace AI summary.',
+      content: '<p>Body</p>',
+      publishedAt: now - 9_000,
+      fetchedAt: now - 9_000,
+    });
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, created_at)
+       VALUES ('am-post-ws', 'post-whitespace-ai', '     ', 'ready', ?)`,
+    ).run(now - 1_000);
+
+    insertTestArticle(db, {
+      id: 'post-pending-ai',
+      feedId: 'post-parity-feed',
+      url: 'https://post-parity.example/pending-ai',
+      title: 'Pending AI Summary Article',
+      summary: 'Raw fallback for non-ready AI summary.',
+      content: '<p>Body</p>',
+      publishedAt: now - 8_000,
+      fetchedAt: now - 8_000,
+    });
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, created_at)
+       VALUES ('am-post-pending', 'post-pending-ai', 'Should be ignored while pending.', 'pending', ?)`,
+    ).run(now - 1_000);
+
+    insertTestArticle(db, {
+      id: 'post-no-ai',
+      feedId: 'post-parity-feed',
+      url: 'https://post-parity.example/no-ai',
+      title: 'No AI Metadata Article',
+      summary: 'Raw fallback without metadata row.',
+      content: '<p>Body</p>',
+      publishedAt: now - 7_000,
+      fetchedAt: now - 7_000,
+    });
+
+    const postRes = await POST({
+      locals: { sessionId: 'sess-post-parity' },
+      request: new Request('http://localhost/api/offline/articles', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ids: [
+            'post-ready-ai',
+            'post-whitespace-ai',
+            'post-pending-ai',
+            'post-no-ai',
+          ],
+        }),
+      }),
+    } as never);
+    expect(postRes.status).toBe(200);
+    const postBody = (await postRes.json()) as {
+      articles: OfflineArticle[];
+    };
+    const byId = new Map(postBody.articles.map((row) => [row.id, row]));
+
+    expect(byId.get('post-ready-ai')).toMatchObject({
+      summary: 'Ready AI summary from metadata.',
+      reading_progress_ratio: 0.42,
+      reading_checkpoint_heading_id: 'architecture',
+      reading_checkpoint_heading_text: 'Architecture',
+      reading_checkpoint_updated_at: now - 2_000,
+    });
+    expect(byId.get('post-whitespace-ai')).toMatchObject({
+      summary: 'Raw fallback for whitespace AI summary.',
+      reading_progress_ratio: null,
+      reading_checkpoint_heading_id: null,
+      reading_checkpoint_heading_text: null,
+      reading_checkpoint_updated_at: null,
+    });
+    expect(byId.get('post-pending-ai')).toMatchObject({
+      summary: 'Raw fallback for non-ready AI summary.',
+      reading_progress_ratio: null,
+      reading_checkpoint_heading_id: null,
+      reading_checkpoint_heading_text: null,
+      reading_checkpoint_updated_at: null,
+    });
+    expect(byId.get('post-no-ai')).toMatchObject({
+      summary: 'Raw fallback without metadata row.',
+      reading_progress_ratio: null,
+      reading_checkpoint_heading_id: null,
+      reading_checkpoint_heading_text: null,
+      reading_checkpoint_updated_at: null,
+    });
+
+    // Simulate SSE reconcileCachedReaderArticle caching the POST response over a previously cached article
+    await activateOfflineUser('sse-user');
+    await cacheArticles('sse-user', [
+      {
+        id: 'post-ready-ai',
+        feed_id: 'post-parity-feed',
+        url: 'https://post-parity.example/ready-ai',
+        title: 'Ready AI Summary Article',
+        summary: 'Ready AI summary from metadata.',
+        content: '<p>Short feed excerpt.</p>',
+        body_origin: 'feed',
+        saved: true,
+        reading_progress_ratio: 0.2,
+        reading_checkpoint_heading_id: 'intro',
+        reading_checkpoint_heading_text: 'Intro',
+        reading_checkpoint_updated_at: now - 4_000,
+      },
+    ]);
+    await cacheArticles('sse-user', [byId.get('post-ready-ai')!]);
+
+    const cached = await getCachedArticleById('sse-user', 'post-ready-ai');
+    expect(cached).toMatchObject({
+      summary: 'Ready AI summary from metadata.',
+      content: '<p>Full crawled article body.</p>',
+      body_origin: 'crawled',
+      reading_progress_ratio: 0.42,
+      reading_checkpoint_heading_id: 'architecture',
+      reading_checkpoint_heading_text: 'Architecture',
+      reading_checkpoint_updated_at: now - 2_000,
+    });
+  });
 });

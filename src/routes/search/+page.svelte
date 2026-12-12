@@ -1256,6 +1256,8 @@
       preserveError?: boolean;
       silent?: boolean;
       trigger?: HTMLElement | null;
+      useActiveQuery?: boolean;
+      preserveOfflineResultsOnError?: boolean;
     } = {},
   ): Promise<boolean> {
     const focusGuard = options.trigger
@@ -1287,10 +1289,12 @@
       );
     }
 
-    const searchQuery = buildSearchQuery(Boolean(options.allowIncompleteStrip));
+    const searchQuery = options.useActiveQuery
+      ? activeSearchQuery
+      : buildSearchQuery(Boolean(options.allowIncompleteStrip));
     const requestedSort = resolveEffectiveSearchSort(
       searchQuery,
-      preferredSort,
+      options.useActiveQuery ? activeSearchSort : preferredSort,
     );
     const params = new SvelteURLSearchParams();
     if (searchQuery) params.set('q', searchQuery);
@@ -1396,6 +1400,10 @@
           params,
         });
       }
+      if (options.preserveOfflineResultsOnError && offlineResults) {
+        resetLiveSearchState(articles);
+        return true;
+      }
       offlineResults = false;
       errorMessage = httpErrorMessage;
       articles = [];
@@ -1438,8 +1446,21 @@
       statusAnnouncement = 'Refreshing live search results.';
     }
     try {
-      const settled = await runSearch(false, { silent: true });
-      if (!settled || !focusGuard) return;
+      const settled = await runSearch(false, {
+        silent: true,
+        useActiveQuery: true,
+        preserveOfflineResultsOnError: true,
+      });
+      if (!settled) return;
+      if (!silent && offlineResults) {
+        if (searchUnauthorized) {
+          statusAnnouncement =
+            'Session expired — sign in to refresh live search results.';
+        } else if (statusAnnouncement === 'Refreshing live search results.') {
+          statusAnnouncement = 'Could not refresh live search results.';
+        }
+      }
+      if (!focusGuard) return;
       await tick();
       if (offlineResults) {
         focusGuard.restore([

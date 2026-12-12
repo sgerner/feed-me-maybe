@@ -12,6 +12,7 @@ export type AiArticleFlightOutcome = {
 export type RunCoordinatedAiArticleOptions = {
   articleId: string;
   force?: boolean;
+  revision?: number;
   kind: 'manual' | 'worker';
   signal?: AbortSignal;
   onRequestIdentity?: (identity: AiAttemptRequestIdentity) => void;
@@ -24,6 +25,7 @@ export type RunCoordinatedAiArticleOptions = {
 type ActiveAiArticleFlight = {
   articleId: string;
   force: boolean;
+  revision?: number;
   controller: AbortController;
   waiterCount: number;
   workerLeases: number;
@@ -181,7 +183,7 @@ function attachToFlight(
 export async function runCoordinatedAiArticle(
   options: RunCoordinatedAiArticleOptions,
 ): Promise<AiArticleFlightOutcome> {
-  const { articleId, signal } = options;
+  const { articleId, revision, signal } = options;
   const force = options.force === true;
 
   if (signal?.aborted) {
@@ -191,7 +193,7 @@ export async function runCoordinatedAiArticle(
   while (true) {
     const existing = activeFlights.get(articleId);
     if (existing) {
-      if (force && !existing.force) {
+      if ((force && !existing.force) || existing.revision !== revision) {
         await waitForSettlement(existing.promise, signal);
         if (signal?.aborted) {
           throw createAbortError(signal.reason);
@@ -208,6 +210,7 @@ export async function runCoordinatedAiArticle(
     const flight: ActiveAiArticleFlight = {
       articleId,
       force,
+      revision,
       controller,
       waiterCount: 0,
       workerLeases: 0,
