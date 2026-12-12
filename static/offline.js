@@ -6167,6 +6167,15 @@
       resolveSafeHttpHref(article.external_url) || article.url;
     const body = document.createElement('div');
     body.className = 'article-body';
+    body.setAttribute('dir', 'auto');
+    const resolvedArticleLang =
+      (typeof article.language === 'string' && article.language.trim()) ||
+      (typeof article.feed_language === 'string' &&
+        article.feed_language.trim()) ||
+      '';
+    if (resolvedArticleLang) {
+      body.setAttribute('lang', resolvedArticleLang);
+    }
     renderRichBody(body, article.content || article.summary, readerBaseUrl);
 
     const outlineHeadings = extractOfflineOutlineHeadings(body, article.title);

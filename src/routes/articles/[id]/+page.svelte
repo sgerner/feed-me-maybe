@@ -33,6 +33,7 @@
     type ShortcutKeyEvent,
     type ShortcutShellContext,
   } from '#lib/utils/keyboard-shortcuts.ts';
+  import { resolveArticleLanguage } from '#lib/utils/language.ts';
   import {
     cancelSpeechSynthesisSafely,
     clampSpeechRate,
@@ -231,10 +232,12 @@
     has_archive_content?: boolean | number | null;
     body_origin?: string | null;
     image_url?: string | null;
+    language?: string | null;
     feed_title?: string | null;
     feed_url?: string | null;
     feed_site_url?: string | null;
     feed_category?: string | null;
+    feed_language?: string | null;
     feed_enabled?: boolean | number | null;
     feed_use_proxy?: boolean | number | null;
     feed_open_mode?: string | null;
@@ -845,9 +848,15 @@
   let pendingSpeechStartGuard: FocusGuard | null = null;
   let isReaderDestroyed = false;
 
+  const resolvedArticleLang = $derived(
+    resolveArticleLanguage(article.language, article.feed_language) ??
+      undefined,
+  );
+
   const articleLangHint = $derived.by(() => {
     if (typeof document === 'undefined') return null;
     return (
+      resolvedArticleLang ||
       articleContentEl?.getAttribute('lang') ||
       readerArticleEl?.getAttribute('lang') ||
       document.documentElement.lang ||
@@ -1700,10 +1709,12 @@
         Boolean(fallback?.archive_content?.trim()),
       body_origin: source.body_origin ?? fallback?.body_origin ?? null,
       image_url: source.image_url ?? fallback?.image_url ?? null,
+      language: source.language ?? fallback?.language ?? null,
       feed_title: source.feed_title ?? fallback?.feed_title ?? null,
       feed_url: source.feed_url ?? fallback?.feed_url ?? null,
       feed_site_url: source.feed_site_url ?? fallback?.feed_site_url ?? null,
       feed_category: source.feed_category ?? fallback?.feed_category ?? null,
+      feed_language: source.feed_language ?? fallback?.feed_language ?? null,
       feed_enabled: source.feed_enabled ?? fallback?.feed_enabled ?? true,
       feed_open_mode:
         source.feed_open_mode ?? fallback?.feed_open_mode ?? 'app',
@@ -1818,6 +1829,7 @@
           content: incomingArticle.content ?? null,
           body_origin: incomingArticle.body_origin ?? null,
           image_url: incomingArticle.image_url ?? null,
+          language: incomingArticle.language ?? null,
           published_at: incomingArticle.published_at ?? null,
           fetched_at: incomingArticle.fetched_at ?? null,
           feed_id: incomingArticle.feed_id ?? null,
@@ -1825,6 +1837,7 @@
           feed_url: incomingArticle.feed_url ?? null,
           feed_site_url: incomingArticle.feed_site_url ?? null,
           feed_category: incomingArticle.feed_category ?? null,
+          feed_language: incomingArticle.feed_language ?? null,
           feed_open_mode: incomingArticle.feed_open_mode ?? null,
           feed_enabled: incomingArticle.feed_enabled ?? true,
           read: Boolean(incomingArticle.read),
@@ -2292,12 +2305,14 @@
         ? 'crawled'
         : (article.body_origin ?? null),
       image_url: heroImageUrl,
+      language: article.language ?? null,
       published_at: article.published_at,
       fetched_at: article.fetched_at,
       feed_title: article.feed_title,
       feed_url: article.feed_url,
       feed_site_url: article.feed_site_url,
       feed_category: article.feed_category,
+      feed_language: article.feed_language ?? null,
       feed_open_mode: article.feed_open_mode,
       ...(article.feed_enabled !== undefined
         ? { feed_enabled: article.feed_enabled }
@@ -6773,6 +6788,8 @@
 
       <div
         bind:this={readerArticleEl}
+        lang={resolvedArticleLang}
+        dir="auto"
         class="px-4 pt-4 pb-8 md:p-8 md:pb-24"
         style="--reader-font-scale: {fontScale};"
       >
@@ -7290,6 +7307,8 @@
             : undefined}
           class="prose prose-glass max-w-none min-w-0 overflow-x-auto break-words"
           bind:this={articleContentEl}
+          lang={resolvedArticleLang}
+          dir="auto"
           style="font-size: {(fontScale * 1.125).toFixed(3)}rem;"
         >
           {#if activeBodyContent}
