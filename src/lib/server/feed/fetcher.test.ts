@@ -4041,7 +4041,7 @@ describe('Feed Fetcher', () => {
     expect(rdfResult.language).toBe('ja-JP');
     expect(rdfResult.items[0]?.language).toBe('en-GB');
 
-    // 3. Atom xml:lang inheritance, override, and und rejection
+    // 3. Atom xml:lang on feed root, entry override, undeclared entry, and und rejection
     vi.stubGlobal(
       'fetch',
       vi.fn().mockResolvedValue(
@@ -4073,7 +4073,7 @@ describe('Feed Fetcher', () => {
     const atomResult = await fetchFeed('https://atom-lang.example/atom.xml');
     expect(atomResult.success).toBe(true);
     expect(atomResult.language).toBe('ar-EG');
-    expect(atomResult.items[0]?.language).toBe('ar-EG');
+    expect(atomResult.items[0]?.language).toBeUndefined();
     expect(atomResult.items[1]?.language).toBe('he-IL');
     expect(atomResult.items[2]?.language).toBeUndefined();
 

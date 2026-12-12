@@ -1255,18 +1255,11 @@ function parseAtom(
     index: ElementIndex,
     name: string,
   ): readonly Element[] => index.media.get(name) ?? emptyElements;
-  const resolveDeclaredXmlLang = (element: Element): string | undefined => {
-    for (
-      let ancestor: Element | null = element;
-      ancestor;
-      ancestor = ancestor.parentElement
-    ) {
-      const rawLang = getAttr(ancestor, 'xml:lang');
-      if (rawLang !== undefined) {
-        return normalizeBcp47Tag(rawLang) ?? undefined;
-      }
-    }
-    return undefined;
+  const getOwnDeclaredXmlLang = (element: Element): string | undefined => {
+    const rawLang = getAttr(element, 'xml:lang');
+    return rawLang !== undefined
+      ? (normalizeBcp47Tag(rawLang) ?? undefined)
+      : undefined;
   };
   const resolveDeclaredXmlBase = (
     element: Element,
@@ -1503,7 +1496,7 @@ function parseAtom(
   const feedDeclaredBase = resolveDeclaredXmlBase(root, baseUrl) || baseUrl;
   const feedAuthor = firstAuthorName(atomChildren(feedIndex, 'author'));
   const feedImageRaw = text(feedIndex, 'logo') || text(feedIndex, 'icon');
-  const feedLanguage = resolveDeclaredXmlLang(root);
+  const feedLanguage = getOwnDeclaredXmlLang(root);
   return {
     title: atomPlainText(feedIndex, 'title'),
     description: atomPlainText(feedIndex, 'subtitle'),
@@ -1576,7 +1569,7 @@ function parseAtom(
           link: entryLink,
           externalUrl: redditFooterLinks.externalUrl,
           commentsUrl: entryCommentsUrl,
-          language: resolveDeclaredXmlLang(entry),
+          language: getOwnDeclaredXmlLang(entry),
           baseUrl: entryDeclaredBase,
           author:
             firstAuthorName(atomChildren(entryIndex, 'author')) ?? feedAuthor,

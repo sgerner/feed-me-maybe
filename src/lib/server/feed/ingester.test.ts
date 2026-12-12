@@ -8264,4 +8264,150 @@ describe('feed ingester identity and duplicate handling', () => {
       .get('feed-lang-update') as { language: string | null };
     expect(clearedFeed.language).toBeNull();
   });
+
+  it('keeps Atom entries without xml:lang inheriting feed language after leaving the feed window while preserving explicit entry overrides', async () => {
+    const dns = await import('node:dns/promises');
+    const dnsSpy = vi
+      .spyOn(dns.default, 'lookup')
+      .mockResolvedValue([{ address: '93.184.216.34', family: 4 }] as never);
+    const actualFetcher =
+      await vi.importActual<typeof import('./fetcher')>('./fetcher');
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { resolveArticleLanguage } = await import('#lib/utils/language.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, source_type, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'feed-atom-lang-window',
+      'https://atom-window.example/feed.atom',
+      'rss',
+      now,
+      now,
+    );
+
+    const pollOneXml = `<?xml version="1.0" encoding="utf-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom" xml:lang="ar-eg">
+        <title>Atom Language Window</title>
+        <id>urn:uuid:atom-lang-window</id>
+        <entry>
+          <id>urn:entry:no-lang</id>
+          <title>Inheriting Entry</title>
+          <link href="https://atom-window.example/entries/1"/>
+        </entry>
+        <entry xml:lang="he-il">
+          <id>urn:entry:explicit-override</id>
+          <title>Explicit Override Entry</title>
+          <link href="https://atom-window.example/entries/2"/>
+        </entry>
+      </feed>`;
+
+    const pollTwoXml = `<?xml version="1.0" encoding="utf-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom" xml:lang="fr-fr">
+        <title>Atom Language Window</title>
+        <id>urn:uuid:atom-lang-window</id>
+        <entry>
+          <id>urn:entry:newer</id>
+          <title>Newer Entry</title>
+          <link href="https://atom-window.example/entries/3"/>
+        </entry>
+      </feed>`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(pollOneXml, {
+            headers: { 'content-type': 'application/atom+xml' },
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response(pollTwoXml, {
+            headers: { 'content-type': 'application/atom+xml' },
+          }),
+        ),
+    );
+    vi.mocked(fetchFeed).mockImplementation(actualFetcher.fetchFeed);
+
+    try {
+      const first = await ingestFeed({ feedId: 'feed-atom-lang-window' });
+      expect(first.success).toBe(true);
+      expect(first.articlesNew).toBe(2);
+
+      const feedAfterFirst = db
+        .prepare('SELECT language FROM feeds WHERE id = ?')
+        .get('feed-atom-lang-window') as { language: string | null };
+      expect(feedAfterFirst.language).toBe('ar-EG');
+
+      const articlesAfterFirst = db
+        .prepare(
+          'SELECT guid, language FROM articles WHERE feed_id = ? ORDER BY guid',
+        )
+        .all('feed-atom-lang-window') as Array<{
+        guid: string;
+        language: string | null;
+      }>;
+      expect(articlesAfterFirst).toEqual([
+        { guid: 'urn:entry:explicit-override', language: 'he-IL' },
+        { guid: 'urn:entry:no-lang', language: null },
+      ]);
+      expect(
+        articlesAfterFirst.map((row) => ({
+          guid: row.guid,
+          resolved: resolveArticleLanguage(
+            row.language,
+            feedAfterFirst.language,
+          ),
+        })),
+      ).toEqual([
+        { guid: 'urn:entry:explicit-override', resolved: 'he-IL' },
+        { guid: 'urn:entry:no-lang', resolved: 'ar-EG' },
+      ]);
+
+      // Entry 1 and Entry 2 leave the feed window and the feed root xml:lang changes to fr-fr
+      const second = await ingestFeed({ feedId: 'feed-atom-lang-window' });
+      expect(second.success).toBe(true);
+      expect(second.articlesNew).toBe(1);
+
+      const feedAfterSecond = db
+        .prepare('SELECT language FROM feeds WHERE id = ?')
+        .get('feed-atom-lang-window') as { language: string | null };
+      expect(feedAfterSecond.language).toBe('fr-FR');
+
+      const articlesAfterSecond = db
+        .prepare(
+          'SELECT guid, language FROM articles WHERE feed_id = ? ORDER BY guid',
+        )
+        .all('feed-atom-lang-window') as Array<{
+        guid: string;
+        language: string | null;
+      }>;
+      expect(articlesAfterSecond).toEqual([
+        { guid: 'urn:entry:explicit-override', language: 'he-IL' },
+        { guid: 'urn:entry:newer', language: null },
+        { guid: 'urn:entry:no-lang', language: null },
+      ]);
+      expect(
+        articlesAfterSecond.map((row) => ({
+          guid: row.guid,
+          resolved: resolveArticleLanguage(
+            row.language,
+            feedAfterSecond.language,
+          ),
+        })),
+      ).toEqual([
+        { guid: 'urn:entry:explicit-override', resolved: 'he-IL' },
+        { guid: 'urn:entry:newer', resolved: 'fr-FR' },
+        { guid: 'urn:entry:no-lang', resolved: 'fr-FR' },
+      ]);
+    } finally {
+      vi.mocked(fetchFeed).mockReset();
+      vi.unstubAllGlobals();
+      dnsSpy.mockRestore();
+    }
+  });
 });
