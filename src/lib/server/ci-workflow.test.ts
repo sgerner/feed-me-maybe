@@ -993,7 +993,7 @@ jobs:
 
   it('rejects mutable action tags on both inline and indented uses steps', () => {
     const inlineMutableTag = workflowContents.replace(
-      'actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1',
+      /actions\/setup-node@[a-f0-9]{40}/,
       'actions/setup-node@v7',
     );
     expect(() =>
@@ -1001,7 +1001,7 @@ jobs:
     ).toThrow();
 
     const indentedMutableTag = workflowContents.replace(
-      '      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0',
+      /^ {6}- uses: actions\/setup-python@[a-f0-9]{40}(?: [^\n]*)?$/m,
       '      - name: Set up Python\n        uses: actions/setup-python@v7',
     );
     expect(() =>
