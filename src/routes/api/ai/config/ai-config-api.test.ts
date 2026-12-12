@@ -4458,4 +4458,384 @@ describe('AI configuration API', () => {
       summary: 'Recovered retry summary.',
     });
   });
+
+  it('exposes unreadable state on GET /api/ai/config across active public, active loopback, and inactive rows and atomically replaces unreadable rows on confirmed POST', async () => {
+    const cryptoNode = await import('node:crypto');
+    const { getProvider } = await import('#lib/server/ai/models-dev.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const {
+      AI_SECRET_KEY_FINGERPRINT_SETTING,
+      decryptProviderCredentials,
+      getAiSecretKeyFingerprint,
+    } = await import('#lib/server/ai/credentials.ts');
+    const { getAiConfigRevision } =
+      await import('#lib/server/ai/config-revision.ts');
+    const { recordPromptSnapshot } =
+      await import('#lib/server/ai/prompt-snapshots.ts');
+    const { normalizeArticlePromptInput, normalizeArticleRankingInput } =
+      await import('#lib/server/ai/prompts.ts');
+    const db = getDb();
+
+    const post = (payload: Record<string, unknown>) =>
+      POST({
+        request: new Request('http://localhost/api/ai/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        }),
+        locals: { sessionId: 'test-session' },
+      } as Parameters<typeof POST>[0]);
+
+    const get = () =>
+      GET({
+        locals: { sessionId: 'test-session' },
+      } as Parameters<typeof GET>[0]);
+
+    vi.mocked(getProvider).mockImplementation(async (id: string) => {
+      if (id === 'cloudflare-workers-ai') {
+        return {
+          id,
+          name: 'Cloudflare Workers AI',
+          baseUrl: 'https://api.cloudflare.com/client/v4',
+          requiredEnvVars: ['CLOUDFLARE_ACCOUNT_ID', 'CLOUDFLARE_API_TOKEN'],
+          models: [
+            {
+              id: '@cf/meta/llama-3.1-8b-instruct',
+              name: 'Llama 3.1 8B',
+              contextWindow: 32_000,
+              inputPrice: 0,
+              outputPrice: 0,
+            },
+          ],
+        };
+      }
+      return defaultGetProvider(id);
+    });
+
+    const verifySingleSecretProviderRows = (secret: string): number => {
+      const key = cryptoNode.default
+        .createHash('sha256')
+        .update(secret)
+        .digest();
+      const rows = db
+        .prepare(
+          `SELECT id, provider_id, api_key_encrypted, api_key_nonce
+           FROM provider_configs
+           WHERE COALESCE(api_key_encrypted, '') != ''
+              OR COALESCE(api_key_nonce, '') != ''`,
+        )
+        .all() as Array<{
+        id: string;
+        provider_id: string;
+        api_key_encrypted: string | null;
+        api_key_nonce: string | null;
+      }>;
+      for (const row of rows) {
+        const encrypted = String(row.api_key_encrypted ?? '');
+        const nonceHex = String(row.api_key_nonce ?? '');
+        const nonce = Buffer.from(nonceHex, 'hex');
+        const authTag = Buffer.from(encrypted.slice(-32), 'hex');
+        const ciphertext = encrypted.slice(0, -32);
+        const decipher = cryptoNode.default.createDecipheriv(
+          'aes-256-gcm',
+          key,
+          nonce,
+        );
+        decipher.setAuthTag(authTag);
+        decipher.update(ciphertext, 'hex', 'utf8');
+        decipher.final('utf8');
+      }
+      return rows.length;
+    };
+
+    const previousSecret = process.env.APP_SECRET;
+    const secretA = 'a'.repeat(32);
+    const secretB = 'b'.repeat(32);
+    const secretC = 'c'.repeat(32);
+
+    try {
+      process.env.APP_SECRET = secretA;
+
+      // Save Cloudflare (will become inactive) and OpenRouter (active public) under secretA
+      expect(
+        (
+          await post({
+            providerId: 'cloudflare-workers-ai',
+            modelId: '@cf/meta/llama-3.1-8b-instruct',
+            config: {
+              CLOUDFLARE_ACCOUNT_ID: 'cf-acc-a',
+              CLOUDFLARE_API_TOKEN: 'cf-tok-a',
+            },
+          })
+        ).status,
+      ).toBe(200);
+
+      expect(
+        (
+          await post({
+            providerId: 'openrouter',
+            modelId: 'openrouter/auto',
+            config: { OPENROUTER_API_KEY: 'or-key-a' },
+          })
+        ).status,
+      ).toBe(200);
+
+      // Seed a persisted prompt snapshot and stale cooldown fingerprint
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, created_at, updated_at)
+         VALUES ('feed-unreadable', 'https://example.com/feed.xml', 'Example', 1, 1)`,
+      ).run();
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, guid, url, title, content, fetched_at, created_at, updated_at)
+         VALUES ('art-unreadable', 'feed-unreadable', 'guid-u', 'https://example.com/u', 'Article', 'Body text', 1, 1, 1)`,
+      ).run();
+      recordPromptSnapshot(db, 'art-unreadable', {
+        metadataId: 'meta-unreadable-1',
+        createdAt: 1,
+        revision: getAiConfigRevision(db),
+        promptInput: normalizeArticlePromptInput({
+          title: 'Article',
+          author: null,
+          content: 'Body text',
+          summary: null,
+        }),
+        rankingInput: normalizeArticleRankingInput({
+          title: 'Article',
+          author: null,
+          content: 'Body text',
+          summary: null,
+        }),
+      });
+      db.prepare(
+        `INSERT INTO app_settings (key, value, updated_at)
+         VALUES ('provider_cooldown_ai_process_secret_fingerprint', 'stale-fp', ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      ).run(Date.now());
+
+      // Rotate to secretB -> both active public and inactive rows are unreadable
+      process.env.APP_SECRET = secretB;
+      const expectedFpB = getAiSecretKeyFingerprint();
+
+      // Scenario 1: Active public unreadable + inactive unreadable
+      const getPublicUnreadable = await (await get()).json();
+      expect(getPublicUnreadable.hasUnreadableCredentials).toBe(true);
+      expect(getPublicUnreadable.unreadableProviderIds).toEqual(
+        expect.arrayContaining(['openrouter', 'cloudflare-workers-ai']),
+      );
+      expect(getPublicUnreadable.aiConfigured).toBe(false);
+      expect(getPublicUnreadable.configs[0]).toMatchObject({
+        provider_id: 'openrouter',
+        has_api_key: false,
+        credentials_unreadable: true,
+      });
+      expect(getPublicUnreadable.savedProviders).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            provider_id: 'openrouter',
+            credentials_unreadable: true,
+          }),
+          expect.objectContaining({
+            provider_id: 'cloudflare-workers-ai',
+            credentials_unreadable: true,
+          }),
+        ]),
+      );
+
+      // Scenario 2: Active loopback row with unreadable ciphertext
+      db.prepare(
+        "UPDATE provider_configs SET custom_base_url = 'http://127.0.0.1:11434/v1' WHERE provider_id = 'openrouter'",
+      ).run();
+      const getLoopbackUnreadable = await (await get()).json();
+      expect(getLoopbackUnreadable.hasUnreadableCredentials).toBe(true);
+      expect(getLoopbackUnreadable.aiConfigured).toBe(false);
+      expect(getLoopbackUnreadable.configs[0]).toMatchObject({
+        provider_id: 'openrouter',
+        custom_base_url: 'http://127.0.0.1:11434/v1',
+        credentials_unreadable: true,
+      });
+
+      // Scenario 3: Active keyless loopback row is readable, while inactive Cloudflare row is unreadable
+      db.prepare(
+        "UPDATE provider_configs SET api_key_encrypted = '', api_key_nonce = '' WHERE provider_id = 'openrouter'",
+      ).run();
+      const getInactiveOnlyUnreadable = await (await get()).json();
+      expect(getInactiveOnlyUnreadable.hasUnreadableCredentials).toBe(true);
+      expect(getInactiveOnlyUnreadable.unreadableProviderIds).toEqual([
+        'cloudflare-workers-ai',
+      ]);
+      expect(getInactiveOnlyUnreadable.aiConfigured).toBe(true);
+      expect(getInactiveOnlyUnreadable.configs[0]).toMatchObject({
+        provider_id: 'openrouter',
+        credentials_unreadable: false,
+      });
+      expect(getInactiveOnlyUnreadable.savedProviders).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            provider_id: 'openrouter',
+            credentials_unreadable: false,
+          }),
+          expect.objectContaining({
+            provider_id: 'cloudflare-workers-ai',
+            credentials_unreadable: true,
+          }),
+        ]),
+      );
+
+      // Default POST without replaceUnreadableCredentials still returns 409
+      const unconfirmedLoopback = await post({
+        providerId: 'openrouter',
+        modelId: 'openrouter/auto',
+        customBaseUrl: 'http://127.0.0.1:11434/v1',
+        config: {},
+      });
+      expect(unconfirmedLoopback.status).toBe(409);
+
+      // Confirmed replaceUnreadableCredentials with incomplete multi-field credentials returns 400 without mutating DB
+      const incompleteCloudflare = await post({
+        providerId: 'cloudflare-workers-ai',
+        modelId: '@cf/meta/llama-3.1-8b-instruct',
+        config: { CLOUDFLARE_API_TOKEN: 'cf-tok-b' },
+        replaceUnreadableCredentials: true,
+      });
+      expect(incompleteCloudflare.status).toBe(400);
+      expect(
+        db
+          .prepare(
+            "SELECT COUNT(*) FROM app_settings WHERE key = 'ai_prompt_snapshots' OR key LIKE 'ai_prompt_snapshots:delta:%'",
+          )
+          .pluck()
+          .get(),
+      ).toBeGreaterThan(0);
+
+      // Confirmed replaceUnreadableCredentials on active loopback purges inactive unreadable row atomically
+      const revBeforeLoopbackReplace = getAiConfigRevision(db);
+      const confirmedLoopbackReplace = await post({
+        providerId: 'openrouter',
+        modelId: 'openrouter/auto',
+        customBaseUrl: 'http://127.0.0.1:11434/v1',
+        config: {},
+        replaceUnreadableCredentials: true,
+      });
+      expect(confirmedLoopbackReplace.status).toBe(200);
+      expect(getAiConfigRevision(db)).toBeGreaterThan(revBeforeLoopbackReplace);
+      expect(
+        db
+          .prepare(
+            "SELECT COUNT(*) FROM app_settings WHERE key = 'ai_prompt_snapshots' OR key LIKE 'ai_prompt_snapshots:delta:%'",
+          )
+          .pluck()
+          .get(),
+      ).toBe(0);
+      expect(
+        db.prepare('SELECT provider_id FROM provider_configs').pluck().all(),
+      ).toEqual(['openrouter']);
+      expect(
+        db
+          .prepare('SELECT value FROM app_settings WHERE key = ?')
+          .pluck()
+          .get(AI_SECRET_KEY_FINGERPRINT_SETTING),
+      ).toBe(expectedFpB);
+      expect(
+        db
+          .prepare(
+            "SELECT value FROM app_settings WHERE key = 'provider_cooldown_ai_process_secret_fingerprint'",
+          )
+          .get(),
+      ).toBeUndefined();
+
+      const getAfterLoopbackReplace = await (await get()).json();
+      expect(getAfterLoopbackReplace.hasUnreadableCredentials).toBe(false);
+      expect(getAfterLoopbackReplace.unreadableProviderIds).toEqual([]);
+
+      // Now save Cloudflare under secretB, rotate to secretC, and atomically replace active unreadable multi-field provider
+      expect(
+        (
+          await post({
+            providerId: 'cloudflare-workers-ai',
+            modelId: '@cf/meta/llama-3.1-8b-instruct',
+            config: {
+              CLOUDFLARE_ACCOUNT_ID: 'cf-acc-b',
+              CLOUDFLARE_API_TOKEN: 'cf-tok-b',
+            },
+          })
+        ).status,
+      ).toBe(200);
+      recordPromptSnapshot(db, 'art-unreadable', {
+        metadataId: 'meta-unreadable-2',
+        createdAt: 2,
+        revision: getAiConfigRevision(db),
+        promptInput: normalizeArticlePromptInput({
+          title: 'Article',
+          author: null,
+          content: 'Body text 2',
+          summary: null,
+        }),
+        rankingInput: normalizeArticleRankingInput({
+          title: 'Article',
+          author: null,
+          content: 'Body text 2',
+          summary: null,
+        }),
+      });
+
+      process.env.APP_SECRET = secretC;
+      const expectedFpC = getAiSecretKeyFingerprint();
+      const revBeforePublicReplace = getAiConfigRevision(db);
+
+      const confirmedPublicReplace = await post({
+        providerId: 'cloudflare-workers-ai',
+        modelId: '@cf/meta/llama-3.1-8b-instruct',
+        config: {
+          CLOUDFLARE_ACCOUNT_ID: 'cf-acc-c',
+          CLOUDFLARE_API_TOKEN: 'cf-tok-c',
+        },
+        replaceUnreadableCredentials: true,
+      });
+      expect(confirmedPublicReplace.status).toBe(200);
+      expect(getAiConfigRevision(db)).toBeGreaterThan(revBeforePublicReplace);
+      expect(
+        db
+          .prepare(
+            "SELECT COUNT(*) FROM app_settings WHERE key = 'ai_prompt_snapshots' OR key LIKE 'ai_prompt_snapshots:delta:%'",
+          )
+          .pluck()
+          .get(),
+      ).toBe(0);
+      expect(
+        db
+          .prepare('SELECT value FROM app_settings WHERE key = ?')
+          .pluck()
+          .get(AI_SECRET_KEY_FINGERPRINT_SETTING),
+      ).toBe(expectedFpC);
+      expect(verifySingleSecretProviderRows(secretC)).toBe(1);
+
+      const cfRow = db
+        .prepare(
+          "SELECT api_key_encrypted, api_key_nonce FROM provider_configs WHERE provider_id = 'cloudflare-workers-ai'",
+        )
+        .get() as { api_key_encrypted: string; api_key_nonce: string };
+      expect(
+        decryptProviderCredentials(
+          cfRow.api_key_encrypted,
+          cfRow.api_key_nonce,
+        ),
+      ).toEqual({
+        CLOUDFLARE_ACCOUNT_ID: 'cf-acc-c',
+        CLOUDFLARE_API_TOKEN: 'cf-tok-c',
+      });
+
+      const getAfterPublicReplace = await (await get()).json();
+      expect(getAfterPublicReplace.hasUnreadableCredentials).toBe(false);
+      expect(getAfterPublicReplace.unreadableProviderIds).toEqual([]);
+      expect(getAfterPublicReplace.aiConfigured).toBe(true);
+      expect(getAfterPublicReplace.configs[0]).toMatchObject({
+        provider_id: 'cloudflare-workers-ai',
+        has_api_key: true,
+        credentials_unreadable: false,
+      });
+    } finally {
+      if (previousSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = previousSecret;
+    }
+  });
 });

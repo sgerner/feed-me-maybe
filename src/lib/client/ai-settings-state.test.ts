@@ -299,5 +299,22 @@ describe('AI settings provider transitions', () => {
       customBaseUrl: 'http://localhost:11434/v1',
       confirmCustomBaseUrl: true,
     });
+
+    const replacePayload = buildSaveAiConfigPayload({
+      selectedProviderId: 'openrouter',
+      effectiveModelId: 'openrouter/auto',
+      envConfig: { OPENROUTER_API_KEY: 'sk-or-new' },
+      customBaseUrl: '',
+      customBaseUrlEdited: false,
+      savedProviderId: 'openrouter',
+      replaceUnreadableCredentials: true,
+    });
+    expect(replacePayload).toEqual({
+      providerId: 'openrouter',
+      modelId: 'openrouter/auto',
+      config: { OPENROUTER_API_KEY: 'sk-or-new' },
+      customBaseUrl: '',
+      replaceUnreadableCredentials: true,
+    });
   });
 });
