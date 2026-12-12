@@ -16,6 +16,7 @@ import {
 } from '#lib/server/ai/client.ts';
 import { ProviderHttpError } from '#lib/server/ai/provider-error.ts';
 import {
+  AI_DIGEST_COOLDOWN_TYPE,
   AI_PROCESS_JOB_TYPE,
   getProviderCooldown,
   MAX_RETRY_DELAY_MS,
@@ -82,6 +83,16 @@ export type CalmDailyBriefing = SharedCalmDailyBriefing<FeedArticleRow>;
 export type WeeklyDigestResult = SharedWeeklyDigestResult<FeedArticleRow> & {
   clusters: DigestCluster[];
 };
+
+function isDigestAiCooldownActive(
+  db: ReturnType<typeof getDb>,
+  now: number,
+): boolean {
+  return (
+    getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now) > now ||
+    getProviderCooldown(AI_DIGEST_COOLDOWN_TYPE, db, now) > now
+  );
+}
 
 const DIGEST_THEME_ARTICLE_LIMIT = 3;
 
@@ -2504,8 +2515,7 @@ async function buildWeeklyDigestRaw(
     Boolean(digestClient) &&
     corpus.length > 0 &&
     getAiConfigRevision(db) === startedRevision;
-  const cooldownActive =
-    canAttemptAi && getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now) > now;
+  const cooldownActive = canAttemptAi && isDigestAiCooldownActive(db, now);
 
   const applyDigestBackoffCooldown = () => {
     if (
@@ -2514,7 +2524,7 @@ async function buildWeeklyDigestRaw(
         isAiConfigRevisionCurrent(getDb(), expectedConfigRevision))
     ) {
       setProviderCooldown(
-        AI_PROCESS_JOB_TYPE,
+        AI_DIGEST_COOLDOWN_TYPE,
         Math.min(now + DIGEST_TRUNCATION_COOLDOWN_MS, now + MAX_RETRY_DELAY_MS),
         now,
       );
@@ -3713,7 +3723,7 @@ export async function getWeeklyDigestArticles(
       allowAiSynthesis &&
       getAiConfigRevision(db) === startedRevision
     ) {
-      if (getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now) > now) {
+      if (isDigestAiCooldownActive(db, now)) {
         skippedDueToCooldown = true;
       } else {
         try {

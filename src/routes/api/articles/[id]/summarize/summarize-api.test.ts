@@ -931,4 +931,32 @@ describe('POST /api/articles/[id]/summarize', () => {
       true,
     );
   });
+
+  it('calls the AI provider and returns HTTP 200 during an active provider_cooldown_ai_digest window', async () => {
+    await seedProviderAndArticle({ aiEnabled: 'true' });
+    const { AI_DIGEST_COOLDOWN_TYPE, setProviderCooldown } =
+      await import('#lib/server/feed/job-queue.ts');
+    const { POST } = await import('./+server');
+
+    const now = Date.now();
+    setProviderCooldown(AI_DIGEST_COOLDOWN_TYPE, now + 15 * 60 * 1000, now);
+
+    const fetchMock = mockAnalysisResponse(
+      'Manual summary succeeds during digest backoff.',
+    );
+    const res = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-1' },
+      request: new Request('http://localhost/api/articles/art-1/summarize', {
+        method: 'POST',
+      }),
+      url: new URL('http://localhost/api/articles/art-1/summarize'),
+    } as never);
+
+    expect(res.status).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(((await res.json()) as { ai_summary?: string }).ai_summary).toBe(
+      'Manual summary succeeds during digest backoff.',
+    );
+  });
 });

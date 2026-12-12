@@ -94,6 +94,7 @@ import { broadcast } from '#lib/server/realtime.ts';
 export const FEED_FETCH_JOB_TYPE = 'feed_fetch';
 export const ARTICLE_CRAWL_JOB_TYPE = 'article_crawl';
 export const AI_PROCESS_JOB_TYPE = 'ai_process';
+export const AI_DIGEST_COOLDOWN_TYPE = 'ai_digest';
 export const JEV_PROCESS_JOB_TYPE = 'jev_process';
 export const WEBHOOK_DELIVER_JOB_TYPE = 'webhook_deliver';
 
@@ -435,7 +436,11 @@ type ArticleVisibility = {
 };
 
 function isAiCooldownJobType(type: string): boolean {
-  return type === AI_PROCESS_JOB_TYPE || type === JEV_PROCESS_JOB_TYPE;
+  return (
+    type === AI_PROCESS_JOB_TYPE ||
+    type === AI_DIGEST_COOLDOWN_TYPE ||
+    type === JEV_PROCESS_JOB_TYPE
+  );
 }
 
 function capAiTimestamp(

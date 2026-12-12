@@ -15924,4 +15924,67 @@ describe('feed job queue', () => {
       }
     }
   });
+
+  it('caps provider_cooldown_ai_digest at MAX_RETRY_DELAY_MS without blocking ai_process backfill, scheduling, or claiming', async () => {
+    const {
+      AI_DIGEST_COOLDOWN_TYPE,
+      AI_PROCESS_JOB_TYPE,
+      MAX_RETRY_DELAY_MS,
+      claimNextJob,
+      enqueueAiBackfill,
+      getNextQueuedJobAt,
+      getProviderCooldown,
+      setProviderCooldown,
+    } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = 1_795_400_000_000;
+    const year2083 = 3_590_751_278_000;
+
+    // 1. setProviderCooldown and getProviderCooldown enforce MAX_RETRY_DELAY_MS on AI_DIGEST_COOLDOWN_TYPE
+    setProviderCooldown(AI_DIGEST_COOLDOWN_TYPE, year2083, now);
+    expect(getProviderCooldown(AI_DIGEST_COOLDOWN_TYPE, db, now)).toBe(
+      now + MAX_RETRY_DELAY_MS,
+    );
+
+    db.prepare(
+      `INSERT INTO app_settings (key, value, updated_at)
+       VALUES ('provider_cooldown_ai_digest', ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    ).run(String(year2083), now);
+    expect(getProviderCooldown(AI_DIGEST_COOLDOWN_TYPE, db, now)).toBe(
+      now + MAX_RETRY_DELAY_MS,
+    );
+
+    // 2. Active 15-minute digest cooldown does not block enqueueAiBackfill, getNextQueuedJobAt, or claimNextJob for ai_process
+    db.prepare(
+      "DELETE FROM app_settings WHERE key LIKE 'provider_cooldown_%'",
+    ).run();
+    setProviderCooldown(AI_DIGEST_COOLDOWN_TYPE, now + 15 * 60 * 1000, now);
+    expect(getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now)).toBe(0);
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES ('digest-iso-feed', 'https://digest-iso.example/rss', 'Digest Iso Feed', 1, ?, ?)`,
+    ).run(now, now);
+    db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, summary, content, read, published_at, fetched_at, created_at, updated_at)
+       VALUES ('digest-iso-art', 'digest-iso-feed', 'https://digest-iso.example/1', 'Iso Article', 'Summary', '<p>Long enough body content for background AI enrichment.</p>', 0, ?, ?, ?, ?)`,
+    ).run(now - 1_000, now - 1_000, now, now);
+
+    expect(enqueueAiBackfill({ now, limit: 5 })).toBe(1);
+    expect(getNextQueuedJobAt(now)).toBe(now);
+
+    const claimed = claimNextJob(now, {
+      allowFeed: false,
+      allowCrawl: false,
+      allowJev: false,
+      allowWebhook: false,
+      allowAi: true,
+    });
+    expect(claimed).not.toBeNull();
+    expect(claimed?.type).toBe(AI_PROCESS_JOB_TYPE);
+    expect(claimed?.payload).toMatchObject({ articleId: 'digest-iso-art' });
+  });
 });
