@@ -670,7 +670,7 @@ export const POST: RequestHandler = async ({ locals, request }) => {
        ),
        ${postUnreadDiversityCte}
        SELECT a.id, a.feed_id, a.url, a.external_url, a.comments_url, a.title, a.author,
-              substr(COALESCE(a.summary, ''), 1, ${MAX_SUMMARY_CHARS}) AS summary,
+              substr(COALESCE(NULLIF(TRIM(am.summary), ''), a.summary, ''), 1, ${MAX_SUMMARY_CHARS}) AS summary,
               CASE WHEN length(a.content) <= ? THEN a.content END AS content,
               a.body_origin,
               a.image_url, a.categories, a.published_at, a.fetched_at,
@@ -680,6 +680,8 @@ export const POST: RequestHandler = async ({ locals, request }) => {
               CASE WHEN ${buildPureHideOnOpenWhereClause('a')} THEN 1 ELSE 0 END AS hide_on_open,
               CASE WHEN a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1 THEN COALESCE(a.hidden_at, a.rejected_at, a.fetched_at) ELSE NULL END AS state_changed_at,
               a.heuristic_score, a.combined_score,
+              a.reading_progress_ratio, a.reading_checkpoint_heading_id,
+              a.reading_checkpoint_heading_text, a.reading_checkpoint_updated_at,
               (${scoreExpr}) AS offline_base_rank_score,
               CASE
                 WHEN r.id IS NOT NULL THEN ${diversifiedScoreExpression('r')}
@@ -706,6 +708,7 @@ export const POST: RequestHandler = async ({ locals, request }) => {
               ) AS crawl_status
        FROM articles a
        JOIN feeds f ON f.id = a.feed_id
+       LEFT JOIN article_ai_metadata am ON am.article_id = a.id AND am.analysis_status = 'ready'
        LEFT JOIN ranked_article_ids r ON r.id = a.id
        WHERE a.id IN (SELECT id FROM requested_ids)`,
     )

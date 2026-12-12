@@ -36,7 +36,7 @@ export function advanceAiConfigRevision(
     ).run(AI_CONFIG_REVISION_SETTING, now);
 
     db.prepare(
-      "DELETE FROM app_settings WHERE key = 'provider_cooldown_ai_process'",
+      "DELETE FROM app_settings WHERE key IN ('provider_cooldown_ai_process', 'provider_cooldown_ai_digest')",
     ).run();
 
     db.prepare(

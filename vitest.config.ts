@@ -120,6 +120,7 @@ export const SERIAL_TIMING_TESTS = [
   'src/lib/components/RedditComments.test.ts',
   'src/lib/server/archive.test.ts',
   'src/lib/server/feed/fetcher.test.ts',
+  'src/lib/server/feed/job-queue.test.ts',
   'src/lib/server/feed/resume.test.ts',
   'src/lib/server/normalization.test.ts',
   'src/lib/server/preferences.test.ts',

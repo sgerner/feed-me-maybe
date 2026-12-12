@@ -186,6 +186,7 @@ describe('settings status page load', () => {
 
     const result = await load(eventWithSession('user-session'));
     expect(result).toMatchObject({
+      aiCooldownUntil: null,
       jev: {
         cooldownUntil: futureCooldown,
         oldestQueuedJobAt: 42_000,
@@ -199,6 +200,38 @@ describe('settings status page load', () => {
       },
       oldestQueuedJobAt: 42_000,
     });
+  });
+
+  it('returns aiCooldownUntil null when only provider_cooldown_ai_digest is active', async () => {
+    const futureCooldown = Date.now() + 15 * 60 * 1000;
+    mockGetDb.mockReturnValue({
+      prepare: vi.fn((sql: string) => ({
+        get: vi.fn((param?: string) => {
+          if (
+            sql.includes('app_settings') &&
+            param === 'provider_cooldown_ai_digest'
+          ) {
+            return { due: futureCooldown };
+          }
+          if (sql.includes('FROM feeds')) return { c: 1 };
+          if (sql.includes('COUNT(jev_score)')) {
+            return { total: 1, scored: 1, missing: 0 };
+          }
+          if (sql.includes('FROM articles')) return { c: 1 };
+          if (sql.includes('MIN(created_at)')) return { oldest: null };
+          if (sql.includes("status = 'queued'")) return { c: 0 };
+          return undefined;
+        }),
+        all: vi.fn(() => []),
+      })),
+    });
+    mockIsJevConfigured.mockReturnValue(false);
+    mockIsRankingProviderConfigured.mockReturnValue(false);
+    mockIsSubqConfigured.mockReturnValue(false);
+    mockGetRankingProvider.mockReturnValue('heuristic');
+
+    const result = await load(eventWithSession('user-session'));
+    expect(result).toMatchObject({ aiCooldownUntil: null });
   });
 
   it('isolates jev.oldestQueuedJobAt from queued webhook jobs and exposes webhook delivery counts and active failures', async () => {

@@ -98,6 +98,36 @@ function isOpenRouterEndpoint(providerId: string, baseUrl: string): boolean {
   );
 }
 
+const TOKEN_LIMIT_CONTEXT_OR_RANGE_ERROR_PATTERN =
+  /\b(?:context[_\s]*(?:length|window|size|limit)|(?:reduce|shorten|decrease)\s+(?:the\s+)?(?:length|size|number)|(?:prompt|input|messages?)\s+(?:is\s+too\s+long|too\s+long|tokens?\s+exceed)|(?:exceeds?|exceeded|over|above|greater\s+than|more\s+than)\s+(?:the\s+)?(?:model'?s?\s+)?(?:max(?:imum)?\s+)?(?:context|token|output|completion|allowed|limit)|too\s+(?:many\s+tokens|large|big|high|small|low)|out\s+of\s+range|(?:must|should|has\s+to|needs?\s+to)\s+be\s+(?:at\s+(?:least|most)|between|less\s+than|greater\s+than|(?:<=?|>=?)\s*\d|a\s+positive|an?\s+integer|\d)|(?:less|greater)\s+than(?:\s+or\s+equal\s+to)?\s+\d|(?:cannot|can't|must\s+not|should\s+not)\s+exceed|(?:below|above)\s+(?:the\s+)?(?:min(?:imum)?|max(?:imum)?)|(?:min(?:imum)?|max(?:imum)?)\s+(?:allowed\s+)?(?:value|limit|tokens?|output)|(?:invalid|unsupported|unexpected)\s+value|value(?:\s+\S+)?\s+(?:is\s+)?(?:too|out\s+of|must|should|exceeds|not\s+(?:valid|supported|allowed)))\b/i;
+
+const UNSUPPORTED_TOKEN_LIMIT_PARAM_PATTERN =
+  /\b(?:unsupported|unknown|unrecognized|unrecognised|disallowed|forbidden|unexpected\s+(?:parameter|field|argument|keyword|property|key|option)|was\s+unexpected|extra\s+inputs?\s+are\s+not\s+permitted|additional\s+properties\s+are\s+not\s+allowed|not\s+(?:a\s+)?(?:supported|recognized|recognised|known|allowed|permitted|valid\s+(?:parameter|field|argument|option|property)))\b/i;
+
+const USE_MAX_TOKENS_PATTERN =
+  /\b(?:use|prefer|specify|pass|replace(?:\s+with)?|switch(?:\s+to)?)\s+['"`]?max_tokens\b|\bmax_tokens\b[^.\n]*\binstead\b/i;
+
+const USE_MAX_COMPLETION_TOKENS_PATTERN =
+  /\b(?:use|prefer|specify|pass|replace(?:\s+with)?|switch(?:\s+to)?)\s+['"`]?max_completion_tokens\b|\bmax_completion_tokens\b[^.\n]*\binstead\b/i;
+
+function isUnsupportedTokenLimitParamError(
+  message: string,
+  sentParam: 'max_tokens' | 'max_completion_tokens',
+): boolean {
+  const sentParamPattern =
+    sentParam === 'max_completion_tokens'
+      ? /\bmax_completion_tokens\b/i
+      : /\bmax_tokens\b/i;
+  if (!sentParamPattern.test(message)) return false;
+  if (TOKEN_LIMIT_CONTEXT_OR_RANGE_ERROR_PATTERN.test(message)) return false;
+  if (UNSUPPORTED_TOKEN_LIMIT_PARAM_PATTERN.test(message)) return true;
+  const alternateParamPattern =
+    sentParam === 'max_completion_tokens'
+      ? USE_MAX_TOKENS_PATTERN
+      : USE_MAX_COMPLETION_TOKENS_PATTERN;
+  return alternateParamPattern.test(message);
+}
+
 function detectParameterFallback(
   error: ProviderHttpError,
   requestBody: Record<string, unknown>,
@@ -118,13 +148,13 @@ function detectParameterFallback(
   if (
     canSwitchTokenLimitParam &&
     'max_completion_tokens' in requestBody &&
-    /\bmax_completion_tokens\b/i.test(message)
+    isUnsupportedTokenLimitParamError(message, 'max_completion_tokens')
   ) {
     patch.useMaxTokens = true;
   } else if (
     canSwitchTokenLimitParam &&
     'max_tokens' in requestBody &&
-    /\bmax_tokens\b/i.test(message)
+    isUnsupportedTokenLimitParamError(message, 'max_tokens')
   ) {
     patch.useMaxCompletionTokens = true;
   }
@@ -673,6 +703,7 @@ export function createAiClient(config: AiClientConfig) {
     let data: ChatCompletionEnvelope;
     try {
       let currentOverride: CapabilityFallbackOverride = { ...cachedOverride };
+      let hasPendingOverride = false;
       for (let attempt = 0; ; attempt += 1) {
         const requestBody = buildRequestBody(
           systemPrompt,
@@ -683,6 +714,9 @@ export function createAiClient(config: AiClientConfig) {
         );
         try {
           data = await sendAttempt(requestBody);
+          if (hasPendingOverride) {
+            setCapabilityFallbackOverride(capabilityCacheKey, currentOverride);
+          }
           break;
         } catch (error) {
           if (
@@ -712,7 +746,7 @@ export function createAiClient(config: AiClientConfig) {
             ...currentOverride,
             ...fallbackPatch,
           };
-          setCapabilityFallbackOverride(capabilityCacheKey, currentOverride);
+          hasPendingOverride = true;
         }
       }
     } finally {
