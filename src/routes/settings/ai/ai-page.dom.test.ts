@@ -1401,4 +1401,254 @@ describe('AI settings model search combobox and listbox accessibility', () => {
     expect(items[2].querySelector('a')).toBeNull();
     expect(items[2].textContent).toContain('Orphaned failure entry');
   });
+
+  it('suppresses missing-credentials banners when hasUnreadableCredentials is true and requires inline confirmation before sending replaceUnreadableCredentials: true', async () => {
+    const postedBodies: Array<Record<string, unknown>> = [];
+    const { target } = await mountAiSettingsPage(createProvidersFixture(), {
+      configResponse: {
+        aiEnabled: true,
+        aiConfigured: false,
+        hasUnreadableCredentials: true,
+        unreadableProviderIds: ['anthropic'],
+        configs: [
+          {
+            id: 'cfg-anthropic',
+            provider_id: 'anthropic',
+            model_id: 'claude-3-5-sonnet',
+            custom_base_url: null,
+            enabled: 1,
+            has_api_key: false,
+            credentials_unreadable: true,
+            model_available: true,
+          },
+        ],
+        savedProviders: [
+          {
+            id: 'cfg-anthropic',
+            provider_id: 'anthropic',
+            model_id: 'claude-3-5-sonnet',
+            custom_base_url: null,
+            enabled: 1,
+            has_api_key: false,
+            credentials_unreadable: true,
+          },
+        ],
+      },
+      onPostConfig: (body) => {
+        postedBodies.push(body);
+        if (body.replaceUnreadableCredentials === true) {
+          return {
+            aiEnabled: true,
+            aiConfigured: true,
+            hasUnreadableCredentials: false,
+            unreadableProviderIds: [],
+            configs: [
+              {
+                id: 'cfg-anthropic-new',
+                provider_id: 'anthropic',
+                model_id: 'claude-3-5-sonnet',
+                custom_base_url: null,
+                enabled: 1,
+                has_api_key: true,
+                credentials_unreadable: false,
+                model_available: true,
+              },
+            ],
+            savedProviders: [
+              {
+                id: 'cfg-anthropic-new',
+                provider_id: 'anthropic',
+                model_id: 'claude-3-5-sonnet',
+                custom_base_url: null,
+                enabled: 1,
+                has_api_key: true,
+                credentials_unreadable: false,
+              },
+            ],
+          };
+        }
+        return undefined;
+      },
+    });
+
+    const alert = target.querySelector(
+      '#ai-unreadable-credentials-alert',
+    ) as HTMLElement | null;
+    expect(alert).not.toBeNull();
+    expect(alert!.getAttribute('role')).toBe('alert');
+    expect(alert!.textContent).toContain('Saved AI credentials are unreadable');
+    expect(alert!.textContent).toContain('anthropic');
+    expect(alert!.textContent).toContain('Clear saved AI settings');
+    expect(alert!.textContent).toContain('Replace & save new key');
+    expect(target.textContent).not.toContain(
+      'The saved provider configuration needs credentials.',
+    );
+    expect(target.textContent).not.toContain('No AI provider is configured.');
+
+    // Enter a new key
+    const keyInput = target.querySelector(
+      '#ai-credential-env-0',
+    ) as HTMLInputElement | null;
+    expect(keyInput).not.toBeNull();
+    keyInput!.value = 'sk-ant-new-key';
+    keyInput!.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+
+    // Primary save button label reflects replace mode and opens inline confirmation without posting
+    const saveButton = Array.from(target.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Replace & Save Configuration',
+    ) as HTMLButtonElement | undefined;
+    expect(saveButton).toBeDefined();
+
+    saveButton!.dispatchEvent(new Event('click', { bubbles: true }));
+    flushSync();
+    expect(postedBodies).toHaveLength(0);
+
+    const confirmRegion = target.querySelector(
+      '[role="region"][aria-label="Confirm replacing unreadable AI credentials"]',
+    ) as HTMLElement | null;
+    expect(confirmRegion).not.toBeNull();
+
+    // Cancel closes the confirmation without posting
+    const cancelBtn = Array.from(
+      confirmRegion!.querySelectorAll('button'),
+    ).find((btn) => btn.textContent?.trim() === 'Cancel') as
+      HTMLButtonElement | undefined;
+    expect(cancelBtn).toBeDefined();
+    cancelBtn!.dispatchEvent(new Event('click', { bubbles: true }));
+    flushSync();
+    expect(
+      target.querySelector(
+        '[role="region"][aria-label="Confirm replacing unreadable AI credentials"]',
+      ),
+    ).toBeNull();
+    expect(postedBodies).toHaveLength(0);
+
+    // Re-open and confirm replace & save
+    saveButton!.dispatchEvent(new Event('click', { bubbles: true }));
+    flushSync();
+    const confirmBtn = Array.from(target.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Confirm replace & save',
+    ) as HTMLButtonElement | undefined;
+    expect(confirmBtn).toBeDefined();
+    confirmBtn!.dispatchEvent(new Event('click', { bubbles: true }));
+    flushSync();
+    await new Promise((resolveTimer) => setTimeout(resolveTimer, 25));
+    flushSync();
+
+    expect(postedBodies).toHaveLength(1);
+    expect(postedBodies[0]).toMatchObject({
+      providerId: 'anthropic',
+      modelId: 'claude-3-5-sonnet',
+      config: { ANTHROPIC_API_KEY: 'sk-ant-new-key' },
+      replaceUnreadableCredentials: true,
+    });
+    expect(target.querySelector('#ai-unreadable-credentials-alert')).toBeNull();
+    const restoredSaveButton = Array.from(
+      target.querySelectorAll('button'),
+    ).find((btn) => btn.textContent?.trim() === 'Save Configuration');
+    expect(restoredSaveButton).toBeDefined();
+  });
+
+  it('shows the unreadable recovery alert for an inactive unreadable provider even when an active loopback provider is configured and supports both Clear and alert-triggered Replace', async () => {
+    const postedBodies: Array<Record<string, unknown>> = [];
+    const { target } = await mountAiSettingsPage(createProvidersFixture(), {
+      configResponse: {
+        aiEnabled: true,
+        aiConfigured: true,
+        hasUnreadableCredentials: true,
+        unreadableProviderIds: ['anthropic'],
+        configs: [
+          {
+            id: 'cfg-custom-loopback',
+            provider_id: 'custom',
+            model_id: 'llama3.2:latest',
+            custom_base_url: 'http://127.0.0.1:11434/v1',
+            enabled: 1,
+            has_api_key: false,
+            credentials_unreadable: false,
+            model_available: true,
+          },
+        ],
+        savedProviders: [
+          {
+            id: 'cfg-custom-loopback',
+            provider_id: 'custom',
+            model_id: 'llama3.2:latest',
+            custom_base_url: 'http://127.0.0.1:11434/v1',
+            enabled: 1,
+            has_api_key: false,
+            credentials_unreadable: false,
+          },
+          {
+            id: 'cfg-anthropic-inactive',
+            provider_id: 'anthropic',
+            model_id: 'claude-3-5-sonnet',
+            custom_base_url: null,
+            enabled: 0,
+            has_api_key: false,
+            credentials_unreadable: true,
+          },
+        ],
+      },
+      onPostConfig: (body) => {
+        postedBodies.push(body);
+        if (body.clear === true) {
+          return {
+            aiEnabled: true,
+            aiConfigured: false,
+            hasUnreadableCredentials: false,
+            unreadableProviderIds: [],
+            configs: [],
+            savedProviders: [],
+          };
+        }
+        return undefined;
+      },
+    });
+
+    const alert = target.querySelector(
+      '#ai-unreadable-credentials-alert',
+    ) as HTMLElement | null;
+    expect(alert).not.toBeNull();
+    expect(alert!.textContent).toContain('anthropic');
+
+    // Clicking Replace & save new key in the alert opens inline confirmation inside the alert
+    const alertReplaceBtn = Array.from(alert!.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Replace & save new key',
+    ) as HTMLButtonElement | undefined;
+    expect(alertReplaceBtn).toBeDefined();
+    alertReplaceBtn!.dispatchEvent(new Event('click', { bubbles: true }));
+    flushSync();
+    expect(
+      alert!.querySelector(
+        '[role="region"][aria-label="Confirm replacing unreadable AI credentials"]',
+      ),
+    ).not.toBeNull();
+
+    // Clicking Clear saved AI settings switches to clear confirmation and posts { clear: true } on confirm
+    const clearBtn = Array.from(alert!.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Clear saved AI settings',
+    ) as HTMLButtonElement | undefined;
+    expect(clearBtn).toBeDefined();
+    clearBtn!.dispatchEvent(new Event('click', { bubbles: true }));
+    flushSync();
+    expect(
+      alert!.querySelector(
+        '[role="region"][aria-label="Confirm replacing unreadable AI credentials"]',
+      ),
+    ).toBeNull();
+
+    const confirmClearBtn = Array.from(target.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Confirm clear',
+    ) as HTMLButtonElement | undefined;
+    expect(confirmClearBtn).toBeDefined();
+    confirmClearBtn!.dispatchEvent(new Event('click', { bubbles: true }));
+    flushSync();
+    await new Promise((resolveTimer) => setTimeout(resolveTimer, 25));
+    flushSync();
+
+    expect(postedBodies).toEqual([{ clear: true }]);
+    expect(target.querySelector('#ai-unreadable-credentials-alert')).toBeNull();
+  });
 });

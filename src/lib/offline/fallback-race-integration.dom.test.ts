@@ -1490,6 +1490,24 @@ describe('#142/#149/#249/#146 stale-fallback race, reconnect, and logout integra
     expect(exitShell).toHaveBeenCalledTimes(1);
     expect(renderedArticleIds()).toEqual([]);
 
+    savedHost.setData({
+      articles: [
+        {
+          id: 'private-saved-1',
+          url: 'https://example.com/private-saved-1',
+          title: 'Late Private Saved',
+          saved: true,
+        },
+      ],
+      page: 1,
+      totalPages: 1,
+      totalArticles: 1,
+      initialHasMore: false,
+      snapshotAt: 1_700_000_500_000,
+    });
+    await settleUi();
+    expect(renderedArticleIds()).toEqual([]);
+
     // Private IndexedDB, private Web Storage, and private image cache cleared; UI prefs and #249 immutable chunk cache preserved!
     expect(await offlineIndexModule.getCachedArticles('admin')).toEqual([]);
     expect(await offlineIndexModule.getCachedDigests('admin')).toEqual([]);

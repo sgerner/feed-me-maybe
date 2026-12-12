@@ -500,6 +500,156 @@ describe('config-validation', () => {
       }
     });
 
+    it('replaceUnreadableCredentials validates boolean type, requires complete credentials for non-loopback or multi-field providers, and allows valid loopback endpoints', async () => {
+      const prevSecret = process.env.APP_SECRET;
+      try {
+        process.env.APP_SECRET = 'a'.repeat(32);
+        const stored = encrypt(
+          JSON.stringify({
+            CLOUDFLARE_ACCOUNT_ID: 'cf-acc-old',
+            CLOUDFLARE_API_TOKEN: 'cf-tok-old',
+          }),
+        );
+        insertProviderRow({
+          id: 'cfg-cf-unreadable',
+          providerId: 'cloudflare-workers-ai',
+          modelId: '@cf/meta/llama-3.1-8b-instruct',
+          encrypted: stored.encrypted,
+          nonce: stored.nonce,
+          enabled: 1,
+        });
+
+        process.env.APP_SECRET = 'b'.repeat(32);
+
+        vi.mocked(getProvider).mockImplementation(async (id: string) => {
+          if (id === 'cloudflare-workers-ai') {
+            return {
+              id,
+              name: 'Cloudflare Workers AI',
+              baseUrl: 'https://api.cloudflare.com/client/v4',
+              requiredEnvVars: [
+                'CLOUDFLARE_ACCOUNT_ID',
+                'CLOUDFLARE_API_TOKEN',
+              ],
+              models: [
+                {
+                  id: '@cf/meta/llama-3.1-8b-instruct',
+                  name: 'Llama 3.1 8B',
+                  contextWindow: 32_000,
+                  inputPrice: 0,
+                  outputPrice: 0,
+                },
+              ],
+            };
+          }
+          return defaultGetProvider(id);
+        });
+
+        // Non-boolean replaceUnreadableCredentials -> 400
+        const badType = await resolveValidatedAiConfigRequest(
+          {
+            providerId: 'openai',
+            modelId: 'gpt-4o-mini',
+            replaceUnreadableCredentials: 'yes',
+          },
+          { unreadableCredentialsPolicy: 'all_rows', db: testDb.db },
+        );
+        expect(badType).toEqual({
+          ok: false,
+          status: 400,
+          error: 'Invalid AI configuration',
+        });
+
+        // Explicit false still returns 409
+        const explicitFalse = await resolveValidatedAiConfigRequest(
+          {
+            providerId: 'openai',
+            modelId: 'gpt-4o-mini',
+            config: { OPENAI_API_KEY: 'sk-new' },
+            replaceUnreadableCredentials: false,
+          },
+          { unreadableCredentialsPolicy: 'all_rows', db: testDb.db },
+        );
+        expect(explicitFalse).toEqual({
+          ok: false,
+          status: 409,
+          error: UNREADABLE_AI_CREDENTIALS_ERROR,
+        });
+
+        // Partial multi-field replacement (missing CLOUDFLARE_ACCOUNT_ID) -> 400
+        const missingAccountId = await resolveValidatedAiConfigRequest(
+          {
+            providerId: 'cloudflare-workers-ai',
+            modelId: '@cf/meta/llama-3.1-8b-instruct',
+            config: { CLOUDFLARE_API_TOKEN: 'cf-tok-new' },
+            replaceUnreadableCredentials: true,
+          },
+          { unreadableCredentialsPolicy: 'all_rows', db: testDb.db },
+        );
+        expect(missingAccountId.ok).toBe(false);
+        if (!missingAccountId.ok) {
+          expect(missingAccountId.status).toBe(400);
+          expect(missingAccountId.error).toContain('CLOUDFLARE_ACCOUNT_ID');
+        }
+
+        // Non-loopback replacement without any credential -> 400
+        const missingKey = await resolveValidatedAiConfigRequest(
+          {
+            providerId: 'openai',
+            modelId: 'gpt-4o-mini',
+            config: {},
+            replaceUnreadableCredentials: true,
+          },
+          { unreadableCredentialsPolicy: 'all_rows', db: testDb.db },
+        );
+        expect(missingKey.ok).toBe(false);
+        if (!missingKey.ok) {
+          expect(missingKey.status).toBe(400);
+        }
+
+        // Complete multi-field replacement -> ok
+        const completeCloudflare = await resolveValidatedAiConfigRequest(
+          {
+            providerId: 'cloudflare-workers-ai',
+            modelId: '@cf/meta/llama-3.1-8b-instruct',
+            config: {
+              CLOUDFLARE_ACCOUNT_ID: 'cf-acc-new',
+              CLOUDFLARE_API_TOKEN: 'cf-tok-new',
+            },
+            replaceUnreadableCredentials: true,
+          },
+          { unreadableCredentialsPolicy: 'all_rows', db: testDb.db },
+        );
+        expect(completeCloudflare.ok).toBe(true);
+        if (completeCloudflare.ok) {
+          expect(completeCloudflare.replaceUnreadableCredentials).toBe(true);
+        }
+
+        // Valid loopback replacement with empty config -> ok
+        const loopbackReplace = await resolveValidatedAiConfigRequest(
+          {
+            providerId: 'custom',
+            modelId: 'llama3.2:latest',
+            customBaseUrl: 'http://127.0.0.1:11434/v1',
+            confirmCustomBaseUrl: true,
+            config: {},
+            replaceUnreadableCredentials: true,
+          },
+          { unreadableCredentialsPolicy: 'all_rows', db: testDb.db },
+        );
+        expect(loopbackReplace.ok).toBe(true);
+        if (loopbackReplace.ok) {
+          expect(loopbackReplace.replaceUnreadableCredentials).toBe(true);
+          expect(loopbackReplace.validatedBaseUrl).toBe(
+            'http://127.0.0.1:11434/v1',
+          );
+        }
+      } finally {
+        if (prevSecret === undefined) delete process.env.APP_SECRET;
+        else process.env.APP_SECRET = prevSecret;
+      }
+    });
+
     it('target_without_incoming_credential returns 409 for unreadable target without incoming key, but allows probing with a new key or unrelated unreadable row', async () => {
       const prevSecret = process.env.APP_SECRET;
       try {
