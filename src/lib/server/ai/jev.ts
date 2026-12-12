@@ -745,27 +745,31 @@ async function scoreArticleWithJevInternal(
       : null;
   } catch (error) {
     const message = truncateError(error, [apiKey]);
-    const recordError = db
+    const suppressError = db
       .transaction(() => {
         const currentRevision = getRankingFeedbackRevision();
         const currentProvider = getRankingProviderSnapshot();
         if (
-          analysisChanged() ||
-          articleSnapshotChanged() ||
-          currentRevision !== profileRevision ||
           currentProvider.provider !== providerSnapshot.provider ||
-          currentProvider.revision !== providerSnapshot.revision
+          currentProvider.revision !== providerSnapshot.revision ||
+          !isRankingProviderConfigured(currentProvider.provider)
         ) {
           markArticleForRankingRefresh(articleId, currentRevision);
-          return false;
+          return true;
         }
-        db.prepare(
-          'UPDATE articles SET jev_processed_at = ?, jev_error = ? WHERE id = ?',
-        ).run(Date.now(), message, articleId);
-        return true;
+        if (
+          !analysisChanged() &&
+          !articleSnapshotChanged() &&
+          currentRevision === profileRevision
+        ) {
+          db.prepare(
+            'UPDATE articles SET jev_processed_at = ?, jev_error = ? WHERE id = ?',
+          ).run(Date.now(), message, articleId);
+        }
+        return false;
       })
       .immediate();
-    if (!recordError) return null;
+    if (suppressError) return null;
     throw new Error(
       `${providerSnapshot.provider === 'jev' ? 'Jev' : 'SubQ'} scoring failed for ${articleId}: ${message}`,
       { cause: error },

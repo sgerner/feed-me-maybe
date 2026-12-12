@@ -2271,4 +2271,420 @@ describe('selected ranking provider', () => {
       /untrusted article data/i,
     );
   });
+
+  it('sets provider_cooldown_jev_process and pauses sibling jobs on HTTP 429 (Retry-After: 180) during concurrent ranking_feedback_revision bump or mid-flight hide', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const {
+      JEV_PROCESS_JOB_TYPE,
+      enqueueJevProcess,
+      getProviderCooldown,
+      runDueJobs,
+    } = await import('#lib/server/feed/job-queue.ts');
+    const db = getDb();
+    const fixedNow = 1_760_100_000_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(fixedNow);
+
+    try {
+      await insertArticle('stale-429-primary');
+      await insertArticle('stale-429-sibling');
+
+      const primaryJob = enqueueJevProcess('stale-429-primary', {
+        now: fixedNow,
+      });
+      const siblingJob = enqueueJevProcess('stale-429-sibling', {
+        now: fixedNow + 1,
+      });
+      expect(primaryJob).not.toBeNull();
+      expect(siblingJob).not.toBeNull();
+
+      let resolveFetch!: (response: Response) => void;
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveFetch = resolve;
+          }),
+      );
+
+      const pendingRun = runDueJobs({
+        now: fixedNow,
+        types: [JEV_PROCESS_JOB_TYPE],
+        maxJobs: 1,
+      });
+      await vi.waitFor(() => expect(resolveFetch).toBeTypeOf('function'));
+
+      // Concurrent reader activity bumps ranking_feedback_revision mid-flight.
+      db.prepare(
+        `INSERT INTO app_settings (key, value, updated_at)
+         VALUES ('ranking_feedback_revision', '1', ?)
+         ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at`,
+      ).run(fixedNow);
+
+      resolveFetch(
+        new Response(JSON.stringify({ error: { message: 'Rate limited' } }), {
+          status: 429,
+          headers: {
+            'content-type': 'application/json',
+            'retry-after': '180',
+          },
+        }),
+      );
+      await pendingRun;
+
+      expect(getProviderCooldown(JEV_PROCESS_JOB_TYPE, db, fixedNow)).toBe(
+        fixedNow + 180_000,
+      );
+      const primaryJobRow = db
+        .prepare('SELECT status, attempts, scheduled_at FROM jobs WHERE id = ?')
+        .get(primaryJob!.id) as {
+        status: string;
+        attempts: number;
+        scheduled_at: number | null;
+      };
+      expect(primaryJobRow).toEqual({
+        status: 'queued',
+        attempts: 1,
+        scheduled_at: fixedNow + 180_000,
+      });
+      expect(
+        db
+          .prepare(
+            'SELECT jev_score, jev_error, jev_processed_at FROM articles WHERE id = ?',
+          )
+          .get('stale-429-primary'),
+      ).toEqual({ jev_score: null, jev_error: '', jev_processed_at: null });
+      expect(
+        db
+          .prepare(
+            'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
+          )
+          .get('stale-429-primary'),
+      ).toBeUndefined();
+
+      // Sibling job must wait while provider_cooldown_jev_process is active.
+      await runDueJobs({
+        now: fixedNow + 60_000,
+        types: [JEV_PROCESS_JOB_TYPE],
+      });
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(
+        db.prepare('SELECT status FROM jobs WHERE id = ?').get(siblingJob!.id),
+      ).toEqual({ status: 'queued' });
+
+      // Same-provider HTTP 429 when article is hidden mid-flight also sets cooldown without writing jev_error.
+      db.prepare(
+        "DELETE FROM app_settings WHERE key = 'provider_cooldown_jev_process'",
+      ).run();
+      await insertArticle('hidden-429-article');
+      const hiddenJob = enqueueJevProcess('hidden-429-article', {
+        now: fixedNow + 200_000,
+      });
+      expect(hiddenJob).not.toBeNull();
+      nowSpy.mockReturnValue(fixedNow + 200_000);
+
+      let resolveHiddenFetch!: (response: Response) => void;
+      fetchSpy.mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveHiddenFetch = resolve;
+          }),
+      );
+      // Pause sibling so hidden-429-article is claimed next.
+      db.prepare('UPDATE jobs SET scheduled_at = ? WHERE id IN (?, ?)').run(
+        fixedNow + 500_000,
+        primaryJob!.id,
+        siblingJob!.id,
+      );
+      const pendingHiddenRun = runDueJobs({
+        now: fixedNow + 200_000,
+        types: [JEV_PROCESS_JOB_TYPE],
+        maxJobs: 1,
+      });
+      await vi.waitFor(() => expect(resolveHiddenFetch).toBeTypeOf('function'));
+      db.prepare('UPDATE articles SET hidden = 1 WHERE id = ?').run(
+        'hidden-429-article',
+      );
+      resolveHiddenFetch(
+        new Response(JSON.stringify({ error: { message: 'Rate limited' } }), {
+          status: 429,
+          headers: {
+            'content-type': 'application/json',
+            'retry-after': '180',
+          },
+        }),
+      );
+      await pendingHiddenRun;
+
+      expect(
+        getProviderCooldown(JEV_PROCESS_JOB_TYPE, db, fixedNow + 200_000),
+      ).toBe(fixedNow + 380_000);
+      expect(
+        db
+          .prepare(
+            'SELECT jev_error, jev_processed_at FROM articles WHERE id = ?',
+          )
+          .get('hidden-429-article'),
+      ).toEqual({ jev_error: '', jev_processed_at: null });
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('fails permanently on HTTP 401 during concurrent ranking_feedback_revision bump without re-queueing unscored articles or writing stale jev_error', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const {
+      JEV_PROCESS_JOB_TYPE,
+      enqueueJevProcess,
+      getProviderCooldown,
+      runDueJobs,
+    } = await import('#lib/server/feed/job-queue.ts');
+    const db = getDb();
+    const fixedNow = 1_760_200_000_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(fixedNow);
+
+    try {
+      await insertArticle('stale-401-primary');
+      await insertArticle('stale-401-sibling');
+
+      const primaryJob = enqueueJevProcess('stale-401-primary', {
+        now: fixedNow,
+      });
+      const siblingJob = enqueueJevProcess('stale-401-sibling', {
+        now: fixedNow + 1,
+      });
+      expect(primaryJob).not.toBeNull();
+      expect(siblingJob).not.toBeNull();
+
+      let resolveFetch!: (response: Response) => void;
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveFetch = resolve;
+          }),
+      );
+
+      const pendingRun = runDueJobs({
+        now: fixedNow,
+        types: [JEV_PROCESS_JOB_TYPE],
+        maxJobs: 1,
+      });
+      await vi.waitFor(() => expect(resolveFetch).toBeTypeOf('function'));
+
+      db.prepare(
+        `INSERT INTO app_settings (key, value, updated_at)
+         VALUES ('ranking_feedback_revision', '1', ?)
+         ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at`,
+      ).run(fixedNow);
+
+      resolveFetch(
+        new Response(JSON.stringify({ error: { message: 'Unauthorized' } }), {
+          status: 401,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+      await pendingRun;
+
+      expect(getProviderCooldown(JEV_PROCESS_JOB_TYPE, db, fixedNow)).toBe(
+        fixedNow + 60_000,
+      );
+      expect(
+        db
+          .prepare('SELECT status, attempts FROM jobs WHERE id = ?')
+          .get(primaryJob!.id),
+      ).toEqual({ status: 'failed', attempts: 1 });
+      expect(
+        db
+          .prepare(
+            'SELECT jev_score, jev_error, jev_processed_at FROM articles WHERE id = ?',
+          )
+          .get('stale-401-primary'),
+      ).toEqual({ jev_score: null, jev_error: '', jev_processed_at: null });
+      expect(
+        db
+          .prepare(
+            'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
+          )
+          .get('stale-401-primary'),
+      ).toBeUndefined();
+
+      // Sibling job waits during cooldown.
+      await runDueJobs({
+        now: fixedNow + 30_000,
+        types: [JEV_PROCESS_JOB_TYPE],
+      });
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(
+        db.prepare('SELECT status FROM jobs WHERE id = ?').get(siblingJob!.id),
+      ).toEqual({ status: 'queued' });
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('suppresses old-provider errors on mid-flight provider switch or unconfiguration without setting provider_cooldown_jev_process', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applySettingsMutation } = await import('#lib/server/settings.ts');
+    const {
+      JEV_PROCESS_JOB_TYPE,
+      enqueueJevProcess,
+      getProviderCooldown,
+      runDueJobs,
+    } = await import('#lib/server/feed/job-queue.ts');
+    const db = getDb();
+    const fixedNow = 1_760_300_000_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(fixedNow);
+
+    try {
+      // 1. Provider switch (jev -> subq) suppresses old-provider HTTP 429.
+      await insertArticle('switch-suppress-429');
+      const switchJob = enqueueJevProcess('switch-suppress-429', {
+        now: fixedNow,
+      });
+      expect(switchJob).not.toBeNull();
+
+      let resolveSwitchFetch!: (response: Response) => void;
+      vi.spyOn(globalThis, 'fetch').mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveSwitchFetch = resolve;
+          }),
+      );
+
+      const pendingSwitch = runDueJobs({
+        now: fixedNow,
+        types: [JEV_PROCESS_JOB_TYPE],
+        jobId: switchJob!.id,
+        maxJobs: 1,
+      });
+      await vi.waitFor(() => expect(resolveSwitchFetch).toBeTypeOf('function'));
+      expect(applySettingsMutation('ranking_provider', 'subq').changed).toBe(
+        true,
+      );
+      resolveSwitchFetch(
+        new Response(JSON.stringify({ error: { message: 'Rate limited' } }), {
+          status: 429,
+          headers: { 'retry-after': '180' },
+        }),
+      );
+      await pendingSwitch;
+
+      const switchJobRow = db
+        .prepare('SELECT status, result FROM jobs WHERE id = ?')
+        .get(switchJob!.id) as { status: string; result: string };
+      expect(switchJobRow.status).toBe('completed');
+      expect(JSON.parse(switchJobRow.result)).toEqual({
+        articleId: 'switch-suppress-429',
+        processed: false,
+        skipped: true,
+      });
+      expect(getProviderCooldown(JEV_PROCESS_JOB_TYPE, db, fixedNow)).toBe(0);
+      expect(
+        db
+          .prepare('SELECT jev_error FROM articles WHERE id = ?')
+          .get('switch-suppress-429'),
+      ).toEqual({ jev_error: '' });
+      expect(
+        db
+          .prepare(
+            "SELECT status FROM jobs WHERE type = 'jev_process' AND id != ? AND json_extract(payload, '$.articleId') = ?",
+          )
+          .get(switchJob!.id, 'switch-suppress-429'),
+      ).toEqual({ status: 'queued' });
+
+      // 2. Switching back (subq -> jev -> subq) increments ranking_provider_revision and suppresses HTTP 401.
+      db.prepare('DELETE FROM ranking_refresh_queue').run();
+      db.prepare("DELETE FROM jobs WHERE type = 'jev_process'").run();
+      await insertArticle('revision-suppress-401');
+      const revJob = enqueueJevProcess('revision-suppress-401', {
+        now: fixedNow + 1_000,
+      });
+      expect(revJob).not.toBeNull();
+
+      let resolveRevFetch!: (response: Response) => void;
+      vi.spyOn(globalThis, 'fetch').mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveRevFetch = resolve;
+          }),
+      );
+
+      const pendingRev = runDueJobs({
+        now: fixedNow + 1_000,
+        types: [JEV_PROCESS_JOB_TYPE],
+        maxJobs: 1,
+      });
+      await vi.waitFor(() => expect(resolveRevFetch).toBeTypeOf('function'));
+      expect(applySettingsMutation('ranking_provider', 'jev').changed).toBe(
+        true,
+      );
+      expect(applySettingsMutation('ranking_provider', 'subq').changed).toBe(
+        true,
+      );
+      resolveRevFetch(
+        new Response(JSON.stringify({ error: { message: 'Unauthorized' } }), {
+          status: 401,
+        }),
+      );
+      await pendingRev;
+
+      const revJobRow = db
+        .prepare('SELECT status, result FROM jobs WHERE id = ?')
+        .get(revJob!.id) as { status: string; result: string };
+      expect(revJobRow.status).toBe('completed');
+      expect(JSON.parse(revJobRow.result)).toEqual({
+        articleId: 'revision-suppress-401',
+        processed: false,
+        skipped: true,
+      });
+      expect(getProviderCooldown(JEV_PROCESS_JOB_TYPE, db, fixedNow)).toBe(0);
+
+      // 3. Removing the active provider key mid-flight suppresses HTTP 401.
+      db.prepare('DELETE FROM ranking_refresh_queue').run();
+      db.prepare("DELETE FROM jobs WHERE type = 'jev_process'").run();
+      await insertArticle('unconfigured-suppress-401');
+      const unconfJob = enqueueJevProcess('unconfigured-suppress-401', {
+        now: fixedNow + 2_000,
+      });
+      expect(unconfJob).not.toBeNull();
+
+      let resolveUnconfFetch!: (response: Response) => void;
+      vi.spyOn(globalThis, 'fetch').mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveUnconfFetch = resolve;
+          }),
+      );
+
+      const pendingUnconf = runDueJobs({
+        now: fixedNow + 2_000,
+        types: [JEV_PROCESS_JOB_TYPE],
+        maxJobs: 1,
+      });
+      await vi.waitFor(() => expect(resolveUnconfFetch).toBeTypeOf('function'));
+      process.env.SUBQ_API_KEY = '';
+      resolveUnconfFetch(
+        new Response(JSON.stringify({ error: { message: 'Unauthorized' } }), {
+          status: 401,
+        }),
+      );
+      await pendingUnconf;
+
+      const unconfJobRow = db
+        .prepare('SELECT status, result FROM jobs WHERE id = ?')
+        .get(unconfJob!.id) as { status: string; result: string };
+      expect(unconfJobRow.status).toBe('completed');
+      expect(JSON.parse(unconfJobRow.result)).toEqual({
+        articleId: 'unconfigured-suppress-401',
+        processed: false,
+        skipped: true,
+      });
+      expect(getProviderCooldown(JEV_PROCESS_JOB_TYPE, db, fixedNow)).toBe(0);
+      expect(
+        db
+          .prepare('SELECT jev_score, jev_error FROM articles WHERE id = ?')
+          .get('unconfigured-suppress-401'),
+      ).toEqual({ jev_score: null, jev_error: '' });
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
 });

@@ -643,15 +643,20 @@ describe('ranking freshness after explicit feedback', () => {
       const pending = processJevArticle('racing');
       await vi.waitFor(() => expect(resolveFetch).toBeTypeOf('function'));
       recordInteraction('racing', 'thumbs_up');
-      if (fail) rejectFetch(new Error('old request failed'));
-      else
+      if (fail) {
+        rejectFetch(new Error('old request failed'));
+        await expect(pending).rejects.toThrow(
+          'Jev scoring failed for racing: old request failed',
+        );
+      } else {
         resolveFetch(
           new Response(
             JSON.stringify({ answers: { would_open: { noul: 0.99 } } }),
             { status: 200 },
           ),
         );
-      expect(await pending).toBeUndefined();
+        expect(await pending).toBeUndefined();
+      }
       const row = getDb()
         .prepare('SELECT jev_score, jev_error FROM articles WHERE id = ?')
         .get('racing');
