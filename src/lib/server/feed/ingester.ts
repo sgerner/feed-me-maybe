@@ -1412,7 +1412,7 @@ export function commitFetchedFeedResult(options: {
     metadataUpdates.push('icon_url = ?');
     metadataValues.push(redactUrlCredentials(fetchResult.imageUrl));
   }
-  if (supportsFeedLanguage && normalizedFeedLanguage) {
+  if (supportsFeedLanguage) {
     metadataUpdates.push('language = ?');
     metadataValues.push(normalizedFeedLanguage);
   }
@@ -2512,16 +2512,15 @@ export function commitFetchedFeedResult(options: {
           needsUpdate = true;
         }
 
-        const resolvedItemLanguage =
-          normalizeBcp47Tag(item.language) ?? normalizedFeedLanguage ?? null;
+        const normalizedItemLanguage = normalizeBcp47Tag(item.language);
+        const currentItemLanguage = existing.language ?? null;
         if (
           supportsArticleLanguage &&
-          !existing.language &&
-          resolvedItemLanguage
+          normalizedItemLanguage !== currentItemLanguage
         ) {
           articleUpdates.push('language = ?');
-          params.push(resolvedItemLanguage);
-          existing.language = resolvedItemLanguage;
+          params.push(normalizedItemLanguage);
+          existing.language = normalizedItemLanguage;
           needsUpdate = true;
         }
 
@@ -3063,8 +3062,7 @@ export function commitFetchedFeedResult(options: {
         const boundedAuthor = item.author
           ? item.author.slice(0, MAX_AUTHOR_LENGTH)
           : '';
-        const resolvedArticleLanguage =
-          normalizeBcp47Tag(item.language) ?? normalizedFeedLanguage ?? null;
+        const normalizedArticleLanguage = normalizeBcp47Tag(item.language);
 
         pendingInsertRows.push([
           articleId,
@@ -3080,7 +3078,7 @@ export function commitFetchedFeedResult(options: {
           item.imageUrl || '',
           ...(supportsExternalUrl ? [item.externalUrl || ''] : []),
           ...(supportsCommentsUrl ? [item.commentsUrl || ''] : []),
-          ...(supportsArticleLanguage ? [resolvedArticleLanguage] : []),
+          ...(supportsArticleLanguage ? [normalizedArticleLanguage] : []),
           JSON.stringify(item.categories),
           storedPublishedAt,
           fetchedAt,
@@ -3131,7 +3129,7 @@ export function commitFetchedFeedResult(options: {
           external_url: item.externalUrl || null,
           body_origin: bodyOrigin,
           comments_url: item.commentsUrl || null,
-          language: resolvedArticleLanguage,
+          language: normalizedArticleLanguage,
         };
         existingById.set(articleId, inserted);
         addToUrlIndex(normalizedUrl, inserted);

@@ -8031,9 +8031,10 @@ describe('feed ingester identity and duplicate handling', () => {
     });
   });
 
-  it('persists normalized feeds.language, explicit articles.language, inherits feed language, and stores null for invalid/missing tags', async () => {
+  it('persists normalized feeds.language separately from explicit articles.language and stores null for invalid/missing tags', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { commitFetchedFeedResult } = await import('./ingester.ts');
+    const { resolveArticleLanguage } = await import('#lib/utils/language.ts');
     const db = getDb();
     const now = Date.now();
     db.prepare(
@@ -8084,8 +8085,18 @@ describe('feed ingester identity and duplicate handling', () => {
       .all('feed-lang-fr') as Array<{ guid: string; language: string | null }>;
     expect(articleRows).toEqual([
       { guid: 'lang-explicit', language: 'de-DE' },
-      { guid: 'lang-inherited', language: 'fr-FR' },
-      { guid: 'lang-invalid-fallback', language: 'fr-FR' },
+      { guid: 'lang-inherited', language: null },
+      { guid: 'lang-invalid-fallback', language: null },
+    ]);
+    expect(
+      articleRows.map((row) => ({
+        guid: row.guid,
+        resolved: resolveArticleLanguage(row.language, feedRow.language),
+      })),
+    ).toEqual([
+      { guid: 'lang-explicit', resolved: 'de-DE' },
+      { guid: 'lang-inherited', resolved: 'fr-FR' },
+      { guid: 'lang-invalid-fallback', resolved: 'fr-FR' },
     ]);
 
     db.prepare(
@@ -8116,5 +8127,141 @@ describe('feed ingester identity and duplicate handling', () => {
       .prepare('SELECT language FROM articles WHERE feed_id = ?')
       .get('feed-lang-none') as { language: string | null };
     expect(noLangArticle.language).toBeNull();
+  });
+
+  it('updates stored article language when explicit item language is corrected or cleared and propagates feed language changes to inheriting items', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { commitFetchedFeedResult } = await import('./ingester.ts');
+    const { resolveArticleLanguage } = await import('#lib/utils/language.ts');
+    const db = getDb();
+    const now = Date.now();
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, created_at, updated_at)
+       VALUES ('feed-lang-update', 'https://lang-update.example/feed.xml', 'Update Feed', ?, ?)`,
+    ).run(now, now);
+
+    commitFetchedFeedResult({
+      feedId: 'feed-lang-update',
+      fetchResult: {
+        success: true,
+        language: 'en-us',
+        items: [
+          {
+            guid: 'explicit-item',
+            url: 'https://lang-update.example/explicit',
+            title: 'Explicit Language Item',
+            language: 'de-de',
+            categories: [],
+          },
+          {
+            guid: 'inheriting-item',
+            url: 'https://lang-update.example/inheriting',
+            title: 'Inheriting Item',
+            categories: [],
+          },
+          {
+            guid: 'rolled-off-inheriting-item',
+            url: 'https://lang-update.example/rolled-off',
+            title: 'Older Inheriting Item',
+            categories: [],
+          },
+        ],
+      },
+    });
+
+    // Simulate a legacy row that previously had a stale inferred fallback stored in articles.language
+    db.prepare(
+      `UPDATE articles SET language = 'en-US' WHERE feed_id = 'feed-lang-update' AND guid = 'inheriting-item'`,
+    ).run();
+
+    // Publisher corrects explicit item language (de-DE -> es-ES) and corrects feed language (en-US -> fr-FR)
+    commitFetchedFeedResult({
+      feedId: 'feed-lang-update',
+      fetchResult: {
+        success: true,
+        language: 'fr-fr',
+        items: [
+          {
+            guid: 'explicit-item',
+            url: 'https://lang-update.example/explicit',
+            title: 'Explicit Language Item',
+            language: 'es-es',
+            categories: [],
+          },
+          {
+            guid: 'inheriting-item',
+            url: 'https://lang-update.example/inheriting',
+            title: 'Inheriting Item',
+            categories: [],
+          },
+        ],
+      },
+    });
+
+    const updatedFeed = db
+      .prepare('SELECT language FROM feeds WHERE id = ?')
+      .get('feed-lang-update') as { language: string | null };
+    expect(updatedFeed.language).toBe('fr-FR');
+
+    const updatedArticles = db
+      .prepare(
+        'SELECT guid, language FROM articles WHERE feed_id = ? ORDER BY guid',
+      )
+      .all('feed-lang-update') as Array<{
+      guid: string;
+      language: string | null;
+    }>;
+    expect(updatedArticles).toEqual([
+      { guid: 'explicit-item', language: 'es-ES' },
+      { guid: 'inheriting-item', language: null },
+      { guid: 'rolled-off-inheriting-item', language: null },
+    ]);
+    expect(
+      updatedArticles.map((row) => ({
+        guid: row.guid,
+        resolved: resolveArticleLanguage(row.language, updatedFeed.language),
+      })),
+    ).toEqual([
+      { guid: 'explicit-item', resolved: 'es-ES' },
+      { guid: 'inheriting-item', resolved: 'fr-FR' },
+      { guid: 'rolled-off-inheriting-item', resolved: 'fr-FR' },
+    ]);
+
+    // Publisher removes explicit item language so it falls back to feed language, and later clears feed language
+    commitFetchedFeedResult({
+      feedId: 'feed-lang-update',
+      fetchResult: {
+        success: true,
+        language: 'fr-fr',
+        items: [
+          {
+            guid: 'explicit-item',
+            url: 'https://lang-update.example/explicit',
+            title: 'Explicit Language Item',
+            categories: [],
+          },
+        ],
+      },
+    });
+    const clearedExplicit = db
+      .prepare('SELECT language FROM articles WHERE feed_id = ? AND guid = ?')
+      .get('feed-lang-update', 'explicit-item') as { language: string | null };
+    expect(clearedExplicit.language).toBeNull();
+    expect(
+      resolveArticleLanguage(clearedExplicit.language, updatedFeed.language),
+    ).toBe('fr-FR');
+
+    commitFetchedFeedResult({
+      feedId: 'feed-lang-update',
+      fetchResult: {
+        success: true,
+        language: 'und',
+        items: [],
+      },
+    });
+    const clearedFeed = db
+      .prepare('SELECT language FROM feeds WHERE id = ?')
+      .get('feed-lang-update') as { language: string | null };
+    expect(clearedFeed.language).toBeNull();
   });
 });
