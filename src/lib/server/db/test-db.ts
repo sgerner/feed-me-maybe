@@ -109,6 +109,7 @@ export type InsertTestFeedOptions = {
   etag?: string | null;
   lastModifiedHeader?: string | null;
   errorCount?: number;
+  language?: string | null;
   now?: number;
 };
 
@@ -123,8 +124,8 @@ export function insertTestFeed(
     `INSERT INTO feeds (
       id, url, title, category, enabled, use_proxy, poll_interval_mins,
       open_mode, source_type, etag, last_modified_header, error_count,
-      created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      language, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     id,
     url,
@@ -138,6 +139,7 @@ export function insertTestFeed(
     options.etag ?? null,
     options.lastModifiedHeader ?? null,
     options.errorCount ?? 0,
+    options.language ?? null,
     now,
     now,
   );
@@ -156,6 +158,7 @@ export type InsertTestArticleOptions = {
   imageUrl?: string;
   externalUrl?: string;
   commentsUrl?: string;
+  language?: string | null;
   categories?: string;
   publishedAt?: number | null;
   fetchedAt?: number;
@@ -184,10 +187,10 @@ export function insertTestArticle(
   db.prepare(
     `INSERT INTO articles (
       id, feed_id, guid, url, title, author, summary, content, image_url,
-      external_url, comments_url, categories, published_at, fetched_at, read, saved, hidden,
+      external_url, comments_url, language, categories, published_at, fetched_at, read, saved, hidden,
       cleared_at, thumbs_up, boosted, thumbs_down, rejected, state_version,
       heuristic_score, jev_score, combined_score, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     id,
     options.feedId,
@@ -200,6 +203,7 @@ export function insertTestArticle(
     options.imageUrl ?? '',
     options.externalUrl ?? '',
     options.commentsUrl ?? '',
+    options.language ?? null,
     options.categories ?? '',
     options.publishedAt === undefined ? now : options.publishedAt,
     options.fetchedAt ?? now,

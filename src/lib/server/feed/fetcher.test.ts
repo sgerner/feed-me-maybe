@@ -3975,4 +3975,142 @@ describe('Feed Fetcher', () => {
       'https://multi.example/comments.xml',
     ]);
   });
+
+  it('extracts and normalizes language tags from RSS, RDF, Atom, and JSON Feed and rejects invalid or und tags', async () => {
+    const { fetchFeed } = await import('./fetcher');
+
+    // 1. RSS 2.0 <language> and item <dc:language>
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(
+          `<?xml version="1.0" encoding="UTF-8"?>
+          <rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/">
+            <channel>
+              <title>Journal</title>
+              <link>https://rss-lang.example</link>
+              <language>fr-fr</language>
+              <item>
+                <title>Article Allemand</title>
+                <link>https://rss-lang.example/de</link>
+                <dc:language>de-de</dc:language>
+              </item>
+              <item>
+                <title>Article Indetermine</title>
+                <link>https://rss-lang.example/und</link>
+                <dc:language>und</dc:language>
+              </item>
+            </channel>
+          </rss>`,
+          { headers: { 'content-type': 'application/rss+xml' } },
+        ),
+      ),
+    );
+    const rssResult = await fetchFeed('https://rss-lang.example/feed.xml');
+    expect(rssResult.success).toBe(true);
+    expect(rssResult.language).toBe('fr-FR');
+    expect(rssResult.items[0]?.language).toBe('de-DE');
+    expect(rssResult.items[1]?.language).toBeUndefined();
+
+    // 2. RDF 1.0 <dc:language> on channel and item
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(
+          `<?xml version="1.0" encoding="UTF-8"?>
+          <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+                   xmlns="http://purl.org/rss/1.0/"
+                   xmlns:dc="http://purl.org/dc/elements/1.1/">
+            <channel rdf:about="https://rdf-lang.example/">
+              <title>RDF Feed</title>
+              <link>https://rdf-lang.example/</link>
+              <dc:language>ja-jp</dc:language>
+            </channel>
+            <item rdf:about="https://rdf-lang.example/1">
+              <title>Entry 1</title>
+              <link>https://rdf-lang.example/1</link>
+              <dc:language>en-gb</dc:language>
+            </item>
+          </rdf:RDF>`,
+          { headers: { 'content-type': 'application/rdf+xml' } },
+        ),
+      ),
+    );
+    const rdfResult = await fetchFeed('https://rdf-lang.example/rdf.xml');
+    expect(rdfResult.success).toBe(true);
+    expect(rdfResult.language).toBe('ja-JP');
+    expect(rdfResult.items[0]?.language).toBe('en-GB');
+
+    // 3. Atom xml:lang on feed root, entry override, undeclared entry, and und rejection
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(
+          `<?xml version="1.0" encoding="UTF-8"?>
+          <feed xmlns="http://www.w3.org/2005/Atom" xml:lang="ar-eg">
+            <title>Atom RTL</title>
+            <id>urn:uuid:atom-lang</id>
+            <entry>
+              <id>urn:uuid:entry-inherited</id>
+              <title>Inherited Entry</title>
+              <link href="https://atom-lang.example/1"/>
+            </entry>
+            <entry xml:lang="he-il">
+              <id>urn:uuid:entry-override</id>
+              <title>Override Entry</title>
+              <link href="https://atom-lang.example/2"/>
+            </entry>
+            <entry xml:lang="und">
+              <id>urn:uuid:entry-und</id>
+              <title>Und Entry</title>
+              <link href="https://atom-lang.example/3"/>
+            </entry>
+          </feed>`,
+          { headers: { 'content-type': 'application/atom+xml' } },
+        ),
+      ),
+    );
+    const atomResult = await fetchFeed('https://atom-lang.example/atom.xml');
+    expect(atomResult.success).toBe(true);
+    expect(atomResult.language).toBe('ar-EG');
+    expect(atomResult.items[0]?.language).toBeUndefined();
+    expect(atomResult.items[1]?.language).toBe('he-IL');
+    expect(atomResult.items[2]?.language).toBeUndefined();
+
+    // 4. JSON Feed language on feed and items
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            version: 'https://jsonfeed.org/version/1.1',
+            title: 'JSON Feed',
+            language: 'es-mx',
+            items: [
+              {
+                id: 'j1',
+                url: 'https://json-lang.example/1',
+                title: 'Item 1',
+                language: 'pt-br',
+                content_text: 'Ola',
+              },
+              {
+                id: 'j2',
+                url: 'https://json-lang.example/2',
+                title: 'Item 2',
+                language: 'not_valid_tag!!',
+                content_text: 'Invalid',
+              },
+            ],
+          }),
+          { headers: { 'content-type': 'application/feed+json' } },
+        ),
+      ),
+    );
+    const jsonResult = await fetchFeed('https://json-lang.example/feed.json');
+    expect(jsonResult.success).toBe(true);
+    expect(jsonResult.language).toBe('es-MX');
+    expect(jsonResult.items[0]?.language).toBe('pt-BR');
+    expect(jsonResult.items[1]?.language).toBeUndefined();
+  });
 });

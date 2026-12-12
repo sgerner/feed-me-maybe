@@ -6517,8 +6517,11 @@ describe('weekly digest', () => {
     const { advanceAiConfigRevision } =
       await import('#lib/server/ai/config-revision.ts');
     const { AiTruncationError } = await import('#lib/server/ai/client.ts');
-    const { AI_PROCESS_JOB_TYPE, getProviderCooldown } =
-      await import('#lib/server/feed/job-queue.ts');
+    const {
+      AI_DIGEST_COOLDOWN_TYPE,
+      AI_PROCESS_JOB_TYPE,
+      getProviderCooldown,
+    } = await import('#lib/server/feed/job-queue.ts');
     const { getWeeklyDigestArticles } = await import('./digest');
     const db = getDb();
     const now = Date.UTC(2026, 11, 10, 12, 0, 0);
@@ -6612,7 +6615,7 @@ describe('weekly digest', () => {
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
 
     try {
-      // 1. Partial JSON with finishReason === 'length' logs warning, sets 15m cooldown, and returns fallback
+      // 1. Partial JSON with finishReason === 'length' logs warning, sets 15m digest cooldown, leaves ai_process unset, and returns fallback
       const truncated = await getWeeklyDigestArticles({
         now,
         windowDays: 7,
@@ -6638,10 +6641,11 @@ describe('weekly digest', () => {
         warnSpy.mock.calls.some((args) => args[1] instanceof AiTruncationError),
       ).toBe(true);
 
-      const cooldownDue = getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now);
+      const cooldownDue = getProviderCooldown(AI_DIGEST_COOLDOWN_TYPE, db, now);
       expect(cooldownDue).toBe(now + 15 * 60 * 1000);
+      expect(getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now)).toBe(0);
 
-      // 2. Five minutes later (past FALLBACK_CACHE_RETRY_MS = 5m), cooldown still prevents another AI attempt
+      // 2. Five minutes later (past FALLBACK_CACHE_RETRY_MS = 5m), digest cooldown still prevents another AI attempt
       const fiveMinLater = now + 5 * 60 * 1000 + 1;
       const blockedAtFiveMin = await getWeeklyDigestArticles({
         now: fiveMinLater,
@@ -6651,12 +6655,15 @@ describe('weekly digest', () => {
       expect(blockedAtFiveMin.aiGenerated).toBe(false);
       expect(completeChatWithMeta).toHaveBeenCalledTimes(1);
 
-      // 3. Changing model / advancing AI config revision immediately clears the cooldown
+      // 3. Changing model / advancing AI config revision immediately clears the digest cooldown
       const switchNow = now + 6 * 60 * 1000;
       db.prepare(
         'UPDATE provider_configs SET model_id = ? WHERE enabled = 1',
       ).run('gpt-4o-mini');
       advanceAiConfigRevision(switchNow, db);
+      expect(getProviderCooldown(AI_DIGEST_COOLDOWN_TYPE, db, switchNow)).toBe(
+        0,
+      );
       expect(getProviderCooldown(AI_PROCESS_JOB_TYPE, db, switchNow)).toBe(0);
 
       const recovered = await getWeeklyDigestArticles({
@@ -6668,7 +6675,7 @@ describe('weekly digest', () => {
       expect(recovered.headline).toBe('Recovered After Model Switch');
       expect(completeChatWithMeta).toHaveBeenCalledTimes(2);
 
-      // 4. Direct AiTruncationError from completeChatWithMeta also triggers 15m cooldown and blocks 5m retry
+      // 4. Direct AiTruncationError from completeChatWithMeta also triggers 15m digest cooldown and blocks 5m retry
       db.prepare(
         "DELETE FROM app_settings WHERE key LIKE 'weekly_digest_cache%'",
       ).run();
@@ -6680,8 +6687,11 @@ describe('weekly digest', () => {
       });
       expect(directTruncFallback.aiGenerated).toBe(false);
       expect(completeChatWithMeta).toHaveBeenCalledTimes(3);
+      expect(
+        getProviderCooldown(AI_DIGEST_COOLDOWN_TYPE, db, directTruncNow),
+      ).toBe(directTruncNow + 15 * 60 * 1000);
       expect(getProviderCooldown(AI_PROCESS_JOB_TYPE, db, directTruncNow)).toBe(
-        directTruncNow + 15 * 60 * 1000,
+        0,
       );
 
       const blockedAfterDirectTrunc = await getWeeklyDigestArticles({
@@ -6701,9 +6711,272 @@ describe('weekly digest', () => {
       });
       expect(staleTrunc.aiGenerated).toBe(false);
       expect(completeChatWithMeta).toHaveBeenCalledTimes(4);
+      expect(
+        getProviderCooldown(AI_DIGEST_COOLDOWN_TYPE, db, afterExpiryNow),
+      ).toBe(0);
       expect(getProviderCooldown(AI_PROCESS_JOB_TYPE, db, afterExpiryNow)).toBe(
         0,
       );
+    } finally {
+      warnSpy.mockRestore();
+      clientSpy.mockRestore();
+    }
+  });
+
+  it('isolates unparseable JSON backoff to provider_cooldown_ai_digest while keeping HTTP 429 on provider_cooldown_ai_process', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const aiRuntime = await import('#lib/server/ai/runtime.ts');
+    const { advanceAiConfigRevision } =
+      await import('#lib/server/ai/config-revision.ts');
+    const { ProviderHttpError } =
+      await import('#lib/server/ai/provider-error.ts');
+    const {
+      AI_DIGEST_COOLDOWN_TYPE,
+      AI_PROCESS_JOB_TYPE,
+      getProviderCooldown,
+    } = await import('#lib/server/feed/job-queue.ts');
+    const { getWeeklyDigestArticles } = await import('./digest');
+    const db = getDb();
+    const now = Date.UTC(2026, 11, 10, 14, 0, 0);
+
+    db.prepare(
+      'INSERT INTO provider_configs (id, provider_id, model_id, custom_base_url, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'malformed-cfg',
+      'custom',
+      'gpt-4o-mini',
+      'http://127.0.0.1:11434/v1',
+      now,
+      now,
+    );
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'true', ?)",
+    ).run(now);
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-malformed',
+      'https://example.com/malformed.xml',
+      'Malformed Feed',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, summary, read, published_at, fetched_at, heuristic_score, combined_score, created_at, updated_at)
+       VALUES ('malformed-art-1', 'feed-malformed', 'https://example.com/malformed-1', 'Digest Story', 'Summary text.', 0, ?, ?, 90, 90, ?, ?)`,
+    ).run(now - 2_000, now - 2_000, now, now);
+
+    const retryAt429 = now + 20 * 60 * 1000;
+    const completeChatWithMeta = vi
+      .fn()
+      .mockResolvedValueOnce({
+        text: 'Here is your weekly digest in plain prose without JSON.',
+        model: 'gpt-4o-mini',
+        finishReason: 'stop',
+      })
+      .mockRejectedValueOnce(
+        new ProviderHttpError('Rate limited', 429, retryAt429),
+      );
+
+    const clientSpy = vi
+      .spyOn(aiRuntime, 'getConfiguredAiClient')
+      .mockResolvedValue({
+        isReasoning: false,
+        completeChatWithMeta,
+      } as unknown as Awaited<
+        ReturnType<typeof aiRuntime.getConfiguredAiClient>
+      >);
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    try {
+      // 1. Unparseable JSON sets provider_cooldown_ai_digest and leaves provider_cooldown_ai_process unset
+      const malformed = await getWeeklyDigestArticles({
+        now,
+        windowDays: 7,
+        forceRefresh: true,
+      });
+      expect(malformed.aiGenerated).toBe(false);
+      expect(completeChatWithMeta).toHaveBeenCalledTimes(1);
+      expect(getProviderCooldown(AI_DIGEST_COOLDOWN_TYPE, db, now)).toBe(
+        now + 15 * 60 * 1000,
+      );
+      expect(getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now)).toBe(0);
+
+      // Subsequent digest call during the 15m digest backoff skips AI synthesis
+      const skippedDuringDigestCooldown = await getWeeklyDigestArticles({
+        now: now + 6 * 60 * 1000,
+        windowDays: 7,
+        forceRefresh: true,
+      });
+      expect(skippedDuringDigestCooldown.aiGenerated).toBe(false);
+      expect(completeChatWithMeta).toHaveBeenCalledTimes(1);
+
+      // 2. Advancing config revision clears digest cooldown; HTTP 429 still writes provider_cooldown_ai_process
+      const rateLimitNow = now + 7 * 60 * 1000;
+      advanceAiConfigRevision(rateLimitNow, db);
+      expect(
+        getProviderCooldown(AI_DIGEST_COOLDOWN_TYPE, db, rateLimitNow),
+      ).toBe(0);
+
+      const rateLimited = await getWeeklyDigestArticles({
+        now: rateLimitNow,
+        windowDays: 7,
+        forceRefresh: true,
+      });
+      expect(rateLimited.aiGenerated).toBe(false);
+      expect(completeChatWithMeta).toHaveBeenCalledTimes(2);
+      expect(getProviderCooldown(AI_PROCESS_JOB_TYPE, db, rateLimitNow)).toBe(
+        retryAt429,
+      );
+      expect(
+        getProviderCooldown(AI_DIGEST_COOLDOWN_TYPE, db, rateLimitNow),
+      ).toBe(0);
+
+      // Digest also respects provider_cooldown_ai_process
+      const skippedDuringGlobalCooldown = await getWeeklyDigestArticles({
+        now: rateLimitNow + 60_000,
+        windowDays: 7,
+        forceRefresh: true,
+      });
+      expect(skippedDuringGlobalCooldown.aiGenerated).toBe(false);
+      expect(completeChatWithMeta).toHaveBeenCalledTimes(2);
+    } finally {
+      warnSpy.mockRestore();
+      clientSpy.mockRestore();
+    }
+  });
+
+  it('logs truncation warning, throws AiTruncationError, and applies 15-minute cooldown when truncated digest JSON contains a balanced nested topSignal story', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const aiRuntime = await import('#lib/server/ai/runtime.ts');
+    const { AiTruncationError } = await import('#lib/server/ai/client.ts');
+    const { AI_DIGEST_COOLDOWN_TYPE, getProviderCooldown } =
+      await import('#lib/server/feed/job-queue.ts');
+    const { extractDigestJson, getWeeklyDigestArticles } =
+      await import('./digest');
+    const db = getDb();
+    const now = Date.UTC(2026, 11, 10, 14, 0, 0);
+
+    db.prepare(
+      'INSERT INTO provider_configs (id, provider_id, model_id, custom_base_url, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'trunc-nested-cfg',
+      'custom',
+      'deepseek-reasoner',
+      'http://127.0.0.1:11434/v1',
+      now,
+      now,
+    );
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'true', ?)",
+    ).run(now);
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-trunc-nested',
+      'https://example.com/trunc-nested.xml',
+      'Trunc Nested Feed',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, summary, read, published_at, fetched_at, heuristic_score, combined_score, created_at, updated_at)
+       VALUES ('trunc-nested-art-1', 'feed-trunc-nested', 'https://example.com/trunc-nested-1', 'Nested Object Digest Input', 'Triggers truncated JSON containing a balanced nested story.', 0, ?, ?, 90, 90, ?, ?)`,
+    ).run(now - 2_000, now - 2_000, now, now);
+
+    const truncatedNestedJson =
+      '{"headline":"Truncated after nested story","summary":"Cut off mid-stream","topSignal":[{"articleId":"trunc-nested-art-1","reason":"Balanced nested story object."}],"themes":[{"name":"Incomplete';
+    expect(extractDigestJson(truncatedNestedJson)).toEqual({
+      articleId: 'trunc-nested-art-1',
+      reason: 'Balanced nested story object.',
+    });
+
+    const completeChatWithMeta = vi
+      .fn()
+      // 1. Complete response whose JSON fails briefing normalization keeps fallback without cooldown
+      .mockResolvedValueOnce({
+        text: JSON.stringify({
+          articleId: 'trunc-nested-art-1',
+          reason: 'Not a full briefing envelope.',
+        }),
+        model: 'deepseek-reasoner',
+        finishReason: 'stop',
+      })
+      // 2. Truncated response with a balanced nested topSignal object must log, throw AiTruncationError, and set cooldown
+      .mockResolvedValueOnce({
+        text: truncatedNestedJson,
+        model: 'deepseek-reasoner',
+        finishReason: 'length',
+      });
+
+    const clientSpy = vi
+      .spyOn(aiRuntime, 'getConfiguredAiClient')
+      .mockResolvedValue({
+        isReasoning: true,
+        completeChatWithMeta,
+      } as unknown as Awaited<
+        ReturnType<typeof aiRuntime.getConfiguredAiClient>
+      >);
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    try {
+      // 1. Non-truncated schema mismatch falls back without truncation warning or cooldown
+      const invalidComplete = await getWeeklyDigestArticles({
+        now,
+        windowDays: 7,
+        forceRefresh: true,
+      });
+      expect(invalidComplete.aiGenerated).toBe(false);
+      expect(invalidComplete.synthesisStatus).toBe('fallback');
+      expect(completeChatWithMeta).toHaveBeenCalledTimes(1);
+      expect(getProviderCooldown(AI_DIGEST_COOLDOWN_TYPE, db, now)).toBe(0);
+      expect(
+        warnSpy.mock.calls.some(
+          (args) =>
+            typeof args[0] === 'string' && args[0].includes('truncated'),
+        ),
+      ).toBe(false);
+
+      // 2. Truncated response with balanced nested story object logs warning, throws AiTruncationError, and sets 15m cooldown
+      const truncNow = now + 60 * 1000;
+      const truncated = await getWeeklyDigestArticles({
+        now: truncNow,
+        windowDays: 7,
+        forceRefresh: true,
+      });
+      expect(truncated.aiGenerated).toBe(false);
+      expect(truncated.synthesisStatus).toBe('fallback');
+      expect(completeChatWithMeta).toHaveBeenCalledTimes(2);
+      expect(
+        warnSpy.mock.calls.some(
+          (args) =>
+            args[0] ===
+              '[digest] AI briefing response truncated at output token limit' &&
+            typeof args[1] === 'object' &&
+            args[1] !== null &&
+            (args[1] as { model?: string; finishReason?: string }).model ===
+              'deepseek-reasoner' &&
+            (args[1] as { finishReason?: string }).finishReason === 'length',
+        ),
+      ).toBe(true);
+      expect(
+        warnSpy.mock.calls.some((args) => args[1] instanceof AiTruncationError),
+      ).toBe(true);
+      expect(getProviderCooldown(AI_DIGEST_COOLDOWN_TYPE, db, truncNow)).toBe(
+        truncNow + 15 * 60 * 1000,
+      );
+
+      // 3. Past FALLBACK_CACHE_RETRY_MS (5m), cooldown still blocks another AI attempt
+      const fiveMinLater = truncNow + 5 * 60 * 1000 + 1;
+      const blockedAtFiveMin = await getWeeklyDigestArticles({
+        now: fiveMinLater,
+        windowDays: 7,
+        forceRefresh: false,
+      });
+      expect(blockedAtFiveMin.aiGenerated).toBe(false);
+      expect(completeChatWithMeta).toHaveBeenCalledTimes(2);
     } finally {
       warnSpy.mockRestore();
       clientSpy.mockRestore();

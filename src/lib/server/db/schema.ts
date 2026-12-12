@@ -82,6 +82,7 @@ export const feeds = sqliteTable('feeds', {
   openMode: text('open_mode'), // null = use global, 'app', 'iframe', 'tab'
   sourceType: text('source_type').default('rss'),
   sourceMetadata: text('source_metadata').default('{}'),
+  language: text('language'),
   lastChangedAt: integer('last_changed_at', { mode: 'timestamp' }),
   fetchCountSinceChange: integer('fetch_count_since_change').default(0),
   createdAt: integer('created_at', { mode: 'timestamp' }).notNull(),
@@ -111,6 +112,7 @@ export const articles = sqliteTable(
     imageUrl: text('image_url').default(''),
     externalUrl: text('external_url').default(''),
     commentsUrl: text('comments_url').default(''),
+    language: text('language'),
     categories: text('categories').default(''), // JSON array of category strings
     publishedAt: integer('published_at', { mode: 'timestamp' }),
     fetchedAt: integer('fetched_at', { mode: 'timestamp' }).notNull(),

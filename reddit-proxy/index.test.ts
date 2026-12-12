@@ -40,6 +40,50 @@ describe('proxy target URL validation', () => {
   it('rejects malformed target URLs without reaching fetch', () => {
     expect(isSafeTargetUrl('https://[not-an-ipv6-literal]/')).toBe(false);
   });
+
+  it('allows public domains starting with IPv6 hex prefixes', () => {
+    for (const target of [
+      'https://ffmpeg.org/rss.xml',
+      'https://fda.gov/feed.xml',
+      'https://fcc.gov/feed.xml',
+      'https://fd.nl/rss',
+      'https://fc2.com/feed.xml',
+      'https://fe8.example.com/',
+      'https://fe9.example.com/',
+      'https://fea.example.com/',
+      'https://feb.example.com/',
+    ]) {
+      expect(isSafeTargetUrl(target)).toBe(true);
+    }
+  });
+
+  it('blocks private and reserved IPv6 literals while allowing public IPv6 literals', () => {
+    for (const blockedTarget of [
+      'https://[::]/',
+      'https://[::1]/',
+      'https://[0:0:0:0:0:0:0:1]/',
+      'https://[::127.0.0.1]/',
+      'https://[::ffff:127.0.0.1]/',
+      'https://[fc00::1]/',
+      'https://[fd12:3456::1]/',
+      'https://[fe80::1]/',
+      'https://[febf::1]/',
+      'https://[ff02::1]/',
+      'https://[2001:db8::1]/',
+    ]) {
+      expect(isSafeTargetUrl(blockedTarget)).toBe(false);
+    }
+
+    for (const allowedTarget of [
+      'https://[2606:4700:4700::1111]/',
+      'https://[2001:db9::1]/',
+      'https://[fc::1]/',
+      'https://[fe8::1]/',
+      'https://[ff::1]/',
+    ]) {
+      expect(isSafeTargetUrl(allowedTarget)).toBe(true);
+    }
+  });
 });
 
 describe('reddit-proxy worker in workerd', () => {
@@ -303,6 +347,11 @@ const config :Workerd.Config = (
       'http://localhost/admin',
       'http://169.254.169.254/latest/meta-data/',
       'https://198.51.100.1/',
+      'https://[::1]/secret',
+      'https://[fc00::1]/internal',
+      'https://[fe80::1]/link-local',
+      'https://[ff02::1]/multicast',
+      'https://[2001:db8::1]/docs',
     ]) {
       const res = await fetch(
         `${workerdOrigin}/?url=${encodeURIComponent(unsafeTarget)}`,
@@ -332,6 +381,70 @@ const config :Workerd.Config = (
     expect(await redirectRes.text()).toContain('Unsafe redirect target');
     expect(upstreamRequests).toHaveLength(1);
     expect(upstreamRequests[0]?.url).toBe('/r/redirect');
+
+    upstreamRequests = [];
+    upstreamHandler = (_req, res) => {
+      res.writeHead(302, {
+        location: 'https://[fe80::1]/internal',
+      });
+      res.end();
+    };
+
+    const ipv6RedirectRes = await fetch(
+      `${workerdOrigin}/?url=${encodeURIComponent('https://8.8.8.8/r/ipv6-redirect')}`,
+      { redirect: 'manual' },
+    );
+    expect(ipv6RedirectRes.status).toBe(403);
+    expect(ipv6RedirectRes.headers.get('x-proxy-error-code')).toBe(
+      'unsafe_redirect',
+    );
+    expect(ipv6RedirectRes.headers.get('location')).toBeNull();
+    expect(await ipv6RedirectRes.text()).toContain('Unsafe redirect target');
+    expect(upstreamRequests).toHaveLength(1);
+    expect(upstreamRequests[0]?.url).toBe('/r/ipv6-redirect');
+  });
+
+  it('proxies fetches and redirects for public domains starting with IPv6 hex prefixes', async () => {
+    for (const target of [
+      { url: 'https://ffmpeg.org/feed.xml', path: '/feed.xml' },
+      { url: 'https://fda.gov/rss.xml', path: '/rss.xml' },
+    ]) {
+      upstreamRequests = [];
+      upstreamHandler = (_req, res) => {
+        res.writeHead(200, { 'content-type': 'application/rss+xml' });
+        res.end('<rss/>');
+      };
+
+      const res = await fetch(
+        `${workerdOrigin}/?url=${encodeURIComponent(target.url)}`,
+      );
+      expect(res.status).toBe(200);
+      expect(res.headers.get('x-proxy-error-code')).toBeNull();
+      expect(await res.text()).toBe('<rss/>');
+      expect(upstreamRequests).toHaveLength(1);
+      expect(upstreamRequests[0]?.url).toBe(target.path);
+    }
+
+    for (const redirectTarget of [
+      'https://ffmpeg.org/moved.xml',
+      'https://fda.gov/moved.xml',
+    ]) {
+      upstreamRequests = [];
+      upstreamHandler = (_req, res) => {
+        res.writeHead(302, { location: redirectTarget });
+        res.end();
+      };
+
+      const redirectRes = await fetch(
+        `${workerdOrigin}/?url=${encodeURIComponent('https://8.8.8.8/r/hex-domain-redirect')}`,
+        { redirect: 'manual' },
+      );
+      expect(redirectRes.status).toBe(302);
+      expect(redirectRes.headers.get('location')).toBe(redirectTarget);
+      expect(redirectRes.headers.get('x-proxy-error-code')).toBeNull();
+      expect(await redirectRes.text()).toBe('');
+      expect(upstreamRequests).toHaveLength(1);
+    }
   });
 
   it('passes through validated 301, 302, 303, 307, and 308 redirects with resolved Location and empty body', async () => {

@@ -3610,4 +3610,223 @@ describe('/api/offline/articles', () => {
       nowSpy.mockRestore();
     }
   });
+
+  it('returns reading checkpoints and ready AI summary fallback on POST /api/offline/articles and preserves them when caching SSE upgrades', async () => {
+    const { POST } = await import('./+server');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { activateOfflineUser, cacheArticles, getCachedArticleById } =
+      await import('#lib/offline/store.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    insertTestFeed(db, {
+      id: 'post-parity-feed',
+      url: 'https://post-parity.example/rss.xml',
+      title: 'Post Parity Feed',
+    });
+
+    insertTestArticle(db, {
+      id: 'post-ready-ai',
+      feedId: 'post-parity-feed',
+      url: 'https://post-parity.example/ready-ai',
+      title: 'Ready AI Summary Article',
+      summary: 'Raw RSS summary that should not win.',
+      content: '<p>Full crawled article body.</p>',
+      saved: 1,
+      publishedAt: now - 10_000,
+      fetchedAt: now - 10_000,
+    });
+    db.prepare(
+      `UPDATE articles
+          SET body_origin = 'crawled',
+              reading_progress_ratio = 0.42,
+              reading_checkpoint_heading_id = 'architecture',
+              reading_checkpoint_heading_text = 'Architecture',
+              reading_checkpoint_updated_at = ?
+        WHERE id = 'post-ready-ai'`,
+    ).run(now - 2_000);
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, created_at)
+       VALUES ('am-post-ready', 'post-ready-ai', '  Ready AI summary from metadata.  ', 'ready', ?)`,
+    ).run(now - 1_000);
+
+    insertTestArticle(db, {
+      id: 'post-whitespace-ai',
+      feedId: 'post-parity-feed',
+      url: 'https://post-parity.example/whitespace-ai',
+      title: 'Whitespace AI Summary Article',
+      summary: 'Raw fallback for whitespace AI summary.',
+      content: '<p>Body</p>',
+      publishedAt: now - 9_000,
+      fetchedAt: now - 9_000,
+    });
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, created_at)
+       VALUES ('am-post-ws', 'post-whitespace-ai', '     ', 'ready', ?)`,
+    ).run(now - 1_000);
+
+    insertTestArticle(db, {
+      id: 'post-pending-ai',
+      feedId: 'post-parity-feed',
+      url: 'https://post-parity.example/pending-ai',
+      title: 'Pending AI Summary Article',
+      summary: 'Raw fallback for non-ready AI summary.',
+      content: '<p>Body</p>',
+      publishedAt: now - 8_000,
+      fetchedAt: now - 8_000,
+    });
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, created_at)
+       VALUES ('am-post-pending', 'post-pending-ai', 'Should be ignored while pending.', 'pending', ?)`,
+    ).run(now - 1_000);
+
+    insertTestArticle(db, {
+      id: 'post-no-ai',
+      feedId: 'post-parity-feed',
+      url: 'https://post-parity.example/no-ai',
+      title: 'No AI Metadata Article',
+      summary: 'Raw fallback without metadata row.',
+      content: '<p>Body</p>',
+      publishedAt: now - 7_000,
+      fetchedAt: now - 7_000,
+    });
+
+    const postRes = await POST({
+      locals: { sessionId: 'sess-post-parity' },
+      request: new Request('http://localhost/api/offline/articles', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ids: [
+            'post-ready-ai',
+            'post-whitespace-ai',
+            'post-pending-ai',
+            'post-no-ai',
+          ],
+        }),
+      }),
+    } as never);
+    expect(postRes.status).toBe(200);
+    const postBody = (await postRes.json()) as {
+      articles: OfflineArticle[];
+    };
+    const byId = new Map(postBody.articles.map((row) => [row.id, row]));
+
+    expect(byId.get('post-ready-ai')).toMatchObject({
+      summary: 'Ready AI summary from metadata.',
+      reading_progress_ratio: 0.42,
+      reading_checkpoint_heading_id: 'architecture',
+      reading_checkpoint_heading_text: 'Architecture',
+      reading_checkpoint_updated_at: now - 2_000,
+    });
+    expect(byId.get('post-whitespace-ai')).toMatchObject({
+      summary: 'Raw fallback for whitespace AI summary.',
+      reading_progress_ratio: null,
+      reading_checkpoint_heading_id: null,
+      reading_checkpoint_heading_text: null,
+      reading_checkpoint_updated_at: null,
+    });
+    expect(byId.get('post-pending-ai')).toMatchObject({
+      summary: 'Raw fallback for non-ready AI summary.',
+      reading_progress_ratio: null,
+      reading_checkpoint_heading_id: null,
+      reading_checkpoint_heading_text: null,
+      reading_checkpoint_updated_at: null,
+    });
+    expect(byId.get('post-no-ai')).toMatchObject({
+      summary: 'Raw fallback without metadata row.',
+      reading_progress_ratio: null,
+      reading_checkpoint_heading_id: null,
+      reading_checkpoint_heading_text: null,
+      reading_checkpoint_updated_at: null,
+    });
+
+    // Simulate SSE reconcileCachedReaderArticle caching the POST response over a previously cached article
+    await activateOfflineUser('sse-user');
+    await cacheArticles('sse-user', [
+      {
+        id: 'post-ready-ai',
+        feed_id: 'post-parity-feed',
+        url: 'https://post-parity.example/ready-ai',
+        title: 'Ready AI Summary Article',
+        summary: 'Ready AI summary from metadata.',
+        content: '<p>Short feed excerpt.</p>',
+        body_origin: 'feed',
+        saved: true,
+        reading_progress_ratio: 0.2,
+        reading_checkpoint_heading_id: 'intro',
+        reading_checkpoint_heading_text: 'Intro',
+        reading_checkpoint_updated_at: now - 4_000,
+      },
+    ]);
+    await cacheArticles('sse-user', [byId.get('post-ready-ai')!]);
+
+    const cached = await getCachedArticleById('sse-user', 'post-ready-ai');
+    expect(cached).toMatchObject({
+      summary: 'Ready AI summary from metadata.',
+      content: '<p>Full crawled article body.</p>',
+      body_origin: 'crawled',
+      reading_progress_ratio: 0.42,
+      reading_checkpoint_heading_id: 'architecture',
+      reading_checkpoint_heading_text: 'Architecture',
+      reading_checkpoint_updated_at: now - 2_000,
+    });
+  });
+
+  it('returns normalized language and feed_language on both GET and POST offline article payloads', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { GET, POST } = await import('./+server.ts');
+    const db = getDb();
+    const now = Date.now();
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, language, created_at, updated_at)
+       VALUES ('feed-off-lang', 'https://offline-lang.example/feed.xml', 'RTL Feed', 'ar-eg', ?, ?)`,
+    ).run(now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, language, saved, saved_at, fetched_at, created_at, updated_at)
+       VALUES ('art-off-lang-1', 'feed-off-lang', 'https://offline-lang.example/1', 'Arabic Story', 'Summary', '<p>Body</p>', 'he-il', 1, ?, ?, ?, ?)`,
+    ).run(now, now, now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, language, saved, saved_at, fetched_at, created_at, updated_at)
+       VALUES ('art-off-lang-2', 'feed-off-lang', 'https://offline-lang.example/2', 'Invalid Lang Story', 'Summary', '<p>Body</p>', 'und', 0, NULL, ?, ?, ?)`,
+    ).run(now - 1000, now - 1000, now - 1000);
+
+    const getRes = await GET({
+      locals: { sessionId: 'sess-off-lang' },
+      request: new Request('http://localhost/api/offline/articles'),
+      url: new URL('http://localhost/api/offline/articles'),
+    } as never);
+    expect(getRes.status).toBe(200);
+    const getBody = (await getRes.json()) as {
+      articles: OfflineArticle[];
+      savedArticles?: OfflineArticle[];
+    };
+    const combinedGet = [
+      ...(getBody.articles ?? []),
+      ...(getBody.savedArticles ?? []),
+    ];
+    const art1 = combinedGet.find((a) => a.id === 'art-off-lang-1');
+    const art2 = combinedGet.find((a) => a.id === 'art-off-lang-2');
+    expect(art1?.language).toBe('he-IL');
+    expect(art1?.feed_language).toBe('ar-EG');
+    expect(art2?.language).toBeNull();
+    expect(art2?.feed_language).toBe('ar-EG');
+
+    const postRes = await POST({
+      locals: { sessionId: 'sess-off-lang' },
+      request: new Request('http://localhost/api/offline/articles', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids: ['art-off-lang-1', 'art-off-lang-2'] }),
+      }),
+    } as never);
+    expect(postRes.status).toBe(200);
+    const postBody = (await postRes.json()) as { articles: OfflineArticle[] };
+    const postArt1 = postBody.articles.find((a) => a.id === 'art-off-lang-1');
+    const postArt2 = postBody.articles.find((a) => a.id === 'art-off-lang-2');
+    expect(postArt1?.language).toBe('he-IL');
+    expect(postArt1?.feed_language).toBe('ar-EG');
+    expect(postArt2?.language).toBeNull();
+    expect(postArt2?.feed_language).toBe('ar-EG');
+  });
 });
