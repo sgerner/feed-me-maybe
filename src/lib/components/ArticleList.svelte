@@ -50,6 +50,7 @@
     disclosureMenu,
   } from '#lib/utils/disclosure-menu.ts';
   import { formatContent, sanitizeHtml } from '#lib/utils/format.ts';
+  import { deduplicateCardSummary } from '#lib/utils/headline.ts';
   import AutoHideAttribution from '#lib/components/AutoHideAttribution.svelte';
   import {
     archiveAutoHidePreference,
@@ -542,18 +543,24 @@
 
   const summaryCache = new WeakMap<
     Article,
-    { source: string; formatted: string }
+    { source: string; title: string; formatted: string }
   >();
 
   function getFormattedSummary(article: Article): string {
     const source = article.summary;
     if (!source) return '';
 
+    const title = article.title ?? '';
     const cached = summaryCache.get(article);
-    if (cached?.source === source) return cached.formatted;
+    if (cached?.source === source && cached.title === title) {
+      return cached.formatted;
+    }
 
-    const formatted = stripSummaryLinks(formatContent(source));
-    summaryCache.set(article, { source, formatted });
+    const formatted = deduplicateCardSummary(
+      title,
+      stripSummaryLinks(formatContent(source)),
+    );
+    summaryCache.set(article, { source, title, formatted });
     return formatted;
   }
 
