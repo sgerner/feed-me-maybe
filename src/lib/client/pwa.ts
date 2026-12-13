@@ -1,4 +1,5 @@
 const SW_UPDATE_CHECK_INTERVAL_MS = 60_000;
+const SW_WAITING_CONFIRM_MS = 500;
 
 export interface RegisterAuthenticatedSwOptions {
   enabled?: boolean;
@@ -8,6 +9,9 @@ export interface RegisterAuthenticatedSwOptions {
   idleTimeoutMs?: number;
   fallbackDelayMs?: number;
   updateIntervalMs?: number;
+  waitingConfirmMs?: number;
+  onWaitingUpdate?: (applyUpdate: () => void) => void;
+  onWaitingCleared?: () => void;
 }
 
 export function isServiceWorkerRegistrationAllowed(
@@ -94,27 +98,131 @@ export function registerAuthenticatedServiceWorker(
   const fallbackDelayMs = options.fallbackDelayMs ?? 150;
   const updateIntervalMs =
     options.updateIntervalMs ?? SW_UPDATE_CHECK_INTERVAL_MS;
+  const waitingConfirmMs = options.waitingConfirmMs ?? SW_WAITING_CONFIRM_MS;
 
   let disposed = false;
   let loadHandler: (() => void) | null = null;
   let idleHandle: number | null = null;
   let delayTimer: ReturnType<typeof setTimeout> | null = null;
+  let waitingConfirmTimer: ReturnType<typeof setTimeout> | null = null;
   let activeRegistration: ServiceWorkerRegistration | null = null;
   let trackedInstalling: ServiceWorker | null = null;
+  let trackedWaiting: ServiceWorker | null = null;
+  let notifiedWaitingWorker: ServiceWorker | null = null;
+  let reloadOnControllerChange = false;
+  let reloading = false;
   let lastUpdateCheckAt = 0;
+
+  const clearWaitingConfirmTimer = () => {
+    if (waitingConfirmTimer !== null) {
+      clearTimeout(waitingConfirmTimer);
+      waitingConfirmTimer = null;
+    }
+  };
+
+  const handleWaitingStateChange = () => {
+    if (disposed || !trackedWaiting) return;
+    if (
+      trackedWaiting.state === 'activating' ||
+      trackedWaiting.state === 'activated' ||
+      trackedWaiting.state === 'redundant'
+    ) {
+      clearWaitingConfirmTimer();
+      notifiedWaitingWorker = null;
+      trackedWaiting.removeEventListener?.(
+        'statechange',
+        handleWaitingStateChange,
+      );
+      trackedWaiting = null;
+      options.onWaitingCleared?.();
+    }
+  };
+
+  const untrackWaitingWorker = () => {
+    trackedWaiting?.removeEventListener?.(
+      'statechange',
+      handleWaitingStateChange,
+    );
+    trackedWaiting = null;
+  };
+
+  const applyUpdate = () => {
+    if (disposed || navigator.onLine === false) return;
+    const waiting = activeRegistration?.waiting;
+    if (!waiting) return;
+    reloadOnControllerChange = true;
+    try {
+      waiting.postMessage({ type: 'FEED_ME_MAYBE_SKIP_WAITING' });
+    } catch {
+      reloadOnControllerChange = false;
+    }
+  };
+
+  const scheduleWaitingConfirmation = (
+    worker: ServiceWorker | null | undefined,
+  ) => {
+    if (
+      disposed ||
+      !worker ||
+      !options.onWaitingUpdate ||
+      !navigator.serviceWorker.controller ||
+      navigator.onLine === false
+    ) {
+      return;
+    }
+    if (trackedWaiting !== worker) {
+      untrackWaitingWorker();
+      trackedWaiting = worker;
+      trackedWaiting.addEventListener?.(
+        'statechange',
+        handleWaitingStateChange,
+      );
+    }
+    if (notifiedWaitingWorker === worker || waitingConfirmTimer !== null) {
+      return;
+    }
+    waitingConfirmTimer = setTimeout(() => {
+      waitingConfirmTimer = null;
+      if (
+        disposed ||
+        !navigator.serviceWorker.controller ||
+        navigator.onLine === false
+      ) {
+        return;
+      }
+      const currentWaiting = activeRegistration?.waiting;
+      if (!currentWaiting || currentWaiting !== worker) {
+        return;
+      }
+      if (
+        currentWaiting.state === 'activating' ||
+        currentWaiting.state === 'activated' ||
+        currentWaiting.state === 'redundant'
+      ) {
+        return;
+      }
+      if (notifiedWaitingWorker === currentWaiting) {
+        return;
+      }
+      notifiedWaitingWorker = currentWaiting;
+      options.onWaitingUpdate?.(applyUpdate);
+    }, waitingConfirmMs);
+  };
 
   const notifyWaitingWorker = (worker: ServiceWorker | null | undefined) => {
     if (disposed || !worker) return;
     const assetPaths = collectCurrentDocumentImmutablePaths();
-    if (assetPaths.length === 0) return;
-    try {
-      worker.postMessage({
-        type: 'FEED_ME_MAYBE_ACTIVATE_IF_CLIENTS_MATCH',
-        assetPaths,
-      });
-    } catch {
-      // Ignore transient worker state transitions.
+    if (assetPaths.length > 0) {
+      try {
+        worker.postMessage({
+          type: 'FEED_ME_MAYBE_ACTIVATE_IF_CLIENTS_MATCH',
+          assetPaths,
+        });
+      } catch {
+        // Ignore transient worker state transitions.
+      }
     }
+    scheduleWaitingConfirmation(worker);
   };
 
   const handleInstallingStateChange = () => {
@@ -148,6 +256,32 @@ export function registerAuthenticatedServiceWorker(
     if (data?.type === 'FEED_ME_MAYBE_REPORT_BUILD_ASSETS') {
       notifyWaitingWorker(activeRegistration.waiting);
     }
+  };
+
+  const handleControllerChange = () => {
+    if (disposed) return;
+    clearWaitingConfirmTimer();
+    notifiedWaitingWorker = null;
+    untrackWaitingWorker();
+    options.onWaitingCleared?.();
+    if (reloadOnControllerChange && !reloading && navigator.onLine !== false) {
+      reloading = true;
+      reloadOnControllerChange = false;
+      window.location.reload();
+    }
+  };
+
+  const handleOffline = () => {
+    if (disposed) return;
+    clearWaitingConfirmTimer();
+    reloadOnControllerChange = false;
+    notifiedWaitingWorker = null;
+    options.onWaitingCleared?.();
+  };
+
+  const handleOnline = () => {
+    if (disposed || !activeRegistration?.waiting) return;
+    notifyWaitingWorker(activeRegistration.waiting);
   };
 
   const handleWindowFocus = () => {
@@ -198,7 +332,13 @@ export function registerAuthenticatedServiceWorker(
         }
         registration.addEventListener?.('updatefound', handleUpdateFound);
         navigator.serviceWorker.addEventListener?.('message', handleSwMessage);
+        navigator.serviceWorker.addEventListener?.(
+          'controllerchange',
+          handleControllerChange,
+        );
         window.addEventListener('focus', handleWindowFocus);
+        window.addEventListener('offline', handleOffline);
+        window.addEventListener('online', handleOnline);
         document.addEventListener('visibilitychange', handleVisibilityChange);
       })
       .catch((error) =>
@@ -228,6 +368,9 @@ export function registerAuthenticatedServiceWorker(
 
   return () => {
     disposed = true;
+    clearWaitingConfirmTimer();
+    reloadOnControllerChange = false;
+    notifiedWaitingWorker = null;
     if (loadHandler) {
       window.removeEventListener('load', loadHandler);
       loadHandler = null;
@@ -248,9 +391,16 @@ export function registerAuthenticatedServiceWorker(
       handleInstallingStateChange,
     );
     trackedInstalling = null;
+    untrackWaitingWorker();
     activeRegistration?.removeEventListener?.('updatefound', handleUpdateFound);
     navigator.serviceWorker.removeEventListener?.('message', handleSwMessage);
+    navigator.serviceWorker.removeEventListener?.(
+      'controllerchange',
+      handleControllerChange,
+    );
     window.removeEventListener('focus', handleWindowFocus);
+    window.removeEventListener('offline', handleOffline);
+    window.removeEventListener('online', handleOnline);
     document.removeEventListener('visibilitychange', handleVisibilityChange);
     activeRegistration = null;
   };

@@ -100,6 +100,8 @@ describe('offline PWA contract', () => {
     expect(serviceWorker).toContain('pruneImmutableChunkCache');
     expect(serviceWorker).toContain('shouldSkipWaitingForUpgradedClients');
     expect(serviceWorker).toContain('FEED_ME_MAYBE_ACTIVATE_IF_CLIENTS_MATCH');
+    expect(serviceWorker).toContain('FEED_ME_MAYBE_SKIP_WAITING');
+    expect(serviceWorker).toContain('self.skipWaiting()');
     expect(serviceWorker).toContain("request.destination === 'image'");
     expect(serviceWorker).toContain('FEED_ME_MAYBE_CLEAR_PRIVATE_DATA');
     expect(serviceWorker).toContain("'sync'");
@@ -6982,6 +6984,258 @@ describe('offline PWA contract', () => {
         updateViaCache: 'none',
       });
       cleanup();
+    });
+
+    it('detects persistent waiting workers after debounce, triggers FEED_ME_MAYBE_SKIP_WAITING reload once when online, and suppresses offline or initial-install prompts', async () => {
+      vi.useFakeTimers();
+      try {
+        const { addToast, getToasts, removeToast } =
+          await import('#lib/stores/toast.svelte.ts');
+        while (getToasts().length > 0) {
+          removeToast(getToasts()[0].id);
+        }
+
+        const createEventTarget = () => {
+          const listeners = new Map<string, Set<(event?: any) => void>>();
+          return {
+            addEventListener: vi.fn(
+              (type: string, cb: (event?: any) => void) => {
+                let set = listeners.get(type);
+                if (!set) {
+                  set = new Set();
+                  listeners.set(type, set);
+                }
+                set.add(cb);
+              },
+            ),
+            removeEventListener: vi.fn(
+              (type: string, cb: (event?: any) => void) => {
+                listeners.get(type)?.delete(cb);
+              },
+            ),
+            dispatch: (type: string, event?: any) => {
+              for (const cb of [...(listeners.get(type) ?? [])]) {
+                cb(event);
+              }
+            },
+          };
+        };
+
+        const createWaitingWorker = () => {
+          const events = createEventTarget();
+          return {
+            state: 'installed' as ServiceWorkerState,
+            postMessage: vi.fn(),
+            addEventListener: events.addEventListener,
+            removeEventListener: events.removeEventListener,
+            dispatch: events.dispatch,
+          };
+        };
+
+        const setupHarness = (opts: {
+          hasController: boolean;
+          onLine?: boolean;
+          waitingWorker: ReturnType<typeof createWaitingWorker> | null;
+        }) => {
+          const idleCallbacks = new Map<number, () => void>();
+          let nextIdleId = 1;
+          const windowEvents = createEventTarget();
+          const documentEvents = createEventTarget();
+          const swEvents = createEventTarget();
+          const regEvents = createEventTarget();
+          const reloadSpy = vi.fn();
+          const registration: {
+            waiting: ReturnType<typeof createWaitingWorker> | null;
+            installing: ReturnType<typeof createWaitingWorker> | null;
+            update: ReturnType<typeof vi.fn>;
+            addEventListener: ReturnType<typeof vi.fn>;
+            removeEventListener: ReturnType<typeof vi.fn>;
+          } = {
+            waiting: opts.waitingWorker,
+            installing: null,
+            update: vi.fn(async () => undefined),
+            addEventListener: regEvents.addEventListener,
+            removeEventListener: regEvents.removeEventListener,
+          };
+          const nav = {
+            onLine: opts.onLine ?? true,
+            serviceWorker: {
+              controller: opts.hasController ? ({} as ServiceWorker) : null,
+              register: vi.fn(async () => registration),
+              addEventListener: swEvents.addEventListener,
+              removeEventListener: swEvents.removeEventListener,
+            },
+          };
+          vi.stubGlobal('window', {
+            location: { origin: 'https://reader.example', reload: reloadSpy },
+            addEventListener: windowEvents.addEventListener,
+            removeEventListener: windowEvents.removeEventListener,
+            requestIdleCallback: vi.fn((cb: () => void) => {
+              const id = nextIdleId++;
+              idleCallbacks.set(id, cb);
+              return id;
+            }),
+            cancelIdleCallback: vi.fn((id: number) => idleCallbacks.delete(id)),
+          });
+          vi.stubGlobal('document', {
+            readyState: 'complete',
+            visibilityState: 'visible',
+            querySelectorAll: () => [],
+            addEventListener: documentEvents.addEventListener,
+            removeEventListener: documentEvents.removeEventListener,
+          });
+          vi.stubGlobal('navigator', nav);
+          return {
+            idleCallbacks,
+            windowEvents,
+            documentEvents,
+            swEvents,
+            regEvents,
+            registration,
+            nav,
+            reloadSpy,
+          };
+        };
+
+        // 1. Initial install (controller === null) must never show update toast.
+        {
+          const waitingWorker = createWaitingWorker();
+          const h = setupHarness({ hasController: false, waitingWorker });
+          const onWaitingUpdate = vi.fn();
+          const cleanup = registerAuthenticatedServiceWorker({
+            enabled: true,
+            sessionId: 'sess-1',
+            pathname: '/',
+            waitingConfirmMs: 300,
+            onWaitingUpdate,
+          });
+          const [, runIdle] = [...h.idleCallbacks.entries()][0]!;
+          runIdle();
+          await Promise.resolve();
+          vi.advanceTimersByTime(1_000);
+          expect(onWaitingUpdate).not.toHaveBeenCalled();
+          cleanup();
+        }
+
+        // 2. Waiting worker that activates before debounce window does not trigger prompt.
+        {
+          const waitingWorker = createWaitingWorker();
+          const h = setupHarness({ hasController: true, waitingWorker });
+          const onWaitingUpdate = vi.fn();
+          const onWaitingCleared = vi.fn();
+          const cleanup = registerAuthenticatedServiceWorker({
+            enabled: true,
+            sessionId: 'sess-1',
+            pathname: '/',
+            waitingConfirmMs: 300,
+            onWaitingUpdate,
+            onWaitingCleared,
+          });
+          const [, runIdle] = [...h.idleCallbacks.entries()][0]!;
+          runIdle();
+          await Promise.resolve();
+          vi.advanceTimersByTime(150);
+          h.registration.waiting = null;
+          h.swEvents.dispatch('controllerchange');
+          vi.advanceTimersByTime(500);
+          expect(onWaitingUpdate).not.toHaveBeenCalled();
+          expect(onWaitingCleared).toHaveBeenCalled();
+          expect(h.reloadSpy).not.toHaveBeenCalled();
+          cleanup();
+        }
+
+        // 3. Persistent waiting worker triggers onWaitingUpdate once across focus/visibilitychange,
+        //    wires persistent toast, posts FEED_ME_MAYBE_SKIP_WAITING when online, and reloads once.
+        {
+          const waitingWorker = createWaitingWorker();
+          const h = setupHarness({ hasController: true, waitingWorker });
+          const captured: { apply: (() => void) | null } = { apply: null };
+          let updateToastId: number | null = null;
+          const onWaitingUpdate = vi.fn((applyUpdate: () => void) => {
+            captured.apply = applyUpdate;
+            if (
+              updateToastId === null ||
+              !getToasts().some((t) => t.id === updateToastId)
+            ) {
+              updateToastId = addToast(
+                'Update available',
+                'info',
+                0,
+                { label: 'Reload', run: applyUpdate },
+                { persistent: true },
+              );
+            }
+          });
+          const onWaitingCleared = vi.fn(() => {
+            if (updateToastId !== null) {
+              removeToast(updateToastId);
+              updateToastId = null;
+            }
+          });
+          const cleanup = registerAuthenticatedServiceWorker({
+            enabled: true,
+            sessionId: 'sess-1',
+            pathname: '/',
+            waitingConfirmMs: 300,
+            onWaitingUpdate,
+            onWaitingCleared,
+          });
+          const [, runIdle] = [...h.idleCallbacks.entries()][0]!;
+          runIdle();
+          await Promise.resolve();
+
+          vi.advanceTimersByTime(299);
+          expect(onWaitingUpdate).not.toHaveBeenCalled();
+          vi.advanceTimersByTime(1);
+          expect(onWaitingUpdate).toHaveBeenCalledTimes(1);
+          expect(getToasts().map((t) => t.message)).toEqual([
+            'Update available',
+          ]);
+
+          // Repeated focus and visibilitychange checks never stack duplicate update toasts.
+          h.windowEvents.dispatch('focus');
+          h.documentEvents.dispatch('visibilitychange');
+          vi.advanceTimersByTime(6_000);
+          expect(onWaitingUpdate).toHaveBeenCalledTimes(1);
+          expect(getToasts().map((t) => t.message)).toEqual([
+            'Update available',
+          ]);
+
+          // Going offline suppresses reload and clears the update toast.
+          h.nav.onLine = false;
+          h.windowEvents.dispatch('offline');
+          expect(onWaitingCleared).toHaveBeenCalledTimes(1);
+          expect(getToasts()).toHaveLength(0);
+          captured.apply?.();
+          expect(waitingWorker.postMessage).not.toHaveBeenCalledWith({
+            type: 'FEED_ME_MAYBE_SKIP_WAITING',
+          });
+          h.swEvents.dispatch('controllerchange');
+          expect(h.reloadSpy).not.toHaveBeenCalled();
+
+          // Returning online re-confirms waiting worker; applying update posts SKIP_WAITING
+          // and reloads exactly once on controllerchange.
+          h.nav.onLine = true;
+          h.windowEvents.dispatch('online');
+          vi.advanceTimersByTime(300);
+          expect(onWaitingUpdate).toHaveBeenCalledTimes(2);
+          expect(getToasts().map((t) => t.message)).toEqual([
+            'Update available',
+          ]);
+
+          captured.apply?.();
+          expect(waitingWorker.postMessage).toHaveBeenCalledWith({
+            type: 'FEED_ME_MAYBE_SKIP_WAITING',
+          });
+          h.swEvents.dispatch('controllerchange');
+          h.swEvents.dispatch('controllerchange');
+          expect(h.reloadSpy).toHaveBeenCalledTimes(1);
+          expect(getToasts()).toHaveLength(0);
+          cleanup();
+        }
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('returns devalue-compatible offline __data.json envelopes from data-envelope for stream, search, feeds, and feed detail routes with activeScope userId', async () => {

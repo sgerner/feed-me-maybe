@@ -2568,12 +2568,60 @@
     }).catch(() => undefined);
   });
 
+  let updateToastId: number | null = null;
+  let updateToastDismissed = false;
+  let pendingUpdateApply: (() => void) | null = null;
+
+  function clearUpdateToast() {
+    if (updateToastId !== null) {
+      removeToast(updateToastId);
+      updateToastId = null;
+    }
+  }
+
+  $effect(() => {
+    if (browserOffline || offlineState === 'offline') {
+      clearUpdateToast();
+    }
+  });
+
   $effect(() =>
     registerAuthenticatedServiceWorker({
       enabled: !import.meta.env.DEV,
       sessionId: effectiveSessionId,
       pathname: page.url.pathname,
       setupComplete: data.setupComplete,
+      onWaitingUpdate: (applyUpdate) => {
+        pendingUpdateApply = applyUpdate;
+        if (
+          updateToastDismissed ||
+          browserOffline ||
+          offlineState === 'offline' ||
+          (typeof navigator !== 'undefined' && navigator.onLine === false)
+        ) {
+          return;
+        }
+        if (
+          updateToastId !== null &&
+          toasts.some((toast) => toast.id === updateToastId)
+        ) {
+          return;
+        }
+        updateToastId = addToast(
+          'Update available',
+          'info',
+          0,
+          {
+            label: 'Reload',
+            run: () => pendingUpdateApply?.(),
+          },
+          { persistent: true },
+        );
+      },
+      onWaitingCleared: () => {
+        pendingUpdateApply = null;
+        clearUpdateToast();
+      },
     }),
   );
 
@@ -5601,6 +5649,9 @@
           if (document.activeElement === button) {
             focusMainContent();
           }
+          if (toast.id === updateToastId) {
+            updateToastId = null;
+          }
           removeToast(toast.id);
         }}
       >
@@ -5614,6 +5665,10 @@
       onclick={(event) => {
         if (document.activeElement === event.currentTarget) {
           focusMainContent();
+        }
+        if (toast.id === updateToastId) {
+          updateToastDismissed = true;
+          updateToastId = null;
         }
         removeToast(toast.id);
       }}
