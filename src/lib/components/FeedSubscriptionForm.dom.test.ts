@@ -1437,7 +1437,7 @@ describe('FeedSubscriptionForm DOM behavior', () => {
         ?.textContent?.replace(/\s+/g, ' ')
         .trim(),
     ).toContain(
-      'Works with RSS, Atom, JSON Feed, websites, YouTube, Reddit, or Mastodon.',
+      'Works with RSS, Atom, JSON Feed, websites, YouTube, Reddit, Mastodon, or Bluesky.',
     );
 
     const advancedToggle = env.document.getElementById(

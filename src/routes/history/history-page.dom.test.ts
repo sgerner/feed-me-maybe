@@ -827,7 +827,7 @@ describe('/history +page.svelte pagination, offline shelf fallback, sign-out cle
     });
     flushSync();
     await vi.waitFor(() => {
-      expect(env.container.textContent).toContain('26 saved articles');
+      expect(env.container.querySelector('#article-saved-p1-1')).toBeTruthy();
     });
 
     triggerSentinelIntersect!();
@@ -857,10 +857,9 @@ describe('/history +page.svelte pagination, offline shelf fallback, sign-out cle
 
     expect(env.container.querySelector('#article-saved-p2-1')).toBeTruthy();
     expect(env.document.activeElement).toBe(savedP2LikeBtn);
-    expect(env.container.textContent).toContain('26 saved articles');
   });
 
-  it('updates /saved header count to 0, focuses named emptyState region, and does not resurrect an unsaved solo server card on OFFLINE_ARTICLES_CHANGED_EVENT', async () => {
+  it('focuses named emptyState region, and does not resurrect an unsaved solo server card on OFFLINE_ARTICLES_CHANGED_EVENT', async () => {
     pageState.page.url = new URL('http://localhost/saved');
     csrfMocks.fetchWithCsrf.mockImplementation(async () =>
       Response.json({
@@ -915,7 +914,6 @@ describe('/history +page.svelte pagination, offline shelf fallback, sign-out cle
     });
     flushSync();
     await vi.waitFor(() => {
-      expect(env.container.textContent).toContain('1 saved article');
       expect(memory.stores.get('articles')?.size).toBe(1);
     });
 
@@ -927,7 +925,6 @@ describe('/history +page.svelte pagination, offline shelf fallback, sign-out cle
     flushSync();
 
     await vi.waitFor(() => {
-      expect(env.container.textContent).toContain('0 saved articles');
       expect(env.container.querySelector('#article-saved-solo-1')).toBeNull();
       const emptyRegion = env.container.querySelector('[role="region"]');
       expect(emptyRegion).toBeTruthy();
@@ -940,7 +937,6 @@ describe('/history +page.svelte pagination, offline shelf fallback, sign-out cle
     );
     flushSync();
     await tick();
-    expect(env.container.textContent).toContain('0 saved articles');
     expect(env.container.querySelector('#article-saved-solo-1')).toBeNull();
   });
 

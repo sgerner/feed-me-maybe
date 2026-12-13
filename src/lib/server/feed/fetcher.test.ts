@@ -2858,6 +2858,235 @@ describe('Feed Fetcher', () => {
     });
     expect(rssResult.items[1]?.commentsUrl).toBeUndefined();
   });
+
+  it('extracts origin-aware Atom rel="related" links for Daring Fireball and standard RFC 4287 link-blogs while preserving bodyOrigin', async () => {
+    const daringFireballAtom = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom" xml:base="https://daringfireball.net/">
+        <title>Daring Fireball</title>
+        <link rel="alternate" type="text/html" href="https://www.daringfireball.net/" />
+        <link rel="self" type="application/atom+xml" href="https://daringfireball.net/feeds/main" />
+        <entry>
+          <id>tag:daringfireball.net,2026:/linked//6.41234</id>
+          <title>Linked External Article</title>
+          <link rel="alternate" type="text/html" href="https://publisher.example/deep-dive" />
+          <link rel="related" type="text/html" href="/linked/2026/02/01/deep-dive" />
+          <updated>2026-02-01T12:00:00Z</updated>
+          <content type="html">&lt;p&gt;Great commentary on this linked piece.&lt;/p&gt;</content>
+        </entry>
+        <entry>
+          <id>tag:daringfireball.net,2026:/2026/02/02/standard-post</id>
+          <title>Standard RFC 4287 Link-Blog Entry</title>
+          <link rel="alternate" type="text/html" href="https://daringfireball.net/2026/02/02/standard-post" />
+          <link rel="http://www.iana.org/assignments/relation/related" type="application/xhtml+xml" href="https://upstream.example/spec" />
+          <updated>2026-02-02T12:00:00Z</updated>
+          <summary>Short note pointing to upstream spec.</summary>
+        </entry>
+        <entry>
+          <id>tag:daringfireball.net,2026:/2026/02/03/both-external</id>
+          <title>Both Links External</title>
+          <link rel="alternate" href="https://first.example/article" />
+          <link rel="related" href="https://second.example/reference" />
+          <updated>2026-02-03T12:00:00Z</updated>
+          <summary>Both links point off-origin.</summary>
+        </entry>
+      </feed>`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(daringFireballAtom, {
+          headers: { 'content-type': 'application/atom+xml' },
+        }),
+      ),
+    );
+
+    const { fetchFeed } = await import('./fetcher');
+    const result = await fetchFeed('https://daringfireball.net/feeds/main');
+
+    expect(result.success).toBe(true);
+    expect(result.items).toHaveLength(3);
+    expect(result.items[0]).toMatchObject({
+      guid: 'tag:daringfireball.net,2026:/linked//6.41234',
+      url: 'https://daringfireball.net/linked/2026/02/01/deep-dive',
+      externalUrl: 'https://publisher.example/deep-dive',
+      bodyOrigin: 'full',
+    });
+    expect(result.items[1]).toMatchObject({
+      guid: 'tag:daringfireball.net,2026:/2026/02/02/standard-post',
+      url: 'https://daringfireball.net/2026/02/02/standard-post',
+      externalUrl: 'https://upstream.example/spec',
+      bodyOrigin: 'summary',
+    });
+    expect(result.items[2]).toMatchObject({
+      guid: 'tag:daringfireball.net,2026:/2026/02/03/both-external',
+      url: 'https://first.example/article',
+      externalUrl: 'https://second.example/reference',
+    });
+  });
+
+  it('filters discovery MIME types, prefers HTML rel="related", rejects unsafe URLs, and deduplicates equivalent destinations', async () => {
+    const credentialedHref = [
+      'https://',
+      'reader',
+      ':',
+      'token',
+      '@external.example/private',
+    ].join('');
+    const atom = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Edge Case Link-Blog</title>
+        <link rel="self" href="https://blog.example/atom.xml" />
+        <entry>
+          <id>urn:edge:1</id>
+          <title>Feed MIME Type Ignored</title>
+          <link rel="alternate" href="https://blog.example/posts/1" />
+          <link rel="related" type="application/atom+xml" href="https://blog.example/posts/1/comments.atom" />
+          <link rel="related" type="application/rss+xml" href="https://blog.example/posts/1/comments.rss" />
+          <updated>2026-02-04T10:00:00Z</updated>
+          <summary>Only discovery feed related links.</summary>
+        </entry>
+        <entry>
+          <id>urn:edge:2</id>
+          <title>Equivalent Destination Deduplicated</title>
+          <link rel="alternate" href="https://blog.example/posts/2/" />
+          <link rel="related" type="text/html" href="https://blog.example/posts/2#comments" />
+          <updated>2026-02-04T11:00:00Z</updated>
+          <summary>Same destination after trailing slash and hash normalization.</summary>
+        </entry>
+        <entry>
+          <id>urn:edge:3</id>
+          <title>Prefers HTML Over Fallback Non-HTML Type</title>
+          <link rel="alternate" href="https://blog.example/posts/3" />
+          <link rel="related" type="application/pdf" href="https://external.example/paper.pdf" />
+          <link rel="related" type="text/html" href="https://external.example/paper.html" />
+          <updated>2026-02-04T12:00:00Z</updated>
+          <summary>HTML link should win over PDF fallback.</summary>
+        </entry>
+        <entry>
+          <id>urn:edge:4</id>
+          <title>Unsafe Related Links Rejected</title>
+          <link rel="alternate" href="https://blog.example/posts/4" />
+          <link rel="related" href="javascript:alert(1)" />
+          <link rel="related" href="${credentialedHref}" />
+          <updated>2026-02-04T13:00:00Z</updated>
+          <summary>Unsafe related links should be ignored.</summary>
+        </entry>
+      </feed>`;
+
+    const jsonFeed = JSON.stringify({
+      version: 'https://jsonfeed.org/version/1.1',
+      title: 'JSON Feed Dedup',
+      home_page_url: 'https://blog.example/',
+      items: [
+        {
+          id: 'json-same-dest',
+          title: 'Same Destination',
+          url: 'https://blog.example/story/',
+          external_url: 'https://blog.example/story#section',
+          content_text: 'Body',
+        },
+      ],
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(atom, {
+            headers: { 'content-type': 'application/atom+xml' },
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response(jsonFeed, {
+            headers: { 'content-type': 'application/feed+json' },
+          }),
+        ),
+    );
+
+    const { fetchFeed } = await import('./fetcher');
+    const atomResult = await fetchFeed('https://blog.example/atom.xml');
+    const jsonResult = await fetchFeed('https://blog.example/feed.json');
+
+    expect(atomResult.success).toBe(true);
+    expect(atomResult.items).toHaveLength(4);
+    expect(atomResult.items[0]?.url).toBe('https://blog.example/posts/1');
+    expect(atomResult.items[0]?.externalUrl).toBeUndefined();
+    expect(atomResult.items[1]?.url).toBe('https://blog.example/posts/2/');
+    expect(atomResult.items[1]?.externalUrl).toBeUndefined();
+    expect(atomResult.items[2]).toMatchObject({
+      url: 'https://blog.example/posts/3',
+      externalUrl: 'https://external.example/paper.html',
+    });
+    expect(atomResult.items[3]?.url).toBe('https://blog.example/posts/4');
+    expect(atomResult.items[3]?.externalUrl).toBeUndefined();
+
+    expect(jsonResult.success).toBe(true);
+    expect(jsonResult.items[0]?.url).toBe('https://blog.example/story/');
+    expect(jsonResult.items[0]?.externalUrl).toBeUndefined();
+  });
+
+  it('preserves Reddit Atom footer link precedence and bodyOrigin even when rel="related" is present', async () => {
+    const atom = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>r/programming</title>
+        <link rel="alternate" href="https://www.reddit.com/r/programming/" />
+        <entry>
+          <id>t3_redditrel1</id>
+          <title>Reddit Link Post</title>
+          <link rel="alternate" href="https://www.reddit.com/r/programming/comments/redditrel1/reddit_link_post/" />
+          <link rel="related" href="https://other.example/should-not-override" />
+          <updated>2026-02-05T10:00:00Z</updated>
+          <content type="html"><![CDATA[
+            <!-- SC_OFF --><div class="md"><p>Discussion body</p></div><!-- SC_ON -->
+            <span><a href="https://publisher.example/reddit-target">[link]</a></span>
+            <span><a href="https://www.reddit.com/r/programming/comments/redditrel1/reddit_link_post/">[comments]</a></span>
+          ]]></content>
+        </entry>
+        <entry>
+          <id>t3_redditself2</id>
+          <title>Reddit Self Post</title>
+          <link rel="alternate" href="https://www.reddit.com/r/programming/comments/redditself2/reddit_self_post/" />
+          <link rel="related" href="https://other.example/should-not-set-external" />
+          <updated>2026-02-05T11:00:00Z</updated>
+          <content type="html"><![CDATA[
+            <!-- SC_OFF --><div class="md"><p>Self post full text body.</p></div><!-- SC_ON -->
+            <span><a href="https://www.reddit.com/r/programming/comments/redditself2/reddit_self_post/">[link]</a></span>
+            <span><a href="https://www.reddit.com/r/programming/comments/redditself2/reddit_self_post/">[comments]</a></span>
+          ]]></content>
+        </entry>
+      </feed>`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(atom, {
+          headers: { 'content-type': 'application/atom+xml' },
+        }),
+      ),
+    );
+
+    const { fetchFeed } = await import('./fetcher');
+    const result = await fetchFeed('https://www.reddit.com/r/programming/.rss');
+
+    expect(result.success).toBe(true);
+    expect(result.items[0]).toMatchObject({
+      guid: 't3_redditrel1',
+      url: 'https://www.reddit.com/r/programming/comments/redditrel1/reddit_link_post/',
+      externalUrl: 'https://publisher.example/reddit-target',
+      commentsUrl:
+        'https://www.reddit.com/r/programming/comments/redditrel1/reddit_link_post/',
+      bodyOrigin: 'summary',
+    });
+    expect(result.items[1]).toMatchObject({
+      guid: 't3_redditself2',
+      url: 'https://www.reddit.com/r/programming/comments/redditself2/reddit_self_post/',
+      commentsUrl:
+        'https://www.reddit.com/r/programming/comments/redditself2/reddit_self_post/',
+      bodyOrigin: 'full',
+    });
+    expect(result.items[1]?.externalUrl).toBeUndefined();
+  });
   it('sets subscriptionUrl to finalUrl only on pure 301 or 308 chains and keeps original URL on temporary or mixed chains', async () => {
     const rssXml =
       '<rss version="2.0"><channel><title>Migrated Feed</title><item><guid>g1</guid><title>Post</title><link>https://canonical.example/post</link></item></channel></rss>';

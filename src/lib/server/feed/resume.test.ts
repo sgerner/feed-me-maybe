@@ -462,15 +462,23 @@ describe('synchronous feed resume reconciliation', () => {
       success: true,
       items: [],
     });
-    const fetchSpy = vi
-      .spyOn(globalThis, 'fetch')
-      .mockImplementation(
-        async () =>
-          new Response(
-            JSON.stringify({ answers: { would_open: { noul: 0.77 } } }),
-            { status: 200 },
-          ),
+    const jevFetchCalls: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url =
+        typeof input === 'string'
+          ? input
+          : input instanceof URL
+            ? input.href
+            : input.url;
+      if (!url.includes('/v1/systemone')) {
+        return new Response('Not Found', { status: 404 });
+      }
+      jevFetchCalls.push(url);
+      return new Response(
+        JSON.stringify({ answers: { would_open: { noul: 0.77 } } }),
+        { status: 200 },
       );
+    });
 
     await runDueJobs({ now: afterFeedback + 20_000, maxJobs: 10 });
 
@@ -490,7 +498,7 @@ describe('synchronous feed resume reconciliation', () => {
         .prepare('SELECT jev_score FROM articles WHERE id = ?')
         .get('art-fresh-score'),
     ).toEqual({ jev_score: 0.84 });
-    expect(fetchSpy).toHaveBeenCalledTimes(3);
+    expect(jevFetchCalls).toHaveLength(3);
   });
 
   it('restores missing crawl and AI jobs on resume even when upstream feed XML stays unchanged', async () => {

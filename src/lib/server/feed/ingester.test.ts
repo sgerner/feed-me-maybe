@@ -1474,20 +1474,19 @@ describe('feed ingester identity and duplicate handling', () => {
         </entry>
       </feed>`;
 
+    let atomPollCount = 0;
     vi.stubGlobal(
       'fetch',
-      vi
-        .fn()
-        .mockResolvedValueOnce(
-          new Response(pollOneXml, {
+      vi.fn().mockImplementation(async (input: unknown) => {
+        const reqUrl = String(input);
+        if (reqUrl.includes('.xml') || reqUrl.includes('/feed')) {
+          atomPollCount += 1;
+          return new Response(atomPollCount === 1 ? pollOneXml : pollTwoXml, {
             headers: { 'content-type': 'application/atom+xml' },
-          }),
-        )
-        .mockResolvedValueOnce(
-          new Response(pollTwoXml, {
-            headers: { 'content-type': 'application/atom+xml' },
-          }),
-        ),
+          });
+        }
+        return new Response('Not Found', { status: 404 });
+      }),
     );
     vi.mocked(fetchFeed).mockImplementation(actualFetcher.fetchFeed);
 
@@ -1565,20 +1564,22 @@ describe('feed ingester identity and duplicate handling', () => {
         </channel>
       </rss>`;
 
+    let rssMetaPollCount = 0;
     vi.stubGlobal(
       'fetch',
-      vi
-        .fn()
-        .mockResolvedValueOnce(
-          new Response(attributedEmptyDescRss, {
-            headers: { 'content-type': 'application/rss+xml' },
-          }),
-        )
-        .mockResolvedValueOnce(
-          new Response(nestedDescRss, {
-            headers: { 'content-type': 'application/rss+xml' },
-          }),
-        ),
+      vi.fn().mockImplementation(async (input: unknown) => {
+        const reqUrl = String(input);
+        if (reqUrl.includes('/rss-meta.xml')) {
+          rssMetaPollCount += 1;
+          return new Response(
+            rssMetaPollCount === 1 ? attributedEmptyDescRss : nestedDescRss,
+            {
+              headers: { 'content-type': 'application/rss+xml' },
+            },
+          );
+        }
+        return new Response('Not Found', { status: 404 });
+      }),
     );
     vi.mocked(fetchFeed).mockImplementation(actualFetcher.fetchFeed);
 
@@ -2826,6 +2827,18 @@ describe('feed ingester identity and duplicate handling', () => {
           cookie: 'sid=member-secret-cookie',
           userAgent: 'MemberPoller/1.0',
         },
+        {
+          url: 'https://members.example.com/',
+          authorization: null,
+          cookie: null,
+          userAgent: 'MemberPoller/1.0',
+        },
+        {
+          url: 'https://members.example.com/favicon.ico',
+          authorization: null,
+          cookie: null,
+          userAgent: 'MemberPoller/1.0',
+        },
       ]);
       const sameOriginRow = db
         .prepare(
@@ -3716,6 +3729,113 @@ describe('feed ingester identity and duplicate handling', () => {
       comments_url:
         'https://www.reddit.com/r/programming/comments/backfill1/link_story/',
     });
+  });
+
+  it('backfills url and external_url on re-ingest of an existing Atom link-blog entry with a populated id without creating a duplicate row', async () => {
+    const dns = await import('node:dns/promises');
+    const dnsSpy = vi
+      .spyOn(dns.default, 'lookup')
+      .mockResolvedValue([{ address: '93.184.216.34', family: 4 }] as never);
+    const actualFetcher =
+      await vi.importActual<typeof import('./fetcher')>('./fetcher');
+    const { commitFetchedFeedResult } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    try {
+      db.prepare(
+        'INSERT INTO feeds (id, url, source_type, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+      ).run(
+        'feed-atom-linkblog',
+        'https://daringfireball.net/feeds/main',
+        'rss',
+        now,
+        now,
+      );
+
+      // Simulate an existing row ingested before rel="related" extraction:
+      // url held the external rel="alternate" target and external_url was null.
+      const initialCommit = commitFetchedFeedResult({
+        feedId: 'feed-atom-linkblog',
+        fetchResult: {
+          success: true,
+          items: [
+            {
+              guid: 'tag:daringfireball.net,2026:/linked//6.55555',
+              url: 'https://publisher.example/linked-story',
+              title: 'Linked Story',
+              summary: 'Commentary on linked story.',
+              content: '<p>Commentary on linked story.</p>',
+              categories: [],
+            },
+          ],
+        },
+      });
+      expect(initialCommit.articlesNew).toBe(1);
+
+      const originalRow = db
+        .prepare('SELECT id, url, external_url FROM articles WHERE feed_id = ?')
+        .get('feed-atom-linkblog') as {
+        id: string;
+        url: string;
+        external_url: string | null;
+      };
+      expect(originalRow).toMatchObject({
+        url: 'https://publisher.example/linked-story',
+        external_url: '',
+      });
+
+      const atomXml = `<?xml version="1.0" encoding="UTF-8"?>
+        <feed xmlns="http://www.w3.org/2005/Atom">
+          <title>Daring Fireball</title>
+          <link rel="alternate" type="text/html" href="https://daringfireball.net/" />
+          <entry>
+            <id>tag:daringfireball.net,2026:/linked//6.55555</id>
+            <title>Linked Story</title>
+            <link rel="alternate" type="text/html" href="https://publisher.example/linked-story" />
+            <link rel="related" type="text/html" href="https://daringfireball.net/linked/2026/02/06/linked-story" />
+            <updated>2026-02-06T12:00:00Z</updated>
+            <content type="html">&lt;p&gt;Commentary on linked story.&lt;/p&gt;</content>
+          </entry>
+        </feed>`;
+
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+        new Response(atomXml, {
+          headers: { 'content-type': 'application/atom+xml' },
+        }),
+      );
+
+      const parsedFeed = await actualFetcher.fetchFeed(
+        'https://daringfireball.net/feeds/main',
+      );
+      expect(parsedFeed.success).toBe(true);
+
+      const refreshCommit = commitFetchedFeedResult({
+        feedId: 'feed-atom-linkblog',
+        fetchResult: parsedFeed,
+      });
+      expect(refreshCommit.articlesNew).toBe(0);
+
+      const rows = db
+        .prepare('SELECT id, url, external_url FROM articles WHERE feed_id = ?')
+        .all('feed-atom-linkblog') as Array<{
+        id: string;
+        url: string;
+        external_url: string | null;
+      }>;
+      expect(rows).toEqual([
+        {
+          id: originalRow.id,
+          url: 'https://daringfireball.net/linked/2026/02/06/linked-story',
+          external_url: 'https://publisher.example/linked-story',
+        },
+      ]);
+
+      fetchSpy.mockRestore();
+    } finally {
+      dnsSpy.mockRestore();
+    }
   });
 
   it('deduplicates entity-titled Reddit posts and comments across bidirectional .rss and .json fallback polls without losing triage state or Markdown', async () => {
@@ -5556,10 +5676,13 @@ describe('feed ingester identity and duplicate handling', () => {
         poll_suspended_reason: string | null;
         source_metadata: string;
       };
-      expect(recoveredRow).toEqual({
-        poll_suspended_reason: null,
-        source_metadata: '{}',
-      });
+      expect(recoveredRow.poll_suspended_reason).toBeNull();
+      const recoveredMeta = JSON.parse(recoveredRow.source_metadata) as Record<
+        string,
+        unknown
+      >;
+      expect(recoveredMeta.pendingRedirectUrl).toBeUndefined();
+      expect(typeof recoveredMeta.faviconRetryAt).toBe('number');
 
       // OPML re-import matching via redirected_from_url stays intact
       db.prepare(
@@ -8316,20 +8439,22 @@ describe('feed ingester identity and duplicate handling', () => {
         </entry>
       </feed>`;
 
+    let langWindowPollCount = 0;
     vi.stubGlobal(
       'fetch',
-      vi
-        .fn()
-        .mockResolvedValueOnce(
-          new Response(pollOneXml, {
-            headers: { 'content-type': 'application/atom+xml' },
-          }),
-        )
-        .mockResolvedValueOnce(
-          new Response(pollTwoXml, {
-            headers: { 'content-type': 'application/atom+xml' },
-          }),
-        ),
+      vi.fn().mockImplementation(async (input: unknown) => {
+        const reqUrl = String(input);
+        if (reqUrl.includes('.xml') || reqUrl.includes('/feed')) {
+          langWindowPollCount += 1;
+          return new Response(
+            langWindowPollCount === 1 ? pollOneXml : pollTwoXml,
+            {
+              headers: { 'content-type': 'application/atom+xml' },
+            },
+          );
+        }
+        return new Response('Not Found', { status: 404 });
+      }),
     );
     vi.mocked(fetchFeed).mockImplementation(actualFetcher.fetchFeed);
 

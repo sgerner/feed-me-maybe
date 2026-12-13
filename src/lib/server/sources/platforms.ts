@@ -13,7 +13,11 @@ import {
   validatePublicUrl,
 } from '#lib/server/network.ts';
 import { coerceText } from '#lib/server/normalization.ts';
-import { normalizeFeedSourceUrl } from '#lib/server/source-url.ts';
+import {
+  isPublicBlueskyDomain,
+  normalizeBlueskyDid,
+  normalizeFeedSourceUrl,
+} from '#lib/server/source-url.ts';
 
 const MAX_CONCURRENT_PLATFORM_PROBES = 4;
 const PLATFORM_ATTEMPT_TIMEOUT_MS = 15_000;
@@ -62,6 +66,7 @@ const GITHUB_RESERVED_SEGMENTS = new Set([
 ]);
 
 const NON_MASTODON_HANDLE_HOSTS = new Set([
+  'bsky.app',
   'github.com',
   'medium.com',
   'npmjs.com',
@@ -155,6 +160,32 @@ function isGithubHost(hostname: string): boolean {
   return lower === 'github.com' || lower === 'www.github.com';
 }
 
+function isBlueskyHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return lower === 'bsky.app' || lower === 'www.bsky.app';
+}
+
+function extractBlueskyActor(segment: string): string | null {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(segment);
+  } catch {
+    return null;
+  }
+
+  const normalizedDid = normalizeBlueskyDid(decoded);
+  if (normalizedDid) {
+    return normalizedDid;
+  }
+
+  const lower = decoded.toLowerCase();
+  if (isPublicBlueskyDomain(lower)) {
+    return lower;
+  }
+
+  return null;
+}
+
 export function inferStreamLabelFromFeedUrl(url: string): string | undefined {
   let parsed: URL;
   try {
@@ -199,6 +230,19 @@ export function inferStreamLabelFromFeedUrl(url: string): string | undefined {
       return 'All uploads';
     }
     if (playlistId) return 'Playlist';
+    return undefined;
+  }
+
+  if (isBlueskyHost(parsed.hostname)) {
+    const segments = parsed.pathname.split('/').filter(Boolean);
+    if (
+      segments.length === 3 &&
+      segments[0].toLowerCase() === 'profile' &&
+      extractBlueskyActor(segments[1]) !== null &&
+      segments[2].toLowerCase() === 'rss'
+    ) {
+      return 'Profile';
+    }
     return undefined;
   }
 
@@ -755,6 +799,32 @@ function buildMastodonSpecs(parsed: URL): SynthesizedSpec[] | null {
   return null;
 }
 
+function buildBlueskySpecs(parsed: URL): SynthesizedSpec[] | null {
+  if (!isBlueskyHost(parsed.hostname)) return null;
+
+  const segments = parsed.pathname.split('/').filter(Boolean);
+  if (segments.length < 2 || segments[0].toLowerCase() !== 'profile') {
+    return null;
+  }
+
+  // Skip synthesis when the URL already targets the profile RSS feed directly
+  if (segments.length === 3 && segments[2].toLowerCase() === 'rss') {
+    return null;
+  }
+
+  const actor = extractBlueskyActor(segments[1]);
+  if (!actor) return null;
+
+  return [
+    {
+      url: `https://bsky.app/profile/${actor}/rss`,
+      streamLabel: 'Profile',
+      mimeType: 'application/rss+xml',
+      formatHint: 'rss',
+    },
+  ];
+}
+
 export async function tryDiscoverPlatformSource(input: {
   url: string;
   discover: boolean;
@@ -1015,7 +1085,39 @@ export async function tryDiscoverPlatformSource(input: {
     }
   }
 
-  // 3. Mastodon profile (/@user, /users/user) and hashtag (/tags/tag) URLs
+  // 3. Bluesky profile URLs (/profile/<actor> and sub-pages)
+  if (isBlueskyHost(parsed.hostname)) {
+    const blueskySpecs = buildBlueskySpecs(parsed);
+    if (blueskySpecs) {
+      const discoveredFeeds = await probeSynthesizedSpecs({
+        specs: blueskySpecs,
+        initialRequestUrl: input.url,
+        overallDeadline: input.overallDeadline,
+        requestedUseProxy: input.requestedUseProxy,
+        canFallbackToProxy: input.canFallbackToProxy,
+        effectiveProxyBaseUrl: input.effectiveProxyBaseUrl,
+        authorization: input.authorization,
+        cookie: input.cookie,
+        userAgent: input.userAgent,
+      });
+
+      if (discoveredFeeds.length > 0) {
+        const first = discoveredFeeds[0];
+        return {
+          handled: true,
+          ok: true,
+          useProxy: Boolean(first.useProxy),
+          autoEnabledProxy: Boolean(first.autoEnabledProxy),
+          discoveredFeeds,
+          primaryFetchResult: first.fetchResult,
+        };
+      }
+      // Fall back cleanly to standard discovery if synthesized profile RSS did not resolve
+      return { handled: false };
+    }
+  }
+
+  // 4. Mastodon profile (/@user, /users/user) and hashtag (/tags/tag) URLs
   const mastodonSpecs = buildMastodonSpecs(parsed);
   if (mastodonSpecs) {
     for (const spec of mastodonSpecs) {

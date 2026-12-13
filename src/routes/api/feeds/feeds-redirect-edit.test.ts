@@ -694,6 +694,16 @@ describe('normal feed edit path with real fetchFeed/fetchSafe redirect handling 
         authorization: null,
         cookie: 'target_sid=fresh-member-cookie',
       },
+      {
+        url: 'https://target-origin.example/',
+        authorization: null,
+        cookie: null,
+      },
+      {
+        url: 'https://target-origin.example/favicon.ico',
+        authorization: null,
+        cookie: null,
+      },
     ]);
 
     const storedAdopted = db

@@ -41,6 +41,7 @@ import {
   inferBodyOriginFromText,
   type ArticleBodyOrigin,
 } from './body-origin.ts';
+import { extractHtmlIconUrl } from './favicon.ts';
 import { normalizeBcp47Tag } from '#lib/utils/language.ts';
 import { deriveItemHeadline } from '#lib/utils/headline.ts';
 
@@ -496,6 +497,37 @@ export function areEquivalentRedditTargetUrls(
     );
   } catch {
     return false;
+  }
+}
+
+function normalizeComparableHttpUrl(value: string): string {
+  if (!value) return '';
+  try {
+    const parsed = new URL(value);
+    parsed.hash = '';
+    if (parsed.pathname.length > 1) {
+      parsed.pathname = parsed.pathname.replace(/\/+$/, '');
+    }
+    return parsed.href;
+  } catch {
+    return value;
+  }
+}
+
+function areEquivalentTargetUrls(leftUrl: string, rightUrl: string): boolean {
+  if (!leftUrl || !rightUrl) return false;
+  if (areEquivalentRedditTargetUrls(leftUrl, rightUrl)) return true;
+  return (
+    normalizeComparableHttpUrl(leftUrl) === normalizeComparableHttpUrl(rightUrl)
+  );
+}
+
+function normalizeFeedHost(value: string | undefined): string {
+  if (!value) return '';
+  try {
+    return new URL(value).hostname.toLowerCase().replace(/^www\./, '');
+  } catch {
+    return '';
   }
 }
 
@@ -1448,14 +1480,15 @@ function parseAtom(
     }
     return '';
   };
-  const repliesLink = (index: ElementIndex) => {
+  const findRelationLink = (
+    index: ElementIndex,
+    shortRel: string,
+    ianaRel: string,
+  ) => {
     let fallbackHref = '';
     for (const element of atomChildren(index, 'link')) {
       const relation = getAttr(element, 'rel')?.trim().toLowerCase();
-      if (
-        relation !== 'replies' &&
-        relation !== 'http://www.iana.org/assignments/relation/replies'
-      ) {
+      if (relation !== shortRel && relation !== ianaRel) {
         continue;
       }
       const mimeType = normalizeAtomType(element);
@@ -1478,6 +1511,18 @@ function parseAtom(
     }
     return fallbackHref;
   };
+  const repliesLink = (index: ElementIndex) =>
+    findRelationLink(
+      index,
+      'replies',
+      'http://www.iana.org/assignments/relation/replies',
+    );
+  const relatedLink = (index: ElementIndex) =>
+    findRelationLink(
+      index,
+      'related',
+      'http://www.iana.org/assignments/relation/related',
+    );
   const selfLink = (index: ElementIndex) => {
     for (const element of atomChildren(index, 'link')) {
       const relation = getAttr(element, 'rel')?.trim().toLowerCase();
@@ -1498,11 +1543,17 @@ function parseAtom(
   const feedAuthor = firstAuthorName(atomChildren(feedIndex, 'author'));
   const feedImageRaw = text(feedIndex, 'logo') || text(feedIndex, 'icon');
   const feedLanguage = getOwnDeclaredXmlLang(root);
+  const feedLink = link(feedIndex);
+  const feedSelfUrl = selfLink(feedIndex) || undefined;
+  const feedHost =
+    normalizeFeedHost(feedLink) ||
+    normalizeFeedHost(feedSelfUrl) ||
+    normalizeFeedHost(baseUrl);
   return {
     title: atomPlainText(feedIndex, 'title'),
     description: atomPlainText(feedIndex, 'subtitle'),
-    link: link(feedIndex),
-    selfUrl: selfLink(feedIndex) || undefined,
+    link: feedLink,
+    selfUrl: feedSelfUrl,
     language: feedLanguage,
     image: {
       url: safeHttpUrl(feedImageRaw, feedDeclaredBase) || feedImageRaw,
@@ -1562,13 +1613,40 @@ function parseAtom(
             entryLink ||
             baseUrl,
         });
+        const isRedditEntry = Boolean(
+          (entryLink && isRedditUrl(entryLink)) ||
+          (baseUrl && isRedditUrl(baseUrl)),
+        );
+        let resolvedLink = entryLink;
+        let resolvedExternalUrl = redditFooterLinks.externalUrl;
+        if (!isRedditEntry && !resolvedExternalUrl) {
+          const relatedHref = relatedLink(entryIndex);
+          if (relatedHref) {
+            if (!entryLink) {
+              resolvedExternalUrl = relatedHref;
+            } else if (!areEquivalentTargetUrls(entryLink, relatedHref)) {
+              const entryHost = normalizeFeedHost(entryLink);
+              const relatedHost = normalizeFeedHost(relatedHref);
+              if (
+                feedHost &&
+                relatedHost === feedHost &&
+                entryHost !== feedHost
+              ) {
+                resolvedLink = relatedHref;
+                resolvedExternalUrl = entryLink;
+              } else {
+                resolvedExternalUrl = relatedHref;
+              }
+            }
+          }
+        }
         const entryCommentsUrl =
           repliesLink(entryIndex) || redditFooterLinks.commentsUrl;
         return {
           id: entryId,
           title: atomPlainText(entryIndex, 'title'),
-          link: entryLink,
-          externalUrl: redditFooterLinks.externalUrl,
+          link: resolvedLink,
+          externalUrl: resolvedExternalUrl,
           commentsUrl: entryCommentsUrl,
           language: getOwnDeclaredXmlLang(entry),
           baseUrl: entryDeclaredBase,
@@ -1593,7 +1671,7 @@ function parseAtom(
   };
 }
 
-function parseJsonFeed(source: string) {
+export function parseJsonFeed(source: string) {
   const feed = JSON.parse(source) as Record<string, unknown>;
   if (
     !feed ||
@@ -1614,7 +1692,7 @@ function parseJsonFeed(source: string) {
     link: coerceText(feed.home_page_url),
     selfUrl: coerceText(feed.feed_url) || undefined,
     language: normalizeBcp47Tag(coerceText(feed.language)) ?? undefined,
-    image: { url: coerceText(feed.icon) },
+    image: { url: coerceText(feed.icon) || coerceText(feed.favicon) },
     items: feed.items.flatMap((entry: unknown) => {
       if (!entry || typeof entry !== 'object') return [];
       const item = entry as Record<string, unknown>;
@@ -2084,6 +2162,7 @@ export async function fetchFeed(
         xml,
         'text/html',
       ) as unknown as Document;
+      const discoveredPageIconUrl = extractHtmlIconUrl(document, finalUrl);
       const base =
         safeHttpUrl(
           document.querySelector('head base[href]')?.getAttribute('href'),
@@ -2314,6 +2393,10 @@ export async function fetchFeed(
             normalizedSubscriptionHref !== normalizedCandidateHref
               ? normalizedCandidateHref
               : undefined;
+          const candidateFetchResult =
+            !candidateResult.imageUrl && discoveredPageIconUrl
+              ? { ...candidateResult, imageUrl: discoveredPageIconUrl }
+              : candidateResult;
           return {
             url: candidateResult.subscriptionUrl,
             ...(redirectedFromUrl ? { redirectedFromUrl } : {}),
@@ -2324,7 +2407,7 @@ export async function fetchFeed(
               inferFeedFormatFromMimeType(candidate.mimeType),
             useProxy: candidateUseProxy,
             autoEnabledProxy: candidateAutoEnabledProxy,
-            fetchResult: candidateResult,
+            fetchResult: candidateFetchResult,
             usedSensitiveAuthHeaders: Boolean(
               forwardSensitiveHeaders &&
               finalCandidateMatchesOrigin &&
@@ -2512,7 +2595,7 @@ export async function fetchFeed(
         const safeImageUrl = safeHttpUrl(imageUrl, mediaBase);
         const externalUrl = safeHttpUrl(item.externalUrl, finalUrl);
         const resolvedExternalUrl =
-          externalUrl && !areEquivalentRedditTargetUrls(externalUrl, safeUrl)
+          externalUrl && !areEquivalentTargetUrls(externalUrl, safeUrl)
             ? externalUrl
             : undefined;
         const commentsUrl = safeCommentsHttpUrl(

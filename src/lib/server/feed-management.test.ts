@@ -2109,6 +2109,16 @@ describe('feed management', () => {
             headers: { 'content-type': 'application/rss+xml' },
           });
         }
+        if (target === 'https://bsky.app/profile/bsky.app/rss') {
+          return new Response(rssDoc('@bsky.app - Bluesky'), {
+            headers: { 'content-type': 'application/rss+xml' },
+          });
+        }
+        if (target === 'https://bsky.app/profile/alice.bsky.social/rss') {
+          return new Response(rssDoc('@alice.bsky.social - Bluesky'), {
+            headers: { 'content-type': 'application/rss+xml' },
+          });
+        }
         return new Response('Not Found', { status: 404 });
       }),
     );
@@ -2230,6 +2240,33 @@ describe('feed management', () => {
           'https://mastodon.social/tags/opensource.rss',
         );
       }
+
+      // 6. Bluesky post URL synthesizes /profile/<actor>/rss and direct /rss skips duplicate platform probe
+      const bskyPost = await discoverAndValidateFeedSource({
+        url: 'https://bsky.app/profile/bsky.app/post/3kh5rjl6bgu2i',
+      });
+      expect(bskyPost.ok).toBe(true);
+      if (bskyPost.ok) {
+        expect(bskyPost.normalizedUrl).toBe(
+          'https://bsky.app/profile/bsky.app/rss',
+        );
+        expect(bskyPost.candidates[0]?.streamLabel).toBe('Profile');
+      }
+
+      const fetchSpy = vi.mocked(globalThis.fetch);
+      const callsBeforeDirectBsky = fetchSpy.mock.calls.length;
+      const bskyDirect = await discoverAndValidateFeedSource({
+        url: 'https://bsky.app/profile/alice.bsky.social/rss',
+        discoverFallbackIcon: false,
+      });
+      expect(bskyDirect.ok).toBe(true);
+      if (bskyDirect.ok) {
+        expect(bskyDirect.normalizedUrl).toBe(
+          'https://bsky.app/profile/alice.bsky.social/rss',
+        );
+        expect(bskyDirect.candidates[0]?.streamLabel).toBe('Profile');
+      }
+      expect(fetchSpy.mock.calls.length - callsBeforeDirectBsky).toBe(1);
     } finally {
       vi.stubGlobal('fetch', originalFetch);
       dnsSpy.mockRestore();

@@ -936,21 +936,14 @@ describe('ArticleList and Reader accessible toggle controls', () => {
     expect(filterButtons[1]?.getAttribute('aria-pressed')).toBe('false');
     expect(filterButtons[2]?.getAttribute('aria-pressed')).toBe('false');
 
-    const sortGroup = savedDefaultDoc.querySelector(
-      '[role="group"][aria-label="Sort saved articles"]',
+    const sortSelect = savedDefaultDoc.querySelector<HTMLSelectElement>(
+      'select[aria-label="Sort saved articles"]',
     );
-    expect(sortGroup).not.toBeNull();
-    const sortButtons = Array.from(
-      sortGroup!.querySelectorAll<HTMLButtonElement>('button'),
-    );
-    expect(sortButtons.map((btn) => btn.textContent?.trim())).toEqual([
-      'Ranked',
-      'Newest',
-      'Oldest',
-    ]);
-    expect(sortButtons[0]?.getAttribute('aria-pressed')).toBe('false');
-    expect(sortButtons[1]?.getAttribute('aria-pressed')).toBe('true');
-    expect(sortButtons[2]?.getAttribute('aria-pressed')).toBe('false');
+    expect(sortSelect).not.toBeNull();
+    expect(
+      Array.from(sortSelect!.options).map((opt) => opt.textContent?.trim()),
+    ).toEqual(['Newest', 'Ranked', 'Oldest']);
+    expect(sortSelect!.value).toBe('newest');
 
     // Unread + Ranked state updates pressed states across filter tabs and sort pills
     mockPage.url = new URL('http://localhost/saved?unread=1&sort=ranked');
@@ -975,12 +968,10 @@ describe('ArticleList and Reader accessible toggle controls', () => {
     );
     expect(activeFilterButtons[0]?.getAttribute('aria-pressed')).toBe('false');
     expect(activeFilterButtons[1]?.getAttribute('aria-pressed')).toBe('true');
-    const activeSortButtons = Array.from(
-      savedUnreadRankedDoc.querySelectorAll<HTMLButtonElement>(
-        '[role="group"][aria-label="Sort saved articles"] button',
-      ),
-    );
-    expect(activeSortButtons[0]?.getAttribute('aria-pressed')).toBe('true');
-    expect(activeSortButtons[1]?.getAttribute('aria-pressed')).toBe('false');
+    const activeSortSelect =
+      savedUnreadRankedDoc.querySelector<HTMLSelectElement>(
+        'select[aria-label="Sort saved articles"]',
+      );
+    expect(activeSortSelect?.value).toBe('ranked');
   });
 });

@@ -40,6 +40,7 @@ import {
   type CandidateAuthContext,
 } from '#lib/server/feed-preview.ts';
 import type { FetchResult } from '#lib/server/feed/fetcher.ts';
+import { discoverWebsiteIconUrl } from '#lib/server/feed/favicon.ts';
 import { coerceText } from '#lib/server/normalization.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
 import crypto from 'node:crypto';
@@ -517,6 +518,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
             : !cached.useProxy || cached.autoEnabledProxy);
       let resolved: ResolvedStreamToPersist;
 
+      let usedHtmlDiscovery = false;
       if (canReuseCached && cached) {
         resolved = {
           ...toPersistableStream(candidateContext, cached, originScopeUrl),
@@ -528,6 +530,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
           proxyBaseUrl,
           requestedUseProxy: effectiveRequestedUseProxy,
           discover,
+          discoverFallbackIcon: false,
           ...(candidateContext.outboundHeaders.authorization
             ? { authorization: candidateContext.outboundHeaders.authorization }
             : {}),
@@ -578,6 +581,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
             { status: 422 },
           );
         }
+        usedHtmlDiscovery = Boolean(discovered.usedHtmlDiscovery);
         const scopedAuth = scopePersistedStreamCredentials(
           candidateContext,
           discovered.normalizedUrl,
@@ -626,6 +630,29 @@ export const POST: RequestHandler = async ({ request, locals }) => {
           },
           { status: 409 },
         );
+      }
+
+      if (
+        !canReuseCached &&
+        !usedHtmlDiscovery &&
+        resolved.sourceType === 'rss' &&
+        !resolved.fetchResult.imageUrl
+      ) {
+        const discoveredIconUrl = await discoverWebsiteIconUrl({
+          siteUrl: resolved.fetchResult.link,
+          feedUrl: resolved.normalizedUrl,
+          proxyBaseUrl: resolved.useProxy ? proxyBaseUrl : undefined,
+          userAgent: resolved.userAgent || undefined,
+        });
+        if (discoveredIconUrl) {
+          resolved = {
+            ...resolved,
+            fetchResult: {
+              ...resolved.fetchResult,
+              imageUrl: discoveredIconUrl,
+            },
+          };
+        }
       }
 
       if (!seenCanonicalUrls.has(resolved.normalizedUrl)) {
@@ -797,6 +824,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       proxyBaseUrl,
       requestedUseProxy: singleEffectiveRequestedUseProxy,
       discover,
+      discoverFallbackIcon: false,
       ...(candidateContext.outboundHeaders.authorization
         ? { authorization: candidateContext.outboundHeaders.authorization }
         : {}),
@@ -873,6 +901,27 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       );
     }
 
+    let resolvedFetchResult = discovered.fetchResult;
+    const resolvedUseProxy = Boolean(requestedUseProxy || discovered.useProxy);
+    if (
+      !discovered.usedHtmlDiscovery &&
+      discovered.sourceType === 'rss' &&
+      !resolvedFetchResult.imageUrl
+    ) {
+      const discoveredIconUrl = await discoverWebsiteIconUrl({
+        siteUrl: resolvedFetchResult.link,
+        feedUrl: discovered.normalizedUrl,
+        proxyBaseUrl: resolvedUseProxy ? proxyBaseUrl : undefined,
+        userAgent: candidateContext.outboundHeaders.userAgent,
+      });
+      if (discoveredIconUrl) {
+        resolvedFetchResult = {
+          ...resolvedFetchResult,
+          imageUrl: discoveredIconUrl,
+        };
+      }
+    }
+
     const scopedAuth = scopePersistedStreamCredentials(
       candidateContext,
       discovered.normalizedUrl,
@@ -881,7 +930,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     const fallbackTitle = resolveFallbackStreamTitle({
       candidateTitle: !discover ? candidateTitle : '',
       normalizedUrl: discovered.normalizedUrl,
-      fetchTitle: discovered.fetchResult.title,
+      fetchTitle: resolvedFetchResult.title,
       discoveredDefaultTitle: discovered.defaultTitle,
       discoveredHasStreamTitle: Boolean(
         discovered.candidates[0]?.hasStreamTitle,
@@ -893,9 +942,9 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       normalizedUrl: discovered.normalizedUrl,
       redirectedFromUrl: discoveredRedirectedFromUrl,
       sourceMetadata: discovered.sourceMetadata,
-      useProxy: Boolean(requestedUseProxy || discovered.useProxy),
+      useProxy: resolvedUseProxy,
       hasStreamTitle: fallbackTitle.hasStreamTitle,
-      fetchResult: discovered.fetchResult,
+      fetchResult: resolvedFetchResult,
       defaultTitle: fallbackTitle.defaultTitle,
       authFingerprint: candidateContext.authFingerprint,
       ...scopedAuth,
