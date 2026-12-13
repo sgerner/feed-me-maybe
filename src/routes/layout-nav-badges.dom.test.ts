@@ -200,7 +200,7 @@ describe('primary navigation unread and saved count badges', () => {
     return target;
   }
 
-  it('renders desktop and mobile badges summing active unread feeds and all saved feeds including paused feeds', () => {
+  it('omits desktop, mobile, and sidebar count badges even when unread and saved counts are non-zero', () => {
     const target = mountLayout([
       makeFeed({
         id: 'feed-active-1',
@@ -238,86 +238,19 @@ describe('primary navigation unread and saved count badges', () => {
     const desktopSavedLink = desktopNav!.querySelector('a[href="/saved"]');
     const desktopAllLink = desktopNav!.querySelector('a[href="/"]');
 
-    expect(desktopUnreadLink?.getAttribute('aria-label')).toBe(
-      'Unread, 24 unread',
-    );
-    expect(desktopSavedLink?.getAttribute('aria-label')).toBe('Saved, 6 saved');
+    expect(desktopUnreadLink?.getAttribute('aria-label')).toBeNull();
+    expect(desktopSavedLink?.getAttribute('aria-label')).toBeNull();
     expect(desktopAllLink?.getAttribute('aria-label')).toBeNull();
 
-    const desktopUnreadBadge = desktopUnreadLink?.querySelector(
-      '[data-nav-badge="/inbox"]',
-    );
-    const desktopSavedBadge = desktopSavedLink?.querySelector(
-      '[data-nav-badge="/saved"]',
-    );
-    expect(desktopUnreadBadge?.textContent?.trim()).toBe('24');
-    expect(desktopUnreadBadge?.getAttribute('aria-hidden')).toBe('true');
-    expect(desktopUnreadBadge?.className).toContain('bg-primary-500/15');
-    expect(desktopUnreadBadge?.className).toContain('text-primary-300');
-    expect(desktopUnreadBadge?.className).toContain('tabular-nums');
-
-    expect(desktopSavedBadge?.textContent?.trim()).toBe('6');
-    expect(desktopSavedBadge?.getAttribute('aria-hidden')).toBe('true');
-    expect(desktopSavedBadge?.className).toContain('bg-white/10');
-    expect(desktopSavedBadge?.className).toContain('text-surface-200');
-    expect(desktopSavedBadge?.className).toContain('tabular-nums');
+    expect(desktopNav!.querySelector('[data-nav-badge="/inbox"]')).toBeNull();
+    expect(desktopNav!.querySelector('[data-nav-badge="/saved"]')).toBeNull();
 
     const mobileUnreadLink = mobileNav!.querySelector('a[href="/inbox"]');
     const mobileSavedLink = mobileNav!.querySelector('a[href="/saved"]');
 
-    expect(mobileUnreadLink?.getAttribute('aria-label')).toBe(
-      'Unread, 24 unread',
-    );
-    expect(mobileSavedLink?.getAttribute('aria-label')).toBe('Saved, 6 saved');
+    expect(mobileUnreadLink?.getAttribute('aria-label')).toBeNull();
+    expect(mobileSavedLink?.getAttribute('aria-label')).toBeNull();
 
-    const mobileUnreadBadge = mobileUnreadLink?.querySelector(
-      '[data-mobile-nav-badge="/inbox"]',
-    );
-    const mobileSavedBadge = mobileSavedLink?.querySelector(
-      '[data-mobile-nav-badge="/saved"]',
-    );
-    expect(mobileUnreadBadge?.textContent?.trim()).toBe('24');
-    expect(mobileUnreadBadge?.getAttribute('aria-hidden')).toBe('true');
-    expect(mobileUnreadBadge?.className).toContain('mobile-core-nav-badge');
-    expect(mobileUnreadBadge?.className).not.toContain(
-      'mobile-core-nav-badge-neutral',
-    );
-
-    expect(mobileSavedBadge?.textContent?.trim()).toBe('6');
-    expect(mobileSavedBadge?.getAttribute('aria-hidden')).toBe('true');
-    expect(mobileSavedBadge?.className).toContain('mobile-core-nav-badge');
-    expect(mobileSavedBadge?.className).toContain(
-      'mobile-core-nav-badge-neutral',
-    );
-  });
-
-  it('omits badges and count aria-labels when unread and saved totals are zero', () => {
-    const target = mountLayout([
-      makeFeed({
-        id: 'feed-zero',
-        title: 'Quiet Feed',
-        enabled: 1,
-        unread_count: 0,
-        saved_count: 0,
-      }),
-      makeFeed({
-        id: 'feed-paused-unread-only',
-        title: 'Paused With Unread',
-        enabled: 0,
-        unread_count: 15,
-        saved_count: 0,
-      }),
-    ]);
-
-    const desktopNav = target.querySelector(
-      'nav[aria-label="Primary navigation"]',
-    );
-    const mobileNav = target.querySelector(
-      'nav[aria-label="Mobile primary navigation"]',
-    );
-
-    expect(desktopNav!.querySelector('[data-nav-badge="/inbox"]')).toBeNull();
-    expect(desktopNav!.querySelector('[data-nav-badge="/saved"]')).toBeNull();
     expect(
       mobileNav!.querySelector('[data-mobile-nav-badge="/inbox"]'),
     ).toBeNull();
@@ -325,108 +258,6 @@ describe('primary navigation unread and saved count badges', () => {
       mobileNav!.querySelector('[data-mobile-nav-badge="/saved"]'),
     ).toBeNull();
 
-    expect(
-      desktopNav!.querySelector('a[href="/inbox"]')?.getAttribute('aria-label'),
-    ).toBeNull();
-    expect(
-      desktopNav!.querySelector('a[href="/saved"]')?.getAttribute('aria-label'),
-    ).toBeNull();
-    expect(
-      mobileNav!.querySelector('a[href="/inbox"]')?.getAttribute('aria-label'),
-    ).toBeNull();
-    expect(
-      mobileNav!.querySelector('a[href="/saved"]')?.getAttribute('aria-label'),
-    ).toBeNull();
-  });
-
-  it('caps mobile badges at 99+ while preserving exact counts in desktop badges and aria-labels', () => {
-    const target = mountLayout([
-      makeFeed({
-        id: 'feed-busy',
-        title: 'High Volume Feed',
-        enabled: 1,
-        unread_count: 142,
-        saved_count: 105,
-      }),
-    ]);
-
-    const desktopNav = target.querySelector(
-      'nav[aria-label="Primary navigation"]',
-    );
-    const mobileNav = target.querySelector(
-      'nav[aria-label="Mobile primary navigation"]',
-    );
-
-    expect(
-      desktopNav!
-        .querySelector('[data-nav-badge="/inbox"]')
-        ?.textContent?.trim(),
-    ).toBe('142');
-    expect(
-      desktopNav!
-        .querySelector('[data-nav-badge="/saved"]')
-        ?.textContent?.trim(),
-    ).toBe('105');
-
-    expect(
-      mobileNav!
-        .querySelector('[data-mobile-nav-badge="/inbox"]')
-        ?.textContent?.trim(),
-    ).toBe('99+');
-    expect(
-      mobileNav!
-        .querySelector('[data-mobile-nav-badge="/saved"]')
-        ?.textContent?.trim(),
-    ).toBe('99+');
-
-    expect(
-      mobileNav!.querySelector('a[href="/inbox"]')?.getAttribute('aria-label'),
-    ).toBe('Unread, 142 unread');
-    expect(
-      mobileNav!.querySelector('a[href="/saved"]')?.getAttribute('aria-label'),
-    ).toBe('Saved, 105 saved');
-  });
-
-  it('safely falls back to 0 when saved_count or unread_count is missing, undefined, or negative', () => {
-    const legacyOfflineFeed = makeFeed({
-      id: 'feed-legacy-cache',
-      title: 'Legacy Cached Feed',
-      enabled: 1,
-      unread_count: 5,
-    });
-    delete legacyOfflineFeed.saved_count;
-
-    const negativeCountFeed = makeFeed({
-      id: 'feed-negative',
-      title: 'Malformed Feed',
-      enabled: 1,
-      unread_count: -7,
-      saved_count: -3,
-    });
-
-    const target = mountLayout([legacyOfflineFeed, negativeCountFeed]);
-
-    const desktopNav = target.querySelector(
-      'nav[aria-label="Primary navigation"]',
-    );
-    const mobileNav = target.querySelector(
-      'nav[aria-label="Mobile primary navigation"]',
-    );
-
-    expect(
-      desktopNav!
-        .querySelector('[data-nav-badge="/inbox"]')
-        ?.textContent?.trim(),
-    ).toBe('5');
-    expect(
-      mobileNav!
-        .querySelector('[data-mobile-nav-badge="/inbox"]')
-        ?.textContent?.trim(),
-    ).toBe('5');
-    expect(desktopNav!.querySelector('[data-nav-badge="/saved"]')).toBeNull();
-    expect(
-      mobileNav!.querySelector('[data-mobile-nav-badge="/saved"]'),
-    ).toBeNull();
-    expect(target.textContent).not.toContain('NaN');
+    expect(desktopNav!.textContent).not.toMatch(/\b(11|13|24|40)\b/);
   });
 });
