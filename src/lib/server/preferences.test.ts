@@ -1111,6 +1111,92 @@ describe('preference learning model', () => {
     ).toEqual({ hidden: 1 });
   });
 
+  it('does not unhide stale auto-hidden articles older than AUTO_HIDE_RECONCILE_MAX_AGE_MS', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { AUTO_HIDE_RECONCILE_MAX_AGE_MS, reconcileAutoHiddenArticles } =
+      await import('./preferences');
+    const db = getDb();
+    const now = Date.now();
+    const staleTimestamp = now - AUTO_HIDE_RECONCILE_MAX_AGE_MS - 60_000;
+    const recentTimestamp = now - 60_000;
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-age-bound',
+      'https://example.com/age-bound',
+      'Age Bound',
+      now,
+      now,
+    );
+
+    db.prepare(
+      `INSERT INTO articles (
+        id, feed_id, url, title, published_at, fetched_at, read, hidden, hidden_at,
+        created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, 0, 1, ?, ?, ?)`,
+    ).run(
+      'stale-auto-hidden',
+      'feed-age-bound',
+      'https://example.com/stale-auto-hidden',
+      'Stale auto-hidden article from months ago',
+      staleTimestamp,
+      staleTimestamp,
+      staleTimestamp,
+      staleTimestamp,
+      staleTimestamp,
+    );
+
+    db.prepare(
+      `INSERT INTO articles (
+        id, feed_id, url, title, published_at, fetched_at, read, hidden, hidden_at,
+        created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, 0, 1, ?, ?, ?)`,
+    ).run(
+      'recent-auto-hidden',
+      'feed-age-bound',
+      'https://example.com/recent-auto-hidden',
+      'Recent auto-hidden article',
+      recentTimestamp,
+      recentTimestamp,
+      recentTimestamp,
+      recentTimestamp,
+      recentTimestamp,
+    );
+
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'hide-stale',
+      'stale-auto-hidden',
+      'hide',
+      staleTimestamp,
+      '{"auto":true,"reason":"preference_model"}',
+    );
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'hide-recent',
+      'recent-auto-hidden',
+      'hide',
+      recentTimestamp,
+      '{"auto":true,"reason":"preference_model"}',
+    );
+
+    expect(reconcileAutoHiddenArticles({ now })).toBe(1);
+
+    expect(
+      db
+        .prepare('SELECT hidden FROM articles WHERE id = ?')
+        .get('stale-auto-hidden'),
+    ).toEqual({ hidden: 1 });
+    expect(
+      db
+        .prepare('SELECT hidden FROM articles WHERE id = ?')
+        .get('recent-auto-hidden'),
+    ).toEqual({ hidden: 0 });
+  });
+
   it('decays eight boosts to 50% at 45 days and 25% at 90 days, and increments gently on a subsequent read', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const {
