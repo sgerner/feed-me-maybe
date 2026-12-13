@@ -100,6 +100,8 @@ describe('offline PWA contract', () => {
     expect(serviceWorker).toContain('pruneImmutableChunkCache');
     expect(serviceWorker).toContain('shouldSkipWaitingForUpgradedClients');
     expect(serviceWorker).toContain('FEED_ME_MAYBE_ACTIVATE_IF_CLIENTS_MATCH');
+    expect(serviceWorker).toContain('FEED_ME_MAYBE_SKIP_WAITING');
+    expect(serviceWorker).toContain('self.skipWaiting()');
     expect(serviceWorker).toContain("request.destination === 'image'");
     expect(serviceWorker).toContain('FEED_ME_MAYBE_CLEAR_PRIVATE_DATA');
     expect(serviceWorker).toContain("'sync'");
@@ -1702,6 +1704,87 @@ describe('offline PWA contract', () => {
       expect(
         dedupedEnv.results.querySelector('img[alt="Lead diagram"]'),
       ).not.toBeNull();
+    });
+
+    it('surfaces non-duplicate img[title] captions inline and in #image-preview in static/offline.js', async () => {
+      const env = await bootOfflinePage({
+        pathname: '/articles/offline-comic-title',
+        articles: [
+          {
+            id: 'offline-comic-title',
+            title: 'Standards',
+            url: 'https://xkcd.com/927/',
+            content: [
+              '<p><a href="https://imgs.xkcd.com/comics/standards_2x.png"><img src="https://imgs.xkcd.com/comics/standards.png" alt="Standards" title="Fortunately, the charging one has been solved."></a></p>',
+              '<figure><img src="https://example.com/dup.png" alt="Dup" title="Same caption"><figcaption>Same caption</figcaption></figure>',
+              '<figure><a href="https://example.com/full.png"><img src="https://example.com/thumb.png" alt="Thumb" title="Bonus note"></a><figcaption>Panel 2</figcaption></figure>',
+            ].join(''),
+          },
+        ],
+      });
+
+      const captions = Array.from(
+        env.results.querySelectorAll<HTMLElement>(
+          '[data-image-title-caption="true"]',
+        ),
+      );
+      expect(captions.map((el) => el.textContent)).toEqual([
+        'Fortunately, the charging one has been solved.',
+        'Bonus note',
+      ]);
+      for (const captionEl of captions) {
+        expect(captionEl.hasAttribute('data-tts-ignore')).toBe(true);
+      }
+
+      const anchors = Array.from(
+        env.results.querySelectorAll<HTMLAnchorElement>(
+          'a[data-image-link="true"]',
+        ),
+      );
+      expect(anchors).toHaveLength(2);
+
+      // Clicking the comic link prefers title over alt and sets title on preview img
+      anchors[0].dispatchEvent(
+        Object.assign(
+          new env.LinkedomEvent('click', { bubbles: true, cancelable: true }),
+          {
+            button: 0,
+            metaKey: false,
+            ctrlKey: false,
+            shiftKey: false,
+            altKey: false,
+          },
+        ),
+      );
+      const previewDialog = env.document.getElementById(
+        'image-preview',
+      ) as HTMLElement;
+      expect(previewDialog.hidden).toBe(false);
+      expect(
+        previewDialog.querySelector('.image-preview-caption')?.textContent,
+      ).toBe('Fortunately, the charging one has been solved.');
+      expect(
+        previewDialog
+          .querySelector('.image-preview-stage img')
+          ?.getAttribute('title'),
+      ).toBe('Fortunately, the charging one has been solved.');
+
+      // Clicking the figure image link combines figcaption and distinct title
+      anchors[1].dispatchEvent(
+        Object.assign(
+          new env.LinkedomEvent('click', { bubbles: true, cancelable: true }),
+          {
+            button: 0,
+            metaKey: false,
+            ctrlKey: false,
+            shiftKey: false,
+            altKey: false,
+          },
+        ),
+      );
+      expect(
+        previewDialog.querySelector('.image-preview-caption')?.textContent,
+      ).toBe('Panel 2 — Bonus note');
     });
 
     it('prefers cached AI digest records over newer non-AI fallback digests', async () => {
@@ -6737,6 +6820,260 @@ describe('offline PWA contract', () => {
       expect(noneBody.hasAttribute('lang')).toBe(false);
       expect(noneBody.getAttribute('dir')).toBe('auto');
     });
+
+    it('preserves window.scrollY across rerenderReader actions, restores saved progress and checkpoints, queues and replays reading_checkpoint with payload, auto-reads saved articles at 95%, and flushes on visibilitychange and pagehide in static/offline.js', async () => {
+      let currentScrollY = 0;
+      const scrollToCalls: number[] = [];
+      const localMap = new Map<string, string>();
+      const fakeLocalStorage = {
+        getItem: (key: string) => localMap.get(key) ?? null,
+        setItem: (key: string, value: string) => {
+          localMap.set(key, String(value));
+        },
+        removeItem: (key: string) => {
+          localMap.delete(key);
+        },
+        clear: () => localMap.clear(),
+      };
+      const sessionMap = new Map<string, string>();
+      const fakeSessionStorage = {
+        getItem: (key: string) => sessionMap.get(key) ?? null,
+        setItem: (key: string, value: string) => {
+          sessionMap.set(key, String(value));
+        },
+        removeItem: (key: string) => {
+          sessionMap.delete(key);
+        },
+        clear: () => sessionMap.clear(),
+      };
+
+      const postedBodies: Array<Record<string, unknown>> = [];
+      const fetchImpl = vi.fn<typeof fetch>(async (_input, init) => {
+        if (init?.body) {
+          postedBodies.push(
+            JSON.parse(String(init.body)) as Record<string, unknown>,
+          );
+        }
+        return Response.json({ ok: true });
+      });
+
+      let visibilityState: 'visible' | 'hidden' = 'visible';
+      const env = await bootOfflinePage({
+        pathname: '/articles/offline-long-1',
+        onLine: false,
+        scope: 'alice',
+        cookie: 'feed-me-maybe-csrf=valid-csrf',
+        withServiceWorker: false,
+        fetchImpl,
+        windowExtras: {
+          localStorage: fakeLocalStorage,
+          sessionStorage: fakeSessionStorage,
+          innerHeight: 1000,
+          get scrollY() {
+            return currentScrollY;
+          },
+          set scrollY(v: number) {
+            currentScrollY = v;
+          },
+          scrollTo: (arg1: number | { top?: number }, arg2?: number) => {
+            const nextTop =
+              typeof arg1 === 'object' && arg1 !== null
+                ? Number(arg1.top ?? 0)
+                : Number(arg2 ?? arg1 ?? 0);
+            currentScrollY = nextTop;
+            scrollToCalls.push(nextTop);
+          },
+          removeEventListener: () => undefined,
+        },
+        articles: [
+          {
+            id: 'offline-long-1',
+            title: 'Offline Long Story',
+            content:
+              '<h2 id="sec-one">Section One</h2><p>Paragraph one</p>' +
+              '<h2 id="sec-two">Section Two</h2><p>Paragraph two</p>',
+            saved: true,
+            read: false,
+            hidden: false,
+            reading_progress_ratio: 0.35,
+            reading_checkpoint_heading_id: null,
+            reading_checkpoint_heading_text: null,
+            reading_checkpoint_updated_at: 1_700_000_000_000,
+          },
+          {
+            id: 'offline-long-2',
+            title: 'Offline Second Story',
+            content: '<p>Second story body</p>',
+            saved: false,
+            read: true,
+            hidden: false,
+          },
+        ],
+      });
+
+      Object.defineProperty(env.fakeWindow, 'scrollY', {
+        configurable: true,
+        get: () => currentScrollY,
+        set: (v: number) => {
+          currentScrollY = v;
+        },
+      });
+      Object.defineProperty(env.document.documentElement, 'scrollHeight', {
+        configurable: true,
+        get: () => 2000,
+      });
+      Object.defineProperty(env.document, 'visibilityState', {
+        configurable: true,
+        get: () => visibilityState,
+      });
+
+      // 1. Scroll to 450px and click Save/Unsave -> rerenderReader preserves window.scrollY === 450
+      currentScrollY = 450;
+      const saveBtn = env.document.querySelector(
+        'button[data-action="save"]',
+      ) as HTMLButtonElement;
+      expect(saveBtn).not.toBeNull();
+      saveBtn.click();
+      await env.flush();
+      expect(currentScrollY).toBe(450);
+
+      // Re-save and mark unread so article is saved && !read for 95% auto-read check
+      const saveBtnAgain = env.document.querySelector(
+        'button[data-action="save"]',
+      ) as HTMLButtonElement;
+      saveBtnAgain.click();
+      await env.flush();
+      const readToggleBtn = env.document.querySelector(
+        'button[data-action="read"]',
+      ) as HTMLButtonElement;
+      if (readToggleBtn.textContent === 'Mark unread') {
+        readToggleBtn.click();
+        await env.flush();
+      }
+
+      // 2. Scroll to 500px (50%) and transition visibilityState to hidden -> flushes local progress & queues reading_checkpoint with checkpoint payload
+      currentScrollY = 500;
+      env.fakeWindow.dispatch('scroll');
+      visibilityState = 'hidden';
+      const visEvent = env.document.createEvent('Event');
+      visEvent.initEvent('visibilitychange', false, false);
+      env.document.dispatchEvent(visEvent);
+      await env.flush();
+
+      const progressMap = JSON.parse(
+        fakeLocalStorage.getItem('feed-me-maybe:reading-progress') ?? '{}',
+      ) as Record<string, { ratio: number; scrollTop: number }>;
+      expect(progressMap['offline-long-1']).toEqual(
+        expect.objectContaining({ ratio: 0.5, scrollTop: 500 }),
+      );
+
+      const queuedCheckpoint = Array.from(env.outboxStore.values()).find(
+        (item) =>
+          item.articleId === 'offline-long-1' &&
+          item.type === 'reading_checkpoint',
+      ) as
+        | {
+            type: string;
+            checkpoint?: {
+              ratio: number;
+              headingId: string | null;
+              headingText: string | null;
+              updatedAt: number;
+            };
+          }
+        | undefined;
+      expect(queuedCheckpoint?.checkpoint).toEqual(
+        expect.objectContaining({
+          ratio: 0.5,
+          updatedAt: expect.any(Number),
+        }),
+      );
+
+      // 3. Scroll past 95% twice on unread saved article -> queues 'read' mutation once
+      visibilityState = 'visible';
+      currentScrollY = 960;
+      env.fakeWindow.dispatch('scroll');
+      await env.flush();
+      currentScrollY = 980;
+      env.fakeWindow.dispatch('scroll');
+      await env.flush();
+
+      const readMutations = Array.from(env.outboxStore.values()).filter(
+        (item) => item.articleId === 'offline-long-1' && item.type === 'read',
+      );
+      expect(readMutations).toHaveLength(1);
+
+      // 4. Trigger pagehide -> flushes latest 98% local progress & checkpoint
+      env.fakeWindow.dispatch('pagehide');
+      await env.flush();
+      const progressAfterPageHide = JSON.parse(
+        fakeLocalStorage.getItem('feed-me-maybe:reading-progress') ?? '{}',
+      ) as Record<string, { ratio: number; scrollTop: number }>;
+      expect(progressAfterPageHide['offline-long-1']).toEqual(
+        expect.objectContaining({ ratio: 0.98, scrollTop: 980 }),
+      );
+
+      // 5. Reconnect online -> postInteractionWithCsrf replays full checkpoint payload (ratio, headingId, headingText, updatedAt)
+      env.setOnline(true);
+      await env.flush();
+      await env.flush();
+
+      const replayedCheckpoint = postedBodies.find(
+        (body) =>
+          body.articleId === 'offline-long-1' &&
+          body.type === 'reading_checkpoint',
+      );
+      expect(replayedCheckpoint).toEqual(
+        expect.objectContaining({
+          articleId: 'offline-long-1',
+          type: 'reading_checkpoint',
+          ratio: 0.98,
+          headingId: expect.anything(),
+          headingText: expect.anything(),
+          updatedAt: expect.any(Number),
+        }),
+      );
+
+      // 6. Reopening /articles/offline-long-1 in a fresh offline page restores saved scroll position from feed-me-maybe:reading-progress
+      currentScrollY = 0;
+      scrollToCalls.length = 0;
+      await bootOfflinePage({
+        pathname: '/articles/offline-long-1',
+        onLine: false,
+        scope: 'alice',
+        withServiceWorker: false,
+        windowExtras: {
+          localStorage: fakeLocalStorage,
+          innerHeight: 1000,
+          get scrollY() {
+            return currentScrollY;
+          },
+          set scrollY(v: number) {
+            currentScrollY = v;
+          },
+          scrollTo: (arg1: number | { top?: number }, arg2?: number) => {
+            const nextTop =
+              typeof arg1 === 'object' && arg1 !== null
+                ? Number(arg1.top ?? 0)
+                : Number(arg2 ?? arg1 ?? 0);
+            currentScrollY = nextTop;
+            scrollToCalls.push(nextTop);
+          },
+          removeEventListener: () => undefined,
+        },
+        articles: [
+          {
+            id: 'offline-long-1',
+            title: 'Offline Long Story',
+            content: '<p>Body</p>',
+            saved: true,
+            read: true,
+            hidden: false,
+          },
+        ],
+      });
+      expect(currentScrollY).toBe(980);
+    });
   });
 
   describe('post-login service worker registration and immutable chunk pruning', () => {
@@ -6901,6 +7238,258 @@ describe('offline PWA contract', () => {
         updateViaCache: 'none',
       });
       cleanup();
+    });
+
+    it('detects persistent waiting workers after debounce, triggers FEED_ME_MAYBE_SKIP_WAITING reload once when online, and suppresses offline or initial-install prompts', async () => {
+      vi.useFakeTimers();
+      try {
+        const { addToast, getToasts, removeToast } =
+          await import('#lib/stores/toast.svelte.ts');
+        while (getToasts().length > 0) {
+          removeToast(getToasts()[0].id);
+        }
+
+        const createEventTarget = () => {
+          const listeners = new Map<string, Set<(event?: any) => void>>();
+          return {
+            addEventListener: vi.fn(
+              (type: string, cb: (event?: any) => void) => {
+                let set = listeners.get(type);
+                if (!set) {
+                  set = new Set();
+                  listeners.set(type, set);
+                }
+                set.add(cb);
+              },
+            ),
+            removeEventListener: vi.fn(
+              (type: string, cb: (event?: any) => void) => {
+                listeners.get(type)?.delete(cb);
+              },
+            ),
+            dispatch: (type: string, event?: any) => {
+              for (const cb of [...(listeners.get(type) ?? [])]) {
+                cb(event);
+              }
+            },
+          };
+        };
+
+        const createWaitingWorker = () => {
+          const events = createEventTarget();
+          return {
+            state: 'installed' as ServiceWorkerState,
+            postMessage: vi.fn(),
+            addEventListener: events.addEventListener,
+            removeEventListener: events.removeEventListener,
+            dispatch: events.dispatch,
+          };
+        };
+
+        const setupHarness = (opts: {
+          hasController: boolean;
+          onLine?: boolean;
+          waitingWorker: ReturnType<typeof createWaitingWorker> | null;
+        }) => {
+          const idleCallbacks = new Map<number, () => void>();
+          let nextIdleId = 1;
+          const windowEvents = createEventTarget();
+          const documentEvents = createEventTarget();
+          const swEvents = createEventTarget();
+          const regEvents = createEventTarget();
+          const reloadSpy = vi.fn();
+          const registration: {
+            waiting: ReturnType<typeof createWaitingWorker> | null;
+            installing: ReturnType<typeof createWaitingWorker> | null;
+            update: ReturnType<typeof vi.fn>;
+            addEventListener: ReturnType<typeof vi.fn>;
+            removeEventListener: ReturnType<typeof vi.fn>;
+          } = {
+            waiting: opts.waitingWorker,
+            installing: null,
+            update: vi.fn(async () => undefined),
+            addEventListener: regEvents.addEventListener,
+            removeEventListener: regEvents.removeEventListener,
+          };
+          const nav = {
+            onLine: opts.onLine ?? true,
+            serviceWorker: {
+              controller: opts.hasController ? ({} as ServiceWorker) : null,
+              register: vi.fn(async () => registration),
+              addEventListener: swEvents.addEventListener,
+              removeEventListener: swEvents.removeEventListener,
+            },
+          };
+          vi.stubGlobal('window', {
+            location: { origin: 'https://reader.example', reload: reloadSpy },
+            addEventListener: windowEvents.addEventListener,
+            removeEventListener: windowEvents.removeEventListener,
+            requestIdleCallback: vi.fn((cb: () => void) => {
+              const id = nextIdleId++;
+              idleCallbacks.set(id, cb);
+              return id;
+            }),
+            cancelIdleCallback: vi.fn((id: number) => idleCallbacks.delete(id)),
+          });
+          vi.stubGlobal('document', {
+            readyState: 'complete',
+            visibilityState: 'visible',
+            querySelectorAll: () => [],
+            addEventListener: documentEvents.addEventListener,
+            removeEventListener: documentEvents.removeEventListener,
+          });
+          vi.stubGlobal('navigator', nav);
+          return {
+            idleCallbacks,
+            windowEvents,
+            documentEvents,
+            swEvents,
+            regEvents,
+            registration,
+            nav,
+            reloadSpy,
+          };
+        };
+
+        // 1. Initial install (controller === null) must never show update toast.
+        {
+          const waitingWorker = createWaitingWorker();
+          const h = setupHarness({ hasController: false, waitingWorker });
+          const onWaitingUpdate = vi.fn();
+          const cleanup = registerAuthenticatedServiceWorker({
+            enabled: true,
+            sessionId: 'sess-1',
+            pathname: '/',
+            waitingConfirmMs: 300,
+            onWaitingUpdate,
+          });
+          const [, runIdle] = [...h.idleCallbacks.entries()][0]!;
+          runIdle();
+          await Promise.resolve();
+          vi.advanceTimersByTime(1_000);
+          expect(onWaitingUpdate).not.toHaveBeenCalled();
+          cleanup();
+        }
+
+        // 2. Waiting worker that activates before debounce window does not trigger prompt.
+        {
+          const waitingWorker = createWaitingWorker();
+          const h = setupHarness({ hasController: true, waitingWorker });
+          const onWaitingUpdate = vi.fn();
+          const onWaitingCleared = vi.fn();
+          const cleanup = registerAuthenticatedServiceWorker({
+            enabled: true,
+            sessionId: 'sess-1',
+            pathname: '/',
+            waitingConfirmMs: 300,
+            onWaitingUpdate,
+            onWaitingCleared,
+          });
+          const [, runIdle] = [...h.idleCallbacks.entries()][0]!;
+          runIdle();
+          await Promise.resolve();
+          vi.advanceTimersByTime(150);
+          h.registration.waiting = null;
+          h.swEvents.dispatch('controllerchange');
+          vi.advanceTimersByTime(500);
+          expect(onWaitingUpdate).not.toHaveBeenCalled();
+          expect(onWaitingCleared).toHaveBeenCalled();
+          expect(h.reloadSpy).not.toHaveBeenCalled();
+          cleanup();
+        }
+
+        // 3. Persistent waiting worker triggers onWaitingUpdate once across focus/visibilitychange,
+        //    wires persistent toast, posts FEED_ME_MAYBE_SKIP_WAITING when online, and reloads once.
+        {
+          const waitingWorker = createWaitingWorker();
+          const h = setupHarness({ hasController: true, waitingWorker });
+          const captured: { apply: (() => void) | null } = { apply: null };
+          let updateToastId: number | null = null;
+          const onWaitingUpdate = vi.fn((applyUpdate: () => void) => {
+            captured.apply = applyUpdate;
+            if (
+              updateToastId === null ||
+              !getToasts().some((t) => t.id === updateToastId)
+            ) {
+              updateToastId = addToast(
+                'Update available',
+                'info',
+                0,
+                { label: 'Reload', run: applyUpdate },
+                { persistent: true },
+              );
+            }
+          });
+          const onWaitingCleared = vi.fn(() => {
+            if (updateToastId !== null) {
+              removeToast(updateToastId);
+              updateToastId = null;
+            }
+          });
+          const cleanup = registerAuthenticatedServiceWorker({
+            enabled: true,
+            sessionId: 'sess-1',
+            pathname: '/',
+            waitingConfirmMs: 300,
+            onWaitingUpdate,
+            onWaitingCleared,
+          });
+          const [, runIdle] = [...h.idleCallbacks.entries()][0]!;
+          runIdle();
+          await Promise.resolve();
+
+          vi.advanceTimersByTime(299);
+          expect(onWaitingUpdate).not.toHaveBeenCalled();
+          vi.advanceTimersByTime(1);
+          expect(onWaitingUpdate).toHaveBeenCalledTimes(1);
+          expect(getToasts().map((t) => t.message)).toEqual([
+            'Update available',
+          ]);
+
+          // Repeated focus and visibilitychange checks never stack duplicate update toasts.
+          h.windowEvents.dispatch('focus');
+          h.documentEvents.dispatch('visibilitychange');
+          vi.advanceTimersByTime(6_000);
+          expect(onWaitingUpdate).toHaveBeenCalledTimes(1);
+          expect(getToasts().map((t) => t.message)).toEqual([
+            'Update available',
+          ]);
+
+          // Going offline suppresses reload and clears the update toast.
+          h.nav.onLine = false;
+          h.windowEvents.dispatch('offline');
+          expect(onWaitingCleared).toHaveBeenCalledTimes(1);
+          expect(getToasts()).toHaveLength(0);
+          captured.apply?.();
+          expect(waitingWorker.postMessage).not.toHaveBeenCalledWith({
+            type: 'FEED_ME_MAYBE_SKIP_WAITING',
+          });
+          h.swEvents.dispatch('controllerchange');
+          expect(h.reloadSpy).not.toHaveBeenCalled();
+
+          // Returning online re-confirms waiting worker; applying update posts SKIP_WAITING
+          // and reloads exactly once on controllerchange.
+          h.nav.onLine = true;
+          h.windowEvents.dispatch('online');
+          vi.advanceTimersByTime(300);
+          expect(onWaitingUpdate).toHaveBeenCalledTimes(2);
+          expect(getToasts().map((t) => t.message)).toEqual([
+            'Update available',
+          ]);
+
+          captured.apply?.();
+          expect(waitingWorker.postMessage).toHaveBeenCalledWith({
+            type: 'FEED_ME_MAYBE_SKIP_WAITING',
+          });
+          h.swEvents.dispatch('controllerchange');
+          h.swEvents.dispatch('controllerchange');
+          expect(h.reloadSpy).toHaveBeenCalledTimes(1);
+          expect(getToasts()).toHaveLength(0);
+          cleanup();
+        }
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('returns devalue-compatible offline __data.json envelopes from data-envelope for stream, search, feeds, and feed detail routes with activeScope userId', async () => {

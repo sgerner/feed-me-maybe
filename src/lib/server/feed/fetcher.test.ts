@@ -4113,4 +4113,130 @@ describe('Feed Fetcher', () => {
     expect(jsonResult.items[0]?.language).toBe('pt-BR');
     expect(jsonResult.items[1]?.language).toBeUndefined();
   });
+
+  it('derives opening-text headlines and empty-body fallbacks for titleless RSS, Atom, and JSON Feed items', async () => {
+    const { fetchFeed } = await import('./fetcher');
+
+    // 1. RSS 2.0 titleless Mastodon-style items (short, multi-sentence, image-only with author, explicit title)
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(
+          `<?xml version="1.0" encoding="UTF-8"?>
+          <rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/">
+            <channel>
+              <title>@juliaevans</title>
+              <link>https://mastodon.social/@juliaevans</link>
+              <item>
+                <guid>https://mastodon.social/@juliaevans/1</guid>
+                <link>https://mastodon.social/@juliaevans/1</link>
+                <description><![CDATA[<p>Spent the morning debugging a sneaky DNS caching bug &amp; finally found the culprit.</p>]]></description>
+              </item>
+              <item>
+                <guid>https://mastodon.social/@juliaevans/2</guid>
+                <link>https://mastodon.social/@juliaevans/2</link>
+                <description><![CDATA[<p>We just shipped a faster timeline indexing pipeline for federated instances. Memory usage dropped significantly on medium servers.</p>]]></description>
+              </item>
+              <item>
+                <guid>https://mastodon.social/@juliaevans/3</guid>
+                <link>https://mastodon.social/@juliaevans/3</link>
+                <dc:creator>@juliaevans</dc:creator>
+                <description><![CDATA[<p><img src="https://cdn.mastodon.social/photo.jpg" alt="Sunset" /></p>]]></description>
+              </item>
+              <item>
+                <guid>https://mastodon.social/@juliaevans/4</guid>
+                <link>https://mastodon.social/@juliaevans/4</link>
+                <description><![CDATA[<p><img src="https://cdn.mastodon.social/photo2.jpg" /></p>]]></description>
+              </item>
+              <item>
+                <guid>https://mastodon.social/@juliaevans/5</guid>
+                <link>https://mastodon.social/@juliaevans/5</link>
+                <title>Explicit RSS Title</title>
+                <description><![CDATA[<p>Body text that should not overwrite explicit title.</p>]]></description>
+              </item>
+            </channel>
+          </rss>`,
+          { headers: { 'content-type': 'application/rss+xml' } },
+        ),
+      ),
+    );
+    const rssResult = await fetchFeed(
+      'https://mastodon.social/@juliaevans.rss',
+    );
+    expect(rssResult.success).toBe(true);
+    expect(rssResult.items.map((i) => i.title)).toEqual([
+      'Spent the morning debugging a sneaky DNS caching bug & finally found the culprit.',
+      'We just shipped a faster timeline indexing pipeline for federated instances.',
+      'Post by @juliaevans',
+      'Post from mastodon.social',
+      'Explicit RSS Title',
+    ]);
+
+    // 2. Atom titleless entries
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(
+          `<?xml version="1.0" encoding="utf-8"?>
+          <feed xmlns="http://www.w3.org/2005/Atom">
+            <title>Microblog Atom</title>
+            <id>urn:uuid:atom-titleless</id>
+            <entry>
+              <id>urn:uuid:atom-1</id>
+              <link href="https://micro.example/notes/1" />
+              <summary type="html">&lt;p&gt;Atom entry without a title tag. Second sentence stays in body.&lt;/p&gt;</summary>
+            </entry>
+            <entry>
+              <id>urn:uuid:atom-2</id>
+              <title>   </title>
+              <link href="https://micro.example/notes/2" />
+              <author><name>Ada</name></author>
+              <content type="html">&lt;img src="https://micro.example/img.png" /&gt;</content>
+            </entry>
+          </feed>`,
+          { headers: { 'content-type': 'application/atom+xml' } },
+        ),
+      ),
+    );
+    const atomResult = await fetchFeed('https://micro.example/atom.xml');
+    expect(atomResult.success).toBe(true);
+    expect(atomResult.items.map((i) => i.title)).toEqual([
+      'Atom entry without a title tag.',
+      'Post by Ada',
+    ]);
+
+    // 3. JSON Feed titleless items
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            version: 'https://jsonfeed.org/version/1.1',
+            title: 'JSON Microblog',
+            items: [
+              {
+                id: 'jf-1',
+                url: 'https://notes.example/1',
+                content_text:
+                  'Shipping JSON Feed microblog notes without titles.\nSecond line with more detail.',
+              },
+              {
+                id: 'jf-2',
+                url: 'https://notes.example/2',
+                authors: [{ name: 'Grace' }],
+                content_html: '<img src="https://notes.example/pic.jpg">',
+              },
+            ],
+          }),
+          { headers: { 'content-type': 'application/feed+json' } },
+        ),
+      ),
+    );
+    const jsonFeedResult = await fetchFeed('https://notes.example/feed.json');
+    expect(jsonFeedResult.success).toBe(true);
+    expect(jsonFeedResult.items.map((i) => i.title)).toEqual([
+      'Shipping JSON Feed microblog notes without titles.',
+      'Post by Grace',
+    ]);
+  });
 });

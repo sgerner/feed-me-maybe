@@ -7,10 +7,12 @@ import type { AiProvider, AiModel } from './types.ts';
 
 const MODELS_DEV_URL = 'https://models.dev/api.json';
 const CACHE_TTL = 1000 * 60 * 60; // 1 hour
+const STALE_REFRESH_BACKOFF_MS = 1000 * 60 * 5; // 5 minutes
 const OPENAI_API_URL = 'https://api.openai.com/v1';
 const OPENAI_COMPATIBLE_NPM = '@ai-sdk/openai-compatible';
 
 let cache: { data: Record<string, any>; timestamp: number } | null = null;
+let staleRefreshBlockedUntil = 0;
 let pendingFetch: Promise<Record<string, any>> | null = null;
 
 function isRecord(value: unknown): value is Record<string, any> {
@@ -74,7 +76,11 @@ function isTextChatModel(model: Record<string, any>): boolean {
 }
 
 async function fetchModelsDev() {
-  if (cache && Date.now() - cache.timestamp < CACHE_TTL) {
+  const now = Date.now();
+  if (
+    cache &&
+    (now - cache.timestamp < CACHE_TTL || now < staleRefreshBlockedUntil)
+  ) {
     return cache.data;
   }
 
@@ -103,9 +109,13 @@ async function fetchModelsDev() {
       }
 
       cache = { data: parsed, timestamp: Date.now() };
+      staleRefreshBlockedUntil = 0;
       return parsed;
     } catch (error) {
-      if (cache) return cache.data;
+      if (cache) {
+        staleRefreshBlockedUntil = Date.now() + STALE_REFRESH_BACKOFF_MS;
+        return cache.data;
+      }
       throw error;
     } finally {
       pendingFetch = null;

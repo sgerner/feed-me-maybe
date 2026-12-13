@@ -103,4 +103,54 @@ describe('toast store public entrypoints', () => {
     removeToast(getToasts()[0].id);
     expect(getToasts()).toHaveLength(0);
   });
+
+  it('keeps persistent toasts without auto-dismissing and protects them from MAX_VISIBLE_TOASTS eviction', () => {
+    const reload = vi.fn();
+    const undo = vi.fn();
+    const updateId = addToast(
+      'Update available',
+      'info',
+      0,
+      { label: 'Reload', run: reload },
+      { persistent: true },
+    );
+
+    vi.advanceTimersByTime(60_000);
+    expect(getToasts().map((t) => t.message)).toEqual(['Update available']);
+    expect(getToasts()[0]?.persistent).toBe(true);
+
+    // Pause/resume on persistent toasts are safe no-ops.
+    pauseToast(updateId, 'hover');
+    resumeToast(updateId, 'hover');
+    vi.advanceTimersByTime(10_000);
+    expect(getToasts()).toHaveLength(1);
+
+    // Routine info and action toasts evict each other rather than the persistent toast.
+    addToast('Synced feeds', 'success', 3000);
+    addToast('Copied link', 'info', 3000);
+    expect(getToasts().map((t) => t.message)).toEqual([
+      'Update available',
+      'Copied link',
+    ]);
+
+    addToast('Hidden article', 'info', 1000, { label: 'Undo', run: undo });
+    expect(getToasts().map((t) => t.message)).toEqual([
+      'Update available',
+      'Hidden article',
+    ]);
+
+    addToast('Queued action', 'info', 3000);
+    expect(getToasts().map((t) => t.message)).toEqual([
+      'Update available',
+      'Queued action',
+    ]);
+
+    // Routine toast still auto-dismisses while persistent toast remains.
+    vi.advanceTimersByTime(3000);
+    expect(getToasts().map((t) => t.message)).toEqual(['Update available']);
+
+    // Manual removal clears the persistent toast.
+    removeToast(updateId);
+    expect(getToasts()).toHaveLength(0);
+  });
 });

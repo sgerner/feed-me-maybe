@@ -88,6 +88,8 @@
     extractArticleImages,
     getCanonicalImageKey,
     normalizeArticleImageUrl,
+    normalizeImageTitleText,
+    resolveArticleImageCaption,
     shouldShowArticleHero,
     type ArticleImage,
   } from '#lib/utils/article-images.ts';
@@ -2257,7 +2259,7 @@
       : '',
   );
   const activeLightboxCaption = $derived(
-    (activeLightboxImage?.caption || activeLightboxImage?.alt || '').trim(),
+    activeLightboxImage ? resolveArticleImageCaption(activeLightboxImage) : '',
   );
   const sourceHref = $derived(
     mode === 'archive' || activeContentSource === 'archive'
@@ -2798,6 +2800,13 @@
       readingProgressCache.flush();
       flushReadingCheckpoint({ keepalive: true });
     };
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        scrollCoalescer.cancel();
+        readingProgressCache.flush();
+        flushReadingCheckpoint({ keepalive: true });
+      }
+    };
 
     mainScrollEl?.addEventListener('scroll', scrollCoalescer.onScroll, {
       passive: true,
@@ -2811,6 +2820,7 @@
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
     window.addEventListener('pagehide', handlePageHide);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
     window.addEventListener('storage', syncSpeechPreferencesFromStorage);
     window.addEventListener(
       SPEECH_PREFERENCES_CHANGED_EVENT,
@@ -2871,6 +2881,7 @@
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
       window.removeEventListener('pagehide', handlePageHide);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('storage', syncSpeechPreferencesFromStorage);
       window.removeEventListener(
         SPEECH_PREFERENCES_CHANGED_EVENT,
@@ -3873,6 +3884,7 @@
     failedLightboxPrimary = {};
     const cleanups: (() => void)[] = [];
     const buttons: HTMLButtonElement[] = [];
+    const titleCaptions: HTMLElement[] = [];
 
     for (const image of content.querySelectorAll('img')) {
       const anchor = image.closest<HTMLAnchorElement>('a[href]');
@@ -3897,26 +3909,50 @@
       }
 
       const wrapperTarget = picture ?? image;
-      if (wrapperTarget.closest('a[href], button') || index < 0) continue;
+      let wrappedButton: HTMLButtonElement | null = null;
+      if (!wrapperTarget.closest('a[href], button') && index >= 0) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className =
+          'block max-w-full cursor-zoom-in focus-visible:outline-2 focus-visible:outline-primary-400';
+        button.setAttribute(
+          'aria-label',
+          image.alt
+            ? `Enlarge image: ${image.alt}`
+            : `Enlarge article image ${index + 1}`,
+        );
+        button.onclick = () => {
+          syncInlineImageFallback(index, image, false);
+          syncMediaPictureSource(index, image, null);
+          openLightbox(index, button);
+        };
+        wrapperTarget.replaceWith(button);
+        button.append(wrapperTarget);
+        buttons.push(button);
+        wrappedButton = button;
+      }
 
-      const button = document.createElement('button');
-      button.type = 'button';
-      button.className =
-        'block max-w-full cursor-zoom-in focus-visible:outline-2 focus-visible:outline-primary-400';
-      button.setAttribute(
-        'aria-label',
-        image.alt
-          ? `Enlarge image: ${image.alt}`
-          : `Enlarge article image ${index + 1}`,
-      );
-      button.onclick = () => {
-        syncInlineImageFallback(index, image, false);
-        syncMediaPictureSource(index, image, null);
-        openLightbox(index, button);
-      };
-      wrapperTarget.replaceWith(button);
-      button.append(wrapperTarget);
-      buttons.push(button);
+      const titleText = normalizeImageTitleText(image.getAttribute('title'));
+      if (titleText) {
+        const figCaptionText = normalizeImageTitleText(
+          image.closest('figure')?.querySelector('figcaption')?.textContent,
+        );
+        if (titleText.toLowerCase() !== figCaptionText.toLowerCase()) {
+          const captionAnchor =
+            wrappedButton ??
+            wrapperTarget.closest('a[href], button') ??
+            wrapperTarget;
+          if (captionAnchor.parentNode) {
+            const captionEl = document.createElement('span');
+            captionEl.className = 'article-image-title-caption';
+            captionEl.setAttribute('data-image-title-caption', 'true');
+            captionEl.setAttribute('data-tts-ignore', '');
+            captionEl.textContent = titleText;
+            captionAnchor.after(captionEl);
+            titleCaptions.push(captionEl);
+          }
+        }
+      }
     }
 
     const onResize = () => {
@@ -3939,6 +3975,7 @@
     return () => {
       window.removeEventListener('resize', onResize);
       for (const cleanup of cleanups) cleanup();
+      for (const captionEl of titleCaptions) captionEl.remove();
       for (const button of buttons) button.replaceWith(...button.childNodes);
     };
   });
@@ -7436,10 +7473,12 @@
             <img
               src={activeLightboxSrc}
               alt={activeLightboxImage.alt ||
+                activeLightboxImage.title ||
                 activeLightboxImage.caption ||
                 (activeLightboxImage.source === 'hero'
                   ? `Illustration for ${article.title}`
                   : `Article image ${lightboxIndex + 1}`)}
+              title={activeLightboxImage.title || undefined}
               class="max-h-full max-w-full select-none object-contain"
               draggable="false"
               decoding="async"

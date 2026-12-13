@@ -3742,4 +3742,170 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     expect(panel.hasAttribute('role')).toBe(false);
     expect(panel.hasAttribute('aria-labelledby')).toBe(false);
   });
+
+  it('surfaces non-duplicate img[title] captions below inline images and in the lightbox without duplicating figcaption', async () => {
+    const comicContent = [
+      '<p><img src="https://imgs.xkcd.com/comics/standards.png" alt="Standards" title="Fortunately, the charging one has been solved."></p>',
+      '<figure><img src="https://example.com/dup.png" alt="Dup" title="Same caption"><figcaption>Same caption</figcaption></figure>',
+      '<figure><img src="https://example.com/diff.png" alt="Diff" title="Extra punchline"><figcaption>Figure 2</figcaption></figure>',
+    ].join('');
+
+    const { target, flushUi } = await mountReaderPage({
+      pageUrl: 'http://localhost/articles/art-1?mode=app',
+      title: 'Standards',
+      summary: null,
+      content: '<p>Full text without images.</p>',
+      pageDataOverrides: {
+        effectiveMode: 'app',
+        archiveFailed: false,
+      },
+      articleOverrides: {
+        feed_content: comicContent,
+        archive_content: null,
+        body_origin: 'crawled',
+      },
+    });
+
+    // Switch to Feed HTML tab where the comic images live
+    const feedTab = target.querySelector<HTMLButtonElement>(
+      '#reader-source-tab-feed',
+    )!;
+    const fullTab = target.querySelector<HTMLButtonElement>(
+      '#reader-source-tab-full',
+    )!;
+    expect(feedTab).not.toBeNull();
+    feedTab.click();
+    await flushUi();
+
+    const captions = Array.from(
+      target.querySelectorAll<HTMLElement>('[data-image-title-caption="true"]'),
+    );
+    expect(captions.map((el) => el.textContent)).toEqual([
+      'Fortunately, the charging one has been solved.',
+      'Extra punchline',
+    ]);
+    for (const captionEl of captions) {
+      expect(captionEl.hasAttribute('data-tts-ignore')).toBe(true);
+    }
+
+    // Open lightbox on the first image and verify title caption + title attribute
+    const zoomBtn = target.querySelector<HTMLButtonElement>(
+      'button[aria-label="Enlarge image: Standards"]',
+    )!;
+    expect(zoomBtn).not.toBeNull();
+    zoomBtn.click();
+    await flushUi();
+
+    const lightboxImg = target.querySelector<HTMLImageElement>(
+      '[role="dialog"][aria-label="Article image viewer"] img',
+    )!;
+    expect(lightboxImg).not.toBeNull();
+    expect(lightboxImg.getAttribute('title')).toBe(
+      'Fortunately, the charging one has been solved.',
+    );
+    expect(
+      target.querySelector('[data-lightbox-keep-open] p')?.textContent?.trim(),
+    ).toBe('Fortunately, the charging one has been solved.');
+
+    // Close lightbox and switch back to Full text tab; injected captions must be cleaned up
+    const closeBtn = target.querySelector<HTMLButtonElement>(
+      '[role="dialog"][aria-label="Article image viewer"] button[aria-label="Close image viewer"]',
+    );
+    closeBtn?.click();
+    fullTab.click();
+    await flushUi();
+    expect(
+      target.querySelectorAll('[data-image-title-caption="true"]'),
+    ).toHaveLength(0);
+  });
+
+  it('flushes pending local progress and reading_checkpoint with keepalive on document visibilitychange hidden and cleans up on unmount', async () => {
+    const fetchCalls: Array<{
+      url: string;
+      init?: RequestInit;
+      body: unknown;
+    }> = [];
+    const { mainEl, Event, flushUi, unmountPage } = await mountReaderPage({
+      articleOverrides: {
+        id: 'art-vis-flush',
+        saved: true,
+        read: false,
+      },
+      content: '<h2 id="sec-a">Section A</h2><p>Body content</p>',
+      fetchImpl: async (input, init) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        const body =
+          typeof init?.body === 'string' ? JSON.parse(init.body) : null;
+        fetchCalls.push({ url, init, body });
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      },
+    });
+
+    Object.defineProperty(mainEl!, 'scrollHeight', {
+      configurable: true,
+      get: () => 2000,
+    });
+    Object.defineProperty(mainEl!, 'clientHeight', {
+      configurable: true,
+      get: () => 1000,
+    });
+
+    // Wait briefly for initial restore to settle, then scroll within the 1s debounce window
+    await new Promise((r) => setTimeout(r, 90));
+    mainEl!.scrollTop = 420;
+    mainEl!.dispatchEvent(new Event('scroll'));
+    await new Promise((r) => setTimeout(r, 30));
+    await flushUi();
+
+    // Visible transition should NOT flush yet
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      get: () => 'visible',
+    });
+    document.dispatchEvent(new Event('visibilitychange'));
+    await flushUi();
+    expect(
+      fetchCalls.filter(
+        (c) =>
+          (c.body as { type?: string } | null)?.type === 'reading_checkpoint',
+      ),
+    ).toHaveLength(0);
+
+    // Hidden transition flushes local progress and sends reading_checkpoint with keepalive: true immediately
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      get: () => 'hidden',
+    });
+    document.dispatchEvent(new Event('visibilitychange'));
+    await flushUi();
+
+    const stored = JSON.parse(
+      localStorage.getItem('feed-me-maybe:reading-progress') ?? '{}',
+    ) as Record<string, { ratio: number; scrollTop: number }>;
+    expect(stored['art-vis-flush']).toEqual(
+      expect.objectContaining({ ratio: 0.42, scrollTop: 420 }),
+    );
+
+    const checkpointCalls = fetchCalls.filter(
+      (c) =>
+        c.url === '/api/interactions' &&
+        (c.body as { type?: string } | null)?.type === 'reading_checkpoint',
+    );
+    expect(checkpointCalls).toHaveLength(1);
+    expect(checkpointCalls[0]?.init?.keepalive).toBe(true);
+    expect(checkpointCalls[0]?.body).toEqual(
+      expect.objectContaining({
+        articleId: 'art-vis-flush',
+        type: 'reading_checkpoint',
+        ratio: 0.42,
+      }),
+    );
+
+    // Unmount cleans up visibilitychange listener without errors
+    await unmountPage();
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
 });

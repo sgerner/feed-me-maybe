@@ -50,6 +50,7 @@
     disclosureMenu,
   } from '#lib/utils/disclosure-menu.ts';
   import { formatContent, sanitizeHtml } from '#lib/utils/format.ts';
+  import { deduplicateCardSummary } from '#lib/utils/headline.ts';
   import AutoHideAttribution from '#lib/components/AutoHideAttribution.svelte';
   import {
     archiveAutoHidePreference,
@@ -542,18 +543,24 @@
 
   const summaryCache = new WeakMap<
     Article,
-    { source: string; formatted: string }
+    { source: string; title: string; formatted: string }
   >();
 
   function getFormattedSummary(article: Article): string {
     const source = article.summary;
     if (!source) return '';
 
+    const title = article.title ?? '';
     const cached = summaryCache.get(article);
-    if (cached?.source === source) return cached.formatted;
+    if (cached?.source === source && cached.title === title) {
+      return cached.formatted;
+    }
 
-    const formatted = stripSummaryLinks(formatContent(source));
-    summaryCache.set(article, { source, formatted });
+    const formatted = deduplicateCardSummary(
+      title,
+      stripSummaryLinks(formatContent(source)),
+    );
+    summaryCache.set(article, { source, title, formatted });
     return formatted;
   }
 
@@ -2684,6 +2691,7 @@
             {
               savedOnly,
               unreadOnly: effectiveOfflineUnreadOnly,
+              inProgressOnly,
               visibleOnly: visibilityFilter === 'visible',
               ...(visibilityFilter ? { visibility: visibilityFilter } : {}),
               snapshotAt: activeSnapshotAt,
@@ -3018,7 +3026,8 @@
         candidateArticles.map(toOfflineArticle),
         {
           savedOnly,
-          unreadOnly: isUnreadOnlyView,
+          unreadOnly: effectiveOfflineUnreadOnly,
+          inProgressOnly,
           visibleOnly: visibilityFilter === 'visible',
           ...(visibilityFilter ? { visibility: visibilityFilter } : {}),
           snapshotAt: activeSnapshotAt,
@@ -3536,12 +3545,33 @@
         ...(baseArticle.boosted !== undefined || updated.boosted !== undefined
           ? { boosted: updated.boosted }
           : {}),
+        ...(updated.reading_progress_ratio !== undefined
+          ? { reading_progress_ratio: updated.reading_progress_ratio }
+          : {}),
+        ...(updated.reading_checkpoint_heading_id !== undefined
+          ? {
+              reading_checkpoint_heading_id:
+                updated.reading_checkpoint_heading_id,
+            }
+          : {}),
+        ...(updated.reading_checkpoint_heading_text !== undefined
+          ? {
+              reading_checkpoint_heading_text:
+                updated.reading_checkpoint_heading_text,
+            }
+          : {}),
+        ...(updated.reading_checkpoint_updated_at !== undefined
+          ? {
+              reading_checkpoint_updated_at:
+                updated.reading_checkpoint_updated_at,
+            }
+          : {}),
       };
 
       const shouldRemoveUpdated = matchesArticleFilter
         ? !matchesArticleFilter(merged)
         : shouldRemoveOfflineUpdatedArticle(updated, {
-            unreadOnly: isUnreadOnlyView,
+            unreadOnly: effectiveOfflineUnreadOnly,
             savedOnly,
             historyOnly: isHistoryView,
             feedbackMode,

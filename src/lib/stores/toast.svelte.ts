@@ -7,11 +7,16 @@ export interface Toast {
   message: string;
   type: ToastType;
   action?: ToastAction;
+  persistent?: boolean;
 }
 
 export type ToastAction = {
   label: string;
   run: () => void | Promise<void>;
+};
+
+export type AddToastOptions = {
+  persistent?: boolean;
 };
 
 let nextId = 0;
@@ -70,22 +75,45 @@ export function addToast(
   type: ToastType = 'info',
   duration = 3000,
   action?: ToastAction,
-) {
+  options?: AddToastOptions,
+): number {
+  const persistent = Boolean(options?.persistent);
   const id = nextId++;
-  toasts.push({ id, message, type, ...(action ? { action } : {}) });
+  toasts.push({
+    id,
+    message,
+    type,
+    ...(action ? { action } : {}),
+    ...(persistent ? { persistent: true } : {}),
+  });
   while (toasts.length > MAX_VISIBLE_TOASTS) {
-    const nonActionCandidate = toasts.find(
-      (toast) => !toast.action && toast.id !== id,
+    const nonPersistentNonActionCandidate = toasts.find(
+      (toast) => !toast.persistent && !toast.action && toast.id !== id,
     );
-    removeToast((nonActionCandidate ?? toasts[0]).id);
+    const nonPersistentCandidate =
+      nonPersistentNonActionCandidate ??
+      toasts.find((toast) => !toast.persistent && toast.id !== id);
+    if (nonPersistentCandidate) {
+      removeToast(nonPersistentCandidate.id);
+      continue;
+    }
+    const oldestNonPersistent = toasts.find((toast) => !toast.persistent);
+    if (oldestNonPersistent) {
+      removeToast(oldestNonPersistent.id);
+      continue;
+    }
+    removeToast(toasts[0].id);
   }
 
-  const timer: ToastTimer = {
-    remainingMs: action ? 5_000 : Math.max(0, duration),
-    startedAt: null,
-    timeout: null,
-    pausedFor: new SvelteSet(),
-  };
-  toastTimers.set(id, timer);
-  startTimer(id, timer);
+  if (!persistent) {
+    const timer: ToastTimer = {
+      remainingMs: action ? 5_000 : Math.max(0, duration),
+      startedAt: null,
+      timeout: null,
+      pausedFor: new SvelteSet(),
+    };
+    toastTimers.set(id, timer);
+    startTimer(id, timer);
+  }
+  return id;
 }
