@@ -392,6 +392,11 @@ function areRedditGuidAliases(guidA: string, guidB: string): boolean {
   return Boolean(legacyA && canonicalB && legacyA === canonicalB);
 }
 
+/**
+ * Generates a deterministic article ID. Items with a GUID remain anchored to
+ * `(feedId, guid)`; GUID-less titleless items hash their derived headline
+ * instead of colliding on `"untitled"`.
+ */
 export function generateArticleId(
   feedId: string,
   url: string,
@@ -1879,6 +1884,13 @@ export function commitFetchedFeedResult(options: {
         });
       }
 
+      const isPlaceholderTitle = (
+        value: string | null | undefined,
+      ): boolean => {
+        const key = normalizeTitleKey(value);
+        return !key || key === 'untitled';
+      };
+
       const findUrlMatch = (
         normalizedUrl: string,
         title: string,
@@ -1897,7 +1909,14 @@ export function commitFetchedFeedResult(options: {
               (candidate) =>
                 normalizeGuid(candidate.guid || undefined) !== guid &&
                 titlesMatch(candidate.title, title),
-            )
+            ) ||
+            (!isPlaceholderTitle(title)
+              ? candidates.find(
+                  (candidate) =>
+                    !normalizeGuid(candidate.guid || undefined) &&
+                    isPlaceholderTitle(candidate.title),
+                )
+              : undefined)
           );
         }
         return (
@@ -1906,7 +1925,14 @@ export function commitFetchedFeedResult(options: {
               !normalizeGuid(candidate.guid || undefined) &&
               titlesMatch(candidate.title, title),
           ) ||
-          candidates.find((candidate) => titlesMatch(candidate.title, title))
+          candidates.find((candidate) => titlesMatch(candidate.title, title)) ||
+          (!isPlaceholderTitle(title)
+            ? candidates.find(
+                (candidate) =>
+                  !normalizeGuid(candidate.guid || undefined) &&
+                  isPlaceholderTitle(candidate.title),
+              )
+            : undefined)
         );
       };
 

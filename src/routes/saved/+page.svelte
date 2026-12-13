@@ -588,7 +588,7 @@
           savedOnly: true,
           unreadOnly: unreadFiltered,
           inProgressOnly: inProgressFiltered,
-          includeRetainedSaved: currentPage === 1 && !unreadFiltered,
+          includeRetainedSaved: currentPage === 1,
           isFullSavedSnapshot: isFullSinglePage || hasFullSavedIdList,
           ...(hasFullSavedIdList
             ? { savedArticleIds: currentSavedArticleIds }

@@ -22,7 +22,11 @@ import {
   persistOfflineGlobalSettings,
 } from '#lib/offline/store.ts';
 import { getToasts, removeToast } from '#lib/stores/toast.svelte.ts';
-import { OFFLINE_STORAGE_FULL_TOAST_MESSAGE } from '#lib/client/triage.ts';
+import { clearSessionExpired, markSessionExpired } from '#lib/client/auth.ts';
+import {
+  OFFLINE_STORAGE_FULL_TOAST_MESSAGE,
+  OFFLINE_SYNC_RECONCILED_EVENT,
+} from '#lib/client/triage.ts';
 import {
   SHORTCUT_SHELL_CONTEXT_KEY,
   type ShortcutKeyEvent,
@@ -7945,6 +7949,469 @@ describe('Calm Daily Briefing consolidated client controls, snapshots, offline b
       expect(ctx.target.textContent).toContain('Read 0');
       expect(ctx.target.textContent).toContain('Unread 2');
       expect(ctx.target.textContent).toContain('0 hidden read included');
+    } finally {
+      await ctx.unmountPage();
+    }
+  });
+
+  it('recovers live briefing on window online from cross-window cached fallback without refresh=1, enables scroll snapshot persistence, and routes article click and Enter to /articles/[id]', async () => {
+    const now = 1_765_000_000_000;
+    const cachedSevenDay = makeBriefingFixture({
+      windowDays: 7,
+      generatedAt: now - 3_600_000,
+      headline: 'Cached 7d Fallback Briefing',
+    });
+    const liveFourteenDay = makeBriefingFixture({
+      windowDays: 14,
+      generatedAt: now,
+      headline: 'Recovered Live 14d Briefing',
+    });
+
+    await mod.cacheDigest('reader', {
+      id: 'briefing-7',
+      generatedAt: cachedSevenDay.generatedAt,
+      payload: cachedSevenDay,
+    });
+
+    let serverReachable = false;
+    const digestRequests: URL[] = [];
+    const openCachedArticle = vi.fn().mockResolvedValue(undefined);
+
+    const ctx = await mountDigestPage(
+      async (url) => {
+        if (url.pathname === '/api/digest') {
+          digestRequests.push(new URL(url.href));
+          if (!serverReachable) {
+            throw new TypeError('Failed to fetch');
+          }
+          return Response.json(liveFourteenDay);
+        }
+        return Response.json({ ok: true });
+      },
+      {
+        initialUrl: 'http://localhost/digest?days=14',
+        buildContext: () => new Map([['openCachedArticle', openCachedArticle]]),
+      },
+    );
+    vi.stubGlobal('navigator', { onLine: false });
+    ctx.window.dispatchEvent(new ctx.Event('offline'));
+    await ctx.flushUi();
+
+    try {
+      const offlineBanner = ctx.target.querySelector(
+        '[data-offline-banner]',
+      ) as HTMLElement;
+      expect(offlineBanner).not.toBeNull();
+      expect(offlineBanner.textContent).toContain('Cross-window fallback');
+      expect(offlineBanner.textContent).toContain('Past 14 days');
+      expect(offlineBanner.textContent).toContain('Past 7 days');
+      expect(offlineBanner.textContent).not.toContain(
+        'Refresh to load the live briefing.',
+      );
+      expect(ctx.target.querySelector('h1')?.textContent?.trim()).toBe(
+        'Cached 7d Fallback Briefing',
+      );
+
+      // While in cached fallback, clicking an article uses the offline modal
+      const offlineLink = ctx.target.querySelector(
+        'section[aria-labelledby="start-here"] article[data-article-id="art-1"] [data-digest-primary-link]',
+      ) as HTMLAnchorElement;
+      expect(offlineLink).not.toBeNull();
+      offlineLink.dispatchEvent(
+        new ctx.window.MouseEvent('click', { bubbles: true, cancelable: true }),
+      );
+      await ctx.flushUi();
+      expect(openCachedArticle).toHaveBeenCalledTimes(1);
+      expect(
+        ctx.bridge.gotoCalls.some((href) => href.startsWith('/articles/')),
+      ).toBe(false);
+
+      // Reconnect: browser comes online and dispatches window online event
+      serverReachable = true;
+      vi.stubGlobal('navigator', { onLine: true });
+      ctx.window.dispatchEvent(new ctx.Event('online'));
+      await ctx.flushUi();
+
+      expect(digestRequests).toHaveLength(2);
+      expect(digestRequests[1].searchParams.get('days')).toBe('14');
+      expect(digestRequests[1].searchParams.get('refresh')).toBeNull();
+      expect(ctx.target.querySelector('[data-offline-banner]')).toBeNull();
+      expect(ctx.target.querySelector('h1')?.textContent?.trim()).toBe(
+        'Recovered Live 14d Briefing',
+      );
+
+      // Scroll snapshot persistence is re-enabled after live recovery
+      const mainEl = ctx.document.querySelector('#main-content') as HTMLElement;
+      mainEl.scrollTop = 240;
+      mainEl.dispatchEvent(new ctx.Event('scroll'));
+      ctx.window.dispatchEvent(new ctx.Event('pagehide'));
+      await ctx.flushUi();
+      const rawSnapshot = ctx.sessionStorage.getItem(
+        'feed-me-maybe:digest-snapshot:14|||',
+      );
+      expect(rawSnapshot).not.toBeNull();
+      expect(JSON.parse(rawSnapshot!).scrollTop).toBe(240);
+
+      // After live recovery, clicking an article navigates to /articles/[id]
+      const mutationsBefore = await ctx.mod.getOfflineMutations('reader');
+      const liveLink = ctx.target.querySelector(
+        'section[aria-labelledby="start-here"] article[data-article-id="art-1"] [data-digest-primary-link]',
+      ) as HTMLAnchorElement;
+      expect(liveLink).not.toBeNull();
+      liveLink.dispatchEvent(
+        new ctx.window.MouseEvent('click', { bubbles: true, cancelable: true }),
+      );
+      await ctx.flushUi();
+      expect(openCachedArticle).toHaveBeenCalledTimes(1);
+      expect(
+        ctx.bridge.gotoCalls.some((href) => href.startsWith('/articles/art-1')),
+      ).toBe(true);
+
+      // Keyboard open ('o') on a focused card also navigates to /articles/[id]
+      const gotoCountBeforeKeyboard = ctx.bridge.gotoCalls.length;
+      const liveCard = ctx.target.querySelector(
+        'section[aria-labelledby="start-here"] article[data-article-id="art-1"]',
+      ) as HTMLElement;
+      liveCard.focus();
+      liveCard.dispatchEvent(new ctx.Event('focusin', { bubbles: true }));
+      await ctx.flushUi();
+      expect(ctx.triggerShortcut('o')).toBe(true);
+      await ctx.flushUi();
+      expect(openCachedArticle).toHaveBeenCalledTimes(1);
+      expect(ctx.bridge.gotoCalls.length).toBeGreaterThan(
+        gotoCountBeforeKeyboard,
+      );
+      expect(
+        ctx.bridge.gotoCalls[ctx.bridge.gotoCalls.length - 1]?.startsWith(
+          '/articles/art-1',
+        ),
+      ).toBe(true);
+      const mutationsAfter = await ctx.mod.getOfflineMutations('reader');
+      expect(mutationsAfter.filter((m) => m.type === 'open').length).toBe(
+        mutationsBefore.filter((m) => m.type === 'open').length,
+      );
+    } finally {
+      await ctx.unmountPage();
+    }
+  });
+
+  it('reconciles live briefing on matching OFFLINE_SYNC_RECONCILED_EVENT, ignores mismatched scope, coalesces duplicate silent reconnect refreshes, and cleans up listeners on unmount', async () => {
+    const now = 1_765_100_000_000;
+    const cachedSevenDay = makeBriefingFixture({
+      windowDays: 7,
+      generatedAt: now - 3_600_000,
+      headline: 'Cached Briefing Before Sync',
+    });
+    const liveSevenDay = makeBriefingFixture({
+      windowDays: 7,
+      generatedAt: now,
+      headline: 'Live Briefing After Sync',
+    });
+
+    await mod.cacheDigest('reader', {
+      id: 'briefing-7',
+      generatedAt: cachedSevenDay.generatedAt,
+      payload: cachedSevenDay,
+    });
+
+    let mode: 'fail' | 'deferred' | 'live' = 'fail';
+    const deferred: { resolve: ((res: Response) => void) | null } = {
+      resolve: null,
+    };
+    const digestRequests: URL[] = [];
+
+    const ctx = await mountDigestPage(async (url) => {
+      if (url.pathname === '/api/digest') {
+        digestRequests.push(new URL(url.href));
+        if (mode === 'fail') {
+          return new Response('Service Unavailable', { status: 503 });
+        }
+        if (mode === 'deferred') {
+          return await new Promise<Response>((resolve) => {
+            deferred.resolve = resolve;
+          });
+        }
+        return Response.json(liveSevenDay);
+      }
+      return Response.json({ ok: true });
+    });
+    await ctx.flushUi();
+
+    try {
+      expect(digestRequests).toHaveLength(1);
+      expect(ctx.target.querySelector('[data-offline-banner]')).not.toBeNull();
+
+      // Mismatched scope is ignored
+      ctx.window.dispatchEvent(
+        new ctx.window.CustomEvent(OFFLINE_SYNC_RECONCILED_EVENT, {
+          detail: { scope: 'other-user' },
+        }),
+      );
+      await ctx.flushUi();
+      expect(digestRequests).toHaveLength(1);
+
+      // Duplicate silent reconnect events (online + matching OFFLINE_SYNC_RECONCILED_EVENT) coalesce
+      mode = 'deferred';
+      ctx.window.dispatchEvent(new ctx.Event('online'));
+      ctx.window.dispatchEvent(
+        new ctx.window.CustomEvent(OFFLINE_SYNC_RECONCILED_EVENT, {
+          detail: { scope: 'reader' },
+        }),
+      );
+      await ctx.flushUi();
+      expect(digestRequests).toHaveLength(2);
+      expect(digestRequests[1].searchParams.get('refresh')).toBeNull();
+
+      // Resolve in-flight refresh -> clears banner and renders live briefing
+      deferred.resolve?.(Response.json(liveSevenDay));
+      await ctx.flushUi();
+      expect(ctx.target.querySelector('[data-offline-banner]')).toBeNull();
+      expect(ctx.target.querySelector('h1')?.textContent?.trim()).toBe(
+        'Live Briefing After Sync',
+      );
+
+      // Unmount cleans up both online and OFFLINE_SYNC_RECONCILED_EVENT listeners
+      await ctx.unmountPage();
+      mode = 'live';
+      ctx.window.dispatchEvent(new ctx.Event('online'));
+      ctx.window.dispatchEvent(
+        new ctx.window.CustomEvent(OFFLINE_SYNC_RECONCILED_EVENT, {
+          detail: { scope: 'reader' },
+        }),
+      );
+      await ctx.flushUi();
+      expect(digestRequests).toHaveLength(2);
+    } finally {
+      await ctx.unmountPage();
+    }
+  });
+
+  it('recovers automatically from an offline error card on online/reconciled events and skips background reloads when session is expired', async () => {
+    const liveBriefing = makeBriefingFixture({
+      windowDays: 7,
+      headline: 'Recovered From Error Card',
+    });
+
+    let mode: 'offline-error' | 'live' | 'unauthorized' = 'offline-error';
+    const digestRequests: URL[] = [];
+
+    const ctx = await mountDigestPage(async (url) => {
+      if (url.pathname === '/api/digest') {
+        digestRequests.push(new URL(url.href));
+        if (mode === 'offline-error') {
+          throw new TypeError('Failed to fetch');
+        }
+        if (mode === 'unauthorized') {
+          return Response.json({ error: 'Unauthorized' }, { status: 401 });
+        }
+        return Response.json(liveBriefing);
+      }
+      return Response.json({ ok: true });
+    });
+    vi.stubGlobal('navigator', { onLine: false });
+    ctx.window.dispatchEvent(new ctx.Event('offline'));
+    await ctx.flushUi();
+
+    try {
+      expect(digestRequests).toHaveLength(1);
+      expect(ctx.target.textContent).toContain('Briefing unavailable');
+
+      // When global session is expired, online and OFFLINE_SYNC_RECONCILED_EVENT do not fetch
+      markSessionExpired();
+      vi.stubGlobal('navigator', { onLine: true });
+      mode = 'live';
+      ctx.window.dispatchEvent(new ctx.Event('online'));
+      ctx.window.dispatchEvent(
+        new ctx.window.CustomEvent(OFFLINE_SYNC_RECONCILED_EVENT, {
+          detail: { scope: 'reader' },
+        }),
+      );
+      await ctx.flushUi();
+      expect(digestRequests).toHaveLength(1);
+
+      // Clear session expiration -> online recovers from error card without refresh=1
+      clearSessionExpired();
+      ctx.window.dispatchEvent(new ctx.Event('online'));
+      await ctx.flushUi();
+      expect(digestRequests).toHaveLength(2);
+      expect(digestRequests[1].searchParams.get('refresh')).toBeNull();
+      expect(ctx.target.textContent).not.toContain('Briefing unavailable');
+      expect(ctx.target.querySelector('h1')?.textContent?.trim()).toBe(
+        'Recovered From Error Card',
+      );
+
+      // Trigger 401 -> local sessionExpired state blocks background online reload
+      mode = 'unauthorized';
+      const headerRefreshBtn = ctx.findButtonByAriaLabel('Refresh briefing');
+      ctx.activateButton(headerRefreshBtn);
+      await ctx.flushUi();
+      expect(digestRequests).toHaveLength(3);
+      expect(ctx.target.textContent).toContain('Session expired');
+
+      mode = 'live';
+      ctx.window.dispatchEvent(new ctx.Event('online'));
+      ctx.window.dispatchEvent(
+        new ctx.window.CustomEvent(OFFLINE_SYNC_RECONCILED_EVENT, {
+          detail: { scope: 'reader' },
+        }),
+      );
+      await ctx.flushUi();
+      expect(digestRequests).toHaveLength(3);
+    } finally {
+      clearSessionExpired();
+      await ctx.unmountPage();
+    }
+  });
+
+  it('provides manual non-forced reload in [data-offline-banner] alongside All feeds with online banner text and safe focus restoration', async () => {
+    const now = 1_765_200_000_000;
+    const engStory = makeDigestArticle(
+      'art-work-1',
+      'feed-alpha',
+      'Alpha Systems',
+      'Distributed consensus benchmark results',
+      95,
+      now,
+    );
+    const newsStory = makeDigestArticle(
+      'art-news-1',
+      'feed-beta',
+      'Beta Policy',
+      'Grid interconnection tariff update',
+      85,
+      now,
+    );
+    const globalBriefing = makeBriefingFixture({
+      windowDays: 7,
+      generatedAt: now - 3_600_000,
+      headline: 'Cached Global Briefing',
+      allArticles: [engStory, newsStory],
+      briefing: {
+        headline: 'Cached Global Briefing',
+        summary: 'Cached summary.',
+        topSignal: [
+          {
+            article: engStory,
+            reason: 'Work lead.',
+            status: 'new',
+            sourceCount: 1,
+            relatedArticleIds: ['art-work-1'],
+          },
+          {
+            article: newsStory,
+            reason: 'News lead.',
+            status: 'ongoing',
+            sourceCount: 1,
+            relatedArticleIds: ['art-news-1'],
+          },
+        ],
+        worthYourTime: [],
+        whatChanged: [],
+        uncertainty: [],
+      },
+    });
+    const liveWorkBriefing = makeBriefingFixture({
+      windowDays: 7,
+      generatedAt: now,
+      category: 'Work',
+      headline: 'Live Work Briefing',
+      allArticles: [engStory],
+      briefing: {
+        headline: 'Live Work Briefing',
+        summary: 'Fresh scoped briefing.',
+        topSignal: [
+          {
+            article: engStory,
+            reason: 'Work lead.',
+            status: 'new',
+            sourceCount: 1,
+            relatedArticleIds: ['art-work-1'],
+          },
+        ],
+        worthYourTime: [],
+        whatChanged: [],
+        uncertainty: [],
+      },
+    });
+
+    await mod.cacheDigest('reader', {
+      id: 'briefing-7',
+      generatedAt: globalBriefing.generatedAt,
+      payload: globalBriefing,
+    });
+
+    let serverFails = true;
+    const digestRequests: URL[] = [];
+
+    const ctx = await mountDigestPage(
+      async (url) => {
+        if (url.pathname === '/api/digest') {
+          digestRequests.push(new URL(url.href));
+          if (serverFails) {
+            return new Response('Service Unavailable', { status: 503 });
+          }
+          return Response.json(liveWorkBriefing);
+        }
+        return Response.json({ ok: true });
+      },
+      {
+        initialUrl: 'http://localhost/digest?category=Work',
+      },
+    );
+    await ctx.flushUi();
+
+    try {
+      const banner = ctx.target.querySelector(
+        '[data-offline-banner]',
+      ) as HTMLElement;
+      expect(banner).not.toBeNull();
+      expect(banner.textContent).toContain('Scoped offline cache');
+      expect(banner.textContent).toContain(
+        'Refresh to load the live briefing.',
+      );
+
+      // Preserves All feeds button and adds #digest-offline-refresh-button
+      const bannerButtons = Array.from(
+        banner.querySelectorAll<HTMLButtonElement>('button'),
+      );
+      expect(bannerButtons[0]?.textContent?.trim()).toBe('All feeds');
+      const offlineRefreshBtn = banner.querySelector(
+        '#digest-offline-refresh-button[data-offline-refresh]',
+      ) as HTMLButtonElement;
+      expect(offlineRefreshBtn).not.toBeNull();
+      expect(offlineRefreshBtn.textContent?.trim()).toBe(
+        'Refresh live briefing',
+      );
+      assertAllVisibleLabelsMatchAccessibleNames(ctx.target);
+
+      // Click manual reload while server still fails -> no refresh=1, focus stays on #digest-offline-refresh-button
+      ctx.activateButton(offlineRefreshBtn);
+      await ctx.flushUi();
+      expect(digestRequests).toHaveLength(2);
+      expect(digestRequests[1].searchParams.get('category')).toBe('Work');
+      expect(digestRequests[1].searchParams.get('refresh')).toBeNull();
+      expect(ctx.target.querySelector('[data-offline-banner]')).not.toBeNull();
+      expect(ctx.document.activeElement).toBe(
+        ctx.target.querySelector('#digest-offline-refresh-button'),
+      );
+
+      // Now server recovers -> click manual reload -> banner unmounts and focus moves to header Refresh button
+      serverFails = false;
+      const offlineRefreshBtnAfter = ctx.target.querySelector(
+        '#digest-offline-refresh-button',
+      ) as HTMLButtonElement;
+      ctx.activateButton(offlineRefreshBtnAfter);
+      await ctx.flushUi();
+      expect(digestRequests).toHaveLength(3);
+      expect(digestRequests[2].searchParams.get('category')).toBe('Work');
+      expect(digestRequests[2].searchParams.get('refresh')).toBeNull();
+      expect(ctx.target.querySelector('[data-offline-banner]')).toBeNull();
+      expect(ctx.target.querySelector('h1')?.textContent?.trim()).toBe(
+        'Live Work Briefing',
+      );
+      expect(ctx.document.activeElement).toBe(
+        ctx.findButtonByAriaLabel('Refresh briefing'),
+      );
     } finally {
       await ctx.unmountPage();
     }

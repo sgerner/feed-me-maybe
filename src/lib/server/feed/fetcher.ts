@@ -42,6 +42,7 @@ import {
   type ArticleBodyOrigin,
 } from './body-origin.ts';
 import { normalizeBcp47Tag } from '#lib/utils/language.ts';
+import { deriveItemHeadline } from '#lib/utils/headline.ts';
 
 export type { ArticleBodyOrigin } from './body-origin.ts';
 
@@ -2546,17 +2547,27 @@ export async function fetchFeed(
           return 'summary';
         })();
 
+        const author =
+          (
+            coerceText(item.creator) ||
+            coerceText(item.author) ||
+            coerceText(item['dc:creator'])
+          ).slice(0, MAX_AUTHOR_LENGTH) || undefined;
+
         return attachLazySanitizedBodies(
           {
             guid: identifier || undefined,
             url: safeUrl,
-            title: coerceText(item.title) || 'Untitled',
-            author:
-              (
-                coerceText(item.creator) ||
-                coerceText(item.author) ||
-                coerceText(item['dc:creator'])
-              ).slice(0, MAX_AUTHOR_LENGTH) || undefined,
+            title: deriveItemHeadline({
+              title: coerceText(item.title),
+              summaryHtml: summary,
+              contentHtml: content,
+              summaryPlain,
+              contentPlain,
+              author,
+              url: safeUrl,
+            }),
+            author,
             bodyOrigin: resolvedBodyOrigin,
             imageUrl: safeImageUrl || undefined,
             externalUrl: resolvedExternalUrl,

@@ -413,4 +413,124 @@ describe('models.dev catalog compatibility', () => {
     expect(byId.get('dataDocs')?.docsUrl).toBeUndefined();
     expect(byId.get('credDocs')?.docsUrl).toBeUndefined();
   });
+
+  it('reuses stale cache without refetching during the backoff window after a failed refresh', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
+    vi.resetModules();
+
+    const mockFetch = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json(VALID_DEEPSEEK_CATALOG))
+      .mockRejectedValueOnce(new Error('upstream timeout'));
+    vi.stubGlobal('fetch', mockFetch);
+
+    const freshModule = await import('./models-dev');
+    const initial = await freshModule.getProviders();
+    expect(initial.map((p) => p.id)).toEqual(['deepseek']);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+
+    // Expire the 1-hour cache TTL and verify concurrent callers share a single refresh.
+    vi.advanceTimersByTime(60 * 60 * 1000 + 1);
+    const [firstStale, concurrentStale] = await Promise.all([
+      freshModule.getProviders(),
+      freshModule.getProviders(),
+    ]);
+    expect(firstStale.map((p) => p.id)).toEqual(['deepseek']);
+    expect(concurrentStale.map((p) => p.id)).toEqual(['deepseek']);
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+
+    // Subsequent calls during the 5-minute backoff window must not call fetch.
+    const immediateRetry = await freshModule.getProviders();
+    expect(immediateRetry.map((p) => p.id)).toEqual(['deepseek']);
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+
+    vi.advanceTimersByTime(5 * 60 * 1000 - 1);
+    const beforeExpiry = await freshModule.getProviders();
+    expect(beforeExpiry.map((p) => p.id)).toEqual(['deepseek']);
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('retries fetch after the stale refresh backoff expires, recovers fresh data, and resets backoff', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
+    vi.resetModules();
+
+    const updatedCatalog = {
+      openai: {
+        name: 'OpenAI',
+        npm: '@ai-sdk/openai',
+        api: null,
+        env: ['OPENAI_API_KEY'],
+        models: {
+          'gpt-4o': {
+            name: 'GPT-4o',
+            limit: { context: 128_000 },
+            modalities: { input: ['text'], output: ['text'] },
+          },
+        },
+      },
+    };
+
+    const mockFetch = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json(VALID_DEEPSEEK_CATALOG))
+      .mockRejectedValueOnce(new Error('temporary outage'))
+      .mockResolvedValueOnce(Response.json(updatedCatalog))
+      .mockRejectedValueOnce(new Error('second outage'));
+    vi.stubGlobal('fetch', mockFetch);
+
+    const freshModule = await import('./models-dev');
+    const initial = await freshModule.getProviders();
+    expect(initial.map((p) => p.id)).toEqual(['deepseek']);
+
+    // Expire cache and trigger failed stale refresh.
+    vi.advanceTimersByTime(60 * 60 * 1000 + 1);
+    const stale = await freshModule.getProviders();
+    expect(stale.map((p) => p.id)).toEqual(['deepseek']);
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+
+    // Advance past the 5-minute backoff window to recover fresh catalog data.
+    vi.advanceTimersByTime(5 * 60 * 1000);
+    const recovered = await freshModule.getProviders();
+    expect(recovered.map((p) => p.id)).toEqual(['openai']);
+    expect(mockFetch).toHaveBeenCalledTimes(3);
+
+    // Recovered catalog is fresh for the full 1-hour TTL without refetching.
+    vi.advanceTimersByTime(60 * 60 * 1000 - 1);
+    const stillFresh = await freshModule.getProviders();
+    expect(stillFresh.map((p) => p.id)).toEqual(['openai']);
+    expect(mockFetch).toHaveBeenCalledTimes(3);
+
+    // Once expired again, another failure re-enters backoff and serves the recovered cache.
+    vi.advanceTimersByTime(1);
+    const staleRecovered = await freshModule.getProviders();
+    expect(staleRecovered.map((p) => p.id)).toEqual(['openai']);
+    expect(mockFetch).toHaveBeenCalledTimes(4);
+
+    const blockedAgain = await freshModule.getProviders();
+    expect(blockedAgain.map((p) => p.id)).toEqual(['openai']);
+    expect(mockFetch).toHaveBeenCalledTimes(4);
+  });
+
+  it('retries fetch immediately on the next call after a cold-cache error', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
+    vi.resetModules();
+
+    const mockFetch = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('network down'))
+      .mockResolvedValueOnce(Response.json(VALID_DEEPSEEK_CATALOG));
+    vi.stubGlobal('fetch', mockFetch);
+
+    const freshModule = await import('./models-dev');
+    await expect(freshModule.getProviders()).rejects.toThrow('network down');
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+
+    // Without advancing time, cold-cache errors must not activate stale refresh backoff.
+    const recovered = await freshModule.getProviders();
+    expect(recovered.map((p) => p.id)).toEqual(['deepseek']);
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+  });
 });

@@ -6588,6 +6588,120 @@ describe('offline article cache', () => {
     });
   });
 
+  it('retains pending unread offline saves in reconcileArticlesWithOfflineState when unreadOnly and includeRetainedSaved are true while excluding read cached saves', async () => {
+    await activateOfflineUser('reader');
+    const { enqueueOfflineMutation } = await import('./outbox');
+    const { reconcileArticlesWithOfflineState } = await import('./store');
+
+    await cacheArticles('reader', [
+      {
+        id: 'server-unread-saved',
+        url: 'https://example.com/server-unread-saved',
+        title: 'Server Unread Saved',
+        read: false,
+        saved: true,
+        saved_at: 4_000,
+      },
+      {
+        id: 'server-read-pending',
+        url: 'https://example.com/server-read-pending',
+        title: 'Server Read Pending',
+        read: false,
+        saved: true,
+        saved_at: 3_500,
+      },
+      {
+        id: 'offline-pending-unread-save',
+        url: 'https://example.com/offline-pending-unread-save',
+        title: 'Offline Pending Unread Save',
+        read: false,
+        saved: false,
+        saved_at: 3_000,
+      },
+      {
+        id: 'offline-cached-read-save',
+        url: 'https://example.com/offline-cached-read-save',
+        title: 'Offline Cached Read Save',
+        read: true,
+        saved: true,
+        saved_at: 2_500,
+        local_only: true,
+      },
+      {
+        id: 'offline-pending-save-then-read',
+        url: 'https://example.com/offline-pending-save-then-read',
+        title: 'Offline Pending Save Then Read',
+        read: false,
+        saved: false,
+        saved_at: 2_000,
+      },
+    ]);
+
+    await enqueueOfflineMutation('reader', {
+      articleId: 'server-read-pending',
+      type: 'read',
+    });
+    await enqueueOfflineMutation('reader', {
+      articleId: 'offline-pending-unread-save',
+      type: 'save',
+    });
+    await enqueueOfflineMutation('reader', {
+      articleId: 'offline-pending-save-then-read',
+      type: 'save',
+    });
+    await enqueueOfflineMutation('reader', {
+      articleId: 'offline-pending-save-then-read',
+      type: 'read',
+    });
+
+    const serverSnapshot = [
+      {
+        id: 'server-unread-saved',
+        url: 'https://example.com/server-unread-saved',
+        title: 'Server Unread Saved',
+        read: false,
+        saved: true,
+        saved_at: 4_000,
+      },
+      {
+        id: 'server-read-pending',
+        url: 'https://example.com/server-read-pending',
+        title: 'Server Read Pending',
+        read: false,
+        saved: true,
+        saved_at: 3_500,
+      },
+    ];
+
+    const reconciled = await reconcileArticlesWithOfflineState(
+      'reader',
+      serverSnapshot,
+      {
+        savedOnly: true,
+        unreadOnly: true,
+        includeRetainedSaved: true,
+        isFullSavedSnapshot: false,
+      },
+    );
+
+    expect(reconciled.map((article) => article.id)).toEqual([
+      'server-unread-saved',
+      'offline-pending-unread-save',
+    ]);
+    expect(reconciled[0]).toMatchObject({
+      id: 'server-unread-saved',
+      local_only: false,
+      read: false,
+      saved: true,
+    });
+    expect(reconciled[1]).toMatchObject({
+      id: 'offline-pending-unread-save',
+      local_only: true,
+      read: false,
+      saved: true,
+    });
+  });
+
   it('sorts saved articles by offline_base_rank_score, keeps stream diversity, and preserves diversified scores across un-diversified merges', async () => {
     await cacheArticles('reader', [
       {

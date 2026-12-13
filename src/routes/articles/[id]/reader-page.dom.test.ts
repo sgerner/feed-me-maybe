@@ -3743,6 +3743,82 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     expect(panel.hasAttribute('aria-labelledby')).toBe(false);
   });
 
+  it('surfaces non-duplicate img[title] captions below inline images and in the lightbox without duplicating figcaption', async () => {
+    const comicContent = [
+      '<p><img src="https://imgs.xkcd.com/comics/standards.png" alt="Standards" title="Fortunately, the charging one has been solved."></p>',
+      '<figure><img src="https://example.com/dup.png" alt="Dup" title="Same caption"><figcaption>Same caption</figcaption></figure>',
+      '<figure><img src="https://example.com/diff.png" alt="Diff" title="Extra punchline"><figcaption>Figure 2</figcaption></figure>',
+    ].join('');
+
+    const { target, flushUi } = await mountReaderPage({
+      pageUrl: 'http://localhost/articles/art-1?mode=app',
+      title: 'Standards',
+      summary: null,
+      content: '<p>Full text without images.</p>',
+      pageDataOverrides: {
+        effectiveMode: 'app',
+        archiveFailed: false,
+      },
+      articleOverrides: {
+        feed_content: comicContent,
+        archive_content: null,
+        body_origin: 'crawled',
+      },
+    });
+
+    // Switch to Feed HTML tab where the comic images live
+    const feedTab = target.querySelector<HTMLButtonElement>(
+      '#reader-source-tab-feed',
+    )!;
+    const fullTab = target.querySelector<HTMLButtonElement>(
+      '#reader-source-tab-full',
+    )!;
+    expect(feedTab).not.toBeNull();
+    feedTab.click();
+    await flushUi();
+
+    const captions = Array.from(
+      target.querySelectorAll<HTMLElement>('[data-image-title-caption="true"]'),
+    );
+    expect(captions.map((el) => el.textContent)).toEqual([
+      'Fortunately, the charging one has been solved.',
+      'Extra punchline',
+    ]);
+    for (const captionEl of captions) {
+      expect(captionEl.hasAttribute('data-tts-ignore')).toBe(true);
+    }
+
+    // Open lightbox on the first image and verify title caption + title attribute
+    const zoomBtn = target.querySelector<HTMLButtonElement>(
+      'button[aria-label="Enlarge image: Standards"]',
+    )!;
+    expect(zoomBtn).not.toBeNull();
+    zoomBtn.click();
+    await flushUi();
+
+    const lightboxImg = target.querySelector<HTMLImageElement>(
+      '[role="dialog"][aria-label="Article image viewer"] img',
+    )!;
+    expect(lightboxImg).not.toBeNull();
+    expect(lightboxImg.getAttribute('title')).toBe(
+      'Fortunately, the charging one has been solved.',
+    );
+    expect(
+      target.querySelector('[data-lightbox-keep-open] p')?.textContent?.trim(),
+    ).toBe('Fortunately, the charging one has been solved.');
+
+    // Close lightbox and switch back to Full text tab; injected captions must be cleaned up
+    const closeBtn = target.querySelector<HTMLButtonElement>(
+      '[role="dialog"][aria-label="Article image viewer"] button[aria-label="Close image viewer"]',
+    );
+    closeBtn?.click();
+    fullTab.click();
+    await flushUi();
+    expect(
+      target.querySelectorAll('[data-image-title-caption="true"]'),
+    ).toHaveLength(0);
+  });
+
   it('flushes pending local progress and reading_checkpoint with keepalive on document visibilitychange hidden and cleans up on unmount', async () => {
     const fetchCalls: Array<{
       url: string;

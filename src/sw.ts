@@ -335,6 +335,11 @@ self.addEventListener('message', (event) => {
     return;
   }
 
+  if (message.type === 'FEED_ME_MAYBE_SKIP_WAITING') {
+    event.waitUntil(self.skipWaiting());
+    return;
+  }
+
   if (message.type === 'FEED_ME_MAYBE_ACTIVATE_IF_CLIENTS_MATCH') {
     const sourceClientId =
       event.source && 'id' in event.source ? event.source.id : null;

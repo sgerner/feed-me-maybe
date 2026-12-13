@@ -5395,7 +5395,9 @@
   function isSkippedOfflineSpeechElement(el) {
     const tag = el.tagName.toLowerCase();
     if (OFFLINE_SPEECH_SKIPPED_TAGS.has(tag)) return true;
-    if (el.hasAttribute('hidden')) return true;
+    if (el.hasAttribute('hidden') || el.hasAttribute('data-tts-ignore')) {
+      return true;
+    }
     if (
       (el.getAttribute('aria-hidden') || '').trim().toLowerCase() === 'true'
     ) {
@@ -6053,10 +6055,64 @@
    *   src: string,
    *   fallbackSrc: string | null,
    *   alt: string,
+   *   title: string | null,
    *   caption: string,
    *   linkHref: string | null
    * }} OfflineImagePreviewData
    */
+
+  /**
+   * @param {string | null | undefined} value
+   * @returns {string}
+   */
+  function normalizeOfflineImageText(value) {
+    return (value || '').replace(/\s+/g, ' ').trim();
+  }
+
+  /**
+   * @param {string | null | undefined} figCaption
+   * @param {string | null | undefined} title
+   * @param {string | null | undefined} alt
+   * @returns {string}
+   */
+  function resolveOfflineImageCaption(figCaption, title, alt) {
+    const cleanCaption = normalizeOfflineImageText(figCaption);
+    const cleanTitle = normalizeOfflineImageText(title);
+    const cleanAlt = normalizeOfflineImageText(alt);
+    if (cleanCaption && cleanTitle) {
+      if (cleanCaption.toLowerCase() === cleanTitle.toLowerCase()) {
+        return cleanCaption;
+      }
+      return cleanCaption + ' — ' + cleanTitle;
+    }
+    return cleanCaption || cleanTitle || cleanAlt;
+  }
+
+  /**
+   * @param {HTMLElement} container
+   */
+  function appendOfflineImageTitleCaptions(container) {
+    for (const img of Array.from(container.querySelectorAll('img'))) {
+      const titleText = normalizeOfflineImageText(img.getAttribute('title'));
+      if (!titleText) continue;
+      const figure = img.closest('figure');
+      const figCaptionEl = figure ? figure.querySelector('figcaption') : null;
+      const figCaptionText = figCaptionEl
+        ? normalizeOfflineImageText(figCaptionEl.textContent)
+        : '';
+      if (titleText.toLowerCase() === figCaptionText.toLowerCase()) continue;
+      const wrapperTarget = img.closest('picture') || img;
+      const captionAnchor =
+        wrapperTarget.closest('a[href], button') || wrapperTarget;
+      if (!captionAnchor.parentNode) continue;
+      const captionEl = document.createElement('span');
+      captionEl.className = 'article-image-title-caption';
+      captionEl.setAttribute('data-image-title-caption', 'true');
+      captionEl.setAttribute('data-tts-ignore', 'true');
+      captionEl.textContent = titleText;
+      captionAnchor.after(captionEl);
+    }
+  }
 
   /**
    * @param {boolean} restoreFocus
@@ -6142,19 +6198,24 @@
         ? inlineSrc
         : null;
     const alt = img ? (img.getAttribute('alt') || '').trim() : '';
+    const title = img
+      ? normalizeOfflineImageText(img.getAttribute('title'))
+      : '';
     const figure = anchor.closest('figure');
     const figCaptionEl = figure ? figure.querySelector('figcaption') : null;
     const figCaption = figCaptionEl
-      ? (figCaptionEl.textContent || '').replace(/\s+/g, ' ').trim()
+      ? normalizeOfflineImageText(figCaptionEl.textContent)
       : '';
-    const caption = figCaption || alt;
+    const caption = resolveOfflineImageCaption(figCaption, title, alt);
     return {
       src: primarySrc,
       fallbackSrc,
       alt:
         alt ||
+        title ||
         caption ||
         'Illustration for ' + (articleTitle || 'Untitled story'),
+      title: title || null,
       caption,
       linkHref: !upgradesToHref && href ? href : null,
     };
@@ -6186,6 +6247,9 @@
     const previewImg = document.createElement('img');
     previewImg.setAttribute('src', preview.src);
     previewImg.setAttribute('alt', preview.alt);
+    if (preview.title) {
+      previewImg.setAttribute('title', preview.title);
+    }
     previewImg.setAttribute('decoding', 'async');
     let triedFallback = false;
     previewImg.addEventListener('error', () => {
@@ -6346,6 +6410,7 @@
       body.setAttribute('lang', resolvedArticleLang);
     }
     renderRichBody(body, article.content || article.summary, readerBaseUrl);
+    appendOfflineImageTitleCaptions(body);
 
     const outlineHeadings = extractOfflineOutlineHeadings(body, article.title);
     const outlineControl = createOfflineOutlineNav(

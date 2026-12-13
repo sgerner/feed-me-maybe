@@ -13,6 +13,8 @@
   import {
     isImageTargetUrl,
     normalizeArticleImageUrl,
+    normalizeImageTitleText,
+    resolveArticleImageCaption,
     shouldShowArticleHero,
   } from '#lib/utils/article-images.ts';
   import {
@@ -715,6 +717,7 @@
     src: string;
     fallbackSrc?: string;
     alt: string;
+    title?: string;
     caption: string;
     linkHref?: string;
   };
@@ -1301,6 +1304,31 @@
     );
     cachedOutlineHeadings = filtered;
     cachedHeadingElements = resolveHeadingElements(bodyEl, filtered);
+
+    const titleCaptions: HTMLElement[] = [];
+    for (const image of bodyEl.querySelectorAll('img')) {
+      const titleText = normalizeImageTitleText(image.getAttribute('title'));
+      if (!titleText) continue;
+      const figCaptionText = normalizeImageTitleText(
+        image.closest('figure')?.querySelector('figcaption')?.textContent,
+      );
+      if (titleText.toLowerCase() === figCaptionText.toLowerCase()) continue;
+      const wrapperTarget = image.closest('picture') ?? image;
+      const captionAnchor =
+        wrapperTarget.closest('a[href], button') ?? wrapperTarget;
+      if (!captionAnchor.parentNode) continue;
+      const captionEl = document.createElement('span');
+      captionEl.className = 'article-image-title-caption';
+      captionEl.setAttribute('data-image-title-caption', 'true');
+      captionEl.setAttribute('data-tts-ignore', '');
+      captionEl.textContent = titleText;
+      captionAnchor.after(captionEl);
+      titleCaptions.push(captionEl);
+    }
+
+    return () => {
+      for (const captionEl of titleCaptions) captionEl.remove();
+    };
   });
 
   $effect(() => {
@@ -2151,31 +2179,33 @@
       focusGuard.retain(fallbacks, { preventScroll: true });
     }
     if (shouldRecordOpen) {
-      try {
-        await enqueueOfflineMutation(scope, {
-          articleId: target.id,
-          type: 'open',
-          hideOnOpen,
-          articleSnapshot: target,
+      cachedAvailableArticles = cachedAvailableArticles.map((entry) =>
+        entry.id === target.id ? nextRead : entry,
+      );
+      window.dispatchEvent(
+        new CustomEvent('feed-me-maybe:offline-article-updated', {
+          detail: nextRead,
+        }),
+      );
+      void enqueueOfflineMutation(scope, {
+        articleId: target.id,
+        type: 'open',
+        hideOnOpen,
+        articleSnapshot: target,
+      })
+        .then(() => {
+          void refreshOfflineStatus(scope);
+        })
+        .catch(() => {
+          // Ignore read queue errors while browsing offline.
         });
-        cachedAvailableArticles = cachedAvailableArticles.map((entry) =>
-          entry.id === target.id ? nextRead : entry,
-        );
-        window.dispatchEvent(
-          new CustomEvent('feed-me-maybe:offline-article-updated', {
-            detail: nextRead,
-          }),
-        );
-        void refreshOfflineStatus(scope);
-      } catch {
-        // Ignore read queue errors while browsing offline.
-      }
     }
   }
 
   async function updateCachedArticle(type: OfflineMutationType) {
     const article = cachedArticle;
     if (!article || cachedActionPending) return;
+    const scope = userId;
     const activeBeforeAction =
       typeof document !== 'undefined' &&
       cachedReader &&
@@ -2192,12 +2222,18 @@
         getQueueDismissalChange(cachedReaderOrigin, type) === true);
     const nextNeighborBeforeDismiss = cachedQueueNeighbors.next;
     cachedActionPending = true;
-    try {
-      await enqueueOfflineMutation(userId, {
-        articleId: article.id,
-        type,
-        articleSnapshot: article,
+    void enqueueOfflineMutation(scope, {
+      articleId: article.id,
+      type,
+      articleSnapshot: article,
+    })
+      .then(() => {
+        void refreshOfflineStatus(scope);
+      })
+      .catch(() => {
+        addToast('Could not queue the article action', 'error');
       });
+    try {
       if (cachedArticle?.id === article.id) {
         const updated = applyMutationToArticle(cachedArticle, type);
         cachedArticle = updated;
@@ -2225,7 +2261,6 @@
         }
       }
       addToast('Action queued for sync', 'info');
-      void refreshOfflineStatus(userId);
     } catch {
       addToast('Could not queue the article action', 'error');
     } finally {
@@ -2294,21 +2329,26 @@
               ? inlineSrc
               : undefined;
           const alt = img?.getAttribute('alt')?.trim() ?? '';
-          const figCaption =
-            anchor
-              .closest('figure')
-              ?.querySelector('figcaption')
-              ?.textContent?.replace(/\s+/g, ' ')
-              .trim() ?? '';
+          const title = normalizeImageTitleText(img?.getAttribute('title'));
+          const figCaption = normalizeImageTitleText(
+            anchor.closest('figure')?.querySelector('figcaption')?.textContent,
+          );
+          const caption = resolveArticleImageCaption({
+            caption: figCaption,
+            title,
+            alt,
+          });
           openCachedImagePreview(
             {
               src: primarySrc,
               ...(fallbackSrc ? { fallbackSrc } : {}),
               alt:
                 alt ||
+                title ||
                 figCaption ||
                 `Illustration for ${cachedArticle?.title || 'article'}`,
-              caption: figCaption || alt,
+              ...(title ? { title } : {}),
+              caption,
               ...(!upgradesToHref && normalizedHref
                 ? { linkHref: normalizedHref }
                 : {}),
@@ -2855,12 +2895,60 @@
     }).catch(() => undefined);
   });
 
+  let updateToastId: number | null = null;
+  let updateToastDismissed = false;
+  let pendingUpdateApply: (() => void) | null = null;
+
+  function clearUpdateToast() {
+    if (updateToastId !== null) {
+      removeToast(updateToastId);
+      updateToastId = null;
+    }
+  }
+
+  $effect(() => {
+    if (browserOffline || offlineState === 'offline') {
+      clearUpdateToast();
+    }
+  });
+
   $effect(() =>
     registerAuthenticatedServiceWorker({
       enabled: !import.meta.env.DEV,
       sessionId: effectiveSessionId,
       pathname: page.url.pathname,
       setupComplete: data.setupComplete,
+      onWaitingUpdate: (applyUpdate) => {
+        pendingUpdateApply = applyUpdate;
+        if (
+          updateToastDismissed ||
+          browserOffline ||
+          offlineState === 'offline' ||
+          (typeof navigator !== 'undefined' && navigator.onLine === false)
+        ) {
+          return;
+        }
+        if (
+          updateToastId !== null &&
+          toasts.some((toast) => toast.id === updateToastId)
+        ) {
+          return;
+        }
+        updateToastId = addToast(
+          'Update available',
+          'info',
+          0,
+          {
+            label: 'Reload',
+            run: () => pendingUpdateApply?.(),
+          },
+          { persistent: true },
+        );
+      },
+      onWaitingCleared: () => {
+        pendingUpdateApply = null;
+        clearUpdateToast();
+      },
     }),
   );
 
@@ -3678,11 +3766,12 @@
             if (wasBlocked) {
               liveStreamNeedsSignIn = false;
               clearSessionExpired();
-              void retryBlockedOfflineMutations(userId, {
-                fetchImpl: offlineBrowserFetch,
-              })
-                .then(() => refreshOfflineStatus(userId))
-                .catch(() => refreshOfflineStatus(userId));
+              void refreshOfflineStatus(userId);
+              window.dispatchEvent(
+                new CustomEvent('feed-me-maybe:replay-outbox', {
+                  detail: { resumeAuth: true, scope: userId },
+                }),
+              );
             }
             if (!isSaveDataEnabled()) {
               shouldScheduleReconnect = false;
@@ -5686,6 +5775,7 @@
                 ? cachedPreviewImage.fallbackSrc
                 : cachedPreviewImage.src}
               alt={cachedPreviewImage.alt}
+              title={cachedPreviewImage.title || undefined}
               class="max-h-full max-w-full select-none object-contain"
               draggable="false"
               decoding="async"
@@ -5895,6 +5985,9 @@
           if (document.activeElement === button) {
             focusMainContent();
           }
+          if (toast.id === updateToastId) {
+            updateToastId = null;
+          }
           removeToast(toast.id);
         }}
       >
@@ -5908,6 +6001,10 @@
       onclick={(event) => {
         if (document.activeElement === event.currentTarget) {
           focusMainContent();
+        }
+        if (toast.id === updateToastId) {
+          updateToastDismissed = true;
+          updateToastId = null;
         }
         removeToast(toast.id);
       }}

@@ -32,6 +32,7 @@ import type {
 } from '#lib/server/feed/fetcher.ts';
 import { coerceText, stripHtml } from '#lib/server/normalization.ts';
 import { isRedditUrl, normalizeRedditUrl } from '#lib/server/sources/reddit.ts';
+import { deriveItemHeadline } from '#lib/utils/headline.ts';
 
 export const PREVIEW_CACHE_TTL_MS = 5 * 60 * 1000;
 export const PREVIEW_CACHE_MAX_ENTRIES = 50;
@@ -718,12 +719,27 @@ function computeStreamActivity(
 
   const sampleItems: FeedPreviewSampleItem[] = sortedForSample
     .slice(0, PREVIEW_SAMPLE_ITEMS_LIMIT)
-    .map(({ item, publishedAtMs }) => ({
-      title:
-        cleanPreviewText(item.title, MAX_PREVIEW_HEADLINE_LENGTH) || 'Untitled',
-      url: sanitizeExternalHttpUrl(item.url),
-      publishedAt: publishedAtMs,
-    }));
+    .map(({ item, publishedAtMs }) => {
+      const cleanedTitle = cleanPreviewText(
+        item.title,
+        MAX_PREVIEW_HEADLINE_LENGTH,
+      );
+      const previewTitle =
+        cleanedTitle && cleanedTitle !== 'Untitled'
+          ? cleanedTitle
+          : deriveItemHeadline({
+              title: '',
+              summaryHtml: item.summary,
+              contentHtml: item.content,
+              author: item.author,
+              url: item.url,
+            });
+      return {
+        title: previewTitle,
+        url: sanitizeExternalHttpUrl(item.url),
+        publishedAt: publishedAtMs,
+      };
+    });
 
   return {
     totalItems,

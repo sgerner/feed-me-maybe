@@ -8410,4 +8410,79 @@ describe('feed ingester identity and duplicate handling', () => {
       dnsSpy.mockRestore();
     }
   });
+
+  it('upgrades existing Untitled rows (with and without GUID) in place when refresh supplies derived headlines', async () => {
+    const { commitFetchedFeedResult } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, source_type, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run(
+      'feed-untitled-upgrade',
+      'https://mastodon.example/@user.rss',
+      '@user',
+      'rss',
+      now,
+      now,
+    );
+
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, guid, url, title, summary, fetched_at, created_at, updated_at)
+       VALUES
+         ('art-guid-untitled', 'feed-untitled-upgrade', 'https://mastodon.example/@user/1', 'https://mastodon.example/@user/1', 'Untitled', '<p>First post with a GUID.</p>', ?, ?, ?),
+         ('art-noguid-untitled', 'feed-untitled-upgrade', '', 'https://mastodon.example/@user/2', 'Untitled', '<p>Second post without a GUID.</p>', ?, ?, ?)`,
+    ).run(now, now, now, now, now, now);
+
+    const res = commitFetchedFeedResult({
+      feedId: 'feed-untitled-upgrade',
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: 'https://mastodon.example/@user/1',
+            url: 'https://mastodon.example/@user/1',
+            title: 'First post with a GUID.',
+            summary: '<p>First post with a GUID.</p>',
+            categories: [],
+          },
+          {
+            url: 'https://mastodon.example/@user/2',
+            title: 'Second post without a GUID.',
+            summary: '<p>Second post without a GUID.</p>',
+            categories: [],
+          },
+        ],
+      },
+    });
+
+    expect(res.articlesNew).toBe(0);
+
+    const rows = db
+      .prepare(
+        'SELECT id, guid, url, title FROM articles WHERE feed_id = ? ORDER BY id',
+      )
+      .all('feed-untitled-upgrade') as Array<{
+      id: string;
+      guid: string;
+      url: string;
+      title: string;
+    }>;
+
+    expect(rows).toEqual([
+      {
+        id: 'art-guid-untitled',
+        guid: 'https://mastodon.example/@user/1',
+        url: 'https://mastodon.example/@user/1',
+        title: 'First post with a GUID.',
+      },
+      {
+        id: 'art-noguid-untitled',
+        guid: '',
+        url: 'https://mastodon.example/@user/2',
+        title: 'Second post without a GUID.',
+      },
+    ]);
+  });
 });

@@ -2141,7 +2141,8 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
     expect(nextBtn.getAttribute('aria-disabled')).toBe('true');
     expect(document.activeElement).toBe(nextBtn);
 
-    // 3. Activate Save SpinnerButton while mutation is pending -> stays focused with aria-busy="true" & aria-disabled="true"
+    // 3. Activate Save SpinnerButton while enqueueOfflineMutation is still pending (e.g. replay holds outbox lock)
+    // -> applies optimistic UI state immediately, keeps controls interactive, retains focus, and surfaces errors on failure
     let resolveMutation!: () => void;
     offlineMocks.enqueueOfflineMutation.mockImplementationOnce(
       () =>
@@ -2161,17 +2162,40 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
     flushSync();
 
     expect(saveBtn.disabled).toBe(false);
-    expect(saveBtn.getAttribute('aria-busy')).toBe('true');
-    expect(saveBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(saveBtn.getAttribute('aria-busy')).toBe('false');
+    expect(saveBtn.getAttribute('aria-disabled')).toBe('false');
+    expect(saveBtn.textContent?.trim()).toBe('Unsave');
     expect(document.activeElement).toBe(saveBtn);
 
-    resolveMutation();
+    // Controls remain interactive even before the first enqueueOfflineMutation resolves
+    let rejectSecondMutation!: (reason?: unknown) => void;
+    offlineMocks.enqueueOfflineMutation.mockImplementationOnce(
+      () =>
+        new Promise<undefined>((_resolve, reject) => {
+          rejectSecondMutation = reject;
+        }),
+    );
+    const readToggleBtn = Array.from(
+      dialog.querySelectorAll<HTMLButtonElement>(
+        '[aria-label="Offline article actions"] button',
+      ),
+    ).find((btn) => btn.textContent?.trim().startsWith('Mark'))!;
+    readToggleBtn.click();
+    flushSync();
+    expect(offlineMocks.enqueueOfflineMutation).toHaveBeenCalledTimes(3);
+
+    rejectSecondMutation(new Error('IndexedDB write failed'));
     await vi.waitFor(() => {
       flushSync();
-      expect(saveBtn.getAttribute('aria-busy')).toBe('false');
+      expect(dialog.textContent).toContain(
+        'Could not queue the article action',
+      );
     });
+
+    resolveMutation();
     await tick();
-    expect(document.activeElement).toBe(saveBtn);
+    flushSync();
+    expect(saveBtn.getAttribute('aria-busy')).toBe('false');
 
     // 4. Step back to first item, then Hide -> advances to second item and keeps focus inside dialog
     prevBtn.focus();
