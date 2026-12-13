@@ -79,7 +79,7 @@
     SHELL_FEED_STATE_CONTEXT_KEY,
   );
   let articles = $state<OfflineArticle[]>([]);
-  let snapshotCountDelta = $state(0);
+  let _snapshotCountDelta = $state(0);
   let baseSavedCount = $state(0);
   let savedSnapshotAt = $state<number | null>(null);
   let savedSnapshotRevision = $state<number | undefined>(undefined);
@@ -166,28 +166,6 @@
     savedSnapshotAt !== null && savedSnapshotAt > 0,
   );
 
-  const localOnlySavedCount = $derived(
-    articles.filter(
-      (item) =>
-        item.local_only &&
-        (!currentUnreadOnly || !item.read) &&
-        (!currentInProgressOnly || isArticleInProgress(item)),
-    ).length,
-  );
-
-  const savedCount = $derived(
-    isFallbackPageData && !hasLiveSavedSnapshot
-      ? articles.length
-      : Math.max(
-          0,
-          (savedSnapshotAt === null
-            ? (data.totalArticles ?? data.articles.length)
-            : baseSavedCount) +
-            snapshotCountDelta +
-            localOnlySavedCount,
-        ),
-  );
-
   const effectiveSnapshotAt = $derived(
     !isFallbackPageData && data.snapshotAt > 0
       ? data.snapshotAt
@@ -239,7 +217,7 @@
     activeStateLineageId = undefined;
     activeStateHistoryAnchor = undefined;
     activeStateAnchorPresent = undefined;
-    snapshotCountDelta = 0;
+    _snapshotCountDelta = 0;
     reconciledRemovedIds.clear();
     initialReconcileDone = false;
     baseSavedCount = 0;
@@ -303,7 +281,7 @@
       ) {
         savedSnapshotAt = data.snapshotAt;
         savedSnapshotRevision = data.snapshotRevision;
-        snapshotCountDelta = 0;
+        _snapshotCountDelta = 0;
         reconciledRemovedIds.clear();
         initialReconcileDone = false;
       }
@@ -390,7 +368,7 @@
   );
 
   function applySnapshotCountDelta(delta: number): void {
-    snapshotCountDelta += delta;
+    _snapshotCountDelta += delta;
   }
 
   let cachedFeedToken = $state(readSessionFeedToken());
@@ -747,14 +725,7 @@
 </svelte:head>
 
 <div class="mx-auto max-w-7xl">
-  <StreamHeader
-    title="Saved"
-    subtitle={currentInProgressOnly
-      ? `${savedCount} in-progress saved ${savedCount === 1 ? 'article' : 'articles'}`
-      : currentUnreadOnly
-        ? `${savedCount} unread saved ${savedCount === 1 ? 'article' : 'articles'}`
-        : `${savedCount} saved ${savedCount === 1 ? 'article' : 'articles'}`}
-  >
+  <StreamHeader title="Saved">
     {#snippet actions()}
       <a
         bind:this={getFeedUrlLinkEl}

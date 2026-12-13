@@ -553,7 +553,6 @@ describe('/saved page callout dismissal, header feed actions, and offline in-pro
     expect(env.container.textContent).toContain(
       'Local-First Checkpoints in Browser Storage',
     );
-    expect(env.container.textContent).toContain('2 in-progress saved articles');
   });
 
   it('retains pending unread offline saves on page 1 of /saved?unread=1 while excluding read cached saves', async () => {
@@ -611,7 +610,6 @@ describe('/saved page callout dismissal, header feed actions, and offline in-pro
       'Queued Offline Unread Bookmark',
     );
     expect(env.container.textContent).not.toContain('Cached Read Bookmark');
-    expect(env.container.textContent).toContain('2 unread saved articles');
   });
 
   it('removes a finished article from /saved?inProgress=1 immediately on live offline checkpoint update', async () => {
