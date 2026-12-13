@@ -1704,6 +1704,87 @@ describe('offline PWA contract', () => {
       ).not.toBeNull();
     });
 
+    it('surfaces non-duplicate img[title] captions inline and in #image-preview in static/offline.js', async () => {
+      const env = await bootOfflinePage({
+        pathname: '/articles/offline-comic-title',
+        articles: [
+          {
+            id: 'offline-comic-title',
+            title: 'Standards',
+            url: 'https://xkcd.com/927/',
+            content: [
+              '<p><a href="https://imgs.xkcd.com/comics/standards_2x.png"><img src="https://imgs.xkcd.com/comics/standards.png" alt="Standards" title="Fortunately, the charging one has been solved."></a></p>',
+              '<figure><img src="https://example.com/dup.png" alt="Dup" title="Same caption"><figcaption>Same caption</figcaption></figure>',
+              '<figure><a href="https://example.com/full.png"><img src="https://example.com/thumb.png" alt="Thumb" title="Bonus note"></a><figcaption>Panel 2</figcaption></figure>',
+            ].join(''),
+          },
+        ],
+      });
+
+      const captions = Array.from(
+        env.results.querySelectorAll<HTMLElement>(
+          '[data-image-title-caption="true"]',
+        ),
+      );
+      expect(captions.map((el) => el.textContent)).toEqual([
+        'Fortunately, the charging one has been solved.',
+        'Bonus note',
+      ]);
+      for (const captionEl of captions) {
+        expect(captionEl.hasAttribute('data-tts-ignore')).toBe(true);
+      }
+
+      const anchors = Array.from(
+        env.results.querySelectorAll<HTMLAnchorElement>(
+          'a[data-image-link="true"]',
+        ),
+      );
+      expect(anchors).toHaveLength(2);
+
+      // Clicking the comic link prefers title over alt and sets title on preview img
+      anchors[0].dispatchEvent(
+        Object.assign(
+          new env.LinkedomEvent('click', { bubbles: true, cancelable: true }),
+          {
+            button: 0,
+            metaKey: false,
+            ctrlKey: false,
+            shiftKey: false,
+            altKey: false,
+          },
+        ),
+      );
+      const previewDialog = env.document.getElementById(
+        'image-preview',
+      ) as HTMLElement;
+      expect(previewDialog.hidden).toBe(false);
+      expect(
+        previewDialog.querySelector('.image-preview-caption')?.textContent,
+      ).toBe('Fortunately, the charging one has been solved.');
+      expect(
+        previewDialog
+          .querySelector('.image-preview-stage img')
+          ?.getAttribute('title'),
+      ).toBe('Fortunately, the charging one has been solved.');
+
+      // Clicking the figure image link combines figcaption and distinct title
+      anchors[1].dispatchEvent(
+        Object.assign(
+          new env.LinkedomEvent('click', { bubbles: true, cancelable: true }),
+          {
+            button: 0,
+            metaKey: false,
+            ctrlKey: false,
+            shiftKey: false,
+            altKey: false,
+          },
+        ),
+      );
+      expect(
+        previewDialog.querySelector('.image-preview-caption')?.textContent,
+      ).toBe('Panel 2 — Bonus note');
+    });
+
     it('prefers cached AI digest records over newer non-AI fallback digests', async () => {
       const env = await bootOfflinePage({
         pathname: '/digest',

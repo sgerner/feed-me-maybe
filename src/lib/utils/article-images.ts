@@ -19,6 +19,7 @@ export type ArticleImage = {
   src: string;
   fallbackSrc?: string;
   alt: string;
+  title?: string;
   caption?: string;
   linkHref?: string;
   matchUrls: string[];
@@ -26,6 +27,30 @@ export type ArticleImage = {
 };
 
 export type ArticleImageItem = ArticleImage;
+
+export function normalizeImageTitleText(
+  value: string | null | undefined,
+): string {
+  return (value ?? '').replace(/\s+/g, ' ').trim();
+}
+
+export function resolveArticleImageCaption(image: {
+  caption?: string | null;
+  title?: string | null;
+  alt?: string | null;
+}): string {
+  const caption = normalizeImageTitleText(image.caption);
+  const title = normalizeImageTitleText(image.title);
+  const alt = normalizeImageTitleText(image.alt);
+
+  if (caption && title) {
+    if (caption.toLowerCase() === title.toLowerCase()) {
+      return caption;
+    }
+    return `${caption} — ${title}`;
+  }
+  return caption || title || alt;
+}
 
 const NON_CONTENT_TAGS = new Set([
   'script',
@@ -819,6 +844,7 @@ type ExtractedCandidate = {
   src: string;
   fallbackSrc?: string;
   alt: string;
+  title?: string;
   caption?: string;
   linkHref?: string;
   matchUrls: string[];
@@ -1303,12 +1329,14 @@ function scanHtmlCandidates(
         ...(normalizedImgSrc ? [normalizedImgSrc] : []),
       ]);
 
+      const title = normalizeImageTitleText(attrs.title);
       const candidate: ExtractedCandidate = {
         src: bestSrc,
         ...(normalizedImgSrc && normalizedImgSrc !== bestSrc
           ? { fallbackSrc: normalizedImgSrc }
           : {}),
         alt: attrs.alt ?? '',
+        ...(title ? { title } : {}),
         matchUrls,
       };
 
@@ -1451,7 +1479,7 @@ function findBangBracketInRange(
 }
 
 type MarkdownParenMatch =
-  | { matched: true; rawUrl: string; nextCursor: number }
+  | { matched: true; rawUrl: string; rawTitle?: string; nextCursor: number }
   | { matched: false; nextCursor: number };
 
 function parseMarkdownParenTarget(
@@ -1505,14 +1533,26 @@ function parseMarkdownParenTarget(
     };
   }
 
-  if (text.charCodeAt(wsEnd) !== 34) {
+  const quoteCode = text.charCodeAt(wsEnd);
+  if (quoteCode !== 34 && quoteCode !== 39) {
     return {
       matched: false,
       nextCursor: resumeInSrc !== -1 ? resumeInSrc : wsEnd,
     };
   }
 
-  const closeQuote = text.indexOf('"', wsEnd + 1);
+  let closeQuote = -1;
+  for (let i = wsEnd + 1; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code === 92 && i + 1 < text.length) {
+      i++;
+      continue;
+    }
+    if (code === quoteCode) {
+      closeQuote = i;
+      break;
+    }
+  }
   if (closeQuote === -1) {
     return {
       matched: false,
@@ -1520,11 +1560,24 @@ function parseMarkdownParenTarget(
     };
   }
 
-  if (closeQuote + 1 < text.length && text.charCodeAt(closeQuote + 1) === 41) {
+  let afterQuote = closeQuote + 1;
+  while (
+    afterQuote < text.length &&
+    isWhitespaceCode(text.charCodeAt(afterQuote))
+  ) {
+    afterQuote++;
+  }
+  if (afterQuote < text.length && text.charCodeAt(afterQuote) === 41) {
+    const rawSlice = text.slice(wsEnd + 1, closeQuote);
+    const rawTitle =
+      quoteCode === 34
+        ? rawSlice.replace(/\\(["\\])/g, '$1')
+        : rawSlice.replace(/\\(['\\])/g, '$1');
     return {
       matched: true,
       rawUrl: text.slice(srcStart, srcEnd),
-      nextCursor: closeQuote + 2,
+      rawTitle,
+      nextCursor: afterQuote + 1,
     };
   }
 
@@ -1550,12 +1603,17 @@ function scanMarkdownCandidatesFromCleanedText(
   const emitPlainMarkdownImage = (
     rawImgSrc: string,
     rawAlt: string,
+    rawTitle?: string,
   ): boolean => {
     const normalizedImg = normalizeArticleImageUrl(rawImgSrc, baseUrl);
     if (!normalizedImg) return true;
+    const title = rawTitle
+      ? normalizeImageTitleText(decodeHtmlEntities(rawTitle))
+      : '';
     return onCandidate({
       src: normalizedImg,
       alt: decodeHtmlEntities(rawAlt),
+      ...(title ? { title } : {}),
       matchUrls: [normalizedImg],
     });
   };
@@ -1585,6 +1643,7 @@ function scanMarkdownCandidatesFromCleanedText(
 
     const rawAlt = text.slice(open + 2, closeBracket);
     const rawImgSrc = imgTarget.rawUrl;
+    const rawImgTitle = imgTarget.rawTitle;
 
     let back = open - 1;
     while (back >= lastConsumedEnd && isWhitespaceCode(text.charCodeAt(back))) {
@@ -1612,6 +1671,9 @@ function scanMarkdownCandidatesFromCleanedText(
           const normalizedImg = normalizeArticleImageUrl(rawImgSrc, baseUrl);
           if (normalizedImg) {
             const linkUrl = normalizeLinkUrl(linkTarget.rawUrl, baseUrl);
+            const title = rawImgTitle
+              ? normalizeImageTitleText(decodeHtmlEntities(rawImgTitle))
+              : '';
             const candidate: ExtractedCandidate =
               linkUrl && isImageTargetUrl(linkUrl)
                 ? {
@@ -1620,12 +1682,14 @@ function scanMarkdownCandidatesFromCleanedText(
                       ? { fallbackSrc: normalizedImg }
                       : {}),
                     alt: decodeHtmlEntities(rawAlt),
+                    ...(title ? { title } : {}),
                     matchUrls: uniqueUrls([linkUrl, normalizedImg]),
                     upgradedFromLink: true,
                   }
                 : {
                     src: normalizedImg,
                     alt: decodeHtmlEntities(rawAlt),
+                    ...(title ? { title } : {}),
                     ...(linkUrl ? { linkHref: linkUrl } : {}),
                     matchUrls: [normalizedImg],
                   };
@@ -1637,7 +1701,7 @@ function scanMarkdownCandidatesFromCleanedText(
         }
         cursor = linkTarget.nextCursor;
         lastConsumedEnd = cursor;
-        if (!emitPlainMarkdownImage(rawImgSrc, rawAlt)) {
+        if (!emitPlainMarkdownImage(rawImgSrc, rawAlt, rawImgTitle)) {
           return false;
         }
         continue;
@@ -1646,7 +1710,7 @@ function scanMarkdownCandidatesFromCleanedText(
 
     cursor = imgTarget.nextCursor;
     lastConsumedEnd = cursor;
-    if (!emitPlainMarkdownImage(rawImgSrc, rawAlt)) {
+    if (!emitPlainMarkdownImage(rawImgSrc, rawAlt, rawImgTitle)) {
       return false;
     }
   }
@@ -1803,6 +1867,9 @@ export function extractArticleImages(options: {
       if (!existing.alt && candidate.alt) {
         existing.alt = candidate.alt;
       }
+      if (!existing.title && candidate.title) {
+        existing.title = candidate.title;
+      }
       if (!existing.caption && candidate.caption) {
         existing.caption = candidate.caption;
       }
@@ -1822,6 +1889,7 @@ export function extractArticleImages(options: {
         ? { fallbackSrc: candidate.fallbackSrc }
         : {}),
       alt: candidate.alt,
+      ...(candidate.title ? { title: candidate.title } : {}),
       ...(candidate.caption ? { caption: candidate.caption } : {}),
       ...(candidate.linkHref ? { linkHref: candidate.linkHref } : {}),
       matchUrls: allUrls,
