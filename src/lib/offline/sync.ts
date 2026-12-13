@@ -176,7 +176,25 @@ export function installOfflineSync(
       prerequisite: resetPromise,
     });
   };
-  const handleReplayWake = () => {
+  const handleReplayWake = (event?: Event) => {
+    if (event?.type === 'feed-me-maybe:replay-outbox') {
+      const detail = (
+        event as CustomEvent<{ resumeAuth?: boolean; scope?: string } | null>
+      ).detail;
+      if (typeof detail?.scope === 'string' && detail.scope.trim().length > 0) {
+        let targetScope: string;
+        try {
+          targetScope = normalizeOfflineScope(detail.scope);
+        } catch {
+          return;
+        }
+        if (targetScope !== normalizedScope) {
+          return;
+        }
+      }
+      replay({ resumeAuth: Boolean(detail?.resumeAuth) });
+      return;
+    }
     replay({ resumeAuth: false });
   };
   const handleOffline = () => {

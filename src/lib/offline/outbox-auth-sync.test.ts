@@ -1103,4 +1103,315 @@ describe('outbox mid-session 401 FIFO pause and auth resume', () => {
       else process.env.APP_PASSWORD = previousPassword;
     }
   });
+
+  it('resumes 401 and 403 blocked mutations on scoped replay-outbox wake without touching 409 conflicts or non-auth blocked items and ignores other scopes', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = 1_000;
+    for (const id of ['article-3', 'article-4']) {
+      db.prepare(
+        'INSERT INTO articles (id, feed_id, url, title, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      ).run(
+        id,
+        'feed-1',
+        `https://example.com/${id}`,
+        `Title ${id}`,
+        now,
+        now,
+        now,
+      );
+    }
+
+    // Create newer server state on article-3 so an older offline mutation hits a real HTTP 409 conflict.
+    const newerServerRes = await postInteraction({
+      request: new Request('http://localhost/api/interactions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          articleId: 'article-3',
+          type: 'save',
+          queuedAt: 9_000,
+        }),
+      }),
+      locals: { sessionId: 'sess-other-device' },
+    } as unknown as Parameters<typeof postInteraction>[0]);
+    expect(newerServerRes.status).toBe(200);
+
+    const conflictSeed = await enqueueOfflineMutation('admin', {
+      articleId: 'article-3',
+      type: 'unsave',
+      queuedAt: 5_000,
+    });
+    const firstReplay = await replayOfflineMutations('admin', {
+      fetchImpl: async (input, init) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        return postInteraction({
+          request: new Request(`http://localhost${url}`, init),
+          locals: { sessionId: 'sess-active' },
+        } as unknown as Parameters<typeof postInteraction>[0]);
+      },
+      now: 9_100,
+    });
+    expect(firstReplay.conflicts).toBe(1);
+
+    const beforeRecoveryConflict = (await getOfflineMutations('admin')).find(
+      (m) => m.id === conflictSeed.id,
+    );
+    expect(beforeRecoveryConflict).toMatchObject({
+      id: conflictSeed.id,
+      state: 'conflict',
+      queuedAt: 5_000,
+      idempotencyKey: conflictSeed.idempotencyKey,
+    });
+
+    // Queue 401-blocked, 403-blocked, and non-auth 422-blocked mutations alongside the 409 conflict.
+    const auth401 = await enqueueOfflineMutation('admin', {
+      articleId: 'article-1',
+      type: 'save',
+      queuedAt: 9_200,
+      blockedStatus: 401,
+    });
+    const auth403 = await enqueueOfflineMutation('admin', {
+      articleId: 'article-2',
+      type: 'read',
+      queuedAt: 9_300,
+      blockedStatus: 403,
+    });
+    const nonAuth422 = await enqueueOfflineMutation('admin', {
+      articleId: 'article-4',
+      type: 'hide',
+      queuedAt: 9_400,
+      blockedStatus: 422,
+    });
+
+    const winListeners = new Map<string, Set<EventListener>>();
+    vi.stubGlobal('navigator', { onLine: true });
+    vi.stubGlobal('document', {
+      visibilityState: 'visible',
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    });
+    vi.stubGlobal('window', {
+      addEventListener(type: string, listener: EventListener) {
+        if (!winListeners.has(type)) winListeners.set(type, new Set());
+        winListeners.get(type)!.add(listener);
+      },
+      removeEventListener(type: string, listener: EventListener) {
+        winListeners.get(type)?.delete(listener);
+      },
+      dispatchEvent: vi.fn(),
+    });
+
+    let sessionActive = false;
+    const sentArticleIds: string[] = [];
+    const replayResults: Array<{
+      state: string;
+      synced: number;
+      blocked: number;
+      conflicts: number;
+      remaining: number;
+    }> = [];
+
+    vi.stubGlobal(
+      'fetch',
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url === '/api/offline/articles') {
+          return sessionActive
+            ? Response.json({ articles: [], savedArticles: [] })
+            : new Response('Unauthorized', { status: 401 });
+        }
+        const parsed = JSON.parse(String(init?.body || '{}')) as {
+          articleId: string;
+        };
+        sentArticleIds.push(parsed.articleId);
+        return postInteraction({
+          request: new Request(`http://localhost${url}`, init),
+          locals: sessionActive ? { sessionId: 'sess-active' } : {},
+        } as unknown as Parameters<typeof postInteraction>[0]);
+      },
+    );
+
+    const dispatchReplayOutbox = (event: Event) => {
+      for (const listener of winListeners.get('feed-me-maybe:replay-outbox') ??
+        []) {
+        listener(event);
+      }
+    };
+
+    try {
+      const dispose = installOfflineSync('admin', {
+        onReplay: (result) =>
+          replayResults.push({
+            state: result.state,
+            synced: result.synced,
+            blocked: result.blocked,
+            conflicts: result.conflicts,
+            remaining: result.remaining,
+          }),
+      });
+
+      // Initial mount attempts replay while sessionActive === false -> 401 stays blocked.
+      await vi.waitFor(() => expect(replayResults).toHaveLength(1));
+      sentArticleIds.length = 0;
+
+      // Session is now restored.
+      sessionActive = true;
+
+      // 1. Mismatched scope is ignored completely.
+      dispatchReplayOutbox(
+        new CustomEvent('feed-me-maybe:replay-outbox', {
+          detail: { resumeAuth: true, scope: 'other-user' },
+        }),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(replayResults).toHaveLength(1);
+      expect(sentArticleIds).toEqual([]);
+
+      // 2. Unscoped default wake (resumeAuth omitted) does NOT resume 401/403 blocked items.
+      dispatchReplayOutbox(new CustomEvent('feed-me-maybe:replay-outbox'));
+      await vi.waitFor(() => expect(replayResults).toHaveLength(2));
+      expect(sentArticleIds).toEqual([]);
+
+      // 3. Matching scope with resumeAuth: true resumes ONLY 401 and 403 items, preserving 409 conflict and 422 blocked item.
+      dispatchReplayOutbox(
+        new CustomEvent('feed-me-maybe:replay-outbox', {
+          detail: { resumeAuth: true, scope: ' admin ' },
+        }),
+      );
+      await vi.waitFor(() => expect(replayResults).toHaveLength(3));
+      expect(replayResults[2]).toMatchObject({
+        state: 'blocked',
+        synced: 2,
+        blocked: 0,
+        conflicts: 0,
+        remaining: 2,
+      });
+      expect(sentArticleIds).toEqual(['article-1', 'article-2']);
+
+      const remaining = await getOfflineMutations('admin');
+      expect(remaining.map((m) => m.id)).toEqual([
+        conflictSeed.id,
+        nonAuth422.id,
+      ]);
+      expect(remaining.find((m) => m.id === auth401.id)).toBeUndefined();
+      expect(remaining.find((m) => m.id === auth403.id)).toBeUndefined();
+
+      // 409 conflict keeps its exact original queuedAt and idempotencyKey.
+      expect(remaining.find((m) => m.id === conflictSeed.id)).toMatchObject({
+        id: conflictSeed.id,
+        state: 'conflict',
+        queuedAt: 5_000,
+        idempotencyKey: conflictSeed.idempotencyKey,
+      });
+      // Non-auth 422 blocked item remains untouched.
+      expect(remaining.find((m) => m.id === nonAuth422.id)).toMatchObject({
+        id: nonAuth422.id,
+        state: 'blocked',
+        blockedStatus: 422,
+      });
+
+      // Server state for article-3 still reflects the newer cross-device save (saved = 1).
+      const article3State = db
+        .prepare('SELECT saved FROM articles WHERE id = ?')
+        .get('article-3') as { saved: number } | undefined;
+      expect(article3State?.saved).toBe(1);
+
+      dispose();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('coalesces concurrent auth-recovery replay-outbox wake with focus and visibilitychange without duplicate snapshot refreshes', async () => {
+    await enqueueOfflineMutation('admin', {
+      articleId: 'article-1',
+      type: 'save',
+      queuedAt: 10_000,
+      blockedStatus: 401,
+    });
+
+    const winListeners = new Map<string, Set<EventListener>>();
+    const docListeners = new Map<string, Set<EventListener>>();
+    vi.stubGlobal('navigator', { onLine: true });
+    vi.stubGlobal('document', {
+      visibilityState: 'visible',
+      addEventListener(type: string, listener: EventListener) {
+        if (!docListeners.has(type)) docListeners.set(type, new Set());
+        docListeners.get(type)!.add(listener);
+      },
+      removeEventListener(type: string, listener: EventListener) {
+        docListeners.get(type)?.delete(listener);
+      },
+    });
+    vi.stubGlobal('window', {
+      addEventListener(type: string, listener: EventListener) {
+        if (!winListeners.has(type)) winListeners.set(type, new Set());
+        winListeners.get(type)!.add(listener);
+      },
+      removeEventListener(type: string, listener: EventListener) {
+        winListeners.get(type)?.delete(listener);
+      },
+      dispatchEvent: vi.fn(),
+    });
+
+    let sessionActive = false;
+    let snapshotRefreshCalls = 0;
+    let interactionCalls = 0;
+    const replaySyncedCounts: number[] = [];
+
+    vi.stubGlobal(
+      'fetch',
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url === '/api/offline/articles') {
+          snapshotRefreshCalls += 1;
+          return Response.json({ articles: [], savedArticles: [] });
+        }
+        interactionCalls += 1;
+        return postInteraction({
+          request: new Request(`http://localhost${url}`, init),
+          locals: sessionActive ? { sessionId: 'sess-active' } : {},
+        } as unknown as Parameters<typeof postInteraction>[0]);
+      },
+    );
+
+    try {
+      const dispose = installOfflineSync('admin', {
+        onReplay: (result) => replaySyncedCounts.push(result.synced),
+      });
+      await vi.waitFor(() => expect(replaySyncedCounts).toHaveLength(1));
+      expect(snapshotRefreshCalls).toBe(0);
+      interactionCalls = 0;
+
+      // Restore session and fire replay-outbox, focus, and visibilitychange concurrently.
+      sessionActive = true;
+      for (const listener of winListeners.get('feed-me-maybe:replay-outbox') ??
+        []) {
+        listener(
+          new CustomEvent('feed-me-maybe:replay-outbox', {
+            detail: { resumeAuth: true, scope: 'admin' },
+          }),
+        );
+      }
+      for (const listener of winListeners.get('focus') ?? []) {
+        listener(new Event('focus'));
+      }
+      for (const listener of docListeners.get('visibilitychange') ?? []) {
+        listener(new Event('visibilitychange'));
+      }
+
+      await vi.waitFor(async () => {
+        expect(await getOfflineMutations('admin')).toEqual([]);
+      });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      expect(interactionCalls).toBe(1);
+      expect(snapshotRefreshCalls).toBe(1);
+      expect(replaySyncedCounts.reduce((sum, n) => sum + n, 0)).toBe(1);
+      dispose();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });
