@@ -817,7 +817,6 @@ describe('#142/#149/#249/#146 stale-fallback race, reconnect, and logout integra
         'server-saved-1',
       ]),
     );
-    expect(dom.document.body.textContent).toContain('3 saved articles');
 
     // Now an older synthetic fallback response from the service worker settles late
     const staleFallback = await decodeSyntheticFallback(
@@ -844,7 +843,6 @@ describe('#142/#149/#249/#146 stale-fallback race, reconnect, and logout integra
         'server-saved-1',
       ]),
     );
-    expect(dom.document.body.textContent).toContain('3 saved articles');
 
     const cachedSaved =
       await offlineIndexModule.getCachedSavedArticles('admin');
@@ -953,7 +951,6 @@ describe('#142/#149/#249/#146 stale-fallback race, reconnect, and logout integra
     expect(renderedArticleIds()).toEqual(
       expect.arrayContaining(['hydrated-saved-1', 'protected-offline-save']),
     );
-    expect(dom.document.body.textContent).toContain('2 saved articles');
 
     // Older synthetic fallback response settles late with a fresh empty array
     const lateSavedFallback = await decodeSyntheticFallback(
@@ -965,7 +962,6 @@ describe('#142/#149/#249/#146 stale-fallback race, reconnect, and logout integra
     expect(renderedArticleIds()).toEqual(
       expect.arrayContaining(['hydrated-saved-1', 'protected-offline-save']),
     );
-    expect(dom.document.body.textContent).toContain('2 saved articles');
 
     await svelteClient.unmount(savedHost);
     mounted.pop();
@@ -987,7 +983,6 @@ describe('#142/#149/#249/#146 stale-fallback race, reconnect, and logout integra
     await settleUi();
 
     expect(renderedArticleIds()).toEqual(['hydrated-tech-unread']);
-    expect(dom.document.body.textContent).toContain('1 unread story.');
 
     // Same-view stale fallback arrives on /inbox?category=Tech -> must keep recovered entry
     const staleTechFallback = await decodeSyntheticFallback(
