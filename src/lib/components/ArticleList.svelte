@@ -2684,6 +2684,7 @@
             {
               savedOnly,
               unreadOnly: effectiveOfflineUnreadOnly,
+              inProgressOnly,
               visibleOnly: visibilityFilter === 'visible',
               ...(visibilityFilter ? { visibility: visibilityFilter } : {}),
               snapshotAt: activeSnapshotAt,
@@ -3018,7 +3019,8 @@
         candidateArticles.map(toOfflineArticle),
         {
           savedOnly,
-          unreadOnly: isUnreadOnlyView,
+          unreadOnly: effectiveOfflineUnreadOnly,
+          inProgressOnly,
           visibleOnly: visibilityFilter === 'visible',
           ...(visibilityFilter ? { visibility: visibilityFilter } : {}),
           snapshotAt: activeSnapshotAt,
@@ -3536,12 +3538,33 @@
         ...(baseArticle.boosted !== undefined || updated.boosted !== undefined
           ? { boosted: updated.boosted }
           : {}),
+        ...(updated.reading_progress_ratio !== undefined
+          ? { reading_progress_ratio: updated.reading_progress_ratio }
+          : {}),
+        ...(updated.reading_checkpoint_heading_id !== undefined
+          ? {
+              reading_checkpoint_heading_id:
+                updated.reading_checkpoint_heading_id,
+            }
+          : {}),
+        ...(updated.reading_checkpoint_heading_text !== undefined
+          ? {
+              reading_checkpoint_heading_text:
+                updated.reading_checkpoint_heading_text,
+            }
+          : {}),
+        ...(updated.reading_checkpoint_updated_at !== undefined
+          ? {
+              reading_checkpoint_updated_at:
+                updated.reading_checkpoint_updated_at,
+            }
+          : {}),
       };
 
       const shouldRemoveUpdated = matchesArticleFilter
         ? !matchesArticleFilter(merged)
         : shouldRemoveOfflineUpdatedArticle(updated, {
-            unreadOnly: isUnreadOnlyView,
+            unreadOnly: effectiveOfflineUnreadOnly,
             savedOnly,
             historyOnly: isHistoryView,
             feedbackMode,

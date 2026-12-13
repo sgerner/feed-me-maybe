@@ -39,7 +39,11 @@ const offlineMocks = vi.hoisted(() => ({
   matchesOfflineVisibility: vi.fn(() => true),
   OFFLINE_PRIVATE_DATA_CLEARED_EVENT: 'feed-me-maybe:private-data-cleared',
   reconcileArticlesWithOfflineState: vi.fn(
-    async (_scope: string, items: unknown[]) => items,
+    async (
+      _scope: string,
+      items: unknown[],
+      _options?: Record<string, unknown>,
+    ) => items,
   ),
 }));
 
@@ -2257,6 +2261,302 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
           value: true,
         });
       }
+    }
+  });
+
+  it('passes unreadOnly: effectiveOfflineUnreadOnly and inProgressOnly across scroll restore, reconnect sync, and pagination on filtered saved views', async () => {
+    const prevUrl = pageState.page.url;
+    pageState.page.url = new URL(
+      'http://localhost/saved?unread=1&inProgress=1',
+    );
+    const mainEl = env.document.createElement('main');
+    mainEl.id = 'main-content';
+    Object.defineProperty(mainEl, 'scrollTop', {
+      value: 0,
+      writable: true,
+      configurable: true,
+    });
+    Object.defineProperty(mainEl, 'clientHeight', {
+      value: 800,
+      configurable: true,
+    });
+    Object.defineProperty(mainEl, 'scrollHeight', {
+      value: 900,
+      configurable: true,
+    });
+    env.container.appendChild(mainEl);
+
+    sessionStorageMock.setItem(
+      'feed-me-maybe:article-list-scroll:/saved?unread=1&inProgress=1',
+      JSON.stringify({
+        scrollTop: 120,
+        page: 1,
+        targetArticleId: 'saved-keep-1',
+        targetOffset: 0,
+      }),
+    );
+
+    const fetchMock = vi.fn(async () =>
+      Response.json({
+        articles: [
+          {
+            id: 'saved-page2-keep',
+            feed_id: 'feed-1',
+            feed_title: 'Systems Weekly',
+            title: 'Page 2 Still In Progress',
+            url: 'https://publisher.example.com/page2-keep',
+            read: false,
+            saved: true,
+            hidden: false,
+            reading_progress_ratio: 0.35,
+          },
+          {
+            id: 'saved-page2-finished',
+            feed_id: 'feed-1',
+            feed_title: 'Systems Weekly',
+            title: 'Page 2 Finished Offline',
+            url: 'https://publisher.example.com/page2-finished',
+            read: false,
+            saved: true,
+            hidden: false,
+            reading_progress_ratio: 0.98,
+          },
+        ],
+        page: 2,
+        totalPages: 2,
+        hasMore: false,
+        nextCursor: null,
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    offlineMocks.reconcileArticlesWithOfflineState.mockReset();
+    offlineMocks.reconcileArticlesWithOfflineState.mockImplementation(
+      async (_scope: string, items: unknown[]) =>
+        (items as Array<{ id: string }>).filter(
+          (item) =>
+            item.id !== 'saved-finished-on-sync' &&
+            item.id !== 'saved-page2-finished',
+        ),
+    );
+
+    const onSnapshotCountDelta = vi.fn();
+
+    try {
+      mounted = mount(ArticleList, {
+        target: mainEl,
+        props: {
+          articles: [
+            {
+              id: 'saved-keep-1',
+              feed_id: 'feed-1',
+              feed_title: 'Systems Weekly',
+              title: 'Still Unread In Progress',
+              url: 'https://publisher.example.com/keep-1',
+              read: false,
+              saved: true,
+              hidden: false,
+              reading_progress_ratio: 0.4,
+            },
+            {
+              id: 'saved-finished-on-sync',
+              feed_id: 'feed-1',
+              feed_title: 'Systems Weekly',
+              title: 'Finished On Reconnect',
+              url: 'https://publisher.example.com/finished-on-sync',
+              read: false,
+              saved: true,
+              hidden: false,
+              reading_progress_ratio: 0.5,
+            },
+          ],
+          savedOnly: true,
+          unreadOnly: true,
+          inProgressOnly: true,
+          hasLiveSnapshot: true,
+          initialPage: 1,
+          totalPages: 2,
+          initialHasMore: true,
+          initialNextCursor: 'cursor-2',
+          showInfiniteScroll: true,
+          onSnapshotCountDelta,
+          loadMoreSearchParams: {
+            saved: '1',
+            unread: '1',
+            inProgress: '1',
+            snapshotAt: '1700000000000',
+          },
+        },
+      });
+      flushSync();
+
+      // Scroll restoration + near-bottom pagination both reconcile with unreadOnly and inProgressOnly
+      await vi.waitFor(() => {
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        expect(
+          offlineMocks.reconcileArticlesWithOfflineState.mock.calls.length,
+        ).toBeGreaterThanOrEqual(2);
+      });
+
+      for (const call of offlineMocks.reconcileArticlesWithOfflineState.mock
+        .calls) {
+        expect(call[2]).toMatchObject({
+          savedOnly: true,
+          unreadOnly: true,
+          inProgressOnly: true,
+        });
+      }
+
+      await vi.waitFor(() => {
+        expect(mainEl.querySelector('#article-saved-keep-1')).toBeTruthy();
+        expect(mainEl.querySelector('#article-saved-page2-keep')).toBeTruthy();
+        expect(
+          mainEl.querySelector('#article-saved-page2-finished'),
+        ).toBeNull();
+      });
+
+      // Reconnect sync event also reconciles with unreadOnly and inProgressOnly and updates snapshot count
+      offlineMocks.reconcileArticlesWithOfflineState.mockClear();
+      offlineMocks.reconcileArticlesWithOfflineState.mockImplementationOnce(
+        async (_scope: string, items: unknown[]) =>
+          (items as Array<{ id: string }>).filter(
+            (item) => item.id !== 'saved-page2-keep',
+          ),
+      );
+      onSnapshotCountDelta.mockClear();
+
+      env.window.dispatchEvent(
+        new env.window.CustomEvent('feed-me-maybe:offline-sync-reconciled', {
+          detail: { scope: 'admin' },
+        }),
+      );
+
+      await vi.waitFor(() => {
+        expect(
+          offlineMocks.reconcileArticlesWithOfflineState,
+        ).toHaveBeenCalledTimes(1);
+        expect(mainEl.querySelector('#article-saved-page2-keep')).toBeNull();
+      });
+      expect(
+        offlineMocks.reconcileArticlesWithOfflineState.mock.calls[0]?.[2],
+      ).toMatchObject({
+        savedOnly: true,
+        unreadOnly: true,
+        inProgressOnly: true,
+      });
+      expect(onSnapshotCountDelta).toHaveBeenCalledWith(-1);
+    } finally {
+      pageState.page.url = prevUrl;
+    }
+  });
+
+  it('propagates reading checkpoint fields onto merged before matchesArticleFilter on live offline article updates', async () => {
+    const prevUrl = pageState.page.url;
+    pageState.page.url = new URL('http://localhost/saved?inProgress=1');
+    const seenMerged: Array<Record<string, unknown>> = [];
+    const onSnapshotCountDelta = vi.fn();
+    const matchesArticleFilter = vi.fn((item: Record<string, unknown>) => {
+      seenMerged.push({
+        reading_progress_ratio: item.reading_progress_ratio,
+        reading_checkpoint_heading_id: item.reading_checkpoint_heading_id,
+        reading_checkpoint_heading_text: item.reading_checkpoint_heading_text,
+        reading_checkpoint_updated_at: item.reading_checkpoint_updated_at,
+      });
+      const ratio = Number(item.reading_progress_ratio ?? 0);
+      return Boolean(item.saved) && ratio >= 0.05 && ratio < 0.95;
+    });
+
+    try {
+      const target = env.document.createElement('div');
+      env.document.body.appendChild(target);
+      mounted = mount(ArticleList, {
+        target,
+        props: {
+          articles: [
+            {
+              id: 'saved-progress-1',
+              feed_id: 'feed-1',
+              feed_title: 'Systems Daily',
+              title: 'Long Read In Progress',
+              url: 'https://publisher.example.com/progress-1',
+              read: false,
+              saved: true,
+              hidden: false,
+              thumbs_up: false,
+              thumbs_down: false,
+              reading_progress_ratio: 0.4,
+              reading_checkpoint_heading_id: 'sec-1',
+              reading_checkpoint_heading_text: 'Section 1',
+              reading_checkpoint_updated_at: 1_000,
+            },
+          ],
+          savedOnly: true,
+          inProgressOnly: true,
+          matchesArticleFilter,
+          onSnapshotCountDelta,
+        },
+      });
+      await tick();
+
+      expect(target.querySelector('#article-saved-progress-1')).toBeTruthy();
+
+      // Update still within in-progress range keeps the card and propagates all four checkpoint fields
+      env.window.dispatchEvent(
+        new env.window.CustomEvent('feed-me-maybe:offline-article-updated', {
+          detail: {
+            id: 'saved-progress-1',
+            read: false,
+            saved: true,
+            hidden: false,
+            thumbs_down: false,
+            reading_progress_ratio: 0.65,
+            reading_checkpoint_heading_id: 'sec-2',
+            reading_checkpoint_heading_text: 'Section 2',
+            reading_checkpoint_updated_at: 2_000,
+          },
+        }),
+      );
+      flushSync();
+      await tick();
+
+      expect(seenMerged[0]).toEqual({
+        reading_progress_ratio: 0.65,
+        reading_checkpoint_heading_id: 'sec-2',
+        reading_checkpoint_heading_text: 'Section 2',
+        reading_checkpoint_updated_at: 2_000,
+      });
+      expect(target.querySelector('#article-saved-progress-1')).toBeTruthy();
+      expect(onSnapshotCountDelta).not.toHaveBeenCalled();
+
+      // Completing the article (or clearing its checkpoint) removes it immediately
+      env.window.dispatchEvent(
+        new env.window.CustomEvent('feed-me-maybe:offline-article-updated', {
+          detail: {
+            id: 'saved-progress-1',
+            read: true,
+            saved: true,
+            hidden: false,
+            thumbs_down: false,
+            reading_progress_ratio: 0.98,
+            reading_checkpoint_heading_id: null,
+            reading_checkpoint_heading_text: null,
+            reading_checkpoint_updated_at: 3_000,
+          },
+        }),
+      );
+      flushSync();
+      await tick();
+
+      expect(seenMerged[1]).toEqual({
+        reading_progress_ratio: 0.98,
+        reading_checkpoint_heading_id: null,
+        reading_checkpoint_heading_text: null,
+        reading_checkpoint_updated_at: 3_000,
+      });
+      expect(target.querySelector('#article-saved-progress-1')).toBeNull();
+      expect(onSnapshotCountDelta).toHaveBeenCalledWith(-1);
+    } finally {
+      pageState.page.url = prevUrl;
     }
   });
 });
