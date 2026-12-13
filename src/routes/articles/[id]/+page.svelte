@@ -2798,6 +2798,13 @@
       readingProgressCache.flush();
       flushReadingCheckpoint({ keepalive: true });
     };
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        scrollCoalescer.cancel();
+        readingProgressCache.flush();
+        flushReadingCheckpoint({ keepalive: true });
+      }
+    };
 
     mainScrollEl?.addEventListener('scroll', scrollCoalescer.onScroll, {
       passive: true,
@@ -2811,6 +2818,7 @@
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
     window.addEventListener('pagehide', handlePageHide);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
     window.addEventListener('storage', syncSpeechPreferencesFromStorage);
     window.addEventListener(
       SPEECH_PREFERENCES_CHANGED_EVENT,
@@ -2871,6 +2879,7 @@
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
       window.removeEventListener('pagehide', handlePageHide);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('storage', syncSpeechPreferencesFromStorage);
       window.removeEventListener(
         SPEECH_PREFERENCES_CHANGED_EVENT,

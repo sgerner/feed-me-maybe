@@ -3742,4 +3742,94 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     expect(panel.hasAttribute('role')).toBe(false);
     expect(panel.hasAttribute('aria-labelledby')).toBe(false);
   });
+
+  it('flushes pending local progress and reading_checkpoint with keepalive on document visibilitychange hidden and cleans up on unmount', async () => {
+    const fetchCalls: Array<{
+      url: string;
+      init?: RequestInit;
+      body: unknown;
+    }> = [];
+    const { mainEl, Event, flushUi, unmountPage } = await mountReaderPage({
+      articleOverrides: {
+        id: 'art-vis-flush',
+        saved: true,
+        read: false,
+      },
+      content: '<h2 id="sec-a">Section A</h2><p>Body content</p>',
+      fetchImpl: async (input, init) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        const body =
+          typeof init?.body === 'string' ? JSON.parse(init.body) : null;
+        fetchCalls.push({ url, init, body });
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      },
+    });
+
+    Object.defineProperty(mainEl!, 'scrollHeight', {
+      configurable: true,
+      get: () => 2000,
+    });
+    Object.defineProperty(mainEl!, 'clientHeight', {
+      configurable: true,
+      get: () => 1000,
+    });
+
+    // Wait briefly for initial restore to settle, then scroll within the 1s debounce window
+    await new Promise((r) => setTimeout(r, 90));
+    mainEl!.scrollTop = 420;
+    mainEl!.dispatchEvent(new Event('scroll'));
+    await new Promise((r) => setTimeout(r, 30));
+    await flushUi();
+
+    // Visible transition should NOT flush yet
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      get: () => 'visible',
+    });
+    document.dispatchEvent(new Event('visibilitychange'));
+    await flushUi();
+    expect(
+      fetchCalls.filter(
+        (c) =>
+          (c.body as { type?: string } | null)?.type === 'reading_checkpoint',
+      ),
+    ).toHaveLength(0);
+
+    // Hidden transition flushes local progress and sends reading_checkpoint with keepalive: true immediately
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      get: () => 'hidden',
+    });
+    document.dispatchEvent(new Event('visibilitychange'));
+    await flushUi();
+
+    const stored = JSON.parse(
+      localStorage.getItem('feed-me-maybe:reading-progress') ?? '{}',
+    ) as Record<string, { ratio: number; scrollTop: number }>;
+    expect(stored['art-vis-flush']).toEqual(
+      expect.objectContaining({ ratio: 0.42, scrollTop: 420 }),
+    );
+
+    const checkpointCalls = fetchCalls.filter(
+      (c) =>
+        c.url === '/api/interactions' &&
+        (c.body as { type?: string } | null)?.type === 'reading_checkpoint',
+    );
+    expect(checkpointCalls).toHaveLength(1);
+    expect(checkpointCalls[0]?.init?.keepalive).toBe(true);
+    expect(checkpointCalls[0]?.body).toEqual(
+      expect.objectContaining({
+        articleId: 'art-vis-flush',
+        type: 'reading_checkpoint',
+        ratio: 0.42,
+      }),
+    );
+
+    // Unmount cleans up visibilitychange listener without errors
+    await unmountPage();
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
 });

@@ -16,15 +16,22 @@
     shouldShowArticleHero,
   } from '#lib/utils/article-images.ts';
   import {
+    computeActiveHeadingId,
+    createReadingProgressCache,
+    createScrollFrameCoalescer,
     extractReaderLinkFragment,
     filterReaderOutlineHeadings,
     findReaderFragmentTarget,
     focusOutlineHeadingLink,
     getUnmodifiedPrimaryClickTarget,
     hasNonCollapsedTextSelection,
+    hasReachedSavedReadThreshold,
     isUnmodifiedPrimaryClick,
     openClosedDetailsAncestors,
+    READING_CHECKPOINT_DEBOUNCE_MS,
+    resolveHeadingElements,
     scrollElementIntoContainer,
+    type CachedHeadingEntry,
   } from '#lib/client/reader-scroll.ts';
   import {
     cancelSpeechSynthesisSafely,
@@ -188,6 +195,7 @@
     type OfflineArticle,
     type OfflineMutationType,
     type OfflineOutboxChangeDetail,
+    type OfflineReadingCheckpoint,
     installOfflineSync,
     OFFLINE_OUTBOX_CHANGE_EVENT,
     OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
@@ -1282,14 +1290,17 @@
     void offlineBody;
     if (!article || !bodyEl || !offlineBody) {
       cachedOutlineHeadings = [];
+      cachedHeadingElements = [];
       return;
     }
     const extracted = extractArticleHeadings(bodyEl);
-    cachedOutlineHeadings = filterReaderOutlineHeadings(
+    const filtered = filterReaderOutlineHeadings(
       bodyEl,
       extracted,
       article.title,
     );
+    cachedOutlineHeadings = filtered;
+    cachedHeadingElements = resolveHeadingElements(bodyEl, filtered);
   });
 
   $effect(() => {
@@ -1492,11 +1503,24 @@
         }).catch(() => undefined);
       }
     };
+    const handleCachedReaderPageHide = () => {
+      flushCachedReaderProgress();
+    };
+    const handleCachedReaderVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        flushCachedReaderProgress();
+      }
+    };
     window.addEventListener(
       'feed-me-maybe:stream-defaults-saved',
       handleStreamDefaultsSaved,
     );
     window.addEventListener(FEED_STATE_SYNC_EVENT, handleFeedStateSync);
+    window.addEventListener('pagehide', handleCachedReaderPageHide);
+    document.addEventListener(
+      'visibilitychange',
+      handleCachedReaderVisibilityChange,
+    );
 
     return () => {
       window.removeEventListener(
@@ -1508,6 +1532,12 @@
         handleStreamDefaultsSaved,
       );
       window.removeEventListener(FEED_STATE_SYNC_EVENT, handleFeedStateSync);
+      window.removeEventListener('pagehide', handleCachedReaderPageHide);
+      document.removeEventListener(
+        'visibilitychange',
+        handleCachedReaderVisibilityChange,
+      );
+      flushCachedReaderProgress();
       window.removeEventListener('storage', syncCachedSpeechPreferences);
       window.removeEventListener(
         SPEECH_PREFERENCES_CHANGED_EVENT,
@@ -1620,6 +1650,285 @@
     }
   });
 
+  const cachedReadingProgressCache = createReadingProgressCache();
+  let cachedRestoringScroll = false;
+  let cachedHeadingElements: CachedHeadingEntry[] = [];
+  let cachedAutoMarkedReadForId: string | null = null;
+  let lastQueuedCachedCheckpointSignature = '';
+  let cachedPendingCheckpoint: {
+    articleId: string;
+    scope: string;
+    ratio: number;
+    headingId: string | null;
+    headingText: string | null;
+    articleSnapshot: OfflineArticle;
+  } | null = null;
+  let cachedCheckpointTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function resolveCachedCheckpointHeading(
+    readerEl: HTMLElement | null,
+  ): { id: string; text: string } | null {
+    if (cachedHeadingElements.length >= 2 && cachedArticleBodyEl) {
+      const maxScrollTop = readerEl
+        ? Math.max(0, readerEl.scrollHeight - readerEl.clientHeight)
+        : 0;
+      const activeId = computeActiveHeadingId({
+        isReaderMode: true,
+        articleContentEl: cachedArticleBodyEl,
+        mainEl: readerEl,
+        cachedHeadings: cachedHeadingElements,
+        scrollTop: readerEl?.scrollTop ?? 0,
+        maxScrollTop,
+      });
+      if (activeId) {
+        const matched = cachedOutlineHeadings.find(
+          (heading) => heading.id === activeId,
+        );
+        if (matched) {
+          return { id: matched.id, text: matched.text };
+        }
+      }
+    }
+    if (
+      cachedHeadingElements.length === 1 &&
+      cachedOutlineHeadings.length === 1
+    ) {
+      const singleEl = cachedHeadingElements[0]?.element;
+      const singleHeading = cachedOutlineHeadings[0];
+      if (singleEl && singleHeading) {
+        const readerTop = readerEl?.getBoundingClientRect().top ?? 0;
+        if (singleEl.getBoundingClientRect().top <= readerTop + 96) {
+          return { id: singleHeading.id, text: singleHeading.text };
+        }
+      }
+    }
+    return null;
+  }
+
+  function flushCachedReadingCheckpoint(): void {
+    const payload = cachedPendingCheckpoint;
+    cachedPendingCheckpoint = null;
+    if (cachedCheckpointTimer !== null) {
+      clearTimeout(cachedCheckpointTimer);
+      cachedCheckpointTimer = null;
+    }
+    if (!payload || !showAppShell) return;
+    const signature = `${payload.articleId}:${payload.ratio.toFixed(3)}:${payload.headingId ?? ''}`;
+    if (signature === lastQueuedCachedCheckpointSignature) return;
+    lastQueuedCachedCheckpointSignature = signature;
+
+    const checkpoint: OfflineReadingCheckpoint = {
+      ratio: payload.ratio,
+      headingId: payload.headingId,
+      headingText: payload.headingText,
+      updatedAt: Date.now(),
+    };
+    const currentSnapshot =
+      cachedArticle?.id === payload.articleId
+        ? cachedArticle
+        : payload.articleSnapshot;
+    const updated = applyMutationToArticle(
+      currentSnapshot,
+      'reading_checkpoint',
+      { checkpoint },
+    );
+    if (cachedArticle?.id === payload.articleId) {
+      cachedArticle = updated;
+    }
+    cachedAvailableArticles = cachedAvailableArticles.map((entry) =>
+      entry.id === payload.articleId
+        ? applyMutationToArticle(entry, 'reading_checkpoint', { checkpoint })
+        : entry,
+    );
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('feed-me-maybe:offline-article-updated', {
+          detail: updated,
+        }),
+      );
+    }
+    void enqueueOfflineMutation(payload.scope, {
+      articleId: payload.articleId,
+      type: 'reading_checkpoint',
+      checkpoint,
+      queuedAt: checkpoint.updatedAt,
+      articleSnapshot: currentSnapshot,
+    })
+      .then(() => {
+        void refreshOfflineStatus(payload.scope);
+      })
+      .catch(() => undefined);
+  }
+
+  function scheduleCachedReadingCheckpoint(
+    article: OfflineArticle,
+    ratio: number,
+    readerEl: HTMLElement,
+  ): void {
+    const normalizedRatio = Math.max(0, Math.min(1, Number(ratio.toFixed(4))));
+    const heading = resolveCachedCheckpointHeading(readerEl);
+    cachedPendingCheckpoint = {
+      articleId: article.id,
+      scope: userId,
+      ratio: normalizedRatio,
+      headingId: heading?.id ?? null,
+      headingText: heading?.text ?? null,
+      articleSnapshot: article,
+    };
+    if (cachedCheckpointTimer !== null) {
+      clearTimeout(cachedCheckpointTimer);
+    }
+    cachedCheckpointTimer = setTimeout(() => {
+      cachedCheckpointTimer = null;
+      flushCachedReadingCheckpoint();
+    }, READING_CHECKPOINT_DEBOUNCE_MS);
+  }
+
+  async function autoMarkCachedSavedArticleRead(
+    article: OfflineArticle,
+  ): Promise<void> {
+    const scope = userId;
+    try {
+      await enqueueOfflineMutation(scope, {
+        articleId: article.id,
+        type: 'read',
+        articleSnapshot: article,
+      });
+      const currentSnapshot =
+        cachedArticle?.id === article.id ? cachedArticle : article;
+      const updated = applyMutationToArticle(currentSnapshot, 'read');
+      if (cachedArticle?.id === article.id) {
+        cachedArticle = updated;
+      }
+      cachedAvailableArticles = cachedAvailableArticles.map((entry) =>
+        entry.id === article.id ? applyMutationToArticle(entry, 'read') : entry,
+      );
+      syncOfflineQueueDismissal(article.id, 'read');
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('feed-me-maybe:offline-article-updated', {
+            detail: updated,
+          }),
+        );
+      }
+      void refreshOfflineStatus(scope);
+    } catch {
+      // Ignore offline queue errors while scrolling.
+    }
+  }
+
+  function updateCachedReaderProgress(): void {
+    if (!cachedReader?.open || !cachedArticle || cachedRestoringScroll) return;
+    const max = Math.max(
+      0,
+      cachedReader.scrollHeight - cachedReader.clientHeight,
+    );
+    if (max <= 0) return;
+    const scrollTop = Math.max(0, cachedReader.scrollTop);
+    cachedReadingProgressCache.record(cachedArticle.id, scrollTop, max, {
+      restoringScroll: cachedRestoringScroll,
+    });
+    const currentRatio = Math.max(0, Math.min(1, scrollTop / max));
+    scheduleCachedReadingCheckpoint(cachedArticle, currentRatio, cachedReader);
+    if (
+      cachedArticle.saved &&
+      !cachedArticle.read &&
+      cachedAutoMarkedReadForId !== cachedArticle.id &&
+      !cachedActionPending &&
+      hasReachedSavedReadThreshold(scrollTop, max)
+    ) {
+      cachedAutoMarkedReadForId = cachedArticle.id;
+      void autoMarkCachedSavedArticleRead(cachedArticle);
+    }
+  }
+
+  const cachedScrollCoalescer = createScrollFrameCoalescer(
+    updateCachedReaderProgress,
+    {
+      isRestoringScroll: () => cachedRestoringScroll,
+    },
+  );
+
+  function flushCachedReaderProgress(): void {
+    cachedScrollCoalescer.cancel();
+    cachedReadingProgressCache.flush();
+    flushCachedReadingCheckpoint();
+  }
+
+  function restoreCachedReaderScroll(
+    article: OfflineArticle,
+    options: { resetToTopIfMissing?: boolean } = {},
+  ): boolean {
+    cachedRestoringScroll = true;
+    cachedScrollCoalescer.cancel();
+    try {
+      if (!cachedReader) return false;
+      const savedProgress = cachedReadingProgressCache.get(article.id);
+      const max = Math.max(
+        0,
+        cachedReader.scrollHeight - cachedReader.clientHeight,
+      );
+      if (
+        savedProgress &&
+        (savedProgress.scrollTop > 0 || savedProgress.ratio > 0)
+      ) {
+        const targetTop =
+          max > 0 && savedProgress.ratio > 0
+            ? Math.round(savedProgress.ratio * max)
+            : savedProgress.scrollTop;
+        cachedReader.scrollTop = Math.max(
+          0,
+          Math.min(max > 0 ? max : targetTop, targetTop),
+        );
+        return true;
+      }
+      if (cachedArticleBodyEl && article.reading_checkpoint_heading_id) {
+        const target = findReaderFragmentTarget(
+          cachedArticleBodyEl,
+          article.reading_checkpoint_heading_id,
+        );
+        if (target) {
+          openClosedDetailsAncestors(target, cachedArticleBodyEl);
+          scrollElementIntoContainer(cachedReader, target, {
+            behavior: 'auto',
+            clampToMax: 'when-positive',
+          });
+          return true;
+        }
+      }
+      if (
+        typeof article.reading_progress_ratio === 'number' &&
+        Number.isFinite(article.reading_progress_ratio) &&
+        article.reading_progress_ratio > 0 &&
+        max > 0
+      ) {
+        const ratio = Math.min(1, Math.max(0, article.reading_progress_ratio));
+        cachedReader.scrollTop = Math.max(
+          0,
+          Math.min(max, Math.round(ratio * max)),
+        );
+        return true;
+      }
+      if (options.resetToTopIfMissing) {
+        cachedReader.scrollTop = 0;
+      }
+      return false;
+    } finally {
+      cachedRestoringScroll = false;
+    }
+  }
+
+  $effect(() => {
+    const dialog = cachedReader;
+    if (!dialog) return;
+    dialog.addEventListener('scroll', cachedScrollCoalescer.onScroll, {
+      passive: true,
+    });
+    return () => {
+      dialog.removeEventListener('scroll', cachedScrollCoalescer.onScroll);
+    };
+  });
+
   setContext(
     'openCachedArticle',
     async (
@@ -1628,6 +1937,9 @@
     ) => {
       if (!showAppShell || !cachedReader) return;
       const wasAlreadyOpen = cachedReader.open;
+      if (wasAlreadyOpen) {
+        flushCachedReaderProgress();
+      }
       if (!wasAlreadyOpen && typeof document !== 'undefined') {
         const active = document.activeElement;
         cachedReaderOpener =
@@ -1641,21 +1953,23 @@
       cachedReaderOrigin = validateStreamOrigin(
         options?.origin ?? `${page.url.pathname}${page.url.search}`,
       );
+      lastQueuedCachedCheckpointSignature = '';
+      cachedAutoMarkedReadForId = null;
       const normalizedUrl = safeExternalArticleUrl(article.url) ?? '';
-      cachedArticle = {
+      const initialArticle: OfflineArticle = {
         ...article,
         url: normalizedUrl,
       };
-      if (wasAlreadyOpen) {
-        cachedReader.scrollTop = 0;
-      }
+      cachedRestoringScroll = true;
+      cachedScrollCoalescer.cancel();
+      cachedArticle = initialArticle;
       await tick();
       if (!cachedReader.open) {
         cachedReader.showModal();
       }
-      if (wasAlreadyOpen) {
-        cachedReader.scrollTop = 0;
-      }
+      const restoredInitial = restoreCachedReaderScroll(initialArticle, {
+        resetToTopIfMissing: wasAlreadyOpen,
+      });
       const scope = userId;
       const cached = await getCachedArticles(scope).catch(() => []);
       if (cachedReader?.open && showAppShell && scope === userId) {
@@ -1677,6 +1991,19 @@
                 cachedArticle.hidden || article.hidden || matched.hidden,
               ),
             };
+            if (
+              !restoredInitial &&
+              cachedReader.scrollTop === 0 &&
+              (cachedArticle.reading_checkpoint_heading_id ||
+                (typeof cachedArticle.reading_progress_ratio === 'number' &&
+                  Number.isFinite(cachedArticle.reading_progress_ratio) &&
+                  cachedArticle.reading_progress_ratio > 0))
+            ) {
+              await tick();
+              if (cachedReader?.open && cachedArticle?.id === article.id) {
+                restoreCachedReaderScroll(cachedArticle);
+              }
+            }
           }
         }
         if (options?.autoStartSpeech && cachedArticle?.id === article.id) {
@@ -1782,8 +2109,11 @@
       }
       return;
     }
+    flushCachedReaderProgress();
     stopCachedSpeech({ restoreFocus: false });
     cachedOutlineOpen = false;
+    lastQueuedCachedCheckpointSignature = '';
+    cachedAutoMarkedReadForId = null;
     const normalizedUrl = safeExternalArticleUrl(target.url) ?? '';
     const hideOnOpen =
       data.globalSettings?.hideOnOpen !== undefined
@@ -1795,14 +2125,11 @@
           hideOnOpen,
         })
       : { ...target, url: normalizedUrl };
+    cachedRestoringScroll = true;
+    cachedScrollCoalescer.cancel();
     cachedArticle = nextRead;
-    if (cachedReader) {
-      cachedReader.scrollTop = 0;
-    }
     await tick();
-    if (cachedReader) {
-      cachedReader.scrollTop = 0;
-    }
+    restoreCachedReaderScroll(nextRead, { resetToTopIfMissing: true });
     if (options?.autoStartSpeech) {
       if (cachedReader?.open && cachedArticle?.id === target.id) {
         startCachedSpeech({ fromTop: true });
@@ -4793,13 +5120,22 @@
       onkeydown={handleCachedReaderKeydown}
       onclose={() => {
         const originToRestore = cachedReaderOrigin;
+        flushCachedReaderProgress();
         stopCachedSpeech({ restoreFocus: false });
         closeCachedImagePreview(false);
         cachedHeroBroken = false;
         cachedOutlineOpen = false;
         cachedOutlineHeadings = [];
+        cachedHeadingElements = [];
+        lastQueuedCachedCheckpointSignature = '';
+        cachedAutoMarkedReadForId = null;
         if (cachedReader) {
-          cachedReader.scrollTop = 0;
+          cachedRestoringScroll = true;
+          try {
+            cachedReader.scrollTop = 0;
+          } finally {
+            cachedRestoringScroll = false;
+          }
         }
         cachedArticle = null;
         cachedReaderOrigin = null;
