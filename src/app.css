@@ -1632,6 +1632,16 @@ main::-webkit-scrollbar-thumb,
   text-align: center;
   line-height: 1.4;
 }
+.prose-glass .article-image-title-caption {
+  display: block;
+  font-size: 0.875rem;
+  color: var(--color-surface-300);
+  margin-top: 0.75rem;
+  margin-bottom: 1rem;
+  padding-inline: 0.5rem;
+  text-align: center;
+  line-height: 1.45;
+}
 .prose-glass img {
   max-width: 100%;
   height: auto;

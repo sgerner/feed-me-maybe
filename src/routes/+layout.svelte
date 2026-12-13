@@ -13,6 +13,8 @@
   import {
     isImageTargetUrl,
     normalizeArticleImageUrl,
+    normalizeImageTitleText,
+    resolveArticleImageCaption,
     shouldShowArticleHero,
   } from '#lib/utils/article-images.ts';
   import {
@@ -707,6 +709,7 @@
     src: string;
     fallbackSrc?: string;
     alt: string;
+    title?: string;
     caption: string;
     linkHref?: string;
   };
@@ -1290,6 +1293,31 @@
       extracted,
       article.title,
     );
+
+    const titleCaptions: HTMLElement[] = [];
+    for (const image of bodyEl.querySelectorAll('img')) {
+      const titleText = normalizeImageTitleText(image.getAttribute('title'));
+      if (!titleText) continue;
+      const figCaptionText = normalizeImageTitleText(
+        image.closest('figure')?.querySelector('figcaption')?.textContent,
+      );
+      if (titleText.toLowerCase() === figCaptionText.toLowerCase()) continue;
+      const wrapperTarget = image.closest('picture') ?? image;
+      const captionAnchor =
+        wrapperTarget.closest('a[href], button') ?? wrapperTarget;
+      if (!captionAnchor.parentNode) continue;
+      const captionEl = document.createElement('span');
+      captionEl.className = 'article-image-title-caption';
+      captionEl.setAttribute('data-image-title-caption', 'true');
+      captionEl.setAttribute('data-tts-ignore', '');
+      captionEl.textContent = titleText;
+      captionAnchor.after(captionEl);
+      titleCaptions.push(captionEl);
+    }
+
+    return () => {
+      for (const captionEl of titleCaptions) captionEl.remove();
+    };
   });
 
   $effect(() => {
@@ -1974,21 +2002,26 @@
               ? inlineSrc
               : undefined;
           const alt = img?.getAttribute('alt')?.trim() ?? '';
-          const figCaption =
-            anchor
-              .closest('figure')
-              ?.querySelector('figcaption')
-              ?.textContent?.replace(/\s+/g, ' ')
-              .trim() ?? '';
+          const title = normalizeImageTitleText(img?.getAttribute('title'));
+          const figCaption = normalizeImageTitleText(
+            anchor.closest('figure')?.querySelector('figcaption')?.textContent,
+          );
+          const caption = resolveArticleImageCaption({
+            caption: figCaption,
+            title,
+            alt,
+          });
           openCachedImagePreview(
             {
               src: primarySrc,
               ...(fallbackSrc ? { fallbackSrc } : {}),
               alt:
                 alt ||
+                title ||
                 figCaption ||
                 `Illustration for ${cachedArticle?.title || 'article'}`,
-              caption: figCaption || alt,
+              ...(title ? { title } : {}),
+              caption,
               ...(!upgradesToHref && normalizedHref
                 ? { linkHref: normalizedHref }
                 : {}),
@@ -5358,6 +5391,7 @@
                 ? cachedPreviewImage.fallbackSrc
                 : cachedPreviewImage.src}
               alt={cachedPreviewImage.alt}
+              title={cachedPreviewImage.title || undefined}
               class="max-h-full max-w-full select-none object-contain"
               draggable="false"
               decoding="async"

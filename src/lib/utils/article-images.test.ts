@@ -12,6 +12,8 @@ import {
   extractFirstContentImageSrc,
   isImageTargetUrl,
   normalizeArticleImageUrl,
+  normalizeImageTitleText,
+  resolveArticleImageCaption,
   shouldShowArticleHero,
 } from './article-images';
 import { formatContent, renderContent } from './format';
@@ -116,6 +118,7 @@ describe('extractArticleImages', () => {
       {
         src: 'https://example.com/numeric-quotes.jpg',
         alt: '',
+        title: '4 > 3',
         matchUrls: ['https://example.com/numeric-quotes.jpg'],
         source: 'content',
       },
@@ -297,6 +300,7 @@ describe('extractArticleImages', () => {
       {
         src: 'https://example.com/titled.png',
         alt: 'Titled & Quoted',
+        title: 'Diagram title',
         matchUrls: ['https://example.com/titled.png'],
         source: 'content',
       },
@@ -310,6 +314,7 @@ describe('extractArticleImages', () => {
         src: 'https://example.com/linked-full.png',
         fallbackSrc: 'https://example.com/linked-thumb.png',
         alt: 'LinkedTitle',
+        title: 'Thumb',
         matchUrls: [
           'https://example.com/linked-full.png',
           'https://example.com/linked-thumb.png',
@@ -1010,5 +1015,100 @@ describe('extractArticleImages', () => {
         source: 'hero',
       },
     ]);
+  });
+
+  it('extracts and normalizes HTML and Markdown image titles and merges title during deduplication', () => {
+    const images = extractArticleImages({
+      articleUrl: 'https://xkcd.com/927/',
+      heroUrl: 'https://imgs.xkcd.com/comics/standards.png?w=600',
+      content: [
+        '<img src="https://imgs.xkcd.com/comics/standards.png?w=1200" alt="Standards" title="  Fortunately, the charging one\n\t has been solved &amp; standardized.  ">',
+        '<img src="https://example.com/whitespace-only.png" alt="Blank" title="   \n\t  ">',
+        '![Panel](https://example.com/md-double.png "  Hover  note &quot;two&quot;  ")',
+        "![Single](https://example.com/md-single.png 'Single quoted \\'note\\'')",
+        '[![Comic](https://example.com/md-linked.png "Linked punchline")](https://example.com/comic-page)',
+      ].join('\n'),
+    });
+
+    expect(images).toEqual([
+      {
+        src: 'https://imgs.xkcd.com/comics/standards.png?w=1200',
+        alt: 'Standards',
+        title: 'Fortunately, the charging one has been solved & standardized.',
+        matchUrls: [
+          'https://imgs.xkcd.com/comics/standards.png?w=600',
+          'https://imgs.xkcd.com/comics/standards.png?w=1200',
+        ],
+        source: 'hero',
+      },
+      {
+        src: 'https://example.com/whitespace-only.png',
+        alt: 'Blank',
+        matchUrls: ['https://example.com/whitespace-only.png'],
+        source: 'content',
+      },
+      {
+        src: 'https://example.com/md-double.png',
+        alt: 'Panel',
+        title: 'Hover note "two"',
+        matchUrls: ['https://example.com/md-double.png'],
+        source: 'content',
+      },
+      {
+        src: 'https://example.com/md-single.png',
+        alt: 'Single',
+        title: "Single quoted 'note'",
+        matchUrls: ['https://example.com/md-single.png'],
+        source: 'content',
+      },
+      {
+        src: 'https://example.com/md-linked.png',
+        alt: 'Comic',
+        title: 'Linked punchline',
+        linkHref: 'https://example.com/comic-page',
+        matchUrls: ['https://example.com/md-linked.png'],
+        source: 'content',
+      },
+    ]);
+  });
+
+  it('resolves image caption priority across figcaption, title, and alt with whitespace normalization', () => {
+    expect(normalizeImageTitleText('  Line one\n\t line two  ')).toBe(
+      'Line one line two',
+    );
+    expect(
+      resolveArticleImageCaption({
+        caption: 'Figure 1',
+        title: 'Hover punchline',
+        alt: 'Alt text',
+      }),
+    ).toBe('Figure 1 — Hover punchline');
+    expect(
+      resolveArticleImageCaption({
+        caption: '  Same   Caption ',
+        title: 'same caption',
+        alt: 'Alt text',
+      }),
+    ).toBe('Same Caption');
+    expect(
+      resolveArticleImageCaption({
+        caption: '',
+        title: 'Fortunately, the charging one has been solved.',
+        alt: 'Standards',
+      }),
+    ).toBe('Fortunately, the charging one has been solved.');
+    expect(
+      resolveArticleImageCaption({
+        caption: '   ',
+        title: '  ',
+        alt: 'Fallback alt text',
+      }),
+    ).toBe('Fallback alt text');
+    expect(
+      resolveArticleImageCaption({
+        caption: 'Only figcaption',
+        alt: 'Alt text',
+      }),
+    ).toBe('Only figcaption');
   });
 });
