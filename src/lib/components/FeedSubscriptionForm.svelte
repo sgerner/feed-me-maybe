@@ -1483,13 +1483,15 @@
         class="mt-1 block text-xs text-surface-300"
       >
         {#if compact}
-          Works with RSS, Atom, JSON Feed, websites, YouTube, Reddit, or
-          Mastodon.
+          Works with RSS, Atom, JSON Feed, websites, YouTube, Reddit, Mastodon,
+          or Bluesky.
         {:else}
           RSS, Atom, JSON Feed, website, GitHub, YouTube, Reddit (<code>
             r/topic
-          </code>), Mastodon (<code>@user@domain</code>), <code>feed://</code>,
-          or <code>https://user:pass@host/feed.xml</code> URLs work too.
+          </code>), Mastodon (<code>@user@domain</code>), Bluesky (<code>
+            @handle.bsky.social
+          </code>), <code>feed://</code>, or
+          <code>https://user:pass@host/feed.xml</code> URLs work too.
         {/if}
       </span>
     </label>

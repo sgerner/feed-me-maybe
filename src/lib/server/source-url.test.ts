@@ -143,4 +143,82 @@ describe('source URL normalization', () => {
       expect(() => validatePublicUrl(normalizeFeedInputUrl(unsafe))).toThrow();
     }
   });
+
+  it('normalizes .bsky.social handles and valid public AT Protocol DIDs to bsky.app profile RSS URLs', () => {
+    const validCases: Array<[string, string]> = [
+      ['@alice.bsky.social', 'https://bsky.app/profile/alice.bsky.social/rss'],
+      ['alice.bsky.social', 'https://bsky.app/profile/alice.bsky.social/rss'],
+      [
+        '  @Alice.Bsky.Social  ',
+        'https://bsky.app/profile/alice.bsky.social/rss',
+      ],
+      [
+        'sub.alice-1.bsky.social',
+        'https://bsky.app/profile/sub.alice-1.bsky.social/rss',
+      ],
+      [
+        'did:plc:z72i7hdynmk6r22z27h6tvur',
+        'https://bsky.app/profile/did:plc:z72i7hdynmk6r22z27h6tvur/rss',
+      ],
+      [
+        'did:web:alice.example.com',
+        'https://bsky.app/profile/did:web:alice.example.com/rss',
+      ],
+      [
+        'did:web:Alice.Example.COM',
+        'https://bsky.app/profile/did:web:alice.example.com/rss',
+      ],
+    ];
+
+    for (const [input, expected] of validCases) {
+      const normalized = normalizeFeedInputUrl(input);
+      expect(normalized).toBe(expected);
+      expect(validatePublicUrl(normalized).href).toBe(expected);
+      expect(extractFeedUrlCredentials(normalized)).toEqual({
+        cleanUrl: expected,
+        username: '',
+        password: '',
+        hadEmbeddedCredentials: false,
+      });
+    }
+  });
+
+  it('rejects malformed DIDs, private did:web hosts, path traversal, and query injection for Bluesky inputs', () => {
+    for (const rejectedDid of [
+      'did:plc:short',
+      'did:plc:0189z72i7hdynmk6r22z27h6',
+      'did:plc:Z72I7HDYNMK6R22Z27H6TVUR',
+      'did:plc:z72i7hdynmk6r22z27h6tvur/extra',
+      'did:plc:z72i7hdynmk6r22z27h6tvur?x=1',
+      'did:plc:z72i7hdynmk6r22z27h6tvur#frag',
+      'did:plc:../alice',
+      'did:web:localhost',
+      'did:web:sub.localhost',
+      'did:web:printer.local',
+      'did:web:service.internal',
+      'did:web:example.test',
+      'did:web:127.0.0.1',
+      'did:web:192.168.1.10',
+      'did:web:example.com:user:alice',
+      'did:web:example.com/path',
+      'did:web:example.com?q=1',
+      'did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK',
+    ]) {
+      expect(normalizeExplicitFeedUriOrHandle(rejectedDid)).toBe(rejectedDid);
+      expect(() =>
+        validatePublicUrl(normalizeFeedInputUrl(rejectedDid)),
+      ).toThrow();
+    }
+
+    expect(normalizeExplicitFeedUriOrHandle('bsky.social')).toBe('bsky.social');
+    expect(
+      normalizeExplicitFeedUriOrHandle('@alice.bsky.social/../other'),
+    ).toBe('@alice.bsky.social/../other');
+    expect(normalizeExplicitFeedUriOrHandle('alice.bsky.social?foo=bar')).toBe(
+      'alice.bsky.social?foo=bar',
+    );
+    expect(normalizeExplicitFeedUriOrHandle('alice.bsky.social#section')).toBe(
+      'alice.bsky.social#section',
+    );
+  });
 });

@@ -1,3 +1,5 @@
+import { validatePublicUrl } from '#lib/server/network.ts';
+
 export function normalizeSourceUrl(
   value: string,
   stripTracking = false,
@@ -42,6 +44,48 @@ export function normalizeSourceUrl(
 const MASTODON_HANDLE_RE =
   /^@([a-z0-9_.-]+)@((?:localhost|[a-z0-9-]+(?:\.[a-z0-9-]+)+)(?::\d+)?)\/?$/i;
 
+const BSKY_SOCIAL_HANDLE_RE =
+  /^@?([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.bsky\.social)\/?$/i;
+
+const DID_PLC_RE = /^did:plc:[a-z2-7]{24}$/;
+const DID_WEB_RE =
+  /^did:web:([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+)$/i;
+
+export function isPublicBlueskyDomain(domain: string): boolean {
+  if (domain.length === 0 || domain.length > 253) return false;
+  const labels = domain.split('.');
+  if (labels.length < 2) return false;
+  const tld = labels.at(-1) ?? '';
+  if (tld.length < 2 || !/[a-z]/i.test(tld)) return false;
+  for (const label of labels) {
+    if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label)) {
+      return false;
+    }
+  }
+  try {
+    validatePublicUrl(`https://${domain}`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function normalizeBlueskyDid(value: string): string | null {
+  if (DID_PLC_RE.test(value)) {
+    return value;
+  }
+
+  const didWebMatch = DID_WEB_RE.exec(value);
+  if (didWebMatch) {
+    const domain = didWebMatch[1].toLowerCase();
+    if (isPublicBlueskyDomain(domain)) {
+      return `did:web:${domain}`;
+    }
+  }
+
+  return null;
+}
+
 export function normalizeExplicitFeedUriOrHandle(value: string): string {
   const trimmed = value.trim();
   if (!trimmed) return '';
@@ -65,6 +109,19 @@ export function normalizeExplicitFeedUriOrHandle(value: string): string {
   if (mastodonMatch) {
     const [, username, domain] = mastodonMatch;
     return `https://${domain.toLowerCase()}/@${username}.rss`;
+  }
+
+  const bskyHandleMatch = BSKY_SOCIAL_HANDLE_RE.exec(trimmed);
+  if (bskyHandleMatch) {
+    const handle = bskyHandleMatch[1].toLowerCase();
+    if (handle.length <= 253) {
+      return `https://bsky.app/profile/${handle}/rss`;
+    }
+  }
+
+  const normalizedDid = normalizeBlueskyDid(trimmed);
+  if (normalizedDid) {
+    return `https://bsky.app/profile/${normalizedDid}/rss`;
   }
 
   return trimmed;

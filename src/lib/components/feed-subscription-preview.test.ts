@@ -75,6 +75,8 @@ describe('FeedSubscriptionForm SSR preview states and ESLint accessibility', () 
     expect(body).toContain('GitHub');
     expect(body).toContain('YouTube');
     expect(body).toContain('@user@domain');
+    expect(body).toContain('Bluesky');
+    expect(body).toContain('@handle.bsky.social');
     expect(body).toContain('feed://');
     expect(body).toContain('Full-text extraction');
     expect(body).toContain('id="modal-feed-extraction-toggle"');
