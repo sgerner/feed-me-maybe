@@ -2081,7 +2081,9 @@ describe('selected ranking provider', () => {
 
     // Advance 365 days (> 8 half-lives) so reconcileAutoHiddenArticles naturally decays negative strength and unhides the article
     const afterDecayNow = now + 365 * 24 * 60 * 60 * 1000;
-    expect(reconcileAutoHiddenArticles({ now: afterDecayNow })).toBe(1);
+    expect(
+      reconcileAutoHiddenArticles({ now: afterDecayNow, maxAgeMs: null }),
+    ).toBe(1);
     expect(
       db
         .prepare('SELECT hidden, jev_score FROM articles WHERE id = ?')

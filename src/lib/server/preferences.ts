@@ -2427,6 +2427,8 @@ function getActiveOpenHiddenArticleIds(
   return result;
 }
 
+export const AUTO_HIDE_RECONCILE_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
+
 export function reconcileAutoHiddenArticlesWithDetails(options?: {
   featureKeys?: Iterable<string>;
   excludeArticleIds?: Iterable<string>;
@@ -2435,6 +2437,7 @@ export function reconcileAutoHiddenArticlesWithDetails(options?: {
   skipScoreUpdate?: boolean;
   skipUnhiddenScoreUpdate?: boolean;
   feedIds?: string[];
+  maxAgeMs?: number | null;
   now?: number;
   db?: Database.Database;
 }): ReconcileAutoHiddenResult {
@@ -2503,6 +2506,21 @@ export function reconcileAutoHiddenArticlesWithDetails(options?: {
         )
   `;
 
+  const now = options?.now ?? Date.now();
+  const maxAgeMs =
+    options?.maxAgeMs === undefined
+      ? AUTO_HIDE_RECONCILE_MAX_AGE_MS
+      : options.maxAgeMs;
+  const recencyCutoff =
+    typeof maxAgeMs === 'number' && Number.isFinite(maxAgeMs) && maxAgeMs > 0
+      ? now - maxAgeMs
+      : null;
+  const recencyClause =
+    recencyCutoff !== null
+      ? 'AND COALESCE(a.fetched_at, a.published_at, a.created_at, ?) >= ?'
+      : '';
+  const recencyParams = recencyCutoff !== null ? [now, recencyCutoff] : [];
+
   const candidates = (
     scopedFeedIds
       ? db
@@ -2517,10 +2535,11 @@ export function reconcileAutoHiddenArticlesWithDetails(options?: {
               AND a.hidden = 1
               AND COALESCE(a.rejected, 0) = 0
               AND COALESCE(a.thumbs_down, 0) = 0
+              ${recencyClause}
               ${autoHideExistsClause}
           `,
           )
-          .all(JSON.stringify(scopedFeedIds))
+          .all(JSON.stringify(scopedFeedIds), ...recencyParams)
       : db
           .prepare(
             `
@@ -2530,10 +2549,11 @@ export function reconcileAutoHiddenArticlesWithDetails(options?: {
             WHERE a.hidden = 1
               AND COALESCE(a.rejected, 0) = 0
               AND COALESCE(a.thumbs_down, 0) = 0
+              ${recencyClause}
               ${autoHideExistsClause}
           `,
           )
-          .all()
+          .all(...recencyParams)
   ) as BatchScoringRow[];
 
   if (!candidates.length) {
@@ -2558,7 +2578,6 @@ export function reconcileAutoHiddenArticlesWithDetails(options?: {
     }
   }
 
-  const now = options?.now ?? Date.now();
   const allowUnhide = options?.allowUnhide !== false;
   const skipScoreUpdate = Boolean(
     options?.skipScoreUpdate || options?.skipHeuristicUpdate,
@@ -2806,6 +2825,7 @@ export function reconcileAutoHiddenArticles(
   options: {
     feedIds?: string[];
     excludeArticleIds?: Iterable<string>;
+    maxAgeMs?: number | null;
     now?: number;
     db?: Database.Database;
     skipScoreUpdate?: boolean;
@@ -2817,6 +2837,7 @@ export function reconcileAutoHiddenArticles(
     reconcileAutoHiddenArticlesWithDetails({
       feedIds: options.feedIds,
       excludeArticleIds: options.excludeArticleIds,
+      maxAgeMs: options.maxAgeMs,
       now: options.now,
       db,
       skipScoreUpdate: options.skipScoreUpdate,
