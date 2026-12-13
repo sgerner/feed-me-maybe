@@ -22,10 +22,7 @@
     type CachedLayoutFeedSummary,
   } from '#lib/offline/index.ts';
   import { buildTokensSettingsHref } from '#lib/syndication.ts';
-  import {
-    buildCategorySearchUnreadHref,
-    buildCategoryStreamHref,
-  } from '#lib/utils/sidebar-state.ts';
+  import { buildCategoryStreamHref } from '#lib/utils/sidebar-state.ts';
 
   type Article = {
     id: string;
@@ -65,8 +62,8 @@
   } = $props();
   let articles = $state<Article[]>([]);
   let liveUnreadArticleIds = $state<string[]>([]);
-  let snapshotCountDelta = $state(0);
-  let baseUnreadCount = $state(0);
+  let _snapshotCountDelta = $state(0);
+  let _baseUnreadCount = $state(0);
   let unreadSnapshotAt = $state(0);
   let unreadSnapshotRevision = $state<number | undefined>(undefined);
   let activeTotalPages = $state(1);
@@ -87,16 +84,6 @@
     hasSyntheticOfflineFallback(pageStore.data),
   );
   const hasLiveUnreadSnapshot = $derived(unreadSnapshotAt > 0);
-  let unreadCount = $derived(
-    isPageFallback && !hasLiveUnreadSnapshot
-      ? articles.filter(
-          (article) => !article.read && !article.hidden && !article.thumbs_down,
-        ).length
-      : Math.max(
-          0,
-          baseUnreadCount + snapshotCountDelta + liveUnreadArticleIds.length,
-        ),
-  );
   let lastLoadedArticles: Article[] | null = null;
   let lastViewKey = '';
   const openAddFeed = getContext<(() => void) | undefined>('openAddFeed');
@@ -173,9 +160,6 @@
     return params;
   });
 
-  const searchUnreadHref = $derived(
-    buildCategorySearchUnreadHref(activeCategory || ''),
-  );
   const categoryFeedTokensHref = $derived(
     activeCategory
       ? buildTokensSettingsHref({
@@ -212,8 +196,8 @@
     activeInitialHasMore = false;
     activeNextCursor = null;
     liveUnreadArticleIds = [];
-    snapshotCountDelta = 0;
-    baseUnreadCount = 0;
+    _snapshotCountDelta = 0;
+    _baseUnreadCount = 0;
     if (options.clearLastLoaded) {
       lastLoadedArticles = null;
     }
@@ -247,12 +231,12 @@
         unreadSnapshotAt = data.snapshotAt;
         unreadSnapshotRevision = data.snapshotRevision;
         liveUnreadArticleIds = [];
-        snapshotCountDelta = 0;
+        _snapshotCountDelta = 0;
       }
       activeTotalPages = data.totalPages;
       activeInitialHasMore = data.initialHasMore;
       activeNextCursor = data.nextCursor;
-      baseUnreadCount = data.totalArticles;
+      _baseUnreadCount = data.totalArticles;
       articles = loadedArticles;
       return;
     }
@@ -291,7 +275,7 @@
   }
 
   function applySnapshotCountDelta(delta: number): void {
-    snapshotCountDelta += delta;
+    _snapshotCountDelta += delta;
   }
 
   function handleSync() {
@@ -313,9 +297,7 @@
 
 <PullToRefresh onSync={handleSync} {syncing} mobileOnly>
   <StreamHeader
-    eyebrow="Unread"
-    title={activeCategory ? `${activeCategory} inbox` : 'Inbox'}
-    subtitle={`${unreadCount} unread ${unreadCount === 1 ? 'story' : 'stories'}.`}
+    title={activeCategory ? activeCategory : 'Unread'}
     showQuickJump={false}
   />
   <FeedToolbar>
@@ -356,17 +338,17 @@
         <a
           href={categoryFeedTokensHref}
           data-get-category-feed-url
-          class="btn preset-tonal no-underline"
+          class="btn preset-tonal inline-flex h-9 items-center px-3 text-xs no-underline"
         >
           Get feed URL
         </a>
-        <a href="/feeds" class="btn preset-tonal no-underline">
+        <a
+          href="/feeds"
+          class="btn preset-tonal inline-flex h-9 items-center px-3 text-xs no-underline"
+        >
           Manage feeds
         </a>
       {/if}
-      <a href={searchUnreadHref} class="btn preset-tonal no-underline">
-        Search unread
-      </a>
     {/snippet}
   </FeedToolbar>
 

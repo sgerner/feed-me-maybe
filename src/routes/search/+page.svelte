@@ -281,7 +281,7 @@
   let deletingSavedSearchIds = $state<Record<string, boolean>>({});
   let showSavedSearchDetails = $state(initialSavedSearches.length > 0);
   let autoExpandedSavedSearches = initialSavedSearches.length > 0;
-  let showFilters = $state(true);
+  let showFilters = $state(false);
   let customDateMode = $state(false);
   let customDateFromInput = $state('');
   let customDateToInput = $state('');
@@ -2934,11 +2934,7 @@
   <p class="sr-only" role="status" aria-live="polite" aria-atomic="true">
     {statusAnnouncement}
   </p>
-  <StreamHeader
-    title="Search"
-    subtitle="Find stories by title, source, summary, or full article text."
-    showQuickJump={false}
-  >
+  <StreamHeader title="Search" showQuickJump={false}>
     {#snippet eyebrow()}
       {#if returnStreamTarget}
         <a
@@ -2950,44 +2946,6 @@
           <span>Back to {returnStreamTarget.label}</span>
         </a>
       {/if}
-      <p class="eyebrow text-primary-300">Search your library</p>
-    {/snippet}
-    {#snippet badges()}
-      <details class="mt-3 max-w-2xl text-sm text-surface-300">
-        <summary class="cursor-pointer text-primary-300">Search tips</summary>
-        <p class="mt-2 leading-relaxed">
-          Scope fields with
-          <code class="rounded bg-white/10 px-1.5 py-0.5 text-primary-300">
-            title:
-          </code>,
-          <code class="rounded bg-white/10 px-1.5 py-0.5 text-primary-300">
-            author:
-          </code>,
-          <code class="rounded bg-white/10 px-1.5 py-0.5 text-primary-300">
-            content:
-          </code>,
-          <code class="rounded bg-white/10 px-1.5 py-0.5 text-primary-300">
-            domain:
-          </code>, or
-          <code class="rounded bg-white/10 px-1.5 py-0.5 text-primary-300">
-            url:
-          </code>. Exclude noisy matches with
-          <code class="rounded bg-white/10 px-1.5 py-0.5 text-primary-300">
-            -author:Name
-          </code>
-          or
-          <code class="rounded bg-white/10 px-1.5 py-0.5 text-primary-300">
-            NOT feed:"Feed"
-          </code>, and use rolling dates like
-          <code class="rounded bg-white/10 px-1.5 py-0.5 text-primary-300">
-            after:7d
-          </code>
-          or
-          <code class="rounded bg-white/10 px-1.5 py-0.5 text-primary-300">
-            date:P1W/
-          </code>.
-        </p>
-      </details>
     {/snippet}
     {#snippet actions()}
       <select
