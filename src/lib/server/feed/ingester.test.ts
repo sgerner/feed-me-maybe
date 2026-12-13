@@ -1474,20 +1474,19 @@ describe('feed ingester identity and duplicate handling', () => {
         </entry>
       </feed>`;
 
+    let atomPollCount = 0;
     vi.stubGlobal(
       'fetch',
-      vi
-        .fn()
-        .mockResolvedValueOnce(
-          new Response(pollOneXml, {
+      vi.fn().mockImplementation(async (input: unknown) => {
+        const reqUrl = String(input);
+        if (reqUrl.includes('.xml') || reqUrl.includes('/feed')) {
+          atomPollCount += 1;
+          return new Response(atomPollCount === 1 ? pollOneXml : pollTwoXml, {
             headers: { 'content-type': 'application/atom+xml' },
-          }),
-        )
-        .mockResolvedValueOnce(
-          new Response(pollTwoXml, {
-            headers: { 'content-type': 'application/atom+xml' },
-          }),
-        ),
+          });
+        }
+        return new Response('Not Found', { status: 404 });
+      }),
     );
     vi.mocked(fetchFeed).mockImplementation(actualFetcher.fetchFeed);
 
@@ -1565,20 +1564,22 @@ describe('feed ingester identity and duplicate handling', () => {
         </channel>
       </rss>`;
 
+    let rssMetaPollCount = 0;
     vi.stubGlobal(
       'fetch',
-      vi
-        .fn()
-        .mockResolvedValueOnce(
-          new Response(attributedEmptyDescRss, {
-            headers: { 'content-type': 'application/rss+xml' },
-          }),
-        )
-        .mockResolvedValueOnce(
-          new Response(nestedDescRss, {
-            headers: { 'content-type': 'application/rss+xml' },
-          }),
-        ),
+      vi.fn().mockImplementation(async (input: unknown) => {
+        const reqUrl = String(input);
+        if (reqUrl.includes('/rss-meta.xml')) {
+          rssMetaPollCount += 1;
+          return new Response(
+            rssMetaPollCount === 1 ? attributedEmptyDescRss : nestedDescRss,
+            {
+              headers: { 'content-type': 'application/rss+xml' },
+            },
+          );
+        }
+        return new Response('Not Found', { status: 404 });
+      }),
     );
     vi.mocked(fetchFeed).mockImplementation(actualFetcher.fetchFeed);
 
@@ -2824,6 +2825,18 @@ describe('feed ingester identity and duplicate handling', () => {
             'member-secret-pass',
           ),
           cookie: 'sid=member-secret-cookie',
+          userAgent: 'MemberPoller/1.0',
+        },
+        {
+          url: 'https://members.example.com/',
+          authorization: null,
+          cookie: null,
+          userAgent: 'MemberPoller/1.0',
+        },
+        {
+          url: 'https://members.example.com/favicon.ico',
+          authorization: null,
+          cookie: null,
           userAgent: 'MemberPoller/1.0',
         },
       ]);
@@ -5663,10 +5676,13 @@ describe('feed ingester identity and duplicate handling', () => {
         poll_suspended_reason: string | null;
         source_metadata: string;
       };
-      expect(recoveredRow).toEqual({
-        poll_suspended_reason: null,
-        source_metadata: '{}',
-      });
+      expect(recoveredRow.poll_suspended_reason).toBeNull();
+      const recoveredMeta = JSON.parse(recoveredRow.source_metadata) as Record<
+        string,
+        unknown
+      >;
+      expect(recoveredMeta.pendingRedirectUrl).toBeUndefined();
+      expect(typeof recoveredMeta.faviconRetryAt).toBe('number');
 
       // OPML re-import matching via redirected_from_url stays intact
       db.prepare(
@@ -8423,20 +8439,22 @@ describe('feed ingester identity and duplicate handling', () => {
         </entry>
       </feed>`;
 
+    let langWindowPollCount = 0;
     vi.stubGlobal(
       'fetch',
-      vi
-        .fn()
-        .mockResolvedValueOnce(
-          new Response(pollOneXml, {
-            headers: { 'content-type': 'application/atom+xml' },
-          }),
-        )
-        .mockResolvedValueOnce(
-          new Response(pollTwoXml, {
-            headers: { 'content-type': 'application/atom+xml' },
-          }),
-        ),
+      vi.fn().mockImplementation(async (input: unknown) => {
+        const reqUrl = String(input);
+        if (reqUrl.includes('.xml') || reqUrl.includes('/feed')) {
+          langWindowPollCount += 1;
+          return new Response(
+            langWindowPollCount === 1 ? pollOneXml : pollTwoXml,
+            {
+              headers: { 'content-type': 'application/atom+xml' },
+            },
+          );
+        }
+        return new Response('Not Found', { status: 404 });
+      }),
     );
     vi.mocked(fetchFeed).mockImplementation(actualFetcher.fetchFeed);
 

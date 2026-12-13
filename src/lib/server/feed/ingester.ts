@@ -26,6 +26,13 @@ import {
   getRawFetchedItemBodies,
   type FetchResult,
 } from '#lib/server/feed/fetcher.ts';
+import {
+  clearFaviconRetryMetadata,
+  discoverWebsiteIconUrl,
+  extractFaviconRetryAtFromMetadata,
+  FAVICON_RETRY_COOLDOWN_MS,
+  writeFaviconRetryMetadata,
+} from '#lib/server/feed/favicon.ts';
 import { isPermanentSafeFetchError } from '#lib/server/network.ts';
 import {
   isRedditUrl,
@@ -544,7 +551,7 @@ export async function ingestFeed(
 
   const feedRecord = db
     .prepare(
-      'SELECT url, enabled, etag, last_modified_header, fetch_count_since_change, custom_title, source_type, source_metadata, use_proxy, last_fetch_status, error_count, last_fetch_at, auth_username, auth_password, cookie_header, user_agent, poll_suspended_reason, redirected_from_url FROM feeds WHERE id = ?',
+      'SELECT url, enabled, etag, last_modified_header, fetch_count_since_change, custom_title, source_type, source_metadata, use_proxy, last_fetch_status, error_count, last_fetch_at, auth_username, auth_password, cookie_header, user_agent, poll_suspended_reason, redirected_from_url, icon_url, site_url FROM feeds WHERE id = ?',
     )
     .get(feedId) as
     | {
@@ -566,6 +573,8 @@ export async function ingestFeed(
         user_agent: string | null;
         poll_suspended_reason: string | null;
         redirected_from_url: string | null;
+        icon_url: string | null;
+        site_url: string | null;
       }
     | undefined;
 
@@ -1116,6 +1125,43 @@ export async function ingestFeed(
       }
     }
 
+    let faviconRetryUpdate: number | null | undefined;
+    let discoveredFallbackIconUrl: string | undefined;
+    const existingIconUrl = coerceText(feedRecord.icon_url);
+    const incomingIconUrl = coerceText(fetchResult.imageUrl);
+    if (sourceType !== 'reddit') {
+      if (!existingIconUrl && !incomingIconUrl) {
+        const nowForFavicon = resolveNow(options.now);
+        const retryAt = extractFaviconRetryAtFromMetadata(
+          feedRecord.source_metadata,
+        );
+        if (retryAt === null || nowForFavicon >= retryAt) {
+          const discoveredIcon = await discoverWebsiteIconUrl({
+            siteUrl: fetchResult.link || feedRecord.site_url,
+            feedUrl: fetchResult.subscriptionUrl || canonicalUrl,
+            proxyBaseUrl: feedRecord.use_proxy ? proxyBaseUrl : undefined,
+            userAgent: outboundHeaders.userAgent,
+          });
+          if (discoveredIcon) {
+            discoveredFallbackIconUrl = discoveredIcon;
+            if (!fetchResult.notModified) {
+              fetchResult = { ...fetchResult, imageUrl: discoveredIcon };
+            }
+            if (retryAt !== null) {
+              faviconRetryUpdate = null;
+            }
+          } else {
+            faviconRetryUpdate = nowForFavicon + FAVICON_RETRY_COOLDOWN_MS;
+          }
+        }
+      } else if (
+        incomingIconUrl &&
+        extractFaviconRetryAtFromMetadata(feedRecord.source_metadata) !== null
+      ) {
+        faviconRetryUpdate = null;
+      }
+    }
+
     if (fetchResult.notModified) {
       let notModifiedOutcome:
         { canceled: true; disabled: boolean } | { canceled: false };
@@ -1147,13 +1193,33 @@ export async function ingestFeed(
             if (updated.changes === 0) {
               return { canceled: true as const, disabled: false };
             }
-            const clearStaleRedirectMetaOn304 =
-              hasFeedColumn('source_metadata') &&
-              extractPendingRedirectUrlFromMetadata(
-                feedRecord?.source_metadata,
-              ) !== null
-                ? clearPendingRedirectMetadata(feedRecord?.source_metadata)
-                : null;
+            let nextMetaOn304: string | null = null;
+            if (hasFeedColumn('source_metadata')) {
+              let workingMeta = feedRecord?.source_metadata ?? '{}';
+              let metaChanged = false;
+              if (extractPendingRedirectUrlFromMetadata(workingMeta) !== null) {
+                workingMeta = clearPendingRedirectMetadata(workingMeta);
+                metaChanged = true;
+              }
+              if (faviconRetryUpdate === null) {
+                if (extractFaviconRetryAtFromMetadata(workingMeta) !== null) {
+                  workingMeta = clearFaviconRetryMetadata(workingMeta);
+                  metaChanged = true;
+                }
+              } else if (typeof faviconRetryUpdate === 'number') {
+                workingMeta = writeFaviconRetryMetadata(
+                  workingMeta,
+                  faviconRetryUpdate,
+                );
+                metaChanged = true;
+              }
+              if (metaChanged) {
+                nextMetaOn304 = workingMeta;
+              }
+            }
+            const iconUpdateOn304 = discoveredFallbackIconUrl
+              ? redactUrlCredentials(discoveredFallbackIconUrl)
+              : null;
             if (migratedRedirect) {
               db.prepare(
                 `UPDATE feeds
@@ -1162,7 +1228,8 @@ export async function ingestFeed(
                      etag = ?,
                      last_modified_header = ?,
                      poll_suspended_reason = NULL,
-                     ${clearStaleRedirectMetaOn304 !== null ? 'source_metadata = ?,' : ''}
+                     ${nextMetaOn304 !== null ? 'source_metadata = ?,' : ''}
+                     ${iconUpdateOn304 !== null ? 'icon_url = ?,' : ''}
                      last_http_status = 304,
                      last_fetch_status = 'success',
                      last_fetch_at = MAX(COALESCE(last_fetch_at, 0), ?),
@@ -1176,9 +1243,8 @@ export async function ingestFeed(
                 migratedRedirect.redirectedFromUrl,
                 fetchResult.etag ?? null,
                 fetchResult.lastModified ?? null,
-                ...(clearStaleRedirectMetaOn304 !== null
-                  ? [clearStaleRedirectMetaOn304]
-                  : []),
+                ...(nextMetaOn304 !== null ? [nextMetaOn304] : []),
+                ...(iconUpdateOn304 !== null ? [iconUpdateOn304] : []),
                 completedAt,
                 (feedRecord?.fetch_count_since_change || 0) + 1,
                 completedAt,
@@ -1191,7 +1257,8 @@ export async function ingestFeed(
                  SET etag = COALESCE(?, etag),
                      last_modified_header = COALESCE(?, last_modified_header),
                      poll_suspended_reason = NULL,
-                     ${clearStaleRedirectMetaOn304 !== null ? 'source_metadata = ?,' : ''}
+                     ${nextMetaOn304 !== null ? 'source_metadata = ?,' : ''}
+                     ${iconUpdateOn304 !== null ? 'icon_url = ?,' : ''}
                      last_http_status = 304,
                      last_fetch_status = 'success',
                      last_fetch_at = MAX(COALESCE(last_fetch_at, 0), ?),
@@ -1203,9 +1270,8 @@ export async function ingestFeed(
               ).run(
                 fetchResult.etag ?? null,
                 fetchResult.lastModified ?? null,
-                ...(clearStaleRedirectMetaOn304 !== null
-                  ? [clearStaleRedirectMetaOn304]
-                  : []),
+                ...(nextMetaOn304 !== null ? [nextMetaOn304] : []),
+                ...(iconUpdateOn304 !== null ? [iconUpdateOn304] : []),
                 completedAt,
                 (feedRecord?.fetch_count_since_change || 0) + 1,
                 completedAt,
@@ -1252,6 +1318,9 @@ export async function ingestFeed(
         fetchCountSinceChange: feedRecord?.fetch_count_since_change || 0,
         migratedRedirect: migratedRedirect ?? undefined,
         recordHttpStatus: fetchResult.httpStatus ?? 200,
+        ...(faviconRetryUpdate !== undefined
+          ? { faviconRetryAt: faviconRetryUpdate }
+          : {}),
       });
     } catch (err) {
       if (
@@ -1358,6 +1427,7 @@ export function commitFetchedFeedResult(options: {
   fetchCountSinceChange?: number;
   migratedRedirect?: { url: string; redirectedFromUrl: string | null };
   recordHttpStatus?: number | null;
+  faviconRetryAt?: number | null;
 }): IngestResult {
   const db = getDb();
   const { feedId, fetchResult } = options;
@@ -1390,15 +1460,29 @@ export function commitFetchedFeedResult(options: {
     const currentMetaRow = db
       .prepare('SELECT source_metadata FROM feeds WHERE id = ?')
       .get(feedId) as { source_metadata: string | null } | undefined;
-    if (
-      currentMetaRow &&
-      extractPendingRedirectUrlFromMetadata(currentMetaRow.source_metadata) !==
-        null
-    ) {
-      metadataUpdates.push('source_metadata = ?');
-      metadataValues.push(
-        clearPendingRedirectMetadata(currentMetaRow.source_metadata),
-      );
+    if (currentMetaRow) {
+      let nextSourceMetadata = currentMetaRow.source_metadata ?? '{}';
+      let sourceMetadataChanged = false;
+      if (extractPendingRedirectUrlFromMetadata(nextSourceMetadata) !== null) {
+        nextSourceMetadata = clearPendingRedirectMetadata(nextSourceMetadata);
+        sourceMetadataChanged = true;
+      }
+      if (options.faviconRetryAt === null) {
+        if (extractFaviconRetryAtFromMetadata(nextSourceMetadata) !== null) {
+          nextSourceMetadata = clearFaviconRetryMetadata(nextSourceMetadata);
+          sourceMetadataChanged = true;
+        }
+      } else if (typeof options.faviconRetryAt === 'number') {
+        nextSourceMetadata = writeFaviconRetryMetadata(
+          nextSourceMetadata,
+          options.faviconRetryAt,
+        );
+        sourceMetadataChanged = true;
+      }
+      if (sourceMetadataChanged) {
+        metadataUpdates.push('source_metadata = ?');
+        metadataValues.push(nextSourceMetadata);
+      }
     }
   }
   if (coercedTitle && !options.customTitle) {

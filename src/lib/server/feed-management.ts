@@ -16,6 +16,7 @@ import {
   type FeedFormat,
   type FetchResult,
 } from '#lib/server/feed/fetcher.ts';
+import { discoverWebsiteIconUrl } from '#lib/server/feed/favicon.ts';
 import { coerceText } from '#lib/server/normalization.ts';
 import {
   fetchRedditSource,
@@ -1285,6 +1286,7 @@ export type DiscoveredFeedSource =
       defaultTitle: string;
       format: FeedFormat | 'reddit';
       candidates: DiscoveredFeedCandidate[];
+      usedHtmlDiscovery?: boolean;
     }
   | {
       ok: false;
@@ -1359,6 +1361,7 @@ export async function discoverAndValidateFeedSource(input: {
   requestedUseProxy?: boolean;
   allowProxyFallback?: boolean;
   discover?: boolean;
+  discoverFallbackIcon?: boolean;
   authorizeCrossOriginRedirect?: boolean;
   authorization?: string;
   cookie?: string;
@@ -1370,6 +1373,7 @@ export async function discoverAndValidateFeedSource(input: {
     requestedUseProxy = false,
     allowProxyFallback = true,
     discover = true,
+    discoverFallbackIcon = true,
     authorizeCrossOriginRedirect = false,
     authorization,
     cookie,
@@ -1629,6 +1633,27 @@ export async function discoverAndValidateFeedSource(input: {
   }
 
   const primary = candidates[0];
+  const usedHtmlDiscovery = Boolean(result.discoveredFeeds);
+  if (
+    discoverFallbackIcon &&
+    !usedHtmlDiscovery &&
+    !primary.fetchResult.imageUrl &&
+    !overallDeadline.aborted
+  ) {
+    const discoveredIconUrl = await discoverWebsiteIconUrl({
+      siteUrl: primary.fetchResult.link,
+      feedUrl: primary.url,
+      proxyBaseUrl: primary.useProxy ? effectiveProxyBaseUrl : undefined,
+      userAgent,
+      deadline: overallDeadline,
+    });
+    if (discoveredIconUrl) {
+      primary.fetchResult = {
+        ...primary.fetchResult,
+        imageUrl: discoveredIconUrl,
+      };
+    }
+  }
   const primaryFeedTitle = coerceText(primary.fetchResult.title);
   return {
     ok: true,
@@ -1644,5 +1669,6 @@ export async function discoverAndValidateFeedSource(input: {
         (primary.title !== primary.url ? primary.title : ''),
     format: primary.format,
     candidates,
+    usedHtmlDiscovery,
   };
 }

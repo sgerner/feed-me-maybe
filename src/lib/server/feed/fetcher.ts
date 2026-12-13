@@ -41,6 +41,7 @@ import {
   inferBodyOriginFromText,
   type ArticleBodyOrigin,
 } from './body-origin.ts';
+import { extractHtmlIconUrl } from './favicon.ts';
 import { normalizeBcp47Tag } from '#lib/utils/language.ts';
 import { deriveItemHeadline } from '#lib/utils/headline.ts';
 
@@ -1670,7 +1671,7 @@ function parseAtom(
   };
 }
 
-function parseJsonFeed(source: string) {
+export function parseJsonFeed(source: string) {
   const feed = JSON.parse(source) as Record<string, unknown>;
   if (
     !feed ||
@@ -1691,7 +1692,7 @@ function parseJsonFeed(source: string) {
     link: coerceText(feed.home_page_url),
     selfUrl: coerceText(feed.feed_url) || undefined,
     language: normalizeBcp47Tag(coerceText(feed.language)) ?? undefined,
-    image: { url: coerceText(feed.icon) },
+    image: { url: coerceText(feed.icon) || coerceText(feed.favicon) },
     items: feed.items.flatMap((entry: unknown) => {
       if (!entry || typeof entry !== 'object') return [];
       const item = entry as Record<string, unknown>;
@@ -2161,6 +2162,7 @@ export async function fetchFeed(
         xml,
         'text/html',
       ) as unknown as Document;
+      const discoveredPageIconUrl = extractHtmlIconUrl(document, finalUrl);
       const base =
         safeHttpUrl(
           document.querySelector('head base[href]')?.getAttribute('href'),
@@ -2391,6 +2393,10 @@ export async function fetchFeed(
             normalizedSubscriptionHref !== normalizedCandidateHref
               ? normalizedCandidateHref
               : undefined;
+          const candidateFetchResult =
+            !candidateResult.imageUrl && discoveredPageIconUrl
+              ? { ...candidateResult, imageUrl: discoveredPageIconUrl }
+              : candidateResult;
           return {
             url: candidateResult.subscriptionUrl,
             ...(redirectedFromUrl ? { redirectedFromUrl } : {}),
@@ -2401,7 +2407,7 @@ export async function fetchFeed(
               inferFeedFormatFromMimeType(candidate.mimeType),
             useProxy: candidateUseProxy,
             autoEnabledProxy: candidateAutoEnabledProxy,
-            fetchResult: candidateResult,
+            fetchResult: candidateFetchResult,
             usedSensitiveAuthHeaders: Boolean(
               forwardSensitiveHeaders &&
               finalCandidateMatchesOrigin &&

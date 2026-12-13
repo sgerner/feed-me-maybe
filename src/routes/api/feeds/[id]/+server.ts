@@ -29,6 +29,11 @@ import {
   type CandidateAuthContext,
 } from '#lib/server/feed-preview.ts';
 import type { FetchResult } from '#lib/server/feed/fetcher.ts';
+import {
+  clearFaviconRetryMetadata,
+  discoverWebsiteIconUrl,
+  extractFaviconRetryAtFromMetadata,
+} from '#lib/server/feed/favicon.ts';
 import { commitFetchedFeedResult } from '#lib/server/feed/ingester.ts';
 import { coerceText } from '#lib/server/normalization.ts';
 import { parseCssSelectorFields } from '#lib/server/archive.ts';
@@ -754,6 +759,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           requestedUseProxy: effectiveRequestedUseProxy,
           allowProxyFallback,
           discover,
+          discoverFallbackIcon: false,
           authorizeCrossOriginRedirect: targetOriginAuthorized,
           ...(outboundHeaders.authorization
             ? { authorization: outboundHeaders.authorization }
@@ -829,6 +835,28 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         resolvedSourceType = discovered.sourceType;
         resolvedSourceMetadata = discovered.sourceMetadata;
         resolvedAutoEnabledProxy = discovered.autoEnabledProxy;
+        if (
+          url !== existing.url &&
+          resolvedSourceType === 'rss' &&
+          !discovered.usedHtmlDiscovery &&
+          !validatedUrlResult.imageUrl
+        ) {
+          const discoveredIconUrl = await discoverWebsiteIconUrl({
+            siteUrl: validatedUrlResult.link,
+            feedUrl: url,
+            proxyBaseUrl:
+              resolvedAutoEnabledProxy || effectiveRequestedUseProxy
+                ? proxyBaseUrl
+                : undefined,
+            userAgent: outboundHeaders.userAgent,
+          });
+          if (discoveredIconUrl) {
+            validatedUrlResult = {
+              ...validatedUrlResult,
+              imageUrl: discoveredIconUrl,
+            };
+          }
+        }
         const discoveredFeedTitle = coerceText(discovered.fetchResult.title);
         if (
           !discover &&
@@ -930,13 +958,21 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           : normalizeFeedUrl(existing.url);
         const nextRedirectedFromUrl =
           existingOriginUrl === url ? null : existingOriginUrl;
-        if (
-          !wroteSourceMetadata &&
-          extractPendingRedirectUrlFromMetadata(existing.source_metadata) !==
-            null
-        ) {
-          updates.push('source_metadata = ?');
-          values.push(clearPendingRedirectMetadata(existing.source_metadata));
+        if (!wroteSourceMetadata) {
+          let nextMeta = existing.source_metadata ?? '{}';
+          let metaChanged = false;
+          if (extractPendingRedirectUrlFromMetadata(nextMeta) !== null) {
+            nextMeta = clearPendingRedirectMetadata(nextMeta);
+            metaChanged = true;
+          }
+          if (extractFaviconRetryAtFromMetadata(nextMeta) !== null) {
+            nextMeta = clearFaviconRetryMetadata(nextMeta);
+            metaChanged = true;
+          }
+          if (metaChanged) {
+            updates.push('source_metadata = ?');
+            values.push(nextMeta);
+          }
         }
         updates.push(
           'url = ?',
@@ -1078,6 +1114,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       requestedUseProxy: effectiveRequestedUseProxy,
       allowProxyFallback: false,
       discover: false,
+      discoverFallbackIcon: false,
       authorizeCrossOriginRedirect: targetOriginAuthorized,
       ...(outboundHeaders.authorization
         ? { authorization: outboundHeaders.authorization }
