@@ -10,7 +10,6 @@
   } from '#lib/client/stream-offline-state.ts';
   import { readSessionFeedToken } from '#lib/client/feed-token-session.ts';
   import ArticleList from '#lib/components/ArticleList.svelte';
-  import ArticleSortPills from '#lib/components/ArticleSortPills.svelte';
   import FeedToolbar from '#lib/components/FeedToolbar.svelte';
   import StreamHeader from '#lib/components/StreamHeader.svelte';
   import {
@@ -135,6 +134,21 @@
     } else {
       next.searchParams.delete('unread');
       next.searchParams.delete('inProgress');
+    }
+    next.searchParams.delete('page');
+    const target = `${next.pathname}${next.search}`;
+    const current = `${page.url.pathname}${page.url.search}`;
+    if (target !== current) {
+      void goto(target, { replace: true, reset: false });
+    }
+  }
+
+  function setSavedSort(nextSort: ArticleSort): void {
+    const next = new URL(page.url.href);
+    if (nextSort === 'newest') {
+      next.searchParams.delete('sort');
+    } else {
+      next.searchParams.set('sort', nextSort);
     }
     next.searchParams.delete('page');
     const target = `${next.pathname}${next.search}`;
@@ -746,7 +760,7 @@
         bind:this={getFeedUrlLinkEl}
         href={savedFeedTokensHref}
         data-get-saved-feed-url
-        class="btn preset-tonal inline-flex items-center gap-1.5 no-underline"
+        class="btn preset-tonal inline-flex h-9 items-center gap-1.5 px-3 text-xs no-underline"
       >
         <svg
           xmlns="http://www.w3.org/2000/svg"
@@ -778,12 +792,15 @@
           {copiedSavedFeed ? 'Copied feed URL' : 'Copy feed URL'}
         </button>
       {/if}
-      <a href="/search?q=is%3Asaved" class="btn preset-tonal no-underline">
+      <a
+        href="/search?q=is%3Asaved"
+        class="btn preset-tonal inline-flex h-9 items-center px-3 text-xs no-underline"
+      >
         Search saved
       </a>
     {/snippet}
   </StreamHeader>
-  <FeedToolbar>
+  <FeedToolbar showQuickJump={false}>
     <div class="feed-sort-tabs" role="group" aria-label="Filter saved articles">
       <button
         type="button"
@@ -816,12 +833,23 @@
       </button>
     </div>
     {#snippet actions()}
-      <ArticleSortPills
-        sort={currentSort}
-        defaultSort="newest"
-        ariaLabel="Sort saved articles"
-        replace
-      />
+      <select
+        aria-label="Sort saved articles"
+        data-saved-sort-select
+        onchange={(event) =>
+          setSavedSort(parseSavedArticleSort(event.currentTarget.value))}
+        class="h-9 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 text-xs font-medium text-surface-200 transition-colors hover:border-white/20 focus:border-primary-400 focus:outline-none"
+      >
+        <option value="newest" selected={currentSort === 'newest'}>
+          Newest
+        </option>
+        <option value="ranked" selected={currentSort === 'ranked'}>
+          Ranked
+        </option>
+        <option value="oldest" selected={currentSort === 'oldest'}>
+          Oldest
+        </option>
+      </select>
     {/snippet}
   </FeedToolbar>
   {#if !cachedFeedToken && !feedTokenCalloutDismissed}
