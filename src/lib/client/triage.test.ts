@@ -1571,4 +1571,46 @@ describe('shared client triage helper', () => {
       1_700_000_123,
     );
   });
+
+  it('completes online triage confirmation and cache updates without waiting for settleSupersededOfflineMutations to resolve', async () => {
+    let resolveSupersede!: (ids: string[]) => void;
+    mocks.clearSupersededOfflineMutations.mockImplementationOnce(
+      () =>
+        new Promise<string[]>((resolve) => {
+          resolveSupersede = resolve;
+        }),
+    );
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        operationId: 'op-nonblocking',
+        changes: [{ changed: true, after: { hidden: true } }],
+      }),
+    );
+
+    const outcome = await executeArticleTriage({
+      articleId: 'a-nonblocking',
+      action: 'hide',
+      scope: 'user-1',
+    });
+
+    expect(outcome).toMatchObject({
+      mode: 'online',
+      operationId: 'op-nonblocking',
+      changed: true,
+    });
+    expect(mocks.applyMutationToCachedArticle).toHaveBeenCalledWith(
+      'user-1',
+      'a-nonblocking',
+      'hide',
+    );
+    expect(mocks.invalidate).toHaveBeenCalledWith('app:reader-counts');
+    expect(mocks.addToast).toHaveBeenCalledWith('Hidden', 'success');
+    expect(mocks.clearSupersededOfflineMutations).toHaveBeenCalledWith(
+      'user-1',
+      'a-nonblocking',
+      'hide',
+    );
+
+    resolveSupersede([]);
+  });
 });

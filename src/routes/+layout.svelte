@@ -1824,31 +1824,33 @@
       focusGuard.retain(fallbacks, { preventScroll: true });
     }
     if (shouldRecordOpen) {
-      try {
-        await enqueueOfflineMutation(scope, {
-          articleId: target.id,
-          type: 'open',
-          hideOnOpen,
-          articleSnapshot: target,
+      cachedAvailableArticles = cachedAvailableArticles.map((entry) =>
+        entry.id === target.id ? nextRead : entry,
+      );
+      window.dispatchEvent(
+        new CustomEvent('feed-me-maybe:offline-article-updated', {
+          detail: nextRead,
+        }),
+      );
+      void enqueueOfflineMutation(scope, {
+        articleId: target.id,
+        type: 'open',
+        hideOnOpen,
+        articleSnapshot: target,
+      })
+        .then(() => {
+          void refreshOfflineStatus(scope);
+        })
+        .catch(() => {
+          // Ignore read queue errors while browsing offline.
         });
-        cachedAvailableArticles = cachedAvailableArticles.map((entry) =>
-          entry.id === target.id ? nextRead : entry,
-        );
-        window.dispatchEvent(
-          new CustomEvent('feed-me-maybe:offline-article-updated', {
-            detail: nextRead,
-          }),
-        );
-        void refreshOfflineStatus(scope);
-      } catch {
-        // Ignore read queue errors while browsing offline.
-      }
     }
   }
 
   async function updateCachedArticle(type: OfflineMutationType) {
     const article = cachedArticle;
     if (!article || cachedActionPending) return;
+    const scope = userId;
     const activeBeforeAction =
       typeof document !== 'undefined' &&
       cachedReader &&
@@ -1865,12 +1867,18 @@
         getQueueDismissalChange(cachedReaderOrigin, type) === true);
     const nextNeighborBeforeDismiss = cachedQueueNeighbors.next;
     cachedActionPending = true;
-    try {
-      await enqueueOfflineMutation(userId, {
-        articleId: article.id,
-        type,
-        articleSnapshot: article,
+    void enqueueOfflineMutation(scope, {
+      articleId: article.id,
+      type,
+      articleSnapshot: article,
+    })
+      .then(() => {
+        void refreshOfflineStatus(scope);
+      })
+      .catch(() => {
+        addToast('Could not queue the article action', 'error');
       });
+    try {
       if (cachedArticle?.id === article.id) {
         const updated = applyMutationToArticle(cachedArticle, type);
         cachedArticle = updated;
@@ -1898,7 +1906,6 @@
         }
       }
       addToast('Action queued for sync', 'info');
-      void refreshOfflineStatus(userId);
     } catch {
       addToast('Could not queue the article action', 'error');
     } finally {

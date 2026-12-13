@@ -1008,9 +1008,9 @@ export async function executeArticleTriage(options: {
   const after = change?.after;
   const changed = changes.some((item) => item.changed);
 
-  await settleSupersededOfflineMutations(scope, [
+  void settleSupersededOfflineMutations(scope, [
     { articleId, type: offlineType },
-  ]);
+  ]).catch(() => undefined);
   if (
     cacheSnapshot &&
     (action === 'save' ||

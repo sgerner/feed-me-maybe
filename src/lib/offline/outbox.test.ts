@@ -2969,32 +2969,34 @@ describe('offline mutation outbox', () => {
         expect(outcome.mode).toBe('online');
       }
 
-      // Stale unread/read/thumbs_down open and all boost entries were cleared immediately;
+      // Stale unread/read/thumbs_down open and all boost entries are cleared in the background;
       // hide/unhide/restore preserved queued open with hideOnOpen: false so reading history survives replay.
-      const remainingBeforeReplay = await getOfflineMutations('test-user');
-      expect(
-        remainingBeforeReplay.map((entry) => ({
-          articleId: entry.articleId,
-          type: entry.type,
-          hideOnOpen: entry.hideOnOpen,
-        })),
-      ).toEqual([
-        {
-          articleId: 'live-after-open-hide',
-          type: 'open',
-          hideOnOpen: false,
-        },
-        {
-          articleId: 'live-after-open-unhide',
-          type: 'open',
-          hideOnOpen: false,
-        },
-        {
-          articleId: 'live-after-open-restore',
-          type: 'open',
-          hideOnOpen: false,
-        },
-      ]);
+      await vi.waitFor(async () => {
+        const remainingBeforeReplay = await getOfflineMutations('test-user');
+        expect(
+          remainingBeforeReplay.map((entry) => ({
+            articleId: entry.articleId,
+            type: entry.type,
+            hideOnOpen: entry.hideOnOpen,
+          })),
+        ).toEqual([
+          {
+            articleId: 'live-after-open-hide',
+            type: 'open',
+            hideOnOpen: false,
+          },
+          {
+            articleId: 'live-after-open-unhide',
+            type: 'open',
+            hideOnOpen: false,
+          },
+          {
+            articleId: 'live-after-open-restore',
+            type: 'open',
+            hideOnOpen: false,
+          },
+        ]);
+      });
 
       // Subsequent outbox replay drains the 3 rewritten open mutations with zero conflicts
       const replayStatus = await replayOfflineMutations('test-user', {
@@ -4858,5 +4860,187 @@ describe('offline mutation outbox', () => {
       reading_checkpoint_heading_text: null,
       reading_checkpoint_updated_at: null,
     });
+  });
+
+  it('yields withOutboxLock and settles, reconciles, and records outbox-last-synced after each mutation so waiting writes interleave between requests', async () => {
+    const baseTime = 1_700_000_000_000;
+    const replayNow = baseTime + 5_000;
+    await cacheArticles('test-user', [
+      {
+        id: 'yield-a1',
+        url: 'https://example.com/yield-a1',
+        title: 'Yield A1',
+        read: false,
+        saved: false,
+        hidden: false,
+      },
+      {
+        id: 'yield-a2',
+        url: 'https://example.com/yield-a2',
+        title: 'Yield A2',
+        read: false,
+        saved: false,
+        hidden: false,
+      },
+      {
+        id: 'yield-a3',
+        url: 'https://example.com/yield-a3',
+        title: 'Yield A3',
+        read: false,
+        saved: false,
+        hidden: false,
+      },
+    ]);
+    await enqueueOfflineMutation('test-user', {
+      articleId: 'yield-a1',
+      type: 'read',
+      queuedAt: baseTime,
+    });
+    await enqueueOfflineMutation('test-user', {
+      articleId: 'yield-a2',
+      type: 'save',
+      queuedAt: baseTime + 1,
+    });
+
+    const events: string[] = [];
+    let releaseFirstFetch!: () => void;
+    let firstFetchStarted!: () => void;
+    const firstFetchStartedPromise = new Promise<void>((resolve) => {
+      firstFetchStarted = resolve;
+    });
+    let pendingStateBeforeSecondFetch: string[] = [];
+    let syncedAtBeforeSecondFetch: string | number | undefined;
+    let reconciledA1BeforeSecondFetch: boolean | null | undefined;
+
+    const fetchImpl = vi.fn<typeof fetch>(async (_input, init) => {
+      const payload = JSON.parse(String(init?.body ?? '{}')) as {
+        articleId: string;
+        type: string;
+      };
+      events.push(`fetch-start:${payload.articleId}:${payload.type}`);
+      if (payload.articleId === 'yield-a1') {
+        firstFetchStarted();
+        await new Promise<void>((resolve) => {
+          releaseFirstFetch = resolve;
+        });
+        events.push(`fetch-end:${payload.articleId}:${payload.type}`);
+        return Response.json({
+          changes: [
+            {
+              articleId: 'yield-a1',
+              after: {
+                read: true,
+                readAt: replayNow,
+                saved: false,
+                hidden: true,
+                thumbsUp: false,
+                thumbsDown: false,
+              },
+            },
+          ],
+        });
+      }
+      if (payload.articleId === 'yield-a2') {
+        pendingStateBeforeSecondFetch = (
+          await getOfflineMutations('test-user')
+        ).map((m) => `${m.articleId}:${m.type}`);
+        syncedAtBeforeSecondFetch = memory.meta.get(
+          'outbox-last-synced:test-user',
+        );
+        reconciledA1BeforeSecondFetch = (
+          await getCachedArticleById('test-user', 'yield-a1')
+        )?.hidden;
+      }
+      events.push(`fetch-end:${payload.articleId}:${payload.type}`);
+      return Response.json({ ok: true });
+    });
+
+    const replayPromise = replayOfflineMutations('test-user', {
+      fetchImpl,
+      now: replayNow,
+    });
+    await firstFetchStartedPromise;
+
+    // Queue a new local write while mutation 1's fetch holds withOutboxLock.
+    const interleavedWritePromise = enqueueOfflineMutation('test-user', {
+      articleId: 'yield-a3',
+      type: 'hide',
+      queuedAt: baseTime + 2,
+    }).then(() => {
+      events.push('enqueue-committed:yield-a3:hide');
+    });
+
+    // Release mutation 1 so iteration 1 settles and yields the lock.
+    releaseFirstFetch();
+
+    await interleavedWritePromise;
+    const result = await replayPromise;
+
+    // The waiting write must commit between mutation 1 and mutation 2.
+    expect(events).toEqual([
+      'fetch-start:yield-a1:read',
+      'fetch-end:yield-a1:read',
+      'enqueue-committed:yield-a3:hide',
+      'fetch-start:yield-a2:save',
+      'fetch-end:yield-a2:save',
+      'fetch-start:yield-a3:hide',
+      'fetch-end:yield-a3:hide',
+    ]);
+    // Mutation 1 was already settled, reconciled, and outbox-last-synced persisted before mutation 2 started.
+    expect(pendingStateBeforeSecondFetch).toEqual([
+      'yield-a2:save',
+      'yield-a3:hide',
+    ]);
+    expect(syncedAtBeforeSecondFetch).toBe(replayNow);
+    expect(reconciledA1BeforeSecondFetch).toBe(true);
+    expect(result).toMatchObject({
+      state: 'idle',
+      synced: 3,
+      remaining: 0,
+    });
+  });
+
+  it('respects maxMutations budgets across per-mutation lock iterations', async () => {
+    const baseTime = 1_700_000_000_000;
+    await enqueueOfflineMutation('test-user', {
+      articleId: 'budget-1',
+      type: 'read',
+      queuedAt: baseTime,
+    });
+    await enqueueOfflineMutation('test-user', {
+      articleId: 'budget-2',
+      type: 'save',
+      queuedAt: baseTime + 1,
+    });
+    await enqueueOfflineMutation('test-user', {
+      articleId: 'budget-3',
+      type: 'hide',
+      queuedAt: baseTime + 2,
+    });
+
+    const sent: string[] = [];
+    const fetchImpl = vi.fn<typeof fetch>(async (_input, init) => {
+      const payload = JSON.parse(String(init?.body ?? '{}')) as {
+        articleId: string;
+      };
+      sent.push(payload.articleId);
+      return Response.json({ ok: true });
+    });
+
+    const result = await replayOfflineMutations('test-user', {
+      fetchImpl,
+      now: baseTime + 5_000,
+      maxMutations: 2,
+    });
+
+    expect(sent).toEqual(['budget-1', 'budget-2']);
+    expect(result).toMatchObject({
+      state: 'retrying',
+      synced: 2,
+      remaining: 1,
+    });
+    expect(
+      (await getOfflineMutations('test-user')).map((m) => m.articleId),
+    ).toEqual(['budget-3']);
   });
 });
