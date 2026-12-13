@@ -2259,4 +2259,102 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
       }
     }
   });
+
+  it('omits or trims duplicate card summaries while preserving search highlight excerpts', async () => {
+    const target = env.document.createElement('div');
+    env.document.body.appendChild(target);
+    mounted = mount(ArticleList, {
+      target,
+      props: {
+        articles: [
+          {
+            id: 'mastodon-short',
+            feed_id: 'feed-m',
+            feed_title: 'Mastodon · @juliaevans',
+            title:
+              'Spent the morning debugging a sneaky DNS caching bug and finally found the culprit.',
+            summary:
+              '<p>Spent the morning debugging a sneaky DNS caching bug and finally found the culprit.</p>',
+            url: 'https://mastodon.social/@juliaevans/1',
+            fetched_at: 1_500_000,
+            read: false,
+            saved: false,
+            hidden: false,
+            thumbs_up: false,
+            thumbs_down: false,
+          },
+          {
+            id: 'mastodon-long',
+            feed_id: 'feed-m',
+            feed_title: 'Mastodon · @gargron',
+            title:
+              'We just shipped a faster timeline indexing pipeline for federated instances.',
+            summary:
+              '<p>We just shipped a faster timeline indexing pipeline for federated instances. Memory usage dropped significantly on medium servers.</p>',
+            url: 'https://mastodon.social/@gargron/2',
+            fetched_at: 1_490_000,
+            read: false,
+            saved: false,
+            hidden: false,
+            thumbs_up: false,
+            thumbs_down: false,
+          },
+          {
+            id: 'titled-standard',
+            feed_id: 'feed-s',
+            feed_title: 'Simon Willison',
+            title: 'SQLite full-text search tricks for local web apps',
+            summary:
+              '<p>Exploring FTS5 indexing, prefix queries, and ranking results.</p>',
+            url: 'https://simonwillison.net/2026/sqlite',
+            fetched_at: 1_480_000,
+            read: false,
+            saved: false,
+            hidden: false,
+            thumbs_up: false,
+            thumbs_down: false,
+          },
+          {
+            id: 'search-highlight-match',
+            feed_id: 'feed-m',
+            feed_title: 'Mastodon · @juliaevans',
+            title:
+              'Spent the morning debugging a sneaky DNS caching bug and finally found the culprit.',
+            summary:
+              '<p>Spent the morning debugging a sneaky DNS caching bug and finally found the culprit.</p>',
+            summary_highlight:
+              'Spent the morning debugging a sneaky <mark>DNS</mark> caching bug and finally found the culprit.',
+            url: 'https://mastodon.social/@juliaevans/3',
+            fetched_at: 1_470_000,
+            read: false,
+            saved: false,
+            hidden: false,
+            thumbs_up: false,
+            thumbs_down: false,
+          },
+        ],
+      },
+    });
+    await tick();
+
+    const shortCard = target.querySelector('#article-mastodon-short');
+    expect(shortCard?.querySelector('.prose')).toBeNull();
+
+    const longCard = target.querySelector('#article-mastodon-long');
+    expect(longCard?.querySelector('.prose')?.textContent?.trim()).toBe(
+      'Memory usage dropped significantly on medium servers.',
+    );
+
+    const standardCard = target.querySelector('#article-titled-standard');
+    expect(standardCard?.querySelector('.prose')?.textContent?.trim()).toBe(
+      'Exploring FTS5 indexing, prefix queries, and ranking results.',
+    );
+
+    const highlightCard = target.querySelector(
+      '#article-search-highlight-match',
+    );
+    expect(highlightCard?.querySelector('.prose mark')?.textContent).toBe(
+      'DNS',
+    );
+  });
 });
