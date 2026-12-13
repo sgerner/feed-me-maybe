@@ -181,6 +181,10 @@ describe(
             );
           }
 
+          if (!url.includes('/v1/systemone')) {
+            return new Response('Not Found', { status: 404 });
+          }
+
           // SystemOne / Jev endpoint
           const state = (parsed.state || {}) as {
             candidate?: {
