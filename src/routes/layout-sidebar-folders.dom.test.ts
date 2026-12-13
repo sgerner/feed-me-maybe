@@ -327,9 +327,7 @@ describe('sidebar split folder rows, active category navigation, and Manage feed
     );
     expect(inboxActiveMobile).toHaveLength(1);
     expect(inboxActiveMobile[0]?.textContent).toContain('Unread');
-    expect(inboxActiveMobile[0]?.getAttribute('aria-label')).toBe(
-      'Unread, 6 unread',
-    );
+    expect(inboxActiveMobile[0]?.getAttribute('aria-label')).toBeNull();
     expect(inboxActiveMobile[0]?.getAttribute('aria-current')).toBe('page');
   });
 

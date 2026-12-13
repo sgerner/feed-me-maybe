@@ -139,7 +139,6 @@
   import {
     buildPinnedSearchQuery,
     findActiveSavedSearchId,
-    isReadOnlySearchQuery,
     resolveEffectiveSearchSort,
   } from '#lib/search-query.ts';
 
@@ -400,48 +399,6 @@
   const activeShellFeeds = $derived(
     shellFeeds.filter((feed) => feed.enabled !== false && feed.enabled !== 0),
   );
-  function normalizeNavCount(value: unknown): number {
-    if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
-      return 0;
-    }
-    return Math.trunc(value);
-  }
-  const totalUnreadCount = $derived(
-    activeShellFeeds.reduce(
-      (sum, feed) => sum + normalizeNavCount(feed.unread_count),
-      0,
-    ),
-  );
-  const totalSavedCount = $derived(
-    shellFeeds.reduce(
-      (sum, feed) => sum + normalizeNavCount(feed.saved_count),
-      0,
-    ),
-  );
-  function getPrimaryNavBadge(href: string): {
-    count: number;
-    mobileText: string;
-    ariaLabel: string;
-    variant: 'primary' | 'neutral';
-  } | null {
-    if (href === '/inbox' && totalUnreadCount > 0) {
-      return {
-        count: totalUnreadCount,
-        mobileText: totalUnreadCount > 99 ? '99+' : String(totalUnreadCount),
-        ariaLabel: `Unread, ${totalUnreadCount} unread`,
-        variant: 'primary',
-      };
-    }
-    if (href === '/saved' && totalSavedCount > 0) {
-      return {
-        count: totalSavedCount,
-        mobileText: totalSavedCount > 99 ? '99+' : String(totalSavedCount),
-        ariaLabel: `Saved, ${totalSavedCount} saved`,
-        variant: 'neutral',
-      };
-    }
-    return null;
-  }
   const shellPausedFeedCount = $derived(
     shellFeeds.filter((feed) => feed.enabled === false || feed.enabled === 0)
       .length,
@@ -4361,7 +4318,6 @@
             aria-label="Primary navigation"
           >
             {#each navItems as item (item.href)}
-              {@const badge = getPrimaryNavBadge(item.href)}
               <a
                 href={withPreservedArticleSort(item.href, page.url, {
                   defaultSort: defaultArticleSort,
@@ -4370,23 +4326,11 @@
                 class={'nav-item' +
                   (isCurrentNavItem(item.href) ? ' nav-item-active' : '')}
                 aria-current={isCurrentNavItem(item.href) ? 'page' : undefined}
-                aria-label={badge?.ariaLabel}
               >
                 <span class="flex h-5 w-5 items-center justify-center">
                   {@render navIcon(item.href)}
                 </span>
                 <span class="min-w-0 flex-1 truncate">{item.label}</span>
-                {#if badge}
-                  <span
-                    aria-hidden="true"
-                    data-nav-badge={item.href}
-                    class={badge.variant === 'primary'
-                      ? 'shrink-0 rounded-full bg-primary-500/15 px-1.5 py-0.5 text-[10px] font-bold tabular-nums text-primary-300'
-                      : 'shrink-0 rounded-full bg-white/10 px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-surface-200'}
-                  >
-                    {badge.count}
-                  </span>
-                {/if}
               </a>
             {/each}
 
@@ -4406,12 +4350,6 @@
               >
                 {#each pinnedSearches as savedSearch (savedSearch.id)}
                   {@const isActive = activePinnedSearchId === savedSearch.id}
-                  {@const isReadOnlySearch = isReadOnlySearchQuery(
-                    savedSearch.query,
-                  )}
-                  {@const badgeCount = isReadOnlySearch
-                    ? (savedSearch.totalCount ?? 0)
-                    : savedSearch.unreadCount}
                   <a
                     href={savedSearchHref(savedSearch)}
                     data-sveltekit-preload-data
@@ -4441,25 +4379,6 @@
                     <span class="min-w-0 flex-1 truncate">
                       {savedSearch.name}
                     </span>
-                    {#if badgeCount > 0}
-                      <span
-                        data-pinned-search-unread={isReadOnlySearch
-                          ? undefined
-                          : savedSearch.id}
-                        data-pinned-search-count={savedSearch.id}
-                        class={isReadOnlySearch
-                          ? 'rounded-full bg-white/10 px-1.5 py-0.5 text-[10px] font-medium text-surface-200'
-                          : 'rounded-full bg-primary-500/15 px-1.5 py-0.5 text-[10px] font-bold text-primary-300'}
-                      >
-                        {badgeCount}<span class="sr-only">
-                          {isReadOnlySearch
-                            ? badgeCount === 1
-                              ? ' match'
-                              : ' matches'
-                            : ' unread'}
-                        </span>
-                      </span>
-                    {/if}
                   </a>
                 {/each}
               </div>
@@ -4600,14 +4519,6 @@
                             <span class="min-w-0 flex-1 truncate">
                               {group.category}
                             </span>
-                            {#if group.unreadCount > 0}
-                              <span
-                                class="rounded-full bg-primary-500/15 px-1.5 py-0.5 text-[10px] font-bold text-primary-300"
-                              >
-                                {group.unreadCount}
-                                <span class="sr-only">unread</span>
-                              </span>
-                            {/if}
                           </a>
                         </div>
                         {#if isFolderOpen || keepFolderMounted}
@@ -4739,13 +4650,6 @@
                   <span class="min-w-0 flex-1 truncate">
                     {feed.title || 'Untitled'}
                   </span>
-                  {#if feed.unread_count}
-                    <span
-                      class="rounded-full bg-primary-500/15 px-1.5 py-0.5 text-[10px] font-bold text-primary-300"
-                    >
-                      {feed.unread_count}
-                    </span>
-                  {/if}
                 </a>
               {/snippet}
             {:else if effectivePausedFeeds > 0}
@@ -5095,7 +4999,6 @@
         inert={(isMobileViewport && sidebarOpen) || showQuickJump}
       >
         {#each mobileCoreItems as item (item.href)}
-          {@const badge = getPrimaryNavBadge(item.href)}
           <a
             href={withPreservedArticleSort(item.href, page.url, {
               defaultSort: defaultArticleSort,
@@ -5114,22 +5017,9 @@
             })
               ? 'page'
               : undefined}
-            aria-label={badge?.ariaLabel}
           >
             <span class="mobile-core-nav-icon">
               {@render navIcon(item.href)}
-              {#if badge}
-                <span
-                  aria-hidden="true"
-                  data-mobile-nav-badge={item.href}
-                  class={'mobile-core-nav-badge' +
-                    (badge.variant === 'neutral'
-                      ? ' mobile-core-nav-badge-neutral'
-                      : '')}
-                >
-                  {badge.mobileText}
-                </span>
-              {/if}
             </span>
             <span>{item.label}</span>
           </a>
