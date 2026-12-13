@@ -499,6 +499,37 @@ export function areEquivalentRedditTargetUrls(
   }
 }
 
+function normalizeComparableHttpUrl(value: string): string {
+  if (!value) return '';
+  try {
+    const parsed = new URL(value);
+    parsed.hash = '';
+    if (parsed.pathname.length > 1) {
+      parsed.pathname = parsed.pathname.replace(/\/+$/, '');
+    }
+    return parsed.href;
+  } catch {
+    return value;
+  }
+}
+
+function areEquivalentTargetUrls(leftUrl: string, rightUrl: string): boolean {
+  if (!leftUrl || !rightUrl) return false;
+  if (areEquivalentRedditTargetUrls(leftUrl, rightUrl)) return true;
+  return (
+    normalizeComparableHttpUrl(leftUrl) === normalizeComparableHttpUrl(rightUrl)
+  );
+}
+
+function normalizeFeedHost(value: string | undefined): string {
+  if (!value) return '';
+  try {
+    return new URL(value).hostname.toLowerCase().replace(/^www\./, '');
+  } catch {
+    return '';
+  }
+}
+
 const MAX_ATOM_FOOTER_SCAN_CHARS = 16_384;
 const REDDIT_COMMENT_ENTRY_ID_RE = /^(?:tag:[^:]+,\d+:)?t1_([a-z0-9_-]+)$/i;
 
@@ -1448,14 +1479,15 @@ function parseAtom(
     }
     return '';
   };
-  const repliesLink = (index: ElementIndex) => {
+  const findRelationLink = (
+    index: ElementIndex,
+    shortRel: string,
+    ianaRel: string,
+  ) => {
     let fallbackHref = '';
     for (const element of atomChildren(index, 'link')) {
       const relation = getAttr(element, 'rel')?.trim().toLowerCase();
-      if (
-        relation !== 'replies' &&
-        relation !== 'http://www.iana.org/assignments/relation/replies'
-      ) {
+      if (relation !== shortRel && relation !== ianaRel) {
         continue;
       }
       const mimeType = normalizeAtomType(element);
@@ -1478,6 +1510,18 @@ function parseAtom(
     }
     return fallbackHref;
   };
+  const repliesLink = (index: ElementIndex) =>
+    findRelationLink(
+      index,
+      'replies',
+      'http://www.iana.org/assignments/relation/replies',
+    );
+  const relatedLink = (index: ElementIndex) =>
+    findRelationLink(
+      index,
+      'related',
+      'http://www.iana.org/assignments/relation/related',
+    );
   const selfLink = (index: ElementIndex) => {
     for (const element of atomChildren(index, 'link')) {
       const relation = getAttr(element, 'rel')?.trim().toLowerCase();
@@ -1498,11 +1542,17 @@ function parseAtom(
   const feedAuthor = firstAuthorName(atomChildren(feedIndex, 'author'));
   const feedImageRaw = text(feedIndex, 'logo') || text(feedIndex, 'icon');
   const feedLanguage = getOwnDeclaredXmlLang(root);
+  const feedLink = link(feedIndex);
+  const feedSelfUrl = selfLink(feedIndex) || undefined;
+  const feedHost =
+    normalizeFeedHost(feedLink) ||
+    normalizeFeedHost(feedSelfUrl) ||
+    normalizeFeedHost(baseUrl);
   return {
     title: atomPlainText(feedIndex, 'title'),
     description: atomPlainText(feedIndex, 'subtitle'),
-    link: link(feedIndex),
-    selfUrl: selfLink(feedIndex) || undefined,
+    link: feedLink,
+    selfUrl: feedSelfUrl,
     language: feedLanguage,
     image: {
       url: safeHttpUrl(feedImageRaw, feedDeclaredBase) || feedImageRaw,
@@ -1562,13 +1612,40 @@ function parseAtom(
             entryLink ||
             baseUrl,
         });
+        const isRedditEntry = Boolean(
+          (entryLink && isRedditUrl(entryLink)) ||
+          (baseUrl && isRedditUrl(baseUrl)),
+        );
+        let resolvedLink = entryLink;
+        let resolvedExternalUrl = redditFooterLinks.externalUrl;
+        if (!isRedditEntry && !resolvedExternalUrl) {
+          const relatedHref = relatedLink(entryIndex);
+          if (relatedHref) {
+            if (!entryLink) {
+              resolvedExternalUrl = relatedHref;
+            } else if (!areEquivalentTargetUrls(entryLink, relatedHref)) {
+              const entryHost = normalizeFeedHost(entryLink);
+              const relatedHost = normalizeFeedHost(relatedHref);
+              if (
+                feedHost &&
+                relatedHost === feedHost &&
+                entryHost !== feedHost
+              ) {
+                resolvedLink = relatedHref;
+                resolvedExternalUrl = entryLink;
+              } else {
+                resolvedExternalUrl = relatedHref;
+              }
+            }
+          }
+        }
         const entryCommentsUrl =
           repliesLink(entryIndex) || redditFooterLinks.commentsUrl;
         return {
           id: entryId,
           title: atomPlainText(entryIndex, 'title'),
-          link: entryLink,
-          externalUrl: redditFooterLinks.externalUrl,
+          link: resolvedLink,
+          externalUrl: resolvedExternalUrl,
           commentsUrl: entryCommentsUrl,
           language: getOwnDeclaredXmlLang(entry),
           baseUrl: entryDeclaredBase,
@@ -2512,7 +2589,7 @@ export async function fetchFeed(
         const safeImageUrl = safeHttpUrl(imageUrl, mediaBase);
         const externalUrl = safeHttpUrl(item.externalUrl, finalUrl);
         const resolvedExternalUrl =
-          externalUrl && !areEquivalentRedditTargetUrls(externalUrl, safeUrl)
+          externalUrl && !areEquivalentTargetUrls(externalUrl, safeUrl)
             ? externalUrl
             : undefined;
         const commentsUrl = safeCommentsHttpUrl(
