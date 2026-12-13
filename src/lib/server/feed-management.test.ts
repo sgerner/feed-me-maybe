@@ -2257,6 +2257,7 @@ describe('feed management', () => {
       const callsBeforeDirectBsky = fetchSpy.mock.calls.length;
       const bskyDirect = await discoverAndValidateFeedSource({
         url: 'https://bsky.app/profile/alice.bsky.social/rss',
+        discoverFallbackIcon: false,
       });
       expect(bskyDirect.ok).toBe(true);
       if (bskyDirect.ok) {
