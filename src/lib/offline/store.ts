@@ -3379,6 +3379,7 @@ export async function reconcileArticlesWithOfflineState<
       .filter(
         ({ original, isOnlineSaved, resolved }) =>
           resolved.saved === true &&
+          (!options.unreadOnly || !resolved.read) &&
           (!options.inProgressOnly || isArticleInProgress(resolved)) &&
           !knownServerSavedIds.has(resolved.id) &&
           !seenIds.has(resolved.id) &&

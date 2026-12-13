@@ -555,6 +555,121 @@ describe('/saved page callout dismissal, header feed actions, and offline in-pro
     );
     expect(env.container.textContent).toContain('2 in-progress saved articles');
   });
+
+  it('retains pending unread offline saves on page 1 of /saved?unread=1 while excluding read cached saves', async () => {
+    await activateOfflineUser('reader');
+    const serverUnread = makeSavedArticle('srv-unread-1', {
+      title: 'Server Unread Bookmark',
+      read: false,
+      saved: true,
+    });
+    const offlinePendingUnread = makeSavedArticle('offline-unread-1', {
+      title: 'Queued Offline Unread Bookmark',
+      read: false,
+      saved: false,
+    });
+    const offlineCachedRead = makeSavedArticle('offline-read-1', {
+      title: 'Cached Read Bookmark',
+      read: true,
+      saved: true,
+      local_only: true,
+    });
+
+    await cacheArticles('reader', [
+      serverUnread,
+      offlinePendingUnread,
+      offlineCachedRead,
+    ]);
+    await enqueueOfflineMutation('reader', {
+      articleId: 'offline-unread-1',
+      type: 'save',
+    });
+
+    pageState.page.url = new URL('http://localhost/saved?unread=1');
+    mounted = mount(SavedPage, {
+      target: env.container,
+      props: {
+        data: {
+          articles: [serverUnread],
+          page: 1,
+          totalPages: 1,
+          totalArticles: 1,
+          initialHasMore: false,
+          nextCursor: null,
+          unreadOnly: true,
+          inProgressOnly: false,
+          sort: 'newest',
+          snapshotAt: 1_710_000_002_000,
+        },
+      },
+    });
+    flushSync();
+    await flushMicrotasks(15);
+
+    expect(env.container.textContent).toContain('Server Unread Bookmark');
+    expect(env.container.textContent).toContain(
+      'Queued Offline Unread Bookmark',
+    );
+    expect(env.container.textContent).not.toContain('Cached Read Bookmark');
+    expect(env.container.textContent).toContain('2 unread saved articles');
+  });
+
+  it('removes a finished article from /saved?inProgress=1 immediately on live offline checkpoint update', async () => {
+    await activateOfflineUser('reader');
+    const inProgressArticle = makeSavedArticle('in-progress-live-1', {
+      title: 'Article Finishing Live',
+      read: false,
+      saved: true,
+      reading_progress_ratio: 0.45,
+      reading_checkpoint_heading_id: 'sec-1',
+      reading_checkpoint_heading_text: 'Section 1',
+      reading_checkpoint_updated_at: 1_710_000_001_000,
+    });
+
+    await cacheArticles('reader', [inProgressArticle]);
+    pageState.page.url = new URL('http://localhost/saved?inProgress=1');
+    mounted = mount(SavedPage, {
+      target: env.container,
+      props: {
+        data: {
+          articles: [inProgressArticle],
+          page: 1,
+          totalPages: 1,
+          totalArticles: 1,
+          initialHasMore: false,
+          nextCursor: null,
+          unreadOnly: false,
+          inProgressOnly: true,
+          sort: 'newest',
+          snapshotAt: 1_710_000_002_000,
+        },
+      },
+    });
+    flushSync();
+    await flushMicrotasks(15);
+
+    expect(env.container.textContent).toContain('Article Finishing Live');
+
+    env.window.dispatchEvent(
+      new env.window.CustomEvent('feed-me-maybe:offline-article-updated', {
+        detail: {
+          ...inProgressArticle,
+          read: true,
+          reading_progress_ratio: 0.98,
+          reading_checkpoint_heading_id: null,
+          reading_checkpoint_heading_text: null,
+          reading_checkpoint_updated_at: 1_710_000_009_000,
+        },
+      }),
+    );
+    flushSync();
+    await flushMicrotasks(10);
+
+    expect(env.container.textContent).not.toContain('Article Finishing Live');
+    expect(env.container.textContent).toContain(
+      'No in-progress saved articles',
+    );
+  });
 });
 
 describe('/saved +page.svelte feed token notice focus handoff', () => {
