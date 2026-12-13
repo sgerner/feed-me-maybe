@@ -3680,7 +3680,7 @@
    * @param {string | null | undefined} scope
    * @param {CachedArticle | null | undefined} article
    * @param {OfflineMutationType} type
-   * @param {{ hideOnOpen?: boolean, preActionRejected?: boolean }} [options]
+   * @param {{ hideOnOpen?: boolean, preActionRejected?: boolean, checkpoint?: OfflineReadingCheckpoint }} [options]
    * @returns {Promise<boolean>}
    */
   async function queueOfflineAction(database, scope, article, type, options) {
@@ -4002,6 +4002,9 @@
                   ...(type === 'open' &&
                   typeof options?.hideOnOpen === 'boolean'
                     ? { hideOnOpen: options.hideOnOpen }
+                    : {}),
+                  ...(type === 'reading_checkpoint' && options?.checkpoint
+                    ? { checkpoint: options.checkpoint }
                     : {}),
                   ...(type === 'thumbs_up' && clearedRejection
                     ? { clearedRejection: true }
@@ -4575,6 +4578,172 @@
   const OFFLINE_SPEECH_VOICE_KEY = 'feed-me-maybe:speech-voice';
   const OFFLINE_SPEECH_AUTO_ADVANCE_KEY = 'feed-me-maybe:speech-auto-advance';
   const OFFLINE_READER_QUEUE_KEY = 'feed-me-maybe:reader-queue';
+  const OFFLINE_READING_PROGRESS_KEY = 'feed-me-maybe:reading-progress';
+  const OFFLINE_READING_PROGRESS_MAX_ENTRIES = 200;
+  const OFFLINE_READING_PROGRESS_DEBOUNCE_MS = 150;
+  const OFFLINE_READING_CHECKPOINT_DEBOUNCE_MS = 1000;
+  const OFFLINE_SAVED_READ_COMPLETION_RATIO = 0.95;
+
+  /**
+   * @typedef {{
+   *   ratio: number,
+   *   scrollTop: number,
+   *   updatedAt: number
+   * }} OfflineSavedReadingProgress
+   */
+
+  /**
+   * @param {string} key
+   * @returns {boolean}
+   */
+  function isOfflinePrototypeKey(key) {
+    return key === '__proto__' || key === 'constructor' || key === 'prototype';
+  }
+
+  /**
+   * @param {string | null | undefined} raw
+   * @returns {Record<string, OfflineSavedReadingProgress>}
+   */
+  function parseOfflineReadingProgressRecord(raw) {
+    if (!raw) return {};
+    try {
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return {};
+      }
+      /** @type {Record<string, OfflineSavedReadingProgress>} */
+      const clean = {};
+      for (const [key, value] of Object.entries(parsed)) {
+        if (isOfflinePrototypeKey(key)) continue;
+        if (value && typeof value === 'object' && !Array.isArray(value)) {
+          clean[key] = /** @type {OfflineSavedReadingProgress} */ (value);
+        }
+      }
+      return clean;
+    } catch {
+      return {};
+    }
+  }
+
+  /**
+   * @param {string} articleId
+   * @returns {OfflineSavedReadingProgress | null}
+   */
+  function readOfflineReadingProgress(articleId) {
+    if (!articleId || isOfflinePrototypeKey(articleId)) return null;
+    try {
+      const storage = getOfflineLocalStorage();
+      if (!storage) return null;
+      const map = parseOfflineReadingProgressRecord(
+        storage.getItem(OFFLINE_READING_PROGRESS_KEY),
+      );
+      if (!Object.prototype.hasOwnProperty.call(map, articleId)) return null;
+      const entry = map[articleId];
+      if (!entry || typeof entry !== 'object') return null;
+      const ratio =
+        typeof entry.ratio === 'number' && Number.isFinite(entry.ratio)
+          ? Math.min(1, Math.max(0, entry.ratio))
+          : 0;
+      const scrollTop =
+        typeof entry.scrollTop === 'number' && Number.isFinite(entry.scrollTop)
+          ? Math.max(0, Math.round(entry.scrollTop))
+          : 0;
+      const updatedAt =
+        typeof entry.updatedAt === 'number' && Number.isFinite(entry.updatedAt)
+          ? entry.updatedAt
+          : 0;
+      return { ratio, scrollTop, updatedAt };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * @param {string} articleId
+   * @param {OfflineSavedReadingProgress} entry
+   */
+  function writeOfflineReadingProgressEntry(articleId, entry) {
+    if (!articleId || isOfflinePrototypeKey(articleId)) return;
+    try {
+      const storage = getOfflineLocalStorage();
+      if (!storage) return;
+      const map = parseOfflineReadingProgressRecord(
+        storage.getItem(OFFLINE_READING_PROGRESS_KEY),
+      );
+      map[articleId] = entry;
+      const entries = Object.entries(map);
+      /** @type {Record<string, OfflineSavedReadingProgress>} */
+      const trimmed =
+        entries.length > OFFLINE_READING_PROGRESS_MAX_ENTRIES
+          ? Object.fromEntries(
+              entries
+                .sort((a, b) => (b[1]?.updatedAt || 0) - (a[1]?.updatedAt || 0))
+                .slice(0, OFFLINE_READING_PROGRESS_MAX_ENTRIES),
+            )
+          : map;
+      storage.setItem(OFFLINE_READING_PROGRESS_KEY, JSON.stringify(trimmed));
+    } catch {
+      // Storage quota or privacy mode must not break scrolling.
+    }
+  }
+
+  /**
+   * @returns {{ scrollTop: number, maxScroll: number }}
+   */
+  function getOfflineWindowScrollMetrics() {
+    try {
+      const docEl = document.documentElement;
+      const docBody = document.body;
+      const rawScrollTop =
+        typeof window.scrollY === 'number' && Number.isFinite(window.scrollY)
+          ? window.scrollY
+          : typeof docEl?.scrollTop === 'number' &&
+              Number.isFinite(docEl.scrollTop)
+            ? docEl.scrollTop
+            : 0;
+      const scrollHeight = Math.max(
+        docEl?.scrollHeight || 0,
+        docBody?.scrollHeight || 0,
+      );
+      const viewportHeight =
+        typeof window.innerHeight === 'number' &&
+        Number.isFinite(window.innerHeight) &&
+        window.innerHeight > 0
+          ? window.innerHeight
+          : docEl?.clientHeight || 0;
+      return {
+        scrollTop: Math.max(0, rawScrollTop),
+        maxScroll: Math.max(0, scrollHeight - viewportHeight),
+      };
+    } catch {
+      return { scrollTop: 0, maxScroll: 0 };
+    }
+  }
+
+  /**
+   * @param {number} top
+   */
+  function scrollOfflineWindowTo(top) {
+    const safeTop = Number.isFinite(top) ? Math.max(0, Math.round(top)) : 0;
+    try {
+      if (typeof window.scrollTo === 'function') {
+        try {
+          window.scrollTo({ top: safeTop, behavior: 'auto' });
+        } catch {
+          window.scrollTo(0, safeTop);
+        }
+      }
+      if (
+        document.documentElement &&
+        typeof window.scrollY === 'number' &&
+        window.scrollY !== safeTop
+      ) {
+        document.documentElement.scrollTop = safeTop;
+      }
+    } catch {
+      // Ignore restricted scroll API errors.
+    }
+  }
   const OFFLINE_MIN_SPEECH_RATE = 0.75;
   const OFFLINE_MAX_SPEECH_RATE = 2;
   const OFFLINE_SPEECH_RATE_STEP = 0.25;
@@ -6153,7 +6322,7 @@
    * @param {IDBDatabase} database
    * @param {string | null} scope
    * @param {boolean} [autoRead]
-   * @param {{ autoStartSpeech?: boolean, hideOnOpen?: boolean }} [readerOptions]
+   * @param {{ autoStartSpeech?: boolean, hideOnOpen?: boolean, preserveScrollY?: number | null }} [readerOptions]
    */
   function renderReader(
     articles,
@@ -6256,6 +6425,7 @@
      * @param {boolean} autoStart
      */
     const navigateToOfflineNeighbor = (targetArticle, autoStart) => {
+      cleanupOfflineReaderController();
       path = '/articles/' + encodeURIComponent(targetArticle.id);
       try {
         const hist =
@@ -6819,7 +6989,192 @@
     };
     document.addEventListener('keydown', onReaderKeydown);
 
+    let restoringScroll = false;
+    let autoMarkedRead = Boolean(article.read);
+    /** @type {OfflineSavedReadingProgress | null} */
+    let pendingLocalProgress = null;
+    /** @type {ReturnType<typeof setTimeout> | null} */
+    let localProgressTimer = null;
+    /** @type {{ ratio: number, headingId: string | null, headingText: string | null } | null} */
+    let pendingCheckpoint = null;
+    /** @type {ReturnType<typeof setTimeout> | null} */
+    let checkpointTimer = null;
+    let lastQueuedCheckpointSignature = '';
+    /** @type {number | null} */
+    let scrollRafId = null;
+
+    const resolveOfflineCheckpointHeading = () => {
+      if (outlineHeadings.length === 0) return null;
+      const { scrollTop, maxScroll } = getOfflineWindowScrollMetrics();
+      const atBottom = maxScroll > 0 && scrollTop >= maxScroll - 2;
+      const viewportBottom =
+        typeof window.innerHeight === 'number' && window.innerHeight > 0
+          ? window.innerHeight
+          : 800;
+      /** @type {OfflineOutlineHeading | null} */
+      let current = null;
+      for (const item of outlineHeadings) {
+        const escaped =
+          typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+            ? CSS.escape(item.id)
+            : item.id.replace(/[^a-zA-Z0-9_-]/g, '\\$&');
+        const el = body.querySelector('#' + escaped);
+        if (!(el instanceof HTMLElement)) continue;
+        const rect = el.getBoundingClientRect();
+        const rectBottom =
+          typeof rect.bottom === 'number' ? rect.bottom : rect.top;
+        if (rect.top <= 96) {
+          current = item;
+        } else if (atBottom && rect.top < viewportBottom && rectBottom > 0) {
+          current = item;
+        } else {
+          break;
+        }
+      }
+      if (!current && outlineHeadings.length >= 2) {
+        current = outlineHeadings[0] || null;
+      }
+      return current ? { id: current.id, text: current.text } : null;
+    };
+
+    const flushLocalProgress = () => {
+      if (localProgressTimer !== null) {
+        clearTimeout(localProgressTimer);
+        localProgressTimer = null;
+      }
+      if (!pendingLocalProgress) return;
+      const entry = pendingLocalProgress;
+      pendingLocalProgress = null;
+      writeOfflineReadingProgressEntry(article.id, entry);
+    };
+
+    const flushCheckpoint = () => {
+      if (checkpointTimer !== null) {
+        clearTimeout(checkpointTimer);
+        checkpointTimer = null;
+      }
+      if (!pendingCheckpoint) return;
+      const payload = pendingCheckpoint;
+      pendingCheckpoint = null;
+      const signature = `${article.id}:${payload.ratio.toFixed(3)}:${payload.headingId || ''}`;
+      if (signature === lastQueuedCheckpointSignature) return;
+      lastQueuedCheckpointSignature = signature;
+      /** @type {OfflineReadingCheckpoint} */
+      const checkpoint = {
+        ratio: payload.ratio,
+        headingId: payload.headingId,
+        headingText: payload.headingText,
+        updatedAt: Date.now(),
+      };
+      void queueOfflineAction(database, scope, article, 'reading_checkpoint', {
+        checkpoint,
+      }).catch(() => undefined);
+    };
+
+    const flushAllProgress = () => {
+      if (scrollRafId !== null) {
+        const handle = scrollRafId;
+        scrollRafId = null;
+        if (typeof window.cancelAnimationFrame === 'function') {
+          window.cancelAnimationFrame(handle);
+        }
+      }
+      flushLocalProgress();
+      flushCheckpoint();
+    };
+
+    const handleScrollFrame = () => {
+      if (restoringScroll) return;
+      const { scrollTop, maxScroll } = getOfflineWindowScrollMetrics();
+      if (maxScroll <= 0) return;
+      const ratio = Math.min(1, Math.max(0, scrollTop / maxScroll));
+      const hadExisting =
+        pendingLocalProgress !== null ||
+        readOfflineReadingProgress(article.id) !== null;
+      if (scrollTop > 0 || hadExisting) {
+        pendingLocalProgress = {
+          ratio,
+          scrollTop: Math.max(0, Math.round(scrollTop)),
+          updatedAt: Date.now(),
+        };
+        if (localProgressTimer !== null) {
+          clearTimeout(localProgressTimer);
+        }
+        localProgressTimer = setTimeout(() => {
+          localProgressTimer = null;
+          flushLocalProgress();
+        }, OFFLINE_READING_PROGRESS_DEBOUNCE_MS);
+      }
+
+      const normalizedRatio = Math.max(
+        0,
+        Math.min(1, Number(ratio.toFixed(4))),
+      );
+      const activeHeading = resolveOfflineCheckpointHeading();
+      pendingCheckpoint = {
+        ratio: normalizedRatio,
+        headingId: activeHeading ? activeHeading.id : null,
+        headingText: activeHeading ? activeHeading.text : null,
+      };
+      if (checkpointTimer !== null) {
+        clearTimeout(checkpointTimer);
+      }
+      checkpointTimer = setTimeout(() => {
+        checkpointTimer = null;
+        flushCheckpoint();
+      }, OFFLINE_READING_CHECKPOINT_DEBOUNCE_MS);
+
+      if (
+        article.saved &&
+        !article.read &&
+        !autoMarkedRead &&
+        scrollTop / maxScroll >= OFFLINE_SAVED_READ_COMPLETION_RATIO
+      ) {
+        autoMarkedRead = true;
+        if (scope) {
+          applyActionToRecord(article, 'read');
+        }
+        void queueOfflineAction(database, scope, article, 'read').catch(
+          () => undefined,
+        );
+      }
+    };
+
+    const onReaderScroll = () => {
+      if (restoringScroll) return;
+      if (scrollRafId !== null) return;
+      if (typeof window.requestAnimationFrame === 'function') {
+        scrollRafId = window.requestAnimationFrame(() => {
+          scrollRafId = null;
+          if (restoringScroll) return;
+          handleScrollFrame();
+        });
+      } else {
+        handleScrollFrame();
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        flushAllProgress();
+      }
+    };
+
+    if (typeof window.addEventListener === 'function') {
+      window.addEventListener('scroll', onReaderScroll, { passive: true });
+    }
+    if (typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
+
     activeOfflineReaderCleanup = () => {
+      if (typeof window.removeEventListener === 'function') {
+        window.removeEventListener('scroll', onReaderScroll);
+      }
+      if (typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
+      flushAllProgress();
       stopOfflineSpeech();
       if (synth && typeof synth.removeEventListener === 'function') {
         synth.removeEventListener('voiceschanged', onVoicesChanged);
@@ -6907,7 +7262,12 @@
         }
       }
     });
-    const rerenderReader = () => renderReader(articles, database, scope, false);
+    const rerenderReader = () => {
+      const savedScrollY = getOfflineWindowScrollMetrics().scrollTop;
+      renderReader(articles, database, scope, false, {
+        preserveScrollY: savedScrollY,
+      });
+    };
     const actionBar = createActionBar(database, scope, article, rerenderReader);
     if (ttsBar) {
       results.append(ttsBar);
@@ -6927,8 +7287,62 @@
       focusedAction,
     );
     guard.restore([matchingButton, heading]);
-    if (autoRead && window.location.hash) {
-      scrollOfflineAnchor(body, window.location.hash, readerBaseUrl, false);
+    restoringScroll = true;
+    try {
+      if (
+        !autoRead &&
+        typeof readerOptions.preserveScrollY === 'number' &&
+        Number.isFinite(readerOptions.preserveScrollY)
+      ) {
+        scrollOfflineWindowTo(readerOptions.preserveScrollY);
+      } else if (autoRead && window.location.hash) {
+        scrollOfflineAnchor(body, window.location.hash, readerBaseUrl, false);
+      } else if (autoRead) {
+        const savedProgress = readOfflineReadingProgress(article.id);
+        const { maxScroll } = getOfflineWindowScrollMetrics();
+        if (
+          savedProgress &&
+          (savedProgress.scrollTop > 0 || savedProgress.ratio > 0)
+        ) {
+          const targetTop =
+            maxScroll > 0 && savedProgress.ratio > 0
+              ? Math.round(savedProgress.ratio * maxScroll)
+              : savedProgress.scrollTop;
+          scrollOfflineWindowTo(
+            Math.max(
+              0,
+              maxScroll > 0 ? Math.min(maxScroll, targetTop) : targetTop,
+            ),
+          );
+        } else {
+          const scrolledToHeading = Boolean(
+            article.reading_checkpoint_heading_id &&
+            scrollOfflineAnchor(
+              body,
+              '#' + article.reading_checkpoint_heading_id,
+              readerBaseUrl,
+              false,
+            ),
+          );
+          if (
+            !scrolledToHeading &&
+            typeof article.reading_progress_ratio === 'number' &&
+            Number.isFinite(article.reading_progress_ratio) &&
+            article.reading_progress_ratio > 0 &&
+            maxScroll > 0
+          ) {
+            const ratio = Math.min(
+              1,
+              Math.max(0, article.reading_progress_ratio),
+            );
+            scrollOfflineWindowTo(
+              Math.max(0, Math.min(maxScroll, Math.round(ratio * maxScroll))),
+            );
+          }
+        }
+      }
+    } finally {
+      restoringScroll = false;
     }
     if (readerOptions.autoStartSpeech && synth && speechBlocks.length > 0) {
       speakOfflineBlockAt(0);

@@ -2657,4 +2657,59 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
       pageState.page.url = prevUrl;
     }
   });
+
+  it('merges reading_progress_ratio and reading_checkpoint metadata on visible cards when feed-me-maybe:offline-article-updated fires', async () => {
+    mounted = mount(ArticleList, {
+      target: env.container,
+      props: {
+        savedOnly: true,
+        articles: [
+          {
+            id: 'saved-cp-1',
+            feed_id: 'feed-1',
+            feed_title: 'Systems Daily',
+            title: 'Saved Checkpoint Story',
+            url: 'https://publisher.example.com/saved-cp-1',
+            read: false,
+            saved: true,
+            hidden: false,
+            thumbs_up: false,
+            thumbs_down: false,
+            reading_progress_ratio: null,
+            reading_checkpoint_heading_id: null,
+            reading_checkpoint_heading_text: null,
+            reading_checkpoint_updated_at: null,
+          },
+        ],
+      },
+    });
+    flushSync();
+
+    const card = env.container.querySelector(
+      '#article-saved-cp-1',
+    ) as HTMLElement;
+    expect(card).not.toBeNull();
+    expect(card.textContent).not.toContain('54%');
+
+    env.window.dispatchEvent(
+      new env.window.CustomEvent('feed-me-maybe:offline-article-updated', {
+        detail: {
+          id: 'saved-cp-1',
+          read: false,
+          saved: true,
+          hidden: false,
+          thumbs_down: false,
+          reading_progress_ratio: 0.54,
+          reading_checkpoint_heading_id: 'architecture',
+          reading_checkpoint_heading_text: 'Architecture',
+          reading_checkpoint_updated_at: 1_700_000_500_000,
+        },
+      }),
+    );
+    flushSync();
+    await tick();
+
+    expect(card.textContent).toContain('54%');
+    expect(card.textContent).toContain('Architecture');
+  });
 });

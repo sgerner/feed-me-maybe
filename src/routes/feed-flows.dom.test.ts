@@ -2711,4 +2711,345 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
       }
     }
   });
+
+  it('restores cachedReader scroll progress and checkpoints, tracks passive scroll with debounced checkpoints and 95% saved auto-read, and flushes on close, neighbor, pagehide, and visibilitychange', async () => {
+    const originalEventSource = globalThis.EventSource;
+    globalThis.EventSource = class {
+      addEventListener() {}
+      removeEventListener() {}
+      close() {}
+    } as unknown as typeof EventSource;
+
+    let openCachedArticle:
+      | ((
+          article: Record<string, unknown>,
+          options?: { origin?: string | null },
+        ) => Promise<void>)
+      | undefined;
+
+    const children = createRawSnippet(() => ({
+      render: () => '<div id="cached-progress-probe">List</div>',
+      setup: () => {
+        openCachedArticle = getContext('openCachedArticle');
+      },
+    }));
+
+    const longStoryOne = {
+      id: 'prog-1',
+      title: 'Long Saved Story',
+      url: 'https://example.com/prog-1',
+      content:
+        '<h2 id="part-1">Part 1</h2><p>Opening paragraph</p>' +
+        '<h2 id="part-2">Part 2</h2><p>Middle paragraph</p>',
+      summary: 'Long saved summary',
+      read: false,
+      saved: true,
+      hidden: false,
+      thumbs_down: false,
+    };
+    const ratioFallbackStory = {
+      id: 'prog-2',
+      title: 'Ratio Fallback Story',
+      url: 'https://example.com/prog-2',
+      content: '<p>Ratio fallback body</p>',
+      summary: 'Ratio fallback summary',
+      read: false,
+      saved: true,
+      hidden: false,
+      thumbs_down: false,
+      reading_progress_ratio: 0.4,
+      reading_checkpoint_heading_id: null,
+      reading_checkpoint_heading_text: null,
+      reading_checkpoint_updated_at: 1_700_000_000_000,
+    };
+    const headingFallbackStory = {
+      id: 'prog-3',
+      title: 'Heading Fallback Story',
+      url: 'https://example.com/prog-3',
+      content:
+        '<h2 id="intro">Intro</h2><p>First</p>' +
+        '<h2 id="deep-dive">Deep Dive</h2><p>Second</p>',
+      summary: 'Heading fallback summary',
+      read: true,
+      saved: true,
+      hidden: false,
+      thumbs_down: false,
+      reading_progress_ratio: 0.5,
+      reading_checkpoint_heading_id: 'deep-dive',
+      reading_checkpoint_heading_text: 'Deep Dive',
+      reading_checkpoint_updated_at: 1_700_000_100_000,
+    };
+
+    const cachedStore = [
+      longStoryOne,
+      ratioFallbackStory,
+      headingFallbackStory,
+    ];
+    offlineMocks.getCachedArticles.mockImplementation(async () =>
+      cachedStore.map((entry) => ({ ...entry })),
+    );
+    offlineMocks.applyMutationToArticle.mockImplementation(
+      (
+        article: Record<string, unknown>,
+        type?: string,
+        options?: { checkpoint?: Record<string, unknown> },
+      ) => {
+        if (type === 'open' || type === 'read') {
+          return { ...article, read: true };
+        }
+        if (type === 'reading_checkpoint' && options?.checkpoint) {
+          return {
+            ...article,
+            reading_progress_ratio: options.checkpoint.ratio,
+            reading_checkpoint_heading_id: options.checkpoint.headingId,
+            reading_checkpoint_heading_text: options.checkpoint.headingText,
+            reading_checkpoint_updated_at: options.checkpoint.updatedAt,
+          };
+        }
+        return { ...article };
+      },
+    );
+
+    const localMap = new Map<string, string>();
+    const localStorageMock = {
+      getItem: (key: string) => localMap.get(key) ?? null,
+      setItem: (key: string, val: string) => {
+        localMap.set(key, String(val));
+      },
+      removeItem: (key: string) => {
+        localMap.delete(key);
+      },
+      clear: () => localMap.clear(),
+    };
+    const sessionMap = new Map<string, string>();
+    const sessionStorageMock = {
+      getItem: (key: string) => sessionMap.get(key) ?? null,
+      setItem: (key: string, val: string) => {
+        sessionMap.set(key, String(val));
+      },
+      removeItem: (key: string) => {
+        sessionMap.delete(key);
+      },
+      clear: () => sessionMap.clear(),
+    };
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      writable: true,
+      value: localStorageMock,
+    });
+    Object.defineProperty(env.window, 'localStorage', {
+      configurable: true,
+      writable: true,
+      value: localStorageMock,
+    });
+    Object.defineProperty(globalThis, 'sessionStorage', {
+      configurable: true,
+      writable: true,
+      value: sessionStorageMock,
+    });
+    Object.defineProperty(env.window, 'sessionStorage', {
+      configurable: true,
+      writable: true,
+      value: sessionStorageMock,
+    });
+    sessionStorageMock.setItem(
+      'feed-me-maybe:reader-queue',
+      JSON.stringify({
+        ids: ['prog-1', 'prog-2', 'prog-3'],
+        source: '/saved',
+        scope: 'admin',
+        updatedAt: Date.now(),
+      }),
+    );
+
+    pageState.page.url = new URL('http://localhost/saved');
+    pageState.page.route = { id: '/saved' };
+    const layoutData = {
+      sessionId: 'sess-1',
+      userId: 'admin',
+      feeds: [],
+      pinnedSearches: [],
+      totalFeeds: 1,
+      pausedFeeds: 0,
+      feedCategories: ['Tech'],
+      globalSettings: { articleOpenMode: 'app' as const, hideOnOpen: false },
+    };
+    pageState.page.data = layoutData;
+
+    mounted = mount(Layout, {
+      target: env.container,
+      props: {
+        children,
+        data: layoutData,
+      },
+    });
+    flushSync();
+
+    const dialog = env.container.querySelector('dialog') as HTMLDialogElement;
+    dialog.scrollTop = 0;
+    Object.defineProperty(dialog, 'open', {
+      configurable: true,
+      get: () => dialog.hasAttribute('open'),
+    });
+    Object.defineProperty(dialog, 'scrollHeight', {
+      configurable: true,
+      get: () => 2000,
+    });
+    Object.defineProperty(dialog, 'clientHeight', {
+      configurable: true,
+      get: () => 1000,
+    });
+    dialog.showModal = vi.fn(() => {
+      dialog.setAttribute('open', '');
+    });
+    dialog.close = vi.fn(() => {
+      dialog.removeAttribute('open');
+      dialog.dispatchEvent(new Event('close'));
+    });
+
+    const offlineUpdatedEvents: Array<Record<string, unknown>> = [];
+    const onOfflineUpdated = (event: Event) => {
+      offlineUpdatedEvents.push(
+        (event as CustomEvent<Record<string, unknown>>).detail,
+      );
+    };
+    env.window.addEventListener(
+      'feed-me-maybe:offline-article-updated',
+      onOfflineUpdated,
+    );
+
+    try {
+      // 1. Open prog-1, scroll to 50%, verify visibilitychange hidden flushes local progress + reading_checkpoint + offline-article-updated
+      await openCachedArticle!(longStoryOne, { origin: '/saved' });
+      await tick();
+      flushSync();
+      expect(dialog.scrollTop).toBe(0);
+
+      dialog.scrollTop = 500;
+      dialog.dispatchEvent(new Event('scroll'));
+      env.flushRaf();
+
+      Object.defineProperty(env.document, 'visibilityState', {
+        configurable: true,
+        get: () => 'hidden',
+      });
+      env.document.dispatchEvent(new Event('visibilitychange'));
+
+      const storedAfterVis = JSON.parse(
+        localStorageMock.getItem('feed-me-maybe:reading-progress') ?? '{}',
+      ) as Record<string, { ratio: number; scrollTop: number }>;
+      expect(storedAfterVis['prog-1']).toEqual(
+        expect.objectContaining({ ratio: 0.5, scrollTop: 500 }),
+      );
+      expect(offlineMocks.enqueueOfflineMutation).toHaveBeenCalledWith(
+        'admin',
+        expect.objectContaining({
+          articleId: 'prog-1',
+          type: 'reading_checkpoint',
+          checkpoint: expect.objectContaining({ ratio: 0.5 }),
+        }),
+      );
+      expect(
+        offlineUpdatedEvents.some(
+          (detail) =>
+            detail.id === 'prog-1' && detail.reading_progress_ratio === 0.5,
+        ),
+      ).toBe(true);
+
+      // 2. Scroll to 96% and 98% on unread saved article -> queues 'read' exactly once
+      dialog.scrollTop = 960;
+      dialog.dispatchEvent(new Event('scroll'));
+      env.flushRaf();
+      await tick();
+
+      dialog.scrollTop = 980;
+      dialog.dispatchEvent(new Event('scroll'));
+      env.flushRaf();
+      await tick();
+
+      const readCalls = (
+        offlineMocks.enqueueOfflineMutation.mock.calls as unknown[][]
+      ).filter((call) => {
+        const payload = call[1] as { articleId?: string; type?: string } | null;
+        return payload?.articleId === 'prog-1' && payload?.type === 'read';
+      });
+      expect(readCalls).toHaveLength(1);
+
+      // 3. Step Next to prog-2 -> flushes pending 98% checkpoint for prog-1 and restores prog-2 from cached reading_progress_ratio (0.4 * 1000 = 400)
+      const nextBtn = Array.from(
+        dialog.querySelectorAll<HTMLButtonElement>('form button'),
+      ).find((btn) => btn.textContent?.includes('Next'))!;
+      nextBtn.click();
+      await vi.waitFor(() => {
+        flushSync();
+        expect(
+          dialog.querySelector('#offline-article-title')?.textContent,
+        ).toBe('Ratio Fallback Story');
+      });
+      expect(dialog.scrollTop).toBe(400);
+      expect(offlineMocks.enqueueOfflineMutation).toHaveBeenCalledWith(
+        'admin',
+        expect.objectContaining({
+          articleId: 'prog-1',
+          type: 'reading_checkpoint',
+          checkpoint: expect.objectContaining({ ratio: 0.98 }),
+        }),
+      );
+
+      // 4. Scroll prog-2 to 65% and trigger pagehide -> flushes prog-2 local progress & checkpoint
+      dialog.scrollTop = 650;
+      dialog.dispatchEvent(new Event('scroll'));
+      env.flushRaf();
+      env.window.dispatchEvent(new Event('pagehide'));
+
+      const storedAfterPageHide = JSON.parse(
+        localStorageMock.getItem('feed-me-maybe:reading-progress') ?? '{}',
+      ) as Record<string, { ratio: number; scrollTop: number }>;
+      expect(storedAfterPageHide['prog-2']).toEqual(
+        expect.objectContaining({ ratio: 0.65, scrollTop: 650 }),
+      );
+      expect(offlineMocks.enqueueOfflineMutation).toHaveBeenCalledWith(
+        'admin',
+        expect.objectContaining({
+          articleId: 'prog-2',
+          type: 'reading_checkpoint',
+          checkpoint: expect.objectContaining({ ratio: 0.65 }),
+        }),
+      );
+
+      // 5. Close modal and reopen prog-2 -> restores saved scrollTop (650) from feed-me-maybe:reading-progress
+      dialog.close();
+      await tick();
+      flushSync();
+      expect(dialog.scrollTop).toBe(0);
+
+      await openCachedArticle!(ratioFallbackStory, { origin: '/saved' });
+      await tick();
+      flushSync();
+      expect(dialog.scrollTop).toBe(650);
+
+      // 6. Open prog-3 with reading_checkpoint_heading_id -> restores heading target position
+      dialog.scrollTo = vi.fn(({ top }: { top?: number }) => {
+        if (typeof top === 'number') {
+          dialog.scrollTop = top;
+        }
+      }) as unknown as typeof dialog.scrollTo;
+      dialog.getBoundingClientRect = () =>
+        ({ top: 0, bottom: 1000, height: 1000 }) as DOMRect;
+      await openCachedArticle!(headingFallbackStory, { origin: '/saved' });
+      await tick();
+      flushSync();
+      expect(dialog.scrollTo).toHaveBeenCalled();
+    } finally {
+      env.window.removeEventListener(
+        'feed-me-maybe:offline-article-updated',
+        onOfflineUpdated,
+      );
+      if (originalEventSource === undefined) {
+        delete (globalThis as unknown as Record<string, unknown>).EventSource;
+      } else {
+        globalThis.EventSource = originalEventSource;
+      }
+    }
+  });
 });
