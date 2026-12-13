@@ -1127,6 +1127,18 @@ describe('POST /api/feeds/preview and cached POST /api/feeds confirmation', () =
           cookie: null,
           userAgent: 'PreviewRedirectAgent/1.0',
         },
+        {
+          url: 'https://origin-a.example.com/',
+          authorization: null,
+          cookie: null,
+          userAgent: 'PreviewRedirectAgent/1.0',
+        },
+        {
+          url: 'https://origin-a.example.com/favicon.ico',
+          authorization: null,
+          cookie: null,
+          userAgent: 'PreviewRedirectAgent/1.0',
+        },
       ]);
 
       const text = await res.text();
@@ -1182,6 +1194,18 @@ describe('POST /api/feeds/preview and cached POST /api/feeds confirmation', () =
         },
         {
           url: 'https://cdn-b.example.net/permanent-public.xml',
+          authorization: null,
+          cookie: null,
+          userAgent: 'PermPreviewAgent/1.0',
+        },
+        {
+          url: 'https://cdn-b.example.net/',
+          authorization: null,
+          cookie: null,
+          userAgent: 'PermPreviewAgent/1.0',
+        },
+        {
+          url: 'https://cdn-b.example.net/favicon.ico',
           authorization: null,
           cookie: null,
           userAgent: 'PermPreviewAgent/1.0',
