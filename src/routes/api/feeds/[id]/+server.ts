@@ -31,7 +31,7 @@ import {
 import type { FetchResult } from '#lib/server/feed/fetcher.ts';
 import {
   clearFaviconRetryMetadata,
-  discoverWebsiteIconUrl,
+  withFallbackIcon,
   extractFaviconRetryAtFromMetadata,
 } from '#lib/server/feed/favicon.ts';
 import { commitFetchedFeedResult } from '#lib/server/feed/ingester.ts';
@@ -841,8 +841,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           !discovered.usedHtmlDiscovery &&
           !validatedUrlResult.imageUrl
         ) {
-          const discoveredIconUrl = await discoverWebsiteIconUrl({
-            siteUrl: validatedUrlResult.link,
+          validatedUrlResult = await withFallbackIcon(validatedUrlResult, {
             feedUrl: url,
             proxyBaseUrl:
               resolvedAutoEnabledProxy || effectiveRequestedUseProxy
@@ -850,12 +849,6 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
                 : undefined,
             userAgent: outboundHeaders.userAgent,
           });
-          if (discoveredIconUrl) {
-            validatedUrlResult = {
-              ...validatedUrlResult,
-              imageUrl: discoveredIconUrl,
-            };
-          }
         }
         const discoveredFeedTitle = coerceText(discovered.fetchResult.title);
         if (
