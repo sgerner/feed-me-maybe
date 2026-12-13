@@ -40,7 +40,7 @@ import {
   type CandidateAuthContext,
 } from '#lib/server/feed-preview.ts';
 import type { FetchResult } from '#lib/server/feed/fetcher.ts';
-import { discoverWebsiteIconUrl } from '#lib/server/feed/favicon.ts';
+import { withFallbackIcon } from '#lib/server/feed/favicon.ts';
 import { coerceText } from '#lib/server/normalization.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
 import crypto from 'node:crypto';
@@ -638,21 +638,14 @@ export const POST: RequestHandler = async ({ request, locals }) => {
         resolved.sourceType === 'rss' &&
         !resolved.fetchResult.imageUrl
       ) {
-        const discoveredIconUrl = await discoverWebsiteIconUrl({
-          siteUrl: resolved.fetchResult.link,
-          feedUrl: resolved.normalizedUrl,
-          proxyBaseUrl: resolved.useProxy ? proxyBaseUrl : undefined,
-          userAgent: resolved.userAgent || undefined,
-        });
-        if (discoveredIconUrl) {
-          resolved = {
-            ...resolved,
-            fetchResult: {
-              ...resolved.fetchResult,
-              imageUrl: discoveredIconUrl,
-            },
-          };
-        }
+        resolved = {
+          ...resolved,
+          fetchResult: await withFallbackIcon(resolved.fetchResult, {
+            feedUrl: resolved.normalizedUrl,
+            proxyBaseUrl: resolved.useProxy ? proxyBaseUrl : undefined,
+            userAgent: resolved.userAgent || undefined,
+          }),
+        };
       }
 
       if (!seenCanonicalUrls.has(resolved.normalizedUrl)) {
@@ -908,18 +901,11 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       discovered.sourceType === 'rss' &&
       !resolvedFetchResult.imageUrl
     ) {
-      const discoveredIconUrl = await discoverWebsiteIconUrl({
-        siteUrl: resolvedFetchResult.link,
+      resolvedFetchResult = await withFallbackIcon(resolvedFetchResult, {
         feedUrl: discovered.normalizedUrl,
         proxyBaseUrl: resolvedUseProxy ? proxyBaseUrl : undefined,
         userAgent: candidateContext.outboundHeaders.userAgent,
       });
-      if (discoveredIconUrl) {
-        resolvedFetchResult = {
-          ...resolvedFetchResult,
-          imageUrl: discoveredIconUrl,
-        };
-      }
     }
 
     const scopedAuth = scopePersistedStreamCredentials(

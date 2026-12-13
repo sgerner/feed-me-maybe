@@ -16,7 +16,7 @@ import {
   type FeedFormat,
   type FetchResult,
 } from '#lib/server/feed/fetcher.ts';
-import { discoverWebsiteIconUrl } from '#lib/server/feed/favicon.ts';
+import { withFallbackIcon } from '#lib/server/feed/favicon.ts';
 import { coerceText } from '#lib/server/normalization.ts';
 import {
   fetchRedditSource,
@@ -1640,19 +1640,12 @@ export async function discoverAndValidateFeedSource(input: {
     !primary.fetchResult.imageUrl &&
     !overallDeadline.aborted
   ) {
-    const discoveredIconUrl = await discoverWebsiteIconUrl({
-      siteUrl: primary.fetchResult.link,
+    primary.fetchResult = await withFallbackIcon(primary.fetchResult, {
       feedUrl: primary.url,
       proxyBaseUrl: primary.useProxy ? effectiveProxyBaseUrl : undefined,
       userAgent,
       deadline: overallDeadline,
     });
-    if (discoveredIconUrl) {
-      primary.fetchResult = {
-        ...primary.fetchResult,
-        imageUrl: discoveredIconUrl,
-      };
-    }
   }
   const primaryFeedTitle = coerceText(primary.fetchResult.title);
   return {

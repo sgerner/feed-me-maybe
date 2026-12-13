@@ -329,6 +329,24 @@ export async function discoverWebsiteIconUrl(
   }
 }
 
+/**
+ * Returns `fetchResult` with a discovered website icon as `imageUrl` when it
+ * has none; otherwise returns it unchanged.
+ */
+export async function withFallbackIcon<
+  T extends { imageUrl?: string; link?: string },
+>(
+  fetchResult: T,
+  options: Omit<DiscoverWebsiteIconOptions, 'siteUrl'>,
+): Promise<T> {
+  if (fetchResult.imageUrl) return fetchResult;
+  const imageUrl = await discoverWebsiteIconUrl({
+    ...options,
+    siteUrl: fetchResult.link,
+  });
+  return imageUrl ? { ...fetchResult, imageUrl } : fetchResult;
+}
+
 function parseSourceMetadataObject(
   sourceMetadata: string | null | undefined,
 ): Record<string, unknown> {
