@@ -6,6 +6,7 @@
   import {
     buildSignInHref,
     clearSessionExpired,
+    isSessionExpired,
     markSessionExpired,
     subscribeSessionAuth,
   } from '#lib/client/auth.ts';
@@ -22,6 +23,7 @@
   } from '#lib/client/open-article.ts';
   import {
     executeArticleTriage,
+    OFFLINE_SYNC_RECONCILED_EVENT,
     resolveTriageErrorToastMessage,
     type TriageAction,
   } from '#lib/client/triage.ts';
@@ -60,6 +62,7 @@
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import LoadingState from '#lib/components/LoadingState.svelte';
   import PaginationControl from '#lib/components/PaginationControl.svelte';
+  import SpinnerButton from '#lib/components/SpinnerButton.svelte';
   import ToggleButton from '#lib/components/ToggleButton.svelte';
   import {
     createFocusGuard,
@@ -267,7 +270,11 @@
   } | null>(null);
 
   let digestHeadingEl = $state<HTMLHeadingElement | null>(null);
+  let offlineBannerEl = $state<HTMLDivElement | null>(null);
+  let offlineRefreshButtonEl = $state<HTMLButtonElement | null>(null);
   let refreshButtonEl = $state<HTMLButtonElement | null>(null);
+  let refreshingLive = $state(false);
+  let refreshLiveSequence = 0;
   let retryButtonEl = $state<HTMLButtonElement | null>(null);
   let returnToLiveButtonEl = $state<HTMLButtonElement | null>(null);
   let windowSelectEl = $state<HTMLSelectElement | null>(null);
@@ -2913,8 +2920,40 @@
         typeof navigator !== 'undefined' && navigator.onLine === false;
     };
     syncBrowserOffline();
-    window.addEventListener('online', syncBrowserOffline);
-    window.addEventListener('offline', syncBrowserOffline);
+    const handleOnline = () => {
+      syncBrowserOffline();
+      if (
+        (usingCachedFallback || Boolean(errorMessage)) &&
+        !browserOffline &&
+        !sessionExpired &&
+        !isSessionExpired()
+      ) {
+        void refreshLiveDigest({ silent: true });
+      }
+    };
+    const handleOffline = () => {
+      syncBrowserOffline();
+    };
+    const handleOfflineSyncReconciled = (event: Event) => {
+      syncBrowserOffline();
+      const detailScope = (event as CustomEvent<{ scope?: string } | undefined>)
+        .detail?.scope;
+      if (detailScope && detailScope !== offlineScope()) return;
+      if (
+        (usingCachedFallback || Boolean(errorMessage)) &&
+        !browserOffline &&
+        !sessionExpired &&
+        !isSessionExpired()
+      ) {
+        void refreshLiveDigest({ silent: true });
+      }
+    };
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    window.addEventListener(
+      OFFLINE_SYNC_RECONCILED_EVENT,
+      handleOfflineSyncReconciled,
+    );
 
     const unregisterShortcuts = shortcutShell?.registerViewHandler({
       onShortcut: handleDigestShortcut,
@@ -2978,8 +3017,12 @@
         'feed-me-maybe:offline-article-updated',
         handleOfflineArticleUpdated,
       );
-      window.removeEventListener('online', syncBrowserOffline);
-      window.removeEventListener('offline', syncBrowserOffline);
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+      window.removeEventListener(
+        OFFLINE_SYNC_RECONCILED_EVENT,
+        handleOfflineSyncReconciled,
+      );
       unregisterShortcuts?.();
       requestTracker.abortAll();
     };
@@ -3049,6 +3092,70 @@
     statusAnnouncement = 'Briefing request canceled.';
     await tick();
     focusGuard.restore([() => retryButtonEl, () => refreshButtonEl]);
+  }
+
+  async function refreshLiveDigest(
+    options: { silent?: boolean; trigger?: HTMLElement | null } = {},
+  ): Promise<void> {
+    const { silent = false, trigger } = options;
+    if (silent && (refreshingLive || loading || refreshing)) return;
+    if (
+      !silent &&
+      (refreshingLive || trigger?.getAttribute('aria-disabled') === 'true')
+    ) {
+      return;
+    }
+    const focusGuard = createFocusGuard([
+      offlineBannerEl,
+      trigger,
+      () =>
+        offlineRefreshButtonEl ??
+        findElementById('digest-offline-refresh-button'),
+    ]);
+    const targetDays =
+      (!selectedSignature && fallbackWindowNotice?.requestedDays) ||
+      Number(selectedDays) ||
+      DEFAULT_WINDOW_DAYS;
+    const nextQuery: DigestQueryParams = {
+      days: targetDays,
+      category: selectedCategory,
+      feedId: selectedFeedId,
+      signature: selectedSignature,
+    };
+    const refreshSeq = ++refreshLiveSequence;
+    refreshingLive = true;
+    try {
+      const outcome = await loadDigest({ force: false, query: nextQuery });
+      if (outcome === 'aborted') return;
+      await tick();
+      if (usingCachedFallback) {
+        focusGuard.restore([
+          () =>
+            offlineRefreshButtonEl ??
+            findElementById('digest-offline-refresh-button'),
+          () => refreshButtonEl,
+          () => digestHeadingEl,
+        ]);
+      } else if (errorMessage) {
+        focusGuard.restore([
+          () => retryButtonEl,
+          () => refreshButtonEl,
+          () => digestHeadingEl,
+        ]);
+      } else if (snapshotUnavailable) {
+        focusGuard.restore([
+          () => returnToLiveButtonEl,
+          () => refreshButtonEl,
+          () => digestHeadingEl,
+        ]);
+      } else {
+        focusGuard.restore([() => refreshButtonEl, () => digestHeadingEl]);
+      }
+    } finally {
+      if (refreshSeq === refreshLiveSequence) {
+        refreshingLive = false;
+      }
+    }
   }
 
   async function handleRefresh(trigger?: HTMLElement | null) {
@@ -3750,6 +3857,7 @@
   {:else}
     {#if usingCachedFallback}
       <div
+        bind:this={offlineBannerEl}
         data-offline-banner
         class="mb-6 flex flex-col gap-3 rounded-2xl border border-secondary-400/30 bg-secondary-500/10 p-4 text-sm text-surface-100 sm:flex-row sm:items-center sm:justify-between"
         role="status"
@@ -3795,18 +3903,56 @@
                 : ''}
               {retainedArticleCount === 1 ? 'story' : 'stories'} retained offline).
             {/if}
+            {#if !browserOffline}
+              Refresh to load the live briefing.
+            {/if}
           </p>
         </div>
-        {#if usingScopedOfflineFallback}
-          <button
-            type="button"
-            class="btn preset-outlined-surface-300-700 flex-none self-start sm:self-center"
-            onclick={(event) => void clearScope(event.currentTarget)}
-            aria-label="All feeds — reset offline briefing scope"
+        <div
+          class="flex flex-none flex-wrap items-center gap-2 self-start sm:self-center"
+        >
+          {#if usingScopedOfflineFallback}
+            <button
+              type="button"
+              class="btn preset-outlined-surface-300-700 flex-none"
+              onclick={(event) => void clearScope(event.currentTarget)}
+              aria-label="All feeds — reset offline briefing scope"
+            >
+              All feeds
+            </button>
+          {/if}
+          <SpinnerButton
+            id="digest-offline-refresh-button"
+            data-offline-refresh
+            bind:buttonEl={offlineRefreshButtonEl}
+            baseClass="btn preset-tonal inline-flex min-h-11 flex-none items-center justify-center gap-2"
+            busy={refreshingLive}
+            label="Refresh live briefing"
+            busyLabel="Refreshing…"
+            onclick={(event) =>
+              void refreshLiveDigest({ trigger: event.currentTarget })}
           >
-            All feeds
-          </button>
-        {/if}
+            {#snippet icon()}
+              <svg
+                aria-hidden="true"
+                xmlns="http://www.w3.org/2000/svg"
+                width="16"
+                height="16"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              >
+                <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+                <path d="M3 3v5h5" />
+                <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
+                <path d="M16 16h5v5" />
+              </svg>
+            {/snippet}
+          </SpinnerButton>
+        </div>
       </div>
     {/if}
 
