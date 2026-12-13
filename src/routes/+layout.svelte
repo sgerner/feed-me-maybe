@@ -3351,11 +3351,12 @@
             if (wasBlocked) {
               liveStreamNeedsSignIn = false;
               clearSessionExpired();
-              void retryBlockedOfflineMutations(userId, {
-                fetchImpl: offlineBrowserFetch,
-              })
-                .then(() => refreshOfflineStatus(userId))
-                .catch(() => refreshOfflineStatus(userId));
+              void refreshOfflineStatus(userId);
+              window.dispatchEvent(
+                new CustomEvent('feed-me-maybe:replay-outbox', {
+                  detail: { resumeAuth: true, scope: userId },
+                }),
+              );
             }
             if (!isSaveDataEnabled()) {
               shouldScheduleReconnect = false;

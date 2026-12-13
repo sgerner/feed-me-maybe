@@ -830,4 +830,172 @@ describe('+layout.svelte logout resilience in DOM', () => {
       domEnv.container.querySelector('[aria-labelledby="quick-jump-title"]'),
     ).toBeNull();
   });
+
+  it('routes checkSessionAuthLightweight recovery through scoped feed-me-maybe:replay-outbox instead of retryBlockedOfflineMutations and reconciles via onReplay', async () => {
+    const { OFFLINE_SYNC_RECONCILED_EVENT } =
+      await import('#lib/client/triage.ts');
+    const originalEventSource = (globalThis as Record<string, unknown>)
+      .EventSource;
+    const originalFetch = globalThis.fetch;
+
+    class MockEventSource {
+      static instances: MockEventSource[] = [];
+      readonly url: string;
+      onopen: ((event: Event) => void) | null = null;
+      onerror: ((event: Event) => void) | null = null;
+      constructor(url: string) {
+        this.url = url;
+        MockEventSource.instances.push(this);
+      }
+      addEventListener(): void {}
+      close(): void {}
+    }
+
+    let capturedOnReplay:
+      | ((result: {
+          state: 'idle' | 'retrying' | 'blocked';
+          synced: number;
+          retried: number;
+          blocked: number;
+          conflicts: number;
+          remaining: number;
+          rollbackDetected?: boolean;
+          needsSignIn?: boolean;
+          nextAttemptAt: number | null;
+          lastError: string | null;
+        }) => void)
+      | null = null;
+
+    offlineMocks.installOfflineSync.mockImplementation(
+      (_scope?: string, opts?: { onReplay?: typeof capturedOnReplay }) => {
+        capturedOnReplay = opts?.onReplay ?? null;
+        return () => undefined;
+      },
+    );
+
+    const replayWakeEvents: Array<{ resumeAuth?: boolean; scope?: string }> =
+      [];
+    const reconciledScopes: string[] = [];
+    const onReplayWake = (event: Event) => {
+      const detail = (
+        event as CustomEvent<{ resumeAuth?: boolean; scope?: string } | null>
+      ).detail;
+      replayWakeEvents.push(detail ?? {});
+      if (detail?.resumeAuth && detail.scope === 'admin') {
+        capturedOnReplay?.({
+          state: 'idle',
+          synced: 2,
+          retried: 0,
+          blocked: 0,
+          conflicts: 0,
+          remaining: 0,
+          rollbackDetected: false,
+          nextAttemptAt: null,
+          lastError: null,
+        });
+      }
+    };
+    const onReconciled = (event: Event) => {
+      reconciledScopes.push(
+        (event as CustomEvent<{ scope: string }>).detail?.scope ?? '',
+      );
+    };
+
+    let probeStatus = 401;
+    const fetchSpy = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/events') {
+        return new Response(null, { status: probeStatus });
+      }
+      return Response.json({ ok: true });
+    });
+
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      value: 'visible',
+    });
+    (globalThis as Record<string, unknown>).EventSource = MockEventSource;
+    (window as unknown as Record<string, unknown>).EventSource =
+      MockEventSource;
+    globalThis.fetch = fetchSpy as unknown as typeof fetch;
+    window.addEventListener('feed-me-maybe:replay-outbox', onReplayWake);
+    window.addEventListener(OFFLINE_SYNC_RECONCILED_EVENT, onReconciled);
+
+    const realDateNow = Date.now;
+    let fakeNow = realDateNow();
+    vi.spyOn(Date, 'now').mockImplementation(() => fakeNow);
+
+    try {
+      pageState.page.url = new URL('http://localhost/inbox');
+      pageState.page.data = {
+        ...layoutData,
+        snapshotAt: 1_700_000_123_000,
+        sessionId: 'sess-live',
+      };
+
+      const children = createRawSnippet(() => ({
+        render: () => '<section id="inbox-view">Inbox</section>',
+      }));
+
+      mounted = mount(Layout, {
+        target: domEnv.container,
+        props: {
+          data: { ...layoutData },
+          children,
+        },
+      });
+      flushSync();
+      await tick();
+
+      await vi.waitFor(() => {
+        expect(MockEventSource.instances.length).toBeGreaterThan(0);
+        expect(capturedOnReplay).toBeTypeOf('function');
+      });
+
+      // 1. SSE error triggers HEAD /api/events -> 401 marks session auth-blocked.
+      const es = MockEventSource.instances[0]!;
+      es.onerror?.(new Event('error'));
+      await vi.waitFor(() =>
+        expect(fetchSpy).toHaveBeenCalledWith(
+          '/api/events',
+          expect.objectContaining({ method: 'HEAD' }),
+        ),
+      );
+      await tick();
+
+      navMocks.invalidate.mockClear();
+      navMocks.refreshAll.mockClear();
+      offlineMocks.retryBlockedOfflineMutations.mockClear();
+
+      // 2. Session recovers and focus triggers HEAD /api/events -> 204.
+      fakeNow += 1_000;
+      probeStatus = 204;
+      window.dispatchEvent(new Event('focus'));
+
+      await vi.waitFor(() => expect(replayWakeEvents).toHaveLength(1));
+      flushSync();
+      await tick();
+
+      expect(offlineMocks.retryBlockedOfflineMutations).not.toHaveBeenCalled();
+      expect(replayWakeEvents).toEqual([{ resumeAuth: true, scope: 'admin' }]);
+      expect(navMocks.invalidate).toHaveBeenCalledWith('app:reader-counts');
+      expect(navMocks.refreshAll).not.toHaveBeenCalled();
+      expect(reconciledScopes).toEqual(['admin']);
+      expect(
+        getToasts().some(
+          (toast) =>
+            toast.type === 'success' &&
+            toast.message === '2 offline actions synced',
+        ),
+      ).toBe(true);
+    } finally {
+      vi.restoreAllMocks();
+      window.removeEventListener('feed-me-maybe:replay-outbox', onReplayWake);
+      window.removeEventListener(OFFLINE_SYNC_RECONCILED_EVENT, onReconciled);
+      (globalThis as Record<string, unknown>).EventSource = originalEventSource;
+      (window as unknown as Record<string, unknown>).EventSource =
+        originalEventSource;
+      globalThis.fetch = originalFetch;
+    }
+  });
 });
