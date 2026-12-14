@@ -4,6 +4,10 @@ import {
   isEditableTarget,
   isModalTargetOrOpen,
 } from '#lib/utils/shortcut-targets.ts';
+import {
+  isTrackingPixelDimensions,
+  stripTrackingParamsFromUrl,
+} from '#lib/utils/tracking-url.ts';
 
 const ALLOWED_TAGS = new Set<string>([
   'a',
@@ -398,7 +402,7 @@ export function normalizeFragmentHref(
 }
 
 const ALLOWED_ATTRIBUTES: Record<string, Set<string>> = {
-  a: new Set(['href', 'target', 'rel', 'id', 'aria-label']),
+  a: new Set(['href', 'target', 'rel', 'referrerpolicy', 'id', 'aria-label']),
   col: new Set(['span', 'width']),
   colgroup: new Set(['span', 'width']),
   details: new Set(['open']),
@@ -417,6 +421,7 @@ const ALLOWED_ATTRIBUTES: Record<string, Set<string>> = {
     'height',
     'loading',
     'decoding',
+    'referrerpolicy',
   ]),
   li: new Set(['value']),
   ol: new Set(['start', 'reversed', 'type']),
@@ -2035,19 +2040,22 @@ function sanitizeHtmlInternal(
         }
         delete attrs.target;
         delete attrs.rel;
+        delete attrs.referrerpolicy;
       } else {
         const resolvedHref = resolveUrl(rawHref);
         if (
           resolvedHref &&
           hasAllowedScheme(resolvedHref, ['http', 'https', 'mailto', 'tel'])
         ) {
-          attrs.href = resolvedHref;
+          attrs.href = stripTrackingParamsFromUrl(resolvedHref);
           attrs.target = '_blank';
           attrs.rel = 'noopener noreferrer';
+          attrs.referrerpolicy = 'no-referrer';
         } else {
           delete attrs.href;
           delete attrs.target;
           delete attrs.rel;
+          delete attrs.referrerpolicy;
         }
       }
     } else if (tagName === 'img') {
@@ -2074,6 +2082,14 @@ function sanitizeHtmlInternal(
             imgPromotedFromLazyAttr = true;
           }
         }
+      }
+      if (isTrackingPixelDimensions(attrs.width, attrs.height)) {
+        continue;
+      }
+      if (attrs.src || attrs.srcset) {
+        attrs.referrerpolicy = 'no-referrer';
+      } else {
+        delete attrs.referrerpolicy;
       }
     } else if (tagName === 'source') {
       applySanitizedSrcset(attrs, resolveUrl);

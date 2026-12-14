@@ -2296,7 +2296,7 @@ describe('Reddit bidirectional .rss/.json ingestion and publisher crawl integrat
       title: 'Async & Await — "2026" Edition',
       external_url: 'https://blog.rust-lang.example/2026/async-await',
       comments_url:
-        'https://www.reddit.com/r/rust/comments/link101/async_await_2026/',
+        'https://www.reddit.com/r/rust/comments/link101/async_await_2026',
       read: 1,
     });
     expect(subRows[1]).toMatchObject({
@@ -2304,7 +2304,7 @@ describe('Reddit bidirectional .rss/.json ingestion and publisher crawl integrat
       title: 'Weekly Q&A Thread',
       external_url: '',
       comments_url:
-        'https://www.reddit.com/r/rust/comments/self102/weekly_qa_thread/',
+        'https://www.reddit.com/r/rust/comments/self102/weekly_qa_thread',
       read: 1,
     });
 
@@ -2415,7 +2415,7 @@ describe('Reddit bidirectional .rss/.json ingestion and publisher crawl integrat
         url: 'https://www.reddit.com/r/rust/comments/p200/borrowing_lifetimes/com201',
         external_url: '',
         comments_url:
-          'https://www.reddit.com/r/rust/comments/p200/borrowing_lifetimes/',
+          'https://www.reddit.com/r/rust/comments/p200/borrowing_lifetimes',
         title: '/u/carol on Borrowing & Lifetimes',
         read: 1,
         jev_score: 0.91,
@@ -2452,7 +2452,7 @@ describe('Reddit bidirectional .rss/.json ingestion and publisher crawl integrat
       url: 'https://www.reddit.com/r/rust/comments/p200/borrowing_lifetimes/com201',
       external_url: '',
       comments_url:
-        'https://www.reddit.com/r/rust/comments/p200/borrowing_lifetimes/',
+        'https://www.reddit.com/r/rust/comments/p200/borrowing_lifetimes',
     });
   });
 
@@ -2735,7 +2735,7 @@ describe('Reddit bidirectional .rss/.json ingestion and publisher crawl integrat
     expect(threadRows[0]?.summary).toContain('First top comment.');
     expect(threadRows[0]?.summary.length).toBeLessThanOrEqual(500);
     expect(threadRows[0]?.comments_url).toBe(
-      'https://www.reddit.com/r/rust/comments/th900/thread_title/',
+      'https://www.reddit.com/r/rust/comments/th900/thread_title',
     );
   });
 
@@ -2805,12 +2805,12 @@ describe('Reddit bidirectional .rss/.json ingestion and publisher crawl integrat
       'https://blog.rust-lang.example/2026/async-await',
     );
     expect(linkArticle.comments_url).toBe(
-      'https://www.reddit.com/r/rust/comments/link101/async_await_2026/',
+      'https://www.reddit.com/r/rust/comments/link101/async_await_2026',
     );
     expect(linkArticle.body_origin).toBe('summary');
     expect(selfArticle.external_url).toBe('');
     expect(selfArticle.comments_url).toBe(
-      'https://www.reddit.com/r/rust/comments/self102/weekly_qa_thread/',
+      'https://www.reddit.com/r/rust/comments/self102/weekly_qa_thread',
     );
     expect(selfArticle.body_origin).toBe('full');
 

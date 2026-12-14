@@ -1308,7 +1308,7 @@ describe('Feed Fetcher', () => {
       url: 'https://example.com/posts/1',
       externalUrl: 'https://upstream.example/story',
       summary:
-        '<p>Body <a href="https://example.com/posts/sub/ref" target="_blank" rel="noopener noreferrer">ref</a></p>',
+        '<p>Body <a href="https://example.com/posts/sub/ref" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">ref</a></p>',
     });
   });
 

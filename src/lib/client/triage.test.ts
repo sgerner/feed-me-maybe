@@ -285,6 +285,29 @@ describe('shared client triage helper', () => {
     expect(mocks.addToast).toHaveBeenCalledWith('Link copied', 'success');
   });
 
+  it('strips tracking parameters before sharing or copying legacy article links', async () => {
+    const trackedUrl =
+      'https://example.com/post?utm_source=rss&fbclid=fb1&gclid=g1&dclid=d1&msclkid=m1&mc_cid=c1&mc_eid=e1&ref=main&id=42#top';
+    const expectedCleanUrl = 'https://example.com/post?ref=main&id=42#top';
+
+    const share = vi.fn(async () => undefined);
+    vi.stubGlobal('navigator', { onLine: true, share });
+    await shareArticleLink({ title: 'Tracked Post', url: trackedUrl });
+    expect(share).toHaveBeenCalledWith({
+      title: 'Tracked Post',
+      url: expectedCleanUrl,
+    });
+
+    const writeText = vi.fn(async () => undefined);
+    vi.stubGlobal('navigator', { onLine: true, clipboard: { writeText } });
+    await shareArticleLink(
+      { title: 'Tracked Post', url: trackedUrl },
+      'Link copied',
+    );
+    expect(writeText).toHaveBeenCalledWith(expectedCleanUrl);
+    expect(mocks.addToast).toHaveBeenCalledWith('Link copied', 'success');
+  });
+
   it('tracks in-flight online saves until cache updates finish and clears protection on undo', async () => {
     let resolveFetch!: (response: Response) => void;
     mocks.fetchWithCsrf

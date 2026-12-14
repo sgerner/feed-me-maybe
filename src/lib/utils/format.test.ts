@@ -50,7 +50,7 @@ describe('formatContent', () => {
 
     expect(html).toContain('<strong>bold</strong>');
     expect(html).toContain(
-      '<a href="https://example.com" target="_blank" rel="noopener noreferrer">link</a>',
+      '<a href="https://example.com" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">link</a>',
     );
   });
 
@@ -84,11 +84,11 @@ describe('formatContent', () => {
       );
       expect(first).not.toContain('href="#user-content-intro" target="_blank"');
       expect(first).toContain(
-        '<a href="https://www.reddit.com/r/sveltejs" title="Subreddit" target="_blank" rel="noopener noreferrer">Reddit</a>',
+        '<a href="https://www.reddit.com/r/sveltejs" title="Subreddit" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">Reddit</a>',
       );
       expect(first).toContain('<br />');
       expect(second).toContain(
-        '<a href="https://example.org/docs" target="_blank" rel="noopener noreferrer">https://example.org/docs</a>',
+        '<a href="https://example.org/docs" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">https://example.org/docs</a>',
       );
       expect(second).toContain('<code>inline</code>');
       expect(second).toContain('<strong>markdown</strong>');
@@ -125,7 +125,7 @@ describe('formatContent', () => {
     );
 
     expect(html).toBe(
-      '<p><a href="https://example.com" target="_blank" rel="noopener noreferrer">example</a></p>',
+      '<p><a href="https://example.com" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">example</a></p>',
     );
     expect(decodeHtmlEntities('Plain ASCII without ampersands')).toBe(
       'Plain ASCII without ampersands',
@@ -156,10 +156,10 @@ describe('formatContent', () => {
     expect(html).toContain('aria-label="Revenue chart"');
     expect(html).toContain('aria-label="https://example.com/raw"');
     expect(html).toContain(
-      '<a href="https://example.com/chart" target="_blank" rel="noopener noreferrer" aria-label="Revenue chart" data-image-link="true">',
+      '<a href="https://example.com/chart" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer" aria-label="Revenue chart" data-image-link="true">',
     );
     expect(html).toContain(
-      '<a href="https://example.com/raw" target="_blank" rel="noopener noreferrer" aria-label="https://example.com/raw" data-image-link="true">',
+      '<a href="https://example.com/raw" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer" aria-label="https://example.com/raw" data-image-link="true">',
     );
   });
 
@@ -216,25 +216,25 @@ describe('formatContent', () => {
 
     expect(once).toBe(twice);
     expect(once).toContain(
-      '<a href="https://example.com/full.jpg" aria-label="Author label" target="_blank" rel="noopener noreferrer" data-image-link="true">',
+      '<a href="https://example.com/full.jpg" aria-label="Author label" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer" data-image-link="true">',
     );
     expect(once).not.toContain(
-      'href="https://example.com/article" target="_blank" rel="noopener noreferrer" data-image-link',
+      'href="https://example.com/article" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer" data-image-link',
     );
     expect(once).not.toContain(
       'href="#user-content-section-1" aria-label="Jump" data-image-link',
     );
     expect(once).not.toContain(
-      'mailto:test@example.com" target="_blank" rel="noopener noreferrer" aria-label="Email" data-image-link',
+      'mailto:test@example.com" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer" aria-label="Email" data-image-link',
     );
     expect(once).not.toContain(
-      'href="https://example.com/broken" target="_blank" rel="noopener noreferrer" aria-label="Broken" data-image-link',
+      'href="https://example.com/broken" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer" aria-label="Broken" data-image-link',
     );
     expect(once).toContain(
-      '<a id="user-content-fig-1"><img src="https://example.com/img/fig-1.png" alt="Figure 1" /></a>',
+      '<a id="user-content-fig-1"><img src="https://example.com/img/fig-1.png" alt="Figure 1" referrerpolicy="no-referrer" /></a>',
     );
     expect(once).toContain(
-      '<a href="https://example.com/text" target="_blank" rel="noopener noreferrer">Plain link</a>',
+      '<a href="https://example.com/text" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">Plain link</a>',
     );
   });
 
@@ -284,7 +284,7 @@ describe('formatContent', () => {
     expect(md).toContain('<a href="#user-content-fn-2">note</a>');
     expect(md).not.toContain('href="#user-content-fn-2" target="_blank"');
     expect(md).toContain(
-      '<a href="mailto:a@b.co" target="_blank" rel="noopener noreferrer">ext</a>',
+      '<a href="mailto:a@b.co" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">ext</a>',
     );
 
     const strippedFootnotes =
@@ -712,7 +712,7 @@ describe('formatContent', () => {
     expect(html).toContain('<div id="user-content-main-content">a</div>');
     expect(html).toContain('<p id="user-content-app-sidebar">b</p>');
     expect(html).toContain(
-      '<a id="user-content-location" href="https://example.com" target="_blank" rel="noopener noreferrer">c</a>',
+      '<a id="user-content-location" href="https://example.com" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">c</a>',
     );
     expect(html).toContain('<span id="user-content-document">d</span>');
     expect(html).toContain('<p>e</p>');
@@ -838,16 +838,16 @@ describe('formatContent', () => {
     expect(html).toContain('<a href="#user-content-fnref2">↩</a>');
     expect(html).not.toContain('href="#user-content-fn2" target="_blank"');
     expect(html).toContain(
-      '<a href="https://publisher.example.com/essays/other#fn2" target="_blank" rel="noopener noreferrer">other path</a>',
+      '<a href="https://publisher.example.com/essays/other#fn2" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">other path</a>',
     );
     expect(html).toContain(
-      '<a href="https://publisher.example.com/essays/deep-dive?view=print#fn2" target="_blank" rel="noopener noreferrer">other query</a>',
+      '<a href="https://publisher.example.com/essays/deep-dive?view=print#fn2" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">other query</a>',
     );
     expect(html).toContain(
-      '<a href="https://elsewhere.example.org/essays/deep-dive#fn2" target="_blank" rel="noopener noreferrer">other origin</a>',
+      '<a href="https://elsewhere.example.org/essays/deep-dive#fn2" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">other origin</a>',
     );
     expect(html).toContain(
-      '<a href="https://publisher.example.com/essays/deep-dive" target="_blank" rel="noopener noreferrer">canonical self</a>',
+      '<a href="https://publisher.example.com/essays/deep-dive" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">canonical self</a>',
     );
 
     const md = formatContent(
@@ -857,7 +857,7 @@ describe('formatContent', () => {
     expect(md).toContain('<a href="#user-content-fn2">fn2</a>');
     expect(md).toContain('<a href="#user-content-fn3">fn3</a>');
     expect(md).toContain(
-      '<a href="https://publisher.example.com/essays/other#fn2" target="_blank" rel="noopener noreferrer">other</a>',
+      '<a href="https://publisher.example.com/essays/other#fn2" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">other</a>',
     );
   });
 
@@ -960,7 +960,7 @@ describe('formatContent', () => {
     );
     expect(rendered).toContain('<a href="#user-content-fn4">[4]</a>');
     expect(rendered).toContain(
-      '<a href="https://publisher.example.com/essays%2Fdeep-dive#fn4" target="_blank" rel="noopener noreferrer">encoded</a>',
+      '<a href="https://publisher.example.com/essays%2Fdeep-dive#fn4" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">encoded</a>',
     );
   });
 
@@ -1008,7 +1008,7 @@ describe('formatContent', () => {
     );
 
     expect(html).toBe(
-      '<p><a href="https://first.example/path?a=1&amp;b=2&amp;amp;c=3" title="2 &gt; 1" target="_blank" rel="noopener noreferrer">Compare</a></p>',
+      '<p><a href="https://first.example/path?a=1&amp;b=2&amp;amp;c=3" title="2 &gt; 1" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">Compare</a></p>',
     );
 
     expect(escapeHtmlAttribute('a & "b" <c>')).toBe(
@@ -1073,7 +1073,7 @@ describe('formatContent', () => {
     expect(sanitized).not.toContain('<span>');
     expect(sanitized).not.toContain('</span>');
     expect(sanitized).toContain(
-      'Kept text<br /><img src="https://example.com/inner.png" alt="Inner" />',
+      'Kept text<br /><img src="https://example.com/inner.png" alt="Inner" referrerpolicy="no-referrer" />',
     );
     expect(sanitized).toContain('<p>After deep tree</p>');
   });
@@ -1688,7 +1688,7 @@ describe('shared HTML scanner and entity helpers', () => {
         '<figure>' +
         '<picture>' +
         '<source srcset="https://publisher.example.com/media/diagram-800.avif 800w, https://publisher.example.com/media/diagram-1600.avif 1600w" sizes="100vw" type="image/avif" />' +
-        '<img src="https://publisher.example.com/media/diagram-fallback.jpg" alt="Architecture diagram" loading="lazy" />' +
+        '<img src="https://publisher.example.com/media/diagram-fallback.jpg" alt="Architecture diagram" loading="lazy" referrerpolicy="no-referrer" />' +
         '</picture>' +
         '<figcaption>Figure 1: Memory layout across NUMA nodes.</figcaption>' +
         '</figure>',
@@ -1705,14 +1705,14 @@ describe('shared HTML scanner and entity helpers', () => {
 
     const sanitizedFollowing = sanitizeHtml(followingAndEscapedHtml, baseUrl);
     expect(sanitizedFollowing).toContain(
-      '<img src="https://publisher.example.com/media/lead-hero.avif" alt="Lead AVIF" />',
+      '<img src="https://publisher.example.com/media/lead-hero.avif" alt="Lead AVIF" referrerpolicy="no-referrer" />',
     );
     expect(sanitizedFollowing).not.toContain('1x1-spacer.gif');
     expect(sanitizedFollowing).toContain(
-      '<figure><a href="https://publisher.example.com/media/full-chart.avif" target="_blank" rel="noopener noreferrer" aria-label="Throughput chart" data-image-link="true"><img src="https://publisher.example.com/media/chart.avif" alt="Throughput chart" /></a><figcaption>Throughput in <em>ops/sec</em>.</figcaption></figure>',
+      '<figure><a href="https://publisher.example.com/media/full-chart.avif" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer" aria-label="Throughput chart" data-image-link="true"><img src="https://publisher.example.com/media/chart.avif" alt="Throughput chart" referrerpolicy="no-referrer" /></a><figcaption>Throughput in <em>ops/sec</em>.</figcaption></figure>',
     );
     expect(sanitizedFollowing).toContain(
-      '<img alt="Gallery" src="https://publisher.example.com/media/gallery-photo.avif" srcset="https://publisher.example.com/media/gallery-photo-640.avif 640w, https://publisher.example.com/media/gallery-photo-1280.avif 1280w" sizes="(max-width: 768px) 100vw, 768px" />',
+      '<img alt="Gallery" src="https://publisher.example.com/media/gallery-photo.avif" srcset="https://publisher.example.com/media/gallery-photo-640.avif 640w, https://publisher.example.com/media/gallery-photo-1280.avif 1280w" sizes="(max-width: 768px) 100vw, 768px" referrerpolicy="no-referrer" />',
     );
 
     // 3. Non-media <noscript> text, links, scripts, and unsafe image URLs are dropped cleanly
@@ -1725,7 +1725,7 @@ describe('shared HTML scanner and entity helpers', () => {
 
     const sanitizedMixed = sanitizeHtml(nonMediaAndUnsafeNoscript, baseUrl);
     expect(sanitizedMixed).toBe(
-      '<p>Article body.</p><img src="https://publisher.example.com/media/static-map.avif" alt="Static map" />',
+      '<p>Article body.</p><img src="https://publisher.example.com/media/static-map.avif" alt="Static map" referrerpolicy="no-referrer" />',
     );
     expect(sanitizedMixed).not.toMatch(
       /enable JavaScript|disabled in your browser|alert|iframe|evil\.example/i,
@@ -1739,5 +1739,72 @@ describe('shared HTML scanner and entity helpers', () => {
     const elapsedMs = performance.now() - start;
     expect(unclosedNoscript).toBe('<p>Kept intro</p>');
     expect(elapsedMs).toBeLessThan(50);
+  });
+
+  it('strips outbound tracking parameters, drops 1x1/0x0 pixel images, and emits referrerpolicy="no-referrer" on external links and images', () => {
+    const baseUrl = 'https://publisher.example.com/posts/privacy';
+    const html = sanitizeHtml(
+      [
+        '<p><a href="https://example.org/story?utm_source=rss&utm_medium=feed&UTM_CAMPAIGN=spring&fbclid=fb1&gclid=g1&dclid=d1&msclkid=m1&mc_cid=c1&mc_eid=e1&id=123&ref=main&source=docs#top" referrerpolicy="unsafe-url">Tracked link</a></p>',
+        '<p><a href="/posts/privacy?utm_source=rss#fn1" referrerpolicy="unsafe-url">Same-doc footnote</a></p>',
+        '<p><a href="mailto:reader@example.org">Email</a></p>',
+        '<img src="https://tracker.example.net/pixel-1.gif" width="1" height="1" alt="" />',
+        '<img src="https://tracker.example.net/pixel-1px.gif" width="1px" height="1px" />',
+        '<img src="https://tracker.example.net/pixel-0.gif" width="0" height="0" />',
+        '<img src="https://tracker.example.net/pixel-0px.gif" width="0px" height="0px" />',
+        '<img src="https://cdn.example.net/photo.jpg" width="800" height="600" alt="Photo" referrerpolicy="unsafe-url" />',
+        '<img src="https://cdn.example.net/nodims.jpg" alt="No dims" />',
+        '<img src="https://cdn.example.net/thin.jpg" width="1" height="200" alt="Divider" />',
+        '<img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" data-src="https://cdn.example.net/lazy-real.jpg" alt="Lazy real" />',
+      ].join(''),
+      baseUrl,
+    );
+
+    // Tracking params stripped, functional params & hash preserved
+    expect(html).toContain(
+      '<a href="https://example.org/story?id=123&amp;ref=main&amp;source=docs#top" referrerpolicy="no-referrer" target="_blank" rel="noopener noreferrer">Tracked link</a>',
+    );
+    for (const param of [
+      'utm_source',
+      'utm_medium',
+      'UTM_CAMPAIGN',
+      'fbclid',
+      'gclid',
+      'dclid',
+      'msclkid',
+      'mc_cid',
+      'mc_eid',
+    ]) {
+      expect(html).not.toContain(param);
+    }
+
+    // Same-document fragment link preserved without target/rel/referrerpolicy
+    expect(html).toContain('<a href="#user-content-fn1">Same-doc footnote</a>');
+
+    // mailto link preserved with referrerpolicy="no-referrer"
+    expect(html).toContain(
+      '<a href="mailto:reader@example.org" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">Email</a>',
+    );
+
+    // 1x1 and 0x0 pixel images dropped (including 1px and 0px forms)
+    expect(html).not.toContain('pixel-1.gif');
+    expect(html).not.toContain('pixel-1px.gif');
+    expect(html).not.toContain('pixel-0.gif');
+    expect(html).not.toContain('pixel-0px.gif');
+
+    // Normal images, images without explicit dimensions, non-pixel 1x200, and lazy-promoted images kept with referrerpolicy="no-referrer"
+    expect(html).toContain(
+      '<img src="https://cdn.example.net/photo.jpg" width="800" height="600" alt="Photo" referrerpolicy="no-referrer" />',
+    );
+    expect(html).toContain(
+      '<img src="https://cdn.example.net/nodims.jpg" alt="No dims" referrerpolicy="no-referrer" />',
+    );
+    expect(html).toContain(
+      '<img src="https://cdn.example.net/thin.jpg" width="1" height="200" alt="Divider" referrerpolicy="no-referrer" />',
+    );
+    expect(html).toContain(
+      '<img src="https://cdn.example.net/lazy-real.jpg" alt="Lazy real" referrerpolicy="no-referrer" />',
+    );
+    expect(html).not.toContain('unsafe-url');
   });
 });

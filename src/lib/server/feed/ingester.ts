@@ -2602,23 +2602,33 @@ export function commitFetchedFeedResult(options: {
           needsUpdate = true;
         }
 
+        const normalizedExternalUrl = item.externalUrl
+          ? normalizeArticleUrl(item.externalUrl)
+          : '';
         if (
           supportsExternalUrl &&
-          item.externalUrl &&
+          normalizedExternalUrl &&
           (!existing.external_url ||
             (isPopulatedGuidMatch &&
-              item.externalUrl !== existing.external_url))
+              normalizedExternalUrl !== existing.external_url))
         ) {
           articleUpdates.push('external_url = ?');
-          params.push(item.externalUrl);
-          existing.external_url = item.externalUrl;
+          params.push(normalizedExternalUrl);
+          existing.external_url = normalizedExternalUrl;
           needsUpdate = true;
         }
 
-        if (supportsCommentsUrl && !existing.comments_url && item.commentsUrl) {
+        const normalizedCommentsUrl = item.commentsUrl
+          ? normalizeArticleUrl(item.commentsUrl)
+          : '';
+        if (
+          supportsCommentsUrl &&
+          !existing.comments_url &&
+          normalizedCommentsUrl
+        ) {
           articleUpdates.push('comments_url = ?');
-          params.push(item.commentsUrl);
-          existing.comments_url = item.commentsUrl;
+          params.push(normalizedCommentsUrl);
+          existing.comments_url = normalizedCommentsUrl;
           needsUpdate = true;
         }
 
@@ -3173,6 +3183,12 @@ export function commitFetchedFeedResult(options: {
           ? item.author.slice(0, MAX_AUTHOR_LENGTH)
           : '';
         const normalizedArticleLanguage = normalizeBcp47Tag(item.language);
+        const normalizedExternalUrl = item.externalUrl
+          ? normalizeArticleUrl(item.externalUrl)
+          : '';
+        const normalizedCommentsUrl = item.commentsUrl
+          ? normalizeArticleUrl(item.commentsUrl)
+          : '';
 
         pendingInsertRows.push([
           articleId,
@@ -3186,8 +3202,8 @@ export function commitFetchedFeedResult(options: {
           ...(supportsFeedContent ? [sanitizedContent] : []),
           ...(supportsBodyOrigin ? [bodyOrigin] : []),
           item.imageUrl || '',
-          ...(supportsExternalUrl ? [item.externalUrl || ''] : []),
-          ...(supportsCommentsUrl ? [item.commentsUrl || ''] : []),
+          ...(supportsExternalUrl ? [normalizedExternalUrl] : []),
+          ...(supportsCommentsUrl ? [normalizedCommentsUrl] : []),
           ...(supportsArticleLanguage ? [normalizedArticleLanguage] : []),
           JSON.stringify(item.categories),
           storedPublishedAt,
@@ -3207,7 +3223,7 @@ export function commitFetchedFeedResult(options: {
             hasArticleAnalysisText(sanitizedSummary, sanitizedContent),
           shouldCrawl:
             queueFullTextCrawl &&
-            Boolean((item.externalUrl || normalizedUrl).trim()) &&
+            Boolean((normalizedExternalUrl || normalizedUrl).trim()) &&
             shouldCrawlArticleBody(
               bodyOrigin,
               crawlSettings.cssSelector,
@@ -3236,9 +3252,9 @@ export function commitFetchedFeedResult(options: {
           categories: item.categories.length
             ? JSON.stringify(item.categories)
             : '[]',
-          external_url: item.externalUrl || null,
+          external_url: normalizedExternalUrl || null,
           body_origin: bodyOrigin,
-          comments_url: item.commentsUrl || null,
+          comments_url: normalizedCommentsUrl || null,
           language: normalizedArticleLanguage,
         };
         existingById.set(articleId, inserted);

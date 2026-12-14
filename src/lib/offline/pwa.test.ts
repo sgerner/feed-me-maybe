@@ -398,7 +398,14 @@ describe('offline PWA contract', () => {
       content: [
         '<h2 id="heading">Clobber Attempt</h2>',
         '<h2>Benchmarks</h2>',
-        '<p>Claim <sup id="fnref1"><a id="cite-1" href="/essays/deep-dive#fn1">[1]</a></sup> and <a id="cite-2" href="http://www.publisher.example.com/essays/deep-dive/?utm_source=rss#fn2">[2]</a> and <a id="ext-link" href="https://other.example.org/ref#fn1">ext</a> and <a id="encoded-slash-link" href="https://publisher.example.com/essays%2Fdeep-dive#fn1">encoded slash</a>.</p>',
+        '<p>Claim <sup id="fnref1"><a id="cite-1" href="/essays/deep-dive#fn1">[1]</a></sup> and <a id="cite-2" href="http://www.publisher.example.com/essays/deep-dive/?utm_source=rss#fn2">[2]</a> and <a id="ext-link" href="https://other.example.org/ref#fn1">ext</a> and <a id="encoded-slash-link" href="https://publisher.example.com/essays%2Fdeep-dive#fn1">encoded slash</a> and <a id="tracked-link" href="https://other.example.org/story?utm_source=rss&utm_medium=feed&fbclid=fb1&gclid=g1&dclid=d1&msclkid=m1&mc_cid=c1&mc_eid=e1&id=123&ref=main&source=docs#top">tracked</a>.</p>',
+        '<img id="px-1" src="https://tracker.example.net/p1.gif" width="1" height="1" alt="" />',
+        '<img id="px-1px" src="https://tracker.example.net/p1px.gif" width="1px" height="1px" alt="" />',
+        '<img id="px-0" src="https://tracker.example.net/p0.gif" width="0" height="0" alt="" />',
+        '<img id="px-0px" src="https://tracker.example.net/p0px.gif" width="0px" height="0px" alt="" />',
+        '<img id="normal-img" src="https://cdn.example.net/photo.jpg" width="640" height="480" alt="Photo" />',
+        '<img id="nodims-img" src="https://cdn.example.net/nodims.jpg" alt="No dims" />',
+        '<img id="lazy-img" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" data-src="https://cdn.example.net/lazy.jpg" alt="Lazy" />',
         '<details><summary>Notes</summary><ol><li id="fn1">Note 1 <a id="back-1" href="#fnref1">↩</a></li><li id="fn2">Note 2</li></ol></details>',
       ].join(''),
     };
@@ -524,18 +531,57 @@ describe('offline PWA contract', () => {
     const encodedSlashLink = body.querySelector(
       '#user-content-encoded-slash-link',
     )!;
+    const trackedLink = body.querySelector('#user-content-tracked-link')!;
     expect(cite1.getAttribute('href')).toBe('#user-content-fn1');
     expect(cite1.getAttribute('target')).toBeNull();
+    expect(cite1.getAttribute('referrerpolicy')).toBeNull();
     expect(cite2.getAttribute('href')).toBe('#user-content-fn2');
     expect(cite2.getAttribute('target')).toBeNull();
+    expect(cite2.getAttribute('referrerpolicy')).toBeNull();
     expect(extLink.getAttribute('href')).toBe(
       'https://other.example.org/ref#fn1',
     );
     expect(extLink.getAttribute('target')).toBe('_blank');
+    expect(extLink.getAttribute('referrerpolicy')).toBe('no-referrer');
     expect(encodedSlashLink.getAttribute('href')).toBe(
       'https://publisher.example.com/essays%2Fdeep-dive#fn1',
     );
     expect(encodedSlashLink.getAttribute('target')).toBe('_blank');
+    expect(encodedSlashLink.getAttribute('referrerpolicy')).toBe('no-referrer');
+    expect(trackedLink.getAttribute('href')).toBe(
+      'https://other.example.org/story?id=123&ref=main&source=docs#top',
+    );
+    expect(trackedLink.getAttribute('referrerpolicy')).toBe('no-referrer');
+
+    // 1x1 and 0x0 tracking pixels dropped; normal and lazy-promoted images kept with referrerpolicy="no-referrer"
+    expect(body.querySelector('#user-content-px-1')).toBeNull();
+    expect(body.querySelector('#user-content-px-1px')).toBeNull();
+    expect(body.querySelector('#user-content-px-0')).toBeNull();
+    expect(body.querySelector('#user-content-px-0px')).toBeNull();
+    expect(
+      body.querySelector('#user-content-normal-img')?.getAttribute('src'),
+    ).toBe('https://cdn.example.net/photo.jpg');
+    expect(
+      body
+        .querySelector('#user-content-normal-img')
+        ?.getAttribute('referrerpolicy'),
+    ).toBe('no-referrer');
+    expect(
+      body.querySelector('#user-content-nodims-img')?.getAttribute('src'),
+    ).toBe('https://cdn.example.net/nodims.jpg');
+    expect(
+      body
+        .querySelector('#user-content-nodims-img')
+        ?.getAttribute('referrerpolicy'),
+    ).toBe('no-referrer');
+    expect(
+      body.querySelector('#user-content-lazy-img')?.getAttribute('src'),
+    ).toBe('https://cdn.example.net/lazy.jpg');
+    expect(
+      body
+        .querySelector('#user-content-lazy-img')
+        ?.getAttribute('referrerpolicy'),
+    ).toBe('no-referrer');
 
     // Initial #benchmarks hash scrolled on render
     expect(scrolledTargets).toContain('user-content-benchmarks');

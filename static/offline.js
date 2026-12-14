@@ -2826,6 +2826,65 @@
   const TRACKING_SEARCH_PARAM_RE =
     /^(?:utm_|fbclid$|gclid$|mc_cid$|mc_eid$|ref$|rss$|feed$|source$)/i;
 
+  const OUTBOUND_TRACKING_PARAM_RE =
+    /^(?:utm_|fbclid$|gclid$|dclid$|msclkid$|mc_cid$|mc_eid$)/i;
+
+  const TRACKING_PIXEL_DIMENSION_RE = /^\s*(0|1)\s*(?:px)?\s*$/i;
+
+  /**
+   * @param {string} value
+   * @returns {string}
+   */
+  function stripTrackingParamsFromUrl(value) {
+    if (!value) return value;
+    try {
+      const url = new URL(value);
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+        return value;
+      }
+      /** @type {string[]} */
+      const keysToDelete = [];
+      for (const key of url.searchParams.keys()) {
+        if (OUTBOUND_TRACKING_PARAM_RE.test(key)) {
+          keysToDelete.push(key);
+        }
+      }
+      if (keysToDelete.length === 0) {
+        return value;
+      }
+      for (const key of keysToDelete) {
+        url.searchParams.delete(key);
+      }
+      return url.href;
+    } catch {
+      return value;
+    }
+  }
+
+  /**
+   * @param {string | null | undefined} value
+   * @returns {number | null}
+   */
+  function parseTrackingPixelDimension(value) {
+    if (typeof value !== 'string') return null;
+    const match = TRACKING_PIXEL_DIMENSION_RE.exec(value);
+    return match ? Number(match[1]) : null;
+  }
+
+  /**
+   * @param {string | null | undefined} width
+   * @param {string | null | undefined} height
+   * @returns {boolean}
+   */
+  function isTrackingPixelDimensions(width, height) {
+    const parsedWidth = parseTrackingPixelDimension(width);
+    const parsedHeight = parseTrackingPixelDimension(height);
+    return (
+      (parsedWidth === 0 && parsedHeight === 0) ||
+      (parsedWidth === 1 && parsedHeight === 1)
+    );
+  }
+
   /**
    * @param {string} hostname
    * @returns {string}
@@ -3269,9 +3328,10 @@
       } else {
         const safeHref = resolveSafeLinkUrl(rawHref, baseUrl);
         if (safeHref) {
-          container.setAttribute('href', safeHref);
+          container.setAttribute('href', stripTrackingParamsFromUrl(safeHref));
           container.setAttribute('target', '_blank');
           container.setAttribute('rel', 'noopener noreferrer');
+          container.setAttribute('referrerpolicy', 'no-referrer');
         }
       }
     } else if (tag === 'IMG' && container instanceof HTMLElement) {
@@ -3287,6 +3347,14 @@
         baseUrl,
       );
       if (!safeSrc && !safeSrcset) return null;
+      if (
+        isTrackingPixelDimensions(
+          container.getAttribute('width'),
+          container.getAttribute('height'),
+        )
+      ) {
+        return null;
+      }
       if (safeSrc) container.setAttribute('src', safeSrc);
       if (safeSrcset) container.setAttribute('srcset', safeSrcset);
       if (!container.hasAttribute('alt')) {
@@ -3295,6 +3363,7 @@
       if (!container.hasAttribute('loading')) {
         container.setAttribute('loading', 'lazy');
       }
+      container.setAttribute('referrerpolicy', 'no-referrer');
     } else if (tag === 'SOURCE' && container instanceof HTMLElement) {
       const safeSrcset = resolveSafeSrcset(
         node.getAttribute('srcset') || node.getAttribute('data-srcset'),

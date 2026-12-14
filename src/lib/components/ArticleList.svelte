@@ -4720,6 +4720,7 @@
                     href={discussionHref}
                     target="_blank"
                     rel="noopener noreferrer"
+                    referrerpolicy="no-referrer"
                     data-card-action
                     class="card-action-btn card-action-desktop no-underline"
                     aria-label="Discuss {article.title}"
@@ -4988,6 +4989,7 @@
                         href={discussionHref}
                         target="_blank"
                         rel="noopener noreferrer"
+                        referrerpolicy="no-referrer"
                         class="article-menu-item no-underline"
                         aria-label="Open discussion for {article.title}"
                         onclick={(e) => {

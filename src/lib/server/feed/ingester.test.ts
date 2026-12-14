@@ -3682,7 +3682,7 @@ describe('feed ingester identity and duplicate handling', () => {
       url: 'https://www.reddit.com/r/programming/comments/fresh1/fresh_story',
       external_url: 'https://publisher.example/fresh-story',
       comments_url:
-        'https://www.reddit.com/r/programming/comments/fresh1/fresh_story/',
+        'https://www.reddit.com/r/programming/comments/fresh1/fresh_story',
     });
 
     // Re-commit with extracted externalUrl and commentsUrl backfills the older row
@@ -3727,7 +3727,98 @@ describe('feed ingester identity and duplicate handling', () => {
       url: 'https://www.reddit.com/r/programming/comments/backfill1/link_story',
       external_url: 'https://publisher.example/link-story',
       comments_url:
-        'https://www.reddit.com/r/programming/comments/backfill1/link_story/',
+        'https://www.reddit.com/r/programming/comments/backfill1/link_story',
+    });
+  });
+
+  it('strips tracking parameters from external_url and comments_url on both article insert and update', async () => {
+    const { commitFetchedFeedResult } = await import('./ingester');
+    const db = testDb.db;
+    const now = Date.now();
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES (?, ?, ?, 1, ?, ?)`,
+    ).run(
+      'feed-tracking-urls',
+      'https://aggregator.example/rss',
+      'Aggregator',
+      now,
+      now,
+    );
+
+    const first = commitFetchedFeedResult({
+      feedId: 'feed-tracking-urls',
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: 'track-insert-1',
+            url: 'https://aggregator.example/item/1?utm_source=rss&id=1',
+            externalUrl:
+              'https://publisher.example/story?utm_source=hn&fbclid=fb1&gclid=g1&dclid=d1&msclkid=m1&mc_cid=c1&mc_eid=e1&ref=frontpage',
+            commentsUrl:
+              'https://aggregator.example/item/1/comments?utm_medium=feed&gclid=g2&sort=top',
+            title: 'Tracked Insert',
+            summary: 'Summary',
+            categories: [],
+          },
+          {
+            guid: 'track-update-1',
+            url: 'https://aggregator.example/item/2',
+            title: 'Tracked Update',
+            summary: 'Summary',
+            categories: [],
+          },
+        ],
+      },
+    });
+    expect(first.articlesNew).toBe(2);
+
+    const insertedRow = db
+      .prepare(
+        'SELECT url, external_url, comments_url FROM articles WHERE guid = ?',
+      )
+      .get('track-insert-1') as {
+      url: string;
+      external_url: string;
+      comments_url: string;
+    };
+    expect(insertedRow).toEqual({
+      url: 'https://aggregator.example/item/1?id=1',
+      external_url: 'https://publisher.example/story?ref=frontpage',
+      comments_url: 'https://aggregator.example/item/1/comments?sort=top',
+    });
+
+    const second = commitFetchedFeedResult({
+      feedId: 'feed-tracking-urls',
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: 'track-update-1',
+            url: 'https://aggregator.example/item/2',
+            externalUrl:
+              'https://publisher.example/updated?utm_campaign=launch&msclkid=ms1&source=blog',
+            commentsUrl:
+              'https://aggregator.example/item/2/comments?utm_source=rss&fbclid=fb2&tab=new',
+            title: 'Tracked Update',
+            summary: 'Summary',
+            categories: [],
+          },
+        ],
+      },
+    });
+    expect(second.articlesNew).toBe(0);
+
+    const updatedRow = db
+      .prepare('SELECT external_url, comments_url FROM articles WHERE guid = ?')
+      .get('track-update-1') as {
+      external_url: string;
+      comments_url: string;
+    };
+    expect(updatedRow).toEqual({
+      external_url: 'https://publisher.example/updated?source=blog',
+      comments_url: 'https://aggregator.example/item/2/comments?tab=new',
     });
   });
 
@@ -4189,7 +4280,7 @@ describe('feed ingester identity and duplicate handling', () => {
       summary: canonicalContent,
       content: canonicalContent,
       categories: '["r/rust","Q&A"]',
-      comments_url: 'https://www.reddit.com/r/rust/comments/self1/types/',
+      comments_url: 'https://www.reddit.com/r/rust/comments/self1/types',
       saved: 1,
       read: 1,
     });
@@ -4203,7 +4294,7 @@ describe('feed ingester identity and duplicate handling', () => {
       guid: 't3_link1',
       title: 'Release & Notes',
       summary: 'Edited link summary',
-      comments_url: 'https://www.reddit.com/r/rust/comments/link1/news/',
+      comments_url: 'https://www.reddit.com/r/rust/comments/link1/news',
       hidden: 1,
     });
 
