@@ -6990,6 +6990,11 @@
     document.addEventListener('keydown', onReaderKeydown);
 
     let restoringScroll = false;
+    let programmaticScroll = false;
+    /** @type {number | null} */
+    let programmaticScrollTarget = null;
+    /** @type {ReturnType<typeof setTimeout> | null} */
+    let programmaticScrollTimer = null;
     let autoMarkedRead = Boolean(article.read);
     /** @type {OfflineSavedReadingProgress | null} */
     let pendingLocalProgress = null;
@@ -7002,6 +7007,36 @@
     let lastQueuedCheckpointSignature = '';
     /** @type {number | null} */
     let scrollRafId = null;
+
+    const clearProgrammaticScroll = () => {
+      programmaticScroll = false;
+      programmaticScrollTarget = null;
+      if (programmaticScrollTimer !== null) {
+        if (typeof clearTimeout === 'function') {
+          clearTimeout(programmaticScrollTimer);
+        }
+        programmaticScrollTimer = null;
+      }
+    };
+
+    /**
+     * @param {number | null} [targetTop]
+     */
+    const beginProgrammaticScroll = (targetTop = null) => {
+      clearProgrammaticScroll();
+      programmaticScroll = true;
+      programmaticScrollTarget =
+        typeof targetTop === 'number' && Number.isFinite(targetTop)
+          ? Math.max(0, Math.round(targetTop))
+          : null;
+      if (typeof setTimeout === 'function') {
+        programmaticScrollTimer = setTimeout(() => {
+          programmaticScroll = false;
+          programmaticScrollTarget = null;
+          programmaticScrollTimer = null;
+        }, 80);
+      }
+    };
 
     const resolveOfflineCheckpointHeading = () => {
       if (outlineHeadings.length === 0) return null;
@@ -7087,6 +7122,13 @@
       if (restoringScroll) return;
       const { scrollTop, maxScroll } = getOfflineWindowScrollMetrics();
       if (maxScroll <= 0) return;
+      if (programmaticScroll) {
+        const matchesTarget =
+          programmaticScrollTarget === null ||
+          Math.abs(scrollTop - programmaticScrollTarget) <= 2;
+        clearProgrammaticScroll();
+        if (matchesTarget) return;
+      }
       const ratio = Math.min(1, Math.max(0, scrollTop / maxScroll));
       const hadExisting =
         pendingLocalProgress !== null ||
@@ -7168,6 +7210,7 @@
     }
 
     activeOfflineReaderCleanup = () => {
+      clearProgrammaticScroll();
       if (typeof window.removeEventListener === 'function') {
         window.removeEventListener('scroll', onReaderScroll);
       }
@@ -7294,9 +7337,16 @@
         typeof readerOptions.preserveScrollY === 'number' &&
         Number.isFinite(readerOptions.preserveScrollY)
       ) {
-        scrollOfflineWindowTo(readerOptions.preserveScrollY);
+        const nextTop = Math.max(0, Math.round(readerOptions.preserveScrollY));
+        beginProgrammaticScroll(nextTop);
+        scrollOfflineWindowTo(nextTop);
       } else if (autoRead && window.location.hash) {
-        scrollOfflineAnchor(body, window.location.hash, readerBaseUrl, false);
+        beginProgrammaticScroll(null);
+        if (
+          !scrollOfflineAnchor(body, window.location.hash, readerBaseUrl, false)
+        ) {
+          clearProgrammaticScroll();
+        }
       } else if (autoRead) {
         const savedProgress = readOfflineReadingProgress(article.id);
         const { maxScroll } = getOfflineWindowScrollMetrics();
@@ -7308,22 +7358,26 @@
             maxScroll > 0 && savedProgress.ratio > 0
               ? Math.round(savedProgress.ratio * maxScroll)
               : savedProgress.scrollTop;
-          scrollOfflineWindowTo(
-            Math.max(
-              0,
-              maxScroll > 0 ? Math.min(maxScroll, targetTop) : targetTop,
-            ),
+          const nextTop = Math.max(
+            0,
+            maxScroll > 0 ? Math.min(maxScroll, targetTop) : targetTop,
           );
+          beginProgrammaticScroll(nextTop);
+          scrollOfflineWindowTo(nextTop);
         } else {
-          const scrolledToHeading = Boolean(
-            article.reading_checkpoint_heading_id &&
-            scrollOfflineAnchor(
+          let scrolledToHeading = false;
+          if (article.reading_checkpoint_heading_id) {
+            beginProgrammaticScroll(null);
+            scrolledToHeading = scrollOfflineAnchor(
               body,
               '#' + article.reading_checkpoint_heading_id,
               readerBaseUrl,
               false,
-            ),
-          );
+            );
+            if (!scrolledToHeading) {
+              clearProgrammaticScroll();
+            }
+          }
           if (
             !scrolledToHeading &&
             typeof article.reading_progress_ratio === 'number' &&
@@ -7335,9 +7389,12 @@
               1,
               Math.max(0, article.reading_progress_ratio),
             );
-            scrollOfflineWindowTo(
-              Math.max(0, Math.min(maxScroll, Math.round(ratio * maxScroll))),
+            const nextTop = Math.max(
+              0,
+              Math.min(maxScroll, Math.round(ratio * maxScroll)),
             );
+            beginProgrammaticScroll(nextTop);
+            scrollOfflineWindowTo(nextTop);
           }
         }
       }

@@ -653,6 +653,7 @@
       if (cachedReader?.open) {
         cachedReader.close();
       }
+      clearCachedProgrammaticScroll();
       stopCachedSpeech({ restoreFocus: false });
       cachedArticle = null;
       cachedReaderOrigin = null;
@@ -1640,6 +1641,10 @@
 
   const cachedReadingProgressCache = createReadingProgressCache();
   let cachedRestoringScroll = false;
+  let cachedProgrammaticScroll = false;
+  let cachedProgrammaticScrollTarget: number | null = null;
+  let cachedProgrammaticScrollTimer: ReturnType<typeof setTimeout> | null =
+    null;
   let cachedHeadingElements: CachedHeadingEntry[] = [];
   let cachedAutoMarkedReadForId: string | null = null;
   let lastQueuedCachedCheckpointSignature = '';
@@ -1652,6 +1657,31 @@
     articleSnapshot: OfflineArticle;
   } | null = null;
   let cachedCheckpointTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function clearCachedProgrammaticScroll(): void {
+    cachedProgrammaticScroll = false;
+    cachedProgrammaticScrollTarget = null;
+    if (cachedProgrammaticScrollTimer !== null) {
+      clearTimeout(cachedProgrammaticScrollTimer);
+      cachedProgrammaticScrollTimer = null;
+    }
+  }
+
+  function beginCachedProgrammaticScroll(
+    targetTop: number | null = null,
+  ): void {
+    clearCachedProgrammaticScroll();
+    cachedProgrammaticScroll = true;
+    cachedProgrammaticScrollTarget =
+      targetTop !== null && Number.isFinite(targetTop)
+        ? Math.round(targetTop)
+        : null;
+    cachedProgrammaticScrollTimer = setTimeout(() => {
+      cachedProgrammaticScroll = false;
+      cachedProgrammaticScrollTarget = null;
+      cachedProgrammaticScrollTimer = null;
+    }, 80);
+  }
 
   function resolveCachedCheckpointHeading(
     readerEl: HTMLElement | null,
@@ -1813,6 +1843,13 @@
     );
     if (max <= 0) return;
     const scrollTop = Math.max(0, cachedReader.scrollTop);
+    if (cachedProgrammaticScroll) {
+      const matchesTarget =
+        cachedProgrammaticScrollTarget === null ||
+        Math.abs(scrollTop - cachedProgrammaticScrollTarget) <= 2;
+      clearCachedProgrammaticScroll();
+      if (matchesTarget) return;
+    }
     cachedReadingProgressCache.record(cachedArticle.id, scrollTop, max, {
       restoringScroll: cachedRestoringScroll,
     });
@@ -1849,6 +1886,7 @@
   ): boolean {
     cachedRestoringScroll = true;
     cachedScrollCoalescer.cancel();
+    clearCachedProgrammaticScroll();
     try {
       if (!cachedReader) return false;
       const savedProgress = cachedReadingProgressCache.get(article.id);
@@ -1864,10 +1902,12 @@
           max > 0 && savedProgress.ratio > 0
             ? Math.round(savedProgress.ratio * max)
             : savedProgress.scrollTop;
-        cachedReader.scrollTop = Math.max(
+        const nextTop = Math.max(
           0,
           Math.min(max > 0 ? max : targetTop, targetTop),
         );
+        beginCachedProgrammaticScroll(nextTop);
+        cachedReader.scrollTop = nextTop;
         return true;
       }
       if (cachedArticleBodyEl && article.reading_checkpoint_heading_id) {
@@ -1880,6 +1920,12 @@
           scrollElementIntoContainer(cachedReader, target, {
             behavior: 'auto',
             clampToMax: 'when-positive',
+            beforeContainerScroll: (_container, nextTop) => {
+              beginCachedProgrammaticScroll(nextTop);
+            },
+            beforeFallbackScroll: () => {
+              beginCachedProgrammaticScroll(null);
+            },
           });
           return true;
         }
@@ -1891,13 +1937,13 @@
         max > 0
       ) {
         const ratio = Math.min(1, Math.max(0, article.reading_progress_ratio));
-        cachedReader.scrollTop = Math.max(
-          0,
-          Math.min(max, Math.round(ratio * max)),
-        );
+        const nextTop = Math.max(0, Math.min(max, Math.round(ratio * max)));
+        beginCachedProgrammaticScroll(nextTop);
+        cachedReader.scrollTop = nextTop;
         return true;
       }
       if (options.resetToTopIfMissing) {
+        beginCachedProgrammaticScroll(0);
         cachedReader.scrollTop = 0;
       }
       return false;
@@ -1914,6 +1960,7 @@
     });
     return () => {
       dialog.removeEventListener('scroll', cachedScrollCoalescer.onScroll);
+      clearCachedProgrammaticScroll();
     };
   });
 
@@ -5130,6 +5177,7 @@
       onclose={() => {
         const originToRestore = cachedReaderOrigin;
         flushCachedReaderProgress();
+        clearCachedProgrammaticScroll();
         stopCachedSpeech({ restoreFocus: false });
         closeCachedImagePreview(false);
         cachedHeroBroken = false;
