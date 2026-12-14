@@ -152,7 +152,10 @@
     subscribeSessionAuth,
   } from '#lib/client/auth.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
-  import { registerAuthenticatedServiceWorker } from '#lib/client/pwa.ts';
+  import {
+    isServiceWorkerRegistrationAllowed,
+    registerAuthenticatedServiceWorker,
+  } from '#lib/client/pwa.ts';
   import { syncFeeds } from '#lib/feeds.ts';
   import {
     parseArticleUpdatedPayload,
@@ -2852,9 +2855,17 @@
     }).catch(() => undefined);
   });
 
+  const serviceWorkerRegistrationAllowed = $derived(
+    isServiceWorkerRegistrationAllowed(
+      effectiveSessionId,
+      page.url.pathname,
+      data.setupComplete,
+    ),
+  );
   let updateToastId: number | null = null;
-  let updateToastDismissed = false;
-  let pendingUpdateApply: (() => void) | null = null;
+  let activeWaitingWorker: ServiceWorker | null = null;
+  let dismissedUpdateWorker: ServiceWorker | null = null;
+  let pendingUpdateApply: (() => boolean) | null = null;
 
   function clearUpdateToast() {
     if (updateToastId !== null) {
@@ -2869,16 +2880,29 @@
     }
   });
 
-  $effect(() =>
-    registerAuthenticatedServiceWorker({
+  $effect(() => {
+    if (!serviceWorkerRegistrationAllowed) {
+      pendingUpdateApply = null;
+      activeWaitingWorker = null;
+      if (!effectiveSessionId || effectiveSessionId === 'offline') {
+        dismissedUpdateWorker = null;
+      }
+      clearUpdateToast();
+      return;
+    }
+    return registerAuthenticatedServiceWorker({
       enabled: !import.meta.env.DEV,
       sessionId: effectiveSessionId,
-      pathname: page.url.pathname,
+      pathname: untrack(() => page.url.pathname),
       setupComplete: data.setupComplete,
-      onWaitingUpdate: (applyUpdate) => {
+      onWaitingUpdate: (applyUpdate, waitingWorker) => {
+        if (dismissedUpdateWorker && dismissedUpdateWorker !== waitingWorker) {
+          dismissedUpdateWorker = null;
+        }
+        activeWaitingWorker = waitingWorker;
         pendingUpdateApply = applyUpdate;
         if (
-          updateToastDismissed ||
+          dismissedUpdateWorker === waitingWorker ||
           browserOffline ||
           offlineState === 'offline' ||
           (typeof navigator !== 'undefined' && navigator.onLine === false)
@@ -2897,17 +2921,23 @@
           0,
           {
             label: 'Reload',
-            run: () => pendingUpdateApply?.(),
+            run: () => {
+              pendingUpdateApply?.();
+            },
           },
           { persistent: true },
         );
       },
-      onWaitingCleared: () => {
+      onWaitingCleared: (reason) => {
         pendingUpdateApply = null;
+        activeWaitingWorker = null;
+        if (reason === 'controllerchange') {
+          dismissedUpdateWorker = null;
+        }
         clearUpdateToast();
       },
-    }),
-  );
+    });
+  });
 
   // Activate the account-scoped offline store in $effect.pre so user switches
   // queue private-store purging ahead of child-route snapshot cache effects.
@@ -5871,12 +5901,21 @@
         class="shrink-0 underline decoration-primary-300 underline-offset-2 hover:text-primary-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-300"
         onclick={async (event) => {
           const button = event.currentTarget;
+          if (toast.id === updateToastId) {
+            const applied = pendingUpdateApply?.() ?? false;
+            if (!applied) {
+              return;
+            }
+            if (document.activeElement === button) {
+              focusMainContent();
+            }
+            updateToastId = null;
+            removeToast(toast.id);
+            return;
+          }
           await toast.action?.run();
           if (document.activeElement === button) {
             focusMainContent();
-          }
-          if (toast.id === updateToastId) {
-            updateToastId = null;
           }
           removeToast(toast.id);
         }}
@@ -5893,7 +5932,7 @@
           focusMainContent();
         }
         if (toast.id === updateToastId) {
-          updateToastDismissed = true;
+          dismissedUpdateWorker = activeWaitingWorker;
           updateToastId = null;
         }
         removeToast(toast.id);
