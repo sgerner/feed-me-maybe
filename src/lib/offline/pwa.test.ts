@@ -7074,6 +7074,259 @@ describe('offline PWA contract', () => {
       });
       expect(currentScrollY).toBe(980);
     });
+
+    it('suppresses async restore and rerenderReader scroll events in static/offline.js without queuing reading_checkpoint or auto-read while keeping genuine user scroll tracking', async () => {
+      let currentScrollY = 0;
+      const localMap = new Map<string, string>([
+        [
+          'feed-me-maybe:reading-progress',
+          JSON.stringify({
+            'offline-restore-96': {
+              ratio: 0.96,
+              scrollTop: 960,
+              updatedAt: 1_700_000_000_000,
+            },
+          }),
+        ],
+      ]);
+      const fakeLocalStorage = {
+        getItem: (key: string) => localMap.get(key) ?? null,
+        setItem: (key: string, value: string) => {
+          localMap.set(key, String(value));
+        },
+        removeItem: (key: string) => {
+          localMap.delete(key);
+        },
+        clear: () => localMap.clear(),
+      };
+
+      let visibilityState: 'visible' | 'hidden' = 'visible';
+      const env = await bootOfflinePage({
+        pathname: '/articles/offline-restore-96',
+        onLine: false,
+        scope: 'alice',
+        withServiceWorker: false,
+        windowExtras: {
+          localStorage: fakeLocalStorage,
+          innerHeight: 1000,
+          get scrollY() {
+            return currentScrollY;
+          },
+          set scrollY(v: number) {
+            currentScrollY = v;
+          },
+          scrollTo: (arg1: number | { top?: number }, arg2?: number) => {
+            const nextTop =
+              typeof arg1 === 'object' && arg1 !== null
+                ? Number(arg1.top ?? 0)
+                : Number(arg2 ?? arg1 ?? 0);
+            currentScrollY = nextTop;
+          },
+          removeEventListener: () => undefined,
+        },
+        articles: [
+          {
+            id: 'offline-restore-96',
+            title: 'Offline Restored High Ratio Story',
+            content:
+              '<h2 id="sec-one">Section One</h2><p>Paragraph one</p>' +
+              '<h2 id="sec-two">Section Two</h2><p>Paragraph two</p>',
+            saved: true,
+            read: false,
+            hidden: false,
+            reading_progress_ratio: 0.96,
+            reading_checkpoint_heading_id: null,
+            reading_checkpoint_heading_text: null,
+            reading_checkpoint_updated_at: 1_700_000_000_000,
+          },
+        ],
+      });
+
+      Object.defineProperty(env.fakeWindow, 'scrollY', {
+        configurable: true,
+        get: () => currentScrollY,
+        set: (v: number) => {
+          currentScrollY = v;
+        },
+      });
+      Object.defineProperty(env.document.documentElement, 'scrollHeight', {
+        configurable: true,
+        get: () => 2000,
+      });
+      Object.defineProperty(env.document, 'visibilityState', {
+        configurable: true,
+        get: () => visibilityState,
+      });
+
+      const flushVisibilityHidden = async () => {
+        visibilityState = 'hidden';
+        const visEvent = env.document.createEvent('Event');
+        visEvent.initEvent('visibilitychange', false, false);
+        env.document.dispatchEvent(visEvent);
+        await env.flush();
+        visibilityState = 'visible';
+      };
+
+      const getOutboxItems = (articleId: string, type: string) =>
+        Array.from(env.outboxStore.values()).filter(
+          (item) => item.articleId === articleId && item.type === type,
+        );
+
+      // 1. Initial restore landed at 960px (96%) -> async scroll event at restored position must be suppressed
+      expect(currentScrollY).toBe(960);
+      env.fakeWindow.dispatch('scroll');
+      await flushVisibilityHidden();
+
+      expect(
+        getOutboxItems('offline-restore-96', 'reading_checkpoint'),
+      ).toHaveLength(0);
+      expect(getOutboxItems('offline-restore-96', 'read')).toHaveLength(0);
+      const storedAfterRestore = JSON.parse(
+        fakeLocalStorage.getItem('feed-me-maybe:reading-progress') ?? '{}',
+      ) as Record<string, { updatedAt: number }>;
+      expect(storedAfterRestore['offline-restore-96']?.updatedAt).toBe(
+        1_700_000_000_000,
+      );
+
+      // 2. Action button triggers rerenderReader with preserveScrollY -> async scroll at preserved position is also suppressed
+      const saveBtn = env.document.querySelector(
+        'button[data-action="save"]',
+      ) as HTMLButtonElement;
+      expect(saveBtn).not.toBeNull();
+      saveBtn.click();
+      await env.flush();
+      expect(currentScrollY).toBe(960);
+
+      env.fakeWindow.dispatch('scroll');
+      await flushVisibilityHidden();
+
+      expect(
+        getOutboxItems('offline-restore-96', 'reading_checkpoint'),
+      ).toHaveLength(0);
+
+      // 3. Genuine user scroll queues reading_checkpoint and updates local progress
+      currentScrollY = 700;
+      env.fakeWindow.dispatch('scroll');
+      await flushVisibilityHidden();
+
+      const checkpoints = getOutboxItems(
+        'offline-restore-96',
+        'reading_checkpoint',
+      ) as Array<{ checkpoint?: { ratio: number; updatedAt: number } }>;
+      expect(checkpoints).toHaveLength(1);
+      expect(checkpoints[0]?.checkpoint).toEqual(
+        expect.objectContaining({
+          ratio: 0.7,
+          updatedAt: expect.any(Number),
+        }),
+      );
+      const storedAfterUserScroll = JSON.parse(
+        fakeLocalStorage.getItem('feed-me-maybe:reading-progress') ?? '{}',
+      ) as Record<string, { ratio: number; scrollTop: number }>;
+      expect(storedAfterUserScroll['offline-restore-96']).toEqual(
+        expect.objectContaining({ ratio: 0.7, scrollTop: 700 }),
+      );
+
+      // 4. Heading restore suppresses the single async restore scroll event, while a subsequent user scroll queues a checkpoint
+      currentScrollY = 0;
+      const headingEnv = await bootOfflinePage({
+        pathname: '/articles/offline-restore-heading',
+        onLine: false,
+        scope: 'alice',
+        withServiceWorker: false,
+        windowExtras: {
+          localStorage: fakeLocalStorage,
+          innerHeight: 1000,
+          get scrollY() {
+            return currentScrollY;
+          },
+          set scrollY(v: number) {
+            currentScrollY = v;
+          },
+          scrollTo: (arg1: number | { top?: number }, arg2?: number) => {
+            const nextTop =
+              typeof arg1 === 'object' && arg1 !== null
+                ? Number(arg1.top ?? 0)
+                : Number(arg2 ?? arg1 ?? 0);
+            currentScrollY = nextTop;
+          },
+          removeEventListener: () => undefined,
+        },
+        articles: [
+          {
+            id: 'offline-restore-heading',
+            title: 'Offline Heading Story',
+            content:
+              '<h2 id="intro">Intro</h2><p>First</p>' +
+              '<h2 id="deep-dive">Deep Dive</h2><p>Second</p>',
+            saved: true,
+            read: false,
+            hidden: false,
+            reading_progress_ratio: 0.5,
+            reading_checkpoint_heading_id: 'deep-dive',
+            reading_checkpoint_heading_text: 'Deep Dive',
+            reading_checkpoint_updated_at: 1_700_000_100_000,
+          },
+        ],
+      });
+      Object.defineProperty(headingEnv.fakeWindow, 'scrollY', {
+        configurable: true,
+        get: () => currentScrollY,
+        set: (v: number) => {
+          currentScrollY = v;
+        },
+      });
+      Object.defineProperty(
+        headingEnv.document.documentElement,
+        'scrollHeight',
+        {
+          configurable: true,
+          get: () => 2000,
+        },
+      );
+      let headingVisibility: 'visible' | 'hidden' = 'visible';
+      Object.defineProperty(headingEnv.document, 'visibilityState', {
+        configurable: true,
+        get: () => headingVisibility,
+      });
+
+      currentScrollY = 500;
+      headingEnv.fakeWindow.dispatch('scroll');
+      headingVisibility = 'hidden';
+      const headingVisEvent = headingEnv.document.createEvent('Event');
+      headingVisEvent.initEvent('visibilitychange', false, false);
+      headingEnv.document.dispatchEvent(headingVisEvent);
+      await headingEnv.flush();
+
+      expect(
+        Array.from(headingEnv.outboxStore.values()).filter(
+          (item) =>
+            item.articleId === 'offline-restore-heading' &&
+            item.type === 'reading_checkpoint',
+        ),
+      ).toHaveLength(0);
+
+      headingVisibility = 'visible';
+      currentScrollY = 650;
+      headingEnv.fakeWindow.dispatch('scroll');
+      headingVisibility = 'hidden';
+      const headingVisEvent2 = headingEnv.document.createEvent('Event');
+      headingVisEvent2.initEvent('visibilitychange', false, false);
+      headingEnv.document.dispatchEvent(headingVisEvent2);
+      await headingEnv.flush();
+
+      const headingCheckpoints = Array.from(
+        headingEnv.outboxStore.values(),
+      ).filter(
+        (item) =>
+          item.articleId === 'offline-restore-heading' &&
+          item.type === 'reading_checkpoint',
+      ) as Array<{ checkpoint?: { ratio: number } }>;
+      expect(headingCheckpoints).toHaveLength(1);
+      expect(headingCheckpoints[0]?.checkpoint).toEqual(
+        expect.objectContaining({ ratio: 0.65 }),
+      );
+    });
   });
 
   describe('post-login service worker registration and immutable chunk pruning', () => {

@@ -3052,4 +3052,361 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
       }
     }
   });
+
+  it('suppresses async restore scroll events in cachedReader without queuing reading_checkpoint or auto-read while keeping genuine user scroll tracking', async () => {
+    const originalEventSource = globalThis.EventSource;
+    globalThis.EventSource = class {
+      addEventListener() {}
+      removeEventListener() {}
+      close() {}
+    } as unknown as typeof EventSource;
+
+    let openCachedArticle:
+      | ((
+          article: Record<string, unknown>,
+          options?: { origin?: string | null },
+        ) => Promise<void>)
+      | undefined;
+
+    const children = createRawSnippet(() => ({
+      render: () => '<div id="cached-suppress-probe">List</div>',
+      setup: () => {
+        openCachedArticle = getContext('openCachedArticle');
+      },
+    }));
+
+    const ratioHighStory = {
+      id: 'suppress-ratio-96',
+      title: 'High Ratio Saved Story',
+      url: 'https://example.com/suppress-ratio-96',
+      content: '<p>Long saved body</p>',
+      summary: 'High ratio summary',
+      read: false,
+      saved: true,
+      hidden: false,
+      thumbs_down: false,
+      reading_progress_ratio: 0.96,
+      reading_checkpoint_heading_id: null,
+      reading_checkpoint_heading_text: null,
+      reading_checkpoint_updated_at: 1_700_000_000_000,
+    };
+    const savedProgressStory = {
+      id: 'suppress-saved-40',
+      title: 'Saved Progress Story',
+      url: 'https://example.com/suppress-saved-40',
+      content: '<p>Saved progress body</p>',
+      summary: 'Saved progress summary',
+      read: false,
+      saved: true,
+      hidden: false,
+      thumbs_down: false,
+      reading_progress_ratio: 0.4,
+      reading_checkpoint_heading_id: null,
+      reading_checkpoint_heading_text: null,
+      reading_checkpoint_updated_at: 1_700_000_000_000,
+    };
+    const headingStory = {
+      id: 'suppress-heading',
+      title: 'Heading Restore Story',
+      url: 'https://example.com/suppress-heading',
+      content:
+        '<h2 id="intro">Intro</h2><p>First</p>' +
+        '<h2 id="deep-dive">Deep Dive</h2><p>Second</p>',
+      summary: 'Heading restore summary',
+      read: false,
+      saved: true,
+      hidden: false,
+      thumbs_down: false,
+      reading_progress_ratio: 0.5,
+      reading_checkpoint_heading_id: 'deep-dive',
+      reading_checkpoint_heading_text: 'Deep Dive',
+      reading_checkpoint_updated_at: 1_700_000_100_000,
+    };
+
+    const cachedStore = [ratioHighStory, savedProgressStory, headingStory];
+    offlineMocks.getCachedArticles.mockImplementation(async () =>
+      cachedStore.map((entry) => ({ ...entry })),
+    );
+    offlineMocks.applyMutationToArticle.mockImplementation(
+      (
+        article: Record<string, unknown>,
+        type?: string,
+        options?: { checkpoint?: Record<string, unknown> },
+      ) => {
+        if (type === 'open' || type === 'read') {
+          return { ...article, read: true };
+        }
+        if (type === 'reading_checkpoint' && options?.checkpoint) {
+          return {
+            ...article,
+            reading_progress_ratio: options.checkpoint.ratio,
+            reading_checkpoint_heading_id: options.checkpoint.headingId,
+            reading_checkpoint_heading_text: options.checkpoint.headingText,
+            reading_checkpoint_updated_at: options.checkpoint.updatedAt,
+          };
+        }
+        return { ...article };
+      },
+    );
+
+    const localMap = new Map<string, string>([
+      [
+        'feed-me-maybe:reading-progress',
+        JSON.stringify({
+          'suppress-saved-40': {
+            ratio: 0.4,
+            scrollTop: 400,
+            updatedAt: 1_700_000_000_000,
+          },
+        }),
+      ],
+    ]);
+    const localStorageMock = {
+      getItem: (key: string) => localMap.get(key) ?? null,
+      setItem: (key: string, val: string) => {
+        localMap.set(key, String(val));
+      },
+      removeItem: (key: string) => {
+        localMap.delete(key);
+      },
+      clear: () => localMap.clear(),
+    };
+    const sessionMap = new Map<string, string>();
+    const sessionStorageMock = {
+      getItem: (key: string) => sessionMap.get(key) ?? null,
+      setItem: (key: string, val: string) => {
+        sessionMap.set(key, String(val));
+      },
+      removeItem: (key: string) => {
+        sessionMap.delete(key);
+      },
+      clear: () => sessionMap.clear(),
+    };
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      writable: true,
+      value: localStorageMock,
+    });
+    Object.defineProperty(env.window, 'localStorage', {
+      configurable: true,
+      writable: true,
+      value: localStorageMock,
+    });
+    Object.defineProperty(globalThis, 'sessionStorage', {
+      configurable: true,
+      writable: true,
+      value: sessionStorageMock,
+    });
+    Object.defineProperty(env.window, 'sessionStorage', {
+      configurable: true,
+      writable: true,
+      value: sessionStorageMock,
+    });
+
+    pageState.page.url = new URL('http://localhost/saved');
+    pageState.page.route = { id: '/saved' };
+    const layoutData = {
+      sessionId: 'sess-1',
+      userId: 'admin',
+      feeds: [],
+      pinnedSearches: [],
+      totalFeeds: 1,
+      pausedFeeds: 0,
+      feedCategories: ['Tech'],
+      globalSettings: { articleOpenMode: 'app' as const, hideOnOpen: false },
+    };
+    pageState.page.data = layoutData;
+
+    mounted = mount(Layout, {
+      target: env.container,
+      props: {
+        children,
+        data: layoutData,
+      },
+    });
+    flushSync();
+
+    const dialog = env.container.querySelector('dialog') as HTMLDialogElement;
+    dialog.scrollTop = 0;
+    Object.defineProperty(dialog, 'open', {
+      configurable: true,
+      get: () => dialog.hasAttribute('open'),
+    });
+    Object.defineProperty(dialog, 'scrollHeight', {
+      configurable: true,
+      get: () => 2000,
+    });
+    Object.defineProperty(dialog, 'clientHeight', {
+      configurable: true,
+      get: () => 1000,
+    });
+    dialog.showModal = vi.fn(() => {
+      dialog.setAttribute('open', '');
+    });
+    dialog.close = vi.fn(() => {
+      dialog.removeAttribute('open');
+      dialog.dispatchEvent(new Event('close'));
+    });
+
+    const getQueuedMutations = (articleId: string, type?: string) =>
+      (offlineMocks.enqueueOfflineMutation.mock.calls as unknown[][])
+        .map(
+          (call) =>
+            call[1] as {
+              articleId?: string;
+              type?: string;
+              checkpoint?: { ratio: number };
+            },
+        )
+        .filter(
+          (payload) =>
+            payload?.articleId === articleId &&
+            (type === undefined || payload?.type === type),
+        );
+
+    const flushVisibilityHidden = () => {
+      Object.defineProperty(env.document, 'visibilityState', {
+        configurable: true,
+        get: () => 'hidden',
+      });
+      env.document.dispatchEvent(new Event('visibilitychange'));
+      Object.defineProperty(env.document, 'visibilityState', {
+        configurable: true,
+        get: () => 'visible',
+      });
+    };
+
+    try {
+      // 1. Ratio restore past 95% on unread saved article -> async scroll at restored position is suppressed
+      await openCachedArticle!(ratioHighStory, { origin: '/saved' });
+      await tick();
+      flushSync();
+      expect(dialog.scrollTop).toBe(960);
+
+      dialog.dispatchEvent(new Event('scroll'));
+      env.flushRaf();
+      flushVisibilityHidden();
+      await tick();
+
+      expect(
+        getQueuedMutations('suppress-ratio-96', 'reading_checkpoint'),
+      ).toHaveLength(0);
+      expect(getQueuedMutations('suppress-ratio-96', 'read')).toHaveLength(0);
+      const progressAfterRestore = JSON.parse(
+        localStorageMock.getItem('feed-me-maybe:reading-progress') ?? '{}',
+      ) as Record<
+        string,
+        { ratio: number; scrollTop: number; updatedAt: number }
+      >;
+      expect(progressAfterRestore['suppress-ratio-96']).toBeUndefined();
+
+      // Genuine user scroll after restore queues reading_checkpoint
+      dialog.scrollTop = 700;
+      dialog.dispatchEvent(new Event('scroll'));
+      env.flushRaf();
+      flushVisibilityHidden();
+      await tick();
+
+      expect(
+        getQueuedMutations('suppress-ratio-96', 'reading_checkpoint'),
+      ).toEqual([
+        expect.objectContaining({
+          articleId: 'suppress-ratio-96',
+          type: 'reading_checkpoint',
+          checkpoint: expect.objectContaining({ ratio: 0.7 }),
+        }),
+      ]);
+
+      // 2. Saved local progress restore -> async scroll at restored position is suppressed,
+      //    while immediate user deviation > 2px within 80ms clears suppression and records scroll
+      await openCachedArticle!(savedProgressStory, { origin: '/saved' });
+      await tick();
+      flushSync();
+      expect(dialog.scrollTop).toBe(400);
+
+      dialog.dispatchEvent(new Event('scroll'));
+      env.flushRaf();
+      flushVisibilityHidden();
+      await tick();
+
+      expect(
+        getQueuedMutations('suppress-saved-40', 'reading_checkpoint'),
+      ).toHaveLength(0);
+      const progressUnchanged = JSON.parse(
+        localStorageMock.getItem('feed-me-maybe:reading-progress') ?? '{}',
+      ) as Record<string, { updatedAt: number }>;
+      expect(progressUnchanged['suppress-saved-40']?.updatedAt).toBe(
+        1_700_000_000_000,
+      );
+
+      dialog.close();
+      await tick();
+      flushSync();
+
+      await openCachedArticle!(savedProgressStory, { origin: '/saved' });
+      await tick();
+      flushSync();
+      expect(dialog.scrollTop).toBe(400);
+
+      dialog.scrollTop = 520;
+      dialog.dispatchEvent(new Event('scroll'));
+      env.flushRaf();
+      flushVisibilityHidden();
+      await tick();
+
+      expect(
+        getQueuedMutations('suppress-saved-40', 'reading_checkpoint'),
+      ).toEqual([
+        expect.objectContaining({
+          articleId: 'suppress-saved-40',
+          type: 'reading_checkpoint',
+          checkpoint: expect.objectContaining({ ratio: 0.52 }),
+        }),
+      ]);
+
+      // 3. Heading restore via scrollElementIntoContainer -> async scroll is suppressed, later user scroll queues checkpoint
+      dialog.scrollTo = vi.fn(({ top }: { top?: number }) => {
+        if (typeof top === 'number') {
+          dialog.scrollTop = top;
+        }
+      }) as unknown as typeof dialog.scrollTo;
+      dialog.getBoundingClientRect = () =>
+        ({ top: 0, bottom: 1000, height: 1000 }) as DOMRect;
+      await openCachedArticle!(headingStory, { origin: '/saved' });
+      await tick();
+      flushSync();
+      expect(dialog.scrollTo).toHaveBeenCalled();
+
+      dialog.dispatchEvent(new Event('scroll'));
+      env.flushRaf();
+      flushVisibilityHidden();
+      await tick();
+
+      expect(
+        getQueuedMutations('suppress-heading', 'reading_checkpoint'),
+      ).toHaveLength(0);
+
+      dialog.scrollTop = 600;
+      dialog.dispatchEvent(new Event('scroll'));
+      env.flushRaf();
+      flushVisibilityHidden();
+      await tick();
+
+      expect(
+        getQueuedMutations('suppress-heading', 'reading_checkpoint'),
+      ).toEqual([
+        expect.objectContaining({
+          articleId: 'suppress-heading',
+          type: 'reading_checkpoint',
+          checkpoint: expect.objectContaining({ ratio: 0.6 }),
+        }),
+      ]);
+    } finally {
+      if (originalEventSource === undefined) {
+        delete (globalThis as unknown as Record<string, unknown>).EventSource;
+      } else {
+        globalThis.EventSource = originalEventSource;
+      }
+    }
+  });
 });
