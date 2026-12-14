@@ -86,12 +86,12 @@ export function normalizeExplicitFeedUriOrHandle(value: string): string {
   const trimmed = value.trim();
   if (!trimmed) return '';
 
-  const feedHttpMatch = /^feed:(https?:\/\/.+)$/i.exec(trimmed);
+  const feedHttpMatch = /^(?:web\+)?feed:(https?:\/\/.+)$/i.exec(trimmed);
   if (feedHttpMatch) {
     return feedHttpMatch[1].trim();
   }
 
-  const feedSlashesMatch = /^feed:\/\/(.*)$/i.exec(trimmed);
+  const feedSlashesMatch = /^(?:web\+)?feed:\/\/(.*)$/i.exec(trimmed);
   if (feedSlashesMatch) {
     const inner = feedSlashesMatch[1].trim();
     if (!inner) return trimmed;

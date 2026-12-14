@@ -3966,4 +3966,103 @@ describe('feeds page batch delete alertdialog accessibility', () => {
     expect(mocks.syncFeeds).toHaveBeenCalledTimes(2);
     expect(mocks.refreshAll).toHaveBeenCalledTimes(1);
   });
+
+  it('opens the Add feed modal once with initialSubscribeUrl and strips subscribe via replaceState', async () => {
+    const replaceState = vi.fn();
+    const originalLocation = window.location;
+    const originalHistory = window.history;
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: {
+        href: 'http://localhost/feeds?subscribe=https%3A%2F%2Fexample.com%2Ffeed.xml&filter=tech#top',
+        pathname: '/feeds',
+        search: '?subscribe=https%3A%2F%2Fexample.com%2Ffeed.xml&filter=tech',
+        hash: '#top',
+      },
+    });
+    Object.defineProperty(window, 'history', {
+      configurable: true,
+      value: {
+        state: { idx: 1 },
+        replaceState,
+      },
+    });
+
+    try {
+      const target = document.getElementById('app') as HTMLElement;
+      mountedInstance = svelteClient.mount(FeedsPageComponent, {
+        target,
+        props: {
+          data: {
+            feeds: sampleFeeds(),
+            initialSubscribeUrl: 'https://example.com/feed.xml',
+          },
+        },
+        context: new Map([['openAddFeed', mocks.openAddFeed]]),
+      });
+      await flushUi();
+
+      expect(mocks.openAddFeed).toHaveBeenCalledTimes(1);
+      expect(mocks.openAddFeed).toHaveBeenCalledWith(
+        'https://example.com/feed.xml',
+      );
+      expect(replaceState).toHaveBeenCalledTimes(1);
+      expect(replaceState).toHaveBeenCalledWith(
+        { idx: 1 },
+        '',
+        '/feeds?filter=tech#top',
+      );
+
+      // Manual Add feed click opens without an initial URL argument
+      const addFeedBtn = findButtonByText(target, 'Add feed');
+      addFeedBtn.click();
+      await flushUi();
+      expect(mocks.openAddFeed).toHaveBeenCalledTimes(2);
+      expect(mocks.openAddFeed).toHaveBeenLastCalledWith();
+    } finally {
+      Object.defineProperty(window, 'location', {
+        configurable: true,
+        value: originalLocation,
+      });
+      Object.defineProperty(window, 'history', {
+        configurable: true,
+        value: originalHistory,
+      });
+    }
+  });
+
+  it('does not auto-open the Add feed modal when initialSubscribeUrl is empty', async () => {
+    const replaceState = vi.fn();
+    const originalHistory = window.history;
+    Object.defineProperty(window, 'history', {
+      configurable: true,
+      value: {
+        state: null,
+        replaceState,
+      },
+    });
+
+    try {
+      const target = document.getElementById('app') as HTMLElement;
+      mountedInstance = svelteClient.mount(FeedsPageComponent, {
+        target,
+        props: {
+          data: {
+            feeds: sampleFeeds(),
+            initialSubscribeUrl: '',
+          },
+        },
+        context: new Map([['openAddFeed', mocks.openAddFeed]]),
+      });
+      await flushUi();
+
+      expect(mocks.openAddFeed).not.toHaveBeenCalled();
+      expect(replaceState).not.toHaveBeenCalled();
+    } finally {
+      Object.defineProperty(window, 'history', {
+        configurable: true,
+        value: originalHistory,
+      });
+    }
+  });
 });

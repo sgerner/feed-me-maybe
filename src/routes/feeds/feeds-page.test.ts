@@ -324,6 +324,69 @@ describe('/feeds +page.server load', () => {
       { id: 'f-undated', enabled: 1 },
     ]);
   });
+
+  it('trims and bounds the subscribe query parameter into initialSubscribeUrl and preserves it across login returnTo', async () => {
+    const { buildLoginHref, safeReturnTo } = await import('#lib/redirect.ts');
+
+    const withSubscribe = (await load({
+      locals: { sessionId: 'sess-1' },
+      url: new URL(
+        'http://localhost/feeds?subscribe=%20https%3A%2F%2Fexample.com%2Ffeed.xml%20',
+      ),
+    } as Parameters<typeof load>[0])) as {
+      initialSubscribeUrl: string;
+    };
+    expect(withSubscribe.initialSubscribeUrl).toBe(
+      'https://example.com/feed.xml',
+    );
+
+    const withWebFeed = (await load({
+      locals: { sessionId: 'sess-1' },
+      url: new URL(
+        'http://localhost/feeds?subscribe=web%2Bfeed%3A%2F%2Fexample.com%2Frss.xml',
+      ),
+    } as Parameters<typeof load>[0])) as {
+      initialSubscribeUrl: string;
+    };
+    expect(withWebFeed.initialSubscribeUrl).toBe(
+      'web+feed://example.com/rss.xml',
+    );
+
+    const withBlank = (await load({
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/feeds?subscribe=%20%20%20'),
+    } as Parameters<typeof load>[0])) as {
+      initialSubscribeUrl: string;
+    };
+    expect(withBlank.initialSubscribeUrl).toBe('');
+
+    const tooLong = `https://example.com/${'a'.repeat(2050)}`;
+    const withOversized = (await load({
+      locals: { sessionId: 'sess-1' },
+      url: new URL(
+        `http://localhost/feeds?subscribe=${encodeURIComponent(tooLong)}`,
+      ),
+    } as Parameters<typeof load>[0])) as {
+      initialSubscribeUrl: string;
+    };
+    expect(withOversized.initialSubscribeUrl).toBe('');
+
+    const withoutSubscribe = (await load({
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/feeds'),
+    } as Parameters<typeof load>[0])) as {
+      initialSubscribeUrl: string;
+    };
+    expect(withoutSubscribe.initialSubscribeUrl).toBe('');
+
+    const handoffPath = '/feeds?subscribe=https%3A%2F%2Fexample.com%2Ffeed.xml';
+    const loginHref = buildLoginHref(handoffPath);
+    const parsedLogin = new URL(loginHref, 'http://localhost');
+    expect(parsedLogin.pathname).toBe('/login');
+    expect(safeReturnTo(parsedLogin.searchParams.get('returnTo'))).toBe(
+      handoffPath,
+    );
+  });
 });
 
 const repoRoot = process.cwd();

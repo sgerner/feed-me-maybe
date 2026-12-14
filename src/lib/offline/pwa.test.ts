@@ -33,10 +33,17 @@ describe('offline PWA contract', () => {
     const manifest = JSON.parse(
       readFileSync(resolve(root, 'static/manifest.json'), 'utf8'),
     ) as {
+      protocol_handlers?: Array<{ protocol?: string; url?: string }>;
       shortcuts?: Array<{ url?: string }>;
       icons?: Array<{ purpose?: string; src?: string }>;
     };
 
+    expect(manifest.protocol_handlers).toEqual([
+      {
+        protocol: 'web+feed',
+        url: '/feeds?subscribe=%s',
+      },
+    ]);
     expect(manifest.shortcuts?.map((shortcut) => shortcut.url)).toEqual([
       '/',
       '/search',
@@ -59,6 +66,9 @@ describe('offline PWA contract', () => {
     ]);
 
     const viteConfig = readFileSync(resolve(root, 'vite.config.ts'), 'utf8');
+    expect(viteConfig).toContain('protocol_handlers:');
+    expect(viteConfig).toContain("protocol: 'web+feed'");
+    expect(viteConfig).toContain("url: '/feeds?subscribe=%s'");
     expect(viteConfig).toContain("purpose: 'maskable'");
     expect(viteConfig).not.toContain("purpose: 'any maskable'");
   });

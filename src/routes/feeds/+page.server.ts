@@ -5,9 +5,17 @@ import { redactFeedSecrets } from '#lib/server/feed-auth.ts';
 import { getAllFeedHealth } from '#lib/server/feed-management.ts';
 
 const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
+const MAX_INITIAL_SUBSCRIBE_URL_LENGTH = 2048;
 
-export const load: PageServerLoad = async ({ locals }) => {
+export const load: PageServerLoad = async ({ locals, url }) => {
   if (!locals.sessionId) throw error(401, 'Unauthorized');
+
+  const rawSubscribeUrl = url?.searchParams?.get('subscribe')?.trim() ?? '';
+  const initialSubscribeUrl =
+    rawSubscribeUrl.length > 0 &&
+    rawSubscribeUrl.length <= MAX_INITIAL_SUBSCRIBE_URL_LENGTH
+      ? rawSubscribeUrl
+      : '';
 
   const db = getDb();
   const snapshotAt = Date.now();
@@ -73,6 +81,7 @@ export const load: PageServerLoad = async ({ locals }) => {
   );
 
   return {
+    initialSubscribeUrl,
     feeds: feeds.map((feed) => {
       const { tracked_30d: tracked30dRaw, ...feedRow } = feed;
       const redacted = redactFeedSecrets(feedRow);

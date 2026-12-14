@@ -3702,4 +3702,117 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
       }
     }
   });
+
+  it('prefills #modal-feed-url when openAddFeed receives an initial URL and clears it after the modal closes', async () => {
+    const originalEventSource = globalThis.EventSource;
+    globalThis.EventSource = class {
+      addEventListener() {}
+      close() {}
+    } as unknown as typeof EventSource;
+
+    try {
+      let openAddFeed: ((initialUrl?: string) => void) | undefined;
+      const children = createRawSnippet(() => ({
+        render: () =>
+          '<button id="page-trigger" type="button">Trigger</button>',
+        setup: () => {
+          openAddFeed =
+            getContext<(initialUrl?: string) => void>('openAddFeed');
+        },
+      }));
+
+      mounted = mount(Layout, {
+        target: env.container,
+        props: {
+          children,
+          data: {
+            sessionId: 'sess-1',
+            userId: 'admin',
+            feeds: [],
+            pinnedSearches: [],
+            totalFeeds: 0,
+            pausedFeeds: 0,
+            feedCategories: ['Tech'],
+            globalSettings: {
+              articleOpenMode: 'app',
+              hideOnOpen: false,
+            },
+          },
+        },
+      });
+      flushSync();
+
+      expect(openAddFeed).toBeTypeOf('function');
+      openAddFeed!('https://example.com/feed.xml');
+      flushSync();
+      env.flushRaf();
+
+      const prefilledInput = env.document.getElementById(
+        'modal-feed-url',
+      ) as HTMLInputElement;
+      expect(prefilledInput).toBeTruthy();
+      expect(prefilledInput.value).toBe('https://example.com/feed.xml');
+
+      // Initial enter / post-login afterNavigate on /feeds?subscribe=... keeps the handoff modal open
+      const registeredAfterNavigate = navMocks.afterNavigate.mock.calls.at(
+        -1,
+      )?.[0] as ((nav: { to: { url: URL } | null }) => void) | undefined;
+      expect(registeredAfterNavigate).toBeTypeOf('function');
+      registeredAfterNavigate!({
+        to: {
+          url: new URL(
+            'http://localhost/feeds?subscribe=https%3A%2F%2Fexample.com%2Ffeed.xml',
+          ),
+        },
+      });
+      flushSync();
+      expect(env.container.querySelector('[role="dialog"]')).toBeTruthy();
+      expect(
+        (env.document.getElementById('modal-feed-url') as HTMLInputElement)
+          ?.value,
+      ).toBe('https://example.com/feed.xml');
+
+      // Navigating away to another route closes the modal and clears the initial URL
+      registeredAfterNavigate!({
+        to: {
+          url: new URL('http://localhost/saved'),
+        },
+      });
+      flushSync();
+      await tick();
+      expect(env.container.querySelector('[role="dialog"]')).toBeNull();
+
+      // Re-open with prefilled URL, then close via Close button
+      openAddFeed!('https://example.com/feed.xml');
+      flushSync();
+      env.flushRaf();
+
+      const dialog = env.container.querySelector(
+        '[role="dialog"]',
+      ) as HTMLDivElement;
+      (
+        dialog.querySelector('button[aria-label="Close"]') as HTMLButtonElement
+      ).click();
+      flushSync();
+      await tick();
+      expect(env.container.querySelector('[role="dialog"]')).toBeNull();
+
+      // Subsequent manual open starts with an empty input
+      openAddFeed!();
+      flushSync();
+      env.flushRaf();
+
+      const reopenedInput = env.document.getElementById(
+        'modal-feed-url',
+      ) as HTMLInputElement;
+      expect(reopenedInput).toBeTruthy();
+      expect(reopenedInput.value).toBe('');
+    } finally {
+      if (originalEventSource === undefined) {
+        delete (globalThis as unknown as Record<string, unknown>).EventSource;
+      } else {
+        globalThis.EventSource = originalEventSource;
+      }
+    }
+  });
 });

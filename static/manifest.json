@@ -10,6 +10,12 @@
   "theme_color": "#0f172a",
   "lang": "en",
   "categories": ["news", "productivity"],
+  "protocol_handlers": [
+    {
+      "protocol": "web+feed",
+      "url": "/feeds?subscribe=%s"
+    }
+  ],
   "shortcuts": [
     {
       "name": "Inbox",

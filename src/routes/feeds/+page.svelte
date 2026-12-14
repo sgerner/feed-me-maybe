@@ -149,6 +149,7 @@
       userId?: string | null;
       offlineFallback?: boolean;
       savedSearches?: SavedSearchSummary[];
+      initialSubscribeUrl?: string;
     };
   } = $props();
   let query = $state('');
@@ -204,10 +205,32 @@
     SHORTCUT_SHELL_CONTEXT_KEY,
   );
 
+  let handledInitialSubscribeUrl = false;
+
   onMount(() => {
     const unsubscribeSessionAuth = subscribeSessionAuth((expired) => {
       sessionExpired = expired;
     });
+    const initialSubscribeUrl = data.initialSubscribeUrl?.trim() ?? '';
+    if (initialSubscribeUrl && !handledInitialSubscribeUrl) {
+      handledInitialSubscribeUrl = true;
+      openAddFeed?.(initialSubscribeUrl);
+      if (typeof window !== 'undefined') {
+        try {
+          const currentUrl = new URL(window.location.href);
+          if (currentUrl.searchParams.has('subscribe')) {
+            currentUrl.searchParams.delete('subscribe');
+            window.history?.replaceState?.(
+              window.history.state,
+              '',
+              `${currentUrl.pathname}${currentUrl.search}${currentUrl.hash}`,
+            );
+          }
+        } catch {
+          // Ignore restricted history environments.
+        }
+      }
+    }
     const unregisterShortcuts = shortcutShell?.registerViewHandler({
       onShortcut: (event) => {
         if (
@@ -251,7 +274,9 @@
   const offlineScope = $derived(
     shellFeedState?.getUserId() || String(data.userId || 'admin'),
   );
-  const openAddFeed = getContext<() => void>('openAddFeed');
+  const openAddFeed = getContext<((initialUrl?: string) => void) | undefined>(
+    'openAddFeed',
+  );
 
   async function handleRetryFeedCrawls(
     feedId: string,
@@ -2126,7 +2151,7 @@
       <button
         type="button"
         class="btn preset-filled-primary-500"
-        onclick={openAddFeed}
+        onclick={() => openAddFeed?.()}
       >
         Add feed
       </button>
