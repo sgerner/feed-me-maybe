@@ -28,6 +28,7 @@ import {
 } from './lib/offline/store';
 import {
   buildOfflineDataEnvelope,
+  isOfflineCapableRoutePath,
   type OfflineDataEnvelopeOptions,
 } from './lib/offline/data-envelope';
 import {
@@ -67,29 +68,130 @@ export function buildOfflineSvelteKitDataResponse(
   });
 }
 
+const NAVIGATE_NETWORK_TIMEOUT_MS = 5_000;
+
 // Keep authenticated SSR navigations network-only. If the request fails at
-// the network layer, show the static shell that reads the signed-in user's
-// bounded article snapshot from IndexedDB. HTTP responses such as 401 remain
-// untouched and no navigation response is written to Cache Storage.
+// the network layer, stalls beyond 5 seconds, or returns 5xx on an
+// offline-capable reading route, show the static shell that reads the
+// signed-in user's bounded article snapshot from IndexedDB. HTTP responses
+// such as 401 and 5xx on online-only routes remain untouched and no navigation
+// response is written to Cache Storage.
 registerRoute(
   ({ request, url }) =>
     request.mode === 'navigate' && url.origin === self.location.origin,
-  async ({ request }) => {
+  async ({ request, url }) => {
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
     try {
-      return await fetch(request);
+      const fetchPromise = fetch(request);
+      // Avoid unhandled rejections if fetch rejects after the timeout wins.
+      void fetchPromise.catch(() => {});
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timeoutId = setTimeout(() => {
+          reject(new Error('Navigation network timeout'));
+        }, NAVIGATE_NETWORK_TIMEOUT_MS);
+      });
+      const response = await Promise.race([fetchPromise, timeoutPromise]);
+      if (
+        response.status >= 500 &&
+        response.status <= 599 &&
+        isOfflineCapableRoutePath(url.pathname)
+      ) {
+        return (await matchPrecache('/offline')) ?? response;
+      }
+      return response;
     } catch {
       // SvelteKit's PWA manifest normalizes static HTML assets to extensionless
       // URLs, so offline.html is precached under /offline.
       return (await matchPrecache('/offline')) ?? Response.error();
+    } finally {
+      if (timeoutId !== undefined) {
+        clearTimeout(timeoutId);
+      }
     }
   },
   'GET',
 );
 
 // Keep client-side SvelteKit route transitions inside the live PWA shell when
-// offline by returning an empty uncached devalue envelope on network error,
-// allowing the target route component to hydrate its reading shelf from IndexedDB.
+// offline or on 5xx server failures by returning an empty uncached devalue
+// envelope, allowing the target route component to hydrate its reading shelf
+// from IndexedDB.
 const DATA_JSON_NETWORK_TIMEOUT_MS = 10_000;
+
+async function buildOfflineDataFallbackResponse(
+  url: URL,
+): Promise<Response | null> {
+  if (!isOfflineCapableRoutePath(url.pathname)) return null;
+  const activeScope = await getMetaValue('active-scope').catch(() => undefined);
+  if (typeof activeScope !== 'string' || !activeScope) return null;
+
+  const invalidated = url.searchParams.get('x-sveltekit-invalidated') || '';
+  const skipPageNode = invalidated.length >= 2 && invalidated[1] === '0';
+  const routePath = url.pathname.replace(/\/__data\.json$/, '') || '/';
+  const articleMatch = /^\/articles\/([^/]+)$/.exec(routePath);
+  let targetArticleId = '';
+  if (articleMatch && !skipPageNode) {
+    try {
+      targetArticleId = decodeURIComponent(articleMatch[1]);
+    } catch {
+      targetArticleId = '';
+    }
+  }
+  const includeLayoutMeta = invalidated.startsWith('1');
+  const hideOnOpenKey = `hide-on-open:${activeScope}`;
+  const openModeKey = `article-open-mode:${activeScope}`;
+  const defaultSortKey = `default-article-sort:${activeScope}`;
+  const defaultFilterKey = `default-feed-filter:${activeScope}`;
+  const metaKeys = includeLayoutMeta
+    ? [hideOnOpenKey, openModeKey, defaultSortKey, defaultFilterKey]
+    : [defaultSortKey, defaultFilterKey];
+  const [layoutSummary, metaValues, cachedArticle] = await Promise.all([
+    includeLayoutMeta
+      ? getCachedLayoutFeedSummary(activeScope).catch(() => null)
+      : Promise.resolve(null),
+    getMetaValues(metaKeys).catch(
+      () => new Map<string, string | number | undefined>(),
+    ),
+    targetArticleId
+      ? getCachedArticleById(activeScope, targetArticleId).catch(() => null)
+      : Promise.resolve(null),
+  ]);
+  const storedHideOnOpen = includeLayoutMeta
+    ? metaValues.get(hideOnOpenKey)
+    : undefined;
+  const storedOpenMode = includeLayoutMeta
+    ? metaValues.get(openModeKey)
+    : undefined;
+  const storedDefaultSort = metaValues.get(defaultSortKey);
+  const storedDefaultFilter = metaValues.get(defaultFilterKey);
+  return buildOfflineSvelteKitDataResponse(url, {
+    scope: activeScope,
+    layoutSummary,
+    cachedArticle,
+    articleOpenMode:
+      typeof storedOpenMode === 'string' && storedOpenMode
+        ? storedOpenMode
+        : undefined,
+    hideOnOpen:
+      storedHideOnOpen !== undefined
+        ? parseStoredHideOnOpen(
+            storedHideOnOpen as string | number | boolean | null,
+          )
+        : undefined,
+    defaultArticleSort:
+      storedDefaultSort !== undefined
+        ? parseStoredArticleSort(
+            storedDefaultSort as string | number | boolean | null,
+          )
+        : (layoutSummary?.globalSettings?.defaultArticleSort ?? 'ranked'),
+    defaultFeedFilter:
+      storedDefaultFilter !== undefined
+        ? parseStoredFeedFilter(
+            storedDefaultFilter as string | number | boolean | null,
+          )
+        : (layoutSummary?.globalSettings?.defaultFeedFilter ?? 'all'),
+  });
+}
 
 registerRoute(
   ({ url }) =>
@@ -101,84 +203,13 @@ registerRoute(
       const signal = request.signal
         ? AbortSignal.any([request.signal, timeoutSignal])
         : timeoutSignal;
-      return await fetch(request, { signal });
-    } catch {
-      const activeScope = await getMetaValue('active-scope').catch(
-        () => undefined,
-      );
-      if (typeof activeScope === 'string' && activeScope) {
-        const invalidated =
-          url.searchParams.get('x-sveltekit-invalidated') || '';
-        const skipPageNode = invalidated.length >= 2 && invalidated[1] === '0';
-        const routePath = url.pathname.replace(/\/__data\.json$/, '') || '/';
-        const articleMatch = /^\/articles\/([^/]+)$/.exec(routePath);
-        let targetArticleId = '';
-        if (articleMatch && !skipPageNode) {
-          try {
-            targetArticleId = decodeURIComponent(articleMatch[1]);
-          } catch {
-            targetArticleId = '';
-          }
-        }
-        const includeLayoutMeta = invalidated.startsWith('1');
-        const hideOnOpenKey = `hide-on-open:${activeScope}`;
-        const openModeKey = `article-open-mode:${activeScope}`;
-        const defaultSortKey = `default-article-sort:${activeScope}`;
-        const defaultFilterKey = `default-feed-filter:${activeScope}`;
-        const metaKeys = includeLayoutMeta
-          ? [hideOnOpenKey, openModeKey, defaultSortKey, defaultFilterKey]
-          : [defaultSortKey, defaultFilterKey];
-        const [layoutSummary, metaValues, cachedArticle] = await Promise.all([
-          includeLayoutMeta
-            ? getCachedLayoutFeedSummary(activeScope).catch(() => null)
-            : Promise.resolve(null),
-          getMetaValues(metaKeys).catch(
-            () => new Map<string, string | number | undefined>(),
-          ),
-          targetArticleId
-            ? getCachedArticleById(activeScope, targetArticleId).catch(
-                () => null,
-              )
-            : Promise.resolve(null),
-        ]);
-        const storedHideOnOpen = includeLayoutMeta
-          ? metaValues.get(hideOnOpenKey)
-          : undefined;
-        const storedOpenMode = includeLayoutMeta
-          ? metaValues.get(openModeKey)
-          : undefined;
-        const storedDefaultSort = metaValues.get(defaultSortKey);
-        const storedDefaultFilter = metaValues.get(defaultFilterKey);
-        const fallback = buildOfflineSvelteKitDataResponse(url, {
-          scope: activeScope,
-          layoutSummary,
-          cachedArticle,
-          articleOpenMode:
-            typeof storedOpenMode === 'string' && storedOpenMode
-              ? storedOpenMode
-              : undefined,
-          hideOnOpen:
-            storedHideOnOpen !== undefined
-              ? parseStoredHideOnOpen(
-                  storedHideOnOpen as string | number | boolean | null,
-                )
-              : undefined,
-          defaultArticleSort:
-            storedDefaultSort !== undefined
-              ? parseStoredArticleSort(
-                  storedDefaultSort as string | number | boolean | null,
-                )
-              : (layoutSummary?.globalSettings?.defaultArticleSort ?? 'ranked'),
-          defaultFeedFilter:
-            storedDefaultFilter !== undefined
-              ? parseStoredFeedFilter(
-                  storedDefaultFilter as string | number | boolean | null,
-                )
-              : (layoutSummary?.globalSettings?.defaultFeedFilter ?? 'all'),
-        });
-        if (fallback) return fallback;
+      const response = await fetch(request, { signal });
+      if (response.status >= 500 && response.status <= 599) {
+        return (await buildOfflineDataFallbackResponse(url)) ?? response;
       }
-      return Response.error();
+      return response;
+    } catch {
+      return (await buildOfflineDataFallbackResponse(url)) ?? Response.error();
     }
   },
   'GET',

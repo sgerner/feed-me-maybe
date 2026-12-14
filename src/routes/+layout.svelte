@@ -152,7 +152,10 @@
     subscribeSessionAuth,
   } from '#lib/client/auth.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
-  import { registerAuthenticatedServiceWorker } from '#lib/client/pwa.ts';
+  import {
+    isServiceWorkerRegistrationAllowed,
+    registerAuthenticatedServiceWorker,
+  } from '#lib/client/pwa.ts';
   import { syncFeeds } from '#lib/feeds.ts';
   import {
     parseArticleUpdatedPayload,
@@ -650,6 +653,7 @@
       if (cachedReader?.open) {
         cachedReader.close();
       }
+      clearCachedProgrammaticScroll();
       stopCachedSpeech({ restoreFocus: false });
       cachedArticle = null;
       cachedReaderOrigin = null;
@@ -1637,6 +1641,10 @@
 
   const cachedReadingProgressCache = createReadingProgressCache();
   let cachedRestoringScroll = false;
+  let cachedProgrammaticScroll = false;
+  let cachedProgrammaticScrollTarget: number | null = null;
+  let cachedProgrammaticScrollTimer: ReturnType<typeof setTimeout> | null =
+    null;
   let cachedHeadingElements: CachedHeadingEntry[] = [];
   let cachedAutoMarkedReadForId: string | null = null;
   let lastQueuedCachedCheckpointSignature = '';
@@ -1649,6 +1657,31 @@
     articleSnapshot: OfflineArticle;
   } | null = null;
   let cachedCheckpointTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function clearCachedProgrammaticScroll(): void {
+    cachedProgrammaticScroll = false;
+    cachedProgrammaticScrollTarget = null;
+    if (cachedProgrammaticScrollTimer !== null) {
+      clearTimeout(cachedProgrammaticScrollTimer);
+      cachedProgrammaticScrollTimer = null;
+    }
+  }
+
+  function beginCachedProgrammaticScroll(
+    targetTop: number | null = null,
+  ): void {
+    clearCachedProgrammaticScroll();
+    cachedProgrammaticScroll = true;
+    cachedProgrammaticScrollTarget =
+      targetTop !== null && Number.isFinite(targetTop)
+        ? Math.round(targetTop)
+        : null;
+    cachedProgrammaticScrollTimer = setTimeout(() => {
+      cachedProgrammaticScroll = false;
+      cachedProgrammaticScrollTarget = null;
+      cachedProgrammaticScrollTimer = null;
+    }, 80);
+  }
 
   function resolveCachedCheckpointHeading(
     readerEl: HTMLElement | null,
@@ -1810,6 +1843,13 @@
     );
     if (max <= 0) return;
     const scrollTop = Math.max(0, cachedReader.scrollTop);
+    if (cachedProgrammaticScroll) {
+      const matchesTarget =
+        cachedProgrammaticScrollTarget === null ||
+        Math.abs(scrollTop - cachedProgrammaticScrollTarget) <= 2;
+      clearCachedProgrammaticScroll();
+      if (matchesTarget) return;
+    }
     cachedReadingProgressCache.record(cachedArticle.id, scrollTop, max, {
       restoringScroll: cachedRestoringScroll,
     });
@@ -1846,6 +1886,7 @@
   ): boolean {
     cachedRestoringScroll = true;
     cachedScrollCoalescer.cancel();
+    clearCachedProgrammaticScroll();
     try {
       if (!cachedReader) return false;
       const savedProgress = cachedReadingProgressCache.get(article.id);
@@ -1861,10 +1902,12 @@
           max > 0 && savedProgress.ratio > 0
             ? Math.round(savedProgress.ratio * max)
             : savedProgress.scrollTop;
-        cachedReader.scrollTop = Math.max(
+        const nextTop = Math.max(
           0,
           Math.min(max > 0 ? max : targetTop, targetTop),
         );
+        beginCachedProgrammaticScroll(nextTop);
+        cachedReader.scrollTop = nextTop;
         return true;
       }
       if (cachedArticleBodyEl && article.reading_checkpoint_heading_id) {
@@ -1877,6 +1920,12 @@
           scrollElementIntoContainer(cachedReader, target, {
             behavior: 'auto',
             clampToMax: 'when-positive',
+            beforeContainerScroll: (_container, nextTop) => {
+              beginCachedProgrammaticScroll(nextTop);
+            },
+            beforeFallbackScroll: () => {
+              beginCachedProgrammaticScroll(null);
+            },
           });
           return true;
         }
@@ -1888,13 +1937,13 @@
         max > 0
       ) {
         const ratio = Math.min(1, Math.max(0, article.reading_progress_ratio));
-        cachedReader.scrollTop = Math.max(
-          0,
-          Math.min(max, Math.round(ratio * max)),
-        );
+        const nextTop = Math.max(0, Math.min(max, Math.round(ratio * max)));
+        beginCachedProgrammaticScroll(nextTop);
+        cachedReader.scrollTop = nextTop;
         return true;
       }
       if (options.resetToTopIfMissing) {
+        beginCachedProgrammaticScroll(0);
         cachedReader.scrollTop = 0;
       }
       return false;
@@ -1911,6 +1960,7 @@
     });
     return () => {
       dialog.removeEventListener('scroll', cachedScrollCoalescer.onScroll);
+      clearCachedProgrammaticScroll();
     };
   });
 
@@ -2136,14 +2186,6 @@
       focusGuard.retain(fallbacks, { preventScroll: true });
     }
     if (shouldRecordOpen) {
-      cachedAvailableArticles = cachedAvailableArticles.map((entry) =>
-        entry.id === target.id ? nextRead : entry,
-      );
-      window.dispatchEvent(
-        new CustomEvent('feed-me-maybe:offline-article-updated', {
-          detail: nextRead,
-        }),
-      );
       void enqueueOfflineMutation(scope, {
         articleId: target.id,
         type: 'open',
@@ -2151,6 +2193,15 @@
         articleSnapshot: target,
       })
         .then(() => {
+          if (scope !== userId) return;
+          cachedAvailableArticles = cachedAvailableArticles.map((entry) =>
+            entry.id === target.id ? nextRead : entry,
+          );
+          window.dispatchEvent(
+            new CustomEvent('feed-me-maybe:offline-article-updated', {
+              detail: nextRead,
+            }),
+          );
           void refreshOfflineStatus(scope);
         })
         .catch(() => {
@@ -2179,18 +2230,13 @@
         getQueueDismissalChange(cachedReaderOrigin, type) === true);
     const nextNeighborBeforeDismiss = cachedQueueNeighbors.next;
     cachedActionPending = true;
-    void enqueueOfflineMutation(scope, {
-      articleId: article.id,
-      type,
-      articleSnapshot: article,
-    })
-      .then(() => {
-        void refreshOfflineStatus(scope);
-      })
-      .catch(() => {
-        addToast('Could not queue the article action', 'error');
-      });
     try {
+      await enqueueOfflineMutation(scope, {
+        articleId: article.id,
+        type,
+        articleSnapshot: article,
+      });
+      if (scope !== userId) return;
       if (cachedArticle?.id === article.id) {
         const updated = applyMutationToArticle(cachedArticle, type);
         cachedArticle = updated;
@@ -2217,9 +2263,13 @@
           }
         }
       }
+      if (scope !== userId) return;
       addToast('Action queued for sync', 'info');
+      void refreshOfflineStatus(scope);
     } catch {
-      addToast('Could not queue the article action', 'error');
+      if (scope === userId) {
+        addToast('Could not queue the article action', 'error');
+      }
     } finally {
       cachedActionPending = false;
       await tick();
@@ -2852,9 +2902,17 @@
     }).catch(() => undefined);
   });
 
+  const serviceWorkerRegistrationAllowed = $derived(
+    isServiceWorkerRegistrationAllowed(
+      effectiveSessionId,
+      page.url.pathname,
+      data.setupComplete,
+    ),
+  );
   let updateToastId: number | null = null;
-  let updateToastDismissed = false;
-  let pendingUpdateApply: (() => void) | null = null;
+  let activeWaitingWorker: ServiceWorker | null = null;
+  let dismissedUpdateWorker: ServiceWorker | null = null;
+  let pendingUpdateApply: (() => boolean) | null = null;
 
   function clearUpdateToast() {
     if (updateToastId !== null) {
@@ -2869,16 +2927,29 @@
     }
   });
 
-  $effect(() =>
-    registerAuthenticatedServiceWorker({
+  $effect(() => {
+    if (!serviceWorkerRegistrationAllowed) {
+      pendingUpdateApply = null;
+      activeWaitingWorker = null;
+      if (!effectiveSessionId || effectiveSessionId === 'offline') {
+        dismissedUpdateWorker = null;
+      }
+      clearUpdateToast();
+      return;
+    }
+    return registerAuthenticatedServiceWorker({
       enabled: !import.meta.env.DEV,
       sessionId: effectiveSessionId,
-      pathname: page.url.pathname,
+      pathname: untrack(() => page.url.pathname),
       setupComplete: data.setupComplete,
-      onWaitingUpdate: (applyUpdate) => {
+      onWaitingUpdate: (applyUpdate, waitingWorker) => {
+        if (dismissedUpdateWorker && dismissedUpdateWorker !== waitingWorker) {
+          dismissedUpdateWorker = null;
+        }
+        activeWaitingWorker = waitingWorker;
         pendingUpdateApply = applyUpdate;
         if (
-          updateToastDismissed ||
+          dismissedUpdateWorker === waitingWorker ||
           browserOffline ||
           offlineState === 'offline' ||
           (typeof navigator !== 'undefined' && navigator.onLine === false)
@@ -2897,17 +2968,23 @@
           0,
           {
             label: 'Reload',
-            run: () => pendingUpdateApply?.(),
+            run: () => {
+              pendingUpdateApply?.();
+            },
           },
           { persistent: true },
         );
       },
-      onWaitingCleared: () => {
+      onWaitingCleared: (reason) => {
         pendingUpdateApply = null;
+        activeWaitingWorker = null;
+        if (reason === 'controllerchange') {
+          dismissedUpdateWorker = null;
+        }
         clearUpdateToast();
       },
-    }),
-  );
+    });
+  });
 
   // Activate the account-scoped offline store in $effect.pre so user switches
   // queue private-store purging ahead of child-route snapshot cache effects.
@@ -5100,6 +5177,7 @@
       onclose={() => {
         const originToRestore = cachedReaderOrigin;
         flushCachedReaderProgress();
+        clearCachedProgrammaticScroll();
         stopCachedSpeech({ restoreFocus: false });
         closeCachedImagePreview(false);
         cachedHeroBroken = false;
@@ -5871,12 +5949,21 @@
         class="shrink-0 underline decoration-primary-300 underline-offset-2 hover:text-primary-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-300"
         onclick={async (event) => {
           const button = event.currentTarget;
+          if (toast.id === updateToastId) {
+            const applied = pendingUpdateApply?.() ?? false;
+            if (!applied) {
+              return;
+            }
+            if (document.activeElement === button) {
+              focusMainContent();
+            }
+            updateToastId = null;
+            removeToast(toast.id);
+            return;
+          }
           await toast.action?.run();
           if (document.activeElement === button) {
             focusMainContent();
-          }
-          if (toast.id === updateToastId) {
-            updateToastId = null;
           }
           removeToast(toast.id);
         }}
@@ -5893,7 +5980,7 @@
           focusMainContent();
         }
         if (toast.id === updateToastId) {
-          updateToastDismissed = true;
+          dismissedUpdateWorker = activeWaitingWorker;
           updateToastId = null;
         }
         removeToast(toast.id);

@@ -184,6 +184,7 @@ vi.mock('#lib/client/auth.ts', () => ({
 }));
 
 vi.mock('#lib/client/pwa.ts', () => ({
+  isServiceWorkerRegistrationAllowed: () => false,
   registerAuthenticatedServiceWorker: () => () => undefined,
 }));
 

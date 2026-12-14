@@ -111,7 +111,9 @@ describe('offline PWA contract', () => {
     expect(dataEnvelope).toContain("routePath === '/history'");
     expect(dataEnvelope).toContain("routePath === '/search'");
     expect(dataEnvelope).toContain('savedSearches: 1');
-    expect(serviceWorker).toContain('return await fetch(request)');
+    expect(serviceWorker).toContain('fetch(request)');
+    expect(serviceWorker).toContain('NAVIGATE_NETWORK_TIMEOUT_MS');
+    expect(serviceWorker).toContain('isOfflineCapableRoutePath');
     expect(serviceWorker).toContain(
       "const PRIVATE_CACHE_NAMES = ['feed-me-maybe-article-images-v1'];",
     );
@@ -7074,6 +7076,259 @@ describe('offline PWA contract', () => {
       });
       expect(currentScrollY).toBe(980);
     });
+
+    it('suppresses async restore and rerenderReader scroll events in static/offline.js without queuing reading_checkpoint or auto-read while keeping genuine user scroll tracking', async () => {
+      let currentScrollY = 0;
+      const localMap = new Map<string, string>([
+        [
+          'feed-me-maybe:reading-progress',
+          JSON.stringify({
+            'offline-restore-96': {
+              ratio: 0.96,
+              scrollTop: 960,
+              updatedAt: 1_700_000_000_000,
+            },
+          }),
+        ],
+      ]);
+      const fakeLocalStorage = {
+        getItem: (key: string) => localMap.get(key) ?? null,
+        setItem: (key: string, value: string) => {
+          localMap.set(key, String(value));
+        },
+        removeItem: (key: string) => {
+          localMap.delete(key);
+        },
+        clear: () => localMap.clear(),
+      };
+
+      let visibilityState: 'visible' | 'hidden' = 'visible';
+      const env = await bootOfflinePage({
+        pathname: '/articles/offline-restore-96',
+        onLine: false,
+        scope: 'alice',
+        withServiceWorker: false,
+        windowExtras: {
+          localStorage: fakeLocalStorage,
+          innerHeight: 1000,
+          get scrollY() {
+            return currentScrollY;
+          },
+          set scrollY(v: number) {
+            currentScrollY = v;
+          },
+          scrollTo: (arg1: number | { top?: number }, arg2?: number) => {
+            const nextTop =
+              typeof arg1 === 'object' && arg1 !== null
+                ? Number(arg1.top ?? 0)
+                : Number(arg2 ?? arg1 ?? 0);
+            currentScrollY = nextTop;
+          },
+          removeEventListener: () => undefined,
+        },
+        articles: [
+          {
+            id: 'offline-restore-96',
+            title: 'Offline Restored High Ratio Story',
+            content:
+              '<h2 id="sec-one">Section One</h2><p>Paragraph one</p>' +
+              '<h2 id="sec-two">Section Two</h2><p>Paragraph two</p>',
+            saved: true,
+            read: false,
+            hidden: false,
+            reading_progress_ratio: 0.96,
+            reading_checkpoint_heading_id: null,
+            reading_checkpoint_heading_text: null,
+            reading_checkpoint_updated_at: 1_700_000_000_000,
+          },
+        ],
+      });
+
+      Object.defineProperty(env.fakeWindow, 'scrollY', {
+        configurable: true,
+        get: () => currentScrollY,
+        set: (v: number) => {
+          currentScrollY = v;
+        },
+      });
+      Object.defineProperty(env.document.documentElement, 'scrollHeight', {
+        configurable: true,
+        get: () => 2000,
+      });
+      Object.defineProperty(env.document, 'visibilityState', {
+        configurable: true,
+        get: () => visibilityState,
+      });
+
+      const flushVisibilityHidden = async () => {
+        visibilityState = 'hidden';
+        const visEvent = env.document.createEvent('Event');
+        visEvent.initEvent('visibilitychange', false, false);
+        env.document.dispatchEvent(visEvent);
+        await env.flush();
+        visibilityState = 'visible';
+      };
+
+      const getOutboxItems = (articleId: string, type: string) =>
+        Array.from(env.outboxStore.values()).filter(
+          (item) => item.articleId === articleId && item.type === type,
+        );
+
+      // 1. Initial restore landed at 960px (96%) -> async scroll event at restored position must be suppressed
+      expect(currentScrollY).toBe(960);
+      env.fakeWindow.dispatch('scroll');
+      await flushVisibilityHidden();
+
+      expect(
+        getOutboxItems('offline-restore-96', 'reading_checkpoint'),
+      ).toHaveLength(0);
+      expect(getOutboxItems('offline-restore-96', 'read')).toHaveLength(0);
+      const storedAfterRestore = JSON.parse(
+        fakeLocalStorage.getItem('feed-me-maybe:reading-progress') ?? '{}',
+      ) as Record<string, { updatedAt: number }>;
+      expect(storedAfterRestore['offline-restore-96']?.updatedAt).toBe(
+        1_700_000_000_000,
+      );
+
+      // 2. Action button triggers rerenderReader with preserveScrollY -> async scroll at preserved position is also suppressed
+      const saveBtn = env.document.querySelector(
+        'button[data-action="save"]',
+      ) as HTMLButtonElement;
+      expect(saveBtn).not.toBeNull();
+      saveBtn.click();
+      await env.flush();
+      expect(currentScrollY).toBe(960);
+
+      env.fakeWindow.dispatch('scroll');
+      await flushVisibilityHidden();
+
+      expect(
+        getOutboxItems('offline-restore-96', 'reading_checkpoint'),
+      ).toHaveLength(0);
+
+      // 3. Genuine user scroll queues reading_checkpoint and updates local progress
+      currentScrollY = 700;
+      env.fakeWindow.dispatch('scroll');
+      await flushVisibilityHidden();
+
+      const checkpoints = getOutboxItems(
+        'offline-restore-96',
+        'reading_checkpoint',
+      ) as Array<{ checkpoint?: { ratio: number; updatedAt: number } }>;
+      expect(checkpoints).toHaveLength(1);
+      expect(checkpoints[0]?.checkpoint).toEqual(
+        expect.objectContaining({
+          ratio: 0.7,
+          updatedAt: expect.any(Number),
+        }),
+      );
+      const storedAfterUserScroll = JSON.parse(
+        fakeLocalStorage.getItem('feed-me-maybe:reading-progress') ?? '{}',
+      ) as Record<string, { ratio: number; scrollTop: number }>;
+      expect(storedAfterUserScroll['offline-restore-96']).toEqual(
+        expect.objectContaining({ ratio: 0.7, scrollTop: 700 }),
+      );
+
+      // 4. Heading restore suppresses the single async restore scroll event, while a subsequent user scroll queues a checkpoint
+      currentScrollY = 0;
+      const headingEnv = await bootOfflinePage({
+        pathname: '/articles/offline-restore-heading',
+        onLine: false,
+        scope: 'alice',
+        withServiceWorker: false,
+        windowExtras: {
+          localStorage: fakeLocalStorage,
+          innerHeight: 1000,
+          get scrollY() {
+            return currentScrollY;
+          },
+          set scrollY(v: number) {
+            currentScrollY = v;
+          },
+          scrollTo: (arg1: number | { top?: number }, arg2?: number) => {
+            const nextTop =
+              typeof arg1 === 'object' && arg1 !== null
+                ? Number(arg1.top ?? 0)
+                : Number(arg2 ?? arg1 ?? 0);
+            currentScrollY = nextTop;
+          },
+          removeEventListener: () => undefined,
+        },
+        articles: [
+          {
+            id: 'offline-restore-heading',
+            title: 'Offline Heading Story',
+            content:
+              '<h2 id="intro">Intro</h2><p>First</p>' +
+              '<h2 id="deep-dive">Deep Dive</h2><p>Second</p>',
+            saved: true,
+            read: false,
+            hidden: false,
+            reading_progress_ratio: 0.5,
+            reading_checkpoint_heading_id: 'deep-dive',
+            reading_checkpoint_heading_text: 'Deep Dive',
+            reading_checkpoint_updated_at: 1_700_000_100_000,
+          },
+        ],
+      });
+      Object.defineProperty(headingEnv.fakeWindow, 'scrollY', {
+        configurable: true,
+        get: () => currentScrollY,
+        set: (v: number) => {
+          currentScrollY = v;
+        },
+      });
+      Object.defineProperty(
+        headingEnv.document.documentElement,
+        'scrollHeight',
+        {
+          configurable: true,
+          get: () => 2000,
+        },
+      );
+      let headingVisibility: 'visible' | 'hidden' = 'visible';
+      Object.defineProperty(headingEnv.document, 'visibilityState', {
+        configurable: true,
+        get: () => headingVisibility,
+      });
+
+      currentScrollY = 500;
+      headingEnv.fakeWindow.dispatch('scroll');
+      headingVisibility = 'hidden';
+      const headingVisEvent = headingEnv.document.createEvent('Event');
+      headingVisEvent.initEvent('visibilitychange', false, false);
+      headingEnv.document.dispatchEvent(headingVisEvent);
+      await headingEnv.flush();
+
+      expect(
+        Array.from(headingEnv.outboxStore.values()).filter(
+          (item) =>
+            item.articleId === 'offline-restore-heading' &&
+            item.type === 'reading_checkpoint',
+        ),
+      ).toHaveLength(0);
+
+      headingVisibility = 'visible';
+      currentScrollY = 650;
+      headingEnv.fakeWindow.dispatch('scroll');
+      headingVisibility = 'hidden';
+      const headingVisEvent2 = headingEnv.document.createEvent('Event');
+      headingVisEvent2.initEvent('visibilitychange', false, false);
+      headingEnv.document.dispatchEvent(headingVisEvent2);
+      await headingEnv.flush();
+
+      const headingCheckpoints = Array.from(
+        headingEnv.outboxStore.values(),
+      ).filter(
+        (item) =>
+          item.articleId === 'offline-restore-heading' &&
+          item.type === 'reading_checkpoint',
+      ) as Array<{ checkpoint?: { ratio: number } }>;
+      expect(headingCheckpoints).toHaveLength(1);
+      expect(headingCheckpoints[0]?.checkpoint).toEqual(
+        expect.objectContaining({ ratio: 0.65 }),
+      );
+    });
   });
 
   describe('post-login service worker registration and immutable chunk pruning', () => {
@@ -7795,6 +8050,565 @@ describe('offline PWA contract', () => {
       expect(isServiceWorkerRegistrationAllowed('offline', '/', true)).toBe(
         false,
       );
+    });
+
+    it('invokes onWaitingCleared on cleanup, returns boolean status from applyUpdate, and scopes dismissal per waiting worker', async () => {
+      vi.useFakeTimers();
+      try {
+        const { addToast, getToasts, removeToast } =
+          await import('#lib/stores/toast.svelte.ts');
+        while (getToasts().length > 0) {
+          removeToast(getToasts()[0].id);
+        }
+
+        const createEventTarget = () => {
+          const listeners = new Map<string, Set<(event?: any) => void>>();
+          return {
+            addEventListener: vi.fn(
+              (type: string, cb: (event?: any) => void) => {
+                let set = listeners.get(type);
+                if (!set) {
+                  set = new Set();
+                  listeners.set(type, set);
+                }
+                set.add(cb);
+              },
+            ),
+            removeEventListener: vi.fn(
+              (type: string, cb: (event?: any) => void) => {
+                listeners.get(type)?.delete(cb);
+              },
+            ),
+            dispatch: (type: string, event?: any) => {
+              for (const cb of [...(listeners.get(type) ?? [])]) {
+                cb(event);
+              }
+            },
+          };
+        };
+
+        const createWaitingWorker = (label: string) => {
+          const events = createEventTarget();
+          return {
+            scriptURL: `https://reader.example/service-worker.js?v=${label}`,
+            state: 'installed' as ServiceWorkerState,
+            postMessage: vi.fn(),
+            addEventListener: events.addEventListener,
+            removeEventListener: events.removeEventListener,
+            dispatch: events.dispatch,
+          };
+        };
+
+        const setupHarness = (
+          initialWaiting: ReturnType<typeof createWaitingWorker> | null,
+        ) => {
+          const idleCallbacks = new Map<number, () => void>();
+          let nextIdleId = 1;
+          const windowEvents = createEventTarget();
+          const documentEvents = createEventTarget();
+          const swEvents = createEventTarget();
+          const regEvents = createEventTarget();
+          const reloadSpy = vi.fn();
+          const registration: {
+            waiting: ReturnType<typeof createWaitingWorker> | null;
+            installing: ReturnType<typeof createWaitingWorker> | null;
+            update: ReturnType<typeof vi.fn>;
+            addEventListener: ReturnType<typeof vi.fn>;
+            removeEventListener: ReturnType<typeof vi.fn>;
+          } = {
+            waiting: initialWaiting,
+            installing: null,
+            update: vi.fn(async () => undefined),
+            addEventListener: regEvents.addEventListener,
+            removeEventListener: regEvents.removeEventListener,
+          };
+          const registerSpy = vi.fn(async () => registration);
+          const nav = {
+            onLine: true,
+            serviceWorker: {
+              controller: {} as ServiceWorker,
+              register: registerSpy,
+              addEventListener: swEvents.addEventListener,
+              removeEventListener: swEvents.removeEventListener,
+            },
+          };
+          vi.stubGlobal('window', {
+            location: { origin: 'https://reader.example', reload: reloadSpy },
+            addEventListener: windowEvents.addEventListener,
+            removeEventListener: windowEvents.removeEventListener,
+            requestIdleCallback: vi.fn((cb: () => void) => {
+              const id = nextIdleId++;
+              idleCallbacks.set(id, cb);
+              return id;
+            }),
+            cancelIdleCallback: vi.fn((id: number) => idleCallbacks.delete(id)),
+          });
+          vi.stubGlobal('document', {
+            readyState: 'complete',
+            visibilityState: 'visible',
+            querySelectorAll: () => [],
+            addEventListener: documentEvents.addEventListener,
+            removeEventListener: documentEvents.removeEventListener,
+          });
+          vi.stubGlobal('navigator', nav);
+          return {
+            idleCallbacks,
+            windowEvents,
+            documentEvents,
+            swEvents,
+            regEvents,
+            registration,
+            registerSpy,
+            nav,
+            reloadSpy,
+          };
+        };
+
+        // 1. Cleanup calls onWaitingCleared('dispose'), removes stale toast, and disposed applyUpdate returns false.
+        {
+          const worker1 = createWaitingWorker('build-1');
+          const h = setupHarness(worker1);
+          let updateToastId: number | null = null;
+          let pendingApply: (() => boolean) | null = null;
+          const onWaitingCleared = vi.fn(() => {
+            pendingApply = null;
+            if (updateToastId !== null) {
+              removeToast(updateToastId);
+              updateToastId = null;
+            }
+          });
+          const cleanup = registerAuthenticatedServiceWorker({
+            enabled: true,
+            sessionId: 'sess-1',
+            pathname: '/',
+            waitingConfirmMs: 300,
+            onWaitingUpdate: (applyUpdate) => {
+              pendingApply = applyUpdate;
+              updateToastId = addToast(
+                'Update available',
+                'info',
+                0,
+                { label: 'Reload', run: () => void pendingApply?.() },
+                { persistent: true },
+              );
+            },
+            onWaitingCleared,
+          });
+          const [, runIdle] = [...h.idleCallbacks.entries()][0]!;
+          runIdle();
+          await Promise.resolve();
+          vi.advanceTimersByTime(300);
+
+          expect(getToasts().map((t) => t.message)).toEqual([
+            'Update available',
+          ]);
+          expect(pendingApply).not.toBeNull();
+          const capturedApply = pendingApply!;
+
+          // Offline or throwing postMessage returns false.
+          h.nav.onLine = false;
+          expect(capturedApply()).toBe(false);
+          h.nav.onLine = true;
+          worker1.postMessage.mockImplementationOnce(() => {
+            throw new Error('transient');
+          });
+          expect(capturedApply()).toBe(false);
+          worker1.postMessage.mockClear();
+
+          // Genuine teardown clears waiting toast and marks applyUpdate disposed.
+          cleanup();
+          expect(onWaitingCleared).toHaveBeenCalledTimes(1);
+          expect(onWaitingCleared).toHaveBeenCalledWith('dispose');
+          expect(getToasts()).toHaveLength(0);
+          expect(pendingApply).toBeNull();
+          expect(capturedApply()).toBe(false);
+          expect(worker1.postMessage).not.toHaveBeenCalledWith({
+            type: 'FEED_ME_MAYBE_SKIP_WAITING',
+          });
+
+          // Repeated cleanup is idempotent.
+          cleanup();
+          expect(onWaitingCleared).toHaveBeenCalledTimes(1);
+        }
+
+        // 2. Dismissing a waiting worker suppresses re-prompts for that worker across
+        //    focus, visibilitychange, and offline -> online, but a newer waiting worker
+        //    resets dismissal and displays a fresh persistent toast.
+        {
+          const worker1 = createWaitingWorker('build-1');
+          const worker2 = createWaitingWorker('build-2');
+          const h = setupHarness(worker1);
+          const state: {
+            updateToastId: number | null;
+            activeWaitingWorker: ServiceWorker | null;
+            dismissedUpdateWorker: ServiceWorker | null;
+            pendingApply: (() => boolean) | null;
+          } = {
+            updateToastId: null,
+            activeWaitingWorker: null,
+            dismissedUpdateWorker: null,
+            pendingApply: null,
+          };
+
+          const showOrSkip = (
+            applyUpdate: () => boolean,
+            waitingWorker: ServiceWorker,
+          ) => {
+            if (
+              state.dismissedUpdateWorker &&
+              state.dismissedUpdateWorker !== waitingWorker
+            ) {
+              state.dismissedUpdateWorker = null;
+            }
+            state.activeWaitingWorker = waitingWorker;
+            state.pendingApply = applyUpdate;
+            if (
+              state.dismissedUpdateWorker === waitingWorker ||
+              !h.nav.onLine
+            ) {
+              return;
+            }
+            if (
+              state.updateToastId !== null &&
+              getToasts().some((t) => t.id === state.updateToastId)
+            ) {
+              return;
+            }
+            state.updateToastId = addToast(
+              'Update available',
+              'info',
+              0,
+              { label: 'Reload', run: () => void state.pendingApply?.() },
+              { persistent: true },
+            );
+          };
+
+          const onWaitingUpdate = vi.fn(showOrSkip);
+          const onWaitingCleared = vi.fn((reason?: string) => {
+            state.pendingApply = null;
+            state.activeWaitingWorker = null;
+            if (reason === 'controllerchange') {
+              state.dismissedUpdateWorker = null;
+            }
+            if (state.updateToastId !== null) {
+              removeToast(state.updateToastId);
+              state.updateToastId = null;
+            }
+          });
+
+          const cleanup = registerAuthenticatedServiceWorker({
+            enabled: true,
+            sessionId: 'sess-1',
+            pathname: '/',
+            waitingConfirmMs: 300,
+            onWaitingUpdate,
+            onWaitingCleared,
+          });
+          const [, runIdle] = [...h.idleCallbacks.entries()][0]!;
+          runIdle();
+          await Promise.resolve();
+          vi.advanceTimersByTime(300);
+
+          expect(onWaitingUpdate).toHaveBeenCalledTimes(1);
+          expect(onWaitingUpdate).toHaveBeenLastCalledWith(
+            expect.any(Function),
+            worker1,
+          );
+          expect(getToasts().map((t) => t.message)).toEqual([
+            'Update available',
+          ]);
+
+          // User dismisses toast for worker1.
+          state.dismissedUpdateWorker = state.activeWaitingWorker;
+          removeToast(state.updateToastId!);
+          state.updateToastId = null;
+          expect(getToasts()).toHaveLength(0);
+
+          // Same worker does not re-prompt on focus, visibilitychange, or offline -> online.
+          h.windowEvents.dispatch('focus');
+          h.documentEvents.dispatch('visibilitychange');
+          vi.advanceTimersByTime(500);
+          expect(getToasts()).toHaveLength(0);
+
+          h.nav.onLine = false;
+          h.windowEvents.dispatch('offline');
+          h.nav.onLine = true;
+          h.windowEvents.dispatch('online');
+          vi.advanceTimersByTime(300);
+          expect(getToasts()).toHaveLength(0);
+          expect(state.dismissedUpdateWorker).toBe(worker1);
+
+          // Newer waiting worker (worker2) replaces worker1 and shows a fresh toast.
+          worker1.state = 'redundant';
+          worker1.dispatch('statechange');
+          h.registration.installing = worker2;
+          h.registration.waiting = worker2;
+          h.regEvents.dispatch('updatefound');
+          vi.advanceTimersByTime(300);
+
+          expect(onWaitingUpdate).toHaveBeenLastCalledWith(
+            expect.any(Function),
+            worker2,
+          );
+          expect(state.dismissedUpdateWorker).toBeNull();
+          expect(getToasts().map((t) => t.message)).toEqual([
+            'Update available',
+          ]);
+
+          // Applying update posts SKIP_WAITING to worker2, returns true, and reloads once.
+          expect(state.pendingApply?.()).toBe(true);
+          expect(worker2.postMessage).toHaveBeenCalledWith({
+            type: 'FEED_ME_MAYBE_SKIP_WAITING',
+          });
+          h.swEvents.dispatch('controllerchange');
+          expect(onWaitingCleared).toHaveBeenCalledWith('controllerchange');
+          expect(state.dismissedUpdateWorker).toBeNull();
+          expect(h.reloadSpy).toHaveBeenCalledTimes(1);
+          expect(getToasts()).toHaveLength(0);
+
+          cleanup();
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('preserves live SW registration across allowed route navigation and clears toasts on /login, /onboarding, and sign-out', async () => {
+      vi.useFakeTimers();
+      try {
+        const layoutSvelte = readFileSync(
+          resolve(root, 'src/routes/+layout.svelte'),
+          'utf8',
+        );
+        expect(layoutSvelte).toContain(
+          'const serviceWorkerRegistrationAllowed = $derived(',
+        );
+        expect(layoutSvelte).toContain('isServiceWorkerRegistrationAllowed(');
+        expect(layoutSvelte).toContain(
+          'pathname: untrack(() => page.url.pathname)',
+        );
+        expect(layoutSvelte).not.toContain('updateToastDismissed');
+        expect(layoutSvelte).toContain('dismissedUpdateWorker');
+        expect(layoutSvelte).toContain(
+          'const applied = pendingUpdateApply?.() ?? false;',
+        );
+
+        const { addToast, getToasts, removeToast } =
+          await import('#lib/stores/toast.svelte.ts');
+        while (getToasts().length > 0) {
+          removeToast(getToasts()[0].id);
+        }
+
+        const createEventTarget = () => {
+          const listeners = new Map<string, Set<(event?: any) => void>>();
+          return {
+            addEventListener: vi.fn(
+              (type: string, cb: (event?: any) => void) => {
+                let set = listeners.get(type);
+                if (!set) {
+                  set = new Set();
+                  listeners.set(type, set);
+                }
+                set.add(cb);
+              },
+            ),
+            removeEventListener: vi.fn(
+              (type: string, cb: (event?: any) => void) => {
+                listeners.get(type)?.delete(cb);
+              },
+            ),
+            dispatch: (type: string, event?: any) => {
+              for (const cb of [...(listeners.get(type) ?? [])]) {
+                cb(event);
+              }
+            },
+          };
+        };
+
+        const worker = {
+          state: 'installed' as ServiceWorkerState,
+          postMessage: vi.fn(),
+          ...createEventTarget(),
+        };
+        const idleCallbacks = new Map<number, () => void>();
+        let nextIdleId = 1;
+        const swEvents = createEventTarget();
+        const reloadSpy = vi.fn();
+        const registration = {
+          waiting: worker,
+          installing: null,
+          update: vi.fn(async () => undefined),
+          ...createEventTarget(),
+        };
+        const registerSpy = vi.fn(async () => registration);
+
+        vi.stubGlobal('window', {
+          location: { origin: 'https://reader.example', reload: reloadSpy },
+          ...createEventTarget(),
+          requestIdleCallback: vi.fn((cb: () => void) => {
+            const id = nextIdleId++;
+            idleCallbacks.set(id, cb);
+            return id;
+          }),
+          cancelIdleCallback: vi.fn((id: number) => idleCallbacks.delete(id)),
+        });
+        vi.stubGlobal('document', {
+          readyState: 'complete',
+          visibilityState: 'visible',
+          querySelectorAll: () => [],
+          ...createEventTarget(),
+        });
+        vi.stubGlobal('navigator', {
+          onLine: true,
+          serviceWorker: {
+            controller: {} as ServiceWorker,
+            register: registerSpy,
+            addEventListener: swEvents.addEventListener,
+            removeEventListener: swEvents.removeEventListener,
+          },
+        });
+
+        // Mirror +layout.svelte's derived eligibility + effect lifecycle across route transitions.
+        const state: {
+          updateToastId: number | null;
+          activeWaitingWorker: ServiceWorker | null;
+          dismissedUpdateWorker: ServiceWorker | null;
+          pendingUpdateApply: (() => boolean) | null;
+        } = {
+          updateToastId: null,
+          activeWaitingWorker: null,
+          dismissedUpdateWorker: null,
+          pendingUpdateApply: null,
+        };
+        let lastAllowed: boolean | null = null;
+        let lastSessionId: string | undefined;
+        let effectCleanup: (() => void) | undefined;
+
+        const syncLayoutSwEffect = (
+          sessionId: string | undefined,
+          pathname: string,
+          setupComplete = true,
+        ) => {
+          const allowed = isServiceWorkerRegistrationAllowed(
+            sessionId,
+            pathname,
+            setupComplete,
+          );
+          if (allowed === lastAllowed && sessionId === lastSessionId) {
+            return;
+          }
+          effectCleanup?.();
+          effectCleanup = undefined;
+          lastAllowed = allowed;
+          lastSessionId = sessionId;
+
+          if (!allowed) {
+            state.pendingUpdateApply = null;
+            state.activeWaitingWorker = null;
+            if (!sessionId || sessionId === 'offline') {
+              state.dismissedUpdateWorker = null;
+            }
+            if (state.updateToastId !== null) {
+              removeToast(state.updateToastId);
+              state.updateToastId = null;
+            }
+            return;
+          }
+
+          effectCleanup = registerAuthenticatedServiceWorker({
+            enabled: true,
+            sessionId,
+            pathname,
+            setupComplete,
+            waitingConfirmMs: 300,
+            onWaitingUpdate: (applyUpdate, waitingWorker) => {
+              if (
+                state.dismissedUpdateWorker &&
+                state.dismissedUpdateWorker !== waitingWorker
+              ) {
+                state.dismissedUpdateWorker = null;
+              }
+              state.activeWaitingWorker = waitingWorker;
+              state.pendingUpdateApply = applyUpdate;
+              if (state.dismissedUpdateWorker === waitingWorker) return;
+              state.updateToastId = addToast(
+                'Update available',
+                'info',
+                0,
+                {
+                  label: 'Reload',
+                  run: () => void state.pendingUpdateApply?.(),
+                },
+                { persistent: true },
+              );
+            },
+            onWaitingCleared: (reason) => {
+              state.pendingUpdateApply = null;
+              state.activeWaitingWorker = null;
+              if (reason === 'controllerchange') {
+                state.dismissedUpdateWorker = null;
+              }
+              if (state.updateToastId !== null) {
+                removeToast(state.updateToastId);
+                state.updateToastId = null;
+              }
+            },
+          });
+        };
+
+        // Navigating across /, /saved, and /inbox does not dispose or re-register.
+        syncLayoutSwEffect('sess-1', '/');
+        [...idleCallbacks.values()].pop()!();
+        await Promise.resolve();
+        vi.advanceTimersByTime(300);
+        expect(registerSpy).toHaveBeenCalledTimes(1);
+        expect(getToasts().map((t) => t.message)).toEqual(['Update available']);
+
+        syncLayoutSwEffect('sess-1', '/saved');
+        syncLayoutSwEffect('sess-1', '/inbox');
+        expect(registerSpy).toHaveBeenCalledTimes(1);
+        expect(getToasts().map((t) => t.message)).toEqual(['Update available']);
+        expect(state.pendingUpdateApply?.()).toBe(true);
+        expect(worker.postMessage).toHaveBeenCalledWith({
+          type: 'FEED_ME_MAYBE_SKIP_WAITING',
+        });
+        swEvents.dispatch('controllerchange');
+        expect(reloadSpy).toHaveBeenCalledTimes(1);
+
+        // Navigating to /login clears the active update toast and pendingUpdateApply.
+        syncLayoutSwEffect('sess-1', '/login');
+        syncLayoutSwEffect('sess-1', '/');
+        [...idleCallbacks.values()].pop()!();
+        await Promise.resolve();
+        vi.advanceTimersByTime(300);
+        expect(getToasts().map((t) => t.message)).toEqual(['Update available']);
+        syncLayoutSwEffect('sess-1', '/login');
+        expect(getToasts()).toHaveLength(0);
+        expect(state.pendingUpdateApply).toBeNull();
+
+        // Navigating to /onboarding clears the active update toast and pendingUpdateApply.
+        syncLayoutSwEffect('sess-1', '/');
+        [...idleCallbacks.values()].pop()!();
+        await Promise.resolve();
+        vi.advanceTimersByTime(300);
+        expect(getToasts().map((t) => t.message)).toEqual(['Update available']);
+        syncLayoutSwEffect('sess-1', '/onboarding');
+        expect(getToasts()).toHaveLength(0);
+        expect(state.pendingUpdateApply).toBeNull();
+
+        // Signing out clears the toast, pendingUpdateApply, and dismissed worker reference.
+        syncLayoutSwEffect('sess-1', '/');
+        [...idleCallbacks.values()].pop()!();
+        await Promise.resolve();
+        vi.advanceTimersByTime(300);
+        state.dismissedUpdateWorker = state.activeWaitingWorker;
+        syncLayoutSwEffect(undefined, '/login');
+        expect(getToasts()).toHaveLength(0);
+        expect(state.pendingUpdateApply).toBeNull();
+        expect(state.dismissedUpdateWorker).toBeNull();
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 });

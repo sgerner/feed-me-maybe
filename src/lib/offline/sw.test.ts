@@ -22,6 +22,9 @@ const workerMocks = vi.hoisted(() => {
   const listeners = new Map<string, Array<(event: unknown) => void>>();
   const cacheFirstConfigs: Array<Record<string, unknown>> = [];
   const getCacheKeyForURL = vi.fn<(url: string) => string | null>(() => null);
+  const matchPrecache = vi.fn<(url: string) => Promise<Response | undefined>>(
+    async () => new Response('offline shell'),
+  );
   const navigatorState = { onLine: true };
 
   Object.defineProperty(globalThis, 'navigator', {
@@ -58,12 +61,17 @@ const workerMocks = vi.hoisted(() => {
     listeners,
     cacheFirstConfigs,
     getCacheKeyForURL,
+    matchPrecache,
     navigatorState,
     reset() {
       meta.clear();
       for (const store of stores.values()) store.clear();
       getCacheKeyForURL.mockReset();
       getCacheKeyForURL.mockReturnValue(null);
+      matchPrecache.mockReset();
+      matchPrecache.mockImplementation(
+        async () => new Response('offline shell'),
+      );
       navigatorState.onLine = true;
     },
   };
@@ -92,7 +100,7 @@ vi.mock('@vite-pwa/workbox-swkit/expiration', () => ({
 vi.mock('@vite-pwa/workbox-swkit/precaching', () => ({
   cleanupOutdatedCaches: vi.fn(),
   getCacheKeyForURL: workerMocks.getCacheKeyForURL,
-  matchPrecache: vi.fn(async () => new Response('offline shell')),
+  matchPrecache: workerMocks.matchPrecache,
   precacheAndRoute: vi.fn(),
 }));
 vi.mock('@vite-pwa/workbox-swkit/strategies', () => ({
@@ -215,6 +223,7 @@ vi.mock('./db', async (importOriginal) => {
   };
 });
 
+import { isOfflineCapableRoutePath } from './data-envelope';
 import {
   OFFLINE_CACHE_VERSION,
   type CachedLayoutFeedSummary,
@@ -1333,6 +1342,329 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
       maxEntries: 150,
       maxAgeSeconds: 30 * 24 * 60 * 60,
       purgeOnQuotaError: true,
+    });
+  });
+
+  describe('navigate fast-fail timeout and broad 5xx offline fallback', () => {
+    function createNavigateRequest(url: URL): Request {
+      const request = new Request(url);
+      Object.defineProperty(request, 'mode', {
+        value: 'navigate',
+        configurable: true,
+      });
+      return request;
+    }
+
+    function getNavigateHandler(): (ctx: {
+      request: Request;
+      url: URL;
+    }) => Promise<Response> {
+      const url = new URL('https://reader.example.com/inbox');
+      const request = createNavigateRequest(url);
+      const navRoute = workerMocks.routes.find((route) =>
+        route.match({ request, url }),
+      );
+      expect(navRoute).toBeDefined();
+      return navRoute!.handler as (ctx: {
+        request: Request;
+        url: URL;
+      }) => Promise<Response>;
+    }
+
+    function getDataHandler(): (ctx: {
+      request: Request;
+      url: URL;
+    }) => Promise<Response> {
+      const url = new URL('https://reader.example.com/inbox/__data.json');
+      const dataRoute = workerMocks.routes.find((route) =>
+        route.match({ request: new Request(url), url }),
+      );
+      expect(dataRoute).toBeDefined();
+      return dataRoute!.handler as (ctx: {
+        request: Request;
+        url: URL;
+      }) => Promise<Response>;
+    }
+
+    it('matches the 10 offline-capable route paths and rejects online-only routes', () => {
+      for (const path of [
+        '/',
+        '/inbox',
+        '/saved',
+        '/history',
+        '/search',
+        '/feeds',
+        '/digest',
+        '/recovery',
+        '/feeds/feed-123',
+        '/articles/art-456',
+        '/__data.json',
+        '/inbox/__data.json',
+        '/articles/art-456/__data.json',
+      ]) {
+        expect(isOfflineCapableRoutePath(path), path).toBe(true);
+      }
+
+      for (const path of [
+        '',
+        '/login',
+        '/settings',
+        '/offline',
+        '/api/articles',
+        '/feeds/feed-123/extra',
+        '/articles/art-456/extra',
+        '/login/__data.json',
+        '/settings/__data.json',
+      ]) {
+        expect(isOfflineCapableRoutePath(path), path).toBe(false);
+      }
+    });
+
+    it('falls back to /offline after 5,000 ms on a stalled navigate request without modifying RequestInit', async () => {
+      vi.useFakeTimers();
+      try {
+        const runNavigate = getNavigateHandler();
+        let rejectFetch!: (reason?: unknown) => void;
+        const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(
+          () =>
+            new Promise<Response>((_resolve, reject) => {
+              rejectFetch = reject;
+            }),
+        );
+
+        const url = new URL('https://reader.example.com/inbox');
+        const request = createNavigateRequest(url);
+        let settled = false;
+        const responsePromise = runNavigate({ request, url }).then((res) => {
+          settled = true;
+          return res;
+        });
+
+        expect(fetchSpy).toHaveBeenCalledTimes(1);
+        expect(fetchSpy.mock.calls[0]).toEqual([request]);
+        expect(vi.getTimerCount()).toBe(1);
+
+        await vi.advanceTimersByTimeAsync(4_999);
+        expect(settled).toBe(false);
+
+        await vi.advanceTimersByTimeAsync(1);
+        const response = await responsePromise;
+
+        expect(settled).toBe(true);
+        expect(vi.getTimerCount()).toBe(0);
+        expect(workerMocks.matchPrecache).toHaveBeenCalledWith('/offline');
+        expect(await response.text()).toBe('offline shell');
+
+        // Late rejection after timeout must not cause an unhandled rejection.
+        rejectFetch(new TypeError('Failed to fetch'));
+        await Promise.resolve();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('clears the navigation timeout timer when fetch resolves promptly', async () => {
+      vi.useFakeTimers();
+      try {
+        const runNavigate = getNavigateHandler();
+        vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+          new Response('<html>ok</html>', { status: 200 }),
+        );
+
+        const url = new URL('https://reader.example.com/inbox');
+        const response = await runNavigate({
+          request: createNavigateRequest(url),
+          url,
+        });
+
+        expect(response.status).toBe(200);
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('returns Response.error() when navigate fails or times out and precache misses', async () => {
+      workerMocks.matchPrecache.mockResolvedValue(undefined);
+      const runNavigate = getNavigateHandler();
+      vi.spyOn(globalThis, 'fetch').mockRejectedValue(
+        new TypeError('Failed to fetch'),
+      );
+
+      const url = new URL('https://reader.example.com/inbox');
+      const response = await runNavigate({
+        request: createNavigateRequest(url),
+        url,
+      });
+
+      expect(response.type).toBe('error');
+    });
+
+    it('serves /offline on 500, 502, 503, and 504 navigate responses for offline-capable routes and returns original 5xx on precache miss', async () => {
+      const runNavigate = getNavigateHandler();
+      const routes = [
+        '/',
+        '/inbox',
+        '/saved',
+        '/digest',
+        '/articles/art-1',
+        '/feeds/feed-1',
+      ];
+      for (const status of [500, 502, 503, 504]) {
+        for (const pathname of routes) {
+          workerMocks.matchPrecache.mockClear();
+          vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+            new Response(`Server error ${status}`, { status }),
+          );
+
+          const url = new URL(`https://reader.example.com${pathname}`);
+          const response = await runNavigate({
+            request: createNavigateRequest(url),
+            url,
+          });
+
+          expect(workerMocks.matchPrecache).toHaveBeenCalledWith('/offline');
+          expect(response.status).toBe(200);
+          expect(await response.text()).toBe('offline shell');
+        }
+      }
+
+      // If precache misses on 5xx, return the original 5xx response.
+      workerMocks.matchPrecache.mockResolvedValueOnce(undefined);
+      vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+        new Response('Bad Gateway', { status: 502 }),
+      );
+      const url = new URL('https://reader.example.com/inbox');
+      const passthrough = await runNavigate({
+        request: createNavigateRequest(url),
+        url,
+      });
+      expect(passthrough.status).toBe(502);
+      expect(await passthrough.text()).toBe('Bad Gateway');
+    });
+
+    it('passes through 500, 502, 503, and 504 navigate responses on /login and /settings', async () => {
+      const runNavigate = getNavigateHandler();
+      for (const pathname of ['/login', '/settings']) {
+        for (const status of [500, 502, 503, 504]) {
+          workerMocks.matchPrecache.mockClear();
+          vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+            new Response(`Server error ${status}`, { status }),
+          );
+
+          const url = new URL(`https://reader.example.com${pathname}`);
+          const response = await runNavigate({
+            request: createNavigateRequest(url),
+            url,
+          });
+
+          expect(workerMocks.matchPrecache).not.toHaveBeenCalled();
+          expect(response.status).toBe(status);
+          expect(await response.text()).toBe(`Server error ${status}`);
+        }
+      }
+    });
+
+    it('passes through 401, 403, 404, and 302 navigate responses unchanged', async () => {
+      const runNavigate = getNavigateHandler();
+      for (const status of [302, 401, 403, 404]) {
+        workerMocks.matchPrecache.mockClear();
+        vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+          new Response(`Status ${status}`, { status }),
+        );
+
+        const url = new URL('https://reader.example.com/inbox');
+        const response = await runNavigate({
+          request: createNavigateRequest(url),
+          url,
+        });
+
+        expect(workerMocks.matchPrecache).not.toHaveBeenCalled();
+        expect(response.status).toBe(status);
+      }
+    });
+
+    it('returns synthetic offline devalue envelope on 500, 502, 503, and 504 /__data.json responses for offline-capable routes when active-scope is set', async () => {
+      workerMocks.meta.set('active-scope', 'admin');
+      const runDataHandler = getDataHandler();
+
+      for (const status of [500, 502, 503, 504]) {
+        vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+          new Response(`Server error ${status}`, { status }),
+        );
+        const url = new URL(
+          'https://reader.example.com/inbox/__data.json?x-sveltekit-invalidated=11',
+        );
+        const response = await runDataHandler({
+          request: new Request(url),
+          url,
+        });
+
+        expect(response.status).toBe(200);
+        expect(response.headers.get('Content-Type')).toBe('application/json');
+        const payload = (await response.json()) as {
+          type: string;
+          nodes: Array<{ type: string; data?: unknown[] } | null>;
+        };
+        expect(payload.type).toBe('data');
+        expect(devalue.unflatten(payload.nodes[0]!.data!)).toMatchObject({
+          userId: 'admin',
+          sessionId: 'offline',
+          offlineFallback: true,
+        });
+        expect(devalue.unflatten(payload.nodes[1]!.data!)).toMatchObject({
+          offlineFallback: true,
+        });
+      }
+    });
+
+    it('passes through 500, 502, 503, and 504 /__data.json responses on online-only routes or when no offline envelope is produced', async () => {
+      workerMocks.meta.set('active-scope', 'admin');
+      const runDataHandler = getDataHandler();
+
+      for (const pathname of ['/login/__data.json', '/settings/__data.json']) {
+        for (const status of [500, 502, 503, 504]) {
+          vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+            new Response(`Server error ${status}`, { status }),
+          );
+          const url = new URL(`https://reader.example.com${pathname}`);
+          const response = await runDataHandler({
+            request: new Request(url),
+            url,
+          });
+
+          expect(response.status).toBe(status);
+          expect(await response.text()).toBe(`Server error ${status}`);
+        }
+      }
+
+      // Offline-capable route without active-scope returns original 5xx.
+      workerMocks.meta.delete('active-scope');
+      vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+        new Response('Service Unavailable', { status: 503 }),
+      );
+      const url = new URL('https://reader.example.com/inbox/__data.json');
+      const noScopeResponse = await runDataHandler({
+        request: new Request(url),
+        url,
+      });
+      expect(noScopeResponse.status).toBe(503);
+      expect(await noScopeResponse.text()).toBe('Service Unavailable');
+    });
+
+    it('passes through HTTP 401 on /__data.json unchanged', async () => {
+      workerMocks.meta.set('active-scope', 'admin');
+      const runDataHandler = getDataHandler();
+      vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+        new Response('Unauthorized', { status: 401 }),
+      );
+      const url = new URL('https://reader.example.com/inbox/__data.json');
+      const response = await runDataHandler({
+        request: new Request(url),
+        url,
+      });
+      expect(response.status).toBe(401);
+      expect(await response.text()).toBe('Unauthorized');
     });
   });
 });
