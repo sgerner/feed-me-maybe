@@ -156,4 +156,39 @@ describe('article-links', () => {
       }),
     ).toBe(0);
   });
+
+  it('strips tracking parameters from legacy primary and discussion URLs while preserving functional query params', () => {
+    expect(
+      resolveArticlePrimaryExternalUrl({
+        url: 'https://news.ycombinator.com/item?id=42&utm_source=rss',
+        external_url:
+          'https://publisher.example/story?utm_source=hn&utm_medium=social&fbclid=fb1&gclid=g1&dclid=d1&msclkid=m1&mc_cid=c1&mc_eid=e1&ref=main&source=feed&id=99#section',
+      }),
+    ).toBe(
+      'https://publisher.example/story?ref=main&source=feed&id=99#section',
+    );
+
+    expect(
+      resolveArticlePrimaryExternalUrl({
+        url: 'https://publisher.example/fallback?utm_campaign=weekly&gclid=g2&page=2',
+        external_url: '',
+      }),
+    ).toBe('https://publisher.example/fallback?page=2');
+
+    expect(
+      resolveArticleDiscussionUrl({
+        url: 'https://publisher.example/story',
+        comments_url:
+          'https://news.ycombinator.com/item?id=100&utm_source=rss&fbclid=fb2',
+      }),
+    ).toBe('https://news.ycombinator.com/item?id=100');
+
+    expect(
+      resolveArticleDiscussionUrl({
+        url: 'https://lobste.rs/s/xyz/story?utm_medium=email&mc_cid=c2&sort=new',
+        external_url: 'https://publisher.example/story',
+        comments_url: '',
+      }),
+    ).toBe('https://lobste.rs/s/xyz/story?sort=new');
+  });
 });

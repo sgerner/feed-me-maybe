@@ -847,11 +847,14 @@ describe('hooks.server handle auth and CSRF cookies', () => {
       expect(settingsDataRes.headers.get('Cache-Control')).toBe(
         'private, no-store',
       );
+      expect(settingsDataRes.headers.get('Referrer-Policy')).toBe(
+        'no-referrer',
+      );
       const settingsDataBody = await settingsDataRes.text();
       expect(settingsDataBody).not.toContain(rawSessionId!);
       expect(settingsDataBody).toContain(expectedClientSessionId);
 
-      // 4. Preserve explicit Cache-Control headers set by routes and do not override PWA assets
+      // 4. Preserve explicit Cache-Control and Referrer-Policy headers set by routes and do not override PWA assets
       testDb.db
         .prepare(
           "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('setup_complete', 'true', ?)",
@@ -868,11 +871,17 @@ describe('hooks.server handle auth and CSRF cookies', () => {
         resolve: async () =>
           new Response('data: ok\n\n', {
             status: 200,
-            headers: { 'Cache-Control': 'no-cache, no-transform' },
+            headers: {
+              'Cache-Control': 'no-cache, no-transform',
+              'Referrer-Policy': 'same-origin',
+            },
           }),
       });
       expect(explicitCacheRes.headers.get('Cache-Control')).toBe(
         'no-cache, no-transform',
+      );
+      expect(explicitCacheRes.headers.get('Referrer-Policy')).toBe(
+        'same-origin',
       );
 
       const swUrl = new URL('http://localhost/service-worker.js');
@@ -890,6 +899,7 @@ describe('hooks.server handle auth and CSRF cookies', () => {
           }),
       });
       expect(swRes.headers.get('Cache-Control')).toBeNull();
+      expect(swRes.headers.get('Referrer-Policy')).toBeNull();
     } finally {
       if (previousPassword === undefined) delete process.env.APP_PASSWORD;
       else process.env.APP_PASSWORD = previousPassword;

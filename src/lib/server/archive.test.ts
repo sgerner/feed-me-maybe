@@ -1701,13 +1701,13 @@ describe('archive fetching safety and challenge detection', () => {
       'href="https://93.184.216.34/essays/deep-dive#fn2"',
     );
     expect(cssExtracted?.content).toContain(
-      '<a href="https://93.184.216.34/essays/other-story#fn2" target="_blank" rel="noopener noreferrer">other post</a>',
+      '<a href="https://93.184.216.34/essays/other-story#fn2" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">other post</a>',
     );
     expect(cssExtracted?.content).toContain(
-      '<a href="https://93.184.216.34/essays/deep-dive?page=2#fn2" target="_blank" rel="noopener noreferrer">page two</a>',
+      '<a href="https://93.184.216.34/essays/deep-dive?page=2#fn2" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">page two</a>',
     );
     expect(cssExtracted?.content).toContain(
-      '<a href="https://external.example.org/essays/deep-dive#fn2" target="_blank" rel="noopener noreferrer">external site</a>',
+      '<a href="https://external.example.org/essays/deep-dive#fn2" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">external site</a>',
     );
 
     const snapshotHtml = essayHtml.replace(

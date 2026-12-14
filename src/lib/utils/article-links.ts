@@ -2,6 +2,7 @@ import {
   deriveRedditThreadPermalink,
   isRedditUrl,
 } from '#lib/reddit-comments.ts';
+import { stripTrackingParamsFromUrl } from '#lib/utils/tracking-url.ts';
 
 export type ArticleLinkRecord = {
   url: string;
@@ -15,7 +16,7 @@ function safeHttpHref(value: string | null | undefined): string {
     const parsed = new URL(value.trim());
     if (!['http:', 'https:'].includes(parsed.protocol)) return '';
     if (parsed.username || parsed.password) return '';
-    return parsed.href;
+    return stripTrackingParamsFromUrl(parsed.href);
   } catch {
     return '';
   }

@@ -6933,6 +6933,7 @@
                 class="flex items-center gap-1 underline transition-colors hover:text-primary-400"
                 target="_blank"
                 rel="noopener noreferrer"
+                referrerpolicy="no-referrer"
               >
                 <svg
                   xmlns="http://www.w3.org/2000/svg"
@@ -6961,6 +6962,7 @@
                 class="flex items-center gap-1 underline transition-colors hover:text-primary-400"
                 target="_blank"
                 rel="noopener noreferrer"
+                referrerpolicy="no-referrer"
                 title="Open discussion (c)"
               >
                 <svg
@@ -7532,6 +7534,7 @@
                     href={activeLightboxImage.linkHref}
                     target="_blank"
                     rel="noopener noreferrer"
+                    referrerpolicy="no-referrer"
                     class="action-btn ml-auto shrink-0 rounded-full !bg-white/10 px-3.5 !text-white no-underline hover:!bg-white/15"
                   >
                     <span>Open link</span>
@@ -8597,6 +8600,7 @@
             href={sourceHref}
             target="_blank"
             rel="noopener noreferrer"
+            referrerpolicy="no-referrer"
             class="action-btn min-h-11 w-full rounded-full px-3 no-underline hover:!text-primary-300"
             onclick={() => closeReaderMore()}
             aria-label={mode === 'archive'
@@ -8633,6 +8637,7 @@
               href={discussionHref}
               target="_blank"
               rel="noopener noreferrer"
+              referrerpolicy="no-referrer"
               class="action-btn min-h-11 w-full rounded-full px-3 no-underline hover:!text-primary-300"
               onclick={() => closeReaderMore()}
               aria-label="Discussion thread"

@@ -1,4 +1,5 @@
 import { validatePublicUrl } from '#lib/server/network.ts';
+import { isOutboundTrackingParam } from '#lib/utils/tracking-url.ts';
 
 export function normalizeSourceUrl(
   value: string,
@@ -15,12 +16,7 @@ export function normalizeSourceUrl(
 
     if (stripTracking) {
       for (const key of [...url.searchParams.keys()]) {
-        if (
-          /^utm_/i.test(key) ||
-          ['fbclid', 'gclid', 'dclid', 'msclkid', 'mc_cid', 'mc_eid'].includes(
-            key.toLowerCase(),
-          )
-        ) {
+        if (isOutboundTrackingParam(key)) {
           url.searchParams.delete(key);
         }
       }

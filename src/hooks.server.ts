@@ -342,21 +342,31 @@ export const handle: Handle = async ({ event, resolve }) => {
       });
     }
   }
-  if (
-    event.locals.sessionId &&
-    !isPwaAssetPath(event.url.pathname) &&
-    !response.headers.has('Cache-Control')
-  ) {
-    try {
-      response.headers.set('Cache-Control', PRIVATE_NO_STORE_CACHE_CONTROL);
-    } catch {
-      const headers = new Headers(response.headers);
-      headers.set('Cache-Control', PRIVATE_NO_STORE_CACHE_CONTROL);
-      response = new Response(response.body, {
-        status: response.status,
-        statusText: response.statusText,
-        headers,
-      });
+  if (event.locals.sessionId && !isPwaAssetPath(event.url.pathname)) {
+    const needsCacheControl = !response.headers.has('Cache-Control');
+    const needsReferrerPolicy = !response.headers.has('Referrer-Policy');
+    if (needsCacheControl || needsReferrerPolicy) {
+      try {
+        if (needsCacheControl) {
+          response.headers.set('Cache-Control', PRIVATE_NO_STORE_CACHE_CONTROL);
+        }
+        if (needsReferrerPolicy) {
+          response.headers.set('Referrer-Policy', 'no-referrer');
+        }
+      } catch {
+        const headers = new Headers(response.headers);
+        if (needsCacheControl) {
+          headers.set('Cache-Control', PRIVATE_NO_STORE_CACHE_CONTROL);
+        }
+        if (needsReferrerPolicy) {
+          headers.set('Referrer-Policy', 'no-referrer');
+        }
+        response = new Response(response.body, {
+          status: response.status,
+          statusText: response.statusText,
+          headers,
+        });
+      }
     }
   }
   return response;

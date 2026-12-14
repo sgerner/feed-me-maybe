@@ -18,6 +18,7 @@ import {
   recordMutationWatermarkAndRefreshIfRolledBack,
 } from '#lib/client/watermark-sync.ts';
 import { addToast } from '#lib/stores/toast.svelte.ts';
+import { stripTrackingParamsFromUrl } from '#lib/utils/tracking-url.ts';
 import * as offline from '#lib/offline/index.ts';
 import {
   applyMutationToCachedArticle,
@@ -1204,11 +1205,12 @@ export async function shareArticleLink(
   article: { title: string; url: string },
   copiedMessage = 'Article link copied',
 ): Promise<void> {
+  const cleanUrl = stripTrackingParamsFromUrl(article.url);
   try {
     if (navigator.share) {
-      await navigator.share({ title: article.title, url: article.url });
+      await navigator.share({ title: article.title, url: cleanUrl });
     } else {
-      await navigator.clipboard.writeText(article.url);
+      await navigator.clipboard.writeText(cleanUrl);
       addToast(copiedMessage, 'success');
     }
   } catch (error) {
