@@ -2142,7 +2142,18 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
     expect(document.activeElement).toBe(nextBtn);
 
     // 3. Activate Save SpinnerButton while enqueueOfflineMutation is still pending (e.g. replay holds outbox lock)
-    // -> applies optimistic UI state immediately, keeps controls interactive, retains focus, and surfaces errors on failure
+    // -> shows busy state without mutating UI or showing confirmation toast until persistence resolves, and retains focus
+    const step3OfflineUpdates: Array<Record<string, unknown>> = [];
+    const onStep3OfflineUpdate = (event: Event) => {
+      step3OfflineUpdates.push(
+        (event as CustomEvent<Record<string, unknown>>).detail,
+      );
+    };
+    env.window.addEventListener(
+      'feed-me-maybe:offline-article-updated',
+      onStep3OfflineUpdate,
+    );
+
     let resolveMutation!: () => void;
     offlineMocks.enqueueOfflineMutation.mockImplementationOnce(
       () =>
@@ -2162,40 +2173,43 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
     flushSync();
 
     expect(saveBtn.disabled).toBe(false);
-    expect(saveBtn.getAttribute('aria-busy')).toBe('false');
-    expect(saveBtn.getAttribute('aria-disabled')).toBe('false');
-    expect(saveBtn.textContent?.trim()).toBe('Unsave');
+    expect(saveBtn.getAttribute('aria-busy')).toBe('true');
+    expect(saveBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(saveBtn.textContent?.trim()).toBe('Save');
+    expect(dialog.textContent).not.toContain('Action queued for sync');
+    expect(step3OfflineUpdates).toHaveLength(0);
     expect(document.activeElement).toBe(saveBtn);
 
-    // Controls remain interactive even before the first enqueueOfflineMutation resolves
-    let rejectSecondMutation!: (reason?: unknown) => void;
-    offlineMocks.enqueueOfflineMutation.mockImplementationOnce(
-      () =>
-        new Promise<undefined>((_resolve, reject) => {
-          rejectSecondMutation = reject;
-        }),
-    );
+    // Subsequent action clicks are ignored while the pending write holds cachedActionPending
     const readToggleBtn = Array.from(
       dialog.querySelectorAll<HTMLButtonElement>(
         '[aria-label="Offline article actions"] button',
       ),
     ).find((btn) => btn.textContent?.trim().startsWith('Mark'))!;
+    const callsBeforeBlockedClick =
+      offlineMocks.enqueueOfflineMutation.mock.calls.length;
     readToggleBtn.click();
     flushSync();
-    expect(offlineMocks.enqueueOfflineMutation).toHaveBeenCalledTimes(3);
-
-    rejectSecondMutation(new Error('IndexedDB write failed'));
-    await vi.waitFor(() => {
-      flushSync();
-      expect(dialog.textContent).toContain(
-        'Could not queue the article action',
-      );
-    });
+    expect(offlineMocks.enqueueOfflineMutation).toHaveBeenCalledTimes(
+      callsBeforeBlockedClick,
+    );
 
     resolveMutation();
+    await vi.waitFor(() => {
+      flushSync();
+      expect(saveBtn.getAttribute('aria-busy')).toBe('false');
+      expect(saveBtn.getAttribute('aria-disabled')).toBe('false');
+      expect(saveBtn.textContent?.trim()).toBe('Unsave');
+      expect(dialog.textContent).toContain('Action queued for sync');
+    });
+    expect(step3OfflineUpdates).toHaveLength(1);
+    expect(step3OfflineUpdates[0]).toMatchObject({ id: 'q-2', saved: true });
     await tick();
-    flushSync();
-    expect(saveBtn.getAttribute('aria-busy')).toBe('false');
+    expect(document.activeElement).toBe(saveBtn);
+    env.window.removeEventListener(
+      'feed-me-maybe:offline-article-updated',
+      onStep3OfflineUpdate,
+    );
 
     // 4. Step back to first item, then Hide -> advances to second item and keeps focus inside dialog
     prevBtn.focus();
@@ -3050,6 +3064,285 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
       } else {
         globalThis.EventSource = originalEventSource;
       }
+    }
+  });
+
+  it('leaves cached reader UI, queue, and stream state unchanged when enqueueOfflineMutation rejects and defers neighbor open broadcasts until persistence resolves', async () => {
+    const Layout = (await import('./+layout.svelte')).default;
+    let openCachedArticle:
+      | ((
+          article: Record<string, unknown>,
+          options?: { origin?: string },
+        ) => Promise<void>)
+      | undefined;
+
+    const children = createRawSnippet(() => ({
+      render: () =>
+        '<button type="button" id="cached-opener-btn">Open Cached</button>',
+      setup: () => {
+        openCachedArticle =
+          getContext<typeof openCachedArticle>('openCachedArticle');
+      },
+    }));
+
+    const cachedOne = {
+      id: 'rej-1',
+      title: 'Rejection First Story',
+      url: 'https://example.com/rej-1',
+      content: '<p>First body</p>',
+      summary: 'First summary',
+      read: false,
+      saved: false,
+      hidden: false,
+      thumbs_down: false,
+    };
+    const cachedTwo = {
+      id: 'rej-2',
+      title: 'Rejection Second Story',
+      url: 'https://example.com/rej-2',
+      content: '<p>Second body</p>',
+      summary: 'Second summary',
+      read: false,
+      saved: false,
+      hidden: false,
+      thumbs_down: false,
+    };
+
+    offlineMocks.getCachedArticles.mockImplementation(async () => [
+      { ...cachedOne },
+      { ...cachedTwo },
+    ]);
+    offlineMocks.applyMutationToArticle.mockImplementation(
+      (article: Record<string, unknown>, type?: string) => {
+        if (type === 'open' || type === 'read') {
+          return { ...article, read: true };
+        }
+        if (type === 'save') {
+          return { ...article, saved: true };
+        }
+        if (type === 'hide') {
+          return { ...article, hidden: true, hide_reason: 'manual_hide' };
+        }
+        return { ...article };
+      },
+    );
+
+    const storageMap = new Map<string, string>();
+    const sessionStorageMock = {
+      getItem: (key: string) => storageMap.get(key) ?? null,
+      setItem: (key: string, val: string) => {
+        storageMap.set(key, String(val));
+      },
+      removeItem: (key: string) => {
+        storageMap.delete(key);
+      },
+      clear: () => storageMap.clear(),
+    };
+    Object.defineProperty(globalThis, 'sessionStorage', {
+      configurable: true,
+      writable: true,
+      value: sessionStorageMock,
+    });
+    Object.defineProperty(env.window, 'sessionStorage', {
+      configurable: true,
+      writable: true,
+      value: sessionStorageMock,
+    });
+    const initialQueuePayload = JSON.stringify({
+      ids: ['rej-1', 'rej-2'],
+      source: '/saved',
+      scope: 'admin',
+      updatedAt: Date.now(),
+    });
+    sessionStorageMock.setItem(
+      'feed-me-maybe:reader-queue',
+      initialQueuePayload,
+    );
+
+    pageState.page.url = new URL('http://localhost/saved');
+    pageState.page.route = { id: '/saved' };
+    const layoutData = {
+      sessionId: 'sess-1',
+      userId: 'admin',
+      feeds: [],
+      pinnedSearches: [],
+      totalFeeds: 1,
+      pausedFeeds: 0,
+      feedCategories: ['Tech'],
+      globalSettings: { articleOpenMode: 'app' as const, hideOnOpen: false },
+    };
+    pageState.page.data = layoutData;
+
+    const offlineUpdates: Array<Record<string, unknown>> = [];
+    const onOfflineUpdated = (event: Event) => {
+      offlineUpdates.push(
+        (event as CustomEvent<Record<string, unknown>>).detail,
+      );
+    };
+    env.window.addEventListener(
+      'feed-me-maybe:offline-article-updated',
+      onOfflineUpdated,
+    );
+
+    try {
+      mounted = mount(Layout, {
+        target: env.container,
+        props: {
+          children,
+          data: layoutData,
+        },
+      });
+      flushSync();
+
+      const dialog = env.container.querySelector('dialog') as HTMLDialogElement;
+      Object.defineProperty(dialog, 'open', {
+        configurable: true,
+        get: () => dialog.hasAttribute('open'),
+      });
+      dialog.showModal = vi.fn(() => {
+        dialog.setAttribute('open', '');
+      });
+      dialog.close = vi.fn(() => {
+        dialog.removeAttribute('open');
+        dialog.dispatchEvent(new Event('close'));
+      });
+
+      await openCachedArticle!(cachedOne, { origin: '/saved' });
+      await tick();
+      flushSync();
+
+      const getActionButton = (label: string) =>
+        Array.from(
+          dialog.querySelectorAll<HTMLButtonElement>(
+            '[aria-label="Offline article actions"] button',
+          ),
+        ).find((btn) => btn.textContent?.trim() === label)!;
+      const getHeaderButton = (label: string) =>
+        Array.from(
+          dialog.querySelectorAll<HTMLButtonElement>('form button'),
+        ).find((btn) => btn.textContent?.trim() === label)!;
+
+      // 1. Rejected Save leaves button label, modal, queue, and stream listeners untouched
+      let rejectSave!: (reason?: unknown) => void;
+      offlineMocks.enqueueOfflineMutation.mockImplementationOnce(
+        () =>
+          new Promise<undefined>((_resolve, reject) => {
+            rejectSave = reject;
+          }),
+      );
+      const saveBtn = getActionButton('Save');
+      saveBtn.focus();
+      saveBtn.click();
+      flushSync();
+
+      expect(saveBtn.getAttribute('aria-busy')).toBe('true');
+      expect(saveBtn.textContent?.trim()).toBe('Save');
+
+      rejectSave(new Error('QuotaExceededError'));
+      await vi.waitFor(() => {
+        flushSync();
+        expect(saveBtn.getAttribute('aria-busy')).toBe('false');
+        expect(dialog.textContent).toContain(
+          'Could not queue the article action',
+        );
+      });
+      expect(dialog.textContent).not.toContain('Action queued for sync');
+      expect(saveBtn.textContent?.trim()).toBe('Save');
+      expect(dialog.open).toBe(true);
+      expect(dialog.querySelector('#offline-article-title')?.textContent).toBe(
+        'Rejection First Story',
+      );
+      expect(sessionStorageMock.getItem('feed-me-maybe:reader-queue')).toBe(
+        initialQueuePayload,
+      );
+      expect(offlineUpdates).toHaveLength(0);
+
+      // 2. Rejected Hide does not advance, close, dismiss queue, or emit stream updates
+      let rejectHide!: (reason?: unknown) => void;
+      offlineMocks.enqueueOfflineMutation.mockImplementationOnce(
+        () =>
+          new Promise<undefined>((_resolve, reject) => {
+            rejectHide = reject;
+          }),
+      );
+      const hideBtn = getActionButton('Hide');
+      hideBtn.focus();
+      hideBtn.click();
+      flushSync();
+
+      expect(hideBtn.getAttribute('aria-busy')).toBe('true');
+      rejectHide(new Error('IndexedDB transaction aborted'));
+      await vi.waitFor(() => {
+        flushSync();
+        expect(hideBtn.getAttribute('aria-busy')).toBe('false');
+      });
+      expect(dialog.textContent).toContain(
+        'Could not queue the article action',
+      );
+      expect(dialog.textContent).not.toContain('Action queued for sync');
+      expect(hideBtn.textContent?.trim()).toBe('Hide');
+      expect(dialog.open).toBe(true);
+      expect(dialog.querySelector('#offline-article-title')?.textContent).toBe(
+        'Rejection First Story',
+      );
+      expect(sessionStorageMock.getItem('feed-me-maybe:reader-queue')).toBe(
+        initialQueuePayload,
+      );
+      expect(offlineUpdates).toHaveLength(0);
+
+      // 3. Rejected 'open' write in openCachedQueueNeighbor still shows neighbor immediately but emits no stream update
+      let rejectOpenNext!: (reason?: unknown) => void;
+      offlineMocks.enqueueOfflineMutation.mockImplementationOnce(
+        () =>
+          new Promise<undefined>((_resolve, reject) => {
+            rejectOpenNext = reject;
+          }),
+      );
+      const nextBtn = getHeaderButton('Next');
+      nextBtn.click();
+      await vi.waitFor(() => {
+        flushSync();
+        expect(
+          dialog.querySelector('#offline-article-title')?.textContent,
+        ).toBe('Rejection Second Story');
+      });
+      expect(offlineUpdates).toHaveLength(0);
+
+      rejectOpenNext(new Error('IndexedDB open write failed'));
+      await tick();
+      await Promise.resolve();
+      flushSync();
+      expect(offlineUpdates).toHaveLength(0);
+      expect(dialog.textContent).not.toContain('Action queued for sync');
+
+      // 4. Resolved 'open' write in openCachedQueueNeighbor dispatches stream update only after persistence resolves
+      let resolveOpenPrev!: () => void;
+      offlineMocks.enqueueOfflineMutation.mockImplementationOnce(
+        () =>
+          new Promise<undefined>((resolve) => {
+            resolveOpenPrev = () => resolve(undefined);
+          }),
+      );
+      const prevBtn = getHeaderButton('Previous');
+      prevBtn.click();
+      await vi.waitFor(() => {
+        flushSync();
+        expect(
+          dialog.querySelector('#offline-article-title')?.textContent,
+        ).toBe('Rejection First Story');
+      });
+      expect(offlineUpdates).toHaveLength(0);
+
+      resolveOpenPrev();
+      await vi.waitFor(() => {
+        expect(offlineUpdates).toHaveLength(1);
+      });
+      expect(offlineUpdates[0]).toMatchObject({ id: 'rej-1', read: true });
+    } finally {
+      env.window.removeEventListener(
+        'feed-me-maybe:offline-article-updated',
+        onOfflineUpdated,
+      );
     }
   });
 });
