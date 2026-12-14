@@ -1,6 +1,9 @@
 const SW_UPDATE_CHECK_INTERVAL_MS = 60_000;
 const SW_WAITING_CONFIRM_MS = 500;
 
+export type WaitingClearedReason =
+  'controllerchange' | 'offline' | 'statechange' | 'dispose';
+
 export interface RegisterAuthenticatedSwOptions {
   enabled?: boolean;
   sessionId: string | null | undefined;
@@ -10,8 +13,11 @@ export interface RegisterAuthenticatedSwOptions {
   fallbackDelayMs?: number;
   updateIntervalMs?: number;
   waitingConfirmMs?: number;
-  onWaitingUpdate?: (applyUpdate: () => void) => void;
-  onWaitingCleared?: () => void;
+  onWaitingUpdate?: (
+    applyUpdate: () => boolean,
+    waitingWorker: ServiceWorker,
+  ) => void;
+  onWaitingCleared?: (reason?: WaitingClearedReason) => void;
 }
 
 export function isServiceWorkerRegistrationAllowed(
@@ -134,7 +140,7 @@ export function registerAuthenticatedServiceWorker(
         handleWaitingStateChange,
       );
       trackedWaiting = null;
-      options.onWaitingCleared?.();
+      options.onWaitingCleared?.('statechange');
     }
   };
 
@@ -146,15 +152,17 @@ export function registerAuthenticatedServiceWorker(
     trackedWaiting = null;
   };
 
-  const applyUpdate = () => {
-    if (disposed || navigator.onLine === false) return;
+  const applyUpdate = (): boolean => {
+    if (disposed || navigator.onLine === false) return false;
     const waiting = activeRegistration?.waiting;
-    if (!waiting) return;
+    if (!waiting) return false;
     reloadOnControllerChange = true;
     try {
       waiting.postMessage({ type: 'FEED_ME_MAYBE_SKIP_WAITING' });
+      return true;
     } catch {
       reloadOnControllerChange = false;
+      return false;
     }
   };
 
@@ -171,6 +179,7 @@ export function registerAuthenticatedServiceWorker(
       return;
     }
     if (trackedWaiting !== worker) {
+      clearWaitingConfirmTimer();
       untrackWaitingWorker();
       trackedWaiting = worker;
       trackedWaiting.addEventListener?.(
@@ -205,7 +214,7 @@ export function registerAuthenticatedServiceWorker(
         return;
       }
       notifiedWaitingWorker = currentWaiting;
-      options.onWaitingUpdate?.(applyUpdate);
+      options.onWaitingUpdate?.(applyUpdate, currentWaiting);
     }, waitingConfirmMs);
   };
 
@@ -263,7 +272,7 @@ export function registerAuthenticatedServiceWorker(
     clearWaitingConfirmTimer();
     notifiedWaitingWorker = null;
     untrackWaitingWorker();
-    options.onWaitingCleared?.();
+    options.onWaitingCleared?.('controllerchange');
     if (reloadOnControllerChange && !reloading && navigator.onLine !== false) {
       reloading = true;
       reloadOnControllerChange = false;
@@ -276,7 +285,7 @@ export function registerAuthenticatedServiceWorker(
     clearWaitingConfirmTimer();
     reloadOnControllerChange = false;
     notifiedWaitingWorker = null;
-    options.onWaitingCleared?.();
+    options.onWaitingCleared?.('offline');
   };
 
   const handleOnline = () => {
@@ -367,6 +376,7 @@ export function registerAuthenticatedServiceWorker(
   }
 
   return () => {
+    if (disposed) return;
     disposed = true;
     clearWaitingConfirmTimer();
     reloadOnControllerChange = false;
@@ -403,5 +413,6 @@ export function registerAuthenticatedServiceWorker(
     window.removeEventListener('online', handleOnline);
     document.removeEventListener('visibilitychange', handleVisibilityChange);
     activeRegistration = null;
+    options.onWaitingCleared?.('dispose');
   };
 }
