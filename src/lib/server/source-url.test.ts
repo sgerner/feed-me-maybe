@@ -110,6 +110,21 @@ describe('source URL normalization', () => {
     expect(normalizeFeedInputUrl('feed://http://example.com/rss.xml')).toBe(
       'http://example.com/rss.xml',
     );
+    expect(normalizeFeedInputUrl('web+feed://example.com/rss.xml')).toBe(
+      'https://example.com/rss.xml',
+    );
+    expect(normalizeFeedInputUrl('web+feed:https://example.com/rss.xml')).toBe(
+      'https://example.com/rss.xml',
+    );
+    expect(normalizeFeedInputUrl('web+feed:http://example.com/rss.xml')).toBe(
+      'http://example.com/rss.xml',
+    );
+    expect(normalizeFeedInputUrl('web+feed://http://example.com/rss.xml')).toBe(
+      'http://example.com/rss.xml',
+    );
+    expect(normalizeFeedInputUrl('WEB+FEED://example.com/rss.xml')).toBe(
+      'https://example.com/rss.xml',
+    );
 
     const handleNormalized = normalizeExplicitFeedUriOrHandle(
       '@Gargron@mastodon.social',
@@ -137,6 +152,10 @@ describe('source URL normalization', () => {
       'feed://127.0.0.1/rss.xml',
       'feed:http://localhost:8080/rss',
       'feed:javascript:alert(1)',
+      'web+feed://127.0.0.1/rss.xml',
+      'web+feed:http://localhost:8080/rss',
+      'web+feed:javascript:alert(1)',
+      'web+feed://',
       '@user@127.0.0.1',
       '@user@localhost',
     ]) {

@@ -425,6 +425,12 @@ export default defineConfig({
           start_url: '/',
           scope: '/',
           categories: ['news', 'productivity'],
+          protocol_handlers: [
+            {
+              protocol: 'web+feed',
+              url: '/feeds?subscribe=%s',
+            },
+          ],
           shortcuts: [
             {
               name: 'Inbox',

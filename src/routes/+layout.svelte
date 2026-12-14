@@ -240,6 +240,7 @@
   let coordinatorNeedsSignIn = $state(isSessionExpired());
   let liveStreamNeedsSignIn = $state(false);
   let showAddFeedModal = $state(false);
+  let addFeedInitialUrl = $state('');
   let addFeedBusy = $state(false);
   let addFeedDialogEl = $state<HTMLDivElement | null>(null);
   let addFeedPreviouslyFocused: HTMLElement | null = null;
@@ -1599,9 +1600,14 @@
     mainContentEl?.focus({ preventScroll: true });
   }
 
-  afterNavigate(() => {
+  afterNavigate((navigation) => {
     shortcutDispatcher.reset();
-    if (showAddFeedModal) {
+    const keepSubscribeHandoffModal =
+      showAddFeedModal &&
+      addFeedInitialUrl.length > 0 &&
+      navigation?.to?.url.pathname === '/feeds' &&
+      Boolean(navigation.to.url.searchParams.get('subscribe')?.trim());
+    if (showAddFeedModal && !keepSubscribeHandoffModal) {
       suppressAddFeedCleanupFocus = true;
     }
     const shouldFocusFromQuickJump = showQuickJump || pendingQuickJumpFocus;
@@ -1609,8 +1615,10 @@
       suppressQuickJumpCleanupFocus = true;
     }
     pendingQuickJumpFocus = false;
-    addFeedBusy = false;
-    showAddFeedModal = false;
+    if (!keepSubscribeHandoffModal) {
+      addFeedBusy = false;
+      showAddFeedModal = false;
+    }
     showShortcuts = false;
     showQuickJump = false;
     if (cachedReader?.open) {
@@ -2420,9 +2428,12 @@
 
   function openAddFeedModal(options?: {
     previouslyFocused?: HTMLElement | null;
+    initialUrl?: string;
   }) {
     suppressAddFeedCleanupFocus = false;
     addFeedBusy = false;
+    addFeedInitialUrl =
+      typeof options?.initialUrl === 'string' ? options.initialUrl.trim() : '';
     addFeedPreviouslyFocused =
       options?.previouslyFocused !== undefined
         ? options.previouslyFocused
@@ -2433,7 +2444,11 @@
     showAddFeedModal = true;
   }
 
-  setContext('openAddFeed', () => openAddFeedModal());
+  setContext('openAddFeed', (initialUrl?: string) =>
+    openAddFeedModal(
+      typeof initialUrl === 'string' ? { initialUrl } : undefined,
+    ),
+  );
 
   function guardSyncStatusFocus(mutate: () => void) {
     const hadStatusFocus =
@@ -3163,6 +3178,7 @@
       suppressAddFeedCleanupFocus = false;
       addFeedPreviouslyFocused = null;
       addFeedBusy = false;
+      addFeedInitialUrl = '';
       if (!suppressRestore) {
         focusFirstAvailable([opener, () => mainContentEl], {
           preventScroll: true,
@@ -5840,6 +5856,7 @@
             submitLabel="Add Feed"
             submittingLabel="Adding..."
             allowAddAnother={true}
+            initialPreviewUrl={addFeedInitialUrl}
             onBusyChange={(busy) => {
               addFeedBusy = busy;
             }}
