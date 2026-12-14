@@ -111,7 +111,9 @@ describe('offline PWA contract', () => {
     expect(dataEnvelope).toContain("routePath === '/history'");
     expect(dataEnvelope).toContain("routePath === '/search'");
     expect(dataEnvelope).toContain('savedSearches: 1');
-    expect(serviceWorker).toContain('return await fetch(request)');
+    expect(serviceWorker).toContain('fetch(request)');
+    expect(serviceWorker).toContain('NAVIGATE_NETWORK_TIMEOUT_MS');
+    expect(serviceWorker).toContain('isOfflineCapableRoutePath');
     expect(serviceWorker).toContain(
       "const PRIVATE_CACHE_NAMES = ['feed-me-maybe-article-images-v1'];",
     );

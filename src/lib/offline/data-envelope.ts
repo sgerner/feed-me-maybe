@@ -204,11 +204,35 @@ function buildOfflineReadingCheckpoint(
   };
 }
 
+const OFFLINE_CAPABLE_STATIC_PATHS = new Set([
+  '/',
+  '/inbox',
+  '/saved',
+  '/history',
+  '/search',
+  '/feeds',
+  '/digest',
+  '/recovery',
+]);
+
+export function isOfflineCapableRoutePath(pathname: string): boolean {
+  if (!pathname.startsWith('/')) return false;
+  const routePath = pathname.replace(/\/__data\.json$/, '') || '/';
+  return (
+    OFFLINE_CAPABLE_STATIC_PATHS.has(routePath) ||
+    /^\/feeds\/[^/]+$/.test(routePath) ||
+    /^\/articles\/[^/]+$/.test(routePath)
+  );
+}
+
 export function buildOfflineDataEnvelope(
   url: URL,
   options: OfflineDataEnvelopeOptions = {},
 ): OfflineDataEnvelope | null {
   const routePath = url.pathname.replace(/\/__data\.json$/, '') || '/';
+  if (!isOfflineCapableRoutePath(routePath)) {
+    return null;
+  }
   const feedDetailMatch = /^\/feeds\/([^/]+)$/.exec(routePath);
   const articleDetailMatch = /^\/articles\/([^/]+)$/.exec(routePath);
   const isStreamRoute =
@@ -218,18 +242,6 @@ export function buildOfflineDataEnvelope(
   const isFeedsListRoute = routePath === '/feeds';
   const isDigestRoute = routePath === '/digest';
   const isRecoveryRoute = routePath === '/recovery';
-  if (
-    !isStreamRoute &&
-    !isHistoryRoute &&
-    !isSearchRoute &&
-    !isFeedsListRoute &&
-    !isDigestRoute &&
-    !isRecoveryRoute &&
-    !feedDetailMatch &&
-    !articleDetailMatch
-  ) {
-    return null;
-  }
 
   let decodedFeedId = '';
   if (feedDetailMatch) {
