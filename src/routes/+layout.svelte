@@ -2136,14 +2136,6 @@
       focusGuard.retain(fallbacks, { preventScroll: true });
     }
     if (shouldRecordOpen) {
-      cachedAvailableArticles = cachedAvailableArticles.map((entry) =>
-        entry.id === target.id ? nextRead : entry,
-      );
-      window.dispatchEvent(
-        new CustomEvent('feed-me-maybe:offline-article-updated', {
-          detail: nextRead,
-        }),
-      );
       void enqueueOfflineMutation(scope, {
         articleId: target.id,
         type: 'open',
@@ -2151,6 +2143,15 @@
         articleSnapshot: target,
       })
         .then(() => {
+          if (scope !== userId) return;
+          cachedAvailableArticles = cachedAvailableArticles.map((entry) =>
+            entry.id === target.id ? nextRead : entry,
+          );
+          window.dispatchEvent(
+            new CustomEvent('feed-me-maybe:offline-article-updated', {
+              detail: nextRead,
+            }),
+          );
           void refreshOfflineStatus(scope);
         })
         .catch(() => {
@@ -2179,18 +2180,13 @@
         getQueueDismissalChange(cachedReaderOrigin, type) === true);
     const nextNeighborBeforeDismiss = cachedQueueNeighbors.next;
     cachedActionPending = true;
-    void enqueueOfflineMutation(scope, {
-      articleId: article.id,
-      type,
-      articleSnapshot: article,
-    })
-      .then(() => {
-        void refreshOfflineStatus(scope);
-      })
-      .catch(() => {
-        addToast('Could not queue the article action', 'error');
-      });
     try {
+      await enqueueOfflineMutation(scope, {
+        articleId: article.id,
+        type,
+        articleSnapshot: article,
+      });
+      if (scope !== userId) return;
       if (cachedArticle?.id === article.id) {
         const updated = applyMutationToArticle(cachedArticle, type);
         cachedArticle = updated;
@@ -2217,9 +2213,13 @@
           }
         }
       }
+      if (scope !== userId) return;
       addToast('Action queued for sync', 'info');
+      void refreshOfflineStatus(scope);
     } catch {
-      addToast('Could not queue the article action', 'error');
+      if (scope === userId) {
+        addToast('Could not queue the article action', 'error');
+      }
     } finally {
       cachedActionPending = false;
       await tick();
