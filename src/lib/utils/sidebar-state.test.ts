@@ -30,6 +30,7 @@ import {
   getActiveArticleSort,
   getBrowseSourcesOpen,
   getOpenSidebarCategories,
+  getReaderFocusMode,
   getSessionArticleSort,
   getSidebarUnreadOnly,
   getUnreadToggleHref,
@@ -40,6 +41,7 @@ import {
   resolveAutoExpandedSidebarTargets,
   setBrowseSourcesOpen,
   setOpenSidebarCategories,
+  setReaderFocusMode,
   setSidebarUnreadOnly,
   SIDEBAR_STATE_CHANGE_EVENT,
   toggleSidebarCategoryOpen,
@@ -615,5 +617,53 @@ describe('sidebar-state utilities', () => {
     expect(
       describeSearchReturnTarget(new URL('http://localhost/settings')),
     ).toBeNull();
+  });
+
+  it('persists reader focus mode in sessionStorage with in-memory fallback when sessionStorage throws', () => {
+    const sessionMap = new Map<string, string>();
+    vi.stubGlobal('sessionStorage', {
+      getItem: vi.fn((key: string) => sessionMap.get(key) ?? null),
+      setItem: vi.fn((key: string, value: string) => {
+        sessionMap.set(key, value);
+      }),
+      removeItem: vi.fn((key: string) => {
+        sessionMap.delete(key);
+      }),
+    });
+
+    expect(getReaderFocusMode()).toBe(false);
+
+    setReaderFocusMode(true);
+    expect(getReaderFocusMode()).toBe(true);
+    expect(sessionMap.get('feed-me-maybe:reader-focus-mode')).toBe('true');
+
+    // Simulates a fresh module cache read backed by sessionStorage
+    resetSidebarSessionStateForTests();
+    sessionMap.set('feed-me-maybe:reader-focus-mode', 'true');
+    expect(getReaderFocusMode()).toBe(true);
+
+    setReaderFocusMode(false);
+    expect(getReaderFocusMode()).toBe(false);
+    expect(sessionMap.has('feed-me-maybe:reader-focus-mode')).toBe(false);
+
+    // Falls back to in-memory state when sessionStorage throws
+    resetSidebarSessionStateForTests();
+    vi.stubGlobal('sessionStorage', {
+      getItem: () => {
+        throw new Error('Blocked');
+      },
+      setItem: () => {
+        throw new Error('Blocked');
+      },
+      removeItem: () => {
+        throw new Error('Blocked');
+      },
+    });
+
+    expect(getReaderFocusMode()).toBe(false);
+    setReaderFocusMode(true);
+    expect(getReaderFocusMode()).toBe(true);
+    setReaderFocusMode(false);
+    expect(getReaderFocusMode()).toBe(false);
   });
 });

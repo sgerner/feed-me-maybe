@@ -52,6 +52,15 @@ const BROWSE_SOURCES_OPEN_KEY = 'feed-me-maybe:sidebar-browse-open';
 const OPEN_CATEGORIES_KEY = 'feed-me-maybe:sidebar-open-categories';
 const SIDEBAR_UNREAD_ONLY_KEY = 'feed-me-maybe:sidebar-unread-only';
 const SESSION_ARTICLE_SORT_KEY = 'feed-me-maybe:session-article-sort';
+const SESSION_READER_FOCUS_MODE_KEY = 'feed-me-maybe:reader-focus-mode';
+
+export const READER_FOCUS_CONTEXT_KEY = 'feed-me-maybe:reader-focus';
+
+export type ReaderFocusContext = {
+  readonly active: boolean;
+  setFocusMode: (enabled: boolean) => void;
+  toggleFocusMode: () => boolean;
+};
 
 export const SIDEBAR_STATE_CHANGE_EVENT = 'feed-me-maybe:sidebar-state-change';
 export const FEED_STATE_SYNC_EVENT = 'feed-me-maybe:feed-state-sync';
@@ -108,6 +117,7 @@ let sessionBrowseSourcesOpen: boolean | undefined;
 let sessionOpenCategories: string[] | undefined;
 let sessionSidebarUnreadOnly: boolean | undefined;
 let sessionArticleSort: ArticleStreamSort | undefined;
+let sessionReaderFocusMode: boolean | undefined;
 
 if (
   typeof window !== 'undefined' &&
@@ -116,6 +126,14 @@ if (
   window.addEventListener('feed-me-maybe:private-data-cleared', () => {
     sessionOpenCategories = undefined;
     sessionArticleSort = undefined;
+    sessionReaderFocusMode = undefined;
+    try {
+      if (typeof sessionStorage !== 'undefined') {
+        sessionStorage.removeItem(SESSION_READER_FOCUS_MODE_KEY);
+      }
+    } catch {
+      // Ignore restricted sessionStorage errors.
+    }
   });
 }
 
@@ -286,14 +304,47 @@ export function isArticleStreamPathname(pathname: string): boolean {
   );
 }
 
+export function getReaderFocusMode(): boolean {
+  if (sessionReaderFocusMode !== undefined) return sessionReaderFocusMode;
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      const stored =
+        sessionStorage.getItem(SESSION_READER_FOCUS_MODE_KEY) === 'true';
+      sessionReaderFocusMode = stored;
+      return stored;
+    }
+  } catch {
+    // Ignore restricted sessionStorage errors.
+  }
+  return false;
+}
+
+export function setReaderFocusMode(enabled: boolean): void {
+  const normalized = Boolean(enabled);
+  sessionReaderFocusMode = normalized;
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      if (normalized) {
+        sessionStorage.setItem(SESSION_READER_FOCUS_MODE_KEY, 'true');
+      } else {
+        sessionStorage.removeItem(SESSION_READER_FOCUS_MODE_KEY);
+      }
+    }
+  } catch {
+    // Keep in-memory sessionReaderFocusMode fallback.
+  }
+}
+
 export function resetSidebarSessionStateForTests(): void {
   sessionBrowseSourcesOpen = undefined;
   sessionOpenCategories = undefined;
   sessionSidebarUnreadOnly = undefined;
   sessionArticleSort = undefined;
+  sessionReaderFocusMode = undefined;
   try {
     if (typeof sessionStorage !== 'undefined') {
       sessionStorage.removeItem(SESSION_ARTICLE_SORT_KEY);
+      sessionStorage.removeItem(SESSION_READER_FOCUS_MODE_KEY);
     }
   } catch {
     // Ignore restricted sessionStorage errors.

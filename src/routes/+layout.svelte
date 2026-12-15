@@ -122,10 +122,14 @@
     filterSidebarFeedGroups,
     getActiveArticleSort,
     getOpenSidebarCategories,
+    getReaderFocusMode,
     getSidebarUnreadOnly,
     getUnreadToggleHref,
     isArticleStreamPathname,
+    READER_FOCUS_CONTEXT_KEY,
+    type ReaderFocusContext,
     resolveAutoExpandedSidebarTargets,
+    setReaderFocusMode,
     setSessionArticleSort,
     setSidebarUnreadOnly,
     SHELL_FEED_STATE_CONTEXT_KEY,
@@ -210,6 +214,7 @@
 
   let sidebarOpen = $state(false);
   let isMobileViewport = $state(false);
+  let readerFocusMode = $state(false);
   let sidebarEl = $state<HTMLElement | null>(null);
   let mainContentEl = $state<HTMLElement | null>(null);
   let mobileMoreButtonEl = $state<HTMLButtonElement | null>(null);
@@ -1362,6 +1367,7 @@
       sidebarUnreadOnly = getSidebarUnreadOnly();
     };
     syncSidebarPreferences();
+    readerFocusMode = getReaderFocusMode();
     sidebarStateHydrated = true;
     cachedSpeechRate = readStoredSpeechRate();
     cachedPreferredVoiceURI = readStoredSpeechVoice();
@@ -3444,6 +3450,34 @@
     focusMainContent,
   });
 
+  function moveFocusOutOfCollapsedSidebar() {
+    if (typeof document === 'undefined' || !sidebarEl) return;
+    const active = document.activeElement;
+    if (active && (active === sidebarEl || sidebarEl.contains(active))) {
+      focusMainContent();
+    }
+  }
+
+  function setReaderFocusModeState(enabled: boolean): boolean {
+    const next = Boolean(enabled);
+    readerFocusMode = next;
+    setReaderFocusMode(next);
+    if (!isMobileViewport && isArticleView && next) {
+      moveFocusOutOfCollapsedSidebar();
+    }
+    return next;
+  }
+
+  setContext<ReaderFocusContext>(READER_FOCUS_CONTEXT_KEY, {
+    get active() {
+      return readerFocusMode;
+    },
+    setFocusMode: (enabled) => {
+      setReaderFocusModeState(enabled);
+    },
+    toggleFocusMode: () => setReaderFocusModeState(!readerFocusMode),
+  });
+
   $effect(() => {
     if (!showAppShell) {
       shortcutDispatcher.reset();
@@ -3452,6 +3486,7 @@
       showQuickJump = false;
       showShortcuts = false;
       sidebarOpen = false;
+      readerFocusMode = false;
       cachedArticle = null;
       cachedReaderOrigin = null;
       if (cachedReader?.open) {
@@ -3499,6 +3534,15 @@
     ['/', '/inbox', '/search', '/saved'].includes(item.href),
   );
   const isArticleView = $derived(isActiveArticleReaderPage(page));
+  const desktopSidebarCollapsed = $derived(
+    !isMobileViewport && isArticleView && readerFocusMode,
+  );
+
+  $effect(() => {
+    if (desktopSidebarCollapsed) {
+      moveFocusOutOfCollapsedSidebar();
+    }
+  });
   const activeReaderMode = $derived.by<
     'app' | 'iframe' | 'proxy' | 'archive' | null
   >(() => {
@@ -4341,12 +4385,15 @@
       <aside
         id="app-sidebar"
         bind:this={sidebarEl}
+        data-desktop-collapsed={desktopSidebarCollapsed ? 'true' : undefined}
         class="glass-sidebar fixed left-0 top-0 z-50 h-dvh w-56 shrink-0 transform transition-transform duration-300 ease-out max-md:pt-[env(safe-area-inset-top)] md:static md:top-0 md:h-dvh md:translate-x-0 {sidebarOpen
           ? ''
           : 'max-md:invisible'}"
         class:translate-x-0={sidebarOpen}
         class:-translate-x-full={!sidebarOpen}
-        inert={(isMobileViewport && !sidebarOpen) || showQuickJump}
+        inert={desktopSidebarCollapsed ||
+          (isMobileViewport && !sidebarOpen) ||
+          showQuickJump}
         role={isMobileViewport && sidebarOpen ? 'dialog' : undefined}
         aria-modal={isMobileViewport && sidebarOpen ? 'true' : undefined}
         aria-label="Application navigation"

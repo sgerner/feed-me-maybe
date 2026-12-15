@@ -192,6 +192,10 @@
     type ReaderCrawlStatus,
   } from '#lib/client/reader-crawl.ts';
   import { page } from '$app/state';
+  import {
+    READER_FOCUS_CONTEXT_KEY,
+    type ReaderFocusContext,
+  } from '#lib/utils/sidebar-state.ts';
   import RedditComments from '#lib/components/RedditComments.svelte';
   import ToggleButton from '#lib/components/ToggleButton.svelte';
   import {
@@ -364,6 +368,14 @@
   const shortcutShell = getContext<ShortcutShellContext | undefined>(
     SHORTCUT_SHELL_CONTEXT_KEY,
   );
+  const readerFocus = getContext<ReaderFocusContext | undefined>(
+    READER_FOCUS_CONTEXT_KEY,
+  );
+  const readerFocusActive = $derived(Boolean(readerFocus?.active));
+
+  function toggleReaderFocusMode() {
+    readerFocus?.toggleFocusMode();
+  }
 
   // Reactive interaction state
   let liked = $state(untrack(() => Boolean(article.thumbs_up)));
@@ -4971,6 +4983,12 @@
     if (event.shiftKey) return false;
 
     const key = event.key;
+    if (key === ']') {
+      if (lightboxOpen || !readerFocus) return false;
+      event.preventDefault();
+      toggleReaderFocusMode();
+      return true;
+    }
     if (key === 'u') {
       event.preventDefault();
       void returnToStream();
@@ -8179,6 +8197,41 @@
           /><path d="m8.6 13.5 6.8 4" /><path d="m15.4 6.5-6.8 4" />
         </svg>
       </button>
+
+      <ToggleButton
+        class="reader-bar-btn hidden md:inline-flex"
+        pressedClass="reader-bar-btn-active"
+        onclick={toggleReaderFocusMode}
+        pressed={readerFocusActive}
+        label="Focus mode"
+        iconOnly
+        aria-controls="app-sidebar"
+        data-reader-focus-toggle
+        title={readerFocusActive ? 'Exit focus mode (])' : 'Focus mode (])'}
+      >
+        {#snippet icon()}
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            width="18"
+            height="18"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <rect width="18" height="18" x="3" y="3" rx="2" />
+            <path d="M9 3v18" />
+            {#if readerFocusActive}
+              <path d="m14 9 3 3-3 3" />
+            {:else}
+              <path d="m16 15-3-3 3-3" />
+            {/if}
+          </svg>
+        {/snippet}
+      </ToggleButton>
 
       <details
         bind:this={readerMoreDetailsEl}
