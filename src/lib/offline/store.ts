@@ -34,6 +34,7 @@ import {
   parseStoredFeedFilter,
   parseStoredHideOnOpen,
   resolveOfflineHideReason,
+  supersedesMutationType,
   type OfflineVisibilityFilter,
   createOfflineId,
 } from './state';
@@ -52,6 +53,7 @@ import {
   type CachedDigest,
   type CachedLayoutFeedItem,
   type CachedLayoutFeedSummary,
+  type CacheArticlesOptions,
   type CacheSavedArticlesOptions,
   type GetCachedArticlesOptions,
   type OfflineArticle,
@@ -2812,10 +2814,90 @@ async function wakeRegeneratedSaves(
   return true;
 }
 
+function filterSupersededOutboxMutations(
+  scope: string,
+  mutations: OfflineMutation[],
+  supersededBy: CacheArticlesOptions['supersededBy'],
+): OfflineMutation[] {
+  if (!supersededBy || supersededBy.length === 0) {
+    return mutations;
+  }
+  const targetsByArticle = new Map<
+    string,
+    Array<{
+      type: OfflineMutationType;
+      dedupeKey: string;
+      preservesOpenOnVisibility: boolean;
+    }>
+  >();
+  for (const target of supersededBy) {
+    const normalizedArticleId = target.articleId.trim();
+    if (!normalizedArticleId) continue;
+    const normalizedTarget = {
+      type: target.type,
+      dedupeKey: mutationDedupeKey(normalizedArticleId, target.type),
+      preservesOpenOnVisibility:
+        target.type === 'hide' ||
+        target.type === 'unhide' ||
+        target.type === 'restore',
+    };
+    const articleTargets = targetsByArticle.get(normalizedArticleId);
+    if (articleTargets) {
+      articleTargets.push(normalizedTarget);
+    } else {
+      targetsByArticle.set(normalizedArticleId, [normalizedTarget]);
+    }
+  }
+  if (targetsByArticle.size === 0) {
+    return mutations;
+  }
+
+  const filtered: OfflineMutation[] = [];
+  for (const mutation of mutations) {
+    if (mutation.scope !== scope) {
+      filtered.push(mutation);
+      continue;
+    }
+    const articleTargets = targetsByArticle.get(mutation.articleId);
+    if (!articleTargets) {
+      filtered.push(mutation);
+      continue;
+    }
+
+    let current = mutation;
+    let wasRemoved = false;
+
+    for (const target of articleTargets) {
+      if (target.preservesOpenOnVisibility && current.type === 'open') {
+        if (current.hideOnOpen !== false) {
+          current = {
+            ...current,
+            hideOnOpen: false,
+          };
+        }
+        continue;
+      }
+      if (
+        current.dedupeKey === target.dedupeKey ||
+        supersedesMutationType(target.type, current.type)
+      ) {
+        wasRemoved = true;
+        break;
+      }
+    }
+
+    if (!wasRemoved) {
+      filtered.push(current);
+    }
+  }
+  return filtered;
+}
+
 export async function cacheArticles(
   userScope: string,
   articles: OfflineArticle[],
   limits: OfflineStorageLimits = {},
+  options: CacheArticlesOptions = {},
 ): Promise<void> {
   const generation = clearGeneration;
   let shouldReplay = false;
@@ -2839,9 +2921,17 @@ export async function cacheArticles(
       incomingIds,
       generation,
     );
-    const activeByArticleId = buildActiveMutationsByArticleId(scope, pending);
-    const pendingSaveKeys = getPendingSaveKeys(scope, pending);
-    const failedSaveIds = getFailedSaveArticleIds(scope, pending);
+    const effectivePending = filterSupersededOutboxMutations(
+      scope,
+      pending,
+      options.supersededBy,
+    );
+    const activeByArticleId = buildActiveMutationsByArticleId(
+      scope,
+      effectivePending,
+    );
+    const pendingSaveKeys = getPendingSaveKeys(scope, effectivePending);
+    const failedSaveIds = getFailedSaveArticleIds(scope, effectivePending);
     const onlineSaveKeys = getProtectedOnlineSaveKeys(scope);
     const protectedSavedKeys = getProtectedSavedKeys(
       existing,
@@ -2899,8 +2989,8 @@ export async function cacheArticles(
       [...merged.values()],
       normalizeLimits(limits),
       protectedSavedKeys,
-      getPendingArticleKeys(scope, pending),
-      getPendingVisibleArticleKeys(scope, pending),
+      getPendingArticleKeys(scope, effectivePending),
+      getPendingVisibleArticleKeys(scope, effectivePending),
       new Set(
         [...onlineSaveKeys].filter(
           (key) => !pendingSaveKeys.has(key) && !merged.get(key)?.local_only,

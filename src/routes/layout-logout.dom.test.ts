@@ -3,6 +3,12 @@ import { SvelteMap } from 'svelte/reactivity';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setupDomTestEnv, type DomTestEnv } from '#lib/test-utils/dom.ts';
 import { getToasts, removeToast } from '#lib/stores/toast.svelte.ts';
+import {
+  clearSessionExpired,
+  isSessionExpired,
+  markSessionExpired,
+  subscribeSessionAuth,
+} from '#lib/client/session-auth.ts';
 
 const navMocks = vi.hoisted(() => ({
   afterNavigate: vi.fn(),
@@ -128,6 +134,10 @@ describe('+layout.svelte logout resilience in DOM', () => {
       removeToast(toast.id);
     }
     domEnv = setupDomTestEnv();
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      get: () => 'hidden',
+    });
     pageState.page.url = new URL('http://localhost/saved');
     pageState.page.data = { ...layoutData };
   });
@@ -506,7 +516,28 @@ describe('+layout.svelte logout resilience in DOM', () => {
       expect(navMocks.refreshAll).not.toHaveBeenCalled();
       expect(reconciledScopes).toEqual(['admin', 'admin']);
 
-      // 3. Synthetic offline fallback (snapshotAt === 0 or sessionId === 'offline') STILL calls refreshAll()
+      // 3. Synthetic offline fallback (offlineFallback: true without sessionId, or legacy sessionId === 'offline') STILL calls refreshAll()
+      pageState.page.data = {
+        ...layoutData,
+        snapshotAt: 0,
+        offlineFallback: true,
+        sessionId: undefined,
+      };
+      navMocks.refreshAll.mockClear();
+      capturedOnReplay!({
+        state: 'idle',
+        synced: 2,
+        retried: 0,
+        blocked: 0,
+        conflicts: 0,
+        remaining: 0,
+        nextAttemptAt: null,
+        lastError: null,
+      });
+      flushSync();
+      await tick();
+      expect(navMocks.refreshAll).toHaveBeenCalledTimes(1);
+
       pageState.page.data = {
         ...layoutData,
         snapshotAt: 0,
@@ -516,7 +547,7 @@ describe('+layout.svelte logout resilience in DOM', () => {
       navMocks.refreshAll.mockClear();
       capturedOnReplay!({
         state: 'idle',
-        synced: 2,
+        synced: 1,
         retried: 0,
         blocked: 0,
         conflicts: 0,
@@ -997,5 +1028,294 @@ describe('+layout.svelte logout resilience in DOM', () => {
         originalEventSource;
       globalThis.fetch = originalFetch;
     }
+  });
+
+  it('preserves expired auth state, SSE authBlocked, and lastLiveFeeds across offline fallback and legacy sessionId="offline" navigations until a fresh session arrives', async () => {
+    const originalEventSource = (globalThis as Record<string, unknown>)
+      .EventSource;
+    const originalFetch = globalThis.fetch;
+
+    class MockEventSource {
+      static instances: MockEventSource[] = [];
+      readonly url: string;
+      onopen: ((event: Event) => void) | null = null;
+      onerror: ((event: Event) => void) | null = null;
+      closed = false;
+
+      constructor(url: string) {
+        this.url = url;
+        MockEventSource.instances.push(this);
+      }
+
+      addEventListener() {}
+      close() {
+        this.closed = true;
+      }
+    }
+
+    (globalThis as Record<string, unknown>).EventSource = MockEventSource;
+    (window as unknown as Record<string, unknown>).EventSource =
+      MockEventSource;
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      get: () => 'visible',
+    });
+    let authProbeStatus = 401;
+    globalThis.fetch = vi.fn(
+      async () => new Response(null, { status: authProbeStatus }),
+    ) as unknown as typeof fetch;
+
+    const liveFeed = {
+      id: 'feed-1',
+      url: 'https://example.com/feed.xml',
+      title: 'Systems Weekly',
+      icon_url: null,
+      category: null,
+      enabled: 1,
+      poll_suspended_reason: null,
+      last_http_status: 200,
+      redirected_from_url: null,
+      error_count: 0,
+      last_fetch_status: 'ok',
+      last_fetch_at: 1_700_000_000,
+      last_error: null,
+      unread_count: 3,
+      saved_count: 1,
+      visible_count: 4,
+    };
+
+    type TestLayoutData = Omit<
+      typeof layoutData,
+      'sessionId' | 'feeds' | 'feedCategories'
+    > & {
+      sessionId: string | undefined;
+      feeds: Array<typeof liveFeed>;
+      feedCategories: string[];
+      offlineFallback?: boolean;
+    };
+
+    const reactiveLayout = new SvelteMap<string, TestLayoutData>([
+      [
+        'data',
+        {
+          ...layoutData,
+          sessionId: 'sess-live',
+          feeds: [liveFeed],
+          totalFeeds: 1,
+          feedCategories: ['Systems'],
+        },
+      ],
+    ]);
+
+    const children = createRawSnippet(() => ({
+      render: () => '<section id="reader-view">Cached Articles</section>',
+    }));
+
+    const authEvents: boolean[] = [];
+    const unsubscribeAuth = subscribeSessionAuth((expired) => {
+      authEvents.push(expired);
+    });
+
+    try {
+      clearSessionExpired();
+      authEvents.length = 0;
+      pageState.page.url = new URL('http://localhost/inbox');
+      pageState.page.data = reactiveLayout.get('data')!;
+
+      mounted = mount(Layout, {
+        target: domEnv.container,
+        props: {
+          get data() {
+            return reactiveLayout.get('data')!;
+          },
+          children,
+        },
+      });
+      flushSync();
+      await tick();
+
+      await vi.waitFor(() => {
+        expect(MockEventSource.instances.length).toBeGreaterThan(0);
+      });
+      const initialEventSource = MockEventSource.instances[0]!;
+      expect(domEnv.container.querySelector('#app-sidebar')).not.toBeNull();
+      expect(domEnv.container.textContent).toContain('Systems Weekly');
+
+      // Mark session expired and confirm SSE closes (authBlocked = true).
+      markSessionExpired();
+      flushSync();
+      await tick();
+      expect(isSessionExpired()).toBe(true);
+      expect(initialEventSource.closed).toBe(true);
+      const eventSourceCountAfterExpiry = MockEventSource.instances.length;
+
+      // 1. Navigate offline with new synthetic fallback envelope (offlineFallback: true, no sessionId).
+      const newFallback: TestLayoutData = {
+        ...layoutData,
+        sessionId: undefined,
+        offlineFallback: true,
+        feeds: [],
+        totalFeeds: 0,
+        feedCategories: [],
+      };
+      pageState.page.data = newFallback;
+      reactiveLayout.set('data', newFallback);
+      flushSync();
+      await tick();
+
+      expect(domEnv.container.querySelector('#app-sidebar')).not.toBeNull();
+      expect(domEnv.container.textContent).toContain('Systems Weekly');
+      expect(isSessionExpired()).toBe(true);
+      expect(MockEventSource.instances.length).toBe(
+        eventSourceCountAfterExpiry,
+      );
+
+      // 2. Navigate offline with legacy service worker envelope (sessionId: 'offline').
+      const legacyFallback: TestLayoutData = {
+        ...layoutData,
+        sessionId: 'offline',
+        offlineFallback: true,
+        feeds: [],
+        totalFeeds: 0,
+        feedCategories: [],
+      };
+      pageState.page.data = legacyFallback;
+      reactiveLayout.set('data', legacyFallback);
+      flushSync();
+      await tick();
+
+      expect(domEnv.container.querySelector('#app-sidebar')).not.toBeNull();
+      expect(domEnv.container.textContent).toContain('Systems Weekly');
+      expect(isSessionExpired()).toBe(true);
+      expect(MockEventSource.instances.length).toBe(
+        eventSourceCountAfterExpiry,
+      );
+
+      // 3. Reconnect with a genuine new server session -> clears expired auth state.
+      authProbeStatus = 204;
+      const freshLive: TestLayoutData = {
+        ...layoutData,
+        sessionId: 'sess-reconnected',
+        feeds: [liveFeed],
+        totalFeeds: 1,
+        feedCategories: ['Systems'],
+      };
+      pageState.page.data = freshLive;
+      reactiveLayout.set('data', freshLive);
+      flushSync();
+      await tick();
+
+      expect(authEvents).toEqual([true, false]);
+      expect(isSessionExpired()).toBe(false);
+      expect(domEnv.container.querySelector('#app-sidebar')).not.toBeNull();
+    } finally {
+      unsubscribeAuth();
+      clearSessionExpired();
+      if (originalEventSource === undefined) {
+        delete (globalThis as Record<string, unknown>).EventSource;
+        delete (window as unknown as Record<string, unknown>).EventSource;
+      } else {
+        (globalThis as Record<string, unknown>).EventSource =
+          originalEventSource;
+        (window as unknown as Record<string, unknown>).EventSource =
+          originalEventSource;
+      }
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('keeps signedOut active and showAppShell false across offline fallback and legacy sessionId="offline" navigations', async () => {
+    const assignSpy = vi.fn(() => {
+      throw new Error('location.assign blocked in sandbox');
+    });
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: {
+        ...window.location,
+        assign: assignSpy,
+      },
+    });
+
+    offlineMocks.getOfflineMutations.mockResolvedValueOnce([]);
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({ success: true }, { status: 200 }),
+    );
+
+    type TestLayoutData = Omit<typeof layoutData, 'sessionId'> & {
+      sessionId: string | undefined;
+      offlineFallback?: boolean;
+    };
+
+    const reactiveLayout = new SvelteMap<string, TestLayoutData>([
+      ['data', { ...layoutData, sessionId: 'sess-live' }],
+    ]);
+
+    const children = createRawSnippet(() => ({
+      render: () =>
+        '<section id="protected-saved-view">Private Saved Articles</section>',
+    }));
+
+    mounted = mount(Layout, {
+      target: domEnv.container,
+      props: {
+        get data() {
+          return reactiveLayout.get('data')!;
+        },
+        children,
+      },
+    });
+    flushSync();
+    await tick();
+
+    const logoutBtn = Array.from(
+      domEnv.container.querySelectorAll<HTMLButtonElement>(
+        '#app-sidebar button',
+      ),
+    ).find((btn) => btn.textContent?.includes('Log out'));
+    expect(logoutBtn).toBeDefined();
+
+    logoutBtn!.click();
+    await vi.waitFor(() =>
+      expect(navMocks.goto).toHaveBeenCalledWith('/login', { replace: true }),
+    );
+    flushSync();
+    await tick();
+
+    expect(domEnv.container.querySelector('#app-sidebar')).toBeNull();
+    expect(domEnv.container.querySelector('#protected-saved-view')).toBeNull();
+
+    // 1. Offline fallback without sessionId must keep shell unmounted and signedOut intact.
+    reactiveLayout.set('data', {
+      ...layoutData,
+      sessionId: undefined,
+      offlineFallback: true,
+    });
+    flushSync();
+    await tick();
+    expect(domEnv.container.querySelector('#app-sidebar')).toBeNull();
+    expect(domEnv.container.querySelector('#protected-saved-view')).toBeNull();
+
+    // 2. Legacy offline fallback with sessionId: 'offline' must also keep shell unmounted and signedOut intact.
+    reactiveLayout.set('data', {
+      ...layoutData,
+      sessionId: 'offline',
+      offlineFallback: true,
+    });
+    flushSync();
+    await tick();
+    expect(domEnv.container.querySelector('#app-sidebar')).toBeNull();
+    expect(domEnv.container.querySelector('#protected-saved-view')).toBeNull();
+
+    // 3. Genuine fresh server session clears signedOut and restores the shell.
+    reactiveLayout.set('data', {
+      ...layoutData,
+      sessionId: 'sess-fresh-login',
+    });
+    flushSync();
+    await tick();
+    expect(domEnv.container.querySelector('#app-sidebar')).not.toBeNull();
+    expect(
+      domEnv.container.querySelector('#protected-saved-view'),
+    ).not.toBeNull();
   });
 });

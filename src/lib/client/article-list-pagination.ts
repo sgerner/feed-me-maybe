@@ -278,6 +278,7 @@ export type RestoreArticlesThroughPageResult<T extends PaginatableArticle> = {
   nextCursor: string | null;
   hasMore: boolean;
   error: boolean;
+  status?: number;
 };
 
 /**
@@ -324,6 +325,7 @@ export async function restoreArticlesThroughPage<T extends PaginatableArticle>(
           nextCursor: currentCursor,
           hasMore: currentHasMore,
           error: true,
+          status: batch.status,
         };
       }
 

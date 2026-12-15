@@ -277,8 +277,10 @@
   } = $props();
   const toasts = getToasts();
   const sessionId = $derived(data.sessionId);
+  const isFallbackLayout = $derived(hasSyntheticOfflineFallback(data));
   const isSignedOutPendingLogin = $derived(
-    signedOut && (!sessionId || sessionId === signedOutSessionId),
+    signedOut &&
+      (!sessionId || isFallbackLayout || sessionId === signedOutSessionId),
   );
   const effectiveSessionId = $derived(
     isSignedOutPendingLogin ? undefined : sessionId,
@@ -291,17 +293,23 @@
       effectiveSessionId,
       page.url.pathname,
       data.setupComplete,
+      isFallbackLayout && !signedOut,
     ),
   );
   const userId = $derived(String(data.userId || 'admin'));
-  const isFallbackLayout = $derived(hasSyntheticOfflineFallback(data));
   let cachedLayoutSummary = $state<CachedLayoutFeedSummary | null>(null);
   let cachedPinnedSearches = $state<NonNullable<typeof data.pinnedSearches>>(
     [],
   );
 
   $effect(() => {
-    if (signedOut && sessionId && sessionId !== signedOutSessionId) {
+    if (
+      signedOut &&
+      !isFallbackLayout &&
+      sessionId &&
+      sessionId !== 'offline' &&
+      sessionId !== signedOutSessionId
+    ) {
       signedOut = false;
       signedOutSessionId = null;
     }
@@ -310,6 +318,9 @@
   let lastObservedSessionId: string | undefined = undefined;
   $effect(() => {
     const currentSessionId = effectiveSessionId;
+    if (isFallbackLayout || currentSessionId === 'offline') {
+      return;
+    }
     if (
       currentSessionId &&
       lastObservedSessionId !== undefined &&
@@ -452,7 +463,7 @@
   );
 
   $effect(() => {
-    if (!effectiveSessionId) {
+    if (!effectiveSessionId && (!isFallbackLayout || signedOut)) {
       lastLiveFeeds = [];
       lastLiveFeedCategories = undefined;
       lastLivePinnedSearches = [];

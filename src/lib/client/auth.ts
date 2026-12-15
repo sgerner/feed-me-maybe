@@ -34,9 +34,10 @@ export function isSignedInShellActive(
   sessionId: string | null | undefined,
   pathname = '',
   setupComplete: boolean | null | undefined = true,
+  isOfflineFallback = false,
 ): boolean {
   return (
-    Boolean(sessionId) &&
+    (Boolean(sessionId) || isOfflineFallback) &&
     setupComplete !== false &&
     pathname !== '/login' &&
     !pathname.startsWith('/login/') &&
