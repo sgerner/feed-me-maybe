@@ -4750,7 +4750,7 @@ describe('weekly digest', () => {
     }
   });
 
-  it('incorporates ranking provider and feedback revisions into digest signatures without decrypting credentials on empty or offline checks while keeping historical snapshots', async () => {
+  it('incorporates ranking provider revisions into digest signatures without decrypting credentials on empty or offline checks and invalidates preference mutations via content hashing', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const cryptoMod = await import('#lib/server/ai/crypto.ts');
     const { applySettingsMutation } = await import('#lib/server/settings.ts');
@@ -4780,7 +4780,8 @@ describe('weekly digest', () => {
       now,
     );
 
-    // 1. Empty-window signature reads ranking provider & feedback revisions WITHOUT decrypting credentials
+    // 1. Empty-window signature rotates on ranking provider switches WITHOUT decrypting credentials,
+    // while preference/global profile mutations do not rotate an empty window because no articles change.
     const decryptSpy = vi.spyOn(cryptoMod, 'decrypt');
     try {
       const emptyJev = await getWeeklyDigestArticles({ now, windowDays: 7 });
@@ -4806,7 +4807,7 @@ describe('weekly digest', () => {
         windowDays: 7,
       });
       expect(decryptSpy).not.toHaveBeenCalled();
-      expect(emptyAfterPrefDelete.signature).not.toBe(emptySubq.signature);
+      expect(emptyAfterPrefDelete.signature).toBe(emptySubq.signature);
 
       refreshRankingAfterGlobalProfileMutation();
       const emptyAfterGlobalMutation = await getWeeklyDigestArticles({
@@ -4814,12 +4815,10 @@ describe('weekly digest', () => {
         windowDays: 7,
       });
       expect(decryptSpy).not.toHaveBeenCalled();
-      expect(emptyAfterGlobalMutation.signature).not.toBe(
-        emptyAfterPrefDelete.signature,
-      );
+      expect(emptyAfterGlobalMutation.signature).toBe(emptySubq.signature);
 
       // 2. Seed non-empty window, generate an issue (populating both weekly_digest_cache and calm_daily_briefing_history),
-      // verify active offline slot is hydrated when fresh, and skipped when provider/preferences/scores invalidate it
+      // verify active offline slot is hydrated when fresh, and invalidated when provider or content scores change.
       db.prepare(
         "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'false', ?)",
       ).run(now + 400);
@@ -4836,7 +4835,7 @@ describe('weekly digest', () => {
         `INSERT INTO articles (
            id, feed_id, url, title, summary, published_at, fetched_at,
            heuristic_score, combined_score, categories, created_at, updated_at
-         ) VALUES ('off-story-1', 'feed-off', 'https://example.com/off-1', 'Offline Lead Story', 'Offline summary.', ?, ?, 82, 82, '["news"]', ?, ?)`,
+         ) VALUES ('off-story-1', 'feed-off', 'https://example.com/off-1', 'Offline Rust Lead Story', 'Offline rust summary.', ?, ?, 82, 82, '["rust"]', ?, ?)`,
       ).run(now - 3_600_000, now - 3_600_000, now, now);
 
       const generated = await getWeeklyDigestArticles({
@@ -4869,7 +4868,8 @@ describe('weekly digest', () => {
 
       getCachedOfflineDigests(10, { now: now + 700 });
       expect(decryptSpy).not.toHaveBeenCalled();
-      // Resetting training preferences also changes digest signature on read
+
+      // Regenerate under Jev provider
       db.prepare(
         "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'false', ?)",
       ).run(now + 800);
@@ -4880,15 +4880,246 @@ describe('weekly digest', () => {
       expect(regeneratedJev.cacheHit).toBe(false);
       expect(regeneratedJev.signature).not.toBe(generated.signature);
 
+      // Deleting a preference that affects active window article scores invalidates via content hashing
+      db.prepare(
+        `INSERT INTO user_preference_memory (
+           id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, created_at
+         ) VALUES ('pref-rust-active', 'rust', 'topic', 'positive', 0.9, 0.9, 5, ?, ?)`,
+      ).run(now + 810, now + 810);
+      applySettingsMutation('delete_pref_pref-rust-active', 'true');
+      const afterPrefDelete = await getWeeklyDigestArticles({
+        now: now + 850,
+        windowDays: 7,
+      });
+      expect(afterPrefDelete.cacheHit).toBe(false);
+      expect(afterPrefDelete.signature).not.toBe(regeneratedJev.signature);
+
+      // Direct refreshRankingAfterGlobalProfileMutation invalidates when active window scores change (e.g. clearing jev_score)
+      db.prepare(
+        'UPDATE articles SET jev_score = 92, combined_score = 92 WHERE id = ?',
+      ).run('off-story-1');
+      const withJevScore = await getWeeklyDigestArticles({
+        now: now + 870,
+        windowDays: 7,
+      });
+      expect(withJevScore.cacheHit).toBe(false);
+
+      refreshRankingAfterGlobalProfileMutation();
+      const afterGlobalMutation = await getWeeklyDigestArticles({
+        now: now + 880,
+        windowDays: 7,
+      });
+      expect(afterGlobalMutation.cacheHit).toBe(false);
+      expect(afterGlobalMutation.signature).not.toBe(withJevScore.signature);
+
+      // Resetting training preferences invalidates when active window article scores/flags change
+      db.prepare(
+        'UPDATE articles SET heuristic_score = 82, combined_score = 82 WHERE id = ?',
+      ).run('off-story-1');
+      const beforeResetTraining = await getWeeklyDigestArticles({
+        now: now + 890,
+        windowDays: 7,
+      });
+      expect(beforeResetTraining.cacheHit).toBe(false);
+
       applySettingsMutation('reset_training', 'true');
       const afterResetTraining = await getWeeklyDigestArticles({
         now: now + 900,
         windowDays: 7,
       });
       expect(afterResetTraining.cacheHit).toBe(false);
-      expect(afterResetTraining.signature).not.toBe(regeneratedJev.signature);
+      expect(afterResetTraining.signature).not.toBe(
+        beforeResetTraining.signature,
+      );
     } finally {
       decryptSpy.mockRestore();
+    }
+  });
+
+  it('preserves cached AI digests on unrelated per-article interactions and no-op preference edits despite ranking_feedback_revision increments', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const aiRuntime = await import('#lib/server/ai/runtime.ts');
+    const { applyArticleState } = await import('#lib/server/article-state.ts');
+    const { getRankingFeedbackRevision } =
+      await import('#lib/server/ranking-freshness.ts');
+    const { applySettingsMutation } = await import('#lib/server/settings.ts');
+    const { getWeeklyDigestArticles } = await import('./digest');
+    const db = getDb();
+    const now = Date.UTC(2026, 5, 15, 14, 0, 0);
+
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'true', ?)",
+    ).run(now);
+    db.prepare(
+      'INSERT INTO provider_configs (id, provider_id, model_id, custom_base_url, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'cfg-unrelated',
+      'openai',
+      'gpt-4o-mini',
+      'http://127.0.0.1:11434/v1',
+      null,
+      null,
+      now,
+      now,
+    );
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, category, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-tech',
+      'https://example.com/tech.xml',
+      'Systems Weekly',
+      'tech',
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, category, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-sports',
+      'https://example.com/sports.xml',
+      'Sports Daily',
+      'sports',
+      now,
+      now,
+    );
+
+    // Active window article in tech category
+    db.prepare(
+      `INSERT INTO articles (
+         id, feed_id, url, title, summary, published_at, fetched_at,
+         heuristic_score, combined_score, categories, created_at, updated_at
+       ) VALUES ('active-tech-1', 'feed-tech', 'https://example.com/tech-1', 'Kernel Scheduler Overhaul', 'Linux scheduler improvements.', ?, ?, 50, NULL, '["tech"]', ?, ?)`,
+    ).run(now - 3_600_000, now - 3_600_000, now, now);
+
+    // Article outside the 7-day digest window (30 days old)
+    db.prepare(
+      `INSERT INTO articles (
+         id, feed_id, url, title, summary, published_at, fetched_at,
+         heuristic_score, combined_score, categories, created_at, updated_at
+       ) VALUES ('archive-old-1', 'feed-sports', 'https://example.com/old-1', 'Archive Championship Recap', 'Old sports recap.', ?, ?, 50, NULL, '["sports"]', ?, ?)`,
+    ).run(now - 30 * 86_400_000, now - 30 * 86_400_000, now, now);
+
+    // Article inside the 7-day window but outside the 'tech' category scope
+    db.prepare(
+      `INSERT INTO articles (
+         id, feed_id, url, title, summary, published_at, fetched_at,
+         heuristic_score, combined_score, categories, created_at, updated_at
+       ) VALUES ('other-cat-1', 'feed-sports', 'https://example.com/sports-1', 'Playoff Bracket Update', 'Recent sports update.', ?, ?, 50, NULL, '["sports"]', ?, ?)`,
+    ).run(now - 2 * 3_600_000, now - 2 * 3_600_000, now, now);
+
+    let aiCallCount = 0;
+    const clientSpy = vi
+      .spyOn(aiRuntime, 'getConfiguredAiClient')
+      .mockImplementation(
+        async () =>
+          ({
+            completeChatWithMeta: vi.fn(async () => {
+              aiCallCount += 1;
+              return {
+                text: JSON.stringify({
+                  headline: `Cached Briefing #${aiCallCount}`,
+                  summary: 'Grounded digest summary.',
+                  takeaways: ['Scheduler update takeaway.'],
+                  topSignal: [
+                    {
+                      articleId: 'active-tech-1',
+                      reason: 'Top systems signal.',
+                    },
+                  ],
+                  worthYourTime: [],
+                  whatChanged: [],
+                  uncertainty: [],
+                  themes: [
+                    {
+                      name: 'Systems',
+                      summary: 'Kernel engineering.',
+                      articleIds: ['active-tech-1'],
+                    },
+                  ],
+                }),
+                finishReason: 'stop',
+              };
+            }),
+          }) as never,
+      );
+
+    try {
+      // 1. Unscoped 7-day digest: opening, marking read, saving, and voting on an older archive article
+      // increments ranking_feedback_revision but produces a cache hit with zero extra LLM calls.
+      const initialAll = await getWeeklyDigestArticles({ now, windowDays: 7 });
+      expect(initialAll.cacheHit).toBe(false);
+      expect(initialAll.aiGenerated).toBe(true);
+      expect(aiCallCount).toBe(1);
+
+      const revBeforeArchive = getRankingFeedbackRevision(db);
+      applyArticleState({ action: 'open', articleIds: ['archive-old-1'] });
+      applyArticleState({ action: 'read', articleIds: ['archive-old-1'] });
+      applyArticleState({ action: 'save', articleIds: ['archive-old-1'] });
+      applyArticleState({ action: 'thumbs_up', articleIds: ['archive-old-1'] });
+      expect(getRankingFeedbackRevision(db)).toBeGreaterThan(revBeforeArchive);
+
+      const afterArchiveInteractions = await getWeeklyDigestArticles({
+        now: now + 1_000,
+        windowDays: 7,
+      });
+      expect(afterArchiveInteractions.cacheHit).toBe(true);
+      expect(afterArchiveInteractions.signature).toBe(initialAll.signature);
+      expect(aiCallCount).toBe(1);
+
+      // 2. Category-scoped digest ('tech'): interacting with an article in 'sports' inside the same 7-day window
+      // increments ranking_feedback_revision but preserves the scoped digest cache with zero extra LLM calls.
+      const initialTech = await getWeeklyDigestArticles({
+        now: now + 2_000,
+        windowDays: 7,
+        category: 'tech',
+      });
+      expect(initialTech.cacheHit).toBe(false);
+      expect(initialTech.aiGenerated).toBe(true);
+      expect(aiCallCount).toBe(2);
+
+      const revBeforeOtherCategory = getRankingFeedbackRevision(db);
+      applyArticleState({ action: 'open', articleIds: ['other-cat-1'] });
+      applyArticleState({ action: 'read', articleIds: ['other-cat-1'] });
+      applyArticleState({ action: 'thumbs_up', articleIds: ['other-cat-1'] });
+      expect(getRankingFeedbackRevision(db)).toBeGreaterThan(
+        revBeforeOtherCategory,
+      );
+
+      const afterOtherCategoryInteractions = await getWeeklyDigestArticles({
+        now: now + 3_000,
+        windowDays: 7,
+        category: 'tech',
+      });
+      expect(afterOtherCategoryInteractions.cacheHit).toBe(true);
+      expect(afterOtherCategoryInteractions.signature).toBe(
+        initialTech.signature,
+      );
+      expect(aiCallCount).toBe(2);
+
+      // 3. Deleting an unrelated preference that does not alter active window articles or score buckets
+      // keeps the cached briefing intact with zero extra LLM calls.
+      db.prepare(
+        `INSERT INTO user_preference_memory (
+           id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, created_at
+         ) VALUES ('pref-gardening', 'gardening', 'topic', 'positive', 0.6, 0.6, 2, ?, ?)`,
+      ).run(now + 3_500, now + 3_500);
+      const revBeforeUnrelatedPref = getRankingFeedbackRevision(db);
+      applySettingsMutation('delete_pref_pref-gardening', 'true');
+      expect(getRankingFeedbackRevision(db)).toBeGreaterThan(
+        revBeforeUnrelatedPref,
+      );
+
+      const afterUnrelatedPrefDelete = await getWeeklyDigestArticles({
+        now: now + 4_000,
+        windowDays: 7,
+        category: 'tech',
+      });
+      expect(afterUnrelatedPrefDelete.cacheHit).toBe(true);
+      expect(afterUnrelatedPrefDelete.signature).toBe(initialTech.signature);
+      expect(aiCallCount).toBe(2);
+    } finally {
+      clientSpy.mockRestore();
     }
   });
 
