@@ -265,6 +265,7 @@ export function reconcileResumedFeeds(
   // scores all visible items (including newly unhidden rows) in one pass below.
   reconcileAutoHiddenArticles({
     feedIds: uniqueFeedIds,
+    maxAgeMs: null,
     now,
     db,
     skipScoreUpdate: true,

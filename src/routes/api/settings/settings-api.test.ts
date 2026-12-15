@@ -390,11 +390,14 @@ describe('settings API mutations', () => {
 
   it('unhides preference_model auto-hides on delete_pref_ and reset_training while preserving manual hides, and sorts memory by decayed strength', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
+    const { listRecoveryArticles } =
+      await import('#lib/server/article-state.ts');
     const { applySettingsMutation } = await import('#lib/server/settings.ts');
     const { load } = await import('../../settings/memory/+page.server');
     const db = getDb();
     db.prepare('DELETE FROM user_preference_memory').run();
     const now = Date.now();
+    const staleTimestamp = now - 17 * 24 * 60 * 60 * 1000;
 
     db.prepare(
       'INSERT OR REPLACE INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
@@ -410,6 +413,20 @@ describe('settings API mutations', () => {
       now,
       now,
       now,
+    );
+    db.prepare(
+      'INSERT OR REPLACE INTO articles (id, feed_id, url, title, categories, hidden, published_at, fetched_at, hidden_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)',
+    ).run(
+      'auto-hide-old-1',
+      'feed-pref-del',
+      'https://example.com/ah-old-1',
+      'Old auto hide target',
+      '["Obits"]',
+      staleTimestamp,
+      staleTimestamp,
+      staleTimestamp,
+      staleTimestamp,
+      staleTimestamp,
     );
     db.prepare(
       'INSERT OR REPLACE INTO articles (id, feed_id, url, title, categories, hidden, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)',
@@ -430,6 +447,15 @@ describe('settings API mutations', () => {
       'auto-hide-1',
       'hide',
       now,
+      '{"auto":true,"reason":"preference_model"}',
+    );
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'ah-old-1-evt',
+      'auto-hide-old-1',
+      'hide',
+      staleTimestamp,
       '{"auto":true,"reason":"preference_model"}',
     );
     db.prepare(
@@ -493,13 +519,19 @@ describe('settings API mutations', () => {
     ).toEqual({ hidden: 0, heuristic_score: 50 });
     expect(
       db
+        .prepare('SELECT hidden, heuristic_score FROM articles WHERE id = ?')
+        .get('auto-hide-old-1'),
+    ).toEqual({ hidden: 0, heuristic_score: 50 });
+    expect(
+      db
         .prepare('SELECT hidden FROM articles WHERE id = ?')
         .get('manual-hide-1'),
     ).toEqual({ hidden: 1 });
 
-    // Re-arm auto-hide and test selective unhide on reset_training
-    db.prepare('UPDATE articles SET hidden = 1 WHERE id = ?').run(
+    // Re-arm auto-hides (both recent and >14 days old) and test selective unhide on reset_training
+    db.prepare('UPDATE articles SET hidden = 1 WHERE id IN (?, ?)').run(
       'auto-hide-1',
+      'auto-hide-old-1',
     );
     db.prepare(
       'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
@@ -508,6 +540,15 @@ describe('settings API mutations', () => {
       'auto-hide-1',
       'hide',
       now + 1,
+      '{"auto":true,"reason":"preference_model"}',
+    );
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'ah-old-1-evt-2',
+      'auto-hide-old-1',
+      'hide',
+      staleTimestamp + 1,
       '{"auto":true,"reason":"preference_model"}',
     );
     executedSqls.length = 0;
@@ -525,9 +566,48 @@ describe('settings API mutations', () => {
     ).toEqual({ hidden: 0, heuristic_score: 50 });
     expect(
       db
+        .prepare('SELECT hidden, heuristic_score FROM articles WHERE id = ?')
+        .get('auto-hide-old-1'),
+    ).toEqual({ hidden: 0, heuristic_score: 50 });
+    expect(
+      db
         .prepare('SELECT hidden FROM articles WHERE id = ?')
         .get('manual-hide-1'),
     ).toEqual({ hidden: 1 });
+
+    const recovery = listRecoveryArticles({
+      feedId: 'feed-pref-del',
+      reason: 'all',
+    });
+    expect(
+      recovery.articles.map((article) => ({
+        id: article.id,
+        hideReason: article.hideReason,
+      })),
+    ).toEqual([{ id: 'manual-hide-1', hideReason: 'manual_hide' }]);
+
+    const hiddenWithoutProvenance = db
+      .prepare(
+        `SELECT a.id
+         FROM articles a
+         WHERE a.feed_id = ?
+           AND a.hidden = 1
+           AND NOT EXISTS (
+             SELECT 1
+             FROM user_interactions ui
+             WHERE ui.article_id = a.id
+               AND ui.interaction_type = 'hide'
+               AND COALESCE(
+                 json_extract(
+                   CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END,
+                   '$.undone_at'
+                 ),
+                 0
+               ) = 0
+           )`,
+      )
+      .all('feed-pref-del');
+    expect(hiddenWithoutProvenance).toEqual([]);
   });
 
   it('archives deleted preferences and formats raw preference labels and types into human-readable display values', async () => {
