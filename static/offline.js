@@ -4208,57 +4208,63 @@
       `Offline actions for ${article.title || 'story'}`,
     );
 
+    let actionPending = false;
+
     const readBtn = document.createElement('button');
     readBtn.type = 'button';
     readBtn.setAttribute('data-action', 'read');
-    readBtn.textContent = article.read ? 'Mark unread' : 'Mark read';
-    readBtn.addEventListener('click', () => {
-      const nextType = article.read ? 'unread' : 'read';
-      queueOfflineAction(database, scope, article, nextType)
-        .then((queued) => {
-          if (!queued) return;
-          if (status) {
-            status.textContent = 'Action queued for sync when online.';
-          }
-          onUpdated();
-        })
-        .catch((error) => {
-          console.error('Failed to queue offline action', error);
-        });
-    });
 
     const saveBtn = document.createElement('button');
     saveBtn.type = 'button';
     saveBtn.setAttribute('data-action', 'save');
-    saveBtn.textContent = article.saved ? 'Unsave' : 'Save';
-    saveBtn.addEventListener('click', () => {
-      const nextType = article.saved ? 'unsave' : 'save';
-      queueOfflineAction(database, scope, article, nextType)
-        .then((queued) => {
-          if (!queued) return;
-          if (status) {
-            status.textContent = 'Action queued for sync when online.';
-          }
-          onUpdated();
-        })
-        .catch((error) => {
-          console.error('Failed to queue offline action', error);
-        });
-    });
 
     const hideBtn = document.createElement('button');
     hideBtn.type = 'button';
     hideBtn.setAttribute('data-action', 'hide');
-    const hideReason = resolveOfflineHideReason(article);
-    const canRestore =
-      hideReason !== null &&
-      (path === '/recovery' || hideReason !== 'hide_on_open');
-    hideBtn.textContent = canRestore ? 'Restore' : 'Hide';
-    hideBtn.addEventListener('click', () => {
-      const nextType = canRestore ? 'restore' : 'hide';
-      queueOfflineAction(database, scope, article, nextType)
+
+    const actionButtons = [readBtn, saveBtn, hideBtn];
+
+    /**
+     * @param {boolean} disabled
+     */
+    const setBarDisabled = (disabled) => {
+      for (const button of actionButtons) {
+        setOfflineAriaDisabled(button, disabled);
+      }
+    };
+
+    const isArticleRestorable = () => {
+      const hideReason = resolveOfflineHideReason(article);
+      return (
+        hideReason !== null &&
+        (path === '/recovery' || hideReason !== 'hide_on_open')
+      );
+    };
+
+    const syncActionLabels = () => {
+      readBtn.textContent = article.read ? 'Mark unread' : 'Mark read';
+      saveBtn.textContent = article.saved ? 'Unsave' : 'Save';
+      hideBtn.textContent = isArticleRestorable() ? 'Restore' : 'Hide';
+    };
+
+    /**
+     * @param {Event} event
+     * @param {() => OfflineMutationType} resolveNextType
+     */
+    const handleActionClick = (event, resolveNextType) => {
+      if (guardOfflineAriaDisabledClick(event) || actionPending) return;
+      actionPending = true;
+      setBarDisabled(true);
+      const nextType = resolveNextType();
+      void queueOfflineAction(database, scope, article, nextType)
         .then((queued) => {
-          if (!queued) return;
+          if (!queued) {
+            if (status) {
+              status.textContent = 'Could not queue the article action.';
+            }
+            return;
+          }
+          syncActionLabels();
           if (status) {
             status.textContent = 'Action queued for sync when online.';
           }
@@ -4266,7 +4272,35 @@
         })
         .catch((error) => {
           console.error('Failed to queue offline action', error);
+          if (status) {
+            status.textContent = 'Could not queue the article action.';
+          }
+        })
+        .finally(() => {
+          actionPending = false;
+          setBarDisabled(false);
         });
+    };
+
+    syncActionLabels();
+    setBarDisabled(false);
+
+    for (const button of actionButtons) {
+      button.addEventListener('keydown', guardOfflineAriaDisabledKeydown);
+    }
+
+    readBtn.addEventListener('click', (event) => {
+      handleActionClick(event, () => (article.read ? 'unread' : 'read'));
+    });
+
+    saveBtn.addEventListener('click', (event) => {
+      handleActionClick(event, () => (article.saved ? 'unsave' : 'save'));
+    });
+
+    hideBtn.addEventListener('click', (event) => {
+      handleActionClick(event, () =>
+        isArticleRestorable() ? 'restore' : 'hide',
+      );
     });
 
     bar.append(readBtn, saveBtn, hideBtn);
@@ -7374,13 +7408,17 @@
         }
       }
     });
-    const rerenderReader = () => {
-      const savedScrollY = getOfflineWindowScrollMetrics().scrollTop;
-      renderReader(articles, database, scope, false, {
-        preserveScrollY: savedScrollY,
-      });
+    const updateReaderActionBarInPlace = () => {
+      // Action button labels are synced in place by createActionBar so reader
+      // speech, highlights, scroll position, and focus remain intact.
+      autoMarkedRead = Boolean(article.read);
     };
-    const actionBar = createActionBar(database, scope, article, rerenderReader);
+    const actionBar = createActionBar(
+      database,
+      scope,
+      article,
+      updateReaderActionBarInPlace,
+    );
     if (ttsBar) {
       results.append(ttsBar);
     }

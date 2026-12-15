@@ -627,6 +627,13 @@ describe('offline PWA contract', () => {
       windowExtras?: Record<string, unknown>;
       navigatorExtras?: Record<string, unknown>;
       offlineScript?: string;
+      onTransaction?: (
+        storeNames: string | string[],
+        mode: string | undefined,
+      ) => {
+        hold?: Promise<void>;
+        error?: Error;
+      } | void;
     }
 
     async function bootOfflinePage(options: TestOfflineEnvOptions = {}) {
@@ -827,18 +834,38 @@ describe('offline PWA contract', () => {
           const req: Record<string, unknown> = {
             result: {
               objectStoreNames: { contains: () => true },
-              transaction: () => {
+              transaction: (storeNames?: string | string[], mode?: string) => {
                 let pending = 0;
                 let finished = false;
                 const tx: Record<string, unknown> = {};
-                const maybeComplete = () => {
-                  if (finished || pending > 0) return;
-                  finished = true;
-                  queueMicrotask(() => {
+                const txHook = options.onTransaction?.(storeNames ?? [], mode);
+                if (txHook?.error) {
+                  tx.error = txHook.error;
+                }
+                const finishTx = () => {
+                  const emitOutcome = () => {
+                    if (txHook?.error) {
+                      if (typeof tx.onerror === 'function') {
+                        tx.onerror();
+                      }
+                      return;
+                    }
                     if (typeof tx.oncomplete === 'function') {
                       tx.oncomplete();
                     }
-                  });
+                  };
+                  if (txHook?.hold) {
+                    void txHook.hold.then(() => {
+                      queueMicrotask(emitOutcome);
+                    });
+                  } else {
+                    queueMicrotask(emitOutcome);
+                  }
+                };
+                const maybeComplete = () => {
+                  if (finished || pending > 0) return;
+                  finished = true;
+                  finishTx();
                 };
                 const trackPending = () => {
                   pending += 1;
@@ -862,11 +889,15 @@ describe('offline PWA contract', () => {
                         trackPending,
                       ),
                     put: (value: Record<string, unknown>) => {
-                      store.set(String(value[keyPath]), value);
+                      if (!txHook?.error) {
+                        store.set(String(value[keyPath]), value);
+                      }
                       return makeIdbRequest(() => value[keyPath], trackPending);
                     },
                     delete: (key: string) => {
-                      store.delete(key);
+                      if (!txHook?.error) {
+                        store.delete(key);
+                      }
                       return makeIdbRequest(() => undefined, trackPending);
                     },
                   };
@@ -1427,14 +1458,14 @@ describe('offline PWA contract', () => {
       const unreadBtnAfterClick = env.results.querySelector(
         'button[data-action="read"]',
       ) as HTMLButtonElement;
+      expect(unreadBtnAfterClick).toBe(initialReadBtn);
       expect(unreadBtnAfterClick.textContent).toBe('Mark read');
       expect(env.document.activeElement).toBe(unreadBtnAfterClick);
-      expect(env.getLastFocusOptions()).toEqual({ preventScroll: true });
       expect(
         Array.from(env.outboxStore.values()).map((item) => item.type),
       ).toEqual(['unread']);
 
-      // Subsequent reader Save re-render must NOT auto-read over the explicit unread state
+      // Subsequent reader Save updates in place and must NOT auto-read over the explicit unread state
       const saveBtn = env.results.querySelector(
         'button[data-action="save"]',
       ) as HTMLButtonElement;
@@ -1445,6 +1476,7 @@ describe('offline PWA contract', () => {
       const nextSaveBtn = env.results.querySelector(
         'button[data-action="save"]',
       ) as HTMLButtonElement;
+      expect(nextSaveBtn).toBe(saveBtn);
       expect(nextSaveBtn.textContent).toBe('Unsave');
       expect(env.document.activeElement).toBe(nextSaveBtn);
       expect(
@@ -1456,7 +1488,7 @@ describe('offline PWA contract', () => {
           .sort(),
       ).toEqual(['save', 'unread']);
 
-      // If focus sits on a non-action element inside #results when reader re-renders, fallback focuses #heading
+      // Focus sitting on an inline link inside .article-body stays intact because reader actions update in place
       const hideBtn = env.results.querySelector(
         'button[data-action="hide"]',
       ) as HTMLButtonElement;
@@ -1472,8 +1504,8 @@ describe('offline PWA contract', () => {
       expect(env.document.activeElement).toBe(inlineLink);
       await env.flush();
 
-      expect(env.document.activeElement).toBe(env.heading);
-      expect(env.getLastFocusOptions()).toEqual({ preventScroll: true });
+      expect(hideBtn.textContent).toBe('Restore');
+      expect(env.document.activeElement).toBe(inlineLink);
 
       // Opening a hidden/rejected cached article in the offline reader must not auto-queue 'read'
       const hiddenReaderEnv = await bootOfflinePage({
@@ -1574,6 +1606,156 @@ describe('offline PWA contract', () => {
           (item) => item.id === 'open-hidden-2',
         )?.hide_reason,
       ).toBe('manual_hide');
+    });
+
+    it('guards concurrent action bar taps with aria-disabled and reports false queue results and rejected writes in #status', async () => {
+      const holdState: { release: (() => void) | null } = { release: null };
+      let holdNextWrite = false;
+      let nextWriteError: Error | null = null;
+
+      const env = await bootOfflinePage({
+        pathname: '/inbox',
+        articles: [
+          {
+            id: 'guard-1',
+            title: 'Guarded Action Story',
+            read: false,
+            saved: false,
+            hidden: false,
+          },
+        ],
+        onTransaction: (_storeNames, mode) => {
+          if (mode !== 'readwrite') return;
+          if (nextWriteError) {
+            const err = nextWriteError;
+            nextWriteError = null;
+            return { error: err };
+          }
+          if (holdNextWrite) {
+            holdNextWrite = false;
+            return {
+              hold: new Promise<void>((resolve) => {
+                holdState.release = resolve;
+              }),
+            };
+          }
+        },
+      });
+
+      const card = env.results.querySelector('article')!;
+      const readBtn = card.querySelector(
+        'button[data-action="read"]',
+      ) as HTMLButtonElement;
+      const saveBtn = card.querySelector(
+        'button[data-action="save"]',
+      ) as HTMLButtonElement;
+      const hideBtn = card.querySelector(
+        'button[data-action="hide"]',
+      ) as HTMLButtonElement;
+
+      expect(readBtn.getAttribute('aria-disabled')).toBe('false');
+      expect(saveBtn.getAttribute('aria-disabled')).toBe('false');
+      expect(hideBtn.getAttribute('aria-disabled')).toBe('false');
+
+      // 1. Hold IndexedDB write pending -> all buttons become aria-disabled="true" and block double-taps & keyboard activation
+      holdNextWrite = true;
+      saveBtn.focus();
+      saveBtn.click();
+
+      expect(readBtn.getAttribute('aria-disabled')).toBe('true');
+      expect(saveBtn.getAttribute('aria-disabled')).toBe('true');
+      expect(hideBtn.getAttribute('aria-disabled')).toBe('true');
+      expect(env.document.activeElement).toBe(saveBtn);
+
+      // Rapid double-tap on Save and concurrent tap on Mark read must be ignored
+      saveBtn.click();
+      readBtn.click();
+      const enterEvent = new env.LinkedomEvent('keydown', {
+        bubbles: true,
+        cancelable: true,
+      }) as Event & { key: string };
+      Object.defineProperty(enterEvent, 'key', { value: 'Enter' });
+      saveBtn.dispatchEvent(enterEvent);
+      expect(enterEvent.defaultPrevented).toBe(true);
+
+      const spaceEvent = new env.LinkedomEvent('keydown', {
+        bubbles: true,
+        cancelable: true,
+      }) as Event & { key: string };
+      Object.defineProperty(spaceEvent, 'key', { value: ' ' });
+      hideBtn.dispatchEvent(spaceEvent);
+      expect(spaceEvent.defaultPrevented).toBe(true);
+
+      await env.flush();
+      expect(holdState.release).not.toBeNull();
+      expect(saveBtn.getAttribute('aria-disabled')).toBe('true');
+
+      holdState.release?.();
+      await env.flush();
+
+      expect(
+        Array.from(env.outboxStore.values()).map((item) => item.type),
+      ).toEqual(['save']);
+      const rerenderedCard = env.results.querySelector('article')!;
+      const nextSaveBtn = rerenderedCard.querySelector(
+        'button[data-action="save"]',
+      ) as HTMLButtonElement;
+      const nextReadBtn = rerenderedCard.querySelector(
+        'button[data-action="read"]',
+      ) as HTMLButtonElement;
+      const nextHideBtn = rerenderedCard.querySelector(
+        'button[data-action="hide"]',
+      ) as HTMLButtonElement;
+      expect(nextSaveBtn.textContent).toBe('Unsave');
+      expect(nextSaveBtn.getAttribute('aria-disabled')).toBe('false');
+      expect(nextReadBtn.getAttribute('aria-disabled')).toBe('false');
+      expect(nextHideBtn.getAttribute('aria-disabled')).toBe('false');
+
+      // 2. Rejected IndexedDB transaction -> logs console.error, updates #status, skips rerender, keeps focus, re-enables buttons
+      const consoleErrorSpy = vi
+        .spyOn(console, 'error')
+        .mockImplementation(() => undefined);
+      try {
+        nextWriteError = new Error('QuotaExceededError');
+        nextReadBtn.focus();
+        nextReadBtn.click();
+        await env.flush();
+
+        expect(consoleErrorSpy).toHaveBeenCalledWith(
+          'Failed to queue offline action',
+          expect.any(Error),
+        );
+        expect(env.status.textContent).toBe(
+          'Could not queue the article action.',
+        );
+        expect(env.results.querySelector('article')).toBe(rerenderedCard);
+        expect(nextReadBtn.textContent).toBe('Mark read');
+        expect(env.document.activeElement).toBe(nextReadBtn);
+        expect(nextReadBtn.getAttribute('aria-disabled')).toBe('false');
+        expect(nextSaveBtn.getAttribute('aria-disabled')).toBe('false');
+        expect(nextHideBtn.getAttribute('aria-disabled')).toBe('false');
+      } finally {
+        consoleErrorSpy.mockRestore();
+      }
+
+      // 3. queueOfflineAction resolving to false (active-scope mismatch) -> updates #status, skips rerender, keeps focus, re-enables buttons
+      env.metaStore.set('active-scope', {
+        key: 'active-scope',
+        value: 'other-user',
+      });
+      nextHideBtn.focus();
+      nextHideBtn.click();
+      await env.flush();
+
+      expect(env.status.textContent).toBe(
+        'Could not queue the article action.',
+      );
+      expect(env.results.querySelector('article')).toBe(rerenderedCard);
+      expect(nextHideBtn.textContent).toBe('Hide');
+      expect(env.document.activeElement).toBe(nextHideBtn);
+      expect(nextReadBtn.getAttribute('aria-disabled')).toBe('false');
+      expect(nextSaveBtn.getAttribute('aria-disabled')).toBe('false');
+      expect(nextHideBtn.getAttribute('aria-disabled')).toBe('false');
     });
 
     it('renders deduplicated article.image_url heroes in offline.js, removes broken heroes, and previews a[data-image-link="true"] images with fallbackSrc retry guard and Escape dismissal', async () => {
@@ -2266,9 +2448,161 @@ describe('offline PWA contract', () => {
       const unsaveBtn = env.results.querySelector(
         'button[data-action="save"]',
       ) as HTMLButtonElement;
+      expect(unsaveBtn).toBe(saveBtn);
       expect(unsaveBtn.textContent).toBe('Unsave');
       expect(env.document.activeElement).toBe(unsaveBtn);
       expect(env.scrolledIds).toEqual([]);
+    });
+
+    it('updates reader action bar in place during active speech without canceling TTS, losing highlights, or breaking Hide/Restore toggles', async () => {
+      const utterances: Array<{
+        text: string;
+        onend: (() => void) | null;
+        onerror: (() => void) | null;
+      }> = [];
+      let synthPaused = false;
+      const synth = {
+        get paused() {
+          return synthPaused;
+        },
+        getVoices: () => [
+          {
+            name: 'Alex',
+            voiceURI: 'alex-en-us',
+            lang: 'en-US',
+            localService: true,
+            default: true,
+          },
+        ],
+        cancel: vi.fn(() => {
+          synthPaused = false;
+        }),
+        pause: vi.fn(() => {
+          synthPaused = true;
+        }),
+        resume: vi.fn(() => {
+          synthPaused = false;
+        }),
+        speak: vi.fn((u) => {
+          synthPaused = false;
+          utterances.push(u);
+        }),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      };
+      class MockUtterance {
+        text: string;
+        rate = 1;
+        lang = '';
+        voice: unknown = null;
+        onend: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        constructor(text = '') {
+          this.text = text;
+        }
+      }
+
+      const env = await bootOfflinePage({
+        pathname: '/articles/speech-triage-1',
+        onLine: false,
+        windowExtras: {
+          speechSynthesis: synth,
+          SpeechSynthesisUtterance: MockUtterance,
+        },
+        articles: [
+          {
+            id: 'speech-triage-1',
+            title: 'Listening While Triaging',
+            read: true,
+            saved: false,
+            hidden: false,
+            content:
+              '<p id="sp-1">First spoken paragraph stays highlighted during triage.</p><p id="sp-2">Second paragraph follows smoothly.</p>',
+          },
+        ],
+      });
+
+      const listenBtn = env.results.querySelector(
+        '[data-offline-speech-toggle]',
+      ) as HTMLButtonElement;
+      expect(listenBtn).not.toBeNull();
+      listenBtn.click();
+
+      expect(synth.speak).toHaveBeenCalledTimes(1);
+      // Advance past title block (index 0) to the first paragraph inside #results
+      utterances[0]?.onend?.();
+      expect(synth.speak).toHaveBeenCalledTimes(2);
+      const highlightedParagraph = env.results.querySelector(
+        '[data-tts-active="true"]',
+      ) as HTMLElement;
+      expect(highlightedParagraph).not.toBeNull();
+      expect(highlightedParagraph.textContent).toContain(
+        'First spoken paragraph',
+      );
+      synth.cancel.mockClear();
+
+      const readBtn = env.results.querySelector(
+        'button[data-action="read"]',
+      ) as HTMLButtonElement;
+      const saveBtn = env.results.querySelector(
+        'button[data-action="save"]',
+      ) as HTMLButtonElement;
+      const hideBtn = env.results.querySelector(
+        'button[data-action="hide"]',
+      ) as HTMLButtonElement;
+
+      // 1. Save updates in place without canceling speech
+      saveBtn.focus();
+      saveBtn.click();
+      await env.flush();
+
+      expect(synth.cancel).not.toHaveBeenCalled();
+      expect(saveBtn.textContent).toBe('Unsave');
+      expect(env.document.activeElement).toBe(saveBtn);
+      expect(env.results.querySelector('[data-tts-active="true"]')).toBe(
+        highlightedParagraph,
+      );
+
+      // 2. Mark unread updates in place without canceling speech
+      readBtn.focus();
+      readBtn.click();
+      await env.flush();
+
+      expect(synth.cancel).not.toHaveBeenCalled();
+      expect(readBtn.textContent).toBe('Mark read');
+      expect(env.document.activeElement).toBe(readBtn);
+
+      // 3. Repeated Hide -> Restore -> Hide recomputes canRestore dynamically on the same button
+      hideBtn.focus();
+      hideBtn.click();
+      await env.flush();
+      expect(hideBtn.textContent).toBe('Restore');
+      expect(env.document.activeElement).toBe(hideBtn);
+      expect(
+        env.articleStore.get('admin\u0000speech-triage-1')?.hide_reason,
+      ).toBe('manual_hide');
+
+      hideBtn.click();
+      await env.flush();
+      expect(hideBtn.textContent).toBe('Hide');
+      expect(env.document.activeElement).toBe(hideBtn);
+      expect(
+        env.articleStore.get('admin\u0000speech-triage-1')?.hide_reason,
+      ).toBeNull();
+
+      hideBtn.click();
+      await env.flush();
+      expect(hideBtn.textContent).toBe('Restore');
+      expect(env.document.activeElement).toBe(hideBtn);
+      expect(synth.cancel).not.toHaveBeenCalled();
+      expect(env.results.querySelector('[data-tts-active="true"]')).toBe(
+        highlightedParagraph,
+      );
+      expect(
+        Array.from(env.outboxStore.values())
+          .map((item) => item.type)
+          .sort(),
+      ).toEqual(['hide', 'restore', 'save', 'unread']);
     });
 
     it('queues offline actions with distinct UUIDs when crypto.randomUUID is available', async () => {
@@ -7135,6 +7469,7 @@ describe('offline PWA contract', () => {
 
     it('suppresses async restore and rerenderReader scroll events in static/offline.js without queuing reading_checkpoint or auto-read while keeping genuine user scroll tracking', async () => {
       let currentScrollY = 0;
+      let scrollToCalls = 0;
       const localMap = new Map<string, string>([
         [
           'feed-me-maybe:reading-progress',
@@ -7174,6 +7509,7 @@ describe('offline PWA contract', () => {
             currentScrollY = v;
           },
           scrollTo: (arg1: number | { top?: number }, arg2?: number) => {
+            scrollToCalls += 1;
             const nextTop =
               typeof arg1 === 'object' && arg1 !== null
                 ? Number(arg1.top ?? 0)
@@ -7246,7 +7582,8 @@ describe('offline PWA contract', () => {
         1_700_000_000_000,
       );
 
-      // 2. Action button triggers rerenderReader with preserveScrollY -> async scroll at preserved position is also suppressed
+      // 2. Action button updates in place without re-rendering or calling scrollTo
+      const scrollCallsBeforeSave = scrollToCalls;
       const saveBtn = env.document.querySelector(
         'button[data-action="save"]',
       ) as HTMLButtonElement;
@@ -7254,8 +7591,9 @@ describe('offline PWA contract', () => {
       saveBtn.click();
       await env.flush();
       expect(currentScrollY).toBe(960);
+      expect(scrollToCalls).toBe(scrollCallsBeforeSave);
+      expect(saveBtn.textContent).toBe('Save');
 
-      env.fakeWindow.dispatch('scroll');
       await flushVisibilityHidden();
 
       expect(
