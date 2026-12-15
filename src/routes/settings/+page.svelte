@@ -17,6 +17,7 @@
   import {
     clearOfflineCache,
     getOfflineStorageSummary,
+    getScheduledHeroImagePrefetchPromise,
     OFFLINE_ARTICLES_CHANGED_EVENT,
     OFFLINE_OUTBOX_CHANGED_EVENT,
     refreshCachedSnapshot,
@@ -188,13 +189,27 @@
     );
     syncingOffline = true;
     offlineStatusError = false;
-    offlineStatusMessage = 'Downloading latest articles and hero images…';
+    offlineStatusMessage = 'Downloading latest articles…';
     try {
       const ok = await refreshCachedSnapshot(scope, { force: true });
       await refreshOfflineSummary();
       if (ok) {
-        offlineStatusMessage =
-          'Snapshot up to date. Hero images for saved and unread articles are ready offline.';
+        const warmingMessage =
+          'Snapshot up to date. Article text is ready offline, and hero images are warming in the background.';
+        const readyMessage =
+          'Snapshot up to date. Article text is ready offline.';
+        const heroWarm = getScheduledHeroImagePrefetchPromise();
+        if (heroWarm) {
+          offlineStatusMessage = warmingMessage;
+          void heroWarm.then(async () => {
+            await refreshOfflineSummary();
+            if (offlineStatusMessage === warmingMessage) {
+              offlineStatusMessage = readyMessage;
+            }
+          });
+        } else {
+          offlineStatusMessage = readyMessage;
+        }
       } else {
         offlineStatusError = true;
         offlineStatusMessage = !isOnline
@@ -1063,8 +1078,8 @@
       {:else if !isOnline}
         You are offline. Connect to the internet to sync a fresh snapshot.
       {:else if offlineSummary?.lastSnapshotAt}
-        Snapshot up to date. Hero images for saved and unread articles are ready
-        offline.
+        Snapshot up to date. Article text is ready offline, and hero images warm
+        in the background.
       {:else}
         Sync now to download recent articles and hero images for offline
         reading.

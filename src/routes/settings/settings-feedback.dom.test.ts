@@ -67,6 +67,9 @@ const offlineMocks = vi.hoisted(() => ({
     },
   })),
   refreshCachedSnapshot: vi.fn(async () => true),
+  getScheduledHeroImagePrefetchPromise: vi.fn<() => Promise<void> | null>(
+    () => null,
+  ),
 }));
 
 vi.mock('$app/env', () => ({
@@ -102,6 +105,8 @@ vi.mock('#lib/offline/index.ts', () => ({
   OFFLINE_OUTBOX_CHANGED_EVENT: 'feed-me-maybe:offline-outbox-changed',
   clearOfflineCache: offlineMocks.clearOfflineCache,
   getOfflineStorageSummary: offlineMocks.getOfflineStorageSummary,
+  getScheduledHeroImagePrefetchPromise:
+    offlineMocks.getScheduledHeroImagePrefetchPromise,
   refreshCachedSnapshot: offlineMocks.refreshCachedSnapshot,
 }));
 
@@ -981,6 +986,10 @@ describe('Settings inline feedback, memory archive controls, and status retry in
     expect(statusLine?.getAttribute('aria-live')).toBe('polite');
 
     offlineMocks.getOfflineStorageSummary.mockResolvedValueOnce(syncedSummary);
+    // A warm was scheduled but has not finished within this test.
+    offlineMocks.getScheduledHeroImagePrefetchPromise.mockReturnValueOnce(
+      new Promise<void>(() => {}),
+    );
     syncBtn!.click();
     flushSync();
     await tick();
@@ -1002,6 +1011,7 @@ describe('Settings inline feedback, memory archive controls, and status retry in
     expect(offlineSection?.textContent).toContain('148 / 150');
     expect(offlineSection?.textContent).toContain('132 / 150');
     expect(statusLine?.textContent).toContain('Snapshot up to date');
+    expect(statusLine?.textContent).toContain('warming in the background');
 
     // Clear offline cache inline confirmation + Escape dismissal
     const clearBtn = domEnv.container.querySelector<HTMLButtonElement>(
@@ -1119,5 +1129,135 @@ describe('Settings inline feedback, memory archive controls, and status retry in
     expect(offlineSection?.textContent).toContain('8 / 150');
     expect(offlineSection?.textContent).not.toContain('Hero images cached');
     expect(offlineSection?.textContent).not.toContain('Estimated storage');
+  });
+
+  const settingsProps = {
+    data: {
+      userId: 'admin',
+      pollInterval: 15,
+      articleOpenMode: 'app',
+      hideOnOpen: false,
+      rankingProvider: 'jev',
+      rankingProviderConfigured: { jev: true, subq: false },
+    } as never,
+    form: null,
+  };
+
+  function offlineSummaryWith(imageCount: number) {
+    return {
+      articleCount: 120,
+      unreadArticleCount: 100,
+      savedArticleCount: 20,
+      digestCount: 4,
+      imageCount,
+      lastSnapshotAt: Date.now(),
+      pendingOutboxCount: 0,
+      storageEstimate: null,
+      limits: {
+        articles: 150,
+        savedArticles: 100,
+        digests: 8,
+        images: 150,
+        articleBodyBytes: 12 * 1024 * 1024,
+      },
+    };
+  }
+
+  it('re-runs the offline summary when the scheduled hero image warm finishes after Sync now', async () => {
+    offlineMocks.getOfflineStorageSummary.mockResolvedValueOnce(
+      offlineSummaryWith(10),
+    );
+    let finishWarm!: () => void;
+    const warmPromise = new Promise<void>((resolve) => {
+      finishWarm = resolve;
+    });
+    offlineMocks.getScheduledHeroImagePrefetchPromise.mockReturnValueOnce(
+      warmPromise,
+    );
+
+    mounted = mount(SettingsGeneralPage, {
+      target: domEnv.container,
+      props: settingsProps,
+    });
+    flushSync();
+    await tick();
+    await Promise.resolve();
+    flushSync();
+    await tick();
+
+    const offlineSection = domEnv.container.querySelector(
+      'section[aria-labelledby="offline-storage-heading"]',
+    );
+    const statusLine = domEnv.container.querySelector<HTMLElement>(
+      '#offline-storage-status',
+    );
+    expect(offlineSection?.textContent).toContain('10 / 150');
+
+    // Post-sync summary is still pre-warm; the warm has not finished yet.
+    offlineMocks.getOfflineStorageSummary.mockResolvedValueOnce(
+      offlineSummaryWith(10),
+    );
+    domEnv.container
+      .querySelector<HTMLButtonElement>('#sync-offline-snapshot-trigger')!
+      .click();
+    await vi.waitFor(() => {
+      expect(statusLine?.textContent).toContain('warming in the background');
+    });
+    expect(offlineMocks.getOfflineStorageSummary).toHaveBeenCalledTimes(2);
+
+    // When the warm finishes, the summary re-runs and picks up new heroes.
+    offlineMocks.getOfflineStorageSummary.mockResolvedValueOnce(
+      offlineSummaryWith(42),
+    );
+    finishWarm();
+    await vi.waitFor(() => {
+      expect(offlineSection?.textContent).toContain('42 / 150');
+      expect(statusLine?.textContent).toContain(
+        'Article text is ready offline.',
+      );
+    });
+    expect(offlineMocks.getOfflineStorageSummary).toHaveBeenCalledTimes(3);
+    expect(statusLine?.textContent).not.toContain('warming in the background');
+  });
+
+  it('does not claim hero images are warming when Sync now scheduled no warm', async () => {
+    offlineMocks.getOfflineStorageSummary.mockResolvedValueOnce(
+      offlineSummaryWith(10),
+    );
+    offlineMocks.getScheduledHeroImagePrefetchPromise.mockReturnValueOnce(null);
+
+    mounted = mount(SettingsGeneralPage, {
+      target: domEnv.container,
+      props: settingsProps,
+    });
+    flushSync();
+    await tick();
+    await Promise.resolve();
+    flushSync();
+    await tick();
+
+    const statusLine = domEnv.container.querySelector<HTMLElement>(
+      '#offline-storage-status',
+    );
+
+    offlineMocks.getOfflineStorageSummary.mockResolvedValueOnce(
+      offlineSummaryWith(10),
+    );
+    domEnv.container
+      .querySelector<HTMLButtonElement>('#sync-offline-snapshot-trigger')!
+      .click();
+    await vi.waitFor(() => {
+      expect(statusLine?.textContent).toContain(
+        'Article text is ready offline.',
+      );
+      expect(offlineMocks.getOfflineStorageSummary).toHaveBeenCalledTimes(2);
+    });
+    flushSync();
+    await tick();
+
+    expect(statusLine?.textContent).toContain('Article text is ready offline.');
+    expect(statusLine?.textContent).not.toContain('warming in the background');
+    // Only the mount and post-sync summary reads ran; no completion re-run.
+    expect(offlineMocks.getOfflineStorageSummary).toHaveBeenCalledTimes(2);
   });
 });

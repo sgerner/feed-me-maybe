@@ -10,6 +10,7 @@ import {
   requestOfflineBackgroundSync,
   resetPendingOfflineMutations,
 } from './outbox';
+import { abortActiveHeroImagePrefetches } from './store';
 import type { OfflineReplayResult } from './types';
 
 export function installOfflineSync(
@@ -200,6 +201,7 @@ export function installOfflineSync(
   const handleOffline = () => {
     pendingSnapshotForce = true;
     clearRetryTimer();
+    abortActiveHeroImagePrefetches();
   };
   const handleVisibilityChange = () => {
     if (document.visibilityState === 'hidden') {
