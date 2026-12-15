@@ -17,6 +17,7 @@
   import {
     clearOfflineCache,
     getOfflineStorageSummary,
+    getScheduledHeroImagePrefetchPromise,
     OFFLINE_ARTICLES_CHANGED_EVENT,
     OFFLINE_OUTBOX_CHANGED_EVENT,
     refreshCachedSnapshot,
@@ -193,8 +194,22 @@
       const ok = await refreshCachedSnapshot(scope, { force: true });
       await refreshOfflineSummary();
       if (ok) {
-        offlineStatusMessage =
+        const warmingMessage =
           'Snapshot up to date. Article text is ready offline, and hero images are warming in the background.';
+        const readyMessage =
+          'Snapshot up to date. Article text is ready offline.';
+        const heroWarm = getScheduledHeroImagePrefetchPromise();
+        if (heroWarm) {
+          offlineStatusMessage = warmingMessage;
+          void heroWarm.then(async () => {
+            await refreshOfflineSummary();
+            if (offlineStatusMessage === warmingMessage) {
+              offlineStatusMessage = readyMessage;
+            }
+          });
+        } else {
+          offlineStatusMessage = readyMessage;
+        }
       } else {
         offlineStatusError = true;
         offlineStatusMessage = !isOnline

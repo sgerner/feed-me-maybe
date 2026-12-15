@@ -116,6 +116,7 @@ import {
   getCachedSavedArticles,
   getOfflineGlobalSettings,
   getOfflineStorageSummary,
+  getScheduledHeroImagePrefetchPromise,
   getProtectedSavedState,
   persistOfflineGlobalSettings,
   reconcileArticlesWithOfflineState,
@@ -8011,6 +8012,135 @@ describe('offline article cache', () => {
     } finally {
       abortActiveHeroImagePrefetches();
       vi.useRealTimers();
+      Object.defineProperty(globalThis, 'caches', {
+        configurable: true,
+        value: originalCaches,
+      });
+    }
+  });
+
+  it('schedules hero image prefetch on the 304 path for the cached snapshot, skipping already-cached images, and exposes its completion promise', async () => {
+    await activateOfflineUser('reader');
+    const cachedEntries = new Map<string, Response>([
+      ['https://cdn.example.net/already.jpg', new Response('cached')],
+    ]);
+    const requestedImages: string[] = [];
+    let hangingSignal: AbortSignal | undefined;
+    let resolveHangingStarted!: () => void;
+    const hangingStarted = new Promise<void>((resolve) => {
+      resolveHangingStarted = resolve;
+    });
+    const sentIfNoneMatch: Array<string | null> = [];
+
+    const originalCaches = globalThis.caches;
+    try {
+      Object.defineProperty(globalThis, 'caches', {
+        configurable: true,
+        value: {
+          keys: vi.fn(async () => ['feed-me-maybe-article-images-v1']),
+          delete: vi.fn(async () => {
+            cachedEntries.clear();
+            return true;
+          }),
+          open: vi.fn(async () => ({
+            keys: vi.fn(async () =>
+              [...cachedEntries.keys()].map((url) => ({ url })),
+            ),
+            put: vi.fn(async (url: string, response: Response) => {
+              cachedEntries.set(url, response);
+            }),
+          })),
+        },
+      });
+
+      const payload = JSON.stringify({
+        snapshotAt: 1_750_000_700_000,
+        savedArticles: [
+          {
+            id: 's-304',
+            url: 'https://example.com/s-304',
+            title: 'Saved 304',
+            saved: true,
+            image_url: 'https://cdn.example.net/already.jpg',
+          },
+        ],
+        articles: [
+          {
+            id: 'u-304',
+            url: 'https://example.com/u-304',
+            title: 'Unread 304',
+            image_url: 'https://cdn.example.net/warm-me.jpg',
+          },
+          {
+            id: 'u-304-hanging',
+            url: 'https://example.com/u-304-hanging',
+            title: 'Unread Hanging',
+            image_url: 'https://cdn.example.net/hanging-304.jpg',
+          },
+        ],
+        digests: [],
+      });
+      const snapshotFetch: typeof fetch = vi.fn(
+        async () =>
+          new Response(payload, {
+            status: 200,
+            headers: { 'Content-Type': 'application/json', ETag: '"v-304"' },
+          }),
+      );
+
+      // Background Sync commits snapshot + ETag with prefetch disabled.
+      expect(
+        await refreshOfflineArticleBodies('reader', snapshotFetch, {
+          prefetchHeroImages: false,
+        }),
+      ).toBe(true);
+      expect(getScheduledHeroImagePrefetchPromise()).toBeNull();
+      expect(requestedImages).toEqual([]);
+
+      const notModifiedFetch: typeof fetch = vi.fn(async (input, init) => {
+        const url = String(input);
+        if (url === '/api/offline/articles') {
+          sentIfNoneMatch.push(new Headers(init?.headers).get('if-none-match'));
+          return new Response(null, { status: 304 });
+        }
+        requestedImages.push(url);
+        if (url.endsWith('hanging-304.jpg')) {
+          hangingSignal = init?.signal ?? undefined;
+          resolveHangingStarted();
+          return await new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              reject(new DOMException('Aborted', 'AbortError'));
+            });
+          });
+        }
+        return new Response('img', { status: 200 });
+      });
+
+      expect(
+        await refreshOfflineArticleBodies('reader', notModifiedFetch),
+      ).toBe(true);
+      expect(sentIfNoneMatch).toEqual(['"v-304"']);
+      const warmPromise = getScheduledHeroImagePrefetchPromise();
+      expect(warmPromise).not.toBeNull();
+
+      await hangingStarted;
+      await vi.waitFor(() => {
+        expect(cachedEntries.has('https://cdn.example.net/warm-me.jpg')).toBe(
+          true,
+        );
+      });
+      // Already-cached hero is skipped on the 304 warm.
+      expect(requestedImages).not.toContain(
+        'https://cdn.example.net/already.jpg',
+      );
+
+      // Clearing aborts the in-flight 304 warm and unschedules its promise.
+      await clearOfflineCache('reader');
+      expect(hangingSignal?.aborted).toBe(true);
+      expect(getScheduledHeroImagePrefetchPromise()).toBeNull();
+      await warmPromise;
+    } finally {
+      abortActiveHeroImagePrefetches();
       Object.defineProperty(globalThis, 'caches', {
         configurable: true,
         value: originalCaches,

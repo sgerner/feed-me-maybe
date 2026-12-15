@@ -115,9 +115,11 @@ const HERO_IMAGE_PREFETCH_BATCH_DEADLINE_MS = 30_000;
 const activeHeroImagePrefetchControllers = new Set<AbortController>();
 let heroImagePrefetchRunToken = 0;
 let activeHeroImagePrefetchPromise: Promise<void> = Promise.resolve();
+let scheduledHeroImagePrefetchPromise: Promise<void> | null = null;
 
 export function abortActiveHeroImagePrefetches(): void {
   heroImagePrefetchRunToken += 1;
+  scheduledHeroImagePrefetchPromise = null;
   for (const controller of activeHeroImagePrefetchControllers) {
     try {
       controller.abort();
@@ -126,6 +128,15 @@ export function abortActiveHeroImagePrefetches(): void {
     }
   }
   activeHeroImagePrefetchControllers.clear();
+}
+
+/**
+ * Promise for the most recently scheduled detached hero image warm, or null
+ * when the last successful refresh scheduled no warm (prefetch disabled,
+ * offline, clearing, or no Cache Storage). Resolves when that warm finishes.
+ */
+export function getScheduledHeroImagePrefetchPromise(): Promise<void> | null {
+  return scheduledHeroImagePrefetchPromise;
 }
 
 let operationQueue: Promise<void> = Promise.resolve();
@@ -6867,12 +6878,41 @@ export async function refreshOfflineArticleBodies(
   });
   if (generation !== clearGeneration) return false;
   if (response.status === 304) {
-    return (
+    const notModified =
       conditionalEtag !== null &&
       commit === latestSnapshotCommit &&
       inFlightClears === 0 &&
-      (inFlightActivations === 0 || latestRequestedScope === normalizedScope)
-    );
+      (inFlightActivations === 0 || latestRequestedScope === normalizedScope);
+    if (!notModified) return false;
+    if (options.prefetchHeroImages !== false) {
+      // A 304 still leaves the committed snapshot in place, so warm any
+      // heroes it holds that are not cached yet (e.g. stranded by the 30s
+      // batch deadline or committed by Background Sync with prefetch off).
+      // The scheduler skips already-cached images and stays single-flight.
+      const cachedArticles = await getScopedArticles(normalizedScope);
+      if (
+        generation !== clearGeneration ||
+        commit !== latestSnapshotCommit ||
+        inFlightClears > 0 ||
+        (inFlightActivations > 0 && latestRequestedScope !== normalizedScope)
+      ) {
+        return false;
+      }
+      void scheduleHeroImagePrefetch(
+        cachedArticles.filter((article) => article.saved === true),
+        cachedArticles.filter(
+          (article) =>
+            article.saved !== true &&
+            article.history_cached !== true &&
+            !isCachedRecoveryCandidate(article),
+        ),
+        generation,
+        fetchImpl,
+      );
+    } else {
+      scheduledHeroImagePrefetchPromise = null;
+    }
+    return true;
   }
   if (!response.ok) return false;
 
@@ -7122,12 +7162,14 @@ export async function refreshOfflineArticleBodies(
   if (generation !== clearGeneration) return false;
 
   if (options.prefetchHeroImages !== false) {
-    scheduleHeroImagePrefetch(
+    void scheduleHeroImagePrefetch(
       savedArticles,
       unreadArticles,
       generation,
       fetchImpl,
     );
+  } else {
+    scheduledHeroImagePrefetchPromise = null;
   }
 
   return true;
@@ -7138,14 +7180,15 @@ function scheduleHeroImagePrefetch(
   unreadArticles: readonly OfflineArticle[],
   generation: number,
   fetchImpl: typeof fetch,
-): void {
+): Promise<void> | null {
   if (
     generation !== clearGeneration ||
     inFlightClears > 0 ||
     typeof caches === 'undefined' ||
     (typeof navigator !== 'undefined' && navigator.onLine === false)
   ) {
-    return;
+    scheduledHeroImagePrefetchPromise = null;
+    return null;
   }
 
   abortActiveHeroImagePrefetches();
@@ -7174,6 +7217,8 @@ function scheduleHeroImagePrefetch(
     .catch(() => undefined);
 
   activeHeroImagePrefetchPromise = nextRun;
+  scheduledHeroImagePrefetchPromise = nextRun;
+  return nextRun;
 }
 
 function fetchWithAbortSignal(

@@ -27,6 +27,7 @@ export {
   getClearGeneration,
   getOfflineGlobalSettings,
   getOfflineStorageSummary,
+  getScheduledHeroImagePrefetchPromise,
   getProtectedSavedState,
   getCachedServerStateAnchor,
   getServerStateAnchor,
