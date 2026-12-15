@@ -1757,6 +1757,173 @@ const DISCOVERY_LINK_MIME_TYPES = new Set([
   'text/xml',
 ]);
 
+type DiscoveryCandidate = {
+  url: string;
+  linkTitle?: string;
+  mimeType: string;
+};
+
+function isDiscoveryFeedLink(
+  relTokens: readonly string[],
+  mimeType: string,
+): boolean {
+  if (
+    relTokens.includes('alternate') &&
+    DISCOVERY_LINK_MIME_TYPES.has(mimeType)
+  ) {
+    return true;
+  }
+  if (
+    relTokens.includes('feed') &&
+    (mimeType === '' || DISCOVERY_LINK_MIME_TYPES.has(mimeType))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function splitLinkHeaderEntries(header: string): string[] {
+  const entries: string[] = [];
+  let start = 0;
+  let inAngleBrackets = false;
+  let inQuotes = false;
+  let escaped = false;
+
+  for (let i = 0; i < header.length; i += 1) {
+    const ch = header[i];
+    if (inQuotes) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inQuotes = false;
+      }
+      continue;
+    }
+    if (inAngleBrackets) {
+      if (ch === '>') {
+        inAngleBrackets = false;
+      } else if (ch === '<') {
+        entries.push(header.slice(start, i));
+        start = i;
+      }
+      continue;
+    }
+    if (ch === '<') {
+      inAngleBrackets = true;
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      entries.push(header.slice(start, i));
+      start = i + 1;
+    }
+  }
+  entries.push(header.slice(start));
+  return entries;
+}
+
+function parseLinkHeaderParameters(rawParams: string): Record<string, string> {
+  const segments: string[] = [];
+  let start = 0;
+  let inQuotes = false;
+  let escaped = false;
+
+  for (let i = 0; i < rawParams.length; i += 1) {
+    const ch = rawParams[i];
+    if (inQuotes) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inQuotes = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ';') {
+      segments.push(rawParams.slice(start, i));
+      start = i + 1;
+    }
+  }
+  segments.push(rawParams.slice(start));
+
+  const params: Record<string, string> = {};
+  for (const segment of segments) {
+    const trimmed = segment.trim();
+    if (!trimmed) continue;
+    const eqIndex = trimmed.indexOf('=');
+    if (eqIndex <= 0) continue;
+    const key = trimmed.slice(0, eqIndex).trim().toLowerCase();
+    if (!key || Object.prototype.hasOwnProperty.call(params, key)) continue;
+    let value = trimmed.slice(eqIndex + 1).trim();
+    if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
+      value = value.slice(1, -1).replace(/\\(.)/g, '$1');
+    }
+    params[key] = value;
+  }
+  return params;
+}
+
+function parseLinkHeaderDiscoveryCandidates(
+  linkHeader: string | null,
+  baseUrl: string,
+  options: {
+    seenNormalizedUrls?: Set<string>;
+    maxCandidates?: number;
+  } = {},
+): { candidates: DiscoveryCandidate[]; sawAdvertisedLink: boolean } {
+  const maxCandidates = options.maxCandidates ?? MAX_DISCOVERY_CANDIDATES;
+  if (!linkHeader || !linkHeader.trim() || maxCandidates <= 0) {
+    return { candidates: [], sawAdvertisedLink: false };
+  }
+
+  const seenNormalizedUrls = options.seenNormalizedUrls ?? new Set<string>();
+  const candidates: DiscoveryCandidate[] = [];
+  let sawAdvertisedLink = false;
+
+  for (const rawEntry of splitLinkHeaderEntries(linkHeader)) {
+    const entry = rawEntry.trim();
+    if (!entry.startsWith('<')) continue;
+    const gtIndex = entry.indexOf('>', 1);
+    if (gtIndex <= 1) continue;
+
+    const rawUri = entry.slice(1, gtIndex).trim();
+    if (!rawUri || /[\s<>]/.test(rawUri)) continue;
+
+    const params = parseLinkHeaderParameters(entry.slice(gtIndex + 1));
+    const rel = (params.rel || '').toLowerCase().split(/\s+/).filter(Boolean);
+    const type = (params.type || '').toLowerCase().split(';')[0].trim();
+    if (!isDiscoveryFeedLink(rel, type)) continue;
+
+    const candidate = safeHttpUrl(rawUri, baseUrl);
+    if (!candidate) continue;
+    if (isIgnoredDiscoveryLink(type, candidate, rel)) continue;
+
+    const normalizedCandidate = normalizeFeedSourceUrl(candidate);
+    sawAdvertisedLink = true;
+    try {
+      validatePublicUrl(candidate);
+    } catch {
+      continue;
+    }
+    if (seenNormalizedUrls.has(normalizedCandidate)) continue;
+    seenNormalizedUrls.add(normalizedCandidate);
+
+    const linkTitle = params.title?.trim() || undefined;
+    candidates.push({
+      url: candidate,
+      linkTitle,
+      mimeType: type,
+    });
+    if (candidates.length >= maxCandidates) break;
+  }
+
+  return { candidates, sawAdvertisedLink };
+}
+
 function isIgnoredDiscoveryLink(
   mimeType: string,
   candidateUrl: string,
@@ -2146,110 +2313,15 @@ export async function fetchFeed(
       };
     }
 
-    const xml = await readResponseText(
-      response,
-      MAX_FEED_RESPONSE_BYTES,
-      (bytes) => decodeFeed(bytes, response.headers.get('content-type') || ''),
-    );
-    if (
-      options.discover &&
-      (/^(?:text\/html|application\/xhtml\+xml)(?:;|$)/i.test(
-        response.headers.get('content-type') || '',
-      ) ||
-        /^\s*(?:<!doctype html|<html[\s>])/i.test(xml))
-    ) {
-      const document = new DOMParser().parseFromString(
-        xml,
-        'text/html',
-      ) as unknown as Document;
-      const discoveredPageIconUrl = extractHtmlIconUrl(document, finalUrl);
-      const base =
-        safeHttpUrl(
-          document.querySelector('head base[href]')?.getAttribute('href'),
-          finalUrl,
-        ) || finalUrl;
-      const seenNormalizedUrls = new Set<string>();
-      const candidates: Array<{
-        url: string;
-        linkTitle?: string;
-        mimeType: string;
-      }> = [];
-      let sawAdvertisedLink = false;
-
-      for (const link of document.querySelectorAll('link')) {
-        const attrs = Object.fromEntries(
-          Array.from(link.attributes, ({ name, value }) => [
-            name.toLowerCase(),
-            value,
-          ]),
-        );
-        const rel = (attrs.rel || '').toLowerCase().split(/\s+/);
-        const type = (attrs.type || '').toLowerCase().split(';')[0].trim();
-        if (!rel.includes('alternate') || !DISCOVERY_LINK_MIME_TYPES.has(type))
-          continue;
-        const rawHref = attrs.href?.trim() || '';
-        if (!rawHref) continue;
-        const candidate = safeHttpUrl(rawHref, base);
-        if (!candidate) continue;
-        if (isIgnoredDiscoveryLink(type, candidate, rel)) continue;
-        const normalizedCandidate = normalizeFeedSourceUrl(candidate);
-        sawAdvertisedLink = true;
-        try {
-          validatePublicUrl(candidate);
-        } catch {
-          continue;
-        }
-        if (seenNormalizedUrls.has(normalizedCandidate)) continue;
-        seenNormalizedUrls.add(normalizedCandidate);
-        const linkTitle = attrs.title?.trim() || undefined;
-        candidates.push({
-          url: candidate,
-          linkTitle,
-          mimeType: type,
-        });
-        if (candidates.length >= MAX_DISCOVERY_CANDIDATES) break;
-      }
-
-      if (candidates.length === 0 && !sawAdvertisedLink) {
-        const fallbackOrigin = (() => {
-          try {
-            return new URL(finalUrl).origin;
-          } catch {
-            return '';
-          }
-        })();
-        const normalizedFinalHref = normalizeFeedSourceUrl(finalUrl);
-        const normalizedInitialHref = normalizeFeedSourceUrl(parsedUrl.href);
-        if (fallbackOrigin) {
-          for (const path of STANDARD_FALLBACK_FEED_PATHS) {
-            const candidate = safeHttpUrl(path, fallbackOrigin);
-            if (!candidate) continue;
-            const normalizedCandidate = normalizeFeedSourceUrl(candidate);
-            if (
-              normalizedCandidate === normalizedFinalHref ||
-              normalizedCandidate === normalizedInitialHref ||
-              seenNormalizedUrls.has(normalizedCandidate)
-            ) {
-              continue;
-            }
-            try {
-              validatePublicUrl(candidate);
-            } catch {
-              continue;
-            }
-            seenNormalizedUrls.add(normalizedCandidate);
-            candidates.push({
-              url: candidate,
-              mimeType: path.endsWith('.json')
-                ? 'application/feed+json'
-                : path.endsWith('atom.xml')
-                  ? 'application/atom+xml'
-                  : 'application/rss+xml',
-            });
-          }
-        }
-      }
-
+    const probeDiscoveryCandidates = async ({
+      candidates,
+      sawAdvertisedLink,
+      discoveredPageIconUrl,
+    }: {
+      candidates: readonly DiscoveryCandidate[];
+      sawAdvertisedLink: boolean;
+      discoveredPageIconUrl?: string;
+    }): Promise<FetchResult> => {
       if (candidates.length === 0) {
         return {
           success: false,
@@ -2459,6 +2531,130 @@ export async function fetchFeed(
           ? { httpStatus: primaryAuthFailure.httpStatus }
           : {}),
       };
+    };
+
+    const xml = await readResponseText(
+      response,
+      MAX_FEED_RESPONSE_BYTES,
+      (bytes) => decodeFeed(bytes, response.headers.get('content-type') || ''),
+    );
+    if (
+      options.discover &&
+      (/^(?:text\/html|application\/xhtml\+xml)(?:;|$)/i.test(
+        response.headers.get('content-type') || '',
+      ) ||
+        /^\s*(?:<!doctype html|<html[\s>])/i.test(xml))
+    ) {
+      const document = new DOMParser().parseFromString(
+        xml,
+        'text/html',
+      ) as unknown as Document;
+      const discoveredPageIconUrl = extractHtmlIconUrl(document, finalUrl);
+      const base =
+        safeHttpUrl(
+          document.querySelector('head base[href]')?.getAttribute('href'),
+          finalUrl,
+        ) || finalUrl;
+      const seenNormalizedUrls = new Set<string>();
+      const candidates: DiscoveryCandidate[] = [];
+      let sawAdvertisedLink = false;
+
+      for (const link of document.querySelectorAll('link')) {
+        const attrs = Object.fromEntries(
+          Array.from(link.attributes, ({ name, value }) => [
+            name.toLowerCase(),
+            value,
+          ]),
+        );
+        const rel = (attrs.rel || '')
+          .toLowerCase()
+          .split(/\s+/)
+          .filter(Boolean);
+        const type = (attrs.type || '').toLowerCase().split(';')[0].trim();
+        if (!isDiscoveryFeedLink(rel, type)) continue;
+        const rawHref = attrs.href?.trim() || '';
+        if (!rawHref) continue;
+        const candidate = safeHttpUrl(rawHref, base);
+        if (!candidate) continue;
+        if (isIgnoredDiscoveryLink(type, candidate, rel)) continue;
+        const normalizedCandidate = normalizeFeedSourceUrl(candidate);
+        sawAdvertisedLink = true;
+        try {
+          validatePublicUrl(candidate);
+        } catch {
+          continue;
+        }
+        if (seenNormalizedUrls.has(normalizedCandidate)) continue;
+        seenNormalizedUrls.add(normalizedCandidate);
+        const linkTitle = attrs.title?.trim() || undefined;
+        candidates.push({
+          url: candidate,
+          linkTitle,
+          mimeType: type,
+        });
+        if (candidates.length >= MAX_DISCOVERY_CANDIDATES) break;
+      }
+
+      if (candidates.length < MAX_DISCOVERY_CANDIDATES) {
+        const headerDiscovery = parseLinkHeaderDiscoveryCandidates(
+          response.headers.get('link'),
+          finalUrl,
+          {
+            seenNormalizedUrls,
+            maxCandidates: MAX_DISCOVERY_CANDIDATES - candidates.length,
+          },
+        );
+        if (headerDiscovery.sawAdvertisedLink) {
+          sawAdvertisedLink = true;
+        }
+        candidates.push(...headerDiscovery.candidates);
+      }
+
+      if (candidates.length === 0 && !sawAdvertisedLink) {
+        const fallbackOrigin = (() => {
+          try {
+            return new URL(finalUrl).origin;
+          } catch {
+            return '';
+          }
+        })();
+        const normalizedFinalHref = normalizeFeedSourceUrl(finalUrl);
+        const normalizedInitialHref = normalizeFeedSourceUrl(parsedUrl.href);
+        if (fallbackOrigin) {
+          for (const path of STANDARD_FALLBACK_FEED_PATHS) {
+            const candidate = safeHttpUrl(path, fallbackOrigin);
+            if (!candidate) continue;
+            const normalizedCandidate = normalizeFeedSourceUrl(candidate);
+            if (
+              normalizedCandidate === normalizedFinalHref ||
+              normalizedCandidate === normalizedInitialHref ||
+              seenNormalizedUrls.has(normalizedCandidate)
+            ) {
+              continue;
+            }
+            try {
+              validatePublicUrl(candidate);
+            } catch {
+              continue;
+            }
+            seenNormalizedUrls.add(normalizedCandidate);
+            candidates.push({
+              url: candidate,
+              mimeType: path.endsWith('.json')
+                ? 'application/feed+json'
+                : path.endsWith('atom.xml')
+                  ? 'application/atom+xml'
+                  : 'application/rss+xml',
+            });
+          }
+        }
+      }
+
+      return await probeDiscoveryCandidates({
+        candidates,
+        sawAdvertisedLink,
+        discoveredPageIconUrl,
+      });
     }
     let format: FeedFormat = 'rss';
     let result: {
@@ -2472,23 +2668,42 @@ export async function fetchFeed(
       image?: { url?: unknown };
       items?: Array<Record<string, unknown>>;
     };
-    if (xml.trimStart().startsWith('{')) {
-      result = parseJsonFeed(xml);
-      format = 'json';
-    } else {
-      const atomRoot = readAtomRootTag(xml);
-      const atomResult = atomRoot ? parseAtom(xml, finalUrl, atomRoot) : null;
-      if (atomResult) {
-        result = atomResult;
-        format = 'atom';
+    try {
+      if (xml.trimStart().startsWith('{')) {
+        result = parseJsonFeed(xml);
+        format = 'json';
       } else {
-        const rssParsed = await parseRssXml(xml);
-        result = {
-          ...rssParsed,
-          selfUrl: extractRssChannelSelfUrl(xml, finalUrl),
-        };
-        format = 'rss';
+        const atomRoot = readAtomRootTag(xml);
+        const atomResult = atomRoot ? parseAtom(xml, finalUrl, atomRoot) : null;
+        if (atomResult) {
+          result = atomResult;
+          format = 'atom';
+        } else {
+          const rssParsed = await parseRssXml(xml);
+          result = {
+            ...rssParsed,
+            selfUrl: extractRssChannelSelfUrl(xml, finalUrl),
+          };
+          format = 'rss';
+        }
       }
+    } catch (parseError) {
+      if (options.discover) {
+        const headerDiscovery = parseLinkHeaderDiscoveryCandidates(
+          response.headers.get('link'),
+          finalUrl,
+        );
+        if (
+          headerDiscovery.candidates.length > 0 ||
+          headerDiscovery.sawAdvertisedLink
+        ) {
+          return await probeDiscoveryCandidates({
+            candidates: headerDiscovery.candidates,
+            sawAdvertisedLink: headerDiscovery.sawAdvertisedLink,
+          });
+        }
+      }
+      throw parseError;
     }
 
     const newEtag = response.headers.get('etag') || undefined;
