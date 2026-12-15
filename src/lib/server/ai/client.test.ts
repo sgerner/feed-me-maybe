@@ -10,6 +10,7 @@ import {
 import { ARTICLE_ANALYSIS_SYSTEM_PROMPT } from './prompts';
 import {
   DEFAULT_MAX_RETRY_DELAY_MS,
+  extractInlineErrorDetail,
   parseRetryValue,
   ProviderHttpError,
   retryAtFromHeader,
@@ -2287,5 +2288,436 @@ describe('AI provider network restrictions', () => {
     ).rejects.toMatchObject({ status: 500 });
     expect(observedBodies[6]).toHaveProperty('max_tokens', 256);
     expect(observedBodies[7]).toHaveProperty('max_completion_tokens', 256);
+  });
+
+  it('falls back and caches capability overrides on HTTP 422 Pydantic extra_forbidden errors', async () => {
+    const observedBodies: Array<Record<string, unknown>> = [];
+    const fetchMock = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      observedBodies.push(parsed);
+
+      if (parsed.model === 'deepseek-422-gateway') {
+        if ('thinking' in parsed) {
+          return new Response(
+            JSON.stringify({
+              detail: [
+                {
+                  type: 'extra_forbidden',
+                  loc: ['body', 'thinking'],
+                  msg: 'Extra inputs are not permitted',
+                  input: parsed.thinking,
+                },
+              ],
+            }),
+            { status: 422, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if ('response_format' in parsed) {
+          return new Response(
+            JSON.stringify({
+              detail: [
+                {
+                  type: 'extra_forbidden',
+                  loc: ['body', 'response_format'],
+                  msg: 'Extra inputs are not permitted',
+                  input: parsed.response_format,
+                },
+              ],
+            }),
+            { status: 422, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+      }
+
+      if (parsed.model === 'o3-422-gateway') {
+        if ('max_completion_tokens' in parsed) {
+          return new Response(
+            JSON.stringify({
+              detail: [
+                {
+                  type: 'extra_forbidden',
+                  loc: ['body', 'max_completion_tokens'],
+                  msg: 'Extra inputs are not permitted',
+                  input: parsed.max_completion_tokens,
+                },
+              ],
+            }),
+            { status: 422, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if ('reasoning_effort' in parsed) {
+          return new Response(
+            JSON.stringify({
+              detail: [
+                {
+                  type: 'extra_forbidden',
+                  loc: ['body', 'reasoning_effort'],
+                  msg: 'Extra inputs are not permitted',
+                  input: parsed.reasoning_effort,
+                },
+              ],
+            }),
+            { status: 422, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+      }
+
+      return Response.json({
+        choices: [{ finish_reason: 'stop', message: { content: 'ok' } }],
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const deepseekClient = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'deepseek-422-gateway',
+      providerId: 'deepseek',
+    });
+    await expect(
+      deepseekClient.completeChat('Sys', 'First deepseek call', 256, {
+        jsonMode: true,
+      }),
+    ).resolves.toBe('ok');
+    expect(observedBodies).toHaveLength(3);
+    expect(observedBodies[0]).toHaveProperty('thinking');
+    expect(observedBodies[0]).toHaveProperty('response_format');
+    expect(observedBodies[1]).not.toHaveProperty('thinking');
+    expect(observedBodies[1]).toHaveProperty('response_format');
+    expect(observedBodies[2]).not.toHaveProperty('thinking');
+    expect(observedBodies[2]).not.toHaveProperty('response_format');
+
+    // Second call reuses cached override in 1 fetch
+    await expect(
+      deepseekClient.completeChat('Sys', 'Second deepseek call', 256, {
+        jsonMode: true,
+      }),
+    ).resolves.toBe('ok');
+    expect(observedBodies).toHaveLength(4);
+    expect(observedBodies[3]).not.toHaveProperty('thinking');
+    expect(observedBodies[3]).not.toHaveProperty('response_format');
+
+    const reasoningClient = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'o3-422-gateway',
+      providerId: 'openai',
+      supportsTemperature: false,
+      isReasoning: true,
+    });
+    await expect(
+      reasoningClient.completeChat('Sys', 'First reasoning call', 512),
+    ).resolves.toBe('ok');
+    expect(observedBodies).toHaveLength(7);
+    expect(observedBodies[4]).toHaveProperty('max_completion_tokens', 512);
+    expect(observedBodies[4]).toHaveProperty('reasoning_effort', 'low');
+    expect(observedBodies[5]).toHaveProperty('max_tokens', 512);
+    expect(observedBodies[5]).not.toHaveProperty('max_completion_tokens');
+    expect(observedBodies[5]).toHaveProperty('reasoning_effort', 'low');
+    expect(observedBodies[6]).toHaveProperty('max_tokens', 512);
+    expect(observedBodies[6]).not.toHaveProperty('reasoning_effort');
+
+    // Second reasoning call reuses cached override in 1 fetch
+    await expect(
+      reasoningClient.completeChat('Sys', 'Second reasoning call', 512),
+    ).resolves.toBe('ok');
+    expect(observedBodies).toHaveLength(8);
+    expect(observedBodies[7]).toHaveProperty('max_tokens', 512);
+    expect(observedBodies[7]).not.toHaveProperty('max_completion_tokens');
+    expect(observedBodies[7]).not.toHaveProperty('reasoning_effort');
+  });
+
+  it('extracts concise Pydantic detail arrays with large input echoes and falls back to raw body when detail is unreadable', async () => {
+    const hugeEcho = 'x'.repeat(500);
+    expect(
+      extractInlineErrorDetail({
+        detail: [
+          {
+            type: 'extra_forbidden',
+            loc: ['body', 'thinking'],
+            msg: 'Extra inputs are not permitted',
+            input: { payload: hugeEcho },
+          },
+          {
+            type: 'extra_forbidden',
+            loc: ['body', 'response_format'],
+            message: 'Extra inputs are not permitted',
+            input: { payload: hugeEcho },
+          },
+        ],
+      }),
+    ).toBe(
+      'body.thinking: Extra inputs are not permitted; body.response_format: Extra inputs are not permitted',
+    );
+    expect(extractInlineErrorDetail({ detail: [] })).toBe('');
+    expect(
+      extractInlineErrorDetail({ detail: [{ input: hugeEcho }, null, 42] }),
+    ).toBe('');
+
+    const observedBodies: Array<Record<string, unknown>> = [];
+    const fetchMock = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      observedBodies.push(parsed);
+
+      if (parsed.model === 'deepseek-multi-422') {
+        if ('thinking' in parsed || 'response_format' in parsed) {
+          return new Response(
+            JSON.stringify({
+              detail: [
+                {
+                  type: 'extra_forbidden',
+                  loc: ['body', 'thinking'],
+                  msg: 'Extra inputs are not permitted',
+                  input: { type: 'disabled', echoed: hugeEcho },
+                },
+                {
+                  type: 'extra_forbidden',
+                  loc: ['body', 'response_format'],
+                  msg: 'Extra inputs are not permitted',
+                  input: { type: 'json_object', echoed: hugeEcho },
+                },
+              ],
+            }),
+            { status: 422, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return Response.json({
+          choices: [{ finish_reason: 'stop', message: { content: 'ok' } }],
+        });
+      }
+
+      return new Response(
+        JSON.stringify({ detail: [{ input: 'no-loc-or-msg' }] }),
+        { status: 422, headers: { 'Content-Type': 'application/json' } },
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const multiClient = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'deepseek-multi-422',
+      providerId: 'deepseek',
+    });
+    await expect(
+      multiClient.completeChat('Sys', 'Hello', 256, { jsonMode: true }),
+    ).resolves.toBe('ok');
+    expect(observedBodies).toHaveLength(2);
+    expect(observedBodies[0]).toHaveProperty('thinking');
+    expect(observedBodies[0]).toHaveProperty('response_format');
+    expect(observedBodies[1]).not.toHaveProperty('thinking');
+    expect(observedBodies[1]).not.toHaveProperty('response_format');
+
+    const emptyDetailClient = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'unreadable-detail-422',
+      providerId: 'custom',
+    });
+    await expect(
+      emptyDetailClient.completeChat('Sys', 'Hello', 256),
+    ).rejects.toThrow(
+      'AI provider returned HTTP 422: {"detail":[{"input":"no-loc-or-msg"}]}',
+    );
+  });
+
+  it('retries parameter fallbacks on inline HTTP 422 errors in HTTP 200 envelopes', async () => {
+    const observedBodies: Array<Record<string, unknown>> = [];
+    const fetchMock = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      observedBodies.push(parsed);
+
+      if ('response_format' in parsed) {
+        return Response.json({
+          error: {
+            code: 422,
+            detail: [
+              {
+                type: 'extra_forbidden',
+                loc: ['body', 'response_format'],
+                msg: 'Extra inputs are not permitted',
+                input: parsed.response_format,
+              },
+            ],
+          },
+        });
+      }
+      if ('reasoning' in parsed) {
+        return Response.json({
+          choices: [
+            {
+              error: {
+                type: 'unprocessable_entity',
+                detail: [
+                  {
+                    type: 'extra_forbidden',
+                    loc: ['body', 'reasoning'],
+                    msg: 'Extra inputs are not permitted',
+                    input: parsed.reasoning,
+                  },
+                ],
+              },
+            },
+          ],
+        });
+      }
+      return Response.json({
+        choices: [{ finish_reason: 'stop', message: { content: 'ok' } }],
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const client = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'gateway-inline-422-model',
+      providerId: 'openrouter',
+      isReasoning: true,
+    });
+
+    await expect(
+      client.completeChat('Sys', 'Hello', 128, { jsonMode: true }),
+    ).resolves.toBe('ok');
+    expect(observedBodies).toHaveLength(3);
+    expect(observedBodies[0]).toHaveProperty('response_format');
+    expect(observedBodies[0]).toHaveProperty('reasoning');
+    expect(observedBodies[1]).not.toHaveProperty('response_format');
+    expect(observedBodies[1]).toHaveProperty('reasoning');
+    expect(observedBodies[2]).not.toHaveProperty('response_format');
+    expect(observedBodies[2]).not.toHaveProperty('reasoning');
+  });
+
+  it('does not fall back or cache overrides on unrelated or value-range HTTP 422 validation errors', async () => {
+    const observedBodies: Array<Record<string, unknown>> = [];
+    const fetchMock = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      observedBodies.push(parsed);
+
+      if (parsed.model === 'invalid-messages-422') {
+        return new Response(
+          JSON.stringify({
+            detail: [
+              {
+                type: 'list_type',
+                loc: ['body', 'messages'],
+                msg: 'Input should be a valid list',
+                input: parsed.messages,
+              },
+            ],
+          }),
+          { status: 422, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+
+      if (
+        parsed.model === 'range-standard-422' &&
+        typeof parsed.max_tokens === 'number' &&
+        parsed.max_tokens > 4096
+      ) {
+        return new Response(
+          JSON.stringify({
+            detail: [
+              {
+                type: 'less_than_equal',
+                loc: ['body', 'max_tokens'],
+                msg: 'Input should be less than or equal to 4096',
+                input: parsed.max_tokens,
+              },
+            ],
+          }),
+          { status: 422, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+
+      if (
+        parsed.model === 'range-reasoning-422' &&
+        typeof parsed.max_completion_tokens === 'number' &&
+        parsed.max_completion_tokens > 4096
+      ) {
+        return new Response(
+          JSON.stringify({
+            detail: [
+              {
+                type: 'less_than_equal',
+                loc: ['body', 'max_completion_tokens'],
+                msg: 'Input should be less than or equal to 4096',
+                input: parsed.max_completion_tokens,
+              },
+            ],
+          }),
+          { status: 422, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+
+      return Response.json({
+        choices: [{ finish_reason: 'stop', message: { content: 'ok' } }],
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const invalidMessagesClient = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'invalid-messages-422',
+      providerId: 'custom',
+    });
+    let thrownError: unknown;
+    try {
+      await invalidMessagesClient.completeChat('Sys', 'Hi', 256, {
+        jsonMode: true,
+      });
+    } catch (error) {
+      thrownError = error;
+    }
+    expect(thrownError).toBeInstanceOf(ProviderHttpError);
+    expect((thrownError as ProviderHttpError).status).toBe(422);
+    expect((thrownError as ProviderHttpError).permanent).toBe(true);
+    expect(observedBodies).toHaveLength(1);
+    expect(observedBodies[0]).toHaveProperty('response_format');
+    expect(observedBodies[0]).toHaveProperty('max_tokens', 256);
+
+    const rangeStandardClient = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'range-standard-422',
+      providerId: 'custom',
+    });
+    await expect(
+      rangeStandardClient.completeChat('Sys', 'Hi', 8192),
+    ).rejects.toMatchObject({ status: 422, permanent: true });
+    expect(observedBodies).toHaveLength(2);
+    expect(observedBodies[1]).toHaveProperty('max_tokens', 8192);
+    expect(observedBodies[1]).not.toHaveProperty('max_completion_tokens');
+
+    // Follow-up valid call still sends max_tokens (no cache poisoning)
+    await expect(
+      rangeStandardClient.completeChat('Sys', 'Hi', 512),
+    ).resolves.toBe('ok');
+    expect(observedBodies).toHaveLength(3);
+    expect(observedBodies[2]).toHaveProperty('max_tokens', 512);
+    expect(observedBodies[2]).not.toHaveProperty('max_completion_tokens');
+
+    const rangeReasoningClient = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'range-reasoning-422',
+      providerId: 'openai',
+      supportsTemperature: false,
+      isReasoning: true,
+    });
+    await expect(
+      rangeReasoningClient.completeChat('Sys', 'Hi', 8192),
+    ).rejects.toMatchObject({ status: 422, permanent: true });
+    expect(observedBodies).toHaveLength(4);
+    expect(observedBodies[3]).toHaveProperty('max_completion_tokens', 8192);
+    expect(observedBodies[3]).not.toHaveProperty('max_tokens');
+
+    // Follow-up valid call still sends max_completion_tokens (no cache poisoning)
+    await expect(
+      rangeReasoningClient.completeChat('Sys', 'Hi', 512),
+    ).resolves.toBe('ok');
+    expect(observedBodies).toHaveLength(5);
+    expect(observedBodies[4]).toHaveProperty('max_completion_tokens', 512);
+    expect(observedBodies[4]).not.toHaveProperty('max_tokens');
   });
 });

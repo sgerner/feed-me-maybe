@@ -493,6 +493,51 @@ export function resolveInlineErrorStatus(
   return fallbackStatus;
 }
 
+function formatErrorDetailArray(detail: unknown): string {
+  if (!Array.isArray(detail) || detail.length === 0) {
+    return '';
+  }
+  const parts: string[] = [];
+  for (const item of detail) {
+    if (typeof item === 'string') {
+      const trimmed = item.trim();
+      if (trimmed) parts.push(trimmed);
+      continue;
+    }
+    if (!isObjectRecord(item)) {
+      continue;
+    }
+    const loc = Array.isArray(item.loc)
+      ? item.loc
+          .filter(
+            (segment): segment is string | number =>
+              (typeof segment === 'string' && segment.trim().length > 0) ||
+              (typeof segment === 'number' && Number.isFinite(segment)),
+          )
+          .map((segment) =>
+            typeof segment === 'string' ? segment.trim() : String(segment),
+          )
+          .join('.')
+      : typeof item.loc === 'string'
+        ? item.loc.trim()
+        : '';
+    const msg =
+      typeof item.msg === 'string' && item.msg.trim()
+        ? item.msg.trim()
+        : typeof item.message === 'string' && item.message.trim()
+          ? item.message.trim()
+          : '';
+    if (loc && msg) {
+      parts.push(`${loc}: ${msg}`);
+    } else if (msg) {
+      parts.push(msg);
+    } else if (loc) {
+      parts.push(loc);
+    }
+  }
+  return parts.join('; ');
+}
+
 export function extractInlineErrorDetail(rawError: unknown): string {
   if (typeof rawError === 'string') {
     return rawError.trim();
@@ -500,11 +545,15 @@ export function extractInlineErrorDetail(rawError: unknown): string {
   if (!isObjectRecord(rawError)) {
     return '';
   }
+  const detailText =
+    typeof rawError.detail === 'string' && rawError.detail.trim()
+      ? rawError.detail.trim()
+      : formatErrorDetailArray(rawError.detail);
   const messageText =
     typeof rawError.message === 'string' && rawError.message.trim()
       ? rawError.message.trim()
-      : typeof rawError.detail === 'string' && rawError.detail.trim()
-        ? rawError.detail.trim()
+      : detailText
+        ? detailText
         : typeof rawError.error === 'string' && rawError.error.trim()
           ? rawError.error.trim()
           : typeof rawError.reason === 'string' && rawError.reason.trim()

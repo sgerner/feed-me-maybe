@@ -133,7 +133,7 @@ function detectParameterFallback(
   requestBody: Record<string, unknown>,
   currentOverride: CapabilityFallbackOverride = {},
 ): CapabilityFallbackOverride | null {
-  if (error.status !== 400) return null;
+  if (error.status !== 400 && error.status !== 422) return null;
   const message = error.message;
   const patch: CapabilityFallbackOverride = {};
 
