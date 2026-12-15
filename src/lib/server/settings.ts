@@ -903,6 +903,7 @@ export function applySettingsMutation(
       const reconciled = reconcileAutoHiddenArticlesWithDetails({
         now,
         db,
+        maxAgeMs: null,
         skipHeuristicUpdate: true,
       });
 
