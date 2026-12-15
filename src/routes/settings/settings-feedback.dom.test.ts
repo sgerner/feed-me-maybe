@@ -1002,6 +1002,7 @@ describe('Settings inline feedback, memory archive controls, and status retry in
     expect(offlineSection?.textContent).toContain('148 / 150');
     expect(offlineSection?.textContent).toContain('132 / 150');
     expect(statusLine?.textContent).toContain('Snapshot up to date');
+    expect(statusLine?.textContent).toContain('warming in the background');
 
     // Clear offline cache inline confirmation + Escape dismissal
     const clearBtn = domEnv.container.querySelector<HTMLButtonElement>(

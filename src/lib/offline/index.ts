@@ -1,5 +1,6 @@
 export { isQuotaExceededError } from './db';
 export {
+  abortActiveHeroImagePrefetches,
   activateOfflineUser,
   advanceServerStateWatermark,
   applyMutationsToCachedArticles,
@@ -55,6 +56,7 @@ export {
   type ClearCachedHistoryOptions,
   type ReconcileCachedFeedAction,
   type ReconcileCachedFeedUpdateEntry,
+  type RefreshOfflineArticleBodiesOptions,
   type ServerMutationWatermarkMetadata,
   type SyncOfflineFeedActionOptions,
 } from './store';

@@ -96,6 +96,7 @@ import {
   clearSettledOnlineSave,
 } from './online-saves';
 import {
+  abortActiveHeroImagePrefetches,
   activateOfflineUser,
   applyMutationToCachedArticle,
   cacheArticles,
@@ -7600,6 +7601,17 @@ describe('offline article cache', () => {
 
       const ok = await refreshOfflineArticleBodies('reader', fetchImpl);
       expect(ok).toBe(true);
+      await vi.waitFor(() => {
+        expect(cachedEntries.has('https://cdn.example.net/saved-1.jpg')).toBe(
+          true,
+        );
+        expect(
+          cachedEntries.has('https://cdn.example.net/cors-only-opaque.jpg'),
+        ).toBe(true);
+        expect(cachedEntries.has('https://cdn.example.net/unread-4.jpg')).toBe(
+          true,
+        );
+      });
       expect(maxConcurrentFetches).toBeLessThanOrEqual(4);
       expect(fetchOrder[0]).toBe('https://cdn.example.net/saved-1.jpg:cors');
       expect(fetchOrder).toContain(
@@ -7611,16 +7623,8 @@ describe('offline article cache', () => {
       expect(fetchOrder.some((entry) => entry.includes('local.png'))).toBe(
         false,
       );
-      expect(cachedEntries.has('https://cdn.example.net/saved-1.jpg')).toBe(
-        true,
-      );
-      expect(
-        cachedEntries.has('https://cdn.example.net/cors-only-opaque.jpg'),
-      ).toBe(true);
-      expect(cachedEntries.has('https://cdn.example.net/unread-4.jpg')).toBe(
-        true,
-      );
     } finally {
+      abortActiveHeroImagePrefetches();
       Object.defineProperty(globalThis, 'caches', {
         configurable: true,
         value: originalCaches,
@@ -7632,7 +7636,7 @@ describe('offline article cache', () => {
     }
   });
 
-  it('aborts in-flight hero image prefetches when clearOfflineCache runs and never fails snapshot caching on image errors', async () => {
+  it('resolves refreshOfflineArticleBodies immediately when hero image fetches hang and aborts in-flight fetches on clearOfflineCache', async () => {
     await activateOfflineUser('reader');
     const cachedEntries = new Map<string, Response>();
     let abortedSignal: AbortSignal | undefined;
@@ -7691,15 +7695,322 @@ describe('offline article cache', () => {
         });
       });
 
-      const refreshPromise = refreshOfflineArticleBodies('reader', fetchImpl);
+      const ok = await refreshOfflineArticleBodies('reader', fetchImpl);
+      expect(ok).toBe(true);
       await imageFetchStarted;
       await clearOfflineCache('reader');
-      const ok = await refreshPromise;
 
-      expect(ok).toBe(false);
       expect(abortedSignal?.aborted).toBe(true);
       expect(cachedEntries.size).toBe(0);
     } finally {
+      abortActiveHeroImagePrefetches();
+      Object.defineProperty(globalThis, 'caches', {
+        configurable: true,
+        value: originalCaches,
+      });
+    }
+  });
+
+  it('aborts in-flight hero image prefetches when clearOfflinePrivateData runs and prevents cache writes', async () => {
+    await activateOfflineUser('reader');
+    const cachedEntries = new Map<string, Response>();
+    let abortedSignal: AbortSignal | undefined;
+    let resolveStarted!: () => void;
+    const imageFetchStarted = new Promise<void>((resolve) => {
+      resolveStarted = resolve;
+    });
+
+    const originalCaches = globalThis.caches;
+    try {
+      Object.defineProperty(globalThis, 'caches', {
+        configurable: true,
+        value: {
+          keys: vi.fn(async () => ['feed-me-maybe-article-images-v1']),
+          delete: vi.fn(async () => {
+            cachedEntries.clear();
+            return true;
+          }),
+          open: vi.fn(async () => ({
+            keys: vi.fn(async () => []),
+            put: vi.fn(async (url: string, response: Response) => {
+              cachedEntries.set(url, response);
+            }),
+          })),
+        },
+      });
+
+      const fetchImpl: typeof fetch = vi.fn(async (input, init) => {
+        const url = String(input);
+        if (url === '/api/offline/articles') {
+          return new Response(
+            JSON.stringify({
+              snapshotAt: 1_750_000_310_000,
+              savedArticles: [
+                {
+                  id: 's1',
+                  url: 'https://example.com/s1',
+                  title: 'Saved 1',
+                  saved: true,
+                  image_url: 'https://cdn.example.net/private-hero.jpg',
+                },
+              ],
+              articles: [],
+              digests: [],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+
+        abortedSignal = init?.signal ?? undefined;
+        resolveStarted();
+        return await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(new DOMException('Aborted', 'AbortError'));
+          });
+        });
+      });
+
+      const ok = await refreshOfflineArticleBodies('reader', fetchImpl);
+      expect(ok).toBe(true);
+      await imageFetchStarted;
+      await clearOfflinePrivateData();
+
+      expect(abortedSignal?.aborted).toBe(true);
+      expect(cachedEntries.size).toBe(0);
+    } finally {
+      abortActiveHeroImagePrefetches();
+      Object.defineProperty(globalThis, 'caches', {
+        configurable: true,
+        value: originalCaches,
+      });
+    }
+  });
+
+  it('supersedes an in-flight hero image prefetch run when a newer snapshot commits so two worker pools never run concurrently', async () => {
+    await activateOfflineUser('reader');
+    const cachedEntries = new Map<string, Response>();
+    let firstRunSignal: AbortSignal | undefined;
+    let firstRunActive = false;
+    let secondRunOverlappedFirst = false;
+    let resolveFirstStarted!: () => void;
+    const firstStarted = new Promise<void>((resolve) => {
+      resolveFirstStarted = resolve;
+    });
+
+    const originalCaches = globalThis.caches;
+    try {
+      Object.defineProperty(globalThis, 'caches', {
+        configurable: true,
+        value: {
+          open: vi.fn(async () => ({
+            keys: vi.fn(async () => []),
+            put: vi.fn(async (url: string, response: Response) => {
+              cachedEntries.set(url, response);
+            }),
+          })),
+        },
+      });
+
+      const firstFetch: typeof fetch = vi.fn(async (input, init) => {
+        const url = String(input);
+        if (url === '/api/offline/articles') {
+          return new Response(
+            JSON.stringify({
+              snapshotAt: 1_750_000_400_000,
+              savedArticles: [
+                {
+                  id: 'old-1',
+                  url: 'https://example.com/old-1',
+                  title: 'Old 1',
+                  saved: true,
+                  image_url: 'https://cdn.example.net/old-1.jpg',
+                },
+                {
+                  id: 'old-2',
+                  url: 'https://example.com/old-2',
+                  title: 'Old 2',
+                  saved: true,
+                  image_url: 'https://cdn.example.net/old-2.jpg',
+                },
+              ],
+              articles: [],
+              digests: [],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        firstRunSignal = init?.signal ?? undefined;
+        firstRunActive = true;
+        resolveFirstStarted();
+        return await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            firstRunActive = false;
+            reject(new DOMException('Aborted', 'AbortError'));
+          });
+        });
+      });
+
+      const secondFetch: typeof fetch = vi.fn(async (input) => {
+        const url = String(input);
+        if (url === '/api/offline/articles') {
+          return new Response(
+            JSON.stringify({
+              snapshotAt: 1_750_000_405_000,
+              savedArticles: [
+                {
+                  id: 'new-1',
+                  url: 'https://example.com/new-1',
+                  title: 'New 1',
+                  saved: true,
+                  image_url: 'https://cdn.example.net/new-1.jpg',
+                },
+              ],
+              articles: [],
+              digests: [],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (firstRunActive) {
+          secondRunOverlappedFirst = true;
+        }
+        return new Response('new-img-bytes', { status: 200 });
+      });
+
+      expect(await refreshOfflineArticleBodies('reader', firstFetch)).toBe(
+        true,
+      );
+      await firstStarted;
+
+      expect(await refreshOfflineArticleBodies('reader', secondFetch)).toBe(
+        true,
+      );
+      expect(firstRunSignal?.aborted).toBe(true);
+
+      await vi.waitFor(() => {
+        expect(cachedEntries.has('https://cdn.example.net/new-1.jpg')).toBe(
+          true,
+        );
+      });
+      expect(secondRunOverlappedFirst).toBe(false);
+      expect(cachedEntries.has('https://cdn.example.net/old-1.jpg')).toBe(
+        false,
+      );
+      expect(cachedEntries.has('https://cdn.example.net/old-2.jpg')).toBe(
+        false,
+      );
+    } finally {
+      abortActiveHeroImagePrefetches();
+      Object.defineProperty(globalThis, 'caches', {
+        configurable: true,
+        value: originalCaches,
+      });
+    }
+  });
+
+  it('enforces the 30-second batch deadline on detached hero image prefetching and skips prefetch when prefetchHeroImages is false', async () => {
+    await activateOfflineUser('reader');
+    const cachedEntries = new Map<string, Response>();
+    const requestedImages: string[] = [];
+
+    const originalCaches = globalThis.caches;
+    try {
+      Object.defineProperty(globalThis, 'caches', {
+        configurable: true,
+        value: {
+          open: vi.fn(async () => ({
+            keys: vi.fn(async () => []),
+            put: vi.fn(async (url: string, response: Response) => {
+              cachedEntries.set(url, response);
+            }),
+          })),
+        },
+      });
+
+      const disabledFetch: typeof fetch = vi.fn(async (input) => {
+        const url = String(input);
+        if (url === '/api/offline/articles') {
+          return new Response(
+            JSON.stringify({
+              snapshotAt: 1_750_000_500_000,
+              savedArticles: [
+                {
+                  id: 's-disabled',
+                  url: 'https://example.com/s-disabled',
+                  title: 'Disabled',
+                  saved: true,
+                  image_url: 'https://cdn.example.net/disabled.jpg',
+                },
+              ],
+              articles: [],
+              digests: [],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        requestedImages.push(url);
+        return new Response('img', { status: 200 });
+      });
+
+      expect(
+        await refreshOfflineArticleBodies('reader', disabledFetch, {
+          prefetchHeroImages: false,
+        }),
+      ).toBe(true);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(requestedImages).toEqual([]);
+      expect(cachedEntries.size).toBe(0);
+
+      vi.useFakeTimers();
+      const deadlineUrls = Array.from(
+        { length: 24 },
+        (_, index) => `https://cdn.example.net/deadline-${index}.jpg`,
+      );
+      const batchRequested: string[] = [];
+      const deadlineFetch: typeof fetch = vi.fn(async (input, init) => {
+        const url = String(input);
+        if (url === '/api/offline/articles') {
+          return new Response(
+            JSON.stringify({
+              snapshotAt: 1_750_000_505_000,
+              savedArticles: deadlineUrls.map((imageUrl, index) => ({
+                id: `d-${index}`,
+                url: `https://example.com/d-${index}`,
+                title: `Deadline ${index}`,
+                saved: true,
+                image_url: imageUrl,
+              })),
+              articles: [],
+              digests: [],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        batchRequested.push(url);
+        return await new Promise<Response>((resolve, reject) => {
+          const timer = setTimeout(() => {
+            resolve(new Response('slow-img', { status: 200 }));
+          }, 7_000);
+          init?.signal?.addEventListener('abort', () => {
+            clearTimeout(timer);
+            reject(new DOMException('Aborted', 'AbortError'));
+          });
+        });
+      });
+
+      expect(await refreshOfflineArticleBodies('reader', deadlineFetch)).toBe(
+        true,
+      );
+      await vi.advanceTimersByTimeAsync(35_000);
+
+      // 4 concurrent workers at 7s each can finish 4 waves (16 images) before the 30s batch deadline cuts off the 5th wave.
+      expect(cachedEntries.size).toBe(16);
+      expect(batchRequested.length).toBeLessThan(deadlineUrls.length);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      abortActiveHeroImagePrefetches();
+      vi.useRealTimers();
       Object.defineProperty(globalThis, 'caches', {
         configurable: true,
         value: originalCaches,

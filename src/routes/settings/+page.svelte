@@ -188,13 +188,13 @@
     );
     syncingOffline = true;
     offlineStatusError = false;
-    offlineStatusMessage = 'Downloading latest articles and hero images…';
+    offlineStatusMessage = 'Downloading latest articles…';
     try {
       const ok = await refreshCachedSnapshot(scope, { force: true });
       await refreshOfflineSummary();
       if (ok) {
         offlineStatusMessage =
-          'Snapshot up to date. Hero images for saved and unread articles are ready offline.';
+          'Snapshot up to date. Article text is ready offline, and hero images are warming in the background.';
       } else {
         offlineStatusError = true;
         offlineStatusMessage = !isOnline
@@ -1063,8 +1063,8 @@
       {:else if !isOnline}
         You are offline. Connect to the internet to sync a fresh snapshot.
       {:else if offlineSummary?.lastSnapshotAt}
-        Snapshot up to date. Hero images for saved and unread articles are ready
-        offline.
+        Snapshot up to date. Article text is ready offline, and hero images warm
+        in the background.
       {:else}
         Sync now to download recent articles and hero images for offline
         reading.

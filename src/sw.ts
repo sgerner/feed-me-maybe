@@ -305,6 +305,7 @@ async function replayForClients(scope?: string): Promise<void> {
     const refreshed = await refreshOfflineArticleBodies(
       resolvedScope,
       fetch.bind(self),
+      { prefetchHeroImages: false },
     ).catch(() => false);
     if (refreshed && result.rollbackDetected && !result.needsSignIn) {
       const pendingAfterRefresh = await getOfflineMutations(

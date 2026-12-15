@@ -109,9 +109,13 @@ export const PRIVATE_CACHE_NAMES: readonly string[] = [
 
 const HERO_IMAGE_PREFETCH_CONCURRENCY = 4;
 const HERO_IMAGE_PREFETCH_TIMEOUT_MS = 8_000;
+const HERO_IMAGE_PREFETCH_BATCH_DEADLINE_MS = 30_000;
 const activeHeroImagePrefetchControllers = new Set<AbortController>();
+let heroImagePrefetchRunToken = 0;
+let activeHeroImagePrefetchPromise: Promise<void> = Promise.resolve();
 
-function abortActiveHeroImagePrefetches(): void {
+export function abortActiveHeroImagePrefetches(): void {
+  heroImagePrefetchRunToken += 1;
   for (const controller of activeHeroImagePrefetchControllers) {
     try {
       controller.abort();
@@ -6721,10 +6725,15 @@ function isOfflineArticle(value: unknown): value is OfflineArticle {
   );
 }
 
+export interface RefreshOfflineArticleBodiesOptions {
+  prefetchHeroImages?: boolean;
+}
+
 /** Refresh bounded private article bodies from an authenticated, no-store API. */
 export async function refreshOfflineArticleBodies(
   userScope: string,
   fetchImpl: typeof fetch = fetch,
+  options: RefreshOfflineArticleBodiesOptions = {},
 ): Promise<boolean> {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return false;
@@ -7022,18 +7031,97 @@ export async function refreshOfflineArticleBodies(
   );
   if (generation !== clearGeneration) return false;
 
-  try {
-    await prefetchOfflineHeroImages(
+  if (options.prefetchHeroImages !== false) {
+    scheduleHeroImagePrefetch(
       savedArticles,
       unreadArticles,
       generation,
       fetchImpl,
     );
-  } catch {
-    // Hero image prefetching is best-effort and must never fail snapshot sync.
   }
 
-  return generation === clearGeneration;
+  return true;
+}
+
+function scheduleHeroImagePrefetch(
+  savedArticles: readonly OfflineArticle[],
+  unreadArticles: readonly OfflineArticle[],
+  generation: number,
+  fetchImpl: typeof fetch,
+): void {
+  if (
+    generation !== clearGeneration ||
+    inFlightClears > 0 ||
+    typeof caches === 'undefined' ||
+    (typeof navigator !== 'undefined' && navigator.onLine === false)
+  ) {
+    return;
+  }
+
+  abortActiveHeroImagePrefetches();
+  const runToken = heroImagePrefetchRunToken;
+  const previousRun = activeHeroImagePrefetchPromise;
+
+  const nextRun = previousRun
+    .catch(() => undefined)
+    .then(async () => {
+      if (
+        runToken !== heroImagePrefetchRunToken ||
+        generation !== clearGeneration ||
+        inFlightClears > 0 ||
+        (typeof navigator !== 'undefined' && navigator.onLine === false)
+      ) {
+        return;
+      }
+      await prefetchOfflineHeroImages(
+        savedArticles,
+        unreadArticles,
+        generation,
+        runToken,
+        fetchImpl,
+      );
+    })
+    .catch(() => undefined);
+
+  activeHeroImagePrefetchPromise = nextRun;
+}
+
+function fetchWithAbortSignal(
+  fetchImpl: typeof fetch,
+  url: string,
+  init: RequestInit,
+  signal: AbortSignal,
+): Promise<Response> {
+  if (signal.aborted) {
+    return Promise.reject(new DOMException('Aborted', 'AbortError'));
+  }
+
+  return new Promise<Response>((resolve, reject) => {
+    const onAbort = () => {
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+
+    let fetchPromise: Promise<Response>;
+    try {
+      fetchPromise = fetchImpl(url, init);
+    } catch (error) {
+      signal.removeEventListener('abort', onAbort);
+      reject(error instanceof Error ? error : new Error(String(error)));
+      return;
+    }
+
+    fetchPromise.then(
+      (response) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(response);
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      },
+    );
+  });
 }
 
 function collectPrefetchHeroImageUrls(
@@ -7077,16 +7165,22 @@ async function prefetchOfflineHeroImages(
   savedArticles: readonly OfflineArticle[],
   unreadArticles: readonly OfflineArticle[],
   generation: number,
+  runToken: number,
   fetchImpl: typeof fetch,
 ): Promise<void> {
+  const batchDeadlineAt = now() + HERO_IMAGE_PREFETCH_BATCH_DEADLINE_MS;
+  const isPrefetchActive = (): boolean =>
+    runToken === heroImagePrefetchRunToken &&
+    generation === clearGeneration &&
+    inFlightClears === 0 &&
+    (typeof navigator === 'undefined' || navigator.onLine !== false);
+  const hasBatchTimeRemaining = (): boolean => now() < batchDeadlineAt;
+
   if (
-    generation !== clearGeneration ||
-    inFlightClears > 0 ||
+    !isPrefetchActive() ||
+    !hasBatchTimeRemaining() ||
     typeof caches === 'undefined'
   ) {
-    return;
-  }
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return;
   }
 
@@ -7103,7 +7197,7 @@ async function prefetchOfflineHeroImages(
   } catch {
     return;
   }
-  if (generation !== clearGeneration || inFlightClears > 0) return;
+  if (!isPrefetchActive() || !hasBatchTimeRemaining()) return;
 
   const existingUrls = new Set<string>();
   let hasExistingKeyIndex = false;
@@ -7120,11 +7214,11 @@ async function prefetchOfflineHeroImages(
       hasExistingKeyIndex = false;
     }
   }
-  if (generation !== clearGeneration || inFlightClears > 0) return;
+  if (!isPrefetchActive() || !hasBatchTimeRemaining()) return;
 
   const pendingUrls: string[] = [];
   for (const url of candidateUrls) {
-    if (generation !== clearGeneration || inFlightClears > 0) return;
+    if (!isPrefetchActive() || !hasBatchTimeRemaining()) return;
     if (hasExistingKeyIndex) {
       if (existingUrls.has(url)) continue;
     } else if (typeof cache.match === 'function') {
@@ -7144,40 +7238,57 @@ async function prefetchOfflineHeroImages(
   let quotaExceeded = false;
 
   const fetchSingleImage = async (url: string): Promise<void> => {
-    if (generation !== clearGeneration || inFlightClears > 0 || quotaExceeded) {
+    if (!isPrefetchActive() || quotaExceeded) {
+      return;
+    }
+    const remainingBatchMs = batchDeadlineAt - now();
+    if (remainingBatchMs <= 0) {
       return;
     }
     const controller = new AbortController();
     activeHeroImagePrefetchControllers.add(controller);
     let timedOut = false;
-    const timeoutId = setTimeout(() => {
-      timedOut = true;
-      controller.abort();
-    }, HERO_IMAGE_PREFETCH_TIMEOUT_MS);
+    const timeoutId = setTimeout(
+      () => {
+        timedOut = true;
+        controller.abort();
+      },
+      Math.min(HERO_IMAGE_PREFETCH_TIMEOUT_MS, remainingBatchMs),
+    );
 
     let response: Response | null;
     try {
       try {
-        response = await fetchImpl(url, {
-          mode: 'cors',
-          credentials: 'omit',
-          signal: controller.signal,
-        });
+        response = await fetchWithAbortSignal(
+          fetchImpl,
+          url,
+          {
+            mode: 'cors',
+            credentials: 'omit',
+            signal: controller.signal,
+          },
+          controller.signal,
+        );
       } catch {
         if (
           timedOut ||
           controller.signal.aborted ||
-          generation !== clearGeneration ||
-          inFlightClears > 0
+          !isPrefetchActive() ||
+          !hasBatchTimeRemaining()
         ) {
           return;
         }
         try {
-          response = await fetchImpl(url, {
-            mode: 'no-cors',
-            credentials: 'omit',
-            signal: controller.signal,
-          });
+          response = await fetchWithAbortSignal(
+            fetchImpl,
+            url,
+            {
+              mode: 'no-cors',
+              credentials: 'omit',
+              signal: controller.signal,
+            },
+            controller.signal,
+          );
         } catch {
           return;
         }
@@ -7187,12 +7298,7 @@ async function prefetchOfflineHeroImages(
       activeHeroImagePrefetchControllers.delete(controller);
     }
 
-    if (
-      !response ||
-      generation !== clearGeneration ||
-      inFlightClears > 0 ||
-      quotaExceeded
-    ) {
+    if (!response || !isPrefetchActive() || quotaExceeded) {
       return;
     }
 
@@ -7216,8 +7322,8 @@ async function prefetchOfflineHeroImages(
     while (
       nextIndex < pendingUrls.length &&
       !quotaExceeded &&
-      generation === clearGeneration &&
-      inFlightClears === 0
+      isPrefetchActive() &&
+      hasBatchTimeRemaining()
     ) {
       const currentIndex = nextIndex;
       nextIndex += 1;

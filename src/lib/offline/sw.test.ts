@@ -1667,4 +1667,118 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
       expect(await response.text()).toBe('Unauthorized');
     });
   });
+
+  it('finishes Background Sync replay and posts FEED_ME_MAYBE_OUTBOX_RESULT without fetching external hero images', async () => {
+    const t0 = 1_710_600_000_000;
+    workerMocks.meta.set('active-scope', 'admin');
+    workerMocks.meta.set('cache-version', 'v1');
+    workerMocks.stores.get('outbox')!.set('mut-bg-1', {
+      id: 'mut-bg-1',
+      idempotencyKey: 'idem-bg-1',
+      scope: 'admin',
+      articleId: 'art-bg-1',
+      type: 'read',
+      dedupeKey: 'art-bg-1:read',
+      sequence: 1,
+      queuedAt: t0,
+      attempts: 0,
+      nextAttemptAt: t0,
+      state: 'pending',
+    });
+
+    const postedMessages: unknown[] = [];
+    const swClients = (
+      self as unknown as { clients: { matchAll: ReturnType<typeof vi.fn> } }
+    ).clients;
+    swClients.matchAll.mockResolvedValueOnce([
+      {
+        postMessage: (message: unknown) => {
+          postedMessages.push(message);
+        },
+      },
+    ]);
+
+    const originalCaches = globalThis.caches;
+    const imageCachePut = vi.fn(async () => undefined);
+    Object.defineProperty(globalThis, 'caches', {
+      configurable: true,
+      value: {
+        open: vi.fn(async () => ({
+          keys: vi.fn(async () => []),
+          put: imageCachePut,
+        })),
+      },
+    });
+
+    const requestedUrls: string[] = [];
+    const fetchSpy = vi.fn<typeof fetch>(async (input) => {
+      const url =
+        typeof input === 'string'
+          ? input
+          : input instanceof URL
+            ? input.href
+            : input.url;
+      requestedUrls.push(url);
+      if (url.endsWith('/api/interactions')) {
+        return Response.json({
+          success: true,
+          operationId: 'op-bg-1',
+          serverStateAt: t0 + 1_000,
+          serverRevision: 1,
+        });
+      }
+      if (url.endsWith('/api/offline/articles')) {
+        return Response.json({
+          articles: [
+            {
+              id: 'art-bg-1',
+              url: 'https://example.com/art-bg-1',
+              title: 'Background Sync Story',
+              image_url: 'https://cdn.example.net/sw-hero.jpg',
+            },
+          ],
+          savedArticles: [],
+          digests: [],
+          snapshotAt: t0 + 1_500,
+          serverStateAt: t0 + 1_000,
+          serverRevision: 1,
+        });
+      }
+      throw new Error(`Unexpected SW fetch: ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+
+    try {
+      const syncListeners = workerMocks.listeners.get('sync') ?? [];
+      expect(syncListeners.length).toBeGreaterThan(0);
+
+      let syncPromise: Promise<unknown> | undefined;
+      for (const listener of syncListeners) {
+        listener({
+          tag: 'feed-me-maybe-outbox-v1',
+          waitUntil: (promise: Promise<unknown>) => {
+            syncPromise = promise;
+          },
+        });
+      }
+      await syncPromise;
+
+      expect(requestedUrls).toEqual([
+        '/api/interactions',
+        '/api/offline/articles',
+      ]);
+      expect(imageCachePut).not.toHaveBeenCalled();
+      expect(postedMessages).toContainEqual(
+        expect.objectContaining({
+          type: 'FEED_ME_MAYBE_OUTBOX_RESULT',
+          scope: 'admin',
+        }),
+      );
+    } finally {
+      Object.defineProperty(globalThis, 'caches', {
+        configurable: true,
+        value: originalCaches,
+      });
+    }
+  });
 });
