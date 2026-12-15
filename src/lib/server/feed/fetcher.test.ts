@@ -4468,4 +4468,399 @@ describe('Feed Fetcher', () => {
       'Post by Grace',
     ]);
   });
+
+  it('discovers feeds from HTTP Link headers and rel="feed" on HTML responses', async () => {
+    const requestedUrls: string[] = [];
+    const rssXml = (title: string) =>
+      `<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>${title}</title><item><title>Post</title><link>https://headers.example/post</link></item></channel></rss>`;
+    const atomXml = (title: string) =>
+      `<?xml version="1.0" encoding="UTF-8"?><feed xmlns="http://www.w3.org/2005/Atom"><title>${title}</title><entry><id>1</id><title>Entry</title><link href="https://headers.example/entry"/></entry></feed>`;
+    const jsonFeed = (title: string) =>
+      JSON.stringify({
+        version: 'https://jsonfeed.org/version/1.1',
+        title,
+        items: [{ id: '1', url: 'https://headers.example/json', title: 'J1' }],
+      });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const target =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        requestedUrls.push(target);
+
+        // 1. HTML with HTTP Link headers only (no <link> tags), including quoted params with commas/semicolons/escapes and comma in URI
+        if (target === 'https://headers.example/blog/') {
+          return new Response(
+            '<!doctype html><html><head><title>Blog</title></head><body>Hello</body></html>',
+            {
+              headers: {
+                'content-type': 'text/html; charset=utf-8',
+                link: [
+                  '</feed,v2.xml>; rel="alternate"; type="application/rss+xml; charset=utf-8"; title="News, \\"Daily\\"; Updates"',
+                  '<atom.xml>; rel=feed',
+                  '</ignored.html>; rel="feed"; type="text/html"',
+                ].join(', '),
+              },
+            },
+          );
+        }
+        if (target === 'https://headers.example/feed,v2.xml') {
+          return new Response(rssXml('Header RSS'), {
+            headers: { 'content-type': 'application/rss+xml' },
+          });
+        }
+        if (target === 'https://headers.example/blog/atom.xml') {
+          return new Response(atomXml('Header Atom'), {
+            headers: { 'content-type': 'application/atom+xml' },
+          });
+        }
+
+        // 2. HTML with <link rel="feed"> without type attribute and with feed type
+        if (target === 'https://relfeed.example/') {
+          return new Response(
+            `<!doctype html><html><head>
+              <link rel="feed" href="/posts.json" title="JSON Stream">
+              <link rel="feed" type="application/atom+xml" href="/posts.atom" title="Atom Stream">
+              <link rel="feed" type="text/html" href="/not-a-feed.html" title="HTML Page">
+            </head></html>`,
+            { headers: { 'content-type': 'text/html' } },
+          );
+        }
+        if (target === 'https://relfeed.example/posts.json') {
+          return new Response(jsonFeed('Rel Feed JSON'), {
+            headers: { 'content-type': 'application/feed+json' },
+          });
+        }
+        if (target === 'https://relfeed.example/posts.atom') {
+          return new Response(atomXml('Rel Feed Atom'), {
+            headers: { 'content-type': 'application/atom+xml' },
+          });
+        }
+
+        // 3. HTML where Link header advertises a broken feed: must NOT probe STANDARD_FALLBACK_FEED_PATHS
+        if (target === 'https://broken-header.example/') {
+          return new Response('<html><body>No HTML links</body></html>', {
+            headers: {
+              'content-type': 'text/html',
+              link: '</missing.xml>; rel="alternate"; type="application/rss+xml"',
+            },
+          });
+        }
+        if (target === 'https://broken-header.example/missing.xml') {
+          return new Response('Not found', { status: 404 });
+        }
+
+        throw new Error(`Unexpected fetch: ${target}`);
+      }),
+    );
+
+    const { fetchFeed } = await import('./fetcher');
+
+    const headerResult = await fetchFeed('https://headers.example/blog/', {
+      discover: true,
+    });
+    expect(headerResult.success).toBe(true);
+    expect(headerResult.subscriptionUrl).toBe(
+      'https://headers.example/feed,v2.xml',
+    );
+    expect(headerResult.discoveredFeeds).toHaveLength(2);
+    expect(headerResult.discoveredFeeds?.[0]).toMatchObject({
+      url: 'https://headers.example/feed,v2.xml',
+      linkTitle: 'News, "Daily"; Updates',
+      mimeType: 'application/rss+xml',
+      format: 'rss',
+    });
+    expect(headerResult.discoveredFeeds?.[1]).toMatchObject({
+      url: 'https://headers.example/blog/atom.xml',
+      mimeType: '',
+      format: 'atom',
+    });
+    expect(requestedUrls).not.toContain('https://headers.example/ignored.html');
+
+    const relFeedResult = await fetchFeed('https://relfeed.example/', {
+      discover: true,
+    });
+    expect(relFeedResult.success).toBe(true);
+    expect(relFeedResult.discoveredFeeds).toHaveLength(2);
+    expect(relFeedResult.discoveredFeeds?.[0]).toMatchObject({
+      url: 'https://relfeed.example/posts.json',
+      linkTitle: 'JSON Stream',
+      mimeType: '',
+      format: 'json',
+    });
+    expect(relFeedResult.discoveredFeeds?.[1]).toMatchObject({
+      url: 'https://relfeed.example/posts.atom',
+      linkTitle: 'Atom Stream',
+      mimeType: 'application/atom+xml',
+      format: 'atom',
+    });
+    expect(requestedUrls).not.toContain(
+      'https://relfeed.example/not-a-feed.html',
+    );
+
+    const brokenHeaderResult = await fetchFeed(
+      'https://broken-header.example/',
+      { discover: true },
+    );
+    expect(brokenHeaderResult.success).toBe(false);
+    expect(brokenHeaderResult.error).toContain('advertised feeds');
+    expect(requestedUrls).not.toContain('https://broken-header.example/feed');
+    expect(requestedUrls).not.toContain(
+      'https://broken-header.example/rss.xml',
+    );
+  });
+
+  it('falls back to HTTP Link headers on non-HTML responses and parses valid feeds directly', async () => {
+    const requestedUrls: string[] = [];
+    const rssBody =
+      '<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>Direct RSS</title><item><title>R1</title><link>https://nonhtml.example/r1</link></item></channel></rss>';
+    const atomBody =
+      '<?xml version="1.0" encoding="UTF-8"?><feed xmlns="http://www.w3.org/2005/Atom"><title>Direct Atom</title><entry><id>a1</id><title>A1</title><link href="https://nonhtml.example/a1"/></entry></feed>';
+    const jsonBody = JSON.stringify({
+      version: 'https://jsonfeed.org/version/1.1',
+      title: 'Direct JSON',
+      items: [{ id: 'j1', url: 'https://nonhtml.example/j1', title: 'J1' }],
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const target =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        requestedUrls.push(target);
+
+        if (target === 'https://nonhtml.example/readme.txt') {
+          return new Response('# Plain text site\nNot a feed body', {
+            headers: {
+              'content-type': 'text/plain; charset=utf-8',
+              link: '</feed.xml>; rel="alternate"; type="application/rss+xml"; title="Site Feed"',
+            },
+          });
+        }
+        if (target === 'https://nonhtml.example/api/info') {
+          return new Response(JSON.stringify({ status: 'ok', version: 2 }), {
+            headers: {
+              'content-type': 'application/json',
+              link: '</feed.json>; rel="feed"',
+            },
+          });
+        }
+        if (target === 'https://nonhtml.example/feed.xml') {
+          return new Response(rssBody, {
+            headers: {
+              'content-type': 'application/rss+xml',
+              link: '</other.xml>; rel="alternate"; type="application/rss+xml"',
+            },
+          });
+        }
+        if (target === 'https://nonhtml.example/atom.xml') {
+          return new Response(atomBody, {
+            headers: {
+              'content-type': 'application/atom+xml',
+              link: '</other.xml>; rel="feed"',
+            },
+          });
+        }
+        if (target === 'https://nonhtml.example/feed.json') {
+          return new Response(jsonBody, {
+            headers: {
+              'content-type': 'application/feed+json',
+              link: '</other.xml>; rel="alternate"; type="application/rss+xml"',
+            },
+          });
+        }
+        throw new Error(`Unexpected fetch: ${target}`);
+      }),
+    );
+
+    const { fetchFeed } = await import('./fetcher');
+
+    // Non-HTML text/plain falls back to Link header when discover: true
+    const textDiscovered = await fetchFeed(
+      'https://nonhtml.example/readme.txt',
+      { discover: true },
+    );
+    expect(textDiscovered.success).toBe(true);
+    expect(textDiscovered.subscriptionUrl).toBe(
+      'https://nonhtml.example/feed.xml',
+    );
+    expect(textDiscovered.discoveredFeeds?.[0]).toMatchObject({
+      url: 'https://nonhtml.example/feed.xml',
+      linkTitle: 'Site Feed',
+      format: 'rss',
+    });
+
+    // Non-HTML text/plain does NOT run Link header discovery when discover: false
+    requestedUrls.length = 0;
+    const textNoDiscover = await fetchFeed(
+      'https://nonhtml.example/readme.txt',
+      { discover: false },
+    );
+    expect(textNoDiscover.success).toBe(false);
+    expect(requestedUrls).toEqual(['https://nonhtml.example/readme.txt']);
+
+    // Non-feed JSON falls back to rel="feed" Link header when discover: true
+    const jsonApiDiscovered = await fetchFeed(
+      'https://nonhtml.example/api/info',
+      { discover: true },
+    );
+    expect(jsonApiDiscovered.success).toBe(true);
+    expect(jsonApiDiscovered.subscriptionUrl).toBe(
+      'https://nonhtml.example/feed.json',
+    );
+    expect(jsonApiDiscovered.discoveredFeeds?.[0]).toMatchObject({
+      url: 'https://nonhtml.example/feed.json',
+      mimeType: '',
+      format: 'json',
+    });
+
+    // Valid RSS, Atom, and JSON feeds with Link headers parse directly without discovery
+    for (const [feedUrl, expectedFormat] of [
+      ['https://nonhtml.example/feed.xml', 'rss'],
+      ['https://nonhtml.example/atom.xml', 'atom'],
+      ['https://nonhtml.example/feed.json', 'json'],
+    ] as const) {
+      requestedUrls.length = 0;
+      const direct = await fetchFeed(feedUrl, { discover: true });
+      expect(direct.success).toBe(true);
+      expect(direct.format).toBe(expectedFormat);
+      expect(direct.subscriptionUrl).toBe(feedUrl);
+      expect(direct.discoveredFeeds).toBeUndefined();
+      expect(requestedUrls).toEqual([feedUrl]);
+    }
+  });
+
+  it('enforces malformed header safety, SSRF filtering, oEmbed filtering, deduplication, and MAX_DISCOVERY_CANDIDATES', async () => {
+    const requestedUrls: string[] = [];
+    const rssFor = (name: string) =>
+      `<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>${name}</title><item><title>Item</title><link>https://guard.example/${name}</link></item></channel></rss>`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const target =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        requestedUrls.push(target);
+
+        // 1. Malformed entries, SSRF targets, oEmbed/wp-json, and HTML+Link deduplication
+        if (target === 'https://guard.example/safeguards') {
+          return new Response(
+            `<!doctype html><html><head>
+              <link rel="alternate" type="application/rss+xml" href="/shared.xml" title="HTML Shared">
+            </head></html>`,
+            {
+              headers: {
+                'content-type': 'text/html',
+                link: [
+                  'not-a-link',
+                  '<>; rel="feed"',
+                  '<https://guard.example/unclosed; rel="feed"',
+                  '<http://127.0.0.1/private.xml>; rel="alternate"; type="application/rss+xml"',
+                  '<http://169.254.169.254/latest.xml>; rel="feed"',
+                  '<https://guard.example/wp-json/oembed/1.0/embed>; rel="alternate"; type="application/json+oembed"',
+                  '<https://guard.example/oembed?format=json>; rel="alternate"; type="application/json"',
+                  '<https://guard.example/wp-json/wp/v2/posts>; rel="https://api.w.org/ alternate"; type="application/json"',
+                  '</shared.xml>; rel="alternate"; type="application/rss+xml"; title="Header Duplicate"',
+                  '</extra.xml>; rel="feed"; title="Header Extra"',
+                  '</extra.xml>; rel="feed"; title="Header Extra Dup"',
+                ].join(', '),
+              },
+            },
+          );
+        }
+
+        // 2. Exceeding MAX_DISCOVERY_CANDIDATES (12) across HTML + Link headers
+        if (target === 'https://guard.example/many') {
+          const htmlLinks = Array.from(
+            { length: 6 },
+            (_, i) =>
+              `<link rel="alternate" type="application/rss+xml" href="/f${i + 1}.xml">`,
+          ).join('');
+          const headerLinks = Array.from(
+            { length: 10 },
+            (_, i) =>
+              `</f${i + 7}.xml>; rel="alternate"; type="application/rss+xml"`,
+          ).join(', ');
+          return new Response(
+            `<!doctype html><html><head>${htmlLinks}</head></html>`,
+            {
+              headers: {
+                'content-type': 'text/html',
+                link: headerLinks,
+              },
+            },
+          );
+        }
+
+        // 3. Only private-network Link header on non-HTML response
+        if (target === 'https://guard.example/private-only.txt') {
+          return new Response('plain text', {
+            headers: {
+              'content-type': 'text/plain',
+              link: '<http://127.0.0.1/secret.xml>; rel="feed"',
+            },
+          });
+        }
+
+        if (target.startsWith('https://guard.example/')) {
+          const name = new URL(target).pathname.slice(1);
+          return new Response(rssFor(name), {
+            headers: { 'content-type': 'application/rss+xml' },
+          });
+        }
+
+        throw new Error(`Unexpected fetch: ${target}`);
+      }),
+    );
+
+    const { fetchFeed } = await import('./fetcher');
+
+    const safeResult = await fetchFeed('https://guard.example/safeguards', {
+      discover: true,
+    });
+    expect(safeResult.success).toBe(true);
+    expect(safeResult.discoveredFeeds?.map((f) => f.url)).toEqual([
+      'https://guard.example/shared.xml',
+      'https://guard.example/extra.xml',
+    ]);
+    expect(safeResult.discoveredFeeds?.[0]?.linkTitle).toBe('HTML Shared');
+    expect(safeResult.discoveredFeeds?.[1]?.linkTitle).toBe('Header Extra');
+    expect(requestedUrls.some((u) => u.includes('127.0.0.1'))).toBe(false);
+    expect(requestedUrls.some((u) => u.includes('169.254.169.254'))).toBe(
+      false,
+    );
+    expect(requestedUrls.some((u) => u.includes('oembed'))).toBe(false);
+    expect(requestedUrls.some((u) => u.includes('wp-json'))).toBe(false);
+
+    requestedUrls.length = 0;
+    const manyResult = await fetchFeed('https://guard.example/many', {
+      discover: true,
+    });
+    expect(manyResult.success).toBe(true);
+    expect(manyResult.discoveredFeeds).toHaveLength(12);
+    expect(requestedUrls).not.toContain('https://guard.example/f13.xml');
+    expect(requestedUrls).not.toContain('https://guard.example/f16.xml');
+
+    requestedUrls.length = 0;
+    const privateOnly = await fetchFeed(
+      'https://guard.example/private-only.txt',
+      { discover: true },
+    );
+    expect(privateOnly.success).toBe(false);
+    expect(privateOnly.error).toContain('advertised feeds');
+    expect(requestedUrls).toEqual(['https://guard.example/private-only.txt']);
+  });
 });
