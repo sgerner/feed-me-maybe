@@ -3252,6 +3252,7 @@
     resumingScrollRestore = true;
     isRestoringScroll = true;
     loadMoreError = false;
+    loadMoreUnauthorized = false;
 
     try {
       const storedQueueIds = readStoredQueueIds();
@@ -3309,7 +3310,12 @@
         hasMore = restored.hasMore;
 
         if (restored.error && restored.page < targetState.page) {
+          const unauthorized = restored.status === 401 || isSessionExpired();
           loadMoreError = true;
+          if (unauthorized) {
+            markSessionExpired();
+            loadMoreUnauthorized = true;
+          }
           pendingRestoreState = targetState;
           try {
             sessionStorage.setItem(
@@ -3319,7 +3325,7 @@
           } catch {
             // Ignore storage errors.
           }
-          if (allowOfflineFallback) {
+          if (!unauthorized && allowOfflineFallback) {
             const beforeFallbackIds = new Set(
               articles.map((item: Article) => item.id),
             );
@@ -3351,6 +3357,7 @@
       pendingRestoreState = null;
       pendingRestoreQueueIds = [];
       loadMoreError = false;
+      loadMoreUnauthorized = false;
       writeReaderQueue();
       loadingMore = false;
       resumingScrollRestore = false;
@@ -3867,36 +3874,38 @@
           page = restored.page;
           nextCursor = restored.nextCursor;
           hasMore = restored.hasMore;
-          if (restored.error && restored.page < restoreState.page) {
-            partialRestoreFailed = true;
+          if (restored.error) {
+            const unauthorized = restored.status === 401 || isSessionExpired();
             loadMoreError = true;
-            pendingRestoreState = restoreState;
-            pendingRestoreQueueIds = [...candidateOrderIds];
-            try {
-              sessionStorage.setItem(
-                getScrollRestoreKey(),
-                JSON.stringify(restoreState),
-              );
-            } catch {
-              // Ignore storage failures.
+            if (unauthorized) {
+              markSessionExpired();
+              loadMoreUnauthorized = true;
             }
-            if (allowOfflineFallback) {
-              const beforeFallbackIds = new Set(
-                articles.map((item: Article) => item.id),
-              );
-              await appendCachedFallbackArticles();
-              partialRestoreFallbackIds.clear();
-              for (const item of articles) {
-                if (!beforeFallbackIds.has(item.id)) {
-                  partialRestoreFallbackIds.add(item.id);
+            if (restored.page < restoreState.page) {
+              partialRestoreFailed = true;
+              pendingRestoreState = restoreState;
+              pendingRestoreQueueIds = [...candidateOrderIds];
+              try {
+                sessionStorage.setItem(
+                  getScrollRestoreKey(),
+                  JSON.stringify(restoreState),
+                );
+              } catch {
+                // Ignore storage failures.
+              }
+              if (!unauthorized && allowOfflineFallback) {
+                const beforeFallbackIds = new Set(
+                  articles.map((item: Article) => item.id),
+                );
+                await appendCachedFallbackArticles();
+                partialRestoreFallbackIds.clear();
+                for (const item of articles) {
+                  if (!beforeFallbackIds.has(item.id)) {
+                    partialRestoreFallbackIds.add(item.id);
+                  }
                 }
               }
-            }
-          } else if (restored.error) {
-            loadMoreError = true;
-            if (isSessionExpired()) {
-              loadMoreUnauthorized = true;
-            } else if (allowOfflineFallback) {
+            } else if (!unauthorized && allowOfflineFallback) {
               await appendCachedFallbackArticles();
             }
           }
@@ -5169,17 +5178,36 @@
       (articles.length === 0 && hasMore && !loadMoreError)}
   >
     {#if pendingRestoreState && (loadMoreError || resumingScrollRestore)}
-      <PaginationControl
-        bind:buttonEl={retryButtonEl}
-        summary={`Stopped at page ${page} of ${pendingRestoreState.page} · ${articles.length} ${articles.length === 1 ? 'story' : 'stories'} loaded.`}
-        label="Resume position"
-        busyLabel="Resuming…"
-        busyAnnouncement="Resuming your reading position."
-        busy={loadingMore}
-        disabled={Object.keys(pendingArticleIds).length > 0}
-        error={loadMoreError ? 'Could not restore your reading position.' : ''}
-        onActivate={(button) => resumeScrollPosition(button)}
-      />
+      <div class="flex flex-col items-center gap-2 py-2">
+        <PaginationControl
+          bind:buttonEl={retryButtonEl}
+          summary={`Stopped at page ${page} of ${pendingRestoreState.page} · ${articles.length} ${articles.length === 1 ? 'story' : 'stories'} loaded.`}
+          label="Resume position"
+          busyLabel="Resuming…"
+          busyAnnouncement="Resuming your reading position."
+          busy={loadingMore}
+          disabled={Object.keys(pendingArticleIds).length > 0}
+          error={loadMoreError
+            ? loadMoreUnauthorized
+              ? 'Session expired — sign in to restore your reading position.'
+              : 'Could not restore your reading position.'
+            : ''}
+          onActivate={(button) => resumeScrollPosition(button)}
+        />
+        {#if loadMoreUnauthorized}
+          <a
+            data-load-more-signin
+            href={buildSignInHref(
+              pageStore.url.pathname,
+              pageStore.url.search,
+              pageStore.url.hash,
+            )}
+            class="btn btn-sm preset-filled-primary-500"
+          >
+            Sign in
+          </a>
+        {/if}
+      </div>
     {:else if loadMoreError || retryingLoadMore}
       <div class="flex flex-col items-center gap-2 py-2">
         <PaginationControl
