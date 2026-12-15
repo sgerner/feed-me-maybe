@@ -282,6 +282,23 @@ function stripThinkingTraces(value: string): {
       }
     }
 
+    if (
+      char === '<' &&
+      value.slice(index, index + 7).toLowerCase() === '</think'
+    ) {
+      let closingCursor = index + 7;
+      while (/\s/.test(value[closingCursor] ?? '')) closingCursor += 1;
+      if (value[closingCursor] === '>') {
+        parts.length = 0;
+        retainedStart = closingCursor + 1;
+        hadThinking = true;
+        jsonDepth = 0;
+        sawJsonSyntax = false;
+        index = closingCursor;
+        continue;
+      }
+    }
+
     if (char === '"' || char === '{') sawJsonSyntax = true;
     if (char === '"' && jsonDepth > 0) {
       inString = true;
@@ -874,9 +891,10 @@ export function createAiClient(config: AiClientConfig) {
       analysisMaxTokens,
       { jsonMode: true, signal: options.signal },
     );
-    let parsed: unknown;
+    let analysis: Partial<ArticleScore>;
     try {
-      parsed = parseLlmJsonObject(completion.text);
+      const parsed = parseLlmJsonObject(completion.text);
+      analysis = normalizeAnalysis(parsed);
     } catch (error) {
       if (completion.finishReason === 'length') {
         throw new AiTruncationError(
@@ -886,7 +904,7 @@ export function createAiClient(config: AiClientConfig) {
       throw error;
     }
     return {
-      analysis: normalizeAnalysis(parsed),
+      analysis,
       model: completion.model,
       usage: completion.usage,
     };
