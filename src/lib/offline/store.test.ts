@@ -7873,4 +7873,429 @@ describe('offline article cache', () => {
       reading_checkpoint_updated_at: null,
     });
   });
+
+  it('filters pending and 401-blocked superseded outbox mutations in cacheArticles without mutating the outbox store while preserving unrelated queued mutations', async () => {
+    await activateOfflineUser('reader');
+    const outboxRecords = [
+      {
+        id: 'mut-unsave-pending',
+        idempotencyKey: 'idem-unsave-pending',
+        scope: 'reader',
+        articleId: 'art-save-pending',
+        type: 'unsave',
+        dedupeKey: 'art-save-pending:save',
+        queuedAt: 1_000,
+        sequence: 1,
+        attempts: 0,
+        nextAttemptAt: 1_000,
+        state: 'pending',
+      },
+      {
+        id: 'mut-read-unrelated',
+        idempotencyKey: 'idem-read-unrelated',
+        scope: 'reader',
+        articleId: 'art-save-pending',
+        type: 'read',
+        dedupeKey: 'art-save-pending:read',
+        queuedAt: 1_100,
+        sequence: 2,
+        attempts: 0,
+        nextAttemptAt: 1_100,
+        state: 'pending',
+      },
+      {
+        id: 'mut-checkpoint-unrelated',
+        idempotencyKey: 'idem-checkpoint-unrelated',
+        scope: 'reader',
+        articleId: 'art-save-pending',
+        type: 'reading_checkpoint',
+        dedupeKey: 'art-save-pending:reading_checkpoint',
+        queuedAt: 1_200,
+        sequence: 3,
+        attempts: 0,
+        nextAttemptAt: 1_200,
+        state: 'pending',
+        checkpoint: {
+          ratio: 0.42,
+          headingId: 'sec-2',
+          headingText: 'Section 2',
+          updatedAt: 1_200,
+        },
+      },
+      {
+        id: 'mut-unsave-401',
+        idempotencyKey: 'idem-unsave-401',
+        scope: 'reader',
+        articleId: 'art-save-401',
+        type: 'unsave',
+        dedupeKey: 'art-save-401:save',
+        queuedAt: 1_300,
+        sequence: 4,
+        attempts: 1,
+        nextAttemptAt: 1_300,
+        state: 'blocked',
+        blockedStatus: 401,
+      },
+      {
+        id: 'mut-hide-pending',
+        idempotencyKey: 'idem-hide-pending',
+        scope: 'reader',
+        articleId: 'art-restore',
+        type: 'hide',
+        dedupeKey: 'art-restore:hide',
+        queuedAt: 1_400,
+        sequence: 5,
+        attempts: 0,
+        nextAttemptAt: 1_400,
+        state: 'pending',
+      },
+      {
+        id: 'mut-thumbs-down-401',
+        idempotencyKey: 'idem-thumbs-down-401',
+        scope: 'reader',
+        articleId: 'art-like',
+        type: 'thumbs_down',
+        dedupeKey: 'art-like:hide',
+        queuedAt: 1_500,
+        sequence: 6,
+        attempts: 1,
+        nextAttemptAt: 1_500,
+        state: 'blocked',
+        blockedStatus: 401,
+      },
+      {
+        id: 'mut-hide-boost',
+        idempotencyKey: 'idem-hide-boost',
+        scope: 'reader',
+        articleId: 'art-boost',
+        type: 'hide',
+        dedupeKey: 'art-boost:hide',
+        queuedAt: 1_600,
+        sequence: 7,
+        attempts: 0,
+        nextAttemptAt: 1_600,
+        state: 'pending',
+      },
+      {
+        id: 'mut-other-article-unsave',
+        idempotencyKey: 'idem-other-unsave',
+        scope: 'reader',
+        articleId: 'art-other',
+        type: 'unsave',
+        dedupeKey: 'art-other:save',
+        queuedAt: 1_700,
+        sequence: 8,
+        attempts: 0,
+        nextAttemptAt: 1_700,
+        state: 'pending',
+      },
+    ];
+    await memory.putRecords('outbox', outboxRecords);
+
+    await cacheArticles(
+      'reader',
+      [
+        {
+          id: 'art-save-pending',
+          url: 'https://example.com/save-pending',
+          title: 'Save Pending',
+          saved: true,
+          read: false,
+        },
+        {
+          id: 'art-save-401',
+          url: 'https://example.com/save-401',
+          title: 'Save 401',
+          saved: true,
+        },
+        {
+          id: 'art-restore',
+          url: 'https://example.com/restore',
+          title: 'Restore',
+          hidden: false,
+          thumbs_down: false,
+          rejected: false,
+        },
+        {
+          id: 'art-like',
+          url: 'https://example.com/like',
+          title: 'Like',
+          thumbs_up: true,
+          thumbs_down: false,
+          rejected: false,
+          hidden: false,
+        },
+        {
+          id: 'art-boost',
+          url: 'https://example.com/boost',
+          title: 'Boost',
+          thumbs_up: true,
+          boosted: true,
+          hidden: false,
+          thumbs_down: false,
+          rejected: false,
+        },
+        {
+          id: 'art-other',
+          url: 'https://example.com/other',
+          title: 'Other',
+          saved: true,
+        },
+      ],
+      undefined,
+      {
+        supersededBy: [
+          { articleId: 'art-save-pending', type: 'save' },
+          { articleId: 'art-save-401', type: 'save' },
+          { articleId: 'art-restore', type: 'restore' },
+          { articleId: 'art-like', type: 'thumbs_up' },
+          { articleId: 'art-boost', type: 'boost' },
+        ],
+      },
+    );
+
+    const storedArticle = (id: string) =>
+      memory.stores.get('articles')?.get(memory.scopedKey('reader', id));
+
+    expect(storedArticle('art-save-pending')).toMatchObject({
+      saved: true,
+      read: true,
+      reading_progress_ratio: 0.42,
+      reading_checkpoint_heading_id: 'sec-2',
+      reading_checkpoint_heading_text: 'Section 2',
+      reading_checkpoint_updated_at: 1_200,
+    });
+    expect(storedArticle('art-save-401')).toMatchObject({
+      saved: true,
+    });
+    expect(storedArticle('art-restore')).toMatchObject({
+      hidden: false,
+      thumbs_down: false,
+      rejected: false,
+    });
+    expect(storedArticle('art-like')).toMatchObject({
+      thumbs_up: true,
+      thumbs_down: false,
+      hidden: false,
+    });
+    expect(storedArticle('art-boost')).toMatchObject({
+      thumbs_up: true,
+      boosted: true,
+      hidden: false,
+      thumbs_down: false,
+    });
+    // Non-targeted article still receives its active outbox unsave intent
+    expect(storedArticle('art-other')).toMatchObject({
+      saved: false,
+    });
+    // cacheArticles must not delete or mutate outbox records
+    expect(memory.stores.get('outbox')?.size).toBe(outboxRecords.length);
+
+    // Once superseded outbox records are removed, read-time queries retain the confirmed flags
+    await memory.replaceRecords(
+      'outbox',
+      [],
+      [
+        'mut-unsave-pending',
+        'mut-unsave-401',
+        'mut-hide-pending',
+        'mut-thumbs-down-401',
+        'mut-hide-boost',
+      ],
+    );
+    expect(
+      await getCachedArticleById('reader', 'art-save-pending'),
+    ).toMatchObject({
+      saved: true,
+      read: true,
+      reading_progress_ratio: 0.42,
+      reading_checkpoint_heading_id: 'sec-2',
+    });
+    expect(await getCachedArticleById('reader', 'art-save-401')).toMatchObject({
+      saved: true,
+    });
+    expect(await getCachedArticleById('reader', 'art-restore')).toMatchObject({
+      hidden: false,
+      thumbs_down: false,
+      rejected: false,
+    });
+    expect(await getCachedArticleById('reader', 'art-like')).toMatchObject({
+      thumbs_up: true,
+      thumbs_down: false,
+      hidden: false,
+    });
+    expect(await getCachedArticleById('reader', 'art-boost')).toMatchObject({
+      thumbs_up: true,
+      boosted: true,
+      hidden: false,
+      thumbs_down: false,
+    });
+  });
+
+  it('clears hideOnOpen in memory on queued open mutations for hide, unhide, and restore targets without mutating the outbox record', async () => {
+    await activateOfflineUser('reader');
+    await persistOfflineGlobalSettings('reader', {
+      articleOpenMode: 'reader',
+      hideOnOpen: true,
+      defaultArticleSort: 'ranked',
+      defaultFeedFilter: 'all',
+    });
+
+    const openExplicit = {
+      id: 'mut-open-explicit',
+      idempotencyKey: 'idem-open-explicit',
+      scope: 'reader',
+      articleId: 'art-unhide-open',
+      type: 'open',
+      hideOnOpen: true,
+      dedupeKey: 'art-unhide-open:open',
+      queuedAt: 2_000,
+      sequence: 1,
+      attempts: 0,
+      nextAttemptAt: 2_000,
+      state: 'pending',
+    };
+    const openDefault = {
+      id: 'mut-open-default',
+      idempotencyKey: 'idem-open-default',
+      scope: 'reader',
+      articleId: 'art-restore-open',
+      type: 'open',
+      dedupeKey: 'art-restore-open:open',
+      queuedAt: 2_100,
+      sequence: 2,
+      attempts: 1,
+      nextAttemptAt: 2_100,
+      state: 'blocked',
+      blockedStatus: 401,
+    };
+    await memory.putRecords('outbox', [openExplicit, openDefault]);
+
+    await cacheArticles(
+      'reader',
+      [
+        {
+          id: 'art-unhide-open',
+          url: 'https://example.com/unhide-open',
+          title: 'Unhide Open',
+          read: false,
+          hidden: false,
+          hide_on_open: false,
+        },
+        {
+          id: 'art-restore-open',
+          url: 'https://example.com/restore-open',
+          title: 'Restore Open',
+          read: false,
+          hidden: false,
+          hide_on_open: false,
+        },
+      ],
+      undefined,
+      {
+        supersededBy: [
+          { articleId: 'art-unhide-open', type: 'unhide' },
+          { articleId: 'art-restore-open', type: 'restore' },
+        ],
+      },
+    );
+
+    expect(
+      memory.stores
+        .get('articles')
+        ?.get(memory.scopedKey('reader', 'art-unhide-open')),
+    ).toMatchObject({
+      read: true,
+      hidden: false,
+      hide_on_open: false,
+    });
+    expect(
+      memory.stores
+        .get('articles')
+        ?.get(memory.scopedKey('reader', 'art-restore-open')),
+    ).toMatchObject({
+      read: true,
+      hidden: false,
+      hide_on_open: false,
+    });
+    // Stored outbox records remain untouched for clearSupersededOfflineMutationsBatch
+    expect(memory.stores.get('outbox')?.get('mut-open-explicit')).toMatchObject(
+      { hideOnOpen: true },
+    );
+    expect(
+      (
+        memory.stores.get('outbox')?.get('mut-open-default') as {
+          hideOnOpen?: boolean;
+        }
+      ).hideOnOpen,
+    ).toBeUndefined();
+  });
+
+  it('excludes superseded save-group outbox entries from pendingSaveKeys and protectedSavedKeys during cacheArticles trimming', async () => {
+    await activateOfflineUser('reader');
+    const finishOnlineSave = beginOnlineSave('reader', 'art-online-saved');
+
+    await cacheArticles('reader', [
+      {
+        id: 'art-online-saved',
+        url: 'https://example.com/online-saved',
+        title: 'Online Saved',
+        saved: false,
+        saved_at: 1_000,
+      },
+      {
+        id: 'art-newer-saved',
+        url: 'https://example.com/newer-saved',
+        title: 'Newer Saved',
+        saved: true,
+        saved_at: 5_000,
+      },
+    ]);
+
+    await memory.putRecords('outbox', [
+      {
+        id: 'mut-stale-unsave',
+        idempotencyKey: 'idem-stale-unsave',
+        scope: 'reader',
+        articleId: 'art-online-saved',
+        type: 'unsave',
+        dedupeKey: 'art-online-saved:save',
+        queuedAt: 2_000,
+        sequence: 1,
+        attempts: 0,
+        nextAttemptAt: 2_000,
+        state: 'pending',
+      },
+    ]);
+
+    try {
+      await cacheArticles(
+        'reader',
+        [
+          {
+            id: 'art-online-saved',
+            url: 'https://example.com/online-saved',
+            title: 'Online Saved',
+            saved: true,
+            saved_at: 1_000,
+          },
+        ],
+        { articles: 1, savedArticles: 1 },
+        {
+          supersededBy: [{ articleId: 'art-online-saved', type: 'save' }],
+        },
+      );
+    } finally {
+      finishOnlineSave({ committed: true });
+    }
+
+    // Protected by onlineSaveKeys because the stale unsave was excluded from active intent
+    expect(
+      memory.stores
+        .get('articles')
+        ?.get(memory.scopedKey('reader', 'art-online-saved')),
+    ).toMatchObject({
+      saved: true,
+    });
+  });
 });

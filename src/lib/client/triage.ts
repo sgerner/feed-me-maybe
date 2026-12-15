@@ -1030,9 +1030,9 @@ export async function executeArticleTriage(options: {
         ? { syncedServerStateAt: effectiveWatermark }
         : {}),
     } as OfflineArticle;
-    const writePromise = cacheArticles(scope, [enrichedSnapshot]).catch(
-      () => undefined,
-    );
+    const writePromise = cacheArticles(scope, [enrichedSnapshot], undefined, {
+      supersededBy: [{ articleId, type: offlineType }],
+    }).catch(() => undefined);
     if (action === 'save') {
       await writePromise;
     } else {
