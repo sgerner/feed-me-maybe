@@ -143,6 +143,12 @@ function cachedArticle(id: string, updatedAt: number): CachedArticle {
   };
 }
 
+async function flushMicrotasks(): Promise<void> {
+  for (let index = 0; index < 100; index += 1) {
+    await Promise.resolve();
+  }
+}
+
 describe('offline article cache', () => {
   beforeEach(() => {
     memory.reset();
@@ -8141,6 +8147,300 @@ describe('offline article cache', () => {
       await warmPromise;
     } finally {
       abortActiveHeroImagePrefetches();
+      Object.defineProperty(globalThis, 'caches', {
+        configurable: true,
+        value: originalCaches,
+      });
+    }
+  });
+
+  it('settles a hero image prefetch run hung in cache.put on abort and on the per-image timeout so later prefetches still cache', async () => {
+    await activateOfflineUser('reader');
+    const cachedEntries = new Map<string, Response>();
+    const putStartedUrls: string[] = [];
+    const makeFetch = (snapshotAt: number, imageUrl: string): typeof fetch =>
+      vi.fn(async (input) => {
+        const url = String(input);
+        if (url === '/api/offline/articles') {
+          return new Response(
+            JSON.stringify({
+              snapshotAt,
+              savedArticles: [
+                {
+                  id: `s-${snapshotAt}`,
+                  url: 'https://example.com/s',
+                  title: 'Saved',
+                  saved: true,
+                  image_url: imageUrl,
+                },
+              ],
+              articles: [],
+              digests: [],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response('img-bytes', { status: 200 });
+      });
+
+    const originalCaches = globalThis.caches;
+    try {
+      Object.defineProperty(globalThis, 'caches', {
+        configurable: true,
+        value: {
+          open: vi.fn(async () => ({
+            keys: vi.fn(async () => []),
+            put: vi.fn(async (url: string, response: Response) => {
+              if (url.includes('hung-put')) {
+                putStartedUrls.push(url);
+                await new Promise<void>(() => {});
+              }
+              cachedEntries.set(url, response);
+            }),
+          })),
+        },
+      });
+
+      vi.useFakeTimers();
+
+      // Abort path: a cache.put that never resolves must not stall the run.
+      expect(
+        await refreshOfflineArticleBodies(
+          'reader',
+          makeFetch(
+            1_750_001_000_000,
+            'https://cdn.example.net/hung-put-1.jpg',
+          ),
+        ),
+      ).toBe(true);
+      const firstWarm = getScheduledHeroImagePrefetchPromise();
+      expect(firstWarm).not.toBeNull();
+      let firstSettled = false;
+      void firstWarm?.then(() => {
+        firstSettled = true;
+      });
+      await flushMicrotasks();
+      expect(putStartedUrls).toContain(
+        'https://cdn.example.net/hung-put-1.jpg',
+      );
+      expect(firstSettled).toBe(false);
+
+      abortActiveHeroImagePrefetches();
+      await flushMicrotasks();
+      expect(firstSettled).toBe(true);
+      await firstWarm;
+
+      // Timeout path: the same hung put settles at the per-image timeout.
+      expect(
+        await refreshOfflineArticleBodies(
+          'reader',
+          makeFetch(
+            1_750_001_005_000,
+            'https://cdn.example.net/hung-put-2.jpg',
+          ),
+        ),
+      ).toBe(true);
+      const secondWarm = getScheduledHeroImagePrefetchPromise();
+      expect(secondWarm).not.toBeNull();
+      let secondSettled = false;
+      void secondWarm?.then(() => {
+        secondSettled = true;
+      });
+      await flushMicrotasks();
+      expect(putStartedUrls).toContain(
+        'https://cdn.example.net/hung-put-2.jpg',
+      );
+      expect(secondSettled).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(8_000);
+      await flushMicrotasks();
+      expect(secondSettled).toBe(true);
+      await secondWarm;
+
+      // A subsequently scheduled prefetch still runs and caches its image.
+      expect(
+        await refreshOfflineArticleBodies(
+          'reader',
+          makeFetch(1_750_001_010_000, 'https://cdn.example.net/later-put.jpg'),
+        ),
+      ).toBe(true);
+      const thirdWarm = getScheduledHeroImagePrefetchPromise();
+      expect(thirdWarm).not.toBeNull();
+      await flushMicrotasks();
+      expect(cachedEntries.has('https://cdn.example.net/later-put.jpg')).toBe(
+        true,
+      );
+      await thirdWarm;
+      expect(cachedEntries.has('https://cdn.example.net/hung-put-1.jpg')).toBe(
+        false,
+      );
+      expect(cachedEntries.has('https://cdn.example.net/hung-put-2.jpg')).toBe(
+        false,
+      );
+    } finally {
+      abortActiveHeroImagePrefetches();
+      vi.useRealTimers();
+      Object.defineProperty(globalThis, 'caches', {
+        configurable: true,
+        value: originalCaches,
+      });
+    }
+  });
+
+  it('settles a hero image prefetch run whose fetch ignores the AbortSignal on abort and on the per-image timeout so later prefetches proceed', async () => {
+    await activateOfflineUser('reader');
+    const cachedEntries = new Map<string, Response>();
+    const fetchedUrls: string[] = [];
+    const makeIgnoringFetch = (
+      snapshotAt: number,
+      imageUrl: string,
+    ): typeof fetch =>
+      vi.fn(async (input) => {
+        const url = String(input);
+        if (url === '/api/offline/articles') {
+          return new Response(
+            JSON.stringify({
+              snapshotAt,
+              savedArticles: [
+                {
+                  id: `s-${snapshotAt}`,
+                  url: 'https://example.com/s',
+                  title: 'Saved',
+                  saved: true,
+                  image_url: imageUrl,
+                },
+              ],
+              articles: [],
+              digests: [],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        fetchedUrls.push(url);
+        // Never resolves and never listens to the AbortSignal.
+        return await new Promise<Response>(() => {});
+      });
+    const makeGoodFetch = (
+      snapshotAt: number,
+      imageUrl: string,
+    ): typeof fetch =>
+      vi.fn(async (input) => {
+        const url = String(input);
+        if (url === '/api/offline/articles') {
+          return new Response(
+            JSON.stringify({
+              snapshotAt,
+              savedArticles: [
+                {
+                  id: `s-${snapshotAt}`,
+                  url: 'https://example.com/s',
+                  title: 'Saved',
+                  saved: true,
+                  image_url: imageUrl,
+                },
+              ],
+              articles: [],
+              digests: [],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response('img-bytes', { status: 200 });
+      });
+
+    const originalCaches = globalThis.caches;
+    try {
+      Object.defineProperty(globalThis, 'caches', {
+        configurable: true,
+        value: {
+          open: vi.fn(async () => ({
+            keys: vi.fn(async () => []),
+            put: vi.fn(async (url: string, response: Response) => {
+              cachedEntries.set(url, response);
+            }),
+          })),
+        },
+      });
+
+      vi.useFakeTimers();
+
+      // Abort path: a fetch that ignores the signal settles on abort.
+      expect(
+        await refreshOfflineArticleBodies(
+          'reader',
+          makeIgnoringFetch(
+            1_750_002_000_000,
+            'https://cdn.example.net/hung-fetch-1.jpg',
+          ),
+        ),
+      ).toBe(true);
+      const firstWarm = getScheduledHeroImagePrefetchPromise();
+      expect(firstWarm).not.toBeNull();
+      let firstSettled = false;
+      void firstWarm?.then(() => {
+        firstSettled = true;
+      });
+      await flushMicrotasks();
+      expect(fetchedUrls).toContain('https://cdn.example.net/hung-fetch-1.jpg');
+      expect(firstSettled).toBe(false);
+
+      abortActiveHeroImagePrefetches();
+      await flushMicrotasks();
+      expect(firstSettled).toBe(true);
+      await firstWarm;
+
+      // Timeout path: the same signal-ignoring fetch settles at the
+      // per-image timeout.
+      expect(
+        await refreshOfflineArticleBodies(
+          'reader',
+          makeIgnoringFetch(
+            1_750_002_005_000,
+            'https://cdn.example.net/hung-fetch-2.jpg',
+          ),
+        ),
+      ).toBe(true);
+      const secondWarm = getScheduledHeroImagePrefetchPromise();
+      expect(secondWarm).not.toBeNull();
+      let secondSettled = false;
+      void secondWarm?.then(() => {
+        secondSettled = true;
+      });
+      await flushMicrotasks();
+      expect(fetchedUrls).toContain('https://cdn.example.net/hung-fetch-2.jpg');
+      expect(secondSettled).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(8_000);
+      await flushMicrotasks();
+      expect(secondSettled).toBe(true);
+      await secondWarm;
+
+      // Later prefetches proceed and cache their image.
+      expect(
+        await refreshOfflineArticleBodies(
+          'reader',
+          makeGoodFetch(
+            1_750_002_010_000,
+            'https://cdn.example.net/later-fetch.jpg',
+          ),
+        ),
+      ).toBe(true);
+      const thirdWarm = getScheduledHeroImagePrefetchPromise();
+      expect(thirdWarm).not.toBeNull();
+      await flushMicrotasks();
+      expect(cachedEntries.has('https://cdn.example.net/later-fetch.jpg')).toBe(
+        true,
+      );
+      await thirdWarm;
+      expect(
+        cachedEntries.has('https://cdn.example.net/hung-fetch-1.jpg'),
+      ).toBe(false);
+      expect(
+        cachedEntries.has('https://cdn.example.net/hung-fetch-2.jpg'),
+      ).toBe(false);
+    } finally {
+      abortActiveHeroImagePrefetches();
+      vi.useRealTimers();
       Object.defineProperty(globalThis, 'caches', {
         configurable: true,
         value: originalCaches,

@@ -7221,35 +7221,33 @@ function scheduleHeroImagePrefetch(
   return nextRun;
 }
 
-function fetchWithAbortSignal(
-  fetchImpl: typeof fetch,
-  url: string,
-  init: RequestInit,
+function racePromiseWithAbortSignal<T>(
+  operation: () => Promise<T>,
   signal: AbortSignal,
-): Promise<Response> {
+): Promise<T> {
   if (signal.aborted) {
     return Promise.reject(new DOMException('Aborted', 'AbortError'));
   }
 
-  return new Promise<Response>((resolve, reject) => {
+  return new Promise<T>((resolve, reject) => {
     const onAbort = () => {
       reject(new DOMException('Aborted', 'AbortError'));
     };
     signal.addEventListener('abort', onAbort, { once: true });
 
-    let fetchPromise: Promise<Response>;
+    let operationPromise: Promise<T>;
     try {
-      fetchPromise = fetchImpl(url, init);
+      operationPromise = operation();
     } catch (error) {
       signal.removeEventListener('abort', onAbort);
       reject(error instanceof Error ? error : new Error(String(error)));
       return;
     }
 
-    fetchPromise.then(
-      (response) => {
+    operationPromise.then(
+      (value) => {
         signal.removeEventListener('abort', onAbort);
-        resolve(response);
+        resolve(value);
       },
       (error: unknown) => {
         signal.removeEventListener('abort', onAbort);
@@ -7257,6 +7255,15 @@ function fetchWithAbortSignal(
       },
     );
   });
+}
+
+function fetchWithAbortSignal(
+  fetchImpl: typeof fetch,
+  url: string,
+  init: RequestInit,
+  signal: AbortSignal,
+): Promise<Response> {
+  return racePromiseWithAbortSignal(() => fetchImpl(url, init), signal);
 }
 
 function collectPrefetchHeroImageUrls(
@@ -7428,24 +7435,28 @@ async function prefetchOfflineHeroImages(
           return;
         }
       }
+
+      if (!response || !isPrefetchActive() || quotaExceeded) {
+        return;
+      }
+
+      const isCacheable = response.type === 'opaque' || response.ok;
+      if (!isCacheable) return;
+      const cacheableResponse = response;
+
+      try {
+        await racePromiseWithAbortSignal(
+          () => cache.put(url, cacheableResponse),
+          controller.signal,
+        );
+      } catch (error) {
+        if (isQuotaExceededError(error)) {
+          quotaExceeded = true;
+        }
+      }
     } finally {
       clearTimeout(timeoutId);
       activeHeroImagePrefetchControllers.delete(controller);
-    }
-
-    if (!response || !isPrefetchActive() || quotaExceeded) {
-      return;
-    }
-
-    const isCacheable = response.type === 'opaque' || response.ok;
-    if (!isCacheable) return;
-
-    try {
-      await cache.put(url, response);
-    } catch (error) {
-      if (isQuotaExceededError(error)) {
-        quotaExceeded = true;
-      }
     }
   };
 
