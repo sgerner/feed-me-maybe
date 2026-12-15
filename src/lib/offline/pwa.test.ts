@@ -8153,11 +8153,15 @@ describe('offline PWA contract', () => {
         'user-42',
       );
       expect(inboxJson).not.toBeNull();
-      expect(unflatten(inboxJson!.nodes[0]!.data as unknown[])).toMatchObject({
-        sessionId: 'offline',
+      const inboxLayout = unflatten(
+        inboxJson!.nodes[0]!.data as unknown[],
+      ) as Record<string, unknown>;
+      expect(inboxLayout).toMatchObject({
+        offlineFallback: true,
         userId: 'user-42',
         feeds: [],
       });
+      expect('sessionId' in inboxLayout).toBe(false);
       expect(unflatten(inboxJson!.nodes[1]!.data as unknown[])).toEqual({
         category: 'Systems',
         sort: 'newest',

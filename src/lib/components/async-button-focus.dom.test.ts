@@ -163,9 +163,10 @@ vi.mock('#lib/client/auth.ts', () => ({
     sessionId: unknown,
     pathname = '/',
     setupComplete = true,
+    isOfflineFallback = false,
   ) =>
     Boolean(
-      sessionId &&
+      (sessionId || isOfflineFallback) &&
       setupComplete !== false &&
       pathname !== '/login' &&
       !pathname.startsWith('/login/') &&

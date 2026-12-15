@@ -44,6 +44,7 @@
   import type { AutoHideAttributionFeature } from '#lib/utils/preference-format.ts';
   import {
     getCachedArticles,
+    hasSyntheticOfflineFallback,
     isTransientHttpStatus,
     OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
     reconcileArticlesWithOfflineState,
@@ -227,7 +228,10 @@
 
   const initialSavedSearches = sortSavedSearches(
     untrack(() => {
-      const isOfflineShell = pageStore.data?.sessionId === 'offline';
+      const isOfflineShell = hasSyntheticOfflineFallback(
+        pageData,
+        pageStore.data,
+      );
       const pageItems = pageData?.savedSearches;
       const cachedItems = shellFeedState?.getSavedSearches();
       if (isOfflineShell && cachedItems?.length) return cachedItems;
@@ -2848,7 +2852,10 @@
   });
 
   $effect(() => {
-    const isOfflineShell = pageStore.data?.sessionId === 'offline';
+    const isOfflineShell = hasSyntheticOfflineFallback(
+      pageData,
+      pageStore.data,
+    );
     const serverSearches =
       Array.isArray(pageData?.savedSearches) &&
       (!isOfflineShell || pageData.savedSearches.length > 0)
