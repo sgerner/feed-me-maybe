@@ -6,6 +6,12 @@
  * share a single SQL contract without circular dependencies or load side effects.
  */
 
+/**
+ * Options for `sqlArticleNeedsEligibleCrawl`.
+ *
+ * Note: When passing positional `?` placeholders, `transientFailureNowExpr`
+ * appears before `authFingerprintExpr` in the generated SQL.
+ */
 export type CrawlEligibilitySqlOptions = {
   requireArticleUrl?: boolean;
   allowCrawledSelectorMismatch?: boolean;

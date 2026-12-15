@@ -5545,8 +5545,8 @@ export function enqueueUnreadStubCrawlsForFeeds(
                 .prepare(singleSql)
                 .all(
                   singleFeedId,
-                  group.authFingerprint,
                   now,
+                  group.authFingerprint,
                   group.candidateLimit,
                 )
         ) as StubCandidateRow[];
@@ -5623,8 +5623,8 @@ export function enqueueUnreadStubCrawlsForFeeds(
               ? multiStmt.all(chunkJson, group.candidateLimit)
               : multiStmt.all(
                   chunkJson,
-                  group.authFingerprint,
                   now,
+                  group.authFingerprint,
                   group.candidateLimit,
                 )
           ) as StubCandidateRow[];

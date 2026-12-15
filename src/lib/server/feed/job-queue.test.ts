@@ -14724,6 +14724,406 @@ describe('feed job queue', () => {
     }
   });
 
+  it('excludes 50 settled stubs in SQL before LIMIT so older eligible unread articles are not starved (single-feed)', async () => {
+    const { enqueueUnreadStubCrawlsForFeed } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
+       VALUES ('feed-starve-single', 'https://starve-single.example/rss', 'Starve Single', 1, 1, ?, ?)`,
+    ).run(now - 200_000, now - 200_000);
+
+    const insArticle = db.prepare(
+      `INSERT INTO articles (id, feed_id, guid, title, url, summary, content, body_origin, read, saved, hidden, published_at, fetched_at, updated_at, created_at)
+       VALUES (?, 'feed-starve-single', ?, ?, ?, 'Short summary', '', 'summary', 0, 0, 0, ?, ?, ?, ?)`,
+    );
+    const insJob = db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, scheduled_at, completed_at, created_at)
+       VALUES (?, 'article_crawl', ?, ?, ?, '', 1, 3, ?, ?, ?)`,
+    );
+
+    // 50 newer unread stubs already settled (mix of completed and permanent failure)
+    for (let i = 0; i < 50; i += 1) {
+      const artId = `art-single-settled-${i}`;
+      const ts = now - (i + 1) * 1_000;
+      insArticle.run(
+        artId,
+        `guid-${artId}`,
+        `Settled ${i}`,
+        `https://starve-single.example/${i}`,
+        ts,
+        ts,
+        ts,
+        ts,
+      );
+      const isPermFail = i % 2 === 0;
+      insJob.run(
+        `job-single-settled-${i}`,
+        isPermFail ? 'failed' : 'completed',
+        JSON.stringify({
+          articleId: artId,
+          feedId: 'feed-starve-single',
+          cssSelector: '',
+          removeSelector: '',
+          useProxy: false,
+        }),
+        isPermFail
+          ? JSON.stringify({ permanent: true, httpStatus: 404 })
+          : JSON.stringify({ status: 'unchanged', upgraded: false }),
+        ts,
+        ts,
+        ts,
+      );
+    }
+
+    // 1 older eligible unread stub behind the 50 settled stubs (limit=25 => candidateLimit=50)
+    const olderTs = now - 100_000;
+    insArticle.run(
+      'art-single-older-eligible',
+      'guid-single-older-eligible',
+      'Older Eligible',
+      'https://starve-single.example/older',
+      olderTs,
+      olderTs,
+      olderTs,
+      olderTs,
+    );
+
+    expect(
+      enqueueUnreadStubCrawlsForFeed('feed-starve-single', {
+        now,
+        limit: 25,
+      }),
+    ).toBe(1);
+
+    const queued = db
+      .prepare(
+        `SELECT json_extract(payload, '$.articleId') AS article_id
+         FROM jobs WHERE type = 'article_crawl' AND status = 'queued'`,
+      )
+      .all();
+    expect(queued).toEqual([{ article_id: 'art-single-older-eligible' }]);
+  });
+
+  it('excludes active cooldown-blocked failures in SQL before LIMIT and requeues them once cooldown expires', async () => {
+    const {
+      ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS,
+      enqueueUnreadStubCrawlsForFeed,
+    } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
+       VALUES ('feed-starve-cooldown', 'https://starve-cooldown.example/rss', 'Starve Cooldown', 1, 1, ?, ?)`,
+    ).run(now - 200_000, now - 200_000);
+
+    const insArticle = db.prepare(
+      `INSERT INTO articles (id, feed_id, guid, title, url, summary, content, body_origin, read, saved, hidden, published_at, fetched_at, updated_at, created_at)
+       VALUES (?, 'feed-starve-cooldown', ?, ?, ?, 'Short summary', '', 'summary', 0, 0, 0, ?, ?, ?, ?)`,
+    );
+    const insJob = db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, scheduled_at, completed_at, created_at)
+       VALUES (?, 'article_crawl', 'failed', ?, ?, 'HTTP 503', 3, 3, ?, ?, ?)`,
+    );
+
+    // 50 newer unread stubs blocked by active transient cooldowns (explicit cooldownUntil and fallback completed_at + transientCooldownMs)
+    for (let i = 0; i < 50; i += 1) {
+      const artId = `art-cooldown-${i}`;
+      const ts = now - (i + 1) * 1_000;
+      insArticle.run(
+        artId,
+        `guid-${artId}`,
+        `Cooldown ${i}`,
+        `https://starve-cooldown.example/${i}`,
+        ts,
+        ts,
+        ts,
+        ts,
+      );
+      const result =
+        i % 2 === 0
+          ? JSON.stringify({
+              retryable: true,
+              httpStatus: 503,
+              cooldownUntil: now + 60_000,
+            })
+          : JSON.stringify({
+              retryable: true,
+              httpStatus: 503,
+            });
+      insJob.run(
+        `job-cooldown-${i}`,
+        JSON.stringify({
+          articleId: artId,
+          feedId: 'feed-starve-cooldown',
+          cssSelector: '',
+          removeSelector: '',
+          useProxy: false,
+        }),
+        result,
+        now - 10_000,
+        now - 10_000,
+        now - 10_000,
+      );
+    }
+
+    // 1 older eligible unread stub behind the 50 cooldown-blocked stubs
+    const olderTs = now - 100_000;
+    insArticle.run(
+      'art-cooldown-older-eligible',
+      'guid-cooldown-older-eligible',
+      'Older Eligible',
+      'https://starve-cooldown.example/older',
+      olderTs,
+      olderTs,
+      olderTs,
+      olderTs,
+    );
+
+    expect(
+      enqueueUnreadStubCrawlsForFeed('feed-starve-cooldown', {
+        now,
+        limit: 25,
+      }),
+    ).toBe(1);
+
+    const queuedAtNow = db
+      .prepare(
+        `SELECT json_extract(payload, '$.articleId') AS article_id
+         FROM jobs WHERE type = 'article_crawl' AND status = 'queued'`,
+      )
+      .all();
+    expect(queuedAtNow).toEqual([
+      { article_id: 'art-cooldown-older-eligible' },
+    ]);
+
+    // After both explicit cooldownUntil (+60s) and fallback transientCooldownMs expire, transient failures requeue
+    const afterCooldown = now + ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS + 61_000;
+    expect(
+      enqueueUnreadStubCrawlsForFeed('feed-starve-cooldown', {
+        now: afterCooldown,
+        limit: 5,
+      }),
+    ).toBe(5);
+  });
+
+  it('excludes settled and cooldown-blocked stubs in multi-feed enqueueUnreadStubCrawlsForFeeds batches', async () => {
+    const { enqueueUnreadStubCrawlsForFeeds } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    const insFeed = db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
+       VALUES (?, ?, ?, 1, 1, ?, ?)`,
+    );
+    const insArticle = db.prepare(
+      `INSERT INTO articles (id, feed_id, guid, title, url, summary, content, body_origin, read, saved, hidden, published_at, fetched_at, updated_at, created_at)
+       VALUES (?, ?, ?, ?, ?, 'Short summary', '', 'summary', 0, 0, 0, ?, ?, ?, ?)`,
+    );
+    const insJob = db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, scheduled_at, completed_at, created_at)
+       VALUES (?, 'article_crawl', ?, ?, ?, '', 1, 3, ?, ?, ?)`,
+    );
+
+    const feedIds = ['feed-multi-starve-a', 'feed-multi-starve-b'];
+    for (const feedId of feedIds) {
+      insFeed.run(
+        feedId,
+        `https://${feedId}.example/rss`,
+        feedId,
+        now - 200_000,
+        now - 200_000,
+      );
+
+      for (let i = 0; i < 50; i += 1) {
+        const artId = `${feedId}-settled-${i}`;
+        const ts = now - (i + 1) * 1_000;
+        insArticle.run(
+          artId,
+          feedId,
+          `guid-${artId}`,
+          `Settled ${i}`,
+          `https://${feedId}.example/${i}`,
+          ts,
+          ts,
+          ts,
+          ts,
+        );
+        const isCooldown = i % 2 === 0;
+        insJob.run(
+          `job-${artId}`,
+          isCooldown ? 'failed' : 'completed',
+          JSON.stringify({
+            articleId: artId,
+            feedId,
+            cssSelector: '',
+            removeSelector: '',
+            useProxy: false,
+          }),
+          isCooldown
+            ? JSON.stringify({
+                retryable: true,
+                httpStatus: 503,
+                cooldownUntil: now + 60_000,
+              })
+            : JSON.stringify({ status: 'upgraded', upgraded: true }),
+          ts,
+          ts,
+          ts,
+        );
+      }
+
+      const olderTs = now - 100_000;
+      insArticle.run(
+        `${feedId}-older-eligible`,
+        feedId,
+        `guid-${feedId}-older-eligible`,
+        'Older Eligible',
+        `https://${feedId}.example/older`,
+        olderTs,
+        olderTs,
+        olderTs,
+        olderTs,
+      );
+    }
+
+    const totalQueued = enqueueUnreadStubCrawlsForFeeds(
+      feedIds.map((feedId) => ({ feedId, limit: 25 })),
+      { now },
+    );
+    expect(totalQueued).toBe(2);
+
+    const queued = db
+      .prepare(
+        `SELECT json_extract(payload, '$.articleId') AS article_id
+         FROM jobs WHERE type = 'article_crawl' AND status = 'queued'
+         ORDER BY article_id ASC`,
+      )
+      .all();
+    expect(queued).toEqual([
+      { article_id: 'feed-multi-starve-a-older-eligible' },
+      { article_id: 'feed-multi-starve-b-older-eligible' },
+    ]);
+  });
+
+  it('excludes already-authenticated settled stubs during credential recovery with reextractUnauthenticatedCrawls: true', async () => {
+    const { enqueueUnreadStubCrawlsForFeed } = await import('./job-queue');
+    const { buildStoredFeedCrawlAuthFingerprint } =
+      await import('#lib/server/feed-auth.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    const cookieHeader = 'session=recovered-valid-token';
+    const currentAuthFingerprint = buildStoredFeedCrawlAuthFingerprint({
+      cookie_header: cookieHeader,
+    });
+    expect(currentAuthFingerprint).not.toBe('');
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, cookie_header, created_at, updated_at)
+       VALUES ('feed-cred-recovery', 'https://cred-recovery.example/rss', 'Cred Recovery', 1, 1, ?, ?, ?)`,
+    ).run(cookieHeader, now - 200_000, now - 200_000);
+
+    const insArticle = db.prepare(
+      `INSERT INTO articles (id, feed_id, guid, title, url, summary, content, body_origin, read, saved, hidden, published_at, fetched_at, updated_at, created_at)
+       VALUES (?, 'feed-cred-recovery', ?, ?, ?, 'Short summary', ?, ?, 0, 0, 0, ?, ?, ?, ?)`,
+    );
+    const insJob = db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, scheduled_at, completed_at, created_at)
+       VALUES (?, 'article_crawl', 'completed', ?, ?, '', 1, 3, ?, ?, ?)`,
+    );
+
+    // 50 newer articles already crawled with the CURRENT authFingerprint
+    for (let i = 0; i < 50; i += 1) {
+      const artId = `art-cred-settled-${i}`;
+      const ts = now - (i + 1) * 1_000;
+      insArticle.run(
+        artId,
+        `guid-${artId}`,
+        `Authed ${i}`,
+        `https://cred-recovery.example/${i}`,
+        '<p>Full authenticated body</p>',
+        'crawled',
+        ts,
+        ts,
+        ts,
+        ts,
+      );
+      insJob.run(
+        `job-cred-settled-${i}`,
+        JSON.stringify({
+          articleId: artId,
+          feedId: 'feed-cred-recovery',
+          cssSelector: '',
+          removeSelector: '',
+          useProxy: false,
+          authFingerprint: currentAuthFingerprint,
+        }),
+        JSON.stringify({ status: 'upgraded', upgraded: true }),
+        ts,
+        ts,
+        ts,
+      );
+    }
+
+    // 1 older article previously crawled UNAUTHENTICATED (empty authFingerprint) behind the 50 settled articles
+    const olderTs = now - 100_000;
+    insArticle.run(
+      'art-cred-older-unauthed',
+      'guid-cred-older-unauthed',
+      'Older Unauthed',
+      'https://cred-recovery.example/older-unauthed',
+      '<p>Paywall teaser</p>',
+      'crawled',
+      olderTs,
+      olderTs,
+      olderTs,
+      olderTs,
+    );
+    insJob.run(
+      'job-cred-older-unauthed',
+      JSON.stringify({
+        articleId: 'art-cred-older-unauthed',
+        feedId: 'feed-cred-recovery',
+        cssSelector: '',
+        removeSelector: '',
+        useProxy: false,
+      }),
+      JSON.stringify({ status: 'upgraded', upgraded: true }),
+      olderTs,
+      olderTs,
+      olderTs,
+    );
+
+    expect(
+      enqueueUnreadStubCrawlsForFeed('feed-cred-recovery', {
+        now,
+        limit: 25,
+        reextractUnauthenticatedCrawls: true,
+      }),
+    ).toBe(1);
+
+    const queued = db
+      .prepare(
+        `SELECT json_extract(payload, '$.articleId') AS article_id,
+                json_extract(payload, '$.authFingerprint') AS auth_fingerprint
+         FROM jobs WHERE type = 'article_crawl' AND status = 'queued'`,
+      )
+      .all();
+    expect(queued).toEqual([
+      {
+        article_id: 'art-cred-older-unauthed',
+        auth_fingerprint: currentAuthFingerprint,
+      },
+    ]);
+  });
+
   it('runs up to MAX_CONCURRENT_AI_PROCESS ai_process and MAX_CONCURRENT_JEV_PROCESS jev_process jobs concurrently', async () => {
     const {
       enqueueAiProcess,
