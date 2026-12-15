@@ -1065,6 +1065,10 @@ body:has([data-reader-return-pill]) .app-toasts-reader {
 }
 
 @media (max-width: 767px) {
+  .reader-bar-btn.hidden {
+    display: none;
+  }
+
   body:has(.mobile-status-strip) .reader-return-pill {
     bottom: calc(
       var(--fmm-reader-toast-bottom) + var(--fmm-mobile-status-height)
@@ -1133,6 +1137,14 @@ body:has([data-reader-return-pill]) .app-toasts-reader {
       transparent
     );
     box-shadow: 0 12px 32px -8px rgb(0 0 0 / 55%);
+  }
+
+  body:has(#app-sidebar[data-desktop-collapsed='true']) {
+    --fmm-sidebar-width: 0px;
+  }
+
+  #app-sidebar[data-desktop-collapsed='true'] {
+    display: none;
   }
 
   body:has(#app-sidebar) .reader-action-bar {
