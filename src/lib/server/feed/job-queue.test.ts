@@ -16594,4 +16594,134 @@ describe('feed job queue', () => {
     expect(claimed?.type).toBe(AI_PROCESS_JOB_TYPE);
     expect(claimed?.payload).toMatchObject({ articleId: 'digest-iso-art' });
   });
+
+  it('does not enqueue jev_process on permanent ai_process failure when article already has a jev_score', async () => {
+    const { JEV_PROCESS_JOB_TYPE, enqueueAiProcess, getJob, runDueJobs } =
+      await import('./job-queue');
+    const { ProviderHttpError } =
+      await import('#lib/server/ai/provider-error.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = 1_795_500_000_000;
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES ('failed-ai-scored-feed', 'https://failed-ai-scored.example/rss', 'Failed AI Scored Feed', 1, ?, ?)`,
+    ).run(now, now);
+    db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, summary, content, read, jev_score, published_at, fetched_at, created_at, updated_at)
+       VALUES
+         ('failed-ai-scored-pos', 'failed-ai-scored-feed', 'https://failed-ai-scored.example/1', 'Scored Article', 'Summary', '<p>Body content for AI enrichment.</p>', 0, 0.72, ?, ?, ?, ?),
+         ('failed-ai-scored-zero', 'failed-ai-scored-feed', 'https://failed-ai-scored.example/2', 'Zero Score Article', 'Summary', '<p>Body content for AI enrichment.</p>', 0, 0, ?, ?, ?, ?)`,
+    ).run(
+      now - 1_000,
+      now - 1_000,
+      now,
+      now,
+      now - 1_000,
+      now - 1_000,
+      now,
+      now,
+    );
+
+    const posJob = enqueueAiProcess('failed-ai-scored-pos', {
+      feedId: 'failed-ai-scored-feed',
+      now,
+    })!;
+    const zeroJob = enqueueAiProcess('failed-ai-scored-zero', {
+      feedId: 'failed-ai-scored-feed',
+      now,
+    })!;
+
+    aiMocks.processArticle.mockRejectedValue(
+      new ProviderHttpError('Bad request', 400),
+    );
+
+    await runDueJobs({ now, maxJobs: 10 });
+
+    expect(getJob(posJob.id)?.status).toBe('failed');
+    expect(getJob(zeroJob.id)?.status).toBe('failed');
+
+    const jevJobs = db
+      .prepare('SELECT id, payload, status FROM jobs WHERE type = ?')
+      .all(JEV_PROCESS_JOB_TYPE) as Array<{
+      id: string;
+      payload: string;
+      status: string;
+    }>;
+    expect(jevJobs).toHaveLength(0);
+    expect(jevMocks.processJevArticle).not.toHaveBeenCalled();
+  });
+
+  it('enqueues jev_process on permanent ai_process failure for unscored articles unless a ranking refresh is pending', async () => {
+    const {
+      AI_PROCESS_JOB_TYPE,
+      JEV_PROCESS_JOB_TYPE,
+      enqueueAiProcess,
+      getJob,
+      runDueJobs,
+    } = await import('./job-queue');
+    const { ProviderHttpError } =
+      await import('#lib/server/ai/provider-error.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = 1_795_510_000_000;
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES ('failed-ai-unscored-feed', 'https://failed-ai-unscored.example/rss', 'Failed AI Unscored Feed', 1, ?, ?)`,
+    ).run(now, now);
+    db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, summary, content, read, jev_score, published_at, fetched_at, created_at, updated_at)
+       VALUES
+         ('failed-ai-unscored-art', 'failed-ai-unscored-feed', 'https://failed-ai-unscored.example/1', 'Unscored Article', 'Summary', '<p>Body content for AI enrichment.</p>', 0, NULL, ?, ?, ?, ?),
+         ('failed-ai-pending-refresh-art', 'failed-ai-unscored-feed', 'https://failed-ai-unscored.example/2', 'Pending Refresh Article', 'Summary', '<p>Body content for AI enrichment.</p>', 0, NULL, ?, ?, ?, ?)`,
+    ).run(
+      now - 1_000,
+      now - 1_000,
+      now,
+      now,
+      now - 1_000,
+      now - 1_000,
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO ranking_refresh_queue (article_id, requested_revision, heuristic_revision, not_before, created_at)
+       VALUES ('failed-ai-pending-refresh-art', 1, 1, ?, ?)`,
+    ).run(now + 60_000, now);
+
+    const unscoredJob = enqueueAiProcess('failed-ai-unscored-art', {
+      feedId: 'failed-ai-unscored-feed',
+      now,
+    })!;
+    const pendingRefreshJob = enqueueAiProcess(
+      'failed-ai-pending-refresh-art',
+      {
+        feedId: 'failed-ai-unscored-feed',
+        now,
+      },
+    )!;
+
+    aiMocks.processArticle.mockRejectedValue(
+      new ProviderHttpError('Bad request', 400),
+    );
+
+    await runDueJobs({ now, maxJobs: 2, types: [AI_PROCESS_JOB_TYPE] });
+
+    expect(getJob(unscoredJob.id)?.status).toBe('failed');
+    expect(getJob(pendingRefreshJob.id)?.status).toBe('failed');
+
+    const jevJobs = db
+      .prepare('SELECT payload, status FROM jobs WHERE type = ?')
+      .all(JEV_PROCESS_JOB_TYPE) as Array<{ payload: string; status: string }>;
+    expect(jevJobs).toHaveLength(1);
+    expect(jevJobs[0]?.status).toBe('queued');
+    expect(JSON.parse(jevJobs[0]!.payload)).toMatchObject({
+      articleId: 'failed-ai-unscored-art',
+      feedId: 'failed-ai-unscored-feed',
+    });
+  });
 });
