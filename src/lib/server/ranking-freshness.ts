@@ -1004,6 +1004,7 @@ export function refreshRankingAfterGlobalProfileMutation(
           }
         : reconcileAutoHiddenArticlesWithDetails({
             skipHeuristicUpdate: true,
+            maxAgeMs: null,
             now,
             db,
           });

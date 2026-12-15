@@ -4548,4 +4548,63 @@ describe('synchronous feed resume reconciliation', () => {
       else process.env.SUBQ_API_KEY = prevSubqKey;
     }
   });
+
+  it('unhides preference_model auto-hidden articles older than 14 days when resuming a paused feed', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { PATCH } = await import('../../../routes/api/feeds/[id]/+server');
+    const db = getDb();
+    const now = Date.now();
+    const staleTimestamp = now - 17 * 24 * 60 * 60 * 1000;
+
+    db.prepare('DELETE FROM user_preference_memory').run();
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES ('paused-old-autohide', 'https://old-autohide.example/rss', 'Paused Old AutoHide', 0, ?, ?)`,
+    ).run(staleTimestamp, staleTimestamp);
+
+    db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, summary, categories, read, saved, hidden,
+          published_at, fetched_at, hidden_at, created_at, updated_at)
+       VALUES ('old-auto-hidden-resume', 'paused-old-autohide', 'https://old-autohide.example/1',
+               'Older Auto-Hidden Article', 'Was auto-hidden while feed was active', '["obits"]',
+               0, 0, 1, ?, ?, ?, ?, ?),
+              ('old-manual-hidden-resume', 'paused-old-autohide', 'https://old-autohide.example/2',
+               'Older Manual-Hidden Article', 'Manually hidden by reader', '["obits"]',
+               0, 0, 1, ?, ?, ?, ?, ?)`,
+    ).run(
+      staleTimestamp,
+      staleTimestamp,
+      staleTimestamp,
+      staleTimestamp,
+      staleTimestamp,
+      staleTimestamp,
+      staleTimestamp,
+      staleTimestamp,
+      staleTimestamp,
+      staleTimestamp,
+    );
+
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES ('old-ah-resume-evt', 'old-auto-hidden-resume', 'hide', ?, '{"auto":true,"reason":"preference_model"}'),
+              ('old-mh-resume-evt', 'old-manual-hidden-resume', 'hide', ?, '{}')`,
+    ).run(staleTimestamp, staleTimestamp);
+
+    const res = await PATCH(
+      feedPatchEvent('paused-old-autohide', { enabled: true }),
+    );
+    expect(res.status).toBe(200);
+
+    expect(
+      db
+        .prepare('SELECT hidden FROM articles WHERE id = ?')
+        .get('old-auto-hidden-resume'),
+    ).toEqual({ hidden: 0 });
+    expect(
+      db
+        .prepare('SELECT hidden FROM articles WHERE id = ?')
+        .get('old-manual-hidden-resume'),
+    ).toEqual({ hidden: 1 });
+  });
 });
