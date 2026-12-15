@@ -914,9 +914,14 @@ describe('shared client triage helper', () => {
     });
 
     expect(onlineRes.mode).toBe('online');
-    expect(mocks.cacheArticles).toHaveBeenCalledWith('user-1', [
-      optimisticBoostSnapshot,
-    ]);
+    expect(mocks.cacheArticles).toHaveBeenCalledWith(
+      'user-1',
+      [optimisticBoostSnapshot],
+      undefined,
+      {
+        supersededBy: [{ articleId: 'a-boost-offline', type: 'boost' }],
+      },
+    );
   });
 
   it('enqueues mutations for all 9 triage actions on TypeError, TimeoutError, and HTTP 408/425/429/5xx while rejecting HTTP 400', async () => {
@@ -1635,5 +1640,565 @@ describe('shared client triage helper', () => {
     );
 
     resolveSupersede([]);
+  });
+});
+
+describe('executeArticleTriage integration with real cacheArticles and outbox records', () => {
+  function createInMemoryOfflineDb() {
+    const stores = new Map<string, Map<string, unknown>>([
+      ['articles', new Map()],
+      ['digests', new Map()],
+      ['outbox', new Map()],
+    ]);
+    const meta = new Map<string, string | number>();
+    const keyFor = (record: unknown) => {
+      const value = record as { key?: string; id?: string };
+      return value.key ?? value.id ?? '';
+    };
+
+    return {
+      stores,
+      meta,
+      normalizeOfflineScope: (scope: string) => scope.trim(),
+      scopedKey: (scope: string, id: string) => `${scope}\u0000${id}`,
+      async getAllRecords(name: string) {
+        return [...(stores.get(name)?.values() ?? [])];
+      },
+      async getMetaValue(key: string) {
+        return meta.get(key);
+      },
+      async getMetaValues(keys: readonly string[]) {
+        return new Map(keys.map((key) => [key, meta.get(key)]));
+      },
+      async putMetaValue(key: string, value: string | number) {
+        meta.set(key, value);
+      },
+      async putMetaValues(
+        entries: ReadonlyArray<readonly [string, string | number]>,
+      ) {
+        for (const [key, value] of entries) meta.set(key, value);
+      },
+      async updateMetaValues<T>(
+        readKeys: readonly string[],
+        compute: (values: ReadonlyMap<string, string | number | undefined>) => {
+          writes?: ReadonlyArray<readonly [string, string | number]>;
+          result: T;
+        },
+      ) {
+        const snapshot = new Map(readKeys.map((key) => [key, meta.get(key)]));
+        const { writes, result } = compute(snapshot);
+        if (writes) {
+          for (const [key, value] of writes) meta.set(key, value);
+        }
+        return result;
+      },
+      async clearOfflineStores() {
+        for (const records of stores.values()) records.clear();
+        meta.clear();
+      },
+      async putRecords(name: string, records: unknown[]) {
+        const store = stores.get(name)!;
+        for (const record of records) store.set(keyFor(record), record);
+      },
+      async replaceRecords(
+        name: string,
+        records: unknown[],
+        removed: string[] = [],
+      ) {
+        const store = stores.get(name)!;
+        for (const key of removed) store.delete(key);
+        for (const record of records) store.set(keyFor(record), record);
+      },
+      async commitOutboxBatch(
+        records: unknown[],
+        removed: string[],
+        sequenceKey: string,
+        nextSequence: number,
+      ) {
+        const store = stores.get('outbox')!;
+        for (const key of removed) store.delete(key);
+        for (const record of records) store.set(keyFor(record), record);
+        meta.set(sequenceKey, nextSequence);
+      },
+      async settleOutboxReplay(
+        updated: Array<{ id: string }>,
+        removed: string[],
+      ) {
+        const store = stores.get('outbox')!;
+        for (const id of removed) store.delete(id);
+        for (const record of updated) store.set(record.id, record);
+      },
+    };
+  }
+
+  async function loadRealTriageHarness() {
+    vi.resetModules();
+    const db = createInMemoryOfflineDb();
+    const fetchWithCsrf = vi.fn();
+    const addToast = vi.fn();
+    const invalidate = vi.fn();
+    const goto = vi.fn(async () => undefined);
+
+    const pendingCleanups: Array<() => Promise<string[]>> = [];
+    const cleanupPromises: Array<Promise<string[]>> = [];
+
+    vi.doMock('$app/navigation', () => ({ goto, invalidate }));
+    vi.doMock('#lib/client/csrf.ts', () => ({ fetchWithCsrf }));
+    vi.doMock('#lib/stores/toast.svelte.ts', () => ({ addToast }));
+    vi.doMock('#lib/offline/db.ts', async (importOriginal) => {
+      const actual =
+        await importOriginal<typeof import('#lib/offline/db.ts')>();
+      return Object.assign(db, {
+        MAX_QUOTA_EVICTION_PASSES: actual.MAX_QUOTA_EVICTION_PASSES,
+        isQuotaExceededError: actual.isQuotaExceededError,
+        withQuotaRecovery: actual.withQuotaRecovery,
+      });
+    });
+
+    const realStore = await import('#lib/offline/store.ts');
+    const realOutbox = await import('#lib/offline/outbox.ts');
+    const realOnlineSaves = await import('#lib/offline/online-saves.ts');
+
+    vi.doMock('#lib/offline/index.ts', () => ({
+      enqueueOfflineMutation: realOutbox.enqueueOfflineMutation,
+      clearSupersededOfflineMutations: (
+        userScope: string,
+        articleId: string,
+        incomingType: Parameters<
+          typeof realOutbox.clearSupersededOfflineMutations
+        >[2],
+      ) => {
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const run = gate.then(() =>
+          realOutbox.clearSupersededOfflineMutations(
+            userScope,
+            articleId,
+            incomingType,
+          ),
+        );
+        pendingCleanups.push(async () => {
+          release();
+          return run;
+        });
+        cleanupPromises.push(run);
+        return run;
+      },
+      applyMutationToCachedArticle: realStore.applyMutationToCachedArticle,
+      cacheArticles: realStore.cacheArticles,
+      advanceServerStateWatermark: realStore.advanceServerStateWatermark,
+    }));
+
+    const realTriage = await import('./triage');
+    await realStore.activateOfflineUser('user-1');
+    realOnlineSaves.clearOnlineSaves();
+
+    return {
+      db,
+      fetchWithCsrf,
+      addToast,
+      invalidate,
+      realStore,
+      realOutbox,
+      realTriage,
+      flushCleanups: async () => {
+        while (pendingCleanups.length > 0) {
+          const next = pendingCleanups.shift()!;
+          await next();
+        }
+        await Promise.all(cleanupPromises.splice(0));
+      },
+      pendingCleanupCount: () => pendingCleanups.length,
+    };
+  }
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.doUnmock('#lib/offline/db.ts');
+    vi.doUnmock('#lib/offline/index.ts');
+  });
+
+  it('commits saved: true immediately and after delayed cleanup for online save with pending and 401-blocked unsave while preserving unrelated queued mutations', async () => {
+    vi.stubGlobal('navigator', { onLine: true });
+    const harness = await loadRealTriageHarness();
+
+    await harness.db.putRecords('outbox', [
+      {
+        id: 'mut-unsave-pending',
+        idempotencyKey: 'idem-unsave-pending',
+        scope: 'user-1',
+        articleId: 'art-save-pending',
+        type: 'unsave',
+        dedupeKey: 'art-save-pending:save',
+        queuedAt: 1_000,
+        sequence: 1,
+        attempts: 0,
+        nextAttemptAt: 1_000,
+        state: 'pending',
+      },
+      {
+        id: 'mut-read-pending',
+        idempotencyKey: 'idem-read-pending',
+        scope: 'user-1',
+        articleId: 'art-save-pending',
+        type: 'read',
+        dedupeKey: 'art-save-pending:read',
+        queuedAt: 1_050,
+        sequence: 2,
+        attempts: 0,
+        nextAttemptAt: 1_050,
+        state: 'pending',
+      },
+      {
+        id: 'mut-cp-pending',
+        idempotencyKey: 'idem-cp-pending',
+        scope: 'user-1',
+        articleId: 'art-save-pending',
+        type: 'reading_checkpoint',
+        dedupeKey: 'art-save-pending:reading_checkpoint',
+        queuedAt: 1_100,
+        sequence: 3,
+        attempts: 0,
+        nextAttemptAt: 1_100,
+        state: 'pending',
+        checkpoint: {
+          ratio: 0.65,
+          headingId: 'h-3',
+          headingText: 'Chapter 3',
+          updatedAt: 1_100,
+        },
+      },
+      {
+        id: 'mut-unsave-401',
+        idempotencyKey: 'idem-unsave-401',
+        scope: 'user-1',
+        articleId: 'art-save-401',
+        type: 'unsave',
+        dedupeKey: 'art-save-401:save',
+        queuedAt: 1_200,
+        sequence: 4,
+        attempts: 1,
+        nextAttemptAt: 1_200,
+        state: 'blocked',
+        blockedStatus: 401,
+      },
+    ]);
+
+    harness.fetchWithCsrf
+      .mockResolvedValueOnce(
+        Response.json({
+          operationId: 'op-save-pending',
+          changes: [
+            { changed: true, createdAt: 2_000, after: { saved: true } },
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          operationId: 'op-save-401',
+          changes: [
+            { changed: true, createdAt: 2_100, after: { saved: true } },
+          ],
+        }),
+      );
+
+    const outcomePending = await harness.realTriage.executeArticleTriage({
+      articleId: 'art-save-pending',
+      action: 'save',
+      scope: 'user-1',
+      cacheSnapshot: {
+        id: 'art-save-pending',
+        url: 'https://example.com/save-pending',
+        title: 'Save Pending',
+        saved: true,
+        read: false,
+      },
+    });
+    const outcomeBlocked = await harness.realTriage.executeArticleTriage({
+      articleId: 'art-save-401',
+      action: 'save',
+      scope: 'user-1',
+      cacheSnapshot: {
+        id: 'art-save-401',
+        url: 'https://example.com/save-401',
+        title: 'Save 401',
+        saved: true,
+      },
+    });
+
+    expect(outcomePending).toMatchObject({ mode: 'online', changed: true });
+    expect(outcomeBlocked).toMatchObject({ mode: 'online', changed: true });
+    // Both cleanups are still delayed, proving executeArticleTriage did not block on them
+    expect(harness.pendingCleanupCount()).toBe(2);
+    expect(harness.db.stores.get('outbox')?.has('mut-unsave-pending')).toBe(
+      true,
+    );
+    expect(harness.db.stores.get('outbox')?.has('mut-unsave-401')).toBe(true);
+
+    // Immediately committed in IndexedDB articles store while outbox cleanup is still delayed:
+    expect(
+      harness.db.stores
+        .get('articles')
+        ?.get(harness.db.scopedKey('user-1', 'art-save-pending')),
+    ).toMatchObject({
+      saved: true,
+      read: true,
+      reading_progress_ratio: 0.65,
+      reading_checkpoint_heading_id: 'h-3',
+      reading_checkpoint_heading_text: 'Chapter 3',
+    });
+    expect(
+      harness.db.stores
+        .get('articles')
+        ?.get(harness.db.scopedKey('user-1', 'art-save-401')),
+    ).toMatchObject({
+      saved: true,
+    });
+
+    // After delayed outbox cleanup finishes:
+    await harness.flushCleanups();
+    expect(harness.db.stores.get('outbox')?.has('mut-unsave-pending')).toBe(
+      false,
+    );
+    expect(harness.db.stores.get('outbox')?.has('mut-unsave-401')).toBe(false);
+    expect(harness.db.stores.get('outbox')?.has('mut-read-pending')).toBe(true);
+    expect(harness.db.stores.get('outbox')?.has('mut-cp-pending')).toBe(true);
+
+    expect(
+      await harness.realStore.getCachedArticleById(
+        'user-1',
+        'art-save-pending',
+      ),
+    ).toMatchObject({
+      saved: true,
+      read: true,
+      reading_progress_ratio: 0.65,
+      reading_checkpoint_heading_id: 'h-3',
+    });
+    expect(
+      await harness.realStore.getCachedArticleById('user-1', 'art-save-401'),
+    ).toMatchObject({
+      saved: true,
+    });
+  });
+
+  it('commits confirmed flags immediately and after delayed cleanup for online restore, unhide, boost, and thumbs_up with pending and 401-blocked outbox records', async () => {
+    vi.stubGlobal('navigator', { onLine: true });
+    const harness = await loadRealTriageHarness();
+
+    await harness.realStore.persistOfflineGlobalSettings('user-1', {
+      articleOpenMode: 'reader',
+      hideOnOpen: true,
+      defaultArticleSort: 'ranked',
+      defaultFeedFilter: 'all',
+    });
+
+    await harness.db.putRecords('outbox', [
+      {
+        id: 'mut-restore-hide',
+        idempotencyKey: 'idem-restore-hide',
+        scope: 'user-1',
+        articleId: 'art-restore',
+        type: 'hide',
+        dedupeKey: 'art-restore:hide',
+        queuedAt: 1_000,
+        sequence: 1,
+        attempts: 0,
+        nextAttemptAt: 1_000,
+        state: 'pending',
+      },
+      {
+        id: 'mut-restore-open',
+        idempotencyKey: 'idem-restore-open',
+        scope: 'user-1',
+        articleId: 'art-restore',
+        type: 'open',
+        hideOnOpen: true,
+        dedupeKey: 'art-restore:open',
+        queuedAt: 1_050,
+        sequence: 2,
+        attempts: 0,
+        nextAttemptAt: 1_050,
+        state: 'pending',
+      },
+      {
+        id: 'mut-unhide-hide-401',
+        idempotencyKey: 'idem-unhide-hide-401',
+        scope: 'user-1',
+        articleId: 'art-unhide',
+        type: 'hide',
+        dedupeKey: 'art-unhide:hide',
+        queuedAt: 1_100,
+        sequence: 3,
+        attempts: 1,
+        nextAttemptAt: 1_100,
+        state: 'blocked',
+        blockedStatus: 401,
+      },
+      {
+        id: 'mut-boost-thumbs-down',
+        idempotencyKey: 'idem-boost-thumbs-down',
+        scope: 'user-1',
+        articleId: 'art-boost',
+        type: 'thumbs_down',
+        dedupeKey: 'art-boost:hide',
+        queuedAt: 1_200,
+        sequence: 4,
+        attempts: 0,
+        nextAttemptAt: 1_200,
+        state: 'pending',
+      },
+      {
+        id: 'mut-like-thumbs-down-401',
+        idempotencyKey: 'idem-like-thumbs-down-401',
+        scope: 'user-1',
+        articleId: 'art-like',
+        type: 'thumbs_down',
+        dedupeKey: 'art-like:hide',
+        queuedAt: 1_300,
+        sequence: 5,
+        attempts: 1,
+        nextAttemptAt: 1_300,
+        state: 'blocked',
+        blockedStatus: 401,
+      },
+    ]);
+
+    const cases = [
+      {
+        articleId: 'art-restore',
+        action: 'restore' as const,
+        snapshot: {
+          id: 'art-restore',
+          url: 'https://example.com/restore',
+          title: 'Restore',
+          read: false,
+          hidden: false,
+          hide_on_open: false,
+          thumbs_down: false,
+          rejected: false,
+        },
+        expected: {
+          read: true,
+          hidden: false,
+          hide_on_open: false,
+          thumbs_down: false,
+          rejected: false,
+        },
+      },
+      {
+        articleId: 'art-unhide',
+        action: 'unhide' as const,
+        snapshot: {
+          id: 'art-unhide',
+          url: 'https://example.com/unhide',
+          title: 'Unhide',
+          hidden: false,
+          thumbs_down: false,
+          rejected: false,
+        },
+        expected: {
+          hidden: false,
+          thumbs_down: false,
+          rejected: false,
+        },
+      },
+      {
+        articleId: 'art-boost',
+        action: 'boost' as const,
+        snapshot: {
+          id: 'art-boost',
+          url: 'https://example.com/boost',
+          title: 'Boost',
+          thumbs_up: true,
+          boosted: true,
+          hidden: false,
+          thumbs_down: false,
+          rejected: false,
+        },
+        expected: {
+          thumbs_up: true,
+          boosted: true,
+          hidden: false,
+          thumbs_down: false,
+          rejected: false,
+        },
+      },
+      {
+        articleId: 'art-like',
+        action: 'thumbs_up' as const,
+        snapshot: {
+          id: 'art-like',
+          url: 'https://example.com/like',
+          title: 'Like',
+          thumbs_up: true,
+          hidden: false,
+          thumbs_down: false,
+          rejected: false,
+        },
+        expected: {
+          thumbs_up: true,
+          hidden: false,
+          thumbs_down: false,
+          rejected: false,
+        },
+      },
+    ];
+
+    for (const item of cases) {
+      harness.fetchWithCsrf.mockResolvedValueOnce(
+        Response.json({
+          operationId: `op-${item.action}`,
+          changes: [{ changed: true, after: item.expected }],
+        }),
+      );
+      const outcome = await harness.realTriage.executeArticleTriage({
+        articleId: item.articleId,
+        action: item.action,
+        scope: 'user-1',
+        cacheSnapshot: item.snapshot,
+      });
+      expect(outcome).toMatchObject({ mode: 'online', changed: true });
+    }
+
+    // All 4 outbox cleanups are still delayed (non-blocking)
+    expect(harness.pendingCleanupCount()).toBe(4);
+
+    // Wait for fire-and-forget cacheArticles writes to commit to IndexedDB while cleanups remain blocked
+    for (const item of cases) {
+      await vi.waitFor(() => {
+        expect(
+          harness.db.stores
+            .get('articles')
+            ?.get(harness.db.scopedKey('user-1', item.articleId)),
+        ).toMatchObject(item.expected);
+      });
+    }
+
+    // Release delayed cleanups and verify cached state stays consistent
+    await harness.flushCleanups();
+    expect(harness.db.stores.get('outbox')?.has('mut-restore-hide')).toBe(
+      false,
+    );
+    expect(harness.db.stores.get('outbox')?.has('mut-unhide-hide-401')).toBe(
+      false,
+    );
+    expect(harness.db.stores.get('outbox')?.has('mut-boost-thumbs-down')).toBe(
+      false,
+    );
+    expect(
+      harness.db.stores.get('outbox')?.has('mut-like-thumbs-down-401'),
+    ).toBe(false);
+    expect(
+      harness.db.stores.get('outbox')?.get('mut-restore-open'),
+    ).toMatchObject({ hideOnOpen: false });
+
+    for (const item of cases) {
+      expect(
+        await harness.realStore.getCachedArticleById('user-1', item.articleId),
+      ).toMatchObject(item.expected);
+    }
   });
 });

@@ -275,18 +275,22 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
       nodes: Array<{ type: string; data?: unknown[] } | null>;
     };
     expect(payload.type).toBe('data');
-    expect(devalue.unflatten(payload.nodes[0]!.data!)).toEqual({
+    const layoutData = devalue.unflatten(payload.nodes[0]!.data!) as Record<
+      string,
+      unknown
+    >;
+    expect(layoutData).toEqual({
       feeds: [],
       totalFeeds: 5,
       pausedFeeds: 2,
       feedCategories: ['News', 'Tech'],
       pinnedSearches: [],
       savedSearches: [],
-      sessionId: 'offline',
       userId: 'admin',
       globalSettings: { articleOpenMode: 'reader', hideOnOpen: true },
       offlineFallback: true,
     });
+    expect('sessionId' in layoutData).toBe(false);
     expect(devalue.unflatten(payload.nodes[1]!.data!)).toEqual({
       category: 'Tech',
       sort: 'newest',
@@ -368,13 +372,14 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
     const recoveryLayoutOnlyJson = (await recoveryLayoutOnlyRes!.json()) as {
       nodes: [{ type: string; data: unknown[] }, { type: string }];
     };
-    expect(
-      devalue.unflatten(recoveryLayoutOnlyJson.nodes[0].data),
-    ).toMatchObject({
-      sessionId: 'offline',
+    const recoveryLayoutData = devalue.unflatten(
+      recoveryLayoutOnlyJson.nodes[0].data,
+    ) as Record<string, unknown>;
+    expect(recoveryLayoutData).toMatchObject({
       userId: 'reader',
       offlineFallback: true,
     });
+    expect('sessionId' in recoveryLayoutData).toBe(false);
 
     const searchRes = buildOfflineSvelteKitDataResponse(
       new URL('https://reader.example.com/search/__data.json'),
@@ -1227,11 +1232,14 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
         nodes: Array<{ type: string; data?: unknown[] } | null>;
       };
       expect(payload.type).toBe('data');
-      expect(devalue.unflatten(payload.nodes[0]!.data!)).toMatchObject({
+      const timeoutLayoutData = devalue.unflatten(
+        payload.nodes[0]!.data!,
+      ) as Record<string, unknown>;
+      expect(timeoutLayoutData).toMatchObject({
         userId: 'admin',
-        sessionId: 'offline',
         offlineFallback: true,
       });
+      expect('sessionId' in timeoutLayoutData).toBe(false);
     } finally {
       vi.useRealTimers();
     }
@@ -1607,11 +1615,14 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
           nodes: Array<{ type: string; data?: unknown[] } | null>;
         };
         expect(payload.type).toBe('data');
-        expect(devalue.unflatten(payload.nodes[0]!.data!)).toMatchObject({
+        const errorFallbackLayout = devalue.unflatten(
+          payload.nodes[0]!.data!,
+        ) as Record<string, unknown>;
+        expect(errorFallbackLayout).toMatchObject({
           userId: 'admin',
-          sessionId: 'offline',
           offlineFallback: true,
         });
+        expect('sessionId' in errorFallbackLayout).toBe(false);
         expect(devalue.unflatten(payload.nodes[1]!.data!)).toMatchObject({
           offlineFallback: true,
         });

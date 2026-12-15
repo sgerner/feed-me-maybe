@@ -117,20 +117,59 @@ describe('offline data-envelope synthesis', () => {
       },
     );
     expect(digestEnvelope).not.toBeNull();
-    expect(
-      devalue.unflatten(digestEnvelope!.nodes[0]!.data as unknown[]),
-    ).toEqual({
+    const digestLayout = devalue.unflatten(
+      digestEnvelope!.nodes[0]!.data as unknown[],
+    ) as Record<string, unknown>;
+    expect(digestLayout).toEqual({
       feeds: [],
       totalFeeds: 7,
       pausedFeeds: 2,
       feedCategories: ['Systems', 'Tech'],
       pinnedSearches: [],
       savedSearches: [],
-      sessionId: 'offline',
       userId: 'reader',
       globalSettings: { articleOpenMode: 'reader', hideOnOpen: false },
       offlineFallback: true,
     });
+    expect('sessionId' in digestLayout).toBe(false);
+
+    const streamDefaultsEnvelope = buildOfflineDataEnvelope(
+      new URL(
+        'https://reader.example.com/inbox/__data.json?x-sveltekit-invalidated=11',
+      ),
+      {
+        userId: 'reader',
+        articleOpenMode: 'reader',
+        hideOnOpen: true,
+        defaultArticleSort: 'newest',
+        defaultFeedFilter: 'unread',
+        layoutSummary: {
+          totalFeeds: 4,
+          pausedFeeds: 1,
+          feedCategories: ['Engineering', 'News'],
+        },
+      },
+    );
+    const streamDefaultsLayout = devalue.unflatten(
+      streamDefaultsEnvelope!.nodes[0]!.data as unknown[],
+    ) as Record<string, unknown>;
+    expect(streamDefaultsLayout).toEqual({
+      feeds: [],
+      totalFeeds: 4,
+      pausedFeeds: 1,
+      feedCategories: ['Engineering', 'News'],
+      pinnedSearches: [],
+      savedSearches: [],
+      userId: 'reader',
+      globalSettings: {
+        articleOpenMode: 'reader',
+        hideOnOpen: true,
+        defaultArticleSort: 'newest',
+        defaultFeedFilter: 'unread',
+      },
+      offlineFallback: true,
+    });
+    expect('sessionId' in streamDefaultsLayout).toBe(false);
     expect(
       devalue.unflatten(digestEnvelope!.nodes[1]!.data as unknown[]),
     ).toEqual({

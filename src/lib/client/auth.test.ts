@@ -62,6 +62,16 @@ describe('client auth, shell gating, returnTo, and logout helpers', () => {
     expect(isSignedInShellActive('sess-1', '/login')).toBe(false);
     expect(isSignedInShellActive('sess-1', '/login/')).toBe(false);
     expect(isSignedInShellActive(undefined, '/', true)).toBe(false);
+    expect(isSignedInShellActive(undefined, '/', true, true)).toBe(true);
+    expect(isSignedInShellActive(undefined, '/saved', undefined, true)).toBe(
+      true,
+    );
+    expect(isSignedInShellActive(undefined, '/', false, true)).toBe(false);
+    expect(isSignedInShellActive(undefined, '/login', true, true)).toBe(false);
+    expect(isSignedInShellActive(undefined, '/onboarding', true, true)).toBe(
+      false,
+    );
+    expect(isSignedInShellActive(undefined, '/', true, false)).toBe(false);
   });
 
   it('preserves reading routes in buildSignInHref and matches server safeReturnTo sanitization', () => {

@@ -132,6 +132,7 @@ export {
   OFFLINE_ARTICLE_IMAGE_MAX_ENTRIES,
   type CachedLayoutFeedItem,
   type CachedLayoutFeedSummary,
+  type CacheArticlesOptions,
   type CacheSavedArticlesOptions,
   type CachedDigest,
   type GetCachedArticlesOptions,

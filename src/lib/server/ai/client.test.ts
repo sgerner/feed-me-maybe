@@ -694,6 +694,174 @@ describe('AI provider network restrictions', () => {
     }
   });
 
+  it('strips orphan </think> prefixes with draft JSON while preserving literal </think> inside JSON strings', async () => {
+    const withOrphanDraft = [
+      'Pre-filled reasoning drafting {"summary":"draft"} and unclosed {',
+      '</think >',
+      '{"summary":"Final summary with literal </think> tag","topics":["ai"],"entities":[],"contentType":"news","relevanceScore":0.8,"noveltyScore":0.7,"qualityScore":0.9,"likelyUserInterest":"high","signals":["specific_details"],"explanation":"Clear analysis."}',
+    ].join('\n');
+
+    expect(parseLlmJsonObject(withOrphanDraft)).toEqual({
+      summary: 'Final summary with literal </think> tag',
+      topics: ['ai'],
+      entities: [],
+      contentType: 'news',
+      relevanceScore: 0.8,
+      noveltyScore: 0.7,
+      qualityScore: 0.9,
+      likelyUserInterest: 'high',
+      signals: ['specific_details'],
+      explanation: 'Clear analysis.',
+    });
+
+    expect(
+      parseLlmJsonObject(
+        '{"summary":"The literal </think> closing tag stays unchanged."}',
+      ),
+    ).toEqual({
+      summary: 'The literal </think> closing tag stays unchanged.',
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          Response.json({
+            choices: [
+              {
+                finish_reason: 'stop',
+                message: {
+                  content:
+                    'Pre-filled scratchpad {draft}\n</think>\n\nClean summary after orphan tag.',
+                },
+              },
+            ],
+          }),
+        )
+        .mockResolvedValueOnce(
+          Response.json({
+            choices: [
+              {
+                finish_reason: 'stop',
+                message: {
+                  content:
+                    '{"summary":"Literal </think> stays intact inside JSON."}',
+                },
+              },
+            ],
+          }),
+        )
+        .mockResolvedValueOnce(
+          Response.json({
+            choices: [
+              {
+                finish_reason: 'length',
+                message: {
+                  content:
+                    'Pre-filled reasoning used the entire budget</think>  ',
+                },
+              },
+            ],
+          }),
+        )
+        .mockResolvedValueOnce(
+          Response.json({
+            choices: [
+              {
+                finish_reason: 'length',
+                message: {
+                  content:
+                    'Pre-filled reasoning {draft}</think>\n<think>Second thought cut off before finishing',
+                },
+              },
+            ],
+          }),
+        ),
+    );
+
+    const client = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'qwen/qwen3-32b',
+    });
+
+    expect(await client.completeChat('System.', 'Article text')).toBe(
+      'Clean summary after orphan tag.',
+    );
+
+    expect(
+      await client.completeChat('System.', 'Literal orphan closing tag'),
+    ).toBe('{"summary":"Literal </think> stays intact inside JSON."}');
+
+    for (let i = 0; i < 2; i += 1) {
+      const err = await client
+        .completeChatWithMeta('System.', `Truncated orphan ${i}`)
+        .catch((e) => e);
+      expect(err).toBeInstanceOf(AiTruncationError);
+      expect(err.permanent).toBe(true);
+      expect(err.message).toContain('reasoning consumed the output limit');
+    }
+  });
+
+  it('throws permanent AiTruncationError when truncated nested JSON fails normalizeAnalysis at finish_reason length', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          Response.json({
+            choices: [
+              {
+                finish_reason: 'length',
+                message: {
+                  content:
+                    '{"summary":"Started summary","nested":{"ok":true},"topics":["tech',
+                },
+              },
+            ],
+          }),
+        )
+        .mockResolvedValueOnce(
+          Response.json({
+            choices: [
+              {
+                finish_reason: 'stop',
+                message: {
+                  content: '{"nested":{"ok":true}}',
+                },
+              },
+            ],
+          }),
+        ),
+    );
+
+    const client = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'qwen/qwen3-32b',
+    });
+
+    const truncatedErr = await client
+      .analyzeArticleWithMeta({ title: 'Truncated nested JSON' })
+      .catch((e) => e);
+    expect(truncatedErr).toBeInstanceOf(AiTruncationError);
+    expect(truncatedErr.permanent).toBe(true);
+    expect(truncatedErr.message).toBe(
+      'AI provider returned truncated JSON at output token limit',
+    );
+
+    const invalidErr = await client
+      .analyzeArticleWithMeta({ title: 'Invalid non-truncated JSON' })
+      .catch((e) => e);
+    expect(invalidErr).toBeInstanceOf(Error);
+    expect(invalidErr).not.toBeInstanceOf(AiTruncationError);
+    expect(invalidErr.permanent).toBeUndefined();
+    expect(invalidErr.message).toBe(
+      'AI provider returned invalid article analysis',
+    );
+  });
+
   it('throws redacted ProviderHttpError on HTTP 200 data.error and choices[0].error even with partial content', async () => {
     const resetLargeDelayMs = Date.now() + 120_000;
     vi.stubGlobal(

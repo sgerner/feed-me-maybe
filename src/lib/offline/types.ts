@@ -273,6 +273,13 @@ export interface OfflineStorageLimits {
   articleBodyBytes?: number;
 }
 
+export interface CacheArticlesOptions {
+  supersededBy?: ReadonlyArray<{
+    articleId: string;
+    type: OfflineMutationType;
+  }>;
+}
+
 export interface CacheSavedArticlesOptions extends OfflineStorageLimits {
   snapshotAt?: number | null;
   snapshotRevision?: number;
