@@ -13,6 +13,7 @@ import {
   restoreArticlesThroughPage,
 } from './article-list-pagination';
 import { mergeLiveArticles } from './live-articles';
+import { clearSessionExpired, isSessionExpired } from './session-auth';
 
 describe('ArticleList cursor pagination and scroll restoration', () => {
   let testDb: TestDbHandle;
@@ -22,6 +23,7 @@ describe('ArticleList cursor pagination and scroll restoration', () => {
   });
 
   beforeEach(() => {
+    clearSessionExpired();
     testDb.reset();
   });
 
@@ -584,6 +586,7 @@ describe('ArticleList cursor pagination and scroll restoration', () => {
       nextCursor: 'cur-2',
       hasMore: true,
       error: true,
+      status: 502,
     });
 
     const controller = new AbortController();
@@ -940,7 +943,33 @@ describe('ArticleList cursor pagination and scroll restoration', () => {
       nextCursor: 'cursor-after-p1',
       hasMore: true,
       error: true,
+      status: 503,
     });
+
+    // 1b. HTTP 401 propagates status: 401 and marks session expired
+    const res401 = await restoreArticlesThroughPage({
+      articles: page1,
+      page: 1,
+      targetPage: 3,
+      hasMore: true,
+      nextCursor: 'cursor-after-p1',
+      origin: 'http://localhost',
+      searchParams: { snapshotAt: '1700000000000' },
+      fetcher: (async () =>
+        new Response(JSON.stringify({ error: 'Unauthorized' }), {
+          status: 401,
+        })) as typeof fetch,
+    });
+    expect(res401).toEqual({
+      articles: page1,
+      page: 1,
+      nextCursor: 'cursor-after-p1',
+      hasMore: true,
+      error: true,
+      status: 401,
+    });
+    expect(isSessionExpired()).toBe(true);
+    clearSessionExpired();
 
     // 2. Partial progress (page 2 succeeds, page 3 returns 503 when pageSize=25 & server caps batch to 25) returns error: true with page 2 preserved
     let callCount = 0;
@@ -964,12 +993,13 @@ describe('ArticleList cursor pagination and scroll restoration', () => {
       }) as typeof fetch,
     });
     expect(partialRes.error).toBe(true);
+    expect(partialRes.status).toBe(502);
     expect(partialRes.page).toBe(2);
     expect(partialRes.nextCursor).toBe('cursor-after-p2');
     expect(partialRes.hasMore).toBe(true);
     expect(partialRes.articles).toHaveLength(50);
 
-    // 3. Network throw also returns error: true
+    // 3. Network throw also returns error: true without an HTTP status
     const networkRes = await restoreArticlesThroughPage({
       articles: page1,
       page: 1,
@@ -983,6 +1013,7 @@ describe('ArticleList cursor pagination and scroll restoration', () => {
       }) as typeof fetch,
     });
     expect(networkRes.error).toBe(true);
+    expect(networkRes.status).toBeUndefined();
     expect(networkRes.page).toBe(1);
     expect(networkRes.nextCursor).toBe('cursor-after-p1');
   });

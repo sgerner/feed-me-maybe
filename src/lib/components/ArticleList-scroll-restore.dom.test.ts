@@ -5,6 +5,10 @@ import {
   serializeReaderQueue,
 } from '#lib/reader-queue.ts';
 import { dispatchOfflineSyncReconciled } from '#lib/client/triage.ts';
+import {
+  clearSessionExpired,
+  isSessionExpired,
+} from '#lib/client/session-auth.ts';
 import { setupDomTestEnv, type DomTestEnv } from '#lib/test-utils/dom.ts';
 
 const navMocks = vi.hoisted(() => ({
@@ -111,6 +115,7 @@ describe('ArticleList live outbox reconciliation, stepped scroll restoration, an
   let triggerIntersect: (() => void) | null = null;
 
   beforeEach(() => {
+    clearSessionExpired();
     env = setupDomTestEnv();
     triggerIntersect = null;
     navMocks.goto.mockReset().mockResolvedValue(undefined);
@@ -223,6 +228,7 @@ describe('ArticleList live outbox reconciliation, stepped scroll restoration, an
       await unmount(mounted);
       mounted = null;
     }
+    clearSessionExpired();
     env.cleanup();
   });
 
@@ -551,6 +557,7 @@ describe('ArticleList live outbox reconciliation, stepped scroll restoration, an
       expect(
         sessionStorageMock.getItem('feed-me-maybe:article-list-scroll:/inbox'),
       ).not.toBeNull();
+      expect(mainEl.querySelector('a[data-load-more-signin]')).toBeNull();
       expect(mainEl.textContent).toContain(
         'Stopped at page 1 of 3 · 27 stories loaded.',
       );
@@ -584,5 +591,192 @@ describe('ArticleList live outbox reconciliation, stepped scroll restoration, an
     } finally {
       env.window.HTMLElement.prototype.getBoundingClientRect = origGetRect;
     }
+  });
+
+  it('shows Sign in link, preserves ScrollRestoreState, and skips offline fallback on HTTP 401 during initial restoreScrollPosition', async () => {
+    sessionStorageMock.setItem(
+      'feed-me-maybe:article-list-scroll:/inbox',
+      JSON.stringify({
+        scrollTop: 300,
+        page: 3,
+        targetArticleId: 'art-55',
+      }),
+    );
+
+    offlineMocks.getCachedArticles.mockResolvedValue([
+      {
+        id: 'offline-extra-1',
+        url: 'https://example.com/offline-1',
+        title: 'Offline Cached 1',
+        read: false,
+        saved: false,
+        hidden: false,
+      },
+    ]);
+
+    csrfMocks.fetch.mockImplementation(async () => {
+      return new Response(JSON.stringify({ error: 'Unauthorized' }), {
+        status: 401,
+      });
+    });
+
+    mounted = mount(ArticleList, {
+      target: mainEl,
+      props: {
+        articles: makeArticles(1, 25),
+        initialHasMore: true,
+        totalPages: 4,
+        initialNextCursor: 'cur-page-2',
+        hasLiveSnapshot: true,
+        showInfiniteScroll: true,
+      },
+    });
+    flushSync();
+
+    await vi.waitFor(() => {
+      expect(mainEl.textContent).toContain(
+        'Session expired — sign in to restore your reading position.',
+      );
+    });
+
+    const signInLink = mainEl.querySelector(
+      'a[data-load-more-signin]',
+    ) as HTMLAnchorElement | null;
+    expect(signInLink).toBeTruthy();
+    expect(signInLink?.textContent?.trim()).toBe('Sign in');
+    expect(signInLink?.getAttribute('href')).toBe('/login?returnTo=%2Finbox');
+    expect(isSessionExpired()).toBe(true);
+    expect(
+      sessionStorageMock.getItem('feed-me-maybe:article-list-scroll:/inbox'),
+    ).not.toBeNull();
+    expect(mainEl.textContent).toContain(
+      'Stopped at page 1 of 3 · 25 stories loaded.',
+    );
+    expect(mainEl.querySelector('#article-offline-extra-1')).toBeNull();
+    expect(offlineMocks.getCachedArticles).not.toHaveBeenCalled();
+
+    // If the reader re-authenticates in another tab, clearing session expiry
+    // hides the Sign in link and lets Resume position recover cleanly.
+    clearSessionExpired();
+    await tick();
+    flushSync();
+    expect(mainEl.querySelector('a[data-load-more-signin]')).toBeNull();
+  });
+
+  it('shows Sign in link, skips offline fallback, and recovers on retry when resumeScrollPosition receives HTTP 401', async () => {
+    sessionStorageMock.setItem(
+      'feed-me-maybe:article-list-scroll:/inbox',
+      JSON.stringify({
+        scrollTop: 300,
+        page: 3,
+        targetArticleId: 'art-55',
+      }),
+    );
+
+    offlineMocks.getCachedArticles.mockResolvedValue([
+      {
+        id: 'offline-extra-1',
+        url: 'https://example.com/offline-1',
+        title: 'Offline Cached 1',
+        read: false,
+        saved: false,
+        hidden: false,
+      },
+    ]);
+
+    let phase: '503' | '401' | 'ok' = '503';
+    csrfMocks.fetch.mockImplementation(async (input: RequestInfo | URL) => {
+      const parsed = new URL(String(input), 'http://localhost');
+      const cursor = parsed.searchParams.get('cursor');
+      if (phase === '503') {
+        return new Response('Service Unavailable', { status: 503 });
+      }
+      if (phase === '401') {
+        return new Response(JSON.stringify({ error: 'Unauthorized' }), {
+          status: 401,
+        });
+      }
+      if (cursor === 'cur-page-2') {
+        return Response.json({
+          articles: makeArticles(26, 25),
+          nextCursor: 'cur-page-3',
+        });
+      }
+      if (cursor === 'cur-page-3') {
+        return Response.json({
+          articles: makeArticles(51, 25),
+          nextCursor: 'cur-page-4',
+        });
+      }
+      return Response.json({ articles: [], nextCursor: null });
+    });
+
+    mounted = mount(ArticleList, {
+      target: mainEl,
+      props: {
+        articles: makeArticles(1, 25),
+        initialHasMore: true,
+        totalPages: 4,
+        initialNextCursor: 'cur-page-2',
+        hasLiveSnapshot: true,
+        showInfiniteScroll: true,
+      },
+    });
+    flushSync();
+
+    // Initial 503 partial restore appends cached fallback and shows generic error.
+    await vi.waitFor(() => {
+      expect(mainEl.textContent).toContain(
+        'Could not restore your reading position.',
+      );
+    });
+    expect(mainEl.querySelector('#article-offline-extra-1')).toBeTruthy();
+    expect(mainEl.querySelector('a[data-load-more-signin]')).toBeNull();
+
+    // Manual retry hits HTTP 401: strips previous fallback, does not re-append
+    // cached fallback, shows session-expired copy + Sign in link.
+    offlineMocks.getCachedArticles.mockClear();
+    phase = '401';
+    const resumeBtn = Array.from(mainEl.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Resume position',
+    ) as HTMLButtonElement;
+    expect(resumeBtn).toBeTruthy();
+    resumeBtn.click();
+
+    await vi.waitFor(() => {
+      expect(mainEl.textContent).toContain(
+        'Session expired — sign in to restore your reading position.',
+      );
+    });
+    const signInLink = mainEl.querySelector(
+      'a[data-load-more-signin]',
+    ) as HTMLAnchorElement | null;
+    expect(signInLink).toBeTruthy();
+    expect(signInLink?.getAttribute('href')).toBe('/login?returnTo=%2Finbox');
+    expect(isSessionExpired()).toBe(true);
+    expect(mainEl.querySelector('#article-offline-extra-1')).toBeNull();
+    expect(offlineMocks.getCachedArticles).not.toHaveBeenCalled();
+    expect(
+      sessionStorageMock.getItem('feed-me-maybe:article-list-scroll:/inbox'),
+    ).not.toBeNull();
+
+    // Once authenticated again, clicking Resume position succeeds and clears state.
+    phase = 'ok';
+    const retryBtn = Array.from(mainEl.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Resume position',
+    ) as HTMLButtonElement;
+    expect(retryBtn).toBeTruthy();
+    retryBtn.click();
+
+    await vi.waitFor(() => {
+      expect(
+        sessionStorageMock.getItem('feed-me-maybe:article-list-scroll:/inbox'),
+      ).toBeNull();
+    });
+    await tick();
+    flushSync();
+    expect(mainEl.querySelector('a[data-load-more-signin]')).toBeNull();
+    expect(isSessionExpired()).toBe(false);
+    expect(mainEl.querySelectorAll('article[id^="article-"]')).toHaveLength(75);
   });
 });
