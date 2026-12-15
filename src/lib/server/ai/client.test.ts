@@ -2755,6 +2755,202 @@ describe('AI provider network restrictions', () => {
     expect(observedBodies[2]).not.toHaveProperty('reasoning');
   });
 
+  it('falls back on HTTP 422 envelope errors carrying both message and Pydantic detail', async () => {
+    expect(
+      extractInlineErrorDetail({
+        message: 'Unprocessable Entity',
+        code: 422,
+        detail: [
+          {
+            type: 'extra_forbidden',
+            loc: ['body', 'thinking'],
+            msg: 'Extra inputs are not permitted',
+          },
+        ],
+      }),
+    ).toBe(
+      'Unprocessable Entity: body.thinking: Extra inputs are not permitted',
+    );
+
+    const observedBodies: Array<Record<string, unknown>> = [];
+    const fetchMock = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      observedBodies.push(parsed);
+      if ('thinking' in parsed) {
+        return new Response(
+          JSON.stringify({
+            error: {
+              message: 'Unprocessable Entity',
+              code: 422,
+              detail: [
+                {
+                  type: 'extra_forbidden',
+                  loc: ['body', 'thinking'],
+                  msg: 'Extra inputs are not permitted',
+                  input: parsed.thinking,
+                },
+              ],
+            },
+          }),
+          { status: 422, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return Response.json({
+        choices: [{ finish_reason: 'stop', message: { content: 'ok' } }],
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const client = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'deepseek-msg-detail-envelope-422',
+      providerId: 'deepseek',
+    });
+    await expect(client.completeChat('Sys', 'Hello', 256)).resolves.toBe('ok');
+    expect(observedBodies).toHaveLength(2);
+    expect(observedBodies[0]).toHaveProperty('thinking');
+    expect(observedBodies[1]).not.toHaveProperty('thinking');
+
+    // Cached override: follow-up call sends no thinking in a single fetch.
+    await expect(client.completeChat('Sys', 'Again', 256)).resolves.toBe('ok');
+    expect(observedBodies).toHaveLength(3);
+    expect(observedBodies[2]).not.toHaveProperty('thinking');
+  });
+
+  it('falls back on inline HTTP 200 envelope errors carrying both message and Pydantic detail', async () => {
+    const observedBodies: Array<Record<string, unknown>> = [];
+    const fetchMock = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      observedBodies.push(parsed);
+      if ('thinking' in parsed) {
+        return Response.json({
+          error: {
+            message: 'Unprocessable Entity',
+            code: 422,
+            detail: [
+              {
+                type: 'extra_forbidden',
+                loc: ['body', 'thinking'],
+                msg: 'Extra inputs are not permitted',
+                input: parsed.thinking,
+              },
+            ],
+          },
+        });
+      }
+      return Response.json({
+        choices: [{ finish_reason: 'stop', message: { content: 'ok' } }],
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const client = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'deepseek-msg-detail-inline200-envelope',
+      providerId: 'deepseek',
+    });
+    await expect(client.completeChat('Sys', 'Hello', 256)).resolves.toBe('ok');
+    expect(observedBodies).toHaveLength(2);
+    expect(observedBodies[0]).toHaveProperty('thinking');
+    expect(observedBodies[1]).not.toHaveProperty('thinking');
+
+    // Cached override: follow-up call sends no thinking in a single fetch.
+    await expect(client.completeChat('Sys', 'Again', 256)).resolves.toBe('ok');
+    expect(observedBodies).toHaveLength(3);
+    expect(observedBodies[2]).not.toHaveProperty('thinking');
+  });
+
+  it('falls back on inline HTTP 200 choice errors carrying both message and Pydantic detail', async () => {
+    const observedBodies: Array<Record<string, unknown>> = [];
+    const fetchMock = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      observedBodies.push(parsed);
+      if ('thinking' in parsed) {
+        return Response.json({
+          choices: [
+            {
+              error: {
+                message: 'Unprocessable Entity',
+                code: 422,
+                detail: [
+                  {
+                    type: 'extra_forbidden',
+                    loc: ['body', 'thinking'],
+                    msg: 'Extra inputs are not permitted',
+                    input: parsed.thinking,
+                  },
+                ],
+              },
+            },
+          ],
+        });
+      }
+      return Response.json({
+        choices: [{ finish_reason: 'stop', message: { content: 'ok' } }],
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const client = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'deepseek-msg-detail-inline200-choice',
+      providerId: 'deepseek',
+    });
+    await expect(client.completeChat('Sys', 'Hello', 256)).resolves.toBe('ok');
+    expect(observedBodies).toHaveLength(2);
+    expect(observedBodies[0]).toHaveProperty('thinking');
+    expect(observedBodies[1]).not.toHaveProperty('thinking');
+
+    // Cached override: follow-up call sends no thinking in a single fetch.
+    await expect(client.completeChat('Sys', 'Again', 256)).resolves.toBe('ok');
+    expect(observedBodies).toHaveLength(3);
+    expect(observedBodies[2]).not.toHaveProperty('thinking');
+  });
+
+  it('falls back on top-level HTTP 422 errors carrying both message and Pydantic detail', async () => {
+    const observedBodies: Array<Record<string, unknown>> = [];
+    const fetchMock = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      observedBodies.push(parsed);
+      if ('thinking' in parsed) {
+        return new Response(
+          JSON.stringify({
+            message: 'Unprocessable Entity',
+            code: 422,
+            detail: [
+              {
+                type: 'extra_forbidden',
+                loc: ['body', 'thinking'],
+                msg: 'Extra inputs are not permitted',
+                input: parsed.thinking,
+              },
+            ],
+          }),
+          { status: 422, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return Response.json({
+        choices: [{ finish_reason: 'stop', message: { content: 'ok' } }],
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const client = createAiClient({
+      baseUrl: 'https://1.1.1.1/v1',
+      apiKey: 'secret',
+      model: 'deepseek-msg-detail-top-422',
+      providerId: 'deepseek',
+    });
+    await expect(client.completeChat('Sys', 'Hello', 256)).resolves.toBe('ok');
+    expect(observedBodies).toHaveLength(2);
+    expect(observedBodies[0]).toHaveProperty('thinking');
+    expect(observedBodies[1]).not.toHaveProperty('thinking');
+
+    // Cached override: follow-up call sends no thinking in a single fetch.
+    await expect(client.completeChat('Sys', 'Again', 256)).resolves.toBe('ok');
+    expect(observedBodies).toHaveLength(3);
+    expect(observedBodies[2]).not.toHaveProperty('thinking');
+  });
+
   it('does not fall back or cache overrides on unrelated or value-range HTTP 422 validation errors', async () => {
     const observedBodies: Array<Record<string, unknown>> = [];
     const fetchMock = vi.fn(async (_url: unknown, init?: RequestInit) => {

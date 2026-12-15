@@ -549,18 +549,21 @@ export function extractInlineErrorDetail(rawError: unknown): string {
     typeof rawError.detail === 'string' && rawError.detail.trim()
       ? rawError.detail.trim()
       : formatErrorDetailArray(rawError.detail);
-  const messageText =
+  const rawMessageText =
     typeof rawError.message === 'string' && rawError.message.trim()
       ? rawError.message.trim()
+      : typeof rawError.error === 'string' && rawError.error.trim()
+        ? rawError.error.trim()
+        : typeof rawError.reason === 'string' && rawError.reason.trim()
+          ? rawError.reason.trim()
+          : typeof rawError.code === 'string' && rawError.code.trim()
+            ? rawError.code.trim()
+            : '';
+  const messageText = detailText
+    ? rawMessageText && !rawMessageText.includes(detailText)
+      ? `${rawMessageText}: ${detailText}`
       : detailText
-        ? detailText
-        : typeof rawError.error === 'string' && rawError.error.trim()
-          ? rawError.error.trim()
-          : typeof rawError.reason === 'string' && rawError.reason.trim()
-            ? rawError.reason.trim()
-            : typeof rawError.code === 'string' && rawError.code.trim()
-              ? rawError.code.trim()
-              : '';
+    : rawMessageText;
   const metadata = isObjectRecord(rawError.metadata)
     ? rawError.metadata
     : undefined;
