@@ -11960,14 +11960,19 @@ async function settleClaimedJobWithOutput(
       isArticleReadyForRanking(payloadArticleId, { waveAware: true })
     ) {
       const db = getDb();
-      const pendingRefresh = db
-        .prepare('SELECT 1 FROM ranking_refresh_queue WHERE article_id = ?')
-        .get(payloadArticleId);
-      if (!pendingRefresh) {
-        enqueueJevProcess(payloadArticleId, {
-          feedId: payloadFeedId,
-          now: failNow,
-        });
+      const article = db
+        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .get(payloadArticleId) as { jev_score: number | null } | undefined;
+      if (article && article.jev_score == null) {
+        const pendingRefresh = db
+          .prepare('SELECT 1 FROM ranking_refresh_queue WHERE article_id = ?')
+          .get(payloadArticleId);
+        if (!pendingRefresh) {
+          enqueueJevProcess(payloadArticleId, {
+            feedId: payloadFeedId,
+            now: failNow,
+          });
+        }
       }
     }
     if (
