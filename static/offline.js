@@ -4197,9 +4197,10 @@
    * @param {string | null} scope
    * @param {CachedArticle} article
    * @param {() => void} onUpdated
+   * @param {(sync: () => void) => void} [onSyncReady]
    * @returns {HTMLDivElement}
    */
-  function createActionBar(database, scope, article, onUpdated) {
+  function createActionBar(database, scope, article, onUpdated, onSyncReady) {
     const bar = document.createElement('div');
     bar.className = 'actions';
     bar.setAttribute('role', 'group');
@@ -4283,6 +4284,7 @@
     };
 
     syncActionLabels();
+    onSyncReady?.(syncActionLabels);
     setBarDisabled(false);
 
     for (const button of actionButtons) {
@@ -6456,6 +6458,17 @@
     if (heading) {
       heading.textContent = article.title || 'Untitled story';
     }
+    let readerDisposed = false;
+    /** @type {HTMLDivElement | null} */
+    let readerActionBar = null;
+    /** @type {(() => void) | null} */
+    let syncReaderActionLabels = null;
+    const syncActiveReaderActionLabels = () => {
+      if (readerDisposed) return;
+      if (readerActionBar && readerActionBar.isConnected === false) return;
+      syncReaderActionLabels?.();
+    };
+    let autoMarkedRead = Boolean(article.read);
     const effectiveHideOnOpen =
       typeof readerOptions.hideOnOpen === 'boolean'
         ? readerOptions.hideOnOpen
@@ -6482,22 +6495,31 @@
         applyActionToRecord(article, 'open', {
           hideOnOpen: effectiveHideOnOpen,
         });
+        autoMarkedRead = Boolean(article.read);
       }
+      const rollbackOpen = () => {
+        if (!scope) return;
+        article.read = prevState.read;
+        article.read_at = prevState.read_at;
+        article.history_cached = prevState.history_cached;
+        article.hidden = prevState.hidden;
+        article.hide_on_open = prevState.hide_on_open;
+        article.hide_reason = prevState.hide_reason;
+        autoMarkedRead = Boolean(article.read);
+        syncActiveReaderActionLabels();
+      };
       queueOfflineAction(database, scope, article, 'open', {
         hideOnOpen: effectiveHideOnOpen,
         preActionRejected,
       })
         .then((queued) => {
-          if (!queued && scope) {
-            article.read = prevState.read;
-            article.read_at = prevState.read_at;
-            article.history_cached = prevState.history_cached;
-            article.hidden = prevState.hidden;
-            article.hide_on_open = prevState.hide_on_open;
-            article.hide_reason = prevState.hide_reason;
+          if (!queued) {
+            rollbackOpen();
           }
         })
-        .catch(() => undefined);
+        .catch(() => {
+          rollbackOpen();
+        });
     }
     const readerBaseUrl =
       resolveSafeHttpHref(article.external_url) || article.url;
@@ -7098,7 +7120,6 @@
     let programmaticScrollTarget = null;
     /** @type {ReturnType<typeof setTimeout> | null} */
     let programmaticScrollTimer = null;
-    let autoMarkedRead = Boolean(article.read);
     /** @type {OfflineSavedReadingProgress | null} */
     let pendingLocalProgress = null;
     /** @type {ReturnType<typeof setTimeout> | null} */
@@ -7275,13 +7296,34 @@
         !autoMarkedRead &&
         scrollTop / maxScroll >= OFFLINE_SAVED_READ_COMPLETION_RATIO
       ) {
+        const prevReadState = {
+          read: article.read,
+          read_at: article.read_at,
+          history_cached: article.history_cached,
+        };
         autoMarkedRead = true;
         if (scope) {
           applyActionToRecord(article, 'read');
+          syncActiveReaderActionLabels();
         }
-        void queueOfflineAction(database, scope, article, 'read').catch(
-          () => undefined,
-        );
+        const rollbackScrollRead = () => {
+          if (scope) {
+            article.read = prevReadState.read;
+            article.read_at = prevReadState.read_at;
+            article.history_cached = prevReadState.history_cached;
+          }
+          autoMarkedRead = false;
+          syncActiveReaderActionLabels();
+        };
+        void queueOfflineAction(database, scope, article, 'read')
+          .then((queued) => {
+            if (!queued) {
+              rollbackScrollRead();
+            }
+          })
+          .catch(() => {
+            rollbackScrollRead();
+          });
       }
     };
 
@@ -7313,6 +7355,7 @@
     }
 
     activeOfflineReaderCleanup = () => {
+      readerDisposed = true;
       clearProgrammaticScroll();
       if (typeof window.removeEventListener === 'function') {
         window.removeEventListener('scroll', onReaderScroll);
@@ -7418,7 +7461,11 @@
       scope,
       article,
       updateReaderActionBarInPlace,
+      (syncLabels) => {
+        syncReaderActionLabels = syncLabels;
+      },
     );
+    readerActionBar = actionBar;
     if (ttsBar) {
       results.append(ttsBar);
     }
