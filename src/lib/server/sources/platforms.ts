@@ -65,9 +65,107 @@ const GITHUB_RESERVED_SEGMENTS = new Set([
   'watching',
 ]);
 
+const MEDIUM_RESERVED_SEGMENTS = new Set([
+  'about',
+  'account',
+  'creators',
+  'explore',
+  'feed',
+  'following',
+  'for-you',
+  'get-started',
+  'help',
+  'jobs',
+  'lists',
+  'login',
+  'm',
+  'me',
+  'membership',
+  'new-story',
+  'notifications',
+  'p',
+  'plans',
+  'policy',
+  'privacy',
+  'search',
+  'settings',
+  'signin',
+  'signup',
+  'sitemap',
+  'stories',
+  'tag',
+  'tags',
+  'terms',
+  'topic',
+  'topics',
+  'verified-authors',
+  'write',
+]);
+
+const GITLAB_RESERVED_SEGMENTS = new Set([
+  'about',
+  'admin',
+  'api',
+  'assets',
+  'dashboard',
+  'explore',
+  'groups',
+  'help',
+  'import',
+  'invites',
+  'jwt',
+  'login',
+  'logout',
+  'oauth',
+  'profile',
+  'projects',
+  'public',
+  'register',
+  'robots.txt',
+  'search',
+  'sign_in',
+  'sign_up',
+  'sitemap.xml',
+  'snippets',
+  'uploads',
+  'users',
+]);
+
+const CODEBERG_RESERVED_SEGMENTS = new Set([
+  'about',
+  'admin',
+  'api',
+  'assets',
+  'attachments',
+  'avatars',
+  'explore',
+  'help',
+  'issues',
+  'login',
+  'logout',
+  'milestones',
+  'notifications',
+  'org',
+  'orgs',
+  'pulls',
+  'repo',
+  'repos',
+  'robots.txt',
+  'search',
+  'settings',
+  'signin',
+  'signup',
+  'sitemap.xml',
+  'swagger',
+  'user',
+  'users',
+]);
+
 const NON_MASTODON_HANDLE_HOSTS = new Set([
   'bsky.app',
+  'codeberg.org',
   'github.com',
+  'gitlab.com',
   'medium.com',
   'npmjs.com',
   'reddit.com',
@@ -160,9 +258,42 @@ function isGithubHost(hostname: string): boolean {
   return lower === 'github.com' || lower === 'www.github.com';
 }
 
+function isMediumHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return lower === 'medium.com' || lower.endsWith('.medium.com');
+}
+
+function isMediumSubdomainHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  if (!lower.endsWith('.medium.com') || lower === 'www.medium.com') {
+    return false;
+  }
+  const subdomain = lower.slice(0, -'.medium.com'.length);
+  return /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(subdomain);
+}
+
+function isGitlabHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return lower === 'gitlab.com' || lower === 'www.gitlab.com';
+}
+
+function isCodebergHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return lower === 'codeberg.org' || lower === 'www.codeberg.org';
+}
+
 function isBlueskyHost(hostname: string): boolean {
   const lower = hostname.toLowerCase();
   return lower === 'bsky.app' || lower === 'www.bsky.app';
+}
+
+function safeDecodePathSegment(segment: string): string | null {
+  try {
+    const decoded = decodeURIComponent(segment).trim();
+    return decoded.length > 0 && !decoded.includes('/') ? decoded : null;
+  } catch {
+    return null;
+  }
 }
 
 function extractBlueskyActor(segment: string): string | null {
@@ -213,6 +344,114 @@ export function inferStreamLabelFromFeedUrl(url: string): string | undefined {
       ) {
         return 'Commits';
       }
+    }
+    return undefined;
+  }
+
+  if (isGitlabHost(parsed.hostname)) {
+    const segments = parsed.pathname.split('/').filter(Boolean);
+    if (
+      segments.length === 1 &&
+      segments[0].toLowerCase().endsWith('.atom') &&
+      segments[0].length > 5 &&
+      !GITLAB_RESERVED_SEGMENTS.has(segments[0].slice(0, -5).toLowerCase())
+    ) {
+      return 'User activity';
+    }
+    const dashIndex = segments.indexOf('-');
+    if (
+      dashIndex >= 2 &&
+      !GITLAB_RESERVED_SEGMENTS.has(segments[0].toLowerCase())
+    ) {
+      const afterDash = segments.slice(dashIndex + 1);
+      const format = parsed.searchParams.get('format')?.toLowerCase();
+      if (
+        afterDash.length === 1 &&
+        afterDash[0].toLowerCase() === 'releases.atom'
+      ) {
+        return 'Releases';
+      }
+      if (
+        afterDash.length >= 2 &&
+        afterDash[0].toLowerCase() === 'commits' &&
+        format === 'atom'
+      ) {
+        return 'Commits';
+      }
+      if (
+        afterDash.length === 1 &&
+        afterDash[0].toLowerCase() === 'tags' &&
+        format === 'atom'
+      ) {
+        return 'Tags';
+      }
+    }
+    return undefined;
+  }
+
+  if (isCodebergHost(parsed.hostname)) {
+    const segments = parsed.pathname.split('/').filter(Boolean);
+    if (
+      segments.length === 1 &&
+      segments[0].toLowerCase().endsWith('.atom') &&
+      segments[0].length > 5 &&
+      !CODEBERG_RESERVED_SEGMENTS.has(segments[0].slice(0, -5).toLowerCase())
+    ) {
+      return 'User activity';
+    }
+    if (
+      segments.length === 3 &&
+      !CODEBERG_RESERVED_SEGMENTS.has(segments[0].toLowerCase())
+    ) {
+      const leaf = segments[2].toLowerCase();
+      if (leaf === 'releases.rss' || leaf === 'releases.atom') {
+        return 'Releases';
+      }
+      if (leaf === 'tags.rss' || leaf === 'tags.atom') {
+        return 'Tags';
+      }
+    }
+    return undefined;
+  }
+
+  if (isMediumHost(parsed.hostname)) {
+    const segments = parsed.pathname.split('/').filter(Boolean);
+    if (isMediumSubdomainHost(parsed.hostname)) {
+      if (segments.length === 1 && segments[0].toLowerCase() === 'feed') {
+        return 'Profile';
+      }
+      return undefined;
+    }
+    if (segments[0]?.toLowerCase() !== 'feed' || segments.length < 2) {
+      return undefined;
+    }
+    if (
+      segments.length === 2 &&
+      segments[1].startsWith('@') &&
+      segments[1].length > 1
+    ) {
+      return 'Profile';
+    }
+    if (
+      segments.length === 3 &&
+      segments[1].toLowerCase() === 'tag' &&
+      segments[2].length > 0
+    ) {
+      return 'Tag';
+    }
+    if (
+      segments.length === 4 &&
+      segments[2].toLowerCase() === 'tagged' &&
+      !MEDIUM_RESERVED_SEGMENTS.has(segments[1].toLowerCase()) &&
+      segments[3].length > 0
+    ) {
+      return 'Publication tag';
+    }
+    if (
+      segments.length === 2 &&
+      !MEDIUM_RESERVED_SEGMENTS.has(segments[1].toLowerCase())
+    ) {
+      return 'Publication';
     }
     return undefined;
   }
@@ -747,6 +986,284 @@ function buildGithubSpecs(parsed: URL): {
   return { kind: 'repo', specs: [releasesSpec, commitsSpec, tagsSpec] };
 }
 
+function buildMediumSpecs(parsed: URL): SynthesizedSpec[] | null {
+  if (!isMediumHost(parsed.hostname)) return null;
+  if (
+    /^\/feed(?:\/|$)/i.test(parsed.pathname) ||
+    /\.(?:rss|atom|xml|json)$/i.test(parsed.pathname)
+  ) {
+    return null;
+  }
+
+  if (isMediumSubdomainHost(parsed.hostname)) {
+    return [
+      {
+        url: `https://${parsed.hostname.toLowerCase()}/feed`,
+        streamLabel: 'Profile',
+        mimeType: 'application/rss+xml',
+        formatHint: 'rss',
+      },
+    ];
+  }
+
+  const segments = parsed.pathname.split('/').filter(Boolean);
+  if (segments.length === 0) return null;
+
+  const first = segments[0];
+  const firstLower = first.toLowerCase();
+
+  if (first.startsWith('@')) {
+    const handle = safeDecodePathSegment(first.slice(1));
+    if (!handle || !/^[a-z0-9_.-]+$/i.test(handle)) return null;
+    return [
+      {
+        url: `https://medium.com/feed/@${encodeURIComponent(handle)}`,
+        streamLabel: 'Profile',
+        mimeType: 'application/rss+xml',
+        formatHint: 'rss',
+      },
+    ];
+  }
+
+  if (firstLower === 'tag' || firstLower === 'topic') {
+    if (segments.length < 2) return null;
+    const tag = safeDecodePathSegment(segments[1]);
+    if (!tag) return null;
+    return [
+      {
+        url: `https://medium.com/feed/tag/${encodeURIComponent(tag)}`,
+        streamLabel: 'Tag',
+        mimeType: 'application/rss+xml',
+        formatHint: 'rss',
+      },
+    ];
+  }
+
+  if (MEDIUM_RESERVED_SEGMENTS.has(firstLower)) return null;
+
+  const publication = safeDecodePathSegment(first);
+  if (!publication || !/^[a-z0-9][a-z0-9_.-]*$/i.test(publication)) return null;
+
+  if (segments.length >= 3 && segments[1].toLowerCase() === 'tagged') {
+    const tag = safeDecodePathSegment(segments[2]);
+    if (!tag) return null;
+    return [
+      {
+        url: `https://medium.com/feed/${encodeURIComponent(publication)}/tagged/${encodeURIComponent(tag)}`,
+        streamLabel: 'Publication tag',
+        mimeType: 'application/rss+xml',
+        formatHint: 'rss',
+      },
+    ];
+  }
+
+  return [
+    {
+      url: `https://medium.com/feed/${encodeURIComponent(publication)}`,
+      streamLabel: 'Publication',
+      mimeType: 'application/rss+xml',
+      formatHint: 'rss',
+    },
+  ];
+}
+
+function buildGitlabSpecs(parsed: URL): {
+  kind: 'profile' | 'repo';
+  specs: SynthesizedSpec[];
+} | null {
+  if (!isGitlabHost(parsed.hostname)) return null;
+  if (
+    /\.(?:atom|rss|xml|json)$/i.test(parsed.pathname) ||
+    parsed.searchParams.get('format')?.toLowerCase() === 'atom'
+  ) {
+    return null;
+  }
+
+  const segments = parsed.pathname.split('/').filter(Boolean);
+  if (segments.length === 0) return null;
+
+  const firstLower = segments[0].toLowerCase();
+  if (firstLower === '-' || GITLAB_RESERVED_SEGMENTS.has(firstLower)) {
+    return null;
+  }
+
+  if (segments.length === 1) {
+    const user = segments[0];
+    if (!/^[a-z0-9_][a-z0-9_.-]*$/i.test(user)) return null;
+    return {
+      kind: 'profile',
+      specs: [
+        {
+          url: `https://gitlab.com/${encodeURIComponent(user)}.atom`,
+          streamLabel: 'User activity',
+          mimeType: 'application/atom+xml',
+          formatHint: 'atom',
+        },
+      ],
+    };
+  }
+
+  const dashIndex = segments.indexOf('-');
+  const rawProjectSegments =
+    dashIndex === -1 ? segments : segments.slice(0, dashIndex);
+  if (rawProjectSegments.length < 2) return null;
+
+  const afterDash = dashIndex === -1 ? [] : segments.slice(dashIndex + 1);
+  if (dashIndex !== -1 && afterDash.length === 0) return null;
+
+  const subroute = afterDash[0]?.toLowerCase();
+  if (
+    subroute &&
+    subroute !== 'releases' &&
+    subroute !== 'commits' &&
+    subroute !== 'tags' &&
+    subroute !== 'tree'
+  ) {
+    return null;
+  }
+
+  const projectSegments = [...rawProjectSegments];
+  const lastProjectSegment = projectSegments[
+    projectSegments.length - 1
+  ].replace(/\.git$/i, '');
+  projectSegments[projectSegments.length - 1] = lastProjectSegment;
+
+  for (const segment of projectSegments) {
+    if (
+      !segment ||
+      segment === '.' ||
+      segment === '..' ||
+      !/^[a-z0-9_.-]+$/i.test(segment)
+    ) {
+      return null;
+    }
+  }
+
+  const projectBase = `https://gitlab.com/${projectSegments.map(encodeURIComponent).join('/')}`;
+  const projectSlug = projectSegments.join('/');
+
+  const branchSegments =
+    (subroute === 'commits' || subroute === 'tree') && afterDash.length > 1
+      ? afterDash.slice(1)
+      : [];
+  const encodedBranch = branchSegments.map(encodeURIComponent).join('/');
+  const branchLabel = branchSegments.join('/');
+
+  const releasesSpec: SynthesizedSpec = {
+    url: `${projectBase}/-/releases.atom`,
+    streamLabel: 'Releases',
+    linkTitle: `${projectSlug} — Releases`,
+    mimeType: 'application/atom+xml',
+    formatHint: 'atom',
+  };
+  const commitsSpec: SynthesizedSpec = {
+    url: encodedBranch
+      ? `${projectBase}/-/commits/${encodedBranch}?format=atom`
+      : `${projectBase}/-/commits/HEAD?format=atom`,
+    streamLabel: 'Commits',
+    linkTitle: branchLabel
+      ? `${projectSlug} (${branchLabel}) — Commits`
+      : `${projectSlug} — Commits`,
+    mimeType: 'application/atom+xml',
+    formatHint: 'atom',
+  };
+  const tagsSpec: SynthesizedSpec = {
+    url: `${projectBase}/-/tags?format=atom`,
+    streamLabel: 'Tags',
+    linkTitle: `${projectSlug} — Tags`,
+    mimeType: 'application/atom+xml',
+    formatHint: 'atom',
+  };
+
+  if (subroute === 'commits') {
+    return { kind: 'repo', specs: [commitsSpec, releasesSpec, tagsSpec] };
+  }
+  if (subroute === 'tags') {
+    return { kind: 'repo', specs: [tagsSpec, releasesSpec, commitsSpec] };
+  }
+  return { kind: 'repo', specs: [releasesSpec, commitsSpec, tagsSpec] };
+}
+
+function buildCodebergSpecs(parsed: URL): {
+  kind: 'profile' | 'repo';
+  specs: SynthesizedSpec[];
+} | null {
+  if (!isCodebergHost(parsed.hostname)) return null;
+  if (/\.(?:rss|atom|xml|json)$/i.test(parsed.pathname)) {
+    return null;
+  }
+
+  const segments = parsed.pathname.split('/').filter(Boolean);
+  if (segments.length === 0) return null;
+
+  const firstLower = segments[0].toLowerCase();
+  if (CODEBERG_RESERVED_SEGMENTS.has(firstLower)) return null;
+
+  if (segments.length === 1) {
+    const user = segments[0];
+    if (!/^[a-z0-9_][a-z0-9_.-]*$/i.test(user)) return null;
+    return {
+      kind: 'profile',
+      specs: [
+        {
+          url: `https://codeberg.org/${encodeURIComponent(user)}.atom`,
+          streamLabel: 'User activity',
+          mimeType: 'application/atom+xml',
+          formatHint: 'atom',
+        },
+      ],
+    };
+  }
+
+  const owner = segments[0];
+  const repo = segments[1].replace(/\.git$/i, '');
+  if (
+    !repo ||
+    owner === '.' ||
+    owner === '..' ||
+    repo === '.' ||
+    repo === '..' ||
+    !/^[a-z0-9_.-]+$/i.test(owner) ||
+    !/^[a-z0-9_.-]+$/i.test(repo)
+  ) {
+    return null;
+  }
+
+  const subroute = segments[2]?.toLowerCase();
+  if (
+    subroute &&
+    subroute !== 'releases' &&
+    subroute !== 'tags' &&
+    subroute !== 'commits' &&
+    subroute !== 'src'
+  ) {
+    return null;
+  }
+
+  const repoBase = `https://codeberg.org/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
+  const repoSlug = `${owner}/${repo}`;
+
+  const releasesSpec: SynthesizedSpec = {
+    url: `${repoBase}/releases.rss`,
+    streamLabel: 'Releases',
+    linkTitle: `${repoSlug} — Releases`,
+    mimeType: 'application/rss+xml',
+    formatHint: 'rss',
+  };
+  const tagsSpec: SynthesizedSpec = {
+    url: `${repoBase}/tags.rss`,
+    streamLabel: 'Tags',
+    linkTitle: `${repoSlug} — Tags`,
+    mimeType: 'application/rss+xml',
+    formatHint: 'rss',
+  };
+
+  if (subroute === 'tags') {
+    return { kind: 'repo', specs: [tagsSpec, releasesSpec] };
+  }
+  return { kind: 'repo', specs: [releasesSpec, tagsSpec] };
+}
+
 function buildMastodonSpecs(parsed: URL): SynthesizedSpec[] | null {
   if (isNonMastodonHandleHost(parsed.hostname)) return null;
   if (/\.(?:rss|atom|xml|json)$/i.test(parsed.pathname)) return null;
@@ -1085,7 +1602,100 @@ export async function tryDiscoverPlatformSource(input: {
     }
   }
 
-  // 3. Bluesky profile URLs (/profile/<actor> and sub-pages)
+  // 3. GitLab projects (including nested groups) and user profiles
+  if (isGitlabHost(parsed.hostname)) {
+    const gitlabPlan = buildGitlabSpecs(parsed);
+    if (gitlabPlan) {
+      const discoveredFeeds = await probeSynthesizedSpecs({
+        specs: gitlabPlan.specs,
+        initialRequestUrl: input.url,
+        overallDeadline: input.overallDeadline,
+        requestedUseProxy: input.requestedUseProxy,
+        canFallbackToProxy: input.canFallbackToProxy,
+        effectiveProxyBaseUrl: input.effectiveProxyBaseUrl,
+        authorization: input.authorization,
+        cookie: input.cookie,
+        userAgent: input.userAgent,
+      });
+
+      if (discoveredFeeds.length > 0) {
+        const first = discoveredFeeds[0];
+        return {
+          handled: true,
+          ok: true,
+          useProxy: Boolean(first.useProxy),
+          autoEnabledProxy: Boolean(first.autoEnabledProxy),
+          discoveredFeeds,
+          primaryFetchResult: first.fetchResult,
+        };
+      }
+      return { handled: false };
+    }
+  }
+
+  // 4. Codeberg repositories and user profiles
+  if (isCodebergHost(parsed.hostname)) {
+    const codebergPlan = buildCodebergSpecs(parsed);
+    if (codebergPlan) {
+      const discoveredFeeds = await probeSynthesizedSpecs({
+        specs: codebergPlan.specs,
+        initialRequestUrl: input.url,
+        overallDeadline: input.overallDeadline,
+        requestedUseProxy: input.requestedUseProxy,
+        canFallbackToProxy: input.canFallbackToProxy,
+        effectiveProxyBaseUrl: input.effectiveProxyBaseUrl,
+        authorization: input.authorization,
+        cookie: input.cookie,
+        userAgent: input.userAgent,
+      });
+
+      if (discoveredFeeds.length > 0) {
+        const first = discoveredFeeds[0];
+        return {
+          handled: true,
+          ok: true,
+          useProxy: Boolean(first.useProxy),
+          autoEnabledProxy: Boolean(first.autoEnabledProxy),
+          discoveredFeeds,
+          primaryFetchResult: first.fetchResult,
+        };
+      }
+      return { handled: false };
+    }
+  }
+
+  // 5. Medium profiles, subdomains, publications, and tags
+  if (isMediumHost(parsed.hostname)) {
+    const mediumSpecs = buildMediumSpecs(parsed);
+    if (mediumSpecs) {
+      const discoveredFeeds = await probeSynthesizedSpecs({
+        specs: mediumSpecs,
+        initialRequestUrl: input.url,
+        overallDeadline: input.overallDeadline,
+        requestedUseProxy: input.requestedUseProxy,
+        canFallbackToProxy: input.canFallbackToProxy,
+        effectiveProxyBaseUrl: input.effectiveProxyBaseUrl,
+        authorization: input.authorization,
+        cookie: input.cookie,
+        userAgent: input.userAgent,
+      });
+
+      if (discoveredFeeds.length > 0) {
+        const first = discoveredFeeds[0];
+        return {
+          handled: true,
+          ok: true,
+          useProxy: Boolean(first.useProxy),
+          autoEnabledProxy: Boolean(first.autoEnabledProxy),
+          discoveredFeeds,
+          primaryFetchResult: first.fetchResult,
+        };
+      }
+      return { handled: false };
+    }
+  }
+
+  // 6. Bluesky profile URLs (/profile/<actor> and sub-pages)
   if (isBlueskyHost(parsed.hostname)) {
     const blueskySpecs = buildBlueskySpecs(parsed);
     if (blueskySpecs) {
@@ -1117,7 +1727,7 @@ export async function tryDiscoverPlatformSource(input: {
     }
   }
 
-  // 4. Mastodon profile (/@user, /users/user) and hashtag (/tags/tag) URLs
+  // 7. Mastodon profile (/@user, /users/user) and hashtag (/tags/tag) URLs
   const mastodonSpecs = buildMastodonSpecs(parsed);
   if (mastodonSpecs) {
     for (const spec of mastodonSpecs) {
