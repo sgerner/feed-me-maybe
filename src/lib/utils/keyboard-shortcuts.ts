@@ -2,11 +2,17 @@ import {
   asElementLike,
   hasShortcutModifiers,
   isEditableTarget,
+  isInteractiveTarget,
   isModalTargetOrOpen as isModalTargetOrOpenWithDoc,
   type DocumentLike,
 } from './shortcut-targets.ts';
 
-export { hasShortcutModifiers, isEditableTarget, type DocumentLike };
+export {
+  hasShortcutModifiers,
+  isEditableTarget,
+  isInteractiveTarget,
+  type DocumentLike,
+};
 
 const SINGLE_KEY_SHORTCUTS_KEY = 'feed-me-maybe:single-key-shortcuts';
 let sessionPreference: boolean | undefined;

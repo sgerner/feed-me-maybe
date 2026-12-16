@@ -1,6 +1,19 @@
 const EDITABLE_TAGS = new Set(['INPUT', 'TEXTAREA', 'SELECT']);
 const EDITABLE_SELECTOR =
   'input, textarea, select, [contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"], [role="textbox"]';
+const INTERACTIVE_TAGS = new Set(['BUTTON', 'A', 'SUMMARY', 'AUDIO', 'VIDEO']);
+const INTERACTIVE_ROLES = new Set([
+  'button',
+  'link',
+  'tab',
+  'checkbox',
+  'switch',
+  'menuitem',
+  'radio',
+  'slider',
+]);
+const INTERACTIVE_SELECTOR =
+  'button, a, summary, audio, video, [role="button"], [role="link"], [role="tab"], [role="checkbox"], [role="switch"], [role="menuitem"], [role="radio"], [role="slider"]';
 const MODAL_SELECTOR = 'dialog[open], [role="dialog"], [aria-modal="true"]';
 const OPEN_MODAL_DOCUMENT_SELECTOR = 'dialog[open], [aria-modal="true"]';
 
@@ -75,6 +88,34 @@ export function isEditableTarget(target: unknown): boolean {
   if (
     typeof node.closest === 'function' &&
     Boolean(node.closest(EDITABLE_SELECTOR))
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+export function isInteractiveTarget(target: unknown): boolean {
+  const node = asElementLike(target);
+  if (!node) return false;
+
+  if (
+    typeof node.tagName === 'string' &&
+    INTERACTIVE_TAGS.has(node.tagName.toUpperCase())
+  ) {
+    return true;
+  }
+
+  if (typeof node.getAttribute === 'function') {
+    const role = node.getAttribute('role')?.trim().toLowerCase();
+    if (role && INTERACTIVE_ROLES.has(role)) {
+      return true;
+    }
+  }
+
+  if (
+    typeof node.closest === 'function' &&
+    Boolean(node.closest(INTERACTIVE_SELECTOR))
   ) {
     return true;
   }

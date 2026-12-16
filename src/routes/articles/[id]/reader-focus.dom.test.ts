@@ -2289,4 +2289,212 @@ describe('Reader speech and toolbar focus retention', () => {
     );
     expect(restoredChip?.getAttribute('data-attribution-active')).toBe('true');
   });
+
+  it('pages #main-content with Space and Shift+Space, advances to nextId at bottom, and stops at top without navigating to previousId', async () => {
+    const ctx = await mountReader({
+      queue: {
+        ids: ['art-0', 'art-1', 'art-2'],
+        source: '/',
+        scope: 'admin',
+      },
+    });
+    await ctx.flushUi();
+
+    Object.defineProperty(ctx.mainEl, 'clientHeight', {
+      configurable: true,
+      value: 600,
+    });
+    Object.defineProperty(ctx.mainEl, 'scrollHeight', {
+      configurable: true,
+      value: 1600,
+    });
+    ctx.mainEl.scrollTop = 0;
+    const scrollCalls: Array<{ top?: number; behavior?: ScrollBehavior }> = [];
+    ctx.mainEl.scrollTo = vi.fn((opts?: ScrollToOptions) => {
+      scrollCalls.push({ top: opts?.top, behavior: opts?.behavior });
+      if (typeof opts?.top === 'number') {
+        ctx.mainEl.scrollTop = opts.top;
+      }
+    }) as unknown as typeof ctx.mainEl.scrollTo;
+
+    ctx.mainEl.focus();
+    expect(ctx.document.activeElement).toBe(ctx.mainEl);
+
+    // 1. First Space scrolls down 85% of 600 = 510px
+    const down1 = ctx.pressShortcut(' ');
+    expect(down1.preventDefault).toHaveBeenCalledOnce();
+    expect(ctx.mainEl.scrollTop).toBe(510);
+    expect(ctx.mocks.goto).not.toHaveBeenCalled();
+
+    // 2. Shift+Space scrolls back up to 0 and stops at top without navigating to art-0
+    const up1 = ctx.pressShortcut(' ', true);
+    expect(up1.preventDefault).toHaveBeenCalledOnce();
+    expect(ctx.mainEl.scrollTop).toBe(0);
+    expect(ctx.mocks.goto).not.toHaveBeenCalled();
+
+    const upAtTop = ctx.pressShortcut(' ', true);
+    expect(upAtTop.preventDefault).toHaveBeenCalledOnce();
+    expect(ctx.mainEl.scrollTop).toBe(0);
+    expect(ctx.mocks.goto).not.toHaveBeenCalled();
+
+    // 3. Repeated Space presses reach maxScrollTop (1000) and then advance to art-2
+    const down2 = ctx.pressShortcut(' ');
+    expect(down2.preventDefault).toHaveBeenCalledOnce();
+    expect(ctx.mainEl.scrollTop).toBe(510);
+
+    const down3 = ctx.pressShortcut(' ');
+    expect(down3.preventDefault).toHaveBeenCalledOnce();
+    expect(ctx.mainEl.scrollTop).toBe(1000);
+    expect(ctx.mocks.goto).not.toHaveBeenCalled();
+
+    const advanceEv = ctx.pressShortcut(' ');
+    expect(advanceEv.preventDefault).toHaveBeenCalledOnce();
+    await ctx.flushUi();
+    expect(ctx.mocks.goto).toHaveBeenCalledWith(
+      expect.stringContaining('/articles/art-2'),
+      expect.objectContaining({ replace: true }),
+    );
+    expect(ctx.document.activeElement).toBe(ctx.mainEl);
+  });
+
+  it('calls handleLoadMoreNext when Space is pressed at the bottom of the last loaded queue article', async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      let fetchCalls = 0;
+      globalThis.fetch = vi.fn(async () => {
+        fetchCalls += 1;
+        if (fetchCalls === 1) {
+          return new Response(JSON.stringify({ error: 'Initial hiccup' }), {
+            status: 503,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            articles: [{ id: 'art-next-page' }],
+            nextCursor: null,
+          }),
+          {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          },
+        );
+      }) as typeof fetch;
+
+      const ctx = await mountReader({
+        queue: {
+          ids: ['art-0', 'art-1'],
+          source: '/',
+          scope: 'admin',
+          pagination: {
+            kind: 'articles',
+            nextCursor: 'cursor-2',
+            limit: 20,
+          },
+        },
+      });
+      await ctx.flushUi();
+
+      // Short article (maxScrollTop = 0) -> already at bottom
+      Object.defineProperty(ctx.mainEl, 'clientHeight', {
+        configurable: true,
+        value: 600,
+      });
+      Object.defineProperty(ctx.mainEl, 'scrollHeight', {
+        configurable: true,
+        value: 600,
+      });
+      ctx.mainEl.scrollTop = 0;
+      ctx.mainEl.focus();
+
+      const spaceEv = ctx.pressShortcut(' ');
+      expect(spaceEv.preventDefault).toHaveBeenCalledOnce();
+      await ctx.flushUi();
+
+      expect(fetchCalls).toBe(2);
+      expect(ctx.mocks.goto).toHaveBeenCalledWith(
+        expect.stringContaining('/articles/art-next-page'),
+        expect.objectContaining({ replace: true }),
+      );
+      expect(ctx.document.activeElement).toBe(ctx.mainEl);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('does not intercept Space or Shift+Space on focused interactive controls, while lightbox is open, or in embedded modes', async () => {
+    // 1. Focused button keeps native Space activation
+    const ctx = await mountReader({
+      article: {
+        content:
+          '<p>Intro text.</p><p><img src="https://example.com/chart.png" alt="Chart"></p>',
+      },
+      queue: {
+        ids: ['art-0', 'art-1', 'art-2'],
+        source: '/',
+        scope: 'admin',
+      },
+    });
+    await ctx.flushUi();
+
+    Object.defineProperty(ctx.mainEl, 'clientHeight', {
+      configurable: true,
+      value: 600,
+    });
+    Object.defineProperty(ctx.mainEl, 'scrollHeight', {
+      configurable: true,
+      value: 1600,
+    });
+    ctx.mainEl.scrollTop = 200;
+    const scrollSpy = vi.fn();
+    ctx.mainEl.scrollTo = scrollSpy as unknown as typeof ctx.mainEl.scrollTo;
+
+    const saveBtn = ctx.target.querySelector<HTMLButtonElement>(
+      'button[aria-label="Save article"]',
+    )!;
+    expect(saveBtn).not.toBeNull();
+    saveBtn.focus();
+    const buttonSpace = ctx.pressShortcut(' ');
+    expect(buttonSpace.preventDefault).not.toHaveBeenCalled();
+    expect(scrollSpy).not.toHaveBeenCalled();
+    expect(ctx.mocks.goto).not.toHaveBeenCalled();
+
+    // 2. Lightbox open suppresses Space and Shift+Space
+    const zoomBtn = ctx.target.querySelector<HTMLButtonElement>(
+      'button[aria-label="Enlarge image: Chart"]',
+    )!;
+    expect(zoomBtn).not.toBeNull();
+    zoomBtn.click();
+    await ctx.flushUi();
+    expect(
+      ctx.target.querySelector('[aria-label="Article image viewer"]'),
+    ).not.toBeNull();
+
+    ctx.mainEl.focus();
+    const lightboxSpace = ctx.pressShortcut(' ');
+    const lightboxShiftSpace = ctx.pressShortcut(' ', true);
+    expect(lightboxSpace.preventDefault).not.toHaveBeenCalled();
+    expect(lightboxShiftSpace.preventDefault).not.toHaveBeenCalled();
+    expect(scrollSpy).not.toHaveBeenCalled();
+
+    // 3. Embedded iframe and proxy modes suppress Space and Shift+Space
+    for (const embeddedMode of ['iframe', 'proxy'] as const) {
+      const embeddedCtx = await mountReader({
+        mode: embeddedMode,
+        queue: {
+          ids: ['art-0', 'art-1', 'art-2'],
+          source: '/',
+          scope: 'admin',
+        },
+      });
+      await embeddedCtx.flushUi();
+      embeddedCtx.mainEl.focus();
+
+      const embeddedSpace = embeddedCtx.pressShortcut(' ');
+      const embeddedShiftSpace = embeddedCtx.pressShortcut(' ', true);
+      expect(embeddedSpace.preventDefault).not.toHaveBeenCalled();
+      expect(embeddedShiftSpace.preventDefault).not.toHaveBeenCalled();
+      expect(embeddedCtx.mocks.goto).not.toHaveBeenCalled();
+    }
+  });
 });

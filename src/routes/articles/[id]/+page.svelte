@@ -29,6 +29,7 @@
   import {
     canTriggerSingleKeyShortcut,
     getSingleKeyShortcutsEnabled,
+    isInteractiveTarget,
     SHORTCUT_SHELL_CONTEXT_KEY,
     type ShortcutKeyEvent,
     type ShortcutShellContext,
@@ -136,6 +137,7 @@
     hasReachedSavedReadThreshold,
     hasDetourMovedManually,
     openClosedDetailsAncestors,
+    pageReaderScrollContainer,
     READING_CHECKPOINT_DEBOUNCE_MS,
     resolveHeadingElements,
     scrollElementIntoContainer,
@@ -4920,6 +4922,24 @@
     tabs[nextIndex]?.focus();
   }
 
+  function advanceToNextReaderArticle(): void {
+    if (nextId) {
+      readerNavigationSeq += 1;
+      shortcutShell?.focusMainContent();
+      void navigateToReaderNeighbor(nextId).then(() => {
+        shortcutShell?.focusMainContent();
+      });
+      return;
+    }
+    if (canLoadMoreNext) {
+      readerNavigationSeq += 1;
+      shortcutShell?.focusMainContent();
+      void handleLoadMoreNext();
+      return;
+    }
+    shortcutShell?.focusMainContent();
+  }
+
   function handleReaderShortcut(event: ShortcutKeyEvent): boolean {
     const speechAction = resolveReaderSpeechShortcut(event, {
       isReaderMode,
@@ -4983,6 +5003,35 @@
       return true;
     }
 
+    if (event.key === ' ' || event.key === 'Spacebar') {
+      if (lightboxOpen || isEmbeddedMode) return false;
+      if (
+        isInteractiveTarget(event.target) ||
+        (typeof document !== 'undefined' &&
+          isInteractiveTarget(document.activeElement))
+      ) {
+        return false;
+      }
+      const main = getMainScrollContainer();
+      if (!main) return false;
+
+      if (event.shiftKey) {
+        event.preventDefault();
+        pageReaderScrollContainer(main, 'up');
+        return true;
+      }
+
+      const result = pageReaderScrollContainer(main, 'down');
+      if (result.status === 'scrolled') {
+        event.preventDefault();
+        return true;
+      }
+
+      event.preventDefault();
+      advanceToNextReaderArticle();
+      return true;
+    }
+
     if (event.shiftKey) return false;
 
     const key = event.key;
@@ -4997,25 +5046,21 @@
       void returnToStream();
       return true;
     }
-    const destination = key === 'j' ? nextId : key === 'k' ? previousId : null;
-    if (destination) {
+    if (key === 'j') {
       event.preventDefault();
-      readerNavigationSeq += 1;
-      shortcutShell?.focusMainContent();
-      void navigateToReaderNeighbor(destination).then(() => {
+      advanceToNextReaderArticle();
+      return true;
+    }
+    if (key === 'k') {
+      event.preventDefault();
+      if (previousId) {
+        readerNavigationSeq += 1;
         shortcutShell?.focusMainContent();
-      });
-      return true;
-    }
-    if (key === 'j' && !nextId && canLoadMoreNext) {
-      event.preventDefault();
-      readerNavigationSeq += 1;
-      shortcutShell?.focusMainContent();
-      void handleLoadMoreNext();
-      return true;
-    }
-    if (key === 'j' || key === 'k') {
-      event.preventDefault();
+        void navigateToReaderNeighbor(previousId).then(() => {
+          shortcutShell?.focusMainContent();
+        });
+        return true;
+      }
       shortcutShell?.focusMainContent();
       return true;
     }
