@@ -656,4 +656,100 @@ const config :Workerd.Config = (
       'cross-origin',
     );
   });
+
+  it('forwards multiple upstream Link headers and HTTP 503 cf-mitigated challenge headers', async () => {
+    const linkHeaders = [
+      '</feed.xml>; rel="alternate"; type="application/rss+xml"; title="RSS"',
+      '</atom.xml>; rel="alternate"; type="application/atom+xml"; title="Atom"',
+    ];
+    upstreamHandler = (_req, res) => {
+      res.writeHead(200, {
+        'content-type': 'text/html; charset=utf-8',
+        link: linkHeaders,
+      });
+      res.end('<!doctype html><html><body>ok</body></html>');
+    };
+
+    const linkRes = await fetch(
+      `${workerdOrigin}/?url=${encodeURIComponent('https://8.8.8.8/blog')}`,
+    );
+    expect(linkRes.status).toBe(200);
+    expect(linkRes.headers.get('link')).toBe(linkHeaders.join(', '));
+    expect(linkRes.headers.get('x-proxy-error-code')).toBeNull();
+    expect(await linkRes.text()).toContain('ok');
+
+    upstreamHandler = (_req, res) => {
+      res.writeHead(503, {
+        'content-type': 'text/html; charset=utf-8',
+        'cf-mitigated': 'challenge',
+      });
+      res.end('<html><body>Just a moment...</body></html>');
+    };
+
+    const challengeRes = await fetch(
+      `${workerdOrigin}/?url=${encodeURIComponent('https://8.8.8.8/article')}`,
+    );
+    expect(challengeRes.status).toBe(503);
+    expect(challengeRes.headers.get('cf-mitigated')).toBe('challenge');
+    expect(challengeRes.headers.get('x-proxy-error-code')).toBeNull();
+    expect(challengeRes.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(await challengeRes.text()).toContain('Just a moment...');
+  });
+
+  it('allows passive raster /favicon.ico MIME types while still rejecting image/svg+xml', async () => {
+    const rasterIconTypes = [
+      'image/avif',
+      'image/gif',
+      'image/jpeg',
+      'image/png',
+      'image/vnd.microsoft.icon',
+      'image/webp',
+      'image/x-icon',
+    ];
+
+    for (const contentType of rasterIconTypes) {
+      upstreamRequests = [];
+      const payload = Buffer.from([0x00, 0x01, 0x02, 0x03]);
+      upstreamHandler = (_req, res) => {
+        res.writeHead(200, {
+          'content-type': contentType,
+          'content-length': String(payload.byteLength),
+        });
+        res.end(payload);
+      };
+
+      const res = await fetch(
+        `${workerdOrigin}/?url=${encodeURIComponent('https://8.8.8.8/favicon.ico')}`,
+      );
+      expect(res.status).toBe(200);
+      expect(res.headers.get('content-type')).toBe(contentType);
+      expect(res.headers.get('x-proxy-error-code')).toBeNull();
+      expect(res.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(res.headers.get('content-security-policy')).toBe(
+        "sandbox; default-src 'none'",
+      );
+      expect(Buffer.from(await res.arrayBuffer())).toEqual(payload);
+      expect(upstreamRequests).toHaveLength(1);
+      expect(upstreamRequests[0]?.url).toBe('/favicon.ico');
+    }
+
+    upstreamRequests = [];
+    upstreamHandler = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'image/svg+xml' });
+      res.end(
+        '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>',
+      );
+    };
+
+    const svgRes = await fetch(
+      `${workerdOrigin}/?url=${encodeURIComponent('https://8.8.8.8/favicon.ico')}`,
+    );
+    expect(svgRes.status).toBe(415);
+    expect(svgRes.headers.get('x-proxy-error-code')).toBe(
+      'unsupported_content_type',
+    );
+    expect(await svgRes.text()).toContain('Unsupported content type');
+    expect(upstreamRequests).toHaveLength(1);
+    expect(upstreamRequests[0]?.url).toBe('/favicon.ico');
+  });
 });
