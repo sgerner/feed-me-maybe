@@ -686,6 +686,158 @@ describe('GitLab platform discovery and stream labels', () => {
     expect(failedProbe).toEqual({ handled: false });
     expect(fetchMock).toHaveBeenCalledTimes(3);
   });
+
+  it('decodes GitLab branch segments once for Unicode /-/commits/, Unicode /-/tree/, and slash-separated branches, and handles malformed escapes without throwing', async () => {
+    vi.spyOn(dns, 'lookup').mockResolvedValue([
+      { address: '93.184.216.34', family: 4 },
+    ] as never);
+
+    const requestedUrls: string[] = [];
+    const fetchMock = vi.fn((input: string | URL | Request) => {
+      const target = getRequestTarget(input);
+      requestedUrls.push(target);
+      return Promise.resolve(
+        new Response(makeAtomFeed('GitLab Feed', target), {
+          status: 200,
+          headers: { 'content-type': 'application/atom+xml' },
+        }),
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const unicodeCommits = await tryDiscoverPlatformSource({
+      url: 'https://gitlab.com/org/app/-/commits/café',
+      discover: true,
+      overallDeadline: AbortSignal.timeout(10_000),
+      requestedUseProxy: false,
+      canFallbackToProxy: false,
+    });
+    expect(unicodeCommits.handled).toBe(true);
+    if (unicodeCommits.handled && unicodeCommits.ok) {
+      expect(
+        unicodeCommits.discoveredFeeds.map((f) => [
+          f.streamLabel,
+          f.url,
+          f.linkTitle,
+        ]),
+      ).toEqual([
+        [
+          'Commits',
+          'https://gitlab.com/org/app/-/commits/caf%C3%A9?format=atom',
+          'org/app (café) — Commits',
+        ],
+        [
+          'Releases',
+          'https://gitlab.com/org/app/-/releases.atom',
+          'org/app — Releases',
+        ],
+        [
+          'Tags',
+          'https://gitlab.com/org/app/-/tags?format=atom',
+          'org/app — Tags',
+        ],
+      ]);
+    }
+    expect(requestedUrls).toContain(
+      'https://gitlab.com/org/app/-/commits/caf%C3%A9?format=atom',
+    );
+    expect(requestedUrls.some((url) => url.includes('caf%25C3%25A9'))).toBe(
+      false,
+    );
+
+    requestedUrls.length = 0;
+
+    const unicodeTree = await tryDiscoverPlatformSource({
+      url: 'https://gitlab.com/org/app/-/tree/café',
+      discover: true,
+      overallDeadline: AbortSignal.timeout(10_000),
+      requestedUseProxy: false,
+      canFallbackToProxy: false,
+    });
+    expect(unicodeTree.handled).toBe(true);
+    if (unicodeTree.handled && unicodeTree.ok) {
+      expect(
+        unicodeTree.discoveredFeeds.map((f) => [
+          f.streamLabel,
+          f.url,
+          f.linkTitle,
+        ]),
+      ).toEqual([
+        [
+          'Releases',
+          'https://gitlab.com/org/app/-/releases.atom',
+          'org/app — Releases',
+        ],
+        [
+          'Commits',
+          'https://gitlab.com/org/app/-/commits/caf%C3%A9?format=atom',
+          'org/app (café) — Commits',
+        ],
+        [
+          'Tags',
+          'https://gitlab.com/org/app/-/tags?format=atom',
+          'org/app — Tags',
+        ],
+      ]);
+    }
+    expect(requestedUrls).toContain(
+      'https://gitlab.com/org/app/-/commits/caf%C3%A9?format=atom',
+    );
+    expect(requestedUrls.some((url) => url.includes('caf%25C3%25A9'))).toBe(
+      false,
+    );
+
+    requestedUrls.length = 0;
+
+    const slashBranch = await tryDiscoverPlatformSource({
+      url: 'https://gitlab.com/org/app/-/commits/feature/café',
+      discover: true,
+      overallDeadline: AbortSignal.timeout(10_000),
+      requestedUseProxy: false,
+      canFallbackToProxy: false,
+    });
+    expect(slashBranch.handled).toBe(true);
+    if (slashBranch.handled && slashBranch.ok) {
+      expect(
+        slashBranch.discoveredFeeds.map((f) => [
+          f.streamLabel,
+          f.url,
+          f.linkTitle,
+        ]),
+      ).toEqual([
+        [
+          'Commits',
+          'https://gitlab.com/org/app/-/commits/feature/caf%C3%A9?format=atom',
+          'org/app (feature/café) — Commits',
+        ],
+        [
+          'Releases',
+          'https://gitlab.com/org/app/-/releases.atom',
+          'org/app — Releases',
+        ],
+        [
+          'Tags',
+          'https://gitlab.com/org/app/-/tags?format=atom',
+          'org/app — Tags',
+        ],
+      ]);
+    }
+    expect(requestedUrls).toContain(
+      'https://gitlab.com/org/app/-/commits/feature/caf%C3%A9?format=atom',
+    );
+
+    requestedUrls.length = 0;
+
+    const malformedBranch = await tryDiscoverPlatformSource({
+      url: 'https://gitlab.com/org/app/-/commits/%E0%A4%A',
+      discover: true,
+      overallDeadline: AbortSignal.timeout(10_000),
+      requestedUseProxy: false,
+      canFallbackToProxy: false,
+    });
+    expect(malformedBranch).toEqual({ handled: false });
+    expect(requestedUrls).toEqual([]);
+  });
 });
 
 describe('Codeberg platform discovery and stream labels', () => {

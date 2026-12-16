@@ -1142,10 +1142,18 @@ function buildGitlabSpecs(parsed: URL): {
   const projectBase = `https://gitlab.com/${projectSegments.map(encodeURIComponent).join('/')}`;
   const projectSlug = projectSegments.join('/');
 
-  const branchSegments =
+  const rawBranchSegments =
     (subroute === 'commits' || subroute === 'tree') && afterDash.length > 1
       ? afterDash.slice(1)
       : [];
+  const branchSegments: string[] = [];
+  for (const segment of rawBranchSegments) {
+    const decoded = safeDecodePathSegment(segment);
+    if (!decoded || decoded === '.' || decoded === '..') {
+      return null;
+    }
+    branchSegments.push(decoded);
+  }
   const encodedBranch = branchSegments.map(encodeURIComponent).join('/');
   const branchLabel = branchSegments.join('/');
 
