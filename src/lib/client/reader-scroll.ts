@@ -427,6 +427,69 @@ export function scrollElementTo(
   }
 }
 
+export const READER_PAGE_SCROLL_RATIO = 0.85;
+export const READER_SCROLL_BOTTOM_TOLERANCE_PX = 2;
+
+export type ReaderPageScrollDirection = 'down' | 'up';
+
+export type ReaderPageScrollResult =
+  | { status: 'scrolled'; targetTop: number }
+  | { status: 'at-bottom'; targetTop: number }
+  | { status: 'at-top'; targetTop: number };
+
+export type ScrollMetricsLike = Pick<
+  HTMLElement,
+  'scrollTop' | 'scrollHeight' | 'clientHeight'
+>;
+
+export function computeReaderPageScrollTarget(
+  metrics: ScrollMetricsLike,
+  direction: ReaderPageScrollDirection,
+): ReaderPageScrollResult {
+  const clientHeight = Math.max(0, metrics.clientHeight);
+  const scrollHeight = Math.max(0, metrics.scrollHeight);
+  const maxScrollTop = Math.max(0, scrollHeight - clientHeight);
+  const currentTop = Math.max(0, metrics.scrollTop);
+  const step = Math.max(1, Math.round(clientHeight * READER_PAGE_SCROLL_RATIO));
+
+  if (direction === 'down') {
+    if (
+      maxScrollTop <= READER_SCROLL_BOTTOM_TOLERANCE_PX ||
+      currentTop >= maxScrollTop - READER_SCROLL_BOTTOM_TOLERANCE_PX
+    ) {
+      return { status: 'at-bottom', targetTop: maxScrollTop };
+    }
+    return {
+      status: 'scrolled',
+      targetTop: Math.min(maxScrollTop, currentTop + step),
+    };
+  }
+
+  if (currentTop <= 0) {
+    return { status: 'at-top', targetTop: 0 };
+  }
+  return {
+    status: 'scrolled',
+    targetTop: Math.max(0, currentTop - step),
+  };
+}
+
+export function pageReaderScrollContainer(
+  container: HTMLElement,
+  direction: ReaderPageScrollDirection,
+  options: {
+    behavior?: ScrollBehavior;
+    win?: Pick<Window, 'matchMedia'>;
+  } = {},
+): ReaderPageScrollResult {
+  const result = computeReaderPageScrollTarget(container, direction);
+  if (result.status === 'scrolled') {
+    const behavior = options.behavior ?? getReaderScrollBehavior(options.win);
+    scrollElementTo(container, result.targetTop, behavior);
+  }
+  return result;
+}
+
 export type ScrollIntoContainerOptions = {
   behavior?: ScrollBehavior;
   fallbackBlock?: ScrollLogicalPosition;

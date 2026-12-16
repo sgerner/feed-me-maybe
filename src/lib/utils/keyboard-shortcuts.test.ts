@@ -15,6 +15,7 @@ import {
   getSingleKeyShortcutsEnabled,
   hasShortcutModifiers,
   isEditableTarget,
+  isInteractiveTarget,
   isModalTargetOrOpen,
   isQuickJumpShortcut,
   setSingleKeyShortcutsEnabled,
@@ -143,6 +144,58 @@ describe('keyboard-shortcuts utilities', () => {
         }),
       ).toBe(true);
       expect(isEditableTarget({ tagName: 'A' })).toBe(false);
+    });
+
+    it('detects interactive controls and ARIA widget roles while allowing paging on #main-content and body', () => {
+      expect(isInteractiveTarget({ tagName: 'BUTTON' })).toBe(true);
+      expect(isInteractiveTarget({ tagName: 'a' })).toBe(true);
+      expect(isInteractiveTarget({ tagName: 'SUMMARY' })).toBe(true);
+      expect(isInteractiveTarget({ tagName: 'AUDIO' })).toBe(true);
+      expect(isInteractiveTarget({ tagName: 'VIDEO' })).toBe(true);
+
+      for (const role of [
+        'button',
+        'link',
+        'tab',
+        'checkbox',
+        'switch',
+        'menuitem',
+        'radio',
+        'slider',
+      ]) {
+        expect(
+          isInteractiveTarget({
+            tagName: 'DIV',
+            getAttribute: (attr: string) => (attr === 'role' ? role : null),
+          }),
+        ).toBe(true);
+      }
+
+      // Descendant inside an interactive ancestor is also detected via closest()
+      expect(
+        isInteractiveTarget({
+          tagName: 'SPAN',
+          closest: (selector: string) =>
+            selector.includes('button') ? { tagName: 'BUTTON' } : null,
+        }),
+      ).toBe(true);
+
+      // Reader containers and plain prose targets allow Spacebar paging
+      expect(
+        isInteractiveTarget({
+          tagName: 'MAIN',
+          getAttribute: (attr: string) =>
+            attr === 'id' ? 'main-content' : null,
+          closest: () => null,
+        }),
+      ).toBe(false);
+      expect(
+        isInteractiveTarget({ tagName: 'BODY', closest: () => null }),
+      ).toBe(false);
+      expect(isInteractiveTarget({ tagName: 'P', closest: () => null })).toBe(
+        false,
+      );
+      expect(isInteractiveTarget(null)).toBe(false);
     });
 
     it('blocks shortcuts when activeElement is editable even if event.target is body', () => {
