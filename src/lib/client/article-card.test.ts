@@ -853,6 +853,76 @@ describe('resolveOverflowMenuPlacement and resolveOverflowMenuLayout', () => {
     ).toBe(MIN_OVERFLOW_MENU_MAX_HEIGHT_PX);
   });
 
+  it('accounts for combined 100px mobile chrome (.mobile-core-nav + .mobile-status-strip) and tight landscape fallback', () => {
+    // Portrait mobile with visible .mobile-status-strip (64px nav + 36px strip = 100px):
+    // mid-lower trigger opens upward above the status strip when top clearance fits.
+    expect(
+      resolveOverflowMenuLayout({
+        triggerTop: 220,
+        triggerBottom: 264,
+        menuHeight: 154,
+        containerTop: 0,
+        containerBottom: 667,
+        viewportHeight: 667,
+        mobileNavHeight: 100,
+      }),
+    ).toEqual({
+      placement: 'up',
+      maxHeight: 212,
+    });
+
+    // Near-top trigger flips downward within unobstructed clearance above the 100px chrome.
+    expect(
+      resolveOverflowMenuLayout({
+        triggerTop: 120,
+        triggerBottom: 164,
+        menuHeight: 154,
+        containerTop: 0,
+        containerBottom: 667,
+        viewportHeight: 667,
+        mobileNavHeight: 100,
+      }),
+    ).toEqual({
+      placement: 'down',
+      maxHeight: 495,
+    });
+
+    // Tight 667x375 landscape with visible .mobile-status-strip (100px chrome):
+    // unobstructed clearance is tight, so it falls back to downward over both
+    // bars (open card z-index 38 > .mobile-status-strip 35 > .mobile-core-nav 30).
+    expect(
+      resolveOverflowMenuLayout({
+        triggerTop: 148,
+        triggerBottom: 192,
+        menuHeight: 154,
+        containerTop: 0,
+        containerBottom: 375,
+        viewportHeight: 375,
+        mobileNavHeight: 100,
+      }),
+    ).toEqual({
+      placement: 'down',
+      maxHeight: 175,
+    });
+
+    // Tight 640x320 landscape with 100px chrome where neither top nor full bottom
+    // fits 154px + gap: tight-container fallback picks the larger full-bottom clearance.
+    expect(
+      resolveOverflowMenuLayout({
+        triggerTop: 120,
+        triggerBottom: 164,
+        menuHeight: 154,
+        containerTop: 0,
+        containerBottom: 320,
+        viewportHeight: 320,
+        mobileNavHeight: 100,
+      }),
+    ).toEqual({
+      placement: 'down',
+      maxHeight: 148,
+    });
+  });
+
   it('accounts for the Open in reader menu item in fallbackMenuHeight and resolveOverflowMenuLayout', () => {
     expect(
       getOverflowFallbackMenuHeight({

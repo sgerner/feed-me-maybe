@@ -568,9 +568,11 @@ export function getOverflowFallbackMenuHeight(
 /**
  * Computes whether an article card overflow menu should open upward
  * (`bottom-full`) or flip downward (`top-full`) based on `#main-content`
- * clipping bounds and fixed `.mobile-core-nav` bottom clearance, falling back
- * to full `<main>` bounds when unobstructed clearances are tight since open
- * card wrappers (`z-index: 35`) stack above `.mobile-core-nav` (`z-index: 30`).
+ * clipping bounds and fixed bottom mobile chrome (`.mobile-core-nav` and
+ * `.mobile-status-strip`) clearance, falling back to full `<main>` bounds when
+ * unobstructed clearances are tight since open card wrappers (`z-index: 38`)
+ * stack above both `.mobile-core-nav` (`z-index: 30`) and
+ * `.mobile-status-strip` (`z-index: 35`).
  */
 export function resolveOverflowMenuPlacement(
   metrics: OverflowMenuPlacementMetrics,
