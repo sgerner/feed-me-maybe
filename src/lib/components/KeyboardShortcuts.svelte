@@ -116,6 +116,8 @@
       { key: ']', description: 'Toggle focus mode (hide sidebar)' },
       ...(!isEmbeddedReaderMode
         ? [
+            { key: 'Space', description: 'Page down or go to next article' },
+            { key: 'Shift+Space', description: 'Page up in article' },
             {
               key: 'd',
               description:

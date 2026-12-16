@@ -14,6 +14,7 @@ import { extractArticleHeadings } from '#lib/utils/format.ts';
 import {
   computeActiveHeadingId,
   computeCollapsedOutlineScrollTop,
+  computeReaderPageScrollTarget,
   computeReturnTargetScrollTop,
   computeSpeechComfortBottomLimit,
   createReadingProgressCache,
@@ -31,6 +32,9 @@ import {
   isUnmodifiedPrimaryClick,
   MAX_READING_PROGRESS_ENTRIES,
   openClosedDetailsAncestors,
+  pageReaderScrollContainer,
+  READER_PAGE_SCROLL_RATIO,
+  READER_SCROLL_BOTTOM_TOLERANCE_PX,
   READING_PROGRESS_DEBOUNCE_MS,
   READING_PROGRESS_STORAGE_KEY,
   resolveClickTargetElement,
@@ -1114,5 +1118,143 @@ describe('outline heading filtering, cached heading sync, and collapsed outline 
       { id: 'h2', opts: { preventScroll: true } },
       { id: 'h1', opts: { preventScroll: true } },
     ]);
+  });
+});
+
+describe('reader spacebar paging helper', () => {
+  it('computes 85% viewport steps, clamps to bounds, and respects minimum 1px step', () => {
+    expect(READER_PAGE_SCROLL_RATIO).toBe(0.85);
+    expect(READER_SCROLL_BOTTOM_TOLERANCE_PX).toBe(2);
+
+    // Page down from top: 85% of 600 = 510
+    expect(
+      computeReaderPageScrollTarget(
+        { scrollTop: 0, scrollHeight: 2000, clientHeight: 600 },
+        'down',
+      ),
+    ).toEqual({ status: 'scrolled', targetTop: 510 });
+
+    // Page down near bottom clamps to maxScrollTop (1400)
+    expect(
+      computeReaderPageScrollTarget(
+        { scrollTop: 1100, scrollHeight: 2000, clientHeight: 600 },
+        'down',
+      ),
+    ).toEqual({ status: 'scrolled', targetTop: 1400 });
+
+    // Page up from mid-article: 1100 - 510 = 590
+    expect(
+      computeReaderPageScrollTarget(
+        { scrollTop: 1100, scrollHeight: 2000, clientHeight: 600 },
+        'up',
+      ),
+    ).toEqual({ status: 'scrolled', targetTop: 590 });
+
+    // Page up near top clamps to 0
+    expect(
+      computeReaderPageScrollTarget(
+        { scrollTop: 200, scrollHeight: 2000, clientHeight: 600 },
+        'up',
+      ),
+    ).toEqual({ status: 'scrolled', targetTop: 0 });
+
+    // Page up at top returns at-top
+    expect(
+      computeReaderPageScrollTarget(
+        { scrollTop: 0, scrollHeight: 2000, clientHeight: 600 },
+        'up',
+      ),
+    ).toEqual({ status: 'at-top', targetTop: 0 });
+
+    // Tiny viewport enforces minimum 1px step
+    expect(
+      computeReaderPageScrollTarget(
+        { scrollTop: 0, scrollHeight: 10, clientHeight: 0 },
+        'down',
+      ),
+    ).toEqual({ status: 'scrolled', targetTop: 1 });
+  });
+
+  it('detects bottom within 2px tolerance and treats short articles (maxScrollTop <= 2) as at-bottom', () => {
+    // Exactly at maxScrollTop - 2
+    expect(
+      computeReaderPageScrollTarget(
+        { scrollTop: 1398, scrollHeight: 2000, clientHeight: 600 },
+        'down',
+      ),
+    ).toEqual({ status: 'at-bottom', targetTop: 1400 });
+
+    // Just before tolerance (maxScrollTop - 3) still scrolls
+    expect(
+      computeReaderPageScrollTarget(
+        { scrollTop: 1397, scrollHeight: 2000, clientHeight: 600 },
+        'down',
+      ),
+    ).toEqual({ status: 'scrolled', targetTop: 1400 });
+
+    // Short articles where maxScrollTop <= 2 are immediately at-bottom
+    expect(
+      computeReaderPageScrollTarget(
+        { scrollTop: 0, scrollHeight: 600, clientHeight: 600 },
+        'down',
+      ),
+    ).toEqual({ status: 'at-bottom', targetTop: 0 });
+    expect(
+      computeReaderPageScrollTarget(
+        { scrollTop: 0, scrollHeight: 602, clientHeight: 600 },
+        'down',
+      ),
+    ).toEqual({ status: 'at-bottom', targetTop: 2 });
+  });
+
+  it('executes container scrolling with smooth or reduced-motion auto behavior and skips scrollTo at boundaries', () => {
+    const scrollCalls: Array<{ top: number; behavior: ScrollBehavior }> = [];
+    const container = {
+      scrollTop: 0,
+      scrollHeight: 2000,
+      clientHeight: 600,
+      scrollTo(opts: ScrollToOptions) {
+        scrollCalls.push({
+          top: opts.top ?? 0,
+          behavior: opts.behavior ?? 'auto',
+        });
+        container.scrollTop = opts.top ?? 0;
+      },
+    } as unknown as HTMLElement;
+
+    const standardWin = {
+      matchMedia: () => ({ matches: false }) as MediaQueryList,
+    };
+    const reducedWin = {
+      matchMedia: () => ({ matches: true }) as MediaQueryList,
+    };
+
+    expect(
+      pageReaderScrollContainer(container, 'down', { win: standardWin }),
+    ).toEqual({ status: 'scrolled', targetTop: 510 });
+    expect(scrollCalls).toEqual([{ top: 510, behavior: 'smooth' }]);
+
+    expect(
+      pageReaderScrollContainer(container, 'down', { win: reducedWin }),
+    ).toEqual({ status: 'scrolled', targetTop: 1020 });
+    expect(scrollCalls).toEqual([
+      { top: 510, behavior: 'smooth' },
+      { top: 1020, behavior: 'auto' },
+    ]);
+
+    // Move to bottom and verify at-bottom does not call scrollTo
+    container.scrollTop = 1400;
+    scrollCalls.length = 0;
+    expect(
+      pageReaderScrollContainer(container, 'down', { win: standardWin }),
+    ).toEqual({ status: 'at-bottom', targetTop: 1400 });
+    expect(scrollCalls).toEqual([]);
+
+    // Move to top and verify at-top does not call scrollTo
+    container.scrollTop = 0;
+    expect(
+      pageReaderScrollContainer(container, 'up', { win: standardWin }),
+    ).toEqual({ status: 'at-top', targetTop: 0 });
+    expect(scrollCalls).toEqual([]);
   });
 });

@@ -373,6 +373,8 @@ describe('Reader mode switches WCAG 2.5.3 label-in-name across open modes', () =
       props: { open: true, reader: true, readerMode: 'app' },
     }).body;
     expect(appHelp).toContain('Open original source in new tab');
+    expect(appHelp).toContain('Page down or go to next article');
+    expect(appHelp).toContain('Page up in article');
     expect(appHelp).toContain('Fetch or refresh full article text');
     expect(appHelp).toContain('Toggle table of contents');
     expect(appHelp).toContain('Listen, pause, or resume speech');
@@ -385,6 +387,8 @@ describe('Reader mode switches WCAG 2.5.3 label-in-name across open modes', () =
       },
     }).body;
     expect(archiveHelp).toContain('Open archived source in new tab');
+    expect(archiveHelp).toContain('Page down or go to next article');
+    expect(archiveHelp).toContain('Page up in article');
     expect(archiveHelp).toContain('Fetch or refresh archived snapshot');
     expect(archiveHelp).toContain('Toggle table of contents');
     expect(archiveHelp).toContain('Listen, pause, or resume speech');
@@ -398,6 +402,8 @@ describe('Reader mode switches WCAG 2.5.3 label-in-name across open modes', () =
         },
       }).body;
       expect(embeddedHelp).toContain('Open original source in new tab');
+      expect(embeddedHelp).not.toContain('Page down or go to next article');
+      expect(embeddedHelp).not.toContain('Page up in article');
       expect(embeddedHelp).not.toContain('Fetch or refresh');
       expect(embeddedHelp).not.toContain('Toggle table of contents');
       expect(embeddedHelp).not.toContain('Listen, pause, or resume speech');
