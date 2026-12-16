@@ -7723,6 +7723,389 @@ describe('offline PWA contract', () => {
         expect.objectContaining({ ratio: 0.65 }),
       );
     });
+
+    it('syncs reader action bar labels on 95% scroll auto-read and rolls back labels and autoMarkedRead on failed or rejected scroll writes', async () => {
+      let currentScrollY = 0;
+      let nextWriteError: Error | null = null;
+      const env = await bootOfflinePage({
+        pathname: '/articles/scroll-sync-1',
+        onLine: false,
+        scope: 'alice',
+        withServiceWorker: false,
+        windowExtras: {
+          innerHeight: 1000,
+          get scrollY() {
+            return currentScrollY;
+          },
+          set scrollY(v: number) {
+            currentScrollY = v;
+          },
+          scrollTo: (arg1: number | { top?: number }, arg2?: number) => {
+            currentScrollY =
+              typeof arg1 === 'object' && arg1 !== null
+                ? Number(arg1.top ?? 0)
+                : Number(arg2 ?? arg1 ?? 0);
+          },
+          removeEventListener: () => undefined,
+        },
+        articles: [
+          {
+            id: 'scroll-sync-1',
+            title: 'Saved Scroll Sync Story',
+            content: '<p>Long saved story body</p>',
+            saved: true,
+            read: false,
+            read_at: null,
+            history_cached: false,
+            hidden: false,
+          },
+        ],
+        onTransaction: (_storeNames, mode) => {
+          if (mode !== 'readwrite') return;
+          if (nextWriteError) {
+            const err = nextWriteError;
+            nextWriteError = null;
+            return { error: err };
+          }
+        },
+      });
+
+      Object.defineProperty(env.fakeWindow, 'scrollY', {
+        configurable: true,
+        get: () => currentScrollY,
+        set: (v: number) => {
+          currentScrollY = v;
+        },
+      });
+      Object.defineProperty(env.document.documentElement, 'scrollHeight', {
+        configurable: true,
+        get: () => 2000,
+      });
+
+      const readBtn = env.document.querySelector(
+        'button[data-action="read"]',
+      ) as HTMLButtonElement;
+      expect(readBtn).not.toBeNull();
+      // Initial open marked the article read; mark unread to test 95% scroll auto-read.
+      expect(readBtn.textContent).toBe('Mark unread');
+      readBtn.click();
+      await env.flush();
+      expect(readBtn.textContent).toBe('Mark read');
+
+      // 1. Successful 95% scroll auto-read updates label immediately and next click queues 'unread'
+      currentScrollY = 960;
+      env.fakeWindow.dispatch('scroll');
+      expect(readBtn.textContent).toBe('Mark unread');
+      await env.flush();
+      expect(readBtn.textContent).toBe('Mark unread');
+      expect(
+        Array.from(env.outboxStore.values()).filter(
+          (item) => item.articleId === 'scroll-sync-1' && item.type === 'read',
+        ),
+      ).toHaveLength(1);
+
+      readBtn.click();
+      await env.flush();
+      expect(readBtn.textContent).toBe('Mark read');
+      expect(
+        Array.from(env.outboxStore.values()).some(
+          (item) =>
+            item.articleId === 'scroll-sync-1' && item.type === 'unread',
+        ),
+      ).toBe(true);
+
+      // 2. Rejected scroll write rolls back article fields, label, and autoMarkedRead so a retry succeeds
+      nextWriteError = new Error('IDB scroll read failure');
+      currentScrollY = 965;
+      env.fakeWindow.dispatch('scroll');
+      expect(readBtn.textContent).toBe('Mark unread');
+      await env.flush();
+      expect(readBtn.textContent).toBe('Mark read');
+      expect(
+        Array.from(env.outboxStore.values()).some(
+          (item) => item.articleId === 'scroll-sync-1' && item.type === 'read',
+        ),
+      ).toBe(false);
+
+      // Because autoMarkedRead was reset, scrolling past 95% again retries and succeeds
+      currentScrollY = 975;
+      env.fakeWindow.dispatch('scroll');
+      await env.flush();
+      expect(readBtn.textContent).toBe('Mark unread');
+      expect(
+        Array.from(env.outboxStore.values()).some(
+          (item) => item.articleId === 'scroll-sync-1' && item.type === 'read',
+        ),
+      ).toBe(true);
+
+      // 3. !queued scroll write (scope mismatch) rolls back label and keeps next click aligned
+      readBtn.click();
+      await env.flush();
+      expect(readBtn.textContent).toBe('Mark read');
+
+      env.metaStore.set('active-scope', {
+        key: 'active-scope',
+        value: 'other-user',
+      });
+      currentScrollY = 985;
+      env.fakeWindow.dispatch('scroll');
+      expect(readBtn.textContent).toBe('Mark unread');
+      await env.flush();
+      expect(readBtn.textContent).toBe('Mark read');
+
+      // Restore scope and verify clicking 'Mark read' queues 'read' (not inverted to 'unread')
+      env.metaStore.set('active-scope', {
+        key: 'active-scope',
+        value: 'alice',
+      });
+      readBtn.click();
+      await env.flush();
+      expect(readBtn.textContent).toBe('Mark unread');
+      expect(
+        Array.from(env.outboxStore.values()).some(
+          (item) => item.articleId === 'scroll-sync-1' && item.type === 'read',
+        ),
+      ).toBe(true);
+    });
+
+    it('syncs reader action bar labels and autoMarkedRead on failed or rejected open rollback and skips detached action bars', async () => {
+      // 1. Rejected open write reverts article state, readBtn label, and autoMarkedRead
+      let currentScrollY = 0;
+      let failFirstOpen = true;
+      const rejectedEnv = await bootOfflinePage({
+        pathname: '/articles/open-reject-1',
+        onLine: false,
+        scope: 'alice',
+        withServiceWorker: false,
+        windowExtras: {
+          innerHeight: 1000,
+          get scrollY() {
+            return currentScrollY;
+          },
+          set scrollY(v: number) {
+            currentScrollY = v;
+          },
+          scrollTo: (arg1: number | { top?: number }, arg2?: number) => {
+            currentScrollY =
+              typeof arg1 === 'object' && arg1 !== null
+                ? Number(arg1.top ?? 0)
+                : Number(arg2 ?? arg1 ?? 0);
+          },
+          removeEventListener: () => undefined,
+        },
+        articles: [
+          {
+            id: 'open-reject-1',
+            title: 'Rejected Open Story',
+            content: '<p>Saved story body</p>',
+            saved: true,
+            read: false,
+            read_at: null,
+            history_cached: false,
+            hidden: false,
+          },
+        ],
+        onTransaction: (_storeNames, mode) => {
+          if (mode === 'readwrite' && failFirstOpen) {
+            failFirstOpen = false;
+            return { error: new Error('IDB open failure') };
+          }
+        },
+      });
+
+      Object.defineProperty(rejectedEnv.fakeWindow, 'scrollY', {
+        configurable: true,
+        get: () => currentScrollY,
+        set: (v: number) => {
+          currentScrollY = v;
+        },
+      });
+      Object.defineProperty(
+        rejectedEnv.document.documentElement,
+        'scrollHeight',
+        {
+          configurable: true,
+          get: () => 2000,
+        },
+      );
+
+      const rejectedReadBtn = rejectedEnv.document.querySelector(
+        'button[data-action="read"]',
+      ) as HTMLButtonElement;
+      expect(rejectedReadBtn).not.toBeNull();
+      expect(rejectedReadBtn.textContent).toBe('Mark read');
+      expect(Array.from(rejectedEnv.outboxStore.values())).toEqual([]);
+
+      // Because autoMarkedRead was reset to false on rollback, 95% scroll auto-read works
+      currentScrollY = 960;
+      rejectedEnv.fakeWindow.dispatch('scroll');
+      await rejectedEnv.flush();
+      expect(rejectedReadBtn.textContent).toBe('Mark unread');
+      expect(
+        Array.from(rejectedEnv.outboxStore.values()).some(
+          (item) => item.articleId === 'open-reject-1' && item.type === 'read',
+        ),
+      ).toBe(true);
+
+      // 2. !queued open rollback via scope mismatch and detached action bar guard across neighbor navigation
+      const sessionMap = new Map<string, string>();
+      sessionMap.set(
+        'feed-me-maybe:reader-queue',
+        JSON.stringify({ ids: ['open-nav-1', 'open-nav-2'] }),
+      );
+      const makeStore = (map: Map<string, string>) => ({
+        get length() {
+          return map.size;
+        },
+        clear: () => map.clear(),
+        getItem: (k: string) => map.get(k) ?? null,
+        key: (i: number) => Array.from(map.keys())[i] ?? null,
+        removeItem: (k: string) => {
+          map.delete(k);
+        },
+        setItem: (k: string, v: string) => {
+          map.set(k, String(v));
+        },
+      });
+      const synth = {
+        paused: false,
+        getVoices: () => [],
+        cancel: vi.fn(),
+        pause: vi.fn(),
+        resume: vi.fn(),
+        speak: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      };
+      class MockUtterance {
+        text: string;
+        rate = 1;
+        lang = '';
+        voice: unknown = null;
+        onend: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        constructor(text = '') {
+          this.text = text;
+        }
+      }
+      const mediaActions = new Map<string, (() => void) | null>();
+      const mediaSession = {
+        metadata: null as unknown,
+        playbackState: 'none',
+        setActionHandler: (action: string, handler: (() => void) | null) => {
+          mediaActions.set(action, handler);
+        },
+      };
+      class MockMediaMetadata {
+        title: string;
+        artist: string;
+        album: string;
+        artwork: unknown[];
+        constructor(init: Record<string, unknown>) {
+          this.title = String(init.title ?? '');
+          this.artist = String(init.artist ?? '');
+          this.album = String(init.album ?? '');
+          this.artwork = Array.isArray(init.artwork) ? init.artwork : [];
+        }
+      }
+
+      let holdFirstOpen = true;
+      const openHoldState: { release: (() => void) | null } = { release: null };
+      const navEnv = await bootOfflinePage({
+        pathname: '/articles/open-nav-1',
+        onLine: false,
+        scope: 'alice',
+        withServiceWorker: false,
+        navigatorExtras: {
+          language: 'en-US',
+          mediaSession,
+        },
+        windowExtras: {
+          localStorage: makeStore(new Map<string, string>()),
+          sessionStorage: makeStore(sessionMap),
+          speechSynthesis: synth,
+          SpeechSynthesisUtterance: MockUtterance,
+          MediaMetadata: MockMediaMetadata,
+        },
+        articles: [
+          {
+            id: 'open-nav-1',
+            title: 'First Nav Story',
+            content: '<p>First story body</p>',
+            saved: false,
+            read: false,
+            hidden: false,
+          },
+          {
+            id: 'open-nav-2',
+            title: 'Second Nav Story',
+            content: '<p>Second story body</p>',
+            saved: true,
+            read: false,
+            hidden: false,
+          },
+        ],
+        onTransaction: (_storeNames, mode) => {
+          if (mode === 'readwrite' && holdFirstOpen) {
+            holdFirstOpen = false;
+            return {
+              hold: new Promise<void>((resolve) => {
+                openHoldState.release = resolve;
+              }),
+              error: new Error('Delayed open failure'),
+            };
+          }
+        },
+      });
+
+      const detachedReadBtn = navEnv.document.querySelector(
+        'button[data-action="read"]',
+      ) as HTMLButtonElement;
+      expect(detachedReadBtn).not.toBeNull();
+      expect(detachedReadBtn.textContent).toBe('Mark unread');
+
+      const listenBtn = navEnv.results.querySelector(
+        '[data-offline-speech-toggle]',
+      ) as HTMLButtonElement;
+      expect(listenBtn).not.toBeNull();
+      listenBtn.click();
+      expect(mediaActions.get('nexttrack')).toBeTypeOf('function');
+
+      // Cause !queued on open-nav-2 via scope mismatch, then navigate before open-nav-1 settles
+      navEnv.metaStore.set('active-scope', {
+        key: 'active-scope',
+        value: 'other-user',
+      });
+      mediaActions.get('nexttrack')?.();
+
+      const activeReadBtn = navEnv.document.querySelector(
+        'button[data-action="read"]',
+      ) as HTMLButtonElement;
+      expect(activeReadBtn).not.toBeNull();
+      expect(activeReadBtn).not.toBe(detachedReadBtn);
+      expect(activeReadBtn.textContent).toBe('Mark unread');
+
+      // Release the delayed failing open for open-nav-1 (unblocking open-nav-2's !queued write)
+      openHoldState.release?.();
+      await navEnv.flush();
+      // Detached open-nav-1 button is NOT mutated; active open-nav-2 button reverts to 'Mark read'
+      expect(detachedReadBtn.textContent).toBe('Mark unread');
+      expect(activeReadBtn.textContent).toBe('Mark read');
+
+      // Restore scope and verify clicking activeReadBtn queues 'read' (aligned with 'Mark read')
+      navEnv.metaStore.set('active-scope', {
+        key: 'active-scope',
+        value: 'alice',
+      });
+      activeReadBtn.click();
+      await navEnv.flush();
+      expect(activeReadBtn.textContent).toBe('Mark unread');
+      expect(
+        Array.from(navEnv.outboxStore.values()).some(
+          (item) => item.articleId === 'open-nav-2' && item.type === 'read',
+        ),
+      ).toBe(true);
+    });
   });
 
   describe('post-login service worker registration and immutable chunk pruning', () => {
