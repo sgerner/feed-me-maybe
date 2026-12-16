@@ -2712,4 +2712,194 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
     expect(card.textContent).toContain('54%');
     expect(card.textContent).toContain('Architecture');
   });
+
+  it('applies z-[38] on open card wrappers and measures visible .mobile-status-strip bottom clearance', async () => {
+    const prevInnerWidth = env.window.innerWidth;
+    const prevInnerHeight = env.window.innerHeight;
+    Object.defineProperty(env.window, 'innerWidth', {
+      value: 390,
+      configurable: true,
+    });
+    Object.defineProperty(env.window, 'innerHeight', {
+      value: 400,
+      configurable: true,
+    });
+
+    const mainEl = env.document.createElement('main');
+    mainEl.id = 'main-content';
+    mainEl.getBoundingClientRect = () =>
+      ({
+        top: 0,
+        bottom: 400,
+        left: 0,
+        right: 390,
+        width: 390,
+        height: 400,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    const mountTarget = env.document.createElement('div');
+    mainEl.appendChild(mountTarget);
+
+    const mobileNav = env.document.createElement('nav');
+    mobileNav.className = 'mobile-core-nav';
+    mobileNav.getBoundingClientRect = () =>
+      ({
+        top: 336,
+        bottom: 400,
+        left: 0,
+        right: 390,
+        width: 390,
+        height: 64,
+        x: 0,
+        y: 336,
+        toJSON: () => ({}),
+      }) as DOMRect;
+
+    const statusStrip = env.document.createElement('div');
+    statusStrip.className = 'mobile-status-strip';
+    // Start hidden (zero dimensions) so measureMobileNavHeight skips it.
+    statusStrip.getBoundingClientRect = () =>
+      ({
+        top: 0,
+        bottom: 0,
+        left: 0,
+        right: 0,
+        width: 0,
+        height: 0,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      }) as DOMRect;
+
+    env.document.body.appendChild(mainEl);
+    env.document.body.appendChild(statusStrip);
+    env.document.body.appendChild(mobileNav);
+
+    try {
+      mounted = mount(ArticleList, {
+        target: mountTarget,
+        props: {
+          articles: [
+            {
+              id: 'mobile-strip-1',
+              feed_id: 'feed-1',
+              feed_title: 'Mobile Feed',
+              title: 'Mobile Overflow Card',
+              url: 'https://publisher.example.com/mobile-strip-1',
+              read: false,
+              saved: false,
+              hidden: false,
+            },
+          ],
+          showInfiniteScroll: false,
+        },
+      });
+      flushSync();
+
+      const wrapper = mountTarget.querySelector(
+        '.article-card-wrapper',
+      ) as HTMLElement;
+      const details = mountTarget.querySelector(
+        '#article-mobile-strip-1 [data-article-overflow]',
+      ) as HTMLDetailsElement;
+      const summary = details.querySelector('summary') as HTMLElement;
+      const menu = details.querySelector(
+        '[data-article-overflow-menu]',
+      ) as HTMLElement;
+
+      expect(wrapper).not.toBeNull();
+      expect(wrapper.classList.contains('z-[38]')).toBe(false);
+      expect(wrapper.classList.contains('z-[35]')).toBe(false);
+
+      summary.getBoundingClientRect = () =>
+        ({
+          top: 154,
+          bottom: 240,
+          left: 330,
+          right: 374,
+          width: 44,
+          height: 86,
+          x: 330,
+          y: 154,
+          toJSON: () => ({}),
+        }) as DOMRect;
+      Object.defineProperties(menu, {
+        scrollHeight: { value: 154, configurable: true },
+        offsetHeight: { value: 154, configurable: true },
+        clientHeight: { value: 154, configurable: true },
+      });
+      menu.getBoundingClientRect = () =>
+        ({
+          top: 0,
+          bottom: 154,
+          left: 0,
+          right: 224,
+          width: 224,
+          height: 154,
+          x: 0,
+          y: 0,
+          toJSON: () => ({}),
+        }) as DOMRect;
+
+      // With only .mobile-core-nav (64px) visible and hidden .mobile-status-strip (0x0),
+      // unobstructedBottom = 336 >= 2 * (154 + 8) = 324 (non-tight), so upward wins.
+      details.open = true;
+      details.dispatchEvent(new env.window.Event('toggle'));
+      flushSync();
+      await tick();
+
+      expect(wrapper.classList.contains('z-[38]')).toBe(true);
+      expect(wrapper.classList.contains('z-[35]')).toBe(false);
+      expect(menu.classList.contains('bottom-full')).toBe(true);
+      expect(menu.classList.contains('top-full')).toBe(false);
+
+      // Closing clears z-[38].
+      details.open = false;
+      details.dispatchEvent(new env.window.Event('toggle'));
+      flushSync();
+      await tick();
+
+      expect(wrapper.classList.contains('z-[38]')).toBe(false);
+
+      // Now make .mobile-status-strip visible (36px above the 64px nav => 100px total chrome).
+      // unobstructedBottom drops to 300 < 324 (tight container), flipping placement downward
+      // where z-[38] stacks above .mobile-status-strip (z-index: 35).
+      statusStrip.getBoundingClientRect = () =>
+        ({
+          top: 300,
+          bottom: 336,
+          left: 0,
+          right: 390,
+          width: 390,
+          height: 36,
+          x: 0,
+          y: 300,
+          toJSON: () => ({}),
+        }) as DOMRect;
+
+      details.open = true;
+      details.dispatchEvent(new env.window.Event('toggle'));
+      flushSync();
+      await tick();
+
+      expect(wrapper.classList.contains('z-[38]')).toBe(true);
+      expect(wrapper.classList.contains('z-[35]')).toBe(false);
+      expect(menu.classList.contains('top-full')).toBe(true);
+      expect(menu.classList.contains('bottom-full')).toBe(false);
+    } finally {
+      mainEl.remove();
+      statusStrip.remove();
+      mobileNav.remove();
+      Object.defineProperty(env.window, 'innerWidth', {
+        value: prevInnerWidth,
+        configurable: true,
+      });
+      Object.defineProperty(env.window, 'innerHeight', {
+        value: prevInnerHeight,
+        configurable: true,
+      });
+    }
+  });
 });

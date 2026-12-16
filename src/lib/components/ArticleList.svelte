@@ -2314,12 +2314,16 @@
   }
 
   function measureMobileNavHeight(containerBottom: number): number {
-    const nav = document.querySelector<HTMLElement>('.mobile-core-nav');
-    if (!nav) return 0;
-    const rect = nav.getBoundingClientRect();
-    if (rect.height <= 0 || rect.width <= 0) return 0;
     const effectiveBottom = Math.min(window.innerHeight, containerBottom);
-    return Math.max(0, effectiveBottom - rect.top);
+    let height = 0;
+    for (const bar of document.querySelectorAll<HTMLElement>(
+      '.mobile-core-nav, .mobile-status-strip',
+    )) {
+      const rect = bar.getBoundingClientRect();
+      if (rect.height <= 0 || rect.width <= 0) continue;
+      height = Math.max(height, effectiveBottom - rect.top);
+    }
+    return height;
   }
 
   function computeOverflowLayoutForDetails(
@@ -4278,7 +4282,7 @@
         : null}
       <div
         class="article-card-wrapper relative overflow-x-clip md:rounded-sm"
-        class:z-[35]={isOverflowOpen}
+        class:z-[38]={isOverflowOpen}
         class:overflow-visible={isOverflowOpen}
       >
         <!-- Swipe Action Indicators -->

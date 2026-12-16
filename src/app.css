@@ -339,12 +339,12 @@ mark {
 
 .article-feed-grid > div:has([data-article-overflow][open]),
 .article-card-wrapper:has([data-article-overflow][open]) {
-  z-index: 35;
+  z-index: 38;
   overflow: visible;
 }
 
 .article-card:has([data-article-overflow][open]) {
-  z-index: 35;
+  z-index: 38;
   contain: none;
   content-visibility: visible;
 }
