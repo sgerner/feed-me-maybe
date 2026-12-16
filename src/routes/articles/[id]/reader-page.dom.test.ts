@@ -2583,7 +2583,7 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     });
   });
 
-  it('preserves resumeCheckpoint banner and pending debounced checkpoint when liking and unliking an unsaved article, while unsaving a saved article cancels both', async () => {
+  it('defers checkpoint writes while resumeCheckpoint banner is open, preserves pending checkpoints on like/unlike after dismissal, and cancels banner and pending checkpoints on unsave', async () => {
     const unsavedFetchCalls: Array<{ url: string; body: unknown }> = [];
     const unsavedMounted = await mountReaderPage({
       prefersReducedMotion: true,
@@ -2649,14 +2649,14 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
       unsavedTarget.querySelector('[data-reading-checkpoint-banner]'),
     ).not.toBeNull();
 
-    // Schedule a debounced checkpoint below the banner auto-dismiss threshold
+    // Scroll below the banner auto-dismiss threshold while the 75% banner stays open
     await new Promise((r) => setTimeout(r, 90));
     unsavedMainEl!.scrollTop = 250; // 25% of maxScroll (1000)
     unsavedMainEl!.dispatchEvent(new UnsavedEvent('scroll'));
     await new Promise((r) => setTimeout(r, 30));
     await flushUnsavedUi();
 
-    // Like and then unlike the unsaved article while the checkpoint is pending
+    // Like and then unlike the unsaved article while the banner stays open
     const likeBtn = unsavedTarget.querySelector(
       'button[aria-label="Like article"]',
     ) as HTMLButtonElement;
@@ -2684,7 +2684,42 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
         .map((c) => (c.body as { action?: string } | null)?.action),
     ).toEqual(['thumbs_up', 'unthumbs_up']);
 
-    // Wait for 1s checkpoint debounce to flush POST /api/interactions
+    // Wait past the 1s debounce: no reading_checkpoint POST should fire while the banner stays open
+    await new Promise((r) => setTimeout(r, 1_050));
+    expect(
+      unsavedFetchCalls.filter(
+        (c) =>
+          c.url === '/api/interactions' &&
+          (c.body as { type?: string } | null)?.type === 'reading_checkpoint',
+      ),
+    ).toHaveLength(0);
+
+    // Dismiss the banner, scroll to schedule a debounced checkpoint, and verify like/unlike preserves it
+    const dismissBtn = unsavedTarget.querySelector(
+      'button[data-dismiss-reading-checkpoint]',
+    ) as HTMLButtonElement;
+    expect(dismissBtn).not.toBeNull();
+    dismissBtn.click();
+    await flushUnsavedUi();
+    expect(
+      unsavedTarget.querySelector('[data-reading-checkpoint-banner]'),
+    ).toBeNull();
+
+    unsavedMainEl!.scrollTop = 250; // 25% of maxScroll (1000)
+    unsavedMainEl!.dispatchEvent(new UnsavedEvent('scroll'));
+    await new Promise((r) => setTimeout(r, 30));
+    await flushUnsavedUi();
+
+    likeBtn.click();
+    await new Promise((r) => setTimeout(r, 20));
+    await flushUnsavedUi();
+    expect(likeBtn.getAttribute('aria-pressed')).toBe('true');
+
+    likeBtn.click();
+    await new Promise((r) => setTimeout(r, 20));
+    await flushUnsavedUi();
+    expect(likeBtn.getAttribute('aria-pressed')).toBe('false');
+
     await new Promise((r) => setTimeout(r, 1_050));
     const unsavedCheckpointCall = unsavedFetchCalls.find(
       (c) =>
@@ -2698,7 +2733,7 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
       ratio: 0.25,
     });
 
-    // Now verify unsaving a saved article still cancels both the banner and pending checkpoint
+    // Now verify unsaving a saved article cancels the active banner
     const savedFetchCalls: Array<{ url: string; body: unknown }> = [];
     const savedMounted = await mountReaderPage({
       prefersReducedMotion: true,
@@ -2748,7 +2783,6 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     const {
       target: savedTarget,
       mainEl: savedMainEl,
-      Event: SavedEvent,
       flushUi: flushSavedUi,
     } = savedMounted;
     expect(savedMainEl).not.toBeNull();
@@ -2761,12 +2795,6 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     expect(
       savedTarget.querySelector('[data-reading-checkpoint-banner]'),
     ).not.toBeNull();
-
-    await new Promise((r) => setTimeout(r, 90));
-    savedMainEl!.scrollTop = 250; // 25% of maxScroll (1000)
-    savedMainEl!.dispatchEvent(new SavedEvent('scroll'));
-    await new Promise((r) => setTimeout(r, 30));
-    await flushSavedUi();
 
     const saveBtn = savedTarget.querySelector(
       'button[aria-label="Save article"]',
@@ -2781,12 +2809,341 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     ).toBeNull();
 
     await new Promise((r) => setTimeout(r, 1_050));
-    const savedCheckpointCall = savedFetchCalls.find(
+    expect(
+      savedFetchCalls.find(
+        (c) =>
+          c.url === '/api/interactions' &&
+          (c.body as { type?: string } | null)?.type === 'reading_checkpoint',
+      ),
+    ).toBeUndefined();
+
+    // And verify unsaving a saved article without an active banner cancels a pending debounced checkpoint
+    const pendingUnsaveFetchCalls: Array<{ url: string; body: unknown }> = [];
+    const pendingUnsaveMounted = await mountReaderPage({
+      prefersReducedMotion: true,
+      articleOverrides: {
+        id: 'art-saved-unsave-pending-cp',
+        saved: true,
+        read: false,
+      },
+      pageDataOverrides: {
+        markedReadOnOpen: false,
+      },
+      fetchImpl: async (input, init) => {
+        const url = typeof input === 'string' ? input : String(input);
+        const body =
+          typeof init?.body === 'string' ? JSON.parse(init.body) : null;
+        pendingUnsaveFetchCalls.push({ url, body });
+        if (url === '/api/article-state') {
+          return Response.json({
+            updatedCount: 1,
+            after: {
+              read: false,
+              saved: false,
+              hidden: false,
+              thumbsUp: false,
+              boosted: false,
+              thumbsDown: false,
+            },
+          });
+        }
+        return Response.json({ success: true });
+      },
+    });
+
+    const {
+      target: pendingTarget,
+      mainEl: pendingMainEl,
+      Event: PendingEvent,
+      flushUi: flushPendingUi,
+    } = pendingUnsaveMounted;
+    expect(pendingMainEl).not.toBeNull();
+    pendingMainEl!.scrollHeight = 1400;
+    pendingMainEl!.clientHeight = 400; // maxScroll = 1000
+    await flushPendingUi();
+    await new Promise((r) => setTimeout(r, 15));
+    await flushPendingUi();
+
+    expect(
+      pendingTarget.querySelector('[data-reading-checkpoint-banner]'),
+    ).toBeNull();
+
+    await new Promise((r) => setTimeout(r, 90));
+    pendingMainEl!.scrollTop = 250; // 25% of maxScroll (1000)
+    pendingMainEl!.dispatchEvent(new PendingEvent('scroll'));
+    await new Promise((r) => setTimeout(r, 30));
+    await flushPendingUi();
+
+    const pendingSaveBtn = pendingTarget.querySelector(
+      'button[aria-label="Save article"]',
+    ) as HTMLButtonElement;
+    expect(pendingSaveBtn).not.toBeNull();
+    pendingSaveBtn.click();
+    await flushPendingUi();
+    expect(pendingSaveBtn.getAttribute('aria-pressed')).toBe('false');
+
+    await new Promise((r) => setTimeout(r, 1_050));
+    expect(
+      pendingUnsaveFetchCalls.find(
+        (c) =>
+          c.url === '/api/interactions' &&
+          (c.body as { type?: string } | null)?.type === 'reading_checkpoint',
+      ),
+    ).toBeUndefined();
+  });
+
+  it('does not overwrite server reading_checkpoint on small scroll before clicking Resume', async () => {
+    const fetchCalls: Array<{ url: string; body: unknown }> = [];
+    const { target, mainEl, Event, flushUi } = await mountReaderPage({
+      prefersReducedMotion: true,
+      articleOverrides: {
+        id: 'art-small-scroll-resume',
+        saved: true,
+        read: false,
+      },
+      pageDataOverrides: {
+        markedReadOnOpen: false,
+        readingCheckpoint: {
+          ratio: 0.75,
+          headingId: null,
+          headingText: null,
+          updatedAt: 1_700_000_050_000,
+        },
+      },
+      fetchImpl: async (input, init) => {
+        const url = typeof input === 'string' ? input : String(input);
+        const body =
+          typeof init?.body === 'string' ? JSON.parse(init.body) : null;
+        fetchCalls.push({ url, body });
+        return Response.json({ success: true });
+      },
+    });
+
+    expect(mainEl).not.toBeNull();
+    mainEl!.scrollHeight = 1400;
+    mainEl!.clientHeight = 400; // maxScroll = 1000
+    await flushUi();
+    await new Promise((r) => setTimeout(r, 15));
+    await flushUi();
+
+    expect(
+      target.querySelector('[data-reading-checkpoint-banner]'),
+    ).not.toBeNull();
+
+    // Simulate mobile user scrolling slightly past the hero image to reach the Resume button
+    await new Promise((r) => setTimeout(r, 90));
+    mainEl!.scrollTop = 180; // 18% of maxScroll (1000)
+    mainEl!.dispatchEvent(new Event('scroll'));
+    await new Promise((r) => setTimeout(r, 30));
+    await flushUi();
+
+    const resumeBtn = target.querySelector(
+      'button[data-resume-reading]',
+    ) as HTMLButtonElement;
+    expect(resumeBtn).not.toBeNull();
+    resumeBtn.click();
+    await flushUi();
+
+    expect(target.querySelector('[data-reading-checkpoint-banner]')).toBeNull();
+    expect(mainEl!.scrollTop).toBe(750);
+
+    // Wait past the 1s debounce window: no checkpoint POST should have overwritten 0.75 with 0.18
+    await new Promise((r) => setTimeout(r, 1_050));
+    expect(
+      fetchCalls.filter(
+        (c) =>
+          c.url === '/api/interactions' &&
+          (c.body as { type?: string } | null)?.type === 'reading_checkpoint',
+      ),
+    ).toHaveLength(0);
+  });
+
+  it('does not flush reading_checkpoint on pagehide or visibilitychange hidden after small scroll before Resume', async () => {
+    const fetchCalls: Array<{
+      url: string;
+      init?: RequestInit;
+      body: unknown;
+    }> = [];
+    const { target, mainEl, Event, flushUi } = await mountReaderPage({
+      prefersReducedMotion: true,
+      articleOverrides: {
+        id: 'art-hide-before-resume',
+        saved: true,
+        read: false,
+      },
+      pageDataOverrides: {
+        markedReadOnOpen: false,
+        readingCheckpoint: {
+          ratio: 0.75,
+          headingId: null,
+          headingText: null,
+          updatedAt: 1_700_000_050_000,
+        },
+      },
+      fetchImpl: async (input, init) => {
+        const url = typeof input === 'string' ? input : String(input);
+        const body =
+          typeof init?.body === 'string' ? JSON.parse(init.body) : null;
+        fetchCalls.push({ url, init, body });
+        return Response.json({ success: true });
+      },
+    });
+
+    expect(mainEl).not.toBeNull();
+    mainEl!.scrollHeight = 1400;
+    mainEl!.clientHeight = 400; // maxScroll = 1000
+    await flushUi();
+    await new Promise((r) => setTimeout(r, 15));
+    await flushUi();
+
+    expect(
+      target.querySelector('[data-reading-checkpoint-banner]'),
+    ).not.toBeNull();
+
+    await new Promise((r) => setTimeout(r, 90));
+    mainEl!.scrollTop = 150; // 15% of maxScroll (1000)
+    mainEl!.dispatchEvent(new Event('scroll'));
+    await new Promise((r) => setTimeout(r, 30));
+    await flushUi();
+
+    window.dispatchEvent(new Event('pagehide'));
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      get: () => 'hidden',
+    });
+    document.dispatchEvent(new Event('visibilitychange'));
+    await flushUi();
+
+    expect(
+      fetchCalls.filter(
+        (c) =>
+          c.url === '/api/interactions' &&
+          (c.body as { type?: string } | null)?.type === 'reading_checkpoint',
+      ),
+    ).toHaveLength(0);
+  });
+
+  it('auto-dismisses Resume banner and schedules reading_checkpoint when scrolling past resumeCheckpoint.ratio - 0.02', async () => {
+    const fetchCalls: Array<{ url: string; body: unknown }> = [];
+    const { target, mainEl, Event, flushUi } = await mountReaderPage({
+      prefersReducedMotion: true,
+      articleOverrides: {
+        id: 'art-scroll-past-threshold',
+        saved: true,
+        read: false,
+      },
+      pageDataOverrides: {
+        markedReadOnOpen: false,
+        readingCheckpoint: {
+          ratio: 0.75,
+          headingId: null,
+          headingText: null,
+          updatedAt: 1_700_000_050_000,
+        },
+      },
+      fetchImpl: async (input, init) => {
+        const url = typeof input === 'string' ? input : String(input);
+        const body =
+          typeof init?.body === 'string' ? JSON.parse(init.body) : null;
+        fetchCalls.push({ url, body });
+        return Response.json({ success: true });
+      },
+    });
+
+    expect(mainEl).not.toBeNull();
+    mainEl!.scrollHeight = 1400;
+    mainEl!.clientHeight = 400; // maxScroll = 1000
+    await flushUi();
+    await new Promise((r) => setTimeout(r, 15));
+    await flushUi();
+
+    expect(
+      target.querySelector('[data-reading-checkpoint-banner]'),
+    ).not.toBeNull();
+
+    // Scroll to 74% (>= 0.75 - 0.02) without clicking Resume
+    await new Promise((r) => setTimeout(r, 90));
+    mainEl!.scrollTop = 740;
+    mainEl!.dispatchEvent(new Event('scroll'));
+    await new Promise((r) => setTimeout(r, 30));
+    await flushUi();
+
+    expect(target.querySelector('[data-reading-checkpoint-banner]')).toBeNull();
+
+    await new Promise((r) => setTimeout(r, 1_050));
+    const checkpointCall = fetchCalls.find(
       (c) =>
         c.url === '/api/interactions' &&
         (c.body as { type?: string } | null)?.type === 'reading_checkpoint',
     );
-    expect(savedCheckpointCall).toBeUndefined();
+    expect(checkpointCall).toBeDefined();
+    expect(checkpointCall?.body).toMatchObject({
+      articleId: 'art-scroll-past-threshold',
+      type: 'reading_checkpoint',
+      ratio: 0.74,
+    });
+  });
+
+  it('schedules reading_checkpoint on manual scroll after clicking Dismiss', async () => {
+    const fetchCalls: Array<{ url: string; body: unknown }> = [];
+    const { target, mainEl, Event, flushUi } = await mountReaderPage({
+      prefersReducedMotion: true,
+      articleOverrides: {
+        id: 'art-scroll-after-dismiss',
+        saved: true,
+        read: false,
+      },
+      pageDataOverrides: {
+        markedReadOnOpen: false,
+        readingCheckpoint: {
+          ratio: 0.75,
+          headingId: null,
+          headingText: null,
+          updatedAt: 1_700_000_050_000,
+        },
+      },
+      fetchImpl: async (input, init) => {
+        const url = typeof input === 'string' ? input : String(input);
+        const body =
+          typeof init?.body === 'string' ? JSON.parse(init.body) : null;
+        fetchCalls.push({ url, body });
+        return Response.json({ success: true });
+      },
+    });
+
+    expect(mainEl).not.toBeNull();
+    mainEl!.scrollHeight = 1400;
+    mainEl!.clientHeight = 400; // maxScroll = 1000
+    await flushUi();
+    await new Promise((r) => setTimeout(r, 15));
+    await flushUi();
+
+    const dismissBtn = target.querySelector(
+      'button[data-dismiss-reading-checkpoint]',
+    ) as HTMLButtonElement;
+    expect(dismissBtn).not.toBeNull();
+    dismissBtn.click();
+    await flushUi();
+    expect(target.querySelector('[data-reading-checkpoint-banner]')).toBeNull();
+
+    await new Promise((r) => setTimeout(r, 90));
+    mainEl!.scrollTop = 250; // 25% of maxScroll (1000)
+    mainEl!.dispatchEvent(new Event('scroll'));
+    await new Promise((r) => setTimeout(r, 30));
+    await flushUi();
+
+    await new Promise((r) => setTimeout(r, 1_050));
+    const checkpointCall = fetchCalls.find(
+      (c) =>
+        c.url === '/api/interactions' &&
+        (c.body as { type?: string } | null)?.type === 'reading_checkpoint',
+    );
+    expect(checkpointCall).toBeDefined();
+    expect(checkpointCall?.body).toMatchObject({
+      articleId: 'art-scroll-after-dismiss',
+      type: 'reading_checkpoint',
+      ratio: 0.25,
+    });
   });
 
   it('syncs loaded DOM image.currentSrc to fallbackSrc and falls back on lightbox stage and thumbnail onerror without retry loops', async () => {

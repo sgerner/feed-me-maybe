@@ -1165,6 +1165,7 @@
       );
     const currentArticleId = activeArticleId || article.id;
     checkpointDismissedForId = currentArticleId;
+    cancelReadingCheckpoint();
     resumeCheckpoint = null;
 
     const behavior = getReaderScrollBehavior();
@@ -1267,7 +1268,9 @@
         checkpointDismissedForId = currentArticleId;
         resumeCheckpoint = null;
       }
-      scheduleReadingCheckpointSave(currentArticleId, currentRatio, main);
+      if (resumeCheckpoint === null) {
+        scheduleReadingCheckpointSave(currentArticleId, currentRatio, main);
+      }
       if (saved) {
         if (
           !read &&
