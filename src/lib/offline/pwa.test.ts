@@ -34,6 +34,11 @@ describe('offline PWA contract', () => {
       readFileSync(resolve(root, 'static/manifest.json'), 'utf8'),
     ) as {
       protocol_handlers?: Array<{ protocol?: string; url?: string }>;
+      share_target?: {
+        action?: string;
+        method?: string;
+        params?: { title?: string; text?: string; url?: string };
+      };
       shortcuts?: Array<{ url?: string }>;
       icons?: Array<{ purpose?: string; src?: string }>;
     };
@@ -44,6 +49,15 @@ describe('offline PWA contract', () => {
         url: '/feeds?subscribe=%s',
       },
     ]);
+    expect(manifest.share_target).toEqual({
+      action: '/feeds',
+      method: 'GET',
+      params: {
+        title: 'share_title',
+        text: 'share_text',
+        url: 'share_url',
+      },
+    });
     expect(manifest.shortcuts?.map((shortcut) => shortcut.url)).toEqual([
       '/',
       '/search',
@@ -69,6 +83,12 @@ describe('offline PWA contract', () => {
     expect(viteConfig).toContain('protocol_handlers:');
     expect(viteConfig).toContain("protocol: 'web+feed'");
     expect(viteConfig).toContain("url: '/feeds?subscribe=%s'");
+    expect(viteConfig).toContain('share_target:');
+    expect(viteConfig).toContain("action: '/feeds'");
+    expect(viteConfig).toContain("method: 'GET'");
+    expect(viteConfig).toContain("title: 'share_title'");
+    expect(viteConfig).toContain("text: 'share_text'");
+    expect(viteConfig).toContain("url: 'share_url'");
     expect(viteConfig).toContain("purpose: 'maskable'");
     expect(viteConfig).not.toContain("purpose: 'any maskable'");
   });
