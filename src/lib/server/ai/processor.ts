@@ -781,6 +781,7 @@ export async function processArticle(
   options: {
     interactive?: boolean;
     manual?: boolean;
+    isManual?: () => boolean;
     force?: boolean;
     isFinalAttempt?: boolean;
     signal?: AbortSignal;
@@ -791,17 +792,18 @@ export async function processArticle(
   if (observer) observer.entered = true;
   if (options.signal?.aborted) return;
   const db = getDb();
-  const manual = options.manual === true;
+  const isManual = () =>
+    options.manual === true || options.isManual?.() === true;
   const force = options.force === true;
   const isFinalAttempt = options.isFinalAttempt ?? true;
   const isConfigured = () =>
-    manual &&
+    isManual() &&
     'isManualAiConfigured' in aiRuntime &&
     typeof aiRuntime.isManualAiConfigured === 'function'
       ? aiRuntime.isManualAiConfigured(db)
       : isAiProcessingConfigured();
   const readModelScope = () =>
-    manual &&
+    isManual() &&
     'getManualAiModelScope' in aiRuntime &&
     typeof aiRuntime.getManualAiModelScope === 'function'
       ? aiRuntime.getManualAiModelScope(db)
@@ -809,7 +811,7 @@ export async function processArticle(
         ? getConfiguredAiModelScope(db)
         : undefined;
   const readClient = () =>
-    manual &&
+    isManual() &&
     'getManualAiClient' in aiRuntime &&
     typeof aiRuntime.getManualAiClient === 'function'
       ? aiRuntime.getManualAiClient()
@@ -839,7 +841,7 @@ export async function processArticle(
     return;
   }
   if (
-    !manual &&
+    !isManual() &&
     !canAnalyzeExistingArticle(articleId, {
       interactive: options.interactive,
       db,
@@ -1051,7 +1053,7 @@ export async function processArticle(
       const current = selectArticle.get(articleId) as
         ArticleAnalysisRow | undefined;
       if (!current) return 'aborted';
-      if (!manual) {
+      if (!isManual()) {
         const allowMidflightReadCommit =
           Boolean(options.interactive) ||
           !current.hidden ||

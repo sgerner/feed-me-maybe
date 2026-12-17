@@ -19,6 +19,7 @@ export type RunCoordinatedAiArticleOptions = {
   run: (context: {
     signal: AbortSignal;
     onRequestIdentity: (identity: AiAttemptRequestIdentity) => void;
+    hasManualWaiter: () => boolean;
   }) => Promise<Omit<AiArticleFlightOutcome, 'aborted'>>;
 };
 
@@ -238,6 +239,7 @@ export async function runCoordinatedAiArticle(
         options.run({
           signal: controller.signal,
           onRequestIdentity: emitIdentity,
+          hasManualWaiter: () => flight.waiterCount > 0,
         }),
       )
       .then((result) => ({

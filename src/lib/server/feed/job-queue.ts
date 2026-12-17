@@ -11557,11 +11557,16 @@ async function executeJob(
       kind: 'worker',
       signal: leaseSignal,
       onRequestIdentity: persistAttemptIdentity,
-      run: async ({ signal: flightSignal, onRequestIdentity }) => {
+      run: async ({
+        signal: flightSignal,
+        onRequestIdentity,
+        hasManualWaiter,
+      }) => {
         const startedRevision = getAiConfigRevision(db);
         const runProcessArticle = () =>
           processorModule.processArticle(articleId, {
             ...processOptions,
+            isManual: () => manual || hasManualWaiter(),
             signal: flightSignal,
           });
         const runWithIdentity = () =>

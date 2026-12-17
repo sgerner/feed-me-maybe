@@ -476,6 +476,307 @@ describe('POST /api/articles/[id]/summarize', () => {
     });
   });
 
+  it('commits a coalesced worker flight summary and returns HTTP 200 when the feed is paused mid-flight while a manual waiter is attached', async () => {
+    const db = await seedProviderAndArticle({ aiEnabled: 'true' });
+    const { enqueueAiProcess, getJob, runDueJobs } =
+      await import('#lib/server/feed/job-queue.ts');
+    const { POST } = await import('./+server');
+
+    let markFetchEntered!: () => void;
+    const fetchEntered = new Promise<void>((resolve) => {
+      markFetchEntered = resolve;
+    });
+    let releaseFetch!: () => void;
+    const fetchGate = new Promise<void>((resolve) => {
+      releaseFetch = resolve;
+    });
+
+    const fetchMock = vi.fn(async () => {
+      markFetchEntered();
+      await fetchGate;
+      return Response.json({
+        model: 'gpt-4o-mini',
+        usage: {
+          prompt_tokens: 400,
+          completion_tokens: 115,
+          total_tokens: 515,
+        },
+        choices: [
+          {
+            finish_reason: 'stop',
+            message: {
+              content: JSON.stringify({
+                summary: 'Committed summary despite mid-flight feed pause.',
+                topics: ['Go'],
+                entities: [],
+                contentType: 'analysis',
+                relevanceScore: 0.9,
+                noveltyScore: 0.8,
+                qualityScore: 0.9,
+                likelyUserInterest: 'high',
+                signals: [],
+                explanation: 'Mid-flight feed pause regression test.',
+              }),
+            },
+          },
+        ],
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const job = enqueueAiProcess('art-1', {
+      feedId: 'feed-1',
+      interactive: true,
+      now: Date.now(),
+    })!;
+    expect(job).not.toBeNull();
+
+    const workerPromise = runDueJobs({
+      now: Date.now() + 100,
+      maxJobs: 1,
+      types: ['ai_process'],
+    });
+
+    await fetchEntered;
+
+    const manualPromise = POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-1' },
+      request: new Request('http://localhost/api/articles/art-1/summarize', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ force: false }),
+      }),
+      url: new URL('http://localhost/api/articles/art-1/summarize'),
+    } as never);
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    db.prepare('UPDATE feeds SET enabled = 0, updated_at = ? WHERE id = ?').run(
+      Date.now(),
+      'feed-1',
+    );
+    releaseFetch();
+
+    const [workerResult, manualRes] = await Promise.all([
+      workerPromise,
+      manualPromise,
+    ]);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(workerResult.completed).toBe(1);
+    expect(getJob(job.id)?.status).toBe('completed');
+    expect(manualRes.status).toBe(200);
+    expect(
+      ((await manualRes.json()) as { ai_summary: string }).ai_summary,
+    ).toBe('Committed summary despite mid-flight feed pause.');
+
+    const meta = db
+      .prepare(
+        'SELECT summary, analysis_status FROM article_ai_metadata WHERE article_id = ?',
+      )
+      .get('art-1') as { summary: string; analysis_status: string } | undefined;
+    expect(meta).toEqual({
+      summary: 'Committed summary despite mid-flight feed pause.',
+      analysis_status: 'ready',
+    });
+  });
+
+  it('commits a coalesced worker flight summary and returns HTTP 200 when the article is rejected mid-flight while a manual waiter is attached', async () => {
+    const db = await seedProviderAndArticle({ aiEnabled: 'true' });
+    const { enqueueAiProcess, getJob, runDueJobs } =
+      await import('#lib/server/feed/job-queue.ts');
+    const { POST } = await import('./+server');
+
+    let markFetchEntered!: () => void;
+    const fetchEntered = new Promise<void>((resolve) => {
+      markFetchEntered = resolve;
+    });
+    let releaseFetch!: () => void;
+    const fetchGate = new Promise<void>((resolve) => {
+      releaseFetch = resolve;
+    });
+
+    const fetchMock = vi.fn(async () => {
+      markFetchEntered();
+      await fetchGate;
+      return Response.json({
+        model: 'gpt-4o-mini',
+        usage: { prompt_tokens: 100, completion_tokens: 30, total_tokens: 130 },
+        choices: [
+          {
+            finish_reason: 'stop',
+            message: {
+              content: JSON.stringify({
+                summary:
+                  'Committed summary despite mid-flight article rejection.',
+                topics: ['Go'],
+                entities: [],
+                contentType: 'analysis',
+                relevanceScore: 0.9,
+                noveltyScore: 0.8,
+                qualityScore: 0.9,
+                likelyUserInterest: 'high',
+                signals: [],
+                explanation: 'Mid-flight article rejection regression test.',
+              }),
+            },
+          },
+        ],
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const job = enqueueAiProcess('art-1', {
+      feedId: 'feed-1',
+      interactive: true,
+      now: Date.now(),
+    })!;
+    expect(job).not.toBeNull();
+
+    const workerPromise = runDueJobs({
+      now: Date.now() + 100,
+      maxJobs: 1,
+      types: ['ai_process'],
+    });
+
+    await fetchEntered;
+
+    const manualPromise = POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-1' },
+      request: new Request('http://localhost/api/articles/art-1/summarize', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ force: false }),
+      }),
+      url: new URL('http://localhost/api/articles/art-1/summarize'),
+    } as never);
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    db.prepare(
+      'UPDATE articles SET rejected = 1, updated_at = ? WHERE id = ?',
+    ).run(Date.now(), 'art-1');
+    releaseFetch();
+
+    const [workerResult, manualRes] = await Promise.all([
+      workerPromise,
+      manualPromise,
+    ]);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(workerResult.completed).toBe(1);
+    expect(getJob(job.id)?.status).toBe('completed');
+    expect(manualRes.status).toBe(200);
+    expect(
+      ((await manualRes.json()) as { ai_summary: string }).ai_summary,
+    ).toBe('Committed summary despite mid-flight article rejection.');
+
+    const meta = db
+      .prepare(
+        'SELECT summary, analysis_status FROM article_ai_metadata WHERE article_id = ?',
+      )
+      .get('art-1') as { summary: string; analysis_status: string } | undefined;
+    expect(meta).toEqual({
+      summary: 'Committed summary despite mid-flight article rejection.',
+      analysis_status: 'ready',
+    });
+  });
+
+  it('re-enables background eligibility checks when a coalesced manual waiter aborts before commit', async () => {
+    const db = await seedProviderAndArticle({ aiEnabled: 'true' });
+    const { enqueueAiProcess, runDueJobs } =
+      await import('#lib/server/feed/job-queue.ts');
+    const { POST } = await import('./+server');
+
+    let markFetchEntered!: () => void;
+    const fetchEntered = new Promise<void>((resolve) => {
+      markFetchEntered = resolve;
+    });
+    let releaseFetch!: () => void;
+    const fetchGate = new Promise<void>((resolve) => {
+      releaseFetch = resolve;
+    });
+
+    const fetchMock = vi.fn(async () => {
+      markFetchEntered();
+      await fetchGate;
+      return Response.json({
+        model: 'gpt-4o-mini',
+        usage: { prompt_tokens: 100, completion_tokens: 30, total_tokens: 130 },
+        choices: [
+          {
+            finish_reason: 'stop',
+            message: {
+              content: JSON.stringify({
+                summary:
+                  'Discarded summary after manual waiter aborted mid-flight.',
+                topics: ['Go'],
+                entities: [],
+                contentType: 'analysis',
+                relevanceScore: 0.9,
+                noveltyScore: 0.8,
+                qualityScore: 0.9,
+                likelyUserInterest: 'high',
+                signals: [],
+                explanation: 'Manual waiter abort eligibility test.',
+              }),
+            },
+          },
+        ],
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const job = enqueueAiProcess('art-1', {
+      feedId: 'feed-1',
+      interactive: true,
+      now: Date.now(),
+    })!;
+    expect(job).not.toBeNull();
+
+    const workerPromise = runDueJobs({
+      now: Date.now() + 100,
+      maxJobs: 1,
+      types: ['ai_process'],
+    });
+
+    await fetchEntered;
+
+    const manualAbort = new AbortController();
+    const manualPromise = POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-1' },
+      request: new Request('http://localhost/api/articles/art-1/summarize', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ force: false }),
+        signal: manualAbort.signal,
+      }),
+      url: new URL('http://localhost/api/articles/art-1/summarize'),
+    } as never);
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    db.prepare('UPDATE feeds SET enabled = 0, updated_at = ? WHERE id = ?').run(
+      Date.now(),
+      'feed-1',
+    );
+    manualAbort.abort('client disconnected');
+
+    const manualRes = await manualPromise;
+    expect(manualRes.status).toBe(499);
+
+    releaseFetch();
+    await workerPromise;
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const meta = db
+      .prepare(
+        'SELECT summary, analysis_status FROM article_ai_metadata WHERE article_id = ?',
+      )
+      .get('art-1') as { summary: string; analysis_status: string } | undefined;
+    expect(meta).toBeUndefined();
+  });
+
   it('serializes a concurrent force: true request after an active force: false flight instead of coalescing onto it', async () => {
     await seedProviderAndArticle({ aiEnabled: 'false' });
     const { POST } = await import('./+server');
