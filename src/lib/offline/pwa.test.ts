@@ -1946,6 +1946,240 @@ describe('offline PWA contract', () => {
       ).not.toBeNull();
     });
 
+    it('traps Tab/Shift+Tab inside #image-preview, toggles inert on background siblings, and suppresses reader outline and speech shortcuts while open', async () => {
+      const spokenTexts: string[] = [];
+      const synth = {
+        speaking: false,
+        paused: false,
+        speak: vi.fn((utterance: { text: string }) => {
+          synth.speaking = true;
+          synth.paused = false;
+          spokenTexts.push(utterance.text);
+        }),
+        pause: vi.fn(() => {
+          synth.paused = true;
+        }),
+        resume: vi.fn(() => {
+          synth.paused = false;
+        }),
+        cancel: vi.fn(() => {
+          synth.speaking = false;
+          synth.paused = false;
+        }),
+        getVoices: vi.fn(() => []),
+      };
+      class MockUtterance {
+        text: string;
+        rate = 1;
+        lang = '';
+        voice: unknown = null;
+        onend: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        constructor(text = '') {
+          this.text = text;
+        }
+      }
+
+      const env = await bootOfflinePage({
+        pathname: '/articles/offline-preview-trap-1',
+        windowExtras: {
+          speechSynthesis: synth,
+          SpeechSynthesisUtterance: MockUtterance,
+        },
+        articles: [
+          {
+            id: 'offline-preview-trap-1',
+            title: 'Offline Focus Trap Diagrams',
+            url: 'https://example.com/posts/trap',
+            content: [
+              '<h2>Topology Overview</h2>',
+              '<figure><a id="trap-zoom" href="https://cdn.example.com/trap-full.png"><img src="https://cdn.example.com/trap-cached.png" alt="Trap topology"></a><figcaption>Trap caption</figcaption></figure>',
+              '<h2>Live Telemetry</h2>',
+              '<p><a id="trap-dashboard" href="https://example.com/live-trap"><img src="https://cdn.example.com/trap-dash.png" alt="Live trap"></a></p>',
+              '<p><a id="trap-spec" href="https://example.com/trap-spec">Read trap spec</a></p>',
+            ].join(''),
+            read: true,
+            saved: true,
+          },
+        ],
+      });
+
+      const zoomAnchor = env.results.querySelector(
+        '#user-content-trap-zoom',
+      ) as HTMLAnchorElement;
+      const dashAnchor = env.results.querySelector(
+        '#user-content-trap-dashboard',
+      ) as HTMLAnchorElement;
+      const specAnchor = env.results.querySelector(
+        '#user-content-trap-spec',
+      ) as HTMLAnchorElement;
+      const previewDialog = env.document.getElementById(
+        'image-preview',
+      ) as HTMLElement;
+      const primaryNav = env.document.querySelector(
+        'main > nav',
+      ) as HTMLElement;
+      const reconnectBtn = env.document.getElementById(
+        'reconnect',
+      ) as HTMLElement;
+      reconnectBtn.setAttribute('inert', '');
+
+      // 1. Opening single-control preview sets inert on background siblings, traps Tab/Shift+Tab, and blocks reader shortcuts
+      zoomAnchor.focus();
+      zoomAnchor.dispatchEvent(
+        Object.assign(
+          new env.LinkedomEvent('click', { bubbles: true, cancelable: true }),
+          {
+            button: 0,
+            metaKey: false,
+            ctrlKey: false,
+            shiftKey: false,
+            altKey: false,
+          },
+        ),
+      );
+
+      expect(previewDialog.hidden).toBe(false);
+      expect(previewDialog.hasAttribute('inert')).toBe(false);
+      expect(primaryNav.hasAttribute('inert')).toBe(true);
+      expect(env.results.hasAttribute('inert')).toBe(true);
+      expect(reconnectBtn.hasAttribute('inert')).toBe(true);
+
+      const zoomCloseBtn = previewDialog.querySelector(
+        '.image-preview-close',
+      ) as HTMLButtonElement;
+      expect(env.document.activeElement).toBe(zoomCloseBtn);
+
+      const singleTab = Object.assign(
+        new env.LinkedomEvent('keydown', { bubbles: true, cancelable: true }),
+        { key: 'Tab', shiftKey: false },
+      );
+      env.document.dispatchEvent(singleTab);
+      expect(singleTab.defaultPrevented).toBe(true);
+      expect(env.document.activeElement).toBe(zoomCloseBtn);
+
+      const singleShiftTab = Object.assign(
+        new env.LinkedomEvent('keydown', { bubbles: true, cancelable: true }),
+        { key: 'Tab', shiftKey: true },
+      );
+      env.document.dispatchEvent(singleShiftTab);
+      expect(singleShiftTab.defaultPrevented).toBe(true);
+      expect(env.document.activeElement).toBe(zoomCloseBtn);
+
+      const outlineToggleBtn = env.results.querySelector(
+        'nav[aria-label="Table of contents"] button',
+      ) as HTMLButtonElement;
+      expect(outlineToggleBtn.getAttribute('aria-expanded')).toBe('false');
+      for (const shortcut of [
+        { key: '[', shiftKey: false },
+        { key: 'p', shiftKey: false },
+        { key: 'P', shiftKey: true },
+        { key: ',', shiftKey: false },
+        { key: '.', shiftKey: false },
+        { key: 'ArrowLeft', shiftKey: false },
+        { key: 'ArrowRight', shiftKey: false },
+      ]) {
+        const shortcutEv = Object.assign(
+          new env.LinkedomEvent('keydown', { bubbles: true, cancelable: true }),
+          shortcut,
+        );
+        env.document.dispatchEvent(shortcutEv);
+        expect(shortcutEv.defaultPrevented).toBe(false);
+      }
+      expect(outlineToggleBtn.getAttribute('aria-expanded')).toBe('false');
+      expect(synth.speak).not.toHaveBeenCalled();
+      expect(env.document.activeElement).toBe(zoomCloseBtn);
+
+      // 2. Escape restores prior inert states and focus to opener
+      const escapeEv = Object.assign(
+        new env.LinkedomEvent('keydown', { bubbles: true, cancelable: true }),
+        { key: 'Escape' },
+      );
+      env.document.dispatchEvent(escapeEv);
+      expect(escapeEv.defaultPrevented).toBe(true);
+      expect(previewDialog.hidden).toBe(true);
+      expect(primaryNav.hasAttribute('inert')).toBe(false);
+      expect(env.results.hasAttribute('inert')).toBe(false);
+      expect(reconnectBtn.hasAttribute('inert')).toBe(true);
+      expect(env.document.activeElement).toBe(zoomAnchor);
+
+      // 3. Two-control preview wraps Tab/Shift+Tab between Close and Open link and recovers escaped focus
+      dashAnchor.focus();
+      dashAnchor.dispatchEvent(
+        Object.assign(
+          new env.LinkedomEvent('click', { bubbles: true, cancelable: true }),
+          {
+            button: 0,
+            metaKey: false,
+            ctrlKey: false,
+            shiftKey: false,
+            altKey: false,
+          },
+        ),
+      );
+      expect(previewDialog.hidden).toBe(false);
+      expect(primaryNav.hasAttribute('inert')).toBe(true);
+      expect(env.results.hasAttribute('inert')).toBe(true);
+
+      const closeBtn = previewDialog.querySelector(
+        '.image-preview-close',
+      ) as HTMLButtonElement;
+      const extAction = previewDialog.querySelector(
+        '.image-preview-link',
+      ) as HTMLAnchorElement;
+      expect(env.document.activeElement).toBe(closeBtn);
+
+      const wrapBackEv = Object.assign(
+        new env.LinkedomEvent('keydown', { bubbles: true, cancelable: true }),
+        { key: 'Tab', shiftKey: true },
+      );
+      env.document.dispatchEvent(wrapBackEv);
+      expect(wrapBackEv.defaultPrevented).toBe(true);
+      expect(env.document.activeElement).toBe(extAction);
+
+      const wrapForwardEv = Object.assign(
+        new env.LinkedomEvent('keydown', { bubbles: true, cancelable: true }),
+        { key: 'Tab', shiftKey: false },
+      );
+      env.document.dispatchEvent(wrapForwardEv);
+      expect(wrapForwardEv.defaultPrevented).toBe(true);
+      expect(env.document.activeElement).toBe(closeBtn);
+
+      specAnchor.focus();
+      const recoverFocusEv = Object.assign(
+        new env.LinkedomEvent('keydown', { bubbles: true, cancelable: true }),
+        { key: 'Tab', shiftKey: false },
+      );
+      env.document.dispatchEvent(recoverFocusEv);
+      expect(recoverFocusEv.defaultPrevented).toBe(true);
+      expect(env.document.activeElement).toBe(closeBtn);
+
+      closeBtn.click();
+      expect(previewDialog.hidden).toBe(true);
+      expect(primaryNav.hasAttribute('inert')).toBe(false);
+      expect(env.results.hasAttribute('inert')).toBe(false);
+      expect(reconnectBtn.hasAttribute('inert')).toBe(true);
+      expect(env.document.activeElement).toBe(dashAnchor);
+
+      // 4. Reader outline and speech shortcuts resume once #image-preview closes
+      const outlineAfterCloseEv = Object.assign(
+        new env.LinkedomEvent('keydown', { bubbles: true, cancelable: true }),
+        { key: '[', shiftKey: false },
+      );
+      env.document.dispatchEvent(outlineAfterCloseEv);
+      expect(outlineAfterCloseEv.defaultPrevented).toBe(true);
+      expect(outlineToggleBtn.getAttribute('aria-expanded')).toBe('true');
+
+      const speechAfterCloseEv = Object.assign(
+        new env.LinkedomEvent('keydown', { bubbles: true, cancelable: true }),
+        { key: 'p', shiftKey: false },
+      );
+      env.document.dispatchEvent(speechAfterCloseEv);
+      expect(speechAfterCloseEv.defaultPrevented).toBe(true);
+      expect(synth.speak).toHaveBeenCalledTimes(1);
+      expect(spokenTexts.length).toBe(1);
+    });
+
     it('surfaces non-duplicate img[title] captions inline and in #image-preview in static/offline.js', async () => {
       const env = await bootOfflinePage({
         pathname: '/articles/offline-comic-title',

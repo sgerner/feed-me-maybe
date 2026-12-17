@@ -50,6 +50,8 @@
   let imagePreviewEl = document.getElementById('image-preview');
   /** @type {HTMLElement | null} */
   let imagePreviewOpener = null;
+  /** @type {Array<{ element: HTMLElement, hadInert: boolean }>} */
+  let imagePreviewInertSiblings = [];
   /** @type {IDBDatabase | null} */
   let activeDatabase = null;
   /** @type {string | null} */
@@ -71,6 +73,20 @@
   });
   /** @type {ReturnType<typeof setTimeout> | undefined} */
   let retryTimer;
+
+  /**
+   * @template {keyof HTMLElementTagNameMap} K
+   * @param {K} tag
+   * @param {string} [className]
+   * @param {string} [text]
+   * @returns {HTMLElementTagNameMap[K]}
+   */
+  function createEl(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
 
   /**
    * @param {HTMLButtonElement | null} button
@@ -1769,7 +1785,7 @@
     if (result.needsSignIn) {
       if (status) {
         const returnTarget = `${window.location.pathname || '/'}${window.location.search || ''}${window.location.hash || ''}`;
-        const loginLink = document.createElement('a');
+        const loginLink = createEl('a');
         loginLink.href = buildLoginHref(returnTarget);
         loginLink.textContent = 'Sign in';
         status.replaceChildren(
@@ -3252,13 +3268,13 @@
     for (const part of parts) {
       if (!part) continue;
       if (part.length >= 2 && part.startsWith('`') && part.endsWith('`')) {
-        const code = document.createElement('code');
+        const code = createEl('code');
         code.textContent = part.slice(1, -1);
         container.append(code);
       } else {
         const lines = part.split('\n');
         lines.forEach((line, idx) => {
-          if (idx > 0) container.append(document.createElement('br'));
+          if (idx > 0) container.append(createEl('br'));
           if (line) container.append(document.createTextNode(line));
         });
       }
@@ -3426,9 +3442,9 @@
         const trimmedBlock = block.trim();
         if (!trimmedBlock) continue;
         if (trimmedBlock.startsWith('```') && trimmedBlock.endsWith('```')) {
-          const pre = document.createElement('pre');
+          const pre = createEl('pre');
           pre.setAttribute('tabindex', '0');
-          const code = document.createElement('code');
+          const code = createEl('code');
           code.textContent = trimmedBlock
             .replace(/^```[^\n]*\n?/, '')
             .replace(/\n?```$/, '');
@@ -3436,12 +3452,12 @@
           container.append(pre);
           continue;
         }
-        const p = document.createElement('p');
+        const p = createEl('p');
         appendInlineCodeAndText(p, trimmedBlock);
         container.append(p);
       }
       if (!container.childNodes.length) {
-        const p = document.createElement('p');
+        const p = createEl('p');
         p.textContent = source;
         container.append(p);
       }
@@ -4201,7 +4217,7 @@
    * @returns {HTMLDivElement}
    */
   function createActionBar(database, scope, article, onUpdated, onSyncReady) {
-    const bar = document.createElement('div');
+    const bar = createEl('div');
     bar.className = 'actions';
     bar.setAttribute('role', 'group');
     bar.setAttribute(
@@ -4211,15 +4227,15 @@
 
     let actionPending = false;
 
-    const readBtn = document.createElement('button');
+    const readBtn = createEl('button');
     readBtn.type = 'button';
     readBtn.setAttribute('data-action', 'read');
 
-    const saveBtn = document.createElement('button');
+    const saveBtn = createEl('button');
     saveBtn.type = 'button';
     saveBtn.setAttribute('data-action', 'save');
 
-    const hideBtn = document.createElement('button');
+    const hideBtn = createEl('button');
     hideBtn.type = 'button';
     hideBtn.setAttribute('data-action', 'hide');
 
@@ -4356,19 +4372,19 @@
     if (!results) return;
     results.replaceChildren();
 
-    const card = document.createElement('section');
+    const card = createEl('section');
     card.setAttribute('data-offline-login-notice', '');
     card.className = 'card';
 
-    const title = document.createElement('h2');
+    const title = createEl('h2');
     title.textContent = 'Sign-in needs network access';
 
-    const message = document.createElement('p');
+    const message = createEl('p');
     message.textContent =
       'You are currently offline, so password verification and session sign-in cannot reach your server. Reconnect and reload to sign in, or browse your cached views below.';
 
-    const actions = document.createElement('p');
-    const backLink = document.createElement('a');
+    const actions = createEl('p');
+    const backLink = createEl('a');
     backLink.href = returnHref;
     backLink.textContent =
       returnHref === '/'
@@ -4376,7 +4392,7 @@
         : `Return to cached view (${returnHref})`;
     actions.append(backLink);
 
-    const cachedNav = document.createElement('p');
+    const cachedNav = createEl('p');
     /** @type {Array<[string, string]>} */
     const cachedViews = [
       ['/', 'Stream'],
@@ -4389,7 +4405,7 @@
       if (index > 0) {
         cachedNav.append(document.createTextNode(' · '));
       }
-      const viewLink = document.createElement('a');
+      const viewLink = createEl('a');
       viewLink.href = href;
       viewLink.textContent = label;
       cachedNav.append(viewLink);
@@ -4412,7 +4428,7 @@
    * @returns {HTMLAnchorElement}
    */
   function makeArticleLink(article) {
-    const link = document.createElement('a');
+    const link = createEl('a');
     link.href = '/articles/' + encodeURIComponent(article.id);
     link.textContent = article.title || 'Untitled story';
     return link;
@@ -4464,7 +4480,7 @@
 
     results.replaceChildren();
     if (!articles.length) {
-      const empty = document.createElement('p');
+      const empty = createEl('p');
       empty.tabIndex = -1;
       empty.textContent = 'No cached stories in this view.';
       results.append(empty);
@@ -4479,18 +4495,18 @@
     /** @type {HTMLElement[]} */
     const renderedCards = [];
     for (const article of visibleArticles) {
-      const card = document.createElement('article');
+      const card = createEl('article');
       card.setAttribute('data-article-id', article.id);
-      const title = document.createElement('h2');
+      const title = createEl('h2');
       title.append(makeArticleLink(article));
       card.append(title);
       if (article.feed_title) {
-        const feed = document.createElement('p');
+        const feed = createEl('p');
         feed.className = 'feed';
         feed.textContent = article.feed_title;
         card.append(feed);
       }
-      const excerpt = document.createElement('p');
+      const excerpt = createEl('p');
       excerpt.textContent = getCachedArticleExcerpt(article);
       card.append(excerpt);
       card.append(createActionBar(database, scope, article, rerender));
@@ -4501,9 +4517,9 @@
     /** @type {HTMLButtonElement | null} */
     let showMoreBtn = null;
     if (remainingCount > 0) {
-      const moreWrap = document.createElement('div');
+      const moreWrap = createEl('div');
       moreWrap.className = 'actions';
-      showMoreBtn = document.createElement('button');
+      showMoreBtn = createEl('button');
       showMoreBtn.type = 'button';
       showMoreBtn.setAttribute('data-action', 'show-more');
       showMoreBtn.textContent = `Show more (${remainingCount} remaining)`;
@@ -5935,12 +5951,12 @@
       (min, item) => Math.min(min, item.level),
       6,
     );
-    const nav = document.createElement('nav');
+    const nav = createEl('nav');
     nav.className = 'offline-outline';
     nav.setAttribute('aria-label', 'Table of contents');
     nav.setAttribute('data-offline-outline', 'true');
 
-    const toggleBtn = document.createElement('button');
+    const toggleBtn = createEl('button');
     toggleBtn.type = 'button';
     toggleBtn.className = 'offline-outline-toggle';
     toggleBtn.setAttribute('aria-expanded', 'false');
@@ -5948,18 +5964,18 @@
     toggleBtn.setAttribute('data-offline-outline-toggle', 'true');
     toggleBtn.textContent = `Table of contents (${headings.length})`;
 
-    const list = document.createElement('ol');
+    const list = createEl('ol');
     list.id = 'offline-reader-outline-list';
     list.className = 'offline-outline-list';
     list.hidden = true;
 
     for (const item of headings) {
-      const li = document.createElement('li');
+      const li = createEl('li');
       const indentRem = Math.max(0, item.level - minLevel) * 0.75;
       if (indentRem > 0) {
         li.style.paddingLeft = `${indentRem}rem`;
       }
-      const link = document.createElement('a');
+      const link = createEl('a');
       link.href = `#${item.id}`;
       link.textContent = item.text;
       link.addEventListener('click', (event) => {
@@ -6210,13 +6226,91 @@
       const captionAnchor =
         wrapperTarget.closest('a[href], button') || wrapperTarget;
       if (!captionAnchor.parentNode) continue;
-      const captionEl = document.createElement('span');
+      const captionEl = createEl('span');
       captionEl.className = 'article-image-title-caption';
       captionEl.setAttribute('data-image-title-caption', 'true');
       captionEl.setAttribute('data-tts-ignore', 'true');
       captionEl.textContent = titleText;
       captionAnchor.after(captionEl);
     }
+  }
+
+  const OFFLINE_PREVIEW_FOCUSABLE =
+    'a[href],button,input,select,textarea,[tabindex]';
+
+  /**
+   * @param {HTMLElement} el
+   * @param {boolean} inert
+   */
+  function applyElementInert(el, inert) {
+    if (inert) el.setAttribute('inert', '');
+    else el.removeAttribute('inert');
+    try {
+      /** @type {HTMLElement & { inert?: boolean }} */ (el).inert = inert;
+    } catch {
+      // Ignore read-only inert property in minimal DOM shims.
+    }
+  }
+
+  function restoreOfflineImagePreviewBackgroundInert() {
+    for (const entry of imagePreviewInertSiblings) {
+      applyElementInert(entry.element, entry.hadInert);
+    }
+    imagePreviewInertSiblings = [];
+  }
+
+  /**
+   * @param {HTMLElement} modal
+   */
+  function setOfflineImagePreviewBackgroundInert(modal) {
+    restoreOfflineImagePreviewBackgroundInert();
+    const parent = modal.parentElement;
+    if (!parent) return;
+    for (const child of Array.from(parent.children)) {
+      if (child === modal || !(child instanceof HTMLElement)) continue;
+      imagePreviewInertSiblings.push({
+        element: child,
+        hadInert:
+          child.hasAttribute('inert') ||
+          Boolean(
+            /** @type {HTMLElement & { inert?: boolean }} */ (child).inert,
+          ),
+      });
+      applyElementInert(child, true);
+    }
+  }
+
+  /**
+   * @param {HTMLElement} container
+   * @returns {HTMLElement[]}
+   */
+  function getOfflinePreviewFocusableElements(container) {
+    /** @type {HTMLElement[]} */
+    const focusable = [];
+    for (const el of container.querySelectorAll(OFFLINE_PREVIEW_FOCUSABLE)) {
+      if (
+        !(el instanceof HTMLElement) ||
+        el.hidden ||
+        el.hasAttribute('inert')
+      ) {
+        continue;
+      }
+      const rawTab = el.getAttribute('tabindex');
+      if (rawTab !== null) {
+        const parsed = Number.parseInt(rawTab.trim(), 10);
+        if (!Number.isNaN(parsed) && parsed < 0) continue;
+      }
+      if (
+        ('disabled' in el && Boolean(el.disabled)) ||
+        (typeof el.closest === 'function' && el.closest('[hidden],[inert]')) ||
+        (typeof el.getClientRects === 'function' &&
+          el.getClientRects().length === 0)
+      ) {
+        continue;
+      }
+      focusable.push(el);
+    }
+    return focusable;
   }
 
   /**
@@ -6229,6 +6323,7 @@
       imagePreviewEl.hidden = true;
       imagePreviewEl.replaceChildren();
     }
+    restoreOfflineImagePreviewBackgroundInert();
     if (restoreFocus && opener) {
       focusElement(opener);
     }
@@ -6246,7 +6341,7 @@
       imagePreviewEl = existing;
       return existing;
     }
-    const created = document.createElement('div');
+    const created = createEl('div');
     created.id = 'image-preview';
     created.className = 'image-preview';
     created.tabIndex = -1;
@@ -6335,9 +6430,9 @@
     imagePreviewOpener = opener;
     modal.replaceChildren();
 
-    const header = document.createElement('div');
+    const header = createEl('div');
     header.className = 'image-preview-header';
-    const closeBtn = document.createElement('button');
+    const closeBtn = createEl('button');
     closeBtn.type = 'button';
     closeBtn.className = 'image-preview-close';
     closeBtn.setAttribute('aria-label', 'Close image viewer');
@@ -6347,9 +6442,9 @@
     });
     header.append(closeBtn);
 
-    const stage = document.createElement('div');
+    const stage = createEl('div');
     stage.className = 'image-preview-stage';
-    const previewImg = document.createElement('img');
+    const previewImg = createEl('img');
     previewImg.setAttribute('src', preview.src);
     previewImg.setAttribute('alt', preview.alt);
     if (preview.title) {
@@ -6372,16 +6467,16 @@
     modal.append(header, stage);
 
     if (preview.caption || preview.linkHref) {
-      const footer = document.createElement('div');
+      const footer = createEl('div');
       footer.className = 'image-preview-footer';
       if (preview.caption) {
-        const captionEl = document.createElement('p');
+        const captionEl = createEl('p');
         captionEl.className = 'image-preview-caption';
         captionEl.textContent = preview.caption;
         footer.append(captionEl);
       }
       if (preview.linkHref) {
-        const externalLink = document.createElement('a');
+        const externalLink = createEl('a');
         externalLink.className = 'image-preview-link';
         externalLink.setAttribute('href', preview.linkHref);
         externalLink.setAttribute('target', '_blank');
@@ -6405,6 +6500,7 @@
       }
     };
 
+    setOfflineImagePreviewBackgroundInert(modal);
     modal.hidden = false;
     focusElement(closeBtn);
   }
@@ -6415,9 +6511,36 @@
   ) {
     document.addEventListener('keydown', (event) => {
       if (!imagePreviewEl || imagePreviewEl.hidden) return;
+      if (event.defaultPrevented) return;
       if (event.key === 'Escape') {
         event.preventDefault();
         closeOfflineImagePreview(true);
+        return;
+      }
+      if (event.key !== 'Tab') return;
+      const focusable = getOfflinePreviewFocusableElements(imagePreviewEl);
+      if (focusable.length === 0) {
+        event.preventDefault();
+        focusElement(imagePreviewEl);
+        return;
+      }
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      const activeEl = document.activeElement;
+      const next =
+        !activeEl || !isNodeWithin(imagePreviewEl, activeEl)
+          ? event.shiftKey
+            ? last
+            : first
+          : event.shiftKey &&
+              (activeEl === first || activeEl === imagePreviewEl)
+            ? last
+            : !event.shiftKey && activeEl === last
+              ? first
+              : null;
+      if (next) {
+        event.preventDefault();
+        focusElement(next);
       }
     });
   }
@@ -6523,7 +6646,7 @@
     }
     const readerBaseUrl =
       resolveSafeHttpHref(article.external_url) || article.url;
-    const body = document.createElement('div');
+    const body = createEl('div');
     body.className = 'article-body';
     body.setAttribute('dir', 'auto');
     const resolvedArticleLang =
@@ -6649,7 +6772,7 @@
       const selectedValue = hasSavedVoice ? preferredVoiceURI : '';
 
       voiceSelect.replaceChildren();
-      const autoOption = document.createElement('option');
+      const autoOption = createEl('option');
       autoOption.value = '';
       autoOption.textContent = 'Automatic (match article language)';
       autoOption.selected = selectedValue === '';
@@ -6657,10 +6780,10 @@
 
       const groups = groupOfflineVoicesByLanguage(availableVoices);
       for (const group of groups) {
-        const optgroup = document.createElement('optgroup');
+        const optgroup = createEl('optgroup');
         optgroup.label = group.label;
         for (const voice of group.voices) {
-          const option = document.createElement('option');
+          const option = createEl('option');
           option.value = voice.voiceURI;
           option.textContent = voice.name;
           option.selected = voice.voiceURI === selectedValue;
@@ -6935,26 +7058,26 @@
     };
 
     if (synth && speechBlocks.length > 0) {
-      ttsBar = document.createElement('div');
+      ttsBar = createEl('div');
       ttsBar.className = 'offline-tts-controls';
       ttsBar.setAttribute('role', 'group');
       ttsBar.setAttribute('aria-label', 'Read aloud controls');
       ttsBar.setAttribute('data-offline-tts-controls', 'true');
 
-      toggleSpeechBtn = document.createElement('button');
+      toggleSpeechBtn = createEl('button');
       toggleSpeechBtn.type = 'button';
       toggleSpeechBtn.setAttribute('data-offline-speech-toggle', 'true');
       toggleSpeechBtn.textContent = 'Listen';
       toggleSpeechBtn.addEventListener('click', toggleOfflineSpeech);
 
-      stopSpeechBtn = document.createElement('button');
+      stopSpeechBtn = createEl('button');
       stopSpeechBtn.type = 'button';
       stopSpeechBtn.setAttribute('data-offline-speech-stop', 'true');
       stopSpeechBtn.textContent = 'Stop';
       stopSpeechBtn.hidden = true;
       stopSpeechBtn.addEventListener('click', stopOfflineSpeech);
 
-      prevBlockBtn = document.createElement('button');
+      prevBlockBtn = createEl('button');
       prevBlockBtn.type = 'button';
       prevBlockBtn.setAttribute('data-offline-speech-prev', 'true');
       prevBlockBtn.textContent = 'Previous';
@@ -6967,7 +7090,7 @@
       });
       prevBlockBtn.addEventListener('keydown', guardOfflineAriaDisabledKeydown);
 
-      nextBlockBtn = document.createElement('button');
+      nextBlockBtn = createEl('button');
       nextBlockBtn.type = 'button';
       nextBlockBtn.setAttribute('data-offline-speech-next', 'true');
       nextBlockBtn.textContent = 'Next';
@@ -6980,7 +7103,7 @@
       });
       nextBlockBtn.addEventListener('keydown', guardOfflineAriaDisabledKeydown);
 
-      slowerBtn = document.createElement('button');
+      slowerBtn = createEl('button');
       slowerBtn.type = 'button';
       slowerBtn.setAttribute('data-offline-speech-slower', 'true');
       slowerBtn.textContent = 'Slower';
@@ -6990,13 +7113,13 @@
       });
       slowerBtn.addEventListener('keydown', guardOfflineAriaDisabledKeydown);
 
-      rateBadge = document.createElement('span');
+      rateBadge = createEl('span');
       rateBadge.className = 'offline-tts-rate';
       rateBadge.setAttribute('role', 'status');
       rateBadge.setAttribute('aria-live', 'polite');
       rateBadge.setAttribute('data-offline-speech-rate', 'true');
 
-      fasterBtn = document.createElement('button');
+      fasterBtn = createEl('button');
       fasterBtn.type = 'button';
       fasterBtn.setAttribute('data-offline-speech-faster', 'true');
       fasterBtn.textContent = 'Faster';
@@ -7006,10 +7129,10 @@
       });
       fasterBtn.addEventListener('keydown', guardOfflineAriaDisabledKeydown);
 
-      const voiceLabel = document.createElement('label');
+      const voiceLabel = createEl('label');
       voiceLabel.className = 'offline-tts-voice-label';
       voiceLabel.textContent = 'Voice ';
-      voiceSelect = document.createElement('select');
+      voiceSelect = createEl('select');
       voiceSelect.setAttribute('data-offline-speech-voice', 'true');
       populateVoiceOptions();
       voiceSelect.addEventListener('change', () => {
@@ -7025,7 +7148,7 @@
       });
       voiceLabel.append(voiceSelect);
 
-      autoAdvanceBtn = document.createElement('button');
+      autoAdvanceBtn = createEl('button');
       autoAdvanceBtn.type = 'button';
       autoAdvanceBtn.setAttribute('data-offline-speech-auto-advance', 'true');
       autoAdvanceBtn.textContent = 'Auto-advance';
@@ -7060,6 +7183,9 @@
      * @param {KeyboardEvent} event
      */
     const onReaderKeydown = (event) => {
+      if (imagePreviewEl && !imagePreviewEl.hidden) {
+        return;
+      }
       if (
         event.defaultPrevented ||
         event.ctrlKey ||
@@ -7377,9 +7503,9 @@
     /** @type {HTMLElement | null} */
     let heroContainer = null;
     if (heroSrc && shouldShowOfflineHero(heroSrc, body, readerBaseUrl)) {
-      heroContainer = document.createElement('div');
+      heroContainer = createEl('div');
       heroContainer.className = 'article-hero';
-      const heroImg = document.createElement('img');
+      const heroImg = createEl('img');
       heroImg.setAttribute('src', heroSrc);
       heroImg.setAttribute(
         'alt',
@@ -10209,7 +10335,7 @@
       heading.textContent = headlineText;
     }
 
-    const summary = document.createElement('p');
+    const summary = createEl('p');
     summary.textContent =
       (typeof briefing?.summary === 'string' && briefing.summary) ||
       (typeof digest.summary === 'string' && digest.summary) ||
@@ -10309,12 +10435,12 @@
       uncertaintyText,
       sectionKey,
     ) => {
-      const li = document.createElement('li');
-      const card = document.createElement('article');
+      const li = createEl('li');
+      const card = createEl('article');
       card.setAttribute('data-article-id', record.id);
       card.setAttribute('data-digest-section', sectionKey);
 
-      const titleEl = document.createElement('h3');
+      const titleEl = createEl('h3');
       titleEl.append(makeArticleLink(record));
       card.append(titleEl);
 
@@ -10331,25 +10457,25 @@
         metaParts.push('Hidden');
       }
       if (metaParts.length > 0) {
-        const meta = document.createElement('p');
+        const meta = createEl('p');
         meta.className = 'feed';
         meta.textContent = metaParts.join(' · ');
         card.append(meta);
       }
 
       if (reasonText) {
-        const reasonEl = document.createElement('p');
+        const reasonEl = createEl('p');
         reasonEl.className = 'story-reason';
         reasonEl.textContent = reasonText;
         card.append(reasonEl);
       } else if (record.summary) {
-        const excerpt = document.createElement('p');
+        const excerpt = createEl('p');
         excerpt.textContent = readableText(record.summary).slice(0, 240);
         card.append(excerpt);
       }
 
       if (uncertaintyText) {
-        const uncEl = document.createElement('p');
+        const uncEl = createEl('p');
         uncEl.className = 'feed';
         uncEl.textContent = uncertaintyText;
         card.append(uncEl);
@@ -10408,12 +10534,12 @@
       }
       if (storyElements.length === 0) return;
 
-      const section = document.createElement('section');
+      const section = createEl('section');
       section.className = 'digest-section';
       section.setAttribute('data-digest-section', sectionKey);
-      const h2 = document.createElement('h2');
+      const h2 = createEl('h2');
       h2.textContent = sectionTitle;
-      const list = document.createElement('ul');
+      const list = createEl('ul');
       list.className = 'digest-stories';
       for (const el of storyElements) {
         list.append(el);
@@ -10432,14 +10558,14 @@
       (item) => typeof item === 'string' && item.trim().length > 0,
     );
     if (takeaways.length > 0) {
-      const takeawaySection = document.createElement('section');
+      const takeawaySection = createEl('section');
       takeawaySection.className = 'digest-section';
       takeawaySection.setAttribute('data-digest-section', 'takeaways');
-      const h2 = document.createElement('h2');
+      const h2 = createEl('h2');
       h2.textContent = 'Key takeaways';
-      const ul = document.createElement('ul');
+      const ul = createEl('ul');
       for (const point of takeaways) {
-        const li = document.createElement('li');
+        const li = createEl('li');
         li.textContent = point.trim();
         ul.append(li);
       }
@@ -10455,14 +10581,14 @@
       (item) => typeof item === 'string' && item.trim().length > 0,
     );
     if (uncertaintyNotes.length > 0) {
-      const uncertaintySection = document.createElement('section');
+      const uncertaintySection = createEl('section');
       uncertaintySection.className = 'digest-section';
       uncertaintySection.setAttribute('data-digest-section', 'uncertainty');
-      const h2 = document.createElement('h2');
+      const h2 = createEl('h2');
       h2.textContent = 'Coverage notes';
-      const ul = document.createElement('ul');
+      const ul = createEl('ul');
       for (const note of uncertaintyNotes) {
-        const li = document.createElement('li');
+        const li = createEl('li');
         li.textContent = note.trim();
         ul.append(li);
       }
@@ -10546,20 +10672,20 @@
       }
       if (!themeName && !themeSummary && themeStoryItems.length === 0) continue;
 
-      const themeDiv = document.createElement('div');
+      const themeDiv = createEl('div');
       themeDiv.className = 'theme-card';
       if (themeName) {
-        const h3 = document.createElement('h3');
+        const h3 = createEl('h3');
         h3.textContent = themeName;
         themeDiv.append(h3);
       }
       if (themeSummary) {
-        const p = document.createElement('p');
+        const p = createEl('p');
         p.textContent = themeSummary;
         themeDiv.append(p);
       }
       if (themeStoryItems.length > 0) {
-        const ul = document.createElement('ul');
+        const ul = createEl('ul');
         ul.className = 'digest-stories';
         for (const li of themeStoryItems) {
           ul.append(li);
@@ -10569,10 +10695,10 @@
       themeCards.push(themeDiv);
     }
     if (themeCards.length > 0) {
-      const themesSection = document.createElement('section');
+      const themesSection = createEl('section');
       themesSection.className = 'digest-section';
       themesSection.setAttribute('data-digest-section', 'themes');
-      const h2 = document.createElement('h2');
+      const h2 = createEl('h2');
       h2.textContent = 'Themes';
       themesSection.append(h2, ...themeCards);
       results.append(themesSection);
@@ -10882,7 +11008,7 @@
 
           results.replaceChildren();
           if (!recoveryItems.length) {
-            const empty = document.createElement('p');
+            const empty = createEl('p');
             empty.tabIndex = -1;
             empty.textContent = 'No cached stories in this view.';
             results.append(empty);
@@ -10902,10 +11028,10 @@
           const renderedCards = [];
           for (const item of visibleRecoveryItems) {
             const article = item.cached;
-            const card = document.createElement('article');
+            const card = createEl('article');
             card.setAttribute('data-article-id', article.id);
 
-            const title = document.createElement('h2');
+            const title = createEl('h2');
             title.append(makeArticleLink(article));
             card.append(title);
 
@@ -10917,13 +11043,13 @@
             const relTime = formatRelativeRecoveryTime(item.stateChangedAt);
             if (relTime) metaParts.push(relTime);
 
-            const meta = document.createElement('p');
+            const meta = createEl('p');
             meta.className = 'feed';
             meta.setAttribute('data-hide-reason', reason);
             meta.textContent = metaParts.join(' · ');
             card.append(meta);
 
-            const excerpt = document.createElement('p');
+            const excerpt = createEl('p');
             excerpt.textContent = getCachedArticleExcerpt(article);
             card.append(excerpt);
 
@@ -10937,9 +11063,9 @@
           /** @type {HTMLButtonElement | null} */
           let showMoreBtn = null;
           if (remainingCount > 0) {
-            const moreWrap = document.createElement('div');
+            const moreWrap = createEl('div');
             moreWrap.className = 'actions';
-            showMoreBtn = document.createElement('button');
+            showMoreBtn = createEl('button');
             showMoreBtn.type = 'button';
             showMoreBtn.setAttribute('data-action', 'show-more');
             showMoreBtn.textContent = `Show more (${remainingCount} remaining)`;
@@ -11024,12 +11150,12 @@
 
           if (recoveryFeed) {
             recoveryFeed.replaceChildren();
-            const allOpt = document.createElement('option');
+            const allOpt = createEl('option');
             allOpt.value = '';
             allOpt.textContent = 'All feeds';
             recoveryFeed.append(allOpt);
             for (const feedOpt of projected.feeds) {
-              const option = document.createElement('option');
+              const option = createEl('option');
               option.value = feedOpt.id;
               option.textContent = `${feedOpt.title}${feedOpt.enabled ? '' : ' (Paused)'} (${feedOpt.count})`;
               recoveryFeed.append(option);
@@ -11043,7 +11169,7 @@
             ) {
               recoveryReasons.replaceChildren();
               for (const option of RECOVERY_REASON_OPTIONS) {
-                const btn = document.createElement('button');
+                const btn = createEl('button');
                 btn.type = 'button';
                 btn.setAttribute('data-reason', option.value);
                 btn.addEventListener('click', () => {
