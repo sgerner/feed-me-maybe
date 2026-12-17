@@ -12,6 +12,7 @@
     subscribeSessionAuth,
   } from '#lib/client/session-auth.ts';
   import { buildLoginHref } from '#lib/redirect.ts';
+  import { stripFeedHandoffParams } from '#lib/share-target.ts';
   import FeedConfirmDialog from '#lib/components/FeedConfirmDialog.svelte';
   import FeedIcon from '#lib/components/FeedIcon.svelte';
   import OpmlImportSummary from '#lib/components/OpmlImportSummary.svelte';
@@ -215,20 +216,19 @@
     if (initialSubscribeUrl && !handledInitialSubscribeUrl) {
       handledInitialSubscribeUrl = true;
       openAddFeed?.(initialSubscribeUrl);
-      if (typeof window !== 'undefined') {
-        try {
-          const currentUrl = new URL(window.location.href);
-          if (currentUrl.searchParams.has('subscribe')) {
-            currentUrl.searchParams.delete('subscribe');
-            window.history?.replaceState?.(
-              window.history.state,
-              '',
-              `${currentUrl.pathname}${currentUrl.search}${currentUrl.hash}`,
-            );
-          }
-        } catch {
-          // Ignore restricted history environments.
+    }
+    if (typeof window !== 'undefined') {
+      try {
+        const currentUrl = new URL(window.location.href);
+        if (stripFeedHandoffParams(currentUrl.searchParams)) {
+          window.history?.replaceState?.(
+            window.history.state,
+            '',
+            `${currentUrl.pathname}${currentUrl.search}${currentUrl.hash}`,
+          );
         }
+      } catch {
+        // Ignore restricted history environments.
       }
     }
     const unregisterShortcuts = shortcutShell?.registerViewHandler({

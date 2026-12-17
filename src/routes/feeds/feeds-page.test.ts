@@ -387,6 +387,131 @@ describe('/feeds +page.server load', () => {
       handoffPath,
     );
   });
+
+  it('extracts Web Share Target URLs and handles into initialSubscribeUrl with precedence, safety, and login returnTo preservation', async () => {
+    const { buildLoginHref, safeReturnTo } = await import('#lib/redirect.ts');
+
+    const loadInitialUrl = async (query: string) =>
+      (
+        (await load({
+          locals: { sessionId: 'sess-1' },
+          url: new URL(`http://localhost/feeds${query}`),
+        } as Parameters<typeof load>[0])) as {
+          initialSubscribeUrl: string;
+        }
+      ).initialSubscribeUrl;
+
+    // Direct share_url
+    expect(
+      await loadInitialUrl(
+        `?share_url=${encodeURIComponent('https://example.com/rss.xml')}`,
+      ),
+    ).toBe('https://example.com/rss.xml');
+
+    // Android-style share_text prose with embedded URL, newlines, quotes, and trailing punctuation
+    expect(
+      await loadInitialUrl(
+        `?share_text=${encodeURIComponent('Great article!\nRead it at (https://blog.example.com/feed.xml).')}&share_title=Blog`,
+      ),
+    ).toBe('https://blog.example.com/feed.xml');
+
+    // Balanced parentheses in URLs are preserved while outer punctuation is trimmed
+    expect(
+      await loadInitialUrl(
+        `?share_text=${encodeURIComponent('See (https://en.wikipedia.org/wiki/RSS_(file_format)), thanks!')}`,
+      ),
+    ).toBe('https://en.wikipedia.org/wiki/RSS_(file_format)');
+
+    // share_title fallback when share_url and share_text have no URL
+    expect(
+      await loadInitialUrl(
+        `?share_text=${encodeURIComponent('Worth following')}&share_title=${encodeURIComponent('https://title.example.com/atom.xml')}`,
+      ),
+    ).toBe('https://title.example.com/atom.xml');
+
+    // Precedence: subscribe > share_url > share_text > share_title
+    expect(
+      await loadInitialUrl(
+        `?subscribe=${encodeURIComponent('https://subscribe.example.com/rss.xml')}&share_url=${encodeURIComponent('https://share-url.example.com/rss.xml')}&share_text=${encodeURIComponent('https://share-text.example.com/rss.xml')}`,
+      ),
+    ).toBe('https://subscribe.example.com/rss.xml');
+    expect(
+      await loadInitialUrl(
+        `?share_url=${encodeURIComponent('https://share-url.example.com/rss.xml')}&share_text=${encodeURIComponent('https://share-text.example.com/rss.xml')}&share_title=${encodeURIComponent('https://share-title.example.com/rss.xml')}`,
+      ),
+    ).toBe('https://share-url.example.com/rss.xml');
+    expect(
+      await loadInitialUrl(
+        `?share_url=not-a-url&share_text=${encodeURIComponent('Follow https://share-text.example.com/rss.xml')}&share_title=${encodeURIComponent('https://share-title.example.com/rss.xml')}`,
+      ),
+    ).toBe('https://share-text.example.com/rss.xml');
+
+    // web+feed: and feed:// links inside share_text
+    expect(
+      await loadInitialUrl(
+        `?share_text=${encodeURIComponent('Subscribe via web+feed://example.com/feed.xml!')}`,
+      ),
+    ).toBe('web+feed://example.com/feed.xml');
+    expect(
+      await loadInitialUrl(
+        `?share_text=${encodeURIComponent('Try feed:https://example.com/atom.xml,')}`,
+      ),
+    ).toBe('feed:https://example.com/atom.xml');
+
+    // Supported Mastodon and Bluesky @handles
+    expect(
+      await loadInitialUrl(
+        `?share_text=${encodeURIComponent('Follow @alice@mastodon.social!')}`,
+      ),
+    ).toBe('@alice@mastodon.social');
+    expect(
+      await loadInitialUrl(
+        `?share_text=${encodeURIComponent('Check out (@alice.bsky.social).')}`,
+      ),
+    ).toBe('@alice.bsky.social');
+
+    // Plain text, unsafe schemes, invalid URLs, and oversized payloads are rejected
+    expect(
+      await loadInitialUrl(
+        `?share_text=${encodeURIComponent('Just plain text without any link or handle')}&share_title=Note`,
+      ),
+    ).toBe('');
+    expect(
+      await loadInitialUrl(
+        `?share_url=${encodeURIComponent('javascript:alert(1)')}`,
+      ),
+    ).toBe('');
+    expect(
+      await loadInitialUrl(
+        `?share_text=${encodeURIComponent('data:text/html,<script>alert(1)</script>')}`,
+      ),
+    ).toBe('');
+    expect(
+      await loadInitialUrl(
+        `?share_text=${encodeURIComponent('web+feed://javascript:alert(1)')}`,
+      ),
+    ).toBe('');
+    expect(
+      await loadInitialUrl(
+        `?share_text=${encodeURIComponent(`https://example.com/${'a'.repeat(2050)}`)}`,
+      ),
+    ).toBe('');
+    expect(
+      await loadInitialUrl(
+        `?share_text=${encodeURIComponent(`${'x'.repeat(2050)} https://example.com/feed.xml`)}`,
+      ),
+    ).toBe('');
+
+    // Login redirect preserves Web Share Target query string in returnTo
+    const shareHandoffPath =
+      '/feeds?share_text=Check+out+https%3A%2F%2Fexample.com%2Ffeed.xml&share_title=Example';
+    const loginHref = buildLoginHref(shareHandoffPath);
+    const parsedLogin = new URL(loginHref, 'http://localhost');
+    expect(parsedLogin.pathname).toBe('/login');
+    expect(safeReturnTo(parsedLogin.searchParams.get('returnTo'))).toBe(
+      shareHandoffPath,
+    );
+  });
 });
 
 const repoRoot = process.cwd();

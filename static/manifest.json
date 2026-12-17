@@ -16,6 +16,15 @@
       "url": "/feeds?subscribe=%s"
     }
   ],
+  "share_target": {
+    "action": "/feeds",
+    "method": "GET",
+    "params": {
+      "title": "share_title",
+      "text": "share_text",
+      "url": "share_url"
+    }
+  },
   "shortcuts": [
     {
       "name": "Inbox",

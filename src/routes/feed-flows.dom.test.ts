@@ -3910,24 +3910,29 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
       expect(prefilledInput).toBeTruthy();
       expect(prefilledInput.value).toBe('https://example.com/feed.xml');
 
-      // Initial enter / post-login afterNavigate on /feeds?subscribe=... keeps the handoff modal open
+      // Initial enter / post-login afterNavigate on /feeds?subscribe=... and share target params keeps the handoff modal open
       const registeredAfterNavigate = navMocks.afterNavigate.mock.calls.at(
         -1,
       )?.[0] as ((nav: { to: { url: URL } | null }) => void) | undefined;
       expect(registeredAfterNavigate).toBeTypeOf('function');
-      registeredAfterNavigate!({
-        to: {
-          url: new URL(
-            'http://localhost/feeds?subscribe=https%3A%2F%2Fexample.com%2Ffeed.xml',
-          ),
-        },
-      });
-      flushSync();
-      expect(env.container.querySelector('[role="dialog"]')).toBeTruthy();
-      expect(
-        (env.document.getElementById('modal-feed-url') as HTMLInputElement)
-          ?.value,
-      ).toBe('https://example.com/feed.xml');
+      for (const handoffUrl of [
+        'http://localhost/feeds?subscribe=https%3A%2F%2Fexample.com%2Ffeed.xml',
+        'http://localhost/feeds?share_url=https%3A%2F%2Fexample.com%2Ffeed.xml',
+        'http://localhost/feeds?share_text=Read%20https%3A%2F%2Fexample.com%2Ffeed.xml',
+        'http://localhost/feeds?share_title=https%3A%2F%2Fexample.com%2Ffeed.xml',
+      ]) {
+        registeredAfterNavigate!({
+          to: {
+            url: new URL(handoffUrl),
+          },
+        });
+        flushSync();
+        expect(env.container.querySelector('[role="dialog"]')).toBeTruthy();
+        expect(
+          (env.document.getElementById('modal-feed-url') as HTMLInputElement)
+            ?.value,
+        ).toBe('https://example.com/feed.xml');
+      }
 
       // Navigating away to another route closes the modal and clears the initial URL
       registeredAfterNavigate!({
