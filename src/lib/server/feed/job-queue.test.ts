@@ -137,6 +137,7 @@ describe('feed job queue', () => {
     });
     expect(aiMocks.processArticle).toHaveBeenCalledWith('paused-ai-article', {
       isFinalAttempt: false,
+      isManual: expect.any(Function),
       signal: expect.any(AbortSignal),
     });
   });
@@ -1424,6 +1425,7 @@ describe('feed job queue', () => {
     expect(getJob(aiJob.id)?.status).toBe('completed');
     expect(aiMocks.processArticle).toHaveBeenCalledWith('ai-behind-deferred', {
       isFinalAttempt: false,
+      isManual: expect.any(Function),
       signal: expect.any(AbortSignal),
     });
   });
@@ -1954,6 +1956,7 @@ describe('feed job queue', () => {
       expect(getJob(jevJob.id)?.status).toBe('completed');
       expect(aiMocks.processArticle).toHaveBeenCalledWith('art-crawl-fail', {
         isFinalAttempt: false,
+        isManual: expect.any(Function),
         signal: expect.any(AbortSignal),
       });
       expect(jevMocks.processJevArticle).toHaveBeenCalledWith('art-crawl-fail');
@@ -2082,6 +2085,7 @@ describe('feed job queue', () => {
       {
         interactive: true,
         isFinalAttempt: false,
+        isManual: expect.any(Function),
         signal: expect.any(AbortSignal),
       },
     );
