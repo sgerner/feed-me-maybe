@@ -69,6 +69,14 @@
         description: 'Send focused article to external service',
       },
       { key: 'm', description: 'Toggle read / unread for focused article' },
+      {
+        key: 'Shift + K',
+        description: 'Mark unread articles above focused article as read',
+      },
+      {
+        key: 'Shift + J',
+        description: 'Mark unread articles below focused article as read',
+      },
       { key: 'l', description: 'Like or boost focused article' },
       { key: 'x', description: 'Dislike and hide focused article' },
       { key: 'Enter', description: 'Open article (when focused)' },

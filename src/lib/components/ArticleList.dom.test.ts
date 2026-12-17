@@ -15,6 +15,7 @@ import {
   SHORTCUT_SHELL_CONTEXT_KEY,
   type ShortcutKeyEvent,
   type ShortcutShellContext,
+  type ShortcutViewRegistration,
 } from '#lib/utils/keyboard-shortcuts.ts';
 
 const navMocks = vi.hoisted(() => ({
@@ -2901,5 +2902,485 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
         configurable: true,
       });
     }
+  });
+
+  it('renders Mark above/below as read with accurate disabled states, updates unread-only streams with Undo and rollback, and handles Shift+K / Shift+J with shortcut gating and offline queueing', async () => {
+    const registeredShortcut: { current: ShortcutViewRegistration | null } = {
+      current: null,
+    };
+    const shortcutShellContext: ShortcutShellContext = {
+      registerViewHandler: (handler) => {
+        registeredShortcut.current = handler;
+        return () => {
+          registeredShortcut.current = null;
+        };
+      },
+      focusMainContent: vi.fn(),
+    };
+
+    const snapshotDeltas: number[] = [];
+    const articles = [
+      {
+        id: 'pos-1',
+        url: 'https://example.com/1',
+        title: 'Story One',
+        feed_title: 'Feed A',
+        read: false,
+        saved: false,
+        hidden: false,
+      },
+      {
+        id: 'pos-2',
+        url: 'https://example.com/2',
+        title: 'Story Two',
+        feed_title: 'Feed A',
+        read: true,
+        saved: false,
+        hidden: false,
+      },
+      {
+        id: 'pos-3',
+        url: 'https://example.com/3',
+        title: 'Story Three',
+        feed_title: 'Feed A',
+        read: false,
+        saved: false,
+        hidden: false,
+      },
+      {
+        id: 'pos-4',
+        url: 'https://example.com/4',
+        title: 'Story Four',
+        feed_title: 'Feed A',
+        read: false,
+        saved: false,
+        hidden: false,
+        local_only: true,
+      },
+      {
+        id: 'pos-5',
+        url: 'https://example.com/5',
+        title: 'Story Five',
+        feed_title: 'Feed A',
+        read: false,
+        saved: false,
+        hidden: false,
+      },
+    ];
+
+    mounted = mount(ArticleList, {
+      target: env.container,
+      context: new Map([[SHORTCUT_SHELL_CONTEXT_KEY, shortcutShellContext]]),
+      props: {
+        articles,
+        unreadOnly: true,
+        showInfiniteScroll: false,
+        onSnapshotCountDelta: (delta: number) => snapshotDeltas.push(delta),
+      },
+    });
+    flushSync();
+
+    // Verify disabled states on first, middle, and last cards
+    const firstAbove = env.container.querySelector<HTMLButtonElement>(
+      '#article-pos-1 button[aria-label="Mark above as read Story One"]',
+    );
+    const firstBelow = env.container.querySelector<HTMLButtonElement>(
+      '#article-pos-1 button[aria-label="Mark below as read Story One"]',
+    );
+    const middleAbove = env.container.querySelector<HTMLButtonElement>(
+      '#article-pos-3 button[aria-label="Mark above as read Story Three"]',
+    );
+    const middleBelow = env.container.querySelector<HTMLButtonElement>(
+      '#article-pos-3 button[aria-label="Mark below as read Story Three"]',
+    );
+    const lastAbove = env.container.querySelector<HTMLButtonElement>(
+      '#article-pos-5 button[aria-label="Mark above as read Story Five"]',
+    );
+    const lastBelow = env.container.querySelector<HTMLButtonElement>(
+      '#article-pos-5 button[aria-label="Mark below as read Story Five"]',
+    );
+
+    expect(firstAbove?.disabled).toBe(true);
+    expect(firstBelow?.disabled).toBe(false);
+    expect(middleAbove?.disabled).toBe(false);
+    expect(middleBelow?.disabled).toBe(false);
+    expect(lastAbove?.disabled).toBe(false);
+    expect(lastBelow?.disabled).toBe(true);
+
+    // Click "Mark above as read" on Story Three: should target only pos-1 (skipping read pos-2 and anchor pos-3)
+    csrfMocks.fetchWithCsrf
+      .mockResolvedValueOnce(
+        Response.json({
+          operationId: 'op-above-1',
+          changes: [{ articleId: 'pos-1', changed: true }],
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          restoredArticleIds: ['pos-1'],
+        }),
+      );
+
+    middleAbove!.click();
+    flushSync();
+    await tick();
+
+    expect(env.container.querySelector('#article-pos-1')).toBeNull();
+    expect(env.container.querySelector('#article-pos-3')).not.toBeNull();
+    expect(snapshotDeltas).toEqual([-1]);
+
+    await vi.waitFor(() => {
+      expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledTimes(1);
+    });
+    const [aboveUrl, aboveInit] = csrfMocks.fetchWithCsrf.mock.calls[0] as [
+      string,
+      RequestInit,
+    ];
+    expect(aboveUrl).toBe('/api/article-state');
+    expect(JSON.parse(String(aboveInit.body))).toMatchObject({
+      articleIds: ['pos-1'],
+      action: 'read',
+    });
+
+    // Click Undo on the toast and verify pos-1 is restored
+    let undoToast: ReturnType<typeof getToasts>[number] | undefined;
+    await vi.waitFor(() => {
+      undoToast = getToasts().find((t) => t.action?.label === 'Undo');
+      expect(undoToast?.message).toBe('Marked 1 article as read');
+    });
+    await undoToast!.action!.run();
+    flushSync();
+    await tick();
+
+    expect(env.container.querySelector('#article-pos-1')).not.toBeNull();
+    expect(snapshotDeltas).toEqual([-1, 1]);
+    for (const toast of [...getToasts()]) {
+      removeToast(toast.id);
+    }
+
+    // Focus Story Three and verify Shift+K rolls back on non-transient HTTP 400
+    const middleLink = env.container.querySelector<HTMLAnchorElement>(
+      '#article-pos-3 a.article-card-link',
+    );
+    middleLink!.focus();
+    middleLink!.dispatchEvent(
+      new env.window.Event('focusin', { bubbles: true }),
+    );
+    flushSync();
+
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({ error: 'Invalid request' }, { status: 400 }),
+    );
+    const shiftKEvent: ShortcutKeyEvent = {
+      key: 'K',
+      shiftKey: true,
+      target: middleLink,
+      preventDefault: vi.fn(),
+    };
+    expect(registeredShortcut.current?.onShortcut?.(shiftKEvent)).toBe(true);
+    expect(shiftKEvent.preventDefault).toHaveBeenCalled();
+    flushSync();
+    await tick();
+
+    await vi.waitFor(() => {
+      expect(env.container.querySelector('#article-pos-1')).not.toBeNull();
+    });
+    expect(snapshotDeltas).toEqual([-1, 1, -1, 1]);
+
+    // Gating: Shift+J must NOT fire when an overflow menu is open
+    const details = env.container.querySelector<HTMLDetailsElement>(
+      '#article-pos-3 details[data-article-overflow]',
+    );
+    details!.open = true;
+    details!.setAttribute('open', '');
+    const blockedEvent: ShortcutKeyEvent = {
+      key: 'J',
+      shiftKey: true,
+      target: middleLink,
+      preventDefault: vi.fn(),
+    };
+    expect(registeredShortcut.current?.onShortcut?.(blockedEvent)).toBe(false);
+    expect(blockedEvent.preventDefault).not.toHaveBeenCalled();
+    details!.open = false;
+    details!.removeAttribute('open');
+
+    // Now fire Shift+J offline -> optimistic removal + offline outbox enqueue
+    const prevNavigator = globalThis.navigator;
+    vi.stubGlobal('navigator', { onLine: false });
+    try {
+      const shiftJEvent: ShortcutKeyEvent = {
+        key: 'J',
+        shiftKey: true,
+        target: middleLink,
+        preventDefault: vi.fn(),
+      };
+      expect(registeredShortcut.current?.onShortcut?.(shiftJEvent)).toBe(true);
+      expect(shiftJEvent.preventDefault).toHaveBeenCalled();
+      flushSync();
+      await tick();
+
+      expect(env.container.querySelector('#article-pos-5')).toBeNull();
+      expect(env.container.querySelector('#article-pos-4')).not.toBeNull();
+      expect(env.container.querySelector('#article-pos-3')).not.toBeNull();
+      await vi.waitFor(() => {
+        expect(offlineMocks.enqueueOfflineMutation).toHaveBeenCalledWith(
+          'admin',
+          expect.objectContaining({
+            articleId: 'pos-5',
+            type: 'read',
+          }),
+        );
+      });
+    } finally {
+      vi.stubGlobal('navigator', prevNavigator);
+    }
+  });
+
+  it('handles multi-chunk partial success with UI rollback of only uncommitted articles and Undo on permanent error and offline enqueue failure', async () => {
+    const snapshotDeltas: number[] = [];
+    const targetArticles = Array.from({ length: 501 }, (_, idx) => ({
+      id: `bulk-${idx + 1}`,
+      url: `https://example.com/bulk-${idx + 1}`,
+      title: `Bulk Story ${idx + 1}`,
+      feed_title: 'Feed Bulk',
+      read: false,
+      saved: false,
+      hidden: false,
+    }));
+    const anchorArticle = {
+      id: 'bulk-anchor',
+      url: 'https://example.com/bulk-anchor',
+      title: 'Bulk Anchor',
+      feed_title: 'Feed Bulk',
+      read: false,
+      saved: false,
+      hidden: false,
+    };
+    const firstChunkIds = targetArticles.slice(0, 500).map((item) => item.id);
+
+    mounted = mount(ArticleList, {
+      target: env.container,
+      props: {
+        articles: [...targetArticles, anchorArticle],
+        unreadOnly: true,
+        showInfiniteScroll: false,
+        onSnapshotCountDelta: (delta: number) => snapshotDeltas.push(delta),
+      },
+    });
+    flushSync();
+
+    // 1. Chunk 1 (500) succeeds, Chunk 2 (bulk-501) fails with permanent HTTP 400
+    csrfMocks.fetchWithCsrf
+      .mockResolvedValueOnce(
+        Response.json({
+          operationId: 'op-dom-partial-1',
+          changes: firstChunkIds.map((articleId) => ({
+            articleId,
+            changed: true,
+          })),
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({ error: 'Invalid articleId' }, { status: 400 }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          restoredArticleIds: firstChunkIds,
+        }),
+      );
+
+    const anchorAboveBtn = env.container.querySelector<HTMLButtonElement>(
+      '#article-bulk-anchor button[aria-label="Mark above as read Bulk Anchor"]',
+    );
+    anchorAboveBtn!.click();
+    flushSync();
+    await tick();
+
+    let partialToast: ReturnType<typeof getToasts>[number] | undefined;
+    await vi.waitFor(() => {
+      partialToast = getToasts().find((t) => t.action?.label === 'Undo');
+      expect(partialToast?.message).toBe(
+        'Marked 500 articles as read; 1 failed',
+      );
+    });
+    expect(partialToast?.type).toBe('warning');
+    expect(getToasts().filter((t) => t.type === 'error')).toHaveLength(0);
+
+    // Only bulk-501 rolled back in the UI; committed bulk-1..bulk-500 stay removed
+    expect(env.container.querySelector('#article-bulk-1')).toBeNull();
+    expect(env.container.querySelector('#article-bulk-500')).toBeNull();
+    expect(env.container.querySelector('#article-bulk-501')).not.toBeNull();
+    expect(env.container.querySelector('#article-bulk-anchor')).not.toBeNull();
+    const cardsAfterPartial = [
+      ...env.container.querySelectorAll<HTMLElement>('[data-article-id]'),
+    ].map((el) => el.dataset.articleId);
+    expect(cardsAfterPartial).toEqual(['bulk-501', 'bulk-anchor']);
+    expect(snapshotDeltas).toEqual([-501, 1]);
+
+    // Click Undo on the partial toast -> restores all 500 committed articles in original order
+    await partialToast!.action!.run();
+    flushSync();
+    await tick();
+
+    expect(env.container.querySelector('#article-bulk-1')).not.toBeNull();
+    expect(env.container.querySelector('#article-bulk-500')).not.toBeNull();
+    const cardsAfterUndo = [
+      ...env.container.querySelectorAll<HTMLElement>('[data-article-id]'),
+    ].map((el) => el.dataset.articleId);
+    expect(cardsAfterUndo).toHaveLength(502);
+    expect(cardsAfterUndo[0]).toBe('bulk-1');
+    expect(cardsAfterUndo[499]).toBe('bulk-500');
+    expect(cardsAfterUndo[500]).toBe('bulk-501');
+    expect(cardsAfterUndo[501]).toBe('bulk-anchor');
+    expect(snapshotDeltas).toEqual([-501, 1, 500]);
+
+    for (const toast of [...getToasts()]) {
+      removeToast(toast.id);
+    }
+
+    // 2. Chunk 1 (500) succeeds, Chunk 2 (bulk-501) hits transient 503 and offline enqueue throws QuotaExceededError
+    csrfMocks.fetchWithCsrf
+      .mockResolvedValueOnce(
+        Response.json({
+          operationId: 'op-dom-enq-1',
+          changes: firstChunkIds.map((articleId) => ({
+            articleId,
+            changed: true,
+          })),
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response('Service Unavailable', { status: 503 }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          restoredArticleIds: firstChunkIds,
+        }),
+      );
+    offlineMocks.enqueueOfflineMutation.mockRejectedValueOnce(
+      new DOMException('Quota exceeded', 'QuotaExceededError'),
+    );
+
+    const anchorAboveBtnAgain = env.container.querySelector<HTMLButtonElement>(
+      '#article-bulk-anchor button[aria-label="Mark above as read Bulk Anchor"]',
+    );
+    anchorAboveBtnAgain!.click();
+    flushSync();
+    await tick();
+
+    let enqueuePartialToast: ReturnType<typeof getToasts>[number] | undefined;
+    await vi.waitFor(() => {
+      enqueuePartialToast = getToasts().find((t) => t.action?.label === 'Undo');
+      expect(enqueuePartialToast?.message).toBe(
+        'Marked 500 articles as read; 1 could not be queued',
+      );
+    });
+    expect(enqueuePartialToast?.type).toBe('warning');
+    expect(getToasts().filter((t) => t.type === 'error')).toHaveLength(0);
+    expect(env.container.querySelector('#article-bulk-1')).toBeNull();
+    expect(env.container.querySelector('#article-bulk-500')).toBeNull();
+    expect(env.container.querySelector('#article-bulk-501')).not.toBeNull();
+    expect(snapshotDeltas).toEqual([-501, 1, 500, -501, 1]);
+
+    await enqueuePartialToast!.action!.run();
+    flushSync();
+    await tick();
+
+    expect(env.container.querySelector('#article-bulk-1')).not.toBeNull();
+    expect(env.container.querySelector('#article-bulk-500')).not.toBeNull();
+    expect(snapshotDeltas).toEqual([-501, 1, 500, -501, 1, 500]);
+
+    for (const toast of [...getToasts()]) {
+      removeToast(toast.id);
+    }
+  });
+
+  it('queues unread only for changed chunks during multi-chunk transient Undo in ArticleList', async () => {
+    for (const toast of [...getToasts()]) {
+      removeToast(toast.id);
+    }
+    const targetArticles = Array.from({ length: 501 }, (_, idx) => ({
+      id: `unchanged-${idx + 1}`,
+      url: `https://example.com/unchanged-${idx + 1}`,
+      title: `Mixed Story ${idx + 1}`,
+      feed_title: 'Feed Mixed',
+      read: false,
+      saved: false,
+      hidden: false,
+    }));
+    const anchorArticle = {
+      id: 'unchanged-anchor',
+      url: 'https://example.com/unchanged-anchor',
+      title: 'Mixed Anchor',
+      feed_title: 'Feed Mixed',
+      read: false,
+      saved: false,
+      hidden: false,
+    };
+    const firstChunkIds = targetArticles.slice(0, 500).map((item) => item.id);
+
+    mounted = mount(ArticleList, {
+      target: env.container,
+      props: {
+        articles: [...targetArticles, anchorArticle],
+        unreadOnly: true,
+        showInfiniteScroll: false,
+      },
+    });
+    flushSync();
+
+    // Chunk 1 was already read on the server; only Chunk 2 (unchanged-501) actually changed
+    csrfMocks.fetchWithCsrf
+      .mockResolvedValueOnce(
+        Response.json({
+          operationId: 'op-dom-already-read-1',
+          changes: firstChunkIds.map((articleId) => ({
+            articleId,
+            changed: false,
+          })),
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          operationId: 'op-dom-changed-2',
+          changes: [{ articleId: 'unchanged-501', changed: true }],
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response('Service Unavailable', { status: 503 }),
+      );
+
+    const anchorAboveBtn = env.container.querySelector<HTMLButtonElement>(
+      '#article-unchanged-anchor button[aria-label="Mark above as read Mixed Anchor"]',
+    );
+    anchorAboveBtn!.click();
+    flushSync();
+    await tick();
+
+    let undoToast: ReturnType<typeof getToasts>[number] | undefined;
+    await vi.waitFor(() => {
+      undoToast = getToasts().find((t) => t.action?.label === 'Undo');
+      expect(undoToast?.message).toBe('Marked 1 article as read');
+    });
+
+    offlineMocks.enqueueOfflineMutation.mockClear();
+    await undoToast!.action!.run();
+    flushSync();
+    await tick();
+
+    expect(offlineMocks.enqueueOfflineMutation).toHaveBeenCalledTimes(1);
+    expect(offlineMocks.enqueueOfflineMutation).toHaveBeenCalledWith(
+      'admin',
+      expect.objectContaining({
+        articleId: 'unchanged-501',
+        type: 'unread',
+      }),
+    );
+    // Only the changed article is restored; already-read chunk 1 articles remain out of the unread-only list
+    expect(
+      env.container.querySelector('#article-unchanged-501'),
+    ).not.toBeNull();
+    expect(env.container.querySelector('#article-unchanged-1')).toBeNull();
+    expect(env.container.querySelector('#article-unchanged-500')).toBeNull();
   });
 });
