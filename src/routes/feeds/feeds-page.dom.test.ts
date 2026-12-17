@@ -4065,4 +4065,116 @@ describe('feeds page batch delete alertdialog accessibility', () => {
       });
     }
   });
+
+  it('strips share_url, share_text, and share_title via replaceState while preserving other query params and hash', async () => {
+    const replaceState = vi.fn();
+    const originalLocation = window.location;
+    const originalHistory = window.history;
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: {
+        href: 'http://localhost/feeds?share_url=https%3A%2F%2Fexample.com%2Ffeed.xml&share_text=Read+this&share_title=Example&filter=tech#top',
+        pathname: '/feeds',
+        search:
+          '?share_url=https%3A%2F%2Fexample.com%2Ffeed.xml&share_text=Read+this&share_title=Example&filter=tech',
+        hash: '#top',
+      },
+    });
+    Object.defineProperty(window, 'history', {
+      configurable: true,
+      value: {
+        state: { idx: 2 },
+        replaceState,
+      },
+    });
+
+    try {
+      const target = document.getElementById('app') as HTMLElement;
+      mountedInstance = svelteClient.mount(FeedsPageComponent, {
+        target,
+        props: {
+          data: {
+            feeds: sampleFeeds(),
+            initialSubscribeUrl: 'https://example.com/feed.xml',
+          },
+        },
+        context: new Map([['openAddFeed', mocks.openAddFeed]]),
+      });
+      await flushUi();
+
+      expect(mocks.openAddFeed).toHaveBeenCalledTimes(1);
+      expect(mocks.openAddFeed).toHaveBeenCalledWith(
+        'https://example.com/feed.xml',
+      );
+      expect(replaceState).toHaveBeenCalledTimes(1);
+      expect(replaceState).toHaveBeenCalledWith(
+        { idx: 2 },
+        '',
+        '/feeds?filter=tech#top',
+      );
+    } finally {
+      Object.defineProperty(window, 'location', {
+        configurable: true,
+        value: originalLocation,
+      });
+      Object.defineProperty(window, 'history', {
+        configurable: true,
+        value: originalHistory,
+      });
+    }
+  });
+
+  it('strips unconsumed share params on mount without opening the modal when plain text has no URL', async () => {
+    const replaceState = vi.fn();
+    const originalLocation = window.location;
+    const originalHistory = window.history;
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: {
+        href: 'http://localhost/feeds?share_text=Just+plain+text&share_title=Note&filter=tech#top',
+        pathname: '/feeds',
+        search: '?share_text=Just+plain+text&share_title=Note&filter=tech',
+        hash: '#top',
+      },
+    });
+    Object.defineProperty(window, 'history', {
+      configurable: true,
+      value: {
+        state: { idx: 3 },
+        replaceState,
+      },
+    });
+
+    try {
+      const target = document.getElementById('app') as HTMLElement;
+      mountedInstance = svelteClient.mount(FeedsPageComponent, {
+        target,
+        props: {
+          data: {
+            feeds: sampleFeeds(),
+            initialSubscribeUrl: '',
+          },
+        },
+        context: new Map([['openAddFeed', mocks.openAddFeed]]),
+      });
+      await flushUi();
+
+      expect(mocks.openAddFeed).not.toHaveBeenCalled();
+      expect(replaceState).toHaveBeenCalledTimes(1);
+      expect(replaceState).toHaveBeenCalledWith(
+        { idx: 3 },
+        '',
+        '/feeds?filter=tech#top',
+      );
+    } finally {
+      Object.defineProperty(window, 'location', {
+        configurable: true,
+        value: originalLocation,
+      });
+      Object.defineProperty(window, 'history', {
+        configurable: true,
+        value: originalHistory,
+      });
+    }
+  });
 });
