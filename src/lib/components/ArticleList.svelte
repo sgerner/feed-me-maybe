@@ -103,13 +103,17 @@
   } from '#lib/client/article-list-pagination.ts';
   import {
     applyTriageActionToArticle,
+    BatchReadTriageError,
     executeArticleTriage,
+    executeBatchReadTriage,
     getCardTriageActions,
     invalidateReaderCounts,
     OFFLINE_SYNC_RECONCILED_EVENT,
     resolveTriageErrorToastMessage,
+    selectPositionalUnreadArticleIds,
     sendArticleToExternalService,
     shareArticleLink,
+    type PositionalDirection,
     type ReaderHideReason,
     type TriageAction,
   } from '#lib/client/triage.ts';
@@ -359,6 +363,19 @@
       loadMoreSearchParams,
     }),
   );
+  const positionalUnreadBounds = $derived.by(() => {
+    let first = -1;
+    let last = -1;
+    for (let idx = 0; idx < articles.length; idx += 1) {
+      const item = articles[idx];
+      if (!item || item.read || item.local_only || pendingArticleIds[item.id]) {
+        continue;
+      }
+      if (first === -1) first = idx;
+      last = idx;
+    }
+    return { first, last };
+  });
   const allowHiddenInStream = $derived(
     keepHiddenCards ||
       streamAllowsHiddenArticles({
@@ -1918,6 +1935,283 @@
     }
   }
 
+  async function markPositionalAsRead(
+    anchorArticleId: string,
+    direction: PositionalDirection,
+  ) {
+    const targetIds = selectPositionalUnreadArticleIds(
+      articles,
+      anchorArticleId,
+      direction,
+      pendingArticleIds,
+    );
+    if (targetIds.length === 0) {
+      addToast(
+        direction === 'above'
+          ? 'No unread articles above'
+          : 'No unread articles below',
+        'info',
+      );
+      return;
+    }
+
+    const targetIdSet = new SvelteSet<string>(targetIds);
+    const effectiveRemoveOnUnsave = Boolean(savedOnly || removeOnUnsave);
+    const previousEntries: Array<{
+      article: Article;
+      index: number;
+      nextArticle: Article;
+    }> = [];
+    const previousSnapshots = new SvelteMap<string, OfflineArticle>();
+    const removedIds = new SvelteSet<string>();
+    const updatedById = new SvelteMap<string, Article>();
+
+    for (let idx = 0; idx < articles.length; idx += 1) {
+      const item = articles[idx];
+      if (!item || !targetIdSet.has(item.id)) continue;
+      const nextArticle = applyTriageActionToArticle(item, 'read');
+      previousEntries.push({ article: item, index: idx, nextArticle });
+      previousSnapshots.set(item.id, toOfflineArticle(item));
+      const shouldRemove = matchesArticleFilter
+        ? !matchesArticleFilter(nextArticle)
+        : shouldRemoveArticleFromStream('read', {
+            unreadOnly: isUnreadOnlyView,
+            savedOnly,
+            historyOnly: isHistoryView,
+            removeOnUnsave: effectiveRemoveOnUnsave,
+            removeOnRestore,
+            keepHiddenCards,
+          });
+      if (shouldRemove) {
+        removedIds.add(item.id);
+      } else {
+        updatedById.set(item.id, nextArticle);
+      }
+    }
+
+    if (previousEntries.length === 0) return;
+
+    const nextPending: Record<string, boolean> = { ...pendingArticleIds };
+    for (const id of targetIds) {
+      nextPending[id] = true;
+    }
+    pendingArticleIds = nextPending;
+
+    const anchorCard =
+      typeof document !== 'undefined'
+        ? document.getElementById(`article-${anchorArticleId}`)
+        : null;
+    const anchorFocusGuard = anchorCard ? createFocusGuard(anchorCard) : null;
+    const hadRemovals = removedIds.size > 0;
+
+    skipEffectFocusCapture = true;
+    try {
+      articles = articles.reduce<Article[]>((acc, item) => {
+        if (removedIds.has(item.id)) return acc;
+        const updated = updatedById.get(item.id);
+        acc.push(updated ?? item);
+        return acc;
+      }, []);
+    } finally {
+      skipEffectFocusCapture = false;
+    }
+
+    const nextAnchorIndex = articles.findIndex(
+      (item: Article) => item.id === anchorArticleId,
+    );
+    if (nextAnchorIndex >= 0) {
+      focusedIndex = nextAnchorIndex;
+    }
+
+    let snapshotRemovedCount = 0;
+    for (const entry of previousEntries) {
+      if (!removedIds.has(entry.article.id)) continue;
+      if (liveOnlyArticleIds.has(entry.article.id)) {
+        onLiveArticleVisibilityChanged?.(entry.article.id, false);
+      } else if (!entry.article.local_only) {
+        snapshotRemovedCount += 1;
+      }
+    }
+    if (snapshotRemovedCount > 0) {
+      onSnapshotCountDelta?.(-snapshotRemovedCount);
+    }
+
+    if (anchorFocusGuard?.hadFocus) {
+      await tick();
+      if (
+        typeof document !== 'undefined' &&
+        isBodyOrMissingFocus(document.activeElement, document)
+      ) {
+        anchorFocusGuard.restore(() => findArticleCardAnchor(anchorArticleId), {
+          preventScroll: true,
+        });
+      }
+    }
+
+    const restoreBatchEntries = async (
+      idsToRestore?: string[],
+      options?: { updateCache?: boolean; isUndo?: boolean },
+    ) => {
+      const filterSet = idsToRestore
+        ? new SvelteSet<string>(idsToRestore)
+        : null;
+      const entriesToRestore = filterSet
+        ? previousEntries.filter((entry) => filterSet.has(entry.article.id))
+        : previousEntries;
+      if (entriesToRestore.length === 0) return;
+
+      if (options?.updateCache) {
+        void cacheArticles(
+          offlineScope(),
+          entriesToRestore.map((entry) => toOfflineArticle(entry.article)),
+        ).catch(() => undefined);
+      }
+      if (liveUpdatesDisposed) return;
+
+      const toastActionFocused = isToastActionFocused();
+      const focusInInterimRegion =
+        isFocusWithin(() => emptyState) || isFocusWithin(() => sentinelEl);
+      const restoreFocusGuard =
+        options?.isUndo &&
+        toastActionFocused &&
+        typeof document !== 'undefined' &&
+        document.activeElement instanceof HTMLElement
+          ? createFocusGuard(document.activeElement)
+          : focusInInterimRegion
+            ? createFocusGuard([() => emptyState, () => sentinelEl])
+            : anchorFocusGuard?.shouldRestore()
+              ? anchorFocusGuard
+              : null;
+
+      const next = [...articles];
+      const sortedEntries = [...entriesToRestore].sort(
+        (a, b) => a.index - b.index,
+      );
+      let snapshotRestoredCount = 0;
+
+      for (const entry of sortedEntries) {
+        const existingIdx = next.findIndex(
+          (item: Article) => item.id === entry.article.id,
+        );
+        if (existingIdx >= 0) {
+          next[existingIdx] = entry.article;
+        } else {
+          next.splice(Math.min(entry.index, next.length), 0, entry.article);
+        }
+        if (removedIds.has(entry.article.id)) {
+          removedIds.delete(entry.article.id);
+          if (liveOnlyArticleIds.has(entry.article.id)) {
+            onLiveArticleVisibilityChanged?.(entry.article.id, true);
+          } else if (!entry.article.local_only) {
+            snapshotRestoredCount += 1;
+          }
+        }
+      }
+
+      if (restoreFocusGuard) {
+        skipEffectFocusCapture = true;
+      }
+      try {
+        articles = next;
+      } finally {
+        skipEffectFocusCapture = false;
+      }
+
+      if (snapshotRestoredCount > 0) {
+        onSnapshotCountDelta?.(snapshotRestoredCount);
+      }
+
+      const restoredAnchorIdx = articles.findIndex(
+        (item: Article) => item.id === anchorArticleId,
+      );
+      if (restoredAnchorIdx >= 0) {
+        focusedIndex = restoredAnchorIdx;
+      }
+
+      if (restoreFocusGuard) {
+        await tick();
+        const fallbackFocusId =
+          restoredAnchorIdx >= 0
+            ? anchorArticleId
+            : sortedEntries[0]?.article.id;
+        if (fallbackFocusId) {
+          restoreFocusGuard.restore(
+            () => findArticleCardAnchor(fallbackFocusId),
+            { preventScroll: true },
+          );
+        }
+      }
+    };
+
+    try {
+      const result = await executeBatchReadTriage({
+        articleIds: targetIds,
+        scope: offlineScope(),
+        previousSnapshots,
+        onUndo: async (restoredIds) => {
+          await restoreBatchEntries(restoredIds, {
+            updateCache: true,
+            isUndo: true,
+          });
+        },
+      });
+
+      if (
+        result.mode === 'online' &&
+        Object.keys(result.afterByArticleId).length > 0
+      ) {
+        const reconciledArticles = articles.map((item: Article) => {
+          const after = result.afterByArticleId[item.id];
+          if (!after) return item;
+          return {
+            ...item,
+            read: after.read,
+            saved: after.saved,
+            hidden: after.hidden,
+            thumbs_up: after.thumbsUp,
+            thumbs_down: after.thumbsDown,
+            ...(item.rejected !== undefined
+              ? { rejected: after.thumbsDown }
+              : {}),
+            ...(after.boosted !== undefined ? { boosted: after.boosted } : {}),
+            ...(!after.hidden
+              ? { hide_on_open: false, hide_reason: null }
+              : {}),
+          };
+        });
+        articles = reconciledArticles;
+      }
+    } catch (err) {
+      const committedSet =
+        err instanceof BatchReadTriageError &&
+        err.committedArticleIds.length > 0
+          ? new SvelteSet<string>(err.committedArticleIds)
+          : null;
+      const rollbackIds = committedSet
+        ? targetIds.filter((id) => !committedSet.has(id))
+        : targetIds;
+      await restoreBatchEntries(rollbackIds, {
+        updateCache: false,
+        isUndo: false,
+      });
+      if (!isUnauthorizedError(err)) {
+        console.error('Batch mark as read failed', err);
+        addToast(resolveTriageErrorToastMessage(err, 'Action failed'), 'error');
+      }
+    } finally {
+      const remainingPending: Record<string, boolean> = {};
+      for (const [id, value] of Object.entries(pendingArticleIds)) {
+        if (!targetIdSet.has(id)) {
+          remainingPending[id] = value;
+        }
+      }
+      pendingArticleIds = remainingPending;
+      if (hadRemovals) {
+        void tick().then(maybeLoadMore);
+      }
+    }
+  }
+
   function syncFocusedIndexFromDom(): void {
     const active =
       typeof document !== 'undefined' &&
@@ -1969,6 +2263,16 @@
       if (e.key === 'S' || e.key === 's') {
         e.preventDefault();
         void sendArticleToExternalService(focusedArticle);
+        return true;
+      }
+      if (e.key === 'K' || e.key === 'k') {
+        e.preventDefault();
+        void markPositionalAsRead(focusedArticle.id, 'above');
+        return true;
+      }
+      if (e.key === 'J' || e.key === 'j') {
+        e.preventDefault();
+        void markPositionalAsRead(focusedArticle.id, 'below');
         return true;
       }
       return false;
@@ -4235,6 +4539,9 @@
   <div class="article-feed-grid">
     {#each articles as article, i (article.id)}
       {@const isPending = Boolean(pendingArticleIds[article.id])}
+      {@const hasUnreadAbove =
+        positionalUnreadBounds.first >= 0 && positionalUnreadBounds.first < i}
+      {@const hasUnreadBelow = positionalUnreadBounds.last > i}
       {@const cardActions = cardTriageActions(article)}
       {@const isSaved = Boolean(savedOnly || article.saved)}
       {@const isHiddenCard = Boolean(cardActions.canRestore)}
@@ -5118,6 +5425,62 @@
                         <path d="m5 12 4 4L19 6" />
                       </svg>
                       {article.read ? 'Mark as unread' : 'Mark as read'}
+                    </button>
+                    <button
+                      type="button"
+                      class="article-menu-item"
+                      aria-label="Mark above as read {article.title}"
+                      title="Mark above as read (Shift+K)"
+                      disabled={!hasUnreadAbove}
+                      onclick={(e) => {
+                        closeDisclosureMenu(e.currentTarget);
+                        void markPositionalAsRead(article.id, 'above');
+                      }}
+                    >
+                      <svg
+                        xmlns="http://www.w3.org/2000/svg"
+                        width="16"
+                        height="16"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="2"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                        aria-hidden="true"
+                      >
+                        <path d="m18 15-6-6-6 6" />
+                        <path d="M5 5h14" />
+                      </svg>
+                      Mark above as read
+                    </button>
+                    <button
+                      type="button"
+                      class="article-menu-item"
+                      aria-label="Mark below as read {article.title}"
+                      title="Mark below as read (Shift+J)"
+                      disabled={!hasUnreadBelow}
+                      onclick={(e) => {
+                        closeDisclosureMenu(e.currentTarget);
+                        void markPositionalAsRead(article.id, 'below');
+                      }}
+                    >
+                      <svg
+                        xmlns="http://www.w3.org/2000/svg"
+                        width="16"
+                        height="16"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="2"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                        aria-hidden="true"
+                      >
+                        <path d="m6 9 6 6 6-6" />
+                        <path d="M5 19h14" />
+                      </svg>
+                      Mark below as read
                     </button>
                   </div>
                 </details>

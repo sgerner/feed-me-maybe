@@ -1201,6 +1201,382 @@ export async function executeArticleTriage(options: {
   };
 }
 
+export const MAX_ARTICLE_STATE_BATCH_SIZE = 500;
+
+export type PositionalDirection = 'above' | 'below';
+
+export function chunkArticleIds(
+  articleIds: ReadonlyArray<string>,
+  chunkSize = MAX_ARTICLE_STATE_BATCH_SIZE,
+): string[][] {
+  const effectiveSize = Math.max(1, Math.floor(chunkSize));
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  for (const rawId of articleIds) {
+    const id = rawId.trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    unique.push(id);
+  }
+  const chunks: string[][] = [];
+  for (let i = 0; i < unique.length; i += effectiveSize) {
+    chunks.push(unique.slice(i, i + effectiveSize));
+  }
+  return chunks;
+}
+
+export function selectPositionalUnreadArticleIds<
+  T extends {
+    id: string;
+    read?: boolean | number | null;
+    local_only?: boolean | null;
+  },
+>(
+  articles: ReadonlyArray<T>,
+  anchorArticleId: string,
+  direction: PositionalDirection,
+  pendingArticleIds?: Readonly<Record<string, boolean>>,
+): string[] {
+  const anchorIndex = articles.findIndex((item) => item.id === anchorArticleId);
+  if (anchorIndex < 0) return [];
+
+  const start = direction === 'above' ? 0 : anchorIndex + 1;
+  const end = direction === 'above' ? anchorIndex : articles.length;
+  const targetIds: string[] = [];
+  for (let i = start; i < end; i += 1) {
+    const item = articles[i];
+    if (!item || item.read || item.local_only || pendingArticleIds?.[item.id]) {
+      continue;
+    }
+    targetIds.push(item.id);
+  }
+  return targetIds;
+}
+
+export class BatchReadTriageError extends Error {
+  committedArticleIds: string[];
+
+  constructor(message: string, committedArticleIds: string[] = []) {
+    super(message);
+    this.name = 'BatchReadTriageError';
+    this.committedArticleIds = committedArticleIds;
+  }
+}
+
+function formatBatchReadToastLabel(count: number): string {
+  return count === 1
+    ? 'Marked 1 article as read'
+    : `Marked ${count} articles as read`;
+}
+
+export async function executeBatchReadTriage(options: {
+  articleIds: ReadonlyArray<string>;
+  scope: string;
+  previousSnapshots?: ReadonlyMap<string, OfflineArticle>;
+  onUndo?: (restoredArticleIds?: string[]) => void | Promise<void>;
+  silent?: boolean;
+}): Promise<{
+  mode: 'offline' | 'online';
+  operationIds: string[];
+  changedArticleIds: string[];
+  afterByArticleId: Record<string, ArticleStatePayload>;
+}> {
+  const {
+    articleIds,
+    scope,
+    previousSnapshots,
+    onUndo,
+    silent = false,
+  } = options;
+  const chunks = chunkArticleIds(articleIds, MAX_ARTICLE_STATE_BATCH_SIZE);
+  const uniqueIds = chunks.flat();
+  if (uniqueIds.length === 0) {
+    return {
+      mode: 'online',
+      operationIds: [],
+      changedArticleIds: [],
+      afterByArticleId: {},
+    };
+  }
+
+  const enqueueOfflineReadBatch = async (
+    ids: ReadonlyArray<string>,
+    blockedStatus?: number,
+  ): Promise<void> => {
+    if (ids.length === 0) return;
+    await enqueueTriageMutations(
+      scope,
+      ids.map((articleId) => {
+        const intent = createMutationIntentMetadata(articleId);
+        const snapshot = previousSnapshots?.get(articleId);
+        return {
+          articleId,
+          type: 'read' as const,
+          idempotencyKey: intent.idempotencyKey,
+          queuedAt: intent.queuedAt,
+          ...(blockedStatus !== undefined ? { blockedStatus } : {}),
+          ...(snapshot ? { articleSnapshot: snapshot } : {}),
+        };
+      }),
+    );
+  };
+
+  const enqueueTransientFallback = async (
+    remainingIds: ReadonlyArray<string>,
+    operationIds: string[],
+    changedArticleIds: string[],
+    afterByArticleId: Record<string, ArticleStatePayload>,
+  ): Promise<{
+    mode: 'offline';
+    operationIds: string[];
+    changedArticleIds: string[];
+    afterByArticleId: Record<string, ArticleStatePayload>;
+  }> => {
+    await enqueueOfflineReadBatch(remainingIds);
+    if (!silent) {
+      addToast(
+        remainingIds.length === 1
+          ? 'Action queued — will sync when you’re online'
+          : `${remainingIds.length} articles queued — will sync when you’re online`,
+        'info',
+      );
+    }
+    return {
+      mode: 'offline',
+      operationIds,
+      changedArticleIds,
+      afterByArticleId,
+    };
+  };
+
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return enqueueTransientFallback(uniqueIds, [], [], {});
+  }
+
+  const operationIds: string[] = [];
+  const committedArticleIds: string[] = [];
+  const changedArticleIds: string[] = [];
+  const afterByArticleId: Record<string, ArticleStatePayload> = {};
+  const operationArticleIds = new Map<string, string[]>();
+
+  for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex += 1) {
+    const chunk = chunks[chunkIndex];
+    const remainingIds = chunks.slice(chunkIndex).flat();
+    const intent = createMutationIntentMetadata(chunk[0]);
+
+    const transport = await submitArticleStateMutation({
+      scope,
+      articleIds: chunk,
+      action: 'read',
+      idempotencyKey: intent.idempotencyKey,
+      queuedAt: intent.queuedAt,
+      anchorResolution: 'peek',
+      syncWatermark: false,
+    });
+
+    if (transport.kind === 'unauthorized') {
+      markSessionExpired();
+      await enqueueOfflineReadBatch(remainingIds, 401);
+      if (!silent) {
+        addToast('Session expired — action saved. Sign in to sync.', 'warning');
+      }
+      return {
+        mode: 'offline',
+        operationIds,
+        changedArticleIds,
+        afterByArticleId,
+      };
+    }
+
+    if (transport.kind === 'transient') {
+      return enqueueTransientFallback(
+        remainingIds,
+        operationIds,
+        changedArticleIds,
+        afterByArticleId,
+      );
+    }
+
+    if (transport.kind === 'http_error') {
+      if (committedArticleIds.length > 0) {
+        invalidateReaderCounts();
+      }
+      throw new BatchReadTriageError(
+        transport.message || 'Request failed',
+        committedArticleIds,
+      );
+    }
+
+    const result = transport.data;
+    const effectiveWatermark = transport.effectiveWatermark;
+    const changes = Array.isArray(result?.changes) ? result.changes : [];
+    clearSessionExpired();
+
+    const chunkChangedIds: string[] = [];
+    for (const change of changes) {
+      if (change.articleId && change.after) {
+        afterByArticleId[change.articleId] = change.after;
+      }
+      if (change.changed && change.articleId) {
+        changedArticleIds.push(change.articleId);
+        chunkChangedIds.push(change.articleId);
+      }
+    }
+
+    if (result.operationId) {
+      operationIds.push(result.operationId);
+      operationArticleIds.set(
+        result.operationId,
+        chunkChangedIds.length > 0 ? chunkChangedIds : [...chunk],
+      );
+    }
+    committedArticleIds.push(...chunk);
+
+    void settleSupersededOfflineMutations(
+      scope,
+      chunk.map((articleId) => ({ articleId, type: 'read' as const })),
+    ).catch(() => undefined);
+    for (const articleId of chunk) {
+      void applyMutationToCachedArticle(scope, articleId, 'read').catch(
+        () => undefined,
+      );
+    }
+    await syncMutationWatermark(scope, result, effectiveWatermark);
+  }
+
+  invalidateReaderCounts();
+
+  const updatedCount =
+    changedArticleIds.length > 0 ? changedArticleIds.length : uniqueIds.length;
+  const label = formatBatchReadToastLabel(updatedCount);
+
+  if (silent) {
+    // Caller owns user feedback.
+  } else if (
+    changedArticleIds.length > 0 &&
+    onUndo &&
+    operationIds.length > 0
+  ) {
+    const enqueueCompensatingUndo = async (
+      idsToUnread: ReadonlyArray<string>,
+      options?: { blockedStatus?: number },
+    ): Promise<void> => {
+      if (idsToUnread.length === 0) return;
+      await enqueueTriageMutations(
+        scope,
+        idsToUnread.map((articleId) => {
+          const intent = createMutationIntentMetadata(articleId);
+          const snapshot = previousSnapshots?.get(articleId);
+          return {
+            articleId,
+            type: 'unread' as const,
+            idempotencyKey: intent.idempotencyKey,
+            queuedAt: intent.queuedAt,
+            ...(options?.blockedStatus !== undefined
+              ? { blockedStatus: options.blockedStatus }
+              : {}),
+            ...(snapshot ? { articleSnapshot: snapshot } : {}),
+          };
+        }),
+      );
+    };
+
+    addToast(label, 'success', 3000, {
+      label: 'Undo',
+      run: async () => {
+        const reversedOpIds = [...operationIds].reverse();
+        const restoredIds: string[] = [];
+        const conflictIds: string[] = [];
+
+        try {
+          for (let opIdx = 0; opIdx < reversedOpIds.length; opIdx += 1) {
+            const operationId = reversedOpIds[opIdx];
+            const remainingUndoIds = reversedOpIds
+              .slice(opIdx)
+              .flatMap((id) => operationArticleIds.get(id) ?? []);
+
+            const undoTransport = await submitArticleStateUndo({
+              scope,
+              operationId,
+            });
+            if (undoTransport.kind === 'unauthorized') {
+              await enqueueCompensatingUndo(remainingUndoIds, {
+                blockedStatus: 401,
+              }).catch(() => undefined);
+              await redirectToLoginOnUnauthorized();
+              return;
+            }
+            if (undoTransport.kind === 'transient') {
+              await enqueueCompensatingUndo(remainingUndoIds);
+              const allToRestore = [...restoredIds, ...remainingUndoIds];
+              if (allToRestore.length > 0) {
+                await onUndo(allToRestore);
+              }
+              invalidateReaderCounts();
+              addToast('Action queued — will sync when you’re online', 'info');
+              return;
+            }
+            if (undoTransport.kind === 'http_error') {
+              throw new Error(undoTransport.message || 'Undo failed');
+            }
+
+            const outcome = undoTransport.data;
+            if (Array.isArray(outcome.restoredArticleIds)) {
+              restoredIds.push(...outcome.restoredArticleIds);
+            }
+            if (Array.isArray(outcome.conflicts)) {
+              conflictIds.push(...outcome.conflicts);
+            }
+          }
+
+          if (restoredIds.length === 0) {
+            addToast('Articles changed since this action', 'warning');
+            return;
+          }
+
+          await settleSupersededOfflineMutations(
+            scope,
+            restoredIds.map((articleId) => ({
+              articleId,
+              type: 'unread' as const,
+            })),
+          );
+          for (const articleId of restoredIds) {
+            void applyMutationToCachedArticle(scope, articleId, 'unread').catch(
+              () => undefined,
+            );
+          }
+
+          await onUndo(restoredIds);
+          invalidateReaderCounts();
+          if (conflictIds.length > 0) {
+            addToast(
+              `Restored ${restoredIds.length} articles (${conflictIds.length} changed since this action)`,
+              'warning',
+            );
+          } else {
+            addToast('Action undone', 'success');
+          }
+        } catch (error) {
+          addToast(
+            resolveTriageErrorToastMessage(error, 'Could not undo this action'),
+            'error',
+          );
+        }
+      },
+    });
+  } else {
+    addToast(label, 'success');
+  }
+
+  return {
+    mode: 'online',
+    operationIds,
+    changedArticleIds,
+    afterByArticleId,
+  };
+}
+
 export async function shareArticleLink(
   article: { title: string; url: string },
   copiedMessage = 'Article link copied',

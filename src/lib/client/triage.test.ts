@@ -35,15 +35,19 @@ import { parseSearchQuery } from '#lib/search-query.ts';
 import {
   applyTriageActionToArticle,
   canRestoreReaderArticle,
+  chunkArticleIds,
   deriveInitialReaderHideReason,
   enqueueTriageMutations,
   executeArticleTriage,
+  executeBatchReadTriage,
   getCardTriageActions,
   isOpenHiddenReaderState,
   matchesSearchStateFilters,
+  MAX_ARTICLE_STATE_BATCH_SIZE,
   OFFLINE_STORAGE_FULL_TOAST_MESSAGE,
   resolveReaderInteraction,
   resolveReaderToggleRead,
+  selectPositionalUnreadArticleIds,
   sendArticleToExternalService,
   shareArticleLink,
   submitArticleStateMutation,
@@ -2200,5 +2204,268 @@ describe('executeArticleTriage integration with real cacheArticles and outbox re
         await harness.realStore.getCachedArticleById('user-1', item.articleId),
       ).toMatchObject(item.expected);
     }
+  });
+});
+
+describe('positional unread selection and executeBatchReadTriage', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    clearOnlineSaves();
+    vi.stubGlobal('navigator', { onLine: true });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('selects only eligible unread non-local non-pending articles strictly above or below the anchor', () => {
+    const articles = [
+      { id: 'a-1', read: false, local_only: false },
+      { id: 'a-2', read: true, local_only: false },
+      { id: 'a-3', read: false, local_only: true },
+      { id: 'a-4', read: false, local_only: false },
+      { id: 'anchor', read: false, local_only: false },
+      { id: 'a-5', read: false, local_only: false },
+      { id: 'a-6', read: false, local_only: false },
+      { id: 'a-7', read: true, local_only: false },
+    ];
+
+    expect(
+      selectPositionalUnreadArticleIds(articles, 'anchor', 'above', {
+        'a-4': true,
+      }),
+    ).toEqual(['a-1']);
+
+    expect(
+      selectPositionalUnreadArticleIds(articles, 'anchor', 'below', {
+        'a-6': true,
+      }),
+    ).toEqual(['a-5']);
+
+    expect(selectPositionalUnreadArticleIds(articles, 'a-1', 'above')).toEqual(
+      [],
+    );
+    expect(selectPositionalUnreadArticleIds(articles, 'a-7', 'below')).toEqual(
+      [],
+    );
+    expect(
+      selectPositionalUnreadArticleIds(articles, 'missing', 'below'),
+    ).toEqual([]);
+  });
+
+  it('deduplicates and chunks articleIds at the 500-article server limit', () => {
+    const ids = Array.from({ length: 501 }, (_, idx) => `art-${idx + 1}`);
+    const chunks = chunkArticleIds([...ids, 'art-1', '  ']);
+    expect(chunks).toHaveLength(2);
+    expect(chunks[0]).toHaveLength(MAX_ARTICLE_STATE_BATCH_SIZE);
+    expect(chunks[1]).toEqual(['art-501']);
+  });
+
+  it('submits one batched POST /api/article-state request and undoes atomically via POST /api/article-state/undo', async () => {
+    const onUndo = vi.fn(async () => undefined);
+    mocks.fetchWithCsrf
+      .mockResolvedValueOnce(
+        Response.json({
+          operationId: 'op-batch-1',
+          serverRevision: 12,
+          changes: [
+            {
+              articleId: 'a-1',
+              changed: true,
+              after: {
+                read: true,
+                saved: false,
+                hidden: false,
+                thumbsUp: false,
+                thumbsDown: false,
+              },
+            },
+            {
+              articleId: 'a-2',
+              changed: true,
+              after: {
+                read: true,
+                saved: false,
+                hidden: false,
+                thumbsUp: false,
+                thumbsDown: false,
+              },
+            },
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          restoredArticleIds: ['a-1', 'a-2'],
+          serverRevision: 13,
+        }),
+      );
+
+    const outcome = await executeBatchReadTriage({
+      articleIds: ['a-1', 'a-2'],
+      scope: 'user-1',
+      onUndo,
+    });
+
+    expect(outcome.mode).toBe('online');
+    expect(outcome.operationIds).toEqual(['op-batch-1']);
+    expect(outcome.changedArticleIds).toEqual(['a-1', 'a-2']);
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledTimes(1);
+    const [url, init] = mocks.fetchWithCsrf.mock.calls[0] as [
+      string,
+      RequestInit,
+    ];
+    expect(url).toBe('/api/article-state');
+    expect(JSON.parse(String(init.body))).toMatchObject({
+      articleIds: ['a-1', 'a-2'],
+      action: 'read',
+    });
+
+    expect(mocks.addToast).toHaveBeenCalledWith(
+      'Marked 2 articles as read',
+      'success',
+      3000,
+      expect.objectContaining({ label: 'Undo' }),
+    );
+    const undoAction = mocks.addToast.mock.calls[0]?.[3] as {
+      run: () => Promise<void>;
+    };
+    await undoAction.run();
+
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledTimes(2);
+    const [undoUrl, undoInit] = mocks.fetchWithCsrf.mock.calls[1] as [
+      string,
+      RequestInit,
+    ];
+    expect(undoUrl).toBe('/api/article-state/undo');
+    expect(JSON.parse(String(undoInit.body))).toEqual({
+      operationId: 'op-batch-1',
+    });
+    expect(onUndo).toHaveBeenCalledWith(['a-1', 'a-2']);
+    expect(mocks.applyMutationToCachedArticle).toHaveBeenCalledWith(
+      'user-1',
+      'a-1',
+      'unread',
+    );
+    expect(mocks.applyMutationToCachedArticle).toHaveBeenCalledWith(
+      'user-1',
+      'a-2',
+      'unread',
+    );
+    expect(mocks.addToast).toHaveBeenLastCalledWith('Action undone', 'success');
+  });
+
+  it('queues all targeted read mutations via enqueueTriageMutations when offline or on transient HTTP error', async () => {
+    vi.stubGlobal('navigator', { onLine: false });
+
+    const offlineOutcome = await executeBatchReadTriage({
+      articleIds: ['a-1', 'a-2', 'a-3'],
+      scope: 'user-1',
+    });
+
+    expect(offlineOutcome.mode).toBe('offline');
+    expect(mocks.fetchWithCsrf).not.toHaveBeenCalled();
+    expect(mocks.enqueueOfflineMutation).toHaveBeenCalledTimes(3);
+    const queuedItems = mocks.enqueueOfflineMutation.mock.calls.map(
+      (call) =>
+        call[1] as { articleId: string; type: string; idempotencyKey?: string },
+    );
+    expect(mocks.enqueueOfflineMutation.mock.calls[0]?.[0]).toBe('user-1');
+    expect(queuedItems.map((m) => m.articleId)).toEqual(['a-1', 'a-2', 'a-3']);
+    expect(queuedItems.every((m) => m.type === 'read')).toBe(true);
+    expect(new Set(queuedItems.map((m) => m.idempotencyKey)).size).toBe(3);
+
+    vi.clearAllMocks();
+    vi.stubGlobal('navigator', { onLine: true });
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      new Response('Service Unavailable', { status: 503 }),
+    );
+
+    const transientOutcome = await executeBatchReadTriage({
+      articleIds: ['a-4', 'a-5'],
+      scope: 'user-1',
+    });
+    expect(transientOutcome.mode).toBe('offline');
+    expect(mocks.enqueueOfflineMutation).toHaveBeenCalledTimes(2);
+    const transientItems = mocks.enqueueOfflineMutation.mock.calls.map(
+      (call) => call[1] as { articleId: string; type: string },
+    );
+    expect(transientItems.map((m) => m.articleId)).toEqual(['a-4', 'a-5']);
+  });
+
+  it('chunks batches above 500 articles across sequential server calls and undoes all chunks', async () => {
+    const ids = Array.from({ length: 501 }, (_, idx) => `bulk-${idx + 1}`);
+    const onUndo = vi.fn(async () => undefined);
+
+    mocks.fetchWithCsrf
+      .mockResolvedValueOnce(
+        Response.json({
+          operationId: 'op-chunk-1',
+          changes: ids.slice(0, 500).map((articleId) => ({
+            articleId,
+            changed: true,
+          })),
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          operationId: 'op-chunk-2',
+          changes: [{ articleId: 'bulk-501', changed: true }],
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          restoredArticleIds: ['bulk-501'],
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          restoredArticleIds: ids.slice(0, 500),
+        }),
+      );
+
+    const outcome = await executeBatchReadTriage({
+      articleIds: ids,
+      scope: 'user-1',
+      onUndo,
+    });
+
+    expect(outcome.mode).toBe('online');
+    expect(outcome.operationIds).toEqual(['op-chunk-1', 'op-chunk-2']);
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledTimes(2);
+    const firstBody = JSON.parse(
+      String(
+        (mocks.fetchWithCsrf.mock.calls[0] as [string, RequestInit])[1].body,
+      ),
+    );
+    const secondBody = JSON.parse(
+      String(
+        (mocks.fetchWithCsrf.mock.calls[1] as [string, RequestInit])[1].body,
+      ),
+    );
+    expect(firstBody.articleIds).toHaveLength(500);
+    expect(secondBody.articleIds).toEqual(['bulk-501']);
+
+    const undoAction = mocks.addToast.mock.calls[0]?.[3] as {
+      run: () => Promise<void>;
+    };
+    await undoAction.run();
+
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledTimes(4);
+    expect(
+      JSON.parse(
+        String(
+          (mocks.fetchWithCsrf.mock.calls[2] as [string, RequestInit])[1].body,
+        ),
+      ),
+    ).toEqual({ operationId: 'op-chunk-2' });
+    expect(
+      JSON.parse(
+        String(
+          (mocks.fetchWithCsrf.mock.calls[3] as [string, RequestInit])[1].body,
+        ),
+      ),
+    ).toEqual({ operationId: 'op-chunk-1' });
+    expect(onUndo).toHaveBeenCalledWith(['bulk-501', ...ids.slice(0, 500)]);
   });
 });

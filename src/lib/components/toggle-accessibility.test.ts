@@ -33,6 +33,7 @@ vi.mock('$app/navigation', () => ({
 }));
 
 import ArticleList from '#lib/components/ArticleList.svelte';
+import KeyboardShortcuts from '#lib/components/KeyboardShortcuts.svelte';
 import ReaderPage from '../../routes/articles/[id]/+page.svelte';
 import DigestPage from '../../routes/digest/+page.svelte';
 import FeedDetailPage from '../../routes/feeds/[id]/+page.svelte';
@@ -973,5 +974,24 @@ describe('ArticleList and Reader accessible toggle controls', () => {
         'select[aria-label="Sort saved articles"]',
       );
     expect(activeSortSelect?.value).toBe('ranked');
+  });
+
+  it('documents Shift + K and Shift + J in KeyboardShortcuts Article List section alongside existing shortcuts', () => {
+    const shortcutsDoc = renderDom(KeyboardShortcuts, { open: true });
+    const sections = Array.from(shortcutsDoc.querySelectorAll('section'));
+    const listSection = sections.find(
+      (sec) => sec.querySelector('h4')?.textContent?.trim() === 'Article List',
+    );
+    expect(listSection).toBeDefined();
+    const keys = Array.from(listSection!.querySelectorAll('kbd')).map((el) =>
+      el.textContent?.trim(),
+    );
+    expect(keys).toContain('m');
+    expect(keys).toContain('Shift + K');
+    expect(keys).toContain('Shift + J');
+    expect(keys).toContain('Shift + S');
+    expect(keys).toContain('j');
+    expect(keys).toContain('k');
+    expect(keys).toContain('o');
   });
 });
