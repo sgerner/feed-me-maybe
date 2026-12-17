@@ -50,6 +50,8 @@
   let imagePreviewEl = document.getElementById('image-preview');
   /** @type {HTMLElement | null} */
   let imagePreviewOpener = null;
+  /** @type {Array<{ element: HTMLElement, hadInert: boolean }>} */
+  let imagePreviewInertSiblings = [];
   /** @type {IDBDatabase | null} */
   let activeDatabase = null;
   /** @type {string | null} */
@@ -6219,6 +6221,95 @@
     }
   }
 
+  const OFFLINE_IMAGE_PREVIEW_FOCUSABLE_SELECTOR =
+    'a[href]:not([tabindex="-1"]), button:not([disabled]):not([tabindex="-1"]), input:not([disabled]):not([tabindex="-1"]), select:not([disabled]):not([tabindex="-1"]), textarea:not([disabled]):not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])';
+
+  /**
+   * @param {HTMLElement} element
+   * @param {boolean} inert
+   */
+  function applyElementInert(element, inert) {
+    if (inert) {
+      element.setAttribute('inert', '');
+    } else {
+      element.removeAttribute('inert');
+    }
+    try {
+      /** @type {HTMLElement & { inert?: boolean }} */ (element).inert = inert;
+    } catch {
+      // Ignore read-only inert property in minimal DOM shims.
+    }
+  }
+
+  function restoreOfflineImagePreviewBackgroundInert() {
+    for (const entry of imagePreviewInertSiblings) {
+      applyElementInert(entry.element, entry.hadInert);
+    }
+    imagePreviewInertSiblings = [];
+  }
+
+  /**
+   * @param {HTMLElement} modal
+   */
+  function setOfflineImagePreviewBackgroundInert(modal) {
+    restoreOfflineImagePreviewBackgroundInert();
+    const parent = modal.parentElement;
+    if (!parent) return;
+    for (const child of Array.from(parent.children)) {
+      if (child === modal || !(child instanceof HTMLElement)) continue;
+      const hadInert =
+        child.hasAttribute('inert') ||
+        Boolean(/** @type {HTMLElement & { inert?: boolean }} */ (child).inert);
+      imagePreviewInertSiblings.push({ element: child, hadInert });
+      applyElementInert(child, true);
+    }
+  }
+
+  /**
+   * @param {HTMLElement} element
+   * @returns {boolean}
+   */
+  function isOfflinePreviewFocusableElement(element) {
+    const rawTabIndex = element.getAttribute('tabindex');
+    if (rawTabIndex !== null) {
+      const parsed = Number.parseInt(rawTabIndex.trim(), 10);
+      if (!Number.isNaN(parsed) && parsed < 0) return false;
+    }
+    if (element.hidden) return false;
+    if ('disabled' in element && Boolean(element.disabled)) return false;
+    if (element.hasAttribute('inert')) return false;
+    if (
+      typeof element.closest === 'function' &&
+      element.closest('[hidden], [inert]')
+    ) {
+      return false;
+    }
+    if (typeof element.getClientRects === 'function') {
+      return element.getClientRects().length > 0;
+    }
+    return true;
+  }
+
+  /**
+   * @param {HTMLElement} container
+   * @returns {HTMLElement[]}
+   */
+  function getOfflinePreviewFocusableElements(container) {
+    /** @type {HTMLElement[]} */
+    const focusable = [];
+    for (const node of container.querySelectorAll(
+      OFFLINE_IMAGE_PREVIEW_FOCUSABLE_SELECTOR,
+    )) {
+      if (
+        node instanceof HTMLElement &&
+        isOfflinePreviewFocusableElement(node)
+      ) {
+        focusable.push(node);
+      }
+    }
+    return focusable;
+  }
+
   /**
    * @param {boolean} restoreFocus
    */
@@ -6229,6 +6320,7 @@
       imagePreviewEl.hidden = true;
       imagePreviewEl.replaceChildren();
     }
+    restoreOfflineImagePreviewBackgroundInert();
     if (restoreFocus && opener) {
       focusElement(opener);
     }
@@ -6405,6 +6497,7 @@
       }
     };
 
+    setOfflineImagePreviewBackgroundInert(modal);
     modal.hidden = false;
     focusElement(closeBtn);
   }
@@ -6415,9 +6508,38 @@
   ) {
     document.addEventListener('keydown', (event) => {
       if (!imagePreviewEl || imagePreviewEl.hidden) return;
+      if (event.defaultPrevented) return;
       if (event.key === 'Escape') {
         event.preventDefault();
         closeOfflineImagePreview(true);
+        return;
+      }
+      if (event.key !== 'Tab') return;
+      const focusable = getOfflinePreviewFocusableElements(imagePreviewEl);
+      if (focusable.length === 0) {
+        event.preventDefault();
+        focusElement(imagePreviewEl);
+        return;
+      }
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      const activeEl = document.activeElement;
+      if (!activeEl || !isNodeWithin(imagePreviewEl, activeEl)) {
+        event.preventDefault();
+        focusElement(event.shiftKey ? last : first);
+        return;
+      }
+      if (
+        event.shiftKey &&
+        (activeEl === first || activeEl === imagePreviewEl)
+      ) {
+        event.preventDefault();
+        focusElement(last);
+        return;
+      }
+      if (!event.shiftKey && activeEl === last) {
+        event.preventDefault();
+        focusElement(first);
       }
     });
   }
@@ -7060,6 +7182,9 @@
      * @param {KeyboardEvent} event
      */
     const onReaderKeydown = (event) => {
+      if (imagePreviewEl && !imagePreviewEl.hidden) {
+        return;
+      }
       if (
         event.defaultPrevented ||
         event.ctrlKey ||

@@ -761,6 +761,7 @@
   let cachedHeroBroken = $state(false);
   let cachedPreviewImage = $state<CachedImagePreview | null>(null);
   let cachedPreviewUseFallback = $state(false);
+  let cachedPreviewEl = $state<HTMLDivElement | null>(null);
   let cachedPreviewCloseBtn = $state<HTMLButtonElement | null>(null);
   let cachedPreviewOpener: HTMLElement | null = null;
   let lastCachedHeroKey = '';
@@ -802,6 +803,15 @@
     cachedPreviewOpener = null;
     if (restoreFocus && opener && opener.isConnected) {
       opener.focus({ preventScroll: true });
+      void tick().then(() => {
+        if (
+          !cachedPreviewImage &&
+          opener.isConnected &&
+          document.activeElement !== opener
+        ) {
+          opener.focus({ preventScroll: true });
+        }
+      });
     }
   }
 
@@ -814,6 +824,11 @@
 
   $effect(() => {
     if (!cachedPreviewImage) return;
+    const detachTrap = attachFocusTrap({
+      container: () => cachedPreviewEl,
+      initialFocus: false,
+      restoreFocus: false,
+    });
     const onPreviewKeydown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
@@ -824,6 +839,7 @@
     document.addEventListener('keydown', onPreviewKeydown, true);
     return () => {
       document.removeEventListener('keydown', onPreviewKeydown, true);
+      detachTrap();
     };
   });
   const cachedArticleSourceHref = $derived(
@@ -1195,9 +1211,10 @@
 
   function handleCachedReaderKeydown(event: KeyboardEvent): void {
     if (event.defaultPrevented || !cachedReader?.open || !cachedArticle) return;
+    const previewOpen = Boolean(cachedPreviewImage);
     const speechAction = resolveReaderSpeechShortcut(event, {
       isReaderMode: true,
-      lightboxOpen: false,
+      lightboxOpen: previewOpen,
       speechState: cachedSpeechState,
     });
     if (speechAction) {
@@ -1213,6 +1230,7 @@
       return;
     }
     if (
+      !previewOpen &&
       event.key === '[' &&
       !event.metaKey &&
       !event.ctrlKey &&
@@ -5278,6 +5296,7 @@
     >
       <form
         method="dialog"
+        inert={Boolean(cachedPreviewImage)}
         class="sticky top-0 z-20 mb-4 flex items-center justify-between gap-3 bg-surface-900 pt-4 pb-2 md:pt-6"
       >
         <span class="text-sm text-surface-300">Offline article</span>
@@ -5359,234 +5378,263 @@
           cachedArticle.rejected ||
           cachedArticle.thumbs_down,
         )}
-        {#if showCachedHero && cachedHeroSrc}
-          <div class="mb-4 overflow-hidden rounded-sm">
-            <img
-              src={cachedHeroSrc}
-              alt={`Illustration for ${cachedArticle.title}`}
-              class="max-h-72 w-full object-cover"
-              decoding="async"
-              onerror={() => {
-                cachedHeroBroken = true;
-              }}
-            />
-          </div>
-        {/if}
-        <h1
-          id="offline-article-title"
-          bind:this={cachedArticleTitleEl}
-          class="{offlineByline ? 'mb-2' : 'mb-4'} text-2xl font-semibold"
-        >
-          {cachedArticle.title}
-        </h1>
-        {#if offlineByline}
-          <p class="mb-4 text-sm text-surface-300">{offlineByline}</p>
-        {/if}
-        {#if offlineBody}
-          {@const cachedSpeechPrevDisabled = cachedSpeechBlockIndex <= 0}
-          {@const cachedSpeechNextDisabled =
-            cachedSpeechBlockIndex >= cachedSpeechBlocks.length - 1}
-          {@const cachedSpeechSlowerDisabled =
-            cachedSpeechRate <= MIN_SPEECH_RATE}
-          {@const cachedSpeechFasterDisabled =
-            cachedSpeechRate >= MAX_SPEECH_RATE}
-          <div
-            bind:this={cachedSpeechControlsEl}
-            class="mb-4 flex flex-col gap-2 rounded-sm border border-white/10 bg-surface-950/60 p-3"
-            role="group"
-            aria-label="Read aloud controls"
-          >
-            <div class="flex flex-wrap items-center gap-1.5">
-              <button
-                bind:this={cachedSpeechToggleBtnEl}
-                type="button"
-                class="btn preset-tonal min-h-11 px-3 text-xs"
-                aria-label={cachedSpeechState === 'idle'
-                  ? 'Listen to offline article'
-                  : cachedSpeechState === 'speaking'
-                    ? 'Pause reading aloud'
-                    : 'Resume reading aloud'}
-                title={cachedSpeechState === 'idle'
-                  ? 'Listen to article (p)'
-                  : cachedSpeechState === 'speaking'
-                    ? 'Pause reading aloud (p)'
-                    : 'Resume reading aloud (p)'}
-                onclick={toggleCachedSpeech}
-              >
-                {cachedSpeechState === 'idle'
-                  ? 'Listen'
-                  : cachedSpeechState === 'speaking'
-                    ? 'Pause'
-                    : 'Resume'}
-              </button>
-              {#if cachedSpeechState !== 'idle'}
-                <button
-                  type="button"
-                  class="btn preset-tonal min-h-11 px-3 text-xs"
-                  aria-label="Stop reading aloud"
-                  title="Stop reading aloud (Shift+P)"
-                  onclick={() => stopCachedSpeech()}
-                >
-                  Stop
-                </button>
-                <button
-                  type="button"
-                  class="btn preset-tonal min-h-11 px-3 text-xs"
-                  aria-disabled={cachedSpeechPrevDisabled}
-                  aria-label="Previous spoken block"
-                  title="Previous spoken block (←)"
-                  onclick={(event) => {
-                    if (
-                      guardAriaDisabledClick(event, cachedSpeechPrevDisabled)
-                    ) {
-                      return;
-                    }
-                    skipCachedSpeechBlock(-1);
-                  }}
-                  onkeydown={(event) => {
-                    guardAriaDisabledKeydown(event, cachedSpeechPrevDisabled);
-                  }}
-                >
-                  Previous
-                </button>
-                <button
-                  type="button"
-                  class="btn preset-tonal min-h-11 px-3 text-xs"
-                  aria-disabled={cachedSpeechNextDisabled}
-                  aria-label="Next spoken block"
-                  title="Next spoken block (→)"
-                  onclick={(event) => {
-                    if (
-                      guardAriaDisabledClick(event, cachedSpeechNextDisabled)
-                    ) {
-                      return;
-                    }
-                    skipCachedSpeechBlock(1);
-                  }}
-                  onkeydown={(event) => {
-                    guardAriaDisabledKeydown(event, cachedSpeechNextDisabled);
-                  }}
-                >
-                  Next
-                </button>
-              {/if}
-              <button
-                type="button"
-                class="btn preset-tonal min-h-11 px-3 text-xs"
-                aria-disabled={cachedSpeechSlowerDisabled}
-                aria-label="Slower speech speed"
-                title="Decrease speech speed (,)"
-                onclick={(event) => {
-                  if (
-                    guardAriaDisabledClick(event, cachedSpeechSlowerDisabled)
-                  ) {
-                    return;
-                  }
-                  adjustCachedSpeechRate(-SPEECH_RATE_STEP);
+        <div inert={Boolean(cachedPreviewImage)}>
+          {#if showCachedHero && cachedHeroSrc}
+            <div class="mb-4 overflow-hidden rounded-sm">
+              <img
+                src={cachedHeroSrc}
+                alt={`Illustration for ${cachedArticle.title}`}
+                class="max-h-72 w-full object-cover"
+                decoding="async"
+                onerror={() => {
+                  cachedHeroBroken = true;
                 }}
-                onkeydown={(event) => {
-                  guardAriaDisabledKeydown(event, cachedSpeechSlowerDisabled);
-                }}
-              >
-                Slower
-              </button>
-              <span
-                class="inline-flex min-h-11 min-w-14 items-center justify-center rounded border border-white/10 bg-white/5 px-2.5 text-xs font-semibold tabular-nums text-primary-300"
-                role="status"
-                aria-live="polite"
-              >
-                {cachedFormattedSpeechRate}
-              </span>
-              <button
-                type="button"
-                class="btn preset-tonal min-h-11 px-3 text-xs"
-                aria-disabled={cachedSpeechFasterDisabled}
-                aria-label="Faster speech speed"
-                title="Increase speech speed (.)"
-                onclick={(event) => {
-                  if (
-                    guardAriaDisabledClick(event, cachedSpeechFasterDisabled)
-                  ) {
-                    return;
-                  }
-                  adjustCachedSpeechRate(SPEECH_RATE_STEP);
-                }}
-                onkeydown={(event) => {
-                  guardAriaDisabledKeydown(event, cachedSpeechFasterDisabled);
-                }}
-              >
-                Faster
-              </button>
-            </div>
-            <div class="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_auto]">
-              <label class="flex items-center gap-2 text-xs text-surface-300">
-                <span class="shrink-0 font-medium">Voice</span>
-                <select
-                  data-cached-reader-speech-voice
-                  class="select glass-input min-h-11 flex-1 text-xs"
-                  use:syncSelectElementValue={{
-                    value: cachedSelectedVoiceValue,
-                    count: cachedSpeechVoices.length,
-                  }}
-                  onchange={handleCachedVoiceChange}
-                >
-                  <option value="" selected={cachedSelectedVoiceValue === ''}>
-                    Automatic (article language)
-                  </option>
-                  {#if cachedPreferredVoiceURI && cachedSpeechVoices.length === 0}
-                    <option
-                      value={cachedPreferredVoiceURI}
-                      selected={cachedSelectedVoiceValue ===
-                        cachedPreferredVoiceURI}
-                    >
-                      Saved voice ({cachedPreferredVoiceURI})
-                    </option>
-                  {/if}
-                  {#each cachedGroupedSpeechVoices as group (group.lang)}
-                    <optgroup label={group.label}>
-                      {#each group.voices as voice (voice.voiceURI || `${voice.name}-${voice.lang}`)}
-                        {@const voiceOptionValue = voice.voiceURI || voice.name}
-                        <option
-                          value={voiceOptionValue}
-                          selected={cachedSelectedVoiceValue ===
-                            voiceOptionValue}
-                        >
-                          {voice.name}{voice.default ? ' · Default' : ''}
-                        </option>
-                      {/each}
-                    </optgroup>
-                  {/each}
-                </select>
-              </label>
-              <ToggleButton
-                data-cached-reader-speech-auto-advance
-                pressed={cachedSpeechAutoAdvance}
-                label="Auto-advance"
-                accessibleLabel="Auto-advance to next article"
-                title="Automatically continue reading the next cached article"
-                class="btn preset-tonal min-h-11 px-3 text-xs"
-                pressedClass="!border-primary-400/40 !bg-primary-500/15 !text-primary-300"
-                onclick={toggleCachedSpeechAutoAdvance}
               />
             </div>
-          </div>
-
-          {#if hasCachedOutline}
-            <nav
-              aria-label="Table of contents"
-              class="mb-4 border"
-              style="overflow-anchor: none; background: color-mix(in oklch, var(--color-surface-900) 65%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 12%, transparent); border-radius: 2px;"
+          {/if}
+          <h1
+            id="offline-article-title"
+            bind:this={cachedArticleTitleEl}
+            class="{offlineByline ? 'mb-2' : 'mb-4'} text-2xl font-semibold"
+          >
+            {cachedArticle.title}
+          </h1>
+          {#if offlineByline}
+            <p class="mb-4 text-sm text-surface-300">{offlineByline}</p>
+          {/if}
+          {#if offlineBody}
+            {@const cachedSpeechPrevDisabled = cachedSpeechBlockIndex <= 0}
+            {@const cachedSpeechNextDisabled =
+              cachedSpeechBlockIndex >= cachedSpeechBlocks.length - 1}
+            {@const cachedSpeechSlowerDisabled =
+              cachedSpeechRate <= MIN_SPEECH_RATE}
+            {@const cachedSpeechFasterDisabled =
+              cachedSpeechRate >= MAX_SPEECH_RATE}
+            <div
+              bind:this={cachedSpeechControlsEl}
+              class="mb-4 flex flex-col gap-2 rounded-sm border border-white/10 bg-surface-950/60 p-3"
+              role="group"
+              aria-label="Read aloud controls"
             >
-              <button
-                type="button"
-                class="flex min-h-11 w-full items-center justify-between gap-3 px-4 py-2.5 text-left text-xs font-semibold tracking-wide text-surface-200 transition-colors hover:bg-white/[0.03]"
-                aria-expanded={cachedOutlineOpen}
-                aria-controls="cached-reader-outline-list"
-                onclick={() => {
-                  cachedOutlineOpen = !cachedOutlineOpen;
-                }}
+              <div class="flex flex-wrap items-center gap-1.5">
+                <button
+                  bind:this={cachedSpeechToggleBtnEl}
+                  type="button"
+                  class="btn preset-tonal min-h-11 px-3 text-xs"
+                  aria-label={cachedSpeechState === 'idle'
+                    ? 'Listen to offline article'
+                    : cachedSpeechState === 'speaking'
+                      ? 'Pause reading aloud'
+                      : 'Resume reading aloud'}
+                  title={cachedSpeechState === 'idle'
+                    ? 'Listen to article (p)'
+                    : cachedSpeechState === 'speaking'
+                      ? 'Pause reading aloud (p)'
+                      : 'Resume reading aloud (p)'}
+                  onclick={toggleCachedSpeech}
+                >
+                  {cachedSpeechState === 'idle'
+                    ? 'Listen'
+                    : cachedSpeechState === 'speaking'
+                      ? 'Pause'
+                      : 'Resume'}
+                </button>
+                {#if cachedSpeechState !== 'idle'}
+                  <button
+                    type="button"
+                    class="btn preset-tonal min-h-11 px-3 text-xs"
+                    aria-label="Stop reading aloud"
+                    title="Stop reading aloud (Shift+P)"
+                    onclick={() => stopCachedSpeech()}
+                  >
+                    Stop
+                  </button>
+                  <button
+                    type="button"
+                    class="btn preset-tonal min-h-11 px-3 text-xs"
+                    aria-disabled={cachedSpeechPrevDisabled}
+                    aria-label="Previous spoken block"
+                    title="Previous spoken block (←)"
+                    onclick={(event) => {
+                      if (
+                        guardAriaDisabledClick(event, cachedSpeechPrevDisabled)
+                      ) {
+                        return;
+                      }
+                      skipCachedSpeechBlock(-1);
+                    }}
+                    onkeydown={(event) => {
+                      guardAriaDisabledKeydown(event, cachedSpeechPrevDisabled);
+                    }}
+                  >
+                    Previous
+                  </button>
+                  <button
+                    type="button"
+                    class="btn preset-tonal min-h-11 px-3 text-xs"
+                    aria-disabled={cachedSpeechNextDisabled}
+                    aria-label="Next spoken block"
+                    title="Next spoken block (→)"
+                    onclick={(event) => {
+                      if (
+                        guardAriaDisabledClick(event, cachedSpeechNextDisabled)
+                      ) {
+                        return;
+                      }
+                      skipCachedSpeechBlock(1);
+                    }}
+                    onkeydown={(event) => {
+                      guardAriaDisabledKeydown(event, cachedSpeechNextDisabled);
+                    }}
+                  >
+                    Next
+                  </button>
+                {/if}
+                <button
+                  type="button"
+                  class="btn preset-tonal min-h-11 px-3 text-xs"
+                  aria-disabled={cachedSpeechSlowerDisabled}
+                  aria-label="Slower speech speed"
+                  title="Decrease speech speed (,)"
+                  onclick={(event) => {
+                    if (
+                      guardAriaDisabledClick(event, cachedSpeechSlowerDisabled)
+                    ) {
+                      return;
+                    }
+                    adjustCachedSpeechRate(-SPEECH_RATE_STEP);
+                  }}
+                  onkeydown={(event) => {
+                    guardAriaDisabledKeydown(event, cachedSpeechSlowerDisabled);
+                  }}
+                >
+                  Slower
+                </button>
+                <span
+                  class="inline-flex min-h-11 min-w-14 items-center justify-center rounded border border-white/10 bg-white/5 px-2.5 text-xs font-semibold tabular-nums text-primary-300"
+                  role="status"
+                  aria-live="polite"
+                >
+                  {cachedFormattedSpeechRate}
+                </span>
+                <button
+                  type="button"
+                  class="btn preset-tonal min-h-11 px-3 text-xs"
+                  aria-disabled={cachedSpeechFasterDisabled}
+                  aria-label="Faster speech speed"
+                  title="Increase speech speed (.)"
+                  onclick={(event) => {
+                    if (
+                      guardAriaDisabledClick(event, cachedSpeechFasterDisabled)
+                    ) {
+                      return;
+                    }
+                    adjustCachedSpeechRate(SPEECH_RATE_STEP);
+                  }}
+                  onkeydown={(event) => {
+                    guardAriaDisabledKeydown(event, cachedSpeechFasterDisabled);
+                  }}
+                >
+                  Faster
+                </button>
+              </div>
+              <div class="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_auto]">
+                <label class="flex items-center gap-2 text-xs text-surface-300">
+                  <span class="shrink-0 font-medium">Voice</span>
+                  <select
+                    data-cached-reader-speech-voice
+                    class="select glass-input min-h-11 flex-1 text-xs"
+                    use:syncSelectElementValue={{
+                      value: cachedSelectedVoiceValue,
+                      count: cachedSpeechVoices.length,
+                    }}
+                    onchange={handleCachedVoiceChange}
+                  >
+                    <option value="" selected={cachedSelectedVoiceValue === ''}>
+                      Automatic (article language)
+                    </option>
+                    {#if cachedPreferredVoiceURI && cachedSpeechVoices.length === 0}
+                      <option
+                        value={cachedPreferredVoiceURI}
+                        selected={cachedSelectedVoiceValue ===
+                          cachedPreferredVoiceURI}
+                      >
+                        Saved voice ({cachedPreferredVoiceURI})
+                      </option>
+                    {/if}
+                    {#each cachedGroupedSpeechVoices as group (group.lang)}
+                      <optgroup label={group.label}>
+                        {#each group.voices as voice (voice.voiceURI || `${voice.name}-${voice.lang}`)}
+                          {@const voiceOptionValue =
+                            voice.voiceURI || voice.name}
+                          <option
+                            value={voiceOptionValue}
+                            selected={cachedSelectedVoiceValue ===
+                              voiceOptionValue}
+                          >
+                            {voice.name}{voice.default ? ' · Default' : ''}
+                          </option>
+                        {/each}
+                      </optgroup>
+                    {/each}
+                  </select>
+                </label>
+                <ToggleButton
+                  data-cached-reader-speech-auto-advance
+                  pressed={cachedSpeechAutoAdvance}
+                  label="Auto-advance"
+                  accessibleLabel="Auto-advance to next article"
+                  title="Automatically continue reading the next cached article"
+                  class="btn preset-tonal min-h-11 px-3 text-xs"
+                  pressedClass="!border-primary-400/40 !bg-primary-500/15 !text-primary-300"
+                  onclick={toggleCachedSpeechAutoAdvance}
+                />
+              </div>
+            </div>
+
+            {#if hasCachedOutline}
+              <nav
+                aria-label="Table of contents"
+                class="mb-4 border"
+                style="overflow-anchor: none; background: color-mix(in oklch, var(--color-surface-900) 65%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 12%, transparent); border-radius: 2px;"
               >
-                <span class="flex items-center gap-2">
+                <button
+                  type="button"
+                  class="flex min-h-11 w-full items-center justify-between gap-3 px-4 py-2.5 text-left text-xs font-semibold tracking-wide text-surface-200 transition-colors hover:bg-white/[0.03]"
+                  aria-expanded={cachedOutlineOpen}
+                  aria-controls="cached-reader-outline-list"
+                  onclick={() => {
+                    cachedOutlineOpen = !cachedOutlineOpen;
+                  }}
+                >
+                  <span class="flex items-center gap-2">
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="14"
+                      height="14"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="2"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      aria-hidden="true"
+                      style="color: var(--color-primary-400);"
+                    >
+                      <line x1="8" y1="6" x2="21" y2="6" />
+                      <line x1="8" y1="12" x2="21" y2="12" />
+                      <line x1="8" y1="18" x2="21" y2="18" />
+                      <line x1="3" y1="6" x2="3.01" y2="6" />
+                      <line x1="3" y1="12" x2="3.01" y2="12" />
+                      <line x1="3" y1="18" x2="3.01" y2="18" />
+                    </svg>
+                    <span>Table of contents</span>
+                    <span
+                      class="rounded bg-white/10 px-1.5 py-0.5 text-[11px] font-medium text-surface-300"
+                    >
+                      {cachedOutlineHeadings.length}
+                    </span>
+                  </span>
                   <svg
                     xmlns="http://www.w3.org/2000/svg"
                     width="14"
@@ -5598,170 +5646,145 @@
                     stroke-linecap="round"
                     stroke-linejoin="round"
                     aria-hidden="true"
-                    style="color: var(--color-primary-400);"
+                    class="transition-transform duration-150 {cachedOutlineOpen
+                      ? 'rotate-180'
+                      : ''}"
                   >
-                    <line x1="8" y1="6" x2="21" y2="6" />
-                    <line x1="8" y1="12" x2="21" y2="12" />
-                    <line x1="8" y1="18" x2="21" y2="18" />
-                    <line x1="3" y1="6" x2="3.01" y2="6" />
-                    <line x1="3" y1="12" x2="3.01" y2="12" />
-                    <line x1="3" y1="18" x2="3.01" y2="18" />
+                    <path d="m6 9 6 6 6-6" />
                   </svg>
-                  <span>Table of contents</span>
-                  <span
-                    class="rounded bg-white/10 px-1.5 py-0.5 text-[11px] font-medium text-surface-300"
+                </button>
+                {#if cachedOutlineOpen}
+                  <ol
+                    id="cached-reader-outline-list"
+                    class="max-h-60 overflow-y-auto border-t border-white/10 px-2 py-2 text-sm"
                   >
-                    {cachedOutlineHeadings.length}
-                  </span>
-                </span>
-                <svg
-                  xmlns="http://www.w3.org/2000/svg"
-                  width="14"
-                  height="14"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="2"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  aria-hidden="true"
-                  class="transition-transform duration-150 {cachedOutlineOpen
-                    ? 'rotate-180'
-                    : ''}"
-                >
-                  <path d="m6 9 6 6 6-6" />
-                </svg>
-              </button>
-              {#if cachedOutlineOpen}
-                <ol
-                  id="cached-reader-outline-list"
-                  class="max-h-60 overflow-y-auto border-t border-white/10 px-2 py-2 text-sm"
-                >
-                  {#each cachedOutlineHeadings as heading (heading.id)}
-                    {@const depth = Math.max(
-                      0,
-                      heading.level - minCachedOutlineLevel,
-                    )}
-                    <li>
-                      <a
-                        href={`#${heading.id}`}
-                        onclick={(event) =>
-                          handleCachedOutlineLinkClick(event, heading.id)}
-                        class="block truncate rounded-sm border-l-2 border-transparent py-1.5 pr-2.5 text-[13px] leading-snug text-surface-200 no-underline transition-colors hover:bg-white/[0.04]"
-                        style="padding-left: {(0.625 + depth * 0.875).toFixed(
-                          3,
-                        )}rem;"
-                      >
-                        {heading.text}
-                      </a>
-                    </li>
-                  {/each}
-                </ol>
-              {/if}
-            </nav>
-          {/if}
-
-          {#if cachedSpeechState !== 'idle' && cachedSpeechDescription}
-            <span id={CACHED_READER_SPEECH_DESCRIPTION_ID} class="sr-only">
-              {cachedSpeechDescription}
-            </span>
-          {/if}
-          <div
-            bind:this={cachedArticleBodyEl}
-            class="prose-glass overflow-x-auto"
-          >
-            <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-            {@html renderContent(
-              offlineBody,
-              cachedArticleSourceHref || undefined,
-            )}
-          </div>
-        {:else}
-          <p>This article’s text is unavailable offline.</p>
-        {/if}
-        <div
-          class="sticky bottom-0 z-20 mt-4 flex flex-col gap-2.5 border-t border-white/10 bg-surface-900 pt-3 pb-5 md:pb-6"
-        >
-          {#if toasts.length > 0}
-            <div
-              class="app-toasts flex max-h-[30dvh] w-full flex-col gap-2 overflow-y-auto"
-              aria-live="polite"
-              aria-atomic="false"
-            >
-              {#each toasts as toast (toast.id)}
-                {@render toastCard(toast)}
-              {/each}
-            </div>
-          {/if}
-          <div
-            class="flex flex-wrap gap-2"
-            role="group"
-            aria-label="Offline article actions"
-          >
-            <SpinnerButton
-              baseClass="btn preset-tonal inline-flex min-h-11 items-center justify-center gap-2 px-3"
-              busy={cachedActionPending}
-              ariaDisabled={cachedActionPending}
-              label={cachedArticle.read ? 'Mark unread' : 'Mark read'}
-              onclick={() =>
-                void updateCachedArticle(
-                  cachedArticle?.read ? 'unread' : 'read',
-                )}
-            />
-            <SpinnerButton
-              baseClass="btn preset-tonal inline-flex min-h-11 items-center justify-center gap-2 px-3"
-              busy={cachedActionPending}
-              ariaDisabled={cachedActionPending}
-              label={cachedArticle.saved ? 'Unsave' : 'Save'}
-              onclick={() =>
-                void updateCachedArticle(
-                  cachedArticle?.saved ? 'unsave' : 'save',
-                )}
-            />
-            <SpinnerButton
-              baseClass="btn preset-tonal inline-flex min-h-11 items-center justify-center gap-2 px-3"
-              busy={cachedActionPending}
-              ariaDisabled={cachedActionPending}
-              label={isCachedArticleHidden ? 'Restore' : 'Hide'}
-              onclick={() =>
-                void updateCachedArticle(
-                  isCachedArticleHidden ? 'restore' : 'hide',
-                )}
-            />
-            {#if cachedArticleSourceHref}
-              <a
-                href={cachedArticleSourceHref}
-                target="_blank"
-                rel="noopener noreferrer"
-                class="btn preset-tonal inline-flex min-h-11 items-center gap-1.5 px-3 no-underline"
-              >
-                <span>Open source</span>
-                <svg
-                  xmlns="http://www.w3.org/2000/svg"
-                  width="14"
-                  height="14"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="2"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  aria-hidden="true"
-                >
-                  <path d="M15 3h6v6" />
-                  <path d="M10 14 21 3" />
-                  <path
-                    d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"
-                  />
-                </svg>
-              </a>
+                    {#each cachedOutlineHeadings as heading (heading.id)}
+                      {@const depth = Math.max(
+                        0,
+                        heading.level - minCachedOutlineLevel,
+                      )}
+                      <li>
+                        <a
+                          href={`#${heading.id}`}
+                          onclick={(event) =>
+                            handleCachedOutlineLinkClick(event, heading.id)}
+                          class="block truncate rounded-sm border-l-2 border-transparent py-1.5 pr-2.5 text-[13px] leading-snug text-surface-200 no-underline transition-colors hover:bg-white/[0.04]"
+                          style="padding-left: {(0.625 + depth * 0.875).toFixed(
+                            3,
+                          )}rem;"
+                        >
+                          {heading.text}
+                        </a>
+                      </li>
+                    {/each}
+                  </ol>
+                {/if}
+              </nav>
             {/if}
+
+            {#if cachedSpeechState !== 'idle' && cachedSpeechDescription}
+              <span id={CACHED_READER_SPEECH_DESCRIPTION_ID} class="sr-only">
+                {cachedSpeechDescription}
+              </span>
+            {/if}
+            <div
+              bind:this={cachedArticleBodyEl}
+              class="prose-glass overflow-x-auto"
+            >
+              <!-- eslint-disable-next-line svelte/no-at-html-tags -->
+              {@html renderContent(
+                offlineBody,
+                cachedArticleSourceHref || undefined,
+              )}
+            </div>
+          {:else}
+            <p>This article’s text is unavailable offline.</p>
+          {/if}
+          <div
+            class="sticky bottom-0 z-20 mt-4 flex flex-col gap-2.5 border-t border-white/10 bg-surface-900 pt-3 pb-5 md:pb-6"
+          >
+            {#if toasts.length > 0}
+              <div
+                class="app-toasts flex max-h-[30dvh] w-full flex-col gap-2 overflow-y-auto"
+                aria-live="polite"
+                aria-atomic="false"
+              >
+                {#each toasts as toast (toast.id)}
+                  {@render toastCard(toast)}
+                {/each}
+              </div>
+            {/if}
+            <div
+              class="flex flex-wrap gap-2"
+              role="group"
+              aria-label="Offline article actions"
+            >
+              <SpinnerButton
+                baseClass="btn preset-tonal inline-flex min-h-11 items-center justify-center gap-2 px-3"
+                busy={cachedActionPending}
+                ariaDisabled={cachedActionPending}
+                label={cachedArticle.read ? 'Mark unread' : 'Mark read'}
+                onclick={() =>
+                  void updateCachedArticle(
+                    cachedArticle?.read ? 'unread' : 'read',
+                  )}
+              />
+              <SpinnerButton
+                baseClass="btn preset-tonal inline-flex min-h-11 items-center justify-center gap-2 px-3"
+                busy={cachedActionPending}
+                ariaDisabled={cachedActionPending}
+                label={cachedArticle.saved ? 'Unsave' : 'Save'}
+                onclick={() =>
+                  void updateCachedArticle(
+                    cachedArticle?.saved ? 'unsave' : 'save',
+                  )}
+              />
+              <SpinnerButton
+                baseClass="btn preset-tonal inline-flex min-h-11 items-center justify-center gap-2 px-3"
+                busy={cachedActionPending}
+                ariaDisabled={cachedActionPending}
+                label={isCachedArticleHidden ? 'Restore' : 'Hide'}
+                onclick={() =>
+                  void updateCachedArticle(
+                    isCachedArticleHidden ? 'restore' : 'hide',
+                  )}
+              />
+              {#if cachedArticleSourceHref}
+                <a
+                  href={cachedArticleSourceHref}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="btn preset-tonal inline-flex min-h-11 items-center gap-1.5 px-3 no-underline"
+                >
+                  <span>Open source</span>
+                  <svg
+                    xmlns="http://www.w3.org/2000/svg"
+                    width="14"
+                    height="14"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M15 3h6v6" />
+                    <path d="M10 14 21 3" />
+                    <path
+                      d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"
+                    />
+                  </svg>
+                </a>
+              {/if}
+            </div>
           </div>
         </div>
       {/if}
 
       {#if cachedPreviewImage}
         <div
+          bind:this={cachedPreviewEl}
           role="dialog"
           tabindex="-1"
           aria-modal="true"

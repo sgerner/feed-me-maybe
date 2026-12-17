@@ -1316,9 +1316,62 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
     const dialog = env.container.querySelector('dialog') as HTMLDialogElement;
     dialog.showModal = vi.fn(() => {
       dialog.setAttribute('open', '');
+      Object.defineProperty(dialog, 'open', {
+        configurable: true,
+        writable: true,
+        value: true,
+      });
     });
     dialog.close = vi.fn(() => {
       dialog.removeAttribute('open');
+      Object.defineProperty(dialog, 'open', {
+        configurable: true,
+        writable: true,
+        value: false,
+      });
+    });
+
+    const mockSynth = {
+      speaking: false,
+      paused: false,
+      speak: vi.fn(() => {
+        mockSynth.speaking = true;
+        mockSynth.paused = false;
+      }),
+      pause: vi.fn(() => {
+        mockSynth.paused = true;
+      }),
+      resume: vi.fn(() => {
+        mockSynth.paused = false;
+      }),
+      cancel: vi.fn(() => {
+        mockSynth.speaking = false;
+        mockSynth.paused = false;
+      }),
+      getVoices: vi.fn(() => []),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+    class MockUtterance {
+      text: string;
+      rate = 1;
+      lang = '';
+      voice: unknown = null;
+      onend: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor(text = '') {
+        this.text = text;
+      }
+    }
+    vi.stubGlobal('speechSynthesis', mockSynth);
+    vi.stubGlobal('SpeechSynthesisUtterance', MockUtterance);
+    Object.defineProperty(env.window, 'speechSynthesis', {
+      configurable: true,
+      value: mockSynth,
+    });
+    Object.defineProperty(env.window, 'SpeechSynthesisUtterance', {
+      configurable: true,
+      value: MockUtterance,
     });
 
     await openCachedArticle!({
@@ -1327,7 +1380,9 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
       url: 'https://example.com/posts/offline-systems',
       image_url: 'https://cdn.example.com/hero-banner.jpg?w=1200',
       content: [
+        '<h2>Cluster Topology</h2>',
         '<figure><a id="diagram-link" href="https://cdn.example.com/diagram-full.png"><img src="https://cdn.example.com/diagram-cached.png" alt="Cluster diagram"></a><figcaption>Cluster topology caption</figcaption></figure>',
+        '<h2>Live Metrics</h2>',
         '<p><a id="dashboard-link" href="https://example.com/interactive-metrics"><img src="https://cdn.example.com/metrics-thumb.png" alt="Interactive metrics"></a></p>',
         '<p><a id="docs-link" href="https://example.com/docs">Read documentation</a></p>',
       ].join(''),
@@ -1416,6 +1471,67 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
     expect(previewModal).not.toBeNull();
     expect(previewModal.textContent).toContain('Cluster topology caption');
 
+    const isInert = (el: HTMLElement) =>
+      Boolean((el as HTMLElement & { inert?: boolean }).inert) ||
+      el.hasAttribute('inert');
+    const headerForm = dialog.querySelector(
+      'form[method="dialog"]',
+    ) as HTMLElement;
+    const articleWrapper = dialog.querySelector('#offline-article-title')
+      ?.parentElement as HTMLElement;
+    expect(isInert(headerForm)).toBe(true);
+    expect(isInert(articleWrapper)).toBe(true);
+    expect(isInert(previewModal)).toBe(false);
+
+    await tick();
+    const previewCloseBtn = previewModal.querySelector(
+      'button[aria-label="Close image viewer"]',
+    ) as HTMLButtonElement;
+    expect(env.document.activeElement).toBe(previewCloseBtn);
+
+    // Single-control Tab and Shift+Tab wrap strictly on Close image viewer
+    const singleTab = new KeyboardEvent('keydown', {
+      key: 'Tab',
+      bubbles: true,
+      cancelable: true,
+    });
+    env.document.dispatchEvent(singleTab);
+    expect(singleTab.defaultPrevented).toBe(true);
+    expect(env.document.activeElement).toBe(previewCloseBtn);
+
+    const singleShiftTab = new KeyboardEvent('keydown', {
+      key: 'Tab',
+      shiftKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    env.document.dispatchEvent(singleShiftTab);
+    expect(singleShiftTab.defaultPrevented).toBe(true);
+    expect(env.document.activeElement).toBe(previewCloseBtn);
+
+    // Background speech and `[` outline shortcuts are suppressed while preview is open
+    for (const shortcut of [
+      { key: '[', shiftKey: false },
+      { key: 'p', shiftKey: false },
+      { key: 'P', shiftKey: true },
+      { key: ',', shiftKey: false },
+      { key: '.', shiftKey: false },
+      { key: 'ArrowLeft', shiftKey: false },
+      { key: 'ArrowRight', shiftKey: false },
+    ]) {
+      const ev = new KeyboardEvent('keydown', {
+        ...shortcut,
+        bubbles: true,
+        cancelable: true,
+      });
+      dialog.dispatchEvent(ev);
+      flushSync();
+      expect(ev.defaultPrevented).toBe(false);
+    }
+    expect(dialog.querySelector('#cached-reader-outline-list')).toBeNull();
+    expect(mockSynth.speak).not.toHaveBeenCalled();
+    expect(env.document.activeElement).toBe(previewCloseBtn);
+
     const previewImg = previewModal.querySelector('img') as HTMLImageElement;
     expect(previewImg.getAttribute('src')).toBe(
       'https://cdn.example.com/diagram-full.png',
@@ -1433,7 +1549,7 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
       'https://cdn.example.com/diagram-cached.png',
     );
 
-    // 4. Escape dismisses only the image preview, keeps cachedReader open, and restores focus to opener anchor
+    // 4. Escape dismisses only the image preview, removes inert, keeps cachedReader open, and restores focus to opener anchor
     const cancelEv = new Event('cancel', { cancelable: true });
     dialog.dispatchEvent(cancelEv);
     flushSync();
@@ -1442,11 +1558,13 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
     expect(
       dialog.querySelector('[aria-label="Article image viewer"]'),
     ).toBeNull();
+    expect(isInert(headerForm)).toBe(false);
+    expect(isInert(articleWrapper)).toBe(false);
     expect(dialog.close).not.toHaveBeenCalled();
     expect(dialog.hasAttribute('open')).toBe(true);
     expect(env.document.activeElement).toBe(diagramLink);
 
-    // 5. Standalone image linking to a non-image page previews inline image and offers Open link action
+    // 5. Standalone image linking to a non-image page previews inline image, offers Open link action, and traps Tab/Shift+Tab between Close and Open link
     dashboardLink.focus();
     dashboardLink.dispatchEvent(
       Object.assign(
@@ -1455,19 +1573,45 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
       ),
     );
     flushSync();
+    await tick();
     const nonImageModal = dialog.querySelector(
       '[aria-label="Article image viewer"]',
     ) as HTMLElement;
     expect(nonImageModal).not.toBeNull();
+    expect(isInert(headerForm)).toBe(true);
+    expect(isInert(articleWrapper)).toBe(true);
     expect(nonImageModal.querySelector('img')?.getAttribute('src')).toBe(
       'https://cdn.example.com/metrics-thumb.png',
     );
     const openExternalAnchor = Array.from(
       nonImageModal.querySelectorAll('a'),
-    ).find((a) => a.textContent?.includes('Open link'));
+    ).find((a) => a.textContent?.includes('Open link')) as HTMLAnchorElement;
     expect(openExternalAnchor?.getAttribute('href')).toBe(
       'https://example.com/interactive-metrics',
     );
+    const nonImageCloseBtn = nonImageModal.querySelector(
+      'button[aria-label="Close image viewer"]',
+    ) as HTMLButtonElement;
+    expect(env.document.activeElement).toBe(nonImageCloseBtn);
+
+    const wrapBackEv = new KeyboardEvent('keydown', {
+      key: 'Tab',
+      shiftKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    env.document.dispatchEvent(wrapBackEv);
+    expect(wrapBackEv.defaultPrevented).toBe(true);
+    expect(env.document.activeElement).toBe(openExternalAnchor);
+
+    const wrapForwardEv = new KeyboardEvent('keydown', {
+      key: 'Tab',
+      bubbles: true,
+      cancelable: true,
+    });
+    env.document.dispatchEvent(wrapForwardEv);
+    expect(wrapForwardEv.defaultPrevented).toBe(true);
+    expect(env.document.activeElement).toBe(nonImageCloseBtn);
 
     // Dismiss via Escape keydown inside preview dialog
     nonImageModal.dispatchEvent(
@@ -1481,8 +1625,21 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
     expect(
       dialog.querySelector('[aria-label="Article image viewer"]'),
     ).toBeNull();
+    expect(isInert(headerForm)).toBe(false);
+    expect(isInert(articleWrapper)).toBe(false);
     expect(dialog.hasAttribute('open')).toBe(true);
     expect(env.document.activeElement).toBe(dashboardLink);
+
+    // Outline shortcut resumes working once image preview closes
+    const outlineAfterCloseEv = new KeyboardEvent('keydown', {
+      key: '[',
+      bubbles: true,
+      cancelable: true,
+    });
+    dialog.dispatchEvent(outlineAfterCloseEv);
+    flushSync();
+    expect(outlineAfterCloseEv.defaultPrevented).toBe(true);
+    expect(dialog.querySelector('#cached-reader-outline-list')).not.toBeNull();
 
     // 6. Canonical hero deduplication suppresses duplicate hero banner when image_url matches first body image
     await openCachedArticle!({
