@@ -3135,4 +3135,252 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
       vi.stubGlobal('navigator', prevNavigator);
     }
   });
+
+  it('handles multi-chunk partial success with UI rollback of only uncommitted articles and Undo on permanent error and offline enqueue failure', async () => {
+    const snapshotDeltas: number[] = [];
+    const targetArticles = Array.from({ length: 501 }, (_, idx) => ({
+      id: `bulk-${idx + 1}`,
+      url: `https://example.com/bulk-${idx + 1}`,
+      title: `Bulk Story ${idx + 1}`,
+      feed_title: 'Feed Bulk',
+      read: false,
+      saved: false,
+      hidden: false,
+    }));
+    const anchorArticle = {
+      id: 'bulk-anchor',
+      url: 'https://example.com/bulk-anchor',
+      title: 'Bulk Anchor',
+      feed_title: 'Feed Bulk',
+      read: false,
+      saved: false,
+      hidden: false,
+    };
+    const firstChunkIds = targetArticles.slice(0, 500).map((item) => item.id);
+
+    mounted = mount(ArticleList, {
+      target: env.container,
+      props: {
+        articles: [...targetArticles, anchorArticle],
+        unreadOnly: true,
+        showInfiniteScroll: false,
+        onSnapshotCountDelta: (delta: number) => snapshotDeltas.push(delta),
+      },
+    });
+    flushSync();
+
+    // 1. Chunk 1 (500) succeeds, Chunk 2 (bulk-501) fails with permanent HTTP 400
+    csrfMocks.fetchWithCsrf
+      .mockResolvedValueOnce(
+        Response.json({
+          operationId: 'op-dom-partial-1',
+          changes: firstChunkIds.map((articleId) => ({
+            articleId,
+            changed: true,
+          })),
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({ error: 'Invalid articleId' }, { status: 400 }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          restoredArticleIds: firstChunkIds,
+        }),
+      );
+
+    const anchorAboveBtn = env.container.querySelector<HTMLButtonElement>(
+      '#article-bulk-anchor button[aria-label="Mark above as read Bulk Anchor"]',
+    );
+    anchorAboveBtn!.click();
+    flushSync();
+    await tick();
+
+    let partialToast: ReturnType<typeof getToasts>[number] | undefined;
+    await vi.waitFor(() => {
+      partialToast = getToasts().find((t) => t.action?.label === 'Undo');
+      expect(partialToast?.message).toBe(
+        'Marked 500 articles as read; 1 failed',
+      );
+    });
+    expect(partialToast?.type).toBe('warning');
+    expect(getToasts().filter((t) => t.type === 'error')).toHaveLength(0);
+
+    // Only bulk-501 rolled back in the UI; committed bulk-1..bulk-500 stay removed
+    expect(env.container.querySelector('#article-bulk-1')).toBeNull();
+    expect(env.container.querySelector('#article-bulk-500')).toBeNull();
+    expect(env.container.querySelector('#article-bulk-501')).not.toBeNull();
+    expect(env.container.querySelector('#article-bulk-anchor')).not.toBeNull();
+    const cardsAfterPartial = [
+      ...env.container.querySelectorAll<HTMLElement>('[data-article-id]'),
+    ].map((el) => el.dataset.articleId);
+    expect(cardsAfterPartial).toEqual(['bulk-501', 'bulk-anchor']);
+    expect(snapshotDeltas).toEqual([-501, 1]);
+
+    // Click Undo on the partial toast -> restores all 500 committed articles in original order
+    await partialToast!.action!.run();
+    flushSync();
+    await tick();
+
+    expect(env.container.querySelector('#article-bulk-1')).not.toBeNull();
+    expect(env.container.querySelector('#article-bulk-500')).not.toBeNull();
+    const cardsAfterUndo = [
+      ...env.container.querySelectorAll<HTMLElement>('[data-article-id]'),
+    ].map((el) => el.dataset.articleId);
+    expect(cardsAfterUndo).toHaveLength(502);
+    expect(cardsAfterUndo[0]).toBe('bulk-1');
+    expect(cardsAfterUndo[499]).toBe('bulk-500');
+    expect(cardsAfterUndo[500]).toBe('bulk-501');
+    expect(cardsAfterUndo[501]).toBe('bulk-anchor');
+    expect(snapshotDeltas).toEqual([-501, 1, 500]);
+
+    for (const toast of [...getToasts()]) {
+      removeToast(toast.id);
+    }
+
+    // 2. Chunk 1 (500) succeeds, Chunk 2 (bulk-501) hits transient 503 and offline enqueue throws QuotaExceededError
+    csrfMocks.fetchWithCsrf
+      .mockResolvedValueOnce(
+        Response.json({
+          operationId: 'op-dom-enq-1',
+          changes: firstChunkIds.map((articleId) => ({
+            articleId,
+            changed: true,
+          })),
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response('Service Unavailable', { status: 503 }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          restoredArticleIds: firstChunkIds,
+        }),
+      );
+    offlineMocks.enqueueOfflineMutation.mockRejectedValueOnce(
+      new DOMException('Quota exceeded', 'QuotaExceededError'),
+    );
+
+    const anchorAboveBtnAgain = env.container.querySelector<HTMLButtonElement>(
+      '#article-bulk-anchor button[aria-label="Mark above as read Bulk Anchor"]',
+    );
+    anchorAboveBtnAgain!.click();
+    flushSync();
+    await tick();
+
+    let enqueuePartialToast: ReturnType<typeof getToasts>[number] | undefined;
+    await vi.waitFor(() => {
+      enqueuePartialToast = getToasts().find((t) => t.action?.label === 'Undo');
+      expect(enqueuePartialToast?.message).toBe(
+        'Marked 500 articles as read; 1 could not be queued',
+      );
+    });
+    expect(enqueuePartialToast?.type).toBe('warning');
+    expect(getToasts().filter((t) => t.type === 'error')).toHaveLength(0);
+    expect(env.container.querySelector('#article-bulk-1')).toBeNull();
+    expect(env.container.querySelector('#article-bulk-500')).toBeNull();
+    expect(env.container.querySelector('#article-bulk-501')).not.toBeNull();
+    expect(snapshotDeltas).toEqual([-501, 1, 500, -501, 1]);
+
+    await enqueuePartialToast!.action!.run();
+    flushSync();
+    await tick();
+
+    expect(env.container.querySelector('#article-bulk-1')).not.toBeNull();
+    expect(env.container.querySelector('#article-bulk-500')).not.toBeNull();
+    expect(snapshotDeltas).toEqual([-501, 1, 500, -501, 1, 500]);
+
+    for (const toast of [...getToasts()]) {
+      removeToast(toast.id);
+    }
+  });
+
+  it('queues unread only for changed chunks during multi-chunk transient Undo in ArticleList', async () => {
+    for (const toast of [...getToasts()]) {
+      removeToast(toast.id);
+    }
+    const targetArticles = Array.from({ length: 501 }, (_, idx) => ({
+      id: `unchanged-${idx + 1}`,
+      url: `https://example.com/unchanged-${idx + 1}`,
+      title: `Mixed Story ${idx + 1}`,
+      feed_title: 'Feed Mixed',
+      read: false,
+      saved: false,
+      hidden: false,
+    }));
+    const anchorArticle = {
+      id: 'unchanged-anchor',
+      url: 'https://example.com/unchanged-anchor',
+      title: 'Mixed Anchor',
+      feed_title: 'Feed Mixed',
+      read: false,
+      saved: false,
+      hidden: false,
+    };
+    const firstChunkIds = targetArticles.slice(0, 500).map((item) => item.id);
+
+    mounted = mount(ArticleList, {
+      target: env.container,
+      props: {
+        articles: [...targetArticles, anchorArticle],
+        unreadOnly: true,
+        showInfiniteScroll: false,
+      },
+    });
+    flushSync();
+
+    // Chunk 1 was already read on the server; only Chunk 2 (unchanged-501) actually changed
+    csrfMocks.fetchWithCsrf
+      .mockResolvedValueOnce(
+        Response.json({
+          operationId: 'op-dom-already-read-1',
+          changes: firstChunkIds.map((articleId) => ({
+            articleId,
+            changed: false,
+          })),
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          operationId: 'op-dom-changed-2',
+          changes: [{ articleId: 'unchanged-501', changed: true }],
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response('Service Unavailable', { status: 503 }),
+      );
+
+    const anchorAboveBtn = env.container.querySelector<HTMLButtonElement>(
+      '#article-unchanged-anchor button[aria-label="Mark above as read Mixed Anchor"]',
+    );
+    anchorAboveBtn!.click();
+    flushSync();
+    await tick();
+
+    let undoToast: ReturnType<typeof getToasts>[number] | undefined;
+    await vi.waitFor(() => {
+      undoToast = getToasts().find((t) => t.action?.label === 'Undo');
+      expect(undoToast?.message).toBe('Marked 1 article as read');
+    });
+
+    offlineMocks.enqueueOfflineMutation.mockClear();
+    await undoToast!.action!.run();
+    flushSync();
+    await tick();
+
+    expect(offlineMocks.enqueueOfflineMutation).toHaveBeenCalledTimes(1);
+    expect(offlineMocks.enqueueOfflineMutation).toHaveBeenCalledWith(
+      'admin',
+      expect.objectContaining({
+        articleId: 'unchanged-501',
+        type: 'unread',
+      }),
+    );
+    // Only the changed article is restored; already-read chunk 1 articles remain out of the unread-only list
+    expect(
+      env.container.querySelector('#article-unchanged-501'),
+    ).not.toBeNull();
+    expect(env.container.querySelector('#article-unchanged-1')).toBeNull();
+    expect(env.container.querySelector('#article-unchanged-500')).toBeNull();
+  });
 });

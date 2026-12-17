@@ -2096,7 +2096,16 @@
         if (existingIdx >= 0) {
           next[existingIdx] = entry.article;
         } else {
-          next.splice(Math.min(entry.index, next.length), 0, entry.article);
+          const maxInsertIdx =
+            direction === 'above'
+              ? (() => {
+                  const anchorIdx = next.findIndex(
+                    (item: Article) => item.id === anchorArticleId,
+                  );
+                  return anchorIdx >= 0 ? anchorIdx : next.length;
+                })()
+              : next.length;
+          next.splice(Math.min(entry.index, maxInsertIdx), 0, entry.article);
         }
         if (removedIds.has(entry.article.id)) {
           removedIds.delete(entry.article.id);
@@ -2143,6 +2152,31 @@
       }
     };
 
+    const reconcileAfterStates = (
+      afterByArticleId: Awaited<
+        ReturnType<typeof executeBatchReadTriage>
+      >['afterByArticleId'],
+    ) => {
+      if (Object.keys(afterByArticleId).length === 0) return;
+      articles = articles.map((item: Article) => {
+        const after = afterByArticleId[item.id];
+        if (!after) return item;
+        return {
+          ...item,
+          read: after.read,
+          saved: after.saved,
+          hidden: after.hidden,
+          thumbs_up: after.thumbsUp,
+          thumbs_down: after.thumbsDown,
+          ...(item.rejected !== undefined
+            ? { rejected: after.thumbsDown }
+            : {}),
+          ...(after.boosted !== undefined ? { boosted: after.boosted } : {}),
+          ...(!after.hidden ? { hide_on_open: false, hide_reason: null } : {}),
+        };
+      });
+    };
+
     try {
       const result = await executeBatchReadTriage({
         articleIds: targetIds,
@@ -2156,31 +2190,7 @@
         },
       });
 
-      if (
-        result.mode === 'online' &&
-        Object.keys(result.afterByArticleId).length > 0
-      ) {
-        const reconciledArticles = articles.map((item: Article) => {
-          const after = result.afterByArticleId[item.id];
-          if (!after) return item;
-          return {
-            ...item,
-            read: after.read,
-            saved: after.saved,
-            hidden: after.hidden,
-            thumbs_up: after.thumbsUp,
-            thumbs_down: after.thumbsDown,
-            ...(item.rejected !== undefined
-              ? { rejected: after.thumbsDown }
-              : {}),
-            ...(after.boosted !== undefined ? { boosted: after.boosted } : {}),
-            ...(!after.hidden
-              ? { hide_on_open: false, hide_reason: null }
-              : {}),
-          };
-        });
-        articles = reconciledArticles;
-      }
+      reconcileAfterStates(result.afterByArticleId);
     } catch (err) {
       const committedSet =
         err instanceof BatchReadTriageError &&
@@ -2194,7 +2204,13 @@
         updateCache: false,
         isUndo: false,
       });
-      if (!isUnauthorizedError(err)) {
+      if (err instanceof BatchReadTriageError && committedSet) {
+        reconcileAfterStates(err.afterByArticleId);
+      }
+      if (
+        !isUnauthorizedError(err) &&
+        !(err instanceof BatchReadTriageError && err.toastShown)
+      ) {
         console.error('Batch mark as read failed', err);
         addToast(resolveTriageErrorToastMessage(err, 'Action failed'), 'error');
       }

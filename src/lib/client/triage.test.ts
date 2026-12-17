@@ -34,6 +34,7 @@ import {
 import { parseSearchQuery } from '#lib/search-query.ts';
 import {
   applyTriageActionToArticle,
+  BatchReadTriageError,
   canRestoreReaderArticle,
   chunkArticleIds,
   deriveInitialReaderHideReason,
@@ -2467,5 +2468,294 @@ describe('positional unread selection and executeBatchReadTriage', () => {
       ),
     ).toEqual({ operationId: 'op-chunk-1' });
     expect(onUndo).toHaveBeenCalledWith(['bulk-501', ...ids.slice(0, 500)]);
+  });
+
+  it('retains committed operation IDs, reports partial count, and offers Undo when a later chunk fails with a permanent HTTP error', async () => {
+    const ids = Array.from({ length: 501 }, (_, idx) => `partial-${idx + 1}`);
+    const firstChunk = ids.slice(0, 500);
+    const onUndo = vi.fn(async () => undefined);
+
+    mocks.fetchWithCsrf
+      .mockResolvedValueOnce(
+        Response.json({
+          operationId: 'op-partial-1',
+          changes: firstChunk.map((articleId) => ({
+            articleId,
+            changed: true,
+            after: {
+              read: true,
+              saved: false,
+              hidden: false,
+              thumbsUp: false,
+              thumbsDown: false,
+            },
+          })),
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({ error: 'Invalid articleId' }, { status: 400 }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          restoredArticleIds: firstChunk,
+        }),
+      );
+
+    let caughtError: unknown;
+    try {
+      await executeBatchReadTriage({
+        articleIds: ids,
+        scope: 'user-1',
+        onUndo,
+      });
+    } catch (error) {
+      caughtError = error;
+    }
+
+    expect(caughtError).toBeInstanceOf(BatchReadTriageError);
+    const batchError = caughtError as BatchReadTriageError;
+    expect(batchError.message).toBe('Invalid articleId');
+    expect(batchError.committedArticleIds).toEqual(firstChunk);
+    expect(batchError.operationIds).toEqual(['op-partial-1']);
+    expect(batchError.changedArticleIds).toEqual(firstChunk);
+    expect(batchError.failedCount).toBe(1);
+    expect(batchError.toastShown).toBe(true);
+    expect(mocks.invalidate).toHaveBeenCalledWith('app:reader-counts');
+
+    expect(mocks.addToast).toHaveBeenCalledWith(
+      'Marked 500 articles as read; 1 failed',
+      'warning',
+      3000,
+      expect.objectContaining({ label: 'Undo' }),
+    );
+    const undoAction = mocks.addToast.mock.calls[0]?.[3] as {
+      run: () => Promise<void>;
+    };
+    await undoAction.run();
+
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledTimes(3);
+    const [undoUrl, undoInit] = mocks.fetchWithCsrf.mock.calls[2] as [
+      string,
+      RequestInit,
+    ];
+    expect(undoUrl).toBe('/api/article-state/undo');
+    expect(JSON.parse(String(undoInit.body))).toEqual({
+      operationId: 'op-partial-1',
+    });
+    expect(onUndo).toHaveBeenCalledWith(firstChunk);
+    expect(mocks.addToast).toHaveBeenLastCalledWith('Action undone', 'success');
+  });
+
+  it('preserves the committed boundary and offers Undo when offline enqueue fails after a successful chunk', async () => {
+    const ids = Array.from({ length: 501 }, (_, idx) => `enq-${idx + 1}`);
+    const firstChunk = ids.slice(0, 500);
+
+    for (const secondStatus of [503, 401] as const) {
+      vi.clearAllMocks();
+      const onUndo = vi.fn(async () => undefined);
+      const quotaError = new DOMException(
+        'Quota exceeded',
+        'QuotaExceededError',
+      );
+      mocks.enqueueOfflineMutation.mockRejectedValueOnce(quotaError);
+      mocks.fetchWithCsrf
+        .mockResolvedValueOnce(
+          Response.json({
+            operationId: `op-enq-${secondStatus}`,
+            changes: firstChunk.map((articleId) => ({
+              articleId,
+              changed: true,
+            })),
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response(
+            secondStatus === 401
+              ? JSON.stringify({ error: 'Unauthorized' })
+              : 'Service Unavailable',
+            { status: secondStatus },
+          ),
+        )
+        .mockResolvedValueOnce(
+          Response.json({
+            restoredArticleIds: firstChunk,
+          }),
+        );
+
+      let caughtError: unknown;
+      try {
+        await executeBatchReadTriage({
+          articleIds: ids,
+          scope: 'user-1',
+          onUndo,
+        });
+      } catch (error) {
+        caughtError = error;
+      }
+
+      expect(caughtError).toBeInstanceOf(BatchReadTriageError);
+      const batchError = caughtError as BatchReadTriageError;
+      expect(batchError.message).toBe(OFFLINE_STORAGE_FULL_TOAST_MESSAGE);
+      expect(batchError.cause).toBe(quotaError);
+      expect(batchError.committedArticleIds).toEqual(firstChunk);
+      expect(batchError.operationIds).toEqual([`op-enq-${secondStatus}`]);
+      expect(batchError.changedArticleIds).toEqual(firstChunk);
+      expect(batchError.failedCount).toBe(1);
+      expect(batchError.toastShown).toBe(true);
+      expect(mocks.invalidate).toHaveBeenCalledWith('app:reader-counts');
+
+      expect(mocks.addToast).toHaveBeenCalledWith(
+        'Marked 500 articles as read; 1 could not be queued',
+        'warning',
+        3000,
+        expect.objectContaining({ label: 'Undo' }),
+      );
+      const undoAction = mocks.addToast.mock.calls[0]?.[3] as {
+        run: () => Promise<void>;
+      };
+      await undoAction.run();
+
+      expect(mocks.fetchWithCsrf).toHaveBeenCalledTimes(3);
+      expect(
+        JSON.parse(
+          String(
+            (mocks.fetchWithCsrf.mock.calls[2] as [string, RequestInit])[1]
+              .body,
+          ),
+        ),
+      ).toEqual({ operationId: `op-enq-${secondStatus}` });
+      expect(onUndo).toHaveBeenCalledWith(firstChunk);
+    }
+
+    // When offline enqueue fails before any chunk is committed, re-throw the raw error without a partial toast
+    vi.clearAllMocks();
+    const rawQuotaError = new DOMException(
+      'Quota exceeded',
+      'QuotaExceededError',
+    );
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      new Response('Service Unavailable', { status: 503 }),
+    );
+    mocks.enqueueOfflineMutation.mockRejectedValueOnce(rawQuotaError);
+
+    await expect(
+      executeBatchReadTriage({
+        articleIds: ['only-1', 'only-2'],
+        scope: 'user-1',
+      }),
+    ).rejects.toBe(rawQuotaError);
+    expect(mocks.addToast).not.toHaveBeenCalled();
+  });
+
+  it('never queues unread for unchanged chunks during transient Undo when one chunk was already read and another changed', async () => {
+    const ids = Array.from({ length: 501 }, (_, idx) => `mixed-${idx + 1}`);
+    const firstChunk = ids.slice(0, 500);
+
+    // Case 1: Chunk 1 was already read (chunkChangedIds empty), Chunk 2 changed (mixed-501)
+    const onUndoCase1 = vi.fn(async () => undefined);
+    mocks.fetchWithCsrf
+      .mockResolvedValueOnce(
+        Response.json({
+          operationId: 'op-already-read-1',
+          changes: firstChunk.map((articleId) => ({
+            articleId,
+            changed: false,
+          })),
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          operationId: 'op-changed-2',
+          changes: [{ articleId: 'mixed-501', changed: true }],
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response('Service Unavailable', { status: 503 }),
+      );
+
+    await executeBatchReadTriage({
+      articleIds: ids,
+      scope: 'user-1',
+      onUndo: onUndoCase1,
+    });
+
+    expect(mocks.addToast).toHaveBeenCalledWith(
+      'Marked 1 article as read',
+      'success',
+      3000,
+      expect.objectContaining({ label: 'Undo' }),
+    );
+    const undoCase1 = mocks.addToast.mock.calls[0]?.[3] as {
+      run: () => Promise<void>;
+    };
+    await undoCase1.run();
+
+    // Only op-changed-2 is undone; op-already-read-1 is skipped and none of its 500 articles are queued
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledTimes(3);
+    expect(
+      JSON.parse(
+        String(
+          (mocks.fetchWithCsrf.mock.calls[2] as [string, RequestInit])[1].body,
+        ),
+      ),
+    ).toEqual({ operationId: 'op-changed-2' });
+    expect(mocks.enqueueOfflineMutation).toHaveBeenCalledTimes(1);
+    expect(mocks.enqueueOfflineMutation).toHaveBeenCalledWith(
+      'user-1',
+      expect.objectContaining({
+        articleId: 'mixed-501',
+        type: 'unread',
+      }),
+    );
+    expect(onUndoCase1).toHaveBeenCalledWith(['mixed-501']);
+
+    // Case 2: Chunk 1 had 2 changed articles, Chunk 2 was already read (chunkChangedIds empty)
+    vi.clearAllMocks();
+    const onUndoCase2 = vi.fn(async () => undefined);
+    mocks.fetchWithCsrf
+      .mockResolvedValueOnce(
+        Response.json({
+          operationId: 'op-partial-changed-1',
+          changes: firstChunk.map((articleId, idx) => ({
+            articleId,
+            changed: idx < 2,
+          })),
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          operationId: 'op-already-read-2',
+          changes: [{ articleId: 'mixed-501', changed: false }],
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response('Service Unavailable', { status: 503 }),
+      );
+
+    await executeBatchReadTriage({
+      articleIds: ids,
+      scope: 'user-1',
+      onUndo: onUndoCase2,
+    });
+
+    const undoCase2 = mocks.addToast.mock.calls[0]?.[3] as {
+      run: () => Promise<void>;
+    };
+    await undoCase2.run();
+
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledTimes(3);
+    expect(
+      JSON.parse(
+        String(
+          (mocks.fetchWithCsrf.mock.calls[2] as [string, RequestInit])[1].body,
+        ),
+      ),
+    ).toEqual({ operationId: 'op-partial-changed-1' });
+    expect(mocks.enqueueOfflineMutation).toHaveBeenCalledTimes(2);
+    const queuedCase2Ids = mocks.enqueueOfflineMutation.mock.calls.map(
+      (call) => (call[1] as { articleId: string; type: string }).articleId,
+    );
+    expect(queuedCase2Ids).toEqual(['mixed-1', 'mixed-2']);
+    expect(onUndoCase2).toHaveBeenCalledWith(['mixed-1', 'mixed-2']);
   });
 });

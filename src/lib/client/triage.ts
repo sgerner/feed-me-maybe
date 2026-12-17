@@ -1253,13 +1253,36 @@ export function selectPositionalUnreadArticleIds<
   return targetIds;
 }
 
+export type BatchReadTriageErrorDetails = {
+  committedArticleIds?: string[];
+  operationIds?: string[];
+  changedArticleIds?: string[];
+  afterByArticleId?: Record<string, ArticleStatePayload>;
+  failedCount?: number;
+  toastShown?: boolean;
+  cause?: unknown;
+};
+
 export class BatchReadTriageError extends Error {
   committedArticleIds: string[];
+  operationIds: string[];
+  changedArticleIds: string[];
+  afterByArticleId: Record<string, ArticleStatePayload>;
+  failedCount: number;
+  toastShown: boolean;
 
-  constructor(message: string, committedArticleIds: string[] = []) {
-    super(message);
+  constructor(message: string, details: BatchReadTriageErrorDetails = {}) {
+    super(
+      message,
+      details.cause !== undefined ? { cause: details.cause } : undefined,
+    );
     this.name = 'BatchReadTriageError';
-    this.committedArticleIds = committedArticleIds;
+    this.committedArticleIds = [...(details.committedArticleIds ?? [])];
+    this.operationIds = [...(details.operationIds ?? [])];
+    this.changedArticleIds = [...(details.changedArticleIds ?? [])];
+    this.afterByArticleId = { ...(details.afterByArticleId ?? {}) };
+    this.failedCount = details.failedCount ?? 0;
+    this.toastShown = Boolean(details.toastShown);
   }
 }
 
@@ -1299,6 +1322,12 @@ export async function executeBatchReadTriage(options: {
     };
   }
 
+  const operationIds: string[] = [];
+  const committedArticleIds: string[] = [];
+  const changedArticleIds: string[] = [];
+  const afterByArticleId: Record<string, ArticleStatePayload> = {};
+  const operationArticleIds = new Map<string, string[]>();
+
   const enqueueOfflineReadBatch = async (
     ids: ReadonlyArray<string>,
     blockedStatus?: number,
@@ -1321,170 +1350,47 @@ export async function executeBatchReadTriage(options: {
     );
   };
 
-  const enqueueTransientFallback = async (
-    remainingIds: ReadonlyArray<string>,
-    operationIds: string[],
-    changedArticleIds: string[],
-    afterByArticleId: Record<string, ArticleStatePayload>,
-  ): Promise<{
-    mode: 'offline';
-    operationIds: string[];
-    changedArticleIds: string[];
-    afterByArticleId: Record<string, ArticleStatePayload>;
-  }> => {
-    await enqueueOfflineReadBatch(remainingIds);
-    if (!silent) {
-      addToast(
-        remainingIds.length === 1
-          ? 'Action queued — will sync when you’re online'
-          : `${remainingIds.length} articles queued — will sync when you’re online`,
-        'info',
-      );
-    }
-    return {
-      mode: 'offline',
-      operationIds,
-      changedArticleIds,
-      afterByArticleId,
-    };
+  const enqueueCompensatingUndo = async (
+    idsToUnread: ReadonlyArray<string>,
+    undoOptions?: { blockedStatus?: number },
+  ): Promise<void> => {
+    if (idsToUnread.length === 0) return;
+    await enqueueTriageMutations(
+      scope,
+      idsToUnread.map((articleId) => {
+        const intent = createMutationIntentMetadata(articleId);
+        const snapshot = previousSnapshots?.get(articleId);
+        return {
+          articleId,
+          type: 'unread' as const,
+          idempotencyKey: intent.idempotencyKey,
+          queuedAt: intent.queuedAt,
+          ...(undoOptions?.blockedStatus !== undefined
+            ? { blockedStatus: undoOptions.blockedStatus }
+            : {}),
+          ...(snapshot ? { articleSnapshot: snapshot } : {}),
+        };
+      }),
+    );
   };
 
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-    return enqueueTransientFallback(uniqueIds, [], [], {});
-  }
-
-  const operationIds: string[] = [];
-  const committedArticleIds: string[] = [];
-  const changedArticleIds: string[] = [];
-  const afterByArticleId: Record<string, ArticleStatePayload> = {};
-  const operationArticleIds = new Map<string, string[]>();
-
-  for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex += 1) {
-    const chunk = chunks[chunkIndex];
-    const remainingIds = chunks.slice(chunkIndex).flat();
-    const intent = createMutationIntentMetadata(chunk[0]);
-
-    const transport = await submitArticleStateMutation({
-      scope,
-      articleIds: chunk,
-      action: 'read',
-      idempotencyKey: intent.idempotencyKey,
-      queuedAt: intent.queuedAt,
-      anchorResolution: 'peek',
-      syncWatermark: false,
-    });
-
-    if (transport.kind === 'unauthorized') {
-      markSessionExpired();
-      await enqueueOfflineReadBatch(remainingIds, 401);
-      if (!silent) {
-        addToast('Session expired — action saved. Sign in to sync.', 'warning');
-      }
-      return {
-        mode: 'offline',
-        operationIds,
-        changedArticleIds,
-        afterByArticleId,
-      };
+  const createUndoAction = ():
+    { label: string; run: () => Promise<void> } | undefined => {
+    const undoableOperationIds = operationIds.filter(
+      (id) => (operationArticleIds.get(id)?.length ?? 0) > 0,
+    );
+    if (
+      changedArticleIds.length === 0 ||
+      !onUndo ||
+      undoableOperationIds.length === 0
+    ) {
+      return undefined;
     }
 
-    if (transport.kind === 'transient') {
-      return enqueueTransientFallback(
-        remainingIds,
-        operationIds,
-        changedArticleIds,
-        afterByArticleId,
-      );
-    }
-
-    if (transport.kind === 'http_error') {
-      if (committedArticleIds.length > 0) {
-        invalidateReaderCounts();
-      }
-      throw new BatchReadTriageError(
-        transport.message || 'Request failed',
-        committedArticleIds,
-      );
-    }
-
-    const result = transport.data;
-    const effectiveWatermark = transport.effectiveWatermark;
-    const changes = Array.isArray(result?.changes) ? result.changes : [];
-    clearSessionExpired();
-
-    const chunkChangedIds: string[] = [];
-    for (const change of changes) {
-      if (change.articleId && change.after) {
-        afterByArticleId[change.articleId] = change.after;
-      }
-      if (change.changed && change.articleId) {
-        changedArticleIds.push(change.articleId);
-        chunkChangedIds.push(change.articleId);
-      }
-    }
-
-    if (result.operationId) {
-      operationIds.push(result.operationId);
-      operationArticleIds.set(
-        result.operationId,
-        chunkChangedIds.length > 0 ? chunkChangedIds : [...chunk],
-      );
-    }
-    committedArticleIds.push(...chunk);
-
-    void settleSupersededOfflineMutations(
-      scope,
-      chunk.map((articleId) => ({ articleId, type: 'read' as const })),
-    ).catch(() => undefined);
-    for (const articleId of chunk) {
-      void applyMutationToCachedArticle(scope, articleId, 'read').catch(
-        () => undefined,
-      );
-    }
-    await syncMutationWatermark(scope, result, effectiveWatermark);
-  }
-
-  invalidateReaderCounts();
-
-  const updatedCount =
-    changedArticleIds.length > 0 ? changedArticleIds.length : uniqueIds.length;
-  const label = formatBatchReadToastLabel(updatedCount);
-
-  if (silent) {
-    // Caller owns user feedback.
-  } else if (
-    changedArticleIds.length > 0 &&
-    onUndo &&
-    operationIds.length > 0
-  ) {
-    const enqueueCompensatingUndo = async (
-      idsToUnread: ReadonlyArray<string>,
-      options?: { blockedStatus?: number },
-    ): Promise<void> => {
-      if (idsToUnread.length === 0) return;
-      await enqueueTriageMutations(
-        scope,
-        idsToUnread.map((articleId) => {
-          const intent = createMutationIntentMetadata(articleId);
-          const snapshot = previousSnapshots?.get(articleId);
-          return {
-            articleId,
-            type: 'unread' as const,
-            idempotencyKey: intent.idempotencyKey,
-            queuedAt: intent.queuedAt,
-            ...(options?.blockedStatus !== undefined
-              ? { blockedStatus: options.blockedStatus }
-              : {}),
-            ...(snapshot ? { articleSnapshot: snapshot } : {}),
-          };
-        }),
-      );
-    };
-
-    addToast(label, 'success', 3000, {
+    const reversedOpIds = [...undoableOperationIds].reverse();
+    return {
       label: 'Undo',
       run: async () => {
-        const reversedOpIds = [...operationIds].reverse();
         const restoredIds: string[] = [];
         const conflictIds: string[] = [];
 
@@ -1564,9 +1470,190 @@ export async function executeBatchReadTriage(options: {
           );
         }
       },
+    };
+  };
+
+  function throwPartialOrFailure(
+    message: string,
+    remainingCount: number,
+    failureOptions?: { cause?: unknown; reason?: 'failed' | 'enqueue_failed' },
+  ): never {
+    let toastShown = false;
+    if (committedArticleIds.length > 0) {
+      invalidateReaderCounts();
+      if (!silent) {
+        const committedCount =
+          changedArticleIds.length > 0
+            ? changedArticleIds.length
+            : committedArticleIds.length;
+        const suffix =
+          failureOptions?.reason === 'enqueue_failed'
+            ? `${remainingCount} could not be queued`
+            : `${remainingCount} failed`;
+        const partialLabel = `${formatBatchReadToastLabel(committedCount)}; ${suffix}`;
+        const undoAction = createUndoAction();
+        if (undoAction) {
+          addToast(partialLabel, 'warning', 3000, undoAction);
+        } else {
+          addToast(partialLabel, 'warning');
+        }
+        toastShown = true;
+      }
+    }
+    throw new BatchReadTriageError(message, {
+      committedArticleIds,
+      operationIds,
+      changedArticleIds,
+      afterByArticleId,
+      failedCount: remainingCount,
+      toastShown,
+      cause: failureOptions?.cause,
     });
-  } else {
-    addToast(label, 'success');
+  }
+
+  const enqueueOfflineReadBatchWithBoundary = async (
+    ids: ReadonlyArray<string>,
+    blockedStatus?: number,
+  ): Promise<void> => {
+    try {
+      await enqueueOfflineReadBatch(ids, blockedStatus);
+    } catch (enqueueError) {
+      if (committedArticleIds.length > 0) {
+        throwPartialOrFailure(
+          resolveTriageErrorToastMessage(
+            enqueueError,
+            'Could not queue remaining articles',
+          ),
+          ids.length,
+          { cause: enqueueError, reason: 'enqueue_failed' },
+        );
+      }
+      throw enqueueError;
+    }
+  };
+
+  const enqueueTransientFallback = async (
+    remainingIds: ReadonlyArray<string>,
+  ): Promise<{
+    mode: 'offline';
+    operationIds: string[];
+    changedArticleIds: string[];
+    afterByArticleId: Record<string, ArticleStatePayload>;
+  }> => {
+    await enqueueOfflineReadBatchWithBoundary(remainingIds);
+    if (committedArticleIds.length > 0) {
+      invalidateReaderCounts();
+    }
+    if (!silent) {
+      addToast(
+        remainingIds.length === 1
+          ? 'Action queued — will sync when you’re online'
+          : `${remainingIds.length} articles queued — will sync when you’re online`,
+        'info',
+      );
+    }
+    return {
+      mode: 'offline',
+      operationIds,
+      changedArticleIds,
+      afterByArticleId,
+    };
+  };
+
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return enqueueTransientFallback(uniqueIds);
+  }
+
+  for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex += 1) {
+    const chunk = chunks[chunkIndex];
+    const remainingIds = chunks.slice(chunkIndex).flat();
+    const intent = createMutationIntentMetadata(chunk[0]);
+
+    const transport = await submitArticleStateMutation({
+      scope,
+      articleIds: chunk,
+      action: 'read',
+      idempotencyKey: intent.idempotencyKey,
+      queuedAt: intent.queuedAt,
+      anchorResolution: 'peek',
+      syncWatermark: false,
+    });
+
+    if (transport.kind === 'unauthorized') {
+      markSessionExpired();
+      await enqueueOfflineReadBatchWithBoundary(remainingIds, 401);
+      if (committedArticleIds.length > 0) {
+        invalidateReaderCounts();
+      }
+      if (!silent) {
+        addToast('Session expired — action saved. Sign in to sync.', 'warning');
+      }
+      return {
+        mode: 'offline',
+        operationIds,
+        changedArticleIds,
+        afterByArticleId,
+      };
+    }
+
+    if (transport.kind === 'transient') {
+      return enqueueTransientFallback(remainingIds);
+    }
+
+    if (transport.kind === 'http_error') {
+      throwPartialOrFailure(
+        transport.message || 'Request failed',
+        remainingIds.length,
+      );
+    }
+
+    const result = transport.data;
+    const effectiveWatermark = transport.effectiveWatermark;
+    const changes = Array.isArray(result?.changes) ? result.changes : [];
+    clearSessionExpired();
+
+    const chunkChangedIds: string[] = [];
+    for (const change of changes) {
+      if (change.articleId && change.after) {
+        afterByArticleId[change.articleId] = change.after;
+      }
+      if (change.changed && change.articleId) {
+        changedArticleIds.push(change.articleId);
+        chunkChangedIds.push(change.articleId);
+      }
+    }
+
+    if (result.operationId) {
+      operationIds.push(result.operationId);
+      operationArticleIds.set(result.operationId, chunkChangedIds);
+    }
+    committedArticleIds.push(...chunk);
+
+    void settleSupersededOfflineMutations(
+      scope,
+      chunk.map((articleId) => ({ articleId, type: 'read' as const })),
+    ).catch(() => undefined);
+    for (const articleId of chunk) {
+      void applyMutationToCachedArticle(scope, articleId, 'read').catch(
+        () => undefined,
+      );
+    }
+    await syncMutationWatermark(scope, result, effectiveWatermark);
+  }
+
+  invalidateReaderCounts();
+
+  const updatedCount =
+    changedArticleIds.length > 0 ? changedArticleIds.length : uniqueIds.length;
+  const label = formatBatchReadToastLabel(updatedCount);
+
+  if (!silent) {
+    const undoAction = createUndoAction();
+    if (undoAction) {
+      addToast(label, 'success', 3000, undoAction);
+    } else {
+      addToast(label, 'success');
+    }
   }
 
   return {
