@@ -56,6 +56,11 @@ import {
 } from '#lib/server/webhook-payload.ts';
 import { broadcast } from '#lib/server/realtime.ts';
 import { normalizeBcp47Tag } from '#lib/utils/language.ts';
+import {
+  normalizeEnclosureType,
+  parseEnclosureLength,
+  safeEnclosureHttpUrl,
+} from '#lib/utils/enclosure.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 import { recordAppError } from '#lib/server/logging.ts';
 import {
@@ -1533,6 +1538,9 @@ export function commitFetchedFeedResult(options: {
   const supportsSourceType = hasFeedColumn('source_type');
   const supportsCommentsUrl = hasArticleColumn('comments_url');
   const supportsArticleLanguage = hasArticleColumn('language');
+  const supportsEnclosureUrl = hasArticleColumn('enclosure_url');
+  const supportsEnclosureType = hasArticleColumn('enclosure_type');
+  const supportsEnclosureLength = hasArticleColumn('enclosure_length');
   const supportsFetchFullText = hasFeedColumn('fetch_full_text');
   let commitTimestamp = startedAt;
   let aiPromptMutated = false;
@@ -1674,6 +1682,9 @@ export function commitFetchedFeedResult(options: {
         body_origin: string | null;
         comments_url: string | null;
         language: string | null;
+        enclosure_url: string | null;
+        enclosure_type: string | null;
+        enclosure_length: number | null;
       };
 
       const existingRows = db
@@ -1697,7 +1708,10 @@ export function commitFetchedFeedResult(options: {
                  ${supportsExternalUrl ? 'external_url' : "'' AS external_url"},
                  ${supportsBodyOrigin ? 'body_origin' : "'' AS body_origin"},
                  ${supportsCommentsUrl ? 'comments_url' : "'' AS comments_url"},
-                 ${supportsArticleLanguage ? 'language' : 'NULL AS language'}
+                 ${supportsArticleLanguage ? 'language' : 'NULL AS language'},
+                 ${supportsEnclosureUrl ? 'enclosure_url' : 'NULL AS enclosure_url'},
+                 ${supportsEnclosureType ? 'enclosure_type' : 'NULL AS enclosure_type'},
+                 ${supportsEnclosureLength ? 'enclosure_length' : 'NULL AS enclosure_length'}
           FROM articles WHERE feed_id = ?
         `,
         )
@@ -2644,6 +2658,52 @@ export function commitFetchedFeedResult(options: {
           needsUpdate = true;
         }
 
+        const normalizedEnclosureUrl = safeEnclosureHttpUrl(item.enclosureUrl);
+        const normalizedEnclosureType = normalizedEnclosureUrl
+          ? normalizeEnclosureType(item.enclosureType)
+          : null;
+        const normalizedEnclosureLength = normalizedEnclosureUrl
+          ? parseEnclosureLength(item.enclosureLength)
+          : null;
+        if (normalizedEnclosureUrl) {
+          const shouldUpdateEnclosureUrl =
+            supportsEnclosureUrl &&
+            (!existing.enclosure_url ||
+              (isPopulatedGuidMatch &&
+                normalizedEnclosureUrl !== existing.enclosure_url));
+          if (shouldUpdateEnclosureUrl) {
+            articleUpdates.push('enclosure_url = ?');
+            params.push(normalizedEnclosureUrl);
+            existing.enclosure_url = normalizedEnclosureUrl;
+            needsUpdate = true;
+          }
+          const enclosureUrlMatches =
+            shouldUpdateEnclosureUrl ||
+            existing.enclosure_url === normalizedEnclosureUrl;
+          if (
+            supportsEnclosureType &&
+            enclosureUrlMatches &&
+            normalizedEnclosureType !== (existing.enclosure_type ?? null) &&
+            (normalizedEnclosureType !== null || shouldUpdateEnclosureUrl)
+          ) {
+            articleUpdates.push('enclosure_type = ?');
+            params.push(normalizedEnclosureType);
+            existing.enclosure_type = normalizedEnclosureType;
+            needsUpdate = true;
+          }
+          if (
+            supportsEnclosureLength &&
+            enclosureUrlMatches &&
+            normalizedEnclosureLength !== (existing.enclosure_length ?? null) &&
+            (normalizedEnclosureLength !== null || shouldUpdateEnclosureUrl)
+          ) {
+            articleUpdates.push('enclosure_length = ?');
+            params.push(normalizedEnclosureLength);
+            existing.enclosure_length = normalizedEnclosureLength;
+            needsUpdate = true;
+          }
+        }
+
         let prevContent: string | null = null;
         if (textOrMetaMutated || shouldUpgradeContent) {
           prevContent = existing.has_content ? getStoredContent() : null;
@@ -3117,6 +3177,9 @@ export function commitFetchedFeedResult(options: {
         ...(supportsFeedContent ? ['feed_content'] : []),
         ...(supportsBodyOrigin ? ['body_origin'] : []),
         'image_url',
+        ...(supportsEnclosureUrl ? ['enclosure_url'] : []),
+        ...(supportsEnclosureType ? ['enclosure_type'] : []),
+        ...(supportsEnclosureLength ? ['enclosure_length'] : []),
         ...(supportsExternalUrl ? ['external_url'] : []),
         ...(supportsCommentsUrl ? ['comments_url'] : []),
         ...(supportsArticleLanguage ? ['language'] : []),
@@ -3183,6 +3246,13 @@ export function commitFetchedFeedResult(options: {
           ? item.author.slice(0, MAX_AUTHOR_LENGTH)
           : '';
         const normalizedArticleLanguage = normalizeBcp47Tag(item.language);
+        const normalizedEnclosureUrl = safeEnclosureHttpUrl(item.enclosureUrl);
+        const normalizedEnclosureType = normalizedEnclosureUrl
+          ? normalizeEnclosureType(item.enclosureType)
+          : null;
+        const normalizedEnclosureLength = normalizedEnclosureUrl
+          ? parseEnclosureLength(item.enclosureLength)
+          : null;
         const normalizedExternalUrl = item.externalUrl
           ? normalizeArticleUrl(item.externalUrl)
           : '';
@@ -3202,6 +3272,9 @@ export function commitFetchedFeedResult(options: {
           ...(supportsFeedContent ? [sanitizedContent] : []),
           ...(supportsBodyOrigin ? [bodyOrigin] : []),
           item.imageUrl || '',
+          ...(supportsEnclosureUrl ? [normalizedEnclosureUrl] : []),
+          ...(supportsEnclosureType ? [normalizedEnclosureType] : []),
+          ...(supportsEnclosureLength ? [normalizedEnclosureLength] : []),
           ...(supportsExternalUrl ? [normalizedExternalUrl] : []),
           ...(supportsCommentsUrl ? [normalizedCommentsUrl] : []),
           ...(supportsArticleLanguage ? [normalizedArticleLanguage] : []),
@@ -3256,6 +3329,9 @@ export function commitFetchedFeedResult(options: {
           body_origin: bodyOrigin,
           comments_url: normalizedCommentsUrl || null,
           language: normalizedArticleLanguage,
+          enclosure_url: normalizedEnclosureUrl,
+          enclosure_type: normalizedEnclosureType,
+          enclosure_length: normalizedEnclosureLength,
         };
         existingById.set(articleId, inserted);
         addToUrlIndex(normalizedUrl, inserted);

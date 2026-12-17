@@ -2364,6 +2364,15 @@ const migrations: Migration[] = [
       ensureColumn(db, 'articles', 'language', 'TEXT');
     },
   },
+  {
+    version: 235,
+    name: 'article_enclosures',
+    apply: (db) => {
+      ensureColumn(db, 'articles', 'enclosure_url', 'TEXT');
+      ensureColumn(db, 'articles', 'enclosure_type', 'TEXT');
+      ensureColumn(db, 'articles', 'enclosure_length', 'INTEGER');
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {

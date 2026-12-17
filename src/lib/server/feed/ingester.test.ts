@@ -8701,4 +8701,100 @@ describe('feed ingester identity and duplicate handling', () => {
       },
     ]);
   });
+
+  it('persists audio and video enclosure columns on insert and reconciles updated enclosures', async () => {
+    const { commitFetchedFeedResult } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, source_type, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run(
+      'feed-enclosure-test',
+      'https://podcast.example/rss.xml',
+      'Podcast Feed',
+      'rss',
+      now,
+      now,
+    );
+
+    const firstCommit = commitFetchedFeedResult({
+      feedId: 'feed-enclosure-test',
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: 'ep-1',
+            url: 'https://podcast.example/episodes/1',
+            title: 'Episode 1',
+            summary: '<p>Show notes</p>',
+            enclosureUrl: 'https://cdn.podcast.example/ep1.mp3',
+            enclosureType: 'audio/mpeg',
+            enclosureLength: 10485760,
+            categories: [],
+          },
+          {
+            guid: 'ep-2',
+            url: 'https://podcast.example/episodes/2',
+            title: 'Episode 2',
+            summary: '<p>Initially missing enclosure</p>',
+            categories: [],
+          },
+        ],
+      },
+    });
+    expect(firstCommit.articlesNew).toBe(2);
+
+    const secondCommit = commitFetchedFeedResult({
+      feedId: 'feed-enclosure-test',
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: 'ep-1',
+            url: 'https://podcast.example/episodes/1',
+            title: 'Episode 1',
+            summary: '<p>Show notes</p>',
+            enclosureUrl: 'https://cdn.podcast.example/ep1-remastered.mp3',
+            enclosureType: 'audio/mpeg',
+            enclosureLength: 12582912,
+            categories: [],
+          },
+          {
+            guid: 'ep-2',
+            url: 'https://podcast.example/episodes/2',
+            title: 'Episode 2',
+            summary: '<p>Now has video enclosure</p>',
+            enclosureUrl: 'https://cdn.podcast.example/ep2.mp4',
+            enclosureType: 'video/mp4',
+            enclosureLength: 20971520,
+            categories: [],
+          },
+        ],
+      },
+    });
+    expect(secondCommit.articlesNew).toBe(0);
+
+    const rows = db
+      .prepare(
+        'SELECT guid, enclosure_url, enclosure_type, enclosure_length FROM articles WHERE feed_id = ? ORDER BY guid',
+      )
+      .all('feed-enclosure-test');
+
+    expect(rows).toEqual([
+      {
+        guid: 'ep-1',
+        enclosure_url: 'https://cdn.podcast.example/ep1-remastered.mp3',
+        enclosure_type: 'audio/mpeg',
+        enclosure_length: 12582912,
+      },
+      {
+        guid: 'ep-2',
+        enclosure_url: 'https://cdn.podcast.example/ep2.mp4',
+        enclosure_type: 'video/mp4',
+        enclosure_length: 20971520,
+      },
+    ]);
+  });
 });

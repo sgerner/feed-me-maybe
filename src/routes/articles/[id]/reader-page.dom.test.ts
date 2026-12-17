@@ -4265,4 +4265,99 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     await unmountPage();
     document.dispatchEvent(new Event('visibilitychange'));
   });
+
+  it('renders native audio and video enclosure players with preload="none" and download links, and hides them when absent or unsafe', async () => {
+    const audioMounted = await mountReaderPage({
+      articleOverrides: {
+        id: 'art-audio-enc',
+        enclosure_url: 'https://cdn.example.com/episodes/ep1.mp3',
+        enclosure_type: 'audio/mpeg',
+        enclosure_length: 15 * 1024 * 1024,
+      },
+      content: '<p>Episode show notes</p>',
+    });
+
+    const audioSection = audioMounted.target.querySelector(
+      '#reader-enclosure-player',
+    );
+    expect(audioSection).not.toBeNull();
+    const audioEl = audioSection?.querySelector('audio');
+    expect(audioEl).not.toBeNull();
+    expect(audioEl?.hasAttribute('controls')).toBe(true);
+    expect(audioEl?.getAttribute('preload')).toBe('none');
+    expect(audioEl?.getAttribute('src')).toBe(
+      'https://cdn.example.com/episodes/ep1.mp3',
+    );
+    expect(audioSection?.querySelector('video')).toBeNull();
+
+    const audioDownload = audioSection?.querySelector<HTMLAnchorElement>('a');
+    expect(audioDownload?.getAttribute('href')).toBe(
+      'https://cdn.example.com/episodes/ep1.mp3',
+    );
+    expect(audioDownload?.getAttribute('rel')).toBe('noopener noreferrer');
+    expect(audioDownload?.textContent).toContain('Download (15 MB)');
+    await audioMounted.unmountPage();
+
+    const videoMounted = await mountReaderPage({
+      articleOverrides: {
+        id: 'art-video-enc',
+        enclosure_url: 'https://cdn.example.com/videos/demo.mp4',
+        enclosure_type: 'video/mp4',
+        enclosure_length: null,
+      },
+      content: '<p>Video notes</p>',
+    });
+
+    const videoSection = videoMounted.target.querySelector(
+      '#reader-enclosure-player',
+    );
+    expect(videoSection).not.toBeNull();
+    const videoEl = videoSection?.querySelector('video');
+    expect(videoEl).not.toBeNull();
+    expect(videoEl?.hasAttribute('controls')).toBe(true);
+    expect(videoEl?.getAttribute('preload')).toBe('none');
+    expect(videoEl?.getAttribute('src')).toBe(
+      'https://cdn.example.com/videos/demo.mp4',
+    );
+    expect(videoSection?.querySelector('audio')).toBeNull();
+
+    const videoDownload = videoSection?.querySelector<HTMLAnchorElement>('a');
+    expect(videoDownload?.getAttribute('href')).toBe(
+      'https://cdn.example.com/videos/demo.mp4',
+    );
+    expect(videoDownload?.getAttribute('rel')).toBe('noopener noreferrer');
+    expect(videoDownload?.textContent?.trim()).toBe('Download');
+    await videoMounted.unmountPage();
+
+    const textOnlyMounted = await mountReaderPage({
+      articleOverrides: {
+        id: 'art-no-enc',
+        enclosure_url: null,
+        enclosure_type: null,
+        enclosure_length: null,
+      },
+      content: '<p>Regular text article</p>',
+    });
+    expect(
+      textOnlyMounted.target.querySelector('#reader-enclosure-player'),
+    ).toBeNull();
+    expect(textOnlyMounted.target.querySelector('audio')).toBeNull();
+    expect(textOnlyMounted.target.querySelector('video')).toBeNull();
+    await textOnlyMounted.unmountPage();
+
+    const unsafeMounted = await mountReaderPage({
+      articleOverrides: {
+        id: 'art-unsafe-enc',
+        enclosure_url: 'javascript:alert(1)',
+        enclosure_type: 'audio/mpeg',
+        enclosure_length: 1024,
+      },
+      content: '<p>Unsafe enclosure article</p>',
+    });
+    expect(
+      unsafeMounted.target.querySelector('#reader-enclosure-player'),
+    ).toBeNull();
+    expect(unsafeMounted.target.querySelector('audio')).toBeNull();
+    await unsafeMounted.unmountPage();
+  });
 });

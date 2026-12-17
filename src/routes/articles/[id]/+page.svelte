@@ -36,6 +36,10 @@
   } from '#lib/utils/keyboard-shortcuts.ts';
   import { resolveArticleLanguage } from '#lib/utils/language.ts';
   import {
+    formatEnclosureSize,
+    resolveReaderEnclosure,
+  } from '#lib/utils/enclosure.ts';
+  import {
     cancelSpeechSynthesisSafely,
     clampSpeechRate,
     clearActiveSpeechBlockState,
@@ -245,6 +249,9 @@
     has_archive_content?: boolean | number | null;
     body_origin?: string | null;
     image_url?: string | null;
+    enclosure_url?: string | null;
+    enclosure_type?: string | null;
+    enclosure_length?: number | null;
     language?: string | null;
     feed_title?: string | null;
     feed_url?: string | null;
@@ -872,6 +879,10 @@
   const resolvedArticleLang = $derived(
     resolveArticleLanguage(article.language, article.feed_language) ??
       undefined,
+  );
+  const resolvedEnclosure = $derived(resolveReaderEnclosure(article));
+  const enclosureSizeLabel = $derived(
+    formatEnclosureSize(resolvedEnclosure?.length),
   );
 
   const articleLangHint = $derived.by(() => {
@@ -7421,6 +7432,115 @@
               </ol>
             {/if}
           </nav>
+        {/if}
+
+        {#if resolvedEnclosure}
+          <section
+            id="reader-enclosure-player"
+            data-tts-ignore
+            aria-label={resolvedEnclosure.kind === 'video'
+              ? 'Attached video'
+              : 'Attached audio'}
+            class="mb-6 rounded-xl border p-4"
+            style="border-color: color-mix(in oklch, var(--color-surface-100) 12%, transparent); background: color-mix(in oklch, var(--color-surface-900) 55%, transparent);"
+          >
+            <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div
+                class="flex items-center gap-2 text-xs font-medium tracking-wide uppercase"
+                style="color: var(--color-surface-200);"
+              >
+                {#if resolvedEnclosure.kind === 'video'}
+                  <svg
+                    xmlns="http://www.w3.org/2000/svg"
+                    width="15"
+                    height="15"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    aria-hidden="true"
+                    style="color: var(--color-primary-400);"
+                  >
+                    <path
+                      d="m16 13 5.223 3.482a.5.5 0 0 0 .777-.416V7.87a.5.5 0 0 0-.752-.432L16 10.5"
+                    />
+                    <rect x="2" y="6" width="14" height="12" rx="2" />
+                  </svg>
+                  <span>Attached video</span>
+                {:else}
+                  <svg
+                    xmlns="http://www.w3.org/2000/svg"
+                    width="15"
+                    height="15"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    aria-hidden="true"
+                    style="color: var(--color-primary-400);"
+                  >
+                    <path
+                      d="M3 14h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a9 9 0 0 1 18 0v7a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3"
+                    />
+                  </svg>
+                  <span>Attached audio</span>
+                {/if}
+              </div>
+
+              <a
+                href={resolvedEnclosure.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                download
+                class="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium no-underline transition-colors hover:bg-white/[0.06]"
+                style="border-color: color-mix(in oklch, var(--color-surface-100) 14%, transparent); color: var(--color-primary-300);"
+              >
+                <svg
+                  xmlns="http://www.w3.org/2000/svg"
+                  width="13"
+                  height="13"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                  <polyline points="7 10 12 15 17 10" />
+                  <line x1="12" y1="15" x2="12" y2="3" />
+                </svg>
+                <span>
+                  Download{enclosureSizeLabel ? ` (${enclosureSizeLabel})` : ''}
+                </span>
+              </a>
+            </div>
+
+            {#key resolvedEnclosure.url}
+              {#if resolvedEnclosure.kind === 'video'}
+                <!-- svelte-ignore a11y_media_has_caption -->
+                <video
+                  controls
+                  preload="none"
+                  playsinline
+                  class="max-h-[70vh] w-full rounded-lg bg-black"
+                  src={resolvedEnclosure.url}
+                ></video>
+              {:else}
+                <audio
+                  controls
+                  preload="none"
+                  class="w-full"
+                  src={resolvedEnclosure.url}
+                ></audio>
+              {/if}
+            {/key}
+          </section>
         {/if}
 
         <div

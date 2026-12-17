@@ -1921,4 +1921,43 @@ describe('/articles/[id]/+page.server load', () => {
     expect(invalidLoaded.article.language).toBeNull();
     expect(invalidLoaded.article.feed_language).toBe('fr-FR');
   });
+
+  it('selects and serializes enclosure_url, enclosure_type, and enclosure_length', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { load } = await import('./+page.server.ts');
+    const db = getDb();
+    const now = Date.now();
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, created_at, updated_at)
+       VALUES ('feed-enc-page', 'https://podcast.example/feed.xml', 'Podcast', ?, ?)`,
+    ).run(now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, enclosure_url, enclosure_type, enclosure_length, fetched_at, created_at, updated_at)
+       VALUES ('art-enc-audio', 'feed-enc-page', 'https://podcast.example/ep1', 'Episode 1', 'Show notes', '<p>Show notes</p>', 'https://cdn.podcast.example/ep1.mp3', 'audio/mpeg', 15728640, ?, ?, ?)`,
+    ).run(now, now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+       VALUES ('art-enc-none', 'feed-enc-page', 'https://podcast.example/text', 'Text Post', 'Summary', '<p>Body</p>', ?, ?, ?)`,
+    ).run(now, now, now);
+
+    const withEnclosure = (await load({
+      params: { id: 'art-enc-audio' },
+      locals: { sessionId: 'sess-enc' },
+      url: new URL('http://localhost/articles/art-enc-audio'),
+    } as never)) as { article: Record<string, unknown> };
+    expect(withEnclosure.article.enclosure_url).toBe(
+      'https://cdn.podcast.example/ep1.mp3',
+    );
+    expect(withEnclosure.article.enclosure_type).toBe('audio/mpeg');
+    expect(withEnclosure.article.enclosure_length).toBe(15728640);
+
+    const withoutEnclosure = (await load({
+      params: { id: 'art-enc-none' },
+      locals: { sessionId: 'sess-enc' },
+      url: new URL('http://localhost/articles/art-enc-none'),
+    } as never)) as { article: Record<string, unknown> };
+    expect(withoutEnclosure.article.enclosure_url).toBeNull();
+    expect(withoutEnclosure.article.enclosure_type).toBeNull();
+    expect(withoutEnclosure.article.enclosure_length).toBeNull();
+  });
 });
