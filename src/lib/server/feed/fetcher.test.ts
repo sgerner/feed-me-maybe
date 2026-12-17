@@ -5013,6 +5013,7 @@ describe('Feed Fetcher', () => {
       imageUrl: 'https://media.example/thumbs/ep1.jpg',
       enclosureUrl: 'https://media.example/audio/ep1.mp3',
       enclosureType: 'audio/mpeg',
+      enclosureKind: 'audio',
       enclosureLength: 15728640,
     });
     expect(rssResult.items[1]).toMatchObject({
@@ -5020,6 +5021,7 @@ describe('Feed Fetcher', () => {
       imageUrl: 'https://media.example/covers/vid1.jpg',
       enclosureUrl: 'https://cdn.example/videos/vid1.mp4',
       enclosureType: 'video/mp4',
+      enclosureKind: 'video',
       enclosureLength: 41943040,
     });
     expect(rssResult.items[2]?.enclosureUrl).toBeUndefined();
@@ -5031,6 +5033,7 @@ describe('Feed Fetcher', () => {
       guid: 'atom-ep-1',
       enclosureUrl: 'https://atom-media.example/files/ep1.m4a',
       enclosureType: 'audio/mp4',
+      enclosureKind: 'audio',
       enclosureLength: 8388608,
     });
     expect(atomResult.items[1]).toMatchObject({
@@ -5038,6 +5041,7 @@ describe('Feed Fetcher', () => {
       imageUrl: 'https://atom-media.example/clips/demo.jpg',
       enclosureUrl: 'https://atom-media.example/clips/demo.webm',
       enclosureType: 'video/webm',
+      enclosureKind: 'video',
       enclosureLength: 20971520,
     });
 
@@ -5048,8 +5052,93 @@ describe('Feed Fetcher', () => {
       imageUrl: 'https://json-media.example/art/1.jpg',
       enclosureUrl: 'https://json-media.example/audio/ep1.ogg',
       enclosureType: 'audio/ogg',
+      enclosureKind: 'audio',
       enclosureLength: 6291456,
     });
     expect(jsonResult.items[1]?.enclosureUrl).toBeUndefined();
+  });
+
+  it('preserves MRSS medium kind for extensionless URLs with missing or generic MIME through resolveReaderEnclosure', async () => {
+    const rssXml = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/">
+        <channel>
+          <title>Extensionless MRSS Feed</title>
+          <link>https://example.org/</link>
+          <item>
+            <guid>mrss-extensionless-audio</guid>
+            <title>Extensionless Audio Stream</title>
+            <link>https://example.org/episodes/42</link>
+            <description>Stream without MIME type</description>
+            <media:content url="https://example.org/stream/42" medium="audio" />
+            <media:content url="https://example.org/fallback.mp3" type="audio/mpeg" />
+          </item>
+          <item>
+            <guid>mrss-generic-mime-video</guid>
+            <title>Generic MIME Video Stream</title>
+            <link>https://example.org/episodes/99</link>
+            <description>Octet-stream with medium hint</description>
+            <media:content url="https://example.org/watch/99" type="application/octet-stream" medium="video" fileSize="1234567" />
+          </item>
+        </channel>
+      </rss>`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(rssXml, {
+            headers: { 'content-type': 'application/rss+xml' },
+          }),
+      ),
+    );
+
+    const { fetchFeed } = await import('./fetcher');
+    const { resolveReaderEnclosure } = await import('#lib/utils/enclosure.ts');
+
+    const result = await fetchFeed('https://example.org/rss.xml');
+    expect(result.success).toBe(true);
+
+    const audioItem = result.items[0];
+    expect(audioItem).toMatchObject({
+      guid: 'mrss-extensionless-audio',
+      enclosureUrl: 'https://example.org/stream/42',
+      enclosureKind: 'audio',
+    });
+    expect(audioItem?.enclosureType).toBeUndefined();
+    expect(
+      resolveReaderEnclosure({
+        enclosure_url: audioItem?.enclosureUrl ?? null,
+        enclosure_type: audioItem?.enclosureType ?? null,
+        enclosure_kind: audioItem?.enclosureKind ?? null,
+        enclosure_length: audioItem?.enclosureLength ?? null,
+      }),
+    ).toEqual({
+      url: 'https://example.org/stream/42',
+      kind: 'audio',
+      type: null,
+      length: null,
+    });
+
+    const videoItem = result.items[1];
+    expect(videoItem).toMatchObject({
+      guid: 'mrss-generic-mime-video',
+      enclosureUrl: 'https://example.org/watch/99',
+      enclosureType: 'application/octet-stream',
+      enclosureKind: 'video',
+      enclosureLength: 1234567,
+    });
+    expect(
+      resolveReaderEnclosure({
+        enclosure_url: videoItem?.enclosureUrl ?? null,
+        enclosure_type: videoItem?.enclosureType ?? null,
+        enclosure_kind: videoItem?.enclosureKind ?? null,
+        enclosure_length: videoItem?.enclosureLength ?? null,
+      }),
+    ).toEqual({
+      url: 'https://example.org/watch/99',
+      kind: 'video',
+      type: 'application/octet-stream',
+      length: 1234567,
+    });
   });
 });

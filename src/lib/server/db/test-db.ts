@@ -158,6 +158,7 @@ export type InsertTestArticleOptions = {
   imageUrl?: string;
   enclosureUrl?: string | null;
   enclosureType?: string | null;
+  enclosureKind?: string | null;
   enclosureLength?: number | null;
   externalUrl?: string;
   commentsUrl?: string;
@@ -190,11 +191,11 @@ export function insertTestArticle(
   db.prepare(
     `INSERT INTO articles (
       id, feed_id, guid, url, title, author, summary, content, image_url,
-      enclosure_url, enclosure_type, enclosure_length,
+      enclosure_url, enclosure_type, enclosure_kind, enclosure_length,
       external_url, comments_url, language, categories, published_at, fetched_at, read, saved, hidden,
       cleared_at, thumbs_up, boosted, thumbs_down, rejected, state_version,
       heuristic_score, jev_score, combined_score, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     id,
     options.feedId,
@@ -207,6 +208,7 @@ export function insertTestArticle(
     options.imageUrl ?? '',
     options.enclosureUrl ?? null,
     options.enclosureType ?? null,
+    options.enclosureKind ?? null,
     options.enclosureLength ?? null,
     options.externalUrl ?? '',
     options.commentsUrl ?? '',

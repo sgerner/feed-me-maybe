@@ -4359,5 +4359,43 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     ).toBeNull();
     expect(unsafeMounted.target.querySelector('audio')).toBeNull();
     await unsafeMounted.unmountPage();
+
+    const kindOnlyMounted = await mountReaderPage({
+      articleOverrides: {
+        id: 'art-kind-only-enc',
+        enclosure_url: 'https://example.org/stream/42',
+        enclosure_type: null,
+        enclosure_kind: 'audio',
+        enclosure_length: null,
+      },
+      content: '<p>Extensionless audio stream</p>',
+    });
+    const kindOnlyAudio = kindOnlyMounted.target.querySelector(
+      '#reader-enclosure-player audio',
+    );
+    expect(kindOnlyAudio).not.toBeNull();
+    expect(kindOnlyAudio?.getAttribute('src')).toBe(
+      'https://example.org/stream/42',
+    );
+    await kindOnlyMounted.unmountPage();
+
+    const genericMimeMounted = await mountReaderPage({
+      articleOverrides: {
+        id: 'art-generic-mime-enc',
+        enclosure_url: 'https://example.org/watch/99',
+        enclosure_type: 'application/octet-stream',
+        enclosure_kind: 'video',
+        enclosure_length: 4 * 1024 * 1024,
+      },
+      content: '<p>Extensionless video stream</p>',
+    });
+    const genericMimeVideo = genericMimeMounted.target.querySelector(
+      '#reader-enclosure-player video',
+    );
+    expect(genericMimeVideo).not.toBeNull();
+    expect(genericMimeVideo?.getAttribute('src')).toBe(
+      'https://example.org/watch/99',
+    );
+    await genericMimeMounted.unmountPage();
   });
 });

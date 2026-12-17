@@ -47,6 +47,7 @@ import {
   classifyEnclosureKind,
   normalizeEnclosureType,
   parseEnclosureLength,
+  type EnclosureKind,
 } from '#lib/utils/enclosure.ts';
 import { deriveItemHeadline } from '#lib/utils/headline.ts';
 
@@ -104,6 +105,7 @@ export interface FetchedItem {
   imageUrl?: string;
   enclosureUrl?: string;
   enclosureType?: string;
+  enclosureKind?: EnclosureKind;
   enclosureLength?: number;
   externalUrl?: string;
   commentsUrl?: string;
@@ -467,6 +469,7 @@ function pickPrimaryEnclosure(options: {
 }): {
   enclosureUrl?: string;
   enclosureType?: string;
+  enclosureKind?: EnclosureKind;
   enclosureLength?: number;
 } {
   const candidates: MediaEntry[] = [
@@ -500,6 +503,7 @@ function pickPrimaryEnclosure(options: {
     return {
       enclosureUrl: safeUrl,
       enclosureType: normalizedType,
+      enclosureKind: kind,
       enclosureLength: length,
     };
   }
@@ -2998,6 +3002,7 @@ export async function fetchFeed(
             imageUrl: safeImageUrl || undefined,
             enclosureUrl: primaryEnclosure.enclosureUrl,
             enclosureType: primaryEnclosure.enclosureType,
+            enclosureKind: primaryEnclosure.enclosureKind,
             enclosureLength: primaryEnclosure.enclosureLength,
             externalUrl: resolvedExternalUrl,
             commentsUrl: commentsUrl || undefined,

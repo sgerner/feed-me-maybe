@@ -1922,7 +1922,7 @@ describe('/articles/[id]/+page.server load', () => {
     expect(invalidLoaded.article.feed_language).toBe('fr-FR');
   });
 
-  it('selects and serializes enclosure_url, enclosure_type, and enclosure_length', async () => {
+  it('selects and serializes enclosure_url, enclosure_type, enclosure_kind, and enclosure_length', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { load } = await import('./+page.server.ts');
     const db = getDb();
@@ -1932,8 +1932,12 @@ describe('/articles/[id]/+page.server load', () => {
        VALUES ('feed-enc-page', 'https://podcast.example/feed.xml', 'Podcast', ?, ?)`,
     ).run(now, now);
     db.prepare(
-      `INSERT INTO articles (id, feed_id, url, title, summary, content, enclosure_url, enclosure_type, enclosure_length, fetched_at, created_at, updated_at)
-       VALUES ('art-enc-audio', 'feed-enc-page', 'https://podcast.example/ep1', 'Episode 1', 'Show notes', '<p>Show notes</p>', 'https://cdn.podcast.example/ep1.mp3', 'audio/mpeg', 15728640, ?, ?, ?)`,
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, enclosure_url, enclosure_type, enclosure_kind, enclosure_length, fetched_at, created_at, updated_at)
+       VALUES ('art-enc-audio', 'feed-enc-page', 'https://podcast.example/ep1', 'Episode 1', 'Show notes', '<p>Show notes</p>', 'https://cdn.podcast.example/ep1.mp3', 'audio/mpeg', 'audio', 15728640, ?, ?, ?)`,
+    ).run(now, now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, enclosure_url, enclosure_type, enclosure_kind, fetched_at, created_at, updated_at)
+       VALUES ('art-enc-stream', 'feed-enc-page', 'https://podcast.example/ep2', 'Episode 2', 'Stream notes', '<p>Stream</p>', 'https://example.org/stream/42', NULL, 'audio', ?, ?, ?)`,
     ).run(now, now, now);
     db.prepare(
       `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
@@ -1949,7 +1953,20 @@ describe('/articles/[id]/+page.server load', () => {
       'https://cdn.podcast.example/ep1.mp3',
     );
     expect(withEnclosure.article.enclosure_type).toBe('audio/mpeg');
+    expect(withEnclosure.article.enclosure_kind).toBe('audio');
     expect(withEnclosure.article.enclosure_length).toBe(15728640);
+
+    const withKindOnly = (await load({
+      params: { id: 'art-enc-stream' },
+      locals: { sessionId: 'sess-enc' },
+      url: new URL('http://localhost/articles/art-enc-stream'),
+    } as never)) as { article: Record<string, unknown> };
+    expect(withKindOnly.article.enclosure_url).toBe(
+      'https://example.org/stream/42',
+    );
+    expect(withKindOnly.article.enclosure_type).toBeNull();
+    expect(withKindOnly.article.enclosure_kind).toBe('audio');
+    expect(withKindOnly.article.enclosure_length).toBeNull();
 
     const withoutEnclosure = (await load({
       params: { id: 'art-enc-none' },
@@ -1958,6 +1975,121 @@ describe('/articles/[id]/+page.server load', () => {
     } as never)) as { article: Record<string, unknown> };
     expect(withoutEnclosure.article.enclosure_url).toBeNull();
     expect(withoutEnclosure.article.enclosure_type).toBeNull();
+    expect(withoutEnclosure.article.enclosure_kind).toBeNull();
     expect(withoutEnclosure.article.enclosure_length).toBeNull();
+  });
+
+  it('preserves MRSS medium kind from parser through ingestion and reader load for extensionless URLs with missing or generic MIME', async () => {
+    const dns = (await import('node:dns/promises')).default;
+    const { fetchFeed } = await import('#lib/server/feed/fetcher.ts');
+    const { commitFetchedFeedResult } =
+      await import('#lib/server/feed/ingester.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { resolveReaderEnclosure } = await import('#lib/utils/enclosure.ts');
+    const { load } = await import('./+page.server.ts');
+
+    const rssXml = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/">
+        <channel>
+          <title>MRSS Stream Podcast</title>
+          <link>https://example.org/</link>
+          <item>
+            <guid>mrss-stream-no-mime</guid>
+            <title>Extensionless Audio Without MIME</title>
+            <link>https://example.org/posts/42</link>
+            <description>Audio stream followed by MP3</description>
+            <media:content url="https://example.org/stream/42" medium="audio" />
+            <media:content url="https://example.org/fallback.mp3" type="audio/mpeg" />
+          </item>
+          <item>
+            <guid>mrss-stream-generic-mime</guid>
+            <title>Extensionless Video With Generic MIME</title>
+            <link>https://example.org/posts/99</link>
+            <description>Octet-stream with video medium hint</description>
+            <media:content url="https://example.org/watch/99" type="application/octet-stream" medium="video" fileSize="8388608" />
+          </item>
+        </channel>
+      </rss>`;
+
+    vi.spyOn(dns, 'lookup').mockResolvedValue([
+      { address: '93.184.216.34', family: 4 },
+    ] as never);
+    let fetchResult: Awaited<ReturnType<typeof fetchFeed>>;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(rssXml, {
+            headers: { 'content-type': 'application/rss+xml' },
+          }),
+      ),
+    );
+    try {
+      fetchResult = await fetchFeed('https://example.org/feed.xml');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(fetchResult.success).toBe(true);
+
+    const db = getDb();
+    const now = Date.now();
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, source_type, created_at, updated_at)
+       VALUES ('feed-mrss-e2e', 'https://example.org/feed.xml', 'MRSS Stream Podcast', 'rss', ?, ?)`,
+    ).run(now, now);
+
+    const committed = commitFetchedFeedResult({
+      feedId: 'feed-mrss-e2e',
+      fetchResult,
+    });
+    expect(committed.articlesNew).toBe(2);
+
+    const rows = db
+      .prepare('SELECT id, guid FROM articles WHERE feed_id = ? ORDER BY guid')
+      .all('feed-mrss-e2e') as Array<{ id: string; guid: string }>;
+    const noMimeId = rows.find((r) => r.guid === 'mrss-stream-no-mime')?.id;
+    const genericId = rows.find(
+      (r) => r.guid === 'mrss-stream-generic-mime',
+    )?.id;
+    expect(noMimeId).toBeTruthy();
+    expect(genericId).toBeTruthy();
+
+    const loadedNoMime = (await load({
+      params: { id: noMimeId! },
+      locals: { sessionId: 'sess-mrss-e2e' },
+      url: new URL(`http://localhost/articles/${noMimeId!}`),
+    } as never)) as {
+      article: {
+        enclosure_url?: string | null;
+        enclosure_type?: string | null;
+        enclosure_kind?: string | null;
+        enclosure_length?: number | null;
+      };
+    };
+    expect(resolveReaderEnclosure(loadedNoMime.article)).toEqual({
+      url: 'https://example.org/stream/42',
+      kind: 'audio',
+      type: null,
+      length: null,
+    });
+
+    const loadedGeneric = (await load({
+      params: { id: genericId! },
+      locals: { sessionId: 'sess-mrss-e2e' },
+      url: new URL(`http://localhost/articles/${genericId!}`),
+    } as never)) as {
+      article: {
+        enclosure_url?: string | null;
+        enclosure_type?: string | null;
+        enclosure_kind?: string | null;
+        enclosure_length?: number | null;
+      };
+    };
+    expect(resolveReaderEnclosure(loadedGeneric.article)).toEqual({
+      url: 'https://example.org/watch/99',
+      kind: 'video',
+      type: 'application/octet-stream',
+      length: 8388608,
+    });
   });
 });

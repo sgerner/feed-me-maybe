@@ -2370,6 +2370,7 @@ const migrations: Migration[] = [
     apply: (db) => {
       ensureColumn(db, 'articles', 'enclosure_url', 'TEXT');
       ensureColumn(db, 'articles', 'enclosure_type', 'TEXT');
+      ensureColumn(db, 'articles', 'enclosure_kind', 'TEXT');
       ensureColumn(db, 'articles', 'enclosure_length', 'INTEGER');
     },
   },

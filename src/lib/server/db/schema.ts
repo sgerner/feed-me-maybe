@@ -112,6 +112,7 @@ export const articles = sqliteTable(
     imageUrl: text('image_url').default(''),
     enclosureUrl: text('enclosure_url'),
     enclosureType: text('enclosure_type'),
+    enclosureKind: text('enclosure_kind'),
     enclosureLength: integer('enclosure_length'),
     externalUrl: text('external_url').default(''),
     commentsUrl: text('comments_url').default(''),

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   classifyEnclosureKind,
   formatEnclosureSize,
+  normalizeEnclosureKind,
   normalizeEnclosureType,
   parseEnclosureLength,
   resolveReaderEnclosure,
@@ -82,6 +83,14 @@ describe('enclosure helpers', () => {
     ).toBeNull();
   });
 
+  it('normalizes enclosure kinds', () => {
+    expect(normalizeEnclosureKind('audio')).toBe('audio');
+    expect(normalizeEnclosureKind(' VIDEO ')).toBe('video');
+    expect(normalizeEnclosureKind('image')).toBeNull();
+    expect(normalizeEnclosureKind('')).toBeNull();
+    expect(normalizeEnclosureKind(null)).toBeNull();
+  });
+
   it('resolves valid reader enclosures and rejects invalid ones', () => {
     expect(
       resolveReaderEnclosure({
@@ -95,6 +104,40 @@ describe('enclosure helpers', () => {
       type: 'audio/mpeg',
       length: 1048576,
     });
+    expect(
+      resolveReaderEnclosure({
+        enclosure_url: 'https://example.org/stream/42',
+        enclosure_type: null,
+        enclosure_kind: 'audio',
+        enclosure_length: null,
+      }),
+    ).toEqual({
+      url: 'https://example.org/stream/42',
+      kind: 'audio',
+      type: null,
+      length: null,
+    });
+    expect(
+      resolveReaderEnclosure({
+        enclosure_url: 'https://example.org/watch/99',
+        enclosure_type: 'application/octet-stream',
+        enclosure_kind: 'video',
+        enclosure_length: 4096,
+      }),
+    ).toEqual({
+      url: 'https://example.org/watch/99',
+      kind: 'video',
+      type: 'application/octet-stream',
+      length: 4096,
+    });
+    expect(
+      resolveReaderEnclosure({
+        enclosure_url: 'https://cdn.example.com/photo.jpg',
+        enclosure_type: 'image/jpeg',
+        enclosure_kind: 'audio',
+        enclosure_length: 1024,
+      }),
+    ).toBeNull();
     expect(
       resolveReaderEnclosure({
         enclosure_url: 'javascript:alert(1)',

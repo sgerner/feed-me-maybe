@@ -6112,6 +6112,12 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
       notnull: 0,
       dflt_value: null,
     });
+    expect(readArticleColumn('enclosure_kind')).toMatchObject({
+      name: 'enclosure_kind',
+      type: 'TEXT',
+      notnull: 0,
+      dflt_value: null,
+    });
     expect(readArticleColumn('enclosure_length')).toMatchObject({
       name: 'enclosure_length',
       type: 'INTEGER',
@@ -6129,6 +6135,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
     ).toEqual({ name: 'article_enclosures' });
     expect(readArticleColumn('enclosure_url')).toBeDefined();
     expect(readArticleColumn('enclosure_type')).toBeDefined();
+    expect(readArticleColumn('enclosure_kind')).toBeDefined();
     expect(readArticleColumn('enclosure_length')).toBeDefined();
   });
 });

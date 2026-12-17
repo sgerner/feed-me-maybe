@@ -12,6 +12,13 @@ const AUDIO_EXTENSION_PATTERN =
 const VIDEO_EXTENSION_PATTERN = /\.(?:mp4|webm|mov|m4v|ogv)(?:[?#]|$)/i;
 const MAX_ENCLOSURE_TYPE_LENGTH = 128;
 
+export function normalizeEnclosureKind(value: unknown): EnclosureKind | null {
+  if (typeof value !== 'string') return null;
+  const normalized = value.trim().toLowerCase();
+  if (normalized === 'audio' || normalized === 'video') return normalized;
+  return null;
+}
+
 export function normalizeEnclosureType(value: unknown): string | null {
   if (typeof value !== 'string') return null;
   const essence = value.split(';')[0]?.trim().toLowerCase() ?? '';
@@ -88,12 +95,17 @@ export function classifyEnclosureKind(
 export function resolveReaderEnclosure(article: {
   enclosure_url?: string | null;
   enclosure_type?: string | null;
+  enclosure_kind?: string | null;
   enclosure_length?: number | null;
 }): ResolvedReaderEnclosure | null {
   const url = safeEnclosureHttpUrl(article.enclosure_url);
   if (!url) return null;
   const type = normalizeEnclosureType(article.enclosure_type);
-  const kind = classifyEnclosureKind(type, url);
+  const kind = classifyEnclosureKind(
+    type,
+    url,
+    normalizeEnclosureKind(article.enclosure_kind),
+  );
   if (!kind) return null;
   return {
     url,

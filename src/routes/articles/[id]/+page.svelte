@@ -251,6 +251,7 @@
     image_url?: string | null;
     enclosure_url?: string | null;
     enclosure_type?: string | null;
+    enclosure_kind?: string | null;
     enclosure_length?: number | null;
     language?: string | null;
     feed_title?: string | null;
