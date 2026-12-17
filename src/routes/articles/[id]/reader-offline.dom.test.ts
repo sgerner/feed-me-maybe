@@ -9,6 +9,12 @@ import {
   OFFLINE_OUTBOX_CHANGED_EVENT,
   requeueUnauthorizedMutations,
 } from '#lib/offline/outbox.ts';
+import {
+  FULL_TEXT_TIMEOUT_NOTICE,
+  OFFLINE_FULL_TEXT_NOTICE,
+  READER_CONTENT_FETCH_TIMEOUT_MS,
+  READER_OFFLINE_ABORT_REASON,
+} from '#lib/client/reader-crawl.ts';
 import type { OfflineArticle, OfflineMutation } from '#lib/offline/types.ts';
 
 const navMocks = vi.hoisted(() => ({
@@ -1007,5 +1013,172 @@ describe('offline reader transitions, neighbor filtering, dismissals, and mode g
       clearSessionExpired();
       vi.useRealTimers();
     }
+  });
+
+  it('passes timeoutMs for full-text and archive fetches, surfaces retryable TimeoutError notices, and aborts in-flight fetches on offline transitions', async () => {
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      writable: true,
+      value: { onLine: true, userAgent: 'Linkedom' },
+    });
+
+    const art = makeArticle('art-1', 'Stalled Mobile Fetch Story', {
+      body_origin: 'feed',
+      content: '<p>Short feed teaser.</p>',
+    });
+
+    const dataBox = createReactiveBox({
+      article: { ...art, explicitly_hidden: false },
+      effectiveMode: 'app' as 'app' | 'archive',
+      neighbors: { previous: null, next: null },
+      returnPath: '/inbox',
+      archiveFailed: false,
+      markedReadOnOpen: false,
+      crawlStatus: 'idle' as const,
+    });
+
+    mounted = mount(ReaderPage, {
+      target: env.container,
+      props: {
+        get data() {
+          return dataBox.current;
+        },
+      },
+    });
+    flushSync();
+
+    // 1. TimeoutError resets fetchingContent, unlocks the button, and shows a retryable timeout notice
+    csrfMocks.fetchWithCsrf.mockRejectedValueOnce(
+      new DOMException('The operation timed out.', 'TimeoutError'),
+    );
+
+    const fetchBtn = env.container.querySelector<HTMLButtonElement>(
+      'button[title="Fetch full text (d)"]',
+    )!;
+    expect(fetchBtn).not.toBeNull();
+    fetchBtn.click();
+
+    await vi.waitFor(() => {
+      flushSync();
+      expect(
+        env.container.querySelector('[role="alert"]')?.textContent,
+      ).toContain(FULL_TEXT_TIMEOUT_NOTICE);
+    });
+
+    expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledWith(
+      '/api/articles/art-1/content',
+      expect.objectContaining({
+        method: 'POST',
+        signal: expect.any(AbortSignal),
+        timeoutMs: READER_CONTENT_FETCH_TIMEOUT_MS,
+      }),
+    );
+    expect(fetchBtn.getAttribute('aria-busy')).toBe('false');
+    expect(fetchBtn.getAttribute('aria-disabled')).toBe('false');
+    expect(fetchBtn.textContent).toContain('Retry full text');
+
+    // 2. Going offline while a full-text fetch is in flight aborts the controller, unlocks the button, and shows the offline notice
+    let capturedSignal: AbortSignal | undefined;
+    csrfMocks.fetchWithCsrf.mockImplementationOnce(
+      (_url: string, init?: { signal?: AbortSignal }) =>
+        new Promise((_resolve, reject) => {
+          capturedSignal = init?.signal;
+          init?.signal?.addEventListener('abort', () => {
+            reject(
+              init.signal?.reason ?? new DOMException('Aborted', 'AbortError'),
+            );
+          });
+        }),
+    );
+
+    fetchBtn.click();
+    flushSync();
+    expect(fetchBtn.getAttribute('aria-busy')).toBe('true');
+    expect(fetchBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(capturedSignal?.aborted).toBe(false);
+
+    Object.defineProperty(globalThis.navigator, 'onLine', {
+      configurable: true,
+      value: false,
+    });
+    env.window.dispatchEvent(new env.window.Event('offline'));
+
+    await vi.waitFor(() => {
+      flushSync();
+      expect(fetchBtn.getAttribute('aria-busy')).toBe('false');
+      expect(fetchBtn.getAttribute('aria-disabled')).toBe('false');
+      expect(
+        env.container.querySelector('[role="alert"]')?.textContent,
+      ).toContain(OFFLINE_FULL_TEXT_NOTICE);
+    });
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(capturedSignal?.reason).toBe(READER_OFFLINE_ABORT_REASON);
+
+    // 3. After reconnecting, the reader can immediately retry and load full text
+    Object.defineProperty(globalThis.navigator, 'onLine', {
+      configurable: true,
+      value: true,
+    });
+    env.window.dispatchEvent(new env.window.Event('online'));
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        content: '<p>Recovered full article text after reconnect.</p>',
+      }),
+    );
+
+    fetchBtn.click();
+    await vi.waitFor(() => {
+      flushSync();
+      expect(env.container.textContent).toContain(
+        'Recovered full article text after reconnect.',
+      );
+    });
+
+    // 4. Archive snapshot mode also passes READER_CONTENT_FETCH_TIMEOUT_MS alongside signal
+    await unmount(mounted);
+    mounted = null;
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        archiveContent: '<p>Archived snapshot body.</p>',
+      }),
+    );
+    const archiveDataBox = createReactiveBox({
+      article: { ...art, explicitly_hidden: false },
+      effectiveMode: 'archive' as const,
+      neighbors: { previous: null, next: null },
+      returnPath: '/inbox',
+      archiveFailed: false,
+      markedReadOnOpen: false,
+      crawlStatus: 'idle' as const,
+    });
+    mounted = mount(ReaderPage, {
+      target: env.container,
+      props: {
+        get data() {
+          return archiveDataBox.current;
+        },
+      },
+    });
+    flushSync();
+
+    const archiveBtn = env.container.querySelector<HTMLButtonElement>(
+      'button[title="Fetch archived text (d)"]',
+    )!;
+    expect(archiveBtn).not.toBeNull();
+    archiveBtn.click();
+
+    await vi.waitFor(() => {
+      flushSync();
+      expect(env.container.textContent).toContain('Archived snapshot body.');
+    });
+    expect(csrfMocks.fetchWithCsrf).toHaveBeenLastCalledWith(
+      '/api/articles/art-1/content',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ mode: 'archive', force: true }),
+        signal: expect.any(AbortSignal),
+        timeoutMs: READER_CONTENT_FETCH_TIMEOUT_MS,
+      }),
+    );
   });
 });

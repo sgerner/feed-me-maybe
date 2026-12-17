@@ -1,8 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import {
+  AI_SUMMARY_TIMEOUT_NOTICE,
+  FULL_TEXT_TIMEOUT_NOTICE,
+  OFFLINE_AI_SUMMARY_NOTICE,
   OFFLINE_FULL_TEXT_NOTICE,
+  READER_CONTENT_FETCH_TIMEOUT_MS,
+  READER_SUMMARY_FETCH_TIMEOUT_MS,
   applyUpgradedReaderContent,
+  formatAiSummaryFetchError,
   formatFullTextFetchError,
+  isTimeoutError,
   parseArticleUpdatedPayload,
 } from './reader-crawl';
 
@@ -147,5 +154,54 @@ describe('reader-crawl client helpers', () => {
     expect(
       formatFullTextFetchError(new Error('Publisher returned HTTP 503'), true),
     ).toBe('Publisher returned HTTP 503');
+  });
+
+  it('exports reader fetch timeouts and formats TimeoutError for full-text and AI summary fetches', () => {
+    expect(READER_CONTENT_FETCH_TIMEOUT_MS).toBe(25_000);
+    expect(READER_SUMMARY_FETCH_TIMEOUT_MS).toBe(35_000);
+
+    const domTimeout = new DOMException(
+      'The operation timed out.',
+      'TimeoutError',
+    );
+    const errTimeout = Object.assign(new Error('Request timed out'), {
+      name: 'TimeoutError',
+    });
+
+    expect(isTimeoutError(domTimeout)).toBe(true);
+    expect(isTimeoutError(errTimeout)).toBe(true);
+    expect(isTimeoutError(new DOMException('Aborted', 'AbortError'))).toBe(
+      false,
+    );
+    expect(isTimeoutError(new TypeError('Failed to fetch'))).toBe(false);
+
+    expect(formatFullTextFetchError(domTimeout, true)).toBe(
+      FULL_TEXT_TIMEOUT_NOTICE,
+    );
+    expect(formatFullTextFetchError(errTimeout, true)).toBe(
+      FULL_TEXT_TIMEOUT_NOTICE,
+    );
+    expect(formatFullTextFetchError(domTimeout, false)).toBe(
+      OFFLINE_FULL_TEXT_NOTICE,
+    );
+
+    expect(formatAiSummaryFetchError(domTimeout, true)).toBe(
+      AI_SUMMARY_TIMEOUT_NOTICE,
+    );
+    expect(formatAiSummaryFetchError(errTimeout, true)).toBe(
+      AI_SUMMARY_TIMEOUT_NOTICE,
+    );
+    expect(formatAiSummaryFetchError(domTimeout, false)).toBe(
+      OFFLINE_AI_SUMMARY_NOTICE,
+    );
+    expect(
+      formatAiSummaryFetchError(new TypeError('Failed to fetch'), true),
+    ).toBe(OFFLINE_AI_SUMMARY_NOTICE);
+    expect(formatAiSummaryFetchError(new Error('Provider error'), true)).toBe(
+      'Provider error',
+    );
+    expect(formatAiSummaryFetchError(null, true)).toBe(
+      'Could not generate AI summary.',
+    );
   });
 });

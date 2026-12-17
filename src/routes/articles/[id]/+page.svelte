@@ -188,8 +188,13 @@
   } from '#lib/offline/index.ts';
   import {
     applyUpgradedReaderContent,
+    formatAiSummaryFetchError,
     formatFullTextFetchError,
+    OFFLINE_AI_SUMMARY_NOTICE,
     OFFLINE_FULL_TEXT_NOTICE,
+    READER_CONTENT_FETCH_TIMEOUT_MS,
+    READER_OFFLINE_ABORT_REASON,
+    READER_SUMMARY_FETCH_TIMEOUT_MS,
     type ArticleUpdatedEventDetail,
     type ReaderCrawlStatus,
   } from '#lib/client/reader-crawl.ts';
@@ -2790,6 +2795,19 @@
 
     const handleOffline = () => {
       isNavigatorOffline = true;
+      if (loadFullTextController) {
+        loadFullTextController.abort(READER_OFFLINE_ABORT_REASON);
+        fetchContentUnauthorized = false;
+        fetchContentError = OFFLINE_FULL_TEXT_NOTICE;
+      }
+      if (summarizeController) {
+        summarizeController.abort(READER_OFFLINE_ABORT_REASON);
+        summarizeUnauthorized = false;
+        summarizeErrorStatus = null;
+        summarizeRetryable = true;
+        summarizeRetryAt = null;
+        summarizeError = OFFLINE_AI_SUMMARY_NOTICE;
+      }
       void refreshCachedArticleIds();
     };
 
@@ -5934,6 +5952,7 @@
               }
             : {}),
           signal: controller.signal,
+          timeoutMs: READER_CONTENT_FETCH_TIMEOUT_MS,
         },
       );
       if (response.status === 401) {
@@ -6030,7 +6049,8 @@
       }
     }
     if (
-      !controller.signal.aborted &&
+      (!controller.signal.aborted ||
+        controller.signal.reason === READER_OFFLINE_ABORT_REASON) &&
       !isReaderDestroyed &&
       article.id === requestedId &&
       focusGuard.hadFocus
@@ -6051,7 +6071,7 @@
       summarizeErrorStatus = null;
       summarizeRetryable = true;
       summarizeRetryAt = null;
-      summarizeError = 'You are offline. Reconnect to generate an AI summary.';
+      summarizeError = OFFLINE_AI_SUMMARY_NOTICE;
       return;
     }
     const requestedId = article.id;
@@ -6086,6 +6106,7 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ force }),
           signal: controller.signal,
+          timeoutMs: READER_SUMMARY_FETCH_TIMEOUT_MS,
         },
       );
       if (response.status === 401) {
@@ -6154,10 +6175,7 @@
       summarizeErrorStatus = null;
       summarizeRetryable = true;
       summarizeRetryAt = null;
-      summarizeError =
-        error instanceof Error && error.message
-          ? error.message
-          : 'Could not generate AI summary.';
+      summarizeError = formatAiSummaryFetchError(error);
     } finally {
       if (summarizeController === controller) {
         summarizeController = null;
@@ -6167,7 +6185,8 @@
       }
     }
     if (
-      !controller.signal.aborted &&
+      (!controller.signal.aborted ||
+        controller.signal.reason === READER_OFFLINE_ABORT_REASON) &&
       !isReaderDestroyed &&
       article.id === requestedId &&
       focusGuard.hadFocus
