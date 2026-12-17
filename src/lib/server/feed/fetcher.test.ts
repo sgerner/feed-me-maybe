@@ -4863,4 +4863,282 @@ describe('Feed Fetcher', () => {
     expect(privateOnly.error).toContain('advertised feeds');
     expect(requestedUrls).toEqual(['https://guard.example/private-only.txt']);
   });
+
+  it('extracts and validates primary audio and video enclosures from RSS, MRSS, Atom, and JSON Feed 1.1 while rejecting unsafe URLs', async () => {
+    const credentialedAudio = [
+      'https://',
+      'listener',
+      ':',
+      'secret',
+      '@cdn.example/private.mp3',
+    ].join('');
+
+    const rssXml = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/">
+        <channel>
+          <title>Podcast &amp; Video Feed</title>
+          <link>https://media.example/</link>
+          <item>
+            <guid>rss-audio-1</guid>
+            <title>Episode 1</title>
+            <link>https://media.example/episodes/1</link>
+            <description>Audio show notes</description>
+            <enclosure url="/audio/ep1.mp3" type="audio/mpeg" length="15728640" />
+            <media:thumbnail url="https://media.example/thumbs/ep1.jpg" />
+          </item>
+          <item>
+            <guid>mrss-video-1</guid>
+            <title>Video Episode</title>
+            <link>https://media.example/videos/1</link>
+            <description>Video notes</description>
+            <enclosure url="https://media.example/covers/vid1.jpg" type="image/jpeg" length="12000" />
+            <media:group>
+              <media:content url="https://cdn.example/videos/vid1.mp4" type="video/mp4" medium="video" fileSize="41943040" />
+            </media:group>
+          </item>
+          <item>
+            <guid>rss-unsafe-1</guid>
+            <title>Unsafe Enclosures</title>
+            <link>https://media.example/unsafe/1</link>
+            <description>Rejected URLs</description>
+            <enclosure url="javascript:alert(1)" type="audio/mpeg" length="100" />
+            <media:content url="data:audio/mpeg;base64,AAAA" type="audio/mpeg" />
+          </item>
+          <item>
+            <guid>rss-cred-1</guid>
+            <title>Credentialed Enclosure</title>
+            <link>https://media.example/unsafe/2</link>
+            <description>Rejected credentialed URL</description>
+            <enclosure url="${credentialedAudio}" type="audio/mpeg" length="200" />
+          </item>
+        </channel>
+      </rss>`;
+
+    const atomXml = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom" xmlns:media="http://search.yahoo.com/mrss/">
+        <title>Atom Podcast</title>
+        <id>urn:atom-podcast</id>
+        <updated>2026-03-01T12:00:00Z</updated>
+        <entry>
+          <id>atom-ep-1</id>
+          <title>Atom Episode 1</title>
+          <link rel="alternate" href="https://atom-media.example/ep/1" />
+          <link rel="enclosure" href="https://atom-media.example/cover.png" type="image/png" length="5000" />
+          <link rel="enclosure" href="/files/ep1.m4a" type="audio/mp4" length="8388608" />
+          <updated>2026-03-01T12:00:00Z</updated>
+          <summary>Atom episode notes.</summary>
+        </entry>
+        <entry>
+          <id>atom-ep-2</id>
+          <title>Atom MRSS Video</title>
+          <link rel="alternate" href="https://atom-media.example/ep/2" />
+          <media:content url="https://atom-media.example/clips/demo.webm" type="video/webm" medium="video" fileSize="20971520" />
+          <media:thumbnail url="https://atom-media.example/clips/demo.jpg" />
+          <updated>2026-03-01T13:00:00Z</updated>
+          <summary>MRSS video notes.</summary>
+        </entry>
+      </feed>`;
+
+    const jsonFeed = JSON.stringify({
+      version: 'https://jsonfeed.org/version/1.1',
+      title: 'JSON Podcast',
+      home_page_url: 'https://json-media.example/',
+      items: [
+        {
+          id: 'json-ep-1',
+          url: 'https://json-media.example/posts/1',
+          title: 'JSON Episode 1',
+          content_text: 'JSON show notes',
+          image: 'https://json-media.example/art/1.jpg',
+          attachments: [
+            {
+              url: 'https://json-media.example/transcript.pdf',
+              mime_type: 'application/pdf',
+              size_in_bytes: 50000,
+            },
+            {
+              url: 'https://json-media.example/audio/ep1.ogg',
+              mime_type: 'audio/ogg',
+              size_in_bytes: 6291456,
+            },
+          ],
+        },
+        {
+          id: 'json-ep-2',
+          url: 'https://json-media.example/posts/2',
+          title: 'JSON Unsafe Attachment',
+          content_text: 'Unsafe attachment',
+          attachments: [
+            {
+              url: 'data:video/mp4;base64,AAAA',
+              mime_type: 'video/mp4',
+              size_in_bytes: 1024,
+            },
+            {
+              url: credentialedAudio,
+              mime_type: 'audio/mpeg',
+              size_in_bytes: 1024,
+            },
+          ],
+        },
+      ],
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith('/rss.xml')) {
+          return new Response(rssXml, {
+            headers: { 'content-type': 'application/rss+xml' },
+          });
+        }
+        if (url.endsWith('/atom.xml')) {
+          return new Response(atomXml, {
+            headers: { 'content-type': 'application/atom+xml' },
+          });
+        }
+        return new Response(jsonFeed, {
+          headers: { 'content-type': 'application/feed+json' },
+        });
+      }),
+    );
+
+    const { fetchFeed } = await import('./fetcher');
+
+    const rssResult = await fetchFeed('https://media.example/rss.xml');
+    expect(rssResult.success).toBe(true);
+    expect(rssResult.items[0]).toMatchObject({
+      guid: 'rss-audio-1',
+      imageUrl: 'https://media.example/thumbs/ep1.jpg',
+      enclosureUrl: 'https://media.example/audio/ep1.mp3',
+      enclosureType: 'audio/mpeg',
+      enclosureKind: 'audio',
+      enclosureLength: 15728640,
+    });
+    expect(rssResult.items[1]).toMatchObject({
+      guid: 'mrss-video-1',
+      imageUrl: 'https://media.example/covers/vid1.jpg',
+      enclosureUrl: 'https://cdn.example/videos/vid1.mp4',
+      enclosureType: 'video/mp4',
+      enclosureKind: 'video',
+      enclosureLength: 41943040,
+    });
+    expect(rssResult.items[2]?.enclosureUrl).toBeUndefined();
+    expect(rssResult.items[3]?.enclosureUrl).toBeUndefined();
+
+    const atomResult = await fetchFeed('https://atom-media.example/atom.xml');
+    expect(atomResult.success).toBe(true);
+    expect(atomResult.items[0]).toMatchObject({
+      guid: 'atom-ep-1',
+      enclosureUrl: 'https://atom-media.example/files/ep1.m4a',
+      enclosureType: 'audio/mp4',
+      enclosureKind: 'audio',
+      enclosureLength: 8388608,
+    });
+    expect(atomResult.items[1]).toMatchObject({
+      guid: 'atom-ep-2',
+      imageUrl: 'https://atom-media.example/clips/demo.jpg',
+      enclosureUrl: 'https://atom-media.example/clips/demo.webm',
+      enclosureType: 'video/webm',
+      enclosureKind: 'video',
+      enclosureLength: 20971520,
+    });
+
+    const jsonResult = await fetchFeed('https://json-media.example/feed.json');
+    expect(jsonResult.success).toBe(true);
+    expect(jsonResult.items[0]).toMatchObject({
+      guid: 'json-ep-1',
+      imageUrl: 'https://json-media.example/art/1.jpg',
+      enclosureUrl: 'https://json-media.example/audio/ep1.ogg',
+      enclosureType: 'audio/ogg',
+      enclosureKind: 'audio',
+      enclosureLength: 6291456,
+    });
+    expect(jsonResult.items[1]?.enclosureUrl).toBeUndefined();
+  });
+
+  it('preserves MRSS medium kind for extensionless URLs with missing or generic MIME through resolveReaderEnclosure', async () => {
+    const rssXml = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/">
+        <channel>
+          <title>Extensionless MRSS Feed</title>
+          <link>https://example.org/</link>
+          <item>
+            <guid>mrss-extensionless-audio</guid>
+            <title>Extensionless Audio Stream</title>
+            <link>https://example.org/episodes/42</link>
+            <description>Stream without MIME type</description>
+            <media:content url="https://example.org/stream/42" medium="audio" />
+            <media:content url="https://example.org/fallback.mp3" type="audio/mpeg" />
+          </item>
+          <item>
+            <guid>mrss-generic-mime-video</guid>
+            <title>Generic MIME Video Stream</title>
+            <link>https://example.org/episodes/99</link>
+            <description>Octet-stream with medium hint</description>
+            <media:content url="https://example.org/watch/99" type="application/octet-stream" medium="video" fileSize="1234567" />
+          </item>
+        </channel>
+      </rss>`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(rssXml, {
+            headers: { 'content-type': 'application/rss+xml' },
+          }),
+      ),
+    );
+
+    const { fetchFeed } = await import('./fetcher');
+    const { resolveReaderEnclosure } = await import('#lib/utils/enclosure.ts');
+
+    const result = await fetchFeed('https://example.org/rss.xml');
+    expect(result.success).toBe(true);
+
+    const audioItem = result.items[0];
+    expect(audioItem).toMatchObject({
+      guid: 'mrss-extensionless-audio',
+      enclosureUrl: 'https://example.org/stream/42',
+      enclosureKind: 'audio',
+    });
+    expect(audioItem?.enclosureType).toBeUndefined();
+    expect(
+      resolveReaderEnclosure({
+        enclosure_url: audioItem?.enclosureUrl ?? null,
+        enclosure_type: audioItem?.enclosureType ?? null,
+        enclosure_kind: audioItem?.enclosureKind ?? null,
+        enclosure_length: audioItem?.enclosureLength ?? null,
+      }),
+    ).toEqual({
+      url: 'https://example.org/stream/42',
+      kind: 'audio',
+      type: null,
+      length: null,
+    });
+
+    const videoItem = result.items[1];
+    expect(videoItem).toMatchObject({
+      guid: 'mrss-generic-mime-video',
+      enclosureUrl: 'https://example.org/watch/99',
+      enclosureType: 'application/octet-stream',
+      enclosureKind: 'video',
+      enclosureLength: 1234567,
+    });
+    expect(
+      resolveReaderEnclosure({
+        enclosure_url: videoItem?.enclosureUrl ?? null,
+        enclosure_type: videoItem?.enclosureType ?? null,
+        enclosure_kind: videoItem?.enclosureKind ?? null,
+        enclosure_length: videoItem?.enclosureLength ?? null,
+      }),
+    ).toEqual({
+      url: 'https://example.org/watch/99',
+      kind: 'video',
+      type: 'application/octet-stream',
+      length: 1234567,
+    });
+  });
 });

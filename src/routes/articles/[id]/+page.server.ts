@@ -54,6 +54,7 @@ import { wakePoller } from '#lib/server/poller.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 import { resolveStreamNeighbors } from '#lib/server/reader-neighbors.ts';
 import { safeFeedSiteUrl } from '#lib/utils/article-links.ts';
+import { normalizeEnclosureKind } from '#lib/utils/enclosure.ts';
 import { sanitizeHtml } from '#lib/utils/format.ts';
 
 function refreshArticleUpgradeState(
@@ -127,6 +128,21 @@ function buildClientArticlePayload(
     has_archive_content: Boolean(article.has_archive_content),
     body_origin: article.body_origin,
     image_url: article.image_url,
+    enclosure_url:
+      typeof article.enclosure_url === 'string' && article.enclosure_url
+        ? article.enclosure_url
+        : null,
+    enclosure_type:
+      typeof article.enclosure_type === 'string' && article.enclosure_type
+        ? article.enclosure_type
+        : null,
+    enclosure_kind: normalizeEnclosureKind(article.enclosure_kind),
+    enclosure_length:
+      typeof article.enclosure_length === 'number' &&
+      Number.isFinite(article.enclosure_length) &&
+      article.enclosure_length > 0
+        ? article.enclosure_length
+        : null,
     language:
       typeof article.language === 'string'
         ? normalizeBcp47Tag(article.language)
@@ -553,7 +569,9 @@ export const load: PageServerLoad = async ({
            ${hasArchiveContentExpr},
            ${archiveMetaExpr},
            ${bodyOriginExpr},
-           a.image_url, a.external_url, a.comments_url, a.language, a.categories,
+           a.image_url, a.enclosure_url, a.enclosure_type, a.enclosure_kind,
+           a.enclosure_length,
+           a.external_url, a.comments_url, a.language, a.categories,
            a.published_at, a.fetched_at, a.read, a.read_at, a.saved,
            a.hidden, a.cleared_at, a.thumbs_up, a.boosted, a.thumbs_down,
            a.rejected, a.state_version, a.created_at,

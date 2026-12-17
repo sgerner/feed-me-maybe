@@ -43,6 +43,12 @@ import {
 } from './body-origin.ts';
 import { extractHtmlIconUrl } from './favicon.ts';
 import { normalizeBcp47Tag } from '#lib/utils/language.ts';
+import {
+  classifyEnclosureKind,
+  normalizeEnclosureType,
+  parseEnclosureLength,
+  type EnclosureKind,
+} from '#lib/utils/enclosure.ts';
 import { deriveItemHeadline } from '#lib/utils/headline.ts';
 
 export type { ArticleBodyOrigin } from './body-origin.ts';
@@ -97,6 +103,10 @@ export interface FetchedItem {
   content?: string;
   bodyOrigin?: ArticleBodyOrigin;
   imageUrl?: string;
+  enclosureUrl?: string;
+  enclosureType?: string;
+  enclosureKind?: EnclosureKind;
+  enclosureLength?: number;
   externalUrl?: string;
   commentsUrl?: string;
   language?: string;
@@ -193,6 +203,7 @@ const parser: FeedParser = new Parser({
     item: [
       ['description', 'rssDescription'],
       ['media:content', 'mediaContent', { keepArray: true }],
+      ['media:group', 'mediaGroup', { keepArray: true }],
       ['media:thumbnail', 'mediaThumbnail', { keepArray: true }],
       ['dc:creator', 'dcCreator'],
       ['dc:date', 'dcDate'],
@@ -326,10 +337,19 @@ async function parseRssXml(xml: string) {
 }
 
 type MediaEntry = {
-  $?: { url?: string; medium?: string; type?: string };
+  $?: {
+    url?: string;
+    medium?: string;
+    type?: string;
+    length?: string;
+    fileSize?: string;
+  };
   url?: string;
   medium?: string;
   type?: string;
+  length?: unknown;
+  fileSize?: unknown;
+  size_in_bytes?: unknown;
   baseUrl?: string;
 };
 
@@ -422,6 +442,73 @@ function pickMediaImage(
   }
 
   return { url: '' };
+}
+
+function collectMediaGroupContents(mediaGroup: unknown): MediaEntry[] {
+  const groups = Array.isArray(mediaGroup)
+    ? mediaGroup
+    : mediaGroup
+      ? [mediaGroup]
+      : [];
+  const results: MediaEntry[] = [];
+  for (const group of groups) {
+    if (!group || typeof group !== 'object') continue;
+    const record = group as Record<string, unknown>;
+    results.push(...toMediaArray(record['media:content']));
+    results.push(...toMediaArray(record.mediaContent));
+  }
+  return results;
+}
+
+function pickPrimaryEnclosure(options: {
+  enclosure: unknown;
+  enclosures: unknown;
+  mediaContent: unknown;
+  mediaGroup: unknown;
+  itemBase: string;
+}): {
+  enclosureUrl?: string;
+  enclosureType?: string;
+  enclosureKind?: EnclosureKind;
+  enclosureLength?: number;
+} {
+  const candidates: MediaEntry[] = [
+    ...toMediaArray(options.enclosure),
+    ...toMediaArray(options.enclosures),
+    ...toMediaArray(options.mediaContent),
+    ...collectMediaGroupContents(options.mediaGroup),
+  ];
+
+  for (const entry of candidates) {
+    const rawUrl = getMediaUrl(entry);
+    if (!rawUrl) continue;
+    const candidateBase = entry.baseUrl || options.itemBase;
+    const safeUrl = safeHttpUrl(rawUrl, candidateBase);
+    if (!safeUrl) continue;
+
+    const { medium, type } = getMediaKind(entry);
+    const kind = classifyEnclosureKind(type, safeUrl, medium);
+    if (!kind) continue;
+
+    const normalizedType = normalizeEnclosureType(type) ?? undefined;
+    const length =
+      parseEnclosureLength(
+        entry.$?.length ??
+          entry.$?.fileSize ??
+          entry.length ??
+          entry.fileSize ??
+          entry.size_in_bytes,
+      ) ?? undefined;
+
+    return {
+      enclosureUrl: safeUrl,
+      enclosureType: normalizedType,
+      enclosureKind: kind,
+      enclosureLength: length,
+    };
+  }
+
+  return {};
 }
 
 function extractXmlLink(value: unknown): string {
@@ -1538,6 +1625,26 @@ function parseAtom(
     }
     return '';
   };
+  const enclosureLinks = (index: ElementIndex) =>
+    atomChildren(index, 'link').flatMap((element) => {
+      const relation = getAttr(element, 'rel')?.trim().toLowerCase();
+      if (
+        relation !== 'enclosure' &&
+        relation !== 'http://www.iana.org/assignments/relation/enclosure'
+      ) {
+        return [];
+      }
+      const href = getAttr(element, 'href')?.trim() || '';
+      if (!href) return [];
+      return [
+        {
+          url: href,
+          type: getAttr(element, 'type')?.trim() || '',
+          length: getAttr(element, 'length')?.trim() || '',
+          baseUrl: resolveDeclaredXmlBase(element, baseUrl),
+        },
+      ];
+    });
   const feedIndex = indexChildren(root);
   const feedDeclaredBase = resolveDeclaredXmlBase(root, baseUrl) || baseUrl;
   const feedAuthor = firstAuthorName(atomChildren(feedIndex, 'author'));
@@ -1573,6 +1680,7 @@ function parseAtom(
               url: getAttr(el, 'url') || '',
               medium: getAttr(el, 'medium') || '',
               type: getAttr(el, 'type') || '',
+              fileSize: getAttr(el, 'fileSize') || '',
             },
             baseUrl: resolveDeclaredXmlBase(el, baseUrl),
           })),
@@ -1656,6 +1764,7 @@ function parseAtom(
           summaryBase,
           content: content.value,
           contentBase: content.base,
+          enclosures: enclosureLinks(entryIndex),
           mediaContent,
           mediaThumbnail,
           categories: atomChildren(entryIndex, 'category').map((category) =>
@@ -1714,6 +1823,21 @@ export function parseJsonFeed(source: string) {
         : contentTextRaw
           ? htmlText(contentTextRaw)
           : contentHtmlRaw || '';
+      const attachments = Array.isArray(item.attachments)
+        ? item.attachments.flatMap((attachment: unknown) => {
+            if (!attachment || typeof attachment !== 'object') return [];
+            const record = attachment as Record<string, unknown>;
+            const url = coerceText(record.url);
+            if (!url) return [];
+            return [
+              {
+                url,
+                type: coerceText(record.mime_type),
+                size_in_bytes: record.size_in_bytes,
+              },
+            ];
+          })
+        : [];
       return [
         {
           guid: item.id,
@@ -1725,6 +1849,7 @@ export function parseJsonFeed(source: string) {
           explicitSummary,
           content: contentHtmlRaw || htmlText(contentTextRaw),
           language: normalizeBcp47Tag(coerceText(item.language)) ?? undefined,
+          enclosures: attachments,
           mediaContent: { url: item.image || item.banner_image },
           categories: item.tags,
           pubDate: date,
@@ -2808,6 +2933,13 @@ export async function fetchFeed(
         }
 
         const safeImageUrl = safeHttpUrl(imageUrl, mediaBase);
+        const primaryEnclosure = pickPrimaryEnclosure({
+          enclosure: item.enclosure,
+          enclosures: item.enclosures,
+          mediaContent: item.mediaContent,
+          mediaGroup: item.mediaGroup,
+          itemBase,
+        });
         const externalUrl = safeHttpUrl(item.externalUrl, finalUrl);
         const resolvedExternalUrl =
           externalUrl && !areEquivalentTargetUrls(externalUrl, safeUrl)
@@ -2868,6 +3000,10 @@ export async function fetchFeed(
             author,
             bodyOrigin: resolvedBodyOrigin,
             imageUrl: safeImageUrl || undefined,
+            enclosureUrl: primaryEnclosure.enclosureUrl,
+            enclosureType: primaryEnclosure.enclosureType,
+            enclosureKind: primaryEnclosure.enclosureKind,
+            enclosureLength: primaryEnclosure.enclosureLength,
             externalUrl: resolvedExternalUrl,
             commentsUrl: commentsUrl || undefined,
             language:

@@ -8701,4 +8701,197 @@ describe('feed ingester identity and duplicate handling', () => {
       },
     ]);
   });
+
+  it('persists audio and video enclosure columns on insert and reconciles updated enclosures', async () => {
+    const { commitFetchedFeedResult } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, source_type, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run(
+      'feed-enclosure-test',
+      'https://podcast.example/rss.xml',
+      'Podcast Feed',
+      'rss',
+      now,
+      now,
+    );
+
+    const firstCommit = commitFetchedFeedResult({
+      feedId: 'feed-enclosure-test',
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: 'ep-1',
+            url: 'https://podcast.example/episodes/1',
+            title: 'Episode 1',
+            summary: '<p>Show notes</p>',
+            enclosureUrl: 'https://cdn.podcast.example/ep1.mp3',
+            enclosureType: 'audio/mpeg',
+            enclosureLength: 10485760,
+            categories: [],
+          },
+          {
+            guid: 'ep-2',
+            url: 'https://podcast.example/episodes/2',
+            title: 'Episode 2',
+            summary: '<p>Initially missing enclosure</p>',
+            categories: [],
+          },
+        ],
+      },
+    });
+    expect(firstCommit.articlesNew).toBe(2);
+
+    const secondCommit = commitFetchedFeedResult({
+      feedId: 'feed-enclosure-test',
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: 'ep-1',
+            url: 'https://podcast.example/episodes/1',
+            title: 'Episode 1',
+            summary: '<p>Show notes</p>',
+            enclosureUrl: 'https://cdn.podcast.example/ep1-remastered.mp3',
+            enclosureType: 'audio/mpeg',
+            enclosureLength: 12582912,
+            categories: [],
+          },
+          {
+            guid: 'ep-2',
+            url: 'https://podcast.example/episodes/2',
+            title: 'Episode 2',
+            summary: '<p>Now has video enclosure</p>',
+            enclosureUrl: 'https://cdn.podcast.example/ep2.mp4',
+            enclosureType: 'video/mp4',
+            enclosureLength: 20971520,
+            categories: [],
+          },
+        ],
+      },
+    });
+    expect(secondCommit.articlesNew).toBe(0);
+
+    const rows = db
+      .prepare(
+        'SELECT guid, enclosure_url, enclosure_type, enclosure_kind, enclosure_length FROM articles WHERE feed_id = ? ORDER BY guid',
+      )
+      .all('feed-enclosure-test');
+
+    expect(rows).toEqual([
+      {
+        guid: 'ep-1',
+        enclosure_url: 'https://cdn.podcast.example/ep1-remastered.mp3',
+        enclosure_type: 'audio/mpeg',
+        enclosure_kind: 'audio',
+        enclosure_length: 12582912,
+      },
+      {
+        guid: 'ep-2',
+        enclosure_url: 'https://cdn.podcast.example/ep2.mp4',
+        enclosure_type: 'video/mp4',
+        enclosure_kind: 'video',
+        enclosure_length: 20971520,
+      },
+    ]);
+  });
+
+  it('preserves enclosure_kind through ingestion and reconciliation for extensionless URLs with missing or generic MIME', async () => {
+    const { commitFetchedFeedResult } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { resolveReaderEnclosure } = await import('#lib/utils/enclosure.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, source_type, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run(
+      'feed-mrss-kind-regression',
+      'https://example.org/feed.xml',
+      'MRSS Stream Podcast',
+      'rss',
+      now,
+      now,
+    );
+
+    const committed = commitFetchedFeedResult({
+      feedId: 'feed-mrss-kind-regression',
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: 'mrss-stream-no-mime',
+            url: 'https://example.org/posts/42',
+            title: 'Extensionless Audio Without MIME',
+            summary: '<p>Audio stream</p>',
+            enclosureUrl: 'https://example.org/stream/42',
+            enclosureKind: 'audio',
+            categories: [],
+          },
+          {
+            guid: 'mrss-stream-generic-mime',
+            url: 'https://example.org/posts/99',
+            title: 'Extensionless Video With Generic MIME',
+            summary: '<p>Octet-stream with video medium hint</p>',
+            enclosureUrl: 'https://example.org/watch/99',
+            enclosureType: 'application/octet-stream',
+            enclosureKind: 'video',
+            enclosureLength: 8388608,
+            categories: [],
+          },
+        ],
+      },
+    });
+    expect(committed.articlesNew).toBe(2);
+
+    const insertedArticles = db
+      .prepare(
+        'SELECT guid, enclosure_url, enclosure_type, enclosure_kind, enclosure_length FROM articles WHERE feed_id = ? ORDER BY guid',
+      )
+      .all('feed-mrss-kind-regression') as Array<{
+      guid: string;
+      enclosure_url: string | null;
+      enclosure_type: string | null;
+      enclosure_kind: string | null;
+      enclosure_length: number | null;
+    }>;
+
+    const genericRow = insertedArticles.find(
+      (row) => row.guid === 'mrss-stream-generic-mime',
+    );
+    const noMimeRow = insertedArticles.find(
+      (row) => row.guid === 'mrss-stream-no-mime',
+    );
+    expect(noMimeRow).toEqual({
+      guid: 'mrss-stream-no-mime',
+      enclosure_url: 'https://example.org/stream/42',
+      enclosure_type: null,
+      enclosure_kind: 'audio',
+      enclosure_length: null,
+    });
+    expect(genericRow).toEqual({
+      guid: 'mrss-stream-generic-mime',
+      enclosure_url: 'https://example.org/watch/99',
+      enclosure_type: 'application/octet-stream',
+      enclosure_kind: 'video',
+      enclosure_length: 8388608,
+    });
+
+    expect(resolveReaderEnclosure(noMimeRow!)).toEqual({
+      url: 'https://example.org/stream/42',
+      kind: 'audio',
+      type: null,
+      length: null,
+    });
+    expect(resolveReaderEnclosure(genericRow!)).toEqual({
+      url: 'https://example.org/watch/99',
+      kind: 'video',
+      type: 'application/octet-stream',
+      length: 8388608,
+    });
+  });
 });
