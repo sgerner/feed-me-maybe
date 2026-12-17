@@ -3,19 +3,14 @@ import type { PageServerLoad } from './$types';
 import { getDb } from '#lib/server/db/index.ts';
 import { redactFeedSecrets } from '#lib/server/feed-auth.ts';
 import { getAllFeedHealth } from '#lib/server/feed-management.ts';
+import { extractInitialSubscribeUrl } from '#lib/share-target.ts';
 
 const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
-const MAX_INITIAL_SUBSCRIBE_URL_LENGTH = 2048;
 
 export const load: PageServerLoad = async ({ locals, url }) => {
   if (!locals.sessionId) throw error(401, 'Unauthorized');
 
-  const rawSubscribeUrl = url?.searchParams?.get('subscribe')?.trim() ?? '';
-  const initialSubscribeUrl =
-    rawSubscribeUrl.length > 0 &&
-    rawSubscribeUrl.length <= MAX_INITIAL_SUBSCRIBE_URL_LENGTH
-      ? rawSubscribeUrl
-      : '';
+  const initialSubscribeUrl = extractInitialSubscribeUrl(url?.searchParams);
 
   const db = getDb();
   const snapshotAt = Date.now();

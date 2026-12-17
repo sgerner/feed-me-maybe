@@ -140,6 +140,7 @@
     withPreservedArticleSort,
   } from '#lib/utils/sidebar-state.ts';
   import { normalizeCategory } from '#lib/category.ts';
+  import { hasFeedHandoffParam } from '#lib/share-target.ts';
   import {
     buildPinnedSearchQuery,
     findActiveSavedSearchId,
@@ -1641,7 +1642,7 @@
       showAddFeedModal &&
       addFeedInitialUrl.length > 0 &&
       navigation?.to?.url.pathname === '/feeds' &&
-      Boolean(navigation.to.url.searchParams.get('subscribe')?.trim());
+      hasFeedHandoffParam(navigation.to.url.searchParams);
     if (showAddFeedModal && !keepSubscribeHandoffModal) {
       suppressAddFeedCleanupFocus = true;
     }
