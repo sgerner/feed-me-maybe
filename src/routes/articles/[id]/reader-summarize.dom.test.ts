@@ -3,6 +3,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setupDomTestEnv, type DomTestEnv } from '#lib/test-utils/dom.ts';
 import { createReactiveBox } from '#lib/test-utils/reactive-props.svelte.ts';
 import { SHORTCUT_SHELL_CONTEXT_KEY } from '#lib/utils/keyboard-shortcuts.ts';
+import {
+  AI_SUMMARY_TIMEOUT_NOTICE,
+  OFFLINE_AI_SUMMARY_NOTICE,
+  READER_OFFLINE_ABORT_REASON,
+  READER_SUMMARY_FETCH_TIMEOUT_MS,
+} from '#lib/client/reader-crawl.ts';
 import type { OfflineArticle } from '#lib/offline/types.ts';
 
 const navMocks = vi.hoisted(() => ({
@@ -591,5 +597,97 @@ describe('reader manual summarization UX, error recovery, focus, and offline cac
       'AI provider returned truncated JSON at output token limit',
     );
     expect(alert!.querySelector('[data-retry-summarize]')).toBeNull();
+  });
+
+  it('passes timeoutMs to summarize requests, surfaces retryable TimeoutError notices, and aborts in-flight summaries on offline transitions', async () => {
+    mountReader({
+      article: makeArticle(),
+      canSummarize: true,
+      effectiveMode: 'app',
+    });
+
+    const summarizeBtn = host.querySelector<HTMLButtonElement>(
+      '[data-summarize-article]',
+    )!;
+    expect(summarizeBtn).not.toBeNull();
+
+    // 1. TimeoutError resets summarizing, unlocks the button, and shows a retryable timeout notice
+    csrfMocks.fetchWithCsrf.mockRejectedValueOnce(
+      new DOMException('The operation timed out.', 'TimeoutError'),
+    );
+
+    summarizeBtn.click();
+    await flushAsync();
+
+    expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledWith(
+      '/api/articles/art-1/summarize',
+      expect.objectContaining({
+        method: 'POST',
+        signal: expect.any(AbortSignal),
+        timeoutMs: READER_SUMMARY_FETCH_TIMEOUT_MS,
+      }),
+    );
+    expect(summarizeBtn.getAttribute('aria-busy')).toBe('false');
+    expect(summarizeBtn.getAttribute('aria-disabled')).toBe('false');
+
+    const timeoutAlert = host.querySelector('[data-summarize-error]');
+    expect(timeoutAlert).not.toBeNull();
+    expect(timeoutAlert!.textContent).toContain(AI_SUMMARY_TIMEOUT_NOTICE);
+    const retryBtn = timeoutAlert!.querySelector<HTMLButtonElement>(
+      '[data-retry-summarize]',
+    );
+    expect(retryBtn).not.toBeNull();
+
+    // 2. Going offline while summarizing aborts the controller, unlocks the button, and shows the offline notice
+    let capturedSignal: AbortSignal | undefined;
+    csrfMocks.fetchWithCsrf.mockImplementationOnce(
+      (_url: string, init?: { signal?: AbortSignal }) =>
+        new Promise((_resolve, reject) => {
+          capturedSignal = init?.signal;
+          init?.signal?.addEventListener('abort', () => {
+            reject(
+              init.signal?.reason ?? new DOMException('Aborted', 'AbortError'),
+            );
+          });
+        }),
+    );
+
+    retryBtn!.click();
+    flushSync();
+    expect(summarizeBtn.getAttribute('aria-busy')).toBe('true');
+    expect(summarizeBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(capturedSignal?.aborted).toBe(false);
+
+    setOnline(false);
+    dom.window.dispatchEvent(new dom.window.Event('offline'));
+    await flushAsync();
+
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(capturedSignal?.reason).toBe(READER_OFFLINE_ABORT_REASON);
+    expect(summarizeBtn.getAttribute('aria-busy')).toBe('false');
+    expect(summarizeBtn.getAttribute('aria-disabled')).toBe('false');
+
+    const offlineAlert = host.querySelector('[data-summarize-error]');
+    expect(offlineAlert).not.toBeNull();
+    expect(offlineAlert!.textContent).toContain(OFFLINE_AI_SUMMARY_NOTICE);
+    const offlineRetryBtn = offlineAlert!.querySelector<HTMLButtonElement>(
+      '[data-retry-summarize]',
+    );
+    expect(offlineRetryBtn).not.toBeNull();
+
+    // 3. Reconnecting allows retrying immediately
+    setOnline(true);
+    dom.window.dispatchEvent(new dom.window.Event('online'));
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({ ai_summary: 'Summary generated after reconnect.' }),
+    );
+
+    offlineRetryBtn!.click();
+    await flushAsync();
+
+    expect(host.querySelector('[data-ai-summary-card]')?.textContent).toContain(
+      'Summary generated after reconnect.',
+    );
+    expect(host.querySelector('[data-summarize-error]')).toBeNull();
   });
 });

@@ -15,8 +15,22 @@ export type ArticleUpdatedEventDetail = {
   retryable?: boolean;
 };
 
+export const READER_CONTENT_FETCH_TIMEOUT_MS = 25_000;
+export const READER_SUMMARY_FETCH_TIMEOUT_MS = 35_000;
+
+export const READER_OFFLINE_ABORT_REASON = 'reader-offline';
+
 export const OFFLINE_FULL_TEXT_NOTICE =
   'You are offline. Reconnect to fetch full article text from the publisher.';
+
+export const OFFLINE_AI_SUMMARY_NOTICE =
+  'You are offline. Reconnect to generate an AI summary.';
+
+export const FULL_TEXT_TIMEOUT_NOTICE =
+  'Loading full article text timed out. Check your connection and try again.';
+
+export const AI_SUMMARY_TIMEOUT_NOTICE =
+  'Generating the AI summary timed out. Check your connection and try again.';
 
 export function parseArticleUpdatedPayload(
   raw: unknown,
@@ -67,6 +81,29 @@ export function parseArticleUpdatedPayload(
   };
 }
 
+export function isTimeoutError(error: unknown): boolean {
+  return (
+    (typeof DOMException !== 'undefined' &&
+      error instanceof DOMException &&
+      error.name === 'TimeoutError') ||
+    (error instanceof Error && error.name === 'TimeoutError') ||
+    (typeof error === 'object' &&
+      error !== null &&
+      'name' in error &&
+      (error as { name?: unknown }).name === 'TimeoutError')
+  );
+}
+
+function isNetworkFetchError(error: unknown): boolean {
+  return (
+    error instanceof TypeError ||
+    (error instanceof Error &&
+      /^(?:failed to fetch|networkerror\b|load failed\b|fetch failed\b)/i.test(
+        error.message.trim(),
+      ))
+  );
+}
+
 export function formatFullTextFetchError(
   error: unknown,
   online: boolean = typeof navigator === 'undefined'
@@ -76,18 +113,35 @@ export function formatFullTextFetchError(
   if (!online) {
     return OFFLINE_FULL_TEXT_NOTICE;
   }
-  if (
-    error instanceof TypeError ||
-    (error instanceof Error &&
-      /^(?:failed to fetch|networkerror\b|load failed\b|fetch failed\b)/i.test(
-        error.message.trim(),
-      ))
-  ) {
+  if (isTimeoutError(error)) {
+    return FULL_TEXT_TIMEOUT_NOTICE;
+  }
+  if (isNetworkFetchError(error)) {
     return OFFLINE_FULL_TEXT_NOTICE;
   }
   return error instanceof Error && error.message
     ? error.message
     : 'Could not load full article text.';
+}
+
+export function formatAiSummaryFetchError(
+  error: unknown,
+  online: boolean = typeof navigator === 'undefined'
+    ? true
+    : navigator.onLine !== false,
+): string {
+  if (!online) {
+    return OFFLINE_AI_SUMMARY_NOTICE;
+  }
+  if (isTimeoutError(error)) {
+    return AI_SUMMARY_TIMEOUT_NOTICE;
+  }
+  if (isNetworkFetchError(error)) {
+    return OFFLINE_AI_SUMMARY_NOTICE;
+  }
+  return error instanceof Error && error.message
+    ? error.message
+    : 'Could not generate AI summary.';
 }
 
 /**
