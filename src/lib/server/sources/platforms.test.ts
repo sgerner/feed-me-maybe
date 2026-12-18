@@ -1020,3 +1020,799 @@ describe('Codeberg platform discovery and stream labels', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 });
+
+describe('YouTube share-link discovery', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  const CHANNEL_ID = 'UC_x5XG1OV2P6uZZ5FSM9Ttw';
+  const CHANNEL_SUFFIX = CHANNEL_ID.slice(2);
+
+  function makeYoutubeVideoHtml(videoTitle: string): string {
+    return `<!doctype html>
+<html>
+  <head>
+    <title>${videoTitle} - YouTube</title>
+    <meta property="og:title" content="${videoTitle}" />
+    <meta itemprop="channelId" content="${CHANNEL_ID}" />
+  </head>
+  <body></body>
+</html>`;
+  }
+
+  function makeYoutubeAtomMock(requestedUrls: string[]) {
+    return vi.fn((input: string | URL | Request) => {
+      const target = getRequestTarget(input);
+      requestedUrls.push(target);
+
+      if (
+        target === 'https://www.youtube.com/watch?v=dQw4w9WgXcQ' ||
+        target === 'https://www.youtube.com/shorts/shortId1234' ||
+        target === 'https://www.youtube.com/live/liveId56789'
+      ) {
+        return Promise.resolve(
+          new Response(makeYoutubeVideoHtml('Amazing Video Title'), {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          }),
+        );
+      }
+
+      if (
+        target ===
+        `https://www.youtube.com/feeds/videos.xml?playlist_id=UULF${CHANNEL_SUFFIX}`
+      ) {
+        return Promise.resolve(
+          new Response(makeAtomFeed('Videos', target), {
+            status: 200,
+            headers: { 'content-type': 'application/atom+xml' },
+          }),
+        );
+      }
+      if (
+        target ===
+        `https://www.youtube.com/feeds/videos.xml?channel_id=${CHANNEL_ID}`
+      ) {
+        return Promise.resolve(
+          new Response(makeAtomFeed('Real Channel Name', target), {
+            status: 200,
+            headers: { 'content-type': 'application/atom+xml' },
+          }),
+        );
+      }
+      if (
+        target ===
+        `https://www.youtube.com/feeds/videos.xml?playlist_id=UUSH${CHANNEL_SUFFIX}`
+      ) {
+        return Promise.resolve(
+          new Response(makeAtomFeed('Short videos', target), {
+            status: 200,
+            headers: { 'content-type': 'application/atom+xml' },
+          }),
+        );
+      }
+      if (
+        target ===
+        `https://www.youtube.com/feeds/videos.xml?playlist_id=UULV${CHANNEL_SUFFIX}`
+      ) {
+        return Promise.resolve(
+          new Response(makeAtomFeed('Live streams', target), {
+            status: 200,
+            headers: { 'content-type': 'application/atom+xml' },
+          }),
+        );
+      }
+      if (
+        target ===
+        'https://www.youtube.com/feeds/videos.xml?playlist_id=PLtest12345'
+      ) {
+        return Promise.resolve(
+          new Response(makeAtomFeed('My Playlist', target), {
+            status: 200,
+            headers: { 'content-type': 'application/atom+xml' },
+          }),
+        );
+      }
+
+      return Promise.resolve(new Response('Not Found', { status: 404 }));
+    });
+  }
+
+  it('resolves youtu.be, /watch, /shorts, and /live URLs to the four channel Atom feeds using the channel title', async () => {
+    vi.spyOn(dns, 'lookup').mockResolvedValue([
+      { address: '93.184.216.34', family: 4 },
+    ] as never);
+
+    const cases = [
+      {
+        inputUrl: 'https://youtu.be/dQw4w9WgXcQ?si=sharetoken',
+        expectedHtmlFetchUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      },
+      {
+        inputUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+        expectedHtmlFetchUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      },
+      {
+        inputUrl: 'https://www.youtube.com/shorts/shortId1234',
+        expectedHtmlFetchUrl: 'https://www.youtube.com/shorts/shortId1234',
+      },
+      {
+        inputUrl: 'https://www.youtube.com/live/liveId56789',
+        expectedHtmlFetchUrl: 'https://www.youtube.com/live/liveId56789',
+      },
+    ];
+
+    for (const testCase of cases) {
+      const requestedUrls: string[] = [];
+      vi.stubGlobal('fetch', makeYoutubeAtomMock(requestedUrls));
+
+      const result = await tryDiscoverPlatformSource({
+        url: testCase.inputUrl,
+        discover: true,
+        overallDeadline: AbortSignal.timeout(10_000),
+        requestedUseProxy: false,
+        canFallbackToProxy: false,
+      });
+
+      expect(result.handled).toBe(true);
+      if (result.handled && result.ok) {
+        expect(requestedUrls[0]).toBe(testCase.expectedHtmlFetchUrl);
+        expect(
+          result.discoveredFeeds.map((f) => [
+            f.streamLabel,
+            f.url,
+            f.linkTitle,
+          ]),
+        ).toEqual([
+          [
+            'Videos (no Shorts)',
+            `https://www.youtube.com/feeds/videos.xml?playlist_id=UULF${CHANNEL_SUFFIX}`,
+            'Real Channel Name — Videos (no Shorts)',
+          ],
+          [
+            'All uploads',
+            `https://www.youtube.com/feeds/videos.xml?channel_id=${CHANNEL_ID}`,
+            'Real Channel Name — All uploads',
+          ],
+          [
+            'Shorts',
+            `https://www.youtube.com/feeds/videos.xml?playlist_id=UUSH${CHANNEL_SUFFIX}`,
+            'Real Channel Name — Shorts',
+          ],
+          [
+            'Live streams',
+            `https://www.youtube.com/feeds/videos.xml?playlist_id=UULV${CHANNEL_SUFFIX}`,
+            'Real Channel Name — Live streams',
+          ],
+        ]);
+      }
+    }
+  });
+
+  it('does not leak video title as channel name when Atom feeds only have generic titles', async () => {
+    vi.spyOn(dns, 'lookup').mockResolvedValue([
+      { address: '93.184.216.34', family: 4 },
+    ] as never);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: string | URL | Request) => {
+        const target = getRequestTarget(input);
+        if (target === 'https://www.youtube.com/watch?v=dQw4w9WgXcQ') {
+          return Promise.resolve(
+            new Response(makeYoutubeVideoHtml('Clickbait Video Title'), {
+              status: 200,
+              headers: { 'content-type': 'text/html' },
+            }),
+          );
+        }
+        if (
+          target ===
+          `https://www.youtube.com/feeds/videos.xml?playlist_id=UULF${CHANNEL_SUFFIX}`
+        ) {
+          return Promise.resolve(
+            new Response(makeAtomFeed('Videos', target), {
+              status: 200,
+              headers: { 'content-type': 'application/atom+xml' },
+            }),
+          );
+        }
+        return Promise.resolve(new Response('Not Found', { status: 404 }));
+      }),
+    );
+
+    const result = await tryDiscoverPlatformSource({
+      url: 'https://youtu.be/dQw4w9WgXcQ',
+      discover: true,
+      overallDeadline: AbortSignal.timeout(10_000),
+      requestedUseProxy: false,
+      canFallbackToProxy: false,
+    });
+
+    expect(result.handled).toBe(true);
+    if (result.handled && result.ok) {
+      expect(result.discoveredFeeds).toHaveLength(1);
+      expect(result.discoveredFeeds[0]?.linkTitle).toBe('Videos (no Shorts)');
+      expect(result.discoveredFeeds[0]?.linkTitle).not.toContain(
+        'Clickbait Video Title',
+      );
+    }
+  });
+
+  it('preserves playlist discovery when list= is present on watch and youtu.be URLs', async () => {
+    vi.spyOn(dns, 'lookup').mockResolvedValue([
+      { address: '93.184.216.34', family: 4 },
+    ] as never);
+
+    for (const url of [
+      'https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PLtest12345',
+      'https://youtu.be/dQw4w9WgXcQ?list=PLtest12345',
+    ]) {
+      const requestedUrls: string[] = [];
+      vi.stubGlobal('fetch', makeYoutubeAtomMock(requestedUrls));
+
+      const result = await tryDiscoverPlatformSource({
+        url,
+        discover: true,
+        overallDeadline: AbortSignal.timeout(10_000),
+        requestedUseProxy: false,
+        canFallbackToProxy: false,
+      });
+
+      expect(result.handled).toBe(true);
+      if (result.handled && result.ok) {
+        expect(result.discoveredFeeds).toHaveLength(1);
+        expect(result.discoveredFeeds[0]?.streamLabel).toBe('Playlist');
+        expect(result.discoveredFeeds[0]?.url).toBe(
+          'https://www.youtube.com/feeds/videos.xml?playlist_id=PLtest12345',
+        );
+      }
+      expect(requestedUrls).toEqual([
+        'https://www.youtube.com/feeds/videos.xml?playlist_id=PLtest12345',
+      ]);
+    }
+  });
+
+  it('skips video scraping when discover is false and supports proxy fallback for video HTML fetch', async () => {
+    vi.spyOn(dns, 'lookup').mockResolvedValue([
+      { address: '93.184.216.34', family: 4 },
+    ] as never);
+
+    const fetchMock = vi.fn((input: string | URL | Request) => {
+      const target = getRequestTarget(input);
+      if (target.startsWith('https://proxy.example.com/')) {
+        const proxiedUrl = new URL(target).searchParams.get('url') || '';
+        if (proxiedUrl === 'https://www.youtube.com/watch?v=dQw4w9WgXcQ') {
+          return Promise.resolve(
+            new Response(makeYoutubeVideoHtml('Proxied Video'), {
+              status: 200,
+              headers: { 'content-type': 'text/html' },
+            }),
+          );
+        }
+        if (
+          proxiedUrl ===
+          `https://www.youtube.com/feeds/videos.xml?channel_id=${CHANNEL_ID}`
+        ) {
+          return Promise.resolve(
+            new Response(makeAtomFeed('Proxied Channel', proxiedUrl), {
+              status: 200,
+              headers: { 'content-type': 'application/atom+xml' },
+            }),
+          );
+        }
+        return Promise.resolve(new Response('Not Found', { status: 404 }));
+      }
+      return Promise.resolve(new Response('Forbidden', { status: 403 }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const noDiscover = await tryDiscoverPlatformSource({
+      url: 'https://youtu.be/dQw4w9WgXcQ',
+      discover: false,
+      overallDeadline: AbortSignal.timeout(10_000),
+      requestedUseProxy: false,
+      canFallbackToProxy: false,
+    });
+    expect(noDiscover).toEqual({ handled: false });
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    const proxiedResult = await tryDiscoverPlatformSource({
+      url: 'https://youtu.be/dQw4w9WgXcQ',
+      discover: true,
+      overallDeadline: AbortSignal.timeout(10_000),
+      requestedUseProxy: false,
+      canFallbackToProxy: true,
+      effectiveProxyBaseUrl: 'https://proxy.example.com/proxy',
+    });
+    expect(proxiedResult.handled).toBe(true);
+    if (proxiedResult.handled && proxiedResult.ok) {
+      expect(proxiedResult.useProxy).toBe(true);
+      expect(proxiedResult.autoEnabledProxy).toBe(true);
+      expect(proxiedResult.discoveredFeeds[0]?.linkTitle).toBe(
+        'Proxied Channel — All uploads',
+      );
+    }
+  });
+});
+
+describe('Substack share-link discovery and stream labels', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('infers Publication stream label for Substack publication feeds and ignores non-publication URLs', () => {
+    expect(
+      inferStreamLabelFromFeedUrl('https://stratechery.substack.com/feed'),
+    ).toBe('Publication');
+    expect(
+      inferStreamLabelFromFeedUrl('https://www.substack.com/feed'),
+    ).toBeUndefined();
+    expect(
+      inferStreamLabelFromFeedUrl('https://open.substack.com/feed'),
+    ).toBeUndefined();
+    expect(
+      inferStreamLabelFromFeedUrl('https://substack.com/@stratechery.rss'),
+    ).toBeUndefined();
+  });
+
+  it('resolves substack.com/@handle and open.substack.com/pub/<slug> share URLs without forwarding auth headers', async () => {
+    vi.spyOn(dns, 'lookup').mockResolvedValue([
+      { address: '93.184.216.34', family: 4 },
+    ] as never);
+
+    const requestedUrls: string[] = [];
+    const seenAuthHeaders: Array<string | null> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: string | URL | Request, init?: RequestInit) => {
+        const target = getRequestTarget(input);
+        requestedUrls.push(target);
+        const headers = new Headers(init?.headers);
+        seenAuthHeaders.push(
+          headers.get('authorization') ?? headers.get('cookie'),
+        );
+        if (
+          target === 'https://stratechery.substack.com/feed' ||
+          target === 'https://platformer.substack.com/feed'
+        ) {
+          return Promise.resolve(
+            new Response(makeRssFeed('Substack Newsletter', target), {
+              status: 200,
+              headers: { 'content-type': 'application/rss+xml' },
+            }),
+          );
+        }
+        return Promise.resolve(new Response('Not Found', { status: 404 }));
+      }),
+    );
+
+    const cases = [
+      {
+        inputUrl: 'https://substack.com/@stratechery',
+        expectedUrl: 'https://stratechery.substack.com/feed',
+      },
+      {
+        inputUrl: 'https://www.substack.com/@Stratechery/p/some-post',
+        expectedUrl: 'https://stratechery.substack.com/feed',
+      },
+      {
+        inputUrl: 'https://open.substack.com/pub/platformer',
+        expectedUrl: 'https://platformer.substack.com/feed',
+      },
+      {
+        inputUrl: 'https://open.substack.com/pub/platformer/p/latest-issue',
+        expectedUrl: 'https://platformer.substack.com/feed',
+      },
+    ];
+
+    for (const testCase of cases) {
+      const result = await tryDiscoverPlatformSource({
+        url: testCase.inputUrl,
+        discover: true,
+        overallDeadline: AbortSignal.timeout(10_000),
+        requestedUseProxy: false,
+        canFallbackToProxy: false,
+        authorization: 'Bearer secret-token',
+        cookie: 'session=abc',
+      });
+      expect(result.handled).toBe(true);
+      if (result.handled && result.ok) {
+        expect(result.discoveredFeeds).toHaveLength(1);
+        expect(result.discoveredFeeds[0]?.url).toBe(testCase.expectedUrl);
+        expect(result.discoveredFeeds[0]?.streamLabel).toBe('Publication');
+      }
+    }
+
+    expect(requestedUrls).toEqual([
+      'https://stratechery.substack.com/feed',
+      'https://stratechery.substack.com/feed',
+      'https://platformer.substack.com/feed',
+      'https://platformer.substack.com/feed',
+    ]);
+    expect(seenAuthHeaders).toEqual([null, null, null, null]);
+  });
+
+  it('falls back to standard discovery when Substack feed probe fails or URL is non-matching, and propagates proxy state', async () => {
+    vi.spyOn(dns, 'lookup').mockResolvedValue([
+      { address: '93.184.216.34', family: 4 },
+    ] as never);
+
+    const fetchMock = vi.fn((input: string | URL | Request) => {
+      const target = getRequestTarget(input);
+      if (target.startsWith('https://proxy.example.com/')) {
+        return Promise.resolve(
+          new Response(
+            makeRssFeed(
+              'Proxied Substack',
+              'https://proxied.substack.com/feed',
+            ),
+            {
+              status: 200,
+              headers: { 'content-type': 'application/rss+xml' },
+            },
+          ),
+        );
+      }
+      return Promise.resolve(new Response('Not Found', { status: 404 }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    // Invalid handles or non-matching routes do not probe
+    for (const skippedUrl of [
+      'https://substack.com/@bad_handle',
+      'https://substack.com/@www',
+      'https://open.substack.com/pub/open',
+      'https://open.substack.com/about',
+      'https://substack.com/home',
+    ]) {
+      const res = await tryDiscoverPlatformSource({
+        url: skippedUrl,
+        discover: true,
+        overallDeadline: AbortSignal.timeout(10_000),
+        requestedUseProxy: false,
+        canFallbackToProxy: false,
+      });
+      expect(res).toEqual({ handled: false });
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // Non-publication profile returns handled: false for HTML fallback
+    const nonPub = await tryDiscoverPlatformSource({
+      url: 'https://substack.com/@readeronly',
+      discover: true,
+      overallDeadline: AbortSignal.timeout(10_000),
+      requestedUseProxy: false,
+      canFallbackToProxy: false,
+    });
+    expect(nonPub).toEqual({ handled: false });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Proxy fallback succeeds and propagates proxy flags
+    const proxied = await tryDiscoverPlatformSource({
+      url: 'https://substack.com/@proxied',
+      discover: true,
+      overallDeadline: AbortSignal.timeout(10_000),
+      requestedUseProxy: false,
+      canFallbackToProxy: true,
+      effectiveProxyBaseUrl: 'https://proxy.example.com/proxy',
+    });
+    expect(proxied.handled).toBe(true);
+    if (proxied.handled && proxied.ok) {
+      expect(proxied.useProxy).toBe(true);
+      expect(proxied.autoEnabledProxy).toBe(true);
+      expect(proxied.discoveredFeeds[0]?.url).toBe(
+        'https://proxied.substack.com/feed',
+      );
+    }
+  });
+});
+
+describe('Apple Podcasts share-link discovery', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('resolves Apple Podcasts show and episode URLs via iTunes Lookup API and never forwards auth headers', async () => {
+    vi.spyOn(dns, 'lookup').mockResolvedValue([
+      { address: '93.184.216.34', family: 4 },
+    ] as never);
+
+    const requestedUrls: string[] = [];
+    const seenSensitiveHeaders: Array<string | null> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: string | URL | Request, init?: RequestInit) => {
+        const target = getRequestTarget(input);
+        requestedUrls.push(target);
+        const headers = new Headers(init?.headers);
+        seenSensitiveHeaders.push(
+          headers.get('authorization') ?? headers.get('cookie'),
+        );
+
+        if (
+          target ===
+          'https://itunes.apple.com/lookup?id=1200361736&entity=podcast'
+        ) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                resultCount: 1,
+                results: [
+                  {
+                    wrapperType: 'track',
+                    kind: 'podcast',
+                    collectionName: 'The Daily',
+                    feedUrl: 'https://feeds.simplecast.com/54nAGcIl',
+                  },
+                ],
+              }),
+              {
+                status: 200,
+                headers: { 'content-type': 'text/javascript; charset=utf-8' },
+              },
+            ),
+          );
+        }
+
+        if (target === 'https://feeds.simplecast.com/54nAGcIl') {
+          return Promise.resolve(
+            new Response(
+              makeRssFeed('The Daily', 'https://feeds.simplecast.com/54nAGcIl'),
+              {
+                status: 200,
+                headers: { 'content-type': 'application/rss+xml' },
+              },
+            ),
+          );
+        }
+
+        return Promise.resolve(new Response('Not Found', { status: 404 }));
+      }),
+    );
+
+    const showResult = await tryDiscoverPlatformSource({
+      url: 'https://podcasts.apple.com/us/podcast/the-daily/id1200361736',
+      discover: true,
+      overallDeadline: AbortSignal.timeout(10_000),
+      requestedUseProxy: false,
+      canFallbackToProxy: false,
+      authorization: 'Bearer top-secret',
+      cookie: 'sid=123',
+    });
+    expect(showResult.handled).toBe(true);
+    if (showResult.handled && showResult.ok) {
+      expect(showResult.discoveredFeeds).toHaveLength(1);
+      expect(showResult.discoveredFeeds[0]?.url).toBe(
+        'https://feeds.simplecast.com/54nAGcIl',
+      );
+      expect(showResult.discoveredFeeds[0]?.streamLabel).toBe('Podcast');
+      expect(showResult.discoveredFeeds[0]?.linkTitle).toBe('The Daily');
+    }
+
+    const episodeResult = await tryDiscoverPlatformSource({
+      url: 'https://podcasts.apple.com/us/podcast/the-daily/id1200361736?i=1000678901234',
+      discover: true,
+      overallDeadline: AbortSignal.timeout(10_000),
+      requestedUseProxy: false,
+      canFallbackToProxy: false,
+    });
+    expect(episodeResult.handled).toBe(true);
+    if (episodeResult.handled && episodeResult.ok) {
+      expect(episodeResult.discoveredFeeds[0]?.url).toBe(
+        'https://feeds.simplecast.com/54nAGcIl',
+      );
+      expect(episodeResult.discoveredFeeds[0]?.streamLabel).toBe('Podcast');
+      expect(episodeResult.discoveredFeeds[0]?.linkTitle).toBe('The Daily');
+    }
+
+    expect(requestedUrls).toEqual([
+      'https://itunes.apple.com/lookup?id=1200361736&entity=podcast',
+      'https://feeds.simplecast.com/54nAGcIl',
+      'https://itunes.apple.com/lookup?id=1200361736&entity=podcast',
+      'https://feeds.simplecast.com/54nAGcIl',
+    ]);
+    expect(seenSensitiveHeaders).toEqual([null, null, null, null]);
+  });
+
+  it('rejects private or invalid feedUrl values from the lookup API without fetching them', async () => {
+    vi.spyOn(dns, 'lookup').mockResolvedValue([
+      { address: '93.184.216.34', family: 4 },
+    ] as never);
+
+    for (const badFeedUrl of [
+      'http://127.0.0.1/private.xml',
+      'http://169.254.169.254/latest/meta-data',
+      'file:///etc/passwd',
+    ]) {
+      const requestedUrls: string[] = [];
+      vi.stubGlobal(
+        'fetch',
+        vi.fn((input: string | URL | Request) => {
+          const target = getRequestTarget(input);
+          requestedUrls.push(target);
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                resultCount: 1,
+                results: [
+                  {
+                    kind: 'podcast',
+                    collectionName: 'Evil Show',
+                    feedUrl: badFeedUrl,
+                  },
+                ],
+              }),
+              {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              },
+            ),
+          );
+        }),
+      );
+
+      const result = await tryDiscoverPlatformSource({
+        url: 'https://podcasts.apple.com/us/podcast/evil-show/id999999',
+        discover: true,
+        overallDeadline: AbortSignal.timeout(10_000),
+        requestedUseProxy: false,
+        canFallbackToProxy: false,
+      });
+
+      expect(result.handled).toBe(true);
+      if (result.handled) {
+        expect(result.ok).toBe(false);
+      }
+      // Only the iTunes lookup was fetched; the bad feedUrl was never requested
+      expect(requestedUrls).toEqual([
+        'https://itunes.apple.com/lookup?id=999999&entity=podcast',
+      ]);
+    }
+  });
+
+  it('handles missing results, invalid JSON, non-ID paths, and proxy fallback cleanly', async () => {
+    vi.spyOn(dns, 'lookup').mockResolvedValue([
+      { address: '93.184.216.34', family: 4 },
+    ] as never);
+
+    // Non-ID Apple Podcasts URL returns handled: false with zero requests
+    const unusedFetch = vi.fn();
+    vi.stubGlobal('fetch', unusedFetch);
+    const nonIdResult = await tryDiscoverPlatformSource({
+      url: 'https://podcasts.apple.com/us/browse',
+      discover: true,
+      overallDeadline: AbortSignal.timeout(10_000),
+      requestedUseProxy: false,
+      canFallbackToProxy: false,
+    });
+    expect(nonIdResult).toEqual({ handled: false });
+    expect(unusedFetch).not.toHaveBeenCalled();
+
+    // Empty results returns clear error
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() =>
+        Promise.resolve(
+          new Response(JSON.stringify({ resultCount: 0, results: [] }), {
+            status: 200,
+            headers: { 'content-type': 'text/plain' },
+          }),
+        ),
+      ),
+    );
+    const missingShow = await tryDiscoverPlatformSource({
+      url: 'https://podcasts.apple.com/us/podcast/missing/id404404',
+      discover: true,
+      overallDeadline: AbortSignal.timeout(10_000),
+      requestedUseProxy: false,
+      canFallbackToProxy: false,
+    });
+    expect(missingShow.handled).toBe(true);
+    if (missingShow.handled) {
+      expect(missingShow.ok).toBe(false);
+      if (!missingShow.ok) {
+        expect(missingShow.error).toMatch(/public RSS feed URL/i);
+      }
+    }
+
+    // Invalid JSON returns clear error
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() =>
+        Promise.resolve(
+          new Response('not-json', {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+        ),
+      ),
+    );
+    const badJson = await tryDiscoverPlatformSource({
+      url: 'https://podcasts.apple.com/us/podcast/broken/id500500',
+      discover: true,
+      overallDeadline: AbortSignal.timeout(10_000),
+      requestedUseProxy: false,
+      canFallbackToProxy: false,
+    });
+    expect(badJson.handled).toBe(true);
+    if (badJson.handled) {
+      expect(badJson.ok).toBe(false);
+      if (!badJson.ok) {
+        expect(badJson.error).toMatch(/invalid JSON/i);
+      }
+    }
+
+    // Proxy fallback for both iTunes Lookup and podcast RSS probe
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: string | URL | Request) => {
+        const target = getRequestTarget(input);
+        if (target.startsWith('https://proxy.example.com/')) {
+          const proxiedUrl = new URL(target).searchParams.get('url') || '';
+          if (
+            proxiedUrl ===
+            'https://itunes.apple.com/lookup?id=777777&entity=podcast'
+          ) {
+            return Promise.resolve(
+              new Response(
+                JSON.stringify({
+                  resultCount: 1,
+                  results: [
+                    {
+                      kind: 'podcast',
+                      collectionName: 'Proxied Cast',
+                      feedUrl: 'https://feeds.example.org/proxied.xml',
+                    },
+                  ],
+                }),
+                {
+                  status: 200,
+                  headers: { 'content-type': 'application/json' },
+                },
+              ),
+            );
+          }
+          if (proxiedUrl === 'https://feeds.example.org/proxied.xml') {
+            return Promise.resolve(
+              new Response(
+                makeRssFeed(
+                  'Proxied Cast',
+                  'https://feeds.example.org/proxied.xml',
+                ),
+                {
+                  status: 200,
+                  headers: { 'content-type': 'application/rss+xml' },
+                },
+              ),
+            );
+          }
+        }
+        return Promise.resolve(new Response('Forbidden', { status: 403 }));
+      }),
+    );
+
+    const proxiedShow = await tryDiscoverPlatformSource({
+      url: 'https://podcasts.apple.com/us/podcast/proxied-cast/id777777',
+      discover: true,
+      overallDeadline: AbortSignal.timeout(10_000),
+      requestedUseProxy: false,
+      canFallbackToProxy: true,
+      effectiveProxyBaseUrl: 'https://proxy.example.com/proxy',
+    });
+    expect(proxiedShow.handled).toBe(true);
+    if (proxiedShow.handled && proxiedShow.ok) {
+      expect(proxiedShow.useProxy).toBe(true);
+      expect(proxiedShow.autoEnabledProxy).toBe(true);
+      expect(proxiedShow.discoveredFeeds[0]?.url).toBe(
+        'https://feeds.example.org/proxied.xml',
+      );
+      expect(proxiedShow.discoveredFeeds[0]?.streamLabel).toBe('Podcast');
+      expect(proxiedShow.discoveredFeeds[0]?.linkTitle).toBe('Proxied Cast');
+    }
+  });
+});
