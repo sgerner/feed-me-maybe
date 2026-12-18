@@ -1807,4 +1807,48 @@ describe('shared HTML scanner and entity helpers', () => {
     );
     expect(html).not.toContain('unsafe-url');
   });
+
+  it('preserves safe language-* / lang-* classes and data-language on code and pre while dropping unsafe values and other classes', () => {
+    const markdownHtml = formatContent(
+      '```TypeScript\nconst answer: number = 42;\n```\n\n```c++\nint main() { return 0; }\n```',
+    );
+    expect(markdownHtml).toContain(
+      '<pre tabindex="0"><code data-language="typescript">const answer: number = 42;\n</code></pre>',
+    );
+    expect(markdownHtml).toContain(
+      '<pre tabindex="0"><code data-language="c++">int main() { return 0; }\n</code></pre>',
+    );
+    expect(markdownHtml).not.toContain('class=');
+
+    const rawHtml = renderContent(
+      [
+        '<pre class="hljs lang-c# extra-class"><code>Console.WriteLine();</code></pre>',
+        '<pre data-language="  Node.js  "><code class="language-ignored">console.log(1);</code></pre>',
+        '<pre><code class="highlight language-x86_64">mov eax, 1</code></pre>',
+        '<pre data-language="invalid lang!" class="language-rust"><code data-language="bad/lang">fn main() {}</code></pre>',
+        `<pre><code class="language-${'a'.repeat(33)}">too long</code></pre>`,
+        '<pre data-language="javascript:alert(1)"><code class="language-foo&quot;onclick=1">unsafe</code></pre>',
+        '<p>Inline <code class="not-a-lang">foo()</code> stays plain.</p>',
+      ].join(''),
+    );
+
+    expect(rawHtml).toContain(
+      '<pre tabindex="0" data-language="c#"><code>Console.WriteLine();</code></pre>',
+    );
+    expect(rawHtml).toContain(
+      '<pre data-language="node.js" tabindex="0"><code data-language="ignored">console.log(1);</code></pre>',
+    );
+    expect(rawHtml).toContain(
+      '<pre tabindex="0"><code data-language="x86_64">mov eax, 1</code></pre>',
+    );
+    expect(rawHtml).toContain(
+      '<pre data-language="rust" tabindex="0"><code>fn main() {}</code></pre>',
+    );
+    expect(rawHtml).toContain('<pre tabindex="0"><code>too long</code></pre>');
+    expect(rawHtml).toContain('<pre tabindex="0"><code>unsafe</code></pre>');
+    expect(rawHtml).toContain('<p>Inline <code>foo()</code> stays plain.</p>');
+    expect(rawHtml).not.toContain('class=');
+    expect(rawHtml).not.toContain('javascript:alert');
+    expect(rawHtml).not.toContain('onclick');
+  });
 });

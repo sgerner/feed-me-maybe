@@ -401,8 +401,46 @@ export function normalizeFragmentHref(
   return normalizedId ? `#${normalizedId}` : undefined;
 }
 
+const CODE_LANGUAGE_TOKEN_RE = /^[a-z0-9+#._-]{1,32}$/;
+const CODE_LANGUAGE_CLASS_RE = /^(?:language|lang)-(.+)$/i;
+
+function normalizeCodeLanguageToken(
+  raw: string | undefined,
+): string | undefined {
+  if (!raw) return undefined;
+  const normalized = raw.trim().toLowerCase();
+  if (!normalized || !CODE_LANGUAGE_TOKEN_RE.test(normalized)) {
+    return undefined;
+  }
+  return normalized;
+}
+
+function extractCodeLanguage(
+  attrs: Record<string, string>,
+): string | undefined {
+  const fromDataAttr = normalizeCodeLanguageToken(attrs['data-language']);
+  if (fromDataAttr) {
+    return fromDataAttr;
+  }
+
+  const classAttr = attrs.class;
+  if (!classAttr) return undefined;
+
+  for (const rawToken of classAttr.trim().split(/\s+/)) {
+    const match = CODE_LANGUAGE_CLASS_RE.exec(rawToken);
+    if (!match) continue;
+    const normalized = normalizeCodeLanguageToken(match[1]);
+    if (normalized) {
+      return normalized;
+    }
+  }
+
+  return undefined;
+}
+
 const ALLOWED_ATTRIBUTES: Record<string, Set<string>> = {
   a: new Set(['href', 'target', 'rel', 'referrerpolicy', 'id', 'aria-label']),
+  code: new Set(['data-language']),
   col: new Set(['span', 'width']),
   colgroup: new Set(['span', 'width']),
   details: new Set(['open']),
@@ -425,7 +463,7 @@ const ALLOWED_ATTRIBUTES: Record<string, Set<string>> = {
   ]),
   li: new Set(['value']),
   ol: new Set(['start', 'reversed', 'type']),
-  pre: new Set(['tabindex', 'role', 'aria-label']),
+  pre: new Set(['tabindex', 'role', 'aria-label', 'data-language']),
   source: new Set(['srcset', 'sizes', 'media', 'type']),
   table: new Set([
     'border',
@@ -2102,8 +2140,16 @@ function sanitizeHtmlInternal(
           attrs.srcset = fallbackSrcset;
         }
       }
-    } else if (tagName === 'pre') {
-      attrs.tabindex = attrs.tabindex?.trim() || '0';
+    } else if (tagName === 'pre' || tagName === 'code') {
+      if (tagName === 'pre') {
+        attrs.tabindex = attrs.tabindex?.trim() || '0';
+      }
+      const normalizedLanguage = extractCodeLanguage(attrs);
+      if (normalizedLanguage) {
+        attrs['data-language'] = normalizedLanguage;
+      } else {
+        delete attrs['data-language'];
+      }
     }
 
     const allowedForTag = ALLOWED_ATTRIBUTES[tagName];

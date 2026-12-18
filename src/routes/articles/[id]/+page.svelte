@@ -4027,6 +4027,123 @@
     };
   });
 
+  $effect(() => {
+    const content = articleContentEl;
+    const rendered = renderedArticleContent;
+    const summaryFallback = !activeBodyContent ? article.summary : null;
+    void rendered;
+    void summaryFallback;
+
+    if (!content || (!activeBodyContent && !summaryFallback)) {
+      return;
+    }
+
+    let disposed = false;
+    const wrappedBlocks: Array<{
+      wrapper: HTMLDivElement;
+      pre: HTMLPreElement;
+    }> = [];
+    const cleanups: Array<() => void> = [];
+
+    for (const pre of content.querySelectorAll('pre')) {
+      if (!pre.parentNode || pre.closest('.reader-code-block')) {
+        continue;
+      }
+
+      const codeEl = pre.querySelector('code');
+      const codeText = codeEl?.textContent ?? pre.textContent ?? '';
+      if (!codeText.trim()) {
+        continue;
+      }
+
+      const language =
+        codeEl?.getAttribute('data-language')?.trim() ||
+        pre.getAttribute('data-language')?.trim() ||
+        '';
+
+      const wrapper = document.createElement('div');
+      wrapper.className = 'reader-code-block';
+      wrapper.setAttribute('data-code-block-enhanced', 'true');
+
+      const header = document.createElement('div');
+      header.className = 'reader-code-header';
+      header.setAttribute('data-tts-ignore', '');
+
+      if (language) {
+        const badge = document.createElement('span');
+        badge.className = 'reader-code-language';
+        badge.textContent = language;
+        header.append(badge);
+      }
+
+      const copyButton = document.createElement('button');
+      copyButton.type = 'button';
+      copyButton.className = 'reader-code-copy-btn';
+      copyButton.textContent = 'Copy';
+      copyButton.setAttribute(
+        'aria-label',
+        language ? `Copy ${language} code` : 'Copy code',
+      );
+
+      let resetTimer: ReturnType<typeof setTimeout> | null = null;
+      const clearResetTimer = () => {
+        if (resetTimer !== null) {
+          clearTimeout(resetTimer);
+          resetTimer = null;
+        }
+      };
+
+      const handleCopy = async (): Promise<void> => {
+        const clipboard = globalThis.navigator?.clipboard;
+        if (!clipboard || typeof clipboard.writeText !== 'function') {
+          return;
+        }
+        const textToCopy = codeEl?.textContent ?? pre.textContent ?? '';
+        try {
+          await clipboard.writeText(textToCopy);
+        } catch {
+          return;
+        }
+        if (disposed) {
+          return;
+        }
+        clearResetTimer();
+        copyButton.textContent = 'Copied';
+        copyButton.setAttribute('data-copied', 'true');
+        resetTimer = setTimeout(() => {
+          resetTimer = null;
+          if (disposed) return;
+          copyButton.textContent = 'Copy';
+          copyButton.removeAttribute('data-copied');
+        }, 2000);
+      };
+
+      const onClick = () => {
+        void handleCopy();
+      };
+      copyButton.addEventListener('click', onClick);
+      cleanups.push(() => {
+        clearResetTimer();
+        copyButton.removeEventListener('click', onClick);
+      });
+
+      header.append(copyButton);
+      pre.replaceWith(wrapper);
+      wrapper.append(header, pre);
+      wrappedBlocks.push({ wrapper, pre });
+    }
+
+    return () => {
+      disposed = true;
+      for (const cleanup of cleanups) cleanup();
+      for (const { wrapper, pre } of wrappedBlocks) {
+        if (wrapper.parentNode) {
+          wrapper.replaceWith(pre);
+        }
+      }
+    };
+  });
+
   function clearOutlineHeadingLock(): void {
     lockedOutlineHeadingId = '';
     if (outlineScrollSettleTimer !== null) {
