@@ -403,6 +403,7 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
     expect(devalue.unflatten(feedsJson.nodes[1].data)).toEqual({
       feeds: [],
       userId: 'reader',
+      initialSubscribeUrl: '',
       offlineFallback: true,
     });
 

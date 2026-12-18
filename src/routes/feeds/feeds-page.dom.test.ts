@@ -4177,4 +4177,157 @@ describe('feeds page batch delete alertdialog accessibility', () => {
       });
     }
   });
+
+  it('keeps handoff query params and shows an inline offline notice when offlineFallback is true, stripping params only on dismiss', async () => {
+    const replaceState = vi.fn();
+    const reload = vi.fn();
+    const originalLocation = window.location;
+    const originalHistory = window.history;
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: {
+        href: 'http://localhost/feeds?subscribe=https%3A%2F%2Fexample.com%2Ffeed.xml&filter=tech#top',
+        pathname: '/feeds',
+        search: '?subscribe=https%3A%2F%2Fexample.com%2Ffeed.xml&filter=tech',
+        hash: '#top',
+        reload,
+      },
+    });
+    Object.defineProperty(window, 'history', {
+      configurable: true,
+      value: {
+        state: { idx: 4 },
+        replaceState,
+      },
+    });
+
+    try {
+      const target = document.getElementById('app') as HTMLElement;
+      mountedInstance = svelteClient.mount(FeedsPageComponent, {
+        target,
+        props: {
+          data: {
+            feeds: [],
+            offlineFallback: true,
+            initialSubscribeUrl: 'https://example.com/feed.xml',
+          },
+        },
+        context: new Map([['openAddFeed', mocks.openAddFeed]]),
+      });
+      await flushUi();
+
+      expect(mocks.openAddFeed).not.toHaveBeenCalled();
+      expect(replaceState).not.toHaveBeenCalled();
+
+      const notice = target.querySelector('[data-feed-offline-handoff-notice]');
+      expect(notice).not.toBeNull();
+      expect(notice?.getAttribute('role')).toBe('status');
+      expect(notice?.textContent).toContain(
+        'Subscribing to a new feed requires a connection.',
+      );
+      expect(
+        notice?.querySelector('[data-feed-offline-handoff-url]')?.textContent,
+      ).toBe('https://example.com/feed.xml');
+
+      const reloadBtn = findButtonByText(
+        notice as HTMLElement,
+        'Reload online',
+      );
+      reloadBtn.click();
+      await flushUi();
+      expect(reload).toHaveBeenCalledTimes(1);
+      expect(replaceState).not.toHaveBeenCalled();
+
+      const dismissBtn = findButtonByText(notice as HTMLElement, 'Dismiss');
+      dismissBtn.click();
+      await flushUi();
+
+      expect(
+        target.querySelector('[data-feed-offline-handoff-notice]'),
+      ).toBeNull();
+      expect(replaceState).toHaveBeenCalledTimes(1);
+      expect(replaceState).toHaveBeenCalledWith(
+        { idx: 4 },
+        '',
+        '/feeds?filter=tech#top',
+      );
+    } finally {
+      Object.defineProperty(window, 'location', {
+        configurable: true,
+        value: originalLocation,
+      });
+      Object.defineProperty(window, 'history', {
+        configurable: true,
+        value: originalHistory,
+      });
+    }
+  });
+
+  it('keeps handoff query params and shows the inline offline notice when navigator.onLine is false', async () => {
+    const replaceState = vi.fn();
+    const originalLocation = window.location;
+    const originalHistory = window.history;
+    const originalOnLine = Object.getOwnPropertyDescriptor(navigator, 'onLine');
+    Object.defineProperty(navigator, 'onLine', {
+      configurable: true,
+      get: () => false,
+    });
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: {
+        href: 'http://localhost/feeds?share_url=https%3A%2F%2Fblog.example.org%2Frss&filter=tech',
+        pathname: '/feeds',
+        search: '?share_url=https%3A%2F%2Fblog.example.org%2Frss&filter=tech',
+        hash: '',
+        reload: vi.fn(),
+      },
+    });
+    Object.defineProperty(window, 'history', {
+      configurable: true,
+      value: {
+        state: { idx: 5 },
+        replaceState,
+      },
+    });
+
+    try {
+      const target = document.getElementById('app') as HTMLElement;
+      mountedInstance = svelteClient.mount(FeedsPageComponent, {
+        target,
+        props: {
+          data: {
+            feeds: sampleFeeds(),
+            initialSubscribeUrl: 'https://blog.example.org/rss',
+          },
+        },
+        context: new Map([['openAddFeed', mocks.openAddFeed]]),
+      });
+      await flushUi();
+
+      expect(mocks.openAddFeed).not.toHaveBeenCalled();
+      expect(replaceState).not.toHaveBeenCalled();
+      const notice = target.querySelector('[data-feed-offline-handoff-notice]');
+      expect(notice).not.toBeNull();
+      expect(
+        notice?.querySelector('[data-feed-offline-handoff-url]')?.textContent,
+      ).toBe('https://blog.example.org/rss');
+    } finally {
+      if (originalOnLine) {
+        Object.defineProperty(navigator, 'onLine', originalOnLine);
+      } else {
+        Object.defineProperty(navigator, 'onLine', {
+          configurable: true,
+          value: true,
+        });
+      }
+      Object.defineProperty(window, 'location', {
+        configurable: true,
+        value: originalLocation,
+      });
+      Object.defineProperty(window, 'history', {
+        configurable: true,
+        value: originalHistory,
+      });
+    }
+  });
 });
