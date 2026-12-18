@@ -4400,6 +4400,128 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     await genericMimeMounted.unmountPage();
   });
 
+  it('opens an anchored footnote popover without scrolling, supports Jump to footnote with Back to reading pill, and restores focus on Escape without returning to stream', async () => {
+    const {
+      target,
+      mainEl,
+      triggerEscape,
+      dispatchPrimaryClick,
+      flushUi,
+      unmountPage,
+    } = await mountReaderPage({
+      articleOverrides: {
+        id: 'art-footnotes',
+        url: 'https://example.com/posts/footnotes',
+      },
+      content: [
+        '<p>Main article paragraph with a semantic note<sup><a id="fnref-1" href="#fn-1" role="doc-noteref">1</a></sup> and a legacy note<sup><a id="fnref-2" href="#fn-2">2</a></sup>.</p>',
+        '<p>See also <a href="#appendix">the appendix</a>.</p>',
+        '<h2 id="appendix">Appendix</h2>',
+        '<ol>',
+        '<li id="fn-1"><p>First footnote explanation with <a href="https://example.org/cite">citation</a>. <a href="#fnref-1" role="doc-backlink">↩</a></p></li>',
+        '<li id="fn-2"><p>Second footnote from legacy markup. <a href="#fnref-2">↩</a></p></li>',
+        '</ol>',
+      ].join(''),
+    });
+
+    const gotoMock = globalThis.__readerPageTestMocks!.goto;
+    gotoMock.mockClear();
+
+    mainEl!.scrollTop = 180;
+    mainEl!.scrollTo.mockClear();
+
+    const fn1Link = target.querySelector(
+      'a[href="#user-content-fn-1"]',
+    ) as HTMLAnchorElement;
+    const fn2Link = target.querySelector(
+      'a[href="#user-content-fn-2"]',
+    ) as HTMLAnchorElement;
+    const fn1Target = target.querySelector('#user-content-fn-1') as HTMLElement;
+    const appendixLink = target.querySelector(
+      'a[href="#user-content-appendix"]',
+    ) as HTMLAnchorElement;
+    const appendixHeading = target.querySelector(
+      '#user-content-appendix',
+    ) as HTMLElement;
+
+    expect(fn1Link.getAttribute('data-footnote-ref')).toBe('true');
+    attachRect(fn1Link, { top: 240, bottom: 260, height: 20, width: 14 });
+    attachRect(fn2Link, { top: 240, bottom: 260, height: 20, width: 14 });
+    attachRect(fn1Target, { top: 960, bottom: 1000, height: 40 });
+    attachRect(appendixHeading, { top: 720, bottom: 760, height: 40 });
+
+    // 1. Click semantic footnote link -> opens inline popover without scrolling mainEl
+    fn1Link.focus();
+    dispatchPrimaryClick(fn1Link);
+    await flushUi();
+
+    const popover = target.querySelector(
+      '[data-footnote-popover]',
+    ) as HTMLElement;
+    expect(popover).not.toBeNull();
+    expect(document.activeElement).toBe(
+      popover.querySelector('.reader-footnote-popover-close'),
+    );
+    expect(popover.hasAttribute('data-no-reader-swipe')).toBe(true);
+    expect(popover.textContent).toContain('Footnote 1');
+    expect(popover.textContent).toContain('First footnote explanation');
+    expect(popover.textContent).not.toContain('↩');
+    expect(
+      popover.querySelector('a[href="https://example.org/cite"]'),
+    ).not.toBeNull();
+    expect(mainEl!.scrollTo).not.toHaveBeenCalled();
+    expect(mainEl!.scrollTop).toBe(180);
+
+    // 2. Press Escape -> closes popover, restores focus to fn1Link, does NOT call returnToStream/goto
+    const escapeEv = Object.assign(
+      new Event('keydown', { bubbles: true, cancelable: true }),
+      { key: 'Escape' },
+    ) as unknown as KeyboardEvent;
+    expect(triggerEscape(escapeEv)).toBe(true);
+    await flushUi();
+
+    expect(target.querySelector('[data-footnote-popover]')).toBeNull();
+    expect(document.activeElement).toBe(fn1Link);
+    expect(gotoMock).not.toHaveBeenCalled();
+
+    // 3. Click legacy footnote link -> opens popover via fallback heuristic, then click outside to dismiss
+    dispatchPrimaryClick(fn2Link);
+    await flushUi();
+    expect(
+      target.querySelector('[data-footnote-popover]')?.textContent,
+    ).toContain('Second footnote from legacy markup.');
+
+    const proseParagraph = target.querySelector('article p') as HTMLElement;
+    proseParagraph.dispatchEvent(
+      new MouseEvent('click', { bubbles: true, cancelable: true }),
+    );
+    await flushUi();
+    expect(target.querySelector('[data-footnote-popover]')).toBeNull();
+
+    // 4. Reopen fn1 popover and click "Jump to footnote" -> closes popover, scrolls to target, shows Back to reading pill
+    dispatchPrimaryClick(fn1Link);
+    await flushUi();
+    const jumpBtn = target.querySelector(
+      '[data-footnote-jump]',
+    ) as HTMLButtonElement;
+    expect(jumpBtn).not.toBeNull();
+    jumpBtn.click();
+    await flushUi();
+
+    expect(target.querySelector('[data-footnote-popover]')).toBeNull();
+    expect(mainEl!.scrollTo).toHaveBeenCalled();
+    expect(target.querySelector('[data-reader-return-pill]')).not.toBeNull();
+
+    // 5. Clicking a non-footnote heading link still skips the popover and scrolls directly
+    mainEl!.scrollTo.mockClear();
+    dispatchPrimaryClick(appendixLink);
+    await flushUi();
+    expect(target.querySelector('[data-footnote-popover]')).toBeNull();
+    expect(mainEl!.scrollTo).toHaveBeenCalled();
+
+    await unmountPage();
+  });
+
   it('excludes enclosure media players and inline audio/video elements from horizontal reader touch swipes', async () => {
     const dispatchTouchPointer = (
       el: Element,
@@ -4691,7 +4813,7 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
         '<p>Intro paragraph.</p>',
         '<pre><code class="language-typescript">const x = 1;\nconsole.log(x);</code></pre>',
         '<pre class="lang-python"><code>print("hi")</code></pre>',
-        '<pre><code>plain snippet</code></pre>',
+        '<pre><code>plain</code> snippet</pre>',
         '<pre><code>   \n  </code></pre>',
         '<p>Outro paragraph.</p>',
       ].join(''),
@@ -4743,6 +4865,10 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
       );
       expect(plainCopyBtn?.textContent).toBe('Copy');
       expect(plainCopyBtn?.getAttribute('aria-label')).toBe('Copy code');
+      plainCopyBtn?.click();
+      await Promise.resolve();
+      expect(writeText).toHaveBeenCalledWith('plain snippet');
+      writeText.mockClear();
 
       // TTS extraction ignores code headers and code blocks
       const ttsBlocks = extractReaderSpeechBlocks(panel);

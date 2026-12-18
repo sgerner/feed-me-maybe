@@ -1808,6 +1808,70 @@ describe('shared HTML scanner and entity helpers', () => {
     expect(html).not.toContain('unsafe-url');
   });
 
+  it('emits data-footnote-ref="true" only for semantic footnote fragment links and excludes backlinks and normal links', () => {
+    const html = sanitizeHtml(
+      [
+        '<p>First<sup id="fnref-1"><a href="#fn-1" role="doc-noteref" class="ignored">1</a></sup></p>',
+        '<p>Second<sup><a href="#fn-2" epub:type="noteref">2</a></sup></p>',
+        '<p>Third<sup><a href="#fn-3" class="footnote-ref extra">3</a></sup></p>',
+        '<p>Fourth<sup><a href="#fn-4" class="footnote">4</a></sup></p>',
+        '<p>Fifth<sup><a href="#fn-5" data-footnote-ref>5</a></sup></p>',
+        '<p>Sixth<sup><a href="#fn-6" rel="footnote">6</a></sup></p>',
+        '<p>Normal <a href="#section-2">Section 2</a> and <a href="https://example.org/note" role="doc-noteref" data-footnote-ref="custom">External</a></p>',
+        '<p>Injected <a href="#section-3" data-footnote-ref="evil">Not a footnote</a></p>',
+        '<ol>',
+        '<li id="fn-1">Note 1 <a href="#fnref-1" role="doc-backlink" class="footnote-backref">↩</a></li>',
+        '<li id="fn-2">Note 2 <a href="#fnref-2" epub:type="backlink" class="footnote-ref">↩</a></li>',
+        '<li id="fn-3">Note 3 <a href="#fnref-3" role="doc-noteref">↩</a></li>',
+        '</ol>',
+      ].join(''),
+    );
+
+    expect(html).toContain(
+      '<a href="#user-content-fn-1" data-footnote-ref="true">1</a>',
+    );
+    expect(html).toContain(
+      '<a href="#user-content-fn-2" data-footnote-ref="true">2</a>',
+    );
+    expect(html).toContain(
+      '<a href="#user-content-fn-3" data-footnote-ref="true">3</a>',
+    );
+    expect(html).toContain(
+      '<a href="#user-content-fn-4" data-footnote-ref="true">4</a>',
+    );
+    expect(html).toContain(
+      '<a href="#user-content-fn-5" data-footnote-ref="true">5</a>',
+    );
+    expect(html).toContain(
+      '<a href="#user-content-fn-6" data-footnote-ref="true">6</a>',
+    );
+
+    // Strips role, epub:type, class, and arbitrary data-footnote-ref values
+    expect(html).not.toContain('role=');
+    expect(html).not.toContain('epub:type=');
+    expect(html).not.toContain('class=');
+    expect(html).not.toContain('data-footnote-ref="custom"');
+    expect(html).not.toContain('data-footnote-ref="evil"');
+
+    // Normal fragment links, external links, and backlinks do not get data-footnote-ref
+    expect(html).toContain('<a href="#user-content-section-2">Section 2</a>');
+    expect(html).toContain(
+      '<a href="https://example.org/note" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">External</a>',
+    );
+    expect(html).toContain(
+      '<a href="#user-content-section-3">Not a footnote</a>',
+    );
+    expect(html).toContain('<a href="#user-content-fnref-1">↩</a>');
+    expect(html).toContain('<a href="#user-content-fnref-2">↩</a>');
+    expect(html).toContain('<a href="#user-content-fnref-3">↩</a>');
+
+    // Idempotent when re-sanitized
+    const resanitized = sanitizeHtml(html);
+    expect(resanitized).toContain(
+      '<a href="#user-content-fn-1" data-footnote-ref="true">1</a>',
+    );
+  });
+
   it('preserves safe language-* / lang-* classes and data-language on code and pre while dropping unsafe values and other classes', () => {
     const markdownHtml = formatContent(
       '```TypeScript\nconst answer: number = 42;\n```\n\n```c++\nint main() { return 0; }\n```',
