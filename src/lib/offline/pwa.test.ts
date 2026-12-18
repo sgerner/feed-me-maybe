@@ -4060,6 +4060,58 @@ describe('offline PWA contract', () => {
         ),
       ).toEqual(['f1-unread-old', 'f1-unread-new']);
     });
+    it('renders the /feeds offline notice with the shared link as plain text and leaves window.location.search unchanged in static/offline.js', async () => {
+      const subscribeSearch =
+        '?subscribe=https%3A%2F%2Fexample.com%2Ffeed.xml&filter=tech';
+      const subscribeEnv = await bootOfflinePage({
+        pathname: '/feeds',
+        search: subscribeSearch,
+        articles: [
+          {
+            id: 'art-1',
+            title: 'Cached Story Should Not Render On Feeds Route',
+            read: false,
+            published_at: 1000,
+          },
+        ],
+      });
+
+      expect(subscribeEnv.heading.textContent).toBe(
+        'Feed subscription unavailable offline',
+      );
+      expect(subscribeEnv.fakeLocation.search).toBe(subscribeSearch);
+      expect(subscribeEnv.historyCalls).toHaveLength(0);
+      expect(subscribeEnv.results.querySelectorAll('article')).toHaveLength(0);
+      const notice = subscribeEnv.results.querySelector(
+        '[data-offline-feeds-notice]',
+      );
+      expect(notice).not.toBeNull();
+      const sharedEl = notice?.querySelector('[data-offline-shared-link]');
+      expect(sharedEl?.textContent).toContain('https://example.com/feed.xml');
+      expect(
+        Array.from(notice?.querySelectorAll('a') ?? []).map((a) =>
+          a.getAttribute('href'),
+        ),
+      ).toEqual(['/', '/inbox', '/saved', '/digest', '/history']);
+
+      const xssSearch =
+        '?share_url=%3Cimg+src%3Dx+onerror%3Dalert(1)%3E&share_title=Untrusted';
+      const xssEnv = await bootOfflinePage({
+        pathname: '/feeds',
+        search: xssSearch,
+        articles: [],
+      });
+      expect(xssEnv.fakeLocation.search).toBe(xssSearch);
+      expect(xssEnv.historyCalls).toHaveLength(0);
+      const xssNotice = xssEnv.results.querySelector(
+        '[data-offline-feeds-notice]',
+      );
+      expect(xssNotice).not.toBeNull();
+      expect(xssNotice?.querySelector('img')).toBeNull();
+      expect(
+        xssNotice?.querySelector('[data-offline-shared-link]')?.textContent,
+      ).toContain('<img src=x onerror=alert(1)>');
+    });
     it('filters and sorts /history by feedId, normalized category, preset/custom date range, and sort=oldest in static/offline.js', async () => {
       const now = Date.now();
       const dayMs = 86_400_000;
@@ -7122,7 +7174,7 @@ describe('offline PWA contract', () => {
         'utf8',
       );
       expect(dedupeOfflineScript).toContain(
-        "if (type === 'reading_checkpoint') return 'reading_checkpoint';",
+        'if (type === READING_CHECKPOINT) return READING_CHECKPOINT;',
       );
       const dedupeHtml = readFileSync(
         resolve(root, 'static/offline.html'),
@@ -7465,6 +7517,83 @@ describe('offline PWA contract', () => {
       const noneBody = noLangEnv.results.querySelector('.article-body')!;
       expect(noneBody.hasAttribute('lang')).toBe(false);
       expect(noneBody.getAttribute('dir')).toBe('auto');
+    });
+
+    it('renders offline enclosure notices for enclosure-only audio and video items and rejects unsafe URLs in static/offline.js', async () => {
+      const audioOnlyEnv = await bootOfflinePage({
+        pathname: '/articles/offline-enc-audio',
+        articles: [
+          {
+            id: 'offline-enc-audio',
+            url: 'https://podcast.example/ep1',
+            title: 'Podcast Episode 1',
+            summary: '',
+            content: '',
+            enclosure_url: 'https://cdn.podcast.example/ep1.mp3',
+            enclosure_type: 'audio/mpeg',
+            enclosure_kind: 'audio',
+            enclosure_length: 12 * 1024 * 1024,
+          },
+        ],
+      });
+      const audioNotice =
+        audioOnlyEnv.results.querySelector('.offline-enclosure');
+      expect(audioNotice).not.toBeNull();
+      expect(audioNotice?.textContent).toContain('12 MB');
+      expect(audioNotice?.getAttribute('aria-label')).toBe('Attached audio');
+      expect(audioNotice?.textContent).toContain(
+        'Attached audio requires a connection.',
+      );
+      expect(audioNotice?.querySelector('a')?.getAttribute('href')).toBe(
+        'https://cdn.podcast.example/ep1.mp3',
+      );
+      expect(
+        audioOnlyEnv.results.querySelector('.article-body')?.textContent,
+      ).not.toContain('This article has no cached text.');
+
+      const videoWithBodyEnv = await bootOfflinePage({
+        pathname: '/articles/offline-enc-video',
+        articles: [
+          {
+            id: 'offline-enc-video',
+            url: 'https://video.example/watch/99',
+            title: 'Video Talk',
+            content: '<p>Speaker notes</p>',
+            enclosure_url: 'https://video.example/stream/99',
+            enclosure_type: 'application/octet-stream',
+            enclosure_kind: 'video',
+          },
+        ],
+      });
+      const videoNotice =
+        videoWithBodyEnv.results.querySelector('.offline-enclosure');
+      expect(videoNotice?.getAttribute('aria-label')).toBe('Attached video');
+      expect(videoNotice?.textContent).toContain(
+        'Attached video requires a connection.',
+      );
+      expect(
+        videoWithBodyEnv.results.querySelector('.article-body')?.textContent,
+      ).toContain('Speaker notes');
+
+      const unsafeEnv = await bootOfflinePage({
+        pathname: '/articles/offline-enc-unsafe',
+        articles: [
+          {
+            id: 'offline-enc-unsafe',
+            url: 'https://example.com/unsafe',
+            title: 'Unsafe Enclosure',
+            summary: '',
+            content: '',
+            enclosure_url: 'javascript:alert(1)',
+            enclosure_type: 'audio/mpeg',
+            enclosure_kind: 'audio',
+          },
+        ],
+      });
+      expect(unsafeEnv.results.querySelector('.offline-enclosure')).toBeNull();
+      expect(
+        unsafeEnv.results.querySelector('.article-body')?.textContent,
+      ).toContain('This article has no cached text.');
     });
 
     it('preserves window.scrollY across rerenderReader actions, restores saved progress and checkpoints, queues and replays reading_checkpoint with payload, auto-reads saved articles at 95%, and flushes on visibilitychange and pagehide in static/offline.js', async () => {
@@ -8832,11 +8961,45 @@ describe('offline PWA contract', () => {
         'user-42',
       );
       expect(feedsJson!.nodes[0]).toBeNull();
+      expect(feedsJson!.nodes[1]!.uses).toEqual({ url: 1 });
       expect(unflatten(feedsJson!.nodes[1]!.data as unknown[])).toEqual({
         feeds: [],
         userId: 'user-42',
+        initialSubscribeUrl: '',
         offlineFallback: true,
       });
+
+      const feedsSubscribeJson = buildFallback(
+        new URL(
+          'http://localhost/feeds/__data.json?subscribe=https%3A%2F%2Fexample.com%2Ffeed.xml&x-sveltekit-invalidated=01',
+        ),
+        'user-42',
+      );
+      expect(feedsSubscribeJson!.nodes[1]!.uses).toEqual({ url: 1 });
+      expect(
+        unflatten(feedsSubscribeJson!.nodes[1]!.data as unknown[]),
+      ).toEqual({
+        feeds: [],
+        userId: 'user-42',
+        initialSubscribeUrl: 'https://example.com/feed.xml',
+        offlineFallback: true,
+      });
+
+      const feedsShareUrlJson = buildFallback(
+        new URL(
+          'http://localhost/feeds/__data.json?share_url=https%3A%2F%2Fblog.example.org%2Frss&share_title=Blog&x-sveltekit-invalidated=01',
+        ),
+        'user-42',
+      );
+      expect(feedsShareUrlJson!.nodes[1]!.uses).toEqual({ url: 1 });
+      expect(unflatten(feedsShareUrlJson!.nodes[1]!.data as unknown[])).toEqual(
+        {
+          feeds: [],
+          userId: 'user-42',
+          initialSubscribeUrl: 'https://blog.example.org/rss',
+          offlineFallback: true,
+        },
+      );
 
       const detailJson = buildFallback(
         new URL(

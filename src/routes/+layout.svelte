@@ -70,6 +70,10 @@
     type SpeechPlaybackState,
   } from '#lib/utils/reader-tts.ts';
   import { resolveArticlePrimaryExternalUrl } from '#lib/utils/article-links.ts';
+  import {
+    formatEnclosureSize,
+    resolveReaderEnclosure,
+  } from '#lib/utils/enclosure.ts';
   import { page } from '$app/state';
   import { navigating } from '$app/state';
   import {
@@ -5372,6 +5376,10 @@
           .map((part) => part?.trim())
           .filter(Boolean)
           .join(' · ')}
+        {@const cachedEnclosure = resolveReaderEnclosure(cachedArticle)}
+        {@const cachedEnclosureSize = formatEnclosureSize(
+          cachedEnclosure?.length,
+        )}
         {@const isCachedArticleHidden = Boolean(
           (cachedArticle.hidden &&
             cachedArticle.hide_reason !== 'hide_on_open' &&
@@ -5402,6 +5410,41 @@
           </h1>
           {#if offlineByline}
             <p class="mb-4 text-sm text-surface-300">{offlineByline}</p>
+          {/if}
+          {#if cachedEnclosure}
+            <section
+              id="offline-enclosure-notice"
+              data-tts-ignore
+              aria-label={cachedEnclosure.kind === 'video'
+                ? 'Attached video'
+                : 'Attached audio'}
+              class="mb-4 rounded-sm border border-white/10 bg-surface-950/60 p-3 text-sm text-surface-200"
+            >
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <span
+                  class="text-xs font-medium tracking-wide text-surface-200 uppercase"
+                >
+                  {cachedEnclosure.kind === 'video'
+                    ? 'Attached video'
+                    : 'Attached audio'}{cachedEnclosureSize
+                    ? ` (${cachedEnclosureSize})`
+                    : ''}
+                </span>
+                <a
+                  href={cachedEnclosure.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  download
+                  class="text-xs font-medium text-primary-300 underline"
+                >
+                  Download when online
+                </a>
+              </div>
+              <p class="mt-1.5 text-xs leading-snug text-surface-300">
+                Streaming {cachedEnclosure.kind} requires a connection — media files
+                are not cached offline.
+              </p>
+            </section>
           {/if}
           {#if offlineBody}
             {@const cachedSpeechPrevDisabled = cachedSpeechBlockIndex <= 0}
@@ -5698,7 +5741,7 @@
                 cachedArticleSourceHref || undefined,
               )}
             </div>
-          {:else}
+          {:else if !cachedEnclosure}
             <p>This article’s text is unavailable offline.</p>
           {/if}
           <div

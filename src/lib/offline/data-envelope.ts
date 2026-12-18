@@ -5,6 +5,7 @@ import {
   resolveHistoryDateBounds,
   sanitizeHistoryDateInput,
 } from '../history-filters';
+import { extractInitialSubscribeUrl } from '../share-target';
 import type {
   CachedArticle,
   CachedLayoutFeedSummary,
@@ -470,15 +471,16 @@ export function buildOfflineDataEnvelope(
       uses: { dependencies: ['app:reader-counts'] },
     };
   } else if (isFeedsListRoute) {
+    const initialSubscribeUrl = extractInitialSubscribeUrl(url.searchParams);
     pageNode = {
       type: 'data',
-      data: [
-        { feeds: 1, userId: 2, offlineFallback: 3 },
-        [],
-        resolvedScope,
-        true,
-      ],
-      uses: {},
+      data: flattenDevalueData({
+        feeds: [],
+        userId: resolvedScope,
+        initialSubscribeUrl,
+        offlineFallback: true,
+      }),
+      uses: { url: 1 },
     };
   } else if (isDigestRoute) {
     const rawDays = (

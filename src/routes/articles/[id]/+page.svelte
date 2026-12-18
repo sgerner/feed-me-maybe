@@ -885,6 +885,20 @@
   const enclosureSizeLabel = $derived(
     formatEnclosureSize(resolvedEnclosure?.length),
   );
+  let enclosurePlaybackErrorUrl = $state<string | null>(null);
+  const hasEnclosurePlaybackError = $derived(
+    Boolean(
+      resolvedEnclosure?.url &&
+      enclosurePlaybackErrorUrl === resolvedEnclosure.url,
+    ),
+  );
+
+  $effect(() => {
+    const currentUrl = resolvedEnclosure?.url ?? null;
+    if (enclosurePlaybackErrorUrl && enclosurePlaybackErrorUrl !== currentUrl) {
+      enclosurePlaybackErrorUrl = null;
+    }
+  });
 
   const articleLangHint = $derived.by(() => {
     if (typeof document === 'undefined') return null;
@@ -1745,6 +1759,11 @@
         Boolean(fallback?.archive_content?.trim()),
       body_origin: source.body_origin ?? fallback?.body_origin ?? null,
       image_url: source.image_url ?? fallback?.image_url ?? null,
+      enclosure_url: source.enclosure_url ?? fallback?.enclosure_url ?? null,
+      enclosure_type: source.enclosure_type ?? fallback?.enclosure_type ?? null,
+      enclosure_kind: source.enclosure_kind ?? fallback?.enclosure_kind ?? null,
+      enclosure_length:
+        source.enclosure_length ?? fallback?.enclosure_length ?? null,
       language: source.language ?? fallback?.language ?? null,
       feed_title: source.feed_title ?? fallback?.feed_title ?? null,
       feed_url: source.feed_url ?? fallback?.feed_url ?? null,
@@ -1865,6 +1884,10 @@
           content: incomingArticle.content ?? null,
           body_origin: incomingArticle.body_origin ?? null,
           image_url: incomingArticle.image_url ?? null,
+          enclosure_url: incomingArticle.enclosure_url ?? null,
+          enclosure_type: incomingArticle.enclosure_type ?? null,
+          enclosure_kind: incomingArticle.enclosure_kind ?? null,
+          enclosure_length: incomingArticle.enclosure_length ?? null,
           language: incomingArticle.language ?? null,
           published_at: incomingArticle.published_at ?? null,
           fetched_at: incomingArticle.fetched_at ?? null,
@@ -6442,7 +6465,7 @@
   const SWIPE_LONG_LEFT_THRESHOLD = 168;
   const SWIPE_MAX_VERTICAL_DRIFT = 72;
   const SWIPE_EXCLUDED_SELECTOR =
-    'a, button, summary, details, input, select, textarea, table, pre, code, img, picture, figure, header, nav, .reader-action-bar, [data-reader-more], [role="dialog"], [aria-modal="true"], [contenteditable="true"], [data-no-reader-swipe]';
+    'a, button, summary, details, input, select, textarea, audio, video, table, pre, code, img, picture, figure, header, nav, .reader-action-bar, [data-reader-more], [role="dialog"], [aria-modal="true"], [contenteditable="true"], [data-no-reader-swipe]';
 
   const swipeHintLabel = $derived.by(() => {
     if (swipeOffsetX > SWIPE_ACTION_THRESHOLD) {
@@ -7556,6 +7579,7 @@
           <section
             id="reader-enclosure-player"
             data-tts-ignore
+            data-no-reader-swipe
             aria-label={resolvedEnclosure.kind === 'video'
               ? 'Attached video'
               : 'Attached audio'}
@@ -7639,6 +7663,16 @@
               </a>
             </div>
 
+            {#if isOfflineReader}
+              <p
+                id="reader-enclosure-offline-hint"
+                class="mb-3 text-xs leading-snug text-surface-300"
+              >
+                Streaming {resolvedEnclosure.kind} requires a connection — media files
+                are not cached offline. Use the download link when you’re back online.
+              </p>
+            {/if}
+
             {#key resolvedEnclosure.url}
               {#if resolvedEnclosure.kind === 'video'}
                 <!-- svelte-ignore a11y_media_has_caption -->
@@ -7648,6 +7682,19 @@
                   playsinline
                   class="max-h-[70vh] w-full rounded-lg bg-black"
                   src={resolvedEnclosure.url}
+                  onerror={() => {
+                    enclosurePlaybackErrorUrl = resolvedEnclosure.url;
+                  }}
+                  onloadeddata={() => {
+                    if (enclosurePlaybackErrorUrl === resolvedEnclosure.url) {
+                      enclosurePlaybackErrorUrl = null;
+                    }
+                  }}
+                  oncanplay={() => {
+                    if (enclosurePlaybackErrorUrl === resolvedEnclosure.url) {
+                      enclosurePlaybackErrorUrl = null;
+                    }
+                  }}
                 ></video>
               {:else}
                 <audio
@@ -7655,9 +7702,38 @@
                   preload="none"
                   class="w-full"
                   src={resolvedEnclosure.url}
+                  onerror={() => {
+                    enclosurePlaybackErrorUrl = resolvedEnclosure.url;
+                  }}
+                  onloadeddata={() => {
+                    if (enclosurePlaybackErrorUrl === resolvedEnclosure.url) {
+                      enclosurePlaybackErrorUrl = null;
+                    }
+                  }}
+                  oncanplay={() => {
+                    if (enclosurePlaybackErrorUrl === resolvedEnclosure.url) {
+                      enclosurePlaybackErrorUrl = null;
+                    }
+                  }}
                 ></audio>
               {/if}
             {/key}
+
+            {#if hasEnclosurePlaybackError}
+              <p
+                id="reader-enclosure-playback-error"
+                role="alert"
+                class="mt-3 text-xs leading-snug text-error-300"
+              >
+                {#if isOfflineReader}
+                  Unable to play this {resolvedEnclosure.kind} while offline. Reconnect
+                  and try again, or use the download link when online.
+                {:else}
+                  Unable to load this {resolvedEnclosure.kind}. Check your
+                  connection and try again, or use the download link.
+                {/if}
+              </p>
+            {/if}
           </section>
         {/if}
 
