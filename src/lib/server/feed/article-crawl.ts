@@ -3,7 +3,7 @@ import {
   MIN_EXTRACTED_ARTICLE_TEXT_LENGTH,
 } from '#lib/constants/article-extraction.ts';
 import {
-  hasPreferenceModelAutoHide,
+  hasSuppressedAutoHide,
   isArticleEligibleForInteractiveAi,
 } from '#lib/server/ai/eligibility.ts';
 import {
@@ -1413,7 +1413,7 @@ export function applyArticleContentUpgrade(
                 !fresh.rejected &&
                 !fresh.thumbs_down &&
                 !hasExplicitHide(articleId, db) &&
-                (interactive || !hasPreferenceModelAutoHide(articleId, db)))),
+                !hasSuppressedAutoHide(articleId, db))),
           expectedContent:
             options.expectedCurrentContent !== undefined
               ? options.expectedCurrentContent

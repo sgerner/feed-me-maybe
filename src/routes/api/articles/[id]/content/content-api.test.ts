@@ -1881,4 +1881,162 @@ describe('POST /api/articles/[id]/content', () => {
     expect(afterArchive.archive_title).toBe('Archived Clean Title');
     expect(afterArchive.archive_url).toBe('https://archive.ph/clean-snap');
   });
+
+  it('skips interactive AI, stale-ready invalidation, and backfill for unsaved filter_rule auto-hides while keeping saved filter_rule bookmarks eligible', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { fetchPublisherArticle } = await import('#lib/server/archive.ts');
+    const { canAnalyzeExistingArticle } =
+      await import('#lib/server/ai/eligibility.ts');
+    const { enqueueAiBackfill } = await import('#lib/server/feed/job-queue.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'feed-fr',
+      'https://example.com/fr.xml',
+      'Filter Rule Feed',
+      now,
+      now,
+    );
+
+    // 1. Unanalyzed unsaved filter_rule auto-hidden article -> upgrades text, queues 0 AI jobs, stays excluded from backfill
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, read, hidden, saved, fetched_at, created_at, updated_at)
+       VALUES ('art-fr-unanalyzed', 'feed-fr', 'https://example.com/fr-1', 'Sponsored Unanalyzed', 'Short stub', '<p>Short stub</p>', 1, 1, 0, ?, ?, ?)`,
+    ).run(now, now, now);
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES ('ui-fr-1', 'art-fr-unanalyzed', 'hide', ?, '{"auto":true,"reason":"filter_rule","rule_type":"block","matched_rule":"Sponsored"}')`,
+    ).run(now);
+
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: 'Sponsored Unanalyzed',
+      content:
+        '<article><p>Substantive full body extracted for an unsaved filter_rule hidden article.</p></article>',
+      imageUrl: undefined,
+    });
+    const res1 = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-fr-unanalyzed' },
+    } as Parameters<typeof POST>[0]);
+    expect(res1.status).toBe(200);
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'art-fr-unanalyzed'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(0);
+    expect(
+      canAnalyzeExistingArticle('art-fr-unanalyzed', { interactive: true, db }),
+    ).toBe(false);
+    expect(
+      canAnalyzeExistingArticle('art-fr-unanalyzed', {
+        interactive: false,
+        db,
+      }),
+    ).toBe(false);
+
+    // 2. Already-ready unsaved filter_rule auto-hidden article -> upgrades text, keeps ready processed_at intact (not stale), queues 0 AI jobs
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, read, hidden, saved, fetched_at, created_at, updated_at)
+       VALUES ('art-fr-ready', 'feed-fr', 'https://example.com/fr-2', 'Sponsored Ready', 'Short stub', '<p>Short stub</p>', 1, 1, 0, ?, ?, ?)`,
+    ).run(now, now, now);
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES ('ui-fr-2', 'art-fr-ready', 'hide', ?, '{"auto":true,"reason":"filter_rule","rule_type":"block","matched_rule":"Sponsored"}')`,
+    ).run(now);
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, processed_at, created_at)
+       VALUES ('meta-fr-ready', 'art-fr-ready', 'Existing summary', 'ready', ?, ?)`,
+    ).run(now - 5000, now - 5000);
+
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: 'Sponsored Ready',
+      content:
+        '<article><p>Expanded publisher content for an already-ready unsaved filter_rule hidden article.</p></article>',
+      imageUrl: undefined,
+    });
+    const res2 = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-fr-ready' },
+    } as Parameters<typeof POST>[0]);
+    expect(res2.status).toBe(200);
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status, summary, processed_at FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('art-fr-ready'),
+    ).toEqual({
+      analysis_status: 'ready',
+      summary: 'Existing summary',
+      processed_at: now - 5000,
+    });
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'art-fr-ready'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(0);
+
+    enqueueAiBackfill({ now: now + 1000 });
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') IN ('art-fr-unanalyzed', 'art-fr-ready')",
+        )
+        .pluck()
+        .get(),
+    ).toBe(0);
+
+    // 3. Saved filter_rule auto-hidden bookmark -> marks ready metadata stale and queues interactive AI
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, read, hidden, saved, fetched_at, created_at, updated_at)
+       VALUES ('art-fr-saved', 'feed-fr', 'https://example.com/fr-3', 'Sponsored Saved', 'Short stub', '<p>Short stub</p>', 1, 1, 1, ?, ?, ?)`,
+    ).run(now, now, now);
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES ('ui-fr-3', 'art-fr-saved', 'hide', ?, '{"auto":true,"reason":"filter_rule","rule_type":"block","matched_rule":"Sponsored"}')`,
+    ).run(now);
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, processed_at, created_at)
+       VALUES ('meta-fr-saved', 'art-fr-saved', 'Old bookmark summary', 'ready', ?, ?)`,
+    ).run(now - 5000, now - 5000);
+
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: 'Sponsored Saved',
+      content:
+        '<article><p>Expanded publisher content for a saved filter_rule hidden bookmark.</p></article>',
+      imageUrl: undefined,
+    });
+    const res3 = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-fr-saved' },
+    } as Parameters<typeof POST>[0]);
+    expect(res3.status).toBe(200);
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status, summary, processed_at FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('art-fr-saved'),
+    ).toEqual({
+      analysis_status: 'ready',
+      summary: 'Old bookmark summary',
+      processed_at: null,
+    });
+    expect(
+      db
+        .prepare(
+          "SELECT status, json_extract(payload, '$.interactive') as interactive FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'art-fr-saved'",
+        )
+        .all(),
+    ).toEqual([{ status: 'queued', interactive: 1 }]);
+  });
 });

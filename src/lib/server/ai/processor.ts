@@ -5,7 +5,7 @@ import { getDb } from '#lib/server/db/index.ts';
 import { getAiConfigRevision } from './config-revision.ts';
 import {
   canAnalyzeExistingArticle,
-  hasPreferenceModelAutoHide,
+  hasSuppressedAutoHide,
   settlePendingAiMetadataAsSkipped,
 } from './eligibility.ts';
 import {
@@ -1058,7 +1058,7 @@ export async function processArticle(
           Boolean(options.interactive) ||
           !current.hidden ||
           Boolean(current.saved) ||
-          !hasPreferenceModelAutoHide(articleId, db);
+          !hasSuppressedAutoHide(articleId, db);
         if (
           !allowMidflightReadCommit ||
           !canAnalyzeExistingArticle(articleId, {
