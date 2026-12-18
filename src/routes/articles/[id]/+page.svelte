@@ -127,6 +127,7 @@
   import {
     computeActiveHeadingId,
     computeCollapsedOutlineScrollTop,
+    computeFootnotePopoverPosition,
     computeReturnTargetScrollTop,
     computeSpeechComfortBottomLimit,
     createReadingProgressCache,
@@ -135,6 +136,7 @@
     filterReaderOutlineHeadings,
     findReaderFragmentTarget,
     focusOutlineHeadingLink,
+    FOOTNOTE_POPOVER_SCROLL_DISMISS_PX,
     getReaderScrollBehavior,
     getUnmodifiedPrimaryClickTarget,
     hasNonCollapsedTextSelection,
@@ -143,6 +145,8 @@
     openClosedDetailsAncestors,
     pageReaderScrollContainer,
     READING_CHECKPOINT_DEBOUNCE_MS,
+    resolveClickTargetElement,
+    resolveFootnotePreview,
     resolveHeadingElements,
     scrollElementIntoContainer,
     scrollElementTo,
@@ -1292,6 +1296,17 @@
     bumpOutlineLockSettleTimer();
     syncActiveHeading(main);
 
+    if (footnotePopover) {
+      if (
+        Math.abs(main.scrollTop - footnotePopover.openedScrollTop) >=
+        FOOTNOTE_POPOVER_SCROLL_DISMISS_PX
+      ) {
+        closeFootnotePopover({ restoreFocus: false });
+      } else {
+        updateFootnotePopoverPosition();
+      }
+    }
+
     if (userScrolled && anchorReturn === null && isReaderMode && max > 0) {
       const currentRatio = Math.max(0, Math.min(1, main.scrollTop / max));
       if (
@@ -2127,6 +2142,8 @@
       outlineOpen = false;
       activeHeadingId = '';
       anchorReturn = null;
+      footnotePopover = null;
+      footnotePopoverStyle = '';
       clearProgrammaticScroll();
       clearOutlineHeadingLock();
       readerMoreOpen = false;
@@ -2933,6 +2950,11 @@
       },
       onEscape: (event) => {
         if (lightboxOpen) return false;
+        if (footnotePopover) {
+          event.preventDefault();
+          closeFootnotePopover({ restoreFocus: true });
+          return true;
+        }
         event.preventDefault();
         void returnToStream();
         return true;
@@ -4500,6 +4522,148 @@
     }
   }
 
+  type FootnotePopoverState = {
+    fragment: string;
+    targetId: string;
+    label: string;
+    html: string;
+    triggerEl: HTMLAnchorElement;
+    openedScrollTop: number;
+  };
+
+  let footnotePopover = $state<FootnotePopoverState | null>(null);
+  let footnotePopoverEl = $state<HTMLElement | null>(null);
+  let footnotePopoverMode = $state<'anchored' | 'docked'>('anchored');
+  let footnotePopoverPlacement = $state<'above' | 'below' | 'bottom'>('below');
+  let footnotePopoverStyle = $state('');
+
+  function updateFootnotePopoverPosition(): void {
+    if (!footnotePopover || typeof window === 'undefined') return;
+    const anchorRect = footnotePopover.triggerEl.getBoundingClientRect();
+    const popoverRect = footnotePopoverEl?.getBoundingClientRect();
+    const actionBar =
+      typeof document !== 'undefined'
+        ? document.querySelector<HTMLElement>('.reader-action-bar')
+        : null;
+    const actionBarRect = actionBar?.getBoundingClientRect();
+    const viewportWidth = window.innerWidth || 1024;
+    const viewportHeight = window.innerHeight || 768;
+    const bottomClearance =
+      actionBarRect && actionBarRect.height > 0
+        ? Math.max(84, Math.ceil(viewportHeight - actionBarRect.top + 12))
+        : 84;
+    const pos = computeFootnotePopoverPosition({
+      anchorRect,
+      popoverWidth: popoverRect?.width || 360,
+      popoverHeight: popoverRect?.height || 180,
+      viewportWidth,
+      viewportHeight,
+      bottomClearance,
+    });
+    footnotePopoverMode = pos.mode;
+    footnotePopoverPlacement = pos.placement;
+    const rules = [
+      `left: ${pos.left}px`,
+      `max-width: ${pos.maxWidth}px`,
+      `--footnote-popover-max-height: ${pos.maxHeight}px`,
+    ];
+    if (pos.mode === 'docked') {
+      rules.push(`right: ${pos.left}px`);
+      rules.push(`bottom: ${pos.bottom ?? 84}px`);
+    } else {
+      rules.push(`top: ${pos.top ?? 12}px`);
+    }
+    footnotePopoverStyle = rules.join('; ');
+  }
+
+  function openFootnotePopover(
+    preview: {
+      fragment: string;
+      targetId: string;
+      label: string;
+      html: string;
+    },
+    triggerEl: HTMLAnchorElement,
+  ): void {
+    const main = getMainScrollContainer();
+    footnotePopover = {
+      fragment: preview.fragment,
+      targetId: preview.targetId,
+      label: preview.label,
+      html: preview.html,
+      triggerEl,
+      openedScrollTop: main?.scrollTop ?? 0,
+    };
+    updateFootnotePopoverPosition();
+    void tick().then(() => {
+      if (!footnotePopover || footnotePopover.triggerEl !== triggerEl) return;
+      updateFootnotePopoverPosition();
+      footnotePopoverEl
+        ?.querySelector<HTMLButtonElement>('.reader-footnote-popover-close')
+        ?.focus({ preventScroll: true });
+    });
+  }
+
+  function closeFootnotePopover(
+    options: { restoreFocus?: boolean } = {},
+  ): void {
+    const current = footnotePopover;
+    if (!current) return;
+    footnotePopover = null;
+    footnotePopoverStyle = '';
+    if (options.restoreFocus && current.triggerEl.isConnected) {
+      current.triggerEl.focus({ preventScroll: true });
+    }
+  }
+
+  function jumpToFootnoteFromPopover(): void {
+    const current = footnotePopover;
+    if (!current) return;
+    closeFootnotePopover({ restoreFocus: false });
+    scrollToReaderAnchor(current.fragment, {
+      recordReturn: true,
+      triggerEl: current.triggerEl,
+    });
+  }
+
+  $effect(() => {
+    if ((!isReaderMode || lightboxOpen) && footnotePopover) {
+      closeFootnotePopover({ restoreFocus: false });
+    }
+  });
+
+  $effect(() => {
+    const active = footnotePopover;
+    if (!active || typeof document === 'undefined') return;
+
+    const onDocumentClick = (event: MouseEvent) => {
+      const target = resolveClickTargetElement(event.target);
+      if (!target) return;
+      if (footnotePopoverEl?.contains(target)) return;
+      if (active.triggerEl.contains(target)) return;
+      closeFootnotePopover({ restoreFocus: false });
+    };
+
+    const onDocumentKeydown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      event.preventDefault();
+      closeFootnotePopover({ restoreFocus: true });
+    };
+
+    const onWindowResize = () => {
+      updateFootnotePopoverPosition();
+    };
+
+    document.addEventListener('click', onDocumentClick);
+    document.addEventListener('keydown', onDocumentKeydown);
+    window.addEventListener('resize', onWindowResize);
+    return () => {
+      document.removeEventListener('click', onDocumentClick);
+      document.removeEventListener('keydown', onDocumentKeydown);
+      window.removeEventListener('resize', onWindowResize);
+    };
+  });
+
   async function jumpToReaderOutline(): Promise<void> {
     const originHeadingId = activeHeadingId;
     closeReaderMore({ focusSummary: false });
@@ -4678,6 +4842,26 @@
 
         event.preventDefault();
         if (!fragment) return;
+
+        if (footnotePopover?.triggerEl === anchor) {
+          closeFootnotePopover({ restoreFocus: true });
+          return;
+        }
+
+        const footnotePreview = resolveFootnotePreview(
+          container,
+          anchor,
+          fragment,
+        );
+        if (footnotePreview) {
+          openFootnotePopover(footnotePreview, anchor);
+          return;
+        }
+
+        if (footnotePopover) {
+          closeFootnotePopover({ restoreFocus: false });
+        }
+
         scrollToReaderAnchor(fragment, {
           recordReturn: true,
           triggerEl: anchor,
@@ -7885,6 +8069,83 @@
         class="h-full bg-gradient-to-r from-primary-400 via-secondary-400 to-primary-400 transition-[width] duration-150"
         style="width: {readingProgress}%;"
       ></div>
+    </div>
+  {/if}
+
+  {#if isReaderMode && footnotePopover && !lightboxOpen}
+    <div
+      bind:this={footnotePopoverEl}
+      class="reader-footnote-popover"
+      class:reader-footnote-popover-docked={footnotePopoverMode === 'docked'}
+      data-footnote-popover
+      data-footnote-placement={footnotePopoverPlacement}
+      data-no-reader-swipe
+      role="dialog"
+      aria-modal="false"
+      aria-label={footnotePopover.label}
+      style={footnotePopoverStyle}
+      in:fly={{
+        y: footnotePopoverPlacement === 'above' ? 6 : -6,
+        duration: 150,
+      }}
+      out:fade={{ duration: 110 }}
+    >
+      <div class="reader-footnote-popover-header">
+        <span class="reader-footnote-popover-title">
+          {footnotePopover.label}
+        </span>
+        <button
+          type="button"
+          class="reader-footnote-popover-close"
+          onclick={() => closeFootnotePopover({ restoreFocus: true })}
+          aria-label="Close footnote preview"
+          title="Close"
+        >
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            width="14"
+            height="14"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2.25"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M18 6 6 18" />
+            <path d="m6 6 12 12" />
+          </svg>
+        </button>
+      </div>
+      <div class="reader-footnote-popover-body prose-glass">
+        <!-- eslint-disable-next-line svelte/no-at-html-tags -->
+        {@html footnotePopover.html}
+      </div>
+      <div class="reader-footnote-popover-footer">
+        <button
+          type="button"
+          class="reader-footnote-popover-jump"
+          data-footnote-jump
+          onclick={jumpToFootnoteFromPopover}
+        >
+          <span>Jump to footnote</span>
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            width="14"
+            height="14"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2.25"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="m6 9 6 6 6-6" />
+          </svg>
+        </button>
+      </div>
     </div>
   {/if}
 
