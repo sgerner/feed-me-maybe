@@ -3829,4 +3829,99 @@ describe('/api/offline/articles', () => {
     expect(postArt2?.language).toBeNull();
     expect(postArt2?.feed_language).toBe('ar-EG');
   });
+
+  it('returns enclosure_url, enclosure_type, enclosure_kind, and enclosure_length on both GET and POST', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { GET, POST } = await import('./+server.ts');
+    const db = getDb();
+    const now = Date.now();
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, created_at, updated_at)
+       VALUES ('feed-off-enc', 'https://podcast.example/feed.xml', 'Podcast Feed', ?, ?)`,
+    ).run(now, now);
+    db.prepare(
+      `INSERT INTO articles (
+         id, feed_id, url, title, summary, content,
+         enclosure_url, enclosure_type, enclosure_kind, enclosure_length,
+         saved, saved_at, fetched_at, created_at, updated_at
+       )
+       VALUES (
+         'art-off-enc-audio', 'feed-off-enc', 'https://podcast.example/ep1', 'Episode 1', '', '',
+         'https://cdn.podcast.example/ep1.mp3', 'audio/mpeg', 'audio', 15728640,
+         1, ?, ?, ?, ?
+       )`,
+    ).run(now, now, now, now);
+    db.prepare(
+      `INSERT INTO articles (
+         id, feed_id, url, title, summary, content,
+         enclosure_url, enclosure_type, enclosure_kind, enclosure_length,
+         saved, saved_at, fetched_at, created_at, updated_at
+       )
+       VALUES (
+         'art-off-enc-video', 'feed-off-enc', 'https://podcast.example/ep2', 'Episode 2', 'Video notes', '<p>Video notes</p>',
+         'https://cdn.podcast.example/ep2.mp4', 'video/mp4', 'video', 41943040,
+         0, NULL, ?, ?, ?
+       )`,
+    ).run(now - 1000, now - 1000, now - 1000);
+
+    const getRes = await GET({
+      locals: { sessionId: 'sess-off-enc' },
+      request: new Request('http://localhost/api/offline/articles'),
+      url: new URL('http://localhost/api/offline/articles'),
+    } as never);
+    expect(getRes.status).toBe(200);
+    const getBody = (await getRes.json()) as {
+      articles: OfflineArticle[];
+      savedArticles?: OfflineArticle[];
+    };
+    const combinedGet = [
+      ...(getBody.articles ?? []),
+      ...(getBody.savedArticles ?? []),
+    ];
+    expect(combinedGet.find((a) => a.id === 'art-off-enc-audio')).toMatchObject(
+      {
+        enclosure_url: 'https://cdn.podcast.example/ep1.mp3',
+        enclosure_type: 'audio/mpeg',
+        enclosure_kind: 'audio',
+        enclosure_length: 15728640,
+      },
+    );
+    expect(combinedGet.find((a) => a.id === 'art-off-enc-video')).toMatchObject(
+      {
+        enclosure_url: 'https://cdn.podcast.example/ep2.mp4',
+        enclosure_type: 'video/mp4',
+        enclosure_kind: 'video',
+        enclosure_length: 41943040,
+      },
+    );
+
+    const postRes = await POST({
+      locals: { sessionId: 'sess-off-enc' },
+      request: new Request('http://localhost/api/offline/articles', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ids: ['art-off-enc-audio', 'art-off-enc-video'],
+        }),
+      }),
+    } as never);
+    expect(postRes.status).toBe(200);
+    const postBody = (await postRes.json()) as { articles: OfflineArticle[] };
+    expect(
+      postBody.articles.find((a) => a.id === 'art-off-enc-audio'),
+    ).toMatchObject({
+      enclosure_url: 'https://cdn.podcast.example/ep1.mp3',
+      enclosure_type: 'audio/mpeg',
+      enclosure_kind: 'audio',
+      enclosure_length: 15728640,
+    });
+    expect(
+      postBody.articles.find((a) => a.id === 'art-off-enc-video'),
+    ).toMatchObject({
+      enclosure_url: 'https://cdn.podcast.example/ep2.mp4',
+      enclosure_type: 'video/mp4',
+      enclosure_kind: 'video',
+      enclosure_length: 41943040,
+    });
+  });
 });

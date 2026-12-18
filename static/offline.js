@@ -1,4 +1,16 @@
 (function () {
+  const READING_CHECKPOINT = 'reading_checkpoint';
+  const HIDE_ON_OPEN = 'hide_on_open';
+  const DATA_ARTICLE_ID = 'data-article-id';
+  const PREFERENCE_MODEL = 'preference_model';
+  const MANUAL_HIDE = 'manual_hide';
+  const DATA_DIGEST_SECTION = 'data-digest-section';
+  const REJECTED = 'rejected';
+  const ARIA_LABEL = 'aria-label';
+  const THUMBS_DOWN = 'thumbs_down';
+  const DATA_ACTION = 'data-action';
+  const THUMBS_UP = 'thumbs_up';
+
   /** @typedef {import('../src/lib/offline/types.ts').CachedArticle} CachedArticle */
   /** @typedef {import('../src/lib/offline/types.ts').CachedDigest} CachedDigest */
   /** @typedef {import('../src/lib/offline/types.ts').OfflineHideReason} OfflineHideReason */
@@ -320,7 +332,7 @@
     let current = target || null;
     while (current && current !== stopAt) {
       if (current instanceof HTMLElement) {
-        const action = current.getAttribute('data-action');
+        const action = current.getAttribute(DATA_ACTION);
         if (action) return action;
       }
       current = current.parentNode;
@@ -700,7 +712,7 @@
       articleId: mutation.articleId,
       type: mutation.type,
       queuedAt: mutation.queuedAt,
-      ...(mutation.type === 'reading_checkpoint' && mutation.checkpoint
+      ...(mutation.type === READING_CHECKPOINT && mutation.checkpoint
         ? {
             ratio: mutation.checkpoint.ratio,
             headingId: mutation.checkpoint.headingId,
@@ -1161,7 +1173,7 @@
                             ? mut.hideOnOpen
                             : activeHideOnOpen,
                       }
-                    : mut.type === 'reading_checkpoint'
+                    : mut.type === READING_CHECKPOINT
                       ? {
                           checkpoint: mut.checkpoint,
                           timestamp: mut.queuedAt,
@@ -1376,7 +1388,7 @@
                       };
                     }
                     if (
-                      item.type === 'reading_checkpoint' &&
+                      item.type === READING_CHECKPOINT &&
                       item.state === 'blocked' &&
                       item.blockedStatus === 400 &&
                       !item.recoveredCheckpoint400 &&
@@ -2782,21 +2794,21 @@
 
   /** @type {Record<string, ReadonlyArray<string> | undefined>} */
   const TAG_SAFE_ATTRS = {
-    A: ['aria-label'],
+    A: [ARIA_LABEL],
     COL: ['span', 'width'],
     COLGROUP: ['span', 'width'],
     DETAILS: ['open'],
     IMG: ['sizes', 'alt', 'width', 'height', 'loading', 'decoding'],
     LI: ['value'],
     OL: ['start', 'reversed', 'type'],
-    PRE: ['tabindex', 'role', 'aria-label'],
+    PRE: ['tabindex', 'role', ARIA_LABEL],
     SOURCE: ['sizes', 'media', 'type'],
     TABLE: [
       'border',
       'cellpadding',
       'cellspacing',
       'summary',
-      'aria-label',
+      ARIA_LABEL,
       'aria-describedby',
     ],
     TD: ['colspan', 'rowspan'],
@@ -3401,12 +3413,9 @@
       const hrefVal = (container.getAttribute('href') || '').trim();
       const childImg = container.querySelector('img');
       if (childImg && hrefVal && !(container.textContent || '').trim()) {
-        if (!container.hasAttribute('aria-label')) {
+        if (!container.hasAttribute(ARIA_LABEL)) {
           const alt = (childImg.getAttribute('alt') || '').trim();
-          container.setAttribute(
-            'aria-label',
-            alt || hrefVal || 'Linked image',
-          );
+          container.setAttribute(ARIA_LABEL, alt || hrefVal || 'Linked image');
         }
         if (!hrefVal.startsWith('#') && !/^(?:mailto|tel):/i.test(hrefVal)) {
           container.setAttribute('data-image-link', 'true');
@@ -3417,15 +3426,66 @@
   }
 
   /**
+   * @param {CachedArticle} article
+   * @returns {HTMLElement | null}
+   */
+  function createOfflineEnclosureNotice(article) {
+    const url = resolveSafeHttpHref(article.enclosure_url);
+    if (!url) return null;
+    const t = (article.enclosure_type || '').trim();
+    const k = (article.enclosure_kind || '').trim();
+    const p = new URL(url).pathname;
+    const rawKind =
+      /^(audio|video)\//i.exec(t)?.[1] ||
+      (!t || /^(?:application|binary)\/octet-stream(?:\s*;|$)/i.test(t)
+        ? /^(?:audio|video)$/i.test(k)
+          ? k
+          : /\.(?:mp3|m4a|ogg|oga|opus|wav|aac|flac|weba)$/i.test(p)
+            ? 'audio'
+            : /\.(?:mp4|webm|mov|m4v|ogv)$/i.test(p)
+              ? 'video'
+              : ''
+        : '');
+    if (!rawKind) return null;
+    const label = `Attached ${rawKind.toLowerCase()}`;
+    const box = createEl('section');
+    box.className = 'offline-enclosure';
+    box.setAttribute(ARIA_LABEL, label);
+    const link = createEl('a');
+    link.href = url;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.textContent = 'Download';
+    box.append(`${label} requires a connection. `);
+    const bytes = article.enclosure_length;
+    if (typeof bytes === 'number' && Number.isSafeInteger(bytes) && bytes > 0) {
+      const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+      let value = bytes;
+      let unit = 0;
+      while (value >= 1024 && unit < units.length - 1) {
+        value /= 1024;
+        unit++;
+      }
+      const size = value >= 100 ? Math.round(value) : Number(value.toFixed(1));
+      box.append(`${size} ${units[unit]} · `);
+    }
+    box.append(link);
+    return box;
+  }
+
+  /**
    * @param {HTMLElement} container
    * @param {string | null | undefined} rawHtml
    * @param {string | null | undefined} [baseUrl]
+   * @param {boolean} [allowEmpty]
    */
-  function renderRichBody(container, rawHtml, baseUrl) {
+  function renderRichBody(container, rawHtml, baseUrl, allowEmpty) {
     container.replaceChildren();
     let source = String(rawHtml || '').trim();
     if (!source) {
-      container.textContent = 'This article has no cached text.';
+      if (!allowEmpty) {
+        container.textContent = 'This article has no cached text.';
+      }
       return;
     }
     let isHtmlPayload = looksLikeOfflineRawHtml(source);
@@ -3499,16 +3559,16 @@
     if (type === 'open') return 'open';
     if (type === 'read' || type === 'unread') return 'read';
     if (type === 'save' || type === 'unsave') return 'save';
-    if (type === 'reading_checkpoint') return 'reading_checkpoint';
+    if (type === READING_CHECKPOINT) return READING_CHECKPOINT;
     if (
       type === 'hide' ||
       type === 'unhide' ||
       type === 'restore' ||
-      type === 'thumbs_down'
+      type === THUMBS_DOWN
     ) {
       return 'hide';
     }
-    return 'thumbs_up';
+    return THUMBS_UP;
   }
 
   /**
@@ -3530,7 +3590,7 @@
         incoming === 'hide' ||
         incoming === 'unhide' ||
         incoming === 'restore' ||
-        incoming === 'thumbs_down'
+        incoming === THUMBS_DOWN
       );
     }
     if (incoming === 'boost') {
@@ -3538,7 +3598,7 @@
         prior === 'hide' ||
         prior === 'unhide' ||
         prior === 'restore' ||
-        prior === 'thumbs_down'
+        prior === THUMBS_DOWN
       );
     }
     if (prior === 'boost') {
@@ -3546,14 +3606,14 @@
         incoming === 'hide' ||
         incoming === 'unhide' ||
         incoming === 'restore' ||
-        incoming === 'thumbs_down'
+        incoming === THUMBS_DOWN
       );
     }
-    if (incoming === 'thumbs_down') {
-      return prior === 'thumbs_up' || prior === 'unthumbs_up';
+    if (incoming === THUMBS_DOWN) {
+      return prior === THUMBS_UP || prior === 'unthumbs_up';
     }
-    if (incoming === 'thumbs_up') {
-      return prior === 'thumbs_down';
+    if (incoming === THUMBS_UP) {
+      return prior === THUMBS_DOWN;
     }
     return false;
   }
@@ -3575,12 +3635,10 @@
       }
       if (!article.hidden) return true;
       return (
-        Boolean(
-          article.hide_on_open || article.hide_reason === 'hide_on_open',
-        ) &&
-        article.hide_reason !== 'manual_hide' &&
-        article.hide_reason !== 'preference_model' &&
-        article.hide_reason !== 'rejected'
+        Boolean(article.hide_on_open || article.hide_reason === HIDE_ON_OPEN) &&
+        article.hide_reason !== MANUAL_HIDE &&
+        article.hide_reason !== PREFERENCE_MODEL &&
+        article.hide_reason !== REJECTED
       );
     };
 
@@ -3591,15 +3649,15 @@
         article.cleared_at == null &&
         !article.thumbs_down &&
         !article.rejected &&
-        article.hide_reason !== 'manual_hide' &&
-        article.hide_reason !== 'preference_model';
+        article.hide_reason !== MANUAL_HIDE &&
+        article.hide_reason !== PREFERENCE_MODEL;
       article.read = true;
       article.read_at = article.read_at || Date.now();
       article.history_cached = true;
       if (canAutoHide) {
         article.hidden = true;
         article.hide_on_open = true;
-        article.hide_reason = 'hide_on_open';
+        article.hide_reason = HIDE_ON_OPEN;
       }
     } else if (type === 'read') {
       article.read = true;
@@ -3610,7 +3668,7 @@
       article.read_at = null;
       article.history_cached = false;
       if (
-        (article.hide_on_open || article.hide_reason === 'hide_on_open') &&
+        (article.hide_on_open || article.hide_reason === HIDE_ON_OPEN) &&
         !article.thumbs_down &&
         !article.rejected &&
         article.cleared_at == null
@@ -3631,7 +3689,7 @@
       article.hide_on_open = false;
       article.history_cached = false;
       article.hide_reason =
-        article.thumbs_down || article.rejected ? 'rejected' : 'manual_hide';
+        article.thumbs_down || article.rejected ? REJECTED : MANUAL_HIDE;
     } else if (type === 'unhide' || type === 'restore') {
       article.hidden = false;
       article.thumbs_down = false;
@@ -3641,7 +3699,7 @@
       if (!article.saved && isHistoryEligible()) {
         article.history_cached = true;
       }
-    } else if (type === 'thumbs_up') {
+    } else if (type === THUMBS_UP) {
       const wasRejected = Boolean(article.thumbs_down || article.rejected);
       if (wasRejected) {
         article.boosted = false;
@@ -3652,8 +3710,8 @@
       if (wasRejected) {
         article.hidden = false;
         article.hide_reason = null;
-      } else if (article.hide_reason === 'rejected') {
-        article.hide_reason = article.hidden ? 'manual_hide' : null;
+      } else if (article.hide_reason === REJECTED) {
+        article.hide_reason = article.hidden ? MANUAL_HIDE : null;
       }
       if (!article.saved && isHistoryEligible()) {
         article.history_cached = true;
@@ -3672,7 +3730,7 @@
       if (!article.saved && isHistoryEligible()) {
         article.history_cached = true;
       }
-    } else if (type === 'thumbs_down') {
+    } else if (type === THUMBS_DOWN) {
       article.thumbs_down = true;
       article.rejected = true;
       article.thumbs_up = false;
@@ -3680,8 +3738,8 @@
       article.hidden = true;
       article.hide_on_open = false;
       article.history_cached = false;
-      article.hide_reason = 'rejected';
-    } else if (type === 'reading_checkpoint') {
+      article.hide_reason = REJECTED;
+    } else if (type === READING_CHECKPOINT) {
       const checkpoint = options && options.checkpoint;
       if (!checkpoint) return;
       const incomingUpdatedAt =
@@ -3819,8 +3877,8 @@
                   if (item.articleId !== article.id) continue;
                   if (
                     (type === 'read' && item.type === 'open') ||
-                    (type === 'thumbs_up' && item.type === 'boost') ||
-                    (type === 'hide' && item.type === 'thumbs_down') ||
+                    (type === THUMBS_UP && item.type === 'boost') ||
+                    (type === 'hide' && item.type === THUMBS_DOWN) ||
                     ((type === 'restore' || type === 'unhide') &&
                       item.type === 'boost')
                   ) {
@@ -3902,8 +3960,7 @@
                 let previousAuthBlocked;
                 let hasNewerHideGroup = false;
                 let hasNewerThumbsUpGroup = false;
-                let clearedRejection =
-                  type === 'thumbs_up' && wasArticleRejected;
+                let clearedRejection = type === THUMBS_UP && wasArticleRejected;
                 let cancelledOpen = false;
                 /** @type {number[]} */
                 const rewrittenIndices = [];
@@ -3934,7 +3991,7 @@
                   }
                   if (
                     type === 'unthumbs_up' &&
-                    item.type === 'thumbs_up' &&
+                    item.type === THUMBS_UP &&
                     !item.clearedRejection
                   ) {
                     if (
@@ -3950,7 +4007,7 @@
                   if (
                     type === 'unthumbs_up' &&
                     (item.type === 'boost' ||
-                      (item.type === 'thumbs_up' && item.clearedRejection))
+                      (item.type === THUMBS_UP && item.clearedRejection))
                   ) {
                     if (
                       !previousAuthBlocked &&
@@ -3976,7 +4033,7 @@
                   }
                   if (
                     (type === 'restore' || type === 'unhide') &&
-                    item.type === 'thumbs_down'
+                    item.type === THUMBS_DOWN
                   ) {
                     if (
                       !previousAuthBlocked &&
@@ -4041,7 +4098,7 @@
                     ) {
                       previousAuthBlocked = item;
                     }
-                    if (type === 'thumbs_up' && item.type === 'thumbs_down') {
+                    if (type === THUMBS_UP && item.type === THUMBS_DOWN) {
                       clearedRejection = true;
                     }
                     if (type === 'unread' && item.type === 'open') {
@@ -4088,10 +4145,10 @@
                   typeof options?.hideOnOpen === 'boolean'
                     ? { hideOnOpen: options.hideOnOpen }
                     : {}),
-                  ...(type === 'reading_checkpoint' && options?.checkpoint
+                  ...(type === READING_CHECKPOINT && options?.checkpoint
                     ? { checkpoint: options.checkpoint }
                     : {}),
-                  ...(type === 'thumbs_up' && clearedRejection
+                  ...(type === THUMBS_UP && clearedRejection
                     ? { clearedRejection: true }
                     : {}),
                   ...(type === 'unread' && cancelledOpen
@@ -4158,10 +4215,10 @@
    */
   function isValidOfflineHideReason(value) {
     return (
-      value === 'preference_model' ||
-      value === 'manual_hide' ||
-      value === 'rejected' ||
-      value === 'hide_on_open'
+      value === PREFERENCE_MODEL ||
+      value === MANUAL_HIDE ||
+      value === REJECTED ||
+      value === HIDE_ON_OPEN
     );
   }
 
@@ -4180,15 +4237,15 @@
       return null;
     }
     if (article.thumbs_down || article.rejected) {
-      return 'rejected';
+      return REJECTED;
     }
     if (isValidOfflineHideReason(article.hide_reason)) {
       return article.hide_reason;
     }
     if (article.hide_on_open) {
-      return 'hide_on_open';
+      return HIDE_ON_OPEN;
     }
-    return 'manual_hide';
+    return MANUAL_HIDE;
   }
 
   /**
@@ -4221,7 +4278,7 @@
     bar.className = 'actions';
     bar.setAttribute('role', 'group');
     bar.setAttribute(
-      'aria-label',
+      ARIA_LABEL,
       `Offline actions for ${article.title || 'story'}`,
     );
 
@@ -4229,15 +4286,15 @@
 
     const readBtn = createEl('button');
     readBtn.type = 'button';
-    readBtn.setAttribute('data-action', 'read');
+    readBtn.setAttribute(DATA_ACTION, 'read');
 
     const saveBtn = createEl('button');
     saveBtn.type = 'button';
-    saveBtn.setAttribute('data-action', 'save');
+    saveBtn.setAttribute(DATA_ACTION, 'save');
 
     const hideBtn = createEl('button');
     hideBtn.type = 'button';
-    hideBtn.setAttribute('data-action', 'hide');
+    hideBtn.setAttribute(DATA_ACTION, 'hide');
 
     const actionButtons = [readBtn, saveBtn, hideBtn];
 
@@ -4254,7 +4311,7 @@
       const hideReason = resolveOfflineHideReason(article);
       return (
         hideReason !== null &&
-        (path === '/recovery' || hideReason !== 'hide_on_open')
+        (path === '/recovery' || hideReason !== HIDE_ON_OPEN)
       );
     };
 
@@ -4514,7 +4571,7 @@
     const focusedCard =
       previousIndex >= 0 ? previousCards[previousIndex] : null;
     const focusedArticleId = focusedCard
-      ? focusedCard.getAttribute('data-article-id')
+      ? focusedCard.getAttribute(DATA_ARTICLE_ID)
       : null;
     const focusedAction = active ? findActionName(active, results) : null;
 
@@ -4536,7 +4593,7 @@
     const renderedCards = [];
     for (const article of visibleArticles) {
       const card = createEl('article');
-      card.setAttribute('data-article-id', article.id);
+      card.setAttribute(DATA_ARTICLE_ID, article.id);
       const title = createEl('h2');
       title.append(makeArticleLink(article));
       card.append(title);
@@ -4561,7 +4618,7 @@
       moreWrap.className = 'actions';
       showMoreBtn = createEl('button');
       showMoreBtn.type = 'button';
-      showMoreBtn.setAttribute('data-action', 'show-more');
+      showMoreBtn.setAttribute(DATA_ACTION, 'show-more');
       showMoreBtn.textContent = `Show more (${remainingCount} remaining)`;
       showMoreBtn.addEventListener('click', () => {
         articleListVisibleLimit += OFFLINE_RESULTS_PAGE_SIZE;
@@ -4588,14 +4645,14 @@
       const keptCard = findByAttribute(
         results,
         'article',
-        'data-article-id',
+        DATA_ARTICLE_ID,
         focusedArticleId,
       );
       if (keptCard) {
         const matchingButton = findByAttribute(
           keptCard,
           'button',
-          'data-action',
+          DATA_ACTION,
           focusedAction,
         );
         guard.restore([matchingButton, keptCard.querySelector('a'), heading]);
@@ -5993,7 +6050,7 @@
     );
     const nav = createEl('nav');
     nav.className = 'offline-outline';
-    nav.setAttribute('aria-label', 'Table of contents');
+    nav.setAttribute(ARIA_LABEL, 'Table of contents');
     nav.setAttribute('data-offline-outline', 'true');
 
     const toggleBtn = createEl('button');
@@ -6387,7 +6444,7 @@
     created.tabIndex = -1;
     created.setAttribute('role', 'dialog');
     created.setAttribute('aria-modal', 'true');
-    created.setAttribute('aria-label', 'Article image viewer');
+    created.setAttribute(ARIA_LABEL, 'Article image viewer');
     created.hidden = true;
     const host = document.querySelector('main') || document.body;
     if (host) host.append(created);
@@ -6475,7 +6532,7 @@
     const closeBtn = createEl('button');
     closeBtn.type = 'button';
     closeBtn.className = 'image-preview-close';
-    closeBtn.setAttribute('aria-label', 'Close image viewer');
+    closeBtn.setAttribute(ARIA_LABEL, 'Close image viewer');
     closeBtn.textContent = '×';
     closeBtn.addEventListener('click', () => {
       closeOfflineImagePreview(true);
@@ -6697,7 +6754,13 @@
     if (resolvedArticleLang) {
       body.setAttribute('lang', resolvedArticleLang);
     }
-    renderRichBody(body, article.content || article.summary, readerBaseUrl);
+    const enclosureNotice = createOfflineEnclosureNotice(article);
+    renderRichBody(
+      body,
+      article.content || article.summary,
+      readerBaseUrl,
+      Boolean(enclosureNotice),
+    );
     appendOfflineImageTitleCaptions(body);
 
     const outlineHeadings = extractOfflineOutlineHeadings(body, article.title);
@@ -7101,7 +7164,7 @@
       ttsBar = createEl('div');
       ttsBar.className = 'offline-tts-controls';
       ttsBar.setAttribute('role', 'group');
-      ttsBar.setAttribute('aria-label', 'Read aloud controls');
+      ttsBar.setAttribute(ARIA_LABEL, 'Read aloud controls');
       ttsBar.setAttribute('data-offline-tts-controls', 'true');
 
       toggleSpeechBtn = createEl('button');
@@ -7391,7 +7454,7 @@
         headingText: payload.headingText,
         updatedAt: Date.now(),
       };
-      void queueOfflineAction(database, scope, article, 'reading_checkpoint', {
+      void queueOfflineAction(database, scope, article, READING_CHECKPOINT, {
         checkpoint,
       }).catch(() => undefined);
     };
@@ -7638,15 +7701,13 @@
     if (outlineControl) {
       results.append(outlineControl.nav);
     }
-    if (heroContainer) {
-      results.append(heroContainer, body, actionBar);
-    } else {
-      results.append(body, actionBar);
-    }
+    if (heroContainer) results.append(heroContainer);
+    if (enclosureNotice) results.append(enclosureNotice);
+    results.append(body, actionBar);
     const matchingButton = findByAttribute(
       actionBar,
       'button',
-      'data-action',
+      DATA_ACTION,
       focusedAction,
     );
     guard.restore([matchingButton, heading]);
@@ -7799,7 +7860,7 @@
     'saved',
     'read',
     'hidden',
-    'rejected',
+    REJECTED,
   ]);
 
   /**
@@ -7838,10 +7899,10 @@
   /** @type {ReadonlyArray<{ value: RecoveryReasonFilter, label: string }>} */
   const RECOVERY_REASON_OPTIONS = [
     { value: 'actionable', label: 'Actionable' },
-    { value: 'preference_model', label: 'Auto-hidden' },
-    { value: 'manual_hide', label: 'Manual' },
-    { value: 'rejected', label: 'Rejected' },
-    { value: 'hide_on_open', label: 'Hidden on open' },
+    { value: PREFERENCE_MODEL, label: 'Auto-hidden' },
+    { value: MANUAL_HIDE, label: 'Manual' },
+    { value: REJECTED, label: 'Rejected' },
+    { value: HIDE_ON_OPEN, label: 'Hidden on open' },
     { value: 'all', label: 'All' },
   ];
 
@@ -9501,10 +9562,10 @@
       isRead &&
       article.cleared_at == null &&
       (Boolean(article.hide_on_open || article.hidden_by_open) ||
-        article.hide_reason === 'hide_on_open') &&
-      article.hide_reason !== 'manual_hide' &&
-      article.hide_reason !== 'preference_model' &&
-      article.hide_reason !== 'rejected' &&
+        article.hide_reason === HIDE_ON_OPEN) &&
+      article.hide_reason !== MANUAL_HIDE &&
+      article.hide_reason !== PREFERENCE_MODEL &&
+      article.hide_reason !== REJECTED &&
       !isRejected;
 
     if (article.cleared_at != null && !isSaved) {
@@ -9846,7 +9907,7 @@
    */
   function matchesActiveRecoveryReason(reason, filter) {
     if (filter === 'all') return true;
-    if (filter === 'actionable') return reason !== 'hide_on_open';
+    if (filter === 'actionable') return reason !== HIDE_ON_OPEN;
     return reason === filter;
   }
 
@@ -9861,7 +9922,7 @@
         rejected: article.rejected,
         thumbs_down: article.thumbsDown,
         hide_reason: article.hideReason,
-      }) ?? 'manual_hide'
+      }) ?? MANUAL_HIDE
     );
   }
 
@@ -9870,9 +9931,9 @@
    * @returns {string}
    */
   function recoveryReasonLabel(reason) {
-    if (reason === 'preference_model') return 'Auto-hidden';
-    if (reason === 'rejected') return 'Rejected';
-    if (reason === 'hide_on_open') return 'Hidden on open';
+    if (reason === PREFERENCE_MODEL) return 'Auto-hidden';
+    if (reason === REJECTED) return 'Rejected';
+    if (reason === HIDE_ON_OPEN) return 'Hidden on open';
     return 'Manual';
   }
 
@@ -9927,8 +9988,8 @@
       if (rawKind === 'hidden') {
         kind = 'hidden';
         reason = 'all';
-      } else if (rawKind === 'rejected') {
-        reason = 'rejected';
+      } else if (rawKind === REJECTED) {
+        reason = REJECTED;
       } else if (rawKind === 'all') {
         reason = 'all';
       }
@@ -10071,8 +10132,7 @@
         const rejected = Boolean(item.thumbs_down || item.rejected);
         /** @type {OfflineHideReason} */
         const hideReason =
-          resolveOfflineHideReason(item) ??
-          (rejected ? 'rejected' : 'manual_hide');
+          resolveOfflineHideReason(item) ?? (rejected ? REJECTED : MANUAL_HIDE);
         const feedMeta = item.feed_id
           ? feedMetaById.get(item.feed_id)
           : undefined;
@@ -10226,7 +10286,7 @@
       const reason = effectiveRecoveryHideReason(item);
       reasonCounts[reason] += 1;
       reasonCounts.all += 1;
-      if (reason !== 'hide_on_open') reasonCounts.actionable += 1;
+      if (reason !== HIDE_ON_OPEN) reasonCounts.actionable += 1;
     }
 
     const filteredArticles = feedAndQueryMatched.filter((item) =>
@@ -10352,10 +10412,10 @@
       ? previousCards.find((card) => isNodeWithin(card, active)) || null
       : null;
     const focusedArticleId = focusedCard
-      ? focusedCard.getAttribute('data-article-id')
+      ? focusedCard.getAttribute(DATA_ARTICLE_ID)
       : null;
     const focusedSection = focusedCard
-      ? focusedCard.getAttribute('data-digest-section')
+      ? focusedCard.getAttribute(DATA_DIGEST_SECTION)
       : null;
     const focusedAction = active ? findActionName(active, results) : null;
 
@@ -10477,8 +10537,8 @@
     ) => {
       const li = createEl('li');
       const card = createEl('article');
-      card.setAttribute('data-article-id', record.id);
-      card.setAttribute('data-digest-section', sectionKey);
+      card.setAttribute(DATA_ARTICLE_ID, record.id);
+      card.setAttribute(DATA_DIGEST_SECTION, sectionKey);
 
       const titleEl = createEl('h3');
       titleEl.append(makeArticleLink(record));
@@ -10492,7 +10552,7 @@
       if (record.rejected || record.thumbs_down) metaParts.push('Rejected');
       else if (
         record.hidden &&
-        resolveOfflineHideReason(record) !== 'hide_on_open'
+        resolveOfflineHideReason(record) !== HIDE_ON_OPEN
       ) {
         metaParts.push('Hidden');
       }
@@ -10576,7 +10636,7 @@
 
       const section = createEl('section');
       section.className = 'digest-section';
-      section.setAttribute('data-digest-section', sectionKey);
+      section.setAttribute(DATA_DIGEST_SECTION, sectionKey);
       const h2 = createEl('h2');
       h2.textContent = sectionTitle;
       const list = createEl('ul');
@@ -10600,7 +10660,7 @@
     if (takeaways.length > 0) {
       const takeawaySection = createEl('section');
       takeawaySection.className = 'digest-section';
-      takeawaySection.setAttribute('data-digest-section', 'takeaways');
+      takeawaySection.setAttribute(DATA_DIGEST_SECTION, 'takeaways');
       const h2 = createEl('h2');
       h2.textContent = 'Key takeaways';
       const ul = createEl('ul');
@@ -10623,7 +10683,7 @@
     if (uncertaintyNotes.length > 0) {
       const uncertaintySection = createEl('section');
       uncertaintySection.className = 'digest-section';
-      uncertaintySection.setAttribute('data-digest-section', 'uncertainty');
+      uncertaintySection.setAttribute(DATA_DIGEST_SECTION, 'uncertainty');
       const h2 = createEl('h2');
       h2.textContent = 'Coverage notes';
       const ul = createEl('ul');
@@ -10737,7 +10797,7 @@
     if (themeCards.length > 0) {
       const themesSection = createEl('section');
       themesSection.className = 'digest-section';
-      themesSection.setAttribute('data-digest-section', 'themes');
+      themesSection.setAttribute(DATA_DIGEST_SECTION, 'themes');
       const h2 = createEl('h2');
       h2.textContent = 'Themes';
       themesSection.append(h2, ...themeCards);
@@ -10756,9 +10816,9 @@
         for (const candidate of results.querySelectorAll('article')) {
           if (
             candidate instanceof HTMLElement &&
-            candidate.getAttribute('data-article-id') === focusedArticleId &&
+            candidate.getAttribute(DATA_ARTICLE_ID) === focusedArticleId &&
             (!focusedSection ||
-              candidate.getAttribute('data-digest-section') === focusedSection)
+              candidate.getAttribute(DATA_DIGEST_SECTION) === focusedSection)
           ) {
             keptCard = candidate;
             break;
@@ -10768,7 +10828,7 @@
           keptCard = findByAttribute(
             results,
             'article',
-            'data-article-id',
+            DATA_ARTICLE_ID,
             focusedArticleId,
           );
         }
@@ -10777,7 +10837,7 @@
         const matchingButton = findByAttribute(
           keptCard,
           'button',
-          'data-action',
+          DATA_ACTION,
           focusedAction,
         );
         guard.restore([matchingButton, keptCard.querySelector('a'), heading]);
@@ -10800,8 +10860,8 @@
             ? mutation.hideOnOpen
             : defaultHideOnOpen;
         applyActionToRecord(article, 'open', { hideOnOpen: shouldHide });
-      } else if (mutation.type === 'reading_checkpoint') {
-        applyActionToRecord(article, 'reading_checkpoint', {
+      } else if (mutation.type === READING_CHECKPOINT) {
+        applyActionToRecord(article, READING_CHECKPOINT, {
           checkpoint: mutation.checkpoint,
           timestamp: mutation.queuedAt,
         });
@@ -11042,7 +11102,7 @@
           const focusedCard =
             previousIndex >= 0 ? previousCards[previousIndex] : null;
           const focusedArticleId = focusedCard
-            ? focusedCard.getAttribute('data-article-id')
+            ? focusedCard.getAttribute(DATA_ARTICLE_ID)
             : null;
           const focusedAction = active ? findActionName(active, results) : null;
 
@@ -11069,7 +11129,7 @@
           for (const item of visibleRecoveryItems) {
             const article = item.cached;
             const card = createEl('article');
-            card.setAttribute('data-article-id', article.id);
+            card.setAttribute(DATA_ARTICLE_ID, article.id);
 
             const title = createEl('h2');
             title.append(makeArticleLink(article));
@@ -11107,7 +11167,7 @@
             moreWrap.className = 'actions';
             showMoreBtn = createEl('button');
             showMoreBtn.type = 'button';
-            showMoreBtn.setAttribute('data-action', 'show-more');
+            showMoreBtn.setAttribute(DATA_ACTION, 'show-more');
             showMoreBtn.textContent = `Show more (${remainingCount} remaining)`;
             showMoreBtn.addEventListener('click', () => {
               recoveryVisibleLimit += OFFLINE_RESULTS_PAGE_SIZE;
@@ -11134,14 +11194,14 @@
             const keptCard = findByAttribute(
               results,
               'article',
-              'data-article-id',
+              DATA_ARTICLE_ID,
               focusedArticleId,
             );
             if (keptCard) {
               const matchingButton = findByAttribute(
                 keptCard,
                 'button',
-                'data-action',
+                DATA_ACTION,
                 focusedAction,
               );
               guard.restore([
@@ -11381,10 +11441,10 @@
                   (!article.hidden ||
                     (Boolean(
                       article.hide_on_open ||
-                      article.hide_reason === 'hide_on_open',
+                      article.hide_reason === HIDE_ON_OPEN,
                     ) &&
-                      article.hide_reason !== 'manual_hide' &&
-                      article.hide_reason !== 'preference_model'))
+                      article.hide_reason !== MANUAL_HIDE &&
+                      article.hide_reason !== PREFERENCE_MODEL))
                 )) {
                   return false;
                 }
@@ -11472,15 +11532,15 @@
                 );
                 const isPureHideOnOpen =
                   (Boolean(article.hide_on_open) ||
-                    article.hide_reason === 'hide_on_open') &&
-                  article.hide_reason !== 'manual_hide' &&
-                  article.hide_reason !== 'preference_model' &&
-                  article.hide_reason !== 'rejected';
+                    article.hide_reason === HIDE_ON_OPEN) &&
+                  article.hide_reason !== MANUAL_HIDE &&
+                  article.hide_reason !== PREFERENCE_MODEL &&
+                  article.hide_reason !== REJECTED;
                 const matchesVisibility = showHidden
                   ? isHidden &&
                     !isRejected &&
                     !isPureHideOnOpen &&
-                    article.hide_reason === 'preference_model'
+                    article.hide_reason === PREFERENCE_MODEL
                   : !isHidden && !isRejected;
                 return matchesVisibility && (!unreadOnly || !article.read);
               }),

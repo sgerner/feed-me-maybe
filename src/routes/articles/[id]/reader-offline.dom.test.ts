@@ -1181,4 +1181,140 @@ describe('offline reader transitions, neighbor filtering, dismissals, and mode g
       }),
     );
   });
+
+  it('preserves enclosure player across synthetic offline hydration and hydrateOfflineNeighborInPlace, shows offline hint, and surfaces accessible playback errors', async () => {
+    const ep1 = makeArticle('ep-1', 'Episode One', {
+      enclosure_url: 'https://cdn.podcast.example/ep-1.mp3',
+      enclosure_type: 'audio/mpeg',
+      enclosure_kind: 'audio',
+      enclosure_length: 10 * 1024 * 1024,
+    });
+    const ep2 = makeArticle('ep-2', 'Episode Two', {
+      enclosure_url: 'https://cdn.podcast.example/ep-2.mp4',
+      enclosure_type: 'video/mp4',
+      enclosure_kind: 'video',
+      enclosure_length: 25 * 1024 * 1024,
+    });
+    offlineState.articles.set(ep1.id, ep1);
+    offlineState.articles.set(ep2.id, ep2);
+
+    Object.defineProperty(globalThis.navigator, 'onLine', {
+      configurable: true,
+      value: false,
+    });
+    pageState.page.url = new URL(
+      'http://localhost/articles/ep-1?from=%2Finbox&queued=1',
+    );
+    sessionStorageMock.setItem(
+      'feed-me-maybe:reader-queue',
+      JSON.stringify({
+        ids: ['ep-1', 'ep-2'],
+        source: '/inbox',
+        scope: 'admin',
+        updatedAt: Date.now(),
+      }),
+    );
+
+    const dataBox = createReactiveBox({
+      article: {
+        id: 'ep-1',
+        url: 'https://example.com/ep-1',
+        title: 'Episode One',
+        content: null,
+        summary: null,
+        explicitly_hidden: false,
+      },
+      effectiveMode: 'app' as const,
+      neighbors: { previous: null, next: null },
+      returnPath: '/inbox',
+      archiveFailed: false,
+      markedReadOnOpen: false,
+      offlineFallback: true,
+      crawlStatus: 'idle' as const,
+    });
+
+    mounted = mount(ReaderPage, {
+      target: env.container,
+      props: {
+        get data() {
+          return dataBox.current;
+        },
+      },
+    });
+    flushSync();
+
+    await vi.waitFor(() => {
+      flushSync();
+      const player = env.container.querySelector('#reader-enclosure-player');
+      expect(player).not.toBeNull();
+      expect(player?.querySelector('audio')?.getAttribute('src')).toBe(
+        'https://cdn.podcast.example/ep-1.mp3',
+      );
+    });
+
+    const offlineHint = env.container.querySelector(
+      '#reader-enclosure-offline-hint',
+    );
+    expect(offlineHint).not.toBeNull();
+    expect(offlineHint?.textContent).toContain('requires a connection');
+
+    const audioEl = env.container.querySelector<HTMLAudioElement>(
+      '#reader-enclosure-player audio',
+    )!;
+    audioEl.dispatchEvent(new env.window.Event('error'));
+    flushSync();
+
+    const audioErr = env.container.querySelector(
+      '#reader-enclosure-playback-error',
+    );
+    expect(audioErr).not.toBeNull();
+    expect(audioErr?.getAttribute('role')).toBe('alert');
+    expect(audioErr?.textContent).toContain('Unable to play this audio');
+
+    // Navigate to next cached neighbor in place -> preserves video enclosure and resets prior error
+    await vi.waitFor(() => {
+      flushSync();
+      expect(
+        env.container.querySelector('a[aria-label="Next article"]'),
+      ).not.toBeNull();
+    });
+    const nextLink = env.container.querySelector<HTMLAnchorElement>(
+      'a[aria-label="Next article"]',
+    )!;
+    nextLink.dispatchEvent(
+      Object.assign(
+        new MouseEvent('click', { bubbles: true, cancelable: true }),
+        { button: 0 },
+      ),
+    );
+
+    await vi.waitFor(() => {
+      flushSync();
+      const videoEl = env.container.querySelector(
+        '#reader-enclosure-player video',
+      );
+      expect(videoEl).not.toBeNull();
+      expect(videoEl?.getAttribute('src')).toBe(
+        'https://cdn.podcast.example/ep-2.mp4',
+      );
+    });
+    expect(
+      env.container.querySelector('#reader-enclosure-playback-error'),
+    ).toBeNull();
+    expect(
+      env.container.querySelector('#reader-enclosure-offline-hint')
+        ?.textContent,
+    ).toContain('Streaming video requires a connection');
+
+    const videoEl = env.container.querySelector<HTMLVideoElement>(
+      '#reader-enclosure-player video',
+    )!;
+    videoEl.dispatchEvent(new env.window.Event('error'));
+    flushSync();
+    const videoErr = env.container.querySelector(
+      '#reader-enclosure-playback-error',
+    );
+    expect(videoErr?.getAttribute('role')).toBe('alert');
+    expect(videoErr?.textContent).toContain('Unable to play this video');
+  });
 });

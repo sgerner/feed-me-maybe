@@ -9039,4 +9039,77 @@ describe('offline article cache', () => {
       saved: true,
     });
   });
+
+  it('persists enclosure metadata and detects updates to any enclosure field in hasCachedArticleChanged', async () => {
+    const baseArticle = {
+      id: 'art-enclosure-sync',
+      url: 'https://podcast.example/ep-1',
+      title: 'Podcast Episode 1',
+      enclosure_url: 'https://cdn.podcast.example/ep-1.mp3',
+      enclosure_type: 'audio/mpeg',
+      enclosure_kind: 'audio',
+      enclosure_length: 12_345_678,
+    };
+
+    await cacheArticles('reader', [baseArticle]);
+    const initial = await getCachedArticleById('reader', 'art-enclosure-sync');
+    expect(initial).toMatchObject({
+      enclosure_url: 'https://cdn.podcast.example/ep-1.mp3',
+      enclosure_type: 'audio/mpeg',
+      enclosure_kind: 'audio',
+      enclosure_length: 12_345_678,
+    });
+
+    const initialUpdatedAt = initial!.updatedAt;
+    vi.spyOn(Date, 'now').mockReturnValue(initialUpdatedAt + 1_000);
+    await cacheArticles('reader', [{ ...baseArticle }]);
+    const unchanged = await getCachedArticleById(
+      'reader',
+      'art-enclosure-sync',
+    );
+    expect(unchanged?.updatedAt).toBe(initialUpdatedAt);
+
+    const mutations: Array<{
+      label: string;
+      patch: Partial<typeof baseArticle>;
+      ts: number;
+    }> = [
+      {
+        label: 'enclosure_url',
+        patch: { enclosure_url: 'https://cdn.podcast.example/ep-1-hd.mp3' },
+        ts: initialUpdatedAt + 2_000,
+      },
+      {
+        label: 'enclosure_type',
+        patch: { enclosure_type: 'audio/mp4' },
+        ts: initialUpdatedAt + 3_000,
+      },
+      {
+        label: 'enclosure_kind',
+        patch: { enclosure_kind: 'video' },
+        ts: initialUpdatedAt + 4_000,
+      },
+      {
+        label: 'enclosure_length',
+        patch: { enclosure_length: 24_000_000 },
+        ts: initialUpdatedAt + 5_000,
+      },
+    ];
+
+    let current = { ...baseArticle };
+    for (const step of mutations) {
+      current = { ...current, ...step.patch };
+      vi.spyOn(Date, 'now').mockReturnValue(step.ts);
+      await cacheArticles('reader', [current]);
+      const stored = await getCachedArticleById('reader', 'art-enclosure-sync');
+      expect(stored, `expected ${step.label} update to persist`).toMatchObject(
+        step.patch,
+      );
+      expect(
+        stored?.updatedAt,
+        `expected ${step.label} change to advance updatedAt`,
+      ).toBe(step.ts);
+    }
+    vi.restoreAllMocks();
+  });
 });
