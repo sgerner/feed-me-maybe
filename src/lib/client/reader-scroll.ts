@@ -1,9 +1,14 @@
 import {
   extractSameDocumentFragment,
   normalizeUserContentId,
+  sanitizeHtml,
   slugifyHeadingText,
   type ReaderHeading,
 } from '#lib/utils/format.ts';
+import {
+  FOOTNOTE_BACKLINK_TEXT_RE,
+  FOOTNOTE_BACKREF_HREF_RE,
+} from '#lib/utils/reader-tts.ts';
 
 export const READING_PROGRESS_STORAGE_KEY = 'feed-me-maybe:reading-progress';
 export const MAX_READING_PROGRESS_ENTRIES = 200;
@@ -936,4 +941,344 @@ export function focusOutlineHeadingLink(
     listEl.querySelector<HTMLElement>('a[href]');
   targetLink?.focus({ preventScroll: true });
   return targetLink ?? null;
+}
+
+export const FOOTNOTE_POPOVER_SCROLL_DISMISS_PX = 120;
+
+const FOOTNOTE_BACKREF_EXTENDED_HREF_RE =
+  /^#(?:user-content-)?(?:fnref|footnote-?ref|ref-?fn|cite_ref|note-?ref)/i;
+const FOOTNOTE_BACKLINK_EXTENDED_TEXT_RE =
+  /^(?:(?:\u21a9[\ufe0e\ufe0f]?)+|\u21b5|\u2191|\u21e7|\^)$/u;
+const FOOTNOTE_BACKLINK_LABEL_RE =
+  /(?:back\s+to\s+(?:content|text|ref|article)|return\s+to\s+(?:content|text|article)|jump\s+back)/i;
+const FOOTNOTE_SHORT_LABEL_RE =
+  /^[[(]?\s*(?:\d{1,3}|[a-z]{1,2}|[ivxlcdm]{1,4}|[*†‡§¶#]+|(?:fn|note)\s*\d{1,3})\s*[\])]?$/i;
+const FOOTNOTE_TARGET_ID_RE =
+  /^(?:fn|footnote|foot-?note|note|endnote|end-?note|cite_note|bibnote|ftn|refnote)[-_.:]?(?:\d|[a-z0-9]+[-_.:]\d)/i;
+const FOOTNOTE_HEADING_TAGS = new Set(['H1', 'H2', 'H3', 'H4', 'H5', 'H6']);
+const FOOTNOTE_ITEM_TAGS = new Set(['LI', 'DD', 'ASIDE', 'P', 'BLOCKQUOTE']);
+const FOOTNOTE_INLINE_TARGET_TAGS = new Set([
+  'A',
+  'SPAN',
+  'SUP',
+  'SUB',
+  'STRONG',
+  'EM',
+  'B',
+  'I',
+  'SMALL',
+  'MARK',
+  'CODE',
+  'CITE',
+]);
+
+export type ResolvedFootnotePreview = {
+  fragment: string;
+  targetId: string;
+  label: string;
+  html: string;
+  text: string;
+};
+
+export type FootnotePopoverRectLike = {
+  top: number;
+  bottom: number;
+  left: number;
+  right: number;
+  width: number;
+  height: number;
+};
+
+export type FootnotePopoverPosition = {
+  mode: 'anchored' | 'docked';
+  placement: 'above' | 'below' | 'bottom';
+  left: number;
+  top: number | null;
+  bottom: number | null;
+  maxWidth: number;
+  maxHeight: number;
+};
+
+function isFootnoteBacklinkAnchor(
+  anchor: Pick<Element, 'getAttribute' | 'textContent'>,
+): boolean {
+  const rawHref = anchor.getAttribute('href')?.trim() ?? '';
+  const text = (anchor.textContent ?? '').replace(/\s+/g, ' ').trim();
+  if (
+    rawHref &&
+    (FOOTNOTE_BACKREF_HREF_RE.test(rawHref) ||
+      FOOTNOTE_BACKREF_EXTENDED_HREF_RE.test(rawHref))
+  ) {
+    return true;
+  }
+  if (
+    text &&
+    (FOOTNOTE_BACKLINK_TEXT_RE.test(text) ||
+      FOOTNOTE_BACKLINK_EXTENDED_TEXT_RE.test(text))
+  ) {
+    return true;
+  }
+  if (rawHref.startsWith('#')) {
+    const label =
+      `${anchor.getAttribute('aria-label') ?? ''} ${anchor.getAttribute('title') ?? ''}`.trim();
+    if (label && FOOTNOTE_BACKLINK_LABEL_RE.test(label)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isFootnoteReferenceAnchor(
+  anchor: Pick<Element, 'getAttribute' | 'textContent' | 'closest'> & {
+    querySelector?: Element['querySelector'];
+  },
+  rawFragment: string | null | undefined,
+): boolean {
+  const fragment = rawFragment?.trim() ?? '';
+  if (!fragment) return false;
+
+  const normalizedHref = fragment.startsWith('#') ? fragment : `#${fragment}`;
+  if (
+    FOOTNOTE_BACKREF_HREF_RE.test(normalizedHref) ||
+    FOOTNOTE_BACKREF_EXTENDED_HREF_RE.test(normalizedHref)
+  ) {
+    return false;
+  }
+
+  if (isFootnoteBacklinkAnchor(anchor)) {
+    return false;
+  }
+
+  if (anchor.getAttribute('data-footnote-ref') === 'true') {
+    return true;
+  }
+
+  const text = (anchor.textContent ?? '').replace(/\s+/g, ' ').trim();
+  if (!text || text.length > 16 || !FOOTNOTE_SHORT_LABEL_RE.test(text)) {
+    return false;
+  }
+
+  const inSup = Boolean(
+    anchor.closest?.('sup') || anchor.querySelector?.('sup'),
+  );
+  if (inSup) {
+    return true;
+  }
+
+  const bareFragment = fragment
+    .replace(/^#/, '')
+    .replace(/^user-content-/i, '');
+  return FOOTNOTE_TARGET_ID_RE.test(bareFragment);
+}
+
+function findFootnoteContainer(
+  container: ParentNode,
+  target: HTMLElement,
+  anchor: Element,
+): HTMLElement | null {
+  const tagName = target.tagName.toUpperCase();
+  if (FOOTNOTE_HEADING_TAGS.has(tagName)) {
+    return null;
+  }
+  if (target === anchor || target.contains(anchor)) {
+    return null;
+  }
+
+  let candidate: HTMLElement | null = null;
+  if (FOOTNOTE_ITEM_TAGS.has(tagName)) {
+    candidate = target;
+  } else if (FOOTNOTE_INLINE_TARGET_TAGS.has(tagName)) {
+    const enclosing = target.closest<HTMLElement>('li, dd, aside, p');
+    if (
+      enclosing &&
+      enclosing !== (container as unknown) &&
+      typeof (container as Node).contains === 'function' &&
+      (container as Node).contains(enclosing)
+    ) {
+      candidate = enclosing;
+    }
+  } else if (tagName === 'DIV' || tagName === 'SECTION') {
+    if (target.querySelectorAll('li').length <= 1) {
+      candidate = target;
+    }
+  }
+
+  if (!candidate || candidate === (container as unknown)) {
+    return null;
+  }
+  if (FOOTNOTE_HEADING_TAGS.has(candidate.tagName.toUpperCase())) {
+    return null;
+  }
+  if (candidate === anchor || candidate.contains(anchor)) {
+    return null;
+  }
+
+  return candidate;
+}
+
+function formatFootnotePreviewLabel(
+  anchor: Pick<Element, 'textContent'>,
+): string {
+  const cleaned = (anchor.textContent ?? '').replace(/[[\]()\s]+/g, ' ').trim();
+  if (!cleaned || cleaned.length > 12) {
+    return 'Footnote';
+  }
+  if (/^(?:fn|note|footnote)\b/i.test(cleaned)) {
+    return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+  }
+  return `Footnote ${cleaned}`;
+}
+
+export function resolveFootnotePreview(
+  container: ParentNode | null | undefined,
+  anchor: HTMLAnchorElement | null | undefined,
+  rawFragment: string | null | undefined,
+): ResolvedFootnotePreview | null {
+  if (!container || !anchor || !rawFragment) return null;
+  if (!isFootnoteReferenceAnchor(anchor, rawFragment)) return null;
+
+  const target = findReaderFragmentTarget(container, rawFragment);
+  if (!target) return null;
+
+  const noteEl = findFootnoteContainer(container, target, anchor);
+  if (!noteEl) return null;
+
+  const clone = noteEl.cloneNode(true) as HTMLElement;
+  for (const link of Array.from(clone.querySelectorAll('a'))) {
+    const href = link.getAttribute('href')?.trim() ?? '';
+    const linkText = (link.textContent ?? '').trim();
+    if (isFootnoteBacklinkAnchor(link) || (!href && !linkText)) {
+      const parent = link.parentElement;
+      link.remove();
+      if (
+        parent &&
+        (parent.tagName.toUpperCase() === 'SUP' ||
+          parent.tagName.toUpperCase() === 'SPAN') &&
+        !(parent.textContent ?? '').trim() &&
+        parent.children.length === 0
+      ) {
+        parent.remove();
+      }
+    }
+  }
+
+  clone.removeAttribute('id');
+  for (const elWithId of Array.from(clone.querySelectorAll('[id]'))) {
+    elWithId.removeAttribute('id');
+  }
+
+  const text = (clone.textContent ?? '').replace(/\s+/g, ' ').trim();
+  if (!text) return null;
+
+  const html = sanitizeHtml(clone.innerHTML).trim();
+  if (!html) return null;
+
+  return {
+    fragment: rawFragment.trim(),
+    targetId: target.getAttribute('id') ?? '',
+    label: formatFootnotePreviewLabel(anchor),
+    html,
+    text,
+  };
+}
+
+export function computeFootnotePopoverPosition(options: {
+  anchorRect: FootnotePopoverRectLike;
+  popoverWidth: number;
+  popoverHeight: number;
+  viewportWidth: number;
+  viewportHeight: number;
+  margin?: number;
+  gap?: number;
+  narrowBreakpoint?: number;
+  bottomClearance?: number;
+}): FootnotePopoverPosition {
+  const {
+    anchorRect,
+    popoverWidth,
+    popoverHeight,
+    viewportWidth,
+    viewportHeight,
+    margin = 12,
+    gap = 10,
+    narrowBreakpoint = 640,
+    bottomClearance = 84,
+  } = options;
+
+  const safeViewportWidth = Math.max(240, viewportWidth);
+  const safeViewportHeight = Math.max(240, viewportHeight);
+
+  if (safeViewportWidth < narrowBreakpoint) {
+    const maxWidth = Math.max(200, Math.round(safeViewportWidth - margin * 2));
+    const maxHeight = Math.max(
+      160,
+      Math.min(
+        340,
+        Math.floor(safeViewportHeight - bottomClearance - margin * 2),
+      ),
+    );
+    return {
+      mode: 'docked',
+      placement: 'bottom',
+      left: margin,
+      top: null,
+      bottom: Math.max(margin, Math.round(bottomClearance)),
+      maxWidth,
+      maxHeight,
+    };
+  }
+
+  const maxWidth = Math.min(
+    420,
+    Math.max(240, Math.round(safeViewportWidth - margin * 2)),
+  );
+  const maxHeight = Math.max(
+    160,
+    Math.min(360, Math.round(safeViewportHeight - margin * 2)),
+  );
+  const effectiveWidth = Math.min(
+    Math.max(200, popoverWidth || maxWidth),
+    maxWidth,
+  );
+  const effectiveHeight = Math.min(
+    Math.max(96, popoverHeight || 180),
+    maxHeight,
+  );
+
+  const spaceBelow = safeViewportHeight - anchorRect.bottom - gap - margin;
+  const spaceAbove = anchorRect.top - gap - margin;
+
+  let placement: 'above' | 'below';
+  if (spaceBelow >= effectiveHeight) {
+    placement = 'below';
+  } else if (spaceAbove >= effectiveHeight) {
+    placement = 'above';
+  } else {
+    placement = spaceBelow >= spaceAbove ? 'below' : 'above';
+  }
+
+  const rawTop =
+    placement === 'below'
+      ? anchorRect.bottom + gap
+      : anchorRect.top - gap - effectiveHeight;
+  const maxTop = Math.max(
+    margin,
+    safeViewportHeight - margin - effectiveHeight,
+  );
+  const clampedTop = Math.min(maxTop, Math.max(margin, rawTop));
+
+  const anchorCenterX = anchorRect.left + anchorRect.width / 2;
+  const rawLeft = anchorCenterX - effectiveWidth / 2;
+  const maxLeft = Math.max(margin, safeViewportWidth - margin - effectiveWidth);
+  const clampedLeft = Math.min(maxLeft, Math.max(margin, rawLeft));
+
+  return {
+    mode: 'anchored',
+    placement,
+    left: Math.round(clampedLeft),
+    top: Math.round(clampedTop),
+    bottom: null,
+    maxWidth,
+    maxHeight,
+  };
 }

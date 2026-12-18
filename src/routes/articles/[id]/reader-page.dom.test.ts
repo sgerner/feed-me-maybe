@@ -4398,4 +4398,410 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     );
     await genericMimeMounted.unmountPage();
   });
+
+  it('opens an anchored footnote popover without scrolling, supports Jump to footnote with Back to reading pill, and restores focus on Escape without returning to stream', async () => {
+    const {
+      target,
+      mainEl,
+      triggerEscape,
+      dispatchPrimaryClick,
+      flushUi,
+      unmountPage,
+    } = await mountReaderPage({
+      articleOverrides: {
+        id: 'art-footnotes',
+        url: 'https://example.com/posts/footnotes',
+      },
+      content: [
+        '<p>Main article paragraph with a semantic note<sup><a id="fnref-1" href="#fn-1" role="doc-noteref">1</a></sup> and a legacy note<sup><a id="fnref-2" href="#fn-2">2</a></sup>.</p>',
+        '<p>See also <a href="#appendix">the appendix</a>.</p>',
+        '<h2 id="appendix">Appendix</h2>',
+        '<ol>',
+        '<li id="fn-1"><p>First footnote explanation with <a href="https://example.org/cite">citation</a>. <a href="#fnref-1" role="doc-backlink">↩</a></p></li>',
+        '<li id="fn-2"><p>Second footnote from legacy markup. <a href="#fnref-2">↩</a></p></li>',
+        '</ol>',
+      ].join(''),
+    });
+
+    const gotoMock = globalThis.__readerPageTestMocks!.goto;
+    gotoMock.mockClear();
+
+    mainEl!.scrollTop = 180;
+    mainEl!.scrollTo.mockClear();
+
+    const fn1Link = target.querySelector(
+      'a[href="#user-content-fn-1"]',
+    ) as HTMLAnchorElement;
+    const fn2Link = target.querySelector(
+      'a[href="#user-content-fn-2"]',
+    ) as HTMLAnchorElement;
+    const fn1Target = target.querySelector('#user-content-fn-1') as HTMLElement;
+    const appendixLink = target.querySelector(
+      'a[href="#user-content-appendix"]',
+    ) as HTMLAnchorElement;
+    const appendixHeading = target.querySelector(
+      '#user-content-appendix',
+    ) as HTMLElement;
+
+    expect(fn1Link.getAttribute('data-footnote-ref')).toBe('true');
+    attachRect(fn1Link, { top: 240, bottom: 260, height: 20, width: 14 });
+    attachRect(fn2Link, { top: 240, bottom: 260, height: 20, width: 14 });
+    attachRect(fn1Target, { top: 960, bottom: 1000, height: 40 });
+    attachRect(appendixHeading, { top: 720, bottom: 760, height: 40 });
+
+    // 1. Click semantic footnote link -> opens inline popover without scrolling mainEl
+    fn1Link.focus();
+    dispatchPrimaryClick(fn1Link);
+    await flushUi();
+
+    const popover = target.querySelector(
+      '[data-footnote-popover]',
+    ) as HTMLElement;
+    expect(popover).not.toBeNull();
+    expect(document.activeElement).toBe(
+      popover.querySelector('.reader-footnote-popover-close'),
+    );
+    expect(popover.hasAttribute('data-no-reader-swipe')).toBe(true);
+    expect(popover.textContent).toContain('Footnote 1');
+    expect(popover.textContent).toContain('First footnote explanation');
+    expect(popover.textContent).not.toContain('↩');
+    expect(
+      popover.querySelector('a[href="https://example.org/cite"]'),
+    ).not.toBeNull();
+    expect(mainEl!.scrollTo).not.toHaveBeenCalled();
+    expect(mainEl!.scrollTop).toBe(180);
+
+    // 2. Press Escape -> closes popover, restores focus to fn1Link, does NOT call returnToStream/goto
+    const escapeEv = Object.assign(
+      new Event('keydown', { bubbles: true, cancelable: true }),
+      { key: 'Escape' },
+    ) as unknown as KeyboardEvent;
+    expect(triggerEscape(escapeEv)).toBe(true);
+    await flushUi();
+
+    expect(target.querySelector('[data-footnote-popover]')).toBeNull();
+    expect(document.activeElement).toBe(fn1Link);
+    expect(gotoMock).not.toHaveBeenCalled();
+
+    // 3. Click legacy footnote link -> opens popover via fallback heuristic, then click outside to dismiss
+    dispatchPrimaryClick(fn2Link);
+    await flushUi();
+    expect(
+      target.querySelector('[data-footnote-popover]')?.textContent,
+    ).toContain('Second footnote from legacy markup.');
+
+    const proseParagraph = target.querySelector('article p') as HTMLElement;
+    proseParagraph.dispatchEvent(
+      new MouseEvent('click', { bubbles: true, cancelable: true }),
+    );
+    await flushUi();
+    expect(target.querySelector('[data-footnote-popover]')).toBeNull();
+
+    // 4. Reopen fn1 popover and click "Jump to footnote" -> closes popover, scrolls to target, shows Back to reading pill
+    dispatchPrimaryClick(fn1Link);
+    await flushUi();
+    const jumpBtn = target.querySelector(
+      '[data-footnote-jump]',
+    ) as HTMLButtonElement;
+    expect(jumpBtn).not.toBeNull();
+    jumpBtn.click();
+    await flushUi();
+
+    expect(target.querySelector('[data-footnote-popover]')).toBeNull();
+    expect(mainEl!.scrollTo).toHaveBeenCalled();
+    expect(target.querySelector('[data-reader-return-pill]')).not.toBeNull();
+
+    // 5. Clicking a non-footnote heading link still skips the popover and scrolls directly
+    mainEl!.scrollTo.mockClear();
+    dispatchPrimaryClick(appendixLink);
+    await flushUi();
+    expect(target.querySelector('[data-footnote-popover]')).toBeNull();
+    expect(mainEl!.scrollTo).toHaveBeenCalled();
+
+    await unmountPage();
+  });
+
+  it('excludes enclosure media players and inline audio/video elements from horizontal reader touch swipes', async () => {
+    const dispatchTouchPointer = (
+      el: Element,
+      type: 'pointerdown' | 'pointermove' | 'pointerup',
+      clientX: number,
+      clientY = 200,
+    ) => {
+      const event = Object.assign(
+        new Event(type, { bubbles: true, cancelable: true }),
+        {
+          pointerType: 'touch',
+          isPrimary: true,
+          clientX,
+          clientY,
+        },
+      );
+      el.dispatchEvent(event);
+    };
+
+    const getTriageActions = (fetchMock: ReturnType<typeof vi.fn>) =>
+      fetchMock.mock.calls
+        .filter(([url]) => String(url) === '/api/article-state')
+        .map(([, init]) => {
+          const body =
+            typeof (init as RequestInit | undefined)?.body === 'string'
+              ? (JSON.parse((init as RequestInit).body as string) as {
+                  action?: string;
+                })
+              : null;
+          return body?.action ?? null;
+        })
+        .filter(
+          (action): action is string =>
+            action === 'save' || action === 'hide' || action === 'reject',
+        );
+
+    const assertNoSwipeHint = (target: Element) => {
+      expect(target.textContent).not.toContain('Release to Save');
+      expect(target.textContent).not.toContain('Release to Hide');
+      expect(target.textContent).not.toContain('Release to Dislike & Hide');
+    };
+
+    const audioMounted = await mountReaderPage({
+      articleOverrides: {
+        id: 'art-swipe-media',
+        enclosure_url: 'https://cdn.example.com/episodes/ep-swipe.mp3',
+        enclosure_type: 'audio/mpeg',
+        enclosure_length: 8 * 1024 * 1024,
+      },
+      content: '<p>Regular article prose paragraph.</p>',
+    });
+
+    const enclosureSection = audioMounted.target.querySelector(
+      '#reader-enclosure-player',
+    );
+    expect(enclosureSection).not.toBeNull();
+    expect(enclosureSection?.hasAttribute('data-no-reader-swipe')).toBe(true);
+
+    const articlePanel = audioMounted.target.querySelector(
+      '#reader-article-panel',
+    );
+    expect(articlePanel).not.toBeNull();
+
+    const inlineAudio = audioMounted.document.createElement('audio');
+    inlineAudio.setAttribute('controls', '');
+    inlineAudio.setAttribute('src', 'https://cdn.example.com/inline.mp3');
+    const inlineVideo = audioMounted.document.createElement('video');
+    inlineVideo.setAttribute('controls', '');
+    inlineVideo.setAttribute('src', 'https://cdn.example.com/inline.mp4');
+    articlePanel!.appendChild(inlineAudio);
+    articlePanel!.appendChild(inlineVideo);
+
+    const enclosureAudio = enclosureSection?.querySelector('audio');
+    const proseParagraph = articlePanel?.querySelector('p');
+    expect(enclosureAudio).not.toBeNull();
+    expect(proseParagraph).not.toBeNull();
+
+    const excludedTargets = [
+      enclosureAudio!,
+      enclosureSection!,
+      inlineAudio,
+      inlineVideo,
+    ];
+
+    for (const el of excludedTargets) {
+      for (const deltaX of [120, -120, -200]) {
+        dispatchTouchPointer(el, 'pointerdown', 240);
+        dispatchTouchPointer(el, 'pointermove', 240 + deltaX);
+        await audioMounted.flushUi();
+        assertNoSwipeHint(audioMounted.target);
+        dispatchTouchPointer(el, 'pointerup', 240 + deltaX);
+        await audioMounted.flushUi();
+      }
+    }
+
+    // Starting on prose and releasing on an excluded media element or enclosure must not fire triage
+    for (const endTarget of [enclosureSection!, inlineAudio, inlineVideo]) {
+      dispatchTouchPointer(proseParagraph!, 'pointerdown', 240);
+      dispatchTouchPointer(proseParagraph!, 'pointermove', 360);
+      await audioMounted.flushUi();
+      dispatchTouchPointer(endTarget, 'pointerup', 360);
+      await audioMounted.flushUi();
+    }
+
+    expect(getTriageActions(audioMounted.fetchMock)).toEqual([]);
+    await audioMounted.unmountPage();
+
+    const videoMounted = await mountReaderPage({
+      articleOverrides: {
+        id: 'art-swipe-video-enc',
+        enclosure_url: 'https://cdn.example.com/videos/demo-swipe.mp4',
+        enclosure_type: 'video/mp4',
+        enclosure_length: null,
+      },
+      content: '<p>Video show notes.</p>',
+    });
+
+    const videoSection = videoMounted.target.querySelector(
+      '#reader-enclosure-player',
+    );
+    const enclosureVideo = videoSection?.querySelector('video');
+    expect(videoSection?.hasAttribute('data-no-reader-swipe')).toBe(true);
+    expect(enclosureVideo).not.toBeNull();
+
+    for (const deltaX of [120, -120, -200]) {
+      dispatchTouchPointer(enclosureVideo!, 'pointerdown', 240);
+      dispatchTouchPointer(enclosureVideo!, 'pointermove', 240 + deltaX);
+      await videoMounted.flushUi();
+      assertNoSwipeHint(videoMounted.target);
+      dispatchTouchPointer(enclosureVideo!, 'pointerup', 240 + deltaX);
+      await videoMounted.flushUi();
+    }
+
+    expect(getTriageActions(videoMounted.fetchMock)).toEqual([]);
+    await videoMounted.unmountPage();
+  });
+
+  it('preserves horizontal touch swipe triage on regular article prose', async () => {
+    const dispatchTouchPointer = (
+      el: Element,
+      type: 'pointerdown' | 'pointermove' | 'pointerup',
+      clientX: number,
+      clientY = 200,
+    ) => {
+      const event = Object.assign(
+        new Event(type, { bubbles: true, cancelable: true }),
+        {
+          pointerType: 'touch',
+          isPrimary: true,
+          clientX,
+          clientY,
+        },
+      );
+      el.dispatchEvent(event);
+    };
+
+    const getTriageActions = (fetchMock: ReturnType<typeof vi.fn>) =>
+      fetchMock.mock.calls
+        .filter(([url]) => String(url) === '/api/article-state')
+        .map(([, init]) => {
+          const body =
+            typeof (init as RequestInit | undefined)?.body === 'string'
+              ? (JSON.parse((init as RequestInit).body as string) as {
+                  action?: string;
+                })
+              : null;
+          return body?.action ?? null;
+        })
+        .filter(
+          (action): action is string =>
+            action === 'save' || action === 'hide' || action === 'reject',
+        );
+
+    const saveMounted = await mountReaderPage({
+      articleOverrides: {
+        id: 'art-swipe-prose-save',
+        enclosure_url: 'https://cdn.example.com/episodes/ep-prose.mp3',
+        enclosure_type: 'audio/mpeg',
+      },
+      content: '<p>Swipeable article paragraph.</p>',
+    });
+
+    const saveProse = saveMounted.target.querySelector(
+      '#reader-article-panel p',
+    );
+    expect(saveProse).not.toBeNull();
+
+    // Right swipe -> Save
+    dispatchTouchPointer(saveProse!, 'pointerdown', 100);
+    dispatchTouchPointer(saveProse!, 'pointermove', 220);
+    await saveMounted.flushUi();
+    expect(saveMounted.target.textContent).toContain('Release to Save');
+    dispatchTouchPointer(saveProse!, 'pointerup', 220);
+    await saveMounted.flushUi();
+    expect(getTriageActions(saveMounted.fetchMock)).toEqual(['save']);
+    await saveMounted.unmountPage();
+
+    // Left swipe -> Hide
+    const hideMounted = await mountReaderPage({
+      articleOverrides: {
+        id: 'art-swipe-prose-hide',
+      },
+      content: '<p>Swipeable paragraph for hide.</p>',
+    });
+
+    const hideProse = hideMounted.target.querySelector(
+      '#reader-article-panel p',
+    );
+    expect(hideProse).not.toBeNull();
+
+    dispatchTouchPointer(hideProse!, 'pointerdown', 260);
+    dispatchTouchPointer(hideProse!, 'pointermove', 140);
+    await hideMounted.flushUi();
+    expect(hideMounted.target.textContent).toContain('Release to Hide');
+    dispatchTouchPointer(hideProse!, 'pointerup', 140);
+    await hideMounted.flushUi();
+    expect(getTriageActions(hideMounted.fetchMock)).toEqual(['hide']);
+    await hideMounted.unmountPage();
+
+    // Long left swipe -> Dislike & Hide
+    const dislikeMounted = await mountReaderPage({
+      articleOverrides: {
+        id: 'art-swipe-prose-dislike',
+      },
+      content: '<p>Another swipeable paragraph.</p>',
+    });
+
+    const dislikeProse = dislikeMounted.target.querySelector(
+      '#reader-article-panel p',
+    );
+    expect(dislikeProse).not.toBeNull();
+
+    dispatchTouchPointer(dislikeProse!, 'pointerdown', 280);
+    dispatchTouchPointer(dislikeProse!, 'pointermove', 80);
+    await dislikeMounted.flushUi();
+    expect(dislikeMounted.target.textContent).toContain(
+      'Release to Dislike & Hide',
+    );
+    dispatchTouchPointer(dislikeProse!, 'pointerup', 80);
+    await dislikeMounted.flushUi();
+
+    expect(getTriageActions(dislikeMounted.fetchMock)).toEqual(['reject']);
+    await dislikeMounted.unmountPage();
+  });
+
+  it('displays an accessible playback error on audio/video error events and clears it on canplay', async () => {
+    const mounted = await mountReaderPage({
+      articleOverrides: {
+        id: 'art-audio-err',
+        enclosure_url: 'https://cdn.example.com/episodes/fail.mp3',
+        enclosure_type: 'audio/mpeg',
+        enclosure_length: 2 * 1024 * 1024,
+      },
+      content: '<p>Show notes</p>',
+    });
+
+    expect(
+      mounted.target.querySelector('#reader-enclosure-offline-hint'),
+    ).toBeNull();
+    expect(
+      mounted.target.querySelector('#reader-enclosure-playback-error'),
+    ).toBeNull();
+
+    const audioEl = mounted.target.querySelector<HTMLAudioElement>(
+      '#reader-enclosure-player audio',
+    )!;
+    audioEl.dispatchEvent(new Event('error'));
+    flushSync();
+
+    const errEl = mounted.target.querySelector(
+      '#reader-enclosure-playback-error',
+    );
+    expect(errEl).not.toBeNull();
+    expect(errEl?.getAttribute('role')).toBe('alert');
+    expect(errEl?.textContent).toContain('Unable to load this audio');
+
+    audioEl.dispatchEvent(new Event('canplay'));
+    flushSync();
+    expect(
+      mounted.target.querySelector('#reader-enclosure-playback-error'),
+    ).toBeNull();
+    await mounted.unmountPage();
+  });
 });

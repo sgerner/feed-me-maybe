@@ -401,8 +401,78 @@ export function normalizeFragmentHref(
   return normalizedId ? `#${normalizedId}` : undefined;
 }
 
+const FOOTNOTE_BACKREF_FRAGMENT_RE =
+  /^#(?:user-content-)?(?:fnref|footnote-?ref|ref-?fn|cite_ref|note-?ref)/i;
+const FOOTNOTE_BACKLINK_CLASS_TOKEN_RE =
+  /(?:backref|backlink|back-?ref|back-?link|reversefootnote|footnote-return|fn-return)/i;
+const FOOTNOTE_REF_CLASS_TOKEN_RE =
+  /^(?:footnote(?:-(?:ref|reference|link|anchor|number|call|marker))?|fn-?ref|note-?ref|endnote-?ref|sidenote-?ref|citation-?ref|reference-link)$/i;
+
+function splitHtmlTokenList(value: string | undefined): string[] {
+  if (!value) return [];
+  const trimmed = value.trim();
+  if (!trimmed) return [];
+  return trimmed.toLowerCase().split(/\s+/);
+}
+
+function isSemanticFootnoteRefAnchor(
+  attrs: Record<string, string>,
+  normalizedFragment: string,
+): boolean {
+  if (FOOTNOTE_BACKREF_FRAGMENT_RE.test(normalizedFragment)) {
+    return false;
+  }
+
+  const roleTokens = splitHtmlTokenList(attrs.role);
+  if (roleTokens.includes('doc-backlink')) {
+    return false;
+  }
+
+  const epubTypeTokens = splitHtmlTokenList(attrs['epub:type']);
+  if (epubTypeTokens.includes('backlink')) {
+    return false;
+  }
+
+  const relTokens = splitHtmlTokenList(attrs.rel);
+  if (relTokens.some((token) => FOOTNOTE_BACKLINK_CLASS_TOKEN_RE.test(token))) {
+    return false;
+  }
+
+  const classTokens = splitHtmlTokenList(attrs.class);
+  if (
+    classTokens.some((token) => FOOTNOTE_BACKLINK_CLASS_TOKEN_RE.test(token))
+  ) {
+    return false;
+  }
+
+  if (roleTokens.includes('doc-noteref')) {
+    return true;
+  }
+  if (epubTypeTokens.includes('noteref')) {
+    return true;
+  }
+  if (relTokens.includes('footnote')) {
+    return true;
+  }
+  if ('data-footnote-ref' in attrs) {
+    const rawVal = attrs['data-footnote-ref'].trim().toLowerCase();
+    if (rawVal === '' || rawVal === 'true') {
+      return true;
+    }
+  }
+  return classTokens.some((token) => FOOTNOTE_REF_CLASS_TOKEN_RE.test(token));
+}
+
 const ALLOWED_ATTRIBUTES: Record<string, Set<string>> = {
-  a: new Set(['href', 'target', 'rel', 'referrerpolicy', 'id', 'aria-label']),
+  a: new Set([
+    'href',
+    'target',
+    'rel',
+    'referrerpolicy',
+    'id',
+    'aria-label',
+    'data-footnote-ref',
+  ]),
   col: new Set(['span', 'width']),
   colgroup: new Set(['span', 'width']),
   details: new Set(['open']),
@@ -2027,6 +2097,7 @@ function sanitizeHtmlInternal(
       const isFragment =
         extractSameDocumentFragment(rawHref, baseUrl, alternateSameDocUrl) !==
         null;
+      let isFootnoteRef = false;
       if (isFragment) {
         const normalizedFragment = normalizeFragmentHref(
           rawHref,
@@ -2035,6 +2106,10 @@ function sanitizeHtmlInternal(
         );
         if (normalizedFragment) {
           attrs.href = normalizedFragment;
+          isFootnoteRef = isSemanticFootnoteRefAnchor(
+            attrs,
+            normalizedFragment,
+          );
         } else {
           delete attrs.href;
         }
@@ -2057,6 +2132,11 @@ function sanitizeHtmlInternal(
           delete attrs.rel;
           delete attrs.referrerpolicy;
         }
+      }
+      if (isFootnoteRef) {
+        attrs['data-footnote-ref'] = 'true';
+      } else {
+        delete attrs['data-footnote-ref'];
       }
     } else if (tagName === 'img') {
       const { src: resolvedSrc, promotedFromLazyAttr } = resolveSanitizedImgSrc(
