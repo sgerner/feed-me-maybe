@@ -3417,15 +3417,53 @@
   }
 
   /**
+   * @param {CachedArticle} article
+   * @returns {HTMLElement | null}
+   */
+  function createOfflineEnclosureNotice(article) {
+    const url = resolveSafeHttpHref(article.enclosure_url);
+    if (!url) return null;
+    const t = (article.enclosure_type || '').trim();
+    const k = (article.enclosure_kind || '').trim();
+    const p = new URL(url).pathname;
+    const rawKind =
+      /^(audio|video)\//i.exec(t)?.[1] ||
+      (!t || /^(?:application|binary)\/octet-stream(?:\s*;|$)/i.test(t)
+        ? /^(?:audio|video)$/i.test(k)
+          ? k
+          : /\.(?:mp3|m4a|ogg|oga|opus|wav|aac|flac|weba)$/i.test(p)
+            ? 'audio'
+            : /\.(?:mp4|webm|mov|m4v|ogv)$/i.test(p)
+              ? 'video'
+              : ''
+        : '');
+    if (!rawKind) return null;
+    const label = `Attached ${rawKind.toLowerCase()}`;
+    const box = createEl('section');
+    box.className = 'offline-enclosure';
+    box.setAttribute('aria-label', label);
+    const link = createEl('a');
+    link.href = url;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.textContent = 'Download';
+    box.append(`${label} requires a connection. `, link);
+    return box;
+  }
+
+  /**
    * @param {HTMLElement} container
    * @param {string | null | undefined} rawHtml
    * @param {string | null | undefined} [baseUrl]
+   * @param {boolean} [allowEmpty]
    */
-  function renderRichBody(container, rawHtml, baseUrl) {
+  function renderRichBody(container, rawHtml, baseUrl, allowEmpty) {
     container.replaceChildren();
     let source = String(rawHtml || '').trim();
     if (!source) {
-      container.textContent = 'This article has no cached text.';
+      if (!allowEmpty) {
+        container.textContent = 'This article has no cached text.';
+      }
       return;
     }
     let isHtmlPayload = looksLikeOfflineRawHtml(source);
@@ -6657,7 +6695,13 @@
     if (resolvedArticleLang) {
       body.setAttribute('lang', resolvedArticleLang);
     }
-    renderRichBody(body, article.content || article.summary, readerBaseUrl);
+    const enclosureNotice = createOfflineEnclosureNotice(article);
+    renderRichBody(
+      body,
+      article.content || article.summary,
+      readerBaseUrl,
+      Boolean(enclosureNotice),
+    );
     appendOfflineImageTitleCaptions(body);
 
     const outlineHeadings = extractOfflineOutlineHeadings(body, article.title);
@@ -7598,11 +7642,9 @@
     if (outlineControl) {
       results.append(outlineControl.nav);
     }
-    if (heroContainer) {
-      results.append(heroContainer, body, actionBar);
-    } else {
-      results.append(body, actionBar);
-    }
+    if (heroContainer) results.append(heroContainer);
+    if (enclosureNotice) results.append(enclosureNotice);
+    results.append(body, actionBar);
     const matchingButton = findByAttribute(
       actionBar,
       'button',

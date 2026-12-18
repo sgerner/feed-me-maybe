@@ -7467,6 +7467,82 @@ describe('offline PWA contract', () => {
       expect(noneBody.getAttribute('dir')).toBe('auto');
     });
 
+    it('renders offline enclosure notices for enclosure-only audio and video items and rejects unsafe URLs in static/offline.js', async () => {
+      const audioOnlyEnv = await bootOfflinePage({
+        pathname: '/articles/offline-enc-audio',
+        articles: [
+          {
+            id: 'offline-enc-audio',
+            url: 'https://podcast.example/ep1',
+            title: 'Podcast Episode 1',
+            summary: '',
+            content: '',
+            enclosure_url: 'https://cdn.podcast.example/ep1.mp3',
+            enclosure_type: 'audio/mpeg',
+            enclosure_kind: 'audio',
+            enclosure_length: 12 * 1024 * 1024,
+          },
+        ],
+      });
+      const audioNotice =
+        audioOnlyEnv.results.querySelector('.offline-enclosure');
+      expect(audioNotice).not.toBeNull();
+      expect(audioNotice?.getAttribute('aria-label')).toBe('Attached audio');
+      expect(audioNotice?.textContent).toContain(
+        'Attached audio requires a connection.',
+      );
+      expect(audioNotice?.querySelector('a')?.getAttribute('href')).toBe(
+        'https://cdn.podcast.example/ep1.mp3',
+      );
+      expect(
+        audioOnlyEnv.results.querySelector('.article-body')?.textContent,
+      ).not.toContain('This article has no cached text.');
+
+      const videoWithBodyEnv = await bootOfflinePage({
+        pathname: '/articles/offline-enc-video',
+        articles: [
+          {
+            id: 'offline-enc-video',
+            url: 'https://video.example/watch/99',
+            title: 'Video Talk',
+            content: '<p>Speaker notes</p>',
+            enclosure_url: 'https://video.example/stream/99',
+            enclosure_type: 'application/octet-stream',
+            enclosure_kind: 'video',
+          },
+        ],
+      });
+      const videoNotice =
+        videoWithBodyEnv.results.querySelector('.offline-enclosure');
+      expect(videoNotice?.getAttribute('aria-label')).toBe('Attached video');
+      expect(videoNotice?.textContent).toContain(
+        'Attached video requires a connection.',
+      );
+      expect(
+        videoWithBodyEnv.results.querySelector('.article-body')?.textContent,
+      ).toContain('Speaker notes');
+
+      const unsafeEnv = await bootOfflinePage({
+        pathname: '/articles/offline-enc-unsafe',
+        articles: [
+          {
+            id: 'offline-enc-unsafe',
+            url: 'https://example.com/unsafe',
+            title: 'Unsafe Enclosure',
+            summary: '',
+            content: '',
+            enclosure_url: 'javascript:alert(1)',
+            enclosure_type: 'audio/mpeg',
+            enclosure_kind: 'audio',
+          },
+        ],
+      });
+      expect(unsafeEnv.results.querySelector('.offline-enclosure')).toBeNull();
+      expect(
+        unsafeEnv.results.querySelector('.article-body')?.textContent,
+      ).toContain('This article has no cached text.');
+    });
+
     it('preserves window.scrollY across rerenderReader actions, restores saved progress and checkpoints, queues and replays reading_checkpoint with payload, auto-reads saved articles at 95%, and flushes on visibilitychange and pagehide in static/offline.js', async () => {
       let currentScrollY = 0;
       const scrollToCalls: number[] = [];
