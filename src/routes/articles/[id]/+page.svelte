@@ -6325,7 +6325,7 @@
   const SWIPE_LONG_LEFT_THRESHOLD = 168;
   const SWIPE_MAX_VERTICAL_DRIFT = 72;
   const SWIPE_EXCLUDED_SELECTOR =
-    'a, button, summary, details, input, select, textarea, table, pre, code, img, picture, figure, header, nav, .reader-action-bar, [data-reader-more], [role="dialog"], [aria-modal="true"], [contenteditable="true"], [data-no-reader-swipe]';
+    'a, button, summary, details, input, select, textarea, audio, video, table, pre, code, img, picture, figure, header, nav, .reader-action-bar, [data-reader-more], [role="dialog"], [aria-modal="true"], [contenteditable="true"], [data-no-reader-swipe]';
 
   const swipeHintLabel = $derived.by(() => {
     if (swipeOffsetX > SWIPE_ACTION_THRESHOLD) {
@@ -7439,6 +7439,7 @@
           <section
             id="reader-enclosure-player"
             data-tts-ignore
+            data-no-reader-swipe
             aria-label={resolvedEnclosure.kind === 'video'
               ? 'Attached video'
               : 'Attached audio'}

@@ -4398,4 +4398,249 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     );
     await genericMimeMounted.unmountPage();
   });
+
+  it('excludes enclosure media players and inline audio/video elements from horizontal reader touch swipes', async () => {
+    const dispatchTouchPointer = (
+      el: Element,
+      type: 'pointerdown' | 'pointermove' | 'pointerup',
+      clientX: number,
+      clientY = 200,
+    ) => {
+      const event = Object.assign(
+        new Event(type, { bubbles: true, cancelable: true }),
+        {
+          pointerType: 'touch',
+          isPrimary: true,
+          clientX,
+          clientY,
+        },
+      );
+      el.dispatchEvent(event);
+    };
+
+    const getTriageActions = (fetchMock: ReturnType<typeof vi.fn>) =>
+      fetchMock.mock.calls
+        .filter(([url]) => String(url) === '/api/article-state')
+        .map(([, init]) => {
+          const body =
+            typeof (init as RequestInit | undefined)?.body === 'string'
+              ? (JSON.parse((init as RequestInit).body as string) as {
+                  action?: string;
+                })
+              : null;
+          return body?.action ?? null;
+        })
+        .filter(
+          (action): action is string =>
+            action === 'save' || action === 'hide' || action === 'reject',
+        );
+
+    const assertNoSwipeHint = (target: Element) => {
+      expect(target.textContent).not.toContain('Release to Save');
+      expect(target.textContent).not.toContain('Release to Hide');
+      expect(target.textContent).not.toContain('Release to Dislike & Hide');
+    };
+
+    const audioMounted = await mountReaderPage({
+      articleOverrides: {
+        id: 'art-swipe-media',
+        enclosure_url: 'https://cdn.example.com/episodes/ep-swipe.mp3',
+        enclosure_type: 'audio/mpeg',
+        enclosure_length: 8 * 1024 * 1024,
+      },
+      content: '<p>Regular article prose paragraph.</p>',
+    });
+
+    const enclosureSection = audioMounted.target.querySelector(
+      '#reader-enclosure-player',
+    );
+    expect(enclosureSection).not.toBeNull();
+    expect(enclosureSection?.hasAttribute('data-no-reader-swipe')).toBe(true);
+
+    const articlePanel = audioMounted.target.querySelector(
+      '#reader-article-panel',
+    );
+    expect(articlePanel).not.toBeNull();
+
+    const inlineAudio = audioMounted.document.createElement('audio');
+    inlineAudio.setAttribute('controls', '');
+    inlineAudio.setAttribute('src', 'https://cdn.example.com/inline.mp3');
+    const inlineVideo = audioMounted.document.createElement('video');
+    inlineVideo.setAttribute('controls', '');
+    inlineVideo.setAttribute('src', 'https://cdn.example.com/inline.mp4');
+    articlePanel!.appendChild(inlineAudio);
+    articlePanel!.appendChild(inlineVideo);
+
+    const enclosureAudio = enclosureSection?.querySelector('audio');
+    const proseParagraph = articlePanel?.querySelector('p');
+    expect(enclosureAudio).not.toBeNull();
+    expect(proseParagraph).not.toBeNull();
+
+    const excludedTargets = [
+      enclosureAudio!,
+      enclosureSection!,
+      inlineAudio,
+      inlineVideo,
+    ];
+
+    for (const el of excludedTargets) {
+      for (const deltaX of [120, -120, -200]) {
+        dispatchTouchPointer(el, 'pointerdown', 240);
+        dispatchTouchPointer(el, 'pointermove', 240 + deltaX);
+        await audioMounted.flushUi();
+        assertNoSwipeHint(audioMounted.target);
+        dispatchTouchPointer(el, 'pointerup', 240 + deltaX);
+        await audioMounted.flushUi();
+      }
+    }
+
+    // Starting on prose and releasing on an excluded media element or enclosure must not fire triage
+    for (const endTarget of [enclosureSection!, inlineAudio, inlineVideo]) {
+      dispatchTouchPointer(proseParagraph!, 'pointerdown', 240);
+      dispatchTouchPointer(proseParagraph!, 'pointermove', 360);
+      await audioMounted.flushUi();
+      dispatchTouchPointer(endTarget, 'pointerup', 360);
+      await audioMounted.flushUi();
+    }
+
+    expect(getTriageActions(audioMounted.fetchMock)).toEqual([]);
+    await audioMounted.unmountPage();
+
+    const videoMounted = await mountReaderPage({
+      articleOverrides: {
+        id: 'art-swipe-video-enc',
+        enclosure_url: 'https://cdn.example.com/videos/demo-swipe.mp4',
+        enclosure_type: 'video/mp4',
+        enclosure_length: null,
+      },
+      content: '<p>Video show notes.</p>',
+    });
+
+    const videoSection = videoMounted.target.querySelector(
+      '#reader-enclosure-player',
+    );
+    const enclosureVideo = videoSection?.querySelector('video');
+    expect(videoSection?.hasAttribute('data-no-reader-swipe')).toBe(true);
+    expect(enclosureVideo).not.toBeNull();
+
+    for (const deltaX of [120, -120, -200]) {
+      dispatchTouchPointer(enclosureVideo!, 'pointerdown', 240);
+      dispatchTouchPointer(enclosureVideo!, 'pointermove', 240 + deltaX);
+      await videoMounted.flushUi();
+      assertNoSwipeHint(videoMounted.target);
+      dispatchTouchPointer(enclosureVideo!, 'pointerup', 240 + deltaX);
+      await videoMounted.flushUi();
+    }
+
+    expect(getTriageActions(videoMounted.fetchMock)).toEqual([]);
+    await videoMounted.unmountPage();
+  });
+
+  it('preserves horizontal touch swipe triage on regular article prose', async () => {
+    const dispatchTouchPointer = (
+      el: Element,
+      type: 'pointerdown' | 'pointermove' | 'pointerup',
+      clientX: number,
+      clientY = 200,
+    ) => {
+      const event = Object.assign(
+        new Event(type, { bubbles: true, cancelable: true }),
+        {
+          pointerType: 'touch',
+          isPrimary: true,
+          clientX,
+          clientY,
+        },
+      );
+      el.dispatchEvent(event);
+    };
+
+    const getTriageActions = (fetchMock: ReturnType<typeof vi.fn>) =>
+      fetchMock.mock.calls
+        .filter(([url]) => String(url) === '/api/article-state')
+        .map(([, init]) => {
+          const body =
+            typeof (init as RequestInit | undefined)?.body === 'string'
+              ? (JSON.parse((init as RequestInit).body as string) as {
+                  action?: string;
+                })
+              : null;
+          return body?.action ?? null;
+        })
+        .filter(
+          (action): action is string =>
+            action === 'save' || action === 'hide' || action === 'reject',
+        );
+
+    const saveMounted = await mountReaderPage({
+      articleOverrides: {
+        id: 'art-swipe-prose-save',
+        enclosure_url: 'https://cdn.example.com/episodes/ep-prose.mp3',
+        enclosure_type: 'audio/mpeg',
+      },
+      content: '<p>Swipeable article paragraph.</p>',
+    });
+
+    const saveProse = saveMounted.target.querySelector(
+      '#reader-article-panel p',
+    );
+    expect(saveProse).not.toBeNull();
+
+    // Right swipe -> Save
+    dispatchTouchPointer(saveProse!, 'pointerdown', 100);
+    dispatchTouchPointer(saveProse!, 'pointermove', 220);
+    await saveMounted.flushUi();
+    expect(saveMounted.target.textContent).toContain('Release to Save');
+    dispatchTouchPointer(saveProse!, 'pointerup', 220);
+    await saveMounted.flushUi();
+    expect(getTriageActions(saveMounted.fetchMock)).toEqual(['save']);
+    await saveMounted.unmountPage();
+
+    // Left swipe -> Hide
+    const hideMounted = await mountReaderPage({
+      articleOverrides: {
+        id: 'art-swipe-prose-hide',
+      },
+      content: '<p>Swipeable paragraph for hide.</p>',
+    });
+
+    const hideProse = hideMounted.target.querySelector(
+      '#reader-article-panel p',
+    );
+    expect(hideProse).not.toBeNull();
+
+    dispatchTouchPointer(hideProse!, 'pointerdown', 260);
+    dispatchTouchPointer(hideProse!, 'pointermove', 140);
+    await hideMounted.flushUi();
+    expect(hideMounted.target.textContent).toContain('Release to Hide');
+    dispatchTouchPointer(hideProse!, 'pointerup', 140);
+    await hideMounted.flushUi();
+    expect(getTriageActions(hideMounted.fetchMock)).toEqual(['hide']);
+    await hideMounted.unmountPage();
+
+    // Long left swipe -> Dislike & Hide
+    const dislikeMounted = await mountReaderPage({
+      articleOverrides: {
+        id: 'art-swipe-prose-dislike',
+      },
+      content: '<p>Another swipeable paragraph.</p>',
+    });
+
+    const dislikeProse = dislikeMounted.target.querySelector(
+      '#reader-article-panel p',
+    );
+    expect(dislikeProse).not.toBeNull();
+
+    dispatchTouchPointer(dislikeProse!, 'pointerdown', 280);
+    dispatchTouchPointer(dislikeProse!, 'pointermove', 80);
+    await dislikeMounted.flushUi();
+    expect(dislikeMounted.target.textContent).toContain(
+      'Release to Dislike & Hide',
+    );
+    dispatchTouchPointer(dislikeProse!, 'pointerup', 80);
+    await dislikeMounted.flushUi();
+
+    expect(getTriageActions(dislikeMounted.fetchMock)).toEqual(['reject']);
+    await dislikeMounted.unmountPage();
+  });
 });
