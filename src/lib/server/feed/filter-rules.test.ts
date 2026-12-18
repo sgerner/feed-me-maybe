@@ -32,6 +32,16 @@ import {
 import { PATCH as patchFeed } from '../../../routes/api/feeds/[id]/+server.ts';
 
 describe('feed filter rules engine', () => {
+  it('treats unknown prefixes as literal text even when inherited by objects', () => {
+    const keepRules = parseFilterRules('constructor: example');
+    expect(
+      evaluateFeedFilterRules(
+        { title: 'Constructor: Example' },
+        { blockRules: [], keepRules },
+      ),
+    ).toEqual({ hide: false });
+  });
+
   it('parses rules ignoring blank lines, whitespace, and empty prefixed patterns', () => {
     const parsed = parseFilterRules(
       '  Sponsored  \n\n  title: Podcast \r\n  AUTHOR: Jane Doe  \n  url: /ads/ \n  tag: Promo \n  title:   \n',

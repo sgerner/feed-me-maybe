@@ -147,8 +147,8 @@ export function parseFilterRules(
     const colonIndex = line.indexOf(':');
     if (colonIndex > 0) {
       const prefix = line.slice(0, colonIndex).trim().toLowerCase();
-      const mappedField = FIELD_PREFIX_MAP[prefix];
-      if (mappedField) {
+      if (Object.hasOwn(FIELD_PREFIX_MAP, prefix)) {
+        const mappedField = FIELD_PREFIX_MAP[prefix];
         const pattern = line.slice(colonIndex + 1).trim();
         if (!pattern) continue;
         rules.push({

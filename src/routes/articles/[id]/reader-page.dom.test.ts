@@ -16,6 +16,7 @@ import { SHORTCUT_SHELL_CONTEXT_KEY } from '#lib/utils/keyboard-shortcuts.ts';
 import {
   READER_SPEECH_DESCRIPTION_ID,
   SPEECH_RATE_STORAGE_KEY,
+  extractReaderSpeechBlocks,
 } from '#lib/utils/reader-tts.ts';
 import { hasExactVisibleLabelPrefix } from '#lib/utils/toggle-button.ts';
 import Page from './+page.svelte';
@@ -4803,5 +4804,172 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
       mounted.target.querySelector('#reader-enclosure-playback-error'),
     ).toBeNull();
     await mounted.unmountPage();
+  });
+
+  it('wraps non-empty reader code blocks with data-tts-ignore language headers and copy controls across body and summary, handles clipboard errors, and cleans up on re-render', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const mounted = await mountReaderPage({
+      content: [
+        '<p>Intro paragraph.</p>',
+        '<pre><code class="language-typescript">const x = 1;\nconsole.log(x);</code></pre>',
+        '<pre class="lang-python"><code>print("hi")</code></pre>',
+        '<pre><code>plain</code> snippet</pre>',
+        '<pre><code>   \n  </code></pre>',
+        '<p>Outro paragraph.</p>',
+      ].join(''),
+    });
+
+    const originalClipboardDescriptor = Object.getOwnPropertyDescriptor(
+      globalThis.navigator,
+      'clipboard',
+    );
+    Object.defineProperty(globalThis.navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
+    try {
+      const panel = mounted.target.querySelector('#reader-article-panel')!;
+      const wrappers = panel.querySelectorAll('.reader-code-block');
+      expect(wrappers.length).toBe(3);
+
+      // Empty <pre> is left unwrapped
+      const allPres = panel.querySelectorAll('pre');
+      expect(allPres.length).toBe(4);
+      expect(allPres[3].closest('.reader-code-block')).toBeNull();
+      expect(allPres[0].getAttribute('tabindex')).toBe('0');
+
+      // Block 1: language from code[data-language]
+      const firstHeader = wrappers[0].querySelector('.reader-code-header');
+      expect(firstHeader?.hasAttribute('data-tts-ignore')).toBe(true);
+      expect(
+        firstHeader?.querySelector('.reader-code-language')?.textContent,
+      ).toBe('typescript');
+      const firstCopyBtn = firstHeader?.querySelector<HTMLButtonElement>(
+        '.reader-code-copy-btn',
+      );
+      expect(firstCopyBtn?.textContent).toBe('Copy');
+      expect(firstCopyBtn?.getAttribute('aria-label')).toBe(
+        'Copy typescript code',
+      );
+
+      // Block 2: language from pre[data-language]
+      expect(
+        wrappers[1].querySelector('.reader-code-language')?.textContent,
+      ).toBe('python');
+
+      // Block 3: no language badge, Copy button still rendered
+      expect(wrappers[2].querySelector('.reader-code-language')).toBeNull();
+      const plainCopyBtn = wrappers[2].querySelector<HTMLButtonElement>(
+        '.reader-code-copy-btn',
+      );
+      expect(plainCopyBtn?.textContent).toBe('Copy');
+      expect(plainCopyBtn?.getAttribute('aria-label')).toBe('Copy code');
+      plainCopyBtn?.click();
+      await Promise.resolve();
+      expect(writeText).toHaveBeenCalledWith('plain snippet');
+      writeText.mockClear();
+
+      // TTS extraction ignores code headers and code blocks
+      const ttsBlocks = extractReaderSpeechBlocks(panel);
+      expect(ttsBlocks.map((b) => b.text)).toEqual([
+        'Intro paragraph.',
+        'Outro paragraph.',
+      ]);
+
+      // Clicking Copy copies only the code text and shows temporary Copied feedback
+      vi.useFakeTimers();
+      try {
+        mounted.dispatchPrimaryClick(firstCopyBtn!);
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(writeText).toHaveBeenCalledTimes(1);
+        expect(writeText).toHaveBeenCalledWith('const x = 1;\nconsole.log(x);');
+        expect(firstCopyBtn?.textContent).toBe('Copied');
+        expect(firstCopyBtn?.getAttribute('data-copied')).toBe('true');
+
+        vi.advanceTimersByTime(2000);
+        expect(firstCopyBtn?.textContent).toBe('Copy');
+        expect(firstCopyBtn?.hasAttribute('data-copied')).toBe(false);
+
+        // Re-render cleans up previous wrappers/timers and re-enhances new content
+        mounted.dispatchPrimaryClick(firstCopyBtn!);
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(firstCopyBtn?.textContent).toBe('Copied');
+
+        mounted.setPageData({
+          article: {
+            id: 'art-2',
+            title: 'Summary fallback article',
+            url: 'https://example.com/articles/2',
+            author: 'Ada',
+            content: '',
+            summary: '```bash\necho "from summary"\n```',
+            published_at: 1700000000000,
+            feed_id: 'feed-1',
+            feed_title: 'Test Feed',
+            is_read: 0,
+            is_saved: 0,
+            is_liked: 0,
+            is_disliked: 0,
+            is_hidden: 0,
+          },
+          feed: {
+            id: 'feed-1',
+            title: 'Test Feed',
+            url: 'https://example.com',
+          },
+          adjacent: { prev: null, next: null },
+          highlights: [],
+          readingCheckpoint: null,
+        });
+        await mounted.flushUi();
+
+        const summaryWrappers = panel.querySelectorAll('.reader-code-block');
+        expect(summaryWrappers.length).toBe(1);
+        expect(
+          summaryWrappers[0].querySelector('.reader-code-language')
+            ?.textContent,
+        ).toBe('bash');
+
+        // Rejected clipboard write does not throw or flip label to Copied
+        writeText.mockRejectedValueOnce(new Error('Permission denied'));
+        const summaryCopyBtn =
+          summaryWrappers[0].querySelector<HTMLButtonElement>(
+            '.reader-code-copy-btn',
+          )!;
+        mounted.dispatchPrimaryClick(summaryCopyBtn);
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(summaryCopyBtn.textContent).toBe('Copy');
+
+        // Missing clipboard API does not throw
+        Object.defineProperty(navigator, 'clipboard', {
+          configurable: true,
+          value: undefined,
+        });
+        mounted.dispatchPrimaryClick(summaryCopyBtn);
+        await Promise.resolve();
+        expect(summaryCopyBtn.textContent).toBe('Copy');
+
+        // Advancing timers after cleanup does not throw
+        vi.advanceTimersByTime(3000);
+      } finally {
+        vi.useRealTimers();
+      }
+
+      await mounted.unmountPage();
+    } finally {
+      if (originalClipboardDescriptor) {
+        Object.defineProperty(
+          navigator,
+          'clipboard',
+          originalClipboardDescriptor,
+        );
+      } else {
+        delete (navigator as { clipboard?: unknown }).clipboard;
+      }
+    }
   });
 });
