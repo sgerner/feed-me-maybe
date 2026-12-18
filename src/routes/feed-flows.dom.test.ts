@@ -3977,4 +3977,131 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
       }
     }
   });
+
+  it('displays an offline attached-media notice in cachedReader for enclosure-only audio and video items and rejects unsafe URLs', async () => {
+    const originalEventSource = globalThis.EventSource;
+    globalThis.EventSource = class {
+      addEventListener() {}
+      close() {}
+    } as unknown as typeof EventSource;
+
+    try {
+      let openCachedArticle:
+        | ((
+            article: Record<string, unknown>,
+            options?: { origin?: string | null },
+          ) => Promise<void>)
+        | undefined;
+
+      const children = createRawSnippet(() => ({
+        render: () => '<div id="cached-enclosure-probe">List</div>',
+        setup: () => {
+          openCachedArticle = getContext('openCachedArticle');
+        },
+      }));
+
+      const audioOnly = {
+        id: 'enc-audio-only',
+        title: 'Podcast Episode 42',
+        url: 'https://podcast.example/ep42',
+        content: '',
+        summary: '',
+        enclosure_url: 'https://cdn.podcast.example/ep42.mp3',
+        enclosure_type: 'audio/mpeg',
+        enclosure_kind: 'audio',
+        enclosure_length: 15 * 1024 * 1024,
+        read: false,
+        saved: false,
+        hidden: false,
+        thumbs_down: false,
+      };
+      const unsafeOnly = {
+        id: 'enc-unsafe-only',
+        title: 'Unsafe Enclosure Item',
+        url: 'https://example.com/unsafe',
+        content: '',
+        summary: '',
+        enclosure_url: 'javascript:alert(1)',
+        enclosure_type: 'video/mp4',
+        enclosure_kind: 'video',
+        read: false,
+        saved: false,
+        hidden: false,
+        thumbs_down: false,
+      };
+      offlineMocks.getCachedArticles.mockResolvedValue([audioOnly, unsafeOnly]);
+      offlineMocks.applyMutationToArticle.mockImplementation(
+        (article: Record<string, unknown>) => ({ ...article }),
+      );
+
+      pageState.page.url = new URL('http://localhost/inbox');
+      pageState.page.route = { id: '/inbox' };
+      const layoutData = {
+        sessionId: 'sess-enc',
+        userId: 'admin',
+        feeds: [],
+        pinnedSearches: [],
+        totalFeeds: 1,
+        pausedFeeds: 0,
+        feedCategories: ['Podcasts'],
+        globalSettings: { articleOpenMode: 'app' as const, hideOnOpen: false },
+      };
+      pageState.page.data = layoutData;
+
+      mounted = mount(Layout, {
+        target: env.container,
+        props: {
+          children,
+          data: layoutData,
+        },
+      });
+      flushSync();
+
+      const dialog = env.container.querySelector('dialog') as HTMLDialogElement;
+      Object.defineProperty(dialog, 'open', {
+        configurable: true,
+        get: () => dialog.hasAttribute('open'),
+      });
+      dialog.showModal = vi.fn(() => {
+        dialog.setAttribute('open', '');
+      });
+      dialog.close = vi.fn(() => {
+        dialog.removeAttribute('open');
+        dialog.dispatchEvent(new Event('close'));
+      });
+
+      await openCachedArticle!(audioOnly, { origin: '/inbox' });
+      await tick();
+      flushSync();
+
+      const notice = dialog.querySelector('#offline-enclosure-notice');
+      expect(notice).not.toBeNull();
+      expect(notice?.getAttribute('aria-label')).toBe('Attached audio');
+      expect(notice?.textContent).toContain('Attached audio (15 MB)');
+      expect(notice?.textContent).toContain(
+        'Streaming audio requires a connection',
+      );
+      expect(notice?.querySelector('a')?.getAttribute('href')).toBe(
+        'https://cdn.podcast.example/ep42.mp3',
+      );
+      expect(dialog.textContent).not.toContain(
+        'This article’s text is unavailable offline.',
+      );
+
+      await openCachedArticle!(unsafeOnly, { origin: '/inbox' });
+      await tick();
+      flushSync();
+
+      expect(dialog.querySelector('#offline-enclosure-notice')).toBeNull();
+      expect(dialog.textContent).toContain(
+        'This article’s text is unavailable offline.',
+      );
+    } finally {
+      if (originalEventSource === undefined) {
+        delete (globalThis as unknown as Record<string, unknown>).EventSource;
+      } else {
+        globalThis.EventSource = originalEventSource;
+      }
+    }
+  });
 });

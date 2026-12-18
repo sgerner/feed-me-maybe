@@ -4643,4 +4643,43 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     expect(getTriageActions(dislikeMounted.fetchMock)).toEqual(['reject']);
     await dislikeMounted.unmountPage();
   });
+
+  it('displays an accessible playback error on audio/video error events and clears it on canplay', async () => {
+    const mounted = await mountReaderPage({
+      articleOverrides: {
+        id: 'art-audio-err',
+        enclosure_url: 'https://cdn.example.com/episodes/fail.mp3',
+        enclosure_type: 'audio/mpeg',
+        enclosure_length: 2 * 1024 * 1024,
+      },
+      content: '<p>Show notes</p>',
+    });
+
+    expect(
+      mounted.target.querySelector('#reader-enclosure-offline-hint'),
+    ).toBeNull();
+    expect(
+      mounted.target.querySelector('#reader-enclosure-playback-error'),
+    ).toBeNull();
+
+    const audioEl = mounted.target.querySelector<HTMLAudioElement>(
+      '#reader-enclosure-player audio',
+    )!;
+    audioEl.dispatchEvent(new Event('error'));
+    flushSync();
+
+    const errEl = mounted.target.querySelector(
+      '#reader-enclosure-playback-error',
+    );
+    expect(errEl).not.toBeNull();
+    expect(errEl?.getAttribute('role')).toBe('alert');
+    expect(errEl?.textContent).toContain('Unable to load this audio');
+
+    audioEl.dispatchEvent(new Event('canplay'));
+    flushSync();
+    expect(
+      mounted.target.querySelector('#reader-enclosure-playback-error'),
+    ).toBeNull();
+    await mounted.unmountPage();
+  });
 });

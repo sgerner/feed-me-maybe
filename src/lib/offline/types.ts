@@ -103,6 +103,10 @@ export interface OfflineArticle {
   content?: string | null;
   body_origin?: string | null;
   image_url?: string | null;
+  enclosure_url?: string | null;
+  enclosure_type?: string | null;
+  enclosure_kind?: string | null;
+  enclosure_length?: number | null;
   language?: string | null;
   categories?: string | null;
   published_at?: number | null;

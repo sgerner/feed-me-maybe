@@ -1098,6 +1098,10 @@ function hasCachedArticleChanged(
     (previous.content ?? null) !== (next.content ?? null) ||
     (previous.body_origin ?? null) !== (next.body_origin ?? null) ||
     (previous.image_url ?? null) !== (next.image_url ?? null) ||
+    (previous.enclosure_url ?? null) !== (next.enclosure_url ?? null) ||
+    (previous.enclosure_type ?? null) !== (next.enclosure_type ?? null) ||
+    (previous.enclosure_kind ?? null) !== (next.enclosure_kind ?? null) ||
+    (previous.enclosure_length ?? null) !== (next.enclosure_length ?? null) ||
     (previous.language ?? null) !== (next.language ?? null) ||
     (previous.categories ?? null) !== (next.categories ?? null) ||
     (previous.published_at ?? null) !== (next.published_at ?? null) ||
