@@ -237,6 +237,7 @@ describe('offline data-envelope synthesis', () => {
     ).toEqual({
       feeds: [],
       userId: 'reader-scope',
+      initialSubscribeUrl: '',
       offlineFallback: true,
     });
 

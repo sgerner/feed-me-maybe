@@ -8,6 +8,8 @@ import {
 } from '#lib/server/feed/fetcher.ts';
 import {
   MAX_FEED_RESPONSE_BYTES,
+  MAX_JSON_RESPONSE_BYTES,
+  SafeFetchError,
   fetchSafe,
   readResponseText,
   validatePublicUrl,
@@ -287,6 +289,23 @@ function isBlueskyHost(hostname: string): boolean {
   return lower === 'bsky.app' || lower === 'www.bsky.app';
 }
 
+function isSubstackSubdomainHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  if (
+    !lower.endsWith('.substack.com') ||
+    lower === 'www.substack.com' ||
+    lower === 'open.substack.com'
+  ) {
+    return false;
+  }
+  const subdomain = lower.slice(0, -'.substack.com'.length);
+  return /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(subdomain);
+}
+
+function isApplePodcastsHost(hostname: string): boolean {
+  return hostname.toLowerCase() === 'podcasts.apple.com';
+}
+
 function safeDecodePathSegment(segment: string): string | null {
   try {
     const decoded = decodeURIComponent(segment).trim();
@@ -481,6 +500,14 @@ export function inferStreamLabelFromFeedUrl(url: string): string | undefined {
       segments[2].toLowerCase() === 'rss'
     ) {
       return 'Profile';
+    }
+    return undefined;
+  }
+
+  if (isSubstackSubdomainHost(parsed.hostname)) {
+    const segments = parsed.pathname.split('/').filter(Boolean);
+    if (segments.length === 1 && segments[0].toLowerCase() === 'feed') {
+      return 'Publication';
     }
     return undefined;
   }
@@ -1350,6 +1377,260 @@ function buildBlueskySpecs(parsed: URL): SynthesizedSpec[] | null {
   ];
 }
 
+function buildSubstackSpecs(parsed: URL): SynthesizedSpec[] | null {
+  const lowerHost = parsed.hostname.toLowerCase();
+  const segments = parsed.pathname.split('/').filter(Boolean);
+  let rawSlug: string | null = null;
+
+  if (lowerHost === 'substack.com' || lowerHost === 'www.substack.com') {
+    if (segments.length >= 1 && segments[0].startsWith('@')) {
+      rawSlug = safeDecodePathSegment(segments[0].slice(1));
+    }
+  } else if (lowerHost === 'open.substack.com') {
+    if (segments.length >= 2 && segments[0].toLowerCase() === 'pub') {
+      rawSlug = safeDecodePathSegment(segments[1]);
+    }
+  } else {
+    return null;
+  }
+
+  if (!rawSlug) return null;
+  const slug = rawSlug.toLowerCase();
+  if (
+    slug === 'www' ||
+    slug === 'open' ||
+    !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(slug)
+  ) {
+    return null;
+  }
+
+  return [
+    {
+      url: `https://${slug}.substack.com/feed`,
+      streamLabel: 'Publication',
+      mimeType: 'application/rss+xml',
+      formatHint: 'rss',
+    },
+  ];
+}
+
+function extractApplePodcastId(parsed: URL): string | null {
+  if (!isApplePodcastsHost(parsed.hostname)) return null;
+  const match = /\/id(\d{1,20})(?:\/|$)/i.exec(parsed.pathname);
+  return match ? match[1] : null;
+}
+
+async function fetchApplePodcastLookup(input: {
+  podcastId: string;
+  overallDeadline: AbortSignal;
+  requestedUseProxy: boolean;
+  canFallbackToProxy: boolean;
+  effectiveProxyBaseUrl?: string;
+  userAgent?: string;
+}): Promise<
+  | {
+      ok: true;
+      feedUrl: string;
+      collectionName: string;
+      useProxy: boolean;
+      autoEnabledProxy: boolean;
+    }
+  | {
+      ok: false;
+      useProxy: boolean;
+      httpStatus?: number;
+      error: string;
+      errorCode?: SafeFetchError['code'];
+    }
+> {
+  const {
+    podcastId,
+    overallDeadline,
+    requestedUseProxy,
+    canFallbackToProxy,
+    effectiveProxyBaseUrl,
+    userAgent,
+  } = input;
+
+  const lookupUrl = validatePublicUrl(
+    `https://itunes.apple.com/lookup?id=${encodeURIComponent(podcastId)}&entity=podcast`,
+  ).href;
+
+  // Never forward user Authorization or Cookie headers to itunes.apple.com
+  const headers: Record<string, string> = {
+    'User-Agent': userAgent?.trim() || 'FeedMeMaybe/1.0 RSS Reader',
+    Accept: 'application/json, text/javascript;q=0.9, text/plain;q=0.8',
+  };
+  const allowedContentTypes = [
+    'application/json',
+    'text/javascript',
+    'text/plain',
+  ];
+
+  const runFetch = async (proxyUrl?: string) => {
+    const signal = AbortSignal.any([
+      overallDeadline,
+      AbortSignal.timeout(PLATFORM_ATTEMPT_TIMEOUT_MS),
+    ]);
+    const { response } = await fetchSafe(
+      lookupUrl,
+      { headers, signal },
+      {
+        proxyBaseUrl: proxyUrl,
+        maxBytes: MAX_JSON_RESPONSE_BYTES,
+        allowedContentTypes,
+      },
+    );
+    if (!response.ok) {
+      await response.body?.cancel();
+      return {
+        ok: false as const,
+        httpStatus: response.status,
+        error: `Apple Podcasts lookup failed with HTTP error ${response.status}`,
+      };
+    }
+    const text = await readResponseText(response, MAX_JSON_RESPONSE_BYTES);
+    return { ok: true as const, text };
+  };
+
+  let useProxy = Boolean(requestedUseProxy && effectiveProxyBaseUrl);
+  let autoEnabledProxy = false;
+  let bodyText: string | null = null;
+  let failureHttpStatus: number | undefined;
+  let failureError = 'Failed to look up Apple Podcasts show';
+  let failureErrorCode: SafeFetchError['code'] | undefined;
+
+  try {
+    const initial = await runFetch(
+      useProxy ? effectiveProxyBaseUrl : undefined,
+    );
+    if (initial.ok) {
+      bodyText = initial.text;
+    } else {
+      failureHttpStatus = initial.httpStatus;
+      failureError = initial.error;
+      if (
+        !useProxy &&
+        canFallbackToProxy &&
+        effectiveProxyBaseUrl &&
+        !overallDeadline.aborted
+      ) {
+        try {
+          const proxied = await runFetch(effectiveProxyBaseUrl);
+          if (proxied.ok) {
+            bodyText = proxied.text;
+            useProxy = true;
+            autoEnabledProxy = true;
+          }
+        } catch {
+          // Keep original error
+        }
+      }
+    }
+  } catch (err) {
+    failureError =
+      err instanceof Error
+        ? err.message
+        : 'Failed to look up Apple Podcasts show';
+    if (err instanceof SafeFetchError) {
+      failureErrorCode = err.code;
+    }
+    if (
+      !useProxy &&
+      canFallbackToProxy &&
+      effectiveProxyBaseUrl &&
+      !overallDeadline.aborted &&
+      failureErrorCode !== 'invalid_url' &&
+      failureErrorCode !== 'private_network'
+    ) {
+      try {
+        const proxied = await runFetch(effectiveProxyBaseUrl);
+        if (proxied.ok) {
+          bodyText = proxied.text;
+          useProxy = true;
+          autoEnabledProxy = true;
+        }
+      } catch {
+        // Keep original error
+      }
+    }
+  }
+
+  if (bodyText === null) {
+    return {
+      ok: false,
+      useProxy,
+      ...(failureHttpStatus ? { httpStatus: failureHttpStatus } : {}),
+      ...(failureErrorCode ? { errorCode: failureErrorCode } : {}),
+      error: failureError,
+    };
+  }
+
+  let payload: unknown;
+  try {
+    payload = JSON.parse(bodyText);
+  } catch {
+    return {
+      ok: false,
+      useProxy,
+      error: 'Apple Podcasts lookup returned invalid JSON.',
+    };
+  }
+
+  const results =
+    payload &&
+    typeof payload === 'object' &&
+    Array.isArray((payload as { results?: unknown }).results)
+      ? ((payload as { results: unknown[] }).results as Record<
+          string,
+          unknown
+        >[])
+      : [];
+
+  const podcastEntry =
+    results.find(
+      (entry) =>
+        entry &&
+        typeof entry === 'object' &&
+        typeof entry.feedUrl === 'string' &&
+        entry.feedUrl.trim().length > 0 &&
+        (entry.kind === 'podcast' || entry.wrapperType === 'track'),
+    ) ??
+    results.find(
+      (entry) =>
+        entry &&
+        typeof entry === 'object' &&
+        typeof entry.feedUrl === 'string' &&
+        entry.feedUrl.trim().length > 0,
+    );
+
+  if (!podcastEntry || typeof podcastEntry.feedUrl !== 'string') {
+    return {
+      ok: false,
+      useProxy,
+      error:
+        'Apple Podcasts did not return a public RSS feed URL for this show.',
+    };
+  }
+
+  const rawFeedUrl = podcastEntry.feedUrl.trim();
+  const collectionName = coerceText(
+    typeof podcastEntry.collectionName === 'string'
+      ? podcastEntry.collectionName
+      : typeof podcastEntry.trackName === 'string'
+        ? podcastEntry.trackName
+        : '',
+  );
+
+  return {
+    ok: true,
+    feedUrl: rawFeedUrl,
+    collectionName,
+    useProxy,
+    autoEnabledProxy,
+  };
+}
+
 export async function tryDiscoverPlatformSource(input: {
   url: string;
   discover: boolean;
@@ -1425,16 +1706,47 @@ export async function tryDiscoverPlatformSource(input: {
       };
     }
 
-    if (input.discover && parsed.hostname.toLowerCase() !== 'youtu.be') {
-      const directChannelMatch =
-        /^\/channel\/(UC[A-Za-z0-9_-]{20,30})(?:\/|$)/.exec(parsed.pathname);
-      const handleMatch = /^\/@([A-Za-z0-9_.-]+)(?:\/|$)/.exec(parsed.pathname);
+    if (input.discover) {
+      const isYoutuBeHost = parsed.hostname.toLowerCase() === 'youtu.be';
+      const directChannelMatch = !isYoutuBeHost
+        ? /^\/channel\/(UC[A-Za-z0-9_-]{20,30})(?:\/|$)/.exec(parsed.pathname)
+        : null;
+      const handleMatch = !isYoutuBeHost
+        ? /^\/@([A-Za-z0-9_.-]+)(?:\/|$)/.exec(parsed.pathname)
+        : null;
       const isChannelPath =
-        Boolean(directChannelMatch) ||
-        Boolean(handleMatch) ||
-        /^\/(?:c|user)\/[A-Za-z0-9_.-]+(?:\/|$)/i.test(parsed.pathname);
+        !isYoutuBeHost &&
+        (Boolean(directChannelMatch) ||
+          Boolean(handleMatch) ||
+          /^\/(?:c|user)\/[A-Za-z0-9_.-]+(?:\/|$)/i.test(parsed.pathname));
 
-      if (isChannelPath) {
+      let videoPageUrl: string | null = null;
+      if (!isChannelPath && !listId) {
+        if (isYoutuBeHost) {
+          const segments = parsed.pathname.split('/').filter(Boolean);
+          if (
+            segments.length === 1 &&
+            /^[A-Za-z0-9_-]{2,64}$/.test(segments[0])
+          ) {
+            videoPageUrl = `https://www.youtube.com/watch?v=${encodeURIComponent(segments[0])}`;
+          }
+        } else if (parsed.pathname === '/watch') {
+          const videoId = parsed.searchParams.get('v')?.trim() || '';
+          if (videoId && /^[A-Za-z0-9_-]{2,64}$/.test(videoId)) {
+            videoPageUrl = input.url;
+          }
+        } else if (
+          /^\/(?:shorts|live)\/[A-Za-z0-9_-]{2,64}(?:\/|$)/.test(
+            parsed.pathname,
+          )
+        ) {
+          videoPageUrl = input.url;
+        }
+      }
+
+      const isVideoPage = videoPageUrl !== null;
+
+      if (isChannelPath || isVideoPage) {
         let channelId = directChannelMatch ? directChannelMatch[1] : null;
         let htmlChannelTitle = '';
         let htmlUseProxy = input.requestedUseProxy;
@@ -1442,7 +1754,7 @@ export async function tryDiscoverPlatformSource(input: {
 
         if (!channelId) {
           const pageFetch = await fetchYoutubeChannelHtml({
-            url: input.url,
+            url: videoPageUrl ?? input.url,
             initialRequestUrl: input.url,
             overallDeadline: input.overallDeadline,
             requestedUseProxy: input.requestedUseProxy,
@@ -1474,7 +1786,8 @@ export async function tryDiscoverPlatformSource(input: {
             pageFetch.html,
           );
           channelId = extracted.channelId;
-          htmlChannelTitle = extracted.channelTitle;
+          // Video pages use the video title in <title>/og:title; rely on the Atom feed for the channel name
+          htmlChannelTitle = isVideoPage ? '' : extracted.channelTitle;
         }
 
         if (channelId && channelId.startsWith('UC') && channelId.length > 4) {
@@ -1703,7 +2016,132 @@ export async function tryDiscoverPlatformSource(input: {
     }
   }
 
-  // 6. Bluesky profile URLs (/profile/<actor> and sub-pages)
+  // 6. Substack share links (substack.com/@<handle>, open.substack.com/pub/<slug>)
+  const substackSpecs = buildSubstackSpecs(parsed);
+  if (substackSpecs) {
+    const discoveredFeeds = await probeSynthesizedSpecs({
+      specs: substackSpecs,
+      initialRequestUrl: input.url,
+      overallDeadline: input.overallDeadline,
+      requestedUseProxy: input.requestedUseProxy,
+      canFallbackToProxy: input.canFallbackToProxy,
+      effectiveProxyBaseUrl: input.effectiveProxyBaseUrl,
+      authorization: input.authorization,
+      cookie: input.cookie,
+      userAgent: input.userAgent,
+    });
+
+    if (discoveredFeeds.length > 0) {
+      const first = discoveredFeeds[0];
+      return {
+        handled: true,
+        ok: true,
+        useProxy: Boolean(first.useProxy),
+        autoEnabledProxy: Boolean(first.autoEnabledProxy),
+        discoveredFeeds,
+        primaryFetchResult: first.fetchResult,
+      };
+    }
+    return { handled: false };
+  }
+
+  // 7. Apple Podcasts show and episode share links (podcasts.apple.com/.../id<digits>)
+  const applePodcastId = extractApplePodcastId(parsed);
+  if (applePodcastId) {
+    const lookup = await fetchApplePodcastLookup({
+      podcastId: applePodcastId,
+      overallDeadline: input.overallDeadline,
+      requestedUseProxy: input.requestedUseProxy,
+      canFallbackToProxy: input.canFallbackToProxy,
+      effectiveProxyBaseUrl: input.effectiveProxyBaseUrl,
+      userAgent: input.userAgent,
+    });
+    if (!lookup.ok) {
+      return {
+        handled: true,
+        ok: false,
+        useProxy: lookup.useProxy,
+        error: lookup.error,
+        fetchResult: {
+          success: false,
+          items: [],
+          error: lookup.error,
+          ...(lookup.httpStatus ? { httpStatus: lookup.httpStatus } : {}),
+          ...(lookup.errorCode ? { errorCode: lookup.errorCode } : {}),
+        },
+      };
+    }
+
+    let validatedFeedUrl: string;
+    try {
+      validatedFeedUrl = validatePublicUrl(lookup.feedUrl).href;
+    } catch (err) {
+      const error =
+        err instanceof Error
+          ? err.message
+          : 'Apple Podcasts returned an invalid or private feed URL.';
+      return {
+        handled: true,
+        ok: false,
+        useProxy: lookup.useProxy,
+        error,
+        fetchResult: {
+          success: false,
+          items: [],
+          error,
+          ...(err instanceof SafeFetchError ? { errorCode: err.code } : {}),
+        },
+      };
+    }
+
+    const specs: SynthesizedSpec[] = [
+      {
+        url: validatedFeedUrl,
+        streamLabel: 'Podcast',
+        ...(lookup.collectionName ? { linkTitle: lookup.collectionName } : {}),
+        mimeType: 'application/rss+xml',
+        formatHint: 'rss',
+      },
+    ];
+    // Never forward user Authorization or Cookie headers to cross-origin podcast hosts
+    const discoveredFeeds = await probeSynthesizedSpecs({
+      specs,
+      initialRequestUrl: input.url,
+      overallDeadline: input.overallDeadline,
+      requestedUseProxy: input.requestedUseProxy,
+      canFallbackToProxy: input.canFallbackToProxy,
+      effectiveProxyBaseUrl: input.effectiveProxyBaseUrl,
+      userAgent: input.userAgent,
+    });
+
+    if (discoveredFeeds.length > 0) {
+      const first = discoveredFeeds[0];
+      return {
+        handled: true,
+        ok: true,
+        useProxy: Boolean(first.useProxy),
+        autoEnabledProxy: Boolean(first.autoEnabledProxy),
+        discoveredFeeds,
+        primaryFetchResult: first.fetchResult,
+      };
+    }
+
+    const error =
+      'Apple Podcasts returned a feed URL, but it could not be read as a valid RSS feed.';
+    return {
+      handled: true,
+      ok: false,
+      useProxy: input.requestedUseProxy,
+      error,
+      fetchResult: {
+        success: false,
+        items: [],
+        error,
+      },
+    };
+  }
+
+  // 8. Bluesky profile URLs (/profile/<actor> and sub-pages)
   if (isBlueskyHost(parsed.hostname)) {
     const blueskySpecs = buildBlueskySpecs(parsed);
     if (blueskySpecs) {
@@ -1735,7 +2173,7 @@ export async function tryDiscoverPlatformSource(input: {
     }
   }
 
-  // 7. Mastodon profile (/@user, /users/user) and hashtag (/tags/tag) URLs
+  // 9. Mastodon profile (/@user, /users/user) and hashtag (/tags/tag) URLs
   const mastodonSpecs = buildMastodonSpecs(parsed);
   if (mastodonSpecs) {
     for (const spec of mastodonSpecs) {

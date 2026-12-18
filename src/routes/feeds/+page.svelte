@@ -12,7 +12,10 @@
     subscribeSessionAuth,
   } from '#lib/client/session-auth.ts';
   import { buildLoginHref } from '#lib/redirect.ts';
-  import { stripFeedHandoffParams } from '#lib/share-target.ts';
+  import {
+    extractInitialSubscribeUrl,
+    stripFeedHandoffParams,
+  } from '#lib/share-target.ts';
   import FeedConfirmDialog from '#lib/components/FeedConfirmDialog.svelte';
   import FeedIcon from '#lib/components/FeedIcon.svelte';
   import OpmlImportSummary from '#lib/components/OpmlImportSummary.svelte';
@@ -207,29 +210,64 @@
   );
 
   let handledInitialSubscribeUrl = false;
+  let offlineHandoffDismissed = $state(false);
+  let offlineHandoffFallbackUrl = $state('');
+
+  function stripHandoffParamsFromLocation() {
+    if (typeof window === 'undefined') return;
+    try {
+      const currentUrl = new URL(window.location.href);
+      if (stripFeedHandoffParams(currentUrl.searchParams)) {
+        window.history?.replaceState?.(
+          window.history.state,
+          '',
+          `${currentUrl.pathname}${currentUrl.search}${currentUrl.hash}`,
+        );
+      }
+    } catch {
+      // Ignore restricted history environments.
+    }
+  }
+
+  function reloadForOfflineHandoff() {
+    if (typeof window !== 'undefined') {
+      window.location.reload();
+    }
+  }
+
+  function dismissOfflineHandoffNotice() {
+    offlineHandoffDismissed = true;
+    offlineHandoffFallbackUrl = '';
+    stripHandoffParamsFromLocation();
+    void tick().then(() => {
+      focusElement(feedsHeadingEl);
+    });
+  }
 
   onMount(() => {
     const unsubscribeSessionAuth = subscribeSessionAuth((expired) => {
       sessionExpired = expired;
     });
     const initialSubscribeUrl = data.initialSubscribeUrl?.trim() ?? '';
-    if (initialSubscribeUrl && !handledInitialSubscribeUrl) {
-      handledInitialSubscribeUrl = true;
-      openAddFeed?.(initialSubscribeUrl);
-    }
-    if (typeof window !== 'undefined') {
-      try {
-        const currentUrl = new URL(window.location.href);
-        if (stripFeedHandoffParams(currentUrl.searchParams)) {
-          window.history?.replaceState?.(
-            window.history.state,
-            '',
-            `${currentUrl.pathname}${currentUrl.search}${currentUrl.hash}`,
-          );
+    const offlineHandoff = isFallbackData || isOffline();
+    if (offlineHandoff) {
+      if (!initialSubscribeUrl && typeof window !== 'undefined') {
+        try {
+          const currentUrl = new URL(window.location.href);
+          const extracted = extractInitialSubscribeUrl(currentUrl.searchParams);
+          if (extracted) {
+            offlineHandoffFallbackUrl = extracted;
+          }
+        } catch {
+          // Ignore restricted URL environments.
         }
-      } catch {
-        // Ignore restricted history environments.
       }
+    } else {
+      if (initialSubscribeUrl && !handledInitialSubscribeUrl) {
+        handledInitialSubscribeUrl = true;
+        openAddFeed?.(initialSubscribeUrl);
+      }
+      stripHandoffParamsFromLocation();
     }
     const unregisterShortcuts = shortcutShell?.registerViewHandler({
       onShortcut: (event) => {
@@ -448,6 +486,11 @@
   let cachedOfflineArticles = $state.raw<OfflineArticle[]>([]);
   const isFallbackData = $derived(hasSyntheticOfflineFallback(data));
   const shouldUseOfflineFeedShelf = $derived(isFallbackData || isOffline());
+  const preservedOfflineSubscribeUrl = $derived(
+    !offlineHandoffDismissed && shouldUseOfflineFeedShelf
+      ? data.initialSubscribeUrl?.trim() || offlineHandoffFallbackUrl
+      : '',
+  );
 
   $effect(() => {
     if (
@@ -2119,6 +2162,42 @@
       <a href={signInHref} class="btn btn-sm preset-filled-primary-500">
         Sign in
       </a>
+    </div>
+  {/if}
+  {#if preservedOfflineSubscribeUrl}
+    <div
+      data-feed-offline-handoff-notice
+      role="status"
+      aria-live="polite"
+      class="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-warning-400/35 bg-warning-500/10 px-4 py-3 text-sm text-warning-100"
+    >
+      <div class="min-w-0 flex-1 space-y-1">
+        <p class="font-medium">
+          Subscribing to a new feed requires a connection.
+        </p>
+        <p class="break-all text-xs opacity-90">
+          Shared link kept in this URL:
+          <span data-feed-offline-handoff-url class="font-mono">
+            {preservedOfflineSubscribeUrl}
+          </span>
+        </p>
+      </div>
+      <div class="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          class="btn btn-sm preset-filled-primary-500"
+          onclick={reloadForOfflineHandoff}
+        >
+          Reload online
+        </button>
+        <button
+          type="button"
+          class="btn btn-sm preset-tonal"
+          onclick={dismissOfflineHandoffNotice}
+        >
+          Dismiss
+        </button>
+      </div>
     </div>
   {/if}
   <StreamHeader eyebrow="Manage your feeds" class="lg:flex-col!">
