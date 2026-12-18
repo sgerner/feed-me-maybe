@@ -3,6 +3,7 @@
   const HIDE_ON_OPEN = 'hide_on_open';
   const DATA_ARTICLE_ID = 'data-article-id';
   const PREFERENCE_MODEL = 'preference_model';
+  const FILTER_RULE = 'filter_rule';
   const MANUAL_HIDE = 'manual_hide';
   const DATA_DIGEST_SECTION = 'data-digest-section';
   const REJECTED = 'rejected';
@@ -4216,6 +4217,7 @@
   function isValidOfflineHideReason(value) {
     return (
       value === PREFERENCE_MODEL ||
+      value === FILTER_RULE ||
       value === MANUAL_HIDE ||
       value === REJECTED ||
       value === HIDE_ON_OPEN
@@ -7900,6 +7902,7 @@
   const RECOVERY_REASON_OPTIONS = [
     { value: 'actionable', label: 'Actionable' },
     { value: PREFERENCE_MODEL, label: 'Auto-hidden' },
+    { value: FILTER_RULE, label: 'Filter rule' },
     { value: MANUAL_HIDE, label: 'Manual' },
     { value: REJECTED, label: 'Rejected' },
     { value: HIDE_ON_OPEN, label: 'Hidden on open' },
@@ -9932,6 +9935,7 @@
    */
   function recoveryReasonLabel(reason) {
     if (reason === PREFERENCE_MODEL) return 'Auto-hidden';
+    if (reason === FILTER_RULE) return 'Filter rule';
     if (reason === REJECTED) return 'Rejected';
     if (reason === HIDE_ON_OPEN) return 'Hidden on open';
     return 'Manual';
@@ -10115,6 +10119,7 @@
       actionable: 0,
       all: 0,
       preference_model: 0,
+      filter_rule: 0,
       manual_hide: 0,
       rejected: 0,
       hide_on_open: 0,

@@ -2207,7 +2207,7 @@ export function applyPreferenceModelToArticle(
                '$.reason'
              ),
              ''
-           ) != 'preference_model'
+           ) NOT IN ('preference_model', 'filter_rule')
            AND COALESCE(
              json_extract(
                CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
@@ -2409,7 +2409,7 @@ function getActiveOpenHiddenArticleIds(
               ui.interaction_type != 'hide'
               OR (
                 COALESCE(json_extract(${safeMeta}, '$.auto'), 0) = 1
-                AND COALESCE(json_extract(${safeMeta}, '$.reason'), '') != 'preference_model'
+                AND COALESCE(json_extract(${safeMeta}, '$.reason'), '') NOT IN ('preference_model', 'filter_rule')
               )
             )
             AND COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0
@@ -2807,7 +2807,7 @@ export function reconcileAutoHiddenArticlesWithDetails(options?: {
              '$.reason'
            ),
            ''
-         ) != 'preference_model'
+         ) NOT IN ('preference_model', 'filter_rule')
          AND COALESCE(
            json_extract(
              CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
@@ -2847,7 +2847,12 @@ export function reconcileAutoHiddenArticles(
 }
 
 export type ArticleHideReason =
-  'preference_model' | 'manual_hide' | 'rejected' | 'hide_on_open' | 'cleared';
+  | 'preference_model'
+  | 'filter_rule'
+  | 'manual_hide'
+  | 'rejected'
+  | 'hide_on_open'
+  | 'cleared';
 
 export function getArticleHideReason(
   articleId: string,
@@ -2922,6 +2927,9 @@ export function getArticleHideReason(
   }
   if (latestRow.reason === 'preference_model') {
     return 'preference_model';
+  }
+  if (latestRow.reason === 'filter_rule') {
+    return 'filter_rule';
   }
   return latestRow.is_auto ? 'hide_on_open' : 'manual_hide';
 }
@@ -3061,6 +3069,8 @@ export function getArticleHideReasonsMap(
       result.set(id, 'manual_hide');
     } else if (latestRow.reason === 'preference_model') {
       result.set(id, 'preference_model');
+    } else if (latestRow.reason === 'filter_rule') {
+      result.set(id, 'filter_rule');
     } else {
       result.set(id, latestRow.is_auto ? 'hide_on_open' : 'manual_hide');
     }
@@ -3713,7 +3723,7 @@ function autoHideScoredArticlesBatch(
              '$.reason'
            ),
            ''
-         ) != 'preference_model'
+         ) NOT IN ('preference_model', 'filter_rule')
          AND COALESCE(
            json_extract(
              CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,

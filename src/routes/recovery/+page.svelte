@@ -321,6 +321,7 @@
           actionable: Number(rc.actionable || 0),
           all: Number(rc.all || 0),
           preference_model: Number(rc.preference_model || 0),
+          filter_rule: Number(rc.filter_rule || 0),
           manual_hide: Number(rc.manual_hide || 0),
           rejected: Number(rc.rejected || 0),
           hide_on_open: Number(rc.hide_on_open || 0),
@@ -423,6 +424,12 @@
           label: 'Auto-hidden',
           classes:
             'border border-warning-400/35 bg-warning-500/15 text-warning-200',
+        };
+      case 'filter_rule':
+        return {
+          label: 'Filter rule',
+          classes:
+            'border border-tertiary-400/35 bg-tertiary-500/15 text-tertiary-200',
         };
       case 'manual_hide':
         return {
@@ -841,6 +848,7 @@
           actionable: Number(payload.reasonCounts.actionable || 0),
           all: Number(payload.reasonCounts.all || 0),
           preference_model: Number(payload.reasonCounts.preference_model || 0),
+          filter_rule: Number(payload.reasonCounts.filter_rule || 0),
           manual_hide: Number(payload.reasonCounts.manual_hide || 0),
           rejected: Number(payload.reasonCounts.rejected || 0),
           hide_on_open: Number(payload.reasonCounts.hide_on_open || 0),
@@ -3000,6 +3008,23 @@
                         trigger,
                       )}
                   />
+                {/if}
+                {#if reason === 'filter_rule' && article.filterRuleMatch}
+                  <p
+                    data-filter-rule-match
+                    class="mt-1.5 text-xs text-surface-300"
+                  >
+                    <span class="font-medium text-tertiary-200">
+                      {article.filterRuleType === 'keep'
+                        ? 'Did not match keep rules:'
+                        : 'Matched block rule:'}
+                    </span>
+                    <code
+                      class="ml-1 rounded bg-white/5 px-1.5 py-0.5 font-mono text-[11px] text-surface-100"
+                    >
+                      {article.filterRuleMatch}
+                    </code>
+                  </p>
                 {/if}
                 {#if externalHref}
                   <div class="mt-2 flex flex-wrap items-center gap-3 text-xs">

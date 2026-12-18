@@ -110,6 +110,8 @@
     cookie_header_unreadable?: boolean;
     user_agent?: string | null;
     remove_selector?: string | null;
+    block_rules?: string | null;
+    keep_rules?: string | null;
     source_type?: string | null;
     source_metadata?: string | null;
   };
@@ -209,6 +211,8 @@
     fetchFullText: boolean;
     cssSelector: string;
     removeSelector: string;
+    blockRules: string;
+    keepRules: string;
     authUsername: string;
     userAgent: string;
   };
@@ -230,6 +234,8 @@
       fetchFullText: Boolean(sourceFeed?.fetch_full_text),
       cssSelector: String(sourceFeed?.css_selector ?? ''),
       removeSelector: String(sourceFeed?.remove_selector ?? ''),
+      blockRules: String(sourceFeed?.block_rules ?? ''),
+      keepRules: String(sourceFeed?.keep_rules ?? ''),
       authUsername: String(sourceFeed?.auth_username ?? ''),
       userAgent: String(sourceFeed?.user_agent ?? ''),
     };
@@ -262,7 +268,9 @@
     | 'auth_password'
     | 'cookie_header'
     | 'user_agent'
-    | 'remove_selector';
+    | 'remove_selector'
+    | 'block_rules'
+    | 'keep_rules';
 
   // Settings form state + baseline snapshot for dirty tracking
   let baseline = $state<SettingsBaseline>(initialBaseline);
@@ -321,6 +329,8 @@
   let testConnectionButtonEl = $state<HTMLButtonElement | null>(null);
 
   let removeSelector = $state(initialBaseline.removeSelector);
+  let blockRules = $state(initialBaseline.blockRules);
+  let keepRules = $state(initialBaseline.keepRules);
   let reloadingArticles = $state(false);
 
   // Live selector preview drawer state
@@ -393,6 +403,12 @@
   const removeSelectorDirty = $derived(
     removeSelector.trim() !== baseline.removeSelector.trim(),
   );
+  const blockRulesDirty = $derived(
+    blockRules.trim() !== baseline.blockRules.trim(),
+  );
+  const keepRulesDirty = $derived(
+    keepRules.trim() !== baseline.keepRules.trim(),
+  );
   const authUsernameDirty = $derived(
     authUsername.trim() !== baseline.authUsername.trim(),
   );
@@ -417,6 +433,8 @@
       fetchFullTextDirty,
       cssSelectorDirty,
       removeSelectorDirty,
+      blockRulesDirty,
+      keepRulesDirty,
       authUsernameDirty,
       authPasswordDirty,
       cookieHeaderDirty,
@@ -676,11 +694,19 @@
       explicitField === 'auth_password' ||
       explicitField === 'cookie_header' ||
       explicitField === 'user_agent' ||
-      explicitField === 'remove_selector'
+      explicitField === 'remove_selector' ||
+      explicitField === 'block_rules' ||
+      explicitField === 'keep_rules'
     ) {
       return explicitField;
     }
     const lower = message.toLowerCase();
+    if (lower.includes('keep_rules') || lower.includes('keep rule')) {
+      return 'keep_rules';
+    }
+    if (lower.includes('block_rules') || lower.includes('block rule')) {
+      return 'block_rules';
+    }
     if (lower.includes('remove')) {
       return 'remove_selector';
     }
@@ -1038,6 +1064,8 @@
       fetchFullText = nextBaseline.fetchFullText;
       cssSelector = nextBaseline.cssSelector;
       removeSelector = nextBaseline.removeSelector;
+      blockRules = nextBaseline.blockRules;
+      keepRules = nextBaseline.keepRules;
       authUsername = nextBaseline.authUsername;
       userAgent = nextBaseline.userAgent;
       authPassword = '';
@@ -1062,6 +1090,8 @@
         if (!fetchFullTextDirty) fetchFullText = nextBaseline.fetchFullText;
         if (!cssSelectorDirty) cssSelector = nextBaseline.cssSelector;
         if (!removeSelectorDirty) removeSelector = nextBaseline.removeSelector;
+        if (!blockRulesDirty) blockRules = nextBaseline.blockRules;
+        if (!keepRulesDirty) keepRules = nextBaseline.keepRules;
         if (!authUsernameDirty) authUsername = nextBaseline.authUsername;
         if (!userAgentDirty) userAgent = nextBaseline.userAgent;
         if (
@@ -1189,6 +1219,8 @@
     cookieHeader = '';
     clearCookieHeader = false;
     removeSelector = nextBaseline.removeSelector;
+    blockRules = nextBaseline.blockRules;
+    keepRules = nextBaseline.keepRules;
     if (
       savedFeed.poll_suspended_reason !== 'auth_redirect' &&
       savedFeed.poll_suspended_reason !== 'duplicate_redirect'
@@ -1632,6 +1664,8 @@
       const existingFetchFullText = Boolean(feed.fetch_full_text);
       const existingCssSelector = String(feed.css_selector ?? '').trim();
       const existingRemoveSelector = String(feed.remove_selector ?? '').trim();
+      const existingBlockRules = String(feed.block_rules ?? '').trim();
+      const existingKeepRules = String(feed.keep_rules ?? '').trim();
       const existingAuthUsername = String(feed.auth_username ?? '').trim();
       const existingUserAgent = String(feed.user_agent ?? '').trim();
 
@@ -1682,6 +1716,12 @@
       }
       if (removeSelector.trim() !== existingRemoveSelector) {
         payload.remove_selector = removeSelector.trim();
+      }
+      if (blockRules.trim() !== existingBlockRules) {
+        payload.block_rules = blockRules.trim();
+      }
+      if (keepRules.trim() !== existingKeepRules) {
+        payload.keep_rules = keepRules.trim();
       }
       if (authUsername.trim() !== existingAuthUsername) {
         payload.auth_username = authUsername.trim();
@@ -3999,6 +4039,75 @@
             </button>
           </div>
         </div>
+        <label class="label">
+          <span class="mb-1 block text-sm font-medium">
+            Block rules (optional){@render dirtyBadge(blockRulesDirty)}
+          </span>
+          <textarea
+            id="feed-block-rules"
+            class="textarea glass-input font-mono text-sm"
+            rows="3"
+            bind:value={blockRules}
+            oninput={() => {
+              if (saveErrorField === 'block_rules') {
+                saveError = '';
+                saveErrorField = null;
+              }
+            }}
+            placeholder="Sponsored&#10;title:Podcast&#10;author:Bot"
+            readonly={saving}
+            aria-disabled={saving ? 'true' : undefined}
+            aria-invalid={saveErrorField === 'block_rules' ? 'true' : undefined}
+            aria-describedby={saveErrorField === 'block_rules' &&
+            saveError &&
+            !showPreviewDrawer
+              ? 'feed-block-rules-help feed-settings-error'
+              : 'feed-block-rules-help'}></textarea>
+          <span
+            id="feed-block-rules-help"
+            class="mt-1 block text-xs"
+            style="color: var(--color-surface-300);"
+          >
+            One case-insensitive rule per line. Matching new items are hidden on
+            ingest (overrides keep rules). Optional prefixes: <code>
+              title:
+            </code>,
+            <code>author:</code>, <code>url:</code>, <code>tag:</code>.
+          </span>
+        </label>
+        <label class="label">
+          <span class="mb-1 block text-sm font-medium">
+            Keep rules (optional){@render dirtyBadge(keepRulesDirty)}
+          </span>
+          <textarea
+            id="feed-keep-rules"
+            class="textarea glass-input font-mono text-sm"
+            rows="3"
+            bind:value={keepRules}
+            oninput={() => {
+              if (saveErrorField === 'keep_rules') {
+                saveError = '';
+                saveErrorField = null;
+              }
+            }}
+            placeholder="SQLite&#10;Svelte&#10;tag:release"
+            readonly={saving}
+            aria-disabled={saving ? 'true' : undefined}
+            aria-invalid={saveErrorField === 'keep_rules' ? 'true' : undefined}
+            aria-describedby={saveErrorField === 'keep_rules' &&
+            saveError &&
+            !showPreviewDrawer
+              ? 'feed-keep-rules-help feed-settings-error'
+              : 'feed-keep-rules-help'}></textarea>
+          <span
+            id="feed-keep-rules-help"
+            class="mt-1 block text-xs"
+            style="color: var(--color-surface-300);"
+          >
+            One case-insensitive rule per line. When set, new items must match
+            at least one rule to stay visible.
+          </span>
+        </label>
       </div>
       <div class="mt-6 flex flex-wrap items-center justify-between gap-3">
         <div class="flex flex-wrap items-center gap-4">

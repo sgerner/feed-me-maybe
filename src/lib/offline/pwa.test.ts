@@ -4904,6 +4904,11 @@ describe('offline PWA contract', () => {
           pressed: 'false',
           text: 'Auto-hidden (1)',
         },
+        {
+          reason: 'filter_rule',
+          pressed: 'false',
+          text: 'Filter rule (0)',
+        },
         { reason: 'manual_hide', pressed: 'false', text: 'Manual (1)' },
         { reason: 'rejected', pressed: 'false', text: 'Rejected (1)' },
         {

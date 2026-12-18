@@ -38,6 +38,10 @@ import { commitFetchedFeedResult } from '#lib/server/feed/ingester.ts';
 import { coerceText } from '#lib/server/normalization.ts';
 import { parseCssSelectorFields } from '#lib/server/archive.ts';
 import {
+  normalizeFeedFilterRulesText,
+  parseFeedFilterRulesFields,
+} from '#lib/server/feed/filter-rules.ts';
+import {
   buildFeedAuthCacheFingerprint,
   CREDENTIALS_UNREADABLE_SUSPENDED_REASON,
   inspectStoredFeedSecrets,
@@ -103,7 +107,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   const db = getDb();
   const existing = db
     .prepare(
-      `SELECT url, title, custom_title, source_type, enabled, use_proxy, fetch_full_text, css_selector, remove_selector, auth_username, auth_password, cookie_header, user_agent, poll_interval_mins, error_count, last_error, poll_suspended_reason, redirected_from_url, source_metadata FROM feeds WHERE id = ?`,
+      `SELECT url, title, custom_title, source_type, enabled, use_proxy, fetch_full_text, css_selector, remove_selector, block_rules, keep_rules, auth_username, auth_password, cookie_header, user_agent, poll_interval_mins, error_count, last_error, poll_suspended_reason, redirected_from_url, source_metadata FROM feeds WHERE id = ?`,
     )
     .get(params.id) as
     | {
@@ -121,6 +125,8 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         cookie_header: string | null;
         user_agent: string | null;
         remove_selector: string | null;
+        block_rules: string | null;
+        keep_rules: string | null;
         poll_interval_mins: number | null;
         poll_suspended_reason: string | null;
         redirected_from_url: string | null;
@@ -146,6 +152,8 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   let nextFetchFullText = Boolean(existing.fetch_full_text);
   const existingCssSelector = (existing.css_selector ?? '').trim();
   const existingRemoveSelector = (existing.remove_selector ?? '').trim();
+  const existingBlockRules = normalizeFeedFilterRulesText(existing.block_rules);
+  const existingKeepRules = normalizeFeedFilterRulesText(existing.keep_rules);
   let nextCssSelector = existingCssSelector;
   let nextRemoveSelector = existingRemoveSelector;
   let useProxyChanged = false;
@@ -264,6 +272,25 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     removeSelectorChanged = nextRemoveSelector !== existingRemoveSelector;
     updates.push('remove_selector = ?');
     values.push(nextRemoveSelector);
+  }
+
+  const parsedFilterRules = parseFeedFilterRulesFields(body, {
+    blockRules: existingBlockRules,
+    keepRules: existingKeepRules,
+  });
+  if (!parsedFilterRules.valid) {
+    return Response.json(
+      { error: parsedFilterRules.error, field: parsedFilterRules.field },
+      { status: 400 },
+    );
+  }
+  if (parsedFilterRules.blockRulesProvided) {
+    updates.push('block_rules = ?');
+    values.push(parsedFilterRules.blockRules);
+  }
+  if (parsedFilterRules.keepRulesProvided) {
+    updates.push('keep_rules = ?');
+    values.push(parsedFilterRules.keepRules);
   }
 
   if (body.reload_articles !== undefined) {

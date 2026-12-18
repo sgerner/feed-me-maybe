@@ -780,6 +780,7 @@ describe('article state foundation', () => {
       actionable: 3,
       all: 58,
       preference_model: 1,
+      filter_rule: 0,
       manual_hide: 1,
       rejected: 1,
       hide_on_open: 55,
@@ -798,6 +799,7 @@ describe('article state foundation', () => {
     ).toBe('manual_hide');
     expect(afterExplicit.reasonCounts).toMatchObject({
       preference_model: 0,
+      filter_rule: 0,
       manual_hide: 2,
     });
 
@@ -1110,6 +1112,7 @@ describe('article state foundation', () => {
       actionable: 2,
       all: 3,
       preference_model: 1,
+      filter_rule: 0,
       manual_hide: 0,
       rejected: 1,
       hide_on_open: 1,
@@ -1261,6 +1264,7 @@ describe('article state foundation', () => {
       actionable: 375,
       all: 500,
       preference_model: 125,
+      filter_rule: 0,
       manual_hide: 125,
       rejected: 125,
       hide_on_open: 125,
@@ -2416,6 +2420,7 @@ describe('article state foundation', () => {
       actionable: 0,
       all: 3,
       preference_model: 0,
+      filter_rule: 0,
       manual_hide: 0,
       rejected: 0,
       hide_on_open: 3,
@@ -2431,6 +2436,7 @@ describe('article state foundation', () => {
       actionable: 65,
       all: 68,
       preference_model: 65,
+      filter_rule: 0,
       manual_hide: 0,
       rejected: 0,
       hide_on_open: 3,
@@ -2610,6 +2616,7 @@ describe('article state foundation', () => {
       actionable: 0,
       all: 3,
       preference_model: 0,
+      filter_rule: 0,
       manual_hide: 0,
       rejected: 0,
       hide_on_open: 3,
@@ -3184,6 +3191,7 @@ describe('article state foundation', () => {
       actionable: 378, // 3 seeded + 375 bulk actionable
       all: 504, // 4 seeded + 500 bulk
       preference_model: 126, // 1 seeded + 125 bulk
+      filter_rule: 0,
       manual_hide: 126, // 1 seeded + 125 bulk
       rejected: 126, // 1 seeded + 125 bulk
       hide_on_open: 126, // 1 seeded + 125 bulk

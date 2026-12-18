@@ -26,6 +26,7 @@ import {
   getRawFetchedItemBodies,
   type FetchResult,
 } from '#lib/server/feed/fetcher.ts';
+import { applyFeedFilterRulesToArticles } from '#lib/server/feed/filter-rules.ts';
 import {
   clearFaviconRetryMetadata,
   discoverWebsiteIconUrl,
@@ -3217,6 +3218,11 @@ export function commitFetchedFeedResult(options: {
       const pendingInsertRows: Array<Array<string | number | null>> = [];
       const newlyInsertedMeta: Array<{
         articleId: string;
+        title: string;
+        author: string;
+        summary: string;
+        url: string;
+        categories: string[];
         hasAnalysisText: boolean;
         shouldCrawl: boolean;
       }> = [];
@@ -3323,6 +3329,11 @@ export function commitFetchedFeedResult(options: {
         newArticleIds.push(articleId);
         newlyInsertedMeta.push({
           articleId,
+          title: item.title,
+          author: boundedAuthor,
+          summary: sanitizedSummary,
+          url: normalizedUrl,
+          categories: item.categories,
           hasAnalysisText:
             queueAi &&
             hasArticleAnalysisText(sanitizedSummary, sanitizedContent),
@@ -3385,67 +3396,87 @@ export function commitFetchedFeedResult(options: {
       flushPendingInserts();
 
       if (newArticleIds.length > 0) {
+        const filterHiddenIds = applyFeedFilterRulesToArticles(
+          db,
+          feedId,
+          newlyInsertedMeta.map((meta) => ({
+            id: meta.articleId,
+            title: meta.title,
+            author: meta.author,
+            summary: meta.summary,
+            url: meta.url,
+            categories: meta.categories,
+          })),
+          { now: batchFetchedAt },
+        );
+
+        const remainingNewArticleIds =
+          filterHiddenIds.size > 0
+            ? newArticleIds.filter((id) => !filterHiddenIds.has(id))
+            : newArticleIds;
+
         const newIgnoreBodyIds = new Set<string>();
         for (const meta of newlyInsertedMeta) {
-          if (meta.shouldCrawl) {
+          if (meta.shouldCrawl && !filterHiddenIds.has(meta.articleId)) {
             newIgnoreBodyIds.add(meta.articleId);
           }
         }
 
-        const batchHiddenIds = withScoreHistorySuppressed(
-          (): Set<string> | null => {
-            if (
-              'applyPreferenceModelToArticles' in preferencesMod &&
-              typeof preferencesMod.applyPreferenceModelToArticles ===
-                'function'
-            ) {
-              const result = preferencesMod.applyPreferenceModelToArticles(
-                newArticleIds,
-                {
-                  db,
-                  now: batchFetchedAt,
-                  ...(newIgnoreBodyIds.size > 0
-                    ? { ignoreBodyContentIds: newIgnoreBodyIds }
-                    : {}),
-                },
-              );
-              if (result instanceof Set) {
-                return result;
-              }
-              return null;
-            }
-            for (const articleId of newArticleIds) {
-              if (newIgnoreBodyIds.has(articleId)) {
-                preferencesMod.applyPreferenceModelToArticle(articleId, {
-                  ...(options.now !== undefined
-                    ? { db, now: batchFetchedAt }
-                    : {}),
-                  ignoreBodyContent: true,
-                });
-              } else if (options.now !== undefined) {
-                preferencesMod.applyPreferenceModelToArticle(articleId, {
-                  db,
-                  now: batchFetchedAt,
-                });
-              } else {
-                preferencesMod.applyPreferenceModelToArticle(articleId);
-              }
-            }
-            return null;
-          },
-        );
+        const batchHiddenIds =
+          remainingNewArticleIds.length === 0
+            ? new Set<string>()
+            : withScoreHistorySuppressed((): Set<string> | null => {
+                if (
+                  'applyPreferenceModelToArticles' in preferencesMod &&
+                  typeof preferencesMod.applyPreferenceModelToArticles ===
+                    'function'
+                ) {
+                  const result = preferencesMod.applyPreferenceModelToArticles(
+                    remainingNewArticleIds,
+                    {
+                      db,
+                      now: batchFetchedAt,
+                      ...(newIgnoreBodyIds.size > 0
+                        ? { ignoreBodyContentIds: newIgnoreBodyIds }
+                        : {}),
+                    },
+                  );
+                  if (result instanceof Set) {
+                    return result;
+                  }
+                  return null;
+                }
+                for (const articleId of remainingNewArticleIds) {
+                  if (newIgnoreBodyIds.has(articleId)) {
+                    preferencesMod.applyPreferenceModelToArticle(articleId, {
+                      ...(options.now !== undefined
+                        ? { db, now: batchFetchedAt }
+                        : {}),
+                      ignoreBodyContent: true,
+                    });
+                  } else if (options.now !== undefined) {
+                    preferencesMod.applyPreferenceModelToArticle(articleId, {
+                      db,
+                      now: batchFetchedAt,
+                    });
+                  } else {
+                    preferencesMod.applyPreferenceModelToArticle(articleId);
+                  }
+                }
+                return null;
+              });
 
         const visibilityById = new Map<
           string,
           { hidden: number; rejected: number; thumbs_down: number }
         >();
-        if (batchHiddenIds === null) {
+        if (batchHiddenIds === null && remainingNewArticleIds.length > 0) {
           for (
             let offset = 0;
-            offset < newArticleIds.length;
+            offset < remainingNewArticleIds.length;
             offset += ARTICLE_SELECT_CHUNK_SIZE
           ) {
-            const chunk = newArticleIds.slice(
+            const chunk = remainingNewArticleIds.slice(
               offset,
               offset + ARTICLE_SELECT_CHUNK_SIZE,
             );
@@ -3473,8 +3504,9 @@ export function commitFetchedFeedResult(options: {
           hasAnalysisText,
           shouldCrawl,
         } of newlyInsertedMeta) {
-          const isVisible =
-            batchHiddenIds !== null
+          const isVisible = filterHiddenIds.has(articleId)
+            ? false
+            : batchHiddenIds !== null
               ? !batchHiddenIds.has(articleId)
               : (() => {
                   const visibility = visibilityById.get(articleId);

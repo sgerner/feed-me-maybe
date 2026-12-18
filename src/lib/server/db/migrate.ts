@@ -2374,6 +2374,14 @@ const migrations: Migration[] = [
       ensureColumn(db, 'articles', 'enclosure_length', 'INTEGER');
     },
   },
+  {
+    version: 236,
+    name: 'feed_filter_rules',
+    apply: (db) => {
+      ensureColumn(db, 'feeds', 'block_rules', "TEXT DEFAULT ''");
+      ensureColumn(db, 'feeds', 'keep_rules', "TEXT DEFAULT ''");
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {
@@ -2460,6 +2468,8 @@ export function initializeDatabase(): void {
   ensureColumn(db, 'feeds', 'cookie_header', "TEXT DEFAULT ''");
   ensureColumn(db, 'feeds', 'user_agent', "TEXT DEFAULT ''");
   ensureColumn(db, 'feeds', 'remove_selector', "TEXT DEFAULT ''");
+  ensureColumn(db, 'feeds', 'block_rules', "TEXT DEFAULT ''");
+  ensureColumn(db, 'feeds', 'keep_rules', "TEXT DEFAULT ''");
   ensureColumn(db, 'feeds', 'poll_suspended_reason', 'TEXT');
   ensureColumn(db, 'feeds', 'last_http_status', 'INTEGER');
   ensureColumn(db, 'feeds', 'redirected_from_url', 'TEXT');

@@ -85,7 +85,11 @@ export type OfflineJsonValue =
   | { [key: string]: OfflineJsonValue };
 
 export type OfflineHideReason =
-  'preference_model' | 'manual_hide' | 'rejected' | 'hide_on_open';
+  | 'preference_model'
+  | 'filter_rule'
+  | 'manual_hide'
+  | 'rejected'
+  | 'hide_on_open';
 
 export type OfflineArticleSort = 'ranked' | 'newest' | 'oldest';
 export type OfflineFeedFilter = 'all' | 'unread';
@@ -134,6 +138,8 @@ export interface OfflineArticle {
   thumbs_down?: boolean | null;
   hide_reason?: OfflineHideReason | null;
   matched_features?: AutoHideAttributionFeature[];
+  filter_rule_match?: string | null;
+  filter_rule_type?: 'block' | 'keep' | null;
   state_changed_at?: number | null;
   heuristic_score?: number | null;
   combined_score?: number | null;

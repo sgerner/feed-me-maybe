@@ -276,7 +276,7 @@ function batchMarkOpenAutoHideUndone(
        WHERE article_id IN (${chunk.map(() => '?').join(', ')})
          AND interaction_type = 'hide'
          AND COALESCE(json_extract(${safeMeta}, '$.auto'), 0) = 1
-         AND COALESCE(json_extract(${safeMeta}, '$.reason'), '') != 'preference_model'
+         AND COALESCE(json_extract(${safeMeta}, '$.reason'), '') NOT IN ('preference_model', 'filter_rule')
          AND COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0`,
     ).run(now, undoOperationId, ...chunk);
   }
@@ -484,7 +484,8 @@ function reverseSupersededInteractionsBatch(
     for (const event of articleEvents) {
       const isRetractableModelHide =
         event.interaction_type === 'hide' &&
-        event.hide_reason === 'preference_model';
+        (event.hide_reason === 'preference_model' ||
+          event.hide_reason === 'filter_rule');
       if (
         !markedInteractionIds.has(event.id) &&
         event.op_id === '' &&
@@ -2922,6 +2923,7 @@ export function getUnreadCounts(): UnreadCounts {
 
 export const HIDE_REASONS = [
   'preference_model',
+  'filter_rule',
   'manual_hide',
   'rejected',
   'hide_on_open',
@@ -2941,6 +2943,7 @@ export type RecoveryReasonCounts = {
   actionable: number;
   all: number;
   preference_model: number;
+  filter_rule: number;
   manual_hide: number;
   rejected: number;
   hide_on_open: number;
@@ -2984,6 +2987,8 @@ export type RecoveryArticle = ArticleState & {
   feedTitle: string;
   hideReason: HideReason;
   matchedFeatures?: AutoHideAttributionFeature[];
+  filterRuleMatch?: string | null;
+  filterRuleType?: 'block' | 'keep' | null;
   stateChangedAt: number | null;
 };
 
@@ -3049,6 +3054,7 @@ export function buildRecoveryHideReasonExpression(alias: string): string {
         SELECT CASE
           WHEN ui.interaction_type != 'hide' THEN 'manual_hide'
           WHEN json_extract(${safeMeta}, '$.reason') = 'preference_model' THEN 'preference_model'
+          WHEN json_extract(${safeMeta}, '$.reason') = 'filter_rule' THEN 'filter_rule'
           ELSE 'hide_on_open'
         END
         FROM user_interactions ui
@@ -3112,6 +3118,7 @@ function buildRecoveryBaseRowCondition(
   }
   if (
     effectiveReason === 'preference_model' ||
+    effectiveReason === 'filter_rule' ||
     effectiveReason === 'manual_hide' ||
     effectiveReason === 'hide_on_open'
   ) {
@@ -3207,6 +3214,7 @@ export function listRecoveryArticles(
         actionable: 0,
         all: 0,
         preference_model: 0,
+        filter_rule: 0,
         manual_hide: 0,
         rejected: 0,
         hide_on_open: 0,
@@ -3271,6 +3279,7 @@ export function listRecoveryArticles(
       actionable: number;
       total_all: number;
       preference_model: number;
+      filter_rule: number;
       manual_hide: number;
       rejected: number;
       hide_on_open: number;
@@ -3288,6 +3297,7 @@ export function listRecoveryArticles(
                      COALESCE(SUM(CASE WHEN c.id IS NOT NULL AND c.hide_reason != 'hide_on_open' THEN 1 ELSE 0 END), 0) AS actionable,
                      COUNT(c.id) AS total_all,
                      COALESCE(SUM(CASE WHEN c.id IS NOT NULL AND c.hide_reason = 'preference_model' THEN 1 ELSE 0 END), 0) AS preference_model,
+                     COALESCE(SUM(CASE WHEN c.id IS NOT NULL AND c.hide_reason = 'filter_rule' THEN 1 ELSE 0 END), 0) AS filter_rule,
                      COALESCE(SUM(CASE WHEN c.id IS NOT NULL AND c.hide_reason = 'manual_hide' THEN 1 ELSE 0 END), 0) AS manual_hide,
                      COALESCE(SUM(CASE WHEN c.id IS NOT NULL AND c.hide_reason = 'rejected' THEN 1 ELSE 0 END), 0) AS rejected,
                      COALESCE(SUM(CASE WHEN c.id IS NOT NULL AND c.hide_reason = 'hide_on_open' THEN 1 ELSE 0 END), 0) AS hide_on_open
@@ -3309,6 +3319,7 @@ export function listRecoveryArticles(
                      COALESCE(SUM(CASE WHEN c.hide_reason != 'hide_on_open' THEN 1 ELSE 0 END), 0) AS actionable,
                      COUNT(*) AS total_all,
                      COALESCE(SUM(CASE WHEN c.hide_reason = 'preference_model' THEN 1 ELSE 0 END), 0) AS preference_model,
+                     COALESCE(SUM(CASE WHEN c.hide_reason = 'filter_rule' THEN 1 ELSE 0 END), 0) AS filter_rule,
                      COALESCE(SUM(CASE WHEN c.hide_reason = 'manual_hide' THEN 1 ELSE 0 END), 0) AS manual_hide,
                      COALESCE(SUM(CASE WHEN c.hide_reason = 'rejected' THEN 1 ELSE 0 END), 0) AS rejected,
                      COALESCE(SUM(CASE WHEN c.hide_reason = 'hide_on_open' THEN 1 ELSE 0 END), 0) AS hide_on_open
@@ -3335,6 +3346,7 @@ export function listRecoveryArticles(
       actionable: 0,
       all: 0,
       preference_model: 0,
+      filter_rule: 0,
       manual_hide: 0,
       rejected: 0,
       hide_on_open: 0,
@@ -3343,6 +3355,7 @@ export function listRecoveryArticles(
       reasonCounts.actionable += Number(row.actionable || 0);
       reasonCounts.all += Number(row.total_all || 0);
       reasonCounts.preference_model += Number(row.preference_model || 0);
+      reasonCounts.filter_rule += Number(row.filter_rule || 0);
       reasonCounts.manual_hide += Number(row.manual_hide || 0);
       reasonCounts.rejected += Number(row.rejected || 0);
       reasonCounts.hide_on_open += Number(row.hide_on_open || 0);
@@ -3393,6 +3406,7 @@ export function listRecoveryArticles(
   const needsPostClassificationFilter =
     effectiveReason === 'actionable' ||
     effectiveReason === 'preference_model' ||
+    effectiveReason === 'filter_rule' ||
     effectiveReason === 'manual_hide' ||
     effectiveReason === 'hide_on_open';
 
@@ -3466,11 +3480,75 @@ export function listRecoveryArticles(
     autoHiddenIds.length > 0
       ? resolveAutoHideAttributionForArticles(db, autoHiddenIds)
       : new Map<string, AutoHideAttributionFeature[]>();
+  const filterRuleHiddenIds = resultRows
+    .filter((row) => row.hide_reason === 'filter_rule')
+    .map((row) => row.id);
+  const filterRuleInfoByArticleId = new Map<
+    string,
+    { matchedRule: string | null; ruleType: 'block' | 'keep' | null }
+  >();
+  if (filterRuleHiddenIds.length > 0) {
+    const safeMeta =
+      "CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END";
+    for (
+      let offset = 0;
+      offset < filterRuleHiddenIds.length;
+      offset += SELECT_IN_CHUNK_SIZE
+    ) {
+      const chunk = filterRuleHiddenIds.slice(
+        offset,
+        offset + SELECT_IN_CHUNK_SIZE,
+      );
+      const filterRows = db
+        .prepare(
+          `SELECT article_id, matched_rule, rule_type
+           FROM (
+             SELECT article_id,
+                    json_extract(${safeMeta}, '$.matched_rule') AS matched_rule,
+                    json_extract(${safeMeta}, '$.rule_type') AS rule_type,
+                    ROW_NUMBER() OVER (
+                      PARTITION BY article_id
+                      ORDER BY timestamp DESC, rowid DESC
+                    ) AS rn
+             FROM user_interactions
+             WHERE article_id IN (${chunk.map(() => '?').join(', ')})
+               AND interaction_type = 'hide'
+               AND json_extract(${safeMeta}, '$.reason') = 'filter_rule'
+               AND COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0
+           )
+           WHERE rn = 1`,
+        )
+        .all(...chunk) as Array<{
+        article_id: string;
+        matched_rule: string | null;
+        rule_type: string | null;
+      }>;
+      for (const filterRow of filterRows) {
+        const matchedRule =
+          typeof filterRow.matched_rule === 'string' &&
+          filterRow.matched_rule.trim()
+            ? filterRow.matched_rule.trim()
+            : null;
+        const ruleType =
+          filterRow.rule_type === 'block' || filterRow.rule_type === 'keep'
+            ? filterRow.rule_type
+            : null;
+        filterRuleInfoByArticleId.set(filterRow.article_id, {
+          matchedRule,
+          ruleType,
+        });
+      }
+    }
+  }
   const articles: RecoveryArticle[] = resultRows.map((row) => {
     const plainAuthor = row.author ? stripHtml(row.author) : '';
     const matchedFeatures =
       row.hide_reason === 'preference_model'
         ? attributionByArticleId.get(row.id)
+        : undefined;
+    const filterRuleInfo =
+      row.hide_reason === 'filter_rule'
+        ? filterRuleInfoByArticleId.get(row.id)
         : undefined;
     return {
       id: row.id,
@@ -3486,6 +3564,14 @@ export function listRecoveryArticles(
       hideReason: row.hide_reason,
       ...(matchedFeatures && matchedFeatures.length > 0
         ? { matchedFeatures }
+        : {}),
+      ...(filterRuleInfo?.matchedRule
+        ? {
+            filterRuleMatch: filterRuleInfo.matchedRule,
+            ...(filterRuleInfo.ruleType
+              ? { filterRuleType: filterRuleInfo.ruleType }
+              : {}),
+          }
         : {}),
       stateChangedAt: row.state_changed_at,
     };

@@ -46,6 +46,7 @@ export type RecoveryReasonCounts = {
   actionable: number;
   all: number;
   preference_model: number;
+  filter_rule: number;
   manual_hide: number;
   rejected: number;
   hide_on_open: number;
@@ -82,6 +83,8 @@ export type RecoveryArticle = {
   boosted?: boolean;
   hideReason?: HideReason;
   matchedFeatures?: AutoHideAttributionFeature[];
+  filterRuleMatch?: string | null;
+  filterRuleType?: 'block' | 'keep' | null;
   stateChangedAt?: number | null;
   cached?: RecoveryCachedArticle;
 };
@@ -108,6 +111,7 @@ export const REASON_OPTIONS: ReadonlyArray<{
 }> = [
   { value: 'actionable', label: 'Actionable' },
   { value: 'preference_model', label: 'Auto-hidden' },
+  { value: 'filter_rule', label: 'Filter rule' },
   { value: 'manual_hide', label: 'Manual' },
   { value: 'rejected', label: 'Rejected' },
   { value: 'hide_on_open', label: 'Hidden on open' },
@@ -118,6 +122,7 @@ export const EMPTY_COUNTS: RecoveryReasonCounts = {
   actionable: 0,
   all: 0,
   preference_model: 0,
+  filter_rule: 0,
   manual_hide: 0,
   rejected: 0,
   hide_on_open: 0,
@@ -256,6 +261,8 @@ export function toOfflineCacheArticle(
       : article.summary;
   const {
     matched_features: cachedMatchedFeatures,
+    filter_rule_match: cachedFilterRuleMatch,
+    filter_rule_type: cachedFilterRuleType,
     ...cachedWithoutMatchedFeatures
   } = article.cached ?? {};
   const resolvedMatchedFeatures =
@@ -263,6 +270,18 @@ export function toOfflineCacheArticle(
       ? article.matchedFeatures !== undefined
         ? article.matchedFeatures
         : cachedMatchedFeatures
+      : undefined;
+  const resolvedFilterRuleMatch =
+    isHiddenOrRejected && reason === 'filter_rule'
+      ? article.filterRuleMatch !== undefined
+        ? article.filterRuleMatch
+        : cachedFilterRuleMatch
+      : undefined;
+  const resolvedFilterRuleType =
+    isHiddenOrRejected && reason === 'filter_rule'
+      ? article.filterRuleType !== undefined
+        ? article.filterRuleType
+        : cachedFilterRuleType
       : undefined;
   return {
     ...cachedWithoutMatchedFeatures,
@@ -298,6 +317,16 @@ export function toOfflineCacheArticle(
     ...(Array.isArray(resolvedMatchedFeatures) &&
     resolvedMatchedFeatures.length > 0
       ? { matched_features: resolvedMatchedFeatures }
+      : {}),
+    ...(typeof resolvedFilterRuleMatch === 'string' &&
+    resolvedFilterRuleMatch.trim()
+      ? {
+          filter_rule_match: resolvedFilterRuleMatch.trim(),
+          ...(resolvedFilterRuleType === 'block' ||
+          resolvedFilterRuleType === 'keep'
+            ? { filter_rule_type: resolvedFilterRuleType }
+            : {}),
+        }
       : {}),
     ...(article.stateChangedAt !== undefined
       ? { state_changed_at: article.stateChangedAt }
@@ -340,6 +369,17 @@ export function mapCachedToRecoveryArticle(
     Array.isArray(item.matched_features) &&
     item.matched_features.length > 0
       ? { matchedFeatures: item.matched_features }
+      : {}),
+    ...(hideReason === 'filter_rule' &&
+    typeof item.filter_rule_match === 'string' &&
+    item.filter_rule_match.trim()
+      ? {
+          filterRuleMatch: item.filter_rule_match.trim(),
+          ...(item.filter_rule_type === 'block' ||
+          item.filter_rule_type === 'keep'
+            ? { filterRuleType: item.filter_rule_type }
+            : {}),
+        }
       : {}),
     stateChangedAt:
       item.state_changed_at ??

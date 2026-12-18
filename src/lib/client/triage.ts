@@ -73,7 +73,12 @@ export type ArticleStatePayload = {
 };
 
 export type ReaderHideReason =
-  'preference_model' | 'manual_hide' | 'rejected' | 'hide_on_open' | 'cleared';
+  | 'preference_model'
+  | 'filter_rule'
+  | 'manual_hide'
+  | 'rejected'
+  | 'hide_on_open'
+  | 'cleared';
 
 export type ReaderReactionState = {
   liked: boolean;
