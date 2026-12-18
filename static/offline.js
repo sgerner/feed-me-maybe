@@ -4349,6 +4349,7 @@
     '/digest': 'Offline digest',
     '/search': 'Search offline articles',
     '/recovery': 'Offline recovery',
+    '/feeds': 'Feed subscription unavailable offline',
   };
   if (heading) {
     heading.textContent = isLoginPath
@@ -4358,39 +4359,34 @@
         : titles[path] || 'Offline library';
   }
 
-  function renderOfflineLoginNotice() {
-    if (searchLabel) {
-      searchLabel.hidden = true;
-    }
-    const returnHref = safeReturnTo(
-      new URLSearchParams(window.location.search).get('returnTo'),
-    );
-    if (status) {
-      status.textContent =
-        'Sign-in needs network access. Reconnect to sign in, or return to your cached views.';
-    }
+  /**
+   * @param {string} attr
+   * @param {string} statusText
+   * @param {string} headingText
+   * @param {string} messageText
+   * @param {HTMLElement | null} [extra]
+   */
+  function renderOfflineNoticeCard(
+    attr,
+    statusText,
+    headingText,
+    messageText,
+    extra,
+  ) {
+    if (searchLabel) searchLabel.hidden = true;
+    if (status) status.textContent = statusText;
     if (!results) return;
     results.replaceChildren();
 
     const card = createEl('section');
-    card.setAttribute('data-offline-login-notice', '');
+    card.setAttribute(attr, '');
     card.className = 'card';
 
     const title = createEl('h2');
-    title.textContent = 'Sign-in needs network access';
+    title.textContent = headingText;
 
     const message = createEl('p');
-    message.textContent =
-      'You are currently offline, so password verification and session sign-in cannot reach your server. Reconnect and reload to sign in, or browse your cached views below.';
-
-    const actions = createEl('p');
-    const backLink = createEl('a');
-    backLink.href = returnHref;
-    backLink.textContent =
-      returnHref === '/'
-        ? 'Return to cached stream'
-        : `Return to cached view (${returnHref})`;
-    actions.append(backLink);
+    message.textContent = messageText;
 
     const cachedNav = createEl('p');
     /** @type {Array<[string, string]>} */
@@ -4402,17 +4398,61 @@
       ['/history', 'History'],
     ];
     cachedViews.forEach(([href, label], index) => {
-      if (index > 0) {
-        cachedNav.append(document.createTextNode(' · '));
-      }
+      if (index > 0) cachedNav.append(document.createTextNode(' · '));
       const viewLink = createEl('a');
       viewLink.href = href;
       viewLink.textContent = label;
       cachedNav.append(viewLink);
     });
 
-    card.append(title, message, actions, cachedNav);
+    card.append(title, message);
+    if (extra) card.append(extra);
+    card.append(cachedNav);
     results.append(card);
+  }
+
+  function renderOfflineLoginNotice() {
+    const returnHref = safeReturnTo(
+      new URLSearchParams(window.location.search).get('returnTo'),
+    );
+    const actions = createEl('p');
+    const backLink = createEl('a');
+    backLink.href = returnHref;
+    backLink.textContent =
+      returnHref === '/'
+        ? 'Return to cached stream'
+        : `Return to cached view (${returnHref})`;
+    actions.append(backLink);
+    renderOfflineNoticeCard(
+      'data-offline-login-notice',
+      'Sign-in needs network access. Reconnect to sign in, or return to your cached views.',
+      'Sign-in needs network access',
+      'You are currently offline, so password verification and session sign-in cannot reach your server. Reconnect and reload to sign in, or browse your cached views below.',
+      actions,
+    );
+  }
+
+  function renderOfflineFeedsNotice() {
+    const params = new URLSearchParams(window.location.search);
+    const sharedTarget =
+      ['subscribe', 'share_url', 'share_text', 'share_title']
+        .map((key) => (params.get(key) || '').trim())
+        .find(Boolean) || '';
+    let shared = null;
+    if (sharedTarget) {
+      shared = createEl('p');
+      shared.setAttribute('data-offline-shared-link', '');
+      shared.textContent = `Shared link: ${sharedTarget.slice(0, 2048)}`;
+    }
+    renderOfflineNoticeCard(
+      'data-offline-feeds-notice',
+      'Subscribing requires a connection. Reconnect and tap Reload online.',
+      'Subscribing requires a connection',
+      sharedTarget
+        ? 'Shared link kept in this URL. Reconnect and tap Reload online.'
+        : 'Feed management needs a connection. Reconnect or browse cached views.',
+      shared,
+    );
   }
   for (const link of document.querySelectorAll('nav a')) {
     if (
@@ -11449,6 +11489,8 @@
               renderCurrentRoute,
               `${path}\0${location.search}`,
             );
+          } else if (path === '/feeds') {
+            renderOfflineFeedsNotice();
           } else if (isLoginPath) {
             renderOfflineLoginNotice();
           } else {
@@ -11541,6 +11583,10 @@
     .catch(() => {
       if (isLoginPath) {
         renderOfflineLoginNotice();
+        return;
+      }
+      if (path === '/feeds') {
+        renderOfflineFeedsNotice();
         return;
       }
       if (status) {
