@@ -110,6 +110,8 @@ export type InsertTestFeedOptions = {
   lastModifiedHeader?: string | null;
   errorCount?: number;
   language?: string | null;
+  blockRules?: string;
+  keepRules?: string;
   now?: number;
 };
 
@@ -124,8 +126,8 @@ export function insertTestFeed(
     `INSERT INTO feeds (
       id, url, title, category, enabled, use_proxy, poll_interval_mins,
       open_mode, source_type, etag, last_modified_header, error_count,
-      language, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      language, block_rules, keep_rules, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     id,
     url,
@@ -140,6 +142,8 @@ export function insertTestFeed(
     options.lastModifiedHeader ?? null,
     options.errorCount ?? 0,
     options.language ?? null,
+    options.blockRules ?? '',
+    options.keepRules ?? '',
     now,
     now,
   );

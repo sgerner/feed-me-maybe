@@ -1,0 +1,516 @@
+import {
+  afterAll,
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
+import {
+  applyFeedFilterRulesToArticles,
+  evaluateFeedFilterRules,
+  MAX_FEED_FILTER_RULES_CHARS,
+  normalizeFeedFilterRulesText,
+  parseFeedFilterRulesFields,
+  parseFilterRules,
+} from './filter-rules.ts';
+import {
+  createTestDb,
+  insertTestArticle,
+  insertTestFeed,
+} from '#lib/server/db/test-db.ts';
+import { commitFetchedFeedResult } from './ingester.ts';
+import {
+  applyArticleState,
+  listRecoveryArticles,
+} from '#lib/server/article-state.ts';
+import {
+  getArticleHideReason,
+  getArticleHideReasonsMap,
+} from '#lib/server/preferences.ts';
+import { PATCH as patchFeed } from '../../../routes/api/feeds/[id]/+server.ts';
+
+describe('feed filter rules engine', () => {
+  it('parses rules ignoring blank lines, whitespace, and empty prefixed patterns', () => {
+    const parsed = parseFilterRules(
+      '  Sponsored  \n\n  title: Podcast \r\n  AUTHOR: Jane Doe  \n  url: /ads/ \n  tag: Promo \n  title:   \n',
+    );
+    expect(parsed).toEqual([
+      { raw: 'Sponsored', field: 'any', needle: 'sponsored' },
+      { raw: 'title:Podcast', field: 'title', needle: 'podcast' },
+      { raw: 'author:Jane Doe', field: 'author', needle: 'jane doe' },
+      { raw: 'url:/ads/', field: 'url', needle: '/ads/' },
+      { raw: 'tag:Promo', field: 'tag', needle: 'promo' },
+    ]);
+  });
+
+  it('normalizes rule text and enforces the combined 4000-character cap', () => {
+    expect(normalizeFeedFilterRulesText('  One \r\n\n  Two  \n')).toBe(
+      'One\nTwo',
+    );
+
+    const ok = parseFeedFilterRulesFields(
+      {
+        block_rules: '  Sponsored \n\n title:Podcast ',
+        keep_rules: ' SQLite ',
+      },
+      { blockRules: '', keepRules: '' },
+    );
+    expect(ok).toEqual({
+      valid: true,
+      blockRulesProvided: true,
+      keepRulesProvided: true,
+      blockRules: 'Sponsored\ntitle:Podcast',
+      keepRules: 'SQLite',
+    });
+
+    const tooLong = parseFeedFilterRulesFields(
+      { block_rules: 'a'.repeat(2500), keep_rules: 'b'.repeat(1600) },
+      { blockRules: '', keepRules: '' },
+    );
+    expect(tooLong.valid).toBe(false);
+    if (!tooLong.valid) {
+      expect(tooLong.error).toContain(String(MAX_FEED_FILTER_RULES_CHARS));
+    }
+
+    const wrongType = parseFeedFilterRulesFields(
+      { block_rules: 123 as unknown as string },
+      { blockRules: '', keepRules: '' },
+    );
+    expect(wrongType).toEqual({
+      valid: false,
+      error: 'block_rules must be text',
+      field: 'block_rules',
+    });
+  });
+
+  it('matches plain substrings across title, author, summary, and categories by default', () => {
+    const rules = {
+      blockRules: parseFilterRules('Sponsored\nCrypto'),
+      keepRules: [],
+    };
+    expect(
+      evaluateFeedFilterRules(
+        {
+          title: 'Daily roundup',
+          author: 'Sponsored Partner',
+          summary: 'Regular news',
+          url: 'https://example.com/1',
+          categories: ['Tech'],
+        },
+        rules,
+      ),
+    ).toEqual({
+      hide: true,
+      ruleType: 'block',
+      matchedRule: 'Sponsored',
+    });
+
+    expect(
+      evaluateFeedFilterRules(
+        {
+          title: 'Weekly digest',
+          author: 'Editor',
+          summary: 'Contains <b>crypto</b> update',
+          url: 'https://example.com/2',
+          categories: [],
+        },
+        rules,
+      ),
+    ).toEqual({
+      hide: true,
+      ruleType: 'block',
+      matchedRule: 'Crypto',
+    });
+
+    expect(
+      evaluateFeedFilterRules(
+        {
+          title: 'Clean article',
+          author: 'Editor',
+          summary: 'Nothing blocked here',
+          url: 'https://example.com/sponsored-only-in-url',
+          categories: ['Sponsored-Tag'],
+        },
+        rules,
+      ),
+    ).toEqual({
+      hide: true,
+      ruleType: 'block',
+      matchedRule: 'Sponsored',
+    });
+
+    // Default (unprefixed) rules do NOT match url-only text
+    expect(
+      evaluateFeedFilterRules(
+        {
+          title: 'Clean article',
+          author: 'Editor',
+          summary: 'Nothing blocked here',
+          url: 'https://example.com/sponsored-only-in-url',
+          categories: ['Tech'],
+        },
+        rules,
+      ),
+    ).toEqual({ hide: false });
+  });
+
+  it('restricts prefixed rules to title, author, url, and tag fields', () => {
+    const baseArticle = {
+      title: 'Release Notes',
+      author: 'Alice',
+      summary: 'Mentions podcast and promo in summary',
+      url: 'https://example.com/deals/123',
+      categories: ['Release', 'SQLite'],
+    };
+
+    expect(
+      evaluateFeedFilterRules(baseArticle, {
+        blockRules: parseFilterRules('title:podcast'),
+        keepRules: [],
+      }),
+    ).toEqual({ hide: false });
+
+    expect(
+      evaluateFeedFilterRules(baseArticle, {
+        blockRules: parseFilterRules('author:alice'),
+        keepRules: [],
+      }),
+    ).toEqual({ hide: true, ruleType: 'block', matchedRule: 'author:alice' });
+
+    expect(
+      evaluateFeedFilterRules(baseArticle, {
+        blockRules: parseFilterRules('url:/deals/'),
+        keepRules: [],
+      }),
+    ).toEqual({ hide: true, ruleType: 'block', matchedRule: 'url:/deals/' });
+
+    expect(
+      evaluateFeedFilterRules(baseArticle, {
+        blockRules: parseFilterRules('tag:sqlite'),
+        keepRules: [],
+      }),
+    ).toEqual({ hide: true, ruleType: 'block', matchedRule: 'tag:sqlite' });
+  });
+
+  it('enforces keep rules and gives block rules precedence over keep rules', () => {
+    const rules = {
+      blockRules: parseFilterRules('Sponsored\ntitle:Podcast'),
+      keepRules: parseFilterRules('SQLite\nSvelte'),
+    };
+
+    // Matches keep rule and no block rule -> stays visible
+    expect(
+      evaluateFeedFilterRules(
+        { title: 'SQLite 3.55 release', summary: 'Performance improvements' },
+        rules,
+      ),
+    ).toEqual({ hide: false });
+
+    // Matches neither keep rule -> hidden by keep rule miss
+    expect(
+      evaluateFeedFilterRules(
+        { title: 'Postgres 18 release', summary: 'New features' },
+        rules,
+      ),
+    ).toEqual({
+      hide: true,
+      ruleType: 'keep',
+      matchedRule: 'SQLite, Svelte',
+    });
+
+    // Matches BOTH keep rule and block rule -> block wins
+    expect(
+      evaluateFeedFilterRules(
+        { title: 'Podcast: SQLite deep dive', summary: 'Sponsored episode' },
+        rules,
+      ),
+    ).toEqual({
+      hide: true,
+      ruleType: 'block',
+      matchedRule: 'Sponsored',
+    });
+  });
+});
+
+describe('per-feed filter rules integration (API, ingestion gating, recovery)', () => {
+  const testDb = createTestDb('feed-filter-rules-');
+
+  beforeEach(() => {
+    testDb.reset();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  afterAll(() => {
+    testDb.cleanup();
+  });
+
+  it('PATCH /api/feeds/[id] validates, trims, persists, and returns block_rules and keep_rules', async () => {
+    const feedId = insertTestFeed(testDb.db, {
+      title: 'Tech News',
+      url: 'https://example.com/tech.xml',
+    });
+
+    const response = await patchFeed({
+      params: { id: feedId },
+      locals: { sessionId: 'test-session' },
+      request: new Request(`http://localhost/api/feeds/${feedId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          block_rules: '  Sponsored  \n\n  title:Podcast  \r\n',
+          keep_rules: '  SQLite  \n  Svelte  ',
+        }),
+      }),
+    } as Parameters<typeof patchFeed>[0]);
+
+    expect(response.status).toBe(200);
+    const payload = (await response.json()) as {
+      feed: { block_rules: string; keep_rules: string };
+    };
+    expect(payload.feed.block_rules).toBe('Sponsored\ntitle:Podcast');
+    expect(payload.feed.keep_rules).toBe('SQLite\nSvelte');
+
+    const badResponse = await patchFeed({
+      params: { id: feedId },
+      locals: { sessionId: 'test-session' },
+      request: new Request(`http://localhost/api/feeds/${feedId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          block_rules: 'x'.repeat(MAX_FEED_FILTER_RULES_CHARS + 1),
+        }),
+      }),
+    } as Parameters<typeof patchFeed>[0]);
+
+    expect(badResponse.status).toBe(400);
+    const badPayload = (await badResponse.json()) as {
+      error: string;
+      field: string;
+    };
+    expect(badPayload.field).toBe('block_rules');
+  });
+
+  it('hides matching items at ingestion, skips crawl/AI/ranking/webhooks, logs filter_rule, and restores cleanly from /recovery', async () => {
+    const now = Date.now();
+    const feedId = insertTestFeed(testDb.db, {
+      title: 'Release & News Feed',
+      url: 'https://example.com/releases.xml',
+      blockRules: 'Sponsored\ntitle:Podcast',
+      keepRules: 'SQLite\nSvelte',
+      now,
+    });
+    testDb.db
+      .prepare('UPDATE feeds SET fetch_full_text = 1 WHERE id = ?')
+      .run(feedId);
+
+    // Enable an article.ingested webhook to verify rule-hidden items do NOT dispatch webhooks
+    testDb.db
+      .prepare(
+        `INSERT INTO webhooks (id, name, url, events, secret, enabled, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 1, ?, ?)`,
+      )
+      .run(
+        'wh-1',
+        'Ingest Hook',
+        'https://hooks.example.com/ingest',
+        JSON.stringify(['article.ingested']),
+        '',
+        now,
+        now,
+      );
+
+    commitFetchedFeedResult({
+      feedId,
+      fetchResult: {
+        success: true,
+        notModified: false,
+        title: 'Release & News Feed',
+        description: '',
+        items: [
+          {
+            guid: 'item-keep',
+            url: 'https://example.com/sqlite-5',
+            title: 'SQLite 3.55 Released',
+            author: 'Core Team',
+            summary: 'Major performance gains in SQLite.',
+            content: '',
+            categories: ['Release'],
+            publishedAt: new Date(now - 1000),
+          },
+          {
+            guid: 'item-blocked',
+            url: 'https://example.com/podcast-sqlite',
+            title: 'Podcast: SQLite Episode',
+            author: 'Host',
+            summary: 'Talking about SQLite.',
+            content: '',
+            categories: ['Audio'],
+            publishedAt: new Date(now - 2000),
+          },
+          {
+            guid: 'item-keep-miss',
+            url: 'https://example.com/other-news',
+            title: 'Unrelated Framework Update',
+            author: 'Writer',
+            summary: 'No matching keep terms here.',
+            content: '',
+            categories: ['News'],
+            publishedAt: new Date(now - 3000),
+          },
+        ],
+      },
+      now,
+    });
+
+    const rows = testDb.db
+      .prepare(
+        'SELECT id, guid, hidden FROM articles WHERE feed_id = ? ORDER BY guid ASC',
+      )
+      .all(feedId) as Array<{ id: string; guid: string; hidden: number }>;
+
+    const byGuid = new Map(rows.map((r) => [r.guid, r]));
+    const keptId = byGuid.get('item-keep')!.id;
+    const blockedId = byGuid.get('item-blocked')!.id;
+    const keepMissId = byGuid.get('item-keep-miss')!.id;
+
+    expect(byGuid.get('item-keep')!.hidden).toBe(0);
+    expect(byGuid.get('item-blocked')!.hidden).toBe(1);
+    expect(byGuid.get('item-keep-miss')!.hidden).toBe(1);
+
+    // Verify crawl, AI, ranking, and webhook queues only include the kept article
+    const crawlJobs = testDb.db
+      .prepare("SELECT payload FROM jobs WHERE type = 'article_crawl'")
+      .all() as Array<{ payload: string }>;
+    const crawledIds = crawlJobs.map(
+      (job) => (JSON.parse(job.payload) as { articleId: string }).articleId,
+    );
+    expect(crawledIds).toContain(keptId);
+    expect(crawledIds).not.toContain(blockedId);
+    expect(crawledIds).not.toContain(keepMissId);
+
+    const webhookDeliveries = testDb.db
+      .prepare('SELECT payload FROM webhook_deliveries')
+      .all() as Array<{ payload: string }>;
+    expect(webhookDeliveries).toHaveLength(1);
+    expect(webhookDeliveries[0].payload).toContain(keptId);
+    expect(webhookDeliveries[0].payload).not.toContain(blockedId);
+    expect(webhookDeliveries[0].payload).not.toContain(keepMissId);
+
+    const rankingQueueIds = (
+      testDb.db
+        .prepare('SELECT article_id FROM ranking_refresh_queue')
+        .all() as Array<{ article_id: string }>
+    ).map((r) => r.article_id);
+    expect(rankingQueueIds).not.toContain(blockedId);
+    expect(rankingQueueIds).not.toContain(keepMissId);
+
+    // Verify hide reason resolution
+    expect(getArticleHideReason(blockedId, testDb.db)).toBe('filter_rule');
+    expect(getArticleHideReason(keepMissId, testDb.db)).toBe('filter_rule');
+    const reasonsMap = getArticleHideReasonsMap(
+      [keptId, blockedId, keepMissId],
+      testDb.db,
+    );
+    expect(reasonsMap.get(keptId)).toBeNull();
+    expect(reasonsMap.get(blockedId)).toBe('filter_rule');
+    expect(reasonsMap.get(keepMissId)).toBe('filter_rule');
+
+    // Verify /recovery lists filter_rule items with matched rule text & counts
+    const recovery = listRecoveryArticles({ reason: 'filter_rule' });
+    expect(recovery.reasonCounts.filter_rule).toBe(2);
+    expect(recovery.reasonCounts.actionable).toBe(2);
+    expect(recovery.articles).toHaveLength(2);
+
+    const blockedRecovery = recovery.articles.find((a) => a.id === blockedId);
+    expect(blockedRecovery?.hideReason).toBe('filter_rule');
+    expect(blockedRecovery?.filterRuleType).toBe('block');
+    expect(blockedRecovery?.filterRuleMatch).toBe('title:Podcast');
+
+    const keepMissRecovery = recovery.articles.find((a) => a.id === keepMissId);
+    expect(keepMissRecovery?.hideReason).toBe('filter_rule');
+    expect(keepMissRecovery?.filterRuleType).toBe('keep');
+    expect(keepMissRecovery?.filterRuleMatch).toBe('SQLite, Svelte');
+
+    // Restore blocked article -> stays visible and exempt from re-hiding
+    applyArticleState({ articleIds: [blockedId], action: 'restore' });
+    const restoredRow = testDb.db
+      .prepare('SELECT hidden FROM articles WHERE id = ?')
+      .get(blockedId) as { hidden: number };
+    expect(restoredRow.hidden).toBe(0);
+
+    // Re-evaluating filter rules must NOT re-hide the restored article
+    const reHidden = applyFeedFilterRulesToArticles(
+      testDb.db,
+      feedId,
+      [
+        {
+          id: blockedId,
+          title: 'Podcast: SQLite Episode',
+          author: 'Host',
+          summary: 'Talking about SQLite.',
+          url: 'https://example.com/podcast-sqlite',
+          categories: ['Audio'],
+        },
+      ],
+      { now: now + 5000 },
+    );
+    expect(reHidden.size).toBe(0);
+    const stillVisibleRow = testDb.db
+      .prepare('SELECT hidden FROM articles WHERE id = ?')
+      .get(blockedId) as { hidden: number };
+    expect(stillVisibleRow.hidden).toBe(0);
+  });
+
+  it('exempts saved, read, and positively rated articles from filter-rule auto-hiding', () => {
+    const now = Date.now();
+    const feedId = insertTestFeed(testDb.db, {
+      title: 'Noisy Feed',
+      url: 'https://example.com/noisy.xml',
+      blockRules: 'Sponsored',
+      now,
+    });
+
+    const savedId = insertTestArticle(testDb.db, {
+      feedId,
+      title: 'Sponsored Saved Post',
+      saved: 1,
+      now,
+    });
+    const readId = insertTestArticle(testDb.db, {
+      feedId,
+      title: 'Sponsored Read Post',
+      read: 1,
+      now,
+    });
+    const likedId = insertTestArticle(testDb.db, {
+      feedId,
+      title: 'Sponsored Liked Post',
+      thumbsUp: 1,
+      now,
+    });
+    const normalId = insertTestArticle(testDb.db, {
+      feedId,
+      title: 'Sponsored Unread Post',
+      now,
+    });
+
+    const hiddenIds = applyFeedFilterRulesToArticles(
+      testDb.db,
+      feedId,
+      [
+        { id: savedId, title: 'Sponsored Saved Post' },
+        { id: readId, title: 'Sponsored Read Post' },
+        { id: likedId, title: 'Sponsored Liked Post' },
+        { id: normalId, title: 'Sponsored Unread Post' },
+      ],
+      { now },
+    );
+
+    expect([...hiddenIds]).toEqual([normalId]);
+  });
+});

@@ -288,6 +288,7 @@ describe('recovery client helpers', () => {
       actionable: 2,
       all: 3,
       preference_model: 1,
+      filter_rule: 0,
       manual_hide: 1,
       rejected: 0,
       hide_on_open: 1,

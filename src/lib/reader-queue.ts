@@ -66,6 +66,7 @@ export type RecoveryQueuePagination = {
     | 'actionable'
     | 'all'
     | 'preference_model'
+    | 'filter_rule'
     | 'manual_hide'
     | 'rejected'
     | 'hide_on_open';
@@ -434,6 +435,7 @@ function normalizeQueuePagination(
       record.reason === 'actionable' ||
       record.reason === 'all' ||
       record.reason === 'preference_model' ||
+      record.reason === 'filter_rule' ||
       record.reason === 'manual_hide' ||
       record.reason === 'rejected' ||
       record.reason === 'hide_on_open'
@@ -934,7 +936,11 @@ export function getQueueDismissalChange(
     if (action === 'restore' || action === 'unhide' || action === 'boost') {
       return true;
     }
-    if (reason === 'preference_model' || reason === 'hide_on_open') {
+    if (
+      reason === 'preference_model' ||
+      reason === 'filter_rule' ||
+      reason === 'hide_on_open'
+    ) {
       if (action === 'hide' || action === 'thumbs_down') return true;
       return null;
     }

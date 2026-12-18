@@ -115,6 +115,7 @@ export function isValidOfflineHideReason(
 ): value is OfflineHideReason {
   return (
     value === 'preference_model' ||
+    value === 'filter_rule' ||
     value === 'manual_hide' ||
     value === 'rejected' ||
     value === 'hide_on_open'

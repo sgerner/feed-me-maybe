@@ -4159,6 +4159,7 @@
   function isValidOfflineHideReason(value) {
     return (
       value === 'preference_model' ||
+      value === 'filter_rule' ||
       value === 'manual_hide' ||
       value === 'rejected' ||
       value === 'hide_on_open'
@@ -7799,6 +7800,7 @@
   const RECOVERY_REASON_OPTIONS = [
     { value: 'actionable', label: 'Actionable' },
     { value: 'preference_model', label: 'Auto-hidden' },
+    { value: 'filter_rule', label: 'Filter rule' },
     { value: 'manual_hide', label: 'Manual' },
     { value: 'rejected', label: 'Rejected' },
     { value: 'hide_on_open', label: 'Hidden on open' },
@@ -9831,6 +9833,7 @@
    */
   function recoveryReasonLabel(reason) {
     if (reason === 'preference_model') return 'Auto-hidden';
+    if (reason === 'filter_rule') return 'Filter rule';
     if (reason === 'rejected') return 'Rejected';
     if (reason === 'hide_on_open') return 'Hidden on open';
     return 'Manual';
@@ -10014,6 +10017,7 @@
       actionable: 0,
       all: 0,
       preference_model: 0,
+      filter_rule: 0,
       manual_hide: 0,
       rejected: 0,
       hide_on_open: 0,

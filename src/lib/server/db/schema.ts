@@ -69,6 +69,8 @@ export const feeds = sqliteTable('feeds', {
   cookieHeader: text('cookie_header').default(''),
   userAgent: text('user_agent').default(''),
   removeSelector: text('remove_selector').default(''),
+  blockRules: text('block_rules').default(''),
+  keepRules: text('keep_rules').default(''),
   errorCount: integer('error_count').notNull().default(0),
   pollSuspendedReason: text('poll_suspended_reason'),
   lastHttpStatus: integer('last_http_status'),

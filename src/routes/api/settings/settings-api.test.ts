@@ -1095,6 +1095,7 @@ describe('settings API mutations', () => {
         actionable: 1,
         all: 2,
         preference_model: 0,
+        filter_rule: 0,
         manual_hide: 1,
         rejected: 0,
         hide_on_open: 1,
