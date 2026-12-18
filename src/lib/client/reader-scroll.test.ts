@@ -14,6 +14,7 @@ import { extractArticleHeadings } from '#lib/utils/format.ts';
 import {
   computeActiveHeadingId,
   computeCollapsedOutlineScrollTop,
+  computeFootnotePopoverPosition,
   computeReaderPageScrollTarget,
   computeReturnTargetScrollTop,
   computeSpeechComfortBottomLimit,
@@ -29,6 +30,7 @@ import {
   hasNonCollapsedTextSelection,
   hasReachedSavedReadThreshold,
   hasDetourMovedManually,
+  isFootnoteReferenceAnchor,
   isUnmodifiedPrimaryClick,
   MAX_READING_PROGRESS_ENTRIES,
   openClosedDetailsAncestors,
@@ -38,6 +40,7 @@ import {
   READING_PROGRESS_DEBOUNCE_MS,
   READING_PROGRESS_STORAGE_KEY,
   resolveClickTargetElement,
+  resolveFootnotePreview,
   resolveHeadingElements,
   scrollElementIntoContainer,
   scrollElementTo,
@@ -1256,5 +1259,162 @@ describe('reader spacebar paging helper', () => {
       pageReaderScrollContainer(container, 'up', { win: standardWin }),
     ).toEqual({ status: 'at-top', targetTop: 0 });
     expect(scrollCalls).toEqual([]);
+  });
+});
+
+describe('footnote reference detection, preview extraction, and popover clamping', () => {
+  it('detects semantic data-footnote-ref anchors and legacy stored markup while rejecting backlinks and normal section links', () => {
+    const { document } = parseHTML(`
+      <article id="reader">
+        <p>
+          Semantic <a id="a-sem" href="#user-content-fn-1" data-footnote-ref="true">1</a>
+          Legacy sup <sup><a id="a-sup" href="#user-content-note-2">2</a></sup>
+          Legacy bare <a id="a-bare" href="#user-content-footnote-3">[3]</a>
+          Section <a id="a-sec" href="#user-content-overview">Overview</a>
+          Heading ref <sup><a id="a-head" href="#user-content-sec-heading">4</a></sup>
+          Missing <a id="a-missing" href="#user-content-fn-99" data-footnote-ref="true">99</a>
+        </p>
+        <h2 id="user-content-sec-heading">Section Heading</h2>
+        <section>
+          <ol>
+            <li id="user-content-fn-1">
+              <p>Semantic note with <a href="https://example.org/ref" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">source link</a>. <a id="a-back" href="#user-content-fnref-1">↩</a></p>
+            </li>
+            <li id="user-content-note-2">
+              <p>Legacy sup note body. <a href="#user-content-fnref-2">↩︎</a></p>
+            </li>
+          </ol>
+          <p id="user-content-footnote-3">Standalone paragraph footnote <a href="#user-content-ref-fn-3">↑</a></p>
+        </section>
+      </article>
+    `);
+
+    const reader = document.getElementById('reader')!;
+    const aSem = document.getElementById('a-sem') as HTMLAnchorElement;
+    const aSup = document.getElementById('a-sup') as HTMLAnchorElement;
+    const aBare = document.getElementById('a-bare') as HTMLAnchorElement;
+    const aSec = document.getElementById('a-sec') as HTMLAnchorElement;
+    const aHead = document.getElementById('a-head') as HTMLAnchorElement;
+    const aMissing = document.getElementById('a-missing') as HTMLAnchorElement;
+    const aBack = document.getElementById('a-back') as HTMLAnchorElement;
+
+    expect(isFootnoteReferenceAnchor(aSem, 'user-content-fn-1')).toBe(true);
+    expect(isFootnoteReferenceAnchor(aSup, 'user-content-note-2')).toBe(true);
+    expect(isFootnoteReferenceAnchor(aBare, 'user-content-footnote-3')).toBe(
+      true,
+    );
+    expect(isFootnoteReferenceAnchor(aSec, 'user-content-overview')).toBe(
+      false,
+    );
+    expect(isFootnoteReferenceAnchor(aBack, 'user-content-fnref-1')).toBe(
+      false,
+    );
+
+    const semPreview = resolveFootnotePreview(
+      reader,
+      aSem,
+      'user-content-fn-1',
+    );
+    expect(semPreview).not.toBeNull();
+    expect(semPreview?.label).toBe('Footnote 1');
+    expect(semPreview?.text).toBe('Semantic note with source link.');
+    expect(semPreview?.html).toContain('https://example.org/ref');
+    expect(semPreview?.html).not.toContain('↩');
+    expect(semPreview?.html).not.toContain('user-content-fnref-1');
+    expect(semPreview?.html).not.toContain('id=');
+
+    const supPreview = resolveFootnotePreview(
+      reader,
+      aSup,
+      'user-content-note-2',
+    );
+    expect(supPreview?.label).toBe('Footnote 2');
+    expect(supPreview?.text).toBe('Legacy sup note body.');
+    expect(supPreview?.html).not.toContain('↩');
+
+    const barePreview = resolveFootnotePreview(
+      reader,
+      aBare,
+      'user-content-footnote-3',
+    );
+    expect(barePreview?.label).toBe('Footnote 3');
+    expect(barePreview?.text).toBe('Standalone paragraph footnote');
+    expect(barePreview?.html).not.toContain('↑');
+
+    // Heading targets and missing targets fall back safely to null
+    expect(
+      resolveFootnotePreview(reader, aHead, 'user-content-sec-heading'),
+    ).toBeNull();
+    expect(
+      resolveFootnotePreview(reader, aMissing, 'user-content-fn-99'),
+    ).toBeNull();
+    expect(
+      resolveFootnotePreview(reader, aSec, 'user-content-overview'),
+    ).toBeNull();
+  });
+
+  it('clamps anchored popovers within desktop viewport bounds and docks on narrow screens', () => {
+    // Near bottom-right corner on desktop -> flips above and clamps left inside viewport
+    const bottomRight = computeFootnotePopoverPosition({
+      anchorRect: {
+        top: 660,
+        bottom: 680,
+        left: 980,
+        right: 996,
+        width: 16,
+        height: 20,
+      },
+      popoverWidth: 360,
+      popoverHeight: 180,
+      viewportWidth: 1024,
+      viewportHeight: 720,
+    });
+    expect(bottomRight.mode).toBe('anchored');
+    expect(bottomRight.placement).toBe('above');
+    expect(bottomRight.left).toBe(1024 - 12 - 360);
+    expect(bottomRight.top).toBe(660 - 10 - 180);
+
+    // Near top-left corner on desktop -> places below and clamps left to margin
+    const topLeft = computeFootnotePopoverPosition({
+      anchorRect: {
+        top: 24,
+        bottom: 44,
+        left: 10,
+        right: 22,
+        width: 12,
+        height: 20,
+      },
+      popoverWidth: 360,
+      popoverHeight: 160,
+      viewportWidth: 1024,
+      viewportHeight: 720,
+    });
+    expect(topLeft.mode).toBe('anchored');
+    expect(topLeft.placement).toBe('below');
+    expect(topLeft.left).toBe(12);
+    expect(topLeft.top).toBe(54);
+
+    // Narrow mobile viewport -> docks near bottom edge
+    const mobile = computeFootnotePopoverPosition({
+      anchorRect: {
+        top: 200,
+        bottom: 220,
+        left: 160,
+        right: 176,
+        width: 16,
+        height: 20,
+      },
+      popoverWidth: 320,
+      popoverHeight: 180,
+      viewportWidth: 390,
+      viewportHeight: 844,
+      bottomClearance: 92,
+    });
+    expect(mobile.mode).toBe('docked');
+    expect(mobile.placement).toBe('bottom');
+    expect(mobile.top).toBeNull();
+    expect(mobile.bottom).toBe(92);
+    expect(mobile.left).toBe(12);
+    expect(mobile.maxWidth).toBe(366);
   });
 });
