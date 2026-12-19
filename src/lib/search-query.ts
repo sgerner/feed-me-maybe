@@ -3480,6 +3480,7 @@ function evaluateSingleArticleMatch(
       article.hide_reason === 'hide_on_open') &&
     article.hide_reason !== 'manual_hide' &&
     article.hide_reason !== 'preference_model' &&
+    article.hide_reason !== 'filter_rule' &&
     article.hide_reason !== 'rejected' &&
     !isRejected;
 

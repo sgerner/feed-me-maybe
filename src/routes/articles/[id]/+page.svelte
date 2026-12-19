@@ -1752,6 +1752,7 @@
       (Boolean(source.hidden) &&
         source.hide_reason !== 'hide_on_open' &&
         source.hide_reason !== 'preference_model' &&
+        source.hide_reason !== 'filter_rule' &&
         !source.hide_on_open &&
         !source.rejected &&
         !source.thumbs_down);
