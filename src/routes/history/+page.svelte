@@ -6,6 +6,10 @@
   import { normalizeCategory, normalizeCategoryKey } from '#lib/category.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
+    clearSessionExpired,
+    markSessionExpired,
+  } from '#lib/client/session-auth.ts';
+  import {
     createOfflineStreamReconciler,
     subscribePrivateDataCleared,
   } from '#lib/client/stream-offline-state.ts';
@@ -862,6 +866,7 @@
     };
 
     let clearedOk = false;
+    let sessionExpired = false;
     try {
       const response = await fetchWithCsrf('/api/history/clear', {
         method: 'POST',
@@ -875,61 +880,72 @@
         error?: string;
       };
       if (response.status === 401) {
+        markSessionExpired();
         addToast(
           'Session expired — sign in to clear reading history.',
           'error',
         );
-        return;
-      }
-      if (!response.ok || !result.success) {
+        sessionExpired = true;
+      } else if (!response.ok || !result.success) {
         addToast(result.error || 'Could not clear reading history.', 'error');
-        return;
-      }
-
-      const cleared = Number(result.cleared ?? 0);
-      const preservedSaved = Number(result.preservedSaved ?? 0);
-
-      await clearCachedHistoryArticles(offlineScope, clearFilters).catch(
-        () => undefined,
-      );
-
-      const remaining = articles.filter((item) => Boolean(item.saved));
-      articles = remaining;
-      liveServerSnapshot = liveServerSnapshot.filter((item) =>
-        Boolean(item.saved),
-      );
-      baseHistoryCount = Math.max(remaining.length, preservedSaved);
-      snapshotCountDelta = 0;
-      reconciledRemovedIds.clear();
-      activePage = 1;
-      activeTotalPages = Math.max(1, Math.ceil(baseHistoryCount / 25));
-      activeInitialHasMore = baseHistoryCount > remaining.length;
-      activeNextCursor = null;
-      confirmingClear = false;
-      clearedOk = true;
-
-      if (cleared > 0 && preservedSaved > 0) {
-        addToast(
-          `Cleared ${cleared} ${cleared === 1 ? 'story' : 'stories'} from history (${preservedSaved} saved kept).`,
-          'success',
-        );
-      } else if (cleared > 0) {
-        addToast(
-          `Cleared ${cleared} ${cleared === 1 ? 'story' : 'stories'} from history.`,
-          'success',
-        );
-      } else if (preservedSaved > 0) {
-        addToast(
-          `No history cleared (${preservedSaved} saved ${preservedSaved === 1 ? 'story' : 'stories'} kept).`,
-          'info',
-        );
       } else {
-        addToast('Reading history is already empty.', 'info');
+        clearSessionExpired();
+        const cleared = Number(result.cleared ?? 0);
+        const preservedSaved = Number(result.preservedSaved ?? 0);
+
+        await clearCachedHistoryArticles(offlineScope, clearFilters).catch(
+          () => undefined,
+        );
+
+        const remaining = articles.filter((item) => Boolean(item.saved));
+        articles = remaining;
+        liveServerSnapshot = liveServerSnapshot.filter((item) =>
+          Boolean(item.saved),
+        );
+        baseHistoryCount = Math.max(remaining.length, preservedSaved);
+        snapshotCountDelta = 0;
+        reconciledRemovedIds.clear();
+        activePage = 1;
+        activeTotalPages = Math.max(1, Math.ceil(baseHistoryCount / 25));
+        activeInitialHasMore = baseHistoryCount > remaining.length;
+        activeNextCursor = null;
+        confirmingClear = false;
+        clearedOk = true;
+
+        if (cleared > 0 && preservedSaved > 0) {
+          addToast(
+            `Cleared ${cleared} ${cleared === 1 ? 'story' : 'stories'} from history (${preservedSaved} saved kept).`,
+            'success',
+          );
+        } else if (cleared > 0) {
+          addToast(
+            `Cleared ${cleared} ${cleared === 1 ? 'story' : 'stories'} from history.`,
+            'success',
+          );
+        } else if (preservedSaved > 0) {
+          addToast(
+            `No history cleared (${preservedSaved} saved ${preservedSaved === 1 ? 'story' : 'stories'} kept).`,
+            'info',
+          );
+        } else {
+          addToast('Reading history is already empty.', 'info');
+        }
       }
     } catch {
       addToast('Could not clear reading history.', 'error');
     } finally {
       clearingHistory = false;
+    }
+
+    if (sessionExpired) {
+      await runWithFocusHandoff(
+        () => {
+          confirmingClear = false;
+        },
+        getClearHistoryFallbackTargets(),
+        { guard: focusGuard, flush: tick },
+      );
+      return;
     }
 
     if (clearedOk) {
