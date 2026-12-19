@@ -2,6 +2,7 @@
   import { onMount, tick } from 'svelte';
   import { enhance } from '$app/forms';
   import ThemeChooser from '#lib/components/ThemeChooser.svelte';
+  import OpmlImportPreviewModal from '#lib/components/OpmlImportPreviewModal.svelte';
   import OpmlImportSummary from '#lib/components/OpmlImportSummary.svelte';
   import SpinnerButton from '#lib/components/SpinnerButton.svelte';
   import { ARTICLE_OPEN_MODES } from '#lib/constants/article-open-modes.ts';
@@ -12,7 +13,10 @@
   } from '#lib/constants/article-sort.ts';
   import { fly } from 'svelte/transition';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
-  import { createOpmlImportController } from '#lib/client/opml-import.ts';
+  import {
+    createOpmlImportController,
+    type OpmlImportPreviewState,
+  } from '#lib/client/opml-import.ts';
   import type { OpmlImportResult } from '#lib/feeds.ts';
   import {
     clearOfflineCache,
@@ -384,6 +388,8 @@
   let remoteOpmlInputEl = $state<HTMLInputElement | null>(null);
   let remoteOpmlSubmitEl = $state<HTMLButtonElement | null>(null);
   let dataPrivacySummaryEl = $state<HTMLElement | null>(null);
+  let opmlPreview = $state<OpmlImportPreviewState | null>(null);
+  let opmlPreviewBusy = $state(false);
 
   const opmlImport = createOpmlImportController({
     getUserScope: () => String(data.userId || 'admin'),
@@ -408,6 +414,12 @@
     getFileTriggerEl: () => importOpmlButtonEl,
     getRemoteInputEl: () => remoteOpmlInputEl,
     getRemoteSubmitEl: () => remoteOpmlSubmitEl,
+    setPreview: (state) => {
+      opmlPreview = state;
+    },
+    setPreviewBusy: (busy) => {
+      opmlPreviewBusy = busy;
+    },
     fallbackFocus: [() => importOpmlButtonEl, () => dataPrivacySummaryEl],
     onRevealSummary: () => {
       dataPrivacyOpen = true;
@@ -1422,4 +1434,17 @@
       </section>
     </div>
   </details>
+
+  <OpmlImportPreviewModal
+    open={opmlPreview !== null}
+    preview={opmlPreview?.preview ?? null}
+    busy={opmlPreviewBusy}
+    sourceLabel={opmlPreview?.sourceLabel ?? ''}
+    onConfirm={async (selectedFeedUrls) => {
+      await opmlPreview?.confirm(selectedFeedUrls);
+    }}
+    onCancel={() => {
+      opmlPreview?.cancel();
+    }}
+  />
 </div>

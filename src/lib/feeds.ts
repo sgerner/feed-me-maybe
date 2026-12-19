@@ -56,10 +56,63 @@ export type OpmlImportResult = {
   updatedFeeds?: UpdatedOpmlFeed[];
 };
 
+export type OpmlPreviewFeedEntry = {
+  status: 'new' | 'existing';
+  url: string;
+  displayUrl: string;
+  title: string;
+  category: string;
+  duplicateCount: number;
+  existingFeedId?: string;
+  existingTitle?: string;
+};
+
+export type OpmlPreviewInvalidEntry = {
+  status: 'invalid';
+  displayUrl: string;
+  title: string;
+  category: string;
+  reason: string;
+};
+
+export type OpmlPreviewSummary = {
+  total: number;
+  newCount: number;
+  existingCount: number;
+  invalidCount: number;
+  duplicateCount: number;
+};
+
+export type OpmlPreviewResult = {
+  new: OpmlPreviewFeedEntry[];
+  existing: OpmlPreviewFeedEntry[];
+  invalid: OpmlPreviewInvalidEntry[];
+  summary: OpmlPreviewSummary;
+};
+
+export type OpmlImportSource = {
+  kind: 'file' | 'url';
+  label: string;
+};
+
+export type OpmlPreviewConfirm = (
+  selectedFeedUrls: ReadonlyArray<string>,
+) => Promise<void>;
+
+export type OpmlPreviewCancel = () => void;
+
+export type OpmlPreviewHandler = (
+  preview: OpmlPreviewResult,
+  confirm: OpmlPreviewConfirm,
+  cancel: OpmlPreviewCancel,
+  source: OpmlImportSource,
+) => void | Promise<void>;
+
 export type OpmlImportOptions = {
   isBusy?: () => boolean;
   setBusy?: (busy: boolean) => void;
   onStart?: () => void;
+  onPreview?: OpmlPreviewHandler;
   onSuccess?: (result: OpmlImportResult) => void | Promise<void>;
   onHttpError?: (message?: string) => void | Promise<void>;
   onNetworkError?: (error: unknown) => void | Promise<void>;
@@ -72,6 +125,7 @@ export type OpmlToastImportOptions = {
   isBusy?: () => boolean;
   setBusy?: (busy: boolean) => void;
   onStart?: () => void;
+  onPreview?: OpmlPreviewHandler;
   onResult?: (result: OpmlImportResult) => void | Promise<void>;
   onError?: (message: string) => void | Promise<void>;
   onInspectErrors?: () => void | Promise<void>;
@@ -203,8 +257,148 @@ async function readUploadedOpmlFileText(file: File): Promise<string> {
   return await file.text();
 }
 
+type OpmlImportRequestPayload =
+  | { opml: string; selectedFeedUrls?: ReadonlyArray<string> }
+  | { url: string; selectedFeedUrls?: ReadonlyArray<string> };
+
+function redactClientUrlCredentials(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.username || parsed.password) {
+      parsed.username = '';
+      parsed.password = '';
+      return parsed.href;
+    }
+    return rawUrl;
+  } catch {
+    return rawUrl.replace(/\/\/[^/@\s]+@/g, '//');
+  }
+}
+
+function parseOpmlPreviewFeedEntries(
+  raw: unknown,
+  status: 'new' | 'existing',
+): OpmlPreviewFeedEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const entries: OpmlPreviewFeedEntry[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const candidate = item as Record<string, unknown>;
+    if (typeof candidate.url !== 'string' || !candidate.url) continue;
+    const displayUrl =
+      typeof candidate.displayUrl === 'string' && candidate.displayUrl
+        ? candidate.displayUrl
+        : candidate.url;
+    const title =
+      typeof candidate.title === 'string' && candidate.title
+        ? candidate.title
+        : displayUrl;
+    const category =
+      typeof candidate.category === 'string' ? candidate.category : '';
+    const duplicateCount = toNonNegativeInt(candidate.duplicateCount);
+    entries.push({
+      status,
+      url: candidate.url,
+      displayUrl,
+      title,
+      category,
+      duplicateCount,
+      ...(typeof candidate.existingFeedId === 'string' &&
+      candidate.existingFeedId
+        ? { existingFeedId: candidate.existingFeedId }
+        : {}),
+      ...(typeof candidate.existingTitle === 'string' && candidate.existingTitle
+        ? { existingTitle: candidate.existingTitle }
+        : {}),
+    });
+  }
+  return entries;
+}
+
+function parseOpmlPreviewInvalidEntries(
+  raw: unknown,
+): OpmlPreviewInvalidEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const entries: OpmlPreviewInvalidEntry[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const candidate = item as Record<string, unknown>;
+    const displayUrl =
+      typeof candidate.displayUrl === 'string' && candidate.displayUrl
+        ? candidate.displayUrl
+        : '(missing URL)';
+    const title = typeof candidate.title === 'string' ? candidate.title : '';
+    const category =
+      typeof candidate.category === 'string' ? candidate.category : '';
+    const reason =
+      typeof candidate.reason === 'string' && candidate.reason
+        ? candidate.reason
+        : 'Invalid feed URL';
+    entries.push({
+      status: 'invalid',
+      displayUrl,
+      title,
+      category,
+      reason,
+    });
+  }
+  return entries;
+}
+
+function parseOpmlPreviewResponse(raw: unknown): OpmlPreviewResult | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const newEntries = parseOpmlPreviewFeedEntries(obj.new, 'new');
+  const existingEntries = parseOpmlPreviewFeedEntries(obj.existing, 'existing');
+  const invalidEntries = parseOpmlPreviewInvalidEntries(obj.invalid);
+  const rawSummary =
+    obj.summary && typeof obj.summary === 'object'
+      ? (obj.summary as Record<string, unknown>)
+      : null;
+
+  return {
+    new: newEntries,
+    existing: existingEntries,
+    invalid: invalidEntries,
+    summary: {
+      total:
+        rawSummary?.total !== undefined
+          ? toNonNegativeInt(rawSummary.total)
+          : newEntries.length + existingEntries.length + invalidEntries.length,
+      newCount:
+        rawSummary?.newCount !== undefined
+          ? toNonNegativeInt(rawSummary.newCount)
+          : newEntries.length,
+      existingCount:
+        rawSummary?.existingCount !== undefined
+          ? toNonNegativeInt(rawSummary.existingCount)
+          : existingEntries.length,
+      invalidCount:
+        rawSummary?.invalidCount !== undefined
+          ? toNonNegativeInt(rawSummary.invalidCount)
+          : invalidEntries.length,
+      duplicateCount: toNonNegativeInt(rawSummary?.duplicateCount),
+    },
+  };
+}
+
+async function restoreOpmlImportFocus(
+  capturedOrigin: FocusableElement | undefined,
+  options: OpmlImportOptions,
+  focusGuard: ReturnType<typeof createFocusGuard>,
+): Promise<void> {
+  if (!focusGuard.shouldRestore()) return;
+  await tick();
+  const fallbackTargets = Array.isArray(options.fallbackFocus)
+    ? options.fallbackFocus
+    : options.fallbackFocus
+      ? [options.fallbackFocus]
+      : [];
+  focusGuard.restore([capturedOrigin, options.trigger, ...fallbackTargets]);
+}
+
 async function submitOpmlImportPayload(
-  payload: { opml: string } | { url: string },
+  payload: OpmlImportRequestPayload,
   options: OpmlImportOptions,
   capturedOrigin: FocusableElement | undefined,
   focusGuard: ReturnType<typeof createFocusGuard>,
@@ -287,14 +481,86 @@ async function submitOpmlImportPayload(
     await options.onNetworkError?.(error);
   } finally {
     options.setBusy?.(false);
-    if (!redirectedUnauthorized && focusGuard.shouldRestore()) {
-      await tick();
-      const fallbackTargets = Array.isArray(options.fallbackFocus)
-        ? options.fallbackFocus
-        : options.fallbackFocus
-          ? [options.fallbackFocus]
-          : [];
-      focusGuard.restore([capturedOrigin, options.trigger, ...fallbackTargets]);
+    if (!redirectedUnauthorized) {
+      await restoreOpmlImportFocus(capturedOrigin, options, focusGuard);
+    }
+  }
+}
+
+async function submitOpmlPreviewPayload(
+  payload: { opml: string } | { url: string },
+  source: OpmlImportSource,
+  options: OpmlImportOptions,
+  capturedOrigin: FocusableElement | undefined,
+  focusGuard: ReturnType<typeof createFocusGuard>,
+): Promise<void> {
+  const onPreview = options.onPreview;
+  if (!onPreview) {
+    await submitOpmlImportPayload(payload, options, capturedOrigin, focusGuard);
+    return;
+  }
+
+  let redirectedUnauthorized = false;
+  let previewOpened = false;
+  options.setBusy?.(true);
+  options.onStart?.();
+
+  try {
+    const response = await fetchWithCsrf('/api/opml/preview', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+
+    if (response.status === 401) {
+      redirectedUnauthorized = true;
+      await redirectToLoginOnUnauthorized();
+      return;
+    }
+
+    if (!response.ok) {
+      const errorBody = (await response.json().catch(() => null)) as {
+        error?: unknown;
+      } | null;
+      const errorMessage =
+        typeof errorBody?.error === 'string' && errorBody.error
+          ? errorBody.error
+          : undefined;
+      await options.onHttpError?.(errorMessage);
+      return;
+    }
+
+    const preview = parseOpmlPreviewResponse(await response.json());
+    if (!preview) {
+      throw new Error('Invalid OPML preview response');
+    }
+
+    previewOpened = true;
+    options.setBusy?.(false);
+
+    const confirm: OpmlPreviewConfirm = async (selectedFeedUrls) => {
+      await submitOpmlImportPayload(
+        { ...payload, selectedFeedUrls: [...selectedFeedUrls] },
+        options,
+        capturedOrigin,
+        focusGuard,
+      );
+    };
+
+    const cancel: OpmlPreviewCancel = () => {
+      void restoreOpmlImportFocus(capturedOrigin, options, focusGuard);
+    };
+
+    await onPreview(preview, confirm, cancel, source);
+  } catch (error) {
+    previewOpened = false;
+    await options.onNetworkError?.(error);
+  } finally {
+    if (!previewOpened) {
+      options.setBusy?.(false);
+      if (!redirectedUnauthorized) {
+        await restoreOpmlImportFocus(capturedOrigin, options, focusGuard);
+      }
     }
   }
 }
@@ -317,12 +583,22 @@ export function openOpmlImportPicker(options: OpmlImportOptions = {}): void {
     inFlight = true;
     try {
       const text = await readUploadedOpmlFileText(file);
-      await submitOpmlImportPayload(
-        { opml: text },
-        options,
-        capturedOrigin,
-        focusGuard,
-      );
+      if (options.onPreview) {
+        await submitOpmlPreviewPayload(
+          { opml: text },
+          { kind: 'file', label: file.name || 'OPML file' },
+          options,
+          capturedOrigin,
+          focusGuard,
+        );
+      } else {
+        await submitOpmlImportPayload(
+          { opml: text },
+          options,
+          capturedOrigin,
+          focusGuard,
+        );
+      }
     } catch (error) {
       options.setBusy?.(false);
       await options.onNetworkError?.(error);
@@ -347,6 +623,17 @@ export async function importOpmlUrl(
       : undefined;
   const focusGuard = createFocusGuard(capturedOrigin);
 
+  if (options.onPreview) {
+    await submitOpmlPreviewPayload(
+      { url: trimmed },
+      { kind: 'url', label: redactClientUrlCredentials(trimmed) },
+      options,
+      capturedOrigin,
+      focusGuard,
+    );
+    return;
+  }
+
   await submitOpmlImportPayload(
     { url: trimmed },
     options,
@@ -362,6 +649,7 @@ function buildToastImportCallbacks(
     isBusy: options.isBusy,
     setBusy: options.setBusy,
     onStart: options.onStart,
+    onPreview: options.onPreview,
     trigger: options.trigger,
     fallbackFocus: options.fallbackFocus,
     onHttpError: async (message) => {

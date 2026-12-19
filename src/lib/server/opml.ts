@@ -548,6 +548,44 @@ export type OpmlImportSummary = {
   updatedFeeds: UpdatedOpmlFeedSummary[];
 };
 
+export type OpmlImportOptions = {
+  selectedFeedUrls?: ReadonlyArray<string>;
+};
+
+export type OpmlPreviewFeedEntry = {
+  status: 'new' | 'existing';
+  url: string;
+  displayUrl: string;
+  title: string;
+  category: string;
+  duplicateCount: number;
+  existingFeedId?: string;
+  existingTitle?: string;
+};
+
+export type OpmlPreviewInvalidEntry = {
+  status: 'invalid';
+  displayUrl: string;
+  title: string;
+  category: string;
+  reason: string;
+};
+
+export type OpmlPreviewSummary = {
+  total: number;
+  newCount: number;
+  existingCount: number;
+  invalidCount: number;
+  duplicateCount: number;
+};
+
+export type OpmlPreviewResult = {
+  new: OpmlPreviewFeedEntry[];
+  existing: OpmlPreviewFeedEntry[];
+  invalid: OpmlPreviewInvalidEntry[];
+  summary: OpmlPreviewSummary;
+};
+
 const XML_NAME_RE = /^[\p{L}_:][\p{L}\p{N}._:-]*/u;
 const PREDEFINED_XML_ENTITIES = new Set(['amp', 'lt', 'gt', 'quot', 'apos']);
 
@@ -1282,9 +1320,373 @@ function resolveUpdatedHttpUrl(
   return trimmed === existingUrl ? existingUrl : safe;
 }
 
-export function importOpml(xml: string): OpmlImportSummary {
+type PreloadedOpmlFeedRow = ExistingOpmlFeedRow & {
+  source_type: string | null;
+  source_metadata: string | null;
+  _order: number;
+};
+
+type ResolvedOpmlOutlineUrl = {
+  extractedCredentials: ReturnType<typeof extractFeedUrlCredentials>;
+  feedUrl: string;
+  storedUrl: string;
+  redditSource: ReturnType<typeof normalizeRedditUrl> | null;
+  usernameValidation: Extract<
+    ReturnType<typeof validateFeedAuthUsername>,
+    { valid: true }
+  >;
+  passwordValidation: Extract<
+    ReturnType<typeof validateFeedAuthPassword>,
+    { valid: true }
+  >;
+  fmmUsernameValidation: Extract<
+    ReturnType<typeof validateFeedAuthUsername>,
+    { valid: true }
+  > | null;
+  redirectedFromDirective: ReturnType<typeof parseOpmlRedirectedFromUrl>;
+};
+
+function resolveOpmlOutlineUrl(outline: OpmlOutline): ResolvedOpmlOutlineUrl {
+  const rawXmlUrl = outline.xmlUrl ?? '';
+  const normalizedXmlUrlInput = normalizeExplicitFeedUriOrHandle(rawXmlUrl);
+  const extractedCredentials = extractFeedUrlCredentials(normalizedXmlUrlInput);
+  const parsedXmlUrl = parseHttpXmlUrl(extractedCredentials.cleanUrl);
+  if (!parsedXmlUrl) throw new Error('Feed URL must use http or https');
+  const feedUrl = normalizeFeedUrl(validatePublicUrl(parsedXmlUrl).href);
+
+  const usernameValidation = validateFeedAuthUsername(
+    extractedCredentials.username,
+  );
+  if (!usernameValidation.valid) {
+    throw new Error(usernameValidation.error);
+  }
+  const passwordValidation = validateFeedAuthPassword(
+    extractedCredentials.password,
+  );
+  if (!passwordValidation.valid) {
+    throw new Error(passwordValidation.error);
+  }
+
+  const fmmUsernameValidation =
+    outline.fmmAuthUsername !== undefined
+      ? validateFeedAuthUsername(outline.fmmAuthUsername)
+      : null;
+  if (fmmUsernameValidation && !fmmUsernameValidation.valid) {
+    throw new Error(fmmUsernameValidation.error);
+  }
+
+  const redirectedFromDirective = parseOpmlRedirectedFromUrl(
+    outline.fmmRedirectedFromUrl,
+  );
+  const redditSource = isRedditUrl(feedUrl)
+    ? normalizeRedditUrl(feedUrl)
+    : null;
+  const storedUrl = redditSource?.normalizedUrl || feedUrl;
+
+  return {
+    extractedCredentials,
+    feedUrl,
+    storedUrl,
+    redditSource,
+    usernameValidation,
+    passwordValidation,
+    fmmUsernameValidation,
+    redirectedFromDirective,
+  };
+}
+
+function normalizeOpmlSelectionUrl(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  try {
+    const normalizedInput = normalizeExplicitFeedUriOrHandle(trimmed);
+    const extracted = extractFeedUrlCredentials(normalizedInput);
+    const parsed = parseHttpXmlUrl(extracted.cleanUrl);
+    if (!parsed) return null;
+    const feedUrl = normalizeFeedUrl(validatePublicUrl(parsed).href);
+    const redditSource = isRedditUrl(feedUrl)
+      ? normalizeRedditUrl(feedUrl)
+      : null;
+    return redditSource?.normalizedUrl || feedUrl;
+  } catch {
+    return null;
+  }
+}
+
+function buildSelectedFeedUrlSet(
+  selectedFeedUrls: ReadonlyArray<string> | undefined,
+): Set<string> | null {
+  if (selectedFeedUrls === undefined) return null;
+  const set = new Set<string>();
+  for (const rawUrl of selectedFeedUrls) {
+    if (typeof rawUrl !== 'string') continue;
+    const normalized = normalizeOpmlSelectionUrl(rawUrl);
+    if (normalized) {
+      set.add(normalized);
+    }
+  }
+  return set;
+}
+
+function buildExistingOpmlFeedIndex<
+  T extends {
+    id: string;
+    url: string;
+    source_type: string | null;
+    source_metadata: string | null;
+    redirected_from_url: string | null;
+    _order: number;
+  },
+>(preloadedFeeds: T[]) {
+  const feedsById = new Map<string, T>();
+  const feedIdByUrl = new Map<string, string>();
+  const feedIdsByRedirectedFromUrl = new Map<string, Set<string>>();
+
+  const addRedirectedUrl = (
+    redirectUrl: string | null | undefined,
+    feedId: string,
+  ): void => {
+    if (typeof redirectUrl === 'string') {
+      let ids = feedIdsByRedirectedFromUrl.get(redirectUrl);
+      if (!ids) {
+        ids = new Set();
+        feedIdsByRedirectedFromUrl.set(redirectUrl, ids);
+      }
+      ids.add(feedId);
+    }
+  };
+  const removeRedirectedUrl = (
+    redirectUrl: string | null | undefined,
+    feedId: string,
+  ): void => {
+    if (typeof redirectUrl === 'string') {
+      const ids = feedIdsByRedirectedFromUrl.get(redirectUrl);
+      if (ids) {
+        ids.delete(feedId);
+        if (ids.size === 0) {
+          feedIdsByRedirectedFromUrl.delete(redirectUrl);
+        }
+      }
+    }
+  };
+  const firstFeedIdByOrder = (
+    ids: Iterable<string> | undefined,
+  ): string | null => {
+    if (!ids) return null;
+    let bestId: string | null = null;
+    let bestOrder = Infinity;
+    for (const id of ids) {
+      const row = feedsById.get(id);
+      if (row && row._order < bestOrder) {
+        bestOrder = row._order;
+        bestId = id;
+      }
+    }
+    return bestId;
+  };
+  const firstNonRedditFeedIdByOrder = (
+    ids: Iterable<string> | undefined,
+  ): string | null => {
+    if (!ids) return null;
+    let bestId: string | null = null;
+    let bestOrder = Infinity;
+    for (const id of ids) {
+      const row = feedsById.get(id);
+      if (
+        row &&
+        (row.source_type ?? 'rss') !== 'reddit' &&
+        row._order < bestOrder
+      ) {
+        bestOrder = row._order;
+        bestId = id;
+      }
+    }
+    return bestId;
+  };
+  const findFeedIdByUrlOrRedirect = (targetUrl: string): string | null => {
+    const rawUrlMatchId = feedIdByUrl.get(targetUrl) ?? null;
+    const urlMatchRow = rawUrlMatchId
+      ? feedsById.get(rawUrlMatchId)
+      : undefined;
+    const urlMatchId =
+      urlMatchRow && (urlMatchRow.source_type ?? 'rss') !== 'reddit'
+        ? rawUrlMatchId
+        : null;
+    const redirectMatchId = firstNonRedditFeedIdByOrder(
+      feedIdsByRedirectedFromUrl.get(targetUrl),
+    );
+    if (urlMatchId && redirectMatchId) {
+      const urlOrder = urlMatchRow?._order ?? Infinity;
+      const redirectOrder = feedsById.get(redirectMatchId)?._order ?? Infinity;
+      return urlOrder <= redirectOrder ? urlMatchId : redirectMatchId;
+    }
+    return urlMatchId ?? redirectMatchId;
+  };
+
+  for (const row of preloadedFeeds) {
+    feedsById.set(row.id, row);
+    if (!feedIdByUrl.has(row.url)) {
+      feedIdByUrl.set(row.url, row.id);
+    }
+    addRedirectedUrl(row.redirected_from_url, row.id);
+  }
+  const redditFeedIdByNormalizedUrl =
+    indexNormalizedRedditFeeds(preloadedFeeds);
+
+  const findExistingFeedId = (
+    resolved: Pick<
+      ResolvedOpmlOutlineUrl,
+      'redditSource' | 'storedUrl' | 'redirectedFromDirective'
+    >,
+  ): string | null => {
+    return resolved.redditSource
+      ? (feedIdByUrl.get(resolved.storedUrl) ??
+          redditFeedIdByNormalizedUrl.get(resolved.storedUrl) ??
+          null)
+      : (feedIdByUrl.get(resolved.storedUrl) ??
+          firstFeedIdByOrder(
+            feedIdsByRedirectedFromUrl.get(resolved.storedUrl),
+          ) ??
+          (resolved.redirectedFromDirective.kind === 'set'
+            ? findFeedIdByUrlOrRedirect(resolved.redirectedFromDirective.url)
+            : null));
+  };
+
+  return {
+    feedsById,
+    feedIdByUrl,
+    feedIdsByRedirectedFromUrl,
+    redditFeedIdByNormalizedUrl,
+    addRedirectedUrl,
+    removeRedirectedUrl,
+    firstFeedIdByOrder,
+    findFeedIdByUrlOrRedirect,
+    findExistingFeedId,
+  };
+}
+
+export function previewOpml(xml: string): OpmlPreviewResult {
   const db = getDb();
   const outlines = parseOpml(xml);
+
+  type PreviewFeedRow = {
+    id: string;
+    url: string;
+    title: string | null;
+    source_type: string | null;
+    source_metadata: string | null;
+    redirected_from_url: string | null;
+    _order: number;
+  };
+
+  const preloadedFeeds = db
+    .prepare(
+      `SELECT id, url, title, source_type, source_metadata,
+              redirected_from_url, rowid AS _order
+       FROM feeds
+       ORDER BY rowid ASC`,
+    )
+    .all() as PreviewFeedRow[];
+
+  const { feedsById, findExistingFeedId } =
+    buildExistingOpmlFeedIndex(preloadedFeeds);
+
+  const newEntries: OpmlPreviewFeedEntry[] = [];
+  const existingEntries: OpmlPreviewFeedEntry[] = [];
+  const invalidEntries: OpmlPreviewInvalidEntry[] = [];
+  const seenByNormalizedUrl = new Map<string, OpmlPreviewFeedEntry>();
+  let totalDuplicateCount = 0;
+
+  for (const outline of outlines) {
+    if (outline.xmlUrl === undefined) continue;
+    const rawXmlUrl = outline.xmlUrl;
+    const category = normalizeCategory(outline.category);
+    const sanitizedOutlineTitle = outline.text
+      ? sanitizeOpmlTitle(redactSecrets(redactUrlCredentials(outline.text)))
+      : '';
+    const redactedRawUrl = rawXmlUrl.trim()
+      ? redactSecrets(redactUrlCredentials(rawXmlUrl.trim()))
+      : '(missing URL)';
+
+    try {
+      const resolved = resolveOpmlOutlineUrl(outline);
+      const safeNormalizedUrl = redactUrlCredentials(resolved.storedUrl);
+
+      const alreadySeen = seenByNormalizedUrl.get(safeNormalizedUrl);
+      if (alreadySeen) {
+        alreadySeen.duplicateCount += 1;
+        totalDuplicateCount += 1;
+        continue;
+      }
+
+      const existingId = findExistingFeedId(resolved);
+      const existingRow = existingId ? feedsById.get(existingId) : undefined;
+
+      if (existingRow) {
+        const existingTitle = existingRow.title
+          ? sanitizeOpmlTitle(
+              redactSecrets(redactUrlCredentials(existingRow.title)),
+            )
+          : '';
+        const entry: OpmlPreviewFeedEntry = {
+          status: 'existing',
+          url: safeNormalizedUrl,
+          displayUrl: safeNormalizedUrl,
+          title: sanitizedOutlineTitle || existingTitle || safeNormalizedUrl,
+          category,
+          duplicateCount: 0,
+          existingFeedId: existingRow.id,
+          ...(existingTitle ? { existingTitle } : {}),
+        };
+        seenByNormalizedUrl.set(safeNormalizedUrl, entry);
+        existingEntries.push(entry);
+      } else {
+        const entry: OpmlPreviewFeedEntry = {
+          status: 'new',
+          url: safeNormalizedUrl,
+          displayUrl: safeNormalizedUrl,
+          title: sanitizedOutlineTitle || safeNormalizedUrl,
+          category,
+          duplicateCount: 0,
+        };
+        seenByNormalizedUrl.set(safeNormalizedUrl, entry);
+        newEntries.push(entry);
+      }
+    } catch (err: unknown) {
+      const rawMessage =
+        err instanceof Error ? err.message : 'Invalid feed URL';
+      const safeReason = redactSecrets(redactUrlCredentials(rawMessage));
+      invalidEntries.push({
+        status: 'invalid',
+        displayUrl: redactedRawUrl,
+        title: sanitizedOutlineTitle,
+        category,
+        reason: safeReason,
+      });
+    }
+  }
+
+  return {
+    new: newEntries,
+    existing: existingEntries,
+    invalid: invalidEntries,
+    summary: {
+      total: newEntries.length + existingEntries.length + invalidEntries.length,
+      newCount: newEntries.length,
+      existingCount: existingEntries.length,
+      invalidCount: invalidEntries.length,
+      duplicateCount: totalDuplicateCount,
+    },
+  };
+}
+
+export function importOpml(
+  xml: string,
+  options: OpmlImportOptions = {},
+): OpmlImportSummary {
+  const db = getDb();
+  const outlines = parseOpml(xml);
+  const selectedUrlSet = buildSelectedFeedUrlSet(options.selectedFeedUrls);
   const addedFeedIds = new Set<string>();
   const updatedFeedIds = new Set<string>();
   const unchangedFeedIds = new Set<string>();
@@ -1316,12 +1718,6 @@ export function importOpml(xml: string): OpmlImportSummary {
         suspendedDirective?: 'clear' | 'set';
         warning?: string | null;
       };
-
-  type PreloadedOpmlFeedRow = ExistingOpmlFeedRow & {
-    source_type: string | null;
-    source_metadata: string | null;
-    _order: number;
-  };
 
   const preloadFeedsStmt = db.prepare(
     `SELECT id, url, title, custom_title, description, site_url, icon_url,
@@ -1358,101 +1754,14 @@ export function importOpml(xml: string): OpmlImportSummary {
 
   const importTx = db.transaction(() => {
     const preloadedFeeds = preloadFeedsStmt.all() as PreloadedOpmlFeedRow[];
-    const feedsById = new Map<string, PreloadedOpmlFeedRow>();
-    const feedIdByUrl = new Map<string, string>();
-    const feedIdsByRedirectedFromUrl = new Map<string, Set<string>>();
-
-    const addRedirectedUrl = (
-      redirectUrl: string | null | undefined,
-      feedId: string,
-    ): void => {
-      if (typeof redirectUrl === 'string') {
-        let ids = feedIdsByRedirectedFromUrl.get(redirectUrl);
-        if (!ids) {
-          ids = new Set();
-          feedIdsByRedirectedFromUrl.set(redirectUrl, ids);
-        }
-        ids.add(feedId);
-      }
-    };
-    const removeRedirectedUrl = (
-      redirectUrl: string | null | undefined,
-      feedId: string,
-    ): void => {
-      if (typeof redirectUrl === 'string') {
-        const ids = feedIdsByRedirectedFromUrl.get(redirectUrl);
-        if (ids) {
-          ids.delete(feedId);
-          if (ids.size === 0) {
-            feedIdsByRedirectedFromUrl.delete(redirectUrl);
-          }
-        }
-      }
-    };
-    const firstFeedIdByOrder = (
-      ids: Iterable<string> | undefined,
-    ): string | null => {
-      if (!ids) return null;
-      let bestId: string | null = null;
-      let bestOrder = Infinity;
-      for (const id of ids) {
-        const row = feedsById.get(id);
-        if (row && row._order < bestOrder) {
-          bestOrder = row._order;
-          bestId = id;
-        }
-      }
-      return bestId;
-    };
-    const firstNonRedditFeedIdByOrder = (
-      ids: Iterable<string> | undefined,
-    ): string | null => {
-      if (!ids) return null;
-      let bestId: string | null = null;
-      let bestOrder = Infinity;
-      for (const id of ids) {
-        const row = feedsById.get(id);
-        if (
-          row &&
-          (row.source_type ?? 'rss') !== 'reddit' &&
-          row._order < bestOrder
-        ) {
-          bestOrder = row._order;
-          bestId = id;
-        }
-      }
-      return bestId;
-    };
-    const findFeedIdByUrlOrRedirect = (targetUrl: string): string | null => {
-      const rawUrlMatchId = feedIdByUrl.get(targetUrl) ?? null;
-      const urlMatchRow = rawUrlMatchId
-        ? feedsById.get(rawUrlMatchId)
-        : undefined;
-      const urlMatchId =
-        urlMatchRow && (urlMatchRow.source_type ?? 'rss') !== 'reddit'
-          ? rawUrlMatchId
-          : null;
-      const redirectMatchId = firstNonRedditFeedIdByOrder(
-        feedIdsByRedirectedFromUrl.get(targetUrl),
-      );
-      if (urlMatchId && redirectMatchId) {
-        const urlOrder = urlMatchRow?._order ?? Infinity;
-        const redirectOrder =
-          feedsById.get(redirectMatchId)?._order ?? Infinity;
-        return urlOrder <= redirectOrder ? urlMatchId : redirectMatchId;
-      }
-      return urlMatchId ?? redirectMatchId;
-    };
-
-    for (const row of preloadedFeeds) {
-      feedsById.set(row.id, row);
-      if (!feedIdByUrl.has(row.url)) {
-        feedIdByUrl.set(row.url, row.id);
-      }
-      addRedirectedUrl(row.redirected_from_url, row.id);
-    }
-    const redditFeedIdByNormalizedUrl =
-      indexNormalizedRedditFeeds(preloadedFeeds);
+    const {
+      feedsById,
+      feedIdByUrl,
+      redditFeedIdByNormalizedUrl,
+      addRedirectedUrl,
+      removeRedirectedUrl,
+      findExistingFeedId,
+    } = buildExistingOpmlFeedIndex(preloadedFeeds);
     let nextOrder =
       (preloadedFeeds.length > 0
         ? preloadedFeeds[preloadedFeeds.length - 1]._order
@@ -1468,42 +1777,24 @@ export function importOpml(xml: string): OpmlImportSummary {
           : '(missing URL)';
       try {
         const outcome = ((): OutlineOutcome => {
-          const normalizedXmlUrlInput =
-            normalizeExplicitFeedUriOrHandle(rawXmlUrl);
-          const extractedCredentials = extractFeedUrlCredentials(
-            normalizedXmlUrlInput,
-          );
-          const parsedXmlUrl = parseHttpXmlUrl(extractedCredentials.cleanUrl);
-          if (!parsedXmlUrl) throw new Error('Feed URL must use http or https');
-          const feedUrl = normalizeFeedUrl(
-            validatePublicUrl(parsedXmlUrl).href,
-          );
+          const resolved = resolveOpmlOutlineUrl(outline);
+          const {
+            extractedCredentials,
+            feedUrl,
+            storedUrl,
+            redditSource,
+            usernameValidation,
+            passwordValidation,
+            fmmUsernameValidation,
+            redirectedFromDirective,
+          } = resolved;
 
-          const usernameValidation = validateFeedAuthUsername(
-            extractedCredentials.username,
-          );
-          if (!usernameValidation.valid) {
-            throw new Error(usernameValidation.error);
-          }
-          const passwordValidation = validateFeedAuthPassword(
-            extractedCredentials.password,
-          );
-          if (!passwordValidation.valid) {
-            throw new Error(passwordValidation.error);
+          if (selectedUrlSet && !selectedUrlSet.has(storedUrl)) {
+            return { status: 'skipped' };
           }
 
-          const fmmUsernameValidation =
-            outline.fmmAuthUsername !== undefined
-              ? validateFeedAuthUsername(outline.fmmAuthUsername)
-              : null;
-          if (fmmUsernameValidation && !fmmUsernameValidation.valid) {
-            throw new Error(fmmUsernameValidation.error);
-          }
           const suspendedDirective = parseOpmlSuspendedReason(
             outline.fmmSuspendedReason,
-          );
-          const redirectedFromDirective = parseOpmlRedirectedFromUrl(
-            outline.fmmRedirectedFromUrl,
           );
 
           const rawUserAgent = outline.fmmUserAgent ?? outline.frssUserAgent;
@@ -1516,19 +1807,7 @@ export function importOpml(xml: string): OpmlImportSummary {
               ? validateFeedCookieHeader(outline.frssCookie)
               : null;
 
-          const redditSource = isRedditUrl(feedUrl)
-            ? normalizeRedditUrl(feedUrl)
-            : null;
-          const storedUrl = redditSource?.normalizedUrl || feedUrl;
-          const existingId = redditSource
-            ? (feedIdByUrl.get(storedUrl) ??
-              redditFeedIdByNormalizedUrl.get(storedUrl) ??
-              null)
-            : (feedIdByUrl.get(storedUrl) ??
-              firstFeedIdByOrder(feedIdsByRedirectedFromUrl.get(storedUrl)) ??
-              (redirectedFromDirective.kind === 'set'
-                ? findFeedIdByUrlOrRedirect(redirectedFromDirective.url)
-                : null));
+          const existingId = findExistingFeedId(resolved);
 
           const now = Date.now();
           if (existingId) {
@@ -2340,6 +2619,9 @@ export function importOpml(xml: string): OpmlImportSummary {
           }
         }
       } catch (err: unknown) {
+        if (selectedUrlSet) {
+          continue;
+        }
         const rawMessage = err instanceof Error ? err.message : 'Unknown error';
         const safeMessage = redactSecrets(redactUrlCredentials(rawMessage));
         const safeLabel = sanitizeOpmlTitle(rawUrlLabel) || '(missing URL)';

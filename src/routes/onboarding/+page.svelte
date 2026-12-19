@@ -5,9 +5,11 @@
   import { fly } from 'svelte/transition';
   import { redirectToLoginOnUnauthorized } from '#lib/client/auth.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import type { OpmlImportPreviewState } from '#lib/client/opml-import.ts';
   import FeedSubscriptionForm, {
     type FeedSubscriptionSuccessMeta,
   } from '#lib/components/FeedSubscriptionForm.svelte';
+  import OpmlImportPreviewModal from '#lib/components/OpmlImportPreviewModal.svelte';
   import OpmlImportSummary from '#lib/components/OpmlImportSummary.svelte';
   import SpinnerButton from '#lib/components/SpinnerButton.svelte';
   import {
@@ -245,6 +247,9 @@
       // Keep client-side list if background refresh fails
     }
   }
+  let opmlPreview = $state<OpmlImportPreviewState | null>(null);
+  let opmlPreviewBusy = $state(false);
+
   function buildOnboardingOpmlOptions(
     triggerTarget: () => HTMLElement | null,
     clearUrlOnCleanSuccess = false,
@@ -265,13 +270,44 @@
         feedImportResult = null;
         feedImportErrorsOpen = false;
       },
+      onPreview: (
+        preview: OpmlImportPreviewState['preview'],
+        confirmImport: OpmlImportPreviewState['confirm'],
+        cancelImport: OpmlImportPreviewState['cancel'],
+        source: { kind: 'file' | 'url'; label: string },
+      ) => {
+        opmlPreview = {
+          preview,
+          sourceLabel: source.label,
+          confirm: async (selectedFeedUrls) => {
+            opmlPreviewBusy = true;
+            try {
+              await confirmImport(selectedFeedUrls);
+            } finally {
+              opmlPreviewBusy = false;
+              opmlPreview = null;
+            }
+          },
+          cancel: () => {
+            opmlPreviewBusy = false;
+            opmlPreview = null;
+            cancelImport();
+          },
+        };
+      },
       onHttpError: (message?: string) => {
+        opmlPreviewBusy = false;
+        opmlPreview = null;
         opmlError = message || 'Failed to import OPML';
       },
       onNetworkError: () => {
+        opmlPreviewBusy = false;
+        opmlPreview = null;
         opmlError = 'Connection error';
       },
       onSuccess: async (result: OpmlImportResult) => {
+        opmlPreviewBusy = false;
+        opmlPreview = null;
         feedImportResult = result;
         const changedCount = result.added + result.updated;
         feedImportErrorsOpen = changedCount === 0 && result.errors.length > 0;
@@ -708,4 +744,17 @@
       </p>
     </div>
   {/if}
+
+  <OpmlImportPreviewModal
+    open={opmlPreview !== null}
+    preview={opmlPreview?.preview ?? null}
+    busy={opmlPreviewBusy}
+    sourceLabel={opmlPreview?.sourceLabel ?? ''}
+    onConfirm={async (selectedFeedUrls) => {
+      await opmlPreview?.confirm(selectedFeedUrls);
+    }}
+    onCancel={() => {
+      opmlPreview?.cancel();
+    }}
+  />
 </div>

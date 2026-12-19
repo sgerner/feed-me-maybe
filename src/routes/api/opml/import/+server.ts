@@ -15,7 +15,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     return Response.json({ error: 'Invalid body' }, { status: 400 });
   }
 
-  const { opml, url } = body;
+  const { opml, url, selectedFeedUrls } = body;
   const hasRemoteUrl = url !== undefined && url !== null;
   if (!hasRemoteUrl && (typeof opml !== 'string' || !opml)) {
     return Response.json({ error: 'OPML content required' }, { status: 400 });
@@ -26,13 +26,26 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       { status: 400 },
     );
   }
+  if (
+    selectedFeedUrls !== undefined &&
+    (!Array.isArray(selectedFeedUrls) ||
+      !selectedFeedUrls.every((entry) => typeof entry === 'string'))
+  ) {
+    return Response.json(
+      { error: 'selectedFeedUrls must be an array of URLs' },
+      { status: 400 },
+    );
+  }
 
   try {
     const opmlXml =
       typeof url === 'string' && url.trim()
         ? await fetchRemoteOpml(url)
         : (opml as string);
-    const result = importOpml(opmlXml);
+    const result = importOpml(
+      opmlXml,
+      selectedFeedUrls !== undefined ? { selectedFeedUrls } : undefined,
+    );
     return Response.json(result);
   } catch (err: unknown) {
     if (err instanceof OpmlValidationError) {

@@ -1756,4 +1756,91 @@ describe('unified feed sync, URL, dialog, and health helpers', () => {
       'success',
     );
   });
+
+  it('posts to /api/opml/preview when onPreview is provided and submits selectedFeedUrls on confirm', async () => {
+    const previewPayload = {
+      new: [
+        {
+          status: 'new',
+          url: 'https://a.example/rss',
+          displayUrl: 'https://a.example/rss',
+          title: 'Feed A',
+          category: 'Tech',
+          duplicateCount: 0,
+        },
+        {
+          status: 'new',
+          url: 'https://b.example/rss',
+          displayUrl: 'https://b.example/rss',
+          title: 'Feed B',
+          category: 'Tech',
+          duplicateCount: 0,
+        },
+      ],
+      existing: [],
+      invalid: [],
+      summary: {
+        total: 2,
+        newCount: 2,
+        existingCount: 0,
+        invalidCount: 0,
+        duplicateCount: 0,
+      },
+    };
+    mocks.fetchWithCsrf
+      .mockResolvedValueOnce(Response.json(previewPayload))
+      .mockResolvedValueOnce(
+        Response.json({
+          imported: 1,
+          added: 1,
+          updated: 0,
+          unchanged: 0,
+          errors: [],
+        }),
+      );
+
+    let capturedConfirm:
+      ((selectedFeedUrls: ReadonlyArray<string>) => Promise<void>) | undefined;
+    const onSuccess = vi.fn();
+
+    await importOpmlUrl('https://blogroll.example/feeds.opml', {
+      onPreview: (preview, confirm, _cancel, source) => {
+        expect(preview.summary.newCount).toBe(2);
+        expect(source).toEqual({
+          kind: 'url',
+          label: 'https://blogroll.example/feeds.opml',
+        });
+        capturedConfirm = confirm;
+      },
+      onSuccess,
+    });
+
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledTimes(1);
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledWith(
+      '/api/opml/preview',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ url: 'https://blogroll.example/feeds.opml' }),
+      }),
+    );
+    expect(onSuccess).not.toHaveBeenCalled();
+
+    await capturedConfirm?.(['https://a.example/rss']);
+
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledTimes(2);
+    expect(mocks.fetchWithCsrf).toHaveBeenNthCalledWith(
+      2,
+      '/api/opml/import',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          url: 'https://blogroll.example/feeds.opml',
+          selectedFeedUrls: ['https://a.example/rss'],
+        }),
+      }),
+    );
+    expect(onSuccess).toHaveBeenCalledWith(
+      expect.objectContaining({ imported: 1, added: 1 }),
+    );
+  });
 });
