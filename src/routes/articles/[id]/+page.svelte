@@ -79,6 +79,26 @@
     type SpeechPlaybackState,
   } from '#lib/utils/reader-tts.ts';
   import {
+    DEFAULT_READER_TYPOGRAPHY,
+    FONT_SCALE_STEP,
+    isDefaultReaderTypography,
+    isReaderTypographyStorageEvent,
+    MAX_FONT_SCALE,
+    MIN_FONT_SCALE,
+    READER_COLUMN_WIDTH_OPTIONS,
+    READER_FONT_FAMILY_OPTIONS,
+    READER_LINE_SPACING_OPTIONS,
+    READER_TYPOGRAPHY_CHANGED_EVENT,
+    readReaderTypography,
+    resetReaderTypography,
+    resolveReaderTypographyCssVars,
+    writeReaderTypography,
+    type ReaderColumnWidth,
+    type ReaderFontFamily,
+    type ReaderLineSpacing,
+    type ReaderTypographyPreferences,
+  } from '#lib/reader-typography.ts';
+  import {
     extractArticleHeadings,
     extractSameDocumentFragment,
     formatContent,
@@ -865,7 +885,14 @@
       Boolean(article.ai_summary),
   );
 
-  let fontScale = $state(1);
+  let typography = $state<ReaderTypographyPreferences>({
+    ...DEFAULT_READER_TYPOGRAPHY,
+  });
+  const fontScale = $derived(typography.fontScale);
+  const readerTypographyVars = $derived(
+    resolveReaderTypographyCssVars(typography),
+  );
+  const isDefaultTypography = $derived(isDefaultReaderTypography(typography));
   let speechState = $state<SpeechPlaybackState>('idle');
   let speechBlocks = $state<ReaderSpeechBlock[]>([]);
   let currentSpeechBlockIndex = $state(0);
@@ -2769,17 +2796,14 @@
       referrerStream = null;
     }
 
-    try {
-      const rawScale = localStorage.getItem('feed-me-maybe:reader-scale');
-      if (rawScale !== null && rawScale.trim() !== '') {
-        const savedScale = Number(rawScale);
-        if (Number.isFinite(savedScale) && savedScale > 0) {
-          fontScale = Math.max(0.9, Math.min(1.25, savedScale));
-        }
+    typography = readReaderTypography();
+
+    const syncTypographyPreferencesFromStorage = (event?: Event) => {
+      if (!isReaderTypographyStorageEvent(event)) {
+        return;
       }
-    } catch {
-      // Reader controls remain useful when storage is unavailable.
-    }
+      typography = readReaderTypography();
+    };
 
     speechRate = readStoredSpeechRate();
     preferredVoiceURI = readStoredSpeechVoice();
@@ -2917,6 +2941,11 @@
       SPEECH_PREFERENCES_CHANGED_EVENT,
       syncSpeechPreferencesFromStorage,
     );
+    window.addEventListener('storage', syncTypographyPreferencesFromStorage);
+    window.addEventListener(
+      READER_TYPOGRAPHY_CHANGED_EVENT,
+      syncTypographyPreferencesFromStorage,
+    );
     window.addEventListener('feed-me-maybe:article-updated', onArticleUpdated);
     window.addEventListener(
       OFFLINE_ARTICLES_CHANGED_EVENT,
@@ -2982,6 +3011,14 @@
       window.removeEventListener(
         SPEECH_PREFERENCES_CHANGED_EVENT,
         syncSpeechPreferencesFromStorage,
+      );
+      window.removeEventListener(
+        'storage',
+        syncTypographyPreferencesFromStorage,
+      );
+      window.removeEventListener(
+        READER_TYPOGRAPHY_CHANGED_EVENT,
+        syncTypographyPreferencesFromStorage,
       );
       if (
         synthTarget &&
@@ -3197,15 +3234,35 @@
   });
 
   function adjustFontScale(delta: number) {
-    fontScale = Math.max(
-      0.9,
-      Math.min(1.25, Number((fontScale + delta).toFixed(2))),
-    );
-    try {
-      localStorage.setItem('feed-me-maybe:reader-scale', String(fontScale));
-    } catch {
-      // Reader controls remain useful when storage is unavailable.
-    }
+    typography = writeReaderTypography({
+      ...typography,
+      fontScale: Number((typography.fontScale + delta).toFixed(2)),
+    });
+  }
+
+  function setFontFamily(fontFamily: ReaderFontFamily) {
+    typography = writeReaderTypography({
+      ...typography,
+      fontFamily,
+    });
+  }
+
+  function setLineSpacing(lineSpacing: ReaderLineSpacing) {
+    typography = writeReaderTypography({
+      ...typography,
+      lineSpacing,
+    });
+  }
+
+  function setColumnWidth(columnWidth: ReaderColumnWidth) {
+    typography = writeReaderTypography({
+      ...typography,
+      columnWidth,
+    });
+  }
+
+  function resetTypography() {
+    typography = resetReaderTypography();
   }
 
   async function shareArticle() {
@@ -6852,7 +6909,10 @@
   data-embedded-container={isEmbeddedMode ? '' : undefined}
   class={isEmbeddedMode
     ? 'absolute inset-x-0 top-[env(safe-area-inset-top)] bottom-[calc(var(--fmm-reader-bar-height)+env(safe-area-inset-bottom))] z-0 flex flex-col bg-surface-950 md:bottom-0'
-    : 'mx-auto max-w-4xl'}
+    : 'mx-auto w-full max-w-[var(--reader-max-width,56rem)]'}
+  style={isEmbeddedMode
+    ? undefined
+    : `--reader-max-width: ${readerTypographyVars['--reader-max-width']};`}
 >
   {#if isEmbeddedMode}
     <div class="flex min-h-0 flex-1 flex-col">
@@ -8053,7 +8113,13 @@
           bind:this={articleContentEl}
           lang={resolvedArticleLang}
           dir="auto"
-          style="font-size: {(fontScale * 1.125).toFixed(3)}rem;"
+          style="--reader-font-scale: {readerTypographyVars[
+            '--reader-font-scale'
+          ]}; --reader-font-family: {readerTypographyVars[
+            '--reader-font-family'
+          ]}; --reader-line-height: {readerTypographyVars[
+            '--reader-line-height'
+          ]}; font-size: {(fontScale * 1.125).toFixed(3)}rem;"
         >
           {#if activeBodyContent}
             <!-- eslint-disable-next-line svelte/no-at-html-tags -->
@@ -9121,56 +9187,173 @@
           </div>
 
           {#if isReaderMode}
-            <div class="flex w-full items-center gap-1">
-              <button
-                type="button"
-                class="action-btn min-h-11 flex-1 rounded-full px-3"
-                onclick={() => adjustFontScale(-0.05)}
-                aria-label="Decrease text size"
-                title="Decrease text size"
-              >
-                <svg
-                  xmlns="http://www.w3.org/2000/svg"
-                  width="18"
-                  height="18"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="2"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  aria-hidden="true"
+            {@const decreaseScaleDisabled = fontScale <= MIN_FONT_SCALE}
+            {@const increaseScaleDisabled = fontScale >= MAX_FONT_SCALE}
+            <div
+              class="flex w-full flex-col gap-1.5 rounded-sm border border-white/10 bg-white/[0.02] p-1.5"
+              role="group"
+              aria-label="Reading typography"
+            >
+              <div class="flex items-center justify-between gap-2 px-1">
+                <span
+                  class="text-[11px] font-semibold tracking-wider text-surface-300 uppercase"
                 >
-                  <path d="M3.5 18 8 6l4.5 12" />
-                  <path d="M5.2 14h5.6" />
-                  <path d="M15 12h6" />
-                </svg>
-              </button>
-              <button
-                type="button"
-                class="action-btn min-h-11 flex-1 rounded-full px-3"
-                onclick={() => adjustFontScale(0.05)}
-                aria-label="Increase text size"
-                title="Increase text size"
-              >
-                <svg
-                  xmlns="http://www.w3.org/2000/svg"
-                  width="18"
-                  height="18"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="2"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  aria-hidden="true"
+                  Typography
+                </span>
+                <button
+                  type="button"
+                  class="action-btn min-h-8 rounded-full px-2.5 text-xs"
+                  aria-disabled={isDefaultTypography}
+                  aria-label="Reset typography"
+                  title="Reset typography to defaults"
+                  onclick={(event) =>
+                    runGuardedButtonClick(event, isDefaultTypography, () =>
+                      resetTypography(),
+                    )}
+                  onkeydown={(event) => {
+                    guardAriaDisabledKeydown(event, isDefaultTypography);
+                  }}
                 >
-                  <path d="M3.5 18 8 6l4.5 12" />
-                  <path d="M5.2 14h5.6" />
-                  <path d="M18 9v6" />
-                  <path d="M15 12h6" />
-                </svg>
-              </button>
+                  Reset
+                </button>
+              </div>
+
+              <div
+                class="flex w-full items-center gap-1"
+                role="group"
+                aria-label="Text size"
+              >
+                <button
+                  type="button"
+                  class="action-btn min-h-10 flex-1 rounded-full px-3"
+                  aria-disabled={decreaseScaleDisabled}
+                  onclick={(event) =>
+                    runGuardedButtonClick(event, decreaseScaleDisabled, () =>
+                      adjustFontScale(-FONT_SCALE_STEP),
+                    )}
+                  onkeydown={(event) => {
+                    guardAriaDisabledKeydown(event, decreaseScaleDisabled);
+                  }}
+                  aria-label="Decrease text size"
+                  title="Decrease text size"
+                >
+                  <svg
+                    xmlns="http://www.w3.org/2000/svg"
+                    width="18"
+                    height="18"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M3.5 18 8 6l4.5 12" />
+                    <path d="M5.2 14h5.6" />
+                    <path d="M15 12h6" />
+                  </svg>
+                </button>
+                <span
+                  data-reader-font-scale-value
+                  class="min-w-12 text-center text-xs font-medium tabular-nums text-surface-200"
+                  aria-live="polite"
+                >
+                  {Math.round(fontScale * 100)}%
+                </span>
+                <button
+                  type="button"
+                  class="action-btn min-h-10 flex-1 rounded-full px-3"
+                  aria-disabled={increaseScaleDisabled}
+                  onclick={(event) =>
+                    runGuardedButtonClick(event, increaseScaleDisabled, () =>
+                      adjustFontScale(FONT_SCALE_STEP),
+                    )}
+                  onkeydown={(event) => {
+                    guardAriaDisabledKeydown(event, increaseScaleDisabled);
+                  }}
+                  aria-label="Increase text size"
+                  title="Increase text size"
+                >
+                  <svg
+                    xmlns="http://www.w3.org/2000/svg"
+                    width="18"
+                    height="18"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M3.5 18 8 6l4.5 12" />
+                    <path d="M5.2 14h5.6" />
+                    <path d="M18 9v6" />
+                    <path d="M15 12h6" />
+                  </svg>
+                </button>
+              </div>
+
+              <div
+                class="grid w-full grid-cols-3 gap-1"
+                role="group"
+                aria-label="Typeface"
+              >
+                {#each READER_FONT_FAMILY_OPTIONS as option (option.value)}
+                  {@const active = typography.fontFamily === option.value}
+                  <button
+                    type="button"
+                    class="action-btn min-h-9 rounded-full px-2 text-xs {active
+                      ? '!text-primary-300 !bg-primary-500/10 !border-primary-500/30'
+                      : ''}"
+                    aria-pressed={active}
+                    onclick={() => setFontFamily(option.value)}
+                  >
+                    {option.label}
+                  </button>
+                {/each}
+              </div>
+
+              <div
+                class="grid w-full grid-cols-3 gap-1"
+                role="group"
+                aria-label="Line spacing"
+              >
+                {#each READER_LINE_SPACING_OPTIONS as option (option.value)}
+                  {@const active = typography.lineSpacing === option.value}
+                  <button
+                    type="button"
+                    class="action-btn min-h-9 rounded-full px-2 text-xs {active
+                      ? '!text-primary-300 !bg-primary-500/10 !border-primary-500/30'
+                      : ''}"
+                    aria-pressed={active}
+                    onclick={() => setLineSpacing(option.value)}
+                  >
+                    {option.label}
+                  </button>
+                {/each}
+              </div>
+
+              <div
+                class="grid w-full grid-cols-3 gap-1"
+                role="group"
+                aria-label="Column width"
+              >
+                {#each READER_COLUMN_WIDTH_OPTIONS as option (option.value)}
+                  {@const active = typography.columnWidth === option.value}
+                  <button
+                    type="button"
+                    class="action-btn min-h-9 rounded-full px-2 text-xs {active
+                      ? '!text-primary-300 !bg-primary-500/10 !border-primary-500/30'
+                      : ''}"
+                    aria-pressed={active}
+                    onclick={() => setColumnWidth(option.value)}
+                  >
+                    {option.label}
+                  </button>
+                {/each}
+              </div>
             </div>
 
             {#if hasOutline}
