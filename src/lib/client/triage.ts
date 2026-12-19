@@ -715,7 +715,10 @@ export async function enqueueTriageMutations(
 async function postTriageRequest<
   TData extends Record<string, unknown>,
 >(options: {
-  url: '/api/article-state' | '/api/article-state/undo';
+  url:
+    | '/api/article-state'
+    | '/api/article-state/undo'
+    | '/api/articles/mark-read';
   scope: string;
   body: Record<string, unknown>;
   idempotencyKey?: string;
@@ -1776,4 +1779,293 @@ export async function sendArticleToExternalService(article: {
     addToast('Could not send to external service', 'error');
     return { ok: false, queued: 0 };
   }
+}
+
+export type ScopedMarkReadOlderThanDays = 1 | 7 | 30;
+
+export const SCOPED_MARK_READ_CONFIRM_THRESHOLD = 100;
+export const SCOPED_MARK_READ_OFFLINE_MESSAGE =
+  'Mark all as read requires a server connection';
+
+export type ScopedMarkReadResponse = MutationWatermarkFields & {
+  operationId: string | null;
+  idempotencyKey: string | null;
+  idempotent: boolean;
+  dryRun: boolean;
+  matchingCount: number;
+  markedCount: number;
+  affectedArticleIds: string[];
+  affectedArticleIdsTruncated?: boolean;
+  loadedAffectedArticleIds?: string[];
+};
+
+export function shouldConfirmScopedMarkRead(options: {
+  matchingCount: number;
+  feedId?: string | null;
+  category?: string | null;
+  olderThanDays?: ScopedMarkReadOlderThanDays;
+}): boolean {
+  if (options.matchingCount > SCOPED_MARK_READ_CONFIRM_THRESHOLD) {
+    return true;
+  }
+  const hasFeedOrCategory = Boolean(
+    options.feedId?.trim() || options.category?.trim(),
+  );
+  return !hasFeedOrCategory && options.olderThanDays === undefined;
+}
+
+export function formatScopedMarkReadEmptyMessage(
+  olderThanDays?: ScopedMarkReadOlderThanDays,
+): string {
+  if (olderThanDays === 1) {
+    return 'No unread articles older than 1 day';
+  }
+  if (olderThanDays !== undefined) {
+    return `No unread articles older than ${olderThanDays} days`;
+  }
+  return 'No unread articles to mark as read';
+}
+
+function formatScopedMarkReadToastLabel(
+  count: number,
+  olderThanDays?: ScopedMarkReadOlderThanDays,
+): string {
+  const base =
+    count === 1
+      ? 'Marked 1 article as read'
+      : `Marked ${count} articles as read`;
+  if (olderThanDays === 1) return `${base} (older than 1 day)`;
+  if (olderThanDays !== undefined) {
+    return `${base} (older than ${olderThanDays} days)`;
+  }
+  return base;
+}
+
+export async function submitScopedMarkRead(options: {
+  scope: string;
+  feedId?: string | null;
+  category?: string | null;
+  olderThanDays?: ScopedMarkReadOlderThanDays;
+  snapshotAt?: number;
+  dryRun?: boolean;
+  idempotencyKey?: string;
+  loadedArticleIds?: ReadonlyArray<string>;
+}): Promise<TriageTransportResult<ScopedMarkReadResponse>> {
+  const body: Record<string, unknown> = {};
+  if (options.feedId?.trim()) body.feedId = options.feedId.trim();
+  if (options.category?.trim()) body.category = options.category.trim();
+  if (options.olderThanDays !== undefined) {
+    body.olderThanDays = options.olderThanDays;
+  }
+  if (
+    typeof options.snapshotAt === 'number' &&
+    Number.isSafeInteger(options.snapshotAt) &&
+    options.snapshotAt >= 0
+  ) {
+    body.snapshotAt = options.snapshotAt;
+  }
+  if (options.dryRun) {
+    body.dryRun = true;
+  }
+  if (options.idempotencyKey) {
+    body.idempotencyKey = options.idempotencyKey;
+  }
+  if (options.loadedArticleIds && options.loadedArticleIds.length > 0) {
+    body.loadedArticleIds = [...options.loadedArticleIds];
+  }
+
+  return postTriageRequest<ScopedMarkReadResponse>({
+    url: '/api/articles/mark-read',
+    scope: options.scope,
+    body,
+    idempotencyKey: options.idempotencyKey,
+    syncWatermark: !options.dryRun,
+  });
+}
+
+export type ScopedMarkReadOutcome =
+  | { status: 'offline' }
+  | { status: 'unauthorized' }
+  | { status: 'error'; message: string }
+  | { status: 'empty'; data: ScopedMarkReadResponse }
+  | { status: 'ok'; data: ScopedMarkReadResponse };
+
+export async function executeScopedMarkRead(options: {
+  scope: string;
+  feedId?: string | null;
+  category?: string | null;
+  olderThanDays?: ScopedMarkReadOlderThanDays;
+  snapshotAt?: number;
+  loadedArticleIds?: ReadonlyArray<string>;
+  onApplied?: (data: ScopedMarkReadResponse) => void | Promise<void>;
+  onUndo?: (restoredArticleIds: string[]) => void | Promise<void>;
+  silent?: boolean;
+}): Promise<ScopedMarkReadOutcome> {
+  const {
+    scope,
+    feedId,
+    category,
+    olderThanDays,
+    snapshotAt,
+    loadedArticleIds,
+    onApplied,
+    onUndo,
+    silent = false,
+  } = options;
+
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    if (!silent) {
+      addToast(SCOPED_MARK_READ_OFFLINE_MESSAGE, 'info');
+    }
+    return { status: 'offline' };
+  }
+
+  const intent = createMutationIntentMetadata('scoped-mark-read');
+  const transport = await submitScopedMarkRead({
+    scope,
+    feedId,
+    category,
+    olderThanDays,
+    snapshotAt,
+    dryRun: false,
+    idempotencyKey: intent.idempotencyKey,
+    loadedArticleIds,
+  });
+
+  if (transport.kind === 'unauthorized') {
+    await redirectToLoginOnUnauthorized();
+    return { status: 'unauthorized' };
+  }
+  if (transport.kind === 'transient') {
+    if (!silent) {
+      addToast(SCOPED_MARK_READ_OFFLINE_MESSAGE, 'info');
+    }
+    return { status: 'offline' };
+  }
+  if (transport.kind === 'http_error') {
+    const message = transport.message || 'Could not mark articles as read';
+    if (!silent) {
+      addToast(message, 'error');
+    }
+    return { status: 'error', message };
+  }
+
+  const data = transport.data;
+  if (data.markedCount === 0 || !data.operationId) {
+    if (!silent) {
+      addToast(formatScopedMarkReadEmptyMessage(olderThanDays), 'info');
+    }
+    return { status: 'empty', data };
+  }
+
+  const idsForCache =
+    data.loadedAffectedArticleIds && data.loadedAffectedArticleIds.length > 0
+      ? data.loadedAffectedArticleIds
+      : data.affectedArticleIds;
+  if (idsForCache.length > 0) {
+    await settleSupersededOfflineMutations(
+      scope,
+      idsForCache.map((articleId) => ({ articleId, type: 'read' as const })),
+    );
+    for (const articleId of idsForCache) {
+      void applyMutationToCachedArticle(scope, articleId, 'read').catch(
+        () => undefined,
+      );
+    }
+  }
+
+  await onApplied?.(data);
+  invalidateReaderCounts();
+
+  if (!silent) {
+    const operationId = data.operationId;
+    const undoAction = {
+      label: 'Undo',
+      run: async () => {
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          addToast('Undo requires a server connection', 'info');
+          return;
+        }
+        try {
+          const undoTransport = await submitArticleStateUndo({
+            scope,
+            operationId,
+          });
+          if (undoTransport.kind === 'unauthorized') {
+            await redirectToLoginOnUnauthorized();
+            return;
+          }
+          if (undoTransport.kind === 'transient') {
+            addToast(
+              'Could not reach server to undo — please try again when online',
+              'info',
+            );
+            return;
+          }
+          if (undoTransport.kind === 'http_error') {
+            throw new Error(undoTransport.message || 'Undo failed');
+          }
+
+          const outcome = undoTransport.data;
+          const restoredIds = Array.isArray(outcome.restoredArticleIds)
+            ? outcome.restoredArticleIds
+            : [];
+          const conflictIds = Array.isArray(outcome.conflicts)
+            ? outcome.conflicts
+            : [];
+
+          if (restoredIds.length === 0) {
+            addToast('Articles changed since this action', 'warning');
+            return;
+          }
+
+          const loadedSet = loadedArticleIds ? new Set(loadedArticleIds) : null;
+          const cacheRestoreIds = loadedSet
+            ? restoredIds.filter((id) => loadedSet.has(id))
+            : restoredIds.slice(0, 500);
+          if (cacheRestoreIds.length > 0) {
+            await settleSupersededOfflineMutations(
+              scope,
+              cacheRestoreIds.map((articleId) => ({
+                articleId,
+                type: 'unread' as const,
+              })),
+            );
+            for (const articleId of cacheRestoreIds) {
+              void applyMutationToCachedArticle(
+                scope,
+                articleId,
+                'unread',
+              ).catch(() => undefined);
+            }
+          }
+
+          await onUndo?.(restoredIds);
+          invalidateReaderCounts();
+
+          if (conflictIds.length > 0) {
+            addToast(
+              `Restored ${restoredIds.length} articles (${conflictIds.length} changed since this action)`,
+              'warning',
+            );
+          } else {
+            addToast('Action undone', 'success');
+          }
+        } catch (error) {
+          addToast(
+            resolveTriageErrorToastMessage(error, 'Could not undo this action'),
+            'error',
+          );
+        }
+      },
+    };
+    addToast(
+      formatScopedMarkReadToastLabel(data.markedCount, olderThanDays),
+      'success',
+      6000,
+      undoAction,
+    );
+  }
+
+  return { status: 'ok', data };
 }

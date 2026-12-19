@@ -1,0 +1,457 @@
+import { createRawSnippet, flushSync, mount, tick, unmount } from 'svelte';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { getToasts, removeToast } from '#lib/stores/toast.svelte.ts';
+import { setupDomTestEnv, type DomTestEnv } from '#lib/test-utils/dom.ts';
+import {
+  SHORTCUT_SHELL_CONTEXT_KEY,
+  type ShortcutKeyEvent,
+  type ShortcutShellContext,
+  type ShortcutViewRegistration,
+} from '#lib/utils/keyboard-shortcuts.ts';
+
+const navMocks = vi.hoisted(() => ({
+  goto: vi.fn(async () => undefined),
+  invalidate: vi.fn(async () => undefined),
+  refreshAll: vi.fn(async () => undefined),
+}));
+
+const csrfMocks = vi.hoisted(() => ({
+  fetchWithCsrf: vi.fn(),
+}));
+
+const offlineMocks = vi.hoisted(() => ({
+  applyMutationToCachedArticle: vi.fn(async () => undefined),
+  cacheArticles: vi.fn(async () => undefined),
+  clearSupersededOfflineMutations: vi.fn(async () => undefined),
+  enqueueOfflineMutation: vi.fn(async () => ({})),
+  enqueueOfflineMutations: vi.fn(async () => []),
+  getCachedArticles: vi.fn(async () => []),
+  getCachedHistoryArticles: vi.fn(async () => []),
+  getCachedOfflineGlobalSettings: vi.fn(() => undefined),
+  hasSyntheticOfflineFallback: vi.fn(() => false),
+  matchesOfflineVisibility: vi.fn(() => true),
+  OFFLINE_PRIVATE_DATA_CLEARED_EVENT: 'feed-me-maybe:private-data-cleared',
+  reconcileArticlesWithOfflineState: vi.fn(
+    async (_scope: string, items: unknown[]) => items,
+  ),
+}));
+
+const pageState = vi.hoisted(() => ({
+  page: {
+    url: new URL('http://localhost/inbox?category=Tech'),
+    data: {
+      sessionId: 'sess-1',
+      userId: 'admin',
+      feeds: [],
+      totalFeeds: 1,
+      pausedFeeds: 0,
+      globalSettings: {
+        articleOpenMode: 'tab',
+        hideOnOpen: false,
+      },
+    } as Record<string, unknown>,
+  },
+}));
+
+vi.mock('$app/navigation', () => navMocks);
+vi.mock('$app/state', () => pageState);
+vi.mock('#lib/client/csrf.ts', () => csrfMocks);
+vi.mock('#lib/offline/index.ts', () => offlineMocks);
+
+import FeedToolbar from '#lib/components/FeedToolbar.svelte';
+import ArticleList from '#lib/components/ArticleList.svelte';
+
+function jsonResponse(payload: unknown, status = 200): Response {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+function clearAllToasts(): void {
+  for (const toast of [...getToasts()]) {
+    removeToast(toast.id);
+  }
+}
+
+describe('FeedToolbar scoped mark-all-read control and Shift+A', () => {
+  let env: DomTestEnv;
+  let mounted: Record<string, unknown> | null = null;
+  let originalNavigator: Navigator | undefined;
+
+  beforeEach(() => {
+    env = setupDomTestEnv();
+    clearAllToasts();
+    vi.clearAllMocks();
+    originalNavigator = globalThis.navigator;
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: { onLine: true },
+    });
+  });
+
+  afterEach(async () => {
+    if (mounted) {
+      await unmount(mounted);
+      mounted = null;
+    }
+    clearAllToasts();
+    if (originalNavigator !== undefined) {
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        value: originalNavigator,
+      });
+    }
+    env.cleanup();
+  });
+
+  const emptyChildren = createRawSnippet(() => ({
+    render: () => '<span>Toolbar Title</span>',
+  }));
+
+  it('renders split-action options, executes category age-filtered mark-read without confirmation when <= 100, and supports Undo', async () => {
+    const onApplied = vi.fn();
+    const onUndo = vi.fn();
+    const fetchCalls: Array<{ url: string; body: Record<string, unknown> }> =
+      [];
+
+    csrfMocks.fetchWithCsrf.mockImplementation(
+      async (url: string, init?: RequestInit) => {
+        const body = init?.body
+          ? (JSON.parse(String(init.body)) as Record<string, unknown>)
+          : {};
+        fetchCalls.push({ url, body });
+        if (url === '/api/articles/mark-read' && body.dryRun) {
+          return jsonResponse({
+            dryRun: true,
+            matchingCount: 12,
+            markedCount: 0,
+            operationId: null,
+            affectedArticleIds: [],
+          });
+        }
+        if (url === '/api/articles/mark-read') {
+          return jsonResponse({
+            dryRun: false,
+            matchingCount: 12,
+            markedCount: 12,
+            operationId: 'op-cat-7d',
+            idempotencyKey: body.idempotencyKey,
+            idempotent: false,
+            affectedArticleIds: ['art-1', 'art-2'],
+            loadedAffectedArticleIds: ['art-1'],
+            serverRevision: 42,
+            previousServerRevision: 41,
+            serverStateAt: 2000,
+          });
+        }
+        if (url === '/api/article-state/undo') {
+          return jsonResponse({
+            operationId: 'op-cat-7d',
+            restoredArticleIds: ['art-1', 'art-2'],
+            conflicts: [],
+            serverRevision: 43,
+          });
+        }
+        return jsonResponse({ error: 'unexpected' }, 500);
+      },
+    );
+
+    mounted = mount(FeedToolbar, {
+      target: env.container,
+      props: {
+        children: emptyChildren,
+        markAllRead: {
+          category: 'Tech',
+          scopeLabel: '“Tech”',
+          snapshotAt: 1_750_000_000_000,
+          getLoadedArticleIds: () => ['art-1', 'art-3'],
+          onApplied,
+          onUndo,
+        },
+      },
+    });
+    flushSync();
+
+    const options = Array.from(
+      env.container.querySelectorAll<HTMLButtonElement>(
+        '[data-mark-read-option]',
+      ),
+    ).map((btn) => btn.textContent?.trim());
+    expect(options).toEqual([
+      'Mark all read',
+      'Older than 1 day',
+      'Older than 7 days',
+      'Older than 30 days',
+    ]);
+
+    const older7Btn = env.container.querySelector<HTMLButtonElement>(
+      '[data-mark-read-option="7"]',
+    );
+    expect(older7Btn).toBeTruthy();
+    older7Btn!.click();
+    await tick();
+    await vi.waitFor(() => {
+      expect(onApplied).toHaveBeenCalledTimes(1);
+    });
+
+    // No confirmation dialog shown for <= 100 in a category
+    expect(env.container.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(fetchCalls).toHaveLength(2);
+    expect(fetchCalls[0]).toEqual({
+      url: '/api/articles/mark-read',
+      body: {
+        category: 'Tech',
+        olderThanDays: 7,
+        snapshotAt: 1_750_000_000_000,
+        dryRun: true,
+      },
+    });
+    expect(fetchCalls[1]?.body).toMatchObject({
+      category: 'Tech',
+      olderThanDays: 7,
+      snapshotAt: 1_750_000_000_000,
+      loadedArticleIds: ['art-1', 'art-3'],
+    });
+    expect(navMocks.invalidate).toHaveBeenCalled();
+
+    const undoToast = getToasts().find((t) => t.action?.label === 'Undo');
+    expect(undoToast?.message).toBe(
+      'Marked 12 articles as read (older than 7 days)',
+    );
+    await undoToast!.action!.run();
+
+    expect(fetchCalls[2]).toEqual({
+      url: '/api/article-state/undo',
+      body: { operationId: 'op-cat-7d' },
+    });
+    expect(onUndo).toHaveBeenCalledWith(['art-1', 'art-2']);
+  });
+
+  it('shows inline FeedConfirmDialog when matchingCount > 100 on a feed and executes after confirmation', async () => {
+    const onApplied = vi.fn();
+    let realCallCount = 0;
+
+    csrfMocks.fetchWithCsrf.mockImplementation(
+      async (url: string, init?: RequestInit) => {
+        const body = init?.body
+          ? (JSON.parse(String(init.body)) as Record<string, unknown>)
+          : {};
+        if (url === '/api/articles/mark-read' && body.dryRun) {
+          return jsonResponse({
+            dryRun: true,
+            matchingCount: 180,
+            markedCount: 0,
+            operationId: null,
+            affectedArticleIds: [],
+          });
+        }
+        if (url === '/api/articles/mark-read') {
+          realCallCount += 1;
+          return jsonResponse({
+            dryRun: false,
+            matchingCount: 180,
+            markedCount: 180,
+            operationId: 'op-feed-180',
+            affectedArticleIds: ['a-1'],
+            loadedAffectedArticleIds: ['a-1'],
+            serverRevision: 10,
+          });
+        }
+        return jsonResponse({}, 200);
+      },
+    );
+
+    mounted = mount(FeedToolbar, {
+      target: env.container,
+      props: {
+        children: emptyChildren,
+        markAllRead: {
+          feedId: 'feed-1',
+          scopeLabel: '“High Volume Feed”',
+          getLoadedArticleIds: () => ['a-1'],
+          onApplied,
+        },
+      },
+    });
+    flushSync();
+
+    const primaryBtn = env.container.querySelector<HTMLButtonElement>(
+      '[data-mark-all-read-trigger]',
+    );
+    primaryBtn!.click();
+    await vi.waitFor(() => {
+      expect(env.container.querySelector('[role="alertdialog"]')).toBeTruthy();
+    });
+
+    expect(realCallCount).toBe(0);
+    const dialog = env.container.querySelector('[role="alertdialog"]')!;
+    expect(dialog.textContent).toContain('180 unread articles');
+    expect(dialog.textContent).toContain('Saved bookmarks will stay saved');
+
+    const confirmBtn = Array.from(dialog.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Mark as read',
+    );
+    expect(confirmBtn).toBeTruthy();
+    confirmBtn!.click();
+
+    await vi.waitFor(() => {
+      expect(onApplied).toHaveBeenCalledTimes(1);
+    });
+    expect(realCallCount).toBe(1);
+    expect(env.container.querySelector('[role="alertdialog"]')).toBeNull();
+  });
+
+  it('requires confirmation on global stream with no age cutoff even when matchingCount <= 100', async () => {
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      jsonResponse({
+        dryRun: true,
+        matchingCount: 15,
+        markedCount: 0,
+        operationId: null,
+        affectedArticleIds: [],
+      }),
+    );
+
+    mounted = mount(FeedToolbar, {
+      target: env.container,
+      props: {
+        children: emptyChildren,
+        markAllRead: {
+          scopeLabel: 'all feeds',
+        },
+      },
+    });
+    flushSync();
+
+    const primaryBtn = env.container.querySelector<HTMLButtonElement>(
+      '[data-mark-all-read-trigger]',
+    );
+    primaryBtn!.click();
+    await vi.waitFor(() => {
+      expect(env.container.querySelector('[role="alertdialog"]')).toBeTruthy();
+    });
+    expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows server-connection notice offline and leaves offline queue and articles intact', async () => {
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: { onLine: false },
+    });
+    const onApplied = vi.fn();
+
+    mounted = mount(FeedToolbar, {
+      target: env.container,
+      props: {
+        children: emptyChildren,
+        markAllRead: {
+          feedId: 'feed-1',
+          onApplied,
+        },
+      },
+    });
+    flushSync();
+
+    const primaryBtn = env.container.querySelector<HTMLButtonElement>(
+      '[data-mark-all-read-trigger]',
+    );
+    primaryBtn!.click();
+    await tick();
+
+    expect(csrfMocks.fetchWithCsrf).not.toHaveBeenCalled();
+    expect(offlineMocks.enqueueOfflineMutation).not.toHaveBeenCalled();
+    expect(offlineMocks.enqueueOfflineMutations).not.toHaveBeenCalled();
+    expect(onApplied).not.toHaveBeenCalled();
+    expect(getToasts().map((t) => t.message)).toContain(
+      'Mark all as read requires a server connection',
+    );
+  });
+
+  it('triggers onMarkAllRead via Shift+A in ArticleList outside editable inputs even without a focused card', async () => {
+    const previousIO = globalThis.IntersectionObserver;
+    class MockIntersectionObserver {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+    Object.defineProperty(globalThis, 'IntersectionObserver', {
+      configurable: true,
+      value: MockIntersectionObserver,
+    });
+    try {
+      let registeredView: ShortcutViewRegistration | null = null;
+      const shortcutShell: ShortcutShellContext = {
+        registerViewHandler(registration) {
+          registeredView = registration;
+          return () => {
+            registeredView = null;
+          };
+        },
+        focusMainContent: vi.fn(),
+      };
+      const onMarkAllRead = vi.fn();
+
+      mounted = mount(ArticleList, {
+        target: env.container,
+        context: new Map([[SHORTCUT_SHELL_CONTEXT_KEY, shortcutShell]]),
+        props: {
+          articles: [
+            {
+              id: 'story-1',
+              url: 'https://example.com/story-1',
+              title: 'Story One',
+              read: false,
+            },
+          ],
+          showInfiniteScroll: false,
+          onMarkAllRead,
+        },
+      });
+      flushSync();
+
+      expect(registeredView).toBeTruthy();
+
+      // Shift+A when no card is focused -> triggers onMarkAllRead
+      const preventDefault = vi.fn();
+      const handled = registeredView!.onShortcut?.({
+        key: 'A',
+        shiftKey: true,
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+        repeat: false,
+        defaultPrevented: false,
+        target: env.document.body,
+        preventDefault,
+      } as unknown as ShortcutKeyEvent);
+      expect(handled).toBe(true);
+      expect(preventDefault).toHaveBeenCalledTimes(1);
+      expect(onMarkAllRead).toHaveBeenCalledTimes(1);
+
+      // Shift+A inside an <input> -> ignored
+      const inputEl = env.document.createElement('input');
+      env.container.appendChild(inputEl);
+      const inputPreventDefault = vi.fn();
+      const ignored = registeredView!.onShortcut?.({
+        key: 'A',
+        shiftKey: true,
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+        repeat: false,
+        defaultPrevented: false,
+        target: inputEl,
+        preventDefault: inputPreventDefault,
+      } as unknown as ShortcutKeyEvent);
+      expect(ignored).toBe(false);
+      expect(inputPreventDefault).not.toHaveBeenCalled();
+      expect(onMarkAllRead).toHaveBeenCalledTimes(1);
+    } finally {
+      Object.defineProperty(globalThis, 'IntersectionObserver', {
+        configurable: true,
+        value: previousIO,
+      });
+    }
+  });
+});

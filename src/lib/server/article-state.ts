@@ -1,10 +1,12 @@
 import crypto from 'node:crypto';
+import { normalizeCategory } from '#lib/category.ts';
 import { settlePendingAiMetadataIfIneligibleForArticles } from '#lib/server/ai/eligibility.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import { enqueueAiForEligibleArticles } from '#lib/server/feed/job-queue.ts';
 import type { InteractionType } from '#lib/server/interactions.ts';
 import { stripHtml } from '#lib/server/normalization.ts';
 import { wakePoller } from '#lib/server/poller.ts';
+import { buildGlobalStreamFilter } from '#lib/server/ranking.ts';
 import {
   refreshRankingAfterFeedback,
   refreshRankingAfterReversal,
@@ -3596,5 +3598,342 @@ export function listRecoveryArticles(
     nextCursor,
     reasonCounts: reasonCounts!,
     feeds: feeds!,
+  };
+}
+
+export const SCOPED_MARK_READ_AGE_DAYS = [1, 7, 30] as const;
+export type ScopedMarkReadOlderThanDays =
+  (typeof SCOPED_MARK_READ_AGE_DAYS)[number];
+
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+const MAX_RETURNED_AFFECTED_ARTICLE_IDS = 500;
+
+export type ScopedMarkReadInput = {
+  feedId?: string | null;
+  category?: string | null;
+  olderThanDays?: number | null;
+  snapshotAt?: number | null;
+  dryRun?: boolean;
+  idempotencyKey?: string;
+  loadedArticleIds?: unknown;
+  now?: number;
+};
+
+export type ScopedMarkReadResult = {
+  operationId: string | null;
+  idempotencyKey: string | null;
+  idempotent: boolean;
+  dryRun: boolean;
+  matchingCount: number;
+  markedCount: number;
+  affectedArticleIds: string[];
+  affectedArticleIdsTruncated: boolean;
+  loadedAffectedArticleIds: string[];
+  serverRevision: number;
+  previousServerStateAt: number;
+  serverStateAt: number;
+};
+
+function normalizeScopedLoadedIds(value: unknown): Set<string> | null {
+  if (value === undefined || value === null) return null;
+  if (!Array.isArray(value)) {
+    throw new ArticleStateError('loadedArticleIds must be an array of strings');
+  }
+  const set = new Set<string>();
+  for (const item of value) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (trimmed && trimmed.length <= 200) {
+      set.add(trimmed);
+    }
+  }
+  return set;
+}
+
+export function markArticlesReadByScope(
+  input: ScopedMarkReadInput = {},
+): ScopedMarkReadResult {
+  let feedId: string | undefined;
+  if (input.feedId !== undefined && input.feedId !== null) {
+    if (typeof input.feedId !== 'string') {
+      throw new ArticleStateError('feedId must be a string', 400);
+    }
+    const trimmed = input.feedId.trim();
+    if (trimmed.length > 200) {
+      throw new ArticleStateError('Invalid feedId', 400);
+    }
+    if (trimmed.length > 0) {
+      feedId = trimmed;
+    }
+  }
+
+  let category: string | undefined;
+  if (input.category !== undefined && input.category !== null) {
+    if (typeof input.category !== 'string') {
+      throw new ArticleStateError('category must be a string', 400);
+    }
+    if (input.category.trim().length > 200) {
+      throw new ArticleStateError('Invalid category', 400);
+    }
+    const normalized = normalizeCategory(input.category);
+    if (normalized) {
+      category = normalized;
+    }
+  }
+
+  let olderThanDays: ScopedMarkReadOlderThanDays | undefined;
+  if (input.olderThanDays !== undefined && input.olderThanDays !== null) {
+    if (
+      typeof input.olderThanDays !== 'number' ||
+      !SCOPED_MARK_READ_AGE_DAYS.includes(
+        input.olderThanDays as ScopedMarkReadOlderThanDays,
+      )
+    ) {
+      throw new ArticleStateError('olderThanDays must be 1, 7, or 30', 400);
+    }
+    olderThanDays = input.olderThanDays as ScopedMarkReadOlderThanDays;
+  }
+
+  let snapshotAt: number | undefined;
+  if (input.snapshotAt !== undefined && input.snapshotAt !== null) {
+    if (
+      typeof input.snapshotAt !== 'number' ||
+      !Number.isSafeInteger(input.snapshotAt) ||
+      input.snapshotAt < 0
+    ) {
+      throw new ArticleStateError(
+        'snapshotAt must be a non-negative integer timestamp',
+        400,
+      );
+    }
+    snapshotAt = input.snapshotAt;
+  }
+
+  if (input.dryRun !== undefined && typeof input.dryRun !== 'boolean') {
+    throw new ArticleStateError('dryRun must be a boolean', 400);
+  }
+  const dryRun = Boolean(input.dryRun);
+  const loadedIdSet = normalizeScopedLoadedIds(input.loadedArticleIds);
+
+  const db = getDb();
+  const now =
+    typeof input.now === 'number' && Number.isFinite(input.now)
+      ? Math.floor(input.now)
+      : Date.now();
+
+  const filter = buildGlobalStreamFilter({
+    unreadOnly: true,
+    feedId,
+    category,
+    snapshotAt,
+  });
+  const whereParts = [filter.whereClause];
+  const params: Array<string | number> = [...filter.params];
+  if (olderThanDays !== undefined) {
+    const cutoffMs = now - olderThanDays * MS_PER_DAY;
+    whereParts.push(
+      'CASE WHEN a.published_at IS NOT NULL THEN a.published_at ELSE a.fetched_at END <= ?',
+    );
+    params.push(cutoffMs);
+  }
+  const whereSql = whereParts.join(' AND ');
+
+  if (dryRun) {
+    const countRow = db
+      .prepare(
+        `SELECT COUNT(*) AS count
+         FROM articles a
+         INNER JOIN feeds f ON f.id = a.feed_id
+         WHERE ${whereSql}`,
+      )
+      .get(...params) as { count: number } | undefined;
+    const serverStateAt = getServerStateWatermark();
+    return {
+      operationId: null,
+      idempotencyKey: null,
+      idempotent: false,
+      dryRun: true,
+      matchingCount: Number(countRow?.count ?? 0),
+      markedCount: 0,
+      affectedArticleIds: [],
+      affectedArticleIdsTruncated: false,
+      loadedAffectedArticleIds: [],
+      serverRevision: getServerStateRevision(db),
+      previousServerStateAt: serverStateAt,
+      serverStateAt,
+    };
+  }
+
+  const hasExplicitIdempotencyKey = Boolean(input.idempotencyKey?.trim());
+  const idempotencyKey = normalizeIdempotencyKey(input.idempotencyKey);
+
+  if (hasExplicitIdempotencyKey) {
+    const existingRows = db
+      .prepare(
+        `SELECT id, operation_id, idempotency_key, article_id, action,
+                before_state, after_state, created_at, undone_at
+         FROM article_state_history
+         WHERE idempotency_key = ?
+         ORDER BY created_at ASC, id ASC`,
+      )
+      .all(idempotencyKey) as HistoryRow[];
+    if (existingRows.length > 0) {
+      if (existingRows.some((row) => row.action !== 'read')) {
+        throw new ArticleStateError(
+          'Idempotency key was already used for a different state action',
+          409,
+        );
+      }
+      const existingIds = existingRows.map((row) => row.article_id);
+      const serverStateAt = getServerStateWatermark();
+      return {
+        operationId: existingRows[0].operation_id,
+        idempotencyKey,
+        idempotent: true,
+        dryRun: false,
+        matchingCount: existingIds.length,
+        markedCount: existingIds.length,
+        affectedArticleIds: existingIds.slice(
+          0,
+          MAX_RETURNED_AFFECTED_ARTICLE_IDS,
+        ),
+        affectedArticleIdsTruncated:
+          existingIds.length > MAX_RETURNED_AFFECTED_ARTICLE_IDS,
+        loadedAffectedArticleIds: loadedIdSet
+          ? existingIds.filter((id) => loadedIdSet.has(id))
+          : [],
+        serverRevision: getServerStateRevision(db),
+        previousServerStateAt: serverStateAt,
+        serverStateAt,
+      };
+    }
+  }
+
+  const operationId = crypto.randomUUID();
+  let previousServerStateAt = 0;
+  let serverStateAt = 0;
+  let serverRevision = 0;
+
+  const changedIds = db
+    .transaction(() => {
+      previousServerStateAt = getServerStateWatermark();
+      const matchingRows = db
+        .prepare(
+          `SELECT a.id, a.read, a.read_at, a.saved, a.saved_at, a.hidden, a.hidden_at,
+                  a.thumbs_up, a.boosted, a.thumbs_down, a.rejected, a.rejected_at,
+                  a.cleared_at, a.state_version
+           FROM articles a
+           INNER JOIN feeds f ON f.id = a.feed_id
+           WHERE ${whereSql}`,
+        )
+        .all(...params) as RawArticleState[];
+
+      if (matchingRows.length === 0) {
+        serverRevision = getServerStateRevision(db);
+        serverStateAt = previousServerStateAt;
+        return [] as string[];
+      }
+
+      const planned: Array<{
+        articleId: string;
+        before: ArticleState;
+        next: ArticleState;
+      }> = [];
+      const pendingUpdates: ArticleStateUpdateRow[] = [];
+
+      for (const row of matchingRows) {
+        const before = toState(row);
+        const next = stateAfterAction(before, 'read', now);
+        if (sameState(before, next)) continue;
+        planned.push({ articleId: row.id, before, next });
+        pendingUpdates.push({
+          id: row.id,
+          state: next,
+          clearedAt: next.clearedAt ?? null,
+        });
+      }
+
+      if (planned.length === 0) {
+        serverRevision = getServerStateRevision(db);
+        serverStateAt = previousServerStateAt;
+        return [] as string[];
+      }
+
+      const ids = planned.map((item) => item.articleId);
+      batchUpdateArticles(pendingUpdates, now);
+
+      const afterStates = getStatesMap(ids);
+      const historyRows: HistoryInsertRow[] = planned.map((item) => {
+        const after = afterStates.get(item.articleId) ?? {
+          ...item.next,
+          stateVersion: item.before.stateVersion + 1,
+        };
+        return {
+          id: crypto.randomUUID(),
+          operationId,
+          idempotencyKey,
+          articleId: item.articleId,
+          action: 'read',
+          beforeState: JSON.stringify(item.before),
+          afterState: JSON.stringify(after),
+          createdAt: now,
+        };
+      });
+      batchInsertHistory(historyRows);
+      settlePendingAiMetadataIfIneligibleForArticles(ids, now, db);
+
+      serverRevision = bumpServerStateRevision(db, now);
+      serverStateAt = getServerStateWatermark();
+      return ids;
+    })
+    .immediate();
+
+  if (changedIds.length > 0) {
+    const inspected = inspectEnabledWebhooksForEvent('article.read');
+    if (inspected.hasMatchingWebhook) {
+      const payloadsById = buildArticleWebhookPayloadsBatch(changedIds, db);
+      const webhookEvents: WebhookEvent[] = [];
+      for (const articleId of changedIds) {
+        const webhookPayload = payloadsById.get(articleId);
+        if (webhookPayload) {
+          webhookEvents.push({
+            type: 'article.read',
+            timestamp: now,
+            payload: webhookPayload,
+            idempotencyKey: `${operationId}:article.read:${articleId}`,
+          });
+        }
+      }
+      if (webhookEvents.length > 0) {
+        if (
+          'dispatchWebhookEventsBatch' in webhooksMod &&
+          typeof webhooksMod.dispatchWebhookEventsBatch === 'function'
+        ) {
+          void webhooksMod.dispatchWebhookEventsBatch(webhookEvents);
+        } else {
+          for (const event of webhookEvents) {
+            void webhooksMod.dispatchWebhookEvent(event);
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    operationId: changedIds.length > 0 ? operationId : null,
+    idempotencyKey: changedIds.length > 0 ? idempotencyKey : null,
+    idempotent: false,
+    dryRun: false,
+    matchingCount: changedIds.length,
+    markedCount: changedIds.length,
+    affectedArticleIds: changedIds.slice(0, MAX_RETURNED_AFFECTED_ARTICLE_IDS),
+    affectedArticleIdsTruncated:
+      changedIds.length > MAX_RETURNED_AFFECTED_ARTICLE_IDS,
+    loadedAffectedArticleIds: loadedIdSet
+      ? changedIds.filter((id) => loadedIdSet.has(id))
+      : [],
+    serverRevision,
+    previousServerStateAt,
+    serverStateAt,
   };
 }
