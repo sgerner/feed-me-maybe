@@ -22,7 +22,7 @@ const INTERACTIVE_CRAWL_SOURCES = new Set(['app_open', 'manual', 'archive']);
 const SAFE_INTERACTION_METADATA_SQL =
   "CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END";
 
-export function hasPreferenceModelAutoHide(
+export function hasSuppressedAutoHide(
   articleId: string,
   db: Database.Database = getDb(),
 ): boolean {
@@ -32,10 +32,10 @@ export function hasPreferenceModelAutoHide(
       `SELECT CASE
          WHEN ui.interaction_type = 'hide'
            AND COALESCE(json_extract(${SAFE_INTERACTION_METADATA_SQL}, '$.auto'), 0) = 1
-           AND json_extract(${SAFE_INTERACTION_METADATA_SQL}, '$.reason') = 'preference_model'
+           AND json_extract(${SAFE_INTERACTION_METADATA_SQL}, '$.reason') IN ('preference_model', 'filter_rule')
          THEN 1
          ELSE 0
-       END AS is_pref_auto_hide
+       END AS is_suppressed_auto_hide
        FROM user_interactions ui
        WHERE ui.article_id = ?
          AND ui.interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
@@ -43,8 +43,8 @@ export function hasPreferenceModelAutoHide(
        ORDER BY ui.timestamp DESC, ui.rowid DESC
        LIMIT 1`,
     )
-    .get(articleId) as { is_pref_auto_hide: number } | undefined;
-  return row?.is_pref_auto_hide === 1;
+    .get(articleId) as { is_suppressed_auto_hide: number } | undefined;
+  return row?.is_suppressed_auto_hide === 1;
 }
 
 /**
@@ -175,7 +175,7 @@ function hasRecentStaleReadyUpgrade(
   const isHidden = Boolean(row.hidden);
 
   if (isHidden) {
-    if (hasPreferenceModelAutoHide(articleId, options.db)) {
+    if (hasSuppressedAutoHide(articleId, options.db)) {
       return false;
     }
     return hasRecentUpgradedCrawl(articleId, {
@@ -258,6 +258,10 @@ function evaluateRowAiEligibility(
 
   if (row.saved) {
     return true;
+  }
+
+  if (isHidden && hasSuppressedAutoHide(articleId, options.db)) {
+    return false;
   }
 
   if (!isHidden && !row.read) {

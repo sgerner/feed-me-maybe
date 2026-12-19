@@ -5,7 +5,7 @@ import type { ArticleOpenMode } from '#lib/constants/article-open-modes.ts';
 import { validateStreamOrigin } from '#lib/reader-queue.ts';
 import { normalizeBcp47Tag } from '#lib/utils/language.ts';
 import {
-  hasPreferenceModelAutoHide,
+  hasSuppressedAutoHide,
   isArticleEligibleForInteractiveAi,
 } from '#lib/server/ai/eligibility.ts';
 import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
@@ -842,8 +842,7 @@ export const load: PageServerLoad = async ({
     (Boolean(article.read) || Boolean(article.saved)) &&
     (!article.hidden ||
       (!article.explicitly_hidden &&
-        (Boolean(article.saved) ||
-          !hasPreferenceModelAutoHide(params.id, db)))) &&
+        (Boolean(article.saved) || !hasSuppressedAutoHide(params.id, db)))) &&
     !article.cleared_at &&
     !article.rejected &&
     !article.thumbs_down &&

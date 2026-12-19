@@ -30,6 +30,26 @@ import {
   getArticleHideReasonsMap,
 } from '#lib/server/preferences.ts';
 import { PATCH as patchFeed } from '../../../routes/api/feeds/[id]/+server.ts';
+import {
+  canAnalyzeExistingArticle,
+  hasSuppressedAutoHide,
+  isArticleEligibleForInteractiveAi,
+} from '#lib/server/ai/eligibility.ts';
+import { processArticle } from '#lib/server/ai/processor.ts';
+import { applyArticleContentUpgrade } from './article-crawl.ts';
+import { enqueueAiBackfill } from './job-queue.ts';
+
+vi.mock('#lib/server/ai/runtime.ts', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('#lib/server/ai/runtime.ts')>();
+  return {
+    ...actual,
+    isAiProcessingConfigured: vi.fn(actual.isAiProcessingConfigured),
+    getConfiguredAiClient: vi.fn(actual.getConfiguredAiClient),
+    isManualAiConfigured: vi.fn(actual.isManualAiConfigured),
+    getManualAiClient: vi.fn(actual.getManualAiClient),
+  };
+});
 
 describe('feed filter rules engine', () => {
   it('treats unknown prefixes as literal text even when inherited by objects', () => {
@@ -522,5 +542,213 @@ describe('per-feed filter rules integration (API, ingestion gating, recovery)', 
     );
 
     expect([...hiddenIds]).toEqual([normalId]);
+  });
+
+  it('suppresses interactive AI, stale-ready invalidation, midflight commits, and backfill for unsaved filter_rule hides while preserving saved, restored, hide_on_open, and manual summarize flows', async () => {
+    const aiRuntime = await import('#lib/server/ai/runtime.ts');
+    vi.mocked(aiRuntime.isAiProcessingConfigured).mockReturnValue(true);
+    vi.mocked(aiRuntime.isManualAiConfigured).mockReturnValue(true);
+
+    const db = testDb.db;
+    const now = Date.now();
+    const feedId = insertTestFeed(db, {
+      title: 'Filtered AI Feed',
+      url: 'https://example.com/filtered-ai.xml',
+      blockRules: 'Sponsored',
+      now,
+    });
+
+    // 1. Unsaved filter_rule auto-hidden article with existing ready AI metadata
+    const hiddenId = insertTestArticle(db, {
+      feedId,
+      title: 'Sponsored Promo Post',
+      summary: 'Short teaser',
+      content: '<p>Short teaser</p>',
+      now,
+    });
+    const hiddenIds = applyFeedFilterRulesToArticles(
+      db,
+      feedId,
+      [{ id: hiddenId, title: 'Sponsored Promo Post' }],
+      { now },
+    );
+    expect([...hiddenIds]).toEqual([hiddenId]);
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, processed_at, created_at)
+       VALUES (?, ?, ?, 'ready', ?, ?)`,
+    ).run(
+      'meta-fr-hidden',
+      hiddenId,
+      'Existing ready summary',
+      now - 1000,
+      now - 1000,
+    );
+
+    expect(hasSuppressedAutoHide(hiddenId, db)).toBe(true);
+    expect(
+      canAnalyzeExistingArticle(hiddenId, { interactive: false, db }),
+    ).toBe(false);
+    expect(canAnalyzeExistingArticle(hiddenId, { interactive: true, db })).toBe(
+      false,
+    );
+    expect(isArticleEligibleForInteractiveAi(hiddenId, db)).toBe(false);
+
+    // Interactive app_open upgrade saves content but does NOT mark ready AI stale or queue AI
+    const upgradeOutcome = applyArticleContentUpgrade(hiddenId, {
+      content:
+        '<article><p>Full extracted body for a filter-rule auto-hidden sponsored post.</p></article>',
+      source: 'app_open',
+      now: now + 100,
+    });
+    expect(upgradeOutcome.status).toBe('upgraded');
+    expect(upgradeOutcome.queuedWork).toBe(false);
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status, processed_at FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get(hiddenId),
+    ).toEqual({
+      analysis_status: 'ready',
+      processed_at: now - 1000,
+    });
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = ?",
+        )
+        .pluck()
+        .get(hiddenId),
+    ).toBe(0);
+
+    // Background backfill skips the unsaved filter_rule auto-hidden article
+    enqueueAiBackfill({ now: now + 200 });
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = ?",
+        )
+        .pluck()
+        .get(hiddenId),
+    ).toBe(0);
+
+    // 2. Midflight non-manual AI commit aborts and settles pending metadata as skipped if filter_rule hides the article mid-analysis
+    const midflightId = insertTestArticle(db, {
+      feedId,
+      title: 'Sponsored Midflight Story',
+      summary: 'Substantive summary for midflight analysis.',
+      content: '<p>Substantive content body for midflight analysis.</p>',
+      now,
+    });
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, processed_at, created_at)
+       VALUES (?, ?, '', 'pending', NULL, ?)`,
+    ).run('meta-fr-midflight', midflightId, now);
+
+    const midflightAnalyze = vi.fn(async () => {
+      applyFeedFilterRulesToArticles(
+        db,
+        feedId,
+        [{ id: midflightId, title: 'Sponsored Midflight Story' }],
+        { now: now + 300 },
+      );
+      return {
+        summary: 'Should not commit after filter_rule hide',
+        topics: ['promo'],
+        relevanceScore: 0.7,
+      };
+    });
+    vi.mocked(aiRuntime.getConfiguredAiClient).mockResolvedValue({
+      analyzeArticle: midflightAnalyze,
+    } as never);
+
+    await processArticle(midflightId, { interactive: false });
+    expect(midflightAnalyze).toHaveBeenCalledTimes(1);
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status, summary FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get(midflightId),
+    ).toEqual({
+      analysis_status: 'skipped',
+      summary: '',
+    });
+
+    // 3. Manual summarize (manual: true) still runs and commits on a filter_rule auto-hidden article
+    const manualAnalyze = vi.fn(async () => ({
+      summary: 'Manual summary for filter_rule hidden article',
+      topics: ['manual'],
+      relevanceScore: 0.85,
+    }));
+    vi.mocked(aiRuntime.getManualAiClient).mockResolvedValue({
+      analyzeArticle: manualAnalyze,
+    } as never);
+
+    await processArticle(midflightId, { manual: true });
+    expect(manualAnalyze).toHaveBeenCalledTimes(1);
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status, summary FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get(midflightId),
+    ).toEqual({
+      analysis_status: 'ready',
+      summary: 'Manual summary for filter_rule hidden article',
+    });
+
+    // 4. Saved filter_rule auto-hidden article remains eligible and queues interactive AI
+    const savedId = insertTestArticle(db, {
+      feedId,
+      title: 'Sponsored Bookmarked Story',
+      summary: 'Short teaser',
+      content: '<p>Short teaser</p>',
+      hidden: 1,
+      saved: 1,
+      now,
+    });
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES (?, ?, 'hide', ?, '{"auto":true,"reason":"filter_rule","rule_type":"block","matched_rule":"Sponsored"}')`,
+    ).run('ui-fr-saved', savedId, now);
+    expect(canAnalyzeExistingArticle(savedId, { interactive: false, db })).toBe(
+      true,
+    );
+    expect(isArticleEligibleForInteractiveAi(savedId, db)).toBe(true);
+    const savedUpgrade = applyArticleContentUpgrade(savedId, {
+      content:
+        '<article><p>Full extracted body for a saved filter-rule hidden bookmark.</p></article>',
+      source: 'app_open',
+      now: now + 400,
+    });
+    expect(savedUpgrade.status).toBe('upgraded');
+    expect(savedUpgrade.queuedWork).toBe(true);
+
+    // 5. Restored filter_rule article becomes eligible again
+    applyArticleState({ articleIds: [hiddenId], action: 'restore' });
+    expect(hasSuppressedAutoHide(hiddenId, db)).toBe(false);
+    expect(
+      canAnalyzeExistingArticle(hiddenId, { interactive: false, db }),
+    ).toBe(true);
+    expect(isArticleEligibleForInteractiveAi(hiddenId, db)).toBe(true);
+
+    // 6. hide_on_open unsaved article remains eligible for interactive AI
+    const hideOnOpenId = insertTestArticle(db, {
+      feedId,
+      title: 'Opened Reader Story',
+      summary: 'Short teaser',
+      content: '<p>Short teaser</p>',
+      read: 1,
+      hidden: 1,
+      saved: 0,
+      now,
+    });
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES (?, ?, 'hide', ?, '{"auto":true,"reason":"hide_on_open"}')`,
+    ).run('ui-hoo-elig', hideOnOpenId, now);
+    expect(hasSuppressedAutoHide(hideOnOpenId, db)).toBe(false);
+    expect(isArticleEligibleForInteractiveAi(hideOnOpenId, db)).toBe(true);
   });
 });
