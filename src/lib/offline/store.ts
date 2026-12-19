@@ -4560,6 +4560,7 @@ export function reconcileDigestPayloadWithOfflineState(
         resolved.hide_reason === 'hide_on_open') &&
       resolved.hide_reason !== 'manual_hide' &&
       resolved.hide_reason !== 'preference_model' &&
+      resolved.hide_reason !== 'filter_rule' &&
       resolved.hide_reason !== 'rejected';
 
     if (nextRejected || (nextHidden && !isPureHideOnOpenRead)) {

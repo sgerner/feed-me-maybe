@@ -113,6 +113,7 @@ export function buildOfflineArticlePayload(
     (Boolean(cached.hidden) &&
       cached.hide_reason !== 'hide_on_open' &&
       cached.hide_reason !== 'preference_model' &&
+      cached.hide_reason !== 'filter_rule' &&
       !cached.hide_on_open &&
       !cached.rejected &&
       !cached.thumbs_down);

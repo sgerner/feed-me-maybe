@@ -4522,6 +4522,138 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     await unmountPage();
   });
 
+  it('switches directly between footnote popovers, toggles closed on same trigger, and routes internal fragment links inside popover bodies', async () => {
+    const { target, mainEl, dispatchPrimaryClick, flushUi, unmountPage } =
+      await mountReaderPage({
+        articleOverrides: {
+          id: 'art-footnotes-switching',
+          url: 'https://example.com/posts/footnotes',
+        },
+        content: [
+          '<p>Main article paragraph with a semantic note<sup><a id="fnref-1" href="#fn-1" role="doc-noteref">1</a></sup> and a second note<sup><a id="fnref-2" href="#fn-2" role="doc-noteref">2</a></sup>.</p>',
+          '<h2 id="appendix">Appendix</h2>',
+          '<ol>',
+          '<li id="fn-1"><p>First footnote explanation with <a href="https://example.org/cite">citation</a> and <a href="#appendix">the appendix</a>. <a href="#fnref-1" role="doc-backlink">↩</a></p></li>',
+          '<li id="fn-2"><p>Second footnote explanation. <a href="#fnref-2" role="doc-backlink">↩</a></p></li>',
+          '</ol>',
+        ].join(''),
+      });
+
+    mainEl!.scrollTop = 180;
+    mainEl!.scrollTo.mockClear();
+
+    const fn1Link = target.querySelector(
+      'a[href="#user-content-fn-1"]',
+    ) as HTMLAnchorElement;
+    const fn2Link = target.querySelector(
+      'a[href="#user-content-fn-2"]',
+    ) as HTMLAnchorElement;
+    const appendixHeading = target.querySelector(
+      '#user-content-appendix',
+    ) as HTMLElement;
+
+    attachRect(fn1Link, { top: 240, bottom: 260, height: 20, width: 14 });
+    attachRect(fn2Link, { top: 240, bottom: 260, height: 20, width: 14 });
+    attachRect(appendixHeading, { top: 720, bottom: 760, height: 40 });
+
+    // 1. Open fn1 popover, then click fn2Link directly without pressing Escape -> switches popover
+    dispatchPrimaryClick(fn1Link);
+    await flushUi();
+    expect(
+      target.querySelector('[data-footnote-popover]')?.textContent,
+    ).toContain('First footnote explanation');
+
+    dispatchPrimaryClick(fn2Link);
+    await flushUi();
+    const switchedPopover = target.querySelector(
+      '[data-footnote-popover]',
+    ) as HTMLElement;
+    expect(switchedPopover).not.toBeNull();
+    expect(switchedPopover.textContent).toContain('Footnote 2');
+    expect(switchedPopover.textContent).toContain(
+      'Second footnote explanation',
+    );
+    expect(switchedPopover.textContent).not.toContain(
+      'First footnote explanation',
+    );
+    expect(mainEl!.scrollTo).not.toHaveBeenCalled();
+
+    // 2. Clicking the active trigger (fn2Link) again toggles popover closed and restores focus
+    dispatchPrimaryClick(fn2Link);
+    await flushUi();
+    expect(target.querySelector('[data-footnote-popover]')).toBeNull();
+    expect(document.activeElement).toBe(fn2Link);
+
+    // 3. Reopen fn1 popover -> external link and modifier-clicked internal link remain unhandled
+    dispatchPrimaryClick(fn1Link);
+    await flushUi();
+    const popoverBody = target.querySelector(
+      '.reader-footnote-popover-body',
+    ) as HTMLElement;
+    expect(popoverBody).not.toBeNull();
+
+    const externalLink = popoverBody.querySelector(
+      'a[href="https://example.org/cite"]',
+    ) as HTMLAnchorElement;
+    const popoverAppendixLink = popoverBody.querySelector(
+      'a[href="#user-content-appendix"]',
+    ) as HTMLAnchorElement;
+    expect(externalLink).not.toBeNull();
+    expect(popoverAppendixLink).not.toBeNull();
+
+    const externalClick = dispatchPrimaryClick(externalLink);
+    await flushUi();
+    expect(externalClick.defaultPrevented).toBe(false);
+    expect(target.querySelector('[data-footnote-popover]')).not.toBeNull();
+    expect(mainEl!.scrollTo).not.toHaveBeenCalled();
+
+    const modifiedClick = Object.assign(
+      new Event('click', { bubbles: true, cancelable: true }),
+      {
+        button: 0,
+        metaKey: true,
+        ctrlKey: false,
+        shiftKey: false,
+        altKey: false,
+      },
+    );
+    popoverAppendixLink.dispatchEvent(modifiedClick);
+    await flushUi();
+    expect(modifiedClick.defaultPrevented).toBe(false);
+    expect(target.querySelector('[data-footnote-popover]')).not.toBeNull();
+    expect(mainEl!.scrollTo).not.toHaveBeenCalled();
+
+    // 4. Empty '#' fragment prevents default and keeps popover open without scrolling
+    const emptyHashLink = document.createElement('a');
+    emptyHashLink.setAttribute('href', '#');
+    emptyHashLink.textContent = 'empty hash';
+    popoverBody.appendChild(emptyHashLink);
+    const emptyHashClick = dispatchPrimaryClick(emptyHashLink);
+    await flushUi();
+    expect(emptyHashClick.defaultPrevented).toBe(true);
+    expect(target.querySelector('[data-footnote-popover]')).not.toBeNull();
+    expect(mainEl!.scrollTo).not.toHaveBeenCalled();
+
+    // 5. Unmodified primary click on same-document '#appendix' link closes popover, scrolls, and shows return pill
+    const appendixClick = dispatchPrimaryClick(popoverAppendixLink);
+    await flushUi();
+    expect(appendixClick.defaultPrevented).toBe(true);
+    expect(target.querySelector('[data-footnote-popover]')).toBeNull();
+    expect(mainEl!.scrollTo).toHaveBeenCalled();
+    const returnPill = target.querySelector(
+      '[data-reader-return-pill]',
+    ) as HTMLElement;
+    expect(returnPill).not.toBeNull();
+
+    // Returning from the pill restores focus to the original footnote trigger (fn1Link)
+    const returnBtn = returnPill.querySelector('button') as HTMLButtonElement;
+    returnBtn.click();
+    await flushUi();
+    expect(document.activeElement).toBe(fn1Link);
+
+    await unmountPage();
+  });
+
   it('excludes enclosure media players and inline audio/video elements from horizontal reader touch swipes', async () => {
     const dispatchTouchPointer = (
       el: Element,
@@ -4971,5 +5103,405 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
         delete (navigator as { clipboard?: unknown }).clipboard;
       }
     }
+  });
+
+  it('announces code-block copies via aria-label and polite status region and refreshes on consecutive copies', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const mounted = await mountReaderPage({
+      content: [
+        '<pre><code class="language-typescript">const answer = 42;</code></pre>',
+        '<pre><code>plain text</code></pre>',
+      ].join(''),
+    });
+
+    const originalClipboardDescriptor = Object.getOwnPropertyDescriptor(
+      globalThis.navigator,
+      'clipboard',
+    );
+    Object.defineProperty(globalThis.navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
+    try {
+      const panel = mounted.target.querySelector('#reader-article-panel')!;
+      const liveRegion = mounted.target.querySelector(
+        '[data-code-copy-status]',
+      );
+      expect(liveRegion).not.toBeNull();
+      expect(liveRegion?.getAttribute('role')).toBe('status');
+      expect(liveRegion?.getAttribute('aria-live')).toBe('polite');
+      expect(liveRegion?.textContent?.trim()).toBe('');
+
+      const buttons = panel.querySelectorAll<HTMLButtonElement>(
+        '.reader-code-copy-btn',
+      );
+      expect(buttons.length).toBe(2);
+      const tsCopyBtn = buttons[0]!;
+      const plainCopyBtn = buttons[1]!;
+
+      vi.useFakeTimers();
+      try {
+        mounted.dispatchPrimaryClick(tsCopyBtn);
+        await mounted.flushUi();
+
+        expect(tsCopyBtn.textContent).toBe('Copied');
+        expect(tsCopyBtn.getAttribute('aria-label')).toBe(
+          'Copied typescript code',
+        );
+        expect(tsCopyBtn.getAttribute('data-copied')).toBe('true');
+        expect(liveRegion?.textContent?.trim()).toBe(
+          'Copied typescript code to clipboard.',
+        );
+
+        // Consecutive copy of the same block refreshes the live region
+        mounted.dispatchPrimaryClick(tsCopyBtn);
+        await Promise.resolve();
+        await Promise.resolve();
+        await mounted.flushUi();
+        expect(liveRegion?.textContent?.trim()).toBe(
+          'Copied typescript code to clipboard.',
+        );
+
+        // Timer restores aria-label and clears live region
+        vi.advanceTimersByTime(2000);
+        await mounted.flushUi();
+        expect(tsCopyBtn.textContent).toBe('Copy');
+        expect(tsCopyBtn.getAttribute('aria-label')).toBe(
+          'Copy typescript code',
+        );
+        expect(tsCopyBtn.hasAttribute('data-copied')).toBe(false);
+        expect(liveRegion?.textContent?.trim()).toBe('');
+
+        // Untagged code block uses generic labels and announcement
+        mounted.dispatchPrimaryClick(plainCopyBtn);
+        await mounted.flushUi();
+        expect(plainCopyBtn.getAttribute('aria-label')).toBe('Copied code');
+        expect(liveRegion?.textContent?.trim()).toBe(
+          'Copied code to clipboard.',
+        );
+
+        vi.advanceTimersByTime(2000);
+        await mounted.flushUi();
+        expect(plainCopyBtn.getAttribute('aria-label')).toBe('Copy code');
+        expect(liveRegion?.textContent?.trim()).toBe('');
+      } finally {
+        vi.useRealTimers();
+      }
+
+      await mounted.unmountPage();
+    } finally {
+      if (originalClipboardDescriptor) {
+        Object.defineProperty(
+          globalThis.navigator,
+          'clipboard',
+          originalClipboardDescriptor,
+        );
+      } else {
+        delete (navigator as { clipboard?: unknown }).clipboard;
+      }
+    }
+  });
+
+  it('falls back to readonly textarea copy, restores focus, cleans up on failure, and emits error toasts when both copy paths fail', async () => {
+    const mounted = await mountReaderPage({
+      content:
+        '<pre><code class="language-rust">fn main() { println!("hi"); }</code></pre>',
+    });
+
+    const originalClipboardDescriptor = Object.getOwnPropertyDescriptor(
+      globalThis.navigator,
+      'clipboard',
+    );
+    const originalExecCommandDescriptor = Object.getOwnPropertyDescriptor(
+      mounted.document,
+      'execCommand',
+    );
+    const originalActiveElementDescriptor = Object.getOwnPropertyDescriptor(
+      mounted.document,
+      'activeElement',
+    );
+    const originalTextareaSelectDescriptor = Object.getOwnPropertyDescriptor(
+      mounted.window.HTMLTextAreaElement.prototype,
+      'select',
+    );
+
+    const clearToasts = () => {
+      for (const existing of [...mounted.getToasts()]) {
+        removeToast(existing.id);
+      }
+    };
+
+    let activeEl: Element | null = null;
+    const focusSpy = vi.fn();
+    let capturedTextareaValue = '';
+    let capturedTextareaReadonly: string | null = null;
+    let selectCalled = false;
+
+    Object.defineProperty(mounted.document, 'activeElement', {
+      configurable: true,
+      get: () => activeEl,
+    });
+    Object.defineProperty(
+      mounted.window.HTMLTextAreaElement.prototype,
+      'select',
+      {
+        configurable: true,
+        value: () => {
+          selectCalled = true;
+          activeEl = mounted.document.body.querySelector('textarea');
+        },
+      },
+    );
+
+    const execCommand = vi.fn((command: string) => {
+      expect(command).toBe('copy');
+      const textarea = mounted.document.body.querySelector('textarea');
+      expect(textarea).not.toBeNull();
+      capturedTextareaValue = textarea?.value ?? '';
+      capturedTextareaReadonly = textarea?.getAttribute('readonly') ?? null;
+      return true;
+    });
+    Object.defineProperty(mounted.document, 'execCommand', {
+      configurable: true,
+      value: execCommand,
+    });
+
+    try {
+      const panel = mounted.target.querySelector('#reader-article-panel')!;
+      const copyBtn = panel.querySelector<HTMLButtonElement>(
+        '.reader-code-copy-btn',
+      )!;
+      const liveRegion = mounted.target.querySelector(
+        '[data-code-copy-status]',
+      )!;
+      Object.defineProperty(copyBtn, 'focus', {
+        configurable: true,
+        value: focusSpy,
+      });
+
+      // 1. Missing navigator.clipboard falls back to textarea + execCommand('copy')
+      Object.defineProperty(globalThis.navigator, 'clipboard', {
+        configurable: true,
+        value: undefined,
+      });
+      activeEl = copyBtn;
+      clearToasts();
+
+      mounted.dispatchPrimaryClick(copyBtn);
+      await mounted.flushUi();
+
+      expect(selectCalled).toBe(true);
+      expect(execCommand).toHaveBeenCalledTimes(1);
+      expect(capturedTextareaValue).toBe('fn main() { println!("hi"); }');
+      expect(capturedTextareaReadonly).toBe('true');
+      expect(mounted.document.body.querySelector('textarea')).toBeNull();
+      expect(focusSpy).toHaveBeenCalledTimes(1);
+      expect(copyBtn.textContent).toBe('Copied');
+      expect(copyBtn.getAttribute('aria-label')).toBe('Copied rust code');
+      expect(copyBtn.getAttribute('data-copied')).toBe('true');
+      expect(liveRegion.textContent?.trim()).toBe(
+        'Copied rust code to clipboard.',
+      );
+      expect(mounted.getToasts()).toHaveLength(0);
+
+      // 2. Rejected navigator.clipboard.writeText falls back to textarea + execCommand('copy')
+      const writeText = vi.fn().mockRejectedValue(new Error('NotAllowedError'));
+      Object.defineProperty(globalThis.navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText },
+      });
+      execCommand.mockClear();
+      focusSpy.mockClear();
+      activeEl = copyBtn;
+
+      mounted.dispatchPrimaryClick(copyBtn);
+      await mounted.flushUi();
+
+      expect(writeText).toHaveBeenCalledTimes(1);
+      expect(execCommand).toHaveBeenCalledTimes(1);
+      expect(mounted.document.body.querySelector('textarea')).toBeNull();
+      expect(focusSpy).toHaveBeenCalledTimes(1);
+      expect(mounted.getToasts()).toHaveLength(0);
+
+      // 3. Both clipboard API and execCommand('copy') returning false emit an error toast
+      execCommand.mockReturnValueOnce(false);
+      clearToasts();
+
+      // Re-mount clean button state by advancing or checking toast directly
+      mounted.dispatchPrimaryClick(copyBtn);
+      await mounted.flushUi();
+
+      expect(mounted.document.body.querySelector('textarea')).toBeNull();
+      const falseToasts = mounted.getToasts();
+      expect(falseToasts).toHaveLength(1);
+      expect(falseToasts[0]?.type).toBe('error');
+      expect(falseToasts[0]?.message).toContain('clipboard');
+
+      // 4. Missing clipboard API and throwing execCommand removes textarea and emits error toast
+      Object.defineProperty(globalThis.navigator, 'clipboard', {
+        configurable: true,
+        value: undefined,
+      });
+      execCommand.mockImplementationOnce(() => {
+        throw new Error('execCommand blocked');
+      });
+      clearToasts();
+
+      mounted.dispatchPrimaryClick(copyBtn);
+      await mounted.flushUi();
+
+      expect(mounted.document.body.querySelector('textarea')).toBeNull();
+      const throwToasts = mounted.getToasts();
+      expect(throwToasts).toHaveLength(1);
+      expect(throwToasts[0]?.type).toBe('error');
+
+      // 5. Async copy settling after unmount/re-render does not mutate state or emit toasts
+      let rejectDeferred!: (reason?: unknown) => void;
+      const deferredWrite = new Promise<void>((_, reject) => {
+        rejectDeferred = reject;
+      });
+      Object.defineProperty(globalThis.navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText: vi.fn().mockReturnValue(deferredWrite) },
+      });
+      execCommand.mockReturnValue(false);
+      clearToasts();
+
+      mounted.dispatchPrimaryClick(copyBtn);
+      await mounted.unmountPage();
+      rejectDeferred(new Error('Late failure'));
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(mounted.getToasts()).toHaveLength(0);
+    } finally {
+      clearToasts();
+      if (originalClipboardDescriptor) {
+        Object.defineProperty(
+          globalThis.navigator,
+          'clipboard',
+          originalClipboardDescriptor,
+        );
+      } else {
+        delete (globalThis.navigator as { clipboard?: unknown }).clipboard;
+      }
+      if (originalExecCommandDescriptor) {
+        Object.defineProperty(
+          mounted.document,
+          'execCommand',
+          originalExecCommandDescriptor,
+        );
+      } else {
+        delete (mounted.document as { execCommand?: unknown }).execCommand;
+      }
+      if (originalActiveElementDescriptor) {
+        Object.defineProperty(
+          mounted.document,
+          'activeElement',
+          originalActiveElementDescriptor,
+        );
+      } else {
+        delete (mounted.document as { activeElement?: unknown }).activeElement;
+      }
+      if (originalTextareaSelectDescriptor) {
+        Object.defineProperty(
+          mounted.window.HTMLTextAreaElement.prototype,
+          'select',
+          originalTextareaSelectDescriptor,
+        );
+      } else {
+        delete (
+          mounted.window.HTMLTextAreaElement.prototype as {
+            select?: unknown;
+          }
+        ).select;
+      }
+    }
+  });
+
+  it('blocks horizontal reader touch swipes on code-block wrappers, headers, and language badges', async () => {
+    const dispatchTouchPointer = (
+      el: Element,
+      type: 'pointerdown' | 'pointermove' | 'pointerup',
+      clientX: number,
+      clientY = 200,
+    ) => {
+      const event = Object.assign(
+        new Event(type, { bubbles: true, cancelable: true }),
+        {
+          pointerType: 'touch',
+          isPrimary: true,
+          clientX,
+          clientY,
+        },
+      );
+      el.dispatchEvent(event);
+    };
+
+    const getTriageActions = (fetchMock: ReturnType<typeof vi.fn>) =>
+      fetchMock.mock.calls
+        .filter(([url]) => String(url) === '/api/article-state')
+        .map(([, init]) => {
+          const body =
+            typeof (init as RequestInit | undefined)?.body === 'string'
+              ? (JSON.parse((init as RequestInit).body as string) as {
+                  action?: string;
+                })
+              : null;
+          return body?.action ?? null;
+        })
+        .filter(
+          (action): action is string =>
+            action === 'save' || action === 'hide' || action === 'reject',
+        );
+
+    const assertNoSwipeHint = (target: Element) => {
+      expect(target.textContent).not.toContain('Release to Save');
+      expect(target.textContent).not.toContain('Release to Hide');
+      expect(target.textContent).not.toContain('Release to Dislike & Hide');
+    };
+
+    const mounted = await mountReaderPage({
+      content: [
+        '<p>Regular article prose paragraph.</p>',
+        '<pre><code class="language-go">fmt.Println("hello")</code></pre>',
+      ].join(''),
+    });
+
+    const panel = mounted.target.querySelector('#reader-article-panel')!;
+    const wrapper = panel.querySelector('.reader-code-block');
+    const header = wrapper?.querySelector('.reader-code-header');
+    const languageBadge = header?.querySelector('.reader-code-language');
+    const proseParagraph = panel.querySelector('p');
+
+    expect(wrapper).not.toBeNull();
+    expect(wrapper?.hasAttribute('data-no-reader-swipe')).toBe(true);
+    expect(header).not.toBeNull();
+    expect(languageBadge).not.toBeNull();
+    expect(proseParagraph).not.toBeNull();
+
+    for (const el of [wrapper!, header!, languageBadge!]) {
+      for (const deltaX of [120, -120, -200]) {
+        dispatchTouchPointer(el, 'pointerdown', 240);
+        dispatchTouchPointer(el, 'pointermove', 240 + deltaX);
+        await mounted.flushUi();
+        assertNoSwipeHint(mounted.target);
+        dispatchTouchPointer(el, 'pointerup', 240 + deltaX);
+        await mounted.flushUi();
+      }
+    }
+
+    // Starting on prose and releasing on code header or language badge must not fire triage
+    for (const endTarget of [header!, languageBadge!]) {
+      dispatchTouchPointer(proseParagraph!, 'pointerdown', 240);
+      dispatchTouchPointer(proseParagraph!, 'pointermove', 360);
+      await mounted.flushUi();
+      dispatchTouchPointer(endTarget, 'pointerup', 360);
+      await mounted.flushUi();
+    }
+
+    expect(getTriageActions(mounted.fetchMock)).toEqual([]);
+    await mounted.unmountPage();
   });
 });

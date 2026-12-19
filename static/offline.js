@@ -3639,6 +3639,7 @@
         Boolean(article.hide_on_open || article.hide_reason === HIDE_ON_OPEN) &&
         article.hide_reason !== MANUAL_HIDE &&
         article.hide_reason !== PREFERENCE_MODEL &&
+        article.hide_reason !== FILTER_RULE &&
         article.hide_reason !== REJECTED
       );
     };
@@ -3647,11 +3648,13 @@
       const canAutoHide =
         Boolean(options && options.hideOnOpen) &&
         !article.saved &&
+        !article.hidden &&
         article.cleared_at == null &&
         !article.thumbs_down &&
         !article.rejected &&
         article.hide_reason !== MANUAL_HIDE &&
-        article.hide_reason !== PREFERENCE_MODEL;
+        article.hide_reason !== PREFERENCE_MODEL &&
+        article.hide_reason !== FILTER_RULE;
       article.read = true;
       article.read_at = article.read_at || Date.now();
       article.history_cached = true;
@@ -3670,6 +3673,10 @@
       article.history_cached = false;
       if (
         (article.hide_on_open || article.hide_reason === HIDE_ON_OPEN) &&
+        article.hide_reason !== MANUAL_HIDE &&
+        article.hide_reason !== PREFERENCE_MODEL &&
+        article.hide_reason !== FILTER_RULE &&
+        article.hide_reason !== REJECTED &&
         !article.thumbs_down &&
         !article.rejected &&
         article.cleared_at == null
@@ -9568,6 +9575,7 @@
         article.hide_reason === HIDE_ON_OPEN) &&
       article.hide_reason !== MANUAL_HIDE &&
       article.hide_reason !== PREFERENCE_MODEL &&
+      article.hide_reason !== FILTER_RULE &&
       article.hide_reason !== REJECTED &&
       !isRejected;
 
@@ -11449,7 +11457,8 @@
                       article.hide_reason === HIDE_ON_OPEN,
                     ) &&
                       article.hide_reason !== MANUAL_HIDE &&
-                      article.hide_reason !== PREFERENCE_MODEL))
+                      article.hide_reason !== PREFERENCE_MODEL &&
+                      article.hide_reason !== FILTER_RULE))
                 )) {
                   return false;
                 }
@@ -11540,6 +11549,7 @@
                     article.hide_reason === HIDE_ON_OPEN) &&
                   article.hide_reason !== MANUAL_HIDE &&
                   article.hide_reason !== PREFERENCE_MODEL &&
+                  article.hide_reason !== FILTER_RULE &&
                   article.hide_reason !== REJECTED;
                 const matchesVisibility = showHidden
                   ? isHidden &&

@@ -200,6 +200,7 @@ export function matchesOfflineVisibility(
     (Boolean(article.hide_on_open) || article.hide_reason === 'hide_on_open') &&
     article.hide_reason !== 'manual_hide' &&
     article.hide_reason !== 'preference_model' &&
+    article.hide_reason !== 'filter_rule' &&
     article.hide_reason !== 'rejected';
   if (filter === 'history') {
     return isRead && !isRejected && (!isHidden || isPureHideOnOpen);
@@ -379,6 +380,10 @@ export function applyMutationToArticle(
       const clearOpenHide =
         (article.hide_on_open === true ||
           article.hide_reason === 'hide_on_open') &&
+        article.hide_reason !== 'manual_hide' &&
+        article.hide_reason !== 'preference_model' &&
+        article.hide_reason !== 'filter_rule' &&
+        article.hide_reason !== 'rejected' &&
         !article.thumbs_down &&
         !article.rejected &&
         article.cleared_at == null;

@@ -94,6 +94,16 @@ describe('offline data-envelope synthesis', () => {
     );
     expect(openHidden.explicitly_hidden).toBe(false);
 
+    const filterRuleHidden = buildOfflineArticlePayload(
+      makeCachedArticle({
+        hidden: true,
+        hide_reason: 'filter_rule',
+      }),
+    );
+    expect(filterRuleHidden.explicitly_hidden).toBe(false);
+    expect(filterRuleHidden.hidden).toBe(true);
+    expect(filterRuleHidden.hide_reason).toBe('filter_rule');
+
     const rejected = buildOfflineArticlePayload(
       makeCachedArticle({ hidden: true, thumbs_down: true }),
     );
