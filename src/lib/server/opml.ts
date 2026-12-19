@@ -1775,6 +1775,7 @@ export function importOpml(
         : outline.text
           ? redactUrlCredentials(outline.text)
           : '(missing URL)';
+      let isSelected = !selectedUrlSet;
       try {
         const outcome = ((): OutlineOutcome => {
           const resolved = resolveOpmlOutlineUrl(outline);
@@ -1792,6 +1793,7 @@ export function importOpml(
           if (selectedUrlSet && !selectedUrlSet.has(storedUrl)) {
             return { status: 'skipped' };
           }
+          isSelected = true;
 
           const suspendedDirective = parseOpmlSuspendedReason(
             outline.fmmSuspendedReason,
@@ -2619,7 +2621,7 @@ export function importOpml(
           }
         }
       } catch (err: unknown) {
-        if (selectedUrlSet) {
+        if (!isSelected) {
           continue;
         }
         const rawMessage = err instanceof Error ? err.message : 'Unknown error';

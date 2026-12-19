@@ -6121,6 +6121,37 @@ describe('previewOpml and selective importOpml', () => {
     expect(fullResult.errors[0]).toContain('ftp://invalid.example/rss');
   });
 
+  it('reports errors for selected outlines that throw during selective import', () => {
+    const db = getDb();
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="Selected Fails" type="rss" xmlUrl="https://selected-fails.example/rss.xml"/>
+    <outline text="Unselected Fails" type="rss" xmlUrl="https://unselected-fails.example/rss.xml"/>
+    <outline text="Selected Good" type="rss" xmlUrl="https://selected-good.example/rss.xml"/>
+  </body>
+</opml>`;
+
+    db.exec(`CREATE TRIGGER opml_test_fail_insert BEFORE INSERT ON feeds
+      WHEN NEW.url LIKE 'https://%-fails.example/%'
+      BEGIN SELECT RAISE(ABORT, 'forced insert failure'); END`);
+    try {
+      const result = importOpml(xml, {
+        selectedFeedUrls: [
+          'https://selected-fails.example/rss.xml',
+          'https://selected-good.example/rss.xml',
+        ],
+      });
+
+      expect(result.added).toBe(1);
+      expect(result.errors).toHaveLength(1);
+      expect(result.errors[0]).toContain('selected-fails.example');
+      expect(result.errors[0]).toContain('forced insert failure');
+    } finally {
+      db.exec('DROP TRIGGER opml_test_fail_insert');
+    }
+  });
+
   it('enforces auth, validation, read-only preview, and selective import on /api/opml/preview and /api/opml/import', async () => {
     const db = getDb();
     const sampleXml = `<?xml version="1.0" encoding="UTF-8"?>
