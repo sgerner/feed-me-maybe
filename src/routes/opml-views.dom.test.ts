@@ -704,4 +704,297 @@ describe('OPML structured summary and full error disclosure across /settings and
       expect.objectContaining({ userScope: 'admin' }),
     );
   });
+
+  it('opens OpmlImportPreviewModal on /settings with default selections, Select All/Deselect All, Escape focus restore, and selective confirm', async () => {
+    const dom = installOpmlDom(setupDomTestEnv());
+    cleanupFns.push(() => dom.restore());
+
+    const instance = mount(SettingsPage, {
+      target: dom.target,
+      props: {
+        data: {
+          userId: 'admin',
+          pollInterval: 30,
+          articleOpenMode: 'app',
+          hideOnOpen: false,
+          rankingProvider: 'jev',
+          rankingProviderConfigured: { jev: true, subq: false },
+        } as any,
+        form: null,
+      },
+    });
+    cleanupFns.push(() => unmount(instance));
+    await flushUi();
+
+    const importBtn = Array.from(dom.target.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.replace(/\s+/g, ' ').trim() === 'Import OPML',
+    ) as HTMLButtonElement | undefined;
+    expect(importBtn).toBeDefined();
+    importBtn!.focus();
+    importBtn!.click();
+    await flushUi();
+
+    const opts = mocks.importOpmlWithToasts.mock.calls[0]?.[0] as {
+      onPreview?: (
+        preview: import('#lib/feeds.ts').OpmlPreviewResult,
+        confirm: (urls: ReadonlyArray<string>) => Promise<void>,
+        cancel: () => void,
+        source: { kind: 'file' | 'url'; label: string },
+      ) => void;
+    };
+    expect(opts.onPreview).toBeTypeOf('function');
+
+    const previewData: import('#lib/feeds.ts').OpmlPreviewResult = {
+      new: [
+        {
+          status: 'new',
+          url: 'https://alpha.example/rss',
+          displayUrl: 'https://alpha.example/rss',
+          title: 'Alpha Engineering',
+          category: 'Engineering',
+          duplicateCount: 1,
+        },
+        {
+          status: 'new',
+          url: 'https://beta.example/rss',
+          displayUrl: 'https://beta.example/rss',
+          title: 'Beta Design',
+          category: 'Design',
+          duplicateCount: 0,
+        },
+      ],
+      existing: [
+        {
+          status: 'existing',
+          url: 'https://existing.example/rss',
+          displayUrl: 'https://existing.example/rss',
+          title: 'Existing Daily',
+          category: 'News',
+          duplicateCount: 0,
+          existingFeedId: 'feed-1',
+          existingTitle: 'Existing Daily',
+        },
+      ],
+      invalid: [
+        {
+          status: 'invalid',
+          displayUrl: 'ftp://broken.example/rss',
+          title: 'Broken Feed',
+          category: 'Legacy',
+          reason: 'Feed URL must use http or https',
+        },
+      ],
+      summary: {
+        total: 4,
+        newCount: 2,
+        existingCount: 1,
+        invalidCount: 1,
+        duplicateCount: 1,
+      },
+    };
+
+    const confirmSpy = vi.fn(async (_urls: ReadonlyArray<string>) => undefined);
+    const cancelSpy = vi.fn(() => {
+      importBtn!.focus();
+    });
+
+    opts.onPreview?.(previewData, confirmSpy, cancelSpy, {
+      kind: 'file',
+      label: 'blogroll.opml',
+    });
+    await flushUi();
+
+    const dialog = dom.target.querySelector('[role="dialog"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog?.getAttribute('aria-modal')).toBe('true');
+    const dialogText = dialog?.textContent?.replace(/\s+/g, ' ') ?? '';
+    expect(dialogText).toContain('2 new');
+    expect(dialogText).toContain('1 already subscribed');
+    expect(dialogText).toContain('1 invalid');
+    expect(dialogText).toContain('1 duplicate collapsed');
+    expect(dialogText).toContain('Duplicate in OPML (+1)');
+    expect(dialogText).toContain('Engineering');
+    expect(dialogText).toContain('Feed URL must use http or https');
+
+    const checkboxes = Array.from(
+      dialog!.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'),
+    );
+    expect(checkboxes).toHaveLength(4);
+    // New feeds start checked, existing starts unchecked, invalid is disabled
+    expect(checkboxes[0]?.checked).toBe(true);
+    expect(checkboxes[1]?.checked).toBe(true);
+    expect(checkboxes[2]?.checked).toBe(false);
+    expect(checkboxes[3]?.disabled).toBe(true);
+    expect(checkboxes[3]?.checked).toBe(false);
+
+    const findModalBtn = (label: string) =>
+      Array.from(dialog!.querySelectorAll<HTMLButtonElement>('button')).find(
+        (btn) => btn.textContent?.replace(/\s+/g, ' ').trim() === label,
+      );
+
+    expect(findModalBtn('Import 2 feeds')).toBeDefined();
+
+    // Select all checks existing feed too
+    findModalBtn('Select all')!.click();
+    await flushUi();
+    expect(findModalBtn('Import 3 feeds')).toBeDefined();
+
+    // Deselect all clears selection and disables confirm
+    findModalBtn('Deselect all')!.click();
+    await flushUi();
+    const zeroConfirmBtn = findModalBtn('Import 0 feeds');
+    expect(zeroConfirmBtn).toBeDefined();
+    expect(zeroConfirmBtn?.getAttribute('aria-disabled')).toBe('true');
+
+    // Escape closes modal without confirming and restores focus to trigger
+    dom.document.dispatchEvent(
+      new dom.target.ownerDocument.defaultView!.KeyboardEvent('keydown', {
+        key: 'Escape',
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    await flushUi();
+    expect(dom.target.querySelector('[role="dialog"]')).toBeNull();
+    expect(cancelSpy).toHaveBeenCalledTimes(1);
+    expect(confirmSpy).not.toHaveBeenCalled();
+    expect(dom.document.activeElement).toBe(importBtn);
+
+    // Re-open, uncheck one new feed, and confirm selective import
+    opts.onPreview?.(previewData, confirmSpy, cancelSpy, {
+      kind: 'file',
+      label: 'blogroll.opml',
+    });
+    await flushUi();
+    const reopenedDialog = dom.target.querySelector('[role="dialog"]');
+    const reopenedCheckboxes = Array.from(
+      reopenedDialog!.querySelectorAll<HTMLInputElement>(
+        'input[type="checkbox"]',
+      ),
+    );
+    reopenedCheckboxes[1]!.checked = false;
+    reopenedCheckboxes[1]!.dispatchEvent(
+      new Event('change', { bubbles: true }),
+    );
+    await flushUi();
+
+    const confirmOneBtn = Array.from(
+      reopenedDialog!.querySelectorAll<HTMLButtonElement>('button'),
+    ).find(
+      (btn) => btn.textContent?.replace(/\s+/g, ' ').trim() === 'Import 1 feed',
+    );
+    expect(confirmOneBtn).toBeDefined();
+    confirmOneBtn!.click();
+    await flushUi();
+
+    expect(confirmSpy).toHaveBeenCalledWith(['https://alpha.example/rss']);
+    expect(dom.target.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  it('keeps /onboarding on Step 1 during preview and cancel, advancing only after confirmed import adds or updates feeds', async () => {
+    const dom = installOpmlDom(setupDomTestEnv());
+    cleanupFns.push(() => dom.restore());
+
+    const instance = mount(OnboardingPage, {
+      target: dom.target,
+    });
+    cleanupFns.push(() => unmount(instance));
+    await flushUi();
+
+    const importBtn = Array.from(dom.target.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.replace(/\s+/g, ' ').trim() === 'Import OPML',
+    ) as HTMLButtonElement | undefined;
+    expect(importBtn).toBeDefined();
+    importBtn!.focus();
+    importBtn!.click();
+    await flushUi();
+
+    const pickerOpts = mocks.openOpmlImportPicker.mock.calls[0]?.[0] as {
+      onPreview?: (
+        preview: import('#lib/feeds.ts').OpmlPreviewResult,
+        confirm: (urls: ReadonlyArray<string>) => Promise<void>,
+        cancel: () => void,
+        source: { kind: 'file' | 'url'; label: string },
+      ) => void;
+      onSuccess?: (res: OpmlImportResult) => Promise<void>;
+    };
+    expect(pickerOpts.onPreview).toBeTypeOf('function');
+
+    const previewData: import('#lib/feeds.ts').OpmlPreviewResult = {
+      new: [
+        {
+          status: 'new',
+          url: 'https://starter.example/rss',
+          displayUrl: 'https://starter.example/rss',
+          title: 'Starter Feed',
+          category: 'Tech',
+          duplicateCount: 0,
+        },
+      ],
+      existing: [],
+      invalid: [],
+      summary: {
+        total: 1,
+        newCount: 1,
+        existingCount: 0,
+        invalidCount: 0,
+        duplicateCount: 0,
+      },
+    };
+
+    const cancelSpy = vi.fn(() => {
+      importBtn!.focus();
+    });
+    const confirmSpy = vi.fn(async (_urls: ReadonlyArray<string>) => {
+      await pickerOpts.onSuccess?.({
+        imported: 1,
+        added: 1,
+        updated: 0,
+        unchanged: 0,
+        errors: [],
+      });
+    });
+
+    // Opening preview stays on Step 1
+    pickerOpts.onPreview?.(previewData, confirmSpy, cancelSpy, {
+      kind: 'file',
+      label: 'starter.opml',
+    });
+    await flushUi();
+    expect(dom.target.textContent).toContain('Step 1 of 2');
+    expect(dom.target.querySelector('[role="dialog"]')).not.toBeNull();
+
+    // Canceling closes modal, stays on Step 1, restores focus, and writes nothing
+    const cancelBtn = Array.from(
+      dom.target
+        .querySelector('[role="dialog"]')!
+        .querySelectorAll<HTMLButtonElement>('button'),
+    ).find((btn) => btn.textContent?.replace(/\s+/g, ' ').trim() === 'Cancel');
+    cancelBtn!.click();
+    await flushUi();
+    expect(dom.target.querySelector('[role="dialog"]')).toBeNull();
+    expect(dom.target.textContent).toContain('Step 1 of 2');
+    expect(confirmSpy).not.toHaveBeenCalled();
+    expect(dom.document.activeElement).toBe(importBtn);
+
+    // Re-opening and confirming advances to Step 2
+    pickerOpts.onPreview?.(previewData, confirmSpy, cancelSpy, {
+      kind: 'file',
+      label: 'starter.opml',
+    });
+    await flushUi();
+    const confirmBtn = Array.from(
+      dom.target
+        .querySelector('[role="dialog"]')!
+        .querySelectorAll<HTMLButtonElement>('button'),
+    ).find(
+      (btn) => btn.textContent?.replace(/\s+/g, ' ').trim() === 'Import 1 feed',
+    );
+    confirmBtn!.click();
+    await flushUi();
+
+    expect(confirmSpy).toHaveBeenCalledWith(['https://starter.example/rss']);
+    expect(dom.target.querySelector('[role="dialog"]')).toBeNull();
+    expect(dom.target.textContent).toContain('Step 2 of 2');
+  });
 });

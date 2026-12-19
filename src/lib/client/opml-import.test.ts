@@ -291,4 +291,110 @@ describe('createOpmlImportController', () => {
       headingEl,
     ]);
   });
+
+  it('wires preview state for confirm and cancel when setPreview is configured', async () => {
+    let previewState: import('./opml-import.ts').OpmlImportPreviewState | null =
+      null;
+    let previewBusy = false;
+    let busy = false;
+    let result: OpmlImportResult | null = null;
+    let error = '';
+    let errorsOpen = false;
+    let remoteUrl = 'https://blogroll.example/feeds.opml';
+
+    const controller = createOpmlImportController({
+      getUserScope: () => 'reader-1',
+      isBusy: () => busy,
+      setBusy: (next) => {
+        busy = next;
+      },
+      setResult: (next) => {
+        result = next;
+      },
+      setError: (next) => {
+        error = next;
+      },
+      setErrorsOpen: (next) => {
+        errorsOpen = next;
+      },
+      getErrorsDetailsEl: () => null,
+      getRemoteUrl: () => remoteUrl,
+      setRemoteUrl: (next) => {
+        remoteUrl = next;
+      },
+      getFileTriggerEl: () => createMockElement('button'),
+      getRemoteInputEl: () => createMockElement('input'),
+      getRemoteSubmitEl: () => createMockElement('button'),
+      setPreview: (next) => {
+        previewState = next;
+      },
+      setPreviewBusy: (next) => {
+        previewBusy = next;
+      },
+    });
+
+    await controller.importRemoteUrl({
+      preventDefault: vi.fn(),
+    } as unknown as SubmitEvent);
+
+    const options = feedsMocks.importOpmlUrlWithToasts.mock
+      .calls[0]?.[1] as OpmlToastImportOptions;
+    expect(options.onPreview).toBeTypeOf('function');
+
+    const samplePreview = {
+      new: [
+        {
+          status: 'new' as const,
+          url: 'https://one.example/rss',
+          displayUrl: 'https://one.example/rss',
+          title: 'One',
+          category: 'Tech',
+          duplicateCount: 0,
+        },
+      ],
+      existing: [],
+      invalid: [],
+      summary: {
+        total: 1,
+        newCount: 1,
+        existingCount: 0,
+        invalidCount: 0,
+        duplicateCount: 0,
+      },
+    };
+
+    const confirmSpy = vi.fn(async (_urls: ReadonlyArray<string>) => {
+      expect(previewBusy).toBe(true);
+    });
+    const cancelSpy = vi.fn();
+
+    await options.onPreview?.(samplePreview, confirmSpy, cancelSpy, {
+      kind: 'url',
+      label: 'https://blogroll.example/feeds.opml',
+    });
+    expect(previewState).not.toBeNull();
+    expect(previewState!.sourceLabel).toBe(
+      'https://blogroll.example/feeds.opml',
+    );
+
+    // Cancel clears preview and delegates to cancelSpy without committing
+    previewState!.cancel();
+    expect(previewState).toBeNull();
+    expect(previewBusy).toBe(false);
+    expect(cancelSpy).toHaveBeenCalledTimes(1);
+    expect(confirmSpy).not.toHaveBeenCalled();
+
+    // Confirm sets busy while committing and clears preview when finished
+    await options.onPreview?.(samplePreview, confirmSpy, cancelSpy, {
+      kind: 'url',
+      label: 'https://blogroll.example/feeds.opml',
+    });
+    await previewState!.confirm(['https://one.example/rss']);
+    expect(confirmSpy).toHaveBeenCalledWith(['https://one.example/rss']);
+    expect(previewState).toBeNull();
+    expect(previewBusy).toBe(false);
+    expect(result).toBeNull();
+    expect(error).toBe('');
+    expect(errorsOpen).toBe(false);
+  });
 });

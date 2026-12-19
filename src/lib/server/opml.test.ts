@@ -4,12 +4,15 @@ vi.mock('./poller', () => ({ wakePoller: vi.fn() }));
 import {
   exportOpml,
   parseOpml,
+  previewOpml,
   importOpml,
   OpmlValidationError,
   parseMinifluxRemoveSelector,
   redactUrlCredentials,
   sanitizeOpmlTitle,
 } from './opml';
+import { POST as opmlPreviewPost } from '../../routes/api/opml/preview/+server';
+import { POST as opmlImportPost } from '../../routes/api/opml/import/+server';
 import { getDb } from './db';
 import { createTestDb, type TestDbHandle } from './db/test-db';
 import { wakePoller } from './poller';
@@ -5914,5 +5917,336 @@ describe('parseOpml', () => {
     expect(queuedClean?.scheduled_at).toBeGreaterThanOrEqual(now);
     expect(queuedClean?.scheduled_at).toBeLessThan(now + 10_000);
     expect(queuedClean?.result).toBe('{}');
+  });
+});
+
+describe('previewOpml and selective importOpml', () => {
+  it('classifies new, existing (url, redirect, reddit), and invalid outlines, deduplicates normalized URLs, redacts credentials, and performs zero DB writes or poller wakeups', () => {
+    const db = getDb();
+    const now = Date.now();
+    const wakeMock = vi.mocked(wakePoller);
+    wakeMock.mockClear();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, category, source_type, source_metadata, enabled, redirected_from_url, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
+    ).run(
+      'preview-existing-direct',
+      'https://direct-existing.example/feed.xml',
+      'Direct Existing Feed',
+      'Tech',
+      'rss',
+      '{}',
+      null,
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, category, source_type, source_metadata, enabled, redirected_from_url, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
+    ).run(
+      'preview-existing-redirect',
+      'https://canonical-redirect.example/rss',
+      'Redirected Existing Feed',
+      'News',
+      'rss',
+      '{}',
+      'https://legacy-redirect.example/rss',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, category, source_type, source_metadata, enabled, redirected_from_url, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
+    ).run(
+      'preview-existing-reddit',
+      'https://www.reddit.com/r/sveltejs/.rss',
+      'r/sveltejs',
+      'Community',
+      'reddit',
+      JSON.stringify({ kind: 'subreddit', subreddit: 'sveltejs' }),
+      null,
+      now,
+      now,
+    );
+
+    const feedCountBefore = (
+      db.prepare('SELECT COUNT(*) AS count FROM feeds').get() as {
+        count: number;
+      }
+    ).count;
+
+    const authUser = 'readerUser';
+    const authPass = 'secretToken123';
+    const credNewUrl = [
+      'https://',
+      authUser,
+      ':',
+      authPass,
+      '@private-blog.example/rss.xml',
+    ].join('');
+    const credInvalidUrl = [
+      'ftp://',
+      authUser,
+      ':',
+      authPass,
+      '@legacy.example/feed.xml',
+    ].join('');
+
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="Engineering">
+      <outline text="Fresh Blog" type="rss" xmlUrl="https://fresh-blog.example/feed.xml"/>
+      <outline text="Fresh Blog Duplicate" type="rss" xmlUrl="HTTPS://FRESH-BLOG.EXAMPLE/feed.xml"/>
+      <outline text="Private Feed" type="rss" xmlUrl="${credNewUrl}"/>
+      <outline text="Direct Existing" type="rss" xmlUrl="https://direct-existing.example/feed.xml"/>
+      <outline text="Legacy Redirect" type="rss" xmlUrl="https://legacy-redirect.example/rss"/>
+      <outline text="Svelte Subreddit" type="rss" xmlUrl="https://old.reddit.com/r/sveltejs"/>
+      <outline text="Broken Scheme" type="rss" xmlUrl="${credInvalidUrl}"/>
+      <outline text="Private Network" type="rss" xmlUrl="http://127.0.0.1/internal.xml"/>
+    </outline>
+  </body>
+</opml>`;
+
+    const preview = previewOpml(xml);
+
+    // Strictly read-only: no DB writes and no poller wakeup
+    const feedCountAfter = (
+      db.prepare('SELECT COUNT(*) AS count FROM feeds').get() as {
+        count: number;
+      }
+    ).count;
+    expect(feedCountAfter).toBe(feedCountBefore);
+    expect(wakeMock).not.toHaveBeenCalled();
+
+    // Summary counts
+    expect(preview.summary).toEqual({
+      total: 7,
+      newCount: 2,
+      existingCount: 3,
+      invalidCount: 2,
+      duplicateCount: 1,
+    });
+
+    // New entries: deduplicated with duplicateCount and credentials redacted
+    expect(preview.new).toEqual([
+      {
+        status: 'new',
+        url: 'https://fresh-blog.example/feed.xml',
+        displayUrl: 'https://fresh-blog.example/feed.xml',
+        title: 'Fresh Blog',
+        category: 'Engineering',
+        duplicateCount: 1,
+      },
+      {
+        status: 'new',
+        url: 'https://private-blog.example/rss.xml',
+        displayUrl: 'https://private-blog.example/rss.xml',
+        title: 'Private Feed',
+        category: 'Engineering',
+        duplicateCount: 0,
+      },
+    ]);
+
+    // Existing entries matched by direct url, redirected_from_url, and normalized Reddit URL
+    expect(preview.existing.map((entry) => entry.existingFeedId)).toEqual([
+      'preview-existing-direct',
+      'preview-existing-redirect',
+      'preview-existing-reddit',
+    ]);
+
+    // Invalid entries include redacted displayUrl and reason without leaking credentials
+    expect(preview.invalid).toHaveLength(2);
+    const serialized = JSON.stringify(preview);
+    expect(serialized).not.toContain(authPass);
+    expect(serialized).not.toContain(authUser);
+    expect(preview.invalid[0]?.reason).toMatch(/http or https/i);
+    expect(preview.invalid[1]?.reason).toBeTruthy();
+  });
+
+  it('imports only matching normalized URLs when selectedFeedUrls is provided and preserves full import when omitted', () => {
+    const db = getDb();
+    const wakeMock = vi.mocked(wakePoller);
+    wakeMock.mockClear();
+
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="Blogroll">
+      <outline text="Pick One" type="rss" xmlUrl="https://pick-one.example/rss.xml"/>
+      <outline text="Skip Two" type="rss" xmlUrl="https://skip-two.example/rss.xml"/>
+      <outline text="Pick Reddit" type="rss" xmlUrl="https://old.reddit.com/r/typescript"/>
+      <outline text="Invalid Outline" type="rss" xmlUrl="ftp://invalid.example/rss"/>
+    </outline>
+  </body>
+</opml>`;
+
+    // Empty selection writes nothing and does not wake poller
+    const emptyResult = importOpml(xml, { selectedFeedUrls: [] });
+    expect(emptyResult.added).toBe(0);
+    expect(emptyResult.updated).toBe(0);
+    expect(emptyResult.errors).toEqual([]);
+    expect(wakeMock).not.toHaveBeenCalled();
+
+    // Selective import subscribes only to matching normalized URLs and skips unselected invalid outlines
+    const selectiveResult = importOpml(xml, {
+      selectedFeedUrls: [
+        'https://pick-one.example/rss.xml',
+        'https://www.reddit.com/r/typescript/.rss',
+      ],
+    });
+    expect(selectiveResult.added).toBe(2);
+    expect(selectiveResult.updated).toBe(0);
+    expect(selectiveResult.errors).toEqual([]);
+    expect(wakeMock).toHaveBeenCalledTimes(1);
+
+    const hasPickOne = db
+      .prepare('SELECT id FROM feeds WHERE url = ?')
+      .get('https://pick-one.example/rss.xml');
+    const hasSkipTwo = db
+      .prepare('SELECT id FROM feeds WHERE url = ?')
+      .get('https://skip-two.example/rss.xml');
+    const hasReddit = db
+      .prepare("SELECT id, url FROM feeds WHERE url LIKE '%/r/typescript%'")
+      .get() as { id: string; url: string } | undefined;
+    expect(hasPickOne).toBeTruthy();
+    expect(hasSkipTwo).toBeUndefined();
+    expect(hasReddit).toBeTruthy();
+
+    // Full import without selectedFeedUrls preserves existing behavior (imports remaining valid + reports invalid error)
+    const fullResult = importOpml(xml);
+    expect(fullResult.added).toBe(1);
+    expect(fullResult.errors).toHaveLength(1);
+    expect(fullResult.errors[0]).toContain('ftp://invalid.example/rss');
+  });
+
+  it('reports errors for selected outlines that throw during selective import', () => {
+    const db = getDb();
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="Selected Fails" type="rss" xmlUrl="https://selected-fails.example/rss.xml"/>
+    <outline text="Unselected Fails" type="rss" xmlUrl="https://unselected-fails.example/rss.xml"/>
+    <outline text="Selected Good" type="rss" xmlUrl="https://selected-good.example/rss.xml"/>
+  </body>
+</opml>`;
+
+    db.exec(`CREATE TRIGGER opml_test_fail_insert BEFORE INSERT ON feeds
+      WHEN NEW.url LIKE 'https://%-fails.example/%'
+      BEGIN SELECT RAISE(ABORT, 'forced insert failure'); END`);
+    try {
+      const result = importOpml(xml, {
+        selectedFeedUrls: [
+          'https://selected-fails.example/rss.xml',
+          'https://selected-good.example/rss.xml',
+        ],
+      });
+
+      expect(result.added).toBe(1);
+      expect(result.errors).toHaveLength(1);
+      expect(result.errors[0]).toContain('selected-fails.example');
+      expect(result.errors[0]).toContain('forced insert failure');
+    } finally {
+      db.exec('DROP TRIGGER opml_test_fail_insert');
+    }
+  });
+
+  it('enforces auth, validation, read-only preview, and selective import on /api/opml/preview and /api/opml/import', async () => {
+    const db = getDb();
+    const sampleXml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="API Pick A" type="rss" xmlUrl="https://api-pick-a.example/rss"/>
+    <outline text="API Pick B" type="rss" xmlUrl="https://api-pick-b.example/rss"/>
+  </body>
+</opml>`;
+
+    const makeReq = (body: unknown) =>
+      new Request('http://localhost/api/opml/preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+
+    // 401 unauthenticated
+    const unauthRes = await opmlPreviewPost({
+      request: makeReq({ opml: sampleXml }),
+      locals: { sessionId: null },
+    } as never);
+    expect(unauthRes.status).toBe(401);
+
+    // 400 invalid OPML
+    const badOpmlRes = await opmlPreviewPost({
+      request: makeReq({ opml: '<html><body>Not OPML</body></html>' }),
+      locals: { sessionId: 'session-1' },
+    } as never);
+    expect(badOpmlRes.status).toBe(400);
+
+    // 400 unsafe remote URL
+    const unsafeUrlRes = await opmlPreviewPost({
+      request: makeReq({ url: 'http://127.0.0.1/private.opml' }),
+      locals: { sessionId: 'session-1' },
+    } as never);
+    expect(unsafeUrlRes.status).toBe(400);
+
+    // 200 valid preview without DB writes
+    const countBefore = (
+      db.prepare('SELECT COUNT(*) AS count FROM feeds').get() as {
+        count: number;
+      }
+    ).count;
+    const previewRes = await opmlPreviewPost({
+      request: makeReq({ opml: sampleXml }),
+      locals: { sessionId: 'session-1' },
+    } as never);
+    expect(previewRes.status).toBe(200);
+    const previewPayload = (await previewRes.json()) as {
+      new: Array<{ url: string }>;
+      summary: { newCount: number };
+    };
+    expect(previewPayload.summary.newCount).toBe(2);
+    expect(previewPayload.new.map((entry) => entry.url)).toEqual([
+      'https://api-pick-a.example/rss',
+      'https://api-pick-b.example/rss',
+    ]);
+    const countAfterPreview = (
+      db.prepare('SELECT COUNT(*) AS count FROM feeds').get() as {
+        count: number;
+      }
+    ).count;
+    expect(countAfterPreview).toBe(countBefore);
+
+    // 400 on invalid selectedFeedUrls in /api/opml/import
+    const badSelectRes = await opmlImportPost({
+      request: makeReq({
+        opml: sampleXml,
+        selectedFeedUrls: 'https://api-pick-a.example/rss',
+      }),
+      locals: { sessionId: 'session-1' },
+    } as never);
+    expect(badSelectRes.status).toBe(400);
+
+    // 200 selective import via /api/opml/import
+    const selectiveRes = await opmlImportPost({
+      request: makeReq({
+        opml: sampleXml,
+        selectedFeedUrls: ['https://api-pick-a.example/rss'],
+      }),
+      locals: { sessionId: 'session-1' },
+    } as never);
+    expect(selectiveRes.status).toBe(200);
+    const importPayload = (await selectiveRes.json()) as { added: number };
+    expect(importPayload.added).toBe(1);
+    expect(
+      db
+        .prepare('SELECT id FROM feeds WHERE url = ?')
+        .get('https://api-pick-a.example/rss'),
+    ).toBeTruthy();
+    expect(
+      db
+        .prepare('SELECT id FROM feeds WHERE url = ?')
+        .get('https://api-pick-b.example/rss'),
+    ).toBeUndefined();
   });
 });

@@ -5,7 +5,10 @@
   import { refreshAll } from '$app/navigation';
   import { normalizeCategory, normalizeCategoryKey } from '#lib/category.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
-  import { createOpmlImportController } from '#lib/client/opml-import.ts';
+  import {
+    createOpmlImportController,
+    type OpmlImportPreviewState,
+  } from '#lib/client/opml-import.ts';
   import {
     clearSessionExpired,
     markSessionExpired,
@@ -18,6 +21,7 @@
   } from '#lib/share-target.ts';
   import FeedConfirmDialog from '#lib/components/FeedConfirmDialog.svelte';
   import FeedIcon from '#lib/components/FeedIcon.svelte';
+  import OpmlImportPreviewModal from '#lib/components/OpmlImportPreviewModal.svelte';
   import OpmlImportSummary from '#lib/components/OpmlImportSummary.svelte';
   import SpinnerButton from '#lib/components/SpinnerButton.svelte';
   import { isConfigSuspendedReason } from '#lib/redirect-banner.ts';
@@ -1983,6 +1987,9 @@
     }
   }
 
+  let opmlPreview = $state<OpmlImportPreviewState | null>(null);
+  let opmlPreviewBusy = $state(false);
+
   const opmlImport = createOpmlImportController({
     getUserScope: () => offlineScope,
     isBusy: () => importingOpml,
@@ -2006,6 +2013,12 @@
     getFileTriggerEl: () => importOpmlButtonEl,
     getRemoteInputEl: () => remoteOpmlInputEl,
     getRemoteSubmitEl: () => remoteOpmlSubmitEl,
+    setPreview: (state) => {
+      opmlPreview = state;
+    },
+    setPreviewBusy: (busy) => {
+      opmlPreviewBusy = busy;
+    },
     fallbackFocus: [() => searchInputEl, () => feedsHeadingEl],
   });
 
@@ -3368,4 +3381,17 @@
       {/each}
     </div>
   {/if}
+
+  <OpmlImportPreviewModal
+    open={opmlPreview !== null}
+    preview={opmlPreview?.preview ?? null}
+    busy={opmlPreviewBusy}
+    sourceLabel={opmlPreview?.sourceLabel ?? ''}
+    onConfirm={async (selectedFeedUrls) => {
+      await opmlPreview?.confirm(selectedFeedUrls);
+    }}
+    onCancel={() => {
+      opmlPreview?.cancel();
+    }}
+  />
 </div>

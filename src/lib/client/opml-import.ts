@@ -4,6 +4,10 @@ import {
   importOpmlUrlWithToasts,
   importOpmlWithToasts,
   type OpmlImportResult,
+  type OpmlImportSource,
+  type OpmlPreviewCancel,
+  type OpmlPreviewConfirm,
+  type OpmlPreviewResult,
   type OpmlToastImportOptions,
 } from '#lib/feeds.ts';
 import {
@@ -14,6 +18,13 @@ import {
 } from '#lib/utils/focus.ts';
 
 type OpmlDismissRestoreTarget = 'file' | 'url';
+
+export type OpmlImportPreviewState = {
+  preview: OpmlPreviewResult;
+  sourceLabel: string;
+  confirm: (selectedFeedUrls: ReadonlyArray<string>) => Promise<void>;
+  cancel: () => void;
+};
 
 export type OpmlImportControllerConfig = {
   getUserScope: () => string;
@@ -28,6 +39,8 @@ export type OpmlImportControllerConfig = {
   getFileTriggerEl: () => HTMLElement | null;
   getRemoteInputEl: () => HTMLElement | null;
   getRemoteSubmitEl: () => HTMLElement | null;
+  setPreview?: (state: OpmlImportPreviewState | null) => void;
+  setPreviewBusy?: (busy: boolean) => void;
   fallbackFocus?: ReadonlyArray<FocusTargetResolver>;
   onRevealSummary?: () => void;
   refresh?: () => Promise<void>;
@@ -67,6 +80,34 @@ export function createOpmlImportController(
       clearUrlOnCleanSuccess = false,
       fallbackFocus = baseFallbackFocus,
     } = options;
+    const onPreview = config.setPreview
+      ? (
+          preview: OpmlPreviewResult,
+          confirmImport: OpmlPreviewConfirm,
+          cancelImport: OpmlPreviewCancel,
+          source: OpmlImportSource,
+        ) => {
+          config.setPreview?.({
+            preview,
+            sourceLabel: source.label,
+            confirm: async (selectedFeedUrls) => {
+              config.setPreviewBusy?.(true);
+              try {
+                await confirmImport(selectedFeedUrls);
+              } finally {
+                config.setPreviewBusy?.(false);
+                config.setPreview?.(null);
+              }
+            },
+            cancel: () => {
+              config.setPreviewBusy?.(false);
+              config.setPreview?.(null);
+              cancelImport();
+            },
+          });
+        }
+      : undefined;
+
     return {
       userScope: config.getUserScope(),
       isBusy: config.isBusy,
@@ -76,11 +117,16 @@ export function createOpmlImportController(
         config.setError('');
         config.setErrorsOpen(false);
       },
+      ...(onPreview ? { onPreview } : {}),
       onError: (message: string) => {
+        config.setPreviewBusy?.(false);
+        config.setPreview?.(null);
         config.onRevealSummary?.();
         config.setError(message);
       },
       onResult: (result: OpmlImportResult) => {
+        config.setPreviewBusy?.(false);
+        config.setPreview?.(null);
         config.onRevealSummary?.();
         config.setResult(result);
         config.setErrorsOpen(
