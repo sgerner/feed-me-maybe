@@ -496,4 +496,47 @@ describe('POST /api/articles/mark-read and markArticlesReadByScope', () => {
       /idx_articles_(search_counts|effective_publication)/,
     );
   });
+
+  it('global mark-all-read skips hide_globally feeds, while a feed-scoped mark-all-read includes them', () => {
+    const now = Date.now();
+    getDb()
+      .prepare("UPDATE feeds SET hide_globally = 1 WHERE id = 'feed-news'")
+      .run();
+    insertArticle({
+      id: 'tech-1',
+      feedId: 'feed-tech',
+      fetchedAt: now - 1_000,
+    });
+    insertArticle({
+      id: 'tech-2',
+      feedId: 'feed-tech',
+      fetchedAt: now - 2_000,
+    });
+    insertArticle({
+      id: 'news-1',
+      feedId: 'feed-news',
+      fetchedAt: now - 1_000,
+    });
+    insertArticle({
+      id: 'news-2',
+      feedId: 'feed-news',
+      fetchedAt: now - 2_000,
+    });
+
+    const globalResult = markArticlesReadByScope({});
+    expect(globalResult.markedCount).toBe(2);
+    expect([...globalResult.affectedArticleIds].sort()).toEqual([
+      'tech-1',
+      'tech-2',
+    ]);
+    expect(getArticleState('tech-1')?.read).toBe(true);
+    expect(getArticleState('tech-2')?.read).toBe(true);
+    expect(getArticleState('news-1')?.read).toBe(false);
+    expect(getArticleState('news-2')?.read).toBe(false);
+
+    const feedResult = markArticlesReadByScope({ feedId: 'feed-news' });
+    expect(feedResult.markedCount).toBe(2);
+    expect(getArticleState('news-1')?.read).toBe(true);
+    expect(getArticleState('news-2')?.read).toBe(true);
+  });
 });
