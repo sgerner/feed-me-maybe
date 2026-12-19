@@ -77,6 +77,10 @@
         key: 'Shift + J',
         description: 'Mark unread articles below focused article as read',
       },
+      {
+        key: 'Shift + A',
+        description: 'Mark all unread articles in view as read',
+      },
       { key: 'l', description: 'Like or boost focused article' },
       { key: 'x', description: 'Dislike and hide focused article' },
       { key: 'Enter', description: 'Open article (when focused)' },

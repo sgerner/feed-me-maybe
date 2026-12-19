@@ -6,7 +6,13 @@
   import ArticleList from '#lib/components/ArticleList.svelte';
   import ArticleSortPills from '#lib/components/ArticleSortPills.svelte';
   import StreamHeader from '#lib/components/StreamHeader.svelte';
-  import FeedToolbar from '#lib/components/FeedToolbar.svelte';
+  import FeedToolbar, {
+    type FeedToolbarMarkAllReadConfig,
+  } from '#lib/components/FeedToolbar.svelte';
+  import {
+    applyTriageActionToArticle,
+    type ScopedMarkReadResponse,
+  } from '#lib/client/triage.ts';
   import type { ArticleSort } from '#lib/constants/article-sort.ts';
   import {
     evaluateCategorySortSnapshot,
@@ -31,6 +37,8 @@
     title: string;
     feed_open_mode?: string | null;
     feed_category?: string | null;
+    read?: boolean | null;
+    read_at?: number | null;
   };
 
   let {
@@ -65,6 +73,8 @@
     untrack(() => pageData.sort || defaultArticleSort),
   );
   let syncing = $state(false);
+  let toolbarRef = $state<{ triggerMarkAllRead: () => void } | null>(null);
+  let lastMarkReadArticles: Article[] = [];
   const isPageFallback = $derived(hasSyntheticOfflineFallback(pageData));
   const hasLiveSnapshot = $derived(activeSnapshotAt > 0);
   const currentSort = $derived<ArticleSort>(activeSort);
@@ -183,6 +193,41 @@
       refresh: refreshAll,
     });
   }
+
+  function handleScopedMarkReadApplied(result: ScopedMarkReadResponse): void {
+    const affected = new Set(
+      result.loadedAffectedArticleIds?.length
+        ? result.loadedAffectedArticleIds
+        : result.affectedArticleIds,
+    );
+    lastMarkReadArticles = articles;
+    articles = articles.map((item) =>
+      affected.has(item.id) ? applyTriageActionToArticle(item, 'read') : item,
+    );
+  }
+
+  function handleScopedMarkReadUndo(restoredArticleIds: string[]): void {
+    const restored = new Set(restoredArticleIds);
+    const previousById = new Map(
+      lastMarkReadArticles.map((item) => [item.id, item]),
+    );
+    articles = articles.map((item) => {
+      if (!restored.has(item.id)) return item;
+      return (
+        previousById.get(item.id) ?? applyTriageActionToArticle(item, 'unread')
+      );
+    });
+    void refreshAll().catch(() => {});
+  }
+
+  const markAllReadConfig = $derived<FeedToolbarMarkAllReadConfig>({
+    category: activeCategory || undefined,
+    scopeLabel: activeCategory ? `“${activeCategory}”` : 'all feeds',
+    snapshotAt: hasLiveSnapshot ? activeSnapshotAt : pageData.snapshotAt,
+    getLoadedArticleIds: () => articles.map((item) => item.id),
+    onApplied: handleScopedMarkReadApplied,
+    onUndo: handleScopedMarkReadUndo,
+  });
 </script>
 
 <svelte:head>
@@ -196,7 +241,7 @@
     srOnly={!activeCategory}
     showQuickJump={false}
   />
-  <FeedToolbar>
+  <FeedToolbar bind:this={toolbarRef} markAllRead={markAllReadConfig}>
     {#if activeCategory}
       <div
         class="feed-sort-tabs"
@@ -264,6 +309,7 @@
       isOfflineFallback={isPageFallback && !hasLiveSnapshot}
       liveUpdates
       {loadMoreSearchParams}
+      onMarkAllRead={() => toolbarRef?.triggerMarkAllRead()}
     />
   {/key}
 </PullToRefresh>

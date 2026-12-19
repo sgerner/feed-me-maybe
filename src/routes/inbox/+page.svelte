@@ -6,7 +6,13 @@
   import ArticleList from '#lib/components/ArticleList.svelte';
   import ArticleSortPills from '#lib/components/ArticleSortPills.svelte';
   import StreamHeader from '#lib/components/StreamHeader.svelte';
-  import FeedToolbar from '#lib/components/FeedToolbar.svelte';
+  import FeedToolbar, {
+    type FeedToolbarMarkAllReadConfig,
+  } from '#lib/components/FeedToolbar.svelte';
+  import {
+    applyTriageActionToArticle,
+    type ScopedMarkReadResponse,
+  } from '#lib/client/triage.ts';
   import { normalizeCategory } from '#lib/category.ts';
   import {
     evaluateCategorySortSnapshot,
@@ -79,6 +85,9 @@
     untrack(() => data.sort || defaultArticleSort),
   );
   let syncing = $state(false);
+  let toolbarRef = $state<{ triggerMarkAllRead: () => void } | null>(null);
+  let lastRemovedMarkReadEntries: Array<{ article: Article; index: number }> =
+    [];
   const isPageFallback = $derived(hasSyntheticOfflineFallback(data));
   const isFallbackLayout = $derived(
     hasSyntheticOfflineFallback(pageStore.data),
@@ -288,6 +297,68 @@
       refresh: refreshAll,
     });
   }
+
+  function handleScopedMarkReadApplied(result: ScopedMarkReadResponse): void {
+    const affected = new Set(
+      result.loadedAffectedArticleIds?.length
+        ? result.loadedAffectedArticleIds
+        : result.affectedArticleIds,
+    );
+    const removed: Array<{ article: Article; index: number }> = [];
+    const remaining: Article[] = [];
+    for (let idx = 0; idx < articles.length; idx += 1) {
+      const item = articles[idx];
+      if (affected.has(item.id)) {
+        removed.push({ article: item, index: idx });
+      } else {
+        remaining.push(item);
+      }
+    }
+    lastRemovedMarkReadEntries = removed;
+    articles = remaining;
+    if (removed.length > 0) {
+      applySnapshotCountDelta(-removed.length);
+    }
+    if (remaining.length === 0) {
+      void refreshAll().catch(() => {});
+    }
+  }
+
+  function handleScopedMarkReadUndo(restoredArticleIds: string[]): void {
+    const restored = new Set(restoredArticleIds);
+    const next = [...articles];
+    const entriesToRestore = lastRemovedMarkReadEntries
+      .filter((entry) => restored.has(entry.article.id))
+      .sort((a, b) => a.index - b.index);
+    for (const entry of entriesToRestore) {
+      const existingIdx = next.findIndex(
+        (item) => item.id === entry.article.id,
+      );
+      if (existingIdx >= 0) {
+        next[existingIdx] = applyTriageActionToArticle(entry.article, 'unread');
+      } else {
+        next.splice(
+          Math.min(entry.index, next.length),
+          0,
+          applyTriageActionToArticle(entry.article, 'unread'),
+        );
+      }
+    }
+    if (entriesToRestore.length > 0) {
+      articles = next;
+      applySnapshotCountDelta(entriesToRestore.length);
+    }
+    void refreshAll().catch(() => {});
+  }
+
+  const markAllReadConfig = $derived<FeedToolbarMarkAllReadConfig>({
+    category: activeCategory || undefined,
+    scopeLabel: activeCategory ? `“${activeCategory}”` : 'all feeds',
+    snapshotAt: hasLiveUnreadSnapshot ? unreadSnapshotAt : data.snapshotAt,
+    getLoadedArticleIds: () => articles.map((item) => item.id),
+    onApplied: handleScopedMarkReadApplied,
+    onUndo: handleScopedMarkReadUndo,
+  });
 </script>
 
 <svelte:head>
@@ -300,7 +371,7 @@
     title={activeCategory ? activeCategory : 'Unread'}
     showQuickJump={false}
   />
-  <FeedToolbar>
+  <FeedToolbar bind:this={toolbarRef} markAllRead={markAllReadConfig}>
     {#if activeCategory}
       <div
         class="feed-sort-tabs"
@@ -369,6 +440,7 @@
       onLiveArticleVisibilityChanged={updateLiveUnreadVisibility}
       onSnapshotCountDelta={applySnapshotCountDelta}
       {loadMoreSearchParams}
+      onMarkAllRead={() => toolbarRef?.triggerMarkAllRead()}
       emptyTitle={totalFeedsCount === 0
         ? 'No feeds yet'
         : inboxPausedEmpty

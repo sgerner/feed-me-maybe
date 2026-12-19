@@ -1,0 +1,499 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { getDb } from '#lib/server/db/index.ts';
+import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
+import {
+  applyArticleState,
+  getArticleState,
+  getUnreadCounts,
+  markArticlesReadByScope,
+} from '#lib/server/article-state.ts';
+import { POST as markReadPost } from './+server.ts';
+import { POST as undoPost } from '../../article-state/undo/+server.ts';
+
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+
+function makePostRequest(
+  body: unknown,
+  headers: Record<string, string> = {},
+): Request {
+  return new Request('http://localhost/api/articles/mark-read', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...headers,
+    },
+    body: JSON.stringify(body),
+  });
+}
+
+function callMarkRead(request: Request, locals: { sessionId: string | null }) {
+  return markReadPost({
+    request,
+    locals,
+  } as unknown as Parameters<typeof markReadPost>[0]);
+}
+
+function callUndo(request: Request, locals: { sessionId: string | null }) {
+  return undoPost({
+    request,
+    locals,
+  } as unknown as Parameters<typeof undoPost>[0]);
+}
+
+describe('POST /api/articles/mark-read and markArticlesReadByScope', () => {
+  let testDb: TestDbHandle;
+
+  beforeAll(() => {
+    testDb = createTestDb('feed-me-maybe-mark-read-api-');
+  });
+
+  beforeEach(() => {
+    testDb.reset();
+    const db = getDb();
+    const now = Date.now();
+    db.prepare(
+      `
+      INSERT INTO feeds (id, url, title, category, enabled, created_at, updated_at)
+      VALUES
+        ('feed-tech', 'https://tech.example.com/rss.xml', 'Tech Feed', 'Tech', 1, ?, ?),
+        ('feed-news', 'https://news.example.com/rss.xml', 'News Feed', 'News', 1, ?, ?),
+        ('feed-paused', 'https://paused.example.com/rss.xml', 'Paused Feed', 'Tech', 0, ?, ?)
+    `,
+    ).run(now, now, now, now, now, now);
+  });
+
+  afterAll(() => {
+    testDb.cleanup();
+  });
+
+  function insertArticle(options: {
+    id: string;
+    feedId?: string;
+    publishedAt?: number | null;
+    fetchedAt: number;
+    read?: boolean;
+    saved?: boolean;
+    hidden?: boolean;
+    rejected?: boolean;
+    thumbsDown?: boolean;
+    clearedAt?: number | null;
+  }) {
+    const db = getDb();
+    db.prepare(
+      `
+      INSERT INTO articles (
+        id, feed_id, guid, url, title, summary,
+        published_at, fetched_at,
+        read, read_at, saved, saved_at, hidden, hidden_at,
+        thumbs_up, boosted, thumbs_down, rejected, rejected_at, cleared_at,
+        heuristic_score, combined_score, created_at, updated_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, 0.5, 0.5, ?, ?)
+    `,
+    ).run(
+      options.id,
+      options.feedId ?? 'feed-tech',
+      `guid-${options.id}`,
+      `https://example.com/${options.id}`,
+      `Story ${options.id}`,
+      `Summary ${options.id}`,
+      options.publishedAt ?? null,
+      options.fetchedAt,
+      options.read ? 1 : 0,
+      options.read ? options.fetchedAt : null,
+      options.saved ? 1 : 0,
+      options.saved ? options.fetchedAt : null,
+      options.hidden ? 1 : 0,
+      options.hidden ? options.fetchedAt : null,
+      options.thumbsDown ? 1 : 0,
+      options.rejected ? 1 : 0,
+      options.rejected ? options.fetchedAt : null,
+      options.clearedAt ?? null,
+      options.fetchedAt,
+      options.fetchedAt,
+    );
+  }
+
+  it('requires an authenticated session', async () => {
+    const res = await callMarkRead(makePostRequest({ feedId: 'feed-tech' }), {
+      sessionId: null,
+    });
+    expect(res.status).toBe(401);
+  });
+
+  it('validates olderThanDays, snapshotAt, dryRun, and idempotencyKey', async () => {
+    const locals = { sessionId: 'sess-1' };
+
+    const badAge = await callMarkRead(
+      makePostRequest({ olderThanDays: 14 }),
+      locals,
+    );
+    expect(badAge.status).toBe(400);
+
+    const badSnapshot = await callMarkRead(
+      makePostRequest({ snapshotAt: -5 }),
+      locals,
+    );
+    expect(badSnapshot.status).toBe(400);
+
+    const badDryRun = await callMarkRead(
+      makePostRequest({ dryRun: 'yes' }),
+      locals,
+    );
+    expect(badDryRun.status).toBe(400);
+
+    const badKey = await callMarkRead(
+      makePostRequest({ idempotencyKey: 'x'.repeat(201) }),
+      locals,
+    );
+    expect(badKey.status).toBe(400);
+  });
+
+  it('marks all unread articles across pages for feed, category, and global scopes, preserves saved/hidden/rejected, and restores atomically via undo', async () => {
+    const now = Date.now();
+    // Insert 40 unread articles in feed-tech (> 25 page 1 limit), including 1 saved unread
+    for (let i = 0; i < 40; i += 1) {
+      insertArticle({
+        id: `tech-${i}`,
+        feedId: 'feed-tech',
+        publishedAt: now - i * 1_000,
+        fetchedAt: now - i * 1_000,
+        saved: i === 0,
+      });
+    }
+    // Hidden, rejected, cleared, and already-read articles in feed-tech
+    insertArticle({
+      id: 'tech-hidden',
+      feedId: 'feed-tech',
+      publishedAt: now - 5_000,
+      fetchedAt: now - 5_000,
+      hidden: true,
+    });
+    insertArticle({
+      id: 'tech-rejected',
+      feedId: 'feed-tech',
+      publishedAt: now - 5_000,
+      fetchedAt: now - 5_000,
+      hidden: true,
+      rejected: true,
+      thumbsDown: true,
+    });
+    insertArticle({
+      id: 'tech-cleared',
+      feedId: 'feed-tech',
+      publishedAt: now - 5_000,
+      fetchedAt: now - 5_000,
+      hidden: true,
+      clearedAt: now - 1_000,
+    });
+    insertArticle({
+      id: 'tech-already-read',
+      feedId: 'feed-tech',
+      publishedAt: now - 5_000,
+      fetchedAt: now - 5_000,
+      read: true,
+    });
+    // News feed unread article & paused feed unread article
+    insertArticle({
+      id: 'news-1',
+      feedId: 'feed-news',
+      publishedAt: now - 2_000,
+      fetchedAt: now - 2_000,
+    });
+    insertArticle({
+      id: 'paused-1',
+      feedId: 'feed-paused',
+      publishedAt: now - 2_000,
+      fetchedAt: now - 2_000,
+    });
+
+    const locals = { sessionId: 'sess-1' };
+
+    // Dry run on feed-tech should report exactly 40 without mutating DB
+    const dryRes = await callMarkRead(
+      makePostRequest({ feedId: 'feed-tech', dryRun: true }),
+      locals,
+    );
+    expect(dryRes.status).toBe(200);
+    const dryBody = (await dryRes.json()) as Record<string, unknown>;
+    expect(dryBody.dryRun).toBe(true);
+    expect(dryBody.matchingCount).toBe(40);
+    expect(dryBody.markedCount).toBe(0);
+    expect(dryBody.operationId).toBeNull();
+    expect(dryBody.serverRevision).toBe(dryBody.previousServerRevision);
+    expect(getUnreadCounts().visibleUnread).toBe(41);
+
+    // Real mark-read on feed-tech with loadedArticleIds
+    const res = await callMarkRead(
+      makePostRequest({
+        feedId: 'feed-tech',
+        idempotencyKey: 'mark-tech-all',
+        loadedArticleIds: ['tech-0', 'tech-1', 'news-1'],
+      }),
+      locals,
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      operationId: string;
+      markedCount: number;
+      matchingCount: number;
+      affectedArticleIds: string[];
+      loadedAffectedArticleIds: string[];
+      previousServerRevision: number;
+      serverRevision: number;
+      idempotent: boolean;
+    };
+    expect(body.markedCount).toBe(40);
+    expect(body.matchingCount).toBe(40);
+    expect(body.operationId).toBeTruthy();
+    expect(body.affectedArticleIds).toHaveLength(40);
+    expect(body.loadedAffectedArticleIds.sort()).toEqual(['tech-0', 'tech-1']);
+    expect(body.serverRevision).toBeGreaterThan(body.previousServerRevision);
+    expect(body.idempotent).toBe(false);
+
+    // Saved unread article is now read AND still saved and visible
+    const savedState = getArticleState('tech-0');
+    expect(savedState?.read).toBe(true);
+    expect(savedState?.saved).toBe(true);
+    expect(savedState?.hidden).toBe(false);
+    expect(savedState?.clearedAt).toBeNull();
+
+    // Hidden, rejected, cleared articles remain untouched
+    expect(getArticleState('tech-hidden')?.read).toBe(false);
+    expect(getArticleState('tech-hidden')?.hidden).toBe(true);
+    expect(getArticleState('tech-rejected')?.read).toBe(false);
+    expect(getArticleState('tech-rejected')?.rejected).toBe(true);
+    expect(getArticleState('tech-cleared')?.read).toBe(false);
+    expect(getArticleState('tech-cleared')?.clearedAt).not.toBeNull();
+
+    // News feed untouched
+    expect(getArticleState('news-1')?.read).toBe(false);
+    expect(getUnreadCounts().visibleUnread).toBe(1);
+
+    // Idempotent replay returns same operationId without double-mutating
+    const replayRes = await callMarkRead(
+      makePostRequest({
+        feedId: 'feed-tech',
+        idempotencyKey: 'mark-tech-all',
+        loadedArticleIds: ['tech-0'],
+      }),
+      locals,
+    );
+    expect(replayRes.status).toBe(200);
+    const replayBody = (await replayRes.json()) as {
+      operationId: string;
+      idempotent: boolean;
+      markedCount: number;
+      loadedAffectedArticleIds: string[];
+    };
+    expect(replayBody.operationId).toBe(body.operationId);
+    expect(replayBody.idempotent).toBe(true);
+    expect(replayBody.markedCount).toBe(40);
+    expect(replayBody.loadedAffectedArticleIds).toEqual(['tech-0']);
+
+    // Undo via POST /api/article-state/undo restores all 40 articles back to unread
+    const undoRes = await callUndo(
+      new Request('http://localhost/api/article-state/undo', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ operationId: body.operationId }),
+      }),
+      locals,
+    );
+    expect(undoRes.status).toBe(200);
+    const undoBody = (await undoRes.json()) as {
+      restoredArticleIds: string[];
+      conflicts: string[];
+    };
+    expect(undoBody.restoredArticleIds).toHaveLength(40);
+    expect(undoBody.conflicts).toHaveLength(0);
+    expect(getUnreadCounts().visibleUnread).toBe(41);
+    expect(getArticleState('tech-0')?.read).toBe(false);
+    expect(getArticleState('tech-0')?.saved).toBe(true);
+
+    // Category scope ('Tech') excludes paused feeds and News feed
+    const catRes = await callMarkRead(
+      makePostRequest({ category: '  Tech  ' }),
+      locals,
+    );
+    expect(catRes.status).toBe(200);
+    const catBody = (await catRes.json()) as { markedCount: number };
+    expect(catBody.markedCount).toBe(40);
+    expect(getArticleState('paused-1')?.read).toBe(false);
+    expect(getArticleState('news-1')?.read).toBe(false);
+
+    // Global scope marks remaining enabled unread ('news-1')
+    const globalRes = await callMarkRead(makePostRequest({}), locals);
+    expect(globalRes.status).toBe(200);
+    const globalBody = (await globalRes.json()) as { markedCount: number };
+    expect(globalBody.markedCount).toBe(1);
+    expect(getArticleState('news-1')?.read).toBe(true);
+    expect(getUnreadCounts().visibleUnread).toBe(0);
+  });
+
+  it('filters age cutoffs (1, 7, 30 days) against effective publication timestamp and respects snapshotAt', () => {
+    const now = 1_750_000_000_000;
+    // Recent (12 hours ago)
+    insertArticle({
+      id: 'age-12h',
+      publishedAt: now - 12 * 60 * 60 * 1000,
+      fetchedAt: now - 12 * 60 * 60 * 1000,
+    });
+    // 2 days old (published_at)
+    insertArticle({
+      id: 'age-2d',
+      publishedAt: now - 2 * MS_PER_DAY,
+      fetchedAt: now - 10_000,
+    });
+    // 10 days old (published_at NULL -> falls back to fetched_at)
+    insertArticle({
+      id: 'age-10d-null-pub',
+      publishedAt: null,
+      fetchedAt: now - 10 * MS_PER_DAY,
+    });
+    // 40 days old
+    insertArticle({
+      id: 'age-40d',
+      publishedAt: now - 40 * MS_PER_DAY,
+      fetchedAt: now - 40 * MS_PER_DAY,
+    });
+    // Old published_at (10 days ago) but fetched AFTER snapshotAt
+    const snapshotAt = now - 5_000;
+    insertArticle({
+      id: 'post-snapshot-old',
+      publishedAt: now - 10 * MS_PER_DAY,
+      fetchedAt: now - 1_000,
+    });
+
+    // Older than 30 days -> only age-40d
+    const res30 = markArticlesReadByScope({
+      olderThanDays: 30,
+      snapshotAt,
+      now,
+    });
+    expect(res30.markedCount).toBe(1);
+    expect(res30.affectedArticleIds).toEqual(['age-40d']);
+
+    // Older than 7 days with snapshotAt -> age-10d-null-pub (NOT post-snapshot-old)
+    const res7 = markArticlesReadByScope({
+      olderThanDays: 7,
+      snapshotAt,
+      now,
+    });
+    expect(res7.markedCount).toBe(1);
+    expect(res7.affectedArticleIds).toEqual(['age-10d-null-pub']);
+    expect(getArticleState('post-snapshot-old')?.read).toBe(false);
+
+    // Older than 1 day with snapshotAt -> age-2d (NOT age-12h, NOT post-snapshot-old)
+    const res1 = markArticlesReadByScope({
+      olderThanDays: 1,
+      snapshotAt,
+      now,
+    });
+    expect(res1.markedCount).toBe(1);
+    expect(res1.affectedArticleIds).toEqual(['age-2d']);
+    expect(getArticleState('age-12h')?.read).toBe(false);
+    expect(getArticleState('post-snapshot-old')?.read).toBe(false);
+  });
+
+  it('rejects conflicting idempotencyKey used for a different action', async () => {
+    const now = Date.now();
+    insertArticle({ id: 'conflict-1', publishedAt: now, fetchedAt: now });
+    applyArticleState({
+      articleIds: ['conflict-1'],
+      action: 'save',
+      idempotencyKey: 'shared-key',
+    });
+
+    const res = await callMarkRead(
+      makePostRequest({
+        feedId: 'feed-tech',
+        idempotencyKey: 'shared-key',
+      }),
+      { sessionId: 'sess-1' },
+    );
+    expect(res.status).toBe(409);
+  });
+
+  it('handles > 500 matching articles in one transaction and restores all via undo', async () => {
+    const now = Date.now();
+    const db = getDb();
+    const insertMany = db.transaction(() => {
+      for (let i = 0; i < 550; i += 1) {
+        insertArticle({
+          id: `bulk-${i}`,
+          feedId: 'feed-tech',
+          publishedAt: now - i * 1_000,
+          fetchedAt: now - i * 1_000,
+        });
+      }
+    });
+    insertMany();
+
+    const result = markArticlesReadByScope({
+      feedId: 'feed-tech',
+      loadedArticleIds: ['bulk-0', 'bulk-549'],
+      now,
+    });
+    expect(result.markedCount).toBe(550);
+    expect(result.affectedArticleIds).toHaveLength(500);
+    expect(result.affectedArticleIdsTruncated).toBe(true);
+    expect(result.loadedAffectedArticleIds.sort()).toEqual([
+      'bulk-0',
+      'bulk-549',
+    ]);
+    expect(getUnreadCounts().visibleUnread).toBe(0);
+
+    const undoRes = await callUndo(
+      new Request('http://localhost/api/article-state/undo', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ operationId: result.operationId }),
+      }),
+      { sessionId: 'sess-1' },
+    );
+    expect(undoRes.status).toBe(200);
+    const undoBody = (await undoRes.json()) as {
+      restoredArticleIds: string[];
+    };
+    expect(undoBody.restoredArticleIds).toHaveLength(550);
+    expect(getUnreadCounts().visibleUnread).toBe(550);
+  });
+
+  it('uses an index for age-filtered mark-read queries after ANALYZE', () => {
+    const now = 1_750_000_000_000;
+    const db = getDb();
+    db.transaction(() => {
+      for (let i = 0; i < 120; i += 1) {
+        insertArticle({
+          id: `plan-${i}`,
+          feedId: i % 2 === 0 ? 'feed-tech' : 'feed-news',
+          publishedAt: now - i * MS_PER_DAY,
+          fetchedAt: now - i * MS_PER_DAY,
+          read: i % 3 === 0,
+        });
+      }
+    })();
+    db.exec('ANALYZE');
+
+    const plan = db
+      .prepare(
+        `EXPLAIN QUERY PLAN
+         SELECT a.id
+         FROM articles a
+         INNER JOIN feeds f ON f.id = a.feed_id
+         WHERE f.enabled = 1
+           AND a.hidden = 0
+           AND a.thumbs_down = 0
+           AND COALESCE(a.rejected, 0) = 0
+           AND a.cleared_at IS NULL
+           AND a.read = 0
+           AND CASE WHEN a.published_at IS NOT NULL THEN a.published_at ELSE a.fetched_at END <= ?`,
+      )
+      .all(now - 7 * MS_PER_DAY) as Array<{ detail: string }>;
+    const details = plan.map((row) => row.detail).join('\n');
+    expect(details).toMatch(
+      /idx_articles_(search_counts|effective_publication)/,
+    );
+  });
+});

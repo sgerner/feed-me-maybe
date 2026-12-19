@@ -8,7 +8,13 @@
   import SpinnerButton from '#lib/components/SpinnerButton.svelte';
   import type { DiscoveredCandidateOption } from '#lib/components/FeedSubscriptionForm.svelte';
   import StreamHeader from '#lib/components/StreamHeader.svelte';
-  import FeedToolbar from '#lib/components/FeedToolbar.svelte';
+  import FeedToolbar, {
+    type FeedToolbarMarkAllReadConfig,
+  } from '#lib/components/FeedToolbar.svelte';
+  import {
+    applyTriageActionToArticle,
+    type ScopedMarkReadResponse,
+  } from '#lib/client/triage.ts';
   import ToggleButton from '#lib/components/ToggleButton.svelte';
   import {
     buildFeedFirstPageHref,
@@ -259,6 +265,99 @@
   let saveButtonEl = $state<HTMLButtonElement | null>(null);
   let deleteButtonEl = $state<HTMLButtonElement | null>(null);
   let clearButtonEl = $state<HTMLButtonElement | null>(null);
+  let toolbarRef = $state<{ triggerMarkAllRead: () => void } | null>(null);
+  let lastMarkReadArticles: FeedArticle[] = [];
+  let lastRemovedMarkReadEntries: Array<{
+    article: FeedArticle;
+    index: number;
+  }> = [];
+
+  function handleScopedMarkReadApplied(result: ScopedMarkReadResponse): void {
+    const affected = new Set(
+      result.loadedAffectedArticleIds?.length
+        ? result.loadedAffectedArticleIds
+        : result.affectedArticleIds,
+    );
+    if (currentUnreadOnly) {
+      const removed: Array<{ article: FeedArticle; index: number }> = [];
+      const remaining: FeedArticle[] = [];
+      for (let idx = 0; idx < articles.length; idx += 1) {
+        const item = articles[idx];
+        if (affected.has(item.id)) {
+          removed.push({ article: item, index: idx });
+        } else {
+          remaining.push(item);
+        }
+      }
+      lastRemovedMarkReadEntries = removed;
+      articles = remaining;
+      if (remaining.length === 0) {
+        void refreshAll().catch(() => {});
+      }
+      return;
+    }
+    lastMarkReadArticles = articles;
+    articles = articles.map((item) =>
+      affected.has(item.id) ? applyTriageActionToArticle(item, 'read') : item,
+    );
+  }
+
+  function handleScopedMarkReadUndo(restoredArticleIds: string[]): void {
+    const restored = new Set(restoredArticleIds);
+    if (currentUnreadOnly) {
+      const next = [...articles];
+      const entriesToRestore = lastRemovedMarkReadEntries
+        .filter((entry) => restored.has(entry.article.id))
+        .sort((a, b) => a.index - b.index);
+      for (const entry of entriesToRestore) {
+        const existingIdx = next.findIndex(
+          (item) => item.id === entry.article.id,
+        );
+        if (existingIdx >= 0) {
+          next[existingIdx] = applyTriageActionToArticle(
+            entry.article,
+            'unread',
+          );
+        } else {
+          next.splice(
+            Math.min(entry.index, next.length),
+            0,
+            applyTriageActionToArticle(entry.article, 'unread'),
+          );
+        }
+      }
+      if (entriesToRestore.length > 0) {
+        articles = next;
+      }
+    } else {
+      const previousById = new Map(
+        lastMarkReadArticles.map((item) => [item.id, item]),
+      );
+      articles = articles.map((item) => {
+        if (!restored.has(item.id)) return item;
+        return (
+          previousById.get(item.id) ??
+          applyTriageActionToArticle(item, 'unread')
+        );
+      });
+    }
+    void refreshAll().catch(() => {});
+  }
+
+  const markAllReadConfig = $derived<FeedToolbarMarkAllReadConfig | undefined>(
+    pageData.showHiddenContent
+      ? undefined
+      : {
+          feedId: pageData.feedId ?? feed.id,
+          scopeLabel: feed.title?.trim()
+            ? `“${feed.title.trim()}”`
+            : 'this feed',
+          snapshotAt: pageData.snapshotAt,
+          getLoadedArticleIds: () => articles.map((item) => item.id),
+          onApplied: handleScopedMarkReadApplied,
+          onUndo: handleScopedMarkReadUndo,
+        },
+  );
 
   type SaveSettingsField =
     | 'url'
@@ -4216,7 +4315,7 @@
     </div>
   {/if}
 
-  <FeedToolbar>
+  <FeedToolbar bind:this={toolbarRef} markAllRead={markAllReadConfig}>
     <div class="feed-sort-tabs" role="group" aria-label="Filter feed articles">
       <button
         type="button"
@@ -4280,6 +4379,9 @@
       onPreferenceMutation={() => {
         void refreshAll().catch(() => {});
       }}
+      onMarkAllRead={pageData.showHiddenContent
+        ? undefined
+        : () => toolbarRef?.triggerMarkAllRead()}
       emptyTitle={pageData.showHiddenContent
         ? 'No auto-hidden articles yet'
         : currentUnreadOnly

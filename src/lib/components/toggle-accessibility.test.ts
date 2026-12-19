@@ -989,6 +989,7 @@ describe('ArticleList and Reader accessible toggle controls', () => {
     expect(keys).toContain('m');
     expect(keys).toContain('Shift + K');
     expect(keys).toContain('Shift + J');
+    expect(keys).toContain('Shift + A');
     expect(keys).toContain('Shift + S');
     expect(keys).toContain('j');
     expect(keys).toContain('k');

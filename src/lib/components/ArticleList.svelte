@@ -268,6 +268,7 @@
     allowOfflineFallback = true,
     feedbackMode = 'standard',
     onPreferenceMutation = undefined,
+    onMarkAllRead = undefined,
     emptyTitle,
     emptyMessage,
     emptyCtaHref,
@@ -307,6 +308,7 @@
       action: 'archive' | 'restore';
       restoredCount?: number;
     }) => void | Promise<void>;
+    onMarkAllRead?: () => void;
     emptyTitle?: string;
     emptyMessage?: string;
     emptyCtaHref?: string | null;
@@ -2272,6 +2274,11 @@
     syncFocusedIndexFromDom();
 
     if (e.shiftKey) {
+      if ((e.key === 'A' || e.key === 'a') && onMarkAllRead) {
+        e.preventDefault();
+        onMarkAllRead();
+        return true;
+      }
       if (focusedIndex < 0 || !articles[focusedIndex]) {
         return false;
       }
