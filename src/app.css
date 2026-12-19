@@ -1739,8 +1739,9 @@ main::-webkit-scrollbar-thumb,
 /* ── Prose Override for Article Content ── */
 .prose-glass {
   color: color-mix(in oklch, var(--color-surface-100) 88%, transparent);
-  font-size: 1.125rem;
-  line-height: 1.75;
+  font-size: calc(1.125rem * var(--reader-font-scale, 1));
+  font-family: var(--reader-font-family, inherit);
+  line-height: var(--reader-line-height, 1.75);
 }
 .prose-glass p {
   margin-bottom: 1.5rem;
@@ -2326,8 +2327,8 @@ body:has(.reader-action-bar-tts):has([data-reader-more][open]) .app-toasts {
   }
 
   .prose-glass {
-    font-size: 1rem;
-    line-height: 1.7;
+    font-size: calc(1rem * var(--reader-font-scale, 1));
+    line-height: var(--reader-line-height, 1.7);
   }
 
   .prose-glass blockquote {

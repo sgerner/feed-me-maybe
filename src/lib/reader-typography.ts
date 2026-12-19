@@ -1,0 +1,313 @@
+export const READER_TYPOGRAPHY_STORAGE_KEY = 'feed-me-maybe:reader-typography';
+export const LEGACY_READER_SCALE_STORAGE_KEY = 'feed-me-maybe:reader-scale';
+export const READER_TYPOGRAPHY_CHANGED_EVENT =
+  'feed-me-maybe:reader-typography-changed';
+
+export const MIN_FONT_SCALE = 0.85;
+export const MAX_FONT_SCALE = 1.5;
+export const FONT_SCALE_STEP = 0.05;
+export const DEFAULT_FONT_SCALE = 1;
+
+export type ReaderFontFamily = 'sans' | 'serif' | 'mono';
+export type ReaderLineSpacing = 'compact' | 'default' | 'relaxed';
+export type ReaderColumnWidth = 'narrow' | 'medium' | 'wide';
+
+export interface ReaderTypographyPreferences {
+  fontScale: number;
+  fontFamily: ReaderFontFamily;
+  lineSpacing: ReaderLineSpacing;
+  columnWidth: ReaderColumnWidth;
+}
+
+export interface ReaderTypographyCssVars {
+  '--reader-font-scale': string;
+  '--reader-font-family': string;
+  '--reader-line-height': string;
+  '--reader-max-width': string;
+}
+
+export const READER_FONT_FAMILY_OPTIONS: ReadonlyArray<{
+  value: ReaderFontFamily;
+  label: string;
+  stack: string;
+}> = [
+  {
+    value: 'sans',
+    label: 'Sans',
+    stack:
+      'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
+  },
+  {
+    value: 'serif',
+    label: 'Serif',
+    stack: 'ui-serif, Georgia, Cambria, "Times New Roman", Times, serif',
+  },
+  {
+    value: 'mono',
+    label: 'Mono',
+    stack:
+      'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace',
+  },
+];
+
+export const READER_LINE_SPACING_OPTIONS: ReadonlyArray<{
+  value: ReaderLineSpacing;
+  label: string;
+  lineHeight: number;
+}> = [
+  { value: 'compact', label: 'Compact', lineHeight: 1.5 },
+  { value: 'default', label: 'Default', lineHeight: 1.75 },
+  { value: 'relaxed', label: 'Relaxed', lineHeight: 2.0 },
+];
+
+export const READER_COLUMN_WIDTH_OPTIONS: ReadonlyArray<{
+  value: ReaderColumnWidth;
+  label: string;
+  maxWidth: string;
+}> = [
+  { value: 'narrow', label: 'Narrow', maxWidth: '40rem' },
+  { value: 'medium', label: 'Medium', maxWidth: '48rem' },
+  { value: 'wide', label: 'Wide', maxWidth: '56rem' },
+];
+
+export const DEFAULT_READER_TYPOGRAPHY: Readonly<ReaderTypographyPreferences> =
+  {
+    fontScale: DEFAULT_FONT_SCALE,
+    fontFamily: 'sans',
+    lineSpacing: 'default',
+    columnWidth: 'wide',
+  };
+
+const FONT_FAMILY_STACKS: Record<ReaderFontFamily, string> = {
+  sans: READER_FONT_FAMILY_OPTIONS[0].stack,
+  serif: READER_FONT_FAMILY_OPTIONS[1].stack,
+  mono: READER_FONT_FAMILY_OPTIONS[2].stack,
+};
+
+const LINE_SPACING_VALUES: Record<ReaderLineSpacing, number> = {
+  compact: 1.5,
+  default: 1.75,
+  relaxed: 2.0,
+};
+
+const COLUMN_WIDTH_VALUES: Record<ReaderColumnWidth, string> = {
+  narrow: '40rem',
+  medium: '48rem',
+  wide: '56rem',
+};
+
+export function clampReaderFontScale(value: unknown): number {
+  const numeric =
+    typeof value === 'number'
+      ? value
+      : typeof value === 'string' && value.trim() !== ''
+        ? Number(value)
+        : Number.NaN;
+  if (!Number.isFinite(numeric) || numeric <= 0) {
+    return DEFAULT_FONT_SCALE;
+  }
+  const clamped = Math.max(MIN_FONT_SCALE, Math.min(MAX_FONT_SCALE, numeric));
+  return Math.round(clamped * 100) / 100;
+}
+
+export function parseReaderFontFamily(value: unknown): ReaderFontFamily {
+  if (value === 'sans' || value === 'serif' || value === 'mono') {
+    return value;
+  }
+  return DEFAULT_READER_TYPOGRAPHY.fontFamily;
+}
+
+export function parseReaderLineSpacing(value: unknown): ReaderLineSpacing {
+  if (value === 'compact' || value === 'default' || value === 'relaxed') {
+    return value;
+  }
+  return DEFAULT_READER_TYPOGRAPHY.lineSpacing;
+}
+
+export function parseReaderColumnWidth(value: unknown): ReaderColumnWidth {
+  if (value === 'narrow' || value === 'medium' || value === 'wide') {
+    return value;
+  }
+  return DEFAULT_READER_TYPOGRAPHY.columnWidth;
+}
+
+export function normalizeReaderTypography(
+  candidate?: Partial<
+    Record<keyof ReaderTypographyPreferences, unknown>
+  > | null,
+): ReaderTypographyPreferences {
+  if (!candidate || typeof candidate !== 'object') {
+    return { ...DEFAULT_READER_TYPOGRAPHY };
+  }
+  return {
+    fontScale: clampReaderFontScale(candidate.fontScale),
+    fontFamily: parseReaderFontFamily(candidate.fontFamily),
+    lineSpacing: parseReaderLineSpacing(candidate.lineSpacing),
+    columnWidth: parseReaderColumnWidth(candidate.columnWidth),
+  };
+}
+
+export function isDefaultReaderTypography(
+  prefs: ReaderTypographyPreferences,
+): boolean {
+  return (
+    prefs.fontScale === DEFAULT_READER_TYPOGRAPHY.fontScale &&
+    prefs.fontFamily === DEFAULT_READER_TYPOGRAPHY.fontFamily &&
+    prefs.lineSpacing === DEFAULT_READER_TYPOGRAPHY.lineSpacing &&
+    prefs.columnWidth === DEFAULT_READER_TYPOGRAPHY.columnWidth
+  );
+}
+
+export function resolveReaderTypographyCssVars(
+  prefs: ReaderTypographyPreferences,
+): ReaderTypographyCssVars {
+  const normalized = normalizeReaderTypography(prefs);
+  return {
+    '--reader-font-scale': String(normalized.fontScale),
+    '--reader-font-family': FONT_FAMILY_STACKS[normalized.fontFamily],
+    '--reader-line-height': String(LINE_SPACING_VALUES[normalized.lineSpacing]),
+    '--reader-max-width': COLUMN_WIDTH_VALUES[normalized.columnWidth],
+  };
+}
+
+type TypographyStorage = {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+};
+
+function getBrowserStorage(
+  storage?: TypographyStorage | null,
+): TypographyStorage | null {
+  if (storage !== undefined) return storage;
+  try {
+    const candidate = (globalThis as { localStorage?: TypographyStorage })
+      .localStorage;
+    return candidate ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function dispatchReaderTypographyChanged(): void {
+  const target = (
+    globalThis as {
+      window?: { dispatchEvent?: (event: Event) => boolean };
+    }
+  ).window;
+  if (
+    !target ||
+    typeof target.dispatchEvent !== 'function' ||
+    typeof CustomEvent === 'undefined'
+  ) {
+    return;
+  }
+  try {
+    target.dispatchEvent(new CustomEvent(READER_TYPOGRAPHY_CHANGED_EVENT));
+  } catch {
+    // Ignore restricted event environments.
+  }
+}
+
+export function isReaderTypographyStorageEvent(event?: Event | null): boolean {
+  if (!event) return true;
+  if (event.type === READER_TYPOGRAPHY_CHANGED_EVENT) return true;
+  if (event.type !== 'storage') return false;
+  const key = (event as StorageEvent).key;
+  return (
+    key === null ||
+    key === READER_TYPOGRAPHY_STORAGE_KEY ||
+    key === LEGACY_READER_SCALE_STORAGE_KEY
+  );
+}
+
+function readLegacyReaderScale(
+  storage: TypographyStorage | null,
+): number | null {
+  if (!storage) return null;
+  try {
+    const rawScale = storage.getItem(LEGACY_READER_SCALE_STORAGE_KEY);
+    if (rawScale === null || rawScale.trim() === '') {
+      return null;
+    }
+    const parsed = Number(rawScale);
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+      return null;
+    }
+    return clampReaderFontScale(parsed);
+  } catch {
+    return null;
+  }
+}
+
+export function readReaderTypography(
+  storage?: TypographyStorage | null,
+): ReaderTypographyPreferences {
+  const resolvedStorage = getBrowserStorage(storage);
+  if (!resolvedStorage) {
+    return { ...DEFAULT_READER_TYPOGRAPHY };
+  }
+  try {
+    const raw = resolvedStorage.getItem(READER_TYPOGRAPHY_STORAGE_KEY);
+    if (raw !== null && raw.trim() !== '') {
+      const parsed: unknown = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const record = parsed as Record<string, unknown>;
+        const hasValidFontScale =
+          typeof record.fontScale === 'number'
+            ? Number.isFinite(record.fontScale) && record.fontScale > 0
+            : typeof record.fontScale === 'string' &&
+                record.fontScale.trim() !== ''
+              ? Number.isFinite(Number(record.fontScale)) &&
+                Number(record.fontScale) > 0
+              : false;
+        return normalizeReaderTypography({
+          ...record,
+          fontScale: hasValidFontScale
+            ? record.fontScale
+            : (readLegacyReaderScale(resolvedStorage) ?? DEFAULT_FONT_SCALE),
+        });
+      }
+    }
+  } catch {
+    // Fall back to legacy reader-scale key or defaults when storage is invalid/unavailable.
+  }
+
+  const legacyScale = readLegacyReaderScale(resolvedStorage);
+  if (legacyScale !== null) {
+    return {
+      ...DEFAULT_READER_TYPOGRAPHY,
+      fontScale: legacyScale,
+    };
+  }
+  return { ...DEFAULT_READER_TYPOGRAPHY };
+}
+
+export function writeReaderTypography(
+  prefs: Partial<ReaderTypographyPreferences>,
+  storage?: TypographyStorage | null,
+): ReaderTypographyPreferences {
+  const normalized = normalizeReaderTypography(prefs);
+  const resolvedStorage = getBrowserStorage(storage);
+  if (resolvedStorage) {
+    try {
+      resolvedStorage.setItem(
+        READER_TYPOGRAPHY_STORAGE_KEY,
+        JSON.stringify(normalized),
+      );
+      resolvedStorage.setItem(
+        LEGACY_READER_SCALE_STORAGE_KEY,
+        String(normalized.fontScale),
+      );
+      dispatchReaderTypographyChanged();
+    } catch {
+      // Reader controls remain useful when storage is unavailable.
+    }
+  }
+  return normalized;
+}
+
+export function resetReaderTypography(
+  storage?: TypographyStorage | null,
+): ReaderTypographyPreferences {
+  return writeReaderTypography(DEFAULT_READER_TYPOGRAPHY, storage);
+}

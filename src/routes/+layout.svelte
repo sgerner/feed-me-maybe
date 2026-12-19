@@ -3,6 +3,14 @@
   import { onMount, setContext, tick, untrack } from 'svelte';
   import { SvelteURLSearchParams } from 'svelte/reactivity';
   import {
+    DEFAULT_READER_TYPOGRAPHY,
+    isReaderTypographyStorageEvent,
+    READER_TYPOGRAPHY_CHANGED_EVENT,
+    readReaderTypography,
+    resolveReaderTypographyCssVars,
+    type ReaderTypographyPreferences,
+  } from '#lib/reader-typography.ts';
+  import {
     extractArticleHeadings,
     parseSrcsetCandidates,
     renderContent,
@@ -723,6 +731,12 @@
   let cachedSpeechState = $state<SpeechPlaybackState>('idle');
   let cachedSpeechBlocks = $state<ReaderSpeechBlock[]>([]);
   let cachedSpeechBlockIndex = $state(0);
+  let cachedReaderTypography = $state<ReaderTypographyPreferences>({
+    ...DEFAULT_READER_TYPOGRAPHY,
+  });
+  const cachedReaderTypographyVars = $derived(
+    resolveReaderTypographyCssVars(cachedReaderTypography),
+  );
   let cachedSpeechRate = $state(DEFAULT_SPEECH_RATE);
   let cachedSpeechVoices = $state<SpeechSynthesisVoice[]>([]);
   let cachedPreferredVoiceURI = $state('');
@@ -1392,6 +1406,13 @@
     syncSidebarPreferences();
     readerFocusMode = getReaderFocusMode();
     sidebarStateHydrated = true;
+    cachedReaderTypography = readReaderTypography();
+    const syncCachedReaderTypography = (event?: Event) => {
+      if (!isReaderTypographyStorageEvent(event)) {
+        return;
+      }
+      cachedReaderTypography = readReaderTypography();
+    };
     cachedSpeechRate = readStoredSpeechRate();
     cachedPreferredVoiceURI = readStoredSpeechVoice();
     cachedSpeechAutoAdvance = readStoredSpeechAutoAdvance();
@@ -1435,6 +1456,11 @@
     window.addEventListener(
       SPEECH_PREFERENCES_CHANGED_EVENT,
       syncCachedSpeechPreferences,
+    );
+    window.addEventListener('storage', syncCachedReaderTypography);
+    window.addEventListener(
+      READER_TYPOGRAPHY_CHANGED_EVENT,
+      syncCachedReaderTypography,
     );
     window.addEventListener(SIDEBAR_STATE_CHANGE_EVENT, syncSidebarPreferences);
     const handleFeedStateSync = (event: Event) => {
@@ -1572,6 +1598,11 @@
       window.removeEventListener(
         SPEECH_PREFERENCES_CHANGED_EVENT,
         syncCachedSpeechPreferences,
+      );
+      window.removeEventListener('storage', syncCachedReaderTypography);
+      window.removeEventListener(
+        READER_TYPOGRAPHY_CHANGED_EVENT,
+        syncCachedReaderTypography,
       );
       if (
         synthTarget &&
@@ -5734,6 +5765,13 @@
             <div
               bind:this={cachedArticleBodyEl}
               class="prose-glass overflow-x-auto"
+              style="--reader-font-scale: {cachedReaderTypographyVars[
+                '--reader-font-scale'
+              ]}; --reader-font-family: {cachedReaderTypographyVars[
+                '--reader-font-family'
+              ]}; --reader-line-height: {cachedReaderTypographyVars[
+                '--reader-line-height'
+              ]};"
             >
               <!-- eslint-disable-next-line svelte/no-at-html-tags -->
               {@html renderContent(

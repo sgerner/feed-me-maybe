@@ -1,0 +1,203 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  clampReaderFontScale,
+  DEFAULT_READER_TYPOGRAPHY,
+  isDefaultReaderTypography,
+  isReaderTypographyStorageEvent,
+  LEGACY_READER_SCALE_STORAGE_KEY,
+  MAX_FONT_SCALE,
+  MIN_FONT_SCALE,
+  parseReaderColumnWidth,
+  parseReaderFontFamily,
+  parseReaderLineSpacing,
+  READER_TYPOGRAPHY_CHANGED_EVENT,
+  READER_TYPOGRAPHY_STORAGE_KEY,
+  readReaderTypography,
+  resetReaderTypography,
+  resolveReaderTypographyCssVars,
+  writeReaderTypography,
+} from './reader-typography.ts';
+
+function createMemoryStorage(): Storage {
+  const map = new Map<string, string>();
+  return {
+    get length() {
+      return map.size;
+    },
+    clear() {
+      map.clear();
+    },
+    getItem(key: string) {
+      return map.has(key) ? (map.get(key) ?? null) : null;
+    },
+    key(index: number) {
+      return Array.from(map.keys())[index] ?? null;
+    },
+    removeItem(key: string) {
+      map.delete(key);
+    },
+    setItem(key: string, value: string) {
+      map.set(key, String(value));
+    },
+  };
+}
+
+describe('reader-typography helper', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('clamps font scale to [0.85, 1.5] and falls back to 1.0 for invalid values', () => {
+    expect(clampReaderFontScale(0.5)).toBe(MIN_FONT_SCALE);
+    expect(clampReaderFontScale(2.4)).toBe(MAX_FONT_SCALE);
+    expect(clampReaderFontScale(1.1500000001)).toBe(1.15);
+    expect(clampReaderFontScale('1.35')).toBe(1.35);
+    expect(clampReaderFontScale('lg')).toBe(1);
+    expect(clampReaderFontScale('')).toBe(1);
+    expect(clampReaderFontScale(0)).toBe(1);
+    expect(clampReaderFontScale(-1)).toBe(1);
+    expect(clampReaderFontScale(Number.NaN)).toBe(1);
+    expect(clampReaderFontScale(null)).toBe(1);
+  });
+
+  it('parses typeface, line spacing, and column width with safe defaults', () => {
+    expect(parseReaderFontFamily('serif')).toBe('serif');
+    expect(parseReaderFontFamily('mono')).toBe('mono');
+    expect(parseReaderFontFamily('comic-sans')).toBe('sans');
+
+    expect(parseReaderLineSpacing('compact')).toBe('compact');
+    expect(parseReaderLineSpacing('relaxed')).toBe('relaxed');
+    expect(parseReaderLineSpacing('huge')).toBe('default');
+
+    expect(parseReaderColumnWidth('narrow')).toBe('narrow');
+    expect(parseReaderColumnWidth('medium')).toBe('medium');
+    expect(parseReaderColumnWidth('full')).toBe('wide');
+  });
+
+  it('resolves CSS custom properties for presets', () => {
+    const vars = resolveReaderTypographyCssVars({
+      fontScale: 1.2,
+      fontFamily: 'serif',
+      lineSpacing: 'relaxed',
+      columnWidth: 'narrow',
+    });
+
+    expect(vars['--reader-font-scale']).toBe('1.2');
+    expect(vars['--reader-font-family']).toContain('Georgia');
+    expect(vars['--reader-line-height']).toBe('2');
+    expect(vars['--reader-max-width']).toBe('40rem');
+  });
+
+  it('migrates legacy feed-me-maybe:reader-scale when structured preferences are absent', () => {
+    const storage = createMemoryStorage();
+    storage.setItem(LEGACY_READER_SCALE_STORAGE_KEY, '1.2');
+    vi.stubGlobal('localStorage', storage);
+
+    expect(readReaderTypography()).toEqual({
+      fontScale: 1.2,
+      fontFamily: 'sans',
+      lineSpacing: 'default',
+      columnWidth: 'wide',
+    });
+
+    // Out-of-range legacy scale is clamped cleanly
+    storage.setItem(LEGACY_READER_SCALE_STORAGE_KEY, '2.0');
+    expect(readReaderTypography().fontScale).toBe(MAX_FONT_SCALE);
+
+    // Invalid legacy value falls back to default without mutating storage
+    storage.setItem(LEGACY_READER_SCALE_STORAGE_KEY, 'lg');
+    expect(readReaderTypography()).toEqual(DEFAULT_READER_TYPOGRAPHY);
+    expect(storage.getItem(LEGACY_READER_SCALE_STORAGE_KEY)).toBe('lg');
+  });
+
+  it('persists structured preferences, mirrors legacy reader-scale, and resets cleanly', () => {
+    const storage = createMemoryStorage();
+    vi.stubGlobal('localStorage', storage);
+    const dispatchSpy = vi.fn();
+    vi.stubGlobal('window', { dispatchEvent: dispatchSpy });
+
+    const written = writeReaderTypography({
+      fontScale: 1.3,
+      fontFamily: 'serif',
+      lineSpacing: 'relaxed',
+      columnWidth: 'narrow',
+    });
+
+    expect(written).toEqual({
+      fontScale: 1.3,
+      fontFamily: 'serif',
+      lineSpacing: 'relaxed',
+      columnWidth: 'narrow',
+    });
+    expect(isDefaultReaderTypography(written)).toBe(false);
+    expect(storage.getItem(LEGACY_READER_SCALE_STORAGE_KEY)).toBe('1.3');
+    expect(
+      JSON.parse(storage.getItem(READER_TYPOGRAPHY_STORAGE_KEY) ?? '{}'),
+    ).toEqual(written);
+    expect(readReaderTypography()).toEqual(written);
+    expect(dispatchSpy).toHaveBeenCalledTimes(1);
+
+    const reset = resetReaderTypography();
+    expect(reset).toEqual(DEFAULT_READER_TYPOGRAPHY);
+    expect(isDefaultReaderTypography(reset)).toBe(true);
+    expect(storage.getItem(LEGACY_READER_SCALE_STORAGE_KEY)).toBe('1');
+  });
+
+  it('falls back gracefully when localStorage is unavailable or throws', () => {
+    vi.stubGlobal('localStorage', {
+      getItem() {
+        throw new Error('SecurityError');
+      },
+      setItem() {
+        throw new Error('QuotaExceededError');
+      },
+    });
+
+    expect(readReaderTypography()).toEqual(DEFAULT_READER_TYPOGRAPHY);
+    expect(
+      writeReaderTypography({
+        fontScale: 1.1,
+        fontFamily: 'mono',
+        lineSpacing: 'compact',
+        columnWidth: 'medium',
+      }),
+    ).toEqual({
+      fontScale: 1.1,
+      fontFamily: 'mono',
+      lineSpacing: 'compact',
+      columnWidth: 'medium',
+    });
+  });
+
+  it('recognizes typography storage and custom events', () => {
+    expect(
+      isReaderTypographyStorageEvent(
+        new Event(READER_TYPOGRAPHY_CHANGED_EVENT),
+      ),
+    ).toBe(true);
+    expect(
+      isReaderTypographyStorageEvent({
+        type: 'storage',
+        key: READER_TYPOGRAPHY_STORAGE_KEY,
+      } as StorageEvent),
+    ).toBe(true);
+    expect(
+      isReaderTypographyStorageEvent({
+        type: 'storage',
+        key: LEGACY_READER_SCALE_STORAGE_KEY,
+      } as StorageEvent),
+    ).toBe(true);
+    expect(
+      isReaderTypographyStorageEvent({
+        type: 'storage',
+        key: null,
+      } as StorageEvent),
+    ).toBe(true);
+    expect(
+      isReaderTypographyStorageEvent({
+        type: 'storage',
+        key: 'unrelated-key',
+      } as StorageEvent),
+    ).toBe(false);
+  });
+});
