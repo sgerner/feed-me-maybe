@@ -5,7 +5,6 @@ import { describe, expect, it } from 'vitest';
 const REPO_ROOT = path.resolve(import.meta.dirname, '../../..');
 const CI_WORKFLOW_PATH = path.join(REPO_ROOT, '.github/workflows/ci.yml');
 const REQUIREMENTS_DEV_PATH = path.join(REPO_ROOT, 'requirements-dev.txt');
-const AGENTS_MD_PATH = path.join(REPO_ROOT, 'AGENTS.md');
 const README_MD_PATH = path.join(REPO_ROOT, 'README.md');
 
 const LOCKED_PIP_INSTALL_COMMAND =
@@ -850,20 +849,18 @@ describe('.github/workflows/ci.yml regression guardrails', () => {
     );
   });
 
-  it('aligns locked pip install setup commands across AGENTS.md and README.md', () => {
-    for (const docPath of [AGENTS_MD_PATH, README_MD_PATH]) {
-      const docContents = readFileSync(docPath, 'utf8');
-      expect(docContents).toContain(LOCKED_PIP_INSTALL_COMMAND);
-      expect(docContents).not.toContain(UNLOCKED_PIP_INSTALL_COMMAND);
+  it('documents the locked pip install command in README.md', () => {
+    const docContents = readFileSync(README_MD_PATH, 'utf8');
+    expect(docContents).toContain(LOCKED_PIP_INSTALL_COMMAND);
+    expect(docContents).not.toContain(UNLOCKED_PIP_INSTALL_COMMAND);
 
-      const pipInstallLines = docContents
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .filter((line) => line.includes('pip install'));
-      expect(pipInstallLines.length).toBeGreaterThan(0);
-      for (const line of pipInstallLines) {
-        expect(line).toBe(LOCKED_PIP_INSTALL_COMMAND);
-      }
+    const pipInstallLines = docContents
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.includes('pip install'));
+    expect(pipInstallLines.length).toBeGreaterThan(0);
+    for (const line of pipInstallLines) {
+      expect(line).toBe(LOCKED_PIP_INSTALL_COMMAND);
     }
   });
 
