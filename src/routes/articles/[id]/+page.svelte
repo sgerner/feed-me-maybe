@@ -4743,6 +4743,28 @@
     });
   }
 
+  function handleFootnotePopoverBodyClick(event: MouseEvent): void {
+    const target = getUnmodifiedPrimaryClickTarget(event);
+    const anchor = target?.closest<HTMLAnchorElement>('a[href]');
+    if (!anchor) return;
+
+    const fragment = extractReaderLinkFragment(anchor, {
+      baseUrl: article.url,
+      archiveUrl: article.archive_url,
+    });
+    if (fragment === null) return;
+
+    event.preventDefault();
+    if (!fragment) return;
+
+    const triggerEl = footnotePopover?.triggerEl ?? null;
+    closeFootnotePopover({ restoreFocus: false });
+    scrollToReaderAnchor(fragment, {
+      recordReturn: true,
+      triggerEl,
+    });
+  }
+
   $effect(() => {
     if ((!isReaderMode || lightboxOpen) && footnotePopover) {
       closeFootnotePopover({ restoreFocus: false });
@@ -4754,10 +4776,12 @@
     if (!active || typeof document === 'undefined') return;
 
     const onDocumentClick = (event: MouseEvent) => {
+      const current = footnotePopover;
+      if (!current) return;
       const target = resolveClickTargetElement(event.target);
       if (!target) return;
       if (footnotePopoverEl?.contains(target)) return;
-      if (active.triggerEl.contains(target)) return;
+      if (current.triggerEl.contains(target)) return;
       closeFootnotePopover({ restoreFocus: false });
     };
 
@@ -4961,6 +4985,7 @@
         if (!fragment) return;
 
         if (footnotePopover?.triggerEl === anchor) {
+          event.stopPropagation();
           closeFootnotePopover({ restoreFocus: true });
           return;
         }
@@ -4971,6 +4996,7 @@
           fragment,
         );
         if (footnotePreview) {
+          event.stopPropagation();
           openFootnotePopover(footnotePreview, anchor);
           return;
         }
@@ -8235,7 +8261,12 @@
           </svg>
         </button>
       </div>
-      <div class="reader-footnote-popover-body prose-glass">
+      <!-- svelte-ignore a11y_click_events_have_key_events -->
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <div
+        class="reader-footnote-popover-body prose-glass"
+        onclick={handleFootnotePopoverBodyClick}
+      >
         <!-- eslint-disable-next-line svelte/no-at-html-tags -->
         {@html footnotePopover.html}
       </div>

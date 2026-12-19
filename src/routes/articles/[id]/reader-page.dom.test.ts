@@ -4522,6 +4522,138 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     await unmountPage();
   });
 
+  it('switches directly between footnote popovers, toggles closed on same trigger, and routes internal fragment links inside popover bodies', async () => {
+    const { target, mainEl, dispatchPrimaryClick, flushUi, unmountPage } =
+      await mountReaderPage({
+        articleOverrides: {
+          id: 'art-footnotes-switching',
+          url: 'https://example.com/posts/footnotes',
+        },
+        content: [
+          '<p>Main article paragraph with a semantic note<sup><a id="fnref-1" href="#fn-1" role="doc-noteref">1</a></sup> and a second note<sup><a id="fnref-2" href="#fn-2" role="doc-noteref">2</a></sup>.</p>',
+          '<h2 id="appendix">Appendix</h2>',
+          '<ol>',
+          '<li id="fn-1"><p>First footnote explanation with <a href="https://example.org/cite">citation</a> and <a href="#appendix">the appendix</a>. <a href="#fnref-1" role="doc-backlink">↩</a></p></li>',
+          '<li id="fn-2"><p>Second footnote explanation. <a href="#fnref-2" role="doc-backlink">↩</a></p></li>',
+          '</ol>',
+        ].join(''),
+      });
+
+    mainEl!.scrollTop = 180;
+    mainEl!.scrollTo.mockClear();
+
+    const fn1Link = target.querySelector(
+      'a[href="#user-content-fn-1"]',
+    ) as HTMLAnchorElement;
+    const fn2Link = target.querySelector(
+      'a[href="#user-content-fn-2"]',
+    ) as HTMLAnchorElement;
+    const appendixHeading = target.querySelector(
+      '#user-content-appendix',
+    ) as HTMLElement;
+
+    attachRect(fn1Link, { top: 240, bottom: 260, height: 20, width: 14 });
+    attachRect(fn2Link, { top: 240, bottom: 260, height: 20, width: 14 });
+    attachRect(appendixHeading, { top: 720, bottom: 760, height: 40 });
+
+    // 1. Open fn1 popover, then click fn2Link directly without pressing Escape -> switches popover
+    dispatchPrimaryClick(fn1Link);
+    await flushUi();
+    expect(
+      target.querySelector('[data-footnote-popover]')?.textContent,
+    ).toContain('First footnote explanation');
+
+    dispatchPrimaryClick(fn2Link);
+    await flushUi();
+    const switchedPopover = target.querySelector(
+      '[data-footnote-popover]',
+    ) as HTMLElement;
+    expect(switchedPopover).not.toBeNull();
+    expect(switchedPopover.textContent).toContain('Footnote 2');
+    expect(switchedPopover.textContent).toContain(
+      'Second footnote explanation',
+    );
+    expect(switchedPopover.textContent).not.toContain(
+      'First footnote explanation',
+    );
+    expect(mainEl!.scrollTo).not.toHaveBeenCalled();
+
+    // 2. Clicking the active trigger (fn2Link) again toggles popover closed and restores focus
+    dispatchPrimaryClick(fn2Link);
+    await flushUi();
+    expect(target.querySelector('[data-footnote-popover]')).toBeNull();
+    expect(document.activeElement).toBe(fn2Link);
+
+    // 3. Reopen fn1 popover -> external link and modifier-clicked internal link remain unhandled
+    dispatchPrimaryClick(fn1Link);
+    await flushUi();
+    const popoverBody = target.querySelector(
+      '.reader-footnote-popover-body',
+    ) as HTMLElement;
+    expect(popoverBody).not.toBeNull();
+
+    const externalLink = popoverBody.querySelector(
+      'a[href="https://example.org/cite"]',
+    ) as HTMLAnchorElement;
+    const popoverAppendixLink = popoverBody.querySelector(
+      'a[href="#user-content-appendix"]',
+    ) as HTMLAnchorElement;
+    expect(externalLink).not.toBeNull();
+    expect(popoverAppendixLink).not.toBeNull();
+
+    const externalClick = dispatchPrimaryClick(externalLink);
+    await flushUi();
+    expect(externalClick.defaultPrevented).toBe(false);
+    expect(target.querySelector('[data-footnote-popover]')).not.toBeNull();
+    expect(mainEl!.scrollTo).not.toHaveBeenCalled();
+
+    const modifiedClick = Object.assign(
+      new Event('click', { bubbles: true, cancelable: true }),
+      {
+        button: 0,
+        metaKey: true,
+        ctrlKey: false,
+        shiftKey: false,
+        altKey: false,
+      },
+    );
+    popoverAppendixLink.dispatchEvent(modifiedClick);
+    await flushUi();
+    expect(modifiedClick.defaultPrevented).toBe(false);
+    expect(target.querySelector('[data-footnote-popover]')).not.toBeNull();
+    expect(mainEl!.scrollTo).not.toHaveBeenCalled();
+
+    // 4. Empty '#' fragment prevents default and keeps popover open without scrolling
+    const emptyHashLink = document.createElement('a');
+    emptyHashLink.setAttribute('href', '#');
+    emptyHashLink.textContent = 'empty hash';
+    popoverBody.appendChild(emptyHashLink);
+    const emptyHashClick = dispatchPrimaryClick(emptyHashLink);
+    await flushUi();
+    expect(emptyHashClick.defaultPrevented).toBe(true);
+    expect(target.querySelector('[data-footnote-popover]')).not.toBeNull();
+    expect(mainEl!.scrollTo).not.toHaveBeenCalled();
+
+    // 5. Unmodified primary click on same-document '#appendix' link closes popover, scrolls, and shows return pill
+    const appendixClick = dispatchPrimaryClick(popoverAppendixLink);
+    await flushUi();
+    expect(appendixClick.defaultPrevented).toBe(true);
+    expect(target.querySelector('[data-footnote-popover]')).toBeNull();
+    expect(mainEl!.scrollTo).toHaveBeenCalled();
+    const returnPill = target.querySelector(
+      '[data-reader-return-pill]',
+    ) as HTMLElement;
+    expect(returnPill).not.toBeNull();
+
+    // Returning from the pill restores focus to the original footnote trigger (fn1Link)
+    const returnBtn = returnPill.querySelector('button') as HTMLButtonElement;
+    returnBtn.click();
+    await flushUi();
+    expect(document.activeElement).toBe(fn1Link);
+
+    await unmountPage();
+  });
+
   it('excludes enclosure media players and inline audio/video elements from horizontal reader touch swipes', async () => {
     const dispatchTouchPointer = (
       el: Element,
