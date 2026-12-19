@@ -135,6 +135,10 @@ vi.mock('#lib/offline/db', async (importOriginal) => {
   });
 });
 
+import {
+  clearSessionExpired,
+  isSessionExpired,
+} from '#lib/client/session-auth.ts';
 import { executeArticleTriage } from '#lib/client/triage.ts';
 import {
   activateOfflineUser,
@@ -246,6 +250,7 @@ describe('/history +page.svelte pagination, offline shelf fallback, sign-out cle
     for (const toast of [...getToasts()]) {
       removeToast(toast.id);
     }
+    clearSessionExpired();
     await activateOfflineUser('reader');
   });
 
@@ -259,6 +264,7 @@ describe('/history +page.svelte pagination, offline shelf fallback, sign-out cle
     for (const toast of [...getToasts()]) {
       removeToast(toast.id);
     }
+    clearSessionExpired();
     await clearOfflinePrivateData();
     env.cleanup();
     vi.unstubAllGlobals();
@@ -1901,6 +1907,145 @@ describe('/history +page.svelte pagination, offline shelf fallback, sign-out cle
         env.container.querySelector('[data-reset-history-filters]'),
       ).toBeNull();
       expect(env.document.activeElement).toBe(feedSelect);
+    });
+  });
+
+  it('marks session expired, closes confirm dialog with focus handoff, and preserves articles on 401 clear', async () => {
+    const unsavedArticle: OfflineArticle & { read_at: number } = {
+      id: 'hist-401-unsaved',
+      url: 'https://example.com/unsaved',
+      title: 'Unsaved Story',
+      feed_id: 'feed-tech',
+      feed_title: 'Tech Feed',
+      feed_enabled: true,
+      read: true,
+      read_at: 2_000,
+      saved: false,
+      thumbs_up: false,
+      hidden: false,
+    };
+    const savedArticle: OfflineArticle & { read_at: number } = {
+      id: 'hist-401-saved',
+      url: 'https://example.com/saved',
+      title: 'Saved Story',
+      feed_id: 'feed-tech',
+      feed_title: 'Tech Feed',
+      feed_enabled: true,
+      read: true,
+      read_at: 3_000,
+      saved: true,
+      thumbs_up: false,
+      hidden: false,
+    };
+
+    const reactiveData = createReactiveBox({
+      articles: [savedArticle, unsavedArticle],
+      page: 1,
+      totalPages: 1,
+      totalArticles: 2,
+      initialHasMore: false,
+      nextCursor: null as string | null,
+      snapshotAt: 40_000,
+      snapshotRevision: 13,
+      offlineFallback: false,
+      feedId: '',
+      category: '',
+      range: 'all' as const,
+      from: '',
+      to: '',
+      sort: 'newest' as const,
+    });
+
+    mounted = mount(HistoryPage, {
+      target: mainEl,
+      props: {
+        get data() {
+          return reactiveData.current;
+        },
+      },
+    });
+    flushSync();
+
+    const clearTrigger = env.container.querySelector(
+      '[data-clear-history]',
+    ) as HTMLButtonElement;
+    expect(clearTrigger).toBeTruthy();
+    expect(clearTrigger.disabled).toBe(false);
+    expect(isSessionExpired()).toBe(false);
+
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({ error: 'Unauthorized' }, { status: 401 }),
+    );
+
+    clearTrigger.focus();
+    clearTrigger.click();
+    flushSync();
+
+    const dialog = env.container.querySelector(
+      '[role="alertdialog"]',
+    ) as HTMLElement;
+    expect(dialog).toBeTruthy();
+    const confirmBtn = Array.from(dialog.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Clear history',
+    ) as HTMLButtonElement;
+    expect(confirmBtn).toBeTruthy();
+
+    confirmBtn.focus();
+    confirmBtn.click();
+    flushSync();
+
+    await vi.waitFor(() => {
+      expect(isSessionExpired()).toBe(true);
+      expect(env.container.querySelector('[role="alertdialog"]')).toBeNull();
+      expect(clearTrigger.disabled).toBe(false);
+      expect(env.document.activeElement).toBe(clearTrigger);
+    });
+
+    expect(getToasts()).toContainEqual(
+      expect.objectContaining({
+        type: 'error',
+        message: 'Session expired — sign in to clear reading history.',
+      }),
+    );
+    expect(
+      env.container.querySelector('[data-article-id="hist-401-saved"]'),
+    ).toBeTruthy();
+    expect(
+      env.container.querySelector('[data-article-id="hist-401-unsaved"]'),
+    ).toBeTruthy();
+
+    // Subsequent successful clear resets shared session-expired state
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        success: true,
+        cleared: 1,
+        preservedSaved: 1,
+      }),
+    );
+
+    clearTrigger.click();
+    flushSync();
+    const retryDialog = env.container.querySelector(
+      '[role="alertdialog"]',
+    ) as HTMLElement;
+    const retryConfirmBtn = Array.from(
+      retryDialog.querySelectorAll('button'),
+    ).find(
+      (btn) => btn.textContent?.trim() === 'Clear history',
+    ) as HTMLButtonElement;
+    retryConfirmBtn.focus();
+    retryConfirmBtn.click();
+    flushSync();
+
+    await vi.waitFor(() => {
+      expect(isSessionExpired()).toBe(false);
+      expect(env.container.querySelector('[role="alertdialog"]')).toBeNull();
+      expect(
+        env.container.querySelector('[data-article-id="hist-401-unsaved"]'),
+      ).toBeNull();
+      expect(
+        env.container.querySelector('[data-article-id="hist-401-saved"]'),
+      ).toBeTruthy();
     });
   });
 });

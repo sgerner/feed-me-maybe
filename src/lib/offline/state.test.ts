@@ -534,6 +534,86 @@ describe('offline article visibility', () => {
     });
   });
 
+  it('preserves filter_rule hides across open, unread, history, and searchable visibility even with stale hide_on_open', () => {
+    const filterRuleArticle = {
+      id: 'filter-rule-1',
+      url: 'https://example.com/filter-rule-1',
+      title: 'Rule-blocked story',
+      read: false,
+      saved: false,
+      hidden: true,
+      thumbs_up: false,
+      thumbs_down: false,
+      rejected: false,
+      cleared_at: null,
+      hide_reason: 'filter_rule' as const,
+    };
+
+    const afterOpen = applyMutationToArticle(filterRuleArticle, 'open', {
+      hideOnOpen: true,
+      timestamp: 1_700_000_500,
+    });
+    expect(afterOpen).toMatchObject({
+      hidden: true,
+      hide_reason: 'filter_rule',
+    });
+    expect(afterOpen.hide_on_open).not.toBe(true);
+
+    const readFilterRuleWithStaleOpenFlag = {
+      ...filterRuleArticle,
+      read: true,
+      read_at: 1_700_000_500,
+      hide_on_open: true,
+    };
+    expect(
+      matchesOfflineVisibility(readFilterRuleWithStaleOpenFlag, 'history'),
+    ).toBe(false);
+    expect(
+      matchesOfflineVisibility(readFilterRuleWithStaleOpenFlag, 'searchable'),
+    ).toBe(false);
+    expect(
+      matchesOfflineVisibility(readFilterRuleWithStaleOpenFlag, {
+        showHidden: true,
+      }),
+    ).toBe(false);
+
+    const afterUnread = applyMutationToArticle(
+      readFilterRuleWithStaleOpenFlag,
+      'unread',
+    );
+    expect(afterUnread).toMatchObject({
+      read: false,
+      read_at: null,
+      hidden: true,
+      hide_reason: 'filter_rule',
+    });
+
+    // Explicit hide, thumbs_down, unhide, and restore still update or clear filter_rule hides
+    expect(applyMutationToArticle(filterRuleArticle, 'hide')).toMatchObject({
+      hidden: true,
+      hide_on_open: false,
+      hide_reason: 'manual_hide',
+    });
+    expect(
+      applyMutationToArticle(filterRuleArticle, 'thumbs_down'),
+    ).toMatchObject({
+      hidden: true,
+      thumbs_down: true,
+      rejected: true,
+      hide_reason: 'rejected',
+    });
+    expect(applyMutationToArticle(filterRuleArticle, 'unhide')).toMatchObject({
+      hidden: false,
+      hide_on_open: false,
+      hide_reason: null,
+    });
+    expect(applyMutationToArticle(filterRuleArticle, 'restore')).toMatchObject({
+      hidden: false,
+      hide_on_open: false,
+      hide_reason: null,
+    });
+  });
+
   it('allows paused feed rows when feedId is set and restricts showHidden to preference_model auto-hidden items only', () => {
     const pausedUnread = {
       feed_id: 'feed-paused',

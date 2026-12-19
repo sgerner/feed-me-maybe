@@ -5793,6 +5793,124 @@ describe('offline PWA contract', () => {
       expect(toggleBtn.textContent).toBe('Listen');
     });
 
+    it('preserves filter_rule hides across open with hideOnOpen, unread, recovery, and /history', async () => {
+      const baseArticle = {
+        id: 'filter-rule-1',
+        title: 'Rule Blocked Story',
+        feed_id: 'f-alpha',
+        feed_title: 'Alpha Journal',
+        read: false,
+        saved: false,
+        hidden: true,
+        hide_reason: 'filter_rule',
+        state_changed_at: 4_000,
+      };
+      const pendingOpenMutation = {
+        id: 'mut-open-filter-rule-1',
+        idempotencyKey: 'filter-rule-1:open',
+        scope: 'admin',
+        articleId: 'filter-rule-1',
+        type: 'open',
+        hideOnOpen: true,
+        dedupeKey: 'filter-rule-1:open',
+        sequence: 1,
+        queuedAt: 5_000,
+        attempts: 0,
+        nextAttemptAt: 0,
+        state: 'pending',
+      };
+
+      // 1. /recovery with a queued open (hideOnOpen: true) keeps filter_rule actionable
+      const recoveryEnv = await bootOfflinePage({
+        pathname: '/recovery',
+        metaEntries: [{ key: 'hide-on-open:admin', value: 'true' }],
+        articles: [baseArticle],
+        outbox: [pendingOpenMutation],
+      });
+      const renderedRecoveryIds = Array.from(
+        recoveryEnv.results.querySelectorAll('article[data-article-id]'),
+      ).map((el) => el.getAttribute('data-article-id'));
+      expect(renderedRecoveryIds).toEqual(['filter-rule-1']);
+      const filterRuleBtn = recoveryEnv.document.querySelector(
+        '#recovery-reasons button[data-reason="filter_rule"]',
+      );
+      expect(filterRuleBtn?.textContent).toBe('Filter rule (1)');
+
+      // 2. /history excludes the filter_rule story after open (and with stale hide_on_open: true)
+      const historyEnv = await bootOfflinePage({
+        pathname: '/history',
+        metaEntries: [{ key: 'hide-on-open:admin', value: 'true' }],
+        articles: [
+          baseArticle,
+          {
+            ...baseArticle,
+            id: 'filter-rule-stale',
+            read: true,
+            read_at: 5_000,
+            hide_on_open: true,
+          },
+        ],
+        outbox: [pendingOpenMutation],
+      });
+      expect(
+        historyEnv.results.querySelectorAll('article[data-article-id]').length,
+      ).toBe(0);
+
+      // 3. Opening in reader and marking unread preserves hidden: true and hide_reason: 'filter_rule'
+      // even if a stale hide_on_open: true flag was present on the cached record
+      const readerEnv = await bootOfflinePage({
+        pathname: '/articles/filter-rule-1',
+        metaEntries: [{ key: 'hide-on-open:admin', value: 'true' }],
+        articles: [
+          {
+            ...baseArticle,
+            read: true,
+            read_at: 5_000,
+            hide_on_open: true,
+          },
+        ],
+      });
+
+      const readToggleBtn = readerEnv.results.querySelector(
+        'button[data-action="read"]',
+      ) as HTMLButtonElement;
+      expect(readToggleBtn.textContent).toBe('Mark unread');
+      readToggleBtn.click();
+      await readerEnv.flush();
+
+      const afterUnreadRecord = readerEnv.articleStore.get(
+        'admin\u0000filter-rule-1',
+      );
+      expect(afterUnreadRecord).toMatchObject({
+        read: false,
+        hidden: true,
+        hide_reason: 'filter_rule',
+      });
+
+      // Recovery still shows the item as actionable under filter_rule after marking unread
+      const recoveryAfterUnreadEnv = await bootOfflinePage({
+        pathname: '/recovery',
+        articles: [
+          {
+            ...afterUnreadRecord,
+            id: 'filter-rule-1',
+          },
+        ],
+      });
+      expect(
+        Array.from(
+          recoveryAfterUnreadEnv.results.querySelectorAll(
+            'article[data-article-id]',
+          ),
+        ).map((el) => el.getAttribute('data-article-id')),
+      ).toEqual(['filter-rule-1']);
+      expect(
+        recoveryAfterUnreadEnv.document.querySelector(
+          '#recovery-reasons button[data-reason="filter_rule"]',
+        )?.textContent,
+      ).toBe('Filter rule (1)');
+    });
+
     it('reads hide-on-open:<scope> in offline reader, collapses open -> unread -> read, and updates boosted across reactions', async () => {
       // 1. Default / enabled hide-on-open:<scope> queues 'open' with hideOnOpen: true, hides unsaved article locally,
       // and open -> Mark unread -> Mark read collapses to ['read'] with hidden = false
