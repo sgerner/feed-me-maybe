@@ -419,6 +419,9 @@
   );
   let archivingPrefId = $state<string | null>(null);
   let attributionStatusAnnouncement = $state('');
+  let codeCopyStatusAnnouncement = $state('');
+  let codeCopyAnnouncementTimer: ReturnType<typeof setTimeout> | null = null;
+  let codeCopyAnnouncementGen = 0;
   let attributionBannerEl = $state<HTMLElement | null>(null);
   let restoreStoryBannerButtonEl = $state<HTMLButtonElement | null>(null);
   let attributionMemoryLinkEl = $state<HTMLAnchorElement | null>(null);
@@ -4072,6 +4075,81 @@
     };
   });
 
+  function clearCodeCopyAnnouncement(): void {
+    codeCopyAnnouncementGen += 1;
+    if (codeCopyAnnouncementTimer !== null) {
+      clearTimeout(codeCopyAnnouncementTimer);
+      codeCopyAnnouncementTimer = null;
+    }
+    codeCopyStatusAnnouncement = '';
+  }
+
+  function announceCodeCopy(message: string): void {
+    const gen = ++codeCopyAnnouncementGen;
+    if (codeCopyAnnouncementTimer !== null) {
+      clearTimeout(codeCopyAnnouncementTimer);
+      codeCopyAnnouncementTimer = null;
+    }
+    if (codeCopyStatusAnnouncement === message) {
+      codeCopyStatusAnnouncement = '';
+      void tick().then(() => {
+        if (codeCopyAnnouncementGen !== gen) return;
+        codeCopyStatusAnnouncement = message;
+      });
+    } else {
+      codeCopyStatusAnnouncement = message;
+    }
+    codeCopyAnnouncementTimer = setTimeout(() => {
+      if (codeCopyAnnouncementGen !== gen) return;
+      codeCopyAnnouncementTimer = null;
+      codeCopyStatusAnnouncement = '';
+    }, 2000);
+  }
+
+  async function copyReaderCodeText(text: string): Promise<boolean> {
+    const clipboard = globalThis.navigator?.clipboard;
+    if (clipboard && typeof clipboard.writeText === 'function') {
+      try {
+        await clipboard.writeText(text);
+        return true;
+      } catch {
+        // Fall through to textarea fallback.
+      }
+    }
+    if (typeof document === 'undefined' || !document.body) {
+      return false;
+    }
+    const previousFocus =
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', 'true');
+    textarea.style.position = 'fixed';
+    textarea.style.opacity = '0';
+    textarea.style.pointerEvents = 'none';
+    document.body.appendChild(textarea);
+    try {
+      textarea.select();
+      return typeof document.execCommand === 'function'
+        ? Boolean(document.execCommand('copy'))
+        : false;
+    } catch {
+      return false;
+    } finally {
+      textarea.remove();
+      if (
+        previousFocus &&
+        previousFocus.isConnected &&
+        document.activeElement !== previousFocus &&
+        typeof previousFocus.focus === 'function'
+      ) {
+        previousFocus.focus({ preventScroll: true });
+      }
+    }
+  }
+
   $effect(() => {
     const content = articleContentEl;
     const rendered = renderedArticleContent;
@@ -4109,6 +4187,7 @@
       const wrapper = document.createElement('div');
       wrapper.className = 'reader-code-block';
       wrapper.setAttribute('data-code-block-enhanced', 'true');
+      wrapper.setAttribute('data-no-reader-swipe', '');
 
       const header = document.createElement('div');
       header.className = 'reader-code-header';
@@ -4121,14 +4200,19 @@
         header.append(badge);
       }
 
+      const copyAriaLabel = language ? `Copy ${language} code` : 'Copy code';
+      const copiedAriaLabel = language
+        ? `Copied ${language} code`
+        : 'Copied code';
+      const copiedAnnouncement = language
+        ? `Copied ${language} code to clipboard.`
+        : 'Copied code to clipboard.';
+
       const copyButton = document.createElement('button');
       copyButton.type = 'button';
       copyButton.className = 'reader-code-copy-btn';
       copyButton.textContent = 'Copy';
-      copyButton.setAttribute(
-        'aria-label',
-        language ? `Copy ${language} code` : 'Copy code',
-      );
+      copyButton.setAttribute('aria-label', copyAriaLabel);
 
       let resetTimer: ReturnType<typeof setTimeout> | null = null;
       const clearResetTimer = () => {
@@ -4139,26 +4223,28 @@
       };
 
       const handleCopy = async (): Promise<void> => {
-        const clipboard = globalThis.navigator?.clipboard;
-        if (!clipboard || typeof clipboard.writeText !== 'function') {
-          return;
-        }
         const textToCopy = pre.textContent ?? '';
-        try {
-          await clipboard.writeText(textToCopy);
-        } catch {
+        const copied = await copyReaderCodeText(textToCopy);
+        if (disposed) {
           return;
         }
-        if (disposed) {
+        if (!copied) {
+          addToast(
+            'Could not access clipboard — select and copy manually',
+            'error',
+          );
           return;
         }
         clearResetTimer();
         copyButton.textContent = 'Copied';
+        copyButton.setAttribute('aria-label', copiedAriaLabel);
         copyButton.setAttribute('data-copied', 'true');
+        announceCodeCopy(copiedAnnouncement);
         resetTimer = setTimeout(() => {
           resetTimer = null;
           if (disposed) return;
           copyButton.textContent = 'Copy';
+          copyButton.setAttribute('aria-label', copyAriaLabel);
           copyButton.removeAttribute('data-copied');
         }, 2000);
       };
@@ -4180,6 +4266,7 @@
 
     return () => {
       disposed = true;
+      clearCodeCopyAnnouncement();
       for (const cleanup of cleanups) cleanup();
       for (const { wrapper, pre } of wrappedBlocks) {
         if (wrapper.parentNode) {
@@ -7425,6 +7512,14 @@
           data-auto-hide-status
         >
           {attributionStatusAnnouncement}
+        </div>
+        <div
+          class="sr-only"
+          role="status"
+          aria-live="polite"
+          data-code-copy-status
+        >
+          {codeCopyStatusAnnouncement}
         </div>
 
         {#if showAutoHideAttributionBanner}
