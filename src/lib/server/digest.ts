@@ -3096,6 +3096,9 @@ function queryWindowArticles(
     whereParts.push('a.feed_id = ?');
     params.push(cleanFeedId);
   }
+  if (!cleanCategory && !cleanFeedId) {
+    whereParts.push('COALESCE(f.hide_globally, 0) = 0');
+  }
   const select = `${buildFeedArticleSelect()} WHERE ${whereParts.join(' AND ')} ORDER BY ${rankingOrderExpression('a')} DESC, COALESCE(a.published_at, a.fetched_at) DESC`;
   const rows = db.prepare(select).all(...params) as DigestQueryArticleRow[];
   return rows.map(normalizeDigestArticleRow);
@@ -5773,6 +5776,9 @@ export function getCachedDigestNeighbors(
     if (cachedFeedId) {
       scopeWhereParts.push('a.feed_id = ?');
       scopeParams.push(cachedFeedId);
+    }
+    if (!cachedCategory && !cachedFeedId) {
+      scopeWhereParts.push('COALESCE(f.hide_globally, 0) = 0');
     }
     const scopeSuffix =
       scopeWhereParts.length > 0 ? ` AND ${scopeWhereParts.join(' AND ')}` : '';

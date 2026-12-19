@@ -2382,6 +2382,13 @@ const migrations: Migration[] = [
       ensureColumn(db, 'feeds', 'keep_rules', "TEXT DEFAULT ''");
     },
   },
+  {
+    version: 237,
+    name: 'feed_hide_globally',
+    apply: (db) => {
+      ensureColumn(db, 'feeds', 'hide_globally', 'INTEGER NOT NULL DEFAULT 0');
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {
@@ -2460,6 +2467,7 @@ export function initializeDatabase(): void {
   ensureColumn(db, 'feeds', 'source_metadata', "TEXT DEFAULT '{}'");
   ensureColumn(db, 'feeds', 'custom_title', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'feeds', 'source_type', "TEXT DEFAULT 'rss'");
+  ensureColumn(db, 'feeds', 'hide_globally', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'feeds', 'use_proxy', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'feeds', 'fetch_full_text', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'feeds', 'css_selector', "TEXT DEFAULT ''");

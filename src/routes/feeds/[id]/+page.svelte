@@ -100,6 +100,7 @@
     last_error?: string | null;
     open_mode?: string | null;
     poll_interval_mins?: number | null;
+    hide_globally?: boolean | number | null;
     use_proxy?: boolean | number | null;
     fetch_full_text?: boolean | number | null;
     css_selector?: string | null;
@@ -205,6 +206,7 @@
     feedUrl: string;
     category: string;
     enabled: boolean;
+    hideGlobally: boolean;
     openMode: string;
     pollInterval: string;
     useProxy: boolean;
@@ -225,6 +227,7 @@
       feedUrl: sourceFeed?.url ?? '',
       category: String(sourceFeed?.category ?? ''),
       enabled: Boolean(sourceFeed?.enabled),
+      hideGlobally: Boolean(sourceFeed?.hide_globally),
       openMode: sourceFeed?.open_mode ?? '',
       pollInterval:
         sourceFeed?.poll_interval_mins == null
@@ -280,6 +283,7 @@
   let saveErrorField = $state<SaveSettingsField | null>(null);
   let category = $state(initialBaseline.category);
   let enabled = $state(initialBaseline.enabled);
+  let hideGlobally = $state(initialBaseline.hideGlobally);
   let openMode = $state(initialBaseline.openMode);
   let pollInterval = $state<string | number | null>(
     initialBaseline.pollInterval,
@@ -395,6 +399,7 @@
     String(pollInterval ?? '').trim() !== baseline.pollInterval.trim(),
   );
   const enabledDirty = $derived(enabled !== baseline.enabled);
+  const hideGloballyDirty = $derived(hideGlobally !== baseline.hideGlobally);
   const useProxyDirty = $derived(useProxy !== baseline.useProxy);
   const fetchFullTextDirty = $derived(fetchFullText !== baseline.fetchFullText);
   const cssSelectorDirty = $derived(
@@ -429,6 +434,7 @@
       openModeDirty,
       pollIntervalDirty,
       enabledDirty,
+      hideGloballyDirty,
       useProxyDirty,
       fetchFullTextDirty,
       cssSelectorDirty,
@@ -1058,6 +1064,7 @@
       feedUrl = nextBaseline.feedUrl;
       category = nextBaseline.category;
       enabled = nextBaseline.enabled;
+      hideGlobally = nextBaseline.hideGlobally;
       openMode = nextBaseline.openMode;
       pollInterval = nextBaseline.pollInterval;
       useProxy = nextBaseline.useProxy;
@@ -1084,6 +1091,7 @@
         }
         if (!categoryDirty) category = nextBaseline.category;
         if (!enabledDirty) enabled = nextBaseline.enabled;
+        if (!hideGloballyDirty) hideGlobally = nextBaseline.hideGlobally;
         if (!openModeDirty) openMode = nextBaseline.openMode;
         if (!pollIntervalDirty) pollInterval = nextBaseline.pollInterval;
         if (!useProxyDirty) useProxy = nextBaseline.useProxy;
@@ -1207,6 +1215,7 @@
     feedUrl = nextBaseline.feedUrl;
     category = nextBaseline.category;
     enabled = nextBaseline.enabled;
+    hideGlobally = nextBaseline.hideGlobally;
     openMode = nextBaseline.openMode;
     pollInterval = nextBaseline.pollInterval;
     useProxy = nextBaseline.useProxy;
@@ -1655,6 +1664,7 @@
       const existingUrl = String(feed.url ?? '').trim();
       const existingCategory = normalizeCategory(feed.category);
       const existingEnabled = Boolean(feed.enabled);
+      const existingHideGlobally = Boolean(feed.hide_globally);
       const existingOpenMode = feed.open_mode ?? null;
       const existingPollInterval =
         feed.poll_interval_mins == null
@@ -1698,6 +1708,9 @@
       }
       if (enabled !== existingEnabled) {
         payload.enabled = enabled;
+      }
+      if (hideGlobally !== existingHideGlobally) {
+        payload.hide_globally = hideGlobally;
       }
       if ((openMode || null) !== existingOpenMode) {
         payload.open_mode = openMode || null;
@@ -3487,6 +3500,25 @@
             Feed enabled{@render dirtyBadge(enabledDirty)}
           </span>
         </label>
+        <div class="flex flex-col gap-2 pt-5">
+          <label class="flex items-center gap-3">
+            <input
+              type="checkbox"
+              bind:checked={hideGlobally}
+              class="checkbox"
+              aria-disabled={saving ? 'true' : undefined}
+              onclick={(event) => guardAriaDisabledClick(event, saving)}
+              onkeydown={(event) => guardAriaDisabledKeydown(event, saving)}
+            />
+            <span class="text-sm">
+              Hide from global stream{@render dirtyBadge(hideGloballyDirty)}
+            </span>
+          </label>
+          <p class="text-xs" style="color: var(--color-surface-300);">
+            Keep polling in the background, but omit articles from unscoped
+            global views, unread totals, and digests.
+          </p>
+        </div>
         <div class="flex flex-col gap-2 pt-5">
           <label class="flex items-center gap-3">
             <input

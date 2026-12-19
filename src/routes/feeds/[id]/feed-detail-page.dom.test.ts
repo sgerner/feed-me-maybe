@@ -3082,4 +3082,102 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
       'https://error-fallback.example/feed.xml',
     );
   });
+
+  it('displays saved hide_globally state, tracks dirty changes, and submits hide_globally only when changed', async () => {
+    const patchCalls: Array<Record<string, unknown>> = [];
+    globalThis.__feedDetailTestMocks!.fetchWithCsrf.mockImplementation(
+      async (url: string, init?: RequestInit) => {
+        if (url === '/api/feeds/feed-1' && init?.method === 'PATCH') {
+          const body = JSON.parse(String(init.body ?? '{}')) as Record<
+            string,
+            unknown
+          >;
+          patchCalls.push(body);
+          return new Response(
+            JSON.stringify({
+              feed: {
+                id: 'feed-1',
+                title: 'Alpha Feed',
+                url: 'https://alpha.example.com/rss.xml',
+                category: 'Engineering',
+                enabled: 1,
+                hide_globally: body.hide_globally ? 1 : 0,
+                error_count: 0,
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response('{}', { status: 200 });
+      },
+    );
+
+    const target = mountFeedDetail({
+      feed: {
+        id: 'feed-1',
+        title: 'Alpha Feed',
+        url: 'https://alpha.example.com/rss.xml',
+        category: 'Engineering',
+        enabled: 1,
+        hide_globally: 0,
+        error_count: 0,
+      },
+    });
+
+    // Open settings panel
+    const settingsBtn = Array.from(target.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.includes('Settings'),
+    );
+    expect(settingsBtn).toBeDefined();
+    settingsBtn!.click();
+    flushSync();
+
+    const hideLabel = Array.from(target.querySelectorAll('label')).find((el) =>
+      el.textContent?.includes('Hide from global stream'),
+    );
+    expect(hideLabel).toBeDefined();
+    const hideCheckbox = hideLabel!.querySelector(
+      'input[type="checkbox"]',
+    ) as HTMLInputElement;
+    expect(hideCheckbox).not.toBeNull();
+    expect(hideCheckbox.checked).toBe(false);
+    expect(hideLabel!.textContent).not.toContain('Modified');
+
+    // Toggle checkbox -> marks dirty
+    hideCheckbox.checked = true;
+    hideCheckbox.dispatchEvent(new Event('change', { bubbles: true }));
+    flushSync();
+    expect(hideLabel!.textContent).toContain('Modified');
+
+    // Save -> sends hide_globally: true
+    const saveBtn = Array.from(target.querySelectorAll('button')).find((btn) =>
+      btn.textContent?.includes('Save Changes'),
+    );
+    expect(saveBtn).toBeDefined();
+    saveBtn!.click();
+    await tick();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    flushSync();
+
+    expect(patchCalls).toHaveLength(1);
+    expect(patchCalls[0]).toEqual({ hide_globally: true });
+    expect(hideLabel!.textContent).not.toContain('Modified');
+    expect(hideCheckbox.checked).toBe(true);
+
+    // Changing another field without changing hide_globally omits hide_globally from payload
+    const titleInput = target.querySelector(
+      'input[type="text"]',
+    ) as HTMLInputElement | null;
+    expect(titleInput).not.toBeNull();
+    titleInput!.value = 'Alpha Feed Renamed';
+    titleInput!.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    saveBtn!.click();
+    await tick();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    flushSync();
+
+    expect(patchCalls).toHaveLength(2);
+    expect(patchCalls[1]).not.toHaveProperty('hide_globally');
+  });
 });

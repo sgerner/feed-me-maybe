@@ -107,7 +107,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   const db = getDb();
   const existing = db
     .prepare(
-      `SELECT url, title, custom_title, source_type, enabled, use_proxy, fetch_full_text, css_selector, remove_selector, block_rules, keep_rules, auth_username, auth_password, cookie_header, user_agent, poll_interval_mins, error_count, last_error, poll_suspended_reason, redirected_from_url, source_metadata FROM feeds WHERE id = ?`,
+      `SELECT url, title, custom_title, source_type, enabled, hide_globally, use_proxy, fetch_full_text, css_selector, remove_selector, block_rules, keep_rules, auth_username, auth_password, cookie_header, user_agent, poll_interval_mins, error_count, last_error, poll_suspended_reason, redirected_from_url, source_metadata FROM feeds WHERE id = ?`,
     )
     .get(params.id) as
     | {
@@ -117,6 +117,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         source_type: string | null;
         source_metadata?: string | null;
         enabled: number;
+        hide_globally: number;
         use_proxy: number;
         fetch_full_text: number;
         css_selector: string | null;
@@ -222,6 +223,17 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       Boolean(existing.poll_suspended_reason?.trim());
     updates.push('enabled = ?');
     values.push(body.enabled ? 1 : 0);
+  }
+
+  if (body.hide_globally !== undefined) {
+    if (typeof body.hide_globally !== 'boolean') {
+      return Response.json(
+        { error: 'hide_globally must be a boolean' },
+        { status: 400 },
+      );
+    }
+    updates.push('hide_globally = ?');
+    values.push(body.hide_globally ? 1 : 0);
   }
 
   let nextUseProxy: boolean | undefined;

@@ -219,6 +219,8 @@ function queryGlobalStreamNeighbors(
     if (normalizedCategory) {
       targetWhereParts.push('normalize_category(f.category) = ?');
       targetParams.push(normalizedCategory);
+    } else {
+      targetWhereParts.push('COALESCE(f.hide_globally, 0) = 0');
     }
 
     const targetTs = resolveAnchoredChronologicalTargetTimestamp(
@@ -256,6 +258,8 @@ function queryGlobalStreamNeighbors(
   if (normalizedCategory) {
     targetWhereParts.push('normalize_category(f.category) = ?');
     targetParams.push(normalizedCategory);
+  } else {
+    targetWhereParts.push('COALESCE(f.hide_globally, 0) = 0');
   }
 
   const target = db
