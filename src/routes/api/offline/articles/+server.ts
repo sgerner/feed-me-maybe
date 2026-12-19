@@ -49,6 +49,7 @@ const MAX_TARGETED_IDS = 50;
 const MAX_TARGETED_BODY_CHARS = 512 * 1024;
 const OFFLINE_UNREAD_VISIBLE_WHERE = `
   a.read = 0 AND f.enabled = 1
+  AND COALESCE(f.hide_globally, 0) = 0
   AND COALESCE(a.hidden, 0) = 0
   AND COALESCE(a.rejected, 0) = 0
   AND COALESCE(a.thumbs_down, 0) = 0
@@ -280,6 +281,7 @@ export const GET: RequestHandler = async ({ locals, request, url }) => {
           AND a.saved = 0
           AND a.read = 1
           AND f.enabled = 1
+          AND COALESCE(f.hide_globally, 0) = 0
           AND (COALESCE(a.hidden, 0) = 0 OR ${buildPureHideOnOpenWhereClause('a')})
           AND COALESCE(a.rejected, 0) = 0
           AND COALESCE(a.thumbs_down, 0) = 0

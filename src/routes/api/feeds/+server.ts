@@ -223,7 +223,7 @@ export const GET: RequestHandler = async ({ locals }) => {
   const rows = db
     .prepare(
       `SELECT f.id, f.url, f.title, f.description, f.site_url, f.category,
-              f.icon_url, f.enabled, f.use_proxy, f.fetch_full_text, f.css_selector, f.remove_selector,
+              f.icon_url, f.enabled, f.hide_globally, f.use_proxy, f.fetch_full_text, f.css_selector, f.remove_selector,
               f.auth_username, f.user_agent, f.auth_password, f.cookie_header,
               f.error_count, f.poll_suspended_reason, f.last_http_status, f.redirected_from_url, f.last_fetch_status, f.last_fetch_at, f.last_error,
               f.source_type, f.source_metadata, f.created_at, f.updated_at,

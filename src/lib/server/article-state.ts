@@ -2884,6 +2884,7 @@ export function getUnreadCounts(): UnreadCounts {
       FROM articles a
       JOIN feeds f ON f.id = a.feed_id
       WHERE f.enabled = 1
+        AND COALESCE(f.hide_globally, 0) = 0
     `,
     )
     .get() as Record<string, number>;

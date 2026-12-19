@@ -59,6 +59,9 @@ export const feeds = sqliteTable('feeds', {
   category: text('category').default(''),
   iconUrl: text('icon_url').default(''),
   enabled: integer('enabled', { mode: 'boolean' }).notNull().default(true),
+  hideGlobally: integer('hide_globally', { mode: 'boolean' })
+    .notNull()
+    .default(false),
   useProxy: integer('use_proxy', { mode: 'boolean' }).notNull().default(false),
   fetchFullText: integer('fetch_full_text', { mode: 'boolean' })
     .notNull()

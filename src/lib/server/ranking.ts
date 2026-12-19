@@ -757,8 +757,12 @@ export function buildGlobalStreamFilter(
   const parts: string[] = [];
   const params: Array<string | number> = [];
 
+  const category = normalizeCategory(options.category);
   if (!options.feedId) {
     parts.push('f.enabled = 1');
+    if (!category) {
+      parts.push('COALESCE(f.hide_globally, 0) = 0');
+    }
   }
   if (
     options.visibleSnapshotAt !== undefined &&
@@ -786,7 +790,6 @@ export function buildGlobalStreamFilter(
     );
   }
 
-  const category = normalizeCategory(options.category);
   if (category) {
     parts.push('normalize_category(f.category) = ?');
     params.push(category);
