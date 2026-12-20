@@ -3334,4 +3334,118 @@ describe('settings API mutations', () => {
         .get(),
     ).toEqual(fencedInteraction);
   });
+
+  it('validates, trims, normalizes, persists, and loads global filter rules via POST /api/settings and /settings loader', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { MAX_FEED_FILTER_RULES_CHARS } =
+      await import('#lib/server/feed/filter-rules.ts');
+    const { load: loadSettings } = await import('../../settings/+page.server');
+    const db = getDb();
+
+    // 1. Individual key mutations trim and normalize newline-separated rules
+    const blockRes = await POST({
+      request: new Request('http://localhost/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          key: 'global_block_rules',
+          value: '  Sponsored  \r\n\n  title:Podcast  \n',
+        }),
+      }),
+      locals: { sessionId: 'test-session' },
+    } as Parameters<typeof POST>[0]);
+    expect(blockRes.status).toBe(200);
+    expect(await blockRes.json()).toMatchObject({
+      success: true,
+      globalBlockRules: 'Sponsored\ntitle:Podcast',
+      globalKeepRules: '',
+    });
+
+    const keepRes = await POST({
+      request: new Request('http://localhost/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          key: 'global_keep_rules',
+          value: '  SQLite \n\n  tag:release  ',
+        }),
+      }),
+      locals: { sessionId: 'test-session' },
+    } as Parameters<typeof POST>[0]);
+    expect(keepRes.status).toBe(200);
+    expect(await keepRes.json()).toMatchObject({
+      success: true,
+      globalBlockRules: 'Sponsored\ntitle:Podcast',
+      globalKeepRules: 'SQLite\ntag:release',
+    });
+
+    // Settings loader returns the saved normalized global rules
+    const loaded = (await loadSettings({
+      locals: { sessionId: 'test-session' },
+    } as never)) as {
+      globalBlockRules: string;
+      globalKeepRules: string;
+    };
+    expect(loaded.globalBlockRules).toBe('Sponsored\ntitle:Podcast');
+    expect(loaded.globalKeepRules).toBe('SQLite\ntag:release');
+
+    // 2. Rejects combined length exceeding MAX_FEED_FILTER_RULES_CHARS with HTTP 400
+    const tooLongRes = await POST({
+      request: new Request('http://localhost/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          key: 'global_filter_rules',
+          value: JSON.stringify({
+            global_block_rules: 'a'.repeat(2500),
+            global_keep_rules: 'b'.repeat(MAX_FEED_FILTER_RULES_CHARS - 2499),
+          }),
+        }),
+      }),
+      locals: { sessionId: 'test-session' },
+    } as Parameters<typeof POST>[0]);
+    expect(tooLongRes.status).toBe(400);
+    const tooLongPayload = (await tooLongRes.json()) as {
+      success: boolean;
+      message: string;
+      field: string;
+    };
+    expect(tooLongPayload.success).toBe(false);
+    expect(tooLongPayload.message).toContain(
+      String(MAX_FEED_FILTER_RULES_CHARS),
+    );
+    expect(tooLongPayload.field).toBe('global_block_rules');
+
+    // 3. Atomic global_filter_rules mutation saves both and clears cleanly
+    const clearRes = await POST({
+      request: new Request('http://localhost/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          key: 'global_filter_rules',
+          value: JSON.stringify({
+            global_block_rules: '   \n  ',
+            global_keep_rules: '',
+          }),
+        }),
+      }),
+      locals: { sessionId: 'test-session' },
+    } as Parameters<typeof POST>[0]);
+    expect(clearRes.status).toBe(200);
+    expect(await clearRes.json()).toMatchObject({
+      success: true,
+      globalBlockRules: '',
+      globalKeepRules: '',
+    });
+    expect(
+      db
+        .prepare(
+          "SELECT key, value FROM app_settings WHERE key IN ('global_block_rules', 'global_keep_rules') ORDER BY key",
+        )
+        .all(),
+    ).toEqual([
+      { key: 'global_block_rules', value: '' },
+      { key: 'global_keep_rules', value: '' },
+    ]);
+  });
 });

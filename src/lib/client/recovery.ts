@@ -85,6 +85,7 @@ export type RecoveryArticle = {
   matchedFeatures?: AutoHideAttributionFeature[];
   filterRuleMatch?: string | null;
   filterRuleType?: 'block' | 'keep' | null;
+  filterRuleScope?: 'global' | 'feed' | null;
   stateChangedAt?: number | null;
   cached?: RecoveryCachedArticle;
 };
@@ -263,6 +264,7 @@ export function toOfflineCacheArticle(
     matched_features: cachedMatchedFeatures,
     filter_rule_match: cachedFilterRuleMatch,
     filter_rule_type: cachedFilterRuleType,
+    filter_rule_scope: cachedFilterRuleScope,
     ...cachedWithoutMatchedFeatures
   } = article.cached ?? {};
   const resolvedMatchedFeatures =
@@ -282,6 +284,12 @@ export function toOfflineCacheArticle(
       ? article.filterRuleType !== undefined
         ? article.filterRuleType
         : cachedFilterRuleType
+      : undefined;
+  const resolvedFilterRuleScope =
+    isHiddenOrRejected && reason === 'filter_rule'
+      ? article.filterRuleScope !== undefined
+        ? article.filterRuleScope
+        : cachedFilterRuleScope
       : undefined;
   return {
     ...cachedWithoutMatchedFeatures,
@@ -325,6 +333,10 @@ export function toOfflineCacheArticle(
           ...(resolvedFilterRuleType === 'block' ||
           resolvedFilterRuleType === 'keep'
             ? { filter_rule_type: resolvedFilterRuleType }
+            : {}),
+          ...(resolvedFilterRuleScope === 'global' ||
+          resolvedFilterRuleScope === 'feed'
+            ? { filter_rule_scope: resolvedFilterRuleScope }
             : {}),
         }
       : {}),
@@ -378,6 +390,10 @@ export function mapCachedToRecoveryArticle(
           ...(item.filter_rule_type === 'block' ||
           item.filter_rule_type === 'keep'
             ? { filterRuleType: item.filter_rule_type }
+            : {}),
+          ...(item.filter_rule_scope === 'global' ||
+          item.filter_rule_scope === 'feed'
+            ? { filterRuleScope: item.filter_rule_scope }
             : {}),
         }
       : {}),

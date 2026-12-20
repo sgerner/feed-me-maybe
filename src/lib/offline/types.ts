@@ -141,6 +141,7 @@ export interface OfflineArticle {
   matched_features?: AutoHideAttributionFeature[];
   filter_rule_match?: string | null;
   filter_rule_type?: 'block' | 'keep' | null;
+  filter_rule_scope?: 'global' | 'feed' | null;
   state_changed_at?: number | null;
   heuristic_score?: number | null;
   combined_score?: number | null;

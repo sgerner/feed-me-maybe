@@ -5,6 +5,7 @@ import { fail } from '@sveltejs/kit';
 import { isArticleOpenMode } from '#lib/constants/article-open-modes.ts';
 import { isArticleSort, isFeedFilter } from '#lib/constants/article-sort.ts';
 import { isJevConfigured, isSubqConfigured } from '#lib/server/ai/jev.ts';
+import { getGlobalFilterRules } from '#lib/server/feed/filter-rules.ts';
 import { getRankingProvider } from '#lib/server/ranking-provider.ts';
 import { getGlobalStreamDefaults } from '#lib/server/settings.ts';
 
@@ -25,6 +26,7 @@ export const load: PageServerLoad = async ({ locals }) => {
     .prepare("SELECT value FROM app_settings WHERE key = 'mark_read_on_scroll'")
     .get() as { value: string } | undefined;
   const streamDefaults = getGlobalStreamDefaults(db);
+  const globalFilterRules = getGlobalFilterRules(db);
 
   return {
     pollInterval: parseInt(pollInterval?.value || '15', 10),
@@ -33,6 +35,8 @@ export const load: PageServerLoad = async ({ locals }) => {
     markReadOnScroll: markReadOnScroll?.value === 'true',
     defaultArticleSort: streamDefaults.defaultArticleSort,
     defaultFeedFilter: streamDefaults.defaultFeedFilter,
+    globalBlockRules: globalFilterRules.blockRules,
+    globalKeepRules: globalFilterRules.keepRules,
     rankingProvider: getRankingProvider(),
     rankingProviderConfigured: {
       jev: isJevConfigured(),

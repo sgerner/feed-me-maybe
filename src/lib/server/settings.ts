@@ -30,6 +30,12 @@ import {
   queueActiveWindowRankingRefresh,
   refreshRankingAfterGlobalProfileMutation,
 } from '#lib/server/ranking-freshness.ts';
+import {
+  GLOBAL_BLOCK_RULES_SETTING_KEY,
+  GLOBAL_KEEP_RULES_SETTING_KEY,
+  getGlobalFilterRules,
+  parseFeedFilterRulesFields,
+} from '#lib/server/feed/filter-rules.ts';
 
 export const USER_ARCHIVED_PREFERENCE_WHERE = `
   archive_reason IN ('user_deleted', 'reset_training')
@@ -789,16 +795,140 @@ export function applySettingsMutation(
 ): {
   success: boolean;
   message?: string;
+  field?: 'global_block_rules' | 'global_keep_rules';
   provider?: string;
   configured?: boolean;
   changed?: boolean;
   defaultArticleSort?: ArticleSort;
   defaultFeedFilter?: FeedFilter;
+  globalBlockRules?: string;
+  globalKeepRules?: string;
   restoredCount?: number;
 } {
   const db = getDb();
 
   if (key === 'ranking_provider') return updateRankingProvider(value);
+
+  if (
+    key === GLOBAL_BLOCK_RULES_SETTING_KEY ||
+    key === GLOBAL_KEEP_RULES_SETTING_KEY
+  ) {
+    const existing = getGlobalFilterRules(db);
+    const parsed = parseFeedFilterRulesFields(
+      key === GLOBAL_BLOCK_RULES_SETTING_KEY
+        ? { block_rules: value }
+        : { keep_rules: value },
+      existing,
+    );
+    if (!parsed.valid) {
+      return {
+        success: false,
+        message: parsed.error,
+        field:
+          parsed.field === 'keep_rules'
+            ? GLOBAL_KEEP_RULES_SETTING_KEY
+            : GLOBAL_BLOCK_RULES_SETTING_KEY,
+      };
+    }
+    const now = Date.now();
+    if (key === GLOBAL_BLOCK_RULES_SETTING_KEY) {
+      upsertAppSetting(
+        db,
+        GLOBAL_BLOCK_RULES_SETTING_KEY,
+        parsed.blockRules,
+        now,
+      );
+    } else {
+      upsertAppSetting(
+        db,
+        GLOBAL_KEEP_RULES_SETTING_KEY,
+        parsed.keepRules,
+        now,
+      );
+    }
+    return {
+      success: true,
+      globalBlockRules: parsed.blockRules,
+      globalKeepRules: parsed.keepRules,
+      message:
+        key === GLOBAL_BLOCK_RULES_SETTING_KEY
+          ? 'Global block rules saved.'
+          : 'Global keep rules saved.',
+    };
+  }
+
+  if (key === 'global_filter_rules') {
+    let payload: unknown;
+    try {
+      payload = JSON.parse(value);
+    } catch {
+      return {
+        success: false,
+        message: 'Invalid global filter rules payload.',
+      };
+    }
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      return {
+        success: false,
+        message: 'Invalid global filter rules payload.',
+      };
+    }
+    const candidate = payload as {
+      global_block_rules?: unknown;
+      global_keep_rules?: unknown;
+    };
+    const hasBlock = candidate.global_block_rules !== undefined;
+    const hasKeep = candidate.global_keep_rules !== undefined;
+    if (!hasBlock && !hasKeep) {
+      return {
+        success: false,
+        message: 'Specify global block or keep rules to save.',
+      };
+    }
+    const existing = getGlobalFilterRules(db);
+    const parsed = parseFeedFilterRulesFields(
+      {
+        ...(hasBlock ? { block_rules: candidate.global_block_rules } : {}),
+        ...(hasKeep ? { keep_rules: candidate.global_keep_rules } : {}),
+      },
+      existing,
+    );
+    if (!parsed.valid) {
+      return {
+        success: false,
+        message: parsed.error,
+        field:
+          parsed.field === 'keep_rules'
+            ? GLOBAL_KEEP_RULES_SETTING_KEY
+            : GLOBAL_BLOCK_RULES_SETTING_KEY,
+      };
+    }
+    const now = Date.now();
+    db.transaction(() => {
+      if (parsed.blockRulesProvided) {
+        upsertAppSetting(
+          db,
+          GLOBAL_BLOCK_RULES_SETTING_KEY,
+          parsed.blockRules,
+          now,
+        );
+      }
+      if (parsed.keepRulesProvided) {
+        upsertAppSetting(
+          db,
+          GLOBAL_KEEP_RULES_SETTING_KEY,
+          parsed.keepRules,
+          now,
+        );
+      }
+    }).immediate();
+    return {
+      success: true,
+      globalBlockRules: parsed.blockRules,
+      globalKeepRules: parsed.keepRules,
+      message: 'Global filter rules saved.',
+    };
+  }
 
   if (key === 'default_article_sort') {
     if (!isArticleSort(value)) {

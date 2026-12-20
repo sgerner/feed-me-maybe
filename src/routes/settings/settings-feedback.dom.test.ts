@@ -1320,4 +1320,113 @@ describe('Settings inline feedback, memory archive controls, and status retry in
       { sort: 'ranked', feedFilter: 'all', markReadOnScroll: true },
     ]);
   });
+
+  it('displays saved global filter rules, saves normalized edits via CSRF fetch, and renders inline error feedback', async () => {
+    const setTextareaValue = (el: HTMLTextAreaElement, value: string) => {
+      el.value = value;
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+
+    mounted = mount(SettingsGeneralPage, {
+      target: domEnv.container,
+      props: {
+        data: {
+          userId: 'admin',
+          pollInterval: 15,
+          articleOpenMode: 'app',
+          hideOnOpen: false,
+          rankingProvider: 'jev',
+          rankingProviderConfigured: { jev: true, subq: false },
+          globalBlockRules: 'Sponsored',
+          globalKeepRules: 'SQLite',
+        } as never,
+        form: null,
+      },
+    });
+    flushSync();
+    await tick();
+
+    const blockTextarea = domEnv.container.querySelector<HTMLTextAreaElement>(
+      '#global-block-rules',
+    )!;
+    const keepTextarea =
+      domEnv.container.querySelector<HTMLTextAreaElement>(
+        '#global-keep-rules',
+      )!;
+    const saveButton = domEnv.container.querySelector<HTMLButtonElement>(
+      '#save-global-filter-rules-trigger',
+    )!;
+
+    expect(blockTextarea.value).toBe('Sponsored');
+    expect(keepTextarea.value).toBe('SQLite');
+    expect(saveButton.getAttribute('aria-disabled')).toBe('true');
+
+    // Edit and save successfully
+    setTextareaValue(blockTextarea, '  Sponsored  \n\n  title:Podcast  ');
+    flushSync();
+    await tick();
+    expect(saveButton.getAttribute('aria-disabled')).toBe('false');
+
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          success: true,
+          globalBlockRules: 'Sponsored\ntitle:Podcast',
+          globalKeepRules: 'SQLite',
+          message: 'Global filter rules saved.',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+
+    saveButton.click();
+    await vi.waitFor(() => {
+      const status = domEnv.container.querySelector<HTMLElement>(
+        '#global-filter-rules-status',
+      );
+      expect(status?.textContent).toContain('Global filter rules saved.');
+    });
+
+    expect(blockTextarea.value).toBe('Sponsored\ntitle:Podcast');
+    expect(saveButton.getAttribute('aria-disabled')).toBe('true');
+    expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledWith(
+      '/api/settings',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          key: 'global_filter_rules',
+          value: JSON.stringify({
+            global_block_rules: '  Sponsored  \n\n  title:Podcast  ',
+            global_keep_rules: 'SQLite',
+          }),
+        }),
+      }),
+    );
+
+    // Inline error feedback on 400 validation error
+    setTextareaValue(keepTextarea, 'x'.repeat(50));
+    flushSync();
+    await tick();
+
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          success: false,
+          field: 'global_keep_rules',
+          message:
+            'Combined block and keep rules must be 4000 characters or fewer.',
+        }),
+        { status: 400, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+
+    saveButton.click();
+    await vi.waitFor(() => {
+      const errorEl = domEnv.container.querySelector<HTMLElement>(
+        '#global-filter-rules-error',
+      );
+      expect(errorEl?.textContent).toContain('4000 characters or fewer');
+    });
+    expect(keepTextarea.getAttribute('aria-invalid')).toBe('true');
+  });
 });

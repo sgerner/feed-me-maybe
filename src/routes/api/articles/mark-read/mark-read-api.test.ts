@@ -6,7 +6,9 @@ import {
   getArticleState,
   getUnreadCounts,
   markArticlesReadByScope,
+  undoArticleState,
 } from '#lib/server/article-state.ts';
+import { getRankingFeedbackRevision } from '#lib/server/ranking-freshness.ts';
 import { POST as markReadPost } from './+server.ts';
 import { POST as undoPost } from '../../article-state/undo/+server.ts';
 
@@ -538,5 +540,77 @@ describe('POST /api/articles/mark-read and markArticlesReadByScope', () => {
     expect(feedResult.markedCount).toBe(2);
     expect(getArticleState('news-1')?.read).toBe(true);
     expect(getArticleState('news-2')?.read).toBe(true);
+  });
+
+  it('preserves cached ranking scores and avoids ranking_refresh_queue when undoing markArticlesReadByScope', () => {
+    const db = getDb();
+    const now = Date.now();
+    const processedAt = now - 60_000;
+    const ids = Array.from({ length: 20 }, (_, i) => `scored-${i}`);
+
+    for (const [index, id] of ids.entries()) {
+      insertArticle({
+        id,
+        feedId: 'feed-tech',
+        publishedAt: now - (index + 1) * 60_000,
+        fetchedAt: now - (index + 1) * 60_000,
+      });
+      const jevScore = Number((0.6 + index * 0.01).toFixed(2));
+      const heuristicScore = Number((0.4 + index * 0.01).toFixed(2));
+      const combinedScore = Number((0.55 + index * 0.01).toFixed(2));
+      db.prepare(
+        `UPDATE articles
+         SET jev_score = ?,
+             jev_processed_at = ?,
+             heuristic_score = ?,
+             combined_score = ?
+         WHERE id = ?`,
+      ).run(jevScore, processedAt, heuristicScore, combinedScore, id);
+    }
+
+    const revBefore = getRankingFeedbackRevision();
+    const markResult = markArticlesReadByScope({ feedId: 'feed-tech' });
+    expect(markResult.markedCount).toBe(20);
+    expect(markResult.operationId).toBeTypeOf('string');
+    expect(getRankingFeedbackRevision()).toBe(revBefore);
+    if (!markResult.operationId) {
+      throw new Error('Expected operationId from markArticlesReadByScope');
+    }
+
+    const undoResult = undoArticleState(markResult.operationId);
+    expect(undoResult.restoredArticleIds).toHaveLength(20);
+    expect(undoResult.conflicts).toEqual([]);
+    expect(getRankingFeedbackRevision()).toBe(revBefore);
+
+    const queueCount = (
+      db.prepare('SELECT COUNT(*) AS c FROM ranking_refresh_queue').get() as {
+        c: number;
+      }
+    ).c;
+    expect(queueCount).toBe(0);
+
+    const rows = db
+      .prepare(
+        `SELECT id, read, jev_score, jev_processed_at, heuristic_score, combined_score
+         FROM articles
+         WHERE id IN (SELECT value FROM json_each(?))`,
+      )
+      .all(JSON.stringify(ids)) as Array<{
+      id: string;
+      read: number;
+      jev_score: number | null;
+      jev_processed_at: number | null;
+      heuristic_score: number | null;
+      combined_score: number | null;
+    }>;
+    expect(rows).toHaveLength(20);
+    for (const row of rows) {
+      const index = Number(row.id.replace('scored-', ''));
+      expect(row.read).toBe(0);
+      expect(row.jev_score).toBe(Number((0.6 + index * 0.01).toFixed(2)));
+      expect(row.jev_processed_at).toBe(processedAt);
+      expect(row.heuristic_score).toBe(Number((0.4 + index * 0.01).toFixed(2)));
+      expect(row.combined_score).toBe(Number((0.55 + index * 0.01).toFixed(2)));
+    }
   });
 });
