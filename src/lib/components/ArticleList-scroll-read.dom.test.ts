@@ -20,7 +20,9 @@ const csrfMocks = vi.hoisted(() => ({
 }));
 
 const offlineMocks = vi.hoisted(() => ({
-  applyMutationToCachedArticle: vi.fn(async () => undefined),
+  applyMutationToCachedArticle: vi.fn<
+    (scope: string, articleId: string, action: string) => Promise<void>
+  >(async () => undefined),
   cacheArticles: vi.fn(async () => undefined),
   clearSupersededOfflineMutations: vi.fn(async () => undefined),
   enqueueOfflineMutation: vi.fn(async () => ({})),
@@ -840,5 +842,139 @@ describe('ArticleList opt-in mark-as-read on scroll', () => {
 
     const undoToast = getToasts().find((t) => Boolean(t.action));
     expect(undoToast?.message).toBe('Marked 1 article as read');
+  });
+
+  it('propagates scroll-read to unread cluster siblings without modifying already-read members and restores only changed members on Undo', async () => {
+    (
+      pageState.page.data.globalSettings as Record<string, unknown>
+    ).markReadOnScroll = true;
+
+    mounted = mount(ArticleList, {
+      target: domEnv.container,
+      props: {
+        articles: [
+          {
+            id: 'rep-1',
+            url: 'https://blog.example.com/clustered-launch',
+            title: 'Clustered Launch Story',
+            summary: '<p>Clustered summary</p>',
+            feed_id: 'feed-blog',
+            feed_title: 'Source Blog',
+            read: false,
+            saved: false,
+            hidden: false,
+            clusterMembers: [
+              {
+                id: 'sib-unread',
+                feedId: 'feed-hn',
+                feedTitle: 'Hacker News',
+                url: 'https://news.ycombinator.com/item?id=101',
+                commentsUrl: 'https://news.ycombinator.com/item?id=101',
+                read: false,
+              },
+              {
+                id: 'sib-already-read',
+                feedId: 'feed-lobsters',
+                feedTitle: 'Lobsters',
+                url: 'https://lobste.rs/s/abc',
+                commentsUrl: 'https://lobste.rs/s/abc',
+                read: true,
+              },
+            ],
+          },
+          ...makeArticles(2),
+        ],
+      },
+    });
+    flushSync();
+    await tick();
+
+    const clusterCard =
+      domEnv.container.querySelector<HTMLElement>('#article-rep-1')!;
+    const toggleBtn = clusterCard.querySelector<HTMLButtonElement>(
+      '[data-cluster-toggle="rep-1"]',
+    )!;
+    toggleBtn.click();
+    flushSync();
+
+    const getSiblingRowText = (feedTitle: string) => {
+      const panel = clusterCard.querySelector('[data-cluster-panel="rep-1"]');
+      const rows = Array.from(panel?.querySelectorAll('li') ?? []);
+      return (
+        rows.find((row) => row.textContent?.includes(feedTitle))?.textContent ??
+        ''
+      );
+    };
+
+    // Initial state: unread sibling has no Read badge, already-read sibling shows Read
+    expect(getSiblingRowText('Hacker News')).not.toContain('Read');
+    expect(getSiblingRowText('Lobsters')).toContain('Read');
+
+    // Scroll down past the clustered card and allow debounce to flush
+    scrollMainTo(420);
+    ioControl.triggerExit(clusterCard, { bottom: -60, rootTop: 0 });
+    await vi.advanceTimersByTimeAsync(550);
+    flushSync();
+    await tick();
+
+    // Only representative + unread sibling are sent to /api/article-state; already-read sibling is untouched
+    const batchCalls = getArticleStateBatchCalls();
+    expect(batchCalls).toHaveLength(1);
+    const readPayload = JSON.parse(String(batchCalls[0]![1]?.body ?? '{}')) as {
+      action: string;
+      articleIds: string[];
+    };
+    expect(readPayload.action).toBe('read');
+    expect(readPayload.articleIds).toEqual(['rep-1', 'sib-unread']);
+
+    // Both representative and previously-unread sibling now show Read; already-read sibling stays Read
+    expect(
+      clusterCard.querySelector(
+        'button[aria-label="Mark as unread Clustered Launch Story"]',
+      ),
+    ).not.toBeNull();
+    expect(getSiblingRowText('Hacker News')).toContain('Read');
+    expect(getSiblingRowText('Lobsters')).toContain('Read');
+
+    // Trigger Undo from the batch toast
+    const undoToast = getToasts().find((t) => Boolean(t.action));
+    expect(undoToast?.action?.label).toBe('Undo');
+    offlineMocks.applyMutationToCachedArticle.mockClear();
+
+    await undoToast!.action!.run();
+    flushSync();
+    await tick();
+
+    const undoCalls = csrfMocks.fetchWithCsrf.mock.calls.filter(
+      ([url]) => url === '/api/article-state/undo',
+    );
+    expect(undoCalls).toHaveLength(1);
+    const undoPayload = JSON.parse(String(undoCalls[0]![1]?.body ?? '{}')) as {
+      operationId: string;
+    };
+    expect(undoPayload.operationId).toBe('op-rep-1,sib-unread');
+
+    // Cached unread mutations only touch rep-1 and sib-unread, never sib-already-read
+    const cachedUnreadIds = offlineMocks.applyMutationToCachedArticle.mock.calls
+      .filter(([, , action]) => action === 'unread')
+      .map(([, id]) => id);
+    expect(cachedUnreadIds).toEqual(['rep-1', 'sib-unread']);
+
+    // Representative and previously-unread sibling are restored to unread; already-read sibling remains Read
+    expect(
+      clusterCard.querySelector(
+        'button[aria-label="Mark as read Clustered Launch Story"]',
+      ),
+    ).not.toBeNull();
+    expect(getSiblingRowText('Hacker News')).not.toContain('Read');
+    expect(getSiblingRowText('Lobsters')).toContain('Read');
+
+    // Scrolling past the undone clustered card again in the same session does not re-mark it
+    scrollMainTo(620);
+    ioControl.triggerExit(clusterCard, { bottom: -120, rootTop: 0 });
+    await vi.advanceTimersByTimeAsync(600);
+    flushSync();
+    await tick();
+    expect(getArticleStateBatchCalls()).toHaveLength(1);
   });
 });
