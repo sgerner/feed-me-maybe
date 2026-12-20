@@ -2768,29 +2768,37 @@ export function undoArticleState(
         if (enqueueAiForEligibleArticles(changedRestored, { now }) > 0) {
           shouldWakePoller = true;
         }
-        const undoMarkedUnread = pendingArticleRestores.some(
-          (item) => !item.state.read,
-        );
-        const refresh = withScoreMutationContext(
-          {
-            db,
-            reason: undoMarkedUnread ? 'unread' : 'reversal',
-            triggerArticleId:
-              changedRestored.length === 1 ? changedRestored[0] : null,
-          },
-          () =>
-            refreshRankingAfterReversal({
-              articleIds: changedRestored,
-              changedFeatureKeys: [...reversedFeatures],
-              visibleArticleIds:
-                typeof input === 'string' ? undefined : input.visibleArticleIds,
-              includeFeedSiblings: hasExplicitUndoChange,
-              preserveHiddenArticleIds,
-              allowAutoHideReconcileUnhide: canUnhideSiblings,
-              wakePoller: false,
-            }),
-        );
-        shouldWakePoller ||= refresh.enabledArticleIds.length > 0;
+        const shouldRefreshRanking =
+          reversedFeatures.size > 0 ||
+          hasExplicitUndoChange ||
+          canUnhideSiblings;
+        if (shouldRefreshRanking) {
+          const undoMarkedUnread = pendingArticleRestores.some(
+            (item) => !item.state.read,
+          );
+          const refresh = withScoreMutationContext(
+            {
+              db,
+              reason: undoMarkedUnread ? 'unread' : 'reversal',
+              triggerArticleId:
+                changedRestored.length === 1 ? changedRestored[0] : null,
+            },
+            () =>
+              refreshRankingAfterReversal({
+                articleIds: changedRestored,
+                changedFeatureKeys: [...reversedFeatures],
+                visibleArticleIds:
+                  typeof input === 'string'
+                    ? undefined
+                    : input.visibleArticleIds,
+                includeFeedSiblings: hasExplicitUndoChange,
+                preserveHiddenArticleIds,
+                allowAutoHideReconcileUnhide: canUnhideSiblings,
+                wakePoller: false,
+              }),
+          );
+          shouldWakePoller ||= refresh.enabledArticleIds.length > 0;
+        }
       }
       serverRevision =
         restored.length > 0
