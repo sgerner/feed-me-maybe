@@ -4542,19 +4542,15 @@
 
   /**
    * @param {CachedArticle} article
-   * @param {{ allowHiddenGlobally?: boolean }} [options]
+   * @param {boolean} [allowHiddenGlobally]
    * @returns {boolean}
    */
-  function isVisibleInFeed(article, options) {
+  function isVisibleInFeed(article, allowHiddenGlobally) {
     if (article.cleared_at != null && !article.saved) return false;
     if (article.feed_enabled === false || article.feed_enabled === 0)
       return false;
-    if (
-      !options?.allowHiddenGlobally &&
-      (article.feed_hide_globally === true || article.feed_hide_globally === 1)
-    ) {
+    if (allowHiddenGlobally !== true && article.feed_hide_globally)
       return false;
-    }
     return !article.hidden && !article.thumbs_down && !article.rejected;
   }
 
@@ -10932,10 +10928,10 @@
         /**
          * @param {CachedArticle[]} items
          * @param {string | null} sortMode
-         * @param {{ allowHiddenGlobally?: boolean }} [options]
+         * @param {boolean} [allowHiddenGlobally]
          * @returns {CachedArticle[]}
          */
-        const sortStreamArticles = (items, sortMode, options) => {
+        const sortStreamArticles = (items, sortMode, allowHiddenGlobally) => {
           const nowMs = Date.now();
           return [...items].sort((left, right) => {
             if (sortMode === 'newest' || sortMode === 'recent') {
@@ -10960,9 +10956,11 @@
               );
             }
             const leftUnread =
-              !left.read && isVisibleInFeed(left, options) ? 1 : 0;
+              !left.read && isVisibleInFeed(left, allowHiddenGlobally) ? 1 : 0;
             const rightUnread =
-              !right.read && isVisibleInFeed(right, options) ? 1 : 0;
+              !right.read && isVisibleInFeed(right, allowHiddenGlobally)
+                ? 1
+                : 0;
             if (leftUnread !== rightUnread) return rightUnread - leftUnread;
             return (
               computeOfflinePersonalizedRankScore(right, nowMs) -
@@ -11531,9 +11529,11 @@
           } else if (path === '/recovery') {
             renderRecoveryView();
           } else if (path.startsWith('/feeds/')) {
-            const orderedStream = sortStreamArticles(ownArticles, liveSort, {
-              allowHiddenGlobally: true,
-            });
+            const orderedStream = sortStreamArticles(
+              ownArticles,
+              liveSort,
+              true,
+            );
             const rawUnread = liveParams.get('unread');
             const unreadOnly =
               rawUnread === '1' || rawUnread === 'true'
@@ -11583,12 +11583,14 @@
           } else {
             const rawCategory = (liveParams.get('category') || '').trim();
             const categoryFilter = rawCategory.toLowerCase();
-            const allowHiddenGlobally = Boolean(categoryFilter);
-            const orderedStream = sortStreamArticles(ownArticles, liveSort, {
+            const allowHiddenGlobally = !!categoryFilter;
+            const orderedStream = sortStreamArticles(
+              ownArticles,
+              liveSort,
               allowHiddenGlobally,
-            });
+            );
             const visible = orderedStream.filter((article) =>
-              isVisibleInFeed(article, { allowHiddenGlobally }),
+              isVisibleInFeed(article, allowHiddenGlobally),
             );
             if (heading && rawCategory) {
               heading.textContent =
