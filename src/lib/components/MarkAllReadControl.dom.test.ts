@@ -293,6 +293,7 @@ describe('FeedToolbar scoped mark-all-read control and Shift+A', () => {
       (btn) => btn.textContent?.trim() === 'Mark as read',
     );
     expect(confirmBtn).toBeTruthy();
+    confirmBtn!.focus();
     confirmBtn!.click();
 
     await vi.waitFor(() => {
@@ -300,6 +301,228 @@ describe('FeedToolbar scoped mark-all-read control and Shift+A', () => {
     });
     expect(realCallCount).toBe(1);
     expect(env.container.querySelector('[role="alertdialog"]')).toBeNull();
+    await vi.waitFor(() => {
+      expect(env.document.activeElement).toBe(primaryBtn);
+    });
+  });
+
+  it('anchors options to the outer control with mobile-first left alignment and forces left-0 when right-alignment would clip <main>', async () => {
+    const mainEl = env.document.createElement('main');
+    mainEl.id = 'main-content';
+    mainEl.getBoundingClientRect = () =>
+      ({
+        left: 260,
+        right: 1024,
+        top: 0,
+        bottom: 800,
+        width: 764,
+        height: 800,
+        x: 260,
+        y: 0,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    env.container.appendChild(mainEl);
+
+    mounted = mount(FeedToolbar, {
+      target: mainEl,
+      props: {
+        children: emptyChildren,
+        markAllRead: {
+          feedId: 'feed-1',
+        },
+      },
+    });
+    flushSync();
+
+    const control = mainEl.querySelector<HTMLElement>(
+      '[data-mark-all-read-control]',
+    )!;
+    const details = mainEl.querySelector<HTMLDetailsElement>(
+      '[data-mark-all-read-menu]',
+    )!;
+    const options = mainEl.querySelector<HTMLElement>(
+      '[data-mark-all-read-options]',
+    )!;
+
+    expect(control.classList.contains('relative')).toBe(true);
+    expect(details.classList.contains('relative')).toBe(false);
+    expect(options.classList.contains('left-0')).toBe(true);
+    expect(options.classList.contains('md:left-auto')).toBe(true);
+    expect(options.classList.contains('md:right-0')).toBe(true);
+
+    // Wrapped desktop toolbar: control right (420) - menu width (180) = 240 < main left (260)
+    control.getBoundingClientRect = () =>
+      ({
+        left: 272,
+        right: 420,
+        top: 40,
+        bottom: 76,
+        width: 148,
+        height: 36,
+        x: 272,
+        y: 40,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    options.getBoundingClientRect = () =>
+      ({
+        left: 272,
+        right: 452,
+        top: 82,
+        bottom: 220,
+        width: 180,
+        height: 138,
+        x: 272,
+        y: 82,
+        toJSON: () => ({}),
+      }) as DOMRect;
+
+    details.open = true;
+    details.dispatchEvent(new env.window.Event('toggle'));
+    await tick();
+
+    expect(options.classList.contains('left-0')).toBe(true);
+    expect(options.classList.contains('md:left-auto')).toBe(false);
+    expect(options.classList.contains('md:right-0')).toBe(false);
+
+    // Closing resets alignment back to responsive desktop right-alignment
+    details.open = false;
+    details.dispatchEvent(new env.window.Event('toggle'));
+    await tick();
+
+    expect(options.classList.contains('left-0')).toBe(true);
+    expect(options.classList.contains('md:left-auto')).toBe(true);
+    expect(options.classList.contains('md:right-0')).toBe(true);
+  });
+
+  it('restores focus on cancel and on confirm HTTP error, but does not steal focus moved elsewhere during an in-flight confirm', async () => {
+    let resolveConfirmRequest: ((response: Response) => void) | null = null;
+    let requestMode: 'deferred' | 'error' = 'deferred';
+
+    csrfMocks.fetchWithCsrf.mockImplementation(
+      async (url: string, init?: RequestInit) => {
+        const body = init?.body
+          ? (JSON.parse(String(init.body)) as Record<string, unknown>)
+          : {};
+        if (url === '/api/articles/mark-read' && body.dryRun) {
+          return jsonResponse({
+            dryRun: true,
+            matchingCount: 150,
+            markedCount: 0,
+            operationId: null,
+            affectedArticleIds: [],
+          });
+        }
+        if (url === '/api/articles/mark-read') {
+          if (requestMode === 'error') {
+            return jsonResponse({ error: 'Server failed' }, 500);
+          }
+          return await new Promise<Response>((resolve) => {
+            resolveConfirmRequest = resolve;
+          });
+        }
+        return jsonResponse({}, 200);
+      },
+    );
+
+    const externalButton = env.document.createElement('button');
+    externalButton.type = 'button';
+    externalButton.textContent = 'External action';
+    env.container.appendChild(externalButton);
+
+    const toolbarHost = env.document.createElement('div');
+    env.container.appendChild(toolbarHost);
+
+    mounted = mount(FeedToolbar, {
+      target: toolbarHost,
+      props: {
+        children: emptyChildren,
+        markAllRead: {
+          feedId: 'feed-1',
+          scopeLabel: '“High Volume Feed”',
+        },
+      },
+    });
+    flushSync();
+
+    const primaryBtn = toolbarHost.querySelector<HTMLButtonElement>(
+      '[data-mark-all-read-trigger]',
+    )!;
+
+    // 1. Cancel restores focus to primaryBtn
+    primaryBtn.click();
+    await vi.waitFor(() => {
+      expect(toolbarHost.querySelector('[role="alertdialog"]')).toBeTruthy();
+    });
+    const cancelBtn = Array.from(
+      toolbarHost.querySelectorAll<HTMLButtonElement>(
+        '[role="alertdialog"] button',
+      ),
+    ).find((btn) => btn.textContent?.trim() === 'Cancel')!;
+    cancelBtn.focus();
+    cancelBtn.click();
+    await tick();
+    expect(toolbarHost.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(env.document.activeElement).toBe(primaryBtn);
+
+    // 2. Focus moved elsewhere while confirm request is in flight -> focus is NOT stolen
+    requestMode = 'deferred';
+    primaryBtn.click();
+    await vi.waitFor(() => {
+      expect(toolbarHost.querySelector('[role="alertdialog"]')).toBeTruthy();
+    });
+    const confirmBtn1 = Array.from(
+      toolbarHost.querySelectorAll<HTMLButtonElement>(
+        '[role="alertdialog"] button',
+      ),
+    ).find((btn) => btn.textContent?.trim() === 'Mark as read')!;
+    confirmBtn1.focus();
+    confirmBtn1.click();
+
+    await vi.waitFor(() => {
+      expect(resolveConfirmRequest).not.toBeNull();
+    });
+
+    externalButton.focus();
+    expect(env.document.activeElement).toBe(externalButton);
+
+    resolveConfirmRequest!(
+      jsonResponse({
+        dryRun: false,
+        matchingCount: 150,
+        markedCount: 150,
+        operationId: 'op-feed-150',
+        affectedArticleIds: ['a-1'],
+        loadedAffectedArticleIds: [],
+        serverRevision: 11,
+      }),
+    );
+
+    await vi.waitFor(() => {
+      expect(toolbarHost.querySelector('[role="alertdialog"]')).toBeNull();
+    });
+    await tick();
+    expect(env.document.activeElement).toBe(externalButton);
+
+    // 3. HTTP error during confirm still clears dialog and restores focus when dialog owned focus
+    requestMode = 'error';
+    primaryBtn.click();
+    await vi.waitFor(() => {
+      expect(toolbarHost.querySelector('[role="alertdialog"]')).toBeTruthy();
+    });
+    const confirmBtn2 = Array.from(
+      toolbarHost.querySelectorAll<HTMLButtonElement>(
+        '[role="alertdialog"] button',
+      ),
+    ).find((btn) => btn.textContent?.trim() === 'Mark as read')!;
+    confirmBtn2.focus();
+    confirmBtn2.click();
+
+    await vi.waitFor(() => {
+      expect(toolbarHost.querySelector('[role="alertdialog"]')).toBeNull();
+    });
+    await vi.waitFor(() => {
+      expect(env.document.activeElement).toBe(primaryBtn);
+    });
   });
 
   it('requires confirmation on global stream with no age cutoff even when matchingCount <= 100', async () => {
