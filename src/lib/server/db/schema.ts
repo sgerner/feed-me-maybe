@@ -164,6 +164,8 @@ export const articles = sqliteTable(
     const readOrderExpr = sql`CASE WHEN ${table.readAt} IS NOT NULL THEN ${table.readAt} WHEN ${table.updatedAt} IS NOT NULL THEN ${table.updatedAt} ELSE ${table.fetchedAt} END DESC`;
     const recoveryOrderExpr = sql`CASE WHEN ${table.hiddenAt} IS NOT NULL THEN ${table.hiddenAt} WHEN ${table.rejectedAt} IS NOT NULL THEN ${table.rejectedAt} ELSE ${table.fetchedAt} END DESC`;
     const effectivePublicationExpr = sql`CASE WHEN ${table.publishedAt} IS NOT NULL THEN ${table.publishedAt} ELSE ${table.fetchedAt} END`;
+    const canonicalRawUrlExpr = sql`COALESCE(NULLIF(TRIM(${table.externalUrl}), ''), TRIM(${table.url}))`;
+    const canonicalUrlExpr = sql`LOWER(RTRIM(CASE WHEN INSTR(${canonicalRawUrlExpr}, '?') > 0 AND (INSTR(${canonicalRawUrlExpr}, '#') = 0 OR INSTR(${canonicalRawUrlExpr}, '?') < INSTR(${canonicalRawUrlExpr}, '#')) THEN SUBSTR(${canonicalRawUrlExpr}, 1, INSTR(${canonicalRawUrlExpr}, '?') - 1) WHEN INSTR(${canonicalRawUrlExpr}, '#') > 0 THEN SUBSTR(${canonicalRawUrlExpr}, 1, INSTR(${canonicalRawUrlExpr}, '#') - 1) ELSE ${canonicalRawUrlExpr} END, '/'))`;
     const savedWatermarkTs = sql`(CASE WHEN ${table.savedAt} IS NOT NULL THEN ${table.savedAt} ELSE 0 END)`;
     const savedFallbackWatermarkTs = sql`(CASE WHEN ${table.saved} = 1 THEN CASE WHEN ${table.savedAt} IS NOT NULL THEN ${table.savedAt} WHEN ${table.createdAt} IS NOT NULL THEN ${table.createdAt} WHEN ${table.fetchedAt} IS NOT NULL THEN ${table.fetchedAt} ELSE 0 END ELSE 0 END)`;
     const rejectedWatermarkTs = sql`(CASE WHEN ${table.rejectedAt} IS NOT NULL THEN ${table.rejectedAt} ELSE 0 END)`;
@@ -219,6 +221,12 @@ export const articles = sqliteTable(
         .where(sql`${table.guid} IS NULL OR ${table.guid} = ''`),
       index('idx_articles_feed_url_lookup').on(table.feedId, table.url),
       index('idx_articles_url').on(table.url),
+      index('idx_articles_external_url')
+        .on(table.externalUrl)
+        .where(
+          sql`${table.externalUrl} IS NOT NULL AND ${table.externalUrl} != ''`,
+        ),
+      index('idx_articles_canonical_url').on(canonicalUrlExpr, table.id),
       index('idx_articles_normalized_title').on(table.normalizedTitle),
       index('idx_articles_jev_backfill')
         .on(table.fetchedAt, table.id)

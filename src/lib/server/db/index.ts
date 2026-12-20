@@ -5,6 +5,7 @@ import { normalizeCategory, normalizeCategoryKey } from '#lib/category.ts';
 import { hashPromptEquivalenceInput } from '#lib/server/ai/prompts.ts';
 import { readPrivateEnv } from '#lib/server/env.ts';
 import { stripHtml } from '#lib/server/normalization.ts';
+import { resolveCanonicalStoryUrl } from '#lib/server/source-url.ts';
 
 let db: Database.Database | null = null;
 
@@ -24,6 +25,15 @@ export function registerDbFunctions(database: Database.Database): void {
     { deterministic: true },
     (value: unknown) =>
       typeof value === 'string' ? normalizeCategoryKey(value) : '',
+  );
+  database.function(
+    'canonical_story_url',
+    { deterministic: true },
+    (url: unknown, externalUrl: unknown) =>
+      resolveCanonicalStoryUrl({
+        url: typeof url === 'string' ? url : '',
+        external_url: typeof externalUrl === 'string' ? externalUrl : '',
+      }),
   );
   database.function(
     'article_prompt_hash',

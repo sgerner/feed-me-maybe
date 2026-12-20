@@ -295,4 +295,117 @@ describe('GET /api/articles delta reconciliation and stateIds sync', () => {
       ).status,
     ).toBe(400);
   });
+
+  it('clusters global GET /api/articles responses, leaves feedId queries unclustered, and decrements unread counts across affected feeds when all cluster members are marked read', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { initializeDatabase } = await import('#lib/server/db/migrate.ts');
+    const { GET } = await import('./+server');
+    const { POST: postArticleState } = await import('../article-state/+server');
+
+    initializeDatabase();
+    const db = getDb();
+    db.exec('DELETE FROM articles; DELETE FROM feeds;');
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES
+         ('cluster-blog', 'https://blog.example/rss', 'Source Blog', 1, ?, ?),
+         ('cluster-hn', 'https://hn.example/rss', 'Hacker News', 1, ?, ?)`,
+    ).run(now, now, now, now);
+
+    db.prepare(
+      `INSERT INTO articles (
+        id, feed_id, guid, url, external_url, comments_url, title,
+        published_at, fetched_at, read, saved, hidden, thumbs_down, rejected,
+        heuristic_score, combined_score, created_at, updated_at
+      ) VALUES
+        ('c-blog-1', 'cluster-blog', 'c-blog-1', 'https://blog.example/deep-dive', '', '', 'Deep Dive', ?, ?, 0, 0, 0, 0, 0, 90, 90, ?, ?),
+        ('c-hn-1', 'cluster-hn', 'c-hn-1', 'https://news.ycombinator.com/item?id=42', 'https://blog.example/deep-dive?utm_source=hn', 'https://news.ycombinator.com/item?id=42', 'Deep Dive (HN)', ?, ?, 0, 0, 0, 0, 0, 75, 75, ?, ?),
+        ('c-hn-2', 'cluster-hn', 'c-hn-2', 'https://news.ycombinator.com/item?id=43', 'https://other.example/solo', 'https://news.ycombinator.com/item?id=43', 'Solo HN Story', ?, ?, 0, 0, 0, 0, 0, 60, 60, ?, ?)`,
+    ).run(
+      now - 2_000,
+      now - 2_000,
+      now,
+      now,
+      now - 1_000,
+      now - 1_000,
+      now,
+      now,
+      now - 3_000,
+      now - 3_000,
+      now,
+      now,
+    );
+
+    const globalRes = await GET({
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/api/articles?sort=ranked&limit=10'),
+    } as never);
+    expect(globalRes.status).toBe(200);
+    const globalBody = (await globalRes.json()) as {
+      articles: Array<{
+        id: string;
+        clusterMembers?: Array<{
+          id: string;
+          feedId: string;
+          feedTitle: string;
+          commentsUrl: string | null;
+          read: boolean;
+        }>;
+      }>;
+    };
+    expect(globalBody.articles.map((a) => a.id)).toEqual([
+      'c-blog-1',
+      'c-hn-2',
+    ]);
+    expect(globalBody.articles[0]?.clusterMembers).toEqual([
+      expect.objectContaining({
+        id: 'c-hn-1',
+        feedId: 'cluster-hn',
+        feedTitle: 'Hacker News',
+        commentsUrl: 'https://news.ycombinator.com/item?id=42',
+        read: false,
+      }),
+    ]);
+    expect(globalBody.articles[1]?.clusterMembers).toBeUndefined();
+
+    // Single-feed query stays unclustered.
+    const feedRes = await GET({
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        'http://localhost/api/articles?feedId=cluster-hn&sort=newest&limit=10',
+      ),
+    } as never);
+    expect(feedRes.status).toBe(200);
+    const feedBody = (await feedRes.json()) as {
+      articles: Array<{ id: string; clusterMembers?: unknown }>;
+    };
+    expect(feedBody.articles.map((a) => a.id)).toEqual(['c-hn-1', 'c-hn-2']);
+    expect(feedBody.articles[0]?.clusterMembers).toBeUndefined();
+
+    // Marking all cluster members read updates both feeds' unread counts accurately.
+    const markRes = await postArticleState({
+      locals: { sessionId: 'sess' },
+      request: new Request('http://localhost/api/article-state', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          articleIds: ['c-blog-1', 'c-hn-1'],
+          action: 'read',
+        }),
+      }),
+    } as never);
+    expect(markRes.status).toBe(200);
+
+    const unreadByFeed = db
+      .prepare(
+        `SELECT feed_id, COUNT(*) AS unread_count
+         FROM articles
+         WHERE read = 0 AND hidden = 0
+         GROUP BY feed_id`,
+      )
+      .all() as Array<{ feed_id: string; unread_count: number }>;
+    expect(unreadByFeed).toEqual([{ feed_id: 'cluster-hn', unread_count: 1 }]);
+  });
 });
