@@ -997,4 +997,190 @@ describe('OPML structured summary and full error disclosure across /settings and
     expect(dom.target.querySelector('[role="dialog"]')).toBeNull();
     expect(dom.target.textContent).toContain('Step 2 of 2');
   });
+
+  it('restores focus via real restoreOpmlImportFocus when dismissing OpmlImportPreviewModal via Escape, Cancel, Close, and backdrop click', async () => {
+    const actualFeeds =
+      await vi.importActual<typeof import('#lib/feeds.ts')>('#lib/feeds.ts');
+    mocks.importOpmlUrlWithToasts.mockImplementation((...args) =>
+      actualFeeds.importOpmlUrlWithToasts(
+        ...(args as Parameters<typeof actualFeeds.importOpmlUrlWithToasts>),
+      ),
+    );
+    mocks.importOpmlUrl.mockImplementation((...args) =>
+      actualFeeds.importOpmlUrl(
+        ...(args as Parameters<typeof actualFeeds.importOpmlUrl>),
+      ),
+    );
+
+    const previewPayload = {
+      new: [
+        {
+          status: 'new',
+          url: 'https://alpha.example/rss',
+          displayUrl: 'https://alpha.example/rss',
+          title: 'Alpha Engineering',
+          category: 'Engineering',
+          duplicateCount: 0,
+        },
+      ],
+      existing: [],
+      invalid: [],
+      summary: {
+        total: 1,
+        newCount: 1,
+        existingCount: 0,
+        invalidCount: 0,
+        duplicateCount: 0,
+      },
+    };
+    mocks.fetchWithCsrf.mockImplementation(async () =>
+      Response.json(previewPayload),
+    );
+
+    // 1. /settings: test all four dismiss paths with real restoreOpmlImportFocus
+    const dom = installOpmlDom(setupDomTestEnv());
+    cleanupFns.push(() => dom.restore());
+
+    const settingsInstance = mount(SettingsPage, {
+      target: dom.target,
+      props: {
+        data: {
+          userId: 'admin',
+          pollInterval: 30,
+          articleOpenMode: 'app',
+          hideOnOpen: false,
+          rankingProvider: 'jev',
+          rankingProviderConfigured: { jev: true, subq: false },
+        } as any,
+        form: null,
+      },
+    });
+    cleanupFns.push(() => unmount(settingsInstance));
+    await flushUi();
+
+    const settingsUrlInput = dom.document.getElementById(
+      'settings-remote-opml-url',
+    ) as HTMLInputElement | null;
+    expect(settingsUrlInput).not.toBeNull();
+    settingsUrlInput!.value = 'https://remote.example/blogroll.opml';
+    settingsUrlInput!.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+
+    const settingsForm = settingsUrlInput!.closest('form');
+    expect(settingsForm).not.toBeNull();
+
+    const openSettingsPreview = async () => {
+      settingsUrlInput!.focus();
+      expect(dom.document.activeElement).toBe(settingsUrlInput);
+      settingsForm!.dispatchEvent(
+        new Event('submit', { bubbles: true, cancelable: true }),
+      );
+      await flushUi();
+      const dialog = dom.target.querySelector('[role="dialog"]');
+      expect(dialog).not.toBeNull();
+      expect(dialog!.contains(dom.document.activeElement)).toBe(true);
+      return dialog!;
+    };
+
+    // 1a. Escape key
+    await openSettingsPreview();
+    dom.document.dispatchEvent(
+      new dom.target.ownerDocument.defaultView!.KeyboardEvent('keydown', {
+        key: 'Escape',
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    await flushUi();
+    expect(dom.target.querySelector('[role="dialog"]')).toBeNull();
+    expect(dom.document.activeElement).toBe(settingsUrlInput);
+
+    // 1b. Cancel button
+    const cancelDialog = await openSettingsPreview();
+    const cancelBtn = Array.from(
+      cancelDialog.querySelectorAll<HTMLButtonElement>('button'),
+    ).find((btn) => btn.textContent?.replace(/\s+/g, ' ').trim() === 'Cancel');
+    expect(cancelBtn).toBeDefined();
+    cancelBtn!.focus();
+    cancelBtn!.click();
+    await flushUi();
+    expect(dom.target.querySelector('[role="dialog"]')).toBeNull();
+    expect(dom.document.activeElement).toBe(settingsUrlInput);
+
+    // 1c. Close button
+    const closeDialog = await openSettingsPreview();
+    const closeBtn = closeDialog.querySelector<HTMLButtonElement>(
+      'button[aria-label="Close"]',
+    );
+    expect(closeBtn).not.toBeNull();
+    closeBtn!.focus();
+    closeBtn!.click();
+    await flushUi();
+    expect(dom.target.querySelector('[role="dialog"]')).toBeNull();
+    expect(dom.document.activeElement).toBe(settingsUrlInput);
+
+    // 1d. Backdrop click
+    const backdropDialog = await openSettingsPreview();
+    const backdrop = backdropDialog.parentElement as HTMLElement | null;
+    expect(backdrop?.getAttribute('role')).toBe('presentation');
+    backdrop!.click();
+    await flushUi();
+    expect(dom.target.querySelector('[role="dialog"]')).toBeNull();
+    expect(dom.document.activeElement).toBe(settingsUrlInput);
+
+    // 2. /onboarding: cancel with real restoreOpmlImportFocus stays on Step 1
+    //    and restores focus to the triggering remote URL input
+    const onboardingTarget = dom.document.createElement('div');
+    dom.document.body.appendChild(onboardingTarget);
+    const onboardingInstance = mount(OnboardingPage, {
+      target: onboardingTarget,
+    });
+    cleanupFns.push(async () => {
+      await unmount(onboardingInstance);
+      onboardingTarget.remove();
+    });
+    await flushUi();
+
+    const importFromUrlBtn = Array.from(
+      onboardingTarget.querySelectorAll<HTMLButtonElement>('button'),
+    ).find(
+      (btn) =>
+        btn.textContent?.replace(/\s+/g, ' ').trim() === 'Import from URL',
+    );
+    expect(importFromUrlBtn).toBeDefined();
+    importFromUrlBtn!.click();
+    await flushUi();
+
+    const onboardingUrlInput = onboardingTarget.querySelector<HTMLInputElement>(
+      '#onboarding-remote-opml-url',
+    );
+    expect(onboardingUrlInput).not.toBeNull();
+    onboardingUrlInput!.focus();
+    onboardingUrlInput!.value = 'https://remote.example/starter.opml';
+    onboardingUrlInput!.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+
+    const onboardingForm = onboardingUrlInput!.closest('form');
+    expect(onboardingForm).not.toBeNull();
+    onboardingForm!.dispatchEvent(
+      new Event('submit', { bubbles: true, cancelable: true }),
+    );
+    await flushUi();
+
+    const onboardingDialog = onboardingTarget.querySelector('[role="dialog"]');
+    expect(onboardingDialog).not.toBeNull();
+    expect(onboardingDialog!.contains(dom.document.activeElement)).toBe(true);
+
+    const onboardingCancelBtn = Array.from(
+      onboardingDialog!.querySelectorAll<HTMLButtonElement>('button'),
+    ).find((btn) => btn.textContent?.replace(/\s+/g, ' ').trim() === 'Cancel');
+    expect(onboardingCancelBtn).toBeDefined();
+    onboardingCancelBtn!.focus();
+    onboardingCancelBtn!.click();
+    await flushUi();
+
+    expect(onboardingTarget.querySelector('[role="dialog"]')).toBeNull();
+    expect(onboardingTarget.textContent).toContain('Step 1 of 2');
+    expect(dom.document.activeElement).toBe(onboardingUrlInput);
+  });
 });
