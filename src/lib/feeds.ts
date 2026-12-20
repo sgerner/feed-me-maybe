@@ -12,6 +12,7 @@ import {
 } from '#lib/offline/index.ts';
 import {
   createFocusGuard,
+  focusFirstAvailable,
   isBodyOrMissingFocus,
   type FocusableElement,
   type FocusTargetResolver,
@@ -386,6 +387,7 @@ async function restoreOpmlImportFocus(
   capturedOrigin: FocusableElement | undefined,
   options: OpmlImportOptions,
   focusGuard: ReturnType<typeof createFocusGuard>,
+  allowMainContentFallback = false,
 ): Promise<void> {
   if (!focusGuard.hadFocus) return;
   await tick();
@@ -394,7 +396,19 @@ async function restoreOpmlImportFocus(
     : options.fallbackFocus
       ? [options.fallbackFocus]
       : [];
-  focusGuard.restore([capturedOrigin, options.trigger, ...fallbackTargets]);
+  const restoreTargets = [capturedOrigin, options.trigger, ...fallbackTargets];
+  if (focusGuard.shouldRestore()) {
+    focusGuard.restore(restoreTargets);
+    return;
+  }
+
+  if (
+    allowMainContentFallback &&
+    typeof document !== 'undefined' &&
+    document.activeElement?.id === 'main-content'
+  ) {
+    focusFirstAvailable([options.trigger, capturedOrigin, ...fallbackTargets]);
+  }
 }
 
 async function submitOpmlImportPayload(
@@ -548,7 +562,12 @@ async function submitOpmlPreviewPayload(
     };
 
     const cancel: OpmlPreviewCancel = () => {
-      void restoreOpmlImportFocus(capturedOrigin, options, focusGuard);
+      void restoreOpmlImportFocus(
+        capturedOrigin,
+        options,
+        focusGuard,
+        source.kind === 'url',
+      );
     };
 
     await onPreview(preview, confirm, cancel, source);
