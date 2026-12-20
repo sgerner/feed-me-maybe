@@ -3924,4 +3924,130 @@ describe('/api/offline/articles', () => {
       enclosure_length: 41943040,
     });
   });
+
+  it('includes feed_hide_globally in GET and POST /api/offline/articles and excludes globally hidden feeds from eligibleSavedUnreadRows', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { POST } = await import('./+server.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    insertTestFeed(db, {
+      id: 'feed-global-visible',
+      url: 'https://visible.example/rss.xml',
+      title: 'Visible Feed',
+      category: 'Tech',
+      enabled: 1,
+    });
+    insertTestFeed(db, {
+      id: 'feed-global-hidden',
+      url: 'https://hidden-globally.example/rss.xml',
+      title: 'Hidden Globally Feed',
+      category: 'Tech',
+      enabled: 1,
+    });
+    db.prepare('UPDATE feeds SET hide_globally = 1 WHERE id = ?').run(
+      'feed-global-hidden',
+    );
+
+    insertTestArticle(db, {
+      id: 'art-visible-unread',
+      feedId: 'feed-global-visible',
+      url: 'https://visible.example/1',
+      title: 'Visible Unread',
+      fetchedAt: now - 1_000,
+      publishedAt: now - 1_000,
+      combinedScore: 80,
+    });
+    insertTestArticle(db, {
+      id: 'art-hidden-globally-unread',
+      feedId: 'feed-global-hidden',
+      url: 'https://hidden-globally.example/1',
+      title: 'Hidden Globally Unread',
+      fetchedAt: now - 2_000,
+      publishedAt: now - 2_000,
+      combinedScore: 95,
+    });
+    insertTestArticle(db, {
+      id: 'art-hidden-globally-saved-unread',
+      feedId: 'feed-global-hidden',
+      url: 'https://hidden-globally.example/2',
+      title: 'Hidden Globally Saved Unread',
+      fetchedAt: now - 3_000,
+      publishedAt: now - 3_000,
+      saved: 1,
+      combinedScore: 90,
+    });
+
+    const getRes = await GET({
+      locals: { sessionId: 'sess-hide-globally' },
+      request: new Request('http://localhost/api/offline/articles'),
+      url: new URL('http://localhost/api/offline/articles'),
+    } as never);
+    expect(getRes.status).toBe(200);
+    const getBody = (await getRes.json()) as {
+      articles: OfflineArticle[];
+      savedArticles: OfflineArticle[];
+    };
+
+    expect(getBody.articles.map((a) => a.id)).toEqual(['art-visible-unread']);
+    expect(getBody.articles[0]?.feed_hide_globally).toBe(0);
+
+    const savedHidden = getBody.savedArticles.find(
+      (a) => a.id === 'art-hidden-globally-saved-unread',
+    );
+    expect(savedHidden).toBeDefined();
+    expect(savedHidden?.feed_hide_globally).toBe(1);
+
+    // When unreadLimit === 0 and the only saved unread row belongs to a globally hidden feed,
+    // eligibleSavedUnreadRows must omit it so the unread diversity CTE is skipped completely.
+    const originalLimit = DEFAULT_OFFLINE_LIMITS.articles;
+    (DEFAULT_OFFLINE_LIMITS as { articles: number }).articles = 0;
+    const cteSqls: string[] = [];
+    const origPrepare = db.prepare.bind(db);
+    db.prepare = ((sql: string) => {
+      if (sql.includes('ranked_article_ids')) cteSqls.push(sql);
+      return origPrepare(sql);
+    }) as typeof db.prepare;
+    try {
+      const zeroLimitRes = await GET({
+        locals: { sessionId: 'sess-hide-globally' },
+        request: new Request('http://localhost/api/offline/articles'),
+        url: new URL('http://localhost/api/offline/articles'),
+      } as never);
+      expect(zeroLimitRes.status).toBe(200);
+      expect(cteSqls).toHaveLength(0);
+    } finally {
+      db.prepare = origPrepare;
+      (DEFAULT_OFFLINE_LIMITS as { articles: number }).articles = originalLimit;
+    }
+
+    const postRes = await POST({
+      locals: { sessionId: 'sess-hide-globally' },
+      request: new Request('http://localhost/api/offline/articles', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ids: [
+            'art-visible-unread',
+            'art-hidden-globally-unread',
+            'art-hidden-globally-saved-unread',
+          ],
+        }),
+      }),
+    } as never);
+    expect(postRes.status).toBe(200);
+    const postBody = (await postRes.json()) as { articles: OfflineArticle[] };
+    expect(
+      postBody.articles.find((a) => a.id === 'art-visible-unread')
+        ?.feed_hide_globally,
+    ).toBe(0);
+    expect(
+      postBody.articles.find((a) => a.id === 'art-hidden-globally-unread')
+        ?.feed_hide_globally,
+    ).toBe(1);
+    expect(
+      postBody.articles.find((a) => a.id === 'art-hidden-globally-saved-unread')
+        ?.feed_hide_globally,
+    ).toBe(1);
+  });
 });
