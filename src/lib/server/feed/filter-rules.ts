@@ -4,10 +4,14 @@ import { parseJsonTextArray, stripHtml } from '#lib/server/normalization.ts';
 import { isArticleExemptFromAutoHide } from '#lib/server/preferences.ts';
 
 export const MAX_FEED_FILTER_RULES_CHARS = 4000;
+export const GLOBAL_BLOCK_RULES_SETTING_KEY = 'global_block_rules';
+export const GLOBAL_KEEP_RULES_SETTING_KEY = 'global_keep_rules';
 
 export type FilterRuleField = 'any' | 'title' | 'author' | 'url' | 'tag';
 
 export type FilterRuleType = 'block' | 'keep';
+
+export type FilterRuleScope = 'feed' | 'global';
 
 export type ParsedFilterRule = {
   raw: string;
@@ -34,6 +38,15 @@ export type FilterRuleEvaluationResult =
   | {
       hide: true;
       ruleType: FilterRuleType;
+      matchedRule: string;
+    };
+
+export type CombinedFilterRuleEvaluationResult =
+  | { hide: false }
+  | {
+      hide: true;
+      ruleType: FilterRuleType;
+      ruleScope: FilterRuleScope;
       matchedRule: string;
     };
 
@@ -221,38 +234,35 @@ function ruleMatchesArticle(
   }
 }
 
-/**
- * Evaluate deterministic block and keep rules for an article.
- * - Any block rule match hides the item (even if a keep rule also matches).
- * - If keep rules are present, an item must match at least one keep rule to
- *   remain visible.
- */
-export function evaluateFeedFilterRules(
+type NormalizedArticleFilterFields = {
+  titleLower: string;
+  authorLower: string;
+  summaryLower: string;
+  urlLower: string;
+  tagsLower: string[];
+};
+
+function extractArticleFilterFields(
   article: Omit<FilterRuleArticleInput, 'id'>,
+): NormalizedArticleFilterFields {
+  return {
+    titleLower: stripHtml(article.title || '').toLowerCase(),
+    authorLower: stripHtml(article.author || '').toLowerCase(),
+    summaryLower: stripHtml(article.summary || '').toLowerCase(),
+    urlLower: (article.url || '').trim().toLowerCase(),
+    tagsLower: normalizeArticleCategories(article.categories).map((tag) =>
+      tag.toLowerCase(),
+    ),
+  };
+}
+
+function evaluateRulesAgainstFields(
+  fields: NormalizedArticleFilterFields,
   parsed: {
     blockRules: readonly ParsedFilterRule[];
     keepRules: readonly ParsedFilterRule[];
   },
 ): FilterRuleEvaluationResult {
-  if (parsed.blockRules.length === 0 && parsed.keepRules.length === 0) {
-    return { hide: false };
-  }
-
-  const titleLower = stripHtml(article.title || '').toLowerCase();
-  const authorLower = stripHtml(article.author || '').toLowerCase();
-  const summaryLower = stripHtml(article.summary || '').toLowerCase();
-  const urlLower = (article.url || '').trim().toLowerCase();
-  const tagsLower = normalizeArticleCategories(article.categories).map((tag) =>
-    tag.toLowerCase(),
-  );
-  const fields = {
-    titleLower,
-    authorLower,
-    summaryLower,
-    urlLower,
-    tagsLower,
-  };
-
   for (const rule of parsed.blockRules) {
     if (ruleMatchesArticle(rule, fields)) {
       return {
@@ -279,22 +289,146 @@ export function evaluateFeedFilterRules(
   return { hide: false };
 }
 
+/**
+ * Evaluate deterministic block and keep rules for an article.
+ * - Any block rule match hides the item (even if a keep rule also matches).
+ * - If keep rules are present, an item must match at least one keep rule to
+ *   remain visible.
+ */
+export function evaluateFeedFilterRules(
+  article: Omit<FilterRuleArticleInput, 'id'>,
+  parsed: {
+    blockRules: readonly ParsedFilterRule[];
+    keepRules: readonly ParsedFilterRule[];
+  },
+): FilterRuleEvaluationResult {
+  if (parsed.blockRules.length === 0 && parsed.keepRules.length === 0) {
+    return { hide: false };
+  }
+
+  return evaluateRulesAgainstFields(
+    extractArticleFilterFields(article),
+    parsed,
+  );
+}
+
+/**
+ * Evaluate combined per-feed and global rules in strict precedence order:
+ * 1. Per-feed block rules hide matching articles first.
+ * 2. Per-feed keep rules override global block rules for matching articles and
+ *    hide non-matching articles.
+ * 3. Global keep rules, when set and no per-feed keep rules exist, override
+ *    global block rules for matching articles and hide non-matching articles.
+ * 4. Global block rules hide remaining matching articles.
+ */
+export function evaluateCombinedFilterRules(
+  article: Omit<FilterRuleArticleInput, 'id'>,
+  parsed: {
+    feedBlockRules: readonly ParsedFilterRule[];
+    feedKeepRules: readonly ParsedFilterRule[];
+    globalBlockRules: readonly ParsedFilterRule[];
+    globalKeepRules: readonly ParsedFilterRule[];
+  },
+): CombinedFilterRuleEvaluationResult {
+  if (
+    parsed.feedBlockRules.length === 0 &&
+    parsed.feedKeepRules.length === 0 &&
+    parsed.globalBlockRules.length === 0 &&
+    parsed.globalKeepRules.length === 0
+  ) {
+    return { hide: false };
+  }
+
+  const fields = extractArticleFilterFields(article);
+
+  if (parsed.feedBlockRules.length > 0) {
+    const feedBlockDecision = evaluateRulesAgainstFields(fields, {
+      blockRules: parsed.feedBlockRules,
+      keepRules: [],
+    });
+    if (feedBlockDecision.hide) {
+      return { ...feedBlockDecision, ruleScope: 'feed' };
+    }
+  }
+
+  if (parsed.feedKeepRules.length > 0) {
+    const feedKeepDecision = evaluateRulesAgainstFields(fields, {
+      blockRules: [],
+      keepRules: parsed.feedKeepRules,
+    });
+    if (feedKeepDecision.hide) {
+      return { ...feedKeepDecision, ruleScope: 'feed' };
+    }
+    return { hide: false };
+  }
+
+  if (parsed.globalKeepRules.length > 0) {
+    const globalKeepDecision = evaluateRulesAgainstFields(fields, {
+      blockRules: [],
+      keepRules: parsed.globalKeepRules,
+    });
+    if (globalKeepDecision.hide) {
+      return { ...globalKeepDecision, ruleScope: 'global' };
+    }
+    return { hide: false };
+  }
+
+  if (parsed.globalBlockRules.length > 0) {
+    const globalBlockDecision = evaluateRulesAgainstFields(fields, {
+      blockRules: parsed.globalBlockRules,
+      keepRules: [],
+    });
+    if (globalBlockDecision.hide) {
+      return { ...globalBlockDecision, ruleScope: 'global' };
+    }
+  }
+
+  return { hide: false };
+}
+
+export function getGlobalFilterRules(db: Database.Database): {
+  blockRules: string;
+  keepRules: string;
+} {
+  const rows = db
+    .prepare('SELECT key, value FROM app_settings WHERE key IN (?, ?)')
+    .all(
+      GLOBAL_BLOCK_RULES_SETTING_KEY,
+      GLOBAL_KEEP_RULES_SETTING_KEY,
+    ) as Array<{
+    key: string;
+    value: string;
+  }>;
+  let blockRules = '';
+  let keepRules = '';
+  for (const row of rows) {
+    if (row.key === GLOBAL_BLOCK_RULES_SETTING_KEY) {
+      blockRules = normalizeFeedFilterRulesText(row.value);
+    } else if (row.key === GLOBAL_KEEP_RULES_SETTING_KEY) {
+      keepRules = normalizeFeedFilterRulesText(row.value);
+    }
+  }
+  return { blockRules, keepRules };
+}
+
 function serializeFilterRuleHideMetadata(
   ruleType: FilterRuleType,
   matchedRule: string,
+  ruleScope: FilterRuleScope,
 ): string {
   return JSON.stringify({
     auto: true,
     reason: 'filter_rule',
     rule_type: ruleType,
+    rule_scope: ruleScope,
     matched_rule: matchedRule,
   });
 }
 
 /**
- * Evaluate a feed's deterministic block/keep rules against newly ingested
- * articles and hide non-qualifying non-exempt items before preference scoring,
- * crawling, AI analysis, ranking, or webhook dispatch.
+ * Evaluate a feed's and account's deterministic block/keep rules against newly
+ * ingested articles and hide non-qualifying non-exempt items before preference
+ * scoring, crawling, AI analysis, ranking, or webhook dispatch.
  *
  * Returns the set of article IDs hidden by filter rules.
  */
@@ -313,9 +447,17 @@ export function applyFeedFilterRulesToArticles(
     { block_rules: string | null; keep_rules: string | null } | undefined;
   if (!feedRow) return hiddenIds;
 
-  const blockRules = parseFilterRules(feedRow.block_rules);
-  const keepRules = parseFilterRules(feedRow.keep_rules);
-  if (blockRules.length === 0 && keepRules.length === 0) {
+  const globalRules = getGlobalFilterRules(db);
+  const feedBlockRules = parseFilterRules(feedRow.block_rules);
+  const feedKeepRules = parseFilterRules(feedRow.keep_rules);
+  const globalBlockRules = parseFilterRules(globalRules.blockRules);
+  const globalKeepRules = parseFilterRules(globalRules.keepRules);
+  if (
+    feedBlockRules.length === 0 &&
+    feedKeepRules.length === 0 &&
+    globalBlockRules.length === 0 &&
+    globalKeepRules.length === 0
+  ) {
     return hiddenIds;
   }
 
@@ -331,9 +473,11 @@ export function applyFeedFilterRulesToArticles(
   );
 
   for (const article of articles) {
-    const decision = evaluateFeedFilterRules(article, {
-      blockRules,
-      keepRules,
+    const decision = evaluateCombinedFilterRules(article, {
+      feedBlockRules,
+      feedKeepRules,
+      globalBlockRules,
+      globalKeepRules,
     });
     if (!decision.hide) continue;
     if (isArticleExemptFromAutoHide(article.id, db)) continue;
@@ -348,6 +492,7 @@ export function applyFeedFilterRulesToArticles(
         serializeFilterRuleHideMetadata(
           decision.ruleType,
           decision.matchedRule,
+          decision.ruleScope,
         ),
       );
       deleteRankingQueueStmt.run(article.id);
