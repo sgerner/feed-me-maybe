@@ -2389,6 +2389,13 @@ const migrations: Migration[] = [
       ensureColumn(db, 'feeds', 'hide_globally', 'INTEGER NOT NULL DEFAULT 0');
     },
   },
+  {
+    version: 238,
+    name: 'feed_blogroll_url',
+    apply: (db) => {
+      ensureColumn(db, 'feeds', 'blogroll_url', 'TEXT');
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {

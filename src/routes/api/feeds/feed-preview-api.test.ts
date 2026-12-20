@@ -3120,4 +3120,125 @@ describe('POST /api/feeds/preview and cached POST /api/feeds confirmation', () =
       vi.mocked(fetchFeed).mockReset();
     }
   });
+
+  it('exposes and caches blogrollUrl on preview, persists credential-stripped public blogroll_url on subscribe, and updates/preserves it during RSS polling', async () => {
+    const nowMs = new Date('2026-12-01T12:00:00Z').getTime();
+    vi.useFakeTimers();
+    vi.setSystemTime(nowMs);
+
+    const { fetchFeed } = await import('#lib/server/feed/fetcher.ts');
+    const { commitFetchedFeedResult } =
+      await import('#lib/server/feed/ingester.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+
+    const feedUrl = 'https://blogroll-author.example/feed.xml';
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      subscriptionUrl: feedUrl,
+      title: 'Author With Blogroll',
+      description: 'Weekly essays',
+      link: 'https://blogroll-author.example',
+      blogrollUrl: 'https://user:pass@blogroll-author.example/blogroll.opml',
+      format: 'rss',
+      items: [
+        {
+          guid: 'br-1',
+          url: 'https://blogroll-author.example/post-1',
+          title: 'First Post',
+          publishedAt: new Date(nowMs - DAY_MS),
+          categories: [],
+        },
+      ],
+    });
+
+    const previewRes = await sendPreview({
+      url: 'https://blogroll-author.example',
+    });
+    expect(previewRes.status).toBe(200);
+    const previewBody = (await previewRes.json()) as FeedPreviewResponse;
+    expect(previewBody.blogrollUrl).toBe(
+      'https://blogroll-author.example/blogroll.opml',
+    );
+    expect(previewBody.candidates[0]?.blogrollUrl).toBe(
+      'https://blogroll-author.example/blogroll.opml',
+    );
+
+    // Subscribe using cached preview (0 extra fetchFeed calls) and confirm blogroll_url is persisted
+    const createRes = await sendCreate({ url: feedUrl });
+    expect(createRes.status).toBe(201);
+    expect(fetchFeed).toHaveBeenCalledTimes(1);
+    const created = (await createRes.json()) as {
+      feed: { id: string; blogroll_url: string | null };
+    };
+    expect(created.feed.blogroll_url).toBe(
+      'https://blogroll-author.example/blogroll.opml',
+    );
+
+    const storedAfterCreate = db
+      .prepare('SELECT blogroll_url FROM feeds WHERE id = ?')
+      .get(created.feed.id) as { blogroll_url: string | null };
+    expect(storedAfterCreate.blogroll_url).toBe(
+      'https://blogroll-author.example/blogroll.opml',
+    );
+
+    // Subsequent RSS poll without <source:blogroll> preserves the previously persisted blogroll_url
+    commitFetchedFeedResult({
+      feedId: created.feed.id,
+      fetchResult: {
+        success: true,
+        subscriptionUrl: feedUrl,
+        title: 'Author With Blogroll',
+        format: 'rss',
+        items: [],
+      },
+    });
+    expect(
+      (
+        db
+          .prepare('SELECT blogroll_url FROM feeds WHERE id = ?')
+          .get(created.feed.id) as { blogroll_url: string | null }
+      ).blogroll_url,
+    ).toBe('https://blogroll-author.example/blogroll.opml');
+
+    // Subsequent RSS poll with an updated public <source:blogroll> strips credentials and updates feeds.blogroll_url
+    commitFetchedFeedResult({
+      feedId: created.feed.id,
+      fetchResult: {
+        success: true,
+        subscriptionUrl: feedUrl,
+        title: 'Author With Blogroll',
+        blogrollUrl: 'https://token:secret@blogroll-author.example/v2.opml',
+        format: 'rss',
+        items: [],
+      },
+    });
+    expect(
+      (
+        db
+          .prepare('SELECT blogroll_url FROM feeds WHERE id = ?')
+          .get(created.feed.id) as { blogroll_url: string | null }
+      ).blogroll_url,
+    ).toBe('https://blogroll-author.example/v2.opml');
+
+    // Private blogroll URL on poll is ignored and does not overwrite valid persisted blogroll_url
+    commitFetchedFeedResult({
+      feedId: created.feed.id,
+      fetchResult: {
+        success: true,
+        subscriptionUrl: feedUrl,
+        title: 'Author With Blogroll',
+        blogrollUrl: 'http://127.0.0.1/private.opml',
+        format: 'rss',
+        items: [],
+      },
+    });
+    expect(
+      (
+        db
+          .prepare('SELECT blogroll_url FROM feeds WHERE id = ?')
+          .get(created.feed.id) as { blogroll_url: string | null }
+      ).blogroll_url,
+    ).toBe('https://blogroll-author.example/v2.opml');
+  });
 });

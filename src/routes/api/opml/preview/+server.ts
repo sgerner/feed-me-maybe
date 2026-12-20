@@ -1,7 +1,7 @@
 import type { RequestHandler } from './$types';
 import { readJsonObject } from '#lib/server/request-body.ts';
 import {
-  fetchRemoteOpml,
+  fetchRemoteOpmlWithSource,
   OpmlValidationError,
   previewOpml,
 } from '#lib/server/opml.ts';
@@ -28,12 +28,23 @@ export const POST: RequestHandler = async ({ request, locals }) => {
   }
 
   try {
-    const opmlXml =
+    const remoteFetch =
       typeof url === 'string' && url.trim()
-        ? await fetchRemoteOpml(url)
-        : (opml as string);
+        ? await fetchRemoteOpmlWithSource(url)
+        : null;
+    const opmlXml = remoteFetch ? remoteFetch.xml : (opml as string);
     const preview = previewOpml(opmlXml);
-    return Response.json(preview);
+    return Response.json({
+      ...preview,
+      ...(remoteFetch
+        ? {
+            resolvedUrl: remoteFetch.resolvedUrl,
+            ...(remoteFetch.discoveredFromUrl
+              ? { discoveredFromUrl: remoteFetch.discoveredFromUrl }
+              : {}),
+          }
+        : {}),
+    });
   } catch (err: unknown) {
     if (err instanceof OpmlValidationError) {
       return Response.json({ error: err.message }, { status: 400 });

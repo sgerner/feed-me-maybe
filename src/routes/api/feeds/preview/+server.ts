@@ -1,5 +1,6 @@
 import type { RequestHandler } from './$types';
 import { getDb } from '#lib/server/db/index.ts';
+import { normalizePublicBlogrollUrl } from '#lib/server/feed/fetcher.ts';
 import {
   extractFeedUrlCredentials,
   redactUrlCredentials,
@@ -141,11 +142,17 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     db: getDb(),
     nowMs,
   });
+  const blogrollUrl =
+    (discovered.blogrollUrl
+      ? normalizePublicBlogrollUrl(discovered.blogrollUrl)
+      : undefined) ??
+    candidates.find((candidate) => candidate.blogrollUrl)?.blogrollUrl;
 
   return Response.json(
     {
       requestedUrl: url,
       sourceType: discovered.sourceType,
+      ...(blogrollUrl ? { blogrollUrl } : {}),
       candidates,
     },
     { status: 200 },

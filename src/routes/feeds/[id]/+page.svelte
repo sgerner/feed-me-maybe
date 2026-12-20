@@ -5,7 +5,12 @@
   import ArticleList from '#lib/components/ArticleList.svelte';
   import ArticleSortPills from '#lib/components/ArticleSortPills.svelte';
   import FeedConfirmDialog from '#lib/components/FeedConfirmDialog.svelte';
+  import OpmlImportPreviewModal from '#lib/components/OpmlImportPreviewModal.svelte';
   import SpinnerButton from '#lib/components/SpinnerButton.svelte';
+  import {
+    createOpmlImportController,
+    type OpmlImportPreviewState,
+  } from '#lib/client/opml-import.ts';
   import type { DiscoveredCandidateOption } from '#lib/components/FeedSubscriptionForm.svelte';
   import StreamHeader from '#lib/components/StreamHeader.svelte';
   import FeedToolbar, {
@@ -94,6 +99,7 @@
     custom_title?: boolean | number | null;
     description?: string | null;
     site_url?: string | null;
+    blogroll_url?: string | null;
     category?: string | null;
     enabled?: boolean | number;
     error_count: number;
@@ -643,6 +649,40 @@
   const validatedSiteUrl = $derived(
     sanitizeExternalHttpUrl(feed.site_url ?? pageData.feed?.site_url),
   );
+  const validatedBlogrollUrl = $derived(
+    sanitizeExternalHttpUrl(feed.blogroll_url ?? pageData.feed?.blogroll_url),
+  );
+  let importingBlogroll = $state(false);
+  let blogrollOpmlPreview = $state<OpmlImportPreviewState | null>(null);
+  let blogrollOpmlPreviewBusy = $state(false);
+  let viewBlogrollButtonEl = $state<HTMLButtonElement | null>(null);
+
+  const blogrollOpmlImport = createOpmlImportController({
+    getUserScope: () => String(pageStore.data?.userId || 'admin'),
+    isBusy: () => importingBlogroll || blogrollOpmlPreviewBusy,
+    setBusy: (busy) => {
+      importingBlogroll = busy;
+    },
+    setResult: () => {},
+    setError: () => {},
+    setErrorsOpen: () => {},
+    getErrorsDetailsEl: () => null,
+    getRemoteUrl: () => validatedBlogrollUrl ?? '',
+    setRemoteUrl: () => {},
+    getFileTriggerEl: () => viewBlogrollButtonEl,
+    getRemoteInputEl: () => viewBlogrollButtonEl,
+    getRemoteSubmitEl: () => viewBlogrollButtonEl,
+    setPreview: (state) => {
+      blogrollOpmlPreview = state;
+    },
+    setPreviewBusy: (busy) => {
+      blogrollOpmlPreviewBusy = busy;
+    },
+    fallbackFocus: [() => viewBlogrollButtonEl, () => settingsButtonEl],
+    refresh: async () => {
+      await refreshAll();
+    },
+  });
   const siteDisplayLabel = $derived(
     formatUrlOriginHost(validatedSiteUrl) || validatedSiteUrl || '',
   );
@@ -4239,6 +4279,49 @@
             at least one rule to stay visible.
           </span>
         </label>
+        {#if validatedBlogrollUrl}
+          <div
+            class="flex flex-col gap-3 rounded-sm border p-4 md:col-span-2 md:flex-row md:items-center md:justify-between"
+            style="border-color: color-mix(in oklch, var(--color-surface-100) 10%, transparent); background: color-mix(in oklch, var(--color-surface-900) 45%, transparent);"
+          >
+            <div class="min-w-0 flex-1">
+              <p class="text-sm font-medium text-surface-100">Blogroll</p>
+              <p
+                class="mt-0.5 truncate text-xs text-surface-300"
+                title={validatedBlogrollUrl}
+              >
+                {validatedBlogrollUrl}
+              </p>
+            </div>
+            <button
+              bind:this={viewBlogrollButtonEl}
+              type="button"
+              class="btn preset-tonal shrink-0"
+              aria-disabled={importingBlogroll || blogrollOpmlPreviewBusy}
+              aria-busy={importingBlogroll}
+              onclick={(event) => {
+                if (
+                  guardAriaDisabledClick(
+                    event,
+                    importingBlogroll || blogrollOpmlPreviewBusy,
+                  )
+                ) {
+                  return;
+                }
+                void blogrollOpmlImport.previewRemoteUrl(validatedBlogrollUrl, {
+                  trigger: () => event.currentTarget,
+                });
+              }}
+              onkeydown={(event) =>
+                guardAriaDisabledKeydown(
+                  event,
+                  importingBlogroll || blogrollOpmlPreviewBusy,
+                )}
+            >
+              {importingBlogroll ? 'Loading blogroll…' : 'View blogroll'}
+            </button>
+          </div>
+        {/if}
       </div>
       <div class="mt-6 flex flex-wrap items-center justify-between gap-3">
         <div class="flex flex-wrap items-center gap-4">
@@ -4711,3 +4794,16 @@
     </div>
   </div>
 {/if}
+
+<OpmlImportPreviewModal
+  open={blogrollOpmlPreview !== null}
+  preview={blogrollOpmlPreview?.preview ?? null}
+  busy={blogrollOpmlPreviewBusy}
+  sourceLabel={blogrollOpmlPreview?.sourceLabel ?? ''}
+  onConfirm={async (selectedFeedUrls) => {
+    await blogrollOpmlPreview?.confirm(selectedFeedUrls);
+  }}
+  onCancel={() => {
+    blogrollOpmlPreview?.cancel();
+  }}
+/>

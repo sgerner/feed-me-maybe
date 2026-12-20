@@ -77,6 +77,7 @@ export const load: PageServerLoad = async ({ locals, params, url }) => {
   const feedHealth = getFeedHealth(feedId, snapshotAt);
   const plainDescription = stripHtml(coerceText(rawFeed.description)).trim();
   const safeSiteUrl = sanitizeExternalHttpUrl(rawFeed.site_url);
+  const safeBlogrollUrl = sanitizeExternalHttpUrl(rawFeed.blogroll_url);
   const safeLastError =
     typeof rawFeed.last_error === 'string' && rawFeed.last_error
       ? redactSecrets(rawFeed.last_error, [
@@ -87,6 +88,7 @@ export const load: PageServerLoad = async ({ locals, params, url }) => {
   const feed = {
     ...redactedFeed,
     site_url: safeSiteUrl ?? '',
+    blogroll_url: safeBlogrollUrl ?? null,
     description: plainDescription,
     last_error: feedHealth?.lastError || safeLastError,
   };

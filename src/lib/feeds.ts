@@ -88,6 +88,8 @@ export type OpmlPreviewResult = {
   existing: OpmlPreviewFeedEntry[];
   invalid: OpmlPreviewInvalidEntry[];
   summary: OpmlPreviewSummary;
+  resolvedUrl?: string;
+  discoveredFromUrl?: string;
 };
 
 export type OpmlImportSource = {
@@ -356,6 +358,15 @@ function parseOpmlPreviewResponse(raw: unknown): OpmlPreviewResult | null {
       ? (obj.summary as Record<string, unknown>)
       : null;
 
+  const resolvedUrl =
+    typeof obj.resolvedUrl === 'string' && obj.resolvedUrl.trim()
+      ? redactClientUrlCredentials(obj.resolvedUrl.trim())
+      : undefined;
+  const discoveredFromUrl =
+    typeof obj.discoveredFromUrl === 'string' && obj.discoveredFromUrl.trim()
+      ? redactClientUrlCredentials(obj.discoveredFromUrl.trim())
+      : undefined;
+
   return {
     new: newEntries,
     existing: existingEntries,
@@ -379,6 +390,8 @@ function parseOpmlPreviewResponse(raw: unknown): OpmlPreviewResult | null {
           : invalidEntries.length,
       duplicateCount: toNonNegativeInt(rawSummary?.duplicateCount),
     },
+    ...(resolvedUrl ? { resolvedUrl } : {}),
+    ...(discoveredFromUrl ? { discoveredFromUrl } : {}),
   };
 }
 
@@ -538,9 +551,18 @@ async function submitOpmlPreviewPayload(
     previewOpened = true;
     options.setBusy?.(false);
 
+    const effectiveSource: OpmlImportSource =
+      source.kind === 'url' && preview.resolvedUrl
+        ? { ...source, label: preview.resolvedUrl }
+        : source;
+    const confirmPayload =
+      'url' in payload && preview.resolvedUrl
+        ? { url: preview.resolvedUrl }
+        : payload;
+
     const confirm: OpmlPreviewConfirm = async (selectedFeedUrls) => {
       await submitOpmlImportPayload(
-        { ...payload, selectedFeedUrls: [...selectedFeedUrls] },
+        { ...confirmPayload, selectedFeedUrls: [...selectedFeedUrls] },
         options,
         capturedOrigin,
         focusGuard,
@@ -551,7 +573,7 @@ async function submitOpmlPreviewPayload(
       void restoreOpmlImportFocus(capturedOrigin, options, focusGuard);
     };
 
-    await onPreview(preview, confirm, cancel, source);
+    await onPreview(preview, confirm, cancel, effectiveSource);
   } catch (error) {
     previewOpened = false;
     await options.onNetworkError?.(error);

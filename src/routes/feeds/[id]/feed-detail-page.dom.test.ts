@@ -3180,4 +3180,74 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     expect(patchCalls).toHaveLength(2);
     expect(patchCalls[1]).not.toHaveProperty('hide_globally');
   });
+
+  it('shows View blogroll in feed settings when blogroll_url is stored and launches OpmlImportPreviewModal on click', async () => {
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        resolvedUrl: 'https://alpha.example.com/blogroll.opml',
+        new: [
+          {
+            status: 'new',
+            url: 'https://peer.example/rss.xml',
+            displayUrl: 'https://peer.example/rss.xml',
+            title: 'Peer Publication',
+            category: 'Recommended',
+            duplicateCount: 0,
+          },
+        ],
+        existing: [],
+        invalid: [],
+        summary: {
+          total: 1,
+          newCount: 1,
+          existingCount: 0,
+          invalidCount: 0,
+          duplicateCount: 0,
+        },
+      }),
+    );
+
+    const target = mountFeedDetail({
+      feed: {
+        id: 'feed-1',
+        url: 'https://alpha.example.com/rss.xml',
+        title: 'Alpha Feed',
+        category: 'Engineering',
+        enabled: 1,
+        error_count: 0,
+        blogroll_url: 'https://alpha.example.com/blogroll.opml',
+      },
+    });
+
+    const settingsBtn = Array.from(target.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.includes('Settings'),
+    );
+    expect(settingsBtn).toBeDefined();
+    settingsBtn!.click();
+    await flushUi();
+
+    expect(target.textContent).toContain('Blogroll');
+    expect(target.textContent).toContain(
+      'https://alpha.example.com/blogroll.opml',
+    );
+    const viewBlogrollBtn = findButtonByText(target, 'View blogroll');
+    expect(viewBlogrollBtn).toBeDefined();
+    viewBlogrollBtn.click();
+
+    await vi.waitFor(() => {
+      svelteClient.flushSync();
+      expect(target.textContent).toContain('Preview OPML Import');
+      expect(target.textContent).toContain('Peer Publication');
+    });
+
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledWith(
+      '/api/opml/preview',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          url: 'https://alpha.example.com/blogroll.opml',
+        }),
+      }),
+    );
+  });
 });

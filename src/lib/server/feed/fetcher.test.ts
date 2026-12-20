@@ -5141,4 +5141,168 @@ describe('Feed Fetcher', () => {
       length: 1234567,
     });
   });
+
+  it('extracts RSS <source:blogroll> normalized against feed URL, strips credentials, and rejects private targets', async () => {
+    const rssWithRelativeBlogroll = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:source="http://source.scripting.com/">
+        <channel>
+          <title>Indie Writer</title>
+          <link>https://writer.example/blog</link>
+          <source:blogroll>../lists/blogroll.opml</source:blogroll>
+          <item>
+            <guid>post-1</guid>
+            <title>Hello World</title>
+            <link>https://writer.example/blog/hello</link>
+          </item>
+        </channel>
+      </rss>`;
+
+    const rssWithCredentialedBlogroll = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:source="http://source.scripting.com/">
+        <channel>
+          <title>Credentialed Blogroll Feed</title>
+          <source:blogroll>https://alice:secret@writer.example/roll.opml</source:blogroll>
+        </channel>
+      </rss>`;
+
+    const rssWithPrivateBlogroll = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:source="http://source.scripting.com/">
+        <channel>
+          <title>Private Blogroll Feed</title>
+          <source:blogroll>http://127.0.0.1/internal.opml</source:blogroll>
+        </channel>
+      </rss>`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(rssWithRelativeBlogroll, {
+            headers: { 'content-type': 'application/rss+xml' },
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response(rssWithCredentialedBlogroll, {
+            headers: { 'content-type': 'application/rss+xml' },
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response(rssWithPrivateBlogroll, {
+            headers: { 'content-type': 'application/rss+xml' },
+          }),
+        ),
+    );
+
+    const { fetchFeed } = await import('./fetcher');
+
+    const relativeRes = await fetchFeed('https://writer.example/feeds/rss.xml');
+    expect(relativeRes.success).toBe(true);
+    expect(relativeRes.blogrollUrl).toBe(
+      'https://writer.example/lists/blogroll.opml',
+    );
+
+    const credRes = await fetchFeed('https://writer.example/feeds/cred.xml');
+    expect(credRes.success).toBe(true);
+    expect(credRes.blogrollUrl).toBe('https://writer.example/roll.opml');
+
+    const privateRes = await fetchFeed(
+      'https://writer.example/feeds/private.xml',
+    );
+    expect(privateRes.success).toBe(true);
+    expect(privateRes.blogrollUrl).toBeUndefined();
+  });
+
+  it('captures HTML <link rel="blogroll"> / type="text/x-opml" and HTTP Link blogrolls without mixing them into feed candidates or probing /.well-known/recommendations.opml', async () => {
+    const requestedUrls: string[] = [];
+    const htmlWithBlogroll = `<!doctype html>
+      <html>
+        <head>
+          <link rel="alternate" type="application/rss+xml" title="Posts" href="/feed.xml" />
+          <link rel="blogroll" type="text/x-opml" title="My Blogroll" href="/blogroll.opml" />
+          <link rel="alternate" type="text/x-opml" title="Extra OPML" href="/extra.opml" />
+        </head>
+        <body>Hello</body>
+      </html>`;
+    const rssXml = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0">
+        <channel>
+          <title>Blogroll Publisher</title>
+          <item><guid>1</guid><title>Post 1</title><link>https://pub.example/1</link></item>
+        </channel>
+      </rss>`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL) => {
+        const target = String(input);
+        requestedUrls.push(target);
+        if (target === 'https://pub.example/') {
+          return new Response(htmlWithBlogroll, {
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          });
+        }
+        if (target === 'https://pub.example/feed.xml') {
+          return new Response(rssXml, {
+            headers: { 'content-type': 'application/rss+xml' },
+          });
+        }
+        if (target === 'https://header-only.example/') {
+          return new Response(
+            '<!doctype html><html><head><link rel="alternate" type="application/rss+xml" href="/rss.xml" /></head></html>',
+            {
+              headers: {
+                'content-type': 'text/html; charset=utf-8',
+                link: '</roll.opml>; rel="blogroll"; type="text/x-opml"',
+              },
+            },
+          );
+        }
+        if (target === 'https://header-only.example/rss.xml') {
+          return new Response(rssXml, {
+            headers: { 'content-type': 'application/rss+xml' },
+          });
+        }
+        return new Response('Not found', { status: 404 });
+      }),
+    );
+
+    const { fetchFeed } = await import('./fetcher');
+
+    const htmlDiscovery = await fetchFeed('https://pub.example/', {
+      discover: true,
+    });
+    expect(htmlDiscovery.success).toBe(true);
+    expect(htmlDiscovery.blogrollUrl).toBe('https://pub.example/blogroll.opml');
+    expect(htmlDiscovery.discoveredFeeds?.map((f) => f.url)).toEqual([
+      'https://pub.example/feed.xml',
+    ]);
+    expect(htmlDiscovery.discoveredFeeds?.[0]?.fetchResult.blogrollUrl).toBe(
+      'https://pub.example/blogroll.opml',
+    );
+    expect(
+      requestedUrls.some((url) =>
+        url.includes('/.well-known/recommendations.opml'),
+      ),
+    ).toBe(false);
+    expect(requestedUrls).not.toContain('https://pub.example/blogroll.opml');
+    expect(requestedUrls).not.toContain('https://pub.example/extra.opml');
+
+    requestedUrls.length = 0;
+    const headerDiscovery = await fetchFeed('https://header-only.example/', {
+      discover: true,
+    });
+    expect(headerDiscovery.success).toBe(true);
+    expect(headerDiscovery.blogrollUrl).toBe(
+      'https://header-only.example/roll.opml',
+    );
+    expect(headerDiscovery.discoveredFeeds?.map((f) => f.url)).toEqual([
+      'https://header-only.example/rss.xml',
+    ]);
+    expect(
+      requestedUrls.some((url) =>
+        url.includes('/.well-known/recommendations.opml'),
+      ),
+    ).toBe(false);
+  });
 });

@@ -58,6 +58,13 @@ export type OpmlImportController = {
     event?: ClickGuardEventLike & { currentTarget: HTMLElement | null },
   ) => boolean;
   importRemoteUrl: (event: SubmitEvent) => Promise<boolean>;
+  previewRemoteUrl: (
+    url: string,
+    options?: {
+      trigger?: FocusTargetResolver;
+      clearUrlOnCleanSuccess?: boolean;
+    },
+  ) => Promise<boolean>;
   dismissSummary: (trigger?: HTMLElement | null) => Promise<void>;
   getDismissRestoreTarget: () => OpmlDismissRestoreTarget;
 };
@@ -206,6 +213,37 @@ export function createOpmlImportController(
     return true;
   }
 
+  async function previewRemoteUrl(
+    url: string,
+    options: {
+      trigger?: FocusTargetResolver;
+      clearUrlOnCleanSuccess?: boolean;
+    } = {},
+  ): Promise<boolean> {
+    const trimmed = url.trim();
+    if (config.isBusy() || !trimmed) return false;
+
+    dismissRestoreTarget = 'url';
+    const triggerTarget: FocusTargetResolver =
+      options.trigger ??
+      (() =>
+        config.getRemoteSubmitEl() ??
+        config.getRemoteInputEl() ??
+        config.getFileTriggerEl());
+    const urlFallbackFocus: FocusTargetResolver[] = [
+      () => config.getFileTriggerEl(),
+      ...baseFallbackFocus,
+    ];
+    await importOpmlUrlWithToasts(
+      trimmed,
+      buildImportOptions(triggerTarget, {
+        clearUrlOnCleanSuccess: options.clearUrlOnCleanSuccess ?? false,
+        fallbackFocus: urlFallbackFocus,
+      }),
+    );
+    return true;
+  }
+
   async function dismissSummary(trigger?: HTMLElement | null): Promise<void> {
     const focusGuard = createFocusGuard(trigger);
     config.setResult(null);
@@ -226,6 +264,7 @@ export function createOpmlImportController(
     buildImportOptions,
     importFile,
     importRemoteUrl,
+    previewRemoteUrl,
     dismissSummary,
     getDismissRestoreTarget: () => dismissRestoreTarget,
   };

@@ -7,6 +7,11 @@
     fetchWithCsrf,
   } from '#lib/client/csrf.ts';
   import SpinnerButton from '#lib/components/SpinnerButton.svelte';
+  import OpmlImportPreviewModal from '#lib/components/OpmlImportPreviewModal.svelte';
+  import {
+    createOpmlImportController,
+    type OpmlImportPreviewState,
+  } from '#lib/client/opml-import.ts';
   import {
     createFocusGuard,
     guardAriaDisabledClick,
@@ -63,9 +68,11 @@
     allowAddAnother = false,
     initialPreviewCandidates = [],
     initialPreviewUrl = '',
+    initialBlogrollUrl = '',
     disabled = false,
     onCancel,
     onBusyChange,
+    onInspectBlogroll,
     onSuccess,
   }: {
     idPrefix?: string;
@@ -79,9 +86,14 @@
     allowAddAnother?: boolean;
     initialPreviewCandidates?: FeedPreviewCandidate[];
     initialPreviewUrl?: string;
+    initialBlogrollUrl?: string;
     disabled?: boolean;
     onCancel?: () => void;
     onBusyChange?: (busy: boolean) => void;
+    onInspectBlogroll?: (
+      blogrollUrl: string,
+      trigger?: HTMLElement | null,
+    ) => void | Promise<void>;
     onSuccess?: (
       feed: Record<string, unknown>,
       meta: FeedSubscriptionSuccessMeta,
@@ -105,6 +117,13 @@
 
   const seededUrl = untrack(() => initialPreviewUrl);
   const seededCandidates = untrack(() => initialPreviewCandidates);
+  const seededBlogrollUrl = untrack(
+    () =>
+      initialBlogrollUrl ||
+      seededCandidates.find((candidate) => candidate.blogrollUrl)
+        ?.blogrollUrl ||
+      '',
+  );
 
   let feedUrl = $state(seededUrl);
   let feedTitle = $state('');
@@ -139,6 +158,11 @@
     buildInitialSelectedUrls(seededCandidates),
   );
   let submittedSiteUrl = $state(seededUrl);
+  let previewBlogrollUrl = $state(seededBlogrollUrl);
+  let blogrollBusy = $state(false);
+  let opmlPreview = $state<OpmlImportPreviewState | null>(null);
+  let opmlPreviewBusy = $state(false);
+  let viewBlogrollButtonEl = $state<HTMLButtonElement | null>(null);
   let addAnother = $state(false);
   let sessionAddedCount = $state(0);
   let formEl = $state<HTMLFormElement | null>(null);
@@ -171,10 +195,60 @@
     unmounted = true;
     activePreviewController?.abort();
     activePreviewController = null;
-    if (loading) {
+    if (loading || blogrollBusy || opmlPreview !== null) {
       onBusyChange?.(false);
     }
   });
+
+  function syncParentBusy() {
+    onBusyChange?.(loading || blogrollBusy || opmlPreview !== null);
+  }
+
+  const blogrollOpmlImport = createOpmlImportController({
+    getUserScope: () => 'admin',
+    isBusy: () => loading || blogrollBusy || opmlPreviewBusy,
+    setBusy: (busy) => {
+      blogrollBusy = busy;
+      syncParentBusy();
+    },
+    setResult: () => {},
+    setError: (message) => {
+      if (message) {
+        feedError = message;
+      }
+    },
+    setErrorsOpen: () => {},
+    getErrorsDetailsEl: () => null,
+    getRemoteUrl: () => previewBlogrollUrl,
+    setRemoteUrl: () => {},
+    getFileTriggerEl: () => viewBlogrollButtonEl,
+    getRemoteInputEl: () => viewBlogrollButtonEl,
+    getRemoteSubmitEl: () => viewBlogrollButtonEl,
+    setPreview: (state) => {
+      opmlPreview = state;
+      syncParentBusy();
+    },
+    setPreviewBusy: (busy) => {
+      opmlPreviewBusy = busy;
+      syncParentBusy();
+    },
+    fallbackFocus: [
+      () => viewBlogrollButtonEl,
+      () => changeUrlButtonEl,
+      () => submitButtonEl,
+    ],
+  });
+
+  async function handleInspectBlogroll(trigger: HTMLElement | null) {
+    if (!previewBlogrollUrl || formDisabled || blogrollBusy) return;
+    if (onInspectBlogroll) {
+      await onInspectBlogroll(previewBlogrollUrl, trigger);
+      return;
+    }
+    await blogrollOpmlImport.previewRemoteUrl(previewBlogrollUrl, {
+      trigger: () => trigger ?? viewBlogrollButtonEl,
+    });
+  }
 
   const SELECT_ACTIVATION_KEYS: ReadonlyArray<string> = [
     'Enter',
@@ -366,6 +440,7 @@
     candidates = [];
     selectedCandidateUrls = [];
     submittedSiteUrl = '';
+    previewBlogrollUrl = '';
     candidateFallbackAuth = null;
     feedError = '';
     postSaveError = '';
@@ -454,9 +529,14 @@
     nextCandidates: FeedPreviewCandidate[],
     nextSiteUrl: string,
     focusGuard: FocusGuard | null,
+    nextBlogrollUrl?: string,
   ) {
     candidates = nextCandidates;
     submittedSiteUrl = nextSiteUrl;
+    previewBlogrollUrl =
+      nextBlogrollUrl ||
+      nextCandidates.find((candidate) => candidate.blogrollUrl)?.blogrollUrl ||
+      '';
     selectedCandidateUrls = buildInitialSelectedUrls(nextCandidates);
     if (nextCandidates.length === 1 && nextCandidates[0]?.alreadySubscribed) {
       feedError = 'You already follow this feed.';
@@ -604,6 +684,9 @@
         previewCandidates,
         payload?.requestedUrl || extractedUrl.cleanUrl,
         focusGuard,
+        typeof payload?.blogrollUrl === 'string'
+          ? payload.blogrollUrl
+          : undefined,
       );
     } catch {
       if (unmounted) return;
@@ -873,6 +956,7 @@
         candidates = [];
         selectedCandidateUrls = [];
         submittedSiteUrl = '';
+        previewBlogrollUrl = '';
         feedError = '';
         feedUrlInvalid = false;
         if (keepOpen) {
@@ -1300,6 +1384,40 @@
           Change URL
         </button>
       </div>
+
+      {#if previewBlogrollUrl}
+        <div
+          class="flex flex-wrap items-center justify-between gap-2 rounded-sm border border-primary-400/25 bg-primary-500/8 px-3 py-2 text-xs text-surface-200"
+        >
+          <div class="min-w-0 flex-1">
+            <p class="font-medium text-primary-200">Blogroll discovered</p>
+            <p
+              class="truncate text-[11px] text-surface-300"
+              title={previewBlogrollUrl}
+            >
+              {formatDisplaySiteUrl(previewBlogrollUrl)}
+            </p>
+          </div>
+          <button
+            bind:this={viewBlogrollButtonEl}
+            id="{idPrefix}-view-blogroll"
+            type="button"
+            class="btn preset-tonal shrink-0 min-h-8 px-2.5 py-1 text-xs"
+            aria-disabled={formDisabled || blogrollBusy}
+            aria-busy={blogrollBusy}
+            onclick={(event) => {
+              if (guardAriaDisabledClick(event, formDisabled || blogrollBusy)) {
+                return;
+              }
+              void handleInspectBlogroll(event.currentTarget);
+            }}
+            onkeydown={(event) =>
+              guardAriaDisabledKeydown(event, formDisabled || blogrollBusy)}
+          >
+            {blogrollBusy ? 'Loading blogroll…' : 'View blogroll'}
+          </button>
+        </div>
+      {/if}
 
       {#if isMultiStream}
         <fieldset
@@ -2064,3 +2182,18 @@
     {/if}
   </div>
 </form>
+
+{#if !onInspectBlogroll}
+  <OpmlImportPreviewModal
+    open={opmlPreview !== null}
+    preview={opmlPreview?.preview ?? null}
+    busy={opmlPreviewBusy}
+    sourceLabel={opmlPreview?.sourceLabel ?? ''}
+    onConfirm={async (selectedFeedUrls) => {
+      await opmlPreview?.confirm(selectedFeedUrls);
+    }}
+    onCancel={() => {
+      opmlPreview?.cancel();
+    }}
+  />
+{/if}

@@ -1577,4 +1577,90 @@ describe('FeedSubscriptionForm DOM behavior', () => {
     expect(env.container.textContent).toContain('Resume');
     expect(env.container.textContent).toContain('Change URL');
   });
+
+  it('shows a View blogroll trigger when preview discovers a blogrollUrl and opens OpmlImportPreviewModal without auto-subscribing', async () => {
+    csrfMocks.fetchWithCsrf
+      .mockResolvedValueOnce(
+        Response.json({
+          requestedUrl: 'https://author.example',
+          sourceType: 'rss',
+          blogrollUrl: 'https://author.example/blogroll.opml',
+          candidates: [
+            makePreviewCandidate({
+              url: 'https://author.example/feed.xml',
+              title: 'Author Blog',
+              blogrollUrl: 'https://author.example/blogroll.opml',
+            }),
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          resolvedUrl: 'https://author.example/blogroll.opml',
+          new: [
+            {
+              status: 'new',
+              url: 'https://friend.example/rss.xml',
+              displayUrl: 'https://friend.example/rss.xml',
+              title: 'Friend Feed',
+              category: 'Blogroll',
+              duplicateCount: 0,
+            },
+          ],
+          existing: [],
+          invalid: [],
+          summary: {
+            total: 1,
+            newCount: 1,
+            existingCount: 0,
+            invalidCount: 0,
+            duplicateCount: 0,
+          },
+        }),
+      );
+
+    mounted = mount(FeedSubscriptionForm, {
+      target: env.container,
+      props: {
+        idPrefix: 'blogroll-preview-feed',
+        compact: true,
+      },
+    });
+    flushSync();
+
+    const urlInput = env.document.getElementById(
+      'blogroll-preview-feed-url',
+    ) as HTMLInputElement;
+    setInputValue(urlInput, 'https://author.example');
+    flushSync();
+
+    const form = env.container.querySelector('form') as HTMLFormElement;
+    form.dispatchEvent(
+      new Event('submit', { bubbles: true, cancelable: true }),
+    );
+
+    await vi.waitFor(() => {
+      flushSync();
+      expect(env.container.textContent).toContain('Blogroll discovered');
+      expect(env.container.textContent).toContain('View blogroll');
+    });
+
+    const viewBlogrollBtn = Array.from(
+      env.container.querySelectorAll('button'),
+    ).find((btn) => btn.textContent?.includes('View blogroll'));
+    expect(viewBlogrollBtn).toBeDefined();
+    viewBlogrollBtn!.click();
+
+    await vi.waitFor(() => {
+      flushSync();
+      expect(env.container.textContent).toContain('Preview OPML Import');
+      expect(env.container.textContent).toContain('Friend Feed');
+    });
+
+    // Only /api/feeds/preview and /api/opml/preview were called — never auto-subscribed
+    expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledTimes(2);
+    expect(csrfMocks.fetchWithCsrf.mock.calls[1]?.[0]).toBe(
+      '/api/opml/preview',
+    );
+  });
 });

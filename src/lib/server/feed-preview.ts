@@ -66,12 +66,14 @@ export type CachedPreviewDiscoveryCandidate = {
   format: FeedPreviewFormat;
   mimeType?: string;
   siteUrl?: string;
+  blogrollUrl?: string;
   description?: string;
   hasStreamTitle?: boolean;
 };
 
 export type CachedPreviewDiscovery = {
   requestedUrl: string;
+  blogrollUrl?: string;
   candidates: CachedPreviewDiscoveryCandidate[];
   useProxy: boolean;
   autoEnabledProxy: boolean;
@@ -432,11 +434,19 @@ export function cacheDiscoveredFeedPreview(input: {
   const normalizedRequestedUrl = normalizeFeedUrl(cleanRequestedUrl);
   const singleStream = discovered.candidates.length === 1;
   if (!singleStream) {
+    const cleanDiscoveryBlogrollUrl = discovered.blogrollUrl
+      ? redactUrlCredentials(discovered.blogrollUrl)
+      : undefined;
     upsertCachedDiscovery(
       {
         requestedUrl: normalizedRequestedUrl,
+        ...(cleanDiscoveryBlogrollUrl
+          ? { blogrollUrl: cleanDiscoveryBlogrollUrl }
+          : {}),
         candidates: discovered.candidates.map((candidate) => {
           const cleanCandidateUrl = redactUrlCredentials(candidate.url);
+          const cleanCandidateBlogrollUrl =
+            candidate.blogrollUrl ?? candidate.fetchResult.blogrollUrl;
           return {
             url: cleanCandidateUrl,
             ...(candidate.redirectedFromUrl
@@ -458,6 +468,9 @@ export function cacheDiscoveredFeedPreview(input: {
             ...(candidate.mimeType ? { mimeType: candidate.mimeType } : {}),
             ...(candidate.siteUrl
               ? { siteUrl: redactUrlCredentials(candidate.siteUrl) }
+              : {}),
+            ...(cleanCandidateBlogrollUrl
+              ? { blogrollUrl: redactUrlCredentials(cleanCandidateBlogrollUrl) }
               : {}),
             ...(candidate.description
               ? { description: candidate.description }
@@ -1101,6 +1114,9 @@ export function buildFeedPreviewCandidates(
         excludeFeedId,
       );
     const alreadySubscribed = Boolean(matchedFeed);
+    const blogrollUrl = sanitizeExternalHttpUrl(
+      candidate.blogrollUrl ?? candidate.fetchResult.blogrollUrl,
+    );
 
     return {
       url: cleanCandidateUrl,
@@ -1116,6 +1132,7 @@ export function buildFeedPreviewCandidates(
       siteUrl: sanitizeExternalHttpUrl(
         candidate.siteUrl ?? candidate.fetchResult.link,
       ),
+      ...(blogrollUrl ? { blogrollUrl } : {}),
       format,
       type: format,
       ...(candidate.mimeType ? { mimeType: candidate.mimeType } : {}),

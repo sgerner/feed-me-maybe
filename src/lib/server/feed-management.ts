@@ -1228,6 +1228,7 @@ type DiscoveredFeedCandidate = {
   type: FeedFormat;
   mimeType?: string;
   siteUrl?: string;
+  blogrollUrl?: string;
   description?: string;
   useProxy: boolean;
   autoEnabledProxy: boolean;
@@ -1285,6 +1286,7 @@ export type DiscoveredFeedSource =
       fetchResult: FetchResult;
       defaultTitle: string;
       format: FeedFormat | 'reddit';
+      blogrollUrl?: string;
       candidates: DiscoveredFeedCandidate[];
       usedHtmlDiscovery?: boolean;
     }
@@ -1588,6 +1590,9 @@ export async function discoverAndValidateFeedSource(input: {
         type: entry.format,
         mimeType: entry.mimeType,
         siteUrl: entry.fetchResult.link,
+        ...(entry.fetchResult.blogrollUrl
+          ? { blogrollUrl: entry.fetchResult.blogrollUrl }
+          : {}),
         description: coerceText(entry.fetchResult.description) || undefined,
         useProxy: Boolean(useProxy || entry.useProxy),
         autoEnabledProxy: Boolean(autoEnabledProxy || entry.autoEnabledProxy),
@@ -1618,6 +1623,7 @@ export async function discoverAndValidateFeedSource(input: {
         format,
         type: format,
         siteUrl: result.link,
+        ...(result.blogrollUrl ? { blogrollUrl: result.blogrollUrl } : {}),
         description: coerceText(result.description) || undefined,
         useProxy,
         autoEnabledProxy,
@@ -1648,6 +1654,10 @@ export async function discoverAndValidateFeedSource(input: {
     });
   }
   const primaryFeedTitle = coerceText(primary.fetchResult.title);
+  const discoveredBlogrollUrl =
+    primary.blogrollUrl ??
+    candidates.find((candidate) => candidate.blogrollUrl)?.blogrollUrl ??
+    result.blogrollUrl;
   return {
     ok: true,
     sourceType: 'rss',
@@ -1661,6 +1671,7 @@ export async function discoverAndValidateFeedSource(input: {
       : primaryFeedTitle ||
         (primary.title !== primary.url ? primary.title : ''),
     format: primary.format,
+    ...(discoveredBlogrollUrl ? { blogrollUrl: discoveredBlogrollUrl } : {}),
     candidates,
     usedHtmlDiscovery,
   };
