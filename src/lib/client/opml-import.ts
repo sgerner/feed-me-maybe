@@ -194,8 +194,8 @@ export function createOpmlImportController(
       trimmed,
       buildImportOptions(
         () =>
-          config.getRemoteSubmitEl() ??
           config.getRemoteInputEl() ??
+          config.getRemoteSubmitEl() ??
           config.getFileTriggerEl(),
         {
           clearUrlOnCleanSuccess: true,

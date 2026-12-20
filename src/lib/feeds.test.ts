@@ -1851,6 +1851,7 @@ describe('unified feed sync, URL, dialog, and health helpers', () => {
     const makeControl = (tagName: string) => {
       const control = {
         tagName,
+        id: '',
         isConnected: true,
         disabled: false,
         focus: vi.fn(() => {
@@ -1989,5 +1990,67 @@ describe('unified feed sync, URL, dialog, and health helpers', () => {
     expect(originInput.focus).not.toHaveBeenCalled();
     expect(triggerBtn.focus).toHaveBeenCalledTimes(1);
     expect(activeEl).toBe(triggerBtn);
+
+    // 5. A browser may focus #main-content after removing the modal; in that
+    //    case focus returns to the URL input supplied as the trigger.
+    triggerBtn.focus.mockClear();
+    fallbackBtn.focus.mockClear();
+    const urlInput = makeControl('INPUT');
+    const mainContent = makeControl('MAIN');
+    mainContent.id = 'main-content';
+    const modalCancelBtn5 = makeControl('BUTTON');
+    activeEl = urlInput;
+
+    const cancel5 = await openPreviewAndCaptureCancel(urlInput, fallbackBtn);
+
+    activeEl = modalCancelBtn5;
+    cancel5();
+    modalCancelBtn5.isConnected = false;
+    activeEl = mainContent;
+    await tick();
+    await Promise.resolve();
+
+    expect(urlInput.focus).toHaveBeenCalledTimes(1);
+    expect(fallbackBtn.focus).not.toHaveBeenCalled();
+    expect(activeEl).toBe(urlInput);
+  });
+
+  it('does not reclaim main-content focus when an OPML preview request fails', async () => {
+    const body = { tagName: 'BODY', isConnected: true, focus: vi.fn() };
+    const urlInput = {
+      tagName: 'INPUT',
+      id: 'remote-url',
+      isConnected: true,
+      disabled: false,
+      focus: vi.fn(),
+    };
+    const mainContent = {
+      tagName: 'MAIN',
+      id: 'main-content',
+      isConnected: true,
+      focus: vi.fn(),
+    };
+    let activeEl: unknown = urlInput;
+    vi.stubGlobal('document', {
+      body,
+      get activeElement() {
+        return activeEl;
+      },
+    });
+    mocks.fetchWithCsrf.mockImplementationOnce(async () => {
+      activeEl = mainContent;
+      throw new TypeError('Failed to fetch');
+    });
+    const onNetworkError = vi.fn();
+
+    await importOpmlUrl('https://blogroll.example/feeds.opml', {
+      trigger: () => urlInput,
+      onNetworkError,
+      onPreview: vi.fn(),
+    });
+
+    expect(onNetworkError).toHaveBeenCalledOnce();
+    expect(urlInput.focus).not.toHaveBeenCalled();
+    expect(activeEl).toBe(mainContent);
   });
 });

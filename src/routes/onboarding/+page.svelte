@@ -356,7 +356,7 @@
     await importOpmlUrl(
       trimmed,
       buildOnboardingOpmlOptions(
-        () => remoteOpmlSubmitEl ?? remoteOpmlInputEl ?? importOpmlButtonEl,
+        () => remoteOpmlInputEl ?? remoteOpmlSubmitEl ?? importOpmlButtonEl,
         true,
       ),
     );
