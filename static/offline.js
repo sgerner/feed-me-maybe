@@ -11,6 +11,7 @@
   const THUMBS_DOWN = 'thumbs_down';
   const DATA_ACTION = 'data-action';
   const THUMBS_UP = 'thumbs_up';
+  const isFiniteNum = Number.isFinite;
 
   /** @typedef {import('../src/lib/offline/types.ts').CachedArticle} CachedArticle */
   /** @typedef {import('../src/lib/offline/types.ts').CachedDigest} CachedDigest */
@@ -102,12 +103,30 @@
   }
 
   /**
+   * @param {Element} el
+   * @param {string} name
+   * @param {string} value
+   */
+  function setAttr(el, name, value) {
+    el.setAttribute(name, value);
+  }
+
+  /**
+   * @param {Element} el
+   * @param {string} name
+   * @returns {string | null}
+   */
+  function getAttr(el, name) {
+    return el.getAttribute(name);
+  }
+
+  /**
    * @param {HTMLButtonElement | null} button
    * @param {boolean} disabled
    */
   function setOfflineAriaDisabled(button, disabled) {
     if (!button) return;
-    button.setAttribute('aria-disabled', disabled ? 'true' : 'false');
+    setAttr(button, 'aria-disabled', disabled ? 'true' : 'false');
   }
 
   /**
@@ -118,7 +137,7 @@
     const target = event.currentTarget;
     if (
       !(target instanceof HTMLElement) ||
-      target.getAttribute('aria-disabled') !== 'true'
+      getAttr(target, 'aria-disabled') !== 'true'
     ) {
       return false;
     }
@@ -138,7 +157,7 @@
     const target = event.currentTarget;
     if (
       !(target instanceof HTMLElement) ||
-      target.getAttribute('aria-disabled') !== 'true'
+      getAttr(target, 'aria-disabled') !== 'true'
     ) {
       return false;
     }
@@ -316,7 +335,7 @@
     for (const candidate of root.querySelectorAll(selector)) {
       if (
         candidate instanceof HTMLElement &&
-        candidate.getAttribute(attribute) === expected
+        getAttr(candidate, attribute) === expected
       ) {
         return candidate;
       }
@@ -333,7 +352,7 @@
     let current = target || null;
     while (current && current !== stopAt) {
       if (current instanceof HTMLElement) {
-        const action = current.getAttribute(DATA_ACTION);
+        const action = getAttr(current, DATA_ACTION);
         if (action) return action;
       }
       current = current.parentNode;
@@ -807,13 +826,13 @@
     }
     const prevWatermark =
       typeof payload.previousServerStateAt === 'number' &&
-      Number.isFinite(payload.previousServerStateAt) &&
+      isFiniteNum(payload.previousServerStateAt) &&
       payload.previousServerStateAt >= 0
         ? Math.floor(payload.previousServerStateAt)
         : null;
     const nextWatermark =
       typeof payload.serverStateAt === 'number' &&
-      Number.isFinite(payload.serverStateAt) &&
+      isFiniteNum(payload.serverStateAt) &&
       payload.serverStateAt >= 0
         ? Math.floor(payload.serverStateAt)
         : null;
@@ -874,7 +893,7 @@
             }
             const rawStoredWm = byKey.get(watermarkKey);
             const storedWatermark =
-              typeof rawStoredWm === 'number' && Number.isFinite(rawStoredWm)
+              typeof rawStoredWm === 'number' && isFiniteNum(rawStoredWm)
                 ? rawStoredWm
                 : null;
             const storedLineage = normalizeMetaString(byKey.get(lineageKey));
@@ -921,7 +940,7 @@
                 const existingRestored = byKey.get(restoredAtKey);
                 const nextRestored =
                   typeof existingRestored === 'number' &&
-                  Number.isFinite(existingRestored) &&
+                  isFiniteNum(existingRestored) &&
                   existingRestored >= 0
                     ? Math.min(existingRestored, observedPreWrite)
                     : observedPreWrite;
@@ -1054,7 +1073,7 @@
     }
     const incomingWatermark =
       typeof snapshot.serverStateAt === 'number' &&
-      Number.isFinite(snapshot.serverStateAt) &&
+      isFiniteNum(snapshot.serverStateAt) &&
       snapshot.serverStateAt >= 0
         ? Math.floor(snapshot.serverStateAt)
         : null;
@@ -1098,13 +1117,13 @@
             }
             const rawPrevWm = byKey.get(`server-state-at:${scope}`);
             const prevWatermark =
-              typeof rawPrevWm === 'number' && Number.isFinite(rawPrevWm)
+              typeof rawPrevWm === 'number' && isFiniteNum(rawPrevWm)
                 ? rawPrevWm
                 : null;
             const rawLatched = byKey.get(`rollback-restored-at:${scope}`);
             const latchedRestoredAt =
               typeof rawLatched === 'number' &&
-              Number.isFinite(rawLatched) &&
+              isFiniteNum(rawLatched) &&
               rawLatched >= 0
                 ? Math.floor(rawLatched)
                 : null;
@@ -1197,10 +1216,10 @@
                 restoredWatermark === null
                   ? true
                   : typeof article.saved_at === 'number' &&
-                      Number.isFinite(article.saved_at)
+                      isFiniteNum(article.saved_at)
                     ? article.saved_at > restoredWatermark
                     : typeof article.syncedServerStateAt === 'number' &&
-                        Number.isFinite(article.syncedServerStateAt)
+                        isFiniteNum(article.syncedServerStateAt)
                       ? article.syncedServerStateAt > restoredWatermark
                       : prevWatermark !== null
                         ? prevWatermark > restoredWatermark
@@ -1395,7 +1414,7 @@
                       !item.recoveredCheckpoint400 &&
                       item.checkpoint &&
                       typeof item.checkpoint.ratio === 'number' &&
-                      Number.isFinite(item.checkpoint.ratio) &&
+                      isFiniteNum(item.checkpoint.ratio) &&
                       item.checkpoint.ratio >= 0 &&
                       item.checkpoint.ratio <= 1
                     ) {
@@ -2328,13 +2347,13 @@
       (match, dec, hex) => {
         if (dec !== undefined) {
           const code = Number.parseInt(dec, 10);
-          return Number.isFinite(code) && code >= 0 && code <= 0x10ffff
+          return isFiniteNum(code) && code >= 0 && code <= 0x10ffff
             ? String.fromCodePoint(code)
             : match;
         }
         if (hex !== undefined) {
           const code = Number.parseInt(hex, 16);
-          return Number.isFinite(code) && code >= 0 && code <= 0x10ffff
+          return isFiniteNum(code) && code >= 0 && code <= 0x10ffff
             ? String.fromCodePoint(code)
             : match;
         }
@@ -3100,13 +3119,13 @@
     const usedIds = new Set();
     for (const el of container.querySelectorAll('[id]')) {
       if (headingSet.has(el)) continue;
-      const existing = normalizeUserContentId(el.getAttribute('id'));
+      const existing = normalizeUserContentId(getAttr(el, 'id'));
       if (existing) usedIds.add(existing);
     }
     for (const el of headings) {
       const text = (el.textContent || '').replace(/\s+/g, ' ').trim();
       if (!text) continue;
-      const existing = normalizeUserContentId(el.getAttribute('id'));
+      const existing = normalizeUserContentId(getAttr(el, 'id'));
       const baseId =
         existing ||
         normalizeUserContentId(slugifyHeadingText(text)) ||
@@ -3118,7 +3137,7 @@
         finalId = baseId + '-' + suffix;
       }
       usedIds.add(finalId);
-      el.setAttribute('id', finalId);
+      setAttr(el, 'id', finalId);
     }
   }
 
@@ -3313,25 +3332,24 @@
       : document.createDocumentFragment();
     if (container instanceof HTMLElement) {
       const rawId =
-        node.getAttribute('id') ||
-        (tag === 'A' ? node.getAttribute('name') : null);
+        getAttr(node, 'id') || (tag === 'A' ? getAttr(node, 'name') : null);
       const safeId = normalizeUserContentId(rawId);
       if (safeId) {
-        container.setAttribute('id', safeId);
+        setAttr(container, 'id', safeId);
       }
       for (const attr of GLOBAL_SAFE_ATTRS) {
-        const val = node.getAttribute(attr);
-        if (val !== null) container.setAttribute(attr, val);
+        const val = getAttr(node, attr);
+        if (val !== null) setAttr(container, attr, val);
       }
       const allowedTagAttrs = TAG_SAFE_ATTRS[tag];
       if (allowedTagAttrs) {
         for (const attr of allowedTagAttrs) {
-          const val = node.getAttribute(attr);
-          if (val !== null) container.setAttribute(attr, val);
+          const val = getAttr(node, attr);
+          if (val !== null) setAttr(container, attr, val);
         }
       }
       if (tag === 'TD' || tag === 'TH') {
-        const rawHeaders = node.getAttribute('headers');
+        const rawHeaders = getAttr(node, 'headers');
         if (rawHeaders && rawHeaders.length <= 4096) {
           const safeHeaders = rawHeaders
             .trim()
@@ -3342,68 +3360,68 @@
                 Boolean(t),
             );
           if (safeHeaders.length > 0) {
-            container.setAttribute('headers', safeHeaders.join(' '));
+            setAttr(container, 'headers', safeHeaders.join(' '));
           }
         }
       }
     }
     if (tag === 'A' && container instanceof HTMLElement) {
-      const rawHref = node.getAttribute('href');
+      const rawHref = getAttr(node, 'href');
       if (extractSameDocumentFragment(rawHref, baseUrl) !== null) {
         const safeFragment = normalizeFragmentHref(rawHref, baseUrl);
         if (safeFragment) {
-          container.setAttribute('href', safeFragment);
+          setAttr(container, 'href', safeFragment);
         }
       } else {
         const safeHref = resolveSafeLinkUrl(rawHref, baseUrl);
         if (safeHref) {
-          container.setAttribute('href', stripTrackingParamsFromUrl(safeHref));
-          container.setAttribute('target', '_blank');
-          container.setAttribute('rel', 'noopener noreferrer');
-          container.setAttribute('referrerpolicy', 'no-referrer');
+          setAttr(container, 'href', stripTrackingParamsFromUrl(safeHref));
+          setAttr(container, 'target', '_blank');
+          setAttr(container, 'rel', 'noopener noreferrer');
+          setAttr(container, 'referrerpolicy', 'no-referrer');
         }
       }
     } else if (tag === 'IMG' && container instanceof HTMLElement) {
-      const primarySrc = node.getAttribute('src');
+      const primarySrc = getAttr(node, 'src');
       const candidateSrc = !isPlaceholderImageSrc(primarySrc)
         ? primarySrc
-        : node.getAttribute('data-src') ||
-          node.getAttribute('data-lazy-src') ||
-          node.getAttribute('data-original');
+        : getAttr(node, 'data-src') ||
+          getAttr(node, 'data-lazy-src') ||
+          getAttr(node, 'data-original');
       const safeSrc = resolveSafeUrl(candidateSrc, baseUrl);
       const safeSrcset = resolveSafeSrcset(
-        node.getAttribute('srcset') || node.getAttribute('data-srcset'),
+        getAttr(node, 'srcset') || getAttr(node, 'data-srcset'),
         baseUrl,
       );
       if (!safeSrc && !safeSrcset) return null;
       if (
         isTrackingPixelDimensions(
-          container.getAttribute('width'),
-          container.getAttribute('height'),
+          getAttr(container, 'width'),
+          getAttr(container, 'height'),
         )
       ) {
         return null;
       }
-      if (safeSrc) container.setAttribute('src', safeSrc);
-      if (safeSrcset) container.setAttribute('srcset', safeSrcset);
+      if (safeSrc) setAttr(container, 'src', safeSrc);
+      if (safeSrcset) setAttr(container, 'srcset', safeSrcset);
       if (!container.hasAttribute('alt')) {
-        container.setAttribute('alt', node.getAttribute('alt') || '');
+        setAttr(container, 'alt', getAttr(node, 'alt') || '');
       }
       if (!container.hasAttribute('loading')) {
-        container.setAttribute('loading', 'lazy');
+        setAttr(container, 'loading', 'lazy');
       }
-      container.setAttribute('referrerpolicy', 'no-referrer');
+      setAttr(container, 'referrerpolicy', 'no-referrer');
     } else if (tag === 'SOURCE' && container instanceof HTMLElement) {
       const safeSrcset = resolveSafeSrcset(
-        node.getAttribute('srcset') || node.getAttribute('data-srcset'),
+        getAttr(node, 'srcset') || getAttr(node, 'data-srcset'),
         baseUrl,
       );
       if (safeSrcset) {
-        container.setAttribute('srcset', safeSrcset);
+        setAttr(container, 'srcset', safeSrcset);
       }
     } else if (tag === 'PRE' && container instanceof HTMLElement) {
-      if (!(container.getAttribute('tabindex') || '').trim()) {
-        container.setAttribute('tabindex', '0');
+      if (!(getAttr(container, 'tabindex') || '').trim()) {
+        setAttr(container, 'tabindex', '0');
       }
     }
     for (const child of node.childNodes) {
@@ -3411,15 +3429,15 @@
       if (cleanChild) container.append(cleanChild);
     }
     if (tag === 'A' && container instanceof HTMLElement) {
-      const hrefVal = (container.getAttribute('href') || '').trim();
+      const hrefVal = (getAttr(container, 'href') || '').trim();
       const childImg = container.querySelector('img');
       if (childImg && hrefVal && !(container.textContent || '').trim()) {
         if (!container.hasAttribute(ARIA_LABEL)) {
-          const alt = (childImg.getAttribute('alt') || '').trim();
-          container.setAttribute(ARIA_LABEL, alt || hrefVal || 'Linked image');
+          const alt = (getAttr(childImg, 'alt') || '').trim();
+          setAttr(container, ARIA_LABEL, alt || hrefVal || 'Linked image');
         }
         if (!hrefVal.startsWith('#') && !/^(?:mailto|tel):/i.test(hrefVal)) {
-          container.setAttribute('data-image-link', 'true');
+          setAttr(container, 'data-image-link', 'true');
         }
       }
     }
@@ -3451,7 +3469,7 @@
     const label = `Attached ${rawKind.toLowerCase()}`;
     const box = createEl('section');
     box.className = 'offline-enclosure';
-    box.setAttribute(ARIA_LABEL, label);
+    setAttr(box, ARIA_LABEL, label);
     const link = createEl('a');
     link.href = url;
     link.target = '_blank';
@@ -3504,7 +3522,7 @@
         if (!trimmedBlock) continue;
         if (trimmedBlock.startsWith('```') && trimmedBlock.endsWith('```')) {
           const pre = createEl('pre');
-          pre.setAttribute('tabindex', '0');
+          setAttr(pre, 'tabindex', '0');
           const code = createEl('code');
           code.textContent = trimmedBlock
             .replace(/^```[^\n]*\n?/, '')
@@ -3546,7 +3564,7 @@
     const ratio = article?.reading_progress_ratio;
     return (
       typeof ratio === 'number' &&
-      Number.isFinite(ratio) &&
+      isFiniteNum(ratio) &&
       ratio >= 0.05 &&
       ratio < 0.95
     );
@@ -3752,18 +3770,18 @@
       if (!checkpoint) return;
       const incomingUpdatedAt =
         typeof checkpoint.updatedAt === 'number' &&
-        Number.isFinite(checkpoint.updatedAt) &&
+        isFiniteNum(checkpoint.updatedAt) &&
         checkpoint.updatedAt > 0
           ? Math.floor(checkpoint.updatedAt)
           : options &&
               typeof options.timestamp === 'number' &&
-              Number.isFinite(options.timestamp) &&
+              isFiniteNum(options.timestamp) &&
               options.timestamp > 0
             ? Math.floor(options.timestamp)
             : Date.now();
       const existingUpdatedAt =
         typeof article.reading_checkpoint_updated_at === 'number' &&
-        Number.isFinite(article.reading_checkpoint_updated_at)
+        isFiniteNum(article.reading_checkpoint_updated_at)
           ? article.reading_checkpoint_updated_at
           : 0;
       if (existingUpdatedAt > incomingUpdatedAt) {
@@ -4285,25 +4303,22 @@
   function createActionBar(database, scope, article, onUpdated, onSyncReady) {
     const bar = createEl('div');
     bar.className = 'actions';
-    bar.setAttribute('role', 'group');
-    bar.setAttribute(
-      ARIA_LABEL,
-      `Offline actions for ${article.title || 'story'}`,
-    );
+    setAttr(bar, 'role', 'group');
+    setAttr(bar, ARIA_LABEL, `Offline actions for ${article.title || 'story'}`);
 
     let actionPending = false;
 
     const readBtn = createEl('button');
     readBtn.type = 'button';
-    readBtn.setAttribute(DATA_ACTION, 'read');
+    setAttr(readBtn, DATA_ACTION, 'read');
 
     const saveBtn = createEl('button');
     saveBtn.type = 'button';
-    saveBtn.setAttribute(DATA_ACTION, 'save');
+    setAttr(saveBtn, DATA_ACTION, 'save');
 
     const hideBtn = createEl('button');
     hideBtn.type = 'button';
-    hideBtn.setAttribute(DATA_ACTION, 'hide');
+    setAttr(hideBtn, DATA_ACTION, 'hide');
 
     const actionButtons = [readBtn, saveBtn, hideBtn];
 
@@ -4445,7 +4460,7 @@
     results.replaceChildren();
 
     const card = createEl('section');
-    card.setAttribute(attr, '');
+    setAttr(card, attr, '');
     card.className = 'card';
 
     const title = createEl('h2');
@@ -4507,7 +4522,7 @@
     let shared = null;
     if (sharedTarget) {
       shared = createEl('p');
-      shared.setAttribute('data-offline-shared-link', '');
+      setAttr(shared, 'data-offline-shared-link', '');
       shared.textContent = `Shared link: ${sharedTarget.slice(0, 2048)}`;
     }
     renderOfflineNoticeCard(
@@ -4525,7 +4540,7 @@
       link instanceof HTMLAnchorElement &&
       new URL(link.href, window.location.origin).pathname === path
     ) {
-      link.setAttribute('aria-current', 'page');
+      setAttr(link, 'aria-current', 'page');
     }
   }
 
@@ -4580,7 +4595,7 @@
     const focusedCard =
       previousIndex >= 0 ? previousCards[previousIndex] : null;
     const focusedArticleId = focusedCard
-      ? focusedCard.getAttribute(DATA_ARTICLE_ID)
+      ? getAttr(focusedCard, DATA_ARTICLE_ID)
       : null;
     const focusedAction = active ? findActionName(active, results) : null;
 
@@ -4602,7 +4617,7 @@
     const renderedCards = [];
     for (const article of visibleArticles) {
       const card = createEl('article');
-      card.setAttribute(DATA_ARTICLE_ID, article.id);
+      setAttr(card, DATA_ARTICLE_ID, article.id);
       const title = createEl('h2');
       title.append(makeArticleLink(article));
       card.append(title);
@@ -4627,7 +4642,7 @@
       moreWrap.className = 'actions';
       showMoreBtn = createEl('button');
       showMoreBtn.type = 'button';
-      showMoreBtn.setAttribute(DATA_ACTION, 'show-more');
+      setAttr(showMoreBtn, DATA_ACTION, 'show-more');
       showMoreBtn.textContent = `Show more (${remainingCount} remaining)`;
       showMoreBtn.addEventListener('click', () => {
         articleListVisibleLimit += OFFLINE_RESULTS_PAGE_SIZE;
@@ -4686,7 +4701,7 @@
   function hasOfflineNativeFocus(el) {
     const tag = el.tagName.toUpperCase();
     if (tag === 'A') {
-      return Boolean((el.getAttribute('href') || '').trim());
+      return Boolean((getAttr(el, 'href') || '').trim());
     }
     if (tag === 'SUMMARY') return true;
     if (
@@ -4710,7 +4725,7 @@
     let focusEl = target;
     const isLinklessEmptyAnchor =
       target.tagName.toUpperCase() === 'A' &&
-      !(target.getAttribute('href') || '').trim() &&
+      !(getAttr(target, 'href') || '').trim() &&
       !(target.textContent || '').trim() &&
       !target.querySelector('img');
     if (isLinklessEmptyAnchor) {
@@ -4739,7 +4754,7 @@
       !focusEl.hasAttribute('tabindex') &&
       !hasOfflineNativeFocus(focusEl)
     ) {
-      focusEl.setAttribute('tabindex', '-1');
+      setAttr(focusEl, 'tabindex', '-1');
     }
     return focusEl;
   }
@@ -4784,7 +4799,7 @@
     let ancestor = target.parentElement;
     while (ancestor && ancestor !== container) {
       if (ancestor.tagName === 'DETAILS' && !ancestor.hasAttribute('open')) {
-        ancestor.setAttribute('open', '');
+        setAttr(ancestor, 'open', '');
       }
       ancestor = ancestor.parentElement;
     }
@@ -4868,15 +4883,15 @@
       const entry = map[articleId];
       if (!entry || typeof entry !== 'object') return null;
       const ratio =
-        typeof entry.ratio === 'number' && Number.isFinite(entry.ratio)
+        typeof entry.ratio === 'number' && isFiniteNum(entry.ratio)
           ? Math.min(1, Math.max(0, entry.ratio))
           : 0;
       const scrollTop =
-        typeof entry.scrollTop === 'number' && Number.isFinite(entry.scrollTop)
+        typeof entry.scrollTop === 'number' && isFiniteNum(entry.scrollTop)
           ? Math.max(0, Math.round(entry.scrollTop))
           : 0;
       const updatedAt =
-        typeof entry.updatedAt === 'number' && Number.isFinite(entry.updatedAt)
+        typeof entry.updatedAt === 'number' && isFiniteNum(entry.updatedAt)
           ? entry.updatedAt
           : 0;
       return { ratio, scrollTop, updatedAt };
@@ -4922,10 +4937,9 @@
       const docEl = document.documentElement;
       const docBody = document.body;
       const rawScrollTop =
-        typeof window.scrollY === 'number' && Number.isFinite(window.scrollY)
+        typeof window.scrollY === 'number' && isFiniteNum(window.scrollY)
           ? window.scrollY
-          : typeof docEl?.scrollTop === 'number' &&
-              Number.isFinite(docEl.scrollTop)
+          : typeof docEl?.scrollTop === 'number' && isFiniteNum(docEl.scrollTop)
             ? docEl.scrollTop
             : 0;
       const scrollHeight = Math.max(
@@ -4934,7 +4948,7 @@
       );
       const viewportHeight =
         typeof window.innerHeight === 'number' &&
-        Number.isFinite(window.innerHeight) &&
+        isFiniteNum(window.innerHeight) &&
         window.innerHeight > 0
           ? window.innerHeight
           : docEl?.clientHeight || 0;
@@ -4951,7 +4965,7 @@
    * @param {number} top
    */
   function scrollOfflineWindowTo(top) {
-    const safeTop = Number.isFinite(top) ? Math.max(0, Math.round(top)) : 0;
+    const safeTop = isFiniteNum(top) ? Math.max(0, Math.round(top)) : 0;
     try {
       if (typeof window.scrollTo === 'function') {
         try {
@@ -5083,59 +5097,22 @@
     }
   }
 
-  const OFFLINE_READER_TYPOGRAPHY_STORAGE_KEY =
-    'feed-me-maybe:reader-typography';
-  const OFFLINE_LEGACY_READER_SCALE_STORAGE_KEY = 'feed-me-maybe:reader-scale';
-  const OFFLINE_READER_TYPOGRAPHY_CHANGED_EVENT =
-    'feed-me-maybe:reader-typography-changed';
-  const OFFLINE_MIN_FONT_SCALE = 0.85;
-  const OFFLINE_MAX_FONT_SCALE = 1.5;
-  const OFFLINE_DEFAULT_FONT_SCALE = 1;
-
-  /** @typedef {'sans' | 'serif' | 'mono'} OfflineReaderFontFamily */
-  /** @typedef {'compact' | 'default' | 'relaxed'} OfflineReaderLineSpacing */
-  /** @typedef {'narrow' | 'medium' | 'wide'} OfflineReaderColumnWidth */
-  /**
-   * @typedef {{
-   *   fontScale: number,
-   *   fontFamily: OfflineReaderFontFamily,
-   *   lineSpacing: OfflineReaderLineSpacing,
-   *   columnWidth: OfflineReaderColumnWidth
-   * }} OfflineReaderTypographyPreferences
-   */
-  /**
-   * @typedef {{
-   *   '--reader-font-scale': string,
-   *   '--reader-font-family': string,
-   *   '--reader-line-height': string,
-   *   '--reader-max-width': string
-   * }} OfflineReaderTypographyCssVars
-   */
-
-  /** @type {Readonly<OfflineReaderTypographyPreferences>} */
-  const OFFLINE_DEFAULT_READER_TYPOGRAPHY = {
-    fontScale: OFFLINE_DEFAULT_FONT_SCALE,
-    fontFamily: 'sans',
-    lineSpacing: 'default',
-    columnWidth: 'wide',
-  };
-
-  /** @type {Record<OfflineReaderFontFamily, string>} */
-  const OFFLINE_FONT_FAMILY_STACKS = {
+  const OFFLINE_TYPOGRAPHY_KEY = 'feed-me-maybe:reader-typography';
+  const OFFLINE_LEGACY_SCALE_KEY = 'feed-me-maybe:reader-scale';
+  /** @type {Record<string, string>} */
+  const OFFLINE_FONT_STACKS = {
     sans: 'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
     serif: 'ui-serif, Georgia, Cambria, "Times New Roman", Times, serif',
     mono: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace',
   };
-
-  /** @type {Record<OfflineReaderLineSpacing, number>} */
-  const OFFLINE_LINE_SPACING_VALUES = {
-    compact: 1.5,
-    default: 1.75,
-    relaxed: 2.0,
+  /** @type {Record<string, string>} */
+  const OFFLINE_LINE_HEIGHTS = {
+    compact: '1.5',
+    default: '1.75',
+    relaxed: '2',
   };
-
-  /** @type {Record<OfflineReaderColumnWidth, string>} */
-  const OFFLINE_COLUMN_WIDTH_VALUES = {
+  /** @type {Record<string, string>} */
+  const OFFLINE_COL_WIDTHS = {
     narrow: '40rem',
     medium: '48rem',
     wide: '56rem',
@@ -5143,198 +5120,75 @@
 
   /**
    * @param {unknown} value
-   * @returns {number}
+   * @returns {number | null}
    */
-  function clampOfflineReaderFontScale(value) {
-    const numeric =
+  function parseOfflineScale(value) {
+    const n =
       typeof value === 'number'
         ? value
         : typeof value === 'string' && value.trim() !== ''
           ? Number(value)
-          : Number.NaN;
-    if (!Number.isFinite(numeric) || numeric <= 0) {
-      return OFFLINE_DEFAULT_FONT_SCALE;
-    }
-    const clamped = Math.max(
-      OFFLINE_MIN_FONT_SCALE,
-      Math.min(OFFLINE_MAX_FONT_SCALE, numeric),
-    );
-    return Math.round(clamped * 100) / 100;
-  }
-
-  /**
-   * @param {unknown} value
-   * @returns {OfflineReaderFontFamily}
-   */
-  function parseOfflineReaderFontFamily(value) {
-    if (value === 'sans' || value === 'serif' || value === 'mono') {
-      return value;
-    }
-    return OFFLINE_DEFAULT_READER_TYPOGRAPHY.fontFamily;
-  }
-
-  /**
-   * @param {unknown} value
-   * @returns {OfflineReaderLineSpacing}
-   */
-  function parseOfflineReaderLineSpacing(value) {
-    if (value === 'compact' || value === 'default' || value === 'relaxed') {
-      return value;
-    }
-    return OFFLINE_DEFAULT_READER_TYPOGRAPHY.lineSpacing;
-  }
-
-  /**
-   * @param {unknown} value
-   * @returns {OfflineReaderColumnWidth}
-   */
-  function parseOfflineReaderColumnWidth(value) {
-    if (value === 'narrow' || value === 'medium' || value === 'wide') {
-      return value;
-    }
-    return OFFLINE_DEFAULT_READER_TYPOGRAPHY.columnWidth;
-  }
-
-  /**
-   * @param {Record<string, unknown> | null | undefined} candidate
-   * @returns {OfflineReaderTypographyPreferences}
-   */
-  function normalizeOfflineReaderTypography(candidate) {
-    if (!candidate || typeof candidate !== 'object') {
-      return { ...OFFLINE_DEFAULT_READER_TYPOGRAPHY };
-    }
-    return {
-      fontScale: clampOfflineReaderFontScale(candidate.fontScale),
-      fontFamily: parseOfflineReaderFontFamily(candidate.fontFamily),
-      lineSpacing: parseOfflineReaderLineSpacing(candidate.lineSpacing),
-      columnWidth: parseOfflineReaderColumnWidth(candidate.columnWidth),
-    };
-  }
-
-  /**
-   * @param {OfflineReaderTypographyPreferences} prefs
-   * @returns {OfflineReaderTypographyCssVars}
-   */
-  function resolveOfflineReaderTypographyCssVars(prefs) {
-    const normalized = normalizeOfflineReaderTypography(prefs);
-    return {
-      '--reader-font-scale': String(normalized.fontScale),
-      '--reader-font-family': OFFLINE_FONT_FAMILY_STACKS[normalized.fontFamily],
-      '--reader-line-height': String(
-        OFFLINE_LINE_SPACING_VALUES[normalized.lineSpacing],
-      ),
-      '--reader-max-width': OFFLINE_COLUMN_WIDTH_VALUES[normalized.columnWidth],
-    };
-  }
-
-  /**
-   * @param {Storage | null} store
-   * @returns {number | null}
-   */
-  function readOfflineLegacyReaderScale(store) {
-    if (!store) return null;
-    try {
-      const rawScale = store.getItem(OFFLINE_LEGACY_READER_SCALE_STORAGE_KEY);
-      if (rawScale === null || rawScale.trim() === '') {
-        return null;
-      }
-      const parsed = Number(rawScale);
-      if (!Number.isFinite(parsed) || parsed <= 0) {
-        return null;
-      }
-      return clampOfflineReaderFontScale(parsed);
-    } catch {
-      return null;
-    }
-  }
-
-  /**
-   * @returns {OfflineReaderTypographyPreferences}
-   */
-  function readOfflineReaderTypography() {
-    const store = getOfflineLocalStorage();
-    if (!store) {
-      return { ...OFFLINE_DEFAULT_READER_TYPOGRAPHY };
-    }
-    try {
-      const raw = store.getItem(OFFLINE_READER_TYPOGRAPHY_STORAGE_KEY);
-      if (raw !== null && raw.trim() !== '') {
-        /** @type {unknown} */
-        const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          const record = /** @type {Record<string, unknown>} */ (parsed);
-          const hasValidFontScale =
-            typeof record.fontScale === 'number'
-              ? Number.isFinite(record.fontScale) && record.fontScale > 0
-              : typeof record.fontScale === 'string' &&
-                  record.fontScale.trim() !== ''
-                ? Number.isFinite(Number(record.fontScale)) &&
-                  Number(record.fontScale) > 0
-                : false;
-          return normalizeOfflineReaderTypography({
-            ...record,
-            fontScale: hasValidFontScale
-              ? record.fontScale
-              : (readOfflineLegacyReaderScale(store) ??
-                OFFLINE_DEFAULT_FONT_SCALE),
-          });
-        }
-      }
-    } catch {
-      // Fall back to legacy reader-scale key or defaults when storage is invalid/unavailable.
-    }
-
-    const legacyScale = readOfflineLegacyReaderScale(store);
-    if (legacyScale !== null) {
-      return {
-        ...OFFLINE_DEFAULT_READER_TYPOGRAPHY,
-        fontScale: legacyScale,
-      };
-    }
-    return { ...OFFLINE_DEFAULT_READER_TYPOGRAPHY };
-  }
-
-  /**
-   * @param {Event | null | undefined} event
-   * @returns {boolean}
-   */
-  function isOfflineReaderTypographyStorageEvent(event) {
-    if (!event) return true;
-    if (event.type === OFFLINE_READER_TYPOGRAPHY_CHANGED_EVENT) return true;
-    if (event.type !== 'storage') return false;
-    const key =
-      'key' in event ? /** @type {StorageEvent} */ (event).key : undefined;
-    return (
-      key === null ||
-      key === OFFLINE_READER_TYPOGRAPHY_STORAGE_KEY ||
-      key === OFFLINE_LEGACY_READER_SCALE_STORAGE_KEY
-    );
+          : NaN;
+    return isFiniteNum(n) && n > 0
+      ? Math.round(Math.max(0.85, Math.min(1.5, n)) * 100) / 100
+      : null;
   }
 
   /**
    * @param {HTMLElement} bodyEl
    */
   function applyOfflineReaderTypography(bodyEl) {
-    const vars = resolveOfflineReaderTypographyCssVars(
-      readOfflineReaderTypography(),
-    );
-    bodyEl.style.setProperty(
-      '--reader-font-scale',
-      vars['--reader-font-scale'],
-    );
-    bodyEl.style.setProperty(
-      '--reader-font-family',
-      vars['--reader-font-family'],
-    );
-    bodyEl.style.setProperty(
-      '--reader-line-height',
-      vars['--reader-line-height'],
-    );
+    const store = getOfflineLocalStorage();
+    /** @type {Record<string, unknown> | null} */
+    let rec = null;
+    /** @type {number | null} */
+    let scale = null;
+    if (store) {
+      try {
+        const raw = store.getItem(OFFLINE_TYPOGRAPHY_KEY);
+        if (raw && raw.trim()) {
+          /** @type {unknown} */
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            rec = /** @type {Record<string, unknown>} */ (parsed);
+            scale = parseOfflineScale(rec.fontScale);
+          }
+        }
+      } catch {
+        // Fall back to legacy reader-scale key or defaults when storage is invalid/unavailable.
+      }
+      if (scale === null) {
+        try {
+          scale = parseOfflineScale(store.getItem(OFFLINE_LEGACY_SCALE_KEY));
+        } catch {
+          // Ignore unavailable storage.
+        }
+      }
+    }
+    const fam =
+      rec &&
+      typeof rec.fontFamily === 'string' &&
+      Object.hasOwn(OFFLINE_FONT_STACKS, rec.fontFamily)
+        ? OFFLINE_FONT_STACKS[rec.fontFamily]
+        : OFFLINE_FONT_STACKS.sans;
+    const lh =
+      rec &&
+      typeof rec.lineSpacing === 'string' &&
+      Object.hasOwn(OFFLINE_LINE_HEIGHTS, rec.lineSpacing)
+        ? OFFLINE_LINE_HEIGHTS[rec.lineSpacing]
+        : OFFLINE_LINE_HEIGHTS.default;
+    const width =
+      rec &&
+      typeof rec.columnWidth === 'string' &&
+      Object.hasOwn(OFFLINE_COL_WIDTHS, rec.columnWidth)
+        ? OFFLINE_COL_WIDTHS[rec.columnWidth]
+        : OFFLINE_COL_WIDTHS.wide;
+    const style = bodyEl.style;
+    style.setProperty('--reader-font-scale', String(scale ?? 1));
+    style.setProperty('--reader-font-family', fam);
+    style.setProperty('--reader-line-height', lh);
     if (document.body && document.body.style) {
-      document.body.style.setProperty(
-        '--reader-max-width',
-        vars['--reader-max-width'],
-      );
+      document.body.style.setProperty('--reader-max-width', width);
     }
   }
 
@@ -5363,7 +5217,7 @@
    * @returns {number}
    */
   function clampOfflineSpeechRate(value) {
-    if (!Number.isFinite(value) || value <= 0) {
+    if (!isFiniteNum(value) || value <= 0) {
       return OFFLINE_DEFAULT_SPEECH_RATE;
     }
     const clamped = Math.max(
@@ -5862,7 +5716,7 @@
     /** @type {HTMLElement | null} */
     let current = element;
     while (current) {
-      const lang = (current.getAttribute('lang') || '').trim();
+      const lang = (getAttr(current, 'lang') || '').trim();
       if (lang) return lang;
       if (current === boundary) break;
       current = current.parentElement;
@@ -5880,13 +5734,11 @@
     if (el.hasAttribute('hidden') || el.hasAttribute('data-tts-ignore')) {
       return true;
     }
-    if (
-      (el.getAttribute('aria-hidden') || '').trim().toLowerCase() === 'true'
-    ) {
+    if ((getAttr(el, 'aria-hidden') || '').trim().toLowerCase() === 'true') {
       return true;
     }
     if (tag === 'a') {
-      const href = (el.getAttribute('href') || '').trim();
+      const href = (getAttr(el, 'href') || '').trim();
       const text = (el.textContent || '').trim();
       if (/^#(?:user-content-)?fnref/i.test(href)) return true;
       if (/^(?:\u21a9[\ufe0e\ufe0f]?)+$/u.test(text)) return true;
@@ -6280,7 +6132,7 @@
       }
       if (insideBlockquote) continue;
 
-      const id = (el.getAttribute('id') || '').trim();
+      const id = (getAttr(el, 'id') || '').trim();
       const text = (el.textContent || '').replace(/\s+/g, ' ').trim();
       if (!id || !text) continue;
       const level = Number(el.tagName.slice(1)) || 2;
@@ -6314,15 +6166,15 @@
     );
     const nav = createEl('nav');
     nav.className = 'offline-outline';
-    nav.setAttribute(ARIA_LABEL, 'Table of contents');
-    nav.setAttribute('data-offline-outline', 'true');
+    setAttr(nav, ARIA_LABEL, 'Table of contents');
+    setAttr(nav, 'data-offline-outline', 'true');
 
     const toggleBtn = createEl('button');
     toggleBtn.type = 'button';
     toggleBtn.className = 'offline-outline-toggle';
-    toggleBtn.setAttribute('aria-expanded', 'false');
-    toggleBtn.setAttribute('aria-controls', 'offline-reader-outline-list');
-    toggleBtn.setAttribute('data-offline-outline-toggle', 'true');
+    setAttr(toggleBtn, 'aria-expanded', 'false');
+    setAttr(toggleBtn, 'aria-controls', 'offline-reader-outline-list');
+    setAttr(toggleBtn, 'data-offline-outline-toggle', 'true');
     toggleBtn.textContent = `Table of contents (${headings.length})`;
 
     const list = createEl('ol');
@@ -6350,7 +6202,7 @@
     const toggleOutline = () => {
       const nextExpanded = list.hidden;
       list.hidden = !nextExpanded;
-      toggleBtn.setAttribute('aria-expanded', nextExpanded ? 'true' : 'false');
+      setAttr(toggleBtn, 'aria-expanded', nextExpanded ? 'true' : 'false');
     };
     toggleBtn.addEventListener('click', toggleOutline);
 
@@ -6490,9 +6342,9 @@
       }
     };
 
-    pushUrl(firstContentImg.getAttribute('src'));
+    pushUrl(getAttr(firstContentImg, 'src'));
     for (const url of extractOfflineSrcsetUrls(
-      firstContentImg.getAttribute('srcset'),
+      getAttr(firstContentImg, 'srcset'),
       baseUrl,
     )) {
       if (!candidateUrls.includes(url)) candidateUrls.push(url);
@@ -6500,10 +6352,10 @@
     const picture = firstContentImg.closest('picture');
     if (picture) {
       for (const sourceEl of picture.querySelectorAll('source')) {
-        const mime = (sourceEl.getAttribute('type') || '').trim();
+        const mime = (getAttr(sourceEl, 'type') || '').trim();
         if (mime && !/^image\//i.test(mime)) continue;
         for (const url of extractOfflineSrcsetUrls(
-          sourceEl.getAttribute('srcset'),
+          getAttr(sourceEl, 'srcset'),
           baseUrl,
         )) {
           if (!candidateUrls.includes(url)) candidateUrls.push(url);
@@ -6515,7 +6367,7 @@
     );
     if (imageLinkAnchor) {
       const linkHref = resolveSafeLinkUrl(
-        imageLinkAnchor.getAttribute('href'),
+        getAttr(imageLinkAnchor, 'href'),
         baseUrl,
       );
       if (linkHref && isOfflineImageTargetUrl(linkHref)) {
@@ -6575,7 +6427,7 @@
    */
   function appendOfflineImageTitleCaptions(container) {
     for (const img of Array.from(container.querySelectorAll('img'))) {
-      const titleText = normalizeOfflineImageText(img.getAttribute('title'));
+      const titleText = normalizeOfflineImageText(getAttr(img, 'title'));
       if (!titleText) continue;
       const figure = img.closest('figure');
       const figCaptionEl = figure ? figure.querySelector('figcaption') : null;
@@ -6589,8 +6441,8 @@
       if (!captionAnchor.parentNode) continue;
       const captionEl = createEl('span');
       captionEl.className = 'article-image-title-caption';
-      captionEl.setAttribute('data-image-title-caption', 'true');
-      captionEl.setAttribute('data-tts-ignore', 'true');
+      setAttr(captionEl, 'data-image-title-caption', 'true');
+      setAttr(captionEl, 'data-tts-ignore', 'true');
       captionEl.textContent = titleText;
       captionAnchor.after(captionEl);
     }
@@ -6604,7 +6456,7 @@
    * @param {boolean} inert
    */
   function applyElementInert(el, inert) {
-    if (inert) el.setAttribute('inert', '');
+    if (inert) setAttr(el, 'inert', '');
     else el.removeAttribute('inert');
     try {
       /** @type {HTMLElement & { inert?: boolean }} */ (el).inert = inert;
@@ -6656,7 +6508,7 @@
       ) {
         continue;
       }
-      const rawTab = el.getAttribute('tabindex');
+      const rawTab = getAttr(el, 'tabindex');
       if (rawTab !== null) {
         const parsed = Number.parseInt(rawTab.trim(), 10);
         if (!Number.isNaN(parsed) && parsed < 0) continue;
@@ -6706,9 +6558,9 @@
     created.id = 'image-preview';
     created.className = 'image-preview';
     created.tabIndex = -1;
-    created.setAttribute('role', 'dialog');
-    created.setAttribute('aria-modal', 'true');
-    created.setAttribute(ARIA_LABEL, 'Article image viewer');
+    setAttr(created, 'role', 'dialog');
+    setAttr(created, 'aria-modal', 'true');
+    setAttr(created, ARIA_LABEL, 'Article image viewer');
     created.hidden = true;
     const host = document.querySelector('main') || document.body;
     if (host) host.append(created);
@@ -6738,18 +6590,18 @@
         ? img.currentSrc
         : '';
     const srcsetUrls = img
-      ? extractOfflineSrcsetUrls(img.getAttribute('srcset'), baseUrl)
+      ? extractOfflineSrcsetUrls(getAttr(img, 'srcset'), baseUrl)
       : [];
     const inlineSrc =
       (rawCurrentSrc && !isPlaceholderImageSrc(rawCurrentSrc)
         ? resolveSafeUrl(rawCurrentSrc, baseUrl)
         : null) ||
-      (img && !isPlaceholderImageSrc(img.getAttribute('src'))
-        ? resolveSafeUrl(img.getAttribute('src'), baseUrl)
+      (img && !isPlaceholderImageSrc(getAttr(img, 'src'))
+        ? resolveSafeUrl(getAttr(img, 'src'), baseUrl)
         : null) ||
       srcsetUrls[0] ||
       null;
-    const href = resolveSafeLinkUrl(anchor.getAttribute('href'), baseUrl);
+    const href = resolveSafeLinkUrl(getAttr(anchor, 'href'), baseUrl);
     const upgradesToHref = Boolean(href && isOfflineImageTargetUrl(href));
     const primarySrc = upgradesToHref ? href : inlineSrc;
     if (!primarySrc) return null;
@@ -6758,10 +6610,8 @@
       upgradesToHref && inlineSrc && inlineSrc !== primarySrc
         ? inlineSrc
         : null;
-    const alt = img ? (img.getAttribute('alt') || '').trim() : '';
-    const title = img
-      ? normalizeOfflineImageText(img.getAttribute('title'))
-      : '';
+    const alt = img ? (getAttr(img, 'alt') || '').trim() : '';
+    const title = img ? normalizeOfflineImageText(getAttr(img, 'title')) : '';
     const figure = anchor.closest('figure');
     const figCaptionEl = figure ? figure.querySelector('figcaption') : null;
     const figCaption = figCaptionEl
@@ -6796,7 +6646,7 @@
     const closeBtn = createEl('button');
     closeBtn.type = 'button';
     closeBtn.className = 'image-preview-close';
-    closeBtn.setAttribute(ARIA_LABEL, 'Close image viewer');
+    setAttr(closeBtn, ARIA_LABEL, 'Close image viewer');
     closeBtn.textContent = '×';
     closeBtn.addEventListener('click', () => {
       closeOfflineImagePreview(true);
@@ -6806,12 +6656,12 @@
     const stage = createEl('div');
     stage.className = 'image-preview-stage';
     const previewImg = createEl('img');
-    previewImg.setAttribute('src', preview.src);
-    previewImg.setAttribute('alt', preview.alt);
+    setAttr(previewImg, 'src', preview.src);
+    setAttr(previewImg, 'alt', preview.alt);
     if (preview.title) {
-      previewImg.setAttribute('title', preview.title);
+      setAttr(previewImg, 'title', preview.title);
     }
-    previewImg.setAttribute('decoding', 'async');
+    setAttr(previewImg, 'decoding', 'async');
     let triedFallback = false;
     previewImg.addEventListener('error', () => {
       if (
@@ -6820,7 +6670,7 @@
         preview.fallbackSrc !== preview.src
       ) {
         triedFallback = true;
-        previewImg.setAttribute('src', preview.fallbackSrc);
+        setAttr(previewImg, 'src', preview.fallbackSrc);
       }
     });
     stage.append(previewImg);
@@ -6839,9 +6689,9 @@
       if (preview.linkHref) {
         const externalLink = createEl('a');
         externalLink.className = 'image-preview-link';
-        externalLink.setAttribute('href', preview.linkHref);
-        externalLink.setAttribute('target', '_blank');
-        externalLink.setAttribute('rel', 'noopener noreferrer');
+        setAttr(externalLink, 'href', preview.linkHref);
+        setAttr(externalLink, 'target', '_blank');
+        setAttr(externalLink, 'rel', 'noopener noreferrer');
         externalLink.textContent = 'Open link';
         footer.append(externalLink);
       }
@@ -7009,7 +6859,7 @@
       resolveSafeHttpHref(article.external_url) || article.url;
     const body = createEl('div');
     body.className = 'article-body';
-    body.setAttribute('dir', 'auto');
+    setAttr(body, 'dir', 'auto');
     applyOfflineReaderTypography(body);
     const resolvedArticleLang =
       (typeof article.language === 'string' && article.language.trim()) ||
@@ -7017,7 +6867,7 @@
         article.feed_language.trim()) ||
       '';
     if (resolvedArticleLang) {
-      body.setAttribute('lang', resolvedArticleLang);
+      setAttr(body, 'lang', resolvedArticleLang);
     }
     const enclosureNotice = createOfflineEnclosureNotice(article);
     renderRichBody(
@@ -7080,7 +6930,7 @@
     const clearHighlight = () => {
       if (!highlightedEl) return;
       highlightedEl.removeAttribute('data-tts-active');
-      if (highlightedEl.getAttribute('aria-current') === 'step') {
+      if (getAttr(highlightedEl, 'aria-current') === 'step') {
         highlightedEl.removeAttribute('aria-current');
       }
       highlightedEl = null;
@@ -7093,9 +6943,9 @@
       if (highlightedEl === targetEl) return;
       clearHighlight();
       if (!targetEl) return;
-      targetEl.setAttribute('data-tts-active', 'true');
+      setAttr(targetEl, 'data-tts-active', 'true');
       if (!targetEl.hasAttribute('aria-current')) {
-        targetEl.setAttribute('aria-current', 'step');
+        setAttr(targetEl, 'aria-current', 'step');
       }
       highlightedEl = targetEl;
       if (typeof targetEl.scrollIntoView === 'function') {
@@ -7173,10 +7023,10 @@
       if (toggleSpeechBtn) {
         if (speechState === 'speaking') {
           toggleSpeechBtn.textContent = 'Pause';
-          toggleSpeechBtn.setAttribute('aria-pressed', 'true');
+          setAttr(toggleSpeechBtn, 'aria-pressed', 'true');
         } else if (speechState === 'paused') {
           toggleSpeechBtn.textContent = 'Resume';
-          toggleSpeechBtn.setAttribute('aria-pressed', 'false');
+          setAttr(toggleSpeechBtn, 'aria-pressed', 'false');
         } else {
           toggleSpeechBtn.textContent = 'Listen';
           toggleSpeechBtn.removeAttribute('aria-pressed');
@@ -7221,7 +7071,8 @@
         rateBadge.textContent = formatOfflineSpeechRate(speechRate);
       }
       if (autoAdvanceBtn) {
-        autoAdvanceBtn.setAttribute(
+        setAttr(
+          autoAdvanceBtn,
           'aria-pressed',
           speechAutoAdvance ? 'true' : 'false',
         );
@@ -7428,26 +7279,26 @@
     if (synth && speechBlocks.length > 0) {
       ttsBar = createEl('div');
       ttsBar.className = 'offline-tts-controls';
-      ttsBar.setAttribute('role', 'group');
-      ttsBar.setAttribute(ARIA_LABEL, 'Read aloud controls');
-      ttsBar.setAttribute('data-offline-tts-controls', 'true');
+      setAttr(ttsBar, 'role', 'group');
+      setAttr(ttsBar, ARIA_LABEL, 'Read aloud controls');
+      setAttr(ttsBar, 'data-offline-tts-controls', 'true');
 
       toggleSpeechBtn = createEl('button');
       toggleSpeechBtn.type = 'button';
-      toggleSpeechBtn.setAttribute('data-offline-speech-toggle', 'true');
+      setAttr(toggleSpeechBtn, 'data-offline-speech-toggle', 'true');
       toggleSpeechBtn.textContent = 'Listen';
       toggleSpeechBtn.addEventListener('click', toggleOfflineSpeech);
 
       stopSpeechBtn = createEl('button');
       stopSpeechBtn.type = 'button';
-      stopSpeechBtn.setAttribute('data-offline-speech-stop', 'true');
+      setAttr(stopSpeechBtn, 'data-offline-speech-stop', 'true');
       stopSpeechBtn.textContent = 'Stop';
       stopSpeechBtn.hidden = true;
       stopSpeechBtn.addEventListener('click', stopOfflineSpeech);
 
       prevBlockBtn = createEl('button');
       prevBlockBtn.type = 'button';
-      prevBlockBtn.setAttribute('data-offline-speech-prev', 'true');
+      setAttr(prevBlockBtn, 'data-offline-speech-prev', 'true');
       prevBlockBtn.textContent = 'Previous';
       prevBlockBtn.hidden = true;
       prevBlockBtn.addEventListener('click', (event) => {
@@ -7460,7 +7311,7 @@
 
       nextBlockBtn = createEl('button');
       nextBlockBtn.type = 'button';
-      nextBlockBtn.setAttribute('data-offline-speech-next', 'true');
+      setAttr(nextBlockBtn, 'data-offline-speech-next', 'true');
       nextBlockBtn.textContent = 'Next';
       nextBlockBtn.hidden = true;
       nextBlockBtn.addEventListener('click', (event) => {
@@ -7473,7 +7324,7 @@
 
       slowerBtn = createEl('button');
       slowerBtn.type = 'button';
-      slowerBtn.setAttribute('data-offline-speech-slower', 'true');
+      setAttr(slowerBtn, 'data-offline-speech-slower', 'true');
       slowerBtn.textContent = 'Slower';
       slowerBtn.addEventListener('click', (event) => {
         if (guardOfflineAriaDisabledClick(event)) return;
@@ -7483,13 +7334,13 @@
 
       rateBadge = createEl('span');
       rateBadge.className = 'offline-tts-rate';
-      rateBadge.setAttribute('role', 'status');
-      rateBadge.setAttribute('aria-live', 'polite');
-      rateBadge.setAttribute('data-offline-speech-rate', 'true');
+      setAttr(rateBadge, 'role', 'status');
+      setAttr(rateBadge, 'aria-live', 'polite');
+      setAttr(rateBadge, 'data-offline-speech-rate', 'true');
 
       fasterBtn = createEl('button');
       fasterBtn.type = 'button';
-      fasterBtn.setAttribute('data-offline-speech-faster', 'true');
+      setAttr(fasterBtn, 'data-offline-speech-faster', 'true');
       fasterBtn.textContent = 'Faster';
       fasterBtn.addEventListener('click', (event) => {
         if (guardOfflineAriaDisabledClick(event)) return;
@@ -7501,7 +7352,7 @@
       voiceLabel.className = 'offline-tts-voice-label';
       voiceLabel.textContent = 'Voice ';
       voiceSelect = createEl('select');
-      voiceSelect.setAttribute('data-offline-speech-voice', 'true');
+      setAttr(voiceSelect, 'data-offline-speech-voice', 'true');
       populateVoiceOptions();
       voiceSelect.addEventListener('change', () => {
         if (!voiceSelect) return;
@@ -7518,7 +7369,7 @@
 
       autoAdvanceBtn = createEl('button');
       autoAdvanceBtn.type = 'button';
-      autoAdvanceBtn.setAttribute('data-offline-speech-auto-advance', 'true');
+      setAttr(autoAdvanceBtn, 'data-offline-speech-auto-advance', 'true');
       autoAdvanceBtn.textContent = 'Auto-advance';
       autoAdvanceBtn.addEventListener('click', () => {
         speechAutoAdvance = !speechAutoAdvance;
@@ -7644,7 +7495,7 @@
       clearProgrammaticScroll();
       programmaticScroll = true;
       programmaticScrollTarget =
-        typeof targetTop === 'number' && Number.isFinite(targetTop)
+        typeof targetTop === 'number' && isFiniteNum(targetTop)
           ? Math.max(0, Math.round(targetTop))
           : null;
       if (typeof setTimeout === 'function') {
@@ -7846,8 +7697,15 @@
      */
     const onTypographyStorage = (event) => {
       if (readerDisposed) return;
-      if (!isOfflineReaderTypographyStorageEvent(event)) return;
-      applyOfflineReaderTypography(body);
+      const key =
+        'key' in event ? /** @type {StorageEvent} */ (event).key : undefined;
+      if (
+        key === null ||
+        key === OFFLINE_TYPOGRAPHY_KEY ||
+        key === OFFLINE_LEGACY_SCALE_KEY
+      ) {
+        applyOfflineReaderTypography(body);
+      }
     };
 
     if (typeof window.addEventListener === 'function') {
@@ -7888,12 +7746,13 @@
       heroContainer = createEl('div');
       heroContainer.className = 'article-hero';
       const heroImg = createEl('img');
-      heroImg.setAttribute('src', heroSrc);
-      heroImg.setAttribute(
+      setAttr(heroImg, 'src', heroSrc);
+      setAttr(
+        heroImg,
         'alt',
         'Illustration for ' + (article.title || 'Untitled story'),
       );
-      heroImg.setAttribute('decoding', 'async');
+      setAttr(heroImg, 'decoding', 'async');
       let heroFailed = false;
       heroImg.addEventListener('error', () => {
         if (heroFailed) return;
@@ -7927,7 +7786,7 @@
       const anchor = target ? target.closest('a[href]') : null;
       if (anchor) {
         if (
-          anchor.getAttribute('data-image-link') === 'true' &&
+          getAttr(anchor, 'data-image-link') === 'true' &&
           anchor instanceof HTMLElement
         ) {
           const preview = resolveOfflineImageLinkPreview(
@@ -7941,7 +7800,7 @@
             return;
           }
         }
-        const href = anchor.getAttribute('href') || '';
+        const href = getAttr(anchor, 'href') || '';
         if (extractSameDocumentFragment(href, readerBaseUrl) !== null) {
           event.preventDefault();
           scrollOfflineAnchor(body, href, readerBaseUrl, true);
@@ -7995,7 +7854,7 @@
       if (
         !autoRead &&
         typeof readerOptions.preserveScrollY === 'number' &&
-        Number.isFinite(readerOptions.preserveScrollY)
+        isFiniteNum(readerOptions.preserveScrollY)
       ) {
         const nextTop = Math.max(0, Math.round(readerOptions.preserveScrollY));
         beginProgrammaticScroll(nextTop);
@@ -8041,7 +7900,7 @@
           if (
             !scrolledToHeading &&
             typeof article.reading_progress_ratio === 'number' &&
-            Number.isFinite(article.reading_progress_ratio) &&
+            isFiniteNum(article.reading_progress_ratio) &&
             article.reading_progress_ratio > 0 &&
             maxScroll > 0
           ) {
@@ -8456,7 +8315,7 @@
       minutes * 60_000 +
       seconds * 1_000;
     const result = ts - fixedOffsetMs;
-    if (!Number.isFinite(result)) {
+    if (!isFiniteNum(result)) {
       throw new RangeError('Duration out of range');
     }
     return result;
@@ -8471,7 +8330,7 @@
     const shorthand = raw.match(/^(\d+)([hdwmy])$/i);
     if (shorthand) {
       const amount = Number.parseInt(shorthand[1], 10);
-      if (!Number.isFinite(amount) || amount <= 0) {
+      if (!isFiniteNum(amount) || amount <= 0) {
         throw new RangeError('Zero duration');
       }
       const unit = shorthand[2].toLowerCase();
@@ -8603,7 +8462,7 @@
     }
 
     const timestamp = Date.parse(normalized);
-    if (!Number.isFinite(timestamp)) {
+    if (!isFiniteNum(timestamp)) {
       throw new OfflineSearchQueryError(errorMessage);
     }
     return timestamp;
@@ -9687,13 +9546,13 @@
   function effectivePublicationTimestamp(article) {
     if (
       typeof article.published_at === 'number' &&
-      Number.isFinite(article.published_at)
+      isFiniteNum(article.published_at)
     ) {
       return article.published_at;
     }
     if (
       typeof article.fetched_at === 'number' &&
-      Number.isFinite(article.fetched_at)
+      isFiniteNum(article.fetched_at)
     ) {
       return article.fetched_at;
     }
@@ -9712,7 +9571,7 @@
       article.updatedAt,
       article.published_at,
     ]) {
-      if (typeof candidate === 'number' && Number.isFinite(candidate)) {
+      if (typeof candidate === 'number' && isFiniteNum(candidate)) {
         return candidate;
       }
     }
@@ -9727,23 +9586,23 @@
   function computeOfflinePersonalizedRankScore(article, nowMs) {
     if (
       typeof article.offline_rank_score === 'number' &&
-      Number.isFinite(article.offline_rank_score)
+      isFiniteNum(article.offline_rank_score)
     ) {
       return article.offline_rank_score;
     }
     if (
       typeof article.rank_score === 'number' &&
-      Number.isFinite(article.rank_score)
+      isFiniteNum(article.rank_score)
     ) {
       return article.rank_score;
     }
     const baseScore =
       typeof article.combined_score === 'number' &&
-      Number.isFinite(article.combined_score) &&
+      isFiniteNum(article.combined_score) &&
       article.combined_score !== 0
         ? article.combined_score
         : typeof article.heuristic_score === 'number' &&
-            Number.isFinite(article.heuristic_score)
+            isFiniteNum(article.heuristic_score)
           ? article.heuristic_score
           : 0;
     const pubTs = effectivePublicationTimestamp(article);
@@ -9772,7 +9631,7 @@
   function computeOfflineSavedRankScore(article, nowMs) {
     if (
       typeof article.offline_base_rank_score === 'number' &&
-      Number.isFinite(article.offline_base_rank_score)
+      isFiniteNum(article.offline_base_rank_score)
     ) {
       return article.offline_base_rank_score;
     }
@@ -10224,7 +10083,7 @@
    * @returns {string}
    */
   function formatRelativeRecoveryTime(timestamp) {
-    if (typeof timestamp !== 'number' || !Number.isFinite(timestamp)) {
+    if (typeof timestamp !== 'number' || !isFiniteNum(timestamp)) {
       return '';
     }
     const diffMs = Math.max(0, Date.now() - timestamp);
@@ -10695,10 +10554,10 @@
       ? previousCards.find((card) => isNodeWithin(card, active)) || null
       : null;
     const focusedArticleId = focusedCard
-      ? focusedCard.getAttribute(DATA_ARTICLE_ID)
+      ? getAttr(focusedCard, DATA_ARTICLE_ID)
       : null;
     const focusedSection = focusedCard
-      ? focusedCard.getAttribute(DATA_DIGEST_SECTION)
+      ? getAttr(focusedCard, DATA_DIGEST_SECTION)
       : null;
     const focusedAction = active ? findActionName(active, results) : null;
 
@@ -10820,8 +10679,8 @@
     ) => {
       const li = createEl('li');
       const card = createEl('article');
-      card.setAttribute(DATA_ARTICLE_ID, record.id);
-      card.setAttribute(DATA_DIGEST_SECTION, sectionKey);
+      setAttr(card, DATA_ARTICLE_ID, record.id);
+      setAttr(card, DATA_DIGEST_SECTION, sectionKey);
 
       const titleEl = createEl('h3');
       titleEl.append(makeArticleLink(record));
@@ -10919,7 +10778,7 @@
 
       const section = createEl('section');
       section.className = 'digest-section';
-      section.setAttribute(DATA_DIGEST_SECTION, sectionKey);
+      setAttr(section, DATA_DIGEST_SECTION, sectionKey);
       const h2 = createEl('h2');
       h2.textContent = sectionTitle;
       const list = createEl('ul');
@@ -10943,7 +10802,7 @@
     if (takeaways.length > 0) {
       const takeawaySection = createEl('section');
       takeawaySection.className = 'digest-section';
-      takeawaySection.setAttribute(DATA_DIGEST_SECTION, 'takeaways');
+      setAttr(takeawaySection, DATA_DIGEST_SECTION, 'takeaways');
       const h2 = createEl('h2');
       h2.textContent = 'Key takeaways';
       const ul = createEl('ul');
@@ -10966,7 +10825,7 @@
     if (uncertaintyNotes.length > 0) {
       const uncertaintySection = createEl('section');
       uncertaintySection.className = 'digest-section';
-      uncertaintySection.setAttribute(DATA_DIGEST_SECTION, 'uncertainty');
+      setAttr(uncertaintySection, DATA_DIGEST_SECTION, 'uncertainty');
       const h2 = createEl('h2');
       h2.textContent = 'Coverage notes';
       const ul = createEl('ul');
@@ -11080,7 +10939,7 @@
     if (themeCards.length > 0) {
       const themesSection = createEl('section');
       themesSection.className = 'digest-section';
-      themesSection.setAttribute(DATA_DIGEST_SECTION, 'themes');
+      setAttr(themesSection, DATA_DIGEST_SECTION, 'themes');
       const h2 = createEl('h2');
       h2.textContent = 'Themes';
       themesSection.append(h2, ...themeCards);
@@ -11099,9 +10958,9 @@
         for (const candidate of results.querySelectorAll('article')) {
           if (
             candidate instanceof HTMLElement &&
-            candidate.getAttribute(DATA_ARTICLE_ID) === focusedArticleId &&
+            getAttr(candidate, DATA_ARTICLE_ID) === focusedArticleId &&
             (!focusedSection ||
-              candidate.getAttribute(DATA_DIGEST_SECTION) === focusedSection)
+              getAttr(candidate, DATA_DIGEST_SECTION) === focusedSection)
           ) {
             keptCard = candidate;
             break;
@@ -11385,7 +11244,7 @@
           const focusedCard =
             previousIndex >= 0 ? previousCards[previousIndex] : null;
           const focusedArticleId = focusedCard
-            ? focusedCard.getAttribute(DATA_ARTICLE_ID)
+            ? getAttr(focusedCard, DATA_ARTICLE_ID)
             : null;
           const focusedAction = active ? findActionName(active, results) : null;
 
@@ -11412,7 +11271,7 @@
           for (const item of visibleRecoveryItems) {
             const article = item.cached;
             const card = createEl('article');
-            card.setAttribute(DATA_ARTICLE_ID, article.id);
+            setAttr(card, DATA_ARTICLE_ID, article.id);
 
             const title = createEl('h2');
             title.append(makeArticleLink(article));
@@ -11428,7 +11287,7 @@
 
             const meta = createEl('p');
             meta.className = 'feed';
-            meta.setAttribute('data-hide-reason', reason);
+            setAttr(meta, 'data-hide-reason', reason);
             meta.textContent = metaParts.join(' · ');
             card.append(meta);
 
@@ -11450,7 +11309,7 @@
             moreWrap.className = 'actions';
             showMoreBtn = createEl('button');
             showMoreBtn.type = 'button';
-            showMoreBtn.setAttribute(DATA_ACTION, 'show-more');
+            setAttr(showMoreBtn, DATA_ACTION, 'show-more');
             showMoreBtn.textContent = `Show more (${remainingCount} remaining)`;
             showMoreBtn.addEventListener('click', () => {
               recoveryVisibleLimit += OFFLINE_RESULTS_PAGE_SIZE;
@@ -11554,7 +11413,7 @@
               for (const option of RECOVERY_REASON_OPTIONS) {
                 const btn = createEl('button');
                 btn.type = 'button';
-                btn.setAttribute('data-reason', option.value);
+                setAttr(btn, 'data-reason', option.value);
                 btn.addEventListener('click', () => {
                   cancelPendingSearchRender();
                   recoveryKind = null;
@@ -11577,7 +11436,7 @@
               btn.textContent = `${option.label} (${count})`;
               const isPressed =
                 recoveryKind === null && recoveryReason === option.value;
-              btn.setAttribute('aria-pressed', isPressed ? 'true' : 'false');
+              setAttr(btn, 'aria-pressed', isPressed ? 'true' : 'false');
             }
           }
 
