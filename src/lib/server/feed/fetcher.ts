@@ -81,6 +81,7 @@ export interface FetchResult {
   link?: string;
   imageUrl?: string;
   language?: string;
+  blogrollUrl?: string;
   format?: FeedFormat;
   discoveredFeeds?: DiscoveredFeedLinkResult[];
   items: FetchedItem[];
@@ -199,7 +200,7 @@ export function attachLazySanitizedBodies(
 const parser: FeedParser = new Parser({
   timeout: 15000,
   customFields: {
-    feed: ['language', 'dc:language'],
+    feed: ['language', 'dc:language', 'source:blogroll'],
     item: [
       ['description', 'rssDescription'],
       ['media:content', 'mediaContent', { keepArray: true }],
@@ -548,6 +549,24 @@ function safeHttpUrl(value: unknown, baseUrl: string): string {
     return parsed.href;
   } catch {
     return '';
+  }
+}
+
+export function normalizePublicBlogrollUrl(
+  value: unknown,
+  baseUrl?: string,
+): string | undefined {
+  const raw =
+    typeof value === 'string' ? value.trim() : coerceText(value).trim();
+  if (!raw) return undefined;
+  try {
+    const parsed = baseUrl ? new URL(raw, baseUrl) : new URL(raw);
+    if (!['http:', 'https:'].includes(parsed.protocol)) return undefined;
+    parsed.username = '';
+    parsed.password = '';
+    return validatePublicUrl(parsed.href).href;
+  } catch {
+    return undefined;
   }
 }
 
@@ -1882,11 +1901,145 @@ const DISCOVERY_LINK_MIME_TYPES = new Set([
   'text/xml',
 ]);
 
+const BLOGROLL_LINK_MIME_TYPES = new Set([
+  'text/x-opml',
+  'text/x-opml+xml',
+  'application/opml+xml',
+  'application/xml',
+  'text/xml',
+]);
+
+const EXPLICIT_OPML_MIME_TYPES = new Set([
+  'text/x-opml',
+  'text/x-opml+xml',
+  'application/opml+xml',
+]);
+
 type DiscoveryCandidate = {
   url: string;
   linkTitle?: string;
   mimeType: string;
 };
+
+export function isDiscoveryBlogrollLink(
+  relTokens: readonly string[],
+  mimeType: string,
+): boolean {
+  if (
+    relTokens.includes('blogroll') &&
+    (mimeType === '' || BLOGROLL_LINK_MIME_TYPES.has(mimeType))
+  ) {
+    return true;
+  }
+  if (EXPLICIT_OPML_MIME_TYPES.has(mimeType)) {
+    return true;
+  }
+  return false;
+}
+
+export function extractBlogrollCandidatesFromHtml(
+  html: string,
+  baseUrl: string,
+): { candidates: string[]; blockedPrivateOrInvalid: boolean } {
+  const document = new DOMParser().parseFromString(
+    html,
+    'text/html',
+  ) as unknown as Document;
+  const base =
+    safeHttpUrl(
+      document.querySelector('head base[href]')?.getAttribute('href'),
+      baseUrl,
+    ) || baseUrl;
+  const seen = new Set<string>();
+  const candidates: string[] = [];
+  let blockedPrivateOrInvalid = false;
+
+  for (const link of document.querySelectorAll('link')) {
+    const attrs = Object.fromEntries(
+      Array.from(link.attributes, ({ name, value }) => [
+        name.toLowerCase(),
+        value,
+      ]),
+    );
+    const rel = (attrs.rel || '').toLowerCase().split(/\s+/).filter(Boolean);
+    const type = (attrs.type || '').toLowerCase().split(';')[0].trim();
+    if (!isDiscoveryBlogrollLink(rel, type)) continue;
+    const rawHref = attrs.href?.trim() || '';
+    if (!rawHref) continue;
+    const normalized = normalizePublicBlogrollUrl(rawHref, base);
+    if (!normalized) {
+      blockedPrivateOrInvalid = true;
+      continue;
+    }
+    if (seen.has(normalized)) continue;
+    seen.add(normalized);
+    candidates.push(normalized);
+  }
+
+  return { candidates, blockedPrivateOrInvalid };
+}
+
+export function extractBlogrollCandidatesFromLinkHeader(
+  linkHeader: string | null,
+  baseUrl: string,
+): { candidates: string[]; blockedPrivateOrInvalid: boolean } {
+  if (!linkHeader || !linkHeader.trim()) {
+    return { candidates: [], blockedPrivateOrInvalid: false };
+  }
+  const seen = new Set<string>();
+  const candidates: string[] = [];
+  let blockedPrivateOrInvalid = false;
+
+  for (const rawEntry of splitLinkHeaderEntries(linkHeader)) {
+    const entry = rawEntry.trim();
+    if (!entry.startsWith('<')) continue;
+    const gtIndex = entry.indexOf('>', 1);
+    if (gtIndex <= 1) continue;
+
+    const rawUri = entry.slice(1, gtIndex).trim();
+    if (!rawUri || /[\s<>]/.test(rawUri)) continue;
+
+    const params = parseLinkHeaderParameters(entry.slice(gtIndex + 1));
+    const rel = (params.rel || '').toLowerCase().split(/\s+/).filter(Boolean);
+    const type = (params.type || '').toLowerCase().split(';')[0].trim();
+    if (!isDiscoveryBlogrollLink(rel, type)) continue;
+
+    const normalized = normalizePublicBlogrollUrl(rawUri, baseUrl);
+    if (!normalized) {
+      blockedPrivateOrInvalid = true;
+      continue;
+    }
+    if (seen.has(normalized)) continue;
+    seen.add(normalized);
+    candidates.push(normalized);
+  }
+
+  return { candidates, blockedPrivateOrInvalid };
+}
+
+export function extractRssSourceBlogrollUrl(
+  xml: string,
+  baseUrl: string,
+): { url?: string; blockedPrivateOrInvalid: boolean } {
+  // Inspect only channel/feed header before the first <item> or <entry>
+  const firstEntryIdx = xml.search(/<(?:item|entry)(?:[\s>]|$)/i);
+  const headerXml = firstEntryIdx === -1 ? xml : xml.slice(0, firstEntryIdx);
+  const match = /<source:blogroll\b[^>]*>([\s\S]*?)<\/source:blogroll>/i.exec(
+    headerXml,
+  );
+  if (!match) return { blockedPrivateOrInvalid: false };
+
+  const rawValue = decodeHtmlEntities(
+    match[1].replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1'),
+  ).trim();
+  if (!rawValue) return { blockedPrivateOrInvalid: false };
+
+  const normalized = normalizePublicBlogrollUrl(rawValue, baseUrl);
+  if (!normalized) {
+    return { blockedPrivateOrInvalid: true };
+  }
+  return { url: normalized, blockedPrivateOrInvalid: false };
+}
 
 function isDiscoveryFeedLink(
   relTokens: readonly string[],
@@ -1999,15 +2152,20 @@ function parseLinkHeaderDiscoveryCandidates(
     seenNormalizedUrls?: Set<string>;
     maxCandidates?: number;
   } = {},
-): { candidates: DiscoveryCandidate[]; sawAdvertisedLink: boolean } {
+): {
+  candidates: DiscoveryCandidate[];
+  sawAdvertisedLink: boolean;
+  blogrollUrl?: string;
+} {
   const maxCandidates = options.maxCandidates ?? MAX_DISCOVERY_CANDIDATES;
-  if (!linkHeader || !linkHeader.trim() || maxCandidates <= 0) {
+  if (!linkHeader || !linkHeader.trim()) {
     return { candidates: [], sawAdvertisedLink: false };
   }
 
   const seenNormalizedUrls = options.seenNormalizedUrls ?? new Set<string>();
   const candidates: DiscoveryCandidate[] = [];
   let sawAdvertisedLink = false;
+  let blogrollUrl: string | undefined;
 
   for (const rawEntry of splitLinkHeaderEntries(linkHeader)) {
     const entry = rawEntry.trim();
@@ -2021,6 +2179,15 @@ function parseLinkHeaderDiscoveryCandidates(
     const params = parseLinkHeaderParameters(entry.slice(gtIndex + 1));
     const rel = (params.rel || '').toLowerCase().split(/\s+/).filter(Boolean);
     const type = (params.type || '').toLowerCase().split(';')[0].trim();
+
+    if (isDiscoveryBlogrollLink(rel, type)) {
+      if (!blogrollUrl) {
+        blogrollUrl = normalizePublicBlogrollUrl(rawUri, baseUrl);
+      }
+      continue;
+    }
+
+    if (maxCandidates <= 0 || candidates.length >= maxCandidates) continue;
     if (!isDiscoveryFeedLink(rel, type)) continue;
 
     const candidate = safeHttpUrl(rawUri, baseUrl);
@@ -2043,10 +2210,13 @@ function parseLinkHeaderDiscoveryCandidates(
       linkTitle,
       mimeType: type,
     });
-    if (candidates.length >= maxCandidates) break;
   }
 
-  return { candidates, sawAdvertisedLink };
+  return {
+    candidates,
+    sawAdvertisedLink,
+    ...(blogrollUrl ? { blogrollUrl } : {}),
+  };
 }
 
 function isIgnoredDiscoveryLink(
@@ -2442,10 +2612,12 @@ export async function fetchFeed(
       candidates,
       sawAdvertisedLink,
       discoveredPageIconUrl,
+      discoveredPageBlogrollUrl,
     }: {
       candidates: readonly DiscoveryCandidate[];
       sawAdvertisedLink: boolean;
       discoveredPageIconUrl?: string;
+      discoveredPageBlogrollUrl?: string;
     }): Promise<FetchResult> => {
       if (candidates.length === 0) {
         return {
@@ -2590,10 +2762,19 @@ export async function fetchFeed(
             normalizedSubscriptionHref !== normalizedCandidateHref
               ? normalizedCandidateHref
               : undefined;
-          const candidateFetchResult =
-            !candidateResult.imageUrl && discoveredPageIconUrl
-              ? { ...candidateResult, imageUrl: discoveredPageIconUrl }
-              : candidateResult;
+          let candidateFetchResult = candidateResult;
+          if (!candidateFetchResult.imageUrl && discoveredPageIconUrl) {
+            candidateFetchResult = {
+              ...candidateFetchResult,
+              imageUrl: discoveredPageIconUrl,
+            };
+          }
+          if (!candidateFetchResult.blogrollUrl && discoveredPageBlogrollUrl) {
+            candidateFetchResult = {
+              ...candidateFetchResult,
+              blogrollUrl: discoveredPageBlogrollUrl,
+            };
+          }
           return {
             url: candidateResult.subscriptionUrl,
             ...(redirectedFromUrl ? { redirectedFromUrl } : {}),
@@ -2683,6 +2864,7 @@ export async function fetchFeed(
       const seenNormalizedUrls = new Set<string>();
       const candidates: DiscoveryCandidate[] = [];
       let sawAdvertisedLink = false;
+      let discoveredPageBlogrollUrl: string | undefined;
 
       for (const link of document.querySelectorAll('link')) {
         const attrs = Object.fromEntries(
@@ -2696,6 +2878,19 @@ export async function fetchFeed(
           .split(/\s+/)
           .filter(Boolean);
         const type = (attrs.type || '').toLowerCase().split(';')[0].trim();
+        if (isDiscoveryBlogrollLink(rel, type)) {
+          if (!discoveredPageBlogrollUrl) {
+            const rawHref = attrs.href?.trim() || '';
+            if (rawHref) {
+              discoveredPageBlogrollUrl = normalizePublicBlogrollUrl(
+                rawHref,
+                base,
+              );
+            }
+          }
+          continue;
+        }
+        if (candidates.length >= MAX_DISCOVERY_CANDIDATES) continue;
         if (!isDiscoveryFeedLink(rel, type)) continue;
         const rawHref = attrs.href?.trim() || '';
         if (!rawHref) continue;
@@ -2717,20 +2912,28 @@ export async function fetchFeed(
           linkTitle,
           mimeType: type,
         });
-        if (candidates.length >= MAX_DISCOVERY_CANDIDATES) break;
       }
 
-      if (candidates.length < MAX_DISCOVERY_CANDIDATES) {
+      if (
+        candidates.length < MAX_DISCOVERY_CANDIDATES ||
+        !discoveredPageBlogrollUrl
+      ) {
         const headerDiscovery = parseLinkHeaderDiscoveryCandidates(
           response.headers.get('link'),
           finalUrl,
           {
             seenNormalizedUrls,
-            maxCandidates: MAX_DISCOVERY_CANDIDATES - candidates.length,
+            maxCandidates: Math.max(
+              0,
+              MAX_DISCOVERY_CANDIDATES - candidates.length,
+            ),
           },
         );
         if (headerDiscovery.sawAdvertisedLink) {
           sawAdvertisedLink = true;
+        }
+        if (!discoveredPageBlogrollUrl && headerDiscovery.blogrollUrl) {
+          discoveredPageBlogrollUrl = headerDiscovery.blogrollUrl;
         }
         candidates.push(...headerDiscovery.candidates);
       }
@@ -2779,6 +2982,7 @@ export async function fetchFeed(
         candidates,
         sawAdvertisedLink,
         discoveredPageIconUrl,
+        discoveredPageBlogrollUrl,
       });
     }
     let format: FeedFormat = 'rss';
@@ -2790,6 +2994,7 @@ export async function fetchFeed(
       language?: unknown;
       dcLanguage?: unknown;
       'dc:language'?: unknown;
+      'source:blogroll'?: unknown;
       image?: { url?: unknown };
       items?: Array<Record<string, unknown>>;
     };
@@ -2825,6 +3030,7 @@ export async function fetchFeed(
           return await probeDiscoveryCandidates({
             candidates: headerDiscovery.candidates,
             sawAdvertisedLink: headerDiscovery.sawAdvertisedLink,
+            discoveredPageBlogrollUrl: headerDiscovery.blogrollUrl,
           });
         }
       }
@@ -3039,6 +3245,12 @@ export async function fetchFeed(
       normalizeBcp47Tag(coerceText(result.dcLanguage)) ??
       normalizeBcp47Tag(coerceText(result['dc:language'])) ??
       undefined;
+    const feedBlogrollUrl =
+      normalizePublicBlogrollUrl(result['source:blogroll'], finalUrl) ??
+      extractBlogrollCandidatesFromLinkHeader(
+        response.headers.get('link'),
+        finalUrl,
+      ).candidates[0];
 
     let effectiveSubscriptionUrl = subscriptionUrl;
     if (options.discover || options.adoptSelfLink) {
@@ -3109,6 +3321,7 @@ export async function fetchFeed(
       link: safeHttpUrl(channelLink, finalUrl) || undefined,
       imageUrl: safeHttpUrl(channelImageUrl, finalUrl) || undefined,
       ...(feedLanguage ? { language: feedLanguage } : {}),
+      ...(feedBlogrollUrl ? { blogrollUrl: feedBlogrollUrl } : {}),
       format,
       items,
       etag: newEtag,

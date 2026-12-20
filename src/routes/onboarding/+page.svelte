@@ -464,6 +464,12 @@
         onBusyChange={(busy) => {
           submittingFeed = busy;
         }}
+        onInspectBlogroll={async (blogrollUrl, trigger) => {
+          await importOpmlUrl(
+            blogrollUrl,
+            buildOnboardingOpmlOptions(() => trigger ?? importOpmlButtonEl),
+          );
+        }}
         onSuccess={(feed, meta) => {
           recordAddedFeeds(feed, meta);
         }}

@@ -160,6 +160,7 @@ vi.mock('#lib/components/ArticleList.svelte', () => ({
   default: () => {},
 }));
 
+import { importOpmlUrlWithToasts } from '#lib/feeds.ts';
 import Layout from './+layout.svelte';
 import OnboardingPage from './onboarding/+page.svelte';
 import FeedDetailPage from './feeds/[id]/+page.svelte';
@@ -4097,6 +4098,220 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
         'This article’s text is unavailable offline.',
       );
     } finally {
+      if (originalEventSource === undefined) {
+        delete (globalThis as unknown as Record<string, unknown>).EventSource;
+      } else {
+        globalThis.EventSource = originalEventSource;
+      }
+    }
+  });
+
+  it('dismisses the nested OPML blogroll preview on first Escape, restores focus to View blogroll, and dismisses Add New Feed on second Escape', async () => {
+    const actualFeeds =
+      await vi.importActual<typeof import('#lib/feeds.ts')>('#lib/feeds.ts');
+    const mockedImportOpmlUrlWithToasts = vi.mocked(importOpmlUrlWithToasts);
+    const previousImpl = mockedImportOpmlUrlWithToasts.getMockImplementation();
+    mockedImportOpmlUrlWithToasts.mockImplementation((...args) =>
+      actualFeeds.importOpmlUrlWithToasts(...args),
+    );
+
+    const originalEventSource = globalThis.EventSource;
+    if (typeof globalThis.EventSource === 'undefined') {
+      (globalThis as unknown as Record<string, unknown>).EventSource = class {
+        addEventListener() {}
+        removeEventListener() {}
+        close() {}
+      };
+    }
+
+    csrfMocks.fetchWithCsrf.mockImplementation(async (url: string) => {
+      if (url === '/api/feeds/preview') {
+        return Response.json({
+          requestedUrl: 'https://blog.example/',
+          blogrollUrl: 'https://blog.example/blogroll.opml',
+          candidates: [
+            makePreviewCandidate({
+              url: 'https://blog.example/rss.xml',
+              title: 'Example Blog',
+              siteUrl: 'https://blog.example/',
+              blogrollUrl: 'https://blog.example/blogroll.opml',
+            }),
+          ],
+        });
+      }
+      if (url === '/api/opml/preview') {
+        return Response.json({
+          resolvedUrl: 'https://blog.example/blogroll.opml',
+          discoveredFromUrl: 'https://blog.example/',
+          new: [
+            {
+              status: 'new',
+              url: 'https://friend.example/feed.xml',
+              displayUrl: 'https://friend.example/feed.xml',
+              title: 'Friend Blog',
+              category: 'Blogs',
+              duplicateCount: 0,
+            },
+          ],
+          existing: [],
+          invalid: [],
+          summary: {
+            total: 1,
+            newCount: 1,
+            existingCount: 0,
+            invalidCount: 0,
+            duplicateCount: 0,
+          },
+        });
+      }
+      return Response.json({ success: true });
+    });
+
+    try {
+      let openAddFeed: (() => void) | undefined;
+      const children = createRawSnippet(() => ({
+        render: () =>
+          '<div><button id="test-open-add-feed" type="button">Open Add Feed</button></div>',
+        setup: () => {
+          openAddFeed = getContext<() => void>('openAddFeed');
+        },
+      }));
+
+      pageState.page.url = new URL('http://localhost/');
+      const layoutData = {
+        sessionId: 'sess-blogroll-esc',
+        userId: 'admin',
+        feeds: [],
+        pinnedSearches: [],
+        totalFeeds: 0,
+        pausedFeeds: 0,
+        feedCategories: ['Tech'],
+        proxyAvailable: false,
+        globalSettings: {
+          articleOpenMode: 'app' as const,
+          hideOnOpen: false,
+        },
+      };
+      pageState.page.data = layoutData;
+
+      mounted = mount(Layout, {
+        target: env.container,
+        props: {
+          children,
+          data: layoutData,
+        },
+      });
+      flushSync();
+
+      const openerBtn = env.document.getElementById(
+        'test-open-add-feed',
+      ) as HTMLButtonElement;
+      expect(openerBtn).not.toBeNull();
+      openerBtn.focus();
+      expect(env.document.activeElement).toBe(openerBtn);
+
+      openAddFeed!();
+      flushSync();
+      env.flushRaf();
+      await tick();
+
+      const addFeedDialog = env.container.querySelector(
+        '[role="dialog"][aria-labelledby="add-feed-title"]',
+      );
+      expect(addFeedDialog).not.toBeNull();
+
+      const urlInput = env.document.getElementById(
+        'modal-feed-url',
+      ) as HTMLInputElement;
+      expect(urlInput).not.toBeNull();
+      setInputValue(urlInput, 'https://blog.example/');
+      const form = urlInput.closest('form') as HTMLFormElement;
+      form.dispatchEvent(
+        new Event('submit', { bubbles: true, cancelable: true }),
+      );
+      for (let i = 0; i < 4; i++) {
+        await tick();
+        await Promise.resolve();
+      }
+      flushSync();
+
+      const viewBlogrollBtn = env.document.getElementById(
+        'modal-feed-view-blogroll',
+      ) as HTMLButtonElement | null;
+      expect(viewBlogrollBtn).not.toBeNull();
+
+      viewBlogrollBtn!.focus();
+      expect(env.document.activeElement).toBe(viewBlogrollBtn);
+      viewBlogrollBtn!.click();
+      for (let i = 0; i < 4; i++) {
+        await tick();
+        await Promise.resolve();
+      }
+      flushSync();
+
+      const opmlDialog = env.container.querySelector(
+        '[role="dialog"][aria-labelledby="opml-preview-title"]',
+      );
+      expect(opmlDialog).not.toBeNull();
+      expect(opmlDialog!.contains(env.document.activeElement)).toBe(true);
+      expect(
+        env.container.querySelector(
+          '[role="dialog"][aria-labelledby="add-feed-title"]',
+        ),
+      ).not.toBeNull();
+
+      // First Escape: dismisses OPML preview, restores focus to View blogroll, leaves Add New Feed open
+      env.document.dispatchEvent(
+        new env.window.KeyboardEvent('keydown', {
+          key: 'Escape',
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      for (let i = 0; i < 4; i++) {
+        await tick();
+        await Promise.resolve();
+      }
+      flushSync();
+
+      expect(
+        env.container.querySelector(
+          '[role="dialog"][aria-labelledby="opml-preview-title"]',
+        ),
+      ).toBeNull();
+      expect(
+        env.container.querySelector(
+          '[role="dialog"][aria-labelledby="add-feed-title"]',
+        ),
+      ).not.toBeNull();
+      expect(env.document.activeElement).toBe(viewBlogrollBtn);
+
+      // Second Escape: dismisses Add New Feed and restores focus to its opener
+      env.document.dispatchEvent(
+        new env.window.KeyboardEvent('keydown', {
+          key: 'Escape',
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      for (let i = 0; i < 4; i++) {
+        await tick();
+        await Promise.resolve();
+      }
+      flushSync();
+
+      expect(
+        env.container.querySelector(
+          '[role="dialog"][aria-labelledby="add-feed-title"]',
+        ),
+      ).toBeNull();
+      expect(env.document.activeElement).toBe(openerBtn);
+    } finally {
+      if (previousImpl) {
+        mockedImportOpmlUrlWithToasts.mockImplementation(previousImpl);
+      } else {
+        mockedImportOpmlUrlWithToasts.mockImplementation(async () => undefined);
+      }
       if (originalEventSource === undefined) {
         delete (globalThis as unknown as Record<string, unknown>).EventSource;
       } else {

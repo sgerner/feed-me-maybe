@@ -464,4 +464,39 @@ describe('Drizzle schema parity with runtime migrations', () => {
       runtimeHandle.cleanup();
     }
   });
+
+  it('adds nullable feeds.blogroll_url column in migration 238 and stays idempotent', async () => {
+    const runtimeHandle = createTestDb('feed-me-maybe-mig-238-');
+    try {
+      const db = runtimeHandle.db;
+      const now = Date.now();
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+         VALUES ('f-238', 'https://example.com/238.xml', 'Mig 238 Feed', 1, ?, ?)`,
+      ).run(now, now);
+
+      // Re-run migration 238 twice to verify idempotency via ensureColumn
+      db.prepare('DELETE FROM schema_migrations WHERE version = 238').run();
+      const { initializeDatabase } = await import('./migrate');
+      initializeDatabase();
+      initializeDatabase();
+
+      const columns = db.prepare('PRAGMA table_info(feeds)').all() as Array<{
+        name: string;
+        type: string;
+        notnull: number;
+      }>;
+      const blogrollColumn = columns.find((col) => col.name === 'blogroll_url');
+      expect(blogrollColumn).toBeDefined();
+      expect(blogrollColumn?.type.toUpperCase()).toBe('TEXT');
+      expect(blogrollColumn?.notnull).toBe(0);
+
+      const row = db
+        .prepare('SELECT blogroll_url FROM feeds WHERE id = ?')
+        .get('f-238') as { blogroll_url: string | null };
+      expect(row.blogroll_url).toBeNull();
+    } finally {
+      runtimeHandle.cleanup();
+    }
+  });
 });

@@ -260,6 +260,7 @@
   let showAddFeedModal = $state(false);
   let addFeedInitialUrl = $state('');
   let addFeedBusy = $state(false);
+  let addFeedBlogrollPreviewOpen = $state(false);
   let addFeedDialogEl = $state<HTMLDivElement | null>(null);
   let addFeedPreviouslyFocused: HTMLElement | null = null;
   let suppressAddFeedCleanupFocus = false;
@@ -3242,7 +3243,27 @@
       }
     });
 
-    const detachTrap = attachFocusTrap({
+    return () => {
+      cancelAnimationFrame(rafId);
+      const opener = addFeedPreviouslyFocused;
+      const suppressRestore = suppressAddFeedCleanupFocus;
+      suppressAddFeedCleanupFocus = false;
+      addFeedPreviouslyFocused = null;
+      addFeedBusy = false;
+      addFeedBlogrollPreviewOpen = false;
+      addFeedInitialUrl = '';
+      if (!suppressRestore) {
+        focusFirstAvailable([opener, () => mainContentEl], {
+          preventScroll: true,
+        });
+      }
+    };
+  });
+
+  $effect(() => {
+    if (!showAddFeedModal || addFeedBlogrollPreviewOpen) return;
+
+    return attachFocusTrap({
       container: () => addFeedDialogEl,
       initialFocus: false,
       restoreFocus: false,
@@ -3252,22 +3273,6 @@
         }
       },
     });
-
-    return () => {
-      cancelAnimationFrame(rafId);
-      detachTrap();
-      const opener = addFeedPreviouslyFocused;
-      const suppressRestore = suppressAddFeedCleanupFocus;
-      suppressAddFeedCleanupFocus = false;
-      addFeedPreviouslyFocused = null;
-      addFeedBusy = false;
-      addFeedInitialUrl = '';
-      if (!suppressRestore) {
-        focusFirstAvailable([opener, () => mainContentEl], {
-          preventScroll: true,
-        });
-      }
-    };
   });
 
   $effect(() => {
@@ -6034,6 +6039,9 @@
             initialPreviewUrl={addFeedInitialUrl}
             onBusyChange={(busy) => {
               addFeedBusy = busy;
+            }}
+            onBlogrollPreviewOpenChange={(open) => {
+              addFeedBlogrollPreviewOpen = open;
             }}
             onCancel={() => {
               if (!addFeedBusy) showAddFeedModal = false;

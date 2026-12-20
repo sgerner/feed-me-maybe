@@ -56,6 +56,7 @@ export const feeds = sqliteTable('feeds', {
     .default(false),
   description: text('description').default(''),
   siteUrl: text('site_url').default(''),
+  blogrollUrl: text('blogroll_url'),
   category: text('category').default(''),
   iconUrl: text('icon_url').default(''),
   enabled: integer('enabled', { mode: 'boolean' }).notNull().default(true),

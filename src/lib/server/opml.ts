@@ -22,7 +22,13 @@ import {
   validateFeedCookieHeader,
   validateFeedUserAgent,
 } from './feed-auth.ts';
-import { escapeBareAmpersands } from './feed/fetcher.ts';
+import {
+  escapeBareAmpersands,
+  extractBlogrollCandidatesFromHtml,
+  extractBlogrollCandidatesFromLinkHeader,
+  extractRssSourceBlogrollUrl,
+  normalizePublicBlogrollUrl,
+} from './feed/fetcher.ts';
 import {
   cancelQueuedArticleWorkForFeeds,
   cancelQueuedCrawlWorkForFeeds,
@@ -3121,7 +3127,77 @@ export function importOpml(
   };
 }
 
-export async function fetchRemoteOpml(rawUrl: string): Promise<string> {
+export type RemoteOpmlFetchResult = {
+  xml: string;
+  resolvedUrl: string;
+  discoveredFromUrl?: string;
+};
+
+const MAX_REMOTE_BLOGROLL_CANDIDATES = 5;
+
+function classifyLeadingDocumentKind(
+  raw: string,
+  contentType = '',
+): 'opml' | 'html' | 'feed' | 'other' {
+  const trimmed = raw.replace(/^\uFEFF/, '').trim();
+  let pos = 0;
+  while (pos < trimmed.length) {
+    while (pos < trimmed.length && isXmlWhitespace(trimmed[pos])) pos += 1;
+    if (trimmed.startsWith('<?', pos)) {
+      const end = trimmed.indexOf('?>', pos + 2);
+      if (end === -1) break;
+      pos = end + 2;
+      continue;
+    }
+    if (trimmed.startsWith('<!--', pos)) {
+      const end = trimmed.indexOf('-->', pos + 4);
+      if (end === -1) break;
+      pos = end + 3;
+      continue;
+    }
+    if (/^<!doctype\b/i.test(trimmed.slice(pos, pos + 10))) {
+      if (/^<!doctype\s+html\b/i.test(trimmed.slice(pos, pos + 32))) {
+        return 'html';
+      }
+      const nextPos = skipDoctypeDeclaration(trimmed, pos + 9);
+      if (nextPos === -1) break;
+      pos = nextPos;
+      continue;
+    }
+    break;
+  }
+
+  if (trimmed[pos] === '<' && trimmed[pos + 1] !== '/') {
+    const firstTag = readXmlName(trimmed, pos + 1).toLowerCase();
+    if (firstTag === 'opml' || firstTag.endsWith(':opml')) {
+      return 'opml';
+    }
+    if (firstTag === 'html') {
+      return 'html';
+    }
+    if (
+      firstTag === 'rss' ||
+      firstTag === 'feed' ||
+      firstTag === 'rdf' ||
+      firstTag === 'rdf:rdf' ||
+      firstTag === 'channel' ||
+      firstTag.endsWith(':feed') ||
+      firstTag.endsWith(':rss') ||
+      firstTag.endsWith(':rdf')
+    ) {
+      return 'feed';
+    }
+  }
+
+  if (/^(?:text\/html|application\/xhtml\+xml)(?:;|$)/i.test(contentType)) {
+    return 'html';
+  }
+  return 'other';
+}
+
+export async function fetchRemoteOpmlWithSource(
+  rawUrl: string,
+): Promise<RemoteOpmlFetchResult> {
   const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : '';
   if (!trimmed) {
     throw new OpmlValidationError('Remote OPML URL is required.');
@@ -3136,7 +3212,7 @@ export async function fetchRemoteOpml(rawUrl: string): Promise<string> {
       {
         headers: {
           Accept:
-            'text/x-opml, application/xml, text/xml, text/plain;q=0.9, */*;q=0.8',
+            'text/x-opml, application/xml, text/xml, application/rss+xml, application/atom+xml, text/html;q=0.9, text/plain;q=0.8, */*;q=0.7',
           'User-Agent': BROWSER_USER_AGENT,
         },
         signal: AbortSignal.timeout(15_000),
@@ -3155,9 +3231,138 @@ export async function fetchRemoteOpml(rawUrl: string): Promise<string> {
     }
 
     const contentType = response.headers.get('content-type') || '';
-    return await readResponseText(response, MAX_FEED_RESPONSE_BYTES, (bytes) =>
-      decodeXmlBytes(bytes, contentType),
+    const finalUrl = response.url || normalizedUrl;
+    const text = await readResponseText(
+      response,
+      MAX_FEED_RESPONSE_BYTES,
+      (bytes) => decodeXmlBytes(bytes, contentType),
     );
+
+    const docKind = classifyLeadingDocumentKind(text, contentType);
+    if (docKind === 'opml') {
+      return {
+        xml: text,
+        resolvedUrl: redactUrlCredentials(finalUrl),
+      };
+    }
+
+    if (docKind === 'html' || docKind === 'feed') {
+      const seenCandidates = new Set<string>();
+      const candidateUrls: string[] = [];
+      let blockedPrivateOrInvalid = false;
+
+      const addCandidate = (url: string | undefined) => {
+        if (!url || seenCandidates.has(url)) return;
+        if (url === redactUrlCredentials(finalUrl)) return;
+        seenCandidates.add(url);
+        candidateUrls.push(url);
+      };
+
+      const headerDiscovery = extractBlogrollCandidatesFromLinkHeader(
+        response.headers.get('link'),
+        finalUrl,
+      );
+      if (headerDiscovery.blockedPrivateOrInvalid) {
+        blockedPrivateOrInvalid = true;
+      }
+      for (const candidate of headerDiscovery.candidates) {
+        addCandidate(candidate);
+      }
+
+      if (docKind === 'html') {
+        const htmlDiscovery = extractBlogrollCandidatesFromHtml(text, finalUrl);
+        if (htmlDiscovery.blockedPrivateOrInvalid) {
+          blockedPrivateOrInvalid = true;
+        }
+        for (const candidate of htmlDiscovery.candidates) {
+          addCandidate(candidate);
+        }
+      } else {
+        const rssDiscovery = extractRssSourceBlogrollUrl(text, finalUrl);
+        if (rssDiscovery.blockedPrivateOrInvalid) {
+          blockedPrivateOrInvalid = true;
+        }
+        addCandidate(rssDiscovery.url);
+      }
+
+      try {
+        const wellKnownOrigin = new URL(finalUrl).origin;
+        addCandidate(
+          normalizePublicBlogrollUrl(
+            '/.well-known/recommendations.opml',
+            wellKnownOrigin,
+          ),
+        );
+      } catch {
+        // Ignore malformed origin
+      }
+
+      for (const candidateUrl of candidateUrls.slice(
+        0,
+        MAX_REMOTE_BLOGROLL_CANDIDATES,
+      )) {
+        try {
+          const { response: candidateResponse } = await fetchSafe(
+            candidateUrl,
+            {
+              headers: {
+                Accept:
+                  'text/x-opml, application/xml, text/xml, text/plain;q=0.9, */*;q=0.8',
+                'User-Agent': BROWSER_USER_AGENT,
+              },
+              signal: AbortSignal.timeout(10_000),
+            },
+            {
+              maxBytes: MAX_FEED_RESPONSE_BYTES,
+              maxRedirects: DEFAULT_MAX_REDIRECTS,
+            },
+          );
+          if (!candidateResponse.ok) {
+            await candidateResponse.body?.cancel();
+            continue;
+          }
+          const candidateContentType =
+            candidateResponse.headers.get('content-type') || '';
+          const candidateText = await readResponseText(
+            candidateResponse,
+            MAX_FEED_RESPONSE_BYTES,
+            (bytes) => decodeXmlBytes(bytes, candidateContentType),
+          );
+          if (
+            classifyLeadingDocumentKind(candidateText, candidateContentType) ===
+            'opml'
+          ) {
+            return {
+              xml: candidateText,
+              resolvedUrl: redactUrlCredentials(
+                candidateResponse.url || candidateUrl,
+              ),
+              discoveredFromUrl: redactUrlCredentials(finalUrl),
+            };
+          }
+        } catch (candidateErr: unknown) {
+          if (
+            candidateErr instanceof SafeFetchError &&
+            (candidateErr.code === 'private_network' ||
+              candidateErr.code === 'invalid_url')
+          ) {
+            blockedPrivateOrInvalid = true;
+          }
+          // Try next blogroll candidate
+        }
+      }
+
+      if (blockedPrivateOrInvalid) {
+        throw new OpmlValidationError(
+          'The advertised blogroll URL was blocked because only public http/https URLs are allowed.',
+        );
+      }
+    }
+
+    return {
+      xml: text,
+      resolvedUrl: redactUrlCredentials(finalUrl),
+    };
   } catch (err: unknown) {
     if (err instanceof OpmlValidationError) {
       throw err;
@@ -3175,6 +3380,11 @@ export async function fetchRemoteOpml(rawUrl: string): Promise<string> {
       `Could not download OPML from ${safeLabel}: ${rawMessage}`,
     );
   }
+}
+
+export async function fetchRemoteOpml(rawUrl: string): Promise<string> {
+  const result = await fetchRemoteOpmlWithSource(rawUrl);
+  return result.xml;
 }
 
 function safeHttpUrl(value: unknown): string | null {

@@ -6249,4 +6249,150 @@ describe('previewOpml and selective importOpml', () => {
         .get('https://api-pick-b.example/rss'),
     ).toBeUndefined();
   });
+
+  it('auto-discovers remote blogroll OPML from HTML links, RSS <source:blogroll>, and /.well-known/recommendations.opml while blocking private targets', async () => {
+    const sampleBlogrollOpml = `<?xml version="1.0" encoding="UTF-8"?>
+      <opml version="2.0">
+        <head><title>Indie Blogroll</title></head>
+        <body>
+          <outline text="Friend One" type="rss" xmlUrl="https://friend-one.example/rss.xml"/>
+          <outline text="Friend Two" type="rss" xmlUrl="https://friend-two.example/atom.xml"/>
+        </body>
+      </opml>`;
+
+    const dns = await import('node:dns');
+    const dnsLookupSpy = vi
+      .spyOn(dns.promises, 'lookup')
+      .mockResolvedValue([{ address: '93.184.216.34', family: 4 }] as never);
+    const originalFetch = globalThis.fetch;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL) => {
+        const target = String(input);
+        if (target === 'https://html-link.example/') {
+          return new Response(
+            '<!doctype html><html><head><link rel="blogroll" type="text/x-opml" href="/lists/roll.opml"/></head><body>Blog</body></html>',
+            { headers: { 'content-type': 'text/html; charset=utf-8' } },
+          );
+        }
+        if (target === 'https://html-link.example/lists/roll.opml') {
+          return new Response(sampleBlogrollOpml, {
+            headers: { 'content-type': 'text/x-opml' },
+          });
+        }
+        if (target === 'https://rss-roll.example/feed.xml') {
+          return new Response(
+            `<?xml version="1.0" encoding="UTF-8"?>
+             <rss version="2.0" xmlns:source="http://source.scripting.com/">
+               <channel>
+                 <title>RSS Author</title>
+                 <source:blogroll>https://rss-roll.example/blogroll.opml</source:blogroll>
+               </channel>
+             </rss>`,
+            { headers: { 'content-type': 'application/rss+xml' } },
+          );
+        }
+        if (target === 'https://rss-roll.example/blogroll.opml') {
+          return new Response(sampleBlogrollOpml, {
+            headers: { 'content-type': 'text/x-opml' },
+          });
+        }
+        if (target === 'https://wellknown.example/about') {
+          return new Response(
+            '<!doctype html><html><head><title>About</title></head><body>No explicit link</body></html>',
+            { headers: { 'content-type': 'text/html' } },
+          );
+        }
+        if (
+          target ===
+          'https://wellknown.example/.well-known/recommendations.opml'
+        ) {
+          return new Response(sampleBlogrollOpml, {
+            headers: { 'content-type': 'text/x-opml' },
+          });
+        }
+        if (target === 'https://private-target.example/') {
+          return new Response(
+            '<!doctype html><html><head><link rel="blogroll" href="http://127.0.0.1/secret.opml"/></head></html>',
+            { headers: { 'content-type': 'text/html' } },
+          );
+        }
+        if (
+          target ===
+          'https://private-target.example/.well-known/recommendations.opml'
+        ) {
+          return new Response('Not found', { status: 404 });
+        }
+        return new Response('Not found', { status: 404 });
+      }),
+    );
+
+    try {
+      const { POST: opmlPreviewPost } =
+        await import('../../routes/api/opml/preview/+server.ts');
+      const { POST: opmlImportPost } =
+        await import('../../routes/api/opml/import/+server.ts');
+      const { fetchRemoteOpmlWithSource } = await import('./opml');
+
+      const makeReq = (body: unknown) =>
+        new Request('http://localhost/api/opml/preview', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+
+      // 1. HTML <link rel="blogroll"> via /api/opml/preview reports resolvedUrl and discoveredFromUrl
+      const htmlPreviewRes = await opmlPreviewPost({
+        request: makeReq({ url: 'https://html-link.example/' }),
+        locals: { sessionId: 'session-1' },
+      } as never);
+      expect(htmlPreviewRes.status).toBe(200);
+      const htmlPayload = (await htmlPreviewRes.json()) as {
+        resolvedUrl?: string;
+        discoveredFromUrl?: string;
+        summary: { newCount: number };
+      };
+      expect(htmlPayload.resolvedUrl).toBe(
+        'https://html-link.example/lists/roll.opml',
+      );
+      expect(htmlPayload.discoveredFromUrl).toBe('https://html-link.example/');
+      expect(htmlPayload.summary.newCount).toBe(2);
+
+      // 2. RSS <source:blogroll> auto-discovery via fetchRemoteOpmlWithSource
+      const rssResolved = await fetchRemoteOpmlWithSource(
+        'https://rss-roll.example/feed.xml',
+      );
+      expect(rssResolved.resolvedUrl).toBe(
+        'https://rss-roll.example/blogroll.opml',
+      );
+      expect(rssResolved.discoveredFromUrl).toBe(
+        'https://rss-roll.example/feed.xml',
+      );
+      expect(rssResolved.xml).toContain('friend-one.example/rss.xml');
+
+      // 3. HTML fallback to /.well-known/recommendations.opml via /api/opml/import
+      const wellKnownImportRes = await opmlImportPost({
+        request: makeReq({
+          url: 'https://wellknown.example/about',
+          selectedFeedUrls: ['https://friend-one.example/rss.xml'],
+        }),
+        locals: { sessionId: 'session-1' },
+      } as never);
+      expect(wellKnownImportRes.status).toBe(200);
+      const wellKnownPayload = (await wellKnownImportRes.json()) as {
+        added: number;
+      };
+      expect(wellKnownPayload.added).toBe(1);
+
+      // 4. Private blogroll link target is rejected and never fetched
+      const privatePreviewRes = await opmlPreviewPost({
+        request: makeReq({ url: 'https://private-target.example/' }),
+        locals: { sessionId: 'session-1' },
+      } as never);
+      expect(privatePreviewRes.status).toBe(400);
+    } finally {
+      vi.stubGlobal('fetch', originalFetch);
+      dnsLookupSpy.mockRestore();
+    }
+  });
 });

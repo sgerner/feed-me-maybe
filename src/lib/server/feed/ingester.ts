@@ -24,6 +24,7 @@ import { getDb } from '#lib/server/db/index.ts';
 import {
   fetchFeed,
   getRawFetchedItemBodies,
+  normalizePublicBlogrollUrl,
   type FetchResult,
 } from '#lib/server/feed/fetcher.ts';
 import { applyFeedFilterRulesToArticles } from '#lib/server/feed/filter-rules.ts';
@@ -1446,6 +1447,10 @@ export function commitFetchedFeedResult(options: {
   const coercedDescription = coerceText(fetchResult.description) || undefined;
   const normalizedFeedLanguage = normalizeBcp47Tag(fetchResult.language);
   const supportsFeedLanguage = hasFeedColumn('language');
+  const validatedBlogrollUrl = normalizePublicBlogrollUrl(
+    fetchResult.blogrollUrl,
+  );
+  const supportsFeedBlogrollUrl = hasFeedColumn('blogroll_url');
 
   const metadataUpdates: string[] = [];
   const metadataValues: (string | number | null)[] = [];
@@ -1512,6 +1517,10 @@ export function commitFetchedFeedResult(options: {
   if (supportsFeedLanguage) {
     metadataUpdates.push('language = ?');
     metadataValues.push(normalizedFeedLanguage);
+  }
+  if (supportsFeedBlogrollUrl && validatedBlogrollUrl) {
+    metadataUpdates.push('blogroll_url = ?');
+    metadataValues.push(validatedBlogrollUrl);
   }
 
   metadataUpdates.push('etag = ?', 'last_modified_header = ?');

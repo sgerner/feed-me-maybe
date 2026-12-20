@@ -397,4 +397,42 @@ describe('createOpmlImportController', () => {
     expect(error).toBe('');
     expect(errorsOpen).toBe(false);
   });
+
+  it('launches remote blogroll preview via previewRemoteUrl with custom trigger and guards empty/busy calls', async () => {
+    const { controller, setBusyState } = setupController();
+    const blogrollTrigger = createMockElement('button');
+
+    expect(
+      await controller.previewRemoteUrl('   ', {
+        trigger: () => blogrollTrigger,
+      }),
+    ).toBe(false);
+    expect(feedsMocks.importOpmlUrlWithToasts).not.toHaveBeenCalled();
+
+    setBusyState(true);
+    expect(
+      await controller.previewRemoteUrl(
+        'https://author.example/blogroll.opml',
+        { trigger: () => blogrollTrigger },
+      ),
+    ).toBe(false);
+    expect(feedsMocks.importOpmlUrlWithToasts).not.toHaveBeenCalled();
+
+    setBusyState(false);
+    expect(
+      await controller.previewRemoteUrl(
+        '  https://author.example/blogroll.opml  ',
+        { trigger: () => blogrollTrigger },
+      ),
+    ).toBe(true);
+    expect(feedsMocks.importOpmlUrlWithToasts).toHaveBeenCalledTimes(1);
+    expect(feedsMocks.importOpmlUrlWithToasts.mock.calls[0]?.[0]).toBe(
+      'https://author.example/blogroll.opml',
+    );
+    const opts = feedsMocks.importOpmlUrlWithToasts.mock
+      .calls[0]?.[1] as OpmlToastImportOptions;
+    expect(typeof opts.trigger === 'function' ? opts.trigger() : null).toBe(
+      blogrollTrigger,
+    );
+  });
 });

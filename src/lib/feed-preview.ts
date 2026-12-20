@@ -13,6 +13,7 @@ export type FeedPreviewCandidate = {
   streamLabel?: string;
   description: string;
   siteUrl: string;
+  blogrollUrl?: string;
   format: FeedPreviewFormat;
   type: FeedPreviewFormat;
   mimeType?: string;
@@ -33,6 +34,7 @@ export type FeedPreviewCandidate = {
 export type FeedPreviewResponse = {
   requestedUrl: string;
   sourceType: 'reddit' | 'rss';
+  blogrollUrl?: string;
   candidates: FeedPreviewCandidate[];
 };
 

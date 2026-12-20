@@ -147,10 +147,21 @@
 
       {#if sourceLabel}
         <p
-          class="-mt-2 mb-3 truncate text-xs text-surface-300"
+          class="-mt-2 {preview.discoveredFromUrl &&
+          preview.discoveredFromUrl !== sourceLabel
+            ? 'mb-0.5'
+            : 'mb-3'} truncate text-xs text-surface-300"
           title={sourceLabel}
         >
           {sourceLabel}
+        </p>
+      {/if}
+      {#if preview.discoveredFromUrl && preview.discoveredFromUrl !== sourceLabel}
+        <p
+          class="mb-3 truncate text-[11px] text-surface-400"
+          title="Discovered from {preview.discoveredFromUrl}"
+        >
+          Discovered from {preview.discoveredFromUrl}
         </p>
       {/if}
 

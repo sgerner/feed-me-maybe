@@ -39,7 +39,10 @@ import {
   type CachedPreviewStream,
   type CandidateAuthContext,
 } from '#lib/server/feed-preview.ts';
-import type { FetchResult } from '#lib/server/feed/fetcher.ts';
+import {
+  normalizePublicBlogrollUrl,
+  type FetchResult,
+} from '#lib/server/feed/fetcher.ts';
 import { withFallbackIcon } from '#lib/server/feed/favicon.ts';
 import { coerceText } from '#lib/server/normalization.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
@@ -162,17 +165,19 @@ function persistFeedStream(input: {
   const encryptedCookie = stream.cookieHeader
     ? protectFeedSecret(stream.cookieHeader)
     : '';
+  const validatedBlogrollUrl =
+    normalizePublicBlogrollUrl(stream.fetchResult.blogrollUrl) ?? null;
 
   db.transaction(() => {
     db.prepare(
       `INSERT INTO feeds (
-        id, url, title, custom_title, description, site_url, icon_url,
+        id, url, title, custom_title, description, site_url, blogroll_url, icon_url,
         category, source_type, source_metadata, use_proxy, open_mode,
         fetch_full_text, css_selector, remove_selector, redirected_from_url, last_http_status,
         auth_username, auth_password, cookie_header, user_agent,
         etag, last_modified_header, last_fetch_status, last_fetch_at,
         poll_interval_mins, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'success', ?, NULL, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'success', ?, NULL, ?, ?)`,
     ).run(
       id,
       stream.normalizedUrl,
@@ -180,6 +185,7 @@ function persistFeedStream(input: {
       isCustomTitle ? 1 : 0,
       feedDescription,
       redactUrlCredentials(stream.fetchResult.link || ''),
+      validatedBlogrollUrl,
       redactUrlCredentials(stream.fetchResult.imageUrl || ''),
       category || '',
       stream.sourceType,
@@ -222,7 +228,7 @@ export const GET: RequestHandler = async ({ locals }) => {
   const db = getDb();
   const rows = db
     .prepare(
-      `SELECT f.id, f.url, f.title, f.description, f.site_url, f.category,
+      `SELECT f.id, f.url, f.title, f.description, f.site_url, f.blogroll_url, f.category,
               f.icon_url, f.enabled, f.hide_globally, f.use_proxy, f.fetch_full_text, f.css_selector, f.remove_selector,
               f.auth_username, f.user_agent, f.auth_password, f.cookie_header,
               f.error_count, f.poll_suspended_reason, f.last_http_status, f.redirected_from_url, f.last_fetch_status, f.last_fetch_at, f.last_error,

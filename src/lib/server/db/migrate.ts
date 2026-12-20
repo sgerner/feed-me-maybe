@@ -2390,6 +2390,13 @@ const migrations: Migration[] = [
     },
   },
   {
+    version: 238,
+    name: 'feed_blogroll_url',
+    apply: (db) => {
+      ensureColumn(db, 'feeds', 'blogroll_url', 'TEXT');
+    },
+  },
+  {
     version: 239,
     name: 'articles_canonical_url_index',
     apply: (db) => {
