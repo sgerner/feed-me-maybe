@@ -163,7 +163,7 @@ describe('createOpmlImportController', () => {
       getState,
       setRemoteUrlState,
       fileTriggerEl,
-      remoteSubmitEl,
+      remoteInputEl,
     } = setupController({ fallbackFocus: [() => fallbackEl] });
 
     const submitEvent = { preventDefault: vi.fn() } as unknown as SubmitEvent;
@@ -179,7 +179,7 @@ describe('createOpmlImportController', () => {
       .calls[0]?.[1] as OpmlToastImportOptions;
     expect(
       typeof options.trigger === 'function' ? options.trigger() : null,
-    ).toBe(remoteSubmitEl);
+    ).toBe(remoteInputEl);
     const fallbacks = options.fallbackFocus as Array<() => HTMLElement | null>;
     expect(fallbacks.map((fn) => fn())).toEqual([fileTriggerEl, fallbackEl]);
 
