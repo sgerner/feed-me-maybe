@@ -2842,34 +2842,28 @@ describe('positional unread selection and executeBatchReadTriage', () => {
     ) as { articleIds: string[]; action: string };
     expect(requestBody.articleIds).toEqual(['rep-1', 'sib-1']);
     expect(requestBody.action).toBe('read');
-    expect(mocks.applyMutationToCachedArticle).toHaveBeenCalledWith(
+    expect(mocks.applyMutationsToCachedArticles).toHaveBeenCalledWith(
       'user-1',
-      'rep-1',
-      'read',
-    );
-    expect(mocks.applyMutationToCachedArticle).toHaveBeenCalledWith(
-      'user-1',
-      'sib-1',
-      'read',
+      [
+        { articleId: 'rep-1', type: 'read' },
+        { articleId: 'sib-1', type: 'read' },
+      ],
     );
     expect(mocks.invalidate).toHaveBeenCalledWith('app:reader-counts');
 
     // Undo restores all cluster members in one operation and syncs cached articles.
-    mocks.applyMutationToCachedArticle.mockClear();
+    mocks.applyMutationsToCachedArticles.mockClear();
     const undoAction = mocks.addToast.mock.calls[0]?.[3] as {
       run: () => Promise<void>;
     };
     await undoAction.run();
     expect(onUndo).toHaveBeenCalledTimes(1);
-    expect(mocks.applyMutationToCachedArticle).toHaveBeenCalledWith(
+    expect(mocks.applyMutationsToCachedArticles).toHaveBeenCalledWith(
       'user-1',
-      'rep-1',
-      'unread',
-    );
-    expect(mocks.applyMutationToCachedArticle).toHaveBeenCalledWith(
-      'user-1',
-      'sib-1',
-      'unread',
+      [
+        { articleId: 'rep-1', type: 'unread' },
+        { articleId: 'sib-1', type: 'unread' },
+      ],
     );
 
     // Offline fallback queues mutations for every cluster member.
