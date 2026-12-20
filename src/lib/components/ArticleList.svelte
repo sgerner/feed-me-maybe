@@ -551,6 +551,15 @@
     return Boolean(getCachedOfflineGlobalSettings(offlineScope())?.hideOnOpen);
   }
 
+  function effectiveMarkReadOnScroll(): boolean {
+    if (typeof pageStore.data.globalSettings?.markReadOnScroll === 'boolean') {
+      return pageStore.data.globalSettings.markReadOnScroll;
+    }
+    return Boolean(
+      getCachedOfflineGlobalSettings(offlineScope())?.markReadOnScroll,
+    );
+  }
+
   const offlineRemovedArticles = new SvelteMap<
     string,
     { article: Article; index: number }
@@ -921,6 +930,7 @@
           openingArticle = null;
         }
         isRestoringScroll = false;
+        resetScrollDirectionBaseline();
         scheduleLiveArticleFetch(50);
       }
     }
@@ -960,6 +970,241 @@
   let scrollWriteTimeout: ReturnType<typeof setTimeout> | null = null;
   let suppressStorageWrites = false;
   let hydratedFromOfflineShelf = false;
+
+  const SCROLL_READ_DEBOUNCE_MS = 500;
+  const manuallyUnreadArticleIds = new SvelteSet<string>();
+  const pendingScrollReadIds = new SvelteSet<string>();
+  const scrollMarkedReadIds = new SvelteSet<string>();
+  let scrollReadDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastObservedScrollTop = 0;
+  let isScrollingDown = false;
+  let lastScrollReadRouteKey: string | null = null;
+
+  function isScrollReadProtectedView(): boolean {
+    return Boolean(
+      savedOnly || isHistoryView || isBoostReview || keepHiddenCards,
+    );
+  }
+
+  function resetScrollDirectionBaseline(): void {
+    lastObservedScrollTop = scrollContainerEl?.scrollTop ?? 0;
+    isScrollingDown = false;
+  }
+
+  function clearPendingScrollReadTimer(): void {
+    if (scrollReadDebounceTimer !== null) {
+      clearTimeout(scrollReadDebounceTimer);
+      scrollReadDebounceTimer = null;
+    }
+  }
+
+  function resetScrollReadSessionState(): void {
+    clearPendingScrollReadTimer();
+    pendingScrollReadIds.clear();
+    manuallyUnreadArticleIds.clear();
+    scrollMarkedReadIds.clear();
+    resetScrollDirectionBaseline();
+  }
+
+  function scheduleScrollReadFlush(): void {
+    clearPendingScrollReadTimer();
+    scrollReadDebounceTimer = setTimeout(() => {
+      scrollReadDebounceTimer = null;
+      void flushScrollReadQueue();
+    }, SCROLL_READ_DEBOUNCE_MS);
+  }
+
+  function queueArticleForScrollRead(articleId: string): void {
+    if (
+      liveUpdatesDisposed ||
+      !effectiveMarkReadOnScroll() ||
+      isRestoringScroll ||
+      isScrollReadProtectedView() ||
+      !isScrollingDown ||
+      manuallyUnreadArticleIds.has(articleId) ||
+      pendingArticleIds[articleId] ||
+      pendingScrollReadIds.has(articleId)
+    ) {
+      return;
+    }
+    const article = articles.find((item: Article) => item.id === articleId);
+    if (!article || article.read) return;
+    pendingScrollReadIds.add(articleId);
+    scheduleScrollReadFlush();
+  }
+
+  async function flushScrollReadQueue(): Promise<void> {
+    clearPendingScrollReadTimer();
+    const queuedIds = [...pendingScrollReadIds];
+    pendingScrollReadIds.clear();
+    isScrollingDown = false;
+    if (
+      liveUpdatesDisposed ||
+      queuedIds.length === 0 ||
+      !effectiveMarkReadOnScroll() ||
+      isRestoringScroll ||
+      isScrollReadProtectedView()
+    ) {
+      return;
+    }
+
+    const queuedSet = new SvelteSet<string>(queuedIds);
+    const targetIds: string[] = [];
+    const previousEntries: Array<{
+      article: Article;
+      nextArticle: Article;
+    }> = [];
+    const previousSnapshots = new SvelteMap<string, OfflineArticle>();
+    const updatedById = new SvelteMap<string, Article>();
+
+    for (const item of articles) {
+      if (
+        !queuedSet.has(item.id) ||
+        item.read ||
+        manuallyUnreadArticleIds.has(item.id) ||
+        pendingArticleIds[item.id]
+      ) {
+        continue;
+      }
+      const nextArticle = applyTriageActionToArticle(item, 'read');
+      targetIds.push(item.id);
+      previousEntries.push({ article: item, nextArticle });
+      previousSnapshots.set(item.id, toOfflineArticle(item));
+      updatedById.set(item.id, nextArticle);
+    }
+
+    if (targetIds.length === 0) return;
+
+    const targetIdSet = new SvelteSet<string>(targetIds);
+    const nextPending: Record<string, boolean> = { ...pendingArticleIds };
+    for (const id of targetIds) {
+      nextPending[id] = true;
+      scrollMarkedReadIds.add(id);
+    }
+    pendingArticleIds = nextPending;
+
+    // Keep scroll-marked cards mounted in place even in unread-only views so
+    // scroll position remains stable with zero viewport jumps.
+    skipEffectFocusCapture = true;
+    try {
+      articles = articles.map(
+        (item: Article) => updatedById.get(item.id) ?? item,
+      );
+    } finally {
+      skipEffectFocusCapture = false;
+    }
+
+    const restoreScrollReadEntries = async (
+      idsToRestore?: string[],
+      options?: { updateCache?: boolean; isUndo?: boolean },
+    ) => {
+      const filterSet = idsToRestore
+        ? new SvelteSet<string>(idsToRestore)
+        : null;
+      const entriesToRestore = filterSet
+        ? previousEntries.filter((entry) => filterSet.has(entry.article.id))
+        : previousEntries;
+      if (entriesToRestore.length === 0) return;
+
+      for (const entry of entriesToRestore) {
+        scrollMarkedReadIds.delete(entry.article.id);
+        if (options?.isUndo) {
+          manuallyUnreadArticleIds.add(entry.article.id);
+        }
+      }
+
+      if (options?.updateCache) {
+        void cacheArticles(
+          offlineScope(),
+          entriesToRestore.map((entry) => toOfflineArticle(entry.article)),
+        ).catch(() => undefined);
+      }
+      if (liveUpdatesDisposed) return;
+
+      const restoredById = new SvelteMap<string, Article>(
+        entriesToRestore.map((entry) => [entry.article.id, entry.article]),
+      );
+      skipEffectFocusCapture = true;
+      try {
+        articles = articles.map(
+          (item: Article) => restoredById.get(item.id) ?? item,
+        );
+      } finally {
+        skipEffectFocusCapture = false;
+      }
+    };
+
+    const reconcileScrollReadAfterStates = (
+      afterByArticleId: Awaited<
+        ReturnType<typeof executeBatchReadTriage>
+      >['afterByArticleId'],
+    ) => {
+      if (Object.keys(afterByArticleId).length === 0) return;
+      articles = articles.map((item: Article) => {
+        const after = afterByArticleId[item.id];
+        if (!after) return item;
+        return {
+          ...item,
+          read: after.read,
+          saved: after.saved,
+          hidden: after.hidden,
+          thumbs_up: after.thumbsUp,
+          thumbs_down: after.thumbsDown,
+          ...(item.rejected !== undefined
+            ? { rejected: after.thumbsDown }
+            : {}),
+          ...(after.boosted !== undefined ? { boosted: after.boosted } : {}),
+          ...(!after.hidden ? { hide_on_open: false, hide_reason: null } : {}),
+        };
+      });
+    };
+
+    try {
+      const result = await executeBatchReadTriage({
+        articleIds: targetIds,
+        scope: offlineScope(),
+        previousSnapshots,
+        onUndo: async (restoredIds) => {
+          await restoreScrollReadEntries(restoredIds, {
+            updateCache: true,
+            isUndo: true,
+          });
+        },
+      });
+      reconcileScrollReadAfterStates(result.afterByArticleId);
+    } catch (err) {
+      const committedSet =
+        err instanceof BatchReadTriageError &&
+        err.committedArticleIds.length > 0
+          ? new SvelteSet<string>(err.committedArticleIds)
+          : null;
+      const rollbackIds = committedSet
+        ? targetIds.filter((id) => !committedSet.has(id))
+        : targetIds;
+      await restoreScrollReadEntries(rollbackIds, {
+        updateCache: false,
+        isUndo: false,
+      });
+      if (err instanceof BatchReadTriageError && committedSet) {
+        reconcileScrollReadAfterStates(err.afterByArticleId);
+      }
+      if (
+        !isUnauthorizedError(err) &&
+        !(err instanceof BatchReadTriageError && err.toastShown)
+      ) {
+        console.error('Scroll mark as read failed', err);
+        addToast(resolveTriageErrorToastMessage(err, 'Action failed'), 'error');
+      }
+    } finally {
+      const remainingPending: Record<string, boolean> = {};
+      for (const [id, value] of Object.entries(pendingArticleIds)) {
+        if (!targetIdSet.has(id)) {
+          remainingPending[id] = value;
+        }
+      }
+      pendingArticleIds = remainingPending;
+    }
+  }
 
   function rememberVisibleArticle(articleId: string): void {
     const now = Date.now();
@@ -1008,6 +1253,13 @@
               rememberVisibleArticle(visibleId);
             } else {
               currentlyVisibleArticleIds.delete(visibleId);
+              const rootTop =
+                entry.rootBounds?.top ??
+                scrollContainerEl?.getBoundingClientRect().top ??
+                0;
+              if (entry.boundingClientRect.bottom < rootTop) {
+                queueArticleForScrollRead(visibleId);
+              }
             }
           }
         },
@@ -1311,11 +1563,23 @@
     resumingScrollRestore = false;
     partialRestoreFallbackIds.clear();
     offlineRemovedArticles.clear();
+    resetScrollReadSessionState();
     mountedAtWatermark = Date.now();
     if (snapshotAt !== lastSnapshotAt) {
       liveOnlyArticleIds.clear();
       lastSnapshotAt = snapshotAt;
     }
+  });
+
+  $effect(() => {
+    const routeKey = `${pageStore.url.pathname}${pageStore.url.search}`;
+    if (
+      lastScrollReadRouteKey !== null &&
+      routeKey !== lastScrollReadRouteKey
+    ) {
+      resetScrollReadSessionState();
+    }
+    lastScrollReadRouteKey = routeKey;
   });
 
   type PendingMovedCardFocus = {
@@ -1586,6 +1850,15 @@
       ) {
         return;
       }
+    }
+
+    if (type === 'unread') {
+      manuallyUnreadArticleIds.add(articleId);
+      pendingScrollReadIds.delete(articleId);
+      scrollMarkedReadIds.delete(articleId);
+    } else if (type === 'read') {
+      pendingScrollReadIds.delete(articleId);
+      manuallyUnreadArticleIds.delete(articleId);
     }
 
     pendingArticleIds = { ...pendingArticleIds, [articleId]: true };
@@ -3284,6 +3557,7 @@
             scrollContainerEl.scrollTop =
               previousScrollTop +
               (scrollContainerEl.scrollHeight - previousScrollHeight);
+            resetScrollDirectionBaseline();
           }
         } else if (merged.updatedIds.length > 0) {
           articles = merged.articles;
@@ -3428,6 +3702,7 @@
       scrollContainerEl.scrollTop !== preservedScrollTop
     ) {
       scrollContainerEl.scrollTop = preservedScrollTop;
+      resetScrollDirectionBaseline();
     }
   }
 
@@ -3721,6 +3996,7 @@
       loadingMore = false;
       resumingScrollRestore = false;
       isRestoringScroll = false;
+      resetScrollDirectionBaseline();
       if (!pendingRestoreState && !loadMoreError) {
         maybeLoadMore();
       }
@@ -3906,19 +4182,29 @@
           : {}),
       };
 
-      const shouldRemoveUpdated = matchesArticleFilter
-        ? !matchesArticleFilter(merged)
-        : shouldRemoveOfflineUpdatedArticle(updated, {
-            unreadOnly: effectiveOfflineUnreadOnly,
-            savedOnly,
-            historyOnly: isHistoryView,
-            feedbackMode,
-            allowHidden: allowHiddenInStream,
-            removeOnUnsave: Boolean(savedOnly || removeOnUnsave),
-            removeOnRestore,
-            keepHiddenCards,
-            wasHiddenOrRejected,
-          });
+      const preserveScrollMarkedCard =
+        scrollMarkedReadIds.has(updated.id) &&
+        merged.read &&
+        !merged.hidden &&
+        !merged.rejected &&
+        !merged.thumbs_down &&
+        !(Boolean(savedOnly || removeOnUnsave) && !merged.saved);
+
+      const shouldRemoveUpdated = preserveScrollMarkedCard
+        ? false
+        : matchesArticleFilter
+          ? !matchesArticleFilter(merged)
+          : shouldRemoveOfflineUpdatedArticle(updated, {
+              unreadOnly: effectiveOfflineUnreadOnly,
+              savedOnly,
+              historyOnly: isHistoryView,
+              feedbackMode,
+              allowHidden: allowHiddenInStream,
+              removeOnUnsave: Boolean(savedOnly || removeOnUnsave),
+              removeOnRestore,
+              keepHiddenCards,
+              wasHiddenOrRejected,
+            });
 
       if (shouldRemoveUpdated) {
         if (existingIndex >= 0) {
@@ -4105,7 +4391,21 @@
       lastOverflowFocusGuardAt = null;
     };
     const onScroll = () => {
-      if (isRestoringScroll) return;
+      if (isRestoringScroll) {
+        resetScrollDirectionBaseline();
+        return;
+      }
+      const currentScrollTop = scrollContainerEl?.scrollTop ?? 0;
+      const scrollDelta = currentScrollTop - lastObservedScrollTop;
+      lastObservedScrollTop = currentScrollTop;
+      if (scrollDelta > 0) {
+        isScrollingDown = true;
+      } else if (scrollDelta < 0) {
+        isScrollingDown = false;
+      }
+      if (scrollDelta !== 0 && pendingScrollReadIds.size > 0) {
+        scheduleScrollReadFlush();
+      }
       const isStalePreTapScroll =
         lastMenuPointerDownScrollTop !== null &&
         performance.now() - lastMenuPointerDownAt < 500 &&
@@ -4143,6 +4443,7 @@
     );
 
     if (scrollContainerEl) {
+      resetScrollDirectionBaseline();
       scrollContainerEl.addEventListener('wheel', onManualScrollIntent, {
         passive: true,
       });
@@ -4260,6 +4561,7 @@
         }
       } finally {
         isRestoringScroll = false;
+        resetScrollDirectionBaseline();
         if (!pendingRestoreState) {
           maybeLoadMore();
         }
@@ -4339,6 +4641,7 @@
       articleVisibilityObserver = null;
       recentVisibleArticles = [];
       currentlyVisibleArticleIds.clear();
+      resetScrollReadSessionState();
     };
   });
 

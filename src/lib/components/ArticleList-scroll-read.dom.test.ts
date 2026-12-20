@@ -1,0 +1,708 @@
+import { flushSync, mount, tick, unmount } from 'svelte';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { getToasts, removeToast } from '#lib/stores/toast.svelte.ts';
+import { setupDomTestEnv, type DomTestEnv } from '#lib/test-utils/dom.ts';
+import {
+  SHORTCUT_SHELL_CONTEXT_KEY,
+  type ShortcutKeyEvent,
+  type ShortcutShellContext,
+  type ShortcutViewRegistration,
+} from '#lib/utils/keyboard-shortcuts.ts';
+
+const navMocks = vi.hoisted(() => ({
+  goto: vi.fn(async () => undefined),
+  invalidate: vi.fn(async () => undefined),
+  refreshAll: vi.fn(async () => undefined),
+}));
+
+const csrfMocks = vi.hoisted(() => ({
+  fetchWithCsrf: vi.fn(),
+}));
+
+const offlineMocks = vi.hoisted(() => ({
+  applyMutationToCachedArticle: vi.fn(async () => undefined),
+  cacheArticles: vi.fn(async () => undefined),
+  clearSupersededOfflineMutations: vi.fn(async () => undefined),
+  enqueueOfflineMutation: vi.fn(async () => ({})),
+  getCachedArticles: vi.fn(async () => []),
+  getCachedHistoryArticles: vi.fn(async () => []),
+  getCachedOfflineGlobalSettings: vi.fn<
+    () => { markReadOnScroll?: boolean; hideOnOpen?: boolean } | undefined
+  >(() => undefined),
+  hasSyntheticOfflineFallback: vi.fn(() => false),
+  matchesOfflineVisibility: vi.fn(() => true),
+  OFFLINE_PRIVATE_DATA_CLEARED_EVENT: 'feed-me-maybe:private-data-cleared',
+  reconcileArticlesWithOfflineState: vi.fn(
+    async (_scope: string, items: unknown[]) => items,
+  ),
+}));
+
+const pageState = vi.hoisted(() => ({
+  page: {
+    url: new URL('http://localhost/'),
+    data: {
+      sessionId: 'sess-1',
+      userId: 'admin',
+      feeds: [],
+      totalFeeds: 1,
+      pausedFeeds: 0,
+      globalSettings: {
+        articleOpenMode: 'app',
+        hideOnOpen: false,
+        markReadOnScroll: false,
+      },
+    } as Record<string, unknown>,
+  },
+}));
+
+vi.mock('$app/navigation', () => navMocks);
+vi.mock('$app/state', () => pageState);
+vi.mock('#lib/client/csrf.ts', () => ({
+  fetchWithCsrf: csrfMocks.fetchWithCsrf,
+}));
+vi.mock('#lib/offline/index.ts', () => offlineMocks);
+
+import ArticleList from './ArticleList.svelte';
+
+function createStorageMock(): Storage {
+  const store = new Map<string, string>();
+  return {
+    get length() {
+      return store.size;
+    },
+    clear() {
+      store.clear();
+    },
+    getItem(key: string) {
+      return store.get(key) ?? null;
+    },
+    key(index: number) {
+      return [...store.keys()][index] ?? null;
+    },
+    removeItem(key: string) {
+      store.delete(key);
+    },
+    setItem(key: string, value: string) {
+      store.set(key, String(value));
+    },
+  };
+}
+
+function makeArticles(count: number, overrides: Record<string, unknown> = {}) {
+  return Array.from({ length: count }, (_, idx) => {
+    const n = idx + 1;
+    return {
+      id: `art-${n}`,
+      url: `https://example.com/story-${n}`,
+      title: `Story ${n}`,
+      summary: `<p>Summary ${n}</p>`,
+      feed_title: 'Systems Daily',
+      read: false,
+      saved: false,
+      hidden: false,
+      ...overrides,
+    };
+  });
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+interface MockObserverRecord {
+  callback: IntersectionObserverCallback;
+  options?: IntersectionObserverInit;
+  observed: Set<Element>;
+}
+
+function installMockIntersectionObserver(env: DomTestEnv) {
+  const observers: MockObserverRecord[] = [];
+  class MockIntersectionObserver implements IntersectionObserver {
+    readonly root: Element | Document | null;
+    readonly rootMargin: string;
+    readonly scrollMargin: string;
+    readonly thresholds: ReadonlyArray<number>;
+    private readonly record: MockObserverRecord;
+
+    constructor(
+      callback: IntersectionObserverCallback,
+      options?: IntersectionObserverInit,
+    ) {
+      this.root = options?.root ?? null;
+      this.rootMargin = options?.rootMargin ?? '0px';
+      this.scrollMargin = '0px';
+      this.thresholds = Array.isArray(options?.threshold)
+        ? options.threshold
+        : [options?.threshold ?? 0];
+      this.record = { callback, options, observed: new Set() };
+      observers.push(this.record);
+    }
+
+    observe(target: Element) {
+      this.record.observed.add(target);
+    }
+
+    unobserve(target: Element) {
+      this.record.observed.delete(target);
+    }
+
+    disconnect() {
+      this.record.observed.clear();
+    }
+
+    takeRecords(): IntersectionObserverEntry[] {
+      return [];
+    }
+  }
+
+  vi.stubGlobal('IntersectionObserver', MockIntersectionObserver);
+  Object.defineProperty(env.window, 'IntersectionObserver', {
+    configurable: true,
+    value: MockIntersectionObserver,
+  });
+
+  function findArticleObserver(): MockObserverRecord {
+    const match = observers.find((obs) =>
+      [...obs.observed].some((el) => el.tagName === 'ARTICLE'),
+    );
+    if (!match) {
+      throw new Error('Article visibility IntersectionObserver not found');
+    }
+    return match;
+  }
+
+  function triggerExit(
+    articleEl: Element,
+    {
+      bottom,
+      rootTop = 0,
+      isIntersecting = false,
+    }: { bottom: number; rootTop?: number; isIntersecting?: boolean },
+  ) {
+    const obs = findArticleObserver();
+    const entry = {
+      target: articleEl,
+      isIntersecting,
+      intersectionRatio: isIntersecting ? 0.5 : 0,
+      boundingClientRect: {
+        top: bottom - 200,
+        bottom,
+        left: 0,
+        right: 600,
+        width: 600,
+        height: 200,
+        x: 0,
+        y: bottom - 200,
+        toJSON: () => ({}),
+      },
+      rootBounds: {
+        top: rootTop,
+        bottom: rootTop + 800,
+        left: 0,
+        right: 600,
+        width: 600,
+        height: 800,
+        x: 0,
+        y: rootTop,
+        toJSON: () => ({}),
+      },
+      intersectionRect: {
+        top: 0,
+        bottom: 0,
+        left: 0,
+        right: 0,
+        width: 0,
+        height: 0,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      },
+      time: Date.now(),
+    } as IntersectionObserverEntry;
+    obs.callback([entry], {} as IntersectionObserver);
+  }
+
+  return { observers, findArticleObserver, triggerExit };
+}
+
+function getArticleStateBatchCalls() {
+  return csrfMocks.fetchWithCsrf.mock.calls.filter(
+    ([url]) => url === '/api/article-state',
+  );
+}
+
+describe('ArticleList opt-in mark-as-read on scroll', () => {
+  let domEnv: DomTestEnv;
+  let mainEl: HTMLElement;
+  let mounted: Record<string, unknown> | null = null;
+  let ioControl: ReturnType<typeof installMockIntersectionObserver>;
+  let shortcutRegistration: ShortcutViewRegistration | null = null;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.clearAllMocks();
+    shortcutRegistration = null;
+    for (const toast of [...getToasts()]) {
+      removeToast(toast.id);
+    }
+
+    domEnv = setupDomTestEnv();
+    const storage = createStorageMock();
+    vi.stubGlobal('sessionStorage', storage);
+    Object.defineProperty(domEnv.window, 'sessionStorage', {
+      configurable: true,
+      value: storage,
+    });
+
+    mainEl = domEnv.document.createElement('main');
+    mainEl.scrollTop = 0;
+    domEnv.document.body.innerHTML = '';
+    domEnv.document.body.appendChild(mainEl);
+    const container = domEnv.document.createElement('div');
+    mainEl.appendChild(container);
+    domEnv.container = container;
+
+    ioControl = installMockIntersectionObserver(domEnv);
+
+    pageState.page.url = new URL('http://localhost/');
+    pageState.page.data = {
+      sessionId: 'sess-1',
+      userId: 'admin',
+      feeds: [],
+      totalFeeds: 1,
+      pausedFeeds: 0,
+      globalSettings: {
+        articleOpenMode: 'app',
+        hideOnOpen: false,
+        markReadOnScroll: false,
+      },
+    };
+    offlineMocks.getCachedOfflineGlobalSettings.mockReturnValue(undefined);
+
+    csrfMocks.fetchWithCsrf.mockImplementation(
+      async (url: string, init?: RequestInit) => {
+        if (url === '/api/article-state') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as {
+            action?: string;
+            articleIds?: string[];
+            articleId?: string;
+          };
+          const ids =
+            body.articleIds ?? (body.articleId ? [body.articleId] : []);
+          const isRead = body.action === 'read';
+          const changes = ids.map((id) => ({
+            articleId: id,
+            changed: true,
+            after: {
+              read: isRead,
+              saved: false,
+              hidden: false,
+              thumbsUp: false,
+              thumbsDown: false,
+            },
+          }));
+          return jsonResponse({
+            success: true,
+            operationId: `op-${ids.join(',')}`,
+            changes,
+          });
+        }
+        if (url === '/api/article-state/undo') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as {
+            operationId?: string;
+          };
+          const restoredArticleIds = body.operationId?.startsWith('op-')
+            ? body.operationId.slice(3).split(',').filter(Boolean)
+            : [];
+          return jsonResponse({ success: true, restoredArticleIds });
+        }
+        return jsonResponse({ success: true });
+      },
+    );
+  });
+
+  afterEach(async () => {
+    if (mounted) {
+      await unmount(mounted);
+      mounted = null;
+    }
+    for (const toast of [...getToasts()]) {
+      removeToast(toast.id);
+    }
+    vi.useRealTimers();
+    domEnv.cleanup();
+  });
+
+  function createShortcutContext(): Map<string, ShortcutShellContext> {
+    const ctx = new Map<string, ShortcutShellContext>();
+    ctx.set(SHORTCUT_SHELL_CONTEXT_KEY, {
+      registerViewHandler(reg: ShortcutViewRegistration) {
+        shortcutRegistration = reg;
+        return () => {
+          if (shortcutRegistration === reg) {
+            shortcutRegistration = null;
+          }
+        };
+      },
+    } as ShortcutShellContext);
+    return ctx;
+  }
+
+  function scrollMainTo(scrollTop: number) {
+    mainEl.scrollTop = scrollTop;
+    mainEl.dispatchEvent(new domEnv.window.Event('scroll'));
+  }
+
+  it('triggers zero batch read calls when markReadOnScroll is off (default)', async () => {
+    mounted = mount(ArticleList, {
+      target: domEnv.container,
+      props: {
+        articles: makeArticles(4),
+      },
+    });
+    flushSync();
+    await tick();
+
+    scrollMainTo(320);
+    const card1 = domEnv.container.querySelector('#article-art-1')!;
+    const card2 = domEnv.container.querySelector('#article-art-2')!;
+    ioControl.triggerExit(card1, { bottom: -40, rootTop: 0 });
+    ioControl.triggerExit(card2, { bottom: -10, rootTop: 0 });
+
+    await vi.advanceTimersByTimeAsync(700);
+    expect(getArticleStateBatchCalls()).toHaveLength(0);
+  });
+
+  it('marks only top-exited unread cards in a debounced batch during downward scroll and supports atomic Undo', async () => {
+    (
+      pageState.page.data.globalSettings as Record<string, unknown>
+    ).markReadOnScroll = true;
+
+    const initialArticles = makeArticles(4);
+    initialArticles[2]!.read = true; // already read
+
+    mounted = mount(ArticleList, {
+      target: domEnv.container,
+      props: {
+        articles: initialArticles,
+      },
+    });
+    flushSync();
+    await tick();
+
+    // Downward scroll past art-1, art-2 (unread), art-3 (already read), and art-4 exiting bottom
+    scrollMainTo(450);
+    ioControl.triggerExit(domEnv.container.querySelector('#article-art-1')!, {
+      bottom: -80,
+      rootTop: 0,
+    });
+    ioControl.triggerExit(domEnv.container.querySelector('#article-art-2')!, {
+      bottom: -5,
+      rootTop: 0,
+    });
+    ioControl.triggerExit(domEnv.container.querySelector('#article-art-3')!, {
+      bottom: -2,
+      rootTop: 0,
+    });
+    ioControl.triggerExit(domEnv.container.querySelector('#article-art-4')!, {
+      bottom: 920,
+      rootTop: 0,
+    });
+
+    // Not flushed before debounce window settles
+    await vi.advanceTimersByTimeAsync(300);
+    expect(getArticleStateBatchCalls()).toHaveLength(0);
+
+    // Flushed after 500ms debounce
+    await vi.advanceTimersByTimeAsync(250);
+    const batchCalls = getArticleStateBatchCalls();
+    expect(batchCalls).toHaveLength(1);
+    const payload = JSON.parse(String(batchCalls[0]![1]?.body ?? '{}')) as {
+      action: string;
+      articleIds: string[];
+    };
+    expect(payload.action).toBe('read');
+    expect(payload.articleIds).toEqual(['art-1', 'art-2']);
+
+    flushSync();
+    await tick();
+
+    // Undo toast surfaced and restores both articles in batch
+    const undoToast = getToasts().find((t) => Boolean(t.action));
+    expect(undoToast).toBeDefined();
+    expect(undoToast?.message).toBe('Marked 2 articles as read');
+    await undoToast?.action?.run();
+    flushSync();
+    await tick();
+
+    const card1ReadBadge = domEnv.container
+      .querySelector('#article-art-1')
+      ?.textContent?.includes('Read');
+    const card2ReadBadge = domEnv.container
+      .querySelector('#article-art-2')
+      ?.textContent?.includes('Read');
+    expect(card1ReadBadge).toBe(false);
+    expect(card2ReadBadge).toBe(false);
+  });
+
+  it('falls back to cached offline globalSettings when pageStore.data.globalSettings is absent', async () => {
+    pageState.page.data = {
+      sessionId: 'sess-1',
+      userId: 'admin',
+      feeds: [],
+      totalFeeds: 1,
+      pausedFeeds: 0,
+    };
+    offlineMocks.getCachedOfflineGlobalSettings.mockReturnValue({
+      markReadOnScroll: true,
+      hideOnOpen: false,
+    });
+
+    mounted = mount(ArticleList, {
+      target: domEnv.container,
+      props: {
+        articles: makeArticles(2),
+      },
+    });
+    flushSync();
+    await tick();
+
+    scrollMainTo(280);
+    ioControl.triggerExit(domEnv.container.querySelector('#article-art-1')!, {
+      bottom: -30,
+      rootTop: 0,
+    });
+    await vi.advanceTimersByTimeAsync(550);
+
+    expect(getArticleStateBatchCalls()).toHaveLength(1);
+  });
+
+  it('ignores upward scrolling and never queues scroll-read mutations', async () => {
+    (
+      pageState.page.data.globalSettings as Record<string, unknown>
+    ).markReadOnScroll = true;
+
+    mainEl.scrollTop = 600;
+    mounted = mount(ArticleList, {
+      target: domEnv.container,
+      props: {
+        articles: makeArticles(3),
+      },
+    });
+    flushSync();
+    await tick();
+
+    // Scroll upward
+    scrollMainTo(300);
+    ioControl.triggerExit(domEnv.container.querySelector('#article-art-1')!, {
+      bottom: -20,
+      rootTop: 0,
+    });
+
+    await vi.advanceTimersByTimeAsync(700);
+    expect(getArticleStateBatchCalls()).toHaveLength(0);
+  });
+
+  it('never queues scroll-read during back-navigation scroll restoration', async () => {
+    (
+      pageState.page.data.globalSettings as Record<string, unknown>
+    ).markReadOnScroll = true;
+
+    // Seed a scroll restore snapshot so onMount enters isRestoringScroll
+    sessionStorage.setItem(
+      'feed-me-maybe:scroll-restore:/',
+      JSON.stringify({
+        scrollTop: 500,
+        page: 1,
+        targetArticleId: 'art-3',
+        savedAt: Date.now(),
+      }),
+    );
+
+    mounted = mount(ArticleList, {
+      target: domEnv.container,
+      props: {
+        articles: makeArticles(4),
+      },
+    });
+    flushSync();
+
+    // Fire top-edge exit during restoration
+    ioControl.triggerExit(domEnv.container.querySelector('#article-art-1')!, {
+      bottom: -60,
+      rootTop: 0,
+    });
+
+    await vi.advanceTimersByTimeAsync(700);
+    expect(getArticleStateBatchCalls()).toHaveLength(0);
+  });
+
+  it.each([
+    ['savedOnly', { savedOnly: true }],
+    ['historyOnly', { historyOnly: true }],
+    ['isBoostReview', { feedbackMode: 'boost' as const }],
+    ['keepHiddenCards', { keepHiddenCards: true }],
+  ])(
+    'never queues scroll-read in protected view: %s',
+    async (_label, extraProps) => {
+      (
+        pageState.page.data.globalSettings as Record<string, unknown>
+      ).markReadOnScroll = true;
+
+      mounted = mount(ArticleList, {
+        target: domEnv.container,
+        props: {
+          articles: makeArticles(3),
+          ...extraProps,
+        },
+      });
+      flushSync();
+      await tick();
+
+      scrollMainTo(300);
+      ioControl.triggerExit(domEnv.container.querySelector('#article-art-1')!, {
+        bottom: -50,
+        rootTop: 0,
+      });
+
+      await vi.advanceTimersByTimeAsync(700);
+      expect(getArticleStateBatchCalls()).toHaveLength(0);
+    },
+  );
+
+  it('pins manually unread articles (via m shortcut and card menu) for the session', async () => {
+    (
+      pageState.page.data.globalSettings as Record<string, unknown>
+    ).markReadOnScroll = true;
+
+    const initialArticles = makeArticles(3);
+    initialArticles[0]!.read = true;
+    initialArticles[1]!.read = true;
+
+    mounted = mount(ArticleList, {
+      target: domEnv.container,
+      context: createShortcutContext(),
+      props: {
+        articles: initialArticles,
+      },
+    });
+    flushSync();
+    await tick();
+
+    // 1. Mark art-1 unread via 'm' keyboard shortcut
+    const card1 =
+      domEnv.container.querySelector<HTMLElement>('#article-art-1')!;
+    card1.dispatchEvent(new domEnv.window.Event('focusin', { bubbles: true }));
+    flushSync();
+    shortcutRegistration?.onShortcut?.({
+      key: 'm',
+      preventDefault: vi.fn(),
+    } as unknown as ShortcutKeyEvent);
+    await tick();
+
+    // 2. Mark art-2 unread via card overflow button
+    const unreadBtn2 = domEnv.container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Mark as unread Story 2"]',
+    );
+    expect(unreadBtn2).not.toBeNull();
+    unreadBtn2!.click();
+    await tick();
+
+    csrfMocks.fetchWithCsrf.mockClear();
+
+    // Scroll down past art-1, art-2, and art-3: only art-3 should be queued
+    scrollMainTo(600);
+    ioControl.triggerExit(card1, { bottom: -100, rootTop: 0 });
+    ioControl.triggerExit(domEnv.container.querySelector('#article-art-2')!, {
+      bottom: -60,
+      rootTop: 0,
+    });
+    ioControl.triggerExit(domEnv.container.querySelector('#article-art-3')!, {
+      bottom: -20,
+      rootTop: 0,
+    });
+
+    await vi.advanceTimersByTimeAsync(550);
+    const batchCalls = getArticleStateBatchCalls();
+    expect(batchCalls).toHaveLength(1);
+    const payload = JSON.parse(String(batchCalls[0]![1]?.body ?? '{}')) as {
+      articleIds: string[];
+    };
+    expect(payload.articleIds).toEqual(['art-3']);
+  });
+
+  it('keeps scroll-marked cards mounted in place with read styling in unread-only views with zero scroll jumps', async () => {
+    (
+      pageState.page.data.globalSettings as Record<string, unknown>
+    ).markReadOnScroll = true;
+
+    mounted = mount(ArticleList, {
+      target: domEnv.container,
+      props: {
+        articles: makeArticles(4),
+        unreadOnly: true,
+      },
+    });
+    flushSync();
+    await tick();
+
+    scrollMainTo(420);
+    ioControl.triggerExit(domEnv.container.querySelector('#article-art-1')!, {
+      bottom: -50,
+      rootTop: 0,
+    });
+    ioControl.triggerExit(domEnv.container.querySelector('#article-art-2')!, {
+      bottom: -10,
+      rootTop: 0,
+    });
+
+    await vi.advanceTimersByTimeAsync(550);
+    flushSync();
+    await tick();
+
+    // All 4 cards remain mounted in place (no removal in unread-only view)
+    expect(domEnv.container.querySelectorAll('article')).toHaveLength(4);
+    expect(mainEl.scrollTop).toBe(420);
+
+    // Scroll-marked cards display read styling in place
+    expect(
+      domEnv.container.querySelector('#article-art-1')?.textContent,
+    ).toContain('Read');
+    expect(
+      domEnv.container.querySelector('#article-art-2')?.textContent,
+    ).toContain('Read');
+    expect(
+      domEnv.container.querySelector('#article-art-3')?.textContent,
+    ).not.toContain('Read');
+  });
+
+  it('cancels pending scroll-read debounce timer cleanly on unmount', async () => {
+    (
+      pageState.page.data.globalSettings as Record<string, unknown>
+    ).markReadOnScroll = true;
+
+    mounted = mount(ArticleList, {
+      target: domEnv.container,
+      props: {
+        articles: makeArticles(3),
+      },
+    });
+    flushSync();
+    await tick();
+
+    scrollMainTo(300);
+    ioControl.triggerExit(domEnv.container.querySelector('#article-art-1')!, {
+      bottom: -40,
+      rootTop: 0,
+    });
+
+    await unmount(mounted);
+    mounted = null;
+
+    await vi.advanceTimersByTimeAsync(700);
+    expect(getArticleStateBatchCalls()).toHaveLength(0);
+  });
+});

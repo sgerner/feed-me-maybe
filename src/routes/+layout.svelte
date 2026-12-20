@@ -282,8 +282,11 @@
       proxyAvailable?: LayoutProps['data']['proxyAvailable'];
       globalSettings?: Omit<
         NonNullable<LayoutProps['data']['globalSettings']>,
-        'defaultArticleSort' | 'defaultFeedFilter'
+        'defaultArticleSort' | 'defaultFeedFilter' | 'markReadOnScroll'
       > & {
+        markReadOnScroll?: NonNullable<
+          LayoutProps['data']['globalSettings']
+        >['markReadOnScroll'];
         defaultArticleSort?: NonNullable<
           LayoutProps['data']['globalSettings']
         >['defaultArticleSort'];
@@ -1534,6 +1537,7 @@
           | {
               sort?: 'ranked' | 'newest' | 'oldest';
               feedFilter?: 'all' | 'unread';
+              markReadOnScroll?: boolean;
             }
           | undefined
         >
@@ -1550,11 +1554,18 @@
       if (detail?.feedFilter === 'all' || detail?.feedFilter === 'unread') {
         optimisticDefaultFeedFilter = detail.feedFilter;
       }
-      if (detail?.sort || detail?.feedFilter) {
+      if (
+        detail?.sort ||
+        detail?.feedFilter ||
+        typeof detail?.markReadOnScroll === 'boolean'
+      ) {
         void persistOfflineGlobalSettings(userId, {
           ...(detail.sort ? { defaultArticleSort: detail.sort } : {}),
           ...(detail.feedFilter
             ? { defaultFeedFilter: detail.feedFilter }
+            : {}),
+          ...(typeof detail.markReadOnScroll === 'boolean'
+            ? { markReadOnScroll: detail.markReadOnScroll }
             : {}),
         }).catch(() => undefined);
       }
@@ -2983,6 +2994,7 @@
     void persistOfflineGlobalSettings(userId, {
       articleOpenMode: data.globalSettings.articleOpenMode || 'app',
       hideOnOpen: Boolean(data.globalSettings.hideOnOpen),
+      markReadOnScroll: Boolean(data.globalSettings.markReadOnScroll),
       defaultArticleSort,
       defaultFeedFilter,
     }).catch(() => undefined);

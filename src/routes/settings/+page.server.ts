@@ -21,12 +21,16 @@ export const load: PageServerLoad = async ({ locals }) => {
   const hideOnOpen = db
     .prepare("SELECT value FROM app_settings WHERE key = 'hide_on_open'")
     .get() as { value: string } | undefined;
+  const markReadOnScroll = db
+    .prepare("SELECT value FROM app_settings WHERE key = 'mark_read_on_scroll'")
+    .get() as { value: string } | undefined;
   const streamDefaults = getGlobalStreamDefaults(db);
 
   return {
     pollInterval: parseInt(pollInterval?.value || '15', 10),
     articleOpenMode: openMode?.value || 'app',
     hideOnOpen: hideOnOpen?.value === 'true',
+    markReadOnScroll: markReadOnScroll?.value === 'true',
     defaultArticleSort: streamDefaults.defaultArticleSort,
     defaultFeedFilter: streamDefaults.defaultFeedFilter,
     rankingProvider: getRankingProvider(),
@@ -72,6 +76,7 @@ export const actions: Actions = {
     const data = await request.formData();
     const openMode = data.get('openMode');
     const hideOnOpen = data.get('hideOnOpen') === 'on';
+    const markReadOnScroll = data.get('markReadOnScroll') === 'on';
     const defaultArticleSort = data.get('defaultArticleSort');
     const defaultFeedFilter = data.get('defaultFeedFilter');
 
@@ -115,6 +120,11 @@ export const actions: Actions = {
     db.transaction(() => {
       upsertSetting.run('article_open_mode', String(openMode), now);
       upsertSetting.run('hide_on_open', hideOnOpen ? 'true' : 'false', now);
+      upsertSetting.run(
+        'mark_read_on_scroll',
+        markReadOnScroll ? 'true' : 'false',
+        now,
+      );
       if (typeof defaultArticleSort === 'string') {
         upsertSetting.run('default_article_sort', defaultArticleSort, now);
       }

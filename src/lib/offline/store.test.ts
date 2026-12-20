@@ -1176,11 +1176,12 @@ describe('offline article cache', () => {
     expect(await getCachedLayoutFeedSummary('reader')).toBeNull();
   });
 
-  it('persists defaultArticleSort and defaultFeedFilter in offline global settings and layout summary', async () => {
+  it('persists defaultArticleSort, defaultFeedFilter, and markReadOnScroll in offline global settings and layout summary', async () => {
     await activateOfflineUser('reader');
     expect(await getOfflineGlobalSettings('reader')).toEqual({
       articleOpenMode: 'app',
       hideOnOpen: true,
+      markReadOnScroll: false,
       defaultArticleSort: 'ranked',
       defaultFeedFilter: 'all',
     });
@@ -1188,6 +1189,7 @@ describe('offline article cache', () => {
     await persistOfflineGlobalSettings('reader', {
       articleOpenMode: 'tab',
       hideOnOpen: false,
+      markReadOnScroll: true,
       defaultArticleSort: 'newest',
       defaultFeedFilter: 'unread',
     });
@@ -1195,6 +1197,7 @@ describe('offline article cache', () => {
     expect(await getOfflineGlobalSettings('reader')).toEqual({
       articleOpenMode: 'tab',
       hideOnOpen: false,
+      markReadOnScroll: true,
       defaultArticleSort: 'newest',
       defaultFeedFilter: 'unread',
     });
@@ -1206,6 +1209,7 @@ describe('offline article cache', () => {
       globalSettings: {
         articleOpenMode: 'tab',
         hideOnOpen: false,
+        markReadOnScroll: true,
         defaultArticleSort: 'newest',
         defaultFeedFilter: 'unread',
       },
@@ -1218,6 +1222,7 @@ describe('offline article cache', () => {
       globalSettings: {
         articleOpenMode: 'tab',
         hideOnOpen: false,
+        markReadOnScroll: true,
         defaultArticleSort: 'newest',
         defaultFeedFilter: 'unread',
       },

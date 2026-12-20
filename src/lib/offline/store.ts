@@ -33,6 +33,7 @@ import {
   parseStoredArticleSort,
   parseStoredFeedFilter,
   parseStoredHideOnOpen,
+  parseStoredMarkReadOnScroll,
   resolveOfflineHideReason,
   supersedesMutationType,
   type OfflineVisibilityFilter,
@@ -86,6 +87,10 @@ const cachedStateAnchorByScope = new Map<string, string | null>();
 
 function hideOnOpenMetaKey(scope: string): string {
   return `hide-on-open:${scope}`;
+}
+
+function markReadOnScrollMetaKey(scope: string): string {
+  return `mark-read-on-scroll:${scope}`;
 }
 
 function articleOpenModeMetaKey(scope: string): string {
@@ -405,16 +410,19 @@ async function getOfflineGlobalSettingsInternal(
   scope: string,
 ): Promise<OfflineGlobalSettings> {
   const hideOnOpenKey = hideOnOpenMetaKey(scope);
+  const markReadOnScrollKey = markReadOnScrollMetaKey(scope);
   const openModeKey = articleOpenModeMetaKey(scope);
   const defaultSortKey = defaultArticleSortMetaKey(scope);
   const defaultFilterKey = defaultFeedFilterMetaKey(scope);
   const values = await getMetaValues([
     hideOnOpenKey,
+    markReadOnScrollKey,
     openModeKey,
     defaultSortKey,
     defaultFilterKey,
   ]);
   const rawHideOnOpen = values.get(hideOnOpenKey);
+  const rawMarkReadOnScroll = values.get(markReadOnScrollKey);
   const rawOpenMode = values.get(openModeKey);
   const rawDefaultSort = values.get(defaultSortKey);
   const rawDefaultFilter = values.get(defaultFilterKey);
@@ -429,6 +437,11 @@ async function getOfflineGlobalSettingsInternal(
       rawHideOnOpen !== undefined
         ? parseStoredHideOnOpen(rawHideOnOpen)
         : (cached?.hideOnOpen ?? DEFAULT_OFFLINE_GLOBAL_SETTINGS.hideOnOpen),
+    markReadOnScroll:
+      rawMarkReadOnScroll !== undefined
+        ? parseStoredMarkReadOnScroll(rawMarkReadOnScroll)
+        : (cached?.markReadOnScroll ??
+          DEFAULT_OFFLINE_GLOBAL_SETTINGS.markReadOnScroll),
     defaultArticleSort:
       rawDefaultSort !== undefined
         ? parseStoredArticleSort(rawDefaultSort)
@@ -481,6 +494,10 @@ export async function persistOfflineGlobalSettings(
         typeof settings.hideOnOpen === 'boolean'
           ? settings.hideOnOpen
           : current.hideOnOpen,
+      markReadOnScroll:
+        typeof settings.markReadOnScroll === 'boolean'
+          ? settings.markReadOnScroll
+          : current.markReadOnScroll,
       defaultArticleSort:
         settings.defaultArticleSort === 'ranked' ||
         settings.defaultArticleSort === 'newest' ||
@@ -496,6 +513,10 @@ export async function persistOfflineGlobalSettings(
     cachedGlobalSettingsByScope.set(scope, next);
     await putMetaValues([
       [hideOnOpenMetaKey(scope), next.hideOnOpen ? 'true' : 'false'],
+      [
+        markReadOnScrollMetaKey(scope),
+        next.markReadOnScroll ? 'true' : 'false',
+      ],
       [articleOpenModeMetaKey(scope), next.articleOpenMode],
       [defaultArticleSortMetaKey(scope), next.defaultArticleSort],
       [defaultFeedFilterMetaKey(scope), next.defaultFeedFilter],
@@ -5617,6 +5638,13 @@ function normalizeLayoutFeedSummary(
               ? summary.globalSettings.articleOpenMode
               : 'app',
           hideOnOpen: Boolean(summary.globalSettings.hideOnOpen),
+          ...(summary.globalSettings.markReadOnScroll !== undefined
+            ? {
+                markReadOnScroll: Boolean(
+                  summary.globalSettings.markReadOnScroll,
+                ),
+              }
+            : {}),
           ...(summary.globalSettings.defaultArticleSort === 'ranked' ||
           summary.globalSettings.defaultArticleSort === 'newest' ||
           summary.globalSettings.defaultArticleSort === 'oldest'

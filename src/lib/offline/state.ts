@@ -22,6 +22,7 @@ export type OfflineVisibilityOptions = {
 export const DEFAULT_OFFLINE_GLOBAL_SETTINGS: OfflineGlobalSettings = {
   articleOpenMode: 'app',
   hideOnOpen: true,
+  markReadOnScroll: false,
   defaultArticleSort: 'ranked',
   defaultFeedFilter: 'all',
 };
@@ -31,6 +32,17 @@ export function parseStoredHideOnOpen(
 ): boolean {
   if (value === undefined || value === null) {
     return DEFAULT_OFFLINE_GLOBAL_SETTINGS.hideOnOpen;
+  }
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'number') return value !== 0;
+  return value === 'true' || value === '1';
+}
+
+export function parseStoredMarkReadOnScroll(
+  value: string | number | boolean | null | undefined,
+): boolean {
+  if (value === undefined || value === null) {
+    return DEFAULT_OFFLINE_GLOBAL_SETTINGS.markReadOnScroll;
   }
   if (typeof value === 'boolean') return value;
   if (typeof value === 'number') return value !== 0;

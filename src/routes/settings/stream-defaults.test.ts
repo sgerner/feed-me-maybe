@@ -57,12 +57,14 @@ describe('global stream sort and unread defaults', () => {
     expect(initial).toMatchObject({
       articleOpenMode: 'app',
       hideOnOpen: true,
+      markReadOnScroll: false,
       defaultArticleSort: 'ranked',
       defaultFeedFilter: 'all',
     });
 
     const form = new FormData();
     form.set('openMode', 'tab');
+    form.set('markReadOnScroll', 'on');
     form.set('defaultArticleSort', 'newest');
     form.set('defaultFeedFilter', 'unread');
     // Omitting hideOnOpen checkbox sets hideOnOpen = false
@@ -86,6 +88,7 @@ describe('global stream sort and unread defaults', () => {
     expect(updated).toMatchObject({
       articleOpenMode: 'tab',
       hideOnOpen: false,
+      markReadOnScroll: true,
       defaultArticleSort: 'newest',
       defaultFeedFilter: 'unread',
     });
@@ -97,6 +100,7 @@ describe('global stream sort and unread defaults', () => {
       globalSettings: {
         articleOpenMode: string;
         hideOnOpen: boolean;
+        markReadOnScroll: boolean;
         defaultArticleSort: string;
         defaultFeedFilter: string;
       };
@@ -104,6 +108,7 @@ describe('global stream sort and unread defaults', () => {
     expect(layoutData.globalSettings).toEqual({
       articleOpenMode: 'tab',
       hideOnOpen: false,
+      markReadOnScroll: true,
       defaultArticleSort: 'newest',
       defaultFeedFilter: 'unread',
     });

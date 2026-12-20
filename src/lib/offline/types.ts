@@ -71,6 +71,7 @@ export interface OfflineReadingCheckpoint {
 export interface OfflineGlobalSettings {
   articleOpenMode: string;
   hideOnOpen: boolean;
+  markReadOnScroll: boolean;
   defaultArticleSort: OfflineArticleSort;
   defaultFeedFilter: OfflineFeedFilter;
 }
@@ -224,6 +225,7 @@ export interface CachedLayoutFeedSummary {
   globalSettings?: {
     articleOpenMode: string;
     hideOnOpen: boolean;
+    markReadOnScroll?: boolean;
     defaultArticleSort?: OfflineArticleSort;
     defaultFeedFilter?: OfflineFeedFilter;
   };
