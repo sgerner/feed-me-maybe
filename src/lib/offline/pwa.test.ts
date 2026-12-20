@@ -4060,6 +4060,100 @@ describe('offline PWA contract', () => {
         ),
       ).toEqual(['f1-unread-old', 'f1-unread-new']);
     });
+    it('excludes feed_hide_globally articles from unscoped /offline.html streams and reader neighbor pools while showing them in category-scoped views', async () => {
+      const sharedArticles = [
+        {
+          id: 'vis-unread',
+          feed_id: 'feed-vis',
+          feed_category: 'Systems',
+          feed_enabled: true,
+          feed_hide_globally: false,
+          title: 'Visible Unread',
+          read: false,
+          published_at: 2000,
+          offline_rank_score: 50,
+        },
+        {
+          id: 'hg-unread',
+          feed_id: 'feed-hg',
+          feed_category: 'Systems',
+          feed_enabled: true,
+          feed_hide_globally: true,
+          title: 'Hidden Globally Unread',
+          read: false,
+          published_at: 3000,
+          offline_rank_score: 90,
+        },
+        {
+          id: 'hg-numeric-read',
+          feed_id: 'feed-hg',
+          feed_category: 'Systems',
+          feed_enabled: 1,
+          feed_hide_globally: 1,
+          title: 'Hidden Globally Read',
+          read: true,
+          published_at: 4000,
+          offline_rank_score: 95,
+        },
+      ];
+
+      // Unscoped / excludes globally hidden feeds
+      const unscopedAll = await bootOfflinePage({
+        pathname: '/',
+        articles: sharedArticles,
+      });
+      expect(
+        Array.from(unscopedAll.results.querySelectorAll('article')).map((el) =>
+          el.getAttribute('data-article-id'),
+        ),
+      ).toEqual(['vis-unread']);
+
+      // Unscoped /inbox excludes globally hidden feeds
+      const unscopedInbox = await bootOfflinePage({
+        pathname: '/inbox',
+        articles: sharedArticles,
+      });
+      expect(
+        Array.from(unscopedInbox.results.querySelectorAll('article')).map(
+          (el) => el.getAttribute('data-article-id'),
+        ),
+      ).toEqual(['vis-unread']);
+
+      // Category-scoped /?category=Systems shows globally hidden feeds and sorts unread before read
+      const categoryAll = await bootOfflinePage({
+        pathname: '/',
+        search: '?category=Systems',
+        articles: sharedArticles,
+      });
+      expect(
+        Array.from(categoryAll.results.querySelectorAll('article')).map((el) =>
+          el.getAttribute('data-article-id'),
+        ),
+      ).toEqual(['hg-unread', 'vis-unread', 'hg-numeric-read']);
+
+      // Category-scoped /inbox?category=Systems includes unread from globally hidden feeds
+      const categoryInbox = await bootOfflinePage({
+        pathname: '/inbox',
+        search: '?category=Systems',
+        articles: sharedArticles,
+      });
+      expect(
+        Array.from(categoryInbox.results.querySelectorAll('article')).map(
+          (el) => el.getAttribute('data-article-id'),
+        ),
+      ).toEqual(['hg-unread', 'vis-unread']);
+
+      // Unscoped reader neighbor pool excludes globally hidden feeds
+      const readerEnv = await bootOfflinePage({
+        pathname: '/articles/vis-unread',
+        articles: sharedArticles,
+      });
+      const neighborLinks = Array.from(
+        readerEnv.results.querySelectorAll('a[href^="/articles/"]'),
+      ).map((el) => el.getAttribute('href'));
+      expect(neighborLinks).not.toContain('/articles/hg-unread');
+      expect(neighborLinks).not.toContain('/articles/hg-numeric-read');
+    });
     it('renders the /feeds offline notice with the shared link as plain text and leaves window.location.search unchanged in static/offline.js', async () => {
       const subscribeSearch =
         '?subscribe=https%3A%2F%2Fexample.com%2Ffeed.xml&filter=tech';

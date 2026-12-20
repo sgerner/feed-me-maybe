@@ -204,7 +204,8 @@ export const GET: RequestHandler = async ({ locals, request, url }) => {
                    f.title AS feed_title, f.url AS feed_url,
                    f.site_url AS feed_site_url, f.category AS feed_category,
                    f.language AS feed_language,
-                   f.open_mode AS feed_open_mode, f.enabled AS feed_enabled`;
+                   f.open_mode AS feed_open_mode, f.enabled AS feed_enabled,
+                   f.hide_globally AS feed_hide_globally`;
   const aiSummaryJoin = `LEFT JOIN article_ai_metadata am ON am.article_id = a.id AND am.analysis_status = 'ready'`;
   const referenceTimeMs = Date.now();
   const scoreExpr = rankingScoreExpression('a', referenceTimeMs);
@@ -233,6 +234,7 @@ export const GET: RequestHandler = async ({ locals, request, url }) => {
       row.read != null &&
       Number(row.read) === 0 &&
       Number(row.feed_enabled ?? 0) === 1 &&
+      Number(row.feed_hide_globally ?? 0) === 0 &&
       Number(row.hidden ?? 0) === 0 &&
       Number(row.rejected ?? 0) === 0 &&
       Number(row.thumbs_down ?? 0) === 0 &&
@@ -700,6 +702,7 @@ export const POST: RequestHandler = async ({ locals, request }) => {
               f.language AS feed_language,
               f.open_mode AS feed_open_mode,
               f.enabled AS feed_enabled,
+              f.hide_globally AS feed_hide_globally,
               (
                 SELECT CASE
                   WHEN j.status IN ('queued', 'processing') THEN 'pending'
