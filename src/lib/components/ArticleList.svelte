@@ -964,6 +964,7 @@
   let scrollContainerEl: HTMLElement | null = null;
   let recentVisibleArticles: Array<{ id: string; seenAt: number }> = [];
   const currentlyVisibleArticleIds = new SvelteSet<string>();
+  const articleElementsById = new SvelteMap<string, HTMLElement>();
   let articleVisibilityObserver: IntersectionObserver | null = null;
   let openingArticle = $state<{ id: string; label: string } | null>(null);
   let isRestoringScroll = $state(false);
@@ -1004,6 +1005,25 @@
     manuallyUnreadArticleIds.clear();
     scrollMarkedReadIds.clear();
     resetScrollDirectionBaseline();
+  }
+
+  function cancelPendingScrollRead(articleId: string): void {
+    if (!pendingScrollReadIds.delete(articleId)) return;
+    if (pendingScrollReadIds.size === 0) {
+      clearPendingScrollReadTimer();
+    }
+  }
+
+  function isArticleStillTopExited(articleId: string): boolean {
+    if (currentlyVisibleArticleIds.has(articleId)) return false;
+    const node = articleElementsById.get(articleId);
+    if (!node) return false;
+    const rect = node.getBoundingClientRect();
+    const hasLayoutMetrics =
+      rect.height > 0 || rect.top !== 0 || rect.bottom !== 0;
+    if (!hasLayoutMetrics) return true;
+    const rootTop = scrollContainerEl?.getBoundingClientRect().top ?? 0;
+    return rect.bottom < rootTop;
   }
 
   function scheduleScrollReadFlush(): void {
@@ -1062,7 +1082,8 @@
         !queuedSet.has(item.id) ||
         item.read ||
         manuallyUnreadArticleIds.has(item.id) ||
-        pendingArticleIds[item.id]
+        pendingArticleIds[item.id] ||
+        !isArticleStillTopExited(item.id)
       ) {
         continue;
       }
@@ -1251,6 +1272,7 @@
             if (entry.isIntersecting) {
               currentlyVisibleArticleIds.add(visibleId);
               rememberVisibleArticle(visibleId);
+              cancelPendingScrollRead(visibleId);
             } else {
               currentlyVisibleArticleIds.delete(visibleId);
               const rootTop =
@@ -1259,6 +1281,8 @@
                 0;
               if (entry.boundingClientRect.bottom < rootTop) {
                 queueArticleForScrollRead(visibleId);
+              } else {
+                cancelPendingScrollRead(visibleId);
               }
             }
           }
@@ -1268,6 +1292,7 @@
     }
 
     node.dataset.articleId = articleId;
+    articleElementsById.set(articleId, node);
     articleVisibilityObserver.observe(node);
 
     return {
@@ -1277,13 +1302,25 @@
         articleVisibilityObserver?.unobserve(node);
         if (previousArticleId) {
           currentlyVisibleArticleIds.delete(previousArticleId);
+          cancelPendingScrollRead(previousArticleId);
+          if (articleElementsById.get(previousArticleId) === node) {
+            articleElementsById.delete(previousArticleId);
+          }
         }
         node.dataset.articleId = nextArticleId;
+        articleElementsById.set(nextArticleId, node);
         articleVisibilityObserver?.observe(node);
       },
       destroy() {
         articleVisibilityObserver?.unobserve(node);
-        currentlyVisibleArticleIds.delete(node.dataset.articleId || '');
+        const currentId = node.dataset.articleId || '';
+        currentlyVisibleArticleIds.delete(currentId);
+        if (currentId) {
+          cancelPendingScrollRead(currentId);
+          if (articleElementsById.get(currentId) === node) {
+            articleElementsById.delete(currentId);
+          }
+        }
       },
     };
   }
@@ -1854,10 +1891,10 @@
 
     if (type === 'unread') {
       manuallyUnreadArticleIds.add(articleId);
-      pendingScrollReadIds.delete(articleId);
+      cancelPendingScrollRead(articleId);
       scrollMarkedReadIds.delete(articleId);
     } else if (type === 'read') {
-      pendingScrollReadIds.delete(articleId);
+      cancelPendingScrollRead(articleId);
       manuallyUnreadArticleIds.delete(articleId);
     }
 
@@ -4641,6 +4678,7 @@
       articleVisibilityObserver = null;
       recentVisibleArticles = [];
       currentlyVisibleArticleIds.clear();
+      articleElementsById.clear();
       resetScrollReadSessionState();
     };
   });

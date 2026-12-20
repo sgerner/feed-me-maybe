@@ -705,4 +705,140 @@ describe('ArticleList opt-in mark-as-read on scroll', () => {
     await vi.advanceTimersByTimeAsync(700);
     expect(getArticleStateBatchCalls()).toHaveLength(0);
   });
+
+  it('cancels pending scroll-read when a top-exited card re-enters on upward scroll before debounce timeout', async () => {
+    (
+      pageState.page.data.globalSettings as Record<string, unknown>
+    ).markReadOnScroll = true;
+
+    mounted = mount(ArticleList, {
+      target: domEnv.container,
+      props: {
+        articles: makeArticles(3),
+      },
+    });
+    flushSync();
+    await tick();
+
+    const card1 = domEnv.container.querySelector('#article-art-1')!;
+
+    // Scroll down past art-1 so it exits above the top edge and enters the pending debounce queue
+    scrollMainTo(420);
+    ioControl.triggerExit(card1, {
+      bottom: -40,
+      rootTop: 0,
+      isIntersecting: false,
+    });
+
+    // Reverse direction before the 500ms debounce settles so art-1 re-enters the viewport
+    await vi.advanceTimersByTimeAsync(250);
+    scrollMainTo(120);
+    ioControl.triggerExit(card1, {
+      bottom: 160,
+      rootTop: 0,
+      isIntersecting: true,
+    });
+
+    // Advance well past the debounce timeout
+    await vi.advanceTimersByTimeAsync(700);
+    flushSync();
+    await tick();
+
+    expect(getArticleStateBatchCalls()).toHaveLength(0);
+    expect(card1.textContent).not.toContain('Read');
+    expect(getToasts().filter((t) => Boolean(t.action))).toHaveLength(0);
+  });
+
+  it('rechecks top-exit eligibility at flush time so a card back inside the viewport is skipped while still-exited cards flush', async () => {
+    (
+      pageState.page.data.globalSettings as Record<string, unknown>
+    ).markReadOnScroll = true;
+
+    mounted = mount(ArticleList, {
+      target: domEnv.container,
+      props: {
+        articles: makeArticles(3),
+      },
+    });
+    flushSync();
+    await tick();
+
+    const card1 =
+      domEnv.container.querySelector<HTMLElement>('#article-art-1')!;
+    const card2 =
+      domEnv.container.querySelector<HTMLElement>('#article-art-2')!;
+
+    vi.spyOn(mainEl, 'getBoundingClientRect').mockReturnValue({
+      top: 0,
+      bottom: 800,
+      left: 0,
+      right: 600,
+      width: 600,
+      height: 800,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    vi.spyOn(card1, 'getBoundingClientRect').mockReturnValue({
+      top: -260,
+      bottom: -60,
+      left: 0,
+      right: 600,
+      width: 600,
+      height: 200,
+      x: 0,
+      y: -260,
+      toJSON: () => ({}),
+    });
+    const card2Rect = vi.spyOn(card2, 'getBoundingClientRect').mockReturnValue({
+      top: -220,
+      bottom: -20,
+      left: 0,
+      right: 600,
+      width: 600,
+      height: 200,
+      x: 0,
+      y: -220,
+      toJSON: () => ({}),
+    });
+
+    // Scroll down past art-1 and art-2
+    scrollMainTo(500);
+    ioControl.triggerExit(card1, { bottom: -60, rootTop: 0 });
+    ioControl.triggerExit(card2, { bottom: -20, rootTop: 0 });
+
+    // Before debounce fires, user reverses slightly so card2's live DOM rect is back in view
+    // (even if IntersectionObserver re-entry hasn't fired yet)
+    await vi.advanceTimersByTimeAsync(200);
+    card2Rect.mockReturnValue({
+      top: 10,
+      bottom: 210,
+      left: 0,
+      right: 600,
+      width: 600,
+      height: 200,
+      x: 0,
+      y: 10,
+      toJSON: () => ({}),
+    });
+    scrollMainTo(360);
+
+    await vi.advanceTimersByTimeAsync(600);
+    flushSync();
+    await tick();
+
+    const batchCalls = getArticleStateBatchCalls();
+    expect(batchCalls).toHaveLength(1);
+    const payload = JSON.parse(String(batchCalls[0]![1]?.body ?? '{}')) as {
+      action: string;
+      articleIds: string[];
+    };
+    expect(payload.action).toBe('read');
+    expect(payload.articleIds).toEqual(['art-1']);
+    expect(card1.textContent).toContain('Read');
+    expect(card2.textContent).not.toContain('Read');
+
+    const undoToast = getToasts().find((t) => Boolean(t.action));
+    expect(undoToast?.message).toBe('Marked 1 article as read');
+  });
 });
