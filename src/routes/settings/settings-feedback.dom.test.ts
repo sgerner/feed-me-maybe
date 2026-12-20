@@ -1261,6 +1261,66 @@ describe('Settings inline feedback, memory archive controls, and status retry in
     expect(offlineMocks.getOfflineStorageSummary).toHaveBeenCalledTimes(2);
   });
 
+  it('renders markReadOnScroll checkbox in Reading settings and dispatches markReadOnScroll on save', async () => {
+    mounted = mount(SettingsGeneralPage, {
+      target: domEnv.container,
+      props: {
+        data: {
+          userId: 'admin',
+          pollInterval: 15,
+          articleOpenMode: 'app',
+          hideOnOpen: false,
+          markReadOnScroll: false,
+          defaultArticleSort: 'ranked',
+          defaultFeedFilter: 'all',
+          rankingProvider: 'jev',
+          rankingProviderConfigured: { jev: true, subq: false },
+        } as never,
+        form: null,
+      },
+    });
+    flushSync();
+    await tick();
+
+    const checkbox =
+      domEnv.container.querySelector<HTMLInputElement>('#markReadOnScroll');
+    expect(checkbox).not.toBeNull();
+    expect(checkbox?.checked).toBe(false);
+
+    const savedEvents: Array<Record<string, unknown>> = [];
+    const listener = (event: Event) => {
+      savedEvents.push(
+        (event as CustomEvent<Record<string, unknown>>).detail ?? {},
+      );
+    };
+    domEnv.window.addEventListener(
+      'feed-me-maybe:stream-defaults-saved',
+      listener,
+    );
+
+    const enhanceFn = formEnhancers.get('?/updateArticleSettings');
+    expect(enhanceFn).toBeDefined();
+    const formData = new FormData();
+    formData.set('openMode', 'app');
+    formData.set('defaultArticleSort', 'ranked');
+    formData.set('defaultFeedFilter', 'all');
+    formData.set('markReadOnScroll', 'on');
+
+    const callback = enhanceFn?.({ formData, cancel: vi.fn() });
+    await callback?.({
+      result: { type: 'success' },
+      update: async () => undefined,
+    });
+
+    domEnv.window.removeEventListener(
+      'feed-me-maybe:stream-defaults-saved',
+      listener,
+    );
+    expect(savedEvents).toEqual([
+      { sort: 'ranked', feedFilter: 'all', markReadOnScroll: true },
+    ]);
+  });
+
   it('displays saved global filter rules, saves normalized edits via CSRF fetch, and renders inline error feedback', async () => {
     const setTextareaValue = (el: HTMLTextAreaElement, value: string) => {
       el.value = value;

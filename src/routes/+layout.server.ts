@@ -120,6 +120,9 @@ export const load: LayoutServerLoad = async ({ locals, depends, url }) => {
   const hideOnOpen = db
     .prepare("SELECT value FROM app_settings WHERE key = 'hide_on_open'")
     .get() as { value: string } | undefined;
+  const markReadOnScroll = db
+    .prepare("SELECT value FROM app_settings WHERE key = 'mark_read_on_scroll'")
+    .get() as { value: string } | undefined;
   const streamDefaults = getGlobalStreamDefaults(db);
   const setupCompleteSetting = db
     .prepare("SELECT value FROM app_settings WHERE key = 'setup_complete'")
@@ -144,6 +147,7 @@ export const load: LayoutServerLoad = async ({ locals, depends, url }) => {
     globalSettings: {
       articleOpenMode: openMode?.value || 'app',
       hideOnOpen: hideOnOpen?.value === 'true',
+      markReadOnScroll: markReadOnScroll?.value === 'true',
       defaultArticleSort: streamDefaults.defaultArticleSort,
       defaultFeedFilter: streamDefaults.defaultFeedFilter,
     },

@@ -696,6 +696,8 @@
         const focusGuard = createFocusGuard(() => articleSettingsSubmitEl);
         const submittedSort = formData.get('defaultArticleSort');
         const submittedFilter = formData.get('defaultFeedFilter');
+        const submittedMarkReadOnScroll =
+          formData.get('markReadOnScroll') === 'on';
         savingArticleSettings = true;
         articleSettingsMessage = '';
         return async ({ result, update }) => {
@@ -715,6 +717,7 @@
                         typeof submittedFilter === 'string'
                           ? submittedFilter
                           : undefined,
+                      markReadOnScroll: submittedMarkReadOnScroll,
                     },
                   }),
                 );
@@ -821,6 +824,21 @@
           />
           <span class="text-sm text-surface-200">
             Hide article after opening
+          </span>
+        </label>
+        <label class="flex min-h-11 items-center gap-3">
+          <input
+            type="checkbox"
+            name="markReadOnScroll"
+            checked={Boolean(data.markReadOnScroll)}
+            onchange={() => {
+              articleSettingsMessage = '';
+            }}
+            class="checkbox"
+            id="markReadOnScroll"
+          />
+          <span class="text-sm text-surface-200">
+            Mark articles as read on scroll
           </span>
         </label>
       </div>
