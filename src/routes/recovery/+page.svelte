@@ -3016,8 +3016,12 @@
                   >
                     <span class="font-medium text-tertiary-200">
                       {article.filterRuleType === 'keep'
-                        ? 'Did not match keep rules:'
-                        : 'Matched block rule:'}
+                        ? article.filterRuleScope === 'global'
+                          ? 'Did not match global keep rules:'
+                          : 'Did not match keep rules:'
+                        : article.filterRuleScope === 'global'
+                          ? 'Matched global block rule:'
+                          : 'Matched block rule:'}
                     </span>
                     <code
                       class="ml-1 rounded bg-white/5 px-1.5 py-0.5 font-mono text-[11px] text-surface-100"

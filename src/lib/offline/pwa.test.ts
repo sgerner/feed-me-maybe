@@ -934,7 +934,7 @@ describe('offline PWA contract', () => {
         },
       };
 
-      const listeners = new Map<string, Array<() => void>>();
+      const listeners = new Map<string, Array<(event?: unknown) => void>>();
       const registeredSyncTags: string[] = [];
       const swPostedMessages: unknown[] = [];
       const swMessageListeners: Array<(event: { data: unknown }) => void> = [];
@@ -1013,14 +1013,20 @@ describe('offline PWA contract', () => {
         location: fakeLocation,
         history: fakeHistory,
         ...(options.windowExtras ?? {}),
-        addEventListener: (type: string, cb: () => void) => {
+        addEventListener: (type: string, cb: (event?: unknown) => void) => {
           const list = listeners.get(type) ?? [];
           list.push(cb);
           listeners.set(type, list);
         },
-        dispatch(type: string) {
-          for (const cb of listeners.get(type) ?? []) {
-            cb();
+        removeEventListener: (type: string, cb: (event?: unknown) => void) => {
+          const list = listeners.get(type);
+          if (!list) return;
+          const idx = list.indexOf(cb);
+          if (idx >= 0) list.splice(idx, 1);
+        },
+        dispatch(type: string, event?: unknown) {
+          for (const cb of [...(listeners.get(type) ?? [])]) {
+            cb(event);
           }
         },
       };
@@ -4059,6 +4065,100 @@ describe('offline PWA contract', () => {
           (el) => el.getAttribute('data-article-id'),
         ),
       ).toEqual(['f1-unread-old', 'f1-unread-new']);
+    });
+    it('excludes feed_hide_globally articles from unscoped /offline.html streams and reader neighbor pools while showing them in category-scoped views', async () => {
+      const sharedArticles = [
+        {
+          id: 'vis-unread',
+          feed_id: 'feed-vis',
+          feed_category: 'Systems',
+          feed_enabled: true,
+          feed_hide_globally: false,
+          title: 'Visible Unread',
+          read: false,
+          published_at: 2000,
+          offline_rank_score: 50,
+        },
+        {
+          id: 'hg-unread',
+          feed_id: 'feed-hg',
+          feed_category: 'Systems',
+          feed_enabled: true,
+          feed_hide_globally: true,
+          title: 'Hidden Globally Unread',
+          read: false,
+          published_at: 3000,
+          offline_rank_score: 90,
+        },
+        {
+          id: 'hg-numeric-read',
+          feed_id: 'feed-hg',
+          feed_category: 'Systems',
+          feed_enabled: 1,
+          feed_hide_globally: 1,
+          title: 'Hidden Globally Read',
+          read: true,
+          published_at: 4000,
+          offline_rank_score: 95,
+        },
+      ];
+
+      // Unscoped / excludes globally hidden feeds
+      const unscopedAll = await bootOfflinePage({
+        pathname: '/',
+        articles: sharedArticles,
+      });
+      expect(
+        Array.from(unscopedAll.results.querySelectorAll('article')).map((el) =>
+          el.getAttribute('data-article-id'),
+        ),
+      ).toEqual(['vis-unread']);
+
+      // Unscoped /inbox excludes globally hidden feeds
+      const unscopedInbox = await bootOfflinePage({
+        pathname: '/inbox',
+        articles: sharedArticles,
+      });
+      expect(
+        Array.from(unscopedInbox.results.querySelectorAll('article')).map(
+          (el) => el.getAttribute('data-article-id'),
+        ),
+      ).toEqual(['vis-unread']);
+
+      // Category-scoped /?category=Systems shows globally hidden feeds and sorts unread before read
+      const categoryAll = await bootOfflinePage({
+        pathname: '/',
+        search: '?category=Systems',
+        articles: sharedArticles,
+      });
+      expect(
+        Array.from(categoryAll.results.querySelectorAll('article')).map((el) =>
+          el.getAttribute('data-article-id'),
+        ),
+      ).toEqual(['hg-unread', 'vis-unread', 'hg-numeric-read']);
+
+      // Category-scoped /inbox?category=Systems includes unread from globally hidden feeds
+      const categoryInbox = await bootOfflinePage({
+        pathname: '/inbox',
+        search: '?category=Systems',
+        articles: sharedArticles,
+      });
+      expect(
+        Array.from(categoryInbox.results.querySelectorAll('article')).map(
+          (el) => el.getAttribute('data-article-id'),
+        ),
+      ).toEqual(['hg-unread', 'vis-unread']);
+
+      // Unscoped reader neighbor pool excludes globally hidden feeds
+      const readerEnv = await bootOfflinePage({
+        pathname: '/articles/vis-unread',
+        articles: sharedArticles,
+      });
+      const neighborLinks = Array.from(
+        readerEnv.results.querySelectorAll('a[href^="/articles/"]'),
+      ).map((el) => el.getAttribute('href'));
+      expect(neighborLinks).not.toContain('/articles/hg-unread');
+      expect(neighborLinks).not.toContain('/articles/hg-numeric-read');
     });
     it('renders the /feeds offline notice with the shared link as plain text and leaves window.location.search unchanged in static/offline.js', async () => {
       const subscribeSearch =
@@ -8611,6 +8711,356 @@ describe('offline PWA contract', () => {
           (item) => item.articleId === 'open-nav-2' && item.type === 'read',
         ),
       ).toBe(true);
+    });
+
+    it('applies saved reader typography preferences in static/offline.html and static/offline.js', async () => {
+      const localMap = new Map<string, string>([
+        [
+          'feed-me-maybe:reader-typography',
+          JSON.stringify({
+            fontScale: 1.25,
+            fontFamily: 'serif',
+            lineSpacing: 'relaxed',
+            columnWidth: 'narrow',
+          }),
+        ],
+      ]);
+      const makeStore = (map: Map<string, string>) => ({
+        getItem: (key: string) =>
+          map.has(key) ? (map.get(key) ?? null) : null,
+        setItem: (key: string, value: string) => {
+          map.set(key, String(value));
+        },
+        removeItem: (key: string) => {
+          map.delete(key);
+        },
+      });
+
+      const env = await bootOfflinePage({
+        pathname: '/articles/typo-1',
+        onLine: false,
+        windowExtras: {
+          localStorage: makeStore(localMap),
+        },
+        articles: [
+          {
+            id: 'typo-1',
+            title: 'Offline Typography Article',
+            content: '<p>Readable offline paragraph.</p>',
+          },
+        ],
+      });
+
+      expect(env.offlineHtml).toContain(
+        'max-width: var(--reader-max-width, 46rem);',
+      );
+      expect(env.offlineHtml).toContain(
+        'font-family: var(--reader-font-family, system-ui, sans-serif);',
+      );
+      expect(env.offlineHtml).toContain(
+        'font-size: calc(1rem * var(--reader-font-scale, 1));',
+      );
+      expect(env.offlineHtml).toContain(
+        'line-height: var(--reader-line-height, 1.65);',
+      );
+
+      const articleBody = env.results.querySelector(
+        '.article-body',
+      ) as HTMLElement | null;
+      expect(articleBody).not.toBeNull();
+      expect(articleBody!.style.getPropertyValue('--reader-font-scale')).toBe(
+        '1.25',
+      );
+      expect(
+        articleBody!.style.getPropertyValue('--reader-font-family'),
+      ).toContain('Georgia');
+      expect(articleBody!.style.getPropertyValue('--reader-line-height')).toBe(
+        '2',
+      );
+      expect(
+        env.document.body.style.getPropertyValue('--reader-max-width'),
+      ).toBe('40rem');
+    });
+
+    it('supports legacy reader-scale fallback, clamping, and malformed/unavailable storage recovery offline', async () => {
+      const makeStore = (map: Map<string, string>) => ({
+        getItem: (key: string) =>
+          map.has(key) ? (map.get(key) ?? null) : null,
+        setItem: (key: string, value: string) => {
+          map.set(key, String(value));
+        },
+        removeItem: (key: string) => {
+          map.delete(key);
+        },
+      });
+
+      // 1. Legacy reader-scale fallback when structured JSON is absent (with clamping)
+      const legacyMap = new Map<string, string>([
+        ['feed-me-maybe:reader-scale', '2.1'],
+      ]);
+      const legacyEnv = await bootOfflinePage({
+        pathname: '/articles/typo-legacy',
+        onLine: false,
+        windowExtras: {
+          localStorage: makeStore(legacyMap),
+        },
+        articles: [
+          {
+            id: 'typo-legacy',
+            title: 'Legacy Scale Article',
+            content: '<p>Legacy scale body.</p>',
+          },
+        ],
+      });
+      const legacyBody = legacyEnv.results.querySelector(
+        '.article-body',
+      ) as HTMLElement;
+      expect(legacyBody.style.getPropertyValue('--reader-font-scale')).toBe(
+        '1.5',
+      );
+      expect(
+        legacyBody.style.getPropertyValue('--reader-font-family'),
+      ).toContain('ui-sans-serif');
+      expect(legacyBody.style.getPropertyValue('--reader-line-height')).toBe(
+        '1.75',
+      );
+      expect(
+        legacyEnv.document.body.style.getPropertyValue('--reader-max-width'),
+      ).toBe('56rem');
+
+      // 2. Structured JSON missing fontScale falls back to legacy reader-scale while keeping other fields
+      const partialMap = new Map<string, string>([
+        [
+          'feed-me-maybe:reader-typography',
+          JSON.stringify({
+            fontFamily: 'mono',
+            lineSpacing: 'compact',
+            columnWidth: 'medium',
+          }),
+        ],
+        ['feed-me-maybe:reader-scale', '0.5'],
+      ]);
+      const partialEnv = await bootOfflinePage({
+        pathname: '/articles/typo-partial',
+        onLine: false,
+        windowExtras: {
+          localStorage: makeStore(partialMap),
+        },
+        articles: [
+          {
+            id: 'typo-partial',
+            title: 'Partial Prefs Article',
+            content: '<p>Partial prefs body.</p>',
+          },
+        ],
+      });
+      const partialBody = partialEnv.results.querySelector(
+        '.article-body',
+      ) as HTMLElement;
+      expect(partialBody.style.getPropertyValue('--reader-font-scale')).toBe(
+        '0.85',
+      );
+      expect(
+        partialBody.style.getPropertyValue('--reader-font-family'),
+      ).toContain('ui-monospace');
+      expect(partialBody.style.getPropertyValue('--reader-line-height')).toBe(
+        '1.5',
+      );
+      expect(
+        partialEnv.document.body.style.getPropertyValue('--reader-max-width'),
+      ).toBe('48rem');
+
+      // 3. Malformed JSON recovers to defaults
+      const malformedMap = new Map<string, string>([
+        ['feed-me-maybe:reader-typography', '{not valid json'],
+      ]);
+      const malformedEnv = await bootOfflinePage({
+        pathname: '/articles/typo-malformed',
+        onLine: false,
+        windowExtras: {
+          localStorage: makeStore(malformedMap),
+        },
+        articles: [
+          {
+            id: 'typo-malformed',
+            title: 'Malformed Prefs Article',
+            content: '<p>Malformed prefs body.</p>',
+          },
+        ],
+      });
+      const malformedBody = malformedEnv.results.querySelector(
+        '.article-body',
+      ) as HTMLElement;
+      expect(malformedBody.style.getPropertyValue('--reader-font-scale')).toBe(
+        '1',
+      );
+      expect(
+        malformedBody.style.getPropertyValue('--reader-font-family'),
+      ).toContain('ui-sans-serif');
+      expect(malformedBody.style.getPropertyValue('--reader-line-height')).toBe(
+        '1.75',
+      );
+      expect(
+        malformedEnv.document.body.style.getPropertyValue('--reader-max-width'),
+      ).toBe('56rem');
+
+      // 4. Throwing localStorage recovers to defaults
+      const throwingEnv = await bootOfflinePage({
+        pathname: '/articles/typo-throwing',
+        onLine: false,
+        windowExtras: {
+          localStorage: {
+            getItem() {
+              throw new Error('SecurityError');
+            },
+          },
+        },
+        articles: [
+          {
+            id: 'typo-throwing',
+            title: 'Throwing Storage Article',
+            content: '<p>Throwing storage body.</p>',
+          },
+        ],
+      });
+      const throwingBody = throwingEnv.results.querySelector(
+        '.article-body',
+      ) as HTMLElement;
+      expect(throwingBody.style.getPropertyValue('--reader-font-scale')).toBe(
+        '1',
+      );
+      expect(
+        throwingBody.style.getPropertyValue('--reader-font-family'),
+      ).toContain('ui-sans-serif');
+      expect(throwingBody.style.getPropertyValue('--reader-line-height')).toBe(
+        '1.75',
+      );
+      expect(
+        throwingEnv.document.body.style.getPropertyValue('--reader-max-width'),
+      ).toBe('56rem');
+    });
+
+    it('syncs cross-tab storage updates, cleans up --reader-max-width on reader teardown, and leaves non-article routes untouched', async () => {
+      const localMap = new Map<string, string>([
+        [
+          'feed-me-maybe:reader-typography',
+          JSON.stringify({
+            fontScale: 1.1,
+            fontFamily: 'sans',
+            lineSpacing: 'default',
+            columnWidth: 'medium',
+          }),
+        ],
+      ]);
+      const makeStore = (map: Map<string, string>) => ({
+        getItem: (key: string) =>
+          map.has(key) ? (map.get(key) ?? null) : null,
+        setItem: (key: string, value: string) => {
+          map.set(key, String(value));
+        },
+        removeItem: (key: string) => {
+          map.delete(key);
+        },
+      });
+
+      // Non-article route does not apply --reader-max-width on document.body
+      const listEnv = await bootOfflinePage({
+        pathname: '/',
+        onLine: false,
+        windowExtras: {
+          localStorage: makeStore(localMap),
+        },
+        articles: [
+          {
+            id: 'list-1',
+            title: 'List Story',
+            summary: 'List card summary.',
+          },
+        ],
+      });
+      expect(
+        listEnv.document.body.style.getPropertyValue('--reader-max-width'),
+      ).toBe('');
+
+      // Article route applies preferences and updates on relevant storage events
+      const readerEnv = await bootOfflinePage({
+        pathname: '/articles/typo-sync',
+        onLine: false,
+        windowExtras: {
+          localStorage: makeStore(localMap),
+        },
+        articles: [
+          {
+            id: 'typo-sync',
+            title: 'Synced Typography Article',
+            content: '<p>Cross-tab typography body.</p>',
+          },
+        ],
+      });
+      const bodyEl = readerEnv.results.querySelector(
+        '.article-body',
+      ) as HTMLElement;
+      expect(bodyEl.style.getPropertyValue('--reader-font-scale')).toBe('1.1');
+      expect(
+        readerEnv.document.body.style.getPropertyValue('--reader-max-width'),
+      ).toBe('48rem');
+
+      // Unrelated key is ignored
+      localMap.set(
+        'feed-me-maybe:reader-typography',
+        JSON.stringify({
+          fontScale: 1.4,
+          fontFamily: 'serif',
+          lineSpacing: 'relaxed',
+          columnWidth: 'narrow',
+        }),
+      );
+      readerEnv.fakeWindow.dispatch('storage', {
+        type: 'storage',
+        key: 'unrelated:key',
+      });
+      expect(bodyEl.style.getPropertyValue('--reader-font-scale')).toBe('1.1');
+
+      // Typography key triggers live update
+      readerEnv.fakeWindow.dispatch('storage', {
+        type: 'storage',
+        key: 'feed-me-maybe:reader-typography',
+      });
+      expect(bodyEl.style.getPropertyValue('--reader-font-scale')).toBe('1.4');
+      expect(bodyEl.style.getPropertyValue('--reader-font-family')).toContain(
+        'Georgia',
+      );
+      expect(bodyEl.style.getPropertyValue('--reader-line-height')).toBe('2');
+      expect(
+        readerEnv.document.body.style.getPropertyValue('--reader-max-width'),
+      ).toBe('40rem');
+
+      // Storage clear (key: null) reverts to defaults
+      localMap.clear();
+      readerEnv.fakeWindow.dispatch('storage', {
+        type: 'storage',
+        key: null,
+      });
+      expect(bodyEl.style.getPropertyValue('--reader-font-scale')).toBe('1');
+      expect(
+        readerEnv.document.body.style.getPropertyValue('--reader-max-width'),
+      ).toBe('56rem');
+
+      // Teardown via pagehide clears --reader-max-width and removes the storage listener
+      readerEnv.fakeWindow.dispatch('pagehide');
+      expect(
+        readerEnv.document.body.style.getPropertyValue('--reader-max-width'),
+      ).toBe('');
+
+      localMap.set('feed-me-maybe:reader-scale', '1.3');
+      readerEnv.fakeWindow.dispatch('storage', {
+        type: 'storage',
+        key: 'feed-me-maybe:reader-scale',
+      });
+      expect(
+        readerEnv.document.body.style.getPropertyValue('--reader-max-width'),
+      ).toBe('');
+      expect(bodyEl.style.getPropertyValue('--reader-font-scale')).toBe('1');
     });
   });
 

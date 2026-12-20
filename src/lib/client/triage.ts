@@ -1943,6 +1943,55 @@ export type ScopedMarkReadOutcome =
   | { status: 'empty'; data: ScopedMarkReadResponse }
   | { status: 'ok'; data: ScopedMarkReadResponse };
 
+async function applyCachedArticleMutationsBatch(
+  scope: string,
+  mutations: ReadonlyArray<{
+    articleId: string;
+    type: OfflineMutationType;
+  }>,
+): Promise<void> {
+  if (mutations.length === 0) return;
+  const applyBatch = getOfflineExport('applyMutationsToCachedArticles');
+  if (typeof applyBatch === 'function') {
+    try {
+      await (applyBatch as typeof offline.applyMutationsToCachedArticles)(
+        scope,
+        mutations,
+      );
+    } catch {
+      // Cache failures should not block UI callbacks or toasts
+    }
+    return;
+  }
+  for (const mutation of mutations) {
+    try {
+      await applyMutationToCachedArticle(
+        scope,
+        mutation.articleId,
+        mutation.type,
+      );
+    } catch {
+      // Cache failures should not block UI callbacks or toasts
+    }
+  }
+}
+
+function triggerBackgroundSnapshotRefresh(scope: string): void {
+  const refreshSnapshot = getOfflineExport('refreshCachedSnapshot');
+  if (typeof refreshSnapshot !== 'function') {
+    return;
+  }
+  try {
+    void Promise.resolve(
+      (refreshSnapshot as typeof offline.refreshCachedSnapshot)(scope, {
+        force: true,
+      }),
+    ).catch(() => undefined);
+  } catch {
+    // Background snapshot refresh failures should not block UI callbacks or toasts
+  }
+}
+
 export async function executeScopedMarkRead(options: {
   scope: string;
   feedId?: string | null;
@@ -2011,20 +2060,28 @@ export async function executeScopedMarkRead(options: {
     return { status: 'empty', data };
   }
 
-  const idsForCache =
-    data.loadedAffectedArticleIds && data.loadedAffectedArticleIds.length > 0
-      ? data.loadedAffectedArticleIds
-      : data.affectedArticleIds;
+  const idsForCache = Array.from(
+    new Set([
+      ...(Array.isArray(data.affectedArticleIds)
+        ? data.affectedArticleIds
+        : []),
+      ...(Array.isArray(data.loadedAffectedArticleIds)
+        ? data.loadedAffectedArticleIds
+        : []),
+    ]),
+  );
   if (idsForCache.length > 0) {
-    await settleSupersededOfflineMutations(
-      scope,
-      idsForCache.map((articleId) => ({ articleId, type: 'read' as const })),
-    );
-    for (const articleId of idsForCache) {
-      void applyMutationToCachedArticle(scope, articleId, 'read').catch(
-        () => undefined,
-      );
-    }
+    const readMutations = idsForCache.map((articleId) => ({
+      articleId,
+      type: 'read' as const,
+    }));
+    await settleSupersededOfflineMutations(scope, readMutations);
+    await applyCachedArticleMutationsBatch(scope, readMutations);
+  }
+
+  const wasTruncated = data.affectedArticleIdsTruncated === true;
+  if (wasTruncated) {
+    triggerBackgroundSnapshotRefresh(scope);
   }
 
   await onApplied?.(data);
@@ -2072,25 +2129,18 @@ export async function executeScopedMarkRead(options: {
             return;
           }
 
-          const loadedSet = loadedArticleIds ? new Set(loadedArticleIds) : null;
-          const cacheRestoreIds = loadedSet
-            ? restoredIds.filter((id) => loadedSet.has(id))
-            : restoredIds.slice(0, 500);
+          const cacheRestoreIds = Array.from(new Set(restoredIds));
           if (cacheRestoreIds.length > 0) {
-            await settleSupersededOfflineMutations(
-              scope,
-              cacheRestoreIds.map((articleId) => ({
-                articleId,
-                type: 'unread' as const,
-              })),
-            );
-            for (const articleId of cacheRestoreIds) {
-              void applyMutationToCachedArticle(
-                scope,
-                articleId,
-                'unread',
-              ).catch(() => undefined);
-            }
+            const unreadMutations = cacheRestoreIds.map((articleId) => ({
+              articleId,
+              type: 'unread' as const,
+            }));
+            await settleSupersededOfflineMutations(scope, unreadMutations);
+            await applyCachedArticleMutationsBatch(scope, unreadMutations);
+          }
+
+          if (wasTruncated) {
+            triggerBackgroundSnapshotRefresh(scope);
           }
 
           await onUndo?.(restoredIds);

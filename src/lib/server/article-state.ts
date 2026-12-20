@@ -2768,29 +2768,37 @@ export function undoArticleState(
         if (enqueueAiForEligibleArticles(changedRestored, { now }) > 0) {
           shouldWakePoller = true;
         }
-        const undoMarkedUnread = pendingArticleRestores.some(
-          (item) => !item.state.read,
-        );
-        const refresh = withScoreMutationContext(
-          {
-            db,
-            reason: undoMarkedUnread ? 'unread' : 'reversal',
-            triggerArticleId:
-              changedRestored.length === 1 ? changedRestored[0] : null,
-          },
-          () =>
-            refreshRankingAfterReversal({
-              articleIds: changedRestored,
-              changedFeatureKeys: [...reversedFeatures],
-              visibleArticleIds:
-                typeof input === 'string' ? undefined : input.visibleArticleIds,
-              includeFeedSiblings: hasExplicitUndoChange,
-              preserveHiddenArticleIds,
-              allowAutoHideReconcileUnhide: canUnhideSiblings,
-              wakePoller: false,
-            }),
-        );
-        shouldWakePoller ||= refresh.enabledArticleIds.length > 0;
+        const shouldRefreshRanking =
+          reversedFeatures.size > 0 ||
+          hasExplicitUndoChange ||
+          canUnhideSiblings;
+        if (shouldRefreshRanking) {
+          const undoMarkedUnread = pendingArticleRestores.some(
+            (item) => !item.state.read,
+          );
+          const refresh = withScoreMutationContext(
+            {
+              db,
+              reason: undoMarkedUnread ? 'unread' : 'reversal',
+              triggerArticleId:
+                changedRestored.length === 1 ? changedRestored[0] : null,
+            },
+            () =>
+              refreshRankingAfterReversal({
+                articleIds: changedRestored,
+                changedFeatureKeys: [...reversedFeatures],
+                visibleArticleIds:
+                  typeof input === 'string'
+                    ? undefined
+                    : input.visibleArticleIds,
+                includeFeedSiblings: hasExplicitUndoChange,
+                preserveHiddenArticleIds,
+                allowAutoHideReconcileUnhide: canUnhideSiblings,
+                wakePoller: false,
+              }),
+          );
+          shouldWakePoller ||= refresh.enabledArticleIds.length > 0;
+        }
       }
       serverRevision =
         restored.length > 0
@@ -2992,6 +3000,7 @@ export type RecoveryArticle = ArticleState & {
   matchedFeatures?: AutoHideAttributionFeature[];
   filterRuleMatch?: string | null;
   filterRuleType?: 'block' | 'keep' | null;
+  filterRuleScope?: 'global' | 'feed' | null;
   stateChangedAt: number | null;
 };
 
@@ -3488,7 +3497,11 @@ export function listRecoveryArticles(
     .map((row) => row.id);
   const filterRuleInfoByArticleId = new Map<
     string,
-    { matchedRule: string | null; ruleType: 'block' | 'keep' | null }
+    {
+      matchedRule: string | null;
+      ruleType: 'block' | 'keep' | null;
+      ruleScope: 'global' | 'feed' | null;
+    }
   >();
   if (filterRuleHiddenIds.length > 0) {
     const safeMeta =
@@ -3504,11 +3517,12 @@ export function listRecoveryArticles(
       );
       const filterRows = db
         .prepare(
-          `SELECT article_id, matched_rule, rule_type
+          `SELECT article_id, matched_rule, rule_type, rule_scope
            FROM (
              SELECT article_id,
                     json_extract(${safeMeta}, '$.matched_rule') AS matched_rule,
                     json_extract(${safeMeta}, '$.rule_type') AS rule_type,
+                    json_extract(${safeMeta}, '$.rule_scope') AS rule_scope,
                     ROW_NUMBER() OVER (
                       PARTITION BY article_id
                       ORDER BY timestamp DESC, rowid DESC
@@ -3525,6 +3539,7 @@ export function listRecoveryArticles(
         article_id: string;
         matched_rule: string | null;
         rule_type: string | null;
+        rule_scope: string | null;
       }>;
       for (const filterRow of filterRows) {
         const matchedRule =
@@ -3536,9 +3551,14 @@ export function listRecoveryArticles(
           filterRow.rule_type === 'block' || filterRow.rule_type === 'keep'
             ? filterRow.rule_type
             : null;
+        const ruleScope =
+          filterRow.rule_scope === 'global' || filterRow.rule_scope === 'feed'
+            ? filterRow.rule_scope
+            : null;
         filterRuleInfoByArticleId.set(filterRow.article_id, {
           matchedRule,
           ruleType,
+          ruleScope,
         });
       }
     }
@@ -3573,6 +3593,9 @@ export function listRecoveryArticles(
             filterRuleMatch: filterRuleInfo.matchedRule,
             ...(filterRuleInfo.ruleType
               ? { filterRuleType: filterRuleInfo.ruleType }
+              : {}),
+            ...(filterRuleInfo.ruleScope
+              ? { filterRuleScope: filterRuleInfo.ruleScope }
               : {}),
           }
         : {}),

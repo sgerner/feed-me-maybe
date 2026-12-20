@@ -124,6 +124,7 @@ export interface OfflineArticle {
   feed_language?: string | null;
   feed_open_mode?: string | null;
   feed_enabled?: boolean | number | null;
+  feed_hide_globally?: boolean | number | null;
   cleared_at?: number | null;
   read?: boolean | null;
   read_at?: number | null;
@@ -140,6 +141,7 @@ export interface OfflineArticle {
   matched_features?: AutoHideAttributionFeature[];
   filter_rule_match?: string | null;
   filter_rule_type?: 'block' | 'keep' | null;
+  filter_rule_scope?: 'global' | 'feed' | null;
   state_changed_at?: number | null;
   heuristic_score?: number | null;
   combined_score?: number | null;

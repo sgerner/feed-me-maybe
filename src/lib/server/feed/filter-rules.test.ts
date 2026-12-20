@@ -9,12 +9,16 @@ import {
 } from 'vitest';
 import {
   applyFeedFilterRulesToArticles,
+  evaluateCombinedFilterRules,
   evaluateFeedFilterRules,
+  GLOBAL_BLOCK_RULES_SETTING_KEY,
+  GLOBAL_KEEP_RULES_SETTING_KEY,
   MAX_FEED_FILTER_RULES_CHARS,
   normalizeFeedFilterRulesText,
   parseFeedFilterRulesFields,
   parseFilterRules,
 } from './filter-rules.ts';
+import { applySettingsMutation } from '#lib/server/settings.ts';
 import {
   createTestDb,
   insertTestArticle,
@@ -259,6 +263,106 @@ describe('feed filter rules engine', () => {
     ).toEqual({
       hide: true,
       ruleType: 'block',
+      matchedRule: 'Sponsored',
+    });
+  });
+
+  it('evaluates combined per-feed and global rules in strict precedence order', () => {
+    const feedBlockRules = parseFilterRules('title:Podcast');
+    const feedKeepRules = parseFilterRules('SQLite');
+    const globalBlockRules = parseFilterRules('Sponsored\nSQLite');
+    const globalKeepRules = parseFilterRules('Svelte');
+
+    // 1. Per-feed block rules hide matching articles first (even if per-feed keep matches)
+    expect(
+      evaluateCombinedFilterRules(
+        { title: 'Podcast: SQLite special' },
+        { feedBlockRules, feedKeepRules, globalBlockRules, globalKeepRules },
+      ),
+    ).toEqual({
+      hide: true,
+      ruleType: 'block',
+      ruleScope: 'feed',
+      matchedRule: 'title:Podcast',
+    });
+
+    // 2. Per-feed keep rules override global block rules for matching articles
+    expect(
+      evaluateCombinedFilterRules(
+        { title: 'Sponsored SQLite guide' },
+        {
+          feedBlockRules: [],
+          feedKeepRules,
+          globalBlockRules,
+          globalKeepRules,
+        },
+      ),
+    ).toEqual({ hide: false });
+
+    // 2b. Per-feed keep rules hide non-matching articles with feed scope
+    expect(
+      evaluateCombinedFilterRules(
+        { title: 'Svelte release notes' },
+        {
+          feedBlockRules: [],
+          feedKeepRules,
+          globalBlockRules,
+          globalKeepRules,
+        },
+      ),
+    ).toEqual({
+      hide: true,
+      ruleType: 'keep',
+      ruleScope: 'feed',
+      matchedRule: 'SQLite',
+    });
+
+    // 3. Global keep rules override global block rules when no per-feed keep rules exist
+    expect(
+      evaluateCombinedFilterRules(
+        { title: 'Sponsored Svelte deep dive' },
+        {
+          feedBlockRules: [],
+          feedKeepRules: [],
+          globalBlockRules,
+          globalKeepRules,
+        },
+      ),
+    ).toEqual({ hide: false });
+
+    // 3b. Global keep rules hide non-matching articles with global scope
+    expect(
+      evaluateCombinedFilterRules(
+        { title: 'Rust compiler update' },
+        {
+          feedBlockRules: [],
+          feedKeepRules: [],
+          globalBlockRules,
+          globalKeepRules,
+        },
+      ),
+    ).toEqual({
+      hide: true,
+      ruleType: 'keep',
+      ruleScope: 'global',
+      matchedRule: 'Svelte',
+    });
+
+    // 4. Global block rules hide remaining matching articles with global scope
+    expect(
+      evaluateCombinedFilterRules(
+        { title: 'Sponsored announcement' },
+        {
+          feedBlockRules: [],
+          feedKeepRules: [],
+          globalBlockRules,
+          globalKeepRules: [],
+        },
+      ),
+    ).toEqual({
+      hide: true,
+      ruleType: 'block',
+      ruleScope: 'global',
       matchedRule: 'Sponsored',
     });
   });
@@ -750,5 +854,233 @@ describe('per-feed filter rules integration (API, ingestion gating, recovery)', 
     ).run('ui-hoo-elig', hideOnOpenId, now);
     expect(hasSuppressedAutoHide(hideOnOpenId, db)).toBe(false);
     expect(isArticleEligibleForInteractiveAi(hideOnOpenId, db)).toBe(true);
+  });
+
+  it('applies global filter rules across feeds with empty per-feed rules, enforces precedence, records rule_scope, and stops hiding once cleared', () => {
+    const db = testDb.db;
+    const now = Date.now();
+    const emptyRulesFeedId = insertTestFeed(db, {
+      title: 'General Tech Feed',
+      url: 'https://example.com/general-tech.xml',
+      now,
+    });
+    const trustedFeedId = insertTestFeed(db, {
+      title: 'Trusted SQLite Feed',
+      url: 'https://example.com/trusted-sqlite.xml',
+      keepRules: 'SQLite',
+      now,
+    });
+    db.prepare('UPDATE feeds SET fetch_full_text = 1 WHERE id IN (?, ?)').run(
+      emptyRulesFeedId,
+      trustedFeedId,
+    );
+    db.prepare(
+      `INSERT INTO webhooks (id, name, url, events, secret, enabled, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 1, ?, ?)`,
+    ).run(
+      'wh-global',
+      'Global Ingest Hook',
+      'https://hooks.example.com/global-ingest',
+      JSON.stringify(['article.ingested']),
+      '',
+      now,
+      now,
+    );
+
+    expect(
+      applySettingsMutation(GLOBAL_BLOCK_RULES_SETTING_KEY, 'Sponsored\nCrypto')
+        .success,
+    ).toBe(true);
+
+    // 1. Feed with empty per-feed rules still evaluates global block rules at ingest
+    commitFetchedFeedResult({
+      feedId: emptyRulesFeedId,
+      fetchResult: {
+        success: true,
+        notModified: false,
+        title: 'General Tech Feed',
+        description: '',
+        items: [
+          {
+            guid: 'global-blocked-item',
+            url: 'https://example.com/sponsored-global',
+            title: 'Sponsored Cloud Offer',
+            author: 'Partner',
+            summary: 'Limited time deal',
+            content: '',
+            categories: ['Deals'],
+            publishedAt: new Date(now - 1000),
+          },
+          {
+            guid: 'global-visible-item',
+            url: 'https://example.com/clean-global',
+            title: 'Linux Kernel Update',
+            author: 'Maintainer',
+            summary: 'Performance improvements',
+            content: '',
+            categories: ['Linux'],
+            publishedAt: new Date(now - 2000),
+          },
+        ],
+      },
+      now,
+    });
+
+    const generalRows = db
+      .prepare(
+        'SELECT id, guid, hidden FROM articles WHERE feed_id = ? ORDER BY guid ASC',
+      )
+      .all(emptyRulesFeedId) as Array<{
+      id: string;
+      guid: string;
+      hidden: number;
+    }>;
+    const generalByGuid = new Map(generalRows.map((r) => [r.guid, r]));
+    const globalBlockedId = generalByGuid.get('global-blocked-item')!.id;
+    const globalVisibleId = generalByGuid.get('global-visible-item')!.id;
+
+    expect(generalByGuid.get('global-blocked-item')!.hidden).toBe(1);
+    expect(generalByGuid.get('global-visible-item')!.hidden).toBe(0);
+    expect(hasSuppressedAutoHide(globalBlockedId, db)).toBe(true);
+
+    // Crawl, ranking queue, and webhook deliveries exclude globally hidden item
+    const crawledIds = (
+      db
+        .prepare("SELECT payload FROM jobs WHERE type = 'article_crawl'")
+        .all() as Array<{ payload: string }>
+    ).map((j) => (JSON.parse(j.payload) as { articleId: string }).articleId);
+    expect(crawledIds).toContain(globalVisibleId);
+    expect(crawledIds).not.toContain(globalBlockedId);
+
+    const webhookPayloads = (
+      db.prepare('SELECT payload FROM webhook_deliveries').all() as Array<{
+        payload: string;
+      }>
+    ).map((row) => row.payload);
+    expect(webhookPayloads.some((p) => p.includes(globalVisibleId))).toBe(true);
+    expect(webhookPayloads.some((p) => p.includes(globalBlockedId))).toBe(
+      false,
+    );
+
+    // Hide metadata includes rule_scope: 'global' and /recovery surfaces it
+    const hideMetaRow = db
+      .prepare(
+        "SELECT metadata FROM user_interactions WHERE article_id = ? AND interaction_type = 'hide'",
+      )
+      .get(globalBlockedId) as { metadata: string };
+    expect(JSON.parse(hideMetaRow.metadata)).toEqual({
+      auto: true,
+      reason: 'filter_rule',
+      rule_type: 'block',
+      rule_scope: 'global',
+      matched_rule: 'Sponsored',
+    });
+
+    const recovery = listRecoveryArticles({ reason: 'filter_rule' });
+    const recoveredGlobal = recovery.articles.find(
+      (a) => a.id === globalBlockedId,
+    );
+    expect(recoveredGlobal).toMatchObject({
+      hideReason: 'filter_rule',
+      filterRuleType: 'block',
+      filterRuleScope: 'global',
+      filterRuleMatch: 'Sponsored',
+    });
+
+    // 2. Per-feed keep rule overrides global block rule for matching item
+    commitFetchedFeedResult({
+      feedId: trustedFeedId,
+      fetchResult: {
+        success: true,
+        notModified: false,
+        title: 'Trusted SQLite Feed',
+        description: '',
+        items: [
+          {
+            guid: 'override-by-feed-keep',
+            url: 'https://example.com/sponsored-sqlite',
+            title: 'Sponsored SQLite Benchmarks',
+            author: 'SQLite Team',
+            summary: 'Benchmarks',
+            content: '',
+            categories: ['Database'],
+            publishedAt: new Date(now - 1000),
+          },
+        ],
+      },
+      now: now + 100,
+    });
+    const overrideRow = db
+      .prepare('SELECT hidden FROM articles WHERE guid = ?')
+      .get('override-by-feed-keep') as { hidden: number };
+    expect(overrideRow.hidden).toBe(0);
+
+    // 3. Global keep rule overrides global block rule when feed has no per-feed rules
+    expect(
+      applySettingsMutation(GLOBAL_KEEP_RULES_SETTING_KEY, 'Svelte').success,
+    ).toBe(true);
+    const savedExemptId = insertTestArticle(db, {
+      feedId: emptyRulesFeedId,
+      title: 'Unrelated Saved Story',
+      saved: 1,
+      now: now + 200,
+    });
+    const globalKeepMatchedId = insertTestArticle(db, {
+      feedId: emptyRulesFeedId,
+      title: 'Sponsored Svelte 5 Guide',
+      now: now + 200,
+    });
+    const globalKeepMissedId = insertTestArticle(db, {
+      feedId: emptyRulesFeedId,
+      title: 'Regular Database News',
+      now: now + 200,
+    });
+
+    const hiddenByGlobalKeep = applyFeedFilterRulesToArticles(
+      db,
+      emptyRulesFeedId,
+      [
+        { id: savedExemptId, title: 'Unrelated Saved Story' },
+        { id: globalKeepMatchedId, title: 'Sponsored Svelte 5 Guide' },
+        { id: globalKeepMissedId, title: 'Regular Database News' },
+      ],
+      { now: now + 200 },
+    );
+    expect([...hiddenByGlobalKeep]).toEqual([globalKeepMissedId]);
+
+    const keepMissRecovery = listRecoveryArticles({ reason: 'filter_rule' });
+    expect(
+      keepMissRecovery.articles.find((a) => a.id === globalKeepMissedId),
+    ).toMatchObject({
+      filterRuleType: 'keep',
+      filterRuleScope: 'global',
+      filterRuleMatch: 'Svelte',
+    });
+
+    // 4. Clearing global rules removes all global filtering on the next batch
+    expect(
+      applySettingsMutation(
+        'global_filter_rules',
+        JSON.stringify({ global_block_rules: '', global_keep_rules: '' }),
+      ).success,
+    ).toBe(true);
+
+    const afterClearId = insertTestArticle(db, {
+      feedId: emptyRulesFeedId,
+      title: 'Sponsored Post After Clearing Global Rules',
+      now: now + 300,
+    });
+    const hiddenAfterClear = applyFeedFilterRulesToArticles(
+      db,
+      emptyRulesFeedId,
+      [
+        {
+          id: afterClearId,
+          title: 'Sponsored Post After Clearing Global Rules',
+        },
+      ],
+      { now: now + 300 },
+    );
+    expect(hiddenAfterClear.size).toBe(0);
   });
 });

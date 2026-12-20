@@ -1,3 +1,4 @@
+import { tick } from 'svelte';
 import {
   afterEach,
   beforeEach,
@@ -1842,5 +1843,151 @@ describe('unified feed sync, URL, dialog, and health helpers', () => {
     expect(onSuccess).toHaveBeenCalledWith(
       expect.objectContaining({ imported: 1, added: 1 }),
     );
+  });
+
+  it('restores focus on preview cancel after modal unmounts on tick and preserves focus moved outside the modal', async () => {
+    const body = { tagName: 'BODY', isConnected: true, focus: vi.fn() };
+    let activeEl: unknown = body;
+    const makeControl = (tagName: string) => {
+      const control = {
+        tagName,
+        isConnected: true,
+        disabled: false,
+        focus: vi.fn(() => {
+          if (control.isConnected && !control.disabled) {
+            activeEl = control;
+          }
+        }),
+      };
+      return control;
+    };
+
+    vi.stubGlobal('document', {
+      body,
+      get activeElement() {
+        return activeEl;
+      },
+    });
+
+    const previewPayload = {
+      new: [
+        {
+          status: 'new',
+          url: 'https://a.example/rss',
+          displayUrl: 'https://a.example/rss',
+          title: 'Feed A',
+          category: 'Tech',
+          duplicateCount: 0,
+        },
+      ],
+      existing: [],
+      invalid: [],
+      summary: {
+        total: 1,
+        newCount: 1,
+        existingCount: 0,
+        invalidCount: 0,
+        duplicateCount: 0,
+      },
+    };
+
+    const openPreviewAndCaptureCancel = async (
+      trigger: ReturnType<typeof makeControl>,
+      fallback: ReturnType<typeof makeControl>,
+    ) => {
+      mocks.fetchWithCsrf.mockResolvedValueOnce(Response.json(previewPayload));
+      let capturedCancel: (() => void) | undefined;
+      await importOpmlUrl('https://blogroll.example/feeds.opml', {
+        trigger: () => trigger,
+        fallbackFocus: [() => fallback],
+        onPreview: (_preview, _confirm, cancel) => {
+          capturedCancel = cancel;
+        },
+      });
+      expect(capturedCancel).toBeTypeOf('function');
+      return capturedCancel!;
+    };
+
+    // 1. Mounted modal element holds focus when cancel() runs synchronously and
+    //    unmounts before tick() resolves -> focus returns to trigger after tick().
+    const triggerBtn = makeControl('BUTTON');
+    const fallbackBtn = makeControl('BUTTON');
+    const modalCancelBtn = makeControl('BUTTON');
+    activeEl = triggerBtn;
+
+    const cancel1 = await openPreviewAndCaptureCancel(triggerBtn, fallbackBtn);
+
+    // Modal mounts and holds focus while cancel() is invoked synchronously
+    activeEl = modalCancelBtn;
+    cancel1();
+    // Simulate Svelte unmounting the modal before tick() resolves
+    modalCancelBtn.isConnected = false;
+    await tick();
+    await Promise.resolve();
+
+    expect(triggerBtn.focus).toHaveBeenCalledTimes(1);
+    expect(activeEl).toBe(triggerBtn);
+
+    // 2. If another connected element outside the modal holds focus when tick()
+    //    resolves, focus is NOT stolen back to the trigger.
+    triggerBtn.focus.mockClear();
+    fallbackBtn.focus.mockClear();
+    const otherControl = makeControl('INPUT');
+    const modalCancelBtn2 = makeControl('BUTTON');
+    activeEl = triggerBtn;
+
+    const cancel2 = await openPreviewAndCaptureCancel(triggerBtn, fallbackBtn);
+
+    activeEl = modalCancelBtn2;
+    cancel2();
+    modalCancelBtn2.isConnected = false;
+    activeEl = otherControl;
+    await tick();
+    await Promise.resolve();
+
+    expect(triggerBtn.focus).not.toHaveBeenCalled();
+    expect(fallbackBtn.focus).not.toHaveBeenCalled();
+    expect(activeEl).toBe(otherControl);
+
+    // 3. If the trigger did not have focus when starting import (hadFocus === false),
+    //    cancel() exits without stealing focus.
+    triggerBtn.focus.mockClear();
+    const modalCancelBtn3 = makeControl('BUTTON');
+    activeEl = body;
+
+    const cancel3 = await openPreviewAndCaptureCancel(triggerBtn, fallbackBtn);
+
+    activeEl = modalCancelBtn3;
+    cancel3();
+    modalCancelBtn3.isConnected = false;
+    activeEl = body;
+    await tick();
+    await Promise.resolve();
+
+    expect(triggerBtn.focus).not.toHaveBeenCalled();
+    expect(fallbackBtn.focus).not.toHaveBeenCalled();
+    expect(activeEl).toBe(body);
+
+    // 4. If capturedOrigin disconnects before cancel resolves, falls back to
+    //    options.trigger and then options.fallbackFocus.
+    triggerBtn.focus.mockClear();
+    fallbackBtn.focus.mockClear();
+    const originInput = makeControl('INPUT');
+    const modalCancelBtn4 = makeControl('BUTTON');
+    activeEl = originInput;
+
+    const cancel4 = await openPreviewAndCaptureCancel(triggerBtn, fallbackBtn);
+
+    activeEl = modalCancelBtn4;
+    originInput.isConnected = false;
+    cancel4();
+    modalCancelBtn4.isConnected = false;
+    activeEl = body;
+    await tick();
+    await Promise.resolve();
+
+    expect(originInput.focus).not.toHaveBeenCalled();
+    expect(triggerBtn.focus).toHaveBeenCalledTimes(1);
+    expect(activeEl).toBe(triggerBtn);
   });
 });

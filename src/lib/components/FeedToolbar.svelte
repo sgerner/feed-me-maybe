@@ -38,9 +38,13 @@
   const openQuickJump = getContext<(() => void) | undefined>('openQuickJump');
   let markAllReadRef = $state<{
     triggerMarkAllRead: () => void;
-    confirmPending: () => Promise<void>;
+    confirmPending: (
+      triggerEl?: HTMLButtonElement | null,
+      dialogEl?: HTMLElement | null,
+    ) => Promise<void>;
     cancelPending: () => void;
   } | null>(null);
+  let confirmDialogEl = $state<HTMLDivElement | null>(null);
   let pendingMarkReadConfirm = $state<PendingScopedMarkReadConfirm | null>(
     null,
   );
@@ -105,6 +109,7 @@
   </div>
   {#if pendingMarkReadConfirm}
     <FeedConfirmDialog
+      bind:element={confirmDialogEl}
       idPrefix="confirm-scoped-mark-read"
       tone="warning"
       class="mb-0"
@@ -113,7 +118,8 @@
       confirmLabel="Mark as read"
       busyLabel="Marking..."
       busy={markReadBusy}
-      onConfirm={() => markAllReadRef?.confirmPending()}
+      onConfirm={(triggerEl) =>
+        markAllReadRef?.confirmPending(triggerEl, confirmDialogEl)}
       onCancel={() => markAllReadRef?.cancelPending()}
     />
   {/if}
