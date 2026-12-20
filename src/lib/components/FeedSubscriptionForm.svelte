@@ -72,6 +72,7 @@
     disabled = false,
     onCancel,
     onBusyChange,
+    onBlogrollPreviewOpenChange,
     onInspectBlogroll,
     onSuccess,
   }: {
@@ -90,6 +91,7 @@
     disabled?: boolean;
     onCancel?: () => void;
     onBusyChange?: (busy: boolean) => void;
+    onBlogrollPreviewOpenChange?: (open: boolean) => void;
     onInspectBlogroll?: (
       blogrollUrl: string,
       trigger?: HTMLElement | null,
@@ -195,6 +197,9 @@
     unmounted = true;
     activePreviewController?.abort();
     activePreviewController = null;
+    if (opmlPreview !== null) {
+      onBlogrollPreviewOpenChange?.(false);
+    }
     if (loading || blogrollBusy || opmlPreview !== null) {
       onBusyChange?.(false);
     }
@@ -225,7 +230,12 @@
     getRemoteInputEl: () => viewBlogrollButtonEl,
     getRemoteSubmitEl: () => viewBlogrollButtonEl,
     setPreview: (state) => {
+      const wasOpen = opmlPreview !== null;
+      const isOpen = state !== null;
       opmlPreview = state;
+      if (wasOpen !== isOpen) {
+        onBlogrollPreviewOpenChange?.(isOpen);
+      }
       syncParentBusy();
     },
     setPreviewBusy: (busy) => {
@@ -348,7 +358,7 @@
 
   function setBusy(nextBusy: boolean) {
     loading = nextBusy;
-    onBusyChange?.(nextBusy);
+    syncParentBusy();
   }
 
   function captureFormFocusGuard(): FocusGuard | null {
