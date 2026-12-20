@@ -1635,4 +1635,417 @@ describe('snapshot score watermarks on ranked continuation pages', () => {
     expect(page2.articles.map((a) => a.id)).toEqual(['cp-3']);
     expect(page2.hasMore).toBe(false);
   });
+
+  it('clusters cross-feed articles by canonical url and external_url across ranked and chronological pages while keeping single-feed views unclustered', async () => {
+    const { getDb } = await import('./db');
+    const { initializeDatabase } = await import('./db/migrate');
+    const { queryGlobalArticlePage } = await import('./ranking');
+    const { getFeedArticles } = await import('./feed/articles');
+
+    initializeDatabase();
+    const db = getDb();
+    const now = Date.now();
+    const snapshotAt = now + 5_000;
+
+    for (const [id, title] of [
+      ['blog-feed', 'Source Blog'],
+      ['hn-feed', 'Hacker News'],
+      ['lobsters-feed', 'Lobsters'],
+    ] as const) {
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+         VALUES (?, ?, ?, 1, ?, ?)`,
+      ).run(id, `https://${id}.example/rss.xml`, title, now, now);
+    }
+
+    const insertArticle = db.prepare(
+      `INSERT INTO articles (
+        id, feed_id, guid, url, external_url, comments_url, title,
+        published_at, fetched_at, read, saved, hidden, thumbs_down, rejected,
+        heuristic_score, combined_score, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, ?, ?, ?, ?)`,
+    );
+
+    // Story A shared across 3 feeds via url + external_url with tracking params, case, trailing slash, fragment.
+    // Blog copy has highest combined_score (95), HN copy is newest (now - 1_000), Lobsters is oldest.
+    insertArticle.run(
+      'story-a-blog',
+      'blog-feed',
+      'story-a-blog',
+      'https://Blog.Example.com/launch-post/',
+      '',
+      '',
+      'Launch Post (Blog)',
+      now - 2_000,
+      now - 2_000,
+      95,
+      95,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'story-a-hn',
+      'hn-feed',
+      'story-a-hn',
+      'https://news.ycombinator.com/item?id=1001',
+      'https://blog.example.com/launch-post?utm_source=hn#top',
+      'https://news.ycombinator.com/item?id=1001',
+      'Launch Post (HN)',
+      now - 1_000,
+      now - 1_000,
+      80,
+      80,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'story-a-lobsters',
+      'lobsters-feed',
+      'story-a-lobsters',
+      'https://lobste.rs/s/abc123/launch_post',
+      'https://blog.example.com/launch-post?ref=lobsters',
+      'https://lobste.rs/s/abc123/launch_post',
+      'Launch Post (Lobsters)',
+      now - 3_000,
+      now - 3_000,
+      70,
+      70,
+      now,
+      now,
+    );
+
+    // Story B shared across 2 feeds.
+    insertArticle.run(
+      'story-b-blog',
+      'blog-feed',
+      'story-b-blog',
+      'https://blog.example.com/second-story',
+      '',
+      '',
+      'Second Story (Blog)',
+      now - 5_000,
+      now - 5_000,
+      88,
+      88,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'story-b-hn',
+      'hn-feed',
+      'story-b-hn',
+      'https://news.ycombinator.com/item?id=1002',
+      'https://blog.example.com/second-story/',
+      '',
+      'Second Story (HN)',
+      now - 4_000,
+      now - 4_000,
+      75,
+      75,
+      now,
+      now,
+    );
+
+    // Story C & D unique stories to test multi-page cursor stability.
+    insertArticle.run(
+      'story-c',
+      'lobsters-feed',
+      'story-c',
+      'https://example.com/story-c',
+      '',
+      '',
+      'Unique Story C',
+      now - 6_000,
+      now - 6_000,
+      60,
+      60,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'story-d',
+      'hn-feed',
+      'story-d',
+      'https://example.com/story-d',
+      '',
+      '',
+      'Unique Story D',
+      now - 7_000,
+      now - 7_000,
+      50,
+      50,
+      now,
+      now,
+    );
+
+    type ClusteredRow = {
+      id: string;
+      clusterMembers?: Array<{
+        id: string;
+        feedId: string;
+        feedTitle: string;
+        url: string;
+        commentsUrl: string | null;
+        read: boolean;
+      }>;
+    };
+
+    // 1. Ranked sort: selects highest-ranked copy and paginates with full page sizes and zero duplicates.
+    const rankedPage1 = queryGlobalArticlePage<ClusteredRow>(db, {
+      sort: 'ranked',
+      snapshotAt,
+      limit: 2,
+    });
+    expect(rankedPage1.articles.map((a) => a.id)).toEqual([
+      'story-a-blog',
+      'story-b-blog',
+    ]);
+    expect(rankedPage1.hasMore).toBe(true);
+    expect(rankedPage1.articles[0]?.clusterMembers).toEqual([
+      {
+        id: 'story-a-hn',
+        feedId: 'hn-feed',
+        feedTitle: 'Hacker News',
+        url: 'https://news.ycombinator.com/item?id=1001',
+        commentsUrl: 'https://news.ycombinator.com/item?id=1001',
+        read: false,
+      },
+      {
+        id: 'story-a-lobsters',
+        feedId: 'lobsters-feed',
+        feedTitle: 'Lobsters',
+        url: 'https://lobste.rs/s/abc123/launch_post',
+        commentsUrl: 'https://lobste.rs/s/abc123/launch_post',
+        read: false,
+      },
+    ]);
+    expect(rankedPage1.articles[1]?.clusterMembers).toEqual([
+      {
+        id: 'story-b-hn',
+        feedId: 'hn-feed',
+        feedTitle: 'Hacker News',
+        url: 'https://news.ycombinator.com/item?id=1002',
+        commentsUrl: 'https://news.ycombinator.com/item?id=1002',
+        read: false,
+      },
+    ]);
+
+    const rankedPage2 = queryGlobalArticlePage<ClusteredRow>(db, {
+      sort: 'ranked',
+      cursor: rankedPage1.nextCursor!,
+      limit: 2,
+    });
+    expect(rankedPage2.articles.map((a) => a.id)).toEqual([
+      'story-c',
+      'story-d',
+    ]);
+    expect(rankedPage2.hasMore).toBe(false);
+    expect(rankedPage2.articles[0]?.clusterMembers).toBeUndefined();
+    expect(rankedPage2.articles[1]?.clusterMembers).toBeUndefined();
+
+    // 2. Chronological newest sort: selects newest copy as representative and paginates cleanly.
+    const newestPage1 = queryGlobalArticlePage<ClusteredRow>(db, {
+      sort: 'newest',
+      snapshotAt,
+      limit: 2,
+    });
+    expect(newestPage1.articles.map((a) => a.id)).toEqual([
+      'story-a-hn',
+      'story-b-hn',
+    ]);
+    expect(newestPage1.articles[0]?.clusterMembers?.map((m) => m.id)).toEqual([
+      'story-a-blog',
+      'story-a-lobsters',
+    ]);
+    expect(newestPage1.hasMore).toBe(true);
+
+    const newestPage2 = queryGlobalArticlePage<ClusteredRow>(db, {
+      sort: 'newest',
+      cursor: newestPage1.nextCursor!,
+      limit: 2,
+    });
+    expect(newestPage2.articles.map((a) => a.id)).toEqual([
+      'story-c',
+      'story-d',
+    ]);
+    expect(newestPage2.hasMore).toBe(false);
+
+    // 3. Chronological oldest sort: still selects newest copy as representative, ordered oldest first.
+    const oldestPage1 = queryGlobalArticlePage<ClusteredRow>(db, {
+      sort: 'oldest',
+      snapshotAt,
+      limit: 2,
+    });
+    expect(oldestPage1.articles.map((a) => a.id)).toEqual([
+      'story-d',
+      'story-c',
+    ]);
+    expect(oldestPage1.hasMore).toBe(true);
+
+    const oldestPage2 = queryGlobalArticlePage<ClusteredRow>(db, {
+      sort: 'oldest',
+      cursor: oldestPage1.nextCursor!,
+      limit: 2,
+    });
+    expect(oldestPage2.articles.map((a) => a.id)).toEqual([
+      'story-b-hn',
+      'story-a-hn',
+    ]);
+    expect(oldestPage2.hasMore).toBe(false);
+
+    // 4. Single-feed view stays unclustered and exposes every row for that feed without clusterMembers.
+    const hnFeedPage = getFeedArticles({
+      feedId: 'hn-feed',
+      sort: 'newest',
+      snapshotAt,
+      limit: 10,
+    });
+    expect(hnFeedPage.articles.map((a) => a.id)).toEqual([
+      'story-a-hn',
+      'story-b-hn',
+      'story-d',
+    ]);
+    for (const row of hnFeedPage.articles as ClusteredRow[]) {
+      expect(row.clusterMembers).toBeUndefined();
+    }
+  });
+
+  it('keeps distinct case-sensitive path and query-value URLs separate in both ranked and chronological views', async () => {
+    const { getDb } = await import('./db');
+    const { initializeDatabase } = await import('./db/migrate');
+    const { queryGlobalArticlePage } = await import('./ranking');
+
+    initializeDatabase();
+    const db = getDb();
+    const now = Date.now();
+    const snapshotAt = now + 5_000;
+
+    for (const [id, title] of [
+      ['case-feed-a', 'Feed A'],
+      ['case-feed-b', 'Feed B'],
+    ] as const) {
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+         VALUES (?, ?, ?, 1, ?, ?)`,
+      ).run(id, `https://${id}.example/rss.xml`, title, now, now);
+    }
+
+    const insertArticle = db.prepare(
+      `INSERT INTO articles (
+        id, feed_id, guid, url, external_url, comments_url, title,
+        published_at, fetched_at, read, saved, hidden, thumbs_down, rejected,
+        heuristic_score, combined_score, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, 0, 0, 0, 0, 0, ?, ?, ?, ?)`,
+    );
+
+    // Distinct case-sensitive path IDs (/s/AbC123 vs /s/abc123)
+    insertArticle.run(
+      'path-upper',
+      'case-feed-a',
+      'path-upper',
+      'https://short.example/s/AbC123',
+      '',
+      'Upper Path Story',
+      now - 1_000,
+      now - 1_000,
+      92,
+      92,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'path-lower',
+      'case-feed-b',
+      'path-lower',
+      'https://short.example/s/abc123',
+      '',
+      'Lower Path Story',
+      now - 2_000,
+      now - 2_000,
+      90,
+      90,
+      now,
+      now,
+    );
+
+    // Distinct case-sensitive query values (?v=XyZ987 vs ?v=xyz987) via external_url
+    insertArticle.run(
+      'query-upper',
+      'case-feed-a',
+      'query-upper',
+      'https://news.ycombinator.com/item?id=2001',
+      'https://video.example/watch?v=XyZ987&utm_source=hn',
+      'Upper Query Video',
+      now - 3_000,
+      now - 3_000,
+      85,
+      85,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'query-lower',
+      'case-feed-b',
+      'query-lower',
+      'https://lobste.rs/s/vid2002',
+      'https://VIDEO.EXAMPLE/watch?v=xyz987&ref=lobsters',
+      'Lower Query Video',
+      now - 4_000,
+      now - 4_000,
+      80,
+      80,
+      now,
+      now,
+    );
+
+    type ClusteredRow = {
+      id: string;
+      clusterMembers?: Array<{ id: string }>;
+    };
+
+    const ranked = queryGlobalArticlePage<ClusteredRow>(db, {
+      sort: 'ranked',
+      snapshotAt,
+      limit: 10,
+    });
+    expect(ranked.articles.map((a) => a.id)).toEqual([
+      'path-upper',
+      'path-lower',
+      'query-upper',
+      'query-lower',
+    ]);
+    for (const row of ranked.articles) {
+      expect(row.clusterMembers).toBeUndefined();
+    }
+
+    const newest = queryGlobalArticlePage<ClusteredRow>(db, {
+      sort: 'newest',
+      snapshotAt,
+      limit: 10,
+    });
+    expect(newest.articles.map((a) => a.id)).toEqual([
+      'path-upper',
+      'path-lower',
+      'query-upper',
+      'query-lower',
+    ]);
+    for (const row of newest.articles) {
+      expect(row.clusterMembers).toBeUndefined();
+    }
+
+    const oldest = queryGlobalArticlePage<ClusteredRow>(db, {
+      sort: 'oldest',
+      snapshotAt,
+      limit: 10,
+    });
+    expect(oldest.articles.map((a) => a.id)).toEqual([
+      'query-lower',
+      'query-upper',
+      'path-lower',
+      'path-upper',
+    ]);
+    for (const row of oldest.articles) {
+      expect(row.clusterMembers).toBeUndefined();
+    }
+  });
 });

@@ -1136,6 +1136,8 @@ function hasCachedArticleChanged(
     (previous.feed_language ?? null) !== (next.feed_language ?? null) ||
     (previous.feed_open_mode ?? null) !== (next.feed_open_mode ?? null) ||
     (previous.feed_enabled ?? null) !== (next.feed_enabled ?? null) ||
+    (previous.feed_hide_globally ?? null) !==
+      (next.feed_hide_globally ?? null) ||
     (previous.cleared_at ?? null) !== (next.cleared_at ?? null) ||
     Boolean(previous.read) !== Boolean(next.read) ||
     (previous.read_at ?? null) !== (next.read_at ?? null) ||
@@ -1248,6 +1250,10 @@ function normalizeArticleFlags<T extends OfflineArticle>(article: T): T {
       : {}),
     ...(article.feed_enabled !== undefined && article.feed_enabled !== null
       ? { feed_enabled: Boolean(article.feed_enabled) }
+      : {}),
+    ...(article.feed_hide_globally !== undefined &&
+    article.feed_hide_globally !== null
+      ? { feed_hide_globally: Boolean(article.feed_hide_globally) }
       : {}),
     ...(article.boosted !== undefined && article.boosted !== null
       ? { boosted: Boolean(article.boosted) }
@@ -5712,6 +5718,7 @@ export type ReconcileCachedFeedAction =
   | {
       type: 'update';
       enabled?: boolean;
+      hideGlobally?: boolean;
       title?: string | null;
       category?: string | null;
       openMode?: string | null;
@@ -5720,6 +5727,7 @@ export type ReconcileCachedFeedAction =
 export type ReconcileCachedFeedUpdateEntry = {
   id: string;
   enabled?: boolean;
+  hideGlobally?: boolean;
   title?: string | null;
   category?: string | null;
   openMode?: string | null;
@@ -5846,6 +5854,15 @@ function reconcileDigestPayloadForFeed(
     record.category.trim().length > 0
       ? record.category.trim()
       : null;
+  const hasDigestCategory =
+    typeof record.category === 'string' && record.category.trim().length > 0;
+  const hasDigestFeedId =
+    typeof record.feedId === 'string' && record.feedId.trim().length > 0;
+  const isUnscopedDigest = !hasDigestCategory && !hasDigestFeedId;
+  const removeFeedFromUnscopedDigest =
+    action.type === 'update' &&
+    action.hideGlobally === true &&
+    isUnscopedDigest;
   const digestCategoryKey = rawDigestCategory
     ? normalizeCategoryKey(rawDigestCategory)
     : '';
@@ -5955,7 +5972,7 @@ function reconcileDigestPayloadForFeed(
       if (artId) removedIds.add(artId);
       return { keep: false, article: null };
     }
-    if (action.enabled === false) {
+    if (action.enabled === false || removeFeedFromUnscopedDigest) {
       changed = true;
       if (artId) removedIds.add(artId);
       return { keep: false, article: null };
@@ -6124,6 +6141,7 @@ function reconcileDigestPayloadForFeed(
             )
           : action.type === 'delete' ||
               removeFeedFromCategoryDigest ||
+              removeFeedFromUnscopedDigest ||
               (action.type === 'update' && action.enabled === false)
             ? rawFeedIds.filter((id) => id !== feedId)
             : rawFeedIds;
@@ -6247,6 +6265,7 @@ function reconcileDigestPayloadForFeed(
         action.type === 'delete' ||
         action.type === 'clear' ||
         removeFeedFromCategoryDigest ||
+        removeFeedFromUnscopedDigest ||
         (action.type === 'update' && action.enabled === false)
       ) {
         changed = true;
@@ -6502,19 +6521,24 @@ async function reconcileCachedLayoutSummaryForFeedMap(
 async function reconcileCachedFeedMap(
   userScope: string,
   actionsByFeedId: ReadonlyMap<string, ReconcileCachedFeedAction>,
-): Promise<void> {
-  if (actionsByFeedId.size === 0) return;
+): Promise<{ unhiddenGlobally: boolean }> {
+  if (actionsByFeedId.size === 0) return { unhiddenGlobally: false };
 
   const generation = clearGeneration;
   return serialize(async () => {
     const scope = await resolveWritableScopeInternal(userScope, generation);
-    if (!scope || generation !== clearGeneration) return;
+    if (!scope || generation !== clearGeneration) {
+      return { unhiddenGlobally: false };
+    }
     const timestamp = now();
     const { hideOnOpen: defaultHideOnOpen } =
       await getOfflineGlobalSettingsInternal(scope);
     const existing = await getScopedArticles(scope);
     const pending = await getAllRecords<OfflineMutation>('outbox');
-    if (generation !== clearGeneration) return;
+    if (generation !== clearGeneration) {
+      return { unhiddenGlobally: false };
+    }
+    let unhiddenGlobally = false;
     const activeByArticleId = buildActiveMutationsByArticleId(scope, pending);
     const protectedSavedKeys = getProtectedSavedKeys(
       existing,
@@ -6554,7 +6578,9 @@ async function reconcileCachedFeedMap(
       actionsByFeedId,
       previousFeedCategories,
     );
-    if (generation !== clearGeneration) return;
+    if (generation !== clearGeneration) {
+      return { unhiddenGlobally: false };
+    }
 
     for (const article of existing) {
       const action = article.feed_id
@@ -6598,12 +6624,20 @@ async function reconcileCachedFeedMap(
         continue;
       }
       if (action.type !== 'update') continue;
+      const wasHiddenGlobally =
+        article.feed_hide_globally === true || article.feed_hide_globally === 1;
+      if (action.hideGlobally === false && wasHiddenGlobally) {
+        unhiddenGlobally = true;
+      }
       const isDisabled =
         action.enabled === false ||
         (action.enabled === undefined &&
           (article.feed_enabled === false || article.feed_enabled === 0));
+      const isHiddenGlobally =
+        action.hideGlobally === true ||
+        (action.hideGlobally === undefined && wasHiddenGlobally);
       if (
-        isDisabled &&
+        (isDisabled || isHiddenGlobally) &&
         !isSavedOrProtected &&
         !isHistoryItem &&
         !isRecoveryItem
@@ -6617,6 +6651,9 @@ async function reconcileCachedFeedMap(
             ...resolved,
             ...(action.enabled !== undefined
               ? { feed_enabled: action.enabled }
+              : {}),
+            ...(action.hideGlobally !== undefined
+              ? { feed_hide_globally: action.hideGlobally }
               : {}),
             ...(action.title !== undefined ? { feed_title: action.title } : {}),
             ...(action.openMode !== undefined
@@ -6632,7 +6669,9 @@ async function reconcileCachedFeedMap(
       );
     }
 
-    if (generation !== clearGeneration) return;
+    if (generation !== clearGeneration) {
+      return { unhiddenGlobally: false };
+    }
     if (deletedArticleIds.size > 0) {
       const removedOutboxIds = pending
         .filter(
@@ -6739,6 +6778,7 @@ async function reconcileCachedFeedMap(
         [...deletedDigestKeys],
       );
     }
+    return { unhiddenGlobally };
   });
 }
 
@@ -6755,7 +6795,7 @@ export async function reconcileCachedFeeds(
       actionsByFeedId.set(id, action);
     }
   }
-  return reconcileCachedFeedMap(userScope, actionsByFeedId);
+  await reconcileCachedFeedMap(userScope, actionsByFeedId);
 }
 
 export async function reconcileCachedFeed(
@@ -6777,12 +6817,15 @@ export async function reconcileCachedFeedUpdates(
     actionsByFeedId.set(id, {
       type: 'update',
       ...(entry.enabled !== undefined ? { enabled: entry.enabled } : {}),
+      ...(entry.hideGlobally !== undefined
+        ? { hideGlobally: entry.hideGlobally }
+        : {}),
       ...(entry.title !== undefined ? { title: entry.title } : {}),
       ...(entry.category !== undefined ? { category: entry.category } : {}),
       ...(entry.openMode !== undefined ? { openMode: entry.openMode } : {}),
     });
   }
-  return reconcileCachedFeedMap(userScope, actionsByFeedId);
+  await reconcileCachedFeedMap(userScope, actionsByFeedId);
 }
 
 function triggerOfflineBodyRefreshIfOnline(
@@ -6796,6 +6839,7 @@ function triggerOfflineBodyRefreshIfOnline(
 
 export type SyncOfflineFeedActionOptions = {
   resumed?: boolean;
+  unhiddenGlobally?: boolean;
   fetchImpl?: typeof fetch;
 };
 
@@ -6806,8 +6850,22 @@ export async function syncOfflineFeedAction(
   options: SyncOfflineFeedActionOptions = {},
 ): Promise<void> {
   const scope = userScope?.trim() || 'admin';
-  await reconcileCachedFeeds(scope, feedIds, action);
-  if (options.resumed && action.type === 'update' && action.enabled === true) {
+  const ids = typeof feedIds === 'string' ? [feedIds] : feedIds;
+  const actionsByFeedId = new Map<string, ReconcileCachedFeedAction>();
+  for (const rawId of ids) {
+    const id = typeof rawId === 'string' ? rawId.trim() : '';
+    if (id.length > 0) {
+      actionsByFeedId.set(id, action);
+    }
+  }
+  const result = await reconcileCachedFeedMap(scope, actionsByFeedId);
+  if (
+    action.type === 'update' &&
+    action.enabled === true &&
+    (options.resumed ||
+      options.unhiddenGlobally ||
+      (action.hideGlobally === false && result.unhiddenGlobally))
+  ) {
     triggerOfflineBodyRefreshIfOnline(scope, options.fetchImpl);
   }
 }
@@ -7587,7 +7645,9 @@ export async function getOfflineStorageSummary(
       article.hidden !== true &&
       article.cleared_at == null &&
       article.feed_enabled !== false &&
-      article.feed_enabled !== 0,
+      article.feed_enabled !== 0 &&
+      article.feed_hide_globally !== true &&
+      article.feed_hide_globally !== 1,
   ).length;
   const savedArticleCount = scopedArticles.filter(
     (article) => article.saved === true,

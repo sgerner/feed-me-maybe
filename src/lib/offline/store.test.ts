@@ -9117,4 +9117,214 @@ describe('offline article cache', () => {
     }
     vi.restoreAllMocks();
   });
+
+  it('normalizes feed_hide_globally, excludes globally hidden unread items from storage summary, reconciles feed/digest caches, and refreshes on unhide', async () => {
+    vi.stubGlobal('navigator', { onLine: true });
+    try {
+      await activateOfflineUser('reader');
+      await cacheArticles('reader', [
+        {
+          id: 'hg-unread',
+          feed_id: 'feed-hg',
+          feed_category: 'Systems',
+          feed_enabled: 1,
+          feed_hide_globally: 0,
+          url: 'https://hg.example/unread',
+          title: 'HG Unread',
+          read: false,
+          saved: false,
+        },
+        {
+          id: 'hg-saved-unread',
+          feed_id: 'feed-hg',
+          feed_category: 'Systems',
+          feed_enabled: 1,
+          feed_hide_globally: 0,
+          url: 'https://hg.example/saved',
+          title: 'HG Saved Unread',
+          read: false,
+          saved: true,
+        },
+        {
+          id: 'hg-history',
+          feed_id: 'feed-hg',
+          feed_category: 'Systems',
+          feed_enabled: 1,
+          feed_hide_globally: 0,
+          url: 'https://hg.example/history',
+          title: 'HG History',
+          read: true,
+          read_at: 10_000,
+          saved: false,
+        },
+        {
+          id: 'visible-unread',
+          feed_id: 'feed-visible',
+          feed_category: 'Systems',
+          feed_enabled: 1,
+          feed_hide_globally: 0,
+          url: 'https://vis.example/unread',
+          title: 'Visible Unread',
+          read: false,
+          saved: false,
+        },
+      ]);
+
+      // Numeric 0/1 normalized to boolean
+      expect(
+        (await getCachedArticleById('reader', 'hg-unread'))?.feed_hide_globally,
+      ).toBe(false);
+
+      await cacheDigest('reader', {
+        id: 'briefing-7',
+        generatedAt: 10_000,
+        payload: {
+          days: 7,
+          allArticles: [
+            { id: 'hg-unread', feed_id: 'feed-hg', read: false, saved: false },
+            {
+              id: 'visible-unread',
+              feed_id: 'feed-visible',
+              read: false,
+              saved: false,
+            },
+          ],
+          activeFeeds: [
+            { feedId: 'feed-hg', title: 'HG Feed', count: 1 },
+            { feedId: 'feed-visible', title: 'Visible Feed', count: 1 },
+          ],
+        },
+      });
+      await cacheDigest('reader', {
+        id: 'briefing-cat-Systems-7',
+        generatedAt: 10_000,
+        payload: {
+          days: 7,
+          category: 'Systems',
+          allArticles: [
+            { id: 'hg-unread', feed_id: 'feed-hg', read: false, saved: false },
+            {
+              id: 'visible-unread',
+              feed_id: 'feed-visible',
+              read: false,
+              saved: false,
+            },
+          ],
+        },
+      });
+
+      const beforeSummary = await getOfflineStorageSummary('reader');
+      expect(beforeSummary.unreadArticleCount).toBe(3);
+      expect(beforeSummary.savedArticleCount).toBe(1);
+
+      // Enabling hideGlobally prunes non-protected unread articles, marks retained items,
+      // and prunes the feed from unscoped digests while keeping category-scoped digests.
+      await reconcileCachedFeed('reader', 'feed-hg', {
+        type: 'update',
+        enabled: true,
+        hideGlobally: true,
+      });
+
+      expect(await getCachedArticleById('reader', 'hg-unread')).toBeNull();
+      const retainedSaved = await getCachedArticleById(
+        'reader',
+        'hg-saved-unread',
+      );
+      const retainedHistory = await getCachedArticleById(
+        'reader',
+        'hg-history',
+      );
+      expect(retainedSaved?.feed_hide_globally).toBe(true);
+      expect(retainedHistory?.feed_hide_globally).toBe(true);
+
+      const afterHideSummary = await getOfflineStorageSummary('reader');
+      expect(afterHideSummary.unreadArticleCount).toBe(1);
+      expect(afterHideSummary.savedArticleCount).toBe(1);
+
+      const digests = await getCachedDigests('reader');
+      const unscopedDigest = digests.find((d) => d.id === 'briefing-7');
+      const unscopedArticles = (
+        unscopedDigest?.payload as { allArticles: Array<{ id: string }> }
+      ).allArticles;
+      expect(unscopedArticles.map((a) => a.id)).toEqual(['visible-unread']);
+
+      const categoryDigest = digests.find(
+        (d) => d.id === 'briefing-cat-Systems-7',
+      );
+      const categoryArticles = (
+        categoryDigest?.payload as { allArticles: Array<{ id: string }> }
+      ).allArticles;
+      expect(categoryArticles.map((a) => a.id)).toEqual([
+        'hg-unread',
+        'visible-unread',
+      ]);
+
+      // Disabling hideGlobally on a disabled feed does NOT trigger online body refresh.
+      const fetchImpl = vi.fn(async () =>
+        Response.json({
+          articles: [
+            {
+              id: 'hg-refreshed',
+              feed_id: 'feed-hg',
+              feed_category: 'Systems',
+              feed_enabled: 1,
+              feed_hide_globally: 0,
+              url: 'https://hg.example/refreshed',
+              title: 'HG Refreshed',
+              content: '<p>Refreshed body</p>',
+              read: false,
+            },
+          ],
+          savedArticles: [
+            {
+              id: 'hg-saved-unread',
+              feed_id: 'feed-hg',
+              feed_category: 'Systems',
+              feed_enabled: 1,
+              feed_hide_globally: 0,
+              url: 'https://hg.example/saved',
+              title: 'HG Saved Unread',
+              content: '<p>Saved body</p>',
+              read: false,
+              saved: true,
+            },
+          ],
+        }),
+      );
+      await syncOfflineFeedAction(
+        'reader',
+        ['feed-hg'],
+        { type: 'update', enabled: false, hideGlobally: false },
+        { unhiddenGlobally: true, fetchImpl },
+      );
+      expect(fetchImpl).not.toHaveBeenCalled();
+
+      // Re-hide then unhide on an enabled feed triggers online body refresh.
+      await reconcileCachedFeed('reader', 'feed-hg', {
+        type: 'update',
+        enabled: true,
+        hideGlobally: true,
+      });
+      await syncOfflineFeedAction(
+        'reader',
+        ['feed-hg'],
+        { type: 'update', enabled: true, hideGlobally: false },
+        { unhiddenGlobally: true, fetchImpl },
+      );
+      await vi.waitFor(async () => {
+        expect(fetchImpl).toHaveBeenCalledWith(
+          '/api/offline/articles',
+          expect.anything(),
+        );
+        const refreshed = await getCachedArticleById('reader', 'hg-refreshed');
+        expect(refreshed?.feed_hide_globally).toBe(false);
+      });
+      expect(
+        (await getCachedArticleById('reader', 'hg-saved-unread'))
+          ?.feed_hide_globally,
+      ).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

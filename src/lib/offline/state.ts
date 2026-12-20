@@ -163,6 +163,7 @@ export function matchesOfflineVisibility(
     rejected?: boolean | number | null;
     thumbs_down?: boolean | number | null;
     feed_enabled?: boolean | number | null;
+    feed_hide_globally?: boolean | number | null;
     feed_category?: string | null;
     cleared_at?: number | null;
     saved?: boolean | number | null;
@@ -220,6 +221,13 @@ export function matchesOfflineVisibility(
   if (
     !targetFeedId &&
     (article.feed_enabled === false || article.feed_enabled === 0)
+  ) {
+    return false;
+  }
+  if (
+    !targetFeedId &&
+    !categoryKey &&
+    (article.feed_hide_globally === true || article.feed_hide_globally === 1)
   ) {
     return false;
   }

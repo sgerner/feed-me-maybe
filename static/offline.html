@@ -14,7 +14,7 @@
         color: #e2e8f0;
       }
       body {
-        max-width: 46rem;
+        max-width: var(--reader-max-width, 46rem);
         margin: 0 auto;
         padding: 2rem 1rem 4rem;
         overflow-x: hidden;
@@ -187,6 +187,11 @@
         line-height: 1.65;
         overflow-wrap: anywhere;
         word-break: break-word;
+      }
+      .article-body {
+        font-family: var(--reader-font-family, system-ui, sans-serif);
+        font-size: calc(1rem * var(--reader-font-scale, 1));
+        line-height: var(--reader-line-height, 1.65);
       }
       .article-hero {
         margin: 0 0 1rem;
