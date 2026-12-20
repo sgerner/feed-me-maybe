@@ -194,6 +194,15 @@
   const MAX_VISIBLE_ARTICLE_IDS = 30;
   const VISIBLE_ARTICLE_RECENCY_MS = 10 * 60 * 1000;
 
+  type ClusterMember = {
+    id: string;
+    feedId: string;
+    feedTitle: string;
+    url: string;
+    commentsUrl?: string | null;
+    read?: boolean | null;
+  };
+
   type Article = {
     id: string;
     url: string;
@@ -238,7 +247,49 @@
     reading_checkpoint_heading_text?: string | null;
     reading_checkpoint_updated_at?: number | null;
     local_only?: boolean;
+    clusterMembers?: ClusterMember[];
   };
+
+  const CLUSTER_PROPAGATED_ACTIONS = new Set<InteractionType>([
+    'read',
+    'unread',
+    'hide',
+    'thumbs_down',
+  ]);
+  const expandedClusterIds = new SvelteSet<string>();
+
+  function toggleClusterExpanded(articleId: string): void {
+    if (expandedClusterIds.has(articleId)) {
+      expandedClusterIds.delete(articleId);
+    } else {
+      expandedClusterIds.add(articleId);
+    }
+  }
+
+  function getClusterSiblingFeedCount(article: Article): number {
+    const members = article.clusterMembers;
+    if (!members || members.length === 0) return 0;
+    const distinctOtherFeeds = new SvelteSet<string>();
+    for (const member of members) {
+      if (member.feedId && member.feedId !== article.feed_id) {
+        distinctOtherFeeds.add(member.feedId);
+      }
+    }
+    return distinctOtherFeeds.size > 0
+      ? distinctOtherFeeds.size
+      : members.length;
+  }
+
+  function resolveMergedDiscussionUrl(article: Article): string {
+    const primary = resolveArticleDiscussionUrl(article);
+    if (primary) return primary;
+    const members = article.clusterMembers;
+    if (!members) return '';
+    for (const member of members) {
+      if (member.commentsUrl) return member.commentsUrl;
+    }
+    return '';
+  }
 
   let {
     articles = $bindable(),
@@ -1604,9 +1655,31 @@
     const visibleArticleIds = needsVisibilityContext
       ? getVisibleArticleContext(articleId)
       : undefined;
-    const nextArticle = previousArticle
+    const clusterTargetIds =
+      previousArticle?.clusterMembers?.length &&
+      CLUSTER_PROPAGATED_ACTIONS.has(type)
+        ? Array.from(
+            new Set([
+              articleId,
+              ...previousArticle.clusterMembers.map((member) => member.id),
+            ]),
+          )
+        : undefined;
+    const baseNextArticle = previousArticle
       ? applyTriageActionToArticle(previousArticle, type)
       : null;
+    const nextArticle =
+      baseNextArticle &&
+      baseNextArticle.clusterMembers?.length &&
+      (type === 'read' || type === 'unread')
+        ? {
+            ...baseNextArticle,
+            clusterMembers: baseNextArticle.clusterMembers.map((member) => ({
+              ...member,
+              read: type === 'read',
+            })),
+          }
+        : baseNextArticle;
     const shouldRemove =
       nextArticle && matchesArticleFilter
         ? !matchesArticleFilter(nextArticle)
@@ -1713,6 +1786,7 @@
         : undefined;
       const result = await executeArticleTriage({
         articleId,
+        ...(clusterTargetIds ? { articleIds: clusterTargetIds } : {}),
         action: type,
         scope: offlineScope(),
         visibleArticleIds,
@@ -1804,6 +1878,17 @@
                 : {}),
               ...(!after.read && 'read_at' in previousArticle
                 ? { read_at: null }
+                : {}),
+              ...(previousArticle.clusterMembers?.length &&
+              (type === 'read' || type === 'unread')
+                ? {
+                    clusterMembers: previousArticle.clusterMembers.map(
+                      (member) => ({
+                        ...member,
+                        read: after.read,
+                      }),
+                    ),
+                  }
                 : {}),
             }
           : null;
@@ -4591,7 +4676,10 @@
       {@const overflowPlacement = overflowMenuPlacements[article.id] ?? 'up'}
       {@const overflowMaxHeight = overflowMenuMaxHeights[article.id] ?? null}
       {@const isOverflowOpen = openOverflowArticleId === article.id}
-      {@const discussionHref = resolveArticleDiscussionUrl(article)}
+      {@const discussionHref = resolveMergedDiscussionUrl(article)}
+      {@const clusterMembers = article.clusterMembers ?? []}
+      {@const clusterSiblingFeedCount = getClusterSiblingFeedCount(article)}
+      {@const isClusterExpanded = expandedClusterIds.has(article.id)}
       {@const showSavedProgress =
         isSaved &&
         typeof article.reading_progress_ratio === 'number' &&
@@ -4736,6 +4824,44 @@
                   {/if}
                 </span>
               </span>
+              {#if clusterMembers.length > 0}
+                <button
+                  type="button"
+                  data-cluster-toggle={article.id}
+                  data-card-action
+                  aria-expanded={isClusterExpanded}
+                  aria-controls="cluster-sources-{article.id}"
+                  class="article-cluster-badge inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium text-surface-100 transition-colors hover:bg-surface-700/90 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary-400"
+                  style="background: rgb(255 255 255 / 14%); border: 1px solid rgb(255 255 255 / 20%);"
+                  onpointerdown={(e) => e.stopPropagation()}
+                  onpointerup={(e) => e.stopPropagation()}
+                  onclick={(e) => {
+                    e.stopPropagation();
+                    toggleClusterExpanded(article.id);
+                  }}
+                >
+                  <span>
+                    Also in {clusterSiblingFeedCount}
+                    {clusterSiblingFeedCount === 1 ? 'feed' : 'feeds'}
+                  </span>
+                  <svg
+                    xmlns="http://www.w3.org/2000/svg"
+                    width="11"
+                    height="11"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2.25"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    aria-hidden="true"
+                    class="transition-transform duration-150"
+                    class:rotate-180={isClusterExpanded}
+                  >
+                    <path d="m6 9 6 6 6-6" />
+                  </svg>
+                </button>
+              {/if}
               <span class="flex items-center gap-1">
                 <svg
                   xmlns="http://www.w3.org/2000/svg"
@@ -4792,6 +4918,52 @@
                 </span>
               {/if}
             </div>
+
+            {#if clusterMembers.length > 0 && isClusterExpanded}
+              <div
+                id="cluster-sources-{article.id}"
+                data-cluster-panel={article.id}
+                data-card-action-cluster
+                role="region"
+                aria-label="Other feeds covering {article.title}"
+                class="mb-2.5 rounded-md border border-surface-700/80 bg-surface-950/75 px-3 py-2 text-xs text-surface-200 backdrop-blur-sm"
+              >
+                <ul class="space-y-1.5">
+                  {#each clusterMembers as member (member.id)}
+                    <li
+                      class="flex flex-wrap items-center justify-between gap-2"
+                    >
+                      <div class="flex min-w-0 items-center gap-2">
+                        <a
+                          href={`/articles/${encodeURIComponent(member.id)}`}
+                          class="truncate font-medium text-surface-100 underline-offset-2 hover:text-primary-300 hover:underline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary-400"
+                          onclick={(e) => e.stopPropagation()}
+                        >
+                          {member.feedTitle || 'Unknown'}
+                        </a>
+                        {#if member.read}
+                          <span class="text-[10px] text-surface-400">Read</span>
+                        {/if}
+                      </div>
+                      {#if member.commentsUrl}
+                        <a
+                          href={member.commentsUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          referrerpolicy="no-referrer"
+                          class="inline-flex shrink-0 items-center gap-1 text-[11px] text-primary-300 underline-offset-2 hover:text-primary-200 hover:underline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary-400"
+                          aria-label="Discussion on {member.feedTitle ||
+                            'Unknown'}"
+                          onclick={(e) => e.stopPropagation()}
+                        >
+                          Discussion
+                        </a>
+                      {/if}
+                    </li>
+                  {/each}
+                </ul>
+              </div>
+            {/if}
 
             <h2
               id="article-title-{article.id}"

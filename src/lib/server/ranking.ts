@@ -15,6 +15,7 @@ import {
   getScoreHistoryWatermark,
   getServerStateRevision,
 } from '#lib/server/state-revision.ts';
+import { resolveArticleDiscussionUrl } from '#lib/utils/article-links.ts';
 
 export {
   ArticleCursorError,
@@ -749,6 +750,8 @@ type GlobalStreamFilterOptions = {
   snapshotAt?: number;
   afterSnapshotAt?: number;
   excludeIds?: readonly string[];
+  articleAlias?: string;
+  feedAlias?: string;
 };
 
 export function buildGlobalStreamFilter(
@@ -756,12 +759,14 @@ export function buildGlobalStreamFilter(
 ): { whereClause: string; params: Array<string | number> } {
   const parts: string[] = [];
   const params: Array<string | number> = [];
+  const a = options.articleAlias ?? 'a';
+  const f = options.feedAlias ?? 'f';
 
   const category = normalizeCategory(options.category);
   if (!options.feedId) {
-    parts.push('f.enabled = 1');
+    parts.push(`${f}.enabled = 1`);
     if (!category) {
-      parts.push('COALESCE(f.hide_globally, 0) = 0');
+      parts.push(`COALESCE(${f}.hide_globally, 0) = 0`);
     }
   }
   if (
@@ -769,7 +774,7 @@ export function buildGlobalStreamFilter(
     Number.isSafeInteger(options.visibleSnapshotAt)
   ) {
     const snapshotVisible = buildSnapshotVisibleClause(
-      'a',
+      a,
       options.visibleSnapshotAt,
       options.watermarks,
     );
@@ -777,21 +782,21 @@ export function buildGlobalStreamFilter(
     params.push(...snapshotVisible.params);
   } else if (options.includeArticleId && options.anchorVisibility !== false) {
     parts.push(
-      'a.cleared_at IS NULL',
-      '((a.hidden = 0 AND a.thumbs_down = 0 AND COALESCE(a.rejected, 0) = 0) OR a.id = ?)',
+      `${a}.cleared_at IS NULL`,
+      `((${a}.hidden = 0 AND ${a}.thumbs_down = 0 AND COALESCE(${a}.rejected, 0) = 0) OR ${a}.id = ?)`,
     );
     params.push(options.includeArticleId);
   } else {
     parts.push(
-      'a.hidden = 0',
-      'a.thumbs_down = 0',
-      'COALESCE(a.rejected, 0) = 0',
-      'a.cleared_at IS NULL',
+      `${a}.hidden = 0`,
+      `${a}.thumbs_down = 0`,
+      `COALESCE(${a}.rejected, 0) = 0`,
+      `${a}.cleared_at IS NULL`,
     );
   }
 
   if (category) {
-    parts.push('normalize_category(f.category) = ?');
+    parts.push(`normalize_category(${f}.category) = ?`);
     params.push(category);
   }
 
@@ -801,22 +806,22 @@ export function buildGlobalStreamFilter(
       Number.isSafeInteger(options.unreadSnapshotAt)
     ) {
       const snapshotUnread = buildSnapshotUnreadClause(
-        'a',
+        a,
         options.unreadSnapshotAt,
         options.watermarks,
       );
       parts.push(snapshotUnread.sql);
       params.push(...snapshotUnread.params);
     } else if (options.includeArticleId) {
-      parts.push('(a.read = 0 OR a.id = ?)');
+      parts.push(`(${a}.read = 0 OR ${a}.id = ?)`);
       params.push(options.includeArticleId);
     } else {
-      parts.push('a.read = 0');
+      parts.push(`${a}.read = 0`);
     }
   }
 
   if (options.feedId) {
-    parts.push('a.feed_id = ?');
+    parts.push(`${a}.feed_id = ?`);
     params.push(options.feedId);
   }
 
@@ -825,18 +830,20 @@ export function buildGlobalStreamFilter(
     Number.isSafeInteger(options.afterSnapshotAt) &&
     options.afterSnapshotAt >= 0
   ) {
-    parts.push('a.fetched_at > ?');
+    parts.push(`${a}.fetched_at > ?`);
     params.push(options.afterSnapshotAt);
   } else if (
     options.snapshotAt !== undefined &&
     Number.isSafeInteger(options.snapshotAt)
   ) {
-    parts.push('a.fetched_at <= ?');
+    parts.push(`${a}.fetched_at <= ?`);
     params.push(options.snapshotAt);
   }
 
   if (options.excludeIds && options.excludeIds.length > 0) {
-    parts.push(`a.id NOT IN (${options.excludeIds.map(() => '?').join(', ')})`);
+    parts.push(
+      `${a}.id NOT IN (${options.excludeIds.map(() => '?').join(', ')})`,
+    );
     params.push(...options.excludeIds);
   }
 
@@ -853,9 +860,19 @@ const ARTICLE_COLUMNS = `
   f.title as feed_title, f.category as feed_category, f.url as feed_url, f.open_mode as feed_open_mode
 `;
 
+export type ArticleClusterMember = {
+  id: string;
+  feedId: string;
+  feedTitle: string;
+  url: string;
+  commentsUrl: string | null;
+  read: boolean;
+};
+
 type GlobalArticlePageOptions = {
   category?: string | null;
   feedId?: string | null;
+  clusterByCanonicalUrl?: boolean;
   unreadOnly?: boolean;
   sort?: ArticleSort | string | null;
   snapshotAt?: number;
@@ -879,14 +896,98 @@ type InternalScoredRow = Record<string, unknown> & {
   id: string;
   _cursor_score?: number;
   _cursor_ts: number;
+  _cluster_members_json?: string | null;
 };
+
+type RawClusterMember = {
+  id?: unknown;
+  feedId?: unknown;
+  feedTitle?: unknown;
+  url?: unknown;
+  externalUrl?: unknown;
+  commentsUrl?: unknown;
+  read?: unknown;
+};
+
+function parseClusterMembers(
+  raw: string | null | undefined,
+): ArticleClusterMember[] | undefined {
+  if (!raw) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed) || parsed.length === 0) return undefined;
+    const members: ArticleClusterMember[] = [];
+    for (const item of parsed as RawClusterMember[]) {
+      if (!item || typeof item !== 'object' || typeof item.id !== 'string') {
+        continue;
+      }
+      const url = typeof item.url === 'string' ? item.url : '';
+      const externalUrl =
+        typeof item.externalUrl === 'string' ? item.externalUrl : '';
+      const rawCommentsUrl =
+        typeof item.commentsUrl === 'string' ? item.commentsUrl : '';
+      const discussionUrl =
+        resolveArticleDiscussionUrl({
+          url,
+          external_url: externalUrl,
+          comments_url: rawCommentsUrl,
+        }) || null;
+      members.push({
+        id: item.id,
+        feedId: typeof item.feedId === 'string' ? item.feedId : '',
+        feedTitle:
+          typeof item.feedTitle === 'string' && item.feedTitle.trim()
+            ? item.feedTitle
+            : 'Unknown',
+        url,
+        commentsUrl: discussionUrl,
+        read: Boolean(item.read),
+      });
+    }
+    return members.length > 0 ? members : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function canonicalUrlBucketExpression(alias: string): string {
+  const raw = `COALESCE(NULLIF(TRIM(${alias}.external_url), ''), TRIM(${alias}.url))`;
+  return `LOWER(RTRIM(CASE WHEN INSTR(${raw}, '?') > 0 AND (INSTR(${raw}, '#') = 0 OR INSTR(${raw}, '?') < INSTR(${raw}, '#')) THEN SUBSTR(${raw}, 1, INSTR(${raw}, '?') - 1) WHEN INSTR(${raw}, '#') > 0 THEN SUBSTR(${raw}, 1, INSTR(${raw}, '#') - 1) ELSE ${raw} END, '/'))`;
+}
+
+const CLUSTER_MEMBERS_SELECT_SQL = `(
+  SELECT json_group_array(
+    json_object(
+      'id', cm.id,
+      'feedId', cm.feed_id,
+      'feedTitle', COALESCE(cm.feed_title, ''),
+      'url', cm.url,
+      'externalUrl', COALESCE(cm.external_url, ''),
+      'commentsUrl', COALESCE(cm.comments_url, ''),
+      'read', cm.read
+    )
+  )
+  FROM (
+    SELECT ma.id, ma.feed_id, mf.title AS feed_title, ma.url, ma.external_url, ma.comments_url, ma.read
+    FROM clustered c
+    JOIN articles ma ON ma.id = c.id
+    JOIN feeds mf ON mf.id = ma.feed_id
+    WHERE c.cluster_key = p.cluster_key
+      AND c.id != p.id
+    ORDER BY c.cluster_rank ASC
+  ) cm
+) AS _cluster_members_json`;
 
 function stripCursorColumns<T extends Record<string, unknown>>(
   row: InternalScoredRow,
 ): T {
-  const { _cursor_score, _cursor_ts, ...rest } = row;
+  const { _cursor_score, _cursor_ts, _cluster_members_json, ...rest } = row;
   void _cursor_score;
   void _cursor_ts;
+  const clusterMembers = parseClusterMembers(_cluster_members_json);
+  if (clusterMembers) {
+    return { ...rest, clusterMembers } as unknown as T;
+  }
   return rest as unknown as T;
 }
 
@@ -895,10 +996,13 @@ function executeGlobalArticleQuery(
   config: {
     preWindowWhere: string;
     preWindowParams: unknown[];
+    chronoClusterWhere?: string;
+    chronoClusterParams?: unknown[];
     partitionReadExpr: string;
     partitionParams: unknown[];
     postWindowUnreadOnly: boolean;
     retainSnapshotRanks?: boolean;
+    clusterByCanonicalUrl?: boolean;
     sort: ArticleSort;
     referenceTimeMs?: number;
     scoreWatermark?: number;
@@ -911,10 +1015,13 @@ function executeGlobalArticleQuery(
   const {
     preWindowWhere,
     preWindowParams,
+    chronoClusterWhere,
+    chronoClusterParams = [],
     partitionReadExpr,
     partitionParams,
     postWindowUnreadOnly,
     retainSnapshotRanks = false,
+    clusterByCanonicalUrl = false,
     sort,
     referenceTimeMs,
     scoreWatermark,
@@ -959,6 +1066,76 @@ function executeGlobalArticleQuery(
       queryParams.push(...cleanExcludeIds);
     }
 
+    if (clusterByCanonicalUrl && chronoClusterWhere) {
+      const dupTsExpr = effectiveTimestampExpression('dup');
+      const dupBucket = canonicalUrlBucketExpression('dup');
+      const aBucket = canonicalUrlBucketExpression('a');
+      const dupWhere = postWindowUnreadOnly
+        ? `(${chronoClusterWhere}) AND dup.read = 0`
+        : `(${chronoClusterWhere})`;
+      whereParts.push(`NOT EXISTS (
+        SELECT 1
+        FROM articles dup
+        JOIN feeds df ON df.id = dup.feed_id
+        WHERE ${dupBucket} = ${aBucket}
+          AND canonical_story_url(dup.url, dup.external_url) != ''
+          AND canonical_story_url(dup.url, dup.external_url) = canonical_story_url(a.url, a.external_url)
+          AND ${dupWhere}
+          AND (${dupTsExpr} > ${tsExpr} OR (${dupTsExpr} = ${tsExpr} AND dup.id > a.id))
+      )`);
+      queryParams.push(...chronoClusterParams);
+
+      const query = `
+        WITH page AS (
+          SELECT a.id,
+                 ${tsExpr} AS effective_ts
+          FROM articles a
+          CROSS JOIN feeds f ON f.id = a.feed_id
+          WHERE ${whereParts.join(' AND ')}
+          ORDER BY ${chronologicalOrderByClause(sort, 'a')}
+          LIMIT ? OFFSET ?
+        )
+        SELECT ${ARTICLE_COLUMNS},
+               p.effective_ts AS _cursor_ts,
+               (
+                 SELECT json_group_array(
+                   json_object(
+                     'id', cm.id,
+                     'feedId', cm.feed_id,
+                     'feedTitle', COALESCE(cm.feed_title, ''),
+                     'url', cm.url,
+                     'externalUrl', COALESCE(cm.external_url, ''),
+                     'commentsUrl', COALESCE(cm.comments_url, ''),
+                     'read', cm.read
+                   )
+                 )
+                 FROM (
+                   SELECT dup.id, dup.feed_id, df.title AS feed_title, dup.url, dup.external_url, dup.comments_url, dup.read
+                   FROM articles dup
+                   JOIN feeds df ON df.id = dup.feed_id
+                   WHERE ${dupBucket} = ${aBucket}
+                     AND canonical_story_url(dup.url, dup.external_url) != ''
+                     AND canonical_story_url(dup.url, dup.external_url) = canonical_story_url(a.url, a.external_url)
+                     AND dup.id != a.id
+                     AND ${dupWhere}
+                   ORDER BY ${dupTsExpr} DESC, dup.id DESC
+                 ) cm
+               ) AS _cluster_members_json
+        FROM page p
+        CROSS JOIN articles a ON a.id = p.id
+        CROSS JOIN feeds f ON f.id = a.feed_id
+        ORDER BY p.effective_ts ${dir}, p.id ${dir}
+      `;
+      return db
+        .prepare(query)
+        .all(
+          ...queryParams,
+          limit,
+          effectiveOffset,
+          ...chronoClusterParams,
+        ) as InternalScoredRow[];
+    }
+
     const query = `
       WITH page AS (
         SELECT a.id,
@@ -981,24 +1158,25 @@ function executeGlobalArticleQuery(
       .all(...queryParams, limit, effectiveOffset) as InternalScoredRow[];
   }
 
-  const postWhereParts = [
+  const visibilityWhereParts = [
     'hidden = 0',
     'thumbs_down = 0',
     'rejected = 0',
     'cleared_at IS NULL',
   ];
-  const postWhereParams: unknown[] = [];
-
   if (postWindowUnreadOnly) {
-    postWhereParts.push('read = 0');
+    visibilityWhereParts.push('read = 0');
   }
+
+  const cursorWhereParts: string[] = [];
+  const postWhereParams: unknown[] = [];
 
   if (decodedCursor) {
     const cursorClause = buildArticleCursorWhereClause(decodedCursor);
-    postWhereParts.push(cursorClause.sql);
+    cursorWhereParts.push(cursorClause.sql);
     postWhereParams.push(...cursorClause.params);
   } else if (cleanExcludeIds.length > 0) {
-    postWhereParts.push(
+    cursorWhereParts.push(
       `id NOT IN (${cleanExcludeIds.map(() => '?').join(', ')})`,
     );
     postWhereParams.push(...cleanExcludeIds);
@@ -1025,6 +1203,74 @@ function executeGlobalArticleQuery(
     scoreWatermark,
     windowOrderPrefix,
   });
+
+  if (clusterByCanonicalUrl) {
+    const visibleWhere = visibilityWhereParts
+      .map((part) => `s.${part}`)
+      .join(' AND ');
+    const pageWhereParts = ['cluster_rank = 1', ...cursorWhereParts];
+    const query = `
+      WITH ${diversityCte},
+      scored_articles AS (
+        SELECT id,
+               read,
+               hidden,
+               cleared_at,
+               rejected,
+               thumbs_down,
+               ${effectiveTimestampExpression('')} AS effective_ts,
+               ${diversifiedScoreExpression()} AS effective_score
+        FROM ranked_article_ids
+      ),
+      visible_scored AS (
+        SELECT s.id,
+               s.effective_score,
+               s.effective_ts,
+               COALESCE(NULLIF(canonical_story_url(a.url, a.external_url), ''), 'id:' || s.id) AS cluster_key
+        FROM scored_articles s
+        JOIN articles a ON a.id = s.id
+        WHERE ${visibleWhere}
+      ),
+      clustered AS (
+        SELECT id,
+               effective_score,
+               effective_ts,
+               cluster_key,
+               ROW_NUMBER() OVER (
+                 PARTITION BY cluster_key
+                 ORDER BY effective_score DESC, effective_ts DESC, id DESC
+               ) AS cluster_rank
+        FROM visible_scored
+      ),
+      page AS (
+        SELECT id, effective_score, effective_ts, cluster_key
+        FROM clustered
+        WHERE ${pageWhereParts.join(' AND ')}
+        ORDER BY effective_score DESC, effective_ts DESC, id DESC
+        LIMIT ? OFFSET ?
+      )
+      SELECT ${ARTICLE_COLUMNS},
+             p.effective_score AS _cursor_score,
+             p.effective_ts AS _cursor_ts,
+             ${CLUSTER_MEMBERS_SELECT_SQL}
+      FROM page p
+      JOIN articles a ON a.id = p.id
+      JOIN feeds f ON f.id = a.feed_id
+      ORDER BY p.effective_score DESC, p.effective_ts DESC, p.id DESC
+    `;
+
+    return db
+      .prepare(query)
+      .all(
+        ...partitionParams,
+        ...preWindowParams,
+        ...postWhereParams,
+        limit,
+        effectiveOffset,
+      ) as InternalScoredRow[];
+  }
+
+  const postWhereParts = [...visibilityWhereParts, ...cursorWhereParts];
 
   const query = `
     WITH ${diversityCte},
@@ -1196,13 +1442,32 @@ export function queryGlobalArticlePage<
     }
   }
 
+  const clusterByCanonicalUrl =
+    options.clusterByCanonicalUrl ?? !options.feedId;
+  const chronoClusterFilter =
+    clusterByCanonicalUrl && (sort === 'newest' || sort === 'oldest')
+      ? buildGlobalStreamFilter({
+          category: options.category,
+          feedId: options.feedId,
+          unreadOnly: false,
+          ...(afterSnapshotAt !== undefined
+            ? { afterSnapshotAt }
+            : { snapshotAt }),
+          articleAlias: 'dup',
+          feedAlias: 'df',
+        })
+      : null;
+
   const rows = executeGlobalArticleQuery(db, {
     preWindowWhere,
     preWindowParams,
+    chronoClusterWhere: chronoClusterFilter?.whereClause,
+    chronoClusterParams: chronoClusterFilter?.params,
     partitionReadExpr,
     partitionParams,
     postWindowUnreadOnly: unreadOnly,
     retainSnapshotRanks: useSnapshotRetention,
+    clusterByCanonicalUrl,
     sort,
     referenceTimeMs: afterSnapshotAt !== undefined ? Date.now() : snapshotAt,
     scoreWatermark: reconstructScoreWatermark,

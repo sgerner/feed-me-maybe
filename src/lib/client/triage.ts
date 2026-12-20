@@ -27,6 +27,26 @@ import {
   type OfflineArticle,
   type OfflineMutationType,
 } from '#lib/offline/index.ts';
+
+async function applyTriageCacheMutations(
+  scope: string,
+  entries: Array<{ articleId: string; type: OfflineMutationType }>,
+): Promise<void> {
+  if (entries.length === 0) return;
+  if (
+    entries.length > 1 &&
+    'applyMutationsToCachedArticles' in offline &&
+    typeof offline.applyMutationsToCachedArticles === 'function'
+  ) {
+    await offline.applyMutationsToCachedArticles(scope, entries);
+    return;
+  }
+  await Promise.all(
+    entries.map((entry) =>
+      applyMutationToCachedArticle(scope, entry.articleId, entry.type),
+    ),
+  );
+}
 import {
   beginOnlineSave,
   clearSettledOnlineSave,
@@ -857,6 +877,7 @@ export async function submitArticleStateUndo(options: {
 
 export async function executeArticleTriage(options: {
   articleId: string;
+  articleIds?: string[];
   action: TriageAction;
   scope: string;
   visibleArticleIds?: string[];
@@ -872,6 +893,7 @@ export async function executeArticleTriage(options: {
 }> {
   const {
     articleId,
+    articleIds,
     action,
     scope,
     visibleArticleIds,
@@ -880,6 +902,17 @@ export async function executeArticleTriage(options: {
     onUndo,
     silent = false,
   } = options;
+  const targetArticleIds = Array.from(
+    new Set([
+      articleId,
+      ...(Array.isArray(articleIds)
+        ? articleIds.filter(
+            (id): id is string => typeof id === 'string' && id.length > 0,
+          )
+        : []),
+    ]),
+  );
+  const isMultiTarget = targetArticleIds.length > 1;
   const offlineType = toOfflineMutationType(action);
   const sendVisibility =
     visibleArticleIds?.length &&
@@ -908,19 +941,23 @@ export async function executeArticleTriage(options: {
     if (cacheSnapshot && snapshotPersistedViaCacheArticles) {
       await cacheArticles(scope, [cacheSnapshot]).catch(() => undefined);
     }
-    await enqueueTriageMutations(scope, [
-      {
-        articleId,
+    await enqueueTriageMutations(
+      scope,
+      targetArticleIds.map((targetId, idx) => ({
+        articleId: targetId,
         type: offlineType,
-        idempotencyKey: intent.idempotencyKey,
+        idempotencyKey:
+          idx === 0
+            ? intent.idempotencyKey
+            : `${intent.idempotencyKey}:${targetId}`,
         queuedAt: intent.queuedAt,
         ...(blockedStatus !== undefined ? { blockedStatus } : {}),
-        ...(offlineFallbackSnapshot
+        ...(idx === 0 && offlineFallbackSnapshot
           ? { articleSnapshot: offlineFallbackSnapshot }
           : {}),
-        ...(sendVisibility ? { visibleArticleIds } : {}),
-      },
-    ]);
+        ...(idx === 0 && sendVisibility ? { visibleArticleIds } : {}),
+      })),
+    );
   };
 
   const enqueueTransientFallback = async (): Promise<{ mode: 'offline' }> => {
@@ -964,7 +1001,7 @@ export async function executeArticleTriage(options: {
   try {
     transport = await submitArticleStateMutation({
       scope,
-      articleId,
+      ...(isMultiTarget ? { articleIds: targetArticleIds } : { articleId }),
       action,
       idempotencyKey: intent.idempotencyKey,
       queuedAt: intent.queuedAt,
@@ -1013,13 +1050,18 @@ export async function executeArticleTriage(options: {
   const effectiveWatermark = transport.effectiveWatermark;
   const changes = Array.isArray(result?.changes) ? result.changes : [];
   clearSessionExpired();
-  const change = changes[0];
+  const change =
+    changes.find((item) => item.articleId === articleId) ?? changes[0];
   const after = change?.after;
   const changed = changes.some((item) => item.changed);
 
-  void settleSupersededOfflineMutations(scope, [
-    { articleId, type: offlineType },
-  ]).catch(() => undefined);
+  void settleSupersededOfflineMutations(
+    scope,
+    targetArticleIds.map((targetId) => ({
+      articleId: targetId,
+      type: offlineType,
+    })),
+  ).catch(() => undefined);
   if (
     cacheSnapshot &&
     (action === 'save' ||
@@ -1047,10 +1089,12 @@ export async function executeArticleTriage(options: {
       void writePromise;
     }
   } else {
-    const updatePromise = applyMutationToCachedArticle(
+    const updatePromise = applyTriageCacheMutations(
       scope,
-      articleId,
-      offlineType,
+      targetArticleIds.map((targetId) => ({
+        articleId: targetId,
+        type: offlineType,
+      })),
     ).catch(() => undefined);
     if (action === 'save') {
       await updatePromise;
@@ -1091,20 +1135,22 @@ export async function executeArticleTriage(options: {
       }
       await enqueueTriageMutations(
         scope,
-        compensatingMutations.map((mutationType) => ({
-          articleId,
-          type: mutationType,
-          ...(options?.blockedStatus !== undefined
-            ? { blockedStatus: options.blockedStatus }
-            : {}),
-          ...(undoFallbackSnapshot && mutationType !== 'save'
-            ? { articleSnapshot: undoFallbackSnapshot }
-            : mutationType === 'save' && undoFallbackSnapshot
-              ? {
-                  articleSnapshot: { ...undoFallbackSnapshot, saved: true },
-                }
+        targetArticleIds.flatMap((targetId, idx) =>
+          compensatingMutations.map((mutationType) => ({
+            articleId: targetId,
+            type: mutationType,
+            ...(options?.blockedStatus !== undefined
+              ? { blockedStatus: options.blockedStatus }
               : {}),
-        })),
+            ...(idx === 0 && undoFallbackSnapshot && mutationType !== 'save'
+              ? { articleSnapshot: undoFallbackSnapshot }
+              : idx === 0 && mutationType === 'save' && undoFallbackSnapshot
+                ? {
+                    articleSnapshot: { ...undoFallbackSnapshot, saved: true },
+                  }
+                : {}),
+          })),
+        ),
       );
     };
 
@@ -1147,7 +1193,12 @@ export async function executeArticleTriage(options: {
           }
           await settleSupersededOfflineMutations(
             scope,
-            compensatingMutations.map((type) => ({ articleId, type })),
+            targetArticleIds.flatMap((targetId) =>
+              compensatingMutations.map((type) => ({
+                articleId: targetId,
+                type,
+              })),
+            ),
           );
           if (action === 'save') {
             clearSettledOnlineSave(scope, articleId);
@@ -1170,13 +1221,15 @@ export async function executeArticleTriage(options: {
               ).catch(() => undefined);
             }
           } else {
-            for (const mutationType of compensatingMutations) {
-              void applyMutationToCachedArticle(
-                scope,
-                articleId,
-                mutationType,
-              ).catch(() => undefined);
-            }
+            void applyTriageCacheMutations(
+              scope,
+              targetArticleIds.flatMap((targetId) =>
+                compensatingMutations.map((mutationType) => ({
+                  articleId: targetId,
+                  type: mutationType,
+                })),
+              ),
+            ).catch(() => undefined);
           }
           await onUndo();
           invalidateReaderCounts();

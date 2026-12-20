@@ -2763,6 +2763,131 @@ describe('positional unread selection and executeBatchReadTriage', () => {
     expect(queuedCase2Ids).toEqual(['mixed-1', 'mixed-2']);
     expect(onUndoCase2).toHaveBeenCalledWith(['mixed-1', 'mixed-2']);
   });
+
+  it('propagates multi-member cluster triage actions online, through Undo, and into offline outbox/cache sync', async () => {
+    const okJson = (payload: unknown) =>
+      new Response(JSON.stringify(payload), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    mocks.fetchWithCsrf
+      .mockResolvedValueOnce(
+        okJson({
+          operationId: 'op-cluster-read',
+          serverRevision: 10,
+          changes: [
+            {
+              articleId: 'rep-1',
+              changed: true,
+              before: {
+                read: false,
+                saved: false,
+                hidden: false,
+                thumbsUp: false,
+                thumbsDown: false,
+              },
+              after: {
+                read: true,
+                saved: false,
+                hidden: false,
+                thumbsUp: false,
+                thumbsDown: false,
+              },
+            },
+            {
+              articleId: 'sib-1',
+              changed: true,
+              before: {
+                read: false,
+                saved: false,
+                hidden: false,
+                thumbsUp: false,
+                thumbsDown: false,
+              },
+              after: {
+                read: true,
+                saved: false,
+                hidden: false,
+                thumbsUp: false,
+                thumbsDown: false,
+              },
+            },
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(
+        okJson({
+          operationId: 'op-cluster-read',
+          restoredArticleIds: ['rep-1', 'sib-1'],
+          conflicts: [],
+          serverRevision: 11,
+        }),
+      );
+
+    const onUndo = vi.fn();
+    const res = await executeArticleTriage({
+      articleId: 'rep-1',
+      articleIds: ['rep-1', 'sib-1'],
+      action: 'read',
+      scope: 'user-1',
+      onUndo,
+    });
+
+    expect(res.mode).toBe('online');
+    expect(res.after?.read).toBe(true);
+    const requestBody = JSON.parse(
+      String(
+        (mocks.fetchWithCsrf.mock.calls[0] as [string, RequestInit])[1].body,
+      ),
+    ) as { articleIds: string[]; action: string };
+    expect(requestBody.articleIds).toEqual(['rep-1', 'sib-1']);
+    expect(requestBody.action).toBe('read');
+    expect(mocks.applyMutationsToCachedArticles).toHaveBeenCalledWith(
+      'user-1',
+      [
+        { articleId: 'rep-1', type: 'read' },
+        { articleId: 'sib-1', type: 'read' },
+      ],
+    );
+    expect(mocks.invalidate).toHaveBeenCalledWith('app:reader-counts');
+
+    // Undo restores all cluster members in one operation and syncs cached articles.
+    mocks.applyMutationsToCachedArticles.mockClear();
+    const undoAction = mocks.addToast.mock.calls[0]?.[3] as {
+      run: () => Promise<void>;
+    };
+    await undoAction.run();
+    expect(onUndo).toHaveBeenCalledTimes(1);
+    expect(mocks.applyMutationsToCachedArticles).toHaveBeenCalledWith(
+      'user-1',
+      [
+        { articleId: 'rep-1', type: 'unread' },
+        { articleId: 'sib-1', type: 'unread' },
+      ],
+    );
+
+    // Offline fallback queues mutations for every cluster member.
+    mocks.enqueueOfflineMutation.mockClear();
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      new Response('Service Unavailable', { status: 503 }),
+    );
+    const offlineRes = await executeArticleTriage({
+      articleId: 'rep-1',
+      articleIds: ['rep-1', 'sib-1'],
+      action: 'hide',
+      scope: 'user-1',
+    });
+    expect(offlineRes.mode).toBe('offline');
+    expect(mocks.enqueueOfflineMutation).toHaveBeenCalledTimes(2);
+    expect(
+      mocks.enqueueOfflineMutation.mock.calls.map(
+        (c) => c[1] as { articleId: string; type: string },
+      ),
+    ).toEqual([
+      expect.objectContaining({ articleId: 'rep-1', type: 'hide' }),
+      expect.objectContaining({ articleId: 'sib-1', type: 'hide' }),
+    ]);
+  });
 });
 
 describe('executeScopedMarkRead', () => {

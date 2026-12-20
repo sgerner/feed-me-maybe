@@ -1,6 +1,7 @@
 import { normalizeCategory } from '#lib/category.ts';
 import { resolveArticlePrimaryExternalUrl } from '#lib/utils/article-links.ts';
 import { stripHtml } from '#lib/server/normalization.ts';
+import { canonicalizeArticleUrl } from '#lib/server/source-url.ts';
 import crypto from 'node:crypto';
 import { getDb } from '#lib/server/db/index.ts';
 import {
@@ -513,18 +514,7 @@ const DEDUPE_STOP_WORDS = new Set([
 ]);
 
 function canonicalArticleUrl(value: string): string {
-  try {
-    const url = new URL(value);
-    url.hash = '';
-    for (const key of [...url.searchParams.keys()]) {
-      if (/^(utm_|ref$|source$|src$|fbclid$|gclid$)/i.test(key)) {
-        url.searchParams.delete(key);
-      }
-    }
-    return url.toString().replace(/\/$/, '').toLowerCase();
-  } catch {
-    return value.trim().toLowerCase().replace(/\/$/, '');
-  }
+  return canonicalizeArticleUrl(value);
 }
 
 function articleTitleTokens(title: string): Set<string> {

@@ -37,6 +37,48 @@ export function normalizeSourceUrl(
   }
 }
 
+const CANONICAL_AGGREGATOR_PARAM_RE = /^(?:ref|source|src)$/i;
+
+/**
+ * Canonicalizes an article URL for cross-feed story clustering by reusing
+ * `normalizeSourceUrl` (stripping outbound tracking parameters, default ports,
+ * and fragments, lowercasing scheme/host, and sorting query parameters) and
+ * additionally removing common aggregator referral params and trailing slashes
+ * while preserving case-sensitive path segments and query keys/values.
+ */
+export function canonicalizeArticleUrl(
+  value: string | null | undefined,
+): string {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+  const normalized = normalizeSourceUrl(trimmed, true, false);
+  try {
+    const parsed = new URL(normalized);
+    for (const key of [...parsed.searchParams.keys()]) {
+      if (CANONICAL_AGGREGATOR_PARAM_RE.test(key)) {
+        parsed.searchParams.delete(key);
+      }
+    }
+    return parsed.toString().replace(/\/+$/, '');
+  } catch {
+    return normalized.replace(/\/+$/, '');
+  }
+}
+
+/**
+ * Resolves the canonical story URL for cross-feed clustering, preferring
+ * `external_url` on link-aggregator entries and falling back to `url`.
+ */
+export function resolveCanonicalStoryUrl(article: {
+  url?: string | null;
+  external_url?: string | null;
+}): string {
+  const external = canonicalizeArticleUrl(article.external_url);
+  if (external) return external;
+  return canonicalizeArticleUrl(article.url);
+}
+
 const MASTODON_HANDLE_RE =
   /^@([a-z0-9_.-]+)@((?:localhost|[a-z0-9-]+(?:\.[a-z0-9-]+)+)(?::\d+)?)\/?$/i;
 
