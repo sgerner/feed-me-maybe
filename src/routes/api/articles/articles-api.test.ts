@@ -408,4 +408,131 @@ describe('GET /api/articles delta reconciliation and stateIds sync', () => {
       .all() as Array<{ feed_id: string; unread_count: number }>;
     expect(unreadByFeed).toEqual([{ feed_id: 'cluster-hn', unread_count: 1 }]);
   });
+
+  it('preserves distinct case-sensitive path and query URLs in ranked and chronological GET /api/articles responses and isolates triage actions', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { initializeDatabase } = await import('#lib/server/db/migrate.ts');
+    const { GET } = await import('./+server');
+    const { POST: postArticleState } = await import('../article-state/+server');
+
+    initializeDatabase();
+    const db = getDb();
+    db.exec('DELETE FROM articles; DELETE FROM feeds;');
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES
+         ('iso-feed-a', 'https://iso-a.example/rss', 'Iso Feed A', 1, ?, ?),
+         ('iso-feed-b', 'https://iso-b.example/rss', 'Iso Feed B', 1, ?, ?)`,
+    ).run(now, now, now, now);
+
+    db.prepare(
+      `INSERT INTO articles (
+        id, feed_id, guid, url, external_url, comments_url, title,
+        published_at, fetched_at, read, saved, hidden, thumbs_down, rejected,
+        heuristic_score, combined_score, created_at, updated_at
+      ) VALUES
+        ('iso-path-upper', 'iso-feed-a', 'iso-path-upper', 'https://short.example/AbC', '', '', 'Path Upper', ?, ?, 0, 0, 0, 0, 0, 95, 95, ?, ?),
+        ('iso-path-lower', 'iso-feed-b', 'iso-path-lower', 'https://short.example/abc', '', '', 'Path Lower', ?, ?, 0, 0, 0, 0, 0, 90, 90, ?, ?),
+        ('iso-query-upper', 'iso-feed-a', 'iso-query-upper', 'https://news.ycombinator.com/item?id=3001', 'https://video.example/watch?v=AbCdEf', '', 'Video Upper', ?, ?, 0, 0, 0, 0, 0, 85, 85, ?, ?),
+        ('iso-query-lower', 'iso-feed-b', 'iso-query-lower', 'https://lobste.rs/s/vid3002', 'https://video.example/watch?v=abcdef', '', 'Video Lower', ?, ?, 0, 0, 0, 0, 0, 80, 80, ?, ?)`,
+    ).run(
+      now - 1_000,
+      now - 1_000,
+      now,
+      now,
+      now - 2_000,
+      now - 2_000,
+      now,
+      now,
+      now - 3_000,
+      now - 3_000,
+      now,
+      now,
+      now - 4_000,
+      now - 4_000,
+      now,
+      now,
+    );
+
+    type ApiArticle = {
+      id: string;
+      clusterMembers?: Array<{ id: string }>;
+    };
+
+    for (const sort of ['ranked', 'newest', 'oldest'] as const) {
+      const res = await GET({
+        locals: { sessionId: 'sess' },
+        url: new URL(`http://localhost/api/articles?sort=${sort}&limit=10`),
+      } as never);
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { articles: ApiArticle[] };
+      expect(body.articles.map((a) => a.id).sort()).toEqual([
+        'iso-path-lower',
+        'iso-path-upper',
+        'iso-query-lower',
+        'iso-query-upper',
+      ]);
+      for (const article of body.articles) {
+        expect(article.clusterMembers).toBeUndefined();
+      }
+    }
+
+    // Triage isolation: triaging iso-path-upper (using API-returned cluster IDs)
+    // must NOT affect iso-path-lower, and triaging iso-query-upper must NOT affect iso-query-lower.
+    const rankedRes = await GET({
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/api/articles?sort=ranked&limit=10'),
+    } as never);
+    const rankedBody = (await rankedRes.json()) as { articles: ApiArticle[] };
+    const pathUpper = rankedBody.articles.find(
+      (a) => a.id === 'iso-path-upper',
+    )!;
+    const queryUpper = rankedBody.articles.find(
+      (a) => a.id === 'iso-query-upper',
+    )!;
+
+    const readRes = await postArticleState({
+      locals: { sessionId: 'sess' },
+      request: new Request('http://localhost/api/article-state', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          articleIds: [
+            pathUpper.id,
+            ...(pathUpper.clusterMembers?.map((m) => m.id) ?? []),
+          ],
+          action: 'read',
+        }),
+      }),
+    } as never);
+    expect(readRes.status).toBe(200);
+
+    const hideRes = await postArticleState({
+      locals: { sessionId: 'sess' },
+      request: new Request('http://localhost/api/article-state', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          articleIds: [
+            queryUpper.id,
+            ...(queryUpper.clusterMembers?.map((m) => m.id) ?? []),
+          ],
+          action: 'hide',
+        }),
+      }),
+    } as never);
+    expect(hideRes.status).toBe(200);
+
+    const states = db
+      .prepare(`SELECT id, read, hidden FROM articles ORDER BY id`)
+      .all() as Array<{ id: string; read: number; hidden: number }>;
+    expect(states).toEqual([
+      { id: 'iso-path-lower', read: 0, hidden: 0 },
+      { id: 'iso-path-upper', read: 1, hidden: 0 },
+      { id: 'iso-query-lower', read: 0, hidden: 0 },
+      { id: 'iso-query-upper', read: 0, hidden: 1 },
+    ]);
+  });
 });

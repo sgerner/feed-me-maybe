@@ -42,8 +42,9 @@ const CANONICAL_AGGREGATOR_PARAM_RE = /^(?:ref|source|src)$/i;
 /**
  * Canonicalizes an article URL for cross-feed story clustering by reusing
  * `normalizeSourceUrl` (stripping outbound tracking parameters, default ports,
- * and fragments, and sorting query parameters) and additionally removing common
- * aggregator referral params, trailing slashes, and case differences.
+ * and fragments, lowercasing scheme/host, and sorting query parameters) and
+ * additionally removing common aggregator referral params and trailing slashes
+ * while preserving case-sensitive path segments and query keys/values.
  */
 export function canonicalizeArticleUrl(
   value: string | null | undefined,
@@ -59,9 +60,9 @@ export function canonicalizeArticleUrl(
         parsed.searchParams.delete(key);
       }
     }
-    return parsed.toString().replace(/\/+$/, '').toLowerCase();
+    return parsed.toString().replace(/\/+$/, '');
   } catch {
-    return normalized.replace(/\/+$/, '').toLowerCase();
+    return normalized.replace(/\/+$/, '');
   }
 }
 

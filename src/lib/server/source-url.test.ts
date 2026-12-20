@@ -2,10 +2,12 @@ import { describe, expect, it } from 'vitest';
 import { extractFeedUrlCredentials } from '#lib/server/feed-auth.ts';
 import { validatePublicUrl } from '#lib/server/network.ts';
 import {
+  canonicalizeArticleUrl,
   normalizeExplicitFeedUriOrHandle,
   normalizeFeedInputUrl,
   normalizeFeedSourceUrl,
   normalizeSourceUrl,
+  resolveCanonicalStoryUrl,
 } from './source-url';
 
 describe('source URL normalization', () => {
@@ -239,5 +241,55 @@ describe('source URL normalization', () => {
     expect(normalizeExplicitFeedUriOrHandle('alice.bsky.social#section')).toBe(
       'alice.bsky.social#section',
     );
+  });
+
+  it('canonicalizes article URLs by lowercasing scheme/host and stripping tracking params while preserving path and query case', () => {
+    expect(
+      canonicalizeArticleUrl(
+        'HTTPS://Example.COM:443/Watch/?v=AbCdEf&utm_source=hn&ref=lobsters#top',
+      ),
+    ).toBe('https://example.com/Watch?v=AbCdEf');
+
+    // Distinct case-sensitive paths must NOT collapse
+    expect(canonicalizeArticleUrl('https://short.example/AbC123/')).toBe(
+      'https://short.example/AbC123',
+    );
+    expect(canonicalizeArticleUrl('https://short.example/abc123/')).toBe(
+      'https://short.example/abc123',
+    );
+    expect(canonicalizeArticleUrl('https://short.example/AbC123')).not.toBe(
+      canonicalizeArticleUrl('https://short.example/abc123'),
+    );
+
+    // Distinct case-sensitive query values and keys must NOT collapse
+    expect(
+      canonicalizeArticleUrl('https://video.example/watch?v=XyZ987&src=rss'),
+    ).toBe('https://video.example/watch?v=XyZ987');
+    expect(
+      canonicalizeArticleUrl('https://video.example/watch?v=xyz987&source=hn'),
+    ).toBe('https://video.example/watch?v=xyz987');
+    expect(
+      canonicalizeArticleUrl('https://video.example/watch?v=XyZ987'),
+    ).not.toBe(canonicalizeArticleUrl('https://video.example/watch?v=xyz987'));
+    expect(canonicalizeArticleUrl('https://api.example/item?Id=42')).not.toBe(
+      canonicalizeArticleUrl('https://api.example/item?id=42'),
+    );
+
+    // Hostname and scheme casing still normalize to match
+    expect(
+      canonicalizeArticleUrl('HTTPS://Blog.Example.COM/Posts/MixedCase/'),
+    ).toBe(
+      canonicalizeArticleUrl(
+        'https://blog.example.com/Posts/MixedCase?utm_medium=feed',
+      ),
+    );
+
+    // resolveCanonicalStoryUrl prefers external_url while preserving path/query case
+    expect(
+      resolveCanonicalStoryUrl({
+        url: 'https://news.ycombinator.com/item?id=1001',
+        external_url: 'https://video.example/watch?v=XyZ987&ref=hn',
+      }),
+    ).toBe('https://video.example/watch?v=XyZ987');
   });
 });

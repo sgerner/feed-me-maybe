@@ -1061,7 +1061,7 @@ describe('Database initialization', () => {
         235,
         236,
         237,
-        238,
+        239,
       ];
       expect(versions).toEqual(expectedVersions);
       expect(db.pragma('table_info(articles)')).toEqual(
@@ -1246,7 +1246,7 @@ describe('Database initialization', () => {
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
         21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229,
-        230, 231, 232, 233, 234, 235, 236, 237, 238,
+        230, 231, 232, 233, 234, 235, 236, 237, 239,
       ]);
       expect(db.pragma('table_info(feeds)')).toEqual(
         expect.arrayContaining([
@@ -1351,7 +1351,7 @@ describe('Database initialization', () => {
 
       const defaultOut = dockerHarness.run();
       expect(defaultOut).toContain("integrity: 'ok'");
-      expect(defaultOut).toContain('schemaVersion: 238');
+      expect(defaultOut).toContain('schemaVersion: 239');
       expect(defaultOut).toContain('schemaMigrationCount: 44');
       expect(defaultOut).toContain('savedArticles: 2');
       expect(dockerHarness.readInvocations().at(-1)).toMatchObject({
@@ -1362,7 +1362,7 @@ describe('Database initialization', () => {
 
       const healthyOut = dockerHarness.run(readonlySnapshot);
       expect(healthyOut).toContain("integrity: 'ok'");
-      expect(healthyOut).toContain('schemaVersion: 238');
+      expect(healthyOut).toContain('schemaVersion: 239');
       expect(healthyOut).toContain('schemaMigrationCount: 44');
       expect(healthyOut).toContain('savedArticles: 2');
       expect(healthyOut).toContain(readonlySnapshot);
@@ -2233,7 +2233,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
         21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229,
-        230, 231, 232, 233, 234, 235, 236, 237, 238,
+        230, 231, 232, 233, 234, 235, 236, 237, 239,
       ]);
       expect(upgraded.pragma('integrity_check', { simple: true })).toBe('ok');
 
@@ -2453,7 +2453,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
         21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229,
-        230, 231, 232, 233, 234, 235, 236, 237, 238,
+        230, 231, 232, 233, 234, 235, 236, 237, 239,
       ]);
       expect(
         secondStartup
@@ -2823,7 +2823,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
           235,
           236,
           237,
-          238,
+          239,
         ]);
 
         const insFeed = rawV16.prepare(
@@ -2946,7 +2946,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
         21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229,
-        230, 231, 232, 233, 234, 235, 236, 237, 238,
+        230, 231, 232, 233, 234, 235, 236, 237, 239,
       ]);
       expect(
         db
@@ -3220,7 +3220,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
           235,
           236,
           237,
-          238,
+          239,
         ]);
 
         const now = Date.now();
@@ -3538,7 +3538,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
       const expectedVersions = [
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
         21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229,
-        230, 231, 232, 233, 234, 235, 236, 237, 238,
+        230, 231, 232, 233, 234, 235, 236, 237, 239,
       ];
       expect(
         firstCombined
@@ -4380,7 +4380,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
     expect(afterUpgradeVersions).toEqual([
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
       22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229, 230,
-      231, 232, 233, 234, 235, 236, 237, 238,
+      231, 232, 233, 234, 235, 236, 237, 239,
     ]);
     const upgradedIndexes = db
       .prepare(
@@ -4559,7 +4559,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
     ).toEqual([
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
       22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229, 230,
-      231, 232, 233, 234, 235, 236, 237, 238,
+      231, 232, 233, 234, 235, 236, 237, 239,
     ]);
   });
 
@@ -4927,7 +4927,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
         21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229,
-        230, 231, 232, 233, 234, 235, 236, 237, 238,
+        230, 231, 232, 233, 234, 235, 236, 237, 239,
       ]);
 
       expect(
@@ -5081,7 +5081,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
         21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229,
-        230, 231, 232, 233, 234, 235, 236, 237, 238,
+        230, 231, 232, 233, 234, 235, 236, 237, 239,
       ]);
     } finally {
       closeDb();
@@ -5239,7 +5239,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
       const expectedUpgradedVersions = [
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
         21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229,
-        230, 231, 232, 233, 234, 235, 236, 237, 238,
+        230, 231, 232, 233, 234, 235, 236, 237, 239,
       ];
 
       expect(
@@ -6193,7 +6193,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
     expect(readFeedColumn('keep_rules')).toBeDefined();
   });
 
-  it('adds idx_articles_canonical_url and idx_articles_external_url in migration 238 idempotently and uses idx_articles_canonical_url after ANALYZE', async () => {
+  it('adds idx_articles_canonical_url and idx_articles_external_url in migration 239 idempotently and uses idx_articles_canonical_url after ANALYZE', async () => {
     const { getDb } = await import('./index');
     const { initializeDatabase } = await import('./migrate');
     initializeDatabase();
@@ -6211,16 +6211,16 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
     expect(listArticleIndexes()).toContain('idx_articles_external_url');
     expect(listArticleIndexes()).toContain('idx_articles_canonical_url');
 
-    // Re-running migration 238 after dropping indexes and ledger row must recreate them idempotently.
+    // Re-running migration 239 after dropping indexes and ledger row must recreate them idempotently.
     db.exec(`
       DROP INDEX IF EXISTS idx_articles_external_url;
       DROP INDEX IF EXISTS idx_articles_canonical_url;
-      DELETE FROM schema_migrations WHERE version = 238;
+      DELETE FROM schema_migrations WHERE version = 239;
     `);
     expect(() => initializeDatabase()).not.toThrow();
     expect(
       db
-        .prepare('SELECT name FROM schema_migrations WHERE version = 238')
+        .prepare('SELECT name FROM schema_migrations WHERE version = 239')
         .get(),
     ).toEqual({ name: 'articles_canonical_url_index' });
     expect(listArticleIndexes()).toContain('idx_articles_external_url');

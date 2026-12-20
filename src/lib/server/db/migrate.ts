@@ -2390,7 +2390,7 @@ const migrations: Migration[] = [
     },
   },
   {
-    version: 238,
+    version: 239,
     name: 'articles_canonical_url_index',
     apply: (db) => {
       db.exec(`
