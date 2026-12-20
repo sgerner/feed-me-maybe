@@ -8,8 +8,10 @@ const mocks = vi.hoisted(() => ({
   enqueueOfflineMutation: vi.fn(),
   clearSupersededOfflineMutations: vi.fn(async (): Promise<string[]> => []),
   applyMutationToCachedArticle: vi.fn(async () => undefined),
+  applyMutationsToCachedArticles: vi.fn(async () => undefined),
   cacheArticles: vi.fn(async () => undefined),
   advanceServerStateWatermark: vi.fn(async () => undefined),
+  refreshCachedSnapshot: vi.fn(async () => true),
 }));
 
 vi.mock('$app/navigation', () => ({
@@ -22,8 +24,10 @@ vi.mock('#lib/offline/index.ts', () => ({
   enqueueOfflineMutation: mocks.enqueueOfflineMutation,
   clearSupersededOfflineMutations: mocks.clearSupersededOfflineMutations,
   applyMutationToCachedArticle: mocks.applyMutationToCachedArticle,
+  applyMutationsToCachedArticles: mocks.applyMutationsToCachedArticles,
   cacheArticles: mocks.cacheArticles,
   advanceServerStateWatermark: mocks.advanceServerStateWatermark,
+  refreshCachedSnapshot: mocks.refreshCachedSnapshot,
 }));
 
 import {
@@ -41,6 +45,7 @@ import {
   enqueueTriageMutations,
   executeArticleTriage,
   executeBatchReadTriage,
+  executeScopedMarkRead,
   getCardTriageActions,
   isOpenHiddenReaderState,
   matchesSearchStateFilters,
@@ -2757,5 +2762,306 @@ describe('positional unread selection and executeBatchReadTriage', () => {
     );
     expect(queuedCase2Ids).toEqual(['mixed-1', 'mixed-2']);
     expect(onUndoCase2).toHaveBeenCalledWith(['mixed-1', 'mixed-2']);
+  });
+});
+
+describe('executeScopedMarkRead', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    clearOnlineSaves();
+    vi.stubGlobal('navigator', { onLine: true });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('syncs all deduplicated affected and loaded IDs in one awaited batch before onApplied', async () => {
+    const scope = 'scoped-user-apply';
+    const events: string[] = [];
+    let resolveCacheWrite!: () => void;
+    const cacheWritePromise = new Promise<void>((resolve) => {
+      resolveCacheWrite = resolve;
+    });
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        dryRun: false,
+        matchingCount: 4,
+        markedCount: 4,
+        operationId: 'op-scoped-1',
+        idempotencyKey: 'idem-1',
+        idempotent: false,
+        affectedArticleIds: ['art-1', 'art-2', 'art-3'],
+        loadedAffectedArticleIds: ['art-1', 'art-4'],
+        affectedArticleIdsTruncated: false,
+        serverRevision: 10,
+      }),
+    );
+
+    mocks.applyMutationsToCachedArticles.mockImplementationOnce(async () => {
+      events.push('cache-write:start');
+      await cacheWritePromise;
+      events.push('cache-write:end');
+    });
+
+    const onApplied = vi.fn(async () => {
+      events.push('onApplied');
+    });
+
+    const runPromise = executeScopedMarkRead({
+      scope,
+      feedId: 'feed-1',
+      loadedArticleIds: ['art-1', 'art-4'],
+      onApplied,
+    });
+
+    await vi.waitFor(() => {
+      expect(mocks.applyMutationsToCachedArticles).toHaveBeenCalledTimes(1);
+    });
+    expect(onApplied).not.toHaveBeenCalled();
+
+    resolveCacheWrite();
+    const outcome = await runPromise;
+
+    expect(outcome.status).toBe('ok');
+    expect(events).toEqual([
+      'cache-write:start',
+      'cache-write:end',
+      'onApplied',
+    ]);
+    const settledForScope = (
+      mocks.clearSupersededOfflineMutations.mock.calls as unknown[][]
+    )
+      .filter((call) => call[0] === scope)
+      .map((call) => [call[0], call[1], call[2]]);
+    expect(settledForScope).toEqual([
+      [scope, 'art-1', 'read'],
+      [scope, 'art-2', 'read'],
+      [scope, 'art-3', 'read'],
+      [scope, 'art-4', 'read'],
+    ]);
+    expect(mocks.applyMutationsToCachedArticles).toHaveBeenCalledWith(scope, [
+      { articleId: 'art-1', type: 'read' },
+      { articleId: 'art-2', type: 'read' },
+      { articleId: 'art-3', type: 'read' },
+      { articleId: 'art-4', type: 'read' },
+    ]);
+    expect(mocks.applyMutationToCachedArticle).not.toHaveBeenCalled();
+    expect(mocks.refreshCachedSnapshot).not.toHaveBeenCalled();
+  });
+
+  it('refreshes cached snapshot in the background on truncated responses for both apply and undo', async () => {
+    const scope = 'scoped-user-truncated';
+    const events: string[] = [];
+    mocks.applyMutationsToCachedArticles.mockImplementation(async () => {
+      events.push('batch-write');
+    });
+    mocks.refreshCachedSnapshot.mockImplementation(() => {
+      events.push('snapshot-refresh');
+      return new Promise<boolean>(() => undefined);
+    });
+
+    mocks.fetchWithCsrf
+      .mockResolvedValueOnce(
+        Response.json({
+          dryRun: false,
+          matchingCount: 650,
+          markedCount: 650,
+          operationId: 'op-truncated-1',
+          idempotencyKey: 'idem-trunc',
+          idempotent: false,
+          affectedArticleIds: ['a-1', 'a-2'],
+          loadedAffectedArticleIds: ['a-1'],
+          affectedArticleIdsTruncated: true,
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          operationId: 'op-truncated-1',
+          restoredArticleIds: ['a-1', 'a-2', 'a-501'],
+          conflicts: [],
+        }),
+      );
+
+    const onApplied = vi.fn(() => {
+      events.push('onApplied');
+    });
+    const onUndo = vi.fn(() => {
+      events.push('onUndo');
+    });
+
+    const outcome = await executeScopedMarkRead({
+      scope,
+      loadedArticleIds: ['a-1'],
+      onApplied,
+      onUndo,
+    });
+
+    expect(outcome.status).toBe('ok');
+    expect(events).toEqual(['batch-write', 'snapshot-refresh', 'onApplied']);
+    expect(mocks.refreshCachedSnapshot).toHaveBeenCalledTimes(1);
+    expect(mocks.refreshCachedSnapshot).toHaveBeenCalledWith(scope, {
+      force: true,
+    });
+
+    const undoAction = mocks.addToast.mock.calls[0]?.[3] as {
+      run: () => Promise<void>;
+    };
+    await undoAction.run();
+
+    expect(events).toEqual([
+      'batch-write',
+      'snapshot-refresh',
+      'onApplied',
+      'batch-write',
+      'snapshot-refresh',
+      'onUndo',
+    ]);
+    expect(mocks.refreshCachedSnapshot).toHaveBeenCalledTimes(2);
+    expect(mocks.refreshCachedSnapshot).toHaveBeenNthCalledWith(2, scope, {
+      force: true,
+    });
+  });
+
+  it('undo restores all deduplicated off-page restoredArticleIds in one awaited batch before onUndo', async () => {
+    const scope = 'scoped-user-undo';
+    const events: string[] = [];
+    const restoredIds = Array.from({ length: 505 }, (_, i) => `art-${i + 1}`);
+    restoredIds.push('art-1');
+
+    mocks.fetchWithCsrf
+      .mockResolvedValueOnce(
+        Response.json({
+          dryRun: false,
+          matchingCount: 505,
+          markedCount: 505,
+          operationId: 'op-undo-all',
+          idempotencyKey: 'idem-undo',
+          idempotent: false,
+          affectedArticleIds: ['art-1', 'art-2'],
+          loadedAffectedArticleIds: ['art-1'],
+          affectedArticleIdsTruncated: false,
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          operationId: 'op-undo-all',
+          restoredArticleIds: restoredIds,
+          conflicts: [],
+        }),
+      );
+
+    let resolveUndoWrite!: () => void;
+    const undoWritePromise = new Promise<void>((resolve) => {
+      resolveUndoWrite = resolve;
+    });
+
+    mocks.applyMutationsToCachedArticles
+      .mockResolvedValueOnce(undefined)
+      .mockImplementationOnce(async () => {
+        events.push('undo-cache:start');
+        await undoWritePromise;
+        events.push('undo-cache:end');
+      });
+
+    const onUndo = vi.fn(async () => {
+      events.push('onUndo');
+    });
+
+    await executeScopedMarkRead({
+      scope,
+      loadedArticleIds: ['art-1'],
+      onUndo,
+    });
+
+    mocks.clearSupersededOfflineMutations.mockClear();
+
+    const undoAction = mocks.addToast.mock.calls[0]?.[3] as {
+      run: () => Promise<void>;
+    };
+    const undoPromise = undoAction.run();
+
+    await vi.waitFor(() => {
+      expect(mocks.applyMutationsToCachedArticles).toHaveBeenCalledTimes(2);
+    });
+    expect(onUndo).not.toHaveBeenCalled();
+
+    resolveUndoWrite();
+    await undoPromise;
+
+    expect(events).toEqual(['undo-cache:start', 'undo-cache:end', 'onUndo']);
+    const expectedUniqueIds = Array.from(
+      { length: 505 },
+      (_, i) => `art-${i + 1}`,
+    );
+    const settledUndoForScope = (
+      mocks.clearSupersededOfflineMutations.mock.calls as unknown[][]
+    ).filter((call) => call[0] === scope);
+    expect(settledUndoForScope).toHaveLength(505);
+    expect(mocks.applyMutationsToCachedArticles).toHaveBeenNthCalledWith(
+      2,
+      scope,
+      expectedUniqueIds.map((articleId) => ({ articleId, type: 'unread' })),
+    );
+    expect(mocks.applyMutationToCachedArticle).not.toHaveBeenCalled();
+    expect(mocks.refreshCachedSnapshot).not.toHaveBeenCalled();
+    expect(onUndo).toHaveBeenCalledWith(restoredIds);
+  });
+
+  it('catches IndexedDB batch write errors without blocking callbacks or toasts', async () => {
+    const scope = 'scoped-user-idb-err';
+    mocks.fetchWithCsrf
+      .mockResolvedValueOnce(
+        Response.json({
+          dryRun: false,
+          matchingCount: 2,
+          markedCount: 2,
+          operationId: 'op-idb-err',
+          idempotencyKey: 'idem-err',
+          idempotent: false,
+          affectedArticleIds: ['art-1', 'art-2'],
+          loadedAffectedArticleIds: ['art-1'],
+          affectedArticleIdsTruncated: false,
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          operationId: 'op-idb-err',
+          restoredArticleIds: ['art-1', 'art-2'],
+          conflicts: [],
+        }),
+      );
+
+    mocks.applyMutationsToCachedArticles
+      .mockRejectedValueOnce(new Error('IndexedDB unavailable'))
+      .mockRejectedValueOnce(new Error('IndexedDB unavailable'));
+
+    const onApplied = vi.fn();
+    const onUndo = vi.fn();
+
+    const outcome = await executeScopedMarkRead({
+      scope,
+      loadedArticleIds: ['art-1'],
+      onApplied,
+      onUndo,
+    });
+
+    expect(outcome.status).toBe('ok');
+    expect(onApplied).toHaveBeenCalledTimes(1);
+    expect(mocks.addToast).toHaveBeenCalledWith(
+      'Marked 2 articles as read',
+      'success',
+      6000,
+      expect.objectContaining({ label: 'Undo' }),
+    );
+
+    const undoAction = mocks.addToast.mock.calls[0]?.[3] as {
+      run: () => Promise<void>;
+    };
+    await undoAction.run();
+
+    expect(onUndo).toHaveBeenCalledWith(['art-1', 'art-2']);
+    expect(mocks.addToast).toHaveBeenLastCalledWith('Action undone', 'success');
   });
 });

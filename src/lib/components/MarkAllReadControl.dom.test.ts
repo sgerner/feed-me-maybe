@@ -20,6 +20,7 @@ const csrfMocks = vi.hoisted(() => ({
 }));
 
 const offlineMocks = vi.hoisted(() => ({
+  applyMutationsToCachedArticles: vi.fn(async () => undefined),
   applyMutationToCachedArticle: vi.fn(async () => undefined),
   cacheArticles: vi.fn(async () => undefined),
   clearSupersededOfflineMutations: vi.fn(async () => undefined),
@@ -34,6 +35,7 @@ const offlineMocks = vi.hoisted(() => ({
   reconcileArticlesWithOfflineState: vi.fn(
     async (_scope: string, items: unknown[]) => items,
   ),
+  refreshCachedSnapshot: vi.fn(async () => true),
 }));
 
 const pageState = vi.hoisted(() => ({
