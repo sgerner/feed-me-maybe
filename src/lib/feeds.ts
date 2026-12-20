@@ -400,7 +400,7 @@ async function restoreOpmlImportFocus(
   options: OpmlImportOptions,
   focusGuard: ReturnType<typeof createFocusGuard>,
 ): Promise<void> {
-  if (!focusGuard.shouldRestore()) return;
+  if (!focusGuard.hadFocus) return;
   await tick();
   const fallbackTargets = Array.isArray(options.fallbackFocus)
     ? options.fallbackFocus

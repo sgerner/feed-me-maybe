@@ -57,12 +57,91 @@
   let savingRankingProvider = $state(false);
   let confirmingProviderChange = $state(false);
   let rankingProviderMessage = $state('');
+  let globalBlockRules = $state('');
+  let savedGlobalBlockRules = $state('');
+  let globalKeepRules = $state('');
+  let savedGlobalKeepRules = $state('');
+  let savingGlobalFilterRules = $state(false);
+  let globalFilterRulesMessage = $state('');
+  let globalFilterRulesError = $state('');
+  let globalFilterRulesErrorField = $state<
+    'global_block_rules' | 'global_keep_rules' | null
+  >(null);
+  let saveGlobalFilterRulesButtonEl = $state<HTMLButtonElement | null>(null);
+  const globalFilterRulesDirty = $derived(
+    globalBlockRules !== savedGlobalBlockRules ||
+      globalKeepRules !== savedGlobalKeepRules,
+  );
 
   $effect(() => {
     const currentProvider = data.rankingProvider ?? 'jev';
     rankingProvider = currentProvider;
     savedRankingProvider = currentProvider;
   });
+
+  $effect(() => {
+    const nextBlock = data.globalBlockRules ?? '';
+    const nextKeep = data.globalKeepRules ?? '';
+    globalBlockRules = nextBlock;
+    savedGlobalBlockRules = nextBlock;
+    globalKeepRules = nextKeep;
+    savedGlobalKeepRules = nextKeep;
+  });
+
+  async function saveGlobalFilterRules(triggerEl?: HTMLElement | null) {
+    if (savingGlobalFilterRules || !globalFilterRulesDirty) return;
+    const focusGuard = createFocusGuard(
+      triggerEl ?? (() => saveGlobalFilterRulesButtonEl),
+    );
+    savingGlobalFilterRules = true;
+    globalFilterRulesMessage = '';
+    globalFilterRulesError = '';
+    globalFilterRulesErrorField = null;
+    try {
+      const response = await fetchWithCsrf('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          key: 'global_filter_rules',
+          value: JSON.stringify({
+            global_block_rules: globalBlockRules,
+            global_keep_rules: globalKeepRules,
+          }),
+        }),
+      });
+      const result = await response.json();
+      if (!response.ok || !result.success) {
+        globalFilterRulesError =
+          result.message ||
+          result.error ||
+          'Could not save global filter rules.';
+        globalFilterRulesErrorField =
+          result.field === 'global_keep_rules'
+            ? 'global_keep_rules'
+            : result.field === 'global_block_rules'
+              ? 'global_block_rules'
+              : null;
+        return;
+      }
+      savedGlobalBlockRules =
+        typeof result.globalBlockRules === 'string'
+          ? result.globalBlockRules
+          : globalBlockRules;
+      globalBlockRules = savedGlobalBlockRules;
+      savedGlobalKeepRules =
+        typeof result.globalKeepRules === 'string'
+          ? result.globalKeepRules
+          : globalKeepRules;
+      globalKeepRules = savedGlobalKeepRules;
+      globalFilterRulesMessage = result.message || 'Global filter rules saved.';
+    } catch {
+      globalFilterRulesError = 'Could not save global filter rules.';
+    } finally {
+      savingGlobalFilterRules = false;
+      await tick();
+      focusGuard.retain();
+    }
+  }
 
   async function promptRankingProviderSwitch() {
     if (savingRankingProvider || rankingProvider === savedRankingProvider)
@@ -859,6 +938,150 @@
             Auto-advance to next article while listening
           </span>
         </label>
+      </div>
+    </div>
+  </section>
+
+  <section
+    class="glass-card p-5"
+    aria-labelledby="global-filter-rules-heading"
+    in:fly={{ y: 12, duration: 300, delay: 70 }}
+  >
+    <div class="mb-4">
+      <h2
+        id="global-filter-rules-heading"
+        class="text-sm font-semibold text-surface-100"
+      >
+        Global filter rules
+      </h2>
+      <p class="mt-1 text-xs leading-5 text-surface-300">
+        Automatically hide matching new items across all feeds on ingest.
+        Per-feed block and keep rules take precedence over global rules.
+      </p>
+    </div>
+    <div class="space-y-4">
+      <label class="label">
+        <span class="mb-1 block text-xs text-surface-300">
+          Global block rules (optional)
+        </span>
+        <textarea
+          id="global-block-rules"
+          class="textarea glass-input font-mono text-sm"
+          rows="3"
+          bind:value={globalBlockRules}
+          oninput={() => {
+            globalFilterRulesMessage = '';
+            if (globalFilterRulesErrorField === 'global_block_rules') {
+              globalFilterRulesError = '';
+              globalFilterRulesErrorField = null;
+            }
+          }}
+          placeholder="Sponsored&#10;title:Podcast&#10;author:Bot"
+          readonly={savingGlobalFilterRules}
+          aria-disabled={savingGlobalFilterRules ? 'true' : undefined}
+          aria-invalid={globalFilterRulesErrorField === 'global_block_rules'
+            ? 'true'
+            : undefined}
+          aria-describedby={globalFilterRulesErrorField ===
+            'global_block_rules' && globalFilterRulesError
+            ? 'global-block-rules-help global-filter-rules-error'
+            : 'global-block-rules-help'}></textarea>
+        <span
+          id="global-block-rules-help"
+          class="mt-1 block text-xs text-surface-300"
+        >
+          One case-insensitive rule per line. Matching new items are hidden on
+          ingest unless overridden by a keep rule. Optional prefixes:
+          <code>title:</code>, <code>author:</code>, <code>url:</code>,
+          <code>tag:</code>.
+        </span>
+      </label>
+      <label class="label">
+        <span class="mb-1 block text-xs text-surface-300">
+          Global keep rules (optional)
+        </span>
+        <textarea
+          id="global-keep-rules"
+          class="textarea glass-input font-mono text-sm"
+          rows="3"
+          bind:value={globalKeepRules}
+          oninput={() => {
+            globalFilterRulesMessage = '';
+            if (globalFilterRulesErrorField === 'global_keep_rules') {
+              globalFilterRulesError = '';
+              globalFilterRulesErrorField = null;
+            }
+          }}
+          placeholder="SQLite&#10;Svelte&#10;tag:release"
+          readonly={savingGlobalFilterRules}
+          aria-disabled={savingGlobalFilterRules ? 'true' : undefined}
+          aria-invalid={globalFilterRulesErrorField === 'global_keep_rules'
+            ? 'true'
+            : undefined}
+          aria-describedby={globalFilterRulesErrorField ===
+            'global_keep_rules' && globalFilterRulesError
+            ? 'global-keep-rules-help global-filter-rules-error'
+            : 'global-keep-rules-help'}></textarea>
+        <span
+          id="global-keep-rules-help"
+          class="mt-1 block text-xs text-surface-300"
+        >
+          One case-insensitive rule per line. When set and a feed has no
+          per-feed keep rules, new items must match at least one rule to stay
+          visible.
+        </span>
+      </label>
+      {#if globalFilterRulesError}
+        <p
+          id="global-filter-rules-error"
+          class="text-sm text-error-300"
+          role="alert"
+        >
+          {globalFilterRulesError}
+        </p>
+      {/if}
+      <div class="flex flex-wrap items-center gap-3">
+        <button
+          bind:this={saveGlobalFilterRulesButtonEl}
+          id="save-global-filter-rules-trigger"
+          type="button"
+          class="btn preset-filled-primary-500 inline-flex min-h-11 items-center gap-2 text-sm"
+          aria-disabled={savingGlobalFilterRules || !globalFilterRulesDirty}
+          aria-busy={savingGlobalFilterRules}
+          aria-describedby={globalFilterRulesError
+            ? 'global-filter-rules-error'
+            : globalFilterRulesMessage
+              ? 'global-filter-rules-status'
+              : undefined}
+          onclick={(event) => {
+            if (
+              guardAriaDisabledClick(
+                event,
+                savingGlobalFilterRules || !globalFilterRulesDirty,
+              )
+            ) {
+              return;
+            }
+            void saveGlobalFilterRules(event.currentTarget);
+          }}
+          onkeydown={(event) =>
+            guardAriaDisabledKeydown(
+              event,
+              savingGlobalFilterRules || !globalFilterRulesDirty,
+            )}
+        >
+          {savingGlobalFilterRules ? 'Saving…' : 'Save global filter rules'}
+        </button>
+        {#if !savingGlobalFilterRules && !globalFilterRulesError && globalFilterRulesMessage}
+          <p
+            id="global-filter-rules-status"
+            class="text-xs text-success-300"
+            role="status"
+            aria-live="polite"
+          >
+            {globalFilterRulesMessage}
+          </p>
+        {/if}
       </div>
     </div>
   </section>

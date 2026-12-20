@@ -6131,4 +6131,89 @@ describe('article state foundation', () => {
     });
     expect(getArticleHideReason('fc-mark-unread', db)).toBe('cleared');
   });
+
+  it('skips ranking refresh and wakePoller when undoing markArticlesReadByScope, but refreshes when undoing feedback actions', async () => {
+    const { applyArticleState, markArticlesReadByScope, undoArticleState } =
+      await import('./article-state');
+    const { getRankingFeedbackRevision } = await import('./ranking-freshness');
+    const { wakePoller } = await import('./poller');
+
+    const db = testDb.db;
+    const processedAt = Date.now() - 30_000;
+    db.prepare(
+      `UPDATE articles
+       SET author = 'Author A',
+           categories = '["systems"]',
+           jev_score = 0.82,
+           jev_processed_at = ?,
+           heuristic_score = 0.5,
+           combined_score = 0.74
+       WHERE id IN ('state-a', 'state-b')`,
+    ).run(processedAt);
+
+    // 1. Non-feedback scoped mark-read undo should not refresh ranking or wake poller
+    vi.mocked(wakePoller).mockClear();
+    const revBeforeScoped = getRankingFeedbackRevision();
+    const scopedResult = markArticlesReadByScope({ feedId: 'feed-state' });
+    expect(scopedResult.markedCount).toBe(2);
+    expect(scopedResult.operationId).toBeTypeOf('string');
+    if (!scopedResult.operationId) {
+      throw new Error('Expected operationId from markArticlesReadByScope');
+    }
+
+    const undoneScoped = undoArticleState(scopedResult.operationId);
+    expect(undoneScoped.restoredArticleIds).toHaveLength(2);
+    expect(undoneScoped.conflicts).toEqual([]);
+    expect(getRankingFeedbackRevision()).toBe(revBeforeScoped);
+    expect(wakePoller).not.toHaveBeenCalled();
+    expect(
+      db.prepare('SELECT COUNT(*) AS c FROM ranking_refresh_queue').get(),
+    ).toEqual({ c: 0 });
+    expect(
+      db
+        .prepare(
+          `SELECT read, jev_score, jev_processed_at, combined_score
+           FROM articles
+           WHERE id = 'state-a'`,
+        )
+        .get(),
+    ).toEqual({
+      read: 0,
+      jev_score: 0.82,
+      jev_processed_at: processedAt,
+      combined_score: 0.74,
+    });
+
+    // 2. Feedback-bearing actions ('read', 'hide', 'save', 'reject', 'unread') still trigger ranking refresh on undo
+    const feedbackActions = ['read', 'hide', 'save', 'reject'] as const;
+    for (const action of feedbackActions) {
+      db.prepare('DELETE FROM ranking_refresh_queue').run();
+      const applyOp = applyArticleState({
+        articleIds: ['state-a'],
+        action,
+      });
+      vi.mocked(wakePoller).mockClear();
+      const revBeforeUndo = getRankingFeedbackRevision();
+      const undoOp = undoArticleState(applyOp.operationId);
+      expect(undoOp.restoredArticleIds).toEqual(['state-a']);
+      expect(undoOp.conflicts).toEqual([]);
+      expect(getRankingFeedbackRevision()).toBe(revBeforeUndo + 1);
+      expect(wakePoller).toHaveBeenCalledTimes(1);
+    }
+
+    // Seed read=1 via scoped mark-read so 'unread' is a state change with no prior user_interactions
+    const readForUnread = markArticlesReadByScope({ feedId: 'feed-state' });
+    expect(readForUnread.markedCount).toBe(2);
+    const unreadOp = applyArticleState({
+      articleIds: ['state-a'],
+      action: 'unread',
+    });
+    vi.mocked(wakePoller).mockClear();
+    const revBeforeUnreadUndo = getRankingFeedbackRevision();
+    const undoUnreadOp = undoArticleState(unreadOp.operationId);
+    expect(undoUnreadOp.restoredArticleIds).toEqual(['state-a']);
+    expect(undoUnreadOp.conflicts).toEqual([]);
+    expect(getRankingFeedbackRevision()).toBe(revBeforeUnreadUndo + 1);
+    expect(wakePoller).toHaveBeenCalledTimes(1);
+  });
 });
