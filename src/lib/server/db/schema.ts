@@ -164,8 +164,10 @@ export const articles = sqliteTable(
     const readOrderExpr = sql`CASE WHEN ${table.readAt} IS NOT NULL THEN ${table.readAt} WHEN ${table.updatedAt} IS NOT NULL THEN ${table.updatedAt} ELSE ${table.fetchedAt} END DESC`;
     const recoveryOrderExpr = sql`CASE WHEN ${table.hiddenAt} IS NOT NULL THEN ${table.hiddenAt} WHEN ${table.rejectedAt} IS NOT NULL THEN ${table.rejectedAt} ELSE ${table.fetchedAt} END DESC`;
     const effectivePublicationExpr = sql`CASE WHEN ${table.publishedAt} IS NOT NULL THEN ${table.publishedAt} ELSE ${table.fetchedAt} END`;
-    const canonicalRawUrlExpr = sql`COALESCE(NULLIF(TRIM(${table.externalUrl}), ''), TRIM(${table.url}))`;
-    const canonicalUrlExpr = sql`LOWER(RTRIM(CASE WHEN INSTR(${canonicalRawUrlExpr}, '?') > 0 AND (INSTR(${canonicalRawUrlExpr}, '#') = 0 OR INSTR(${canonicalRawUrlExpr}, '?') < INSTR(${canonicalRawUrlExpr}, '#')) THEN SUBSTR(${canonicalRawUrlExpr}, 1, INSTR(${canonicalRawUrlExpr}, '?') - 1) WHEN INSTR(${canonicalRawUrlExpr}, '#') > 0 THEN SUBSTR(${canonicalRawUrlExpr}, 1, INSTR(${canonicalRawUrlExpr}, '#') - 1) ELSE ${canonicalRawUrlExpr} END, '/'))`;
+    // drizzle-kit's SQLite index serializer splits expressions on commas, so
+    // schema.ts keeps a comma-free expression for idx_articles_canonical_url
+    // while runtime DDL in migrate.ts defines the full query-stripping bucket.
+    const canonicalUrlExpr = sql`LOWER(CASE WHEN ${table.externalUrl} IS NOT NULL AND TRIM(${table.externalUrl}) != '' THEN TRIM(${table.externalUrl}) ELSE TRIM(${table.url}) END)`;
     const savedWatermarkTs = sql`(CASE WHEN ${table.savedAt} IS NOT NULL THEN ${table.savedAt} ELSE 0 END)`;
     const savedFallbackWatermarkTs = sql`(CASE WHEN ${table.saved} = 1 THEN CASE WHEN ${table.savedAt} IS NOT NULL THEN ${table.savedAt} WHEN ${table.createdAt} IS NOT NULL THEN ${table.createdAt} WHEN ${table.fetchedAt} IS NOT NULL THEN ${table.fetchedAt} ELSE 0 END ELSE 0 END)`;
     const rejectedWatermarkTs = sql`(CASE WHEN ${table.rejectedAt} IS NOT NULL THEN ${table.rejectedAt} ELSE 0 END)`;
