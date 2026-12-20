@@ -1081,6 +1081,7 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
       {
         type: 'update',
         enabled: true,
+        hideGlobally: false,
         title: 'Shell Feed Title',
         category: 'Platform',
         openMode: null,
@@ -3085,6 +3086,7 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
 
   it('displays saved hide_globally state, tracks dirty changes, and submits hide_globally only when changed', async () => {
     const patchCalls: Array<Record<string, unknown>> = [];
+    let currentHideGlobally = 0;
     globalThis.__feedDetailTestMocks!.fetchWithCsrf.mockImplementation(
       async (url: string, init?: RequestInit) => {
         if (url === '/api/feeds/feed-1' && init?.method === 'PATCH') {
@@ -3093,15 +3095,19 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
             unknown
           >;
           patchCalls.push(body);
+          if (body.hide_globally !== undefined) {
+            currentHideGlobally = body.hide_globally ? 1 : 0;
+          }
           return new Response(
             JSON.stringify({
               feed: {
                 id: 'feed-1',
-                title: 'Alpha Feed',
+                title:
+                  typeof body.title === 'string' ? body.title : 'Alpha Feed',
                 url: 'https://alpha.example.com/rss.xml',
                 category: 'Engineering',
                 enabled: 1,
-                hide_globally: body.hide_globally ? 1 : 0,
+                hide_globally: currentHideGlobally,
                 error_count: 0,
               },
             }),
@@ -3163,6 +3169,16 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     expect(patchCalls[0]).toEqual({ hide_globally: true });
     expect(hideLabel!.textContent).not.toContain('Modified');
     expect(hideCheckbox.checked).toBe(true);
+    expect(mocks.syncOfflineFeedAction).toHaveBeenLastCalledWith(
+      'reader',
+      ['feed-1'],
+      expect.objectContaining({
+        type: 'update',
+        enabled: true,
+        hideGlobally: true,
+      }),
+      { resumed: false },
+    );
 
     // Changing another field without changing hide_globally omits hide_globally from payload
     const titleInput = target.querySelector(
@@ -3179,6 +3195,28 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
 
     expect(patchCalls).toHaveLength(2);
     expect(patchCalls[1]).not.toHaveProperty('hide_globally');
+
+    // Toggling hide_globally back off on an enabled feed passes hideGlobally: false and unhiddenGlobally: true
+    hideCheckbox.checked = false;
+    hideCheckbox.dispatchEvent(new Event('change', { bubbles: true }));
+    flushSync();
+    saveBtn!.click();
+    await tick();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    flushSync();
+
+    expect(patchCalls).toHaveLength(3);
+    expect(patchCalls[2]).toEqual({ hide_globally: false });
+    expect(mocks.syncOfflineFeedAction).toHaveBeenLastCalledWith(
+      'reader',
+      ['feed-1'],
+      expect.objectContaining({
+        type: 'update',
+        enabled: true,
+        hideGlobally: false,
+      }),
+      { resumed: false, unhiddenGlobally: true },
+    );
   });
 
   it('shows View blogroll in feed settings when blogroll_url is stored and launches OpmlImportPreviewModal on click', async () => {

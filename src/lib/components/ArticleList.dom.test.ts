@@ -3383,4 +3383,211 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
     expect(env.container.querySelector('#article-unchanged-1')).toBeNull();
     expect(env.container.querySelector('#article-unchanged-500')).toBeNull();
   });
+
+  it('renders expandable Also in N feeds badge with sibling feeds and discussion links and propagates read/hide/thumbs_down to all cluster members', async () => {
+    csrfMocks.fetchWithCsrf.mockImplementation(
+      async (input: string | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url === '/api/article-state') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as {
+            articleIds?: string[];
+            articleId?: string;
+            action?: string;
+          };
+          const ids =
+            body.articleIds ?? (body.articleId ? [body.articleId] : []);
+          return new Response(
+            JSON.stringify({
+              operationId: `op-${body.action ?? 'read'}`,
+              serverRevision: 100,
+              changes: ids.map((id) => ({
+                articleId: id,
+                changed: true,
+                before: {
+                  read: false,
+                  saved: false,
+                  hidden: false,
+                  thumbsUp: false,
+                  thumbsDown: false,
+                },
+                after: {
+                  read: body.action === 'read',
+                  saved: false,
+                  hidden: body.action === 'hide' || body.action === 'reject',
+                  thumbsUp: false,
+                  thumbsDown: body.action === 'reject',
+                },
+              })),
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return new Response('{}', {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      },
+    );
+
+    mounted = mount(ArticleList, {
+      target: env.container,
+      props: {
+        articles: [
+          {
+            id: 'rep-story',
+            url: 'https://blog.example.com/clustered',
+            title: 'Clustered Launch Story',
+            feed_id: 'feed-blog',
+            feed_title: 'Source Blog',
+            feed_open_mode: 'app',
+            published_at: Date.now() - 60_000,
+            read: false,
+            clusterMembers: [
+              {
+                id: 'sib-hn',
+                feedId: 'feed-hn',
+                feedTitle: 'Hacker News',
+                url: 'https://news.ycombinator.com/item?id=555',
+                commentsUrl: 'https://news.ycombinator.com/item?id=555',
+                read: false,
+              },
+              {
+                id: 'sib-lobsters',
+                feedId: 'feed-lobsters',
+                feedTitle: 'Lobsters',
+                url: 'https://lobste.rs/s/xyz',
+                commentsUrl: 'https://lobste.rs/s/xyz',
+                read: false,
+              },
+            ],
+          },
+          {
+            id: 'solo-story',
+            url: 'https://blog.example.com/solo',
+            title: 'Unclustered Story',
+            feed_id: 'feed-blog',
+            feed_title: 'Source Blog',
+            feed_open_mode: 'app',
+            published_at: Date.now() - 120_000,
+            read: false,
+          },
+        ],
+        totalPages: 1,
+        initialHasMore: false,
+      },
+    });
+    flushSync();
+
+    // Unclustered card has no cluster toggle badge.
+    expect(
+      env.container.querySelector('[data-cluster-toggle="solo-story"]'),
+    ).toBeNull();
+
+    // Clustered card renders "Also in 2 feeds" badge with aria-expanded="false".
+    const toggleBtn = env.container.querySelector<HTMLButtonElement>(
+      '[data-cluster-toggle="rep-story"]',
+    );
+    expect(toggleBtn).not.toBeNull();
+    expect(toggleBtn?.textContent?.replace(/\s+/g, ' ').trim()).toBe(
+      'Also in 2 feeds',
+    );
+    expect(toggleBtn?.getAttribute('aria-expanded')).toBe('false');
+    expect(toggleBtn?.getAttribute('aria-controls')).toBe(
+      'cluster-sources-rep-story',
+    );
+    expect(
+      env.container.querySelector('[data-cluster-panel="rep-story"]'),
+    ).toBeNull();
+
+    // Expanding via click reveals sibling feed names, copy links, and discussion links.
+    toggleBtn!.click();
+    flushSync();
+    expect(toggleBtn?.getAttribute('aria-expanded')).toBe('true');
+    const panel = env.container.querySelector<HTMLElement>(
+      '[data-cluster-panel="rep-story"]',
+    );
+    expect(panel).not.toBeNull();
+    expect(panel?.textContent).toContain('Hacker News');
+    expect(panel?.textContent).toContain('Lobsters');
+    const copyLinks = Array.from(
+      panel!.querySelectorAll<HTMLAnchorElement>('a[href^="/articles/"]'),
+    ).map((a) => a.getAttribute('href'));
+    expect(copyLinks).toEqual(['/articles/sib-hn', '/articles/sib-lobsters']);
+    const discussionLinks = Array.from(
+      panel!.querySelectorAll<HTMLAnchorElement>('a[target="_blank"]'),
+    ).map((a) => a.getAttribute('href'));
+    expect(discussionLinks).toEqual([
+      'https://news.ycombinator.com/item?id=555',
+      'https://lobste.rs/s/xyz',
+    ]);
+
+    // Collapsing back via click hides the panel again.
+    toggleBtn!.click();
+    flushSync();
+    expect(toggleBtn?.getAttribute('aria-expanded')).toBe('false');
+    expect(
+      env.container.querySelector('[data-cluster-panel="rep-story"]'),
+    ).toBeNull();
+
+    // Marking the clustered card read propagates all member IDs to /api/article-state.
+    const markReadBtn = env.container.querySelector<HTMLButtonElement>(
+      '#article-rep-story button[aria-label="Mark as read Clustered Launch Story"]',
+    );
+    expect(markReadBtn).not.toBeNull();
+    markReadBtn!.click();
+    flushSync();
+
+    await vi.waitFor(() => {
+      expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledWith(
+        '/api/article-state',
+        expect.objectContaining({ method: 'POST' }),
+      );
+    });
+    const readBody = JSON.parse(
+      String(
+        (csrfMocks.fetchWithCsrf.mock.calls[0] as [string, RequestInit])?.[1]
+          ?.body ?? '{}',
+      ),
+    ) as { articleIds: string[]; action: string };
+    expect(readBody.articleIds).toEqual([
+      'rep-story',
+      'sib-hn',
+      'sib-lobsters',
+    ]);
+    expect(readBody.action).toBe('read');
+
+    // Hiding the clustered card also propagates all member IDs.
+    await vi.waitFor(() => {
+      const btn = env.container.querySelector<HTMLButtonElement>(
+        '#article-rep-story button[aria-label="Hide Clustered Launch Story"]',
+      );
+      expect(btn).not.toBeNull();
+      expect(btn?.getAttribute('aria-disabled')).not.toBe('true');
+    });
+    csrfMocks.fetchWithCsrf.mockClear();
+    const hideBtn = env.container.querySelector<HTMLButtonElement>(
+      '#article-rep-story button[aria-label="Hide Clustered Launch Story"]',
+    );
+    hideBtn!.click();
+    flushSync();
+
+    await vi.waitFor(() => {
+      expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledWith(
+        '/api/article-state',
+        expect.objectContaining({ method: 'POST' }),
+      );
+    });
+    const hideBody = JSON.parse(
+      String(
+        (csrfMocks.fetchWithCsrf.mock.calls[0] as [string, RequestInit])?.[1]
+          ?.body ?? '{}',
+      ),
+    ) as { articleIds: string[]; action: string };
+    expect(hideBody.articleIds).toEqual([
+      'rep-story',
+      'sib-hn',
+      'sib-lobsters',
+    ]);
+    expect(hideBody.action).toBe('hide');
+  });
 });

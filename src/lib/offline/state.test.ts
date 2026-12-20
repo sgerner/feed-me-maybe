@@ -994,4 +994,69 @@ describe('offline article visibility', () => {
       thumbsDown: false,
     });
   });
+
+  it('excludes feed_hide_globally articles from unscoped views while keeping feed-scoped, category-scoped, and history views visible', () => {
+    const hiddenGloballyBool = {
+      feed_id: 'feed-noisy',
+      feed_category: 'Systems',
+      feed_enabled: true,
+      feed_hide_globally: true,
+      read: false,
+      hidden: false,
+      thumbs_down: false,
+    };
+    const hiddenGloballyNumeric = {
+      ...hiddenGloballyBool,
+      feed_hide_globally: 1,
+    };
+    const hiddenGloballyRead = {
+      ...hiddenGloballyBool,
+      read: true,
+    };
+    const legacyMissingFlag = {
+      feed_id: 'feed-legacy',
+      feed_category: 'Systems',
+      feed_enabled: true,
+      read: false,
+      hidden: false,
+      thumbs_down: false,
+    };
+
+    // Unscoped global views reject both boolean true and numeric 1
+    expect(matchesOfflineVisibility(hiddenGloballyBool)).toBe(false);
+    expect(matchesOfflineVisibility(hiddenGloballyNumeric)).toBe(false);
+    expect(matchesOfflineVisibility(hiddenGloballyBool, 'searchable')).toBe(
+      false,
+    );
+
+    // Feed-scoped, category-scoped, and history views remain visible
+    expect(
+      matchesOfflineVisibility(hiddenGloballyBool, { feedId: 'feed-noisy' }),
+    ).toBe(true);
+    expect(
+      matchesOfflineVisibility(hiddenGloballyNumeric, { feedId: 'feed-noisy' }),
+    ).toBe(true);
+    expect(
+      matchesOfflineVisibility(hiddenGloballyBool, { category: 'Systems' }),
+    ).toBe(true);
+    expect(
+      matchesOfflineVisibility(hiddenGloballyNumeric, { category: 'systems' }),
+    ).toBe(true);
+    expect(matchesOfflineVisibility(hiddenGloballyRead, 'history')).toBe(true);
+
+    // Legacy cached records without feed_hide_globally default to visible
+    expect(matchesOfflineVisibility(legacyMissingFlag)).toBe(true);
+    expect(
+      matchesOfflineVisibility({
+        ...legacyMissingFlag,
+        feed_hide_globally: false,
+      }),
+    ).toBe(true);
+    expect(
+      matchesOfflineVisibility({
+        ...legacyMissingFlag,
+        feed_hide_globally: 0,
+      }),
+    ).toBe(true);
+  });
 });

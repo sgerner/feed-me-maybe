@@ -10,7 +10,7 @@
 </script>
 
 <script lang="ts">
-  import { getContext } from 'svelte';
+  import { getContext, tick } from 'svelte';
   import { page as pageStore } from '$app/state';
   import { redirectToLoginOnUnauthorized } from '#lib/client/auth.ts';
   import {
@@ -27,8 +27,11 @@
     disclosureMenu,
   } from '#lib/utils/disclosure-menu.ts';
   import {
+    createFocusGuard,
     guardAriaDisabledClick,
     guardAriaDisabledKeydown,
+    handoffFocus,
+    type FocusGuard,
   } from '#lib/utils/focus.ts';
   import {
     SHELL_FEED_STATE_CONTEXT_KEY,
@@ -61,10 +64,46 @@
     SHELL_FEED_STATE_CONTEXT_KEY,
   );
 
+  let controlEl = $state<HTMLDivElement | null>(null);
   let primaryButtonEl = $state<HTMLButtonElement | null>(null);
   let menuDetailsEl = $state<HTMLDetailsElement | null>(null);
+  let optionsEl = $state<HTMLDivElement | null>(null);
+  let alignMenuLeft = $state(false);
   let lastTriggerEl: HTMLElement | null = null;
   let lastScopeKey = '';
+
+  const FALLBACK_MENU_WIDTH_PX = 176;
+
+  function handleMenuOpenChange(open: boolean): void {
+    if (!open) {
+      alignMenuLeft = false;
+      return;
+    }
+    if (!controlEl || typeof controlEl.getBoundingClientRect !== 'function') {
+      alignMenuLeft = false;
+      return;
+    }
+    const controlRect = controlEl.getBoundingClientRect();
+    if (controlRect.width === 0 && controlRect.right === 0) {
+      alignMenuLeft = false;
+      return;
+    }
+    const mainEl =
+      controlEl.closest('main') ??
+      (typeof document !== 'undefined'
+        ? document.getElementById('main-content')
+        : null);
+    const containerLeft =
+      mainEl && typeof mainEl.getBoundingClientRect === 'function'
+        ? mainEl.getBoundingClientRect().left
+        : 0;
+    const measuredMenuWidth =
+      optionsEl && typeof optionsEl.getBoundingClientRect === 'function'
+        ? optionsEl.getBoundingClientRect().width || optionsEl.offsetWidth
+        : 0;
+    const menuWidth = measuredMenuWidth || FALLBACK_MENU_WIDTH_PX;
+    alignMenuLeft = controlRect.right - menuWidth < containerLeft;
+  }
 
   const AGE_OPTIONS: ReadonlyArray<{
     days?: ScopedMarkReadOlderThanDays;
@@ -123,6 +162,7 @@
 
   async function runMarkRead(
     olderThanDays?: ScopedMarkReadOlderThanDays,
+    focusGuard?: FocusGuard,
   ): Promise<void> {
     if (busy) return;
     busy = true;
@@ -141,6 +181,12 @@
     } finally {
       busy = false;
       pendingConfirm = null;
+      if (focusGuard) {
+        await handoffFocus([lastTriggerEl, primaryButtonEl], {
+          guard: focusGuard,
+          flush: tick,
+        });
+      }
     }
   }
 
@@ -221,10 +267,19 @@
     void requestMarkRead(undefined, primaryButtonEl);
   }
 
-  export async function confirmPending(): Promise<void> {
+  export async function confirmPending(
+    triggerEl?: HTMLButtonElement | null,
+    dialogEl?: HTMLElement | null,
+  ): Promise<void> {
     if (!pendingConfirm || busy) return;
     const { olderThanDays } = pendingConfirm;
-    await runMarkRead(olderThanDays);
+    const focusGuard = createFocusGuard([
+      triggerEl,
+      dialogEl,
+      lastTriggerEl,
+      primaryButtonEl,
+    ]);
+    await runMarkRead(olderThanDays, focusGuard);
   }
 
   export function cancelPending(): void {
@@ -238,7 +293,8 @@
 </script>
 
 <div
-  class="inline-flex h-9 items-stretch"
+  bind:this={controlEl}
+  class="relative inline-flex h-9 items-stretch"
   role="group"
   aria-label="Mark articles as read"
   data-mark-all-read-control
@@ -276,9 +332,11 @@
   </button>
   <details
     bind:this={menuDetailsEl}
-    class="relative"
     data-mark-all-read-menu
-    use:disclosureMenu={{ groupSelector: '[data-mark-all-read-menu]' }}
+    use:disclosureMenu={{
+      groupSelector: '[data-mark-all-read-menu]',
+      onOpenChange: handleMenuOpenChange,
+    }}
   >
     <summary
       class="btn preset-tonal inline-flex h-9 list-none items-center justify-center rounded-l-none px-2 text-xs"
@@ -301,8 +359,11 @@
       </svg>
     </summary>
     <div
+      bind:this={optionsEl}
       data-mark-all-read-options
-      class="absolute top-full right-0 z-40 mt-1.5 flex min-w-44 flex-col gap-1 rounded-sm border p-1.5 whitespace-nowrap shadow-2xl backdrop-blur-xl"
+      class="absolute top-full z-40 mt-1.5 flex min-w-44 flex-col gap-1 rounded-sm border p-1.5 whitespace-nowrap shadow-2xl backdrop-blur-xl {alignMenuLeft
+        ? 'left-0'
+        : 'left-0 md:left-auto md:right-0'}"
       role="group"
       aria-label="Mark as read options"
       style="background: color-mix(in oklch, var(--color-surface-900) 94%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 15%, transparent);"

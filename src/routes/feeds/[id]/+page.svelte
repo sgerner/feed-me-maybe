@@ -1992,6 +1992,7 @@
       const savedTitle = String(data.feed.title || '');
       const savedCategory = normalizeCategory(data.feed.category);
       const savedEnabled = !!data.feed.enabled;
+      const savedHideGlobally = !!data.feed.hide_globally;
       const savedOpenMode = data.feed.open_mode ?? null;
 
       if (!unmounted) {
@@ -2029,11 +2030,17 @@
         {
           type: 'update',
           enabled: savedEnabled,
+          hideGlobally: savedHideGlobally,
           title: savedTitle,
           category: savedCategory,
           openMode: savedOpenMode,
         },
-        { resumed: !wasEnabled && savedEnabled },
+        {
+          resumed: !wasEnabled && savedEnabled,
+          ...(existingHideGlobally && !savedHideGlobally
+            ? { unhiddenGlobally: true }
+            : {}),
+        },
       ).catch(() => undefined);
     } catch (error) {
       if (unmounted) return;

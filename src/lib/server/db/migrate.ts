@@ -2396,6 +2396,22 @@ const migrations: Migration[] = [
       ensureColumn(db, 'feeds', 'blogroll_url', 'TEXT');
     },
   },
+  {
+    version: 239,
+    name: 'articles_canonical_url_index',
+    apply: (db) => {
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_articles_external_url
+          ON articles(external_url)
+          WHERE external_url IS NOT NULL AND external_url != '';
+        CREATE INDEX IF NOT EXISTS idx_articles_canonical_url
+          ON articles(
+            LOWER(RTRIM(CASE WHEN INSTR(COALESCE(NULLIF(TRIM(external_url), ''), TRIM(url)), '?') > 0 AND (INSTR(COALESCE(NULLIF(TRIM(external_url), ''), TRIM(url)), '#') = 0 OR INSTR(COALESCE(NULLIF(TRIM(external_url), ''), TRIM(url)), '?') < INSTR(COALESCE(NULLIF(TRIM(external_url), ''), TRIM(url)), '#')) THEN SUBSTR(COALESCE(NULLIF(TRIM(external_url), ''), TRIM(url)), 1, INSTR(COALESCE(NULLIF(TRIM(external_url), ''), TRIM(url)), '?') - 1) WHEN INSTR(COALESCE(NULLIF(TRIM(external_url), ''), TRIM(url)), '#') > 0 THEN SUBSTR(COALESCE(NULLIF(TRIM(external_url), ''), TRIM(url)), 1, INSTR(COALESCE(NULLIF(TRIM(external_url), ''), TRIM(url)), '#') - 1) ELSE COALESCE(NULLIF(TRIM(external_url), ''), TRIM(url)) END, '/')),
+            id
+          );
+      `);
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {
@@ -2636,6 +2652,12 @@ export function initializeDatabase(): void {
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_articles_url ON articles(url)',
+  ).run();
+  db.prepare(
+    "CREATE INDEX IF NOT EXISTS idx_articles_external_url ON articles(external_url) WHERE external_url IS NOT NULL AND external_url != ''",
+  ).run();
+  db.prepare(
+    "CREATE INDEX IF NOT EXISTS idx_articles_canonical_url ON articles(LOWER(RTRIM(CASE WHEN INSTR(COALESCE(NULLIF(TRIM(external_url), ''), TRIM(url)), '?') > 0 AND (INSTR(COALESCE(NULLIF(TRIM(external_url), ''), TRIM(url)), '#') = 0 OR INSTR(COALESCE(NULLIF(TRIM(external_url), ''), TRIM(url)), '?') < INSTR(COALESCE(NULLIF(TRIM(external_url), ''), TRIM(url)), '#')) THEN SUBSTR(COALESCE(NULLIF(TRIM(external_url), ''), TRIM(url)), 1, INSTR(COALESCE(NULLIF(TRIM(external_url), ''), TRIM(url)), '?') - 1) WHEN INSTR(COALESCE(NULLIF(TRIM(external_url), ''), TRIM(url)), '#') > 0 THEN SUBSTR(COALESCE(NULLIF(TRIM(external_url), ''), TRIM(url)), 1, INSTR(COALESCE(NULLIF(TRIM(external_url), ''), TRIM(url)), '#') - 1) ELSE COALESCE(NULLIF(TRIM(external_url), ''), TRIM(url)) END, '/')), id)",
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_articles_normalized_title ON articles(normalized_title)',
