@@ -159,6 +159,7 @@ export interface OfflineArticle {
 export interface GetCachedArticlesOptions {
   savedOnly?: boolean;
   unreadOnly?: boolean;
+  preserveReadIds?: readonly string[];
   inProgressOnly?: boolean;
   visibleOnly?: boolean;
   showHidden?: boolean;
@@ -264,6 +265,7 @@ export interface OfflineMutation {
   checkpoint?: OfflineReadingCheckpoint;
   hideOnOpen?: boolean;
   visibleArticleIds?: string[];
+  feedbackArticleIds?: string[];
   clearedRejection?: boolean;
   cancelledOpen?: boolean;
   dedupeKey: string;

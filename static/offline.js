@@ -744,6 +744,9 @@
       mutation.visibleArticleIds.length
         ? { visibleArticleIds: mutation.visibleArticleIds }
         : {}),
+      ...(Array.isArray(mutation.feedbackArticleIds)
+        ? { feedbackArticleIds: mutation.feedbackArticleIds }
+        : {}),
       ...(String(mutation.type) === 'open' &&
       'hideOnOpen' in mutation &&
       typeof mutation.hideOnOpen === 'boolean'
@@ -3818,6 +3821,7 @@
     };
     delete rewritten.hideOnOpen;
     delete rewritten.visibleArticleIds;
+    delete rewritten.feedbackArticleIds;
     delete rewritten.clearedRejection;
     delete rewritten.cancelledOpen;
     return rewritten;

@@ -828,6 +828,7 @@ export async function submitArticleStateMutation(
     queuedAt: number;
     visibleArticleIds?: string[];
     skipFeedback?: boolean;
+    feedbackArticleIds?: string[];
     anchorResolution?: 'peek' | 'async';
     syncWatermark?: boolean;
   } & (
@@ -842,6 +843,7 @@ export async function submitArticleStateMutation(
     queuedAt,
     visibleArticleIds,
     skipFeedback,
+    feedbackArticleIds,
     anchorResolution,
     syncWatermark,
   } = options;
@@ -862,6 +864,7 @@ export async function submitArticleStateMutation(
       queuedAt,
       ...(visibleArticleIds?.length ? { visibleArticleIds } : {}),
       ...(skipFeedback === true ? { skipFeedback: true } : {}),
+      ...(feedbackArticleIds !== undefined ? { feedbackArticleIds } : {}),
     },
     extractFallbackWatermark: extractLatestChangeCreatedAt,
   });
@@ -959,6 +962,7 @@ export async function executeArticleTriage(options: {
           ? { articleSnapshot: offlineFallbackSnapshot }
           : {}),
         ...(idx === 0 && sendVisibility ? { visibleArticleIds } : {}),
+        ...(idx > 0 ? { feedbackArticleIds: [] } : {}),
       })),
     );
   };
@@ -1004,7 +1008,12 @@ export async function executeArticleTriage(options: {
   try {
     transport = await submitArticleStateMutation({
       scope,
-      ...(isMultiTarget ? { articleIds: targetArticleIds } : { articleId }),
+      ...(isMultiTarget
+        ? {
+            articleIds: targetArticleIds,
+            feedbackArticleIds: [articleId],
+          }
+        : { articleId }),
       action,
       idempotencyKey: intent.idempotencyKey,
       queuedAt: intent.queuedAt,

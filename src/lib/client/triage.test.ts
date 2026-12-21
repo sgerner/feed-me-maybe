@@ -2840,8 +2840,13 @@ describe('positional unread selection and executeBatchReadTriage', () => {
       String(
         (mocks.fetchWithCsrf.mock.calls[0] as [string, RequestInit])[1].body,
       ),
-    ) as { articleIds: string[]; action: string };
+    ) as {
+      articleIds: string[];
+      feedbackArticleIds?: string[];
+      action: string;
+    };
     expect(requestBody.articleIds).toEqual(['rep-1', 'sib-1']);
+    expect(requestBody.feedbackArticleIds).toEqual(['rep-1']);
     expect(requestBody.action).toBe('read');
     expect(mocks.applyMutationsToCachedArticles).toHaveBeenCalledWith(
       'user-1',
@@ -2867,7 +2872,7 @@ describe('positional unread selection and executeBatchReadTriage', () => {
       ],
     );
 
-    // Offline fallback queues mutations for every cluster member.
+    // Offline fallback queues mutations for every cluster member, scoping feedback to primary only.
     mocks.enqueueOfflineMutation.mockClear();
     mocks.fetchWithCsrf.mockResolvedValueOnce(
       new Response('Service Unavailable', { status: 503 }),
@@ -2880,14 +2885,86 @@ describe('positional unread selection and executeBatchReadTriage', () => {
     });
     expect(offlineRes.mode).toBe('offline');
     expect(mocks.enqueueOfflineMutation).toHaveBeenCalledTimes(2);
-    expect(
-      mocks.enqueueOfflineMutation.mock.calls.map(
-        (c) => c[1] as { articleId: string; type: string },
-      ),
-    ).toEqual([
+    const queuedPayloads = mocks.enqueueOfflineMutation.mock.calls.map(
+      (c) =>
+        c[1] as {
+          articleId: string;
+          type: string;
+          feedbackArticleIds?: string[];
+        },
+    );
+    expect(queuedPayloads).toEqual([
       expect.objectContaining({ articleId: 'rep-1', type: 'hide' }),
-      expect.objectContaining({ articleId: 'sib-1', type: 'hide' }),
+      expect.objectContaining({
+        articleId: 'sib-1',
+        type: 'hide',
+        feedbackArticleIds: [],
+      }),
     ]);
+    expect(queuedPayloads[0]?.feedbackArticleIds).toBeUndefined();
+  });
+
+  it('sends feedbackArticleIds: [articleId] for clustered thumbs_down and omits it for single-article triage', async () => {
+    const okJson = (payload: unknown) =>
+      new Response(JSON.stringify(payload), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    mocks.fetchWithCsrf
+      .mockResolvedValueOnce(
+        okJson({
+          operationId: 'op-cluster-dislike',
+          serverRevision: 20,
+          changes: [
+            { articleId: 'rep-1', changed: true },
+            { articleId: 'sib-1', changed: true },
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(
+        okJson({
+          operationId: 'op-single-dislike',
+          serverRevision: 21,
+          changes: [{ articleId: 'solo-1', changed: true }],
+        }),
+      );
+
+    await executeArticleTriage({
+      articleId: 'rep-1',
+      articleIds: ['rep-1', 'sib-1'],
+      action: 'thumbs_down',
+      scope: 'user-1',
+    });
+    const clusterBody = JSON.parse(
+      String(
+        (mocks.fetchWithCsrf.mock.calls[0] as [string, RequestInit])[1].body,
+      ),
+    ) as {
+      articleIds?: string[];
+      feedbackArticleIds?: string[];
+      action: string;
+    };
+    expect(clusterBody.articleIds).toEqual(['rep-1', 'sib-1']);
+    expect(clusterBody.feedbackArticleIds).toEqual(['rep-1']);
+    expect(clusterBody.action).toBe('reject');
+
+    await executeArticleTriage({
+      articleId: 'solo-1',
+      action: 'thumbs_down',
+      scope: 'user-1',
+    });
+    const singleBody = JSON.parse(
+      String(
+        (mocks.fetchWithCsrf.mock.calls[1] as [string, RequestInit])[1].body,
+      ),
+    ) as {
+      articleId?: string;
+      feedbackArticleIds?: string[];
+      action: string;
+    };
+    expect(singleBody.articleId).toBe('solo-1');
+    expect(singleBody.feedbackArticleIds).toBeUndefined();
+    expect(singleBody.action).toBe('reject');
   });
 });
 

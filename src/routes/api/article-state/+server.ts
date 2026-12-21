@@ -81,6 +81,17 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     if (body.hideOnOpen !== undefined && typeof body.hideOnOpen !== 'boolean') {
       throw new ArticleStateError('hideOnOpen must be a boolean', 400);
     }
+    if (
+      body.feedbackArticleIds !== undefined &&
+      (!Array.isArray(body.feedbackArticleIds) ||
+        !body.feedbackArticleIds.every((id) => typeof id === 'string'))
+    ) {
+      throw new ArticleStateError(
+        'feedbackArticleIds must be an array of strings',
+        400,
+      );
+    }
+    const feedbackArticleIds = body.feedbackArticleIds;
     const hideOnOpen = body.hideOnOpen;
     if (
       body.skipFeedback !== undefined &&
@@ -96,6 +107,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       articleIds: articleIds(body),
       action,
       visibleArticleIds: body.visibleArticleIds,
+      ...(feedbackArticleIds !== undefined ? { feedbackArticleIds } : {}),
       idempotencyKey: typeof key === 'string' ? key : undefined,
       queuedAt,
       ...(action === 'open' && hideOnOpen !== undefined ? { hideOnOpen } : {}),

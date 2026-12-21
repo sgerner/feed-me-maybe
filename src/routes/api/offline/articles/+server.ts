@@ -11,6 +11,8 @@ import {
   buildOptionalHideReasonExpression,
   buildRecoveryHideReasonExpression,
   getServerStateWatermark,
+  resolveFilterRuleAttributionForArticles,
+  type FilterRuleAttribution,
 } from '#lib/server/article-state.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import { getCachedOfflineDigests } from '#lib/server/digest.ts';
@@ -72,10 +74,15 @@ function normalizeOfflineSummarySlice(
 function normalizeOfflineArticleRow<T extends OfflineArticle>(
   row: T,
   attributionByArticleId?: ReadonlyMap<string, AutoHideAttributionFeature[]>,
+  filterRuleInfoByArticleId?: ReadonlyMap<string, FilterRuleAttribution>,
 ): T {
   const matchedFeatures =
     row.hide_reason === 'preference_model'
       ? attributionByArticleId?.get(row.id)
+      : undefined;
+  const filterRuleInfo =
+    row.hide_reason === 'filter_rule'
+      ? filterRuleInfoByArticleId?.get(row.id)
       : undefined;
   return {
     ...row,
@@ -86,10 +93,22 @@ function normalizeOfflineArticleRow<T extends OfflineArticle>(
     ...(matchedFeatures && matchedFeatures.length > 0
       ? { matched_features: matchedFeatures }
       : {}),
+    ...(filterRuleInfo?.matchedRule
+      ? {
+          filter_rule_match: filterRuleInfo.matchedRule,
+          ...(filterRuleInfo.ruleType
+            ? { filter_rule_type: filterRuleInfo.ruleType }
+            : {}),
+          ...(filterRuleInfo.ruleScope
+            ? { filter_rule_scope: filterRuleInfo.ruleScope }
+            : {}),
+        }
+      : {}),
   };
 }
 
-function collectPreferenceModelArticleIds(
+function collectArticleIdsByHideReason(
+  hideReason: OfflineArticle['hide_reason'],
   ...groups: ReadonlyArray<
     ReadonlyArray<Pick<OfflineArticle, 'id' | 'hide_reason'>>
   >
@@ -98,11 +117,7 @@ function collectPreferenceModelArticleIds(
   const seen = new Set<string>();
   for (const group of groups) {
     for (const row of group) {
-      if (
-        row.hide_reason !== 'preference_model' ||
-        !row.id ||
-        seen.has(row.id)
-      ) {
+      if (row.hide_reason !== hideReason || !row.id || seen.has(row.id)) {
         continue;
       }
       seen.add(row.id);
@@ -110,6 +125,22 @@ function collectPreferenceModelArticleIds(
     }
   }
   return ids;
+}
+
+function collectPreferenceModelArticleIds(
+  ...groups: ReadonlyArray<
+    ReadonlyArray<Pick<OfflineArticle, 'id' | 'hide_reason'>>
+  >
+): string[] {
+  return collectArticleIdsByHideReason('preference_model', ...groups);
+}
+
+function collectFilterRuleArticleIds(
+  ...groups: ReadonlyArray<
+    ReadonlyArray<Pick<OfflineArticle, 'id' | 'hide_reason'>>
+  >
+): string[] {
+  return collectArticleIdsByHideReason('filter_rule', ...groups);
 }
 
 const NO_STORE_HEADERS = {
@@ -556,6 +587,16 @@ export const GET: RequestHandler = async ({ locals, request, url }) => {
     preferenceHiddenIds.length > 0
       ? resolveAutoHideAttributionForArticles(db, preferenceHiddenIds)
       : undefined;
+  const filterRuleHiddenIds = collectFilterRuleArticleIds(
+    articles,
+    savedArticles,
+    historyArticles,
+    recoveryArticles,
+  );
+  const filterRuleInfoByArticleId =
+    filterRuleHiddenIds.length > 0
+      ? resolveFilterRuleAttributionForArticles(db, filterRuleHiddenIds)
+      : undefined;
 
   const stateSnapshot = captureStateSnapshot(db, Date.now());
   const snapshotAt = stateSnapshot.snapshotAt;
@@ -565,18 +606,34 @@ export const GET: RequestHandler = async ({ locals, request, url }) => {
 
   const snapshot = {
     articles: articles.map((row) =>
-      normalizeOfflineArticleRow(row, attributionByArticleId),
+      normalizeOfflineArticleRow(
+        row,
+        attributionByArticleId,
+        filterRuleInfoByArticleId,
+      ),
     ),
     savedArticles: savedArticles.map((row) =>
-      normalizeOfflineArticleRow(row, attributionByArticleId),
+      normalizeOfflineArticleRow(
+        row,
+        attributionByArticleId,
+        filterRuleInfoByArticleId,
+      ),
     ),
     savedArticleIds,
     historyArticles: historyArticles.map((row) =>
-      normalizeOfflineArticleRow(row, attributionByArticleId),
+      normalizeOfflineArticleRow(
+        row,
+        attributionByArticleId,
+        filterRuleInfoByArticleId,
+      ),
     ),
     digests,
     recoveryArticles: recoveryArticles.map((row) =>
-      normalizeOfflineArticleRow(row, attributionByArticleId),
+      normalizeOfflineArticleRow(
+        row,
+        attributionByArticleId,
+        filterRuleInfoByArticleId,
+      ),
     ),
     serverStateAt,
     serverRevision,
@@ -737,9 +794,18 @@ export const POST: RequestHandler = async ({ locals, request }) => {
     preferenceHiddenIds.length > 0
       ? resolveAutoHideAttributionForArticles(db, preferenceHiddenIds)
       : undefined;
+  const filterRuleHiddenIds = collectFilterRuleArticleIds(rows);
+  const filterRuleInfoByArticleId =
+    filterRuleHiddenIds.length > 0
+      ? resolveFilterRuleAttributionForArticles(db, filterRuleHiddenIds)
+      : undefined;
 
   const articles = rows.map((row) => ({
-    ...normalizeOfflineArticleRow(row, attributionByArticleId),
+    ...normalizeOfflineArticleRow(
+      row,
+      attributionByArticleId,
+      filterRuleInfoByArticleId,
+    ),
     crawl_status: row.crawl_status ?? 'idle',
   }));
 

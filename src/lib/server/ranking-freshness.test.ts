@@ -5234,4 +5234,186 @@ describe('ranking freshness after explicit feedback', () => {
       { article_id: 'unread-queued' },
     ]);
   });
+
+  it('keeps unseen cluster sibling feeds out of Jev avoided_sources and scopes sibling jev_score invalidation to the primary feed on reject, hide, and undo', async () => {
+    const { applyArticleState, undoArticleState } =
+      await import('./article-state');
+    const { clearReaderProfileCache, scoreArticleWithJev } =
+      await import('./ai/jev');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    const feedSpecs = [
+      { id: 'cl-feed-1', title: 'Primary Feed' },
+      { id: 'cl-feed-2', title: 'Unseen Sibling Feed 2' },
+      { id: 'cl-feed-3', title: 'Unseen Sibling Feed 3' },
+      { id: 'cl-feed-4', title: 'Unseen Sibling Feed 4' },
+    ];
+    const insertFeed = db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES (?, ?, ?, 1, ?, ?)`,
+    );
+    const insertArt = db.prepare(
+      `INSERT INTO articles (
+         id, feed_id, guid, url, title, content, summary, categories,
+         published_at, fetched_at, heuristic_score, jev_score, combined_score,
+         read, saved, hidden, thumbs_up, thumbs_down, rejected, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, '', '', '[]', ?, ?, 50, 0.8, 0.78, 0, 0, 0, 0, 0, 0, ?, ?)`,
+    );
+    const insertAiMeta = db.prepare(
+      `INSERT INTO article_ai_metadata (
+         id, article_id, summary, topics, entities, analysis_status, processed_at, created_at
+       ) VALUES (?, ?, '', ?, ?, 'ready', ?, ?)`,
+    );
+
+    for (let i = 0; i < feedSpecs.length; i += 1) {
+      const f = feedSpecs[i];
+      insertFeed.run(f.id, `https://${f.id}.example/rss`, f.title, now, now);
+      // Clustered story copy
+      insertArt.run(
+        `cl-story-${i + 1}`,
+        f.id,
+        `guid-cl-story-${i + 1}`,
+        `https://${f.id}.example/cluster-story`,
+        'Semiconductor Foundry Expansion',
+        now,
+        now,
+        now,
+        now,
+      );
+      insertAiMeta.run(
+        `meta-cl-story-${i + 1}`,
+        `cl-story-${i + 1}`,
+        '["AI Hardware"]',
+        '["Acme Chips"]',
+        now,
+        now,
+      );
+      // 2 unrelated sibling articles in each feed with distinct topics and titles
+      for (let s = 1; s <= 2; s += 1) {
+        insertArt.run(
+          `cl-sib-${i + 1}-${s}`,
+          f.id,
+          `guid-cl-sib-${i + 1}-${s}`,
+          `https://${f.id}.example/unrelated-${s}`,
+          `Botanical Pruning Guide ${i + 1}-${s}`,
+          now,
+          now,
+          now,
+          now,
+        );
+        insertAiMeta.run(
+          `meta-cl-sib-${i + 1}-${s}`,
+          `cl-sib-${i + 1}-${s}`,
+          `["Gardening ${i + 1}"]`,
+          '[]',
+          now,
+          now,
+        );
+      }
+    }
+
+    const clusterIds = ['cl-story-1', 'cl-story-2', 'cl-story-3', 'cl-story-4'];
+    const rejectOp = applyArticleState({
+      articleIds: clusterIds,
+      action: 'reject',
+      feedbackArticleIds: ['cl-story-1'],
+    });
+
+    // Only primary feed's 2 unrelated siblings lose jev_score; other 6 remain intact
+    const sibScoresAfterReject = db
+      .prepare(
+        `SELECT id, jev_score FROM articles
+         WHERE id LIKE 'cl-sib-%' ORDER BY id ASC`,
+      )
+      .all() as Array<{ id: string; jev_score: number | null }>;
+    expect(
+      sibScoresAfterReject.filter((r) => r.jev_score === null).map((r) => r.id),
+    ).toEqual(['cl-sib-1-1', 'cl-sib-1-2']);
+    expect(
+      sibScoresAfterReject.filter((r) => r.jev_score !== null).map((r) => r.id),
+    ).toEqual([
+      'cl-sib-2-1',
+      'cl-sib-2-2',
+      'cl-sib-3-1',
+      'cl-sib-3-2',
+      'cl-sib-4-1',
+      'cl-sib-4-2',
+    ]);
+
+    // Verify Jev prompt avoided_sources contains ONLY Primary Feed
+    clearReaderProfileCache();
+    let capturedJevBody: Record<string, unknown> | null = null;
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async (_input, init) => {
+        capturedJevBody = JSON.parse(String(init?.body ?? '{}')) as Record<
+          string,
+          unknown
+        >;
+        return new Response(
+          JSON.stringify({ answers: { would_open: { noul: 0.5 } } }),
+          { status: 200 },
+        );
+      });
+    try {
+      await scoreArticleWithJev('cl-sib-2-1');
+    } finally {
+      fetchSpy.mockRestore();
+    }
+    const readerProfile = (
+      capturedJevBody as {
+        state?: {
+          reader_profile?: {
+            avoided_sources?: Array<{ source: string; interactions: number }>;
+          };
+        };
+      } | null
+    )?.state?.reader_profile;
+    expect(readerProfile?.avoided_sources).toEqual([
+      { source: 'Primary Feed', interactions: 1 },
+    ]);
+
+    // Re-seed primary siblings' jev_score before testing undo scoping
+    db.prepare(
+      `UPDATE articles SET jev_score = 0.8, combined_score = 0.78
+       WHERE id IN ('cl-sib-1-1', 'cl-sib-1-2')`,
+    ).run();
+
+    // Undo restores all 4 cluster copies, refreshes all 4 copies, and only invalidates primary feed's siblings
+    const undoOp = undoArticleState(rejectOp.operationId);
+    expect(undoOp.restoredArticleIds.sort()).toEqual([...clusterIds].sort());
+
+    const clusterScoresAfterUndo = db
+      .prepare(
+        `SELECT id, jev_score FROM articles
+         WHERE id IN ('cl-story-1', 'cl-story-2', 'cl-story-3', 'cl-story-4')
+         ORDER BY id ASC`,
+      )
+      .all() as Array<{ id: string; jev_score: number | null }>;
+    expect(clusterScoresAfterUndo.every((r) => r.jev_score === null)).toBe(
+      true,
+    );
+
+    const sibScoresAfterUndo = db
+      .prepare(
+        `SELECT id, jev_score FROM articles
+         WHERE id LIKE 'cl-sib-%' ORDER BY id ASC`,
+      )
+      .all() as Array<{ id: string; jev_score: number | null }>;
+    expect(
+      sibScoresAfterUndo.filter((r) => r.jev_score === null).map((r) => r.id),
+    ).toEqual(['cl-sib-1-1', 'cl-sib-1-2']);
+    expect(
+      sibScoresAfterUndo.filter((r) => r.jev_score !== null).map((r) => r.id),
+    ).toEqual([
+      'cl-sib-2-1',
+      'cl-sib-2-2',
+      'cl-sib-3-1',
+      'cl-sib-3-2',
+      'cl-sib-4-1',
+      'cl-sib-4-2',
+    ]);
+  });
 });

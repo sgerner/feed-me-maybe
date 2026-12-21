@@ -1,5 +1,6 @@
 import { flushSync, mount, tick, unmount } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { OFFLINE_SYNC_RECONCILED_EVENT } from '#lib/client/triage.ts';
 import { getToasts, removeToast } from '#lib/stores/toast.svelte.ts';
 import { setupDomTestEnv, type DomTestEnv } from '#lib/test-utils/dom.ts';
 import {
@@ -26,7 +27,12 @@ const offlineMocks = vi.hoisted(() => ({
   cacheArticles: vi.fn(async () => undefined),
   clearSupersededOfflineMutations: vi.fn(async () => undefined),
   enqueueOfflineMutation: vi.fn(async () => ({})),
-  getCachedArticles: vi.fn(async () => []),
+  getCachedArticles: vi.fn<
+    (
+      scope: string,
+      options?: { unreadOnly?: boolean; preserveReadIds?: readonly string[] },
+    ) => Promise<Record<string, unknown>[]>
+  >(async () => []),
   getCachedHistoryArticles: vi.fn(async () => []),
   getCachedOfflineGlobalSettings: vi.fn<
     () => { markReadOnScroll?: boolean; hideOnOpen?: boolean } | undefined
@@ -34,9 +40,13 @@ const offlineMocks = vi.hoisted(() => ({
   hasSyntheticOfflineFallback: vi.fn(() => false),
   matchesOfflineVisibility: vi.fn(() => true),
   OFFLINE_PRIVATE_DATA_CLEARED_EVENT: 'feed-me-maybe:private-data-cleared',
-  reconcileArticlesWithOfflineState: vi.fn(
-    async (_scope: string, items: unknown[]) => items,
-  ),
+  reconcileArticlesWithOfflineState: vi.fn<
+    (
+      scope: string,
+      items: Record<string, unknown>[],
+      options?: { unreadOnly?: boolean; preserveReadIds?: readonly string[] },
+    ) => Promise<Record<string, unknown>[]>
+  >(async (_scope, items) => items),
 }));
 
 const pageState = vi.hoisted(() => ({
@@ -283,6 +293,10 @@ describe('ArticleList opt-in mark-as-read on scroll', () => {
       },
     };
     offlineMocks.getCachedOfflineGlobalSettings.mockReturnValue(undefined);
+    offlineMocks.getCachedArticles.mockReset().mockResolvedValue([]);
+    offlineMocks.reconcileArticlesWithOfflineState
+      .mockReset()
+      .mockImplementation(async (_scope, items) => items);
 
     csrfMocks.fetchWithCsrf.mockImplementation(
       async (url: string, init?: RequestInit) => {
@@ -976,5 +990,173 @@ describe('ArticleList opt-in mark-as-read on scroll', () => {
     flushSync();
     await tick();
     expect(getArticleStateBatchCalls()).toHaveLength(1);
+  });
+
+  it('preserves scroll-marked read cards and scrollTop during offline-articles-changed shelf refreshes in unread-only views', async () => {
+    (
+      pageState.page.data.globalSettings as Record<string, unknown>
+    ).markReadOnScroll = true;
+
+    const initialArticles = makeArticles(4);
+    const cachedSnapshot = initialArticles.map((article) => ({
+      ...article,
+      read: article.id === 'art-1' || article.id === 'art-2',
+    }));
+
+    offlineMocks.getCachedArticles.mockImplementation(
+      async (_scope, options) => {
+        const preserveSet = new Set(options?.preserveReadIds ?? []);
+        return cachedSnapshot.filter(
+          (article) =>
+            !options?.unreadOnly ||
+            !article.read ||
+            preserveSet.has(article.id),
+        );
+      },
+    );
+
+    const originalOnLine = Object.getOwnPropertyDescriptor(navigator, 'onLine');
+    Object.defineProperty(navigator, 'onLine', {
+      configurable: true,
+      value: false,
+    });
+    try {
+      mounted = mount(ArticleList, {
+        target: domEnv.container,
+        props: {
+          articles: initialArticles,
+          unreadOnly: true,
+          hasMore: false,
+          hasLiveSnapshot: false,
+          isOfflineFallback: true,
+        },
+      });
+      flushSync();
+      await tick();
+
+      scrollMainTo(420);
+      ioControl.triggerExit(domEnv.container.querySelector('#article-art-1')!, {
+        bottom: -50,
+        rootTop: 0,
+      });
+      ioControl.triggerExit(domEnv.container.querySelector('#article-art-2')!, {
+        bottom: -10,
+        rootTop: 0,
+      });
+
+      await vi.advanceTimersByTimeAsync(550);
+      flushSync();
+      await tick();
+
+      offlineMocks.getCachedArticles.mockClear();
+      domEnv.window.dispatchEvent(
+        new domEnv.window.CustomEvent('feed-me-maybe:offline-articles-changed'),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+      flushSync();
+      await tick();
+
+      expect(offlineMocks.getCachedArticles).toHaveBeenCalledWith(
+        'admin',
+        expect.objectContaining({
+          unreadOnly: true,
+          preserveReadIds: expect.arrayContaining(['art-1', 'art-2']),
+        }),
+      );
+      expect(domEnv.container.querySelectorAll('article')).toHaveLength(4);
+      expect(mainEl.scrollTop).toBe(420);
+      expect(
+        domEnv.container.querySelector('#article-art-1')?.textContent,
+      ).toContain('Read');
+      expect(
+        domEnv.container.querySelector('#article-art-2')?.textContent,
+      ).toContain('Read');
+      expect(
+        domEnv.container.querySelector('#article-art-3')?.textContent,
+      ).not.toContain('Read');
+    } finally {
+      if (originalOnLine) {
+        Object.defineProperty(navigator, 'onLine', originalOnLine);
+      } else {
+        Object.defineProperty(navigator, 'onLine', {
+          configurable: true,
+          value: true,
+        });
+      }
+    }
+  });
+
+  it('preserves scroll-marked read cards and scrollTop during OFFLINE_SYNC_RECONCILED_EVENT reconnect reconciliation in unread-only views', async () => {
+    (
+      pageState.page.data.globalSettings as Record<string, unknown>
+    ).markReadOnScroll = true;
+
+    offlineMocks.reconcileArticlesWithOfflineState.mockImplementation(
+      async (_scope, items, options) => {
+        const preserveSet = new Set(options?.preserveReadIds ?? []);
+        return items.filter(
+          (item) =>
+            !options?.unreadOnly ||
+            !item.read ||
+            preserveSet.has(String(item.id)),
+        );
+      },
+    );
+
+    mounted = mount(ArticleList, {
+      target: domEnv.container,
+      props: {
+        articles: makeArticles(4),
+        unreadOnly: true,
+      },
+    });
+    flushSync();
+    await tick();
+
+    scrollMainTo(420);
+    ioControl.triggerExit(domEnv.container.querySelector('#article-art-1')!, {
+      bottom: -50,
+      rootTop: 0,
+    });
+    ioControl.triggerExit(domEnv.container.querySelector('#article-art-2')!, {
+      bottom: -10,
+      rootTop: 0,
+    });
+
+    await vi.advanceTimersByTimeAsync(550);
+    flushSync();
+    await tick();
+
+    offlineMocks.reconcileArticlesWithOfflineState.mockClear();
+    domEnv.window.dispatchEvent(
+      new domEnv.window.CustomEvent(OFFLINE_SYNC_RECONCILED_EVENT, {
+        detail: { scope: 'admin' },
+      }),
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    flushSync();
+    await tick();
+
+    expect(offlineMocks.reconcileArticlesWithOfflineState).toHaveBeenCalledWith(
+      'admin',
+      expect.any(Array),
+      expect.objectContaining({
+        unreadOnly: true,
+        preserveReadIds: expect.arrayContaining(['art-1', 'art-2']),
+      }),
+    );
+    expect(domEnv.container.querySelectorAll('article')).toHaveLength(4);
+    expect(mainEl.scrollTop).toBe(420);
+    expect(
+      domEnv.container.querySelector('#article-art-1')?.textContent,
+    ).toContain('Read');
+    expect(
+      domEnv.container.querySelector('#article-art-2')?.textContent,
+    ).toContain('Read');
+    expect(
+      domEnv.container.querySelector('#article-art-3')?.textContent,
+    ).not.toContain('Read');
   });
 });

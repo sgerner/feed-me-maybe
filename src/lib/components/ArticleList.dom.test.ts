@@ -3495,6 +3495,8 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
     expect(toggleBtn?.getAttribute('aria-controls')).toBe(
       'cluster-sources-rep-story',
     );
+    expect(toggleBtn?.classList.contains('min-h-11')).toBe(true);
+    expect(toggleBtn?.classList.contains('md:min-h-0')).toBe(true);
     expect(
       env.container.querySelector('[data-cluster-panel="rep-story"]'),
     ).toBeNull();
@@ -3509,17 +3511,32 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
     expect(panel).not.toBeNull();
     expect(panel?.textContent).toContain('Hacker News');
     expect(panel?.textContent).toContain('Lobsters');
-    const copyLinks = Array.from(
+    const copyLinkEls = Array.from(
       panel!.querySelectorAll<HTMLAnchorElement>('a[href^="/articles/"]'),
-    ).map((a) => a.getAttribute('href'));
-    expect(copyLinks).toEqual(['/articles/sib-hn', '/articles/sib-lobsters']);
-    const discussionLinks = Array.from(
+    );
+    const copyLinks = copyLinkEls.map((a) => a.getAttribute('href'));
+    expect(copyLinks).toEqual([
+      '/articles/sib-hn?from=%2F',
+      '/articles/sib-lobsters?from=%2F',
+    ]);
+    for (const link of copyLinkEls) {
+      expect(link.classList.contains('min-h-11')).toBe(true);
+      expect(link.classList.contains('md:min-h-0')).toBe(true);
+    }
+    const discussionLinkEls = Array.from(
       panel!.querySelectorAll<HTMLAnchorElement>('a[target="_blank"]'),
-    ).map((a) => a.getAttribute('href'));
+    );
+    const discussionLinks = discussionLinkEls.map((a) =>
+      a.getAttribute('href'),
+    );
     expect(discussionLinks).toEqual([
       'https://news.ycombinator.com/item?id=555',
       'https://lobste.rs/s/xyz',
     ]);
+    for (const link of discussionLinkEls) {
+      expect(link.classList.contains('min-h-11')).toBe(true);
+      expect(link.classList.contains('md:min-h-0')).toBe(true);
+    }
 
     // Collapsing back via click hides the panel again.
     toggleBtn!.click();
@@ -3548,15 +3565,20 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
         (csrfMocks.fetchWithCsrf.mock.calls[0] as [string, RequestInit])?.[1]
           ?.body ?? '{}',
       ),
-    ) as { articleIds: string[]; action: string };
+    ) as {
+      articleIds: string[];
+      feedbackArticleIds?: string[];
+      action: string;
+    };
     expect(readBody.articleIds).toEqual([
       'rep-story',
       'sib-hn',
       'sib-lobsters',
     ]);
+    expect(readBody.feedbackArticleIds).toEqual(['rep-story']);
     expect(readBody.action).toBe('read');
 
-    // Hiding the clustered card also propagates all member IDs.
+    // Hiding the clustered card also propagates all member IDs while scoping feedback to the primary card.
     await vi.waitFor(() => {
       const btn = env.container.querySelector<HTMLButtonElement>(
         '#article-rep-story button[aria-label="Hide Clustered Launch Story"]',
@@ -3582,12 +3604,451 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
         (csrfMocks.fetchWithCsrf.mock.calls[0] as [string, RequestInit])?.[1]
           ?.body ?? '{}',
       ),
-    ) as { articleIds: string[]; action: string };
+    ) as {
+      articleIds: string[];
+      feedbackArticleIds?: string[];
+      action: string;
+    };
     expect(hideBody.articleIds).toEqual([
       'rep-story',
       'sib-hn',
       'sib-lobsters',
     ]);
+    expect(hideBody.feedbackArticleIds).toEqual(['rep-story']);
     expect(hideBody.action).toBe('hide');
+  });
+
+  it('scopes feedbackArticleIds to the primary card when clicking Dislike and hide on a clustered card', async () => {
+    csrfMocks.fetchWithCsrf.mockImplementation(
+      async () =>
+        new Response(
+          JSON.stringify({
+            operationId: 'op-cluster-reject',
+            serverRevision: 2,
+            changes: [
+              { articleId: 'rep-story', changed: true },
+              { articleId: 'sib-hn', changed: true },
+              { articleId: 'sib-lobsters', changed: true },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+    );
+    mounted = mount(ArticleList, {
+      target: env.container,
+      props: {
+        articles: [
+          {
+            id: 'rep-story',
+            url: 'https://blog.example.com/launch',
+            title: 'Clustered Dislike Story',
+            feed_id: 'feed-primary',
+            feed_title: 'Primary Tech',
+            feed_open_mode: 'app',
+            published_at: Date.now() - 60_000,
+            read: false,
+            clusterMembers: [
+              {
+                id: 'sib-hn',
+                feedId: 'feed-hn',
+                feedTitle: 'Hacker News',
+                url: 'https://news.ycombinator.com/item?id=1',
+                commentsUrl: 'https://news.ycombinator.com/item?id=1',
+                read: false,
+              },
+              {
+                id: 'sib-lobsters',
+                feedId: 'feed-lobsters',
+                feedTitle: 'Lobsters',
+                url: 'https://lobste.rs/s/abc',
+                commentsUrl: 'https://lobste.rs/s/abc',
+                read: false,
+              },
+            ],
+          },
+        ],
+        totalPages: 1,
+        initialHasMore: false,
+      },
+    });
+    flushSync();
+
+    const dislikeBtn = env.container.querySelector<HTMLButtonElement>(
+      '#article-rep-story button[aria-label="Dislike and hide Clustered Dislike Story"]',
+    );
+    expect(dislikeBtn).not.toBeNull();
+    dislikeBtn!.click();
+    flushSync();
+
+    await vi.waitFor(() => {
+      expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledWith(
+        '/api/article-state',
+        expect.objectContaining({ method: 'POST' }),
+      );
+    });
+    const dislikeBody = JSON.parse(
+      String(
+        (csrfMocks.fetchWithCsrf.mock.calls[0] as [string, RequestInit])?.[1]
+          ?.body ?? '{}',
+      ),
+    ) as {
+      articleIds: string[];
+      feedbackArticleIds?: string[];
+      action: string;
+    };
+    expect(dislikeBody.articleIds).toEqual([
+      'rep-story',
+      'sib-hn',
+      'sib-lobsters',
+    ]);
+    expect(dislikeBody.feedbackArticleIds).toEqual(['rep-story']);
+    expect(dislikeBody.action).toBe('reject');
+  });
+
+  it('keeps j/k/Space/Enter focus on the lead a.article-card-link when a cluster is expanded and opens sibling commentsUrl with c', async () => {
+    let registeredShortcut:
+      ((event: ShortcutKeyEvent) => boolean | void) | undefined;
+    const shortcutShell: ShortcutShellContext = {
+      registerViewHandler: (handler) => {
+        registeredShortcut = handler.onShortcut;
+        return () => {
+          registeredShortcut = undefined;
+        };
+      },
+      focusMainContent: () => undefined,
+    };
+
+    mounted = mount(ArticleList, {
+      target: env.container,
+      context: new Map<unknown, unknown>([
+        [SHORTCUT_SHELL_CONTEXT_KEY, shortcutShell],
+      ]),
+      props: {
+        articles: [
+          {
+            id: 'rep-kbd',
+            url: 'https://blog.example.com/launch',
+            title: 'Lead Launch Story',
+            feed_id: 'feed-blog',
+            feed_title: 'Source Blog',
+            feed_open_mode: 'app',
+            published_at: Date.now() - 60_000,
+            read: false,
+            clusterMembers: [
+              {
+                id: 'sib-kbd-hn',
+                feedId: 'feed-hn',
+                feedTitle: 'Hacker News',
+                url: 'https://news.ycombinator.com/item?id=999',
+                commentsUrl: 'https://news.ycombinator.com/item?id=999',
+                read: false,
+              },
+            ],
+          },
+          {
+            id: 'solo-kbd',
+            url: 'https://blog.example.com/next',
+            title: 'Second Story',
+            feed_id: 'feed-blog',
+            feed_title: 'Source Blog',
+            feed_open_mode: 'app',
+            published_at: Date.now() - 120_000,
+            read: false,
+          },
+        ],
+        totalPages: 1,
+        initialHasMore: false,
+      },
+    });
+    flushSync();
+
+    const toggleBtn = env.container.querySelector<HTMLButtonElement>(
+      '[data-cluster-toggle="rep-kbd"]',
+    );
+    expect(toggleBtn).not.toBeNull();
+    toggleBtn!.click();
+    flushSync();
+
+    const leadCardLink = env.container.querySelector<HTMLAnchorElement>(
+      '#article-rep-kbd a.article-card-link',
+    );
+    const secondCardLink = env.container.querySelector<HTMLAnchorElement>(
+      '#article-solo-kbd a.article-card-link',
+    );
+    expect(leadCardLink).not.toBeNull();
+    expect(secondCardLink).not.toBeNull();
+
+    const makeKeyEvent = (
+      key: string,
+      target: EventTarget | null = env.document.activeElement,
+    ): ShortcutKeyEvent => ({
+      key,
+      shiftKey: false,
+      ctrlKey: false,
+      metaKey: false,
+      altKey: false,
+      repeat: false,
+      isComposing: false,
+      defaultPrevented: false,
+      target,
+      preventDefault: vi.fn(),
+    });
+
+    // `j` from unfocused state focuses the lead article's a.article-card-link, not the sibling link in [data-cluster-panel].
+    expect(registeredShortcut?.(makeKeyEvent('j', env.document.body))).toBe(
+      true,
+    );
+    expect(env.document.activeElement).toBe(leadCardLink);
+
+    // `Space` on the focused lead link opens the lead story.
+    const spaceEv = makeKeyEvent(' ', env.document.activeElement);
+    expect(registeredShortcut?.(spaceEv)).toBe(true);
+    expect(spaceEv.preventDefault).toHaveBeenCalledTimes(1);
+    await tick();
+    await vi.waitFor(() => {
+      expect(navMocks.goto).toHaveBeenCalledWith(
+        expect.stringContaining('/articles/rep-kbd'),
+      );
+    });
+
+    // `Enter` activation (native click on the focused anchor) also opens the lead story, not the sibling.
+    navMocks.goto.mockClear();
+    const enterClick = dispatchPointerMouseEvent(
+      env,
+      env.document.activeElement as Element,
+      'click',
+      { button: 0, detail: 0 },
+    );
+    expect(enterClick.defaultPrevented).toBe(true);
+    await tick();
+    await vi.waitFor(() => {
+      expect(navMocks.goto).toHaveBeenCalledWith(
+        expect.stringContaining('/articles/rep-kbd'),
+      );
+    });
+
+    // `j` then `k` moves to second story and back to the expanded cluster's lead a.article-card-link.
+    expect(registeredShortcut?.(makeKeyEvent('j'))).toBe(true);
+    expect(env.document.activeElement).toBe(secondCardLink);
+    expect(registeredShortcut?.(makeKeyEvent('k'))).toBe(true);
+    expect(env.document.activeElement).toBe(leadCardLink);
+
+    // `c` shortcut uses resolveMergedDiscussionUrl and opens the sibling's commentsUrl.
+    const cEv = makeKeyEvent('c', leadCardLink);
+    expect(registeredShortcut?.(cEv)).toBe(true);
+    expect(cEv.preventDefault).toHaveBeenCalledTimes(1);
+    expect(windowOpenMock).toHaveBeenCalledWith(
+      'https://news.ycombinator.com/item?id=999',
+      '_blank',
+      'noopener,noreferrer',
+    );
+  });
+
+  it('routes cluster sibling link clicks through openArticle (preserving streamOrigin, modified/middle clicks, and offline modal/toast fallbacks)', async () => {
+    const openCachedArticle = vi.fn(async () => undefined);
+    const originalOnLineDescriptor = Object.getOwnPropertyDescriptor(
+      navigator,
+      'onLine',
+    );
+    const setNavigatorOnline = (online: boolean) => {
+      Object.defineProperty(navigator, 'onLine', {
+        configurable: true,
+        get: () => online,
+      });
+    };
+
+    try {
+      setNavigatorOnline(true);
+      mounted = mount(ArticleList, {
+        target: env.container,
+        context: new Map<unknown, unknown>([
+          ['openCachedArticle', openCachedArticle],
+        ]),
+        props: {
+          streamOrigin: '/saved',
+          articles: [
+            {
+              id: 'rep-offline',
+              url: 'https://blog.example.com/offline-story',
+              title: 'Offline Cluster Story',
+              feed_id: 'feed-blog',
+              feed_title: 'Source Blog',
+              feed_open_mode: 'tab',
+              published_at: Date.now() - 60_000,
+              read: false,
+              clusterMembers: [
+                {
+                  id: 'sib-offline-hn',
+                  feedId: 'feed-hn',
+                  feedTitle: 'Hacker News',
+                  url: 'https://news.ycombinator.com/item?id=777',
+                  commentsUrl: 'https://news.ycombinator.com/item?id=777',
+                  read: false,
+                },
+              ],
+            },
+          ],
+          totalPages: 1,
+          initialHasMore: false,
+        },
+      });
+      flushSync();
+
+      env.container
+        .querySelector<HTMLButtonElement>(
+          '[data-cluster-toggle="rep-offline"]',
+        )!
+        .click();
+      flushSync();
+
+      const siblingLink = env.container.querySelector<HTMLAnchorElement>(
+        '[data-cluster-panel="rep-offline"] a[href^="/articles/"]',
+      );
+      expect(siblingLink).not.toBeNull();
+      expect(siblingLink?.getAttribute('href')).toBe(
+        '/articles/sib-offline-hn?from=%2Fsaved',
+      );
+
+      // Ctrl-click preserves native new-tab opening and writes reader queue.
+      const ctrlClick = dispatchPointerMouseEvent(env, siblingLink!, 'click', {
+        button: 0,
+        ctrlKey: true,
+      });
+      expect(ctrlClick.defaultPrevented).toBe(false);
+      expect(navMocks.goto).not.toHaveBeenCalled();
+      expect(sessionStorageMock.getItem(READER_QUEUE_STORAGE_KEY)).toContain(
+        'rep-offline',
+      );
+
+      // Middle-click (auxclick) preserves native new-tab opening and writes reader queue.
+      sessionStorageMock.clear();
+      const middleClick = dispatchPointerMouseEvent(
+        env,
+        siblingLink!,
+        'auxclick',
+        { button: 1 },
+      );
+      expect(middleClick.defaultPrevented).toBe(false);
+      expect(navMocks.goto).not.toHaveBeenCalled();
+      expect(sessionStorageMock.getItem(READER_QUEUE_STORAGE_KEY)).toContain(
+        'rep-offline',
+      );
+
+      // Unmodified online click routes through openArticle with forceReader: true and streamOrigin.
+      const onlineClick = dispatchPointerMouseEvent(
+        env,
+        siblingLink!,
+        'click',
+        { button: 0 },
+      );
+      expect(onlineClick.defaultPrevented).toBe(true);
+      await tick();
+      await vi.waitFor(() => {
+        expect(navMocks.goto).toHaveBeenCalledWith(
+          '/articles/sib-offline-hn?mode=app&from=%2Fsaved',
+        );
+      });
+
+      // Offline click with openCachedArticle invokes the offline modal without calling goto.
+      navMocks.goto.mockClear();
+      openCachedArticle.mockClear();
+      setNavigatorOnline(false);
+
+      const offlineClick = dispatchPointerMouseEvent(
+        env,
+        siblingLink!,
+        'click',
+        { button: 0 },
+      );
+      expect(offlineClick.defaultPrevented).toBe(true);
+      await tick();
+      await vi.waitFor(() => {
+        expect(openCachedArticle).toHaveBeenCalledWith(
+          expect.objectContaining({
+            id: 'sib-offline-hn',
+            feed_id: 'feed-hn',
+            feed_title: 'Hacker News',
+            url: 'https://news.ycombinator.com/item?id=777',
+            comments_url: 'https://news.ycombinator.com/item?id=777',
+          }),
+          { origin: '/saved' },
+        );
+      });
+      expect(navMocks.goto).not.toHaveBeenCalled();
+
+      // Offline click without openCachedArticle shows error toast instead of navigating.
+      await unmount(mounted);
+      mounted = null;
+      navMocks.goto.mockClear();
+
+      mounted = mount(ArticleList, {
+        target: env.container,
+        props: {
+          streamOrigin: '/saved',
+          articles: [
+            {
+              id: 'rep-offline-no-modal',
+              url: 'https://blog.example.com/offline-story-2',
+              title: 'Offline No Modal Story',
+              feed_id: 'feed-blog',
+              feed_title: 'Source Blog',
+              feed_open_mode: 'app',
+              published_at: Date.now() - 60_000,
+              read: false,
+              clusterMembers: [
+                {
+                  id: 'sib-offline-no-modal',
+                  feedId: 'feed-hn',
+                  feedTitle: 'Hacker News',
+                  url: 'https://news.ycombinator.com/item?id=778',
+                  read: false,
+                },
+              ],
+            },
+          ],
+          totalPages: 1,
+          initialHasMore: false,
+        },
+      });
+      flushSync();
+
+      env.container
+        .querySelector<HTMLButtonElement>(
+          '[data-cluster-toggle="rep-offline-no-modal"]',
+        )!
+        .click();
+      flushSync();
+
+      const noModalSiblingLink = env.container.querySelector<HTMLAnchorElement>(
+        '[data-cluster-panel="rep-offline-no-modal"] a[href^="/articles/"]',
+      );
+      expect(noModalSiblingLink).not.toBeNull();
+
+      const offlineToastClick = dispatchPointerMouseEvent(
+        env,
+        noModalSiblingLink!,
+        'click',
+        { button: 0 },
+      );
+      expect(offlineToastClick.defaultPrevented).toBe(true);
+      await tick();
+      expect(navMocks.goto).not.toHaveBeenCalled();
+      expect(
+        getToasts().some(
+          (t) =>
+            t.type === 'error' &&
+            t.message === 'Could not open article offline',
+        ),
+      ).toBe(true);
+    } finally {
+      if (originalOnLineDescriptor) {
+        Object.defineProperty(navigator, 'onLine', originalOnLineDescriptor);
+      } else {
+        Object.defineProperty(navigator, 'onLine', {
+          configurable: true,
+          get: () => true,
+        });
+      }
+    }
   });
 });
