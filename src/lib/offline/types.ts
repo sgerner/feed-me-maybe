@@ -159,6 +159,7 @@ export interface OfflineArticle {
 export interface GetCachedArticlesOptions {
   savedOnly?: boolean;
   unreadOnly?: boolean;
+  preserveReadIds?: readonly string[];
   inProgressOnly?: boolean;
   visibleOnly?: boolean;
   showHidden?: boolean;

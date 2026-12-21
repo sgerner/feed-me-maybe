@@ -3294,6 +3294,9 @@
             visibleOnly: !savedOnly,
             showHidden: feedbackMode === 'boost',
             unreadOnly: effectiveOfflineUnreadOnly,
+            ...(effectiveOfflineUnreadOnly && scrollMarkedReadIds.size > 0
+              ? { preserveReadIds: [...scrollMarkedReadIds] }
+              : {}),
             inProgressOnly,
             feedId,
             category: savedOnly ? '' : categoryFilter,
@@ -3342,7 +3345,13 @@
           return false;
         }
         if (feedId && article.feed_id !== feedId) return false;
-        if (effectiveOfflineUnreadOnly && article.read === true) return false;
+        if (
+          effectiveOfflineUnreadOnly &&
+          article.read === true &&
+          !scrollMarkedReadIds.has(article.id)
+        ) {
+          return false;
+        }
         seen.add(article.id);
         return true;
       });
@@ -3871,6 +3880,9 @@
         {
           savedOnly,
           unreadOnly: effectiveOfflineUnreadOnly,
+          ...(effectiveOfflineUnreadOnly && scrollMarkedReadIds.size > 0
+            ? { preserveReadIds: [...scrollMarkedReadIds] }
+            : {}),
           inProgressOnly,
           visibleOnly: visibilityFilter === 'visible',
           ...(visibilityFilter ? { visibility: visibilityFilter } : {}),
