@@ -957,6 +957,7 @@ type ArticleStateMutationInput = {
   action: ArticleStateAction;
   idempotencyKey?: string;
   visibleArticleIds?: unknown;
+  feedbackArticleIds?: string[];
   queuedAt?: number;
   expectedStateVersion?: number;
   hideOnOpen?: boolean;
@@ -1460,6 +1461,7 @@ export function applyArticleState(
     action?: string;
     idempotencyKey?: string;
     visibleArticleIds?: unknown;
+    feedbackArticleIds?: string[];
   },
 ): StateMutationResult;
 export function applyArticleState(
@@ -1469,6 +1471,7 @@ export function applyArticleState(
     action?: string;
     idempotencyKey?: string;
     visibleArticleIds?: unknown;
+    feedbackArticleIds?: string[];
   } = {},
 ): StateMutationResult {
   const input: {
@@ -1476,6 +1479,7 @@ export function applyArticleState(
     action: HistoryAction;
     idempotencyKey?: string;
     visibleArticleIds?: unknown;
+    feedbackArticleIds?: string[];
     queuedAt?: number;
     expectedStateVersion?: number;
     hideOnOpen?: boolean;
@@ -1493,6 +1497,7 @@ export function applyArticleState(
             : 'state_change',
         idempotencyKey: options.idempotencyKey,
         visibleArticleIds: options.visibleArticleIds,
+        feedbackArticleIds: options.feedbackArticleIds,
         patch,
       }
     : inputOrArticleIds;
@@ -1506,6 +1511,24 @@ export function applyArticleState(
   if (input.hideOnOpen !== undefined && typeof input.hideOnOpen !== 'boolean') {
     throw new ArticleStateError('hideOnOpen must be a boolean', 400);
   }
+  if (
+    input.feedbackArticleIds !== undefined &&
+    (!Array.isArray(input.feedbackArticleIds) ||
+      !input.feedbackArticleIds.every((id) => typeof id === 'string'))
+  ) {
+    throw new ArticleStateError(
+      'feedbackArticleIds must be an array of strings',
+      400,
+    );
+  }
+  const scopedFeedbackArticleIds =
+    input.feedbackArticleIds !== undefined
+      ? new Set(
+          input.feedbackArticleIds
+            .map((id) => id.trim())
+            .filter((id) => id.length > 0),
+        )
+      : null;
   const articleIds = normalizeArticleIds(input.articleIds);
   const hasExplicitIdempotencyKey = Boolean(input.idempotencyKey?.trim());
   const idempotencyKey = normalizeIdempotencyKey(input.idempotencyKey);
@@ -1773,11 +1796,15 @@ export function applyArticleState(
         const changedArticleIds = output
           .filter((change) => change.changed)
           .map((change) => change.articleId);
-        if (changedArticleIds.length) {
+        const targetFeedbackArticleIds =
+          scopedFeedbackArticleIds !== null
+            ? changedArticleIds.filter((id) => scopedFeedbackArticleIds.has(id))
+            : changedArticleIds;
+        if (targetFeedbackArticleIds.length) {
           // Keep preference learning and its durable refresh marker atomic with
           // the idempotent state mutation, so a replay can never lose the vote.
           const refresh = refreshRankingAfterFeedback({
-            articleIds: changedArticleIds,
+            articleIds: targetFeedbackArticleIds,
             type: feedbackType,
             visibleArticleIds: input.visibleArticleIds,
             operationId,
@@ -2194,8 +2221,10 @@ function markOperationInteractionsUndoneBatch(
   operationsByArticle: Map<string, string>,
   undoOperationId: string,
   now: number,
-): string[] {
-  if (operationsByArticle.size === 0) return [];
+): { reversedKeys: string[]; articleIds: string[] } {
+  if (operationsByArticle.size === 0) {
+    return { reversedKeys: [], articleIds: [] };
+  }
   const articleIds = [...operationsByArticle.keys()];
   const db = getDb();
   const matchedEvents: InteractionFeedbackRow[] = [];
@@ -2224,7 +2253,7 @@ function markOperationInteractionsUndoneBatch(
     }
   }
 
-  if (!matchedEvents.length) return [];
+  if (!matchedEvents.length) return { reversedKeys: [], articleIds: [] };
 
   const parsedMetadataByEvent = matchedEvents.map((event) =>
     parseInteractionMetadata(event.metadata),
@@ -2243,7 +2272,10 @@ function markOperationInteractionsUndoneBatch(
     undoOperationId,
     now,
   );
-  return reversedKeys;
+  return {
+    reversedKeys,
+    articleIds: [...new Set(matchedEvents.map((event) => event.article_id))],
+  };
 }
 
 function restoreInteractionsUndoneByBatch(
@@ -2743,11 +2775,12 @@ export function undoArticleState(
         ).run(now, ...chunk);
       }
 
-      for (const key of markOperationInteractionsUndoneBatch(
+      const undoneInteractions = markOperationInteractionsUndoneBatch(
         operationsByArticle,
         undoOperationId,
         now,
-      )) {
+      );
+      for (const key of undoneInteractions.reversedKeys) {
         reversedFeatures.add(key);
       }
       batchMarkOpenAutoHideUndone(
@@ -2792,6 +2825,9 @@ export function undoArticleState(
                     ? undefined
                     : input.visibleArticleIds,
                 includeFeedSiblings: hasExplicitUndoChange,
+                ...(undoneInteractions.articleIds.length > 0
+                  ? { feedSiblingArticleIds: undoneInteractions.articleIds }
+                  : {}),
                 preserveHiddenArticleIds,
                 allowAutoHideReconcileUnhide: canUnhideSiblings,
                 wakePoller: false,

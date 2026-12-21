@@ -3548,15 +3548,20 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
         (csrfMocks.fetchWithCsrf.mock.calls[0] as [string, RequestInit])?.[1]
           ?.body ?? '{}',
       ),
-    ) as { articleIds: string[]; action: string };
+    ) as {
+      articleIds: string[];
+      feedbackArticleIds?: string[];
+      action: string;
+    };
     expect(readBody.articleIds).toEqual([
       'rep-story',
       'sib-hn',
       'sib-lobsters',
     ]);
+    expect(readBody.feedbackArticleIds).toEqual(['rep-story']);
     expect(readBody.action).toBe('read');
 
-    // Hiding the clustered card also propagates all member IDs.
+    // Hiding the clustered card also propagates all member IDs while scoping feedback to the primary card.
     await vi.waitFor(() => {
       const btn = env.container.querySelector<HTMLButtonElement>(
         '#article-rep-story button[aria-label="Hide Clustered Launch Story"]',
@@ -3582,12 +3587,104 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
         (csrfMocks.fetchWithCsrf.mock.calls[0] as [string, RequestInit])?.[1]
           ?.body ?? '{}',
       ),
-    ) as { articleIds: string[]; action: string };
+    ) as {
+      articleIds: string[];
+      feedbackArticleIds?: string[];
+      action: string;
+    };
     expect(hideBody.articleIds).toEqual([
       'rep-story',
       'sib-hn',
       'sib-lobsters',
     ]);
+    expect(hideBody.feedbackArticleIds).toEqual(['rep-story']);
     expect(hideBody.action).toBe('hide');
+  });
+
+  it('scopes feedbackArticleIds to the primary card when clicking Dislike and hide on a clustered card', async () => {
+    csrfMocks.fetchWithCsrf.mockImplementation(
+      async () =>
+        new Response(
+          JSON.stringify({
+            operationId: 'op-cluster-reject',
+            serverRevision: 2,
+            changes: [
+              { articleId: 'rep-story', changed: true },
+              { articleId: 'sib-hn', changed: true },
+              { articleId: 'sib-lobsters', changed: true },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+    );
+    mounted = mount(ArticleList, {
+      target: env.container,
+      props: {
+        articles: [
+          {
+            id: 'rep-story',
+            url: 'https://blog.example.com/launch',
+            title: 'Clustered Dislike Story',
+            feed_id: 'feed-primary',
+            feed_title: 'Primary Tech',
+            feed_open_mode: 'app',
+            published_at: Date.now() - 60_000,
+            read: false,
+            clusterMembers: [
+              {
+                id: 'sib-hn',
+                feedId: 'feed-hn',
+                feedTitle: 'Hacker News',
+                url: 'https://news.ycombinator.com/item?id=1',
+                commentsUrl: 'https://news.ycombinator.com/item?id=1',
+                read: false,
+              },
+              {
+                id: 'sib-lobsters',
+                feedId: 'feed-lobsters',
+                feedTitle: 'Lobsters',
+                url: 'https://lobste.rs/s/abc',
+                commentsUrl: 'https://lobste.rs/s/abc',
+                read: false,
+              },
+            ],
+          },
+        ],
+        totalPages: 1,
+        initialHasMore: false,
+      },
+    });
+    flushSync();
+
+    const dislikeBtn = env.container.querySelector<HTMLButtonElement>(
+      '#article-rep-story button[aria-label="Dislike and hide Clustered Dislike Story"]',
+    );
+    expect(dislikeBtn).not.toBeNull();
+    dislikeBtn!.click();
+    flushSync();
+
+    await vi.waitFor(() => {
+      expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledWith(
+        '/api/article-state',
+        expect.objectContaining({ method: 'POST' }),
+      );
+    });
+    const dislikeBody = JSON.parse(
+      String(
+        (csrfMocks.fetchWithCsrf.mock.calls[0] as [string, RequestInit])?.[1]
+          ?.body ?? '{}',
+      ),
+    ) as {
+      articleIds: string[];
+      feedbackArticleIds?: string[];
+      action: string;
+    };
+    expect(dislikeBody.articleIds).toEqual([
+      'rep-story',
+      'sib-hn',
+      'sib-lobsters',
+    ]);
+    expect(dislikeBody.feedbackArticleIds).toEqual(['rep-story']);
+    expect(dislikeBody.action).toBe('reject');
   });
 });

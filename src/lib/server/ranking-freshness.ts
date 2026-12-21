@@ -157,6 +157,7 @@ function getFeedbackTargets(
   changedFeatureKeys: string[],
   includeFeedSiblings: boolean,
   now: number,
+  feedSiblingArticleIds?: string[],
 ): string[] {
   const db = getDb();
   const interactedIds = getExistingIds(articleIds);
@@ -236,8 +237,12 @@ function getFeedbackTargets(
   const articleFeatures = featureKeys.size
     ? getPreferenceFeatureKeysForArticles(affectedRows.map((row) => row.id))
     : new Map<string, Set<string>>();
+  const feedLookupIds =
+    feedSiblingArticleIds && feedSiblingArticleIds.length
+      ? getExistingIds(feedSiblingArticleIds)
+      : interactedIds;
   const feedIds =
-    includeFeedSiblings && interactedIds.length
+    includeFeedSiblings && feedLookupIds.length
       ? new Set(
           (
             db
@@ -245,7 +250,7 @@ function getFeedbackTargets(
                 `SELECT DISTINCT feed_id FROM articles
                  WHERE id IN (SELECT value FROM json_each(?))`,
               )
-              .all(JSON.stringify(interactedIds)) as Array<{ feed_id: string }>
+              .all(JSON.stringify(feedLookupIds)) as Array<{ feed_id: string }>
           ).map((row) => row.feed_id),
         )
       : new Set<string>();
@@ -321,6 +326,7 @@ function refreshCohortTargets(input: {
   changedFeatureKeys: string[];
   visibleArticleIds?: unknown;
   includeFeedSiblings: boolean;
+  feedSiblingArticleIds?: string[];
   allowAutoHideReconcileUnhide?: boolean;
   preserveHiddenArticleIds?: string[];
   preserveCachedRankingIds?: string[];
@@ -342,6 +348,7 @@ function refreshCohortTargets(input: {
     input.changedFeatureKeys,
     input.includeFeedSiblings,
     input.now,
+    input.feedSiblingArticleIds,
   );
   const runTargets = () => {
     const reconciled = reconcileAutoHiddenArticlesWithDetails({
@@ -555,6 +562,7 @@ export function refreshRankingAfterReversal(input: {
   changedFeatureKeys: string[];
   visibleArticleIds?: unknown;
   includeFeedSiblings?: boolean;
+  feedSiblingArticleIds?: string[];
   preserveHiddenArticleIds?: string[];
   allowAutoHideReconcileUnhide?: boolean;
   wakePoller?: boolean;
@@ -577,6 +585,11 @@ export function refreshRankingAfterReversal(input: {
   }
 
   const featureKeys = [...new Set(input.changedFeatureKeys)].filter(Boolean);
+  const feedSiblingArticleIds = input.feedSiblingArticleIds
+    ? getExistingIds(
+        normalizeIds(input.feedSiblingArticleIds, MAX_FEEDBACK_ARTICLES),
+      )
+    : undefined;
   const revision = db.inTransaction
     ? advanceRankingFeedbackRevision(now)
     : db.transaction(() => advanceRankingFeedbackRevision(now)).immediate();
@@ -585,6 +598,7 @@ export function refreshRankingAfterReversal(input: {
     changedFeatureKeys: featureKeys,
     visibleArticleIds: input.visibleArticleIds,
     includeFeedSiblings: input.includeFeedSiblings ?? true,
+    ...(feedSiblingArticleIds?.length ? { feedSiblingArticleIds } : {}),
     preserveHiddenArticleIds: input.preserveHiddenArticleIds,
     allowAutoHideReconcileUnhide: input.allowAutoHideReconcileUnhide,
     revision,

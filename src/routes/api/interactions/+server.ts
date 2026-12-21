@@ -189,6 +189,17 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       { status: 400 },
     );
   }
+  if (
+    body.feedbackArticleIds !== undefined &&
+    (!Array.isArray(body.feedbackArticleIds) ||
+      !body.feedbackArticleIds.every((id) => typeof id === 'string'))
+  ) {
+    return Response.json(
+      { error: 'feedbackArticleIds must be an array of strings' },
+      { status: 400 },
+    );
+  }
+  const feedbackArticleIds = body.feedbackArticleIds;
   const hideOnOpen = body.hideOnOpen;
   const rawQueuedAt =
     typeof body.queuedAt === 'number'
@@ -255,6 +266,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       const result = applyArticleState({
         articleIds: [articleId],
         action,
+        ...(feedbackArticleIds !== undefined ? { feedbackArticleIds } : {}),
         ...(resolvedIdempotencyKey
           ? { idempotencyKey: resolvedIdempotencyKey }
           : {}),
@@ -344,6 +356,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     const stateResult = applyArticleState({
       articleIds: [articleId],
       action,
+      ...(feedbackArticleIds !== undefined ? { feedbackArticleIds } : {}),
       ...(visibleArticleIds.length ? { visibleArticleIds } : {}),
     });
     return Response.json({
