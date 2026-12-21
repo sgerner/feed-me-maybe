@@ -5168,7 +5168,7 @@ describe('ranking freshness after explicit feedback', () => {
     ).toEqual([]);
   });
 
-  it('gates isArticleReadyForRanking on unread articles and prunes read=1 rows in flushRankingRefreshQueue without enqueuing jev_process', async () => {
+  it('gates isArticleReadyForRanking on unread or saved articles and prunes read=1 unsaved rows in flushRankingRefreshQueue without enqueuing jev_process', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { flushRankingRefreshQueue } = await import('./ranking-freshness');
     const { isArticleReadyForRanking } =
@@ -5177,17 +5177,28 @@ describe('ranking freshness after explicit feedback', () => {
     const db = getDb();
     const now = Date.now();
     await article('unread-queued', { title: 'Unread queued', score: null });
+    await article('read-saved-queued', {
+      title: 'Read saved queued',
+      score: null,
+    });
     await article('read-null-heur', { title: 'Read null heur', score: null });
     await article('read-done-heur', { title: 'Read done heur', score: null });
 
     db.prepare(
       "UPDATE articles SET read = 1 WHERE id IN ('read-null-heur', 'read-done-heur')",
     ).run();
+    db.prepare(
+      "UPDATE articles SET read = 1, saved = 1 WHERE id = 'read-saved-queued'",
+    ).run();
 
     expect(isArticleReadyForRanking('unread-queued')).toBe(true);
     expect(isArticleReadyForRanking('unread-queued', { waveAware: true })).toBe(
       true,
     );
+    expect(isArticleReadyForRanking('read-saved-queued')).toBe(true);
+    expect(
+      isArticleReadyForRanking('read-saved-queued', { waveAware: true }),
+    ).toBe(true);
     expect(isArticleReadyForRanking('read-null-heur')).toBe(false);
     expect(
       isArticleReadyForRanking('read-null-heur', { waveAware: true }),
@@ -5199,11 +5210,12 @@ describe('ranking freshness after explicit feedback', () => {
        VALUES (?, 3, ?, ?, ?)`,
     );
     insertQueue.run('unread-queued', null, now - 1000, now - 1000);
+    insertQueue.run('read-saved-queued', null, now - 1000, now - 1000);
     insertQueue.run('read-null-heur', null, now - 1000, now - 1000);
     insertQueue.run('read-done-heur', 3, now - 1000, now - 1000);
 
     const queued = await flushRankingRefreshQueue(now, 10);
-    expect(queued).toBe(1);
+    expect(queued).toBe(2);
 
     expect(
       db.prepare('SELECT article_id FROM ranking_refresh_queue').all(),
@@ -5213,9 +5225,13 @@ describe('ranking freshness after explicit feedback', () => {
       .prepare(
         `SELECT json_extract(payload, '$.articleId') AS article_id
          FROM jobs
-         WHERE type = 'jev_process'`,
+         WHERE type = 'jev_process'
+         ORDER BY article_id`,
       )
       .all();
-    expect(jevJobs).toEqual([{ article_id: 'unread-queued' }]);
+    expect(jevJobs).toEqual([
+      { article_id: 'read-saved-queued' },
+      { article_id: 'unread-queued' },
+    ]);
   });
 });
