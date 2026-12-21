@@ -366,4 +366,94 @@ describe('interaction API freshness context', () => {
       },
     );
   });
+
+  it('forwards deduplicated articleIds to applyArticleState for open actions and returns lead state', async () => {
+    applyArticleStateMock.mockReturnValueOnce({
+      operationId: 'op-open-cluster',
+      updatedCount: 3,
+      changes: [
+        {
+          articleId: 'sib-1',
+          changed: true,
+          after: { read: true, hidden: false },
+        },
+        {
+          articleId: 'lead-1',
+          changed: true,
+          after: { read: true, hidden: true },
+        },
+      ],
+    });
+
+    const res = await post(
+      {
+        articleId: ' lead-1 ',
+        articleIds: ['sib-1', ' lead-1 ', 'sib-2', 'sib-1'],
+        type: 'open',
+        idempotencyKey: 'open-cluster-key',
+        hideOnOpen: true,
+      },
+      'session-1',
+    );
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({
+      success: true,
+      read: true,
+      hidden: true,
+      operationId: 'op-open-cluster',
+    });
+    expect(applyArticleStateMock).toHaveBeenCalledWith({
+      articleIds: ['lead-1', 'sib-1', 'sib-2'],
+      action: 'open',
+      idempotencyKey: 'open:open-cluster-key',
+      hideOnOpen: true,
+    });
+    expect(recordInteractionMock).not.toHaveBeenCalled();
+  });
+
+  it('rejects malformed or oversized articleIds payloads with 400', async () => {
+    expect(
+      (
+        await post({
+          articleId: 'lead-1',
+          articleIds: 'not-an-array',
+          type: 'open',
+        })
+      ).status,
+    ).toBe(400);
+
+    expect(
+      (
+        await post({
+          articleId: 'lead-1',
+          articleIds: ['sib-1', ''],
+          type: 'open',
+        })
+      ).status,
+    ).toBe(400);
+
+    expect(
+      (
+        await post({
+          articleId: 'lead-1',
+          articleIds: Array.from({ length: 501 }, (_, i) => `sib-${i}`),
+          type: 'open',
+        })
+      ).status,
+    ).toBe(400);
+
+    expect(
+      (
+        await post({
+          articleId: 'lead-1',
+          articleIds: Array.from({ length: 500 }, (_, i) => `sib-${i}`),
+          type: 'open',
+        })
+      ).status,
+    ).toBe(400);
+
+    expect(applyArticleStateMock).not.toHaveBeenCalled();
+    expect(recordInteractionMock).not.toHaveBeenCalled();
+  });
 });

@@ -3590,4 +3590,419 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
     ]);
     expect(hideBody.action).toBe('hide');
   });
+
+  it('expands clusterMembers on positional mark-read with undo and partial batch rollback', async () => {
+    for (const toast of [...getToasts()]) {
+      removeToast(toast.id);
+    }
+    const articles = [
+      {
+        id: 'pos-lead-1',
+        url: 'https://blog.example.com/pos-lead-1',
+        title: 'Clustered Positional One',
+        feed_id: 'feed-blog',
+        feed_title: 'Source Blog',
+        feed_open_mode: 'app' as const,
+        published_at: Date.now() - 60_000,
+        read: false,
+        clusterMembers: [
+          {
+            id: 'pos-sib-1',
+            feedId: 'feed-hn',
+            feedTitle: 'Hacker News',
+            url: 'https://news.ycombinator.com/item?id=101',
+            commentsUrl: 'https://news.ycombinator.com/item?id=101',
+            read: false,
+          },
+          {
+            id: 'pos-sib-2',
+            feedId: 'feed-lobsters',
+            feedTitle: 'Lobsters',
+            url: 'https://lobste.rs/s/102',
+            commentsUrl: 'https://lobste.rs/s/102',
+            read: false,
+          },
+        ],
+      },
+      {
+        id: 'pos-anchor',
+        url: 'https://blog.example.com/pos-anchor',
+        title: 'Positional Anchor',
+        feed_id: 'feed-blog',
+        feed_title: 'Source Blog',
+        feed_open_mode: 'app' as const,
+        published_at: Date.now() - 120_000,
+        read: false,
+      },
+    ];
+
+    csrfMocks.fetchWithCsrf
+      .mockResolvedValueOnce(
+        Response.json({
+          operationId: 'op-pos-cluster-1',
+          serverRevision: 10,
+          changes: [
+            {
+              articleId: 'pos-lead-1',
+              changed: true,
+              after: {
+                read: true,
+                saved: false,
+                hidden: false,
+                thumbsUp: false,
+                thumbsDown: false,
+              },
+            },
+            {
+              articleId: 'pos-sib-1',
+              changed: true,
+              after: {
+                read: true,
+                saved: false,
+                hidden: false,
+                thumbsUp: false,
+                thumbsDown: false,
+              },
+            },
+            {
+              articleId: 'pos-sib-2',
+              changed: true,
+              after: {
+                read: true,
+                saved: false,
+                hidden: false,
+                thumbsUp: false,
+                thumbsDown: false,
+              },
+            },
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          restoredArticleIds: ['pos-lead-1', 'pos-sib-1', 'pos-sib-2'],
+          conflicts: [],
+          serverRevision: 11,
+        }),
+      );
+
+    mounted = mount(ArticleList, {
+      target: env.container,
+      props: {
+        articles,
+        totalPages: 1,
+        initialHasMore: false,
+      },
+    });
+    flushSync();
+
+    const markAboveBtn = env.container.querySelector<HTMLButtonElement>(
+      '#article-pos-anchor button[aria-label="Mark above as read Positional Anchor"]',
+    );
+    expect(markAboveBtn).not.toBeNull();
+    markAboveBtn!.click();
+    flushSync();
+
+    await vi.waitFor(() => {
+      expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledWith(
+        '/api/article-state',
+        expect.objectContaining({ method: 'POST' }),
+      );
+    });
+    const batchBody = JSON.parse(
+      String(
+        (csrfMocks.fetchWithCsrf.mock.calls[0] as [string, RequestInit])?.[1]
+          ?.body ?? '{}',
+      ),
+    ) as { articleIds: string[]; action: string };
+    expect(batchBody.articleIds).toEqual([
+      'pos-lead-1',
+      'pos-sib-1',
+      'pos-sib-2',
+    ]);
+    expect(batchBody.action).toBe('read');
+
+    // Undo restores lead and all clusterMembers to unread.
+    await vi.waitFor(() => {
+      expect(getToasts().some((t) => t.action?.label === 'Undo')).toBe(true);
+    });
+    const undoToast = getToasts().find((t) => t.action?.label === 'Undo');
+    await undoToast!.action!.run();
+    flushSync();
+
+    await vi.waitFor(() => {
+      expect(
+        env.container.querySelector(
+          '#article-pos-lead-1 button[aria-label="Mark as read Clustered Positional One"]',
+        ),
+      ).not.toBeNull();
+    });
+
+    // Now test rollback on failure: mark above fails with HTTP 400 and restores lead + clusterMembers.
+    csrfMocks.fetchWithCsrf.mockClear();
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({ error: 'Invalid request' }, { status: 400 }),
+    );
+    const markAboveRetry = env.container.querySelector<HTMLButtonElement>(
+      '#article-pos-anchor button[aria-label="Mark above as read Positional Anchor"]',
+    );
+    markAboveRetry!.click();
+    flushSync();
+
+    await vi.waitFor(() => {
+      expect(
+        env.container.querySelector(
+          '#article-pos-lead-1 button[aria-label="Mark as read Clustered Positional One"]',
+        ),
+      ).not.toBeNull();
+    });
+  });
+
+  it('propagates clusterMembers on online external opens and offline modal opens', async () => {
+    const prevGlobalSettings = pageState.page.data.globalSettings;
+    pageState.page.data.globalSettings = {
+      ...(prevGlobalSettings ?? {}),
+      hideOnOpen: false,
+    };
+
+    try {
+      csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+        Response.json({ success: true, read: true, hidden: false }),
+      );
+
+      mounted = mount(ArticleList, {
+        target: env.container,
+        props: {
+          articles: [
+            {
+              id: 'ext-cluster-lead',
+              url: 'https://publisher.example.com/ext-cluster',
+              title: 'External Clustered Story',
+              feed_id: 'feed-blog',
+              feed_title: 'Source Blog',
+              feed_open_mode: 'tab',
+              published_at: Date.now() - 60_000,
+              read: false,
+              clusterMembers: [
+                {
+                  id: 'ext-cluster-sib-1',
+                  feedId: 'feed-hn',
+                  feedTitle: 'Hacker News',
+                  url: 'https://news.ycombinator.com/item?id=777',
+                  commentsUrl: 'https://news.ycombinator.com/item?id=777',
+                  read: false,
+                },
+                {
+                  id: 'ext-cluster-sib-2',
+                  feedId: 'feed-lobsters',
+                  feedTitle: 'Lobsters',
+                  url: 'https://lobste.rs/s/778',
+                  commentsUrl: 'https://lobste.rs/s/778',
+                  read: false,
+                },
+              ],
+            },
+          ],
+          totalPages: 1,
+          initialHasMore: false,
+        },
+      });
+      flushSync();
+
+      const extLink = env.container.querySelector<HTMLAnchorElement>(
+        '#article-ext-cluster-lead a.article-card-link',
+      );
+      expect(extLink).not.toBeNull();
+      extLink!.click();
+      flushSync();
+
+      await vi.waitFor(() => {
+        expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledWith(
+          '/api/interactions',
+          expect.objectContaining({ method: 'POST' }),
+        );
+      });
+      const openBody = JSON.parse(
+        String(
+          (csrfMocks.fetchWithCsrf.mock.calls[0] as [string, RequestInit])?.[1]
+            ?.body ?? '{}',
+        ),
+      ) as { articleId: string; articleIds?: string[]; type: string };
+      expect(openBody.type).toBe('open');
+      expect(openBody.articleId).toBe('ext-cluster-lead');
+      expect(openBody.articleIds).toEqual([
+        'ext-cluster-lead',
+        'ext-cluster-sib-1',
+        'ext-cluster-sib-2',
+      ]);
+
+      // Unmount and verify offline modal open enqueues per-ID open mutations with suffixed idempotency keys.
+      await unmount(mounted);
+      mounted = null;
+      offlineMocks.enqueueOfflineMutation.mockClear();
+
+      const originalOnLine = Object.getOwnPropertyDescriptor(
+        navigator,
+        'onLine',
+      );
+      Object.defineProperty(navigator, 'onLine', {
+        configurable: true,
+        value: false,
+      });
+      const openCachedArticle = vi.fn(async () => undefined);
+
+      try {
+        mounted = mount(ArticleList, {
+          target: env.container,
+          context: new Map<unknown, unknown>([
+            ['openCachedArticle', openCachedArticle],
+          ]),
+          props: {
+            articles: [
+              {
+                id: 'off-cluster-lead',
+                url: 'https://publisher.example.com/off-cluster',
+                title: 'Offline Clustered Story',
+                feed_id: 'feed-blog',
+                feed_title: 'Source Blog',
+                feed_open_mode: 'app',
+                published_at: Date.now() - 60_000,
+                read: false,
+                clusterMembers: [
+                  {
+                    id: 'off-cluster-sib-1',
+                    feedId: 'feed-hn',
+                    feedTitle: 'Hacker News',
+                    url: 'https://news.ycombinator.com/item?id=888',
+                    commentsUrl: 'https://news.ycombinator.com/item?id=888',
+                    read: false,
+                  },
+                ],
+              },
+            ],
+            totalPages: 1,
+            initialHasMore: false,
+          },
+        });
+        flushSync();
+
+        const offlineLink = env.container.querySelector<HTMLAnchorElement>(
+          '#article-off-cluster-lead a',
+        );
+        expect(offlineLink).not.toBeNull();
+        offlineLink!.click();
+        flushSync();
+
+        await vi.waitFor(() => {
+          expect(offlineMocks.enqueueOfflineMutation).toHaveBeenCalledTimes(2);
+        });
+        const firstCall = offlineMocks.enqueueOfflineMutation.mock
+          .calls[0] as unknown as [
+          string,
+          {
+            articleId: string;
+            idempotencyKey: string;
+            articleSnapshot?: unknown;
+          },
+        ];
+        const secondCall = offlineMocks.enqueueOfflineMutation.mock
+          .calls[1] as unknown as [
+          string,
+          {
+            articleId: string;
+            idempotencyKey: string;
+            articleSnapshot?: unknown;
+          },
+        ];
+        expect(firstCall[1].articleId).toBe('off-cluster-lead');
+        expect(firstCall[1].articleSnapshot).toBeDefined();
+        expect(secondCall[1].articleId).toBe('off-cluster-sib-1');
+        expect(secondCall[1].idempotencyKey).toBe(
+          `${firstCall[1].idempotencyKey}:off-cluster-sib-1`,
+        );
+        expect(secondCall[1].articleSnapshot).toBeUndefined();
+      } finally {
+        if (originalOnLine) {
+          Object.defineProperty(navigator, 'onLine', originalOnLine);
+        } else {
+          Object.defineProperty(navigator, 'onLine', {
+            configurable: true,
+            value: true,
+          });
+        }
+      }
+    } finally {
+      pageState.page.data.globalSettings = prevGlobalSettings;
+    }
+  });
+
+  it('deduplicates folded clusterMembers IDs during appendCachedFallbackArticles', async () => {
+    offlineMocks.getCachedArticles.mockResolvedValueOnce([
+      {
+        id: 'fallback-sib-hn',
+        feed_id: 'feed-hn',
+        feed_title: 'Hacker News',
+        title: 'Folded Sibling Duplicate',
+        url: 'https://news.ycombinator.com/item?id=999',
+        fetched_at: 1_500_000,
+        read: false,
+        saved: false,
+        hidden: false,
+      },
+      {
+        id: 'fallback-unique-story',
+        feed_id: 'feed-other',
+        feed_title: 'Other Feed',
+        title: 'Unique Offline Story',
+        url: 'https://other.example.com/unique',
+        fetched_at: 1_400_000,
+        read: false,
+        saved: false,
+        hidden: false,
+      },
+    ] as never);
+
+    mounted = mount(ArticleList, {
+      target: env.container,
+      props: {
+        articles: [
+          {
+            id: 'fallback-lead',
+            url: 'https://blog.example.com/fallback-lead',
+            title: 'Clustered Fallback Lead',
+            feed_id: 'feed-blog',
+            feed_title: 'Source Blog',
+            feed_open_mode: 'app',
+            published_at: Date.now() - 60_000,
+            read: false,
+            clusterMembers: [
+              {
+                id: 'fallback-sib-hn',
+                feedId: 'feed-hn',
+                feedTitle: 'Hacker News',
+                url: 'https://news.ycombinator.com/item?id=999',
+                commentsUrl: 'https://news.ycombinator.com/item?id=999',
+                read: false,
+              },
+            ],
+          },
+        ],
+        totalPages: 1,
+        initialHasMore: false,
+        hasLiveSnapshot: false,
+        isOfflineFallback: true,
+      },
+    });
+    flushSync();
+
+    await vi.waitFor(() => {
+      expect(
+        env.container.querySelector('#article-fallback-unique-story'),
+      ).not.toBeNull();
+    });
+    expect(
+      env.container.querySelector('#article-fallback-lead'),
+    ).not.toBeNull();
+    expect(env.container.querySelector('#article-fallback-sib-hn')).toBeNull();
+  });
 });

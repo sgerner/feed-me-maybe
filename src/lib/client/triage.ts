@@ -1291,6 +1291,10 @@ export function selectPositionalUnreadArticleIds<
     id: string;
     read?: boolean | number | null;
     local_only?: boolean | null;
+    clusterMembers?: ReadonlyArray<{
+      id: string;
+      read?: boolean | number | null;
+    }> | null;
   },
 >(
   articles: ReadonlyArray<T>,
@@ -1304,12 +1308,35 @@ export function selectPositionalUnreadArticleIds<
   const start = direction === 'above' ? 0 : anchorIndex + 1;
   const end = direction === 'above' ? anchorIndex : articles.length;
   const targetIds: string[] = [];
+  const seen = new Set<string>();
   for (let i = start; i < end; i += 1) {
     const item = articles[i];
-    if (!item || item.read || item.local_only || pendingArticleIds?.[item.id]) {
+    if (
+      !item ||
+      item.read ||
+      item.local_only ||
+      pendingArticleIds?.[item.id] ||
+      seen.has(item.id)
+    ) {
       continue;
     }
+    seen.add(item.id);
     targetIds.push(item.id);
+    if (item.clusterMembers?.length) {
+      for (const member of item.clusterMembers) {
+        if (
+          !member?.id ||
+          member.id === item.id ||
+          member.read ||
+          pendingArticleIds?.[member.id] ||
+          seen.has(member.id)
+        ) {
+          continue;
+        }
+        seen.add(member.id);
+        targetIds.push(member.id);
+      }
+    }
   }
   return targetIds;
 }

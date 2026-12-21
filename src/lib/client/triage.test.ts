@@ -2259,6 +2259,64 @@ describe('positional unread selection and executeBatchReadTriage', () => {
     ).toEqual([]);
   });
 
+  it('expands unread non-pending clusterMembers alongside unread leads in positional selection', () => {
+    const articles = [
+      {
+        id: 'lead-1',
+        read: false,
+        local_only: false,
+        clusterMembers: [
+          { id: 'sib-1a', read: false },
+          { id: 'sib-1b', read: true },
+          { id: 'sib-1c', read: false },
+          { id: 'lead-1', read: false },
+          { id: 'sib-1a', read: false },
+        ],
+      },
+      {
+        id: 'lead-read',
+        read: true,
+        local_only: false,
+        clusterMembers: [{ id: 'sib-read-lead', read: false }],
+      },
+      {
+        id: 'lead-local',
+        read: false,
+        local_only: true,
+        clusterMembers: [{ id: 'sib-local-lead', read: false }],
+      },
+      {
+        id: 'lead-pending',
+        read: false,
+        local_only: false,
+        clusterMembers: [{ id: 'sib-pending-lead', read: false }],
+      },
+      { id: 'anchor', read: false, local_only: false },
+      {
+        id: 'lead-below',
+        read: false,
+        local_only: false,
+        clusterMembers: [
+          { id: 'sib-below-1', read: false },
+          { id: 'sib-below-2', read: false },
+        ],
+      },
+    ];
+
+    expect(
+      selectPositionalUnreadArticleIds(articles, 'anchor', 'above', {
+        'sib-1c': true,
+        'lead-pending': true,
+      }),
+    ).toEqual(['lead-1', 'sib-1a']);
+
+    expect(
+      selectPositionalUnreadArticleIds(articles, 'anchor', 'below', {
+        'sib-below-2': true,
+      }),
+    ).toEqual(['lead-below', 'sib-below-1']);
+  });
+
   it('deduplicates and chunks articleIds at the 500-article server limit', () => {
     const ids = Array.from({ length: 501 }, (_, idx) => `art-${idx + 1}`);
     const chunks = chunkArticleIds([...ids, 'art-1', '  ']);

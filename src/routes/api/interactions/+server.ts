@@ -39,6 +39,7 @@ function readStateAnchorPresent(
 }
 
 const MAX_VISIBLE_ARTICLE_IDS = 30;
+const MAX_INTERACTION_ARTICLE_IDS = 500;
 const MAX_ARTICLE_ID_LENGTH = 200;
 const REACTION_TYPES = new Set<InteractionType>([
   'thumbs_up',
@@ -123,6 +124,46 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     );
   }
   const articleId = rawArticleId.trim();
+
+  let targetArticleIds: string[] = [articleId];
+  if (body.articleIds !== undefined) {
+    if (!Array.isArray(body.articleIds)) {
+      return Response.json(
+        { error: 'articleIds must be an array of article IDs' },
+        { status: 400 },
+      );
+    }
+    if (body.articleIds.length > MAX_INTERACTION_ARTICLE_IDS) {
+      return Response.json(
+        { error: 'articleIds exceeds maximum length' },
+        { status: 400 },
+      );
+    }
+    const extraIds: string[] = [];
+    for (const candidate of body.articleIds) {
+      if (typeof candidate !== 'string') {
+        return Response.json(
+          { error: 'articleIds must contain valid article IDs' },
+          { status: 400 },
+        );
+      }
+      const trimmed = candidate.trim();
+      if (!trimmed || trimmed.length > MAX_ARTICLE_ID_LENGTH) {
+        return Response.json(
+          { error: 'articleIds must contain valid article IDs' },
+          { status: 400 },
+        );
+      }
+      extraIds.push(trimmed);
+    }
+    targetArticleIds = Array.from(new Set([articleId, ...extraIds]));
+    if (targetArticleIds.length > MAX_INTERACTION_ARTICLE_IDS) {
+      return Response.json(
+        { error: 'articleIds exceeds maximum length' },
+        { status: 400 },
+      );
+    }
+  }
 
   if (type === 'reading_checkpoint') {
     if (
@@ -231,7 +272,9 @@ export const POST: RequestHandler = async ({ request, locals }) => {
   if (
     (hasOfflineProtocol && offlineKey) ||
     (type === 'open' &&
-      (Boolean(onlineIdempotencyKey) || hideOnOpen !== undefined))
+      (Boolean(onlineIdempotencyKey) ||
+        hideOnOpen !== undefined ||
+        targetArticleIds.length > 1))
   ) {
     const action = actions[type as InteractionType];
     if (!action) {
@@ -253,7 +296,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     const preSnapshot = readStateSnapshot();
     try {
       const result = applyArticleState({
-        articleIds: [articleId],
+        articleIds: action === 'open' ? targetArticleIds : [articleId],
         action,
         ...(resolvedIdempotencyKey
           ? { idempotencyKey: resolvedIdempotencyKey }
@@ -269,7 +312,9 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       });
       const postSnapshot = readStateSnapshot();
       const { previousServerStateAt, serverStateAt } = result;
-      const after = result.changes?.[0]?.after;
+      const after =
+        result.changes?.find((change) => change.articleId === articleId)
+          ?.after ?? result.changes?.[0]?.after;
       return Response.json({
         success: true,
         ...(action === 'open' && after

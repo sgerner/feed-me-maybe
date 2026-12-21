@@ -625,6 +625,158 @@ describe('submitArticleOpenIntent', () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it('propagates articleIds online across POST /api/interactions, outbox cleanup, and per-ID cache updates', async () => {
+    const fetchImpl = vi.fn(async () =>
+      Response.json({ success: true, read: true, hidden: true }),
+    );
+    const applyCachedMutation = vi.fn(async () => undefined);
+    const clearSupersededMutations = vi.fn(async () => []);
+    const onSynced = vi.fn();
+
+    const result = await submitArticleOpenIntent({
+      scope: 'user-1',
+      article: sampleArticle,
+      articleIds: ['article-ext-1', 'sib-1', 'sib-2', 'sib-1'],
+      hideOnOpen: true,
+      idempotencyKey: 'article-ext-1:cluster-online',
+      isOnline: true,
+      fetchImpl,
+      applyCachedMutation: applyCachedMutation as never,
+      clearSupersededMutations: clearSupersededMutations as never,
+      onSynced,
+    });
+
+    expect(result).toEqual({
+      mode: 'online',
+      idempotencyKey: 'article-ext-1:cluster-online',
+    });
+    expect(fetchImpl).toHaveBeenCalledWith(
+      '/api/interactions',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          articleId: 'article-ext-1',
+          articleIds: ['article-ext-1', 'sib-1', 'sib-2'],
+          type: 'open',
+          idempotencyKey: 'article-ext-1:cluster-online',
+          hideOnOpen: true,
+        }),
+      }),
+    );
+    expect(clearSupersededMutations).toHaveBeenCalledTimes(3);
+    expect(clearSupersededMutations).toHaveBeenNthCalledWith(
+      1,
+      'user-1',
+      'article-ext-1',
+      'open',
+    );
+    expect(clearSupersededMutations).toHaveBeenNthCalledWith(
+      2,
+      'user-1',
+      'sib-1',
+      'open',
+    );
+    expect(clearSupersededMutations).toHaveBeenNthCalledWith(
+      3,
+      'user-1',
+      'sib-2',
+      'open',
+    );
+    expect(applyCachedMutation).toHaveBeenCalledTimes(3);
+    expect(applyCachedMutation).toHaveBeenNthCalledWith(
+      1,
+      'user-1',
+      'article-ext-1',
+      'open',
+      { hideOnOpen: true, fallbackArticle: sampleArticle },
+    );
+    expect(applyCachedMutation).toHaveBeenNthCalledWith(
+      2,
+      'user-1',
+      'sib-1',
+      'open',
+      { hideOnOpen: true },
+    );
+    expect(applyCachedMutation).toHaveBeenNthCalledWith(
+      3,
+      'user-1',
+      'sib-2',
+      'open',
+      { hideOnOpen: true },
+    );
+    expect(onSynced).toHaveBeenCalledOnce();
+  });
+
+  it('enqueues per-ID open mutations with suffixed idempotency keys when offline or retrying clustered opens', async () => {
+    const enqueueMutation = vi.fn(async () => ({}));
+    const notifyToast = vi.fn();
+
+    const offlineResult = await submitArticleOpenIntent({
+      scope: 'user-1',
+      article: sampleArticle,
+      articleIds: ['article-ext-1', 'sib-1', 'sib-2'],
+      hideOnOpen: true,
+      idempotencyKey: 'cluster-key-1',
+      queuedAt: 12_345,
+      isOnline: false,
+      enqueueMutation: enqueueMutation as never,
+    });
+
+    expect(offlineResult).toEqual({
+      mode: 'queued',
+      idempotencyKey: 'cluster-key-1',
+    });
+    expect(enqueueMutation).toHaveBeenCalledTimes(3);
+    expect(enqueueMutation).toHaveBeenNthCalledWith(1, 'user-1', {
+      articleId: 'article-ext-1',
+      type: 'open',
+      idempotencyKey: 'cluster-key-1',
+      queuedAt: 12_345,
+      hideOnOpen: true,
+      articleSnapshot: sampleArticle,
+    });
+    expect(enqueueMutation).toHaveBeenNthCalledWith(2, 'user-1', {
+      articleId: 'sib-1',
+      type: 'open',
+      idempotencyKey: 'cluster-key-1:sib-1',
+      queuedAt: 12_345,
+      hideOnOpen: true,
+    });
+    expect(enqueueMutation).toHaveBeenNthCalledWith(3, 'user-1', {
+      articleId: 'sib-2',
+      type: 'open',
+      idempotencyKey: 'cluster-key-1:sib-2',
+      queuedAt: 12_345,
+      hideOnOpen: true,
+    });
+
+    enqueueMutation.mockClear();
+    const transientResult = await submitArticleOpenIntent({
+      scope: 'user-1',
+      article: sampleArticle,
+      articleIds: ['article-ext-1', 'sib-1'],
+      hideOnOpen: false,
+      idempotencyKey: 'cluster-key-503',
+      queuedAt: 22_000,
+      isOnline: true,
+      fetchImpl: async () => new Response('Unavailable', { status: 503 }),
+      enqueueMutation: enqueueMutation as never,
+      notifyToast: notifyToast as never,
+    });
+    expect(transientResult).toEqual({
+      mode: 'queued',
+      idempotencyKey: 'cluster-key-503',
+    });
+    expect(enqueueMutation).toHaveBeenCalledTimes(2);
+    expect(enqueueMutation).toHaveBeenNthCalledWith(2, 'user-1', {
+      articleId: 'sib-1',
+      type: 'open',
+      idempotencyKey: 'cluster-key-503:sib-1',
+      queuedAt: 22_000,
+      hideOnOpen: false,
+    });
+  });
 });
 
 describe('safeExternalArticleUrl', () => {

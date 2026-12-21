@@ -187,6 +187,7 @@ export function resolveOpenCardTransition<T extends OpenCardArticle>(options: {
 export async function submitArticleOpenIntent(options: {
   scope: string;
   article: OfflineArticle;
+  articleIds?: ReadonlyArray<string>;
   hideOnOpen: boolean;
   idempotencyKey?: string;
   queuedAt?: number;
@@ -213,6 +214,7 @@ export async function submitArticleOpenIntent(options: {
   const {
     scope,
     article,
+    articleIds,
     hideOnOpen,
     fetchImpl = fetchWithCsrf,
     applyCachedMutation = applyMutationToCachedArticle,
@@ -222,6 +224,17 @@ export async function submitArticleOpenIntent(options: {
     notifyToast = addToast,
     onSynced,
   } = options;
+  const targetArticleIds = Array.from(
+    new Set([
+      article.id,
+      ...(Array.isArray(articleIds)
+        ? articleIds
+            .map((id) => (typeof id === 'string' ? id.trim() : ''))
+            .filter((id) => id.length > 0)
+        : []),
+    ]),
+  );
+  const isMultiTarget = targetArticleIds.length > 1;
   const { idempotencyKey, queuedAt: capturedAt } = createMutationIntentMetadata(
     article.id,
     {
@@ -229,19 +242,34 @@ export async function submitArticleOpenIntent(options: {
       queuedAt: options.queuedAt,
     },
   );
+  const enqueueOpenMutations = async (extra?: {
+    blockedStatus?: number;
+    lastError?: string;
+  }): Promise<void> => {
+    for (const [idx, targetId] of targetArticleIds.entries()) {
+      await enqueueMutation(scope, {
+        articleId: targetId,
+        type: 'open',
+        idempotencyKey:
+          idx === 0 ? idempotencyKey : `${idempotencyKey}:${targetId}`,
+        queuedAt: capturedAt,
+        hideOnOpen,
+        ...(idx === 0 ? { articleSnapshot: article } : {}),
+        ...(extra?.blockedStatus !== undefined
+          ? { blockedStatus: extra.blockedStatus }
+          : {}),
+        ...(extra?.lastError !== undefined
+          ? { lastError: extra.lastError }
+          : {}),
+      });
+    }
+  };
   const online =
     options.isOnline ??
     (typeof navigator === 'undefined' || navigator.onLine !== false);
 
   if (!online) {
-    await enqueueMutation(scope, {
-      articleId: article.id,
-      type: 'open',
-      idempotencyKey,
-      queuedAt: capturedAt,
-      hideOnOpen,
-      articleSnapshot: article,
-    });
+    await enqueueOpenMutations();
     return { mode: 'queued', idempotencyKey };
   }
 
@@ -257,6 +285,7 @@ export async function submitArticleOpenIntent(options: {
       },
       body: JSON.stringify({
         articleId: article.id,
+        ...(isMultiTarget ? { articleIds: targetArticleIds } : {}),
         type: 'open',
         idempotencyKey,
         hideOnOpen,
@@ -264,26 +293,13 @@ export async function submitArticleOpenIntent(options: {
       keepalive: true,
     });
   } catch {
-    await enqueueMutation(scope, {
-      articleId: article.id,
-      type: 'open',
-      idempotencyKey,
-      queuedAt: capturedAt,
-      hideOnOpen,
-      articleSnapshot: article,
-    });
+    await enqueueOpenMutations();
     return { mode: 'queued', idempotencyKey };
   }
 
   if (res.status === 401) {
     markSessionExpired();
-    await enqueueMutation(scope, {
-      articleId: article.id,
-      type: 'open',
-      idempotencyKey,
-      queuedAt: capturedAt,
-      hideOnOpen,
-      articleSnapshot: article,
+    await enqueueOpenMutations({
       blockedStatus: 401,
       lastError: 'Unauthorized',
     });
@@ -320,7 +336,10 @@ export async function submitArticleOpenIntent(options: {
     }
     await settleSupersededOfflineMutations(
       scope,
-      [{ articleId: article.id, type: 'open' }],
+      targetArticleIds.map((targetId) => ({
+        articleId: targetId,
+        type: 'open' as const,
+      })),
       { clearSupersededMutations },
     );
     return { mode: 'not_found', idempotencyKey };
@@ -328,14 +347,7 @@ export async function submitArticleOpenIntent(options: {
 
   if (!res.ok) {
     if (isTransientOpenStatus(res.status)) {
-      await enqueueMutation(scope, {
-        articleId: article.id,
-        type: 'open',
-        idempotencyKey,
-        queuedAt: capturedAt,
-        hideOnOpen,
-        articleSnapshot: article,
-      });
+      await enqueueOpenMutations();
       return { mode: 'queued', idempotencyKey };
     }
     const errPayload = (await res
@@ -402,13 +414,20 @@ export async function submitArticleOpenIntent(options: {
     typeof payload?.hidden === 'boolean' ? payload.hidden : hideOnOpen;
   await settleSupersededOfflineMutations(
     scope,
-    [{ articleId: article.id, type: 'open' }],
+    targetArticleIds.map((targetId) => ({
+      articleId: targetId,
+      type: 'open' as const,
+    })),
     { clearSupersededMutations },
   );
-  await applyCachedMutation(scope, article.id, 'open', {
-    hideOnOpen: syncedHideOnOpen,
-    fallbackArticle: article,
-  }).catch(() => undefined);
+  await Promise.all(
+    targetArticleIds.map((targetId, idx) =>
+      applyCachedMutation(scope, targetId, 'open', {
+        hideOnOpen: syncedHideOnOpen,
+        ...(idx === 0 ? { fallbackArticle: article } : {}),
+      }).catch(() => undefined),
+    ),
+  );
   onSynced?.();
   return { mode: 'online', idempotencyKey };
 }
