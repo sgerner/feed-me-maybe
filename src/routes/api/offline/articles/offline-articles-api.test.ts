@@ -3018,6 +3018,259 @@ describe('/api/offline/articles', () => {
     expect(postById.get('attr-visible')?.matched_features).toBeUndefined();
   });
 
+  it('resolves filter_rule_match, filter_rule_type, and filter_rule_scope in GET and POST only for active filter_rule rows', async () => {
+    const { POST } = await import('./+server');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    insertTestFeed(db, {
+      id: 'feed-filter-attr',
+      url: 'https://filter-attr.example/rss.xml',
+      title: 'Filter Attribution Feed',
+    });
+
+    insertTestArticle(db, {
+      id: 'filter-recovery',
+      feedId: 'feed-filter-attr',
+      title: 'Filter-Hidden Recovery Story',
+      hidden: 1,
+      now: now - 100,
+    });
+    insertTestArticle(db, {
+      id: 'filter-saved',
+      feedId: 'feed-filter-attr',
+      title: 'Filter-Hidden Saved Story',
+      saved: 1,
+      hidden: 1,
+      now: now - 90,
+    });
+    insertTestArticle(db, {
+      id: 'filter-empty-rule',
+      feedId: 'feed-filter-attr',
+      title: 'Filter-Hidden Empty Rule Story',
+      hidden: 1,
+      now: now - 85,
+    });
+    insertTestArticle(db, {
+      id: 'filter-manual',
+      feedId: 'feed-filter-attr',
+      title: 'Manually Hidden Story',
+      hidden: 1,
+      now: now - 80,
+    });
+    insertTestArticle(db, {
+      id: 'filter-rejected',
+      feedId: 'feed-filter-attr',
+      title: 'Rejected Story',
+      hidden: 1,
+      rejected: 1,
+      thumbsDown: 1,
+      now: now - 70,
+    });
+    insertTestArticle(db, {
+      id: 'filter-visible',
+      feedId: 'feed-filter-attr',
+      title: 'Visible Story',
+      hidden: 0,
+    });
+
+    const insertInteraction = db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES (?, ?, ?, ?, ?)`,
+    );
+    // Older active rule, superseded by newer active rule
+    insertInteraction.run(
+      'ui-filter-recovery-old',
+      'filter-recovery',
+      'hide',
+      now - 200,
+      JSON.stringify({
+        auto: true,
+        reason: 'filter_rule',
+        matched_rule: 'old-rule',
+        rule_type: 'keep',
+        rule_scope: 'global',
+      }),
+    );
+    // Latest active rule
+    insertInteraction.run(
+      'ui-filter-recovery-active',
+      'filter-recovery',
+      'hide',
+      now - 100,
+      JSON.stringify({
+        auto: true,
+        reason: 'filter_rule',
+        matched_rule: '  sponsored  ',
+        rule_type: 'block',
+        rule_scope: 'feed',
+      }),
+    );
+    // Even newer but undone rule should be ignored
+    insertInteraction.run(
+      'ui-filter-recovery-undone',
+      'filter-recovery',
+      'hide',
+      now - 50,
+      JSON.stringify({
+        auto: true,
+        reason: 'filter_rule',
+        matched_rule: 'undone-rule',
+        rule_type: 'keep',
+        rule_scope: 'global',
+        undone_at: now - 40,
+      }),
+    );
+    insertInteraction.run(
+      'ui-filter-saved',
+      'filter-saved',
+      'hide',
+      now - 90,
+      JSON.stringify({
+        auto: true,
+        reason: 'filter_rule',
+        matched_rule: 'must-have',
+        rule_type: 'keep',
+        rule_scope: 'global',
+      }),
+    );
+    // Empty matched_rule should omit type and scope as well
+    insertInteraction.run(
+      'ui-filter-empty-rule',
+      'filter-empty-rule',
+      'hide',
+      now - 85,
+      JSON.stringify({
+        auto: true,
+        reason: 'filter_rule',
+        matched_rule: '   ',
+        rule_type: 'block',
+        rule_scope: 'global',
+      }),
+    );
+    insertInteraction.run(
+      'ui-filter-manual',
+      'filter-manual',
+      'hide',
+      now - 80,
+      JSON.stringify({
+        auto: false,
+        reason: 'manual_hide',
+      }),
+    );
+    insertInteraction.run(
+      'ui-filter-rejected',
+      'filter-rejected',
+      'hide',
+      now - 70,
+      JSON.stringify({
+        auto: true,
+        reason: 'filter_rule',
+        matched_rule: 'stale-rule',
+        rule_type: 'block',
+        rule_scope: 'global',
+      }),
+    );
+
+    const getRes = await GET({
+      locals: { sessionId: 'sess-filter-attr-get' },
+      request: new Request('http://localhost/api/offline/articles'),
+      url: new URL('http://localhost/api/offline/articles'),
+    } as never);
+    expect(getRes.status).toBe(200);
+    const getBody = (await getRes.json()) as {
+      articles: OfflineArticle[];
+      savedArticles: OfflineArticle[];
+      recoveryArticles: OfflineArticle[];
+    };
+
+    const recoveryFilter = getBody.recoveryArticles.find(
+      (a) => a.id === 'filter-recovery',
+    );
+    expect(recoveryFilter?.hide_reason).toBe('filter_rule');
+    expect(recoveryFilter?.filter_rule_match).toBe('sponsored');
+    expect(recoveryFilter?.filter_rule_type).toBe('block');
+    expect(recoveryFilter?.filter_rule_scope).toBe('feed');
+
+    const savedFilter = getBody.savedArticles.find(
+      (a) => a.id === 'filter-saved',
+    );
+    expect(savedFilter?.hide_reason).toBe('filter_rule');
+    expect(savedFilter?.filter_rule_match).toBe('must-have');
+    expect(savedFilter?.filter_rule_type).toBe('keep');
+    expect(savedFilter?.filter_rule_scope).toBe('global');
+
+    const recoveryEmptyRule = getBody.recoveryArticles.find(
+      (a) => a.id === 'filter-empty-rule',
+    );
+    expect(recoveryEmptyRule?.hide_reason).toBe('filter_rule');
+    expect(recoveryEmptyRule?.filter_rule_match).toBeUndefined();
+    expect(recoveryEmptyRule?.filter_rule_type).toBeUndefined();
+    expect(recoveryEmptyRule?.filter_rule_scope).toBeUndefined();
+
+    const recoveryManual = getBody.recoveryArticles.find(
+      (a) => a.id === 'filter-manual',
+    );
+    expect(recoveryManual?.hide_reason).toBe('manual_hide');
+    expect(recoveryManual?.filter_rule_match).toBeUndefined();
+    expect(recoveryManual?.filter_rule_type).toBeUndefined();
+    expect(recoveryManual?.filter_rule_scope).toBeUndefined();
+
+    const recoveryRejected = getBody.recoveryArticles.find(
+      (a) => a.id === 'filter-rejected',
+    );
+    expect(recoveryRejected?.hide_reason).toBe('rejected');
+    expect(recoveryRejected?.filter_rule_match).toBeUndefined();
+    expect(recoveryRejected?.filter_rule_type).toBeUndefined();
+    expect(recoveryRejected?.filter_rule_scope).toBeUndefined();
+
+    const visibleArticle = getBody.articles.find(
+      (a) => a.id === 'filter-visible',
+    );
+    expect(visibleArticle?.filter_rule_match).toBeUndefined();
+
+    const postRes = await POST({
+      locals: { sessionId: 'sess-filter-attr-post' },
+      request: new Request('http://localhost/api/offline/articles', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ids: [
+            'filter-recovery',
+            'filter-saved',
+            'filter-empty-rule',
+            'filter-manual',
+            'filter-rejected',
+            'filter-visible',
+          ],
+        }),
+      }),
+    } as never);
+    expect(postRes.status).toBe(200);
+    const postBody = (await postRes.json()) as { articles: OfflineArticle[] };
+    const postById = new Map(postBody.articles.map((a) => [a.id, a]));
+
+    expect(postById.get('filter-recovery')?.filter_rule_match).toBe(
+      'sponsored',
+    );
+    expect(postById.get('filter-recovery')?.filter_rule_type).toBe('block');
+    expect(postById.get('filter-recovery')?.filter_rule_scope).toBe('feed');
+    expect(postById.get('filter-saved')?.filter_rule_match).toBe('must-have');
+    expect(postById.get('filter-saved')?.filter_rule_type).toBe('keep');
+    expect(postById.get('filter-saved')?.filter_rule_scope).toBe('global');
+    expect(
+      postById.get('filter-empty-rule')?.filter_rule_match,
+    ).toBeUndefined();
+    expect(postById.get('filter-empty-rule')?.filter_rule_type).toBeUndefined();
+    expect(
+      postById.get('filter-empty-rule')?.filter_rule_scope,
+    ).toBeUndefined();
+    expect(postById.get('filter-manual')?.filter_rule_match).toBeUndefined();
+    expect(postById.get('filter-rejected')?.filter_rule_match).toBeUndefined();
+    expect(postById.get('filter-visible')?.filter_rule_match).toBeUndefined();
+  });
+
   it('evaluates unreadDiversityCte at most once across unreadLimit > 0, unreadLimit = 0, and zero saved unread cases while preserving diversified scores', async () => {
     const { GET } = await import('./+server');
     const db = testDb.db;

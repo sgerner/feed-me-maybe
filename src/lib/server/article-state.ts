@@ -3142,6 +3142,78 @@ function buildRecoveryBaseRowCondition(
   return `(${prefix}hidden = 1 OR ${prefix}rejected = 1 OR ${prefix}thumbs_down = 1)`;
 }
 
+export interface FilterRuleAttribution {
+  matchedRule: string | null;
+  ruleType: 'block' | 'keep' | null;
+  ruleScope: 'global' | 'feed' | null;
+}
+
+export function resolveFilterRuleAttributionForArticles(
+  db: ReturnType<typeof getDb>,
+  articleIds: ReadonlyArray<string>,
+): Map<string, FilterRuleAttribution> {
+  const uniqueIds = Array.from(new Set(articleIds.filter(Boolean)));
+  const filterRuleInfoByArticleId = new Map<string, FilterRuleAttribution>();
+  if (uniqueIds.length === 0) {
+    return filterRuleInfoByArticleId;
+  }
+  const safeMeta = "CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END";
+  for (
+    let offset = 0;
+    offset < uniqueIds.length;
+    offset += SELECT_IN_CHUNK_SIZE
+  ) {
+    const chunk = uniqueIds.slice(offset, offset + SELECT_IN_CHUNK_SIZE);
+    const filterRows = db
+      .prepare(
+        `SELECT article_id, matched_rule, rule_type, rule_scope
+         FROM (
+           SELECT article_id,
+                  json_extract(${safeMeta}, '$.matched_rule') AS matched_rule,
+                  json_extract(${safeMeta}, '$.rule_type') AS rule_type,
+                  json_extract(${safeMeta}, '$.rule_scope') AS rule_scope,
+                  ROW_NUMBER() OVER (
+                    PARTITION BY article_id
+                    ORDER BY timestamp DESC, rowid DESC
+                  ) AS rn
+           FROM user_interactions
+           WHERE article_id IN (${chunk.map(() => '?').join(', ')})
+             AND interaction_type = 'hide'
+             AND json_extract(${safeMeta}, '$.reason') = 'filter_rule'
+             AND COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0
+         )
+         WHERE rn = 1`,
+      )
+      .all(...chunk) as Array<{
+      article_id: string;
+      matched_rule: string | null;
+      rule_type: string | null;
+      rule_scope: string | null;
+    }>;
+    for (const filterRow of filterRows) {
+      const matchedRule =
+        typeof filterRow.matched_rule === 'string' &&
+        filterRow.matched_rule.trim()
+          ? filterRow.matched_rule.trim()
+          : null;
+      const ruleType =
+        filterRow.rule_type === 'block' || filterRow.rule_type === 'keep'
+          ? filterRow.rule_type
+          : null;
+      const ruleScope =
+        filterRow.rule_scope === 'global' || filterRow.rule_scope === 'feed'
+          ? filterRow.rule_scope
+          : null;
+      filterRuleInfoByArticleId.set(filterRow.article_id, {
+        matchedRule,
+        ruleType,
+        ruleScope,
+      });
+    }
+  }
+  return filterRuleInfoByArticleId;
+}
+
 export function listRecoveryArticles(
   options: Omit<RecoveryListOptions, 'includeCounts'> & {
     includeCounts: false;
@@ -3495,74 +3567,10 @@ export function listRecoveryArticles(
   const filterRuleHiddenIds = resultRows
     .filter((row) => row.hide_reason === 'filter_rule')
     .map((row) => row.id);
-  const filterRuleInfoByArticleId = new Map<
-    string,
-    {
-      matchedRule: string | null;
-      ruleType: 'block' | 'keep' | null;
-      ruleScope: 'global' | 'feed' | null;
-    }
-  >();
-  if (filterRuleHiddenIds.length > 0) {
-    const safeMeta =
-      "CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END";
-    for (
-      let offset = 0;
-      offset < filterRuleHiddenIds.length;
-      offset += SELECT_IN_CHUNK_SIZE
-    ) {
-      const chunk = filterRuleHiddenIds.slice(
-        offset,
-        offset + SELECT_IN_CHUNK_SIZE,
-      );
-      const filterRows = db
-        .prepare(
-          `SELECT article_id, matched_rule, rule_type, rule_scope
-           FROM (
-             SELECT article_id,
-                    json_extract(${safeMeta}, '$.matched_rule') AS matched_rule,
-                    json_extract(${safeMeta}, '$.rule_type') AS rule_type,
-                    json_extract(${safeMeta}, '$.rule_scope') AS rule_scope,
-                    ROW_NUMBER() OVER (
-                      PARTITION BY article_id
-                      ORDER BY timestamp DESC, rowid DESC
-                    ) AS rn
-             FROM user_interactions
-             WHERE article_id IN (${chunk.map(() => '?').join(', ')})
-               AND interaction_type = 'hide'
-               AND json_extract(${safeMeta}, '$.reason') = 'filter_rule'
-               AND COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0
-           )
-           WHERE rn = 1`,
-        )
-        .all(...chunk) as Array<{
-        article_id: string;
-        matched_rule: string | null;
-        rule_type: string | null;
-        rule_scope: string | null;
-      }>;
-      for (const filterRow of filterRows) {
-        const matchedRule =
-          typeof filterRow.matched_rule === 'string' &&
-          filterRow.matched_rule.trim()
-            ? filterRow.matched_rule.trim()
-            : null;
-        const ruleType =
-          filterRow.rule_type === 'block' || filterRow.rule_type === 'keep'
-            ? filterRow.rule_type
-            : null;
-        const ruleScope =
-          filterRow.rule_scope === 'global' || filterRow.rule_scope === 'feed'
-            ? filterRow.rule_scope
-            : null;
-        filterRuleInfoByArticleId.set(filterRow.article_id, {
-          matchedRule,
-          ruleType,
-          ruleScope,
-        });
-      }
-    }
-  }
+  const filterRuleInfoByArticleId =
+    filterRuleHiddenIds.length > 0
+      ? resolveFilterRuleAttributionForArticles(db, filterRuleHiddenIds)
+      : new Map<string, FilterRuleAttribution>();
   const articles: RecoveryArticle[] = resultRows.map((row) => {
     const plainAuthor = row.author ? stripHtml(row.author) : '';
     const matchedFeatures =

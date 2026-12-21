@@ -743,6 +743,44 @@ describe('offline article visibility', () => {
     ).toBeUndefined();
   });
 
+  it('clears filter_rule metadata when offline mutations leave filter_rule hidden state', () => {
+    const filterHidden = {
+      id: 'filter-1',
+      url: 'https://example.com/filter-1',
+      title: 'Filter-hidden story',
+      hidden: true,
+      hide_reason: 'filter_rule' as const,
+      filter_rule_match: 'sponsored',
+      filter_rule_type: 'block' as const,
+      filter_rule_scope: 'feed' as const,
+    };
+
+    const saved = applyMutationToArticle(filterHidden, 'save');
+    expect(saved.filter_rule_match).toBe('sponsored');
+    expect(saved.filter_rule_type).toBe('block');
+    expect(saved.filter_rule_scope).toBe('feed');
+
+    const thumbedUp = applyMutationToArticle(filterHidden, 'thumbs_up');
+    expect(thumbedUp.hidden).toBe(true);
+    expect(thumbedUp.hide_reason).toBe('filter_rule');
+    expect(thumbedUp.filter_rule_match).toBe('sponsored');
+    expect(thumbedUp.filter_rule_type).toBe('block');
+    expect(thumbedUp.filter_rule_scope).toBe('feed');
+
+    for (const mutation of [
+      'unhide',
+      'restore',
+      'boost',
+      'hide',
+      'thumbs_down',
+    ] as const) {
+      const next = applyMutationToArticle(filterHidden, mutation);
+      expect(next.filter_rule_match).toBeUndefined();
+      expect(next.filter_rule_type).toBeUndefined();
+      expect(next.filter_rule_scope).toBeUndefined();
+    }
+  });
+
   it('produces identical local article flags between raw and compacted multi-domain sequences', () => {
     const flagsOf = (article: ReturnType<typeof applyMutationToArticle>) => ({
       read: Boolean(article.read),

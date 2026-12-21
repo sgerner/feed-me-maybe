@@ -731,6 +731,20 @@ function sanitizeMatchedFeatures(
   return valid.length > 0 ? valid : undefined;
 }
 
+function sanitizeFilterRuleMatch(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function sanitizeFilterRuleType(raw: unknown): 'block' | 'keep' | undefined {
+  return raw === 'block' || raw === 'keep' ? raw : undefined;
+}
+
+function sanitizeFilterRuleScope(raw: unknown): 'global' | 'feed' | undefined {
+  return raw === 'global' || raw === 'feed' ? raw : undefined;
+}
+
 function areMatchedFeaturesEqual(
   leftInput: AutoHideAttributionFeature[] | null | undefined,
   rightInput: AutoHideAttributionFeature[] | null | undefined,
@@ -777,9 +791,17 @@ function mergeArticleWithPrevious(
     },
     previous,
   );
-  const { matched_features: _droppedMatchedFeatures, ...withExtraBase } =
-    withExtra;
+  const {
+    matched_features: _droppedMatchedFeatures,
+    filter_rule_match: _droppedFilterRuleMatch,
+    filter_rule_type: _droppedFilterRuleType,
+    filter_rule_scope: _droppedFilterRuleScope,
+    ...withExtraBase
+  } = withExtra;
   void _droppedMatchedFeatures;
+  void _droppedFilterRuleMatch;
+  void _droppedFilterRuleType;
+  void _droppedFilterRuleScope;
   const rawMatchedFeatures =
     hideReason === 'preference_model'
       ? extra && 'matched_features' in extra
@@ -791,6 +813,50 @@ function mergeArticleWithPrevious(
   const matchedFeatures =
     hideReason === 'preference_model'
       ? sanitizeMatchedFeatures(rawMatchedFeatures)
+      : undefined;
+  const rawFilterRuleMatch =
+    hideReason === 'filter_rule'
+      ? extra && 'filter_rule_match' in extra
+        ? extra.filter_rule_match
+        : incoming.filter_rule_match !== undefined
+          ? incoming.filter_rule_match
+          : previous?.filter_rule_match
+      : undefined;
+  const filterRuleMatch =
+    hideReason === 'filter_rule'
+      ? sanitizeFilterRuleMatch(rawFilterRuleMatch)
+      : undefined;
+  const canInheritPreviousFilterRuleMeta =
+    incoming.filter_rule_match === undefined ||
+    sanitizeFilterRuleMatch(incoming.filter_rule_match) ===
+      sanitizeFilterRuleMatch(previous?.filter_rule_match);
+  const rawFilterRuleType =
+    filterRuleMatch !== undefined
+      ? extra && 'filter_rule_type' in extra
+        ? extra.filter_rule_type
+        : incoming.filter_rule_type !== undefined
+          ? incoming.filter_rule_type
+          : canInheritPreviousFilterRuleMeta
+            ? previous?.filter_rule_type
+            : undefined
+      : undefined;
+  const filterRuleType =
+    filterRuleMatch !== undefined
+      ? sanitizeFilterRuleType(rawFilterRuleType)
+      : undefined;
+  const rawFilterRuleScope =
+    filterRuleMatch !== undefined
+      ? extra && 'filter_rule_scope' in extra
+        ? extra.filter_rule_scope
+        : incoming.filter_rule_scope !== undefined
+          ? incoming.filter_rule_scope
+          : canInheritPreviousFilterRuleMeta
+            ? previous?.filter_rule_scope
+            : undefined
+      : undefined;
+  const filterRuleScope =
+    filterRuleMatch !== undefined
+      ? sanitizeFilterRuleScope(rawFilterRuleScope)
       : undefined;
   const stateChangedAt =
     withExtra.state_changed_at !== undefined
@@ -912,6 +978,17 @@ function mergeArticleWithPrevious(
     ...(hideReason !== undefined ? { hide_reason: hideReason } : {}),
     ...(matchedFeatures !== undefined
       ? { matched_features: matchedFeatures }
+      : {}),
+    ...(filterRuleMatch !== undefined
+      ? {
+          filter_rule_match: filterRuleMatch,
+          ...(filterRuleType !== undefined
+            ? { filter_rule_type: filterRuleType }
+            : {}),
+          ...(filterRuleScope !== undefined
+            ? { filter_rule_scope: filterRuleScope }
+            : {}),
+        }
       : {}),
     ...(stateChangedAt !== undefined
       ? { state_changed_at: stateChangedAt }
@@ -1155,6 +1232,9 @@ function hasCachedArticleChanged(
       previous.matched_features,
       next.matched_features,
     ) ||
+    (previous.filter_rule_match ?? null) !== (next.filter_rule_match ?? null) ||
+    (previous.filter_rule_type ?? null) !== (next.filter_rule_type ?? null) ||
+    (previous.filter_rule_scope ?? null) !== (next.filter_rule_scope ?? null) ||
     (previous.state_changed_at ?? null) !== (next.state_changed_at ?? null) ||
     (previous.reading_progress_ratio ?? null) !==
       (next.reading_progress_ratio ?? null) ||
@@ -1189,6 +1269,9 @@ function normalizeArticleFlags<T extends OfflineArticle>(article: T): T {
     category_highlight: _categoryHighlight,
     preBoostState: rawPreBoostState,
     matched_features: rawMatchedFeatures,
+    filter_rule_match: rawFilterRuleMatch,
+    filter_rule_type: rawFilterRuleType,
+    filter_rule_scope: rawFilterRuleScope,
     ...rest
   } = article as T & {
     title_highlight?: unknown;
@@ -1199,6 +1282,9 @@ function normalizeArticleFlags<T extends OfflineArticle>(article: T): T {
     category_highlight?: unknown;
     preBoostState?: OfflinePreBoostState | null;
     matched_features?: unknown;
+    filter_rule_match?: unknown;
+    filter_rule_type?: unknown;
+    filter_rule_scope?: unknown;
   };
   void _titleHighlight;
   void _summaryHighlight;
@@ -1222,6 +1308,18 @@ function normalizeArticleFlags<T extends OfflineArticle>(article: T): T {
   const normalizedMatchedFeatures =
     normalizedHideReason === 'preference_model'
       ? sanitizeMatchedFeatures(rawMatchedFeatures)
+      : undefined;
+  const normalizedFilterRuleMatch =
+    normalizedHideReason === 'filter_rule'
+      ? sanitizeFilterRuleMatch(rawFilterRuleMatch)
+      : undefined;
+  const normalizedFilterRuleType =
+    normalizedFilterRuleMatch !== undefined
+      ? sanitizeFilterRuleType(rawFilterRuleType)
+      : undefined;
+  const normalizedFilterRuleScope =
+    normalizedFilterRuleMatch !== undefined
+      ? sanitizeFilterRuleScope(rawFilterRuleScope)
       : undefined;
   const normalizedPreBoost: OfflinePreBoostState | undefined = rawPreBoostState
     ? {
@@ -1275,6 +1373,17 @@ function normalizeArticleFlags<T extends OfflineArticle>(article: T): T {
     ...(hasHideReason ? { hide_reason: normalizedHideReason } : {}),
     ...(normalizedMatchedFeatures !== undefined
       ? { matched_features: normalizedMatchedFeatures }
+      : {}),
+    ...(normalizedFilterRuleMatch !== undefined
+      ? {
+          filter_rule_match: normalizedFilterRuleMatch,
+          ...(normalizedFilterRuleType !== undefined
+            ? { filter_rule_type: normalizedFilterRuleType }
+            : {}),
+          ...(normalizedFilterRuleScope !== undefined
+            ? { filter_rule_scope: normalizedFilterRuleScope }
+            : {}),
+        }
       : {}),
     read: Boolean(article.read),
     saved: Boolean(article.saved),

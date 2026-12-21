@@ -344,9 +344,23 @@ function stampHistoryCachedIfEligible(next: OfflineArticle): OfflineArticle {
     : next;
 }
 
-function clearHiddenAndRejectedFields(article: OfflineArticle): OfflineArticle {
-  const { matched_features: _droppedMatchedFeatures, ...rest } = article;
+function omitHideAttributionFields(article: OfflineArticle): OfflineArticle {
+  const {
+    matched_features: _droppedMatchedFeatures,
+    filter_rule_match: _droppedFilterRuleMatch,
+    filter_rule_type: _droppedFilterRuleType,
+    filter_rule_scope: _droppedFilterRuleScope,
+    ...rest
+  } = article;
   void _droppedMatchedFeatures;
+  void _droppedFilterRuleMatch;
+  void _droppedFilterRuleType;
+  void _droppedFilterRuleScope;
+  return rest;
+}
+
+function clearHiddenAndRejectedFields(article: OfflineArticle): OfflineArticle {
+  const rest = omitHideAttributionFields(article);
   return stampHistoryCachedIfEligible({
     ...rest,
     thumbs_down: false,
@@ -432,8 +446,7 @@ export function applyMutationToArticle(
         : next;
     }
     case 'hide': {
-      const { matched_features: _droppedMatchedFeatures, ...rest } = article;
-      void _droppedMatchedFeatures;
+      const rest = omitHideAttributionFields(article);
       return {
         ...rest,
         hidden: true,
@@ -479,8 +492,7 @@ export function applyMutationToArticle(
         ...(article.boosted !== undefined ? { boosted: true } : {}),
       });
     case 'thumbs_down': {
-      const { matched_features: _droppedMatchedFeatures, ...rest } = article;
-      void _droppedMatchedFeatures;
+      const rest = omitHideAttributionFields(article);
       return {
         ...rest,
         thumbs_down: true,
