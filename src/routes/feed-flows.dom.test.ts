@@ -4106,7 +4106,7 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
     }
   });
 
-  it('dismisses the nested OPML blogroll preview on first Escape, restores focus to View blogroll, and dismisses Add New Feed on second Escape', async () => {
+  it('hoists the OPML blogroll preview outside Add New Feed, isolates inert/aria-modal state, forwards non-admin userId on confirm, and supports two-step Escape', async () => {
     const actualFeeds =
       await vi.importActual<typeof import('#lib/feeds.ts')>('#lib/feeds.ts');
     const mockedImportOpmlUrlWithToasts = vi.mocked(importOpmlUrlWithToasts);
@@ -4123,6 +4123,13 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
         close() {}
       };
     }
+
+    const isInert = (el: Element | null): boolean =>
+      Boolean(
+        el &&
+        (Boolean((el as HTMLElement & { inert?: boolean }).inert) ||
+          el.hasAttribute('inert')),
+      );
 
     csrfMocks.fetchWithCsrf.mockImplementation(async (url: string) => {
       if (url === '/api/feeds/preview') {
@@ -4164,6 +4171,24 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
           },
         });
       }
+      if (url === '/api/opml/import') {
+        return Response.json({
+          imported: 1,
+          added: 0,
+          updated: 1,
+          skipped: 0,
+          errors: [],
+          updatedFeeds: [
+            {
+              id: 'feed-friend-1',
+              enabled: true,
+              title: 'Friend Blog',
+              category: 'Blogs',
+              openMode: 'app',
+            },
+          ],
+        });
+      }
       return Response.json({ success: true });
     });
 
@@ -4180,7 +4205,7 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
       pageState.page.url = new URL('http://localhost/');
       const layoutData = {
         sessionId: 'sess-blogroll-esc',
-        userId: 'admin',
+        userId: 'user-42',
         feeds: [],
         pinnedSearches: [],
         totalFeeds: 0,
@@ -4217,8 +4242,12 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
 
       const addFeedDialog = env.container.querySelector(
         '[role="dialog"][aria-labelledby="add-feed-title"]',
-      );
+      ) as HTMLElement | null;
       expect(addFeedDialog).not.toBeNull();
+      const addFeedBackdrop = addFeedDialog!.parentElement;
+      expect(addFeedBackdrop).not.toBeNull();
+      expect(isInert(addFeedBackdrop)).toBe(false);
+      expect(addFeedDialog!.getAttribute('aria-modal')).toBe('true');
 
       const urlInput = env.document.getElementById(
         'modal-feed-url',
@@ -4251,16 +4280,33 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
 
       const opmlDialog = env.container.querySelector(
         '[role="dialog"][aria-labelledby="opml-preview-title"]',
-      );
+      ) as HTMLElement | null;
       expect(opmlDialog).not.toBeNull();
+      // Mounted as a sibling outside addFeedDialogEl (not clipped by .glass-card)
+      expect(addFeedDialog!.contains(opmlDialog)).toBe(false);
+      expect(addFeedBackdrop!.contains(opmlDialog)).toBe(false);
+      // Add New Feed is isolated with inert and without aria-modal while preview is open
+      expect(isInert(addFeedBackdrop)).toBe(true);
+      expect(addFeedDialog!.getAttribute('aria-modal')).toBeNull();
+      expect(opmlDialog!.getAttribute('aria-modal')).toBe('true');
+      expect(
+        env.container.querySelectorAll('[role="dialog"][aria-modal="true"]')
+          .length,
+      ).toBe(1);
       expect(opmlDialog!.contains(env.document.activeElement)).toBe(true);
+
+      // Clicking Add New Feed backdrop while preview is open cannot dismiss Add New Feed
+      addFeedBackdrop!.dispatchEvent(
+        new env.window.MouseEvent('click', { bubbles: true }),
+      );
+      flushSync();
       expect(
         env.container.querySelector(
           '[role="dialog"][aria-labelledby="add-feed-title"]',
         ),
       ).not.toBeNull();
 
-      // First Escape: dismisses OPML preview, restores focus to View blogroll, leaves Add New Feed open
+      // First Escape: dismisses OPML preview, removes inert, restores aria-modal and focus to View blogroll
       env.document.dispatchEvent(
         new env.window.KeyboardEvent('keydown', {
           key: 'Escape',
@@ -4284,7 +4330,50 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
           '[role="dialog"][aria-labelledby="add-feed-title"]',
         ),
       ).not.toBeNull();
+      expect(isInert(addFeedBackdrop)).toBe(false);
+      expect(addFeedDialog!.getAttribute('aria-modal')).toBe('true');
       expect(env.document.activeElement).toBe(viewBlogrollBtn);
+
+      // Re-open blogroll preview and confirm import: non-admin userId is forwarded to offline cache reconciliation
+      offlineMocks.reconcileCachedFeed.mockClear();
+      viewBlogrollBtn!.click();
+      for (let i = 0; i < 4; i++) {
+        await tick();
+        await Promise.resolve();
+      }
+      flushSync();
+
+      const confirmOpmlDialog = env.container.querySelector(
+        '[role="dialog"][aria-labelledby="opml-preview-title"]',
+      ) as HTMLElement | null;
+      expect(confirmOpmlDialog).not.toBeNull();
+      const confirmBtn = Array.from(
+        confirmOpmlDialog!.querySelectorAll<HTMLButtonElement>('button'),
+      ).find((button) => /import\s+1\s+feed/i.test(button.textContent ?? ''));
+      expect(confirmBtn).toBeDefined();
+      confirmBtn!.click();
+      await vi.waitFor(async () => {
+        await tick();
+        flushSync();
+        expect(env.document.activeElement).toBe(viewBlogrollBtn);
+      });
+
+      expect(
+        env.container.querySelector(
+          '[role="dialog"][aria-labelledby="opml-preview-title"]',
+        ),
+      ).toBeNull();
+      expect(isInert(addFeedBackdrop)).toBe(false);
+      expect(addFeedDialog!.getAttribute('aria-modal')).toBe('true');
+      expect(offlineMocks.reconcileCachedFeed).toHaveBeenCalledWith(
+        'user-42',
+        'feed-friend-1',
+        expect.objectContaining({
+          type: 'update',
+          enabled: true,
+          title: 'Friend Blog',
+        }),
+      );
 
       // Second Escape: dismisses Add New Feed and restores focus to its opener
       env.document.dispatchEvent(
