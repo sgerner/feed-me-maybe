@@ -69,6 +69,7 @@
     initialPreviewCandidates = [],
     initialPreviewUrl = '',
     initialBlogrollUrl = '',
+    userScope = 'admin',
     disabled = false,
     onCancel,
     onBusyChange,
@@ -88,6 +89,7 @@
     initialPreviewCandidates?: FeedPreviewCandidate[];
     initialPreviewUrl?: string;
     initialBlogrollUrl?: string;
+    userScope?: string;
     disabled?: boolean;
     onCancel?: () => void;
     onBusyChange?: (busy: boolean) => void;
@@ -210,7 +212,7 @@
   }
 
   const blogrollOpmlImport = createOpmlImportController({
-    getUserScope: () => 'admin',
+    getUserScope: () => userScope,
     isBusy: () => loading || blogrollBusy || opmlPreviewBusy,
     setBusy: (busy) => {
       blogrollBusy = busy;
