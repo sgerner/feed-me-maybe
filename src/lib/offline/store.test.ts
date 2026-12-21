@@ -9327,4 +9327,183 @@ describe('offline article cache', () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it('preserves preserveReadIds in getCachedArticles when unreadOnly is true while still filtering non-allowlisted read, hidden, and unsaved articles', async () => {
+    await activateOfflineUser('reader');
+    await cacheArticles('reader', [
+      {
+        id: 'unread-visible',
+        url: 'https://example.com/unread-visible',
+        title: 'Unread Visible',
+        read: false,
+        saved: true,
+        hidden: false,
+      },
+      {
+        id: 'scroll-read-kept',
+        url: 'https://example.com/scroll-read-kept',
+        title: 'Scroll Read Kept',
+        read: true,
+        saved: true,
+        hidden: false,
+      },
+      {
+        id: 'other-read-dropped',
+        url: 'https://example.com/other-read-dropped',
+        title: 'Other Read Dropped',
+        read: true,
+        saved: true,
+        hidden: false,
+      },
+      {
+        id: 'scroll-read-hidden',
+        url: 'https://example.com/scroll-read-hidden',
+        title: 'Scroll Read Hidden',
+        read: true,
+        saved: true,
+        hidden: true,
+      },
+      {
+        id: 'scroll-read-unsaved',
+        url: 'https://example.com/scroll-read-unsaved',
+        title: 'Scroll Read Unsaved',
+        read: true,
+        saved: false,
+        hidden: false,
+      },
+    ]);
+
+    const visibleUnread = await getCachedArticles('reader', {
+      unreadOnly: true,
+      visibleOnly: true,
+      preserveReadIds: [
+        'scroll-read-kept',
+        'scroll-read-hidden',
+        'scroll-read-unsaved',
+      ],
+    });
+    expect(visibleUnread.map((article) => article.id).sort()).toEqual([
+      'scroll-read-kept',
+      'scroll-read-unsaved',
+      'unread-visible',
+    ]);
+
+    const savedUnread = await getCachedArticles('reader', {
+      savedOnly: true,
+      unreadOnly: true,
+      preserveReadIds: ['scroll-read-kept', 'scroll-read-unsaved'],
+    });
+    expect(savedUnread.map((article) => article.id).sort()).toEqual([
+      'scroll-read-kept',
+      'unread-visible',
+    ]);
+  });
+
+  it('preserves preserveReadIds in reconcileArticlesWithOfflineState when unreadOnly is true while still removing hidden or unsaved items', async () => {
+    await activateOfflineUser('reader');
+    const { enqueueOfflineMutation } = await import('./outbox');
+    const { reconcileArticlesWithOfflineState } = await import('./store');
+
+    const snapshot = [
+      {
+        id: 'unread-card',
+        url: 'https://example.com/unread-card',
+        title: 'Unread Card',
+        read: false,
+        saved: true,
+        hidden: false,
+      },
+      {
+        id: 'scroll-read-card',
+        url: 'https://example.com/scroll-read-card',
+        title: 'Scroll Read Card',
+        read: false,
+        saved: true,
+        hidden: false,
+      },
+      {
+        id: 'other-read-card',
+        url: 'https://example.com/other-read-card',
+        title: 'Other Read Card',
+        read: true,
+        saved: true,
+        hidden: false,
+      },
+      {
+        id: 'scroll-read-then-hidden',
+        url: 'https://example.com/scroll-read-then-hidden',
+        title: 'Scroll Read Then Hidden',
+        read: false,
+        saved: true,
+        hidden: false,
+      },
+      {
+        id: 'scroll-read-then-unsaved',
+        url: 'https://example.com/scroll-read-then-unsaved',
+        title: 'Scroll Read Then Unsaved',
+        read: false,
+        saved: true,
+        hidden: false,
+      },
+    ];
+
+    await cacheArticles('reader', snapshot);
+    await enqueueOfflineMutation('reader', {
+      articleId: 'scroll-read-card',
+      type: 'read',
+    });
+    await enqueueOfflineMutation('reader', {
+      articleId: 'scroll-read-then-hidden',
+      type: 'read',
+    });
+    await enqueueOfflineMutation('reader', {
+      articleId: 'scroll-read-then-hidden',
+      type: 'hide',
+    });
+    await enqueueOfflineMutation('reader', {
+      articleId: 'scroll-read-then-unsaved',
+      type: 'read',
+    });
+    await enqueueOfflineMutation('reader', {
+      articleId: 'scroll-read-then-unsaved',
+      type: 'unsave',
+    });
+
+    const visibleReconciled = await reconcileArticlesWithOfflineState(
+      'reader',
+      snapshot,
+      {
+        unreadOnly: true,
+        visibleOnly: true,
+        preserveReadIds: [
+          'scroll-read-card',
+          'scroll-read-then-hidden',
+          'scroll-read-then-unsaved',
+        ],
+      },
+    );
+    expect(visibleReconciled.map((article) => article.id)).toEqual([
+      'unread-card',
+      'scroll-read-card',
+      'scroll-read-then-unsaved',
+    ]);
+    expect(
+      visibleReconciled.find((article) => article.id === 'scroll-read-card')
+        ?.read,
+    ).toBe(true);
+
+    const savedReconciled = await reconcileArticlesWithOfflineState(
+      'reader',
+      snapshot,
+      {
+        savedOnly: true,
+        unreadOnly: true,
+        preserveReadIds: ['scroll-read-card', 'scroll-read-then-unsaved'],
+      },
+    );
+    expect(savedReconciled.map((article) => article.id)).toEqual([
+      'unread-card',
+      'scroll-read-card',
+    ]);
+  });
 });

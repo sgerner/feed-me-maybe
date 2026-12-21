@@ -3338,6 +3338,14 @@ export async function getCachedArticles(
   const scope = normalizeOfflineScope(userScope);
   const categoryKey = normalizeCategoryKey(options.category);
   const savedOnly = Boolean(options.savedOnly);
+  const preserveReadIdSet =
+    options.preserveReadIds && options.preserveReadIds.length > 0
+      ? new Set(
+          options.preserveReadIds.filter(
+            (id): id is string => typeof id === 'string' && id.length > 0,
+          ),
+        )
+      : null;
   const sort = options.sort ?? (savedOnly ? 'newest' : 'ranked');
   const articles = (await getScopedArticlesWithPendingIntent(scope))
     .filter((article) => {
@@ -3356,7 +3364,13 @@ export async function getCachedArticles(
       ) {
         return false;
       }
-      if (options.unreadOnly && article.read === true) return false;
+      if (
+        options.unreadOnly &&
+        article.read === true &&
+        !preserveReadIdSet?.has(article.id)
+      ) {
+        return false;
+      }
       if (options.inProgressOnly && !isArticleInProgress(article)) return false;
       if (options.feedId && article.feed_id !== options.feedId) return false;
       if (categoryKey) {
@@ -3401,6 +3415,7 @@ export async function reconcileArticlesWithOfflineState<
   options: {
     savedOnly?: boolean;
     unreadOnly?: boolean;
+    preserveReadIds?: readonly string[];
     inProgressOnly?: boolean;
     visibleOnly?: boolean;
     visibility?: OfflineVisibilityFilter;
@@ -3412,6 +3427,14 @@ export async function reconcileArticlesWithOfflineState<
   } = {},
 ): Promise<T[]> {
   const scope = normalizeOfflineScope(userScope);
+  const preserveReadIdSet =
+    options.preserveReadIds && options.preserveReadIds.length > 0
+      ? new Set(
+          options.preserveReadIds.filter(
+            (id): id is string => typeof id === 'string' && id.length > 0,
+          ),
+        )
+      : null;
   const visibilityFilter: OfflineVisibilityFilter | undefined =
     options.visibility ?? (options.visibleOnly ? 'visible' : undefined);
   const { hideOnOpen: defaultHideOnOpen } =
@@ -3485,7 +3508,13 @@ export async function reconcileArticlesWithOfflineState<
       defaultHideOnOpen,
     ) as unknown as T;
     if (options.savedOnly && !resolved.saved) continue;
-    if (options.unreadOnly && Boolean(resolved.read)) continue;
+    if (
+      options.unreadOnly &&
+      Boolean(resolved.read) &&
+      !preserveReadIdSet?.has(resolved.id)
+    ) {
+      continue;
+    }
     if (options.inProgressOnly && !isArticleInProgress(resolved)) continue;
     if (
       visibilityFilter &&
@@ -3515,7 +3544,9 @@ export async function reconcileArticlesWithOfflineState<
       .filter(
         ({ original, isOnlineSaved, resolved }) =>
           resolved.saved === true &&
-          (!options.unreadOnly || !resolved.read) &&
+          (!options.unreadOnly ||
+            !resolved.read ||
+            Boolean(preserveReadIdSet?.has(resolved.id))) &&
           (!options.inProgressOnly || isArticleInProgress(resolved)) &&
           !knownServerSavedIds.has(resolved.id) &&
           !seenIds.has(resolved.id) &&
