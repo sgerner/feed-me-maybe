@@ -828,6 +828,7 @@ export async function submitArticleStateMutation(
     queuedAt: number;
     visibleArticleIds?: string[];
     feedbackArticleIds?: string[];
+    skipFeedback?: boolean;
     anchorResolution?: 'peek' | 'async';
     syncWatermark?: boolean;
   } & (
@@ -842,6 +843,7 @@ export async function submitArticleStateMutation(
     queuedAt,
     visibleArticleIds,
     feedbackArticleIds,
+    skipFeedback,
     anchorResolution,
     syncWatermark,
   } = options;
@@ -862,6 +864,7 @@ export async function submitArticleStateMutation(
       queuedAt,
       ...(visibleArticleIds?.length ? { visibleArticleIds } : {}),
       ...(feedbackArticleIds !== undefined ? { feedbackArticleIds } : {}),
+      ...(skipFeedback === true ? { skipFeedback: true } : {}),
     },
     extractFallbackWatermark: extractLatestChangeCreatedAt,
   });
@@ -1300,6 +1303,10 @@ export function selectPositionalUnreadArticleIds<
     id: string;
     read?: boolean | number | null;
     local_only?: boolean | null;
+    clusterMembers?: ReadonlyArray<{
+      id: string;
+      read?: boolean | number | null;
+    }> | null;
   },
 >(
   articles: ReadonlyArray<T>,
@@ -1313,12 +1320,36 @@ export function selectPositionalUnreadArticleIds<
   const start = direction === 'above' ? 0 : anchorIndex + 1;
   const end = direction === 'above' ? anchorIndex : articles.length;
   const targetIds: string[] = [];
+  const seen = new Set<string>();
   for (let i = start; i < end; i += 1) {
     const item = articles[i];
-    if (!item || item.read || item.local_only || pendingArticleIds?.[item.id]) {
+    if (
+      !item ||
+      item.local_only ||
+      pendingArticleIds?.[item.id] ||
+      seen.has(item.id)
+    ) {
       continue;
     }
-    targetIds.push(item.id);
+    if (!item.read) {
+      seen.add(item.id);
+      targetIds.push(item.id);
+    }
+    if (item.clusterMembers?.length) {
+      for (const member of item.clusterMembers) {
+        if (
+          !member?.id ||
+          member.id === item.id ||
+          member.read ||
+          pendingArticleIds?.[member.id] ||
+          seen.has(member.id)
+        ) {
+          continue;
+        }
+        seen.add(member.id);
+        targetIds.push(member.id);
+      }
+    }
   }
   return targetIds;
 }
@@ -1411,6 +1442,7 @@ export async function executeBatchReadTriage(options: {
         return {
           articleId,
           type: 'read' as const,
+          feedbackArticleIds: [],
           idempotencyKey: intent.idempotencyKey,
           queuedAt: intent.queuedAt,
           ...(blockedStatus !== undefined ? { blockedStatus } : {}),
@@ -1643,6 +1675,7 @@ export async function executeBatchReadTriage(options: {
       scope,
       articleIds: chunk,
       action: 'read',
+      skipFeedback: true,
       idempotencyKey: intent.idempotencyKey,
       queuedAt: intent.queuedAt,
       anchorResolution: 'peek',
