@@ -6481,4 +6481,179 @@ describe('article state foundation', () => {
       'manual_hide',
     );
   });
+
+  it('skips preference feedback, score wipes, queue rows, and undo refresh waves when skipFeedback is true on read batches', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState, undoArticleState } =
+      await import('./article-state');
+    const { getRankingFeedbackRevision } = await import('./ranking-freshness');
+    const { wakePoller } = await import('./poller');
+
+    const db = getDb();
+    const now = Date.now();
+    const processedAt = now - 60_000;
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, author, categories, read, jev_score, jev_processed_at, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+       VALUES (?, 'feed-state', ?, ?, 'Author A', '["systems"]', 0, 0.85, ?, 55, 76, ?, ?, ?)`,
+    ).run(
+      'state-sibling',
+      'https://example.com/state-sibling',
+      'Sibling story',
+      processedAt,
+      now,
+      now,
+      now,
+    );
+    db.prepare(
+      `UPDATE articles
+       SET author = 'Author A',
+           categories = '["systems"]',
+           jev_score = 0.82,
+           jev_processed_at = ?,
+           heuristic_score = 50,
+           combined_score = 74
+       WHERE id IN ('state-a', 'state-b')`,
+    ).run(processedAt);
+
+    vi.mocked(wakePoller).mockClear();
+    const revBefore = getRankingFeedbackRevision();
+
+    const batchOp = applyArticleState({
+      articleIds: ['state-a', 'state-b'],
+      action: 'read',
+      skipFeedback: true,
+    });
+
+    expect(batchOp.changes.every((change) => change.changed)).toBe(true);
+    expect(getRankingFeedbackRevision()).toBe(revBefore);
+    expect(wakePoller).not.toHaveBeenCalled();
+    expect(
+      db.prepare('SELECT COUNT(*) AS c FROM user_interactions').get(),
+    ).toEqual({ c: 0 });
+    expect(
+      db.prepare('SELECT COUNT(*) AS c FROM user_preference_memory').get(),
+    ).toEqual({ c: 0 });
+    expect(
+      db.prepare('SELECT COUNT(*) AS c FROM ranking_refresh_queue').get(),
+    ).toEqual({ c: 0 });
+    expect(
+      db
+        .prepare(
+          'SELECT COUNT(*) AS c FROM article_state_history WHERE operation_id = ?',
+        )
+        .get(batchOp.operationId),
+    ).toEqual({ c: 2 });
+
+    expect(
+      db
+        .prepare(
+          `SELECT id, read, jev_score, combined_score
+           FROM articles
+           WHERE id IN ('state-a', 'state-b', 'state-sibling')
+           ORDER BY id`,
+        )
+        .all(),
+    ).toEqual([
+      { id: 'state-a', read: 1, jev_score: 0.82, combined_score: 74 },
+      { id: 'state-b', read: 1, jev_score: 0.82, combined_score: 74 },
+      { id: 'state-sibling', read: 0, jev_score: 0.85, combined_score: 76 },
+    ]);
+
+    vi.mocked(wakePoller).mockClear();
+    const undone = undoArticleState(batchOp.operationId);
+    expect(undone.restoredArticleIds.sort()).toEqual(['state-a', 'state-b']);
+    expect(undone.conflicts).toEqual([]);
+    expect(getRankingFeedbackRevision()).toBe(revBefore);
+    expect(wakePoller).not.toHaveBeenCalled();
+    expect(
+      db.prepare('SELECT COUNT(*) AS c FROM ranking_refresh_queue').get(),
+    ).toEqual({ c: 0 });
+    expect(
+      db
+        .prepare(
+          `SELECT id, read, jev_score, combined_score
+           FROM articles
+           WHERE id IN ('state-a', 'state-b', 'state-sibling')
+           ORDER BY id`,
+        )
+        .all(),
+    ).toEqual([
+      { id: 'state-a', read: 0, jev_score: 0.82, combined_score: 74 },
+      { id: 'state-b', read: 0, jev_score: 0.82, combined_score: 74 },
+      { id: 'state-sibling', read: 0, jev_score: 0.85, combined_score: 76 },
+    ]);
+  });
+
+  it('validates skipFeedback as boolean on POST /api/article-state and only honors it for read actions', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { POST: postArticleState } =
+      await import('../../routes/api/article-state/+server');
+    const { getRankingFeedbackRevision } = await import('./ranking-freshness');
+
+    const db = getDb();
+    db.prepare(
+      `UPDATE articles
+       SET jev_score = 0.8, heuristic_score = 50, combined_score = 72
+       WHERE id IN ('state-a', 'state-b')`,
+    ).run();
+
+    const makeRequest = (body: Record<string, unknown>) =>
+      new Request('http://localhost/api/article-state', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+
+    const badStringRes = await postArticleState({
+      request: makeRequest({
+        articleIds: ['state-a'],
+        action: 'read',
+        skipFeedback: 'true',
+      }),
+      locals: { sessionId: 'sess-1' },
+    } as never);
+    expect(badStringRes.status).toBe(400);
+    await expect(badStringRes.json()).resolves.toMatchObject({
+      error: 'skipFeedback must be a boolean',
+    });
+
+    const badNumberRes = await postArticleState({
+      request: makeRequest({
+        articleIds: ['state-a'],
+        action: 'hide',
+        skipFeedback: 1,
+      }),
+      locals: { sessionId: 'sess-1' },
+    } as never);
+    expect(badNumberRes.status).toBe(400);
+
+    const revBeforeRead = getRankingFeedbackRevision();
+    const okReadRes = await postArticleState({
+      request: makeRequest({
+        articleIds: ['state-a'],
+        action: 'read',
+        skipFeedback: true,
+      }),
+      locals: { sessionId: 'sess-1' },
+    } as never);
+    expect(okReadRes.status).toBe(200);
+    expect(getRankingFeedbackRevision()).toBe(revBeforeRead);
+    expect(
+      db
+        .prepare('SELECT read, jev_score FROM articles WHERE id = ?')
+        .get('state-a'),
+    ).toEqual({ read: 1, jev_score: 0.8 });
+
+    // Non-read actions ignore skipFeedback: true and still record feedback
+    const okHideRes = await postArticleState({
+      request: makeRequest({
+        articleIds: ['state-b'],
+        action: 'hide',
+        skipFeedback: true,
+      }),
+      locals: { sessionId: 'sess-1' },
+    } as never);
+    expect(okHideRes.status).toBe(200);
+    expect(getRankingFeedbackRevision()).toBe(revBeforeRead + 1);
+  });
 });

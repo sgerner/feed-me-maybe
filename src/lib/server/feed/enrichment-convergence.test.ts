@@ -1197,7 +1197,7 @@ describe(
       );
       const bumpedRev = getRankingFeedbackRevision(db) + 1;
       markArticleForRankingRefresh('guard-saved-read', bumpedRev, now + 100);
-      expect(await flushRankingRefreshQueue(now + 20_000, 8)).toBe(2);
+      expect(await flushRankingRefreshQueue(now + 20_000, 8)).toBe(1);
       const savedAfterFlush = db
         .prepare(
           `SELECT a.heuristic_score, q.heuristic_revision

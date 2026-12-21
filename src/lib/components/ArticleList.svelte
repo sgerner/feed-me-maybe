@@ -123,6 +123,7 @@
     streamAllowsHiddenArticles,
     submitArticleOpenIntent,
   } from '#lib/client/open-article.ts';
+  import { createMutationIntentMetadata } from '#lib/client/mutation-lifecycle.ts';
   import {
     canTriggerSingleKeyShortcut,
     SHORTCUT_SHELL_CONTEXT_KEY,
@@ -264,6 +265,16 @@
     } else {
       expandedClusterIds.add(articleId);
     }
+  }
+
+  function getClusterTargetIds(article: Article): string[] {
+    if (!article.clusterMembers?.length) return [article.id];
+    return Array.from(
+      new Set([
+        article.id,
+        ...article.clusterMembers.map((member) => member.id),
+      ]),
+    );
   }
 
   function getClusterSiblingFeedCount(article: Article): number {
@@ -440,7 +451,15 @@
     let last = -1;
     for (let idx = 0; idx < articles.length; idx += 1) {
       const item = articles[idx];
-      if (!item || item.read || item.local_only || pendingArticleIds[item.id]) {
+      if (
+        !item ||
+        item.local_only ||
+        pendingArticleIds[item.id] ||
+        (item.read &&
+          !item.clusterMembers?.some(
+            (member) => !member.read && !pendingArticleIds[member.id],
+          ))
+      ) {
         continue;
       }
       if (first === -1) first = idx;
@@ -733,6 +752,16 @@
           ...(transition.willAutoHide
             ? { hide_on_open: true, hide_reason: 'hide_on_open' as const }
             : {}),
+          ...(previousArticle.clusterMembers?.length
+            ? {
+                clusterMembers: previousArticle.clusterMembers.map(
+                  (member) => ({
+                    ...member,
+                    read: true,
+                  }),
+                ),
+              }
+            : {}),
         }
       : previousArticle;
     await openCachedArticle?.(toOfflineArticle(nextOpenedArticle), {
@@ -742,12 +771,30 @@
       return;
     }
     try {
-      await enqueueOfflineMutation(offlineScope(), {
-        articleId: previousArticle.id,
-        type: 'open',
-        hideOnOpen,
-        articleSnapshot: toOfflineArticle(previousArticle),
-      });
+      const targetIds = getClusterTargetIds(previousArticle);
+      const intent =
+        targetIds.length > 1
+          ? createMutationIntentMetadata(previousArticle.id)
+          : null;
+      for (const [idx, targetId] of targetIds.entries()) {
+        await enqueueOfflineMutation(offlineScope(), {
+          articleId: targetId,
+          type: 'open',
+          ...(intent
+            ? {
+                idempotencyKey:
+                  idx === 0
+                    ? intent.idempotencyKey
+                    : `${intent.idempotencyKey}:${targetId}`,
+                queuedAt: intent.queuedAt,
+              }
+            : {}),
+          hideOnOpen,
+          ...(idx === 0
+            ? { articleSnapshot: toOfflineArticle(previousArticle) }
+            : {}),
+        });
+      }
       const shouldRemove = matchesArticleFilter
         ? !matchesArticleFilter(nextOpenedArticle)
         : transition.shouldRemove;
@@ -808,6 +855,14 @@
       ...(transition.willAutoHide
         ? { hide_on_open: true, hide_reason: 'hide_on_open' as const }
         : {}),
+      ...(previousArticle.clusterMembers?.length
+        ? {
+            clusterMembers: previousArticle.clusterMembers.map((member) => ({
+              ...member,
+              read: true,
+            })),
+          }
+        : {}),
     };
     const shouldRemove = matchesArticleFilter
       ? !matchesArticleFilter(nextOpenedArticle)
@@ -835,11 +890,16 @@
       return;
     }
 
+    const clusterTargetIds = previousArticle.clusterMembers?.length
+      ? getClusterTargetIds(previousArticle)
+      : undefined;
+
     let outcome: Awaited<ReturnType<typeof submitArticleOpenIntent>>;
     try {
       outcome = await submitArticleOpenIntent({
         scope: offlineScope(),
         article: toOfflineArticle(previousArticle),
+        ...(clusterTargetIds ? { articleIds: clusterTargetIds } : {}),
         hideOnOpen,
         isOnline: !isOffline,
         onSynced: () => {
@@ -2494,6 +2554,7 @@
       article: Article;
       index: number;
       nextArticle: Article;
+      targetedClusterMemberIds: string[];
     }> = [];
     const previousSnapshots = new SvelteMap<string, OfflineArticle>();
     const removedIds = new SvelteSet<string>();
@@ -2501,10 +2562,51 @@
 
     for (let idx = 0; idx < articles.length; idx += 1) {
       const item = articles[idx];
-      if (!item || !targetIdSet.has(item.id)) continue;
-      const nextArticle = applyTriageActionToArticle(item, 'read');
-      previousEntries.push({ article: item, index: idx, nextArticle });
+      if (!item) continue;
+      const representativeTargeted = targetIdSet.has(item.id);
+      const targetedClusterMemberIds: string[] = [];
+      if (item.clusterMembers?.length) {
+        for (const member of item.clusterMembers) {
+          if (member.id !== item.id && targetIdSet.has(member.id)) {
+            targetedClusterMemberIds.push(member.id);
+          }
+        }
+      }
+      if (!representativeTargeted && targetedClusterMemberIds.length === 0) {
+        continue;
+      }
+      const baseNextArticle = representativeTargeted
+        ? applyTriageActionToArticle(item, 'read')
+        : item;
+      const targetedMemberIdSet = new SvelteSet<string>(
+        targetedClusterMemberIds,
+      );
+      const nextArticle: Article =
+        baseNextArticle.clusterMembers?.length && targetedMemberIdSet.size > 0
+          ? {
+              ...baseNextArticle,
+              clusterMembers: baseNextArticle.clusterMembers.map((member) =>
+                targetedMemberIdSet.has(member.id)
+                  ? { ...member, read: true }
+                  : member,
+              ),
+            }
+          : baseNextArticle;
+      previousEntries.push({
+        article: item,
+        index: idx,
+        nextArticle,
+        targetedClusterMemberIds,
+      });
       previousSnapshots.set(item.id, toOfflineArticle(item));
+      for (const member of item.clusterMembers ?? []) {
+        if (targetIdSet.has(member.id)) {
+          previousSnapshots.set(
+            member.id,
+            toOfflineArticle(buildClusterMemberArticle(item, member)),
+          );
+        }
+      }
       const shouldRemove = matchesArticleFilter
         ? !matchesArticleFilter(nextArticle)
         : shouldRemoveArticleFromStream('read', {
@@ -2588,16 +2690,99 @@
       const filterSet = idsToRestore
         ? new SvelteSet<string>(idsToRestore)
         : null;
-      const entriesToRestore = filterSet
-        ? previousEntries.filter((entry) => filterSet.has(entry.article.id))
-        : previousEntries;
+      const entriesToRestore = previousEntries
+        .map((entry) => {
+          const restoreRepresentative =
+            !filterSet || filterSet.has(entry.article.id);
+          const restoredMemberIdSet = new SvelteSet<string>(
+            entry.targetedClusterMemberIds.filter(
+              (id) => !filterSet || filterSet.has(id),
+            ),
+          );
+          if (!restoreRepresentative && restoredMemberIdSet.size === 0) {
+            return null;
+          }
+          return { entry, restoreRepresentative, restoredMemberIdSet };
+        })
+        .filter(
+          (
+            item,
+          ): item is {
+            entry: (typeof previousEntries)[number];
+            restoreRepresentative: boolean;
+            restoredMemberIdSet: SvelteSet<string>;
+          } => item !== null,
+        );
       if (entriesToRestore.length === 0) return;
 
+      const buildRestoredArticle = (
+        entry: (typeof previousEntries)[number],
+        restoreRepresentative: boolean,
+        restoredMemberIdSet: SvelteSet<string>,
+        currentArticle: Article | undefined,
+      ): Article => {
+        const baseArticle = restoreRepresentative
+          ? entry.article
+          : (currentArticle ?? entry.nextArticle);
+        if (!baseArticle.clusterMembers?.length) return baseArticle;
+        const previousMembersById = new SvelteMap<string, ClusterMember>(
+          (entry.article.clusterMembers ?? []).map((member) => [
+            member.id,
+            member,
+          ]),
+        );
+        const currentMembersById = new SvelteMap<string, ClusterMember>(
+          (
+            currentArticle?.clusterMembers ??
+            entry.nextArticle.clusterMembers ??
+            []
+          ).map((member) => [member.id, member]),
+        );
+        return {
+          ...baseArticle,
+          clusterMembers: baseArticle.clusterMembers.map((member) => {
+            if (restoredMemberIdSet.has(member.id)) {
+              const prevMember = previousMembersById.get(member.id);
+              return prevMember
+                ? { ...member, read: prevMember.read }
+                : { ...member, read: false };
+            }
+            const currentMember = currentMembersById.get(member.id);
+            return currentMember
+              ? { ...member, read: currentMember.read }
+              : member;
+          }),
+        };
+      };
+
+      const currentArticlesById = new SvelteMap<string, Article>(
+        articles.map((item: Article) => [item.id, item]),
+      );
       if (options?.updateCache) {
-        void cacheArticles(
-          offlineScope(),
-          entriesToRestore.map((entry) => toOfflineArticle(entry.article)),
-        ).catch(() => undefined);
+        const cacheSnapshots: OfflineArticle[] = [];
+        for (const item of entriesToRestore) {
+          const restoredArticle = buildRestoredArticle(
+            item.entry,
+            item.restoreRepresentative,
+            item.restoredMemberIdSet,
+            currentArticlesById.get(item.entry.article.id),
+          );
+          cacheSnapshots.push(toOfflineArticle(restoredArticle));
+          for (const member of restoredArticle.clusterMembers ?? []) {
+            if (item.restoredMemberIdSet.has(member.id)) {
+              cacheSnapshots.push(
+                toOfflineArticle(
+                  buildClusterMemberArticle(restoredArticle, member),
+                ),
+              );
+            }
+          }
+        }
+        if (cacheSnapshots.length > 0) {
+          void cacheArticles(offlineScope(), cacheSnapshots).catch(
+            () => undefined,
+          );
+        }
       }
       if (liveUpdatesDisposed) return;
 
@@ -2618,17 +2803,28 @@
 
       const next = [...articles];
       const sortedEntries = [...entriesToRestore].sort(
-        (a, b) => a.index - b.index,
+        (a, b) => a.entry.index - b.entry.index,
       );
       let snapshotRestoredCount = 0;
+      let changedArticles = false;
 
-      for (const entry of sortedEntries) {
+      for (const {
+        entry,
+        restoreRepresentative,
+        restoredMemberIdSet,
+      } of sortedEntries) {
         const existingIdx = next.findIndex(
           (item: Article) => item.id === entry.article.id,
         );
         if (existingIdx >= 0) {
-          next[existingIdx] = entry.article;
-        } else {
+          next[existingIdx] = buildRestoredArticle(
+            entry,
+            restoreRepresentative,
+            restoredMemberIdSet,
+            next[existingIdx],
+          );
+          changedArticles = true;
+        } else if (restoreRepresentative || restoredMemberIdSet.size > 0) {
           const maxInsertIdx =
             direction === 'above'
               ? (() => {
@@ -2638,7 +2834,14 @@
                   return anchorIdx >= 0 ? anchorIdx : next.length;
                 })()
               : next.length;
-          next.splice(Math.min(entry.index, maxInsertIdx), 0, entry.article);
+          const restoredArticle = buildRestoredArticle(
+            entry,
+            restoreRepresentative,
+            restoredMemberIdSet,
+            undefined,
+          );
+          next.splice(Math.min(entry.index, maxInsertIdx), 0, restoredArticle);
+          changedArticles = true;
         }
         if (removedIds.has(entry.article.id)) {
           removedIds.delete(entry.article.id);
@@ -2649,6 +2852,8 @@
           }
         }
       }
+
+      if (!changedArticles) return;
 
       if (restoreFocusGuard) {
         skipEffectFocusCapture = true;
@@ -2675,7 +2880,7 @@
         const fallbackFocusId =
           restoredAnchorIdx >= 0
             ? anchorArticleId
-            : sortedEntries[0]?.article.id;
+            : sortedEntries[0]?.entry.article.id;
         if (fallbackFocusId) {
           restoreFocusGuard.restore(
             () => findArticleCardAnchor(fallbackFocusId),
@@ -2693,7 +2898,24 @@
       if (Object.keys(afterByArticleId).length === 0) return;
       articles = articles.map((item: Article) => {
         const after = afterByArticleId[item.id];
-        if (!after) return item;
+        const hasClusterAfter = Boolean(
+          item.clusterMembers?.some((member) => afterByArticleId[member.id]),
+        );
+        if (!after && !hasClusterAfter) return item;
+        const nextClusterMembers = item.clusterMembers?.length
+          ? item.clusterMembers.map((member) => {
+              const memberAfter = afterByArticleId[member.id];
+              return memberAfter
+                ? { ...member, read: memberAfter.read }
+                : member;
+            })
+          : item.clusterMembers;
+        if (!after) {
+          return {
+            ...item,
+            clusterMembers: nextClusterMembers,
+          };
+        }
         return {
           ...item,
           read: after.read,
@@ -2706,6 +2928,7 @@
             : {}),
           ...(after.boosted !== undefined ? { boosted: after.boosted } : {}),
           ...(!after.hidden ? { hide_on_open: false, hide_reason: null } : {}),
+          ...(nextClusterMembers ? { clusterMembers: nextClusterMembers } : {}),
         };
       });
     };
@@ -3361,9 +3584,15 @@
         hydratedFromOfflineShelf = cached.length > 0;
         return cached.length > 0;
       }
-      const seen = new SvelteSet(
-        articles.map((article: Article) => article.id),
-      );
+      const seen = new SvelteSet<string>();
+      for (const article of articles) {
+        seen.add(article.id);
+        if (article.clusterMembers?.length) {
+          for (const member of article.clusterMembers) {
+            seen.add(member.id);
+          }
+        }
+      }
       const matching = cached.filter((article) => {
         if (seen.has(article.id)) return false;
         const effectiveArticle =

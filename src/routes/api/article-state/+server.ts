@@ -93,6 +93,13 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     }
     const feedbackArticleIds = body.feedbackArticleIds;
     const hideOnOpen = body.hideOnOpen;
+    if (
+      body.skipFeedback !== undefined &&
+      typeof body.skipFeedback !== 'boolean'
+    ) {
+      throw new ArticleStateError('skipFeedback must be a boolean', 400);
+    }
+    const skipFeedback = body.skipFeedback;
     const db = getDb();
     const stateAnchorPresent = verifyClientStateAnchor(clientAnchor, db);
     const preSnapshot = captureStateSnapshot(db);
@@ -104,6 +111,9 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       idempotencyKey: typeof key === 'string' ? key : undefined,
       queuedAt,
       ...(action === 'open' && hideOnOpen !== undefined ? { hideOnOpen } : {}),
+      ...(action === 'read' && skipFeedback !== undefined
+        ? { skipFeedback }
+        : {}),
     });
     const postSnapshot = captureStateSnapshot(db);
     return Response.json({

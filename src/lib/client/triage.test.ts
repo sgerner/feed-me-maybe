@@ -2259,6 +2259,64 @@ describe('positional unread selection and executeBatchReadTriage', () => {
     ).toEqual([]);
   });
 
+  it('includes unread clusterMembers of read representatives in positional selection', () => {
+    const articles = [
+      {
+        id: 'lead-1',
+        read: false,
+        local_only: false,
+        clusterMembers: [
+          { id: 'sib-1a', read: false },
+          { id: 'sib-1b', read: true },
+          { id: 'sib-1c', read: false },
+          { id: 'lead-1', read: false },
+          { id: 'sib-1a', read: false },
+        ],
+      },
+      {
+        id: 'lead-read',
+        read: true,
+        local_only: false,
+        clusterMembers: [{ id: 'sib-read-lead', read: false }],
+      },
+      {
+        id: 'lead-local',
+        read: false,
+        local_only: true,
+        clusterMembers: [{ id: 'sib-local-lead', read: false }],
+      },
+      {
+        id: 'lead-pending',
+        read: false,
+        local_only: false,
+        clusterMembers: [{ id: 'sib-pending-lead', read: false }],
+      },
+      { id: 'anchor', read: false, local_only: false },
+      {
+        id: 'lead-below',
+        read: false,
+        local_only: false,
+        clusterMembers: [
+          { id: 'sib-below-1', read: false },
+          { id: 'sib-below-2', read: false },
+        ],
+      },
+    ];
+
+    expect(
+      selectPositionalUnreadArticleIds(articles, 'anchor', 'above', {
+        'sib-1c': true,
+        'lead-pending': true,
+      }),
+    ).toEqual(['lead-1', 'sib-1a', 'sib-read-lead']);
+
+    expect(
+      selectPositionalUnreadArticleIds(articles, 'anchor', 'below', {
+        'sib-below-2': true,
+      }),
+    ).toEqual(['lead-below', 'sib-below-1']);
+  });
+
   it('deduplicates and chunks articleIds at the 500-article server limit', () => {
     const ids = Array.from({ length: 501 }, (_, idx) => `art-${idx + 1}`);
     const chunks = chunkArticleIds([...ids, 'art-1', '  ']);
@@ -2325,6 +2383,7 @@ describe('positional unread selection and executeBatchReadTriage', () => {
     expect(JSON.parse(String(init.body))).toMatchObject({
       articleIds: ['a-1', 'a-2'],
       action: 'read',
+      skipFeedback: true,
     });
 
     expect(mocks.addToast).toHaveBeenCalledWith(
@@ -2377,6 +2436,8 @@ describe('positional unread selection and executeBatchReadTriage', () => {
         call[1] as { articleId: string; type: string; idempotencyKey?: string },
     );
     expect(mocks.enqueueOfflineMutation.mock.calls[0]?.[0]).toBe('user-1');
+    for (const item of queuedItems)
+      expect(item).toMatchObject({ feedbackArticleIds: [] });
     expect(queuedItems.map((m) => m.articleId)).toEqual(['a-1', 'a-2', 'a-3']);
     expect(queuedItems.every((m) => m.type === 'read')).toBe(true);
     expect(new Set(queuedItems.map((m) => m.idempotencyKey)).size).toBe(3);
@@ -2396,6 +2457,8 @@ describe('positional unread selection and executeBatchReadTriage', () => {
     const transientItems = mocks.enqueueOfflineMutation.mock.calls.map(
       (call) => call[1] as { articleId: string; type: string },
     );
+    for (const item of transientItems)
+      expect(item).toMatchObject({ feedbackArticleIds: [] });
     expect(transientItems.map((m) => m.articleId)).toEqual(['a-4', 'a-5']);
   });
 
