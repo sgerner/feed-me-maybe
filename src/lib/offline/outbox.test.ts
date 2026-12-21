@@ -5043,4 +5043,127 @@ describe('offline mutation outbox', () => {
       (await getOfflineMutations('test-user')).map((m) => m.articleId),
     ).toEqual(['budget-3']);
   });
+
+  it('replays clustered offline mutations with feedbackArticleIds: [] on duplicates so only the primary article records preference feedback', async () => {
+    const { createTestDb } = await import('#lib/server/db/test-db.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { POST: postInteraction } =
+      await import('../../routes/api/interactions/+server');
+
+    const testDb = createTestDb('outbox-cluster-feedback-');
+    try {
+      const db = getDb();
+      const now = 1_700_000_000_000;
+
+      for (let i = 1; i <= 3; i += 1) {
+        db.prepare(
+          `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+           VALUES (?, ?, ?, 1, ?, ?)`,
+        ).run(
+          `off-feed-${i}`,
+          `https://off-feed-${i}.example/rss`,
+          `Offline Feed ${i}`,
+          now,
+          now,
+        );
+        db.prepare(
+          `INSERT INTO articles (
+             id, feed_id, guid, url, title, content, summary, categories,
+             published_at, fetched_at, heuristic_score, jev_score, combined_score,
+             read, saved, hidden, thumbs_up, thumbs_down, rejected, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, '', '', '[]', ?, ?, 50, 0.8, 0.78, 0, 0, 0, 0, 0, 0, ?, ?)`,
+        ).run(
+          `off-cl-${i}`,
+          `off-feed-${i}`,
+          `guid-off-cl-${i}`,
+          `https://off-feed-${i}.example/story`,
+          'Offline Cluster Story',
+          now,
+          now,
+          now,
+          now,
+        );
+        db.prepare(
+          `INSERT INTO article_ai_metadata (
+             id, article_id, summary, topics, entities, analysis_status, processed_at, created_at
+           ) VALUES (?, ?, '', '["AI Hardware"]', '["Acme Chips"]', 'ready', ?, ?)`,
+        ).run(`meta-off-cl-${i}`, `off-cl-${i}`, now, now);
+      }
+
+      await enqueueOfflineMutations('test-user', [
+        {
+          articleId: 'off-cl-1',
+          type: 'thumbs_down',
+          idempotencyKey: 'off-cl-key',
+          queuedAt: now + 10,
+        },
+        {
+          articleId: 'off-cl-2',
+          type: 'thumbs_down',
+          idempotencyKey: 'off-cl-key:off-cl-2',
+          queuedAt: now + 10,
+          feedbackArticleIds: [],
+        },
+        {
+          articleId: 'off-cl-3',
+          type: 'thumbs_down',
+          idempotencyKey: 'off-cl-key:off-cl-3',
+          queuedAt: now + 10,
+          feedbackArticleIds: [],
+        },
+      ]);
+
+      const queued = await getOfflineMutations('test-user');
+      expect(queued[0]?.feedbackArticleIds).toBeUndefined();
+      expect(queued[1]?.feedbackArticleIds).toEqual([]);
+      expect(queued[2]?.feedbackArticleIds).toEqual([]);
+
+      const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
+        expect(String(input)).toBe('/api/interactions');
+        return postInteraction({
+          request: new Request('http://localhost/api/interactions', init),
+          locals: { sessionId: 'sess-offline' },
+        } as never);
+      });
+
+      const replay = await replayOfflineMutations('test-user', {
+        fetchImpl,
+        now: now + 5_000,
+      });
+      expect(replay).toMatchObject({ state: 'idle', synced: 3, remaining: 0 });
+
+      const states = db
+        .prepare(
+          `SELECT id, rejected, hidden FROM articles
+           WHERE id IN ('off-cl-1', 'off-cl-2', 'off-cl-3')
+           ORDER BY id ASC`,
+        )
+        .all() as Array<{ id: string; rejected: number; hidden: number }>;
+      expect(states).toEqual([
+        { id: 'off-cl-1', rejected: 1, hidden: 1 },
+        { id: 'off-cl-2', rejected: 1, hidden: 1 },
+        { id: 'off-cl-3', rejected: 1, hidden: 1 },
+      ]);
+
+      const interactions = db
+        .prepare(
+          `SELECT article_id, interaction_type FROM user_interactions
+           WHERE article_id IN ('off-cl-1', 'off-cl-2', 'off-cl-3')`,
+        )
+        .all() as Array<{ article_id: string; interaction_type: string }>;
+      expect(interactions).toEqual([
+        { article_id: 'off-cl-1', interaction_type: 'thumbs_down' },
+      ]);
+
+      const pref = db
+        .prepare(
+          `SELECT evidence_count FROM user_preference_memory
+           WHERE label = 'topic:ai_hardware'`,
+        )
+        .get() as { evidence_count: number };
+      expect(pref.evidence_count).toBe(1);
+    } finally {
+      testDb.cleanup();
+    }
+  });
 });

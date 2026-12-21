@@ -6216,4 +6216,269 @@ describe('article state foundation', () => {
     expect(getRankingFeedbackRevision()).toBe(revBeforeUnreadUndo + 1);
     expect(wakePoller).toHaveBeenCalledTimes(1);
   });
+
+  it('scopes clustered reject, hide, read, and undo feedback to feedbackArticleIds and validates input', async () => {
+    const { POST: postArticleState } =
+      await import('../../routes/api/article-state/+server');
+    const { applyArticleState, undoArticleState } =
+      await import('./article-state');
+    const { getArticleHideReasonsMap } = await import('./preferences');
+    const { getRankingFeedbackRevision } = await import('./ranking-freshness');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    // Seed 4 feeds with 1 clustered copy each + 1 unrelated unread article sharing topic/entity
+    const feedIds = ['c-feed-1', 'c-feed-2', 'c-feed-3', 'c-feed-4'];
+    const insertFeed = db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES (?, ?, ?, 1, ?, ?)`,
+    );
+    const insertArticle = db.prepare(
+      `INSERT INTO articles (
+         id, feed_id, guid, url, title, content, summary, categories,
+         published_at, fetched_at, heuristic_score, jev_score, combined_score,
+         read, saved, hidden, thumbs_up, thumbs_down, rejected, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, '', '', '[]', ?, ?, 50, 0.75, 0.72, 0, 0, 0, 0, 0, 0, ?, ?)`,
+    );
+    const insertAiMeta = db.prepare(
+      `INSERT INTO article_ai_metadata (
+         id, article_id, summary, topics, entities, analysis_status, processed_at, created_at
+       ) VALUES (?, ?, '', ?, ?, 'ready', ?, ?)`,
+    );
+    for (let i = 0; i < feedIds.length; i += 1) {
+      const fId = feedIds[i];
+      insertFeed.run(
+        fId,
+        `https://${fId}.example/rss`,
+        `Cluster Feed ${i + 1}`,
+        now,
+        now,
+      );
+      insertArticle.run(
+        `cluster-${i + 1}`,
+        fId,
+        `guid-cluster-${i + 1}`,
+        `https://${fId}.example/story`,
+        'Chip Launch Story',
+        now,
+        now,
+        now,
+        now,
+      );
+      insertAiMeta.run(
+        `meta-cluster-${i + 1}`,
+        `cluster-${i + 1}`,
+        '["AI Hardware"]',
+        '["Acme Chips"]',
+        now,
+        now,
+      );
+    }
+    insertArticle.run(
+      'related-unread',
+      'c-feed-2',
+      'guid-related-unread',
+      'https://c-feed-2.example/related',
+      'Related AI Hardware Analysis',
+      now,
+      now,
+      now,
+      now,
+    );
+    insertAiMeta.run(
+      'meta-related-unread',
+      'related-unread',
+      '["AI Hardware"]',
+      '["Acme Chips"]',
+      now,
+      now,
+    );
+
+    const clusterIds = ['cluster-1', 'cluster-2', 'cluster-3', 'cluster-4'];
+
+    // Validation: non-array or non-string feedbackArticleIds returns 400
+    const badRes1 = await postArticleState({
+      request: new Request('http://localhost/api/article-state', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          articleIds: clusterIds,
+          action: 'hide',
+          feedbackArticleIds: 'cluster-1',
+        }),
+      }),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(badRes1.status).toBe(400);
+
+    const badRes2 = await postArticleState({
+      request: new Request('http://localhost/api/article-state', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          articleIds: clusterIds,
+          action: 'hide',
+          feedbackArticleIds: ['cluster-1', 42],
+        }),
+      }),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(badRes2.status).toBe(400);
+
+    // 1. Clustered reject via POST /api/article-state with feedbackArticleIds: ['cluster-1']
+    const rejectRes = await postArticleState({
+      request: new Request('http://localhost/api/article-state', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          articleIds: clusterIds,
+          action: 'reject',
+          feedbackArticleIds: ['cluster-1'],
+        }),
+      }),
+      locals: { sessionId: 'sess' },
+    } as never);
+    expect(rejectRes.status).toBe(200);
+    const rejectJson = (await rejectRes.json()) as {
+      operationId: string;
+      changes: Array<{ articleId: string; changed: boolean }>;
+    };
+    expect(rejectJson.changes.map((c) => c.articleId)).toEqual(clusterIds);
+
+    // All 4 articles are rejected and hidden in one operationId
+    const rejectedRows = db
+      .prepare(
+        `SELECT id, rejected, thumbs_down, hidden FROM articles
+         WHERE id IN ('cluster-1', 'cluster-2', 'cluster-3', 'cluster-4')
+         ORDER BY id ASC`,
+      )
+      .all() as Array<{
+      id: string;
+      rejected: number;
+      thumbs_down: number;
+      hidden: number;
+    }>;
+    expect(rejectedRows).toEqual(
+      clusterIds.map((id) => ({ id, rejected: 1, thumbs_down: 1, hidden: 1 })),
+    );
+
+    // Exactly 1 user_interactions row (for primary article only)
+    const rejectInteractions = db
+      .prepare(
+        `SELECT article_id, interaction_type FROM user_interactions
+         WHERE json_extract(metadata, '$.operation_id') = ?`,
+      )
+      .all(rejectJson.operationId) as Array<{
+      article_id: string;
+      interaction_type: string;
+    }>;
+    expect(rejectInteractions).toEqual([
+      { article_id: 'cluster-1', interaction_type: 'thumbs_down' },
+    ]);
+
+    // Evidence count is 1 (not 4), and related unread article is NOT auto-hidden
+    const topicPrefAfterReject = db
+      .prepare(
+        `SELECT evidence_count, raw_mass FROM user_preference_memory
+         WHERE label = 'topic:ai_hardware'`,
+      )
+      .get() as { evidence_count: number; raw_mass: number };
+    expect(topicPrefAfterReject.evidence_count).toBe(1);
+    const relatedAfterReject = db
+      .prepare('SELECT hidden FROM articles WHERE id = ?')
+      .get('related-unread') as { hidden: number };
+    expect(relatedAfterReject.hidden).toBe(0);
+
+    // Propagated rejected copies still resolve as 'rejected'
+    const rejectReasons = getArticleHideReasonsMap(clusterIds);
+    for (const id of clusterIds) {
+      expect(rejectReasons.get(id)).toBe('rejected');
+    }
+
+    // Undo restores all 4 articles and reverses the single primary preference delta
+    const undoReject = undoArticleState(rejectJson.operationId);
+    expect(undoReject.restoredArticleIds.sort()).toEqual(
+      [...clusterIds].sort(),
+    );
+    const topicPrefAfterUndo = db
+      .prepare(
+        `SELECT evidence_count, raw_mass FROM user_preference_memory
+         WHERE label = 'topic:ai_hardware'`,
+      )
+      .get() as { evidence_count: number; raw_mass: number } | undefined;
+    expect(topicPrefAfterUndo?.evidence_count ?? 0).toBe(0);
+
+    // 2. Clustered hide applies 1x negative raw_mass (0.06 vs 0.24) and resolves manual_hide for all 4
+    const hideOp = applyArticleState({
+      articleIds: clusterIds,
+      action: 'hide',
+      feedbackArticleIds: ['cluster-1'],
+    });
+    const hideInteractions = db
+      .prepare(
+        `SELECT article_id, interaction_type FROM user_interactions
+         WHERE json_extract(metadata, '$.operation_id') = ?`,
+      )
+      .all(hideOp.operationId) as Array<{
+      article_id: string;
+      interaction_type: string;
+    }>;
+    expect(hideInteractions).toEqual([
+      { article_id: 'cluster-1', interaction_type: 'hide' },
+    ]);
+    const topicPrefAfterHide = db
+      .prepare(
+        `SELECT evidence_count, raw_mass FROM user_preference_memory
+         WHERE label = 'topic:ai_hardware'`,
+      )
+      .get() as { evidence_count: number; raw_mass: number };
+    expect(topicPrefAfterHide.evidence_count).toBe(1);
+    expect(topicPrefAfterHide.raw_mass).toBeCloseTo(0.06, 5);
+    const hideReasons = getArticleHideReasonsMap(clusterIds);
+    for (const id of clusterIds) {
+      expect(hideReasons.get(id)).toBe('manual_hide');
+    }
+    undoArticleState(hideOp.operationId);
+
+    // 3. Clustered read marks all 4 read and records positive feedback once for primary
+    const readOp = applyArticleState({
+      articleIds: clusterIds,
+      action: 'read',
+      feedbackArticleIds: ['cluster-1'],
+    });
+    const readInteractions = db
+      .prepare(
+        `SELECT article_id, interaction_type FROM user_interactions
+         WHERE json_extract(metadata, '$.operation_id') = ?`,
+      )
+      .all(readOp.operationId) as Array<{
+      article_id: string;
+      interaction_type: string;
+    }>;
+    expect(readInteractions).toEqual([
+      { article_id: 'cluster-1', interaction_type: 'read' },
+    ]);
+    undoArticleState(readOp.operationId);
+
+    // 4. Empty feedbackArticleIds skips refreshRankingAfterFeedback while mutating state & history atomically
+    const revBeforeEmpty = getRankingFeedbackRevision();
+    const emptyFeedbackOp = applyArticleState({
+      articleIds: ['cluster-2'],
+      action: 'hide',
+      feedbackArticleIds: [],
+    });
+    expect(emptyFeedbackOp.changes[0]?.after.hidden).toBe(true);
+    expect(getRankingFeedbackRevision()).toBe(revBeforeEmpty);
+    const emptyInteractions = db
+      .prepare(
+        `SELECT article_id FROM user_interactions
+         WHERE json_extract(metadata, '$.operation_id') = ?`,
+      )
+      .all(emptyFeedbackOp.operationId);
+    expect(emptyInteractions).toEqual([]);
+    expect(getArticleHideReasonsMap(['cluster-2']).get('cluster-2')).toBe(
+      'manual_hide',
+    );
+  });
 });

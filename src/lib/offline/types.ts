@@ -265,6 +265,7 @@ export interface OfflineMutation {
   checkpoint?: OfflineReadingCheckpoint;
   hideOnOpen?: boolean;
   visibleArticleIds?: string[];
+  feedbackArticleIds?: string[];
   clearedRejection?: boolean;
   cancelledOpen?: boolean;
   dedupeKey: string;

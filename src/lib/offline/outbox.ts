@@ -129,6 +129,7 @@ function rewriteMutationType(
   };
   delete rewritten.hideOnOpen;
   delete rewritten.visibleArticleIds;
+  delete rewritten.feedbackArticleIds;
   delete rewritten.clearedRejection;
   delete rewritten.cancelledOpen;
   return rewritten;
@@ -842,6 +843,20 @@ function normalizeVisibleArticleIds(value: string[] | undefined): string[] {
   return ids;
 }
 
+function normalizeFeedbackArticleIds(value?: string[]): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  for (const candidate of value) {
+    if (typeof candidate !== 'string') continue;
+    const articleId = candidate.trim();
+    if (!articleId || articleId.length > 200 || seen.has(articleId)) continue;
+    seen.add(articleId);
+    ids.push(articleId);
+  }
+  return ids;
+}
+
 function buildMutation(
   scope: string,
   articleId: string,
@@ -856,6 +871,7 @@ function buildMutation(
     lastError?: string;
     clearedRejection?: boolean;
     checkpoint?: OfflineReadingCheckpoint;
+    feedbackArticleIds?: string[];
   } = {},
 ): OfflineMutation {
   const {
@@ -865,6 +881,7 @@ function buildMutation(
     lastError,
     clearedRejection,
     checkpoint,
+    feedbackArticleIds,
   } = options;
   const normalizedKey =
     typeof idempotencyKey === 'string' &&
@@ -887,6 +904,7 @@ function buildMutation(
       ? { clearedRejection: true }
       : {}),
     ...(visibleArticleIds?.length ? { visibleArticleIds } : {}),
+    ...(feedbackArticleIds !== undefined ? { feedbackArticleIds } : {}),
     dedupeKey: mutationDedupeKey(articleId, type),
     sequence,
     queuedAt,
@@ -995,6 +1013,9 @@ export function buildInteractionRequest(
       ...(mutation.visibleArticleIds?.length
         ? { visibleArticleIds: mutation.visibleArticleIds }
         : {}),
+      ...(Array.isArray(mutation.feedbackArticleIds)
+        ? { feedbackArticleIds: mutation.feedbackArticleIds }
+        : {}),
     }),
   };
 }
@@ -1006,6 +1027,7 @@ export interface OfflineMutationInput {
   idempotencyKey?: string;
   queuedAt?: number;
   visibleArticleIds?: string[];
+  feedbackArticleIds?: string[];
   hideOnOpen?: boolean;
   articleSnapshot?: OfflineArticle;
   blockedStatus?: number;
@@ -1042,6 +1064,9 @@ export async function enqueueOfflineMutations(
         idempotencyKey: input.idempotencyKey,
         queuedAt: input.queuedAt,
         visibleArticleIds: normalizeVisibleArticleIds(input.visibleArticleIds),
+        feedbackArticleIds: normalizeFeedbackArticleIds(
+          input.feedbackArticleIds,
+        ),
         hideOnOpen: effectiveHideOnOpen,
         articleSnapshot: input.articleSnapshot,
         blockedStatus: input.blockedStatus,
@@ -1065,6 +1090,7 @@ export async function enqueueOfflineMutations(
             blockedStatus: item.blockedStatus,
             lastError: item.lastError,
             checkpoint: item.checkpoint,
+            feedbackArticleIds: item.feedbackArticleIds,
           },
         ),
       );
@@ -1185,6 +1211,7 @@ export async function enqueueOfflineMutations(
                   lastError: item.lastError,
                   clearedRejection,
                   checkpoint: item.checkpoint,
+                  feedbackArticleIds: item.feedbackArticleIds,
                 },
               ),
             );
