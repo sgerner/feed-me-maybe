@@ -101,7 +101,12 @@
   } from '#lib/components/FeedSubscriptionForm.svelte';
   import KeyboardShortcuts from '#lib/components/KeyboardShortcuts.svelte';
   import ModalHeader from '#lib/components/ModalHeader.svelte';
+  import OpmlImportPreviewModal from '#lib/components/OpmlImportPreviewModal.svelte';
   import QuickJumpModal from '#lib/components/QuickJumpModal.svelte';
+  import {
+    createOpmlImportController,
+    type OpmlImportPreviewState,
+  } from '#lib/client/opml-import.ts';
   import type { QuickJumpCommandInput } from '#lib/utils/quick-jump.ts';
   import SpinnerButton from '#lib/components/SpinnerButton.svelte';
   import ToggleButton from '#lib/components/ToggleButton.svelte';
@@ -260,7 +265,11 @@
   let showAddFeedModal = $state(false);
   let addFeedInitialUrl = $state('');
   let addFeedBusy = $state(false);
+  let addFeedBlogrollBusy = $state(false);
   let addFeedBlogrollPreviewOpen = $state(false);
+  let addFeedBlogrollOpmlPreview = $state<OpmlImportPreviewState | null>(null);
+  let addFeedBlogrollOpmlPreviewBusy = $state(false);
+  let addFeedBlogrollTriggerEl: HTMLElement | null = null;
   let addFeedDialogEl = $state<HTMLDivElement | null>(null);
   let addFeedPreviouslyFocused: HTMLElement | null = null;
   let suppressAddFeedCleanupFocus = false;
@@ -319,6 +328,68 @@
     ),
   );
   const userId = $derived(String(data.userId || 'admin'));
+  const addFeedModalBusy = $derived(
+    addFeedBusy ||
+      addFeedBlogrollBusy ||
+      addFeedBlogrollOpmlPreviewBusy ||
+      addFeedBlogrollPreviewOpen,
+  );
+
+  function resetAddFeedBlogrollPreview() {
+    addFeedBlogrollOpmlPreview = null;
+    addFeedBlogrollOpmlPreviewBusy = false;
+    addFeedBlogrollBusy = false;
+    addFeedBlogrollPreviewOpen = false;
+    addFeedBlogrollTriggerEl = null;
+  }
+
+  const addFeedBlogrollOpmlImport = createOpmlImportController({
+    getUserScope: () => userId,
+    isBusy: () =>
+      addFeedBusy || addFeedBlogrollBusy || addFeedBlogrollOpmlPreviewBusy,
+    setBusy: (busy) => {
+      addFeedBlogrollBusy = busy;
+    },
+    setResult: () => {},
+    setError: () => {},
+    setErrorsOpen: () => {},
+    getErrorsDetailsEl: () => null,
+    getRemoteUrl: () => '',
+    setRemoteUrl: () => {},
+    getFileTriggerEl: () => addFeedBlogrollTriggerEl,
+    getRemoteInputEl: () => addFeedBlogrollTriggerEl,
+    getRemoteSubmitEl: () => addFeedBlogrollTriggerEl,
+    setPreview: (state) => {
+      if (state !== null && (!showAddFeedModal || !showAppShell)) {
+        addFeedBlogrollOpmlPreview = null;
+        addFeedBlogrollPreviewOpen = false;
+        return;
+      }
+      addFeedBlogrollOpmlPreview = state;
+      addFeedBlogrollPreviewOpen = state !== null;
+    },
+    setPreviewBusy: (busy) => {
+      addFeedBlogrollOpmlPreviewBusy = busy;
+    },
+    fallbackFocus: [
+      () => addFeedBlogrollTriggerEl,
+      () => addFeedDialogEl,
+      () => mainContentEl,
+    ],
+    refresh: async () => {
+      await refreshAll();
+    },
+  });
+
+  async function handleInspectAddFeedBlogroll(
+    blogrollUrl: string,
+    trigger?: HTMLElement | null,
+  ) {
+    addFeedBlogrollTriggerEl = trigger ?? null;
+    await addFeedBlogrollOpmlImport.previewRemoteUrl(blogrollUrl, {
+      trigger: () => trigger ?? addFeedBlogrollTriggerEl ?? addFeedDialogEl,
+    });
+  }
   let cachedLayoutSummary = $state<CachedLayoutFeedSummary | null>(null);
   let cachedPinnedSearches = $state<NonNullable<typeof data.pinnedSearches>>(
     [],
@@ -1700,6 +1771,7 @@
     pendingQuickJumpFocus = false;
     if (!keepSubscribeHandoffModal) {
       addFeedBusy = false;
+      resetAddFeedBlogrollPreview();
       showAddFeedModal = false;
     }
     showShortcuts = false;
@@ -2515,6 +2587,7 @@
   }) {
     suppressAddFeedCleanupFocus = false;
     addFeedBusy = false;
+    resetAddFeedBlogrollPreview();
     addFeedInitialUrl =
       typeof options?.initialUrl === 'string' ? options.initialUrl.trim() : '';
     addFeedPreviouslyFocused =
@@ -3250,7 +3323,7 @@
       suppressAddFeedCleanupFocus = false;
       addFeedPreviouslyFocused = null;
       addFeedBusy = false;
-      addFeedBlogrollPreviewOpen = false;
+      resetAddFeedBlogrollPreview();
       addFeedInitialUrl = '';
       if (!suppressRestore) {
         focusFirstAvailable([opener, () => mainContentEl], {
@@ -3268,7 +3341,7 @@
       initialFocus: false,
       restoreFocus: false,
       onEscape: () => {
-        if (!addFeedBusy) {
+        if (!addFeedModalBusy) {
           showAddFeedModal = false;
         }
       },
@@ -3554,6 +3627,7 @@
       shortcutDispatcher.reset();
       showAddFeedModal = false;
       addFeedBusy = false;
+      resetAddFeedBlogrollPreview();
       showQuickJump = false;
       showShortcuts = false;
       sidebarOpen = false;
@@ -6000,10 +6074,10 @@
     {#if showAddFeedModal}
       <div
         class="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 p-4 backdrop-blur-md"
-        inert={!showAddFeedModal}
+        inert={!showAddFeedModal || addFeedBlogrollPreviewOpen}
         transition:fade={{ duration: 200 }}
         onclick={(event) => {
-          if (event.target === event.currentTarget && !addFeedBusy) {
+          if (event.target === event.currentTarget && !addFeedModalBusy) {
             showAddFeedModal = false;
           }
         }}
@@ -6014,17 +6088,19 @@
           class="glass-card max-h-[90dvh] w-full max-w-md overflow-y-auto p-6 shadow-2xl"
           transition:fly={{ y: 20, duration: 300 }}
           role="dialog"
-          aria-modal={showAddFeedModal ? 'true' : undefined}
+          aria-modal={showAddFeedModal && !addFeedBlogrollPreviewOpen
+            ? 'true'
+            : undefined}
           aria-labelledby="add-feed-title"
-          aria-busy={addFeedBusy}
+          aria-busy={addFeedModalBusy}
           tabindex="-1"
         >
           <ModalHeader
             id="add-feed-title"
             title="Add New Feed"
-            closeDisabled={addFeedBusy}
+            closeDisabled={addFeedModalBusy}
             onClose={() => {
-              if (!addFeedBusy) showAddFeedModal = false;
+              if (!addFeedModalBusy) showAddFeedModal = false;
             }}
           />
 
@@ -6037,20 +6113,36 @@
             submittingLabel="Adding..."
             allowAddAnother={true}
             initialPreviewUrl={addFeedInitialUrl}
+            userScope={userId}
+            disabled={addFeedBlogrollBusy || addFeedBlogrollOpmlPreviewBusy}
             onBusyChange={(busy) => {
               addFeedBusy = busy;
             }}
             onBlogrollPreviewOpenChange={(open) => {
               addFeedBlogrollPreviewOpen = open;
             }}
+            onInspectBlogroll={handleInspectAddFeedBlogroll}
             onCancel={() => {
-              if (!addFeedBusy) showAddFeedModal = false;
+              if (!addFeedModalBusy) showAddFeedModal = false;
             }}
             onSuccess={handleFeedSubscribed}
           />
         </div>
       </div>
     {/if}
+
+    <OpmlImportPreviewModal
+      open={showAddFeedModal && addFeedBlogrollOpmlPreview !== null}
+      preview={addFeedBlogrollOpmlPreview?.preview ?? null}
+      busy={addFeedBlogrollOpmlPreviewBusy}
+      sourceLabel={addFeedBlogrollOpmlPreview?.sourceLabel ?? ''}
+      onConfirm={async (selectedFeedUrls) => {
+        await addFeedBlogrollOpmlPreview?.confirm(selectedFeedUrls);
+      }}
+      onCancel={() => {
+        addFeedBlogrollOpmlPreview?.cancel();
+      }}
+    />
 
     {#if !isArticleView}
       <PWABanner

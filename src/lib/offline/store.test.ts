@@ -7000,6 +7000,153 @@ describe('offline article cache', () => {
     ).toBeUndefined();
   });
 
+  it('preserves, hydrates, and sanitizes filter_rule metadata for filter_rule rows and clears it when hide_reason changes', async () => {
+    const findCached = async (id: string) =>
+      (await getCachedArticles('reader')).find((item) => item.id === id);
+
+    // Initial snapshot-cached row without filter_rule metadata, plus invalid/non-filter_rule rows
+    await cacheArticles('reader', [
+      {
+        id: 'filter-hidden-1',
+        url: 'https://example.com/filter-hidden-1',
+        title: 'Filter Hidden Story',
+        hidden: true,
+        hide_reason: 'filter_rule',
+      },
+      {
+        id: 'filter-hidden-invalid',
+        url: 'https://example.com/filter-hidden-invalid',
+        title: 'Filter Hidden Empty Match',
+        hidden: true,
+        hide_reason: 'filter_rule',
+        filter_rule_match: '   ',
+        filter_rule_type: 'block',
+        filter_rule_scope: 'global',
+      },
+      {
+        id: 'manual-hidden-filter',
+        url: 'https://example.com/manual-hidden-filter',
+        title: 'Manual Hidden With Stale Rule',
+        hidden: true,
+        hide_reason: 'manual_hide',
+        filter_rule_match: 'stale-rule',
+        filter_rule_type: 'block',
+        filter_rule_scope: 'feed',
+      },
+    ]);
+
+    const invalidRow = await findCached('filter-hidden-invalid');
+    expect(invalidRow?.filter_rule_match).toBeUndefined();
+    expect(invalidRow?.filter_rule_type).toBeUndefined();
+    expect(invalidRow?.filter_rule_scope).toBeUndefined();
+
+    const manualRow = await findCached('manual-hidden-filter');
+    expect(manualRow?.filter_rule_match).toBeUndefined();
+    expect(manualRow?.filter_rule_type).toBeUndefined();
+    expect(manualRow?.filter_rule_scope).toBeUndefined();
+
+    // Hydrating filter_rule metadata over an otherwise-identical cached row must be detected and persisted
+    await cacheArticles('reader', [
+      {
+        id: 'filter-hidden-1',
+        url: 'https://example.com/filter-hidden-1',
+        title: 'Filter Hidden Story',
+        hidden: true,
+        hide_reason: 'filter_rule',
+        filter_rule_match: '  sponsored  ',
+        filter_rule_type: 'block',
+        filter_rule_scope: 'feed',
+      },
+    ]);
+    const hydrated = await findCached('filter-hidden-1');
+    expect(hydrated?.filter_rule_match).toBe('sponsored');
+    expect(hydrated?.filter_rule_type).toBe('block');
+    expect(hydrated?.filter_rule_scope).toBe('feed');
+
+    // Partial incoming update omitting filter_rule_* preserves existing metadata
+    await cacheArticles('reader', [
+      {
+        id: 'filter-hidden-1',
+        url: 'https://example.com/filter-hidden-1',
+        title: 'Filter Hidden Story',
+        hidden: true,
+        hide_reason: 'filter_rule',
+        read: true,
+      },
+    ]);
+    const afterPartial = await findCached('filter-hidden-1');
+    expect(afterPartial?.filter_rule_match).toBe('sponsored');
+    expect(afterPartial?.filter_rule_type).toBe('block');
+    expect(afterPartial?.filter_rule_scope).toBe('feed');
+
+    // Updating only filter_rule_scope / filter_rule_type is detected and persisted
+    await cacheArticles('reader', [
+      {
+        id: 'filter-hidden-1',
+        url: 'https://example.com/filter-hidden-1',
+        title: 'Filter Hidden Story',
+        hidden: true,
+        hide_reason: 'filter_rule',
+        read: true,
+        filter_rule_match: 'sponsored',
+        filter_rule_type: 'keep',
+        filter_rule_scope: 'global',
+      },
+    ]);
+    const afterRuleUpdate = await findCached('filter-hidden-1');
+    expect(afterRuleUpdate?.filter_rule_match).toBe('sponsored');
+    expect(afterRuleUpdate?.filter_rule_type).toBe('keep');
+    expect(afterRuleUpdate?.filter_rule_scope).toBe('global');
+
+    // Unhiding / restoring clears all three filter-rule fields
+    await cacheArticles('reader', [
+      {
+        id: 'filter-hidden-1',
+        url: 'https://example.com/filter-hidden-1',
+        title: 'Filter Hidden Story',
+        hidden: false,
+        hide_reason: null,
+      },
+    ]);
+    const afterRestore = await findCached('filter-hidden-1');
+    expect(afterRestore?.filter_rule_match).toBeUndefined();
+    expect(afterRestore?.filter_rule_type).toBeUndefined();
+    expect(afterRestore?.filter_rule_scope).toBeUndefined();
+
+    // Rejecting a filter-hidden article also clears all three filter-rule fields
+    await cacheArticles('reader', [
+      {
+        id: 'filter-hidden-2',
+        url: 'https://example.com/filter-hidden-2',
+        title: 'Filter Hidden Then Rejected',
+        hidden: true,
+        hide_reason: 'filter_rule',
+        filter_rule_match: 'crypto',
+        filter_rule_type: 'block',
+        filter_rule_scope: 'global',
+      },
+    ]);
+    expect((await findCached('filter-hidden-2'))?.filter_rule_match).toBe(
+      'crypto',
+    );
+
+    await cacheArticles('reader', [
+      {
+        id: 'filter-hidden-2',
+        url: 'https://example.com/filter-hidden-2',
+        title: 'Filter Hidden Then Rejected',
+        hidden: true,
+        rejected: true,
+        thumbs_down: true,
+        hide_reason: 'rejected',
+      },
+    ]);
+    const afterReject = await findCached('filter-hidden-2');
+    expect(afterReject?.filter_rule_match).toBeUndefined();
+    expect(afterReject?.filter_rule_type).toBeUndefined();
+    expect(afterReject?.filter_rule_scope).toBeUndefined();
+  });
+
   it('overlays pending, processing, 401-blocked, and retained 404 save outbox mutations in sequence order across all cached article readers without mutating stored rows', async () => {
     await activateOfflineUser('reader');
     await persistOfflineGlobalSettings('reader', { hideOnOpen: true });
@@ -9326,5 +9473,184 @@ describe('offline article cache', () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it('preserves preserveReadIds in getCachedArticles when unreadOnly is true while still filtering non-allowlisted read, hidden, and unsaved articles', async () => {
+    await activateOfflineUser('reader');
+    await cacheArticles('reader', [
+      {
+        id: 'unread-visible',
+        url: 'https://example.com/unread-visible',
+        title: 'Unread Visible',
+        read: false,
+        saved: true,
+        hidden: false,
+      },
+      {
+        id: 'scroll-read-kept',
+        url: 'https://example.com/scroll-read-kept',
+        title: 'Scroll Read Kept',
+        read: true,
+        saved: true,
+        hidden: false,
+      },
+      {
+        id: 'other-read-dropped',
+        url: 'https://example.com/other-read-dropped',
+        title: 'Other Read Dropped',
+        read: true,
+        saved: true,
+        hidden: false,
+      },
+      {
+        id: 'scroll-read-hidden',
+        url: 'https://example.com/scroll-read-hidden',
+        title: 'Scroll Read Hidden',
+        read: true,
+        saved: true,
+        hidden: true,
+      },
+      {
+        id: 'scroll-read-unsaved',
+        url: 'https://example.com/scroll-read-unsaved',
+        title: 'Scroll Read Unsaved',
+        read: true,
+        saved: false,
+        hidden: false,
+      },
+    ]);
+
+    const visibleUnread = await getCachedArticles('reader', {
+      unreadOnly: true,
+      visibleOnly: true,
+      preserveReadIds: [
+        'scroll-read-kept',
+        'scroll-read-hidden',
+        'scroll-read-unsaved',
+      ],
+    });
+    expect(visibleUnread.map((article) => article.id).sort()).toEqual([
+      'scroll-read-kept',
+      'scroll-read-unsaved',
+      'unread-visible',
+    ]);
+
+    const savedUnread = await getCachedArticles('reader', {
+      savedOnly: true,
+      unreadOnly: true,
+      preserveReadIds: ['scroll-read-kept', 'scroll-read-unsaved'],
+    });
+    expect(savedUnread.map((article) => article.id).sort()).toEqual([
+      'scroll-read-kept',
+      'unread-visible',
+    ]);
+  });
+
+  it('preserves preserveReadIds in reconcileArticlesWithOfflineState when unreadOnly is true while still removing hidden or unsaved items', async () => {
+    await activateOfflineUser('reader');
+    const { enqueueOfflineMutation } = await import('./outbox');
+    const { reconcileArticlesWithOfflineState } = await import('./store');
+
+    const snapshot = [
+      {
+        id: 'unread-card',
+        url: 'https://example.com/unread-card',
+        title: 'Unread Card',
+        read: false,
+        saved: true,
+        hidden: false,
+      },
+      {
+        id: 'scroll-read-card',
+        url: 'https://example.com/scroll-read-card',
+        title: 'Scroll Read Card',
+        read: false,
+        saved: true,
+        hidden: false,
+      },
+      {
+        id: 'other-read-card',
+        url: 'https://example.com/other-read-card',
+        title: 'Other Read Card',
+        read: true,
+        saved: true,
+        hidden: false,
+      },
+      {
+        id: 'scroll-read-then-hidden',
+        url: 'https://example.com/scroll-read-then-hidden',
+        title: 'Scroll Read Then Hidden',
+        read: false,
+        saved: true,
+        hidden: false,
+      },
+      {
+        id: 'scroll-read-then-unsaved',
+        url: 'https://example.com/scroll-read-then-unsaved',
+        title: 'Scroll Read Then Unsaved',
+        read: false,
+        saved: true,
+        hidden: false,
+      },
+    ];
+
+    await cacheArticles('reader', snapshot);
+    await enqueueOfflineMutation('reader', {
+      articleId: 'scroll-read-card',
+      type: 'read',
+    });
+    await enqueueOfflineMutation('reader', {
+      articleId: 'scroll-read-then-hidden',
+      type: 'read',
+    });
+    await enqueueOfflineMutation('reader', {
+      articleId: 'scroll-read-then-hidden',
+      type: 'hide',
+    });
+    await enqueueOfflineMutation('reader', {
+      articleId: 'scroll-read-then-unsaved',
+      type: 'read',
+    });
+    await enqueueOfflineMutation('reader', {
+      articleId: 'scroll-read-then-unsaved',
+      type: 'unsave',
+    });
+
+    const visibleReconciled = await reconcileArticlesWithOfflineState(
+      'reader',
+      snapshot,
+      {
+        unreadOnly: true,
+        visibleOnly: true,
+        preserveReadIds: [
+          'scroll-read-card',
+          'scroll-read-then-hidden',
+          'scroll-read-then-unsaved',
+        ],
+      },
+    );
+    expect(visibleReconciled.map((article) => article.id)).toEqual([
+      'unread-card',
+      'scroll-read-card',
+      'scroll-read-then-unsaved',
+    ]);
+    expect(
+      visibleReconciled.find((article) => article.id === 'scroll-read-card')
+        ?.read,
+    ).toBe(true);
+
+    const savedReconciled = await reconcileArticlesWithOfflineState(
+      'reader',
+      snapshot,
+      {
+        savedOnly: true,
+        unreadOnly: true,
+        preserveReadIds: ['scroll-read-card', 'scroll-read-then-unsaved'],
+      },
+    );
+    expect(savedReconciled.map((article) => article.id)).toEqual([
+      'unread-card',
+      'scroll-read-card',
+    ]);
   });
 });
