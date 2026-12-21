@@ -291,6 +291,25 @@
     return '';
   }
 
+  function buildClusterMemberArticle(
+    leadArticle: Article,
+    member: ClusterMember,
+  ): Article {
+    return {
+      ...leadArticle,
+      id: member.id,
+      url: member.url,
+      external_url: null,
+      comments_url: member.commentsUrl ?? null,
+      feed_id: member.feedId,
+      feed_title: member.feedTitle,
+      feed_title_highlight: null,
+      feed_open_mode: 'app',
+      read: member.read ?? false,
+      clusterMembers: undefined,
+    };
+  }
+
   let {
     articles = $bindable(),
     totalPages = 1,
@@ -2848,7 +2867,9 @@
       const card = document.getElementById(
         `article-${articleIds[focusedIndex]}`,
       );
-      card?.querySelector('a')?.focus({ preventScroll: true });
+      card
+        ?.querySelector<HTMLElement>('a.article-card-link')
+        ?.focus({ preventScroll: true });
       card?.scrollIntoView({ behavior: 'smooth', block: 'center' });
       return true;
     }
@@ -2874,7 +2895,7 @@
       return true;
     }
     if (e.key === 'c') {
-      const targetDiscussionHref = resolveArticleDiscussionUrl(focusedArticle);
+      const targetDiscussionHref = resolveMergedDiscussionUrl(focusedArticle);
       if (!targetDiscussionHref) return false;
       e.preventDefault();
       window.open(targetDiscussionHref, '_blank', 'noopener,noreferrer');
@@ -3025,6 +3046,24 @@
 
     event.preventDefault();
     void openArticle(article);
+  }
+
+  function handleClusterMemberLinkClick(
+    event: MouseEvent,
+    leadArticle: Article,
+    member: ClusterMember,
+  ): void {
+    event.stopPropagation();
+    if (event.defaultPrevented) return;
+    if (event.button !== 0 || event.altKey) return;
+    if (event.metaKey || event.ctrlKey || event.shiftKey) {
+      writeReaderQueue();
+      return;
+    }
+    event.preventDefault();
+    void openArticle(buildClusterMemberArticle(leadArticle, member), {
+      forceReader: true,
+    });
   }
 
   function handleCardBodyActivation(event: MouseEvent, article: Article): void {
@@ -5289,7 +5328,7 @@
                   data-card-action
                   aria-expanded={isClusterExpanded}
                   aria-controls="cluster-sources-{article.id}"
-                  class="article-cluster-badge inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium text-surface-100 transition-colors hover:bg-surface-700/90 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary-400"
+                  class="article-cluster-badge inline-flex min-h-11 items-center gap-1 rounded px-2.5 py-2 text-[11px] font-medium text-surface-100 transition-colors hover:bg-surface-700/90 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary-400 md:min-h-0 md:px-2 md:py-0.5"
                   style="background: rgb(255 255 255 / 14%); border: 1px solid rgb(255 255 255 / 20%);"
                   onpointerdown={(e) => e.stopPropagation()}
                   onpointerup={(e) => e.stopPropagation()}
@@ -5393,11 +5432,22 @@
                     >
                       <div class="flex min-w-0 items-center gap-2">
                         <a
-                          href={`/articles/${encodeURIComponent(member.id)}`}
-                          class="truncate font-medium text-surface-100 underline-offset-2 hover:text-primary-300 hover:underline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary-400"
-                          onclick={(e) => e.stopPropagation()}
+                          href={buildReaderArticleHref(member.id, {
+                            from: currentStreamOrigin(),
+                          })}
+                          class="inline-flex min-h-11 min-w-0 items-center py-2 font-medium text-surface-100 underline-offset-2 hover:text-primary-300 hover:underline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary-400 md:min-h-0 md:py-0"
+                          onauxclick={(e) => {
+                            e.stopPropagation();
+                            if (e.button === 1 && !e.altKey) {
+                              writeReaderQueue();
+                            }
+                          }}
+                          onclick={(e) =>
+                            handleClusterMemberLinkClick(e, article, member)}
                         >
-                          {member.feedTitle || 'Unknown'}
+                          <span class="truncate">
+                            {member.feedTitle || 'Unknown'}
+                          </span>
                         </a>
                         {#if member.read}
                           <span class="text-[10px] text-surface-400">Read</span>
@@ -5409,7 +5459,7 @@
                           target="_blank"
                           rel="noopener noreferrer"
                           referrerpolicy="no-referrer"
-                          class="inline-flex shrink-0 items-center gap-1 text-[11px] text-primary-300 underline-offset-2 hover:text-primary-200 hover:underline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary-400"
+                          class="inline-flex min-h-11 shrink-0 items-center gap-1 px-1.5 py-2 text-[11px] text-primary-300 underline-offset-2 hover:text-primary-200 hover:underline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary-400 md:min-h-0 md:px-0 md:py-0"
                           aria-label="Discussion on {member.feedTitle ||
                             'Unknown'}"
                           onclick={(e) => e.stopPropagation()}
