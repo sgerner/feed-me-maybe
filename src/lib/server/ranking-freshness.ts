@@ -650,6 +650,7 @@ export async function flushRankingRefreshQueue(
      WHERE a.id = ?
        AND f.enabled = 1
        AND a.cleared_at IS NULL
+       AND COALESCE(a.read, 0) = 0
        AND COALESCE(a.hidden, 0) = 0
        AND COALESCE(a.rejected, 0) = 0
        AND COALESCE(a.thumbs_down, 0) = 0`,
@@ -687,6 +688,7 @@ export async function flushRankingRefreshQueue(
            ? = 0
            OR f.enabled = 0
            OR a.cleared_at IS NOT NULL
+           OR COALESCE(a.read, 0) != 0
            OR COALESCE(a.hidden, 0) != 0
            OR COALESCE(a.rejected, 0) != 0
            OR COALESCE(a.thumbs_down, 0) != 0
@@ -769,6 +771,7 @@ export async function flushRankingRefreshQueue(
          JOIN feeds f ON f.id = a.feed_id
          WHERE f.enabled = 1
            AND a.cleared_at IS NULL
+           AND COALESCE(a.read, 0) = 0
            AND COALESCE(a.hidden, 0) = 0
            AND COALESCE(a.rejected, 0) = 0
            AND COALESCE(a.thumbs_down, 0) = 0

@@ -2325,6 +2325,7 @@ describe('positional unread selection and executeBatchReadTriage', () => {
     expect(JSON.parse(String(init.body))).toMatchObject({
       articleIds: ['a-1', 'a-2'],
       action: 'read',
+      skipFeedback: true,
     });
 
     expect(mocks.addToast).toHaveBeenCalledWith(

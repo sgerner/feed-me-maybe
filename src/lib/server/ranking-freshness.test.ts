@@ -5167,4 +5167,55 @@ describe('ranking freshness after explicit feedback', () => {
         .all(),
     ).toEqual([]);
   });
+
+  it('gates isArticleReadyForRanking on unread articles and prunes read=1 rows in flushRankingRefreshQueue without enqueuing jev_process', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { flushRankingRefreshQueue } = await import('./ranking-freshness');
+    const { isArticleReadyForRanking } =
+      await import('#lib/server/feed/job-queue.ts');
+
+    const db = getDb();
+    const now = Date.now();
+    await article('unread-queued', { title: 'Unread queued', score: null });
+    await article('read-null-heur', { title: 'Read null heur', score: null });
+    await article('read-done-heur', { title: 'Read done heur', score: null });
+
+    db.prepare(
+      "UPDATE articles SET read = 1 WHERE id IN ('read-null-heur', 'read-done-heur')",
+    ).run();
+
+    expect(isArticleReadyForRanking('unread-queued')).toBe(true);
+    expect(isArticleReadyForRanking('unread-queued', { waveAware: true })).toBe(
+      true,
+    );
+    expect(isArticleReadyForRanking('read-null-heur')).toBe(false);
+    expect(
+      isArticleReadyForRanking('read-null-heur', { waveAware: true }),
+    ).toBe(false);
+    expect(isArticleReadyForRanking('read-done-heur')).toBe(false);
+
+    const insertQueue = db.prepare(
+      `INSERT INTO ranking_refresh_queue (article_id, requested_revision, heuristic_revision, not_before, created_at)
+       VALUES (?, 3, ?, ?, ?)`,
+    );
+    insertQueue.run('unread-queued', null, now - 1000, now - 1000);
+    insertQueue.run('read-null-heur', null, now - 1000, now - 1000);
+    insertQueue.run('read-done-heur', 3, now - 1000, now - 1000);
+
+    const queued = await flushRankingRefreshQueue(now, 10);
+    expect(queued).toBe(1);
+
+    expect(
+      db.prepare('SELECT article_id FROM ranking_refresh_queue').all(),
+    ).toEqual([]);
+
+    const jevJobs = db
+      .prepare(
+        `SELECT json_extract(payload, '$.articleId') AS article_id
+         FROM jobs
+         WHERE type = 'jev_process'`,
+      )
+      .all();
+    expect(jevJobs).toEqual([{ article_id: 'unread-queued' }]);
+  });
 });

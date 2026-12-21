@@ -960,6 +960,7 @@ type ArticleStateMutationInput = {
   queuedAt?: number;
   expectedStateVersion?: number;
   hideOnOpen?: boolean;
+  skipFeedback?: boolean;
 };
 
 type ArticleStateDomain = 'read' | 'save' | 'hide' | 'thumbs_up' | 'reject';
@@ -1479,6 +1480,7 @@ export function applyArticleState(
     queuedAt?: number;
     expectedStateVersion?: number;
     hideOnOpen?: boolean;
+    skipFeedback?: boolean;
     patch?: ArticleStatePatch;
   } = Array.isArray(inputOrArticleIds)
     ? {
@@ -1505,6 +1507,12 @@ export function applyArticleState(
   }
   if (input.hideOnOpen !== undefined && typeof input.hideOnOpen !== 'boolean') {
     throw new ArticleStateError('hideOnOpen must be a boolean', 400);
+  }
+  if (
+    input.skipFeedback !== undefined &&
+    typeof input.skipFeedback !== 'boolean'
+  ) {
+    throw new ArticleStateError('skipFeedback must be a boolean', 400);
   }
   const articleIds = normalizeArticleIds(input.articleIds);
   const hasExplicitIdempotencyKey = Boolean(input.idempotencyKey?.trim());
@@ -1766,7 +1774,7 @@ export function applyArticleState(
               input.action === 'boost' ||
               input.action === 'save' ||
               input.action === 'hide' ||
-              input.action === 'read'
+              (input.action === 'read' && input.skipFeedback !== true)
             ? input.action
             : null;
       if (feedbackType) {

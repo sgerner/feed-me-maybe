@@ -827,6 +827,7 @@ export async function submitArticleStateMutation(
     idempotencyKey: string;
     queuedAt: number;
     visibleArticleIds?: string[];
+    skipFeedback?: boolean;
     anchorResolution?: 'peek' | 'async';
     syncWatermark?: boolean;
   } & (
@@ -840,6 +841,7 @@ export async function submitArticleStateMutation(
     idempotencyKey,
     queuedAt,
     visibleArticleIds,
+    skipFeedback,
     anchorResolution,
     syncWatermark,
   } = options;
@@ -859,6 +861,7 @@ export async function submitArticleStateMutation(
       idempotencyKey,
       queuedAt,
       ...(visibleArticleIds?.length ? { visibleArticleIds } : {}),
+      ...(skipFeedback === true ? { skipFeedback: true } : {}),
     },
     extractFallbackWatermark: extractLatestChangeCreatedAt,
   });
@@ -1634,6 +1637,7 @@ export async function executeBatchReadTriage(options: {
       scope,
       articleIds: chunk,
       action: 'read',
+      skipFeedback: true,
       idempotencyKey: intent.idempotencyKey,
       queuedAt: intent.queuedAt,
       anchorResolution: 'peek',
