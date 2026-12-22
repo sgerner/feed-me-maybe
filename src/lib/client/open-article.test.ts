@@ -658,6 +658,7 @@ describe('submitArticleOpenIntent', () => {
         body: JSON.stringify({
           articleId: 'article-ext-1',
           articleIds: ['article-ext-1', 'sib-1', 'sib-2'],
+          feedbackArticleIds: ['article-ext-1'],
           type: 'open',
           idempotencyKey: 'article-ext-1:cluster-online',
           hideOnOpen: true,
@@ -742,6 +743,7 @@ describe('submitArticleOpenIntent', () => {
       idempotencyKey: 'cluster-key-1:sib-1',
       queuedAt: 12_345,
       hideOnOpen: true,
+      feedbackArticleIds: [],
     });
     expect(enqueueMutation).toHaveBeenNthCalledWith(3, 'user-1', {
       articleId: 'sib-2',
@@ -749,6 +751,7 @@ describe('submitArticleOpenIntent', () => {
       idempotencyKey: 'cluster-key-1:sib-2',
       queuedAt: 12_345,
       hideOnOpen: true,
+      feedbackArticleIds: [],
     });
 
     enqueueMutation.mockClear();
@@ -769,12 +772,57 @@ describe('submitArticleOpenIntent', () => {
       idempotencyKey: 'cluster-key-503',
     });
     expect(enqueueMutation).toHaveBeenCalledTimes(2);
+    expect(enqueueMutation).toHaveBeenNthCalledWith(1, 'user-1', {
+      articleId: 'article-ext-1',
+      type: 'open',
+      idempotencyKey: 'cluster-key-503',
+      queuedAt: 22_000,
+      hideOnOpen: false,
+      articleSnapshot: sampleArticle,
+    });
     expect(enqueueMutation).toHaveBeenNthCalledWith(2, 'user-1', {
       articleId: 'sib-1',
       type: 'open',
       idempotencyKey: 'cluster-key-503:sib-1',
       queuedAt: 22_000,
       hideOnOpen: false,
+      feedbackArticleIds: [],
+    });
+
+    enqueueMutation.mockClear();
+    const networkFallbackResult = await submitArticleOpenIntent({
+      scope: 'user-1',
+      article: sampleArticle,
+      articleIds: ['article-ext-1', 'sib-1'],
+      hideOnOpen: false,
+      idempotencyKey: 'cluster-key-net',
+      queuedAt: 33_000,
+      isOnline: true,
+      fetchImpl: async () => {
+        throw new TypeError('Failed to fetch');
+      },
+      enqueueMutation: enqueueMutation as never,
+    });
+    expect(networkFallbackResult).toEqual({
+      mode: 'queued',
+      idempotencyKey: 'cluster-key-net',
+    });
+    expect(enqueueMutation).toHaveBeenCalledTimes(2);
+    expect(enqueueMutation).toHaveBeenNthCalledWith(1, 'user-1', {
+      articleId: 'article-ext-1',
+      type: 'open',
+      idempotencyKey: 'cluster-key-net',
+      queuedAt: 33_000,
+      hideOnOpen: false,
+      articleSnapshot: sampleArticle,
+    });
+    expect(enqueueMutation).toHaveBeenNthCalledWith(2, 'user-1', {
+      articleId: 'sib-1',
+      type: 'open',
+      idempotencyKey: 'cluster-key-net:sib-1',
+      queuedAt: 33_000,
+      hideOnOpen: false,
+      feedbackArticleIds: [],
     });
   });
 });
