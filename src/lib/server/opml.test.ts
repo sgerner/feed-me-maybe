@@ -6395,4 +6395,344 @@ describe('previewOpml and selective importOpml', () => {
       dnsLookupSpy.mockRestore();
     }
   });
+
+  it('round-trips multi-line block_rules, keep_rules, hide_globally, and blogroll_url through OPML export and import', () => {
+    const db = getDb();
+    const feedUrl = 'https://filter-roundtrip.example/rss.xml';
+    const plainFeedUrl = 'https://filter-plain.example/rss.xml';
+    const now = Date.now();
+
+    db.prepare('DELETE FROM feeds WHERE url IN (?, ?)').run(
+      feedUrl,
+      plainFeedUrl,
+    );
+
+    const feedId = 'feed-filter-roundtrip-1';
+    const plainFeedId = 'feed-filter-roundtrip-2';
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, category, enabled, use_proxy, fetch_full_text,
+        custom_title, block_rules, keep_rules, hide_globally, blogroll_url,
+        created_at, updated_at
+      ) VALUES (?, ?, ?, ?, 1, 0, 0, 1, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      feedId,
+      feedUrl,
+      'Filtered Feed',
+      'Tech',
+      '  title:sponsored & "ads"  \r\n\r\nauthor:Promo <Bot>\nurl:/promo/',
+      'title:release\ntag:security',
+      1,
+      'https://user:secret@filter-roundtrip.example/blogroll.opml',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, category, enabled, use_proxy, fetch_full_text,
+        custom_title, block_rules, keep_rules, hide_globally, blogroll_url,
+        created_at, updated_at
+      ) VALUES (?, ?, ?, ?, 1, 0, 0, 0, '', '', 0, ?, ?, ?)`,
+    ).run(
+      plainFeedId,
+      plainFeedUrl,
+      'Plain Feed',
+      'Tech',
+      'http://127.0.0.1/private-blogroll.opml',
+      now,
+      now,
+    );
+
+    const exported = exportOpml({ feedIds: [feedId, plainFeedId] });
+
+    // Multi-line filter rules must escape newlines as &#10; rather than raw newlines
+    expect(exported).toContain(
+      'fmmBlockRules="title:sponsored &amp; &quot;ads&quot;&#10;author:Promo &lt;Bot&gt;&#10;url:/promo/"',
+    );
+    expect(exported).toContain('fmmKeepRules="title:release&#10;tag:security"');
+    expect(exported).toContain('fmmHideGlobally="true"');
+    expect(exported).toContain('fmmHideGlobally="false"');
+    expect(exported).toContain(
+      'fmmBlogrollUrl="https://filter-roundtrip.example/blogroll.opml"',
+    );
+    expect(exported).not.toContain('user:secret');
+    expect(exported).not.toContain('127.0.0.1');
+
+    const parsed = parseOpml(exported);
+    const parsedFiltered = parsed.find((o) => o.xmlUrl === feedUrl);
+    const parsedPlain = parsed.find((o) => o.xmlUrl === plainFeedUrl);
+    expect(parsedFiltered?.fmmBlockRules).toBe(
+      'title:sponsored & "ads"\nauthor:Promo <Bot>\nurl:/promo/',
+    );
+    expect(parsedFiltered?.fmmKeepRules).toBe('title:release\ntag:security');
+    expect(parsedFiltered?.fmmHideGlobally).toBe('true');
+    expect(parsedFiltered?.fmmBlogrollUrl).toBe(
+      'https://filter-roundtrip.example/blogroll.opml',
+    );
+    expect(parsedPlain?.fmmHideGlobally).toBe('false');
+    expect(parsedPlain?.fmmBlockRules).toBeUndefined();
+    expect(parsedPlain?.fmmKeepRules).toBeUndefined();
+    expect(parsedPlain?.fmmBlogrollUrl).toBeUndefined();
+
+    // Delete feeds and re-import from the exported OPML
+    db.prepare('DELETE FROM feeds WHERE url IN (?, ?)').run(
+      feedUrl,
+      plainFeedUrl,
+    );
+    const reimportResult = importOpml(exported);
+    expect(reimportResult.added).toBe(2);
+    expect(reimportResult.errors).toEqual([]);
+    expect(reimportResult.warnings).toBeUndefined();
+
+    const restored = db
+      .prepare(
+        'SELECT block_rules, keep_rules, hide_globally, blogroll_url FROM feeds WHERE url = ?',
+      )
+      .get(feedUrl) as {
+      block_rules: string;
+      keep_rules: string;
+      hide_globally: number;
+      blogroll_url: string | null;
+    };
+    expect(restored).toEqual({
+      block_rules: 'title:sponsored & "ads"\nauthor:Promo <Bot>\nurl:/promo/',
+      keep_rules: 'title:release\ntag:security',
+      hide_globally: 1,
+      blogroll_url: 'https://filter-roundtrip.example/blogroll.opml',
+    });
+
+    const restoredPlain = db
+      .prepare(
+        'SELECT block_rules, keep_rules, hide_globally, blogroll_url FROM feeds WHERE url = ?',
+      )
+      .get(plainFeedUrl) as {
+      block_rules: string;
+      keep_rules: string;
+      hide_globally: number;
+      blogroll_url: string | null;
+    };
+    expect(restoredPlain).toEqual({
+      block_rules: '',
+      keep_rules: '',
+      hide_globally: 0,
+      blogroll_url: null,
+    });
+
+    // Re-importing the exact same export is idempotent (unchanged)
+    const idempotentResult = importOpml(exported);
+    expect(idempotentResult.updated).toBe(0);
+    expect(idempotentResult.unchanged).toBe(2);
+  });
+
+  it('falls back safely on oversized filter rules and invalid blogroll or boolean attributes', () => {
+    const db = getDb();
+    const insertUrl = 'https://invalid-fmm-insert.example/rss.xml';
+    const updateUrl = 'https://invalid-fmm-update.example/rss.xml';
+    db.prepare('DELETE FROM feeds WHERE url IN (?, ?)').run(
+      insertUrl,
+      updateUrl,
+    );
+
+    const oversizedBlock = 'a'.repeat(2500);
+    const oversizedKeep = 'b'.repeat(2000);
+
+    // 1. Insert with oversized filter rules, private blogroll URL, and invalid hideGlobally
+    const insertResult = importOpml(`<?xml version="1.0" encoding="UTF-8"?>
+<opml version="1.0"><body>
+  <outline text="Oversized Insert" xmlUrl="${insertUrl}"
+    fmmBlockRules="${oversizedBlock}"
+    fmmKeepRules="${oversizedKeep}"
+    fmmHideGlobally="not-a-bool"
+    fmmBlogrollUrl="http://127.0.0.1/secret.opml"/>
+</body></opml>`);
+    expect(insertResult.added).toBe(1);
+    expect(insertResult.errors).toEqual([]);
+    expect(insertResult.warnings).toHaveLength(1);
+    expect(insertResult.warnings?.[0]).toContain(
+      'Ignored invalid filter rules',
+    );
+
+    const inserted = db
+      .prepare(
+        'SELECT block_rules, keep_rules, hide_globally, blogroll_url FROM feeds WHERE url = ?',
+      )
+      .get(insertUrl) as {
+      block_rules: string;
+      keep_rules: string;
+      hide_globally: number;
+      blogroll_url: string | null;
+    };
+    expect(inserted).toEqual({
+      block_rules: '',
+      keep_rules: '',
+      hide_globally: 0,
+      blogroll_url: null,
+    });
+
+    // 2. Seed an existing feed with valid settings, then import invalid attributes
+    const now = Date.now();
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, enabled, use_proxy, fetch_full_text, custom_title,
+        block_rules, keep_rules, hide_globally, blogroll_url, created_at, updated_at
+      ) VALUES (?, ?, ?, 1, 0, 0, 0, ?, ?, 1, ?, ?, ?)`,
+    ).run(
+      'feed-invalid-update-1',
+      updateUrl,
+      'Existing Valid Feed',
+      'title:spam',
+      'tag:rust',
+      'https://valid.example/blogroll.opml',
+      now,
+      now,
+    );
+
+    const invalidUpdateResult =
+      importOpml(`<?xml version="1.0" encoding="UTF-8"?>
+<opml version="1.0"><body>
+  <outline text="Existing Valid Feed" xmlUrl="${updateUrl}"
+    fmmBlockRules="${oversizedBlock}"
+    fmmKeepRules="${oversizedKeep}"
+    fmmHideGlobally="maybe"
+    fmmBlogrollUrl="javascript:alert(1)"/>
+</body></opml>`);
+    expect(invalidUpdateResult.errors).toEqual([]);
+    expect(invalidUpdateResult.warnings).toHaveLength(1);
+    expect(invalidUpdateResult.warnings?.[0]).toContain(
+      'Ignored invalid filter rules',
+    );
+    expect(invalidUpdateResult.unchanged).toBe(1);
+
+    const afterInvalidUpdate = db
+      .prepare(
+        'SELECT block_rules, keep_rules, hide_globally, blogroll_url FROM feeds WHERE url = ?',
+      )
+      .get(updateUrl) as {
+      block_rules: string;
+      keep_rules: string;
+      hide_globally: number;
+      blogroll_url: string | null;
+    };
+    expect(afterInvalidUpdate).toEqual({
+      block_rules: 'title:spam',
+      keep_rules: 'tag:rust',
+      hide_globally: 1,
+      blogroll_url: 'https://valid.example/blogroll.opml',
+    });
+
+    // 3. Explicit blank fmmBlogrollUrl clears blogroll_url to null
+    const blankBlogrollResult =
+      importOpml(`<?xml version="1.0" encoding="UTF-8"?>
+<opml version="1.0"><body>
+  <outline text="Existing Valid Feed" xmlUrl="${updateUrl}" fmmBlogrollUrl="   "/>
+</body></opml>`);
+    expect(blankBlogrollResult.updated).toBe(1);
+    expect(blankBlogrollResult.unchanged).toBe(0);
+
+    const afterBlankBlogroll = db
+      .prepare('SELECT blogroll_url FROM feeds WHERE url = ?')
+      .get(updateUrl) as { blogroll_url: string | null };
+    expect(afterBlankBlogroll.blogroll_url).toBeNull();
+  });
+
+  it('clears omitted filter rules and blogroll on modern FMM re-import while preserving them on legacy FMM and third-party OPML', () => {
+    const db = getDb();
+    const feedUrl = 'https://clear-preserve.example/rss.xml';
+    const now = Date.now();
+    db.prepare('DELETE FROM feeds WHERE url = ?').run(feedUrl);
+
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, category, enabled, use_proxy, fetch_full_text,
+        custom_title, block_rules, keep_rules, hide_globally, blogroll_url,
+        created_at, updated_at
+      ) VALUES (?, ?, ?, '', 1, 0, 0, 0, ?, ?, 1, ?, ?, ?)`,
+    ).run(
+      'feed-clear-preserve-1',
+      feedUrl,
+      'Preserve Test Feed',
+      'title:ad\nauthor:bot',
+      'tag:important',
+      'https://clear-preserve.example/roll.opml',
+      now,
+      now,
+    );
+
+    // 1. Third-party OPML (no fmm* attributes) preserves all four fields
+    const thirdPartyResult = importOpml(`<?xml version="1.0" encoding="UTF-8"?>
+<opml version="1.0"><body>
+  <outline text="Preserve Test Feed" type="rss" xmlUrl="${feedUrl}"/>
+</body></opml>`);
+    expect(thirdPartyResult.updated).toBe(0);
+    expect(thirdPartyResult.unchanged).toBe(1);
+
+    const afterThirdParty = db
+      .prepare(
+        'SELECT block_rules, keep_rules, hide_globally, blogroll_url FROM feeds WHERE url = ?',
+      )
+      .get(feedUrl) as {
+      block_rules: string;
+      keep_rules: string;
+      hide_globally: number;
+      blogroll_url: string | null;
+    };
+    expect(afterThirdParty).toEqual({
+      block_rules: 'title:ad\nauthor:bot',
+      keep_rules: 'tag:important',
+      hide_globally: 1,
+      blogroll_url: 'https://clear-preserve.example/roll.opml',
+    });
+
+    // 2. Legacy FMM export (has fmmEnabled/fmmUseProxy/fmmFetchFullText/fmmCustomTitle but NO fmmHideGlobally) preserves all four fields
+    const legacyFmmResult = importOpml(`<?xml version="1.0" encoding="UTF-8"?>
+<opml version="1.0"><body>
+  <outline text="Preserve Test Feed" type="rss" xmlUrl="${feedUrl}"
+    fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="false" fmmPollIntervalMins="15" fmmCustomTitle="false"/>
+</body></opml>`);
+    expect(legacyFmmResult.updated).toBe(0);
+    expect(legacyFmmResult.unchanged).toBe(1);
+
+    const afterLegacyFmm = db
+      .prepare(
+        'SELECT block_rules, keep_rules, hide_globally, blogroll_url FROM feeds WHERE url = ?',
+      )
+      .get(feedUrl) as {
+      block_rules: string;
+      keep_rules: string;
+      hide_globally: number;
+      blogroll_url: string | null;
+    };
+    expect(afterLegacyFmm).toEqual({
+      block_rules: 'title:ad\nauthor:bot',
+      keep_rules: 'tag:important',
+      hide_globally: 1,
+      blogroll_url: 'https://clear-preserve.example/roll.opml',
+    });
+
+    // 3. Modern full FMM export (includes fmmHideGlobally) with omitted optional attributes clears them
+    const modernFmmResult = importOpml(`<?xml version="1.0" encoding="UTF-8"?>
+<opml version="1.0"><body>
+  <outline text="Preserve Test Feed" type="rss" xmlUrl="${feedUrl}"
+    fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="false" fmmPollIntervalMins="15" fmmCustomTitle="false" fmmHideGlobally="false"/>
+</body></opml>`);
+    expect(modernFmmResult.updated).toBe(1);
+    expect(modernFmmResult.unchanged).toBe(0);
+
+    const afterModernFmm = db
+      .prepare(
+        'SELECT block_rules, keep_rules, hide_globally, blogroll_url FROM feeds WHERE url = ?',
+      )
+      .get(feedUrl) as {
+      block_rules: string;
+      keep_rules: string;
+      hide_globally: number;
+      blogroll_url: string | null;
+    };
+    expect(afterModernFmm).toEqual({
+      block_rules: '',
+      keep_rules: '',
+      hide_globally: 0,
+      blogroll_url: null,
+    });
+  });
 });
