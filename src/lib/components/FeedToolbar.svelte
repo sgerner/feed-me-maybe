@@ -13,11 +13,21 @@
 </script>
 
 <script lang="ts">
-  import { getContext, type Snippet } from 'svelte';
+  import { getContext, onMount, type Snippet } from 'svelte';
   import FeedConfirmDialog from '#lib/components/FeedConfirmDialog.svelte';
   import MarkAllReadControl, {
     type PendingScopedMarkReadConfirm,
   } from '#lib/components/MarkAllReadControl.svelte';
+  import {
+    DEFAULT_STREAM_DENSITY,
+    isStreamDensityStorageEvent,
+    readStreamDensity,
+    resolveStreamDensityFromEvent,
+    STREAM_DENSITY_CHANGED_EVENT,
+    STREAM_DENSITY_OPTIONS,
+    writeStreamDensity,
+    type StreamDensity,
+  } from '#lib/stream-density.ts';
 
   let {
     children,
@@ -25,6 +35,7 @@
     filters,
     markAllRead = undefined,
     showQuickJump = true,
+    showDensityToggle = true,
     class: className = '',
   }: {
     children: Snippet;
@@ -32,10 +43,12 @@
     filters?: Snippet;
     markAllRead?: FeedToolbarMarkAllReadConfig;
     showQuickJump?: boolean;
+    showDensityToggle?: boolean;
     class?: string;
   } = $props();
 
   const openQuickJump = getContext<(() => void) | undefined>('openQuickJump');
+  let streamDensity = $state<StreamDensity>(DEFAULT_STREAM_DENSITY);
   let markAllReadRef = $state<{
     triggerMarkAllRead: () => void;
     confirmPending: (
@@ -50,6 +63,25 @@
   );
   let markReadBusy = $state(false);
 
+  onMount(() => {
+    streamDensity = readStreamDensity();
+    const syncDensity = (event?: Event) => {
+      if (!isStreamDensityStorageEvent(event)) return;
+      streamDensity = resolveStreamDensityFromEvent(event);
+    };
+    window.addEventListener('storage', syncDensity);
+    window.addEventListener(STREAM_DENSITY_CHANGED_EVENT, syncDensity);
+    return () => {
+      window.removeEventListener('storage', syncDensity);
+      window.removeEventListener(STREAM_DENSITY_CHANGED_EVENT, syncDensity);
+    };
+  });
+
+  function selectStreamDensity(next: StreamDensity): void {
+    if (streamDensity === next) return;
+    streamDensity = writeStreamDensity(next);
+  }
+
   export function triggerMarkAllRead(): void {
     markAllReadRef?.triggerMarkAllRead();
   }
@@ -60,8 +92,29 @@
     <div class="flex min-w-0 flex-wrap items-center gap-2">
       {@render children()}
     </div>
-    {#if markAllRead || actions || (showQuickJump && openQuickJump)}
+    {#if showDensityToggle || markAllRead || actions || (showQuickJump && openQuickJump)}
       <div class="flex flex-wrap items-center gap-2 empty:hidden">
+        {#if showDensityToggle}
+          <div
+            class="feed-sort-tabs"
+            role="group"
+            aria-label="Stream density"
+            data-stream-density-toggle
+          >
+            {#each STREAM_DENSITY_OPTIONS as option (option.value)}
+              <button
+                type="button"
+                class="feed-sort-tab"
+                class:feed-sort-tab-active={streamDensity === option.value}
+                aria-pressed={streamDensity === option.value}
+                data-stream-density-option={option.value}
+                onclick={() => selectStreamDensity(option.value)}
+              >
+                {option.label}
+              </button>
+            {/each}
+          </div>
+        {/if}
         {#if markAllRead}
           <MarkAllReadControl
             bind:this={markAllReadRef}

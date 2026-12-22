@@ -1,6 +1,7 @@
 import { flushSync, mount, tick, unmount } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { OFFLINE_SYNC_RECONCILED_EVENT } from '#lib/client/triage.ts';
+import { STREAM_DENSITY_STORAGE_KEY } from '#lib/stream-density.ts';
 import { getToasts, removeToast } from '#lib/stores/toast.svelte.ts';
 import { setupDomTestEnv, type DomTestEnv } from '#lib/test-utils/dom.ts';
 import {
@@ -1149,6 +1150,59 @@ describe('ArticleList opt-in mark-as-read on scroll', () => {
     );
     expect(domEnv.container.querySelectorAll('article')).toHaveLength(4);
     expect(mainEl.scrollTop).toBe(420);
+    expect(
+      domEnv.container.querySelector('#article-art-1')?.textContent,
+    ).toContain('Read');
+    expect(
+      domEnv.container.querySelector('#article-art-2')?.textContent,
+    ).toContain('Read');
+    expect(
+      domEnv.container.querySelector('#article-art-3')?.textContent,
+    ).not.toContain('Read');
+  });
+
+  it('marks scrolled-past compact rows as read when markReadOnScroll is enabled', async () => {
+    const localStorageMock = createStorageMock();
+    localStorageMock.setItem(STREAM_DENSITY_STORAGE_KEY, 'compact');
+    vi.stubGlobal('localStorage', localStorageMock);
+    (
+      pageState.page.data.globalSettings as Record<string, unknown>
+    ).markReadOnScroll = true;
+
+    mounted = mount(ArticleList, {
+      target: domEnv.container,
+      props: {
+        articles: makeArticles(3),
+      },
+    });
+    flushSync();
+    await tick();
+
+    const grid = domEnv.container.querySelector('.article-feed-grid');
+    expect(grid?.classList.contains('article-feed-grid-compact')).toBe(true);
+
+    scrollMainTo(240);
+    ioControl.triggerExit(domEnv.container.querySelector('#article-art-1')!, {
+      bottom: -30,
+      rootTop: 0,
+    });
+    ioControl.triggerExit(domEnv.container.querySelector('#article-art-2')!, {
+      bottom: -5,
+      rootTop: 0,
+    });
+
+    await vi.advanceTimersByTimeAsync(550);
+    flushSync();
+    await tick();
+
+    const batchCalls = getArticleStateBatchCalls();
+    expect(batchCalls).toHaveLength(1);
+    const body = JSON.parse(String(batchCalls[0]?.[1]?.body ?? '{}')) as {
+      articleIds?: string[];
+      action?: string;
+    };
+    expect(body.action).toBe('read');
+    expect(body.articleIds).toEqual(['art-1', 'art-2']);
     expect(
       domEnv.container.querySelector('#article-art-1')?.textContent,
     ).toContain('Read');

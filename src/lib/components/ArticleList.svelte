@@ -67,6 +67,14 @@
   import { fade } from 'svelte/transition';
   import { goto, invalidate, refreshAll } from '$app/navigation';
   import { page as pageStore } from '$app/state';
+  import {
+    DEFAULT_STREAM_DENSITY,
+    isStreamDensityStorageEvent,
+    readStreamDensity,
+    resolveStreamDensityFromEvent,
+    STREAM_DENSITY_CHANGED_EVENT,
+    type StreamDensity,
+  } from '#lib/stream-density.ts';
   import { normalizeCategory } from '#lib/category.ts';
   import {
     buildSignInHref,
@@ -4826,6 +4834,17 @@
       handlePrivateDataCleared,
     );
 
+    streamDensity = readStreamDensity();
+    const handleStreamDensityChanged = (event?: Event) => {
+      if (!isStreamDensityStorageEvent(event)) return;
+      streamDensity = resolveStreamDensityFromEvent(event);
+    };
+    window.addEventListener('storage', handleStreamDensityChanged);
+    window.addEventListener(
+      STREAM_DENSITY_CHANGED_EVENT,
+      handleStreamDensityChanged,
+    );
+
     const unregisterShortcuts = shortcutShell?.registerViewHandler({
       onCloseMenu: handleCloseMenu,
       onShortcut: handleShortcut,
@@ -5133,6 +5152,11 @@
         clearTimeout(liveArticleFetchTimer);
         liveArticleFetchTimer = null;
       }
+      window.removeEventListener('storage', handleStreamDensityChanged);
+      window.removeEventListener(
+        STREAM_DENSITY_CHANGED_EVENT,
+        handleStreamDensityChanged,
+      );
       unregisterShortcuts?.();
       overflowDismissalGuard.reset();
       window.removeEventListener('pointerdown', onWindowPointerDown, true);
@@ -5164,6 +5188,9 @@
       resetScrollReadSessionState();
     };
   });
+
+  let streamDensity = $state<StreamDensity>(DEFAULT_STREAM_DENSITY);
+  const isCompact = $derived(streamDensity === 'compact');
 
   let touchStartX = 0;
   let touchStartY = 0;
@@ -5382,7 +5409,11 @@
     {/if}
   </div>
 {:else}
-  <div class="article-feed-grid">
+  <div
+    class="article-feed-grid"
+    class:article-feed-grid-compact={isCompact}
+    data-stream-density={streamDensity}
+  >
     {#each articles as article, i (article.id)}
       {@const isPending = Boolean(pendingArticleIds[article.id])}
       {@const hasUnreadAbove =
@@ -5508,9 +5539,12 @@
         <article
           id="article-{article.id}"
           data-article-id={article.id}
+          data-stream-density={streamDensity}
           use:trackArticleVisibility={article.id}
           onfocusin={() => (focusedIndex = i)}
-          class="glass-card glass-card-hover article-card group relative flex min-h-[172px] flex-col overflow-visible p-0 md:min-h-[260px]"
+          class={isCompact
+            ? 'glass-card glass-card-hover article-card article-card-compact group relative flex min-h-12 flex-col overflow-visible p-0'
+            : 'glass-card glass-card-hover article-card group relative flex min-h-[172px] flex-col overflow-visible p-0 md:min-h-[260px]'}
           style="touch-action: pan-y; --swipe-offset: {swipeOffset}px;"
           class:article-swiping={activeSwipeId === article.id &&
             swipeDirection === 'horizontal'}
@@ -5519,7 +5553,7 @@
           onpointerup={(e) => handlePointerUp(e, article.id)}
           onpointercancel={(e) => handlePointerCancel(e, article.id)}
         >
-          {#if article.image_url && shouldShowCardThumbnail(article, brokenThumbnails)}
+          {#if !isCompact && article.image_url && shouldShowCardThumbnail(article, brokenThumbnails)}
             <div
               class="article-card-media pointer-events-none absolute inset-0 z-0 overflow-hidden bg-surface-950 md:rounded-[2px]"
             >
@@ -5541,122 +5575,7 @@
             </div>
           {/if}
 
-          <div
-            use:bindCardBody={article}
-            class="article-card-body relative z-10 flex flex-1 cursor-pointer flex-col px-[var(--fmm-mobile-gutter)] pt-3.5 md:px-5 md:pt-5"
-          >
-            <div
-              class="mb-2 flex flex-wrap items-center gap-2 text-xs"
-              style="color: var(--color-surface-200); text-shadow: 0 1px 3px rgb(0 0 0 / 75%);"
-            >
-              <span
-                class="article-source-badge inline-flex items-center px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-white"
-                style="background: var(--color-primary-500); border-radius: 2px;"
-              >
-                <span>
-                  {#if article.feed_title_highlight}
-                    <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                    {@html sanitizeHtml(article.feed_title_highlight)}
-                  {:else}
-                    {article.feed_title || 'Unknown'}
-                  {/if}
-                </span>
-              </span>
-              {#if clusterMembers.length > 0}
-                <button
-                  type="button"
-                  data-cluster-toggle={article.id}
-                  data-card-action
-                  aria-expanded={isClusterExpanded}
-                  aria-controls="cluster-sources-{article.id}"
-                  class="article-cluster-badge inline-flex min-h-11 items-center gap-1 rounded px-2.5 py-2 text-[11px] font-medium text-surface-100 transition-colors hover:bg-surface-700/90 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary-400 md:min-h-0 md:px-2 md:py-0.5"
-                  style="background: rgb(255 255 255 / 14%); border: 1px solid rgb(255 255 255 / 20%);"
-                  onpointerdown={(e) => e.stopPropagation()}
-                  onpointerup={(e) => e.stopPropagation()}
-                  onclick={(e) => {
-                    e.stopPropagation();
-                    toggleClusterExpanded(article.id);
-                  }}
-                >
-                  <span>
-                    Also in {clusterSiblingFeedCount}
-                    {clusterSiblingFeedCount === 1 ? 'feed' : 'feeds'}
-                  </span>
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    width="11"
-                    height="11"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="2.25"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                    aria-hidden="true"
-                    class="transition-transform duration-150"
-                    class:rotate-180={isClusterExpanded}
-                  >
-                    <path d="m6 9 6 6 6-6" />
-                  </svg>
-                </button>
-              {/if}
-              <span class="flex items-center gap-1">
-                <svg
-                  xmlns="http://www.w3.org/2000/svg"
-                  width="12"
-                  height="12"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="2"
-                >
-                  <circle cx="12" cy="12" r="10" /><polyline
-                    points="12 6 12 12 16 14"
-                  />
-                </svg>
-                {timeAgo(articleDate)}
-              </span>
-              {#if showSavedProgress && readingProgressPercent !== null}
-                <span
-                  data-reading-progress-cue
-                  class="ml-auto inline-flex max-w-[16rem] items-center gap-1 truncate rounded-full bg-primary-500/15 px-2 py-0.5 text-[11px] font-medium text-primary-300"
-                  title={readingProgressHeading
-                    ? `${readingProgressPercent}% · ${readingProgressHeading}`
-                    : `${readingProgressPercent}% read`}
-                >
-                  <span class="shrink-0 tabular-nums">
-                    {readingProgressPercent}%
-                  </span>
-                  {#if readingProgressHeading}
-                    <span aria-hidden="true" class="shrink-0 opacity-70">
-                      ·
-                    </span>
-                    <span class="truncate">{readingProgressHeading}</span>
-                  {/if}
-                </span>
-              {:else if !isBoostReview && article.read}
-                <span
-                  class="ml-auto inline-flex items-center gap-1 text-[11px] font-medium text-surface-300"
-                >
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    width="12"
-                    height="12"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="2"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                    aria-hidden="true"
-                  >
-                    <path d="m5 12 4 4L19 6" />
-                  </svg>
-                  Read
-                </span>
-              {/if}
-            </div>
-
+          {#snippet clusterPanelBlock()}
             {#if clusterMembers.length > 0 && isClusterExpanded}
               <div
                 id="cluster-sources-{article.id}"
@@ -5664,7 +5583,9 @@
                 data-card-action-cluster
                 role="region"
                 aria-label="Other feeds covering {article.title}"
-                class="mb-2.5 rounded-md border border-surface-700/80 bg-surface-950/75 px-3 py-2 text-xs text-surface-200 backdrop-blur-sm"
+                class={isCompact
+                  ? 'mx-[var(--fmm-mobile-gutter)] mb-2 rounded-md border border-surface-700/80 bg-surface-950/75 px-3 py-2 text-xs text-surface-200 backdrop-blur-sm md:mx-3.5'
+                  : 'mb-2.5 rounded-md border border-surface-700/80 bg-surface-950/75 px-3 py-2 text-xs text-surface-200 backdrop-blur-sm'}
               >
                 <ul class="space-y-1.5">
                   {#each clusterMembers as member (member.id)}
@@ -5713,44 +5634,15 @@
                 </ul>
               </div>
             {/if}
+          {/snippet}
 
-            <h2
-              id="article-title-{article.id}"
-              class="text-lg font-bold leading-snug md:text-xl"
-              style="color: var(--color-surface-50); text-shadow: 0 1px 4px rgb(0 0 0 / 65%);"
-            >
-              <a
-                href={articleHref(article)}
-                target={articleMode(article) === 'tab' ? '_blank' : undefined}
-                rel={articleMode(article) === 'tab'
-                  ? 'noopener noreferrer'
-                  : undefined}
-                class="article-card-link article-card-title no-underline transition-colors focus-visible:outline-none"
-                onfocus={() => (focusedIndex = i)}
-                onauxclick={(e) => handleArticleLinkActivation(e, article)}
-                onclick={(e) => handleArticleLinkActivation(e, article)}
-              >
-                {#if article.title_highlight}
-                  <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                  {@html sanitizeHtml(article.title_highlight)}
-                {:else}
-                  {article.title}
-                {/if}
-              </a>
-            </h2>
-
-            {#if formattedSummary}
-              <div
-                class="mt-1.5 line-clamp-2 text-sm leading-snug prose prose-sm max-w-none"
-                style="color: var(--color-surface-200); text-shadow: 0 1px 3px rgb(0 0 0 / 65%);"
-              >
-                <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                {@html formattedSummary}
-              </div>
-            {/if}
-
+          {#snippet autoHideAttributionBlock()}
             {#if (isBoostReview || (article.hidden && article.hide_reason === 'preference_model')) && article.matched_features?.length}
-              <div class="relative z-20">
+              <div
+                class={isCompact
+                  ? 'relative z-20 px-[var(--fmm-mobile-gutter)] pb-2 md:px-3.5'
+                  : 'relative z-20'}
+              >
                 <AutoHideAttribution
                   features={article.matched_features}
                   {archivingPrefId}
@@ -5765,505 +5657,134 @@
                 />
               </div>
             {/if}
-          </div>
+          {/snippet}
 
           <div
-            class="relative z-20 mt-auto flex items-center justify-end gap-0.5 px-[var(--fmm-mobile-gutter)] pt-2 pb-2 md:gap-1 md:px-5 md:pt-4 md:pb-3.5"
+            class={isCompact
+              ? 'relative z-10 flex flex-col md:flex-row md:items-center md:gap-2'
+              : 'contents'}
           >
-            {#if isBoostReview}
-              <div
-                role="presentation"
-                data-card-action-cluster
-                class="mr-auto flex items-center"
-                onpointerdown={(e) => e.stopPropagation()}
-                onpointerup={(e) => e.stopPropagation()}
-                onclick={(e) => e.stopPropagation()}
-              >
-                <ToggleButton
-                  class="card-action-btn"
-                  pressedClass="card-action-btn-saved"
-                  disabled={isPending}
-                  pressed={isSaved}
-                  label="Save"
-                  accessibleLabel={`Save ${article.title}`}
-                  contextKey={article.title}
-                  onpointerdown={(e) => e.stopPropagation()}
-                  onpointerup={(e) => e.stopPropagation()}
-                  onclick={(e) => {
-                    e.stopPropagation();
-                    void interact(article.id, 'save');
-                  }}
-                  title={isSaved ? 'Remove from Saved (s)' : 'Save (s)'}
+            <div
+              use:bindCardBody={article}
+              class={isCompact
+                ? 'article-card-body relative z-10 flex min-h-11 min-w-0 flex-1 cursor-pointer flex-col justify-center gap-1 px-[var(--fmm-mobile-gutter)] py-2 md:flex-row md:items-center md:gap-2.5 md:px-3.5 md:py-1.5'
+                : 'article-card-body relative z-10 flex flex-1 cursor-pointer flex-col px-[var(--fmm-mobile-gutter)] pt-3.5 md:px-5 md:pt-5'}
+            >
+              {#if isCompact}
+                <div
+                  class="flex min-w-0 flex-1 flex-col gap-1 md:flex-row md:items-center md:gap-2.5"
                 >
-                  {#snippet icon()}
-                    <svg
-                      xmlns="http://www.w3.org/2000/svg"
-                      width="15"
-                      height="15"
-                      viewBox="0 0 24 24"
-                      fill={isSaved ? 'currentColor' : 'none'}
-                      stroke="currentColor"
-                      stroke-width="2"
-                      aria-hidden="true"
-                    >
-                      <path
-                        d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"
-                      />
-                    </svg>
-                  {/snippet}
-                </ToggleButton>
-              </div>
-              <div
-                role="presentation"
-                data-card-action-cluster
-                class="ml-auto flex items-center"
-                onpointerdown={(e) => e.stopPropagation()}
-                onpointerup={(e) => e.stopPropagation()}
-                onclick={(e) => e.stopPropagation()}
-              >
-                <button
-                  type="button"
-                  class="inline-flex items-center gap-2 rounded-sm border px-4 py-2 text-sm font-semibold text-white transition hover:border-primary-400/60 hover:bg-primary-500/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400/60 {article.thumbs_up ||
-                  article.boosted
-                    ? 'border-primary-500/40 bg-primary-500/20 shadow-[0_0_0_1px_rgba(59,130,246,0.2)]'
-                    : 'border-primary-500/20 bg-primary-500/10'}"
-                  aria-disabled={isPending}
-                  aria-busy={isPending}
-                  onpointerdown={(e) => e.stopPropagation()}
-                  onpointerup={(e) => e.stopPropagation()}
-                  onclick={(e) => {
-                    if (guardAriaDisabledClick(e, isPending)) return;
-                    e.stopPropagation();
-                    void interact(article.id, 'boost');
-                  }}
-                  onkeydown={(e) => {
-                    guardAriaDisabledKeydown(e, isPending);
-                  }}
-                  aria-label="Keep &amp; boost {article.title}"
-                  title="Restore to feeds and strongly boost relevance"
-                >
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    width="13"
-                    height="13"
-                    viewBox="0 0 24 24"
-                    fill={article.thumbs_up || article.boosted
-                      ? 'currentColor'
-                      : 'none'}
-                    stroke="currentColor"
-                    stroke-width="2"
-                    aria-hidden="true"
+                  <span
+                    class="article-source-badge inline-flex w-fit max-w-[9rem] shrink-0 items-center truncate px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-white"
+                    style="background: var(--color-primary-500); border-radius: 2px;"
                   >
-                    <path
-                      d="m12 2 2.9 6.2L21 10l-6 3.8L16.7 20 12 16.7 7.3 20 8 13.8 2 10l6.1-1.8Z"
-                    />
-                  </svg>
-                  Keep &amp; boost
-                </button>
-              </div>
-            {:else}
-              <div
-                role="presentation"
-                data-card-action-cluster
-                class="flex items-center gap-0.5 md:mr-auto md:gap-1"
-                onpointerdown={(e) => e.stopPropagation()}
-                onpointerup={(e) => e.stopPropagation()}
-                onclick={(e) => e.stopPropagation()}
-              >
-                {#if cardActions.canRestore}
-                  <button
-                    type="button"
-                    class="card-action-btn card-action-desktop"
-                    aria-disabled={isPending}
-                    aria-busy={isPending}
-                    onpointerdown={(e) => e.stopPropagation()}
-                    onpointerup={(e) => e.stopPropagation()}
-                    onclick={(e) => {
-                      if (guardAriaDisabledClick(e, isPending)) return;
-                      e.stopPropagation();
-                      void interact(article.id, 'restore');
-                    }}
-                    onkeydown={(e) => {
-                      guardAriaDisabledKeydown(e, isPending);
-                    }}
-                    aria-label="Restore {article.title}"
-                    title="Restore article"
+                    <span class="truncate">
+                      {#if article.feed_title_highlight}
+                        <!-- eslint-disable-next-line svelte/no-at-html-tags -->
+                        {@html sanitizeHtml(article.feed_title_highlight)}
+                      {:else}
+                        {article.feed_title || 'Unknown'}
+                      {/if}
+                    </span>
+                  </span>
+
+                  <h2
+                    id="article-title-{article.id}"
+                    class="min-w-0 flex-1 text-sm font-semibold leading-snug md:truncate"
+                    class:opacity-75={!isBoostReview && article.read}
+                    style="color: var(--color-surface-50);"
                   >
-                    <svg
-                      xmlns="http://www.w3.org/2000/svg"
-                      width="15"
-                      height="15"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      stroke-width="2"
-                      stroke-linecap="round"
-                      stroke-linejoin="round"
-                      aria-hidden="true"
+                    <a
+                      href={articleHref(article)}
+                      target={articleMode(article) === 'tab'
+                        ? '_blank'
+                        : undefined}
+                      rel={articleMode(article) === 'tab'
+                        ? 'noopener noreferrer'
+                        : undefined}
+                      class="article-card-link article-card-title no-underline transition-colors focus-visible:outline-none"
+                      onfocus={() => (focusedIndex = i)}
+                      onauxclick={(e) =>
+                        handleArticleLinkActivation(e, article)}
+                      onclick={(e) => handleArticleLinkActivation(e, article)}
                     >
-                      <path
-                        d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"
-                      /><path d="M3 3v5h5" />
-                    </svg>
-                    <span>Restore</span>
-                  </button>
-                {:else if cardActions.canHide}
-                  <button
-                    type="button"
-                    class="card-action-btn card-action-desktop"
-                    aria-disabled={isPending}
-                    aria-busy={isPending}
-                    onpointerdown={(e) => e.stopPropagation()}
-                    onpointerup={(e) => e.stopPropagation()}
-                    onclick={(e) => {
-                      if (guardAriaDisabledClick(e, isPending)) return;
-                      e.stopPropagation();
-                      void interact(article.id, 'hide');
-                    }}
-                    onkeydown={(e) => {
-                      guardAriaDisabledKeydown(e, isPending);
-                    }}
-                    aria-label="Hide {article.title}"
-                    title="Hide article (h)"
-                  >
-                    <svg
-                      xmlns="http://www.w3.org/2000/svg"
-                      width="15"
-                      height="15"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      stroke-width="2"
-                      stroke-linecap="round"
-                      stroke-linejoin="round"
-                      aria-hidden="true"
-                    >
-                      <path d="M3 6h18" /><path
-                        d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"
-                      /><path d="M8 6V4a2 2 0 0 1 2-2h4c1 0 2 1 2 2v2" />
-                    </svg>
-                    <span>Hide</span>
-                  </button>
-                {/if}
-                <ToggleButton
-                  class="card-action-btn"
-                  pressedClass="card-action-btn-saved"
-                  disabled={isPending}
-                  pressed={isSaved}
-                  label="Save"
-                  accessibleLabel={`Save ${article.title}`}
-                  labelClass="hidden md:inline"
-                  contextKey={article.title}
-                  onpointerdown={(e) => e.stopPropagation()}
-                  onpointerup={(e) => e.stopPropagation()}
-                  onclick={(e) => {
-                    e.stopPropagation();
-                    void interact(article.id, 'save');
-                  }}
-                  title={isSaved ? 'Remove from Saved (s)' : 'Save (s)'}
-                >
-                  {#snippet icon()}
-                    <svg
-                      xmlns="http://www.w3.org/2000/svg"
-                      width="15"
-                      height="15"
-                      viewBox="0 0 24 24"
-                      fill={isSaved ? 'currentColor' : 'none'}
-                      stroke="currentColor"
-                      stroke-width="2"
-                      aria-hidden="true"
-                    >
-                      <path
-                        d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"
-                      />
-                    </svg>
-                  {/snippet}
-                </ToggleButton>
-                {#if discussionHref}
-                  <a
-                    href={discussionHref}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    referrerpolicy="no-referrer"
-                    data-card-action
-                    class="card-action-btn card-action-desktop no-underline"
-                    aria-label="Discuss {article.title}"
-                    title="Open discussion (c)"
-                    onpointerdown={(e) => e.stopPropagation()}
-                    onpointerup={(e) => e.stopPropagation()}
-                    onclick={(e) => e.stopPropagation()}
-                  >
-                    <svg
-                      xmlns="http://www.w3.org/2000/svg"
-                      width="15"
-                      height="15"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      stroke-width="2"
-                      aria-hidden="true"
-                    >
-                      <path
-                        d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"
-                      />
-                    </svg>
-                    <span class="hidden md:inline">Discuss</span>
-                  </a>
-                {/if}
-              </div>
-              <div
-                role="presentation"
-                data-card-action-cluster
-                class="flex items-center gap-0.5 md:gap-1"
-                onpointerdown={(e) => e.stopPropagation()}
-                onpointerup={(e) => e.stopPropagation()}
-                onclick={(e) => e.stopPropagation()}
-              >
-                <ToggleButton
-                  class="card-action-btn"
-                  pressedClass="card-action-btn-liked"
-                  disabled={isPending}
-                  onpointerdown={(e) => e.stopPropagation()}
-                  onpointerup={(e) => e.stopPropagation()}
-                  onclick={(e) => {
-                    e.stopPropagation();
-                    void interact(article.id, 'thumbs_up');
-                  }}
-                  pressed={Boolean(article.thumbs_up)}
-                  label={`Like ${article.title}`}
-                  iconOnly
-                  contextKey={article.title}
-                  title="Like article"
-                >
-                  {#snippet icon()}
-                    <svg
-                      xmlns="http://www.w3.org/2000/svg"
-                      width="15"
-                      height="15"
-                      viewBox="0 0 24 24"
-                      fill={article.thumbs_up ? 'currentColor' : 'none'}
-                      stroke="currentColor"
-                      stroke-width="2"
-                      aria-hidden="true"
-                    >
-                      <path d="M7 10v12" />
-                      <path
-                        d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2h0a3.13 3.13 0 0 1 3 3.88Z"
-                      />
-                    </svg>
-                  {/snippet}
-                </ToggleButton>
-                {#if cardActions.canDislike}
-                  <button
-                    type="button"
-                    class="card-action-btn"
-                    class:card-action-btn-disliked={Boolean(
-                      article.thumbs_down || article.rejected,
-                    )}
-                    aria-disabled={isPending}
-                    aria-busy={isPending}
-                    onpointerdown={(e) => e.stopPropagation()}
-                    onpointerup={(e) => e.stopPropagation()}
-                    onclick={(e) => {
-                      if (guardAriaDisabledClick(e, isPending)) return;
-                      e.stopPropagation();
-                      void interact(article.id, 'thumbs_down');
-                    }}
-                    onkeydown={(e) => {
-                      guardAriaDisabledKeydown(e, isPending);
-                    }}
-                    aria-label="Dislike and hide {article.title}"
-                    title="Dislike and hide article"
-                  >
-                    <svg
-                      xmlns="http://www.w3.org/2000/svg"
-                      width="15"
-                      height="15"
-                      viewBox="0 0 24 24"
-                      fill={article.thumbs_down || article.rejected
-                        ? 'currentColor'
-                        : 'none'}
-                      stroke="currentColor"
-                      stroke-width="2"
-                      aria-hidden="true"
-                    >
-                      <path d="M17 14V2" />
-                      <path
-                        d="M9 18.12 10 14H4.17a2 2 0 0 1-1.92-2.56l2.33-8A2 2 0 0 1 6.5 2H20a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2.76a2 2 0 0 0-1.79 1.11L12 22h0a3.13 3.13 0 0 1-3-3.88Z"
-                      />
-                    </svg>
-                  </button>
-                {/if}
-                <details
-                  class="relative"
-                  data-article-overflow
-                  onpointerdown={(e) => prepareOverflowPointerDown(e, article)}
-                  onfocusin={handleOverflowFocusIn}
-                  ontoggle={(e) => handleOverflowToggle(e, article)}
-                  use:disclosureMenu={{
-                    groupSelector: '[data-article-overflow]',
-                    onOpenChange: (open) => {
-                      if (!open) {
-                        clearClosedOverflowMenuState(article.id);
-                      }
-                    },
-                  }}
-                >
-                  <summary
-                    class="card-action-btn list-none"
-                    aria-label="More actions for {article.title}"
-                    title="More actions"
-                  >
-                    <svg
-                      xmlns="http://www.w3.org/2000/svg"
-                      width="16"
-                      height="16"
-                      viewBox="0 0 24 24"
-                      fill="currentColor"
-                      aria-hidden="true"
-                    >
-                      <circle cx="5" cy="12" r="1.5" />
-                      <circle cx="12" cy="12" r="1.5" />
-                      <circle cx="19" cy="12" r="1.5" />
-                    </svg>
-                  </summary>
+                      {#if article.title_highlight}
+                        <!-- eslint-disable-next-line svelte/no-at-html-tags -->
+                        {@html sanitizeHtml(article.title_highlight)}
+                      {:else}
+                        {article.title}
+                      {/if}
+                    </a>
+                  </h2>
+
                   <div
-                    data-article-overflow-menu
-                    class="absolute right-0 z-40 flex min-w-56 flex-col gap-1 overflow-y-auto overscroll-contain whitespace-nowrap rounded-sm border p-1.5 shadow-2xl backdrop-blur-xl {overflowPlacement ===
-                    'down'
-                      ? 'top-full mt-1.5'
-                      : 'bottom-full mb-1.5'}"
-                    role="group"
-                    aria-label="Article actions"
-                    style="{overflowMaxHeight !== null
-                      ? `max-height: ${overflowMaxHeight}px; `
-                      : ''}background: color-mix(in oklch, var(--color-surface-900) 94%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 15%, transparent);"
+                    class="flex shrink-0 flex-wrap items-center gap-2 text-xs"
+                    style="color: var(--color-surface-300);"
                   >
-                    {#if articleMode(article) === 'tab'}
-                      <a
-                        href={readerAppHref(article)}
-                        class="article-menu-item no-underline"
-                        aria-label="Open in reader {article.title}"
-                        onauxclick={(e) => {
-                          if (e.button === 1 && !e.altKey) {
-                            closeDisclosureMenu(e.currentTarget, {
-                              preventScroll: true,
-                            });
-                            writeReaderQueue();
-                          }
-                        }}
-                        onclick={(e) => {
-                          if (e.button !== 0 || e.altKey) return;
-                          if (e.metaKey || e.ctrlKey || e.shiftKey) {
-                            closeDisclosureMenu(e.currentTarget, {
-                              preventScroll: true,
-                            });
-                            writeReaderQueue();
-                            return;
-                          }
-                          e.preventDefault();
-                          closeDisclosureMenu(e.currentTarget, {
-                            focusSummary: false,
-                          });
-                          void openArticle(article, { modeOverride: 'app' });
-                        }}
-                      >
-                        <svg
-                          xmlns="http://www.w3.org/2000/svg"
-                          width="16"
-                          height="16"
-                          viewBox="0 0 24 24"
-                          fill="none"
-                          stroke="currentColor"
-                          stroke-width="2"
-                          stroke-linecap="round"
-                          stroke-linejoin="round"
-                          aria-hidden="true"
-                        >
-                          <path
-                            d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"
-                          /><path
-                            d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"
-                          />
-                        </svg>
-                        Open in reader
-                      </a>
-                    {/if}
-                    {#if cardActions.canRestore}
+                    {#if clusterMembers.length > 0}
                       <button
                         type="button"
-                        class="article-menu-item article-menu-item-mobile md:hidden"
-                        aria-label="Restore {article.title}"
-                        disabled={isPending}
+                        data-cluster-toggle={article.id}
+                        data-card-action
+                        aria-expanded={isClusterExpanded}
+                        aria-controls="cluster-sources-{article.id}"
+                        class="article-cluster-badge inline-flex min-h-11 items-center gap-1 rounded px-2.5 py-2 text-[11px] font-medium text-surface-100 transition-colors hover:bg-surface-700/90 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary-400 md:min-h-0 md:px-2 md:py-0.5"
+                        style="background: rgb(255 255 255 / 14%); border: 1px solid rgb(255 255 255 / 20%);"
+                        onpointerdown={(e) => e.stopPropagation()}
+                        onpointerup={(e) => e.stopPropagation()}
                         onclick={(e) => {
-                          closeDisclosureMenu(e.currentTarget);
-                          void interact(article.id, 'restore');
+                          e.stopPropagation();
+                          toggleClusterExpanded(article.id);
                         }}
                       >
+                        <span>
+                          Also in {clusterSiblingFeedCount}
+                          {clusterSiblingFeedCount === 1 ? 'feed' : 'feeds'}
+                        </span>
                         <svg
                           xmlns="http://www.w3.org/2000/svg"
-                          width="16"
-                          height="16"
+                          width="11"
+                          height="11"
                           viewBox="0 0 24 24"
                           fill="none"
                           stroke="currentColor"
-                          stroke-width="2"
+                          stroke-width="2.25"
                           stroke-linecap="round"
                           stroke-linejoin="round"
                           aria-hidden="true"
+                          class="transition-transform duration-150"
+                          class:rotate-180={isClusterExpanded}
                         >
-                          <path
-                            d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"
-                          /><path d="M3 3v5h5" />
+                          <path d="m6 9 6 6 6-6" />
                         </svg>
-                        Restore
-                      </button>
-                    {:else if cardActions.canHide}
-                      <button
-                        type="button"
-                        class="article-menu-item article-menu-item-mobile md:hidden"
-                        aria-label="Hide {article.title}"
-                        disabled={isPending}
-                        onclick={(e) => {
-                          closeDisclosureMenu(e.currentTarget);
-                          void interact(article.id, 'hide');
-                        }}
-                      >
-                        <svg
-                          xmlns="http://www.w3.org/2000/svg"
-                          width="16"
-                          height="16"
-                          viewBox="0 0 24 24"
-                          fill="none"
-                          stroke="currentColor"
-                          stroke-width="2"
-                          stroke-linecap="round"
-                          stroke-linejoin="round"
-                          aria-hidden="true"
-                        >
-                          <path d="M3 6h18" /><path
-                            d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"
-                          /><path d="M8 6V4a2 2 0 0 1 2-2h4c1 0 2 1 2 2v2" />
-                        </svg>
-                        Hide
                       </button>
                     {/if}
-                    {#if discussionHref}
-                      <a
-                        href={discussionHref}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        referrerpolicy="no-referrer"
-                        class="article-menu-item no-underline"
-                        aria-label="Open discussion for {article.title}"
-                        onclick={(e) => {
-                          closeDisclosureMenu(e.currentTarget);
-                        }}
+                    {#if showSavedProgress && readingProgressPercent !== null}
+                      <span
+                        data-reading-progress-cue
+                        class="inline-flex max-w-[10rem] items-center gap-1 truncate rounded-full bg-primary-500/15 px-2 py-0.5 text-[11px] font-medium text-primary-300"
+                        title={readingProgressHeading
+                          ? `${readingProgressPercent}% · ${readingProgressHeading}`
+                          : `${readingProgressPercent}% read`}
+                      >
+                        <span class="shrink-0 tabular-nums">
+                          {readingProgressPercent}%
+                        </span>
+                        {#if readingProgressHeading}
+                          <span aria-hidden="true" class="shrink-0 opacity-70">
+                            ·
+                          </span>
+                          <span class="truncate">{readingProgressHeading}</span>
+                        {/if}
+                      </span>
+                    {:else if !isBoostReview && article.read}
+                      <span
+                        class="inline-flex items-center gap-1 text-[11px] font-medium text-surface-300"
                       >
                         <svg
                           xmlns="http://www.w3.org/2000/svg"
-                          width="16"
-                          height="16"
+                          width="12"
+                          height="12"
                           viewBox="0 0 24 24"
                           fill="none"
                           stroke="currentColor"
@@ -6272,92 +5793,127 @@
                           stroke-linejoin="round"
                           aria-hidden="true"
                         >
-                          <path
-                            d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"
-                          />
+                          <path d="m5 12 4 4L19 6" />
                         </svg>
-                        Open discussion
-                      </a>
+                        Read
+                      </span>
                     {/if}
-                    <button
-                      type="button"
-                      class="article-menu-item"
-                      aria-label="Send to external service: {article.title}"
-                      title="Send to external service (Shift+S)"
-                      onclick={(e) => {
-                        closeDisclosureMenu(e.currentTarget);
-                        void sendArticleToExternalService(article);
-                      }}
-                    >
+                    <span class="flex shrink-0 items-center gap-1 tabular-nums">
                       <svg
                         xmlns="http://www.w3.org/2000/svg"
-                        width="16"
-                        height="16"
+                        width="12"
+                        height="12"
                         viewBox="0 0 24 24"
                         fill="none"
                         stroke="currentColor"
                         stroke-width="2"
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                        aria-hidden="true"
                       >
-                        <path d="M22 2 11 13" /><path d="m22 2-7 20-4-9-9-4Z" />
+                        <circle cx="12" cy="12" r="10" /><polyline
+                          points="12 6 12 12 16 14"
+                        />
                       </svg>
-                      Send to external service
-                    </button>
+                      {timeAgo(articleDate)}
+                    </span>
+                  </div>
+                </div>
+              {:else}
+                <div
+                  class="mb-2 flex flex-wrap items-center gap-2 text-xs"
+                  style="color: var(--color-surface-200); text-shadow: 0 1px 3px rgb(0 0 0 / 75%);"
+                >
+                  <span
+                    class="article-source-badge inline-flex items-center px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-white"
+                    style="background: var(--color-primary-500); border-radius: 2px;"
+                  >
+                    <span>
+                      {#if article.feed_title_highlight}
+                        <!-- eslint-disable-next-line svelte/no-at-html-tags -->
+                        {@html sanitizeHtml(article.feed_title_highlight)}
+                      {:else}
+                        {article.feed_title || 'Unknown'}
+                      {/if}
+                    </span>
+                  </span>
+                  {#if clusterMembers.length > 0}
                     <button
                       type="button"
-                      class="article-menu-item"
-                      aria-label="Share {article.title}"
+                      data-cluster-toggle={article.id}
+                      data-card-action
+                      aria-expanded={isClusterExpanded}
+                      aria-controls="cluster-sources-{article.id}"
+                      class="article-cluster-badge inline-flex min-h-11 items-center gap-1 rounded px-2.5 py-2 text-[11px] font-medium text-surface-100 transition-colors hover:bg-surface-700/90 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary-400 md:min-h-0 md:px-2 md:py-0.5"
+                      style="background: rgb(255 255 255 / 14%); border: 1px solid rgb(255 255 255 / 20%);"
+                      onpointerdown={(e) => e.stopPropagation()}
+                      onpointerup={(e) => e.stopPropagation()}
                       onclick={(e) => {
-                        closeDisclosureMenu(e.currentTarget);
-                        void shareArticle(article);
+                        e.stopPropagation();
+                        toggleClusterExpanded(article.id);
                       }}
                     >
+                      <span>
+                        Also in {clusterSiblingFeedCount}
+                        {clusterSiblingFeedCount === 1 ? 'feed' : 'feeds'}
+                      </span>
                       <svg
                         xmlns="http://www.w3.org/2000/svg"
-                        width="16"
-                        height="16"
+                        width="11"
+                        height="11"
                         viewBox="0 0 24 24"
                         fill="none"
                         stroke="currentColor"
-                        stroke-width="2"
+                        stroke-width="2.25"
                         stroke-linecap="round"
                         stroke-linejoin="round"
                         aria-hidden="true"
+                        class="transition-transform duration-150"
+                        class:rotate-180={isClusterExpanded}
                       >
-                        <circle cx="18" cy="5" r="3" /><circle
-                          cx="6"
-                          cy="12"
-                          r="3"
-                        /><circle cx="18" cy="19" r="3" /><path
-                          d="m8.6 13.5 6.8 4"
-                        /><path d="m15.4 6.5-6.8 4" />
+                        <path d="m6 9 6 6 6-6" />
                       </svg>
-                      Share
                     </button>
-                    <button
-                      type="button"
-                      class="article-menu-item"
-                      aria-label={article.read
-                        ? `Mark as unread ${article.title}`
-                        : `Mark as read ${article.title}`}
-                      title={article.read
-                        ? 'Mark as unread (m)'
-                        : 'Mark as read (m)'}
-                      disabled={isPending}
-                      onclick={(e) => {
-                        closeDisclosureMenu(e.currentTarget);
-                        void interact(
-                          article.id,
-                          article.read ? 'unread' : 'read',
-                        );
-                      }}
+                  {/if}
+                  <span class="flex items-center gap-1">
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="12"
+                      height="12"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="2"
+                    >
+                      <circle cx="12" cy="12" r="10" /><polyline
+                        points="12 6 12 12 16 14"
+                      />
+                    </svg>
+                    {timeAgo(articleDate)}
+                  </span>
+                  {#if showSavedProgress && readingProgressPercent !== null}
+                    <span
+                      data-reading-progress-cue
+                      class="ml-auto inline-flex max-w-[16rem] items-center gap-1 truncate rounded-full bg-primary-500/15 px-2 py-0.5 text-[11px] font-medium text-primary-300"
+                      title={readingProgressHeading
+                        ? `${readingProgressPercent}% · ${readingProgressHeading}`
+                        : `${readingProgressPercent}% read`}
+                    >
+                      <span class="shrink-0 tabular-nums">
+                        {readingProgressPercent}%
+                      </span>
+                      {#if readingProgressHeading}
+                        <span aria-hidden="true" class="shrink-0 opacity-70">
+                          ·
+                        </span>
+                        <span class="truncate">{readingProgressHeading}</span>
+                      {/if}
+                    </span>
+                  {:else if !isBoostReview && article.read}
+                    <span
+                      class="ml-auto inline-flex items-center gap-1 text-[11px] font-medium text-surface-300"
                     >
                       <svg
                         xmlns="http://www.w3.org/2000/svg"
-                        width="16"
-                        height="16"
+                        width="12"
+                        height="12"
                         viewBox="0 0 24 24"
                         fill="none"
                         stroke="currentColor"
@@ -6368,69 +5924,732 @@
                       >
                         <path d="m5 12 4 4L19 6" />
                       </svg>
-                      {article.read ? 'Mark as unread' : 'Mark as read'}
-                    </button>
-                    <button
-                      type="button"
-                      class="article-menu-item"
-                      aria-label="Mark above as read {article.title}"
-                      title="Mark above as read (Shift+K)"
-                      disabled={!hasUnreadAbove}
-                      onclick={(e) => {
-                        closeDisclosureMenu(e.currentTarget);
-                        void markPositionalAsRead(article.id, 'above');
-                      }}
-                    >
-                      <svg
-                        xmlns="http://www.w3.org/2000/svg"
-                        width="16"
-                        height="16"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        stroke-width="2"
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                        aria-hidden="true"
-                      >
-                        <path d="m18 15-6-6-6 6" />
-                        <path d="M5 5h14" />
-                      </svg>
-                      Mark above as read
-                    </button>
-                    <button
-                      type="button"
-                      class="article-menu-item"
-                      aria-label="Mark below as read {article.title}"
-                      title="Mark below as read (Shift+J)"
-                      disabled={!hasUnreadBelow}
-                      onclick={(e) => {
-                        closeDisclosureMenu(e.currentTarget);
-                        void markPositionalAsRead(article.id, 'below');
-                      }}
-                    >
-                      <svg
-                        xmlns="http://www.w3.org/2000/svg"
-                        width="16"
-                        height="16"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        stroke-width="2"
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                        aria-hidden="true"
-                      >
-                        <path d="m6 9 6 6 6-6" />
-                        <path d="M5 19h14" />
-                      </svg>
-                      Mark below as read
-                    </button>
+                      Read
+                    </span>
+                  {/if}
+                </div>
+
+                {@render clusterPanelBlock()}
+
+                <h2
+                  id="article-title-{article.id}"
+                  class="text-lg font-bold leading-snug md:text-xl"
+                  style="color: var(--color-surface-50); text-shadow: 0 1px 4px rgb(0 0 0 / 65%);"
+                >
+                  <a
+                    href={articleHref(article)}
+                    target={articleMode(article) === 'tab'
+                      ? '_blank'
+                      : undefined}
+                    rel={articleMode(article) === 'tab'
+                      ? 'noopener noreferrer'
+                      : undefined}
+                    class="article-card-link article-card-title no-underline transition-colors focus-visible:outline-none"
+                    onfocus={() => (focusedIndex = i)}
+                    onauxclick={(e) => handleArticleLinkActivation(e, article)}
+                    onclick={(e) => handleArticleLinkActivation(e, article)}
+                  >
+                    {#if article.title_highlight}
+                      <!-- eslint-disable-next-line svelte/no-at-html-tags -->
+                      {@html sanitizeHtml(article.title_highlight)}
+                    {:else}
+                      {article.title}
+                    {/if}
+                  </a>
+                </h2>
+
+                {#if formattedSummary}
+                  <div
+                    class="mt-1.5 line-clamp-2 text-sm leading-snug prose prose-sm max-w-none"
+                    style="color: var(--color-surface-200); text-shadow: 0 1px 3px rgb(0 0 0 / 65%);"
+                  >
+                    <!-- eslint-disable-next-line svelte/no-at-html-tags -->
+                    {@html formattedSummary}
                   </div>
-                </details>
-              </div>
-            {/if}
+                {/if}
+
+                {@render autoHideAttributionBlock()}
+              {/if}
+            </div>
+
+            <div
+              class={isCompact
+                ? 'relative z-20 flex shrink-0 items-center justify-end gap-0.5 px-[var(--fmm-mobile-gutter)] pb-1.5 md:px-2 md:py-1'
+                : 'relative z-20 mt-auto flex items-center justify-end gap-0.5 px-[var(--fmm-mobile-gutter)] pt-2 pb-2 md:gap-1 md:px-5 md:pt-4 md:pb-3.5'}
+            >
+              {#if isBoostReview}
+                <div
+                  role="presentation"
+                  data-card-action-cluster
+                  class="mr-auto flex items-center"
+                  onpointerdown={(e) => e.stopPropagation()}
+                  onpointerup={(e) => e.stopPropagation()}
+                  onclick={(e) => e.stopPropagation()}
+                >
+                  <ToggleButton
+                    class="card-action-btn"
+                    pressedClass="card-action-btn-saved"
+                    disabled={isPending}
+                    pressed={isSaved}
+                    label="Save"
+                    accessibleLabel={`Save ${article.title}`}
+                    contextKey={article.title}
+                    onpointerdown={(e) => e.stopPropagation()}
+                    onpointerup={(e) => e.stopPropagation()}
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      void interact(article.id, 'save');
+                    }}
+                    title={isSaved ? 'Remove from Saved (s)' : 'Save (s)'}
+                  >
+                    {#snippet icon()}
+                      <svg
+                        xmlns="http://www.w3.org/2000/svg"
+                        width="15"
+                        height="15"
+                        viewBox="0 0 24 24"
+                        fill={isSaved ? 'currentColor' : 'none'}
+                        stroke="currentColor"
+                        stroke-width="2"
+                        aria-hidden="true"
+                      >
+                        <path
+                          d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"
+                        />
+                      </svg>
+                    {/snippet}
+                  </ToggleButton>
+                </div>
+                <div
+                  role="presentation"
+                  data-card-action-cluster
+                  class="ml-auto flex items-center"
+                  onpointerdown={(e) => e.stopPropagation()}
+                  onpointerup={(e) => e.stopPropagation()}
+                  onclick={(e) => e.stopPropagation()}
+                >
+                  <button
+                    type="button"
+                    class="inline-flex items-center gap-2 rounded-sm border px-4 py-2 text-sm font-semibold text-white transition hover:border-primary-400/60 hover:bg-primary-500/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400/60 {article.thumbs_up ||
+                    article.boosted
+                      ? 'border-primary-500/40 bg-primary-500/20 shadow-[0_0_0_1px_rgba(59,130,246,0.2)]'
+                      : 'border-primary-500/20 bg-primary-500/10'}"
+                    aria-disabled={isPending}
+                    aria-busy={isPending}
+                    onpointerdown={(e) => e.stopPropagation()}
+                    onpointerup={(e) => e.stopPropagation()}
+                    onclick={(e) => {
+                      if (guardAriaDisabledClick(e, isPending)) return;
+                      e.stopPropagation();
+                      void interact(article.id, 'boost');
+                    }}
+                    onkeydown={(e) => {
+                      guardAriaDisabledKeydown(e, isPending);
+                    }}
+                    aria-label="Keep &amp; boost {article.title}"
+                    title="Restore to feeds and strongly boost relevance"
+                  >
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="13"
+                      height="13"
+                      viewBox="0 0 24 24"
+                      fill={article.thumbs_up || article.boosted
+                        ? 'currentColor'
+                        : 'none'}
+                      stroke="currentColor"
+                      stroke-width="2"
+                      aria-hidden="true"
+                    >
+                      <path
+                        d="m12 2 2.9 6.2L21 10l-6 3.8L16.7 20 12 16.7 7.3 20 8 13.8 2 10l6.1-1.8Z"
+                      />
+                    </svg>
+                    Keep &amp; boost
+                  </button>
+                </div>
+              {:else}
+                <div
+                  role="presentation"
+                  data-card-action-cluster
+                  class="flex items-center gap-0.5 md:mr-auto md:gap-1"
+                  onpointerdown={(e) => e.stopPropagation()}
+                  onpointerup={(e) => e.stopPropagation()}
+                  onclick={(e) => e.stopPropagation()}
+                >
+                  {#if cardActions.canRestore}
+                    <button
+                      type="button"
+                      class="card-action-btn card-action-desktop"
+                      aria-disabled={isPending}
+                      aria-busy={isPending}
+                      onpointerdown={(e) => e.stopPropagation()}
+                      onpointerup={(e) => e.stopPropagation()}
+                      onclick={(e) => {
+                        if (guardAriaDisabledClick(e, isPending)) return;
+                        e.stopPropagation();
+                        void interact(article.id, 'restore');
+                      }}
+                      onkeydown={(e) => {
+                        guardAriaDisabledKeydown(e, isPending);
+                      }}
+                      aria-label="Restore {article.title}"
+                      title="Restore article"
+                    >
+                      <svg
+                        xmlns="http://www.w3.org/2000/svg"
+                        width="15"
+                        height="15"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="2"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                        aria-hidden="true"
+                      >
+                        <path
+                          d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"
+                        /><path d="M3 3v5h5" />
+                      </svg>
+                      <span class={isCompact ? 'hidden' : undefined}>
+                        Restore
+                      </span>
+                    </button>
+                  {:else if cardActions.canHide}
+                    <button
+                      type="button"
+                      class="card-action-btn card-action-desktop"
+                      aria-disabled={isPending}
+                      aria-busy={isPending}
+                      onpointerdown={(e) => e.stopPropagation()}
+                      onpointerup={(e) => e.stopPropagation()}
+                      onclick={(e) => {
+                        if (guardAriaDisabledClick(e, isPending)) return;
+                        e.stopPropagation();
+                        void interact(article.id, 'hide');
+                      }}
+                      onkeydown={(e) => {
+                        guardAriaDisabledKeydown(e, isPending);
+                      }}
+                      aria-label="Hide {article.title}"
+                      title="Hide article (h)"
+                    >
+                      <svg
+                        xmlns="http://www.w3.org/2000/svg"
+                        width="15"
+                        height="15"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="2"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                        aria-hidden="true"
+                      >
+                        <path d="M3 6h18" /><path
+                          d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"
+                        /><path d="M8 6V4a2 2 0 0 1 2-2h4c1 0 2 1 2 2v2" />
+                      </svg>
+                      <span class={isCompact ? 'hidden' : undefined}>Hide</span>
+                    </button>
+                  {/if}
+                  <ToggleButton
+                    class="card-action-btn"
+                    pressedClass="card-action-btn-saved"
+                    disabled={isPending}
+                    pressed={isSaved}
+                    label="Save"
+                    accessibleLabel={`Save ${article.title}`}
+                    labelClass={isCompact ? 'hidden' : 'hidden md:inline'}
+                    contextKey={article.title}
+                    onpointerdown={(e) => e.stopPropagation()}
+                    onpointerup={(e) => e.stopPropagation()}
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      void interact(article.id, 'save');
+                    }}
+                    title={isSaved ? 'Remove from Saved (s)' : 'Save (s)'}
+                  >
+                    {#snippet icon()}
+                      <svg
+                        xmlns="http://www.w3.org/2000/svg"
+                        width="15"
+                        height="15"
+                        viewBox="0 0 24 24"
+                        fill={isSaved ? 'currentColor' : 'none'}
+                        stroke="currentColor"
+                        stroke-width="2"
+                        aria-hidden="true"
+                      >
+                        <path
+                          d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"
+                        />
+                      </svg>
+                    {/snippet}
+                  </ToggleButton>
+                  {#if discussionHref}
+                    <a
+                      href={discussionHref}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      referrerpolicy="no-referrer"
+                      data-card-action
+                      class="card-action-btn card-action-desktop no-underline"
+                      aria-label="Discuss {article.title}"
+                      title="Open discussion (c)"
+                      onpointerdown={(e) => e.stopPropagation()}
+                      onpointerup={(e) => e.stopPropagation()}
+                      onclick={(e) => e.stopPropagation()}
+                    >
+                      <svg
+                        xmlns="http://www.w3.org/2000/svg"
+                        width="15"
+                        height="15"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="2"
+                        aria-hidden="true"
+                      >
+                        <path
+                          d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"
+                        />
+                      </svg>
+                      <span class={isCompact ? 'hidden' : 'hidden md:inline'}>
+                        Discuss
+                      </span>
+                    </a>
+                  {/if}
+                </div>
+                <div
+                  role="presentation"
+                  data-card-action-cluster
+                  class="flex items-center gap-0.5 md:gap-1"
+                  onpointerdown={(e) => e.stopPropagation()}
+                  onpointerup={(e) => e.stopPropagation()}
+                  onclick={(e) => e.stopPropagation()}
+                >
+                  <ToggleButton
+                    class="card-action-btn"
+                    pressedClass="card-action-btn-liked"
+                    disabled={isPending}
+                    onpointerdown={(e) => e.stopPropagation()}
+                    onpointerup={(e) => e.stopPropagation()}
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      void interact(article.id, 'thumbs_up');
+                    }}
+                    pressed={Boolean(article.thumbs_up)}
+                    label={`Like ${article.title}`}
+                    iconOnly
+                    contextKey={article.title}
+                    title="Like article"
+                  >
+                    {#snippet icon()}
+                      <svg
+                        xmlns="http://www.w3.org/2000/svg"
+                        width="15"
+                        height="15"
+                        viewBox="0 0 24 24"
+                        fill={article.thumbs_up ? 'currentColor' : 'none'}
+                        stroke="currentColor"
+                        stroke-width="2"
+                        aria-hidden="true"
+                      >
+                        <path d="M7 10v12" />
+                        <path
+                          d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2h0a3.13 3.13 0 0 1 3 3.88Z"
+                        />
+                      </svg>
+                    {/snippet}
+                  </ToggleButton>
+                  {#if cardActions.canDislike}
+                    <button
+                      type="button"
+                      class="card-action-btn"
+                      class:card-action-btn-disliked={Boolean(
+                        article.thumbs_down || article.rejected,
+                      )}
+                      aria-disabled={isPending}
+                      aria-busy={isPending}
+                      onpointerdown={(e) => e.stopPropagation()}
+                      onpointerup={(e) => e.stopPropagation()}
+                      onclick={(e) => {
+                        if (guardAriaDisabledClick(e, isPending)) return;
+                        e.stopPropagation();
+                        void interact(article.id, 'thumbs_down');
+                      }}
+                      onkeydown={(e) => {
+                        guardAriaDisabledKeydown(e, isPending);
+                      }}
+                      aria-label="Dislike and hide {article.title}"
+                      title="Dislike and hide article"
+                    >
+                      <svg
+                        xmlns="http://www.w3.org/2000/svg"
+                        width="15"
+                        height="15"
+                        viewBox="0 0 24 24"
+                        fill={article.thumbs_down || article.rejected
+                          ? 'currentColor'
+                          : 'none'}
+                        stroke="currentColor"
+                        stroke-width="2"
+                        aria-hidden="true"
+                      >
+                        <path d="M17 14V2" />
+                        <path
+                          d="M9 18.12 10 14H4.17a2 2 0 0 1-1.92-2.56l2.33-8A2 2 0 0 1 6.5 2H20a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2.76a2 2 0 0 0-1.79 1.11L12 22h0a3.13 3.13 0 0 1-3-3.88Z"
+                        />
+                      </svg>
+                    </button>
+                  {/if}
+                  <details
+                    class="relative"
+                    data-article-overflow
+                    onpointerdown={(e) =>
+                      prepareOverflowPointerDown(e, article)}
+                    onfocusin={handleOverflowFocusIn}
+                    ontoggle={(e) => handleOverflowToggle(e, article)}
+                    use:disclosureMenu={{
+                      groupSelector: '[data-article-overflow]',
+                      onOpenChange: (open) => {
+                        if (!open) {
+                          clearClosedOverflowMenuState(article.id);
+                        }
+                      },
+                    }}
+                  >
+                    <summary
+                      class="card-action-btn list-none"
+                      aria-label="More actions for {article.title}"
+                      title="More actions"
+                    >
+                      <svg
+                        xmlns="http://www.w3.org/2000/svg"
+                        width="16"
+                        height="16"
+                        viewBox="0 0 24 24"
+                        fill="currentColor"
+                        aria-hidden="true"
+                      >
+                        <circle cx="5" cy="12" r="1.5" />
+                        <circle cx="12" cy="12" r="1.5" />
+                        <circle cx="19" cy="12" r="1.5" />
+                      </svg>
+                    </summary>
+                    <div
+                      data-article-overflow-menu
+                      class="absolute right-0 z-40 flex min-w-56 flex-col gap-1 overflow-y-auto overscroll-contain whitespace-nowrap rounded-sm border p-1.5 shadow-2xl backdrop-blur-xl {overflowPlacement ===
+                      'down'
+                        ? 'top-full mt-1.5'
+                        : 'bottom-full mb-1.5'}"
+                      role="group"
+                      aria-label="Article actions"
+                      style="{overflowMaxHeight !== null
+                        ? `max-height: ${overflowMaxHeight}px; `
+                        : ''}background: color-mix(in oklch, var(--color-surface-900) 94%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 15%, transparent);"
+                    >
+                      {#if articleMode(article) === 'tab'}
+                        <a
+                          href={readerAppHref(article)}
+                          class="article-menu-item no-underline"
+                          aria-label="Open in reader {article.title}"
+                          onauxclick={(e) => {
+                            if (e.button === 1 && !e.altKey) {
+                              closeDisclosureMenu(e.currentTarget, {
+                                preventScroll: true,
+                              });
+                              writeReaderQueue();
+                            }
+                          }}
+                          onclick={(e) => {
+                            if (e.button !== 0 || e.altKey) return;
+                            if (e.metaKey || e.ctrlKey || e.shiftKey) {
+                              closeDisclosureMenu(e.currentTarget, {
+                                preventScroll: true,
+                              });
+                              writeReaderQueue();
+                              return;
+                            }
+                            e.preventDefault();
+                            closeDisclosureMenu(e.currentTarget, {
+                              focusSummary: false,
+                            });
+                            void openArticle(article, { modeOverride: 'app' });
+                          }}
+                        >
+                          <svg
+                            xmlns="http://www.w3.org/2000/svg"
+                            width="16"
+                            height="16"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            stroke-width="2"
+                            stroke-linecap="round"
+                            stroke-linejoin="round"
+                            aria-hidden="true"
+                          >
+                            <path
+                              d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"
+                            /><path
+                              d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"
+                            />
+                          </svg>
+                          Open in reader
+                        </a>
+                      {/if}
+                      {#if cardActions.canRestore}
+                        <button
+                          type="button"
+                          class="article-menu-item article-menu-item-mobile md:hidden"
+                          aria-label="Restore {article.title}"
+                          disabled={isPending}
+                          onclick={(e) => {
+                            closeDisclosureMenu(e.currentTarget);
+                            void interact(article.id, 'restore');
+                          }}
+                        >
+                          <svg
+                            xmlns="http://www.w3.org/2000/svg"
+                            width="16"
+                            height="16"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            stroke-width="2"
+                            stroke-linecap="round"
+                            stroke-linejoin="round"
+                            aria-hidden="true"
+                          >
+                            <path
+                              d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"
+                            /><path d="M3 3v5h5" />
+                          </svg>
+                          Restore
+                        </button>
+                      {:else if cardActions.canHide}
+                        <button
+                          type="button"
+                          class="article-menu-item article-menu-item-mobile md:hidden"
+                          aria-label="Hide {article.title}"
+                          disabled={isPending}
+                          onclick={(e) => {
+                            closeDisclosureMenu(e.currentTarget);
+                            void interact(article.id, 'hide');
+                          }}
+                        >
+                          <svg
+                            xmlns="http://www.w3.org/2000/svg"
+                            width="16"
+                            height="16"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            stroke-width="2"
+                            stroke-linecap="round"
+                            stroke-linejoin="round"
+                            aria-hidden="true"
+                          >
+                            <path d="M3 6h18" /><path
+                              d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"
+                            /><path d="M8 6V4a2 2 0 0 1 2-2h4c1 0 2 1 2 2v2" />
+                          </svg>
+                          Hide
+                        </button>
+                      {/if}
+                      {#if discussionHref}
+                        <a
+                          href={discussionHref}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          referrerpolicy="no-referrer"
+                          class="article-menu-item no-underline"
+                          aria-label="Open discussion for {article.title}"
+                          onclick={(e) => {
+                            closeDisclosureMenu(e.currentTarget);
+                          }}
+                        >
+                          <svg
+                            xmlns="http://www.w3.org/2000/svg"
+                            width="16"
+                            height="16"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            stroke-width="2"
+                            stroke-linecap="round"
+                            stroke-linejoin="round"
+                            aria-hidden="true"
+                          >
+                            <path
+                              d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"
+                            />
+                          </svg>
+                          Open discussion
+                        </a>
+                      {/if}
+                      <button
+                        type="button"
+                        class="article-menu-item"
+                        aria-label="Send to external service: {article.title}"
+                        title="Send to external service (Shift+S)"
+                        onclick={(e) => {
+                          closeDisclosureMenu(e.currentTarget);
+                          void sendArticleToExternalService(article);
+                        }}
+                      >
+                        <svg
+                          xmlns="http://www.w3.org/2000/svg"
+                          width="16"
+                          height="16"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="2"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                          aria-hidden="true"
+                        >
+                          <path d="M22 2 11 13" /><path
+                            d="m22 2-7 20-4-9-9-4Z"
+                          />
+                        </svg>
+                        Send to external service
+                      </button>
+                      <button
+                        type="button"
+                        class="article-menu-item"
+                        aria-label="Share {article.title}"
+                        onclick={(e) => {
+                          closeDisclosureMenu(e.currentTarget);
+                          void shareArticle(article);
+                        }}
+                      >
+                        <svg
+                          xmlns="http://www.w3.org/2000/svg"
+                          width="16"
+                          height="16"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="2"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                          aria-hidden="true"
+                        >
+                          <circle cx="18" cy="5" r="3" /><circle
+                            cx="6"
+                            cy="12"
+                            r="3"
+                          /><circle cx="18" cy="19" r="3" /><path
+                            d="m8.6 13.5 6.8 4"
+                          /><path d="m15.4 6.5-6.8 4" />
+                        </svg>
+                        Share
+                      </button>
+                      <button
+                        type="button"
+                        class="article-menu-item"
+                        aria-label={article.read
+                          ? `Mark as unread ${article.title}`
+                          : `Mark as read ${article.title}`}
+                        title={article.read
+                          ? 'Mark as unread (m)'
+                          : 'Mark as read (m)'}
+                        disabled={isPending}
+                        onclick={(e) => {
+                          closeDisclosureMenu(e.currentTarget);
+                          void interact(
+                            article.id,
+                            article.read ? 'unread' : 'read',
+                          );
+                        }}
+                      >
+                        <svg
+                          xmlns="http://www.w3.org/2000/svg"
+                          width="16"
+                          height="16"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="2"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                          aria-hidden="true"
+                        >
+                          <path d="m5 12 4 4L19 6" />
+                        </svg>
+                        {article.read ? 'Mark as unread' : 'Mark as read'}
+                      </button>
+                      <button
+                        type="button"
+                        class="article-menu-item"
+                        aria-label="Mark above as read {article.title}"
+                        title="Mark above as read (Shift+K)"
+                        disabled={!hasUnreadAbove}
+                        onclick={(e) => {
+                          closeDisclosureMenu(e.currentTarget);
+                          void markPositionalAsRead(article.id, 'above');
+                        }}
+                      >
+                        <svg
+                          xmlns="http://www.w3.org/2000/svg"
+                          width="16"
+                          height="16"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="2"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                          aria-hidden="true"
+                        >
+                          <path d="m18 15-6-6-6 6" />
+                          <path d="M5 5h14" />
+                        </svg>
+                        Mark above as read
+                      </button>
+                      <button
+                        type="button"
+                        class="article-menu-item"
+                        aria-label="Mark below as read {article.title}"
+                        title="Mark below as read (Shift+J)"
+                        disabled={!hasUnreadBelow}
+                        onclick={(e) => {
+                          closeDisclosureMenu(e.currentTarget);
+                          void markPositionalAsRead(article.id, 'below');
+                        }}
+                      >
+                        <svg
+                          xmlns="http://www.w3.org/2000/svg"
+                          width="16"
+                          height="16"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="2"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                          aria-hidden="true"
+                        >
+                          <path d="m6 9 6 6 6-6" />
+                          <path d="M5 19h14" />
+                        </svg>
+                        Mark below as read
+                      </button>
+                    </div>
+                  </details>
+                </div>
+              {/if}
+            </div>
           </div>
+          {#if isCompact}
+            {@render clusterPanelBlock()}
+            {@render autoHideAttributionBlock()}
+          {/if}
           {#if showSavedProgress && readingProgressPercent !== null}
             <div
               data-reading-progress-bar
@@ -6646,7 +6865,7 @@
   }
 
   @media (hover: hover) and (pointer: fine) {
-    .article-card:hover:not(.article-swiping) {
+    .article-card:hover:not(.article-swiping):not(.article-card-compact) {
       transform: translate3d(var(--swipe-offset), -2px, 0);
     }
   }

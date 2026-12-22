@@ -9,6 +9,10 @@ import {
   type Mock,
 } from 'vitest';
 import { READER_QUEUE_STORAGE_KEY } from '#lib/reader-queue.ts';
+import {
+  STREAM_DENSITY_STORAGE_KEY,
+  writeStreamDensity,
+} from '#lib/stream-density.ts';
 import { getToasts, removeToast } from '#lib/stores/toast.svelte.ts';
 import { setupDomTestEnv, type DomTestEnv } from '#lib/test-utils/dom.ts';
 import {
@@ -4470,5 +4474,160 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
       env.container.querySelector('#article-fallback-lead'),
     ).not.toBeNull();
     expect(env.container.querySelector('#article-fallback-sib-hn')).toBeNull();
+  });
+
+  it('renders Compact mode without thumbnails or summary excerpts while preserving links, j/k navigation, cluster expansion, and triage actions', async () => {
+    const localStorageMock = createStorageMock();
+    localStorageMock.setItem(STREAM_DENSITY_STORAGE_KEY, 'compact');
+    vi.stubGlobal('localStorage', localStorageMock);
+
+    let registeredHandler: ShortcutViewRegistration | null = null;
+    const shortcutShell: ShortcutShellContext = {
+      focusMainContent: vi.fn(),
+      registerViewHandler(handler) {
+        registeredHandler = handler;
+        return () => {
+          registeredHandler = null;
+        };
+      },
+    };
+
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          success: true,
+          saved: true,
+          read: false,
+          hidden: false,
+          thumbs_up: false,
+          thumbs_down: false,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+
+    mounted = mount(ArticleList, {
+      target: env.container,
+      context: new Map([[SHORTCUT_SHELL_CONTEXT_KEY, shortcutShell]]),
+      props: {
+        articles: [
+          {
+            id: 'compact-1',
+            url: 'https://example.com/compact-1',
+            title: 'Compact Story One',
+            summary: '<p>Detailed summary excerpt that should be hidden</p>',
+            image_url: 'https://example.com/hero-1.jpg',
+            feed_id: 'feed-1',
+            feed_title: 'Systems Daily',
+            published_at: Date.now() - 120_000,
+            read: false,
+            saved: false,
+            hidden: false,
+            clusterMembers: [
+              {
+                id: 'compact-1-sib',
+                feedId: 'feed-2',
+                feedTitle: 'Hacker News',
+                url: 'https://news.ycombinator.com/item?id=101',
+                commentsUrl: 'https://news.ycombinator.com/item?id=101',
+                read: false,
+              },
+            ],
+          },
+          {
+            id: 'compact-2',
+            url: 'https://example.com/compact-2',
+            title: 'Compact Story Two',
+            summary: '<p>Second summary excerpt that should be hidden</p>',
+            image_url: 'https://example.com/hero-2.jpg',
+            feed_id: 'feed-2',
+            feed_title: 'Kernel Notes',
+            published_at: Date.now() - 240_000,
+            read: false,
+            saved: false,
+            hidden: false,
+          },
+        ],
+        totalPages: 1,
+        initialHasMore: false,
+      },
+    });
+    flushSync();
+
+    const grid = env.container.querySelector('.article-feed-grid');
+    expect(grid?.classList.contains('article-feed-grid-compact')).toBe(true);
+    expect(grid?.getAttribute('data-stream-density')).toBe('compact');
+
+    expect(env.container.querySelector('.article-card-media')).toBeNull();
+    expect(env.container.querySelector('.article-card-scrim')).toBeNull();
+    expect(env.container.querySelector('.line-clamp-2')).toBeNull();
+    expect(env.container.textContent).not.toContain(
+      'Detailed summary excerpt that should be hidden',
+    );
+
+    const firstLink = env.container.querySelector<HTMLAnchorElement>(
+      '#article-compact-1 a.article-card-link',
+    );
+    const secondLink = env.container.querySelector<HTMLAnchorElement>(
+      '#article-compact-2 a.article-card-link',
+    );
+    expect(firstLink?.textContent?.trim()).toBe('Compact Story One');
+    expect(secondLink?.textContent?.trim()).toBe('Compact Story Two');
+
+    const jEvent: ShortcutKeyEvent = {
+      key: 'j',
+      shiftKey: false,
+      ctrlKey: false,
+      metaKey: false,
+      altKey: false,
+      preventDefault: vi.fn(),
+    };
+    expect(registeredHandler).not.toBeNull();
+    registeredHandler!.onShortcut?.(jEvent);
+    expect(env.document.activeElement).toBe(firstLink);
+
+    registeredHandler!.onShortcut?.(jEvent);
+    expect(env.document.activeElement).toBe(secondLink);
+
+    const kEvent: ShortcutKeyEvent = {
+      key: 'k',
+      shiftKey: false,
+      ctrlKey: false,
+      metaKey: false,
+      altKey: false,
+      preventDefault: vi.fn(),
+    };
+    registeredHandler!.onShortcut?.(kEvent);
+    expect(env.document.activeElement).toBe(firstLink);
+
+    const clusterToggle = env.container.querySelector<HTMLButtonElement>(
+      '[data-cluster-toggle="compact-1"]',
+    );
+    expect(clusterToggle?.getAttribute('aria-expanded')).toBe('false');
+    clusterToggle?.click();
+    flushSync();
+    expect(clusterToggle?.getAttribute('aria-expanded')).toBe('true');
+    expect(
+      env.container.querySelector('[data-cluster-panel="compact-1"]'),
+    ).not.toBeNull();
+
+    const saveBtn = env.container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Save Compact Story One"]',
+    );
+    expect(saveBtn).not.toBeNull();
+    saveBtn?.click();
+    await vi.waitFor(() => {
+      expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledWith(
+        '/api/article-state',
+        expect.objectContaining({ method: 'POST' }),
+      );
+    });
+
+    // Switching back to cards via writeStreamDensity restores media and summary live.
+    writeStreamDensity('cards');
+    flushSync();
+    expect(grid?.classList.contains('article-feed-grid-compact')).toBe(false);
+    expect(env.container.querySelector('.article-card-media')).not.toBeNull();
+    expect(env.container.querySelector('.line-clamp-2')).not.toBeNull();
   });
 });

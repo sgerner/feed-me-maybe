@@ -95,5 +95,13 @@ describe('FeedToolbar', () => {
     expect(body).toContain('title="Quick jump (⌘K)"');
     expect(body).toContain('<span>Jump</span>');
     expect(body).toContain('id="search-filter-group"');
+    expect(body).toContain('role="group"');
+    expect(body).toContain('aria-label="Stream density"');
+    expect(body).toContain('data-stream-density-option="cards"');
+    expect(body).toContain('data-stream-density-option="compact"');
+    expect(body).toContain('aria-pressed="true"');
+    expect(body).toContain('aria-pressed="false"');
+    expect(body).toContain('Cards');
+    expect(body).toContain('Compact');
   });
 });

@@ -35,6 +35,16 @@
     guardAriaDisabledKeydown,
   } from '#lib/utils/focus.ts';
   import {
+    DEFAULT_STREAM_DENSITY,
+    isStreamDensityStorageEvent,
+    readStreamDensity,
+    resolveStreamDensityFromEvent,
+    STREAM_DENSITY_CHANGED_EVENT,
+    STREAM_DENSITY_OPTIONS,
+    writeStreamDensity,
+    type StreamDensity,
+  } from '#lib/stream-density.ts';
+  import {
     DEFAULT_SPEECH_AUTO_ADVANCE,
     getAvailableSpeechVoices,
     groupSpeechVoicesByLanguage,
@@ -371,7 +381,10 @@
     return matched ? matched.voiceURI || matched.name : '';
   });
 
+  let streamDensity = $state<StreamDensity>(DEFAULT_STREAM_DENSITY);
+
   onMount(() => {
+    streamDensity = readStreamDensity();
     preferredSpeechVoice = readStoredSpeechVoice();
     speechAutoAdvance = readStoredSpeechAutoAdvance();
     speechVoices = getAvailableSpeechVoices();
@@ -395,6 +408,10 @@
     const handleOfflineDataChanged = () => {
       void refreshOfflineSummary();
     };
+    const syncStreamDensity = (event?: Event) => {
+      if (!isStreamDensityStorageEvent(event)) return;
+      streamDensity = resolveStreamDensityFromEvent(event);
+    };
     const syncSpeechPreferences = (event?: Event) => {
       if (
         event &&
@@ -413,6 +430,8 @@
     if (synth && typeof synth.addEventListener === 'function') {
       synth.addEventListener('voiceschanged', refreshVoices);
     }
+    window.addEventListener('storage', syncStreamDensity);
+    window.addEventListener(STREAM_DENSITY_CHANGED_EVENT, syncStreamDensity);
     window.addEventListener('storage', syncSpeechPreferences);
     window.addEventListener(
       SPEECH_PREFERENCES_CHANGED_EVENT,
@@ -433,6 +452,11 @@
       if (synth && typeof synth.removeEventListener === 'function') {
         synth.removeEventListener('voiceschanged', refreshVoices);
       }
+      window.removeEventListener('storage', syncStreamDensity);
+      window.removeEventListener(
+        STREAM_DENSITY_CHANGED_EVENT,
+        syncStreamDensity,
+      );
       window.removeEventListener('storage', syncSpeechPreferences);
       window.removeEventListener(
         SPEECH_PREFERENCES_CHANGED_EVENT,
@@ -450,6 +474,11 @@
       );
     };
   });
+
+  function handleSettingsStreamDensityChange(next: StreamDensity): void {
+    if (streamDensity === next) return;
+    streamDensity = writeStreamDensity(next);
+  }
 
   function handleSettingsVoiceChange(event: Event): void {
     const selectEl = event.currentTarget as HTMLSelectElement | null;
@@ -891,6 +920,41 @@
         {/if}
       </div>
     </form>
+
+    <div class="mt-5 border-t border-white/10 pt-4">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h3
+            class="text-xs font-semibold tracking-wide text-surface-200 uppercase"
+          >
+            Stream density
+          </h3>
+          <p class="mt-1 text-xs leading-5 text-surface-300">
+            Choose between rich media cards and a compact headline list. Saved
+            on this device and applies immediately across all streams.
+          </p>
+        </div>
+        <div
+          class="feed-sort-tabs"
+          role="group"
+          aria-label="Stream density"
+          data-settings-stream-density
+        >
+          {#each STREAM_DENSITY_OPTIONS as option (option.value)}
+            <button
+              type="button"
+              class="feed-sort-tab min-h-11"
+              class:feed-sort-tab-active={streamDensity === option.value}
+              aria-pressed={streamDensity === option.value}
+              data-settings-stream-density-option={option.value}
+              onclick={() => handleSettingsStreamDensityChange(option.value)}
+            >
+              {option.label}
+            </button>
+          {/each}
+        </div>
+      </div>
+    </div>
 
     <div class="mt-5 border-t border-white/10 pt-4">
       <h3
