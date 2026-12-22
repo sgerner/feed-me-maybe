@@ -1,9 +1,7 @@
-import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { closeDb, getDb } from '#lib/server/db/index.ts';
-import { initializeDatabase } from '#lib/server/db/migrate.ts';
+import { getDb } from '#lib/server/db/index.ts';
+import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
 import { updateArticleExtractedContent } from '#lib/server/feed/article-crawl.ts';
 import { commitFetchedFeedResult } from '#lib/server/feed/ingester.ts';
 import { listHistoryArticles } from '#lib/server/history.ts';
@@ -18,31 +16,24 @@ function repeatWords(count: number, word = 'signal'): string {
 }
 
 describe('stored reading_time_minutes persistence and queries', () => {
-  let tempDir: string;
-  let originalDatabasePath: string | undefined;
+  let testDb: TestDbHandle;
 
   beforeEach(() => {
-    originalDatabasePath = process.env.DATABASE_PATH;
-    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fmm-reading-time-'));
-    process.env.DATABASE_PATH = path.join(tempDir, 'test.db');
-    closeDb();
-    initializeDatabase();
+    testDb = createTestDb('fmm-reading-time-');
   });
 
   afterEach(() => {
-    closeDb();
-    if (originalDatabasePath === undefined) {
-      delete process.env.DATABASE_PATH;
-    } else {
-      process.env.DATABASE_PATH = originalDatabasePath;
-    }
-    fs.rmSync(tempDir, { recursive: true, force: true });
+    testDb.cleanup();
     vi.restoreAllMocks();
   });
 
   it('persists reading_time_minutes on full-text insert, suppresses summary stubs, updates on crawl, and returns across queries', async () => {
+    expect(getDb()).toBe(testDb.db);
+    expect(path.resolve(testDb.dbPath)).not.toBe(
+      path.resolve('./data/feed-me-maybe.db'),
+    );
+
     const db = getDb();
-    db.exec('DELETE FROM articles; DELETE FROM feeds;');
     const now = Date.now();
     db.prepare(
       `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
