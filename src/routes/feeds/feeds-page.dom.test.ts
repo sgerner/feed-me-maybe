@@ -4359,6 +4359,8 @@ describe('feeds page batch delete alertdialog accessibility', () => {
 
       const container = target.querySelector('[data-subscribe-bookmarklet]');
       expect(container).not.toBeNull();
+      expect(container?.classList.contains('max-w-full')).toBe(true);
+      expect(container?.classList.contains('flex-wrap')).toBe(true);
 
       const anchor = container?.querySelector('a') as HTMLAnchorElement | null;
       expect(anchor).not.toBeNull();

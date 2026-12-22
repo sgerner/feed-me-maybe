@@ -2540,7 +2540,7 @@
       </div>
       {#if subscribeBookmarkletHref}
         <div
-          class="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.03] p-1"
+          class="inline-flex max-w-full flex-wrap items-center gap-1 rounded-lg border border-white/10 bg-white/[0.03] p-1"
           role="group"
           aria-label="Browser subscribe bookmarklet"
           data-subscribe-bookmarklet
