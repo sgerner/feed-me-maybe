@@ -102,6 +102,7 @@
     extractArticleHeadings,
     extractSameDocumentFragment,
     formatContent,
+    formatReadingTimeMinutes,
     parseSrcsetCandidates,
     renderContent,
     resolveReaderAnchorFocusTarget,
@@ -272,6 +273,7 @@
     archive_title?: string | null;
     has_archive_content?: boolean | number | null;
     body_origin?: string | null;
+    reading_time_minutes?: number | null;
     image_url?: string | null;
     enclosure_url?: string | null;
     enclosure_type?: string | null;
@@ -499,6 +501,7 @@
   let fetchedContent = $state<string | null>(null);
   let fetchedAiSummary = $state<string | null | undefined>(undefined);
   let crawledImageUrl = $state<string | null>(null);
+  let crawledReadingTimeMinutes = $state<number | null | undefined>(undefined);
   let crawlStatus = $state<ReaderCrawlStatus>(
     untrack(() => pageData.crawlStatus ?? 'idle'),
   );
@@ -786,6 +789,14 @@
     fullTextContent ?? feedHtmlContent ?? article.content,
   );
   const heroImageUrl = $derived(crawledImageUrl ?? article.image_url ?? null);
+  const effectiveReadingTimeMinutes = $derived(
+    crawledReadingTimeMinutes !== undefined
+      ? crawledReadingTimeMinutes
+      : (article.reading_time_minutes ?? null),
+  );
+  const readingTimeLabel = $derived(
+    formatReadingTimeMinutes(effectiveReadingTimeMinutes),
+  );
   const effectiveArchiveUrl = $derived(
     fetchedArchiveUrl ?? (article.archive_url?.trim() || null) ?? undefined,
   );
@@ -1804,6 +1815,8 @@
         fallback?.has_archive_content ??
         Boolean(fallback?.archive_content?.trim()),
       body_origin: source.body_origin ?? fallback?.body_origin ?? null,
+      reading_time_minutes:
+        source.reading_time_minutes ?? fallback?.reading_time_minutes ?? null,
       image_url: source.image_url ?? fallback?.image_url ?? null,
       enclosure_url: source.enclosure_url ?? fallback?.enclosure_url ?? null,
       enclosure_type: source.enclosure_type ?? fallback?.enclosure_type ?? null,
@@ -2150,6 +2163,7 @@
       fetchedContent = null;
       fetchedAiSummary = undefined;
       crawledImageUrl = null;
+      crawledReadingTimeMinutes = undefined;
       crawlStatus = pageData.crawlStatus ?? 'idle';
       fetchingContent = false;
       fetchContentError = '';
@@ -2411,6 +2425,7 @@
       body_origin: hasLoadedFullText
         ? 'crawled'
         : (article.body_origin ?? null),
+      reading_time_minutes: effectiveReadingTimeMinutes,
       image_url: heroImageUrl,
       language: article.language ?? null,
       published_at: article.published_at,
@@ -2596,6 +2611,7 @@
               content?: string;
               image_url?: string | null;
               body_origin?: string | null;
+              reading_time_minutes?: number | null;
             }>;
           };
           const found = payload.articles?.find(
@@ -2609,6 +2625,16 @@
           }
           if (!detail.bodyOrigin && found?.body_origin) {
             detail = { ...detail, bodyOrigin: found.body_origin };
+          }
+          if (
+            detail.readingTimeMinutes === undefined &&
+            found &&
+            'reading_time_minutes' in found
+          ) {
+            detail = {
+              ...detail,
+              readingTimeMinutes: found.reading_time_minutes ?? null,
+            };
           }
         }
       } catch {
@@ -2651,6 +2677,9 @@
     }
 
     fetchedContent = upgrade.nextContent;
+    if (detail.readingTimeMinutes !== undefined) {
+      crawledReadingTimeMinutes = detail.readingTimeMinutes;
+    }
     if (upgrade.nextImageUrl && !article.image_url) {
       crawledImageUrl = upgrade.nextImageUrl;
       heroImageBroken = false;
@@ -2712,6 +2741,7 @@
           content?: string | null;
           image_url?: string | null;
           body_origin?: string | null;
+          reading_time_minutes?: number | null;
           crawl_status?: 'idle' | 'pending' | 'failed' | null;
         }>;
       };
@@ -2732,6 +2762,9 @@
           content: found.content,
           imageUrl: found.image_url ?? null,
           bodyOrigin: found.body_origin ?? null,
+          ...('reading_time_minutes' in found
+            ? { readingTimeMinutes: found.reading_time_minutes ?? null }
+            : {}),
         });
         return;
       }
@@ -6521,6 +6554,14 @@
           selectedContentSource = 'archive';
         } else {
           fetchedContent = result.content ?? null;
+          if ('reading_time_minutes' in result) {
+            crawledReadingTimeMinutes =
+              typeof result.reading_time_minutes === 'number' &&
+              Number.isInteger(result.reading_time_minutes) &&
+              result.reading_time_minutes > 0
+                ? result.reading_time_minutes
+                : null;
+          }
           if ('ai_summary' in result) {
             fetchedAiSummary = result.ai_summary ?? null;
           }
@@ -7522,6 +7563,28 @@
                   })
                 : ''}
             </span>
+            {#if readingTimeLabel}
+              <span
+                data-reading-time-cue
+                class="flex items-center gap-1 tabular-nums"
+              >
+                <svg
+                  xmlns="http://www.w3.org/2000/svg"
+                  width="12"
+                  height="12"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  aria-hidden="true"
+                >
+                  <circle cx="12" cy="12" r="10" /><polyline
+                    points="12 6 12 12 16 14"
+                  />
+                </svg>
+                {readingTimeLabel}
+              </span>
+            {/if}
             {#if article.feed_site_url}
               <a
                 href={article.feed_site_url}

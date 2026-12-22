@@ -20,6 +20,7 @@ import {
   getScoreHistoryWatermark,
   getServerStateRevision,
 } from '#lib/server/state-revision.ts';
+import { readingTimeSelectExpression } from '#lib/server/reading-time.ts';
 import type { AutoHideAttributionFeature } from '#lib/utils/preference-format.ts';
 
 const DEFAULT_FEED_PAGE_LIMIT = 25;
@@ -48,6 +49,7 @@ export type FeedArticleRow = {
   matched_features?: AutoHideAttributionFeature[];
   heuristic_score: number | null;
   combined_score: number | null;
+  reading_time_minutes?: number | null;
   feed_title: string | null;
   feed_url: string | null;
   feed_open_mode: string | null;
@@ -117,6 +119,10 @@ const FEED_ARTICLE_COLUMNS = `
   a.heuristic_score, a.combined_score,
   f.title as feed_title, f.url as feed_url, f.open_mode as feed_open_mode, f.category as feed_category
 `;
+
+function feedArticleColumnsSql(db: ReturnType<typeof getDb>): string {
+  return `${FEED_ARTICLE_COLUMNS}, ${readingTimeSelectExpression(db, 'a')}`;
+}
 
 export function buildAutoHiddenFeedQuery(
   selectColumns: string,
@@ -266,7 +272,7 @@ export function getFeedArticles(
             ORDER BY ${chronologicalOrderByClause(sort, 'a')}
             LIMIT ? OFFSET ?
           )
-          SELECT ${FEED_ARTICLE_COLUMNS},
+          SELECT ${feedArticleColumnsSql(db)},
                  'preference_model' as hide_reason,
                  p.effective_score AS _cursor_score,
                  p.effective_ts AS _cursor_ts
@@ -321,7 +327,7 @@ export function getFeedArticles(
             ORDER BY effective_score DESC, effective_ts DESC, id DESC
             LIMIT ? OFFSET ?
           )
-          SELECT ${FEED_ARTICLE_COLUMNS},
+          SELECT ${feedArticleColumnsSql(db)},
                  'preference_model' as hide_reason,
                  p.effective_score AS _cursor_score,
                  p.effective_ts AS _cursor_ts
@@ -531,7 +537,7 @@ export function getFeedArticles(
           ORDER BY ${chronologicalOrderByClause(sort, 'a')}
           LIMIT ? OFFSET ?
         )
-        SELECT ${FEED_ARTICLE_COLUMNS},
+        SELECT ${feedArticleColumnsSql(db)},
                p.effective_score AS _cursor_score,
                p.effective_ts AS _cursor_ts
         FROM page p
@@ -657,7 +663,7 @@ export function getFeedArticles(
           ORDER BY effective_score DESC, effective_ts DESC, id DESC
           LIMIT ? OFFSET ?
         )
-        SELECT ${FEED_ARTICLE_COLUMNS},
+        SELECT ${feedArticleColumnsSql(db)},
                p.effective_score AS _cursor_score,
                p.effective_ts AS _cursor_ts
         FROM page p

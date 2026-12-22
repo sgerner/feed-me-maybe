@@ -14,6 +14,7 @@ import {
   savedOrderByClause,
   savedTimestampExpression,
 } from '#lib/server/ranking.ts';
+import { readingTimeSelectExpression } from '#lib/server/reading-time.ts';
 import {
   captureStateSnapshot,
   verifyClientStateAnchor,
@@ -27,6 +28,7 @@ type SavedRowWithCursor = OfflineArticle & {
 export const load: PageServerLoad = async ({ locals, url, request }) => {
   if (!locals.sessionId) throw error(401, 'Unauthorized');
   const db = getDb();
+  const readingTimeExpr = readingTimeSelectExpression(db, 'a');
   const hideReasonExpr = buildOptionalHideReasonExpression('a');
   const stateChangedExpr = `CASE WHEN COALESCE(a.hidden, 0) = 1 OR COALESCE(a.rejected, 0) = 1 OR COALESCE(a.thumbs_down, 0) = 1 THEN COALESCE(a.hidden_at, a.rejected_at, a.fetched_at) ELSE NULL END`;
   const page = Math.max(
@@ -87,6 +89,7 @@ export const load: PageServerLoad = async ({ locals, url, request }) => {
            a.image_url, a.published_at, a.fetched_at, a.updated_at, a.saved, a.read, a.read_at,
            a.hidden, a.rejected, a.thumbs_up, a.boosted, a.thumbs_down,
            a.cleared_at, a.heuristic_score, a.combined_score,
+           ${readingTimeExpr},
            a.reading_progress_ratio, a.reading_checkpoint_heading_id,
            a.reading_checkpoint_heading_text, a.reading_checkpoint_updated_at,
            (${hideReasonExpr}) as hide_reason,

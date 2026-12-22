@@ -15,6 +15,7 @@ import {
   getScoreHistoryWatermark,
   getServerStateRevision,
 } from '#lib/server/state-revision.ts';
+import { readingTimeSelectExpression } from '#lib/server/reading-time.ts';
 import { resolveArticleDiscussionUrl } from '#lib/utils/article-links.ts';
 
 export {
@@ -860,6 +861,10 @@ const ARTICLE_COLUMNS = `
   f.title as feed_title, f.category as feed_category, f.url as feed_url, f.open_mode as feed_open_mode
 `;
 
+function articleColumnsSql(db: Database.Database): string {
+  return `${ARTICLE_COLUMNS}, ${readingTimeSelectExpression(db, 'a')}`;
+}
+
 export type ArticleClusterMember = {
   id: string;
   feedId: string;
@@ -1095,7 +1100,7 @@ function executeGlobalArticleQuery(
           ORDER BY ${chronologicalOrderByClause(sort, 'a')}
           LIMIT ? OFFSET ?
         )
-        SELECT ${ARTICLE_COLUMNS},
+        SELECT ${articleColumnsSql(db)},
                p.effective_ts AS _cursor_ts,
                (
                  SELECT json_group_array(
@@ -1146,7 +1151,7 @@ function executeGlobalArticleQuery(
         ORDER BY ${chronologicalOrderByClause(sort, 'a')}
         LIMIT ? OFFSET ?
       )
-      SELECT ${ARTICLE_COLUMNS},
+      SELECT ${articleColumnsSql(db)},
              p.effective_ts AS _cursor_ts
       FROM page p
       CROSS JOIN articles a ON a.id = p.id
@@ -1249,7 +1254,7 @@ function executeGlobalArticleQuery(
         ORDER BY effective_score DESC, effective_ts DESC, id DESC
         LIMIT ? OFFSET ?
       )
-      SELECT ${ARTICLE_COLUMNS},
+      SELECT ${articleColumnsSql(db)},
              p.effective_score AS _cursor_score,
              p.effective_ts AS _cursor_ts,
              ${CLUSTER_MEMBERS_SELECT_SQL}
@@ -1292,7 +1297,7 @@ function executeGlobalArticleQuery(
       ORDER BY effective_score DESC, effective_ts DESC, id DESC
       LIMIT ? OFFSET ?
     )
-    SELECT ${ARTICLE_COLUMNS},
+    SELECT ${articleColumnsSql(db)},
            p.effective_score AS _cursor_score,
            p.effective_ts AS _cursor_ts
     FROM page p
@@ -1528,7 +1533,7 @@ export function queryGlobalArticleRankingByIds(
   const idPlaceholders = articleIds.map(() => '?').join(', ');
   if (sort === 'newest' || sort === 'oldest') {
     const query = `
-      SELECT ${ARTICLE_COLUMNS}
+      SELECT ${articleColumnsSql(db)}
       FROM articles a
       JOIN feeds f ON f.id = a.feed_id
       WHERE (${whereClause}) AND a.id IN (${idPlaceholders})
@@ -1539,7 +1544,7 @@ export function queryGlobalArticleRankingByIds(
 
   const query = `
     WITH ${buildFeedDiversityCte(whereClause)}
-    SELECT ${ARTICLE_COLUMNS}
+    SELECT ${articleColumnsSql(db)}
     FROM ranked_article_ids p
     JOIN articles a ON a.id = p.id
     JOIN feeds f ON f.id = a.feed_id

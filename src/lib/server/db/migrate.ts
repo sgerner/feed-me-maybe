@@ -2412,6 +2412,13 @@ const migrations: Migration[] = [
       `);
     },
   },
+  {
+    version: 240,
+    name: 'article_reading_time_minutes',
+    apply: (db) => {
+      ensureColumn(db, 'articles', 'reading_time_minutes', 'INTEGER');
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {

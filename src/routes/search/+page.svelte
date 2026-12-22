@@ -122,6 +122,7 @@
     image_url?: string | null;
     published_at?: number | null;
     fetched_at?: number | null;
+    reading_time_minutes?: number | null;
     feed_title?: string | null;
     feed_title_highlight?: string | null;
     title_highlight?: string | null;
@@ -774,6 +775,10 @@
       read_at:
         (article.readAt as number | null) ??
         (article.read_at as number | null) ??
+        null,
+      reading_time_minutes:
+        (article.readingTimeMinutes as number | null) ??
+        (article.reading_time_minutes as number | null) ??
         null,
       saved: Boolean(article.saved),
       hidden: Boolean(article.hidden),

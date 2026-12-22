@@ -9,6 +9,7 @@ import {
   encodeArticleCursor,
   type ArticleCursor,
 } from '#lib/server/ranking.ts';
+import { readingTimeSelectExpression } from '#lib/server/reading-time.ts';
 import {
   bumpServerStateRevision,
   captureStateSnapshot,
@@ -422,6 +423,7 @@ export function listHistoryArticles(
 
   const effectiveOffset = decodedCursor ? 0 : offset;
   const orderDir = sort === 'oldest' ? 'ASC' : 'DESC';
+  const readingTimeExpr = readingTimeSelectExpression(db, 'a');
 
   const rows = db
     .prepare(
@@ -429,6 +431,7 @@ export function listHistoryArticles(
               a.categories, a.published_at, a.fetched_at, a.updated_at, a.read, a.read_at, a.saved,
               a.hidden, a.thumbs_up, a.boosted, a.thumbs_down, a.rejected,
               a.heuristic_score, a.combined_score,
+              ${readingTimeExpr},
               CASE WHEN a.hidden = 1 THEN 1 ELSE 0 END AS hide_on_open,
               ${readExpr} AS _cursor_ts,
               f.title AS feed_title, f.url AS feed_url,
