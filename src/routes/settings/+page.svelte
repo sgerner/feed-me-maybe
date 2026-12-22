@@ -811,7 +811,40 @@
             {/each}
           </select>
         </label>
-        <label class="flex min-h-11 items-center gap-3 md:pt-5">
+        <label class="label">
+          <span class="mb-1 block text-xs text-surface-300">
+            Auto-mark unread as read after (days)
+          </span>
+          <input
+            id="auto-mark-read-days"
+            name="autoMarkReadDays"
+            type="number"
+            min="0"
+            max="365"
+            step="1"
+            value={data.autoMarkReadDays ?? 0}
+            oninput={() => {
+              articleSettingsMessage = '';
+            }}
+            class="input glass-input text-sm"
+            required
+            aria-invalid={form?.action === 'updateArticleSettings' &&
+            form?.field === 'autoMarkReadDays'
+              ? 'true'
+              : undefined}
+            aria-describedby={form?.action === 'updateArticleSettings' &&
+            form?.error
+              ? 'auto-mark-read-days-help article-settings-error'
+              : 'auto-mark-read-days-help'}
+          />
+          <span
+            id="auto-mark-read-days-help"
+            class="mt-1 block text-xs text-surface-300"
+          >
+            0 disables automatic expiration. Saved bookmarks are never expired.
+          </span>
+        </label>
+        <label class="flex min-h-11 items-center gap-3">
           <input
             type="checkbox"
             name="hideOnOpen"

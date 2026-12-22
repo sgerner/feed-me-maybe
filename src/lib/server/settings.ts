@@ -757,6 +757,52 @@ function applyRestoredNegativePreferences(): void {
   }
 }
 
+export const MIN_AUTO_MARK_READ_DAYS = 0;
+export const MAX_AUTO_MARK_READ_DAYS = 365;
+
+function normalizeAutoMarkReadDays(raw: unknown): number | null {
+  if (typeof raw === 'number') {
+    return Number.isInteger(raw) &&
+      raw >= MIN_AUTO_MARK_READ_DAYS &&
+      raw <= MAX_AUTO_MARK_READ_DAYS
+      ? raw
+      : null;
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!/^\d+$/.test(trimmed)) return null;
+    const parsed = Number(trimmed);
+    return Number.isInteger(parsed) &&
+      parsed >= MIN_AUTO_MARK_READ_DAYS &&
+      parsed <= MAX_AUTO_MARK_READ_DAYS
+      ? parsed
+      : null;
+  }
+  return null;
+}
+
+export function getGlobalAutoMarkReadDays(
+  db: Database.Database = getDb(),
+): number {
+  const row = db
+    .prepare("SELECT value FROM app_settings WHERE key = 'auto_mark_read_days'")
+    .get() as { value: string } | undefined;
+  return normalizeAutoMarkReadDays(row?.value) ?? 0;
+}
+
+export function resolveEffectiveAutoMarkReadDays(
+  feedAutoMarkReadDays: number | null | undefined,
+  globalAutoMarkReadDays: number,
+): number {
+  const normalizedGlobal =
+    normalizeAutoMarkReadDays(globalAutoMarkReadDays) ?? 0;
+  if (feedAutoMarkReadDays === null || feedAutoMarkReadDays === undefined) {
+    return normalizedGlobal;
+  }
+  const normalizedFeed = normalizeAutoMarkReadDays(feedAutoMarkReadDays);
+  return normalizedFeed ?? normalizedGlobal;
+}
+
 export function getGlobalStreamDefaults(db: Database.Database = getDb()): {
   defaultArticleSort: ArticleSort;
   defaultFeedFilter: FeedFilter;

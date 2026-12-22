@@ -3288,4 +3288,146 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
       }),
     );
   });
+
+  it('renders per-feed Auto-Mark Read Override with dirty badge, validation, and PATCH API persistence', async () => {
+    const { createTestDb, insertTestFeed } =
+      await import('#lib/server/db/test-db.ts');
+    const { PATCH } = await import('../../api/feeds/[id]/+server');
+    const { load: loadFeedDetail } = await import('./+page.server');
+    const testDb = createTestDb('feed-detail-auto-expire-');
+    try {
+      const db = testDb.db;
+      const now = Date.now();
+      db.prepare(
+        "UPDATE app_settings SET value = '14', updated_at = ? WHERE key = 'auto_mark_read_days'",
+      ).run(now);
+      const feedId = insertTestFeed(db, {
+        id: 'feed-expire-1',
+        url: 'https://expire.example.com/rss.xml',
+        title: 'Expire Test Feed',
+        enabled: 1,
+        now,
+      });
+
+      const loaded = (await loadFeedDetail({
+        locals: { sessionId: 'sess-1' },
+        params: { id: feedId },
+        url: new URL(`http://localhost/feeds/${feedId}`),
+      } as never)) as {
+        globalAutoMarkReadDays: number;
+        feed: { auto_mark_read_days: number | null };
+      };
+      expect(loaded.globalAutoMarkReadDays).toBe(14);
+      expect(loaded.feed.auto_mark_read_days).toBeNull();
+
+      // PATCH API rejects invalid values with HTTP 400
+      for (const badVal of [-1, 1.5, 366, 'not-a-number']) {
+        const res = await PATCH({
+          params: { id: feedId },
+          locals: { sessionId: 'sess-1' },
+          request: new Request(`http://localhost/api/feeds/${feedId}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ auto_mark_read_days: badVal }),
+          }),
+        } as never);
+        expect(res.status).toBe(400);
+      }
+
+      // PATCH API accepts 0 (Never), 3 (days), and null (inherit global)
+      for (const validVal of [0, 3, null]) {
+        const res = await PATCH({
+          params: { id: feedId },
+          locals: { sessionId: 'sess-1' },
+          request: new Request(`http://localhost/api/feeds/${feedId}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ auto_mark_read_days: validVal }),
+          }),
+        } as never);
+        expect(res.status).toBe(200);
+        const body = (await res.json()) as {
+          feed: { auto_mark_read_days: number | null };
+        };
+        expect(body.feed.auto_mark_read_days).toBe(validVal);
+      }
+    } finally {
+      testDb.cleanup();
+    }
+
+    // DOM test: placeholder shows global default, dirty badge appears, invalid value shows error, valid 0 submits PATCH
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        feed: {
+          id: 'feed-1',
+          url: 'https://alpha.example.com/rss.xml',
+          title: 'Alpha Feed',
+          category: 'Engineering',
+          enabled: 1,
+          error_count: 0,
+          auto_mark_read_days: 0,
+        },
+        health: null,
+      }),
+    });
+
+    const target = mountFeedDetail({
+      globalAutoMarkReadDays: 14,
+      feed: {
+        id: 'feed-1',
+        url: 'https://alpha.example.com/rss.xml',
+        title: 'Alpha Feed',
+        category: 'Engineering',
+        enabled: 1,
+        error_count: 0,
+        auto_mark_read_days: null,
+      },
+    });
+
+    const settingsBtn = Array.from(target.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.includes('Settings'),
+    );
+    expect(settingsBtn).toBeDefined();
+    settingsBtn!.click();
+    await flushUi();
+
+    const overrideInput = target.querySelector<HTMLInputElement>(
+      '#feed-auto-mark-read-days',
+    );
+    expect(overrideInput).not.toBeNull();
+    expect(overrideInput!.placeholder).toBe('Use global default (14d)');
+
+    // Edit to invalid value 400 -> dirty badge appears, saving fails client-side validation
+    overrideInput!.value = '400';
+    overrideInput!.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+    expect(overrideInput!.closest('label')?.textContent).toContain('Modified');
+
+    const saveBtn = findButtonByText(target, 'Save Changes');
+    saveBtn.click();
+    await flushUi();
+    expect(overrideInput!.getAttribute('aria-invalid')).toBe('true');
+    expect(target.querySelector('#feed-settings-error')?.textContent).toContain(
+      '0 to 365',
+    );
+    expect(mocks.fetchWithCsrf).not.toHaveBeenCalled();
+
+    // Edit to valid 0 (Never) -> clears error and sends PATCH payload { auto_mark_read_days: 0 }
+    overrideInput!.value = '0';
+    overrideInput!.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+    expect(overrideInput!.getAttribute('aria-invalid')).toBeNull();
+
+    saveBtn.click();
+    await flushUi();
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledWith(
+      '/api/feeds/feed-1',
+      expect.objectContaining({
+        method: 'PATCH',
+        body: JSON.stringify({ auto_mark_read_days: 0 }),
+      }),
+    );
+  });
 });

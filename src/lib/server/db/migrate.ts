@@ -2412,6 +2412,13 @@ const migrations: Migration[] = [
       `);
     },
   },
+  {
+    version: 240,
+    name: 'feed_auto_mark_read_days',
+    apply: (db) => {
+      ensureColumn(db, 'feeds', 'auto_mark_read_days', 'INTEGER');
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {
@@ -2829,6 +2836,9 @@ export function initializeDatabase(): void {
   ).run(Date.now());
   db.prepare(
     "INSERT OR IGNORE INTO app_settings (key, value, updated_at) VALUES ('default_feed_filter', 'all', ?)",
+  ).run(Date.now());
+  db.prepare(
+    "INSERT OR IGNORE INTO app_settings (key, value, updated_at) VALUES ('auto_mark_read_days', '0', ?)",
   ).run(Date.now());
 
   initializedConnections.add(db);
