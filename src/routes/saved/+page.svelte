@@ -27,6 +27,7 @@
     isArticleInProgress,
     OFFLINE_ARTICLES_CHANGED_EVENT,
     reconcileArticlesWithOfflineState,
+    recordSettledOnlineSave,
     refreshOfflineArticleBodies,
     SAVED_FEED_TOKEN_CALLOUT_DISMISSED_STORAGE_KEY,
     shouldIgnoreStaleOfflineFallback,
@@ -422,6 +423,7 @@
       const payload = (await response.json().catch(() => null)) as {
         article?: OfflineArticle;
         alreadyExisted?: boolean;
+        serverRevision?: number;
         error?: string;
       } | null;
 
@@ -450,6 +452,13 @@
           };
 
       const scope = shellFeedState?.getUserId() || userId;
+      recordSettledOnlineSave(
+        scope,
+        savedArticle.id,
+        typeof payload.serverRevision === 'number'
+          ? payload.serverRevision
+          : undefined,
+      );
       await cacheArticles(scope, [{ ...savedArticle, saved: true }]).catch(
         () => undefined,
       );

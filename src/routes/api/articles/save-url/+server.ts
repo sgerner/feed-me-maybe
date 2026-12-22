@@ -18,6 +18,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       {
         article: result.article,
         alreadyExisted: result.alreadyExisted,
+        serverRevision: result.serverRevision,
       },
       { status: result.alreadyExisted ? 200 : 201 },
     );

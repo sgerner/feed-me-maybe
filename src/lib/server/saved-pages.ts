@@ -49,6 +49,7 @@ export class SavePageError extends Error {
 export type SaveWebPageResult = {
   article: OfflineArticle;
   alreadyExisted: boolean;
+  serverRevision: number;
 };
 
 function hasFeedsSourceTypeColumn(db: Database.Database): boolean {
@@ -235,8 +236,8 @@ function markExistingArticleSaved(
   db: Database.Database,
   articleId: string,
   now: number,
-): OfflineArticle {
-  const updated = db.transaction(() => {
+): { article: OfflineArticle; serverRevision: number } {
+  const result = db.transaction(() => {
     db.prepare(
       `UPDATE articles
        SET saved = 1,
@@ -246,14 +247,15 @@ function markExistingArticleSaved(
            state_version = COALESCE(state_version, 0) + 1
        WHERE id = ?`,
     ).run(now, now, articleId);
-    bumpServerStateRevision(db, now);
-    return loadSavedArticleRow(db, articleId);
+    const serverRevision = bumpServerStateRevision(db, now);
+    const updated = loadSavedArticleRow(db, articleId);
+    return { updated, serverRevision };
   })();
 
-  if (!updated) {
+  if (!result.updated) {
     throw new Error(`Saved article ${articleId} disappeared after update`);
   }
-  return updated;
+  return { article: result.updated, serverRevision: result.serverRevision };
 }
 
 function fallbackTitleFromUrl(url: string): string {
@@ -291,8 +293,12 @@ export async function saveWebPageByUrl(
     validatedUrl,
   );
   if (existingByRequested) {
-    const article = markExistingArticleSaved(db, existingByRequested.id, now);
-    return { article, alreadyExisted: true };
+    const { article, serverRevision } = markExistingArticleSaved(
+      db,
+      existingByRequested.id,
+      now,
+    );
+    return { article, alreadyExisted: true, serverRevision };
   }
 
   const { article: extracted, failure } = await fetchPublisherArticleDetailed(
@@ -345,8 +351,12 @@ export async function saveWebPageByUrl(
   if (finalUrl !== validatedUrl) {
     const existingByFinal = findExistingArticleByCanonicalUrl(db, finalUrl);
     if (existingByFinal) {
-      const article = markExistingArticleSaved(db, existingByFinal.id, now);
-      return { article, alreadyExisted: true };
+      const { article, serverRevision } = markExistingArticleSaved(
+        db,
+        existingByFinal.id,
+        now,
+      );
+      return { article, alreadyExisted: true, serverRevision };
     }
   }
 
@@ -375,9 +385,15 @@ export async function saveWebPageByUrl(
       findExistingArticleByCanonicalUrl(db, finalUrl) ??
       findExistingArticleByCanonicalUrl(db, validatedUrl);
     if (concurrentMatch) {
+      const { article, serverRevision } = markExistingArticleSaved(
+        db,
+        concurrentMatch.id,
+        now,
+      );
       return {
-        article: markExistingArticleSaved(db, concurrentMatch.id, now),
+        article,
         alreadyExisted: true,
+        serverRevision,
       };
     }
 
@@ -405,12 +421,12 @@ export async function saveWebPageByUrl(
       now,
       now,
     );
-    bumpServerStateRevision(db, now);
+    const serverRevision = bumpServerStateRevision(db, now);
     const inserted = loadSavedArticleRow(db, articleId);
     if (!inserted) {
       throw new Error(`Inserted saved page ${articleId} could not be loaded`);
     }
-    return { article: inserted, alreadyExisted: false };
+    return { article: inserted, alreadyExisted: false, serverRevision };
   })();
 
   return article;

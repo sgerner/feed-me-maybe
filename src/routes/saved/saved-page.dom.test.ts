@@ -137,6 +137,7 @@ vi.mock('#lib/offline/db', async (importOriginal) => {
 import {
   activateOfflineUser,
   cacheArticles,
+  clearOnlineSaves,
   enqueueOfflineMutation,
   OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
   SAVED_FEED_TOKEN_CALLOUT_DISMISSED_STORAGE_KEY,
@@ -209,6 +210,7 @@ describe('/saved page callout dismissal, header feed actions, and offline in-pro
   beforeEach(() => {
     env = setupDomTestEnv();
     memory.reset();
+    clearOnlineSaves();
     navMocks.goto.mockReset();
     csrfMocks.fetchWithCsrf.mockReset();
     localStorageMock = new MemoryStorage();
@@ -677,6 +679,7 @@ describe('/saved +page.svelte feed token notice focus handoff', () => {
 
   beforeEach(() => {
     memory.reset();
+    clearOnlineSaves();
     env = setupDomTestEnv();
     Object.defineProperty(env.window, 'location', {
       value: new URL('http://localhost/saved'),
@@ -953,5 +956,95 @@ describe('/saved +page.svelte feed token notice focus handoff', () => {
     });
     expect(input.value).toBe('http://127.0.0.1/secret');
     expect(navMocks.refreshAll).toHaveBeenCalledTimes(2);
+  });
+
+  it('retains a newly saved web page in offline cache even if the initial mount snapshot finishes caching afterwards', async () => {
+    const originalGetMetaValue = memory.getMetaValue;
+    let releaseAnchorRead!: () => void;
+    const anchorGate = new Promise<void>((resolve) => {
+      releaseAnchorRead = resolve;
+    });
+    let gatedOnce = false;
+    memory.getMetaValue = async (key: string) => {
+      if (!gatedOnce && key.startsWith('server-state-anchor:')) {
+        gatedOnce = true;
+        await anchorGate;
+      }
+      return originalGetMetaValue(key);
+    };
+
+    try {
+      mounted = mount(SavedPage, {
+        target: mainEl,
+        props: {
+          data: {
+            articles: [],
+            page: 1,
+            totalPages: 1,
+            totalArticles: 0,
+            initialHasMore: false,
+            nextCursor: null,
+            snapshotAt: 1_727_000_030_000,
+            snapshotRevision: 1,
+            serverStateAt: 1_727_000_030_000,
+            offlineFallback: false,
+          },
+        },
+      });
+      flushSync();
+
+      const form = env.container.querySelector(
+        '[data-save-url-form]',
+      ) as HTMLFormElement;
+      const input = env.container.querySelector(
+        '[data-save-url-input]',
+      ) as HTMLInputElement;
+
+      const savedArticle = makeSavedArticle('saved-web-race-1', {
+        title: 'Race-Proof Guide',
+        url: 'https://example.com/race-guide',
+        content: '<p>Extracted body.</p>',
+        feed_title: 'Saved Pages',
+        feed_url: 'internal://saved-pages',
+      });
+      csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            article: savedArticle,
+            alreadyExisted: false,
+            serverRevision: 2,
+          }),
+          { status: 201, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+
+      input.value = 'https://example.com/race-guide';
+      input.dispatchEvent(new env.window.Event('input', { bubbles: true }));
+      flushSync();
+      form.dispatchEvent(
+        new env.window.Event('submit', { bubbles: true, cancelable: true }),
+      );
+      flushSync();
+
+      // Wait until handleSaveUrlSubmit finishes and queues cacheArticles,
+      // then release the initial mount effect so cacheSavedArticles([]) runs after it.
+      await vi.waitFor(() => {
+        expect(
+          env.container.querySelector('[data-save-url-feedback="success"]'),
+        ).toBeTruthy();
+      });
+      releaseAnchorRead();
+      await flushMicrotasks(12);
+
+      const cached = Array.from(memory.stores.get('articles')?.values() ?? []);
+      expect(
+        cached.some(
+          (entry) => (entry as { id?: string }).id === 'saved-web-race-1',
+        ),
+      ).toBe(true);
+    } finally {
+      releaseAnchorRead();
+      memory.getMetaValue = originalGetMetaValue;
+    }
   });
 });
