@@ -9,6 +9,10 @@ import {
   type Mock,
 } from 'vitest';
 import { READER_QUEUE_STORAGE_KEY } from '#lib/reader-queue.ts';
+import {
+  STREAM_DENSITY_STORAGE_KEY,
+  writeStreamDensity,
+} from '#lib/stream-density.ts';
 import { getToasts, removeToast } from '#lib/stores/toast.svelte.ts';
 import { setupDomTestEnv, type DomTestEnv } from '#lib/test-utils/dom.ts';
 import {
@@ -2136,6 +2140,74 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
     expect(lowCard.querySelector('[data-reading-progress-bar]')).toBeNull();
     expect(doneCard.querySelector('[data-reading-progress-cue]')).toBeNull();
     expect(doneCard.querySelector('[data-reading-progress-bar]')).toBeNull();
+  });
+
+  it('renders [data-reading-time-cue] when reading_time_minutes is a positive integer, omits it when null, and keeps [data-reading-progress-cue] separate', async () => {
+    const now = Date.now();
+    const target = env.document.createElement('div');
+    env.document.body.appendChild(target);
+    mounted = mount(ArticleList, {
+      target,
+      props: {
+        savedOnly: true,
+        articles: [
+          {
+            id: 'rt-with-progress',
+            url: 'https://example.com/rt-with-progress',
+            title: 'Longform with progress',
+            summary: 'Summary',
+            published_at: now - 3600_000,
+            fetched_at: now - 3600_000,
+            feed_id: 'feed-1',
+            feed_title: 'Feed One',
+            read: false,
+            saved: true,
+            hidden: false,
+            thumbs_up: false,
+            thumbs_down: false,
+            reading_time_minutes: 6,
+            reading_progress_ratio: 0.42,
+            reading_checkpoint_heading_text: 'Platform dynamics',
+          },
+          {
+            id: 'rt-null',
+            url: 'https://example.com/rt-null',
+            title: 'Summary stub',
+            summary: 'Short stub',
+            published_at: now - 7200_000,
+            fetched_at: now - 7200_000,
+            feed_id: 'feed-1',
+            feed_title: 'Feed One',
+            read: false,
+            saved: true,
+            hidden: false,
+            thumbs_up: false,
+            thumbs_down: false,
+            reading_time_minutes: null,
+          },
+        ],
+      },
+    });
+    await tick();
+
+    const withRtCard = target.querySelector(
+      '#article-rt-with-progress',
+    ) as HTMLElement;
+    const nullRtCard = target.querySelector('#article-rt-null') as HTMLElement;
+
+    const readingTimeCue = withRtCard.querySelector('[data-reading-time-cue]');
+    expect(readingTimeCue).toBeTruthy();
+    expect(readingTimeCue?.textContent).toContain('6 min read');
+
+    const progressCue = withRtCard.querySelector('[data-reading-progress-cue]');
+    expect(progressCue).toBeTruthy();
+    expect(progressCue?.textContent).toContain('42%');
+    expect(progressCue?.textContent).toContain('Platform dynamics');
+    expect(progressCue?.textContent).not.toMatch(/min read|words/i);
+    expect(progressCue?.contains(readingTimeCue)).toBe(false);
+    expect(readingTimeCue?.contains(progressCue)).toBe(false);
+
+    expect(nullRtCard.querySelector('[data-reading-time-cue]')).toBeNull();
   });
 
   it('rolls back optimistic external open and shows OFFLINE_STORAGE_FULL_TOAST_MESSAGE when fallback outbox persistence hits QuotaExceededError', async () => {
@@ -4721,11 +4793,55 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
     expect(env.container.querySelector('#article-fallback-sib-hn')).toBeNull();
   });
 
-  it('allows pinch-zoom on rendered article cards', () => {
+  it('preserves pinch-zoom and renders media badges with formatted duration', () => {
     mounted = mount(ArticleList, {
       target: env.container,
       props: {
         articles: [
+          {
+            id: 'enc-audio-timed',
+            url: 'https://podcast.example/ep1',
+            title: 'Podcast With Duration',
+            feed_id: 'feed-pod',
+            feed_title: 'Podcast Feed',
+            feed_open_mode: 'app',
+            published_at: Date.now() - 60_000,
+            enclosure_kind: 'audio',
+            enclosure_duration_seconds: 2520,
+          },
+          {
+            id: 'enc-video-timed',
+            url: 'https://video.example/v1',
+            title: 'Video With Duration',
+            feed_id: 'feed-vid',
+            feed_title: 'Video Feed',
+            feed_open_mode: 'app',
+            published_at: Date.now() - 120_000,
+            enclosure_kind: 'video',
+            enclosure_duration_seconds: 4320,
+          },
+          {
+            id: 'enc-audio-nodur',
+            url: 'https://podcast.example/ep2',
+            title: 'Podcast Without Duration',
+            feed_id: 'feed-pod',
+            feed_title: 'Podcast Feed',
+            feed_open_mode: 'app',
+            published_at: Date.now() - 180_000,
+            enclosure_kind: 'audio',
+            enclosure_duration_seconds: null,
+          },
+          {
+            id: 'enc-text-only',
+            url: 'https://blog.example/post',
+            title: 'Text Article',
+            feed_id: 'feed-blog',
+            feed_title: 'Blog Feed',
+            feed_open_mode: 'app',
+            published_at: Date.now() - 240_000,
+            enclosure_kind: null,
+            enclosure_duration_seconds: null,
+          },
           {
             id: 'pinch-zoom-card',
             url: 'https://blog.example.com/pinch-zoom-card',
@@ -4750,5 +4866,187 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
     expect(card?.getAttribute('style')).toContain(
       'touch-action: pan-y pinch-zoom',
     );
+    const audioBadge = env.container.querySelector(
+      '#article-enc-audio-timed [data-enclosure-badge]',
+    );
+    expect(audioBadge?.getAttribute('data-enclosure-kind')).toBe('audio');
+    expect(audioBadge?.textContent?.replace(/\s+/g, ' ').trim()).toBe(
+      'Audio · 42m',
+    );
+
+    const videoBadge = env.container.querySelector(
+      '#article-enc-video-timed [data-enclosure-badge]',
+    );
+    expect(videoBadge?.getAttribute('data-enclosure-kind')).toBe('video');
+    expect(videoBadge?.textContent?.replace(/\s+/g, ' ').trim()).toBe(
+      'Video · 1h 12m',
+    );
+
+    const noDurBadge = env.container.querySelector(
+      '#article-enc-audio-nodur [data-enclosure-badge]',
+    );
+    expect(noDurBadge?.getAttribute('data-enclosure-kind')).toBe('audio');
+    expect(noDurBadge?.textContent?.replace(/\s+/g, ' ').trim()).toBe('Audio');
+
+    expect(
+      env.container.querySelector(
+        '#article-enc-text-only [data-enclosure-badge]',
+      ),
+    ).toBeNull();
+  });
+
+  it('renders Compact mode without thumbnails or summary excerpts while preserving links, j/k navigation, cluster expansion, and triage actions', async () => {
+    const localStorageMock = createStorageMock();
+    localStorageMock.setItem(STREAM_DENSITY_STORAGE_KEY, 'compact');
+    vi.stubGlobal('localStorage', localStorageMock);
+
+    let registeredHandler: ShortcutViewRegistration | null = null;
+    const shortcutShell: ShortcutShellContext = {
+      focusMainContent: vi.fn(),
+      registerViewHandler(handler) {
+        registeredHandler = handler;
+        return () => {
+          registeredHandler = null;
+        };
+      },
+    };
+
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          success: true,
+          saved: true,
+          read: false,
+          hidden: false,
+          thumbs_up: false,
+          thumbs_down: false,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+
+    mounted = mount(ArticleList, {
+      target: env.container,
+      context: new Map([[SHORTCUT_SHELL_CONTEXT_KEY, shortcutShell]]),
+      props: {
+        articles: [
+          {
+            id: 'compact-1',
+            url: 'https://example.com/compact-1',
+            title: 'Compact Story One',
+            summary: '<p>Detailed summary excerpt that should be hidden</p>',
+            image_url: 'https://example.com/hero-1.jpg',
+            feed_id: 'feed-1',
+            feed_title: 'Systems Daily',
+            published_at: Date.now() - 120_000,
+            read: false,
+            saved: false,
+            hidden: false,
+            clusterMembers: [
+              {
+                id: 'compact-1-sib',
+                feedId: 'feed-2',
+                feedTitle: 'Hacker News',
+                url: 'https://news.ycombinator.com/item?id=101',
+                commentsUrl: 'https://news.ycombinator.com/item?id=101',
+                read: false,
+              },
+            ],
+          },
+          {
+            id: 'compact-2',
+            url: 'https://example.com/compact-2',
+            title: 'Compact Story Two',
+            summary: '<p>Second summary excerpt that should be hidden</p>',
+            image_url: 'https://example.com/hero-2.jpg',
+            feed_id: 'feed-2',
+            feed_title: 'Kernel Notes',
+            published_at: Date.now() - 240_000,
+            read: false,
+            saved: false,
+            hidden: false,
+          },
+        ],
+        totalPages: 1,
+        initialHasMore: false,
+      },
+    });
+    flushSync();
+
+    const grid = env.container.querySelector('.article-feed-grid');
+    expect(grid?.classList.contains('article-feed-grid-compact')).toBe(true);
+    expect(grid?.getAttribute('data-stream-density')).toBe('compact');
+
+    expect(env.container.querySelector('.article-card-media')).toBeNull();
+    expect(env.container.querySelector('.article-card-scrim')).toBeNull();
+    expect(env.container.querySelector('.line-clamp-2')).toBeNull();
+    expect(env.container.textContent).not.toContain(
+      'Detailed summary excerpt that should be hidden',
+    );
+
+    const firstLink = env.container.querySelector<HTMLAnchorElement>(
+      '#article-compact-1 a.article-card-link',
+    );
+    const secondLink = env.container.querySelector<HTMLAnchorElement>(
+      '#article-compact-2 a.article-card-link',
+    );
+    expect(firstLink?.textContent?.trim()).toBe('Compact Story One');
+    expect(secondLink?.textContent?.trim()).toBe('Compact Story Two');
+
+    const jEvent: ShortcutKeyEvent = {
+      key: 'j',
+      shiftKey: false,
+      ctrlKey: false,
+      metaKey: false,
+      altKey: false,
+      preventDefault: vi.fn(),
+    };
+    expect(registeredHandler).not.toBeNull();
+    registeredHandler!.onShortcut?.(jEvent);
+    expect(env.document.activeElement).toBe(firstLink);
+
+    registeredHandler!.onShortcut?.(jEvent);
+    expect(env.document.activeElement).toBe(secondLink);
+
+    const kEvent: ShortcutKeyEvent = {
+      key: 'k',
+      shiftKey: false,
+      ctrlKey: false,
+      metaKey: false,
+      altKey: false,
+      preventDefault: vi.fn(),
+    };
+    registeredHandler!.onShortcut?.(kEvent);
+    expect(env.document.activeElement).toBe(firstLink);
+
+    const clusterToggle = env.container.querySelector<HTMLButtonElement>(
+      '[data-cluster-toggle="compact-1"]',
+    );
+    expect(clusterToggle?.getAttribute('aria-expanded')).toBe('false');
+    clusterToggle?.click();
+    flushSync();
+    expect(clusterToggle?.getAttribute('aria-expanded')).toBe('true');
+    expect(
+      env.container.querySelector('[data-cluster-panel="compact-1"]'),
+    ).not.toBeNull();
+
+    const saveBtn = env.container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Save Compact Story One"]',
+    );
+    expect(saveBtn).not.toBeNull();
+    saveBtn?.click();
+    await vi.waitFor(() => {
+      expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledWith(
+        '/api/article-state',
+        expect.objectContaining({ method: 'POST' }),
+      );
+    });
+
+    // Switching back to cards via writeStreamDensity restores media and summary live.
+    writeStreamDensity('cards');
+    flushSync();
+    expect(grid?.classList.contains('article-feed-grid-compact')).toBe(false);
+    expect(env.container.querySelector('.article-card-media')).not.toBeNull();
+    expect(env.container.querySelector('.line-clamp-2')).not.toBeNull();
   });
 });

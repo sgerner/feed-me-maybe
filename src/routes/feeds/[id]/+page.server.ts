@@ -20,7 +20,10 @@ import { hasConfiguredProxy } from '#lib/server/proxy.ts';
 import { getFeedArticles } from '#lib/server/feed/articles.ts';
 import { redactUrlCredentials } from '#lib/server/opml.ts';
 import { parseArticleSort } from '#lib/server/ranking.ts';
-import { getGlobalStreamDefaults } from '#lib/server/settings.ts';
+import {
+  getGlobalAutoMarkReadDays,
+  getGlobalStreamDefaults,
+} from '#lib/server/settings.ts';
 
 type PreviewSampleArticle = {
   id: string;
@@ -43,6 +46,7 @@ export const load: PageServerLoad = async ({ locals, params, url }) => {
 
   const db = getDb();
   const streamDefaults = getGlobalStreamDefaults(db);
+  const globalAutoMarkReadDays = getGlobalAutoMarkReadDays(db);
   const feedId = params.id;
   const page = parseInt(url.searchParams.get('page') || '1', 10);
   const showHiddenContent = url.searchParams.get('showHidden') === '1';
@@ -179,6 +183,7 @@ export const load: PageServerLoad = async ({ locals, params, url }) => {
     snapshotAt: articlePage.snapshotAt,
     snapshotRevision: articlePage.snapshotRevision,
     feedId,
+    globalAutoMarkReadDays,
     proxyAvailable: hasConfiguredProxy(),
   };
 };

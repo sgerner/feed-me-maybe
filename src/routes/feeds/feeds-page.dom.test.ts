@@ -4330,4 +4330,253 @@ describe('feeds page batch delete alertdialog accessibility', () => {
       });
     }
   });
+
+  it('renders the subscribe bookmarklet link and prevents direct clicks with an info toast', async () => {
+    const originalLocation = window.location;
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: {
+        href: 'https://feeds.example.com/feeds',
+        origin: 'https://feeds.example.com',
+        pathname: '/feeds',
+        search: '',
+        hash: '',
+      },
+    });
+
+    try {
+      const target = document.getElementById('app') as HTMLElement;
+      mountedInstance = svelteClient.mount(FeedsPageComponent, {
+        target,
+        props: {
+          data: {
+            feeds: sampleFeeds(),
+          },
+        },
+        context: new Map([['openAddFeed', mocks.openAddFeed]]),
+      });
+      await flushUi();
+
+      const container = target.querySelector('[data-subscribe-bookmarklet]');
+      expect(container).not.toBeNull();
+      expect(container?.classList.contains('max-w-full')).toBe(true);
+      expect(container?.classList.contains('flex-wrap')).toBe(true);
+
+      const anchor = container?.querySelector('a') as HTMLAnchorElement | null;
+      expect(anchor).not.toBeNull();
+      expect(anchor?.getAttribute('href')).toBe(
+        `javascript:void(window.open("https://feeds.example.com/feeds?subscribe="+encodeURIComponent(location.href),'_blank','noopener'))`,
+      );
+      expect(anchor?.getAttribute('draggable')).toBe('true');
+
+      const clickEvent = new Event('click', {
+        bubbles: true,
+        cancelable: true,
+      });
+      anchor?.dispatchEvent(clickEvent);
+      await flushUi();
+
+      expect(clickEvent.defaultPrevented).toBe(true);
+      expect(mocks.addToast).toHaveBeenCalledWith(
+        expect.stringMatching(/drag/i),
+        'info',
+      );
+    } finally {
+      Object.defineProperty(window, 'location', {
+        configurable: true,
+        value: originalLocation,
+      });
+    }
+  });
+
+  it('hides the subscribe bookmarklet control when the current origin is not http(s)', async () => {
+    const originalLocation = window.location;
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: {
+        href: 'file:///feeds',
+        origin: 'null',
+        pathname: '/feeds',
+        search: '',
+        hash: '',
+      },
+    });
+
+    try {
+      const target = document.getElementById('app') as HTMLElement;
+      mountedInstance = svelteClient.mount(FeedsPageComponent, {
+        target,
+        props: {
+          data: {
+            feeds: sampleFeeds(),
+          },
+        },
+        context: new Map([['openAddFeed', mocks.openAddFeed]]),
+      });
+      await flushUi();
+
+      expect(target.querySelector('[data-subscribe-bookmarklet]')).toBeNull();
+    } finally {
+      Object.defineProperty(window, 'location', {
+        configurable: true,
+        value: originalLocation,
+      });
+    }
+  });
+
+  it('copies the subscribe bookmarklet using navigator.clipboard.writeText', async () => {
+    const originalLocation = window.location;
+    const originalClipboard = Object.getOwnPropertyDescriptor(
+      navigator,
+      'clipboard',
+    );
+    const writeText = vi.fn().mockResolvedValue(undefined);
+
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: {
+        href: 'https://feeds.example.com/feeds',
+        origin: 'https://feeds.example.com',
+        pathname: '/feeds',
+        search: '',
+        hash: '',
+      },
+    });
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
+    try {
+      const target = document.getElementById('app') as HTMLElement;
+      mountedInstance = svelteClient.mount(FeedsPageComponent, {
+        target,
+        props: {
+          data: {
+            feeds: sampleFeeds(),
+          },
+        },
+        context: new Map([['openAddFeed', mocks.openAddFeed]]),
+      });
+      await flushUi();
+
+      const copyBtn = findButtonByText(target, 'Copy bookmarklet');
+      copyBtn.click();
+      await flushUi();
+
+      expect(writeText).toHaveBeenCalledWith(
+        `javascript:void(window.open("https://feeds.example.com/feeds?subscribe="+encodeURIComponent(location.href),'_blank','noopener'))`,
+      );
+      expect(copyBtn.textContent?.trim()).toBe('Copied');
+      expect(mocks.addToast).toHaveBeenCalledWith(
+        expect.stringMatching(/copied/i),
+        'success',
+      );
+    } finally {
+      if (originalClipboard) {
+        Object.defineProperty(navigator, 'clipboard', originalClipboard);
+      } else {
+        Object.defineProperty(navigator, 'clipboard', {
+          configurable: true,
+          value: undefined,
+        });
+      }
+      Object.defineProperty(window, 'location', {
+        configurable: true,
+        value: originalLocation,
+      });
+    }
+  });
+
+  it('falls back to textarea and document.execCommand copy when navigator.clipboard fails', async () => {
+    const originalLocation = window.location;
+    const originalClipboard = Object.getOwnPropertyDescriptor(
+      navigator,
+      'clipboard',
+    );
+    const originalExecCommand = Object.getOwnPropertyDescriptor(
+      document,
+      'execCommand',
+    );
+    const writeText = vi
+      .fn()
+      .mockRejectedValue(new Error('Clipboard unavailable'));
+    let copiedTextareaValue = '';
+    const execCommand = vi.fn((command: string) => {
+      if (command === 'copy') {
+        const textarea = document.body.querySelector(
+          'textarea[readonly]',
+        ) as HTMLTextAreaElement | null;
+        copiedTextareaValue = textarea?.value ?? '';
+        return true;
+      }
+      return false;
+    });
+
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: {
+        href: 'http://localhost:5373/feeds',
+        origin: 'http://localhost:5373',
+        pathname: '/feeds',
+        search: '',
+        hash: '',
+      },
+    });
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+    Object.defineProperty(document, 'execCommand', {
+      configurable: true,
+      value: execCommand,
+    });
+
+    try {
+      const target = document.getElementById('app') as HTMLElement;
+      mountedInstance = svelteClient.mount(FeedsPageComponent, {
+        target,
+        props: {
+          data: {
+            feeds: sampleFeeds(),
+          },
+        },
+        context: new Map([['openAddFeed', mocks.openAddFeed]]),
+      });
+      await flushUi();
+
+      const copyBtn = findButtonByText(target, 'Copy bookmarklet');
+      copyBtn.click();
+      await flushUi();
+
+      const expectedHref = `javascript:void(window.open("http://localhost:5373/feeds?subscribe="+encodeURIComponent(location.href),'_blank','noopener'))`;
+      expect(writeText).toHaveBeenCalledWith(expectedHref);
+      expect(execCommand).toHaveBeenCalledWith('copy');
+      expect(copiedTextareaValue).toBe(expectedHref);
+      expect(document.body.querySelector('textarea[readonly]')).toBeNull();
+      expect(copyBtn.textContent?.trim()).toBe('Copied');
+      expect(mocks.addToast).toHaveBeenCalledWith(
+        expect.stringMatching(/copied/i),
+        'success',
+      );
+    } finally {
+      if (originalClipboard) {
+        Object.defineProperty(navigator, 'clipboard', originalClipboard);
+      } else {
+        Object.defineProperty(navigator, 'clipboard', {
+          configurable: true,
+          value: undefined,
+        });
+      }
+      if (originalExecCommand) {
+        Object.defineProperty(document, 'execCommand', originalExecCommand);
+      } else {
+        delete (document as unknown as Record<string, unknown>).execCommand;
+      }
+      Object.defineProperty(window, 'location', {
+        configurable: true,
+        value: originalLocation,
+      });
+    }
+  });
 });

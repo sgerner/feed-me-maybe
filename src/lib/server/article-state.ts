@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import type Database from 'better-sqlite3';
 import { normalizeCategory } from '#lib/category.ts';
 import { settlePendingAiMetadataIfIneligibleForArticles } from '#lib/server/ai/eligibility.ts';
 import { getDb } from '#lib/server/db/index.ts';
@@ -35,6 +36,10 @@ import {
   getServerStateRevision,
   verifyClientStateAnchor,
 } from '#lib/server/state-revision.ts';
+import {
+  getGlobalAutoMarkReadDays,
+  resolveEffectiveAutoMarkReadDays,
+} from '#lib/server/settings.ts';
 import { withScoreMutationContext } from '#lib/server/score-history.ts';
 import { getUnreadableCredentialError } from '#lib/server/webhook-credentials.ts';
 import * as webhooksMod from '#lib/server/webhooks.ts';
@@ -542,11 +547,13 @@ function toState(row: RawArticleState): ArticleState {
   };
 }
 
-function getStatesMap(articleIds: string[]): Map<string, ArticleState> {
+function getStatesMap(
+  articleIds: string[],
+  db: Database.Database = getDb(),
+): Map<string, ArticleState> {
   const result = new Map<string, ArticleState>();
   const uniqueIds = [...new Set(articleIds)].filter(Boolean);
   if (!uniqueIds.length) return result;
-  const db = getDb();
   for (
     let offset = 0;
     offset < uniqueIds.length;
@@ -1274,9 +1281,9 @@ type ArticleStateUpdateRow = {
 function batchUpdateArticles(
   updates: ArticleStateUpdateRow[],
   now: number,
+  db: Database.Database = getDb(),
 ): void {
   if (!updates.length) return;
-  const db = getDb();
   for (
     let offset = 0;
     offset < updates.length;
@@ -1350,9 +1357,11 @@ type HistoryInsertRow = {
   createdAt: number;
 };
 
-function batchInsertHistory(rows: HistoryInsertRow[]): void {
+function batchInsertHistory(
+  rows: HistoryInsertRow[],
+  db: Database.Database = getDb(),
+): void {
   if (!rows.length) return;
-  const db = getDb();
   for (
     let offset = 0;
     offset < rows.length;
@@ -4014,5 +4023,149 @@ export function markArticlesReadByScope(
     serverRevision,
     previousServerStateAt,
     serverStateAt,
+  };
+}
+
+export type ExpireAgingUnreadResult = {
+  expiredCount: number;
+  affectedArticleIds: string[];
+  serverRevision: number;
+};
+
+const AUTO_EXPIRE_MS_PER_DAY = 86_400_000;
+const AUTO_EXPIRE_FEED_CHUNK_SIZE = 300;
+
+export function expireAgingUnreadArticles(
+  now = Date.now(),
+  db: Database.Database = getDb(),
+): ExpireAgingUnreadResult {
+  const operationId = crypto.randomUUID();
+  const idempotencyKey = `auto-expire:${operationId}`;
+  let serverRevision = 0;
+
+  const changedIds = db
+    .transaction(() => {
+      const globalDays = getGlobalAutoMarkReadDays(db);
+      const feedRows = db
+        .prepare('SELECT id, auto_mark_read_days FROM feeds')
+        .all() as Array<{ id: string; auto_mark_read_days: number | null }>;
+
+      const eligibleFeedCutoffs: Array<{ feedId: string; cutoff: number }> = [];
+      for (const feed of feedRows) {
+        const effectiveDays = resolveEffectiveAutoMarkReadDays(
+          feed.auto_mark_read_days,
+          globalDays,
+        );
+        if (effectiveDays > 0) {
+          eligibleFeedCutoffs.push({
+            feedId: feed.id,
+            cutoff: now - effectiveDays * AUTO_EXPIRE_MS_PER_DAY,
+          });
+        }
+      }
+
+      if (eligibleFeedCutoffs.length === 0) {
+        serverRevision = getServerStateRevision(db);
+        return [] as string[];
+      }
+
+      const matchingRows: RawArticleState[] = [];
+      for (
+        let offset = 0;
+        offset < eligibleFeedCutoffs.length;
+        offset += AUTO_EXPIRE_FEED_CHUNK_SIZE
+      ) {
+        const chunk = eligibleFeedCutoffs.slice(
+          offset,
+          offset + AUTO_EXPIRE_FEED_CHUNK_SIZE,
+        );
+        const valuesSql = chunk.map(() => '(?, ?)').join(', ');
+        const params: Array<string | number> = [];
+        for (const item of chunk) {
+          params.push(item.feedId, item.cutoff);
+        }
+        const chunkRows = db
+          .prepare(
+            `WITH feed_cutoffs(feed_id, cutoff) AS (
+               VALUES ${valuesSql}
+             )
+             SELECT a.id, a.read, a.read_at, a.saved, a.saved_at, a.hidden, a.hidden_at,
+                    a.thumbs_up, a.boosted, a.thumbs_down, a.rejected, a.rejected_at,
+                    a.cleared_at, a.state_version
+             FROM articles a
+             INNER JOIN feed_cutoffs fc ON fc.feed_id = a.feed_id
+             WHERE a.read = 0
+               AND COALESCE(a.saved, 0) = 0
+               AND a.cleared_at IS NULL
+               AND a.hidden = 0
+               AND a.thumbs_down = 0
+               AND COALESCE(a.rejected, 0) = 0
+               AND COALESCE(a.published_at, a.fetched_at) <= fc.cutoff`,
+          )
+          .all(...params) as RawArticleState[];
+        matchingRows.push(...chunkRows);
+      }
+
+      if (matchingRows.length === 0) {
+        serverRevision = getServerStateRevision(db);
+        return [] as string[];
+      }
+
+      const planned: Array<{
+        articleId: string;
+        before: ArticleState;
+        next: ArticleState;
+      }> = [];
+      const pendingUpdates: ArticleStateUpdateRow[] = [];
+
+      for (const row of matchingRows) {
+        const before = toState(row);
+        const next = stateAfterAction(before, 'read', now);
+        if (sameState(before, next)) continue;
+        planned.push({ articleId: row.id, before, next });
+        pendingUpdates.push({
+          id: row.id,
+          state: next,
+          clearedAt: next.clearedAt ?? null,
+        });
+      }
+
+      if (planned.length === 0) {
+        serverRevision = getServerStateRevision(db);
+        return [] as string[];
+      }
+
+      const ids = planned.map((item) => item.articleId);
+      batchUpdateArticles(pendingUpdates, now, db);
+
+      const afterStates = getStatesMap(ids, db);
+      const historyRows: HistoryInsertRow[] = planned.map((item) => {
+        const after = afterStates.get(item.articleId) ?? {
+          ...item.next,
+          stateVersion: item.before.stateVersion + 1,
+        };
+        return {
+          id: crypto.randomUUID(),
+          operationId,
+          idempotencyKey,
+          articleId: item.articleId,
+          action: 'read',
+          beforeState: JSON.stringify(item.before),
+          afterState: JSON.stringify(after),
+          createdAt: now,
+        };
+      });
+      batchInsertHistory(historyRows, db);
+      settlePendingAiMetadataIfIneligibleForArticles(ids, now, db);
+
+      serverRevision = bumpServerStateRevision(db, now);
+      return ids;
+    })
+    .immediate();
+
+  return {
+    expiredCount: changedIds.length,
+    affectedArticleIds: changedIds,
+    serverRevision,
   };
 }

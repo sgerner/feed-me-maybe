@@ -23,6 +23,10 @@ import {
   effectiveTimestampExpression,
   rankingScoreExpression,
 } from '#lib/server/ranking.ts';
+import {
+  normalizeReadingTimeMinutes,
+  readingTimeSelectExpression,
+} from '#lib/server/reading-time.ts';
 import { resolvePreOpenScoreWatermark } from '#lib/server/score-history.ts';
 import { getScoreHistoryWatermark } from '#lib/server/state-revision.ts';
 import {
@@ -85,6 +89,7 @@ export type SearchArticle = {
   stateVersion: number;
   heuristicScore: number | null;
   combinedScore: number | null;
+  readingTimeMinutes: number | null;
   feedTitle: string | null;
   feedUrl: string | null;
   feedCategory: string | null;
@@ -518,6 +523,10 @@ const BASE_ARTICLE_COLUMNS = `
   f.open_mode AS feed_open_mode
 `;
 
+function baseArticleColumnsSql(db: Database.Database): string {
+  return `${BASE_ARTICLE_COLUMNS}, ${readingTimeSelectExpression(db, 'a')}`;
+}
+
 const HIGHLIGHT_START = '\uFDD0';
 const HIGHLIGHT_END = '\uFDD1';
 const HIGHLIGHT_PAIR_PATTERN = /\uFDD0([^\uFDD0\uFDD1]*)\uFDD1/g;
@@ -602,6 +611,7 @@ function toSearchArticle(
     stateVersion: Number(row.state_version || 0),
     heuristicScore: (row.heuristic_score as number | null) ?? null,
     combinedScore: (row.combined_score as number | null) ?? null,
+    readingTimeMinutes: normalizeReadingTimeMinutes(row.reading_time_minutes),
     feedTitle: (row.feed_title as string | null) ?? null,
     feedUrl: (row.feed_url as string | null) ?? null,
     feedCategory: (row.feed_category as string | null) ?? null,
@@ -1023,7 +1033,7 @@ export function searchArticles(
              ORDER BY relevance DESC, effective_date DESC, id DESC
              LIMIT ?
            )
-           SELECT ${BASE_ARTICLE_COLUMNS},
+           SELECT ${baseArticleColumnsSql(db)},
                   ${FTS_HIGHLIGHT_COLUMNS},
                   m.relevance AS relevance,
                   m.effective_date AS effective_date
@@ -1053,7 +1063,7 @@ export function searchArticles(
              ORDER BY effective_date ${chronoDirection}, a.id ${chronoDirection}
              LIMIT ?
            )
-           SELECT ${BASE_ARTICLE_COLUMNS},
+           SELECT ${baseArticleColumnsSql(db)},
                   ${FTS_HIGHLIGHT_COLUMNS},
                   NULL AS relevance,
                   m.effective_date AS effective_date
@@ -1089,7 +1099,7 @@ export function searchArticles(
            ORDER BY relevance DESC, effective_date DESC, id DESC
            LIMIT ?
          )
-         SELECT ${BASE_ARTICLE_COLUMNS},
+         SELECT ${baseArticleColumnsSql(db)},
                 ${NULL_HIGHLIGHT_COLUMNS},
                 m.relevance AS relevance,
                 m.effective_date AS effective_date
@@ -1119,7 +1129,7 @@ export function searchArticles(
            ORDER BY effective_date ${chronoDirection}, a.id ${chronoDirection}
            LIMIT ?
          )
-         SELECT ${BASE_ARTICLE_COLUMNS},
+         SELECT ${baseArticleColumnsSql(db)},
                 ${NULL_HIGHLIGHT_COLUMNS},
                 NULL AS relevance,
                 m.effective_date AS effective_date

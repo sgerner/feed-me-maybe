@@ -2133,6 +2133,7 @@ describe('/api/offline/articles', () => {
         status: 'upgraded',
         upgraded: true,
         bodyOrigin: 'crawled',
+        readingTimeMinutes: 200,
       });
 
       // Skipped crawl broadcasts terminal unchanged event so open pending readers settle to idle
@@ -4095,24 +4096,24 @@ describe('/api/offline/articles', () => {
     db.prepare(
       `INSERT INTO articles (
          id, feed_id, url, title, summary, content,
-         enclosure_url, enclosure_type, enclosure_kind, enclosure_length,
+         enclosure_url, enclosure_type, enclosure_kind, enclosure_length, enclosure_duration_seconds,
          saved, saved_at, fetched_at, created_at, updated_at
        )
        VALUES (
          'art-off-enc-audio', 'feed-off-enc', 'https://podcast.example/ep1', 'Episode 1', '', '',
-         'https://cdn.podcast.example/ep1.mp3', 'audio/mpeg', 'audio', 15728640,
+         'https://cdn.podcast.example/ep1.mp3', 'audio/mpeg', 'audio', 15728640, 2520,
          1, ?, ?, ?, ?
        )`,
     ).run(now, now, now, now);
     db.prepare(
       `INSERT INTO articles (
          id, feed_id, url, title, summary, content,
-         enclosure_url, enclosure_type, enclosure_kind, enclosure_length,
+         enclosure_url, enclosure_type, enclosure_kind, enclosure_length, enclosure_duration_seconds,
          saved, saved_at, fetched_at, created_at, updated_at
        )
        VALUES (
          'art-off-enc-video', 'feed-off-enc', 'https://podcast.example/ep2', 'Episode 2', 'Video notes', '<p>Video notes</p>',
-         'https://cdn.podcast.example/ep2.mp4', 'video/mp4', 'video', 41943040,
+         'https://cdn.podcast.example/ep2.mp4', 'video/mp4', 'video', 41943040, 4320,
          0, NULL, ?, ?, ?
        )`,
     ).run(now - 1000, now - 1000, now - 1000);
@@ -4137,6 +4138,7 @@ describe('/api/offline/articles', () => {
         enclosure_type: 'audio/mpeg',
         enclosure_kind: 'audio',
         enclosure_length: 15728640,
+        enclosure_duration_seconds: 2520,
       },
     );
     expect(combinedGet.find((a) => a.id === 'art-off-enc-video')).toMatchObject(
@@ -4145,6 +4147,7 @@ describe('/api/offline/articles', () => {
         enclosure_type: 'video/mp4',
         enclosure_kind: 'video',
         enclosure_length: 41943040,
+        enclosure_duration_seconds: 4320,
       },
     );
 
@@ -4167,6 +4170,7 @@ describe('/api/offline/articles', () => {
       enclosure_type: 'audio/mpeg',
       enclosure_kind: 'audio',
       enclosure_length: 15728640,
+      enclosure_duration_seconds: 2520,
     });
     expect(
       postBody.articles.find((a) => a.id === 'art-off-enc-video'),
@@ -4175,6 +4179,7 @@ describe('/api/offline/articles', () => {
       enclosure_type: 'video/mp4',
       enclosure_kind: 'video',
       enclosure_length: 41943040,
+      enclosure_duration_seconds: 4320,
     });
   });
 

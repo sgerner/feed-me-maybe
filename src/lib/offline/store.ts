@@ -901,6 +901,16 @@ function mergeArticleWithPrevious(
         ? previous.body_origin
         : null;
   }
+  const nextReadingTimeMinutes =
+    !usedIncomingContent &&
+    previous?.content &&
+    nextContent === previous.content &&
+    incoming.reading_time_minutes == null &&
+    previous.reading_time_minutes != null
+      ? previous.reading_time_minutes
+      : incoming.reading_time_minutes !== undefined
+        ? incoming.reading_time_minutes
+        : previous?.reading_time_minutes;
   const nextAiSummary =
     typeof incoming.ai_summary === 'string' && incoming.ai_summary.trim()
       ? incoming.ai_summary
@@ -974,6 +984,9 @@ function mergeArticleWithPrevious(
     content: nextContent,
     ...(nextAiSummary !== undefined ? { ai_summary: nextAiSummary } : {}),
     ...(nextBodyOrigin !== undefined ? { body_origin: nextBodyOrigin } : {}),
+    ...(nextReadingTimeMinutes !== undefined
+      ? { reading_time_minutes: nextReadingTimeMinutes }
+      : {}),
     ...(savedAt !== undefined ? { saved_at: savedAt } : {}),
     ...(hideReason !== undefined ? { hide_reason: hideReason } : {}),
     ...(matchedFeatures !== undefined
@@ -1200,6 +1213,8 @@ function hasCachedArticleChanged(
     (previous.enclosure_type ?? null) !== (next.enclosure_type ?? null) ||
     (previous.enclosure_kind ?? null) !== (next.enclosure_kind ?? null) ||
     (previous.enclosure_length ?? null) !== (next.enclosure_length ?? null) ||
+    (previous.enclosure_duration_seconds ?? null) !==
+      (next.enclosure_duration_seconds ?? null) ||
     (previous.language ?? null) !== (next.language ?? null) ||
     (previous.categories ?? null) !== (next.categories ?? null) ||
     (previous.published_at ?? null) !== (next.published_at ?? null) ||
@@ -1236,6 +1251,8 @@ function hasCachedArticleChanged(
     (previous.filter_rule_type ?? null) !== (next.filter_rule_type ?? null) ||
     (previous.filter_rule_scope ?? null) !== (next.filter_rule_scope ?? null) ||
     (previous.state_changed_at ?? null) !== (next.state_changed_at ?? null) ||
+    (previous.reading_time_minutes ?? null) !==
+      (next.reading_time_minutes ?? null) ||
     (previous.reading_progress_ratio ?? null) !==
       (next.reading_progress_ratio ?? null) ||
     (previous.reading_checkpoint_heading_id ?? null) !==

@@ -499,4 +499,48 @@ describe('Drizzle schema parity with runtime migrations', () => {
       runtimeHandle.cleanup();
     }
   });
+
+  it('adds nullable feeds.auto_mark_read_days column in migration 242, seeds app_settings default to 0, and stays idempotent', async () => {
+    const runtimeHandle = createTestDb('feed-me-maybe-mig-242-');
+    try {
+      const db = runtimeHandle.db;
+      const now = Date.now();
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+         VALUES ('f-242', 'https://example.com/242.xml', 'Mig 242 Feed', 1, ?, ?)`,
+      ).run(now, now);
+
+      // Re-run migration 242 twice to verify idempotency via ensureColumn
+      db.prepare('DELETE FROM schema_migrations WHERE version = 242').run();
+      const { initializeDatabase } = await import('./migrate');
+      initializeDatabase();
+      initializeDatabase();
+
+      const columns = db.prepare('PRAGMA table_info(feeds)').all() as Array<{
+        name: string;
+        type: string;
+        notnull: number;
+      }>;
+      const autoMarkReadColumn = columns.find(
+        (col) => col.name === 'auto_mark_read_days',
+      );
+      expect(autoMarkReadColumn).toBeDefined();
+      expect(autoMarkReadColumn?.type.toUpperCase()).toBe('INTEGER');
+      expect(autoMarkReadColumn?.notnull).toBe(0);
+
+      const feedRow = db
+        .prepare('SELECT auto_mark_read_days FROM feeds WHERE id = ?')
+        .get('f-242') as { auto_mark_read_days: number | null };
+      expect(feedRow.auto_mark_read_days).toBeNull();
+
+      const settingRow = db
+        .prepare(
+          "SELECT value FROM app_settings WHERE key = 'auto_mark_read_days'",
+        )
+        .get() as { value: string } | undefined;
+      expect(settingRow).toEqual({ value: '0' });
+    } finally {
+      runtimeHandle.cleanup();
+    }
+  });
 });

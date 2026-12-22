@@ -3,6 +3,7 @@
   import { SvelteSet } from 'svelte/reactivity';
   import { fade, fly } from 'svelte/transition';
   import { refreshAll } from '$app/navigation';
+  import { page } from '$app/state';
   import { normalizeCategory, normalizeCategoryKey } from '#lib/category.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
@@ -16,6 +17,7 @@
   } from '#lib/client/session-auth.ts';
   import { buildLoginHref } from '#lib/redirect.ts';
   import {
+    buildSubscribeBookmarkletHref,
     extractInitialSubscribeUrl,
     stripFeedHandoffParams,
   } from '#lib/share-target.ts';
@@ -217,6 +219,88 @@
   let offlineHandoffDismissed = $state(false);
   let offlineHandoffFallbackUrl = $state('');
 
+  let copiedBookmarklet = $state(false);
+  let copiedBookmarkletTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function getPageOrigin(): string {
+    try {
+      return page.url?.origin ?? '';
+    } catch {
+      return '';
+    }
+  }
+
+  const subscribeBookmarkletHref = $derived(
+    buildSubscribeBookmarkletHref(getPageOrigin()) ||
+      (typeof window !== 'undefined'
+        ? buildSubscribeBookmarkletHref(window.location?.origin ?? '')
+        : ''),
+  );
+
+  function markBookmarkletCopied() {
+    copiedBookmarklet = true;
+    if (copiedBookmarkletTimer) {
+      clearTimeout(copiedBookmarkletTimer);
+    }
+    copiedBookmarkletTimer = setTimeout(() => {
+      copiedBookmarklet = false;
+      copiedBookmarkletTimer = null;
+    }, 2500);
+    addToast(
+      'Bookmarklet copied. Create a new bookmark and paste it as the URL.',
+      'success',
+    );
+  }
+
+  function handleBookmarkletClick(event: MouseEvent) {
+    event.preventDefault();
+    addToast(
+      'Drag "Subscribe in Feed Me Maybe" to your bookmarks bar, or use Copy bookmarklet.',
+      'info',
+    );
+  }
+
+  async function copySubscribeBookmarklet(): Promise<void> {
+    if (!subscribeBookmarkletHref) return;
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(subscribeBookmarkletHref);
+        markBookmarkletCopied();
+        return;
+      } catch {
+        // Fall through to document copy fallback.
+      }
+    }
+    if (typeof document === 'undefined') {
+      addToast(
+        'Could not copy bookmarklet. Drag the link to your bookmarks bar instead.',
+        'error',
+      );
+      return;
+    }
+    try {
+      const textarea = document.createElement('textarea');
+      textarea.value = subscribeBookmarkletHref;
+      textarea.setAttribute('readonly', 'true');
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select?.();
+      const copied = document.execCommand?.('copy') ?? false;
+      document.body.removeChild(textarea);
+      if (copied) {
+        markBookmarkletCopied();
+        return;
+      }
+    } catch {
+      // Fall through to error toast below.
+    }
+    addToast(
+      'Could not copy bookmarklet. Drag the link to your bookmarks bar instead.',
+      'error',
+    );
+  }
+
   function stripHandoffParamsFromLocation() {
     if (typeof window === 'undefined') return;
     try {
@@ -292,6 +376,10 @@
       },
     });
     return () => {
+      if (copiedBookmarkletTimer) {
+        clearTimeout(copiedBookmarkletTimer);
+        copiedBookmarkletTimer = null;
+      }
       unsubscribeSessionAuth();
       unregisterShortcuts?.();
     };
@@ -2450,6 +2538,43 @@
           </div>
         {/if}
       </div>
+      {#if subscribeBookmarkletHref}
+        <div
+          class="inline-flex max-w-full flex-wrap items-center gap-1 rounded-lg border border-white/10 bg-white/[0.03] p-1"
+          role="group"
+          aria-label="Browser subscribe bookmarklet"
+          data-subscribe-bookmarklet
+        >
+          <a
+            href={subscribeBookmarkletHref}
+            draggable="true"
+            class="btn preset-tonal inline-flex cursor-grab items-center gap-1.5 text-xs no-underline active:cursor-grabbing"
+            title="Drag to your bookmarks bar to subscribe to any page in Feed Me Maybe"
+            onclick={handleBookmarkletClick}
+          >
+            <svg
+              xmlns="http://www.w3.org/2000/svg"
+              width="14"
+              height="14"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              aria-hidden="true"
+            >
+              <path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z" />
+            </svg>
+            <span>Subscribe in Feed Me Maybe</span>
+          </a>
+          <button
+            type="button"
+            class="btn preset-tonal shrink-0 text-xs"
+            onclick={() => void copySubscribeBookmarklet()}
+          >
+            {copiedBookmarklet ? 'Copied' : 'Copy bookmarklet'}
+          </button>
+        </div>
+      {/if}
       <label class="relative block w-full md:w-72">
         <span class="sr-only">Search feeds</span>
         <svg

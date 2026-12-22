@@ -6998,4 +6998,293 @@ describe('article state foundation', () => {
       .all();
     expect(replayedOpens).toEqual([{ article_id: 'off-c1' }]);
   });
+
+  it('expires aging unread articles respecting global default, per-feed overrides, opt-out 0, saved protection, fetched_at fallback, and zero preference feedback', async () => {
+    const { expireAgingUnreadArticles, getServerStateRevision } =
+      await import('./article-state');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { getRankingFeedbackRevision } = await import('./ranking-freshness');
+    const db = getDb();
+    const dayMs = 86_400_000;
+    const now = 1_760_000_000_000;
+
+    // Clean baseline
+    db.exec(`
+      DELETE FROM article_ai_metadata;
+      DELETE FROM article_state_history;
+      DELETE FROM user_interactions;
+      DELETE FROM articles;
+      DELETE FROM feeds;
+    `);
+
+    const insertFeed = db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, auto_mark_read_days, created_at, updated_at)
+       VALUES (?, ?, ?, 1, ?, ?, ?)`,
+    );
+    // Inherits global default (NULL)
+    insertFeed.run(
+      'exp-global',
+      'https://exp-global.example/rss',
+      'Global Feed',
+      null,
+      now,
+      now,
+    );
+    // Explicit per-feed override (3 days)
+    insertFeed.run(
+      'exp-noisy',
+      'https://exp-noisy.example/rss',
+      'Noisy Feed',
+      3,
+      now,
+      now,
+    );
+    // Explicit per-feed opt-out (0 = Never)
+    insertFeed.run(
+      'exp-never',
+      'https://exp-never.example/rss',
+      'Newsletter Feed',
+      0,
+      now,
+      now,
+    );
+
+    const insertArt = db.prepare(
+      `INSERT INTO articles (
+         id, feed_id, guid, url, title, published_at, fetched_at,
+         read, saved, hidden, thumbs_down, rejected, cleared_at,
+         created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+
+    // 1) Global feed: 15 days old -> expires when global=14
+    insertArt.run(
+      'art-global-old',
+      'exp-global',
+      'g1',
+      'https://exp-global.example/1',
+      'Old Global',
+      now - 15 * dayMs,
+      now - 15 * dayMs,
+      0,
+      0,
+      0,
+      0,
+      0,
+      null,
+      now - 15 * dayMs,
+      now - 15 * dayMs,
+    );
+    // 2) Global feed: 5 days old -> stays unread when global=14
+    insertArt.run(
+      'art-global-fresh',
+      'exp-global',
+      'g2',
+      'https://exp-global.example/2',
+      'Fresh Global',
+      now - 5 * dayMs,
+      now - 5 * dayMs,
+      0,
+      0,
+      0,
+      0,
+      0,
+      null,
+      now - 5 * dayMs,
+      now - 5 * dayMs,
+    );
+    // 3) Global feed: saved=1 and 20 days old -> MUST NOT expire
+    insertArt.run(
+      'art-global-saved',
+      'exp-global',
+      'g3',
+      'https://exp-global.example/3',
+      'Saved Bookmark',
+      now - 20 * dayMs,
+      now - 20 * dayMs,
+      0,
+      1,
+      0,
+      0,
+      0,
+      null,
+      now - 20 * dayMs,
+      now - 20 * dayMs,
+    );
+    // 4) Global feed: published_at NULL, fetched_at 16 days old -> expires via fetched_at fallback
+    insertArt.run(
+      'art-global-fetched-fallback',
+      'exp-global',
+      'g4',
+      'https://exp-global.example/4',
+      'No Published Date',
+      null,
+      now - 16 * dayMs,
+      0,
+      0,
+      0,
+      0,
+      0,
+      null,
+      now - 16 * dayMs,
+      now - 16 * dayMs,
+    );
+    // 5) Noisy feed (override=3): 4 days old -> expires even when global=0
+    insertArt.run(
+      'art-noisy-old',
+      'exp-noisy',
+      'n1',
+      'https://exp-noisy.example/1',
+      'Old Noisy',
+      now - 4 * dayMs,
+      now - 4 * dayMs,
+      0,
+      0,
+      0,
+      0,
+      0,
+      null,
+      now - 4 * dayMs,
+      now - 4 * dayMs,
+    );
+    // 6) Noisy feed (override=3): 2 days old -> stays unread
+    insertArt.run(
+      'art-noisy-fresh',
+      'exp-noisy',
+      'n2',
+      'https://exp-noisy.example/2',
+      'Fresh Noisy',
+      now - 2 * dayMs,
+      now - 2 * dayMs,
+      0,
+      0,
+      0,
+      0,
+      0,
+      null,
+      now - 2 * dayMs,
+      now - 2 * dayMs,
+    );
+    // 7) Newsletter feed (override=0): 60 days old -> MUST NOT expire even when global=14
+    insertArt.run(
+      'art-never-old',
+      'exp-never',
+      'v1',
+      'https://exp-never.example/1',
+      'Old Newsletter',
+      now - 60 * dayMs,
+      now - 60 * dayMs,
+      0,
+      0,
+      0,
+      0,
+      0,
+      null,
+      now - 60 * dayMs,
+      now - 60 * dayMs,
+    );
+    // 8) Hidden / rejected / cleared articles -> untouched
+    insertArt.run(
+      'art-hidden-old',
+      'exp-global',
+      'g5',
+      'https://exp-global.example/5',
+      'Hidden Old',
+      now - 20 * dayMs,
+      now - 20 * dayMs,
+      0,
+      0,
+      1,
+      0,
+      0,
+      null,
+      now - 20 * dayMs,
+      now - 20 * dayMs,
+    );
+
+    // Pending AI metadata for art-noisy-old should be settled when expired
+    db.prepare(
+      `INSERT INTO article_ai_metadata (
+         id, article_id, summary, topics, entities, analysis_status, created_at
+       ) VALUES ('meta-noisy-old', 'art-noisy-old', '', '[]', '[]', 'pending', ?)`,
+    ).run(now - 4 * dayMs);
+
+    // Phase A: Global = 0 -> only noisy feed (override=3) expires art-noisy-old
+    db.prepare(
+      "UPDATE app_settings SET value = '0', updated_at = ? WHERE key = 'auto_mark_read_days'",
+    ).run(now);
+    const revBeforeA = getServerStateRevision(db);
+    const feedbackRevBefore = getRankingFeedbackRevision();
+
+    const resA = expireAgingUnreadArticles(now, db);
+    expect(resA.expiredCount).toBe(1);
+    expect(resA.affectedArticleIds).toEqual(['art-noisy-old']);
+    expect(resA.serverRevision).toBe(revBeforeA + 1);
+    expect(getServerStateRevision(db)).toBe(revBeforeA + 1);
+    expect(getRankingFeedbackRevision()).toBe(feedbackRevBefore);
+
+    // Pending AI metadata settled
+    const settledMeta = db
+      .prepare(
+        "SELECT analysis_status FROM article_ai_metadata WHERE article_id = 'art-noisy-old'",
+      )
+      .get() as { analysis_status: string };
+    expect(settledMeta.analysis_status).toBe('skipped');
+
+    // Phase B: Global = 14 -> expires art-global-old and art-global-fetched-fallback, skips saved, fresh, hidden, and override=0
+    db.prepare(
+      "UPDATE app_settings SET value = '14', updated_at = ? WHERE key = 'auto_mark_read_days'",
+    ).run(now);
+    const revBeforeB = getServerStateRevision(db);
+    const resB = expireAgingUnreadArticles(now, db);
+    expect(resB.expiredCount).toBe(2);
+    expect([...resB.affectedArticleIds].sort()).toEqual([
+      'art-global-fetched-fallback',
+      'art-global-old',
+    ]);
+    expect(resB.serverRevision).toBe(revBeforeB + 1);
+
+    // Verify read flags
+    const readStates = db
+      .prepare('SELECT id, read, saved FROM articles ORDER BY id ASC')
+      .all() as Array<{ id: string; read: number; saved: number }>;
+    expect(readStates).toEqual([
+      { id: 'art-global-fetched-fallback', read: 1, saved: 0 },
+      { id: 'art-global-fresh', read: 0, saved: 0 },
+      { id: 'art-global-old', read: 1, saved: 0 },
+      { id: 'art-global-saved', read: 0, saved: 1 },
+      { id: 'art-hidden-old', read: 0, saved: 0 },
+      { id: 'art-never-old', read: 0, saved: 0 },
+      { id: 'art-noisy-fresh', read: 0, saved: 0 },
+      { id: 'art-noisy-old', read: 1, saved: 0 },
+    ]);
+
+    // Zero user_interactions rows written and ranking feedback revision unchanged
+    const interactionCount = db
+      .prepare('SELECT COUNT(*) FROM user_interactions')
+      .pluck()
+      .get();
+    expect(interactionCount).toBe(0);
+    expect(getRankingFeedbackRevision()).toBe(feedbackRevBefore);
+
+    // History rows recorded for all 3 expired articles
+    const historyArticleIds = db
+      .prepare(
+        "SELECT article_id FROM article_state_history WHERE action = 'read' ORDER BY article_id ASC",
+      )
+      .pluck()
+      .all() as string[];
+    expect(historyArticleIds).toEqual([
+      'art-global-fetched-fallback',
+      'art-global-old',
+      'art-noisy-old',
+    ]);
+
+    // Phase C: Re-running immediately is a no-op and does not bump server_state_revision
+    const revBeforeC = getServerStateRevision(db);
+    const resC = expireAgingUnreadArticles(now, db);
+    expect(resC.expiredCount).toBe(0);
+    expect(resC.affectedArticleIds).toEqual([]);
+    expect(resC.serverRevision).toBe(revBeforeC);
+  });
 });

@@ -31,6 +31,7 @@ import {
   rankingScoreExpression,
   savedOrderByClause,
 } from '#lib/server/ranking.ts';
+import { readingTimeSelectExpression } from '#lib/server/reading-time.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
 import {
   captureStateSnapshot,
@@ -221,11 +222,14 @@ export const GET: RequestHandler = async ({ locals, request, url }) => {
   const stateChangedExpr = 'COALESCE(a.hidden_at, a.rejected_at, a.fetched_at)';
   const rejectedExpr =
     'CASE WHEN COALESCE(a.rejected, 0) = 1 OR COALESCE(a.thumbs_down, 0) = 1 THEN 1 ELSE 0 END';
+  const readingTimeExpr = readingTimeSelectExpression(db, 'a');
   const baseColumns = `a.id, a.feed_id, a.url, a.external_url, a.comments_url, a.title, a.author,
                    substr(COALESCE(NULLIF(TRIM(am.summary), ''), a.summary, ''), 1, ${MAX_SUMMARY_CHARS}) AS summary,
                    CASE WHEN length(a.content) <= ? THEN a.content END AS content,
                    a.body_origin,
+                   ${readingTimeExpr},
                    a.image_url, a.enclosure_url, a.enclosure_type, a.enclosure_kind, a.enclosure_length,
+                   a.enclosure_duration_seconds,
                    a.language, a.categories, a.published_at, a.fetched_at, a.updated_at,
                    a.read, a.read_at, a.saved, a.saved_at,
                    a.hidden, (${rejectedExpr}) AS rejected, a.thumbs_up, a.boosted, a.thumbs_down, a.cleared_at,
@@ -739,7 +743,9 @@ export const POST: RequestHandler = async ({ locals, request }) => {
               substr(COALESCE(NULLIF(TRIM(am.summary), ''), a.summary, ''), 1, ${MAX_SUMMARY_CHARS}) AS summary,
               CASE WHEN length(a.content) <= ? THEN a.content END AS content,
               a.body_origin,
+              ${readingTimeSelectExpression(db, 'a')},
               a.image_url, a.enclosure_url, a.enclosure_type, a.enclosure_kind, a.enclosure_length,
+              a.enclosure_duration_seconds,
               a.language, a.categories, a.published_at, a.fetched_at,
               a.read, a.read_at, a.saved, a.saved_at,
               a.hidden, a.rejected, a.thumbs_up, a.boosted, a.thumbs_down, a.cleared_at,

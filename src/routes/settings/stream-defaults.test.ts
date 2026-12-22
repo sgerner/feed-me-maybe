@@ -317,4 +317,65 @@ describe('global stream sort and unread defaults', () => {
       next: 'art-older-high-rank',
     });
   });
+
+  it('loads, saves, and validates autoMarkReadDays (0-365) in /settings updateArticleSettings', async () => {
+    const { load, actions } = await import('./+page.server');
+    const { getGlobalAutoMarkReadDays, resolveEffectiveAutoMarkReadDays } =
+      await import('#lib/server/settings.ts');
+
+    expect(getGlobalAutoMarkReadDays(testDb.db)).toBe(0);
+    expect(resolveEffectiveAutoMarkReadDays(null, 14)).toBe(14);
+    expect(resolveEffectiveAutoMarkReadDays(0, 14)).toBe(0);
+    expect(resolveEffectiveAutoMarkReadDays(3, 0)).toBe(3);
+
+    const initial = await load({
+      locals: { sessionId: 'sess-1', userId: 'admin' },
+    } as never);
+    expect(initial).toMatchObject({ autoMarkReadDays: 0 });
+
+    const validForm = new FormData();
+    validForm.set('openMode', 'app');
+    validForm.set('autoMarkReadDays', '14');
+    const validRes = await actions.updateArticleSettings({
+      request: new Request('http://localhost/settings?/updateArticleSettings', {
+        method: 'POST',
+        body: validForm,
+      }),
+      locals: { sessionId: 'sess-1', userId: 'admin' },
+    } as never);
+    expect(validRes).toEqual({
+      action: 'updateArticleSettings',
+      success: true,
+    });
+    expect(getGlobalAutoMarkReadDays(testDb.db)).toBe(14);
+    expect(
+      await load({
+        locals: { sessionId: 'sess-1', userId: 'admin' },
+      } as never),
+    ).toMatchObject({ autoMarkReadDays: 14 });
+
+    for (const invalidValue of ['-1', '1.5', '366', 'abc', '']) {
+      const badForm = new FormData();
+      badForm.set('openMode', 'app');
+      badForm.set('autoMarkReadDays', invalidValue);
+      const badRes = (await actions.updateArticleSettings({
+        request: new Request(
+          'http://localhost/settings?/updateArticleSettings',
+          {
+            method: 'POST',
+            body: badForm,
+          },
+        ),
+        locals: { sessionId: 'sess-1', userId: 'admin' },
+      } as never)) as {
+        status?: number;
+        data?: { field?: string; error?: string };
+      };
+      expect(badRes.status).toBe(400);
+      expect(badRes.data?.field).toBe('autoMarkReadDays');
+    }
+
+    // Stored value remains unchanged after rejected requests
+    expect(getGlobalAutoMarkReadDays(testDb.db)).toBe(14);
+  });
 });

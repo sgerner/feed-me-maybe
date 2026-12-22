@@ -112,6 +112,7 @@ export interface OfflineArticle {
   enclosure_type?: string | null;
   enclosure_kind?: string | null;
   enclosure_length?: number | null;
+  enclosure_duration_seconds?: number | null;
   language?: string | null;
   categories?: string | null;
   published_at?: number | null;
@@ -148,6 +149,7 @@ export interface OfflineArticle {
   combined_score?: number | null;
   offline_base_rank_score?: number | null;
   offline_rank_score?: number | null;
+  reading_time_minutes?: number | null;
   reading_progress_ratio?: number | null;
   reading_checkpoint_heading_id?: string | null;
   reading_checkpoint_heading_text?: string | null;

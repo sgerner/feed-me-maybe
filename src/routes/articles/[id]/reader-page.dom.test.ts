@@ -4960,6 +4960,140 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     await mounted.unmountPage();
   });
 
+  it('supports playback speed switching, -15s/+30s seek clamping, loadedmetadata duration fallback, and localStorage resume with near-end cleanup', async () => {
+    const {
+      ENCLOSURE_RESUME_STORAGE_KEY,
+      readEnclosureResumePosition,
+      writeEnclosureResumePosition,
+    } = await import('#lib/client/enclosure-playback.ts');
+
+    const mounted = await mountReaderPage({
+      articleOverrides: {
+        id: 'art-pod-controls',
+        enclosure_url: 'https://cdn.example.com/episodes/controls.mp3',
+        enclosure_type: 'audio/mpeg',
+        enclosure_kind: 'audio',
+        enclosure_length: 12 * 1024 * 1024,
+        enclosure_duration_seconds: null,
+      },
+      content: '<p>Show notes</p>',
+    });
+    localStorage.removeItem(ENCLOSURE_RESUME_STORAGE_KEY);
+    writeEnclosureResumePosition('art-pod-controls', 120, 1800, localStorage);
+
+    // Duration omitted in feed metadata: initially absent until loadedmetadata fires.
+    expect(
+      mounted.target.querySelector('#reader-enclosure-duration'),
+    ).toBeNull();
+
+    const audioEl = mounted.target.querySelector<HTMLAudioElement>(
+      '#reader-enclosure-player audio',
+    )!;
+    expect(audioEl.getAttribute('preload')).toBe('none');
+
+    // Simulate media metadata load with 30-minute duration.
+    let simulatedCurrentTime = 0;
+    let simulatedPlaybackRate = 1;
+    Object.defineProperty(audioEl, 'duration', {
+      configurable: true,
+      get: () => 1800,
+    });
+    Object.defineProperty(audioEl, 'currentTime', {
+      configurable: true,
+      get: () => simulatedCurrentTime,
+      set: (value: number) => {
+        simulatedCurrentTime = value;
+      },
+    });
+    Object.defineProperty(audioEl, 'playbackRate', {
+      configurable: true,
+      get: () => simulatedPlaybackRate,
+      set: (value: number) => {
+        simulatedPlaybackRate = value;
+      },
+    });
+
+    audioEl.dispatchEvent(new Event('loadedmetadata'));
+    flushSync();
+
+    // Restores saved resume position and falls back to loadedmetadata duration.
+    expect(simulatedCurrentTime).toBe(120);
+    expect(
+      mounted.target
+        .querySelector('#reader-enclosure-duration')
+        ?.textContent?.trim(),
+    ).toBe('30m');
+
+    // Speed selector updates playbackRate across supported options.
+    const speedSelect = mounted.target.querySelector<HTMLSelectElement>(
+      '#reader-enclosure-speed',
+    )!;
+    const speedOptions = Array.from(speedSelect.querySelectorAll('option'));
+    expect(speedOptions.map((o) => o.textContent?.trim())).toEqual([
+      '1x',
+      '1.25x',
+      '1.5x',
+      '1.75x',
+      '2x',
+    ]);
+    for (const option of speedOptions) {
+      if (option.value === '1.5') {
+        option.setAttribute('selected', '');
+      } else {
+        option.removeAttribute('selected');
+      }
+    }
+    speedSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    flushSync();
+    expect(simulatedPlaybackRate).toBe(1.5);
+
+    // -15s and +30s skip buttons seek and clamp cleanly at 0 and duration.
+    const skipBackBtn = mounted.target.querySelector<HTMLButtonElement>(
+      '#reader-enclosure-skip-back',
+    )!;
+    const skipForwardBtn = mounted.target.querySelector<HTMLButtonElement>(
+      '#reader-enclosure-skip-forward',
+    )!;
+
+    skipBackBtn.click();
+    flushSync();
+    expect(simulatedCurrentTime).toBe(105);
+    expect(readEnclosureResumePosition('art-pod-controls', localStorage)).toBe(
+      105,
+    );
+
+    simulatedCurrentTime = 8;
+    skipBackBtn.click();
+    flushSync();
+    expect(simulatedCurrentTime).toBe(0);
+
+    simulatedCurrentTime = 1785;
+    skipForwardBtn.click();
+    flushSync();
+    expect(simulatedCurrentTime).toBe(1800);
+    // Seeking to near-end automatically clears stored resume position.
+    expect(
+      readEnclosureResumePosition('art-pod-controls', localStorage),
+    ).toBeNull();
+
+    // Pause persists mid-episode position, and ended clears it.
+    simulatedCurrentTime = 420;
+    audioEl.dispatchEvent(new Event('pause'));
+    flushSync();
+    expect(readEnclosureResumePosition('art-pod-controls', localStorage)).toBe(
+      420,
+    );
+
+    audioEl.dispatchEvent(new Event('ended'));
+    flushSync();
+    expect(
+      readEnclosureResumePosition('art-pod-controls', localStorage),
+    ).toBeNull();
+
+    await mounted.unmountPage();
+    localStorage.removeItem(ENCLOSURE_RESUME_STORAGE_KEY);
+  });
+
   it('wraps non-empty reader code blocks with data-tts-ignore language headers and copy controls across body and summary, handles clipboard errors, and cleans up on re-render', async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     const mounted = await mountReaderPage({
@@ -5525,6 +5659,34 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
 
     expect(getTriageActions(mounted.fetchMock)).toEqual([]);
     await mounted.unmountPage();
+  });
+
+  it('renders [data-reading-time-cue] in the reader metadata header when present and omits it when null', async () => {
+    const withReadingTime = await mountReaderPage({
+      articleOverrides: {
+        id: 'art-rt-present',
+        reading_time_minutes: 7,
+      },
+      content: '<p>Full article content.</p>',
+    });
+    const presentCue = withReadingTime.target.querySelector(
+      '[data-reading-time-cue]',
+    );
+    expect(presentCue).not.toBeNull();
+    expect(presentCue?.textContent?.trim()).toBe('7 min read');
+    await withReadingTime.unmountPage();
+
+    const withoutReadingTime = await mountReaderPage({
+      articleOverrides: {
+        id: 'art-rt-null',
+        reading_time_minutes: null,
+      },
+      content: '<p>Short stub.</p>',
+    });
+    expect(
+      withoutReadingTime.target.querySelector('[data-reading-time-cue]'),
+    ).toBeNull();
+    await withoutReadingTime.unmountPage();
   });
 
   it('shows Find feed for unsubscribed external sites online, opens add-feed with autoPreview, closes More menu without refocusing summary, and hides offline or when subscribed', async () => {

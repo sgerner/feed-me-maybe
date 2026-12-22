@@ -27,6 +27,10 @@ import {
 import { inspectStoredFeedSecrets } from '#lib/server/feed-auth.ts';
 import { resolveArticleBodyOrigin } from '#lib/server/feed/body-origin.ts';
 import {
+  normalizeReadingTimeMinutes,
+  readingTimeSelectExpression,
+} from '#lib/server/reading-time.ts';
+import {
   ARTICLE_CRAWL_JOB_TYPE,
   ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS,
   doesCrawlPayloadMatchSettings,
@@ -54,7 +58,10 @@ import { wakePoller } from '#lib/server/poller.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 import { resolveStreamNeighbors } from '#lib/server/reader-neighbors.ts';
 import { safeFeedSiteUrl } from '#lib/utils/article-links.ts';
-import { normalizeEnclosureKind } from '#lib/utils/enclosure.ts';
+import {
+  normalizeEnclosureKind,
+  parseEnclosureDuration,
+} from '#lib/utils/enclosure.ts';
 import { sanitizeHtml } from '#lib/utils/format.ts';
 
 function refreshArticleUpgradeState(
@@ -127,6 +134,9 @@ function buildClientArticlePayload(
     archive_url: article.archive_url,
     has_archive_content: Boolean(article.has_archive_content),
     body_origin: article.body_origin,
+    reading_time_minutes: normalizeReadingTimeMinutes(
+      article.reading_time_minutes,
+    ),
     image_url: article.image_url,
     enclosure_url:
       typeof article.enclosure_url === 'string' && article.enclosure_url
@@ -143,6 +153,9 @@ function buildClientArticlePayload(
       article.enclosure_length > 0
         ? article.enclosure_length
         : null,
+    enclosure_duration_seconds: parseEnclosureDuration(
+      article.enclosure_duration_seconds,
+    ),
     language:
       typeof article.language === 'string'
         ? normalizeBcp47Tag(article.language)
@@ -558,6 +571,7 @@ export const load: PageServerLoad = async ({
     ? 'a.archive_title, a.archive_url'
     : "'' AS archive_title, '' AS archive_url";
   const bodyOriginExpr = hasBodyOrigin ? 'a.body_origin' : "'' AS body_origin";
+  const readingTimeExpr = readingTimeSelectExpression(db, 'a');
 
   const article = db
     .prepare(
@@ -569,8 +583,9 @@ export const load: PageServerLoad = async ({
            ${hasArchiveContentExpr},
            ${archiveMetaExpr},
            ${bodyOriginExpr},
+           ${readingTimeExpr},
            a.image_url, a.enclosure_url, a.enclosure_type, a.enclosure_kind,
-           a.enclosure_length,
+           a.enclosure_length, a.enclosure_duration_seconds,
            a.external_url, a.comments_url, a.language, a.categories,
            a.published_at, a.fetched_at, a.read, a.read_at, a.saved,
            a.hidden, a.cleared_at, a.thumbs_up, a.boosted, a.thumbs_down,

@@ -330,11 +330,26 @@ mark {
   }
 }
 
+.article-feed-grid.article-feed-grid-compact {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0;
+}
+
+@media (min-width: 768px) {
+  .article-feed-grid.article-feed-grid-compact {
+    gap: 0.25rem;
+  }
+}
+
 .article-card {
   backface-visibility: hidden;
   contain: layout paint style;
   content-visibility: auto;
   contain-intrinsic-size: auto 180px;
+}
+
+.article-card.article-card-compact {
+  contain-intrinsic-size: auto 56px;
 }
 
 .article-feed-grid > div:has([data-article-overflow][open]),
@@ -462,15 +477,28 @@ mark {
     contain-intrinsic-size: auto 260px;
   }
 
+  .article-card.article-card-compact {
+    contain-intrinsic-size: auto 56px;
+  }
+
   .card-action-btn {
     min-width: 2.25rem;
     min-height: 2.25rem;
     padding: 0 0.5rem;
   }
+
+  .article-card-compact .card-action-btn {
+    min-width: 2rem;
+    min-height: 2rem;
+    padding: 0 0.35rem;
+    text-shadow: none;
+    filter: none;
+  }
 }
 
 @media (pointer: coarse) {
-  .card-action-btn {
+  .card-action-btn,
+  .article-card-compact .card-action-btn {
     min-width: 2.75rem;
     min-height: 2.75rem;
   }

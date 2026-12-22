@@ -86,6 +86,7 @@ export const feeds = sqliteTable('feeds', {
   lastModifiedHeader: text('last_modified_header'),
   pollIntervalMins: integer('poll_interval_mins').default(15),
   openMode: text('open_mode'), // null = use global, 'app', 'iframe', 'tab'
+  autoMarkReadDays: integer('auto_mark_read_days'), // null = use global, 0 = never, 1..365 = days
   sourceType: text('source_type').default('rss'),
   sourceMetadata: text('source_metadata').default('{}'),
   language: text('language'),
@@ -120,6 +121,7 @@ export const articles = sqliteTable(
     enclosureType: text('enclosure_type'),
     enclosureKind: text('enclosure_kind'),
     enclosureLength: integer('enclosure_length'),
+    enclosureDurationSeconds: integer('enclosure_duration_seconds'),
     externalUrl: text('external_url').default(''),
     commentsUrl: text('comments_url').default(''),
     language: text('language'),
@@ -149,6 +151,7 @@ export const articles = sqliteTable(
     jevError: text('jev_error').notNull().default(''),
     combinedScore: real('combined_score').default(0),
     rankingRefreshedAt: integer('ranking_refreshed_at', { mode: 'timestamp' }),
+    readingTimeMinutes: integer('reading_time_minutes'),
     readingProgressRatio: real('reading_progress_ratio'),
     readingCheckpointHeadingId: text('reading_checkpoint_heading_id'),
     readingCheckpointHeadingText: text('reading_checkpoint_heading_text'),

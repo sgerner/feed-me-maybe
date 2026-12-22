@@ -68,6 +68,7 @@ export function createTestDb(prefix = 'feed-me-maybe-test-'): TestDbHandle {
           'provider_cooldown_ai_process_secret_fingerprint',
           'last_history_prune_at'
         );
+      UPDATE app_settings SET value = '0' WHERE key = 'auto_mark_read_days';
       DELETE FROM webhook_deliveries;
       DELETE FROM webhooks;
       DELETE FROM app_error_logs;
@@ -105,6 +106,7 @@ export type InsertTestFeedOptions = {
   useProxy?: boolean | number;
   pollIntervalMins?: number;
   openMode?: string | null;
+  autoMarkReadDays?: number | null;
   sourceType?: string;
   etag?: string | null;
   lastModifiedHeader?: string | null;
@@ -125,9 +127,9 @@ export function insertTestFeed(
   db.prepare(
     `INSERT INTO feeds (
       id, url, title, category, enabled, use_proxy, poll_interval_mins,
-      open_mode, source_type, etag, last_modified_header, error_count,
-      language, block_rules, keep_rules, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      open_mode, auto_mark_read_days, source_type, etag, last_modified_header,
+      error_count, language, block_rules, keep_rules, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     id,
     url,
@@ -137,6 +139,7 @@ export function insertTestFeed(
     options.useProxy ? 1 : 0,
     options.pollIntervalMins ?? 15,
     options.openMode ?? null,
+    options.autoMarkReadDays ?? null,
     options.sourceType ?? 'rss',
     options.etag ?? null,
     options.lastModifiedHeader ?? null,
@@ -164,6 +167,7 @@ export type InsertTestArticleOptions = {
   enclosureType?: string | null;
   enclosureKind?: string | null;
   enclosureLength?: number | null;
+  enclosureDurationSeconds?: number | null;
   externalUrl?: string;
   commentsUrl?: string;
   language?: string | null;
@@ -195,11 +199,11 @@ export function insertTestArticle(
   db.prepare(
     `INSERT INTO articles (
       id, feed_id, guid, url, title, author, summary, content, image_url,
-      enclosure_url, enclosure_type, enclosure_kind, enclosure_length,
+      enclosure_url, enclosure_type, enclosure_kind, enclosure_length, enclosure_duration_seconds,
       external_url, comments_url, language, categories, published_at, fetched_at, read, saved, hidden,
       cleared_at, thumbs_up, boosted, thumbs_down, rejected, state_version,
       heuristic_score, jev_score, combined_score, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     id,
     options.feedId,
@@ -214,6 +218,7 @@ export function insertTestArticle(
     options.enclosureType ?? null,
     options.enclosureKind ?? null,
     options.enclosureLength ?? null,
+    options.enclosureDurationSeconds ?? null,
     options.externalUrl ?? '',
     options.commentsUrl ?? '',
     options.language ?? null,

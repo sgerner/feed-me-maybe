@@ -151,6 +151,7 @@ export function buildOfflineArticlePayload(
     explicitly_hidden: explicitHide,
     rejected: Boolean(cached.rejected || cached.thumbs_down),
     archive_url: cached.archive_url ?? null,
+    reading_time_minutes: cached.reading_time_minutes ?? null,
     reading_progress_ratio: cached.reading_progress_ratio ?? null,
     reading_checkpoint_heading_id: cached.reading_checkpoint_heading_id ?? null,
     reading_checkpoint_heading_text:
