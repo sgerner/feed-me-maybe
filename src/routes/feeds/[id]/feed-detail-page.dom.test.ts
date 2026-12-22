@@ -3430,4 +3430,252 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
       }),
     );
   });
+
+  it('shows Find replacement feed on gone_410, error_limit, and pre-suspension error blocks, but not on credentials_unreadable, auth_redirect, or duplicate_redirect', async () => {
+    const resetMount = async (target: HTMLElement) => {
+      if (mountedInstance) {
+        await svelteClient.unmount(mountedInstance);
+        mountedInstance = null;
+      }
+      target.innerHTML = '';
+    };
+
+    const goneTarget = mountFeedDetail({
+      feed: {
+        id: 'feed-gone',
+        url: 'https://gone.example.com/old.xml',
+        site_url: 'https://gone.example.com',
+        title: 'Gone Feed',
+        enabled: 1,
+        error_count: 1,
+        poll_suspended_reason: 'gone_410',
+      },
+    });
+    expect(
+      Array.from(goneTarget.querySelectorAll('button')).some((b) =>
+        b.textContent?.includes('Find replacement feed'),
+      ),
+    ).toBe(true);
+    await resetMount(goneTarget);
+
+    const errorLimitTarget = mountFeedDetail({
+      feed: {
+        id: 'feed-err-limit',
+        url: 'https://err.example.com/old.xml',
+        title: 'Error Limit Feed',
+        enabled: 1,
+        error_count: 10,
+        poll_suspended_reason: 'error_limit',
+        last_error: 'HTTP 404 Not Found',
+      },
+    });
+    expect(
+      Array.from(errorLimitTarget.querySelectorAll('button')).some((b) =>
+        b.textContent?.includes('Find replacement feed'),
+      ),
+    ).toBe(true);
+    await resetMount(errorLimitTarget);
+
+    const preSuspensionTarget = mountFeedDetail({
+      feed: {
+        id: 'feed-pre',
+        url: 'https://pre.example.com/old.xml',
+        title: 'Pre-suspension Feed',
+        enabled: 1,
+        error_count: 3,
+        last_fetch_status: 'error',
+        last_error: 'HTTP 404 Not Found',
+      },
+    });
+    expect(
+      Array.from(preSuspensionTarget.querySelectorAll('button')).some((b) =>
+        b.textContent?.includes('Find replacement feed'),
+      ),
+    ).toBe(true);
+    await resetMount(preSuspensionTarget);
+
+    for (const reason of [
+      'credentials_unreadable',
+      'auth_redirect',
+      'duplicate_redirect',
+    ] as const) {
+      const hiddenTarget = mountFeedDetail({
+        feed: {
+          id: `feed-${reason}`,
+          url: 'https://hidden.example.com/rss.xml',
+          title: 'Hidden Action Feed',
+          enabled: 1,
+          error_count: 1,
+          poll_suspended_reason: reason,
+        },
+        redirectTargetUrl:
+          reason === 'credentials_unreadable'
+            ? null
+            : 'https://other.example.com/rss.xml',
+      });
+      expect(
+        Array.from(hiddenTarget.querySelectorAll('button')).some((b) =>
+          b.textContent?.includes('Find replacement feed'),
+        ),
+      ).toBe(false);
+      await resetMount(hiddenTarget);
+    }
+  });
+
+  it('disables concurrent banner actions with aria-busy while discovering and prefills Settings on a single replacement candidate without auto-saving', async () => {
+    let resolveDiscovery!: (value: Response) => void;
+    mocks.fetchWithCsrf.mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveDiscovery = resolve;
+        }),
+    );
+
+    const target = mountFeedDetail({
+      feed: {
+        id: 'feed-1',
+        url: 'https://alpha.example.com/old.xml',
+        site_url: 'https://alpha.example.com',
+        title: 'Alpha Feed',
+        enabled: 1,
+        error_count: 10,
+        poll_suspended_reason: 'gone_410',
+      },
+    });
+
+    const findBtn = findButtonByText(target, 'Find replacement feed');
+    const updateUrlBtn = findButtonByText(target, 'Update feed URL');
+    const pauseBtn = findButtonByText(target, 'Pause feed');
+
+    findBtn.click();
+    await flushUi();
+
+    expect(findBtn.getAttribute('aria-busy')).toBe('true');
+    expect(findBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(updateUrlBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(pauseBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledWith(
+      '/api/feeds/feed-1/discover-replacement',
+      expect.objectContaining({ method: 'POST', timeoutMs: null }),
+    );
+
+    resolveDiscovery(
+      Response.json({
+        discoveryUrl: 'https://alpha.example.com',
+        sourceType: 'rss',
+        candidates: [
+          {
+            url: 'https://alpha.example.com/new-feed.xml',
+            title: 'Alpha New Feed',
+            format: 'atom',
+            type: 'atom',
+            alreadySubscribed: false,
+          },
+        ],
+      }),
+    );
+
+    await vi.waitFor(() => {
+      svelteClient.flushSync();
+      const urlInput = target.querySelector<HTMLInputElement>(
+        'input[inputmode="url"]',
+      );
+      expect(urlInput).not.toBeNull();
+      expect(urlInput!.value).toBe('https://alpha.example.com/new-feed.xml');
+    });
+
+    // Must not auto-save without explicit user confirmation
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledTimes(1);
+  });
+
+  it('opens the Settings radio picker with already-subscribed streams disabled and the first unsubscribed candidate preselected', async () => {
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        discoveryUrl: 'https://multi.example.com',
+        sourceType: 'rss',
+        candidates: [
+          {
+            url: 'https://multi.example.com/comments.xml',
+            title: 'Comments',
+            format: 'rss',
+            type: 'rss',
+            alreadySubscribed: true,
+          },
+          {
+            url: 'https://multi.example.com/posts.xml',
+            title: 'All Posts',
+            format: 'atom',
+            type: 'atom',
+            alreadySubscribed: false,
+          },
+        ],
+      }),
+    );
+
+    const target = mountFeedDetail({
+      feed: {
+        id: 'feed-1',
+        url: 'https://multi.example.com/old.xml',
+        site_url: 'https://multi.example.com',
+        title: 'Multi Feed',
+        enabled: 1,
+        error_count: 10,
+        poll_suspended_reason: 'error_limit',
+      },
+    });
+
+    const findBtn = findButtonByText(target, 'Find replacement feed');
+    findBtn.click();
+
+    await vi.waitFor(() => {
+      svelteClient.flushSync();
+      const radios = Array.from(
+        target.querySelectorAll<HTMLInputElement>(
+          'input[name="feed-settings-candidate"]',
+        ),
+      );
+      expect(radios).toHaveLength(2);
+      expect(radios[0].disabled).toBe(true);
+      expect(radios[1].disabled).toBe(false);
+      expect(radios[1].checked).toBe(true);
+    });
+  });
+
+  it('shows an accessible inline error message in the banner when no replacement feed is found and preserves manual editing', async () => {
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        discoveryUrl: 'https://dead.example.com',
+        sourceType: 'rss',
+        candidates: [],
+      }),
+    );
+
+    const target = mountFeedDetail({
+      feed: {
+        id: 'feed-1',
+        url: 'https://dead.example.com/old.xml',
+        site_url: 'https://dead.example.com',
+        title: 'Dead Feed',
+        enabled: 1,
+        error_count: 10,
+        poll_suspended_reason: 'gone_410',
+      },
+    });
+
+    const findBtn = findButtonByText(target, 'Find replacement feed');
+    findBtn.click();
+
+    await vi.waitFor(() => {
+      svelteClient.flushSync();
+      const alert = target.querySelector('[role="alert"]');
+      expect(alert).not.toBeNull();
+      expect(alert!.textContent).toContain('No replacement feed was found');
+    });
+
+    // Manual Update feed URL action still opens Settings
+    const updateUrlBtn = findButtonByText(target, 'Update feed URL');
+    updateUrlBtn.click();
+    await flushUi();
+    expect(target.querySelector('input[inputmode="url"]')).not.toBeNull();
+  });
 });

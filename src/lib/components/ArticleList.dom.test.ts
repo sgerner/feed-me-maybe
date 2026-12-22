@@ -33,10 +33,21 @@ const csrfMocks = vi.hoisted(() => ({
 }));
 
 const offlineMocks = vi.hoisted(() => ({
+  applyMutationsToCachedArticles: vi.fn(async () => undefined),
   applyMutationToCachedArticle: vi.fn(async () => undefined),
-  cacheArticles: vi.fn(async () => undefined),
+  cacheArticles: vi.fn<(...args: unknown[]) => Promise<void>>(
+    async () => undefined,
+  ),
   clearSupersededOfflineMutations: vi.fn(async () => undefined),
-  enqueueOfflineMutation: vi.fn(async () => ({})),
+  enqueueOfflineMutation: vi.fn<
+    (...args: unknown[]) => Promise<Record<string, unknown>>
+  >(async () => ({})),
+  getCachedArticleById: vi.fn<
+    (
+      scope: string,
+      articleId: string,
+    ) => Promise<Record<string, unknown> | null>
+  >(async () => null),
   getCachedArticles: vi.fn(async () => []),
   getCachedHistoryArticles: vi.fn(async () => []),
   getCachedOfflineGlobalSettings: vi.fn(() => undefined),
@@ -153,12 +164,16 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
     navMocks.refreshAll.mockResolvedValue(undefined);
     csrfMocks.fetchWithCsrf.mockReset();
     csrfMocks.fetchWithCsrf.mockResolvedValue(Response.json({ success: true }));
+    offlineMocks.applyMutationsToCachedArticles.mockReset();
+    offlineMocks.applyMutationsToCachedArticles.mockResolvedValue(undefined);
     offlineMocks.applyMutationToCachedArticle.mockReset();
     offlineMocks.applyMutationToCachedArticle.mockResolvedValue(undefined);
     offlineMocks.cacheArticles.mockReset();
     offlineMocks.cacheArticles.mockResolvedValue(undefined);
     offlineMocks.enqueueOfflineMutation.mockReset();
     offlineMocks.enqueueOfflineMutation.mockResolvedValue({});
+    offlineMocks.getCachedArticleById.mockReset();
+    offlineMocks.getCachedArticleById.mockResolvedValue(null);
 
     windowOpenMock = vi.fn();
     sessionStorageMock = createStorageMock();
@@ -3943,6 +3958,10 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
               id: 'rep-offline',
               url: 'https://blog.example.com/offline-story',
               title: 'Offline Cluster Story',
+              summary: 'Lead summary that must not leak',
+              author: 'Lead Author',
+              saved: true,
+              thumbs_up: true,
               feed_id: 'feed-blog',
               feed_title: 'Source Blog',
               feed_open_mode: 'tab',
@@ -4021,18 +4040,96 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
         );
       });
 
-      // Offline click with openCachedArticle invokes the offline modal without calling goto.
-      navMocks.goto.mockClear();
+      // Online goto failure fallback for an uncached sibling shows offline toast instead of lead content.
+      for (const toast of [...getToasts()]) {
+        removeToast(toast.id);
+      }
+      navMocks.goto.mockRejectedValueOnce(new Error('Network offline'));
+      offlineMocks.getCachedArticleById.mockResolvedValueOnce(null);
       openCachedArticle.mockClear();
-      setNavigatorOnline(false);
+      offlineMocks.enqueueOfflineMutation.mockClear();
 
-      const offlineClick = dispatchPointerMouseEvent(
+      const gotoFallbackClick = dispatchPointerMouseEvent(
         env,
         siblingLink!,
         'click',
         { button: 0 },
       );
-      expect(offlineClick.defaultPrevented).toBe(true);
+      expect(gotoFallbackClick.defaultPrevented).toBe(true);
+      await tick();
+      await vi.waitFor(() => {
+        expect(
+          getToasts().some(
+            (t) =>
+              t.type === 'error' &&
+              t.message === 'Could not open article offline',
+          ),
+        ).toBe(true);
+      });
+      expect(openCachedArticle).not.toHaveBeenCalled();
+      expect(offlineMocks.enqueueOfflineMutation).not.toHaveBeenCalled();
+      expect(
+        env.container.querySelector('[data-cluster-panel="rep-offline"]')
+          ?.textContent,
+      ).not.toContain('Read');
+
+      // Offline click on an uncached sibling shows offline toast without opening modal or queueing outbox writes.
+      for (const toast of [...getToasts()]) {
+        removeToast(toast.id);
+      }
+      navMocks.goto.mockClear();
+      openCachedArticle.mockClear();
+      offlineMocks.enqueueOfflineMutation.mockClear();
+      offlineMocks.getCachedArticleById.mockResolvedValueOnce(null);
+      setNavigatorOnline(false);
+
+      const uncachedOfflineClick = dispatchPointerMouseEvent(
+        env,
+        siblingLink!,
+        'click',
+        { button: 0 },
+      );
+      expect(uncachedOfflineClick.defaultPrevented).toBe(true);
+      await tick();
+      await vi.waitFor(() => {
+        expect(
+          getToasts().some(
+            (t) =>
+              t.type === 'error' &&
+              t.message === 'Could not open article offline',
+          ),
+        ).toBe(true);
+      });
+      expect(openCachedArticle).not.toHaveBeenCalled();
+      expect(offlineMocks.enqueueOfflineMutation).not.toHaveBeenCalled();
+      expect(navMocks.goto).not.toHaveBeenCalled();
+      expect(
+        env.container.querySelector('[data-cluster-panel="rep-offline"]')
+          ?.textContent,
+      ).not.toContain('Read');
+
+      // Offline click on a cached sibling opens its real cached record, queues open without articleSnapshot, and updates Read badge immediately.
+      offlineMocks.getCachedArticleById.mockResolvedValueOnce({
+        id: 'sib-offline-hn',
+        feed_id: 'feed-hn',
+        feed_title: 'Hacker News',
+        url: 'https://news.ycombinator.com/item?id=777',
+        comments_url: 'https://news.ycombinator.com/item?id=777',
+        title: 'Real Cached HN Sibling Title',
+        summary: 'Real cached sibling summary',
+        author: 'HN Author',
+        read: false,
+        saved: false,
+        thumbs_up: false,
+      });
+
+      const cachedOfflineClick = dispatchPointerMouseEvent(
+        env,
+        siblingLink!,
+        'click',
+        { button: 0 },
+      );
+      expect(cachedOfflineClick.defaultPrevented).toBe(true);
       await tick();
       await vi.waitFor(() => {
         expect(openCachedArticle).toHaveBeenCalledWith(
@@ -4042,11 +4139,38 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
             feed_title: 'Hacker News',
             url: 'https://news.ycombinator.com/item?id=777',
             comments_url: 'https://news.ycombinator.com/item?id=777',
+            title: 'Real Cached HN Sibling Title',
+            summary: 'Real cached sibling summary',
+            author: 'HN Author',
+            read: true,
+            saved: false,
+            thumbs_up: false,
           }),
           { origin: '/saved' },
         );
       });
+      expect(offlineMocks.getCachedArticleById).toHaveBeenCalledWith(
+        'admin',
+        'sib-offline-hn',
+      );
+      expect(offlineMocks.enqueueOfflineMutation).toHaveBeenCalledWith(
+        'admin',
+        {
+          articleId: 'sib-offline-hn',
+          type: 'open',
+          hideOnOpen: false,
+        },
+      );
+      const queuedMutation = offlineMocks.enqueueOfflineMutation.mock
+        .calls[0]?.[1] as Record<string, unknown> | undefined;
+      expect(queuedMutation?.articleSnapshot).toBeUndefined();
       expect(navMocks.goto).not.toHaveBeenCalled();
+      await vi.waitFor(() => {
+        expect(
+          env.container.querySelector('[data-cluster-panel="rep-offline"]')
+            ?.textContent,
+        ).toContain('Read');
+      });
 
       // Offline click without openCachedArticle shows error toast instead of navigating.
       await unmount(mounted);
@@ -4256,6 +4380,8 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
     await vi.waitFor(() => {
       expect(getToasts().some((t) => t.action?.label === 'Undo')).toBe(true);
     });
+    offlineMocks.cacheArticles.mockClear();
+    offlineMocks.applyMutationsToCachedArticles.mockClear();
     const undoToast = getToasts().find((t) => t.action?.label === 'Undo');
     await undoToast!.action!.run();
     flushSync();
@@ -4271,6 +4397,22 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
           ?.textContent,
       ).not.toContain('Read');
     });
+
+    // Undo caches only the real top-level article and updates cluster siblings via applyMutationsToCachedArticles without fallbackArticle.
+    expect(offlineMocks.cacheArticles).toHaveBeenCalledWith('admin', [
+      expect.objectContaining({ id: 'pos-lead-1' }),
+    ]);
+    const cachedIds = (
+      offlineMocks.cacheArticles.mock.calls[0]?.[1] as Array<{ id: string }>
+    ).map((item) => item.id);
+    expect(cachedIds).toEqual(['pos-lead-1']);
+    expect(offlineMocks.applyMutationsToCachedArticles).toHaveBeenCalledWith(
+      'admin',
+      [
+        { articleId: 'pos-sib-1', type: 'unread' },
+        { articleId: 'pos-sib-2', type: 'unread' },
+      ],
+    );
 
     // A failed batch restores the targeted clusterMembers and preserves the read lead.
     csrfMocks.fetchWithCsrf.mockClear();
@@ -4294,6 +4436,103 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
           ?.textContent,
       ).not.toContain('Read');
     });
+  });
+
+  it('queues offline positional mark-read without synthetic sibling snapshots', async () => {
+    for (const toast of [...getToasts()]) {
+      removeToast(toast.id);
+    }
+    const originalOnLineDescriptor = Object.getOwnPropertyDescriptor(
+      navigator,
+      'onLine',
+    );
+    Object.defineProperty(navigator, 'onLine', {
+      configurable: true,
+      get: () => false,
+    });
+
+    try {
+      mounted = mount(ArticleList, {
+        target: env.container,
+        props: {
+          articles: [
+            {
+              id: 'offline-pos-lead',
+              url: 'https://blog.example.com/offline-pos-lead',
+              title: 'Offline Lead Story',
+              summary: 'Lead summary',
+              saved: true,
+              feed_id: 'feed-blog',
+              feed_title: 'Source Blog',
+              feed_open_mode: 'app' as const,
+              published_at: Date.now() - 60_000,
+              read: false,
+              clusterMembers: [
+                {
+                  id: 'offline-pos-sib',
+                  feedId: 'feed-hn',
+                  feedTitle: 'Hacker News',
+                  url: 'https://news.ycombinator.com/item?id=505',
+                  read: false,
+                },
+              ],
+            },
+            {
+              id: 'offline-pos-anchor',
+              url: 'https://blog.example.com/offline-pos-anchor',
+              title: 'Offline Anchor',
+              feed_id: 'feed-blog',
+              feed_title: 'Source Blog',
+              feed_open_mode: 'app' as const,
+              published_at: Date.now() - 120_000,
+              read: false,
+            },
+          ],
+          totalPages: 1,
+          initialHasMore: false,
+        },
+      });
+      flushSync();
+
+      const markAboveBtn = env.container.querySelector<HTMLButtonElement>(
+        '#article-offline-pos-anchor button[aria-label="Mark above as read Offline Anchor"]',
+      );
+      expect(markAboveBtn).not.toBeNull();
+      markAboveBtn!.click();
+      flushSync();
+
+      await vi.waitFor(() => {
+        expect(offlineMocks.enqueueOfflineMutation).toHaveBeenCalledTimes(2);
+      });
+      const queuedByArticleId = new Map(
+        offlineMocks.enqueueOfflineMutation.mock.calls.map((call) => {
+          const payload = call[1] as {
+            articleId: string;
+            type: string;
+            articleSnapshot?: Record<string, unknown>;
+          };
+          return [payload.articleId, payload] as const;
+        }),
+      );
+      expect(
+        queuedByArticleId.get('offline-pos-lead')?.articleSnapshot,
+      ).toMatchObject({
+        id: 'offline-pos-lead',
+        title: 'Offline Lead Story',
+      });
+      expect(
+        queuedByArticleId.get('offline-pos-sib')?.articleSnapshot,
+      ).toBeUndefined();
+    } finally {
+      if (originalOnLineDescriptor) {
+        Object.defineProperty(navigator, 'onLine', originalOnLineDescriptor);
+      } else {
+        Object.defineProperty(navigator, 'onLine', {
+          configurable: true,
+          get: () => true,
+        });
+      }
+    }
   });
 
   it('propagates clusterMembers on online external opens and offline modal opens', async () => {
