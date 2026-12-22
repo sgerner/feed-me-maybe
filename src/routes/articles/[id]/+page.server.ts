@@ -27,6 +27,10 @@ import {
 import { inspectStoredFeedSecrets } from '#lib/server/feed-auth.ts';
 import { resolveArticleBodyOrigin } from '#lib/server/feed/body-origin.ts';
 import {
+  normalizeReadingTimeMinutes,
+  readingTimeSelectExpression,
+} from '#lib/server/reading-time.ts';
+import {
   ARTICLE_CRAWL_JOB_TYPE,
   ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS,
   doesCrawlPayloadMatchSettings,
@@ -130,6 +134,9 @@ function buildClientArticlePayload(
     archive_url: article.archive_url,
     has_archive_content: Boolean(article.has_archive_content),
     body_origin: article.body_origin,
+    reading_time_minutes: normalizeReadingTimeMinutes(
+      article.reading_time_minutes,
+    ),
     image_url: article.image_url,
     enclosure_url:
       typeof article.enclosure_url === 'string' && article.enclosure_url
@@ -564,6 +571,7 @@ export const load: PageServerLoad = async ({
     ? 'a.archive_title, a.archive_url'
     : "'' AS archive_title, '' AS archive_url";
   const bodyOriginExpr = hasBodyOrigin ? 'a.body_origin' : "'' AS body_origin";
+  const readingTimeExpr = readingTimeSelectExpression(db, 'a');
 
   const article = db
     .prepare(
@@ -575,6 +583,7 @@ export const load: PageServerLoad = async ({
            ${hasArchiveContentExpr},
            ${archiveMetaExpr},
            ${bodyOriginExpr},
+           ${readingTimeExpr},
            a.image_url, a.enclosure_url, a.enclosure_type, a.enclosure_kind,
            a.enclosure_length, a.enclosure_duration_seconds,
            a.external_url, a.comments_url, a.language, a.categories,

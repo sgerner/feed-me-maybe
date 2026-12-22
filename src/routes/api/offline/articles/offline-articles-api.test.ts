@@ -2133,6 +2133,7 @@ describe('/api/offline/articles', () => {
         status: 'upgraded',
         upgraded: true,
         bodyOrigin: 'crawled',
+        readingTimeMinutes: 200,
       });
 
       // Skipped crawl broadcasts terminal unchanged event so open pending readers settle to idle

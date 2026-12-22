@@ -192,6 +192,13 @@ export function stripHtmlToText(value: unknown): string {
   return chunks.join('');
 }
 
+export function formatReadingTimeMinutes(value: unknown): string | null {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value <= 0) {
+    return null;
+  }
+  return `${value} min read`;
+}
+
 export function countUserContentIds(html: unknown): number {
   if (typeof html !== 'string' || !html) return 0;
   return (html.match(USER_CONTENT_ID_ATTR_RE) ?? []).length;

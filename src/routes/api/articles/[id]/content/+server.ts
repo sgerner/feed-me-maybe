@@ -24,6 +24,7 @@ import {
 } from '#lib/server/feed/job-queue.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
+import { estimateReadingTimeMinutes } from '#lib/server/reading-time.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
 import { sanitizeHtml, stripHtmlToText } from '#lib/utils/format.ts';
 
@@ -329,9 +330,16 @@ export const POST: RequestHandler = async ({
         freshAfterUnchanged?.content || outcome.content || '';
       const resolvedImageUrl =
         freshAfterUnchanged?.image_url || outcome.imageUrl;
+      const resolvedReadingTime =
+        freshAfterUnchanged?.reading_time_minutes ??
+        estimateReadingTimeMinutes(
+          resolvedContent,
+          freshAfterUnchanged?.body_origin ?? 'crawled',
+        );
       return Response.json({
         content: resolvedContent,
         ...(resolvedImageUrl ? { imageUrl: resolvedImageUrl } : {}),
+        reading_time_minutes: resolvedReadingTime,
         ai_summary: readReaderVisibleAiSummary(params.id, db),
       });
     }
@@ -360,6 +368,10 @@ export const POST: RequestHandler = async ({
     );
   }
 
+  const readingTimeMinutes = estimateReadingTimeMinutes(
+    outcome.content,
+    'crawled',
+  );
   broadcastArticleUpdated({
     articleId: params.id,
     feedId: outcome.feedId || article.feed_id,
@@ -370,6 +382,7 @@ export const POST: RequestHandler = async ({
       : {}),
     ...(outcome.imageUrl ? { imageUrl: outcome.imageUrl } : {}),
     bodyOrigin: 'crawled',
+    readingTimeMinutes,
   });
   if (outcome.queuedWork) {
     wakePoller();
@@ -377,6 +390,7 @@ export const POST: RequestHandler = async ({
   return Response.json({
     content: outcome.content,
     ...(outcome.imageUrl ? { imageUrl: outcome.imageUrl } : {}),
+    reading_time_minutes: readingTimeMinutes,
     ai_summary: readReaderVisibleAiSummary(params.id, db),
   });
 };

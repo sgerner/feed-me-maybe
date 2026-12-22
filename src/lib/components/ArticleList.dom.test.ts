@@ -2127,6 +2127,74 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
     expect(doneCard.querySelector('[data-reading-progress-bar]')).toBeNull();
   });
 
+  it('renders [data-reading-time-cue] when reading_time_minutes is a positive integer, omits it when null, and keeps [data-reading-progress-cue] separate', async () => {
+    const now = Date.now();
+    const target = env.document.createElement('div');
+    env.document.body.appendChild(target);
+    mounted = mount(ArticleList, {
+      target,
+      props: {
+        savedOnly: true,
+        articles: [
+          {
+            id: 'rt-with-progress',
+            url: 'https://example.com/rt-with-progress',
+            title: 'Longform with progress',
+            summary: 'Summary',
+            published_at: now - 3600_000,
+            fetched_at: now - 3600_000,
+            feed_id: 'feed-1',
+            feed_title: 'Feed One',
+            read: false,
+            saved: true,
+            hidden: false,
+            thumbs_up: false,
+            thumbs_down: false,
+            reading_time_minutes: 6,
+            reading_progress_ratio: 0.42,
+            reading_checkpoint_heading_text: 'Platform dynamics',
+          },
+          {
+            id: 'rt-null',
+            url: 'https://example.com/rt-null',
+            title: 'Summary stub',
+            summary: 'Short stub',
+            published_at: now - 7200_000,
+            fetched_at: now - 7200_000,
+            feed_id: 'feed-1',
+            feed_title: 'Feed One',
+            read: false,
+            saved: true,
+            hidden: false,
+            thumbs_up: false,
+            thumbs_down: false,
+            reading_time_minutes: null,
+          },
+        ],
+      },
+    });
+    await tick();
+
+    const withRtCard = target.querySelector(
+      '#article-rt-with-progress',
+    ) as HTMLElement;
+    const nullRtCard = target.querySelector('#article-rt-null') as HTMLElement;
+
+    const readingTimeCue = withRtCard.querySelector('[data-reading-time-cue]');
+    expect(readingTimeCue).toBeTruthy();
+    expect(readingTimeCue?.textContent).toContain('6 min read');
+
+    const progressCue = withRtCard.querySelector('[data-reading-progress-cue]');
+    expect(progressCue).toBeTruthy();
+    expect(progressCue?.textContent).toContain('42%');
+    expect(progressCue?.textContent).toContain('Platform dynamics');
+    expect(progressCue?.textContent).not.toMatch(/min read|words/i);
+    expect(progressCue?.contains(readingTimeCue)).toBe(false);
+    expect(readingTimeCue?.contains(progressCue)).toBe(false);
+
+    expect(nullRtCard.querySelector('[data-reading-time-cue]')).toBeNull();
+  });
+
   it('rolls back optimistic external open and shows OFFLINE_STORAGE_FULL_TOAST_MESSAGE when fallback outbox persistence hits QuotaExceededError', async () => {
     csrfMocks.fetchWithCsrf.mockRejectedValueOnce(
       new TypeError('Failed to fetch'),

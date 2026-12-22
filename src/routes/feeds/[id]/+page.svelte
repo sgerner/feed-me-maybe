@@ -87,6 +87,7 @@
     hidden?: boolean;
     heuristic_score?: number | null;
     combined_score?: number | null;
+    reading_time_minutes?: number | null;
     feed_title?: string | null;
     feed_url?: string | null;
     feed_open_mode?: string | null;

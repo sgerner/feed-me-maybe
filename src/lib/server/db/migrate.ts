@@ -2419,6 +2419,13 @@ const migrations: Migration[] = [
       ensureColumn(db, 'articles', 'enclosure_duration_seconds', 'INTEGER');
     },
   },
+  {
+    version: 241,
+    name: 'article_reading_time_minutes',
+    apply: (db) => {
+      ensureColumn(db, 'articles', 'reading_time_minutes', 'INTEGER');
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {

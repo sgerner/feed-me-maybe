@@ -5638,4 +5638,32 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     expect(getTriageActions(mounted.fetchMock)).toEqual([]);
     await mounted.unmountPage();
   });
+
+  it('renders [data-reading-time-cue] in the reader metadata header when present and omits it when null', async () => {
+    const withReadingTime = await mountReaderPage({
+      articleOverrides: {
+        id: 'art-rt-present',
+        reading_time_minutes: 7,
+      },
+      content: '<p>Full article content.</p>',
+    });
+    const presentCue = withReadingTime.target.querySelector(
+      '[data-reading-time-cue]',
+    );
+    expect(presentCue).not.toBeNull();
+    expect(presentCue?.textContent?.trim()).toBe('7 min read');
+    await withReadingTime.unmountPage();
+
+    const withoutReadingTime = await mountReaderPage({
+      articleOverrides: {
+        id: 'art-rt-null',
+        reading_time_minutes: null,
+      },
+      content: '<p>Short stub.</p>',
+    });
+    expect(
+      withoutReadingTime.target.querySelector('[data-reading-time-cue]'),
+    ).toBeNull();
+    await withoutReadingTime.unmountPage();
+  });
 });

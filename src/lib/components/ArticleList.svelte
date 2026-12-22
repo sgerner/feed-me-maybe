@@ -49,7 +49,11 @@
     closeDisclosureMenu,
     disclosureMenu,
   } from '#lib/utils/disclosure-menu.ts';
-  import { formatContent, sanitizeHtml } from '#lib/utils/format.ts';
+  import {
+    formatContent,
+    formatReadingTimeMinutes,
+    sanitizeHtml,
+  } from '#lib/utils/format.ts';
   import { deduplicateCardSummary } from '#lib/utils/headline.ts';
   import AutoHideAttribution from '#lib/components/AutoHideAttribution.svelte';
   import {
@@ -257,6 +261,7 @@
     combined_score?: number | null;
     offline_base_rank_score?: number | null;
     offline_rank_score?: number | null;
+    reading_time_minutes?: number | null;
     reading_progress_ratio?: number | null;
     reading_checkpoint_heading_id?: string | null;
     reading_checkpoint_heading_text?: string | null;
@@ -5477,6 +5482,9 @@
       {@const enclosureDurationLabel = enclosureKind
         ? formatEnclosureDuration(article.enclosure_duration_seconds)
         : ''}
+      {@const readingTimeLabel = formatReadingTimeMinutes(
+        article.reading_time_minutes,
+      )}
       <div
         class="article-card-wrapper relative overflow-x-clip md:rounded-sm"
         class:z-[38]={isOverflowOpen}
@@ -5837,6 +5845,15 @@
                         {/if}
                       </span>
                     {/if}
+                    {#if readingTimeLabel}
+                      <span
+                        data-reading-time-cue
+                        class="inline-flex items-center gap-1 tabular-nums opacity-85"
+                      >
+                        <span aria-hidden="true" class="opacity-60">·</span>
+                        <span>{readingTimeLabel}</span>
+                      </span>
+                    {/if}
                   </div>
                 </div>
               {:else}
@@ -5922,6 +5939,15 @@
                       {#if enclosureDurationLabel}
                         · {enclosureDurationLabel}
                       {/if}
+                    </span>
+                  {/if}
+                  {#if readingTimeLabel}
+                    <span
+                      data-reading-time-cue
+                      class="inline-flex items-center gap-1 tabular-nums opacity-85"
+                    >
+                      <span aria-hidden="true" class="opacity-60">·</span>
+                      <span>{readingTimeLabel}</span>
                     </span>
                   {/if}
                   {#if showSavedProgress && readingProgressPercent !== null}

@@ -8,6 +8,7 @@ export type ArticleUpdatedEventDetail = {
   status: 'upgraded' | 'unchanged' | 'failed';
   upgraded?: boolean;
   bodyOrigin?: string | null;
+  readingTimeMinutes?: number | null;
   content?: string | null;
   imageUrl?: string | null;
   aiSummary?: string | null;
@@ -63,6 +64,13 @@ export function parseArticleUpdatedPayload(
     ...(typeof candidate.bodyOrigin === 'string'
       ? { bodyOrigin: candidate.bodyOrigin }
       : {}),
+    ...(typeof candidate.readingTimeMinutes === 'number' &&
+    Number.isInteger(candidate.readingTimeMinutes) &&
+    candidate.readingTimeMinutes > 0
+      ? { readingTimeMinutes: candidate.readingTimeMinutes }
+      : candidate.readingTimeMinutes === null
+        ? { readingTimeMinutes: null }
+        : {}),
     ...(typeof candidate.content === 'string'
       ? { content: candidate.content }
       : {}),

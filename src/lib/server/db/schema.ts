@@ -150,6 +150,7 @@ export const articles = sqliteTable(
     jevError: text('jev_error').notNull().default(''),
     combinedScore: real('combined_score').default(0),
     rankingRefreshedAt: integer('ranking_refreshed_at', { mode: 'timestamp' }),
+    readingTimeMinutes: integer('reading_time_minutes'),
     readingProgressRatio: real('reading_progress_ratio'),
     readingCheckpointHeadingId: text('reading_checkpoint_heading_id'),
     readingCheckpointHeadingText: text('reading_checkpoint_heading_text'),

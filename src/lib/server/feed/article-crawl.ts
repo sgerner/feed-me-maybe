@@ -46,6 +46,11 @@ import {
 } from '#lib/server/preferences.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 import { markArticleForRankingRefresh } from '#lib/server/ranking-freshness.ts';
+import {
+  estimateReadingTimeMinutes,
+  hasArticleReadingTimeColumn,
+  readingTimeSelectExpression,
+} from '#lib/server/reading-time.ts';
 import { broadcast } from '#lib/server/realtime.ts';
 import { refreshCombinedScore } from '#lib/server/scoring.ts';
 import {
@@ -150,6 +155,7 @@ export type ArticleCrawlRow = {
   archive_title?: string | null;
   archive_url?: string | null;
   body_origin?: string | null;
+  reading_time_minutes?: number | null;
   image_url: string | null;
   read: number | null;
   saved: number | null;
@@ -437,6 +443,7 @@ export function getArticleCrawlRow(
   const bodyOriginExpr = hasArticleBodyOriginColumn(db)
     ? 'a.body_origin'
     : "'' AS body_origin";
+  const readingTimeExpr = readingTimeSelectExpression(db, 'a');
   const feedContentExpr = hasArticleFeedContentColumn(db)
     ? 'a.feed_content'
     : "'' AS feed_content";
@@ -451,6 +458,7 @@ export function getArticleCrawlRow(
                ${feedContentExpr},
                ${archiveExpr},
                ${bodyOriginExpr},
+               ${readingTimeExpr},
                a.image_url, a.read, a.saved, a.hidden, a.rejected, a.thumbs_down,
                a.thumbs_up, a.cleared_at, a.jev_score,
                f.url AS feed_url,
@@ -892,6 +900,7 @@ export function broadcastArticleUpdated(payload: {
   content?: string;
   imageUrl?: string;
   bodyOrigin?: string;
+  readingTimeMinutes?: number | null;
   aiSummary?: string | null;
   error?: string;
   retryable?: boolean;
@@ -929,7 +938,11 @@ export function updateArticleExtractedContent(
   const titleSetClause =
     nextTitle !== null ? 'title = ?,\n                ' : '';
   const hasBodyOrigin = hasArticleBodyOriginColumn(db);
+  const hasReadingTime = hasArticleReadingTimeColumn(db);
   const hasFeedContent = hasArticleFeedContentColumn(db);
+  const readingTimeMinutes = hasReadingTime
+    ? estimateReadingTimeMinutes(options.content, 'crawled')
+    : null;
   const feedContentPreserveClause =
     hasFeedContent && hasBodyOrigin
       ? "feed_content = CASE WHEN COALESCE(feed_content, '') = '' AND COALESCE(body_origin, '') IN ('summary', 'full') THEN content ELSE feed_content END,\n                "
@@ -937,12 +950,16 @@ export function updateArticleExtractedContent(
   const bodyOriginSetClause = hasBodyOrigin
     ? "body_origin = 'crawled',\n                "
     : '';
+  const readingTimeSetClause = hasReadingTime
+    ? 'reading_time_minutes = ?,\n                '
+    : '';
   const whereClause = hasExpectedContent
     ? 'WHERE id = ? AND content IS ?'
     : 'WHERE id = ?';
   const baseParams: Array<string | number | null> = [
     ...(nextTitle !== null ? [nextTitle] : []),
     options.content,
+    ...(hasReadingTime ? [readingTimeMinutes] : []),
     options.imageUrl || null,
     commitNow,
     articleId,
@@ -955,7 +972,7 @@ export function updateArticleExtractedContent(
         ? `
             UPDATE articles
             SET ${titleSetClause}${feedContentPreserveClause}content = ?,
-                ${bodyOriginSetClause}image_url = COALESCE(NULLIF(image_url, ''), ?),
+                ${bodyOriginSetClause}${readingTimeSetClause}image_url = COALESCE(NULLIF(image_url, ''), ?),
                 jev_score = NULL,
                 jev_processed_at = NULL,
                 jev_error = '',
@@ -965,7 +982,7 @@ export function updateArticleExtractedContent(
         : `
             UPDATE articles
             SET ${titleSetClause}${feedContentPreserveClause}content = ?,
-                ${bodyOriginSetClause}image_url = COALESCE(NULLIF(image_url, ''), ?),
+                ${bodyOriginSetClause}${readingTimeSetClause}image_url = COALESCE(NULLIF(image_url, ''), ?),
                 updated_at = ?
             ${whereClause}
           `,
@@ -1780,6 +1797,10 @@ export async function crawlAndSaveArticleFullText(
         : {}),
       ...(upgraded.imageUrl ? { imageUrl: upgraded.imageUrl } : {}),
       bodyOrigin: 'crawled',
+      readingTimeMinutes: estimateReadingTimeMinutes(
+        upgraded.content,
+        'crawled',
+      ),
     });
   }
   return {

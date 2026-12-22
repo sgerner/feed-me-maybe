@@ -32,6 +32,7 @@ import {
   type ArticleCursorScope,
   type ArticleSort,
 } from '#lib/server/ranking.ts';
+import { readingTimeSelectExpression } from '#lib/server/reading-time.ts';
 import {
   captureStateSnapshot,
   getServerStateRevision,
@@ -345,6 +346,7 @@ export const GET: RequestHandler = async ({ locals, url }) => {
     let savedWhere = savedWhereParts.join(' AND ');
     const savedParams: unknown[] = [];
     const hideReasonExpr = buildOptionalHideReasonExpression('a');
+    const readingTimeExpr = readingTimeSelectExpression(db, 'a');
     const stateChangedExpr = `CASE WHEN COALESCE(a.hidden, 0) = 1 OR COALESCE(a.rejected, 0) = 1 OR COALESCE(a.thumbs_down, 0) = 1 THEN COALESCE(a.hidden_at, a.rejected_at, a.fetched_at) ELSE NULL END`;
     const savedSelectColumns = `
       a.id, a.feed_id, a.title, a.author, a.categories, a.url,
@@ -353,6 +355,7 @@ export const GET: RequestHandler = async ({ locals, url }) => {
       a.published_at, a.fetched_at, a.updated_at,
       a.saved, a.read, a.read_at, a.hidden, a.rejected, a.thumbs_up, a.boosted, a.thumbs_down,
       a.cleared_at, a.heuristic_score, a.combined_score,
+      ${readingTimeExpr},
       a.reading_progress_ratio, a.reading_checkpoint_heading_id,
       a.reading_checkpoint_heading_text, a.reading_checkpoint_updated_at,
       (${hideReasonExpr}) as hide_reason,

@@ -149,6 +149,7 @@ export interface OfflineArticle {
   combined_score?: number | null;
   offline_base_rank_score?: number | null;
   offline_rank_score?: number | null;
+  reading_time_minutes?: number | null;
   reading_progress_ratio?: number | null;
   reading_checkpoint_heading_id?: string | null;
   reading_checkpoint_heading_text?: string | null;
