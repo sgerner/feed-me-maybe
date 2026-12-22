@@ -62,6 +62,7 @@ import {
   classifyEnclosureKind,
   normalizeEnclosureKind,
   normalizeEnclosureType,
+  parseEnclosureDuration,
   parseEnclosureLength,
   safeEnclosureHttpUrl,
 } from '#lib/utils/enclosure.ts';
@@ -1554,6 +1555,9 @@ export function commitFetchedFeedResult(options: {
   const supportsEnclosureType = hasArticleColumn('enclosure_type');
   const supportsEnclosureKind = hasArticleColumn('enclosure_kind');
   const supportsEnclosureLength = hasArticleColumn('enclosure_length');
+  const supportsEnclosureDurationSeconds = hasArticleColumn(
+    'enclosure_duration_seconds',
+  );
   const supportsFetchFullText = hasFeedColumn('fetch_full_text');
   let commitTimestamp = startedAt;
   let aiPromptMutated = false;
@@ -1699,6 +1703,7 @@ export function commitFetchedFeedResult(options: {
         enclosure_type: string | null;
         enclosure_kind: string | null;
         enclosure_length: number | null;
+        enclosure_duration_seconds: number | null;
       };
 
       const existingRows = db
@@ -1726,7 +1731,8 @@ export function commitFetchedFeedResult(options: {
                  ${supportsEnclosureUrl ? 'enclosure_url' : 'NULL AS enclosure_url'},
                  ${supportsEnclosureType ? 'enclosure_type' : 'NULL AS enclosure_type'},
                  ${supportsEnclosureKind ? 'enclosure_kind' : 'NULL AS enclosure_kind'},
-                 ${supportsEnclosureLength ? 'enclosure_length' : 'NULL AS enclosure_length'}
+                 ${supportsEnclosureLength ? 'enclosure_length' : 'NULL AS enclosure_length'},
+                 ${supportsEnclosureDurationSeconds ? 'enclosure_duration_seconds' : 'NULL AS enclosure_duration_seconds'}
           FROM articles WHERE feed_id = ?
         `,
         )
@@ -2687,6 +2693,9 @@ export function commitFetchedFeedResult(options: {
         const normalizedEnclosureLength = normalizedEnclosureUrl
           ? parseEnclosureLength(item.enclosureLength)
           : null;
+        const normalizedEnclosureDurationSeconds = normalizedEnclosureUrl
+          ? parseEnclosureDuration(item.enclosureDurationSeconds)
+          : null;
         if (normalizedEnclosureUrl) {
           const shouldUpdateEnclosureUrl =
             supportsEnclosureUrl &&
@@ -2733,6 +2742,20 @@ export function commitFetchedFeedResult(options: {
             articleUpdates.push('enclosure_length = ?');
             params.push(normalizedEnclosureLength);
             existing.enclosure_length = normalizedEnclosureLength;
+            needsUpdate = true;
+          }
+          if (
+            supportsEnclosureDurationSeconds &&
+            enclosureUrlMatches &&
+            normalizedEnclosureDurationSeconds !==
+              (existing.enclosure_duration_seconds ?? null) &&
+            (normalizedEnclosureDurationSeconds !== null ||
+              shouldUpdateEnclosureUrl)
+          ) {
+            articleUpdates.push('enclosure_duration_seconds = ?');
+            params.push(normalizedEnclosureDurationSeconds);
+            existing.enclosure_duration_seconds =
+              normalizedEnclosureDurationSeconds;
             needsUpdate = true;
           }
         }
@@ -3214,6 +3237,9 @@ export function commitFetchedFeedResult(options: {
         ...(supportsEnclosureType ? ['enclosure_type'] : []),
         ...(supportsEnclosureKind ? ['enclosure_kind'] : []),
         ...(supportsEnclosureLength ? ['enclosure_length'] : []),
+        ...(supportsEnclosureDurationSeconds
+          ? ['enclosure_duration_seconds']
+          : []),
         ...(supportsExternalUrl ? ['external_url'] : []),
         ...(supportsCommentsUrl ? ['comments_url'] : []),
         ...(supportsArticleLanguage ? ['language'] : []),
@@ -3299,6 +3325,9 @@ export function commitFetchedFeedResult(options: {
         const normalizedEnclosureLength = normalizedEnclosureUrl
           ? parseEnclosureLength(item.enclosureLength)
           : null;
+        const normalizedEnclosureDurationSeconds = normalizedEnclosureUrl
+          ? parseEnclosureDuration(item.enclosureDurationSeconds)
+          : null;
         const normalizedExternalUrl = item.externalUrl
           ? normalizeArticleUrl(item.externalUrl)
           : '';
@@ -3322,6 +3351,9 @@ export function commitFetchedFeedResult(options: {
           ...(supportsEnclosureType ? [normalizedEnclosureType] : []),
           ...(supportsEnclosureKind ? [normalizedEnclosureKind] : []),
           ...(supportsEnclosureLength ? [normalizedEnclosureLength] : []),
+          ...(supportsEnclosureDurationSeconds
+            ? [normalizedEnclosureDurationSeconds]
+            : []),
           ...(supportsExternalUrl ? [normalizedExternalUrl] : []),
           ...(supportsCommentsUrl ? [normalizedCommentsUrl] : []),
           ...(supportsArticleLanguage ? [normalizedArticleLanguage] : []),
@@ -3385,6 +3417,7 @@ export function commitFetchedFeedResult(options: {
           enclosure_type: normalizedEnclosureType,
           enclosure_kind: normalizedEnclosureKind,
           enclosure_length: normalizedEnclosureLength,
+          enclosure_duration_seconds: normalizedEnclosureDurationSeconds,
         };
         existingById.set(articleId, inserted);
         addToUrlIndex(normalizedUrl, inserted);

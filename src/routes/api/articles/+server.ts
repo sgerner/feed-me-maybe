@@ -349,7 +349,8 @@ export const GET: RequestHandler = async ({ locals, url }) => {
     const savedSelectColumns = `
       a.id, a.feed_id, a.title, a.author, a.categories, a.url,
       a.external_url, a.comments_url,
-      a.summary, a.image_url, a.published_at, a.fetched_at, a.updated_at,
+      a.summary, a.image_url, a.enclosure_kind, a.enclosure_duration_seconds,
+      a.published_at, a.fetched_at, a.updated_at,
       a.saved, a.read, a.read_at, a.hidden, a.rejected, a.thumbs_up, a.boosted, a.thumbs_down,
       a.cleared_at, a.heuristic_score, a.combined_score,
       a.reading_progress_ratio, a.reading_checkpoint_heading_id,
