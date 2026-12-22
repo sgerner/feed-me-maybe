@@ -186,6 +186,28 @@ export function extractFeedCandidateFromShareText(raw: string): string {
   return '';
 }
 
+export function buildSubscribeBookmarkletHref(origin: string): string {
+  if (hasControlChars(origin)) {
+    return '';
+  }
+  const trimmed = origin.trim();
+  if (trimmed.length === 0) {
+    return '';
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (
+      (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+      parsed.hostname.length === 0
+    ) {
+      return '';
+    }
+    return `javascript:void(window.open(${JSON.stringify(`${parsed.origin}/feeds?subscribe=`)}+encodeURIComponent(location.href),'_blank','noopener'))`;
+  } catch {
+    return '';
+  }
+}
+
 export function extractInitialSubscribeUrl(
   searchParams: URLSearchParams | null | undefined,
 ): string {
