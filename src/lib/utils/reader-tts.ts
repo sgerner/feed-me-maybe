@@ -1314,6 +1314,77 @@ export function resolveReaderSpeechShortcut(
 const INTERACTIVE_OR_IGNORED_SPEECH_CLICK_SELECTOR =
   'a[href], button, summary, input, select, textarea, label, audio, video, iframe, pre, table, [role="button"], [role="link"], [contenteditable="true"], [data-tts-ignore], [data-reader-outline], [aria-label="Table of contents"]';
 
+const IGNORED_SPEECH_SELECTION_NODE_SELECTOR =
+  'button, input, select, textarea, audio, video, iframe, pre, table, [contenteditable="true"], [contenteditable=""], [data-tts-ignore], [data-reader-outline], [aria-label="Table of contents"]';
+
+function lookupSpeechBlockIndexForElement(
+  blocks: readonly ReaderSpeechBlock[],
+  startElement: Element,
+  root: ParentNode | null,
+): number {
+  const elementToFirstIndex = new Map<HTMLElement, number>();
+  for (let idx = 0; idx < blocks.length; idx++) {
+    const blockEl = blocks[idx]?.element;
+    if (blockEl && !elementToFirstIndex.has(blockEl)) {
+      elementToFirstIndex.set(blockEl, idx);
+    }
+  }
+  if (elementToFirstIndex.size === 0) {
+    return -1;
+  }
+
+  let current: Element | null = startElement;
+  while (current) {
+    const matchedIndex = elementToFirstIndex.get(current as HTMLElement);
+    if (matchedIndex !== undefined) {
+      return matchedIndex;
+    }
+    if (root && current === (root as unknown as Element)) {
+      break;
+    }
+    current = current.parentElement;
+  }
+
+  return -1;
+}
+
+export function findSpeechBlockIndexForNode(
+  blocks: readonly ReaderSpeechBlock[],
+  node: Node | null | undefined,
+  options: {
+    root?: ParentNode | null;
+  } = {},
+): number {
+  if (!blocks.length || !node || typeof node !== 'object') {
+    return -1;
+  }
+
+  const startElement: Element | null = isElementNode(node)
+    ? node
+    : (node.parentElement ?? null);
+  if (!startElement) {
+    return -1;
+  }
+
+  const root = options.root ?? null;
+  if (
+    root &&
+    typeof (root as unknown as Node).contains === 'function' &&
+    !(root as unknown as Node).contains(startElement)
+  ) {
+    return -1;
+  }
+
+  if (
+    typeof startElement.closest === 'function' &&
+    Boolean(startElement.closest(IGNORED_SPEECH_SELECTION_NODE_SELECTOR))
+  ) {
+    return -1;
+  }
+
+  return lookupSpeechBlockIndexForElement(blocks, startElement, root);
+}
+
 export function findClickedSpeechBlockIndex(
   blocks: readonly ReaderSpeechBlock[],
   target: EventTarget | Node | null | undefined,
@@ -1369,30 +1440,7 @@ export function findClickedSpeechBlockIndex(
     return -1;
   }
 
-  const elementToFirstIndex = new Map<HTMLElement, number>();
-  for (let idx = 0; idx < blocks.length; idx++) {
-    const blockEl = blocks[idx]?.element;
-    if (blockEl && !elementToFirstIndex.has(blockEl)) {
-      elementToFirstIndex.set(blockEl, idx);
-    }
-  }
-  if (elementToFirstIndex.size === 0) {
-    return -1;
-  }
-
-  let current: Element | null = startElement;
-  while (current) {
-    const matchedIndex = elementToFirstIndex.get(current as HTMLElement);
-    if (matchedIndex !== undefined) {
-      return matchedIndex;
-    }
-    if (root && current === (root as unknown as Element)) {
-      break;
-    }
-    current = current.parentElement;
-  }
-
-  return -1;
+  return lookupSpeechBlockIndexForElement(blocks, startElement, root);
 }
 
 const MEDIA_SESSION_ACTIONS: readonly MediaSessionAction[] = [
