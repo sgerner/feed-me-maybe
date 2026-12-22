@@ -4,6 +4,7 @@ import {
   resolveArticleDiscussionUrl,
   resolveArticlePrimaryExternalUrl,
   resolveArticlePublisherUrl,
+  resolveDiscoverableLinkedSite,
   resolveOverflowMenuDiscussionHeightAllowance,
   resolveRedditCommentsUrl,
   resolveRedditThreadPermalink,
@@ -190,5 +191,92 @@ describe('article-links', () => {
         comments_url: '',
       }),
     ).toBe('https://lobste.rs/s/xyz/story?sort=new');
+  });
+
+  it('resolves discoverable linked sites with normalized hosts and preserves the full external URL', () => {
+    expect(
+      resolveDiscoverableLinkedSite(
+        {
+          url: 'https://news.ycombinator.com/item?id=123',
+          external_url:
+            'https://WWW.Substack.Example/p/deep-dive?utm_source=hn&ref=front',
+          feed_url: 'https://news.ycombinator.com/rss',
+          feed_site_url: 'https://news.ycombinator.com/',
+        },
+        [
+          {
+            url: 'https://other.example/rss.xml',
+            site_url: 'https://other.example/',
+          },
+        ],
+      ),
+    ).toEqual({
+      url: 'https://www.substack.example/p/deep-dive?ref=front',
+      host: 'substack.example',
+    });
+
+    expect(
+      resolveDiscoverableLinkedSite({
+        url: 'javascript:alert(1)',
+        external_url: '',
+        feed_url: 'https://news.ycombinator.com/rss',
+      }),
+    ).toBeNull();
+  });
+
+  it('excludes linked sites matching the article feed host (with or without www) or already-subscribed feeds', () => {
+    // Matches feed_site_url with www prefix difference
+    expect(
+      resolveDiscoverableLinkedSite({
+        url: 'https://blog.example/posts/1',
+        feed_url: 'https://feeds.feedburner.com/blog',
+        feed_site_url: 'https://www.Blog.Example/',
+      }),
+    ).toBeNull();
+
+    // Matches feed_url when feed_site_url is absent
+    expect(
+      resolveDiscoverableLinkedSite({
+        url: 'https://www.blog.example/posts/2',
+        feed_url: 'https://blog.example/feed.xml',
+        feed_site_url: null,
+      }),
+    ).toBeNull();
+
+    // Matches a subscribed feed's site_url even when its feed url is on a separate domain
+    expect(
+      resolveDiscoverableLinkedSite(
+        {
+          url: 'https://news.ycombinator.com/item?id=456',
+          external_url: 'https://www.indie.example/essay',
+          feed_url: 'https://news.ycombinator.com/rss',
+          feed_site_url: 'https://news.ycombinator.com/',
+        },
+        [
+          {
+            url: 'https://feeds.feedburner.com/indie-blog',
+            site_url: 'https://indie.example/',
+          },
+        ],
+      ),
+    ).toBeNull();
+
+    // Matches a subscribed feed's url host when site_url is absent
+    expect(
+      resolveDiscoverableLinkedSite(
+        {
+          url: 'https://lobste.rs/s/abc/post',
+          external_url: 'https://indie.example/post',
+          feed_url: 'https://lobste.rs/rss',
+          feed_site_url: 'https://lobste.rs/',
+        },
+        [
+          {
+            url: 'https://www.indie.example/atom.xml',
+            site_url: null,
+          },
+        ],
+      ),
+    ).toBeNull();
   });
 });

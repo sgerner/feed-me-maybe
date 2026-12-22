@@ -15,6 +15,7 @@ import {
   extractReaderSpeechBlocks,
   findClickedSpeechBlockIndex,
   findInitialSpeechBlockIndex,
+  findSpeechBlockIndexForNode,
   formatPausedSpeechStatus,
   formatSpeechJumpMenuLabels,
   formatSpeechJumpToolbarLabel,
@@ -990,6 +991,64 @@ describe('findClickedSpeechBlockIndex and MediaSession synchronization', () => {
           document.getElementById(ignoredId),
           { root: contentEl },
         ),
+      ).toBe(-1);
+    }
+  });
+
+  it('maps selection start nodes (elements, text nodes, links) to speech blocks via findSpeechBlockIndexForNode without rejecting non-collapsed selections', () => {
+    const { document } = parseHTML(
+      `<article>
+        <h1 id="title">Readable Essay</h1>
+        <div id="content">
+          <p id="p1">Opening paragraph with <a id="inline-link" href="https://example.com">linked words</a>.</p>
+          <p id="p2">Second paragraph with <strong id="inline-strong">bold text</strong>.</p>
+          <aside data-tts-ignore><p id="ignored-p">Ignored aside text</p></aside>
+          <pre id="code"><code id="code-inner">const y = 2;</code></pre>
+        </div>
+      </article>`,
+    );
+
+    const contentEl = document.getElementById('content')!;
+    const titleEl = document.getElementById('title')!;
+    const blocks = extractReaderSpeechBlocks(contentEl, {
+      title: 'Readable Essay',
+      titleElement: titleEl,
+    });
+
+    const p1Index = blocks.findIndex((b) => b.element?.id === 'p1');
+    const p2Index = blocks.findIndex((b) => b.element?.id === 'p2');
+    expect(p1Index).toBeGreaterThanOrEqual(1);
+    expect(p2Index).toBeGreaterThan(p1Index);
+
+    // Works on direct element, nested text node, and inline <a> descendants
+    expect(
+      findSpeechBlockIndexForNode(blocks, document.getElementById('p1'), {
+        root: contentEl,
+      }),
+    ).toBe(p1Index);
+    expect(
+      findSpeechBlockIndexForNode(
+        blocks,
+        document.getElementById('inline-link')!.firstChild,
+        { root: contentEl },
+      ),
+    ).toBe(p1Index);
+    expect(
+      findSpeechBlockIndexForNode(
+        blocks,
+        document.getElementById('inline-strong')!.firstChild,
+        { root: contentEl },
+      ),
+    ).toBe(p2Index);
+
+    // Rejects nodes inside data-tts-ignore, code blocks, or outside root
+    for (const ignoredNode of [
+      document.getElementById('ignored-p')!.firstChild,
+      document.getElementById('code-inner')!.firstChild,
+      document.getElementById('title')!.firstChild,
+    ]) {
+      expect(
+        findSpeechBlockIndexForNode(blocks, ignoredNode, { root: contentEl }),
       ).toBe(-1);
     }
   });

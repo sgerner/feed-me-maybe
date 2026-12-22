@@ -1,6 +1,7 @@
 import type { PageServerLoad } from './$types';
 import { extractPendingRedirectTargetUrl } from '#lib/redirect-banner.ts';
 import { getDb } from '#lib/server/db/index.ts';
+import { excludeSavedPagesFeedSql } from '#lib/server/saved-pages.ts';
 import { redactSecrets } from '#lib/server/ai/redact.ts';
 import { inspectStoredFeedSecrets } from '#lib/server/feed-auth.ts';
 import { redactUrlCredentials } from '#lib/server/opml.ts';
@@ -73,7 +74,11 @@ export const load: PageServerLoad = async ({ locals }) => {
   const db = getDb();
 
   const feedCount = (
-    db.prepare('SELECT COUNT(*) as c FROM feeds').get() as { c: number }
+    db
+      .prepare(
+        `SELECT COUNT(*) as c FROM feeds WHERE ${excludeSavedPagesFeedSql(undefined, db)}`,
+      )
+      .get() as { c: number }
   ).c;
   const articleCount = (
     db.prepare('SELECT COUNT(*) as c FROM articles').get() as { c: number }
