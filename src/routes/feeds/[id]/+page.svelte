@@ -490,7 +490,7 @@
     unmounted = true;
   });
 
-  const isSelectingCandidate = $derived(urlCandidates.length > 1);
+  const isSelectingCandidate = $derived(urlCandidates.length > 0);
   const titleDirty = $derived(title.trim() !== baseline.title.trim());
   const feedUrlDirty = $derived(
     isSelectingCandidate || feedUrl.trim() !== baseline.feedUrl.trim(),
@@ -602,7 +602,7 @@
   let refreshButtonEl = $state<HTMLButtonElement | null>(null);
   let settingsButtonEl = $state<HTMLButtonElement | null>(null);
   let settingsPanelEl = $state<HTMLDivElement | null>(null);
-  let bannerAction = $state<'authorize' | 'pause' | null>(null);
+  let bannerAction = $state<'authorize' | 'pause' | 'discover' | null>(null);
   let bannerError = $state('');
   let pendingCredentialRedirectConfirm = $state(false);
   let authorizeRedirectBtnEl = $state<HTMLButtonElement | null>(null);
@@ -1393,6 +1393,117 @@
     }
     await tick();
     feedUrlInputEl?.focus();
+  }
+
+  async function discoverReplacementFeed(triggerEl?: HTMLButtonElement | null) {
+    if (bannerBusy || saving || syncing) return;
+    const focusGuard = createFocusGuard(triggerEl ?? null);
+    bannerAction = 'discover';
+    bannerError = '';
+    try {
+      const res = await fetchWithCsrf(
+        `/api/feeds/${pageData.feedId}/discover-replacement`,
+        {
+          method: 'POST',
+          timeoutMs: null,
+        },
+      );
+      const data = (await res.json().catch(() => null)) as {
+        error?: string;
+        discoveryUrl?: string;
+        candidates?: DiscoveredCandidateOption[];
+      } | null;
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        throw new Error('Session expired — sign in to manage feeds.');
+      }
+      if (!res.ok) {
+        throw new Error(
+          data?.error ||
+            'No replacement feed was found on the publisher site. You can update the feed URL manually in Settings.',
+        );
+      }
+      clearSessionExpired();
+      sessionExpired = false;
+
+      const discoveredCandidates = Array.isArray(data?.candidates)
+        ? data.candidates
+        : [];
+      if (discoveredCandidates.length === 0) {
+        throw new Error(
+          'No replacement feed was found on the publisher site. You can update the feed URL manually in Settings.',
+        );
+      }
+
+      if (unmounted) return;
+      saveError = '';
+      saveErrorField = null;
+      bannerAction = null;
+
+      if (
+        discoveredCandidates.length === 1 &&
+        !discoveredCandidates[0].alreadySubscribed
+      ) {
+        urlCandidates = [];
+        selectedCandidateUrl = '';
+        submittedDiscoveryUrl = '';
+        candidateFallbackAuth = null;
+        feedUrl = discoveredCandidates[0].url;
+        if (!showSettings) {
+          showSettings = true;
+        }
+        if (showPreviewDrawer) {
+          closePreviewDrawer({ restoreFocus: false });
+        }
+        await tick();
+        feedUrlInputEl?.focus();
+        return;
+      }
+
+      const firstUnsubscribed = discoveredCandidates.find(
+        (candidate) => !candidate.alreadySubscribed,
+      );
+      urlCandidates = discoveredCandidates;
+      submittedDiscoveryUrl = data?.discoveryUrl ?? '';
+      candidateFallbackAuth = null;
+      selectedCandidateUrl = firstUnsubscribed?.url ?? '';
+      if (!showSettings) {
+        showSettings = true;
+      }
+      if (showPreviewDrawer) {
+        closePreviewDrawer({ restoreFocus: false });
+      }
+      await tick();
+      if (firstUnsubscribed) {
+        const focusTarget =
+          candidateFieldsetEl?.querySelector<HTMLInputElement>(
+            'input[type="radio"]:checked',
+          ) ??
+          candidateFieldsetEl?.querySelector<HTMLInputElement>(
+            'input[type="radio"]:not(:disabled)',
+          );
+        focusTarget?.focus();
+      } else {
+        changeCandidateUrlBtnEl?.focus();
+      }
+    } catch (error) {
+      if (!unmounted) {
+        bannerError =
+          error instanceof Error
+            ? error.message
+            : 'No replacement feed was found on the publisher site.';
+        bannerAction = null;
+        if (focusGuard.shouldRestore()) {
+          await tick();
+          focusGuard.restore([
+            () => triggerEl ?? null,
+            () => settingsButtonEl,
+            () => refreshButtonEl,
+          ]);
+        }
+      }
+    }
   }
 
   async function authorizeRedirectFromBanner() {
@@ -2755,12 +2866,43 @@
       {/if}
       {#if !showRedirectBanner && !showSuspensionBanner && (feed.error_count > 0 || feed.last_fetch_status === 'error')}
         {@const displayErrorCount = Math.max(1, Number(feed.error_count || 0))}
-        <p class="mt-3 break-words text-sm text-error-300">
-          {displayErrorCount} failed {displayErrorCount === 1
-            ? 'attempt'
-            : 'attempts'}
-          {#if feed.last_error}<span class="block">{feed.last_error}</span>{/if}
-        </p>
+        <div
+          class="mt-3 flex flex-wrap items-start justify-between gap-2 text-sm text-error-300"
+        >
+          <p class="min-w-0 flex-1 break-words">
+            {displayErrorCount} failed {displayErrorCount === 1
+              ? 'attempt'
+              : 'attempts'}
+            {#if feed.last_error}<span class="block">
+                {feed.last_error}
+              </span>{/if}
+          </p>
+          <button
+            type="button"
+            class="shrink-0 rounded-lg border border-error-500/35 bg-error-950/40 px-3 py-1.5 text-xs font-medium text-error-200 transition-colors hover:bg-error-900/50 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
+            aria-disabled={bannerBusy || saving || syncing}
+            aria-busy={bannerAction === 'discover' || undefined}
+            onclick={(event) => {
+              if (
+                guardAriaDisabledClick(event, bannerBusy || saving || syncing)
+              ) {
+                return;
+              }
+              void discoverReplacementFeed(event.currentTarget);
+            }}
+            onkeydown={(event) =>
+              guardAriaDisabledKeydown(event, bannerBusy || saving || syncing)}
+          >
+            {bannerAction === 'discover'
+              ? 'Searching…'
+              : 'Find replacement feed'}
+          </button>
+        </div>
+        {#if bannerError}
+          <p class="mt-2 text-xs text-error-300" role="alert">
+            {bannerError}
+          </p>
+        {/if}
       {/if}
 
       {#if !showRedirectBanner && (Number(pageData.feedHealth?.crawlFailureCount || 0) > 0 || Number(pageData.feedHealth?.crawlPendingCount || 0) > 0)}
@@ -3213,6 +3355,29 @@
             <button
               type="button"
               class="rounded-lg bg-rose-500 px-3.5 py-2 text-xs font-semibold text-slate-950 shadow-sm transition-colors hover:bg-rose-400 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
+              aria-disabled={bannerBusy || saving || syncing}
+              aria-busy={bannerAction === 'discover' || undefined}
+              onclick={(event) => {
+                if (
+                  guardAriaDisabledClick(event, bannerBusy || saving || syncing)
+                ) {
+                  return;
+                }
+                void discoverReplacementFeed(event.currentTarget);
+              }}
+              onkeydown={(event) =>
+                guardAriaDisabledKeydown(
+                  event,
+                  bannerBusy || saving || syncing,
+                )}
+            >
+              {bannerAction === 'discover'
+                ? 'Searching…'
+                : 'Find replacement feed'}
+            </button>
+            <button
+              type="button"
+              class="rounded-lg border border-rose-500/30 bg-rose-950/60 px-3.5 py-2 text-xs font-medium text-rose-200 transition-colors hover:bg-rose-900/60 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
               aria-disabled={bannerBusy || saving}
               onclick={(event) => {
                 if (guardAriaDisabledClick(event, bannerBusy || saving)) return;
@@ -3260,6 +3425,29 @@
                 )}
             >
               {syncing ? 'Retrying…' : 'Retry now'}
+            </button>
+            <button
+              type="button"
+              class="rounded-lg border border-amber-500/30 bg-amber-950/60 px-3.5 py-2 text-xs font-medium text-amber-200 transition-colors hover:bg-amber-900/60 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
+              aria-disabled={bannerBusy || saving || syncing}
+              aria-busy={bannerAction === 'discover' || undefined}
+              onclick={(event) => {
+                if (
+                  guardAriaDisabledClick(event, bannerBusy || saving || syncing)
+                ) {
+                  return;
+                }
+                void discoverReplacementFeed(event.currentTarget);
+              }}
+              onkeydown={(event) =>
+                guardAriaDisabledKeydown(
+                  event,
+                  bannerBusy || saving || syncing,
+                )}
+            >
+              {bannerAction === 'discover'
+                ? 'Searching…'
+                : 'Find replacement feed'}
             </button>
             <button
               type="button"
@@ -3402,7 +3590,9 @@
             >
               <div class="min-w-0">
                 <p class="font-semibold text-surface-100">
-                  Multiple feeds found ({urlCandidates.length})
+                  {urlCandidates.length === 1
+                    ? '1 feed found'
+                    : `Multiple feeds found (${urlCandidates.length})`}
                 </p>
                 <p
                   class="mt-0.5 truncate text-surface-300"

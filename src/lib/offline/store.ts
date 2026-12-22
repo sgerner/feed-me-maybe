@@ -5690,6 +5690,15 @@ function normalizeLayoutFeedSummary(
         .map((feed) => ({
           id: feed.id,
           ...(typeof feed.url === 'string' ? { url: feed.url } : {}),
+          ...(feed.site_url !== undefined
+            ? {
+                site_url:
+                  typeof feed.site_url === 'string' &&
+                  feed.site_url.trim().length > 0
+                    ? feed.site_url.trim()
+                    : null,
+              }
+            : {}),
           title: typeof feed.title === 'string' ? feed.title : 'Untitled',
           icon_url: typeof feed.icon_url === 'string' ? feed.icon_url : null,
           category:

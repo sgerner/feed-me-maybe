@@ -3,6 +3,7 @@ import type { PageServerLoad } from './$types';
 import { getDb } from '#lib/server/db/index.ts';
 import { redactFeedSecrets } from '#lib/server/feed-auth.ts';
 import { getAllFeedHealth } from '#lib/server/feed-management.ts';
+import { excludeSavedPagesFeedSql } from '#lib/server/saved-pages.ts';
 import { extractInitialSubscribeUrl } from '#lib/share-target.ts';
 
 const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
@@ -36,6 +37,7 @@ export const load: PageServerLoad = async ({ locals, url }) => {
              COUNT(CASE WHEN a.id IS NOT NULL AND a.cleared_at IS NULL AND COALESCE(a.published_at, a.fetched_at) >= ? AND (COALESCE(a.hidden, 0) = 1 OR COALESCE(a.rejected, 0) = 1 OR COALESCE(a.thumbs_down, 0) = 1) THEN 1 END) AS hidden_count_30d
       FROM feeds f
       LEFT JOIN articles a ON a.feed_id = f.id
+      WHERE ${excludeSavedPagesFeedSql('f', db)}
       GROUP BY f.id
       ORDER BY COALESCE(NULLIF(f.category, ''), 'Unsorted') COLLATE NOCASE,
                COALESCE(NULLIF(f.title, ''), f.url) COLLATE NOCASE

@@ -14,6 +14,10 @@ import { getToasts, removeToast } from '#lib/stores/toast.svelte.ts';
 import { createReactiveBox } from '#lib/test-utils/reactive-props.svelte.ts';
 import { SHORTCUT_SHELL_CONTEXT_KEY } from '#lib/utils/keyboard-shortcuts.ts';
 import {
+  SHELL_FEED_STATE_CONTEXT_KEY,
+  type ShellFeedStateContext,
+} from '#lib/utils/sidebar-state.ts';
+import {
   READER_SPEECH_DESCRIPTION_ID,
   SPEECH_RATE_STORAGE_KEY,
   extractReaderSpeechBlocks,
@@ -660,6 +664,11 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
       input: RequestInfo | URL,
       init?: RequestInit,
     ) => Promise<Response>;
+    openAddFeed?: (
+      initialUrl?: string,
+      options?: { autoPreview?: boolean },
+    ) => void;
+    shellFeeds?: ReturnType<ShellFeedStateContext['getFeeds']>;
   }) {
     const dom = suiteDom.prepareMount({
       withMain: options?.withMain,
@@ -760,6 +769,19 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
         },
       ],
     ]);
+    if (options?.openAddFeed) {
+      context.set('openAddFeed', options.openAddFeed);
+    }
+    if (options?.shellFeeds) {
+      context.set(SHELL_FEED_STATE_CONTEXT_KEY, {
+        getFeeds: () => options.shellFeeds ?? [],
+        getFeedCategories: () => [],
+        getSavedSearches: () => [],
+        getUserId: () => 'admin',
+        getTotalFeeds: () => options.shellFeeds?.length ?? 0,
+        getPausedFeeds: () => 0,
+      } satisfies ShellFeedStateContext);
+    }
 
     let unmounted = false;
     const instance = mount(Page, {
@@ -5531,5 +5553,112 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
       withoutReadingTime.target.querySelector('[data-reading-time-cue]'),
     ).toBeNull();
     await withoutReadingTime.unmountPage();
+  });
+
+  it('shows Find feed for unsubscribed external sites online, opens add-feed with autoPreview, closes More menu without refocusing summary, and hides offline or when subscribed', async () => {
+    const openAddFeed = vi.fn();
+    const mounted = await mountReaderPage({
+      openAddFeed,
+      shellFeeds: [
+        {
+          id: 'feed-hn',
+          url: 'https://news.ycombinator.com/rss',
+          site_url: 'https://news.ycombinator.com/',
+          title: 'Hacker News',
+        },
+      ],
+      articleOverrides: {
+        url: 'https://news.ycombinator.com/item?id=999',
+        external_url: 'https://www.indieblog.example/posts/hello-world',
+        feed_url: 'https://news.ycombinator.com/rss',
+        feed_site_url: 'https://news.ycombinator.com/',
+        feed_title: 'Hacker News',
+      },
+    });
+
+    const getDiscoverButtons = () =>
+      Array.from(mounted.target.querySelectorAll('button')).filter((btn) =>
+        btn.textContent?.includes('Find feed for indieblog.example'),
+      );
+
+    // Visible in both the header metadata bar and the More menu when online
+    const buttons = getDiscoverButtons();
+    expect(buttons).toHaveLength(2);
+
+    const moreMenu =
+      mounted.target.querySelector<HTMLDetailsElement>('[data-reader-more]')!;
+    const moreSummary = moreMenu.querySelector<HTMLElement>('summary')!;
+    const moreDiscoverButton = buttons.find((btn) => moreMenu.contains(btn))!;
+    const headerDiscoverButton = buttons.find(
+      (btn) => !moreMenu.contains(btn),
+    )!;
+
+    expect(headerDiscoverButton).toBeTruthy();
+    expect(moreDiscoverButton).toBeTruthy();
+
+    // Clicking header button triggers openAddFeed with full URL and autoPreview: true
+    headerDiscoverButton.click();
+    await mounted.flushUi();
+    expect(openAddFeed).toHaveBeenCalledTimes(1);
+    expect(openAddFeed).toHaveBeenLastCalledWith(
+      'https://www.indieblog.example/posts/hello-world',
+      { autoPreview: true },
+    );
+
+    // Clicking More menu button closes the menu without focusing summary, then calls openAddFeed
+    moreMenu.open = true;
+    const summaryFocusSpy = vi.spyOn(moreSummary, 'focus');
+    moreDiscoverButton.click();
+    await mounted.flushUi();
+    expect(moreMenu.open).toBe(false);
+    expect(summaryFocusSpy).not.toHaveBeenCalled();
+    expect(openAddFeed).toHaveBeenCalledTimes(2);
+    expect(openAddFeed).toHaveBeenLastCalledWith(
+      'https://www.indieblog.example/posts/hello-world',
+      { autoPreview: true },
+    );
+
+    // Going offline hides both buttons
+    globalThis.window.dispatchEvent(new Event('offline'));
+    await mounted.flushUi();
+    expect(getDiscoverButtons()).toHaveLength(0);
+
+    // Coming back online restores them
+    globalThis.window.dispatchEvent(new Event('online'));
+    await mounted.flushUi();
+    expect(getDiscoverButtons()).toHaveLength(2);
+
+    await mounted.unmountPage();
+
+    // Already subscribed via feed site_url hides the action
+    const subscribedMounted = await mountReaderPage({
+      openAddFeed,
+      shellFeeds: [
+        {
+          id: 'feed-hn',
+          url: 'https://news.ycombinator.com/rss',
+          site_url: 'https://news.ycombinator.com/',
+          title: 'Hacker News',
+        },
+        {
+          id: 'feed-indie',
+          url: 'https://feeds.feedburner.com/indieblog',
+          site_url: 'https://indieblog.example/',
+          title: 'Indie Blog',
+        },
+      ],
+      articleOverrides: {
+        url: 'https://news.ycombinator.com/item?id=999',
+        external_url: 'https://www.indieblog.example/posts/hello-world',
+        feed_url: 'https://news.ycombinator.com/rss',
+        feed_site_url: 'https://news.ycombinator.com/',
+        feed_title: 'Hacker News',
+      },
+    });
+    const subscribedButtons = Array.from(
+      subscribedMounted.target.querySelectorAll('button'),
+    ).filter((btn) => btn.textContent?.includes('Find feed for'));
+    expect(subscribedButtons).toHaveLength(0);
+    await subscribedMounted.unmountPage();
   });
 });

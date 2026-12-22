@@ -422,7 +422,7 @@ function normalizeCodeLanguageToken(
   return normalized;
 }
 
-function extractCodeLanguage(
+export function extractCodeLanguage(
   attrs: Record<string, string>,
 ): string | undefined {
   const fromDataAttr = normalizeCodeLanguageToken(attrs['data-language']);
