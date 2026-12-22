@@ -4471,4 +4471,35 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
     ).not.toBeNull();
     expect(env.container.querySelector('#article-fallback-sib-hn')).toBeNull();
   });
+
+  it('allows pinch-zoom on rendered article cards', () => {
+    mounted = mount(ArticleList, {
+      target: env.container,
+      props: {
+        articles: [
+          {
+            id: 'pinch-zoom-card',
+            url: 'https://blog.example.com/pinch-zoom-card',
+            title: 'Pinch Zoom Story',
+            feed_id: 'feed-blog',
+            feed_title: 'Source Blog',
+            feed_open_mode: 'app',
+            published_at: Date.now() - 60_000,
+            read: false,
+          },
+        ],
+        totalPages: 1,
+        initialHasMore: false,
+      },
+    });
+    flushSync();
+
+    const card = env.container.querySelector(
+      '#article-pinch-zoom-card',
+    ) as HTMLElement | null;
+    expect(card).not.toBeNull();
+    expect(card?.getAttribute('style')).toContain(
+      'touch-action: pan-y pinch-zoom',
+    );
+  });
 });
