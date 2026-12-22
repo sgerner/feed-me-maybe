@@ -144,8 +144,10 @@
     type CardSwipeDirection,
   } from '#lib/utils/article-card-ui.ts';
   import {
+    applyMutationsToCachedArticles,
     cacheArticles,
     enqueueOfflineMutation,
+    getCachedArticleById,
     getCachedArticles,
     getCachedHistoryArticles,
     getCachedOfflineGlobalSettings,
@@ -202,6 +204,11 @@
     url: string;
     commentsUrl?: string | null;
     read?: boolean | null;
+  };
+
+  type ClusterMemberOpenContext = {
+    leadArticleId: string;
+    member: ClusterMember;
   };
 
   type Article = {
@@ -300,25 +307,6 @@
       if (member.commentsUrl) return member.commentsUrl;
     }
     return '';
-  }
-
-  function buildClusterMemberArticle(
-    leadArticle: Article,
-    member: ClusterMember,
-  ): Article {
-    return {
-      ...leadArticle,
-      id: member.id,
-      url: member.url,
-      external_url: null,
-      comments_url: member.commentsUrl ?? null,
-      feed_id: member.feedId,
-      feed_title: member.feedTitle,
-      feed_title_highlight: null,
-      feed_open_mode: 'app',
-      read: member.read ?? false,
-      clusterMembers: undefined,
-    };
   }
 
   let {
@@ -722,14 +710,96 @@
     }
   }
 
+  function markClusterMemberReadInList(
+    leadArticleId: string,
+    memberId: string,
+  ): void {
+    articles = articles.map((item: Article) => {
+      if (item.id !== leadArticleId || !item.clusterMembers?.length) {
+        return item;
+      }
+      let changed = false;
+      const nextMembers = item.clusterMembers.map((member) => {
+        if (member.id !== memberId || member.read) {
+          return member;
+        }
+        changed = true;
+        return { ...member, read: true };
+      });
+      return changed ? { ...item, clusterMembers: nextMembers } : item;
+    });
+  }
+
   async function openOfflineArticleInModal(
     article: Article,
     hideOnOpen: boolean,
+    clusterMember?: ClusterMemberOpenContext,
   ): Promise<void> {
-    writeReaderQueue();
+    const targetArticleId = clusterMember
+      ? clusterMember.member.id
+      : article.id;
     const articleIndex = articles.findIndex(
-      (a: Article) => a.id === article.id,
+      (a: Article) => a.id === targetArticleId,
     );
+    if (clusterMember && articleIndex < 0) {
+      const cachedSibling = await getCachedArticleById(
+        offlineScope(),
+        clusterMember.member.id,
+      ).catch(() => null);
+      if (!cachedSibling) {
+        addToast('Could not open article offline', 'error');
+        return;
+      }
+      writeReaderQueue();
+      const canRecord = shouldRecordArticleOpen(cachedSibling);
+      const now = Date.now();
+      const transition = resolveOpenCardTransition({
+        article: cachedSibling,
+        hideOnOpen,
+        savedOnly,
+        historyOnly: isHistoryView,
+        feedbackMode,
+        unreadOnly: isUnreadOnlyView,
+        allowHidden: allowHiddenInStream,
+      });
+      const openedSibling: OfflineArticle = canRecord
+        ? {
+            ...transition.nextArticle,
+            ...(!cachedSibling.read ? { read_at: now } : {}),
+            ...(transition.willAutoHide
+              ? { hide_on_open: true, hide_reason: 'hide_on_open' as const }
+              : {}),
+          }
+        : cachedSibling;
+      await openCachedArticle?.(openedSibling, {
+        origin: currentStreamOrigin(),
+      });
+      if (!canRecord || cachedSibling.local_only) {
+        return;
+      }
+      try {
+        await enqueueOfflineMutation(offlineScope(), {
+          articleId: clusterMember.member.id,
+          type: 'open',
+          hideOnOpen,
+        });
+        markClusterMemberReadInList(
+          clusterMember.leadArticleId,
+          clusterMember.member.id,
+        );
+      } catch (err) {
+        addToast(
+          resolveTriageErrorToastMessage(
+            err,
+            'Could not queue this article as opened',
+          ),
+          'error',
+        );
+      }
+      return;
+    }
+
+    writeReaderQueue();
     const previousArticle =
       articleIndex >= 0 ? articles[articleIndex] : article;
     const canRecord = shouldRecordArticleOpen(previousArticle);
@@ -811,6 +881,12 @@
       } else {
         articles = articles.map((item: Article) =>
           item.id === previousArticle.id ? nextOpenedArticle : item,
+        );
+      }
+      if (clusterMember) {
+        markClusterMemberReadInList(
+          clusterMember.leadArticleId,
+          clusterMember.member.id,
         );
       }
     } catch (err) {
@@ -968,8 +1044,19 @@
       background?: boolean;
       backgroundTab?: boolean;
       modeOverride?: string;
+      clusterMember?: ClusterMemberOpenContext;
     } = {},
   ) {
+    const clusterMember = options.clusterMember;
+    const topLevelClusterMember = clusterMember
+      ? articles.find((a: Article) => a.id === clusterMember.member.id)
+      : undefined;
+    const targetArticleId = clusterMember
+      ? clusterMember.member.id
+      : article.id;
+    const isLocalOnly = clusterMember
+      ? Boolean(topLevelClusterMember?.local_only)
+      : Boolean(article.local_only);
     const isBackgroundTab = Boolean(
       options.background || options.backgroundTab,
     );
@@ -986,9 +1073,13 @@
     const resolvedModeOverride =
       options.modeOverride || (options.forceReader ? 'app' : undefined);
 
-    if ((navigator.onLine === false || article.local_only) && !forceTab) {
+    if ((navigator.onLine === false || isLocalOnly) && !forceTab) {
       if (openCachedArticle) {
-        await openOfflineArticleInModal(article, hideOnOpen);
+        await openOfflineArticleInModal(
+          topLevelClusterMember ?? article,
+          hideOnOpen,
+          clusterMember,
+        );
       } else {
         addToast('Could not open article offline', 'error');
       }
@@ -1021,7 +1112,7 @@
     } else {
       const writtenQueue = writeReaderQueue();
       openingArticle = {
-        id: article.id,
+        id: targetArticleId,
         label: 'Loading article...',
       };
       isRestoringScroll = true;
@@ -1037,10 +1128,10 @@
       await tick();
       try {
         await goto(
-          buildReaderArticleHref(article.id, {
+          buildReaderArticleHref(targetArticleId, {
             ...(resolvedModeOverride ? { mode: resolvedModeOverride } : {}),
             from: currentStreamOrigin(),
-            queued: canSkipServerNeighbors(writtenQueue, article.id),
+            queued: canSkipServerNeighbors(writtenQueue, targetArticleId),
           }),
         );
       } catch (err) {
@@ -1051,12 +1142,16 @@
         }
         clearScrollRestoreState();
         if (openCachedArticle) {
-          await openOfflineArticleInModal(article, hideOnOpen);
+          await openOfflineArticleInModal(
+            topLevelClusterMember ?? article,
+            hideOnOpen,
+            clusterMember,
+          );
         } else {
           addToast('Could not open article offline', 'error');
         }
       } finally {
-        if (openingArticle?.id === article.id) {
+        if (openingArticle?.id === targetArticleId) {
           openingArticle = null;
         }
         isRestoringScroll = false;
@@ -2598,14 +2693,8 @@
         nextArticle,
         targetedClusterMemberIds,
       });
-      previousSnapshots.set(item.id, toOfflineArticle(item));
-      for (const member of item.clusterMembers ?? []) {
-        if (targetIdSet.has(member.id)) {
-          previousSnapshots.set(
-            member.id,
-            toOfflineArticle(buildClusterMemberArticle(item, member)),
-          );
-        }
+      if (representativeTargeted) {
+        previousSnapshots.set(item.id, toOfflineArticle(item));
       }
       const shouldRemove = matchesArticleFilter
         ? !matchesArticleFilter(nextArticle)
@@ -2760,6 +2849,11 @@
       );
       if (options?.updateCache) {
         const cacheSnapshots: OfflineArticle[] = [];
+        const restoredTopLevelIds = new SvelteSet<string>();
+        const restoredPairs: Array<{
+          restoredArticle: Article;
+          restoredMemberIdSet: SvelteSet<string>;
+        }> = [];
         for (const item of entriesToRestore) {
           const restoredArticle = buildRestoredArticle(
             item.entry,
@@ -2768,13 +2862,29 @@
             currentArticlesById.get(item.entry.article.id),
           );
           cacheSnapshots.push(toOfflineArticle(restoredArticle));
+          restoredTopLevelIds.add(restoredArticle.id);
+          restoredPairs.push({
+            restoredArticle,
+            restoredMemberIdSet: item.restoredMemberIdSet,
+          });
+        }
+        const restoredMemberMutations: Array<{
+          articleId: string;
+          type: 'read' | 'unread';
+        }> = [];
+        const seenMemberIds = new SvelteSet<string>();
+        for (const { restoredArticle, restoredMemberIdSet } of restoredPairs) {
           for (const member of restoredArticle.clusterMembers ?? []) {
-            if (item.restoredMemberIdSet.has(member.id)) {
-              cacheSnapshots.push(
-                toOfflineArticle(
-                  buildClusterMemberArticle(restoredArticle, member),
-                ),
-              );
+            if (
+              restoredMemberIdSet.has(member.id) &&
+              !restoredTopLevelIds.has(member.id) &&
+              !seenMemberIds.has(member.id)
+            ) {
+              seenMemberIds.add(member.id);
+              restoredMemberMutations.push({
+                articleId: member.id,
+                type: member.read ? 'read' : 'unread',
+              });
             }
           }
         }
@@ -2782,6 +2892,12 @@
           void cacheArticles(offlineScope(), cacheSnapshots).catch(
             () => undefined,
           );
+        }
+        if (restoredMemberMutations.length > 0) {
+          void applyMutationsToCachedArticles(
+            offlineScope(),
+            restoredMemberMutations,
+          ).catch(() => undefined);
         }
       }
       if (liveUpdatesDisposed) return;
@@ -3284,8 +3400,12 @@
       return;
     }
     event.preventDefault();
-    void openArticle(buildClusterMemberArticle(leadArticle, member), {
+    void openArticle(leadArticle, {
       forceReader: true,
+      clusterMember: {
+        leadArticleId: leadArticle.id,
+        member,
+      },
     });
   }
 

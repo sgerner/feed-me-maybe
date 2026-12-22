@@ -23,10 +23,12 @@ const csrfMocks = vi.hoisted(() => ({
 }));
 
 const offlineMocks = vi.hoisted(() => ({
+  applyMutationsToCachedArticles: vi.fn(async () => undefined),
   applyMutationToCachedArticle: vi.fn(async () => undefined),
   cacheArticles: vi.fn(async () => undefined),
   clearSupersededOfflineMutations: vi.fn(async () => undefined),
   enqueueOfflineMutation: vi.fn(async () => ({})),
+  getCachedArticleById: vi.fn(async () => null),
   getCachedArticles: vi.fn(async () => [] as Record<string, unknown>[]),
   getCachedHistoryArticles: vi.fn(async () => []),
   getCachedOfflineGlobalSettings: vi.fn(() => undefined),
