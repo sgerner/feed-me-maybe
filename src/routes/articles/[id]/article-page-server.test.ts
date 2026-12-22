@@ -1932,8 +1932,8 @@ describe('/articles/[id]/+page.server load', () => {
        VALUES ('feed-enc-page', 'https://podcast.example/feed.xml', 'Podcast', ?, ?)`,
     ).run(now, now);
     db.prepare(
-      `INSERT INTO articles (id, feed_id, url, title, summary, content, enclosure_url, enclosure_type, enclosure_kind, enclosure_length, fetched_at, created_at, updated_at)
-       VALUES ('art-enc-audio', 'feed-enc-page', 'https://podcast.example/ep1', 'Episode 1', 'Show notes', '<p>Show notes</p>', 'https://cdn.podcast.example/ep1.mp3', 'audio/mpeg', 'audio', 15728640, ?, ?, ?)`,
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, enclosure_url, enclosure_type, enclosure_kind, enclosure_length, enclosure_duration_seconds, fetched_at, created_at, updated_at)
+       VALUES ('art-enc-audio', 'feed-enc-page', 'https://podcast.example/ep1', 'Episode 1', 'Show notes', '<p>Show notes</p>', 'https://cdn.podcast.example/ep1.mp3', 'audio/mpeg', 'audio', 15728640, 2520, ?, ?, ?)`,
     ).run(now, now, now);
     db.prepare(
       `INSERT INTO articles (id, feed_id, url, title, summary, content, enclosure_url, enclosure_type, enclosure_kind, fetched_at, created_at, updated_at)
@@ -1955,6 +1955,7 @@ describe('/articles/[id]/+page.server load', () => {
     expect(withEnclosure.article.enclosure_type).toBe('audio/mpeg');
     expect(withEnclosure.article.enclosure_kind).toBe('audio');
     expect(withEnclosure.article.enclosure_length).toBe(15728640);
+    expect(withEnclosure.article.enclosure_duration_seconds).toBe(2520);
 
     const withKindOnly = (await load({
       params: { id: 'art-enc-stream' },
@@ -1967,6 +1968,7 @@ describe('/articles/[id]/+page.server load', () => {
     expect(withKindOnly.article.enclosure_type).toBeNull();
     expect(withKindOnly.article.enclosure_kind).toBe('audio');
     expect(withKindOnly.article.enclosure_length).toBeNull();
+    expect(withKindOnly.article.enclosure_duration_seconds).toBeNull();
 
     const withoutEnclosure = (await load({
       params: { id: 'art-enc-none' },
@@ -1977,6 +1979,7 @@ describe('/articles/[id]/+page.server load', () => {
     expect(withoutEnclosure.article.enclosure_type).toBeNull();
     expect(withoutEnclosure.article.enclosure_kind).toBeNull();
     expect(withoutEnclosure.article.enclosure_length).toBeNull();
+    expect(withoutEnclosure.article.enclosure_duration_seconds).toBeNull();
   });
 
   it('preserves MRSS medium kind from parser through ingestion and reader load for extensionless URLs with missing or generic MIME', async () => {

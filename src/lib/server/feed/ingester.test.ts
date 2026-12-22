@@ -8894,4 +8894,95 @@ describe('feed ingester identity and duplicate handling', () => {
       length: 8388608,
     });
   });
+
+  it('persists and reconciles enclosure_duration_seconds across feed re-fetches', async () => {
+    const { commitFetchedFeedResult } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES ('feed-duration-reconcile', 'https://podcast.example/rss.xml', 'Duration Show', 1, ?, ?)`,
+    ).run(now, now);
+
+    const first = commitFetchedFeedResult({
+      feedId: 'feed-duration-reconcile',
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: 'dur-ep-1',
+            url: 'https://podcast.example/ep-1',
+            title: 'Episode 1',
+            summary: '<p>Notes</p>',
+            enclosureUrl: 'https://cdn.podcast.example/ep-1.mp3',
+            enclosureType: 'audio/mpeg',
+            enclosureKind: 'audio',
+            enclosureLength: 10_000_000,
+            enclosureDurationSeconds: 1800,
+            categories: [],
+          },
+          {
+            guid: 'dur-ep-2',
+            url: 'https://podcast.example/ep-2',
+            title: 'Episode 2',
+            summary: '<p>Notes</p>',
+            enclosureUrl: 'https://cdn.podcast.example/ep-2.mp3',
+            enclosureType: 'audio/mpeg',
+            enclosureKind: 'audio',
+            categories: [],
+          },
+        ],
+      },
+    });
+    expect(first.articlesNew).toBe(2);
+
+    const second = commitFetchedFeedResult({
+      feedId: 'feed-duration-reconcile',
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: 'dur-ep-1',
+            url: 'https://podcast.example/ep-1',
+            title: 'Episode 1',
+            summary: '<p>Notes</p>',
+            enclosureUrl: 'https://cdn.podcast.example/ep-1.mp3',
+            enclosureType: 'audio/mpeg',
+            enclosureKind: 'audio',
+            enclosureLength: 10_000_000,
+            enclosureDurationSeconds: 2520,
+            categories: [],
+          },
+          {
+            guid: 'dur-ep-2',
+            url: 'https://podcast.example/ep-2',
+            title: 'Episode 2',
+            summary: '<p>Notes</p>',
+            enclosureUrl: 'https://cdn.podcast.example/ep-2.mp3',
+            enclosureType: 'audio/mpeg',
+            enclosureKind: 'audio',
+            enclosureDurationSeconds: 4320,
+            categories: [],
+          },
+        ],
+      },
+    });
+    expect(second.articlesNew).toBe(0);
+
+    const rows = db
+      .prepare(
+        'SELECT guid, enclosure_duration_seconds FROM articles WHERE feed_id = ? ORDER BY guid',
+      )
+      .all('feed-duration-reconcile') as Array<{
+      guid: string;
+      enclosure_duration_seconds: number | null;
+    }>;
+
+    expect(rows).toEqual([
+      { guid: 'dur-ep-1', enclosure_duration_seconds: 2520 },
+      { guid: 'dur-ep-2', enclosure_duration_seconds: 4320 },
+    ]);
+  });
 });

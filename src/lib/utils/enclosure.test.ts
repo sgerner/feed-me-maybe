@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
   classifyEnclosureKind,
+  formatEnclosureDuration,
   formatEnclosureSize,
   normalizeEnclosureKind,
   normalizeEnclosureType,
+  parseEnclosureDuration,
   parseEnclosureLength,
   resolveReaderEnclosure,
   safeEnclosureHttpUrl,
@@ -161,5 +163,44 @@ describe('enclosure helpers', () => {
     expect(formatEnclosureSize(1536)).toBe('1.5 KB');
     expect(formatEnclosureSize(15 * 1024 * 1024)).toBe('15 MB');
     expect(formatEnclosureSize(Math.round(12.4 * 1024 * 1024))).toBe('12.4 MB');
+  });
+
+  it('parses HH:MM:SS, MM:SS, integer seconds, and decimal seconds while rejecting invalid durations', () => {
+    expect(parseEnclosureDuration('01:12:30')).toBe(4350);
+    expect(parseEnclosureDuration('1:02:03.6')).toBe(3724);
+    expect(parseEnclosureDuration('42:15')).toBe(2535);
+    expect(parseEnclosureDuration('95:30')).toBe(5730);
+    expect(parseEnclosureDuration('00:45')).toBe(45);
+    expect(parseEnclosureDuration('00:45.4')).toBe(45);
+    expect(parseEnclosureDuration('2520')).toBe(2520);
+    expect(parseEnclosureDuration(' 180.7 ')).toBe(181);
+    expect(parseEnclosureDuration(3600)).toBe(3600);
+    expect(parseEnclosureDuration(123.6)).toBe(124);
+
+    expect(parseEnclosureDuration(0)).toBeNull();
+    expect(parseEnclosureDuration(-10)).toBeNull();
+    expect(parseEnclosureDuration(Number.NaN)).toBeNull();
+    expect(parseEnclosureDuration(Number.POSITIVE_INFINITY)).toBeNull();
+    expect(parseEnclosureDuration('00:00:00')).toBeNull();
+    expect(parseEnclosureDuration('00:00')).toBeNull();
+    expect(parseEnclosureDuration('-42')).toBeNull();
+    expect(parseEnclosureDuration('12:60')).toBeNull();
+    expect(parseEnclosureDuration('01:60:00')).toBeNull();
+    expect(parseEnclosureDuration('1:2:3:4')).toBeNull();
+    expect(parseEnclosureDuration('not-a-duration')).toBeNull();
+    expect(parseEnclosureDuration('')).toBeNull();
+    expect(parseEnclosureDuration(null)).toBeNull();
+  });
+
+  it('formats episode durations compactly for badges and reader headers', () => {
+    expect(formatEnclosureDuration(null)).toBe('');
+    expect(formatEnclosureDuration(0)).toBe('');
+    expect(formatEnclosureDuration(45)).toBe('45s');
+    expect(formatEnclosureDuration(60)).toBe('1m');
+    expect(formatEnclosureDuration(42 * 60)).toBe('42m');
+    expect(formatEnclosureDuration(3600)).toBe('1h');
+    expect(formatEnclosureDuration(3595)).toBe('1h');
+    expect(formatEnclosureDuration(4320)).toBe('1h 12m');
+    expect(formatEnclosureDuration(5400)).toBe('1h 30m');
   });
 });

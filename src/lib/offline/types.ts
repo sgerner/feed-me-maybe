@@ -112,6 +112,7 @@ export interface OfflineArticle {
   enclosure_type?: string | null;
   enclosure_kind?: string | null;
   enclosure_length?: number | null;
+  enclosure_duration_seconds?: number | null;
   language?: string | null;
   categories?: string | null;
   published_at?: number | null;

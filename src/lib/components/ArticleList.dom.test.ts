@@ -4482,11 +4482,55 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
     expect(env.container.querySelector('#article-fallback-sib-hn')).toBeNull();
   });
 
-  it('allows pinch-zoom on rendered article cards', () => {
+  it('preserves pinch-zoom and renders media badges with formatted duration', () => {
     mounted = mount(ArticleList, {
       target: env.container,
       props: {
         articles: [
+          {
+            id: 'enc-audio-timed',
+            url: 'https://podcast.example/ep1',
+            title: 'Podcast With Duration',
+            feed_id: 'feed-pod',
+            feed_title: 'Podcast Feed',
+            feed_open_mode: 'app',
+            published_at: Date.now() - 60_000,
+            enclosure_kind: 'audio',
+            enclosure_duration_seconds: 2520,
+          },
+          {
+            id: 'enc-video-timed',
+            url: 'https://video.example/v1',
+            title: 'Video With Duration',
+            feed_id: 'feed-vid',
+            feed_title: 'Video Feed',
+            feed_open_mode: 'app',
+            published_at: Date.now() - 120_000,
+            enclosure_kind: 'video',
+            enclosure_duration_seconds: 4320,
+          },
+          {
+            id: 'enc-audio-nodur',
+            url: 'https://podcast.example/ep2',
+            title: 'Podcast Without Duration',
+            feed_id: 'feed-pod',
+            feed_title: 'Podcast Feed',
+            feed_open_mode: 'app',
+            published_at: Date.now() - 180_000,
+            enclosure_kind: 'audio',
+            enclosure_duration_seconds: null,
+          },
+          {
+            id: 'enc-text-only',
+            url: 'https://blog.example/post',
+            title: 'Text Article',
+            feed_id: 'feed-blog',
+            feed_title: 'Blog Feed',
+            feed_open_mode: 'app',
+            published_at: Date.now() - 240_000,
+            enclosure_kind: null,
+            enclosure_duration_seconds: null,
+          },
           {
             id: 'pinch-zoom-card',
             url: 'https://blog.example.com/pinch-zoom-card',
@@ -4511,5 +4555,32 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
     expect(card?.getAttribute('style')).toContain(
       'touch-action: pan-y pinch-zoom',
     );
+    const audioBadge = env.container.querySelector(
+      '#article-enc-audio-timed [data-enclosure-badge]',
+    );
+    expect(audioBadge?.getAttribute('data-enclosure-kind')).toBe('audio');
+    expect(audioBadge?.textContent?.replace(/\s+/g, ' ').trim()).toBe(
+      'Audio · 42m',
+    );
+
+    const videoBadge = env.container.querySelector(
+      '#article-enc-video-timed [data-enclosure-badge]',
+    );
+    expect(videoBadge?.getAttribute('data-enclosure-kind')).toBe('video');
+    expect(videoBadge?.textContent?.replace(/\s+/g, ' ').trim()).toBe(
+      'Video · 1h 12m',
+    );
+
+    const noDurBadge = env.container.querySelector(
+      '#article-enc-audio-nodur [data-enclosure-badge]',
+    );
+    expect(noDurBadge?.getAttribute('data-enclosure-kind')).toBe('audio');
+    expect(noDurBadge?.textContent?.replace(/\s+/g, ' ').trim()).toBe('Audio');
+
+    expect(
+      env.container.querySelector(
+        '#article-enc-text-only [data-enclosure-badge]',
+      ),
+    ).toBeNull();
   });
 });

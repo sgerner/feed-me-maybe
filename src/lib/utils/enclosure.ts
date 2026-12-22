@@ -42,6 +42,84 @@ export function parseEnclosureLength(value: unknown): number | null {
   return null;
 }
 
+export function parseEnclosureDuration(value: unknown): number | null {
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || value <= 0) return null;
+    const rounded = Math.round(value);
+    return Number.isSafeInteger(rounded) && rounded > 0 ? rounded : null;
+  }
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+
+  if (trimmed.includes(':')) {
+    const parts = trimmed.split(':');
+    if (parts.length !== 2 && parts.length !== 3) return null;
+
+    if (parts.length === 2) {
+      const [minStr, secStr] = parts;
+      if (!/^\d+$/.test(minStr) || !/^\d+(?:\.\d+)?$/.test(secStr)) {
+        return null;
+      }
+      const minutes = Number(minStr);
+      const seconds = Number(secStr);
+      if (
+        !Number.isSafeInteger(minutes) ||
+        !Number.isFinite(seconds) ||
+        seconds >= 60
+      ) {
+        return null;
+      }
+      const total = Math.round(minutes * 60 + seconds);
+      return Number.isSafeInteger(total) && total > 0 ? total : null;
+    }
+
+    const [hourStr, minStr, secStr] = parts;
+    if (
+      !/^\d+$/.test(hourStr) ||
+      !/^\d+$/.test(minStr) ||
+      !/^\d+(?:\.\d+)?$/.test(secStr)
+    ) {
+      return null;
+    }
+    const hours = Number(hourStr);
+    const minutes = Number(minStr);
+    const seconds = Number(secStr);
+    if (
+      !Number.isSafeInteger(hours) ||
+      !Number.isSafeInteger(minutes) ||
+      !Number.isFinite(seconds) ||
+      minutes >= 60 ||
+      seconds >= 60
+    ) {
+      return null;
+    }
+    const total = Math.round(hours * 3600 + minutes * 60 + seconds);
+    return Number.isSafeInteger(total) && total > 0 ? total : null;
+  }
+
+  if (!/^\d+(?:\.\d+)?$/.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed) || parsed <= 0) return null;
+  const rounded = Math.round(parsed);
+  return Number.isSafeInteger(rounded) && rounded > 0 ? rounded : null;
+}
+
+export function formatEnclosureDuration(
+  seconds: number | null | undefined,
+): string {
+  const normalized = parseEnclosureDuration(seconds);
+  if (normalized === null) return '';
+  if (normalized < 60) return `${normalized}s`;
+  const totalMinutes = Math.round(normalized / 60);
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  if (hours > 0) {
+    return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`;
+  }
+  return `${minutes}m`;
+}
+
 export function safeEnclosureHttpUrl(value: unknown): string | null {
   if (typeof value !== 'string' || !value.trim()) return null;
   try {

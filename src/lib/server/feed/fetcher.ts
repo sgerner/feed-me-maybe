@@ -46,6 +46,7 @@ import { normalizeBcp47Tag } from '#lib/utils/language.ts';
 import {
   classifyEnclosureKind,
   normalizeEnclosureType,
+  parseEnclosureDuration,
   parseEnclosureLength,
   type EnclosureKind,
 } from '#lib/utils/enclosure.ts';
@@ -108,6 +109,7 @@ export interface FetchedItem {
   enclosureType?: string;
   enclosureKind?: EnclosureKind;
   enclosureLength?: number;
+  enclosureDurationSeconds?: number;
   externalUrl?: string;
   commentsUrl?: string;
   language?: string;
@@ -209,6 +211,7 @@ const parser: FeedParser = new Parser({
       ['dc:creator', 'dcCreator'],
       ['dc:date', 'dcDate'],
       ['dc:language', 'dcLanguage'],
+      ['itunes:duration', 'itunesDuration'],
     ],
   },
 });
@@ -344,6 +347,7 @@ type MediaEntry = {
     type?: string;
     length?: string;
     fileSize?: string;
+    duration?: string;
   };
   url?: string;
   medium?: string;
@@ -351,6 +355,8 @@ type MediaEntry = {
   length?: unknown;
   fileSize?: unknown;
   size_in_bytes?: unknown;
+  duration?: unknown;
+  duration_in_seconds?: unknown;
   baseUrl?: string;
 };
 
@@ -466,12 +472,14 @@ function pickPrimaryEnclosure(options: {
   enclosures: unknown;
   mediaContent: unknown;
   mediaGroup: unknown;
+  itunesDuration?: unknown;
   itemBase: string;
 }): {
   enclosureUrl?: string;
   enclosureType?: string;
   enclosureKind?: EnclosureKind;
   enclosureLength?: number;
+  enclosureDurationSeconds?: number;
 } {
   const candidates: MediaEntry[] = [
     ...toMediaArray(options.enclosure),
@@ -479,6 +487,7 @@ function pickPrimaryEnclosure(options: {
     ...toMediaArray(options.mediaContent),
     ...collectMediaGroupContents(options.mediaGroup),
   ];
+  const fallbackDuration = parseEnclosureDuration(options.itunesDuration);
 
   for (const entry of candidates) {
     const rawUrl = getMediaUrl(entry);
@@ -500,12 +509,19 @@ function pickPrimaryEnclosure(options: {
           entry.fileSize ??
           entry.size_in_bytes,
       ) ?? undefined;
+    const durationSeconds =
+      parseEnclosureDuration(
+        entry.$?.duration ?? entry.duration ?? entry.duration_in_seconds,
+      ) ??
+      fallbackDuration ??
+      undefined;
 
     return {
       enclosureUrl: safeUrl,
       enclosureType: normalizedType,
       enclosureKind: kind,
       enclosureLength: length,
+      enclosureDurationSeconds: durationSeconds,
     };
   }
 
@@ -1853,6 +1869,7 @@ export function parseJsonFeed(source: string) {
                 url,
                 type: coerceText(record.mime_type),
                 size_in_bytes: record.size_in_bytes,
+                duration_in_seconds: record.duration_in_seconds,
               },
             ];
           })
@@ -3139,11 +3156,21 @@ export async function fetchFeed(
         }
 
         const safeImageUrl = safeHttpUrl(imageUrl, mediaBase);
+        const rawItunesDuration =
+          item.itunesDuration ??
+          item['itunes:duration'] ??
+          (item.itunes as { duration?: unknown } | undefined)?.duration;
         const primaryEnclosure = pickPrimaryEnclosure({
           enclosure: item.enclosure,
           enclosures: item.enclosures,
           mediaContent: item.mediaContent,
           mediaGroup: item.mediaGroup,
+          itunesDuration:
+            typeof rawItunesDuration === 'object' &&
+            rawItunesDuration !== null &&
+            '_' in rawItunesDuration
+              ? (rawItunesDuration as { _?: unknown })._
+              : rawItunesDuration,
           itemBase,
         });
         const externalUrl = safeHttpUrl(item.externalUrl, finalUrl);
@@ -3210,6 +3237,7 @@ export async function fetchFeed(
             enclosureType: primaryEnclosure.enclosureType,
             enclosureKind: primaryEnclosure.enclosureKind,
             enclosureLength: primaryEnclosure.enclosureLength,
+            enclosureDurationSeconds: primaryEnclosure.enclosureDurationSeconds,
             externalUrl: resolvedExternalUrl,
             commentsUrl: commentsUrl || undefined,
             language:

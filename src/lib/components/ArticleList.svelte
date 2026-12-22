@@ -167,6 +167,10 @@
     type ReaderQueue,
     type ReaderQueuePagination,
   } from '#lib/reader-queue.ts';
+  import {
+    formatEnclosureDuration,
+    normalizeEnclosureKind,
+  } from '#lib/utils/enclosure.ts';
   import PaginationControl from '#lib/components/PaginationControl.svelte';
   import ToggleButton from '#lib/components/ToggleButton.svelte';
   import {
@@ -218,6 +222,8 @@
     summary_highlight?: string | null;
     content_highlight?: string | null;
     image_url?: string | null;
+    enclosure_kind?: string | null;
+    enclosure_duration_seconds?: number | null;
     published_at?: number | null;
     fetched_at?: number | null;
     feed_id?: string | null;
@@ -5436,6 +5442,10 @@
       {@const readingProgressHeading = showSavedProgress
         ? article.reading_checkpoint_heading_text?.trim() || null
         : null}
+      {@const enclosureKind = normalizeEnclosureKind(article.enclosure_kind)}
+      {@const enclosureDurationLabel = enclosureKind
+        ? formatEnclosureDuration(article.enclosure_duration_seconds)
+        : ''}
       <div
         class="article-card-wrapper relative overflow-x-clip md:rounded-sm"
         class:z-[38]={isOverflowOpen}
@@ -5616,6 +5626,63 @@
                 </svg>
                 {timeAgo(articleDate)}
               </span>
+              {#if enclosureKind}
+                <span
+                  data-enclosure-badge
+                  data-enclosure-kind={enclosureKind}
+                  class="article-enclosure-badge inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-surface-100"
+                  style="background: rgb(255 255 255 / 12%); border: 1px solid rgb(255 255 255 / 18%);"
+                >
+                  {#if enclosureKind === 'video'}
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="11"
+                      height="11"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="2"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      aria-hidden="true"
+                      style="color: var(--color-primary-300);"
+                    >
+                      <path
+                        d="m16 13 5.223 3.482a.5.5 0 0 0 .777-.416V7.87a.5.5 0 0 0-.752-.432L16 10.5"
+                      />
+                      <rect x="2" y="6" width="14" height="12" rx="2" />
+                    </svg>
+                    <span>
+                      {enclosureDurationLabel
+                        ? `Video · ${enclosureDurationLabel}`
+                        : 'Video'}
+                    </span>
+                  {:else}
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="11"
+                      height="11"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="2"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      aria-hidden="true"
+                      style="color: var(--color-primary-300);"
+                    >
+                      <path
+                        d="M3 14h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a9 9 0 0 1 18 0v7a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3"
+                      />
+                    </svg>
+                    <span>
+                      {enclosureDurationLabel
+                        ? `Audio · ${enclosureDurationLabel}`
+                        : 'Audio'}
+                    </span>
+                  {/if}
+                </span>
+              {/if}
               {#if showSavedProgress && readingProgressPercent !== null}
                 <span
                   data-reading-progress-cue

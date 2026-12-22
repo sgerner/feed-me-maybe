@@ -5142,6 +5142,109 @@ describe('Feed Fetcher', () => {
     });
   });
 
+  it('parses episode durations from RSS itunes:duration, Media RSS media:content duration, and JSON Feed duration_in_seconds while ignoring invalid values', async () => {
+    const rssXml = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd" xmlns:media="http://search.yahoo.com/mrss/">
+        <channel>
+          <title>Duration Podcast</title>
+          <link>https://podcast.example/</link>
+          <item>
+            <guid>dur-hms</guid>
+            <title>HH:MM:SS Episode</title>
+            <link>https://podcast.example/ep-hms</link>
+            <enclosure url="https://cdn.podcast.example/ep-hms.mp3" type="audio/mpeg" length="1024" />
+            <itunes:duration>01:12:30</itunes:duration>
+          </item>
+          <item>
+            <guid>dur-ms</guid>
+            <title>MM:SS Episode</title>
+            <link>https://podcast.example/ep-ms</link>
+            <enclosure url="https://cdn.podcast.example/ep-ms.mp3" type="audio/mpeg" length="1024" />
+            <itunes:duration>42:15</itunes:duration>
+          </item>
+          <item>
+            <guid>dur-mrss</guid>
+            <title>Media RSS Duration Episode</title>
+            <link>https://podcast.example/ep-mrss</link>
+            <media:content url="https://cdn.podcast.example/ep-mrss.mp4" type="video/mp4" duration="1845.6" />
+          </item>
+          <item>
+            <guid>dur-invalid</guid>
+            <title>Invalid Duration Episode</title>
+            <link>https://podcast.example/ep-invalid</link>
+            <enclosure url="https://cdn.podcast.example/ep-invalid.mp3" type="audio/mpeg" length="1024" />
+            <itunes:duration>-99:99</itunes:duration>
+          </item>
+        </channel>
+      </rss>`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(rssXml, {
+            headers: { 'content-type': 'application/rss+xml' },
+          }),
+      ),
+    );
+
+    const { fetchFeed } = await import('./fetcher');
+    const rssResult = await fetchFeed('https://podcast.example/rss.xml');
+    expect(rssResult.success).toBe(true);
+    expect(rssResult.items[0]?.enclosureDurationSeconds).toBe(4350);
+    expect(rssResult.items[1]?.enclosureDurationSeconds).toBe(2535);
+    expect(rssResult.items[2]?.enclosureDurationSeconds).toBe(1846);
+    expect(rssResult.items[3]?.enclosureDurationSeconds).toBeUndefined();
+
+    const jsonFeed = JSON.stringify({
+      version: 'https://jsonfeed.org/version/1.1',
+      title: 'JSON Podcast',
+      home_page_url: 'https://podcast.example/',
+      items: [
+        {
+          id: 'jf-valid',
+          url: 'https://podcast.example/jf-1',
+          title: 'JSON Episode',
+          attachments: [
+            {
+              url: 'https://cdn.podcast.example/jf-1.mp3',
+              mime_type: 'audio/mpeg',
+              size_in_bytes: 2048,
+              duration_in_seconds: 2520.4,
+            },
+          ],
+        },
+        {
+          id: 'jf-invalid',
+          url: 'https://podcast.example/jf-2',
+          title: 'JSON Invalid Duration',
+          attachments: [
+            {
+              url: 'https://cdn.podcast.example/jf-2.mp3',
+              mime_type: 'audio/mpeg',
+              duration_in_seconds: -5,
+            },
+          ],
+        },
+      ],
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(jsonFeed, {
+            headers: { 'content-type': 'application/feed+json' },
+          }),
+      ),
+    );
+
+    const jsonResult = await fetchFeed('https://podcast.example/feed.json');
+    expect(jsonResult.success).toBe(true);
+    expect(jsonResult.items[0]?.enclosureDurationSeconds).toBe(2520);
+    expect(jsonResult.items[1]?.enclosureDurationSeconds).toBeUndefined();
+  });
+
   it('extracts RSS <source:blogroll> normalized against feed URL, strips credentials, and rejects private targets', async () => {
     const rssWithRelativeBlogroll = `<?xml version="1.0" encoding="UTF-8"?>
       <rss version="2.0" xmlns:source="http://source.scripting.com/">

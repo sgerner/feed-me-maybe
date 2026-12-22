@@ -120,6 +120,7 @@ export const articles = sqliteTable(
     enclosureType: text('enclosure_type'),
     enclosureKind: text('enclosure_kind'),
     enclosureLength: integer('enclosure_length'),
+    enclosureDurationSeconds: integer('enclosure_duration_seconds'),
     externalUrl: text('external_url').default(''),
     commentsUrl: text('comments_url').default(''),
     language: text('language'),
