@@ -121,8 +121,13 @@
   import {
     resolveArticleDiscussionUrl,
     resolveArticlePrimaryExternalUrl,
+    resolveDiscoverableLinkedSite,
     resolveRedditThreadPermalink,
   } from '#lib/utils/article-links.ts';
+  import {
+    SHELL_FEED_STATE_CONTEXT_KEY,
+    type ShellFeedStateContext,
+  } from '#lib/utils/sidebar-state.ts';
   import {
     applyDomSearchHighlights,
     getReaderHighlightTermsFromOrigin,
@@ -409,6 +414,13 @@
   );
   const readerFocus = getContext<ReaderFocusContext | undefined>(
     READER_FOCUS_CONTEXT_KEY,
+  );
+  const openAddFeed = getContext<
+    | ((initialUrl?: string, options?: { autoPreview?: boolean }) => void)
+    | undefined
+  >('openAddFeed');
+  const shellFeedState = getContext<ShellFeedStateContext | undefined>(
+    SHELL_FEED_STATE_CONTEXT_KEY,
   );
   const readerFocusActive = $derived(Boolean(readerFocus?.active));
 
@@ -2293,7 +2305,20 @@
     resolveArticlePrimaryExternalUrl(article) || article.url,
   );
   const discussionHref = $derived(resolveArticleDiscussionUrl(article));
+  const discoverableLinkedSite = $derived.by(() => {
+    if (isOfflineReader || !openAddFeed) return null;
+    return resolveDiscoverableLinkedSite(article, shellFeedState?.getFeeds());
+  });
   const redditThreadPermalink = $derived(resolveRedditThreadPermalink(article));
+
+  function handleDiscoverLinkedSite(options?: { fromMoreMenu?: boolean }) {
+    const target = discoverableLinkedSite;
+    if (!target || !openAddFeed) return;
+    if (options?.fromMoreMenu) {
+      closeReaderMore({ focusSummary: false });
+    }
+    openAddFeed(target.url, { autoPreview: true });
+  }
   const isRedditPost = $derived(Boolean(redditThreadPermalink));
   const renderedArticleContent = $derived(
     activeBodyContent
@@ -7577,6 +7602,32 @@
                 Discussion
               </a>
             {/if}
+            {#if discoverableLinkedSite}
+              <button
+                type="button"
+                class="flex items-center gap-1 underline transition-colors hover:text-primary-400"
+                onclick={() => handleDiscoverLinkedSite()}
+                title={`Find feed for ${discoverableLinkedSite.host}`}
+              >
+                <svg
+                  xmlns="http://www.w3.org/2000/svg"
+                  width="12"
+                  height="12"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M4 11a9 9 0 0 1 9 9" /><path
+                    d="M4 4a16 16 0 0 1 16 16"
+                  /><circle cx="5" cy="19" r="1" />
+                </svg>
+                Find feed for {discoverableLinkedSite.host}
+              </button>
+            {/if}
           </div>
           {#key `${article.id}:${displayArticleTitle}`}
             <h1
@@ -9666,6 +9717,35 @@
               </svg>
               <span class="ml-1.5">Discussion</span>
             </a>
+          {/if}
+
+          {#if discoverableLinkedSite}
+            <button
+              type="button"
+              class="action-btn min-h-11 w-full rounded-full px-3 hover:!text-primary-300"
+              onclick={() => handleDiscoverLinkedSite({ fromMoreMenu: true })}
+              title={`Find feed for ${discoverableLinkedSite.host}`}
+            >
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                width="16"
+                height="16"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M4 11a9 9 0 0 1 9 9" /><path
+                  d="M4 4a16 16 0 0 1 16 16"
+                /><circle cx="5" cy="19" r="1" />
+              </svg>
+              <span class="ml-1.5 truncate">
+                Find feed for {discoverableLinkedSite.host}
+              </span>
+            </button>
           {/if}
 
           <button

@@ -204,6 +204,7 @@ export interface CachedArticle extends OfflineArticle {
 export interface CachedLayoutFeedItem {
   id: string;
   url?: string;
+  site_url?: string | null;
   title: string;
   icon_url: string | null;
   category: string | null;
