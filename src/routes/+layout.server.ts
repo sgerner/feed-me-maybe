@@ -2,6 +2,7 @@ import { getDb } from '#lib/server/db/index.ts';
 import { redactSecrets } from '#lib/server/ai/redact.ts';
 import { deriveClientSessionId } from '#lib/server/auth/session.ts';
 import { hasConfiguredProxy } from '#lib/server/proxy.ts';
+import { excludeSavedPagesFeedSql } from '#lib/server/saved-pages.ts';
 import {
   listSavedSearches,
   type SavedSearch,
@@ -39,6 +40,7 @@ export const load: LayoutServerLoad = async ({ locals, depends, url }) => {
              COALESCE(SUM(CASE WHEN (a.cleared_at IS NULL OR a.saved = 1) AND a.hidden = 0 AND COALESCE(a.rejected, 0) = 0 AND a.thumbs_down = 0 THEN 1 ELSE 0 END), 0) AS visible_count
       FROM feeds f
       LEFT JOIN articles a ON a.feed_id = f.id AND (a.cleared_at IS NULL OR a.saved = 1)
+      WHERE ${excludeSavedPagesFeedSql('f', db)}
       GROUP BY f.id
       ORDER BY COALESCE(NULLIF(TRIM(f.title), ''), f.url) COLLATE NOCASE ASC
     `,
@@ -98,6 +100,7 @@ export const load: LayoutServerLoad = async ({ locals, depends, url }) => {
         COUNT(*) AS total_feeds,
         SUM(CASE WHEN COALESCE(enabled, 1) = 0 THEN 1 ELSE 0 END) AS paused_feeds
       FROM feeds
+      WHERE ${excludeSavedPagesFeedSql(undefined, db)}
     `,
     )
     .get() as
@@ -109,6 +112,7 @@ export const load: LayoutServerLoad = async ({ locals, depends, url }) => {
       SELECT DISTINCT normalize_category(category) AS category
       FROM feeds
       WHERE category IS NOT NULL AND normalize_category(category) != ''
+        AND ${excludeSavedPagesFeedSql(undefined, db)}
       ORDER BY category COLLATE NOCASE ASC
     `,
     )
