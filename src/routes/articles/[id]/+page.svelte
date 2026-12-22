@@ -50,6 +50,7 @@
     extractReaderSpeechBlocks,
     findClickedSpeechBlockIndex,
     findInitialSpeechBlockIndex,
+    findSpeechBlockIndexForNode,
     formatPausedSpeechStatus,
     formatSpeechJumpMenuLabels,
     formatSpeechJumpToolbarLabel,
@@ -172,10 +173,15 @@
     scrollElementTo,
     shouldShowResumeCheckpointBanner,
     type CachedHeadingEntry,
+    type FootnotePopoverRectLike,
     type ReaderReturnSpot,
     type ReadingCheckpointData,
     type ScrollIntoContainerOptions,
   } from '#lib/client/reader-scroll.ts';
+  import {
+    formatReaderQuoteMarkdown,
+    resolveReaderSelection,
+  } from '#lib/client/reader-selection.ts';
   import {
     extractMutationWatermarkMetadata,
     hasMutationWatermarkPayload,
@@ -1334,6 +1340,17 @@
         closeFootnotePopover({ restoreFocus: false });
       } else {
         updateFootnotePopoverPosition();
+      }
+    }
+
+    if (selectionPopover) {
+      if (
+        Math.abs(main.scrollTop - selectionPopover.openedScrollTop) >=
+        FOOTNOTE_POPOVER_SCROLL_DISMISS_PX
+      ) {
+        closeSelectionPopover();
+      } else {
+        updateSelectionPopoverPosition();
       }
     }
 
@@ -2983,6 +3000,11 @@
       },
       onEscape: (event) => {
         if (lightboxOpen) return false;
+        if (selectionPopover) {
+          event.preventDefault();
+          closeSelectionPopover({ clearSelection: true });
+          return true;
+        }
         if (footnotePopover) {
           event.preventDefault();
           closeFootnotePopover({ restoreFocus: true });
@@ -4938,6 +4960,279 @@
 
     const onWindowResize = () => {
       updateFootnotePopoverPosition();
+    };
+
+    document.addEventListener('click', onDocumentClick);
+    document.addEventListener('keydown', onDocumentKeydown);
+    window.addEventListener('resize', onWindowResize);
+    return () => {
+      document.removeEventListener('click', onDocumentClick);
+      document.removeEventListener('keydown', onDocumentKeydown);
+      window.removeEventListener('resize', onWindowResize);
+    };
+  });
+
+  type SelectionPopoverState = {
+    text: string;
+    anchorRect: FootnotePopoverRectLike;
+    startNode: Node;
+    canListen: boolean;
+    openedScrollTop: number;
+  };
+
+  let selectionPopover = $state<SelectionPopoverState | null>(null);
+  let selectionPopoverEl = $state<HTMLElement | null>(null);
+  let selectionPopoverMode = $state<'anchored' | 'docked'>('anchored');
+  let selectionPopoverPlacement = $state<'above' | 'below' | 'bottom'>('above');
+  let selectionPopoverStyle = $state('');
+  let selectionPointerDownInside = false;
+  let suppressNextSelectionInsideClick = false;
+
+  function isSpeechSynthesisSupported(): boolean {
+    return (
+      typeof window !== 'undefined' &&
+      'speechSynthesis' in window &&
+      typeof SpeechSynthesisUtterance !== 'undefined'
+    );
+  }
+
+  function updateSelectionPopoverPosition(): void {
+    if (!selectionPopover || typeof window === 'undefined') return;
+    let anchorRect = selectionPopover.anchorRect;
+    if (articleContentEl && typeof window.getSelection === 'function') {
+      const live = resolveReaderSelection(
+        window.getSelection(),
+        articleContentEl,
+      );
+      if (live) {
+        anchorRect = live.anchorRect;
+      }
+    }
+    const popoverRect = selectionPopoverEl?.getBoundingClientRect();
+    const actionBar =
+      typeof document !== 'undefined'
+        ? document.querySelector<HTMLElement>('.reader-action-bar')
+        : null;
+    const actionBarRect = actionBar?.getBoundingClientRect();
+    const viewportWidth = window.innerWidth || 1024;
+    const viewportHeight = window.innerHeight || 768;
+    const bottomClearance =
+      actionBarRect && actionBarRect.height > 0
+        ? Math.max(84, Math.ceil(viewportHeight - actionBarRect.top + 12))
+        : 84;
+    const pos = computeFootnotePopoverPosition({
+      anchorRect,
+      popoverWidth: popoverRect?.width || 260,
+      popoverHeight: popoverRect?.height || 48,
+      viewportWidth,
+      viewportHeight,
+      bottomClearance,
+    });
+    selectionPopoverMode = pos.mode;
+    selectionPopoverPlacement = pos.placement;
+    const rules = [`left: ${pos.left}px`, `max-width: ${pos.maxWidth}px`];
+    if (pos.mode === 'docked') {
+      rules.push(`right: ${pos.left}px`);
+      rules.push(`bottom: ${pos.bottom ?? 84}px`);
+    } else {
+      rules.push(`top: ${pos.top ?? 12}px`);
+    }
+    selectionPopoverStyle = rules.join('; ');
+  }
+
+  function closeSelectionPopover(
+    options: { clearSelection?: boolean } = {},
+  ): void {
+    if (selectionPopover) {
+      selectionPopover = null;
+      selectionPopoverStyle = '';
+    }
+    suppressNextSelectionInsideClick = false;
+    if (
+      options.clearSelection &&
+      typeof window !== 'undefined' &&
+      typeof window.getSelection === 'function'
+    ) {
+      try {
+        window.getSelection()?.removeAllRanges();
+      } catch {
+        // Ignore selection clearing errors in restricted DOM environments.
+      }
+    }
+  }
+
+  async function copySelectedQuote(): Promise<void> {
+    const current = selectionPopover;
+    if (!current) return;
+    const markdown = formatReaderQuoteMarkdown({
+      text: current.text,
+      title: displayArticleTitle,
+      article,
+      url: primaryExternalHref,
+    });
+    if (!markdown) {
+      closeSelectionPopover();
+      return;
+    }
+    const copied = await copyReaderCodeText(markdown);
+    if (copied) {
+      addToast('Quote copied to clipboard', 'success');
+      closeSelectionPopover({ clearSelection: true });
+    } else {
+      addToast('Unable to copy quote', 'error');
+    }
+  }
+
+  function listenFromSelectedPassage(): void {
+    const current = selectionPopover;
+    if (!current || !isReaderMode || !articleContentEl) return;
+    if (!isSpeechSynthesisSupported()) {
+      addToast('Text-to-speech is not available in this browser', 'info');
+      closeSelectionPopover();
+      return;
+    }
+
+    const blocks = extractReaderSpeechBlocks(articleContentEl, {
+      title: article.title,
+      titleElement: articleTitleEl,
+    });
+    const blockIndex = findSpeechBlockIndexForNode(blocks, current.startNode, {
+      root: articleContentEl,
+    });
+    if (blocks.length === 0 || blockIndex < 0) {
+      addToast('There is no readable text for this selection', 'info');
+      closeSelectionPopover();
+      return;
+    }
+
+    lastSpeechContentSignature = currentSpeechSignature();
+    speechBlocks = blocks;
+    speechCompletedNaturally = false;
+    speechCompletedScrollTop = null;
+    closeSelectionPopover({ clearSelection: true });
+    speakBlockAt(blockIndex, { forceScroll: false });
+  }
+
+  $effect(() => {
+    const activeArticleId = article.id;
+    const hasContent = Boolean(activeBodyContent || article.summary);
+    void activeArticleId;
+    if (!isReaderMode || lightboxOpen || !hasContent) {
+      closeSelectionPopover();
+    }
+  });
+
+  $effect(() => {
+    const panel = articleContentEl;
+    const hasContent = Boolean(activeBodyContent || article.summary);
+    if (
+      !isReaderMode ||
+      lightboxOpen ||
+      !panel ||
+      !hasContent ||
+      typeof document === 'undefined' ||
+      typeof window === 'undefined'
+    ) {
+      return;
+    }
+
+    const syncSelectionPopover = () => {
+      if (typeof window.getSelection !== 'function') {
+        closeSelectionPopover();
+        return;
+      }
+      const resolved = resolveReaderSelection(window.getSelection(), panel);
+      if (!resolved) {
+        closeSelectionPopover();
+        return;
+      }
+
+      let canListen = false;
+      if (isSpeechSynthesisSupported() && !resolved.isInsideTtsIgnore) {
+        const blocks = extractReaderSpeechBlocks(panel, {
+          title: article.title,
+          titleElement: articleTitleEl,
+        });
+        canListen =
+          findSpeechBlockIndexForNode(blocks, resolved.startNode, {
+            root: panel,
+          }) >= 0;
+      }
+
+      const main = getMainScrollContainer();
+      const previous = selectionPopover;
+      selectionPopover = {
+        text: resolved.text,
+        anchorRect: resolved.anchorRect,
+        startNode: resolved.startNode,
+        canListen,
+        openedScrollTop: previous
+          ? previous.openedScrollTop
+          : (main?.scrollTop ?? 0),
+      };
+      if (selectionPointerDownInside) {
+        suppressNextSelectionInsideClick = true;
+      }
+      updateSelectionPopoverPosition();
+      void tick().then(() => {
+        if (!selectionPopover) return;
+        updateSelectionPopoverPosition();
+      });
+    };
+
+    const onPanelPointerDown = () => {
+      selectionPointerDownInside = true;
+      suppressNextSelectionInsideClick = false;
+    };
+
+    const onDocumentPointerUp = () => {
+      selectionPointerDownInside = false;
+    };
+
+    panel.addEventListener('pointerdown', onPanelPointerDown);
+    panel.addEventListener('mousedown', onPanelPointerDown);
+    document.addEventListener('pointerup', onDocumentPointerUp);
+    document.addEventListener('mouseup', onDocumentPointerUp);
+    document.addEventListener('selectionchange', syncSelectionPopover);
+
+    return () => {
+      selectionPointerDownInside = false;
+      suppressNextSelectionInsideClick = false;
+      panel.removeEventListener('pointerdown', onPanelPointerDown);
+      panel.removeEventListener('mousedown', onPanelPointerDown);
+      document.removeEventListener('pointerup', onDocumentPointerUp);
+      document.removeEventListener('mouseup', onDocumentPointerUp);
+      document.removeEventListener('selectionchange', syncSelectionPopover);
+    };
+  });
+
+  $effect(() => {
+    const active = selectionPopover;
+    if (!active || typeof document === 'undefined') return;
+
+    const onDocumentClick = (event: MouseEvent) => {
+      if (!selectionPopover) return;
+      const target = resolveClickTargetElement(event.target);
+      if (!target) return;
+      if (selectionPopoverEl?.contains(target)) return;
+      if (
+        suppressNextSelectionInsideClick &&
+        articleContentEl?.contains(target)
+      ) {
+        suppressNextSelectionInsideClick = false;
+        return;
+      }
+      closeSelectionPopover();
+    };
+
+    const onDocumentKeydown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      event.preventDefault();
+      closeSelectionPopover({ clearSelection: true });
+    };
+
+    const onWindowResize = () => {
+      updateSelectionPopoverPosition();
     };
 
     document.addEventListener('click', onDocumentClick);
@@ -8456,6 +8751,84 @@
           </svg>
         </button>
       </div>
+    </div>
+  {/if}
+
+  {#if isReaderMode && selectionPopover && !lightboxOpen}
+    <div
+      bind:this={selectionPopoverEl}
+      class="reader-selection-popover"
+      class:reader-selection-popover-docked={selectionPopoverMode === 'docked'}
+      data-selection-popover
+      data-selection-placement={selectionPopoverPlacement}
+      data-no-reader-swipe
+      data-tts-ignore
+      role="toolbar"
+      aria-label="Selection actions"
+      style={selectionPopoverStyle}
+      in:fly={{
+        y: selectionPopoverPlacement === 'above' ? 6 : -6,
+        duration: 140,
+      }}
+      out:fade={{ duration: 100 }}
+    >
+      <button
+        type="button"
+        class="reader-selection-popover-btn"
+        data-selection-copy-quote
+        onpointerdown={(event) => event.preventDefault()}
+        onmousedown={(event) => event.preventDefault()}
+        onclick={() => void copySelectedQuote()}
+      >
+        <svg
+          xmlns="http://www.w3.org/2000/svg"
+          width="14"
+          height="14"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <path
+            d="M3 21c3 0 7-1 7-8V5c0-1.25-.756-2.017-2-2H4c-1.25 0-2 .75-2 1.972V11c0 1.25.75 2 2 2 1 0 1 0 1 1v1c0 1-1 2-2 2s-1 .008-1 1.031V20c0 1 0 1 1 1z"
+          />
+          <path
+            d="M15 21c3 0 7-1 7-8V5c0-1.25-.757-2.017-2-2h-4c-1.25 0-2 .75-2 1.972V11c0 1.25.75 2 2 2h.75c0 2.25.25 4-2.75 4v3c0 1 0 1 1 1z"
+          />
+        </svg>
+        <span>Copy quote</span>
+      </button>
+      {#if selectionPopover.canListen}
+        <button
+          type="button"
+          class="reader-selection-popover-btn reader-selection-popover-btn-primary"
+          data-selection-listen
+          onpointerdown={(event) => event.preventDefault()}
+          onmousedown={(event) => event.preventDefault()}
+          onclick={listenFromSelectedPassage}
+        >
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            width="14"
+            height="14"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+            <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+            <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
+          </svg>
+          <span>Listen from here</span>
+        </button>
+      {/if}
     </div>
   {/if}
 
