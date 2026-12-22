@@ -792,7 +792,7 @@
           hideOnOpen,
           ...(idx === 0
             ? { articleSnapshot: toOfflineArticle(previousArticle) }
-            : {}),
+            : { feedbackArticleIds: [] }),
         });
       }
       const shouldRemove = matchesArticleFilter

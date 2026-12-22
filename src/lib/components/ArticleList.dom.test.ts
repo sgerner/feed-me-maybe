@@ -4293,7 +4293,12 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
           (csrfMocks.fetchWithCsrf.mock.calls[0] as [string, RequestInit])?.[1]
             ?.body ?? '{}',
         ),
-      ) as { articleId: string; articleIds?: string[]; type: string };
+      ) as {
+        articleId: string;
+        articleIds?: string[];
+        feedbackArticleIds?: string[];
+        type: string;
+      };
       expect(openBody.type).toBe('open');
       expect(openBody.articleId).toBe('ext-cluster-lead');
       expect(openBody.articleIds).toEqual([
@@ -4301,6 +4306,7 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
         'ext-cluster-sib-1',
         'ext-cluster-sib-2',
       ]);
+      expect(openBody.feedbackArticleIds).toEqual(['ext-cluster-lead']);
 
       // Unmount and verify offline modal open enqueues per-ID open mutations with suffixed idempotency keys.
       await unmount(mounted);
@@ -4369,6 +4375,7 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
             articleId: string;
             idempotencyKey: string;
             articleSnapshot?: unknown;
+            feedbackArticleIds?: string[];
           },
         ];
         const secondCall = offlineMocks.enqueueOfflineMutation.mock
@@ -4378,15 +4385,18 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
             articleId: string;
             idempotencyKey: string;
             articleSnapshot?: unknown;
+            feedbackArticleIds?: string[];
           },
         ];
         expect(firstCall[1].articleId).toBe('off-cluster-lead');
         expect(firstCall[1].articleSnapshot).toBeDefined();
+        expect(firstCall[1].feedbackArticleIds).toBeUndefined();
         expect(secondCall[1].articleId).toBe('off-cluster-sib-1');
         expect(secondCall[1].idempotencyKey).toBe(
           `${firstCall[1].idempotencyKey}:off-cluster-sib-1`,
         );
         expect(secondCall[1].articleSnapshot).toBeUndefined();
+        expect(secondCall[1].feedbackArticleIds).toEqual([]);
       } finally {
         if (originalOnLine) {
           Object.defineProperty(navigator, 'onLine', originalOnLine);
