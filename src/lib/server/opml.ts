@@ -9,6 +9,7 @@ import { decodeHtmlEntities, decodeXmlBytes } from '#lib/utils/format.ts';
 import { redactSecrets } from './ai/redact.ts';
 import { validateCssSelector } from './archive.ts';
 import { getDb } from './db/index.ts';
+import { excludeSavedPagesFeedSql } from './saved-pages.ts';
 import { isRedditUrl, normalizeRedditUrl } from './sources/reddit.ts';
 import {
   CREDENTIALS_UNREADABLE_SUSPENDED_REASON,
@@ -413,7 +414,7 @@ export function exportOpml(options: OpmlExportOptions = {}): string {
         ? 'active'
         : 'all';
 
-  const whereClauses: string[] = [];
+  const whereClauses: string[] = [excludeSavedPagesFeedSql(undefined, db)];
   const params: string[] = [];
 
   if (effectiveStatus === 'active') {

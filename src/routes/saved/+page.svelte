@@ -1,6 +1,6 @@
 <script lang="ts">
   import { getContext, tick, untrack } from 'svelte';
-  import { goto } from '$app/navigation';
+  import { goto, refreshAll } from '$app/navigation';
   import { page } from '$app/state';
   import { SvelteSet } from 'svelte/reactivity';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
@@ -37,6 +37,7 @@
     DEFAULT_OFFLINE_LIMITS,
     OFFLINE_CACHE_VERSION,
   } from '#lib/offline/types.ts';
+  import { MAX_INITIAL_SUBSCRIBE_URL_LENGTH } from '#lib/share-target.ts';
   import {
     buildSyndicationUrl,
     buildTokensSettingsHref,
@@ -363,6 +364,8 @@
       resetSnapshotState();
       cachedFeedToken = '';
       feedTokenCalloutDismissed = false;
+      saveUrlInput = '';
+      saveUrlFeedback = null;
       clearFeedTokenCalloutDismissed();
     }),
   );
@@ -378,6 +381,91 @@
   let dismissFeedTokenButtonEl = $state<HTMLButtonElement | null>(null);
   let allFilterButtonEl = $state<HTMLButtonElement | null>(null);
   let getFeedUrlLinkEl = $state<HTMLAnchorElement | null>(null);
+  let saveUrlInput = $state('');
+  let saveUrlSubmitting = $state(false);
+  let saveUrlFeedback = $state<{
+    kind: 'success' | 'duplicate' | 'error';
+    message: string;
+    articleId?: string;
+    articleTitle?: string;
+  } | null>(null);
+
+  async function handleSaveUrlSubmit(event: SubmitEvent): Promise<void> {
+    event.preventDefault();
+    if (saveUrlSubmitting) return;
+
+    const trimmed = saveUrlInput.trim();
+    if (!trimmed) {
+      saveUrlFeedback = {
+        kind: 'error',
+        message: 'Enter a web page URL to save.',
+      };
+      return;
+    }
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      saveUrlFeedback = {
+        kind: 'error',
+        message: 'Saving a new URL requires an internet connection.',
+      };
+      return;
+    }
+
+    saveUrlSubmitting = true;
+    saveUrlFeedback = null;
+    try {
+      const response = await fetchWithCsrf('/api/articles/save-url', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: trimmed }),
+      });
+      const payload = (await response.json().catch(() => null)) as {
+        article?: OfflineArticle;
+        alreadyExisted?: boolean;
+        error?: string;
+      } | null;
+
+      if (!response.ok || !payload?.article) {
+        saveUrlFeedback = {
+          kind: 'error',
+          message: payload?.error || 'Could not save this URL.',
+        };
+        return;
+      }
+
+      const savedArticle = payload.article;
+      saveUrlInput = '';
+      saveUrlFeedback = payload.alreadyExisted
+        ? {
+            kind: 'duplicate',
+            message: 'Already in your library — moved to the top of Saved.',
+            articleId: savedArticle.id,
+            articleTitle: savedArticle.title,
+          }
+        : {
+            kind: 'success',
+            message: 'Saved web page.',
+            articleId: savedArticle.id,
+            articleTitle: savedArticle.title,
+          };
+
+      const scope = shellFeedState?.getUserId() || userId;
+      await cacheArticles(scope, [{ ...savedArticle, saved: true }]).catch(
+        () => undefined,
+      );
+      await refreshAll().catch(() => undefined);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent(OFFLINE_ARTICLES_CHANGED_EVENT));
+      }
+    } catch {
+      saveUrlFeedback = {
+        kind: 'error',
+        message: 'Network error while saving this URL.',
+      };
+    } finally {
+      saveUrlSubmitting = false;
+    }
+  }
 
   async function dismissFeedTokenCallout(
     trigger?: HTMLButtonElement | null,
@@ -771,6 +859,61 @@
       </a>
     {/snippet}
   </StreamHeader>
+  <form
+    data-save-url-form
+    onsubmit={(event) => void handleSaveUrlSubmit(event)}
+    class="mb-4 rounded-lg border border-white/10 bg-white/[0.03] px-3.5 py-2.5 backdrop-blur-md"
+  >
+    <div class="flex flex-wrap items-center gap-2">
+      <label class="sr-only" for="save-page-url-input">Save web page URL</label>
+      <input
+        id="save-page-url-input"
+        data-save-url-input
+        type="url"
+        inputmode="url"
+        autocomplete="off"
+        spellcheck="false"
+        maxlength={MAX_INITIAL_SUBSCRIBE_URL_LENGTH}
+        placeholder="Paste a web page URL to save (https://…)"
+        bind:value={saveUrlInput}
+        disabled={saveUrlSubmitting}
+        class="h-9 min-w-[200px] flex-1 rounded-lg border border-white/10 bg-white/[0.04] px-3 text-xs text-surface-100 placeholder:text-surface-400 transition-colors focus:border-primary-400 focus:outline-none disabled:opacity-60"
+      />
+      <button
+        type="submit"
+        data-save-url-submit
+        disabled={saveUrlSubmitting || !saveUrlInput.trim()}
+        class="btn preset-filled-primary-500 h-9 shrink-0 px-3.5 text-xs font-medium disabled:opacity-50"
+      >
+        {saveUrlSubmitting ? 'Saving…' : 'Save URL'}
+      </button>
+    </div>
+    {#if saveUrlFeedback}
+      <div
+        data-save-url-feedback={saveUrlFeedback.kind}
+        role={saveUrlFeedback.kind === 'error' ? 'alert' : 'status'}
+        aria-live="polite"
+        class={`mt-2 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs ${
+          saveUrlFeedback.kind === 'error'
+            ? 'text-error-300'
+            : saveUrlFeedback.kind === 'duplicate'
+              ? 'text-primary-200'
+              : 'text-success-300'
+        }`}
+      >
+        <span>{saveUrlFeedback.message}</span>
+        {#if saveUrlFeedback.articleId}
+          <a
+            href={`/articles/${saveUrlFeedback.articleId}`}
+            data-save-url-open-link
+            class="font-medium underline underline-offset-2 hover:text-white"
+          >
+            Open in reader
+          </a>
+        {/if}
+      </div>
+    {/if}
+  </form>
   <FeedToolbar showQuickJump={false}>
     <div class="feed-sort-tabs" role="group" aria-label="Filter saved articles">
       <button

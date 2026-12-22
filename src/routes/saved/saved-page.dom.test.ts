@@ -815,4 +815,143 @@ describe('/saved +page.svelte feed token notice focus handoff', () => {
       expect(env.document.activeElement).toBe(allFilterBtn);
     });
   });
+
+  it('submits the Save URL form with loading, success, duplicate, error states, caches offline, and calls refreshAll', async () => {
+    mounted = mount(SavedPage, {
+      target: mainEl,
+      props: {
+        data: {
+          articles: [],
+          page: 1,
+          totalPages: 1,
+          totalArticles: 0,
+          initialHasMore: false,
+          nextCursor: null,
+          snapshotAt: 1_727_000_030_000,
+          snapshotRevision: 1,
+          serverStateAt: 1_727_000_030_000,
+          offlineFallback: false,
+        },
+      },
+    });
+    flushSync();
+
+    const form = env.container.querySelector(
+      '[data-save-url-form]',
+    ) as HTMLFormElement;
+    const input = env.container.querySelector(
+      '[data-save-url-input]',
+    ) as HTMLInputElement;
+    const submitBtn = env.container.querySelector(
+      '[data-save-url-submit]',
+    ) as HTMLButtonElement;
+    expect(form).toBeTruthy();
+    expect(input).toBeTruthy();
+    expect(submitBtn.disabled).toBe(true);
+
+    // 1. Success state: caches article offline and triggers refreshAll
+    const savedArticle = makeSavedArticle('saved-web-1', {
+      title: 'Standalone Guide',
+      url: 'https://example.com/guide',
+      content: '<p>Full extracted guide body.</p>',
+      feed_title: 'Saved Pages',
+      feed_url: 'internal://saved-pages',
+    });
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({ article: savedArticle, alreadyExisted: false }),
+        { status: 201, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+
+    input.value = 'https://example.com/guide';
+    input.dispatchEvent(new env.window.Event('input', { bubbles: true }));
+    flushSync();
+    expect(submitBtn.disabled).toBe(false);
+
+    form.dispatchEvent(
+      new env.window.Event('submit', { bubbles: true, cancelable: true }),
+    );
+    flushSync();
+
+    await vi.waitFor(() => {
+      const feedback = env.container.querySelector(
+        '[data-save-url-feedback="success"]',
+      );
+      expect(feedback?.textContent).toContain('Saved web page.');
+      const openLink = env.container.querySelector(
+        '[data-save-url-open-link]',
+      ) as HTMLAnchorElement;
+      expect(openLink?.getAttribute('href')).toBe('/articles/saved-web-1');
+    });
+    expect(input.value).toBe('');
+    expect(navMocks.refreshAll).toHaveBeenCalledTimes(1);
+    expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledWith(
+      '/api/articles/save-url',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ url: 'https://example.com/guide' }),
+      }),
+    );
+    // Article was persisted to offline IndexedDB store.
+    await vi.waitFor(() => {
+      const cached = Array.from(memory.stores.get('articles')?.values() ?? []);
+      expect(
+        cached.some((entry) => (entry as { id?: string }).id === 'saved-web-1'),
+      ).toBe(true);
+    });
+
+    // 2. Duplicate state
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({ article: savedArticle, alreadyExisted: true }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    input.value = 'https://example.com/guide';
+    input.dispatchEvent(new env.window.Event('input', { bubbles: true }));
+    flushSync();
+    form.dispatchEvent(
+      new env.window.Event('submit', { bubbles: true, cancelable: true }),
+    );
+    flushSync();
+
+    await vi.waitFor(() => {
+      const feedback = env.container.querySelector(
+        '[data-save-url-feedback="duplicate"]',
+      );
+      expect(feedback?.textContent).toContain('Already in your library');
+    });
+    expect(navMocks.refreshAll).toHaveBeenCalledTimes(2);
+
+    // 3. Error state preserves input and shows alert
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({ error: 'Private IP addresses are blocked' }),
+        {
+          status: 400,
+          headers: { 'Content-Type': 'application/json' },
+        },
+      ),
+    );
+    input.value = 'http://127.0.0.1/secret';
+    input.dispatchEvent(new env.window.Event('input', { bubbles: true }));
+    flushSync();
+    form.dispatchEvent(
+      new env.window.Event('submit', { bubbles: true, cancelable: true }),
+    );
+    flushSync();
+
+    await vi.waitFor(() => {
+      const feedback = env.container.querySelector(
+        '[data-save-url-feedback="error"]',
+      );
+      expect(feedback?.getAttribute('role')).toBe('alert');
+      expect(feedback?.textContent).toContain(
+        'Private IP addresses are blocked',
+      );
+    });
+    expect(input.value).toBe('http://127.0.0.1/secret');
+    expect(navMocks.refreshAll).toHaveBeenCalledTimes(2);
+  });
 });
