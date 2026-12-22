@@ -631,6 +631,29 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     }
   }
 
+  if (body.auto_mark_read_days !== undefined) {
+    if (body.auto_mark_read_days === null || body.auto_mark_read_days === '') {
+      updates.push('auto_mark_read_days = ?');
+      values.push(null);
+    } else if (
+      typeof body.auto_mark_read_days !== 'number' ||
+      !Number.isInteger(body.auto_mark_read_days) ||
+      body.auto_mark_read_days < 0 ||
+      body.auto_mark_read_days > 365
+    ) {
+      return Response.json(
+        {
+          error: 'auto_mark_read_days must be an integer between 0 and 365',
+          field: 'auto_mark_read_days',
+        },
+        { status: 400 },
+      );
+    } else {
+      updates.push('auto_mark_read_days = ?');
+      values.push(body.auto_mark_read_days);
+    }
+  }
+
   let urlChanged = false;
   let validatedUrlResult: FetchResult | null = null;
   let resolvedUrlCrossedOrigin = false;

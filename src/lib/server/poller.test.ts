@@ -1953,4 +1953,57 @@ describe('poller scheduling and startup reclaim', () => {
       ingestSpy.mockRestore();
     }
   });
+
+  it('invokes expireAgingUnreadArticles on the 24-hour maintenance cadence and continues polling if retention throws', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { pollFeeds, stopPolling } = await import('./poller');
+    const articleState = await import('#lib/server/article-state.ts');
+    const db = getDb();
+    const baseNow = 1_760_000_000_000;
+    const hourMs = 60 * 60 * 1000;
+    const dayMs = 24 * hourMs;
+
+    const expireSpy = vi
+      .spyOn(articleState, 'expireAgingUnreadArticles')
+      .mockImplementationOnce(() => {
+        throw new Error('simulated unread retention failure');
+      });
+
+    try {
+      stopPolling();
+      // First cycle: retention throws, error is logged under poller.unread-retention,
+      // last_history_prune_at is still persisted, and pollFeeds resolves cleanly.
+      const firstResult = await pollFeeds(baseNow);
+      expect(firstResult).toBeDefined();
+      expect(expireSpy).toHaveBeenCalledTimes(1);
+      expect(expireSpy).toHaveBeenLastCalledWith(baseNow);
+
+      const errorRow = db
+        .prepare(
+          "SELECT source, message FROM app_error_logs WHERE source = 'poller.unread-retention' ORDER BY created_at DESC LIMIT 1",
+        )
+        .get() as { source: string; message: string } | undefined;
+      expect(errorRow?.source).toBe('poller.unread-retention');
+      expect(errorRow?.message).toContain('simulated unread retention failure');
+      expect(
+        db
+          .prepare(
+            "SELECT value FROM app_settings WHERE key = 'last_history_prune_at'",
+          )
+          .pluck()
+          .get(),
+      ).toBe(String(baseNow));
+
+      // Within 24 hours: skipped
+      await pollFeeds(baseNow + 2 * hourMs);
+      expect(expireSpy).toHaveBeenCalledTimes(1);
+
+      // At 24 hours: runs again
+      await pollFeeds(baseNow + dayMs);
+      expect(expireSpy).toHaveBeenCalledTimes(2);
+      expect(expireSpy).toHaveBeenLastCalledWith(baseNow + dayMs);
+    } finally {
+      expireSpy.mockRestore();
+    }
+  });
 });

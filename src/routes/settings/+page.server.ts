@@ -7,7 +7,12 @@ import { isArticleSort, isFeedFilter } from '#lib/constants/article-sort.ts';
 import { isJevConfigured, isSubqConfigured } from '#lib/server/ai/jev.ts';
 import { getGlobalFilterRules } from '#lib/server/feed/filter-rules.ts';
 import { getRankingProvider } from '#lib/server/ranking-provider.ts';
-import { getGlobalStreamDefaults } from '#lib/server/settings.ts';
+import {
+  getGlobalAutoMarkReadDays,
+  getGlobalStreamDefaults,
+  MAX_AUTO_MARK_READ_DAYS,
+  MIN_AUTO_MARK_READ_DAYS,
+} from '#lib/server/settings.ts';
 
 export const load: PageServerLoad = async ({ locals }) => {
   if (!locals.sessionId) return {};
@@ -27,12 +32,14 @@ export const load: PageServerLoad = async ({ locals }) => {
     .get() as { value: string } | undefined;
   const streamDefaults = getGlobalStreamDefaults(db);
   const globalFilterRules = getGlobalFilterRules(db);
+  const autoMarkReadDays = getGlobalAutoMarkReadDays(db);
 
   return {
     pollInterval: parseInt(pollInterval?.value || '15', 10),
     articleOpenMode: openMode?.value || 'app',
     hideOnOpen: hideOnOpen?.value === 'true',
     markReadOnScroll: markReadOnScroll?.value === 'true',
+    autoMarkReadDays,
     defaultArticleSort: streamDefaults.defaultArticleSort,
     defaultFeedFilter: streamDefaults.defaultFeedFilter,
     globalBlockRules: globalFilterRules.blockRules,
@@ -83,6 +90,7 @@ export const actions: Actions = {
     const markReadOnScroll = data.get('markReadOnScroll') === 'on';
     const defaultArticleSort = data.get('defaultArticleSort');
     const defaultFeedFilter = data.get('defaultFeedFilter');
+    const rawAutoMarkReadDays = data.get('autoMarkReadDays');
 
     if (!openMode || !isArticleOpenMode(openMode)) {
       return fail(400, {
@@ -116,6 +124,33 @@ export const actions: Actions = {
       });
     }
 
+    let autoMarkReadDays: number | null = null;
+    if (rawAutoMarkReadDays !== null) {
+      if (
+        typeof rawAutoMarkReadDays !== 'string' ||
+        !/^\d+$/.test(rawAutoMarkReadDays.trim())
+      ) {
+        return fail(400, {
+          action: 'updateArticleSettings',
+          field: 'autoMarkReadDays',
+          error: 'Enter a whole number from 0 to 365 days (0 to disable).',
+        });
+      }
+      const parsedDays = Number(rawAutoMarkReadDays.trim());
+      if (
+        !Number.isInteger(parsedDays) ||
+        parsedDays < MIN_AUTO_MARK_READ_DAYS ||
+        parsedDays > MAX_AUTO_MARK_READ_DAYS
+      ) {
+        return fail(400, {
+          action: 'updateArticleSettings',
+          field: 'autoMarkReadDays',
+          error: 'Enter a whole number from 0 to 365 days (0 to disable).',
+        });
+      }
+      autoMarkReadDays = parsedDays;
+    }
+
     const db = getDb();
     const now = Date.now();
     const upsertSetting = db.prepare(
@@ -134,6 +169,9 @@ export const actions: Actions = {
       }
       if (typeof defaultFeedFilter === 'string') {
         upsertSetting.run('default_feed_filter', defaultFeedFilter, now);
+      }
+      if (autoMarkReadDays !== null) {
+        upsertSetting.run('auto_mark_read_days', String(autoMarkReadDays), now);
       }
     }).immediate();
 

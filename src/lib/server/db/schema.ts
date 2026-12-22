@@ -86,6 +86,7 @@ export const feeds = sqliteTable('feeds', {
   lastModifiedHeader: text('last_modified_header'),
   pollIntervalMins: integer('poll_interval_mins').default(15),
   openMode: text('open_mode'), // null = use global, 'app', 'iframe', 'tab'
+  autoMarkReadDays: integer('auto_mark_read_days'), // null = use global, 0 = never, 1..365 = days
   sourceType: text('source_type').default('rss'),
   sourceMetadata: text('source_metadata').default('{}'),
   language: text('language'),

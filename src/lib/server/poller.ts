@@ -17,6 +17,7 @@ import {
   getGlobalPollIntervalMins,
   recoverFeedsWithRestoredCredentials,
 } from '#lib/server/feed-management.ts';
+import { expireAgingUnreadArticles } from '#lib/server/article-state.ts';
 import {
   pruneOperationalHistory,
   recordAppError,
@@ -209,6 +210,11 @@ async function runPollCycle(
       writeLastHistoryPruneAt(now);
     } catch (error) {
       recordAppError({ source: 'poller.history-retention', error });
+    }
+    try {
+      expireAgingUnreadArticles(now);
+    } catch (error) {
+      recordAppError({ source: 'poller.unread-retention', error });
     }
   }
   const globalIntervalMins = getGlobalPollIntervalMins();

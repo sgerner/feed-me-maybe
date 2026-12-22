@@ -113,6 +113,7 @@
     last_error?: string | null;
     open_mode?: string | null;
     poll_interval_mins?: number | null;
+    auto_mark_read_days?: number | null;
     hide_globally?: boolean | number | null;
     use_proxy?: boolean | number | null;
     fetch_full_text?: boolean | number | null;
@@ -185,6 +186,7 @@
       } | null;
       fetchLogs?: FeedFetchLogItem[];
       feedId: string;
+      globalAutoMarkReadDays?: number;
       page: number;
       totalPages: number;
       totalArticles?: number;
@@ -222,6 +224,7 @@
     hideGlobally: boolean;
     openMode: string;
     pollInterval: string;
+    autoMarkReadDays: string;
     useProxy: boolean;
     fetchFullText: boolean;
     cssSelector: string;
@@ -246,6 +249,10 @@
         sourceFeed?.poll_interval_mins == null
           ? ''
           : String(sourceFeed.poll_interval_mins),
+      autoMarkReadDays:
+        sourceFeed?.auto_mark_read_days == null
+          ? ''
+          : String(sourceFeed.auto_mark_read_days),
       useProxy: Boolean(sourceFeed?.use_proxy),
       fetchFullText: Boolean(sourceFeed?.fetch_full_text),
       cssSelector: String(sourceFeed?.css_selector ?? ''),
@@ -372,6 +379,7 @@
   type SaveSettingsField =
     | 'url'
     | 'poll_interval_mins'
+    | 'auto_mark_read_days'
     | 'css_selector'
     | 'auth_username'
     | 'auth_password'
@@ -394,6 +402,10 @@
   let pollInterval = $state<string | number | null>(
     initialBaseline.pollInterval,
   );
+  let autoMarkReadDays = $state<string | number | null>(
+    initialBaseline.autoMarkReadDays,
+  );
+  const globalAutoMarkReadDays = $derived(pageData.globalAutoMarkReadDays ?? 0);
   let useProxy = $state(initialBaseline.useProxy);
   let fetchFullText = $state(initialBaseline.fetchFullText);
   let cssSelector = $state(initialBaseline.cssSelector);
@@ -504,6 +516,9 @@
   const pollIntervalDirty = $derived(
     String(pollInterval ?? '').trim() !== baseline.pollInterval.trim(),
   );
+  const autoMarkReadDaysDirty = $derived(
+    String(autoMarkReadDays ?? '').trim() !== baseline.autoMarkReadDays.trim(),
+  );
   const enabledDirty = $derived(enabled !== baseline.enabled);
   const hideGloballyDirty = $derived(hideGlobally !== baseline.hideGlobally);
   const useProxyDirty = $derived(useProxy !== baseline.useProxy);
@@ -539,6 +554,7 @@
       categoryDirty,
       openModeDirty,
       pollIntervalDirty,
+      autoMarkReadDaysDirty,
       enabledDirty,
       hideGloballyDirty,
       useProxyDirty,
@@ -835,6 +851,7 @@
     if (
       explicitField === 'url' ||
       explicitField === 'poll_interval_mins' ||
+      explicitField === 'auto_mark_read_days' ||
       explicitField === 'css_selector' ||
       explicitField === 'auth_username' ||
       explicitField === 'auth_password' ||
@@ -858,6 +875,13 @@
     }
     if (lower.includes('css') || lower.includes('selector')) {
       return 'css_selector';
+    }
+    if (
+      lower.includes('auto_mark_read_days') ||
+      lower.includes('auto-mark-read') ||
+      lower.includes('auto mark read')
+    ) {
+      return 'auto_mark_read_days';
     }
     if (lower.includes('poll') || lower.includes('interval')) {
       return 'poll_interval_mins';
@@ -1207,6 +1231,7 @@
       hideGlobally = nextBaseline.hideGlobally;
       openMode = nextBaseline.openMode;
       pollInterval = nextBaseline.pollInterval;
+      autoMarkReadDays = nextBaseline.autoMarkReadDays;
       useProxy = nextBaseline.useProxy;
       fetchFullText = nextBaseline.fetchFullText;
       cssSelector = nextBaseline.cssSelector;
@@ -1234,6 +1259,9 @@
         if (!hideGloballyDirty) hideGlobally = nextBaseline.hideGlobally;
         if (!openModeDirty) openMode = nextBaseline.openMode;
         if (!pollIntervalDirty) pollInterval = nextBaseline.pollInterval;
+        if (!autoMarkReadDaysDirty) {
+          autoMarkReadDays = nextBaseline.autoMarkReadDays;
+        }
         if (!useProxyDirty) useProxy = nextBaseline.useProxy;
         if (!fetchFullTextDirty) fetchFullText = nextBaseline.fetchFullText;
         if (!cssSelectorDirty) cssSelector = nextBaseline.cssSelector;
@@ -1358,6 +1386,7 @@
     hideGlobally = nextBaseline.hideGlobally;
     openMode = nextBaseline.openMode;
     pollInterval = nextBaseline.pollInterval;
+    autoMarkReadDays = nextBaseline.autoMarkReadDays;
     useProxy = nextBaseline.useProxy;
     fetchFullText = nextBaseline.fetchFullText;
     cssSelector = nextBaseline.cssSelector;
@@ -1810,6 +1839,10 @@
         feed.poll_interval_mins == null
           ? null
           : Number(feed.poll_interval_mins);
+      const existingAutoMarkReadDays =
+        feed.auto_mark_read_days == null
+          ? null
+          : Number(feed.auto_mark_read_days);
       const existingUseProxy = Boolean(feed.use_proxy);
       const existingFetchFullText = Boolean(feed.fetch_full_text);
       const existingCssSelector = String(feed.css_selector ?? '').trim();
@@ -1836,6 +1869,25 @@
         nextPollInterval = parsedInterval;
       }
 
+      let nextAutoMarkReadDays: number | null = null;
+      const trimmedAutoMarkReadDays = String(autoMarkReadDays ?? '').trim();
+      if (trimmedAutoMarkReadDays !== '') {
+        const parsedDays = /^\d+$/.test(trimmedAutoMarkReadDays)
+          ? Number(trimmedAutoMarkReadDays)
+          : NaN;
+        if (
+          !Number.isInteger(parsedDays) ||
+          parsedDays < 0 ||
+          parsedDays > 365
+        ) {
+          saveErrorField = 'auto_mark_read_days';
+          throw new Error(
+            'Auto-mark-read days must be a whole number from 0 to 365 (0 for Never).',
+          );
+        }
+        nextAutoMarkReadDays = parsedDays;
+      }
+
       const payload: Record<string, unknown> = {};
       if (submittingCandidate || targetUrl !== existingUrl) {
         payload.url = targetUrl;
@@ -1857,6 +1909,9 @@
       }
       if (nextPollInterval !== existingPollInterval) {
         payload.poll_interval_mins = nextPollInterval;
+      }
+      if (nextAutoMarkReadDays !== existingAutoMarkReadDays) {
+        payload.auto_mark_read_days = nextAutoMarkReadDays;
       }
       if (useProxy !== existingUseProxy) {
         payload.use_proxy = useProxy;
@@ -3633,6 +3688,47 @@
               ? 'feed-settings-error'
               : undefined}
           />
+        </label>
+        <label class="label">
+          <span class="mb-1 block text-sm font-medium">
+            Auto-Mark Read Override (days){@render dirtyBadge(
+              autoMarkReadDaysDirty,
+            )}
+          </span>
+          <input
+            id="feed-auto-mark-read-days"
+            class="input glass-input"
+            type="number"
+            min="0"
+            max="365"
+            step="1"
+            bind:value={autoMarkReadDays}
+            oninput={() => {
+              if (saveErrorField === 'auto_mark_read_days') {
+                saveError = '';
+                saveErrorField = null;
+              }
+            }}
+            placeholder={globalAutoMarkReadDays > 0
+              ? `Use global default (${globalAutoMarkReadDays}d)`
+              : 'Use global default (Off)'}
+            readonly={saving}
+            aria-disabled={saving ? 'true' : undefined}
+            aria-invalid={saveErrorField === 'auto_mark_read_days'
+              ? 'true'
+              : undefined}
+            aria-describedby={saveErrorField === 'auto_mark_read_days' &&
+            saveError &&
+            !showPreviewDrawer
+              ? 'feed-auto-mark-read-days-help feed-settings-error'
+              : 'feed-auto-mark-read-days-help'}
+          />
+          <span
+            id="feed-auto-mark-read-days-help"
+            class="mt-1 block text-xs text-surface-300"
+          >
+            Leave blank for global default, or enter 0 for Never (1–365 days).
+          </span>
         </label>
         <label class="flex items-center gap-3 pt-5">
           <input
