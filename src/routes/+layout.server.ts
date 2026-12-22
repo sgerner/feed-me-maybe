@@ -31,7 +31,7 @@ export const load: LayoutServerLoad = async ({ locals, depends, url }) => {
     db
       .prepare(
         `
-      SELECT f.id, f.url, f.title, f.icon_url, f.category, f.enabled,
+      SELECT f.id, f.url, f.site_url, f.title, f.icon_url, f.category, f.enabled,
              f.poll_suspended_reason, f.last_http_status, f.redirected_from_url,
              f.error_count, f.last_fetch_status, f.last_fetch_at, f.last_error,
              COALESCE(SUM(CASE WHEN a.cleared_at IS NULL AND a.read = 0 AND a.hidden = 0 AND COALESCE(a.rejected, 0) = 0 AND a.thumbs_down = 0 THEN 1 ELSE 0 END), 0) AS unread_count,
@@ -46,6 +46,7 @@ export const load: LayoutServerLoad = async ({ locals, depends, url }) => {
       .all() as Array<{
       id: string;
       url: string;
+      site_url?: string | null;
       title: string;
       icon_url: string | null;
       category: string | null;
