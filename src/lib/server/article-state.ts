@@ -1916,7 +1916,11 @@ export function applyArticleState(
               (!change.before.read && !change.before.hidden)) &&
             !change.before.rejected &&
             !change.before.thumbsDown;
+          const feedbackAllowed =
+            scopedFeedbackArticleIds === null ||
+            scopedFeedbackArticleIds.has(change.articleId);
           if (
+            feedbackAllowed &&
             eligibleForOpenSignal &&
             !alreadyOpenedIds.has(change.articleId)
           ) {

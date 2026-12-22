@@ -155,6 +155,9 @@ export {
 export type PublisherArticleResult = {
   title: string;
   content: string;
+  author?: string;
+  summary?: string;
+  finalUrl?: string;
   imageUrl?: string;
   selectorMatched?: boolean;
   removedSelectorMatched?: boolean;
@@ -2431,15 +2434,30 @@ function extractFromDocumentWithReadability(
   document: ParsedDocument,
   pageUrl: string,
   originalUrl?: string,
-): { title: string; content: string } | null {
+): {
+  title: string;
+  content: string;
+  author?: string;
+  summary?: string;
+} | null {
   try {
     prepareDocumentMediaForExtraction(document);
     const reader = new Readability(document);
     const article = reader.parse();
     if (!article || !article.content) return null;
+    const author =
+      typeof article.byline === 'string' && article.byline.trim()
+        ? article.byline.trim()
+        : undefined;
+    const summary =
+      typeof article.excerpt === 'string' && article.excerpt.trim()
+        ? article.excerpt.trim()
+        : undefined;
     return {
       title: article.title || '',
       content: normalizeContent(article.content, pageUrl, originalUrl),
+      ...(author ? { author } : {}),
+      ...(summary ? { summary } : {}),
     };
   } catch {
     return null;
@@ -2699,6 +2717,7 @@ export async function fetchPublisherArticle(
   if (selectorParsed) {
     return {
       ...selectorParsed,
+      finalUrl: page.url,
       imageUrl,
       selectorMatched: true,
       ...(removedMatches > 0 ? { removedSelectorMatched: true } : {}),
@@ -2730,6 +2749,7 @@ export async function fetchPublisherArticle(
 
   return {
     ...readabilityParsed,
+    finalUrl: page.url,
     imageUrl,
     selectorMatched: false,
     ...(removedMatches > 0 ? { removedSelectorMatched: true } : {}),

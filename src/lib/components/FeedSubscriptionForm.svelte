@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, tick, untrack } from 'svelte';
+  import { onDestroy, onMount, tick, untrack } from 'svelte';
   import { ARTICLE_OPEN_MODES } from '#lib/constants/article-open-modes.ts';
   import { redirectToLoginOnUnauthorized } from '#lib/client/auth.ts';
   import {
@@ -68,6 +68,7 @@
     allowAddAnother = false,
     initialPreviewCandidates = [],
     initialPreviewUrl = '',
+    autoPreview = false,
     initialBlogrollUrl = '',
     userScope = 'admin',
     disabled = false,
@@ -88,6 +89,7 @@
     allowAddAnother?: boolean;
     initialPreviewCandidates?: FeedPreviewCandidate[];
     initialPreviewUrl?: string;
+    autoPreview?: boolean;
     initialBlogrollUrl?: string;
     userScope?: string;
     disabled?: boolean;
@@ -194,6 +196,18 @@
 
   let unmounted = false;
   let activePreviewController: AbortController | null = null;
+
+  onMount(() => {
+    const trimmedSeededUrl = seededUrl.trim();
+    if (
+      autoPreview &&
+      trimmedSeededUrl.length > 0 &&
+      seededCandidates.length === 0 &&
+      !disabled
+    ) {
+      void requestFeedPreview(trimmedSeededUrl);
+    }
+  });
 
   onDestroy(() => {
     unmounted = true;

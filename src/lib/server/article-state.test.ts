@@ -6945,4 +6945,346 @@ describe('article state foundation', () => {
     expect(resC.affectedArticleIds).toEqual([]);
     expect(resC.serverRevision).toBe(revBeforeC);
   });
+
+  it('honors feedbackArticleIds for clustered online, offline replay, empty-feedback, and repeat open actions', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState } = await import('./article-state');
+    const { getRankingFeedbackRevision } = await import('./ranking-freshness');
+    const db = getDb();
+    const now = Date.now();
+
+    const insertFeed = db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES (?, ?, ?, 1, ?, ?)`,
+    );
+    const insertArticle = db.prepare(
+      `INSERT INTO articles (
+         id, feed_id, guid, url, title, content, summary, categories,
+         published_at, fetched_at, heuristic_score, jev_score, combined_score,
+         read, saved, hidden, thumbs_up, thumbs_down, rejected, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, '', '', '[]', ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, 0, ?, ?)`,
+    );
+    const insertAiMeta = db.prepare(
+      `INSERT INTO article_ai_metadata (
+         id, article_id, summary, topics, entities, analysis_status, processed_at, created_at
+       ) VALUES (?, ?, '', ?, ?, 'ready', ?, ?)`,
+    );
+
+    const clusterSpec = [
+      {
+        id: 'open-c1',
+        feedId: 'open-f1',
+        topics: ['Quantum Chips', 'Primary Only Topic'],
+        entities: ['Qubit Labs', 'Primary Only Entity'],
+      },
+      {
+        id: 'open-c2',
+        feedId: 'open-f2',
+        topics: ['Quantum Chips', 'Sib2 Only Topic'],
+        entities: ['Qubit Labs', 'Sib2 Only Entity'],
+      },
+      {
+        id: 'open-c3',
+        feedId: 'open-f3',
+        topics: ['Quantum Chips', 'Sib3 Only Topic'],
+        entities: ['Qubit Labs', 'Sib3 Only Entity'],
+      },
+      {
+        id: 'open-c4',
+        feedId: 'open-f4',
+        topics: ['Quantum Chips', 'Sib4 Only Topic'],
+        entities: ['Qubit Labs', 'Sib4 Only Entity'],
+      },
+    ];
+
+    for (const item of clusterSpec) {
+      insertFeed.run(
+        item.feedId,
+        `https://${item.feedId}.example/rss`,
+        `Feed ${item.feedId}`,
+        now,
+        now,
+      );
+      insertArticle.run(
+        item.id,
+        item.feedId,
+        `guid-${item.id}`,
+        `https://${item.feedId}.example/story`,
+        `Story ${item.id}`,
+        now,
+        now,
+        0,
+        0.75,
+        0.72,
+        now,
+        now,
+      );
+      insertAiMeta.run(
+        `meta-${item.id}`,
+        item.id,
+        JSON.stringify(item.topics),
+        JSON.stringify(item.entities),
+        now,
+        now,
+      );
+    }
+
+    // Unread article matching only sibling 2's unique topic/entity
+    insertArticle.run(
+      'unread-sib2-match',
+      'open-f2',
+      'guid-unread-sib2-match',
+      'https://open-f2.example/sib2-match',
+      'Sibling 2 Match',
+      now,
+      now,
+      50,
+      0.81,
+      0.79,
+      now,
+      now,
+    );
+    insertAiMeta.run(
+      'meta-unread-sib2-match',
+      'unread-sib2-match',
+      JSON.stringify(['Sib2 Only Topic']),
+      JSON.stringify(['Sib2 Only Entity']),
+      now,
+      now,
+    );
+
+    const clusterIds = clusterSpec.map((item) => item.id);
+    const revBeforeOnline = getRankingFeedbackRevision();
+
+    // 1. Online clustered open with feedbackArticleIds: ['open-c1'] and hideOnOpen: true
+    const onlineOp = applyArticleState({
+      articleIds: clusterIds,
+      action: 'open',
+      feedbackArticleIds: ['open-c1'],
+      hideOnOpen: true,
+    });
+
+    expect(getRankingFeedbackRevision()).toBe(revBeforeOnline + 1);
+
+    // All 4 cluster articles transition to read and hidden, and siblings still get heuristic updates
+    const clusterRows = db
+      .prepare(
+        `SELECT id, read, hidden, heuristic_score FROM articles
+         WHERE id IN ('open-c1', 'open-c2', 'open-c3', 'open-c4')
+         ORDER BY id ASC`,
+      )
+      .all() as Array<{
+      id: string;
+      read: number;
+      hidden: number;
+      heuristic_score: number;
+    }>;
+    expect(
+      clusterRows.map(({ id, read, hidden }) => ({ id, read, hidden })),
+    ).toEqual(clusterIds.map((id) => ({ id, read: 1, hidden: 1 })));
+    for (const row of clusterRows) {
+      expect(row.heuristic_score).toBeGreaterThan(0);
+    }
+
+    // Exactly 1 `open` interaction row (for open-c1), and auto-hide rows for all 4 siblings
+    const openInteractions = db
+      .prepare(
+        `SELECT article_id FROM user_interactions
+         WHERE json_extract(metadata, '$.operation_id') = ?
+           AND interaction_type = 'open'`,
+      )
+      .all(onlineOp.operationId) as Array<{ article_id: string }>;
+    expect(openInteractions).toEqual([{ article_id: 'open-c1' }]);
+
+    const autoHideInteractions = db
+      .prepare(
+        `SELECT article_id,
+                json_extract(metadata, '$.auto') AS auto_flag,
+                json_extract(metadata, '$.reason') AS reason
+         FROM user_interactions
+         WHERE json_extract(metadata, '$.operation_id') = ?
+           AND interaction_type = 'hide'
+         ORDER BY article_id ASC`,
+      )
+      .all(onlineOp.operationId) as Array<{
+      article_id: string;
+      auto_flag: number;
+      reason: string;
+    }>;
+    expect(autoHideInteractions).toEqual(
+      clusterIds.map((id) => ({
+        article_id: id,
+        auto_flag: 1,
+        reason: 'hide_on_open',
+      })),
+    );
+
+    // Shared topic & entity receive 1x open positiveDelta (0.03 * 1.5 = 0.045, 0.03 * 1.2 = 0.036)
+    const sharedTopicPref = db
+      .prepare(
+        `SELECT evidence_count, raw_mass FROM user_preference_memory
+         WHERE label = 'topic:quantum_chips'`,
+      )
+      .get() as { evidence_count: number; raw_mass: number };
+    expect(sharedTopicPref.evidence_count).toBe(1);
+    expect(sharedTopicPref.raw_mass).toBeCloseTo(0.045, 5);
+
+    const sharedEntityPref = db
+      .prepare(
+        `SELECT evidence_count, raw_mass FROM user_preference_memory
+         WHERE label = 'entity:qubit_labs'`,
+      )
+      .get() as { evidence_count: number; raw_mass: number };
+    expect(sharedEntityPref.evidence_count).toBe(1);
+    expect(sharedEntityPref.raw_mass).toBeCloseTo(0.036, 5);
+
+    const siblingOnlyPrefs = db
+      .prepare(
+        `SELECT label FROM user_preference_memory
+         WHERE label IN (
+           'topic:sib2_only_topic', 'entity:sib2_only_entity',
+           'topic:sib3_only_topic', 'entity:sib3_only_entity',
+           'topic:sib4_only_topic', 'entity:sib4_only_entity'
+         )`,
+      )
+      .all();
+    expect(siblingOnlyPrefs).toEqual([]);
+
+    // Unrelated sibling-only match keeps its jev_score / combined_score and has 0 queued jobs
+    const sib2Match = db
+      .prepare('SELECT jev_score, combined_score FROM articles WHERE id = ?')
+      .get('unread-sib2-match') as {
+      jev_score: number | null;
+      combined_score: number | null;
+    };
+    expect(sib2Match).toEqual({ jev_score: 0.81, combined_score: 0.79 });
+    const sib2RefreshJobs = db
+      .prepare(
+        'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
+      )
+      .all('unread-sib2-match');
+    expect(sib2RefreshJobs).toEqual([]);
+    const sib2JevJobs = db
+      .prepare(
+        `SELECT id FROM jobs
+         WHERE type = 'jev_process' AND payload LIKE '%unread-sib2-match%'`,
+      )
+      .all();
+    expect(sib2JevJobs).toEqual([]);
+
+    // 2. Re-opening an already-read clustered article stays on repeatChangedIds with 0 new opens or rev bumps
+    const revBeforeRepeat = getRankingFeedbackRevision();
+    const repeatOp = applyArticleState({
+      articleIds: clusterIds,
+      action: 'open',
+      feedbackArticleIds: ['open-c1'],
+      hideOnOpen: false,
+    });
+    expect(getRankingFeedbackRevision()).toBe(revBeforeRepeat);
+    expect(
+      db
+        .prepare(
+          `SELECT article_id FROM user_interactions
+           WHERE json_extract(metadata, '$.operation_id') = ?
+             AND interaction_type = 'open'`,
+        )
+        .all(repeatOp.operationId),
+    ).toEqual([]);
+
+    // 3. Single unread sibling with feedbackArticleIds: [] marks read, updates heuristic score, 0 open rows, 0 rev bumps
+    insertArticle.run(
+      'empty-fb-sib',
+      'open-f2',
+      'guid-empty-fb-sib',
+      'https://open-f2.example/empty-fb-sib',
+      'Empty Feedback Sibling',
+      now,
+      now,
+      0,
+      0.77,
+      0.74,
+      now,
+      now,
+    );
+    const revBeforeEmpty = getRankingFeedbackRevision();
+    const emptyFbOp = applyArticleState({
+      articleIds: ['empty-fb-sib'],
+      action: 'open',
+      feedbackArticleIds: [],
+    });
+    expect(getRankingFeedbackRevision()).toBe(revBeforeEmpty);
+    const emptyFbRow = db
+      .prepare(
+        'SELECT read, heuristic_score, jev_score FROM articles WHERE id = ?',
+      )
+      .get('empty-fb-sib') as {
+      read: number;
+      heuristic_score: number;
+      jev_score: number;
+    };
+    expect(emptyFbRow.read).toBe(1);
+    expect(emptyFbRow.heuristic_score).toBeGreaterThan(0);
+    expect(emptyFbRow.jev_score).toBe(0.77);
+    expect(
+      db
+        .prepare(
+          `SELECT article_id FROM user_interactions
+           WHERE json_extract(metadata, '$.operation_id') = ?
+             AND interaction_type = 'open'`,
+        )
+        .all(emptyFbOp.operationId),
+    ).toEqual([]);
+
+    // 4. Offline replay of 4 queued open mutations (primary omits feedbackArticleIds, siblings pass []) bumps revision once
+    const offlineIds = ['off-c1', 'off-c2', 'off-c3', 'off-c4'];
+    for (let i = 0; i < offlineIds.length; i += 1) {
+      const id = offlineIds[i];
+      const feedId = `open-f${i + 1}`;
+      insertArticle.run(
+        id,
+        feedId,
+        `guid-${id}`,
+        `https://${feedId}.example/${id}`,
+        `Offline Story ${i + 1}`,
+        now,
+        now,
+        0,
+        0.7,
+        0.68,
+        now,
+        now,
+      );
+    }
+    const revBeforeReplay = getRankingFeedbackRevision();
+    applyArticleState({
+      articleIds: ['off-c1'],
+      action: 'open',
+      idempotencyKey: 'offline:off-cluster-key',
+    });
+    for (const sibId of offlineIds.slice(1)) {
+      applyArticleState({
+        articleIds: [sibId],
+        action: 'open',
+        feedbackArticleIds: [],
+        idempotencyKey: `offline:off-cluster-key:${sibId}`,
+      });
+    }
+    expect(getRankingFeedbackRevision()).toBe(revBeforeReplay + 1);
+    const replayedReads = db
+      .prepare(
+        `SELECT id, read FROM articles
+         WHERE id IN ('off-c1', 'off-c2', 'off-c3', 'off-c4')
+         ORDER BY id ASC`,
+      )
+      .all();
+    expect(replayedReads).toEqual(offlineIds.map((id) => ({ id, read: 1 })));
+    const replayedOpens = db
+      .prepare(
+        `SELECT article_id FROM user_interactions
+         WHERE article_id IN ('off-c1', 'off-c2', 'off-c3', 'off-c4')
+           AND interaction_type = 'open'`,
+      )
+      .all();
+    expect(replayedOpens).toEqual([{ article_id: 'off-c1' }]);
+  });
 });

@@ -3979,6 +3979,125 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
     }
   });
 
+  it('auto-previews on mount only when openAddFeed opts in via { autoPreview: true } and resets after modal close', async () => {
+    const originalEventSource = globalThis.EventSource;
+    globalThis.EventSource = class {
+      addEventListener() {}
+      close() {}
+    } as unknown as typeof EventSource;
+
+    csrfMocks.fetchWithCsrf.mockImplementation(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/feeds/preview' && init?.method === 'POST') {
+          return Response.json({
+            candidates: [
+              {
+                url: 'https://indie.example/feed.xml',
+                title: 'Indie Example',
+                siteUrl: 'https://indie.example/',
+                format: 'rss',
+                alreadySubscribed: false,
+              },
+            ],
+            siteUrl: 'https://indie.example/posts/intro',
+          });
+        }
+        return Response.json({ ok: true });
+      },
+    );
+
+    try {
+      let openAddFeed:
+        | ((initialUrl?: string, options?: { autoPreview?: boolean }) => void)
+        | undefined;
+      const children = createRawSnippet(() => ({
+        render: () =>
+          '<button id="page-trigger" type="button">Trigger</button>',
+        setup: () => {
+          openAddFeed =
+            getContext<
+              (initialUrl?: string, options?: { autoPreview?: boolean }) => void
+            >('openAddFeed');
+        },
+      }));
+
+      mounted = mount(Layout, {
+        target: env.container,
+        props: {
+          children,
+          data: {
+            sessionId: 'sess-1',
+            userId: 'admin',
+            feeds: [],
+            pinnedSearches: [],
+            totalFeeds: 0,
+            pausedFeeds: 0,
+            feedCategories: ['Tech'],
+            globalSettings: {
+              articleOpenMode: 'app',
+              hideOnOpen: false,
+            },
+          },
+        },
+      });
+      flushSync();
+
+      openAddFeed!('https://indie.example/posts/intro', { autoPreview: true });
+      flushSync();
+      await tick();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      flushSync();
+      await tick();
+
+      const previewCalls = csrfMocks.fetchWithCsrf.mock.calls.filter(
+        ([url, init]) =>
+          String(url) === '/api/feeds/preview' && init?.method === 'POST',
+      );
+      expect(previewCalls).toHaveLength(1);
+      expect(
+        JSON.parse(String((previewCalls[0]?.[1] as RequestInit)?.body)),
+      ).toEqual({
+        url: 'https://indie.example/posts/intro',
+      });
+      expect(env.container.textContent).toContain('Indie Example');
+
+      // Close modal and re-open with prefill-only (no autoPreview): must not issue another preview request
+      const dialog = env.container.querySelector(
+        '[role="dialog"]',
+      ) as HTMLDivElement;
+      (
+        dialog.querySelector('button[aria-label="Close"]') as HTMLButtonElement
+      ).click();
+      flushSync();
+      await tick();
+      expect(env.container.querySelector('[role="dialog"]')).toBeNull();
+
+      openAddFeed!('https://other.example/feed.xml');
+      flushSync();
+      await tick();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      flushSync();
+
+      const previewCallsAfterPrefill =
+        csrfMocks.fetchWithCsrf.mock.calls.filter(
+          ([url, init]) =>
+            String(url) === '/api/feeds/preview' && init?.method === 'POST',
+        );
+      expect(previewCallsAfterPrefill).toHaveLength(1);
+      expect(
+        (env.document.getElementById('modal-feed-url') as HTMLInputElement)
+          ?.value,
+      ).toBe('https://other.example/feed.xml');
+    } finally {
+      if (originalEventSource === undefined) {
+        delete (globalThis as unknown as Record<string, unknown>).EventSource;
+      } else {
+        globalThis.EventSource = originalEventSource;
+      }
+    }
+  });
+
   it('displays an offline attached-media notice in cachedReader for enclosure-only audio and video items and rejects unsafe URLs', async () => {
     const originalEventSource = globalThis.EventSource;
     globalThis.EventSource = class {

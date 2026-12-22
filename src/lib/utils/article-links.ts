@@ -10,6 +10,21 @@ export type ArticleLinkRecord = {
   comments_url?: string | null;
 };
 
+export type DiscoverableLinkedSiteArticle = ArticleLinkRecord & {
+  feed_site_url?: string | null;
+  feed_url?: string | null;
+};
+
+export type SubscribedFeedLinkRecord = {
+  url?: string | null;
+  site_url?: string | null;
+};
+
+export type DiscoverableLinkedSite = {
+  url: string;
+  host: string;
+};
+
 function safeHttpHref(value: string | null | undefined): string {
   if (typeof value !== 'string' || !value.trim()) return '';
   try {
@@ -17,6 +32,16 @@ function safeHttpHref(value: string | null | undefined): string {
     if (!['http:', 'https:'].includes(parsed.protocol)) return '';
     if (parsed.username || parsed.password) return '';
     return stripTrackingParamsFromUrl(parsed.href);
+  } catch {
+    return '';
+  }
+}
+
+function normalizeComparableHost(value: string | null | undefined): string {
+  const safe = safeHttpHref(value);
+  if (!safe) return '';
+  try {
+    return new URL(safe).hostname.toLowerCase().replace(/^www\./, '');
   } catch {
     return '';
   }
@@ -62,6 +87,44 @@ export function resolveArticlePrimaryExternalUrl(
 }
 
 export const resolveArticlePublisherUrl = resolveArticlePrimaryExternalUrl;
+
+/**
+ * Resolves a linked external site that can be fed into feed discovery from the
+ * article reader, returning `{ url, host }` only when the linked host differs
+ * from the article's own feed (`feed_site_url` / `feed_url`) and all subscribed
+ * feeds. Preserves the full primary external URL so path-based feeds on shared
+ * hosts still discover properly.
+ */
+export function resolveDiscoverableLinkedSite(
+  article: DiscoverableLinkedSiteArticle,
+  subscribedFeeds?: ReadonlyArray<SubscribedFeedLinkRecord>,
+): DiscoverableLinkedSite | null {
+  const url = resolveArticlePrimaryExternalUrl(article);
+  if (!url) return null;
+
+  const host = normalizeComparableHost(url);
+  if (!host) return null;
+
+  if (
+    normalizeComparableHost(article.feed_site_url) === host ||
+    normalizeComparableHost(article.feed_url) === host
+  ) {
+    return null;
+  }
+
+  if (subscribedFeeds) {
+    for (const feed of subscribedFeeds) {
+      if (
+        normalizeComparableHost(feed.site_url) === host ||
+        normalizeComparableHost(feed.url) === host
+      ) {
+        return null;
+      }
+    }
+  }
+
+  return { url, host };
+}
 
 /**
  * Resolves a distinct discussion thread URL when present (`comments_url`,

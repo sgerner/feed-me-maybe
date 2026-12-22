@@ -15,6 +15,7 @@ import {
 import { buildLoginHref } from '#lib/server/auth/redirect.ts';
 import { startPolling, stopPolling } from '#lib/server/poller.ts';
 import { closeDb, getDb } from '#lib/server/db/index.ts';
+import { excludeSavedPagesFeedSql } from '#lib/server/saved-pages.ts';
 import { recordAppError } from '#lib/server/logging.ts';
 import { closeRealtimeClients } from '#lib/server/realtime.ts';
 import {
@@ -64,8 +65,11 @@ function isSetupComplete(): boolean {
       .get() as { value: string } | undefined;
     if (row?.value === 'true') return true;
 
-    const feedRow = db.prepare('SELECT COUNT(*) as count FROM feeds').get() as
-      { count: number } | undefined;
+    const feedRow = db
+      .prepare(
+        `SELECT COUNT(*) as count FROM feeds WHERE ${excludeSavedPagesFeedSql(undefined, db)}`,
+      )
+      .get() as { count: number } | undefined;
     return (feedRow?.count ?? 0) > 0;
   } catch {
     return false;

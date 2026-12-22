@@ -264,6 +264,7 @@
   let liveStreamNeedsSignIn = $state(false);
   let showAddFeedModal = $state(false);
   let addFeedInitialUrl = $state('');
+  let addFeedAutoPreview = $state(false);
   let addFeedBusy = $state(false);
   let addFeedBlogrollBusy = $state(false);
   let addFeedBlogrollPreviewOpen = $state(false);
@@ -2584,12 +2585,15 @@
   function openAddFeedModal(options?: {
     previouslyFocused?: HTMLElement | null;
     initialUrl?: string;
+    autoPreview?: boolean;
   }) {
     suppressAddFeedCleanupFocus = false;
     addFeedBusy = false;
     resetAddFeedBlogrollPreview();
     addFeedInitialUrl =
       typeof options?.initialUrl === 'string' ? options.initialUrl.trim() : '';
+    addFeedAutoPreview =
+      Boolean(options?.autoPreview) && addFeedInitialUrl.length > 0;
     addFeedPreviouslyFocused =
       options?.previouslyFocused !== undefined
         ? options.previouslyFocused
@@ -2600,10 +2604,14 @@
     showAddFeedModal = true;
   }
 
-  setContext('openAddFeed', (initialUrl?: string) =>
-    openAddFeedModal(
-      typeof initialUrl === 'string' ? { initialUrl } : undefined,
-    ),
+  setContext(
+    'openAddFeed',
+    (initialUrl?: string, options?: { autoPreview?: boolean }) =>
+      openAddFeedModal(
+        typeof initialUrl === 'string'
+          ? { initialUrl, autoPreview: Boolean(options?.autoPreview) }
+          : undefined,
+      ),
   );
 
   function guardSyncStatusFocus(mutate: () => void) {
@@ -3325,6 +3333,7 @@
       addFeedBusy = false;
       resetAddFeedBlogrollPreview();
       addFeedInitialUrl = '';
+      addFeedAutoPreview = false;
       if (!suppressRestore) {
         focusFirstAvailable([opener, () => mainContentEl], {
           preventScroll: true,
@@ -6113,6 +6122,7 @@
             submittingLabel="Adding..."
             allowAddAnother={true}
             initialPreviewUrl={addFeedInitialUrl}
+            autoPreview={addFeedAutoPreview}
             userScope={userId}
             disabled={addFeedBlogrollBusy || addFeedBlogrollOpmlPreviewBusy}
             onBusyChange={(busy) => {
