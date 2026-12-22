@@ -9653,4 +9653,124 @@ describe('offline article cache', () => {
       'scroll-read-card',
     ]);
   });
+
+  it('preserves cached cluster sibling metadata and triage flags on positional mark-read and undo while skipping uncached sibling IDs', async () => {
+    const { applyMutationsToCachedArticles, getCachedArticleById } =
+      await import('./store');
+    const { enqueueOfflineMutations } = await import('./outbox');
+
+    await cacheArticles('reader', [
+      {
+        id: 'cluster-lead-1',
+        feed_id: 'feed-blog',
+        feed_title: 'Source Blog',
+        feed_enabled: true,
+        url: 'https://blog.example.com/lead',
+        title: 'Lead Article Title',
+        summary: 'Lead summary',
+        author: 'Lead Author',
+        read: false,
+        saved: false,
+        thumbs_up: false,
+        thumbs_down: false,
+        hidden: false,
+      },
+      {
+        id: 'cluster-sib-cached',
+        feed_id: 'feed-hn',
+        feed_title: 'Hacker News',
+        feed_enabled: true,
+        url: 'https://news.ycombinator.com/item?id=888',
+        title: 'Cached Sibling Real Title',
+        summary: 'Cached sibling real summary',
+        author: 'Sibling Author',
+        read: false,
+        saved: true,
+        thumbs_up: true,
+        thumbs_down: false,
+        hidden: false,
+      },
+    ]);
+
+    // Positional mark-read offline queues lead with snapshot and siblings without fallback snapshots.
+    await enqueueOfflineMutations('reader', [
+      {
+        articleId: 'cluster-lead-1',
+        type: 'read',
+        articleSnapshot: {
+          id: 'cluster-lead-1',
+          feed_id: 'feed-blog',
+          url: 'https://blog.example.com/lead',
+          title: 'Lead Article Title',
+          read: false,
+        },
+      },
+      {
+        articleId: 'cluster-sib-cached',
+        type: 'read',
+      },
+      {
+        articleId: 'cluster-sib-uncached',
+        type: 'read',
+      },
+    ]);
+
+    const afterReadSibling = await getCachedArticleById(
+      'reader',
+      'cluster-sib-cached',
+    );
+    expect(afterReadSibling).toMatchObject({
+      id: 'cluster-sib-cached',
+      title: 'Cached Sibling Real Title',
+      summary: 'Cached sibling real summary',
+      author: 'Sibling Author',
+      read: true,
+      saved: true,
+      thumbs_up: true,
+    });
+    expect(
+      await getCachedArticleById('reader', 'cluster-sib-uncached'),
+    ).toBeNull();
+
+    // Undo caches only the top-level lead and restores siblings via applyMutationsToCachedArticles with no fallbackArticle.
+    await cacheArticles('reader', [
+      {
+        id: 'cluster-lead-1',
+        feed_id: 'feed-blog',
+        feed_title: 'Source Blog',
+        feed_enabled: true,
+        url: 'https://blog.example.com/lead',
+        title: 'Lead Article Title',
+        summary: 'Lead summary',
+        author: 'Lead Author',
+        read: false,
+        saved: false,
+        thumbs_up: false,
+        thumbs_down: false,
+        hidden: false,
+      },
+    ]);
+    await applyMutationsToCachedArticles('reader', [
+      { articleId: 'cluster-sib-cached', type: 'unread' },
+      { articleId: 'cluster-sib-uncached', type: 'unread' },
+    ]);
+
+    const afterUndoSibling = (await getCachedArticles('reader')).find(
+      (item) => item.id === 'cluster-sib-cached',
+    );
+    expect(afterUndoSibling).toMatchObject({
+      id: 'cluster-sib-cached',
+      title: 'Cached Sibling Real Title',
+      summary: 'Cached sibling real summary',
+      author: 'Sibling Author',
+      read: false,
+      saved: true,
+      thumbs_up: true,
+    });
+    expect(
+      (await getCachedArticles('reader')).find(
+        (item) => item.id === 'cluster-sib-uncached',
+      ),
+    ).toBeUndefined();
+  });
 });

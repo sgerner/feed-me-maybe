@@ -254,7 +254,9 @@ export async function submitArticleOpenIntent(options: {
           idx === 0 ? idempotencyKey : `${idempotencyKey}:${targetId}`,
         queuedAt: capturedAt,
         hideOnOpen,
-        ...(idx === 0 ? { articleSnapshot: article } : {}),
+        ...(idx === 0
+          ? { articleSnapshot: article }
+          : { feedbackArticleIds: [] }),
         ...(extra?.blockedStatus !== undefined
           ? { blockedStatus: extra.blockedStatus }
           : {}),
@@ -285,7 +287,12 @@ export async function submitArticleOpenIntent(options: {
       },
       body: JSON.stringify({
         articleId: article.id,
-        ...(isMultiTarget ? { articleIds: targetArticleIds } : {}),
+        ...(isMultiTarget
+          ? {
+              articleIds: targetArticleIds,
+              feedbackArticleIds: [article.id],
+            }
+          : {}),
         type: 'open',
         idempotencyKey,
         hideOnOpen,

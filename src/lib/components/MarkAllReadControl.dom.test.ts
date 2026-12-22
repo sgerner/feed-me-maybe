@@ -26,6 +26,7 @@ const offlineMocks = vi.hoisted(() => ({
   clearSupersededOfflineMutations: vi.fn(async () => undefined),
   enqueueOfflineMutation: vi.fn(async () => ({})),
   enqueueOfflineMutations: vi.fn(async () => []),
+  getCachedArticleById: vi.fn(async () => null),
   getCachedArticles: vi.fn(async () => []),
   getCachedHistoryArticles: vi.fn(async () => []),
   getCachedOfflineGlobalSettings: vi.fn(() => undefined),

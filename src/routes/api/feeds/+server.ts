@@ -5,6 +5,7 @@ import {
 } from '#lib/constants/article-open-modes.ts';
 import { normalizeCategory } from '#lib/category.ts';
 import { getDb } from '#lib/server/db/index.ts';
+import { excludeSavedPagesFeedSql } from '#lib/server/saved-pages.ts';
 import { commitFetchedFeedResult } from '#lib/server/feed/ingester.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import { isRedditUrl, normalizeRedditUrl } from '#lib/server/sources/reddit.ts';
@@ -240,6 +241,7 @@ export const GET: RequestHandler = async ({ locals }) => {
               MAX(a.published_at) AS last_published_at
        FROM feeds f
        LEFT JOIN articles a ON a.feed_id = f.id
+       WHERE ${excludeSavedPagesFeedSql('f', db)}
        GROUP BY f.id
        ORDER BY f.title ASC`,
     )
