@@ -110,6 +110,11 @@
     type ReaderHeading,
   } from '#lib/utils/format.ts';
   import {
+    buildArticleMarkdownFilename,
+    serializeArticleToMarkdown,
+    type ArticleMarkdownContentSource,
+  } from '#lib/utils/article-markdown.ts';
+  import {
     extractArticleImages,
     getCanonicalImageKey,
     normalizeArticleImageUrl,
@@ -2304,6 +2309,24 @@
         )
       : '',
   );
+  const renderedSummaryFallback = $derived(
+    !activeBodyContent && article.summary
+      ? formatContent(
+          article.summary,
+          primaryExternalHref,
+          article.archive_url ?? undefined,
+        )
+      : '',
+  );
+  const exportableArticleHtml = $derived(
+    activeBodyContent ? renderedArticleContent : renderedSummaryFallback,
+  );
+  const activeExportContentSource = $derived<ArticleMarkdownContentSource>(
+    activeBodyContent ? activeContentSource : 'summary',
+  );
+  const canExportArticleMarkdown = $derived(
+    Boolean(displayArticleTitle?.trim() || exportableArticleHtml.trim()),
+  );
   const showHero = $derived(
     shouldShowArticleHero({
       articleUrl: primaryExternalHref,
@@ -4204,6 +4227,85 @@
         typeof previousFocus.focus === 'function'
       ) {
         previousFocus.focus({ preventScroll: true });
+      }
+    }
+  }
+
+  function buildArticleMarkdownExport(): string {
+    return serializeArticleToMarkdown({
+      html: exportableArticleHtml,
+      title: displayArticleTitle,
+      feedTitle: article.feed_title,
+      author: article.author,
+      publishedAt: article.published_at,
+      canonicalUrl: primaryExternalHref,
+      contentSource: activeExportContentSource,
+    });
+  }
+
+  async function copyArticleAsMarkdown(): Promise<void> {
+    if (!canExportArticleMarkdown) return;
+    const markdown = buildArticleMarkdownExport();
+    if (!markdown) {
+      addToast('Unable to copy Markdown', 'error');
+      announceCodeCopy('Unable to copy Markdown');
+      return;
+    }
+    const copied = await copyReaderCodeText(markdown);
+    if (copied) {
+      closeReaderMore();
+      addToast('Copied article as Markdown', 'success');
+      announceCodeCopy('Copied article as Markdown');
+    } else {
+      addToast('Unable to copy Markdown', 'error');
+      announceCodeCopy('Unable to copy Markdown');
+    }
+  }
+
+  function downloadArticleAsMarkdown(): void {
+    if (!canExportArticleMarkdown) return;
+    if (
+      typeof document === 'undefined' ||
+      !document.body ||
+      typeof URL === 'undefined' ||
+      typeof URL.createObjectURL !== 'function'
+    ) {
+      addToast('Unable to download Markdown', 'error');
+      announceCodeCopy('Unable to download Markdown');
+      return;
+    }
+    const markdown = buildArticleMarkdownExport();
+    if (!markdown) {
+      addToast('Unable to download Markdown', 'error');
+      announceCodeCopy('Unable to download Markdown');
+      return;
+    }
+    const filename = buildArticleMarkdownFilename(
+      displayArticleTitle,
+      article.id,
+    );
+    const blob = new Blob([markdown], {
+      type: 'text/markdown;charset=utf-8',
+    });
+    const objectUrl = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = objectUrl;
+    link.download = filename;
+    link.rel = 'noopener';
+    link.style.display = 'none';
+    document.body.appendChild(link);
+    try {
+      link.click();
+      closeReaderMore();
+      addToast(`Downloaded ${filename}`, 'success');
+      announceCodeCopy(`Downloaded ${filename}`);
+    } catch {
+      addToast('Unable to download Markdown', 'error');
+      announceCodeCopy('Unable to download Markdown');
+    } finally {
+      link.remove();
+      if (typeof URL.revokeObjectURL === 'function') {
+        URL.revokeObjectURL(objectUrl);
       }
     }
   }
@@ -9600,6 +9702,80 @@
               unavailable offline.
             </p>
           {/if}
+
+          <div
+            class="flex w-full flex-col gap-1 border-t border-white/10 pt-1.5"
+            role="group"
+            aria-label="Export article"
+          >
+            <button
+              type="button"
+              data-reader-copy-markdown
+              class="action-btn min-h-11 w-full rounded-full px-3"
+              aria-disabled={!canExportArticleMarkdown}
+              onclick={(event) =>
+                runGuardedButtonClick(event, !canExportArticleMarkdown, () => {
+                  void copyArticleAsMarkdown();
+                })}
+              onkeydown={(event) => {
+                guardAriaDisabledKeydown(event, !canExportArticleMarkdown);
+              }}
+              aria-label="Copy as Markdown"
+              title="Copy article as Markdown"
+            >
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                width="16"
+                height="16"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+                <path
+                  d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"
+                />
+              </svg>
+              <span class="ml-1.5">Copy as Markdown</span>
+            </button>
+            <button
+              type="button"
+              data-reader-download-markdown
+              class="action-btn min-h-11 w-full rounded-full px-3"
+              aria-disabled={!canExportArticleMarkdown}
+              onclick={(event) =>
+                runGuardedButtonClick(event, !canExportArticleMarkdown, () => {
+                  downloadArticleAsMarkdown();
+                })}
+              onkeydown={(event) => {
+                guardAriaDisabledKeydown(event, !canExportArticleMarkdown);
+              }}
+              aria-label="Download .md"
+              title="Download article as .md file"
+            >
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                width="16"
+                height="16"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                <polyline points="7 10 12 15 17 10" />
+                <line x1="12" y1="15" x2="12" y2="3" />
+              </svg>
+              <span class="ml-1.5">Download .md</span>
+            </button>
+          </div>
 
           <a
             href={sourceHref}
