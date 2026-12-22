@@ -18,7 +18,25 @@ function dispatchTouch(
   target: Element,
   type: 'touchstart' | 'touchmove' | 'touchend' | 'touchcancel',
   coords?: { screenX?: number; screenY: number },
+  options?: {
+    touches?: Array<{ screenX?: number; screenY: number }>;
+  },
 ): Event {
+  const defaultTouches =
+    coords && type !== 'touchend' && type !== 'touchcancel'
+      ? [
+          {
+            screenX: coords.screenX ?? 0,
+            screenY: coords.screenY,
+          },
+        ]
+      : [];
+  const touches = options?.touches
+    ? options.touches.map((touch) => ({
+        screenX: touch.screenX ?? 0,
+        screenY: touch.screenY,
+      }))
+    : defaultTouches;
   const event = Object.assign(
     new env.window.Event(type, {
       bubbles: true,
@@ -32,21 +50,24 @@ function dispatchTouch(
               screenY: coords.screenY,
             },
           ],
-          touches:
-            type === 'touchend' || type === 'touchcancel'
-              ? []
-              : [
-                  {
-                    screenX: coords.screenX ?? 0,
-                    screenY: coords.screenY,
-                  },
-                ],
+          touches,
         }
-      : { changedTouches: [], touches: [] },
+      : { changedTouches: [], touches },
   );
   target.dispatchEvent(event);
   flushSync();
   return event;
+}
+
+function setVisualViewport(
+  env: DomTestEnv,
+  viewport: { scale?: number; offsetTop?: number } | undefined,
+) {
+  Object.defineProperty(env.window, 'visualViewport', {
+    configurable: true,
+    writable: true,
+    value: viewport,
+  });
 }
 
 describe('PullToRefresh touch angle lock, pinned syncing banner, and offline state', () => {
@@ -74,6 +95,7 @@ describe('PullToRefresh touch angle lock, pinned syncing banner, and offline sta
         media: query,
       })),
     });
+    setVisualViewport(env, undefined);
   });
 
   afterEach(async () => {
@@ -81,6 +103,7 @@ describe('PullToRefresh touch angle lock, pinned syncing banner, and offline sta
       await unmount(mounted);
       mounted = null;
     }
+    setVisualViewport(env, undefined);
     env.cleanup();
     vi.unstubAllGlobals();
   });
@@ -261,5 +284,160 @@ describe('PullToRefresh touch angle lock, pinned syncing banner, and offline sta
     dispatchTouch(env, wrapper, 'touchmove', { screenX: 80, screenY: 200 });
     expect(banner.getAttribute('style')).toContain('height: 76px');
     expect(banner.textContent?.trim()).toBe('Offline');
+  });
+
+  it('allows pinch-zoom on the outer wrapper and ignores multi-touch gestures', async () => {
+    const onSync = vi.fn(async () => 'completed' as const);
+    const { wrapper, banner } = mountPullToRefresh({ onSync });
+
+    expect(wrapper.getAttribute('style')).toContain(
+      'touch-action: pan-y pinch-zoom',
+    );
+
+    // 1. Two-finger pinch started at scrollTop <= 0 does not preventDefault or sync
+    dispatchTouch(
+      env,
+      wrapper,
+      'touchstart',
+      { screenX: 100, screenY: 20 },
+      {
+        touches: [
+          { screenX: 100, screenY: 20 },
+          { screenX: 200, screenY: 40 },
+        ],
+      },
+    );
+    const pinchMove = dispatchTouch(
+      env,
+      wrapper,
+      'touchmove',
+      { screenX: 100, screenY: 220 },
+      {
+        touches: [
+          { screenX: 100, screenY: 220 },
+          { screenX: 220, screenY: 240 },
+        ],
+      },
+    );
+    expect(pinchMove.defaultPrevented).toBe(false);
+    expect(banner.getAttribute('style')).toContain('height: 0px');
+    dispatchTouch(
+      env,
+      wrapper,
+      'touchend',
+      { screenX: 220, screenY: 240 },
+      { touches: [{ screenX: 100, screenY: 220 }] },
+    );
+    dispatchTouch(env, wrapper, 'touchend', { screenX: 100, screenY: 220 });
+    await tick();
+    expect(onSync).not.toHaveBeenCalled();
+
+    // 2. Second finger touching down mid-pull resets pull state so releasing either finger never syncs
+    dispatchTouch(env, wrapper, 'touchstart', { screenX: 120, screenY: 10 });
+    const initialPull = dispatchTouch(env, wrapper, 'touchmove', {
+      screenX: 120,
+      screenY: 190,
+    });
+    expect(initialPull.defaultPrevented).toBe(true);
+    expect(banner.getAttribute('style')).toContain('height: 72px');
+
+    dispatchTouch(
+      env,
+      wrapper,
+      'touchstart',
+      { screenX: 200, screenY: 190 },
+      {
+        touches: [
+          { screenX: 120, screenY: 190 },
+          { screenX: 200, screenY: 190 },
+        ],
+      },
+    );
+    expect(banner.getAttribute('style')).toContain('height: 0px');
+
+    const secondFingerMove = dispatchTouch(
+      env,
+      wrapper,
+      'touchmove',
+      { screenX: 120, screenY: 240 },
+      {
+        touches: [
+          { screenX: 120, screenY: 240 },
+          { screenX: 220, screenY: 240 },
+        ],
+      },
+    );
+    expect(secondFingerMove.defaultPrevented).toBe(false);
+    expect(banner.getAttribute('style')).toContain('height: 0px');
+
+    dispatchTouch(
+      env,
+      wrapper,
+      'touchend',
+      { screenX: 220, screenY: 240 },
+      { touches: [{ screenX: 120, screenY: 240 }] },
+    );
+    dispatchTouch(env, wrapper, 'touchend', { screenX: 120, screenY: 240 });
+    await tick();
+    expect(onSync).not.toHaveBeenCalled();
+  });
+
+  it('skips preventDefault and onSync when visualViewport is zoomed or vertically offset, but allows unzoomed single-finger pulls', async () => {
+    const onSync = vi.fn(async () => 'completed' as const);
+    const { wrapper, banner } = mountPullToRefresh({ onSync });
+
+    // 1. Zoomed viewport (scale > 1.02)
+    setVisualViewport(env, { scale: 1.5, offsetTop: 0 });
+    dispatchTouch(env, wrapper, 'touchstart', { screenX: 120, screenY: 10 });
+    const zoomedMove = dispatchTouch(env, wrapper, 'touchmove', {
+      screenX: 120,
+      screenY: 200,
+    });
+    expect(zoomedMove.defaultPrevented).toBe(false);
+    expect(banner.getAttribute('style')).toContain('height: 0px');
+    dispatchTouch(env, wrapper, 'touchend', { screenX: 120, screenY: 200 });
+    await tick();
+    expect(onSync).not.toHaveBeenCalled();
+
+    // 2. Vertically offset visual viewport (offsetTop > 0)
+    setVisualViewport(env, { scale: 1, offsetTop: 24 });
+    dispatchTouch(env, wrapper, 'touchstart', { screenX: 120, screenY: 10 });
+    const offsetMove = dispatchTouch(env, wrapper, 'touchmove', {
+      screenX: 120,
+      screenY: 200,
+    });
+    expect(offsetMove.defaultPrevented).toBe(false);
+    expect(banner.getAttribute('style')).toContain('height: 0px');
+    dispatchTouch(env, wrapper, 'touchend', { screenX: 120, screenY: 200 });
+    await tick();
+    expect(onSync).not.toHaveBeenCalled();
+
+    // 3. Viewport zooms before touchend -> skips sync and resets pull
+    setVisualViewport(env, { scale: 1, offsetTop: 0 });
+    dispatchTouch(env, wrapper, 'touchstart', { screenX: 120, screenY: 10 });
+    const unzoomedMove = dispatchTouch(env, wrapper, 'touchmove', {
+      screenX: 120,
+      screenY: 190,
+    });
+    expect(unzoomedMove.defaultPrevented).toBe(true);
+    expect(banner.getAttribute('style')).toContain('height: 72px');
+    setVisualViewport(env, { scale: 1.25, offsetTop: 0 });
+    dispatchTouch(env, wrapper, 'touchend', { screenX: 120, screenY: 190 });
+    await tick();
+    expect(onSync).not.toHaveBeenCalled();
+    expect(banner.getAttribute('style')).toContain('height: 0px');
+
+    // 4. Unzoomed viewport at threshold (scale <= 1.02, offsetTop === 0) still syncs
+    setVisualViewport(env, { scale: 1.02, offsetTop: 0 });
+    dispatchTouch(env, wrapper, 'touchstart', { screenX: 120, screenY: 10 });
+    const validPull = dispatchTouch(env, wrapper, 'touchmove', {
+      screenX: 120,
+      screenY: 190,
+    });
+    expect(validPull.defaultPrevented).toBe(true);
+    expect(banner.getAttribute('style')).toContain('height: 72px');
+    dispatchTouch(env, wrapper, 'touchend', { screenX: 120, screenY: 190 });
+    await tick();
+    expect(onSync).toHaveBeenCalledTimes(1);
   });
 });

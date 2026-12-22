@@ -81,6 +81,13 @@
     return (document.querySelector('main')?.scrollTop ?? 0) <= 0;
   }
 
+  function isViewportZoomed() {
+    if (typeof window === 'undefined') return false;
+    const viewport = window.visualViewport;
+    if (!viewport) return false;
+    return (viewport.scale ?? 1) > 1.02 || (viewport.offsetTop ?? 0) > 0;
+  }
+
   function isArticleSwiping(target: EventTarget | null) {
     if (
       target &&
@@ -136,7 +143,13 @@
 
   function handleTouchStart(e: TouchEvent) {
     checkOffline();
-    if (disabled || isSyncing || isArticleSwiping(e.target)) {
+    if (
+      disabled ||
+      isSyncing ||
+      isArticleSwiping(e.target) ||
+      (e.touches?.length ?? 0) > 1 ||
+      isViewportZoomed()
+    ) {
       resetPull();
       return;
     }
@@ -167,7 +180,9 @@
       isSyncing ||
       !touchStartedAtTop ||
       !isAtTop() ||
-      isArticleSwiping(e.target)
+      isArticleSwiping(e.target) ||
+      (e.touches?.length ?? 0) > 1 ||
+      isViewportZoomed()
     ) {
       if (isPulling || pullDistance > 0 || touchStartedAtTop) resetPull();
       return;
@@ -209,6 +224,8 @@
     if (
       !disabled &&
       !isArticleSwiping(e.target) &&
+      (e.touches?.length ?? 0) === 0 &&
+      !isViewportZoomed() &&
       isPulling &&
       pullDistance >= 60
     ) {
@@ -232,7 +249,7 @@
   bind:this={containerEl}
   class="mx-auto max-w-7xl"
   role="presentation"
-  style="overscroll-behavior-y: contain; touch-action: pan-y;"
+  style="overscroll-behavior-y: contain; touch-action: pan-y pinch-zoom;"
   ontouchstart={handleTouchStart}
   ontouchmove={handleTouchMove}
   ontouchend={handleTouchEnd}
