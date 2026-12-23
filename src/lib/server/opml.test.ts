@@ -13,6 +13,7 @@ import {
 } from './opml';
 import { POST as opmlPreviewPost } from '../../routes/api/opml/preview/+server';
 import { POST as opmlImportPost } from '../../routes/api/opml/import/+server';
+import { expireAgingUnreadArticles } from './article-state';
 import { getDb } from './db';
 import { createTestDb, type TestDbHandle } from './db/test-db';
 import { wakePoller } from './poller';
@@ -6734,5 +6735,342 @@ describe('previewOpml and selective importOpml', () => {
       hide_globally: 0,
       blogroll_url: null,
     });
+  });
+
+  it('round-trips auto_mark_read_days values 0, 1..365, and null across OPML export and import', () => {
+    const db = getDb();
+    const now = Date.now();
+    const urls = {
+      never: 'https://auto-mark-never.example/rss.xml',
+      thirty: 'https://auto-mark-30.example/rss.xml',
+      max: 'https://auto-mark-365.example/rss.xml',
+      inherit: 'https://auto-mark-null.example/rss.xml',
+    };
+    for (const url of Object.values(urls)) {
+      db.prepare('DELETE FROM feeds WHERE url = ?').run(url);
+    }
+
+    const insertFeed = db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, category, enabled, use_proxy, fetch_full_text,
+        custom_title, auto_mark_read_days, created_at, updated_at
+      ) VALUES (?, ?, ?, '', 1, 0, 0, 0, ?, ?, ?)`,
+    );
+    insertFeed.run('feed-amr-0', urls.never, 'Never Expire Feed', 0, now, now);
+    insertFeed.run('feed-amr-30', urls.thirty, '30-Day Feed', 30, now, now);
+    insertFeed.run('feed-amr-365', urls.max, '365-Day Feed', 365, now, now);
+    insertFeed.run(
+      'feed-amr-null',
+      urls.inherit,
+      'Inherit Global Feed',
+      null,
+      now,
+      now,
+    );
+
+    const exported = exportOpml({
+      feedIds: ['feed-amr-0', 'feed-amr-30', 'feed-amr-365', 'feed-amr-null'],
+    });
+    const parsed = parseOpml(exported);
+    const byUrl = new Map(parsed.map((outline) => [outline.xmlUrl, outline]));
+
+    expect(byUrl.get(urls.never)?.fmmAutoMarkReadDays).toBe('0');
+    expect(byUrl.get(urls.thirty)?.fmmAutoMarkReadDays).toBe('30');
+    expect(byUrl.get(urls.max)?.fmmAutoMarkReadDays).toBe('365');
+    expect(byUrl.get(urls.inherit)?.fmmAutoMarkReadDays).toBeUndefined();
+
+    // Re-importing the exact same export reports no net changes
+    const noopResult = importOpml(exported);
+    expect(noopResult.updated).toBe(0);
+    expect(noopResult.unchanged).toBe(4);
+
+    // Delete and restore from export to verify fresh import round-trip
+    for (const url of Object.values(urls)) {
+      db.prepare('DELETE FROM feeds WHERE url = ?').run(url);
+    }
+    const restoreResult = importOpml(exported);
+    expect(restoreResult.imported).toBe(4);
+    expect(restoreResult.errors).toHaveLength(0);
+
+    const selectOverride = db.prepare(
+      'SELECT auto_mark_read_days FROM feeds WHERE url = ?',
+    );
+    expect(
+      (selectOverride.get(urls.never) as { auto_mark_read_days: number | null })
+        .auto_mark_read_days,
+    ).toBe(0);
+    expect(
+      (
+        selectOverride.get(urls.thirty) as {
+          auto_mark_read_days: number | null;
+        }
+      ).auto_mark_read_days,
+    ).toBe(30);
+    expect(
+      (selectOverride.get(urls.max) as { auto_mark_read_days: number | null })
+        .auto_mark_read_days,
+    ).toBe(365);
+    expect(
+      (
+        selectOverride.get(urls.inherit) as {
+          auto_mark_read_days: number | null;
+        }
+      ).auto_mark_read_days,
+    ).toBeNull();
+  });
+
+  it('ignores invalid fmmAutoMarkReadDays values and allows explicit blank clearing', () => {
+    const db = getDb();
+    const invalidNewUrls = [
+      'https://amr-invalid-neg.example/rss.xml',
+      'https://amr-invalid-high.example/rss.xml',
+      'https://amr-invalid-float.example/rss.xml',
+      'https://amr-invalid-alpha.example/rss.xml',
+    ];
+    const existingUrl = 'https://amr-existing-invalid.example/rss.xml';
+    for (const url of [...invalidNewUrls, existingUrl]) {
+      db.prepare('DELETE FROM feeds WHERE url = ?').run(url);
+    }
+
+    // 1. Invalid values on new feeds are ignored (stored as null) without failing import
+    const newImportResult = importOpml(`<?xml version="1.0" encoding="UTF-8"?>
+<opml version="1.0"><body>
+  <outline text="Neg" type="rss" xmlUrl="${invalidNewUrls[0]}" fmmAutoMarkReadDays="-1"/>
+  <outline text="High" type="rss" xmlUrl="${invalidNewUrls[1]}" fmmAutoMarkReadDays="366"/>
+  <outline text="Float" type="rss" xmlUrl="${invalidNewUrls[2]}" fmmAutoMarkReadDays="7.5"/>
+  <outline text="Alpha" type="rss" xmlUrl="${invalidNewUrls[3]}" fmmAutoMarkReadDays="abc"/>
+</body></opml>`);
+    expect(newImportResult.imported).toBe(4);
+    expect(newImportResult.errors).toHaveLength(0);
+
+    for (const url of invalidNewUrls) {
+      const row = db
+        .prepare('SELECT auto_mark_read_days FROM feeds WHERE url = ?')
+        .get(url) as { auto_mark_read_days: number | null };
+      expect(row.auto_mark_read_days).toBeNull();
+    }
+
+    // 2. Invalid values on an existing feed keep the existing override unchanged
+    const now = Date.now();
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, category, enabled, use_proxy, fetch_full_text,
+        custom_title, auto_mark_read_days, created_at, updated_at
+      ) VALUES (?, ?, ?, '', 1, 0, 0, 0, ?, ?, ?)`,
+    ).run('feed-amr-existing-1', existingUrl, 'Existing Override', 0, now, now);
+
+    for (const badValue of ['-1', '366', '7.5', 'abc']) {
+      const updateResult = importOpml(`<?xml version="1.0" encoding="UTF-8"?>
+<opml version="1.0"><body>
+  <outline text="Existing Override" type="rss" xmlUrl="${existingUrl}" fmmAutoMarkReadDays="${badValue}"/>
+</body></opml>`);
+      expect(updateResult.updated).toBe(0);
+      expect(updateResult.unchanged).toBe(1);
+      expect(updateResult.errors).toHaveLength(0);
+
+      const row = db
+        .prepare('SELECT auto_mark_read_days FROM feeds WHERE url = ?')
+        .get(existingUrl) as { auto_mark_read_days: number | null };
+      expect(row.auto_mark_read_days).toBe(0);
+    }
+
+    // 3. Explicit blank fmmAutoMarkReadDays clears existing override to null
+    const blankResult = importOpml(`<?xml version="1.0" encoding="UTF-8"?>
+<opml version="1.0"><body>
+  <outline text="Existing Override" type="rss" xmlUrl="${existingUrl}" fmmAutoMarkReadDays="   "/>
+</body></opml>`);
+    expect(blankResult.updated).toBe(1);
+    expect(blankResult.unchanged).toBe(0);
+
+    const afterBlank = db
+      .prepare('SELECT auto_mark_read_days FROM feeds WHERE url = ?')
+      .get(existingUrl) as { auto_mark_read_days: number | null };
+    expect(afterBlank.auto_mark_read_days).toBeNull();
+  });
+
+  it('preserves auto_mark_read_days on third-party and legacy FMM imports while clearing on modern full FMM exports', () => {
+    const db = getDb();
+    const feedUrl = 'https://amr-clear-preserve.example/rss.xml';
+    const now = Date.now();
+    db.prepare('DELETE FROM feeds WHERE url = ?').run(feedUrl);
+
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, category, enabled, use_proxy, fetch_full_text,
+        custom_title, auto_mark_read_days, created_at, updated_at
+      ) VALUES (?, ?, ?, '', 1, 0, 0, 0, ?, ?, ?)`,
+    ).run('feed-amr-preserve-1', feedUrl, 'Auto-Mark Preserve', 0, now, now);
+
+    // 1. Third-party OPML preserves override
+    const thirdPartyResult = importOpml(`<?xml version="1.0" encoding="UTF-8"?>
+<opml version="1.0"><body>
+  <outline text="Auto-Mark Preserve" type="rss" xmlUrl="${feedUrl}"/>
+</body></opml>`);
+    expect(thirdPartyResult.updated).toBe(0);
+    expect(thirdPartyResult.unchanged).toBe(1);
+    expect(
+      (
+        db
+          .prepare('SELECT auto_mark_read_days FROM feeds WHERE url = ?')
+          .get(feedUrl) as { auto_mark_read_days: number | null }
+      ).auto_mark_read_days,
+    ).toBe(0);
+
+    // 2. Legacy FMM export (without fmmHideGlobally) preserves override
+    const legacyFmmResult = importOpml(`<?xml version="1.0" encoding="UTF-8"?>
+<opml version="1.0"><body>
+  <outline text="Auto-Mark Preserve" type="rss" xmlUrl="${feedUrl}"
+    fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="false" fmmPollIntervalMins="15" fmmCustomTitle="false"/>
+</body></opml>`);
+    expect(legacyFmmResult.updated).toBe(0);
+    expect(legacyFmmResult.unchanged).toBe(1);
+    expect(
+      (
+        db
+          .prepare('SELECT auto_mark_read_days FROM feeds WHERE url = ?')
+          .get(feedUrl) as { auto_mark_read_days: number | null }
+      ).auto_mark_read_days,
+    ).toBe(0);
+
+    // 3. Modern full FMM export (with fmmHideGlobally) and omitted fmmAutoMarkReadDays clears to null
+    const modernFmmResult = importOpml(`<?xml version="1.0" encoding="UTF-8"?>
+<opml version="1.0"><body>
+  <outline text="Auto-Mark Preserve" type="rss" xmlUrl="${feedUrl}"
+    fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="false" fmmPollIntervalMins="15" fmmCustomTitle="false" fmmHideGlobally="false"/>
+</body></opml>`);
+    expect(modernFmmResult.updated).toBe(1);
+    expect(modernFmmResult.unchanged).toBe(0);
+    expect(
+      (
+        db
+          .prepare('SELECT auto_mark_read_days FROM feeds WHERE url = ?')
+          .get(feedUrl) as { auto_mark_read_days: number | null }
+      ).auto_mark_read_days,
+    ).toBeNull();
+  });
+
+  it('preserves unread articles in expireAgingUnreadArticles after OPML round-trip of a feed with auto_mark_read_days = 0', () => {
+    const db = getDb();
+    const now = Date.now();
+    const twentyDaysAgo = now - 20 * 86_400_000;
+    const protectedUrl = 'https://amr-expire-protected.example/rss.xml';
+    const inheritUrl = 'https://amr-expire-inherit.example/rss.xml';
+    const prevGlobalSetting = db
+      .prepare(
+        "SELECT value FROM app_settings WHERE key = 'auto_mark_read_days'",
+      )
+      .get() as { value: string } | undefined;
+
+    try {
+      db.prepare('DELETE FROM feeds WHERE url IN (?, ?)').run(
+        protectedUrl,
+        inheritUrl,
+      );
+      db.prepare(
+        `INSERT INTO app_settings (key, value, updated_at)
+         VALUES ('auto_mark_read_days', '14', ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      ).run(now);
+
+      db.prepare(
+        `INSERT INTO feeds (
+          id, url, title, category, enabled, use_proxy, fetch_full_text,
+          custom_title, auto_mark_read_days, created_at, updated_at
+        ) VALUES (?, ?, ?, '', 1, 0, 0, 0, ?, ?, ?)`,
+      ).run('feed-amr-protected', protectedUrl, 'Protected Feed', 0, now, now);
+      db.prepare(
+        `INSERT INTO feeds (
+          id, url, title, category, enabled, use_proxy, fetch_full_text,
+          custom_title, auto_mark_read_days, created_at, updated_at
+        ) VALUES (?, ?, ?, '', 1, 0, 0, 0, ?, ?, ?)`,
+      ).run('feed-amr-inherit', inheritUrl, 'Inherit Feed', null, now, now);
+
+      const exported = exportOpml({
+        feedIds: ['feed-amr-protected', 'feed-amr-inherit'],
+      });
+      db.prepare('DELETE FROM feeds WHERE url IN (?, ?)').run(
+        protectedUrl,
+        inheritUrl,
+      );
+
+      const restored = importOpml(exported);
+      expect(restored.imported).toBe(2);
+
+      const protectedFeed = db
+        .prepare('SELECT id, auto_mark_read_days FROM feeds WHERE url = ?')
+        .get(protectedUrl) as {
+        id: string;
+        auto_mark_read_days: number | null;
+      };
+      const inheritFeed = db
+        .prepare('SELECT id, auto_mark_read_days FROM feeds WHERE url = ?')
+        .get(inheritUrl) as { id: string; auto_mark_read_days: number | null };
+      expect(protectedFeed.auto_mark_read_days).toBe(0);
+      expect(inheritFeed.auto_mark_read_days).toBeNull();
+
+      const insertArticle = db.prepare(
+        `INSERT INTO articles (
+          id, feed_id, guid, url, title, read, published_at,
+          fetched_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
+      );
+      insertArticle.run(
+        'art-opml-protected-1',
+        protectedFeed.id,
+        'guid-opml-protected-1',
+        'https://amr-expire-protected.example/post-1',
+        'Protected Old Article',
+        twentyDaysAgo,
+        twentyDaysAgo,
+        twentyDaysAgo,
+        twentyDaysAgo,
+      );
+      insertArticle.run(
+        'art-opml-inherit-1',
+        inheritFeed.id,
+        'guid-opml-inherit-1',
+        'https://amr-expire-inherit.example/post-1',
+        'Inherited Old Article',
+        twentyDaysAgo,
+        twentyDaysAgo,
+        twentyDaysAgo,
+        twentyDaysAgo,
+      );
+
+      const expiration = expireAgingUnreadArticles(now, db);
+      expect(expiration.affectedArticleIds).not.toContain(
+        'art-opml-protected-1',
+      );
+      expect(expiration.affectedArticleIds).toContain('art-opml-inherit-1');
+
+      const protectedArticle = db
+        .prepare('SELECT read FROM articles WHERE id = ?')
+        .get('art-opml-protected-1') as { read: number };
+      const inheritArticle = db
+        .prepare('SELECT read FROM articles WHERE id = ?')
+        .get('art-opml-inherit-1') as { read: number };
+      expect(protectedArticle.read).toBe(0);
+      expect(inheritArticle.read).toBe(1);
+    } finally {
+      db.prepare('DELETE FROM articles WHERE id IN (?, ?)').run(
+        'art-opml-protected-1',
+        'art-opml-inherit-1',
+      );
+      db.prepare('DELETE FROM feeds WHERE url IN (?, ?)').run(
+        protectedUrl,
+        inheritUrl,
+      );
+      if (prevGlobalSetting) {
+        db.prepare(
+          `INSERT INTO app_settings (key, value, updated_at)
+           VALUES ('auto_mark_read_days', ?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+        ).run(prevGlobalSetting.value, now);
+      } else {
+        db.prepare(
+          "DELETE FROM app_settings WHERE key = 'auto_mark_read_days'",
+        ).run();
+      }
+    }
   });
 });
