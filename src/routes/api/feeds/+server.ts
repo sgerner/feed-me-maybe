@@ -9,6 +9,11 @@ import { excludeSavedPagesFeedSql } from '#lib/server/saved-pages.ts';
 import { commitFetchedFeedResult } from '#lib/server/feed/ingester.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import { isRedditUrl, normalizeRedditUrl } from '#lib/server/sources/reddit.ts';
+import {
+  buildWebScrapeCacheFingerprint,
+  validateWebScrapeSelectors,
+  type WebScrapeSelectors,
+} from '#lib/server/sources/web-scrape.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 import { recordAppError } from '#lib/server/logging.ts';
 import { validateCssSelector } from '#lib/server/archive.ts';
@@ -53,7 +58,7 @@ const MAX_MULTI_SUBSCRIBE_URLS = 20;
 
 type ResolvedStreamToPersist = {
   requestedUrl: string;
-  sourceType: 'reddit' | 'rss';
+  sourceType: 'reddit' | 'rss' | 'web_scrape';
   normalizedUrl: string;
   redirectedFromUrl: string | null;
   sourceMetadata: string;
@@ -396,6 +401,33 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     );
   }
   const originScopeUrl = originScopeValidation.originScopeUrl;
+  let requestedSourceType: 'web_scrape' | undefined;
+  let webScrapeSelectors: WebScrapeSelectors | undefined;
+  if (
+    body.source_type !== undefined &&
+    body.source_type !== null &&
+    body.source_type !== ''
+  ) {
+    if (body.source_type !== 'web_scrape') {
+      return Response.json(
+        { error: 'Invalid source_type', field: 'source_type' },
+        { status: 400 },
+      );
+    }
+    requestedSourceType = 'web_scrape';
+    const selectorValidation = validateWebScrapeSelectors(body);
+    if (!selectorValidation.valid) {
+      return Response.json(
+        {
+          error: selectorValidation.error,
+          field: selectorValidation.field,
+        },
+        { status: 400 },
+      );
+    }
+    webScrapeSelectors = selectorValidation.selectors;
+  }
+
   let removeSelector = '';
   if (body.remove_selector !== undefined && body.remove_selector !== null) {
     if (typeof body.remove_selector !== 'string') {
@@ -784,15 +816,22 @@ export const POST: RequestHandler = async ({ request, locals }) => {
   }
 
   let resolvedStream: ResolvedStreamToPersist;
+  const effectivePreviewAuthFingerprint =
+    requestedSourceType === 'web_scrape' && webScrapeSelectors
+      ? `${candidateContext.authFingerprint}::web_scrape:${buildWebScrapeCacheFingerprint(webScrapeSelectors)}`
+      : candidateContext.authFingerprint;
   const cached = getCachedFeedPreview(
     url,
     proxyBaseUrl,
     nowMs,
-    candidateContext.authFingerprint,
-    { discover },
+    effectivePreviewAuthFingerprint,
+    { discover: requestedSourceType === 'web_scrape' ? false : discover },
   );
   const canReuseCached =
     cached !== null &&
+    (requestedSourceType === 'web_scrape'
+      ? cached.sourceType === 'web_scrape'
+      : cached.sourceType !== 'web_scrape') &&
     (candidateContext.outboundHeaders.hasSensitiveAuthHeaders
       ? !cached.useProxy
       : singleEffectiveRequestedUseProxy
@@ -801,6 +840,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
   if (canReuseCached && cached) {
     const candidateStream = {
       ...toPersistableStream(candidateContext, cached, originScopeUrl),
+      authFingerprint: effectivePreviewAuthFingerprint,
       useProxy: Boolean(requestedUseProxy || cached.useProxy),
     };
     const existingCachedId = findExistingSubscribedFeedId(
@@ -822,9 +862,12 @@ export const POST: RequestHandler = async ({ request, locals }) => {
   } else {
     const discovered = await discoverAndValidateFeedSource({
       url,
+      ...(requestedSourceType
+        ? { sourceType: requestedSourceType, webScrapeSelectors }
+        : {}),
       proxyBaseUrl,
       requestedUseProxy: singleEffectiveRequestedUseProxy,
-      discover,
+      discover: requestedSourceType === 'web_scrape' ? false : discover,
       discoverFallbackIcon: false,
       ...(candidateContext.outboundHeaders.authorization
         ? { authorization: candidateContext.outboundHeaders.authorization }
@@ -853,7 +896,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       return Response.json(
         {
           error: redactUrlCredentials(discovered.error),
-          field: 'url',
+          field: discovered.errorField ?? 'url',
         },
         { status: 422 },
       );
@@ -940,7 +983,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       hasStreamTitle: fallbackTitle.hasStreamTitle,
       fetchResult: resolvedFetchResult,
       defaultTitle: fallbackTitle.defaultTitle,
-      authFingerprint: candidateContext.authFingerprint,
+      authFingerprint: effectivePreviewAuthFingerprint,
       ...scopedAuth,
     };
   }

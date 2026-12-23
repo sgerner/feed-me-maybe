@@ -12,6 +12,12 @@
     type OpmlImportPreviewState,
   } from '#lib/client/opml-import.ts';
   import type { DiscoveredCandidateOption } from '#lib/components/FeedSubscriptionForm.svelte';
+  import {
+    formatPreviewPostDate,
+    type FeedPreviewCandidate,
+    type FeedPreviewResponse,
+  } from '#lib/feed-preview.ts';
+  import { parseWebScrapeSelectorsFromMetadata } from '#lib/web-scrape.ts';
   import StreamHeader from '#lib/components/StreamHeader.svelte';
   import FeedToolbar, {
     type FeedToolbarMarkAllReadConfig,
@@ -233,11 +239,19 @@
     keepRules: string;
     authUsername: string;
     userAgent: string;
+    scrapeItemSelector: string;
+    scrapeTitleSelector: string;
+    scrapeLinkSelector: string;
+    scrapeSummarySelector: string;
+    scrapeDateSelector: string;
   };
 
   function createSettingsBaseline(
     sourceFeed: FeedData | undefined,
   ): SettingsBaseline {
+    const scrapeSelectors = parseWebScrapeSelectorsFromMetadata(
+      sourceFeed?.source_metadata,
+    );
     return {
       title: String(sourceFeed?.title ?? ''),
       feedUrl: sourceFeed?.url ?? '',
@@ -261,6 +275,11 @@
       keepRules: String(sourceFeed?.keep_rules ?? ''),
       authUsername: String(sourceFeed?.auth_username ?? ''),
       userAgent: String(sourceFeed?.user_agent ?? ''),
+      scrapeItemSelector: scrapeSelectors.item_selector,
+      scrapeTitleSelector: scrapeSelectors.title_selector,
+      scrapeLinkSelector: scrapeSelectors.link_selector,
+      scrapeSummarySelector: scrapeSelectors.summary_selector ?? '',
+      scrapeDateSelector: scrapeSelectors.date_selector ?? '',
     };
   }
 
@@ -387,7 +406,12 @@
     | 'user_agent'
     | 'remove_selector'
     | 'block_rules'
-    | 'keep_rules';
+    | 'keep_rules'
+    | 'item_selector'
+    | 'title_selector'
+    | 'link_selector'
+    | 'summary_selector'
+    | 'date_selector';
 
   // Settings form state + baseline snapshot for dirty tracking
   let baseline = $state<SettingsBaseline>(initialBaseline);
@@ -453,6 +477,14 @@
   let removeSelector = $state(initialBaseline.removeSelector);
   let blockRules = $state(initialBaseline.blockRules);
   let keepRules = $state(initialBaseline.keepRules);
+  let scrapeItemSelector = $state(initialBaseline.scrapeItemSelector);
+  let scrapeTitleSelector = $state(initialBaseline.scrapeTitleSelector);
+  let scrapeLinkSelector = $state(initialBaseline.scrapeLinkSelector);
+  let scrapeSummarySelector = $state(initialBaseline.scrapeSummarySelector);
+  let scrapeDateSelector = $state(initialBaseline.scrapeDateSelector);
+  let scrapePreviewLoading = $state(false);
+  let scrapePreviewError = $state('');
+  let scrapePreviewCandidate = $state<FeedPreviewCandidate | null>(null);
   let reloadingArticles = $state(false);
 
   // Live selector preview drawer state
@@ -547,6 +579,21 @@
   const userAgentDirty = $derived(
     userAgent.trim() !== baseline.userAgent.trim(),
   );
+  const scrapeItemSelectorDirty = $derived(
+    scrapeItemSelector.trim() !== baseline.scrapeItemSelector.trim(),
+  );
+  const scrapeTitleSelectorDirty = $derived(
+    scrapeTitleSelector.trim() !== baseline.scrapeTitleSelector.trim(),
+  );
+  const scrapeLinkSelectorDirty = $derived(
+    scrapeLinkSelector.trim() !== baseline.scrapeLinkSelector.trim(),
+  );
+  const scrapeSummarySelectorDirty = $derived(
+    scrapeSummarySelector.trim() !== baseline.scrapeSummarySelector.trim(),
+  );
+  const scrapeDateSelectorDirty = $derived(
+    scrapeDateSelector.trim() !== baseline.scrapeDateSelector.trim(),
+  );
   const dirtyFieldCount = $derived(
     [
       titleDirty,
@@ -567,6 +614,11 @@
       authPasswordDirty,
       cookieHeaderDirty,
       userAgentDirty,
+      scrapeItemSelectorDirty,
+      scrapeTitleSelectorDirty,
+      scrapeLinkSelectorDirty,
+      scrapeSummarySelectorDirty,
+      scrapeDateSelectorDirty,
     ].filter(Boolean).length,
   );
   const previewSampleArticles = $derived(
@@ -595,6 +647,7 @@
     if (format === 'atom') return 'Atom';
     if (format === 'json') return 'JSON';
     if (format === 'reddit') return 'Reddit';
+    if (format === 'web_scrape') return 'Web scrape';
     return 'RSS';
   }
 
@@ -859,7 +912,12 @@
       explicitField === 'user_agent' ||
       explicitField === 'remove_selector' ||
       explicitField === 'block_rules' ||
-      explicitField === 'keep_rules'
+      explicitField === 'keep_rules' ||
+      explicitField === 'item_selector' ||
+      explicitField === 'title_selector' ||
+      explicitField === 'link_selector' ||
+      explicitField === 'summary_selector' ||
+      explicitField === 'date_selector'
     ) {
       return explicitField;
     }
@@ -1399,6 +1457,13 @@
     removeSelector = nextBaseline.removeSelector;
     blockRules = nextBaseline.blockRules;
     keepRules = nextBaseline.keepRules;
+    scrapeItemSelector = nextBaseline.scrapeItemSelector;
+    scrapeTitleSelector = nextBaseline.scrapeTitleSelector;
+    scrapeLinkSelector = nextBaseline.scrapeLinkSelector;
+    scrapeSummarySelector = nextBaseline.scrapeSummarySelector;
+    scrapeDateSelector = nextBaseline.scrapeDateSelector;
+    scrapePreviewError = '';
+    scrapePreviewCandidate = null;
     if (
       savedFeed.poll_suspended_reason !== 'auth_redirect' &&
       savedFeed.poll_suspended_reason !== 'duplicate_redirect'
@@ -1897,6 +1962,75 @@
     }
   }
 
+  async function previewWebScrapeSelectors() {
+    if (scrapePreviewLoading || saving) return;
+    const targetUrl = feedUrl.trim() || String(feed.url ?? '').trim();
+    if (!targetUrl) {
+      scrapePreviewError = 'Enter a public HTTP or HTTPS feed URL';
+      return;
+    }
+    scrapePreviewLoading = true;
+    scrapePreviewError = '';
+    scrapePreviewCandidate = null;
+    try {
+      const requestBody: Record<string, unknown> = {
+        url: targetUrl,
+        source_type: 'web_scrape',
+        item_selector: scrapeItemSelector.trim(),
+        title_selector: scrapeTitleSelector.trim(),
+        link_selector: scrapeLinkSelector.trim(),
+        ...(scrapeSummarySelector.trim()
+          ? { summary_selector: scrapeSummarySelector.trim() }
+          : {}),
+        ...(scrapeDateSelector.trim()
+          ? { date_selector: scrapeDateSelector.trim() }
+          : {}),
+        ...(useProxy ? { use_proxy: true } : {}),
+        ...(authUsername.trim() ? { auth_username: authUsername.trim() } : {}),
+        ...(authPassword.length > 0 ? { auth_password: authPassword } : {}),
+        ...(cookieHeader.trim() ? { cookie_header: cookieHeader.trim() } : {}),
+        ...(userAgent.trim() ? { user_agent: userAgent.trim() } : {}),
+      };
+      const res = await fetchWithCsrf('/api/feeds/preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(requestBody),
+      });
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        scrapePreviewError = 'Session expired — sign in to preview selectors.';
+        return;
+      }
+      const data = (await res.json().catch(() => null)) as
+        | (Partial<FeedPreviewResponse> & { error?: string; field?: string })
+        | null;
+      if (!res.ok) {
+        scrapePreviewError = data?.error || 'Failed to preview selectors';
+        if (data?.field) {
+          saveErrorField = inferSaveErrorField(data.field, scrapePreviewError);
+        }
+        return;
+      }
+      const candidate =
+        Array.isArray(data?.candidates) && data.candidates.length > 0
+          ? data.candidates[0]
+          : null;
+      if (!candidate) {
+        scrapePreviewError = 'No items extracted with these selectors.';
+        return;
+      }
+      scrapePreviewCandidate = candidate;
+    } catch {
+      scrapePreviewError =
+        'Failed to preview selectors. Check your connection and try again.';
+    } finally {
+      if (!unmounted) {
+        scrapePreviewLoading = false;
+      }
+    }
+  }
+
   async function saveSettings() {
     if (saving) return;
     const submittingCandidate = isSelectingCandidate;
@@ -2061,6 +2195,23 @@
       }
       if (userAgent.trim() !== existingUserAgent) {
         payload.user_agent = userAgent.trim();
+      }
+      if (feed.source_type === 'web_scrape') {
+        if (scrapeItemSelectorDirty) {
+          payload.item_selector = scrapeItemSelector.trim();
+        }
+        if (scrapeTitleSelectorDirty) {
+          payload.title_selector = scrapeTitleSelector.trim();
+        }
+        if (scrapeLinkSelectorDirty) {
+          payload.link_selector = scrapeLinkSelector.trim();
+        }
+        if (scrapeSummarySelectorDirty) {
+          payload.summary_selector = scrapeSummarySelector.trim();
+        }
+        if (scrapeDateSelectorDirty) {
+          payload.date_selector = scrapeDateSelector.trim();
+        }
       }
       if (submittingCandidate) {
         payload.discover = false;
@@ -4044,6 +4195,204 @@
             blank to use automatic Readability extraction.
           </span>
         </label>
+
+        {#if feed.source_type === 'web_scrape'}
+          <div
+            class="rounded-sm border border-primary-400/25 bg-primary-500/8 p-4 md:col-span-2"
+          >
+            <div class="mb-4 flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <h2 class="text-sm font-semibold text-surface-100">
+                  Web Page Scrape Selectors
+                </h2>
+                <p class="mt-0.5 text-xs text-surface-300">
+                  CSS selectors used to extract items from this HTML page on
+                  each poll.
+                </p>
+              </div>
+              <SpinnerButton
+                type="button"
+                baseClass="btn preset-tonal min-h-9 px-3 text-xs"
+                busy={scrapePreviewLoading}
+                disabled={saving || scrapePreviewLoading}
+                label="Preview selectors"
+                busyLabel="Previewing..."
+                onclick={() => void previewWebScrapeSelectors()}
+              />
+            </div>
+
+            <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
+              <label class="label block md:col-span-2">
+                <span class="mb-1 block text-sm font-medium">
+                  Item selector{@render dirtyBadge(scrapeItemSelectorDirty)}
+                </span>
+                <input
+                  class="input glass-input font-mono text-sm"
+                  type="text"
+                  bind:value={scrapeItemSelector}
+                  oninput={() => {
+                    scrapePreviewError = '';
+                    if (saveErrorField === 'item_selector') {
+                      saveError = '';
+                      saveErrorField = null;
+                    }
+                  }}
+                  placeholder="e.g., article, .changelog-entry"
+                  readonly={saving}
+                  aria-disabled={saving ? 'true' : undefined}
+                  aria-invalid={saveErrorField === 'item_selector'
+                    ? 'true'
+                    : undefined}
+                />
+              </label>
+
+              <label class="label block">
+                <span class="mb-1 block text-sm font-medium">
+                  Title selector{@render dirtyBadge(scrapeTitleSelectorDirty)}
+                </span>
+                <input
+                  class="input glass-input font-mono text-sm"
+                  type="text"
+                  bind:value={scrapeTitleSelector}
+                  oninput={() => {
+                    scrapePreviewError = '';
+                    if (saveErrorField === 'title_selector') {
+                      saveError = '';
+                      saveErrorField = null;
+                    }
+                  }}
+                  placeholder="e.g., h2, .entry-title"
+                  readonly={saving}
+                  aria-disabled={saving ? 'true' : undefined}
+                  aria-invalid={saveErrorField === 'title_selector'
+                    ? 'true'
+                    : undefined}
+                />
+              </label>
+
+              <label class="label block">
+                <span class="mb-1 block text-sm font-medium">
+                  Link selector{@render dirtyBadge(scrapeLinkSelectorDirty)}
+                </span>
+                <input
+                  class="input glass-input font-mono text-sm"
+                  type="text"
+                  bind:value={scrapeLinkSelector}
+                  oninput={() => {
+                    scrapePreviewError = '';
+                    if (saveErrorField === 'link_selector') {
+                      saveError = '';
+                      saveErrorField = null;
+                    }
+                  }}
+                  placeholder="e.g., a, h2 a"
+                  readonly={saving}
+                  aria-disabled={saving ? 'true' : undefined}
+                  aria-invalid={saveErrorField === 'link_selector'
+                    ? 'true'
+                    : undefined}
+                />
+              </label>
+
+              <label class="label block">
+                <span class="mb-1 block text-sm font-medium">
+                  Summary selector (optional){@render dirtyBadge(
+                    scrapeSummarySelectorDirty,
+                  )}
+                </span>
+                <input
+                  class="input glass-input font-mono text-sm"
+                  type="text"
+                  bind:value={scrapeSummarySelector}
+                  oninput={() => {
+                    scrapePreviewError = '';
+                    if (saveErrorField === 'summary_selector') {
+                      saveError = '';
+                      saveErrorField = null;
+                    }
+                  }}
+                  placeholder="e.g., p, .excerpt"
+                  readonly={saving}
+                  aria-disabled={saving ? 'true' : undefined}
+                  aria-invalid={saveErrorField === 'summary_selector'
+                    ? 'true'
+                    : undefined}
+                />
+              </label>
+
+              <label class="label block">
+                <span class="mb-1 block text-sm font-medium">
+                  Date selector (optional){@render dirtyBadge(
+                    scrapeDateSelectorDirty,
+                  )}
+                </span>
+                <input
+                  class="input glass-input font-mono text-sm"
+                  type="text"
+                  bind:value={scrapeDateSelector}
+                  oninput={() => {
+                    scrapePreviewError = '';
+                    if (saveErrorField === 'date_selector') {
+                      saveError = '';
+                      saveErrorField = null;
+                    }
+                  }}
+                  placeholder="e.g., time, .date"
+                  readonly={saving}
+                  aria-disabled={saving ? 'true' : undefined}
+                  aria-invalid={saveErrorField === 'date_selector'
+                    ? 'true'
+                    : undefined}
+                />
+              </label>
+            </div>
+
+            {#if scrapePreviewError}
+              <p
+                role="alert"
+                class="mt-3 rounded-sm border border-error-500/30 bg-error-500/10 px-3 py-2 text-xs text-error-300"
+              >
+                {scrapePreviewError}
+              </p>
+            {/if}
+
+            {#if scrapePreviewCandidate}
+              <div
+                class="mt-3 rounded-sm border border-white/10 bg-black/20 p-3 text-xs"
+              >
+                <p class="font-medium text-primary-200">
+                  Preview: {scrapePreviewCandidate.totalItems} item{scrapePreviewCandidate.totalItems ===
+                  1
+                    ? ''
+                    : 's'} extracted{#if scrapePreviewCandidate.matchedCount !== undefined}
+                    ({scrapePreviewCandidate.matchedCount} matched){/if}
+                </p>
+                {#if scrapePreviewCandidate.sampleItems.length > 0}
+                  <ul class="mt-2 space-y-1">
+                    {#each scrapePreviewCandidate.sampleItems as sampleItem, sampleIdx (`${sampleItem.url}-${sampleIdx}`)}
+                      <li class="flex items-baseline justify-between gap-2">
+                        <a
+                          href={sampleItem.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          class="min-w-0 flex-1 truncate text-surface-100 hover:text-primary-300 hover:underline"
+                          title={sampleItem.title}
+                        >
+                          {sampleItem.title}
+                        </a>
+                        {#if sampleItem.publishedAt !== null}
+                          <span class="shrink-0 text-[11px] text-surface-400">
+                            {formatPreviewPostDate(sampleItem.publishedAt)}
+                          </span>
+                        {/if}
+                      </li>
+                    {/each}
+                  </ul>
+                {/if}
+              </div>
+            {/if}
+          </div>
+        {/if}
 
         <div
           class="rounded-sm border border-white/10 bg-white/[0.03] p-4 md:col-span-2"

@@ -56,6 +56,13 @@ import {
 } from '#lib/server/feed-auth.ts';
 import { isRedditUrl } from '#lib/server/sources/reddit.ts';
 import {
+  hasWebScrapeSelectorFields,
+  mergeWebScrapeSourceMetadata,
+  parseWebScrapeSelectorsFromMetadata,
+  validateWebScrapeSelectors,
+  type WebScrapeSelectors,
+} from '#lib/server/sources/web-scrape.ts';
+import {
   cancelQueuedArticleWorkForFeeds,
   cancelQueuedCrawlWorkForFeeds,
   cancelQueuedFeedFetchJobsForFeeds,
@@ -291,6 +298,50 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     removeSelectorChanged = nextRemoveSelector !== existingRemoveSelector;
     updates.push('remove_selector = ?');
     values.push(nextRemoveSelector);
+  }
+
+  const isWebScrapeFeed = existing.source_type === 'web_scrape';
+  const existingWebScrapeSelectors = isWebScrapeFeed
+    ? parseWebScrapeSelectorsFromMetadata(existing.source_metadata)
+    : undefined;
+  let nextWebScrapeSelectors: WebScrapeSelectors | undefined =
+    existingWebScrapeSelectors;
+  let webScrapeSelectorsChanged = false;
+  let nextWebScrapeMetadata: string | null = null;
+
+  if (hasWebScrapeSelectorFields(body)) {
+    if (!isWebScrapeFeed) {
+      return Response.json(
+        {
+          error: 'Web scrape selectors are only supported for web_scrape feeds',
+          field: 'item_selector',
+        },
+        { status: 400 },
+      );
+    }
+    const scrapeValidation = validateWebScrapeSelectors(
+      body,
+      existingWebScrapeSelectors,
+    );
+    if (!scrapeValidation.valid) {
+      return Response.json(
+        {
+          error: scrapeValidation.error,
+          field: scrapeValidation.field,
+        },
+        { status: 400 },
+      );
+    }
+    nextWebScrapeSelectors = scrapeValidation.selectors;
+    const mergedMeta = mergeWebScrapeSourceMetadata(
+      existing.source_metadata,
+      nextWebScrapeSelectors,
+    );
+    webScrapeSelectorsChanged =
+      mergedMeta !== (existing.source_metadata ?? '{}');
+    if (webScrapeSelectorsChanged) {
+      nextWebScrapeMetadata = mergedMeta;
+    }
   }
 
   const parsedFilterRules = parseFeedFilterRulesFields(body, {
@@ -777,7 +828,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
             : !cached.useProxy ||
               (allowProxyFallback && cached.autoEnabledProxy));
 
-      let resolvedSourceType: 'reddit' | 'rss';
+      let resolvedSourceType: 'reddit' | 'rss' | 'web_scrape';
       let resolvedSourceMetadata: string;
       let resolvedAutoEnabledProxy: boolean;
       let resolvedTitle: string;
@@ -824,10 +875,16 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       } else {
         const discovered = await discoverAndValidateFeedSource({
           url,
+          ...(isWebScrapeFeed
+            ? {
+                sourceType: 'web_scrape' as const,
+                webScrapeSelectors: nextWebScrapeSelectors,
+              }
+            : {}),
           proxyBaseUrl,
           requestedUseProxy: effectiveRequestedUseProxy,
           allowProxyFallback,
-          discover,
+          discover: isWebScrapeFeed ? false : discover,
           discoverFallbackIcon: false,
           authorizeCrossOriginRedirect: targetOriginAuthorized,
           ...(outboundHeaders.authorization
@@ -944,6 +1001,13 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       if (resolvedSourceType === 'reddit') {
         updates.push('source_metadata = ?');
         values.push(resolvedSourceMetadata);
+        wroteSourceMetadata = true;
+      } else if (
+        resolvedSourceType === 'web_scrape' &&
+        nextWebScrapeMetadata !== null
+      ) {
+        updates.push('source_metadata = ?');
+        values.push(nextWebScrapeMetadata);
         wroteSourceMetadata = true;
       }
       if (resolvedAutoEnabledProxy) {
@@ -1172,6 +1236,12 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
 
     const discovered = await discoverAndValidateFeedSource({
       url: validatedExistingUrl,
+      ...(isWebScrapeFeed
+        ? {
+            sourceType: 'web_scrape' as const,
+            webScrapeSelectors: nextWebScrapeSelectors,
+          }
+        : {}),
       proxyBaseUrl,
       requestedUseProxy: effectiveRequestedUseProxy,
       allowProxyFallback: false,
@@ -1209,6 +1279,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   if (
     !urlChanged &&
     (reloadArticles ||
+      webScrapeSelectorsChanged ||
       (fullTextEnabledNow &&
         (cssSelectorChanged ||
           removeSelectorChanged ||
@@ -1217,6 +1288,9 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   ) {
     updates.push('etag = NULL', 'last_modified_header = NULL');
   }
+
+  let pendingSourceMetadataUpdate =
+    !urlChanged && webScrapeSelectorsChanged ? nextWebScrapeMetadata : null;
 
   const recoveredUnreadableSuspension =
     !unreadableAfterPatchError &&
@@ -1231,11 +1305,9 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         !isRedirectSuspended));
 
   if (!urlChanged && canClearSuspensionWithoutUrlChange) {
-    if (
-      extractPendingRedirectUrlFromMetadata(existing.source_metadata) !== null
-    ) {
-      updates.push('source_metadata = ?');
-      values.push(clearPendingRedirectMetadata(existing.source_metadata));
+    const baseMeta = pendingSourceMetadataUpdate ?? existing.source_metadata;
+    if (extractPendingRedirectUrlFromMetadata(baseMeta) !== null) {
+      pendingSourceMetadataUpdate = clearPendingRedirectMetadata(baseMeta);
     }
     updates.push(
       'error_count = 0',
@@ -1247,6 +1319,11 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     if (authOrHeadersChanged || recoveredUnreadableSuspension) {
       updates.push('last_fetch_at = NULL');
     }
+  }
+
+  if (pendingSourceMetadataUpdate !== null) {
+    updates.push('source_metadata = ?');
+    values.push(pendingSourceMetadataUpdate);
   }
 
   if (updates.length === 0) {

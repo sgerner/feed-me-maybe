@@ -30,6 +30,12 @@ import {
   tryDiscoverPlatformSource,
 } from '#lib/server/sources/platforms.ts';
 import {
+  fetchWebScrapeSource,
+  mergeWebScrapeSourceMetadata,
+  type WebScrapeSelectorField,
+  type WebScrapeSelectors,
+} from '#lib/server/sources/web-scrape.ts';
+import {
   cancelQueuedWorkForClearedArticles,
   enqueueFeedFetch,
   enqueueUnreadStubCrawlsForFeed,
@@ -1283,22 +1289,24 @@ function resolveDiscoveredCandidateTitle(
 export type DiscoveredFeedSource =
   | {
       ok: true;
-      sourceType: 'reddit' | 'rss';
+      sourceType: 'reddit' | 'rss' | 'web_scrape';
       normalizedUrl: string;
       sourceMetadata: string;
       useProxy: boolean;
       autoEnabledProxy: boolean;
       fetchResult: FetchResult;
       defaultTitle: string;
-      format: FeedFormat | 'reddit';
+      format: FeedFormat | 'reddit' | 'web_scrape';
       blogrollUrl?: string;
+      matchedCount?: number;
       candidates: DiscoveredFeedCandidate[];
       usedHtmlDiscovery?: boolean;
     }
   | {
       ok: false;
-      sourceType: 'reddit' | 'rss';
+      sourceType: 'reddit' | 'rss' | 'web_scrape';
       error: string;
+      errorField?: WebScrapeSelectorField | 'url';
       useProxy: boolean;
       fetchResult: FetchResult;
     };
@@ -1364,6 +1372,8 @@ function resolveCrossOriginAuthTarget(
 
 export async function discoverAndValidateFeedSource(input: {
   url: string;
+  sourceType?: 'web_scrape';
+  webScrapeSelectors?: WebScrapeSelectors;
   proxyBaseUrl?: string;
   requestedUseProxy?: boolean;
   allowProxyFallback?: boolean;
@@ -1376,6 +1386,8 @@ export async function discoverAndValidateFeedSource(input: {
 }): Promise<DiscoveredFeedSource> {
   const {
     url,
+    sourceType: requestedSourceType,
+    webScrapeSelectors,
     proxyBaseUrl,
     requestedUseProxy = false,
     allowProxyFallback = true,
@@ -1401,6 +1413,77 @@ export async function discoverAndValidateFeedSource(input: {
       overallDeadline,
       AbortSignal.timeout(DISCOVERY_ATTEMPT_TIMEOUT_MS),
     ]);
+
+  if (requestedSourceType === 'web_scrape') {
+    if (!webScrapeSelectors) {
+      return {
+        ok: false,
+        sourceType: 'web_scrape',
+        error: 'item_selector is required',
+        errorField: 'item_selector',
+        useProxy: false,
+        fetchResult: {
+          success: false,
+          items: [],
+          error: 'item_selector is required',
+        },
+      };
+    }
+
+    let useProxy = Boolean(requestedUseProxy && effectiveProxyBaseUrl);
+    let autoEnabledProxy = false;
+    let validation = await fetchWebScrapeSource(url, webScrapeSelectors, {
+      proxyBaseUrl: useProxy ? effectiveProxyBaseUrl : undefined,
+      deadline: nextAttemptDeadline(),
+      ...authFetchOptions,
+    });
+    if (
+      !validation.success &&
+      !validation.errorField &&
+      !useProxy &&
+      allowProxyFallback &&
+      effectiveProxyBaseUrl &&
+      !overallDeadline.aborted
+    ) {
+      const proxied = await fetchWebScrapeSource(url, webScrapeSelectors, {
+        proxyBaseUrl: effectiveProxyBaseUrl,
+        deadline: nextAttemptDeadline(),
+        ...authFetchOptions,
+      });
+      if (proxied.success) {
+        validation = proxied;
+        useProxy = true;
+        autoEnabledProxy = true;
+      }
+    }
+    if (!validation.success) {
+      return {
+        ok: false,
+        sourceType: 'web_scrape',
+        error: validation.error || 'Failed to scrape web page',
+        ...(validation.errorField ? { errorField: validation.errorField } : {}),
+        useProxy,
+        fetchResult: validation,
+      };
+    }
+
+    const normalizedUrl = normalizeFeedUrl(validation.subscriptionUrl || url);
+    return {
+      ok: true,
+      sourceType: 'web_scrape',
+      normalizedUrl,
+      sourceMetadata: mergeWebScrapeSourceMetadata('{}', webScrapeSelectors),
+      useProxy,
+      autoEnabledProxy,
+      fetchResult: validation,
+      defaultTitle: validation.title || normalizedUrl,
+      format: 'web_scrape',
+      ...(validation.matchedCount !== undefined
+        ? { matchedCount: validation.matchedCount }
+        : {}),
+      candidates: [],
+    };
+  }
 
   if (isRedditUrl(url)) {
     const redditSource = normalizeRedditUrl(url);

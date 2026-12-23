@@ -1,4 +1,5 @@
-export type FeedPreviewFormat = 'rss' | 'atom' | 'json' | 'reddit';
+export type FeedPreviewFormat =
+  'rss' | 'atom' | 'json' | 'reddit' | 'web_scrape';
 
 export type FeedPreviewSampleItem = {
   title: string;
@@ -23,6 +24,7 @@ export type FeedPreviewCandidate = {
   enabled?: boolean;
   pollSuspendedReason?: string | null;
   totalItems: number;
+  matchedCount?: number;
   latestPostAt: number | null;
   recentPostCount30d: number;
   postsPerWeek: number;
@@ -33,7 +35,7 @@ export type FeedPreviewCandidate = {
 
 export type FeedPreviewResponse = {
   requestedUrl: string;
-  sourceType: 'reddit' | 'rss';
+  sourceType: 'reddit' | 'rss' | 'web_scrape';
   blogrollUrl?: string;
   candidates: FeedPreviewCandidate[];
 };
