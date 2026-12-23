@@ -5795,4 +5795,37 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     expect(subscribedButtons).toHaveLength(0);
     await subscribedMounted.unmountPage();
   });
+
+  it('routes standalone saved page badge and F shortcut to /saved and hides feed selector links', async () => {
+    const mounted = await mountReaderPage({
+      articleOverrides: {
+        feed_id: 'saved-pages-virtual-id',
+        feed_title: 'Saved Pages',
+        feed_url: 'internal://saved-pages',
+        saved: true,
+        url: 'https://example.com/standalone-article',
+      },
+    });
+
+    const badgeLink = mounted.target.querySelector<HTMLAnchorElement>(
+      'a[title="Open Saved Pages (F)"]',
+    );
+    expect(badgeLink).toBeTruthy();
+    expect(badgeLink?.getAttribute('href')).toBe('/saved');
+
+    // Feed CSS selector settings links should not point to /feeds/[id]
+    const selectorLinks = Array.from(
+      mounted.target.querySelectorAll<HTMLAnchorElement>('a[href*="/feeds/"]'),
+    );
+    expect(selectorLinks).toHaveLength(0);
+
+    // Pressing F navigates to /saved instead of /feeds/[id]
+    expect(mounted.triggerShortcut('F').handled).toBe(true);
+    await mounted.flushUi();
+    expect(globalThis.__readerPageTestMocks?.goto).toHaveBeenCalledWith(
+      '/saved',
+    );
+
+    await mounted.unmountPage();
+  });
 });

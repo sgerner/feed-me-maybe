@@ -36,6 +36,7 @@ import {
   writeFaviconRetryMetadata,
 } from '#lib/server/feed/favicon.ts';
 import { isPermanentSafeFetchError } from '#lib/server/network.ts';
+import { isSavedPagesFeedRow } from '#lib/server/saved-pages.ts';
 import {
   isRedditUrl,
   normalizeRedditUrl,
@@ -589,7 +590,7 @@ export async function ingestFeed(
       }
     | undefined;
 
-  if (!feedRecord) {
+  if (!feedRecord || isSavedPagesFeedRow(feedRecord)) {
     return makeMissingFeedIngestResult(feedId);
   }
 

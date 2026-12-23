@@ -18,6 +18,7 @@ import {
 } from '#lib/server/feed/fetcher.ts';
 import { withFallbackIcon } from '#lib/server/feed/favicon.ts';
 import { coerceText } from '#lib/server/normalization.ts';
+import { excludeSavedPagesFeedSql } from '#lib/server/saved-pages.ts';
 import {
   fetchRedditSource,
   isRedditUrl,
@@ -962,8 +963,11 @@ export function findExistingRedditFeedId(
 export function getFeedExists(
   feedId: string,
 ): { id: string; enabled: number } | undefined {
-  return getDb()
-    .prepare('SELECT id, enabled FROM feeds WHERE id = ?')
+  const db = getDb();
+  return db
+    .prepare(
+      `SELECT id, enabled FROM feeds WHERE id = ? AND ${excludeSavedPagesFeedSql(undefined, db)}`,
+    )
     .get(feedId) as { id: string; enabled: number } | undefined;
 }
 

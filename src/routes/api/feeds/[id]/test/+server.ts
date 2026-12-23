@@ -23,6 +23,7 @@ import { validatePublicUrl } from '#lib/server/network.ts';
 import { coerceText } from '#lib/server/normalization.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
+import { excludeSavedPagesFeedSql } from '#lib/server/saved-pages.ts';
 import { isRedditUrl } from '#lib/server/sources/reddit.ts';
 
 type StoredFeedRow = {
@@ -54,7 +55,8 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
               auth_username, auth_password, cookie_header, user_agent,
               poll_suspended_reason
        FROM feeds
-       WHERE id = ?`,
+       WHERE id = ?
+         AND ${excludeSavedPagesFeedSql(undefined, db)}`,
     )
     .get(params.id) as StoredFeedRow | undefined;
 

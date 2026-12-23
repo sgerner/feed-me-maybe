@@ -20,6 +20,7 @@ import { hasConfiguredProxy } from '#lib/server/proxy.ts';
 import { getFeedArticles } from '#lib/server/feed/articles.ts';
 import { redactUrlCredentials } from '#lib/server/opml.ts';
 import { parseArticleSort } from '#lib/server/ranking.ts';
+import { excludeSavedPagesFeedSql } from '#lib/server/saved-pages.ts';
 import {
   getGlobalAutoMarkReadDays,
   getGlobalStreamDefaults,
@@ -65,7 +66,9 @@ export const load: PageServerLoad = async ({ locals, params, url }) => {
     .prepare(
       `SELECT f.*,
               (SELECT COUNT(*) FROM articles a WHERE a.feed_id = f.id AND COALESCE(a.saved, 0) = 1) AS saved_count
-       FROM feeds f WHERE f.id = ?`,
+       FROM feeds f
+       WHERE f.id = ?
+         AND ${excludeSavedPagesFeedSql('f', db)}`,
     )
     .get(feedId) as Record<string, unknown> | undefined;
   if (!rawFeed) {

@@ -22,6 +22,7 @@ import {
   pruneOperationalHistory,
   recordAppError,
 } from '#lib/server/logging.ts';
+import { excludeSavedPagesFeedSql } from '#lib/server/saved-pages.ts';
 import * as webhooksModule from '#lib/server/webhooks.ts';
 
 const INITIAL_POLL_DELAY_MS = 1_000;
@@ -138,14 +139,16 @@ export function scheduleNextPoll(delayMs?: number): void {
   }, nextDelay);
 }
 
-function getPollableFeeds() {
-  return getDb()
+export function getPollableFeeds() {
+  const db = getDb();
+  return db
     .prepare(
       `
         SELECT id, last_fetch_at, poll_interval_mins, fetch_count_since_change, error_count, last_fetch_status
         FROM feeds
         WHERE enabled = 1
           AND COALESCE(poll_suspended_reason, '') = ''
+          AND ${excludeSavedPagesFeedSql(undefined, db)}
       `,
     )
     .all() as Array<{

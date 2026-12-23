@@ -1,7 +1,9 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { getDb } from '#lib/server/db/index.ts';
 import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
+import { ingestFeed } from '#lib/server/feed/ingester.ts';
 import { exportOpml } from '#lib/server/opml.ts';
+import { getPollableFeeds } from '#lib/server/poller.ts';
 import { buildGlobalStreamFilter } from '#lib/server/ranking.ts';
 import {
   getOrCreateSavedPagesFeed,
@@ -11,7 +13,22 @@ import {
 } from '#lib/server/saved-pages.ts';
 import { load as loadLayout } from '../../routes/+layout.server';
 import { GET as getFeedsApi } from '../../routes/api/feeds/+server';
+import {
+  DELETE as deleteFeedApi,
+  GET as getFeedApi,
+  PATCH as patchFeedApi,
+} from '../../routes/api/feeds/[id]/+server';
+import { POST as postClearFeedApi } from '../../routes/api/feeds/[id]/clear/+server';
+import { POST as postDiscoverReplacementApi } from '../../routes/api/feeds/[id]/discover-replacement/+server';
+import { POST as postPreviewSelectorApi } from '../../routes/api/feeds/[id]/preview-selector/+server';
+import {
+  GET as getRefreshFeedApi,
+  POST as postRefreshFeedApi,
+} from '../../routes/api/feeds/[id]/refresh/+server';
+import { POST as postTestFeedApi } from '../../routes/api/feeds/[id]/test/+server';
+import { POST as postBatchFeedsApi } from '../../routes/api/feeds/batch/+server';
 import { load as loadFeedsPage } from '../../routes/feeds/+page.server';
+import { load as loadFeedDetailPage } from '../../routes/feeds/[id]/+page.server';
 import { load as loadStatusPage } from '../../routes/settings/status/+page.server';
 
 describe('hidden saved_pages virtual feed', () => {
@@ -177,5 +194,359 @@ describe('hidden saved_pages virtual feed', () => {
       )
       .all(...globalFilter.params) as Array<{ id: string }>;
     expect(globalRows.map((r) => r.id)).toEqual(['rss-art-read-1']);
+  });
+
+  it('rejects /feeds/[id] load and single-feed + per-feed action endpoints for saved_pages while keeping saved articles intact', async () => {
+    const db = getDb();
+    const now = 1_700_000_000_000;
+    const virtualFeed = getOrCreateSavedPagesFeed(db, now);
+
+    db.prepare(
+      `INSERT INTO articles (
+         id, feed_id, url, title, saved, saved_at, read, fetched_at, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, 1, ?, 0, ?, ?, ?)`,
+    ).run(
+      'saved-page-1',
+      virtualFeed.id,
+      'https://example.com/standalone-page',
+      'Standalone Page',
+      now,
+      now,
+      now,
+      now,
+    );
+
+    const authLocals = { sessionId: 'sess-1' };
+    const makeJsonRequest = (body: Record<string, unknown>) =>
+      new Request('http://localhost/api/feeds/test', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+
+    // /feeds/[id] page load throws 404
+    await expect(
+      loadFeedDetailPage({
+        locals: authLocals,
+        params: { id: virtualFeed.id },
+        url: new URL(`http://localhost/feeds/${virtualFeed.id}`),
+      } as unknown as Parameters<typeof loadFeedDetailPage>[0]),
+    ).rejects.toMatchObject({ status: 404 });
+
+    // GET /api/feeds/[id] -> 404
+    const getRes = await getFeedApi({
+      locals: authLocals,
+      params: { id: virtualFeed.id },
+    } as unknown as Parameters<typeof getFeedApi>[0]);
+    expect(getRes.status).toBe(404);
+
+    // PATCH /api/feeds/[id] -> 404 and row remains unchanged
+    const patchRes = await patchFeedApi({
+      locals: authLocals,
+      params: { id: virtualFeed.id },
+      request: new Request(`http://localhost/api/feeds/${virtualFeed.id}`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ enabled: true, hide_globally: false }),
+      }),
+    } as unknown as Parameters<typeof patchFeedApi>[0]);
+    expect(patchRes.status).toBe(404);
+
+    // DELETE /api/feeds/[id] -> 404 and virtual feed + saved article remain intact
+    const deleteRes = await deleteFeedApi({
+      locals: authLocals,
+      params: { id: virtualFeed.id },
+    } as unknown as Parameters<typeof deleteFeedApi>[0]);
+    expect(deleteRes.status).toBe(404);
+
+    // Per-feed helper endpoints -> 404
+    const clearRes = await postClearFeedApi({
+      locals: authLocals,
+      params: { id: virtualFeed.id },
+    } as unknown as Parameters<typeof postClearFeedApi>[0]);
+    expect(clearRes.status).toBe(404);
+
+    const getRefreshRes = await getRefreshFeedApi({
+      locals: authLocals,
+      params: { id: virtualFeed.id },
+      url: new URL(`http://localhost/api/feeds/${virtualFeed.id}/refresh`),
+    } as unknown as Parameters<typeof getRefreshFeedApi>[0]);
+    expect(getRefreshRes.status).toBe(404);
+
+    const postRefreshRes = await postRefreshFeedApi({
+      locals: authLocals,
+      params: { id: virtualFeed.id },
+      request: makeJsonRequest({ force: true }),
+    } as unknown as Parameters<typeof postRefreshFeedApi>[0]);
+    expect(postRefreshRes.status).toBe(404);
+
+    const discoverRes = await postDiscoverReplacementApi({
+      locals: authLocals,
+      params: { id: virtualFeed.id },
+    } as unknown as Parameters<typeof postDiscoverReplacementApi>[0]);
+    expect(discoverRes.status).toBe(404);
+
+    const previewRes = await postPreviewSelectorApi({
+      locals: authLocals,
+      params: { id: virtualFeed.id },
+      request: makeJsonRequest({ css_selector: 'article' }),
+    } as unknown as Parameters<typeof postPreviewSelectorApi>[0]);
+    expect(previewRes.status).toBe(404);
+
+    const testRes = await postTestFeedApi({
+      locals: authLocals,
+      params: { id: virtualFeed.id },
+      request: makeJsonRequest({}),
+    } as unknown as Parameters<typeof postTestFeedApi>[0]);
+    expect(testRes.status).toBe(404);
+
+    // Verify virtual feed and standalone saved article were not modified or deleted
+    const feedRow = db
+      .prepare('SELECT id, enabled, hide_globally FROM feeds WHERE id = ?')
+      .get(virtualFeed.id) as
+      { id: string; enabled: number; hide_globally: number } | undefined;
+    expect(feedRow).toEqual({
+      id: virtualFeed.id,
+      enabled: 0,
+      hide_globally: 1,
+    });
+    const savedArticle = db
+      .prepare('SELECT id, saved, cleared_at FROM articles WHERE id = ?')
+      .get('saved-page-1') as
+      { id: string; saved: number; cleared_at: number | null } | undefined;
+    expect(savedArticle).toEqual({
+      id: 'saved-page-1',
+      saved: 1,
+      cleared_at: null,
+    });
+  });
+
+  it('skips saved_pages in batch actions (both virtual-only and mixed batches) while processing real feeds', async () => {
+    const db = getDb();
+    const now = 1_700_000_000_000;
+    const virtualFeed = getOrCreateSavedPagesFeed(db, now);
+
+    db.prepare(
+      `INSERT INTO articles (
+         id, feed_id, url, title, saved, saved_at, read, fetched_at, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, 1, ?, 0, ?, ?, ?)`,
+    ).run(
+      'saved-page-batch-1',
+      virtualFeed.id,
+      'https://example.com/standalone-batch',
+      'Standalone Batch Page',
+      now,
+      now,
+      now,
+      now,
+    );
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, category, enabled, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 0, ?, ?)`,
+    ).run(
+      'rss-feed-batch-1',
+      'https://blog.example.com/batch.xml',
+      'Batch Blog',
+      'OldCat',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles (
+         id, feed_id, url, title, saved, read, fetched_at, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, 0, 0, ?, ?, ?)`,
+    ).run(
+      'rss-art-batch-1',
+      'rss-feed-batch-1',
+      'https://blog.example.com/batch-post',
+      'Batch Post',
+      now,
+      now,
+      now,
+    );
+
+    const runBatch = async (payload: Record<string, unknown>) => {
+      const res = await postBatchFeedsApi({
+        locals: { sessionId: 'sess-1' },
+        request: new Request('http://localhost/api/feeds/batch', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(payload),
+        }),
+      } as unknown as Parameters<typeof postBatchFeedsApi>[0]);
+      expect(res.status).toBe(200);
+      return (await res.json()) as {
+        success: boolean;
+        updated: number;
+        queued?: number;
+        deletedArticleIds?: string[];
+      };
+    };
+
+    // Virtual-only batch actions are all no-ops
+    for (const action of [
+      'enable',
+      'retry',
+      'refresh',
+      'disable',
+      'set_category',
+      'delete',
+    ] as const) {
+      const body = await runBatch({
+        action,
+        feedIds: [virtualFeed.id],
+        ...(action === 'set_category' ? { category: 'News' } : {}),
+      });
+      expect(body.updated).toBe(0);
+      if (action === 'retry' || action === 'refresh') {
+        expect(body.queued).toBe(0);
+      }
+      if (action === 'delete') {
+        expect(body.deletedArticleIds).toEqual([]);
+      }
+    }
+
+    // Mixed batch: enable processes real feed, skips virtual feed
+    const enableMixed = await runBatch({
+      action: 'enable',
+      feedIds: ['rss-feed-batch-1', virtualFeed.id],
+    });
+    expect(enableMixed.updated).toBe(1);
+    expect(
+      (
+        db
+          .prepare('SELECT enabled FROM feeds WHERE id = ?')
+          .get('rss-feed-batch-1') as { enabled: number }
+      ).enabled,
+    ).toBe(1);
+    expect(
+      (
+        db
+          .prepare('SELECT enabled FROM feeds WHERE id = ?')
+          .get(virtualFeed.id) as { enabled: number }
+      ).enabled,
+    ).toBe(0);
+
+    // Mixed batch: set_category updates real feed only
+    const categoryMixed = await runBatch({
+      action: 'set_category',
+      feedIds: ['rss-feed-batch-1', virtualFeed.id],
+      category: 'Tech',
+    });
+    expect(categoryMixed.updated).toBe(1);
+    expect(
+      (
+        db
+          .prepare('SELECT category FROM feeds WHERE id = ?')
+          .get('rss-feed-batch-1') as { category: string }
+      ).category,
+    ).toBe('Tech');
+    expect(
+      (
+        db
+          .prepare('SELECT category FROM feeds WHERE id = ?')
+          .get(virtualFeed.id) as { category: string | null }
+      ).category,
+    ).toBe('');
+
+    // Mixed batch: retry / refresh / disable process real feed only
+    const retryMixed = await runBatch({
+      action: 'retry',
+      feedIds: ['rss-feed-batch-1', virtualFeed.id],
+    });
+    expect(retryMixed.updated).toBe(1);
+
+    const refreshMixed = await runBatch({
+      action: 'refresh',
+      feedIds: ['rss-feed-batch-1', virtualFeed.id],
+    });
+    expect(refreshMixed.updated).toBe(1);
+
+    const disableMixed = await runBatch({
+      action: 'disable',
+      feedIds: ['rss-feed-batch-1', virtualFeed.id],
+    });
+    expect(disableMixed.updated).toBe(1);
+
+    // Mixed batch: delete deletes real feed + its article, keeps virtual feed + saved page intact
+    const deleteMixed = await runBatch({
+      action: 'delete',
+      feedIds: ['rss-feed-batch-1', virtualFeed.id],
+    });
+    expect(deleteMixed.updated).toBe(1);
+    expect(deleteMixed.deletedArticleIds).toEqual(['rss-art-batch-1']);
+    expect(
+      db.prepare('SELECT id FROM feeds WHERE id = ?').get('rss-feed-batch-1'),
+    ).toBeUndefined();
+    expect(
+      db.prepare('SELECT id FROM feeds WHERE id = ?').get(virtualFeed.id),
+    ).toBeDefined();
+    expect(
+      db
+        .prepare('SELECT id FROM articles WHERE id = ?')
+        .get('saved-page-batch-1'),
+    ).toBeDefined();
+  });
+
+  it('excludes saved_pages from getPollableFeeds, ingestFeed, and /settings/status even if enabled or errored in DB', async () => {
+    const db = getDb();
+    const now = 1_700_000_000_000;
+    const virtualFeed = getOrCreateSavedPagesFeed(db, now);
+
+    // Simulate a legacy DB where saved_pages was mutated to enabled = 1 with errors.
+    db.prepare(
+      `UPDATE feeds
+       SET enabled = 1,
+           error_count = 3,
+           last_error = 'Invalid URL',
+           last_fetch_status = 'error'
+       WHERE id = ?`,
+    ).run(virtualFeed.id);
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, error_count, last_error, last_fetch_status, created_at, updated_at)
+       VALUES (?, ?, ?, 1, 2, 'Timeout', 'error', ?, ?)`,
+    ).run(
+      'rss-feed-failing',
+      'https://blog.example.com/failing.xml',
+      'Failing Blog',
+      now,
+      now,
+    );
+
+    // getPollableFeeds must skip the virtual feed even when enabled = 1
+    expect(getPollableFeeds().map((f) => f.id)).toEqual(['rss-feed-failing']);
+
+    // ingestFeed must refuse to ingest the virtual feed
+    const ingestResult = await ingestFeed({
+      feedId: virtualFeed.id,
+      now,
+    });
+    expect(ingestResult.success).toBe(false);
+    expect(ingestResult.error).toBe('Feed not found');
+
+    // /settings/status failingFeeds must exclude the virtual feed
+    const statusFailing = (await loadStatusPage({
+      locals: { sessionId: 'sess-1' },
+    } as unknown as Parameters<typeof loadStatusPage>[0])) as {
+      failingFeeds: Array<{ id: string }>;
+      suspendedFeeds: Array<{ id: string }>;
+    };
+    expect(statusFailing.failingFeeds.map((f) => f.id)).toEqual([
+      'rss-feed-failing',
+    ]);
+    expect(statusFailing.suspendedFeeds).toEqual([]);
+
+    // Also verify suspendedFeeds excludes the virtual feed if poll_suspended_reason is set
+    db.prepare(
+      `UPDATE feeds SET poll_suspended_reason = 'error_limit' WHERE id = ?`,
+    ).run(virtualFeed.id);
+    const statusSuspended = (await loadStatusPage({
+      locals: { sessionId: 'sess-1' },
+    } as unknown as Parameters<typeof loadStatusPage>[0])) as {
+      suspendedFeeds: Array<{ id: string }>;
+    };
+    expect(statusSuspended.suspendedFeeds).toEqual([]);
   });
 });

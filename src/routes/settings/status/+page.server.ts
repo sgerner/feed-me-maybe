@@ -421,6 +421,7 @@ export const load: PageServerLoad = async ({ locals }) => {
      WHERE enabled = 1
        AND COALESCE(poll_suspended_reason, '') = ''
        AND (error_count > 0 OR last_fetch_status = 'error')
+       AND ${excludeSavedPagesFeedSql(undefined, db)}
      ORDER BY error_count DESC, id LIMIT 25`,
       )
       .all() as Array<{
@@ -443,6 +444,7 @@ export const load: PageServerLoad = async ({ locals }) => {
      FROM feeds
      WHERE enabled = 1
        AND COALESCE(poll_suspended_reason, '') != ''
+       AND ${excludeSavedPagesFeedSql(undefined, db)}
      ORDER BY updated_at DESC, id LIMIT 25`,
     )
     .all() as Array<{
