@@ -6777,7 +6777,7 @@ describe('previewOpml and selective importOpml', () => {
     expect(byUrl.get(urls.never)?.fmmAutoMarkReadDays).toBe('0');
     expect(byUrl.get(urls.thirty)?.fmmAutoMarkReadDays).toBe('30');
     expect(byUrl.get(urls.max)?.fmmAutoMarkReadDays).toBe('365');
-    expect(byUrl.get(urls.inherit)?.fmmAutoMarkReadDays).toBeUndefined();
+    expect(byUrl.get(urls.inherit)?.fmmAutoMarkReadDays).toBe('');
 
     // Re-importing the exact same export reports no net changes
     const noopResult = importOpml(exported);
@@ -6888,7 +6888,7 @@ describe('previewOpml and selective importOpml', () => {
     expect(afterBlank.auto_mark_read_days).toBeNull();
   });
 
-  it('preserves auto_mark_read_days on third-party and legacy FMM imports while clearing on modern full FMM exports', () => {
+  it('preserves auto_mark_read_days on third-party and legacy FMM imports including full exports that predate the attribute', () => {
     const db = getDb();
     const feedUrl = 'https://amr-clear-preserve.example/rss.xml';
     const now = Date.now();
@@ -6932,21 +6932,43 @@ describe('previewOpml and selective importOpml', () => {
       ).auto_mark_read_days,
     ).toBe(0);
 
-    // 3. Modern full FMM export (with fmmHideGlobally) and omitted fmmAutoMarkReadDays clears to null
+    // 3. Full FMM export (with fmmHideGlobally) predating fmmAutoMarkReadDays preserves override
     const modernFmmResult = importOpml(`<?xml version="1.0" encoding="UTF-8"?>
 <opml version="1.0"><body>
   <outline text="Auto-Mark Preserve" type="rss" xmlUrl="${feedUrl}"
     fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="false" fmmPollIntervalMins="15" fmmCustomTitle="false" fmmHideGlobally="false"/>
 </body></opml>`);
-    expect(modernFmmResult.updated).toBe(1);
-    expect(modernFmmResult.unchanged).toBe(0);
+    expect(modernFmmResult.updated).toBe(0);
+    expect(modernFmmResult.unchanged).toBe(1);
     expect(
       (
         db
           .prepare('SELECT auto_mark_read_days FROM feeds WHERE url = ?')
           .get(feedUrl) as { auto_mark_read_days: number | null }
       ).auto_mark_read_days,
-    ).toBeNull();
+    ).toBe(0);
+  });
+
+  it('clears an existing override when a null auto_mark_read_days is round-tripped', () => {
+    const db = getDb();
+    const feedUrl = 'https://amr-null-round-trip.example/rss.xml';
+    const now = Date.now();
+    db.prepare('DELETE FROM feeds WHERE url = ?').run(feedUrl);
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, created_at, updated_at)
+       VALUES ('feed-amr-null-trip', ?, 'Null Round Trip', ?, ?)`,
+    ).run(feedUrl, now, now);
+    const exported = exportOpml({ feedIds: ['feed-amr-null-trip'] });
+    db.prepare('UPDATE feeds SET auto_mark_read_days = 0 WHERE url = ?').run(
+      feedUrl,
+    );
+
+    expect(importOpml(exported).updated).toBe(1);
+    expect(
+      db
+        .prepare('SELECT auto_mark_read_days FROM feeds WHERE url = ?')
+        .get(feedUrl),
+    ).toEqual({ auto_mark_read_days: null });
   });
 
   it('preserves unread articles in expireAgingUnreadArticles after OPML round-trip of a feed with auto_mark_read_days = 0', () => {

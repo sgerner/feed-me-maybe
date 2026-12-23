@@ -378,19 +378,11 @@ function renderOutlineAttributes(feed: OpmlExportFeedRow): string {
   ) {
     attrs.push(`fmmPollIntervalMins="${Number(feed.poll_interval_mins)}"`);
   }
-  if (
-    feed.auto_mark_read_days !== undefined &&
-    feed.auto_mark_read_days !== null
-  ) {
-    const autoMarkReadDays = Number(feed.auto_mark_read_days);
-    if (
-      Number.isInteger(autoMarkReadDays) &&
-      autoMarkReadDays >= MIN_AUTO_MARK_READ_DAYS &&
-      autoMarkReadDays <= MAX_AUTO_MARK_READ_DAYS
-    ) {
-      attrs.push(`fmmAutoMarkReadDays="${autoMarkReadDays}"`);
-    }
-  }
+  // Always emitted: blank means "inherit" (clear on import), absent means "preserve".
+  const autoMarkReadDays = parseOpmlAutoMarkReadDays(
+    String(feed.auto_mark_read_days ?? ''),
+  );
+  attrs.push(`fmmAutoMarkReadDays="${autoMarkReadDays ?? ''}"`);
   if (feed.custom_title !== undefined && feed.custom_title !== null) {
     attrs.push(
       `fmmCustomTitle="${Number(feed.custom_title) ? 'true' : 'false'}"`,
@@ -2226,8 +2218,6 @@ export function importOpml(
                   nextAutoMarkReadDays = parsedAutoMarkReadDays;
                 }
               }
-            } else if (canClearModernFmmFields) {
-              nextAutoMarkReadDays = null;
             }
 
             const existingHideGlobally = existing.hide_globally ? 1 : 0;

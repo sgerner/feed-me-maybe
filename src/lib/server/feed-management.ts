@@ -1195,7 +1195,8 @@ export function dispatchAllFeedsRefresh(options: { force: boolean }): {
   const db = getDb();
   const feeds = db
     .prepare(
-      "SELECT id FROM feeds WHERE enabled = 1 AND COALESCE(poll_suspended_reason, '') = ''",
+      `SELECT id FROM feeds WHERE enabled = 1 AND COALESCE(poll_suspended_reason, '') = ''
+         AND ${excludeSavedPagesFeedSql(undefined, db)}`,
     )
     .all() as {
     id: string;
