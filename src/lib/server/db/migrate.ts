@@ -2433,6 +2433,27 @@ const migrations: Migration[] = [
       ensureColumn(db, 'feeds', 'auto_mark_read_days', 'INTEGER');
     },
   },
+  {
+    version: 243,
+    name: 'article_highlights',
+    apply: (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS article_highlights (
+          id TEXT PRIMARY KEY,
+          article_id TEXT NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
+          quote_text TEXT NOT NULL,
+          prefix_text TEXT NOT NULL DEFAULT '',
+          suffix_text TEXT NOT NULL DEFAULT '',
+          note TEXT NOT NULL DEFAULT '',
+          body_origin TEXT NOT NULL DEFAULT '',
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_article_highlights_article_created
+          ON article_highlights(article_id, created_at);
+      `);
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {

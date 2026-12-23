@@ -285,4 +285,72 @@ describe('reader Markdown copy and download actions', () => {
     expect(text).toContain('# Markdown Export: Deep Dive');
     expect(text).toContain('```ts\nconst ok = true;\n```');
   });
+
+  it('includes saved highlights and notes in document order when copying Markdown', async () => {
+    const writeText = vi.fn(async () => undefined);
+    vi.stubGlobal('navigator', {
+      ...domEnv.window.navigator,
+      clipboard: { writeText },
+    });
+
+    mounted = mount(ArticlePage, {
+      target: domEnv.container,
+      props: {
+        data: makeArticleData(
+          {
+            content:
+              '<p>Alpha opening sentence.</p><p>Omega closing sentence.</p>',
+          },
+          {
+            highlights: [
+              {
+                id: 'hl-2',
+                articleId: 'art-md-1',
+                quoteText: 'Omega closing sentence.',
+                prefixText: '',
+                suffixText: '',
+                note: 'Ending takeaway',
+                bodyOrigin: 'feed',
+                createdAt: 1000,
+                updatedAt: 1000,
+              },
+              {
+                id: 'hl-1',
+                articleId: 'art-md-1',
+                quoteText: 'Alpha opening sentence.',
+                prefixText: '',
+                suffixText: '',
+                note: 'Opening takeaway',
+                bodyOrigin: 'feed',
+                createdAt: 2000,
+                updatedAt: 2000,
+              },
+            ],
+          },
+        ) as never,
+      },
+    });
+    flushSync();
+    await tick();
+
+    const copyBtn = domEnv.container.querySelector<HTMLButtonElement>(
+      '[data-reader-copy-markdown]',
+    );
+    expect(copyBtn).not.toBeNull();
+    copyBtn!.click();
+    await tick();
+    await Promise.resolve();
+
+    expect(writeText).toHaveBeenCalledTimes(1);
+    const copied = String((writeText.mock.calls[0] as unknown[])[0]);
+    expect(copied).toContain('## Highlights');
+    expect(copied).toContain('> Alpha opening sentence.');
+    expect(copied).toContain('Note: Opening takeaway');
+    expect(copied).toContain('> Omega closing sentence.');
+    expect(copied).toContain('Note: Ending takeaway');
+    // Document order: Alpha appears before Omega despite later createdAt
+    expect(copied.indexOf('> Alpha opening sentence.')).toBeLessThan(
+      copied.indexOf('> Omega closing sentence.'),
+    );
+  });
 });

@@ -12,6 +12,7 @@ import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
 import * as aiRuntime from '#lib/server/ai/runtime.ts';
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import { getDb } from '#lib/server/db/index.ts';
+import { listArticleHighlights } from '#lib/server/highlights.ts';
 import {
   crawlAndSaveArticleFullText,
   findVerifiedArchiveCrawl,
@@ -930,6 +931,7 @@ export const load: PageServerLoad = async ({
   }
 
   const readingCheckpoint = getReadingCheckpoint(params.id, db);
+  const highlights = listArticleHighlights(params.id, db);
   const canSummarize =
     'isManualAiConfigured' in aiRuntime &&
     typeof aiRuntime.isManualAiConfigured === 'function'
@@ -954,5 +956,6 @@ export const load: PageServerLoad = async ({
     stateHistoryAnchor: postOpenSnapshot.historyAnchor,
     ...(stateAnchorPresent !== undefined ? { stateAnchorPresent } : {}),
     readingCheckpoint,
+    highlights,
   };
 };

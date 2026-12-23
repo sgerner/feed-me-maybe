@@ -284,6 +284,30 @@ export const articles = sqliteTable(
   },
 );
 
+// ── Article Highlights ──
+export const articleHighlights = sqliteTable(
+  'article_highlights',
+  {
+    id: text('id').primaryKey(),
+    articleId: text('article_id')
+      .notNull()
+      .references(() => articles.id, { onDelete: 'cascade' }),
+    quoteText: text('quote_text').notNull(),
+    prefixText: text('prefix_text').notNull().default(''),
+    suffixText: text('suffix_text').notNull().default(''),
+    note: text('note').notNull().default(''),
+    bodyOrigin: text('body_origin').notNull().default(''),
+    createdAt: integer('created_at', { mode: 'timestamp' }).notNull(),
+    updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull(),
+  },
+  (table) => [
+    index('idx_article_highlights_article_created').on(
+      table.articleId,
+      table.createdAt,
+    ),
+  ],
+);
+
 // ── Article Score History ──
 export const articleScoreHistory = sqliteTable(
   'article_score_history',
