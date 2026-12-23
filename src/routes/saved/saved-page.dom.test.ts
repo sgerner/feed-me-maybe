@@ -1081,72 +1081,95 @@ describe('/saved +page.svelte feed token notice focus handoff', () => {
       'saved-older-1',
     ]);
 
-    mounted = mount(SavedPage, {
-      target: mainEl,
-      props: {
-        data: {
-          articles: [newerSaved, olderSaved],
-          page: 1,
-          totalPages: 1,
-          totalArticles: 2,
-          initialHasMore: false,
-          nextCursor: null,
-          snapshotAt: 1_710_000_020_000,
-          snapshotRevision: 1,
-          serverStateAt: 1_710_000_020_000,
-          offlineFallback: false,
-        },
-      },
+    const originalGetMetaValue = memory.getMetaValue;
+    let releaseAnchorRead!: () => void;
+    const anchorGate = new Promise<void>((resolve) => {
+      releaseAnchorRead = resolve;
     });
-    flushSync();
+    let gatedOnce = false;
+    memory.getMetaValue = async (key: string) => {
+      if (!gatedOnce && key.startsWith('server-state-anchor:')) {
+        gatedOnce = true;
+        await anchorGate;
+      }
+      return originalGetMetaValue(key);
+    };
 
-    const form = env.container.querySelector(
-      '[data-save-url-form]',
-    ) as HTMLFormElement;
-    const input = env.container.querySelector(
-      '[data-save-url-input]',
-    ) as HTMLInputElement;
-
-    const promotedSavedAt = 1_710_000_099_000;
-    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
-      new Response(
-        JSON.stringify({
-          article: {
-            ...olderSaved,
-            saved_at: promotedSavedAt,
+    try {
+      mounted = mount(SavedPage, {
+        target: mainEl,
+        props: {
+          data: {
+            articles: [newerSaved, olderSaved],
+            page: 1,
+            totalPages: 1,
+            totalArticles: 2,
+            initialHasMore: false,
+            nextCursor: null,
+            snapshotAt: 1_710_000_020_000,
+            snapshotRevision: 1,
+            serverStateAt: 1_710_000_020_000,
+            offlineFallback: false,
           },
-          alreadyExisted: true,
-          serverRevision: 2,
-        }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } },
-      ),
-    );
-    navMocks.refreshAll.mockRejectedValueOnce(new Error('offline'));
+        },
+      });
+      flushSync();
 
-    input.value = olderSaved.url;
-    input.dispatchEvent(new env.window.Event('input', { bubbles: true }));
-    flushSync();
-    form.dispatchEvent(
-      new env.window.Event('submit', { bubbles: true, cancelable: true }),
-    );
-    flushSync();
+      const form = env.container.querySelector(
+        '[data-save-url-form]',
+      ) as HTMLFormElement;
+      const input = env.container.querySelector(
+        '[data-save-url-input]',
+      ) as HTMLInputElement;
 
-    await vi.waitFor(() => {
-      const feedback = env.container.querySelector(
-        '[data-save-url-feedback="duplicate"]',
+      const promotedSavedAt = 1_710_000_099_000;
+      csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            article: {
+              ...olderSaved,
+              saved_at: promotedSavedAt,
+            },
+            alreadyExisted: true,
+            serverRevision: 2,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
       );
-      expect(feedback?.textContent).toContain('moved to the top of Saved');
-    });
-    await flushMicrotasks(10);
+      navMocks.refreshAll.mockRejectedValueOnce(new Error('offline'));
 
-    const afterOrder = await getCachedArticles('reader', { savedOnly: true });
-    expect(afterOrder.map((article) => article.id)).toEqual([
-      'saved-older-1',
-      'saved-newer-1',
-    ]);
-    expect(afterOrder[0]?.saved_at).toBe(promotedSavedAt);
-    expect(afterOrder[0]?.body_origin).toBe('full');
-    expect(afterOrder[0]?.reading_time_minutes).toBe(5);
+      input.value = olderSaved.url;
+      input.dispatchEvent(new env.window.Event('input', { bubbles: true }));
+      flushSync();
+      form.dispatchEvent(
+        new env.window.Event('submit', { bubbles: true, cancelable: true }),
+      );
+      flushSync();
+
+      await vi.waitFor(() => {
+        const feedback = env.container.querySelector(
+          '[data-save-url-feedback="duplicate"]',
+        );
+        expect(feedback?.textContent).toContain('moved to the top of Saved');
+      });
+      releaseAnchorRead();
+      await vi.waitFor(() => {
+        expect(navMocks.refreshAll).toHaveBeenCalledTimes(1);
+      });
+      await flushMicrotasks(12);
+
+      const afterOrder = await getCachedArticles('reader', { savedOnly: true });
+      expect(afterOrder.map((article) => article.id)).toEqual([
+        'saved-older-1',
+        'saved-newer-1',
+      ]);
+      expect(afterOrder[0]?.saved_at).toBe(promotedSavedAt);
+      expect(afterOrder[0]?.body_origin).toBe('full');
+      expect(afterOrder[0]?.reading_time_minutes).toBe(5);
+    } finally {
+      releaseAnchorRead();
+      memory.getMetaValue = originalGetMetaValue;
+    }
   });
 
   it('triggers markSessionExpired with an actionable message on HTTP 401 and clears expiry on a subsequent 2xx save', async () => {
