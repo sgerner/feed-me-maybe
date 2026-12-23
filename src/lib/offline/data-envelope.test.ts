@@ -111,6 +111,61 @@ describe('offline data-envelope synthesis', () => {
     expect(rejected.rejected).toBe(true);
   });
 
+  it('propagates all five enclosure_* fields through offline article payloads and envelopes', () => {
+    const withEnclosure = buildOfflineArticlePayload(
+      makeCachedArticle({
+        enclosure_url: 'https://cdn.example.com/episodes/ep-42.mp3',
+        enclosure_type: 'audio/mpeg',
+        enclosure_kind: 'audio',
+        enclosure_length: 24_576_000,
+        enclosure_duration_seconds: 1845,
+      }),
+    );
+    expect(withEnclosure).toMatchObject({
+      enclosure_url: 'https://cdn.example.com/episodes/ep-42.mp3',
+      enclosure_type: 'audio/mpeg',
+      enclosure_kind: 'audio',
+      enclosure_length: 24_576_000,
+      enclosure_duration_seconds: 1845,
+    });
+
+    const withoutEnclosure = buildOfflineArticlePayload(makeCachedArticle());
+    expect(withoutEnclosure).toMatchObject({
+      enclosure_url: null,
+      enclosure_type: null,
+      enclosure_kind: null,
+      enclosure_length: null,
+      enclosure_duration_seconds: null,
+    });
+
+    const envelope = buildOfflineDataEnvelope(
+      new URL('https://reader.example.com/articles/art-enc/__data.json'),
+      {
+        cachedArticle: makeCachedArticle({
+          id: 'art-enc',
+          enclosure_url: 'https://cdn.example.com/videos/demo.mp4',
+          enclosure_type: 'video/mp4',
+          enclosure_kind: 'video',
+          enclosure_length: 10_485_760,
+          enclosure_duration_seconds: 612,
+        }),
+      },
+    );
+    expect(envelope).not.toBeNull();
+    expect(
+      devalue.unflatten(envelope!.nodes[1]!.data as unknown[]),
+    ).toMatchObject({
+      article: {
+        id: 'art-enc',
+        enclosure_url: 'https://cdn.example.com/videos/demo.mp4',
+        enclosure_type: 'video/mp4',
+        enclosure_kind: 'video',
+        enclosure_length: 10_485_760,
+        enclosure_duration_seconds: 612,
+      },
+    });
+  });
+
   it('synthesizes authoritative offline envelopes for all supported routes and rejects unsupported ones', () => {
     const digestEnvelope = buildOfflineDataEnvelope(
       new URL(

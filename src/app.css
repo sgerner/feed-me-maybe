@@ -498,7 +498,8 @@ mark {
 
 @media (pointer: coarse) {
   .card-action-btn,
-  .article-card-compact .card-action-btn {
+  .article-card-compact .card-action-btn,
+  .reader-enclosure-control {
     min-width: 2.75rem;
     min-height: 2.75rem;
   }
