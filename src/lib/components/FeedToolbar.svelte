@@ -13,7 +13,7 @@
 </script>
 
 <script lang="ts">
-  import { getContext, onMount, type Snippet } from 'svelte';
+  import { onMount, type Snippet } from 'svelte';
   import FeedConfirmDialog from '#lib/components/FeedConfirmDialog.svelte';
   import MarkAllReadControl, {
     type PendingScopedMarkReadConfirm,
@@ -34,7 +34,6 @@
     actions,
     filters,
     markAllRead = undefined,
-    showQuickJump = true,
     showDensityToggle = true,
     class: className = '',
   }: {
@@ -42,12 +41,10 @@
     actions?: Snippet;
     filters?: Snippet;
     markAllRead?: FeedToolbarMarkAllReadConfig;
-    showQuickJump?: boolean;
     showDensityToggle?: boolean;
     class?: string;
   } = $props();
 
-  const openQuickJump = getContext<(() => void) | undefined>('openQuickJump');
   let streamDensity = $state<StreamDensity>(DEFAULT_STREAM_DENSITY);
   let markAllReadRef = $state<{
     triggerMarkAllRead: () => void;
@@ -92,11 +89,12 @@
     <div class="flex min-w-0 flex-wrap items-center gap-2">
       {@render children()}
     </div>
-    {#if showDensityToggle || markAllRead || actions || (showQuickJump && openQuickJump)}
+    {#if showDensityToggle || markAllRead || actions}
       <div class="flex flex-wrap items-center gap-2 empty:hidden">
         {#if showDensityToggle}
+          <!-- Phones change density in Settings to keep this toolbar on one row. -->
           <div
-            class="feed-sort-tabs"
+            class="feed-sort-tabs max-md:hidden!"
             role="group"
             aria-label="Stream density"
             data-stream-density-toggle
@@ -131,31 +129,6 @@
         {/if}
         {#if actions}
           {@render actions()}
-        {/if}
-        {#if showQuickJump && openQuickJump}
-          <button
-            type="button"
-            data-quick-jump-trigger
-            aria-haspopup="dialog"
-            class="btn preset-tonal inline-flex h-9 items-center gap-1.5 rounded-full px-3 text-xs font-medium md:hidden"
-            onclick={() => openQuickJump()}
-            title="Quick jump (⌘K)"
-          >
-            <svg
-              xmlns="http://www.w3.org/2000/svg"
-              width="15"
-              height="15"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2"
-              aria-hidden="true"
-            >
-              <circle cx="11" cy="11" r="7" />
-              <path d="m20 20-4-4" />
-            </svg>
-            <span>Jump</span>
-          </button>
         {/if}
       </div>
     {/if}

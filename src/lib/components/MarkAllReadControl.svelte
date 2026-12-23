@@ -328,7 +328,7 @@
       <path d="M18 6 7 17l-5-5" />
       <path d="m22 10-7.5 7.5L13 16" />
     </svg>
-    <span>{busy ? 'Marking...' : 'Mark all read'}</span>
+    <span class="max-md:sr-only">{busy ? 'Marking...' : 'Mark all read'}</span>
   </button>
   <details
     bind:this={menuDetailsEl}
@@ -363,7 +363,7 @@
       data-mark-all-read-options
       class="absolute top-full z-40 mt-1.5 flex min-w-44 flex-col gap-1 rounded-sm border p-1.5 whitespace-nowrap shadow-2xl backdrop-blur-xl {alignMenuLeft
         ? 'left-0'
-        : 'left-0 md:left-auto md:right-0'}"
+        : 'right-0'}"
       role="group"
       aria-label="Mark as read options"
       style="background: color-mix(in oklch, var(--color-surface-900) 94%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 15%, transparent);"
