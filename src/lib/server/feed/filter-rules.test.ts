@@ -8,8 +8,10 @@ import {
   vi,
 } from 'vitest';
 import {
+  appendFeedMuteRule,
   applyFeedFilterRulesToArticles,
   evaluateCombinedActionFilterRules,
+  buildMuteFilterRule,
   evaluateCombinedFilterRules,
   evaluateFeedFilterRules,
   GLOBAL_AUTO_SAVE_RULES_SETTING_KEY,
@@ -20,6 +22,8 @@ import {
   normalizeFeedFilterRulesText,
   parseFeedFilterRulesFields,
   parseFilterRules,
+  removeFeedMuteRule,
+  sanitizeMuteRuleValue,
 } from './filter-rules.ts';
 import { applySettingsMutation } from '#lib/server/settings.ts';
 import {
@@ -1523,5 +1527,214 @@ describe('per-feed filter rules integration (API, ingestion gating, recovery)', 
         }),
       );
     }
+  });
+  it('appends, deduplicates, sanitizes, validates length, and removes mute rules', () => {
+    expect(sanitizeMuteRuleValue('  Jane\r\nDoe\nJr.  ')).toBe('Jane Doe Jr.');
+    expect(buildMuteFilterRule('author', 'Jane\nDoe')).toBe('author:Jane Doe');
+    expect(buildMuteFilterRule('tag', '  \r\n  ')).toBeNull();
+
+    // Appends new author rule and strips embedded line breaks
+    const appendedAuthor = appendFeedMuteRule(
+      { blockRules: 'Sponsored\n', keepRules: 'SQLite' },
+      'author',
+      '  Jane\nDoe  ',
+    );
+    expect(appendedAuthor).toEqual({
+      valid: true,
+      rule: 'author:Jane Doe',
+      added: true,
+      blockRules: 'Sponsored\nauthor:Jane Doe',
+    });
+
+    // Deduplicates case-insensitively against existing block rules
+    const duplicateAuthor = appendFeedMuteRule(
+      { blockRules: 'Sponsored\nAUTHOR:  jane doe ', keepRules: '' },
+      'author',
+      'Jane Doe',
+    );
+    expect(duplicateAuthor).toEqual({
+      valid: true,
+      rule: 'author:Jane Doe',
+      added: false,
+      blockRules: 'Sponsored\nAUTHOR:  jane doe',
+    });
+
+    // Rejects empty sanitized values
+    const emptyValue = appendFeedMuteRule(
+      { blockRules: '', keepRules: '' },
+      'tag',
+      ' \r\n ',
+    );
+    expect(emptyValue).toEqual({
+      valid: false,
+      error: 'Mute value must not be empty.',
+      field: 'value',
+    });
+
+    // Enforces MAX_FEED_FILTER_RULES_CHARS across combined block_rules + keep_rules
+    const nearLimitBlock = 'x'.repeat(MAX_FEED_FILTER_RULES_CHARS - 20);
+    const tooLong = appendFeedMuteRule(
+      { blockRules: nearLimitBlock, keepRules: 'y'.repeat(15) },
+      'tag',
+      'Sponsored',
+    );
+    expect(tooLong.valid).toBe(false);
+    if (!tooLong.valid) {
+      expect(tooLong.field).toBe('block_rules');
+      expect(tooLong.error).toContain(String(MAX_FEED_FILTER_RULES_CHARS));
+    }
+
+    const tooLongAcrossAllRules = appendFeedMuteRule(
+      {
+        blockRules: 'x'.repeat(MAX_FEED_FILTER_RULES_CHARS - 2002),
+        keepRules: '',
+        markReadRules: 'r'.repeat(1000),
+        autoSaveRules: 'a'.repeat(1000),
+      },
+      'tag',
+      'Sponsored',
+    );
+    expect(tooLongAcrossAllRules.valid).toBe(false);
+    if (!tooLongAcrossAllRules.valid) {
+      expect(tooLongAcrossAllRules.field).toBe('block_rules');
+      expect(tooLongAcrossAllRules.error).toContain(
+        String(MAX_FEED_FILTER_RULES_CHARS),
+      );
+    }
+
+    // Removes only the matching rule line and preserves other rules
+    const removed = removeFeedMuteRule(
+      'Sponsored\nauthor:Jane Doe\ntag:Crypto',
+      'author',
+      'jane doe',
+    );
+    expect(removed).toEqual({
+      removed: true,
+      rule: 'author:jane doe',
+      blockRules: 'Sponsored\ntag:Crypto',
+    });
+
+    // Removing a non-existent rule is a safe no-op
+    const notFound = removeFeedMuteRule(
+      'Sponsored\ntag:Crypto',
+      'author',
+      'Bob',
+    );
+    expect(notFound).toEqual({
+      removed: false,
+      rule: 'author:Bob',
+      blockRules: 'Sponsored\ntag:Crypto',
+    });
+  });
+
+  it('applyFeedMuteRuleToArticles only hides articles matching the target mute rule and ignores unrelated feed or global rules', async () => {
+    const { applyFeedMuteRuleToArticles, GLOBAL_BLOCK_RULES_SETTING_KEY } =
+      await import('./filter-rules.ts');
+    const now = Date.now();
+    const feedId = 'feed-targeted-mute';
+
+    testDb.db
+      .prepare(
+        `INSERT INTO feeds (id, url, title, block_rules, keep_rules, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        feedId,
+        'https://targeted.example/rss',
+        'Targeted Feed',
+        'tag:UnrelatedBlock',
+        'title:MustKeep',
+        now,
+        now,
+      );
+    testDb.db
+      .prepare(
+        `INSERT OR REPLACE INTO app_settings (key, value, updated_at)
+         VALUES (?, ?, ?)`,
+      )
+      .run(GLOBAL_BLOCK_RULES_SETTING_KEY, 'title:GlobalBlock', now);
+
+    const insertArticle = testDb.db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, author, categories, read, saved, hidden, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?)`,
+    );
+    insertArticle.run(
+      'art-target-author',
+      feedId,
+      'https://targeted.example/1',
+      'MustKeep Target Story',
+      'Alice Writer',
+      JSON.stringify(['Tech']),
+      now,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'art-unrelated-block',
+      feedId,
+      'https://targeted.example/2',
+      'MustKeep Unrelated Block Story',
+      'Bob Writer',
+      JSON.stringify(['UnrelatedBlock']),
+      now,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'art-keep-miss',
+      feedId,
+      'https://targeted.example/3',
+      'Other Topic Story',
+      'Carol Writer',
+      JSON.stringify(['News']),
+      now,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'art-global-block',
+      feedId,
+      'https://targeted.example/4',
+      'GlobalBlock Story',
+      'Dave Writer',
+      JSON.stringify(['News']),
+      now,
+      now,
+      now,
+    );
+
+    const candidates = testDb.db
+      .prepare(
+        'SELECT id, title, author, summary, url, categories FROM articles WHERE feed_id = ?',
+      )
+      .all(feedId) as Array<{
+      id: string;
+      title: string;
+      author: string;
+      summary: string | null;
+      url: string;
+      categories: string;
+    }>;
+
+    const hiddenIds = applyFeedMuteRuleToArticles(
+      testDb.db,
+      feedId,
+      'author',
+      'Alice Writer',
+      candidates,
+      { now },
+    );
+
+    expect([...hiddenIds]).toEqual(['art-target-author']);
+
+    const rows = testDb.db
+      .prepare('SELECT id, hidden FROM articles WHERE feed_id = ? ORDER BY id')
+      .all(feedId) as Array<{ id: string; hidden: number }>;
+    expect(rows).toEqual([
+      { id: 'art-global-block', hidden: 0 },
+      { id: 'art-keep-miss', hidden: 0 },
+      { id: 'art-target-author', hidden: 1 },
+      { id: 'art-unrelated-block', hidden: 0 },
+    ]);
   });
 });

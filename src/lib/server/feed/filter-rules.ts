@@ -2,6 +2,12 @@ import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { parseJsonTextArray, stripHtml } from '#lib/server/normalization.ts';
 import { isArticleExemptFromAutoHide } from '#lib/server/preferences.ts';
+import {
+  sanitizeMuteRuleValue,
+  type MuteRuleField,
+} from '#lib/utils/article-tags.ts';
+
+export { sanitizeMuteRuleValue, type MuteRuleField };
 
 export const MAX_FEED_FILTER_RULES_CHARS = 4000;
 export const GLOBAL_BLOCK_RULES_SETTING_KEY = 'global_block_rules';
@@ -238,6 +244,160 @@ export function parseFeedFilterRulesFields(
     keepRules: nextKeepRules,
     markReadRules: nextMarkReadRules,
     autoSaveRules: nextAutoSaveRules,
+  };
+}
+
+export type AppendFeedMuteRuleResult =
+  | {
+      valid: true;
+      rule: string;
+      added: boolean;
+      blockRules: string;
+    }
+  | {
+      valid: false;
+      error: string;
+      field: 'block_rules' | 'value';
+    };
+
+export type RemoveFeedMuteRuleResult = {
+  removed: boolean;
+  rule: string;
+  blockRules: string;
+};
+
+/**
+ * Format a sanitized `author:<name>` or `tag:<name>` filter rule line,
+ * returning null if the sanitized value is empty.
+ */
+export function buildMuteFilterRule(
+  field: MuteRuleField,
+  value: string,
+): string | null {
+  const sanitized = sanitizeMuteRuleValue(value);
+  if (!sanitized) return null;
+  return `${field}:${sanitized}`;
+}
+
+/**
+ * Append a deduplicated `author:` or `tag:` block rule to a feed's block_rules
+ * text and validate combined block_rules, keep_rules, mark_read_rules, and
+ * auto_save_rules length against
+ * `MAX_FEED_FILTER_RULES_CHARS`.
+ */
+export function appendFeedMuteRule(
+  existing: {
+    blockRules?: string | null;
+    keepRules?: string | null;
+    markReadRules?: string | null;
+    autoSaveRules?: string | null;
+  },
+  field: MuteRuleField,
+  value: string,
+): AppendFeedMuteRuleResult {
+  const sanitized = sanitizeMuteRuleValue(value);
+  if (!sanitized) {
+    return {
+      valid: false,
+      error: 'Mute value must not be empty.',
+      field: 'value',
+    };
+  }
+
+  const rule = `${field}:${sanitized}`;
+  const normalizedBlockRules = normalizeFeedFilterRulesText(
+    existing.blockRules,
+  );
+  const normalizedKeepRules = normalizeFeedFilterRulesText(existing.keepRules);
+  const normalizedMarkReadRules = normalizeFeedFilterRulesText(
+    existing.markReadRules,
+  );
+  const normalizedAutoSaveRules = normalizeFeedFilterRulesText(
+    existing.autoSaveRules,
+  );
+  const targetNeedle = sanitized.toLowerCase();
+
+  const alreadyExists = parseFilterRules(normalizedBlockRules).some(
+    (parsed) => parsed.field === field && parsed.needle === targetNeedle,
+  );
+  if (alreadyExists) {
+    return {
+      valid: true,
+      rule,
+      added: false,
+      blockRules: normalizedBlockRules,
+    };
+  }
+
+  const nextBlockRules = normalizedBlockRules
+    ? `${normalizedBlockRules}\n${rule}`
+    : rule;
+
+  if (
+    nextBlockRules.length +
+      normalizedKeepRules.length +
+      normalizedMarkReadRules.length +
+      normalizedAutoSaveRules.length >
+    MAX_FEED_FILTER_RULES_CHARS
+  ) {
+    return {
+      valid: false,
+      error: `Combined filter rules must be ${MAX_FEED_FILTER_RULES_CHARS} characters or fewer.`,
+      field: 'block_rules',
+    };
+  }
+
+  return {
+    valid: true,
+    rule,
+    added: true,
+    blockRules: nextBlockRules,
+  };
+}
+
+/**
+ * Remove a specific `author:` or `tag:` block rule line from a feed's
+ * block_rules text without disturbing other lines.
+ */
+export function removeFeedMuteRule(
+  existingBlockRules: string | null | undefined,
+  field: MuteRuleField,
+  value: string,
+): RemoveFeedMuteRuleResult {
+  const normalizedBlockRules = normalizeFeedFilterRulesText(existingBlockRules);
+  const sanitized = sanitizeMuteRuleValue(value);
+  if (!sanitized) {
+    return {
+      removed: false,
+      rule: '',
+      blockRules: normalizedBlockRules,
+    };
+  }
+
+  const rule = `${field}:${sanitized}`;
+  if (!normalizedBlockRules) {
+    return {
+      removed: false,
+      rule,
+      blockRules: '',
+    };
+  }
+
+  const targetNeedle = sanitized.toLowerCase();
+  const lines = normalizedBlockRules.split('\n');
+  const keptLines = lines.filter((line) => {
+    const [parsed] = parseFilterRules(line);
+    return !(
+      parsed &&
+      parsed.field === field &&
+      parsed.needle === targetNeedle
+    );
+  });
+
+  return {
+    removed: keptLines.length !== lines.length,
+    rule,
+    blockRules: keptLines.join('\n'),
   };
 }
 
@@ -816,5 +976,64 @@ export function applyFeedFilterRulesToArticles(
   }
 
   options.onActions?.({ autoSavedIds, markedReadIds });
+  return hiddenIds;
+}
+
+/**
+ * Evaluate a single inline `author:` or `tag:` block rule against candidate
+ * articles in a feed without running unrelated per-feed or global filter rules.
+ *
+ * Returns the set of article IDs hidden by the target mute rule.
+ */
+export function applyFeedMuteRuleToArticles(
+  db: Database.Database,
+  feedId: string,
+  field: MuteRuleField,
+  value: string,
+  articles: readonly FilterRuleArticleInput[],
+  options: { now?: number } = {},
+): Set<string> {
+  const hiddenIds = new Set<string>();
+  if (!feedId || articles.length === 0) return hiddenIds;
+
+  const rule = buildMuteFilterRule(field, value);
+  if (!rule) return hiddenIds;
+
+  const parsedBlockRules = parseFilterRules(rule);
+  if (parsedBlockRules.length === 0) return hiddenIds;
+
+  const now = options.now ?? Date.now();
+  const hideArticleStmt = db.prepare(
+    'UPDATE articles SET hidden = 1, hidden_at = ?, state_version = state_version + 1, updated_at = ? WHERE id = ? AND hidden = 0',
+  );
+  const insertInteractionStmt = db.prepare(
+    'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+  );
+  const deleteRankingQueueStmt = db.prepare(
+    'DELETE FROM ranking_refresh_queue WHERE article_id = ?',
+  );
+
+  for (const article of articles) {
+    const decision = evaluateFeedFilterRules(article, {
+      blockRules: parsedBlockRules,
+      keepRules: [],
+    });
+    if (!decision.hide) continue;
+    if (isArticleExemptFromAutoHide(article.id, db)) continue;
+
+    const updated = hideArticleStmt.run(now, now, article.id);
+    if (updated.changes > 0) {
+      insertInteractionStmt.run(
+        crypto.randomUUID(),
+        article.id,
+        'hide',
+        now,
+        serializeFilterRuleMetadata('block', decision.matchedRule, 'feed'),
+      );
+      deleteRankingQueueStmt.run(article.id);
+      hiddenIds.add(article.id);
+    }
+  }
+
   return hiddenIds;
 }
