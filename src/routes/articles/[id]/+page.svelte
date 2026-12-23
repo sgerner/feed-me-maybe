@@ -157,6 +157,12 @@
     archiveAutoHidePreference,
     updateAttributionFeaturesActiveState,
   } from '#lib/client/auto-hide-attribution.ts';
+  import { muteFeedRule } from '#lib/client/mute-rule.ts';
+  import {
+    parseArticleTags,
+    sanitizeMuteRuleValue,
+    type MuteRuleField,
+  } from '#lib/utils/article-tags.ts';
   import type { AutoHideAttributionFeature } from '#lib/utils/preference-format.ts';
   import {
     buildSignInHref,
@@ -2559,6 +2565,48 @@
       });
     } finally {
       archivingPrefId = null;
+    }
+  }
+
+  let mutingRuleKey = $state<string | null>(null);
+  const muteAuthorName = $derived(
+    article.feed_id ? sanitizeMuteRuleValue(article.author) : '',
+  );
+  const muteTags = $derived(
+    article.feed_id ? parseArticleTags(article.categories) : [],
+  );
+
+  async function muteRuleFromReader(field: MuteRuleField, value: string) {
+    const targetFeedId = article.feed_id;
+    const sanitizedValue = sanitizeMuteRuleValue(value);
+    if (!targetFeedId || !sanitizedValue || mutingRuleKey) return;
+
+    const key = `${targetFeedId}:${field}:${sanitizedValue.toLowerCase()}`;
+    mutingRuleKey = key;
+
+    try {
+      await muteFeedRule({
+        feedId: targetFeedId,
+        field,
+        value: sanitizedValue,
+        offline: isOfflineReader,
+        onMuted: async ({ hiddenArticleIds }) => {
+          if (hiddenArticleIds.includes(article.id)) {
+            hidden = true;
+          }
+          invalidateReaderCounts();
+          await refreshAll().catch(() => {});
+        },
+        onUndone: async ({ restoredArticleIds }) => {
+          if (restoredArticleIds.includes(article.id)) {
+            hidden = false;
+          }
+          invalidateReaderCounts();
+          await refreshAll().catch(() => {});
+        },
+      });
+    } finally {
+      mutingRuleKey = null;
     }
   }
 
@@ -11420,6 +11468,91 @@
                 Find feed for {discoverableLinkedSite.host}
               </span>
             </button>
+          {/if}
+
+          {#if muteAuthorName || muteTags.length > 0}
+            <div
+              class="flex w-full flex-col gap-1 border-t border-white/10 pt-1.5"
+              role="group"
+              aria-label="Mute rules"
+            >
+              {#if muteAuthorName}
+                <button
+                  type="button"
+                  data-reader-mute-author
+                  class="action-btn min-h-11 w-full rounded-full px-3"
+                  aria-disabled={Boolean(mutingRuleKey)}
+                  onclick={(event) =>
+                    runGuardedButtonClick(event, Boolean(mutingRuleKey), () => {
+                      closeReaderMore();
+                      void muteRuleFromReader('author', muteAuthorName);
+                    })}
+                  onkeydown={(event) => {
+                    guardAriaDisabledKeydown(event, Boolean(mutingRuleKey));
+                  }}
+                  aria-label="Mute author {muteAuthorName}"
+                  title="Mute author: {muteAuthorName}"
+                >
+                  <svg
+                    xmlns="http://www.w3.org/2000/svg"
+                    width="16"
+                    height="16"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    class="shrink-0"
+                    aria-hidden="true"
+                  >
+                    <circle cx="12" cy="12" r="10" />
+                    <path d="m4.9 4.9 14.2 14.2" />
+                  </svg>
+                  <span class="ml-1.5 truncate">
+                    Mute author: {muteAuthorName}
+                  </span>
+                </button>
+              {/if}
+              {#each muteTags as tag (tag)}
+                <button
+                  type="button"
+                  data-reader-mute-tag={tag}
+                  class="action-btn min-h-11 w-full rounded-full px-3"
+                  aria-disabled={Boolean(mutingRuleKey)}
+                  onclick={(event) =>
+                    runGuardedButtonClick(event, Boolean(mutingRuleKey), () => {
+                      closeReaderMore();
+                      void muteRuleFromReader('tag', tag);
+                    })}
+                  onkeydown={(event) => {
+                    guardAriaDisabledKeydown(event, Boolean(mutingRuleKey));
+                  }}
+                  aria-label="Mute tag {tag}"
+                  title="Mute tag: {tag}"
+                >
+                  <svg
+                    xmlns="http://www.w3.org/2000/svg"
+                    width="16"
+                    height="16"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    class="shrink-0"
+                    aria-hidden="true"
+                  >
+                    <path
+                      d="M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z"
+                    />
+                    <circle cx="7.5" cy="7.5" r=".5" fill="currentColor" />
+                  </svg>
+                  <span class="ml-1.5 truncate">Mute tag: {tag}</span>
+                </button>
+              {/each}
+            </div>
           {/if}
 
           <button
