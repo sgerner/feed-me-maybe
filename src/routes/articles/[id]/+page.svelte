@@ -2367,6 +2367,7 @@
       anchorReturn = null;
       footnotePopover = null;
       footnotePopoverStyle = '';
+      closeSelectionPopover({ clearSelection: true });
       clearProgrammaticScroll();
       clearOutlineHeadingLock();
       readerMoreOpen = false;
@@ -3227,7 +3228,7 @@
         if (lightboxOpen) return false;
         if (selectionPopover) {
           event.preventDefault();
-          closeSelectionPopover({ clearSelection: true });
+          closeSelectionPopover({ clearSelection: true, restoreFocus: true });
           return true;
         }
         if (footnotePopover) {
@@ -5277,6 +5278,7 @@
   });
 
   type SelectionPopoverState = {
+    articleId: string;
     text: string;
     anchorRect: FootnotePopoverRectLike;
     startNode: Node;
@@ -5313,17 +5315,40 @@
       }
     }
     const popoverRect = selectionPopoverEl?.getBoundingClientRect();
-    const actionBar =
-      typeof document !== 'undefined'
-        ? document.querySelector<HTMLElement>('.reader-action-bar')
-        : null;
-    const actionBarRect = actionBar?.getBoundingClientRect();
     const viewportWidth = window.innerWidth || 1024;
     const viewportHeight = window.innerHeight || 768;
-    const bottomClearance =
-      actionBarRect && actionBarRect.height > 0
-        ? Math.max(84, Math.ceil(viewportHeight - actionBarRect.top + 12))
-        : 84;
+    let bottomClearance = 84;
+    if (typeof document !== 'undefined') {
+      const clearanceSelectors = [
+        '.reader-action-bar',
+        '.mobile-status-strip',
+        '[data-reader-return-pill]',
+      ];
+      for (const selector of clearanceSelectors) {
+        const el = document.querySelector<HTMLElement>(selector);
+        if (!el) continue;
+        const style =
+          typeof window.getComputedStyle === 'function'
+            ? window.getComputedStyle(el)
+            : null;
+        if (style?.display === 'none' || style?.visibility === 'hidden') {
+          continue;
+        }
+        const rect = el.getBoundingClientRect();
+        if (
+          rect.height <= 0 ||
+          rect.width <= 0 ||
+          rect.bottom <= 0 ||
+          rect.top >= viewportHeight
+        ) {
+          continue;
+        }
+        bottomClearance = Math.max(
+          bottomClearance,
+          Math.ceil(viewportHeight - rect.top + 12),
+        );
+      }
+    }
     const pos = computeFootnotePopoverPosition({
       anchorRect,
       popoverWidth: popoverRect?.width || 260,
@@ -5345,8 +5370,11 @@
   }
 
   function closeSelectionPopover(
-    options: { clearSelection?: boolean } = {},
+    options: { clearSelection?: boolean; restoreFocus?: boolean } = {},
   ): void {
+    const focusWasInside =
+      typeof document !== 'undefined' &&
+      Boolean(selectionPopoverEl?.contains(document.activeElement));
     if (selectionPopover) {
       selectionPopover = null;
       selectionPopoverStyle = '';
@@ -5363,11 +5391,35 @@
         // Ignore selection clearing errors in restricted DOM environments.
       }
     }
+    if (options.restoreFocus && focusWasInside) {
+      shortcutShell?.focusMainContent();
+    }
+  }
+
+  function handleSelectionPopoverFocusOut(event: FocusEvent): void {
+    if (!selectionPopover || !selectionPopoverEl) return;
+    const nextFocus = resolveClickTargetElement(event.relatedTarget);
+    if (nextFocus && selectionPopoverEl.contains(nextFocus)) {
+      return;
+    }
+    if (
+      articleContentEl &&
+      typeof window !== 'undefined' &&
+      typeof window.getSelection === 'function' &&
+      resolveReaderSelection(window.getSelection(), articleContentEl)
+    ) {
+      return;
+    }
+    closeSelectionPopover();
   }
 
   async function copySelectedQuote(): Promise<void> {
     const current = selectionPopover;
     if (!current) return;
+    if (current.articleId !== article.id) {
+      closeSelectionPopover({ clearSelection: true });
+      return;
+    }
     const markdown = formatReaderQuoteMarkdown({
       text: current.text,
       title: displayArticleTitle,
@@ -5390,6 +5442,10 @@
   function listenFromSelectedPassage(): void {
     const current = selectionPopover;
     if (!current || !isReaderMode || !articleContentEl) return;
+    if (current.articleId !== article.id) {
+      closeSelectionPopover({ clearSelection: true });
+      return;
+    }
     if (!isSpeechSynthesisSupported()) {
       addToast('Text-to-speech is not available in this browser', 'info');
       closeSelectionPopover();
@@ -5420,9 +5476,18 @@
   $effect(() => {
     const activeArticleId = article.id;
     const hasContent = Boolean(activeBodyContent || article.summary);
-    void activeArticleId;
-    if (!isReaderMode || lightboxOpen || !hasContent) {
-      closeSelectionPopover();
+    const hasStaleArticle =
+      selectionPopover !== null &&
+      selectionPopover.articleId !== activeArticleId;
+    if (
+      !isReaderMode ||
+      lightboxOpen ||
+      readerMoreOpen ||
+      Boolean(footnotePopover) ||
+      !hasContent ||
+      hasStaleArticle
+    ) {
+      closeSelectionPopover({ clearSelection: hasStaleArticle });
     }
   });
 
@@ -5432,6 +5497,8 @@
     if (
       !isReaderMode ||
       lightboxOpen ||
+      readerMoreOpen ||
+      Boolean(footnotePopover) ||
       !panel ||
       !hasContent ||
       typeof document === 'undefined' ||
@@ -5445,8 +5512,18 @@
         closeSelectionPopover();
         return;
       }
-      const resolved = resolveReaderSelection(window.getSelection(), panel);
+      const selection = window.getSelection();
+      const resolved = resolveReaderSelection(selection, panel);
       if (!resolved) {
+        const isCollapsedOrEmpty =
+          !selection || selection.isCollapsed || selection.rangeCount === 0;
+        if (
+          selectionPopover &&
+          isCollapsedOrEmpty &&
+          selectionPopoverEl?.contains(document.activeElement)
+        ) {
+          return;
+        }
         closeSelectionPopover();
         return;
       }
@@ -5466,6 +5543,7 @@
       const main = getMainScrollContainer();
       const previous = selectionPopover;
       selectionPopover = {
+        articleId: article.id,
         text: resolved.text,
         anchorRect: resolved.anchorRect,
         startNode: resolved.startNode,
@@ -5530,9 +5608,32 @@
     };
 
     const onDocumentKeydown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      if (event.defaultPrevented) return;
+      if (
+        event.key === 'Tab' &&
+        !event.shiftKey &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.altKey
+      ) {
+        if (
+          selectionPopoverEl &&
+          !selectionPopoverEl.contains(document.activeElement)
+        ) {
+          const firstButton =
+            selectionPopoverEl.querySelector<HTMLButtonElement>(
+              'button:not(:disabled)',
+            );
+          if (firstButton) {
+            event.preventDefault();
+            firstButton.focus({ preventScroll: true });
+          }
+        }
+        return;
+      }
+      if (event.key !== 'Escape') return;
       event.preventDefault();
-      closeSelectionPopover({ clearSelection: true });
+      closeSelectionPopover({ clearSelection: true, restoreFocus: true });
     };
 
     const onWindowResize = () => {
@@ -9199,7 +9300,7 @@
     </div>
   {/if}
 
-  {#if isReaderMode && selectionPopover && !lightboxOpen}
+  {#if isReaderMode && selectionPopover && !lightboxOpen && !readerMoreOpen && !footnotePopover}
     <div
       bind:this={selectionPopoverEl}
       class="reader-selection-popover"
@@ -9211,6 +9312,7 @@
       role="toolbar"
       aria-label="Selection actions"
       style={selectionPopoverStyle}
+      onfocusout={handleSelectionPopoverFocusOut}
       in:fly={{
         y: selectionPopoverPlacement === 'above' ? 6 : -6,
         duration: 140,
