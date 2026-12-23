@@ -6525,6 +6525,100 @@ describe('previewOpml and selective importOpml', () => {
     expect(idempotentResult.unchanged).toBe(2);
   });
 
+  it('round-trips fmmMarkReadRules and fmmAutoSaveRules through OPML export and import without altering unrelated attributes', () => {
+    const db = getDb();
+    const feedUrl = 'https://action-rules-roundtrip.example/rss.xml';
+    const plainFeedUrl = 'https://action-rules-plain.example/rss.xml';
+    const now = Date.now();
+
+    db.prepare('DELETE FROM feeds WHERE url IN (?, ?)').run(
+      feedUrl,
+      plainFeedUrl,
+    );
+
+    const feedId = 'feed-action-rules-roundtrip-1';
+    const plainFeedId = 'feed-action-rules-roundtrip-2';
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, category, enabled, use_proxy, fetch_full_text,
+        custom_title, block_rules, keep_rules, mark_read_rules, auto_save_rules,
+        hide_globally, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, 1, 0, 0, 1, ?, ?, ?, ?, 0, ?, ?)`,
+    ).run(
+      feedId,
+      feedUrl,
+      'Action Rules Feed',
+      'Engineering',
+      'title:Sponsored',
+      'tag:engineering',
+      '  title:patch notes & "minor"  \r\n\r\ntag:changelog',
+      'tag:security\nauthor:Jane <Lead>',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, category, enabled, use_proxy, fetch_full_text,
+        custom_title, block_rules, keep_rules, mark_read_rules, auto_save_rules,
+        hide_globally, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, 1, 0, 0, 0, '', '', '', '', 0, ?, ?)`,
+    ).run(
+      plainFeedId,
+      plainFeedUrl,
+      'Plain Action Feed',
+      'Engineering',
+      now,
+      now,
+    );
+
+    const exported = exportOpml({ feedIds: [feedId, plainFeedId] });
+
+    expect(exported).toContain(
+      'fmmMarkReadRules="title:patch notes &amp; &quot;minor&quot;&#10;tag:changelog"',
+    );
+    expect(exported).toContain(
+      'fmmAutoSaveRules="tag:security&#10;author:Jane &lt;Lead&gt;"',
+    );
+
+    const parsed = parseOpml(exported);
+    const parsedAction = parsed.find((o) => o.xmlUrl === feedUrl);
+    const parsedPlain = parsed.find((o) => o.xmlUrl === plainFeedUrl);
+    expect(parsedAction?.fmmMarkReadRules).toBe(
+      'title:patch notes & "minor"\ntag:changelog',
+    );
+    expect(parsedAction?.fmmAutoSaveRules).toBe(
+      'tag:security\nauthor:Jane <Lead>',
+    );
+    expect(parsedPlain?.fmmMarkReadRules).toBeUndefined();
+    expect(parsedPlain?.fmmAutoSaveRules).toBeUndefined();
+
+    db.prepare('DELETE FROM feeds WHERE url IN (?, ?)').run(
+      feedUrl,
+      plainFeedUrl,
+    );
+    const reimportResult = importOpml(exported);
+    expect(reimportResult.added).toBe(2);
+    expect(reimportResult.errors).toEqual([]);
+    expect(reimportResult.warnings).toBeUndefined();
+
+    const restored = db
+      .prepare(
+        'SELECT block_rules, keep_rules, mark_read_rules, auto_save_rules, custom_title FROM feeds WHERE url = ?',
+      )
+      .get(feedUrl);
+    expect(restored).toEqual({
+      block_rules: 'title:Sponsored',
+      keep_rules: 'tag:engineering',
+      mark_read_rules: 'title:patch notes & "minor"\ntag:changelog',
+      auto_save_rules: 'tag:security\nauthor:Jane <Lead>',
+      custom_title: 1,
+    });
+
+    const idempotent = importOpml(exported);
+    expect(idempotent.updated).toBe(0);
+    expect(idempotent.unchanged).toBe(2);
+  });
+
   it('falls back safely on oversized filter rules and invalid blogroll or boolean attributes', () => {
     const db = getDb();
     const insertUrl = 'https://invalid-fmm-insert.example/rss.xml';

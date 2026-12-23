@@ -44,6 +44,8 @@ export const load: PageServerLoad = async ({ locals }) => {
     defaultFeedFilter: streamDefaults.defaultFeedFilter,
     globalBlockRules: globalFilterRules.blockRules,
     globalKeepRules: globalFilterRules.keepRules,
+    globalMarkReadRules: globalFilterRules.markReadRules,
+    globalAutoSaveRules: globalFilterRules.autoSaveRules,
     rankingProvider: getRankingProvider(),
     rankingProviderConfigured: {
       jev: isJevConfigured(),

@@ -114,7 +114,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   const db = getDb();
   const existing = db
     .prepare(
-      `SELECT url, title, custom_title, source_type, enabled, hide_globally, use_proxy, fetch_full_text, css_selector, remove_selector, block_rules, keep_rules, auth_username, auth_password, cookie_header, user_agent, poll_interval_mins, error_count, last_error, poll_suspended_reason, redirected_from_url, source_metadata FROM feeds WHERE id = ?`,
+      `SELECT url, title, custom_title, source_type, enabled, hide_globally, use_proxy, fetch_full_text, css_selector, remove_selector, block_rules, keep_rules, mark_read_rules, auto_save_rules, auth_username, auth_password, cookie_header, user_agent, poll_interval_mins, error_count, last_error, poll_suspended_reason, redirected_from_url, source_metadata FROM feeds WHERE id = ?`,
     )
     .get(params.id) as
     | {
@@ -135,6 +135,8 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         remove_selector: string | null;
         block_rules: string | null;
         keep_rules: string | null;
+        mark_read_rules: string | null;
+        auto_save_rules: string | null;
         poll_interval_mins: number | null;
         poll_suspended_reason: string | null;
         redirected_from_url: string | null;
@@ -162,6 +164,12 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   const existingRemoveSelector = (existing.remove_selector ?? '').trim();
   const existingBlockRules = normalizeFeedFilterRulesText(existing.block_rules);
   const existingKeepRules = normalizeFeedFilterRulesText(existing.keep_rules);
+  const existingMarkReadRules = normalizeFeedFilterRulesText(
+    existing.mark_read_rules,
+  );
+  const existingAutoSaveRules = normalizeFeedFilterRulesText(
+    existing.auto_save_rules,
+  );
   let nextCssSelector = existingCssSelector;
   let nextRemoveSelector = existingRemoveSelector;
   let useProxyChanged = false;
@@ -296,6 +304,8 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   const parsedFilterRules = parseFeedFilterRulesFields(body, {
     blockRules: existingBlockRules,
     keepRules: existingKeepRules,
+    markReadRules: existingMarkReadRules,
+    autoSaveRules: existingAutoSaveRules,
   });
   if (!parsedFilterRules.valid) {
     return Response.json(
@@ -310,6 +320,14 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   if (parsedFilterRules.keepRulesProvided) {
     updates.push('keep_rules = ?');
     values.push(parsedFilterRules.keepRules);
+  }
+  if (parsedFilterRules.markReadRulesProvided) {
+    updates.push('mark_read_rules = ?');
+    values.push(parsedFilterRules.markReadRules);
+  }
+  if (parsedFilterRules.autoSaveRulesProvided) {
+    updates.push('auto_save_rules = ?');
+    values.push(parsedFilterRules.autoSaveRules);
   }
 
   if (body.reload_articles !== undefined) {
