@@ -9,10 +9,13 @@ import {
 } from 'vitest';
 import {
   applyFeedFilterRulesToArticles,
+  evaluateCombinedActionFilterRules,
   evaluateCombinedFilterRules,
   evaluateFeedFilterRules,
+  GLOBAL_AUTO_SAVE_RULES_SETTING_KEY,
   GLOBAL_BLOCK_RULES_SETTING_KEY,
   GLOBAL_KEEP_RULES_SETTING_KEY,
+  GLOBAL_MARK_READ_RULES_SETTING_KEY,
   MAX_FEED_FILTER_RULES_CHARS,
   normalizeFeedFilterRulesText,
   parseFeedFilterRulesFields,
@@ -32,7 +35,9 @@ import {
 import {
   getArticleHideReason,
   getArticleHideReasonsMap,
+  isArticleExemptFromAutoHide,
 } from '#lib/server/preferences.ts';
+import { searchArticles } from '#lib/server/search.ts';
 import { PATCH as patchFeed } from '../../../routes/api/feeds/[id]/+server.ts';
 import {
   canAnalyzeExistingArticle,
@@ -95,8 +100,12 @@ describe('feed filter rules engine', () => {
       valid: true,
       blockRulesProvided: true,
       keepRulesProvided: true,
+      markReadRulesProvided: false,
+      autoSaveRulesProvided: false,
       blockRules: 'Sponsored\ntitle:Podcast',
       keepRules: 'SQLite',
+      markReadRules: '',
+      autoSaveRules: '',
     });
 
     const tooLong = parseFeedFilterRulesFields(
@@ -1082,5 +1091,437 @@ describe('per-feed filter rules integration (API, ingestion gating, recovery)', 
       { now: now + 300 },
     );
     expect(hiddenAfterClear.size).toBe(0);
+  });
+
+  it('validates mark_read_rules and auto_save_rules with the shared 4000-character budget', () => {
+    const parsed = parseFeedFilterRulesFields(
+      {
+        mark_read_rules: '  title:patch notes \r\n\n tag:changelog ',
+        auto_save_rules: '  tag:security \n author:Jane Doe ',
+      },
+      { blockRules: 'Sponsored', keepRules: '' },
+    );
+    expect(parsed).toEqual({
+      valid: true,
+      blockRulesProvided: false,
+      keepRulesProvided: false,
+      markReadRulesProvided: true,
+      autoSaveRulesProvided: true,
+      blockRules: 'Sponsored',
+      keepRules: '',
+      markReadRules: 'title:patch notes\ntag:changelog',
+      autoSaveRules: 'tag:security\nauthor:Jane Doe',
+    });
+
+    const overBudget = parseFeedFilterRulesFields(
+      {
+        mark_read_rules: 'm'.repeat(1500),
+        auto_save_rules: 's'.repeat(1600),
+      },
+      { blockRules: 'b'.repeat(1000), keepRules: '' },
+    );
+    expect(overBudget.valid).toBe(false);
+    if (!overBudget.valid) {
+      expect(overBudget.field).toBe('auto_save_rules');
+      expect(overBudget.error).toContain(String(MAX_FEED_FILTER_RULES_CHARS));
+    }
+
+    const badMarkRead = parseFeedFilterRulesFields(
+      { mark_read_rules: 42 as unknown as string },
+      { blockRules: '', keepRules: '' },
+    );
+    expect(badMarkRead).toEqual({
+      valid: false,
+      error: 'mark_read_rules must be text',
+      field: 'mark_read_rules',
+    });
+
+    const badAutoSave = parseFeedFilterRulesFields(
+      { auto_save_rules: ['tag:security'] as unknown as string },
+      { blockRules: '', keepRules: '' },
+    );
+    expect(badAutoSave).toEqual({
+      valid: false,
+      error: 'auto_save_rules must be text',
+      field: 'auto_save_rules',
+    });
+  });
+
+  it('PATCH /api/feeds/[id] validates, trims, persists, and returns mark_read_rules and auto_save_rules', async () => {
+    const now = Date.now();
+    const feedId = insertTestFeed(testDb.db, {
+      title: 'Action Rules Feed',
+      url: 'https://example.com/action-rules-patch.xml',
+      now,
+    });
+
+    const res = await patchFeed({
+      params: { id: feedId },
+      locals: { sessionId: 'test-session' },
+      request: new Request(`http://localhost/api/feeds/${feedId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          block_rules: '  Sponsored  ',
+          keep_rules: '',
+          mark_read_rules: '  title:patch notes \r\n\n tag:changelog  ',
+          auto_save_rules: '  tag:security \n author:Alice  ',
+        }),
+      }),
+    } as never);
+    expect(res.status).toBe(200);
+    const payload = (await res.json()) as {
+      feed: {
+        block_rules: string;
+        keep_rules: string;
+        mark_read_rules: string;
+        auto_save_rules: string;
+      };
+    };
+    expect(payload.feed.block_rules).toBe('Sponsored');
+    expect(payload.feed.mark_read_rules).toBe(
+      'title:patch notes\ntag:changelog',
+    );
+    expect(payload.feed.auto_save_rules).toBe('tag:security\nauthor:Alice');
+
+    const badRes = await patchFeed({
+      params: { id: feedId },
+      locals: { sessionId: 'test-session' },
+      request: new Request(`http://localhost/api/feeds/${feedId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mark_read_rules: 'x'.repeat(MAX_FEED_FILTER_RULES_CHARS + 1),
+        }),
+      }),
+    } as never);
+    expect(badRes.status).toBe(400);
+    const badPayload = (await badRes.json()) as {
+      error: string;
+      field?: string;
+    };
+    expect(badPayload.field).toBe('mark_read_rules');
+  });
+
+  it('evaluates action rule precedence with auto_save overriding mark_read across feed and global scopes', () => {
+    const decisionFeedAutoSave = evaluateCombinedActionFilterRules(
+      {
+        title: 'Security Patch Notes',
+        categories: ['security', 'changelog'],
+      },
+      {
+        feedAutoSaveRules: parseFilterRules('tag:security'),
+        globalAutoSaveRules: parseFilterRules('title:security'),
+        feedMarkReadRules: parseFilterRules('title:patch notes'),
+        globalMarkReadRules: parseFilterRules('tag:changelog'),
+      },
+    );
+    expect(decisionFeedAutoSave).toEqual({
+      action: 'auto_save',
+      ruleScope: 'feed',
+      matchedRule: 'tag:security',
+    });
+
+    const decisionGlobalAutoSave = evaluateCombinedActionFilterRules(
+      {
+        title: 'Security Patch Notes',
+        categories: ['security'],
+      },
+      {
+        feedAutoSaveRules: [],
+        globalAutoSaveRules: parseFilterRules('tag:security'),
+        feedMarkReadRules: parseFilterRules('title:patch notes'),
+        globalMarkReadRules: [],
+      },
+    );
+    expect(decisionGlobalAutoSave).toEqual({
+      action: 'auto_save',
+      ruleScope: 'global',
+      matchedRule: 'tag:security',
+    });
+
+    const decisionFeedMarkRead = evaluateCombinedActionFilterRules(
+      {
+        title: 'Minor Patch Notes',
+        categories: ['changelog'],
+      },
+      {
+        feedAutoSaveRules: parseFilterRules('tag:security'),
+        globalAutoSaveRules: [],
+        feedMarkReadRules: parseFilterRules('title:patch notes'),
+        globalMarkReadRules: parseFilterRules('tag:changelog'),
+      },
+    );
+    expect(decisionFeedMarkRead).toEqual({
+      action: 'mark_read',
+      ruleScope: 'feed',
+      matchedRule: 'title:patch notes',
+    });
+  });
+
+  it('applies per-feed and global mark_read_rules and auto_save_rules on ingest with deterministic precedence, searchability, and auto-hide exemption', async () => {
+    const db = testDb.db;
+    const now = Date.now();
+    const feedId = insertTestFeed(db, {
+      title: 'Release & Advisory Feed',
+      url: 'https://example.com/release-advisory.xml',
+      blockRules: 'title:Sponsored',
+      markReadRules: 'title:patch notes',
+      autoSaveRules: 'tag:security',
+      now,
+    });
+
+    expect(
+      applySettingsMutation(
+        GLOBAL_MARK_READ_RULES_SETTING_KEY,
+        'author:ReleaseBot',
+      ).success,
+    ).toBe(true);
+    expect(
+      applySettingsMutation(
+        GLOBAL_AUTO_SAVE_RULES_SETTING_KEY,
+        'url:/advisory/',
+      ).success,
+    ).toBe(true);
+
+    try {
+      commitFetchedFeedResult({
+        feedId,
+        fetchResult: {
+          success: true,
+          notModified: false,
+          title: 'Release & Advisory Feed',
+          description: 'Updates',
+          items: [
+            {
+              guid: 'act-1',
+              title: 'Sponsored Security Patch Notes',
+              url: 'https://example.com/advisory/sponsored',
+              author: 'ReleaseBot',
+              summary: 'Matches block, auto-save, and mark-read.',
+              content: '<p>Matches block, auto-save, and mark-read.</p>',
+              categories: ['security'],
+              publishedAt: new Date(now),
+            },
+            {
+              guid: 'act-2',
+              title: 'Critical Security Patch Notes',
+              url: 'https://example.com/security-patch',
+              author: 'Security Team',
+              summary: 'Matches both feed auto-save and feed mark-read.',
+              content: '<p>Critical CVE fix details.</p>',
+              categories: ['security'],
+              publishedAt: new Date(now),
+            },
+            {
+              guid: 'act-3',
+              title: 'Global Advisory Release',
+              url: 'https://example.com/advisory/cve-123',
+              author: 'ReleaseBot',
+              summary: 'Matches global auto-save and global mark-read.',
+              content: '<p>Global advisory body.</p>',
+              categories: ['ops'],
+              publishedAt: new Date(now),
+            },
+            {
+              guid: 'act-4',
+              title: 'v1.4.2 Patch Notes',
+              url: 'https://example.com/patch-1-4-2',
+              author: 'Maintainer',
+              summary: 'Routine patch notes for v1.4.2.',
+              content: '<p>UniquePatchSearchToken42 fixed minor bugs.</p>',
+              categories: ['release'],
+              publishedAt: new Date(now),
+            },
+            {
+              guid: 'act-5',
+              title: 'Nightly Build Summary',
+              url: 'https://example.com/nightly-100',
+              author: 'ReleaseBot',
+              summary: 'Automated nightly status.',
+              content: '<p>GlobalBotSearchToken99 green build.</p>',
+              categories: ['ci'],
+              publishedAt: new Date(now),
+            },
+            {
+              guid: 'act-6',
+              title: 'Deep Dive on SQLite WAL',
+              url: 'https://example.com/sqlite-wal',
+              author: 'Engineer',
+              summary: 'Normal unread story.',
+              content: '<p>Normal unread story.</p>',
+              categories: ['databases'],
+              publishedAt: new Date(now),
+            },
+          ],
+        },
+        now,
+      });
+
+      const rows = db
+        .prepare(
+          `SELECT id, guid, hidden, read, read_at, saved, saved_at, state_version
+           FROM articles WHERE feed_id = ? ORDER BY guid ASC`,
+        )
+        .all(feedId) as Array<{
+        id: string;
+        guid: string;
+        hidden: number;
+        read: number;
+        read_at: number | null;
+        saved: number;
+        saved_at: number | null;
+        state_version: number;
+      }>;
+      const byGuid = new Map(rows.map((row) => [row.guid, row]));
+
+      // 1. Block rule takes precedence over both auto_save and mark_read
+      const blocked = byGuid.get('act-1')!;
+      expect(blocked.hidden).toBe(1);
+      expect(blocked.saved).toBe(0);
+      expect(blocked.read).toBe(0);
+      expect(blocked.state_version).toBe(1);
+
+      // 2. Per-feed auto_save overrides per-feed mark_read
+      const feedAutoSaved = byGuid.get('act-2')!;
+      expect(feedAutoSaved.hidden).toBe(0);
+      expect(feedAutoSaved.saved).toBe(1);
+      expect(feedAutoSaved.saved_at).toBe(now);
+      expect(feedAutoSaved.read).toBe(0);
+      expect(feedAutoSaved.read_at).toBeNull();
+      expect(feedAutoSaved.state_version).toBe(1);
+      expect(isArticleExemptFromAutoHide(feedAutoSaved.id, db)).toBe(true);
+
+      // 3. Global auto_save overrides global mark_read
+      const globalAutoSaved = byGuid.get('act-3')!;
+      expect(globalAutoSaved.hidden).toBe(0);
+      expect(globalAutoSaved.saved).toBe(1);
+      expect(globalAutoSaved.saved_at).toBe(now);
+      expect(globalAutoSaved.read).toBe(0);
+      expect(globalAutoSaved.state_version).toBe(1);
+      expect(isArticleExemptFromAutoHide(globalAutoSaved.id, db)).toBe(true);
+
+      // 4. Per-feed mark_read marks read, keeps hidden = 0, stays out of recovery
+      const feedMarkRead = byGuid.get('act-4')!;
+      expect(feedMarkRead.hidden).toBe(0);
+      expect(feedMarkRead.read).toBe(1);
+      expect(feedMarkRead.read_at).toBe(now);
+      expect(feedMarkRead.saved).toBe(0);
+      expect(feedMarkRead.state_version).toBe(1);
+
+      // 5. Global mark_read marks read, keeps hidden = 0
+      const globalMarkRead = byGuid.get('act-5')!;
+      expect(globalMarkRead.hidden).toBe(0);
+      expect(globalMarkRead.read).toBe(1);
+      expect(globalMarkRead.read_at).toBe(now);
+      expect(globalMarkRead.saved).toBe(0);
+      expect(globalMarkRead.state_version).toBe(1);
+
+      // 6. Unmatched article stays unread, unsaved, visible
+      const normal = byGuid.get('act-6')!;
+      expect(normal.hidden).toBe(0);
+      expect(normal.read).toBe(0);
+      expect(normal.saved).toBe(0);
+      expect(normal.state_version).toBe(0);
+
+      // Verify user_interactions metadata for auto-save and mark-read
+      const interactions = db
+        .prepare(
+          `SELECT article_id, interaction_type, metadata
+           FROM user_interactions
+           WHERE article_id IN (?, ?, ?, ?)`,
+        )
+        .all(
+          feedAutoSaved.id,
+          globalAutoSaved.id,
+          feedMarkRead.id,
+          globalMarkRead.id,
+        ) as Array<{
+        article_id: string;
+        interaction_type: string;
+        metadata: string;
+      }>;
+      const interactionByArticle = new Map(
+        interactions.map((row) => [row.article_id, row]),
+      );
+      expect(interactionByArticle.get(feedAutoSaved.id)?.interaction_type).toBe(
+        'save',
+      );
+      expect(
+        JSON.parse(interactionByArticle.get(feedAutoSaved.id)!.metadata),
+      ).toEqual({
+        auto: true,
+        reason: 'filter_rule',
+        rule_type: 'auto_save',
+        rule_scope: 'feed',
+        matched_rule: 'tag:security',
+      });
+      expect(
+        interactionByArticle.get(globalAutoSaved.id)?.interaction_type,
+      ).toBe('save');
+      expect(
+        JSON.parse(interactionByArticle.get(globalAutoSaved.id)!.metadata),
+      ).toEqual({
+        auto: true,
+        reason: 'filter_rule',
+        rule_type: 'auto_save',
+        rule_scope: 'global',
+        matched_rule: 'url:/advisory/',
+      });
+      expect(interactionByArticle.get(feedMarkRead.id)?.interaction_type).toBe(
+        'read',
+      );
+      expect(
+        JSON.parse(interactionByArticle.get(feedMarkRead.id)!.metadata),
+      ).toEqual({
+        auto: true,
+        reason: 'filter_rule',
+        rule_type: 'mark_read',
+        rule_scope: 'feed',
+        matched_rule: 'title:patch notes',
+      });
+      expect(
+        interactionByArticle.get(globalMarkRead.id)?.interaction_type,
+      ).toBe('read');
+      expect(
+        JSON.parse(interactionByArticle.get(globalMarkRead.id)!.metadata),
+      ).toEqual({
+        auto: true,
+        reason: 'filter_rule',
+        rule_type: 'mark_read',
+        rule_scope: 'global',
+        matched_rule: 'author:ReleaseBot',
+      });
+
+      // Recovery queue includes only the blocked item, never mark-read or auto-saved items
+      const recovery = listRecoveryArticles({ reason: 'filter_rule' });
+      expect(recovery.articles.map((item) => item.id)).toEqual([blocked.id]);
+
+      // Default search includes mark-read articles and excludes filter-hidden articles
+      const patchSearch = searchArticles({ query: 'UniquePatchSearchToken42' });
+      expect(patchSearch.articles.map((item) => item.id)).toContain(
+        feedMarkRead.id,
+      );
+      const botSearch = searchArticles({ query: 'GlobalBotSearchToken99' });
+      expect(botSearch.articles.map((item) => item.id)).toContain(
+        globalMarkRead.id,
+      );
+      const blockedSearch = searchArticles({
+        query: 'Sponsored Security Patch Notes',
+      });
+      expect(blockedSearch.articles.map((item) => item.id)).not.toContain(
+        blocked.id,
+      );
+    } finally {
+      applySettingsMutation(
+        'global_filter_rules',
+        JSON.stringify({
+          global_block_rules: '',
+          global_keep_rules: '',
+          global_mark_read_rules: '',
+          global_auto_save_rules: '',
+        }),
+      );
+    }
   });
 });

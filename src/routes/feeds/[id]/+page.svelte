@@ -127,6 +127,8 @@
     remove_selector?: string | null;
     block_rules?: string | null;
     keep_rules?: string | null;
+    mark_read_rules?: string | null;
+    auto_save_rules?: string | null;
     source_type?: string | null;
     source_metadata?: string | null;
   };
@@ -231,6 +233,8 @@
     removeSelector: string;
     blockRules: string;
     keepRules: string;
+    markReadRules: string;
+    autoSaveRules: string;
     authUsername: string;
     userAgent: string;
   };
@@ -259,6 +263,8 @@
       removeSelector: String(sourceFeed?.remove_selector ?? ''),
       blockRules: String(sourceFeed?.block_rules ?? ''),
       keepRules: String(sourceFeed?.keep_rules ?? ''),
+      markReadRules: String(sourceFeed?.mark_read_rules ?? ''),
+      autoSaveRules: String(sourceFeed?.auto_save_rules ?? ''),
       authUsername: String(sourceFeed?.auth_username ?? ''),
       userAgent: String(sourceFeed?.user_agent ?? ''),
     };
@@ -387,7 +393,9 @@
     | 'user_agent'
     | 'remove_selector'
     | 'block_rules'
-    | 'keep_rules';
+    | 'keep_rules'
+    | 'mark_read_rules'
+    | 'auto_save_rules';
 
   // Settings form state + baseline snapshot for dirty tracking
   let baseline = $state<SettingsBaseline>(initialBaseline);
@@ -453,6 +461,8 @@
   let removeSelector = $state(initialBaseline.removeSelector);
   let blockRules = $state(initialBaseline.blockRules);
   let keepRules = $state(initialBaseline.keepRules);
+  let markReadRules = $state(initialBaseline.markReadRules);
+  let autoSaveRules = $state(initialBaseline.autoSaveRules);
   let reloadingArticles = $state(false);
 
   // Live selector preview drawer state
@@ -535,6 +545,12 @@
   const keepRulesDirty = $derived(
     keepRules.trim() !== baseline.keepRules.trim(),
   );
+  const markReadRulesDirty = $derived(
+    markReadRules.trim() !== baseline.markReadRules.trim(),
+  );
+  const autoSaveRulesDirty = $derived(
+    autoSaveRules.trim() !== baseline.autoSaveRules.trim(),
+  );
   const authUsernameDirty = $derived(
     authUsername.trim() !== baseline.authUsername.trim(),
   );
@@ -563,6 +579,8 @@
       removeSelectorDirty,
       blockRulesDirty,
       keepRulesDirty,
+      markReadRulesDirty,
+      autoSaveRulesDirty,
       authUsernameDirty,
       authPasswordDirty,
       cookieHeaderDirty,
@@ -859,11 +877,27 @@
       explicitField === 'user_agent' ||
       explicitField === 'remove_selector' ||
       explicitField === 'block_rules' ||
-      explicitField === 'keep_rules'
+      explicitField === 'keep_rules' ||
+      explicitField === 'mark_read_rules' ||
+      explicitField === 'auto_save_rules'
     ) {
       return explicitField;
     }
     const lower = message.toLowerCase();
+    if (
+      lower.includes('auto_save_rules') ||
+      lower.includes('auto-save rule') ||
+      lower.includes('auto save rule')
+    ) {
+      return 'auto_save_rules';
+    }
+    if (
+      lower.includes('mark_read_rules') ||
+      lower.includes('mark-read rule') ||
+      lower.includes('mark read rule')
+    ) {
+      return 'mark_read_rules';
+    }
     if (lower.includes('keep_rules') || lower.includes('keep rule')) {
       return 'keep_rules';
     }
@@ -1238,6 +1272,8 @@
       removeSelector = nextBaseline.removeSelector;
       blockRules = nextBaseline.blockRules;
       keepRules = nextBaseline.keepRules;
+      markReadRules = nextBaseline.markReadRules;
+      autoSaveRules = nextBaseline.autoSaveRules;
       authUsername = nextBaseline.authUsername;
       userAgent = nextBaseline.userAgent;
       authPassword = '';
@@ -1268,6 +1304,8 @@
         if (!removeSelectorDirty) removeSelector = nextBaseline.removeSelector;
         if (!blockRulesDirty) blockRules = nextBaseline.blockRules;
         if (!keepRulesDirty) keepRules = nextBaseline.keepRules;
+        if (!markReadRulesDirty) markReadRules = nextBaseline.markReadRules;
+        if (!autoSaveRulesDirty) autoSaveRules = nextBaseline.autoSaveRules;
         if (!authUsernameDirty) authUsername = nextBaseline.authUsername;
         if (!userAgentDirty) userAgent = nextBaseline.userAgent;
         if (
@@ -1399,6 +1437,8 @@
     removeSelector = nextBaseline.removeSelector;
     blockRules = nextBaseline.blockRules;
     keepRules = nextBaseline.keepRules;
+    markReadRules = nextBaseline.markReadRules;
+    autoSaveRules = nextBaseline.autoSaveRules;
     if (
       savedFeed.poll_suspended_reason !== 'auth_redirect' &&
       savedFeed.poll_suspended_reason !== 'duplicate_redirect'
@@ -1960,6 +2000,8 @@
       const existingRemoveSelector = String(feed.remove_selector ?? '').trim();
       const existingBlockRules = String(feed.block_rules ?? '').trim();
       const existingKeepRules = String(feed.keep_rules ?? '').trim();
+      const existingMarkReadRules = String(feed.mark_read_rules ?? '').trim();
+      const existingAutoSaveRules = String(feed.auto_save_rules ?? '').trim();
       const existingAuthUsername = String(feed.auth_username ?? '').trim();
       const existingUserAgent = String(feed.user_agent ?? '').trim();
 
@@ -2041,6 +2083,12 @@
       }
       if (keepRules.trim() !== existingKeepRules) {
         payload.keep_rules = keepRules.trim();
+      }
+      if (markReadRules.trim() !== existingMarkReadRules) {
+        payload.mark_read_rules = markReadRules.trim();
+      }
+      if (autoSaveRules.trim() !== existingAutoSaveRules) {
+        payload.auto_save_rules = autoSaveRules.trim();
       }
       if (authUsername.trim() !== existingAuthUsername) {
         payload.auth_username = authUsername.trim();
@@ -4571,6 +4619,80 @@
           >
             One case-insensitive rule per line. When set, new items must match
             at least one rule to stay visible.
+          </span>
+        </label>
+        <label class="label">
+          <span class="mb-1 block text-sm font-medium">
+            Mark-read rules (optional){@render dirtyBadge(markReadRulesDirty)}
+          </span>
+          <textarea
+            id="feed-mark-read-rules"
+            class="textarea glass-input font-mono text-sm"
+            rows="3"
+            bind:value={markReadRules}
+            oninput={() => {
+              if (saveErrorField === 'mark_read_rules') {
+                saveError = '';
+                saveErrorField = null;
+              }
+            }}
+            placeholder="title:patch notes&#10;tag:changelog"
+            readonly={saving}
+            aria-disabled={saving ? 'true' : undefined}
+            aria-invalid={saveErrorField === 'mark_read_rules'
+              ? 'true'
+              : undefined}
+            aria-describedby={saveErrorField === 'mark_read_rules' &&
+            saveError &&
+            !showPreviewDrawer
+              ? 'feed-mark-read-rules-help feed-settings-error'
+              : 'feed-mark-read-rules-help'}></textarea>
+          <span
+            id="feed-mark-read-rules-help"
+            class="mt-1 block text-xs"
+            style="color: var(--color-surface-300);"
+          >
+            One case-insensitive rule per line. Matching visible new items are
+            marked read on ingest while remaining searchable. Optional prefixes:
+            <code>title:</code>, <code>author:</code>, <code>url:</code>,
+            <code>tag:</code>.
+          </span>
+        </label>
+        <label class="label">
+          <span class="mb-1 block text-sm font-medium">
+            Auto-save rules (optional){@render dirtyBadge(autoSaveRulesDirty)}
+          </span>
+          <textarea
+            id="feed-auto-save-rules"
+            class="textarea glass-input font-mono text-sm"
+            rows="3"
+            bind:value={autoSaveRules}
+            oninput={() => {
+              if (saveErrorField === 'auto_save_rules') {
+                saveError = '';
+                saveErrorField = null;
+              }
+            }}
+            placeholder="tag:security&#10;author:Jane Doe"
+            readonly={saving}
+            aria-disabled={saving ? 'true' : undefined}
+            aria-invalid={saveErrorField === 'auto_save_rules'
+              ? 'true'
+              : undefined}
+            aria-describedby={saveErrorField === 'auto_save_rules' &&
+            saveError &&
+            !showPreviewDrawer
+              ? 'feed-auto-save-rules-help feed-settings-error'
+              : 'feed-auto-save-rules-help'}></textarea>
+          <span
+            id="feed-auto-save-rules-help"
+            class="mt-1 block text-xs"
+            style="color: var(--color-surface-300);"
+          >
+            One case-insensitive rule per line. Matching visible new items are
+            saved automatically on ingest and stay unread (overrides mark-read
+            rules). Optional prefixes: <code>title:</code>,
+            <code>author:</code>, <code>url:</code>, <code>tag:</code>.
           </span>
         </label>
         {#if validatedBlogrollUrl}
