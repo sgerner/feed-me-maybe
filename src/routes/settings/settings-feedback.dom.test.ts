@@ -1339,6 +1339,8 @@ describe('Settings inline feedback, memory archive controls, and status retry in
           rankingProviderConfigured: { jev: true, subq: false },
           globalBlockRules: 'Sponsored',
           globalKeepRules: 'SQLite',
+          globalMarkReadRules: 'title:patch notes',
+          globalAutoSaveRules: 'tag:security',
         } as never,
         form: null,
       },
@@ -1353,16 +1355,28 @@ describe('Settings inline feedback, memory archive controls, and status retry in
       domEnv.container.querySelector<HTMLTextAreaElement>(
         '#global-keep-rules',
       )!;
+    const markReadTextarea =
+      domEnv.container.querySelector<HTMLTextAreaElement>(
+        '#global-mark-read-rules',
+      )!;
+    const autoSaveTextarea =
+      domEnv.container.querySelector<HTMLTextAreaElement>(
+        '#global-auto-save-rules',
+      )!;
     const saveButton = domEnv.container.querySelector<HTMLButtonElement>(
       '#save-global-filter-rules-trigger',
     )!;
 
     expect(blockTextarea.value).toBe('Sponsored');
     expect(keepTextarea.value).toBe('SQLite');
+    expect(markReadTextarea.value).toBe('title:patch notes');
+    expect(autoSaveTextarea.value).toBe('tag:security');
     expect(saveButton.getAttribute('aria-disabled')).toBe('true');
 
     // Edit and save successfully
     setTextareaValue(blockTextarea, '  Sponsored  \n\n  title:Podcast  ');
+    setTextareaValue(markReadTextarea, 'title:patch notes\ntag:changelog');
+    setTextareaValue(autoSaveTextarea, 'tag:security\nauthor:Alice');
     flushSync();
     await tick();
     expect(saveButton.getAttribute('aria-disabled')).toBe('false');
@@ -1373,6 +1387,8 @@ describe('Settings inline feedback, memory archive controls, and status retry in
           success: true,
           globalBlockRules: 'Sponsored\ntitle:Podcast',
           globalKeepRules: 'SQLite',
+          globalMarkReadRules: 'title:patch notes\ntag:changelog',
+          globalAutoSaveRules: 'tag:security\nauthor:Alice',
           message: 'Global filter rules saved.',
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } },
@@ -1388,6 +1404,8 @@ describe('Settings inline feedback, memory archive controls, and status retry in
     });
 
     expect(blockTextarea.value).toBe('Sponsored\ntitle:Podcast');
+    expect(markReadTextarea.value).toBe('title:patch notes\ntag:changelog');
+    expect(autoSaveTextarea.value).toBe('tag:security\nauthor:Alice');
     expect(saveButton.getAttribute('aria-disabled')).toBe('true');
     expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledWith(
       '/api/settings',
@@ -1398,13 +1416,15 @@ describe('Settings inline feedback, memory archive controls, and status retry in
           value: JSON.stringify({
             global_block_rules: '  Sponsored  \n\n  title:Podcast  ',
             global_keep_rules: 'SQLite',
+            global_mark_read_rules: 'title:patch notes\ntag:changelog',
+            global_auto_save_rules: 'tag:security\nauthor:Alice',
           }),
         }),
       }),
     );
 
     // Inline error feedback on 400 validation error
-    setTextareaValue(keepTextarea, 'x'.repeat(50));
+    setTextareaValue(autoSaveTextarea, 'x'.repeat(50));
     flushSync();
     await tick();
 
@@ -1412,9 +1432,8 @@ describe('Settings inline feedback, memory archive controls, and status retry in
       new Response(
         JSON.stringify({
           success: false,
-          field: 'global_keep_rules',
-          message:
-            'Combined block and keep rules must be 4000 characters or fewer.',
+          field: 'global_auto_save_rules',
+          message: 'Combined filter rules must be 4000 characters or fewer.',
         }),
         { status: 400, headers: { 'Content-Type': 'application/json' } },
       ),
@@ -1427,6 +1446,6 @@ describe('Settings inline feedback, memory archive controls, and status retry in
       );
       expect(errorEl?.textContent).toContain('4000 characters or fewer');
     });
-    expect(keepTextarea.getAttribute('aria-invalid')).toBe('true');
+    expect(autoSaveTextarea.getAttribute('aria-invalid')).toBe('true');
   });
 });
