@@ -56,6 +56,7 @@ export function createTestDb(prefix = 'feed-me-maybe-test-'): TestDbHandle {
       DELETE FROM user_interactions;
       DELETE FROM feed_fetch_logs;
       DELETE FROM jobs;
+      DELETE FROM article_tags;
       DELETE FROM articles;
       DELETE FROM feeds;
       DELETE FROM saved_searches;

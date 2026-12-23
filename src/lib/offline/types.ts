@@ -115,6 +115,7 @@ export interface OfflineArticle {
   enclosure_duration_seconds?: number | null;
   language?: string | null;
   categories?: string | null;
+  user_tags?: string[];
   published_at?: number | null;
   fetched_at?: number | null;
   updated_at?: number | null;

@@ -152,6 +152,7 @@
   } from '#lib/utils/search-highlights.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import AutoHideAttribution from '#lib/components/AutoHideAttribution.svelte';
+  import ArticleTagEditor from '#lib/components/ArticleTagEditor.svelte';
   import {
     archiveAutoHidePreference,
     updateAttributionFeaturesActiveState,
@@ -293,6 +294,7 @@
     title: string;
     author?: string | null;
     categories?: string | null;
+    user_tags?: string[];
     summary?: string | null;
     content?: string | null;
     feed_content?: string | null;
@@ -345,6 +347,7 @@
   }: {
     data: {
       article: ArticleData;
+      allTags?: string[];
       effectiveMode?: 'app' | 'iframe' | 'proxy' | 'archive';
       neighbors?: { previous: string | null; next: string | null };
       returnPath?: string;
@@ -588,6 +591,26 @@
   let fullTextConfirmed = $state(
     untrack(() => article.body_origin === 'crawled'),
   );
+  let readerUserTags = $state<string[]>(
+    untrack(() => (Array.isArray(article.user_tags) ? article.user_tags : [])),
+  );
+  let readerAllTags = $state<string[]>(
+    untrack(() => (Array.isArray(pageData.allTags) ? pageData.allTags : [])),
+  );
+  let lastTaggedArticleId = untrack(() => article.id);
+
+  $effect(() => {
+    const incomingId = article.id;
+    if (incomingId !== lastTaggedArticleId) {
+      lastTaggedArticleId = incomingId;
+      readerUserTags = Array.isArray(article.user_tags)
+        ? article.user_tags
+        : [];
+    }
+    if (Array.isArray(pageData.allTags)) {
+      readerAllTags = pageData.allTags;
+    }
+  });
   let archiveSnapshotConfirmed = $state(false);
   let fetchedArchiveContent = $state<string | null>(null);
   let fetchedArchiveTitle = $state<string | null>(null);
@@ -2049,6 +2072,7 @@
       title: source.title || fallback?.title || '',
       author: source.author ?? fallback?.author ?? null,
       categories: source.categories ?? fallback?.categories ?? null,
+      user_tags: source.user_tags ?? fallback?.user_tags ?? [],
       summary: source.summary ?? fallback?.summary ?? null,
       content: source.content ?? fallback?.content ?? null,
       feed_content: fallback?.feed_content ?? null,
@@ -2186,6 +2210,7 @@
           title: incomingArticle.title,
           author: incomingArticle.author ?? null,
           categories: incomingArticle.categories ?? null,
+          user_tags: incomingArticle.user_tags ?? [],
           summary: incomingArticle.summary ?? null,
           content: incomingArticle.content ?? null,
           body_origin: incomingArticle.body_origin ?? null,
@@ -8431,6 +8456,32 @@
               {displayArticleTitle}
             </h1>
           {/key}
+          <div class="mt-3" data-no-reader-swipe data-tts-ignore>
+            <ArticleTagEditor
+              articleId={article.id}
+              tags={readerUserTags}
+              suggestions={readerAllTags}
+              disabled={isOfflineReader}
+              tagHrefBase="/saved"
+              onTagsChange={(id, nextTags) => {
+                if (article.id === id) {
+                  readerUserTags = nextTags;
+                  const merged = [...readerAllTags];
+                  for (const tag of nextTags) {
+                    if (
+                      !merged.some(
+                        (existing) =>
+                          existing.toLowerCase() === tag.toLowerCase(),
+                      )
+                    ) {
+                      merged.push(tag);
+                    }
+                  }
+                  readerAllTags = merged;
+                }
+              }}
+            />
+          </div>
         </div>
 
         <div

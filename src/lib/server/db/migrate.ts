@@ -2433,6 +2433,23 @@ const migrations: Migration[] = [
       ensureColumn(db, 'feeds', 'auto_mark_read_days', 'INTEGER');
     },
   },
+  {
+    version: 243,
+    name: 'article_tags',
+    apply: (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS article_tags (
+          article_id TEXT NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
+          tag TEXT NOT NULL,
+          normalized_tag TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          PRIMARY KEY (article_id, normalized_tag)
+        );
+        CREATE INDEX IF NOT EXISTS idx_article_tags_normalized_article
+          ON article_tags(normalized_tag, article_id);
+      `);
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {
