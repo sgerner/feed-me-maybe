@@ -3678,4 +3678,92 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     await flushUi();
     expect(target.querySelector('input[inputmode="url"]')).not.toBeNull();
   });
+
+  it('edits, saves, and inline-validates mark_read_rules and auto_save_rules in feed settings', async () => {
+    const target = mountFeedDetail({
+      feed: {
+        id: 'feed-1',
+        url: 'https://rules.example.com/rss.xml',
+        title: 'Rules Feed',
+        enabled: 1,
+        error_count: 0,
+        block_rules: 'Sponsored',
+        keep_rules: '',
+        mark_read_rules: 'title:patch notes',
+        auto_save_rules: 'tag:security',
+      },
+    });
+
+    const settingsBtn = findButtonByText(target, 'Settings');
+    settingsBtn.click();
+    await flushUi();
+
+    const markReadEl = target.querySelector<HTMLTextAreaElement>(
+      '#feed-mark-read-rules',
+    )!;
+    const autoSaveEl = target.querySelector<HTMLTextAreaElement>(
+      '#feed-auto-save-rules',
+    )!;
+    expect(markReadEl.value).toBe('title:patch notes');
+    expect(autoSaveEl.value).toBe('tag:security');
+
+    markReadEl.value = 'title:patch notes\ntag:changelog';
+    markReadEl.dispatchEvent(new Event('input', { bubbles: true }));
+    autoSaveEl.value = 'tag:security\nauthor:Jane Doe';
+    autoSaveEl.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        feed: {
+          id: 'feed-1',
+          url: 'https://rules.example.com/rss.xml',
+          title: 'Rules Feed',
+          enabled: 1,
+          error_count: 0,
+          block_rules: 'Sponsored',
+          keep_rules: '',
+          mark_read_rules: 'title:patch notes\ntag:changelog',
+          auto_save_rules: 'tag:security\nauthor:Jane Doe',
+        },
+      }),
+    );
+
+    const saveBtn = findButtonByText(target, 'Save Changes');
+    saveBtn.click();
+
+    await vi.waitFor(() => {
+      expect(mocks.fetchWithCsrf).toHaveBeenCalledWith(
+        '/api/feeds/feed-1',
+        expect.objectContaining({
+          method: 'PATCH',
+          body: JSON.stringify({
+            mark_read_rules: 'title:patch notes\ntag:changelog',
+            auto_save_rules: 'tag:security\nauthor:Jane Doe',
+          }),
+        }),
+      );
+    });
+
+    // Inline error state for mark_read_rules
+    markReadEl.value = 'x'.repeat(20);
+    markReadEl.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json(
+        {
+          error: 'Combined filter rules must be 4000 characters or fewer.',
+          field: 'mark_read_rules',
+        },
+        { status: 400 },
+      ),
+    );
+
+    saveBtn.click();
+    await vi.waitFor(() => {
+      svelteClient.flushSync();
+      expect(markReadEl.getAttribute('aria-invalid')).toBe('true');
+    });
+  });
 });

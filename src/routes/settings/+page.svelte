@@ -71,16 +71,26 @@
   let savedGlobalBlockRules = $state('');
   let globalKeepRules = $state('');
   let savedGlobalKeepRules = $state('');
+  let globalMarkReadRules = $state('');
+  let savedGlobalMarkReadRules = $state('');
+  let globalAutoSaveRules = $state('');
+  let savedGlobalAutoSaveRules = $state('');
   let savingGlobalFilterRules = $state(false);
   let globalFilterRulesMessage = $state('');
   let globalFilterRulesError = $state('');
   let globalFilterRulesErrorField = $state<
-    'global_block_rules' | 'global_keep_rules' | null
+    | 'global_block_rules'
+    | 'global_keep_rules'
+    | 'global_mark_read_rules'
+    | 'global_auto_save_rules'
+    | null
   >(null);
   let saveGlobalFilterRulesButtonEl = $state<HTMLButtonElement | null>(null);
   const globalFilterRulesDirty = $derived(
     globalBlockRules !== savedGlobalBlockRules ||
-      globalKeepRules !== savedGlobalKeepRules,
+      globalKeepRules !== savedGlobalKeepRules ||
+      globalMarkReadRules !== savedGlobalMarkReadRules ||
+      globalAutoSaveRules !== savedGlobalAutoSaveRules,
   );
 
   $effect(() => {
@@ -92,10 +102,16 @@
   $effect(() => {
     const nextBlock = data.globalBlockRules ?? '';
     const nextKeep = data.globalKeepRules ?? '';
+    const nextMarkRead = data.globalMarkReadRules ?? '';
+    const nextAutoSave = data.globalAutoSaveRules ?? '';
     globalBlockRules = nextBlock;
     savedGlobalBlockRules = nextBlock;
     globalKeepRules = nextKeep;
     savedGlobalKeepRules = nextKeep;
+    globalMarkReadRules = nextMarkRead;
+    savedGlobalMarkReadRules = nextMarkRead;
+    globalAutoSaveRules = nextAutoSave;
+    savedGlobalAutoSaveRules = nextAutoSave;
   });
 
   async function saveGlobalFilterRules(triggerEl?: HTMLElement | null) {
@@ -116,6 +132,8 @@
           value: JSON.stringify({
             global_block_rules: globalBlockRules,
             global_keep_rules: globalKeepRules,
+            global_mark_read_rules: globalMarkReadRules,
+            global_auto_save_rules: globalAutoSaveRules,
           }),
         }),
       });
@@ -128,9 +146,13 @@
         globalFilterRulesErrorField =
           result.field === 'global_keep_rules'
             ? 'global_keep_rules'
-            : result.field === 'global_block_rules'
-              ? 'global_block_rules'
-              : null;
+            : result.field === 'global_mark_read_rules'
+              ? 'global_mark_read_rules'
+              : result.field === 'global_auto_save_rules'
+                ? 'global_auto_save_rules'
+                : result.field === 'global_block_rules'
+                  ? 'global_block_rules'
+                  : null;
         return;
       }
       savedGlobalBlockRules =
@@ -143,6 +165,16 @@
           ? result.globalKeepRules
           : globalKeepRules;
       globalKeepRules = savedGlobalKeepRules;
+      savedGlobalMarkReadRules =
+        typeof result.globalMarkReadRules === 'string'
+          ? result.globalMarkReadRules
+          : globalMarkReadRules;
+      globalMarkReadRules = savedGlobalMarkReadRules;
+      savedGlobalAutoSaveRules =
+        typeof result.globalAutoSaveRules === 'string'
+          ? result.globalAutoSaveRules
+          : globalAutoSaveRules;
+      globalAutoSaveRules = savedGlobalAutoSaveRules;
       globalFilterRulesMessage = result.message || 'Global filter rules saved.';
     } catch {
       globalFilterRulesError = 'Could not save global filter rules.';
@@ -1070,8 +1102,9 @@
         Global filter rules
       </h2>
       <p class="mt-1 text-xs leading-5 text-surface-300">
-        Automatically hide matching new items across all feeds on ingest.
-        Per-feed block and keep rules take precedence over global rules.
+        Automatically hide, auto-save, or mark read matching new items across
+        all feeds on ingest. Hide rules run first; for visible items, auto-save
+        rules take precedence over mark-read rules.
       </p>
     </div>
     <div class="space-y-4">
@@ -1144,6 +1177,78 @@
           One case-insensitive rule per line. When set and a feed has no
           per-feed keep rules, new items must match at least one rule to stay
           visible.
+        </span>
+      </label>
+      <label class="label">
+        <span class="mb-1 block text-xs text-surface-300">
+          Global mark-read rules (optional)
+        </span>
+        <textarea
+          id="global-mark-read-rules"
+          class="textarea glass-input font-mono text-sm"
+          rows="3"
+          bind:value={globalMarkReadRules}
+          oninput={() => {
+            globalFilterRulesMessage = '';
+            if (globalFilterRulesErrorField === 'global_mark_read_rules') {
+              globalFilterRulesError = '';
+              globalFilterRulesErrorField = null;
+            }
+          }}
+          placeholder="title:patch notes&#10;tag:changelog"
+          readonly={savingGlobalFilterRules}
+          aria-disabled={savingGlobalFilterRules ? 'true' : undefined}
+          aria-invalid={globalFilterRulesErrorField === 'global_mark_read_rules'
+            ? 'true'
+            : undefined}
+          aria-describedby={globalFilterRulesErrorField ===
+            'global_mark_read_rules' && globalFilterRulesError
+            ? 'global-mark-read-rules-help global-filter-rules-error'
+            : 'global-mark-read-rules-help'}></textarea>
+        <span
+          id="global-mark-read-rules-help"
+          class="mt-1 block text-xs text-surface-300"
+        >
+          One case-insensitive rule per line. Matching visible new items are
+          marked read on ingest while remaining searchable. Optional prefixes:
+          <code>title:</code>, <code>author:</code>, <code>url:</code>,
+          <code>tag:</code>.
+        </span>
+      </label>
+      <label class="label">
+        <span class="mb-1 block text-xs text-surface-300">
+          Global auto-save rules (optional)
+        </span>
+        <textarea
+          id="global-auto-save-rules"
+          class="textarea glass-input font-mono text-sm"
+          rows="3"
+          bind:value={globalAutoSaveRules}
+          oninput={() => {
+            globalFilterRulesMessage = '';
+            if (globalFilterRulesErrorField === 'global_auto_save_rules') {
+              globalFilterRulesError = '';
+              globalFilterRulesErrorField = null;
+            }
+          }}
+          placeholder="tag:security&#10;author:Jane Doe"
+          readonly={savingGlobalFilterRules}
+          aria-disabled={savingGlobalFilterRules ? 'true' : undefined}
+          aria-invalid={globalFilterRulesErrorField === 'global_auto_save_rules'
+            ? 'true'
+            : undefined}
+          aria-describedby={globalFilterRulesErrorField ===
+            'global_auto_save_rules' && globalFilterRulesError
+            ? 'global-auto-save-rules-help global-filter-rules-error'
+            : 'global-auto-save-rules-help'}></textarea>
+        <span
+          id="global-auto-save-rules-help"
+          class="mt-1 block text-xs text-surface-300"
+        >
+          One case-insensitive rule per line. Matching visible new items are
+          saved automatically on ingest and stay unread (overrides mark-read
+          rules). Optional prefixes: <code>title:</code>, <code>author:</code>,
+          <code>url:</code>, <code>tag:</code>.
         </span>
       </label>
       {#if globalFilterRulesError}

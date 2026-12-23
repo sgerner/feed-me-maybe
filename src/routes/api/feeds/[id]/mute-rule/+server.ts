@@ -167,15 +167,28 @@ export const POST: RequestHandler = async ({ params, locals, request }) => {
 
   const txResult = db.transaction(() => {
     const feedRow = db
-      .prepare('SELECT block_rules, keep_rules FROM feeds WHERE id = ?')
+      .prepare(
+        'SELECT block_rules, keep_rules, mark_read_rules, auto_save_rules FROM feeds WHERE id = ?',
+      )
       .get(params.id) as
-      { block_rules: string | null; keep_rules: string | null } | undefined;
+      | {
+          block_rules: string | null;
+          keep_rules: string | null;
+          mark_read_rules: string | null;
+          auto_save_rules: string | null;
+        }
+      | undefined;
     if (!feedRow) {
       return { status: 'not_found' as const };
     }
 
     const appended = appendFeedMuteRule(
-      { blockRules: feedRow.block_rules, keepRules: feedRow.keep_rules },
+      {
+        blockRules: feedRow.block_rules,
+        keepRules: feedRow.keep_rules,
+        markReadRules: feedRow.mark_read_rules,
+        autoSaveRules: feedRow.auto_save_rules,
+      },
       field,
       sanitizedValue,
     );
