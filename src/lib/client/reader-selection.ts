@@ -2,16 +2,54 @@ import {
   resolveArticlePrimaryExternalUrl,
   type ArticleLinkRecord,
 } from '#lib/utils/article-links.ts';
+import { MAX_HIGHLIGHT_CONTEXT_LENGTH } from '#lib/utils/article-highlights.ts';
 import type { FootnotePopoverRectLike } from '#lib/client/reader-scroll.ts';
 
 const INTERACTIVE_INPUT_SELECTOR =
-  'input, textarea, select, option, button, [contenteditable="true"], [contenteditable=""], [data-selection-popover], [data-footnote-popover]';
+  'input, textarea, select, option, button, [contenteditable="true"], [contenteditable=""], [data-selection-popover], [data-footnote-popover], [data-highlight-popover]';
 const TTS_IGNORE_SELECTOR = '[data-tts-ignore]';
+const HIGHLIGHT_SKIP_SELECTOR =
+  'script, style, noscript, [data-tts-ignore], .reader-code-header';
+const BLOCK_ELEMENT_TAGS = new Set([
+  'address',
+  'article',
+  'aside',
+  'blockquote',
+  'dd',
+  'details',
+  'div',
+  'dl',
+  'dt',
+  'figcaption',
+  'figure',
+  'footer',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+  'header',
+  'hr',
+  'li',
+  'main',
+  'nav',
+  'ol',
+  'p',
+  'pre',
+  'section',
+  'table',
+  'td',
+  'th',
+  'tr',
+  'ul',
+]);
 
 export type SelectionRangeLike = {
   startContainer: Node;
   startOffset?: number;
   endContainer?: Node;
+  endOffset?: number;
   commonAncestorContainer?: Node;
   getBoundingClientRect?: () => FootnotePopoverRectLike;
   getClientRects?: () => ArrayLike<FootnotePopoverRectLike>;
@@ -28,10 +66,39 @@ export type ReaderSelectionLike = {
 
 export type ResolvedReaderSelection = {
   text: string;
+  quoteText: string;
+  prefixText: string;
+  suffixText: string;
   anchorRect: FootnotePopoverRectLike;
   startNode: Node;
   isInsideTtsIgnore: boolean;
 };
+
+export interface HighlightAnchorTarget {
+  id: string;
+  quoteText: string;
+  prefixText?: string | null;
+  suffixText?: string | null;
+  note?: string | null;
+}
+
+export interface HighlightTextSegment {
+  node: Text;
+  startOffset: number;
+  endOffset: number;
+}
+
+export interface HighlightMatch {
+  startIndex: number;
+  endIndex: number;
+  segments: HighlightTextSegment[];
+}
+
+export interface AppliedHighlightsResult {
+  anchoredIds: string[];
+  unanchoredIds: string[];
+  documentOrderIds: string[];
+}
 
 function isElementNode(node: Node | null | undefined): node is Element {
   return Boolean(node && node.nodeType === 1);
@@ -206,11 +273,528 @@ export function resolveReaderSelection(
     return null;
   }
 
+  const quoteText = normalizeHighlightText(rawText);
+  const { prefixText, suffixText } = extractSelectionAnchorContext(
+    articlePanel,
+    range,
+    quoteText,
+  );
+
   return {
     text: rawText.trim(),
+    quoteText,
+    prefixText,
+    suffixText,
     anchorRect,
     startNode,
     isInsideTtsIgnore: isSelectionNodeInTtsIgnore(startNode, articlePanel),
+  };
+}
+
+interface NormalizedTextPosition {
+  node: Text | null;
+  startOffset: number;
+  endOffset: number;
+}
+
+interface NormalizedTextIndex {
+  text: string;
+  positions: NormalizedTextPosition[];
+}
+
+export function normalizeHighlightText(value: string): string {
+  return value.replace(/\s+/gu, ' ').trim();
+}
+
+function nearestBlockAncestor(node: Node, root: Element): Element | null {
+  let current = toNearestElement(node);
+  while (current && current !== root) {
+    if (BLOCK_ELEMENT_TAGS.has(current.tagName.toLowerCase())) {
+      return current;
+    }
+    current = current.parentElement;
+  }
+  return root;
+}
+
+function collectHighlightableTextNodes(root: Element): Text[] {
+  const doc = root.ownerDocument;
+  const nodes: Text[] = [];
+
+  if (doc && typeof doc.createTreeWalker === 'function') {
+    const walker = doc.createTreeWalker(root, 4); // NodeFilter.SHOW_TEXT === 4
+    let current = walker.nextNode();
+    while (current) {
+      if (
+        current.nodeType === 3 &&
+        !matchesSelectorWithinRoot(current, HIGHLIGHT_SKIP_SELECTOR, root)
+      ) {
+        nodes.push(current as Text);
+      }
+      current = walker.nextNode();
+    }
+    return nodes;
+  }
+
+  const walk = (node: Node) => {
+    if (node.nodeType === 3) {
+      if (!matchesSelectorWithinRoot(node, HIGHLIGHT_SKIP_SELECTOR, root)) {
+        nodes.push(node as Text);
+      }
+      return;
+    }
+    if (
+      node !== root &&
+      isElementNode(node) &&
+      typeof node.matches === 'function' &&
+      node.matches(HIGHLIGHT_SKIP_SELECTOR)
+    ) {
+      return;
+    }
+    const children = node.childNodes;
+    if (!children) return;
+    for (let i = 0; i < children.length; i++) {
+      const child = children[i];
+      if (child) walk(child);
+    }
+  };
+
+  walk(root);
+  return nodes;
+}
+
+function buildNormalizedTextIndex(root: Element): NormalizedTextIndex {
+  const textNodes = collectHighlightableTextNodes(root);
+  const chars: string[] = [];
+  const positions: NormalizedTextPosition[] = [];
+
+  let pendingSpace: NormalizedTextPosition | null = null;
+  let lastBlock: Element | null = null;
+
+  for (const node of textNodes) {
+    const data = node.data ?? node.nodeValue ?? '';
+    if (!data) continue;
+
+    const block = nearestBlockAncestor(node, root);
+    if (
+      lastBlock !== null &&
+      block !== lastBlock &&
+      chars.length > 0 &&
+      !pendingSpace
+    ) {
+      pendingSpace = { node: null, startOffset: 0, endOffset: 0 };
+    }
+    lastBlock = block;
+
+    for (let offset = 0; offset < data.length; offset++) {
+      const ch = data[offset]!;
+      if (/\s/u.test(ch)) {
+        if (chars.length > 0 && !pendingSpace) {
+          pendingSpace = {
+            node,
+            startOffset: offset,
+            endOffset: offset + 1,
+          };
+        }
+        continue;
+      }
+
+      if (pendingSpace) {
+        chars.push(' ');
+        positions.push(pendingSpace);
+        pendingSpace = null;
+      }
+      chars.push(ch);
+      positions.push({
+        node,
+        startOffset: offset,
+        endOffset: offset + 1,
+      });
+    }
+  }
+
+  return {
+    text: chars.join(''),
+    positions,
+  };
+}
+
+function resolveNormalizedStartIndex(
+  index: NormalizedTextIndex,
+  range: SelectionRangeLike,
+): number {
+  const container = range.startContainer;
+  const offset = typeof range.startOffset === 'number' ? range.startOffset : 0;
+
+  if (container.nodeType === 3) {
+    for (let i = 0; i < index.positions.length; i++) {
+      const pos = index.positions[i]!;
+      if (pos.node === container && pos.startOffset >= offset) {
+        return i;
+      }
+    }
+  }
+
+  const startNode = resolveSelectionRangeStartNode(range);
+  for (let i = 0; i < index.positions.length; i++) {
+    const pos = index.positions[i]!;
+    if (!pos.node) continue;
+    if (pos.node === startNode || isNodeInsideRoot(pos.node, startNode)) {
+      return i;
+    }
+  }
+
+  return -1;
+}
+
+function extractSelectionAnchorContext(
+  root: Element,
+  range: SelectionRangeLike,
+  quoteText: string,
+): { prefixText: string; suffixText: string } {
+  if (!quoteText) {
+    return { prefixText: '', suffixText: '' };
+  }
+
+  try {
+    const index = buildNormalizedTextIndex(root);
+    if (!index.text) {
+      return { prefixText: '', suffixText: '' };
+    }
+
+    const hintStart = resolveNormalizedStartIndex(index, range);
+    let bestIdx = -1;
+    let bestDistance = Number.POSITIVE_INFINITY;
+    let searchFrom = 0;
+
+    while (searchFrom <= index.text.length - quoteText.length) {
+      const found = index.text.indexOf(quoteText, searchFrom);
+      if (found === -1) break;
+      if (hintStart < 0) {
+        bestIdx = found;
+        break;
+      }
+      const distance = Math.abs(found - hintStart);
+      if (distance < bestDistance) {
+        bestDistance = distance;
+        bestIdx = found;
+      }
+      searchFrom = found + 1;
+    }
+
+    if (bestIdx < 0) {
+      return { prefixText: '', suffixText: '' };
+    }
+
+    const prefixStart = Math.max(0, bestIdx - MAX_HIGHLIGHT_CONTEXT_LENGTH);
+    const suffixEnd = Math.min(
+      index.text.length,
+      bestIdx + quoteText.length + MAX_HIGHLIGHT_CONTEXT_LENGTH,
+    );
+
+    return {
+      prefixText: index.text.slice(prefixStart, bestIdx),
+      suffixText: index.text.slice(bestIdx + quoteText.length, suffixEnd),
+    };
+  } catch {
+    return { prefixText: '', suffixText: '' };
+  }
+}
+
+function scoreContextMatch(
+  fullText: string,
+  matchStart: number,
+  matchLength: number,
+  prefix: string,
+  suffix: string,
+): number {
+  let score = 0;
+
+  if (prefix) {
+    const actualPrefix = fullText.slice(
+      Math.max(0, matchStart - prefix.length),
+      matchStart,
+    );
+    let prefixMatched = 0;
+    for (let i = 1; i <= actualPrefix.length && i <= prefix.length; i++) {
+      if (actualPrefix[actualPrefix.length - i] === prefix[prefix.length - i]) {
+        prefixMatched++;
+      } else {
+        break;
+      }
+    }
+    score += prefixMatched;
+    if (prefixMatched === prefix.length) {
+      score += 16;
+    }
+  }
+
+  if (suffix) {
+    const matchEnd = matchStart + matchLength;
+    const actualSuffix = fullText.slice(matchEnd, matchEnd + suffix.length);
+    let suffixMatched = 0;
+    for (let i = 0; i < actualSuffix.length && i < suffix.length; i++) {
+      if (actualSuffix[i] === suffix[i]) {
+        suffixMatched++;
+      } else {
+        break;
+      }
+    }
+    score += suffixMatched;
+    if (suffixMatched === suffix.length) {
+      score += 16;
+    }
+  }
+
+  return score;
+}
+
+function collectSegmentsForMatch(
+  index: NormalizedTextIndex,
+  startIndex: number,
+  endIndex: number,
+): HighlightTextSegment[] {
+  const segments: HighlightTextSegment[] = [];
+  for (let i = startIndex; i < endIndex; i++) {
+    const pos = index.positions[i];
+    if (!pos || !pos.node) continue;
+    const prev = segments[segments.length - 1];
+    if (prev && prev.node === pos.node && prev.endOffset === pos.startOffset) {
+      prev.endOffset = pos.endOffset;
+    } else if (
+      prev &&
+      prev.node === pos.node &&
+      pos.startOffset >= prev.startOffset
+    ) {
+      prev.endOffset = Math.max(prev.endOffset, pos.endOffset);
+    } else {
+      segments.push({
+        node: pos.node,
+        startOffset: pos.startOffset,
+        endOffset: pos.endOffset,
+      });
+    }
+  }
+  return segments;
+}
+
+function findHighlightMatchInIndex(
+  index: NormalizedTextIndex,
+  anchor: Pick<
+    HighlightAnchorTarget,
+    'quoteText' | 'prefixText' | 'suffixText'
+  >,
+): HighlightMatch | null {
+  const quote = normalizeHighlightText(anchor.quoteText ?? '');
+  if (!quote || !index.text) {
+    return null;
+  }
+
+  const prefix = (anchor.prefixText ?? '').replace(/\s+/gu, ' ');
+  const suffix = (anchor.suffixText ?? '').replace(/\s+/gu, ' ');
+
+  const candidates: number[] = [];
+  let searchFrom = 0;
+  while (searchFrom <= index.text.length - quote.length) {
+    const found = index.text.indexOf(quote, searchFrom);
+    if (found === -1) break;
+    candidates.push(found);
+    searchFrom = found + 1;
+  }
+
+  if (candidates.length === 0) {
+    return null;
+  }
+
+  let bestStart = candidates[0]!;
+  if (candidates.length > 1) {
+    let bestScore = -1;
+    for (const candidate of candidates) {
+      const score = scoreContextMatch(
+        index.text,
+        candidate,
+        quote.length,
+        prefix,
+        suffix,
+      );
+      if (score > bestScore) {
+        bestScore = score;
+        bestStart = candidate;
+      }
+    }
+  }
+
+  const endIndex = bestStart + quote.length;
+  const segments = collectSegmentsForMatch(index, bestStart, endIndex);
+  if (segments.length === 0) {
+    return null;
+  }
+
+  return {
+    startIndex: bestStart,
+    endIndex,
+    segments,
+  };
+}
+
+export function findHighlightMatch(
+  root: Element | null | undefined,
+  anchor: Pick<
+    HighlightAnchorTarget,
+    'quoteText' | 'prefixText' | 'suffixText'
+  >,
+): HighlightMatch | null {
+  if (!root) return null;
+  const index = buildNormalizedTextIndex(root);
+  return findHighlightMatchInIndex(index, anchor);
+}
+
+export function clearArticleHighlights(root: Element | null | undefined): void {
+  if (!root || typeof root.querySelectorAll !== 'function') return;
+  const marks = Array.from(root.querySelectorAll('mark[data-highlight-id]'));
+  const touchedParents = new Set<Node>();
+
+  for (const mark of marks) {
+    const parent = mark.parentNode;
+    if (!parent) continue;
+    while (mark.firstChild) {
+      parent.insertBefore(mark.firstChild, mark);
+    }
+    parent.removeChild(mark);
+    touchedParents.add(parent);
+  }
+
+  for (const parent of touchedParents) {
+    if (typeof parent.normalize === 'function') {
+      parent.normalize();
+    }
+  }
+}
+
+function splitTextNodeAt(node: Text, offset: number): Text {
+  if (typeof node.splitText === 'function') {
+    return node.splitText(offset);
+  }
+  const doc = node.ownerDocument;
+  const text = node.data ?? node.nodeValue ?? '';
+  const tail = doc.createTextNode(text.slice(offset));
+  node.data = text.slice(0, offset);
+  if (node.parentNode) {
+    node.parentNode.insertBefore(tail, node.nextSibling);
+  }
+  return tail;
+}
+
+function wrapSegmentInMark(
+  segment: HighlightTextSegment,
+  highlight: HighlightAnchorTarget,
+): void {
+  const { node, startOffset, endOffset } = segment;
+  const parent = node.parentNode;
+  const doc = node.ownerDocument;
+  if (!parent || !doc) return;
+
+  const data = node.data ?? node.nodeValue ?? '';
+  if (
+    startOffset < 0 ||
+    endOffset <= startOffset ||
+    startOffset >= data.length
+  ) {
+    return;
+  }
+
+  const clampedEnd = Math.min(endOffset, data.length);
+  if (clampedEnd < data.length) {
+    splitTextNodeAt(node, clampedEnd);
+  }
+
+  const targetNode =
+    startOffset > 0 ? splitTextNodeAt(node, startOffset) : node;
+
+  const mark = doc.createElement('mark');
+  mark.className = 'reader-highlight';
+  mark.setAttribute('data-highlight-id', highlight.id);
+  const hasNote = Boolean((highlight.note ?? '').trim());
+  mark.setAttribute('data-highlight-has-note', hasNote ? 'true' : 'false');
+  mark.setAttribute('tabindex', '0');
+
+  parent.insertBefore(mark, targetNode);
+  mark.appendChild(targetNode);
+}
+
+export function applyArticleHighlights(
+  root: Element | null | undefined,
+  highlights: readonly HighlightAnchorTarget[],
+): AppliedHighlightsResult {
+  if (!root) {
+    return {
+      anchoredIds: [],
+      unanchoredIds: highlights.map((item) => item.id),
+      documentOrderIds: highlights.map((item) => item.id),
+    };
+  }
+
+  clearArticleHighlights(root);
+
+  if (highlights.length === 0) {
+    return {
+      anchoredIds: [],
+      unanchoredIds: [],
+      documentOrderIds: [],
+    };
+  }
+
+  const index = buildNormalizedTextIndex(root);
+  const matched: Array<{
+    highlight: HighlightAnchorTarget;
+    match: HighlightMatch;
+  }> = [];
+  const unanchoredIds: string[] = [];
+
+  for (const highlight of highlights) {
+    const match = findHighlightMatchInIndex(index, highlight);
+    if (match) {
+      matched.push({ highlight, match });
+    } else {
+      unanchoredIds.push(highlight.id);
+    }
+  }
+
+  // Sort matched highlights in document order for export and deterministic layout.
+  matched.sort((a, b) => a.match.startIndex - b.match.startIndex);
+  const documentOrderIds = [
+    ...matched.map((item) => item.highlight.id),
+    ...unanchoredIds,
+  ];
+
+  // Wrap non-overlapping ranges from end to start so text node splits never
+  // invalidate earlier offsets in the same Text node.
+  const nonOverlapping: typeof matched = [];
+  let lastEnd = -1;
+  for (const item of matched) {
+    if (item.match.startIndex < lastEnd) {
+      // Overlapping highlight: keep it in unanchoredIds so the user can still
+      // inspect/edit/delete it without corrupting DOM mark nesting.
+      unanchoredIds.push(item.highlight.id);
+      continue;
+    }
+    nonOverlapping.push(item);
+    lastEnd = item.match.endIndex;
+  }
+
+  const anchoredIds = nonOverlapping.map((item) => item.highlight.id);
+
+  for (let i = nonOverlapping.length - 1; i >= 0; i--) {
+    const { highlight, match } = nonOverlapping[i]!;
+    for (let j = match.segments.length - 1; j >= 0; j--) {
+      wrapSegmentInMark(match.segments[j]!, highlight);
+    }
+  }
+
+  return {
+    anchoredIds,
+    unanchoredIds,
+    documentOrderIds,
   };
 }
 

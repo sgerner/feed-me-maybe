@@ -1,6 +1,14 @@
 import { error } from '@sveltejs/kit';
 import type { PageServerLoad } from './$types';
+import {
+  normalizeArticleTagKey,
+  normalizeArticleTagLabel,
+} from '#lib/article-tags.ts';
 import type { OfflineArticle } from '#lib/offline/types.ts';
+import {
+  attachUserTagsToArticles,
+  listUserTags,
+} from '#lib/server/article-tags.ts';
 import {
   buildOptionalHideReasonExpression,
   getServerStateWatermark,
@@ -37,6 +45,9 @@ export const load: PageServerLoad = async ({ locals, url, request }) => {
   );
   const unreadOnly = url?.searchParams.get('unread') === '1';
   const inProgressOnly = url?.searchParams.get('inProgress') === '1';
+  const rawTag = url?.searchParams.get('tag') ?? '';
+  const activeTag = normalizeArticleTagLabel(rawTag);
+  const activeTagKey = normalizeArticleTagKey(rawTag);
   const sort = parseSavedArticleSort(url?.searchParams.get('sort'));
   const limit = 25;
   const offset = (page - 1) * limit;
@@ -49,6 +60,7 @@ export const load: PageServerLoad = async ({ locals, url, request }) => {
   const snapshotAt = snapshot.snapshotAt;
   const snapshotRevision = snapshot.revision;
   const whereParts = ['a.saved = 1'];
+  const whereParams: unknown[] = [];
   if (unreadOnly) {
     whereParts.push('+a.read = 0');
   }
@@ -56,6 +68,12 @@ export const load: PageServerLoad = async ({ locals, url, request }) => {
     whereParts.push(
       'a.reading_progress_ratio >= 0.05 AND a.reading_progress_ratio < 0.95',
     );
+  }
+  if (activeTagKey) {
+    whereParts.push(
+      'EXISTS (SELECT 1 FROM article_tags at WHERE at.article_id = a.id AND at.normalized_tag = ?)',
+    );
+    whereParams.push(activeTagKey);
   }
   const whereClause = whereParts.join(' AND ');
   const cursorScoreSelect =
@@ -70,7 +88,7 @@ export const load: PageServerLoad = async ({ locals, url, request }) => {
             .prepare(
               `SELECT a.id FROM articles a JOIN feeds f ON f.id = a.feed_id WHERE ${whereClause} ORDER BY ${savedOrderByClause('a')}`,
             )
-            .all() as Array<{ id: string }>
+            .all(...whereParams) as Array<{ id: string }>
         ).map((row) => String(row.id))
       : undefined;
   const totalResult =
@@ -80,7 +98,7 @@ export const load: PageServerLoad = async ({ locals, url, request }) => {
           .prepare(
             `SELECT COUNT(*) AS count FROM articles a JOIN feeds f ON f.id = a.feed_id WHERE ${whereClause}`,
           )
-          .get() as { count: number });
+          .get(...whereParams) as { count: number });
 
   const initialRows = db
     .prepare(
@@ -107,7 +125,7 @@ export const load: PageServerLoad = async ({ locals, url, request }) => {
     LIMIT ? OFFSET ?
   `,
     )
-    .all(limit + 1, offset) as SavedRowWithCursor[];
+    .all(...whereParams, limit + 1, offset) as SavedRowWithCursor[];
 
   const initialHasMore = initialRows.length > limit;
   const pageRows = initialRows.slice(0, limit);
@@ -128,11 +146,16 @@ export const load: PageServerLoad = async ({ locals, url, request }) => {
           id: String(lastRow.id),
         })
       : null;
-  const articles = pageRows.map(({ _cursor_score, _cursor_ts, ...article }) => {
-    void _cursor_score;
-    void _cursor_ts;
-    return article as OfflineArticle;
-  });
+  const articles = attachUserTagsToArticles(
+    pageRows.map(({ _cursor_score, _cursor_ts, ...article }) => {
+      void _cursor_score;
+      void _cursor_ts;
+      return article as OfflineArticle;
+    }),
+    db,
+  );
+  const savedTags = listUserTags(db, { savedOnly: true });
+  const allTags = listUserTags(db);
   const totalArticles = totalResult.count;
   const totalPages = Math.max(1, Math.ceil(totalArticles / limit));
 
@@ -146,6 +169,9 @@ export const load: PageServerLoad = async ({ locals, url, request }) => {
     nextCursor,
     unreadOnly,
     inProgressOnly,
+    activeTag,
+    savedTags,
+    allTags,
     sort,
     snapshotAt,
     snapshotRevision,

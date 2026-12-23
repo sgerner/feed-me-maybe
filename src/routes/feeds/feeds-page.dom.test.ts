@@ -4611,4 +4611,96 @@ describe('feeds page batch delete alertdialog accessibility', () => {
       });
     }
   });
+
+  it('renders Snoozed until badge and supports quick snooze presets and unsnooze on feed cards', async () => {
+    const patchCalls: Array<{ url: string; body: Record<string, unknown> }> =
+      [];
+    mocks.fetchWithCsrf.mockImplementation(
+      async (url: string, init?: RequestInit) => {
+        if (init?.method === 'PATCH') {
+          const body = JSON.parse(String(init.body ?? '{}')) as Record<
+            string,
+            unknown
+          >;
+          patchCalls.push({ url, body });
+          return new Response(
+            JSON.stringify({
+              feed: {
+                id: url.split('/').pop(),
+                snoozed_until:
+                  typeof body.snoozed_until === 'number'
+                    ? body.snoozed_until
+                    : null,
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response('{}', { status: 200 });
+      },
+    );
+
+    const feeds = sampleFeeds().map((f, index) =>
+      index === 1
+        ? { ...f, snoozed_until: Date.now() + 3 * 24 * 60 * 60 * 1000 }
+        : { ...f, snoozed_until: null },
+    );
+
+    const target = document.getElementById('app') as HTMLElement;
+    mountedInstance = svelteClient.mount(FeedsPageComponent, {
+      target,
+      props: {
+        data: { feeds },
+      },
+      context: new Map([['openAddFeed', mocks.openAddFeed]]),
+    });
+    await flushUi();
+
+    // Feed 2 (pre-snoozed) displays the Snoozed until badge and Unsnooze button
+    const initialBadges = target.querySelectorAll('[data-snooze-badge]');
+    expect(initialBadges).toHaveLength(1);
+    expect(initialBadges[0].textContent).toContain('Snoozed until');
+
+    const unsnoozeFeed2 = target.querySelector(
+      `#feed-unsnooze-${feeds[1].id}`,
+    ) as HTMLButtonElement | null;
+    expect(unsnoozeFeed2).not.toBeNull();
+    unsnoozeFeed2!.click();
+    await vi.waitFor(() => {
+      svelteClient.flushSync();
+      expect(patchCalls).toHaveLength(1);
+    });
+    expect(patchCalls[0]).toEqual({
+      url: `/api/feeds/${feeds[1].id}`,
+      body: { snoozed_until: null },
+    });
+    expect(target.querySelectorAll('[data-snooze-badge]')).toHaveLength(0);
+
+    // Feed 1 (not snoozed) opens quick snooze presets and snoozes for 1 day
+    const snoozeFeed1 = target.querySelector(
+      `#feed-snooze-${feeds[0].id}`,
+    ) as HTMLButtonElement | null;
+    expect(snoozeFeed1).not.toBeNull();
+    snoozeFeed1!.click();
+    await flushUi();
+
+    const oneDayBtn = target.querySelector(
+      `button[aria-label="Snooze ${feeds[0].title} for 1 day"]`,
+    ) as HTMLButtonElement | null;
+    expect(oneDayBtn).not.toBeNull();
+    const beforeSnooze = Date.now();
+    oneDayBtn!.click();
+    await vi.waitFor(() => {
+      svelteClient.flushSync();
+      expect(patchCalls).toHaveLength(2);
+    });
+    expect(patchCalls[1].url).toBe(`/api/feeds/${feeds[0].id}`);
+    expect(patchCalls[1].body.snoozed_until).toBeGreaterThanOrEqual(
+      beforeSnooze + 24 * 60 * 60 * 1000 - 1000,
+    );
+
+    const updatedBadges = target.querySelectorAll('[data-snooze-badge]');
+    expect(updatedBadges).toHaveLength(1);
+    expect(updatedBadges[0].textContent).toContain('Snoozed until');
+  });
 });

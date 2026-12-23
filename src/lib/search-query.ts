@@ -1,3 +1,7 @@
+import {
+  hasNormalizedArticleTag,
+  normalizeArticleTagLabel,
+} from '#lib/article-tags.ts';
 import { normalizeCategory, normalizeCategoryKey } from '#lib/category.ts';
 
 export const MAX_SEARCH_LENGTH = 500;
@@ -54,6 +58,8 @@ export type SearchFilters = {
   excludeFeeds?: string[];
   category?: string;
   excludeCategories?: string[];
+  tags?: string[];
+  excludeTags?: string[];
   title?: string[];
   excludeTitle?: string[];
   author?: string[];
@@ -121,6 +127,7 @@ const KNOWN_OPERATORS = new Set([
   'feed',
   'from',
   'category',
+  'tag',
   'before',
   'after',
   'date',
@@ -836,6 +843,18 @@ export function parseSearchQuery(
           pushFilterValue(filters, 'excludeCategories', normalizedCat);
         } else {
           filters.category = normalizedCat;
+        }
+        break;
+      }
+      case 'tag': {
+        const normalizedTag = normalizeArticleTagLabel(value);
+        if (!normalizedTag) {
+          throw new SearchQueryError('tag requires a value');
+        }
+        if (negated) {
+          pushFilterValue(filters, 'excludeTags', normalizedTag);
+        } else {
+          pushFilterValue(filters, 'tags', normalizedTag);
         }
         break;
       }
@@ -2486,6 +2505,7 @@ export type CachedSearchableArticle = {
   summary?: string | null;
   content?: string | null;
   categories?: string | null;
+  user_tags?: string[];
   published_at?: number | null;
   fetched_at?: number | null;
   read_at?: number | null;
@@ -3578,6 +3598,19 @@ function evaluateSingleArticleMatch(
   if (
     filters.excludeCategories?.some((c) =>
       matchesCategoryPredicate(article, c, getResolvedFeedCategory()),
+    )
+  ) {
+    return { matched: false, score: 0, sortTimestamp: 0 };
+  }
+
+  if (
+    filters.tags?.some((t) => !hasNormalizedArticleTag(article.user_tags, t))
+  ) {
+    return { matched: false, score: 0, sortTimestamp: 0 };
+  }
+  if (
+    filters.excludeTags?.some((t) =>
+      hasNormalizedArticleTag(article.user_tags, t),
     )
   ) {
     return { matched: false, score: 0, sortTimestamp: 0 };

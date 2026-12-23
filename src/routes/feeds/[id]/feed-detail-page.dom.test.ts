@@ -3766,4 +3766,106 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
       expect(markReadEl.getAttribute('aria-invalid')).toBe('true');
     });
   });
+
+  it('supports timed snooze presets, displays Snoozed until badge, and clears snooze via Unsnooze now', async () => {
+    const patchCalls: Array<Record<string, unknown>> = [];
+    let currentSnoozedUntil: number | null = null;
+    mocks.fetchWithCsrf.mockImplementation(
+      async (url: string, init?: RequestInit) => {
+        if (url === '/api/feeds/feed-1' && init?.method === 'PATCH') {
+          const body = JSON.parse(String(init.body ?? '{}')) as Record<
+            string,
+            unknown
+          >;
+          patchCalls.push(body);
+          if ('snoozed_until' in body) {
+            currentSnoozedUntil =
+              typeof body.snoozed_until === 'number'
+                ? body.snoozed_until
+                : null;
+          }
+          return new Response(
+            JSON.stringify({
+              feed: {
+                id: 'feed-1',
+                title: 'Alpha Feed',
+                url: 'https://alpha.example.com/rss.xml',
+                category: 'Engineering',
+                enabled: 1,
+                hide_globally: 0,
+                snoozed_until: currentSnoozedUntil,
+                error_count: 0,
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response('{}', { status: 200 });
+      },
+    );
+
+    const target = mountFeedDetail({
+      feed: {
+        id: 'feed-1',
+        title: 'Alpha Feed',
+        url: 'https://alpha.example.com/rss.xml',
+        category: 'Engineering',
+        enabled: 1,
+        hide_globally: 0,
+        snoozed_until: null,
+        error_count: 0,
+      },
+    });
+
+    expect(target.querySelector('[data-snooze-badge]')).toBeNull();
+
+    // Open settings panel
+    const settingsBtn = findButtonByText(target, 'Settings');
+    settingsBtn.click();
+    await flushUi();
+
+    // Verify all 3 preset buttons exist and Unsnooze now is hidden before snoozing
+    const oneDayBtn = target.querySelector(
+      'button[aria-label="Snooze feed for 1 day"]',
+    ) as HTMLButtonElement | null;
+    const oneWeekBtn = target.querySelector(
+      'button[aria-label="Snooze feed for 1 week"]',
+    ) as HTMLButtonElement | null;
+    const oneMonthBtn = target.querySelector(
+      'button[aria-label="Snooze feed for 1 month"]',
+    ) as HTMLButtonElement | null;
+    expect(oneDayBtn).not.toBeNull();
+    expect(oneWeekBtn).not.toBeNull();
+    expect(oneMonthBtn).not.toBeNull();
+    expect(
+      Array.from(target.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('Unsnooze now'),
+      ),
+    ).toBeUndefined();
+
+    // Click "1 week" preset
+    const beforeClick = Date.now();
+    oneWeekBtn!.click();
+    await vi.waitFor(() => {
+      svelteClient.flushSync();
+      const badge = target.querySelector('[data-snooze-badge]');
+      expect(badge).not.toBeNull();
+      expect(badge!.textContent).toContain('Snoozed until');
+    });
+    expect(patchCalls).toHaveLength(1);
+    const sentTs = patchCalls[0].snoozed_until as number;
+    expect(typeof sentTs).toBe('number');
+    expect(sentTs).toBeGreaterThanOrEqual(
+      beforeClick + 7 * 24 * 60 * 60 * 1000 - 1000,
+    );
+
+    const unsnoozeBtn = findButtonByText(target, 'Unsnooze now');
+    unsnoozeBtn.click();
+    await vi.waitFor(() => {
+      svelteClient.flushSync();
+      expect(patchCalls).toHaveLength(2);
+      expect(target.querySelector('[data-snooze-badge]')).toBeNull();
+    });
+    expect(patchCalls[1]).toEqual({ snoozed_until: null });
+  });
 });

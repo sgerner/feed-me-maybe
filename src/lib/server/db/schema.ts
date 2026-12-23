@@ -4,6 +4,7 @@ import {
   integer,
   real,
   index,
+  primaryKey,
   uniqueIndex,
 } from 'drizzle-orm/sqlite-core';
 import { sql } from 'drizzle-orm';
@@ -63,6 +64,7 @@ export const feeds = sqliteTable('feeds', {
   hideGlobally: integer('hide_globally', { mode: 'boolean' })
     .notNull()
     .default(false),
+  snoozedUntil: integer('snoozed_until'),
   useProxy: integer('use_proxy', { mode: 'boolean' }).notNull().default(false),
   fetchFullText: integer('fetch_full_text', { mode: 'boolean' })
     .notNull()
@@ -284,6 +286,30 @@ export const articles = sqliteTable(
         ),
     ];
   },
+);
+
+// ── Article Highlights ──
+export const articleHighlights = sqliteTable(
+  'article_highlights',
+  {
+    id: text('id').primaryKey(),
+    articleId: text('article_id')
+      .notNull()
+      .references(() => articles.id, { onDelete: 'cascade' }),
+    quoteText: text('quote_text').notNull(),
+    prefixText: text('prefix_text').notNull().default(''),
+    suffixText: text('suffix_text').notNull().default(''),
+    note: text('note').notNull().default(''),
+    bodyOrigin: text('body_origin').notNull().default(''),
+    createdAt: integer('created_at', { mode: 'timestamp' }).notNull(),
+    updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull(),
+  },
+  (table) => [
+    index('idx_article_highlights_article_created').on(
+      table.articleId,
+      table.createdAt,
+    ),
+  ],
 );
 
 // ── Article Score History ──
@@ -694,6 +720,25 @@ export const appErrorLogs = sqliteTable(
     index('idx_app_error_logs_source_created').on(
       table.source,
       sql`${table.createdAt} DESC`,
+    ),
+  ],
+);
+
+export const articleTags = sqliteTable(
+  'article_tags',
+  {
+    articleId: text('article_id')
+      .notNull()
+      .references(() => articles.id, { onDelete: 'cascade' }),
+    tag: text('tag').notNull(),
+    normalizedTag: text('normalized_tag').notNull(),
+    createdAt: integer('created_at', { mode: 'timestamp' }).notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.articleId, table.normalizedTag] }),
+    index('idx_article_tags_normalized_article').on(
+      table.normalizedTag,
+      table.articleId,
     ),
   ],
 );

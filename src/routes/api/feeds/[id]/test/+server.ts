@@ -25,11 +25,18 @@ import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
 import { excludeSavedPagesFeedSql } from '#lib/server/saved-pages.ts';
 import { isRedditUrl } from '#lib/server/sources/reddit.ts';
+import {
+  hasWebScrapeSelectorFields,
+  parseWebScrapeSelectorsFromMetadata,
+  validateWebScrapeSelectors,
+  type WebScrapeSelectors,
+} from '#lib/server/sources/web-scrape.ts';
 
 type StoredFeedRow = {
   id: string;
   url: string;
   source_type: string | null;
+  source_metadata: string | null;
   use_proxy: number;
   auth_username: string | null;
   auth_password: string | null;
@@ -51,7 +58,7 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
   const db = getDb();
   const existing = db
     .prepare(
-      `SELECT id, url, source_type, use_proxy,
+      `SELECT id, url, source_type, source_metadata, use_proxy,
               auth_username, auth_password, cookie_header, user_agent,
               poll_suspended_reason
        FROM feeds
@@ -277,12 +284,37 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
     requestedUseProxy && blockProxyForStoredCredentials,
   );
 
+  const isWebScrape = existing.source_type === 'web_scrape';
+  let webScrapeSelectors: WebScrapeSelectors | undefined;
+  if (isWebScrape) {
+    const existingSelectors = parseWebScrapeSelectorsFromMetadata(
+      existing.source_metadata,
+    );
+    const selectorValidation = validateWebScrapeSelectors(
+      hasWebScrapeSelectorFields(body) ? body : {},
+      existingSelectors,
+    );
+    if (!selectorValidation.valid) {
+      return Response.json(
+        {
+          error: selectorValidation.error,
+          field: selectorValidation.field,
+        },
+        { status: 400 },
+      );
+    }
+    webScrapeSelectors = selectorValidation.selectors;
+  }
+
   const discovered = await discoverAndValidateFeedSource({
     url: targetUrl,
+    ...(isWebScrape
+      ? { sourceType: 'web_scrape' as const, webScrapeSelectors }
+      : {}),
     proxyBaseUrl,
     requestedUseProxy: effectiveRequestedUseProxy,
     allowProxyFallback: false,
-    discover: targetUrl !== existing.url,
+    discover: isWebScrape ? false : targetUrl !== existing.url,
     authorizeCrossOriginRedirect: confirmRedirect,
     ...(outboundHeaders.authorization
       ? { authorization: outboundHeaders.authorization }

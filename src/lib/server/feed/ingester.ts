@@ -42,6 +42,10 @@ import {
   normalizeRedditUrl,
   fetchRedditSource,
 } from '#lib/server/sources/reddit.ts';
+import {
+  fetchWebScrapeSource,
+  parseWebScrapeSourceMetadata,
+} from '#lib/server/sources/web-scrape.ts';
 import * as preferencesMod from '#lib/server/preferences.ts';
 import {
   coerceText,
@@ -802,6 +806,30 @@ export async function ingestFeed(
           : feedRecord.last_modified_header || undefined,
         ...authFetchOptions,
       });
+    } else if (sourceType === 'web_scrape') {
+      const scrapeSelectors = parseWebScrapeSourceMetadata(
+        feedRecord.source_metadata,
+      );
+      if (!scrapeSelectors) {
+        fetchResult = {
+          success: false,
+          items: [],
+          error: 'Web scrape feed is missing valid CSS selectors',
+        };
+      } else {
+        fetchResult = await fetchWebScrapeSource(
+          canonicalUrl,
+          scrapeSelectors,
+          {
+            proxyBaseUrl: feedRecord.use_proxy ? proxyBaseUrl : undefined,
+            etag: options.force ? undefined : feedRecord.etag || undefined,
+            lastModified: options.force
+              ? undefined
+              : feedRecord.last_modified_header || undefined,
+            ...authFetchOptions,
+          },
+        );
+      }
     } else {
       fetchResult = await fetchFeed(canonicalUrl, {
         etag: options.force ? undefined : feedRecord.etag || undefined,

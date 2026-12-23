@@ -32,6 +32,7 @@
     type FeedPreviewFormat,
     type FeedPreviewResponse,
   } from '#lib/feed-preview.ts';
+  import type { WebScrapeSelectorField } from '#lib/web-scrape.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
 
   export type DiscoveredCandidateOption = {
@@ -152,6 +153,14 @@
   let fetchFullText = $state(false);
   let cssSelector = $state('');
   let removeSelector = $state('');
+  let webScrapeMode = $state(false);
+  let offerWebScrapeFallback = $state(false);
+  let itemSelector = $state('');
+  let titleSelector = $state('');
+  let linkSelector = $state('');
+  let summarySelector = $state('');
+  let dateSelector = $state('');
+  let webScrapeInvalidField = $state<WebScrapeSelectorField | null>(null);
   let loading = $state(false);
   let feedError = $state('');
   let postSaveError = $state('');
@@ -175,6 +184,11 @@
   let urlInputEl = $state<HTMLInputElement | null>(null);
   let cssSelectorInputEl = $state<HTMLInputElement | null>(null);
   let removeSelectorInputEl = $state<HTMLInputElement | null>(null);
+  let itemSelectorInputEl = $state<HTMLInputElement | null>(null);
+  let titleSelectorInputEl = $state<HTMLInputElement | null>(null);
+  let linkSelectorInputEl = $state<HTMLInputElement | null>(null);
+  let summarySelectorInputEl = $state<HTMLInputElement | null>(null);
+  let dateSelectorInputEl = $state<HTMLInputElement | null>(null);
   let previewContainerEl = $state<HTMLElement | null>(null);
   let changeUrlButtonEl = $state<HTMLButtonElement | null>(null);
   let cancelButtonEl = $state<HTMLButtonElement | null>(null);
@@ -183,6 +197,29 @@
   let authPasswordInputEl = $state<HTMLInputElement | null>(null);
   let cookieHeaderInputEl = $state<HTMLInputElement | null>(null);
   let userAgentInputEl = $state<HTMLInputElement | null>(null);
+
+  function getWebScrapeFieldFocusTarget(
+    field: WebScrapeSelectorField | null,
+  ): HTMLInputElement | null {
+    if (field === 'item_selector') return itemSelectorInputEl;
+    if (field === 'title_selector') return titleSelectorInputEl;
+    if (field === 'link_selector') return linkSelectorInputEl;
+    if (field === 'summary_selector') return summarySelectorInputEl;
+    if (field === 'date_selector') return dateSelectorInputEl;
+    return null;
+  }
+
+  function isWebScrapeSelectorField(
+    field: unknown,
+  ): field is WebScrapeSelectorField {
+    return (
+      field === 'item_selector' ||
+      field === 'title_selector' ||
+      field === 'link_selector' ||
+      field === 'summary_selector' ||
+      field === 'date_selector'
+    );
+  }
 
   function getAuthFieldFocusTarget(
     field: string | null,
@@ -406,6 +443,7 @@
     if (format === 'atom') return 'Atom';
     if (format === 'json') return 'JSON';
     if (format === 'reddit') return 'Reddit';
+    if (format === 'web_scrape') return 'Web scrape';
     return 'RSS';
   }
 
@@ -471,9 +509,23 @@
     feedError = '';
     postSaveError = '';
     feedUrlInvalid = false;
+    webScrapeInvalidField = null;
+    offerWebScrapeFallback = false;
     cssSelectorInvalid = false;
     removeSelectorInvalid = false;
     await handoffFocus([() => urlInputEl, () => submitButtonEl], {
+      flush: tick,
+    });
+  }
+
+  async function enableWebScrapeMode() {
+    if (formDisabled) return;
+    webScrapeMode = true;
+    offerWebScrapeFallback = false;
+    feedError = '';
+    feedUrlInvalid = false;
+    webScrapeInvalidField = null;
+    await handoffFocus([() => itemSelectorInputEl, () => urlInputEl], {
       flush: tick,
     });
   }
@@ -503,6 +555,14 @@
     fetchFullText = false;
     cssSelector = '';
     removeSelector = '';
+    webScrapeMode = false;
+    offerWebScrapeFallback = false;
+    itemSelector = '';
+    titleSelector = '';
+    linkSelector = '';
+    summarySelector = '';
+    dateSelector = '';
+    webScrapeInvalidField = null;
     candidates = [];
     selectedCandidateUrls = [];
     submittedSiteUrl = '';
@@ -604,11 +664,25 @@
     postSaveError = '';
     feedUrlInvalid = false;
     authInvalidField = null;
+    webScrapeInvalidField = null;
+    offerWebScrapeFallback = false;
     cssSelectorInvalid = false;
     removeSelectorInvalid = false;
 
     try {
       const previewRequestBody: Record<string, unknown> = { url: targetUrl };
+      if (webScrapeMode) {
+        previewRequestBody.source_type = 'web_scrape';
+        previewRequestBody.item_selector = itemSelector.trim();
+        previewRequestBody.title_selector = titleSelector.trim();
+        previewRequestBody.link_selector = linkSelector.trim();
+        if (summarySelector.trim()) {
+          previewRequestBody.summary_selector = summarySelector.trim();
+        }
+        if (dateSelector.trim()) {
+          previewRequestBody.date_selector = dateSelector.trim();
+        }
+      }
       if (useProxy) {
         previewRequestBody.use_proxy = true;
       }
@@ -651,7 +725,10 @@
         feedError = payload?.error || 'Failed to preview feed';
         const isAuthChallenge =
           payload?.httpStatus === 401 || payload?.httpStatus === 403;
-        if (
+        if (isWebScrapeSelectorField(payload?.field)) {
+          webScrapeInvalidField = payload.field;
+          feedUrlInvalid = false;
+        } else if (
           isAuthChallenge ||
           payload?.field === 'auth_username' ||
           payload?.field === 'auth_password' ||
@@ -668,10 +745,14 @@
           feedUrlInvalid =
             payload?.field === 'url' ||
             [400, 409, 422].includes(response.status);
+          if (!webScrapeMode && response.status === 422 && !isAuthChallenge) {
+            offerWebScrapeFallback = true;
+          }
         }
         setBusy(false);
         await handoffFormFocus(
           [
+            () => getWebScrapeFieldFocusTarget(webScrapeInvalidField),
             () => getAuthFieldFocusTarget(authInvalidField),
             () => urlInputEl,
             () => submitButtonEl,
@@ -784,6 +865,25 @@
           ? { remove_selector: trimmedRemoveSelector }
           : {}),
       };
+      const isWebScrapeSubscription =
+        webScrapeMode ||
+        (targetUrls.length === 1 &&
+          candidates.find((candidate) => candidate.url === targetUrls[0])
+            ?.format === 'web_scrape');
+      const webScrapeOverrides = isWebScrapeSubscription
+        ? {
+            source_type: 'web_scrape',
+            item_selector: itemSelector.trim(),
+            title_selector: titleSelector.trim(),
+            link_selector: linkSelector.trim(),
+            ...(summarySelector.trim()
+              ? { summary_selector: summarySelector.trim() }
+              : {}),
+            ...(dateSelector.trim()
+              ? { date_selector: dateSelector.trim() }
+              : {}),
+          }
+        : {};
       let requestBody: Record<string, unknown>;
       if (targetUrls.length === 1) {
         const targetUrl = targetUrls[0];
@@ -799,6 +899,7 @@
           (matchedCandidate.hasStreamTitle || isMultiStream)
             ? { candidateTitle: matchedCandidate.title }
             : {}),
+          ...webScrapeOverrides,
           ...extractionOverrides,
         };
       } else {
@@ -977,6 +1078,14 @@
         fetchFullText = false;
         cssSelector = '';
         removeSelector = '';
+        webScrapeMode = false;
+        offerWebScrapeFallback = false;
+        itemSelector = '';
+        titleSelector = '';
+        linkSelector = '';
+        summarySelector = '';
+        dateSelector = '';
+        webScrapeInvalidField = null;
         cssSelectorInvalid = false;
         removeSelectorInvalid = false;
         candidates = [];
@@ -1198,6 +1307,12 @@
     <span class="font-medium text-primary-300">
       {formatWeeklyPostRate(candidate)}
     </span>
+    {#if candidate.format === 'web_scrape' && candidate.matchedCount !== undefined}
+      <span class="text-surface-500" aria-hidden="true">·</span>
+      <span class="text-surface-300">
+        {candidate.totalItems} extracted ({candidate.matchedCount} matched)
+      </span>
+    {/if}
     <span class="text-surface-500" aria-hidden="true">·</span>
     <span class="text-surface-300">
       {formatLatestPostSummary(candidate)}
@@ -1608,8 +1723,11 @@
           feedError = '';
           postSaveError = '';
           feedUrlInvalid = false;
+          offerWebScrapeFallback = false;
         }}
-        placeholder="https://example.com/feed.xml"
+        placeholder={webScrapeMode
+          ? 'https://example.com/changelog'
+          : 'https://example.com/feed.xml'}
         autocomplete="url"
         class="input glass-input w-full"
         aria-invalid={feedUrlInvalid ? 'true' : undefined}
@@ -1626,7 +1744,10 @@
         id="{idPrefix}-url-help"
         class="mt-1 block text-xs text-surface-300"
       >
-        {#if compact}
+        {#if webScrapeMode}
+          Enter the public web page URL and CSS selectors below to build a feed
+          from plain HTML.
+        {:else if compact}
           Works with RSS, Atom, JSON Feed, websites, YouTube, Reddit, Mastodon,
           or Bluesky.
         {:else}
@@ -1639,6 +1760,181 @@
         {/if}
       </span>
     </label>
+
+    <div class="flex items-center justify-between gap-2">
+      <button
+        id="{idPrefix}-web-scrape-toggle"
+        type="button"
+        class="text-xs font-medium text-primary-300 underline underline-offset-2 transition hover:text-primary-200"
+        aria-pressed={webScrapeMode}
+        aria-disabled={formDisabled}
+        onclick={(event) => {
+          if (guardAriaDisabledClick(event, formDisabled)) return;
+          webScrapeMode = !webScrapeMode;
+          offerWebScrapeFallback = false;
+          feedError = '';
+          webScrapeInvalidField = null;
+        }}
+        onkeydown={(event) => guardAriaDisabledKeydown(event, formDisabled)}
+      >
+        {webScrapeMode
+          ? 'Use standard feed discovery instead'
+          : 'No RSS feed? Create a feed from a web page'}
+      </button>
+    </div>
+
+    {#if webScrapeMode}
+      <div
+        id="{idPrefix}-web-scrape-fields"
+        class="space-y-3 rounded-sm border border-primary-400/25 bg-primary-500/8 p-3"
+      >
+        <div>
+          <p class="text-xs font-semibold text-primary-200">
+            Web page CSS selectors
+          </p>
+          <p class="mt-0.5 text-[11px] text-surface-300">
+            Select each item container on the page, then specify relative
+            selectors for its title and link.
+          </p>
+        </div>
+
+        <label class="label block">
+          <span class="mb-1 block text-xs font-medium text-surface-200">
+            Item selector <span class="text-error-300">*</span>
+          </span>
+          <input
+            bind:this={itemSelectorInputEl}
+            id="{idPrefix}-item-selector"
+            name="itemSelector"
+            type="text"
+            bind:value={itemSelector}
+            oninput={() => {
+              feedError = '';
+              webScrapeInvalidField = null;
+            }}
+            placeholder="e.g., article, .changelog-entry, ul.posts > li"
+            autocomplete="off"
+            class="input glass-input w-full font-mono text-sm"
+            aria-invalid={webScrapeInvalidField === 'item_selector'
+              ? 'true'
+              : undefined}
+            required
+            readonly={formDisabled}
+            aria-disabled={formDisabled ? 'true' : undefined}
+          />
+        </label>
+
+        <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <label class="label block">
+            <span class="mb-1 block text-xs font-medium text-surface-200">
+              Title selector <span class="text-error-300">*</span>
+            </span>
+            <input
+              bind:this={titleSelectorInputEl}
+              id="{idPrefix}-title-selector"
+              name="titleSelector"
+              type="text"
+              bind:value={titleSelector}
+              oninput={() => {
+                feedError = '';
+                webScrapeInvalidField = null;
+              }}
+              placeholder="e.g., h2, .entry-title"
+              autocomplete="off"
+              class="input glass-input w-full font-mono text-sm"
+              aria-invalid={webScrapeInvalidField === 'title_selector'
+                ? 'true'
+                : undefined}
+              required
+              readonly={formDisabled}
+              aria-disabled={formDisabled ? 'true' : undefined}
+            />
+          </label>
+
+          <label class="label block">
+            <span class="mb-1 block text-xs font-medium text-surface-200">
+              Link selector <span class="text-error-300">*</span>
+            </span>
+            <input
+              bind:this={linkSelectorInputEl}
+              id="{idPrefix}-link-selector"
+              name="linkSelector"
+              type="text"
+              bind:value={linkSelector}
+              oninput={() => {
+                feedError = '';
+                webScrapeInvalidField = null;
+              }}
+              placeholder="e.g., a, h2 a"
+              autocomplete="off"
+              class="input glass-input w-full font-mono text-sm"
+              aria-invalid={webScrapeInvalidField === 'link_selector'
+                ? 'true'
+                : undefined}
+              required
+              readonly={formDisabled}
+              aria-disabled={formDisabled ? 'true' : undefined}
+            />
+          </label>
+        </div>
+
+        <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <label class="label block">
+            <span class="mb-1 block text-xs font-medium text-surface-200">
+              Summary selector <span class="font-normal text-surface-300">
+                (optional)
+              </span>
+            </span>
+            <input
+              bind:this={summarySelectorInputEl}
+              id="{idPrefix}-summary-selector"
+              name="summarySelector"
+              type="text"
+              bind:value={summarySelector}
+              oninput={() => {
+                feedError = '';
+                webScrapeInvalidField = null;
+              }}
+              placeholder="e.g., p, .excerpt"
+              autocomplete="off"
+              class="input glass-input w-full font-mono text-sm"
+              aria-invalid={webScrapeInvalidField === 'summary_selector'
+                ? 'true'
+                : undefined}
+              readonly={formDisabled}
+              aria-disabled={formDisabled ? 'true' : undefined}
+            />
+          </label>
+
+          <label class="label block">
+            <span class="mb-1 block text-xs font-medium text-surface-200">
+              Date selector <span class="font-normal text-surface-300">
+                (optional)
+              </span>
+            </span>
+            <input
+              bind:this={dateSelectorInputEl}
+              id="{idPrefix}-date-selector"
+              name="dateSelector"
+              type="text"
+              bind:value={dateSelector}
+              oninput={() => {
+                feedError = '';
+                webScrapeInvalidField = null;
+              }}
+              placeholder="e.g., time, .date"
+              autocomplete="off"
+              class="input glass-input w-full font-mono text-sm"
+              aria-invalid={webScrapeInvalidField === 'date_selector'
+                ? 'true'
+                : undefined}
+              readonly={formDisabled}
+              aria-disabled={formDisabled ? 'true' : undefined}
+            />
+          </label>
+        </div>
+      </div>
+    {/if}
   {/if}
 
   {#snippet advancedConfigurationControls()}
@@ -2148,29 +2444,43 @@
   {#if feedError}
     <div
       id="{idPrefix}-error"
-      class="flex items-center gap-2 px-3 py-2 text-sm"
+      class="flex flex-col gap-2 px-3 py-2 text-sm"
       role="alert"
       style="background: color-mix(in oklch, var(--color-error-500) 10%, transparent); color: var(--color-error-300); border: 1px solid color-mix(in oklch, var(--color-error-500) 20%, transparent); border-radius: 2px;"
     >
-      <svg
-        xmlns="http://www.w3.org/2000/svg"
-        width="14"
-        height="14"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        stroke-width="2"
-        class="shrink-0"
-        aria-hidden="true"
-      >
-        <circle cx="12" cy="12" r="10" /><line
-          x1="12"
-          y1="8"
-          x2="12"
-          y2="12"
-        /><line x1="12" y1="16" x2="12.01" y2="16" />
-      </svg>
-      <span>{feedError}</span>
+      <div class="flex items-center gap-2">
+        <svg
+          xmlns="http://www.w3.org/2000/svg"
+          width="14"
+          height="14"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          class="shrink-0"
+          aria-hidden="true"
+        >
+          <circle cx="12" cy="12" r="10" /><line
+            x1="12"
+            y1="8"
+            x2="12"
+            y2="12"
+          /><line x1="12" y1="16" x2="12.01" y2="16" />
+        </svg>
+        <span>{feedError}</span>
+      </div>
+      {#if offerWebScrapeFallback && !webScrapeMode && !isPreviewing}
+        <div>
+          <button
+            id="{idPrefix}-offer-web-scrape"
+            type="button"
+            class="btn preset-tonal min-h-8 px-2.5 py-1 text-xs"
+            onclick={() => void enableWebScrapeMode()}
+          >
+            Scrape this web page with CSS selectors
+          </button>
+        </div>
+      {/if}
     </div>
   {/if}
 

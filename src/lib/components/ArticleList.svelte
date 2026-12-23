@@ -56,6 +56,7 @@
   } from '#lib/utils/format.ts';
   import { deduplicateCardSummary } from '#lib/utils/headline.ts';
   import AutoHideAttribution from '#lib/components/AutoHideAttribution.svelte';
+  import ArticleTagEditor from '#lib/components/ArticleTagEditor.svelte';
   import {
     archiveAutoHidePreference,
     updateAttributionFeaturesActiveState,
@@ -235,6 +236,7 @@
     title: string;
     author?: string | null;
     categories?: string | null;
+    user_tags?: string[];
     summary?: string | null;
     content?: string | null;
     title_highlight?: string | null;
@@ -357,6 +359,10 @@
     feedbackMode = 'standard',
     onPreferenceMutation = undefined,
     onMarkAllRead = undefined,
+    enableTagging = false,
+    tagSuggestions = [],
+    onTagClick = undefined,
+    onArticleTagsChange = undefined,
     emptyTitle,
     emptyMessage,
     emptyCtaHref,
@@ -397,6 +403,10 @@
       restoredCount?: number;
     }) => void | Promise<void>;
     onMarkAllRead?: () => void;
+    enableTagging?: boolean;
+    tagSuggestions?: string[];
+    onTagClick?: (tag: string) => void;
+    onArticleTagsChange?: (articleId: string, nextTags: string[]) => void;
     emptyTitle?: string;
     emptyMessage?: string;
     emptyCtaHref?: string | null;
@@ -5975,6 +5985,24 @@
                       </span>
                     {/if}
                   </div>
+                  {#if enableTagging || (article.user_tags && article.user_tags.length > 0)}
+                    <ArticleTagEditor
+                      articleId={article.id}
+                      tags={article.user_tags ?? []}
+                      suggestions={tagSuggestions}
+                      compact
+                      disabled={!enableTagging || isSyntheticFallback}
+                      {onTagClick}
+                      onTagsChange={(id, nextTags) => {
+                        articles = articles.map((entry) =>
+                          entry.id === id
+                            ? { ...entry, user_tags: nextTags }
+                            : entry,
+                        );
+                        onArticleTagsChange?.(id, nextTags);
+                      }}
+                    />
+                  {/if}
                 </div>
               {:else}
                 <div
@@ -6153,6 +6181,29 @@
                 {@render autoHideAttributionBlock()}
               {/if}
             </div>
+
+            {#if !isCompact && (enableTagging || (article.user_tags && article.user_tags.length > 0))}
+              <div
+                class="relative z-30 px-[var(--fmm-mobile-gutter)] pt-2 md:px-5"
+              >
+                <ArticleTagEditor
+                  articleId={article.id}
+                  tags={article.user_tags ?? []}
+                  suggestions={tagSuggestions}
+                  compact
+                  disabled={!enableTagging || isSyntheticFallback}
+                  {onTagClick}
+                  onTagsChange={(id, nextTags) => {
+                    articles = articles.map((entry) =>
+                      entry.id === id
+                        ? { ...entry, user_tags: nextTags }
+                        : entry,
+                    );
+                    onArticleTagsChange?.(id, nextTags);
+                  }}
+                />
+              </div>
+            {/if}
 
             <div
               class={isCompact

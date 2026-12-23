@@ -2,6 +2,7 @@ import type { RequestHandler } from './$types';
 import { getDb } from '#lib/server/db/index.ts';
 import { normalizePublicBlogrollUrl } from '#lib/server/feed/fetcher.ts';
 import {
+  buildFeedAuthCacheFingerprint,
   extractFeedUrlCredentials,
   redactUrlCredentials,
   resolvePlainFeedOutboundHeaders,
@@ -18,6 +19,11 @@ import {
   buildFeedPreviewCandidates,
   cacheDiscoveredFeedPreview,
 } from '#lib/server/feed-preview.ts';
+import {
+  buildWebScrapeCacheFingerprint,
+  validateWebScrapeSelectors,
+  type WebScrapeSelectors,
+} from '#lib/server/sources/web-scrape.ts';
 import { validatePublicUrl } from '#lib/server/network.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
@@ -100,11 +106,41 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     );
   }
 
+  let requestedSourceType: 'web_scrape' | undefined;
+  let webScrapeSelectors: WebScrapeSelectors | undefined;
+  if (
+    body.source_type !== undefined &&
+    body.source_type !== null &&
+    body.source_type !== ''
+  ) {
+    if (body.source_type !== 'web_scrape') {
+      return Response.json(
+        { error: 'Invalid source_type', field: 'source_type' },
+        { status: 400 },
+      );
+    }
+    requestedSourceType = 'web_scrape';
+    const selectorValidation = validateWebScrapeSelectors(body);
+    if (!selectorValidation.valid) {
+      return Response.json(
+        {
+          error: selectorValidation.error,
+          field: selectorValidation.field,
+        },
+        { status: 400 },
+      );
+    }
+    webScrapeSelectors = selectorValidation.selectors;
+  }
+
   const proxyBaseUrl = getConfiguredProxyBaseUrl();
   const requestedUseProxy =
     body.use_proxy === true && !outboundHeaders.hasSensitiveAuthHeaders;
   const discovered = await discoverAndValidateFeedSource({
     url,
+    ...(requestedSourceType
+      ? { sourceType: requestedSourceType, webScrapeSelectors }
+      : {}),
     proxyBaseUrl,
     requestedUseProxy,
     ...(outboundHeaders.authorization
@@ -120,7 +156,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     return Response.json(
       {
         error: redactUrlCredentials(discovered.error),
-        field: 'url',
+        field: discovered.errorField ?? 'url',
         ...(discovered.fetchResult.httpStatus !== undefined
           ? { httpStatus: discovered.fetchResult.httpStatus }
           : {}),
@@ -130,11 +166,18 @@ export const POST: RequestHandler = async ({ request, locals }) => {
   }
 
   const nowMs = Date.now();
+  const webScrapeCacheFingerprint =
+    requestedSourceType === 'web_scrape' && webScrapeSelectors
+      ? `${buildFeedAuthCacheFingerprint(outboundHeaders)}::web_scrape:${buildWebScrapeCacheFingerprint(webScrapeSelectors)}`
+      : undefined;
   cacheDiscoveredFeedPreview({
     requestedUrl: url,
     discovered,
     proxyBaseUrl,
     outboundHeaders,
+    ...(webScrapeCacheFingerprint !== undefined
+      ? { authFingerprint: webScrapeCacheFingerprint }
+      : {}),
     nowMs,
   });
 
