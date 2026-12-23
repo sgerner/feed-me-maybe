@@ -114,7 +114,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   const db = getDb();
   const existing = db
     .prepare(
-      `SELECT url, title, custom_title, source_type, enabled, hide_globally, use_proxy, fetch_full_text, css_selector, remove_selector, block_rules, keep_rules, auth_username, auth_password, cookie_header, user_agent, poll_interval_mins, error_count, last_error, poll_suspended_reason, redirected_from_url, source_metadata FROM feeds WHERE id = ?`,
+      `SELECT url, title, custom_title, source_type, enabled, hide_globally, snoozed_until, use_proxy, fetch_full_text, css_selector, remove_selector, block_rules, keep_rules, auth_username, auth_password, cookie_header, user_agent, poll_interval_mins, error_count, last_error, poll_suspended_reason, redirected_from_url, source_metadata FROM feeds WHERE id = ?`,
     )
     .get(params.id) as
     | {
@@ -125,6 +125,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         source_metadata?: string | null;
         enabled: number;
         hide_globally: number;
+        snoozed_until: number | null;
         use_proxy: number;
         fetch_full_text: number;
         css_selector: string | null;
@@ -241,6 +242,30 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     }
     updates.push('hide_globally = ?');
     values.push(body.hide_globally ? 1 : 0);
+  }
+
+  if (body.snoozed_until !== undefined) {
+    if (body.snoozed_until === null) {
+      updates.push('snoozed_until = ?');
+      values.push(null);
+    } else if (
+      typeof body.snoozed_until !== 'number' ||
+      !Number.isFinite(body.snoozed_until) ||
+      !Number.isSafeInteger(body.snoozed_until) ||
+      body.snoozed_until <= Date.now()
+    ) {
+      return Response.json(
+        {
+          error:
+            'snoozed_until must be a future timestamp in milliseconds or null',
+          field: 'snoozed_until',
+        },
+        { status: 400 },
+      );
+    } else {
+      updates.push('snoozed_until = ?');
+      values.push(body.snoozed_until);
+    }
   }
 
   let nextUseProxy: boolean | undefined;

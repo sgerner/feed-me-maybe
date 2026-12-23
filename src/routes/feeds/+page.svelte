@@ -29,6 +29,11 @@
   import { isConfigSuspendedReason } from '#lib/redirect-banner.ts';
   import StreamHeader from '#lib/components/StreamHeader.svelte';
   import {
+    FEED_SNOOZE_PRESETS,
+    formatSnoozedUntil,
+    isFeedSnoozed,
+  } from '#lib/feed-snooze.ts';
+  import {
     buildOpmlExportHref,
     cancelFeedSync,
     formatSavedBookmarkDeleteWarning,
@@ -85,6 +90,7 @@
     category?: string | null;
     icon_url?: string | null;
     enabled: boolean | number;
+    snoozed_until?: number | null;
     error_count: number;
     poll_suspended_reason?: string | null;
     last_http_status?: number | null;
@@ -194,6 +200,9 @@
   let retryingCrawlFeedId = $state<string | null>(null);
   let refreshingFeedId = $state<string | null>(null);
   let togglingFeedId = $state<string | null>(null);
+  let snoozingFeedId = $state<string | null>(null);
+  let snoozeMenuFeedId = $state<string | null>(null);
+  let snoozeOverrides = $state<Record<string, number | null>>({});
   let renamingGroupCategory = $state<string | null>(null);
   let renamingGroupValue = $state('');
   let groupActionPending = $state<string | null>(null);
@@ -537,6 +546,83 @@
     focusGuard.restore(restoreTargets);
   }
 
+  async function handleSnoozeFeed(
+    feed: Feed,
+    durationMs: number | null,
+    presetLabel?: string,
+    triggerEl?: HTMLElement | null,
+  ) {
+    if (isFeedMutationBusy()) return;
+    const focusGuard = createFocusGuard(triggerEl);
+    const label = feedLabel(feed);
+    const isUnsnooze = durationMs === null;
+    const nextSnoozedUntil = isUnsnooze ? null : Date.now() + durationMs;
+    const offlineMessage = isUnsnooze
+      ? 'Cannot unsnooze feed while offline. Reconnect and try again.'
+      : 'Cannot snooze feed while offline. Reconnect and try again.';
+    const restoreTargets = [
+      () =>
+        findElementById(
+          isUnsnooze ? `feed-snooze-${feed.id}` : `feed-unsnooze-${feed.id}`,
+        ),
+      () => findElementById(`feed-card-link-${feed.id}`),
+      () => searchInputEl,
+      () => feedsHeadingEl,
+    ];
+    if (
+      await blockOfflineFeedMutation(offlineMessage, focusGuard, restoreTargets)
+    ) {
+      return;
+    }
+
+    let updated = false;
+    snoozingFeedId = feed.id;
+    try {
+      const result = (await requestFeedMutationJson(
+        `/api/feeds/${feed.id}`,
+        'PATCH',
+        { snoozed_until: nextSnoozedUntil },
+        isUnsnooze ? 'Failed to unsnooze feed' : 'Failed to snooze feed',
+      )) as { feed?: { snoozed_until?: number | null } } | null;
+      const persistedSnoozedUntil =
+        result?.feed && 'snoozed_until' in result.feed
+          ? (result.feed.snoozed_until ?? null)
+          : nextSnoozedUntil;
+      snoozeOverrides = {
+        ...snoozeOverrides,
+        [feed.id]: persistedSnoozedUntil,
+      };
+      if (snoozeMenuFeedId === feed.id) {
+        snoozeMenuFeedId = null;
+      }
+      addToast(
+        isUnsnooze
+          ? `Unsnoozed ${label}`
+          : `Snoozed ${label} for ${presetLabel ?? 'selected duration'}`,
+        'success',
+      );
+      updated = true;
+    } catch (error) {
+      addToast(
+        formatFeedMutationError(
+          error,
+          isUnsnooze ? 'Failed to unsnooze feed' : 'Failed to snooze feed',
+          offlineMessage,
+        ),
+        'error',
+      );
+    } finally {
+      snoozingFeedId = null;
+    }
+
+    if (updated) {
+      await refreshFeedsAfterMutation();
+    }
+
+    await tick();
+    focusGuard.restore(restoreTargets);
+  }
+
   let refreshingAllFeeds = $state(false);
 
   async function handleRefreshAllFeeds(trigger?: HTMLElement | null) {
@@ -740,7 +826,11 @@
         },
       );
     }
-    return current;
+    return current.map((feed) =>
+      Object.prototype.hasOwnProperty.call(snoozeOverrides, feed.id)
+        ? { ...feed, snoozed_until: snoozeOverrides[feed.id] }
+        : feed,
+    );
   });
 
   function beginLocalFeedMutation(mutation: FeedStateMutation): number {
@@ -1287,7 +1377,11 @@
 
   function isFeedMutationBusy(): boolean {
     return Boolean(
-      groupActionPending || savingCategory || batchPending || togglingFeedId,
+      groupActionPending ||
+      savingCategory ||
+      batchPending ||
+      togglingFeedId ||
+      snoozingFeedId,
     );
   }
 
@@ -3060,8 +3154,16 @@
 
   {#snippet feedCard(feed: Feed, index: number)}
     {@const isEnabled = Boolean(feed.enabled)}
+    {@const snoozedUntil =
+      typeof feed.snoozed_until === 'number' &&
+      Number.isFinite(feed.snoozed_until)
+        ? feed.snoozed_until
+        : null}
+    {@const isSnoozed = isFeedSnoozed(snoozedUntil)}
     {@const isRefreshing = refreshingFeedId === feed.id}
     {@const isToggling = togglingFeedId === feed.id}
+    {@const isSnoozing = snoozingFeedId === feed.id}
+    {@const snoozeMenuOpen = snoozeMenuFeedId === feed.id && !isSnoozed}
     {@const refreshDisabled =
       !isEnabled ||
       isConfigSuspendedFeed(feed) ||
@@ -3069,6 +3171,7 @@
       refreshingAllFeeds ||
       isFeedMutationBusy()}
     {@const toggleDisabled = isFeedMutationBusy()}
+    {@const snoozeDisabled = isFeedMutationBusy()}
     <div
       class="glass-card glass-card-hover group flex min-h-44 min-w-0 flex-col p-4"
       in:fly={{
@@ -3123,8 +3226,17 @@
         </span>
       </div>
 
-      {#if feed.auth_password_unreadable || feed.cookie_header_unreadable}
+      {#if isSnoozed || feed.auth_password_unreadable || feed.cookie_header_unreadable}
         <div class="mt-2.5 flex flex-wrap items-center gap-1.5">
+          {#if isSnoozed && snoozedUntil !== null}
+            <span
+              data-snooze-badge
+              class="inline-flex items-center px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
+              style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--color-warning-300); border-radius: 2px;"
+            >
+              Snoozed until {formatSnoozedUntil(snoozedUntil)}
+            </span>
+          {/if}
           {#if feed.auth_password_unreadable}
             <span
               class="inline-flex items-center px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
@@ -3370,6 +3482,46 @@
             {isToggling ? 'Resuming…' : 'Resume'}
           {/if}
         </button>
+        {#if isSnoozed}
+          <button
+            id="feed-unsnooze-{feed.id}"
+            type="button"
+            class="btn preset-tonal-warning border border-warning-500/40 inline-flex min-h-6 min-w-6 items-center justify-center px-2.5 py-1 text-xs"
+            aria-label={isSnoozing
+              ? `Unsnoozing ${feedLabel(feed)}`
+              : `Unsnooze ${feedLabel(feed)}`}
+            aria-disabled={snoozeDisabled}
+            aria-busy={isSnoozing}
+            onclick={(event) => {
+              if (guardAriaDisabledClick(event, snoozeDisabled)) return;
+              void handleSnoozeFeed(feed, null, undefined, event.currentTarget);
+            }}
+            onkeydown={(event) =>
+              guardAriaDisabledKeydown(event, snoozeDisabled)}
+          >
+            {isSnoozing ? 'Unsnoozing…' : 'Unsnooze'}
+          </button>
+        {:else}
+          <button
+            id="feed-snooze-{feed.id}"
+            type="button"
+            class="btn preset-tonal inline-flex min-h-6 min-w-6 items-center justify-center px-2.5 py-1 text-xs"
+            aria-label={isSnoozing
+              ? `Snoozing ${feedLabel(feed)}`
+              : `Snooze ${feedLabel(feed)}`}
+            aria-expanded={snoozeMenuOpen}
+            aria-disabled={snoozeDisabled}
+            aria-busy={isSnoozing}
+            onclick={(event) => {
+              if (guardAriaDisabledClick(event, snoozeDisabled)) return;
+              snoozeMenuFeedId = snoozeMenuOpen ? null : feed.id;
+            }}
+            onkeydown={(event) =>
+              guardAriaDisabledKeydown(event, snoozeDisabled)}
+          >
+            {isSnoozing ? 'Snoozing…' : 'Snooze'}
+          </button>
+        {/if}
         <a
           id="feed-settings-{feed.id}"
           href="/feeds/{feed.id}?settings=1"
@@ -3379,6 +3531,35 @@
           Settings
         </a>
       </div>
+      {#if snoozeMenuOpen}
+        <div
+          class="mt-2 flex flex-wrap items-center justify-end gap-1.5"
+          role="group"
+          aria-label="Snooze duration for {feedLabel(feed)}"
+        >
+          {#each FEED_SNOOZE_PRESETS as preset (preset.id)}
+            <button
+              type="button"
+              class="btn preset-tonal min-h-6 px-2 py-0.5 text-xs"
+              aria-label="Snooze {feedLabel(feed)} for {preset.label}"
+              aria-disabled={snoozeDisabled}
+              onclick={(event) => {
+                if (guardAriaDisabledClick(event, snoozeDisabled)) return;
+                void handleSnoozeFeed(
+                  feed,
+                  preset.durationMs,
+                  preset.label,
+                  event.currentTarget,
+                );
+              }}
+              onkeydown={(event) =>
+                guardAriaDisabledKeydown(event, snoozeDisabled)}
+            >
+              {preset.label}
+            </button>
+          {/each}
+        </div>
+      {/if}
     </div>
   {/snippet}
 

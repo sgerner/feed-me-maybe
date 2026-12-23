@@ -768,6 +768,8 @@ export function buildGlobalStreamFilter(
     parts.push(`${f}.enabled = 1`);
     if (!category) {
       parts.push(`COALESCE(${f}.hide_globally, 0) = 0`);
+      parts.push(`(${f}.snoozed_until IS NULL OR ${f}.snoozed_until <= ?)`);
+      params.push(options.snapshotAt ?? Date.now());
     }
   }
   if (

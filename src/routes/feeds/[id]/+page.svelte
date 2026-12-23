@@ -22,6 +22,11 @@
   } from '#lib/client/triage.ts';
   import ToggleButton from '#lib/components/ToggleButton.svelte';
   import {
+    FEED_SNOOZE_PRESETS,
+    formatSnoozedUntil,
+    isFeedSnoozed,
+  } from '#lib/feed-snooze.ts';
+  import {
     buildFeedFirstPageHref,
     cancelFeedSync,
     formatClearFeedResultToast,
@@ -115,6 +120,7 @@
     poll_interval_mins?: number | null;
     auto_mark_read_days?: number | null;
     hide_globally?: boolean | number | null;
+    snoozed_until?: number | null;
     use_proxy?: boolean | number | null;
     fetch_full_text?: boolean | number | null;
     css_selector?: string | null;
@@ -398,6 +404,14 @@
   let category = $state(initialBaseline.category);
   let enabled = $state(initialBaseline.enabled);
   let hideGlobally = $state(initialBaseline.hideGlobally);
+  let snoozeBusy = $state(false);
+  const snoozedUntil = $derived(
+    typeof feed.snoozed_until === 'number' &&
+      Number.isFinite(feed.snoozed_until)
+      ? feed.snoozed_until
+      : null,
+  );
+  const isSnoozed = $derived(isFeedSnoozed(snoozedUntil));
   let openMode = $state(initialBaseline.openMode);
   let pollInterval = $state<string | number | null>(
     initialBaseline.pollInterval,
@@ -2245,6 +2259,91 @@
     }, 2000);
   }
 
+  async function updateFeedSnooze(durationMs: number | null, label?: string) {
+    if (snoozeBusy || saving) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      addToast(
+        durationMs === null
+          ? 'Cannot unsnooze feed while offline. Reconnect and try again.'
+          : 'Cannot snooze feed while offline. Reconnect and try again.',
+        'error',
+      );
+      return;
+    }
+
+    const nextSnoozedUntil =
+      durationMs === null ? null : Date.now() + durationMs;
+    snoozeBusy = true;
+    saveError = '';
+    saveErrorField = null;
+    try {
+      const response = await fetchWithCsrf(`/api/feeds/${pageData.feedId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ snoozed_until: nextSnoozedUntil }),
+      });
+
+      if (response.status === 401) {
+        markSessionExpired();
+        throw new Error('Your session expired. Sign in again to continue.');
+      }
+
+      const data = (await response.json().catch(() => null)) as {
+        error?: string;
+        feed?: FeedData;
+      } | null;
+
+      if (!response.ok) {
+        throw new Error(
+          data?.error ||
+            (durationMs === null
+              ? 'Failed to unsnooze feed'
+              : 'Failed to snooze feed'),
+        );
+      }
+
+      clearSessionExpired();
+      if (!unmounted) {
+        feed = {
+          ...feed,
+          ...(data?.feed ?? {}),
+          snoozed_until:
+            data?.feed && 'snoozed_until' in data.feed
+              ? (data.feed.snoozed_until ?? null)
+              : nextSnoozedUntil,
+        };
+      }
+      addToast(
+        durationMs === null
+          ? 'Feed unsnoozed'
+          : `Snoozed feed for ${label ?? 'selected duration'}`,
+        'success',
+      );
+    } catch (error) {
+      if (!unmounted) {
+        addToast(
+          error instanceof Error
+            ? error.message
+            : durationMs === null
+              ? 'Failed to unsnooze feed'
+              : 'Failed to snooze feed',
+          'error',
+        );
+      }
+      return;
+    } finally {
+      if (!unmounted) {
+        snoozeBusy = false;
+      }
+    }
+
+    try {
+      await refreshAll();
+    } catch {
+      // Preserve snooze toast if background reload fails.
+    }
+  }
+
   async function reloadUnreadArticles() {
     if (reloadingArticles || saving) return;
     const focusGuard = createFocusGuard(() => reloadButtonEl);
@@ -2800,8 +2899,17 @@
         {/if}
       {/if}
 
-      {#if !feed.enabled || feed.poll_suspended_reason || pageData.feedHealth?.status === 'dormant' || feed.redirected_from_url || feed.use_proxy || feed.fetch_full_text || feed.auth_username || feed.has_auth_password || feed.auth_password_unreadable || feed.has_cookie_header || feed.cookie_header_unreadable || feed.user_agent || pageData.showHiddenContent}
+      {#if !feed.enabled || isSnoozed || feed.poll_suspended_reason || pageData.feedHealth?.status === 'dormant' || feed.redirected_from_url || feed.use_proxy || feed.fetch_full_text || feed.auth_username || feed.has_auth_password || feed.auth_password_unreadable || feed.has_cookie_header || feed.cookie_header_unreadable || feed.user_agent || pageData.showHiddenContent}
         <div class="mt-3 flex flex-wrap items-center gap-2">
+          {#if isSnoozed && snoozedUntil !== null}
+            <span
+              data-snooze-badge
+              class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
+              style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--color-warning-300); border-radius: 2px;"
+            >
+              Snoozed until {formatSnoozedUntil(snoozedUntil)}
+            </span>
+          {/if}
           {#if !feed.enabled}
             <span
               class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
@@ -3951,6 +4059,63 @@
             Keep polling in the background, but omit articles from unscoped
             global views, unread totals, and digests.
           </p>
+        </div>
+        <div class="flex flex-col gap-2 pt-5 md:col-span-2">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="text-sm font-medium">Snooze feed</span>
+            {#if isSnoozed && snoozedUntil !== null}
+              <span
+                class="text-xs font-medium"
+                style="color: var(--color-warning-300);"
+              >
+                Snoozed until {formatSnoozedUntil(snoozedUntil)}
+              </span>
+            {/if}
+          </div>
+          <p class="text-xs" style="color: var(--color-surface-300);">
+            Temporarily hide this feed from unscoped global views, unread
+            totals, and digests. It automatically resumes when the snooze
+            expires.
+          </p>
+          <div class="flex flex-wrap items-center gap-2 pt-1">
+            {#each FEED_SNOOZE_PRESETS as preset (preset.id)}
+              <button
+                type="button"
+                class="btn preset-tonal min-h-7 px-3 py-1 text-xs"
+                aria-label="Snooze feed for {preset.label}"
+                aria-disabled={snoozeBusy || saving ? 'true' : undefined}
+                aria-busy={snoozeBusy}
+                onclick={(event) => {
+                  if (guardAriaDisabledClick(event, snoozeBusy || saving)) {
+                    return;
+                  }
+                  void updateFeedSnooze(preset.durationMs, preset.label);
+                }}
+                onkeydown={(event) =>
+                  guardAriaDisabledKeydown(event, snoozeBusy || saving)}
+              >
+                {preset.label}
+              </button>
+            {/each}
+            {#if isSnoozed}
+              <button
+                type="button"
+                class="btn preset-tonal-warning border border-warning-500/40 min-h-7 px-3 py-1 text-xs"
+                aria-disabled={snoozeBusy || saving ? 'true' : undefined}
+                aria-busy={snoozeBusy}
+                onclick={(event) => {
+                  if (guardAriaDisabledClick(event, snoozeBusy || saving)) {
+                    return;
+                  }
+                  void updateFeedSnooze(null);
+                }}
+                onkeydown={(event) =>
+                  guardAriaDisabledKeydown(event, snoozeBusy || saving)}
+              >
+                Unsnooze now
+              </button>
+            {/if}
+          </div>
         </div>
         <div class="flex flex-col gap-2 pt-5">
           <label class="flex items-center gap-3">

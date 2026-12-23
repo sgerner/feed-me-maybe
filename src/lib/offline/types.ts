@@ -127,6 +127,7 @@ export interface OfflineArticle {
   feed_open_mode?: string | null;
   feed_enabled?: boolean | number | null;
   feed_hide_globally?: boolean | number | null;
+  feed_snoozed_until?: number | null;
   cleared_at?: number | null;
   read?: boolean | null;
   read_at?: number | null;
