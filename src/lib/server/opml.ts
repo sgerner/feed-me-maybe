@@ -98,6 +98,8 @@ type OpmlExportFeedRow = {
   custom_title: number | null;
   block_rules: string | null;
   keep_rules: string | null;
+  mark_read_rules: string | null;
+  auto_save_rules: string | null;
   hide_globally: number | null;
   blogroll_url: string | null;
   poll_suspended_reason?: string | null;
@@ -128,6 +130,8 @@ type ExistingOpmlFeedRow = {
   auto_mark_read_days: number | null;
   block_rules: string | null;
   keep_rules: string | null;
+  mark_read_rules: string | null;
+  auto_save_rules: string | null;
   hide_globally: number | null;
   blogroll_url: string | null;
   error_count: number | null;
@@ -401,6 +405,18 @@ function renderOutlineAttributes(feed: OpmlExportFeedRow): string {
   if (normalizedKeepRules) {
     attrs.push(`fmmKeepRules="${escapeXml(normalizedKeepRules)}"`);
   }
+  const normalizedMarkReadRules = normalizeFeedFilterRulesText(
+    feed.mark_read_rules,
+  );
+  if (normalizedMarkReadRules) {
+    attrs.push(`fmmMarkReadRules="${escapeXml(normalizedMarkReadRules)}"`);
+  }
+  const normalizedAutoSaveRules = normalizeFeedFilterRulesText(
+    feed.auto_save_rules,
+  );
+  if (normalizedAutoSaveRules) {
+    attrs.push(`fmmAutoSaveRules="${escapeXml(normalizedAutoSaveRules)}"`);
+  }
   if (feed.blogroll_url && feed.blogroll_url.trim()) {
     const safeBlogrollUrl = normalizePublicBlogrollUrl(feed.blogroll_url);
     if (safeBlogrollUrl) {
@@ -484,8 +500,8 @@ export function exportOpml(options: OpmlExportOptions = {}): string {
               source_metadata, enabled, use_proxy, fetch_full_text,
               css_selector, remove_selector, auth_username, user_agent, open_mode,
               poll_interval_mins, auto_mark_read_days, custom_title, block_rules,
-              keep_rules, hide_globally, blogroll_url, poll_suspended_reason,
-              redirected_from_url
+              keep_rules, mark_read_rules, auto_save_rules, hide_globally,
+              blogroll_url, poll_suspended_reason, redirected_from_url
        FROM feeds
        ${whereSql}
        ORDER BY category COLLATE NOCASE, title COLLATE NOCASE`,
@@ -579,6 +595,8 @@ export interface OpmlOutline {
   fmmCustomTitle?: string;
   fmmBlockRules?: string;
   fmmKeepRules?: string;
+  fmmMarkReadRules?: string;
+  fmmAutoSaveRules?: string;
   fmmHideGlobally?: string;
   fmmBlogrollUrl?: string;
   fmmSuspendedReason?: string;
@@ -1137,6 +1155,8 @@ export function parseOpml(xml: string): OpmlOutline[] {
         const fmmCustomTitle = getAttr(child, 'fmmCustomTitle');
         const fmmBlockRules = getAttr(child, 'fmmBlockRules');
         const fmmKeepRules = getAttr(child, 'fmmKeepRules');
+        const fmmMarkReadRules = getAttr(child, 'fmmMarkReadRules');
+        const fmmAutoSaveRules = getAttr(child, 'fmmAutoSaveRules');
         const fmmHideGlobally = getAttr(child, 'fmmHideGlobally');
         const fmmBlogrollUrl = getAttr(child, 'fmmBlogrollUrl');
         const fmmSuspendedReason = getAttr(child, 'fmmSuspendedReason');
@@ -1167,6 +1187,8 @@ export function parseOpml(xml: string): OpmlOutline[] {
           ...(fmmCustomTitle !== undefined ? { fmmCustomTitle } : {}),
           ...(fmmBlockRules !== undefined ? { fmmBlockRules } : {}),
           ...(fmmKeepRules !== undefined ? { fmmKeepRules } : {}),
+          ...(fmmMarkReadRules !== undefined ? { fmmMarkReadRules } : {}),
+          ...(fmmAutoSaveRules !== undefined ? { fmmAutoSaveRules } : {}),
           ...(fmmHideGlobally !== undefined ? { fmmHideGlobally } : {}),
           ...(fmmBlogrollUrl !== undefined ? { fmmBlogrollUrl } : {}),
           ...(fmmSuspendedReason !== undefined ? { fmmSuspendedReason } : {}),
@@ -1806,9 +1828,9 @@ export function importOpml(
             fetch_full_text, css_selector, auth_username, auth_password,
             cookie_header, user_agent, remove_selector, open_mode,
             poll_interval_mins, auto_mark_read_days, block_rules, keep_rules,
-            hide_globally, blogroll_url, error_count, last_error,
-            last_http_status, last_fetch_status, poll_suspended_reason,
-            redirected_from_url, updated_at, rowid AS _order
+            mark_read_rules, auto_save_rules, hide_globally, blogroll_url,
+            error_count, last_error, last_http_status, last_fetch_status,
+            poll_suspended_reason, redirected_from_url, updated_at, rowid AS _order
      FROM feeds
      ORDER BY rowid ASC`,
   );
@@ -1819,9 +1841,10 @@ export function importOpml(
       fetch_full_text, css_selector, remove_selector,
       auth_username, auth_password, cookie_header, user_agent,
       open_mode, custom_title, poll_interval_mins, auto_mark_read_days,
-      block_rules, keep_rules, hide_globally, blogroll_url,
-      poll_suspended_reason, redirected_from_url, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      block_rules, keep_rules, mark_read_rules, auto_save_rules,
+      hide_globally, blogroll_url, poll_suspended_reason,
+      redirected_from_url, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
   const updateStmtCache = new Map<string, Database.Statement>();
   const getUpdateFeedStmt = (updatesSql: string): Database.Statement => {
@@ -2231,8 +2254,12 @@ export function importOpml(
 
             const existingBlockRules = existing.block_rules ?? '';
             const existingKeepRules = existing.keep_rules ?? '';
+            const existingMarkReadRules = existing.mark_read_rules ?? '';
+            const existingAutoSaveRules = existing.auto_save_rules ?? '';
             let nextBlockRules = existingBlockRules;
             let nextKeepRules = existingKeepRules;
+            let nextMarkReadRules = existingMarkReadRules;
+            let nextAutoSaveRules = existingAutoSaveRules;
             let filterRulesWarning: string | null = null;
             const filterRulesBody: Record<string, unknown> = {};
             if (outline.fmmBlockRules !== undefined) {
@@ -2245,20 +2272,36 @@ export function importOpml(
             } else if (canClearModernFmmFields) {
               filterRulesBody.keep_rules = '';
             }
+            if (outline.fmmMarkReadRules !== undefined) {
+              filterRulesBody.mark_read_rules = outline.fmmMarkReadRules;
+            } else if (canClearModernFmmFields) {
+              filterRulesBody.mark_read_rules = '';
+            }
+            if (outline.fmmAutoSaveRules !== undefined) {
+              filterRulesBody.auto_save_rules = outline.fmmAutoSaveRules;
+            } else if (canClearModernFmmFields) {
+              filterRulesBody.auto_save_rules = '';
+            }
             if (
               filterRulesBody.block_rules !== undefined ||
-              filterRulesBody.keep_rules !== undefined
+              filterRulesBody.keep_rules !== undefined ||
+              filterRulesBody.mark_read_rules !== undefined ||
+              filterRulesBody.auto_save_rules !== undefined
             ) {
               const parsedFilterRules = parseFeedFilterRulesFields(
                 filterRulesBody,
                 {
                   blockRules: existingBlockRules,
                   keepRules: existingKeepRules,
+                  markReadRules: existingMarkReadRules,
+                  autoSaveRules: existingAutoSaveRules,
                 },
               );
               if (parsedFilterRules.valid) {
                 nextBlockRules = parsedFilterRules.blockRules;
                 nextKeepRules = parsedFilterRules.keepRules;
+                nextMarkReadRules = parsedFilterRules.markReadRules;
+                nextAutoSaveRules = parsedFilterRules.autoSaveRules;
               } else {
                 filterRulesWarning = `Ignored invalid filter rules for ${redactUrlCredentials(outline.text || outline.xmlUrl || '')}: ${parsedFilterRules.error}`;
               }
@@ -2465,6 +2508,14 @@ export function importOpml(
               updates.push('keep_rules = ?');
               values.push(nextKeepRules);
             }
+            if (nextMarkReadRules !== existingMarkReadRules) {
+              updates.push('mark_read_rules = ?');
+              values.push(nextMarkReadRules);
+            }
+            if (nextAutoSaveRules !== existingAutoSaveRules) {
+              updates.push('auto_save_rules = ?');
+              values.push(nextAutoSaveRules);
+            }
             if (nextHideGlobally !== existingHideGlobally) {
               updates.push('hide_globally = ?');
               values.push(nextHideGlobally);
@@ -2595,6 +2646,8 @@ export function importOpml(
               auto_mark_read_days: nextAutoMarkReadDays,
               block_rules: nextBlockRules,
               keep_rules: nextKeepRules,
+              mark_read_rules: nextMarkReadRules,
+              auto_save_rules: nextAutoSaveRules,
               hide_globally: nextHideGlobally,
               blogroll_url: nextBlogrollUrl,
               error_count: nextErrorCount,
@@ -2695,10 +2748,14 @@ export function importOpml(
           const hideGlobally = parseOpmlBoolean(outline.fmmHideGlobally, false);
           let blockRules = '';
           let keepRules = '';
+          let markReadRules = '';
+          let autoSaveRules = '';
           let filterRulesWarning: string | null = null;
           if (
             outline.fmmBlockRules !== undefined ||
-            outline.fmmKeepRules !== undefined
+            outline.fmmKeepRules !== undefined ||
+            outline.fmmMarkReadRules !== undefined ||
+            outline.fmmAutoSaveRules !== undefined
           ) {
             const parsedFilterRules = parseFeedFilterRulesFields(
               {
@@ -2708,12 +2765,25 @@ export function importOpml(
                 ...(outline.fmmKeepRules !== undefined
                   ? { keep_rules: outline.fmmKeepRules }
                   : {}),
+                ...(outline.fmmMarkReadRules !== undefined
+                  ? { mark_read_rules: outline.fmmMarkReadRules }
+                  : {}),
+                ...(outline.fmmAutoSaveRules !== undefined
+                  ? { auto_save_rules: outline.fmmAutoSaveRules }
+                  : {}),
               },
-              { blockRules: '', keepRules: '' },
+              {
+                blockRules: '',
+                keepRules: '',
+                markReadRules: '',
+                autoSaveRules: '',
+              },
             );
             if (parsedFilterRules.valid) {
               blockRules = parsedFilterRules.blockRules;
               keepRules = parsedFilterRules.keepRules;
+              markReadRules = parsedFilterRules.markReadRules;
+              autoSaveRules = parsedFilterRules.autoSaveRules;
             } else {
               filterRulesWarning = `Ignored invalid filter rules for ${redactUrlCredentials(outline.text || outline.xmlUrl || '')}: ${parsedFilterRules.error}`;
             }
@@ -2769,6 +2839,8 @@ export function importOpml(
               autoMarkReadDays,
               blockRules,
               keepRules,
+              markReadRules,
+              autoSaveRules,
               hideGlobally,
               initialBlogrollUrl,
               initialSuspendedReason,
@@ -2803,6 +2875,8 @@ export function importOpml(
             auto_mark_read_days: autoMarkReadDays,
             block_rules: blockRules,
             keep_rules: keepRules,
+            mark_read_rules: markReadRules,
+            auto_save_rules: autoSaveRules,
             hide_globally: hideGlobally ? 1 : 0,
             blogroll_url: initialBlogrollUrl,
             error_count: 0,
@@ -2982,6 +3056,8 @@ export function importOpml(
           (initial.auto_mark_read_days ?? null) ||
         (final.block_rules ?? '') !== (initial.block_rules ?? '') ||
         (final.keep_rules ?? '') !== (initial.keep_rules ?? '') ||
+        (final.mark_read_rules ?? '') !== (initial.mark_read_rules ?? '') ||
+        (final.auto_save_rules ?? '') !== (initial.auto_save_rules ?? '') ||
         (final.hide_globally ? 1 : 0) !== (initial.hide_globally ? 1 : 0) ||
         (final.blogroll_url?.trim() || null) !==
           (initial.blogroll_url?.trim() || null);
