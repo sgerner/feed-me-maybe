@@ -215,6 +215,49 @@ export function getProtectedOnlineSaveKeys(
   return protectedKeys;
 }
 
+export function getNewerSettledOnlineSaveKeys(
+  rawScope: string,
+  options: Pick<
+    ProtectedOnlineSaveQueryOptions,
+    'snapshotRevision' | 'snapshotAt'
+  > = {},
+): Set<string> {
+  const scope = normalizeScope(rawScope);
+  const prefix = `${scope}\u0000`;
+  const newerKeys = new Set<string>();
+  const currentTime = Date.now();
+  const snapshotRevision = normalizeRevision(options.snapshotRevision);
+  const snapshotAt =
+    typeof options.snapshotAt === 'number' &&
+    Number.isFinite(options.snapshotAt)
+      ? options.snapshotAt
+      : undefined;
+
+  for (const [key, entry] of settledByKey.entries()) {
+    if (currentTime - entry.settledAt > SETTLED_SAVE_RETENTION_MS) {
+      settledByKey.delete(key);
+      continue;
+    }
+    if (!key.startsWith(prefix)) continue;
+
+    if (snapshotRevision !== undefined && entry.serverRevision !== undefined) {
+      if (entry.serverRevision > snapshotRevision) {
+        newerKeys.add(key);
+      }
+      continue;
+    }
+    if (snapshotAt !== undefined) {
+      if (entry.settledAt >= snapshotAt) {
+        newerKeys.add(key);
+      }
+    } else if (currentTime - entry.settledAt <= RECENT_SETTLED_SAVE_WINDOW_MS) {
+      newerKeys.add(key);
+    }
+  }
+
+  return newerKeys;
+}
+
 export function getProtectedOnlineSaveIds(
   rawScope: string,
   snapshotOrOptions?: number | ProtectedOnlineSaveQueryOptions,

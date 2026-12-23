@@ -666,7 +666,7 @@
 
     for (const article of cachedOfflineArticles) {
       const feedId = article.feed_id?.trim();
-      if (!feedId) continue;
+      if (!feedId || article.feed_url === 'internal://saved-pages') continue;
       const existing = byId[feedId];
       const isSaved = Boolean(article.saved);
       const isUnreadVisible =

@@ -1,7 +1,9 @@
 import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { setupDomTestEnv, type DomTestEnv } from '#lib/test-utils/dom.ts';
+import { createReactiveProps } from '#lib/test-utils/reactive-props.svelte.ts';
 import { getToasts, removeToast } from '#lib/stores/toast.svelte.ts';
+import { SHORTCUT_SHELL_CONTEXT_KEY } from '#lib/utils/keyboard-shortcuts.ts';
 
 vi.mock('$app/state', () => ({
   page: {
@@ -450,25 +452,34 @@ describe('Reader floating selection popover', () => {
        <p id="p2">Second paragraph with selectable passage for listening.</p>
        <figure><figcaption id="cap" data-tts-ignore>Caption ignored by speech.</figcaption></figure>`;
 
+    const focusMainContent = vi.fn(() => dom.main.focus());
+    const shortcutShell = {
+      focusMainContent,
+      registerViewHandler: vi.fn(() => () => {}),
+    };
+
+    const props = createReactiveProps<{ data: any }>({
+      data: {
+        article: {
+          id: 'art-sel-1',
+          url: 'https://example.com/essays/selection?utm_source=rss&id=7',
+          title: 'Selection Popover Essay',
+          content,
+          saved: false,
+          read: false,
+          thumbs_up: false,
+          thumbs_down: false,
+          hidden: false,
+          explicitly_hidden: false,
+        },
+        neighbors: { previous: null, next: null },
+      },
+    });
+
     const instance = mount(Page, {
       target: dom.target,
-      props: {
-        data: {
-          article: {
-            id: 'art-sel-1',
-            url: 'https://example.com/essays/selection?utm_source=rss&id=7',
-            title: 'Selection Popover Essay',
-            content,
-            saved: false,
-            read: false,
-            thumbs_up: false,
-            thumbs_down: false,
-            hidden: false,
-            explicitly_hidden: false,
-          },
-          neighbors: { previous: null, next: null },
-        } as any,
-      },
+      props,
+      context: new Map([[SHORTCUT_SHELL_CONTEXT_KEY, shortcutShell]]),
     });
     cleanupFns.push(() => unmount(instance));
     await flushUi();
@@ -491,7 +502,11 @@ describe('Reader floating selection popover', () => {
         });
     }
 
-    return dom;
+    return {
+      ...dom,
+      props,
+      focusMainContent,
+    };
   }
 
   it('displays popover for prose selection, copies Markdown quote with toast, and calls preventDefault on pointerdown', async () => {
@@ -700,5 +715,402 @@ describe('Reader floating selection popover', () => {
     expect(
       domNoSpeech.target.querySelector('[data-selection-listen]'),
     ).toBeNull();
+  });
+
+  it('supports Tab entry across collapsed selectionchange, preserves internal focus moves, dismisses on outside focusout, and restores focus on Escape', async () => {
+    const dom = await mountReader();
+    const p1Text = dom.target.querySelector(
+      '#reader-article-panel p',
+    )!.firstChild!;
+
+    dom.setSelection({
+      text: 'calm prose for quoting',
+      anchorNode: p1Text,
+    });
+    await flushUi();
+
+    const popover = dom.target.querySelector(
+      '[data-selection-popover]',
+    ) as HTMLElement;
+    const copyBtn = popover.querySelector(
+      '[data-selection-copy-quote]',
+    ) as HTMLButtonElement;
+    const listenBtn = popover.querySelector(
+      '[data-selection-listen]',
+    ) as HTMLButtonElement;
+    expect(popover).not.toBeNull();
+
+    // Unmodified Tab focuses the first button in selectionPopoverEl
+    const tabEvent = Object.assign(
+      new Event('keydown', { bubbles: true, cancelable: true }),
+      {
+        key: 'Tab',
+        shiftKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+      },
+    );
+    dom.document.dispatchEvent(tabEvent);
+    await flushUi();
+
+    expect(tabEvent.defaultPrevented).toBe(true);
+    expect(dom.document.activeElement).toBe(copyBtn);
+
+    // Collapsing selection while focus is inside selectionPopoverEl keeps the toolbar open
+    dom.setSelection(null);
+    await flushUi();
+    expect(dom.target.querySelector('[data-selection-popover]')).not.toBeNull();
+
+    // Moving focus between Copy quote and Listen from here keeps the toolbar open
+    listenBtn.focus();
+    const internalFocusOut = Object.assign(
+      new Event('focusout', { bubbles: true }),
+      { relatedTarget: listenBtn },
+    );
+    copyBtn.dispatchEvent(internalFocusOut);
+    await flushUi();
+    expect(dom.target.querySelector('[data-selection-popover]')).not.toBeNull();
+
+    // Pressing Escape while focused inside closes the toolbar and restores focus to main content
+    const escEvent = Object.assign(
+      new Event('keydown', { bubbles: true, cancelable: true }),
+      { key: 'Escape' },
+    );
+    dom.document.dispatchEvent(escEvent);
+    await flushUi();
+    expect(dom.target.querySelector('[data-selection-popover]')).toBeNull();
+    expect(dom.focusMainContent).toHaveBeenCalledTimes(1);
+
+    // Re-open, Tab into toolbar, collapse selection, then focusout to an outside element dismisses it
+    dom.setSelection({
+      text: 'calm prose for quoting',
+      anchorNode: p1Text,
+    });
+    await flushUi();
+
+    const reopenedCopyBtn = dom.target.querySelector(
+      '[data-selection-copy-quote]',
+    ) as HTMLButtonElement;
+    dom.document.dispatchEvent(
+      Object.assign(new Event('keydown', { bubbles: true, cancelable: true }), {
+        key: 'Tab',
+        shiftKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+      }),
+    );
+    await flushUi();
+    expect(dom.document.activeElement).toBe(reopenedCopyBtn);
+
+    dom.setSelection(null);
+    await flushUi();
+    expect(dom.target.querySelector('[data-selection-popover]')).not.toBeNull();
+
+    const outsideButton = dom.target.querySelector(
+      '.reader-action-bar button',
+    ) as HTMLElement;
+    outsideButton.focus();
+    const outsideFocusOut = Object.assign(
+      new Event('focusout', { bubbles: true }),
+      { relatedTarget: outsideButton },
+    );
+    reopenedCopyBtn.dispatchEvent(outsideFocusOut);
+    await flushUi();
+    expect(dom.target.querySelector('[data-selection-popover]')).toBeNull();
+  });
+
+  it('keeps a saved article saved when text is selected afterwards', async () => {
+    const dom = await mountReader();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => Response.json({ ok: true })),
+    );
+    const save = dom.target.querySelector(
+      'button[aria-label="Save article"]',
+    ) as HTMLElement;
+    save.dispatchEvent(
+      Object.assign(new Event('click', { bubbles: true, cancelable: true }), {
+        button: 0,
+      }),
+    );
+    await flushUi();
+    expect(save.getAttribute('aria-pressed')).toBe('true');
+
+    dom.setSelection({
+      text: 'calm prose for quoting',
+      anchorNode: dom.target.querySelector('#reader-article-panel p')!
+        .firstChild!,
+    });
+    await flushUi();
+    expect(dom.target.querySelector('[data-selection-popover]')).not.toBeNull();
+    expect(save.getAttribute('aria-pressed')).toBe('true');
+  });
+
+  function pressTab(document: Document): Event {
+    const event = Object.assign(
+      new Event('keydown', { bubbles: true, cancelable: true }),
+      { key: 'Tab' },
+    );
+    document.dispatchEvent(event);
+    return event;
+  }
+
+  it('only pulls Tab into the popover from the reading area', async () => {
+    const dom = await mountReader();
+    const panel = dom.target.querySelector(
+      '#reader-article-panel',
+    ) as HTMLElement;
+    dom.setSelection({
+      text: 'calm prose for quoting',
+      anchorNode: panel.querySelector('p')!.firstChild!,
+    });
+    await flushUi();
+    const copyBtn = dom.target.querySelector(
+      '[data-selection-copy-quote]',
+    ) as HTMLElement;
+
+    const outside = dom.target.querySelector(
+      '.reader-action-bar button',
+    ) as HTMLElement;
+    outside.focus();
+    expect(pressTab(dom.document).defaultPrevented).toBe(false);
+    expect(dom.document.activeElement).toBe(outside);
+
+    for (const origin of [dom.main, panel]) {
+      origin.focus();
+      expect(pressTab(dom.document).defaultPrevented).toBe(true);
+      expect(dom.document.activeElement).toBe(copyBtn);
+    }
+  });
+
+  it('restores main focus after a popover action only when focus was inside', async () => {
+    const dom = await mountReader();
+    const p1Text = dom.target.querySelector(
+      '#reader-article-panel p',
+    )!.firstChild!;
+
+    for (const action of ['copy-quote', 'listen']) {
+      for (const keyboard of [false, true]) {
+        dom.focusMainContent.mockClear();
+        dom.setSelection({
+          text: 'calm prose for quoting',
+          anchorNode: p1Text,
+        });
+        await flushUi();
+        const button = dom.target.querySelector(
+          action === 'listen'
+            ? '[data-selection-listen]'
+            : '[data-selection-copy-quote]',
+        ) as HTMLButtonElement;
+        if (keyboard) button.focus();
+        else dom.main.focus();
+        button.click();
+        await flushUi();
+        expect(dom.focusMainContent).toHaveBeenCalledTimes(keyboard ? 1 : 0);
+      }
+    }
+  });
+
+  it('closes stale selection popover on article switch even without selectionchange', async () => {
+    const dom = await mountReader();
+    const p1Text = dom.target.querySelector(
+      '#reader-article-panel p',
+    )!.firstChild!;
+
+    dom.setSelection({
+      text: 'calm prose for quoting',
+      anchorNode: p1Text,
+    });
+    await flushUi();
+    expect(dom.target.querySelector('[data-selection-popover]')).not.toBeNull();
+
+    // Switch to a different article without dispatching selectionchange
+    dom.props.data = {
+      article: {
+        id: 'art-sel-2',
+        url: 'https://example.com/essays/second-article',
+        title: 'Second Article Title',
+        content: '<p id="p-next">Brand new article content.</p>',
+        saved: false,
+        read: false,
+        thumbs_up: false,
+        thumbs_down: false,
+        hidden: false,
+        explicitly_hidden: false,
+      },
+      neighbors: { previous: null, next: null },
+    };
+    await flushUi();
+
+    expect(dom.target.querySelector('[data-selection-popover]')).toBeNull();
+    expect(dom.window.getSelection()?.rangeCount).toBe(0);
+  });
+
+  it('clears visible .mobile-status-strip on narrow viewports and ignores hidden/zero-height strips', async () => {
+    const dom = await mountReader({ viewportWidth: 390, viewportHeight: 844 });
+    const p1Text = dom.target.querySelector(
+      '#reader-article-panel p',
+    )!.firstChild!;
+
+    const statusStrip = dom.document.createElement('div');
+    statusStrip.className = 'mobile-status-strip';
+    dom.document.body.appendChild(statusStrip);
+
+    // 1. Visible mobile status strip above the action bar increases bottom clearance
+    statusStrip.getBoundingClientRect = () =>
+      makeRect({
+        top: 680,
+        bottom: 720,
+        left: 0,
+        right: 390,
+        width: 390,
+        height: 40,
+        x: 0,
+        y: 680,
+      });
+
+    dom.setSelection({
+      text: 'calm prose',
+      anchorNode: p1Text,
+      rect: makeRect({ top: 180, bottom: 204, left: 24, right: 200 }),
+    });
+    await flushUi();
+
+    let popover = dom.target.querySelector(
+      '[data-selection-popover]',
+    ) as HTMLElement;
+    expect(popover).not.toBeNull();
+    // viewportHeight (844) - statusStrip.top (680) + 12 = 176px
+    expect(popover.getAttribute('style')).toMatch(/bottom:\s*176px/);
+
+    // 2. Visible [data-reader-return-pill] higher than .mobile-status-strip wins bottom clearance
+    const returnPill = dom.document.createElement('div');
+    returnPill.setAttribute('data-reader-return-pill', '');
+    dom.document.body.appendChild(returnPill);
+    returnPill.getBoundingClientRect = () =>
+      makeRect({
+        top: 620,
+        bottom: 660,
+        left: 24,
+        right: 260,
+        width: 236,
+        height: 40,
+        x: 24,
+        y: 620,
+      });
+
+    dom.window.dispatchEvent(new Event('resize'));
+    await flushUi();
+
+    popover = dom.target.querySelector(
+      '[data-selection-popover]',
+    ) as HTMLElement;
+    // viewportHeight (844) - returnPill.top (620) + 12 = 236px
+    expect(popover.getAttribute('style')).toMatch(/bottom:\s*236px/);
+    returnPill.remove();
+
+    // 3. Zero-height (hidden) mobile status strip falls back to .reader-action-bar / 84px
+    statusStrip.getBoundingClientRect = () =>
+      makeRect({
+        top: 0,
+        bottom: 0,
+        left: 0,
+        right: 0,
+        width: 0,
+        height: 0,
+        x: 0,
+        y: 0,
+      });
+
+    dom.window.dispatchEvent(new Event('resize'));
+    await flushUi();
+
+    popover = dom.target.querySelector(
+      '[data-selection-popover]',
+    ) as HTMLElement;
+    expect(popover.getAttribute('style')).toMatch(/bottom:\s*84px/);
+    statusStrip.remove();
+  });
+
+  it('closes selection popover when #reader-more-actions or .reader-footnote-popover opens', async () => {
+    const dom = await mountReader({
+      contentHtml: `<p id="p1">First paragraph with calm prose <sup><a href="#fn-1" id="fnref-1" role="doc-noteref">1</a></sup> for quoting.</p>
+        <ol><li id="fn-1"><p>Footnote details here. <a href="#fnref-1" role="doc-backlink">↩</a></p></li></ol>`,
+    });
+    const p1Text = dom.target.querySelector(
+      '#reader-article-panel p',
+    )!.firstChild!;
+
+    // 1. Opening #reader-more-actions closes selection popover
+    dom.setSelection({
+      text: 'calm prose',
+      anchorNode: p1Text,
+    });
+    await flushUi();
+    expect(dom.target.querySelector('[data-selection-popover]')).not.toBeNull();
+
+    const moreDetails = dom.target.querySelector(
+      'details.reader-bar-more',
+    ) as HTMLDetailsElement;
+    expect(moreDetails).not.toBeNull();
+    moreDetails.open = true;
+    moreDetails.dispatchEvent(new Event('toggle'));
+    await flushUi();
+    expect(dom.target.querySelector('[data-selection-popover]')).toBeNull();
+
+    // Close #reader-more-actions again
+    moreDetails.open = false;
+    moreDetails.dispatchEvent(new Event('toggle'));
+    await flushUi();
+
+    // 2. Opening .reader-footnote-popover closes selection popover
+    dom.setSelection({
+      text: 'calm prose',
+      anchorNode: p1Text,
+    });
+    await flushUi();
+    expect(dom.target.querySelector('[data-selection-popover]')).not.toBeNull();
+
+    const footnoteLink = dom.target.querySelector(
+      '#reader-article-panel a[href$="fn-1"]',
+    ) as HTMLAnchorElement;
+    const footnoteTarget = dom.target.querySelector(
+      '#user-content-fn-1',
+    ) as HTMLElement;
+    expect(footnoteLink).not.toBeNull();
+    expect(footnoteTarget).not.toBeNull();
+    footnoteLink.getBoundingClientRect = () =>
+      makeRect({
+        top: 240,
+        bottom: 260,
+        left: 300,
+        right: 314,
+        width: 14,
+        height: 20,
+      });
+    footnoteTarget.getBoundingClientRect = () =>
+      makeRect({
+        top: 960,
+        bottom: 1000,
+        left: 40,
+        right: 500,
+        width: 460,
+        height: 40,
+      });
+    footnoteLink.dispatchEvent(
+      Object.assign(new Event('click', { bubbles: true, cancelable: true }), {
+        button: 0,
+        metaKey: false,
+        ctrlKey: false,
+        shiftKey: false,
+        altKey: false,
+      }),
+    );
+    await flushUi();
+
+    expect(dom.target.querySelector('.reader-footnote-popover')).not.toBeNull();
+    expect(dom.target.querySelector('[data-selection-popover]')).toBeNull();
   });
 });

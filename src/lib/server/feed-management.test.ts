@@ -2272,4 +2272,19 @@ describe('feed management', () => {
       dnsSpy.mockRestore();
     }
   });
+
+  it('never queues the saved-pages feed on refresh all, even if enabled', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { dispatchAllFeedsRefresh } = await import('./feed-management');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare('DELETE FROM feeds').run();
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, source_type, enabled, created_at, updated_at)
+       VALUES ('feed-saved-pages', 'internal://saved-pages', 'Saved Pages', 'saved_pages', 1, ?, ?)`,
+    ).run(now, now);
+
+    expect(dispatchAllFeedsRefresh({ force: true }).jobs).toEqual([]);
+  });
 });

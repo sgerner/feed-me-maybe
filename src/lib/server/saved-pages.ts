@@ -6,6 +6,11 @@ import { fetchPublisherArticleDetailed } from '#lib/server/archive.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import { SafeFetchError, validatePublicUrl } from '#lib/server/network.ts';
 import { stripHtml } from '#lib/server/normalization.ts';
+import {
+  estimateReadingTimeMinutes,
+  hasArticleReadingTimeColumn,
+  readingTimeSelectExpression,
+} from '#lib/server/reading-time.ts';
 import { canonicalizeArticleUrl } from '#lib/server/source-url.ts';
 import { bumpServerStateRevision } from '#lib/server/state-revision.ts';
 import { sanitizeHtml } from '#lib/utils/format.ts';
@@ -52,15 +57,34 @@ export type SaveWebPageResult = {
   serverRevision: number;
 };
 
+const feedsHasSourceTypeCache = new WeakMap<Database.Database, boolean>();
+
 function hasFeedsSourceTypeColumn(db: Database.Database): boolean {
+  if (feedsHasSourceTypeCache.get(db)) {
+    return true;
+  }
   try {
     const columns = db.prepare('PRAGMA table_info(feeds)').all() as Array<{
       name?: string;
     }>;
-    return columns.some((col) => col.name === 'source_type');
+    const hasColumn = columns.some((col) => col.name === 'source_type');
+    if (hasColumn) {
+      feedsHasSourceTypeCache.set(db, true);
+    }
+    return hasColumn;
   } catch {
     return false;
   }
+}
+
+export function isSavedPagesFeedRow(row: {
+  source_type?: unknown;
+  url?: unknown;
+}): boolean {
+  return (
+    row.source_type === SAVED_PAGES_SOURCE_TYPE ||
+    row.url === SAVED_PAGES_FEED_URL
+  );
 }
 
 export function excludeSavedPagesFeedSql(
@@ -212,17 +236,20 @@ function loadSavedArticleRow(
   db: Database.Database,
   articleId: string,
 ): OfflineArticle | null {
+  const readingTimeExpr = readingTimeSelectExpression(db, 'a');
   const row = db
     .prepare(
       `SELECT a.id, a.feed_id, a.title, a.author, a.categories, a.url, a.external_url, a.comments_url,
-              a.summary, a.content, a.image_url, a.published_at, a.fetched_at, a.updated_at,
-              a.saved, a.read, a.read_at, a.hidden, a.rejected, a.thumbs_up, a.boosted,
+              a.summary, a.content, a.body_origin, a.image_url, a.published_at, a.fetched_at, a.updated_at,
+              a.saved, a.saved_at, a.read, a.read_at, a.hidden, a.rejected, a.thumbs_up, a.boosted,
               a.thumbs_down, a.cleared_at, a.heuristic_score, a.combined_score,
+              ${readingTimeExpr},
               a.reading_progress_ratio, a.reading_checkpoint_heading_id,
               a.reading_checkpoint_heading_text, a.reading_checkpoint_updated_at,
               f.title AS feed_title, f.url AS feed_url,
               f.site_url AS feed_site_url, f.category AS feed_category,
-              f.open_mode AS feed_open_mode, f.enabled AS feed_enabled
+              f.open_mode AS feed_open_mode, f.enabled AS feed_enabled,
+              f.hide_globally AS feed_hide_globally
        FROM articles a
        JOIN feeds f ON f.id = a.feed_id
        WHERE a.id = ?
@@ -378,6 +405,10 @@ export async function saveWebPageByUrl(
     extracted.summary?.trim() || buildFallbackSummary(sanitizedContent)
   ).slice(0, MAX_SUMMARY_LENGTH);
   const imageUrl = extracted.imageUrl?.trim() || '';
+  const readingTimeMinutes = estimateReadingTimeMinutes(
+    sanitizedContent,
+    'crawled',
+  );
 
   const article = db.transaction(() => {
     // Re-check deduplication inside transaction in case of concurrent requests.
@@ -399,28 +430,54 @@ export async function saveWebPageByUrl(
 
     const savedPagesFeed = getOrCreateSavedPagesFeed(db, now);
     const articleId = crypto.randomUUID();
-    db.prepare(
-      `INSERT INTO articles (
-         id, feed_id, guid, url, title, normalized_title, author, summary,
-         content, body_origin, image_url, published_at, fetched_at,
-         read, saved, saved_at, state_version, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'crawled', ?, NULL, ?, 0, 1, ?, 1, ?, ?)`,
-    ).run(
-      articleId,
-      savedPagesFeed.id,
-      finalUrl,
-      finalUrl,
-      title,
-      normalizedTitle,
-      author,
-      summary,
-      sanitizedContent,
-      imageUrl,
-      now,
-      now,
-      now,
-      now,
-    );
+    if (hasArticleReadingTimeColumn(db)) {
+      db.prepare(
+        `INSERT INTO articles (
+           id, feed_id, guid, url, title, normalized_title, author, summary,
+           content, body_origin, image_url, published_at, fetched_at,
+           read, saved, saved_at, reading_time_minutes, state_version, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'crawled', ?, NULL, ?, 0, 1, ?, ?, 1, ?, ?)`,
+      ).run(
+        articleId,
+        savedPagesFeed.id,
+        finalUrl,
+        finalUrl,
+        title,
+        normalizedTitle,
+        author,
+        summary,
+        sanitizedContent,
+        imageUrl,
+        now,
+        now,
+        readingTimeMinutes,
+        now,
+        now,
+      );
+    } else {
+      db.prepare(
+        `INSERT INTO articles (
+           id, feed_id, guid, url, title, normalized_title, author, summary,
+           content, body_origin, image_url, published_at, fetched_at,
+           read, saved, saved_at, state_version, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'crawled', ?, NULL, ?, 0, 1, ?, 1, ?, ?)`,
+      ).run(
+        articleId,
+        savedPagesFeed.id,
+        finalUrl,
+        finalUrl,
+        title,
+        normalizedTitle,
+        author,
+        summary,
+        sanitizedContent,
+        imageUrl,
+        now,
+        now,
+        now,
+        now,
+      );
+    }
     const serverRevision = bumpServerStateRevision(db, now);
     const inserted = loadSavedArticleRow(db, articleId);
     if (!inserted) {

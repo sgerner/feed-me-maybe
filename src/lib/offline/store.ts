@@ -19,6 +19,7 @@ import {
 import {
   clearOnlineSaves,
   clearSettledOnlineSave,
+  getNewerSettledOnlineSaveKeys,
   getProtectedOnlineSaveKeys,
   recordSettledOnlineSave,
 } from './online-saves';
@@ -3308,6 +3309,12 @@ export async function cacheSavedArticles(
       requeued || woken
         ? buildActiveMutationsByArticleId(scope, pending)
         : initialActiveByArticleId;
+    const newerOnlineSaveKeys = watermarkEval.isRollback
+      ? new Set<string>()
+      : getNewerSettledOnlineSaveKeys(scope, {
+          snapshotRevision: options.snapshotRevision,
+          snapshotAt: options.snapshotAt,
+        });
     const onlineSaveKeys = getProtectedOnlineSaveKeys(scope, {
       snapshotRevision: options.snapshotRevision,
       snapshotAt: options.snapshotAt,
@@ -3381,10 +3388,18 @@ export async function cacheSavedArticles(
         previous,
         watermarkEval.incomingWatermark,
       );
+      const preserveNewerSavedAt =
+        newerOnlineSaveKeys.has(key) &&
+        typeof previous?.saved_at === 'number' &&
+        Number.isFinite(previous.saved_at) &&
+        (typeof article.saved_at !== 'number' ||
+          !Number.isFinite(article.saved_at) ||
+          previous.saved_at > article.saved_at);
       const withLocalIntent = applyPendingIntentFromIndex(
         mergeArticleWithPrevious(article, previous, {
           local_only: false,
           saved: true,
+          ...(preserveNewerSavedAt ? { saved_at: previous.saved_at } : {}),
           ...(syncedStamp !== undefined
             ? { syncedServerStateAt: syncedStamp }
             : {}),
@@ -5418,6 +5433,12 @@ export async function cacheOfflineSnapshot(
         .map((article) => article.id)
         .filter((id): id is string => typeof id === 'string' && id.length > 0),
     );
+    const newerOnlineSaveKeys = watermarkEval.isRollback
+      ? new Set<string>()
+      : getNewerSettledOnlineSaveKeys(scope, {
+          snapshotRevision: snapshot.serverRevision,
+          snapshotAt: snapshot.snapshotAt,
+        });
     const onlineSaveKeys = getProtectedOnlineSaveKeys(scope, {
       snapshotRevision: snapshot.serverRevision,
       snapshotAt: snapshot.snapshotAt,
@@ -5481,6 +5502,13 @@ export async function cacheOfflineSnapshot(
         existingByKey.get(key),
         watermarkEval.incomingWatermark,
       );
+      const preserveNewerSavedAt =
+        newerOnlineSaveKeys.has(key) &&
+        typeof previous?.saved_at === 'number' &&
+        Number.isFinite(previous.saved_at) &&
+        (typeof article.saved_at !== 'number' ||
+          !Number.isFinite(article.saved_at) ||
+          previous.saved_at > article.saved_at);
       const mergedBase = applyProtectedOnlineSave(
         mergeArticleWithPrevious(article, previous, {
           local_only: false,
@@ -5489,6 +5517,7 @@ export async function cacheOfflineSnapshot(
           previous?.saved !== undefined
             ? { saved: previous.saved }
             : {}),
+          ...(preserveNewerSavedAt ? { saved_at: previous.saved_at } : {}),
           ...(syncedStamp !== undefined
             ? { syncedServerStateAt: syncedStamp }
             : {}),

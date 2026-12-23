@@ -5,6 +5,10 @@
   import { SvelteSet } from 'svelte/reactivity';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
+    clearSessionExpired,
+    markSessionExpired,
+  } from '#lib/client/session-auth.ts';
+  import {
     createOfflineStreamReconciler,
     subscribePrivateDataCleared,
   } from '#lib/client/stream-offline-state.ts';
@@ -427,6 +431,19 @@
         error?: string;
       } | null;
 
+      if (response.status === 401) {
+        markSessionExpired();
+        saveUrlFeedback = {
+          kind: 'error',
+          message: 'Session expired — sign in again to save URLs.',
+        };
+        return;
+      }
+
+      if (response.ok) {
+        clearSessionExpired();
+      }
+
       if (!response.ok || !payload?.article) {
         saveUrlFeedback = {
           kind: 'error',
@@ -459,9 +476,16 @@
           ? payload.serverRevision
           : undefined,
       );
-      await cacheArticles(scope, [{ ...savedArticle, saved: true }]).catch(
-        () => undefined,
-      );
+      await cacheArticles(scope, [
+        {
+          ...savedArticle,
+          saved: true,
+          saved_at:
+            typeof savedArticle.saved_at === 'number'
+              ? savedArticle.saved_at
+              : Date.now(),
+        },
+      ]).catch(() => undefined);
       await refreshAll().catch(() => undefined);
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent(OFFLINE_ARTICLES_CHANGED_EVENT));

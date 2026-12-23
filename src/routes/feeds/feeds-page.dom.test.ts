@@ -2361,6 +2361,38 @@ describe('feeds page batch delete alertdialog accessibility', () => {
     expect(target.textContent).not.toContain('Saved ••••••••');
   });
 
+  it('omits the hidden saved-pages feed from the offline shelf rebuilt from cached articles', async () => {
+    mocks.getCachedArticles.mockResolvedValue([
+      {
+        id: 'article-rss',
+        feed_id: 'feed-rss',
+        feed_url: 'https://cached.example/rss.xml',
+        feed_title: 'Cached RSS Feed',
+      },
+      {
+        id: 'article-saved-page',
+        feed_id: 'feed-saved-pages',
+        feed_url: 'internal://saved-pages',
+        feed_title: 'Saved Pages',
+        saved: 1,
+      },
+    ]);
+    const target = document.getElementById('app') as HTMLElement;
+    mountedInstance = svelteClient.mount(FeedsPageComponent, {
+      target,
+      props: {
+        data: { feeds: [], userId: 'reader', offlineFallback: true },
+      },
+      context: new Map<string, unknown>([['openAddFeed', mocks.openAddFeed]]),
+    });
+    svelteClient.flushSync();
+    await flushUi();
+
+    expect(target.textContent).toContain('Cached RSS Feed');
+    expect(target.querySelector('a[href*="feed-saved-pages"]')).toBeNull();
+    expect(target.textContent).not.toContain('Saved Pages');
+  });
+
   it('hydrates cached active and paused feeds when /feeds/__data.json returns offlineFallback: true while navigator.onLine is true', async () => {
     vi.stubGlobal('navigator', { userAgent: 'node', onLine: true });
     const target = document.getElementById('app') as HTMLElement;

@@ -5094,6 +5094,367 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     localStorage.removeItem(ENCLOSURE_RESUME_STORAGE_KEY);
   });
 
+  it('guards pre-metadata and offline enclosure controls, saves offline progress, flushes resume state on exit and article switch, and propagates enclosure metadata in snapshots', async () => {
+    const {
+      ENCLOSURE_RESUME_STORAGE_KEY,
+      readEnclosureResumePosition,
+      writeEnclosureResumePosition,
+    } = await import('#lib/client/enclosure-playback.ts');
+    const readerTriage = await import('#lib/client/reader-triage.ts');
+    const persistSnapshotSpy = vi
+      .spyOn(readerTriage, 'persistReaderStateSnapshot')
+      .mockResolvedValue(undefined);
+
+    const bindMediaProps = (
+      el: HTMLMediaElement,
+      initialTime: number,
+      duration: number,
+    ) => {
+      let currentTime = initialTime;
+      let playbackRate = 1;
+      Object.defineProperty(el, 'duration', {
+        configurable: true,
+        get: () => duration,
+      });
+      Object.defineProperty(el, 'currentTime', {
+        configurable: true,
+        get: () => currentTime,
+        set: (value: number) => {
+          currentTime = value;
+        },
+      });
+      Object.defineProperty(el, 'playbackRate', {
+        configurable: true,
+        get: () => playbackRate,
+        set: (value: number) => {
+          playbackRate = value;
+        },
+      });
+      return {
+        getTime: () => currentTime,
+        setTime: (value: number) => {
+          currentTime = value;
+        },
+      };
+    };
+
+    const mounted = await mountReaderPage({
+      articleOverrides: {
+        id: 'art-pod-guard-1',
+        enclosure_url: 'https://cdn.example.com/episodes/guard-1.mp3',
+        enclosure_type: 'audio/mpeg',
+        enclosure_kind: 'audio',
+        enclosure_length: 14 * 1024 * 1024,
+        enclosure_duration_seconds: 1800,
+      },
+      content: '<p>Episode 1 notes</p>',
+    });
+    localStorage.removeItem(ENCLOSURE_RESUME_STORAGE_KEY);
+    writeEnclosureResumePosition('art-pod-guard-1', 240, 1800, localStorage);
+    writeEnclosureResumePosition('art-pod-guard-2', 515, 2400, localStorage);
+
+    const originalVisibilityDescriptor = Object.getOwnPropertyDescriptor(
+      document,
+      'visibilityState',
+    );
+
+    try {
+      const skipBackBtn = mounted.target.querySelector<HTMLButtonElement>(
+        '#reader-enclosure-skip-back',
+      )!;
+      const skipForwardBtn = mounted.target.querySelector<HTMLButtonElement>(
+        '#reader-enclosure-skip-forward',
+      )!;
+      const speedSelect = mounted.target.querySelector<HTMLSelectElement>(
+        '#reader-enclosure-speed',
+      )!;
+
+      // Coarse-pointer touch target class is applied to all three controls.
+      expect(skipBackBtn.classList.contains('reader-enclosure-control')).toBe(
+        true,
+      );
+      expect(
+        skipForwardBtn.classList.contains('reader-enclosure-control'),
+      ).toBe(true);
+      expect(speedSelect.classList.contains('reader-enclosure-control')).toBe(
+        true,
+      );
+
+      // Before loadedmetadata, skip buttons are disabled and exit events preserve saved resume state.
+      expect(skipBackBtn.disabled).toBe(true);
+      expect(skipForwardBtn.disabled).toBe(true);
+
+      const audio1 = mounted.target.querySelector<HTMLAudioElement>(
+        '#reader-enclosure-player audio',
+      )!;
+      const media1 = bindMediaProps(audio1, 0, 1800);
+
+      skipBackBtn.click();
+      skipForwardBtn.click();
+      audio1.dispatchEvent(new Event('pause'));
+      audio1.dispatchEvent(new Event('seeked'));
+      window.dispatchEvent(new Event('pagehide'));
+      Object.defineProperty(document, 'visibilityState', {
+        configurable: true,
+        get: () => 'hidden',
+      });
+      document.dispatchEvent(new Event('visibilitychange'));
+      flushSync();
+
+      expect(media1.getTime()).toBe(0);
+      expect(readEnclosureResumePosition('art-pod-guard-1', localStorage)).toBe(
+        240,
+      );
+
+      // Saving the online article propagates all five enclosure_* fields into captureArticleSnapshot.
+      const saveBtn = mounted.target.querySelector<HTMLButtonElement>(
+        'button[aria-label="Save article"]',
+      )!;
+      mounted.dispatchPrimaryClick(saveBtn);
+      await mounted.flushUi();
+      expect(persistSnapshotSpy).toHaveBeenCalled();
+      const capturedSnapshot =
+        persistSnapshotSpy.mock.calls.at(-1)?.[0]?.snapshot;
+      expect(capturedSnapshot).toMatchObject({
+        id: 'art-pod-guard-1',
+        enclosure_url: 'https://cdn.example.com/episodes/guard-1.mp3',
+        enclosure_type: 'audio/mpeg',
+        enclosure_kind: 'audio',
+        enclosure_length: 14 * 1024 * 1024,
+        enclosure_duration_seconds: 1800,
+      });
+
+      // After loadedmetadata, skip controls enable and exit events flush throttled positions.
+      audio1.dispatchEvent(new Event('loadedmetadata'));
+      flushSync();
+      expect(skipBackBtn.disabled).toBe(false);
+      expect(skipForwardBtn.disabled).toBe(false);
+      expect(media1.getTime()).toBe(240);
+
+      // First timeupdate persists immediately; subsequent update within 5s is throttled until pagehide.
+      media1.setTime(260);
+      audio1.dispatchEvent(new Event('timeupdate'));
+      expect(readEnclosureResumePosition('art-pod-guard-1', localStorage)).toBe(
+        260,
+      );
+
+      media1.setTime(263);
+      audio1.dispatchEvent(new Event('timeupdate'));
+      expect(readEnclosureResumePosition('art-pod-guard-1', localStorage)).toBe(
+        260,
+      );
+
+      window.dispatchEvent(new Event('pagehide'));
+      expect(readEnclosureResumePosition('art-pod-guard-1', localStorage)).toBe(
+        263,
+      );
+
+      // visibilitychange(hidden) also flushes throttled progress.
+      media1.setTime(266);
+      audio1.dispatchEvent(new Event('timeupdate'));
+      expect(readEnclosureResumePosition('art-pod-guard-1', localStorage)).toBe(
+        263,
+      );
+
+      document.dispatchEvent(new Event('visibilitychange'));
+      expect(readEnclosureResumePosition('art-pod-guard-1', localStorage)).toBe(
+        266,
+      );
+
+      // Switching directly to another enclosure article flushes the outgoing article before resetting.
+      media1.setTime(272);
+      mounted.setPageData({
+        article: {
+          id: 'art-pod-guard-2',
+          feed_id: 'feed-1',
+          url: 'https://example.com/articles/art-pod-guard-2',
+          external_url: null,
+          comments_url: null,
+          title: 'Guard Episode 2',
+          author: 'Host',
+          categories: null,
+          summary: 'Episode 2 summary',
+          content: '<p>Episode 2 notes</p>',
+          body_origin: 'rss',
+          image_url: null,
+          enclosure_url: 'https://cdn.example.com/episodes/guard-2.mp3',
+          enclosure_type: 'audio/mpeg',
+          enclosure_kind: 'audio',
+          enclosure_length: 18 * 1024 * 1024,
+          enclosure_duration_seconds: 2400,
+          published_at: 1700000000000,
+          fetched_at: 1700000001000,
+          feed_title: 'Test Feed',
+          feed_url: 'https://example.com/feed.xml',
+          feed_site_url: 'https://example.com',
+          feed_category: 'Podcasts',
+          feed_open_mode: 'app',
+          read: false,
+          read_at: null,
+          saved: false,
+          hidden: false,
+          hide_reason: null,
+          explicitly_hidden: false,
+          rejected: false,
+          thumbs_up: false,
+          boosted: false,
+          thumbs_down: false,
+          ai_summary: null,
+        },
+        neighbors: { previous: null, next: null },
+        returnPath: '/',
+        effectiveMode: 'app',
+        archiveFailed: false,
+        markedReadOnOpen: false,
+        crawlStatus: 'idle',
+      });
+      await mounted.flushUi();
+
+      expect(readEnclosureResumePosition('art-pod-guard-1', localStorage)).toBe(
+        272,
+      );
+      // Incoming article starts with skip buttons disabled and its saved timestamp intact.
+      expect(skipBackBtn.disabled).toBe(true);
+      expect(skipForwardBtn.disabled).toBe(true);
+      expect(readEnclosureResumePosition('art-pod-guard-2', localStorage)).toBe(
+        515,
+      );
+
+      // Load metadata on article 2, advance within throttle window, and verify unmount flushes it.
+      const audio2 = mounted.target.querySelector<HTMLAudioElement>(
+        '#reader-enclosure-player audio',
+      )!;
+      const media2 = bindMediaProps(audio2, 0, 2400);
+      audio2.dispatchEvent(new Event('loadedmetadata'));
+      flushSync();
+      expect(media2.getTime()).toBe(515);
+
+      media2.setTime(530);
+      audio2.dispatchEvent(new Event('timeupdate'));
+      expect(readEnclosureResumePosition('art-pod-guard-2', localStorage)).toBe(
+        530,
+      );
+
+      media2.setTime(534);
+      await mounted.unmountPage();
+      expect(readEnclosureResumePosition('art-pod-guard-2', localStorage)).toBe(
+        534,
+      );
+
+      // Offline reader keeps skip controls disabled, but saves progress once metadata is ready.
+      const offlineMounted = await mountReaderPage({
+        articleOverrides: {
+          id: 'art-pod-offline',
+          enclosure_url: 'https://cdn.example.com/episodes/offline.mp3',
+          enclosure_type: 'audio/mpeg',
+          enclosure_kind: 'audio',
+          enclosure_length: 8 * 1024 * 1024,
+          enclosure_duration_seconds: 900,
+        },
+        pageDataOverrides: {
+          offlineFallback: true,
+        },
+        content: '<p>Offline episode notes</p>',
+      });
+      writeEnclosureResumePosition('art-pod-offline', 333, 900, localStorage);
+
+      const offlineBackBtn =
+        offlineMounted.target.querySelector<HTMLButtonElement>(
+          '#reader-enclosure-skip-back',
+        )!;
+      const offlineForwardBtn =
+        offlineMounted.target.querySelector<HTMLButtonElement>(
+          '#reader-enclosure-skip-forward',
+        )!;
+      const offlineAudio =
+        offlineMounted.target.querySelector<HTMLAudioElement>(
+          '#reader-enclosure-player audio',
+        )!;
+      const offlineMedia = bindMediaProps(offlineAudio, 0, 900);
+
+      expect(offlineBackBtn.disabled).toBe(true);
+      expect(offlineForwardBtn.disabled).toBe(true);
+
+      offlineMedia.setTime(12);
+      offlineAudio.dispatchEvent(new Event('pause'));
+      expect(readEnclosureResumePosition('art-pod-offline', localStorage)).toBe(
+        333,
+      );
+
+      offlineAudio.dispatchEvent(new Event('loadedmetadata'));
+      flushSync();
+      expect(offlineBackBtn.disabled).toBe(true);
+      expect(offlineForwardBtn.disabled).toBe(true);
+
+      offlineBackBtn.click();
+      offlineForwardBtn.click();
+      expect(offlineMedia.getTime()).toBe(333);
+      offlineMedia.setTime(350);
+      offlineAudio.dispatchEvent(new Event('pause'));
+      expect(readEnclosureResumePosition('art-pod-offline', localStorage)).toBe(
+        350,
+      );
+
+      offlineMedia.setTime(360);
+      await offlineMounted.unmountPage();
+      expect(readEnclosureResumePosition('art-pod-offline', localStorage)).toBe(
+        360,
+      );
+    } finally {
+      persistSnapshotSpy.mockRestore();
+      if (originalVisibilityDescriptor) {
+        Object.defineProperty(
+          document,
+          'visibilityState',
+          originalVisibilityDescriptor,
+        );
+      } else {
+        delete (document as { visibilityState?: unknown }).visibilityState;
+      }
+      localStorage.removeItem(ENCLOSURE_RESUME_STORAGE_KEY);
+    }
+  });
+
+  it('remounts the enclosure player when the next article shares its URL', async () => {
+    const enclosure = {
+      enclosure_url: 'https://cdn.example.com/episodes/shared.mp3',
+      enclosure_type: 'audio/mpeg',
+      enclosure_kind: 'audio',
+    };
+    const mounted = await mountReaderPage({
+      articleOverrides: { id: 'art-shared-1', ...enclosure },
+    });
+    const player = () =>
+      mounted.target.querySelector<HTMLAudioElement>(
+        '#reader-enclosure-player audio',
+      )!;
+    const skipBack = () =>
+      mounted.target.querySelector<HTMLButtonElement>(
+        '#reader-enclosure-skip-back',
+      )!;
+    const first = player();
+    first.dispatchEvent(new Event('loadedmetadata'));
+    flushSync();
+    expect(skipBack().disabled).toBe(false);
+
+    mounted.setPageData({
+      article: {
+        id: 'art-shared-2',
+        url: 'https://example.com/posts/art-shared-2',
+        title: 'Second article',
+        content: '<p>Same episode.</p>',
+        ...enclosure,
+      },
+      neighbors: { previous: null, next: null },
+    });
+    await mounted.flushUi();
+
+    expect(player()).not.toBe(first);
+    player().dispatchEvent(new Event('loadedmetadata'));
+    flushSync();
+    expect(skipBack().disabled).toBe(false);
+  });
+
   it('wraps non-empty reader code blocks with data-tts-ignore language headers and copy controls across body and summary, handles clipboard errors, and cleans up on re-render', async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     const mounted = await mountReaderPage({
@@ -5794,5 +6155,38 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     ).filter((btn) => btn.textContent?.includes('Find feed for'));
     expect(subscribedButtons).toHaveLength(0);
     await subscribedMounted.unmountPage();
+  });
+
+  it('routes standalone saved page badge and F shortcut to /saved and hides feed selector links', async () => {
+    const mounted = await mountReaderPage({
+      articleOverrides: {
+        feed_id: 'saved-pages-virtual-id',
+        feed_title: 'Saved Pages',
+        feed_url: 'internal://saved-pages',
+        saved: true,
+        url: 'https://example.com/standalone-article',
+      },
+    });
+
+    const badgeLink = mounted.target.querySelector<HTMLAnchorElement>(
+      'a[title="Open Saved Pages (F)"]',
+    );
+    expect(badgeLink).toBeTruthy();
+    expect(badgeLink?.getAttribute('href')).toBe('/saved');
+
+    // Feed CSS selector settings links should not point to /feeds/[id]
+    const selectorLinks = Array.from(
+      mounted.target.querySelectorAll<HTMLAnchorElement>('a[href*="/feeds/"]'),
+    );
+    expect(selectorLinks).toHaveLength(0);
+
+    // Pressing F navigates to /saved instead of /feeds/[id]
+    expect(mounted.triggerShortcut('F').handled).toBe(true);
+    await mounted.flushUi();
+    expect(globalThis.__readerPageTestMocks?.goto).toHaveBeenCalledWith(
+      '/saved',
+    );
+
+    await mounted.unmountPage();
   });
 });

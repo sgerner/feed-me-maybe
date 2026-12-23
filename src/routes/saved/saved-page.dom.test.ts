@@ -135,10 +135,16 @@ vi.mock('#lib/offline/db', async (importOriginal) => {
 });
 
 import {
+  clearSessionExpired,
+  isSessionExpired,
+  subscribeSessionAuth,
+} from '#lib/client/session-auth.ts';
+import {
   activateOfflineUser,
   cacheArticles,
   clearOnlineSaves,
   enqueueOfflineMutation,
+  getCachedArticles,
   OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
   SAVED_FEED_TOKEN_CALLOUT_DISMISSED_STORAGE_KEY,
 } from '#lib/offline/index.ts';
@@ -680,6 +686,7 @@ describe('/saved +page.svelte feed token notice focus handoff', () => {
   beforeEach(() => {
     memory.reset();
     clearOnlineSaves();
+    clearSessionExpired();
     env = setupDomTestEnv();
     Object.defineProperty(env.window, 'location', {
       value: new URL('http://localhost/saved'),
@@ -707,6 +714,7 @@ describe('/saved +page.svelte feed token notice focus handoff', () => {
       await unmount(mounted);
       mounted = null;
     }
+    clearSessionExpired();
     env.cleanup();
     vi.unstubAllGlobals();
     vi.clearAllMocks();
@@ -1045,6 +1053,220 @@ describe('/saved +page.svelte feed token notice focus handoff', () => {
     } finally {
       releaseAnchorRead();
       memory.getMetaValue = originalGetMetaValue;
+    }
+  });
+
+  it('updates cached saved_at and keeps a re-saved article at the top of offline Saved even when refreshAll fails', async () => {
+    await activateOfflineUser('reader');
+    const olderSaved = makeSavedArticle('saved-older-1', {
+      title: 'Older Saved Essay',
+      url: 'https://example.com/older-essay',
+      saved_at: 1_710_000_001_000,
+      published_at: 1_710_000_001_000,
+      body_origin: 'full',
+      feed_hide_globally: 0,
+      reading_time_minutes: 5,
+    });
+    const newerSaved = makeSavedArticle('saved-newer-1', {
+      title: 'Newer Saved Essay',
+      url: 'https://example.com/newer-essay',
+      saved_at: 1_710_000_010_000,
+      published_at: 1_710_000_010_000,
+    });
+    await cacheArticles('reader', [olderSaved, newerSaved]);
+
+    const beforeOrder = await getCachedArticles('reader', { savedOnly: true });
+    expect(beforeOrder.map((article) => article.id)).toEqual([
+      'saved-newer-1',
+      'saved-older-1',
+    ]);
+
+    const originalGetMetaValue = memory.getMetaValue;
+    let releaseAnchorRead!: () => void;
+    const anchorGate = new Promise<void>((resolve) => {
+      releaseAnchorRead = resolve;
+    });
+    let gatedOnce = false;
+    memory.getMetaValue = async (key: string) => {
+      if (!gatedOnce && key.startsWith('server-state-anchor:')) {
+        gatedOnce = true;
+        await anchorGate;
+      }
+      return originalGetMetaValue(key);
+    };
+
+    try {
+      mounted = mount(SavedPage, {
+        target: mainEl,
+        props: {
+          data: {
+            articles: [newerSaved, olderSaved],
+            page: 1,
+            totalPages: 1,
+            totalArticles: 2,
+            initialHasMore: false,
+            nextCursor: null,
+            snapshotAt: 1_710_000_020_000,
+            snapshotRevision: 1,
+            serverStateAt: 1_710_000_020_000,
+            offlineFallback: false,
+          },
+        },
+      });
+      flushSync();
+
+      const form = env.container.querySelector(
+        '[data-save-url-form]',
+      ) as HTMLFormElement;
+      const input = env.container.querySelector(
+        '[data-save-url-input]',
+      ) as HTMLInputElement;
+
+      const promotedSavedAt = 1_710_000_099_000;
+      csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            article: {
+              ...olderSaved,
+              saved_at: promotedSavedAt,
+            },
+            alreadyExisted: true,
+            serverRevision: 2,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+      navMocks.refreshAll.mockRejectedValueOnce(new Error('offline'));
+
+      input.value = olderSaved.url;
+      input.dispatchEvent(new env.window.Event('input', { bubbles: true }));
+      flushSync();
+      form.dispatchEvent(
+        new env.window.Event('submit', { bubbles: true, cancelable: true }),
+      );
+      flushSync();
+
+      await vi.waitFor(() => {
+        const feedback = env.container.querySelector(
+          '[data-save-url-feedback="duplicate"]',
+        );
+        expect(feedback?.textContent).toContain('moved to the top of Saved');
+      });
+      releaseAnchorRead();
+      await vi.waitFor(() => {
+        expect(navMocks.refreshAll).toHaveBeenCalledTimes(1);
+      });
+      await flushMicrotasks(12);
+
+      const afterOrder = await getCachedArticles('reader', { savedOnly: true });
+      expect(afterOrder.map((article) => article.id)).toEqual([
+        'saved-older-1',
+        'saved-newer-1',
+      ]);
+      expect(afterOrder[0]?.saved_at).toBe(promotedSavedAt);
+      expect(afterOrder[0]?.body_origin).toBe('full');
+      expect(afterOrder[0]?.reading_time_minutes).toBe(5);
+    } finally {
+      releaseAnchorRead();
+      memory.getMetaValue = originalGetMetaValue;
+    }
+  });
+
+  it('triggers markSessionExpired with an actionable message on HTTP 401 and clears expiry on a subsequent 2xx save', async () => {
+    const authTransitions: boolean[] = [];
+    const unsubscribe = subscribeSessionAuth((expired) => {
+      authTransitions.push(expired);
+    });
+
+    try {
+      mounted = mount(SavedPage, {
+        target: mainEl,
+        props: {
+          data: {
+            articles: [],
+            page: 1,
+            totalPages: 1,
+            totalArticles: 0,
+            initialHasMore: false,
+            nextCursor: null,
+            snapshotAt: 1_727_000_030_000,
+            snapshotRevision: 1,
+            serverStateAt: 1_727_000_030_000,
+            offlineFallback: false,
+          },
+        },
+      });
+      flushSync();
+
+      const form = env.container.querySelector(
+        '[data-save-url-form]',
+      ) as HTMLFormElement;
+      const input = env.container.querySelector(
+        '[data-save-url-input]',
+      ) as HTMLInputElement;
+
+      csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: 'Unauthorized' }), {
+          status: 401,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+
+      input.value = 'https://example.com/needs-auth';
+      input.dispatchEvent(new env.window.Event('input', { bubbles: true }));
+      flushSync();
+      form.dispatchEvent(
+        new env.window.Event('submit', { bubbles: true, cancelable: true }),
+      );
+      flushSync();
+
+      await vi.waitFor(() => {
+        const feedback = env.container.querySelector(
+          '[data-save-url-feedback="error"]',
+        );
+        expect(feedback?.getAttribute('role')).toBe('alert');
+        expect(feedback?.textContent).toMatch(/session expired/i);
+        expect(feedback?.textContent).toMatch(/sign in/i);
+        expect(feedback?.textContent?.trim()).not.toBe('Unauthorized');
+      });
+      expect(isSessionExpired()).toBe(true);
+      expect(authTransitions).toEqual([true]);
+      expect(input.value).toBe('https://example.com/needs-auth');
+      expect(navMocks.refreshAll).not.toHaveBeenCalled();
+
+      const recoveredArticle = makeSavedArticle('saved-after-reauth', {
+        title: 'Recovered Article',
+        url: 'https://example.com/needs-auth',
+        saved_at: 1_727_000_120_000,
+        body_origin: 'crawled',
+        feed_hide_globally: 1,
+        reading_time_minutes: 3,
+      });
+      csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            article: recoveredArticle,
+            alreadyExisted: false,
+            serverRevision: 2,
+          }),
+          { status: 201, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+
+      form.dispatchEvent(
+        new env.window.Event('submit', { bubbles: true, cancelable: true }),
+      );
+      flushSync();
+
+      await vi.waitFor(() => {
+        expect(
+          env.container.querySelector('[data-save-url-feedback="success"]'),
+        ).toBeTruthy();
+      });
+      expect(isSessionExpired()).toBe(false);
+      expect(authTransitions).toEqual([true, false]);
+    } finally {
+      unsubscribe();
     }
   });
 });

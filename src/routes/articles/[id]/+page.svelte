@@ -893,11 +893,18 @@
       ? effectiveArchiveTitle
       : article.title,
   );
+  const isStandaloneSavedPage = $derived(
+    article.feed_url === 'internal://saved-pages',
+  );
   const parentFeedHref = $derived(
-    article.feed_id ? `/feeds/${encodeURIComponent(article.feed_id)}` : null,
+    isStandaloneSavedPage
+      ? '/saved'
+      : article.feed_id
+        ? `/feeds/${encodeURIComponent(article.feed_id)}`
+        : null,
   );
   const parentFeedSelectorSettingsHref = $derived(
-    article.feed_id
+    !isStandaloneSavedPage && article.feed_id
       ? `/feeds/${encodeURIComponent(article.feed_id)}?settings=1#feed-css-selector-help`
       : null,
   );
@@ -971,6 +978,15 @@
   let enclosureResumeRestoredKey = $state<string | null>(null);
   let lastEnclosureKey: string | null = null;
   let lastEnclosureResumeSavedAt = 0;
+  const activeEnclosureKey = $derived(
+    article.id && resolvedEnclosure?.url
+      ? `${article.id}:${resolvedEnclosure.url}`
+      : null,
+  );
+  const isEnclosureMetadataReady = $derived(
+    activeEnclosureKey !== null &&
+      enclosureResumeRestoredKey === activeEnclosureKey,
+  );
   const enclosureDurationSeconds = $derived(
     parseEnclosureDuration(article.enclosure_duration_seconds) ??
       enclosureLoadedDurationSeconds,
@@ -987,17 +1003,35 @@
   );
 
   $effect(() => {
+    const currentArticleId = article.id;
     const currentUrl = resolvedEnclosure?.url ?? null;
+    const currentMedia = enclosureMediaEl;
+    const currentFeedDuration = parseEnclosureDuration(
+      article.enclosure_duration_seconds,
+    );
     if (enclosurePlaybackErrorUrl && enclosurePlaybackErrorUrl !== currentUrl) {
       enclosurePlaybackErrorUrl = null;
     }
-    const nextKey = currentUrl ? `${article.id}:${currentUrl}` : null;
+    const nextKey =
+      currentArticleId && currentUrl
+        ? `${currentArticleId}:${currentUrl}`
+        : null;
     if (nextKey !== lastEnclosureKey) {
       lastEnclosureKey = nextKey;
       enclosureLoadedDurationSeconds = null;
       enclosureResumeRestoredKey = null;
       lastEnclosureResumeSavedAt = 0;
     }
+    return () => {
+      if (currentMedia && currentArticleId && nextKey) {
+        flushEnclosureResume(currentMedia, {
+          articleId: currentArticleId,
+          enclosureKey: nextKey,
+          durationSeconds:
+            currentFeedDuration ?? enclosureLoadedDurationSeconds,
+        });
+      }
+    };
   });
 
   function applyEnclosurePlaybackRate(rate: EnclosurePlaybackRate) {
@@ -1007,16 +1041,32 @@
     }
   }
 
-  function persistEnclosureResume(media: HTMLMediaElement, force = false) {
-    if (!article.id || !resolvedEnclosure) return;
+  function persistEnclosureResume(
+    media: HTMLMediaElement,
+    force = false,
+    options?: {
+      articleId?: string;
+      enclosureKey?: string | null;
+      durationSeconds?: number | null;
+    },
+  ) {
+    const targetArticleId = options?.articleId ?? article.id;
+    const targetKey = options?.enclosureKey ?? activeEnclosureKey;
+    if (
+      !targetArticleId ||
+      !targetKey ||
+      enclosureResumeRestoredKey !== targetKey
+    ) {
+      return;
+    }
     const current = media.currentTime;
     if (!Number.isFinite(current)) return;
     const duration =
       Number.isFinite(media.duration) && media.duration > 0
         ? media.duration
-        : enclosureDurationSeconds;
+        : (options?.durationSeconds ?? enclosureDurationSeconds);
     if (isNearEnclosureCompletion(current, duration)) {
-      clearEnclosureResumePosition(article.id);
+      clearEnclosureResumePosition(targetArticleId);
       lastEnclosureResumeSavedAt = Date.now();
       return;
     }
@@ -1028,10 +1078,31 @@
       return;
     }
     lastEnclosureResumeSavedAt = now;
-    writeEnclosureResumePosition(article.id, current, duration, undefined, now);
+    writeEnclosureResumePosition(
+      targetArticleId,
+      current,
+      duration,
+      undefined,
+      now,
+    );
+  }
+
+  function flushEnclosureResume(
+    media: HTMLMediaElement | null = enclosureMediaEl,
+    options?: {
+      articleId?: string;
+      enclosureKey?: string | null;
+      durationSeconds?: number | null;
+    },
+  ) {
+    if (!media) return;
+    const targetKey = options?.enclosureKey ?? activeEnclosureKey;
+    if (!targetKey || enclosureResumeRestoredKey !== targetKey) return;
+    persistEnclosureResume(media, true, options);
   }
 
   function seekEnclosureBy(deltaSeconds: number) {
+    if (isOfflineReader || !isEnclosureMetadataReady) return;
     const media = enclosureMediaEl;
     if (!media) return;
     const current = Number.isFinite(media.currentTime) ? media.currentTime : 0;
@@ -2367,6 +2438,8 @@
       anchorReturn = null;
       footnotePopover = null;
       footnotePopoverStyle = '';
+      // Untracked: selecting text must not re-run this article sync.
+      untrack(() => closeSelectionPopover({ clearSelection: true }));
       clearProgrammaticScroll();
       clearOutlineHeadingLock();
       readerMoreOpen = false;
@@ -2636,6 +2709,11 @@
         : (article.body_origin ?? null),
       reading_time_minutes: effectiveReadingTimeMinutes,
       image_url: heroImageUrl,
+      enclosure_url: article.enclosure_url ?? null,
+      enclosure_type: article.enclosure_type ?? null,
+      enclosure_kind: article.enclosure_kind ?? null,
+      enclosure_length: article.enclosure_length ?? null,
+      enclosure_duration_seconds: article.enclosure_duration_seconds ?? null,
       language: article.language ?? null,
       published_at: article.published_at,
       fetched_at: article.fetched_at,
@@ -3156,12 +3234,14 @@
       scrollCoalescer.cancel();
       readingProgressCache.flush();
       flushReadingCheckpoint({ keepalive: true });
+      flushEnclosureResume();
     };
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'hidden') {
         scrollCoalescer.cancel();
         readingProgressCache.flush();
         flushReadingCheckpoint({ keepalive: true });
+        flushEnclosureResume();
       }
     };
 
@@ -3227,7 +3307,7 @@
         if (lightboxOpen) return false;
         if (selectionPopover) {
           event.preventDefault();
-          closeSelectionPopover({ clearSelection: true });
+          closeSelectionPopover({ clearSelection: true, restoreFocus: true });
           return true;
         }
         if (footnotePopover) {
@@ -3300,6 +3380,7 @@
       scrollCoalescer.cancel();
       readingProgressCache.flush();
       flushReadingCheckpoint({ keepalive: true });
+      flushEnclosureResume();
       cachedHeadingElements = [];
       mainScrollEl = null;
       clearProgrammaticScroll();
@@ -5277,6 +5358,7 @@
   });
 
   type SelectionPopoverState = {
+    articleId: string;
     text: string;
     anchorRect: FootnotePopoverRectLike;
     startNode: Node;
@@ -5313,17 +5395,40 @@
       }
     }
     const popoverRect = selectionPopoverEl?.getBoundingClientRect();
-    const actionBar =
-      typeof document !== 'undefined'
-        ? document.querySelector<HTMLElement>('.reader-action-bar')
-        : null;
-    const actionBarRect = actionBar?.getBoundingClientRect();
     const viewportWidth = window.innerWidth || 1024;
     const viewportHeight = window.innerHeight || 768;
-    const bottomClearance =
-      actionBarRect && actionBarRect.height > 0
-        ? Math.max(84, Math.ceil(viewportHeight - actionBarRect.top + 12))
-        : 84;
+    let bottomClearance = 84;
+    if (typeof document !== 'undefined') {
+      const clearanceSelectors = [
+        '.reader-action-bar',
+        '.mobile-status-strip',
+        '[data-reader-return-pill]',
+      ];
+      for (const selector of clearanceSelectors) {
+        const el = document.querySelector<HTMLElement>(selector);
+        if (!el) continue;
+        const style =
+          typeof window.getComputedStyle === 'function'
+            ? window.getComputedStyle(el)
+            : null;
+        if (style?.display === 'none' || style?.visibility === 'hidden') {
+          continue;
+        }
+        const rect = el.getBoundingClientRect();
+        if (
+          rect.height <= 0 ||
+          rect.width <= 0 ||
+          rect.bottom <= 0 ||
+          rect.top >= viewportHeight
+        ) {
+          continue;
+        }
+        bottomClearance = Math.max(
+          bottomClearance,
+          Math.ceil(viewportHeight - rect.top + 12),
+        );
+      }
+    }
     const pos = computeFootnotePopoverPosition({
       anchorRect,
       popoverWidth: popoverRect?.width || 260,
@@ -5345,8 +5450,11 @@
   }
 
   function closeSelectionPopover(
-    options: { clearSelection?: boolean } = {},
+    options: { clearSelection?: boolean; restoreFocus?: boolean } = {},
   ): void {
+    const focusWasInside =
+      typeof document !== 'undefined' &&
+      Boolean(selectionPopoverEl?.contains(document.activeElement));
     if (selectionPopover) {
       selectionPopover = null;
       selectionPopoverStyle = '';
@@ -5363,11 +5471,35 @@
         // Ignore selection clearing errors in restricted DOM environments.
       }
     }
+    if (options.restoreFocus && focusWasInside) {
+      shortcutShell?.focusMainContent();
+    }
+  }
+
+  function handleSelectionPopoverFocusOut(event: FocusEvent): void {
+    if (!selectionPopover || !selectionPopoverEl) return;
+    const nextFocus = resolveClickTargetElement(event.relatedTarget);
+    if (nextFocus && selectionPopoverEl.contains(nextFocus)) {
+      return;
+    }
+    if (
+      articleContentEl &&
+      typeof window !== 'undefined' &&
+      typeof window.getSelection === 'function' &&
+      resolveReaderSelection(window.getSelection(), articleContentEl)
+    ) {
+      return;
+    }
+    closeSelectionPopover();
   }
 
   async function copySelectedQuote(): Promise<void> {
     const current = selectionPopover;
     if (!current) return;
+    if (current.articleId !== article.id) {
+      closeSelectionPopover({ clearSelection: true, restoreFocus: true });
+      return;
+    }
     const markdown = formatReaderQuoteMarkdown({
       text: current.text,
       title: displayArticleTitle,
@@ -5375,13 +5507,13 @@
       url: primaryExternalHref,
     });
     if (!markdown) {
-      closeSelectionPopover();
+      closeSelectionPopover({ restoreFocus: true });
       return;
     }
     const copied = await copyReaderCodeText(markdown);
     if (copied) {
       addToast('Quote copied to clipboard', 'success');
-      closeSelectionPopover({ clearSelection: true });
+      closeSelectionPopover({ clearSelection: true, restoreFocus: true });
     } else {
       addToast('Unable to copy quote', 'error');
     }
@@ -5390,9 +5522,13 @@
   function listenFromSelectedPassage(): void {
     const current = selectionPopover;
     if (!current || !isReaderMode || !articleContentEl) return;
+    if (current.articleId !== article.id) {
+      closeSelectionPopover({ clearSelection: true, restoreFocus: true });
+      return;
+    }
     if (!isSpeechSynthesisSupported()) {
       addToast('Text-to-speech is not available in this browser', 'info');
-      closeSelectionPopover();
+      closeSelectionPopover({ restoreFocus: true });
       return;
     }
 
@@ -5405,7 +5541,7 @@
     });
     if (blocks.length === 0 || blockIndex < 0) {
       addToast('There is no readable text for this selection', 'info');
-      closeSelectionPopover();
+      closeSelectionPopover({ restoreFocus: true });
       return;
     }
 
@@ -5413,16 +5549,25 @@
     speechBlocks = blocks;
     speechCompletedNaturally = false;
     speechCompletedScrollTop = null;
-    closeSelectionPopover({ clearSelection: true });
+    closeSelectionPopover({ clearSelection: true, restoreFocus: true });
     speakBlockAt(blockIndex, { forceScroll: false });
   }
 
   $effect(() => {
     const activeArticleId = article.id;
     const hasContent = Boolean(activeBodyContent || article.summary);
-    void activeArticleId;
-    if (!isReaderMode || lightboxOpen || !hasContent) {
-      closeSelectionPopover();
+    const hasStaleArticle =
+      selectionPopover !== null &&
+      selectionPopover.articleId !== activeArticleId;
+    if (
+      !isReaderMode ||
+      lightboxOpen ||
+      readerMoreOpen ||
+      Boolean(footnotePopover) ||
+      !hasContent ||
+      hasStaleArticle
+    ) {
+      closeSelectionPopover({ clearSelection: hasStaleArticle });
     }
   });
 
@@ -5432,6 +5577,8 @@
     if (
       !isReaderMode ||
       lightboxOpen ||
+      readerMoreOpen ||
+      Boolean(footnotePopover) ||
       !panel ||
       !hasContent ||
       typeof document === 'undefined' ||
@@ -5445,8 +5592,18 @@
         closeSelectionPopover();
         return;
       }
-      const resolved = resolveReaderSelection(window.getSelection(), panel);
+      const selection = window.getSelection();
+      const resolved = resolveReaderSelection(selection, panel);
       if (!resolved) {
+        const isCollapsedOrEmpty =
+          !selection || selection.isCollapsed || selection.rangeCount === 0;
+        if (
+          selectionPopover &&
+          isCollapsedOrEmpty &&
+          selectionPopoverEl?.contains(document.activeElement)
+        ) {
+          return;
+        }
         closeSelectionPopover();
         return;
       }
@@ -5466,6 +5623,7 @@
       const main = getMainScrollContainer();
       const previous = selectionPopover;
       selectionPopover = {
+        articleId: article.id,
         text: resolved.text,
         anchorRect: resolved.anchorRect,
         startNode: resolved.startNode,
@@ -5530,9 +5688,37 @@
     };
 
     const onDocumentKeydown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      if (event.defaultPrevented) return;
+      if (
+        event.key === 'Tab' &&
+        !event.shiftKey &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.altKey
+      ) {
+        // Only pull focus in from the reading area, never from other controls or modals.
+        const active = document.activeElement;
+        if (
+          selectionPopoverEl &&
+          (!active ||
+            active === document.body ||
+            active === getMainScrollContainer() ||
+            articleContentEl?.contains(active))
+        ) {
+          const firstButton =
+            selectionPopoverEl.querySelector<HTMLButtonElement>(
+              'button:not(:disabled)',
+            );
+          if (firstButton) {
+            event.preventDefault();
+            firstButton.focus({ preventScroll: true });
+          }
+        }
+        return;
+      }
+      if (event.key !== 'Escape') return;
       event.preventDefault();
-      closeSelectionPopover({ clearSelection: true });
+      closeSelectionPopover({ clearSelection: true, restoreFocus: true });
     };
 
     const onWindowResize = () => {
@@ -8703,7 +8889,7 @@
               </p>
             {/if}
 
-            {#key resolvedEnclosure.url}
+            {#key activeEnclosureKey}
               {#if resolvedEnclosure.kind === 'video'}
                 <!-- svelte-ignore a11y_media_has_caption -->
                 <video
@@ -8771,7 +8957,8 @@
                 <button
                   id="reader-enclosure-skip-back"
                   type="button"
-                  class="inline-flex min-h-8 items-center rounded-lg border px-2.5 py-1 text-xs font-medium tabular-nums transition-colors hover:bg-white/[0.06] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary-400"
+                  disabled={isOfflineReader || !isEnclosureMetadataReady}
+                  class="reader-enclosure-control inline-flex min-h-8 items-center justify-center rounded-lg border px-2.5 py-1 text-xs font-medium tabular-nums transition-colors hover:bg-white/[0.06] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary-400 disabled:cursor-not-allowed disabled:opacity-45"
                   style="border-color: color-mix(in oklch, var(--color-surface-100) 14%, transparent); color: var(--color-surface-100);"
                   aria-label="Skip back 15 seconds"
                   onclick={() => seekEnclosureBy(-15)}
@@ -8781,7 +8968,8 @@
                 <button
                   id="reader-enclosure-skip-forward"
                   type="button"
-                  class="inline-flex min-h-8 items-center rounded-lg border px-2.5 py-1 text-xs font-medium tabular-nums transition-colors hover:bg-white/[0.06] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary-400"
+                  disabled={isOfflineReader || !isEnclosureMetadataReady}
+                  class="reader-enclosure-control inline-flex min-h-8 items-center justify-center rounded-lg border px-2.5 py-1 text-xs font-medium tabular-nums transition-colors hover:bg-white/[0.06] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary-400 disabled:cursor-not-allowed disabled:opacity-45"
                   style="border-color: color-mix(in oklch, var(--color-surface-100) 14%, transparent); color: var(--color-surface-100);"
                   aria-label="Skip forward 30 seconds"
                   onclick={() => seekEnclosureBy(30)}
@@ -8810,7 +8998,7 @@
                       applyEnclosurePlaybackRate(matched);
                     }
                   }}
-                  class="min-h-8 rounded-lg border bg-surface-900/90 px-2 py-1 text-xs font-medium tabular-nums text-surface-100 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary-400"
+                  class="reader-enclosure-control min-h-8 rounded-lg border bg-surface-900/90 px-2 py-1 text-xs font-medium tabular-nums text-surface-100 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary-400"
                   style="border-color: color-mix(in oklch, var(--color-surface-100) 14%, transparent);"
                 >
                   {#each ENCLOSURE_PLAYBACK_RATES as rate (rate)}
@@ -9199,7 +9387,7 @@
     </div>
   {/if}
 
-  {#if isReaderMode && selectionPopover && !lightboxOpen}
+  {#if isReaderMode && selectionPopover && !lightboxOpen && !readerMoreOpen && !footnotePopover}
     <div
       bind:this={selectionPopoverEl}
       class="reader-selection-popover"
@@ -9211,6 +9399,7 @@
       role="toolbar"
       aria-label="Selection actions"
       style={selectionPopoverStyle}
+      onfocusout={handleSelectionPopoverFocusOut}
       in:fly={{
         y: selectionPopoverPlacement === 'above' ? 6 : -6,
         duration: 140,
