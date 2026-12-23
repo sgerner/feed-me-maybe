@@ -647,3 +647,62 @@ export function applyFeedFilterRulesToArticles(
 
   return hiddenIds;
 }
+
+/**
+ * Evaluate a single inline `author:` or `tag:` block rule against candidate
+ * articles in a feed without running unrelated per-feed or global filter rules.
+ *
+ * Returns the set of article IDs hidden by the target mute rule.
+ */
+export function applyFeedMuteRuleToArticles(
+  db: Database.Database,
+  feedId: string,
+  field: MuteRuleField,
+  value: string,
+  articles: readonly FilterRuleArticleInput[],
+  options: { now?: number } = {},
+): Set<string> {
+  const hiddenIds = new Set<string>();
+  if (!feedId || articles.length === 0) return hiddenIds;
+
+  const rule = buildMuteFilterRule(field, value);
+  if (!rule) return hiddenIds;
+
+  const parsedBlockRules = parseFilterRules(rule);
+  if (parsedBlockRules.length === 0) return hiddenIds;
+
+  const now = options.now ?? Date.now();
+  const hideArticleStmt = db.prepare(
+    'UPDATE articles SET hidden = 1, hidden_at = ?, state_version = state_version + 1, updated_at = ? WHERE id = ? AND hidden = 0',
+  );
+  const insertInteractionStmt = db.prepare(
+    'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+  );
+  const deleteRankingQueueStmt = db.prepare(
+    'DELETE FROM ranking_refresh_queue WHERE article_id = ?',
+  );
+
+  for (const article of articles) {
+    const decision = evaluateFeedFilterRules(article, {
+      blockRules: parsedBlockRules,
+      keepRules: [],
+    });
+    if (!decision.hide) continue;
+    if (isArticleExemptFromAutoHide(article.id, db)) continue;
+
+    const updated = hideArticleStmt.run(now, now, article.id);
+    if (updated.changes > 0) {
+      insertInteractionStmt.run(
+        crypto.randomUUID(),
+        article.id,
+        'hide',
+        now,
+        serializeFilterRuleHideMetadata('block', decision.matchedRule, 'feed'),
+      );
+      deleteRankingQueueStmt.run(article.id);
+      hiddenIds.add(article.id);
+    }
+  }
+
+  return hiddenIds;
+}

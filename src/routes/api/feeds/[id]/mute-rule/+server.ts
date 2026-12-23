@@ -1,9 +1,11 @@
 import type { RequestHandler } from './$types';
+import type Database from 'better-sqlite3';
+import { applyArticleState } from '#lib/server/article-state.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import { getFeedExists } from '#lib/server/feed-management.ts';
 import {
   appendFeedMuteRule,
-  applyFeedFilterRulesToArticles,
+  applyFeedMuteRuleToArticles,
   removeFeedMuteRule,
   sanitizeMuteRuleValue,
   type FilterRuleArticleInput,
@@ -31,6 +33,95 @@ function parseHiddenArticleIds(value: unknown): string[] | null {
     ids.push(trimmed);
   }
   return ids;
+}
+
+function isMatchingFilterRuleHideMetadata(
+  rawMetadata: string | null,
+  expectedRuleLower: string,
+): boolean {
+  if (!rawMetadata) return false;
+  try {
+    const parsed = JSON.parse(rawMetadata) as Record<string, unknown>;
+    return (
+      parsed.auto === true &&
+      parsed.reason === 'filter_rule' &&
+      parsed.rule_type === 'block' &&
+      parsed.rule_scope === 'feed' &&
+      typeof parsed.matched_rule === 'string' &&
+      parsed.matched_rule.trim().toLowerCase() === expectedRuleLower
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Only restore articles whose current hidden state is still attributable to
+ * this feed's matching filter-rule auto-hide, so a stale Undo cannot overwrite
+ * a later manual hide, reject, hide-on-open, or different filter-rule hide.
+ */
+function findRestorableMuteRuleArticleIds(
+  db: Database.Database,
+  feedId: string,
+  rule: string,
+  hiddenArticleIds: readonly string[],
+): string[] {
+  if (hiddenArticleIds.length === 0) return [];
+
+  const expectedRuleLower = rule.trim().toLowerCase();
+  const latestHideDomainStmt = db.prepare(
+    `SELECT interaction_type, timestamp, metadata
+     FROM user_interactions
+     WHERE article_id = ?
+       AND interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'thumbs_down', 'boost')
+       AND COALESCE(json_extract(
+         CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
+         '$.undone_at'
+       ), 0) = 0
+     ORDER BY timestamp DESC, rowid DESC
+     LIMIT 1`,
+  );
+
+  const restoreIds: string[] = [];
+  for (
+    let offset = 0;
+    offset < hiddenArticleIds.length;
+    offset += SQLITE_IN_CHUNK_SIZE
+  ) {
+    const chunk = hiddenArticleIds.slice(offset, offset + SQLITE_IN_CHUNK_SIZE);
+    const placeholders = chunk.map(() => '?').join(', ');
+    const candidates = db
+      .prepare(
+        `SELECT id, hidden_at
+         FROM articles
+         WHERE feed_id = ?
+           AND hidden = 1
+           AND rejected = 0
+           AND thumbs_down = 0
+           AND id IN (${placeholders})`,
+      )
+      .all(feedId, ...chunk) as Array<{ id: string; hidden_at: number | null }>;
+
+    for (const candidate of candidates) {
+      const latest = latestHideDomainStmt.get(candidate.id) as
+        | {
+            interaction_type: string;
+            timestamp: number;
+            metadata: string | null;
+          }
+        | undefined;
+      if (!latest || latest.interaction_type !== 'hide') continue;
+      if (candidate.hidden_at !== latest.timestamp) continue;
+      if (
+        !isMatchingFilterRuleHideMetadata(latest.metadata, expectedRuleLower)
+      ) {
+        continue;
+      }
+      restoreIds.push(candidate.id);
+    }
+  }
+
+  return restoreIds;
 }
 
 export const POST: RequestHandler = async ({ params, locals, request }) => {
@@ -110,9 +201,11 @@ export const POST: RequestHandler = async ({ params, locals, request }) => {
       )
       .all(params.id) as FilterRuleArticleInput[];
 
-    const hiddenIds = applyFeedFilterRulesToArticles(
+    const hiddenIds = applyFeedMuteRuleToArticles(
       db,
       params.id,
+      field,
+      sanitizedValue,
       unreadVisibleArticles,
       { now },
     );
@@ -232,39 +325,14 @@ export const DELETE: RequestHandler = async ({ params, locals, request }) => {
       }
     }
 
-    const restoredArticleIds: string[] = [];
-    for (
-      let offset = 0;
-      offset < hiddenArticleIds.length;
-      offset += SQLITE_IN_CHUNK_SIZE
-    ) {
-      const chunk = hiddenArticleIds.slice(
-        offset,
-        offset + SQLITE_IN_CHUNK_SIZE,
-      );
-      const placeholders = chunk.map(() => '?').join(', ');
-      const toRestore = db
-        .prepare(
-          `SELECT id FROM articles
-           WHERE feed_id = ? AND hidden = 1 AND id IN (${placeholders})`,
-        )
-        .all(params.id, ...chunk) as Array<{ id: string }>;
+    const restoreIds = findRestorableMuteRuleArticleIds(
+      db,
+      params.id,
+      rule,
+      hiddenArticleIds,
+    );
 
-      if (toRestore.length === 0) continue;
-      const restoreIds = toRestore.map((row) => row.id);
-      const restorePlaceholders = restoreIds.map(() => '?').join(', ');
-      db.prepare(
-        `UPDATE articles
-         SET hidden = 0,
-             hidden_at = NULL,
-             state_version = state_version + 1,
-             updated_at = ?
-         WHERE feed_id = ? AND hidden = 1 AND id IN (${restorePlaceholders})`,
-      ).run(now, params.id, ...restoreIds);
-      restoredArticleIds.push(...restoreIds);
-    }
-
-    if (removed || restoredArticleIds.length > 0) {
+    if (removed && restoreIds.length === 0) {
       bumpServerStateRevision(db, now);
     }
 
@@ -272,7 +340,7 @@ export const DELETE: RequestHandler = async ({ params, locals, request }) => {
       status: 'ok' as const,
       rule,
       removed,
-      restoredArticleIds,
+      restoreIds,
     };
   })();
 
@@ -280,11 +348,25 @@ export const DELETE: RequestHandler = async ({ params, locals, request }) => {
     return Response.json({ error: 'Feed not found' }, { status: 404 });
   }
 
+  let restoredArticleIds: string[] = [];
+  if (txResult.restoreIds.length > 0) {
+    const mutation = applyArticleState({
+      articleIds: txResult.restoreIds,
+      action: 'unhide',
+    });
+    restoredArticleIds = mutation.changes
+      .filter((change) => change.changed && !change.after.hidden)
+      .map((change) => change.articleId);
+    if (txResult.removed && restoredArticleIds.length === 0) {
+      bumpServerStateRevision(db, now);
+    }
+  }
+
   return Response.json({
     success: true,
     rule: txResult.rule,
     removed: txResult.removed,
-    restoredArticleIds: txResult.restoredArticleIds,
-    restoredCount: txResult.restoredArticleIds.length,
+    restoredArticleIds,
+    restoredCount: restoredArticleIds.length,
   });
 };
