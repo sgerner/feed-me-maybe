@@ -32,13 +32,13 @@ describe('per-feed timed snooze (snoozed_until)', () => {
     testDb.cleanup();
   });
 
-  it('adds nullable feeds.snoozed_until via migration 243 on fresh and upgraded databases', async () => {
+  it('adds nullable feeds.snoozed_until via migration 244 on fresh and upgraded databases', async () => {
     const { initializeDatabase, runVersionedMigrations } =
       await import('#lib/server/db/migrate.ts');
     const db = testDb.db;
     const now = Date.now();
 
-    db.prepare('DELETE FROM schema_migrations WHERE version = 243').run();
+    db.prepare('DELETE FROM schema_migrations WHERE version = 244').run();
     initializeDatabase();
     runVersionedMigrations();
     initializeDatabase();

@@ -2435,6 +2435,14 @@ const migrations: Migration[] = [
   },
   {
     version: 243,
+    name: 'feed_filter_action_rules',
+    apply: (db) => {
+      ensureColumn(db, 'feeds', 'mark_read_rules', "TEXT DEFAULT ''");
+      ensureColumn(db, 'feeds', 'auto_save_rules', "TEXT DEFAULT ''");
+    },
+  },
+  {
+    version: 244,
     name: 'feed_snoozed_until',
     apply: (db) => {
       ensureColumn(db, 'feeds', 'snoozed_until', 'INTEGER');
@@ -2530,6 +2538,8 @@ export function initializeDatabase(): void {
   ensureColumn(db, 'feeds', 'remove_selector', "TEXT DEFAULT ''");
   ensureColumn(db, 'feeds', 'block_rules', "TEXT DEFAULT ''");
   ensureColumn(db, 'feeds', 'keep_rules', "TEXT DEFAULT ''");
+  ensureColumn(db, 'feeds', 'mark_read_rules', "TEXT DEFAULT ''");
+  ensureColumn(db, 'feeds', 'auto_save_rules', "TEXT DEFAULT ''");
   ensureColumn(db, 'feeds', 'poll_suspended_reason', 'TEXT');
   ensureColumn(db, 'feeds', 'last_http_status', 'INTEGER');
   ensureColumn(db, 'feeds', 'redirected_from_url', 'TEXT');

@@ -3448,4 +3448,88 @@ describe('settings API mutations', () => {
       { key: 'global_keep_rules', value: '' },
     ]);
   });
+
+  it('validates, persists, and clears global_mark_read_rules and global_auto_save_rules atomically', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { MAX_FEED_FILTER_RULES_CHARS } =
+      await import('#lib/server/feed/filter-rules.ts');
+    const db = getDb();
+
+    const saveRes = await POST({
+      request: new Request('http://localhost/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          key: 'global_filter_rules',
+          value: JSON.stringify({
+            global_block_rules: '  Sponsored  ',
+            global_keep_rules: '',
+            global_mark_read_rules: '  title:patch notes \r\n\n tag:changelog ',
+            global_auto_save_rules: '  tag:security \n author:Jane Doe ',
+          }),
+        }),
+      }),
+      locals: { sessionId: 'test-session' },
+    } as Parameters<typeof POST>[0]);
+    expect(saveRes.status).toBe(200);
+    expect(await saveRes.json()).toMatchObject({
+      success: true,
+      globalBlockRules: 'Sponsored',
+      globalKeepRules: '',
+      globalMarkReadRules: 'title:patch notes\ntag:changelog',
+      globalAutoSaveRules: 'tag:security\nauthor:Jane Doe',
+    });
+
+    const overCapRes = await POST({
+      request: new Request('http://localhost/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          key: 'global_filter_rules',
+          value: JSON.stringify({
+            global_mark_read_rules: 'm'.repeat(2000),
+            global_auto_save_rules: 'a'.repeat(
+              MAX_FEED_FILTER_RULES_CHARS - 1999,
+            ),
+          }),
+        }),
+      }),
+      locals: { sessionId: 'test-session' },
+    } as Parameters<typeof POST>[0]);
+    expect(overCapRes.status).toBe(400);
+    expect(await overCapRes.json()).toMatchObject({
+      success: false,
+      field: 'global_auto_save_rules',
+    });
+
+    const clearRes = await POST({
+      request: new Request('http://localhost/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          key: 'global_filter_rules',
+          value: JSON.stringify({
+            global_block_rules: '',
+            global_keep_rules: '',
+            global_mark_read_rules: '',
+            global_auto_save_rules: '',
+          }),
+        }),
+      }),
+      locals: { sessionId: 'test-session' },
+    } as Parameters<typeof POST>[0]);
+    expect(clearRes.status).toBe(200);
+    expect(
+      db
+        .prepare(
+          "SELECT key, value FROM app_settings WHERE key IN ('global_block_rules', 'global_keep_rules', 'global_mark_read_rules', 'global_auto_save_rules') ORDER BY key",
+        )
+        .all(),
+    ).toEqual([
+      { key: 'global_auto_save_rules', value: '' },
+      { key: 'global_block_rules', value: '' },
+      { key: 'global_keep_rules', value: '' },
+      { key: 'global_mark_read_rules', value: '' },
+    ]);
+  });
 });
