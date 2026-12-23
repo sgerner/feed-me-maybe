@@ -1,5 +1,11 @@
 import { extractCodeLanguage } from '#lib/utils/format.ts';
+import {
+  escapeMarkdownPlainText,
+  type ArticleMarkdownHighlight,
+} from '#lib/utils/article-highlights.ts';
 import { stripTrackingParamsFromUrl } from '#lib/utils/tracking-url.ts';
+
+export type { ArticleMarkdownHighlight };
 
 const ELEMENT_NODE = 1;
 const TEXT_NODE = 3;
@@ -15,6 +21,7 @@ export interface ArticleMarkdownInput {
   publishedAt?: number | string | Date | null;
   canonicalUrl?: string | null;
   contentSource?: ArticleMarkdownContentSource | null;
+  highlights?: readonly ArticleMarkdownHighlight[] | null;
 }
 
 export interface ArticleMarkdownOptions {
@@ -785,7 +792,64 @@ export function serializeArticleToMarkdown(
     }
   }
 
+  const formattedHighlights = formatHighlightsMarkdownSection(input.highlights);
+  if (formattedHighlights) {
+    sections.push(formattedHighlights);
+  }
+
   return sections.join('\n\n').trim();
+}
+
+function formatHighlightBlockquote(quoteText: string): string {
+  const normalized = quoteText.replace(/\r\n?/g, '\n').trim();
+  if (!normalized) return '';
+  const rawLines = normalized.split('\n');
+  const quotedLines: string[] = [];
+  let previousWasBlank = false;
+  for (const rawLine of rawLines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) {
+      if (quotedLines.length > 0 && !previousWasBlank) {
+        quotedLines.push('>');
+        previousWasBlank = true;
+      }
+      continue;
+    }
+    quotedLines.push(`> ${escapeMarkdownPlainText(trimmed)}`);
+    previousWasBlank = false;
+  }
+  return quotedLines.join('\n');
+}
+
+function formatHighlightsMarkdownSection(
+  highlights: readonly ArticleMarkdownHighlight[] | null | undefined,
+): string {
+  if (!highlights || highlights.length === 0) {
+    return '';
+  }
+
+  const entries: string[] = [];
+  for (const highlight of highlights) {
+    const blockquote = formatHighlightBlockquote(highlight.quoteText ?? '');
+    if (!blockquote) continue;
+
+    const rawNote = (highlight.note ?? '').replace(/\r\n?/g, '\n').trim();
+    if (rawNote) {
+      const safeNote = rawNote
+        .split('\n')
+        .map((line) => escapeMarkdownPlainText(line.trimEnd()))
+        .join('\n');
+      entries.push(`${blockquote}\n\nNote: ${safeNote}`);
+    } else {
+      entries.push(blockquote);
+    }
+  }
+
+  if (entries.length === 0) {
+    return '';
+  }
+
+  return `## Highlights\n\n${entries.join('\n\n')}`;
 }
 
 /**

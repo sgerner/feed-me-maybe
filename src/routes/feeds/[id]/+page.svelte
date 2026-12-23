@@ -12,6 +12,12 @@
     type OpmlImportPreviewState,
   } from '#lib/client/opml-import.ts';
   import type { DiscoveredCandidateOption } from '#lib/components/FeedSubscriptionForm.svelte';
+  import {
+    formatPreviewPostDate,
+    type FeedPreviewCandidate,
+    type FeedPreviewResponse,
+  } from '#lib/feed-preview.ts';
+  import { parseWebScrapeSelectorsFromMetadata } from '#lib/web-scrape.ts';
   import StreamHeader from '#lib/components/StreamHeader.svelte';
   import FeedToolbar, {
     type FeedToolbarMarkAllReadConfig,
@@ -21,6 +27,11 @@
     type ScopedMarkReadResponse,
   } from '#lib/client/triage.ts';
   import ToggleButton from '#lib/components/ToggleButton.svelte';
+  import {
+    FEED_SNOOZE_PRESETS,
+    formatSnoozedUntil,
+    isFeedSnoozed,
+  } from '#lib/feed-snooze.ts';
   import {
     buildFeedFirstPageHref,
     cancelFeedSync,
@@ -115,6 +126,7 @@
     poll_interval_mins?: number | null;
     auto_mark_read_days?: number | null;
     hide_globally?: boolean | number | null;
+    snoozed_until?: number | null;
     use_proxy?: boolean | number | null;
     fetch_full_text?: boolean | number | null;
     css_selector?: string | null;
@@ -237,11 +249,19 @@
     autoSaveRules: string;
     authUsername: string;
     userAgent: string;
+    scrapeItemSelector: string;
+    scrapeTitleSelector: string;
+    scrapeLinkSelector: string;
+    scrapeSummarySelector: string;
+    scrapeDateSelector: string;
   };
 
   function createSettingsBaseline(
     sourceFeed: FeedData | undefined,
   ): SettingsBaseline {
+    const scrapeSelectors = parseWebScrapeSelectorsFromMetadata(
+      sourceFeed?.source_metadata,
+    );
     return {
       title: String(sourceFeed?.title ?? ''),
       feedUrl: sourceFeed?.url ?? '',
@@ -267,6 +287,11 @@
       autoSaveRules: String(sourceFeed?.auto_save_rules ?? ''),
       authUsername: String(sourceFeed?.auth_username ?? ''),
       userAgent: String(sourceFeed?.user_agent ?? ''),
+      scrapeItemSelector: scrapeSelectors.item_selector,
+      scrapeTitleSelector: scrapeSelectors.title_selector,
+      scrapeLinkSelector: scrapeSelectors.link_selector,
+      scrapeSummarySelector: scrapeSelectors.summary_selector ?? '',
+      scrapeDateSelector: scrapeSelectors.date_selector ?? '',
     };
   }
 
@@ -395,7 +420,12 @@
     | 'block_rules'
     | 'keep_rules'
     | 'mark_read_rules'
-    | 'auto_save_rules';
+    | 'auto_save_rules'
+    | 'item_selector'
+    | 'title_selector'
+    | 'link_selector'
+    | 'summary_selector'
+    | 'date_selector';
 
   // Settings form state + baseline snapshot for dirty tracking
   let baseline = $state<SettingsBaseline>(initialBaseline);
@@ -406,6 +436,14 @@
   let category = $state(initialBaseline.category);
   let enabled = $state(initialBaseline.enabled);
   let hideGlobally = $state(initialBaseline.hideGlobally);
+  let snoozeBusy = $state(false);
+  const snoozedUntil = $derived(
+    typeof feed.snoozed_until === 'number' &&
+      Number.isFinite(feed.snoozed_until)
+      ? feed.snoozed_until
+      : null,
+  );
+  const isSnoozed = $derived(isFeedSnoozed(snoozedUntil));
   let openMode = $state(initialBaseline.openMode);
   let pollInterval = $state<string | number | null>(
     initialBaseline.pollInterval,
@@ -463,6 +501,14 @@
   let keepRules = $state(initialBaseline.keepRules);
   let markReadRules = $state(initialBaseline.markReadRules);
   let autoSaveRules = $state(initialBaseline.autoSaveRules);
+  let scrapeItemSelector = $state(initialBaseline.scrapeItemSelector);
+  let scrapeTitleSelector = $state(initialBaseline.scrapeTitleSelector);
+  let scrapeLinkSelector = $state(initialBaseline.scrapeLinkSelector);
+  let scrapeSummarySelector = $state(initialBaseline.scrapeSummarySelector);
+  let scrapeDateSelector = $state(initialBaseline.scrapeDateSelector);
+  let scrapePreviewLoading = $state(false);
+  let scrapePreviewError = $state('');
+  let scrapePreviewCandidate = $state<FeedPreviewCandidate | null>(null);
   let reloadingArticles = $state(false);
 
   // Live selector preview drawer state
@@ -563,6 +609,21 @@
   const userAgentDirty = $derived(
     userAgent.trim() !== baseline.userAgent.trim(),
   );
+  const scrapeItemSelectorDirty = $derived(
+    scrapeItemSelector.trim() !== baseline.scrapeItemSelector.trim(),
+  );
+  const scrapeTitleSelectorDirty = $derived(
+    scrapeTitleSelector.trim() !== baseline.scrapeTitleSelector.trim(),
+  );
+  const scrapeLinkSelectorDirty = $derived(
+    scrapeLinkSelector.trim() !== baseline.scrapeLinkSelector.trim(),
+  );
+  const scrapeSummarySelectorDirty = $derived(
+    scrapeSummarySelector.trim() !== baseline.scrapeSummarySelector.trim(),
+  );
+  const scrapeDateSelectorDirty = $derived(
+    scrapeDateSelector.trim() !== baseline.scrapeDateSelector.trim(),
+  );
   const dirtyFieldCount = $derived(
     [
       titleDirty,
@@ -585,6 +646,11 @@
       authPasswordDirty,
       cookieHeaderDirty,
       userAgentDirty,
+      scrapeItemSelectorDirty,
+      scrapeTitleSelectorDirty,
+      scrapeLinkSelectorDirty,
+      scrapeSummarySelectorDirty,
+      scrapeDateSelectorDirty,
     ].filter(Boolean).length,
   );
   const previewSampleArticles = $derived(
@@ -613,6 +679,7 @@
     if (format === 'atom') return 'Atom';
     if (format === 'json') return 'JSON';
     if (format === 'reddit') return 'Reddit';
+    if (format === 'web_scrape') return 'Web scrape';
     return 'RSS';
   }
 
@@ -879,7 +946,12 @@
       explicitField === 'block_rules' ||
       explicitField === 'keep_rules' ||
       explicitField === 'mark_read_rules' ||
-      explicitField === 'auto_save_rules'
+      explicitField === 'auto_save_rules' ||
+      explicitField === 'item_selector' ||
+      explicitField === 'title_selector' ||
+      explicitField === 'link_selector' ||
+      explicitField === 'summary_selector' ||
+      explicitField === 'date_selector'
     ) {
       return explicitField;
     }
@@ -1439,6 +1511,13 @@
     keepRules = nextBaseline.keepRules;
     markReadRules = nextBaseline.markReadRules;
     autoSaveRules = nextBaseline.autoSaveRules;
+    scrapeItemSelector = nextBaseline.scrapeItemSelector;
+    scrapeTitleSelector = nextBaseline.scrapeTitleSelector;
+    scrapeLinkSelector = nextBaseline.scrapeLinkSelector;
+    scrapeSummarySelector = nextBaseline.scrapeSummarySelector;
+    scrapeDateSelector = nextBaseline.scrapeDateSelector;
+    scrapePreviewError = '';
+    scrapePreviewCandidate = null;
     if (
       savedFeed.poll_suspended_reason !== 'auth_redirect' &&
       savedFeed.poll_suspended_reason !== 'duplicate_redirect'
@@ -1937,6 +2016,75 @@
     }
   }
 
+  async function previewWebScrapeSelectors() {
+    if (scrapePreviewLoading || saving) return;
+    const targetUrl = feedUrl.trim() || String(feed.url ?? '').trim();
+    if (!targetUrl) {
+      scrapePreviewError = 'Enter a public HTTP or HTTPS feed URL';
+      return;
+    }
+    scrapePreviewLoading = true;
+    scrapePreviewError = '';
+    scrapePreviewCandidate = null;
+    try {
+      const requestBody: Record<string, unknown> = {
+        url: targetUrl,
+        source_type: 'web_scrape',
+        item_selector: scrapeItemSelector.trim(),
+        title_selector: scrapeTitleSelector.trim(),
+        link_selector: scrapeLinkSelector.trim(),
+        ...(scrapeSummarySelector.trim()
+          ? { summary_selector: scrapeSummarySelector.trim() }
+          : {}),
+        ...(scrapeDateSelector.trim()
+          ? { date_selector: scrapeDateSelector.trim() }
+          : {}),
+        ...(useProxy ? { use_proxy: true } : {}),
+        ...(authUsername.trim() ? { auth_username: authUsername.trim() } : {}),
+        ...(authPassword.length > 0 ? { auth_password: authPassword } : {}),
+        ...(cookieHeader.trim() ? { cookie_header: cookieHeader.trim() } : {}),
+        ...(userAgent.trim() ? { user_agent: userAgent.trim() } : {}),
+      };
+      const res = await fetchWithCsrf('/api/feeds/preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(requestBody),
+      });
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        scrapePreviewError = 'Session expired — sign in to preview selectors.';
+        return;
+      }
+      const data = (await res.json().catch(() => null)) as
+        | (Partial<FeedPreviewResponse> & { error?: string; field?: string })
+        | null;
+      if (!res.ok) {
+        scrapePreviewError = data?.error || 'Failed to preview selectors';
+        if (data?.field) {
+          saveErrorField = inferSaveErrorField(data.field, scrapePreviewError);
+        }
+        return;
+      }
+      const candidate =
+        Array.isArray(data?.candidates) && data.candidates.length > 0
+          ? data.candidates[0]
+          : null;
+      if (!candidate) {
+        scrapePreviewError = 'No items extracted with these selectors.';
+        return;
+      }
+      scrapePreviewCandidate = candidate;
+    } catch {
+      scrapePreviewError =
+        'Failed to preview selectors. Check your connection and try again.';
+    } finally {
+      if (!unmounted) {
+        scrapePreviewLoading = false;
+      }
+    }
+  }
+
   async function saveSettings() {
     if (saving) return;
     const submittingCandidate = isSelectingCandidate;
@@ -2109,6 +2257,23 @@
       }
       if (userAgent.trim() !== existingUserAgent) {
         payload.user_agent = userAgent.trim();
+      }
+      if (feed.source_type === 'web_scrape') {
+        if (scrapeItemSelectorDirty) {
+          payload.item_selector = scrapeItemSelector.trim();
+        }
+        if (scrapeTitleSelectorDirty) {
+          payload.title_selector = scrapeTitleSelector.trim();
+        }
+        if (scrapeLinkSelectorDirty) {
+          payload.link_selector = scrapeLinkSelector.trim();
+        }
+        if (scrapeSummarySelectorDirty) {
+          payload.summary_selector = scrapeSummarySelector.trim();
+        }
+        if (scrapeDateSelectorDirty) {
+          payload.date_selector = scrapeDateSelector.trim();
+        }
       }
       if (submittingCandidate) {
         payload.discover = false;
@@ -2291,6 +2456,91 @@
         saveSuccess = false;
       }
     }, 2000);
+  }
+
+  async function updateFeedSnooze(durationMs: number | null, label?: string) {
+    if (snoozeBusy || saving) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      addToast(
+        durationMs === null
+          ? 'Cannot unsnooze feed while offline. Reconnect and try again.'
+          : 'Cannot snooze feed while offline. Reconnect and try again.',
+        'error',
+      );
+      return;
+    }
+
+    const nextSnoozedUntil =
+      durationMs === null ? null : Date.now() + durationMs;
+    snoozeBusy = true;
+    saveError = '';
+    saveErrorField = null;
+    try {
+      const response = await fetchWithCsrf(`/api/feeds/${pageData.feedId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ snoozed_until: nextSnoozedUntil }),
+      });
+
+      if (response.status === 401) {
+        markSessionExpired();
+        throw new Error('Your session expired. Sign in again to continue.');
+      }
+
+      const data = (await response.json().catch(() => null)) as {
+        error?: string;
+        feed?: FeedData;
+      } | null;
+
+      if (!response.ok) {
+        throw new Error(
+          data?.error ||
+            (durationMs === null
+              ? 'Failed to unsnooze feed'
+              : 'Failed to snooze feed'),
+        );
+      }
+
+      clearSessionExpired();
+      if (!unmounted) {
+        feed = {
+          ...feed,
+          ...(data?.feed ?? {}),
+          snoozed_until:
+            data?.feed && 'snoozed_until' in data.feed
+              ? (data.feed.snoozed_until ?? null)
+              : nextSnoozedUntil,
+        };
+      }
+      addToast(
+        durationMs === null
+          ? 'Feed unsnoozed'
+          : `Snoozed feed for ${label ?? 'selected duration'}`,
+        'success',
+      );
+    } catch (error) {
+      if (!unmounted) {
+        addToast(
+          error instanceof Error
+            ? error.message
+            : durationMs === null
+              ? 'Failed to unsnooze feed'
+              : 'Failed to snooze feed',
+          'error',
+        );
+      }
+      return;
+    } finally {
+      if (!unmounted) {
+        snoozeBusy = false;
+      }
+    }
+
+    try {
+      await refreshAll();
+    } catch {
+      // Preserve snooze toast if background reload fails.
+    }
   }
 
   async function reloadUnreadArticles() {
@@ -2848,8 +3098,17 @@
         {/if}
       {/if}
 
-      {#if !feed.enabled || feed.poll_suspended_reason || pageData.feedHealth?.status === 'dormant' || feed.redirected_from_url || feed.use_proxy || feed.fetch_full_text || feed.auth_username || feed.has_auth_password || feed.auth_password_unreadable || feed.has_cookie_header || feed.cookie_header_unreadable || feed.user_agent || pageData.showHiddenContent}
+      {#if !feed.enabled || isSnoozed || feed.poll_suspended_reason || pageData.feedHealth?.status === 'dormant' || feed.redirected_from_url || feed.use_proxy || feed.fetch_full_text || feed.auth_username || feed.has_auth_password || feed.auth_password_unreadable || feed.has_cookie_header || feed.cookie_header_unreadable || feed.user_agent || pageData.showHiddenContent}
         <div class="mt-3 flex flex-wrap items-center gap-2">
+          {#if isSnoozed && snoozedUntil !== null}
+            <span
+              data-snooze-badge
+              class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
+              style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--color-warning-300); border-radius: 2px;"
+            >
+              Snoozed until {formatSnoozedUntil(snoozedUntil)}
+            </span>
+          {/if}
           {#if !feed.enabled}
             <span
               class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
@@ -4000,6 +4259,63 @@
             global views, unread totals, and digests.
           </p>
         </div>
+        <div class="flex flex-col gap-2 pt-5 md:col-span-2">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="text-sm font-medium">Snooze feed</span>
+            {#if isSnoozed && snoozedUntil !== null}
+              <span
+                class="text-xs font-medium"
+                style="color: var(--color-warning-300);"
+              >
+                Snoozed until {formatSnoozedUntil(snoozedUntil)}
+              </span>
+            {/if}
+          </div>
+          <p class="text-xs" style="color: var(--color-surface-300);">
+            Temporarily hide this feed from unscoped global views, unread
+            totals, and digests. It automatically resumes when the snooze
+            expires.
+          </p>
+          <div class="flex flex-wrap items-center gap-2 pt-1">
+            {#each FEED_SNOOZE_PRESETS as preset (preset.id)}
+              <button
+                type="button"
+                class="btn preset-tonal min-h-7 px-3 py-1 text-xs"
+                aria-label="Snooze feed for {preset.label}"
+                aria-disabled={snoozeBusy || saving ? 'true' : undefined}
+                aria-busy={snoozeBusy}
+                onclick={(event) => {
+                  if (guardAriaDisabledClick(event, snoozeBusy || saving)) {
+                    return;
+                  }
+                  void updateFeedSnooze(preset.durationMs, preset.label);
+                }}
+                onkeydown={(event) =>
+                  guardAriaDisabledKeydown(event, snoozeBusy || saving)}
+              >
+                {preset.label}
+              </button>
+            {/each}
+            {#if isSnoozed}
+              <button
+                type="button"
+                class="btn preset-tonal-warning border border-warning-500/40 min-h-7 px-3 py-1 text-xs"
+                aria-disabled={snoozeBusy || saving ? 'true' : undefined}
+                aria-busy={snoozeBusy}
+                onclick={(event) => {
+                  if (guardAriaDisabledClick(event, snoozeBusy || saving)) {
+                    return;
+                  }
+                  void updateFeedSnooze(null);
+                }}
+                onkeydown={(event) =>
+                  guardAriaDisabledKeydown(event, snoozeBusy || saving)}
+              >
+                Unsnooze now
+              </button>
+            {/if}
+          </div>
+        </div>
         <div class="flex flex-col gap-2 pt-5">
           <label class="flex items-center gap-3">
             <input
@@ -4092,6 +4408,204 @@
             blank to use automatic Readability extraction.
           </span>
         </label>
+
+        {#if feed.source_type === 'web_scrape'}
+          <div
+            class="rounded-sm border border-primary-400/25 bg-primary-500/8 p-4 md:col-span-2"
+          >
+            <div class="mb-4 flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <h2 class="text-sm font-semibold text-surface-100">
+                  Web Page Scrape Selectors
+                </h2>
+                <p class="mt-0.5 text-xs text-surface-300">
+                  CSS selectors used to extract items from this HTML page on
+                  each poll.
+                </p>
+              </div>
+              <SpinnerButton
+                type="button"
+                baseClass="btn preset-tonal min-h-9 px-3 text-xs"
+                busy={scrapePreviewLoading}
+                disabled={saving || scrapePreviewLoading}
+                label="Preview selectors"
+                busyLabel="Previewing..."
+                onclick={() => void previewWebScrapeSelectors()}
+              />
+            </div>
+
+            <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
+              <label class="label block md:col-span-2">
+                <span class="mb-1 block text-sm font-medium">
+                  Item selector{@render dirtyBadge(scrapeItemSelectorDirty)}
+                </span>
+                <input
+                  class="input glass-input font-mono text-sm"
+                  type="text"
+                  bind:value={scrapeItemSelector}
+                  oninput={() => {
+                    scrapePreviewError = '';
+                    if (saveErrorField === 'item_selector') {
+                      saveError = '';
+                      saveErrorField = null;
+                    }
+                  }}
+                  placeholder="e.g., article, .changelog-entry"
+                  readonly={saving}
+                  aria-disabled={saving ? 'true' : undefined}
+                  aria-invalid={saveErrorField === 'item_selector'
+                    ? 'true'
+                    : undefined}
+                />
+              </label>
+
+              <label class="label block">
+                <span class="mb-1 block text-sm font-medium">
+                  Title selector{@render dirtyBadge(scrapeTitleSelectorDirty)}
+                </span>
+                <input
+                  class="input glass-input font-mono text-sm"
+                  type="text"
+                  bind:value={scrapeTitleSelector}
+                  oninput={() => {
+                    scrapePreviewError = '';
+                    if (saveErrorField === 'title_selector') {
+                      saveError = '';
+                      saveErrorField = null;
+                    }
+                  }}
+                  placeholder="e.g., h2, .entry-title"
+                  readonly={saving}
+                  aria-disabled={saving ? 'true' : undefined}
+                  aria-invalid={saveErrorField === 'title_selector'
+                    ? 'true'
+                    : undefined}
+                />
+              </label>
+
+              <label class="label block">
+                <span class="mb-1 block text-sm font-medium">
+                  Link selector{@render dirtyBadge(scrapeLinkSelectorDirty)}
+                </span>
+                <input
+                  class="input glass-input font-mono text-sm"
+                  type="text"
+                  bind:value={scrapeLinkSelector}
+                  oninput={() => {
+                    scrapePreviewError = '';
+                    if (saveErrorField === 'link_selector') {
+                      saveError = '';
+                      saveErrorField = null;
+                    }
+                  }}
+                  placeholder="e.g., a, h2 a"
+                  readonly={saving}
+                  aria-disabled={saving ? 'true' : undefined}
+                  aria-invalid={saveErrorField === 'link_selector'
+                    ? 'true'
+                    : undefined}
+                />
+              </label>
+
+              <label class="label block">
+                <span class="mb-1 block text-sm font-medium">
+                  Summary selector (optional){@render dirtyBadge(
+                    scrapeSummarySelectorDirty,
+                  )}
+                </span>
+                <input
+                  class="input glass-input font-mono text-sm"
+                  type="text"
+                  bind:value={scrapeSummarySelector}
+                  oninput={() => {
+                    scrapePreviewError = '';
+                    if (saveErrorField === 'summary_selector') {
+                      saveError = '';
+                      saveErrorField = null;
+                    }
+                  }}
+                  placeholder="e.g., p, .excerpt"
+                  readonly={saving}
+                  aria-disabled={saving ? 'true' : undefined}
+                  aria-invalid={saveErrorField === 'summary_selector'
+                    ? 'true'
+                    : undefined}
+                />
+              </label>
+
+              <label class="label block">
+                <span class="mb-1 block text-sm font-medium">
+                  Date selector (optional){@render dirtyBadge(
+                    scrapeDateSelectorDirty,
+                  )}
+                </span>
+                <input
+                  class="input glass-input font-mono text-sm"
+                  type="text"
+                  bind:value={scrapeDateSelector}
+                  oninput={() => {
+                    scrapePreviewError = '';
+                    if (saveErrorField === 'date_selector') {
+                      saveError = '';
+                      saveErrorField = null;
+                    }
+                  }}
+                  placeholder="e.g., time, .date"
+                  readonly={saving}
+                  aria-disabled={saving ? 'true' : undefined}
+                  aria-invalid={saveErrorField === 'date_selector'
+                    ? 'true'
+                    : undefined}
+                />
+              </label>
+            </div>
+
+            {#if scrapePreviewError}
+              <p
+                role="alert"
+                class="mt-3 rounded-sm border border-error-500/30 bg-error-500/10 px-3 py-2 text-xs text-error-300"
+              >
+                {scrapePreviewError}
+              </p>
+            {/if}
+
+            {#if scrapePreviewCandidate}
+              <div
+                class="mt-3 rounded-sm border border-white/10 bg-black/20 p-3 text-xs"
+              >
+                <p class="font-medium text-primary-200">
+                  Preview: {scrapePreviewCandidate.totalItems} item{scrapePreviewCandidate.totalItems ===
+                  1
+                    ? ''
+                    : 's'} extracted{#if scrapePreviewCandidate.matchedCount !== undefined}
+                    ({scrapePreviewCandidate.matchedCount} matched){/if}
+                </p>
+                {#if scrapePreviewCandidate.sampleItems.length > 0}
+                  <ul class="mt-2 space-y-1">
+                    {#each scrapePreviewCandidate.sampleItems as sampleItem, sampleIdx (`${sampleItem.url}-${sampleIdx}`)}
+                      <li class="flex items-baseline justify-between gap-2">
+                        <a
+                          href={sampleItem.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          class="min-w-0 flex-1 truncate text-surface-100 hover:text-primary-300 hover:underline"
+                          title={sampleItem.title}
+                        >
+                          {sampleItem.title}
+                        </a>
+                        {#if sampleItem.publishedAt !== null}
+                          <span class="shrink-0 text-[11px] text-surface-400">
+                            {formatPreviewPostDate(sampleItem.publishedAt)}
+                          </span>
+                        {/if}
+                      </li>
+                    {/each}
+                  </ul>
+                {/if}
+              </div>
+            {/if}
+          </div>
+        {/if}
 
         <div
           class="rounded-sm border border-white/10 bg-white/[0.03] p-4 md:col-span-2"

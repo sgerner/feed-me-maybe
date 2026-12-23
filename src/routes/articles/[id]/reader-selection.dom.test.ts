@@ -440,6 +440,7 @@ describe('Reader floating selection popover', () => {
       viewportHeight?: number;
       speechSupported?: boolean;
       contentHtml?: string;
+      highlights?: unknown[];
     } = {},
   ) {
     const env = setupDomTestEnv();
@@ -473,6 +474,7 @@ describe('Reader floating selection popover', () => {
           explicitly_hidden: false,
         },
         neighbors: { previous: null, next: null },
+        ...(options.highlights ? { highlights: options.highlights } : {}),
       },
     });
 
@@ -1112,5 +1114,175 @@ describe('Reader floating selection popover', () => {
 
     expect(dom.target.querySelector('.reader-footnote-popover')).not.toBeNull();
     expect(dom.target.querySelector('[data-selection-popover]')).toBeNull();
+  });
+
+  it('creates a highlight from the selection popover, edits its note via PATCH, and deletes it via DELETE', async () => {
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (
+          url.endsWith('/api/articles/art-sel-1/highlights') &&
+          method === 'POST'
+        ) {
+          const body = JSON.parse(String(init?.body ?? '{}')) as Record<
+            string,
+            string
+          >;
+          return new Response(
+            JSON.stringify({
+              highlight: {
+                id: 'hl-created-1',
+                articleId: 'art-sel-1',
+                quoteText: body.quoteText,
+                prefixText: body.prefixText ?? '',
+                suffixText: body.suffixText ?? '',
+                note: '',
+                bodyOrigin: body.bodyOrigin ?? 'feed',
+                createdAt: 1000,
+                updatedAt: 1000,
+              },
+            }),
+            { status: 201, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (
+          url.endsWith('/api/articles/art-sel-1/highlights/hl-created-1') &&
+          method === 'PATCH'
+        ) {
+          const body = JSON.parse(String(init?.body ?? '{}')) as {
+            note: string;
+          };
+          return new Response(
+            JSON.stringify({
+              highlight: {
+                id: 'hl-created-1',
+                articleId: 'art-sel-1',
+                quoteText: 'calm prose',
+                prefixText: 'First paragraph of ',
+                suffixText: ' for reading.',
+                note: body.note.trim(),
+                bodyOrigin: 'feed',
+                createdAt: 1000,
+                updatedAt: 2000,
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (
+          url.endsWith('/api/articles/art-sel-1/highlights/hl-created-1') &&
+          method === 'DELETE'
+        ) {
+          return new Response(
+            JSON.stringify({ deleted: true, id: 'hl-created-1' }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const dom = await mountReader({
+      contentHtml: '<p>First paragraph of calm prose for reading.</p>',
+    });
+    const p1Text = dom.target.querySelector(
+      '#reader-article-panel p',
+    )!.firstChild!;
+
+    dom.setSelection({
+      text: 'calm prose',
+      anchorNode: p1Text,
+    });
+    await flushUi();
+
+    const highlightBtn = dom.target.querySelector<HTMLButtonElement>(
+      '[data-selection-highlight]',
+    );
+    expect(highlightBtn).not.toBeNull();
+    highlightBtn!.click();
+    await flushUi();
+    await flushUi();
+
+    // Mark should be rendered immediately and inline note editor should open
+    const mark = dom.target.querySelector<HTMLElement>(
+      'mark[data-highlight-id="hl-created-1"]',
+    );
+    expect(mark).not.toBeNull();
+    expect(mark!.textContent).toBe('calm prose');
+
+    const noteInput = dom.target.querySelector<HTMLTextAreaElement>(
+      '[data-highlight-note-input]',
+    );
+    expect(noteInput).not.toBeNull();
+    noteInput!.value = 'Remember <script>alert(1)</script>';
+    noteInput!.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+
+    const saveNoteBtn = dom.target.querySelector<HTMLButtonElement>(
+      '[data-highlight-save-note]',
+    );
+    expect(saveNoteBtn).not.toBeNull();
+    saveNoteBtn!.click();
+    await flushUi();
+    await flushUi();
+
+    // Popover closes after saving note; mark shows has-note=true
+    expect(dom.target.querySelector('[data-selection-popover]')).toBeNull();
+    const updatedMark = dom.target.querySelector<HTMLElement>(
+      'mark[data-highlight-id="hl-created-1"]',
+    );
+    expect(updatedMark?.getAttribute('data-highlight-has-note')).toBe('true');
+
+    // Clicking the mark reopens compact popover with plain-text note (no injected script)
+    updatedMark!.getBoundingClientRect = () => makeRect();
+    updatedMark!.dispatchEvent(new Event('click', { bubbles: true }));
+    await flushUi();
+
+    const noteTextEl = dom.target.querySelector('[data-highlight-note-text]');
+    expect(noteTextEl?.textContent).toBe('Remember <script>alert(1)</script>');
+    expect(noteTextEl?.querySelector('script')).toBeNull();
+
+    // Deleting removes mark from DOM and closes popover
+    const deleteBtn = dom.target.querySelector<HTMLButtonElement>(
+      '[data-highlight-delete]',
+    );
+    expect(deleteBtn).not.toBeNull();
+    deleteBtn!.click();
+    await flushUi();
+    await flushUi();
+
+    expect(
+      dom.target.querySelector('mark[data-highlight-id="hl-created-1"]'),
+    ).toBeNull();
+    expect(dom.target.querySelector('[data-selection-popover]')).toBeNull();
+  });
+
+  it('displays unanchored highlights in the fallback list when their text is absent from the active DOM', async () => {
+    const dom = await mountReader({
+      contentHtml: '<p>Crawled full-text version with different wording.</p>',
+      highlights: [
+        {
+          id: 'hl-unanchored-1',
+          articleId: 'art-sel-1',
+          quoteText: 'Original feed snippet no longer in DOM',
+          prefixText: '',
+          suffixText: '',
+          note: 'Saved from feed view',
+          bodyOrigin: 'feed',
+          createdAt: 1000,
+          updatedAt: 1000,
+        },
+      ],
+    });
+    await flushUi();
+
+    const fallback = dom.target.querySelector('[data-unanchored-highlights]');
+    expect(fallback).not.toBeNull();
+    expect(fallback!.textContent).toContain(
+      'Original feed snippet no longer in DOM',
+    );
+    expect(fallback!.textContent).toContain('Saved from feed view');
   });
 });

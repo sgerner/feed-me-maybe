@@ -264,6 +264,55 @@ describe('serializeArticleToMarkdown', () => {
       ].join('\n'),
     );
   });
+
+  it('appends a Highlights section with blockquotes and plain-text notes when highlights exist', () => {
+    const md = serialize({
+      title: 'Annotated Essay',
+      html: '<p>Body paragraph.</p>',
+      highlights: [
+        {
+          quoteText: 'First highlighted passage.',
+          note: 'Key insight with <script>alert(1)</script> literal text.',
+        },
+        {
+          quoteText: 'Second passage\nacross two lines.',
+          note: '',
+        },
+      ],
+    });
+
+    expect(md).toBe(
+      [
+        '# Annotated Essay',
+        '',
+        'Body paragraph.',
+        '',
+        '## Highlights',
+        '',
+        '> First highlighted passage.',
+        '',
+        'Note: Key insight with &lt;script&gt;alert(1)&lt;/script&gt; literal text.',
+        '',
+        '> Second passage',
+        '> across two lines.',
+      ].join('\n'),
+    );
+  });
+
+  it('leaves Markdown output unchanged when highlights is empty or omitted', () => {
+    const withoutHighlights = serialize({
+      title: 'Plain Essay',
+      html: '<p>Body paragraph.</p>',
+    });
+    const withEmptyHighlights = serialize({
+      title: 'Plain Essay',
+      html: '<p>Body paragraph.</p>',
+      highlights: [],
+    });
+
+    expect(withEmptyHighlights).toBe(withoutHighlights);
+    expect(withEmptyHighlights).not.toContain('## Highlights');
+  });
 });
 
 describe('buildArticleMarkdownFilename', () => {

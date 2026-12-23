@@ -42,7 +42,7 @@ const MAX_PREVIEW_DESCRIPTION_LENGTH = 280;
 const MAX_PREVIEW_HEADLINE_LENGTH = 200;
 
 export type CachedPreviewStream = {
-  sourceType: 'reddit' | 'rss';
+  sourceType: 'reddit' | 'rss' | 'web_scrape';
   normalizedUrl: string;
   redirectedFromUrl?: string | null;
   sourceMetadata: string;
@@ -52,7 +52,7 @@ export type CachedPreviewStream = {
   isMultiDiscoverySelfLink?: boolean;
   fetchResult: FetchResult;
   defaultTitle: string;
-  format: FeedFormat | 'reddit';
+  format: FeedFormat | 'reddit' | 'web_scrape';
   cachedAt: number;
   expiresAt: number;
 };
@@ -407,17 +407,20 @@ export function cacheDiscoveredFeedPreview(input: {
       userAgent: input.outboundHeaders?.userAgent,
     });
 
-  if (discovered.sourceType === 'reddit') {
+  if (
+    discovered.sourceType === 'reddit' ||
+    discovered.sourceType === 'web_scrape'
+  ) {
     upsertCachedStream(
       {
-        sourceType: 'reddit',
+        sourceType: discovered.sourceType,
         normalizedUrl: redactUrlCredentials(discovered.normalizedUrl),
         sourceMetadata: discovered.sourceMetadata,
         useProxy: discovered.useProxy,
         autoEnabledProxy: discovered.autoEnabledProxy,
         fetchResult: stripDiscoveredFeeds(discovered.fetchResult),
         defaultTitle: discovered.defaultTitle,
-        format: 'reddit',
+        format: discovered.sourceType,
         cachedAt: nowMs,
         expiresAt,
       },
@@ -1030,6 +1033,52 @@ export function buildFeedPreviewCandidates(
   const db = options.db ?? getDb();
   const nowMs = options.nowMs ?? Date.now();
   const excludeFeedId = options.excludeFeedId?.trim() || null;
+
+  if (discovered.sourceType === 'web_scrape') {
+    const cleanNormalizedUrl = redactUrlCredentials(discovered.normalizedUrl);
+    const activity = computeStreamActivity(discovered.fetchResult.items, nowMs);
+    const title =
+      cleanPreviewText(discovered.fetchResult.title, 160) ||
+      cleanPreviewText(discovered.defaultTitle, 160) ||
+      cleanNormalizedUrl;
+    const description =
+      cleanPreviewText(
+        discovered.fetchResult.description,
+        MAX_PREVIEW_DESCRIPTION_LENGTH,
+      ) || 'Web page scraped with CSS selectors.';
+    const siteUrl =
+      sanitizeExternalHttpUrl(discovered.fetchResult.link) ||
+      sanitizeExternalHttpUrl(cleanNormalizedUrl);
+    const matchedFeed = readSubscribedFeedMetadataById(
+      findExistingSubscribedFeedId(cleanNormalizedUrl, db, {
+        ...(excludeFeedId ? { excludeFeedId } : {}),
+      }),
+      db,
+    );
+
+    return [
+      {
+        url: cleanNormalizedUrl,
+        title,
+        description,
+        siteUrl,
+        format: 'web_scrape',
+        type: 'web_scrape',
+        ...(discovered.matchedCount !== undefined
+          ? { matchedCount: discovered.matchedCount }
+          : {}),
+        alreadySubscribed: Boolean(matchedFeed),
+        ...(matchedFeed
+          ? {
+              feedId: matchedFeed.feedId,
+              enabled: matchedFeed.enabled,
+              pollSuspendedReason: matchedFeed.pollSuspendedReason,
+            }
+          : {}),
+        ...activity,
+      },
+    ];
+  }
 
   if (discovered.sourceType === 'reddit') {
     const cleanNormalizedUrl = redactUrlCredentials(discovered.normalizedUrl);

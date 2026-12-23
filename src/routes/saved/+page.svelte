@@ -17,6 +17,12 @@
   import FeedToolbar from '#lib/components/FeedToolbar.svelte';
   import StreamHeader from '#lib/components/StreamHeader.svelte';
   import {
+    hasNormalizedArticleTag,
+    normalizeArticleTagKey,
+    normalizeArticleTagLabel,
+    type UserTagSummary,
+  } from '#lib/article-tags.ts';
+  import {
     parseSavedArticleSort,
     type ArticleSort,
   } from '#lib/constants/article-sort.ts';
@@ -71,6 +77,9 @@
       nextCursor?: string | null;
       unreadOnly?: boolean;
       inProgressOnly?: boolean;
+      activeTag?: string;
+      savedTags?: UserTagSummary[];
+      allTags?: UserTagSummary[];
       sort?: ArticleSort;
       snapshotAt: number;
       snapshotRevision?: number;
@@ -124,10 +133,79 @@
         : parseSavedArticleSort(page.url.searchParams.get('sort')),
     ),
   );
+  let activeTag = $state<string>(
+    untrack(() =>
+      data.activeTag !== undefined
+        ? normalizeArticleTagLabel(data.activeTag)
+        : normalizeArticleTagLabel(page.url.searchParams.get('tag') ?? ''),
+    ),
+  );
+  let savedTags = $state<UserTagSummary[]>(
+    untrack(() => (Array.isArray(data.savedTags) ? data.savedTags : [])),
+  );
+  let allTags = $state<UserTagSummary[]>(
+    untrack(() => (Array.isArray(data.allTags) ? data.allTags : [])),
+  );
 
   const currentUnreadOnly = $derived(activeUnreadOnly);
   const currentInProgressOnly = $derived(activeInProgressOnly);
   const currentSort = $derived<ArticleSort>(activeSort);
+  const currentTag = $derived(activeTag);
+  const currentTagKey = $derived(normalizeArticleTagKey(activeTag));
+  const tagSuggestionLabels = $derived(allTags.map((item) => item.tag));
+
+  function setSavedTag(nextTag: string | null): void {
+    const next = new URL(page.url.href);
+    const cleaned = nextTag ? normalizeArticleTagLabel(nextTag) : '';
+    if (cleaned) {
+      next.searchParams.set('tag', cleaned);
+    } else {
+      next.searchParams.delete('tag');
+    }
+    next.searchParams.delete('page');
+    const target = `${next.pathname}${next.search}`;
+    const current = `${page.url.pathname}${page.url.search}`;
+    if (target !== current) {
+      void goto(target, { replace: true, reset: false });
+    }
+  }
+
+  async function refreshTagLists(): Promise<void> {
+    try {
+      const [savedRes, allRes] = await Promise.all([
+        fetch('/api/tags?saved=1'),
+        fetch('/api/tags'),
+      ]);
+      if (savedRes.ok) {
+        const body = (await savedRes.json()) as { tags?: UserTagSummary[] };
+        if (Array.isArray(body.tags)) {
+          savedTags = body.tags;
+        }
+      }
+      if (allRes.ok) {
+        const body = (await allRes.json()) as { tags?: UserTagSummary[] };
+        if (Array.isArray(body.tags)) {
+          allTags = body.tags;
+        }
+      }
+    } catch {
+      // Non-fatal: keep existing tag chips if offline.
+    }
+  }
+
+  function handleArticleTagsChange(
+    articleId: string,
+    nextTags: string[],
+  ): void {
+    articles = articles.map((entry) =>
+      entry.id === articleId ? { ...entry, user_tags: nextTags } : entry,
+    );
+    if (currentTagKey && !hasNormalizedArticleTag(nextTags, currentTagKey)) {
+      articles = articles.filter((entry) => entry.id !== articleId);
+      applySnapshotCountDelta(-1);
+    }
+    void refreshTagLists();
+  }
 
   function setSavedFilter(nextFilter: 'all' | 'unread' | 'inProgress'): void {
     const next = new URL(page.url.href);
@@ -193,6 +271,9 @@
     if (currentInProgressOnly) {
       params.inProgress = '1';
     }
+    if (currentTag) {
+      params.tag = currentTag;
+    }
     if (currentSort !== 'newest') {
       params.sort = currentSort;
     }
@@ -237,6 +318,9 @@
     const urlUnread = page.url.searchParams.get('unread') === '1';
     const urlInProgress = page.url.searchParams.get('inProgress') === '1';
     const urlSort = parseSavedArticleSort(page.url.searchParams.get('sort'));
+    const urlTag = normalizeArticleTagLabel(
+      page.url.searchParams.get('tag') ?? '',
+    );
     const incomingUnread = isFallbackPageData
       ? urlUnread
       : data.unreadOnly !== undefined
@@ -252,6 +336,12 @@
       : data.sort
         ? parseSavedArticleSort(data.sort)
         : urlSort;
+    const incomingTag = isFallbackPageData
+      ? urlTag
+      : data.activeTag !== undefined
+        ? normalizeArticleTagLabel(data.activeTag)
+        : urlTag;
+    const incomingTagKey = normalizeArticleTagKey(incomingTag);
     if (isFallbackPageData && (hasLiveSavedSnapshot || articles.length > 0)) {
       const fallbackSort = data.sort
         ? parseSavedArticleSort(data.sort)
@@ -260,7 +350,7 @@
         return;
       }
     }
-    const viewKey = `${incomingUnread}:${incomingInProgress}:${incomingSort}`;
+    const viewKey = `${incomingUnread}:${incomingInProgress}:${incomingSort}:${incomingTagKey}`;
     const viewChanged = lastViewKey !== '' && viewKey !== lastViewKey;
     if (
       isFallbackPageData &&
@@ -277,6 +367,15 @@
     activeUnreadOnly = incomingUnread;
     activeInProgressOnly = incomingInProgress;
     activeSort = incomingSort;
+    activeTag = incomingTag;
+    if (!isFallbackPageData) {
+      if (Array.isArray(data.savedTags)) {
+        savedTags = data.savedTags;
+      }
+      if (Array.isArray(data.allTags)) {
+        allTags = data.allTags;
+      }
+    }
     if (loadedArticles === lastLoadedArticles && !viewChanged) return;
     lastLoadedArticles = loadedArticles;
     if (!isFallbackPageData) {
@@ -318,7 +417,9 @@
                 item.local_only &&
                 !allServerSavedIds.has(item.id) &&
                 (!incomingUnread || !item.read) &&
-                (!incomingInProgress || isArticleInProgress(item)),
+                (!incomingInProgress || isArticleInProgress(item)) &&
+                (!incomingTagKey ||
+                  hasNormalizedArticleTag(item.user_tags, incomingTagKey)),
             )
           : [];
       articles = [...loadedArticles, ...existingLocal];
@@ -631,6 +732,7 @@
     const isFullSinglePage =
       !currentUnreadOnly &&
       !currentInProgressOnly &&
+      !currentTagKey &&
       currentSort === 'newest' &&
       activePage === 1 &&
       !activeInitialHasMore &&
@@ -672,9 +774,13 @@
     const currentTotalArticles = baseSavedCount;
     const unreadFiltered = currentUnreadOnly;
     const inProgressFiltered = currentInProgressOnly;
+    const tagFiltered = currentTagKey;
     const sortMode = currentSort;
     const isCanonicalAllNewest =
-      !unreadFiltered && !inProgressFiltered && sortMode === 'newest';
+      !unreadFiltered &&
+      !inProgressFiltered &&
+      !tagFiltered &&
+      sortMode === 'newest';
     const isFullSinglePage =
       isCanonicalAllNewest &&
       currentPage === 1 &&
@@ -684,6 +790,7 @@
     const hasFullSavedIdList =
       !unreadFiltered &&
       !inProgressFiltered &&
+      !tagFiltered &&
       currentPage === 1 &&
       Array.isArray(currentSavedArticleIds);
     let cancelled = false;
@@ -701,7 +808,7 @@
           savedOnly: true,
           unreadOnly: unreadFiltered,
           inProgressOnly: inProgressFiltered,
-          includeRetainedSaved: currentPage === 1,
+          includeRetainedSaved: currentPage === 1 && !tagFiltered,
           isFullSavedSnapshot: isFullSinglePage || hasFullSavedIdList,
           ...(hasFullSavedIdList
             ? { savedArticleIds: currentSavedArticleIds }
@@ -712,7 +819,10 @@
       isCancelled: () => cancelled || privateDataCleared,
       filterReconciled: (rawReconciled) =>
         rawReconciled.filter(
-          (item) => !(item.local_only && serverArticleIds.has(item.id)),
+          (item) =>
+            !(item.local_only && serverArticleIds.has(item.id)) &&
+            (!tagFiltered ||
+              hasNormalizedArticleTag(item.user_tags, tagFiltered)),
         ),
     });
 
@@ -999,6 +1109,59 @@
       </select>
     {/snippet}
   </FeedToolbar>
+  {#if savedTags.length > 0 || currentTag}
+    <div
+      data-saved-tag-strip
+      role="group"
+      aria-label="Filter saved articles by tag"
+      class="mb-4 flex flex-wrap items-center gap-1.5"
+    >
+      <button
+        type="button"
+        data-saved-tag-chip=""
+        class={`inline-flex items-center rounded-full border px-2.5 py-1 text-xs font-medium transition-colors ${
+          !currentTagKey
+            ? 'border-primary-400/50 bg-primary-500/20 text-primary-100'
+            : 'border-white/10 bg-white/[0.04] text-surface-300 hover:border-white/25 hover:text-surface-100'
+        }`}
+        aria-pressed={!currentTagKey}
+        onclick={() => setSavedTag(null)}
+      >
+        All tags
+      </button>
+      {#each savedTags as tagItem (tagItem.normalizedTag)}
+        {@const isActive = currentTagKey === tagItem.normalizedTag}
+        <button
+          type="button"
+          data-saved-tag-chip={tagItem.tag}
+          class={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors ${
+            isActive
+              ? 'border-primary-400/50 bg-primary-500/20 text-primary-100'
+              : 'border-white/10 bg-white/[0.04] text-surface-300 hover:border-white/25 hover:text-surface-100'
+          }`}
+          aria-pressed={isActive}
+          onclick={() => setSavedTag(isActive ? null : tagItem.tag)}
+        >
+          <span>#{tagItem.tag}</span>
+          <span class="text-[10px] opacity-75 tabular-nums">
+            {tagItem.count}
+          </span>
+        </button>
+      {/each}
+      {#if currentTag && !savedTags.some((t) => t.normalizedTag === currentTagKey)}
+        <button
+          type="button"
+          data-saved-tag-chip={currentTag}
+          class="inline-flex items-center gap-1.5 rounded-full border border-primary-400/50 bg-primary-500/20 px-2.5 py-1 text-xs font-medium text-primary-100 transition-colors"
+          aria-pressed={true}
+          onclick={() => setSavedTag(null)}
+        >
+          <span>#{currentTag}</span>
+          <span aria-hidden="true">×</span>
+        </button>
+      {/if}
+    </div>
+  {/if}
   {#if !cachedFeedToken && !feedTokenCalloutDismissed}
     <section
       bind:this={feedTokenCalloutEl}
@@ -1044,7 +1207,7 @@
       </div>
     </section>
   {/if}
-  {#key `${currentUnreadOnly}:${currentInProgressOnly}:${currentSort}`}
+  {#key `${currentUnreadOnly}:${currentInProgressOnly}:${currentSort}:${currentTagKey}`}
     <ArticleList
       bind:articles
       initialPage={hasLiveSavedSnapshot ? activePage : data.page}
@@ -1063,22 +1226,34 @@
       savedOnly
       unreadOnly={currentUnreadOnly}
       inProgressOnly={currentInProgressOnly}
-      matchesArticleFilter={currentUnreadOnly || currentInProgressOnly
+      enableTagging={true}
+      tagSuggestions={tagSuggestionLabels}
+      onTagClick={(tag) => setSavedTag(tag)}
+      onArticleTagsChange={handleArticleTagsChange}
+      matchesArticleFilter={currentUnreadOnly ||
+      currentInProgressOnly ||
+      Boolean(currentTagKey)
         ? (item) =>
             Boolean(item.saved) &&
             (!currentUnreadOnly || !item.read) &&
-            (!currentInProgressOnly || isArticleInProgress(item))
+            (!currentInProgressOnly || isArticleInProgress(item)) &&
+            (!currentTagKey ||
+              hasNormalizedArticleTag(item.user_tags, currentTagKey))
         : undefined}
-      emptyTitle={currentInProgressOnly
-        ? 'No in-progress saved articles'
-        : currentUnreadOnly
-          ? 'No unread saved articles'
-          : 'No saved articles'}
-      emptyMessage={currentInProgressOnly
-        ? 'Start reading a saved article to track your progress here.'
-        : currentUnreadOnly
-          ? 'All saved bookmarks have been read.'
-          : 'Save an article to read it later.'}
+      emptyTitle={currentTag
+        ? `No saved articles tagged #${currentTag}`
+        : currentInProgressOnly
+          ? 'No in-progress saved articles'
+          : currentUnreadOnly
+            ? 'No unread saved articles'
+            : 'No saved articles'}
+      emptyMessage={currentTag
+        ? 'Clear the tag filter or tag another saved article to see it here.'
+        : currentInProgressOnly
+          ? 'Start reading a saved article to track your progress here.'
+          : currentUnreadOnly
+            ? 'All saved bookmarks have been read.'
+            : 'Save an article to read it later.'}
       emptyCtaHref={null}
     />
   {/key}

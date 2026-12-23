@@ -11,7 +11,9 @@ import {
 import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
 import * as aiRuntime from '#lib/server/ai/runtime.ts';
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
+import { getArticleTags, listUserTags } from '#lib/server/article-tags.ts';
 import { getDb } from '#lib/server/db/index.ts';
+import { listArticleHighlights } from '#lib/server/highlights.ts';
 import {
   crawlAndSaveArticleFullText,
   findVerifiedArchiveCrawl,
@@ -124,6 +126,7 @@ function buildClientArticlePayload(
     title: article.title,
     author: article.author,
     categories: article.categories,
+    user_tags: Array.isArray(article.user_tags) ? article.user_tags : [],
     summary: article.summary,
     ...(includeContent ? { content: article.content } : {}),
     ...(includeFeedContent ? { feed_content: article.feed_content } : {}),
@@ -930,6 +933,9 @@ export const load: PageServerLoad = async ({
   }
 
   const readingCheckpoint = getReadingCheckpoint(params.id, db);
+  const highlights = listArticleHighlights(params.id, db);
+  article.user_tags = getArticleTags(params.id, db);
+  const allTags = listUserTags(db).map((item) => item.tag);
   const canSummarize =
     'isManualAiConfigured' in aiRuntime &&
     typeof aiRuntime.isManualAiConfigured === 'function'
@@ -938,6 +944,7 @@ export const load: PageServerLoad = async ({
 
   return {
     article: buildClientArticlePayload(article, effectiveMode),
+    allTags,
     effectiveMode,
     neighbors,
     returnPath,
@@ -954,5 +961,6 @@ export const load: PageServerLoad = async ({
     stateHistoryAnchor: postOpenSnapshot.historyAnchor,
     ...(stateAnchorPresent !== undefined ? { stateAnchorPresent } : {}),
     readingCheckpoint,
+    highlights,
   };
 };

@@ -1,6 +1,9 @@
 import { parseHTML } from 'linkedom';
 import { describe, expect, it } from 'vitest';
 import {
+  applyArticleHighlights,
+  clearArticleHighlights,
+  findHighlightMatch,
   formatReaderQuoteMarkdown,
   isSelectionNodeInInteractiveInput,
   isSelectionNodeInTtsIgnore,
@@ -274,5 +277,101 @@ describe('resolveReaderSelection', () => {
     );
     expect(resolved).not.toBeNull();
     expect(resolved?.startNode).toBe(p2);
+  });
+
+  it('captures normalized quoteText plus up to 64 chars of prefixText and suffixText context', () => {
+    const { document } = parseHTML(`
+      <div id="reader-article-panel">
+        <p id="p1">Alpha beta gamma delta target phrase epsilon zeta eta theta.</p>
+      </div>
+    `);
+    const panel = document.getElementById('reader-article-panel')!;
+    const p1Text = document.getElementById('p1')!.firstChild!;
+
+    const resolved = resolveReaderSelection(
+      makeSelection({
+        text: 'target  phrase',
+        anchorNode: p1Text,
+        startContainer: p1Text,
+        startOffset: 23,
+        endContainer: p1Text,
+      }),
+      panel,
+    );
+
+    expect(resolved).not.toBeNull();
+    expect(resolved?.quoteText).toBe('target phrase');
+    expect(resolved?.prefixText).toBe('Alpha beta gamma delta ');
+    expect(resolved?.suffixText).toBe(' epsilon zeta eta theta.');
+    expect(resolved!.prefixText.length).toBeLessThanOrEqual(64);
+    expect(resolved!.suffixText.length).toBeLessThanOrEqual(64);
+  });
+});
+
+describe('applyArticleHighlights and findHighlightMatch', () => {
+  it('disambiguates repeated quotes using prefixText and suffixText and wraps cross-element ranges in marks', () => {
+    const { document } = parseHTML(`
+      <div id="reader-article-panel">
+        <p id="p1">First section mentions <em>repeated</em> quote before alpha.</p>
+        <p id="p2">Second section mentions <strong>repeated</strong> quote before beta.</p>
+      </div>
+    `);
+    const panel = document.getElementById('reader-article-panel')!;
+
+    const match = findHighlightMatch(panel, {
+      quoteText: 'repeated quote',
+      prefixText: 'Second section mentions ',
+      suffixText: ' before beta.',
+    });
+    expect(match).not.toBeNull();
+
+    const applied = applyArticleHighlights(panel, [
+      {
+        id: 'hl-second',
+        quoteText: 'repeated quote',
+        prefixText: 'Second section mentions ',
+        suffixText: ' before beta.',
+        note: 'Second occurrence note',
+      },
+      {
+        id: 'hl-first',
+        quoteText: 'repeated quote',
+        prefixText: 'First section mentions ',
+        suffixText: ' before alpha.',
+        note: '',
+      },
+      {
+        id: 'hl-missing',
+        quoteText: 'passage no longer present in DOM',
+      },
+    ]);
+
+    expect(applied.anchoredIds).toEqual(['hl-first', 'hl-second']);
+    expect(applied.unanchoredIds).toEqual(['hl-missing']);
+    expect(applied.documentOrderIds).toEqual([
+      'hl-first',
+      'hl-second',
+      'hl-missing',
+    ]);
+
+    const secondMarks = Array.from(
+      panel.querySelectorAll('mark[data-highlight-id="hl-second"]'),
+    );
+    expect(secondMarks.length).toBeGreaterThanOrEqual(2);
+    expect(secondMarks.map((m) => m.textContent).join('')).toBe(
+      'repeated quote',
+    );
+    expect(secondMarks[0]?.getAttribute('data-highlight-has-note')).toBe(
+      'true',
+    );
+    expect(document.getElementById('p2')?.textContent).toBe(
+      'Second section mentions repeated quote before beta.',
+    );
+
+    clearArticleHighlights(panel);
+    expect(panel.querySelectorAll('mark[data-highlight-id]')).toHaveLength(0);
+    expect(document.getElementById('p2')?.textContent).toBe(
+      'Second section mentions repeated quote before beta.',
+    );
   });
 });

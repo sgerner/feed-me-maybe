@@ -2939,6 +2939,7 @@ export type UnreadCounts = {
 
 export function getUnreadCounts(): UnreadCounts {
   const db = getDb();
+  const now = Date.now();
   const totals = db
     .prepare(
       `
@@ -2952,9 +2953,10 @@ export function getUnreadCounts(): UnreadCounts {
       JOIN feeds f ON f.id = a.feed_id
       WHERE f.enabled = 1
         AND COALESCE(f.hide_globally, 0) = 0
+        AND (f.snoozed_until IS NULL OR f.snoozed_until <= ?)
     `,
     )
-    .get() as Record<string, number>;
+    .get(now) as Record<string, number>;
   const feeds = db
     .prepare(
       `

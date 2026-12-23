@@ -53,9 +53,11 @@ export function createTestDb(prefix = 'feed-me-maybe-test-'): TestDbHandle {
       DELETE FROM sqlite_sequence WHERE name = 'article_score_history';
       DELETE FROM article_state_history;
       DELETE FROM article_ai_metadata;
+      DELETE FROM article_highlights;
       DELETE FROM user_interactions;
       DELETE FROM feed_fetch_logs;
       DELETE FROM jobs;
+      DELETE FROM article_tags;
       DELETE FROM articles;
       DELETE FROM feeds;
       DELETE FROM saved_searches;

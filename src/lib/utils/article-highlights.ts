@@ -1,0 +1,29 @@
+export const MAX_HIGHLIGHT_QUOTE_LENGTH = 4000;
+export const MAX_HIGHLIGHT_CONTEXT_LENGTH = 64;
+export const MAX_HIGHLIGHT_NOTE_LENGTH = 2000;
+export const MAX_HIGHLIGHT_BODY_ORIGIN_LENGTH = 32;
+
+export interface ArticleHighlight {
+  id: string;
+  articleId: string;
+  quoteText: string;
+  prefixText: string;
+  suffixText: string;
+  note: string;
+  bodyOrigin: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ArticleMarkdownHighlight {
+  quoteText: string;
+  note?: string | null;
+}
+
+/**
+ * Escapes raw angle brackets so plain-text user notes or quotes cannot inject
+ * inline HTML or script tags when serialized into Markdown.
+ */
+export function escapeMarkdownPlainText(value: string): string {
+  return value.replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}

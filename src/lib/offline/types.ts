@@ -115,6 +115,7 @@ export interface OfflineArticle {
   enclosure_duration_seconds?: number | null;
   language?: string | null;
   categories?: string | null;
+  user_tags?: string[];
   published_at?: number | null;
   fetched_at?: number | null;
   updated_at?: number | null;
@@ -127,6 +128,7 @@ export interface OfflineArticle {
   feed_open_mode?: string | null;
   feed_enabled?: boolean | number | null;
   feed_hide_globally?: boolean | number | null;
+  feed_snoozed_until?: number | null;
   cleared_at?: number | null;
   read?: boolean | null;
   read_at?: number | null;

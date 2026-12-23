@@ -152,6 +152,7 @@
   } from '#lib/utils/search-highlights.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import AutoHideAttribution from '#lib/components/AutoHideAttribution.svelte';
+  import ArticleTagEditor from '#lib/components/ArticleTagEditor.svelte';
   import {
     archiveAutoHidePreference,
     updateAttributionFeaturesActiveState,
@@ -201,9 +202,14 @@
     type ScrollIntoContainerOptions,
   } from '#lib/client/reader-scroll.ts';
   import {
+    applyArticleHighlights,
     formatReaderQuoteMarkdown,
     resolveReaderSelection,
   } from '#lib/client/reader-selection.ts';
+  import {
+    MAX_HIGHLIGHT_NOTE_LENGTH,
+    type ArticleHighlight,
+  } from '#lib/utils/article-highlights.ts';
   import {
     extractMutationWatermarkMetadata,
     hasMutationWatermarkPayload,
@@ -293,6 +299,7 @@
     title: string;
     author?: string | null;
     categories?: string | null;
+    user_tags?: string[];
     summary?: string | null;
     content?: string | null;
     feed_content?: string | null;
@@ -345,6 +352,7 @@
   }: {
     data: {
       article: ArticleData;
+      allTags?: string[];
       effectiveMode?: 'app' | 'iframe' | 'proxy' | 'archive';
       neighbors?: { previous: string | null; next: string | null };
       returnPath?: string;
@@ -361,6 +369,7 @@
       stateHistoryAnchor?: string | null;
       stateAnchorPresent?: boolean;
       readingCheckpoint?: ReadingCheckpointData | null;
+      highlights?: ArticleHighlight[];
       offlineFallback?: boolean;
     };
   } = $props();
@@ -588,6 +597,26 @@
   let fullTextConfirmed = $state(
     untrack(() => article.body_origin === 'crawled'),
   );
+  let readerUserTags = $state<string[]>(
+    untrack(() => (Array.isArray(article.user_tags) ? article.user_tags : [])),
+  );
+  let readerAllTags = $state<string[]>(
+    untrack(() => (Array.isArray(pageData.allTags) ? pageData.allTags : [])),
+  );
+  let lastTaggedArticleId = untrack(() => article.id);
+
+  $effect(() => {
+    const incomingId = article.id;
+    if (incomingId !== lastTaggedArticleId) {
+      lastTaggedArticleId = incomingId;
+      readerUserTags = Array.isArray(article.user_tags)
+        ? article.user_tags
+        : [];
+    }
+    if (Array.isArray(pageData.allTags)) {
+      readerAllTags = pageData.allTags;
+    }
+  });
   let archiveSnapshotConfirmed = $state(false);
   let fetchedArchiveContent = $state<string | null>(null);
   let fetchedArchiveTitle = $state<string | null>(null);
@@ -2049,6 +2078,7 @@
       title: source.title || fallback?.title || '',
       author: source.author ?? fallback?.author ?? null,
       categories: source.categories ?? fallback?.categories ?? null,
+      user_tags: source.user_tags ?? fallback?.user_tags ?? [],
       summary: source.summary ?? fallback?.summary ?? null,
       content: source.content ?? fallback?.content ?? null,
       feed_content: fallback?.feed_content ?? null,
@@ -2186,6 +2216,7 @@
           title: incomingArticle.title,
           author: incomingArticle.author ?? null,
           categories: incomingArticle.categories ?? null,
+          user_tags: incomingArticle.user_tags ?? [],
           summary: incomingArticle.summary ?? null,
           content: incomingArticle.content ?? null,
           body_origin: incomingArticle.body_origin ?? null,
@@ -4545,6 +4576,7 @@
       publishedAt: article.published_at,
       canonicalUrl: primaryExternalHref,
       contentSource: activeExportContentSource,
+      highlights: orderedHighlightsForExport,
     });
   }
 
@@ -5360,11 +5392,74 @@
   type SelectionPopoverState = {
     articleId: string;
     text: string;
+    quoteText: string;
+    prefixText: string;
+    suffixText: string;
     anchorRect: FootnotePopoverRectLike;
-    startNode: Node;
+    startNode: Node | null;
     canListen: boolean;
     openedScrollTop: number;
+    activeHighlightId?: string | null;
   };
+
+  let articleHighlights = $state<ArticleHighlight[]>(
+    untrack(() =>
+      Array.isArray(pageData.highlights) ? [...pageData.highlights] : [],
+    ),
+  );
+  let lastHighlightsArticleId = untrack(() => pageData.article.id);
+  let lastPageDataHighlightsRef = untrack(() => pageData.highlights);
+  let unanchoredHighlightIds = $state<string[]>([]);
+  let highlightDocumentOrderIds = $state<string[]>([]);
+  let highlightSaving = $state(false);
+  let highlightNoteDraft = $state('');
+  let highlightNoteEditing = $state(false);
+  let highlightNoteInputEl = $state<HTMLTextAreaElement | null>(null);
+  let editingUnanchoredId = $state<string | null>(null);
+  let unanchoredNoteDraft = $state('');
+
+  $effect(() => {
+    const nextArticleId = pageData.article.id;
+    const nextHighlights = pageData.highlights;
+    if (
+      nextArticleId !== lastHighlightsArticleId ||
+      nextHighlights !== lastPageDataHighlightsRef
+    ) {
+      lastHighlightsArticleId = nextArticleId;
+      lastPageDataHighlightsRef = nextHighlights;
+      articleHighlights = Array.isArray(nextHighlights)
+        ? [...nextHighlights]
+        : [];
+      editingUnanchoredId = null;
+      unanchoredNoteDraft = '';
+      highlightNoteEditing = false;
+      highlightNoteDraft = '';
+    }
+  });
+
+  const unanchoredHighlights = $derived.by(() => {
+    if (unanchoredHighlightIds.length === 0 || articleHighlights.length === 0) {
+      return [];
+    }
+    const idSet = new Set(unanchoredHighlightIds);
+    return articleHighlights.filter((item) => idSet.has(item.id));
+  });
+
+  const orderedHighlightsForExport = $derived.by(() => {
+    if (articleHighlights.length === 0) return [];
+    if (highlightDocumentOrderIds.length === 0) {
+      return articleHighlights;
+    }
+    const orderRank: Record<string, number> = {};
+    for (let i = 0; i < highlightDocumentOrderIds.length; i++) {
+      orderRank[highlightDocumentOrderIds[i]!] = i;
+    }
+    return [...articleHighlights].sort((a, b) => {
+      const rankA = orderRank[a.id] ?? Number.MAX_SAFE_INTEGER;
+      const rankB = orderRank[b.id] ?? Number.MAX_SAFE_INTEGER;
+      return rankA - rankB;
+    });
+  });
 
   let selectionPopover = $state<SelectionPopoverState | null>(null);
   let selectionPopoverEl = $state<HTMLElement | null>(null);
@@ -5373,6 +5468,12 @@
   let selectionPopoverStyle = $state('');
   let selectionPointerDownInside = false;
   let suppressNextSelectionInsideClick = false;
+
+  const activePopoverHighlight = $derived.by(() => {
+    const activeId = selectionPopover?.activeHighlightId;
+    if (!activeId) return null;
+    return articleHighlights.find((item) => item.id === activeId) ?? null;
+  });
 
   function isSpeechSynthesisSupported(): boolean {
     return (
@@ -5385,7 +5486,28 @@
   function updateSelectionPopoverPosition(): void {
     if (!selectionPopover || typeof window === 'undefined') return;
     let anchorRect = selectionPopover.anchorRect;
-    if (articleContentEl && typeof window.getSelection === 'function') {
+    if (selectionPopover.activeHighlightId && articleContentEl) {
+      const escapedHighlightId =
+        typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+          ? CSS.escape(selectionPopover.activeHighlightId)
+          : selectionPopover.activeHighlightId.replace(/["\\]/g, '\\$&');
+      const markEl = articleContentEl.querySelector<HTMLElement>(
+        `mark[data-highlight-id="${escapedHighlightId}"]`,
+      );
+      if (markEl) {
+        const markRect = markEl.getBoundingClientRect();
+        if (markRect.width > 0 || markRect.height > 0) {
+          anchorRect = {
+            top: markRect.top,
+            bottom: markRect.bottom,
+            left: markRect.left,
+            right: markRect.right,
+            width: markRect.width,
+            height: markRect.height,
+          };
+        }
+      }
+    } else if (articleContentEl && typeof window.getSelection === 'function') {
       const live = resolveReaderSelection(
         window.getSelection(),
         articleContentEl,
@@ -5431,8 +5553,10 @@
     }
     const pos = computeFootnotePopoverPosition({
       anchorRect,
-      popoverWidth: popoverRect?.width || 260,
-      popoverHeight: popoverRect?.height || 48,
+      popoverWidth:
+        popoverRect?.width || (selectionPopover.activeHighlightId ? 320 : 280),
+      popoverHeight:
+        popoverRect?.height || (selectionPopover.activeHighlightId ? 150 : 48),
       viewportWidth,
       viewportHeight,
       bottomClearance,
@@ -5459,6 +5583,8 @@
       selectionPopover = null;
       selectionPopoverStyle = '';
     }
+    highlightNoteEditing = false;
+    highlightNoteDraft = '';
     suppressNextSelectionInsideClick = false;
     if (
       options.clearSelection &&
@@ -5478,6 +5604,7 @@
 
   function handleSelectionPopoverFocusOut(event: FocusEvent): void {
     if (!selectionPopover || !selectionPopoverEl) return;
+    if (selectionPopover.activeHighlightId) return;
     const nextFocus = resolveClickTargetElement(event.relatedTarget);
     if (nextFocus && selectionPopoverEl.contains(nextFocus)) {
       return;
@@ -5491,6 +5618,208 @@
       return;
     }
     closeSelectionPopover();
+  }
+
+  async function createHighlightFromSelection(): Promise<void> {
+    const current = selectionPopover;
+    if (!current || highlightSaving) return;
+    if (current.articleId !== article.id) {
+      closeSelectionPopover({ clearSelection: true, restoreFocus: true });
+      return;
+    }
+    const quoteText = (current.quoteText || current.text).trim();
+    if (!quoteText) return;
+
+    highlightSaving = true;
+    try {
+      const response = await fetch(
+        `/api/articles/${encodeURIComponent(article.id)}/highlights`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            quoteText,
+            prefixText: current.prefixText,
+            suffixText: current.suffixText,
+            bodyOrigin: activeExportContentSource,
+          }),
+        },
+      );
+      const data = (await response.json().catch(() => null)) as {
+        highlight?: ArticleHighlight;
+        error?: string;
+      } | null;
+      if (!response.ok || !data?.highlight) {
+        addToast(data?.error || 'Unable to save highlight', 'error');
+        return;
+      }
+      const created = data.highlight;
+      articleHighlights = [...articleHighlights, created];
+      highlightNoteDraft = created.note;
+      highlightNoteEditing = true;
+      selectionPopover = {
+        ...current,
+        activeHighlightId: created.id,
+      };
+      if (
+        typeof window !== 'undefined' &&
+        typeof window.getSelection === 'function'
+      ) {
+        try {
+          window.getSelection()?.removeAllRanges();
+        } catch {
+          // Ignore selection clearing errors.
+        }
+      }
+      addToast('Passage highlighted', 'success');
+      await tick();
+      updateSelectionPopoverPosition();
+      highlightNoteInputEl?.focus({ preventScroll: true });
+    } catch {
+      addToast('Unable to save highlight', 'error');
+    } finally {
+      highlightSaving = false;
+    }
+  }
+
+  async function saveHighlightNote(
+    highlightId: string,
+    noteText: string,
+    closeAfter = true,
+  ): Promise<boolean> {
+    if (highlightSaving) return false;
+    highlightSaving = true;
+    try {
+      const response = await fetch(
+        `/api/articles/${encodeURIComponent(article.id)}/highlights/${encodeURIComponent(highlightId)}`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ note: noteText }),
+        },
+      );
+      const data = (await response.json().catch(() => null)) as {
+        highlight?: ArticleHighlight;
+        error?: string;
+      } | null;
+      if (!response.ok || !data?.highlight) {
+        addToast(data?.error || 'Unable to save note', 'error');
+        return false;
+      }
+      const updated = data.highlight;
+      articleHighlights = articleHighlights.map((item) =>
+        item.id === updated.id ? updated : item,
+      );
+      addToast(updated.note ? 'Note saved' : 'Note cleared', 'success');
+      if (closeAfter) {
+        closeSelectionPopover({ restoreFocus: true });
+      }
+      return true;
+    } catch {
+      addToast('Unable to save note', 'error');
+      return false;
+    } finally {
+      highlightSaving = false;
+    }
+  }
+
+  async function saveUnanchoredNote(highlightId: string): Promise<void> {
+    const ok = await saveHighlightNote(highlightId, unanchoredNoteDraft, false);
+    if (ok) {
+      editingUnanchoredId = null;
+      unanchoredNoteDraft = '';
+    }
+  }
+
+  async function deleteHighlightById(highlightId: string): Promise<void> {
+    if (highlightSaving) return;
+    highlightSaving = true;
+    try {
+      const response = await fetch(
+        `/api/articles/${encodeURIComponent(article.id)}/highlights/${encodeURIComponent(highlightId)}`,
+        {
+          method: 'DELETE',
+        },
+      );
+      const data = (await response.json().catch(() => null)) as {
+        deleted?: boolean;
+        error?: string;
+      } | null;
+      if (!response.ok) {
+        addToast(data?.error || 'Unable to delete highlight', 'error');
+        return;
+      }
+      articleHighlights = articleHighlights.filter(
+        (item) => item.id !== highlightId,
+      );
+      if (editingUnanchoredId === highlightId) {
+        editingUnanchoredId = null;
+        unanchoredNoteDraft = '';
+      }
+      if (selectionPopover?.activeHighlightId === highlightId) {
+        closeSelectionPopover({ restoreFocus: true });
+      }
+      addToast('Highlight deleted', 'success');
+    } catch {
+      addToast('Unable to delete highlight', 'error');
+    } finally {
+      highlightSaving = false;
+    }
+  }
+
+  function openExistingHighlightPopover(
+    highlight: ArticleHighlight,
+    markEl: HTMLElement,
+  ): void {
+    const rect = markEl.getBoundingClientRect();
+    const main = getMainScrollContainer();
+    highlightNoteDraft = highlight.note;
+    highlightNoteEditing = false;
+    selectionPopover = {
+      articleId: article.id,
+      text: highlight.quoteText,
+      quoteText: highlight.quoteText,
+      prefixText: highlight.prefixText,
+      suffixText: highlight.suffixText,
+      anchorRect: {
+        top: rect.top,
+        bottom: rect.bottom,
+        left: rect.left,
+        right: rect.right,
+        width: rect.width,
+        height: rect.height,
+      },
+      startNode: markEl,
+      canListen: false,
+      openedScrollTop: main?.scrollTop ?? 0,
+      activeHighlightId: highlight.id,
+    };
+    updateSelectionPopoverPosition();
+    void tick().then(() => {
+      if (!selectionPopover) return;
+      updateSelectionPopoverPosition();
+    });
+  }
+
+  function startEditingPopoverNote(): void {
+    if (!activePopoverHighlight) return;
+    highlightNoteDraft = activePopoverHighlight.note;
+    highlightNoteEditing = true;
+    void tick().then(() => {
+      updateSelectionPopoverPosition();
+      highlightNoteInputEl?.focus({ preventScroll: true });
+    });
+  }
+
+  function handleHighlightNoteKeydown(event: KeyboardEvent): void {
+    if (
+      event.key === 'Enter' &&
+      (event.metaKey || event.ctrlKey) &&
+      activePopoverHighlight
+    ) {
+      event.preventDefault();
+      void saveHighlightNote(activePopoverHighlight.id, highlightNoteDraft);
+    }
   }
 
   async function copySelectedQuote(): Promise<void> {
@@ -5536,9 +5865,11 @@
       title: article.title,
       titleElement: articleTitleEl,
     });
-    const blockIndex = findSpeechBlockIndexForNode(blocks, current.startNode, {
-      root: articleContentEl,
-    });
+    const blockIndex = current.startNode
+      ? findSpeechBlockIndexForNode(blocks, current.startNode, {
+          root: articleContentEl,
+        })
+      : -1;
     if (blocks.length === 0 || blockIndex < 0) {
       addToast('There is no readable text for this selection', 'info');
       closeSelectionPopover({ restoreFocus: true });
@@ -5597,6 +5928,9 @@
       if (!resolved) {
         const isCollapsedOrEmpty =
           !selection || selection.isCollapsed || selection.rangeCount === 0;
+        if (selectionPopover?.activeHighlightId && isCollapsedOrEmpty) {
+          return;
+        }
         if (
           selectionPopover &&
           isCollapsedOrEmpty &&
@@ -5622,15 +5956,21 @@
 
       const main = getMainScrollContainer();
       const previous = selectionPopover;
+      highlightNoteEditing = false;
+      highlightNoteDraft = '';
       selectionPopover = {
         articleId: article.id,
         text: resolved.text,
+        quoteText: resolved.quoteText,
+        prefixText: resolved.prefixText,
+        suffixText: resolved.suffixText,
         anchorRect: resolved.anchorRect,
         startNode: resolved.startNode,
         canListen,
         openedScrollTop: previous
           ? previous.openedScrollTop
           : (main?.scrollTop ?? 0),
+        activeHighlightId: null,
       };
       if (selectionPointerDownInside) {
         suppressNextSelectionInsideClick = true;
@@ -5651,8 +5991,51 @@
       selectionPointerDownInside = false;
     };
 
+    const onPanelHighlightClick = (event: MouseEvent) => {
+      const target = resolveClickTargetElement(event.target);
+      if (!target) return;
+      const markEl = target.closest<HTMLElement>('mark[data-highlight-id]');
+      if (!markEl || !panel.contains(markEl)) return;
+      if (typeof window.getSelection === 'function') {
+        const liveSelection = window.getSelection();
+        if (
+          liveSelection &&
+          !liveSelection.isCollapsed &&
+          String(liveSelection.toString?.() ?? '').trim()
+        ) {
+          return;
+        }
+      }
+      const highlightId = markEl.getAttribute('data-highlight-id');
+      if (!highlightId) return;
+      const highlight = articleHighlights.find(
+        (item) => item.id === highlightId,
+      );
+      if (!highlight) return;
+      event.stopPropagation();
+      openExistingHighlightPopover(highlight, markEl);
+    };
+
+    const onPanelHighlightKeydown = (event: KeyboardEvent) => {
+      if (event.key !== 'Enter' && event.key !== ' ') return;
+      const target = resolveClickTargetElement(event.target);
+      if (!target) return;
+      const markEl = target.closest<HTMLElement>('mark[data-highlight-id]');
+      if (!markEl || !panel.contains(markEl)) return;
+      const highlightId = markEl.getAttribute('data-highlight-id');
+      if (!highlightId) return;
+      const highlight = articleHighlights.find(
+        (item) => item.id === highlightId,
+      );
+      if (!highlight) return;
+      event.preventDefault();
+      openExistingHighlightPopover(highlight, markEl);
+    };
+
     panel.addEventListener('pointerdown', onPanelPointerDown);
     panel.addEventListener('mousedown', onPanelPointerDown);
+    panel.addEventListener('click', onPanelHighlightClick);
+    panel.addEventListener('keydown', onPanelHighlightKeydown);
     document.addEventListener('pointerup', onDocumentPointerUp);
     document.addEventListener('mouseup', onDocumentPointerUp);
     document.addEventListener('selectionchange', syncSelectionPopover);
@@ -5662,10 +6045,29 @@
       suppressNextSelectionInsideClick = false;
       panel.removeEventListener('pointerdown', onPanelPointerDown);
       panel.removeEventListener('mousedown', onPanelPointerDown);
+      panel.removeEventListener('click', onPanelHighlightClick);
+      panel.removeEventListener('keydown', onPanelHighlightKeydown);
       document.removeEventListener('pointerup', onDocumentPointerUp);
       document.removeEventListener('mouseup', onDocumentPointerUp);
       document.removeEventListener('selectionchange', syncSelectionPopover);
     };
+  });
+
+  $effect(() => {
+    const panel = articleContentEl;
+    const _rendered = renderedArticleContent;
+    const _summary = !activeBodyContent ? (article.summary ?? '') : '';
+    const highlightsSnapshot = articleHighlights;
+    void _rendered;
+    void _summary;
+    if (!isReaderMode || !panel) {
+      unanchoredHighlightIds = [];
+      highlightDocumentOrderIds = highlightsSnapshot.map((item) => item.id);
+      return;
+    }
+    const applied = applyArticleHighlights(panel, highlightsSnapshot);
+    unanchoredHighlightIds = applied.unanchoredIds;
+    highlightDocumentOrderIds = applied.documentOrderIds;
   });
 
   $effect(() => {
@@ -5675,7 +6077,7 @@
     const onDocumentClick = (event: MouseEvent) => {
       if (!selectionPopover) return;
       const target = resolveClickTargetElement(event.target);
-      if (!target) return;
+      if (!target || !target.isConnected) return;
       if (selectionPopoverEl?.contains(target)) return;
       if (
         suppressNextSelectionInsideClick &&
@@ -8431,6 +8833,32 @@
               {displayArticleTitle}
             </h1>
           {/key}
+          <div class="mt-3" data-no-reader-swipe data-tts-ignore>
+            <ArticleTagEditor
+              articleId={article.id}
+              tags={readerUserTags}
+              suggestions={readerAllTags}
+              disabled={isOfflineReader}
+              tagHrefBase="/saved"
+              onTagsChange={(id, nextTags) => {
+                if (article.id === id) {
+                  readerUserTags = nextTags;
+                  const merged = [...readerAllTags];
+                  for (const tag of nextTags) {
+                    if (
+                      !merged.some(
+                        (existing) =>
+                          existing.toLowerCase() === tag.toLowerCase(),
+                      )
+                    ) {
+                      merged.push(tag);
+                    }
+                  }
+                  readerAllTags = merged;
+                }
+              }}
+            />
+          </div>
         </div>
 
         <div
@@ -9072,6 +9500,102 @@
           {/if}
         </div>
 
+        {#if unanchoredHighlights.length > 0}
+          <section
+            class="reader-unanchored-highlights"
+            data-unanchored-highlights
+            data-tts-ignore
+            aria-label="Unanchored highlights"
+          >
+            <div class="reader-unanchored-highlights-header">
+              <h2 class="reader-unanchored-highlights-title">
+                Unanchored highlights ({unanchoredHighlights.length})
+              </h2>
+              <p class="reader-unanchored-highlights-hint">
+                Saved on another view of this article and not matched in the
+                active text.
+              </p>
+            </div>
+            <ul class="reader-unanchored-highlights-list">
+              {#each unanchoredHighlights as hl (hl.id)}
+                <li
+                  class="reader-unanchored-highlight-item"
+                  data-unanchored-highlight-id={hl.id}
+                >
+                  <blockquote class="reader-unanchored-highlight-quote">
+                    {hl.quoteText}
+                  </blockquote>
+                  {#if editingUnanchoredId === hl.id}
+                    <div class="reader-highlight-editor-inline">
+                      <textarea
+                        class="reader-highlight-note-input"
+                        data-unanchored-note-input
+                        bind:value={unanchoredNoteDraft}
+                        maxlength={MAX_HIGHLIGHT_NOTE_LENGTH}
+                        rows="2"
+                        placeholder="Add a short note (optional)..."
+                        aria-label="Highlight note"></textarea>
+                      <div class="reader-highlight-actions">
+                        <button
+                          type="button"
+                          class="reader-selection-popover-btn reader-selection-popover-btn-primary"
+                          data-unanchored-save-note
+                          disabled={highlightSaving}
+                          onclick={() => void saveUnanchoredNote(hl.id)}
+                        >
+                          Save note
+                        </button>
+                        <button
+                          type="button"
+                          class="reader-selection-popover-btn"
+                          onclick={() => {
+                            editingUnanchoredId = null;
+                            unanchoredNoteDraft = '';
+                          }}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  {:else}
+                    {#if hl.note}
+                      <p
+                        class="reader-unanchored-highlight-note"
+                        data-unanchored-highlight-note
+                      >
+                        {hl.note}
+                      </p>
+                    {/if}
+                    <div class="reader-highlight-actions">
+                      <button
+                        type="button"
+                        class="reader-selection-popover-btn"
+                        data-unanchored-edit-note
+                        disabled={highlightSaving}
+                        onclick={() => {
+                          editingUnanchoredId = hl.id;
+                          unanchoredNoteDraft = hl.note;
+                        }}
+                      >
+                        {hl.note ? 'Edit note' : 'Add note'}
+                      </button>
+                      <button
+                        type="button"
+                        class="reader-selection-popover-btn reader-selection-popover-btn-danger"
+                        data-unanchored-delete
+                        disabled={highlightSaving}
+                        onclick={() => void deleteHighlightById(hl.id)}
+                      >
+                        Delete highlight
+                      </button>
+                    </div>
+                  {/if}
+                </li>
+              {/each}
+            </ul>
+          </section>
+        {/if}
+
         {#if isRedditPost}
           {#key article.id}
             <RedditComments
@@ -9392,12 +9916,18 @@
       bind:this={selectionPopoverEl}
       class="reader-selection-popover"
       class:reader-selection-popover-docked={selectionPopoverMode === 'docked'}
+      class:reader-selection-popover-highlight={Boolean(activePopoverHighlight)}
       data-selection-popover
+      data-highlight-popover={activePopoverHighlight
+        ? activePopoverHighlight.id
+        : undefined}
       data-selection-placement={selectionPopoverPlacement}
       data-no-reader-swipe
       data-tts-ignore
       role="toolbar"
-      aria-label="Selection actions"
+      aria-label={activePopoverHighlight
+        ? 'Highlight actions'
+        : 'Selection actions'}
       style={selectionPopoverStyle}
       onfocusout={handleSelectionPopoverFocusOut}
       in:fly={{
@@ -9406,43 +9936,98 @@
       }}
       out:fade={{ duration: 100 }}
     >
-      <button
-        type="button"
-        class="reader-selection-popover-btn"
-        data-selection-copy-quote
-        onpointerdown={(event) => event.preventDefault()}
-        onmousedown={(event) => event.preventDefault()}
-        onclick={() => void copySelectedQuote()}
-      >
-        <svg
-          xmlns="http://www.w3.org/2000/svg"
-          width="14"
-          height="14"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="2"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-          aria-hidden="true"
-        >
-          <path
-            d="M3 21c3 0 7-1 7-8V5c0-1.25-.756-2.017-2-2H4c-1.25 0-2 .75-2 1.972V11c0 1.25.75 2 2 2 1 0 1 0 1 1v1c0 1-1 2-2 2s-1 .008-1 1.031V20c0 1 0 1 1 1z"
-          />
-          <path
-            d="M15 21c3 0 7-1 7-8V5c0-1.25-.757-2.017-2-2h-4c-1.25 0-2 .75-2 1.972V11c0 1.25.75 2 2 2h.75c0 2.25.25 4-2.75 4v3c0 1 0 1 1 1z"
-          />
-        </svg>
-        <span>Copy quote</span>
-      </button>
-      {#if selectionPopover.canListen}
+      {#if activePopoverHighlight}
+        <div class="reader-highlight-popover-body">
+          {#if highlightNoteEditing}
+            <div
+              class="reader-highlight-editor-inline"
+              data-highlight-note-editor
+            >
+              <textarea
+                bind:this={highlightNoteInputEl}
+                class="reader-highlight-note-input"
+                data-highlight-note-input
+                bind:value={highlightNoteDraft}
+                maxlength={MAX_HIGHLIGHT_NOTE_LENGTH}
+                rows="2"
+                placeholder="Add a short note (optional)..."
+                aria-label="Highlight note"
+                onkeydown={handleHighlightNoteKeydown}></textarea>
+              <div class="reader-highlight-actions">
+                <button
+                  type="button"
+                  class="reader-selection-popover-btn reader-selection-popover-btn-primary"
+                  data-highlight-save-note
+                  disabled={highlightSaving}
+                  onclick={() =>
+                    void saveHighlightNote(
+                      activePopoverHighlight.id,
+                      highlightNoteDraft,
+                    )}
+                >
+                  Save note
+                </button>
+                <button
+                  type="button"
+                  class="reader-selection-popover-btn"
+                  data-highlight-skip-note
+                  disabled={highlightSaving}
+                  onclick={() => closeSelectionPopover({ restoreFocus: true })}
+                >
+                  {activePopoverHighlight.note ? 'Cancel' : 'Skip'}
+                </button>
+                <button
+                  type="button"
+                  class="reader-selection-popover-btn reader-selection-popover-btn-danger"
+                  data-highlight-delete
+                  disabled={highlightSaving}
+                  onclick={() =>
+                    void deleteHighlightById(activePopoverHighlight.id)}
+                >
+                  Delete
+                </button>
+              </div>
+            </div>
+          {:else}
+            {#if activePopoverHighlight.note}
+              <p class="reader-highlight-note-text" data-highlight-note-text>
+                {activePopoverHighlight.note}
+              </p>
+            {/if}
+            <div class="reader-highlight-actions">
+              <button
+                type="button"
+                class="reader-selection-popover-btn reader-selection-popover-btn-primary"
+                data-highlight-edit-note
+                disabled={highlightSaving}
+                onclick={(event) => {
+                  event.stopPropagation();
+                  startEditingPopoverNote();
+                }}
+              >
+                {activePopoverHighlight.note ? 'Edit note' : 'Add note'}
+              </button>
+              <button
+                type="button"
+                class="reader-selection-popover-btn reader-selection-popover-btn-danger"
+                data-highlight-delete
+                disabled={highlightSaving}
+                onclick={() =>
+                  void deleteHighlightById(activePopoverHighlight.id)}
+              >
+                Delete highlight
+              </button>
+            </div>
+          {/if}
+        </div>
+      {:else}
         <button
           type="button"
-          class="reader-selection-popover-btn reader-selection-popover-btn-primary"
-          data-selection-listen
+          class="reader-selection-popover-btn"
+          data-selection-copy-quote
           onpointerdown={(event) => event.preventDefault()}
           onmousedown={(event) => event.preventDefault()}
-          onclick={listenFromSelectedPassage}
+          onclick={() => void copySelectedQuote()}
         >
           <svg
             xmlns="http://www.w3.org/2000/svg"
@@ -9456,12 +10041,71 @@
             stroke-linejoin="round"
             aria-hidden="true"
           >
-            <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
-            <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
-            <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
+            <path
+              d="M3 21c3 0 7-1 7-8V5c0-1.25-.756-2.017-2-2H4c-1.25 0-2 .75-2 1.972V11c0 1.25.75 2 2 2 1 0 1 0 1 1v1c0 1-1 2-2 2s-1 .008-1 1.031V20c0 1 0 1 1 1z"
+            />
+            <path
+              d="M15 21c3 0 7-1 7-8V5c0-1.25-.757-2.017-2-2h-4c-1.25 0-2 .75-2 1.972V11c0 1.25.75 2 2 2h.75c0 2.25.25 4-2.75 4v3c0 1 0 1 1 1z"
+            />
           </svg>
-          <span>Listen from here</span>
+          <span>Copy quote</span>
         </button>
+        <button
+          type="button"
+          class="reader-selection-popover-btn reader-selection-popover-btn-highlight"
+          data-selection-highlight
+          disabled={highlightSaving}
+          onpointerdown={(event) => event.preventDefault()}
+          onmousedown={(event) => event.preventDefault()}
+          onclick={() => void createHighlightFromSelection()}
+        >
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            width="14"
+            height="14"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="m9 11-6 6v3h9l3-3" />
+            <path
+              d="m22 12-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4"
+            />
+          </svg>
+          <span>Highlight</span>
+        </button>
+        {#if selectionPopover.canListen}
+          <button
+            type="button"
+            class="reader-selection-popover-btn reader-selection-popover-btn-primary"
+            data-selection-listen
+            onpointerdown={(event) => event.preventDefault()}
+            onmousedown={(event) => event.preventDefault()}
+            onclick={listenFromSelectedPassage}
+          >
+            <svg
+              xmlns="http://www.w3.org/2000/svg"
+              width="14"
+              height="14"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+              <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+              <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
+            </svg>
+            <span>Listen from here</span>
+          </button>
+        {/if}
       {/if}
     </div>
   {/if}

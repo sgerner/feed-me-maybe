@@ -1,4 +1,5 @@
 import type Database from 'better-sqlite3';
+import { normalizeArticleTagKey } from '#lib/article-tags.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   buildPureHideOnOpenWhereClause,
@@ -275,6 +276,27 @@ function appendStructuredFilterPredicates(
     for (const catVal of filters.excludeCategories) {
       conds.push(`NOT ${categoryPredicateSql()}`);
       pushCategoryPredicateParams(params, catVal);
+    }
+  }
+
+  if (filters.tags && filters.tags.length > 0) {
+    for (const tagVal of filters.tags) {
+      const normalizedTag = normalizeArticleTagKey(tagVal);
+      if (!normalizedTag) continue;
+      conds.push(
+        'EXISTS (SELECT 1 FROM article_tags at WHERE at.article_id = a.id AND at.normalized_tag = ?)',
+      );
+      params.push(normalizedTag);
+    }
+  }
+  if (filters.excludeTags && filters.excludeTags.length > 0) {
+    for (const tagVal of filters.excludeTags) {
+      const normalizedTag = normalizeArticleTagKey(tagVal);
+      if (!normalizedTag) continue;
+      conds.push(
+        'NOT EXISTS (SELECT 1 FROM article_tags at WHERE at.article_id = a.id AND at.normalized_tag = ?)',
+      );
+      params.push(normalizedTag);
     }
   }
 

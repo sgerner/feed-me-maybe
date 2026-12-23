@@ -2441,6 +2441,51 @@ const migrations: Migration[] = [
       ensureColumn(db, 'feeds', 'auto_save_rules', "TEXT DEFAULT ''");
     },
   },
+  {
+    version: 244,
+    name: 'article_highlights',
+    apply: (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS article_highlights (
+          id TEXT PRIMARY KEY,
+          article_id TEXT NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
+          quote_text TEXT NOT NULL,
+          prefix_text TEXT NOT NULL DEFAULT '',
+          suffix_text TEXT NOT NULL DEFAULT '',
+          note TEXT NOT NULL DEFAULT '',
+          body_origin TEXT NOT NULL DEFAULT '',
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_article_highlights_article_created
+          ON article_highlights(article_id, created_at);
+      `);
+    },
+  },
+  {
+    version: 245,
+    name: 'feed_snoozed_until',
+    apply: (db) => {
+      ensureColumn(db, 'feeds', 'snoozed_until', 'INTEGER');
+    },
+  },
+  {
+    version: 246,
+    name: 'article_tags',
+    apply: (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS article_tags (
+          article_id TEXT NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
+          tag TEXT NOT NULL,
+          normalized_tag TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          PRIMARY KEY (article_id, normalized_tag)
+        );
+        CREATE INDEX IF NOT EXISTS idx_article_tags_normalized_article
+          ON article_tags(normalized_tag, article_id);
+      `);
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {
@@ -2520,6 +2565,7 @@ export function initializeDatabase(): void {
   ensureColumn(db, 'feeds', 'custom_title', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'feeds', 'source_type', "TEXT DEFAULT 'rss'");
   ensureColumn(db, 'feeds', 'hide_globally', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn(db, 'feeds', 'snoozed_until', 'INTEGER');
   ensureColumn(db, 'feeds', 'use_proxy', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'feeds', 'fetch_full_text', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'feeds', 'css_selector', "TEXT DEFAULT ''");

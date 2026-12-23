@@ -50,14 +50,18 @@ const MAX_SUMMARY_CHARS = 3000;
 const MAX_BODY_CHARS = 30_000;
 const MAX_TARGETED_IDS = 50;
 const MAX_TARGETED_BODY_CHARS = 512 * 1024;
-const OFFLINE_UNREAD_VISIBLE_WHERE = `
+function buildOfflineUnreadVisibleWhere(referenceTimeMs: number): string {
+  const safeNow = Math.trunc(referenceTimeMs);
+  return `
   a.read = 0 AND f.enabled = 1
   AND COALESCE(f.hide_globally, 0) = 0
+  AND (f.snoozed_until IS NULL OR f.snoozed_until <= ${safeNow})
   AND COALESCE(a.hidden, 0) = 0
   AND COALESCE(a.rejected, 0) = 0
   AND COALESCE(a.thumbs_down, 0) = 0
   AND a.cleared_at IS NULL
 `;
+}
 
 function normalizeOfflineSummarySlice(
   value: string | null | undefined,
@@ -240,9 +244,12 @@ export const GET: RequestHandler = async ({ locals, request, url }) => {
                    f.site_url AS feed_site_url, f.category AS feed_category,
                    f.language AS feed_language,
                    f.open_mode AS feed_open_mode, f.enabled AS feed_enabled,
-                   f.hide_globally AS feed_hide_globally`;
+                   f.hide_globally AS feed_hide_globally,
+                   f.snoozed_until AS feed_snoozed_until`;
   const aiSummaryJoin = `LEFT JOIN article_ai_metadata am ON am.article_id = a.id AND am.analysis_status = 'ready'`;
   const referenceTimeMs = Date.now();
+  const offlineUnreadVisibleWhere =
+    buildOfflineUnreadVisibleWhere(referenceTimeMs);
   const scoreExpr = rankingScoreExpression('a', referenceTimeMs);
   const savedArticles = db
     .prepare(
@@ -270,6 +277,8 @@ export const GET: RequestHandler = async ({ locals, request, url }) => {
       Number(row.read) === 0 &&
       Number(row.feed_enabled ?? 0) === 1 &&
       Number(row.feed_hide_globally ?? 0) === 0 &&
+      (row.feed_snoozed_until == null ||
+        Number(row.feed_snoozed_until) <= referenceTimeMs) &&
       Number(row.hidden ?? 0) === 0 &&
       Number(row.rejected ?? 0) === 0 &&
       Number(row.thumbs_down ?? 0) === 0 &&
@@ -319,12 +328,17 @@ export const GET: RequestHandler = async ({ locals, request, url }) => {
           AND a.read = 1
           AND f.enabled = 1
           AND COALESCE(f.hide_globally, 0) = 0
+          AND (f.snoozed_until IS NULL OR f.snoozed_until <= ?)
           AND (COALESCE(a.hidden, 0) = 0 OR ${buildPureHideOnOpenWhereClause('a')})
           AND COALESCE(a.rejected, 0) = 0
           AND COALESCE(a.thumbs_down, 0) = 0
           AND a.cleared_at IS NULL`,
       )
-      .all(MAX_BODY_CHARS, ...candidateBriefingIds) as OfflineArticle[];
+      .all(
+        MAX_BODY_CHARS,
+        ...candidateBriefingIds,
+        referenceTimeMs,
+      ) as OfflineArticle[];
     const priorityMap = new Map(
       candidateBriefingIds.map((id, idx) => [id, idx]),
     );
@@ -344,7 +358,7 @@ export const GET: RequestHandler = async ({ locals, request, url }) => {
   let unreadArticles: OfflineArticle[] = [];
   if (unreadLimit > 0 && eligibleSavedUnreadIds.length === 0) {
     const unreadDiversityCte = buildFeedDiversityCte(
-      OFFLINE_UNREAD_VISIBLE_WHERE,
+      offlineUnreadVisibleWhere,
       {
         partitionBy: 'a.feed_id',
         referenceTimeMs,
@@ -380,7 +394,7 @@ export const GET: RequestHandler = async ({ locals, request, url }) => {
     const savedScoreById = new Map<string, number>();
     if (unreadLimit > 0) {
       const unreadDiversityCte = buildFeedDiversityCte(
-        OFFLINE_UNREAD_VISIBLE_WHERE,
+        offlineUnreadVisibleWhere,
         {
           partitionBy: 'a.feed_id',
           referenceTimeMs,
@@ -466,7 +480,7 @@ export const GET: RequestHandler = async ({ locals, request, url }) => {
       ];
       if (eligibleSavedFeedIds.length > 0) {
         const scopedSavedDiversityCte = buildFeedDiversityCte(
-          `${OFFLINE_UNREAD_VISIBLE_WHERE} AND a.feed_id IN (SELECT value FROM json_each(?))`,
+          `${offlineUnreadVisibleWhere} AND a.feed_id IN (SELECT value FROM json_each(?))`,
           {
             partitionBy: 'a.feed_id',
             referenceTimeMs,
@@ -719,8 +733,11 @@ export const POST: RequestHandler = async ({ locals, request }) => {
 
   const hideReasonExpr = buildOptionalHideReasonExpression('a');
   const scoreExpr = rankingScoreExpression('a', stateSnapshot.snapshotAt);
+  const postOfflineUnreadVisibleWhere = buildOfflineUnreadVisibleWhere(
+    stateSnapshot.snapshotAt,
+  );
   const postUnreadDiversityCte = buildFeedDiversityCte(
-    `a.feed_id IN (SELECT feed_id FROM requested_unread_feeds) AND ${OFFLINE_UNREAD_VISIBLE_WHERE}`,
+    `a.feed_id IN (SELECT feed_id FROM requested_unread_feeds) AND ${postOfflineUnreadVisibleWhere}`,
     {
       partitionBy: 'a.feed_id',
       referenceTimeMs: stateSnapshot.snapshotAt,
@@ -736,7 +753,7 @@ export const POST: RequestHandler = async ({ locals, request }) => {
          FROM articles a
          JOIN feeds f ON f.id = a.feed_id
          WHERE a.id IN (SELECT id FROM requested_ids)
-           AND ${OFFLINE_UNREAD_VISIBLE_WHERE}
+           AND ${postOfflineUnreadVisibleWhere}
        ),
        ${postUnreadDiversityCte}
        SELECT a.id, a.feed_id, a.url, a.external_url, a.comments_url, a.title, a.author,

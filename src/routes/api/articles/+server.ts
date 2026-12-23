@@ -1,11 +1,13 @@
 import { error } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
+import { normalizeArticleTagKey } from '#lib/article-tags.ts';
 import { normalizeCategory } from '#lib/category.ts';
 import {
   parseHistorySort,
   parseStrictHistorySort,
 } from '#lib/history-filters.ts';
 import { hasReadApiAuth } from '#lib/server/auth/tokens.ts';
+import { attachUserTagsToArticles } from '#lib/server/article-tags.ts';
 import { buildOptionalHideReasonExpression } from '#lib/server/article-state.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import { getFeedArticles } from '#lib/server/feed/articles.ts';
@@ -158,6 +160,7 @@ export const GET: RequestHandler = async ({ locals, url }) => {
   const inProgressOnly = url.searchParams.get('inProgress') === '1';
   const savedOnly = url.searchParams.get('saved') === '1';
   const historyOnly = url.searchParams.get('history') === '1';
+  const tagKey = normalizeArticleTagKey(url.searchParams.get('tag') ?? '');
   if (savedOnly && historyOnly) {
     return Response.json(
       { error: 'Cannot combine saved and history stream scopes' },
@@ -343,8 +346,14 @@ export const GET: RequestHandler = async ({ locals, url }) => {
         'a.reading_progress_ratio >= 0.05 AND a.reading_progress_ratio < 0.95',
       );
     }
-    let savedWhere = savedWhereParts.join(' AND ');
     const savedParams: unknown[] = [];
+    if (tagKey) {
+      savedWhereParts.push(
+        'EXISTS (SELECT 1 FROM article_tags at WHERE at.article_id = a.id AND at.normalized_tag = ?)',
+      );
+      savedParams.push(tagKey);
+    }
+    let savedWhere = savedWhereParts.join(' AND ');
     const hideReasonExpr = buildOptionalHideReasonExpression('a');
     const readingTimeExpr = readingTimeSelectExpression(db, 'a');
     const stateChangedExpr = `CASE WHEN COALESCE(a.hidden, 0) = 1 OR COALESCE(a.rejected, 0) = 1 OR COALESCE(a.thumbs_down, 0) = 1 THEN COALESCE(a.hidden_at, a.rejected_at, a.fetched_at) ELSE NULL END`;
@@ -383,17 +392,23 @@ export const GET: RequestHandler = async ({ locals, url }) => {
         });
       }
       const placeholders = articleIds.map(() => '?').join(', ');
-      const articles = db
-        .prepare(
-          `
+      const articles = attachUserTagsToArticles(
+        db
+          .prepare(
+            `
           SELECT ${savedSelectColumns}
           FROM articles a
           JOIN feeds f ON f.id = a.feed_id
           WHERE ${savedWhere} AND a.id IN (${placeholders})
           ORDER BY ${savedOrderByClause('a', sort, snapshotAt)}
         `,
-        )
-        .all(...savedParams, ...articleIds);
+          )
+          .all(...savedParams, ...articleIds) as Array<{
+          id: string;
+          user_tags?: string[];
+        }>,
+        db,
+      );
       return Response.json({ articles, nextCursor: null, ...statePayload });
     }
 
@@ -488,12 +503,13 @@ export const GET: RequestHandler = async ({ locals, url }) => {
             id: String(lastRow.id),
           })
         : null;
-    const articles = pageRows.map(
-      ({ _cursor_score, _cursor_ts, ...article }) => {
+    const articles = attachUserTagsToArticles(
+      pageRows.map(({ _cursor_score, _cursor_ts, ...article }) => {
         void _cursor_score;
         void _cursor_ts;
-        return article;
-      },
+        return article as { id: string; user_tags?: string[] };
+      }),
+      db,
     );
 
     return Response.json({
