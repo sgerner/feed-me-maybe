@@ -3486,6 +3486,8 @@ export function commitFetchedFeedResult(options: {
       flushPendingInserts();
 
       if (newArticleIds.length > 0) {
+        let filterAutoSavedIds = new Set<string>();
+        let filterMarkedReadIds = new Set<string>();
         const filterHiddenIds = applyFeedFilterRulesToArticles(
           db,
           feedId,
@@ -3497,8 +3499,26 @@ export function commitFetchedFeedResult(options: {
             url: meta.url,
             categories: meta.categories,
           })),
-          { now: batchFetchedAt },
+          {
+            now: batchFetchedAt,
+            onActions: ({ autoSavedIds, markedReadIds }) => {
+              filterAutoSavedIds = autoSavedIds;
+              filterMarkedReadIds = markedReadIds;
+            },
+          },
         );
+        for (const savedId of filterAutoSavedIds) {
+          const existingEntry = existingById.get(savedId);
+          if (existingEntry) {
+            existingEntry.saved = 1;
+          }
+        }
+        for (const readId of filterMarkedReadIds) {
+          const existingEntry = existingById.get(readId);
+          if (existingEntry) {
+            existingEntry.read = 1;
+          }
+        }
 
         const remainingNewArticleIds =
           filterHiddenIds.size > 0
