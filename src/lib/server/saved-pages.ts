@@ -57,15 +57,34 @@ export type SaveWebPageResult = {
   serverRevision: number;
 };
 
+const feedsHasSourceTypeCache = new WeakMap<Database.Database, boolean>();
+
 function hasFeedsSourceTypeColumn(db: Database.Database): boolean {
+  if (feedsHasSourceTypeCache.get(db)) {
+    return true;
+  }
   try {
     const columns = db.prepare('PRAGMA table_info(feeds)').all() as Array<{
       name?: string;
     }>;
-    return columns.some((col) => col.name === 'source_type');
+    const hasColumn = columns.some((col) => col.name === 'source_type');
+    if (hasColumn) {
+      feedsHasSourceTypeCache.set(db, true);
+    }
+    return hasColumn;
   } catch {
     return false;
   }
+}
+
+export function isSavedPagesFeedRow(row: {
+  source_type?: unknown;
+  url?: unknown;
+}): boolean {
+  return (
+    row.source_type === SAVED_PAGES_SOURCE_TYPE ||
+    row.url === SAVED_PAGES_FEED_URL
+  );
 }
 
 export function excludeSavedPagesFeedSql(

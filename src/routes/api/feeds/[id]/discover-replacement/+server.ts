@@ -19,6 +19,7 @@ import {
 } from '#lib/server/feed-preview.ts';
 import { validatePublicUrl } from '#lib/server/network.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
+import { excludeSavedPagesFeedSql } from '#lib/server/saved-pages.ts';
 import { isRedditUrl, normalizeRedditUrl } from '#lib/server/sources/reddit.ts';
 
 type StoredFeedDiscoveryRow = {
@@ -70,7 +71,8 @@ export const POST: RequestHandler = async ({ params, locals }) => {
       `SELECT id, url, site_url, use_proxy,
               auth_username, auth_password, cookie_header, user_agent
        FROM feeds
-       WHERE id = ?`,
+       WHERE id = ?
+         AND ${excludeSavedPagesFeedSql(undefined, db)}`,
     )
     .get(params.id) as StoredFeedDiscoveryRow | undefined;
 

@@ -893,11 +893,18 @@
       ? effectiveArchiveTitle
       : article.title,
   );
+  const isStandaloneSavedPage = $derived(
+    article.feed_url === 'internal://saved-pages',
+  );
   const parentFeedHref = $derived(
-    article.feed_id ? `/feeds/${encodeURIComponent(article.feed_id)}` : null,
+    isStandaloneSavedPage
+      ? '/saved'
+      : article.feed_id
+        ? `/feeds/${encodeURIComponent(article.feed_id)}`
+        : null,
   );
   const parentFeedSelectorSettingsHref = $derived(
-    article.feed_id
+    !isStandaloneSavedPage && article.feed_id
       ? `/feeds/${encodeURIComponent(article.feed_id)}?settings=1#feed-css-selector-help`
       : null,
   );

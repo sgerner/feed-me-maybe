@@ -22,6 +22,7 @@ import { readSchemaTolerantFeedPublisherAuth } from '#lib/server/feed/article-cr
 import { validatePublicUrl } from '#lib/server/network.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
+import { excludeSavedPagesFeedSql } from '#lib/server/saved-pages.ts';
 
 type PreviewArticleRow = {
   id: string;
@@ -66,7 +67,10 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
   const db = getDb();
   const feed = db
     .prepare(
-      'SELECT id, use_proxy, css_selector, remove_selector FROM feeds WHERE id = ?',
+      `SELECT id, use_proxy, css_selector, remove_selector
+       FROM feeds
+       WHERE id = ?
+         AND ${excludeSavedPagesFeedSql(undefined, db)}`,
     )
     .get(params.id) as
     | {

@@ -29,6 +29,7 @@ import {
 import { reconcileResumedFeeds } from '#lib/server/feed/resume.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
+import { excludeSavedPagesFeedSql } from '#lib/server/saved-pages.ts';
 import { MAX_SEARCH_LENGTH, parseSearchQuery } from '#lib/server/search.ts';
 
 type BatchAction =
@@ -119,10 +120,13 @@ export const POST: RequestHandler = async ({ request, locals }) => {
 
     const { updated, feedIds, updatedSavedSearches } = db
       .transaction(() => {
+        const excludeSavedPages = excludeSavedPagesFeedSql(undefined, db);
         const matchedRows = db
           .prepare(
             `SELECT id FROM feeds
-             WHERE category IS NOT NULL AND normalize_category(category) = ?
+             WHERE category IS NOT NULL
+               AND normalize_category(category) = ?
+               AND ${excludeSavedPages}
              ORDER BY id ASC`,
           )
           .all(sourceCategory) as Array<{ id: string }>;
@@ -132,7 +136,9 @@ export const POST: RequestHandler = async ({ request, locals }) => {
           .prepare(
             `UPDATE feeds
              SET category = ?, updated_at = ?
-             WHERE category IS NOT NULL AND normalize_category(category) = ?`,
+             WHERE category IS NOT NULL
+               AND normalize_category(category) = ?
+               AND ${excludeSavedPages}`,
           )
           .run(targetCategory, now, sourceCategory).changes;
 
@@ -273,6 +279,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
              WHERE enabled = 1
                AND COALESCE(poll_suspended_reason, '') = ''
                AND (error_count > 0 OR last_fetch_status = 'error')
+               AND ${excludeSavedPagesFeedSql(undefined, db)}
              ORDER BY id ASC`,
           )
           .all() as Array<{ id: string }>
@@ -284,6 +291,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
             `SELECT id, poll_suspended_reason FROM feeds
              WHERE enabled = 1
                AND COALESCE(poll_suspended_reason, '') != ''
+               AND ${excludeSavedPagesFeedSql(undefined, db)}
              ORDER BY id ASC`,
           )
           .all() as Array<{ id: string; poll_suspended_reason: string | null }>
@@ -346,14 +354,30 @@ export const POST: RequestHandler = async ({ request, locals }) => {
   let deletedArticleIds: string[] = [];
   const updated = db
     .transaction(() => {
+      const excludeSavedPages = excludeSavedPagesFeedSql(undefined, db);
+      const allowedFeedIds = (
+        db
+          .prepare(
+            `SELECT id FROM feeds WHERE id IN (${placeholders}) AND ${excludeSavedPages}`,
+          )
+          .all(...feedIds) as Array<{ id: string }>
+      ).map((row) => row.id);
+      if (allowedFeedIds.length === 0) {
+        if (action === 'retry' || action === 'refresh') {
+          queuedCount = 0;
+        }
+        return 0;
+      }
+      const allowedPlaceholders = allowedFeedIds.map(() => '?').join(', ');
+
       if (action === 'enable') {
         const candidateRows = db
           .prepare(
             `SELECT id, enabled, poll_suspended_reason, auth_password, cookie_header FROM feeds
-             WHERE id IN (${placeholders})
+             WHERE id IN (${allowedPlaceholders})
                AND (enabled = 0 OR COALESCE(poll_suspended_reason, '') != '')`,
           )
-          .all(...feedIds) as Array<{
+          .all(...allowedFeedIds) as Array<{
           id: string;
           enabled: number | null;
           poll_suspended_reason: string | null;
@@ -495,9 +519,9 @@ export const POST: RequestHandler = async ({ request, locals }) => {
           db
             .prepare(
               `SELECT id, poll_suspended_reason, auth_password, cookie_header
-               FROM feeds WHERE id IN (${placeholders}) AND enabled = 1`,
+               FROM feeds WHERE id IN (${allowedPlaceholders}) AND enabled = 1`,
             )
-            .all(...feedIds) as Array<{
+            .all(...allowedFeedIds) as Array<{
             id: string;
             poll_suspended_reason: string | null;
             auth_password: string | null;
@@ -619,32 +643,36 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       if (action === 'disable') {
         const changes = db
           .prepare(
-            `UPDATE feeds SET enabled = 0, updated_at = ? WHERE id IN (${placeholders})`,
+            `UPDATE feeds SET enabled = 0, updated_at = ? WHERE id IN (${allowedPlaceholders})`,
           )
-          .run(now, ...feedIds).changes;
-        cancelActiveFetchLogsForFeeds(feedIds, now, db);
-        cancelQueuedFeedFetchJobsForFeeds(feedIds, now, db);
-        cancelQueuedArticleWorkForFeeds(feedIds, db);
+          .run(now, ...allowedFeedIds).changes;
+        cancelActiveFetchLogsForFeeds(allowedFeedIds, now, db);
+        cancelQueuedFeedFetchJobsForFeeds(allowedFeedIds, now, db);
+        cancelQueuedArticleWorkForFeeds(allowedFeedIds, db);
         return changes;
       }
 
       if (action === 'set_category') {
         return db
           .prepare(
-            `UPDATE feeds SET category = ?, updated_at = ? WHERE id IN (${placeholders})`,
+            `UPDATE feeds SET category = ?, updated_at = ? WHERE id IN (${allowedPlaceholders})`,
           )
-          .run(nextCategory, now, ...feedIds).changes;
+          .run(nextCategory, now, ...allowedFeedIds).changes;
       }
 
       deletedArticleIds = (
         db
-          .prepare(`SELECT id FROM articles WHERE feed_id IN (${placeholders})`)
-          .all(...feedIds) as Array<{ id: string }>
+          .prepare(
+            `SELECT id FROM articles WHERE feed_id IN (${allowedPlaceholders})`,
+          )
+          .all(...allowedFeedIds) as Array<{ id: string }>
       ).map((row) => row.id);
-      deleteJobsForFeeds(feedIds, db);
+      deleteJobsForFeeds(allowedFeedIds, db);
       return db
-        .prepare(`DELETE FROM feeds WHERE id IN (${placeholders})`)
-        .run(...feedIds).changes;
+        .prepare(
+          `DELETE FROM feeds WHERE id IN (${allowedPlaceholders}) AND ${excludeSavedPages}`,
+        )
+        .run(...allowedFeedIds).changes;
     })
     .immediate();
 

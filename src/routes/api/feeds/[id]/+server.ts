@@ -72,6 +72,10 @@ import { reconcileResumedFeeds } from '#lib/server/feed/resume.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 import { scheduleNextPoll, wakePoller } from '#lib/server/poller.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
+import {
+  excludeSavedPagesFeedSql,
+  isSavedPagesFeedRow,
+} from '#lib/server/saved-pages.ts';
 
 function readFeedWithCounts(feedId: string) {
   const db = getDb();
@@ -82,7 +86,10 @@ function readFeedWithCounts(feedId: string) {
        FROM feeds f WHERE f.id = ?`,
     )
     .get(feedId) as Record<string, unknown> | undefined;
-  return row ? redactFeedSecrets(row) : undefined;
+  if (!row || isSavedPagesFeedRow(row)) {
+    return undefined;
+  }
+  return redactFeedSecrets(row);
 }
 
 export const GET: RequestHandler = async ({ params, locals }) => {
@@ -135,7 +142,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         last_error: string | null;
       }
     | undefined;
-  if (!existing) {
+  if (!existing || isSavedPagesFeedRow(existing)) {
     return Response.json({ error: 'Feed not found' }, { status: 404 });
   }
 
@@ -1583,14 +1590,22 @@ export const DELETE: RequestHandler = async ({ params, locals }) => {
   let deletedArticleIds: string[] = [];
   const deleted = db
     .transaction(() => {
+      const excludeSavedPages = excludeSavedPagesFeedSql(undefined, db);
+      const existing = db
+        .prepare(`SELECT id FROM feeds WHERE id = ? AND ${excludeSavedPages}`)
+        .get(params.id) as { id: string } | undefined;
+      if (!existing) {
+        return 0;
+      }
       deletedArticleIds = (
         db
           .prepare('SELECT id FROM articles WHERE feed_id = ?')
           .all(params.id) as Array<{ id: string }>
       ).map((row) => row.id);
       deleteJobsForFeeds([params.id], db);
-      return db.prepare('DELETE FROM feeds WHERE id = ?').run(params.id)
-        .changes;
+      return db
+        .prepare(`DELETE FROM feeds WHERE id = ? AND ${excludeSavedPages}`)
+        .run(params.id).changes;
     })
     .immediate();
   if (deleted === 0) {
