@@ -30,18 +30,34 @@ function assertArticleExists(db: Database.Database, articleId: string): void {
   }
 }
 
+interface ArticleTagRow {
+  article_id?: string;
+  tag: string;
+  created_at: number;
+  normalized_tag: string;
+}
+
+function compareArticleTagRows(a: ArticleTagRow, b: ArticleTagRow): number {
+  if (a.created_at !== b.created_at) {
+    return a.created_at - b.created_at;
+  }
+  if (a.normalized_tag < b.normalized_tag) return -1;
+  if (a.normalized_tag > b.normalized_tag) return 1;
+  return 0;
+}
+
 export function getArticleTags(
   articleId: string,
   db: Database.Database = getDb(),
 ): string[] {
   const rows = db
     .prepare(
-      `SELECT tag
+      `SELECT tag, created_at, normalized_tag
        FROM article_tags
-       WHERE article_id = ?
-       ORDER BY created_at ASC, normalized_tag ASC`,
+       WHERE article_id = ?`,
     )
-    .all(articleId) as Array<{ tag: string }>;
+    .all(articleId) as ArticleTagRow[];
+  rows.sort(compareArticleTagRows);
   return rows.map((row) => row.tag);
 }
 
@@ -58,20 +74,31 @@ export function getArticleTagsMap(
   const placeholders = uniqueIds.map(() => '?').join(', ');
   const rows = db
     .prepare(
-      `SELECT article_id, tag
+      `SELECT article_id, tag, created_at, normalized_tag
        FROM article_tags
-       WHERE article_id IN (${placeholders})
-       ORDER BY created_at ASC, normalized_tag ASC`,
+       WHERE article_id IN (${placeholders})`,
     )
-    .all(...uniqueIds) as Array<{ article_id: string; tag: string }>;
+    .all(...uniqueIds) as Array<ArticleTagRow & { article_id: string }>;
 
+  const grouped = new Map<
+    string,
+    Array<ArticleTagRow & { article_id: string }>
+  >();
   for (const row of rows) {
-    const existing = map.get(row.article_id);
+    const existing = grouped.get(row.article_id);
     if (existing) {
-      existing.push(row.tag);
+      existing.push(row);
     } else {
-      map.set(row.article_id, [row.tag]);
+      grouped.set(row.article_id, [row]);
     }
+  }
+
+  for (const [articleId, entries] of grouped) {
+    entries.sort(compareArticleTagRows);
+    map.set(
+      articleId,
+      entries.map((entry) => entry.tag),
+    );
   }
 
   return map;
