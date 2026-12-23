@@ -202,10 +202,11 @@
   {/each}
 </div>
 {#if showSaveDefaultButton}
+  <!-- Phones set the default sort in Settings to keep the toolbar on one row. -->
   <SpinnerButton
     bind:buttonEl={saveDefaultButtonEl}
     data-save-stream-default
-    baseClass="btn preset-tonal inline-flex min-h-9 items-center gap-1.5 px-2.5 text-xs"
+    baseClass="btn preset-tonal inline-flex max-md:hidden! min-h-9 items-center gap-1.5 px-2.5 text-xs"
     spinnerClass="h-3.5 w-3.5 animate-spin"
     busy={savingDefault}
     label="Save as default"

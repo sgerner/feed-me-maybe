@@ -66,7 +66,7 @@ describe('StreamHeader', () => {
 });
 
 describe('FeedToolbar', () => {
-  it('renders mb-3 md:mb-5 spacing without border-b wrapper and supports actions, mobile Jump button, and secondary filter row', () => {
+  it('renders mb-3 md:mb-5 spacing without border-b wrapper and supports actions and secondary filter row without a Jump button', () => {
     const children = createRawSnippet(() => ({
       render: () =>
         '<div class="feed-sort-tabs" role="group" aria-label="Sort search results"><button type="button" class="feed-sort-tab feed-sort-tab-active">Relevance</button></div>',
@@ -91,9 +91,7 @@ describe('FeedToolbar', () => {
     expect(body).not.toContain('-mx-3');
     expect(body).toContain('aria-label="Sort search results"');
     expect(body).toContain('Search unread');
-    expect(body).toContain('data-quick-jump-trigger');
-    expect(body).toContain('title="Quick jump (⌘K)"');
-    expect(body).toContain('<span>Jump</span>');
+    expect(body).not.toContain('data-quick-jump-trigger');
     expect(body).toContain('id="search-filter-group"');
     expect(body).toContain('role="group"');
     expect(body).toContain('aria-label="Stream density"');

@@ -309,7 +309,7 @@ describe('FeedToolbar scoped mark-all-read control and Shift+A', () => {
     });
   });
 
-  it('anchors options to the outer control with mobile-first left alignment and forces left-0 when right-alignment would clip <main>', async () => {
+  it('anchors options to the outer control with right alignment and forces left-0 when right-alignment would clip <main>', async () => {
     const mainEl = env.document.createElement('main');
     mainEl.id = 'main-content';
     mainEl.getBoundingClientRect = () =>
@@ -349,11 +349,10 @@ describe('FeedToolbar scoped mark-all-read control and Shift+A', () => {
 
     expect(control.classList.contains('relative')).toBe(true);
     expect(details.classList.contains('relative')).toBe(false);
-    expect(options.classList.contains('left-0')).toBe(true);
-    expect(options.classList.contains('md:left-auto')).toBe(true);
-    expect(options.classList.contains('md:right-0')).toBe(true);
+    expect(options.classList.contains('left-0')).toBe(false);
+    expect(options.classList.contains('right-0')).toBe(true);
 
-    // Wrapped desktop toolbar: control right (420) - menu width (180) = 240 < main left (260)
+    // Wrapped toolbar: control right (420) - menu width (180) = 240 < main left (260)
     control.getBoundingClientRect = () =>
       ({
         left: 272,
@@ -384,17 +383,15 @@ describe('FeedToolbar scoped mark-all-read control and Shift+A', () => {
     await tick();
 
     expect(options.classList.contains('left-0')).toBe(true);
-    expect(options.classList.contains('md:left-auto')).toBe(false);
-    expect(options.classList.contains('md:right-0')).toBe(false);
+    expect(options.classList.contains('right-0')).toBe(false);
 
-    // Closing resets alignment back to responsive desktop right-alignment
+    // Closing resets alignment back to right-alignment
     details.open = false;
     details.dispatchEvent(new env.window.Event('toggle'));
     await tick();
 
-    expect(options.classList.contains('left-0')).toBe(true);
-    expect(options.classList.contains('md:left-auto')).toBe(true);
-    expect(options.classList.contains('md:right-0')).toBe(true);
+    expect(options.classList.contains('left-0')).toBe(false);
+    expect(options.classList.contains('right-0')).toBe(true);
   });
 
   it('restores focus on cancel and on confirm HTTP error, but does not steal focus moved elsewhere during an in-flight confirm', async () => {

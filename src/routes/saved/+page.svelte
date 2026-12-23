@@ -923,7 +923,7 @@
       </div>
     {/if}
   </form>
-  <FeedToolbar showQuickJump={false}>
+  <FeedToolbar>
     <div class="feed-sort-tabs" role="group" aria-label="Filter saved articles">
       <button
         type="button"
