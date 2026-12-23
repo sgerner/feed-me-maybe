@@ -1055,7 +1055,6 @@
     if (
       !targetArticleId ||
       !targetKey ||
-      isOfflineReader ||
       enclosureResumeRestoredKey !== targetKey
     ) {
       return;
@@ -2439,7 +2438,8 @@
       anchorReturn = null;
       footnotePopover = null;
       footnotePopoverStyle = '';
-      closeSelectionPopover({ clearSelection: true });
+      // Untracked: selecting text must not re-run this article sync.
+      untrack(() => closeSelectionPopover({ clearSelection: true }));
       clearProgrammaticScroll();
       clearOutlineHeadingLock();
       readerMoreOpen = false;
@@ -5497,7 +5497,7 @@
     const current = selectionPopover;
     if (!current) return;
     if (current.articleId !== article.id) {
-      closeSelectionPopover({ clearSelection: true });
+      closeSelectionPopover({ clearSelection: true, restoreFocus: true });
       return;
     }
     const markdown = formatReaderQuoteMarkdown({
@@ -5507,13 +5507,13 @@
       url: primaryExternalHref,
     });
     if (!markdown) {
-      closeSelectionPopover();
+      closeSelectionPopover({ restoreFocus: true });
       return;
     }
     const copied = await copyReaderCodeText(markdown);
     if (copied) {
       addToast('Quote copied to clipboard', 'success');
-      closeSelectionPopover({ clearSelection: true });
+      closeSelectionPopover({ clearSelection: true, restoreFocus: true });
     } else {
       addToast('Unable to copy quote', 'error');
     }
@@ -5523,12 +5523,12 @@
     const current = selectionPopover;
     if (!current || !isReaderMode || !articleContentEl) return;
     if (current.articleId !== article.id) {
-      closeSelectionPopover({ clearSelection: true });
+      closeSelectionPopover({ clearSelection: true, restoreFocus: true });
       return;
     }
     if (!isSpeechSynthesisSupported()) {
       addToast('Text-to-speech is not available in this browser', 'info');
-      closeSelectionPopover();
+      closeSelectionPopover({ restoreFocus: true });
       return;
     }
 
@@ -5541,7 +5541,7 @@
     });
     if (blocks.length === 0 || blockIndex < 0) {
       addToast('There is no readable text for this selection', 'info');
-      closeSelectionPopover();
+      closeSelectionPopover({ restoreFocus: true });
       return;
     }
 
@@ -5549,7 +5549,7 @@
     speechBlocks = blocks;
     speechCompletedNaturally = false;
     speechCompletedScrollTop = null;
-    closeSelectionPopover({ clearSelection: true });
+    closeSelectionPopover({ clearSelection: true, restoreFocus: true });
     speakBlockAt(blockIndex, { forceScroll: false });
   }
 
@@ -5696,9 +5696,14 @@
         !event.metaKey &&
         !event.altKey
       ) {
+        // Only pull focus in from the reading area, never from other controls or modals.
+        const active = document.activeElement;
         if (
           selectionPopoverEl &&
-          !selectionPopoverEl.contains(document.activeElement)
+          (!active ||
+            active === document.body ||
+            active === getMainScrollContainer() ||
+            articleContentEl?.contains(active))
         ) {
           const firstButton =
             selectionPopoverEl.querySelector<HTMLButtonElement>(
@@ -8884,7 +8889,7 @@
               </p>
             {/if}
 
-            {#key resolvedEnclosure.url}
+            {#key activeEnclosureKey}
               {#if resolvedEnclosure.kind === 'video'}
                 <!-- svelte-ignore a11y_media_has_caption -->
                 <video

@@ -5094,7 +5094,7 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     localStorage.removeItem(ENCLOSURE_RESUME_STORAGE_KEY);
   });
 
-  it('guards pre-metadata and offline enclosure controls, flushes resume state on exit and article switch, and propagates enclosure metadata in snapshots', async () => {
+  it('guards pre-metadata and offline enclosure controls, saves offline progress, flushes resume state on exit and article switch, and propagates enclosure metadata in snapshots', async () => {
     const {
       ENCLOSURE_RESUME_STORAGE_KEY,
       readEnclosureResumePosition,
@@ -5341,7 +5341,7 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
         534,
       );
 
-      // Offline reader keeps skip controls disabled and preserves saved resume state.
+      // Offline reader keeps skip controls disabled, but saves progress once metadata is ready.
       const offlineMounted = await mountReaderPage({
         articleOverrides: {
           id: 'art-pod-offline',
@@ -5370,10 +5370,16 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
         offlineMounted.target.querySelector<HTMLAudioElement>(
           '#reader-enclosure-player audio',
         )!;
-      bindMediaProps(offlineAudio, 0, 900);
+      const offlineMedia = bindMediaProps(offlineAudio, 0, 900);
 
       expect(offlineBackBtn.disabled).toBe(true);
       expect(offlineForwardBtn.disabled).toBe(true);
+
+      offlineMedia.setTime(12);
+      offlineAudio.dispatchEvent(new Event('pause'));
+      expect(readEnclosureResumePosition('art-pod-offline', localStorage)).toBe(
+        333,
+      );
 
       offlineAudio.dispatchEvent(new Event('loadedmetadata'));
       flushSync();
@@ -5382,11 +5388,17 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
 
       offlineBackBtn.click();
       offlineForwardBtn.click();
+      expect(offlineMedia.getTime()).toBe(333);
+      offlineMedia.setTime(350);
       offlineAudio.dispatchEvent(new Event('pause'));
-      await offlineMounted.unmountPage();
-
       expect(readEnclosureResumePosition('art-pod-offline', localStorage)).toBe(
-        333,
+        350,
+      );
+
+      offlineMedia.setTime(360);
+      await offlineMounted.unmountPage();
+      expect(readEnclosureResumePosition('art-pod-offline', localStorage)).toBe(
+        360,
       );
     } finally {
       persistSnapshotSpy.mockRestore();
@@ -5401,6 +5413,46 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
       }
       localStorage.removeItem(ENCLOSURE_RESUME_STORAGE_KEY);
     }
+  });
+
+  it('remounts the enclosure player when the next article shares its URL', async () => {
+    const enclosure = {
+      enclosure_url: 'https://cdn.example.com/episodes/shared.mp3',
+      enclosure_type: 'audio/mpeg',
+      enclosure_kind: 'audio',
+    };
+    const mounted = await mountReaderPage({
+      articleOverrides: { id: 'art-shared-1', ...enclosure },
+    });
+    const player = () =>
+      mounted.target.querySelector<HTMLAudioElement>(
+        '#reader-enclosure-player audio',
+      )!;
+    const skipBack = () =>
+      mounted.target.querySelector<HTMLButtonElement>(
+        '#reader-enclosure-skip-back',
+      )!;
+    const first = player();
+    first.dispatchEvent(new Event('loadedmetadata'));
+    flushSync();
+    expect(skipBack().disabled).toBe(false);
+
+    mounted.setPageData({
+      article: {
+        id: 'art-shared-2',
+        url: 'https://example.com/posts/art-shared-2',
+        title: 'Second article',
+        content: '<p>Same episode.</p>',
+        ...enclosure,
+      },
+      neighbors: { previous: null, next: null },
+    });
+    await mounted.flushUi();
+
+    expect(player()).not.toBe(first);
+    player().dispatchEvent(new Event('loadedmetadata'));
+    flushSync();
+    expect(skipBack().disabled).toBe(false);
   });
 
   it('wraps non-empty reader code blocks with data-tts-ignore language headers and copy controls across body and summary, handles clipboard errors, and cleans up on re-render', async () => {

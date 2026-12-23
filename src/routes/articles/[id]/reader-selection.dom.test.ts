@@ -452,7 +452,7 @@ describe('Reader floating selection popover', () => {
        <p id="p2">Second paragraph with selectable passage for listening.</p>
        <figure><figcaption id="cap" data-tts-ignore>Caption ignored by speech.</figcaption></figure>`;
 
-    const focusMainContent = vi.fn();
+    const focusMainContent = vi.fn(() => dom.main.focus());
     const shortcutShell = {
       focusMainContent,
       registerViewHandler: vi.fn(() => () => {}),
@@ -819,6 +819,98 @@ describe('Reader floating selection popover', () => {
     reopenedCopyBtn.dispatchEvent(outsideFocusOut);
     await flushUi();
     expect(dom.target.querySelector('[data-selection-popover]')).toBeNull();
+  });
+
+  it('keeps a saved article saved when text is selected afterwards', async () => {
+    const dom = await mountReader();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => Response.json({ ok: true })),
+    );
+    const save = dom.target.querySelector(
+      'button[aria-label="Save article"]',
+    ) as HTMLElement;
+    save.dispatchEvent(
+      Object.assign(new Event('click', { bubbles: true, cancelable: true }), {
+        button: 0,
+      }),
+    );
+    await flushUi();
+    expect(save.getAttribute('aria-pressed')).toBe('true');
+
+    dom.setSelection({
+      text: 'calm prose for quoting',
+      anchorNode: dom.target.querySelector('#reader-article-panel p')!
+        .firstChild!,
+    });
+    await flushUi();
+    expect(dom.target.querySelector('[data-selection-popover]')).not.toBeNull();
+    expect(save.getAttribute('aria-pressed')).toBe('true');
+  });
+
+  function pressTab(document: Document): Event {
+    const event = Object.assign(
+      new Event('keydown', { bubbles: true, cancelable: true }),
+      { key: 'Tab' },
+    );
+    document.dispatchEvent(event);
+    return event;
+  }
+
+  it('only pulls Tab into the popover from the reading area', async () => {
+    const dom = await mountReader();
+    const panel = dom.target.querySelector(
+      '#reader-article-panel',
+    ) as HTMLElement;
+    dom.setSelection({
+      text: 'calm prose for quoting',
+      anchorNode: panel.querySelector('p')!.firstChild!,
+    });
+    await flushUi();
+    const copyBtn = dom.target.querySelector(
+      '[data-selection-copy-quote]',
+    ) as HTMLElement;
+
+    const outside = dom.target.querySelector(
+      '.reader-action-bar button',
+    ) as HTMLElement;
+    outside.focus();
+    expect(pressTab(dom.document).defaultPrevented).toBe(false);
+    expect(dom.document.activeElement).toBe(outside);
+
+    for (const origin of [dom.main, panel]) {
+      origin.focus();
+      expect(pressTab(dom.document).defaultPrevented).toBe(true);
+      expect(dom.document.activeElement).toBe(copyBtn);
+    }
+  });
+
+  it('restores main focus after a popover action only when focus was inside', async () => {
+    const dom = await mountReader();
+    const p1Text = dom.target.querySelector(
+      '#reader-article-panel p',
+    )!.firstChild!;
+
+    for (const action of ['copy-quote', 'listen']) {
+      for (const keyboard of [false, true]) {
+        dom.focusMainContent.mockClear();
+        dom.setSelection({
+          text: 'calm prose for quoting',
+          anchorNode: p1Text,
+        });
+        await flushUi();
+        const button = dom.target.querySelector(
+          action === 'listen'
+            ? '[data-selection-listen]'
+            : '[data-selection-copy-quote]',
+        ) as HTMLButtonElement;
+        if (keyboard) button.focus();
+        else dom.main.focus();
+        button.click();
+        await flushUi();
+        expect(dom.focusMainContent).toHaveBeenCalledTimes(keyboard ? 1 : 0);
+      }
+    }
   });
 
   it('closes stale selection popover on article switch even without selectionchange', async () => {
