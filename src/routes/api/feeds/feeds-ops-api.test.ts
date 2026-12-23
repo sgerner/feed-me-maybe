@@ -6264,4 +6264,344 @@ describe('feed settings, refresh, and batch APIs', () => {
       queued: 0,
     });
   });
+
+  it('mutes authors and tags per feed, hides matching unread articles, preserves saved/read, and supports undo', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { MAX_FEED_FILTER_RULES_CHARS } =
+      await import('#lib/server/feed/filter-rules.ts');
+    const { POST, DELETE } = await import('./[id]/mute-rule/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, block_rules, keep_rules, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'feed-mute',
+      'https://example.com/mute.xml',
+      'Mute Feed',
+      'tag:ManualRule',
+      '',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?)`,
+    ).run('feed-other', 'https://other.example/rss', 'Other Feed', now, now);
+
+    const insertArticle = db.prepare(
+      `INSERT INTO articles (
+         id, feed_id, url, title, author, categories, read, saved, hidden, state_version, fetched_at, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    // Matching unread visible articles in target feed
+    insertArticle.run(
+      'art-unread-1',
+      'feed-mute',
+      'https://example.com/1',
+      'Post 1',
+      'Alice Writer',
+      JSON.stringify(['Tech', 'AI']),
+      0,
+      0,
+      0,
+      1,
+      now,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'art-unread-2',
+      'feed-mute',
+      'https://example.com/2',
+      'Post 2',
+      'Alice Writer',
+      JSON.stringify(['News']),
+      0,
+      0,
+      0,
+      1,
+      now,
+      now,
+      now,
+    );
+    // Matching read article -> must stay visible
+    insertArticle.run(
+      'art-read',
+      'feed-mute',
+      'https://example.com/3',
+      'Read Post',
+      'Alice Writer',
+      JSON.stringify(['Tech']),
+      1,
+      0,
+      0,
+      1,
+      now,
+      now,
+      now,
+    );
+    // Matching saved article -> must stay visible
+    insertArticle.run(
+      'art-saved',
+      'feed-mute',
+      'https://example.com/4',
+      'Saved Post',
+      'Alice Writer',
+      JSON.stringify(['Tech']),
+      0,
+      1,
+      0,
+      1,
+      now,
+      now,
+      now,
+    );
+    // Non-matching unread article in same feed -> must stay visible
+    insertArticle.run(
+      'art-other-author',
+      'feed-mute',
+      'https://example.com/5',
+      'Bob Post',
+      'Bob Writer',
+      JSON.stringify(['Sports']),
+      0,
+      0,
+      0,
+      1,
+      now,
+      now,
+      now,
+    );
+    // Matching unread article in another feed -> must stay visible
+    insertArticle.run(
+      'art-other-feed',
+      'feed-other',
+      'https://other.example/1',
+      'Other Feed Alice',
+      'Alice Writer',
+      JSON.stringify(['Tech']),
+      0,
+      0,
+      0,
+      1,
+      now,
+      now,
+      now,
+    );
+
+    // Auth & validation checks
+    expect(
+      (
+        await POST(
+          requestEvent(
+            'POST',
+            { field: 'author', value: 'Alice Writer' },
+            { sessionId: '', id: 'feed-mute' },
+          ),
+        )
+      ).status,
+    ).toBe(401);
+    expect(
+      (
+        await POST(
+          requestEvent(
+            'POST',
+            { field: 'author', value: 'Alice Writer' },
+            { id: 'missing-feed' },
+          ),
+        )
+      ).status,
+    ).toBe(404);
+    expect(
+      (
+        await POST(
+          requestEvent(
+            'POST',
+            { field: 'title', value: 'Nope' },
+            { id: 'feed-mute' },
+          ),
+        )
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await POST(
+          requestEvent(
+            'POST',
+            { field: 'author', value: ' \r\n ' },
+            { id: 'feed-mute' },
+          ),
+        )
+      ).status,
+    ).toBe(400);
+
+    // 1. POST mutes author (stripping newlines), hides matching unread articles only
+    const muteRes = await POST(
+      requestEvent(
+        'POST',
+        { field: 'author', value: 'Alice\nWriter' },
+        { id: 'feed-mute' },
+      ),
+    );
+    expect(muteRes.status).toBe(200);
+    const mutePayload = await muteRes.json();
+    expect(mutePayload).toMatchObject({
+      success: true,
+      rule: 'author:Alice Writer',
+      added: true,
+    });
+    expect([...mutePayload.hiddenArticleIds].sort()).toEqual([
+      'art-unread-1',
+      'art-unread-2',
+    ]);
+
+    const feedAfterMute = db
+      .prepare('SELECT block_rules FROM feeds WHERE id = ?')
+      .get('feed-mute') as { block_rules: string };
+    expect(feedAfterMute.block_rules).toBe(
+      'tag:ManualRule\nauthor:Alice Writer',
+    );
+
+    const statesAfterMute = db
+      .prepare(
+        'SELECT id, hidden, state_version, updated_at FROM articles ORDER BY id',
+      )
+      .all() as Array<{
+      id: string;
+      hidden: number;
+      state_version: number;
+      updated_at: number;
+    }>;
+    const byIdAfterMute = new Map(statesAfterMute.map((r) => [r.id, r]));
+    expect(byIdAfterMute.get('art-unread-1')?.hidden).toBe(1);
+    expect(byIdAfterMute.get('art-unread-2')?.hidden).toBe(1);
+    expect(byIdAfterMute.get('art-read')?.hidden).toBe(0);
+    expect(byIdAfterMute.get('art-saved')?.hidden).toBe(0);
+    expect(byIdAfterMute.get('art-other-author')?.hidden).toBe(0);
+    expect(byIdAfterMute.get('art-other-feed')?.hidden).toBe(0);
+
+    // 2. Round-trip Undo via DELETE removes the newly added rule and unhides only hiddenArticleIds
+    const prevVersion1 = byIdAfterMute.get('art-unread-1')!.state_version;
+    const prevUpdated1 = byIdAfterMute.get('art-unread-1')!.updated_at;
+    const undoRes = await DELETE(
+      requestEvent(
+        'DELETE',
+        {
+          field: 'author',
+          value: 'Alice Writer',
+          added: true,
+          hiddenArticleIds: mutePayload.hiddenArticleIds,
+        },
+        { id: 'feed-mute' },
+      ),
+    );
+    expect(undoRes.status).toBe(200);
+    const undoPayload = await undoRes.json();
+    expect(undoPayload).toMatchObject({
+      success: true,
+      rule: 'author:Alice Writer',
+      removed: true,
+      restoredCount: 2,
+    });
+    expect([...undoPayload.restoredArticleIds].sort()).toEqual([
+      'art-unread-1',
+      'art-unread-2',
+    ]);
+
+    const feedAfterUndo = db
+      .prepare('SELECT block_rules FROM feeds WHERE id = ?')
+      .get('feed-mute') as { block_rules: string };
+    expect(feedAfterUndo.block_rules).toBe('tag:ManualRule');
+
+    const restored1 = db
+      .prepare(
+        'SELECT hidden, hidden_at, state_version, updated_at FROM articles WHERE id = ?',
+      )
+      .get('art-unread-1') as {
+      hidden: number;
+      hidden_at: number | null;
+      state_version: number;
+      updated_at: number;
+    };
+    expect(restored1.hidden).toBe(0);
+    expect(restored1.hidden_at).toBeNull();
+    expect(restored1.state_version).toBe(prevVersion1 + 1);
+    expect(restored1.updated_at).toBeGreaterThanOrEqual(prevUpdated1);
+
+    // 3. Muting a pre-existing manual rule returns added: false and Undo preserves the manual rule
+    insertArticle.run(
+      'art-manual-tag',
+      'feed-mute',
+      'https://example.com/6',
+      'Manual Tag Post',
+      'Carol',
+      JSON.stringify(['ManualRule']),
+      0,
+      0,
+      0,
+      1,
+      now,
+      now,
+      now,
+    );
+    const duplicateMuteRes = await POST(
+      requestEvent(
+        'POST',
+        { field: 'tag', value: 'ManualRule' },
+        { id: 'feed-mute' },
+      ),
+    );
+    expect(duplicateMuteRes.status).toBe(200);
+    const duplicatePayload = await duplicateMuteRes.json();
+    expect(duplicatePayload).toEqual({
+      success: true,
+      rule: 'tag:ManualRule',
+      added: false,
+      hiddenArticleIds: ['art-manual-tag'],
+    });
+
+    const undoDuplicateRes = await DELETE(
+      requestEvent(
+        'DELETE',
+        {
+          field: 'tag',
+          value: 'ManualRule',
+          added: false,
+          hiddenArticleIds: duplicatePayload.hiddenArticleIds,
+        },
+        { id: 'feed-mute' },
+      ),
+    );
+    expect(undoDuplicateRes.status).toBe(200);
+    expect(await undoDuplicateRes.json()).toEqual({
+      success: true,
+      rule: 'tag:ManualRule',
+      removed: false,
+      restoredArticleIds: ['art-manual-tag'],
+      restoredCount: 1,
+    });
+    const feedStillHasManualRule = db
+      .prepare('SELECT block_rules FROM feeds WHERE id = ?')
+      .get('feed-mute') as { block_rules: string };
+    expect(feedStillHasManualRule.block_rules).toBe('tag:ManualRule');
+
+    // 4. Rejects appending when combined block_rules + keep_rules exceeds MAX_FEED_FILTER_RULES_CHARS
+    db.prepare('UPDATE feeds SET block_rules = ? WHERE id = ?').run(
+      'z'.repeat(MAX_FEED_FILTER_RULES_CHARS - 2),
+      'feed-mute',
+    );
+    const tooLongRes = await POST(
+      requestEvent(
+        'POST',
+        { field: 'tag', value: 'OverflowTag' },
+        { id: 'feed-mute' },
+      ),
+    );
+    expect(tooLongRes.status).toBe(400);
+    const tooLongPayload = await tooLongRes.json();
+    expect(tooLongPayload.field).toBe('block_rules');
+    expect(tooLongPayload.error).toContain(String(MAX_FEED_FILTER_RULES_CHARS));
+  });
 });

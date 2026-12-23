@@ -2,6 +2,12 @@ import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { parseJsonTextArray, stripHtml } from '#lib/server/normalization.ts';
 import { isArticleExemptFromAutoHide } from '#lib/server/preferences.ts';
+import {
+  sanitizeMuteRuleValue,
+  type MuteRuleField,
+} from '#lib/utils/article-tags.ts';
+
+export { sanitizeMuteRuleValue, type MuteRuleField };
 
 export const MAX_FEED_FILTER_RULES_CHARS = 4000;
 export const GLOBAL_BLOCK_RULES_SETTING_KEY = 'global_block_rules';
@@ -140,6 +146,145 @@ export function parseFeedFilterRulesFields(
     keepRulesProvided,
     blockRules: nextBlockRules,
     keepRules: nextKeepRules,
+  };
+}
+
+export type AppendFeedMuteRuleResult =
+  | {
+      valid: true;
+      rule: string;
+      added: boolean;
+      blockRules: string;
+    }
+  | {
+      valid: false;
+      error: string;
+      field: 'block_rules' | 'value';
+    };
+
+export type RemoveFeedMuteRuleResult = {
+  removed: boolean;
+  rule: string;
+  blockRules: string;
+};
+
+/**
+ * Format a sanitized `author:<name>` or `tag:<name>` filter rule line,
+ * returning null if the sanitized value is empty.
+ */
+export function buildMuteFilterRule(
+  field: MuteRuleField,
+  value: string,
+): string | null {
+  const sanitized = sanitizeMuteRuleValue(value);
+  if (!sanitized) return null;
+  return `${field}:${sanitized}`;
+}
+
+/**
+ * Append a deduplicated `author:` or `tag:` block rule to a feed's block_rules
+ * text and validate combined block_rules + keep_rules length against
+ * `MAX_FEED_FILTER_RULES_CHARS`.
+ */
+export function appendFeedMuteRule(
+  existing: { blockRules?: string | null; keepRules?: string | null },
+  field: MuteRuleField,
+  value: string,
+): AppendFeedMuteRuleResult {
+  const sanitized = sanitizeMuteRuleValue(value);
+  if (!sanitized) {
+    return {
+      valid: false,
+      error: 'Mute value must not be empty.',
+      field: 'value',
+    };
+  }
+
+  const rule = `${field}:${sanitized}`;
+  const normalizedBlockRules = normalizeFeedFilterRulesText(
+    existing.blockRules,
+  );
+  const normalizedKeepRules = normalizeFeedFilterRulesText(existing.keepRules);
+  const targetNeedle = sanitized.toLowerCase();
+
+  const alreadyExists = parseFilterRules(normalizedBlockRules).some(
+    (parsed) => parsed.field === field && parsed.needle === targetNeedle,
+  );
+  if (alreadyExists) {
+    return {
+      valid: true,
+      rule,
+      added: false,
+      blockRules: normalizedBlockRules,
+    };
+  }
+
+  const nextBlockRules = normalizedBlockRules
+    ? `${normalizedBlockRules}\n${rule}`
+    : rule;
+
+  if (
+    nextBlockRules.length + normalizedKeepRules.length >
+    MAX_FEED_FILTER_RULES_CHARS
+  ) {
+    return {
+      valid: false,
+      error: `Combined block and keep rules must be ${MAX_FEED_FILTER_RULES_CHARS} characters or fewer.`,
+      field: 'block_rules',
+    };
+  }
+
+  return {
+    valid: true,
+    rule,
+    added: true,
+    blockRules: nextBlockRules,
+  };
+}
+
+/**
+ * Remove a specific `author:` or `tag:` block rule line from a feed's
+ * block_rules text without disturbing other lines.
+ */
+export function removeFeedMuteRule(
+  existingBlockRules: string | null | undefined,
+  field: MuteRuleField,
+  value: string,
+): RemoveFeedMuteRuleResult {
+  const normalizedBlockRules = normalizeFeedFilterRulesText(existingBlockRules);
+  const sanitized = sanitizeMuteRuleValue(value);
+  if (!sanitized) {
+    return {
+      removed: false,
+      rule: '',
+      blockRules: normalizedBlockRules,
+    };
+  }
+
+  const rule = `${field}:${sanitized}`;
+  if (!normalizedBlockRules) {
+    return {
+      removed: false,
+      rule,
+      blockRules: '',
+    };
+  }
+
+  const targetNeedle = sanitized.toLowerCase();
+  const lines = normalizedBlockRules.split('\n');
+  const keptLines = lines.filter((line) => {
+    const [parsed] = parseFilterRules(line);
+    return !(
+      parsed &&
+      parsed.field === field &&
+      parsed.needle === targetNeedle
+    );
+  });
+
+  return {
+    removed: keptLines.length !== lines.length,
+    rule,
+    blockRules: keptLines.join('\n'),
   };
 }
 

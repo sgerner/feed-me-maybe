@@ -60,6 +60,12 @@
     archiveAutoHidePreference,
     updateAttributionFeaturesActiveState,
   } from '#lib/client/auto-hide-attribution.ts';
+  import { muteFeedRule } from '#lib/client/mute-rule.ts';
+  import {
+    parseArticleTags,
+    sanitizeMuteRuleValue,
+    type MuteRuleField,
+  } from '#lib/utils/article-tags.ts';
   import type { AutoHideAttributionFeature } from '#lib/utils/preference-format.ts';
   import {
     resolveArticleDiscussionUrl,
@@ -1754,6 +1760,86 @@
     } finally {
       skipEffectFocusCapture = false;
       archivingPrefId = null;
+    }
+  }
+
+  let mutingRuleKey = $state<string | null>(null);
+
+  async function muteRuleFromCard(
+    article: Article,
+    field: MuteRuleField,
+    value: string,
+  ) {
+    const targetFeedId = article.feed_id;
+    const sanitizedValue = sanitizeMuteRuleValue(value);
+    if (!targetFeedId || !sanitizedValue || mutingRuleKey) return;
+
+    const key = `${targetFeedId}:${field}:${sanitizedValue.toLowerCase()}`;
+    mutingRuleKey = key;
+    const removedEntries: Array<{ article: Article; index: number }> = [];
+
+    try {
+      await muteFeedRule({
+        feedId: targetFeedId,
+        field,
+        value: sanitizedValue,
+        offline: isSyntheticFallback,
+        onMuted: ({ hiddenArticleIds }) => {
+          if (hiddenArticleIds.length > 0) {
+            const hiddenSet = new SvelteSet(hiddenArticleIds);
+            if (keepHiddenCards) {
+              articles = articles.map((item) =>
+                hiddenSet.has(item.id) ? { ...item, hidden: true } : item,
+              );
+            } else {
+              for (let idx = 0; idx < articles.length; idx += 1) {
+                const item = articles[idx];
+                if (item && hiddenSet.has(item.id)) {
+                  removedEntries.push({ article: item, index: idx });
+                }
+              }
+              if (removedEntries.length > 0) {
+                articles = articles.filter((item) => !hiddenSet.has(item.id));
+                void tick().then(maybeLoadMore);
+              }
+            }
+          }
+          invalidateReaderCounts();
+          void invalidate('app:reader-counts');
+        },
+        onUndone: async ({ restoredArticleIds }) => {
+          if (restoredArticleIds.length > 0) {
+            const restoredSet = new SvelteSet(restoredArticleIds);
+            if (keepHiddenCards) {
+              articles = articles.map((item) =>
+                restoredSet.has(item.id) ? { ...item, hidden: false } : item,
+              );
+            } else if (removedEntries.length > 0) {
+              const existingIds = new SvelteSet(
+                articles.map((item) => item.id),
+              );
+              const nextArticles = [...articles];
+              for (const entry of removedEntries) {
+                if (
+                  !restoredSet.has(entry.article.id) ||
+                  existingIds.has(entry.article.id)
+                ) {
+                  continue;
+                }
+                const insertIndex = Math.min(entry.index, nextArticles.length);
+                nextArticles.splice(insertIndex, 0, entry.article);
+                existingIds.add(entry.article.id);
+              }
+              articles = nextArticles;
+            }
+          }
+          invalidateReaderCounts();
+          void invalidate('app:reader-counts');
+          await refreshAll().catch(() => {});
+        },
+      });
+    } finally {
+      mutingRuleKey = null;
     }
   }
 
@@ -6822,6 +6908,97 @@
                         </svg>
                         Mark below as read
                       </button>
+                      {#if article.feed_id}
+                        {@const muteAuthorName = sanitizeMuteRuleValue(
+                          article.author,
+                        )}
+                        {@const muteTags = parseArticleTags(article.categories)}
+                        {#if muteAuthorName || muteTags.length > 0}
+                          <div
+                            class="my-0.5 border-t border-white/10"
+                            role="separator"
+                          ></div>
+                          {#if muteAuthorName}
+                            <button
+                              type="button"
+                              class="article-menu-item"
+                              data-mute-author
+                              aria-label="Mute author {muteAuthorName}"
+                              title="Mute author: {muteAuthorName}"
+                              disabled={Boolean(mutingRuleKey)}
+                              onclick={(e) => {
+                                closeDisclosureMenu(e.currentTarget);
+                                void muteRuleFromCard(
+                                  article,
+                                  'author',
+                                  muteAuthorName,
+                                );
+                              }}
+                            >
+                              <svg
+                                xmlns="http://www.w3.org/2000/svg"
+                                width="16"
+                                height="16"
+                                viewBox="0 0 24 24"
+                                fill="none"
+                                stroke="currentColor"
+                                stroke-width="2"
+                                stroke-linecap="round"
+                                stroke-linejoin="round"
+                                class="shrink-0"
+                                aria-hidden="true"
+                              >
+                                <circle cx="12" cy="12" r="10" />
+                                <path d="m4.9 4.9 14.2 14.2" />
+                              </svg>
+                              <span class="max-w-48 truncate">
+                                Mute author: {muteAuthorName}
+                              </span>
+                            </button>
+                          {/if}
+                          {#each muteTags as tag (tag)}
+                            <button
+                              type="button"
+                              class="article-menu-item"
+                              data-mute-tag={tag}
+                              aria-label="Mute tag {tag}"
+                              title="Mute tag: {tag}"
+                              disabled={Boolean(mutingRuleKey)}
+                              onclick={(e) => {
+                                closeDisclosureMenu(e.currentTarget);
+                                void muteRuleFromCard(article, 'tag', tag);
+                              }}
+                            >
+                              <svg
+                                xmlns="http://www.w3.org/2000/svg"
+                                width="16"
+                                height="16"
+                                viewBox="0 0 24 24"
+                                fill="none"
+                                stroke="currentColor"
+                                stroke-width="2"
+                                stroke-linecap="round"
+                                stroke-linejoin="round"
+                                class="shrink-0"
+                                aria-hidden="true"
+                              >
+                                <path
+                                  d="M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z"
+                                />
+                                <circle
+                                  cx="7.5"
+                                  cy="7.5"
+                                  r=".5"
+                                  fill="currentColor"
+                                />
+                              </svg>
+                              <span class="max-w-48 truncate">
+                                Mute tag: {tag}
+                              </span>
+                            </button>
+                          {/each}
+                        {/if}
+                      {/if}
                     </div>
                   </details>
                 </div>

@@ -8,7 +8,9 @@ import {
   vi,
 } from 'vitest';
 import {
+  appendFeedMuteRule,
   applyFeedFilterRulesToArticles,
+  buildMuteFilterRule,
   evaluateCombinedFilterRules,
   evaluateFeedFilterRules,
   GLOBAL_BLOCK_RULES_SETTING_KEY,
@@ -17,6 +19,8 @@ import {
   normalizeFeedFilterRulesText,
   parseFeedFilterRulesFields,
   parseFilterRules,
+  removeFeedMuteRule,
+  sanitizeMuteRuleValue,
 } from './filter-rules.ts';
 import { applySettingsMutation } from '#lib/server/settings.ts';
 import {
@@ -1082,5 +1086,86 @@ describe('per-feed filter rules integration (API, ingestion gating, recovery)', 
       { now: now + 300 },
     );
     expect(hiddenAfterClear.size).toBe(0);
+  });
+
+  it('appends, deduplicates, sanitizes, validates length, and removes mute rules', () => {
+    expect(sanitizeMuteRuleValue('  Jane\r\nDoe\nJr.  ')).toBe('Jane Doe Jr.');
+    expect(buildMuteFilterRule('author', 'Jane\nDoe')).toBe('author:Jane Doe');
+    expect(buildMuteFilterRule('tag', '  \r\n  ')).toBeNull();
+
+    // Appends new author rule and strips embedded line breaks
+    const appendedAuthor = appendFeedMuteRule(
+      { blockRules: 'Sponsored\n', keepRules: 'SQLite' },
+      'author',
+      '  Jane\nDoe  ',
+    );
+    expect(appendedAuthor).toEqual({
+      valid: true,
+      rule: 'author:Jane Doe',
+      added: true,
+      blockRules: 'Sponsored\nauthor:Jane Doe',
+    });
+
+    // Deduplicates case-insensitively against existing block rules
+    const duplicateAuthor = appendFeedMuteRule(
+      { blockRules: 'Sponsored\nAUTHOR:  jane doe ', keepRules: '' },
+      'author',
+      'Jane Doe',
+    );
+    expect(duplicateAuthor).toEqual({
+      valid: true,
+      rule: 'author:Jane Doe',
+      added: false,
+      blockRules: 'Sponsored\nAUTHOR:  jane doe',
+    });
+
+    // Rejects empty sanitized values
+    const emptyValue = appendFeedMuteRule(
+      { blockRules: '', keepRules: '' },
+      'tag',
+      ' \r\n ',
+    );
+    expect(emptyValue).toEqual({
+      valid: false,
+      error: 'Mute value must not be empty.',
+      field: 'value',
+    });
+
+    // Enforces MAX_FEED_FILTER_RULES_CHARS across combined block_rules + keep_rules
+    const nearLimitBlock = 'x'.repeat(MAX_FEED_FILTER_RULES_CHARS - 20);
+    const tooLong = appendFeedMuteRule(
+      { blockRules: nearLimitBlock, keepRules: 'y'.repeat(15) },
+      'tag',
+      'Sponsored',
+    );
+    expect(tooLong.valid).toBe(false);
+    if (!tooLong.valid) {
+      expect(tooLong.field).toBe('block_rules');
+      expect(tooLong.error).toContain(String(MAX_FEED_FILTER_RULES_CHARS));
+    }
+
+    // Removes only the matching rule line and preserves other rules
+    const removed = removeFeedMuteRule(
+      'Sponsored\nauthor:Jane Doe\ntag:Crypto',
+      'author',
+      'jane doe',
+    );
+    expect(removed).toEqual({
+      removed: true,
+      rule: 'author:jane doe',
+      blockRules: 'Sponsored\ntag:Crypto',
+    });
+
+    // Removing a non-existent rule is a safe no-op
+    const notFound = removeFeedMuteRule(
+      'Sponsored\ntag:Crypto',
+      'author',
+      'Bob',
+    );
+    expect(notFound).toEqual({
+      removed: false,
+      rule: 'author:Bob',
+      blockRules: 'Sponsored\ntag:Crypto',
+    });
   });
 });
