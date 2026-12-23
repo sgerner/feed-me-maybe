@@ -1779,7 +1779,7 @@
       >
         {webScrapeMode
           ? 'Use standard feed discovery instead'
-          : 'No RSS feed? Scrape a web page with CSS selectors'}
+          : 'No RSS feed? Scrape a web page instead'}
       </button>
     </div>
 
