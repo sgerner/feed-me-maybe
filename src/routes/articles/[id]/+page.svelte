@@ -5460,6 +5460,7 @@
   let unanchoredHighlightIds = $state<string[]>([]);
   let highlightDocumentOrderIds = $state<string[]>([]);
   let highlightSaving = $state(false);
+  let highlightMutationSeq = 0;
   let highlightNoteDraft = $state('');
   let highlightNoteEditing = $state(false);
   let highlightNoteInputEl = $state<HTMLTextAreaElement | null>(null);
@@ -5473,6 +5474,7 @@
       nextArticleId !== lastHighlightsArticleId ||
       nextHighlights !== lastPageDataHighlightsRef
     ) {
+      const switchedArticle = nextArticleId !== lastHighlightsArticleId;
       lastHighlightsArticleId = nextArticleId;
       lastPageDataHighlightsRef = nextHighlights;
       articleHighlights = Array.isArray(nextHighlights)
@@ -5482,6 +5484,10 @@
       unanchoredNoteDraft = '';
       highlightNoteEditing = false;
       highlightNoteDraft = '';
+      if (switchedArticle) {
+        highlightMutationSeq += 1;
+        highlightSaving = false;
+      }
     }
   });
 
@@ -5670,18 +5676,20 @@
 
   async function createHighlightFromSelection(): Promise<void> {
     const current = selectionPopover;
-    if (!current || highlightSaving) return;
-    if (current.articleId !== article.id) {
+    if (isOfflineReader || !current || highlightSaving) return;
+    const requestedArticleId = article.id;
+    if (current.articleId !== requestedArticleId) {
       closeSelectionPopover({ clearSelection: true, restoreFocus: true });
       return;
     }
     const quoteText = (current.quoteText || current.text).trim();
     if (!quoteText) return;
 
+    const requestToken = ++highlightMutationSeq;
     highlightSaving = true;
     try {
-      const response = await fetch(
-        `/api/articles/${encodeURIComponent(article.id)}/highlights`,
+      const response = await fetchWithCsrf(
+        `/api/articles/${encodeURIComponent(requestedArticleId)}/highlights`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -5693,14 +5701,24 @@
           }),
         },
       );
+      if (response.status === 401) {
+        markSessionExpired();
+      }
       const data = (await response.json().catch(() => null)) as {
         highlight?: ArticleHighlight;
         error?: string;
       } | null;
+      if (
+        article.id !== requestedArticleId ||
+        highlightMutationSeq !== requestToken
+      ) {
+        return;
+      }
       if (!response.ok || !data?.highlight) {
         addToast(data?.error || 'Unable to save highlight', 'error');
         return;
       }
+      clearSessionExpired();
       const created = data.highlight;
       articleHighlights = [...articleHighlights, created];
       highlightNoteDraft = created.note;
@@ -5721,12 +5739,25 @@
       }
       addToast('Passage highlighted', 'success');
       await tick();
+      if (
+        article.id !== requestedArticleId ||
+        highlightMutationSeq !== requestToken
+      ) {
+        return;
+      }
       updateSelectionPopoverPosition();
       highlightNoteInputEl?.focus({ preventScroll: true });
     } catch {
-      addToast('Unable to save highlight', 'error');
+      if (
+        article.id === requestedArticleId &&
+        highlightMutationSeq === requestToken
+      ) {
+        addToast('Unable to save highlight', 'error');
+      }
     } finally {
-      highlightSaving = false;
+      if (highlightMutationSeq === requestToken) {
+        highlightSaving = false;
+      }
     }
   }
 
@@ -5735,25 +5766,37 @@
     noteText: string,
     closeAfter = true,
   ): Promise<boolean> {
-    if (highlightSaving) return false;
+    if (isOfflineReader || highlightSaving) return false;
+    const requestedArticleId = article.id;
+    const requestToken = ++highlightMutationSeq;
     highlightSaving = true;
     try {
-      const response = await fetch(
-        `/api/articles/${encodeURIComponent(article.id)}/highlights/${encodeURIComponent(highlightId)}`,
+      const response = await fetchWithCsrf(
+        `/api/articles/${encodeURIComponent(requestedArticleId)}/highlights/${encodeURIComponent(highlightId)}`,
         {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ note: noteText }),
         },
       );
+      if (response.status === 401) {
+        markSessionExpired();
+      }
       const data = (await response.json().catch(() => null)) as {
         highlight?: ArticleHighlight;
         error?: string;
       } | null;
+      if (
+        article.id !== requestedArticleId ||
+        highlightMutationSeq !== requestToken
+      ) {
+        return false;
+      }
       if (!response.ok || !data?.highlight) {
         addToast(data?.error || 'Unable to save note', 'error');
         return false;
       }
+      clearSessionExpired();
       const updated = data.highlight;
       articleHighlights = articleHighlights.map((item) =>
         item.id === updated.id ? updated : item,
@@ -5764,10 +5807,17 @@
       }
       return true;
     } catch {
-      addToast('Unable to save note', 'error');
+      if (
+        article.id === requestedArticleId &&
+        highlightMutationSeq === requestToken
+      ) {
+        addToast('Unable to save note', 'error');
+      }
       return false;
     } finally {
-      highlightSaving = false;
+      if (highlightMutationSeq === requestToken) {
+        highlightSaving = false;
+      }
     }
   }
 
@@ -5780,23 +5830,35 @@
   }
 
   async function deleteHighlightById(highlightId: string): Promise<void> {
-    if (highlightSaving) return;
+    if (isOfflineReader || highlightSaving) return;
+    const requestedArticleId = article.id;
+    const requestToken = ++highlightMutationSeq;
     highlightSaving = true;
     try {
-      const response = await fetch(
-        `/api/articles/${encodeURIComponent(article.id)}/highlights/${encodeURIComponent(highlightId)}`,
+      const response = await fetchWithCsrf(
+        `/api/articles/${encodeURIComponent(requestedArticleId)}/highlights/${encodeURIComponent(highlightId)}`,
         {
           method: 'DELETE',
         },
       );
+      if (response.status === 401) {
+        markSessionExpired();
+      }
       const data = (await response.json().catch(() => null)) as {
         deleted?: boolean;
         error?: string;
       } | null;
+      if (
+        article.id !== requestedArticleId ||
+        highlightMutationSeq !== requestToken
+      ) {
+        return;
+      }
       if (!response.ok) {
         addToast(data?.error || 'Unable to delete highlight', 'error');
         return;
       }
+      clearSessionExpired();
       articleHighlights = articleHighlights.filter(
         (item) => item.id !== highlightId,
       );
@@ -5809,9 +5871,16 @@
       }
       addToast('Highlight deleted', 'success');
     } catch {
-      addToast('Unable to delete highlight', 'error');
+      if (
+        article.id === requestedArticleId &&
+        highlightMutationSeq === requestToken
+      ) {
+        addToast('Unable to delete highlight', 'error');
+      }
     } finally {
-      highlightSaving = false;
+      if (highlightMutationSeq === requestToken) {
+        highlightSaving = false;
+      }
     }
   }
 
@@ -5850,7 +5919,7 @@
   }
 
   function startEditingPopoverNote(): void {
-    if (!activePopoverHighlight) return;
+    if (isOfflineReader || !activePopoverHighlight) return;
     highlightNoteDraft = activePopoverHighlight.note;
     highlightNoteEditing = true;
     void tick().then(() => {
@@ -5860,6 +5929,7 @@
   }
 
   function handleHighlightNoteKeydown(event: KeyboardEvent): void {
+    if (isOfflineReader) return;
     if (
       event.key === 'Enter' &&
       (event.metaKey || event.ctrlKey) &&
@@ -9588,7 +9658,7 @@
                           type="button"
                           class="reader-selection-popover-btn reader-selection-popover-btn-primary"
                           data-unanchored-save-note
-                          disabled={highlightSaving}
+                          disabled={highlightSaving || isOfflineReader}
                           onclick={() => void saveUnanchoredNote(hl.id)}
                         >
                           Save note
@@ -9619,8 +9689,9 @@
                         type="button"
                         class="reader-selection-popover-btn"
                         data-unanchored-edit-note
-                        disabled={highlightSaving}
+                        disabled={highlightSaving || isOfflineReader}
                         onclick={() => {
+                          if (isOfflineReader) return;
                           editingUnanchoredId = hl.id;
                           unanchoredNoteDraft = hl.note;
                         }}
@@ -9631,7 +9702,7 @@
                         type="button"
                         class="reader-selection-popover-btn reader-selection-popover-btn-danger"
                         data-unanchored-delete
-                        disabled={highlightSaving}
+                        disabled={highlightSaving || isOfflineReader}
                         onclick={() => void deleteHighlightById(hl.id)}
                       >
                         Delete highlight
@@ -10006,7 +10077,7 @@
                   type="button"
                   class="reader-selection-popover-btn reader-selection-popover-btn-primary"
                   data-highlight-save-note
-                  disabled={highlightSaving}
+                  disabled={highlightSaving || isOfflineReader}
                   onclick={() =>
                     void saveHighlightNote(
                       activePopoverHighlight.id,
@@ -10028,7 +10099,7 @@
                   type="button"
                   class="reader-selection-popover-btn reader-selection-popover-btn-danger"
                   data-highlight-delete
-                  disabled={highlightSaving}
+                  disabled={highlightSaving || isOfflineReader}
                   onclick={() =>
                     void deleteHighlightById(activePopoverHighlight.id)}
                 >
@@ -10047,7 +10118,7 @@
                 type="button"
                 class="reader-selection-popover-btn reader-selection-popover-btn-primary"
                 data-highlight-edit-note
-                disabled={highlightSaving}
+                disabled={highlightSaving || isOfflineReader}
                 onclick={(event) => {
                   event.stopPropagation();
                   startEditingPopoverNote();
@@ -10059,7 +10130,7 @@
                 type="button"
                 class="reader-selection-popover-btn reader-selection-popover-btn-danger"
                 data-highlight-delete
-                disabled={highlightSaving}
+                disabled={highlightSaving || isOfflineReader}
                 onclick={() =>
                   void deleteHighlightById(activePopoverHighlight.id)}
               >
@@ -10102,7 +10173,7 @@
           type="button"
           class="reader-selection-popover-btn reader-selection-popover-btn-highlight"
           data-selection-highlight
-          disabled={highlightSaving}
+          disabled={highlightSaving || isOfflineReader}
           onpointerdown={(event) => event.preventDefault()}
           onmousedown={(event) => event.preventDefault()}
           onclick={() => void createHighlightFromSelection()}
