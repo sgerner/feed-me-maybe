@@ -2859,6 +2859,11 @@ export function commitFetchedFeedResult(options: {
           prevContent = existing.has_content ? getStoredContent() : null;
         }
 
+        const previouslyCrawled =
+          supportsArticleRevisions &&
+          isPopulatedGuidMatch &&
+          (textOrMetaMutated || shouldUpgradeContent) &&
+          checkIsCrawledBody();
         let nextContent = prevContent;
         if (shouldUpgradeContent) {
           const wasCrawledBody = checkIsCrawledBody();
@@ -2980,16 +2985,27 @@ export function commitFetchedFeedResult(options: {
           isPopulatedGuidMatch &&
           (titleUpdated || shouldUpgradeContent || summaryMutated)
         ) {
+          // Compare snapshots of the Feed tab, never a publisher crawl against RSS.
+          let previousFeedBody = prevContent;
+          if (previouslyCrawled) {
+            const snapshot = supportsFeedContent
+              ? (db
+                  .prepare('SELECT feed_content FROM articles WHERE id = ?')
+                  .pluck()
+                  .get(existing.id) as string | null | undefined)
+              : null;
+            previousFeedBody = snapshot?.trim() ? snapshot : null;
+          }
           const shouldCaptureRevision = shouldRecordArticleRevision(
             {
               title: prevTitle,
               summary: prevSummary,
-              content: prevContent,
+              content: previousFeedBody,
             },
             {
               title: existing.title,
               summary: existing.summary,
-              content: nextContent,
+              content: shouldUpgradeContent ? nextContent : previousFeedBody,
             },
           );
           const statements = shouldCaptureRevision
@@ -3001,7 +3017,7 @@ export function commitFetchedFeedResult(options: {
               existing.id,
               prevTitle ?? '',
               prevSummary ?? '',
-              prevContent ?? '',
+              previousFeedBody ?? '',
               batchFetchedAt,
             );
             statements.prune(existing.id, MAX_ARTICLE_REVISIONS_PER_ARTICLE);

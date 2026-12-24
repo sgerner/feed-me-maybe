@@ -9315,5 +9315,37 @@ describe('feed ingester identity and duplicate handling', () => {
       'City Reviews Transit Budget (Update 2)',
       'City Reviews Transit Budget (Update 1)',
     ]);
+
+    for (const feedBody of ['<p>RSS snapshot</p>', null]) {
+      db.prepare(
+        `UPDATE articles SET body_origin = ?, content = ?, feed_content = ? WHERE id = ?`,
+      ).run('crawled', '<p>Publisher-only body</p>', feedBody, storyRow.id);
+      commitFetchedFeedResult({
+        feedId: 'feed-revisions',
+        now: () => baseTime + (feedBody ? 80000 : 90000),
+        fetchResult: {
+          success: true,
+          items: [
+            {
+              guid: 'story-1',
+              url: 'https://news.example/story-1',
+              title: feedBody
+                ? 'City approves new budget'
+                : 'Council publishes final budget',
+              summary: 'Updated summary 6',
+              categories: [],
+            },
+          ],
+        },
+      });
+      expect(
+        db
+          .prepare(
+            'SELECT content FROM article_revisions WHERE article_id = ? ORDER BY captured_at DESC LIMIT 1',
+          )
+          .pluck()
+          .get(storyRow.id),
+      ).toBe(feedBody ?? '');
+    }
   });
 });
