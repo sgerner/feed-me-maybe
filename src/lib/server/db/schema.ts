@@ -261,6 +261,9 @@ export const articles = sqliteTable(
         .where(
           sql`${table.clearedAt} IS NULL AND ${table.read} = 0 AND ${table.hidden} = 0 AND ${table.rejected} = 0 AND ${table.thumbsDown} = 0`,
         ),
+      index('idx_articles_hidden_recency')
+        .on(table.fetchedAt)
+        .where(sql`${table.hidden} = 1`),
       index('idx_articles_recovery_order')
         .on(recoveryOrderExpr, sql`${table.id} DESC`)
         .where(
@@ -621,6 +624,7 @@ export const userPreferenceMemoryArchive = sqliteTable(
     archiveReason: text('archive_reason').notNull(),
     archivedAt: integer('archived_at', { mode: 'timestamp' }).notNull(),
   },
+  (table) => [index('idx_pref_archive_archived_at').on(table.archivedAt)],
 );
 
 export const providerConfigs = sqliteTable('provider_configs', {
