@@ -1,0 +1,610 @@
+import {
+  clearEnclosureResumePosition,
+  ENCLOSURE_PLAYBACK_RATES,
+  ENCLOSURE_RESUME_SAVE_INTERVAL_MS,
+  isNearEnclosureCompletion,
+  readEnclosureResumePosition,
+  writeEnclosureResumePosition,
+  type EnclosurePlaybackRate,
+} from '#lib/client/enclosure-playback.ts';
+import { parseEnclosureDuration } from '#lib/utils/enclosure.ts';
+import {
+  claimMediaSession,
+  getMediaSessionOwner,
+  notifyPlaybackStarted,
+  registerPlaybackSource,
+  releaseMediaSession,
+  setMediaSessionActionSafely,
+} from '#lib/utils/media-session.ts';
+
+export interface AudioTrack {
+  articleId: string;
+  articleTitle: string;
+  feedTitle: string | null;
+  enclosureUrl: string;
+  durationSeconds: number | null;
+}
+
+export interface AudioPlayerState {
+  track: AudioTrack | null;
+  isPlaying: boolean;
+  currentTime: number;
+  duration: number | null;
+  playbackRate: EnclosurePlaybackRate;
+  metadataReady: boolean;
+  error: string | null;
+  resumeVersion: number;
+}
+
+const DEFAULT_SKIP_BACK_SECONDS = 15;
+const DEFAULT_SKIP_FORWARD_SECONDS = 30;
+
+const state = $state<AudioPlayerState>({
+  track: null,
+  isPlaying: false,
+  currentTime: 0,
+  duration: null,
+  playbackRate: 1,
+  metadataReady: false,
+  error: null,
+  resumeVersion: 0,
+});
+
+let audioEl: HTMLAudioElement | null = null;
+let resumeRestoredTrackKey: string | null = null;
+let lastResumeSavedAt = 0;
+let storageOverride: Storage | null | undefined = undefined;
+let mediaSessionOverride: MediaSession | null | undefined = undefined;
+let offlineOverride: boolean | undefined = undefined;
+
+function getTrackKey(track: AudioTrack | null): string | null {
+  if (!track || !track.articleId || !track.enclosureUrl) return null;
+  return `${track.articleId}:${track.enclosureUrl}`;
+}
+
+function isBrowserOffline(): boolean {
+  if (offlineOverride !== undefined) return offlineOverride;
+  return typeof navigator !== 'undefined' && navigator.onLine === false;
+}
+
+function resolveMediaSession(): MediaSession | null {
+  if (mediaSessionOverride !== undefined) return mediaSessionOverride;
+  if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+    return navigator.mediaSession ?? null;
+  }
+  return null;
+}
+
+function updateMediaSessionPositionState(): void {
+  const session = resolveMediaSession();
+  if (!session || typeof session.setPositionState !== 'function') return;
+  if (!state.track || getMediaSessionOwner(session) !== 'audio') return;
+  const duration = getEffectiveDuration();
+  if (duration === null || !Number.isFinite(duration) || duration <= 0) return;
+  const position = Math.min(duration, Math.max(0, state.currentTime));
+  try {
+    session.setPositionState({
+      duration,
+      playbackRate: state.playbackRate,
+      position,
+    });
+  } catch {
+    // Ignore browsers that reject position state updates.
+  }
+}
+
+function clearAudioMediaSession(): void {
+  const session = resolveMediaSession();
+  if (!session) return;
+  releaseMediaSession('audio', session);
+}
+
+function syncAudioMediaSession(options: { force?: boolean } = {}): void {
+  const session = resolveMediaSession();
+  if (!session) return;
+  const track = state.track;
+  if (!track) {
+    clearAudioMediaSession();
+    return;
+  }
+
+  const claimed = claimMediaSession('audio', session, {
+    force: options.force ?? state.isPlaying,
+  });
+  if (!claimed) {
+    return;
+  }
+
+  const title = track.articleTitle.trim() || 'Untitled episode';
+  const feedTitle = track.feedTitle?.trim() || '';
+  const artist = feedTitle || 'Feed Me Maybe';
+  const album = feedTitle || 'Feed Me Maybe';
+  const metadataInit: MediaMetadataInit = {
+    title,
+    artist,
+    album,
+  };
+
+  try {
+    session.metadata =
+      typeof MediaMetadata === 'function'
+        ? new MediaMetadata(metadataInit)
+        : (metadataInit as unknown as MediaMetadata);
+  } catch {
+    // Ignore MediaMetadata construction errors on non-standard browsers.
+  }
+
+  try {
+    session.playbackState = state.isPlaying ? 'playing' : 'paused';
+  } catch {
+    // Ignore read-only playbackState implementations.
+  }
+
+  setMediaSessionActionSafely(session, 'play', () => {
+    void playAudio();
+  });
+  setMediaSessionActionSafely(session, 'pause', () => {
+    pauseAudio();
+  });
+  setMediaSessionActionSafely(session, 'seekbackward', (details) => {
+    const offset =
+      typeof details?.seekOffset === 'number' &&
+      Number.isFinite(details.seekOffset) &&
+      details.seekOffset > 0
+        ? details.seekOffset
+        : DEFAULT_SKIP_BACK_SECONDS;
+    seekAudioBy(-offset);
+  });
+  setMediaSessionActionSafely(session, 'seekforward', (details) => {
+    const offset =
+      typeof details?.seekOffset === 'number' &&
+      Number.isFinite(details.seekOffset) &&
+      details.seekOffset > 0
+        ? details.seekOffset
+        : DEFAULT_SKIP_FORWARD_SECONDS;
+    seekAudioBy(offset);
+  });
+  setMediaSessionActionSafely(session, 'seekto', (details) => {
+    if (
+      typeof details?.seekTime === 'number' &&
+      Number.isFinite(details.seekTime)
+    ) {
+      seekAudioTo(details.seekTime);
+    }
+  });
+
+  updateMediaSessionPositionState();
+}
+
+function getEffectiveDuration(): number | null {
+  if (audioEl && Number.isFinite(audioEl.duration) && audioEl.duration > 0) {
+    return audioEl.duration;
+  }
+  if (
+    typeof state.duration === 'number' &&
+    Number.isFinite(state.duration) &&
+    state.duration > 0
+  ) {
+    return state.duration;
+  }
+  return parseEnclosureDuration(state.track?.durationSeconds);
+}
+
+function formatPlaybackErrorMessage(offline = isBrowserOffline()): string {
+  return offline
+    ? 'Unable to play this audio while offline. Reconnect and try again, or use the download link when online.'
+    : 'Unable to load this audio. Check your connection and try again, or use the download link.';
+}
+
+function persistResumePosition(force: boolean): void {
+  const track = state.track;
+  const activeKey = getTrackKey(track);
+  if (!track || !activeKey || resumeRestoredTrackKey !== activeKey) {
+    return;
+  }
+  const current =
+    audioEl && Number.isFinite(audioEl.currentTime)
+      ? audioEl.currentTime
+      : state.currentTime;
+  if (!Number.isFinite(current)) return;
+
+  const duration = getEffectiveDuration();
+  if (isNearEnclosureCompletion(current, duration)) {
+    clearEnclosureResumePosition(track.articleId, storageOverride);
+    state.resumeVersion += 1;
+    lastResumeSavedAt = Date.now();
+    return;
+  }
+
+  const now = Date.now();
+  if (!force && now - lastResumeSavedAt < ENCLOSURE_RESUME_SAVE_INTERVAL_MS) {
+    return;
+  }
+  lastResumeSavedAt = now;
+  writeEnclosureResumePosition(
+    track.articleId,
+    current,
+    duration,
+    storageOverride,
+    now,
+  );
+  state.resumeVersion += 1;
+}
+
+registerPlaybackSource('audio', {
+  pause: () => {
+    if (state.isPlaying) {
+      pauseAudio();
+    }
+  },
+  restoreMediaSession: (session) => {
+    if (!state.track || resolveMediaSession() !== session) return;
+    syncAudioMediaSession();
+  },
+});
+
+export function formatAudioTime(seconds: number | null | undefined): string {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0) {
+    return '0:00';
+  }
+  const totalSeconds = Math.floor(seconds);
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const secs = totalSeconds % 60;
+  const paddedSecs = String(secs).padStart(2, '0');
+  if (hours > 0) {
+    return `${hours}:${String(minutes).padStart(2, '0')}:${paddedSecs}`;
+  }
+  return `${minutes}:${paddedSecs}`;
+}
+
+export function getAudioPlayerState(): AudioPlayerState {
+  return state;
+}
+
+export function getAudioResumePosition(
+  articleId: string | null | undefined,
+): number | null {
+  // Depend on resumeVersion so reactive Svelte callers update after pause/dismiss/clear.
+  void state.resumeVersion;
+  if (!articleId) return null;
+  return readEnclosureResumePosition(articleId, storageOverride);
+}
+
+export function isAudioTrackActive(
+  articleId: string | null | undefined,
+  enclosureUrl: string | null | undefined,
+): boolean {
+  if (!articleId || !enclosureUrl || !state.track) return false;
+  return (
+    state.track.articleId === articleId &&
+    state.track.enclosureUrl === enclosureUrl
+  );
+}
+
+export function attachAudioElement(el: HTMLAudioElement): void {
+  audioEl = el;
+  audioEl.playbackRate = state.playbackRate;
+  if (state.track && audioEl.src !== state.track.enclosureUrl) {
+    audioEl.src = state.track.enclosureUrl;
+  }
+}
+
+export function detachAudioElement(el: HTMLAudioElement): void {
+  if (audioEl === el) {
+    audioEl = null;
+  }
+}
+
+export function flushAudioResume(force = true): void {
+  persistResumePosition(force);
+}
+
+export async function playAudio(): Promise<void> {
+  if (!state.track) return;
+  if (isBrowserOffline()) {
+    state.isPlaying = false;
+    state.error = formatPlaybackErrorMessage(true);
+    syncAudioMediaSession();
+    return;
+  }
+  if (!audioEl) {
+    notifyPlaybackStarted('audio');
+    state.isPlaying = true;
+    state.error = null;
+    syncAudioMediaSession({ force: true });
+    return;
+  }
+  audioEl.playbackRate = state.playbackRate;
+  state.error = null;
+  notifyPlaybackStarted('audio');
+  try {
+    await audioEl.play();
+    state.isPlaying = true;
+    syncAudioMediaSession({ force: true });
+  } catch (err) {
+    const errName = err instanceof Error ? err.name : '';
+    state.isPlaying = false;
+    if (errName !== 'AbortError' && errName !== 'NotAllowedError') {
+      state.error = formatPlaybackErrorMessage();
+    }
+    syncAudioMediaSession();
+  }
+}
+
+export function pauseAudio(): void {
+  if (!state.track) return;
+  if (audioEl && typeof audioEl.pause === 'function') {
+    try {
+      audioEl.pause();
+    } catch {
+      // Ignore synthetic element pause failures.
+    }
+  }
+  state.isPlaying = false;
+  persistResumePosition(true);
+  syncAudioMediaSession();
+}
+
+export async function loadAndPlayAudio(track: AudioTrack): Promise<void> {
+  const nextKey = getTrackKey(track);
+  if (!nextKey) return;
+
+  const currentKey = getTrackKey(state.track);
+  if (currentKey === nextKey) {
+    state.track = { ...track };
+    await playAudio();
+    return;
+  }
+
+  // Flush the outgoing track's resume position before switching.
+  if (state.track) {
+    persistResumePosition(true);
+  }
+
+  const parsedDuration = parseEnclosureDuration(track.durationSeconds);
+  const savedPosition = readEnclosureResumePosition(
+    track.articleId,
+    storageOverride,
+  );
+  const initialPosition =
+    savedPosition !== null &&
+    !isNearEnclosureCompletion(savedPosition, parsedDuration)
+      ? parsedDuration !== null && parsedDuration > 0
+        ? Math.min(savedPosition, Math.max(0, parsedDuration - 1))
+        : savedPosition
+      : 0;
+
+  state.track = { ...track };
+  state.isPlaying = false;
+  state.currentTime = initialPosition >= 1 ? initialPosition : 0;
+  state.duration = parsedDuration;
+  state.metadataReady = false;
+  state.error = null;
+  resumeRestoredTrackKey = null;
+  lastResumeSavedAt = 0;
+
+  if (isBrowserOffline()) {
+    state.error = formatPlaybackErrorMessage(true);
+    syncAudioMediaSession();
+    return;
+  }
+
+  if (audioEl) {
+    audioEl.src = track.enclosureUrl;
+    audioEl.playbackRate = state.playbackRate;
+    if (typeof audioEl.load === 'function') {
+      try {
+        audioEl.load();
+      } catch {
+        // Ignore synthetic element load failures.
+      }
+    }
+  }
+
+  syncAudioMediaSession();
+  await playAudio();
+}
+
+export async function toggleAudioPlayPause(): Promise<void> {
+  if (!state.track) return;
+  if (state.isPlaying) {
+    pauseAudio();
+  } else {
+    await playAudio();
+  }
+}
+
+export function seekAudioTo(seconds: number): void {
+  if (!state.track || !Number.isFinite(seconds)) return;
+  const effectiveDuration = getEffectiveDuration();
+  const clamped =
+    effectiveDuration !== null && effectiveDuration > 0
+      ? Math.min(effectiveDuration, Math.max(0, seconds))
+      : Math.max(0, seconds);
+  if (audioEl) {
+    audioEl.currentTime = clamped;
+  }
+  state.currentTime = clamped;
+  persistResumePosition(true);
+  updateMediaSessionPositionState();
+}
+
+export function seekAudioBy(deltaSeconds: number): void {
+  if (!state.track || !Number.isFinite(deltaSeconds)) return;
+  const current =
+    audioEl && Number.isFinite(audioEl.currentTime)
+      ? audioEl.currentTime
+      : state.currentTime;
+  seekAudioTo(current + deltaSeconds);
+}
+
+export function setAudioPlaybackRate(rate: EnclosurePlaybackRate): void {
+  if (!ENCLOSURE_PLAYBACK_RATES.includes(rate)) return;
+  state.playbackRate = rate;
+  if (audioEl) {
+    audioEl.playbackRate = rate;
+  }
+  updateMediaSessionPositionState();
+}
+
+export function stopAndDismissAudio(): void {
+  if (state.track) {
+    persistResumePosition(true);
+  }
+  if (audioEl) {
+    if (typeof audioEl.pause === 'function') {
+      try {
+        audioEl.pause();
+      } catch {
+        // Ignore synthetic element pause failures.
+      }
+    }
+    try {
+      audioEl.removeAttribute('src');
+      if (typeof audioEl.load === 'function') {
+        audioEl.load();
+      }
+    } catch {
+      // Ignore synthetic element cleanup failures.
+    }
+  }
+  state.track = null;
+  state.isPlaying = false;
+  state.currentTime = 0;
+  state.duration = null;
+  state.metadataReady = false;
+  state.error = null;
+  resumeRestoredTrackKey = null;
+  lastResumeSavedAt = 0;
+  clearAudioMediaSession();
+}
+
+// ── Audio element event handlers (called by AudioMiniPlayer.svelte) ──
+
+export function handleAudioLoadedMetadata(): void {
+  const track = state.track;
+  const activeKey = getTrackKey(track);
+  if (!track || !activeKey) return;
+
+  if (audioEl) {
+    audioEl.playbackRate = state.playbackRate;
+    const mediaDuration = parseEnclosureDuration(audioEl.duration);
+    if (mediaDuration !== null) {
+      state.duration = mediaDuration;
+    }
+  }
+
+  state.metadataReady = true;
+
+  if (resumeRestoredTrackKey !== activeKey) {
+    resumeRestoredTrackKey = activeKey;
+    const savedPosition = readEnclosureResumePosition(
+      track.articleId,
+      storageOverride,
+    );
+    if (savedPosition !== null) {
+      const effectiveDuration = getEffectiveDuration();
+      if (isNearEnclosureCompletion(savedPosition, effectiveDuration)) {
+        clearEnclosureResumePosition(track.articleId, storageOverride);
+        state.resumeVersion += 1;
+      } else {
+        const clamped =
+          effectiveDuration !== null && effectiveDuration > 0
+            ? Math.min(savedPosition, Math.max(0, effectiveDuration - 1))
+            : savedPosition;
+        if (clamped >= 1) {
+          if (audioEl) {
+            audioEl.currentTime = clamped;
+          }
+          state.currentTime = clamped;
+        }
+      }
+    }
+  }
+
+  updateMediaSessionPositionState();
+}
+
+export function handleAudioPlayEvent(): void {
+  if (!state.track) return;
+  notifyPlaybackStarted('audio');
+  if (audioEl) {
+    audioEl.playbackRate = state.playbackRate;
+  }
+  state.isPlaying = true;
+  state.error = null;
+  syncAudioMediaSession({ force: true });
+}
+
+export function handleAudioPauseEvent(): void {
+  if (!state.track) return;
+  state.isPlaying = false;
+  if (audioEl && Number.isFinite(audioEl.currentTime)) {
+    state.currentTime = audioEl.currentTime;
+  }
+  persistResumePosition(true);
+  syncAudioMediaSession();
+}
+
+export function handleAudioTimeUpdateEvent(): void {
+  if (!state.track) return;
+  if (audioEl && Number.isFinite(audioEl.currentTime)) {
+    state.currentTime = audioEl.currentTime;
+  }
+  persistResumePosition(false);
+}
+
+export function handleAudioSeekedEvent(): void {
+  if (!state.track) return;
+  if (audioEl && Number.isFinite(audioEl.currentTime)) {
+    state.currentTime = audioEl.currentTime;
+  }
+  persistResumePosition(true);
+  updateMediaSessionPositionState();
+}
+
+export function handleAudioEndedEvent(): void {
+  const track = state.track;
+  if (!track) return;
+  state.isPlaying = false;
+  clearEnclosureResumePosition(track.articleId, storageOverride);
+  state.resumeVersion += 1;
+  lastResumeSavedAt = Date.now();
+  syncAudioMediaSession();
+}
+
+export function handleAudioErrorEvent(): void {
+  if (!state.track) return;
+  state.isPlaying = false;
+  state.error = formatPlaybackErrorMessage();
+  syncAudioMediaSession();
+}
+
+export function handleAudioCanPlayEvent(): void {
+  if (!state.track) return;
+  if (state.error) {
+    state.error = null;
+  }
+}
+
+// ── Test helpers ──
+
+export function configureAudioPlayerForTests(options: {
+  storage?: Storage | null;
+  mediaSession?: MediaSession | null;
+  offline?: boolean;
+}): void {
+  storageOverride = options.storage;
+  mediaSessionOverride = options.mediaSession;
+  offlineOverride = options.offline;
+}
+
+export function resetAudioPlayerForTests(): void {
+  stopAndDismissAudio();
+  state.playbackRate = 1;
+  audioEl = null;
+  storageOverride = undefined;
+  mediaSessionOverride = undefined;
+  offlineOverride = undefined;
+}

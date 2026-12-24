@@ -20,6 +20,10 @@ import {
   extractPendingRedirectUrlFromMetadata,
   writePendingRedirectMetadata,
 } from '#lib/redirect-banner.ts';
+import {
+  MAX_ARTICLE_REVISIONS_PER_ARTICLE,
+  shouldRecordArticleRevision,
+} from '#lib/utils/article-diff.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   fetchFeed,
@@ -1590,6 +1594,10 @@ export function commitFetchedFeedResult(options: {
   const supportsEnclosureDurationSeconds = hasArticleColumn(
     'enclosure_duration_seconds',
   );
+  const supportsContentUpdatedAt = hasArticleColumn('content_updated_at');
+  const supportsRevisionCount = hasArticleColumn('revision_count');
+  const supportsArticleRevisions =
+    supportsContentUpdatedAt && supportsRevisionCount;
   const supportsFetchFullText = hasFeedColumn('fetch_full_text');
   let commitTimestamp = startedAt;
   let aiPromptMutated = false;
@@ -1736,6 +1744,7 @@ export function commitFetchedFeedResult(options: {
         enclosure_kind: string | null;
         enclosure_length: number | null;
         enclosure_duration_seconds: number | null;
+        revision_count: number;
       };
 
       const existingRows = db
@@ -1764,7 +1773,8 @@ export function commitFetchedFeedResult(options: {
                  ${supportsEnclosureType ? 'enclosure_type' : 'NULL AS enclosure_type'},
                  ${supportsEnclosureKind ? 'enclosure_kind' : 'NULL AS enclosure_kind'},
                  ${supportsEnclosureLength ? 'enclosure_length' : 'NULL AS enclosure_length'},
-                 ${supportsEnclosureDurationSeconds ? 'enclosure_duration_seconds' : 'NULL AS enclosure_duration_seconds'}
+                 ${supportsEnclosureDurationSeconds ? 'enclosure_duration_seconds' : 'NULL AS enclosure_duration_seconds'},
+                 ${supportsRevisionCount ? 'COALESCE(revision_count, 0)' : '0'} AS revision_count
           FROM articles WHERE feed_id = ?
         `,
         )
@@ -1772,6 +1782,58 @@ export function commitFetchedFeedResult(options: {
       const readExistingContent = db.prepare(
         'SELECT content FROM articles WHERE id = ?',
       );
+      let revisionStatementsReady: boolean | null = null;
+      let revisionStatements: {
+        insert: (
+          id: string,
+          articleId: string,
+          title: string,
+          summary: string,
+          content: string,
+          capturedAt: number,
+        ) => void;
+        prune: (articleId: string, limit: number) => void;
+      } | null = null;
+      const getRevisionStatements = () => {
+        if (!supportsArticleRevisions) return null;
+        if (revisionStatementsReady !== null) return revisionStatements;
+        const hasTable = Boolean(
+          db
+            .prepare(
+              "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'article_revisions'",
+            )
+            .get(),
+        );
+        if (!hasTable) {
+          revisionStatementsReady = false;
+          revisionStatements = null;
+          return null;
+        }
+        const insertStmt = db.prepare(
+          `INSERT INTO article_revisions (id, article_id, title, summary, content, captured_at)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        );
+        const pruneStmt = db.prepare(
+          `DELETE FROM article_revisions
+           WHERE article_id = ?
+             AND id NOT IN (
+               SELECT id FROM article_revisions
+               WHERE article_id = ?
+               ORDER BY captured_at DESC, rowid DESC
+               LIMIT ?
+             )`,
+        );
+        revisionStatements = {
+          insert: (id, articleId, title, summary, content, capturedAt) => {
+            insertStmt.run(id, articleId, title, summary, content, capturedAt);
+          },
+          prune: (articleId, limit) => {
+            pruneStmt.run(articleId, articleId, limit);
+          },
+        };
+        revisionStatementsReady = true;
+        return revisionStatements;
+      };
       const hasUpgradedCrawlJob = db.prepare(
         `SELECT 1 FROM jobs
        WHERE type = 'article_crawl'
@@ -2912,6 +2974,45 @@ export function commitFetchedFeedResult(options: {
           }
         }
 
+        const titleUpdated = existing.title !== prevTitle;
+        if (
+          supportsArticleRevisions &&
+          isPopulatedGuidMatch &&
+          (titleUpdated || shouldUpgradeContent || summaryMutated)
+        ) {
+          const shouldCaptureRevision = shouldRecordArticleRevision(
+            {
+              title: prevTitle,
+              summary: prevSummary,
+              content: prevContent,
+            },
+            {
+              title: existing.title,
+              summary: existing.summary,
+              content: nextContent,
+            },
+          );
+          const statements = shouldCaptureRevision
+            ? getRevisionStatements()
+            : null;
+          if (statements) {
+            statements.insert(
+              crypto.randomUUID(),
+              existing.id,
+              prevTitle ?? '',
+              prevSummary ?? '',
+              prevContent ?? '',
+              batchFetchedAt,
+            );
+            statements.prune(existing.id, MAX_ARTICLE_REVISIONS_PER_ARTICLE);
+            const nextRevisionCount = (existing.revision_count || 0) + 1;
+            articleUpdates.push('content_updated_at = ?', 'revision_count = ?');
+            params.push(batchFetchedAt, nextRevisionCount);
+            existing.revision_count = nextRevisionCount;
+            needsUpdate = true;
+          }
+        }
+
         if (needsUpdate) {
           params.push(existing.id);
           db.prepare(
@@ -3476,6 +3577,7 @@ export function commitFetchedFeedResult(options: {
           enclosure_kind: normalizedEnclosureKind,
           enclosure_length: normalizedEnclosureLength,
           enclosure_duration_seconds: normalizedEnclosureDurationSeconds,
+          revision_count: 0,
         };
         existingById.set(articleId, inserted);
         addToUrlIndex(normalizedUrl, inserted);
