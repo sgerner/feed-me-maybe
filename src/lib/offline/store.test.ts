@@ -114,15 +114,18 @@ import {
   getCachedLayoutFeedSummary,
   getCachedHistoryArticles,
   getCachedSavedArticles,
+  getClearGeneration,
   getOfflineGlobalSettings,
   getOfflineStorageSummary,
   getScheduledHeroImagePrefetchPromise,
   getProtectedSavedState,
+  OFFLINE_ARTICLES_CHANGED_EVENT,
   persistOfflineGlobalSettings,
   reconcileArticlesWithOfflineState,
   reconcileCachedFeed,
   reconcileCachedFeeds,
   reconcileCachedFeedUpdates,
+  reconcileMutedArticlesInCache,
   refreshOfflineArticleBodies,
   syncOfflineFeedAction,
   syncOfflineFeedUpdates,
@@ -9772,5 +9775,218 @@ describe('offline article cache', () => {
         (item) => item.id === 'cluster-sib-uncached',
       ),
     ).toBeUndefined();
+  });
+
+  it('reconciles muted and undone articles in IndexedDB while preserving full body content and notifying listeners', async () => {
+    await cacheArticles('reader', [
+      {
+        id: 'mute-cached-1',
+        feed_id: 'feed-1',
+        url: 'https://example.com/mute-1',
+        title: 'Cached Muted Story',
+        author: 'Jane Doe',
+        content: '<p>Full crawled body that must survive mute and undo</p>',
+        body_origin: 'crawled',
+        read: false,
+        saved: false,
+        hidden: false,
+        hide_on_open: true,
+        history_cached: true,
+        reading_progress_ratio: 0.45,
+        reading_checkpoint_updated_at: 1_750_000_000_000,
+      },
+      {
+        id: 'mute-visible-stay',
+        feed_id: 'feed-1',
+        url: 'https://example.com/stay',
+        title: 'Unrelated Story',
+        author: 'Other Author',
+        read: false,
+        saved: false,
+        hidden: false,
+      },
+    ]);
+
+    const dispatchedEvents: string[] = [];
+    const originalWindow = globalThis.window;
+    const originalCustomEvent = globalThis.CustomEvent;
+    Object.defineProperty(globalThis, 'CustomEvent', {
+      configurable: true,
+      value: class TestCustomEvent {
+        type: string;
+        constructor(type: string) {
+          this.type = type;
+        }
+      },
+    });
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: {
+        dispatchEvent: (event: { type: string }) => {
+          dispatchedEvents.push(event.type);
+          return true;
+        },
+      },
+    });
+
+    try {
+      await reconcileMutedArticlesInCache('reader', {
+        articleIds: ['mute-cached-1', 'mute-fallback-2', 'mute-missing-3'],
+        action: 'mute',
+        rule: 'author:Jane Doe',
+        fallbackArticles: [
+          {
+            id: 'mute-cached-1',
+            feed_id: 'feed-1',
+            url: 'https://example.com/mute-1',
+            title: 'Cached Muted Story',
+            author: 'Jane Doe',
+            content: '',
+            read: false,
+            saved: false,
+            hidden: false,
+          },
+          {
+            id: 'mute-fallback-2',
+            feed_id: 'feed-1',
+            url: 'https://example.com/mute-2',
+            title: 'Fallback Loaded Story',
+            author: 'Jane Doe',
+            read: false,
+            saved: false,
+            hidden: false,
+          },
+        ],
+      });
+
+      expect(dispatchedEvents).toEqual([OFFLINE_ARTICLES_CHANGED_EVENT]);
+
+      const mutedCached = await getCachedArticleById('reader', 'mute-cached-1');
+      expect(mutedCached).toMatchObject({
+        id: 'mute-cached-1',
+        hidden: true,
+        hide_on_open: false,
+        history_cached: false,
+        hide_reason: 'filter_rule',
+        filter_rule_match: 'author:Jane Doe',
+        filter_rule_type: 'block',
+        filter_rule_scope: 'feed',
+        content: '<p>Full crawled body that must survive mute and undo</p>',
+        body_origin: 'crawled',
+        reading_progress_ratio: 0.45,
+      });
+
+      const mutedFallback = await getCachedArticleById(
+        'reader',
+        'mute-fallback-2',
+      );
+      expect(mutedFallback).toMatchObject({
+        id: 'mute-fallback-2',
+        hidden: true,
+        hide_on_open: false,
+        history_cached: false,
+        hide_reason: 'filter_rule',
+        filter_rule_match: 'author:Jane Doe',
+        filter_rule_type: 'block',
+        filter_rule_scope: 'feed',
+      });
+      expect(await getCachedArticleById('reader', 'mute-missing-3')).toBeNull();
+
+      const visibleOffline = await getCachedArticles('reader', {
+        visibleOnly: true,
+      });
+      expect(visibleOffline.map((item) => item.id)).toEqual([
+        'mute-visible-stay',
+      ]);
+
+      const hiddenOffline = (await getCachedArticles('reader')).filter((item) =>
+        matchesOfflineVisibility(item, 'hidden'),
+      );
+      expect(hiddenOffline.map((item) => item.id).sort()).toEqual([
+        'mute-cached-1',
+        'mute-fallback-2',
+      ]);
+      expect(
+        hiddenOffline.every(
+          (item) =>
+            item.hide_reason === 'filter_rule' &&
+            item.filter_rule_match === 'author:Jane Doe',
+        ),
+      ).toBe(true);
+
+      await reconcileMutedArticlesInCache('reader', {
+        articleIds: ['mute-cached-1', 'mute-fallback-2'],
+        action: 'undo',
+        rule: 'author:Jane Doe',
+      });
+
+      expect(dispatchedEvents).toEqual([
+        OFFLINE_ARTICLES_CHANGED_EVENT,
+        OFFLINE_ARTICLES_CHANGED_EVENT,
+      ]);
+
+      const restoredCached = await getCachedArticleById(
+        'reader',
+        'mute-cached-1',
+      );
+      expect(restoredCached).toMatchObject({
+        id: 'mute-cached-1',
+        hidden: false,
+        hide_on_open: false,
+        hide_reason: null,
+        content: '<p>Full crawled body that must survive mute and undo</p>',
+        body_origin: 'crawled',
+      });
+      expect(restoredCached?.filter_rule_match).toBeUndefined();
+      expect(restoredCached?.filter_rule_type).toBeUndefined();
+      expect(restoredCached?.filter_rule_scope).toBeUndefined();
+
+      const visibleAfterUndo = await getCachedArticles('reader', {
+        visibleOnly: true,
+      });
+      expect(visibleAfterUndo.map((item) => item.id).sort()).toEqual([
+        'mute-cached-1',
+        'mute-fallback-2',
+        'mute-visible-stay',
+      ]);
+
+      const hiddenAfterUndo = (await getCachedArticles('reader')).filter(
+        (item) => matchesOfflineVisibility(item, 'hidden'),
+      );
+      expect(hiddenAfterUndo).toEqual([]);
+    } finally {
+      Object.defineProperty(globalThis, 'window', {
+        configurable: true,
+        value: originalWindow,
+      });
+      Object.defineProperty(globalThis, 'CustomEvent', {
+        configurable: true,
+        value: originalCustomEvent,
+      });
+    }
+  });
+
+  it('fences reconcileMutedArticlesInCache writes against stale clearGeneration', async () => {
+    await cacheArticles('reader', [
+      {
+        id: 'mute-fenced-1',
+        feed_id: 'feed-1',
+        url: 'https://example.com/fenced-1',
+        title: 'Fenced Story',
+        hidden: false,
+      },
+    ]);
+    const staleGeneration = getClearGeneration() - 1;
+
+    await reconcileMutedArticlesInCache('reader', {
+      articleIds: ['mute-fenced-1'],
+      action: 'mute',
+      rule: 'author:Jane Doe',
+      expectedGeneration: staleGeneration,
+    });
+
+    const cached = await getCachedArticleById('reader', 'mute-fenced-1');
+    expect(cached?.hidden).toBe(false);
+    expect(cached?.hide_reason ?? null).toBeNull();
   });
 });

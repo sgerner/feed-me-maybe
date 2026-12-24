@@ -8821,6 +8821,128 @@ export async function applyMutationToCachedArticle(
   );
 }
 
+export interface ReconcileMutedArticlesOptions {
+  articleIds: readonly string[];
+  action: 'mute' | 'undo';
+  rule?: string;
+  fallbackArticles?: ReadonlyArray<OfflineArticle>;
+  expectedGeneration?: number;
+}
+
+export async function reconcileMutedArticlesInCache(
+  userScope: string,
+  options: ReconcileMutedArticlesOptions,
+): Promise<void> {
+  const generation = options.expectedGeneration ?? clearGeneration;
+  if (generation !== clearGeneration || inFlightClears > 0) {
+    return;
+  }
+
+  const uniqueIds: string[] = [];
+  const seen = new Set<string>();
+  for (const rawId of options.articleIds) {
+    const trimmed = typeof rawId === 'string' ? rawId.trim() : '';
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    uniqueIds.push(trimmed);
+  }
+  if (uniqueIds.length === 0) return;
+
+  const fallbackById = new Map<string, OfflineArticle>();
+  for (const article of options.fallbackArticles ?? []) {
+    if (article?.id) {
+      fallbackById.set(article.id, article);
+    }
+  }
+
+  return serialize(async () => {
+    const scope = await resolveWritableScopeInternal(userScope, generation);
+    if (!scope || generation !== clearGeneration) return;
+
+    const articles = await getScopedArticles(scope);
+    if (generation !== clearGeneration) return;
+
+    const byId = new Map(articles.map((item) => [item.id, item]));
+    const changed = new Map<string, CachedArticle>();
+    const filterRuleMatch =
+      options.action === 'mute'
+        ? sanitizeFilterRuleMatch(options.rule)
+        : undefined;
+
+    for (const articleId of uniqueIds) {
+      const original = byId.get(articleId);
+      const base = original ?? fallbackById.get(articleId);
+      if (!base) continue;
+
+      const merged =
+        options.action === 'mute'
+          ? mergeArticleWithPrevious(base, original, {
+              hidden: true,
+              hide_on_open: false,
+              history_cached: false,
+              hide_reason: 'filter_rule',
+              filter_rule_match: filterRuleMatch ?? null,
+              filter_rule_type: filterRuleMatch ? 'block' : null,
+              filter_rule_scope: filterRuleMatch ? 'feed' : null,
+            })
+          : mergeArticleWithPrevious(base, original, {
+              hidden: false,
+              hide_on_open: false,
+              hide_reason: null,
+              filter_rule_match: null,
+              filter_rule_type: null,
+              filter_rule_scope: null,
+            });
+
+      const updated = makeCachedArticle(
+        scope,
+        {
+          ...merged,
+          preBoostState: null,
+        },
+        original,
+      );
+
+      if (original && updated === original) {
+        changed.delete(articleId);
+      } else {
+        changed.set(articleId, updated);
+      }
+    }
+
+    if (changed.size === 0 || generation !== clearGeneration) return;
+
+    let recordsToWrite = [...changed.values()];
+    const protectedTargetKeys = new Set(
+      recordsToWrite.map((article) => article.key),
+    );
+    await withQuotaRecovery(
+      () => putRecords('articles', recordsToWrite),
+      async (pass) => {
+        const eviction = await evictCachedDataForQuotaInternal(scope, pass, {
+          protectedArticleKeys: protectedTargetKeys,
+        });
+        if (!eviction.freed && pass >= MAX_QUOTA_EVICTION_PASSES) {
+          let strippedAny = false;
+          recordsToWrite = recordsToWrite.map((article) => {
+            if (
+              article.saved !== true &&
+              estimateArticleBodyBytes(article) > 0
+            ) {
+              strippedAny = true;
+              return { ...article, content: null };
+            }
+            return article;
+          });
+          return strippedAny;
+        }
+        return eviction.freed;
+      },
+    );
+    notifyOfflineArticlesChanged();
+  });
+}
+
 export async function clearOfflinePrivateData(): Promise<void> {
   cancelScheduledOfflineArticleBodyRefresh();
   latestRequestedScope = null;

@@ -2584,15 +2584,31 @@
     const key = `${targetFeedId}:${field}:${sanitizedValue.toLowerCase()}`;
     mutingRuleKey = key;
 
+    const currentSnapshot = captureArticleSnapshot({
+      read,
+      saved,
+      hidden,
+      hideReason,
+      thumbsUp: liked,
+      boosted,
+      thumbsDown: disliked,
+      rejected: disliked,
+      readAt: read ? (article.read_at ?? Date.now()) : null,
+      explicitlyHidden,
+    });
+
     try {
       await muteFeedRule({
         feedId: targetFeedId,
         field,
         value: sanitizedValue,
         offline: isOfflineReader,
+        offlineScope: offlineScope(),
+        fallbackArticles: [currentSnapshot],
         onMuted: async ({ hiddenArticleIds }) => {
           if (hiddenArticleIds.includes(article.id)) {
             hidden = true;
+            hideReason = 'filter_rule';
           }
           invalidateReaderCounts();
           await refreshAll().catch(() => {});
@@ -2600,6 +2616,7 @@
         onUndone: async ({ restoredArticleIds }) => {
           if (restoredArticleIds.includes(article.id)) {
             hidden = false;
+            hideReason = null;
           }
           invalidateReaderCounts();
           await refreshAll().catch(() => {});

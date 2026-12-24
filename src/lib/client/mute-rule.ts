@@ -1,5 +1,9 @@
 import { markSessionExpired } from '#lib/client/auth.ts';
 import { fetchWithCsrf } from '#lib/client/csrf.ts';
+import {
+  reconcileMutedArticlesInCache,
+  type OfflineArticle,
+} from '#lib/offline/index.ts';
 import { addToast } from '#lib/stores/toast.svelte.ts';
 import {
   sanitizeMuteRuleValue,
@@ -29,6 +33,8 @@ type MuteFeedRuleOptions = {
   field: MuteRuleField;
   value: string;
   offline?: boolean;
+  offlineScope?: string;
+  fallbackArticles?: ReadonlyArray<OfflineArticle>;
   onMuted?: (result: MuteFeedRuleSuccess) => void | Promise<void>;
   onUndone?: (result: UndoMuteFeedRuleResult) => void | Promise<void>;
   onUnauthorized?: () => void;
@@ -68,6 +74,8 @@ export async function muteFeedRule({
   field,
   value,
   offline = false,
+  offlineScope,
+  fallbackArticles,
   onMuted,
   onUndone,
   onUnauthorized,
@@ -132,6 +140,15 @@ export async function muteFeedRule({
       hiddenArticleIds,
     };
 
+    if (offlineScope && hiddenArticleIds.length > 0) {
+      await reconcileMutedArticlesInCache(offlineScope, {
+        articleIds: hiddenArticleIds,
+        action: 'mute',
+        rule,
+        fallbackArticles,
+      }).catch(() => undefined);
+    }
+
     await onMuted?.(result);
 
     const toastMessage = formatMutedToastMessage(
@@ -145,6 +162,11 @@ export async function muteFeedRule({
       addToast(toastMessage, 'success', 5000, {
         label: 'Undo',
         run: async () => {
+          if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+            addToast('Undoing mute requires an internet connection', 'warning');
+            return;
+          }
+
           try {
             const undoResponse = await fetchWithCsrf(endpoint, {
               method: 'DELETE',
@@ -179,6 +201,10 @@ export async function muteFeedRule({
               restoredArticleIds?: unknown;
               restoredCount?: unknown;
             };
+            const undoneRule =
+              typeof undoPayload.rule === 'string' && undoPayload.rule.trim()
+                ? undoPayload.rule.trim()
+                : rule;
             const restoredArticleIds = Array.isArray(
               undoPayload.restoredArticleIds,
             )
@@ -192,11 +218,17 @@ export async function muteFeedRule({
                 ? Math.max(0, Math.floor(undoPayload.restoredCount))
                 : restoredArticleIds.length;
 
+            if (offlineScope && restoredArticleIds.length > 0) {
+              await reconcileMutedArticlesInCache(offlineScope, {
+                articleIds: restoredArticleIds,
+                action: 'undo',
+                rule: undoneRule,
+                fallbackArticles,
+              }).catch(() => undefined);
+            }
+
             await onUndone?.({
-              rule:
-                typeof undoPayload.rule === 'string' && undoPayload.rule.trim()
-                  ? undoPayload.rule.trim()
-                  : rule,
+              rule: undoneRule,
               removed: undoPayload.removed === true,
               restoredArticleIds,
               restoredCount,

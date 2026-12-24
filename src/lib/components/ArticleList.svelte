@@ -1794,12 +1794,21 @@
         field,
         value: sanitizedValue,
         offline: isSyntheticFallback,
+        offlineScope: offlineScope(),
+        fallbackArticles: articles.map(toOfflineArticle),
         onMuted: ({ hiddenArticleIds }) => {
           if (hiddenArticleIds.length > 0) {
             const hiddenSet = new SvelteSet(hiddenArticleIds);
             if (keepHiddenCards) {
               articles = articles.map((item) =>
-                hiddenSet.has(item.id) ? { ...item, hidden: true } : item,
+                hiddenSet.has(item.id)
+                  ? {
+                      ...item,
+                      hidden: true,
+                      hide_on_open: false,
+                      hide_reason: 'filter_rule',
+                    }
+                  : item,
               );
             } else {
               for (let idx = 0; idx < articles.length; idx += 1) {
@@ -1810,6 +1819,17 @@
               }
               if (removedEntries.length > 0) {
                 articles = articles.filter((item) => !hiddenSet.has(item.id));
+                let snapshotRemovedCount = 0;
+                for (const entry of removedEntries) {
+                  if (liveOnlyArticleIds.has(entry.article.id)) {
+                    onLiveArticleVisibilityChanged?.(entry.article.id, false);
+                  } else if (!entry.article.local_only) {
+                    snapshotRemovedCount += 1;
+                  }
+                }
+                if (snapshotRemovedCount > 0) {
+                  onSnapshotCountDelta?.(-snapshotRemovedCount);
+                }
                 void tick().then(maybeLoadMore);
               }
             }
@@ -1822,13 +1842,21 @@
             const restoredSet = new SvelteSet(restoredArticleIds);
             if (keepHiddenCards) {
               articles = articles.map((item) =>
-                restoredSet.has(item.id) ? { ...item, hidden: false } : item,
+                restoredSet.has(item.id)
+                  ? {
+                      ...item,
+                      hidden: false,
+                      hide_on_open: false,
+                      hide_reason: null,
+                    }
+                  : item,
               );
             } else if (removedEntries.length > 0) {
               const existingIds = new SvelteSet(
                 articles.map((item) => item.id),
               );
               const nextArticles = [...articles];
+              let snapshotRestoredCount = 0;
               for (const entry of removedEntries) {
                 if (
                   !restoredSet.has(entry.article.id) ||
@@ -1839,8 +1867,16 @@
                 const insertIndex = Math.min(entry.index, nextArticles.length);
                 nextArticles.splice(insertIndex, 0, entry.article);
                 existingIds.add(entry.article.id);
+                if (liveOnlyArticleIds.has(entry.article.id)) {
+                  onLiveArticleVisibilityChanged?.(entry.article.id, true);
+                } else if (!entry.article.local_only) {
+                  snapshotRestoredCount += 1;
+                }
               }
               articles = nextArticles;
+              if (snapshotRestoredCount > 0) {
+                onSnapshotCountDelta?.(snapshotRestoredCount);
+              }
             }
           }
           invalidateReaderCounts();

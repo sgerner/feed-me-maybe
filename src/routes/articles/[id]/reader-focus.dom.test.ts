@@ -71,6 +71,7 @@ vi.mock('#lib/offline/index.ts', () => ({
   applyMutationToCachedArticle: async () => {},
   clearSupersededOfflineMutations: async () => [],
   enqueueOfflineMutation: async () => {},
+  reconcileMutedArticlesInCache: async () => {},
   OFFLINE_ARTICLES_CHANGED_EVENT: 'feed-me-maybe:offline-articles-changed',
 }));
 
