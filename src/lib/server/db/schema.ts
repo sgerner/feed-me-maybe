@@ -162,6 +162,8 @@ export const articles = sqliteTable(
     readingCheckpointUpdatedAt: integer('reading_checkpoint_updated_at', {
       mode: 'timestamp',
     }),
+    contentUpdatedAt: integer('content_updated_at', { mode: 'timestamp' }),
+    revisionCount: integer('revision_count').notNull().default(0),
     createdAt: integer('created_at', { mode: 'timestamp' }).notNull(),
     updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull(),
   },
@@ -739,6 +741,26 @@ export const articleTags = sqliteTable(
     index('idx_article_tags_normalized_article').on(
       table.normalizedTag,
       table.articleId,
+    ),
+  ],
+);
+
+export const articleRevisions = sqliteTable(
+  'article_revisions',
+  {
+    id: text('id').primaryKey(),
+    articleId: text('article_id')
+      .notNull()
+      .references(() => articles.id, { onDelete: 'cascade' }),
+    title: text('title').notNull().default(''),
+    summary: text('summary').notNull().default(''),
+    content: text('content').notNull().default(''),
+    capturedAt: integer('captured_at', { mode: 'timestamp' }).notNull(),
+  },
+  (table) => [
+    index('idx_article_revisions_article_captured').on(
+      table.articleId,
+      table.capturedAt,
     ),
   ],
 );

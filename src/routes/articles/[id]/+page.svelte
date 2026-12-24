@@ -123,6 +123,10 @@
     type ReaderHeading,
   } from '#lib/utils/format.ts';
   import {
+    computeParagraphWordDiff,
+    computeWordDiff,
+  } from '#lib/utils/article-diff.ts';
+  import {
     buildArticleMarkdownFilename,
     serializeArticleToMarkdown,
     type ArticleMarkdownContentSource,
@@ -297,6 +301,13 @@
   } from '#lib/reader-queue.ts';
   type InteractionType =
     'thumbs_up' | 'thumbs_down' | 'save' | 'hide' | 'read' | 'unread';
+  type ArticleRevisionSnapshot = {
+    id: string;
+    title: string;
+    summary: string;
+    content: string;
+    captured_at: number;
+  };
   type ArticleData = {
     id: string;
     url: string;
@@ -332,6 +343,9 @@
     feed_css_selector?: string | null;
     published_at?: number | null;
     fetched_at?: number | null;
+    content_updated_at?: number | null;
+    revision_count?: number | null;
+    latest_revision?: ArticleRevisionSnapshot | null;
     feed_id?: string | null;
     read?: boolean | null;
     read_at?: number | null;
@@ -928,6 +942,47 @@
       ? effectiveArchiveTitle
       : article.title,
   );
+  let showArticleChanges = $state(false);
+  const revisionCount = $derived(
+    typeof article.revision_count === 'number' &&
+      Number.isFinite(article.revision_count) &&
+      article.revision_count > 0
+      ? Math.trunc(article.revision_count)
+      : 0,
+  );
+  const latestRevision = $derived(article.latest_revision ?? null);
+  const hasRevisionHistory = $derived(revisionCount > 0);
+  const canShowArticleChanges = $derived(
+    hasRevisionHistory && latestRevision !== null,
+  );
+  const editedTimestamp = $derived(
+    typeof article.content_updated_at === 'number' &&
+      Number.isFinite(article.content_updated_at)
+      ? article.content_updated_at
+      : (latestRevision?.captured_at ?? null),
+  );
+  const editedDateLabel = $derived(
+    editedTimestamp
+      ? new Date(editedTimestamp).toLocaleDateString(undefined, {
+          month: 'short',
+          day: 'numeric',
+          year: 'numeric',
+        })
+      : '',
+  );
+  const editedFullTimestamp = $derived(
+    editedTimestamp ? new Date(editedTimestamp).toLocaleString() : '',
+  );
+  const titleDiffTokens = $derived.by(() => {
+    if (!showArticleChanges || !latestRevision) return null;
+    return computeWordDiff(latestRevision.title, displayArticleTitle);
+  });
+  const bodyDiffParagraphs = $derived.by(() => {
+    if (!showArticleChanges || !latestRevision) return null;
+    const prevBody = latestRevision.content || latestRevision.summary || '';
+    const currentBody = activeBodyContent || article.summary || '';
+    return computeParagraphWordDiff(prevBody, currentBody);
+  });
   const isStandaloneSavedPage = $derived(
     article.feed_url === 'internal://saved-pages',
   );
@@ -2467,6 +2522,7 @@
       fetchedArchiveTitle = null;
       fetchedArchiveUrl = null;
       selectedContentSource = null;
+      showArticleChanges = false;
       heroImageBroken = false;
       cachedHeadingElements = [];
       outlineHeadings = [];
@@ -8868,6 +8924,48 @@
                 Find feed for {discoverableLinkedSite.host}
               </button>
             {/if}
+            {#if hasRevisionHistory}
+              <span
+                data-article-edited-badge
+                class="reader-edited-badge inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-medium"
+                title={editedFullTimestamp
+                  ? `Updated ${editedFullTimestamp}${revisionCount > 1 ? ` (${revisionCount} edits)` : ''}`
+                  : 'Article updated by publisher'}
+              >
+                <svg
+                  xmlns="http://www.w3.org/2000/svg"
+                  width="11"
+                  height="11"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  <path
+                    d="M12 20h9M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"
+                  />
+                </svg>
+                <span>
+                  Edited{editedDateLabel ? ` ${editedDateLabel}` : ''}
+                </span>
+              </span>
+              {#if canShowArticleChanges}
+                <button
+                  type="button"
+                  data-toggle-article-changes
+                  data-no-reader-swipe
+                  aria-pressed={showArticleChanges}
+                  class="reader-diff-toggle inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-medium transition-colors"
+                  class:is-active={showArticleChanges}
+                  onclick={() => (showArticleChanges = !showArticleChanges)}
+                >
+                  {showArticleChanges ? 'Hide changes' : 'Show changes'}
+                </button>
+              {/if}
+            {/if}
           </div>
           {#key `${article.id}:${displayArticleTitle}`}
             <h1
@@ -8878,7 +8976,19 @@
                 1.5 * fontScale
               ).toFixed(3)}rem, 2.5vw, {(1.875 * fontScale).toFixed(3)}rem);"
             >
-              {displayArticleTitle}
+              {#if titleDiffTokens}
+                {#each titleDiffTokens as token, index (index)}
+                  {#if token.type === 'added'}
+                    <ins class="reader-diff-added">{token.text}</ins>
+                  {:else if token.type === 'removed'}
+                    <del class="reader-diff-removed">{token.text}</del>
+                  {:else}
+                    {token.text}
+                  {/if}
+                {/each}
+              {:else}
+                {displayArticleTitle}
+              {/if}
             </h1>
           {/key}
           <div class="mt-3" data-no-reader-swipe data-tts-ignore>
@@ -9525,7 +9635,44 @@
             '--reader-line-height'
           ]}; font-size: {(fontScale * 1.125).toFixed(3)}rem;"
         >
-          {#if activeBodyContent}
+          {#if showArticleChanges && bodyDiffParagraphs}
+            <div class="reader-diff-view" data-article-diff-body>
+              <div class="reader-diff-banner" data-tts-ignore>
+                <span>
+                  Showing changes from previous version{editedFullTimestamp
+                    ? ` (${editedFullTimestamp})`
+                    : ''}
+                </span>
+                <span class="reader-diff-legend" aria-hidden="true">
+                  <ins class="reader-diff-added">Added</ins>
+                  <del class="reader-diff-removed">Removed</del>
+                </span>
+              </div>
+              {#if bodyDiffParagraphs.length > 0}
+                {#each bodyDiffParagraphs as paragraph, paragraphIndex (paragraphIndex)}
+                  <p class="reader-diff-paragraph">
+                    {#each paragraph.tokens as token, tokenIndex (tokenIndex)}
+                      {#if token.type === 'added'}
+                        <ins class="reader-diff-added">{token.text}</ins>
+                      {:else if token.type === 'removed'}
+                        <del class="reader-diff-removed">{token.text}</del>
+                      {:else}
+                        {token.text}
+                      {/if}
+                    {/each}
+                  </p>
+                {/each}
+              {:else}
+                <p
+                  data-tts-ignore
+                  class="italic"
+                  style="color: var(--color-surface-300);"
+                >
+                  No body text changes detected.
+                </p>
+              {/if}
+            </div>
+          {:else if activeBodyContent}
             <!-- eslint-disable-next-line svelte/no-at-html-tags -->
             {@html renderedArticleContent}
           {:else if article.summary}
@@ -11664,6 +11811,103 @@
 
   :global(.prose-glass.prose ol) {
     list-style-type: decimal;
+  }
+
+  .reader-edited-badge {
+    background: color-mix(
+      in oklch,
+      var(--color-warning-500, #f59e0b) 16%,
+      transparent
+    );
+    border-color: color-mix(
+      in oklch,
+      var(--color-warning-400, #fbbf24) 32%,
+      transparent
+    );
+    color: var(--color-warning-200, #fde68a);
+  }
+
+  .reader-diff-toggle {
+    background: color-mix(in oklch, var(--color-surface-700) 45%, transparent);
+    border-color: color-mix(
+      in oklch,
+      var(--color-surface-500) 40%,
+      transparent
+    );
+    color: var(--color-surface-100);
+    cursor: pointer;
+  }
+
+  .reader-diff-toggle:hover {
+    background: color-mix(in oklch, var(--color-primary-500) 20%, transparent);
+    border-color: color-mix(
+      in oklch,
+      var(--color-primary-400) 45%,
+      transparent
+    );
+    color: var(--color-primary-200);
+  }
+
+  .reader-diff-toggle.is-active {
+    background: color-mix(in oklch, var(--color-primary-500) 24%, transparent);
+    border-color: color-mix(
+      in oklch,
+      var(--color-primary-400) 55%,
+      transparent
+    );
+    color: var(--color-primary-100);
+  }
+
+  .reader-diff-banner {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem 1rem;
+    margin-bottom: 1.25rem;
+    padding: 0.625rem 0.875rem;
+    border-radius: 0.5rem;
+    border: 1px solid
+      color-mix(in oklch, var(--color-surface-500) 35%, transparent);
+    background: color-mix(in oklch, var(--color-surface-800) 55%, transparent);
+    color: var(--color-surface-200);
+    font-size: 0.8125rem;
+    line-height: 1.4;
+  }
+
+  .reader-diff-legend {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+  }
+
+  .reader-diff-paragraph {
+    line-height: var(--reader-line-height, 1.75);
+    margin-bottom: 1.15em;
+  }
+
+  :global(.reader-diff-added) {
+    background: color-mix(
+      in oklch,
+      var(--color-success-500, #22c55e) 24%,
+      transparent
+    );
+    color: var(--color-success-200, #bbf7d0);
+    text-decoration: none;
+    border-radius: 0.2rem;
+    padding: 0.05em 0.18em;
+  }
+
+  :global(.reader-diff-removed) {
+    background: color-mix(
+      in oklch,
+      var(--color-error-500, #ef4444) 24%,
+      transparent
+    );
+    color: var(--color-error-200, #fecaca);
+    text-decoration: line-through;
+    border-radius: 0.2rem;
+    padding: 0.05em 0.18em;
   }
 
   :global(#main-content:has(.reader-action-bar-tts)) {

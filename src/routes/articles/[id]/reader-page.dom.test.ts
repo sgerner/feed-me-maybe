@@ -6189,4 +6189,76 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
 
     await mounted.unmountPage();
   });
+
+  it('renders Edited badge and toggles inline word-level diffs safely before restoring normal article view', async () => {
+    const editedAt = Date.UTC(2026, 2, 15, 14, 30, 0);
+    const mounted = await mountReaderPage({
+      articleOverrides: {
+        title: 'City approves revised transit plan',
+        content:
+          '<p>Officials confirmed the revised corridor adds &lt;script&gt;alert(1)&lt;/script&gt; evening trains.</p>',
+        content_updated_at: editedAt,
+        revision_count: 2,
+        latest_revision: {
+          id: 'rev-1',
+          title: 'City approves initial transit plan',
+          summary: '',
+          content:
+            '<p>Officials confirmed the initial corridor adds morning trains.</p>',
+          captured_at: editedAt,
+        },
+      },
+    });
+
+    const badge = mounted.target.querySelector('[data-article-edited-badge]');
+    const toggle = mounted.target.querySelector<HTMLButtonElement>(
+      '[data-toggle-article-changes]',
+    );
+    expect(badge?.textContent).toContain('Edited');
+    expect(toggle?.textContent?.trim()).toBe('Show changes');
+    expect(toggle?.getAttribute('aria-pressed')).toBe('false');
+    expect(mounted.target.querySelector('[data-article-diff-body]')).toBeNull();
+
+    // Toggle diff view on
+    toggle?.click();
+    await mounted.flushUi();
+
+    expect(toggle?.textContent?.trim()).toBe('Hide changes');
+    expect(toggle?.getAttribute('aria-pressed')).toBe('true');
+
+    const titleEl = mounted.target.querySelector('h1');
+    expect(titleEl?.querySelector('del.reader-diff-removed')?.textContent).toBe(
+      'initial',
+    );
+    expect(titleEl?.querySelector('ins.reader-diff-added')?.textContent).toBe(
+      'revised',
+    );
+
+    const diffBody = mounted.target.querySelector('[data-article-diff-body]');
+    expect(diffBody).toBeTruthy();
+    expect(diffBody?.querySelector('script')).toBeNull();
+    const addedTexts = Array.from(
+      diffBody?.querySelectorAll('ins.reader-diff-added') ?? [],
+    ).map((el) => el.textContent);
+    const removedTexts = Array.from(
+      diffBody?.querySelectorAll('del.reader-diff-removed') ?? [],
+    ).map((el) => el.textContent);
+    expect(addedTexts.join(' ')).toContain('<script>alert(1)</script>');
+    expect(addedTexts.join(' ')).toContain('revised');
+    expect(removedTexts.join(' ')).toContain('initial');
+    expect(removedTexts.join(' ')).toContain('morning');
+
+    // Toggle diff view back off -> restores normal article rendering
+    toggle?.click();
+    await mounted.flushUi();
+
+    expect(toggle?.textContent?.trim()).toBe('Show changes');
+    expect(mounted.target.querySelector('[data-article-diff-body]')).toBeNull();
+    expect(titleEl?.querySelector('ins')).toBeNull();
+    expect(titleEl?.textContent?.trim()).toBe(
+      'City approves revised transit plan',
+    );
+
+    await mounted.unmountPage();
+  });
 });

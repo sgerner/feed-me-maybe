@@ -543,4 +543,63 @@ describe('Drizzle schema parity with runtime migrations', () => {
       runtimeHandle.cleanup();
     }
   });
+
+  it('creates article_revisions with cascade delete and adds content_updated_at and revision_count in migration 247', async () => {
+    const runtimeHandle = createTestDb('feed-me-maybe-mig-247-');
+    try {
+      const db = runtimeHandle.db;
+      const now = Date.now();
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+         VALUES ('f-247', 'https://example.com/247.xml', 'Mig 247 Feed', 1, ?, ?)`,
+      ).run(now, now);
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, fetched_at, created_at, updated_at)
+         VALUES ('a-247', 'f-247', 'https://example.com/247', 'Original', ?, ?, ?)`,
+      ).run(now, now, now);
+
+      // Re-run migration 247 twice to verify idempotency
+      db.prepare('DELETE FROM schema_migrations WHERE version = 247').run();
+      const { initializeDatabase } = await import('./migrate');
+      initializeDatabase();
+      initializeDatabase();
+
+      const articleRow = db
+        .prepare(
+          'SELECT content_updated_at, revision_count FROM articles WHERE id = ?',
+        )
+        .get('a-247') as {
+        content_updated_at: number | null;
+        revision_count: number;
+      };
+      expect(articleRow).toEqual({
+        content_updated_at: null,
+        revision_count: 0,
+      });
+
+      db.prepare(
+        `INSERT INTO article_revisions (id, article_id, title, summary, content, captured_at)
+         VALUES ('rev-247', 'a-247', 'Original', 'Summary', '<p>Body</p>', ?)`,
+      ).run(now);
+      expect(
+        db
+          .prepare(
+            'SELECT COUNT(*) AS count FROM article_revisions WHERE article_id = ?',
+          )
+          .get('a-247'),
+      ).toEqual({ count: 1 });
+
+      // Deleting parent article cascades to article_revisions
+      db.prepare('DELETE FROM articles WHERE id = ?').run('a-247');
+      expect(
+        db
+          .prepare(
+            'SELECT COUNT(*) AS count FROM article_revisions WHERE article_id = ?',
+          )
+          .get('a-247'),
+      ).toEqual({ count: 0 });
+    } finally {
+      runtimeHandle.cleanup();
+    }
+  });
 });

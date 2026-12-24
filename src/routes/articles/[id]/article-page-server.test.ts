@@ -2095,4 +2095,97 @@ describe('/articles/[id]/+page.server load', () => {
       length: 8388608,
     });
   });
+
+  it('loads content_updated_at, revision_count, and latest_revision in reader payload', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { _buildClientArticlePayload, load } = await import('./+page.server');
+    const db = getDb();
+    const now = 1_770_100_000_000;
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run('feed-rev-load', 'https://news.example/rss', 'News Feed', now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, content_updated_at, revision_count, state_version, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+    ).run(
+      'art-rev-load',
+      'feed-rev-load',
+      'https://news.example/developing',
+      'Updated Developing Story',
+      'Updated summary',
+      '<p>Updated story body with new details.</p>',
+      now + 20_000,
+      2,
+      now,
+      now,
+      now + 20_000,
+    );
+    db.prepare(
+      `INSERT INTO article_revisions (id, article_id, title, summary, content, captured_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'rev-older',
+      'art-rev-load',
+      'Original Story',
+      'Original summary',
+      '<p>Original story body.</p>',
+      now + 10_000,
+    );
+    db.prepare(
+      `INSERT INTO article_revisions (id, article_id, title, summary, content, captured_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'rev-latest',
+      'art-rev-load',
+      'First Revision Story',
+      'First revision summary',
+      '<p>First revision body.</p>',
+      now + 20_000,
+    );
+
+    const loaded = (await load({
+      params: { id: 'art-rev-load' },
+      locals: { sessionId: 'sess-rev' },
+      url: new URL('http://localhost/articles/art-rev-load'),
+    } as never)) as {
+      article: {
+        content_updated_at: number | null;
+        revision_count: number;
+        latest_revision: {
+          id: string;
+          title: string;
+          summary: string;
+          content: string;
+          captured_at: number;
+        } | null;
+      };
+    };
+
+    expect(loaded.article.content_updated_at).toBe(now + 20_000);
+    expect(loaded.article.revision_count).toBe(2);
+    expect(loaded.article.latest_revision).toEqual({
+      id: 'rev-latest',
+      title: 'First Revision Story',
+      summary: 'First revision summary',
+      content: '<p>First revision body.</p>',
+      captured_at: now + 20_000,
+    });
+
+    const uneditedPayload = _buildClientArticlePayload(
+      {
+        id: 'art-clean',
+        feed_id: 'feed-rev-load',
+        url: 'https://news.example/clean',
+        title: 'Clean Story',
+        revision_count: 0,
+        content_updated_at: null,
+        latest_revision: null,
+      },
+      'app',
+    );
+    expect(uneditedPayload.revision_count).toBe(0);
+    expect(uneditedPayload.content_updated_at).toBeNull();
+    expect(uneditedPayload.latest_revision).toBeNull();
+  });
 });
