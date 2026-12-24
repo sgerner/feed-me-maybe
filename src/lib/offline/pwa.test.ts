@@ -8722,6 +8722,7 @@ describe('offline PWA contract', () => {
             fontFamily: 'serif',
             lineSpacing: 'relaxed',
             columnWidth: 'narrow',
+            surfaceTheme: 'sepia',
           }),
         ],
       ]);
@@ -8763,11 +8764,17 @@ describe('offline PWA contract', () => {
       expect(env.offlineHtml).toContain(
         'line-height: var(--reader-line-height, 1.65);',
       );
+      expect(env.offlineHtml).toContain(
+        ":root[data-reader-surface-theme='sepia'] .article-body",
+      );
 
       const articleBody = env.results.querySelector(
         '.article-body',
       ) as HTMLElement | null;
       expect(articleBody).not.toBeNull();
+      expect(
+        env.document.documentElement.getAttribute('data-reader-surface-theme'),
+      ).toBe('sepia');
       expect(articleBody!.style.getPropertyValue('--reader-font-scale')).toBe(
         '1.25',
       );
@@ -8836,6 +8843,7 @@ describe('offline PWA contract', () => {
             fontFamily: 'mono',
             lineSpacing: 'compact',
             columnWidth: 'medium',
+            surfaceTheme: 'not-a-theme',
           }),
         ],
         ['feed-me-maybe:reader-scale', '0.5'],
@@ -8857,6 +8865,11 @@ describe('offline PWA contract', () => {
       const partialBody = partialEnv.results.querySelector(
         '.article-body',
       ) as HTMLElement;
+      expect(
+        partialEnv.document.documentElement.getAttribute(
+          'data-reader-surface-theme',
+        ),
+      ).toBe('dark');
       expect(partialBody.style.getPropertyValue('--reader-font-scale')).toBe(
         '0.85',
       );
@@ -8949,6 +8962,7 @@ describe('offline PWA contract', () => {
             fontFamily: 'sans',
             lineSpacing: 'default',
             columnWidth: 'medium',
+            surfaceTheme: 'light',
           }),
         ],
       ]);
@@ -9002,6 +9016,11 @@ describe('offline PWA contract', () => {
       ) as HTMLElement;
       expect(bodyEl.style.getPropertyValue('--reader-font-scale')).toBe('1.1');
       expect(
+        readerEnv.document.documentElement.getAttribute(
+          'data-reader-surface-theme',
+        ),
+      ).toBe('light');
+      expect(
         readerEnv.document.body.style.getPropertyValue('--reader-max-width'),
       ).toBe('48rem');
 
@@ -9013,6 +9032,7 @@ describe('offline PWA contract', () => {
           fontFamily: 'serif',
           lineSpacing: 'relaxed',
           columnWidth: 'narrow',
+          surfaceTheme: 'high-contrast',
         }),
       );
       readerEnv.fakeWindow.dispatch('storage', {
@@ -9027,6 +9047,11 @@ describe('offline PWA contract', () => {
         key: 'feed-me-maybe:reader-typography',
       });
       expect(bodyEl.style.getPropertyValue('--reader-font-scale')).toBe('1.4');
+      expect(
+        readerEnv.document.documentElement.getAttribute(
+          'data-reader-surface-theme',
+        ),
+      ).toBe('high-contrast');
       expect(bodyEl.style.getPropertyValue('--reader-font-family')).toContain(
         'Georgia',
       );
@@ -9045,12 +9070,22 @@ describe('offline PWA contract', () => {
       expect(
         readerEnv.document.body.style.getPropertyValue('--reader-max-width'),
       ).toBe('56rem');
+      expect(
+        readerEnv.document.documentElement.getAttribute(
+          'data-reader-surface-theme',
+        ),
+      ).toBe('dark');
 
       // Teardown via pagehide clears --reader-max-width and removes the storage listener
       readerEnv.fakeWindow.dispatch('pagehide');
       expect(
         readerEnv.document.body.style.getPropertyValue('--reader-max-width'),
       ).toBe('');
+      expect(
+        readerEnv.document.documentElement.hasAttribute(
+          'data-reader-surface-theme',
+        ),
+      ).toBe(false);
 
       localMap.set('feed-me-maybe:reader-scale', '1.3');
       readerEnv.fakeWindow.dispatch('storage', {

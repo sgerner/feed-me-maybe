@@ -759,7 +759,7 @@ describe('processArticleCrawlJob origin-scoped feed auth and headers', () => {
     });
   });
 
-  it('unblocks hidden saved empty-body stubs in isArticleBlockedForBackgroundCrawl while blocking hidden saved snapshots and hidden unsaved stubs', async () => {
+  it('gives explicit hides precedence while allowing non-explicit saved-summary upgrades', async () => {
     const { isArticleBlockedForBackgroundCrawl } =
       await import('./article-crawl');
     const { getDb } = await import('#lib/server/db/index.ts');
@@ -775,11 +775,17 @@ describe('processArticleCrawlJob origin-scoped feed auth and headers', () => {
        VALUES ('art-explicit-hide-saved', 'feed-block-check', 'https://example.com/1', 'Saved Stub', '', 1, 1, 1, ?, ?, ?)`,
     ).run(now, now, now);
     db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, summary, content, body_origin, read, saved, hidden, fetched_at, created_at, updated_at)
+       VALUES
+         ('art-saved-summary-no-explicit-hide', 'feed-block-check', 'https://example.com/2', 'Saved Summary', 'A short teaser.', '<p>A short teaser.</p>', 'summary', 0, 1, 1, ?, ?, ?)`,
+    ).run(now, now, now);
+    db.prepare(
       `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
        VALUES ('ui-explicit-hide', 'art-explicit-hide-saved', 'hide', ?, '{"auto":false}')`,
     ).run(now);
 
-    // Hidden saved empty-body stub is NOT blocked, even with an explicit hide interaction
+    // Saved empty-body stubs retain their existing recovery exception.
     expect(
       isArticleBlockedForBackgroundCrawl({
         id: 'art-explicit-hide-saved',
@@ -793,7 +799,39 @@ describe('processArticleCrawlJob origin-scoped feed auth and headers', () => {
       }),
     ).toBe(false);
 
-    // Hidden saved article with non-empty body and explicit hide remains blocked
+    // An explicit hide blocks a saved summary from being upgraded in the background.
+    expect(
+      isArticleBlockedForBackgroundCrawl({
+        id: 'art-explicit-hide-saved',
+        read: 1,
+        saved: 1,
+        hidden: 1,
+        summary: 'A short teaser.',
+        content: '<p>A short teaser.</p>',
+        body_origin: 'summary',
+        rejected: 0,
+        thumbs_down: 0,
+        cleared_at: null,
+      }),
+    ).toBe(true);
+
+    // A saved summary without an explicit hide remains eligible for a background upgrade.
+    expect(
+      isArticleBlockedForBackgroundCrawl({
+        id: 'art-saved-summary-no-explicit-hide',
+        read: 0,
+        saved: 1,
+        hidden: 1,
+        summary: 'A short teaser.',
+        content: '<p>A short teaser.</p>',
+        body_origin: 'summary',
+        rejected: 0,
+        thumbs_down: 0,
+        cleared_at: null,
+      }),
+    ).toBe(false);
+
+    // Hidden saved full snapshots remain blocked.
     expect(
       isArticleBlockedForBackgroundCrawl({
         id: 'art-explicit-hide-saved',
@@ -834,5 +872,90 @@ describe('processArticleCrawlJob origin-scoped feed auth and headers', () => {
         cleared_at: now,
       }),
     ).toBe(true);
+  });
+
+  it('blocks automated mark_read unsaved rows in isArticleBlockedForBackgroundCrawl while preserving hide_on_open reader-open crawls and saved rows', async () => {
+    const { isArticleBlockedForBackgroundCrawl } =
+      await import('./article-crawl');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
+       VALUES ('feed-auto-read-check', 'https://example.com/auto-read.xml', 'Auto Read Check', 1, 1, ?, ?)`,
+    ).run(now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, content, read, saved, hidden, fetched_at, created_at, updated_at)
+       VALUES
+         ('art-auto-mark-read', 'feed-auto-read-check', 'https://example.com/auto-read', 'Auto Read', '', 1, 0, 0, ?, ?, ?),
+         ('art-hide-on-open', 'feed-auto-read-check', 'https://example.com/hoo', 'Hide On Open', '', 1, 0, 1, ?, ?, ?)`,
+    ).run(now, now, now, now, now, now);
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES
+         ('ui-auto-read', 'art-auto-mark-read', 'read', ?, '{"auto":true,"reason":"filter_rule","rule_type":"mark_read"}'),
+         ('ui-hoo-open', 'art-hide-on-open', 'open', ?, '{}')`,
+    ).run(now, now);
+
+    // Automated mark_read unsaved row is blocked
+    expect(
+      isArticleBlockedForBackgroundCrawl({
+        id: 'art-auto-mark-read',
+        read: 1,
+        saved: 0,
+        hidden: 0,
+        content: '',
+        rejected: 0,
+        thumbs_down: 0,
+        cleared_at: null,
+      }),
+    ).toBe(true);
+
+    // Saved row is not blocked even if an automated read interaction exists
+    expect(
+      isArticleBlockedForBackgroundCrawl({
+        id: 'art-auto-mark-read',
+        read: 1,
+        saved: 1,
+        hidden: 0,
+        content: '',
+        rejected: 0,
+        thumbs_down: 0,
+        cleared_at: null,
+      }),
+    ).toBe(false);
+
+    // Non-automated hide_on_open reader-open row remains unblocked
+    expect(
+      isArticleBlockedForBackgroundCrawl({
+        id: 'art-hide-on-open',
+        read: 1,
+        saved: 0,
+        hidden: 1,
+        content: '',
+        rejected: 0,
+        thumbs_down: 0,
+        cleared_at: null,
+      }),
+    ).toBe(false);
+
+    // If the user later opens an auto-marked-read article, it is no longer blocked
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES ('ui-manual-open-after-auto', 'art-auto-mark-read', 'open', ?, '{}')`,
+    ).run(now + 1000);
+    expect(
+      isArticleBlockedForBackgroundCrawl({
+        id: 'art-auto-mark-read',
+        read: 1,
+        saved: 0,
+        hidden: 0,
+        content: '',
+        rejected: 0,
+        thumbs_down: 0,
+        cleared_at: null,
+      }),
+    ).toBe(false);
   });
 });

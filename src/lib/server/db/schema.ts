@@ -309,6 +309,10 @@ export const articleHighlights = sqliteTable(
       table.articleId,
       table.createdAt,
     ),
+    index('idx_article_highlights_created_id').on(
+      sql`${table.createdAt} DESC`,
+      sql`${table.id} DESC`,
+    ),
   ],
 );
 

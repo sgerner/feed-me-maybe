@@ -11,12 +11,14 @@ export const DEFAULT_FONT_SCALE = 1;
 export type ReaderFontFamily = 'sans' | 'serif' | 'mono';
 export type ReaderLineSpacing = 'compact' | 'default' | 'relaxed';
 export type ReaderColumnWidth = 'narrow' | 'medium' | 'wide';
+export type ReaderSurfaceTheme = 'dark' | 'light' | 'sepia' | 'high-contrast';
 
 export interface ReaderTypographyPreferences {
   fontScale: number;
   fontFamily: ReaderFontFamily;
   lineSpacing: ReaderLineSpacing;
   columnWidth: ReaderColumnWidth;
+  surfaceTheme: ReaderSurfaceTheme;
 }
 
 export interface ReaderTypographyCssVars {
@@ -70,12 +72,50 @@ export const READER_COLUMN_WIDTH_OPTIONS: ReadonlyArray<{
   { value: 'wide', label: 'Wide', maxWidth: '56rem' },
 ];
 
+export const READER_SURFACE_THEME_OPTIONS: ReadonlyArray<{
+  value: ReaderSurfaceTheme;
+  label: string;
+  swatchBg: string;
+  swatchFg: string;
+  swatchBorder: string;
+}> = [
+  {
+    value: 'dark',
+    label: 'Dark',
+    swatchBg: '#18181b',
+    swatchFg: '#f4f4f5',
+    swatchBorder: '#3f3f46',
+  },
+  {
+    value: 'light',
+    label: 'Light',
+    swatchBg: '#faf9f6',
+    swatchFg: '#1f2937',
+    swatchBorder: '#cbd5e1',
+  },
+  {
+    value: 'sepia',
+    label: 'Sepia',
+    swatchBg: '#f4ecd8',
+    swatchFg: '#3b2f20',
+    swatchBorder: '#d6c6a5',
+  },
+  {
+    value: 'high-contrast',
+    label: 'High contrast',
+    swatchBg: '#000000',
+    swatchFg: '#ffffff',
+    swatchBorder: '#ffffff',
+  },
+];
+
 export const DEFAULT_READER_TYPOGRAPHY: Readonly<ReaderTypographyPreferences> =
   {
     fontScale: DEFAULT_FONT_SCALE,
     fontFamily: 'sans',
     lineSpacing: 'default',
     columnWidth: 'wide',
+    surfaceTheme: 'dark',
   };
 
 const FONT_FAMILY_STACKS: Record<ReaderFontFamily, string> = {
@@ -131,6 +171,18 @@ export function parseReaderColumnWidth(value: unknown): ReaderColumnWidth {
   return DEFAULT_READER_TYPOGRAPHY.columnWidth;
 }
 
+export function parseReaderSurfaceTheme(value: unknown): ReaderSurfaceTheme {
+  if (
+    value === 'dark' ||
+    value === 'light' ||
+    value === 'sepia' ||
+    value === 'high-contrast'
+  ) {
+    return value;
+  }
+  return DEFAULT_READER_TYPOGRAPHY.surfaceTheme;
+}
+
 export function normalizeReaderTypography(
   candidate?: Partial<
     Record<keyof ReaderTypographyPreferences, unknown>
@@ -144,6 +196,7 @@ export function normalizeReaderTypography(
     fontFamily: parseReaderFontFamily(candidate.fontFamily),
     lineSpacing: parseReaderLineSpacing(candidate.lineSpacing),
     columnWidth: parseReaderColumnWidth(candidate.columnWidth),
+    surfaceTheme: parseReaderSurfaceTheme(candidate.surfaceTheme),
   };
 }
 
@@ -154,7 +207,8 @@ export function isDefaultReaderTypography(
     prefs.fontScale === DEFAULT_READER_TYPOGRAPHY.fontScale &&
     prefs.fontFamily === DEFAULT_READER_TYPOGRAPHY.fontFamily &&
     prefs.lineSpacing === DEFAULT_READER_TYPOGRAPHY.lineSpacing &&
-    prefs.columnWidth === DEFAULT_READER_TYPOGRAPHY.columnWidth
+    prefs.columnWidth === DEFAULT_READER_TYPOGRAPHY.columnWidth &&
+    prefs.surfaceTheme === DEFAULT_READER_TYPOGRAPHY.surfaceTheme
   );
 }
 

@@ -1136,6 +1136,9 @@ describe(
           t0,
         );
         db.prepare(
+          `UPDATE articles SET body_origin = 'full' WHERE id IN ('guard-saved-read', 'guard-saved-disliked-cat')`,
+        ).run();
+        db.prepare(
           `INSERT INTO article_ai_metadata (id, article_id, analysis_status, analysis_error, processed_at, created_at)
            VALUES ('meta-saved-skipped', 'guard-saved-disliked-cat', 'skipped', '', ?, ?)`,
         ).run(t0, t0);
@@ -1249,10 +1252,7 @@ describe(
       await runDueJobs({ now: cycleNow + 500, maxJobs: 16 });
 
       for (const call of systemOneCalls) {
-        if (
-          call.title === 'Guard Stale Read Archive' ||
-          call.title === 'Guard Permanently Truncated Story'
-        ) {
+        if (call.title === 'Guard Permanently Truncated Story') {
           continue;
         }
         if (
@@ -1297,17 +1297,14 @@ describe(
       }
       expect(llmCallsByTitle.size).toBe(32);
 
-      expect(systemOneCalls).toHaveLength(34);
+      expect(systemOneCalls).toHaveLength(33);
       const callCountsByTitle = new Map<string, number>();
       for (const call of systemOneCalls) {
         callCountsByTitle.set(
           call.title,
           (callCountsByTitle.get(call.title) ?? 0) + 1,
         );
-        if (
-          call.title === 'Guard Stale Read Archive' ||
-          call.title === 'Guard Permanently Truncated Story'
-        ) {
+        if (call.title === 'Guard Permanently Truncated Story') {
           expect(call.topics).toEqual([]);
         } else if (
           call.title === 'Guard Saved Read Bookmark 102' ||
@@ -1327,7 +1324,7 @@ describe(
       expect(
         callCountsByTitle.get('Crypto NFT Token Mania Saved Bookmark 103'),
       ).toBe(1);
-      expect(callCountsByTitle.get('Guard Stale Read Archive')).toBe(1);
+      expect(callCountsByTitle.get('Guard Stale Read Archive')).toBeUndefined();
       expect(callCountsByTitle.get('Guard Permanently Truncated Story')).toBe(
         1,
       );

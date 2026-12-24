@@ -4703,4 +4703,96 @@ describe('feeds page batch delete alertdialog accessibility', () => {
     expect(updatedBadges).toHaveLength(1);
     expect(updatedBadges[0].textContent).toContain('Snoozed until');
   });
+
+  it('reconciles offline cache via syncOfflineFeedAction when snoozing and unsnoozing feeds', async () => {
+    const snoozedUntilResponse = Date.now() + 24 * 60 * 60 * 1000;
+    mocks.fetchWithCsrf.mockImplementation(
+      async (url: string, init?: RequestInit) => {
+        if (init?.method === 'PATCH') {
+          const body = JSON.parse(String(init.body ?? '{}')) as Record<
+            string,
+            unknown
+          >;
+          return new Response(
+            JSON.stringify({
+              feed: {
+                id: url.split('/').pop(),
+                snoozed_until:
+                  typeof body.snoozed_until === 'number'
+                    ? snoozedUntilResponse
+                    : null,
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response('{}', { status: 200 });
+      },
+    );
+
+    const feeds = sampleFeeds().map((f, index) =>
+      index === 1
+        ? {
+            ...f,
+            enabled: 1,
+            snoozed_until: Date.now() + 3 * 24 * 60 * 60 * 1000,
+          }
+        : { ...f, enabled: 1, snoozed_until: null },
+    );
+
+    const target = document.getElementById('app') as HTMLElement;
+    mountedInstance = svelteClient.mount(FeedsPageComponent, {
+      target,
+      props: { data: { feeds } },
+      context: new Map([['openAddFeed', mocks.openAddFeed]]),
+    });
+    await flushUi();
+
+    const unsnoozeFeed2 = target.querySelector(
+      `#feed-unsnooze-${feeds[1].id}`,
+    ) as HTMLButtonElement | null;
+    expect(unsnoozeFeed2).not.toBeNull();
+    unsnoozeFeed2!.click();
+    await vi.waitFor(() => {
+      svelteClient.flushSync();
+      expect(mocks.syncOfflineFeedAction).toHaveBeenCalledTimes(1);
+    });
+    expect(mocks.syncOfflineFeedAction).toHaveBeenLastCalledWith(
+      'admin',
+      [feeds[1].id],
+      {
+        type: 'update',
+        enabled: true,
+        snoozedUntil: null,
+      },
+      { unsnoozed: true },
+    );
+
+    const snoozeFeed1 = target.querySelector(
+      `#feed-snooze-${feeds[0].id}`,
+    ) as HTMLButtonElement | null;
+    expect(snoozeFeed1).not.toBeNull();
+    snoozeFeed1!.click();
+    await flushUi();
+
+    const oneDayBtn = target.querySelector(
+      `button[aria-label="Snooze ${feeds[0].title} for 1 day"]`,
+    ) as HTMLButtonElement | null;
+    expect(oneDayBtn).not.toBeNull();
+    oneDayBtn!.click();
+    await vi.waitFor(() => {
+      svelteClient.flushSync();
+      expect(mocks.syncOfflineFeedAction).toHaveBeenCalledTimes(2);
+    });
+    expect(mocks.syncOfflineFeedAction).toHaveBeenLastCalledWith(
+      'admin',
+      [feeds[0].id],
+      {
+        type: 'update',
+        enabled: true,
+        snoozedUntil: snoozedUntilResponse,
+      },
+      { unsnoozed: false },
+    );
+  });
 });
