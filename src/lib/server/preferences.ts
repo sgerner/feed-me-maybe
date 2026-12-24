@@ -3876,13 +3876,44 @@ export function resolveAutoHideAttributionForArticles(
   const uniqueIds = [...new Set(articleIds)].filter(Boolean);
   if (!uniqueIds.length) return result;
 
-  const now = options.now ?? Date.now();
+  const featuresById = new Map(
+    loadBatchScoringRows(uniqueIds, db).map((row) => [
+      row.id,
+      extractFeatures({
+        id: row.id,
+        title: row.title || '',
+        summary: row.summary || '',
+        content: row.content || '',
+        author: row.author || '',
+        categories: row.categories || '[]',
+        ai_topics: row.ai_topics || '[]',
+        ai_entities: row.ai_entities || '[]',
+        ai_content_type: row.ai_content_type || '',
+        ai_signals: row.ai_signals || '[]',
+      }),
+    ]),
+  );
+  const wanted = new Map(
+    [...featuresById.values()]
+      .flat()
+      .map((feature) => [
+        `${feature.type}|${feature.label}`,
+        [feature.type, feature.label],
+      ]),
+  );
+
+  // Net preferences are resolved per (type, label), so only the keys these
+  // articles carry are needed. Loading the whole table dominates this call.
   const prefRows = db
     .prepare(
-      `SELECT id, type, label, polarity, strength, raw_mass, evidence_count, last_reinforced
-       FROM user_preference_memory`,
+      `SELECT p.id, p.type, p.label, p.polarity, p.strength, p.raw_mass,
+              p.evidence_count, p.last_reinforced
+       FROM json_each(?) AS k
+       CROSS JOIN user_preference_memory AS p
+         ON p.type = k.value ->> 0 AND p.label = k.value ->> 1`,
     )
-    .all() as PreferenceMemoryInputRow[];
+    .all(JSON.stringify([...wanted.values()])) as PreferenceMemoryInputRow[];
+  const now = options.now ?? Date.now();
   const resolvedByKey = new Map<string, ResolvedNetPreference>(
     resolveNetPreferences(prefRows, { now }).map((item) => [
       `${item.type}|${item.label}`,
@@ -3892,27 +3923,14 @@ export function resolveAutoHideAttributionForArticles(
 
   if (resolvedByKey.size === 0) return result;
 
-  const batchRows = loadBatchScoringRows(uniqueIds, db);
-  for (const row of batchRows) {
-    const features = extractFeatures({
-      id: row.id,
-      title: row.title || '',
-      summary: row.summary || '',
-      content: row.content || '',
-      author: row.author || '',
-      categories: row.categories || '[]',
-      ai_topics: row.ai_topics || '[]',
-      ai_entities: row.ai_entities || '[]',
-      ai_content_type: row.ai_content_type || '',
-      ai_signals: row.ai_signals || '[]',
-    });
+  for (const [id, features] of featuresById) {
     const prefState = computePreferenceStateFromFeatures(
       features,
       resolvedByKey,
     );
     if (prefState.matchedFeatures.length > 0) {
       result.set(
-        row.id,
+        id,
         prefState.matchedFeatures.map((feature) => ({
           ...feature,
           active: true,
