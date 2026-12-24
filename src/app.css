@@ -499,7 +499,12 @@ mark {
 @media (pointer: coarse) {
   .card-action-btn,
   .article-card-compact .card-action-btn,
-  .reader-enclosure-control {
+  .reader-enclosure-control,
+  [data-article-tag-remove],
+  [data-article-tag-add-trigger],
+  [data-article-tag-submit],
+  [data-article-tag-cancel],
+  [data-article-tag-suggestion] {
     min-width: 2.75rem;
     min-height: 2.75rem;
   }

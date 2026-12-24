@@ -438,9 +438,32 @@
     (() => CachedLayoutFeedSummary) | undefined
   >('layoutFeedSummary');
   const layoutSummary = $derived(getLayoutFeedSummary?.());
+  let browserOffline = $state(
+    typeof navigator !== 'undefined' && navigator.onLine === false,
+  );
   const isSyntheticFallback = $derived(
     isOfflineFallback || hasSyntheticOfflineFallback(pageStore.data),
   );
+
+  $effect(() => {
+    if (
+      typeof window === 'undefined' ||
+      typeof window.addEventListener !== 'function'
+    ) {
+      return;
+    }
+    const syncOnlineState = () => {
+      browserOffline =
+        typeof navigator !== 'undefined' && navigator.onLine === false;
+    };
+    syncOnlineState();
+    window.addEventListener('online', syncOnlineState);
+    window.addEventListener('offline', syncOnlineState);
+    return () => {
+      window.removeEventListener('online', syncOnlineState);
+      window.removeEventListener('offline', syncOnlineState);
+    };
+  });
   const effectiveHasLiveSnapshot = $derived.by(() => {
     if (hasLiveSnapshot) return true;
     const snap = Number(loadMoreSearchParams.snapshotAt);
@@ -6077,7 +6100,9 @@
                       tags={article.user_tags ?? []}
                       suggestions={tagSuggestions}
                       compact
-                      disabled={!enableTagging || isSyntheticFallback}
+                      disabled={!enableTagging ||
+                        isSyntheticFallback ||
+                        browserOffline}
                       {onTagClick}
                       onTagsChange={(id, nextTags) => {
                         articles = articles.map((entry) =>
@@ -6277,7 +6302,9 @@
                   tags={article.user_tags ?? []}
                   suggestions={tagSuggestions}
                   compact
-                  disabled={!enableTagging || isSyntheticFallback}
+                  disabled={!enableTagging ||
+                    isSyntheticFallback ||
+                    browserOffline}
                   {onTagClick}
                   onTagsChange={(id, nextTags) => {
                     articles = articles.map((entry) =>

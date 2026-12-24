@@ -171,11 +171,21 @@
   }
 
   async function refreshTagLists(): Promise<void> {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return;
+    }
     try {
       const [savedRes, allRes] = await Promise.all([
         fetch('/api/tags?saved=1'),
         fetch('/api/tags'),
       ]);
+      if (savedRes.status === 401 || allRes.status === 401) {
+        markSessionExpired();
+        return;
+      }
+      if (savedRes.ok || allRes.ok) {
+        clearSessionExpired();
+      }
       if (savedRes.ok) {
         const body = (await savedRes.json()) as { tags?: UserTagSummary[] };
         if (Array.isArray(body.tags)) {
