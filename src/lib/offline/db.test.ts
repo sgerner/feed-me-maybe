@@ -1062,4 +1062,49 @@ describe('offline IndexedDB resilience', () => {
 
     fakeDb.onclose?.();
   });
+
+  it('drops the written scope snapshot ETag in the same transaction as a local cache write', async () => {
+    const deleted: string[] = [];
+    const transactions: Array<string | string[]> = [];
+    const fakeDb = {
+      objectStoreNames: makeStoreNameList(OFFLINE_STORE_NAMES),
+      onversionchange: null,
+      onclose: null as (() => void) | null,
+      close: vi.fn(),
+      transaction: (names: string | string[]) => {
+        transactions.push(names);
+        const tx: Record<string, unknown> = {
+          objectStore: (name: string) => ({
+            put: () => undefined,
+            delete: (key: string) => {
+              if (name === 'meta') deleted.push(key);
+            },
+          }),
+        };
+        queueMicrotask(() => (tx.oncomplete as (() => void) | null)?.());
+        return tx;
+      },
+    };
+    vi.stubGlobal('indexedDB', {
+      open: vi.fn(() => {
+        const req: Record<string, unknown> = { result: fakeDb };
+        queueMicrotask(() => (req.onsuccess as (() => void) | null)?.());
+        return req;
+      }),
+    });
+    const record = { key: 'alice\u0000a', scope: 'alice' } as CachedArticle;
+
+    await putRecords('articles', [record]);
+    await replaceRecords('digests', [], ['bob\u0000d']);
+    expect(deleted).toEqual(['snapshot-etag:alice', 'snapshot-etag:bob']);
+    expect(transactions).toEqual([
+      ['articles', 'meta'],
+      ['digests', 'meta'],
+    ]);
+
+    await replaceRecords('articles', [record], [], { keepSnapshotEtag: true });
+    await putRecords('outbox', [record]);
+    expect(deleted).toHaveLength(2);
+    fakeDb.onclose?.();
+  });
 });

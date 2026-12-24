@@ -1,6 +1,7 @@
 import {
   OFFLINE_DB_NAME,
   OFFLINE_DB_VERSION,
+  SNAPSHOT_ETAG_PREFIX,
   type CachedArticle,
   type CachedDigest,
   type OfflineMutation,
@@ -440,13 +441,52 @@ export async function getAllRecords<T extends OfflineDbRecord>(
   });
 }
 
+export interface CacheWriteOptions {
+  /** Set only for writes that apply the server snapshot itself. */
+  keepSnapshotEtag?: boolean;
+}
+
+/**
+ * A stored snapshot ETag claims the cache matches the server, so any other
+ * write to cached articles or digests drops it in the same transaction.
+ * Otherwise a 304 would leave a local-only change in place.
+ */
+function openRecordWrite(
+  database: IDBDatabase,
+  storeName: Exclude<OfflineStoreName, 'meta'>,
+  records: OfflineDbRecord[],
+  deleteKeys: IDBValidKey[],
+  { keepSnapshotEtag }: CacheWriteOptions,
+): IDBTransaction {
+  if (keepSnapshotEtag || storeName === 'outbox') {
+    return database.transaction(storeName, 'readwrite');
+  }
+  const transaction = database.transaction([storeName, 'meta'], 'readwrite');
+  const meta = transaction.objectStore('meta');
+  const scopes = new Set([
+    ...(records as CachedArticle[]).map((record) => record.scope),
+    ...deleteKeys.map((key) => String(key).split('\u0000')[0]),
+  ]);
+  for (const scope of scopes) {
+    meta.delete(`${SNAPSHOT_ETAG_PREFIX}${scope}`);
+  }
+  return transaction;
+}
+
 export async function putRecords(
   storeName: Exclude<OfflineStoreName, 'meta'>,
   records: OfflineDbRecord[],
+  options: CacheWriteOptions = {},
 ): Promise<void> {
   if (records.length === 0) return;
   await withOfflineDatabase(undefined, async (database) => {
-    const transaction = database.transaction(storeName, 'readwrite');
+    const transaction = openRecordWrite(
+      database,
+      storeName,
+      records,
+      [],
+      options,
+    );
     const store = transaction.objectStore(storeName);
     for (const record of records) store.put(record);
     await transactionComplete(transaction);
@@ -457,10 +497,17 @@ export async function replaceRecords(
   storeName: Exclude<OfflineStoreName, 'meta'>,
   records: OfflineDbRecord[],
   deleteKeys: IDBValidKey[] = [],
+  options: CacheWriteOptions = {},
 ): Promise<void> {
   if (records.length === 0 && deleteKeys.length === 0) return;
   await withOfflineDatabase(undefined, async (database) => {
-    const transaction = database.transaction(storeName, 'readwrite');
+    const transaction = openRecordWrite(
+      database,
+      storeName,
+      records,
+      deleteKeys,
+      options,
+    );
     const store = transaction.objectStore(storeName);
     for (const key of deleteKeys) store.delete(key);
     for (const record of records) store.put(record);

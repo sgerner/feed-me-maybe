@@ -1,6 +1,7 @@
 import { normalizeCategoryKey } from '#lib/category.ts';
 import { isFeedSnoozed } from '#lib/feed-snooze.ts';
 import {
+  type CacheWriteOptions,
   clearOfflineStores,
   getAllRecords,
   getMetaValue,
@@ -52,6 +53,7 @@ import {
   OFFLINE_ARTICLE_IMAGE_CACHE_NAME,
   OFFLINE_ARTICLE_IMAGE_MAX_ENTRIES,
   OFFLINE_CACHE_VERSION,
+  SNAPSHOT_ETAG_PREFIX,
   type CachedArticle,
   type CachedDigest,
   type CachedLayoutFeedItem,
@@ -2269,6 +2271,7 @@ export async function evictCachedDataForQuota(
 async function commitArticleChanges(
   existing: CachedArticle[],
   kept: CachedArticle[],
+  ...writeOptions: [CacheWriteOptions?]
 ): Promise<void> {
   const existingByKey = new Map(
     existing.map((article) => [article.key, article]),
@@ -2286,7 +2289,13 @@ async function commitArticleChanges(
   const scope = kept[0]?.scope ?? existing[0]?.scope;
 
   await withQuotaRecovery(
-    () => replaceRecords('articles', changedRecords, [...deleteKeySet]),
+    () =>
+      replaceRecords(
+        'articles',
+        changedRecords,
+        [...deleteKeySet],
+        ...writeOptions,
+      ),
     async (pass) => {
       if (!scope) return false;
       const eviction = await evictCachedDataForQuotaInternal(scope, pass);
@@ -4482,7 +4491,7 @@ export async function cacheDigest(
   userScope: string,
   digest: OfflineDigest,
   limits: OfflineStorageLimits = {},
-  options: { preserveArticleOrder?: boolean } = {},
+  options: { preserveArticleOrder?: boolean } & CacheWriteOptions = {},
   expectedGeneration = clearGeneration,
 ): Promise<void> {
   if (expectedGeneration !== clearGeneration || inFlightClears > 0) return;
@@ -4619,7 +4628,8 @@ export async function cacheDigest(
     const excludeDigestKeys = new Set([targetKey]);
     if (generation !== clearGeneration) return;
     await withQuotaRecovery(
-      () => replaceRecords('digests', recordsToWrite, [...deleteKeySet]),
+      () =>
+        replaceRecords('digests', recordsToWrite, [...deleteKeySet], options),
       async (pass) => {
         const eviction = await evictCachedDataForQuotaInternal(scope, pass, {
           excludeDigestKeys,
@@ -5269,7 +5279,7 @@ export async function reconcileCachedDigestsInStore(
 let latestSnapshotCommit: symbol | undefined;
 
 function snapshotEtagKey(scope: string): string {
-  return `snapshot-etag:${scope}`;
+  return `${SNAPSHOT_ETAG_PREFIX}${scope}`;
 }
 
 export async function cacheOfflineSnapshot(
@@ -5347,7 +5357,9 @@ export async function cacheOfflineSnapshot(
           const writes: Array<readonly [string, OfflineMetaValue]> = [
             [snapshotKey, normalizedSnapshotAt],
           ];
-          if (values.get(etagKey)) writes.push([etagKey, '']);
+          // An empty slot marks this snapshot as being applied. A local cache
+          // write in any tab or the worker deletes it, so no ETag is stored.
+          if (etag || values.get(etagKey)) writes.push([etagKey, '']);
           if (shouldUpdateSavedSnapshot) {
             const prevSavedAt = values.get(savedSnapshotKey);
             if (
@@ -5370,7 +5382,9 @@ export async function cacheOfflineSnapshot(
           [`last-saved-snapshot-at:${scope}`, 0],
         ]);
       }
-      if (await getMetaValue(etagKey)) await putMetaValue(etagKey, '');
+      if (etag || (await getMetaValue(etagKey))) {
+        await putMetaValue(etagKey, '');
+      }
       if (generation !== clearGeneration) return;
     }
     latestSnapshotCommit = commit;
@@ -5678,7 +5692,7 @@ export async function cacheOfflineSnapshot(
       ),
     );
     if (generation !== clearGeneration) return;
-    await commitArticleChanges(existing, kept);
+    await commitArticleChanges(existing, kept, { keepSnapshotEtag: true });
     acceptedScope = scope;
   });
 
@@ -5691,7 +5705,7 @@ export async function cacheOfflineSnapshot(
         userScope,
         digest,
         limits,
-        { preserveArticleOrder: true },
+        { preserveArticleOrder: true, keepSnapshotEtag: true },
         generation,
       );
     }
@@ -5704,7 +5718,11 @@ export async function cacheOfflineSnapshot(
         latestSnapshotCommit === commit &&
         inFlightClears === 0
       ) {
-        await putMetaValue(snapshotEtagKey(scope), etag);
+        const etagKey = snapshotEtagKey(scope);
+        await updateMetaValues([etagKey], (values) => ({
+          writes: values.get(etagKey) === '' ? [[etagKey, etag]] : [],
+          result: undefined,
+        }));
       }
     });
   }

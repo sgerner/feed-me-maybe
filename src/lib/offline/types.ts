@@ -8,6 +8,7 @@ import type { AutoHideAttributionFeature } from '#lib/utils/preference-format.ts
  */
 export const OFFLINE_DB_NAME = 'feed-me-maybe-offline';
 export const OFFLINE_DB_VERSION = 1;
+export const SNAPSHOT_ETAG_PREFIX = 'snapshot-etag:';
 export const OFFLINE_CACHE_VERSION = 'v1';
 
 export const DEFAULT_OFFLINE_LIMITS = {
