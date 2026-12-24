@@ -340,5 +340,150 @@ describe('web-scrape source module', () => {
       expect(result.errorField).toBe('item_selector');
       expect(result.error).toContain('0 elements');
     });
+
+    it('preserves pageUrl as subscriptionUrl on temporary redirects (200) while resolving relative links against finalUrl', async () => {
+      vi.mocked(fetchSafe).mockResolvedValue({
+        response: new Response(SAMPLE_CHANGELOG_HTML, {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        }),
+        finalUrl: 'https://mirror.acme.example/updates/changelog',
+        permanentRedirect: false,
+      });
+
+      const result = await fetchWebScrapeSource(
+        'https://acme.example/changelog',
+        {
+          item_selector: 'article.release',
+          title_selector: 'h2',
+          link_selector: 'h2 a',
+          summary_selector: '.summary',
+          date_selector: 'time',
+        },
+      );
+
+      expect(result.success).toBe(true);
+      expect(result.subscriptionUrl).toBe('https://acme.example/changelog');
+      expect(result.permanentRedirect).toBeUndefined();
+      expect(result.link).toBe('https://mirror.acme.example/updates/changelog');
+      expect(result.imageUrl).toBe('https://mirror.acme.example/favicon.ico');
+      expect(result.items[0].url).toBe(
+        'https://mirror.acme.example/releases/v2.0',
+      );
+    });
+
+    it('preserves pageUrl as subscriptionUrl on temporary redirects (304)', async () => {
+      vi.mocked(fetchSafe).mockResolvedValue({
+        response: new Response(null, { status: 304 }),
+        finalUrl: 'https://mirror.acme.example/updates/changelog',
+        permanentRedirect: false,
+      });
+
+      const result = await fetchWebScrapeSource(
+        'https://acme.example/changelog',
+        {
+          item_selector: 'article.release',
+          title_selector: 'h2',
+          link_selector: 'a',
+        },
+        { etag: '"v2"' },
+      );
+
+      expect(result.success).toBe(true);
+      expect(result.notModified).toBe(true);
+      expect(result.httpStatus).toBe(304);
+      expect(result.subscriptionUrl).toBe('https://acme.example/changelog');
+      expect(result.permanentRedirect).toBeUndefined();
+    });
+
+    it('preserves pageUrl on mixed redirect chains while forwarding permanentRedirectUrl', async () => {
+      vi.mocked(fetchSafe).mockResolvedValue({
+        response: new Response(SAMPLE_CHANGELOG_HTML, {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        }),
+        finalUrl: 'https://temp.acme.example/changelog',
+        permanentRedirect: false,
+        permanentRedirectUrl: 'https://mid.acme.example/changelog',
+      });
+
+      const result = await fetchWebScrapeSource(
+        'https://acme.example/changelog',
+        {
+          item_selector: 'article.release',
+          title_selector: 'h2',
+          link_selector: 'h2 a',
+        },
+      );
+
+      expect(result.success).toBe(true);
+      expect(result.subscriptionUrl).toBe('https://acme.example/changelog');
+      expect(result.permanentRedirect).toBeUndefined();
+      expect(result.permanentRedirectUrl).toBe(
+        'https://mid.acme.example/changelog',
+      );
+      expect(result.items[0].url).toBe(
+        'https://temp.acme.example/releases/v2.0',
+      );
+    });
+
+    it('adopts finalUrl as subscriptionUrl on permanent redirects (200)', async () => {
+      vi.mocked(fetchSafe).mockResolvedValue({
+        response: new Response(SAMPLE_CHANGELOG_HTML, {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        }),
+        finalUrl: 'https://new.acme.example/changelog',
+        permanentRedirect: true,
+        permanentRedirectUrl: 'https://new.acme.example/changelog',
+      });
+
+      const result = await fetchWebScrapeSource(
+        'https://acme.example/changelog',
+        {
+          item_selector: 'article.release',
+          title_selector: 'h2',
+          link_selector: 'h2 a',
+        },
+      );
+
+      expect(result.success).toBe(true);
+      expect(result.subscriptionUrl).toBe('https://new.acme.example/changelog');
+      expect(result.permanentRedirect).toBe(true);
+      expect(result.permanentRedirectUrl).toBe(
+        'https://new.acme.example/changelog',
+      );
+      expect(result.items[0].url).toBe(
+        'https://new.acme.example/releases/v2.0',
+      );
+    });
+
+    it('adopts finalUrl as subscriptionUrl on permanent redirects (304)', async () => {
+      vi.mocked(fetchSafe).mockResolvedValue({
+        response: new Response(null, { status: 304 }),
+        finalUrl: 'https://new.acme.example/changelog',
+        permanentRedirect: true,
+        permanentRedirectUrl: 'https://new.acme.example/changelog',
+      });
+
+      const result = await fetchWebScrapeSource(
+        'https://acme.example/changelog',
+        {
+          item_selector: 'article.release',
+          title_selector: 'h2',
+          link_selector: 'a',
+        },
+        { etag: '"v2"' },
+      );
+
+      expect(result.success).toBe(true);
+      expect(result.notModified).toBe(true);
+      expect(result.httpStatus).toBe(304);
+      expect(result.subscriptionUrl).toBe('https://new.acme.example/changelog');
+      expect(result.permanentRedirect).toBe(true);
+      expect(result.permanentRedirectUrl).toBe(
+        'https://new.acme.example/changelog',
+      );
+    });
   });
 });
