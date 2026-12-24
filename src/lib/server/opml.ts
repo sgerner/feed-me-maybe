@@ -405,18 +405,15 @@ function renderOutlineAttributes(feed: OpmlExportFeedRow): string {
   if (normalizedKeepRules) {
     attrs.push(`fmmKeepRules="${escapeXml(normalizedKeepRules)}"`);
   }
+  // Always emitted: blank means clear on import, absent means preserve.
   const normalizedMarkReadRules = normalizeFeedFilterRulesText(
     feed.mark_read_rules,
   );
-  if (normalizedMarkReadRules) {
-    attrs.push(`fmmMarkReadRules="${escapeXml(normalizedMarkReadRules)}"`);
-  }
+  attrs.push(`fmmMarkReadRules="${escapeXml(normalizedMarkReadRules)}"`);
   const normalizedAutoSaveRules = normalizeFeedFilterRulesText(
     feed.auto_save_rules,
   );
-  if (normalizedAutoSaveRules) {
-    attrs.push(`fmmAutoSaveRules="${escapeXml(normalizedAutoSaveRules)}"`);
-  }
+  attrs.push(`fmmAutoSaveRules="${escapeXml(normalizedAutoSaveRules)}"`);
   if (feed.blogroll_url && feed.blogroll_url.trim()) {
     const safeBlogrollUrl = normalizePublicBlogrollUrl(feed.blogroll_url);
     if (safeBlogrollUrl) {
@@ -2274,13 +2271,9 @@ export function importOpml(
             }
             if (outline.fmmMarkReadRules !== undefined) {
               filterRulesBody.mark_read_rules = outline.fmmMarkReadRules;
-            } else if (canClearModernFmmFields) {
-              filterRulesBody.mark_read_rules = '';
             }
             if (outline.fmmAutoSaveRules !== undefined) {
               filterRulesBody.auto_save_rules = outline.fmmAutoSaveRules;
-            } else if (canClearModernFmmFields) {
-              filterRulesBody.auto_save_rules = '';
             }
             if (
               filterRulesBody.block_rules !== undefined ||

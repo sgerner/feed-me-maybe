@@ -6589,8 +6589,8 @@ describe('previewOpml and selective importOpml', () => {
     expect(parsedAction?.fmmAutoSaveRules).toBe(
       'tag:security\nauthor:Jane <Lead>',
     );
-    expect(parsedPlain?.fmmMarkReadRules).toBeUndefined();
-    expect(parsedPlain?.fmmAutoSaveRules).toBeUndefined();
+    expect(parsedPlain?.fmmMarkReadRules).toBe('');
+    expect(parsedPlain?.fmmAutoSaveRules).toBe('');
 
     db.prepare('DELETE FROM feeds WHERE url IN (?, ?)').run(
       feedUrl,
@@ -6617,6 +6617,182 @@ describe('previewOpml and selective importOpml', () => {
     const idempotent = importOpml(exported);
     expect(idempotent.updated).toBe(0);
     expect(idempotent.unchanged).toBe(2);
+  });
+
+  it('preserves mark_read_rules and auto_save_rules on third-party, legacy, and pre-#714 full FMM exports', () => {
+    const db = getDb();
+    const feedUrl = 'https://action-rules-preserve.example/rss.xml';
+    const now = Date.now();
+    db.prepare('DELETE FROM feeds WHERE url = ?').run(feedUrl);
+
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, category, enabled, use_proxy, fetch_full_text,
+        custom_title, block_rules, keep_rules, mark_read_rules, auto_save_rules,
+        hide_globally, created_at, updated_at
+      ) VALUES (?, ?, ?, '', 1, 0, 0, 0, '', '', ?, ?, 0, ?, ?)`,
+    ).run(
+      'feed-action-rules-preserve-1',
+      feedUrl,
+      'Action Rules Preserve',
+      'title:changelog',
+      'tag:security',
+      now,
+      now,
+    );
+
+    const getRules = () =>
+      db
+        .prepare(
+          'SELECT mark_read_rules, auto_save_rules FROM feeds WHERE url = ?',
+        )
+        .get(feedUrl) as { mark_read_rules: string; auto_save_rules: string };
+
+    // 1. Third-party OPML preserves action rules
+    const thirdPartyResult = importOpml(`<?xml version="1.0" encoding="UTF-8"?>
+<opml version="1.0"><body>
+  <outline text="Action Rules Preserve" type="rss" xmlUrl="${feedUrl}"/>
+</body></opml>`);
+    expect(thirdPartyResult.updated).toBe(0);
+    expect(thirdPartyResult.unchanged).toBe(1);
+    expect(getRules()).toEqual({
+      mark_read_rules: 'title:changelog',
+      auto_save_rules: 'tag:security',
+    });
+
+    // 2. Legacy FMM export (without fmmHideGlobally) preserves action rules
+    const legacyFmmResult = importOpml(`<?xml version="1.0" encoding="UTF-8"?>
+<opml version="1.0"><body>
+  <outline text="Action Rules Preserve" type="rss" xmlUrl="${feedUrl}"
+    fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="false" fmmPollIntervalMins="15" fmmCustomTitle="false"/>
+</body></opml>`);
+    expect(legacyFmmResult.updated).toBe(0);
+    expect(legacyFmmResult.unchanged).toBe(1);
+    expect(getRules()).toEqual({
+      mark_read_rules: 'title:changelog',
+      auto_save_rules: 'tag:security',
+    });
+
+    // 3. Pre-#714 full FMM export (PR #693 style with fmmHideGlobally, without action rule attrs) preserves action rules
+    const pre714NoAmrResult = importOpml(`<?xml version="1.0" encoding="UTF-8"?>
+<opml version="1.0"><body>
+  <outline text="Action Rules Preserve" type="rss" xmlUrl="${feedUrl}"
+    fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="false" fmmPollIntervalMins="15" fmmCustomTitle="false" fmmHideGlobally="false"/>
+</body></opml>`);
+    expect(pre714NoAmrResult.updated).toBe(0);
+    expect(pre714NoAmrResult.unchanged).toBe(1);
+    expect(getRules()).toEqual({
+      mark_read_rules: 'title:changelog',
+      auto_save_rules: 'tag:security',
+    });
+
+    // 4. Pre-#714 full FMM export (PR #712 style with fmmHideGlobally and fmmAutoMarkReadDays, without action rule attrs) preserves action rules
+    const pre714WithAmrResult =
+      importOpml(`<?xml version="1.0" encoding="UTF-8"?>
+<opml version="1.0"><body>
+  <outline text="Action Rules Preserve" type="rss" xmlUrl="${feedUrl}"
+    fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="false" fmmPollIntervalMins="15" fmmAutoMarkReadDays="" fmmCustomTitle="false" fmmHideGlobally="false"/>
+</body></opml>`);
+    expect(pre714WithAmrResult.updated).toBe(0);
+    expect(pre714WithAmrResult.unchanged).toBe(1);
+    expect(getRules()).toEqual({
+      mark_read_rules: 'title:changelog',
+      auto_save_rules: 'tag:security',
+    });
+  });
+
+  it('clears mark_read_rules and auto_save_rules when explicit blank attributes are imported', () => {
+    const db = getDb();
+    const feedUrl = 'https://action-rules-explicit-blank.example/rss.xml';
+    const now = Date.now();
+    db.prepare('DELETE FROM feeds WHERE url = ?').run(feedUrl);
+
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, category, enabled, use_proxy, fetch_full_text,
+        custom_title, mark_read_rules, auto_save_rules, created_at, updated_at
+      ) VALUES (?, ?, ?, '', 1, 0, 0, 0, ?, ?, ?, ?)`,
+    ).run(
+      'feed-action-rules-blank-1',
+      feedUrl,
+      'Action Rules Explicit Blank',
+      'title:changelog',
+      'tag:security',
+      now,
+      now,
+    );
+
+    // 1. Blank fmmMarkReadRules clears mark_read_rules while omitting fmmAutoSaveRules preserves auto_save_rules
+    const clearMarkReadResult =
+      importOpml(`<?xml version="1.0" encoding="UTF-8"?>
+<opml version="1.0"><body>
+  <outline text="Action Rules Explicit Blank" type="rss" xmlUrl="${feedUrl}" fmmMarkReadRules=""/>
+</body></opml>`);
+    expect(clearMarkReadResult.updated).toBe(1);
+    expect(clearMarkReadResult.unchanged).toBe(0);
+    expect(
+      db
+        .prepare(
+          'SELECT mark_read_rules, auto_save_rules FROM feeds WHERE url = ?',
+        )
+        .get(feedUrl),
+    ).toEqual({
+      mark_read_rules: '',
+      auto_save_rules: 'tag:security',
+    });
+
+    // 2. Whitespace-only fmmAutoSaveRules clears auto_save_rules
+    const clearAutoSaveResult =
+      importOpml(`<?xml version="1.0" encoding="UTF-8"?>
+<opml version="1.0"><body>
+  <outline text="Action Rules Explicit Blank" type="rss" xmlUrl="${feedUrl}" fmmAutoSaveRules="   "/>
+</body></opml>`);
+    expect(clearAutoSaveResult.updated).toBe(1);
+    expect(clearAutoSaveResult.unchanged).toBe(0);
+    expect(
+      db
+        .prepare(
+          'SELECT mark_read_rules, auto_save_rules FROM feeds WHERE url = ?',
+        )
+        .get(feedUrl),
+    ).toEqual({
+      mark_read_rules: '',
+      auto_save_rules: '',
+    });
+  });
+
+  it('clears existing mark_read_rules and auto_save_rules when a current empty export is round-tripped', () => {
+    const db = getDb();
+    const feedUrl = 'https://action-rules-empty-roundtrip.example/rss.xml';
+    const now = Date.now();
+    db.prepare('DELETE FROM feeds WHERE url = ?').run(feedUrl);
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, created_at, updated_at)
+       VALUES ('feed-action-rules-empty-trip', ?, 'Action Rules Empty Round Trip', ?, ?)`,
+    ).run(feedUrl, now, now);
+
+    const exported = exportOpml({ feedIds: ['feed-action-rules-empty-trip'] });
+    expect(exported).toContain('fmmMarkReadRules=""');
+    expect(exported).toContain('fmmAutoSaveRules=""');
+
+    db.prepare(
+      'UPDATE feeds SET mark_read_rules = ?, auto_save_rules = ? WHERE url = ?',
+    ).run('title:changelog', 'tag:security', feedUrl);
+
+    const reimportResult = importOpml(exported);
+    expect(reimportResult.updated).toBe(1);
+    expect(reimportResult.unchanged).toBe(0);
+    expect(
+      db
+        .prepare(
+          'SELECT mark_read_rules, auto_save_rules FROM feeds WHERE url = ?',
+        )
+        .get(feedUrl),
+    ).toEqual({
+      mark_read_rules: '',
+      auto_save_rules: '',
+    });
   });
 
   it('falls back safely on oversized filter rules and invalid blogroll or boolean attributes', () => {
