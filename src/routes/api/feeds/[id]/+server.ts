@@ -1339,13 +1339,19 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   const recoveredUnreadableSuspension =
     !unreadableAfterPatchError &&
     existing.poll_suspended_reason === CREDENTIALS_UNREADABLE_SUSPENDED_REASON;
+  const canRecoverWebScrapeSelectors =
+    webScrapeSelectorsChanged &&
+    !isRedirectSuspended &&
+    existing.poll_suspended_reason !== 'gone_410';
   const canClearSuspensionWithoutUrlChange =
     !unreadableAfterPatchError &&
     (reEnabled ||
       resumedSuspended ||
       recoveredUnreadableSuspension ||
       (nextEnabled &&
-        (authOrHeadersChanged || useProxyChanged) &&
+        (authOrHeadersChanged ||
+          useProxyChanged ||
+          canRecoverWebScrapeSelectors) &&
         !isRedirectSuspended));
 
   if (!urlChanged && canClearSuspensionWithoutUrlChange) {
@@ -1486,8 +1492,14 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           });
         }
 
-        if (urlChanged || useProxyChanged) {
-          // Retry delays belong to the previous URL or proxy transport.
+        if (
+          urlChanged ||
+          useProxyChanged ||
+          (nextEnabled &&
+            !unreadableAfterPatchError &&
+            canRecoverWebScrapeSelectors)
+        ) {
+          // Retry delays belong to the previous URL, proxy transport, or scrape selectors.
           db.prepare(
             `UPDATE jobs
              SET status = 'completed',
@@ -1682,6 +1694,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       authOrHeadersChanged ||
       recoveredUnreadableSuspension ||
       resumedSuspended ||
+      canRecoverWebScrapeSelectors ||
       fullTextEnabledNow ||
       fullTextDisabledNow ||
       ((nextFetchFullText || Boolean(nextCssSelector)) && cssSelectorChanged) ||

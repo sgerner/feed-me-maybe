@@ -52,8 +52,12 @@ vi.mock('#lib/server/webhooks.ts', async (importOriginal) => {
 
 import type { FeedPreviewResponse } from '#lib/feed-preview.ts';
 import { clearFeedPreviewCache } from '#lib/server/feed-preview.ts';
-import { ingestFeed } from '#lib/server/feed/ingester.ts';
+import {
+  ingestFeed,
+  MAX_CONSECUTIVE_POLL_ERRORS,
+} from '#lib/server/feed/ingester.ts';
 import { fetchSafe } from '#lib/server/network.ts';
+import { wakePoller } from '#lib/server/poller.ts';
 import { POST as createFeedPost } from './+server';
 import { PATCH as patchFeed } from './[id]/+server';
 import { POST as previewFeedPost } from './preview/+server';
@@ -130,6 +134,7 @@ describe('web_scrape feed end-to-end API and ingestion', () => {
     testDb.reset();
     clearFeedPreviewCache();
     vi.mocked(fetchSafe).mockReset();
+    vi.mocked(wakePoller).mockReset();
     const { dispatchWebhookEvent } = await import('#lib/server/webhooks.ts');
     vi.mocked(dispatchWebhookEvent).mockReset().mockResolvedValue({
       queued: 0,
@@ -402,5 +407,283 @@ describe('web_scrape feed end-to-end API and ingestion', () => {
       field: string;
     };
     expect(nonHttpBody.field).toBe('url');
+  });
+
+  it('recovers an error_limit-suspended web_scrape feed on selector edit, supersedes retry jobs, enqueues a forced fetch, and wakes the poller', async () => {
+    const now = Date.now();
+    const feedId = 'scrape-error-limit-feed';
+    testDb.db
+      .prepare(
+        `INSERT INTO feeds (
+          id, url, title, source_type, source_metadata, enabled,
+          error_count, last_error, poll_suspended_reason, last_http_status, last_fetch_status,
+          etag, last_modified_header, created_at, updated_at
+        ) VALUES (?, ?, ?, 'web_scrape', ?, 1, ?, ?, 'error_limit', 200, 'error', '"old-etag"', 'Wed, 21 Oct 2015 07:28:00 GMT', ?, ?)`,
+      )
+      .run(
+        feedId,
+        'https://vendor.example/releases',
+        'Vendor Releases',
+        JSON.stringify({
+          item_selector: '.entry',
+          title_selector: 'h2',
+          link_selector: 'h2 a',
+        }),
+        MAX_CONSECUTIVE_POLL_ERRORS,
+        'No elements matched item_selector ".entry"',
+        now,
+        now,
+      );
+
+    testDb.db
+      .prepare(
+        `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, scheduled_at, created_at)
+         VALUES ('queued-retry', 'feed_fetch', 'queued', ?, '{}', 'previous failure', 2, 4, ?, ?),
+                ('failed-backoff', 'feed_fetch', 'failed', ?, ?, 'previous failure', 3, 4, NULL, ?)`,
+      )
+      .run(
+        JSON.stringify({ feedId }),
+        now + 120_000,
+        now,
+        JSON.stringify({ feedId }),
+        JSON.stringify({ retryAt: now + 300_000 }),
+        now,
+      );
+
+    const patchRes = await patchFeed({
+      params: { id: feedId },
+      request: jsonRequest(`http://localhost/api/feeds/${feedId}`, 'PATCH', {
+        item_selector: 'section.release-card',
+        title_selector: 'h3',
+        link_selector: 'h3 a',
+      }),
+      locals: { sessionId: 'test-session' },
+    } as never);
+
+    expect(patchRes.status).toBe(200);
+
+    const updatedFeed = testDb.db
+      .prepare(
+        `SELECT source_metadata, poll_suspended_reason, error_count, last_error,
+                last_http_status, last_fetch_status, etag, last_modified_header
+         FROM feeds WHERE id = ?`,
+      )
+      .get(feedId) as {
+      source_metadata: string;
+      poll_suspended_reason: string | null;
+      error_count: number;
+      last_error: string | null;
+      last_http_status: number | null;
+      last_fetch_status: string;
+      etag: string | null;
+      last_modified_header: string | null;
+    };
+
+    expect(JSON.parse(updatedFeed.source_metadata)).toEqual({
+      item_selector: 'section.release-card',
+      title_selector: 'h3',
+      link_selector: 'h3 a',
+    });
+    expect(updatedFeed.poll_suspended_reason).toBeNull();
+    expect(updatedFeed.error_count).toBe(0);
+    expect(updatedFeed.last_error).toBeNull();
+    expect(updatedFeed.last_http_status).toBeNull();
+    expect(updatedFeed.last_fetch_status).toBe('never');
+    expect(updatedFeed.etag).toBeNull();
+    expect(updatedFeed.last_modified_header).toBeNull();
+
+    const supersededQueued = testDb.db
+      .prepare('SELECT status, result FROM jobs WHERE id = ?')
+      .get('queued-retry') as { status: string; result: string };
+    expect(supersededQueued.status).toBe('completed');
+    expect(JSON.parse(supersededQueued.result)).toMatchObject({
+      skipped: true,
+      reason: 'superseded',
+    });
+
+    const supersededBackoff = testDb.db
+      .prepare('SELECT status, result FROM jobs WHERE id = ?')
+      .get('failed-backoff') as { status: string; result: string };
+    expect(supersededBackoff.status).toBe('failed');
+    expect(JSON.parse(supersededBackoff.result)).toMatchObject({
+      reason: 'superseded',
+    });
+
+    const forcedJobs = testDb.db
+      .prepare(
+        `SELECT id, status, payload, attempts FROM jobs
+         WHERE type = 'feed_fetch' AND status = 'queued'`,
+      )
+      .all() as Array<{
+      id: string;
+      status: string;
+      payload: string;
+      attempts: number;
+    }>;
+    expect(forcedJobs).toHaveLength(1);
+    expect(JSON.parse(forcedJobs[0].payload)).toEqual({
+      feedId,
+      force: true,
+    });
+    expect(forcedJobs[0].attempts).toBe(0);
+
+    expect(wakePoller).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves gone_410, redirect, credentials_unreadable, and disabled states on selector edits without scheduling fetches', async () => {
+    const cases: Array<{
+      id: string;
+      enabled: number;
+      pollSuspendedReason: string;
+      lastHttpStatus: number | null;
+      authPassword?: string;
+    }> = [
+      {
+        id: 'scrape-gone-410',
+        enabled: 1,
+        pollSuspendedReason: 'gone_410',
+        lastHttpStatus: 410,
+      },
+      {
+        id: 'scrape-auth-redirect',
+        enabled: 1,
+        pollSuspendedReason: 'auth_redirect',
+        lastHttpStatus: 302,
+      },
+      {
+        id: 'scrape-duplicate-redirect',
+        enabled: 1,
+        pollSuspendedReason: 'duplicate_redirect',
+        lastHttpStatus: 301,
+      },
+      {
+        id: 'scrape-unreadable-creds',
+        enabled: 1,
+        pollSuspendedReason: 'credentials_unreadable',
+        lastHttpStatus: 401,
+        authPassword: 'v1:bad:ciphertext',
+      },
+      {
+        id: 'scrape-disabled-error-limit',
+        enabled: 0,
+        pollSuspendedReason: 'error_limit',
+        lastHttpStatus: 200,
+      },
+    ];
+
+    for (const testCase of cases) {
+      testDb.reset();
+      vi.mocked(wakePoller).mockReset();
+
+      const now = Date.now();
+      testDb.db
+        .prepare(
+          `INSERT INTO feeds (
+            id, url, title, source_type, source_metadata, enabled,
+            error_count, last_error, poll_suspended_reason, last_http_status, last_fetch_status,
+            auth_password, created_at, updated_at
+          ) VALUES (?, ?, ?, 'web_scrape', ?, ?, ?, ?, ?, ?, 'error', ?, ?, ?)`,
+        )
+        .run(
+          testCase.id,
+          `https://vendor.example/${testCase.id}`,
+          'Vendor Releases',
+          JSON.stringify({
+            item_selector: '.entry',
+            title_selector: 'h2',
+            link_selector: 'h2 a',
+          }),
+          testCase.enabled,
+          MAX_CONSECUTIVE_POLL_ERRORS,
+          `Suspended: ${testCase.pollSuspendedReason}`,
+          testCase.pollSuspendedReason,
+          testCase.lastHttpStatus,
+          testCase.authPassword ?? '',
+          now,
+          now,
+        );
+
+      testDb.db
+        .prepare(
+          `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, scheduled_at, created_at)
+           VALUES ('existing-queued', 'feed_fetch', 'queued', ?, '{}', 'retry', 1, 4, ?, ?),
+                  ('existing-backoff', 'feed_fetch', 'failed', ?, ?, 'retry', 2, 4, NULL, ?)`,
+        )
+        .run(
+          JSON.stringify({ feedId: testCase.id }),
+          now + 120_000,
+          now,
+          JSON.stringify({ feedId: testCase.id }),
+          JSON.stringify({ retryAt: now + 300_000 }),
+          now,
+        );
+
+      const patchRes = await patchFeed({
+        params: { id: testCase.id },
+        request: jsonRequest(
+          `http://localhost/api/feeds/${testCase.id}`,
+          'PATCH',
+          {
+            item_selector: 'section.release-card',
+          },
+        ),
+        locals: { sessionId: 'test-session' },
+      } as never);
+
+      expect(patchRes.status).toBe(200);
+
+      const feedRow = testDb.db
+        .prepare(
+          `SELECT source_metadata, poll_suspended_reason, error_count, last_error,
+                  last_http_status, last_fetch_status
+           FROM feeds WHERE id = ?`,
+        )
+        .get(testCase.id) as {
+        source_metadata: string;
+        poll_suspended_reason: string | null;
+        error_count: number;
+        last_error: string | null;
+        last_http_status: number | null;
+        last_fetch_status: string;
+      };
+
+      expect(JSON.parse(feedRow.source_metadata).item_selector).toBe(
+        'section.release-card',
+      );
+      expect(feedRow.poll_suspended_reason).toBe(testCase.pollSuspendedReason);
+      expect(feedRow.error_count).toBe(MAX_CONSECUTIVE_POLL_ERRORS);
+      expect(feedRow.last_error).toBe(
+        `Suspended: ${testCase.pollSuspendedReason}`,
+      );
+      expect(feedRow.last_http_status).toBe(testCase.lastHttpStatus);
+      expect(feedRow.last_fetch_status).toBe('error');
+
+      const queuedJobs = testDb.db
+        .prepare(
+          `SELECT id, status, payload, result FROM jobs WHERE type = 'feed_fetch' ORDER BY id`,
+        )
+        .all() as Array<{
+        id: string;
+        status: string;
+        payload: string;
+        result: string;
+      }>;
+      expect(queuedJobs).toEqual([
+        {
+          id: 'existing-backoff',
+          status: 'failed',
+          payload: JSON.stringify({ feedId: testCase.id }),
+          result: JSON.stringify({ retryAt: now + 300_000 }),
+        },
+        {
+          id: 'existing-queued',
+          status: 'queued',
+          payload: JSON.stringify({ feedId: testCase.id }),
+          result: '{}',
+        },
+      ]);
+
+      expect(wakePoller).not.toHaveBeenCalled();
+    }
   });
 });
