@@ -1,4 +1,5 @@
 import { normalizeCategoryKey } from '#lib/category.ts';
+import { isFeedSnoozed } from '#lib/feed-snooze.ts';
 import {
   clearOfflineStores,
   getAllRecords,
@@ -771,6 +772,19 @@ function areMatchedFeaturesEqual(
   return true;
 }
 
+function areUserTagsEqual(
+  leftInput: string[] | null | undefined,
+  rightInput: string[] | null | undefined,
+): boolean {
+  const left = Array.isArray(leftInput) ? leftInput : [];
+  const right = Array.isArray(rightInput) ? rightInput : [];
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i += 1) {
+    if (left[i] !== right[i]) return false;
+  }
+  return true;
+}
+
 function mergeArticleWithPrevious(
   incoming: OfflineArticle,
   previous?: OfflineArticle,
@@ -1218,6 +1232,7 @@ function hasCachedArticleChanged(
       (next.enclosure_duration_seconds ?? null) ||
     (previous.language ?? null) !== (next.language ?? null) ||
     (previous.categories ?? null) !== (next.categories ?? null) ||
+    !areUserTagsEqual(previous.user_tags, next.user_tags) ||
     (previous.published_at ?? null) !== (next.published_at ?? null) ||
     (previous.fetched_at ?? null) !== (next.fetched_at ?? null) ||
     (previous.updated_at ?? null) !== (next.updated_at ?? null) ||
@@ -1231,6 +1246,8 @@ function hasCachedArticleChanged(
     (previous.feed_enabled ?? null) !== (next.feed_enabled ?? null) ||
     (previous.feed_hide_globally ?? null) !==
       (next.feed_hide_globally ?? null) ||
+    (previous.feed_snoozed_until ?? null) !==
+      (next.feed_snoozed_until ?? null) ||
     (previous.cleared_at ?? null) !== (next.cleared_at ?? null) ||
     Boolean(previous.read) !== Boolean(next.read) ||
     (previous.read_at ?? null) !== (next.read_at ?? null) ||
@@ -1370,6 +1387,15 @@ function normalizeArticleFlags<T extends OfflineArticle>(article: T): T {
     ...(article.feed_hide_globally !== undefined &&
     article.feed_hide_globally !== null
       ? { feed_hide_globally: Boolean(article.feed_hide_globally) }
+      : {}),
+    ...(article.feed_snoozed_until !== undefined
+      ? {
+          feed_snoozed_until:
+            typeof article.feed_snoozed_until === 'number' &&
+            Number.isFinite(article.feed_snoozed_until)
+              ? article.feed_snoozed_until
+              : null,
+        }
       : {}),
     ...(article.boosted !== undefined && article.boosted !== null
       ? { boosted: Boolean(article.boosted) }
@@ -5914,6 +5940,7 @@ export type ReconcileCachedFeedAction =
       type: 'update';
       enabled?: boolean;
       hideGlobally?: boolean;
+      snoozedUntil?: number | null;
       title?: string | null;
       category?: string | null;
       openMode?: string | null;
@@ -5923,6 +5950,7 @@ export type ReconcileCachedFeedUpdateEntry = {
   id: string;
   enabled?: boolean;
   hideGlobally?: boolean;
+  snoozedUntil?: number | null;
   title?: string | null;
   category?: string | null;
   openMode?: string | null;
@@ -6027,6 +6055,7 @@ function reconcileDigestPayloadForFeed(
   context?: {
     actionsByFeedId?: ReadonlyMap<string, ReconcileCachedFeedAction>;
     previousFeedCategories?: ReadonlyMap<string, string | null>;
+    nowMs?: number;
   },
 ): { changed: boolean; empty: boolean; payload: OfflineJsonValue } {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
@@ -6054,9 +6083,12 @@ function reconcileDigestPayloadForFeed(
   const hasDigestFeedId =
     typeof record.feedId === 'string' && record.feedId.trim().length > 0;
   const isUnscopedDigest = !hasDigestCategory && !hasDigestFeedId;
+  const isActivelySnoozedAction =
+    action.type === 'update' &&
+    isFeedSnoozed(action.snoozedUntil, context?.nowMs ?? now());
   const removeFeedFromUnscopedDigest =
     action.type === 'update' &&
-    action.hideGlobally === true &&
+    (action.hideGlobally === true || isActivelySnoozedAction) &&
     isUnscopedDigest;
   const digestCategoryKey = rawDigestCategory
     ? normalizeCategoryKey(rawDigestCategory)
@@ -6716,14 +6748,16 @@ async function reconcileCachedLayoutSummaryForFeedMap(
 async function reconcileCachedFeedMap(
   userScope: string,
   actionsByFeedId: ReadonlyMap<string, ReconcileCachedFeedAction>,
-): Promise<{ unhiddenGlobally: boolean }> {
-  if (actionsByFeedId.size === 0) return { unhiddenGlobally: false };
+): Promise<{ unhiddenGlobally: boolean; unsnoozed: boolean }> {
+  if (actionsByFeedId.size === 0) {
+    return { unhiddenGlobally: false, unsnoozed: false };
+  }
 
   const generation = clearGeneration;
   return serialize(async () => {
     const scope = await resolveWritableScopeInternal(userScope, generation);
     if (!scope || generation !== clearGeneration) {
-      return { unhiddenGlobally: false };
+      return { unhiddenGlobally: false, unsnoozed: false };
     }
     const timestamp = now();
     const { hideOnOpen: defaultHideOnOpen } =
@@ -6731,9 +6765,10 @@ async function reconcileCachedFeedMap(
     const existing = await getScopedArticles(scope);
     const pending = await getAllRecords<OfflineMutation>('outbox');
     if (generation !== clearGeneration) {
-      return { unhiddenGlobally: false };
+      return { unhiddenGlobally: false, unsnoozed: false };
     }
     let unhiddenGlobally = false;
+    let unsnoozed = false;
     const activeByArticleId = buildActiveMutationsByArticleId(scope, pending);
     const protectedSavedKeys = getProtectedSavedKeys(
       existing,
@@ -6774,7 +6809,7 @@ async function reconcileCachedFeedMap(
       previousFeedCategories,
     );
     if (generation !== clearGeneration) {
-      return { unhiddenGlobally: false };
+      return { unhiddenGlobally: false, unsnoozed: false };
     }
 
     for (const article of existing) {
@@ -6824,6 +6859,17 @@ async function reconcileCachedFeedMap(
       if (action.hideGlobally === false && wasHiddenGlobally) {
         unhiddenGlobally = true;
       }
+      const wasSnoozed = isFeedSnoozed(article.feed_snoozed_until, timestamp);
+      const normalizedActionSnoozedUntil =
+        action.snoozedUntil === undefined
+          ? undefined
+          : typeof action.snoozedUntil === 'number' &&
+              Number.isFinite(action.snoozedUntil)
+            ? action.snoozedUntil
+            : null;
+      if (normalizedActionSnoozedUntil === null && wasSnoozed) {
+        unsnoozed = true;
+      }
       const isDisabled =
         action.enabled === false ||
         (action.enabled === undefined &&
@@ -6831,6 +6877,7 @@ async function reconcileCachedFeedMap(
       const isHiddenGlobally =
         action.hideGlobally === true ||
         (action.hideGlobally === undefined && wasHiddenGlobally);
+      // Scoped views still need snoozed articles, including while offline.
       if (
         (isDisabled || isHiddenGlobally) &&
         !isSavedOrProtected &&
@@ -6850,6 +6897,9 @@ async function reconcileCachedFeedMap(
             ...(action.hideGlobally !== undefined
               ? { feed_hide_globally: action.hideGlobally }
               : {}),
+            ...(normalizedActionSnoozedUntil !== undefined
+              ? { feed_snoozed_until: normalizedActionSnoozedUntil }
+              : {}),
             ...(action.title !== undefined ? { feed_title: action.title } : {}),
             ...(action.openMode !== undefined
               ? { feed_open_mode: action.openMode }
@@ -6865,7 +6915,7 @@ async function reconcileCachedFeedMap(
     }
 
     if (generation !== clearGeneration) {
-      return { unhiddenGlobally: false };
+      return { unhiddenGlobally: false, unsnoozed: false };
     }
     if (deletedArticleIds.size > 0) {
       const removedOutboxIds = pending
@@ -6893,6 +6943,7 @@ async function reconcileCachedFeedMap(
     const digestContext = {
       actionsByFeedId,
       previousFeedCategories,
+      nowMs: timestamp,
     };
     for (const digest of existingDigests) {
       let currentPayload = digest.payload;
@@ -6973,7 +7024,7 @@ async function reconcileCachedFeedMap(
         [...deletedDigestKeys],
       );
     }
-    return { unhiddenGlobally };
+    return { unhiddenGlobally, unsnoozed };
   });
 }
 
@@ -7015,6 +7066,9 @@ export async function reconcileCachedFeedUpdates(
       ...(entry.hideGlobally !== undefined
         ? { hideGlobally: entry.hideGlobally }
         : {}),
+      ...(entry.snoozedUntil !== undefined
+        ? { snoozedUntil: entry.snoozedUntil }
+        : {}),
       ...(entry.title !== undefined ? { title: entry.title } : {}),
       ...(entry.category !== undefined ? { category: entry.category } : {}),
       ...(entry.openMode !== undefined ? { openMode: entry.openMode } : {}),
@@ -7035,6 +7089,7 @@ function triggerOfflineBodyRefreshIfOnline(
 export type SyncOfflineFeedActionOptions = {
   resumed?: boolean;
   unhiddenGlobally?: boolean;
+  unsnoozed?: boolean;
   fetchImpl?: typeof fetch;
 };
 
@@ -7059,7 +7114,9 @@ export async function syncOfflineFeedAction(
     action.enabled === true &&
     (options.resumed ||
       options.unhiddenGlobally ||
-      (action.hideGlobally === false && result.unhiddenGlobally))
+      options.unsnoozed ||
+      (action.hideGlobally === false && result.unhiddenGlobally) ||
+      (action.snoozedUntil === null && result.unsnoozed))
   ) {
     triggerOfflineBodyRefreshIfOnline(scope, options.fetchImpl);
   }
@@ -7834,6 +7891,7 @@ export async function getOfflineStorageSummary(
     getBrowserStorageEstimate(),
   ]);
 
+  const currentTime = now();
   const unreadArticleCount = scopedArticles.filter(
     (article) =>
       article.read !== true &&
@@ -7842,7 +7900,8 @@ export async function getOfflineStorageSummary(
       article.feed_enabled !== false &&
       article.feed_enabled !== 0 &&
       article.feed_hide_globally !== true &&
-      article.feed_hide_globally !== 1,
+      article.feed_hide_globally !== 1 &&
+      !isFeedSnoozed(article.feed_snoozed_until, currentTime),
   ).length;
   const savedArticleCount = scopedArticles.filter(
     (article) => article.saved === true,
@@ -8819,6 +8878,128 @@ export async function applyMutationToCachedArticle(
     ],
     expectedGeneration,
   );
+}
+
+export interface ReconcileMutedArticlesOptions {
+  articleIds: readonly string[];
+  action: 'mute' | 'undo';
+  rule?: string;
+  fallbackArticles?: ReadonlyArray<OfflineArticle>;
+  expectedGeneration?: number;
+}
+
+export async function reconcileMutedArticlesInCache(
+  userScope: string,
+  options: ReconcileMutedArticlesOptions,
+): Promise<void> {
+  const generation = options.expectedGeneration ?? clearGeneration;
+  if (generation !== clearGeneration || inFlightClears > 0) {
+    return;
+  }
+
+  const uniqueIds: string[] = [];
+  const seen = new Set<string>();
+  for (const rawId of options.articleIds) {
+    const trimmed = typeof rawId === 'string' ? rawId.trim() : '';
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    uniqueIds.push(trimmed);
+  }
+  if (uniqueIds.length === 0) return;
+
+  const fallbackById = new Map<string, OfflineArticle>();
+  for (const article of options.fallbackArticles ?? []) {
+    if (article?.id) {
+      fallbackById.set(article.id, article);
+    }
+  }
+
+  return serialize(async () => {
+    const scope = await resolveWritableScopeInternal(userScope, generation);
+    if (!scope || generation !== clearGeneration) return;
+
+    const articles = await getScopedArticles(scope);
+    if (generation !== clearGeneration) return;
+
+    const byId = new Map(articles.map((item) => [item.id, item]));
+    const changed = new Map<string, CachedArticle>();
+    const filterRuleMatch =
+      options.action === 'mute'
+        ? sanitizeFilterRuleMatch(options.rule)
+        : undefined;
+
+    for (const articleId of uniqueIds) {
+      const original = byId.get(articleId);
+      const base = original ?? fallbackById.get(articleId);
+      if (!base) continue;
+
+      const merged =
+        options.action === 'mute'
+          ? mergeArticleWithPrevious(base, original, {
+              hidden: true,
+              hide_on_open: false,
+              history_cached: false,
+              hide_reason: 'filter_rule',
+              filter_rule_match: filterRuleMatch ?? null,
+              filter_rule_type: filterRuleMatch ? 'block' : null,
+              filter_rule_scope: filterRuleMatch ? 'feed' : null,
+            })
+          : mergeArticleWithPrevious(base, original, {
+              hidden: false,
+              hide_on_open: false,
+              hide_reason: null,
+              filter_rule_match: null,
+              filter_rule_type: null,
+              filter_rule_scope: null,
+            });
+
+      const updated = makeCachedArticle(
+        scope,
+        {
+          ...merged,
+          preBoostState: null,
+        },
+        original,
+      );
+
+      if (original && updated === original) {
+        changed.delete(articleId);
+      } else {
+        changed.set(articleId, updated);
+      }
+    }
+
+    if (changed.size === 0 || generation !== clearGeneration) return;
+
+    let recordsToWrite = [...changed.values()];
+    const protectedTargetKeys = new Set(
+      recordsToWrite.map((article) => article.key),
+    );
+    await withQuotaRecovery(
+      () => putRecords('articles', recordsToWrite),
+      async (pass) => {
+        const eviction = await evictCachedDataForQuotaInternal(scope, pass, {
+          protectedArticleKeys: protectedTargetKeys,
+        });
+        if (!eviction.freed && pass >= MAX_QUOTA_EVICTION_PASSES) {
+          let strippedAny = false;
+          recordsToWrite = recordsToWrite.map((article) => {
+            if (
+              article.saved !== true &&
+              estimateArticleBodyBytes(article) > 0
+            ) {
+              strippedAny = true;
+              return { ...article, content: null };
+            }
+            return article;
+          });
+          return strippedAny;
+        }
+        return eviction.freed;
+      },
+    );
+    notifyOfflineArticlesChanged();
+  });
 }
 
 export async function clearOfflinePrivateData(): Promise<void> {

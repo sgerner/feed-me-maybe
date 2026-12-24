@@ -1,4 +1,5 @@
 import { normalizeCategoryKey } from '#lib/category.ts';
+import { isFeedSnoozed } from '#lib/feed-snooze.ts';
 import type {
   OfflineArticle,
   OfflineArticleSort,
@@ -17,6 +18,7 @@ export type OfflineVisibilityOptions = {
   category?: string | null;
   feedId?: string | null;
   showHidden?: boolean;
+  now?: number;
 };
 
 export const DEFAULT_OFFLINE_GLOBAL_SETTINGS: OfflineGlobalSettings = {
@@ -164,6 +166,7 @@ export function matchesOfflineVisibility(
     thumbs_down?: boolean | number | null;
     feed_enabled?: boolean | number | null;
     feed_hide_globally?: boolean | number | null;
+    feed_snoozed_until?: number | null;
     feed_category?: string | null;
     cleared_at?: number | null;
     saved?: boolean | number | null;
@@ -189,6 +192,12 @@ export function matchesOfflineVisibility(
       : '';
   const showHidden =
     typeof filterOrOptions === 'object' && Boolean(filterOrOptions.showHidden);
+  const nowMs =
+    typeof filterOrOptions === 'object' &&
+    typeof filterOrOptions.now === 'number' &&
+    Number.isFinite(filterOrOptions.now)
+      ? filterOrOptions.now
+      : Date.now();
   const isHidden = Boolean(article.hidden);
   const isRejected = Boolean(article.thumbs_down || article.rejected);
   const isRead = Boolean(article.read);
@@ -227,7 +236,9 @@ export function matchesOfflineVisibility(
   if (
     !targetFeedId &&
     !categoryKey &&
-    (article.feed_hide_globally === true || article.feed_hide_globally === 1)
+    (article.feed_hide_globally === true ||
+      article.feed_hide_globally === 1 ||
+      isFeedSnoozed(article.feed_snoozed_until, nowMs))
   ) {
     return false;
   }

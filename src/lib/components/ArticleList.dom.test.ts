@@ -61,6 +61,9 @@ const offlineMocks = vi.hoisted(() => ({
       _options?: Record<string, unknown>,
     ) => items,
   ),
+  reconcileMutedArticlesInCache: vi.fn<(...args: unknown[]) => Promise<void>>(
+    async () => undefined,
+  ),
 }));
 
 const pageState = vi.hoisted(() => ({
@@ -5048,5 +5051,217 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
     expect(grid?.classList.contains('article-feed-grid-compact')).toBe(false);
     expect(env.container.querySelector('.article-card-media')).not.toBeNull();
     expect(env.container.querySelector('.line-clamp-2')).not.toBeNull();
+  });
+
+  it('emits accurate stream count callbacks and reconciles offline cache on inline mute and undo', async () => {
+    const onSnapshotCountDelta = vi.fn();
+    const onLiveArticleVisibilityChanged = vi.fn();
+
+    const snapshotArticle = {
+      id: 'mute-snap-1',
+      feed_id: 'feed-1',
+      url: 'https://example.com/mute-snap-1',
+      title: 'Snapshot Muted Story',
+      author: 'Jane Doe',
+      summary: 'Snapshot summary',
+      published_at: 1_750_000_000_000,
+      fetched_at: 1_750_000_000_000,
+      feed_title: 'Example Feed',
+      read: false,
+      saved: false,
+      hidden: false,
+    };
+    const localOnlyArticle = {
+      id: 'mute-local-2',
+      feed_id: 'feed-1',
+      url: 'https://example.com/mute-local-2',
+      title: 'Local-Only Muted Story',
+      author: 'Jane Doe',
+      summary: 'Local-only summary',
+      published_at: 1_750_000_000_500,
+      fetched_at: 1_750_000_000_500,
+      feed_title: 'Example Feed',
+      read: false,
+      saved: false,
+      hidden: false,
+      local_only: true,
+    };
+    const liveArticle = {
+      id: 'mute-live-3',
+      feed_id: 'feed-1',
+      url: 'https://example.com/mute-live-3',
+      title: 'Live Muted Story',
+      author: 'Jane Doe',
+      summary: 'Live summary',
+      published_at: 1_750_000_002_000,
+      fetched_at: 1_750_000_002_000,
+      feed_title: 'Example Feed',
+      read: false,
+      saved: false,
+      hidden: false,
+    };
+    const untouchedArticle = {
+      id: 'mute-keep-4',
+      feed_id: 'feed-1',
+      url: 'https://example.com/mute-keep-4',
+      title: 'Other Author Story',
+      author: 'Someone Else',
+      summary: 'Other summary',
+      published_at: 1_750_000_000_100,
+      fetched_at: 1_750_000_000_100,
+      feed_title: 'Example Feed',
+      read: false,
+      saved: false,
+      hidden: false,
+    };
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/articles')) {
+        return Response.json({
+          articles: [liveArticle],
+          watermark: 1_750_000_002_000,
+        });
+      }
+      return Response.json({});
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    csrfMocks.fetchWithCsrf
+      .mockResolvedValueOnce(
+        Response.json({
+          success: true,
+          rule: 'author:Jane Doe',
+          added: true,
+          hiddenArticleIds: [
+            'mute-snap-1',
+            'mute-local-2',
+            'mute-live-3',
+            'mute-offscreen-5',
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          success: true,
+          rule: 'author:Jane Doe',
+          removed: true,
+          restoredArticleIds: [
+            'mute-snap-1',
+            'mute-local-2',
+            'mute-live-3',
+            'mute-offscreen-5',
+          ],
+          restoredCount: 4,
+        }),
+      );
+
+    mounted = mount(ArticleList, {
+      target: env.container,
+      props: {
+        articles: [snapshotArticle, localOnlyArticle, untouchedArticle],
+        loadMoreEndpoint: '/api/articles',
+        loadMoreSearchParams: {
+          snapshotAt: '1750000001000',
+        },
+        liveUpdates: true,
+        liveWatermark: 1_750_000_001_000,
+        onSnapshotCountDelta,
+        onLiveArticleVisibilityChanged,
+      },
+    });
+    flushSync();
+
+    // Inject a live-only article so liveOnlyArticleIds tracks mute-live-3.
+    env.window.dispatchEvent(
+      new env.window.CustomEvent('feed-me-maybe:new-articles', {
+        detail: { ids: ['mute-live-3'], feedId: 'feed-1' },
+      }),
+    );
+
+    await vi.waitFor(() => {
+      expect(
+        env.container.querySelector('#article-mute-live-3'),
+      ).not.toBeNull();
+    });
+
+    const muteAuthorBtn = env.container.querySelector<HTMLButtonElement>(
+      '#article-mute-snap-1 button[data-mute-author]',
+    );
+    expect(muteAuthorBtn).not.toBeNull();
+    muteAuthorBtn?.click();
+
+    await vi.waitFor(() => {
+      expect(env.container.querySelector('#article-mute-snap-1')).toBeNull();
+      expect(env.container.querySelector('#article-mute-local-2')).toBeNull();
+      expect(env.container.querySelector('#article-mute-live-3')).toBeNull();
+      expect(
+        env.container.querySelector('#article-mute-keep-4'),
+      ).not.toBeNull();
+    });
+
+    expect(onSnapshotCountDelta).toHaveBeenCalledTimes(1);
+    expect(onSnapshotCountDelta).toHaveBeenCalledWith(-1);
+    expect(onLiveArticleVisibilityChanged).toHaveBeenCalledTimes(1);
+    expect(onLiveArticleVisibilityChanged).toHaveBeenCalledWith(
+      'mute-live-3',
+      false,
+    );
+    expect(offlineMocks.reconcileMutedArticlesInCache).toHaveBeenCalledWith(
+      'admin',
+      expect.objectContaining({
+        articleIds: [
+          'mute-snap-1',
+          'mute-local-2',
+          'mute-live-3',
+          'mute-offscreen-5',
+        ],
+        action: 'mute',
+        rule: 'author:Jane Doe',
+      }),
+    );
+
+    onSnapshotCountDelta.mockClear();
+    onLiveArticleVisibilityChanged.mockClear();
+
+    const undoToast = getToasts().find(
+      (toast) => toast.action?.label === 'Undo',
+    );
+    expect(undoToast?.action).toBeDefined();
+    await undoToast?.action?.run();
+    flushSync();
+
+    await vi.waitFor(() => {
+      expect(
+        env.container.querySelector('#article-mute-snap-1'),
+      ).not.toBeNull();
+      expect(
+        env.container.querySelector('#article-mute-local-2'),
+      ).not.toBeNull();
+      expect(
+        env.container.querySelector('#article-mute-live-3'),
+      ).not.toBeNull();
+    });
+
+    expect(onSnapshotCountDelta).toHaveBeenCalledTimes(1);
+    expect(onSnapshotCountDelta).toHaveBeenCalledWith(1);
+    expect(onLiveArticleVisibilityChanged).toHaveBeenCalledTimes(1);
+    expect(onLiveArticleVisibilityChanged).toHaveBeenCalledWith(
+      'mute-live-3',
+      true,
+    );
+    expect(offlineMocks.reconcileMutedArticlesInCache).toHaveBeenLastCalledWith(
+      'admin',
+      expect.objectContaining({
+        articleIds: [
+          'mute-snap-1',
+          'mute-local-2',
+          'mute-live-3',
+          'mute-offscreen-5',
+        ],
+        action: 'undo',
+        rule: 'author:Jane Doe',
+      }),
+    );
   });
 });

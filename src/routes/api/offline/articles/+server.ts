@@ -14,6 +14,7 @@ import {
   resolveFilterRuleAttributionForArticles,
   type FilterRuleAttribution,
 } from '#lib/server/article-state.ts';
+import { attachUserTagsToArticles } from '#lib/server/article-tags.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import { getCachedOfflineDigests } from '#lib/server/digest.ts';
 import {
@@ -623,35 +624,47 @@ export const GET: RequestHandler = async ({ locals, request, url }) => {
   const stateAnchorPresent = verifyClientStateAnchor(clientAnchor, db);
 
   const snapshot = {
-    articles: articles.map((row) =>
-      normalizeOfflineArticleRow(
-        row,
-        attributionByArticleId,
-        filterRuleInfoByArticleId,
+    articles: attachUserTagsToArticles(
+      articles.map((row) =>
+        normalizeOfflineArticleRow(
+          row,
+          attributionByArticleId,
+          filterRuleInfoByArticleId,
+        ),
       ),
+      db,
     ),
-    savedArticles: savedArticles.map((row) =>
-      normalizeOfflineArticleRow(
-        row,
-        attributionByArticleId,
-        filterRuleInfoByArticleId,
+    savedArticles: attachUserTagsToArticles(
+      savedArticles.map((row) =>
+        normalizeOfflineArticleRow(
+          row,
+          attributionByArticleId,
+          filterRuleInfoByArticleId,
+        ),
       ),
+      db,
     ),
     savedArticleIds,
-    historyArticles: historyArticles.map((row) =>
-      normalizeOfflineArticleRow(
-        row,
-        attributionByArticleId,
-        filterRuleInfoByArticleId,
+    historyArticles: attachUserTagsToArticles(
+      historyArticles.map((row) =>
+        normalizeOfflineArticleRow(
+          row,
+          attributionByArticleId,
+          filterRuleInfoByArticleId,
+        ),
       ),
+      db,
     ),
     digests,
-    recoveryArticles: recoveryArticles.map((row) =>
-      normalizeOfflineArticleRow(
-        row,
-        attributionByArticleId,
-        filterRuleInfoByArticleId,
+    recoveryArticles: attachUserTagsToArticles(
+      recoveryArticles.map((row) =>
+        normalizeOfflineArticleRow(
+          row,
+          attributionByArticleId,
+          filterRuleInfoByArticleId,
+        ),
       ),
+      db,
     ),
     serverStateAt,
     serverRevision,
@@ -783,6 +796,7 @@ export const POST: RequestHandler = async ({ locals, request }) => {
               f.open_mode AS feed_open_mode,
               f.enabled AS feed_enabled,
               f.hide_globally AS feed_hide_globally,
+              f.snoozed_until AS feed_snoozed_until,
               (
                 SELECT CASE
                   WHEN j.status IN ('queued', 'processing') THEN 'pending'
@@ -823,14 +837,17 @@ export const POST: RequestHandler = async ({ locals, request }) => {
       ? resolveFilterRuleAttributionForArticles(db, filterRuleHiddenIds)
       : undefined;
 
-  const articles = rows.map((row) => ({
-    ...normalizeOfflineArticleRow(
-      row,
-      attributionByArticleId,
-      filterRuleInfoByArticleId,
-    ),
-    crawl_status: row.crawl_status ?? 'idle',
-  }));
+  const articles = attachUserTagsToArticles(
+    rows.map((row) => ({
+      ...normalizeOfflineArticleRow(
+        row,
+        attributionByArticleId,
+        filterRuleInfoByArticleId,
+      ),
+      crawl_status: row.crawl_status ?? 'idle',
+    })),
+    db,
+  );
 
   return Response.json(
     { articles, ...stateMeta },

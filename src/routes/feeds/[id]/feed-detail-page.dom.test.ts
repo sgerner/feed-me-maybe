@@ -3522,6 +3522,84 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     }
   });
 
+  it('hides Find replacement feed on error, gone_410, and error_limit banners for web_scrape feeds while keeping other controls', async () => {
+    const resetMount = async (target: HTMLElement) => {
+      if (mountedInstance) {
+        await svelteClient.unmount(mountedInstance);
+        mountedInstance = null;
+      }
+      target.innerHTML = '';
+    };
+
+    const scrapeGoneTarget = mountFeedDetail({
+      feed: {
+        id: 'scrape-gone',
+        url: 'https://scrape.example.com/releases',
+        site_url: 'https://scrape.example.com',
+        source_type: 'web_scrape',
+        title: 'Scrape Gone',
+        enabled: 1,
+        error_count: 1,
+        poll_suspended_reason: 'gone_410',
+      },
+    });
+    const goneButtons = Array.from(scrapeGoneTarget.querySelectorAll('button'));
+    expect(
+      goneButtons.some((b) => b.textContent?.includes('Find replacement feed')),
+    ).toBe(false);
+    expect(
+      goneButtons.some((b) => b.textContent?.includes('Update feed URL')),
+    ).toBe(true);
+    await resetMount(scrapeGoneTarget);
+
+    const scrapeErrorLimitTarget = mountFeedDetail({
+      feed: {
+        id: 'scrape-err-limit',
+        url: 'https://scrape.example.com/releases',
+        source_type: 'web_scrape',
+        title: 'Scrape Error Limit',
+        enabled: 1,
+        error_count: 10,
+        poll_suspended_reason: 'error_limit',
+        last_error: 'Selector matched 0 items',
+      },
+    });
+    const errorLimitButtons = Array.from(
+      scrapeErrorLimitTarget.querySelectorAll('button'),
+    );
+    expect(
+      errorLimitButtons.some((b) =>
+        b.textContent?.includes('Find replacement feed'),
+      ),
+    ).toBe(false);
+    expect(
+      errorLimitButtons.some((b) => b.textContent?.includes('Retry now')),
+    ).toBe(true);
+    expect(
+      errorLimitButtons.some((b) => b.textContent?.includes('Review settings')),
+    ).toBe(true);
+    await resetMount(scrapeErrorLimitTarget);
+
+    const scrapePreSuspensionTarget = mountFeedDetail({
+      feed: {
+        id: 'scrape-pre',
+        url: 'https://scrape.example.com/releases',
+        source_type: 'web_scrape',
+        title: 'Scrape Pre-suspension',
+        enabled: 1,
+        error_count: 3,
+        last_fetch_status: 'error',
+        last_error: 'Selector matched 0 items',
+      },
+    });
+    expect(
+      Array.from(scrapePreSuspensionTarget.querySelectorAll('button')).some(
+        (b) => b.textContent?.includes('Find replacement feed'),
+      ),
+    ).toBe(false);
+    await resetMount(scrapePreSuspensionTarget);
+  });
+
   it('disables concurrent banner actions with aria-busy while discovering and prefills Settings on a single replacement candidate without auto-saving', async () => {
     let resolveDiscovery!: (value: Response) => void;
     mocks.fetchWithCsrf.mockImplementationOnce(
@@ -3867,5 +3945,102 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
       expect(target.querySelector('[data-snooze-badge]')).toBeNull();
     });
     expect(patchCalls[1]).toEqual({ snoozed_until: null });
+  });
+
+  it('reconciles offline cache on snooze/unsnooze and restores keyboard focus when Unsnooze now unmounts', async () => {
+    const snoozedUntilResponse = Date.now() + 7 * 24 * 60 * 60 * 1000;
+    mocks.fetchWithCsrf.mockImplementation(
+      async (url: string, init?: RequestInit) => {
+        if (url === '/api/feeds/feed-1' && init?.method === 'PATCH') {
+          const body = JSON.parse(String(init.body ?? '{}')) as Record<
+            string,
+            unknown
+          >;
+          const nextSnoozedUntil =
+            typeof body.snoozed_until === 'number'
+              ? snoozedUntilResponse
+              : null;
+          return new Response(
+            JSON.stringify({
+              feed: {
+                id: 'feed-1',
+                title: 'Alpha Feed',
+                url: 'https://alpha.example.com/rss.xml',
+                category: 'Engineering',
+                enabled: 1,
+                hide_globally: 0,
+                snoozed_until: nextSnoozedUntil,
+                error_count: 0,
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response('{}', { status: 200 });
+      },
+    );
+
+    const target = mountFeedDetail({
+      feed: {
+        id: 'feed-1',
+        title: 'Alpha Feed',
+        url: 'https://alpha.example.com/rss.xml',
+        category: 'Engineering',
+        enabled: 1,
+        hide_globally: 0,
+        snoozed_until: null,
+        error_count: 0,
+      },
+    });
+
+    const settingsBtn = findButtonByText(target, 'Settings');
+    settingsBtn.click();
+    await flushUi();
+
+    const oneDayBtn = target.querySelector(
+      'button[aria-label="Snooze feed for 1 day"]',
+    ) as HTMLButtonElement | null;
+    const oneWeekBtn = target.querySelector(
+      'button[aria-label="Snooze feed for 1 week"]',
+    ) as HTMLButtonElement | null;
+    expect(oneDayBtn).not.toBeNull();
+    expect(oneWeekBtn).not.toBeNull();
+
+    oneWeekBtn!.focus();
+    oneWeekBtn!.click();
+    await vi.waitFor(() => {
+      svelteClient.flushSync();
+      expect(mocks.syncOfflineFeedAction).toHaveBeenCalledTimes(1);
+    });
+    expect(mocks.syncOfflineFeedAction).toHaveBeenLastCalledWith(
+      'reader',
+      ['feed-1'],
+      {
+        type: 'update',
+        enabled: true,
+        snoozedUntil: snoozedUntilResponse,
+      },
+      { unsnoozed: false },
+    );
+
+    const unsnoozeBtn = findButtonByText(target, 'Unsnooze now');
+    unsnoozeBtn.focus();
+    expect(document.activeElement).toBe(unsnoozeBtn);
+    unsnoozeBtn.click();
+    await vi.waitFor(() => {
+      svelteClient.flushSync();
+      expect(mocks.syncOfflineFeedAction).toHaveBeenCalledTimes(2);
+      expect(document.activeElement).toBe(oneDayBtn);
+    });
+    expect(mocks.syncOfflineFeedAction).toHaveBeenLastCalledWith(
+      'reader',
+      ['feed-1'],
+      {
+        type: 'update',
+        enabled: true,
+        snoozedUntil: null,
+      },
+      { unsnoozed: true },
+    );
   });
 });

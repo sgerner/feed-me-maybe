@@ -1,5 +1,10 @@
 import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
+import {
+  normalizeArticleTagKey,
+  type UserTagSummary,
+} from '#lib/article-tags.ts';
+import { getArticleTagsMap } from '#lib/server/article-tags.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   MAX_HIGHLIGHT_BODY_ORIGIN_LENGTH,
@@ -7,7 +12,13 @@ import {
   MAX_HIGHLIGHT_NOTE_LENGTH,
   MAX_HIGHLIGHT_QUOTE_LENGTH,
   type ArticleHighlight,
+  type HighlightFeedOption,
+  type HighlightListResult,
+  type HighlightWithArticle,
 } from '#lib/utils/article-highlights.ts';
+
+export const DEFAULT_HIGHLIGHTS_PAGE_LIMIT = 50;
+export const MAX_HIGHLIGHTS_PAGE_LIMIT = 200;
 
 interface HighlightRow {
   id: string;
@@ -19,6 +30,19 @@ interface HighlightRow {
   body_origin: string;
   created_at: number;
   updated_at: number;
+}
+
+interface HighlightWithArticleRow extends HighlightRow {
+  article_title: string;
+  article_url: string;
+  article_published_at: number | null;
+  feed_id: string;
+  feed_title: string;
+}
+
+interface HighlightCursorPayload {
+  createdAt: number;
+  id: string;
 }
 
 export class HighlightError extends Error {
@@ -259,4 +283,216 @@ export function deleteArticleHighlight(
   }
 
   return { deleted: true, id: highlightId };
+}
+
+function escapeSqlLikePattern(value: string): string {
+  return value.replace(/[\\%_]/g, (match) => `\\${match}`);
+}
+
+export function encodeHighlightCursor(payload: HighlightCursorPayload): string {
+  return Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+}
+
+export function decodeHighlightCursor(cursor: string): HighlightCursorPayload {
+  try {
+    const raw = Buffer.from(cursor, 'base64url').toString('utf8');
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('Invalid cursor shape');
+    }
+    const record = parsed as Record<string, unknown>;
+    if (
+      typeof record.createdAt !== 'number' ||
+      !Number.isFinite(record.createdAt) ||
+      typeof record.id !== 'string' ||
+      record.id.trim().length === 0
+    ) {
+      throw new Error('Invalid cursor fields');
+    }
+    return {
+      createdAt: record.createdAt,
+      id: record.id,
+    };
+  } catch {
+    throw new HighlightError('Invalid cursor', 400);
+  }
+}
+
+export interface ListAllHighlightsOptions {
+  q?: string;
+  feedId?: string;
+  tag?: string;
+  limit?: number | null;
+  cursor?: string;
+}
+
+export function listAllHighlights(
+  options: ListAllHighlightsOptions = {},
+  db: Database.Database = getDb(),
+): HighlightListResult {
+  const whereClauses: string[] = [];
+  const filterParams: unknown[] = [];
+
+  const keyword = (options.q ?? '').trim();
+  if (keyword) {
+    const likePattern = `%${escapeSqlLikePattern(keyword.toLowerCase())}%`;
+    whereClauses.push(
+      `(LOWER(h.quote_text) LIKE ? ESCAPE '\\' OR LOWER(h.note) LIKE ? ESCAPE '\\' OR LOWER(a.title) LIKE ? ESCAPE '\\')`,
+    );
+    filterParams.push(likePattern, likePattern, likePattern);
+  }
+
+  const feedId = (options.feedId ?? '').trim();
+  if (feedId) {
+    whereClauses.push('a.feed_id = ?');
+    filterParams.push(feedId);
+  }
+
+  const normalizedTag = normalizeArticleTagKey(options.tag ?? '');
+  if (normalizedTag) {
+    whereClauses.push(
+      'EXISTS (SELECT 1 FROM article_tags at WHERE at.article_id = a.id AND at.normalized_tag = ?)',
+    );
+    filterParams.push(normalizedTag);
+  }
+
+  const baseWhereSql =
+    whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
+
+  const totalRow = db
+    .prepare(
+      `SELECT COUNT(*) AS count
+       FROM article_highlights h
+       JOIN articles a ON a.id = h.article_id
+       JOIN feeds f ON f.id = a.feed_id
+       ${baseWhereSql}`,
+    )
+    .get(...filterParams) as { count: number };
+  const total = Number(totalRow?.count ?? 0);
+
+  const pageClauses = [...whereClauses];
+  const pageParams = [...filterParams];
+
+  const rawCursor = (options.cursor ?? '').trim();
+  if (rawCursor) {
+    const decoded = decodeHighlightCursor(rawCursor);
+    pageClauses.push('(h.created_at < ? OR (h.created_at = ? AND h.id < ?))');
+    pageParams.push(decoded.createdAt, decoded.createdAt, decoded.id);
+  }
+
+  const pageWhereSql =
+    pageClauses.length > 0 ? `WHERE ${pageClauses.join(' AND ')}` : '';
+
+  const effectiveLimit =
+    options.limit === null
+      ? null
+      : Math.max(
+          1,
+          Math.min(
+            options.limit ?? DEFAULT_HIGHLIGHTS_PAGE_LIMIT,
+            MAX_HIGHLIGHTS_PAGE_LIMIT,
+          ),
+        );
+
+  const limitSql = effectiveLimit !== null ? 'LIMIT ?' : '';
+  const queryParams =
+    effectiveLimit !== null ? [...pageParams, effectiveLimit + 1] : pageParams;
+
+  const rows = db
+    .prepare(
+      `SELECT h.id, h.article_id, h.quote_text, h.prefix_text, h.suffix_text,
+              h.note, h.body_origin, h.created_at, h.updated_at,
+              a.title AS article_title, a.url AS article_url,
+              a.published_at AS article_published_at,
+              a.feed_id AS feed_id,
+              COALESCE(NULLIF(TRIM(f.title), ''), f.url) AS feed_title
+       FROM article_highlights h
+       JOIN articles a ON a.id = h.article_id
+       JOIN feeds f ON f.id = a.feed_id
+       ${pageWhereSql}
+       ORDER BY h.created_at DESC, h.id DESC
+       ${limitSql}`,
+    )
+    .all(...queryParams) as HighlightWithArticleRow[];
+
+  const hasMore = effectiveLimit !== null && rows.length > effectiveLimit;
+  const pageRows =
+    effectiveLimit !== null ? rows.slice(0, effectiveLimit) : rows;
+
+  const tagMap = getArticleTagsMap(
+    pageRows.map((row) => row.article_id),
+    db,
+  );
+
+  const highlights: HighlightWithArticle[] = pageRows.map((row) => ({
+    ...mapHighlightRow(row),
+    articleTitle: row.article_title,
+    articleUrl: row.article_url,
+    articlePublishedAt: row.article_published_at,
+    feedId: row.feed_id,
+    feedTitle: row.feed_title,
+    articleTags: tagMap.get(row.article_id) ?? [],
+  }));
+
+  const last = highlights.at(-1);
+  const nextCursor =
+    hasMore && last
+      ? encodeHighlightCursor({ createdAt: last.createdAt, id: last.id })
+      : null;
+
+  return {
+    highlights,
+    total,
+    hasMore,
+    nextCursor,
+  };
+}
+
+export function listHighlightFilterOptions(db: Database.Database = getDb()): {
+  feeds: HighlightFeedOption[];
+  tags: UserTagSummary[];
+} {
+  const feedRows = db
+    .prepare(
+      `SELECT f.id AS id,
+              COALESCE(NULLIF(TRIM(f.title), ''), f.url) AS feed_title,
+              COUNT(h.id) AS count
+       FROM article_highlights h
+       JOIN articles a ON a.id = h.article_id
+       JOIN feeds f ON f.id = a.feed_id
+       GROUP BY f.id
+       ORDER BY LOWER(feed_title) ASC, f.id ASC`,
+    )
+    .all() as Array<{ id: string; feed_title: string; count: number }>;
+
+  const tagRows = db
+    .prepare(
+      `SELECT at.normalized_tag AS normalizedTag,
+              (
+                SELECT at2.tag
+                FROM article_tags at2
+                WHERE at2.normalized_tag = at.normalized_tag
+                ORDER BY at2.created_at DESC, at2.article_id ASC
+                LIMIT 1
+              ) AS tag,
+              COUNT(DISTINCT h.id) AS count
+       FROM article_highlights h
+       JOIN article_tags at ON at.article_id = h.article_id
+       GROUP BY at.normalized_tag
+       ORDER BY count DESC, at.normalized_tag ASC`,
+    )
+    .all() as Array<{ tag: string; normalizedTag: string; count: number }>;
+
+  return {
+    feeds: feedRows.map((row) => ({
+      id: row.id,
+      title: row.feed_title,
+      count: Number(row.count),
+    })),
+    tags: tagRows.map((row) => ({
+      tag: row.tag,
+      normalizedTag: row.normalizedTag,
+      count: Number(row.count),
+    })),
+  };
 }

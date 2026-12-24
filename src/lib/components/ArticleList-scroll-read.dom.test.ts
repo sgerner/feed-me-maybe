@@ -50,6 +50,7 @@ const offlineMocks = vi.hoisted(() => ({
       options?: { unreadOnly?: boolean; preserveReadIds?: readonly string[] },
     ) => Promise<Record<string, unknown>[]>
   >(async (_scope, items) => items),
+  reconcileMutedArticlesInCache: vi.fn(async () => undefined),
 }));
 
 const pageState = vi.hoisted(() => ({

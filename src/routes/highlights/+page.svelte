@@ -1,0 +1,588 @@
+<script lang="ts">
+  import { untrack } from 'svelte';
+  import { goto } from '$app/navigation';
+  import { SvelteURLSearchParams } from 'svelte/reactivity';
+  import {
+    normalizeArticleTagKey,
+    normalizeArticleTagLabel,
+    type UserTagSummary,
+  } from '#lib/article-tags.ts';
+  import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import StreamHeader from '#lib/components/StreamHeader.svelte';
+  import { addToast } from '#lib/stores/toast.svelte.ts';
+  import {
+    MAX_HIGHLIGHT_NOTE_LENGTH,
+    type ArticleHighlight,
+    type HighlightFeedOption,
+    type HighlightListResult,
+    type HighlightWithArticle,
+  } from '#lib/utils/article-highlights.ts';
+  import { syncSelectElementValue } from '#lib/utils/reader-tts.ts';
+
+  let {
+    data,
+  }: {
+    data: {
+      highlights: HighlightWithArticle[];
+      total: number;
+      hasMore: boolean;
+      nextCursor: string | null;
+      filters: {
+        q: string;
+        feedId: string;
+        tag: string;
+      };
+      feeds: HighlightFeedOption[];
+      tags: UserTagSummary[];
+    };
+  } = $props();
+
+  let highlights = $state<HighlightWithArticle[]>(
+    untrack(() => [...data.highlights]),
+  );
+  let total = $state(untrack(() => data.total));
+  let hasMore = $state(untrack(() => data.hasMore));
+  let nextCursor = $state<string | null>(untrack(() => data.nextCursor));
+  let keywordInput = $state(untrack(() => data.filters.q));
+  let selectedFeedId = $state(untrack(() => data.filters.feedId));
+  let selectedTag = $state(untrack(() => data.filters.tag));
+  let loadingMore = $state(false);
+  let editingId = $state<string | null>(null);
+  let noteDraft = $state('');
+  let savingId = $state<string | null>(null);
+  let deletingId = $state<string | null>(null);
+
+  $effect(() => {
+    highlights = [...data.highlights];
+    total = data.total;
+    hasMore = data.hasMore;
+    nextCursor = data.nextCursor;
+    keywordInput = data.filters.q;
+    selectedFeedId = data.filters.feedId;
+    selectedTag = data.filters.tag;
+    editingId = null;
+    noteDraft = '';
+  });
+
+  const activeFilters = $derived({
+    q: data.filters.q.trim(),
+    feedId: data.filters.feedId.trim(),
+    tag: normalizeArticleTagLabel(data.filters.tag),
+  });
+
+  const hasActiveFilters = $derived(
+    Boolean(activeFilters.q || activeFilters.feedId || activeFilters.tag),
+  );
+
+  const exportHref = $derived.by(() => {
+    const params = new SvelteURLSearchParams();
+    params.set('format', 'markdown');
+    if (activeFilters.q) params.set('q', activeFilters.q);
+    if (activeFilters.feedId) params.set('feedId', activeFilters.feedId);
+    if (activeFilters.tag) params.set('tag', activeFilters.tag);
+    return `/api/highlights?${params.toString()}`;
+  });
+
+  const subtitleText = $derived.by(() => {
+    if (total === 0) {
+      return hasActiveFilters
+        ? 'No highlights match the current filters.'
+        : 'Passages and notes you highlight while reading will appear here.';
+    }
+    const noun = total === 1 ? 'highlight' : 'highlights';
+    return hasActiveFilters
+      ? `${total} matching ${noun}`
+      : `${total} saved ${noun} across your articles`;
+  });
+
+  function formatHighlightDate(timestamp: number): string {
+    try {
+      return new Intl.DateTimeFormat(undefined, {
+        month: 'short',
+        day: 'numeric',
+        year: 'numeric',
+      }).format(new Date(timestamp));
+    } catch {
+      return new Date(timestamp).toISOString().slice(0, 10);
+    }
+  }
+
+  function navigateWithFilters(next: {
+    q?: string;
+    feedId?: string;
+    tag?: string;
+  }): void {
+    const params = new SvelteURLSearchParams();
+    const q = (next.q ?? keywordInput).trim();
+    const feedId = (next.feedId ?? selectedFeedId).trim();
+    const tag = normalizeArticleTagLabel(next.tag ?? selectedTag);
+    if (q) params.set('q', q);
+    if (feedId) params.set('feedId', feedId);
+    if (tag) params.set('tag', tag);
+    const queryString = params.toString();
+    void goto(queryString ? `/highlights?${queryString}` : '/highlights', {
+      replace: true,
+      reset: false,
+    });
+  }
+
+  function handleFilterSubmit(event: SubmitEvent): void {
+    event.preventDefault();
+    navigateWithFilters({
+      q: keywordInput,
+      feedId: selectedFeedId,
+      tag: selectedTag,
+    });
+  }
+
+  function handleFeedChange(event: Event): void {
+    const target = event.currentTarget as HTMLSelectElement;
+    selectedFeedId = target.value;
+    navigateWithFilters({ feedId: selectedFeedId });
+  }
+
+  function handleTagChange(event: Event): void {
+    const target = event.currentTarget as HTMLSelectElement;
+    selectedTag = target.value;
+    navigateWithFilters({ tag: selectedTag });
+  }
+
+  function clearFilters(): void {
+    keywordInput = '';
+    selectedFeedId = '';
+    selectedTag = '';
+    void goto('/highlights', { replace: true, reset: false });
+  }
+
+  function startEditing(item: HighlightWithArticle): void {
+    editingId = item.id;
+    noteDraft = item.note;
+  }
+
+  function cancelEditing(): void {
+    editingId = null;
+    noteDraft = '';
+  }
+
+  async function saveNote(item: HighlightWithArticle): Promise<void> {
+    if (savingId) return;
+    savingId = item.id;
+    try {
+      const response = await fetchWithCsrf(
+        `/api/articles/${encodeURIComponent(item.articleId)}/highlights/${encodeURIComponent(item.id)}`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ note: noteDraft }),
+          timeoutMs: null,
+        },
+      );
+      const body = (await response.json().catch(() => null)) as {
+        highlight?: ArticleHighlight;
+        error?: string;
+      } | null;
+      if (!response.ok || !body?.highlight) {
+        addToast(body?.error || 'Unable to save note', 'error');
+        return;
+      }
+      const updated = body.highlight;
+      highlights = highlights.map((entry) =>
+        entry.id === updated.id
+          ? { ...entry, note: updated.note, updatedAt: updated.updatedAt }
+          : entry,
+      );
+      editingId = null;
+      noteDraft = '';
+      addToast(updated.note ? 'Note saved' : 'Note cleared', 'success');
+    } catch {
+      addToast('Unable to save note', 'error');
+    } finally {
+      savingId = null;
+    }
+  }
+
+  async function deleteHighlight(item: HighlightWithArticle): Promise<void> {
+    if (deletingId) return;
+    deletingId = item.id;
+    try {
+      const response = await fetchWithCsrf(
+        `/api/articles/${encodeURIComponent(item.articleId)}/highlights/${encodeURIComponent(item.id)}`,
+        {
+          method: 'DELETE',
+          timeoutMs: null,
+        },
+      );
+      const body = (await response.json().catch(() => null)) as {
+        deleted?: boolean;
+        error?: string;
+      } | null;
+      if (!response.ok) {
+        addToast(body?.error || 'Unable to delete highlight', 'error');
+        return;
+      }
+      highlights = highlights.filter((entry) => entry.id !== item.id);
+      total = Math.max(0, total - 1);
+      if (editingId === item.id) {
+        editingId = null;
+        noteDraft = '';
+      }
+      addToast('Highlight deleted', 'success');
+    } catch {
+      addToast('Unable to delete highlight', 'error');
+    } finally {
+      deletingId = null;
+    }
+  }
+
+  async function loadMore(): Promise<void> {
+    if (loadingMore || !hasMore || !nextCursor) return;
+    loadingMore = true;
+    try {
+      const params = new SvelteURLSearchParams();
+      params.set('cursor', nextCursor);
+      if (activeFilters.q) params.set('q', activeFilters.q);
+      if (activeFilters.feedId) params.set('feedId', activeFilters.feedId);
+      if (activeFilters.tag) params.set('tag', activeFilters.tag);
+      const response = await fetch(`/api/highlights?${params.toString()}`);
+      if (!response.ok) {
+        addToast('Unable to load more highlights', 'error');
+        return;
+      }
+      const payload = (await response.json()) as HighlightListResult;
+      const existingIds = new Set(highlights.map((item) => item.id));
+      const appended = payload.highlights.filter(
+        (item) => !existingIds.has(item.id),
+      );
+      highlights = [...highlights, ...appended];
+      total = payload.total;
+      hasMore = payload.hasMore;
+      nextCursor = payload.nextCursor;
+    } catch {
+      addToast('Unable to load more highlights', 'error');
+    } finally {
+      loadingMore = false;
+    }
+  }
+</script>
+
+<svelte:head>
+  <title>Highlights - Feed Me Maybe</title>
+</svelte:head>
+
+<div class="mx-auto max-w-4xl">
+  <StreamHeader eyebrow="Notebook" title="Highlights" subtitle={subtitleText}>
+    {#snippet actions()}
+      {#if total > 0}
+        <a
+          href={exportHref}
+          download="highlights.md"
+          data-export-markdown
+          class="btn preset-filled-primary-500 inline-flex h-9 items-center gap-1.5 rounded-full px-3.5 text-xs font-semibold"
+        >
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            width="14"
+            height="14"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+            <polyline points="7 10 12 15 17 10" />
+            <line x1="12" x2="12" y1="15" y2="3" />
+          </svg>
+          <span>Export Markdown</span>
+        </a>
+      {:else}
+        <span
+          data-export-markdown
+          aria-disabled="true"
+          class="btn preset-tonal inline-flex h-9 items-center gap-1.5 rounded-full px-3.5 text-xs font-semibold opacity-65"
+        >
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            width="14"
+            height="14"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+            <polyline points="7 10 12 15 17 10" />
+            <line x1="12" x2="12" y1="15" y2="3" />
+          </svg>
+          <span>Export Markdown</span>
+        </span>
+      {/if}
+    {/snippet}
+  </StreamHeader>
+
+  <form
+    class="glass-card mb-6 flex flex-col gap-3 rounded-xl p-4 sm:flex-row sm:flex-wrap sm:items-end"
+    onsubmit={handleFilterSubmit}
+    aria-label="Filter highlights"
+  >
+    <div class="min-w-0 flex-1 sm:min-w-52">
+      <label
+        for="highlights-keyword-filter"
+        class="mb-1 block text-xs font-medium text-surface-300"
+      >
+        Keyword
+      </label>
+      <input
+        id="highlights-keyword-filter"
+        type="search"
+        bind:value={keywordInput}
+        placeholder="Search quotes, notes, or titles..."
+        class="input w-full rounded-lg border border-white/10 bg-surface-950/60 px-3 py-2 text-sm text-surface-50 placeholder:text-surface-400"
+      />
+    </div>
+
+    <div class="w-full sm:w-48">
+      <label
+        for="highlights-feed-filter"
+        class="mb-1 block text-xs font-medium text-surface-300"
+      >
+        Feed
+      </label>
+      <select
+        id="highlights-feed-filter"
+        use:syncSelectElementValue={{
+          value: selectedFeedId,
+          count: data.feeds.length,
+        }}
+        onchange={handleFeedChange}
+        class="select w-full rounded-lg border border-white/10 bg-surface-950/60 px-3 py-2 text-sm text-surface-50"
+      >
+        <option value="" selected={selectedFeedId === ''}>All feeds</option>
+        {#each data.feeds as feed (feed.id)}
+          <option value={feed.id} selected={selectedFeedId === feed.id}>
+            {feed.title} ({feed.count})
+          </option>
+        {/each}
+      </select>
+    </div>
+
+    <div class="w-full sm:w-44">
+      <label
+        for="highlights-tag-filter"
+        class="mb-1 block text-xs font-medium text-surface-300"
+      >
+        Tag
+      </label>
+      <select
+        id="highlights-tag-filter"
+        use:syncSelectElementValue={{
+          value: selectedTag,
+          count: data.tags.length,
+        }}
+        onchange={handleTagChange}
+        class="select w-full rounded-lg border border-white/10 bg-surface-950/60 px-3 py-2 text-sm text-surface-50"
+      >
+        <option value="" selected={selectedTag === ''}>All tags</option>
+        {#each data.tags as tagItem (tagItem.normalizedTag)}
+          <option
+            value={tagItem.tag}
+            selected={normalizeArticleTagKey(selectedTag) ===
+              tagItem.normalizedTag}
+          >
+            {tagItem.tag} ({tagItem.count})
+          </option>
+        {/each}
+      </select>
+    </div>
+
+    <div class="flex items-center gap-2">
+      <button
+        type="submit"
+        class="btn preset-filled-primary-500 h-9 rounded-lg px-4 text-xs font-semibold"
+      >
+        Filter
+      </button>
+      {#if hasActiveFilters}
+        <button
+          type="button"
+          onclick={clearFilters}
+          class="btn preset-tonal h-9 rounded-lg px-3 text-xs font-medium"
+        >
+          Clear
+        </button>
+      {/if}
+    </div>
+  </form>
+
+  {#if highlights.length === 0}
+    <section
+      data-highlights-empty
+      class="glass-card rounded-xl px-6 py-12 text-center"
+    >
+      <h2 class="text-base font-semibold text-surface-100">
+        {hasActiveFilters ? 'No matching highlights' : 'No highlights yet'}
+      </h2>
+      <p class="mx-auto mt-2 max-w-md text-sm text-surface-300">
+        {#if hasActiveFilters}
+          Try adjusting your keyword, feed, or tag filters to see more saved
+          highlights.
+        {:else}
+          Select text inside any article to highlight a passage and attach a
+          note. Your highlights will be collected here for review and Markdown
+          export.
+        {/if}
+      </p>
+      {#if hasActiveFilters}
+        <button
+          type="button"
+          onclick={clearFilters}
+          class="btn preset-tonal mt-4 h-9 rounded-full px-4 text-xs font-semibold"
+        >
+          Reset filters
+        </button>
+      {/if}
+    </section>
+  {:else}
+    <ul class="flex flex-col gap-4" data-highlights-list>
+      {#each highlights as item (item.id)}
+        <li class="glass-card rounded-xl p-5" data-highlight-card={item.id}>
+          <blockquote
+            class="border-l-2 border-primary-400/80 pl-4 text-sm leading-relaxed whitespace-pre-wrap text-surface-50"
+            data-highlight-quote
+          >
+            {item.quoteText}
+          </blockquote>
+
+          {#if editingId === item.id}
+            <div class="mt-4 flex flex-col gap-2.5" data-highlight-editor>
+              <label class="sr-only" for={`note-editor-${item.id}`}>
+                Highlight note
+              </label>
+              <textarea
+                id={`note-editor-${item.id}`}
+                data-highlight-note-input
+                bind:value={noteDraft}
+                maxlength={MAX_HIGHLIGHT_NOTE_LENGTH}
+                rows="3"
+                placeholder="Add a note (optional)..."
+                class="textarea w-full rounded-lg border border-white/15 bg-surface-950/70 px-3 py-2 text-sm text-surface-50 placeholder:text-surface-400"
+              ></textarea>
+              <div class="flex items-center gap-2">
+                <button
+                  type="button"
+                  data-save-note
+                  disabled={savingId === item.id}
+                  onclick={() => void saveNote(item)}
+                  class="btn preset-filled-primary-500 h-8 rounded-lg px-3 text-xs font-semibold"
+                >
+                  {savingId === item.id ? 'Saving…' : 'Save note'}
+                </button>
+                <button
+                  type="button"
+                  data-cancel-note
+                  disabled={savingId === item.id}
+                  onclick={cancelEditing}
+                  class="btn preset-tonal h-8 rounded-lg px-3 text-xs font-medium"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          {:else if item.note}
+            <p
+              class="mt-3 rounded-lg bg-white/5 px-3.5 py-2.5 text-sm whitespace-pre-wrap text-surface-200"
+              data-highlight-note
+            >
+              {item.note}
+            </p>
+          {/if}
+
+          <div
+            class="mt-4 flex flex-col gap-3 border-t border-white/10 pt-3 sm:flex-row sm:items-center sm:justify-between"
+          >
+            <div class="min-w-0 flex-1">
+              <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+                <a
+                  href={`/articles/${encodeURIComponent(item.articleId)}`}
+                  data-highlight-article-link
+                  class="font-semibold text-primary-300 hover:underline"
+                >
+                  {item.articleTitle || 'Untitled'}
+                </a>
+                <span class="text-surface-500" aria-hidden="true">·</span>
+                <span class="text-surface-300" data-highlight-feed>
+                  {item.feedTitle}
+                </span>
+                <span class="text-surface-500" aria-hidden="true">·</span>
+                <time
+                  datetime={new Date(item.createdAt).toISOString()}
+                  class="text-surface-400"
+                >
+                  {formatHighlightDate(item.createdAt)}
+                </time>
+              </div>
+
+              {#if item.articleTags.length > 0}
+                <div class="mt-2 flex flex-wrap gap-1.5">
+                  {#each item.articleTags as articleTag (articleTag)}
+                    <button
+                      type="button"
+                      onclick={() => {
+                        selectedTag = articleTag;
+                        navigateWithFilters({ tag: articleTag });
+                      }}
+                      class="rounded-full border border-white/10 bg-white/5 px-2 py-0.5 text-[11px] font-medium text-surface-200 transition hover:border-primary-400/50 hover:text-primary-200"
+                    >
+                      #{articleTag}
+                    </button>
+                  {/each}
+                </div>
+              {/if}
+            </div>
+
+            <div class="flex shrink-0 items-center gap-2">
+              {#if editingId !== item.id}
+                <button
+                  type="button"
+                  data-edit-note
+                  onclick={() => startEditing(item)}
+                  class="btn preset-tonal h-8 rounded-lg px-3 text-xs font-medium"
+                >
+                  {item.note ? 'Edit note' : 'Add note'}
+                </button>
+              {/if}
+              <button
+                type="button"
+                data-delete-highlight
+                disabled={deletingId === item.id}
+                onclick={() => void deleteHighlight(item)}
+                class="btn preset-tonal h-8 rounded-lg px-3 text-xs font-medium text-error-300 hover:bg-error-500/15"
+              >
+                {deletingId === item.id ? 'Deleting…' : 'Delete'}
+              </button>
+            </div>
+          </div>
+        </li>
+      {/each}
+    </ul>
+
+    {#if hasMore && nextCursor}
+      <div class="mt-6 flex justify-center">
+        <button
+          type="button"
+          data-load-more-highlights
+          disabled={loadingMore}
+          onclick={() => void loadMore()}
+          class="btn preset-tonal h-10 rounded-full px-5 text-xs font-semibold"
+        >
+          {loadingMore ? 'Loading…' : 'Load more highlights'}
+        </button>
+      </div>
+    {/if}
+  {/if}
+</div>

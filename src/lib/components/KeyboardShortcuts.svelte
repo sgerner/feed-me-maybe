@@ -154,6 +154,10 @@
         : []),
       { key: 'h', description: 'Hide or restore this article' },
       { key: 's', description: 'Toggle saved for this article' },
+      {
+        key: 'Shift + S',
+        description: 'Send this article to external service',
+      },
       { key: 'm', description: 'Toggle read / unread for this article' },
       { key: 'l', description: 'Like this article' },
       { key: 'x', description: 'Dislike and hide this article' },

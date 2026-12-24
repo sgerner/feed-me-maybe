@@ -229,6 +229,80 @@ describe('offline article visibility', () => {
     ).toBe(true);
   });
 
+  it('excludes actively snoozed feeds from unscoped views while keeping expired snoozes, scoped views, and history/hidden/rejected visible', () => {
+    const now = 1_700_000_000_000;
+    const activeSnoozed = {
+      feed_id: 'feed-snoozed',
+      feed_enabled: true,
+      feed_category: 'Engineering',
+      feed_snoozed_until: now + 60_000,
+      hidden: false,
+      thumbs_down: false,
+      read: false,
+      saved: false,
+    };
+    const expiredSnoozed = {
+      ...activeSnoozed,
+      feed_snoozed_until: now - 1,
+    };
+    const boundarySnoozed = {
+      ...activeSnoozed,
+      feed_snoozed_until: now,
+    };
+    const legacyArticle = {
+      feed_id: 'feed-legacy',
+      feed_enabled: true,
+      feed_category: 'Engineering',
+      hidden: false,
+      thumbs_down: false,
+      read: false,
+      saved: false,
+    };
+
+    // Unscoped views exclude active snooze, include expired/boundary/legacy
+    expect(matchesOfflineVisibility(activeSnoozed, { now })).toBe(false);
+    expect(
+      matchesOfflineVisibility(activeSnoozed, { filter: 'searchable', now }),
+    ).toBe(false);
+    expect(matchesOfflineVisibility(expiredSnoozed, { now })).toBe(true);
+    expect(matchesOfflineVisibility(boundarySnoozed, { now })).toBe(true);
+    expect(matchesOfflineVisibility(legacyArticle, { now })).toBe(true);
+
+    // Feed-scoped and category-scoped views remain visible while snoozed
+    expect(
+      matchesOfflineVisibility(activeSnoozed, {
+        feedId: 'feed-snoozed',
+        now,
+      }),
+    ).toBe(true);
+    expect(
+      matchesOfflineVisibility(activeSnoozed, {
+        category: 'Engineering',
+        now,
+      }),
+    ).toBe(true);
+
+    // Hidden, rejected, and history views remain visible while snoozed
+    expect(
+      matchesOfflineVisibility(
+        { ...activeSnoozed, hidden: true },
+        { filter: 'hidden', now },
+      ),
+    ).toBe(true);
+    expect(
+      matchesOfflineVisibility(
+        { ...activeSnoozed, thumbs_down: true },
+        { filter: 'rejected', now },
+      ),
+    ).toBe(true);
+    expect(
+      matchesOfflineVisibility(
+        { ...activeSnoozed, read: true },
+        { filter: 'history', now },
+      ),
+    ).toBe(true);
+  });
+
   it('restores hidden and rejected cached articles and coalesces rejection intent', () => {
     const restored = applyMutationToArticle(
       {

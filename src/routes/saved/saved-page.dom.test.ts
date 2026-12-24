@@ -145,6 +145,7 @@ import {
   clearOnlineSaves,
   enqueueOfflineMutation,
   getCachedArticles,
+  OFFLINE_ARTICLES_CHANGED_EVENT,
   OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
   SAVED_FEED_TOKEN_CALLOUT_DISMISSED_STORAGE_KEY,
 } from '#lib/offline/index.ts';
@@ -1268,5 +1269,170 @@ describe('/saved +page.svelte feed token notice focus handoff', () => {
     } finally {
       unsubscribe();
     }
+  });
+
+  it('persists tag edits on /saved to IndexedDB and liveServerSnapshot so OFFLINE_ARTICLES_CHANGED_EVENT does not revert them', async () => {
+    await activateOfflineUser('reader');
+    const savedArticle = makeSavedArticle('saved-tag-sync-1', {
+      title: 'Tagged Saved Story',
+      user_tags: ['initial'],
+      saved_at: 1_727_000_200_000,
+    });
+    await cacheArticles('reader', [savedArticle]);
+
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async (input) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url.startsWith('/api/tags')) {
+          return new Response(
+            JSON.stringify({
+              tags: [
+                { tag: 'initial', normalizedTag: 'initial', count: 1 },
+                {
+                  tag: 'offline-ready',
+                  normalizedTag: 'offline-ready',
+                  count: 1,
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(JSON.stringify({}), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      });
+
+    try {
+      mounted = mount(SavedPage, {
+        target: mainEl,
+        props: {
+          data: {
+            articles: [savedArticle],
+            page: 1,
+            totalPages: 1,
+            totalArticles: 1,
+            initialHasMore: false,
+            nextCursor: null,
+            snapshotAt: 1_727_000_200_000,
+            snapshotRevision: 1,
+            serverStateAt: 1_727_000_200_000,
+            offlineFallback: false,
+            savedTags: [{ tag: 'initial', normalizedTag: 'initial', count: 1 }],
+            allTags: [{ tag: 'initial', normalizedTag: 'initial', count: 1 }],
+          },
+        },
+      });
+      flushSync();
+      await flushMicrotasks(8);
+
+      const addTrigger = env.container.querySelector<HTMLButtonElement>(
+        '[data-article-tag-add-trigger]',
+      );
+      expect(addTrigger).toBeTruthy();
+      addTrigger!.click();
+      flushSync();
+      await tick();
+
+      const tagInput = env.container.querySelector<HTMLInputElement>(
+        '[data-article-tag-input]',
+      );
+      expect(tagInput).toBeTruthy();
+      tagInput!.value = 'offline-ready';
+      tagInput!.dispatchEvent(new env.window.Event('input', { bubbles: true }));
+      flushSync();
+
+      csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+        new Response(JSON.stringify({ tags: ['initial', 'offline-ready'] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+
+      const submitBtn = env.container.querySelector<HTMLButtonElement>(
+        '[data-article-tag-submit]',
+      );
+      expect(submitBtn).toBeTruthy();
+      submitBtn!.click();
+      flushSync();
+
+      await vi.waitFor(async () => {
+        const cached = await getCachedArticles('reader', { savedOnly: true });
+        expect(
+          cached.find((item) => item.id === 'saved-tag-sync-1')?.user_tags,
+        ).toEqual(['initial', 'offline-ready']);
+      });
+
+      // Trigger offline reconciliation — edited tags must remain intact.
+      env.window.dispatchEvent(
+        new env.window.CustomEvent(OFFLINE_ARTICLES_CHANGED_EVENT),
+      );
+      await flushMicrotasks(10);
+      flushSync();
+
+      expect(
+        env.container.querySelector('[data-article-tag-pill="offline-ready"]'),
+      ).toBeTruthy();
+      const cachedAfterReconcile = await getCachedArticles('reader', {
+        savedOnly: true,
+      });
+      expect(
+        cachedAfterReconcile.find((item) => item.id === 'saved-tag-sync-1')
+          ?.user_tags,
+      ).toEqual(['initial', 'offline-ready']);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('filters cached saved articles by user_tags on offline /saved?tag=<tag>', async () => {
+    await activateOfflineUser('reader');
+    await cacheArticles('reader', [
+      makeSavedArticle('saved-rust-1', {
+        title: 'Rust Systems Guide',
+        user_tags: ['Rust', 'systems'],
+        saved_at: 1_727_000_300_000,
+      }),
+      makeSavedArticle('saved-other-1', {
+        title: 'Cooking Notes',
+        user_tags: ['recipes'],
+        saved_at: 1_727_000_290_000,
+      }),
+    ]);
+
+    pageState.page.url = new URL('http://localhost/saved?tag=rust');
+    Object.defineProperty(globalThis.navigator, 'onLine', {
+      configurable: true,
+      value: false,
+    });
+
+    mounted = mount(SavedPage, {
+      target: mainEl,
+      props: {
+        data: {
+          articles: [],
+          page: 1,
+          totalPages: 1,
+          totalArticles: 0,
+          initialHasMore: false,
+          nextCursor: null,
+          snapshotAt: 0,
+          offlineFallback: true,
+          tag: 'rust',
+        },
+      },
+    });
+    flushSync();
+
+    await vi.waitFor(() => {
+      flushSync();
+      expect(env.container.textContent).toContain('Rust Systems Guide');
+    });
+    expect(env.container.textContent).not.toContain('Cooking Notes');
+    expect(env.container.textContent).not.toContain(
+      'No saved articles tagged #rust',
+    );
   });
 });
