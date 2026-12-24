@@ -3868,4 +3868,101 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     });
     expect(patchCalls[1]).toEqual({ snoozed_until: null });
   });
+
+  it('reconciles offline cache on snooze/unsnooze and restores keyboard focus when Unsnooze now unmounts', async () => {
+    const snoozedUntilResponse = Date.now() + 7 * 24 * 60 * 60 * 1000;
+    mocks.fetchWithCsrf.mockImplementation(
+      async (url: string, init?: RequestInit) => {
+        if (url === '/api/feeds/feed-1' && init?.method === 'PATCH') {
+          const body = JSON.parse(String(init.body ?? '{}')) as Record<
+            string,
+            unknown
+          >;
+          const nextSnoozedUntil =
+            typeof body.snoozed_until === 'number'
+              ? snoozedUntilResponse
+              : null;
+          return new Response(
+            JSON.stringify({
+              feed: {
+                id: 'feed-1',
+                title: 'Alpha Feed',
+                url: 'https://alpha.example.com/rss.xml',
+                category: 'Engineering',
+                enabled: 1,
+                hide_globally: 0,
+                snoozed_until: nextSnoozedUntil,
+                error_count: 0,
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response('{}', { status: 200 });
+      },
+    );
+
+    const target = mountFeedDetail({
+      feed: {
+        id: 'feed-1',
+        title: 'Alpha Feed',
+        url: 'https://alpha.example.com/rss.xml',
+        category: 'Engineering',
+        enabled: 1,
+        hide_globally: 0,
+        snoozed_until: null,
+        error_count: 0,
+      },
+    });
+
+    const settingsBtn = findButtonByText(target, 'Settings');
+    settingsBtn.click();
+    await flushUi();
+
+    const oneDayBtn = target.querySelector(
+      'button[aria-label="Snooze feed for 1 day"]',
+    ) as HTMLButtonElement | null;
+    const oneWeekBtn = target.querySelector(
+      'button[aria-label="Snooze feed for 1 week"]',
+    ) as HTMLButtonElement | null;
+    expect(oneDayBtn).not.toBeNull();
+    expect(oneWeekBtn).not.toBeNull();
+
+    oneWeekBtn!.focus();
+    oneWeekBtn!.click();
+    await vi.waitFor(() => {
+      svelteClient.flushSync();
+      expect(mocks.syncOfflineFeedAction).toHaveBeenCalledTimes(1);
+    });
+    expect(mocks.syncOfflineFeedAction).toHaveBeenLastCalledWith(
+      'reader',
+      ['feed-1'],
+      {
+        type: 'update',
+        enabled: true,
+        snoozedUntil: snoozedUntilResponse,
+      },
+      { unsnoozed: false },
+    );
+
+    const unsnoozeBtn = findButtonByText(target, 'Unsnooze now');
+    unsnoozeBtn.focus();
+    expect(document.activeElement).toBe(unsnoozeBtn);
+    unsnoozeBtn.click();
+    await vi.waitFor(() => {
+      svelteClient.flushSync();
+      expect(mocks.syncOfflineFeedAction).toHaveBeenCalledTimes(2);
+      expect(document.activeElement).toBe(oneDayBtn);
+    });
+    expect(mocks.syncOfflineFeedAction).toHaveBeenLastCalledWith(
+      'reader',
+      ['feed-1'],
+      {
+        type: 'update',
+        enabled: true,
+        snoozedUntil: null,
+      },
+      { unsnoozed: true },
+    );
+  });
 });

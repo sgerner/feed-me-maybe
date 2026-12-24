@@ -4568,7 +4568,13 @@
     if (article.cleared_at != null && !article.saved) return false;
     if (article.feed_enabled === false || article.feed_enabled === 0)
       return false;
-    if (allowHiddenGlobally !== true && article.feed_hide_globally)
+    if (
+      allowHiddenGlobally !== true &&
+      (article.feed_hide_globally ||
+        (typeof article.feed_snoozed_until === 'number' &&
+          Number.isFinite(article.feed_snoozed_until) &&
+          article.feed_snoozed_until > Date.now()))
+    )
       return false;
     return !article.hidden && !article.thumbs_down && !article.rejected;
   }

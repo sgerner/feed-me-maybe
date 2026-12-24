@@ -9475,6 +9475,261 @@ describe('offline article cache', () => {
     }
   });
 
+  it('normalizes feed_snoozed_until, excludes actively snoozed unread items from storage summary, reconciles feed/digest caches, and refreshes on unsnooze', async () => {
+    vi.stubGlobal('navigator', { onLine: true });
+    try {
+      await activateOfflineUser('reader');
+      const futureSnooze = Date.now() + 24 * 60 * 60 * 1000;
+      const pastSnooze = Date.now() - 60_000;
+      await cacheArticles('reader', [
+        {
+          id: 'snz-unread',
+          feed_id: 'feed-snz',
+          feed_category: 'Systems',
+          feed_enabled: 1,
+          feed_hide_globally: 0,
+          feed_snoozed_until: Number.NaN,
+          url: 'https://snz.example/unread',
+          title: 'Snooze Unread',
+          read: false,
+          saved: false,
+        },
+        {
+          id: 'snz-saved-unread',
+          feed_id: 'feed-snz',
+          feed_category: 'Systems',
+          feed_enabled: 1,
+          feed_hide_globally: 0,
+          feed_snoozed_until: null,
+          url: 'https://snz.example/saved',
+          title: 'Snooze Saved Unread',
+          read: false,
+          saved: true,
+        },
+        {
+          id: 'snz-history',
+          feed_id: 'feed-snz',
+          feed_category: 'Systems',
+          feed_enabled: 1,
+          feed_hide_globally: 0,
+          feed_snoozed_until: null,
+          url: 'https://snz.example/history',
+          title: 'Snooze History',
+          read: true,
+          read_at: 10_000,
+          saved: false,
+        },
+        {
+          id: 'snz-recovery',
+          feed_id: 'feed-snz',
+          feed_category: 'Systems',
+          feed_enabled: 1,
+          feed_hide_globally: 0,
+          feed_snoozed_until: null,
+          url: 'https://snz.example/recovery',
+          title: 'Snooze Recovery',
+          read: false,
+          hidden: true,
+          hide_reason: 'manual_hide',
+          saved: false,
+        },
+        {
+          id: 'expired-snooze-unread',
+          feed_id: 'feed-expired',
+          feed_category: 'Systems',
+          feed_enabled: 1,
+          feed_hide_globally: 0,
+          feed_snoozed_until: pastSnooze,
+          url: 'https://exp.example/unread',
+          title: 'Expired Snooze Unread',
+          read: false,
+          saved: false,
+        },
+      ]);
+
+      // Non-finite feed_snoozed_until normalizes to null; finite timestamp is preserved.
+      expect(
+        (await getCachedArticleById('reader', 'snz-unread'))
+          ?.feed_snoozed_until,
+      ).toBeNull();
+      expect(
+        (await getCachedArticleById('reader', 'expired-snooze-unread'))
+          ?.feed_snoozed_until,
+      ).toBe(pastSnooze);
+
+      await cacheDigest('reader', {
+        id: 'briefing-7',
+        generatedAt: 10_000,
+        payload: {
+          days: 7,
+          allArticles: [
+            {
+              id: 'snz-unread',
+              feed_id: 'feed-snz',
+              read: false,
+              saved: false,
+            },
+            {
+              id: 'expired-snooze-unread',
+              feed_id: 'feed-expired',
+              read: false,
+              saved: false,
+            },
+          ],
+          activeFeeds: [
+            { feedId: 'feed-snz', title: 'Snooze Feed', count: 1 },
+            { feedId: 'feed-expired', title: 'Expired Feed', count: 1 },
+          ],
+        },
+      });
+      await cacheDigest('reader', {
+        id: 'briefing-cat-Systems-7',
+        generatedAt: 10_000,
+        payload: {
+          days: 7,
+          category: 'Systems',
+          allArticles: [
+            {
+              id: 'snz-unread',
+              feed_id: 'feed-snz',
+              read: false,
+              saved: false,
+            },
+            {
+              id: 'expired-snooze-unread',
+              feed_id: 'feed-expired',
+              read: false,
+              saved: false,
+            },
+          ],
+        },
+      });
+
+      const beforeSummary = await getOfflineStorageSummary('reader');
+      expect(beforeSummary.unreadArticleCount).toBe(3);
+      expect(beforeSummary.savedArticleCount).toBe(1);
+
+      // Actively snoozing evicts non-protected unread articles, retains saved/history/recovery
+      // with updated feed_snoozed_until, excludes them from unreadArticleCount, and prunes
+      // the feed from unscoped digests while keeping category-scoped digests.
+      await reconcileCachedFeed('reader', 'feed-snz', {
+        type: 'update',
+        enabled: true,
+        snoozedUntil: futureSnooze,
+      });
+
+      expect(await getCachedArticleById('reader', 'snz-unread')).toBeNull();
+      const retainedSaved = await getCachedArticleById(
+        'reader',
+        'snz-saved-unread',
+      );
+      const retainedHistory = await getCachedArticleById(
+        'reader',
+        'snz-history',
+      );
+      const retainedRecovery = await getCachedArticleById(
+        'reader',
+        'snz-recovery',
+      );
+      expect(retainedSaved?.feed_snoozed_until).toBe(futureSnooze);
+      expect(retainedHistory?.feed_snoozed_until).toBe(futureSnooze);
+      expect(retainedRecovery?.feed_snoozed_until).toBe(futureSnooze);
+
+      const afterSnoozeSummary = await getOfflineStorageSummary('reader');
+      expect(afterSnoozeSummary.unreadArticleCount).toBe(1);
+      expect(afterSnoozeSummary.savedArticleCount).toBe(1);
+
+      const digests = await getCachedDigests('reader');
+      const unscopedDigest = digests.find((d) => d.id === 'briefing-7');
+      const unscopedArticles = (
+        unscopedDigest?.payload as { allArticles: Array<{ id: string }> }
+      ).allArticles;
+      expect(unscopedArticles.map((a) => a.id)).toEqual([
+        'expired-snooze-unread',
+      ]);
+
+      const categoryDigest = digests.find(
+        (d) => d.id === 'briefing-cat-Systems-7',
+      );
+      const categoryArticles = (
+        categoryDigest?.payload as { allArticles: Array<{ id: string }> }
+      ).allArticles;
+      expect(categoryArticles.map((a) => a.id)).toEqual([
+        'snz-unread',
+        'expired-snooze-unread',
+      ]);
+
+      // Unsnoozing a disabled feed does NOT trigger online body refresh.
+      const fetchImpl = vi.fn(async () =>
+        Response.json({
+          articles: [
+            {
+              id: 'snz-refreshed',
+              feed_id: 'feed-snz',
+              feed_category: 'Systems',
+              feed_enabled: 1,
+              feed_hide_globally: 0,
+              feed_snoozed_until: null,
+              url: 'https://snz.example/refreshed',
+              title: 'Snooze Refreshed',
+              content: '<p>Refreshed body</p>',
+              read: false,
+            },
+          ],
+          savedArticles: [
+            {
+              id: 'snz-saved-unread',
+              feed_id: 'feed-snz',
+              feed_category: 'Systems',
+              feed_enabled: 1,
+              feed_hide_globally: 0,
+              feed_snoozed_until: null,
+              url: 'https://snz.example/saved',
+              title: 'Snooze Saved Unread',
+              content: '<p>Saved body</p>',
+              read: false,
+              saved: true,
+            },
+          ],
+        }),
+      );
+      await syncOfflineFeedAction(
+        'reader',
+        ['feed-snz'],
+        { type: 'update', enabled: false, snoozedUntil: null },
+        { unsnoozed: true, fetchImpl },
+      );
+      expect(fetchImpl).not.toHaveBeenCalled();
+
+      // Re-snooze then unsnooze on an enabled feed triggers online body refresh.
+      await reconcileCachedFeed('reader', 'feed-snz', {
+        type: 'update',
+        enabled: true,
+        snoozedUntil: futureSnooze,
+      });
+      await syncOfflineFeedAction(
+        'reader',
+        ['feed-snz'],
+        { type: 'update', enabled: true, snoozedUntil: null },
+        { fetchImpl },
+      );
+      await vi.waitFor(async () => {
+        expect(fetchImpl).toHaveBeenCalledWith(
+          '/api/offline/articles',
+          expect.anything(),
+        );
+        const refreshed = await getCachedArticleById('reader', 'snz-refreshed');
+        expect(refreshed?.feed_snoozed_until).toBeNull();
+      });
+      expect(
+        (await getCachedArticleById('reader', 'snz-saved-unread'))
+          ?.feed_snoozed_until,
+      ).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('preserves preserveReadIds in getCachedArticles when unreadOnly is true while still filtering non-allowlisted read, hidden, and unsaved articles', async () => {
     await activateOfflineUser('reader');
     await cacheArticles('reader', [

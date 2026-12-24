@@ -783,6 +783,7 @@ export const POST: RequestHandler = async ({ locals, request }) => {
               f.open_mode AS feed_open_mode,
               f.enabled AS feed_enabled,
               f.hide_globally AS feed_hide_globally,
+              f.snoozed_until AS feed_snoozed_until,
               (
                 SELECT CASE
                   WHEN j.status IN ('queued', 'processing') THEN 'pending'

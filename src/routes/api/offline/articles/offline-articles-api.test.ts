@@ -4308,4 +4308,60 @@ describe('/api/offline/articles', () => {
         ?.feed_hide_globally,
     ).toBe(1);
   });
+
+  it('projects feed_snoozed_until on POST /api/offline/articles targeted hydration', async () => {
+    const { POST } = await import('./+server');
+    const db = testDb.db;
+    const now = Date.now();
+    const snoozedUntil = now + 24 * 60 * 60 * 1000;
+
+    const snoozedFeedId = insertTestFeed(db, {
+      id: 'feed-post-snoozed',
+      title: 'Snoozed Feed',
+      enabled: true,
+    });
+    db.prepare('UPDATE feeds SET snoozed_until = ? WHERE id = ?').run(
+      snoozedUntil,
+      snoozedFeedId,
+    );
+    const activeFeedId = insertTestFeed(db, {
+      id: 'feed-post-active',
+      title: 'Active Feed',
+      enabled: true,
+    });
+
+    insertTestArticle(db, {
+      id: 'art-post-snoozed',
+      feedId: snoozedFeedId,
+      title: 'Snoozed Story',
+      url: 'https://example.com/post-snoozed',
+    });
+    insertTestArticle(db, {
+      id: 'art-post-active',
+      feedId: activeFeedId,
+      title: 'Active Story',
+      url: 'https://example.com/post-active',
+    });
+
+    const postRes = await POST({
+      locals: { sessionId: 'sess-post-snooze' },
+      request: new Request('http://localhost/api/offline/articles', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ids: ['art-post-snoozed', 'art-post-active'],
+        }),
+      }),
+    } as never);
+    expect(postRes.status).toBe(200);
+    const postBody = (await postRes.json()) as { articles: OfflineArticle[] };
+    expect(
+      postBody.articles.find((a) => a.id === 'art-post-snoozed')
+        ?.feed_snoozed_until,
+    ).toBe(snoozedUntil);
+    expect(
+      postBody.articles.find((a) => a.id === 'art-post-active')
+        ?.feed_snoozed_until,
+    ).toBeNull();
+  });
 });

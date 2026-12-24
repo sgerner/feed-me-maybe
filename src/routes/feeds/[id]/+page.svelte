@@ -437,6 +437,7 @@
   let enabled = $state(initialBaseline.enabled);
   let hideGlobally = $state(initialBaseline.hideGlobally);
   let snoozeBusy = $state(false);
+  let snoozeActionsEl: HTMLDivElement | null = $state(null);
   const snoozedUntil = $derived(
     typeof feed.snoozed_until === 'number' &&
       Number.isFinite(feed.snoozed_until)
@@ -2458,7 +2459,11 @@
     }, 2000);
   }
 
-  async function updateFeedSnooze(durationMs: number | null, label?: string) {
+  async function updateFeedSnooze(
+    durationMs: number | null,
+    label?: string,
+    triggerEl?: HTMLElement | null,
+  ) {
     if (snoozeBusy || saving) return;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       addToast(
@@ -2470,8 +2475,9 @@
       return;
     }
 
-    const nextSnoozedUntil =
-      durationMs === null ? null : Date.now() + durationMs;
+    const focusGuard = createFocusGuard(triggerEl ?? null);
+    const isUnsnooze = durationMs === null;
+    const nextSnoozedUntil = isUnsnooze ? null : Date.now() + durationMs;
     snoozeBusy = true;
     saveError = '';
     saveErrorField = null;
@@ -2495,25 +2501,37 @@
       if (!response.ok) {
         throw new Error(
           data?.error ||
-            (durationMs === null
-              ? 'Failed to unsnooze feed'
-              : 'Failed to snooze feed'),
+            (isUnsnooze ? 'Failed to unsnooze feed' : 'Failed to snooze feed'),
         );
       }
 
       clearSessionExpired();
+      const persistedSnoozedUntil =
+        data?.feed && 'snoozed_until' in data.feed
+          ? (data.feed.snoozed_until ?? null)
+          : nextSnoozedUntil;
+      const persistedEnabled = Boolean(
+        data?.feed && 'enabled' in data.feed ? data.feed.enabled : feed.enabled,
+      );
       if (!unmounted) {
         feed = {
           ...feed,
           ...(data?.feed ?? {}),
-          snoozed_until:
-            data?.feed && 'snoozed_until' in data.feed
-              ? (data.feed.snoozed_until ?? null)
-              : nextSnoozedUntil,
+          snoozed_until: persistedSnoozedUntil,
         };
       }
+      await syncOfflineFeedAction(
+        offlineScope,
+        [pageData.feedId],
+        {
+          type: 'update',
+          enabled: persistedEnabled,
+          snoozedUntil: persistedSnoozedUntil,
+        },
+        { unsnoozed: isUnsnooze },
+      ).catch(() => undefined);
       addToast(
-        durationMs === null
+        isUnsnooze
           ? 'Feed unsnoozed'
           : `Snoozed feed for ${label ?? 'selected duration'}`,
         'success',
@@ -2523,7 +2541,7 @@
         addToast(
           error instanceof Error
             ? error.message
-            : durationMs === null
+            : isUnsnooze
               ? 'Failed to unsnooze feed'
               : 'Failed to snooze feed',
           'error',
@@ -2533,6 +2551,25 @@
     } finally {
       if (!unmounted) {
         snoozeBusy = false;
+      }
+    }
+
+    if (!unmounted && focusGuard.shouldRestore()) {
+      try {
+        await tick();
+        const firstSnoozePresetButton = () =>
+          snoozeActionsEl?.querySelector<HTMLButtonElement>('button') ?? null;
+        const feedHeading = () =>
+          typeof document !== 'undefined'
+            ? (document.querySelector<HTMLElement>('h1') ?? null)
+            : null;
+        focusGuard.restore(
+          isUnsnooze
+            ? [firstSnoozePresetButton, feedHeading]
+            : [() => triggerEl ?? null, firstSnoozePresetButton, feedHeading],
+        );
+      } catch {
+        // Ignore focus restoration errors.
       }
     }
 
@@ -4276,7 +4313,10 @@
             totals, and digests. It automatically resumes when the snooze
             expires.
           </p>
-          <div class="flex flex-wrap items-center gap-2 pt-1">
+          <div
+            bind:this={snoozeActionsEl}
+            class="flex flex-wrap items-center gap-2 pt-1"
+          >
             {#each FEED_SNOOZE_PRESETS as preset (preset.id)}
               <button
                 type="button"
@@ -4288,7 +4328,11 @@
                   if (guardAriaDisabledClick(event, snoozeBusy || saving)) {
                     return;
                   }
-                  void updateFeedSnooze(preset.durationMs, preset.label);
+                  void updateFeedSnooze(
+                    preset.durationMs,
+                    preset.label,
+                    event.currentTarget,
+                  );
                 }}
                 onkeydown={(event) =>
                   guardAriaDisabledKeydown(event, snoozeBusy || saving)}
@@ -4306,7 +4350,7 @@
                   if (guardAriaDisabledClick(event, snoozeBusy || saving)) {
                     return;
                   }
-                  void updateFeedSnooze(null);
+                  void updateFeedSnooze(null, undefined, event.currentTarget);
                 }}
                 onkeydown={(event) =>
                   guardAriaDisabledKeydown(event, snoozeBusy || saving)}

@@ -143,6 +143,11 @@ export function buildOfflineArticlePayload(
     feed_category: cached.feed_category ?? null,
     feed_enabled: cached.feed_enabled ?? true,
     feed_hide_globally: Boolean(cached.feed_hide_globally),
+    feed_snoozed_until:
+      typeof cached.feed_snoozed_until === 'number' &&
+      Number.isFinite(cached.feed_snoozed_until)
+        ? cached.feed_snoozed_until
+        : null,
     feed_open_mode: cached.feed_open_mode ?? 'app',
     read: Boolean(cached.read),
     read_at: cached.read_at ?? null,

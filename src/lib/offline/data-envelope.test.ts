@@ -111,6 +111,27 @@ describe('offline data-envelope synthesis', () => {
     expect(rejected.rejected).toBe(true);
   });
 
+  it('propagates finite feed_snoozed_until on offline article payloads and defaults missing values to null', () => {
+    const snoozeUntil = 1_750_000_000_000;
+    const snoozed = buildOfflineArticlePayload(
+      makeCachedArticle({ feed_snoozed_until: snoozeUntil }),
+    );
+    expect(snoozed.feed_snoozed_until).toBe(snoozeUntil);
+
+    const unsnoozed = buildOfflineArticlePayload(
+      makeCachedArticle({ feed_snoozed_until: null }),
+    );
+    expect(unsnoozed.feed_snoozed_until).toBeNull();
+
+    const legacy = buildOfflineArticlePayload(makeCachedArticle());
+    expect(legacy.feed_snoozed_until).toBeNull();
+
+    const nonFinite = buildOfflineArticlePayload(
+      makeCachedArticle({ feed_snoozed_until: Number.NaN }),
+    );
+    expect(nonFinite.feed_snoozed_until).toBeNull();
+  });
+
   it('propagates all five enclosure_* fields through offline article payloads and envelopes', () => {
     const withEnclosure = buildOfflineArticlePayload(
       makeCachedArticle({
