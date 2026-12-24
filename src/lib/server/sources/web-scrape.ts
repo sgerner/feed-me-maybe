@@ -424,6 +424,7 @@ export async function fetchWebScrapeSource(
           allowedContentTypes: ['text/html', 'application/xhtml+xml'],
         },
       );
+    const subscriptionUrl = permanentRedirect ? finalUrl : pageUrl;
 
     if (response.status === 304) {
       await response.body?.cancel();
@@ -440,7 +441,7 @@ export async function fetchWebScrapeSource(
         items: [],
         notModified: true,
         httpStatus: 304,
-        subscriptionUrl: finalUrl,
+        subscriptionUrl,
         ...(permanentRedirect ? { permanentRedirect: true } : {}),
         ...(permanentRedirectUrl ? { permanentRedirectUrl } : {}),
         ...(preservedEtag ? { etag: preservedEtag } : {}),
@@ -494,7 +495,7 @@ export async function fetchWebScrapeSource(
 
     return {
       success: true,
-      subscriptionUrl: finalUrl,
+      subscriptionUrl,
       ...(permanentRedirect ? { permanentRedirect: true } : {}),
       ...(permanentRedirectUrl ? { permanentRedirectUrl } : {}),
       title: extracted.pageTitle || finalUrl,

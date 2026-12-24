@@ -409,6 +409,179 @@ describe('web_scrape feed end-to-end API and ingestion', () => {
     expect(nonHttpBody.field).toBe('url');
   });
 
+  it('preserves the requested URL on temporary redirects across preview, create, and patch', async () => {
+    vi.mocked(fetchSafe).mockResolvedValueOnce({
+      response: new Response(INITIAL_HTML, {
+        status: 200,
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+      }),
+      finalUrl: 'https://mirror.vendor.example/releases',
+      permanentRedirect: false,
+    });
+
+    const previewRes = await previewFeedPost({
+      request: jsonRequest('http://localhost/api/feeds/preview', 'POST', {
+        url: 'https://vendor.example/releases',
+        source_type: 'web_scrape',
+        item_selector: '.entry',
+        title_selector: 'h2',
+        link_selector: 'h2 a',
+      }),
+      locals: { sessionId: 'test-session' },
+    } as never);
+
+    expect(previewRes.status).toBe(200);
+    const previewBody = (await previewRes.json()) as FeedPreviewResponse;
+    expect(previewBody.candidates[0].url).toBe(
+      'https://vendor.example/releases',
+    );
+    expect(previewBody.candidates[0].sampleItems[0].url).toBe(
+      'https://mirror.vendor.example/releases/1',
+    );
+
+    const createRes = await createFeedPost({
+      request: jsonRequest('http://localhost/api/feeds', 'POST', {
+        url: 'https://vendor.example/releases',
+        source_type: 'web_scrape',
+        item_selector: '.entry',
+        title_selector: 'h2',
+        link_selector: 'h2 a',
+        discover: false,
+      }),
+      locals: { sessionId: 'test-session' },
+    } as never);
+
+    expect(createRes.status).toBe(201);
+    const created = (await createRes.json()) as {
+      feed: { id: string; url: string };
+    };
+    expect(created.feed.url).toBe('https://vendor.example/releases');
+
+    const storedAfterCreate = testDb.db
+      .prepare('SELECT url FROM feeds WHERE id = ?')
+      .get(created.feed.id) as { url: string };
+    expect(storedAfterCreate.url).toBe('https://vendor.example/releases');
+
+    const articlesAfterCreate = testDb.db
+      .prepare('SELECT url FROM articles WHERE feed_id = ? ORDER BY url')
+      .all(created.feed.id) as Array<{ url: string }>;
+    expect(articlesAfterCreate).toEqual([
+      { url: 'https://mirror.vendor.example/releases/1' },
+      { url: 'https://mirror.vendor.example/releases/2' },
+    ]);
+
+    vi.mocked(fetchSafe).mockResolvedValueOnce({
+      response: new Response(UPDATED_HTML, {
+        status: 200,
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+      }),
+      finalUrl: 'https://temp.vendor.example/v2-releases',
+      permanentRedirect: false,
+    });
+
+    const patchRes = await patchFeed({
+      params: { id: created.feed.id },
+      request: jsonRequest(
+        `http://localhost/api/feeds/${created.feed.id}`,
+        'PATCH',
+        {
+          url: 'https://vendor.example/v2-releases',
+          discover: false,
+        },
+      ),
+      locals: { sessionId: 'test-session' },
+    } as never);
+
+    expect(patchRes.status).toBe(200);
+    const storedAfterPatch = testDb.db
+      .prepare('SELECT url FROM feeds WHERE id = ?')
+      .get(created.feed.id) as { url: string };
+    expect(storedAfterPatch.url).toBe('https://vendor.example/v2-releases');
+  });
+
+  it('adopts finalUrl on permanent redirects across preview, create, and patch', async () => {
+    vi.mocked(fetchSafe).mockResolvedValueOnce({
+      response: new Response(INITIAL_HTML, {
+        status: 200,
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+      }),
+      finalUrl: 'https://new.vendor.example/releases',
+      permanentRedirect: true,
+      permanentRedirectUrl: 'https://new.vendor.example/releases',
+    });
+
+    const previewRes = await previewFeedPost({
+      request: jsonRequest('http://localhost/api/feeds/preview', 'POST', {
+        url: 'https://old.vendor.example/releases',
+        source_type: 'web_scrape',
+        item_selector: '.entry',
+        title_selector: 'h2',
+        link_selector: 'h2 a',
+      }),
+      locals: { sessionId: 'test-session' },
+    } as never);
+
+    expect(previewRes.status).toBe(200);
+    const previewBody = (await previewRes.json()) as FeedPreviewResponse;
+    expect(previewBody.candidates[0].url).toBe(
+      'https://new.vendor.example/releases',
+    );
+
+    const createRes = await createFeedPost({
+      request: jsonRequest('http://localhost/api/feeds', 'POST', {
+        url: 'https://old.vendor.example/releases',
+        source_type: 'web_scrape',
+        item_selector: '.entry',
+        title_selector: 'h2',
+        link_selector: 'h2 a',
+        discover: false,
+      }),
+      locals: { sessionId: 'test-session' },
+    } as never);
+
+    expect(createRes.status).toBe(201);
+    const created = (await createRes.json()) as {
+      feed: { id: string; url: string };
+    };
+    expect(created.feed.url).toBe('https://new.vendor.example/releases');
+
+    const storedAfterCreate = testDb.db
+      .prepare('SELECT url FROM feeds WHERE id = ?')
+      .get(created.feed.id) as { url: string };
+    expect(storedAfterCreate.url).toBe('https://new.vendor.example/releases');
+
+    vi.mocked(fetchSafe).mockResolvedValueOnce({
+      response: new Response(UPDATED_HTML, {
+        status: 200,
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+      }),
+      finalUrl: 'https://canonical.vendor.example/changelog',
+      permanentRedirect: true,
+      permanentRedirectUrl: 'https://canonical.vendor.example/changelog',
+    });
+
+    const patchRes = await patchFeed({
+      params: { id: created.feed.id },
+      request: jsonRequest(
+        `http://localhost/api/feeds/${created.feed.id}`,
+        'PATCH',
+        {
+          url: 'https://legacy.vendor.example/changelog',
+          discover: false,
+        },
+      ),
+      locals: { sessionId: 'test-session' },
+    } as never);
+
+    expect(patchRes.status).toBe(200);
+    const storedAfterPatch = testDb.db
+      .prepare('SELECT url FROM feeds WHERE id = ?')
+      .get(created.feed.id) as { url: string };
+    expect(storedAfterPatch.url).toBe(
+      'https://canonical.vendor.example/changelog',
+    );
+  });
+
   it('recovers an error_limit-suspended web_scrape feed on selector edit, supersedes retry jobs, enqueues a forced fetch, and wakes the poller', async () => {
     const now = Date.now();
     const feedId = 'scrape-error-limit-feed';
