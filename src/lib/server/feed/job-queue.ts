@@ -4039,14 +4039,18 @@ export function queueFallbackScoringAfterTerminalCrawl(
       }
     | undefined;
 
+  if (!row) {
+    return;
+  }
+
   if (
-    !row ||
     !row.feed_enabled ||
     row.cleared_at != null ||
     row.hidden ||
     row.rejected ||
     row.thumbs_down
   ) {
+    settlePendingAiMetadataIfIneligibleForArticles([articleId], now, db);
     return;
   }
 
