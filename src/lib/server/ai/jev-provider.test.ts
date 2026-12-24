@@ -408,6 +408,46 @@ describe('selected ranking provider', () => {
     });
   });
 
+  it('profiles features whose decayed rows only reach the cutoff together', async () => {
+    await insertArticle('cutoff-candidate');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { processJevArticle } = await import('./jev');
+    const now = Date.now();
+    const halfLife = 45 * 24 * 60 * 60 * 1000;
+    const insert = getDb().prepare(
+      `INSERT INTO user_preference_memory
+         (id, label, type, polarity, strength, evidence_count, last_reinforced, created_at)
+       VALUES (?, ?, 'topic', 'positive', ?, 1, ?, ?)`,
+    );
+    // Two rows that are each below the 0.08 cutoff but not once summed.
+    insert.run('sum-a', 'topic:summed', 0.05, now, now);
+    insert.run('sum-b', 'topic:summed', 0.05, now, now);
+    insert.run('faded', 'topic:faded', 0.15, now - halfLife, now);
+    insert.run('kept', 'topic:aged', 0.17, now - halfLife, now);
+    // Distinct stored labels that become one feature once cut to 120 characters.
+    const long = `topic:${'x'.repeat(120)}`;
+    insert.run('long-a', `${long}a`, 0.045, now, now);
+    insert.run('long-b', `${long}b`, 0.045, now, now);
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(
+        new Response(
+          JSON.stringify({ answers: { would_open: { noul: 0.82 } } }),
+          { status: 200 },
+        ),
+      );
+
+    await processJevArticle('cutoff-candidate');
+
+    const profile = JSON.parse(String(fetchSpy.mock.calls[0][1]?.body)).state
+      .reader_profile as { positive_preferences: Array<{ value: string }> };
+    expect(profile.positive_preferences.map((item) => item.value)).toEqual([
+      'summed',
+      expect.stringMatching(/^x+/),
+      'aged',
+    ]);
+  });
+
   it.each(['jev', 'subq'] as const)(
     'rejects a null score from %s without overwriting the cached score',
     async (provider) => {
