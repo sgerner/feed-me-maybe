@@ -16260,7 +16260,7 @@ describe('feed job queue', () => {
         'Jev F0 Newest',
         'Summary',
         '<p>Body</p>',
-        1,
+        0,
         0,
         null,
         now,
@@ -16275,7 +16275,7 @@ describe('feed job queue', () => {
         'Jev F1 Newest',
         'Summary',
         '<p>Body</p>',
-        1,
+        0,
         0,
         null,
         now - 100,
@@ -16290,7 +16290,7 @@ describe('feed job queue', () => {
         'Jev F2 Newest',
         'Summary',
         '<p>Body</p>',
-        1,
+        0,
         0,
         null,
         now - 200,
@@ -16733,6 +16733,7 @@ describe('feed job queue', () => {
     const {
       enqueueAiProcessBatch,
       enqueueArticleCrawlBatch,
+      enqueueJevBackfill,
       enqueueJevProcess,
       enqueueJevProcessBatch,
       ARTICLE_CRAWL_JOB_TYPE,
@@ -16797,6 +16798,20 @@ describe('feed job queue', () => {
       'read-saved-art',
       'unread-art',
     ]);
+
+    // Jev backfill also skips read unsaved articles once their crawl/AI work is settled
+    db.prepare('DELETE FROM jobs').run();
+    db.prepare('UPDATE feeds SET fetch_full_text = 0 WHERE id = ?').run(
+      'read-gate-feed',
+    );
+    expect(enqueueJevBackfill({ now: now + 5, limit: 10 })).toBe(2);
+    expect(queuedIdsByType(JEV_PROCESS_JOB_TYPE)).toEqual([
+      'read-saved-art',
+      'unread-art',
+    ]);
+    db.prepare('UPDATE feeds SET fetch_full_text = 1 WHERE id = ?').run(
+      'read-gate-feed',
+    );
 
     // Forced recrawl still allows read unsaved articles
     expect(

@@ -8457,6 +8457,7 @@ export function enqueueJevBackfill(
            AND a.hidden = 0
            AND a.rejected = 0
            AND a.thumbs_down = 0
+           AND (COALESCE(a.read, 0) = 0 OR COALESCE(a.saved, 0) = 1)
            AND NOT EXISTS (
              SELECT 1 FROM ranking_refresh_queue r
              WHERE r.article_id = a.id
@@ -8498,6 +8499,7 @@ export function enqueueJevBackfill(
        AND a.hidden = 0
        AND a.rejected = 0
        AND a.thumbs_down = 0
+       AND (COALESCE(a.read, 0) = 0 OR COALESCE(a.saved, 0) = 1)
        AND NOT EXISTS (
          SELECT 1 FROM ranking_refresh_queue r
          WHERE r.article_id = a.id
