@@ -7191,19 +7191,45 @@ export interface RefreshOfflineArticleBodiesOptions {
   prefetchHeroImages?: boolean;
 }
 
-/** Refresh bounded private article bodies from an authenticated, no-store API. */
-export async function refreshOfflineArticleBodies(
+const bodyRefreshTails = new Map<string, Promise<unknown>>();
+
+/**
+ * Refresh bounded private article bodies from an authenticated, no-store API.
+ * Calls for one account run in turn: an overlapping caller then sends the ETag
+ * stored by the previous one instead of downloading the same snapshot again.
+ */
+export function refreshOfflineArticleBodies(
   userScope: string,
   fetchImpl: typeof fetch = fetch,
   options: RefreshOfflineArticleBodiesOptions = {},
+): Promise<boolean> {
+  const scope = userScope.trim();
+  const generation = clearGeneration;
+  const run = () =>
+    fetchAndCacheArticleBodies(userScope, fetchImpl, options, generation);
+  const previous = bodyRefreshTails.get(scope);
+  const next = previous ? previous.then(run, run) : run();
+  bodyRefreshTails.set(scope, next);
+  const release = () => {
+    if (bodyRefreshTails.get(scope) === next) bodyRefreshTails.delete(scope);
+  };
+  void next.then(release, release);
+  return next;
+}
+
+async function fetchAndCacheArticleBodies(
+  userScope: string,
+  fetchImpl: typeof fetch,
+  options: RefreshOfflineArticleBodiesOptions,
+  generation: number,
 ): Promise<boolean> {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return false;
   }
 
   const normalizedScope = normalizeOfflineScope(userScope);
-  const generation = clearGeneration;
   if (
+    generation !== clearGeneration ||
     inFlightClears > 0 ||
     (inFlightActivations > 0 &&
       latestRequestedScope !== null &&

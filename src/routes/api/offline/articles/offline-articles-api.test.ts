@@ -3735,6 +3735,21 @@ describe('/api/offline/articles', () => {
       'Updated title',
     );
 
+    // Overlapping refreshes run in turn, so the second one reuses the ETag
+    // stored by the first instead of downloading the snapshot again.
+    db.prepare('UPDATE articles SET title = ? WHERE id = ?').run(
+      'Overlapping title',
+      'client-etag-art-1',
+    );
+    const before = statuses.length;
+    await Promise.all([
+      refreshOfflineArticleBodies('etag-user', apiFetch),
+      refreshOfflineArticleBodies('etag-user', apiFetch),
+    ]);
+    expect(statuses.slice(before)).toEqual([200, 304]);
+    statuses.length = before;
+    sentHeaders.length = before;
+
     // Sign-out during an in-flight 304 must discard the response and validator.
     const signedOut = await refreshOfflineArticleBodies(
       'etag-user',
