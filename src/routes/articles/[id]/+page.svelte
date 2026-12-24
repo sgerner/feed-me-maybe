@@ -2780,6 +2780,7 @@
       title: article.title,
       author: article.author,
       categories: article.categories,
+      user_tags: [...readerUserTags],
       summary: article.summary ?? '',
       ai_summary: visibleAiSummary ?? null,
       content: String(articleContent || article.content || ''),
@@ -8890,9 +8891,10 @@
               tagHrefBase="/saved"
               onTagsChange={(id, nextTags) => {
                 if (article.id === id) {
-                  readerUserTags = nextTags;
+                  const updatedTags = [...nextTags];
+                  readerUserTags = updatedTags;
                   const merged = [...readerAllTags];
-                  for (const tag of nextTags) {
+                  for (const tag of updatedTags) {
                     if (
                       !merged.some(
                         (existing) =>
@@ -8903,6 +8905,24 @@
                     }
                   }
                   readerAllTags = merged;
+                  if (typeof window !== 'undefined' && !isOfflineReader) {
+                    const snapshot = captureArticleSnapshot({
+                      read,
+                      saved,
+                      hidden,
+                      hideReason,
+                      thumbsUp: liked,
+                      boosted,
+                      thumbsDown: disliked,
+                      rejected: disliked,
+                      readAt: read ? (article.read_at ?? null) : null,
+                      explicitlyHidden,
+                    });
+                    snapshot.user_tags = updatedTags;
+                    void cacheArticles(offlineScope(), [snapshot]).catch(
+                      () => undefined,
+                    );
+                  }
                 }
               }}
             />

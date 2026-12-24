@@ -4308,4 +4308,192 @@ describe('/api/offline/articles', () => {
         ?.feed_hide_globally,
     ).toBe(1);
   });
+
+  it('attaches ordered user_tags across GET and POST /api/offline/articles and invalidates ETag on tag edits', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { addArticleTag, removeArticleTag, replaceArticleTags } =
+      await import('#lib/server/article-tags.ts');
+    const { POST } = await import('./+server');
+    const db = getDb();
+    const now = Date.now();
+
+    insertTestFeed(db, {
+      id: 'feed-tags-offline',
+      url: 'https://tags-offline.example/rss.xml',
+      title: 'Tagged Feed',
+      category: 'Systems',
+    });
+
+    insertTestArticle(db, {
+      id: 'art-tags-unread',
+      feedId: 'feed-tags-offline',
+      url: 'https://tags-offline.example/unread',
+      title: 'Unread Tagged',
+      fetchedAt: now - 1_000,
+      publishedAt: now - 1_000,
+    });
+    insertTestArticle(db, {
+      id: 'art-tags-saved',
+      feedId: 'feed-tags-offline',
+      url: 'https://tags-offline.example/saved',
+      title: 'Saved Tagged',
+      saved: 1,
+      fetchedAt: now - 2_000,
+      publishedAt: now - 2_000,
+    });
+    insertTestArticle(db, {
+      id: 'art-tags-history',
+      feedId: 'feed-tags-offline',
+      url: 'https://tags-offline.example/history',
+      title: 'History Tagged',
+      read: 1,
+      fetchedAt: now - 3_000,
+      publishedAt: now - 3_000,
+    });
+    insertTestArticle(db, {
+      id: 'art-tags-recovery',
+      feedId: 'feed-tags-offline',
+      url: 'https://tags-offline.example/recovery',
+      title: 'Recovery Tagged',
+      hidden: 1,
+      fetchedAt: now - 4_000,
+      publishedAt: now - 4_000,
+    });
+    insertTestArticle(db, {
+      id: 'art-tags-empty',
+      feedId: 'feed-tags-offline',
+      url: 'https://tags-offline.example/empty',
+      title: 'Saved Untagged',
+      saved: 1,
+      fetchedAt: now - 5_000,
+      publishedAt: now - 5_000,
+    });
+
+    replaceArticleTags(
+      'art-tags-unread',
+      ['systems', 'rust'],
+      db,
+      now - 10_000,
+    );
+    replaceArticleTags(
+      'art-tags-saved',
+      ['deep-dive', 'architecture'],
+      db,
+      now - 9_000,
+    );
+    replaceArticleTags('art-tags-history', ['archive'], db, now - 8_000);
+    replaceArticleTags('art-tags-recovery', ['revisit'], db, now - 7_000);
+
+    const firstGetRes = await GET({
+      locals: { sessionId: 'sess-tags' },
+      request: new Request('http://localhost/api/offline/articles'),
+      url: new URL('http://localhost/api/offline/articles'),
+    } as never);
+    expect(firstGetRes.status).toBe(200);
+    const firstEtag = firstGetRes.headers.get('ETag');
+    expect(firstEtag).toBeTruthy();
+
+    const firstBody = (await firstGetRes.json()) as {
+      articles: OfflineArticle[];
+      savedArticles: OfflineArticle[];
+      historyArticles: OfflineArticle[];
+      recoveryArticles: OfflineArticle[];
+    };
+
+    expect(
+      firstBody.articles.find((a) => a.id === 'art-tags-unread')?.user_tags,
+    ).toEqual(['systems', 'rust']);
+    expect(
+      firstBody.savedArticles.find((a) => a.id === 'art-tags-saved')?.user_tags,
+    ).toEqual(['deep-dive', 'architecture']);
+    expect(
+      firstBody.savedArticles.find((a) => a.id === 'art-tags-empty')?.user_tags,
+    ).toEqual([]);
+    expect(
+      firstBody.historyArticles.find((a) => a.id === 'art-tags-history')
+        ?.user_tags,
+    ).toEqual(['archive']);
+    expect(
+      firstBody.recoveryArticles.find((a) => a.id === 'art-tags-recovery')
+        ?.user_tags,
+    ).toEqual(['revisit']);
+
+    // Conditional request with matching ETag returns 304 before any tag edit.
+    const notModifiedRes = await GET({
+      locals: { sessionId: 'sess-tags' },
+      request: new Request('http://localhost/api/offline/articles', {
+        headers: { 'If-None-Match': firstEtag! },
+      }),
+      url: new URL('http://localhost/api/offline/articles'),
+    } as never);
+    expect(notModifiedRes.status).toBe(304);
+
+    // Editing tags invalidates the ETag and returns updated user_tags.
+    addArticleTag('art-tags-saved', 'offline', db, now);
+    const afterAddRes = await GET({
+      locals: { sessionId: 'sess-tags' },
+      request: new Request('http://localhost/api/offline/articles', {
+        headers: { 'If-None-Match': firstEtag! },
+      }),
+      url: new URL('http://localhost/api/offline/articles'),
+    } as never);
+    expect(afterAddRes.status).toBe(200);
+    const secondEtag = afterAddRes.headers.get('ETag');
+    expect(secondEtag).toBeTruthy();
+    expect(secondEtag).not.toBe(firstEtag);
+    const afterAddBody = (await afterAddRes.json()) as {
+      savedArticles: OfflineArticle[];
+    };
+    expect(
+      afterAddBody.savedArticles.find((a) => a.id === 'art-tags-saved')
+        ?.user_tags,
+    ).toEqual(['deep-dive', 'architecture', 'offline']);
+
+    // Removing a tag also changes the ETag.
+    removeArticleTag('art-tags-saved', 'deep-dive', db);
+    const afterRemoveRes = await GET({
+      locals: { sessionId: 'sess-tags' },
+      request: new Request('http://localhost/api/offline/articles', {
+        headers: { 'If-None-Match': secondEtag! },
+      }),
+      url: new URL('http://localhost/api/offline/articles'),
+    } as never);
+    expect(afterRemoveRes.status).toBe(200);
+    expect(afterRemoveRes.headers.get('ETag')).not.toBe(secondEtag);
+
+    // POST /api/offline/articles returns user_tags for all requested IDs.
+    const postRes = await POST({
+      locals: { sessionId: 'sess-tags' },
+      request: new Request('http://localhost/api/offline/articles', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ids: [
+            'art-tags-unread',
+            'art-tags-saved',
+            'art-tags-history',
+            'art-tags-recovery',
+            'art-tags-empty',
+          ],
+        }),
+      }),
+    } as never);
+    expect(postRes.status).toBe(200);
+    const postBody = (await postRes.json()) as { articles: OfflineArticle[] };
+    expect(
+      postBody.articles.find((a) => a.id === 'art-tags-unread')?.user_tags,
+    ).toEqual(['systems', 'rust']);
+    expect(
+      postBody.articles.find((a) => a.id === 'art-tags-saved')?.user_tags,
+    ).toEqual(['architecture', 'offline']);
+    expect(
+      postBody.articles.find((a) => a.id === 'art-tags-history')?.user_tags,
+    ).toEqual(['archive']);
+    expect(
+      postBody.articles.find((a) => a.id === 'art-tags-recovery')?.user_tags,
+    ).toEqual(['revisit']);
+    expect(
+      postBody.articles.find((a) => a.id === 'art-tags-empty')?.user_tags,
+    ).toEqual([]);
+  });
 });

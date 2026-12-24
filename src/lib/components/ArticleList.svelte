@@ -3783,7 +3783,7 @@
     if (!allowOfflineFallback) return false;
     const requestSeq = ++fallbackHydrationSeq;
     try {
-      const cached = isHistoryView
+      const rawCached = isHistoryView
         ? await getCachedHistoryArticles(offlineScope(), 50)
         : await getCachedArticles(offlineScope(), {
             limit: 150,
@@ -3800,6 +3800,9 @@
             feedCategoryById,
             sort: sortOrder,
           });
+      const cached = matchesArticleFilter
+        ? rawCached.filter((article) => matchesArticleFilter(article))
+        : rawCached;
       if (
         liveUpdatesDisposed ||
         suppressStorageWrites ||

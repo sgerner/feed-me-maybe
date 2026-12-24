@@ -387,4 +387,33 @@ describe('offline data-envelope synthesis', () => {
       ),
     ).toBeNull();
   });
+
+  it('forwards user_tags in buildOfflineArticlePayload and offline article envelopes, defaulting to [] when absent', () => {
+    const withTags = buildOfflineArticlePayload(
+      makeCachedArticle({ user_tags: ['rust', 'deep-dive'] }),
+    );
+    expect(withTags.user_tags).toEqual(['rust', 'deep-dive']);
+
+    const withoutTags = buildOfflineArticlePayload(makeCachedArticle());
+    expect(withoutTags.user_tags).toEqual([]);
+
+    const envelope = buildOfflineDataEnvelope(
+      new URL('https://reader.example.com/articles/art-tagged/__data.json'),
+      {
+        cachedArticle: makeCachedArticle({
+          id: 'art-tagged',
+          user_tags: ['systems', 'offline'],
+        }),
+      },
+    );
+    expect(envelope).not.toBeNull();
+    expect(
+      devalue.unflatten(envelope!.nodes[1]!.data as unknown[]),
+    ).toMatchObject({
+      article: {
+        id: 'art-tagged',
+        user_tags: ['systems', 'offline'],
+      },
+    });
+  });
 });

@@ -9773,4 +9773,66 @@ describe('offline article cache', () => {
       ),
     ).toBeUndefined();
   });
+
+  it('detects user_tags additions, edits, reordering, and clearing in cacheArticles while preserving tags when omitted', async () => {
+    const baseArticle = {
+      id: 'art-tags-sync',
+      url: 'https://example.com/tags-sync',
+      title: 'Tagged Saved Article',
+      saved: true,
+    };
+
+    vi.spyOn(Date, 'now').mockReturnValue(10_000);
+    try {
+      await cacheArticles('reader', [baseArticle]);
+      const initial = await getCachedArticleById('reader', 'art-tags-sync');
+      expect(initial?.updatedAt).toBe(10_000);
+
+      // Adding tags to a previously untagged cached article writes the update.
+      vi.spyOn(Date, 'now').mockReturnValue(11_000);
+      await cacheArticles('reader', [
+        { ...baseArticle, user_tags: ['rust', 'systems'] },
+      ]);
+      const afterAdd = await getCachedArticleById('reader', 'art-tags-sync');
+      expect(afterAdd?.user_tags).toEqual(['rust', 'systems']);
+      expect(afterAdd?.updatedAt).toBe(11_000);
+
+      // Caching identical user_tags does not churn updatedAt.
+      vi.spyOn(Date, 'now').mockReturnValue(12_000);
+      await cacheArticles('reader', [
+        { ...baseArticle, user_tags: ['rust', 'systems'] },
+      ]);
+      const unchanged = await getCachedArticleById('reader', 'art-tags-sync');
+      expect(unchanged?.user_tags).toEqual(['rust', 'systems']);
+      expect(unchanged?.updatedAt).toBe(11_000);
+
+      // Omitting user_tags preserves existing cached tags via mergeArticleWithPrevious.
+      vi.spyOn(Date, 'now').mockReturnValue(13_000);
+      await cacheArticles('reader', [{ ...baseArticle }]);
+      const afterOmit = await getCachedArticleById('reader', 'art-tags-sync');
+      expect(afterOmit?.user_tags).toEqual(['rust', 'systems']);
+      expect(afterOmit?.updatedAt).toBe(11_000);
+
+      // Editing / reordering tags updates the stored record.
+      vi.spyOn(Date, 'now').mockReturnValue(14_000);
+      await cacheArticles('reader', [
+        { ...baseArticle, user_tags: ['systems', 'rust'] },
+      ]);
+      const afterReorder = await getCachedArticleById(
+        'reader',
+        'art-tags-sync',
+      );
+      expect(afterReorder?.user_tags).toEqual(['systems', 'rust']);
+      expect(afterReorder?.updatedAt).toBe(14_000);
+
+      // Explicit empty array clears removed tags and updates the stored record.
+      vi.spyOn(Date, 'now').mockReturnValue(15_000);
+      await cacheArticles('reader', [{ ...baseArticle, user_tags: [] }]);
+      const afterClear = await getCachedArticleById('reader', 'art-tags-sync');
+      expect(afterClear?.user_tags).toEqual([]);
+      expect(afterClear?.updatedAt).toBe(15_000);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
 });

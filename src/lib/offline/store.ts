@@ -771,6 +771,19 @@ function areMatchedFeaturesEqual(
   return true;
 }
 
+function areUserTagsEqual(
+  leftInput: string[] | null | undefined,
+  rightInput: string[] | null | undefined,
+): boolean {
+  const left = Array.isArray(leftInput) ? leftInput : [];
+  const right = Array.isArray(rightInput) ? rightInput : [];
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i += 1) {
+    if (left[i] !== right[i]) return false;
+  }
+  return true;
+}
+
 function mergeArticleWithPrevious(
   incoming: OfflineArticle,
   previous?: OfflineArticle,
@@ -1218,6 +1231,7 @@ function hasCachedArticleChanged(
       (next.enclosure_duration_seconds ?? null) ||
     (previous.language ?? null) !== (next.language ?? null) ||
     (previous.categories ?? null) !== (next.categories ?? null) ||
+    !areUserTagsEqual(previous.user_tags, next.user_tags) ||
     (previous.published_at ?? null) !== (next.published_at ?? null) ||
     (previous.fetched_at ?? null) !== (next.fetched_at ?? null) ||
     (previous.updated_at ?? null) !== (next.updated_at ?? null) ||
