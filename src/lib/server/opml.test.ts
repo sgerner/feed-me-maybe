@@ -7189,4 +7189,406 @@ describe('previewOpml and selective importOpml', () => {
       }
     }
   });
+
+  describe('web_scrape metadata round-trip', () => {
+    it('exports and parses web_scrape attributes with XML escaping and omits empty optional selectors', () => {
+      const db = getDb();
+      const now = Date.now();
+      const fullUrl = 'https://scrape-full.example/news';
+      const minimalUrl = 'https://scrape-minimal.example/news';
+      const fullId = 'feed-web-scrape-export-full';
+      const minimalId = 'feed-web-scrape-export-minimal';
+
+      try {
+        db.prepare(
+          `INSERT INTO feeds (
+            id, url, title, category, source_type, source_metadata,
+            enabled, created_at, updated_at
+          ) VALUES (?, ?, ?, '', 'web_scrape', ?, 1, ?, ?)`,
+        ).run(
+          fullId,
+          fullUrl,
+          'Scrape Full',
+          JSON.stringify({
+            item_selector: 'section > article.post[data-kind="news"]',
+            title_selector: 'h2 > a',
+            link_selector: 'h2 > a',
+            summary_selector: 'p.excerpt',
+            date_selector: 'time[datetime]',
+          }),
+          now,
+          now,
+        );
+
+        db.prepare(
+          `INSERT INTO feeds (
+            id, url, title, category, source_type, source_metadata,
+            enabled, created_at, updated_at
+          ) VALUES (?, ?, ?, '', 'web_scrape', ?, 1, ?, ?)`,
+        ).run(
+          minimalId,
+          minimalUrl,
+          'Scrape Minimal',
+          JSON.stringify({
+            item_selector: 'li.entry',
+            title_selector: '.title',
+            link_selector: 'a.permalink',
+          }),
+          now,
+          now,
+        );
+
+        const xml = exportOpml({ feedIds: [fullId, minimalId] });
+        expect(xml).toContain('type="rss"');
+        expect(xml).toContain('fmmSourceType="web_scrape"');
+        expect(xml).toContain(
+          'fmmWebScrapeItemSelector="section &gt; article.post[data-kind=&quot;news&quot;]"',
+        );
+        expect(xml).toContain('fmmWebScrapeSummarySelector="p.excerpt"');
+        expect(xml).toContain('fmmWebScrapeDateSelector="time[datetime]"');
+
+        const parsed = parseOpml(xml);
+        expect(parsed).toHaveLength(2);
+
+        const parsedFull = parsed.find((o) => o.xmlUrl === fullUrl);
+        expect(parsedFull).toMatchObject({
+          type: 'rss',
+          fmmSourceType: 'web_scrape',
+          fmmWebScrapeItemSelector: 'section > article.post[data-kind="news"]',
+          fmmWebScrapeTitleSelector: 'h2 > a',
+          fmmWebScrapeLinkSelector: 'h2 > a',
+          fmmWebScrapeSummarySelector: 'p.excerpt',
+          fmmWebScrapeDateSelector: 'time[datetime]',
+        });
+
+        const parsedMinimal = parsed.find((o) => o.xmlUrl === minimalUrl);
+        expect(parsedMinimal).toMatchObject({
+          type: 'rss',
+          fmmSourceType: 'web_scrape',
+          fmmWebScrapeItemSelector: 'li.entry',
+          fmmWebScrapeTitleSelector: '.title',
+          fmmWebScrapeLinkSelector: 'a.permalink',
+        });
+        expect(parsedMinimal?.fmmWebScrapeSummarySelector).toBeUndefined();
+        expect(parsedMinimal?.fmmWebScrapeDateSelector).toBeUndefined();
+      } finally {
+        db.prepare('DELETE FROM feeds WHERE url IN (?, ?)').run(
+          fullUrl,
+          minimalUrl,
+        );
+      }
+    });
+
+    it('restores web_scrape feeds cleanly on export -> delete -> import and is idempotent on re-import', () => {
+      const db = getDb();
+      const now = Date.now();
+      const url = 'https://scrape-roundtrip.example/blog';
+      const feedId = 'feed-web-scrape-roundtrip';
+
+      try {
+        db.prepare(
+          `INSERT INTO feeds (
+            id, url, title, category, source_type, source_metadata,
+            enabled, created_at, updated_at
+          ) VALUES (?, ?, ?, 'Blogs', 'web_scrape', ?, 1, ?, ?)`,
+        ).run(
+          feedId,
+          url,
+          'Scraped Blog',
+          JSON.stringify({
+            item_selector: 'article.card',
+            title_selector: 'h3.headline',
+            link_selector: 'a.read-more',
+            summary_selector: '.dek',
+            date_selector: 'time',
+          }),
+          now,
+          now,
+        );
+
+        const exported = exportOpml({ feedIds: [feedId] });
+        db.prepare('DELETE FROM feeds WHERE url = ?').run(url);
+
+        const restored = importOpml(exported);
+        expect(restored.added).toBe(1);
+        expect(restored.errors).toEqual([]);
+        expect(restored.warnings).toBeUndefined();
+
+        const row = db
+          .prepare(
+            'SELECT source_type, source_metadata FROM feeds WHERE url = ?',
+          )
+          .get(url) as { source_type: string; source_metadata: string };
+        expect(row.source_type).toBe('web_scrape');
+        expect(JSON.parse(row.source_metadata)).toEqual({
+          item_selector: 'article.card',
+          title_selector: 'h3.headline',
+          link_selector: 'a.read-more',
+          summary_selector: '.dek',
+          date_selector: 'time',
+        });
+
+        const secondImport = importOpml(exported);
+        expect(secondImport.added).toBe(0);
+        expect(secondImport.updated).toBe(0);
+        expect(secondImport.unchanged).toBe(1);
+        expect(secondImport.errors).toEqual([]);
+        expect(secondImport.warnings).toBeUndefined();
+      } finally {
+        db.prepare('DELETE FROM feeds WHERE url = ?').run(url);
+      }
+    });
+
+    it('updates existing feeds to web_scrape, clears etag/last_modified_header on source_type change, and clears omitted optional selectors', () => {
+      const db = getDb();
+      const now = Date.now();
+      const url = 'https://scrape-update.example/updates';
+      const feedId = 'feed-web-scrape-update';
+
+      try {
+        db.prepare(
+          `INSERT INTO feeds (
+            id, url, title, category, source_type, source_metadata,
+            etag, last_modified_header, enabled, created_at, updated_at
+          ) VALUES (?, ?, ?, '', 'rss', ?, '"etag-123"', 'Wed, 21 Oct 2015 07:28:00 GMT', 1, ?, ?)`,
+        ).run(
+          feedId,
+          url,
+          'Update Target',
+          JSON.stringify({ custom_note: 'keep-me' }),
+          now,
+          now,
+        );
+
+        const upgradeXml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="1.0"><body>
+  <outline text="Update Target" type="rss" xmlUrl="${url}"
+    fmmSourceType="web_scrape"
+    fmmWebScrapeItemSelector="article"
+    fmmWebScrapeTitleSelector="h2"
+    fmmWebScrapeLinkSelector="a"
+    fmmWebScrapeSummarySelector=".summary"
+    fmmWebScrapeDateSelector="time" />
+</body></opml>`;
+
+        const upgradeResult = importOpml(upgradeXml);
+        expect(upgradeResult.updated).toBe(1);
+        expect(upgradeResult.errors).toEqual([]);
+        expect(upgradeResult.warnings).toBeUndefined();
+
+        const upgraded = db
+          .prepare(
+            'SELECT source_type, source_metadata, etag, last_modified_header FROM feeds WHERE id = ?',
+          )
+          .get(feedId) as {
+          source_type: string;
+          source_metadata: string;
+          etag: string | null;
+          last_modified_header: string | null;
+        };
+        expect(upgraded.source_type).toBe('web_scrape');
+        expect(upgraded.etag).toBeNull();
+        expect(upgraded.last_modified_header).toBeNull();
+        expect(JSON.parse(upgraded.source_metadata)).toEqual({
+          custom_note: 'keep-me',
+          item_selector: 'article',
+          title_selector: 'h2',
+          link_selector: 'a',
+          summary_selector: '.summary',
+          date_selector: 'time',
+        });
+
+        // Re-import with updated required selectors and omitted optional selectors -> clears optional selectors
+        const clearOptionalXml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="1.0"><body>
+  <outline text="Update Target" type="rss" xmlUrl="${url}"
+    fmmSourceType="web_scrape"
+    fmmWebScrapeItemSelector="div.post"
+    fmmWebScrapeTitleSelector="h3"
+    fmmWebScrapeLinkSelector="a.link" />
+</body></opml>`;
+
+        const clearResult = importOpml(clearOptionalXml);
+        expect(clearResult.updated).toBe(1);
+        expect(clearResult.errors).toEqual([]);
+        expect(clearResult.warnings).toBeUndefined();
+
+        const cleared = db
+          .prepare(
+            'SELECT source_type, source_metadata FROM feeds WHERE id = ?',
+          )
+          .get(feedId) as { source_type: string; source_metadata: string };
+        expect(cleared.source_type).toBe('web_scrape');
+        expect(JSON.parse(cleared.source_metadata)).toEqual({
+          custom_note: 'keep-me',
+          item_selector: 'div.post',
+          title_selector: 'h3',
+          link_selector: 'a.link',
+        });
+      } finally {
+        db.prepare('DELETE FROM feeds WHERE url = ?').run(url);
+      }
+    });
+
+    it('rejects invalid or missing web_scrape selectors on insert and preserves existing metadata with a warning on update', () => {
+      const db = getDb();
+      const now = Date.now();
+      const insertUrl = 'https://scrape-invalid-insert.example/page';
+      const updateUrl = 'https://scrape-invalid-update.example/page';
+      const existingId = 'feed-web-scrape-invalid-update';
+
+      try {
+        const invalidInsertXml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="1.0"><body>
+  <outline text="Broken Scrape" type="rss" xmlUrl="${insertUrl}"
+    fmmSourceType="web_scrape"
+    fmmWebScrapeItemSelector="article"
+    fmmWebScrapeTitleSelector="h2" />
+</body></opml>`;
+
+        const insertResult = importOpml(invalidInsertXml);
+        expect(insertResult.added).toBe(0);
+        expect(insertResult.errors).toHaveLength(1);
+        expect(insertResult.errors[0]).toContain('link_selector is required');
+        const insertedRow = db
+          .prepare('SELECT id FROM feeds WHERE url = ?')
+          .get(insertUrl);
+        expect(insertedRow).toBeUndefined();
+
+        const originalMetadata = JSON.stringify({
+          item_selector: 'article',
+          title_selector: 'h2',
+          link_selector: 'a',
+        });
+        db.prepare(
+          `INSERT INTO feeds (
+            id, url, title, category, source_type, source_metadata,
+            enabled, created_at, updated_at
+          ) VALUES (?, ?, ?, '', 'web_scrape', ?, 1, ?, ?)`,
+        ).run(
+          existingId,
+          updateUrl,
+          'Valid Scrape',
+          originalMetadata,
+          now,
+          now,
+        );
+
+        const invalidUpdateXml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="1.0"><body>
+  <outline text="Valid Scrape" type="rss" xmlUrl="${updateUrl}"
+    fmmSourceType="web_scrape"
+    fmmWebScrapeItemSelector="article["
+    fmmWebScrapeTitleSelector="h2"
+    fmmWebScrapeLinkSelector="a" />
+</body></opml>`;
+
+        const updateResult = importOpml(invalidUpdateXml);
+        expect(updateResult.errors).toEqual([]);
+        expect(updateResult.unchanged).toBe(1);
+        expect(updateResult.warnings).toHaveLength(1);
+        expect(updateResult.warnings?.[0]).toContain(
+          'Ignored invalid web scrape selectors',
+        );
+
+        const preserved = db
+          .prepare(
+            'SELECT source_type, source_metadata FROM feeds WHERE id = ?',
+          )
+          .get(existingId) as { source_type: string; source_metadata: string };
+        expect(preserved.source_type).toBe('web_scrape');
+        expect(preserved.source_metadata).toBe(originalMetadata);
+      } finally {
+        db.prepare('DELETE FROM feeds WHERE url IN (?, ?)').run(
+          insertUrl,
+          updateUrl,
+        );
+      }
+    });
+
+    it('preserves existing web_scrape source_type and metadata when importing a legacy OPML outline without fmmSourceType', () => {
+      const db = getDb();
+      const now = Date.now();
+      const url = 'https://scrape-legacy.example/posts';
+      const feedId = 'feed-web-scrape-legacy';
+      const metadata = JSON.stringify({
+        item_selector: 'li.post',
+        title_selector: 'a',
+        link_selector: 'a',
+      });
+
+      try {
+        db.prepare(
+          `INSERT INTO feeds (
+            id, url, title, category, source_type, source_metadata,
+            enabled, created_at, updated_at
+          ) VALUES (?, ?, ?, '', 'web_scrape', ?, 1, ?, ?)`,
+        ).run(feedId, url, 'Legacy Scrape', metadata, now, now);
+
+        const legacyXml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="1.0"><body>
+  <outline text="Legacy Scrape Renamed" type="rss" xmlUrl="${url}" />
+</body></opml>`;
+
+        const result = importOpml(legacyXml);
+        expect(result.updated).toBe(1);
+        expect(result.errors).toEqual([]);
+
+        const row = db
+          .prepare(
+            'SELECT title, source_type, source_metadata FROM feeds WHERE id = ?',
+          )
+          .get(feedId) as {
+          title: string;
+          source_type: string;
+          source_metadata: string;
+        };
+        expect(row.title).toBe('Legacy Scrape Renamed');
+        expect(row.source_type).toBe('web_scrape');
+        expect(row.source_metadata).toBe(metadata);
+      } finally {
+        db.prepare('DELETE FROM feeds WHERE url = ?').run(url);
+      }
+    });
+
+    it('skips Reddit URL normalization when fmmSourceType is web_scrape', () => {
+      const db = getDb();
+      const redditHtmlUrl = 'https://www.reddit.com/r/programming/';
+
+      try {
+        const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="1.0"><body>
+  <outline text="Reddit Scrape" type="rss" xmlUrl="${redditHtmlUrl}"
+    fmmSourceType="web_scrape"
+    fmmWebScrapeItemSelector="shreddit-post"
+    fmmWebScrapeTitleSelector="a[slot='title']"
+    fmmWebScrapeLinkSelector="a[slot='title']" />
+</body></opml>`;
+
+        const result = importOpml(xml);
+        expect(result.added).toBe(1);
+        expect(result.errors).toEqual([]);
+
+        const row = db
+          .prepare(
+            'SELECT url, source_type, source_metadata FROM feeds WHERE url = ?',
+          )
+          .get(redditHtmlUrl) as {
+          url: string;
+          source_type: string;
+          source_metadata: string;
+        };
+        expect(row).toBeDefined();
+        expect(row.url).toBe(redditHtmlUrl);
+        expect(row.source_type).toBe('web_scrape');
+        expect(JSON.parse(row.source_metadata)).toEqual({
+          item_selector: 'shreddit-post',
+          title_selector: "a[slot='title']",
+          link_selector: "a[slot='title']",
+        });
+      } finally {
+        db.prepare('DELETE FROM feeds WHERE url = ?').run(redditHtmlUrl);
+      }
+    });
+  });
 });

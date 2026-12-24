@@ -12,6 +12,11 @@ import { getDb } from './db/index.ts';
 import { excludeSavedPagesFeedSql } from './saved-pages.ts';
 import { isRedditUrl, normalizeRedditUrl } from './sources/reddit.ts';
 import {
+  mergeWebScrapeSourceMetadata,
+  parseWebScrapeSourceMetadata,
+  validateWebScrapeSelectors,
+} from './sources/web-scrape.ts';
+import {
   CREDENTIALS_UNREADABLE_SUSPENDED_REASON,
   extractFeedUrlCredentials,
   inspectStoredFeedSecrets,
@@ -115,6 +120,7 @@ type ExistingOpmlFeedRow = {
   site_url: string | null;
   icon_url: string | null;
   category: string | null;
+  source_type: string | null;
   source_metadata: string | null;
   enabled: number | null;
   use_proxy: number | null;
@@ -438,6 +444,33 @@ function renderOutlineAttributes(feed: OpmlExportFeedRow): string {
       attrs.push(`fmmRedirectedFromUrl="${escapeXml(safeRedirectedFrom)}"`);
     }
   }
+  if (feed.source_type === 'web_scrape') {
+    const webScrapeSelectors = parseWebScrapeSourceMetadata(
+      feed.source_metadata,
+    );
+    if (webScrapeSelectors) {
+      attrs.push('fmmSourceType="web_scrape"');
+      attrs.push(
+        `fmmWebScrapeItemSelector="${escapeXml(webScrapeSelectors.item_selector)}"`,
+      );
+      attrs.push(
+        `fmmWebScrapeTitleSelector="${escapeXml(webScrapeSelectors.title_selector)}"`,
+      );
+      attrs.push(
+        `fmmWebScrapeLinkSelector="${escapeXml(webScrapeSelectors.link_selector)}"`,
+      );
+      if (webScrapeSelectors.summary_selector) {
+        attrs.push(
+          `fmmWebScrapeSummarySelector="${escapeXml(webScrapeSelectors.summary_selector)}"`,
+        );
+      }
+      if (webScrapeSelectors.date_selector) {
+        attrs.push(
+          `fmmWebScrapeDateSelector="${escapeXml(webScrapeSelectors.date_selector)}"`,
+        );
+      }
+    }
+  }
   return attrs.join(' ');
 }
 
@@ -602,6 +635,12 @@ export interface OpmlOutline {
   fmmSuspendedReason?: string;
   fmmRedirectedFromUrl?: string;
   fmmAuthUsername?: string;
+  fmmSourceType?: string;
+  fmmWebScrapeItemSelector?: string;
+  fmmWebScrapeTitleSelector?: string;
+  fmmWebScrapeLinkSelector?: string;
+  fmmWebScrapeSummarySelector?: string;
+  fmmWebScrapeDateSelector?: string;
 }
 
 export type UpdatedOpmlFeedSummary = {
@@ -1162,6 +1201,27 @@ export function parseOpml(xml: string): OpmlOutline[] {
         const fmmSuspendedReason = getAttr(child, 'fmmSuspendedReason');
         const fmmRedirectedFromUrl = getAttr(child, 'fmmRedirectedFromUrl');
         const fmmAuthUsername = getAttr(child, 'fmmAuthUsername');
+        const fmmSourceType = getAttr(child, 'fmmSourceType');
+        const fmmWebScrapeItemSelector = getAttr(
+          child,
+          'fmmWebScrapeItemSelector',
+        );
+        const fmmWebScrapeTitleSelector = getAttr(
+          child,
+          'fmmWebScrapeTitleSelector',
+        );
+        const fmmWebScrapeLinkSelector = getAttr(
+          child,
+          'fmmWebScrapeLinkSelector',
+        );
+        const fmmWebScrapeSummarySelector = getAttr(
+          child,
+          'fmmWebScrapeSummarySelector',
+        );
+        const fmmWebScrapeDateSelector = getAttr(
+          child,
+          'fmmWebScrapeDateSelector',
+        );
         outlines.push({
           text,
           xmlUrl,
@@ -1196,6 +1256,22 @@ export function parseOpml(xml: string): OpmlOutline[] {
             ? { fmmRedirectedFromUrl }
             : {}),
           ...(fmmAuthUsername !== undefined ? { fmmAuthUsername } : {}),
+          ...(fmmSourceType !== undefined ? { fmmSourceType } : {}),
+          ...(fmmWebScrapeItemSelector !== undefined
+            ? { fmmWebScrapeItemSelector }
+            : {}),
+          ...(fmmWebScrapeTitleSelector !== undefined
+            ? { fmmWebScrapeTitleSelector }
+            : {}),
+          ...(fmmWebScrapeLinkSelector !== undefined
+            ? { fmmWebScrapeLinkSelector }
+            : {}),
+          ...(fmmWebScrapeSummarySelector !== undefined
+            ? { fmmWebScrapeSummarySelector }
+            : {}),
+          ...(fmmWebScrapeDateSelector !== undefined
+            ? { fmmWebScrapeDateSelector }
+            : {}),
         });
       }
 
@@ -1424,10 +1500,24 @@ function resolveUpdatedHttpUrl(
 }
 
 type PreloadedOpmlFeedRow = ExistingOpmlFeedRow & {
-  source_type: string | null;
-  source_metadata: string | null;
   _order: number;
 };
+
+function isWebScrapeOpmlOutline(
+  outline: Pick<OpmlOutline, 'fmmSourceType'>,
+): boolean {
+  return outline.fmmSourceType?.trim().toLowerCase() === 'web_scrape';
+}
+
+function validateOpmlWebScrapeSelectors(outline: OpmlOutline) {
+  return validateWebScrapeSelectors({
+    item_selector: outline.fmmWebScrapeItemSelector ?? '',
+    title_selector: outline.fmmWebScrapeTitleSelector ?? '',
+    link_selector: outline.fmmWebScrapeLinkSelector ?? '',
+    summary_selector: outline.fmmWebScrapeSummarySelector ?? '',
+    date_selector: outline.fmmWebScrapeDateSelector ?? '',
+  });
+}
 
 type ResolvedOpmlOutlineUrl = {
   extractedCredentials: ReturnType<typeof extractFeedUrlCredentials>;
@@ -1481,9 +1571,10 @@ function resolveOpmlOutlineUrl(outline: OpmlOutline): ResolvedOpmlOutlineUrl {
   const redirectedFromDirective = parseOpmlRedirectedFromUrl(
     outline.fmmRedirectedFromUrl,
   );
-  const redditSource = isRedditUrl(feedUrl)
-    ? normalizeRedditUrl(feedUrl)
-    : null;
+  const redditSource =
+    !isWebScrapeOpmlOutline(outline) && isRedditUrl(feedUrl)
+      ? normalizeRedditUrl(feedUrl)
+      : null;
   const storedUrl = redditSource?.normalizedUrl || feedUrl;
 
   return {
@@ -2400,6 +2491,8 @@ export function importOpml(
               nextRedirectedFromUrl = redirectedFromDirective.url;
             }
 
+            const existingSourceType = existing.source_type ?? 'rss';
+            let nextSourceType = existingSourceType;
             const existingSourceMetadata = existing.source_metadata ?? '{}';
             const shouldClearPendingRedirect =
               !clampUnreadableSuspension &&
@@ -2408,9 +2501,26 @@ export function importOpml(
                   existingSuspendedReason !== null)) &&
               extractPendingRedirectUrlFromMetadata(existingSourceMetadata) !==
                 null;
-            const nextSourceMetadata = shouldClearPendingRedirect
+            const baseSourceMetadata = shouldClearPendingRedirect
               ? clearPendingRedirectMetadata(existingSourceMetadata)
               : existingSourceMetadata;
+            let nextSourceMetadata = baseSourceMetadata;
+            if (isWebScrapeOpmlOutline(outline)) {
+              const webScrapeValidation =
+                validateOpmlWebScrapeSelectors(outline);
+              if (webScrapeValidation.valid) {
+                nextSourceType = 'web_scrape';
+                nextSourceMetadata = mergeWebScrapeSourceMetadata(
+                  baseSourceMetadata,
+                  webScrapeValidation.selectors,
+                );
+              } else {
+                outlineWarnings.push(
+                  `Ignored invalid web scrape selectors for ${redactUrlCredentials(outline.text || outline.xmlUrl || '')}: ${webScrapeValidation.error}`,
+                );
+              }
+            }
+            const sourceTypeChanged = nextSourceType !== existingSourceType;
 
             const updates: string[] = [];
             const values: Array<string | number | null> = [];
@@ -2423,6 +2533,13 @@ export function importOpml(
                 'fetch_count_since_change = 0',
               );
               values.push(nextUrl);
+            }
+            if (sourceTypeChanged) {
+              updates.push('source_type = ?');
+              values.push(nextSourceType);
+              if (!urlChanged) {
+                updates.push('etag = NULL', 'last_modified_header = NULL');
+              }
             }
             if (nextSourceMetadata !== existingSourceMetadata) {
               updates.push('source_metadata = ?');
@@ -2625,6 +2742,7 @@ export function importOpml(
             feedsById.set(existing.id, {
               ...existing,
               url: nextUrl,
+              source_type: nextSourceType,
               source_metadata: nextSourceMetadata,
               title: nextTitle,
               custom_title: nextCustomTitle,
@@ -2808,10 +2926,26 @@ export function importOpml(
           const initialSiteUrl = safeHttpUrl(outline.htmlUrl) || '';
           const initialIconUrl = safeHttpUrl(outline.fmmIconUrl) || '';
           const initialCategory = normalizeCategory(outline.category);
-          const sourceType = redditSource ? 'reddit' : 'rss';
-          const sourceMetadata = redditSource
-            ? serializeRedditSourceMetadata(redditSource, feedUrl)
-            : '{}';
+          let sourceType: string;
+          let sourceMetadata: string;
+          if (isWebScrapeOpmlOutline(outline)) {
+            const webScrapeValidation = validateOpmlWebScrapeSelectors(outline);
+            if (!webScrapeValidation.valid) {
+              throw new Error(
+                `Invalid web scrape selectors: ${webScrapeValidation.error}`,
+              );
+            }
+            sourceType = 'web_scrape';
+            sourceMetadata = mergeWebScrapeSourceMetadata(
+              '{}',
+              webScrapeValidation.selectors,
+            );
+          } else {
+            sourceType = redditSource ? 'reddit' : 'rss';
+            sourceMetadata = redditSource
+              ? serializeRedditSourceMetadata(redditSource, feedUrl)
+              : '{}';
+          }
 
           runOutlineWrite(() =>
             insertFeedStmt.run(
@@ -3034,6 +3168,7 @@ export function importOpml(
         netResumedSuspended ||
         netUnreadableStateClamped ||
         finalSuspended !== initialSuspended ||
+        (final.source_type ?? 'rss') !== (initial.source_type ?? 'rss') ||
         (final.source_metadata ?? '{}') !== (initial.source_metadata ?? '{}') ||
         (final.redirected_from_url?.trim() || null) !==
           (initial.redirected_from_url?.trim() || null) ||
