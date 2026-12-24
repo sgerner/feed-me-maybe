@@ -1637,6 +1637,8 @@ function readArticleVisibility(
       `
         SELECT a.feed_id,
                a.jev_score,
+               a.read,
+               a.saved,
                a.hidden,
                a.rejected,
                a.thumbs_down,
@@ -1652,6 +1654,8 @@ function readArticleVisibility(
     | {
         feed_id: string;
         jev_score: number | null;
+        read: number | null;
+        saved: number | null;
         hidden: number | null;
         rejected: number | null;
         thumbs_down: number | null;
@@ -1671,7 +1675,8 @@ function readArticleVisibility(
       row.cleared_at == null &&
       !row.hidden &&
       !row.rejected &&
-      !row.thumbs_down,
+      !row.thumbs_down &&
+      (!row.read || Boolean(row.saved)),
   };
 }
 
@@ -6751,6 +6756,7 @@ export function enqueueArticleCrawlBatch(
           offset,
           offset + BATCH_ARTICLE_SELECT_CHUNK_SIZE,
         );
+        const isForced = forceOverwrite || force ? 1 : 0;
         const rows = db
           .prepare(
             `SELECT a.id, a.feed_id, a.body_origin, a.summary, a.content,
@@ -6767,9 +6773,10 @@ export function enqueueArticleCrawlBatch(
              AND a.cleared_at IS NULL
              AND a.hidden = 0
              AND COALESCE(a.rejected, 0) = 0
-             AND COALESCE(a.thumbs_down, 0) = 0`,
+             AND COALESCE(a.thumbs_down, 0) = 0
+             AND (? = 1 OR COALESCE(a.read, 0) = 0 OR COALESCE(a.saved, 0) = 1)`,
           )
-          .all(...chunk, forceOverwrite || force ? 1 : 0) as Array<{
+          .all(...chunk, isForced, isForced) as Array<{
           id: string;
           feed_id: string;
           body_origin: string | null;
@@ -7900,6 +7907,7 @@ export function enqueueAiProcessBatch(
           row.cleared_at != null ||
           row.rejected ||
           row.thumbs_down ||
+          (row.read && !row.saved) ||
           (row.hidden && !row.saved) ||
           (row.hidden &&
             row.saved &&
@@ -8119,7 +8127,8 @@ export function enqueueJevProcessBatch(
              AND a.cleared_at IS NULL
              AND COALESCE(a.hidden, 0) = 0
              AND COALESCE(a.rejected, 0) = 0
-             AND COALESCE(a.thumbs_down, 0) = 0`,
+             AND COALESCE(a.thumbs_down, 0) = 0
+             AND (COALESCE(a.read, 0) = 0 OR COALESCE(a.saved, 0) = 1)`,
           )
           .all(...chunk) as Array<{ id: string; feed_id: string }>;
         for (const row of rows) {

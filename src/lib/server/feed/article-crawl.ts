@@ -483,6 +483,37 @@ export function getArticleCrawlRow(
     .get(articleId) as ArticleCrawlRow | undefined;
 }
 
+function hasAutomatedMarkRead(articleId: string): boolean {
+  const state = getDb()
+    .prepare(
+      `
+        SELECT interaction_type,
+               COALESCE(
+                 json_extract(
+                   CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
+                   '$.auto'
+                 ),
+                 0
+               ) AS is_auto
+        FROM user_interactions
+        WHERE article_id = ?
+          AND interaction_type IN ('read', 'open', 'unread')
+          AND COALESCE(
+            json_extract(
+              CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
+              '$.undone_at'
+            ),
+            0
+          ) = 0
+        ORDER BY timestamp DESC, rowid DESC
+        LIMIT 1
+      `,
+    )
+    .get(articleId) as
+    { interaction_type: string; is_auto: number | boolean | null } | undefined;
+  return state?.interaction_type === 'read' && Number(state.is_auto) === 1;
+}
+
 export function isArticleBlockedForBackgroundCrawl(
   row: Pick<
     ArticleCrawlRow,
@@ -491,6 +522,9 @@ export function isArticleBlockedForBackgroundCrawl(
     Partial<Pick<ArticleCrawlRow, 'saved' | 'content'>>,
 ): boolean {
   if (row.cleared_at != null || row.rejected || row.thumbs_down) {
+    return true;
+  }
+  if (row.read && !row.saved && hasAutomatedMarkRead(row.id)) {
     return true;
   }
   if (!row.hidden) {

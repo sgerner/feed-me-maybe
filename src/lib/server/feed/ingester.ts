@@ -3520,6 +3520,13 @@ export function commitFetchedFeedResult(options: {
           }
         }
 
+        const filterSuppressedReadIds = new Set<string>();
+        for (const readId of filterMarkedReadIds) {
+          if (!filterAutoSavedIds.has(readId)) {
+            filterSuppressedReadIds.add(readId);
+          }
+        }
+
         const remainingNewArticleIds =
           filterHiddenIds.size > 0
             ? newArticleIds.filter((id) => !filterHiddenIds.has(id))
@@ -3527,7 +3534,11 @@ export function commitFetchedFeedResult(options: {
 
         const newIgnoreBodyIds = new Set<string>();
         for (const meta of newlyInsertedMeta) {
-          if (meta.shouldCrawl && !filterHiddenIds.has(meta.articleId)) {
+          if (
+            meta.shouldCrawl &&
+            !filterHiddenIds.has(meta.articleId) &&
+            !filterSuppressedReadIds.has(meta.articleId)
+          ) {
             newIgnoreBodyIds.add(meta.articleId);
           }
         }
@@ -3633,14 +3644,18 @@ export function commitFetchedFeedResult(options: {
           }
           if (isVisible) {
             visibleNewArticleIds.push(articleId);
-            if (shouldCrawl) {
-              crawlCandidateIds.push(articleId);
-              deferredBodyPrefIds.add(articleId);
+            if (!filterSuppressedReadIds.has(articleId)) {
+              if (shouldCrawl) {
+                crawlCandidateIds.push(articleId);
+                deferredBodyPrefIds.add(articleId);
+              }
+              if (queueAi && hasAnalysisText) {
+                aiCandidateIds.push(articleId);
+              }
+              rankingArticleIds.add(articleId);
+            } else {
+              rankingArticleIds.delete(articleId);
             }
-            if (queueAi && hasAnalysisText) {
-              aiCandidateIds.push(articleId);
-            }
-            rankingArticleIds.add(articleId);
           } else {
             rankingArticleIds.delete(articleId);
           }

@@ -16728,4 +16728,86 @@ describe('feed job queue', () => {
       feedId: 'failed-ai-unscored-feed',
     });
   });
+
+  it('skips read unsaved articles in crawl, AI, and Jev batch enqueue helpers while keeping saved articles and forced crawls eligible', async () => {
+    const {
+      enqueueAiProcessBatch,
+      enqueueArticleCrawlBatch,
+      enqueueJevProcess,
+      enqueueJevProcessBatch,
+      ARTICLE_CRAWL_JOB_TYPE,
+      AI_PROCESS_JOB_TYPE,
+      JEV_PROCESS_JOB_TYPE,
+    } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = 1_900_000_000_000;
+
+    jevMocks.isRankingProviderConfigured.mockReturnValue(true);
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
+       VALUES ('read-gate-feed', 'https://read-gate.example/rss', 'Read Gate Feed', 1, 1, ?, ?)`,
+    ).run(now, now);
+
+    db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, summary, content, read, saved, hidden, published_at, fetched_at, created_at, updated_at)
+       VALUES
+         ('read-unsaved-art', 'read-gate-feed', 'https://read-gate.example/1', 'Read Unsaved', 'Teaser', '<p>Short.</p>', 1, 0, 0, ?, ?, ?, ?),
+         ('read-saved-art', 'read-gate-feed', 'https://read-gate.example/2', 'Read Saved', 'Teaser', '', 1, 1, 0, ?, ?, ?, ?),
+         ('unread-art', 'read-gate-feed', 'https://read-gate.example/3', 'Unread', 'Teaser', '<p>Short.</p>', 0, 0, 0, ?, ?, ?, ?)`,
+    ).run(now, now, now, now, now, now, now, now, now, now, now, now);
+
+    const ids = ['read-unsaved-art', 'read-saved-art', 'unread-art'];
+
+    expect(
+      enqueueArticleCrawlBatch(ids, { feedId: 'read-gate-feed', now }),
+    ).toBe(2);
+    expect(enqueueAiProcessBatch(ids, { feedId: 'read-gate-feed', now })).toBe(
+      2,
+    );
+    expect(enqueueJevProcessBatch(ids, { feedId: 'read-gate-feed', now })).toBe(
+      2,
+    );
+    expect(
+      enqueueJevProcess('read-unsaved-art', { feedId: 'read-gate-feed', now }),
+    ).toBeNull();
+
+    const queuedIdsByType = (type: string) =>
+      db
+        .prepare(
+          `SELECT json_extract(payload, '$.articleId') AS article_id
+           FROM jobs
+           WHERE type = ? AND status = 'queued'
+           ORDER BY article_id ASC`,
+        )
+        .pluck()
+        .all(type) as string[];
+
+    expect(queuedIdsByType(ARTICLE_CRAWL_JOB_TYPE)).toEqual([
+      'read-saved-art',
+      'unread-art',
+    ]);
+    expect(queuedIdsByType(AI_PROCESS_JOB_TYPE)).toEqual([
+      'read-saved-art',
+      'unread-art',
+    ]);
+    expect(queuedIdsByType(JEV_PROCESS_JOB_TYPE)).toEqual([
+      'read-saved-art',
+      'unread-art',
+    ]);
+
+    // Forced recrawl still allows read unsaved articles
+    expect(
+      enqueueArticleCrawlBatch(['read-unsaved-art'], {
+        feedId: 'read-gate-feed',
+        force: true,
+        now: now + 10,
+      }),
+    ).toBe(1);
+    expect(queuedIdsByType(ARTICLE_CRAWL_JOB_TYPE)).toContain(
+      'read-unsaved-art',
+    );
+  });
 });
