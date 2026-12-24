@@ -206,6 +206,8 @@ function getReaderProfile(): Record<string, unknown> {
   const revision = getRankingFeedbackRevision();
   const notResetMeta = (column: string) =>
     `COALESCE(json_extract(CASE WHEN json_valid(${column}) THEN ${column} ELSE '{}' END, '$.training_reset_at'), 0) = 0`;
+  const notAutoMeta = (column: string) =>
+    `COALESCE(json_extract(CASE WHEN json_valid(${column}) THEN ${column} ELSE '{}' END, '$.auto'), 0) = 0`;
   const stats = db
     .prepare(
       `SELECT
@@ -237,6 +239,7 @@ function getReaderProfile(): Record<string, unknown> {
              ) AS undone_at
            FROM user_interactions
            WHERE ${notResetMeta('metadata')}
+             AND ${notAutoMeta('metadata')}
          )
        ) ui,
        (
@@ -317,6 +320,7 @@ function getReaderProfile(): Record<string, unknown> {
         JOIN feeds f ON f.id = a.feed_id
         WHERE ui.interaction_type IN ('open', 'read', 'thumbs_up', 'boost', 'save')
           AND ${notResetMeta('ui.metadata')}
+          AND ${notAutoMeta('ui.metadata')}
           AND COALESCE(a.thumbs_down, 0) = 0
           AND COALESCE(a.rejected, 0) = 0
           AND COALESCE(
@@ -434,6 +438,7 @@ function getArticle(articleId: string): ArticleJevRow | undefined {
         WHERE a.id = ?
           AND f.enabled = 1
           AND a.cleared_at IS NULL
+          AND (COALESCE(a.read, 0) = 0 OR COALESCE(a.saved, 0) = 1)
       `,
     )
     .get(articleId) as ArticleJevRow | undefined;

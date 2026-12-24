@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
+import { settlePendingAiMetadataIfIneligibleForArticles } from '#lib/server/ai/eligibility.ts';
 import { parseJsonTextArray, stripHtml } from '#lib/server/normalization.ts';
 import { isArticleExemptFromAutoHide } from '#lib/server/preferences.ts';
 import {
@@ -1012,6 +1013,13 @@ export function applyFeedMuteRuleToArticles(
   const deleteRankingQueueStmt = db.prepare(
     'DELETE FROM ranking_refresh_queue WHERE article_id = ?',
   );
+  const cancelQueuedArticleWorkStmt = db.prepare(
+    `DELETE FROM jobs
+     WHERE status = 'queued'
+       AND type IN ('article_crawl', 'ai_process', 'jev_process')
+       AND json_valid(payload) = 1
+       AND json_extract(payload, '$.articleId') = ?`,
+  );
 
   for (const article of articles) {
     const decision = evaluateFeedFilterRules(article, {
@@ -1031,8 +1039,13 @@ export function applyFeedMuteRuleToArticles(
         serializeFilterRuleMetadata('block', decision.matchedRule, 'feed'),
       );
       deleteRankingQueueStmt.run(article.id);
+      cancelQueuedArticleWorkStmt.run(article.id);
       hiddenIds.add(article.id);
     }
+  }
+
+  if (hiddenIds.size > 0) {
+    settlePendingAiMetadataIfIneligibleForArticles([...hiddenIds], now, db);
   }
 
   return hiddenIds;

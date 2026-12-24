@@ -2905,7 +2905,7 @@ describe('feed settings, refresh, and batch APIs', () => {
       'Saved Body Article',
       'Teaser',
       '<p>User saved existing article body that must not be overwritten.</p>',
-      'summary',
+      'full',
       0,
       1,
       0,
@@ -6883,5 +6883,182 @@ describe('feed settings, refresh, and batch APIs', () => {
     const tooLongPayload = await tooLongRes.json();
     expect(tooLongPayload.field).toBe('block_rules');
     expect(tooLongPayload.error).toContain(String(MAX_FEED_FILTER_RULES_CHARS));
+  });
+
+  it('POST /api/feeds/[id]/mute-rule cancels queued article jobs and settles pending AI metadata while keeping processing, non-matching, and exempt articles intact', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { POST } = await import('./[id]/mute-rule/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?)`,
+    ).run(
+      'feed-mute-jobs',
+      'https://example.com/mute-jobs.xml',
+      'Mute Jobs Feed',
+      now,
+      now,
+    );
+
+    const insertArticle = db.prepare(
+      `INSERT INTO articles (
+         id, feed_id, url, title, author, categories, read, saved, hidden, state_version, fetched_at, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?, ?, ?)`,
+    );
+    insertArticle.run(
+      'art-api-muted',
+      'feed-mute-jobs',
+      'https://example.com/mj-1',
+      'Muted Post',
+      'Noisy Author',
+      JSON.stringify(['Promo']),
+      0,
+      0,
+      now,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'art-api-processing',
+      'feed-mute-jobs',
+      'https://example.com/mj-2',
+      'Processing Post',
+      'Noisy Author',
+      JSON.stringify(['Promo']),
+      0,
+      0,
+      now,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'art-api-other',
+      'feed-mute-jobs',
+      'https://example.com/mj-3',
+      'Other Author Post',
+      'Quiet Author',
+      JSON.stringify(['Tech']),
+      0,
+      0,
+      now,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'art-api-saved',
+      'feed-mute-jobs',
+      'https://example.com/mj-4',
+      'Saved Exempt Post',
+      'Noisy Author',
+      JSON.stringify(['Promo']),
+      0,
+      1,
+      now,
+      now,
+      now,
+    );
+
+    const insertMeta = db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, processed_at, created_at)
+       VALUES (?, ?, '', 'pending', NULL, ?)`,
+    );
+    insertMeta.run('meta-api-muted', 'art-api-muted', now);
+    insertMeta.run('meta-api-processing', 'art-api-processing', now);
+    insertMeta.run('meta-api-other', 'art-api-other', now);
+    insertMeta.run('meta-api-saved', 'art-api-saved', now);
+
+    const insertJob = db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
+       VALUES (?, ?, ?, ?, 0, 3, ?)`,
+    );
+    insertJob.run(
+      'api-muted-crawl',
+      'article_crawl',
+      'queued',
+      JSON.stringify({ articleId: 'art-api-muted' }),
+      now,
+    );
+    insertJob.run(
+      'api-muted-ai',
+      'ai_process',
+      'queued',
+      JSON.stringify({ articleId: 'art-api-muted' }),
+      now,
+    );
+    insertJob.run(
+      'api-muted-jev',
+      'jev_process',
+      'queued',
+      JSON.stringify({ articleId: 'art-api-muted' }),
+      now,
+    );
+    insertJob.run(
+      'api-proc-ai',
+      'ai_process',
+      'processing',
+      JSON.stringify({ articleId: 'art-api-processing' }),
+      now,
+    );
+    insertJob.run(
+      'api-proc-jev',
+      'jev_process',
+      'queued',
+      JSON.stringify({ articleId: 'art-api-processing' }),
+      now,
+    );
+    insertJob.run(
+      'api-other-ai',
+      'ai_process',
+      'queued',
+      JSON.stringify({ articleId: 'art-api-other' }),
+      now,
+    );
+    insertJob.run(
+      'api-saved-ai',
+      'ai_process',
+      'queued',
+      JSON.stringify({ articleId: 'art-api-saved' }),
+      now,
+    );
+
+    const res = await POST(
+      requestEvent(
+        'POST',
+        { field: 'author', value: 'Noisy Author' },
+        { id: 'feed-mute-jobs' },
+      ),
+    );
+    expect(res.status).toBe(200);
+    const payload = await res.json();
+    expect(payload.success).toBe(true);
+    expect([...payload.hiddenArticleIds].sort()).toEqual([
+      'art-api-muted',
+      'art-api-processing',
+    ]);
+
+    const remainingJobs = (
+      db.prepare('SELECT id FROM jobs ORDER BY id').all() as Array<{
+        id: string;
+      }>
+    ).map((r) => r.id);
+    expect(remainingJobs).toEqual([
+      'api-other-ai',
+      'api-proc-ai',
+      'api-saved-ai',
+    ]);
+
+    const statuses = db
+      .prepare(
+        'SELECT article_id, analysis_status FROM article_ai_metadata ORDER BY article_id',
+      )
+      .all() as Array<{ article_id: string; analysis_status: string }>;
+    expect(statuses).toEqual([
+      { article_id: 'art-api-muted', analysis_status: 'skipped' },
+      { article_id: 'art-api-other', analysis_status: 'pending' },
+      { article_id: 'art-api-processing', analysis_status: 'pending' },
+      { article_id: 'art-api-saved', analysis_status: 'pending' },
+    ]);
   });
 });

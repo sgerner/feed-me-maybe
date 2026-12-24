@@ -8,6 +8,10 @@
     validateArticleTag,
   } from '#lib/article-tags.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import {
+    clearSessionExpired,
+    markSessionExpired,
+  } from '#lib/client/session-auth.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
 
   let {
@@ -34,8 +38,13 @@
   let inputValue = $state('');
   let highlightedIndex = $state(-1);
   let busy = $state(false);
+  let browserOffline = $state(
+    typeof navigator !== 'undefined' && navigator.onLine === false,
+  );
   let inputEl = $state<HTMLInputElement | null>(null);
   let containerEl = $state<HTMLElement | null>(null);
+
+  const isDisabled = $derived(disabled || browserOffline);
 
   const normalizedExistingKeys = $derived(
     new Set(tags.map((tag) => normalizeArticleTagKey(tag))),
@@ -62,8 +71,41 @@
 
   const canAddMore = $derived(tags.length < MAX_ARTICLE_TAGS_PER_ARTICLE);
 
+  $effect(() => {
+    if (
+      typeof window === 'undefined' ||
+      typeof window.addEventListener !== 'function'
+    ) {
+      return;
+    }
+    const syncOnlineState = () => {
+      browserOffline =
+        typeof navigator !== 'undefined' && navigator.onLine === false;
+    };
+    syncOnlineState();
+    window.addEventListener('online', syncOnlineState);
+    window.addEventListener('offline', syncOnlineState);
+    return () => {
+      window.removeEventListener('online', syncOnlineState);
+      window.removeEventListener('offline', syncOnlineState);
+    };
+  });
+
+  $effect(() => {
+    if (isDisabled && editorOpen) {
+      closeEditor();
+    }
+  });
+
+  function checkOffline(): boolean {
+    const offline =
+      typeof navigator !== 'undefined' && navigator.onLine === false;
+    browserOffline = offline;
+    return offline;
+  }
+
   async function openEditor(): Promise<void> {
-    if (disabled || !canAddMore) return;
+    if (isDisabled || checkOffline() || !canAddMore) return;
     editorOpen = true;
     highlightedIndex = -1;
     await tick();
@@ -77,7 +119,7 @@
   }
 
   async function submitTag(rawValue: string): Promise<void> {
-    if (disabled || busy) return;
+    if (isDisabled || checkOffline() || busy) return;
     const validated = validateArticleTag(rawValue);
     if (!validated.ok) {
       addToast(validated.error, 'error');
@@ -97,7 +139,6 @@
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ tag: validated.value.tag }),
-          timeoutMs: null,
         },
       );
       const payload = (await res.json().catch(() => ({}))) as {
@@ -105,9 +146,13 @@
         error?: string;
       };
       if (!res.ok) {
+        if (res.status === 401) {
+          markSessionExpired();
+        }
         addToast(payload.error || 'Failed to add tag', 'error');
         return;
       }
+      clearSessionExpired();
       const nextTags = Array.isArray(payload.tags) ? payload.tags : tags;
       onTagsChange?.(articleId, nextTags);
       inputValue = '';
@@ -126,7 +171,7 @@
   }
 
   async function removeTag(tag: string): Promise<void> {
-    if (disabled || busy) return;
+    if (isDisabled || checkOffline() || busy) return;
     busy = true;
     try {
       const res = await fetchWithCsrf(
@@ -135,7 +180,6 @@
           method: 'DELETE',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ tag }),
-          timeoutMs: null,
         },
       );
       const payload = (await res.json().catch(() => ({}))) as {
@@ -143,9 +187,13 @@
         error?: string;
       };
       if (!res.ok) {
+        if (res.status === 401) {
+          markSessionExpired();
+        }
         addToast(payload.error || 'Failed to remove tag', 'error');
         return;
       }
+      clearSessionExpired();
       const nextTags = Array.isArray(payload.tags) ? payload.tags : tags;
       onTagsChange?.(articleId, nextTags);
     } catch {
@@ -249,7 +297,7 @@
       {:else}
         <span>#{tag}</span>
       {/if}
-      {#if !disabled}
+      {#if !isDisabled}
         <button
           type="button"
           data-article-tag-remove={tag}
@@ -267,7 +315,7 @@
     </span>
   {/each}
 
-  {#if !disabled && canAddMore}
+  {#if !isDisabled && canAddMore}
     {#if editorOpen}
       <div class="relative inline-flex items-center gap-1">
         <input
@@ -295,14 +343,29 @@
           disabled={busy || !inputValue.trim()}
           aria-label="Save tag"
           class={compact
-            ? 'inline-flex h-6 items-center rounded-full border border-primary-400/40 bg-primary-500/20 px-2 text-[11px] font-medium text-primary-100 transition-colors hover:bg-primary-500/30 disabled:opacity-40'
-            : 'inline-flex h-7 items-center rounded-full border border-primary-400/40 bg-primary-500/20 px-2.5 text-xs font-medium text-primary-100 transition-colors hover:bg-primary-500/30 disabled:opacity-40'}
+            ? 'inline-flex h-6 items-center justify-center rounded-full border border-primary-400/40 bg-primary-500/20 px-2 text-[11px] font-medium text-primary-100 transition-colors hover:bg-primary-500/30 disabled:opacity-40'
+            : 'inline-flex h-7 items-center justify-center rounded-full border border-primary-400/40 bg-primary-500/20 px-2.5 text-xs font-medium text-primary-100 transition-colors hover:bg-primary-500/30 disabled:opacity-40'}
           onclick={(e) => {
             e.stopPropagation();
             void submitTag(inputValue);
           }}
         >
           Add
+        </button>
+        <button
+          type="button"
+          data-article-tag-cancel
+          disabled={busy}
+          aria-label="Cancel adding tag"
+          class={compact
+            ? 'inline-flex h-6 items-center justify-center rounded-full border border-white/15 bg-white/[0.04] px-2 text-[11px] font-medium text-surface-300 transition-colors hover:border-white/30 hover:bg-white/[0.08] hover:text-surface-100 disabled:opacity-40'
+            : 'inline-flex h-7 items-center justify-center rounded-full border border-white/15 bg-white/[0.04] px-2.5 text-xs font-medium text-surface-300 transition-colors hover:border-white/30 hover:bg-white/[0.08] hover:text-surface-100 disabled:opacity-40'}
+          onclick={(e) => {
+            e.stopPropagation();
+            closeEditor();
+          }}
+        >
+          Cancel
         </button>
         {#if filteredSuggestions.length > 0}
           <div
@@ -324,6 +387,8 @@
                 }`}
                 onmousedown={(e) => {
                   e.preventDefault();
+                }}
+                onclick={(e) => {
                   e.stopPropagation();
                   void submitTag(suggestion);
                 }}

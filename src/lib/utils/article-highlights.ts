@@ -15,6 +15,28 @@ export interface ArticleHighlight {
   updatedAt: number;
 }
 
+export interface HighlightWithArticle extends ArticleHighlight {
+  articleTitle: string;
+  articleUrl: string;
+  articlePublishedAt: number | null;
+  feedId: string;
+  feedTitle: string;
+  articleTags: string[];
+}
+
+export interface HighlightFeedOption {
+  id: string;
+  title: string;
+  count: number;
+}
+
+export interface HighlightListResult {
+  highlights: HighlightWithArticle[];
+  total: number;
+  hasMore: boolean;
+  nextCursor: string | null;
+}
+
 export interface ArticleMarkdownHighlight {
   quoteText: string;
   note?: string | null;

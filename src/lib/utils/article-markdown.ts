@@ -800,7 +800,7 @@ export function serializeArticleToMarkdown(
   return sections.join('\n\n').trim();
 }
 
-function formatHighlightBlockquote(quoteText: string): string {
+export function formatHighlightBlockquote(quoteText: string): string {
   const normalized = quoteText.replace(/\r\n?/g, '\n').trim();
   if (!normalized) return '';
   const rawLines = normalized.split('\n');
@@ -821,6 +821,21 @@ function formatHighlightBlockquote(quoteText: string): string {
   return quotedLines.join('\n');
 }
 
+function formatHighlightEntry(highlight: ArticleMarkdownHighlight): string {
+  const blockquote = formatHighlightBlockquote(highlight.quoteText ?? '');
+  if (!blockquote) return '';
+
+  const rawNote = (highlight.note ?? '').replace(/\r\n?/g, '\n').trim();
+  if (rawNote) {
+    const safeNote = rawNote
+      .split('\n')
+      .map((line) => escapeMarkdownPlainText(line.trimEnd()))
+      .join('\n');
+    return `${blockquote}\n\nNote: ${safeNote}`;
+  }
+  return blockquote;
+}
+
 function formatHighlightsMarkdownSection(
   highlights: readonly ArticleMarkdownHighlight[] | null | undefined,
 ): string {
@@ -830,18 +845,9 @@ function formatHighlightsMarkdownSection(
 
   const entries: string[] = [];
   for (const highlight of highlights) {
-    const blockquote = formatHighlightBlockquote(highlight.quoteText ?? '');
-    if (!blockquote) continue;
-
-    const rawNote = (highlight.note ?? '').replace(/\r\n?/g, '\n').trim();
-    if (rawNote) {
-      const safeNote = rawNote
-        .split('\n')
-        .map((line) => escapeMarkdownPlainText(line.trimEnd()))
-        .join('\n');
-      entries.push(`${blockquote}\n\nNote: ${safeNote}`);
-    } else {
-      entries.push(blockquote);
+    const entry = formatHighlightEntry(highlight);
+    if (entry) {
+      entries.push(entry);
     }
   }
 
@@ -850,6 +856,82 @@ function formatHighlightsMarkdownSection(
   }
 
   return `## Highlights\n\n${entries.join('\n\n')}`;
+}
+
+export interface CrossArticleMarkdownHighlight extends ArticleMarkdownHighlight {
+  articleId: string;
+  articleTitle?: string | null;
+  articleUrl?: string | null;
+  feedTitle?: string | null;
+}
+
+/**
+ * Formats a cross-article list of highlights into a single Markdown document
+ * grouped by article (in order of first appearance), including each article's
+ * title, feed name, and source URL while escaping raw angle brackets.
+ */
+export function formatCrossArticleHighlightsMarkdown(
+  highlights: readonly CrossArticleMarkdownHighlight[] | null | undefined,
+): string {
+  const sections: string[] = ['# Highlights'];
+  if (!highlights || highlights.length === 0) {
+    return `${sections[0]}\n`;
+  }
+
+  const groups = new Map<
+    string,
+    {
+      title: string;
+      feedTitle: string;
+      url: string;
+      entries: string[];
+    }
+  >();
+
+  for (const item of highlights) {
+    const entry = formatHighlightEntry(item);
+    if (!entry) continue;
+
+    let group = groups.get(item.articleId);
+    if (!group) {
+      const title =
+        escapeMarkdownPlainText(normalizeInlineText(item.articleTitle ?? '')) ||
+        'Untitled';
+      const feedTitle = escapeMarkdownPlainText(
+        normalizeInlineText(item.feedTitle ?? ''),
+      );
+      const rawUrl = (item.articleUrl ?? '').trim();
+      const cleanUrl = rawUrl
+        ? escapeMarkdownPlainText(stripTrackingParamsFromUrl(rawUrl))
+        : '';
+      group = {
+        title,
+        feedTitle,
+        url: cleanUrl,
+        entries: [],
+      };
+      groups.set(item.articleId, group);
+    }
+    group.entries.push(entry);
+  }
+
+  for (const group of groups.values()) {
+    const articleParts: string[] = [`## ${group.title}`];
+    const metaLines: string[] = [];
+    if (group.feedTitle) {
+      metaLines.push(`- Source: ${group.feedTitle}`);
+    }
+    if (group.url) {
+      metaLines.push(`- URL: ${group.url}`);
+    }
+    if (metaLines.length > 0) {
+      articleParts.push(metaLines.join('\n'));
+    }
+    articleParts.push(group.entries.join('\n\n'));
+    sections.push(articleParts.join('\n\n'));
+  }
+
+  return `${sections.join('\n\n')}\n`;
 }
 
 /**

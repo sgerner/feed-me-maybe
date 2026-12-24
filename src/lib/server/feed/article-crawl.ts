@@ -396,7 +396,7 @@ export function shouldExtractArticleFullText(article: {
   feed_css_selector?: unknown;
   feed_remove_selector?: unknown;
 }): boolean {
-  if (article.saved && hasNonEmptyArticleBody(article.content)) {
+  if (article.saved && hasStoredFullArticleText(article)) {
     return false;
   }
 
@@ -483,27 +483,65 @@ export function getArticleCrawlRow(
     .get(articleId) as ArticleCrawlRow | undefined;
 }
 
+function hasAutomatedMarkRead(articleId: string): boolean {
+  const state = getDb()
+    .prepare(
+      `
+        SELECT interaction_type,
+               COALESCE(
+                 json_extract(
+                   CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
+                   '$.auto'
+                 ),
+                 0
+               ) AS is_auto
+        FROM user_interactions
+        WHERE article_id = ?
+          AND interaction_type IN ('read', 'open', 'unread')
+          AND COALESCE(
+            json_extract(
+              CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
+              '$.undone_at'
+            ),
+            0
+          ) = 0
+        ORDER BY timestamp DESC, rowid DESC
+        LIMIT 1
+      `,
+    )
+    .get(articleId) as
+    { interaction_type: string; is_auto: number | boolean | null } | undefined;
+  return state?.interaction_type === 'read' && Number(state.is_auto) === 1;
+}
+
 export function isArticleBlockedForBackgroundCrawl(
   row: Pick<
     ArticleCrawlRow,
     'id' | 'read' | 'hidden' | 'rejected' | 'thumbs_down' | 'cleared_at'
   > &
-    Partial<Pick<ArticleCrawlRow, 'saved' | 'content'>>,
+    Partial<
+      Pick<ArticleCrawlRow, 'saved' | 'content' | 'summary' | 'body_origin'>
+    >,
 ): boolean {
   if (row.cleared_at != null || row.rejected || row.thumbs_down) {
+    return true;
+  }
+  if (row.read && !row.saved && hasAutomatedMarkRead(row.id)) {
     return true;
   }
   if (!row.hidden) {
     return false;
   }
-  if (Boolean(row.saved) && !hasNonEmptyArticleBody(row.content)) {
-    return false;
-  }
+  // Preserve the saved empty-stub recovery path. Upgrading existing text
+  // must still respect an explicit hide.
+  if (row.saved && !hasNonEmptyArticleBody(row.content)) return false;
+  if (hasExplicitHide(row.id)) return true;
+  if (row.saved && !hasStoredFullArticleText(row)) return false;
   // `hide_on_open = 'true'` marks read=1 and hidden=1 when opening an article
   // in app mode without an explicit `hide` interaction. Allow those reader-open
-  // crawls to finish in the background while still skipping explicitly hidden
-  // or unread model-hidden rows.
-  if (Boolean(row.read) && !hasExplicitHide(row.id)) {
+  // crawls and saved-summary upgrades to finish in the background while still
+  // skipping unread model-hidden rows.
+  if (row.read) {
     return false;
   }
   return true;
@@ -525,10 +563,7 @@ function getCrawlSkipOutcome(
     !options.allowSavedUpgrade &&
     !options.force &&
     row.saved &&
-    (Boolean(options.forceOverwrite) ||
-      (options.interactive
-        ? hasStoredFullArticleText(row)
-        : hasNonEmptyArticleBody(row.content)))
+    (Boolean(options.forceOverwrite) || hasStoredFullArticleText(row))
   ) {
     return { status: 'skipped', upgraded: false, reason: 'article_saved' };
   }

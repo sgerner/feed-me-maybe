@@ -1317,4 +1317,136 @@ describe('offline reader transitions, neighbor filtering, dismissals, and mode g
     expect(videoErr?.getAttribute('role')).toBe('alert');
     expect(videoErr?.textContent).toContain('Unable to play this video');
   });
+
+  it('persists reader tag edits to IndexedDB via cacheArticles and shows updated tags in offline fallback with editing disabled', async () => {
+    const baseArticle = makeArticle('art-tag-reader', 'Reader Tagged Story', {
+      saved: true,
+      user_tags: ['initial'],
+    });
+    offlineState.articles.set(baseArticle.id, baseArticle);
+
+    Object.defineProperty(globalThis.navigator, 'onLine', {
+      configurable: true,
+      value: true,
+    });
+    pageState.page.url = new URL(
+      'http://localhost/articles/art-tag-reader?from=%2Fsaved',
+    );
+
+    const onlineBox = createReactiveBox({
+      article: {
+        ...baseArticle,
+        explicitly_hidden: false,
+      },
+      allTags: ['initial'],
+      effectiveMode: 'app' as const,
+      neighbors: { previous: null, next: null },
+      returnPath: '/saved',
+      archiveFailed: false,
+      markedReadOnOpen: false,
+      offlineFallback: false,
+      crawlStatus: 'idle' as const,
+    });
+
+    mounted = mount(ReaderPage, {
+      target: env.container,
+      props: {
+        get data() {
+          return onlineBox.current;
+        },
+      },
+    });
+    flushSync();
+
+    const addTrigger = env.container.querySelector<HTMLButtonElement>(
+      '[data-article-tag-add-trigger]',
+    );
+    expect(addTrigger).toBeTruthy();
+    addTrigger!.click();
+    flushSync();
+    await tick();
+
+    const tagInput = env.container.querySelector<HTMLInputElement>(
+      '[data-article-tag-input]',
+    );
+    expect(tagInput).toBeTruthy();
+    tagInput!.value = 'systems';
+    tagInput!.dispatchEvent(new env.window.Event('input', { bubbles: true }));
+    flushSync();
+
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      new Response(JSON.stringify({ tags: ['initial', 'systems'] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    const submitBtn = env.container.querySelector<HTMLButtonElement>(
+      '[data-article-tag-submit]',
+    );
+    expect(submitBtn).toBeTruthy();
+    submitBtn!.click();
+    flushSync();
+
+    await vi.waitFor(() => {
+      expect(offlineMocks.cacheArticles).toHaveBeenCalledWith(
+        'admin',
+        expect.arrayContaining([
+          expect.objectContaining({
+            id: 'art-tag-reader',
+            user_tags: ['initial', 'systems'],
+          }),
+        ]),
+      );
+    });
+    expect(offlineState.articles.get('art-tag-reader')?.user_tags).toEqual([
+      'initial',
+      'systems',
+    ]);
+
+    await unmount(mounted);
+    mounted = null;
+
+    // Reopen the same article in offline reader fallback using the cached record.
+    Object.defineProperty(globalThis.navigator, 'onLine', {
+      configurable: true,
+      value: false,
+    });
+    const cachedRecord = offlineState.articles.get('art-tag-reader')!;
+    const offlineBox = createReactiveBox({
+      article: {
+        ...cachedRecord,
+        explicitly_hidden: false,
+      },
+      effectiveMode: 'app' as const,
+      neighbors: { previous: null, next: null },
+      returnPath: '/saved',
+      archiveFailed: false,
+      markedReadOnOpen: false,
+      offlineFallback: true,
+      crawlStatus: 'idle' as const,
+    });
+
+    mounted = mount(ReaderPage, {
+      target: env.container,
+      props: {
+        get data() {
+          return offlineBox.current;
+        },
+      },
+    });
+    flushSync();
+
+    expect(
+      env.container.querySelector('[data-article-tag-pill="initial"]'),
+    ).toBeTruthy();
+    expect(
+      env.container.querySelector('[data-article-tag-pill="systems"]'),
+    ).toBeTruthy();
+    // Editing remains disabled in offline reader mode.
+    expect(
+      env.container.querySelector('[data-article-tag-add-trigger]'),
+    ).toBeNull();
+    expect(env.container.querySelector('[data-article-tag-remove]')).toBeNull();
+  });
 });

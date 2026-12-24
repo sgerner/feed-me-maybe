@@ -114,15 +114,18 @@ import {
   getCachedLayoutFeedSummary,
   getCachedHistoryArticles,
   getCachedSavedArticles,
+  getClearGeneration,
   getOfflineGlobalSettings,
   getOfflineStorageSummary,
   getScheduledHeroImagePrefetchPromise,
   getProtectedSavedState,
+  OFFLINE_ARTICLES_CHANGED_EVENT,
   persistOfflineGlobalSettings,
   reconcileArticlesWithOfflineState,
   reconcileCachedFeed,
   reconcileCachedFeeds,
   reconcileCachedFeedUpdates,
+  reconcileMutedArticlesInCache,
   refreshOfflineArticleBodies,
   syncOfflineFeedAction,
   syncOfflineFeedUpdates,
@@ -9475,6 +9478,262 @@ describe('offline article cache', () => {
     }
   });
 
+  it('normalizes feed_snoozed_until, excludes actively snoozed unread items from storage summary, reconciles feed/digest caches, and refreshes on unsnooze', async () => {
+    vi.stubGlobal('navigator', { onLine: true });
+    try {
+      await activateOfflineUser('reader');
+      const futureSnooze = Date.now() + 24 * 60 * 60 * 1000;
+      const pastSnooze = Date.now() - 60_000;
+      await cacheArticles('reader', [
+        {
+          id: 'snz-unread',
+          feed_id: 'feed-snz',
+          feed_category: 'Systems',
+          feed_enabled: 1,
+          feed_hide_globally: 0,
+          feed_snoozed_until: Number.NaN,
+          url: 'https://snz.example/unread',
+          title: 'Snooze Unread',
+          read: false,
+          saved: false,
+        },
+        {
+          id: 'snz-saved-unread',
+          feed_id: 'feed-snz',
+          feed_category: 'Systems',
+          feed_enabled: 1,
+          feed_hide_globally: 0,
+          feed_snoozed_until: null,
+          url: 'https://snz.example/saved',
+          title: 'Snooze Saved Unread',
+          read: false,
+          saved: true,
+        },
+        {
+          id: 'snz-history',
+          feed_id: 'feed-snz',
+          feed_category: 'Systems',
+          feed_enabled: 1,
+          feed_hide_globally: 0,
+          feed_snoozed_until: null,
+          url: 'https://snz.example/history',
+          title: 'Snooze History',
+          read: true,
+          read_at: 10_000,
+          saved: false,
+        },
+        {
+          id: 'snz-recovery',
+          feed_id: 'feed-snz',
+          feed_category: 'Systems',
+          feed_enabled: 1,
+          feed_hide_globally: 0,
+          feed_snoozed_until: null,
+          url: 'https://snz.example/recovery',
+          title: 'Snooze Recovery',
+          read: false,
+          hidden: true,
+          hide_reason: 'manual_hide',
+          saved: false,
+        },
+        {
+          id: 'expired-snooze-unread',
+          feed_id: 'feed-expired',
+          feed_category: 'Systems',
+          feed_enabled: 1,
+          feed_hide_globally: 0,
+          feed_snoozed_until: pastSnooze,
+          url: 'https://exp.example/unread',
+          title: 'Expired Snooze Unread',
+          read: false,
+          saved: false,
+        },
+      ]);
+
+      // Non-finite feed_snoozed_until normalizes to null; finite timestamp is preserved.
+      expect(
+        (await getCachedArticleById('reader', 'snz-unread'))
+          ?.feed_snoozed_until,
+      ).toBeNull();
+      expect(
+        (await getCachedArticleById('reader', 'expired-snooze-unread'))
+          ?.feed_snoozed_until,
+      ).toBe(pastSnooze);
+
+      await cacheDigest('reader', {
+        id: 'briefing-7',
+        generatedAt: 10_000,
+        payload: {
+          days: 7,
+          allArticles: [
+            {
+              id: 'snz-unread',
+              feed_id: 'feed-snz',
+              read: false,
+              saved: false,
+            },
+            {
+              id: 'expired-snooze-unread',
+              feed_id: 'feed-expired',
+              read: false,
+              saved: false,
+            },
+          ],
+          activeFeeds: [
+            { feedId: 'feed-snz', title: 'Snooze Feed', count: 1 },
+            { feedId: 'feed-expired', title: 'Expired Feed', count: 1 },
+          ],
+        },
+      });
+      await cacheDigest('reader', {
+        id: 'briefing-cat-Systems-7',
+        generatedAt: 10_000,
+        payload: {
+          days: 7,
+          category: 'Systems',
+          allArticles: [
+            {
+              id: 'snz-unread',
+              feed_id: 'feed-snz',
+              read: false,
+              saved: false,
+            },
+            {
+              id: 'expired-snooze-unread',
+              feed_id: 'feed-expired',
+              read: false,
+              saved: false,
+            },
+          ],
+        },
+      });
+
+      const beforeSummary = await getOfflineStorageSummary('reader');
+      expect(beforeSummary.unreadArticleCount).toBe(3);
+      expect(beforeSummary.savedArticleCount).toBe(1);
+
+      // Keep scoped rows while filtering the global summary and digest.
+      await reconcileCachedFeed('reader', 'feed-snz', {
+        type: 'update',
+        enabled: true,
+        snoozedUntil: futureSnooze,
+      });
+
+      expect(
+        (await getCachedArticleById('reader', 'snz-unread'))
+          ?.feed_snoozed_until,
+      ).toBe(futureSnooze);
+      const retainedSaved = await getCachedArticleById(
+        'reader',
+        'snz-saved-unread',
+      );
+      const retainedHistory = await getCachedArticleById(
+        'reader',
+        'snz-history',
+      );
+      const retainedRecovery = await getCachedArticleById(
+        'reader',
+        'snz-recovery',
+      );
+      expect(retainedSaved?.feed_snoozed_until).toBe(futureSnooze);
+      expect(retainedHistory?.feed_snoozed_until).toBe(futureSnooze);
+      expect(retainedRecovery?.feed_snoozed_until).toBe(futureSnooze);
+
+      const afterSnoozeSummary = await getOfflineStorageSummary('reader');
+      expect(afterSnoozeSummary.unreadArticleCount).toBe(1);
+      expect(afterSnoozeSummary.savedArticleCount).toBe(1);
+
+      const digests = await getCachedDigests('reader');
+      const unscopedDigest = digests.find((d) => d.id === 'briefing-7');
+      const unscopedArticles = (
+        unscopedDigest?.payload as { allArticles: Array<{ id: string }> }
+      ).allArticles;
+      expect(unscopedArticles.map((a) => a.id)).toEqual([
+        'expired-snooze-unread',
+      ]);
+
+      const categoryDigest = digests.find(
+        (d) => d.id === 'briefing-cat-Systems-7',
+      );
+      const categoryArticles = (
+        categoryDigest?.payload as { allArticles: Array<{ id: string }> }
+      ).allArticles;
+      expect(categoryArticles.map((a) => a.id)).toEqual([
+        'snz-unread',
+        'expired-snooze-unread',
+      ]);
+
+      // Unsnoozing a disabled feed does NOT trigger online body refresh.
+      const fetchImpl = vi.fn(async () =>
+        Response.json({
+          articles: [
+            {
+              id: 'snz-refreshed',
+              feed_id: 'feed-snz',
+              feed_category: 'Systems',
+              feed_enabled: 1,
+              feed_hide_globally: 0,
+              feed_snoozed_until: null,
+              url: 'https://snz.example/refreshed',
+              title: 'Snooze Refreshed',
+              content: '<p>Refreshed body</p>',
+              read: false,
+            },
+          ],
+          savedArticles: [
+            {
+              id: 'snz-saved-unread',
+              feed_id: 'feed-snz',
+              feed_category: 'Systems',
+              feed_enabled: 1,
+              feed_hide_globally: 0,
+              feed_snoozed_until: null,
+              url: 'https://snz.example/saved',
+              title: 'Snooze Saved Unread',
+              content: '<p>Saved body</p>',
+              read: false,
+              saved: true,
+            },
+          ],
+        }),
+      );
+      await syncOfflineFeedAction(
+        'reader',
+        ['feed-snz'],
+        { type: 'update', enabled: false, snoozedUntil: null },
+        { unsnoozed: true, fetchImpl },
+      );
+      expect(fetchImpl).not.toHaveBeenCalled();
+
+      // Re-snooze then unsnooze on an enabled feed triggers online body refresh.
+      await reconcileCachedFeed('reader', 'feed-snz', {
+        type: 'update',
+        enabled: true,
+        snoozedUntil: futureSnooze,
+      });
+      await syncOfflineFeedAction(
+        'reader',
+        ['feed-snz'],
+        { type: 'update', enabled: true, snoozedUntil: null },
+        { fetchImpl },
+      );
+      await vi.waitFor(async () => {
+        expect(fetchImpl).toHaveBeenCalledWith(
+          '/api/offline/articles',
+          expect.anything(),
+        );
+        const refreshed = await getCachedArticleById('reader', 'snz-refreshed');
+        expect(refreshed?.feed_snoozed_until).toBeNull();
+      });
+      expect(
+        (await getCachedArticleById('reader', 'snz-saved-unread'))
+          ?.feed_snoozed_until,
+      ).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('preserves preserveReadIds in getCachedArticles when unreadOnly is true while still filtering non-allowlisted read, hidden, and unsaved articles', async () => {
     await activateOfflineUser('reader');
     await cacheArticles('reader', [
@@ -9772,5 +10031,280 @@ describe('offline article cache', () => {
         (item) => item.id === 'cluster-sib-uncached',
       ),
     ).toBeUndefined();
+  });
+
+  it('reconciles muted and undone articles in IndexedDB while preserving full body content and notifying listeners', async () => {
+    await cacheArticles('reader', [
+      {
+        id: 'mute-cached-1',
+        feed_id: 'feed-1',
+        url: 'https://example.com/mute-1',
+        title: 'Cached Muted Story',
+        author: 'Jane Doe',
+        content: '<p>Full crawled body that must survive mute and undo</p>',
+        body_origin: 'crawled',
+        read: false,
+        saved: false,
+        hidden: false,
+        hide_on_open: true,
+        history_cached: true,
+        reading_progress_ratio: 0.45,
+        reading_checkpoint_updated_at: 1_750_000_000_000,
+      },
+      {
+        id: 'mute-visible-stay',
+        feed_id: 'feed-1',
+        url: 'https://example.com/stay',
+        title: 'Unrelated Story',
+        author: 'Other Author',
+        read: false,
+        saved: false,
+        hidden: false,
+      },
+    ]);
+
+    const dispatchedEvents: string[] = [];
+    const originalWindow = globalThis.window;
+    const originalCustomEvent = globalThis.CustomEvent;
+    Object.defineProperty(globalThis, 'CustomEvent', {
+      configurable: true,
+      value: class TestCustomEvent {
+        type: string;
+        constructor(type: string) {
+          this.type = type;
+        }
+      },
+    });
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: {
+        dispatchEvent: (event: { type: string }) => {
+          dispatchedEvents.push(event.type);
+          return true;
+        },
+      },
+    });
+
+    try {
+      await reconcileMutedArticlesInCache('reader', {
+        articleIds: ['mute-cached-1', 'mute-fallback-2', 'mute-missing-3'],
+        action: 'mute',
+        rule: 'author:Jane Doe',
+        fallbackArticles: [
+          {
+            id: 'mute-cached-1',
+            feed_id: 'feed-1',
+            url: 'https://example.com/mute-1',
+            title: 'Cached Muted Story',
+            author: 'Jane Doe',
+            content: '',
+            read: false,
+            saved: false,
+            hidden: false,
+          },
+          {
+            id: 'mute-fallback-2',
+            feed_id: 'feed-1',
+            url: 'https://example.com/mute-2',
+            title: 'Fallback Loaded Story',
+            author: 'Jane Doe',
+            read: false,
+            saved: false,
+            hidden: false,
+          },
+        ],
+      });
+
+      expect(dispatchedEvents).toEqual([OFFLINE_ARTICLES_CHANGED_EVENT]);
+
+      const mutedCached = await getCachedArticleById('reader', 'mute-cached-1');
+      expect(mutedCached).toMatchObject({
+        id: 'mute-cached-1',
+        hidden: true,
+        hide_on_open: false,
+        history_cached: false,
+        hide_reason: 'filter_rule',
+        filter_rule_match: 'author:Jane Doe',
+        filter_rule_type: 'block',
+        filter_rule_scope: 'feed',
+        content: '<p>Full crawled body that must survive mute and undo</p>',
+        body_origin: 'crawled',
+        reading_progress_ratio: 0.45,
+      });
+
+      const mutedFallback = await getCachedArticleById(
+        'reader',
+        'mute-fallback-2',
+      );
+      expect(mutedFallback).toMatchObject({
+        id: 'mute-fallback-2',
+        hidden: true,
+        hide_on_open: false,
+        history_cached: false,
+        hide_reason: 'filter_rule',
+        filter_rule_match: 'author:Jane Doe',
+        filter_rule_type: 'block',
+        filter_rule_scope: 'feed',
+      });
+      expect(await getCachedArticleById('reader', 'mute-missing-3')).toBeNull();
+
+      const visibleOffline = await getCachedArticles('reader', {
+        visibleOnly: true,
+      });
+      expect(visibleOffline.map((item) => item.id)).toEqual([
+        'mute-visible-stay',
+      ]);
+
+      const hiddenOffline = (await getCachedArticles('reader')).filter((item) =>
+        matchesOfflineVisibility(item, 'hidden'),
+      );
+      expect(hiddenOffline.map((item) => item.id).sort()).toEqual([
+        'mute-cached-1',
+        'mute-fallback-2',
+      ]);
+      expect(
+        hiddenOffline.every(
+          (item) =>
+            item.hide_reason === 'filter_rule' &&
+            item.filter_rule_match === 'author:Jane Doe',
+        ),
+      ).toBe(true);
+
+      await reconcileMutedArticlesInCache('reader', {
+        articleIds: ['mute-cached-1', 'mute-fallback-2'],
+        action: 'undo',
+        rule: 'author:Jane Doe',
+      });
+
+      expect(dispatchedEvents).toEqual([
+        OFFLINE_ARTICLES_CHANGED_EVENT,
+        OFFLINE_ARTICLES_CHANGED_EVENT,
+      ]);
+
+      const restoredCached = await getCachedArticleById(
+        'reader',
+        'mute-cached-1',
+      );
+      expect(restoredCached).toMatchObject({
+        id: 'mute-cached-1',
+        hidden: false,
+        hide_on_open: false,
+        hide_reason: null,
+        content: '<p>Full crawled body that must survive mute and undo</p>',
+        body_origin: 'crawled',
+      });
+      expect(restoredCached?.filter_rule_match).toBeUndefined();
+      expect(restoredCached?.filter_rule_type).toBeUndefined();
+      expect(restoredCached?.filter_rule_scope).toBeUndefined();
+
+      const visibleAfterUndo = await getCachedArticles('reader', {
+        visibleOnly: true,
+      });
+      expect(visibleAfterUndo.map((item) => item.id).sort()).toEqual([
+        'mute-cached-1',
+        'mute-fallback-2',
+        'mute-visible-stay',
+      ]);
+
+      const hiddenAfterUndo = (await getCachedArticles('reader')).filter(
+        (item) => matchesOfflineVisibility(item, 'hidden'),
+      );
+      expect(hiddenAfterUndo).toEqual([]);
+    } finally {
+      Object.defineProperty(globalThis, 'window', {
+        configurable: true,
+        value: originalWindow,
+      });
+      Object.defineProperty(globalThis, 'CustomEvent', {
+        configurable: true,
+        value: originalCustomEvent,
+      });
+    }
+  });
+
+  it('fences reconcileMutedArticlesInCache writes against stale clearGeneration', async () => {
+    await cacheArticles('reader', [
+      {
+        id: 'mute-fenced-1',
+        feed_id: 'feed-1',
+        url: 'https://example.com/fenced-1',
+        title: 'Fenced Story',
+        hidden: false,
+      },
+    ]);
+    const staleGeneration = getClearGeneration() - 1;
+
+    await reconcileMutedArticlesInCache('reader', {
+      articleIds: ['mute-fenced-1'],
+      action: 'mute',
+      rule: 'author:Jane Doe',
+      expectedGeneration: staleGeneration,
+    });
+
+    const cached = await getCachedArticleById('reader', 'mute-fenced-1');
+    expect(cached?.hidden).toBe(false);
+    expect(cached?.hide_reason ?? null).toBeNull();
+  });
+
+  it('detects user_tags additions, edits, reordering, and clearing in cacheArticles while preserving tags when omitted', async () => {
+    const baseArticle = {
+      id: 'art-tags-sync',
+      url: 'https://example.com/tags-sync',
+      title: 'Tagged Saved Article',
+      saved: true,
+    };
+
+    vi.spyOn(Date, 'now').mockReturnValue(10_000);
+    try {
+      await cacheArticles('reader', [baseArticle]);
+      const initial = await getCachedArticleById('reader', 'art-tags-sync');
+      expect(initial?.updatedAt).toBe(10_000);
+
+      // Adding tags to a previously untagged cached article writes the update.
+      vi.spyOn(Date, 'now').mockReturnValue(11_000);
+      await cacheArticles('reader', [
+        { ...baseArticle, user_tags: ['rust', 'systems'] },
+      ]);
+      const afterAdd = await getCachedArticleById('reader', 'art-tags-sync');
+      expect(afterAdd?.user_tags).toEqual(['rust', 'systems']);
+      expect(afterAdd?.updatedAt).toBe(11_000);
+
+      // Caching identical user_tags does not churn updatedAt.
+      vi.spyOn(Date, 'now').mockReturnValue(12_000);
+      await cacheArticles('reader', [
+        { ...baseArticle, user_tags: ['rust', 'systems'] },
+      ]);
+      const unchanged = await getCachedArticleById('reader', 'art-tags-sync');
+      expect(unchanged?.user_tags).toEqual(['rust', 'systems']);
+      expect(unchanged?.updatedAt).toBe(11_000);
+
+      // Omitting user_tags preserves existing cached tags via mergeArticleWithPrevious.
+      vi.spyOn(Date, 'now').mockReturnValue(13_000);
+      await cacheArticles('reader', [{ ...baseArticle }]);
+      const afterOmit = await getCachedArticleById('reader', 'art-tags-sync');
+      expect(afterOmit?.user_tags).toEqual(['rust', 'systems']);
+      expect(afterOmit?.updatedAt).toBe(11_000);
+
+      // Editing / reordering tags updates the stored record.
+      vi.spyOn(Date, 'now').mockReturnValue(14_000);
+      await cacheArticles('reader', [
+        { ...baseArticle, user_tags: ['systems', 'rust'] },
+      ]);
+      const afterReorder = await getCachedArticleById(
+        'reader',
+        'art-tags-sync',
+      );
+      expect(afterReorder?.user_tags).toEqual(['systems', 'rust']);
+      expect(afterReorder?.updatedAt).toBe(14_000);
+
+      // Explicit empty array clears removed tags and updates the stored record.
+      vi.spyOn(Date, 'now').mockReturnValue(15_000);
+      await cacheArticles('reader', [{ ...baseArticle, user_tags: [] }]);
+      const afterClear = await getCachedArticleById('reader', 'art-tags-sync');
+      expect(afterClear?.user_tags).toEqual([]);
+      expect(afterClear?.updatedAt).toBe(15_000);
+    } finally {
+      vi.restoreAllMocks();
+    }
   });
 });

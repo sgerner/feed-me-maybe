@@ -126,6 +126,7 @@ export function buildOfflineArticlePayload(
     title: cached.title,
     author: cached.author ?? null,
     categories: cached.categories ?? null,
+    user_tags: Array.isArray(cached.user_tags) ? cached.user_tags : [],
     summary: cached.summary ?? null,
     content: cached.content ?? null,
     body_origin: cached.body_origin ?? null,
@@ -143,6 +144,11 @@ export function buildOfflineArticlePayload(
     feed_category: cached.feed_category ?? null,
     feed_enabled: cached.feed_enabled ?? true,
     feed_hide_globally: Boolean(cached.feed_hide_globally),
+    feed_snoozed_until:
+      typeof cached.feed_snoozed_until === 'number' &&
+      Number.isFinite(cached.feed_snoozed_until)
+        ? cached.feed_snoozed_until
+        : null,
     feed_open_mode: cached.feed_open_mode ?? 'app',
     read: Boolean(cached.read),
     read_at: cached.read_at ?? null,

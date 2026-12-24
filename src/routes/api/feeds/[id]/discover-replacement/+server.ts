@@ -26,6 +26,7 @@ type StoredFeedDiscoveryRow = {
   id: string;
   url: string;
   site_url: string | null;
+  source_type: string;
   use_proxy: number;
   auth_username: string | null;
   auth_password: string | null;
@@ -68,7 +69,7 @@ export const POST: RequestHandler = async ({ params, locals }) => {
   const db = getDb();
   const existing = db
     .prepare(
-      `SELECT id, url, site_url, use_proxy,
+      `SELECT id, url, site_url, source_type, use_proxy,
               auth_username, auth_password, cookie_header, user_agent
        FROM feeds
        WHERE id = ?
@@ -78,6 +79,16 @@ export const POST: RequestHandler = async ({ params, locals }) => {
 
   if (!existing) {
     return Response.json({ error: 'Feed not found' }, { status: 404 });
+  }
+
+  if (existing.source_type === 'web_scrape') {
+    return Response.json(
+      {
+        error:
+          'Replacement feed discovery is not supported for web scrape feeds.',
+      },
+      { status: 400 },
+    );
   }
 
   const discoveryUrl = resolveReplacementDiscoveryUrl(existing);

@@ -10,6 +10,8 @@ import {
   parseReaderColumnWidth,
   parseReaderFontFamily,
   parseReaderLineSpacing,
+  parseReaderSurfaceTheme,
+  READER_SURFACE_THEME_OPTIONS,
   READER_TYPOGRAPHY_CHANGED_EVENT,
   READER_TYPOGRAPHY_STORAGE_KEY,
   readReaderTypography,
@@ -72,6 +74,19 @@ describe('reader-typography helper', () => {
     expect(parseReaderColumnWidth('narrow')).toBe('narrow');
     expect(parseReaderColumnWidth('medium')).toBe('medium');
     expect(parseReaderColumnWidth('full')).toBe('wide');
+
+    expect(parseReaderSurfaceTheme('dark')).toBe('dark');
+    expect(parseReaderSurfaceTheme('light')).toBe('light');
+    expect(parseReaderSurfaceTheme('sepia')).toBe('sepia');
+    expect(parseReaderSurfaceTheme('high-contrast')).toBe('high-contrast');
+    expect(parseReaderSurfaceTheme('solarized')).toBe('dark');
+    expect(parseReaderSurfaceTheme(null)).toBe('dark');
+    expect(READER_SURFACE_THEME_OPTIONS.map((option) => option.value)).toEqual([
+      'dark',
+      'light',
+      'sepia',
+      'high-contrast',
+    ]);
   });
 
   it('resolves CSS custom properties for presets', () => {
@@ -80,6 +95,7 @@ describe('reader-typography helper', () => {
       fontFamily: 'serif',
       lineSpacing: 'relaxed',
       columnWidth: 'narrow',
+      surfaceTheme: 'sepia',
     });
 
     expect(vars['--reader-font-scale']).toBe('1.2');
@@ -98,6 +114,7 @@ describe('reader-typography helper', () => {
       fontFamily: 'sans',
       lineSpacing: 'default',
       columnWidth: 'wide',
+      surfaceTheme: 'dark',
     });
 
     // Out-of-range legacy scale is clamped cleanly
@@ -108,6 +125,40 @@ describe('reader-typography helper', () => {
     storage.setItem(LEGACY_READER_SCALE_STORAGE_KEY, 'lg');
     expect(readReaderTypography()).toEqual(DEFAULT_READER_TYPOGRAPHY);
     expect(storage.getItem(LEGACY_READER_SCALE_STORAGE_KEY)).toBe('lg');
+  });
+
+  it('defaults surfaceTheme to dark when reading legacy structured records without surfaceTheme or with invalid values', () => {
+    const storage = createMemoryStorage();
+    vi.stubGlobal('localStorage', storage);
+
+    storage.setItem(
+      READER_TYPOGRAPHY_STORAGE_KEY,
+      JSON.stringify({
+        fontScale: 1.15,
+        fontFamily: 'serif',
+        lineSpacing: 'relaxed',
+        columnWidth: 'medium',
+      }),
+    );
+    expect(readReaderTypography()).toEqual({
+      fontScale: 1.15,
+      fontFamily: 'serif',
+      lineSpacing: 'relaxed',
+      columnWidth: 'medium',
+      surfaceTheme: 'dark',
+    });
+
+    storage.setItem(
+      READER_TYPOGRAPHY_STORAGE_KEY,
+      JSON.stringify({
+        fontScale: 1.0,
+        fontFamily: 'sans',
+        lineSpacing: 'default',
+        columnWidth: 'wide',
+        surfaceTheme: 'invalid-theme',
+      }),
+    );
+    expect(readReaderTypography()).toEqual(DEFAULT_READER_TYPOGRAPHY);
   });
 
   it('persists structured preferences, mirrors legacy reader-scale, and resets cleanly', () => {
@@ -121,6 +172,7 @@ describe('reader-typography helper', () => {
       fontFamily: 'serif',
       lineSpacing: 'relaxed',
       columnWidth: 'narrow',
+      surfaceTheme: 'sepia',
     });
 
     expect(written).toEqual({
@@ -128,8 +180,15 @@ describe('reader-typography helper', () => {
       fontFamily: 'serif',
       lineSpacing: 'relaxed',
       columnWidth: 'narrow',
+      surfaceTheme: 'sepia',
     });
     expect(isDefaultReaderTypography(written)).toBe(false);
+    expect(
+      isDefaultReaderTypography({
+        ...DEFAULT_READER_TYPOGRAPHY,
+        surfaceTheme: 'light',
+      }),
+    ).toBe(false);
     expect(storage.getItem(LEGACY_READER_SCALE_STORAGE_KEY)).toBe('1.3');
     expect(
       JSON.parse(storage.getItem(READER_TYPOGRAPHY_STORAGE_KEY) ?? '{}'),
@@ -139,6 +198,7 @@ describe('reader-typography helper', () => {
 
     const reset = resetReaderTypography();
     expect(reset).toEqual(DEFAULT_READER_TYPOGRAPHY);
+    expect(reset.surfaceTheme).toBe('dark');
     expect(isDefaultReaderTypography(reset)).toBe(true);
     expect(storage.getItem(LEGACY_READER_SCALE_STORAGE_KEY)).toBe('1');
   });
@@ -160,12 +220,14 @@ describe('reader-typography helper', () => {
         fontFamily: 'mono',
         lineSpacing: 'compact',
         columnWidth: 'medium',
+        surfaceTheme: 'high-contrast',
       }),
     ).toEqual({
       fontScale: 1.1,
       fontFamily: 'mono',
       lineSpacing: 'compact',
       columnWidth: 'medium',
+      surfaceTheme: 'high-contrast',
     });
   });
 

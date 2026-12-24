@@ -4568,7 +4568,13 @@
     if (article.cleared_at != null && !article.saved) return false;
     if (article.feed_enabled === false || article.feed_enabled === 0)
       return false;
-    if (allowHiddenGlobally !== true && article.feed_hide_globally)
+    if (
+      allowHiddenGlobally !== true &&
+      (article.feed_hide_globally ||
+        (typeof article.feed_snoozed_until === 'number' &&
+          Number.isFinite(article.feed_snoozed_until) &&
+          article.feed_snoozed_until > Date.now()))
+    )
       return false;
     return !article.hidden && !article.thumbs_down && !article.rejected;
   }
@@ -5124,6 +5130,19 @@
     medium: '48rem',
     wide: '56rem',
   };
+  const themeAttribute = 'data-reader-surface-theme';
+  /**
+   * @param {Record<string, string>} choices
+   * @param {unknown} value
+   * @param {string} fallback
+   */
+  function typographyChoice(choices, value, fallback) {
+    return choices[
+      typeof value === 'string' && Object.hasOwn(choices, value)
+        ? value
+        : fallback
+    ];
+  }
 
   /**
    * @param {unknown} value
@@ -5172,24 +5191,24 @@
         }
       }
     }
-    const fam =
-      rec &&
-      typeof rec.fontFamily === 'string' &&
-      Object.hasOwn(OFFLINE_FONT_STACKS, rec.fontFamily)
-        ? OFFLINE_FONT_STACKS[rec.fontFamily]
-        : OFFLINE_FONT_STACKS.sans;
-    const lh =
-      rec &&
-      typeof rec.lineSpacing === 'string' &&
-      Object.hasOwn(OFFLINE_LINE_HEIGHTS, rec.lineSpacing)
-        ? OFFLINE_LINE_HEIGHTS[rec.lineSpacing]
-        : OFFLINE_LINE_HEIGHTS.default;
-    const width =
-      rec &&
-      typeof rec.columnWidth === 'string' &&
-      Object.hasOwn(OFFLINE_COL_WIDTHS, rec.columnWidth)
-        ? OFFLINE_COL_WIDTHS[rec.columnWidth]
-        : OFFLINE_COL_WIDTHS.wide;
+    const fam = typographyChoice(OFFLINE_FONT_STACKS, rec?.fontFamily, 'sans');
+    const lh = typographyChoice(
+      OFFLINE_LINE_HEIGHTS,
+      rec?.lineSpacing,
+      'default',
+    );
+    const width = typographyChoice(
+      OFFLINE_COL_WIDTHS,
+      rec?.columnWidth,
+      'wide',
+    );
+    const theme = rec?.surfaceTheme;
+    document.documentElement?.setAttribute(
+      themeAttribute,
+      theme === 'light' || theme === 'sepia' || theme === 'high-contrast'
+        ? theme
+        : 'dark',
+    );
     const style = bodyEl.style;
     style.setProperty('--reader-font-scale', String(scale ?? 1));
     style.setProperty('--reader-font-family', fam);
@@ -7733,6 +7752,7 @@
       if (document.body && document.body.style) {
         document.body.style.removeProperty('--reader-max-width');
       }
+      document.documentElement?.removeAttribute(themeAttribute);
       if (typeof document.removeEventListener === 'function') {
         document.removeEventListener('visibilitychange', onVisibilityChange);
       }
