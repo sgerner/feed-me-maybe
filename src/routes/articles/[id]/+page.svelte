@@ -100,6 +100,7 @@
     READER_COLUMN_WIDTH_OPTIONS,
     READER_FONT_FAMILY_OPTIONS,
     READER_LINE_SPACING_OPTIONS,
+    READER_SURFACE_THEME_OPTIONS,
     READER_TYPOGRAPHY_CHANGED_EVENT,
     readReaderTypography,
     resetReaderTypography,
@@ -108,6 +109,7 @@
     type ReaderColumnWidth,
     type ReaderFontFamily,
     type ReaderLineSpacing,
+    type ReaderSurfaceTheme,
     type ReaderTypographyPreferences,
   } from '#lib/reader-typography.ts';
   import {
@@ -3665,6 +3667,13 @@
     typography = writeReaderTypography({
       ...typography,
       columnWidth,
+    });
+  }
+
+  function setSurfaceTheme(surfaceTheme: ReaderSurfaceTheme) {
+    typography = writeReaderTypography({
+      ...typography,
+      surfaceTheme,
     });
   }
 
@@ -8257,6 +8266,7 @@
   {:else}
     <article
       class="reader-article glass-card glass-card-hover relative overflow-x-clip"
+      data-reader-surface-theme={typography.surfaceTheme}
       style:touch-action="pan-y pinch-zoom"
       onpointerdown={handlePointerDown}
       onpointermove={handlePointerMove}
@@ -11050,6 +11060,34 @@
                     onclick={() => setColumnWidth(option.value)}
                   >
                     {option.label}
+                  </button>
+                {/each}
+              </div>
+
+              <div
+                class="grid w-full grid-cols-2 gap-1"
+                role="group"
+                aria-label="Reading theme"
+              >
+                {#each READER_SURFACE_THEME_OPTIONS as option (option.value)}
+                  {@const active = typography.surfaceTheme === option.value}
+                  <button
+                    type="button"
+                    class="action-btn min-h-9 justify-start gap-2 rounded-full px-2.5 text-xs {active
+                      ? '!text-primary-300 !bg-primary-500/10 !border-primary-500/30'
+                      : ''}"
+                    aria-pressed={active}
+                    data-reader-theme-option={option.value}
+                    onclick={() => setSurfaceTheme(option.value)}
+                  >
+                    <span
+                      aria-hidden="true"
+                      class="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full border text-[9px] font-bold leading-none"
+                      style="background-color: {option.swatchBg}; color: {option.swatchFg}; border-color: {option.swatchBorder};"
+                    >
+                      A
+                    </span>
+                    <span class="truncate">{option.label}</span>
                   </button>
                 {/each}
               </div>

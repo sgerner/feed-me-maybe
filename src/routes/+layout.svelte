@@ -5865,6 +5865,7 @@
             <div
               bind:this={cachedArticleBodyEl}
               class="prose-glass overflow-x-auto"
+              data-reader-surface-theme={cachedReaderTypography.surfaceTheme}
               style="--reader-font-scale: {cachedReaderTypographyVars[
                 '--reader-font-scale'
               ]}; --reader-font-family: {cachedReaderTypographyVars[

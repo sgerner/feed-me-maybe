@@ -9,6 +9,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   LEGACY_READER_SCALE_STORAGE_KEY,
+  READER_TYPOGRAPHY_CHANGED_EVENT,
   READER_TYPOGRAPHY_STORAGE_KEY,
   resolveReaderTypographyCssVars,
   writeReaderTypography,
@@ -278,6 +279,7 @@ describe('Reader typography and width controls (DOM)', () => {
       fontFamily: 'serif',
       lineSpacing: 'relaxed',
       columnWidth: 'narrow',
+      surfaceTheme: 'dark',
     });
 
     expect(serifBtn.getAttribute('aria-pressed')).toBe('true');
@@ -305,6 +307,7 @@ describe('Reader typography and width controls (DOM)', () => {
       fontFamily: 'serif',
       lineSpacing: 'relaxed',
       columnWidth: 'narrow',
+      surfaceTheme: 'dark',
     });
 
     // Remount simulates page reload -> settings persist
@@ -376,18 +379,119 @@ describe('Reader typography and width controls (DOM)', () => {
     ).toBeNull();
   });
 
+  it('switches reading surface themes, updates aria-pressed, syncs across storage events, and resets to dark', async () => {
+    mounted = mount(ArticlePage, {
+      target: domEnv.container,
+      props: { data: makeArticleData() } as never,
+    });
+    flushSync();
+    await tick();
+
+    const articleEl = domEnv.container.querySelector<HTMLElement>(
+      'article.reader-article',
+    )!;
+    const moreMenu = domEnv.container.querySelector<HTMLElement>(
+      '#reader-more-actions',
+    )!;
+    const themeGroup = moreMenu.querySelector<HTMLElement>(
+      '[role="group"][aria-label="Reading theme"]',
+    )!;
+    expect(articleEl).not.toBeNull();
+    expect(themeGroup).not.toBeNull();
+    expect(articleEl.getAttribute('data-reader-surface-theme')).toBe('dark');
+
+    const getThemeButton = (theme: string) =>
+      themeGroup.querySelector<HTMLButtonElement>(
+        `button[data-reader-theme-option="${theme}"]`,
+      )!;
+
+    const themes = ['light', 'sepia', 'high-contrast', 'dark'] as const;
+    for (const theme of themes) {
+      const btn = getThemeButton(theme);
+      expect(btn).not.toBeNull();
+      btn.click();
+      flushSync();
+
+      expect(articleEl.getAttribute('data-reader-surface-theme')).toBe(theme);
+      for (const candidate of themes) {
+        expect(getThemeButton(candidate).getAttribute('aria-pressed')).toBe(
+          candidate === theme ? 'true' : 'false',
+        );
+      }
+      expect(
+        JSON.parse(storage.getItem(READER_TYPOGRAPHY_STORAGE_KEY) ?? '{}')
+          .surfaceTheme,
+      ).toBe(theme);
+    }
+
+    // Sync via storage event from another tab/surface
+    storage.setItem(
+      READER_TYPOGRAPHY_STORAGE_KEY,
+      JSON.stringify({
+        fontScale: 1,
+        fontFamily: 'sans',
+        lineSpacing: 'default',
+        columnWidth: 'wide',
+        surfaceTheme: 'sepia',
+      }),
+    );
+    const storageEvent = new domEnv.window.Event('storage');
+    Object.defineProperty(storageEvent, 'key', {
+      value: READER_TYPOGRAPHY_STORAGE_KEY,
+    });
+    domEnv.window.dispatchEvent(storageEvent);
+    flushSync();
+
+    expect(articleEl.getAttribute('data-reader-surface-theme')).toBe('sepia');
+    expect(getThemeButton('sepia').getAttribute('aria-pressed')).toBe('true');
+    expect(getThemeButton('dark').getAttribute('aria-pressed')).toBe('false');
+
+    // Sync via custom typography changed event
+    storage.setItem(
+      READER_TYPOGRAPHY_STORAGE_KEY,
+      JSON.stringify({
+        fontScale: 1,
+        fontFamily: 'sans',
+        lineSpacing: 'default',
+        columnWidth: 'wide',
+        surfaceTheme: 'light',
+      }),
+    );
+    domEnv.window.dispatchEvent(
+      new domEnv.window.Event(READER_TYPOGRAPHY_CHANGED_EVENT),
+    );
+    flushSync();
+
+    expect(articleEl.getAttribute('data-reader-surface-theme')).toBe('light');
+    expect(getThemeButton('light').getAttribute('aria-pressed')).toBe('true');
+
+    // Reset typography restores surfaceTheme to dark
+    const resetBtn = moreMenu.querySelector<HTMLButtonElement>(
+      'button[aria-label="Reset typography"]',
+    )!;
+    expect(resetBtn.getAttribute('aria-disabled')).toBe('false');
+    resetBtn.click();
+    flushSync();
+
+    expect(articleEl.getAttribute('data-reader-surface-theme')).toBe('dark');
+    expect(getThemeButton('dark').getAttribute('aria-pressed')).toBe('true');
+    expect(resetBtn.getAttribute('aria-disabled')).toBe('true');
+  });
+
   it('applies saved typography CSS custom properties to the offline cached reader .prose-glass container', async () => {
     writeReaderTypography({
       fontScale: 1.25,
       fontFamily: 'mono',
       lineSpacing: 'relaxed',
       columnWidth: 'narrow',
+      surfaceTheme: 'sepia',
     });
     const expectedVars = resolveReaderTypographyCssVars({
       fontScale: 1.25,
       fontFamily: 'mono',
       lineSpacing: 'relaxed',
       columnWidth: 'narrow',
+      surfaceTheme: 'sepia',
     });
 
     const cachedArticle = {
@@ -436,6 +540,7 @@ describe('Reader typography and width controls (DOM)', () => {
       'dialog[aria-labelledby="offline-article-title"] .prose-glass',
     )!;
     expect(cachedProse).not.toBeNull();
+    expect(cachedProse.getAttribute('data-reader-surface-theme')).toBe('sepia');
     const styleAttr = cachedProse.getAttribute('style') ?? '';
     expect(styleAttr).toContain(
       `--reader-font-scale: ${expectedVars['--reader-font-scale']}`,
