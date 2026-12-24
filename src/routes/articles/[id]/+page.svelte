@@ -952,9 +952,18 @@
   );
   const latestRevision = $derived(article.latest_revision ?? null);
   const hasRevisionHistory = $derived(revisionCount > 0);
+  const isFeedDiffSource = $derived(activeContentSource === 'feed');
   const canShowArticleChanges = $derived(
-    hasRevisionHistory && latestRevision !== null,
+    hasRevisionHistory && latestRevision !== null && isFeedDiffSource,
   );
+  const isShowingArticleChanges = $derived(
+    showArticleChanges && canShowArticleChanges,
+  );
+  $effect(() => {
+    if (!isFeedDiffSource && showArticleChanges) {
+      showArticleChanges = false;
+    }
+  });
   const editedTimestamp = $derived(
     typeof article.content_updated_at === 'number' &&
       Number.isFinite(article.content_updated_at)
@@ -974,13 +983,13 @@
     editedTimestamp ? new Date(editedTimestamp).toLocaleString() : '',
   );
   const titleDiffTokens = $derived.by(() => {
-    if (!showArticleChanges || !latestRevision) return null;
-    return computeWordDiff(latestRevision.title, displayArticleTitle);
+    if (!isShowingArticleChanges || !latestRevision) return null;
+    return computeWordDiff(latestRevision.title, article.title);
   });
   const bodyDiffParagraphs = $derived.by(() => {
-    if (!showArticleChanges || !latestRevision) return null;
+    if (!isShowingArticleChanges || !latestRevision) return null;
     const prevBody = latestRevision.content || latestRevision.summary || '';
-    const currentBody = activeBodyContent || article.summary || '';
+    const currentBody = feedHtmlContent || article.summary || '';
     return computeParagraphWordDiff(prevBody, currentBody);
   });
   const isStandaloneSavedPage = $derived(
@@ -8957,12 +8966,12 @@
                   type="button"
                   data-toggle-article-changes
                   data-no-reader-swipe
-                  aria-pressed={showArticleChanges}
+                  aria-pressed={isShowingArticleChanges}
                   class="reader-diff-toggle inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-medium transition-colors"
-                  class:is-active={showArticleChanges}
+                  class:is-active={isShowingArticleChanges}
                   onclick={() => (showArticleChanges = !showArticleChanges)}
                 >
-                  {showArticleChanges ? 'Hide changes' : 'Show changes'}
+                  {isShowingArticleChanges ? 'Hide changes' : 'Show changes'}
                 </button>
               {/if}
             {/if}
@@ -9635,7 +9644,7 @@
             '--reader-line-height'
           ]}; font-size: {(fontScale * 1.125).toFixed(3)}rem;"
         >
-          {#if showArticleChanges && bodyDiffParagraphs}
+          {#if isShowingArticleChanges && bodyDiffParagraphs}
             <div class="reader-diff-view" data-article-diff-body>
               <div class="reader-diff-banner" data-tts-ignore>
                 <span>

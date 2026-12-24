@@ -238,7 +238,13 @@ function buildClientArticlePayload(
       article.revision_count > 0
         ? Math.trunc(article.revision_count)
         : 0,
-    latest_revision: normalizeClientArticleRevision(article.latest_revision),
+    ...(includeContent
+      ? {
+          latest_revision: normalizeClientArticleRevision(
+            article.latest_revision,
+          ),
+        }
+      : {}),
     read: article.read,
     read_at: article.read_at,
     ai_summary: article.ai_summary,
@@ -700,7 +706,9 @@ export const load: PageServerLoad = async ({
 
   article.feed_site_url = safeFeedSiteUrl(article.feed_site_url);
   article.ai_summary = readReaderVisibleAiSummary(params.id, db);
+  const includeContent = effectiveMode === 'app' || effectiveMode === 'archive';
   article.latest_revision =
+    includeContent &&
     hasRevisionsTable &&
     typeof article.revision_count === 'number' &&
     article.revision_count > 0

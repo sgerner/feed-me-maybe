@@ -2487,7 +2487,7 @@ const migrations: Migration[] = [
     },
   },
   {
-    version: 247,
+    version: 248,
     name: 'article_revisions',
     apply: (db) => {
       db.exec(`

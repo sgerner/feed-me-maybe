@@ -6261,4 +6261,135 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
 
     await mounted.unmountPage();
   });
+
+  it('restricts revision diffs to the matching feed source and closes diff when switching to Archive', async () => {
+    const editedAt = Date.UTC(2026, 2, 15, 14, 30, 0);
+    const mounted = await mountReaderPage({
+      articleOverrides: {
+        title: 'City approves revised transit plan',
+        content:
+          '<p>Officials confirmed the revised corridor adds evening trains.</p>',
+        archive_title: 'Archived Mirror Headline',
+        archive_content:
+          '<p>Completely different archived mirror snapshot text.</p>',
+        has_archive_content: true,
+        archive_url: 'https://archive.ph/rev-test',
+        content_updated_at: editedAt,
+        revision_count: 1,
+        latest_revision: {
+          id: 'rev-feed-1',
+          title: 'City approves initial transit plan',
+          summary: '',
+          content:
+            '<p>Officials confirmed the initial corridor adds morning trains.</p>',
+          captured_at: editedAt,
+        },
+      },
+    });
+
+    const getSourceTab = (label: string) =>
+      Array.from(
+        mounted.target.querySelectorAll<HTMLButtonElement>('[role="tab"]'),
+      ).find((button) => button.textContent?.trim() === label);
+
+    // Feed HTML is active by default -> Show changes works on feed content
+    const toggle = mounted.target.querySelector<HTMLButtonElement>(
+      '[data-toggle-article-changes]',
+    );
+    expect(toggle).not.toBeNull();
+    toggle!.click();
+    await mounted.flushUi();
+    expect(
+      mounted.target.querySelector('[data-article-diff-body]'),
+    ).not.toBeNull();
+
+    // Switch to Archive tab -> diff closes, toggle hides, archive title & body render without diffing against feed revision
+    const archiveTab = getSourceTab('Archive');
+    expect(archiveTab).toBeDefined();
+    archiveTab!.click();
+    await mounted.flushUi();
+
+    expect(mounted.target.querySelector('[data-article-diff-body]')).toBeNull();
+    expect(
+      mounted.target.querySelector('[data-toggle-article-changes]'),
+    ).toBeNull();
+    expect(
+      mounted.target.querySelector('[data-article-edited-badge]'),
+    ).not.toBeNull();
+    expect(mounted.target.querySelector('h1')?.querySelector('ins')).toBeNull();
+    expect(mounted.target.querySelector('h1')?.textContent?.trim()).toBe(
+      'Archived Mirror Headline',
+    );
+    expect(
+      mounted.target.querySelector('#reader-article-panel')?.textContent,
+    ).toContain('Completely different archived mirror snapshot text.');
+
+    // Switch back to Feed HTML -> Show changes reappears off and can be toggled cleanly
+    const feedTab = getSourceTab('Feed HTML');
+    expect(feedTab).toBeDefined();
+    feedTab!.click();
+    await mounted.flushUi();
+
+    const restoredToggle = mounted.target.querySelector<HTMLButtonElement>(
+      '[data-toggle-article-changes]',
+    );
+    expect(restoredToggle).not.toBeNull();
+    expect(restoredToggle?.getAttribute('aria-pressed')).toBe('false');
+    expect(mounted.target.querySelector('[data-article-diff-body]')).toBeNull();
+
+    restoredToggle!.click();
+    await mounted.flushUi();
+    const diffBody = mounted.target.querySelector('[data-article-diff-body]');
+    expect(diffBody).not.toBeNull();
+    expect(diffBody?.textContent).not.toContain(
+      'Completely different archived mirror snapshot text.',
+    );
+    const restoredAddedTexts = Array.from(
+      diffBody?.querySelectorAll(
+        '.reader-diff-paragraph ins.reader-diff-added',
+      ) ?? [],
+    ).map((el) => el.textContent);
+    expect(restoredAddedTexts.join(' ')).toContain('revised');
+
+    await mounted.unmountPage();
+
+    // Opening directly in archive mode with stored archive content also hides diff toggle
+    const archiveModeMount = await mountReaderPage({
+      pageUrl: 'http://localhost/articles/art-1?mode=archive',
+      pageDataOverrides: {
+        effectiveMode: 'archive',
+        archiveFailed: false,
+      },
+      articleOverrides: {
+        title: 'City approves revised transit plan',
+        content:
+          '<p>Officials confirmed the revised corridor adds evening trains.</p>',
+        archive_title: 'Archived Mirror Headline',
+        archive_content:
+          '<p>Completely different archived mirror snapshot text.</p>',
+        has_archive_content: true,
+        archive_url: 'https://archive.ph/rev-test',
+        content_updated_at: editedAt,
+        revision_count: 1,
+        latest_revision: {
+          id: 'rev-feed-1',
+          title: 'City approves initial transit plan',
+          summary: '',
+          content:
+            '<p>Officials confirmed the initial corridor adds morning trains.</p>',
+          captured_at: editedAt,
+        },
+      },
+    });
+    expect(
+      archiveModeMount.target.querySelector('[data-toggle-article-changes]'),
+    ).toBeNull();
+    expect(
+      archiveModeMount.target.querySelector('[data-article-diff-body]'),
+    ).toBeNull();
+    expect(
+      archiveModeMount.target.querySelector('h1')?.textContent?.trim(),
+    ).toBe('Archived Mirror Headline');
+    await archiveModeMount.unmountPage();
+  });
 });
