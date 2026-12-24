@@ -234,6 +234,7 @@
     invalidateReaderCounts,
     resolveReaderInteraction,
     resolveReaderToggleRead,
+    sendArticleToExternalService,
     shareArticleLink,
     type ReaderHideReason,
   } from '#lib/client/triage.ts';
@@ -3679,6 +3680,24 @@
     );
   }
 
+  let sendingExternalArticleId = $state<string | null>(null);
+  const sendingExternalService = $derived(
+    sendingExternalArticleId === article.id,
+  );
+
+  async function sendCurrentArticleToExternalService() {
+    const targetArticle = { id: article.id, title: article.title };
+    if (sendingExternalArticleId === targetArticle.id) return;
+    sendingExternalArticleId = targetArticle.id;
+    try {
+      await sendArticleToExternalService(targetArticle);
+    } finally {
+      if (sendingExternalArticleId === targetArticle.id) {
+        sendingExternalArticleId = null;
+      }
+    }
+  }
+
   function clearSpeechResumeTimer(): void {
     if (speechResumeCheckTimer !== null) {
       clearTimeout(speechResumeCheckTimer);
@@ -6789,6 +6808,19 @@
 
       event.preventDefault();
       advanceToNextReaderArticle();
+      return true;
+    }
+
+    if (
+      event.shiftKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey &&
+      event.key.toLowerCase() === 's'
+    ) {
+      if (lightboxOpen) return false;
+      event.preventDefault();
+      void sendCurrentArticleToExternalService();
       return true;
     }
 
@@ -11440,6 +11472,40 @@
               <span class="ml-1.5">Discussion</span>
             </a>
           {/if}
+
+          <button
+            type="button"
+            data-reader-send-external
+            class="action-btn min-h-11 w-full rounded-full px-3 hover:!text-primary-300"
+            aria-disabled={sendingExternalService}
+            aria-busy={sendingExternalService}
+            onclick={(event) =>
+              runGuardedButtonClick(event, sendingExternalService, () => {
+                closeReaderMore();
+                void sendCurrentArticleToExternalService();
+              })}
+            onkeydown={(event) => {
+              guardAriaDisabledKeydown(event, sendingExternalService);
+            }}
+            aria-label="Send to external service"
+            title="Send to external service (Shift+S)"
+          >
+            <svg
+              xmlns="http://www.w3.org/2000/svg"
+              width="16"
+              height="16"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M22 2 11 13" /><path d="m22 2-7 20-4-9-9-4Z" />
+            </svg>
+            <span class="ml-1.5">Send to external service</span>
+          </button>
 
           {#if discoverableLinkedSite}
             <button
