@@ -2119,4 +2119,157 @@ describe('/articles/[id]/+page.server load', () => {
       length: 8388608,
     });
   });
+
+  it('loads content_updated_at, revision_count, and latest_revision in reader payload', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { _buildClientArticlePayload, load } = await import('./+page.server');
+    const db = getDb();
+    const now = 1_770_100_000_000;
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run('feed-rev-load', 'https://news.example/rss', 'News Feed', now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, content_updated_at, revision_count, state_version, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+    ).run(
+      'art-rev-load',
+      'feed-rev-load',
+      'https://news.example/developing',
+      'Updated Developing Story',
+      'Updated summary',
+      '<p>Updated story body with new details.</p>',
+      now + 20_000,
+      2,
+      now,
+      now,
+      now + 20_000,
+    );
+    db.prepare(
+      `INSERT INTO article_revisions (id, article_id, title, summary, content, captured_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'rev-older',
+      'art-rev-load',
+      'Original Story',
+      'Original summary',
+      '<p>Original story body.</p>',
+      now + 10_000,
+    );
+    db.prepare(
+      `INSERT INTO article_revisions (id, article_id, title, summary, content, captured_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'rev-latest',
+      'art-rev-load',
+      'First Revision Story',
+      'First revision summary',
+      '<p>First revision body.</p>',
+      now + 20_000,
+    );
+
+    const loaded = (await load({
+      params: { id: 'art-rev-load' },
+      locals: { sessionId: 'sess-rev' },
+      url: new URL('http://localhost/articles/art-rev-load?mode=app'),
+    } as never)) as {
+      article: {
+        content_updated_at: number | null;
+        revision_count: number;
+        latest_revision: {
+          id: string;
+          title: string;
+          summary: string;
+          content: string;
+          captured_at: number;
+        } | null;
+      };
+    };
+
+    expect(loaded.article.content_updated_at).toBe(now + 20_000);
+    expect(loaded.article.revision_count).toBe(2);
+    expect(loaded.article.latest_revision).toEqual({
+      id: 'rev-latest',
+      title: 'First Revision Story',
+      summary: 'First revision summary',
+      content: '<p>First revision body.</p>',
+      captured_at: now + 20_000,
+    });
+
+    // Content-disabled modes (iframe, proxy) must omit latest_revision so revision bodies are not serialized
+    for (const disabledMode of ['iframe', 'proxy'] as const) {
+      const disabledLoaded = (await load({
+        params: { id: 'art-rev-load' },
+        locals: { sessionId: 'sess-rev' },
+        url: new URL(
+          `http://localhost/articles/art-rev-load?mode=${disabledMode}`,
+        ),
+      } as never)) as {
+        article: Record<string, unknown>;
+        effectiveMode: string;
+      };
+      expect(disabledLoaded.effectiveMode).toBe(disabledMode);
+      expect('content' in disabledLoaded.article).toBe(false);
+      expect('latest_revision' in disabledLoaded.article).toBe(false);
+      expect(disabledLoaded.article.content_updated_at).toBe(now + 20_000);
+      expect(disabledLoaded.article.revision_count).toBe(2);
+
+      const directDisabledPayload = _buildClientArticlePayload(
+        {
+          id: 'art-rev-load',
+          feed_id: 'feed-rev-load',
+          url: 'https://news.example/developing',
+          title: 'Updated Developing Story',
+          content: '<p>Updated story body with new details.</p>',
+          content_updated_at: now + 20_000,
+          revision_count: 2,
+          latest_revision: {
+            id: 'rev-latest',
+            title: 'First Revision Story',
+            summary: 'First revision summary',
+            content: '<p>First revision body.</p>',
+            captured_at: now + 20_000,
+          },
+        },
+        disabledMode,
+      );
+      expect('content' in directDisabledPayload).toBe(false);
+      expect('latest_revision' in directDisabledPayload).toBe(false);
+      expect(directDisabledPayload.revision_count).toBe(2);
+    }
+
+    // Archive mode keeps includeContent = true so switching back to Feed HTML can still diff revisions
+    const archiveLoaded = (await load({
+      params: { id: 'art-rev-load' },
+      locals: { sessionId: 'sess-rev' },
+      url: new URL('http://localhost/articles/art-rev-load?mode=archive'),
+    } as never)) as {
+      article: {
+        latest_revision: {
+          id: string;
+          content: string;
+        } | null;
+      };
+    };
+    expect(archiveLoaded.article.latest_revision?.id).toBe('rev-latest');
+    expect(archiveLoaded.article.latest_revision?.content).toBe(
+      '<p>First revision body.</p>',
+    );
+
+    const uneditedPayload = _buildClientArticlePayload(
+      {
+        id: 'art-clean',
+        feed_id: 'feed-rev-load',
+        url: 'https://news.example/clean',
+        title: 'Clean Story',
+        revision_count: 0,
+        content_updated_at: null,
+        latest_revision: null,
+      },
+      'app',
+    );
+    expect(uneditedPayload.revision_count).toBe(0);
+    expect(uneditedPayload.content_updated_at).toBeNull();
+    expect(uneditedPayload.latest_revision).toBeNull();
+  });
 });

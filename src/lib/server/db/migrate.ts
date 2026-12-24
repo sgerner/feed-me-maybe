@@ -2496,6 +2496,31 @@ const migrations: Migration[] = [
       `);
     },
   },
+  {
+    version: 248,
+    name: 'article_revisions',
+    apply: (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS article_revisions (
+          id TEXT PRIMARY KEY,
+          article_id TEXT NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
+          title TEXT NOT NULL DEFAULT '',
+          summary TEXT NOT NULL DEFAULT '',
+          content TEXT NOT NULL DEFAULT '',
+          captured_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_article_revisions_article_captured
+          ON article_revisions(article_id, captured_at);
+      `);
+      ensureColumn(db, 'articles', 'content_updated_at', 'INTEGER');
+      ensureColumn(
+        db,
+        'articles',
+        'revision_count',
+        'INTEGER NOT NULL DEFAULT 0',
+      );
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {

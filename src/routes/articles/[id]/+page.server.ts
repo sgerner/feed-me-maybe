@@ -109,6 +109,58 @@ function resolveExplicitOpenMode(
   return null;
 }
 
+interface ClientArticleRevision {
+  id: string;
+  title: string;
+  summary: string;
+  content: string;
+  captured_at: number;
+}
+
+function normalizeClientArticleRevision(
+  value: unknown,
+): ClientArticleRevision | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return null;
+  }
+  const row = value as Record<string, unknown>;
+  if (
+    typeof row.id !== 'string' ||
+    !row.id ||
+    typeof row.captured_at !== 'number' ||
+    !Number.isFinite(row.captured_at)
+  ) {
+    return null;
+  }
+  return {
+    id: row.id,
+    title: typeof row.title === 'string' ? row.title : '',
+    summary: typeof row.summary === 'string' ? row.summary : '',
+    content: typeof row.content === 'string' ? row.content : '',
+    captured_at: row.captured_at,
+  };
+}
+
+function hasArticleColumn(
+  db: ReturnType<typeof getDb>,
+  columnName: string,
+): boolean {
+  const columns = db.prepare('PRAGMA table_info(articles)').all() as Array<{
+    name: string;
+  }>;
+  return columns.some((column) => column.name === columnName);
+}
+
+function hasArticleRevisionsTable(db: ReturnType<typeof getDb>): boolean {
+  return Boolean(
+    db
+      .prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'article_revisions'",
+      )
+      .get(),
+  );
+}
+
 function buildClientArticlePayload(
   article: Record<string, unknown>,
   effectiveMode: ReaderRenderMode,
@@ -176,6 +228,24 @@ function buildClientArticlePayload(
     feed_open_mode: article.feed_open_mode,
     published_at: article.published_at,
     fetched_at: article.fetched_at,
+    content_updated_at:
+      typeof article.content_updated_at === 'number' &&
+      Number.isFinite(article.content_updated_at)
+        ? article.content_updated_at
+        : null,
+    revision_count:
+      typeof article.revision_count === 'number' &&
+      Number.isFinite(article.revision_count) &&
+      article.revision_count > 0
+        ? Math.trunc(article.revision_count)
+        : 0,
+    ...(includeContent
+      ? {
+          latest_revision: normalizeClientArticleRevision(
+            article.latest_revision,
+          ),
+        }
+      : {}),
     read: article.read,
     read_at: article.read_at,
     ai_summary: article.ai_summary,
@@ -192,6 +262,8 @@ function buildClientArticlePayload(
       : {}),
   };
 }
+
+export const _buildClientArticlePayload = buildClientArticlePayload;
 
 function parseJobResultRecord(
   raw: string | null | undefined,
@@ -543,6 +615,9 @@ export const load: PageServerLoad = async ({
   const hasBodyOrigin = hasArticleBodyOriginColumn(db);
   const hasFeedContent = hasArticleFeedContentColumn(db);
   const hasArchiveColumns = hasArticleArchiveColumns(db);
+  const hasContentUpdatedAt = hasArticleColumn(db, 'content_updated_at');
+  const hasRevisionCount = hasArticleColumn(db, 'revision_count');
+  const hasRevisionsTable = hasArticleRevisionsTable(db);
 
   const effectiveModeSql = explicitMode
     ? `'${explicitMode}'`
@@ -575,6 +650,12 @@ export const load: PageServerLoad = async ({
     ? 'a.archive_title, a.archive_url'
     : "'' AS archive_title, '' AS archive_url";
   const bodyOriginExpr = hasBodyOrigin ? 'a.body_origin' : "'' AS body_origin";
+  const contentUpdatedAtExpr = hasContentUpdatedAt
+    ? 'a.content_updated_at'
+    : 'NULL AS content_updated_at';
+  const revisionCountExpr = hasRevisionCount
+    ? 'COALESCE(a.revision_count, 0) AS revision_count'
+    : '0 AS revision_count';
   const readingTimeExpr = readingTimeSelectExpression(db, 'a');
 
   const article = db
@@ -587,6 +668,8 @@ export const load: PageServerLoad = async ({
            ${hasArchiveContentExpr},
            ${archiveMetaExpr},
            ${bodyOriginExpr},
+           ${contentUpdatedAtExpr},
+           ${revisionCountExpr},
            ${readingTimeExpr},
            a.image_url, a.enclosure_url, a.enclosure_type, a.enclosure_kind,
            a.enclosure_length, a.enclosure_duration_seconds,
@@ -624,6 +707,22 @@ export const load: PageServerLoad = async ({
 
   article.feed_site_url = safeFeedSiteUrl(article.feed_site_url);
   article.ai_summary = readReaderVisibleAiSummary(params.id, db);
+  const includeContent = effectiveMode === 'app' || effectiveMode === 'archive';
+  article.latest_revision =
+    includeContent &&
+    hasRevisionsTable &&
+    typeof article.revision_count === 'number' &&
+    article.revision_count > 0
+      ? (db
+          .prepare(
+            `SELECT id, title, summary, content, captured_at
+             FROM article_revisions
+             WHERE article_id = ?
+             ORDER BY captured_at DESC, rowid DESC
+             LIMIT 1`,
+          )
+          .get(params.id) ?? null)
+      : null;
 
   const rawFrom = url.searchParams.get('from');
   const skipServerNeighbors =

@@ -9150,4 +9150,202 @@ describe('feed ingester identity and duplicate handling', () => {
       else process.env.JEV_API_KEY = originalJevApiKey;
     }
   });
+
+  it('records capped article revisions on substantive GUID updates, skips minor noise, and respects canApplyGuidBodyEdit', async () => {
+    const { commitFetchedFeedResult } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const baseTime = 1_770_000_000_000;
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, source_type, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run(
+      'feed-revisions',
+      'https://news.example/rss.xml',
+      'Developing News',
+      'rss',
+      baseTime,
+      baseTime,
+    );
+
+    const initialBody =
+      '<p>Initial report: City officials met Tuesday evening to review the municipal transit budget for next year.</p>';
+
+    commitFetchedFeedResult({
+      feedId: 'feed-revisions',
+      now: () => baseTime,
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: 'story-1',
+            url: 'https://news.example/story-1',
+            title: 'City Reviews Transit Budget',
+            summary: 'Initial summary',
+            content: initialBody,
+            categories: [],
+          },
+          {
+            guid: 'story-saved',
+            url: 'https://news.example/story-saved',
+            title: 'Saved Story',
+            summary: 'Saved summary',
+            content: initialBody,
+            categories: [],
+          },
+        ],
+      },
+    });
+
+    const storyRow = db
+      .prepare(
+        'SELECT id, revision_count, content_updated_at FROM articles WHERE guid = ?',
+      )
+      .get('story-1') as {
+      id: string;
+      revision_count: number;
+      content_updated_at: number | null;
+    };
+    const savedRow = db
+      .prepare('SELECT id FROM articles WHERE guid = ?')
+      .get('story-saved') as { id: string };
+    expect(storyRow.revision_count).toBe(0);
+    expect(storyRow.content_updated_at).toBeNull();
+
+    // Mark second article as saved so canApplyGuidBodyEdit protects its body
+    db.prepare('UPDATE articles SET saved = 1 WHERE id = ?').run(savedRow.id);
+
+    // 1. Markup/whitespace & sub-50-char noise should create NO revision row
+    commitFetchedFeedResult({
+      feedId: 'feed-revisions',
+      now: () => baseTime + 1_000,
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: 'story-1',
+            url: 'https://news.example/story-1',
+            title: 'City Reviews Transit Budget',
+            summary: 'Initial summary',
+            content:
+              '<div><p>Initial report: City officials met Tuesday   evening to review the municipal transit budget for next year.</p><img src="https://tracker.example/p.gif" width="1" height="1" /></div>',
+            categories: [],
+          },
+          {
+            guid: 'story-saved',
+            url: 'https://news.example/story-saved',
+            title: 'Saved Story',
+            summary: 'Saved summary',
+            content:
+              '<p>Saved story body completely rewritten with more than one hundred brand new characters that should be ignored because the article is saved.</p>',
+            categories: [],
+          },
+        ],
+      },
+    });
+
+    expect(
+      db
+        .prepare(
+          'SELECT COUNT(*) AS count FROM article_revisions WHERE article_id = ?',
+        )
+        .get(storyRow.id),
+    ).toEqual({ count: 0 });
+    expect(
+      db
+        .prepare(
+          'SELECT revision_count, content_updated_at FROM articles WHERE id = ?',
+        )
+        .get(storyRow.id),
+    ).toEqual({ revision_count: 0, content_updated_at: null });
+    expect(
+      db
+        .prepare('SELECT content, revision_count FROM articles WHERE id = ?')
+        .get(savedRow.id),
+    ).toEqual({ content: initialBody, revision_count: 0 });
+
+    // 2. Apply 6 substantive updates (title + >50 char body changes) and verify 5-row cap
+    for (let step = 1; step <= 6; step++) {
+      commitFetchedFeedResult({
+        feedId: 'feed-revisions',
+        now: () => baseTime + (step + 1) * 10_000,
+        fetchResult: {
+          success: true,
+          items: [
+            {
+              guid: 'story-1',
+              url: 'https://news.example/story-1',
+              title: `City Reviews Transit Budget (Update ${step})`,
+              summary: `Updated summary ${step}`,
+              content: `${initialBody}<p>Correction update number ${step}: Additional reporting confirms revised funding numbers and expanded evening rail service across downtown corridors.</p>`,
+              categories: [],
+            },
+          ],
+        },
+      });
+    }
+
+    const updatedStory = db
+      .prepare(
+        'SELECT title, revision_count, content_updated_at FROM articles WHERE id = ?',
+      )
+      .get(storyRow.id) as {
+      title: string;
+      revision_count: number;
+      content_updated_at: number | null;
+    };
+    expect(updatedStory.title).toBe('City Reviews Transit Budget (Update 6)');
+    expect(updatedStory.revision_count).toBe(6);
+    expect(updatedStory.content_updated_at).toBe(baseTime + 70_000);
+
+    const revisions = db
+      .prepare(
+        `SELECT title, captured_at
+         FROM article_revisions
+         WHERE article_id = ?
+         ORDER BY captured_at DESC, rowid DESC`,
+      )
+      .all(storyRow.id) as Array<{ title: string; captured_at: number }>;
+
+    expect(revisions).toHaveLength(5);
+    expect(revisions.map((rev) => rev.title)).toEqual([
+      'City Reviews Transit Budget (Update 5)',
+      'City Reviews Transit Budget (Update 4)',
+      'City Reviews Transit Budget (Update 3)',
+      'City Reviews Transit Budget (Update 2)',
+      'City Reviews Transit Budget (Update 1)',
+    ]);
+
+    for (const feedBody of ['<p>RSS snapshot</p>', null]) {
+      db.prepare(
+        `UPDATE articles SET body_origin = ?, content = ?, feed_content = ? WHERE id = ?`,
+      ).run('crawled', '<p>Publisher-only body</p>', feedBody, storyRow.id);
+      commitFetchedFeedResult({
+        feedId: 'feed-revisions',
+        now: () => baseTime + (feedBody ? 80000 : 90000),
+        fetchResult: {
+          success: true,
+          items: [
+            {
+              guid: 'story-1',
+              url: 'https://news.example/story-1',
+              title: feedBody
+                ? 'City approves new budget'
+                : 'Council publishes final budget',
+              summary: 'Updated summary 6',
+              categories: [],
+            },
+          ],
+        },
+      });
+      expect(
+        db
+          .prepare(
+            'SELECT content FROM article_revisions WHERE article_id = ? ORDER BY captured_at DESC LIMIT 1',
+          )
+          .pluck()
+          .get(storyRow.id),
+      ).toBe(feedBody ?? '');
+    }
+  });
 });

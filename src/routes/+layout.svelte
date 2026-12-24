@@ -77,6 +77,10 @@
     type ReaderSpeechBlock,
     type SpeechPlaybackState,
   } from '#lib/utils/reader-tts.ts';
+  import {
+    notifyPlaybackStarted,
+    registerPlaybackSource,
+  } from '#lib/utils/media-session.ts';
   import { resolveArticlePrimaryExternalUrl } from '#lib/utils/article-links.ts';
   import {
     formatEnclosureSize,
@@ -93,6 +97,7 @@
   } from '#lib/stores/toast.svelte.ts';
   import { fade, fly } from 'svelte/transition';
   import { afterNavigate, goto, invalidate, refreshAll } from '$app/navigation';
+  import AudioMiniPlayer from '#lib/components/AudioMiniPlayer.svelte';
   import PWABanner from '#lib/components/PWABanner.svelte';
   import BrandMark from '#lib/components/BrandMark.svelte';
   import FeedIcon from '#lib/components/FeedIcon.svelte';
@@ -1151,6 +1156,7 @@
     const initialIndex = options.fromTop
       ? 0
       : findInitialSpeechBlockIndex(blocks, cachedReader);
+    notifyPlaybackStarted('tts');
     speakCachedBlockAt(initialIndex);
   }
 
@@ -1177,6 +1183,7 @@
       stopCachedSpeech();
       return;
     }
+    notifyPlaybackStarted('tts');
     const synth = window.speechSynthesis;
     if (!synth.paused && !synth.speaking && !synth.pending) {
       speakCachedBlockAt(cachedSpeechBlockIndex);
@@ -1422,8 +1429,9 @@
     };
   });
 
-  $effect(() => {
-    if (typeof window === 'undefined') return;
+  function syncCachedSpeechMediaSession(
+    mediaSessionOverride?: MediaSession | null,
+  ): void {
     const state = cachedSpeechState;
     const article = cachedArticle;
     if (state === 'idle' || !article) {
@@ -1463,7 +1471,29 @@
             }
           : null,
       },
+      mediaSessionOverride,
     );
+  }
+
+  $effect(() => {
+    if (typeof window === 'undefined') return;
+    return registerPlaybackSource('tts', {
+      pause: () => {
+        if (cachedSpeechState === 'speaking') {
+          pauseCachedSpeech();
+        }
+      },
+      restoreMediaSession: (session) => {
+        if (cachedSpeechState === 'paused') {
+          syncCachedSpeechMediaSession(session);
+        }
+      },
+    });
+  });
+
+  $effect(() => {
+    if (typeof window === 'undefined') return;
+    syncCachedSpeechMediaSession();
   });
 
   onMount(() => {
@@ -5263,6 +5293,11 @@
         {@render children()}
       </main>
     </div>
+
+    <AudioMiniPlayer
+      inert={(isMobileViewport && sidebarOpen) || showQuickJump}
+      offline={offlineState === 'offline'}
+    />
 
     {#if offlineState !== 'online'}
       <div
