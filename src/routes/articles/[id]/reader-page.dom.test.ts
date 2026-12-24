@@ -4304,13 +4304,15 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
       '#reader-enclosure-player',
     );
     expect(audioSection).not.toBeNull();
-    const audioEl = audioSection?.querySelector('audio');
-    expect(audioEl).not.toBeNull();
-    expect(audioEl?.hasAttribute('controls')).toBe(true);
-    expect(audioEl?.getAttribute('preload')).toBe('none');
-    expect(audioEl?.getAttribute('src')).toBe(
+    expect(audioSection?.querySelector('audio')).toBeNull();
+    const audioBar = audioSection?.querySelector('#reader-enclosure-audio-bar');
+    expect(audioBar).not.toBeNull();
+    expect(audioBar?.getAttribute('data-enclosure-url')).toBe(
       'https://cdn.example.com/episodes/ep1.mp3',
     );
+    expect(
+      audioSection?.querySelector('#reader-enclosure-play-toggle'),
+    ).not.toBeNull();
     expect(audioSection?.querySelector('video')).toBeNull();
 
     const audioDownload = audioSection?.querySelector<HTMLAnchorElement>('a');
@@ -4393,13 +4395,16 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
       },
       content: '<p>Extensionless audio stream</p>',
     });
-    const kindOnlyAudio = kindOnlyMounted.target.querySelector(
-      '#reader-enclosure-player audio',
+    const kindOnlyAudioBar = kindOnlyMounted.target.querySelector(
+      '#reader-enclosure-audio-bar',
     );
-    expect(kindOnlyAudio).not.toBeNull();
-    expect(kindOnlyAudio?.getAttribute('src')).toBe(
+    expect(kindOnlyAudioBar).not.toBeNull();
+    expect(kindOnlyAudioBar?.getAttribute('data-enclosure-url')).toBe(
       'https://example.org/stream/42',
     );
+    expect(
+      kindOnlyMounted.target.querySelector('#reader-enclosure-player audio'),
+    ).toBeNull();
     await kindOnlyMounted.unmountPage();
 
     const genericMimeMounted = await mountReaderPage({
@@ -4748,13 +4753,15 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     articlePanel!.appendChild(inlineAudio);
     articlePanel!.appendChild(inlineVideo);
 
-    const enclosureAudio = enclosureSection?.querySelector('audio');
+    const enclosureAudioBar = enclosureSection?.querySelector(
+      '#reader-enclosure-audio-bar',
+    );
     const proseParagraph = articlePanel?.querySelector('p');
-    expect(enclosureAudio).not.toBeNull();
+    expect(enclosureAudioBar).not.toBeNull();
     expect(proseParagraph).not.toBeNull();
 
     const excludedTargets = [
-      enclosureAudio!,
+      enclosureAudioBar!,
       enclosureSection!,
       inlineAudio,
       inlineVideo,
@@ -4922,6 +4929,13 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
   });
 
   it('displays an accessible playback error on audio/video error events and clears it on canplay', async () => {
+    const audioStore = await import('#lib/stores/audio-player.svelte.ts');
+    audioStore.resetAudioPlayerForTests();
+    audioStore.configureAudioPlayerForTests({
+      mediaSession: null,
+      offline: false,
+    });
+
     const mounted = await mountReaderPage({
       articleOverrides: {
         id: 'art-audio-err',
@@ -4939,10 +4953,13 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
       mounted.target.querySelector('#reader-enclosure-playback-error'),
     ).toBeNull();
 
-    const audioEl = mounted.target.querySelector<HTMLAudioElement>(
-      '#reader-enclosure-player audio',
+    const playBtn = mounted.target.querySelector<HTMLButtonElement>(
+      '#reader-enclosure-play-toggle',
     )!;
-    audioEl.dispatchEvent(new Event('error'));
+    playBtn.click();
+    await mounted.flushUi();
+
+    audioStore.handleAudioErrorEvent();
     flushSync();
 
     const errEl = mounted.target.querySelector(
@@ -4952,11 +4969,12 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     expect(errEl?.getAttribute('role')).toBe('alert');
     expect(errEl?.textContent).toContain('Unable to load this audio');
 
-    audioEl.dispatchEvent(new Event('canplay'));
+    audioStore.handleAudioCanPlayEvent();
     flushSync();
     expect(
       mounted.target.querySelector('#reader-enclosure-playback-error'),
     ).toBeNull();
+    audioStore.resetAudioPlayerForTests();
     await mounted.unmountPage();
   });
 
@@ -4966,6 +4984,12 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
       readEnclosureResumePosition,
       writeEnclosureResumePosition,
     } = await import('#lib/client/enclosure-playback.ts');
+    const audioStore = await import('#lib/stores/audio-player.svelte.ts');
+    audioStore.resetAudioPlayerForTests();
+    audioStore.configureAudioPlayerForTests({
+      mediaSession: null,
+      offline: false,
+    });
 
     const mounted = await mountReaderPage({
       articleOverrides: {
@@ -4986,34 +5010,49 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
       mounted.target.querySelector('#reader-enclosure-duration'),
     ).toBeNull();
 
-    const audioEl = mounted.target.querySelector<HTMLAudioElement>(
-      '#reader-enclosure-player audio',
-    )!;
-    expect(audioEl.getAttribute('preload')).toBe('none');
-
-    // Simulate media metadata load with 30-minute duration.
+    // Attach a synthetic root <audio> element to verify delegation end-to-end.
+    const rootAudioEl = mounted.document.createElement('audio');
     let simulatedCurrentTime = 0;
     let simulatedPlaybackRate = 1;
-    Object.defineProperty(audioEl, 'duration', {
+    Object.defineProperty(rootAudioEl, 'duration', {
       configurable: true,
       get: () => 1800,
     });
-    Object.defineProperty(audioEl, 'currentTime', {
+    Object.defineProperty(rootAudioEl, 'currentTime', {
       configurable: true,
       get: () => simulatedCurrentTime,
       set: (value: number) => {
         simulatedCurrentTime = value;
       },
     });
-    Object.defineProperty(audioEl, 'playbackRate', {
+    Object.defineProperty(rootAudioEl, 'playbackRate', {
       configurable: true,
       get: () => simulatedPlaybackRate,
       set: (value: number) => {
         simulatedPlaybackRate = value;
       },
     });
+    Object.defineProperty(rootAudioEl, 'play', {
+      configurable: true,
+      value: vi.fn(() => Promise.resolve()),
+    });
+    Object.defineProperty(rootAudioEl, 'pause', {
+      configurable: true,
+      value: vi.fn(),
+    });
+    Object.defineProperty(rootAudioEl, 'load', {
+      configurable: true,
+      value: vi.fn(),
+    });
+    audioStore.attachAudioElement(rootAudioEl);
 
-    audioEl.dispatchEvent(new Event('loadedmetadata'));
+    const playBtn = mounted.target.querySelector<HTMLButtonElement>(
+      '#reader-enclosure-play-toggle',
+    )!;
+    playBtn.click();
+    await mounted.flushUi();
+
+    audioStore.handleAudioLoadedMetadata();
     flushSync();
 
     // Restores saved resume position and falls back to loadedmetadata duration.
@@ -5078,32 +5117,40 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
 
     // Pause persists mid-episode position, and ended clears it.
     simulatedCurrentTime = 420;
-    audioEl.dispatchEvent(new Event('pause'));
+    audioStore.handleAudioPauseEvent();
     flushSync();
     expect(readEnclosureResumePosition('art-pod-controls', localStorage)).toBe(
       420,
     );
 
-    audioEl.dispatchEvent(new Event('ended'));
+    audioStore.handleAudioEndedEvent();
     flushSync();
     expect(
       readEnclosureResumePosition('art-pod-controls', localStorage),
     ).toBeNull();
 
+    audioStore.resetAudioPlayerForTests();
     await mounted.unmountPage();
     localStorage.removeItem(ENCLOSURE_RESUME_STORAGE_KEY);
   });
 
-  it('guards pre-metadata and offline enclosure controls, saves offline progress, flushes resume state on exit and article switch, and propagates enclosure metadata in snapshots', async () => {
+  it('keeps root audio playing across article switches until new episode starts, pauses root audio when inline video plays, and propagates enclosure metadata in snapshots', async () => {
     const {
       ENCLOSURE_RESUME_STORAGE_KEY,
       readEnclosureResumePosition,
       writeEnclosureResumePosition,
     } = await import('#lib/client/enclosure-playback.ts');
+    const audioStore = await import('#lib/stores/audio-player.svelte.ts');
     const readerTriage = await import('#lib/client/reader-triage.ts');
     const persistSnapshotSpy = vi
       .spyOn(readerTriage, 'persistReaderStateSnapshot')
       .mockResolvedValue(undefined);
+
+    audioStore.resetAudioPlayerForTests();
+    audioStore.configureAudioPlayerForTests({
+      mediaSession: null,
+      offline: false,
+    });
 
     const bindMediaProps = (
       el: HTMLMediaElement,
@@ -5112,6 +5159,9 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     ) => {
       let currentTime = initialTime;
       let playbackRate = 1;
+      const playMock = vi.fn(() => Promise.resolve());
+      const pauseMock = vi.fn();
+      const loadMock = vi.fn();
       Object.defineProperty(el, 'duration', {
         configurable: true,
         get: () => duration,
@@ -5130,7 +5180,21 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
           playbackRate = value;
         },
       });
+      Object.defineProperty(el, 'play', {
+        configurable: true,
+        value: playMock,
+      });
+      Object.defineProperty(el, 'pause', {
+        configurable: true,
+        value: pauseMock,
+      });
+      Object.defineProperty(el, 'load', {
+        configurable: true,
+        value: loadMock,
+      });
       return {
+        playMock,
+        pauseMock,
         getTime: () => currentTime,
         setTime: (value: number) => {
           currentTime = value;
@@ -5153,10 +5217,9 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     writeEnclosureResumePosition('art-pod-guard-1', 240, 1800, localStorage);
     writeEnclosureResumePosition('art-pod-guard-2', 515, 2400, localStorage);
 
-    const originalVisibilityDescriptor = Object.getOwnPropertyDescriptor(
-      document,
-      'visibilityState',
-    );
+    const rootAudioEl = mounted.document.createElement('audio');
+    const rootMedia = bindMediaProps(rootAudioEl, 0, 1800);
+    audioStore.attachAudioElement(rootAudioEl);
 
     try {
       const skipBackBtn = mounted.target.querySelector<HTMLButtonElement>(
@@ -5180,28 +5243,9 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
         true,
       );
 
-      // Before loadedmetadata, skip buttons are disabled and exit events preserve saved resume state.
+      // Before playback / loadedmetadata, skip buttons are disabled and saved resume stays intact.
       expect(skipBackBtn.disabled).toBe(true);
       expect(skipForwardBtn.disabled).toBe(true);
-
-      const audio1 = mounted.target.querySelector<HTMLAudioElement>(
-        '#reader-enclosure-player audio',
-      )!;
-      const media1 = bindMediaProps(audio1, 0, 1800);
-
-      skipBackBtn.click();
-      skipForwardBtn.click();
-      audio1.dispatchEvent(new Event('pause'));
-      audio1.dispatchEvent(new Event('seeked'));
-      window.dispatchEvent(new Event('pagehide'));
-      Object.defineProperty(document, 'visibilityState', {
-        configurable: true,
-        get: () => 'hidden',
-      });
-      document.dispatchEvent(new Event('visibilitychange'));
-      flushSync();
-
-      expect(media1.getTime()).toBe(0);
       expect(readEnclosureResumePosition('art-pod-guard-1', localStorage)).toBe(
         240,
       );
@@ -5224,45 +5268,22 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
         enclosure_duration_seconds: 1800,
       });
 
-      // After loadedmetadata, skip controls enable and exit events flush throttled positions.
-      audio1.dispatchEvent(new Event('loadedmetadata'));
+      // Start episode 1 via delegated play button and fire loadedmetadata.
+      const playBtn = mounted.target.querySelector<HTMLButtonElement>(
+        '#reader-enclosure-play-toggle',
+      )!;
+      playBtn.click();
+      await mounted.flushUi();
+      audioStore.handleAudioLoadedMetadata();
       flushSync();
+
       expect(skipBackBtn.disabled).toBe(false);
       expect(skipForwardBtn.disabled).toBe(false);
-      expect(media1.getTime()).toBe(240);
+      expect(rootMedia.getTime()).toBe(240);
+      expect(audioStore.getAudioPlayerState().isPlaying).toBe(true);
 
-      // First timeupdate persists immediately; subsequent update within 5s is throttled until pagehide.
-      media1.setTime(260);
-      audio1.dispatchEvent(new Event('timeupdate'));
-      expect(readEnclosureResumePosition('art-pod-guard-1', localStorage)).toBe(
-        260,
-      );
-
-      media1.setTime(263);
-      audio1.dispatchEvent(new Event('timeupdate'));
-      expect(readEnclosureResumePosition('art-pod-guard-1', localStorage)).toBe(
-        260,
-      );
-
-      window.dispatchEvent(new Event('pagehide'));
-      expect(readEnclosureResumePosition('art-pod-guard-1', localStorage)).toBe(
-        263,
-      );
-
-      // visibilitychange(hidden) also flushes throttled progress.
-      media1.setTime(266);
-      audio1.dispatchEvent(new Event('timeupdate'));
-      expect(readEnclosureResumePosition('art-pod-guard-1', localStorage)).toBe(
-        263,
-      );
-
-      document.dispatchEvent(new Event('visibilitychange'));
-      expect(readEnclosureResumePosition('art-pod-guard-1', localStorage)).toBe(
-        266,
-      );
-
-      // Switching directly to another enclosure article flushes the outgoing article before resetting.
-      media1.setTime(272);
+      // Switching to a second audio article does NOT stop episode 1 until Play is pressed.
+      rootMedia.setTime(272);
       mounted.setPageData({
         article: {
           id: 'art-pod-guard-2',
@@ -5310,123 +5331,110 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
       });
       await mounted.flushUi();
 
+      expect(audioStore.getAudioPlayerState().track?.articleId).toBe(
+        'art-pod-guard-1',
+      );
+      expect(audioStore.getAudioPlayerState().isPlaying).toBe(true);
+      expect(skipBackBtn.disabled).toBe(true);
+      expect(skipForwardBtn.disabled).toBe(true);
+
+      // Pressing play on episode 2 flushes episode 1 resume and switches active track.
+      Object.defineProperty(rootAudioEl, 'duration', {
+        configurable: true,
+        get: () => 2400,
+      });
+      mounted.target
+        .querySelector<HTMLButtonElement>('#reader-enclosure-play-toggle')!
+        .click();
+      await mounted.flushUi();
       expect(readEnclosureResumePosition('art-pod-guard-1', localStorage)).toBe(
         272,
       );
-      // Incoming article starts with skip buttons disabled and its saved timestamp intact.
-      expect(skipBackBtn.disabled).toBe(true);
-      expect(skipForwardBtn.disabled).toBe(true);
-      expect(readEnclosureResumePosition('art-pod-guard-2', localStorage)).toBe(
-        515,
+      expect(audioStore.getAudioPlayerState().track?.articleId).toBe(
+        'art-pod-guard-2',
       );
-
-      // Load metadata on article 2, advance within throttle window, and verify unmount flushes it.
-      const audio2 = mounted.target.querySelector<HTMLAudioElement>(
-        '#reader-enclosure-player audio',
-      )!;
-      const media2 = bindMediaProps(audio2, 0, 2400);
-      audio2.dispatchEvent(new Event('loadedmetadata'));
+      audioStore.handleAudioLoadedMetadata();
       flushSync();
-      expect(media2.getTime()).toBe(515);
+      expect(rootMedia.getTime()).toBe(515);
 
-      media2.setTime(530);
-      audio2.dispatchEvent(new Event('timeupdate'));
-      expect(readEnclosureResumePosition('art-pod-guard-2', localStorage)).toBe(
-        530,
-      );
-
-      media2.setTime(534);
-      await mounted.unmountPage();
-      expect(readEnclosureResumePosition('art-pod-guard-2', localStorage)).toBe(
-        534,
-      );
-
-      // Offline reader keeps skip controls disabled, but saves progress once metadata is ready.
-      const offlineMounted = await mountReaderPage({
-        articleOverrides: {
-          id: 'art-pod-offline',
-          enclosure_url: 'https://cdn.example.com/episodes/offline.mp3',
-          enclosure_type: 'audio/mpeg',
-          enclosure_kind: 'audio',
+      // Opening an article with an inline <video> keeps root audio playing until video plays.
+      mounted.setPageData({
+        article: {
+          id: 'art-vid-pause',
+          feed_id: 'feed-1',
+          url: 'https://example.com/articles/art-vid-pause',
+          external_url: null,
+          comments_url: null,
+          title: 'Inline Video Story',
+          author: 'Host',
+          categories: null,
+          summary: 'Video summary',
+          content: '<p>Video notes</p>',
+          body_origin: 'rss',
+          image_url: null,
+          enclosure_url: 'https://cdn.example.com/videos/clip.mp4',
+          enclosure_type: 'video/mp4',
+          enclosure_kind: 'video',
           enclosure_length: 8 * 1024 * 1024,
-          enclosure_duration_seconds: 900,
+          enclosure_duration_seconds: 300,
+          published_at: 1700000000000,
+          fetched_at: 1700000001000,
+          feed_title: 'Test Feed',
+          feed_url: 'https://example.com/feed.xml',
+          feed_site_url: 'https://example.com',
+          feed_category: 'Videos',
+          feed_open_mode: 'app',
+          read: false,
+          read_at: null,
+          saved: false,
+          hidden: false,
+          hide_reason: null,
+          explicitly_hidden: false,
+          rejected: false,
+          thumbs_up: false,
+          boosted: false,
+          thumbs_down: false,
+          ai_summary: null,
         },
-        pageDataOverrides: {
-          offlineFallback: true,
-        },
-        content: '<p>Offline episode notes</p>',
+        neighbors: { previous: null, next: null },
+        returnPath: '/',
+        effectiveMode: 'app',
+        archiveFailed: false,
+        markedReadOnOpen: false,
+        crawlStatus: 'idle',
       });
-      writeEnclosureResumePosition('art-pod-offline', 333, 900, localStorage);
+      await mounted.flushUi();
 
-      const offlineBackBtn =
-        offlineMounted.target.querySelector<HTMLButtonElement>(
-          '#reader-enclosure-skip-back',
-        )!;
-      const offlineForwardBtn =
-        offlineMounted.target.querySelector<HTMLButtonElement>(
-          '#reader-enclosure-skip-forward',
-        )!;
-      const offlineAudio =
-        offlineMounted.target.querySelector<HTMLAudioElement>(
-          '#reader-enclosure-player audio',
-        )!;
-      const offlineMedia = bindMediaProps(offlineAudio, 0, 900);
-
-      expect(offlineBackBtn.disabled).toBe(true);
-      expect(offlineForwardBtn.disabled).toBe(true);
-
-      offlineMedia.setTime(12);
-      offlineAudio.dispatchEvent(new Event('pause'));
-      expect(readEnclosureResumePosition('art-pod-offline', localStorage)).toBe(
-        333,
-      );
-
-      offlineAudio.dispatchEvent(new Event('loadedmetadata'));
+      expect(audioStore.getAudioPlayerState().isPlaying).toBe(true);
+      const videoEl = mounted.target.querySelector<HTMLVideoElement>(
+        '#reader-enclosure-player video',
+      )!;
+      expect(videoEl).not.toBeNull();
+      videoEl.dispatchEvent(new Event('play'));
       flushSync();
-      expect(offlineBackBtn.disabled).toBe(true);
-      expect(offlineForwardBtn.disabled).toBe(true);
+      expect(audioStore.getAudioPlayerState().isPlaying).toBe(false);
+      expect(rootMedia.pauseMock).toHaveBeenCalled();
 
-      offlineBackBtn.click();
-      offlineForwardBtn.click();
-      expect(offlineMedia.getTime()).toBe(333);
-      offlineMedia.setTime(350);
-      offlineAudio.dispatchEvent(new Event('pause'));
-      expect(readEnclosureResumePosition('art-pod-offline', localStorage)).toBe(
-        350,
-      );
-
-      offlineMedia.setTime(360);
-      await offlineMounted.unmountPage();
-      expect(readEnclosureResumePosition('art-pod-offline', localStorage)).toBe(
-        360,
-      );
+      await mounted.unmountPage();
     } finally {
       persistSnapshotSpy.mockRestore();
-      if (originalVisibilityDescriptor) {
-        Object.defineProperty(
-          document,
-          'visibilityState',
-          originalVisibilityDescriptor,
-        );
-      } else {
-        delete (document as { visibilityState?: unknown }).visibilityState;
-      }
+      audioStore.resetAudioPlayerForTests();
       localStorage.removeItem(ENCLOSURE_RESUME_STORAGE_KEY);
     }
   });
 
-  it('remounts the enclosure player when the next article shares its URL', async () => {
+  it('remounts the inline video enclosure player when the next article shares its URL', async () => {
     const enclosure = {
-      enclosure_url: 'https://cdn.example.com/episodes/shared.mp3',
-      enclosure_type: 'audio/mpeg',
-      enclosure_kind: 'audio',
+      enclosure_url: 'https://cdn.example.com/videos/shared.mp4',
+      enclosure_type: 'video/mp4',
+      enclosure_kind: 'video',
     };
     const mounted = await mountReaderPage({
       articleOverrides: { id: 'art-shared-1', ...enclosure },
     });
     const player = () =>
-      mounted.target.querySelector<HTMLAudioElement>(
-        '#reader-enclosure-player audio',
+      mounted.target.querySelector<HTMLVideoElement>(
+        '#reader-enclosure-player video',
       )!;
     const skipBack = () =>
       mounted.target.querySelector<HTMLButtonElement>(
@@ -5442,7 +5450,7 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
         id: 'art-shared-2',
         url: 'https://example.com/posts/art-shared-2',
         title: 'Second article',
-        content: '<p>Same episode.</p>',
+        content: '<p>Same video.</p>',
         ...enclosure,
       },
       neighbors: { previous: null, next: null },
@@ -5453,6 +5461,7 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     player().dispatchEvent(new Event('loadedmetadata'));
     flushSync();
     expect(skipBack().disabled).toBe(false);
+    await mounted.unmountPage();
   });
 
   it('wraps non-empty reader code blocks with data-tts-ignore language headers and copy controls across body and summary, handles clipboard errors, and cleans up on re-render', async () => {

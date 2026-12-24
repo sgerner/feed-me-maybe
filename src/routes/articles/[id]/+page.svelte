@@ -51,6 +51,17 @@
     type EnclosurePlaybackRate,
   } from '#lib/client/enclosure-playback.ts';
   import {
+    formatAudioTime,
+    getAudioPlayerState,
+    isAudioTrackActive,
+    loadAndPlayAudio,
+    pauseAudio,
+    seekAudioBy,
+    seekAudioTo,
+    setAudioPlaybackRate,
+    toggleAudioPlayPause,
+  } from '#lib/stores/audio-player.svelte.ts';
+  import {
     cancelSpeechSynthesisSafely,
     clampSpeechRate,
     clearActiveSpeechBlockState,
@@ -1004,6 +1015,21 @@
       undefined,
   );
   const resolvedEnclosure = $derived(resolveReaderEnclosure(article));
+  const isAudioEnclosure = $derived(resolvedEnclosure?.kind === 'audio');
+  const rootAudioState = getAudioPlayerState();
+  const isCurrentAudioActive = $derived(
+    Boolean(
+      isAudioEnclosure &&
+      resolvedEnclosure &&
+      isAudioTrackActive(article.id, resolvedEnclosure.url),
+    ),
+  );
+  const isCurrentAudioPlaying = $derived(
+    isCurrentAudioActive && rootAudioState.isPlaying,
+  );
+  const isCurrentAudioMetadataReady = $derived(
+    isCurrentAudioActive && rootAudioState.metadataReady,
+  );
   const enclosureSizeLabel = $derived(
     formatEnclosureSize(resolvedEnclosure?.length),
   );
@@ -1022,19 +1048,49 @@
     activeEnclosureKey !== null &&
       enclosureResumeRestoredKey === activeEnclosureKey,
   );
+  const isEnclosureSkipReady = $derived(
+    isAudioEnclosure ? isCurrentAudioMetadataReady : isEnclosureMetadataReady,
+  );
+  const activeEnclosurePlaybackRate = $derived(
+    isAudioEnclosure ? rootAudioState.playbackRate : enclosurePlaybackRate,
+  );
   const enclosureDurationSeconds = $derived(
     parseEnclosureDuration(article.enclosure_duration_seconds) ??
-      enclosureLoadedDurationSeconds,
+      (isAudioEnclosure
+        ? isCurrentAudioActive
+          ? parseEnclosureDuration(rootAudioState.duration)
+          : null
+        : enclosureLoadedDurationSeconds),
   );
   const enclosureDurationLabel = $derived(
     formatEnclosureDuration(enclosureDurationSeconds),
   );
+  const savedAudioResumePosition = $derived(
+    isAudioEnclosure && article.id
+      ? (readEnclosureResumePosition(article.id) ?? 0)
+      : 0,
+  );
+  const displayedAudioTime = $derived(
+    isCurrentAudioActive
+      ? rootAudioState.currentTime
+      : savedAudioResumePosition,
+  );
+  const displayedAudioDuration = $derived(
+    isCurrentAudioActive
+      ? (rootAudioState.duration ?? enclosureDurationSeconds ?? 0)
+      : (enclosureDurationSeconds ?? 0),
+  );
   let enclosurePlaybackErrorUrl = $state<string | null>(null);
   const hasEnclosurePlaybackError = $derived(
-    Boolean(
-      resolvedEnclosure?.url &&
-      enclosurePlaybackErrorUrl === resolvedEnclosure.url,
-    ),
+    isAudioEnclosure
+      ? Boolean(isCurrentAudioActive && rootAudioState.error)
+      : Boolean(
+          resolvedEnclosure?.url &&
+          enclosurePlaybackErrorUrl === resolvedEnclosure.url,
+        ),
+  );
+  const audioPlaybackErrorMessage = $derived(
+    isCurrentAudioActive ? rootAudioState.error : null,
   );
 
   $effect(() => {
@@ -1070,9 +1126,40 @@
   });
 
   function applyEnclosurePlaybackRate(rate: EnclosurePlaybackRate) {
+    if (isAudioEnclosure) {
+      setAudioPlaybackRate(rate);
+      return;
+    }
     enclosurePlaybackRate = rate;
     if (enclosureMediaEl) {
       enclosureMediaEl.playbackRate = rate;
+    }
+  }
+
+  function handleAudioPlayToggle() {
+    if (!resolvedEnclosure || resolvedEnclosure.kind !== 'audio') return;
+    if (isCurrentAudioActive) {
+      void toggleAudioPlayPause();
+      return;
+    }
+    void loadAndPlayAudio({
+      articleId: article.id,
+      articleTitle: article.title,
+      feedTitle: article.feed_title ?? null,
+      enclosureUrl: resolvedEnclosure.url,
+      durationSeconds: parseEnclosureDuration(
+        article.enclosure_duration_seconds,
+      ),
+    });
+  }
+
+  function handleAudioSeekInput(event: Event) {
+    if (isOfflineReader || !isCurrentAudioMetadataReady) return;
+    const target = event.currentTarget as HTMLInputElement | null;
+    if (!target) return;
+    const nextTime = Number(target.value);
+    if (Number.isFinite(nextTime)) {
+      seekAudioTo(nextTime);
     }
   }
 
@@ -1137,7 +1224,11 @@
   }
 
   function seekEnclosureBy(deltaSeconds: number) {
-    if (isOfflineReader || !isEnclosureMetadataReady) return;
+    if (isOfflineReader || !isEnclosureSkipReady) return;
+    if (isAudioEnclosure) {
+      seekAudioBy(deltaSeconds);
+      return;
+    }
     const media = enclosureMediaEl;
     if (!media) return;
     const current = Number.isFinite(media.currentTime) ? media.currentTime : 0;
@@ -1186,6 +1277,7 @@
   }
 
   function handleEnclosurePlay(event: Event) {
+    pauseAudio();
     const media = event.currentTarget as HTMLMediaElement | null;
     if (media) {
       media.playbackRate = enclosurePlaybackRate;
@@ -9365,8 +9457,8 @@
               </p>
             {/if}
 
-            {#key activeEnclosureKey}
-              {#if resolvedEnclosure.kind === 'video'}
+            {#if resolvedEnclosure.kind === 'video'}
+              {#key activeEnclosureKey}
                 <!-- svelte-ignore a11y_media_has_caption -->
                 <video
                   bind:this={enclosureMediaEl}
@@ -9395,35 +9487,81 @@
                     }
                   }}
                 ></video>
-              {:else}
-                <audio
-                  bind:this={enclosureMediaEl}
-                  controls
-                  preload="none"
-                  class="w-full"
-                  src={resolvedEnclosure.url}
-                  onloadedmetadata={handleEnclosureLoadedMetadata}
-                  onplay={handleEnclosurePlay}
-                  ontimeupdate={handleEnclosureTimeUpdate}
-                  onpause={handleEnclosurePauseOrSeeked}
-                  onseeked={handleEnclosurePauseOrSeeked}
-                  onended={handleEnclosureEnded}
-                  onerror={() => {
-                    enclosurePlaybackErrorUrl = resolvedEnclosure.url;
-                  }}
-                  onloadeddata={() => {
-                    if (enclosurePlaybackErrorUrl === resolvedEnclosure.url) {
-                      enclosurePlaybackErrorUrl = null;
-                    }
-                  }}
-                  oncanplay={() => {
-                    if (enclosurePlaybackErrorUrl === resolvedEnclosure.url) {
-                      enclosurePlaybackErrorUrl = null;
-                    }
-                  }}
-                ></audio>
-              {/if}
-            {/key}
+              {/key}
+            {:else}
+              <div
+                id="reader-enclosure-audio-bar"
+                data-enclosure-url={resolvedEnclosure.url}
+                class="flex items-center gap-3 rounded-lg border px-3 py-2.5"
+                style="border-color: color-mix(in oklch, var(--color-surface-100) 12%, transparent); background: color-mix(in oklch, var(--color-surface-950) 55%, transparent);"
+              >
+                <button
+                  id="reader-enclosure-play-toggle"
+                  type="button"
+                  class="reader-enclosure-control inline-flex min-h-9 min-w-9 shrink-0 items-center justify-center rounded-full border transition-colors hover:bg-primary-500/30 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary-400"
+                  style="border-color: color-mix(in oklch, var(--color-primary-400) 40%, transparent); background: color-mix(in oklch, var(--color-primary-500) 20%, transparent); color: var(--color-primary-200);"
+                  aria-label={isCurrentAudioPlaying
+                    ? 'Pause audio'
+                    : 'Play audio'}
+                  onclick={handleAudioPlayToggle}
+                >
+                  {#if isCurrentAudioPlaying}
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="16"
+                      height="16"
+                      viewBox="0 0 24 24"
+                      fill="currentColor"
+                      aria-hidden="true"
+                    >
+                      <rect x="6" y="4" width="4" height="16" rx="1" />
+                      <rect x="14" y="4" width="4" height="16" rx="1" />
+                    </svg>
+                  {:else}
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="16"
+                      height="16"
+                      viewBox="0 0 24 24"
+                      fill="currentColor"
+                      aria-hidden="true"
+                    >
+                      <polygon points="6 4 20 12 6 20 6 4" />
+                    </svg>
+                  {/if}
+                </button>
+
+                <div class="flex min-w-0 flex-1 items-center gap-2">
+                  <span class="shrink-0 text-xs tabular-nums text-surface-300">
+                    {formatAudioTime(displayedAudioTime)}
+                  </span>
+                  <input
+                    id="reader-enclosure-seek"
+                    type="range"
+                    min="0"
+                    max={displayedAudioDuration}
+                    step="1"
+                    value={displayedAudioDuration > 0
+                      ? Math.min(
+                          displayedAudioDuration,
+                          Math.max(0, displayedAudioTime),
+                        )
+                      : 0}
+                    disabled={isOfflineReader ||
+                      !isCurrentAudioMetadataReady ||
+                      displayedAudioDuration <= 0}
+                    aria-label="Seek audio"
+                    class="w-full min-w-0 accent-primary-400 disabled:cursor-not-allowed disabled:opacity-45"
+                    oninput={handleAudioSeekInput}
+                  />
+                  <span class="shrink-0 text-xs tabular-nums text-surface-300">
+                    {displayedAudioDuration > 0
+                      ? formatAudioTime(displayedAudioDuration)
+                      : '--:--'}
+                  </span>
+                </div>
+              </div>
+            {/if}
 
             <div
               id="reader-enclosure-controls"
@@ -9433,7 +9571,7 @@
                 <button
                   id="reader-enclosure-skip-back"
                   type="button"
-                  disabled={isOfflineReader || !isEnclosureMetadataReady}
+                  disabled={isOfflineReader || !isEnclosureSkipReady}
                   class="reader-enclosure-control inline-flex min-h-8 items-center justify-center rounded-lg border px-2.5 py-1 text-xs font-medium tabular-nums transition-colors hover:bg-white/[0.06] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary-400 disabled:cursor-not-allowed disabled:opacity-45"
                   style="border-color: color-mix(in oklch, var(--color-surface-100) 14%, transparent); color: var(--color-surface-100);"
                   aria-label="Skip back 15 seconds"
@@ -9444,7 +9582,7 @@
                 <button
                   id="reader-enclosure-skip-forward"
                   type="button"
-                  disabled={isOfflineReader || !isEnclosureMetadataReady}
+                  disabled={isOfflineReader || !isEnclosureSkipReady}
                   class="reader-enclosure-control inline-flex min-h-8 items-center justify-center rounded-lg border px-2.5 py-1 text-xs font-medium tabular-nums transition-colors hover:bg-white/[0.06] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary-400 disabled:cursor-not-allowed disabled:opacity-45"
                   style="border-color: color-mix(in oklch, var(--color-surface-100) 14%, transparent); color: var(--color-surface-100);"
                   aria-label="Skip forward 30 seconds"
@@ -9462,7 +9600,7 @@
                   id="reader-enclosure-speed"
                   aria-label="Playback speed"
                   use:syncSelectElementValue={{
-                    value: String(enclosurePlaybackRate),
+                    value: String(activeEnclosurePlaybackRate),
                     count: ENCLOSURE_PLAYBACK_RATES.length,
                   }}
                   onchange={(event) => {
@@ -9480,7 +9618,7 @@
                   {#each ENCLOSURE_PLAYBACK_RATES as rate (rate)}
                     <option
                       value={String(rate)}
-                      selected={enclosurePlaybackRate === rate}
+                      selected={activeEnclosurePlaybackRate === rate}
                     >
                       {rate}x
                     </option>
@@ -9495,7 +9633,9 @@
                 role="alert"
                 class="mt-3 text-xs leading-snug text-error-300"
               >
-                {#if isOfflineReader}
+                {#if isAudioEnclosure && audioPlaybackErrorMessage}
+                  {audioPlaybackErrorMessage}
+                {:else if isOfflineReader}
                   Unable to play this {resolvedEnclosure.kind} while offline. Reconnect
                   and try again, or use the download link when online.
                 {:else}

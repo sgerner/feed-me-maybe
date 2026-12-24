@@ -1243,13 +1243,23 @@ describe('offline reader transitions, neighbor filtering, dismissals, and mode g
     });
     flushSync();
 
+    const audioStore = await import('#lib/stores/audio-player.svelte.ts');
+    audioStore.resetAudioPlayerForTests();
+    audioStore.configureAudioPlayerForTests({
+      mediaSession: null,
+      offline: true,
+    });
+
     await vi.waitFor(() => {
       flushSync();
       const player = env.container.querySelector('#reader-enclosure-player');
       expect(player).not.toBeNull();
-      expect(player?.querySelector('audio')?.getAttribute('src')).toBe(
-        'https://cdn.podcast.example/ep-1.mp3',
-      );
+      expect(
+        player
+          ?.querySelector('#reader-enclosure-audio-bar')
+          ?.getAttribute('data-enclosure-url'),
+      ).toBe('https://cdn.podcast.example/ep-1.mp3');
+      expect(player?.querySelector('audio')).toBeNull();
     });
 
     const offlineHint = env.container.querySelector(
@@ -1258,10 +1268,11 @@ describe('offline reader transitions, neighbor filtering, dismissals, and mode g
     expect(offlineHint).not.toBeNull();
     expect(offlineHint?.textContent).toContain('requires a connection');
 
-    const audioEl = env.container.querySelector<HTMLAudioElement>(
-      '#reader-enclosure-player audio',
+    const playBtn = env.container.querySelector<HTMLButtonElement>(
+      '#reader-enclosure-play-toggle',
     )!;
-    audioEl.dispatchEvent(new env.window.Event('error'));
+    playBtn.click();
+    await Promise.resolve();
     flushSync();
 
     const audioErr = env.container.querySelector(
@@ -1270,6 +1281,7 @@ describe('offline reader transitions, neighbor filtering, dismissals, and mode g
     expect(audioErr).not.toBeNull();
     expect(audioErr?.getAttribute('role')).toBe('alert');
     expect(audioErr?.textContent).toContain('Unable to play this audio');
+    audioStore.resetAudioPlayerForTests();
 
     // Navigate to next cached neighbor in place -> preserves video enclosure and resets prior error
     await vi.waitFor(() => {

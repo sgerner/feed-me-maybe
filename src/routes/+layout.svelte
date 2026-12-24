@@ -93,6 +93,7 @@
   } from '#lib/stores/toast.svelte.ts';
   import { fade, fly } from 'svelte/transition';
   import { afterNavigate, goto, invalidate, refreshAll } from '$app/navigation';
+  import AudioMiniPlayer from '#lib/components/AudioMiniPlayer.svelte';
   import PWABanner from '#lib/components/PWABanner.svelte';
   import BrandMark from '#lib/components/BrandMark.svelte';
   import FeedIcon from '#lib/components/FeedIcon.svelte';
@@ -5247,6 +5248,11 @@
         {@render children()}
       </main>
     </div>
+
+    <AudioMiniPlayer
+      inert={(isMobileViewport && sidebarOpen) || showQuickJump}
+      offline={offlineState === 'offline'}
+    />
 
     {#if offlineState !== 'online'}
       <div
