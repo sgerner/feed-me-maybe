@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import { fly, fade } from 'svelte/transition';
   import { refreshAll } from '$app/navigation';
   import { page as pageStore } from '$app/state';
@@ -57,6 +57,36 @@
     return `${days}d ago`;
   }
 
+  type Counts = Record<
+    'primary' | 'phrase',
+    Record<'positive' | 'negative', number>
+  >;
+
+  function countPreferences(data?: { preferences?: unknown }): Counts {
+    const result: Counts = {
+      primary: { positive: 0, negative: 0 },
+      phrase: { positive: 0, negative: 0 },
+    };
+    for (const item of (data?.preferences ?? []) as PreferenceItem[]) {
+      result[item.type === 'phrase' ? 'phrase' : 'primary'][item.polarity] += 1;
+    }
+    return result;
+  }
+
+  function adjustCount(
+    item: { type: string; polarity: PreferenceItem['polarity'] },
+    delta: number,
+  ) {
+    const section = item.type === 'phrase' ? 'phrase' : 'primary';
+    counts = {
+      ...counts,
+      [section]: {
+        ...counts[section],
+        [item.polarity]: Math.max(0, counts[section][item.polarity] + delta),
+      },
+    };
+  }
+
   let { data: pageData } = $props();
   let msg = $state('');
   let pending = $state(false);
@@ -66,11 +96,26 @@
   let archivedPreferences = $derived(
     (pageData?.archivedPreferences ?? []) as ArchivedPreferenceItem[],
   );
+  // The server sends only the strongest/newest entries, so totals come from it. Each is
+  // adjusted optimistically by actions and replaced by the next refresh.
+  let counts = $derived(pageData?.counts ?? countPreferences(pageData));
+  let archivedTotal = $derived(
+    (pageData?.archivedTotal ??
+      (pageData?.archivedPreferences as unknown[] | undefined)?.length ??
+      0) as number,
+  );
+  const serverArchiveQuery = $derived((pageData?.archiveQuery ?? '') as string);
+  const archivedMatches = $derived(
+    (pageData?.archivedMatches ?? archivedTotal) as number,
+  );
+  let archiveSearchForm = $state<HTMLFormElement | null>(null);
   let polarityFilter = $state<'all' | 'positive' | 'negative'>('all');
   let showPhrases = $state(false);
   let phraseLimit = $state(12);
   let archivedLimit = $state(12);
-  let archiveSearchQuery = $state('');
+  let archiveSearchQuery = $state(
+    untrack(() => (pageData?.archiveQuery ?? '') as string),
+  );
   let confirmingDeleteId = $state<string | null>(null);
   let confirmingReset = $state(false);
   let confirmingClearArchived = $state(false);
@@ -166,7 +211,8 @@
   );
 
   const filteredArchivedPreferences = $derived(
-    normalizedArchiveQuery === ''
+    normalizedArchiveQuery === '' ||
+      normalizedArchiveQuery === serverArchiveQuery.toLowerCase()
       ? archivedPreferences
       : archivedPreferences.filter((item) => {
           const displayLabel =
@@ -200,6 +246,26 @@
   const phrasePreferences = $derived(
     filteredPreferences.filter((p) => p.type === 'phrase'),
   );
+
+  const positiveTotal = $derived(
+    counts.primary.positive + counts.phrase.positive,
+  );
+  const negativeTotal = $derived(
+    counts.primary.negative + counts.phrase.negative,
+  );
+  const activeTotal = $derived(positiveTotal + negativeTotal);
+
+  function sectionTotal(section: 'primary' | 'phrase'): number {
+    return polarityFilter === 'all'
+      ? counts[section].positive + counts[section].negative
+      : counts[section][polarityFilter];
+  }
+
+  const primaryTotal = $derived(sectionTotal('primary'));
+  const phraseTotal = $derived(sectionTotal('phrase'));
+
+  // Entries the server holds beyond the ones it sent for the current archive view.
+  const archiveTruncated = $derived(archivedTotal > archivedPreferences.length);
 
   const phrasesExpanded = $derived(
     showPhrases ||
@@ -239,7 +305,7 @@
   }
 
   async function promptClearArchived() {
-    if (pending || archivedPreferences.length === 0) return;
+    if (pending || archivedTotal === 0) return;
     confirmingDeleteId = null;
     confirmingReset = false;
     confirmingClearArchived = true;
@@ -268,6 +334,8 @@
     const focusGuard = createFocusGuard(trigger);
     archiveSearchQuery = '';
     await tick();
+    // Re-run the server search too when one was submitted.
+    if (serverArchiveQuery) archiveSearchForm?.requestSubmit();
     focusGuard.restore([
       () => findElementById('archived-preferences-search'),
       () => findElementById('memory-preferences-heading'),
@@ -363,6 +431,8 @@
             !(removedItem && samePreferenceGroup(preference, removedItem)),
         );
         if (removedItem) {
+          adjustCount(removedItem, -1);
+          archivedTotal += 1;
           archivedPreferences = [
             {
               ...removedItem,
@@ -396,6 +466,8 @@
           newlyArchived.map((item) => `${item.type}|${item.label}`),
         );
         preferences = [];
+        archivedTotal += activeTotal;
+        counts = countPreferences();
         trainingResetLocally = true;
         archivedPreferences = [
           ...newlyArchived,
@@ -474,6 +546,7 @@
         body: JSON.stringify({ key: `restore_pref_${item.id}`, value: 'true' }),
       });
       if (!response.ok) throw new Error('Preference restore failed');
+      archivedTotal = Math.max(0, archivedTotal - 1);
       archivedPreferences = archivedPreferences.filter(
         (archived) =>
           archived.id !== item.id && !samePreferenceGroup(archived, item),
@@ -493,6 +566,13 @@
           displayType:
             item.displayType || formatPreferenceType(item.type, item.polarity),
         };
+        if (
+          !preferences.some((preference) =>
+            samePreferenceGroup(preference, restoredActive),
+          )
+        ) {
+          adjustCount(restoredActive, 1);
+        }
         preferences = [
           ...preferences.filter(
             (preference) =>
@@ -532,7 +612,7 @@
   }
 
   async function restoreAllArchived(trigger?: HTMLElement | null) {
-    if (pending || archivedPreferences.length === 0) return;
+    if (pending || archivedTotal === 0) return;
     const focusGuard = createFocusGuard(
       trigger ?? findElementById('restore-all-archived-prefs'),
     );
@@ -540,7 +620,7 @@
     pendingKey = 'restore_archived_training';
     msg = '';
     failed = false;
-    const restoreCount = archivedPreferences.length;
+    const restoreCount = archivedTotal;
     try {
       const response = await fetchWithCsrf('/api/settings', {
         method: 'POST',
@@ -583,6 +663,11 @@
       const restoredGroups = new Set(
         restorableActive.map((item) => `${item.type}|${item.label}`),
       );
+      for (const item of restorableActive) {
+        if (!preferences.some((other) => samePreferenceGroup(other, item))) {
+          adjustCount(item, 1);
+        }
+      }
       preferences = [
         ...preferences.filter(
           (preference) =>
@@ -592,6 +677,7 @@
         ...restorableActive,
       ].sort((a, b) => b.strength - a.strength);
       archivedPreferences = [];
+      archivedTotal = 0;
       confirmingClearArchived = false;
       archiveSearchQuery = '';
       msg =
@@ -644,7 +730,8 @@
         (archived) =>
           archived.id !== item.id && !samePreferenceGroup(archived, item),
       );
-      if (archivedPreferences.length === 0) {
+      archivedTotal = Math.max(0, archivedTotal - 1);
+      if (archivedTotal === 0) {
         confirmingClearArchived = false;
         archiveSearchQuery = '';
       }
@@ -678,14 +765,14 @@
   }
 
   async function clearAllArchived(trigger?: HTMLElement | null) {
-    if (pending || archivedPreferences.length === 0) return;
+    if (pending || archivedTotal === 0) return;
     const focusGuard = createFocusGuard(
       trigger ?? findElementById('confirm-clear-archived-prefs'),
     );
     pending = true;
     msg = '';
     failed = false;
-    const clearCount = archivedPreferences.length;
+    const clearCount = archivedTotal;
     try {
       const response = await fetchWithCsrf('/api/settings', {
         method: 'POST',
@@ -697,6 +784,7 @@
       });
       if (!response.ok) throw new Error('Clear archived preferences failed');
       archivedPreferences = [];
+      archivedTotal = 0;
       confirmingClearArchived = false;
       archiveSearchQuery = '';
       msg =
@@ -748,7 +836,7 @@
   </div>
 {/if}
 
-{#if preferences.length === 0}
+{#if preferences.length === 0 && activeTotal === 0}
   <div
     class="glass-card mt-8 p-8 text-center text-sm"
     style="color: var(--color-surface-300);"
@@ -799,7 +887,7 @@
         aria-pressed={polarityFilter === 'all'}
         onclick={() => (polarityFilter = 'all')}
       >
-        All ({preferences.length})
+        All ({activeTotal})
       </button>
       <button
         type="button"
@@ -809,8 +897,7 @@
         aria-pressed={polarityFilter === 'positive'}
         onclick={() => (polarityFilter = 'positive')}
       >
-        ↑ Preferred ({preferences.filter((p) => p.polarity === 'positive')
-          .length})
+        ↑ Preferred ({positiveTotal})
       </button>
       <button
         type="button"
@@ -820,8 +907,7 @@
         aria-pressed={polarityFilter === 'negative'}
         onclick={() => (polarityFilter = 'negative')}
       >
-        ↓ Avoided ({preferences.filter((p) => p.polarity === 'negative')
-          .length})
+        ↓ Avoided ({negativeTotal})
       </button>
     </div>
     <span class="text-xs text-surface-300">
@@ -1035,8 +1121,7 @@
         this filter.
       </p>
       <p class="mt-1 text-xs">
-        Switch back to view all {preferences.length} learned {preferences.length ===
-        1
+        Switch back to view all {activeTotal} learned {activeTotal === 1
           ? 'preference'
           : 'preferences'}.
       </p>
@@ -1055,6 +1140,12 @@
       <h3 id="primary-preferences-heading" class="sr-only">
         Learned topics, authors, and signals
       </h3>
+      {#if primaryTotal > primaryPreferences.length}
+        <p class="mb-3 text-xs text-surface-300">
+          Showing {primaryPreferences.length} of {primaryTotal} topics, authors, and
+          signals, strongest first.
+        </p>
+      {/if}
       <div class="space-y-3">
         {#each primaryPreferences as p, i (p.id)}
           {@render preferenceCard(p, i)}
@@ -1074,12 +1165,18 @@
             id="phrase-preferences-heading"
             class="text-sm font-semibold text-surface-100"
           >
-            Learned Title Phrases ({phrasePreferences.length})
+            Learned Title Phrases ({phraseTotal})
           </h3>
           <p class="mt-0.5 text-xs text-surface-300">
             Keyword combinations extracted from explicitly liked, saved, or
             disliked article titles.
           </p>
+          {#if phraseTotal > phrasePreferences.length}
+            <p class="mt-0.5 text-xs text-surface-300">
+              Showing {phrasePreferences.length} of {phraseTotal}, strongest
+              first.
+            </p>
+          {/if}
         </div>
         <button
           type="button"
@@ -1203,7 +1300,7 @@
   {/if}
 </div>
 
-{#if archivedPreferences.length > 0}
+{#if archivedTotal > 0}
   <section
     class="mt-8 rounded-2xl border border-surface-200/10 bg-surface-900/20 p-4"
     aria-labelledby="archived-preferences-heading"
@@ -1214,7 +1311,7 @@
           id="archived-preferences-heading"
           class="text-sm font-semibold text-surface-100"
         >
-          Archived Preferences ({archivedPreferences.length})
+          Archived Preferences ({archivedTotal})
         </h3>
         <p class="mt-0.5 text-xs text-surface-300">
           Removed rules and preferences archived during training resets can be
@@ -1222,7 +1319,7 @@
         </p>
       </div>
       <div class="flex flex-wrap items-center gap-2">
-        {#if archivedPreferences.length > 1}
+        {#if archivedTotal > 1}
           <button
             type="button"
             id="restore-all-archived-prefs"
@@ -1235,7 +1332,7 @@
             }}
             onkeydown={(event) => guardAriaDisabledKeydown(event, pending)}
           >
-            Restore all ({archivedPreferences.length})
+            Restore all ({archivedTotal})
           </button>
         {/if}
         <button
@@ -1268,8 +1365,7 @@
           id="confirm-clear-archived-heading"
           class="text-xs font-semibold text-error-300"
         >
-          Permanently clear {archivedPreferences.length} archived {archivedPreferences.length ===
-          1
+          Permanently clear {archivedTotal} archived {archivedTotal === 1
             ? 'preference'
             : 'preferences'}?
         </p>
@@ -1306,16 +1402,34 @@
       </div>
     {/if}
 
-    <div class="mt-4">
+    <form
+      bind:this={archiveSearchForm}
+      method="GET"
+      class="mt-4"
+      data-sveltekit-keepfocus
+      data-sveltekit-noscroll
+      data-sveltekit-replacestate
+    >
       <input
         id="archived-preferences-search"
         type="search"
+        name="archived"
         bind:value={archiveSearchQuery}
         placeholder="Search archived preferences…"
         aria-label="Search archived preferences"
         class="input glass-input w-full text-xs"
       />
-    </div>
+      {#if archiveTruncated && normalizedArchiveQuery !== serverArchiveQuery.toLowerCase()}
+        <p class="mt-2 text-xs text-surface-300">
+          Press Enter to search all {archivedTotal} archived preferences.
+        </p>
+      {:else if archivedMatches > archivedPreferences.length}
+        <p class="mt-2 text-xs text-surface-300">
+          Showing the newest {archivedPreferences.length} of {archivedMatches}
+          {serverArchiveQuery ? 'matches' : 'archived preferences'}.
+        </p>
+      {/if}
+    </form>
 
     {#if filteredArchivedPreferences.length === 0}
       <div
