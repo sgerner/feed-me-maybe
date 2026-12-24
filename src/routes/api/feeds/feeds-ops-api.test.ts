@@ -2905,7 +2905,7 @@ describe('feed settings, refresh, and batch APIs', () => {
       'Saved Body Article',
       'Teaser',
       '<p>User saved existing article body that must not be overwritten.</p>',
-      'summary',
+      'full',
       0,
       1,
       0,

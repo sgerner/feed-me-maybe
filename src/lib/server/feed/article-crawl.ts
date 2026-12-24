@@ -396,7 +396,7 @@ export function shouldExtractArticleFullText(article: {
   feed_css_selector?: unknown;
   feed_remove_selector?: unknown;
 }): boolean {
-  if (article.saved && hasNonEmptyArticleBody(article.content)) {
+  if (article.saved && hasStoredFullArticleText(article)) {
     return false;
   }
 
@@ -488,7 +488,9 @@ export function isArticleBlockedForBackgroundCrawl(
     ArticleCrawlRow,
     'id' | 'read' | 'hidden' | 'rejected' | 'thumbs_down' | 'cleared_at'
   > &
-    Partial<Pick<ArticleCrawlRow, 'saved' | 'content'>>,
+    Partial<
+      Pick<ArticleCrawlRow, 'saved' | 'content' | 'summary' | 'body_origin'>
+    >,
 ): boolean {
   if (row.cleared_at != null || row.rejected || row.thumbs_down) {
     return true;
@@ -496,7 +498,7 @@ export function isArticleBlockedForBackgroundCrawl(
   if (!row.hidden) {
     return false;
   }
-  if (Boolean(row.saved) && !hasNonEmptyArticleBody(row.content)) {
+  if (Boolean(row.saved) && !hasStoredFullArticleText(row)) {
     return false;
   }
   // `hide_on_open = 'true'` marks read=1 and hidden=1 when opening an article
@@ -525,10 +527,7 @@ function getCrawlSkipOutcome(
     !options.allowSavedUpgrade &&
     !options.force &&
     row.saved &&
-    (Boolean(options.forceOverwrite) ||
-      (options.interactive
-        ? hasStoredFullArticleText(row)
-        : hasNonEmptyArticleBody(row.content)))
+    (Boolean(options.forceOverwrite) || hasStoredFullArticleText(row))
   ) {
     return { status: 'skipped', upgraded: false, reason: 'article_saved' };
   }

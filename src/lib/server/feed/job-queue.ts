@@ -59,6 +59,7 @@ import {
   sqlArticleNeedsEligibleCrawl,
   sqlArticleReadyRefreshTerminallyFailed,
   sqlHasPermanentTruncationFailure,
+  sqlSavedArticleHasProtectedFullBody,
 } from '#lib/server/feed/enrichment-sql.ts';
 import {
   getEffectivePollIntervalMins,
@@ -70,6 +71,7 @@ import {
   inspectStoredFeedSecrets,
 } from '#lib/server/feed-auth.ts';
 import {
+  hasStoredFullArticleBody,
   resolveArticleBodyOrigin,
   shouldCrawlArticleBody,
 } from '#lib/server/feed/body-origin.ts';
@@ -82,7 +84,6 @@ import {
   sqlEligibleCrawlJobPredicate,
   sqlIsLatestArticleCrawlJob,
 } from '#lib/server/feed/crawl-eligibility.ts';
-import { stripHtml } from '#lib/server/normalization.ts';
 import * as preferencesMod from '#lib/server/preferences.ts';
 import { hasExplicitHide } from '#lib/server/preferences.ts';
 import {
@@ -4228,7 +4229,7 @@ export function enqueueArticleCrawl(
   const forceOverwrite = Boolean(options.forceOverwrite);
   const article = db
     .prepare(
-      `SELECT a.feed_id, a.read, a.saved, a.content, a.hidden, a.rejected, a.thumbs_down, a.cleared_at,
+      `SELECT a.feed_id, a.read, a.saved, a.summary, a.content, a.body_origin, a.hidden, a.rejected, a.thumbs_down, a.cleared_at,
               f.enabled AS feed_enabled, f.fetch_full_text AS feed_fetch_full_text,
               f.css_selector AS feed_css_selector, f.remove_selector AS feed_remove_selector,
               f.use_proxy AS feed_use_proxy,
@@ -4243,6 +4244,8 @@ export function enqueueArticleCrawl(
         feed_id: string;
         read: number | null;
         saved: number | null;
+        summary: string | null;
+        body_origin: string | null;
       } & ArticleFeedCrawlFields)
     | undefined;
   const feedSecrets = inspectStoredFeedSecrets({
@@ -4256,7 +4259,7 @@ export function enqueueArticleCrawl(
     article.cleared_at != null ||
     article.rejected ||
     article.thumbs_down ||
-    (article.saved && stripHtml(article.content || '').length > 0 && !force) ||
+    (article.saved && !force && hasStoredFullArticleBody(article)) ||
     (!force &&
       !interactive &&
       (!article.feed_enabled ||
@@ -5332,7 +5335,13 @@ export function enqueueUnreadStubCrawlsForFeeds(
         !job.hidden &&
         !job.rejected &&
         !job.thumbs_down &&
-        !(job.saved && stripHtml(job.content || '').length > 0) &&
+        !(
+          job.saved &&
+          hasStoredFullArticleBody({
+            content: job.content,
+            resolvedOrigin: origin,
+          })
+        ) &&
         (forceCandidate ||
           reextractSelectorCandidate ||
           reextractUnauthenticatedCandidate ||
@@ -5479,10 +5488,7 @@ export function enqueueUnreadStubCrawlsForFeeds(
     const candidatesByFeedId = new Map<string, StubCandidateRow[]>();
     for (const group of candidateGroups.values()) {
       const eligibilitySql = group.force
-        ? `NOT (
-            COALESCE(a2.saved, 0) = 1
-            AND length(strip_html(COALESCE(a2.content, ''))) > 0
-          )`
+        ? `NOT ${sqlSavedArticleHasProtectedFullBody('a2')}`
         : sqlArticleNeedsEligibleCrawl('a2', 'f', {
             requireArticleUrl: false,
             allowCrawledSelectorMismatch: false,
@@ -5695,7 +5701,7 @@ export function enqueueUnreadStubCrawlsForFeeds(
 
       for (const candidate of candidates) {
         if (newlyQueued >= state.maxNewCrawls) break;
-        if (candidate.saved && stripHtml(candidate.content || '').length > 0) {
+        if (candidate.saved && hasStoredFullArticleBody(candidate)) {
           continue;
         }
         const origin = resolveArticleBodyOrigin({
@@ -5832,7 +5838,7 @@ function evaluateCrawlBackfillCandidate(
   settings: CrawlExtractionSettings;
   origin: ReturnType<typeof resolveArticleBodyOrigin>;
 } | null {
-  if (candidate.saved && stripHtml(candidate.content || '').length > 0) {
+  if (candidate.saved && hasStoredFullArticleBody(candidate)) {
     return null;
   }
   if (inspectStoredFeedSecrets(candidate).hasUnreadableSecret) {
@@ -6469,7 +6475,7 @@ function restampRemainingQueuedCrawlsForFeeds(
     for (const row of rows) {
       const settings = settingsByFeedId.get(row.feed_id);
       if (!settings || handledArticleIds.has(row.article_id)) continue;
-      if (row.saved && stripHtml(row.content || '').length > 0) continue;
+      if (row.saved && hasStoredFullArticleBody(row)) continue;
       const existingPayload = parseJsonObject(row.payload);
       const origin = resolveArticleBodyOrigin({
         bodyOrigin: row.body_origin,
@@ -6793,7 +6799,7 @@ export function enqueueArticleCrawlBatch(
             !forceOverwrite &&
             !force &&
             row.saved === 1 &&
-            stripHtml(row.content || '').length > 0
+            hasStoredFullArticleBody(row)
           ) {
             continue;
           }

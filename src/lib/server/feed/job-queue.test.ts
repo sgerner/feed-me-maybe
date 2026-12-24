@@ -3656,7 +3656,7 @@ describe('feed job queue', () => {
 
     const insertArt = db.prepare(
       `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, saved, fetched_at, created_at, updated_at)
-       VALUES (?, 'feed-terminal-outcomes', ?, ?, ?, ?, 'summary', ?, ?, ?, ?)`,
+       VALUES (?, 'feed-terminal-outcomes', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     insertArt.run(
       'out-upgraded',
@@ -3664,6 +3664,7 @@ describe('feed job queue', () => {
       'Upgraded Stub',
       'Short teaser one.',
       '<p>Short teaser one.</p>',
+      'summary',
       0,
       now,
       now,
@@ -3675,6 +3676,7 @@ describe('feed job queue', () => {
       'Unchanged Stub',
       'Existing summary is longer than publisher snippet.',
       '<p>Existing summary is longer than publisher snippet.</p>',
+      'summary',
       0,
       now - 1,
       now - 1,
@@ -3686,6 +3688,7 @@ describe('feed job queue', () => {
       'Saved Body Skipped',
       'Saved summary.',
       '<p>Saved body text protected from overwrite.</p>',
+      'full',
       1,
       now - 2,
       now - 2,
@@ -3697,6 +3700,7 @@ describe('feed job queue', () => {
       'Failed Stub',
       '',
       '',
+      'summary',
       0,
       now - 3,
       now - 3,
@@ -14477,7 +14481,7 @@ describe('feed job queue', () => {
       );
     }
 
-    // 4. Saved article with non-empty body text and a skipped crawl
+    // 4. Saved article with non-empty full body text and a skipped crawl
     insArticle.run(
       'art-saved-body',
       'guid-saved-body',
@@ -14489,6 +14493,9 @@ describe('feed job queue', () => {
       now - 10_000,
       now - 10_000,
       now - 10_000,
+    );
+    db.prepare(`UPDATE articles SET body_origin = 'full' WHERE id = ?`).run(
+      'art-saved-body',
     );
     insJob.run(
       'crawl-saved-skipped',
@@ -14578,6 +14585,39 @@ describe('feed job queue', () => {
     expect(queuedAfterCooldown).toEqual([
       { article_id: 'art-older-transient' },
     ]);
+
+    // A saved summary-only article with teaser text remains eligible in SQL and batch queueing
+    insArticle.run(
+      'art-saved-summary',
+      'guid-saved-summary',
+      'Saved Summary Only',
+      'https://preserve.example/saved-summary',
+      '<p>Stub summary</p>',
+      1,
+      now - 10_000,
+      now - 10_000,
+      now - 10_000,
+      now - 10_000,
+    );
+    const savedSummaryEligibleDefault = db
+      .prepare(
+        `SELECT CASE WHEN ${sqlArticleNeedsEligibleCrawl('a', 'f')} THEN 1 ELSE 0 END AS eligible
+         FROM articles a JOIN feeds f ON f.id = a.feed_id WHERE a.id = ?`,
+      )
+      .get('art-saved-summary') as { eligible: number };
+    expect(savedSummaryEligibleDefault.eligible).toBe(1);
+    const savedSummaryEligibleOptions = db
+      .prepare(
+        `SELECT CASE WHEN ${sqlArticleNeedsEligibleCrawl('a', 'f', {
+          requireArticleUrl: false,
+          authFingerprintExpr: '?',
+          transientFailureNowExpr: '?',
+        })} THEN 1 ELSE 0 END AS eligible
+         FROM articles a JOIN feeds f ON f.id = a.feed_id WHERE a.id = ?`,
+      )
+      .get(now, '', 'art-saved-summary') as { eligible: number };
+    expect(savedSummaryEligibleOptions.eligible).toBe(1);
+    expect(enqueueArticleCrawlBatch(['art-saved-summary'], { now })).toBe(1);
   });
 
   it('retains idx_jobs_article_lookup without table scans in ANALYZEd EXPLAIN QUERY PLAN for enqueueUnreadStubCrawlsForFeeds and enqueueArticleCrawlBackfill', async () => {

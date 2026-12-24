@@ -1833,10 +1833,14 @@ describe('interaction side effects', () => {
       ) VALUES
         ('art-open-long-teaser', 'feed-origin-open', 'https://example.com/open-teaser', 'Long Teaser', ?, ?, 'summary', 0, 0, ?, ?, ?),
         ('art-open-full', 'feed-origin-open', 'https://example.com/open-full', 'Full Inline', 'Short', '<p>Full inline RSS body.</p>', 'full', 0, 0, ?, ?, ?),
-        ('art-open-saved', 'feed-origin-open', 'https://example.com/open-saved', 'Saved Body', 'Short', '<p>Saved body text.</p>', 'summary', 1, 0, ?, ?, ?)`,
+        ('art-open-saved', 'feed-origin-open', 'https://example.com/open-saved', 'Saved Body', 'Short', '<p>Saved body text.</p>', 'full', 1, 0, ?, ?, ?),
+        ('art-open-saved-summary', 'feed-origin-open', 'https://example.com/open-saved-summary', 'Saved Teaser', 'Short teaser', '<p>Short teaser</p>', 'summary', 1, 0, ?, ?, ?)`,
     ).run(
       longTeaser.slice(0, 500),
       `<p>${longTeaser}</p>`,
+      now,
+      now,
+      now,
       now,
       now,
       now,
@@ -1898,6 +1902,20 @@ describe('interaction side effects', () => {
         'Expanded publisher full article body',
       );
       expect(loaded.article.body_origin).toBe('crawled');
+
+      // Extracts saved summary-only article and upgrades it to crawled
+      const loadedSavedSummary = (await load({
+        params: { id: 'art-open-saved-summary' },
+        locals: { sessionId: 'sess' },
+        url: new URL(
+          'http://localhost/articles/art-open-saved-summary?mode=app',
+        ),
+      } as never)) as { article: { content: string; body_origin: string } };
+      expect(spy).toHaveBeenCalledTimes(2);
+      expect(loadedSavedSummary.article.content).toContain(
+        'Expanded publisher full article body',
+      );
+      expect(loadedSavedSummary.article.body_origin).toBe('crawled');
     } finally {
       spy.mockRestore();
     }

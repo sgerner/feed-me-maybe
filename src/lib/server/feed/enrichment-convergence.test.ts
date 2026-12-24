@@ -1136,6 +1136,9 @@ describe(
           t0,
         );
         db.prepare(
+          `UPDATE articles SET body_origin = 'full' WHERE id IN ('guard-saved-read', 'guard-saved-disliked-cat')`,
+        ).run();
+        db.prepare(
           `INSERT INTO article_ai_metadata (id, article_id, analysis_status, analysis_error, processed_at, created_at)
            VALUES ('meta-saved-skipped', 'guard-saved-disliked-cat', 'skipped', '', ?, ?)`,
         ).run(t0, t0);

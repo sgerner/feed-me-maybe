@@ -84,6 +84,7 @@ import {
   queueFallbackScoringAfterTerminalCrawl,
 } from '#lib/server/feed/job-queue.ts';
 import {
+  hasStoredFullArticleBody,
   isArticleBodyOrigin,
   normalizePersistedBodyOrigin,
   resolveArticleBodyOrigin,
@@ -2926,7 +2927,6 @@ export function commitFetchedFeedResult(options: {
             !queueFullTextCrawl ||
             !existingVisible ||
             existing.read ||
-            (existing.saved && existing.has_content) ||
             !(existing.external_url || existing.url).trim()
           ) {
             return false;
@@ -2944,6 +2944,16 @@ export function commitFetchedFeedResult(options: {
                   summary: existing.summary,
                   content: getStoredContent(),
                 });
+          }
+          if (
+            existing.saved &&
+            existing.has_content &&
+            hasStoredFullArticleBody({
+              content: getStoredContent(),
+              resolvedOrigin: origin,
+            })
+          ) {
+            return false;
           }
           return shouldCrawlArticleBody(
             origin,

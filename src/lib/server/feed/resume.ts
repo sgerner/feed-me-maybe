@@ -11,6 +11,7 @@ import { getDb } from '#lib/server/db/index.ts';
 import { inspectStoredFeedSecrets } from '#lib/server/feed-auth.ts';
 import { sqlHasPermanentTruncationFailure } from '#lib/server/feed/enrichment-sql.ts';
 import {
+  hasStoredFullArticleBody,
   isArticleBodyOrigin,
   shouldCrawlArticleBody,
 } from '#lib/server/feed/body-origin.ts';
@@ -511,7 +512,7 @@ export function reconcileResumedFeeds(
         row.fetch_full_text === 1 &&
         row.has_any_crawl_job === 0 &&
         !inspectStoredFeedSecrets(row).hasUnreadableSecret &&
-        !(row.saved === 1 && stripHtml(row.content || '').length > 0)
+        !(row.saved === 1 && hasStoredFullArticleBody(row))
       ) {
         const crawlSettings = normalizeCrawlSettings({
           cssSelector: row.css_selector,

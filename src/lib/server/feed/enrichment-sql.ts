@@ -23,6 +23,53 @@ export type CrawlEligibilitySqlOptions = {
   transientCooldownMs?: number;
 };
 
+function sqlHasRichMediaArticleTag(contentExpr: string): string {
+  return `(
+    lower(${contentExpr}) GLOB '*<img[ >\t\n\r/]*'
+    OR lower(${contentExpr}) GLOB '*<picture[ >\t\n\r/]*'
+    OR lower(${contentExpr}) GLOB '*<video[ >\t\n\r/]*'
+    OR lower(${contentExpr}) GLOB '*<audio[ >\t\n\r/]*'
+    OR lower(${contentExpr}) GLOB '*<svg[ >\t\n\r/]*'
+    OR lower(${contentExpr}) GLOB '*<iframe[ >\t\n\r/]*'
+  )`;
+}
+
+/**
+ * Matches saved articles that already hold a non-empty full or crawled body
+ * (or legacy unknown-origin body inferred as full via rich media or length),
+ * keeping saved summary/empty items eligible for full-text crawl upgrades.
+ */
+export function sqlSavedArticleHasProtectedFullBody(
+  articleAlias = 'a',
+): string {
+  const contentExpr = `COALESCE(${articleAlias}.content, '')`;
+  const summaryExpr = `COALESCE(${articleAlias}.summary, '')`;
+  const originExpr = `COALESCE(${articleAlias}.body_origin, '')`;
+  const hasRichMedia = sqlHasRichMediaArticleTag(contentExpr);
+  const hasNonEmptyContent = `(
+    length(strip_html(${contentExpr})) > 0
+    OR ${hasRichMedia}
+  )`;
+  const isFullOrCrawledOrigin = `(
+    ${originExpr} IN ('full', 'crawled', 'extracted', 'feed', 'feed_full')
+    OR (
+      ${originExpr} NOT IN (
+        'empty', 'summary', 'feed_summary', 'feed_excerpt',
+        'full', 'crawled', 'extracted', 'feed', 'feed_full'
+      )
+      AND (
+        ${hasRichMedia}
+        OR length(strip_html(${contentExpr})) > length(strip_html(${summaryExpr}))
+      )
+    )
+  )`;
+  return `(
+    COALESCE(${articleAlias}.saved, 0) = 1
+    AND ${hasNonEmptyContent}
+    AND ${isFullOrCrawledOrigin}
+  )`;
+}
+
 export function sqlArticleNeedsEligibleCrawl(
   articleAlias = 'a',
   feedAlias = 'f',
@@ -32,10 +79,7 @@ export function sqlArticleNeedsEligibleCrawl(
     return `(
     ${feedAlias}.fetch_full_text = 1
     AND (${articleAlias}.read = 0 OR ${articleAlias}.saved = 1)
-    AND NOT (
-      ${articleAlias}.saved = 1
-      AND length(strip_html(COALESCE(${articleAlias}.content, ''))) > 0
-    )
+    AND NOT ${sqlSavedArticleHasProtectedFullBody(articleAlias)}
     AND TRIM(COALESCE(NULLIF(TRIM(${articleAlias}.external_url), ''), ${articleAlias}.url, '')) != ''
     AND (
       COALESCE(${articleAlias}.body_origin, '') IN ('empty', 'summary')
@@ -238,10 +282,7 @@ export function sqlArticleNeedsEligibleCrawl(
   return `(
     COALESCE(${feedAlias}.fetch_full_text, 0) = 1
     AND (COALESCE(${articleAlias}.read, 0) = 0 OR COALESCE(${articleAlias}.saved, 0) = 1)
-    AND NOT (
-      COALESCE(${articleAlias}.saved, 0) = 1
-      AND length(strip_html(COALESCE(${articleAlias}.content, ''))) > 0
-    )
+    AND NOT ${sqlSavedArticleHasProtectedFullBody(articleAlias)}
     ${requireArticleUrl ? `AND TRIM(COALESCE(NULLIF(TRIM(${articleAlias}.external_url), ''), ${articleAlias}.url, '')) != ''` : ''}
     AND (
       ${originClauses.join('\n      OR ')}
