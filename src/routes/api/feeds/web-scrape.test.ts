@@ -51,9 +51,17 @@ vi.mock('#lib/server/webhooks.ts', async (importOriginal) => {
 });
 
 import type { FeedPreviewResponse } from '#lib/feed-preview.ts';
-import { clearFeedPreviewCache } from '#lib/server/feed-preview.ts';
+import {
+  clearFeedPreviewCache,
+  getCachedFeedPreview,
+} from '#lib/server/feed-preview.ts';
+import {
+  buildFeedAuthCacheFingerprint,
+  resolvePlainFeedOutboundHeaders,
+} from '#lib/server/feed-auth.ts';
 import { ingestFeed } from '#lib/server/feed/ingester.ts';
 import { fetchSafe } from '#lib/server/network.ts';
+import { buildWebScrapeCacheFingerprint } from '#lib/server/sources/web-scrape.ts';
 import { POST as createFeedPost } from './+server';
 import { PATCH as patchFeed } from './[id]/+server';
 import { POST as previewFeedPost } from './preview/+server';
@@ -402,5 +410,320 @@ describe('web_scrape feed end-to-end API and ingestion', () => {
       field: string;
     };
     expect(nonHttpBody.field).toBe('url');
+  });
+
+  it('ignores cached RSS previews on PATCH for a web_scrape feed and rejects RSS XML with 422', async () => {
+    const rssXml = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Vendor RSS</title>
+    <link>https://vendor.example</link>
+    <description>Official RSS</description>
+    <item>
+      <guid>rss-1</guid>
+      <title>RSS Post</title>
+      <link>https://vendor.example/posts/1</link>
+    </item>
+  </channel>
+</rss>`;
+
+    // Seed an existing web_scrape feed
+    const now = Date.now();
+    testDb.db
+      .prepare(
+        `INSERT INTO feeds (
+          id, url, title, site_url, source_type, source_metadata,
+          enabled, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        'scrape-rss-collision',
+        'https://vendor.example/old-releases',
+        'Vendor Releases',
+        'https://vendor.example',
+        'web_scrape',
+        JSON.stringify({
+          item_selector: '.entry',
+          title_selector: 'h2',
+          link_selector: 'h2 a',
+        }),
+        1,
+        now,
+        now,
+      );
+
+    // Populate the preview cache with an RSS preview for the target URL
+    vi.mocked(fetchSafe).mockResolvedValueOnce({
+      response: new Response(rssXml, {
+        status: 200,
+        headers: { 'content-type': 'application/rss+xml; charset=utf-8' },
+      }),
+      finalUrl: 'https://vendor.example/feed.xml',
+      permanentRedirect: false,
+    });
+    const rssPreviewRes = await previewFeedPost({
+      request: jsonRequest('http://localhost/api/feeds/preview', 'POST', {
+        url: 'https://vendor.example/feed.xml',
+      }),
+      locals: { sessionId: 'test-session' },
+    } as never);
+    expect(rssPreviewRes.status).toBe(200);
+
+    // Confirm the RSS preview is actually present in the bare-fingerprint cache
+    const baseAuthFingerprint = buildFeedAuthCacheFingerprint(
+      resolvePlainFeedOutboundHeaders({}),
+    );
+    expect(
+      getCachedFeedPreview(
+        'https://vendor.example/feed.xml',
+        undefined,
+        Date.now(),
+        baseAuthFingerprint,
+      )?.sourceType,
+    ).toBe('rss');
+
+    // PATCH the web_scrape feed to that RSS URL: must NOT reuse the cached RSS preview,
+    // must fetch live as web_scrape (restricting content types to HTML), and reject XML with HTTP 422.
+    vi.mocked(fetchSafe).mockReset();
+    vi.mocked(fetchSafe).mockResolvedValueOnce({
+      response: new Response(rssXml, {
+        status: 200,
+        headers: { 'content-type': 'application/rss+xml; charset=utf-8' },
+      }),
+      finalUrl: 'https://vendor.example/feed.xml',
+      permanentRedirect: false,
+    });
+    const patchRes = await patchFeed({
+      params: { id: 'scrape-rss-collision' },
+      request: jsonRequest(
+        'http://localhost/api/feeds/scrape-rss-collision',
+        'PATCH',
+        {
+          url: 'https://vendor.example/feed.xml',
+        },
+      ),
+      locals: { sessionId: 'test-session' },
+    } as never);
+
+    expect(patchRes.status).toBe(422);
+    expect(fetchSafe).toHaveBeenCalledTimes(1);
+    expect(fetchSafe).toHaveBeenCalledWith(
+      'https://vendor.example/feed.xml',
+      expect.any(Object),
+      expect.objectContaining({
+        allowedContentTypes: ['text/html', 'application/xhtml+xml'],
+      }),
+    );
+    const unchanged = testDb.db
+      .prepare('SELECT url, source_type FROM feeds WHERE id = ?')
+      .get('scrape-rss-collision') as { url: string; source_type: string };
+    expect(unchanged).toEqual({
+      url: 'https://vendor.example/old-releases',
+      source_type: 'web_scrape',
+    });
+  });
+
+  it('reuses a cached web_scrape preview on PATCH only when selectors match and consumes it on save', async () => {
+    const now = Date.now();
+    testDb.db
+      .prepare(
+        `INSERT INTO feeds (
+          id, url, title, site_url, source_type, source_metadata,
+          enabled, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        'scrape-cache-match',
+        'https://vendor.example/old-releases',
+        'Vendor Releases',
+        'https://vendor.example',
+        'web_scrape',
+        JSON.stringify({
+          item_selector: '.entry',
+          title_selector: 'h2',
+          link_selector: 'h2 a',
+        }),
+        1,
+        now,
+        now,
+      );
+
+    // 1. Cache a web_scrape preview with matching selectors
+    vi.mocked(fetchSafe).mockResolvedValueOnce({
+      response: new Response(INITIAL_HTML, {
+        status: 200,
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+      }),
+      finalUrl: 'https://vendor.example/new-releases',
+      permanentRedirect: false,
+    });
+    const previewRes = await previewFeedPost({
+      request: jsonRequest('http://localhost/api/feeds/preview', 'POST', {
+        url: 'https://vendor.example/new-releases',
+        source_type: 'web_scrape',
+        item_selector: '.entry',
+        title_selector: 'h2',
+        link_selector: 'h2 a',
+      }),
+      locals: { sessionId: 'test-session' },
+    } as never);
+    expect(previewRes.status).toBe(200);
+    expect(fetchSafe).toHaveBeenCalledTimes(1);
+
+    // 2. PATCH with DIFFERENT selectors must NOT reuse the cached preview
+    vi.mocked(fetchSafe).mockResolvedValueOnce({
+      response: new Response(REDESIGNED_HTML, {
+        status: 200,
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+      }),
+      finalUrl: 'https://vendor.example/new-releases',
+      permanentRedirect: false,
+    });
+    const mismatchPatchRes = await patchFeed({
+      params: { id: 'scrape-cache-match' },
+      request: jsonRequest(
+        'http://localhost/api/feeds/scrape-cache-match',
+        'PATCH',
+        {
+          url: 'https://vendor.example/new-releases',
+          item_selector: 'section.release-card',
+          title_selector: 'h3',
+          link_selector: 'h3 a',
+        },
+      ),
+      locals: { sessionId: 'test-session' },
+    } as never);
+    expect(mismatchPatchRes.status).toBe(200);
+    // Performed a live fetch instead of reusing the mismatched-selector preview
+    expect(fetchSafe).toHaveBeenCalledTimes(2);
+
+    // 3. Cache a new web_scrape preview for a third URL and PATCH with MATCHING selectors
+    vi.mocked(fetchSafe).mockResolvedValueOnce({
+      response: new Response(REDESIGNED_HTML, {
+        status: 200,
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+      }),
+      finalUrl: 'https://vendor.example/v3-releases',
+      permanentRedirect: false,
+    });
+    const matchingPreviewRes = await previewFeedPost({
+      request: jsonRequest('http://localhost/api/feeds/preview', 'POST', {
+        url: 'https://vendor.example/v3-releases',
+        source_type: 'web_scrape',
+        item_selector: 'section.release-card',
+        title_selector: 'h3',
+        link_selector: 'h3 a',
+      }),
+      locals: { sessionId: 'test-session' },
+    } as never);
+    expect(matchingPreviewRes.status).toBe(200);
+    expect(fetchSafe).toHaveBeenCalledTimes(3);
+
+    const matchPatchRes = await patchFeed({
+      params: { id: 'scrape-cache-match' },
+      request: jsonRequest(
+        'http://localhost/api/feeds/scrape-cache-match',
+        'PATCH',
+        {
+          url: 'https://vendor.example/v3-releases',
+        },
+      ),
+      locals: { sessionId: 'test-session' },
+    } as never);
+    expect(matchPatchRes.status).toBe(200);
+    // Reused the cached web_scrape preview without another network fetch
+    expect(fetchSafe).toHaveBeenCalledTimes(3);
+
+    // Verify the namespaced cache entry was consumed/deleted on save
+    const baseAuthFingerprint = buildFeedAuthCacheFingerprint(
+      resolvePlainFeedOutboundHeaders({}),
+    );
+    const namespacedFingerprint = `${baseAuthFingerprint}::web_scrape:${buildWebScrapeCacheFingerprint(
+      {
+        item_selector: 'section.release-card',
+        title_selector: 'h3',
+        link_selector: 'h3 a',
+      },
+    )}`;
+    expect(
+      getCachedFeedPreview(
+        'https://vendor.example/v3-releases',
+        undefined,
+        Date.now(),
+        namespacedFingerprint,
+        { discover: false },
+      ),
+    ).toBeNull();
+  });
+
+  it('clears pendingRedirectUrl and faviconRetryAt when PATCH changes both URL and CSS selectors on a web_scrape feed', async () => {
+    const now = Date.now();
+    testDb.db
+      .prepare(
+        `INSERT INTO feeds (
+          id, url, title, site_url, source_type, source_metadata,
+          enabled, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        'scrape-meta-cleanup',
+        'https://vendor.example/old-releases',
+        'Vendor Releases',
+        'https://vendor.example',
+        'web_scrape',
+        JSON.stringify({
+          item_selector: '.entry',
+          title_selector: 'h2',
+          link_selector: 'h2 a',
+          pendingRedirectUrl: 'https://vendor.example/stale-redirect',
+          faviconRetryAt: now + 60_000,
+        }),
+        1,
+        now,
+        now,
+      );
+
+    vi.mocked(fetchSafe).mockResolvedValueOnce({
+      response: new Response(REDESIGNED_HTML, {
+        status: 200,
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+      }),
+      finalUrl: 'https://vendor.example/v2-releases',
+      permanentRedirect: false,
+    });
+
+    const patchRes = await patchFeed({
+      params: { id: 'scrape-meta-cleanup' },
+      request: jsonRequest(
+        'http://localhost/api/feeds/scrape-meta-cleanup',
+        'PATCH',
+        {
+          url: 'https://vendor.example/v2-releases',
+          item_selector: 'section.release-card',
+          title_selector: 'h3',
+          link_selector: 'h3 a',
+          summary_selector: '.blurb',
+        },
+      ),
+      locals: { sessionId: 'test-session' },
+    } as never);
+
+    expect(patchRes.status).toBe(200);
+    const updated = testDb.db
+      .prepare('SELECT url, source_metadata FROM feeds WHERE id = ?')
+      .get('scrape-meta-cleanup') as { url: string; source_metadata: string };
+    expect(updated.url).toBe('https://vendor.example/v2-releases');
+    const parsedMeta = JSON.parse(updated.source_metadata) as Record<
+      string,
+      unknown
+    >;
+    expect(parsedMeta).toEqual({
+      item_selector: 'section.release-card',
+      title_selector: 'h3',
+      link_selector: 'h3 a',
+      summary_selector: '.blurb',
+    });
+    expect(parsedMeta).not.toHaveProperty('pendingRedirectUrl');
+    expect(parsedMeta).not.toHaveProperty('faviconRetryAt');
   });
 });

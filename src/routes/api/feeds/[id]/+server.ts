@@ -56,6 +56,7 @@ import {
 } from '#lib/server/feed-auth.ts';
 import { isRedditUrl } from '#lib/server/sources/reddit.ts';
 import {
+  buildWebScrapeCacheFingerprint,
   hasWebScrapeSelectorFields,
   mergeWebScrapeSourceMetadata,
   parseWebScrapeSelectorsFromMetadata,
@@ -822,10 +823,14 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         !explicitlyDisabledProxy &&
         !blockProxyForStoredCredentials;
       const authFingerprint = buildFeedAuthCacheFingerprint(outboundHeaders);
-      consumedAuthFingerprint = authFingerprint;
+      const effectivePreviewAuthFingerprint =
+        isWebScrapeFeed && nextWebScrapeSelectors
+          ? `${authFingerprint}::web_scrape:${buildWebScrapeCacheFingerprint(nextWebScrapeSelectors)}`
+          : authFingerprint;
+      consumedAuthFingerprint = effectivePreviewAuthFingerprint;
       const previewNowMs = Date.now();
 
-      if (discover) {
+      if (discover && !isWebScrapeFeed) {
         const cachedDiscovery = getCachedFeedDiscovery(
           url,
           rawProxyBaseUrl,
@@ -860,11 +865,14 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         url,
         rawProxyBaseUrl,
         previewNowMs,
-        authFingerprint,
-        { discover },
+        effectivePreviewAuthFingerprint,
+        { discover: isWebScrapeFeed ? false : discover },
       );
       const canReuseCachedPreview =
         cached !== null &&
+        (isWebScrapeFeed
+          ? cached.sourceType === 'web_scrape'
+          : cached.sourceType !== 'web_scrape') &&
         (blockProxyForStoredCredentials
           ? !cached.useProxy
           : effectiveRequestedUseProxy
@@ -1041,17 +1049,36 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         }
       }
 
+      const stripStaleUrlChangeMetadata = (rawMetadata: string): string => {
+        let nextMeta = rawMetadata;
+        if (extractPendingRedirectUrlFromMetadata(nextMeta) !== null) {
+          nextMeta = clearPendingRedirectMetadata(nextMeta);
+        }
+        if (extractFaviconRetryAtFromMetadata(nextMeta) !== null) {
+          nextMeta = clearFaviconRetryMetadata(nextMeta);
+        }
+        return nextMeta;
+      };
+      const willChangeUrl = url !== existing.url;
       let wroteSourceMetadata = false;
       if (resolvedSourceType === 'reddit') {
         updates.push('source_metadata = ?');
-        values.push(resolvedSourceMetadata);
+        values.push(
+          willChangeUrl
+            ? stripStaleUrlChangeMetadata(resolvedSourceMetadata)
+            : resolvedSourceMetadata,
+        );
         wroteSourceMetadata = true;
       } else if (
         resolvedSourceType === 'web_scrape' &&
         nextWebScrapeMetadata !== null
       ) {
         updates.push('source_metadata = ?');
-        values.push(nextWebScrapeMetadata);
+        values.push(
+          willChangeUrl
+            ? stripStaleUrlChangeMetadata(nextWebScrapeMetadata)
+            : nextWebScrapeMetadata,
+        );
         wroteSourceMetadata = true;
       }
       if (resolvedAutoEnabledProxy) {
@@ -1129,19 +1156,11 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         const nextRedirectedFromUrl =
           existingOriginUrl === url ? null : existingOriginUrl;
         if (!wroteSourceMetadata) {
-          let nextMeta = existing.source_metadata ?? '{}';
-          let metaChanged = false;
-          if (extractPendingRedirectUrlFromMetadata(nextMeta) !== null) {
-            nextMeta = clearPendingRedirectMetadata(nextMeta);
-            metaChanged = true;
-          }
-          if (extractFaviconRetryAtFromMetadata(nextMeta) !== null) {
-            nextMeta = clearFaviconRetryMetadata(nextMeta);
-            metaChanged = true;
-          }
-          if (metaChanged) {
+          const existingMeta = existing.source_metadata ?? '{}';
+          const cleanedMeta = stripStaleUrlChangeMetadata(existingMeta);
+          if (cleanedMeta !== existingMeta) {
             updates.push('source_metadata = ?');
-            values.push(nextMeta);
+            values.push(cleanedMeta);
           }
         }
         updates.push(

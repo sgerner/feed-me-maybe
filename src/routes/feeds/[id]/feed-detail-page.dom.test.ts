@@ -3522,6 +3522,84 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     }
   });
 
+  it('hides Find replacement feed on error, gone_410, and error_limit banners for web_scrape feeds while keeping other controls', async () => {
+    const resetMount = async (target: HTMLElement) => {
+      if (mountedInstance) {
+        await svelteClient.unmount(mountedInstance);
+        mountedInstance = null;
+      }
+      target.innerHTML = '';
+    };
+
+    const scrapeGoneTarget = mountFeedDetail({
+      feed: {
+        id: 'scrape-gone',
+        url: 'https://scrape.example.com/releases',
+        site_url: 'https://scrape.example.com',
+        source_type: 'web_scrape',
+        title: 'Scrape Gone',
+        enabled: 1,
+        error_count: 1,
+        poll_suspended_reason: 'gone_410',
+      },
+    });
+    const goneButtons = Array.from(scrapeGoneTarget.querySelectorAll('button'));
+    expect(
+      goneButtons.some((b) => b.textContent?.includes('Find replacement feed')),
+    ).toBe(false);
+    expect(
+      goneButtons.some((b) => b.textContent?.includes('Update feed URL')),
+    ).toBe(true);
+    await resetMount(scrapeGoneTarget);
+
+    const scrapeErrorLimitTarget = mountFeedDetail({
+      feed: {
+        id: 'scrape-err-limit',
+        url: 'https://scrape.example.com/releases',
+        source_type: 'web_scrape',
+        title: 'Scrape Error Limit',
+        enabled: 1,
+        error_count: 10,
+        poll_suspended_reason: 'error_limit',
+        last_error: 'Selector matched 0 items',
+      },
+    });
+    const errorLimitButtons = Array.from(
+      scrapeErrorLimitTarget.querySelectorAll('button'),
+    );
+    expect(
+      errorLimitButtons.some((b) =>
+        b.textContent?.includes('Find replacement feed'),
+      ),
+    ).toBe(false);
+    expect(
+      errorLimitButtons.some((b) => b.textContent?.includes('Retry now')),
+    ).toBe(true);
+    expect(
+      errorLimitButtons.some((b) => b.textContent?.includes('Review settings')),
+    ).toBe(true);
+    await resetMount(scrapeErrorLimitTarget);
+
+    const scrapePreSuspensionTarget = mountFeedDetail({
+      feed: {
+        id: 'scrape-pre',
+        url: 'https://scrape.example.com/releases',
+        source_type: 'web_scrape',
+        title: 'Scrape Pre-suspension',
+        enabled: 1,
+        error_count: 3,
+        last_fetch_status: 'error',
+        last_error: 'Selector matched 0 items',
+      },
+    });
+    expect(
+      Array.from(scrapePreSuspensionTarget.querySelectorAll('button')).some(
+        (b) => b.textContent?.includes('Find replacement feed'),
+      ),
+    ).toBe(false);
+    await resetMount(scrapePreSuspensionTarget);
+  });
+
   it('disables concurrent banner actions with aria-busy while discovering and prefills Settings on a single replacement candidate without auto-saving', async () => {
     let resolveDiscovery!: (value: Response) => void;
     mocks.fetchWithCsrf.mockImplementationOnce(

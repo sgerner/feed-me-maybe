@@ -3239,26 +3239,31 @@
                 {feed.last_error}
               </span>{/if}
           </p>
-          <button
-            type="button"
-            class="shrink-0 rounded-lg border border-error-500/35 bg-error-950/40 px-3 py-1.5 text-xs font-medium text-error-200 transition-colors hover:bg-error-900/50 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
-            aria-disabled={bannerBusy || saving || syncing}
-            aria-busy={bannerAction === 'discover' || undefined}
-            onclick={(event) => {
-              if (
-                guardAriaDisabledClick(event, bannerBusy || saving || syncing)
-              ) {
-                return;
-              }
-              void discoverReplacementFeed(event.currentTarget);
-            }}
-            onkeydown={(event) =>
-              guardAriaDisabledKeydown(event, bannerBusy || saving || syncing)}
-          >
-            {bannerAction === 'discover'
-              ? 'Searching…'
-              : 'Find replacement feed'}
-          </button>
+          {#if feed.source_type !== 'web_scrape'}
+            <button
+              type="button"
+              class="shrink-0 rounded-lg border border-error-500/35 bg-error-950/40 px-3 py-1.5 text-xs font-medium text-error-200 transition-colors hover:bg-error-900/50 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
+              aria-disabled={bannerBusy || saving || syncing}
+              aria-busy={bannerAction === 'discover' || undefined}
+              onclick={(event) => {
+                if (
+                  guardAriaDisabledClick(event, bannerBusy || saving || syncing)
+                ) {
+                  return;
+                }
+                void discoverReplacementFeed(event.currentTarget);
+              }}
+              onkeydown={(event) =>
+                guardAriaDisabledKeydown(
+                  event,
+                  bannerBusy || saving || syncing,
+                )}
+            >
+              {bannerAction === 'discover'
+                ? 'Searching…'
+                : 'Find replacement feed'}
+            </button>
+          {/if}
         </div>
         {#if bannerError}
           <p class="mt-2 text-xs text-error-300" role="alert">
@@ -3714,29 +3719,34 @@
 
         <div class="flex shrink-0 flex-wrap items-center gap-2">
           {#if isGone410}
-            <button
-              type="button"
-              class="rounded-lg bg-rose-500 px-3.5 py-2 text-xs font-semibold text-slate-950 shadow-sm transition-colors hover:bg-rose-400 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
-              aria-disabled={bannerBusy || saving || syncing}
-              aria-busy={bannerAction === 'discover' || undefined}
-              onclick={(event) => {
-                if (
-                  guardAriaDisabledClick(event, bannerBusy || saving || syncing)
-                ) {
-                  return;
-                }
-                void discoverReplacementFeed(event.currentTarget);
-              }}
-              onkeydown={(event) =>
-                guardAriaDisabledKeydown(
-                  event,
-                  bannerBusy || saving || syncing,
-                )}
-            >
-              {bannerAction === 'discover'
-                ? 'Searching…'
-                : 'Find replacement feed'}
-            </button>
+            {#if feed.source_type !== 'web_scrape'}
+              <button
+                type="button"
+                class="rounded-lg bg-rose-500 px-3.5 py-2 text-xs font-semibold text-slate-950 shadow-sm transition-colors hover:bg-rose-400 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
+                aria-disabled={bannerBusy || saving || syncing}
+                aria-busy={bannerAction === 'discover' || undefined}
+                onclick={(event) => {
+                  if (
+                    guardAriaDisabledClick(
+                      event,
+                      bannerBusy || saving || syncing,
+                    )
+                  ) {
+                    return;
+                  }
+                  void discoverReplacementFeed(event.currentTarget);
+                }}
+                onkeydown={(event) =>
+                  guardAriaDisabledKeydown(
+                    event,
+                    bannerBusy || saving || syncing,
+                  )}
+              >
+                {bannerAction === 'discover'
+                  ? 'Searching…'
+                  : 'Find replacement feed'}
+              </button>
+            {/if}
             <button
               type="button"
               class="rounded-lg border border-rose-500/30 bg-rose-950/60 px-3.5 py-2 text-xs font-medium text-rose-200 transition-colors hover:bg-rose-900/60 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
@@ -3788,29 +3798,34 @@
             >
               {syncing ? 'Retrying…' : 'Retry now'}
             </button>
-            <button
-              type="button"
-              class="rounded-lg border border-amber-500/30 bg-amber-950/60 px-3.5 py-2 text-xs font-medium text-amber-200 transition-colors hover:bg-amber-900/60 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
-              aria-disabled={bannerBusy || saving || syncing}
-              aria-busy={bannerAction === 'discover' || undefined}
-              onclick={(event) => {
-                if (
-                  guardAriaDisabledClick(event, bannerBusy || saving || syncing)
-                ) {
-                  return;
-                }
-                void discoverReplacementFeed(event.currentTarget);
-              }}
-              onkeydown={(event) =>
-                guardAriaDisabledKeydown(
-                  event,
-                  bannerBusy || saving || syncing,
-                )}
-            >
-              {bannerAction === 'discover'
-                ? 'Searching…'
-                : 'Find replacement feed'}
-            </button>
+            {#if feed.source_type !== 'web_scrape'}
+              <button
+                type="button"
+                class="rounded-lg border border-amber-500/30 bg-amber-950/60 px-3.5 py-2 text-xs font-medium text-amber-200 transition-colors hover:bg-amber-900/60 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
+                aria-disabled={bannerBusy || saving || syncing}
+                aria-busy={bannerAction === 'discover' || undefined}
+                onclick={(event) => {
+                  if (
+                    guardAriaDisabledClick(
+                      event,
+                      bannerBusy || saving || syncing,
+                    )
+                  ) {
+                    return;
+                  }
+                  void discoverReplacementFeed(event.currentTarget);
+                }}
+                onkeydown={(event) =>
+                  guardAriaDisabledKeydown(
+                    event,
+                    bannerBusy || saving || syncing,
+                  )}
+              >
+                {bannerAction === 'discover'
+                  ? 'Searching…'
+                  : 'Find replacement feed'}
+              </button>
+            {/if}
             <button
               type="button"
               class="rounded-lg border border-amber-500/30 bg-amber-950/60 px-3.5 py-2 text-xs font-medium text-amber-200 transition-colors hover:bg-amber-900/60 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"

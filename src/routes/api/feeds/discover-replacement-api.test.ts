@@ -111,6 +111,8 @@ describe('POST /api/feeds/[id]/discover-replacement', () => {
       url: string;
       title: string;
       site_url: string | null;
+      source_type: string;
+      source_metadata: string;
       enabled: number;
       error_count: number;
       poll_suspended_reason: string | null;
@@ -129,6 +131,8 @@ describe('POST /api/feeds/[id]/discover-replacement', () => {
       url: 'https://news.example.com/old-rss.xml',
       title: 'Example News',
       site_url: 'https://news.example.com',
+      source_type: 'rss',
+      source_metadata: '{}',
       enabled: 1,
       error_count: 10,
       poll_suspended_reason: 'gone_410',
@@ -144,17 +148,19 @@ describe('POST /api/feeds/[id]/discover-replacement', () => {
     testDb.db
       .prepare(
         `INSERT INTO feeds (
-          id, url, title, site_url, enabled, error_count,
+          id, url, title, site_url, source_type, source_metadata, enabled, error_count,
           poll_suspended_reason, last_http_status, last_error,
           use_proxy, auth_username, auth_password, cookie_header, user_agent,
           created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         row.id,
         row.url,
         row.title,
         row.site_url,
+        row.source_type,
+        row.source_metadata,
         row.enabled,
         row.error_count,
         row.poll_suspended_reason,
@@ -544,5 +550,44 @@ describe('POST /api/feeds/[id]/discover-replacement', () => {
     const failData = await failRes.json();
     expect(failData.error).toContain('503');
     expect(failData.httpStatus).toBe(503);
+  });
+
+  it('rejects web_scrape feeds with HTTP 400 without running discovery or caching a preview', async () => {
+    insertFeed({
+      id: 'feed-web-scrape',
+      url: 'https://scrape.example.com/releases',
+      site_url: 'https://scrape.example.com',
+      source_type: 'web_scrape',
+      source_metadata: JSON.stringify({
+        item_selector: '.entry',
+        title_selector: 'h2',
+        link_selector: 'h2 a',
+      }),
+      poll_suspended_reason: 'error_limit',
+      error_count: 10,
+      last_error: 'Selector matched 0 items',
+    });
+
+    const res = await callDiscover('feed-web-scrape');
+    expect(res.status).toBe(400);
+    const data = await res.json();
+    expect(data.error).toMatch(/web scrape/i);
+    expect(fetcherMocks.fetchFeed).not.toHaveBeenCalled();
+
+    const { getCachedFeedPreview } =
+      await import('#lib/server/feed-preview.ts');
+    const { buildFeedAuthCacheFingerprint, resolvePlainFeedOutboundHeaders } =
+      await import('#lib/server/feed-auth.ts');
+    const authFingerprint = buildFeedAuthCacheFingerprint(
+      resolvePlainFeedOutboundHeaders({}),
+    );
+    expect(
+      getCachedFeedPreview(
+        'https://scrape.example.com',
+        undefined,
+        Date.now(),
+        authFingerprint,
+      ),
+    ).toBeNull();
   });
 });
