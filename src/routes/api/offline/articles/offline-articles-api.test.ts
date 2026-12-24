@@ -3752,6 +3752,160 @@ describe('/api/offline/articles', () => {
     expect(sentHeaders[6]['if-none-match']).toBeUndefined();
   });
 
+  it('keeps the ETag while only time-decayed values move, until the next day', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const DAY_MS = 86_400_000;
+    const t0 = 20_000 * DAY_MS + 3_600_000;
+    insertTestFeed(db, {
+      id: 'decay-feed',
+      url: 'https://decay.example/rss.xml',
+      title: 'Decay Feed',
+    });
+    insertTestArticle(db, {
+      id: 'decay-art',
+      feedId: 'decay-feed',
+      url: 'https://decay.example/1',
+      title: 'Decay Article',
+      publishedAt: t0 - 10 * DAY_MS,
+      fetchedAt: t0 - 10 * DAY_MS,
+    });
+    const clock = vi.spyOn(Date, 'now');
+    const get = async (now: number, etag?: string) => {
+      clock.mockReturnValue(now);
+      return await GET({
+        locals: { sessionId: 'sess-decay' },
+        request: new Request('http://localhost/api/offline/articles', {
+          headers: etag ? { 'If-None-Match': etag } : {},
+        }),
+        url: new URL('http://localhost/api/offline/articles'),
+      } as never);
+    };
+    try {
+      const first = await get(t0);
+      const etag = first.headers.get('etag')!;
+      expect((await get(t0 + 3_600_000, etag)).status).toBe(304);
+      expect((await get(t0 + DAY_MS, etag)).status).toBe(200);
+
+      db.prepare('UPDATE articles SET read = 1 WHERE id = ?').run('decay-art');
+      expect((await get(t0 + 3_600_000, etag)).status).toBe(200);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('changes the ETag for every kind of change to what the snapshot contains', async () => {
+    const { getWeeklyDigestArticles } = await import('#lib/server/digest.ts');
+    const db = testDb.db;
+    const DAY_MS = 86_400_000;
+    let now = 20_000 * DAY_MS + 3_600_000;
+    const feedId = insertTestFeed(db, {
+      id: 'kind-feed',
+      url: 'https://kind.example/rss.xml',
+      title: 'Kind Feed',
+      now,
+    });
+    for (const id of ['kind-a', 'kind-b']) {
+      insertTestArticle(db, {
+        id,
+        feedId,
+        url: `https://kind.example/${id}`,
+        title: `Story ${id}`,
+        content: '<p>Body</p>',
+        publishedAt: now - 2 * DAY_MS,
+        fetchedAt: now - 2 * DAY_MS,
+        now,
+      });
+    }
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const get = (etag: string) =>
+      GET({
+        locals: { sessionId: 'sess-kinds' },
+        request: new Request('http://localhost/api/offline/articles', {
+          headers: { 'If-None-Match': etag },
+        }),
+        url: new URL('http://localhost/api/offline/articles'),
+      } as never);
+    try {
+      let etag = (await get('none')).headers.get('etag')!;
+      const statusAfter = async (change: () => unknown) => {
+        await change();
+        const res = await get(etag);
+        etag = res.headers.get('etag')!;
+        // The new tag must be stable, or the next step would prove nothing.
+        expect((await get(etag)).status).toBe(304);
+        return res.status;
+      };
+      const sql = (statement: string) => () => db.prepare(statement).run();
+      const article = (set: string) =>
+        sql(`UPDATE articles SET ${set} WHERE id = 'kind-a'`);
+      const feed = (set: string) =>
+        sql(`UPDATE feeds SET ${set} WHERE id = 'kind-feed'`);
+
+      const changes: Array<[string, () => unknown]> = [
+        ['read', article('read = 1, read_at = 1')],
+        ['unread', article('read = 0, read_at = NULL')],
+        ['save', article('saved = 1, saved_at = 1')],
+        ['unsave', article('saved = 0, saved_at = NULL')],
+        ['hide', article('hidden = 1, hidden_at = 1')],
+        ['unhide', article('hidden = 0, hidden_at = NULL')],
+        ['thumbs up', article('thumbs_up = 1')],
+        ['reading progress', article('reading_progress_ratio = 0.5')],
+        [
+          'tag',
+          sql(`INSERT INTO article_tags (article_id, tag, normalized_tag, created_at)
+               VALUES ('kind-a', 'Later', 'later', 1)`),
+        ],
+        ['untag', sql('DELETE FROM article_tags')],
+        ['ranking', article('combined_score = 90')],
+        ['content', article("content = '<p>Full text</p>'")],
+        ['feed title', feed("title = 'Renamed'")],
+        ['feed category', feed("category = 'News'")],
+        ['feed open mode', feed("open_mode = 'original'")],
+        ['feed paused', feed('enabled = 0')],
+        ['feed resumed', feed('enabled = 1')],
+        ['feed hidden globally', feed('hide_globally = 1')],
+        ['feed shown globally', feed('hide_globally = 0')],
+        ['feed snoozed', feed(`snoozed_until = ${now + 60_000}`)],
+        ['snooze expiry, no writes', () => (now += 120_000)],
+        [
+          'new article',
+          () =>
+            insertTestArticle(db, {
+              id: 'kind-new',
+              feedId,
+              url: 'https://kind.example/new',
+              title: 'Arrived later',
+              publishedAt: now,
+              fetchedAt: now,
+              now,
+            }),
+        ],
+        [
+          'digest',
+          () =>
+            getWeeklyDigestArticles({ now, windowDays: 7, forceRefresh: true }),
+        ],
+        ['day rollover, no writes', () => (now += DAY_MS)],
+      ];
+      const statuses: Array<[string, number]> = [];
+      for (const [kind, change] of changes) {
+        statuses.push([kind, await statusAfter(change)]);
+      }
+      expect(statuses).toEqual(changes.map(([kind]) => [kind, 200]));
+
+      // Highlights are not part of the snapshot, so there is nothing to resend.
+      expect(
+        await statusAfter(
+          sql(`INSERT INTO article_highlights (id, article_id, quote_text, created_at, updated_at)
+               VALUES ('kind-mark', 'kind-a', 'Body', 1, 1)`),
+        ),
+      ).toBe(304);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it('invalidates ETag and serves HTTP 200 on a fixed database when the clock advances across a ranking recency boundary', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const db = getDb();
