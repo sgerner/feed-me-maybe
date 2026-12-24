@@ -2689,4 +2689,134 @@ describe('selected ranking provider', () => {
       nowSpy.mockRestore();
     }
   });
+
+  it('excludes automated filter interactions from preferred_sources and readerProfileCache invalidation and skips read unsaved articles', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { refreshRankingAfterGlobalProfileMutation } =
+      await import('#lib/server/ranking-freshness.ts');
+    const { processJevArticle } = await import('./jev');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES
+         ('feed-manual-pref', 'https://manual-pref.example/rss', 'Manual Pref Feed', 1, ?, ?),
+         ('feed-auto-silenced', 'https://auto-silenced.example/rss', 'Auto Silenced Feed', 1, ?, ?)`,
+    ).run(now, now, now, now);
+
+    db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, summary, content, read, saved, hidden, published_at, fetched_at, created_at, updated_at)
+       VALUES
+         ('art-manual-pref', 'feed-manual-pref', 'https://manual-pref.example/1', 'Manual Story', 'Summary', '<p>Body</p>', 0, 0, 0, ?, ?, ?, ?),
+         ('art-manual-pref-2', 'feed-manual-pref', 'https://manual-pref.example/2', 'Manual Story 2', 'Summary', '<p>Body</p>', 0, 0, 0, ?, ?, ?, ?),
+         ('art-auto-read-1', 'feed-auto-silenced', 'https://auto-silenced.example/1', 'Silenced Story 1', 'Summary', '<p>Body</p>', 1, 0, 0, ?, ?, ?, ?),
+         ('art-auto-read-2', 'feed-auto-silenced', 'https://auto-silenced.example/2', 'Silenced Story 2', 'Summary', '<p>Body</p>', 1, 0, 0, ?, ?, ?, ?),
+         ('art-read-saved', 'feed-manual-pref', 'https://manual-pref.example/3', 'Read Saved Story', 'Summary', '<p>Body</p>', 1, 1, 0, ?, ?, ?, ?)`,
+    ).run(
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+    );
+
+    // Seed one genuine user interaction and one automated mark_read interaction
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES
+         ('ui-manual-open', 'art-manual-pref', 'open', ?, '{}'),
+         ('ui-auto-mark-read-1', 'art-auto-read-1', 'read', ?, '{"auto":true,"reason":"filter_rule","rule_type":"mark_read"}')`,
+    ).run(now, now);
+
+    refreshRankingAfterGlobalProfileMutation();
+
+    const capturedProfiles: Array<{
+      preferred_sources?: Array<{ source: string; interactions: number }>;
+    }> = [];
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async (_input, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          state?: {
+            reader_profile?: {
+              preferred_sources?: Array<{
+                source: string;
+                interactions: number;
+              }>;
+            };
+          };
+        };
+        capturedProfiles.push(body.state?.reader_profile ?? {});
+        return new Response(
+          JSON.stringify({ answers: { would_open: { noul: 0.72 } } }),
+          { status: 200 },
+        );
+      });
+
+    // Read unsaved article is skipped before any API call
+    expect(await processJevArticle('art-auto-read-1')).toBeUndefined();
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // First unread article builds reader profile without Auto Silenced Feed
+    expect(await processJevArticle('art-manual-pref')).toEqual({
+      model: 'jev-latest',
+    });
+    expect(capturedProfiles).toHaveLength(1);
+    expect(capturedProfiles[0]?.preferred_sources).toEqual([
+      { source: 'Manual Pref Feed', interactions: 1 },
+    ]);
+
+    // Inserting another automated interaction must NOT bust readerProfileCache
+    const prepareSpy = vi.spyOn(db, 'prepare');
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES
+         ('ui-auto-mark-read-2', 'art-auto-read-2', 'read', ?, '{"auto":true,"reason":"filter_rule","rule_type":"mark_read"}'),
+         ('ui-auto-save-1', 'art-read-saved', 'save', ?, '{"auto":true,"reason":"filter_rule","rule_type":"auto_save"}')`,
+    ).run(now + 1000, now + 1000);
+    prepareSpy.mockClear();
+
+    // Second unread article hits readerProfileCache (no user_preference_memory rebuild)
+    expect(await processJevArticle('art-manual-pref-2')).toEqual({
+      model: 'jev-latest',
+    });
+    const rebuiltProfile = prepareSpy.mock.calls.some(
+      ([sql]) =>
+        typeof sql === 'string' &&
+        sql.includes('FROM user_preference_memory') &&
+        sql.includes('ORDER BY last_reinforced DESC'),
+    );
+    expect(rebuiltProfile).toBe(false);
+    expect(capturedProfiles[1]?.preferred_sources).toEqual([
+      { source: 'Manual Pref Feed', interactions: 1 },
+    ]);
+
+    // Read + saved article is still scored by Jev
+    expect(await processJevArticle('art-read-saved')).toEqual({
+      model: 'jev-latest',
+    });
+    expect(
+      db
+        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .pluck()
+        .get('art-read-saved'),
+    ).toBe(0.72);
+  });
 });

@@ -21,6 +21,7 @@ import {
   hasArticleBodyOriginColumn,
   hasArticleFeedContentColumn,
   hasNonEmptyArticleBody,
+  hasStoredFullArticleText,
   readReaderVisibleAiSummary,
   readSchemaTolerantFeedPublisherAuth,
   shouldExtractArticleFullText,
@@ -284,7 +285,7 @@ async function resolveAppModeCrawl(
   articleId: string,
   now = Date.now(),
 ): Promise<{ crawlStatus: ReaderCrawlStatus; upgraded: boolean }> {
-  if (article.saved && hasNonEmptyArticleBody(article.content)) {
+  if (article.saved && hasStoredFullArticleText(article)) {
     return { crawlStatus: 'idle', upgraded: false };
   }
 

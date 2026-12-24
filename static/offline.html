@@ -405,6 +405,134 @@
       ul li {
         margin-bottom: 0.5rem;
       }
+
+      :root {
+        --offline-reader-color-scheme: dark;
+        --offline-reader-background: #0f172a;
+        --offline-reader-text: #cbd5e1;
+        --offline-reader-heading: #e2e8f0;
+        --offline-reader-link: #bae6fd;
+        --offline-reader-border: #334155;
+        --offline-reader-quote-background: rgba(15, 23, 42, 0.75);
+        --offline-reader-accent: #38bdf8;
+        --offline-reader-code-background: #020617;
+        --offline-reader-code-text: #e2e8f0;
+        --offline-reader-caption: #94a3b8;
+        --offline-reader-mark-background: #fde047;
+        --offline-reader-mark-text: #0f172a;
+        --offline-reader-tts-background: rgba(56, 189, 248, 0.12);
+      }
+      :root[data-reader-surface-theme='light'] {
+        --offline-reader-color-scheme: light;
+        --offline-reader-background: #faf9f6;
+        --offline-reader-text: #1f2937;
+        --offline-reader-heading: #0f172a;
+        --offline-reader-link: #1d4ed8;
+        --offline-reader-border: #d4d4d8;
+        --offline-reader-quote-background: #eff6ff;
+        --offline-reader-accent: #2563eb;
+        --offline-reader-code-background: #f1f5f9;
+        --offline-reader-code-text: #1e293b;
+        --offline-reader-caption: #475569;
+        --offline-reader-mark-background: #fde047;
+        --offline-reader-mark-text: #09090b;
+        --offline-reader-tts-background: #dbeafe;
+      }
+      :root[data-reader-surface-theme='sepia'] {
+        --offline-reader-color-scheme: light;
+        --offline-reader-background: #f4ecd8;
+        --offline-reader-text: #3b2f20;
+        --offline-reader-heading: #241b11;
+        --offline-reader-link: #8c4303;
+        --offline-reader-border: #d6c6a5;
+        --offline-reader-quote-background: #ebe0c5;
+        --offline-reader-accent: #9a5b13;
+        --offline-reader-code-background: #ebe1c8;
+        --offline-reader-code-text: #2b2116;
+        --offline-reader-caption: #5c4b37;
+        --offline-reader-mark-background: #facc15;
+        --offline-reader-mark-text: #1c1409;
+        --offline-reader-tts-background: #ead7b2;
+      }
+      :root[data-reader-surface-theme='high-contrast'] {
+        --offline-reader-color-scheme: dark;
+        --offline-reader-background: #000;
+        --offline-reader-text: #fff;
+        --offline-reader-heading: #fff;
+        --offline-reader-link: #7dd3fc;
+        --offline-reader-border: #d4d4d8;
+        --offline-reader-quote-background: #111;
+        --offline-reader-accent: #fde047;
+        --offline-reader-code-background: #0a0a0a;
+        --offline-reader-code-text: #fde047;
+        --offline-reader-caption: #e4e4e7;
+        --offline-reader-mark-background: #fde047;
+        --offline-reader-mark-text: #000;
+        --offline-reader-tts-background: #172554;
+      }
+      :root[data-reader-surface-theme] {
+        color-scheme: var(--offline-reader-color-scheme);
+        background: var(--offline-reader-background);
+        color: var(--offline-reader-text);
+      }
+      :root[data-reader-surface-theme] body {
+        background: var(--offline-reader-background);
+        color: var(--offline-reader-text);
+      }
+      :root[data-reader-surface-theme] #heading,
+      :root[data-reader-surface-theme] .article-body :is(h1, h2, h3, h4) {
+        color: var(--offline-reader-heading);
+      }
+      :root[data-reader-surface-theme] a {
+        color: var(--offline-reader-link);
+      }
+      :root[data-reader-surface-theme] .article-body {
+        color: var(--offline-reader-text);
+      }
+      :root[data-reader-surface-theme] .article-body blockquote {
+        border-left: 3px solid var(--offline-reader-accent);
+        background: var(--offline-reader-quote-background);
+        color: var(--offline-reader-text);
+      }
+      :root[data-reader-surface-theme] .article-body :is(pre, code) {
+        background: var(--offline-reader-code-background);
+        border-color: var(--offline-reader-border);
+        color: var(--offline-reader-code-text);
+      }
+      :root[data-reader-surface-theme] .article-body pre code {
+        background: transparent;
+        color: inherit;
+      }
+      :root[data-reader-surface-theme] .article-body :is(th, td, hr) {
+        border-color: var(--offline-reader-border);
+      }
+      :root[data-reader-surface-theme] .article-body th {
+        background: var(--offline-reader-code-background);
+        color: var(--offline-reader-heading);
+      }
+      :root[data-reader-surface-theme] .article-body :is(figcaption, caption) {
+        color: var(--offline-reader-caption);
+      }
+      :root[data-reader-surface-theme] .article-body mark {
+        background: var(--offline-reader-mark-background);
+        color: var(--offline-reader-mark-text);
+      }
+      :root[data-reader-surface-theme] .article-body [data-tts-active='true'] {
+        background: var(--offline-reader-tts-background);
+        box-shadow: inset 3px 0 0 var(--offline-reader-accent);
+        color: var(--offline-reader-heading);
+      }
+      :root[data-reader-surface-theme='light'] .article-body,
+      :root[data-reader-surface-theme='sepia'] .article-body,
+      :root[data-reader-surface-theme='high-contrast'] .article-body {
+        padding: 1rem;
+        border: 1px solid var(--offline-reader-border);
+        border-radius: 4px;
+        background: var(--offline-reader-background);
+      }
+      :root[data-reader-surface-theme='high-contrast'] .article-body a {
+        text-decoration-thickness: 2px;
+      }
     </style>
   </head>
   <body>

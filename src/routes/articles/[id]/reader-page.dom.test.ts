@@ -6262,6 +6262,162 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     await mounted.unmountPage();
   });
 
+  it('sends current article to external service from #reader-more-actions with per-article pending guards and toast feedback', async () => {
+    let resolveArt1Save!: (response: Response) => void;
+    let resolveArt2Save!: (response: Response) => void;
+    const pendingArt1Save = new Promise<Response>((resolve) => {
+      resolveArt1Save = resolve;
+    });
+    const pendingArt2Save = new Promise<Response>((resolve) => {
+      resolveArt2Save = resolve;
+    });
+
+    const mounted = await mountReaderPage({
+      fetchImpl: async (input, init) => {
+        const url = typeof input === 'string' ? input : String(input);
+        if (url === '/api/articles/art-1/save' && init?.method === 'POST') {
+          return pendingArt1Save;
+        }
+        if (url === '/api/articles/art-2/save' && init?.method === 'POST') {
+          return pendingArt2Save;
+        }
+        return Response.json({ ok: true });
+      },
+    });
+
+    const moreMenu =
+      mounted.target.querySelector<HTMLDetailsElement>('[data-reader-more]')!;
+    const sendBtn = moreMenu.querySelector<HTMLButtonElement>(
+      'button[data-reader-send-external]',
+    )!;
+    expect(sendBtn).not.toBeNull();
+    expect(sendBtn.textContent?.trim()).toBe('Send to external service');
+    expect(sendBtn.getAttribute('title')).toBe(
+      'Send to external service (Shift+S)',
+    );
+    expect(sendBtn.getAttribute('aria-disabled')).toBe('false');
+    expect(sendBtn.getAttribute('aria-busy')).toBe('false');
+
+    const countSaveCalls = (articleId: string) =>
+      mounted.fetchMock.mock.calls.filter(
+        ([url, init]) =>
+          url === `/api/articles/${articleId}/save` && init?.method === 'POST',
+      ).length;
+
+    moreMenu.open = true;
+    sendBtn.click();
+    await mounted.flushUi();
+
+    expect(moreMenu.open).toBe(false);
+    expect(sendBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(sendBtn.getAttribute('aria-busy')).toBe('true');
+    expect(countSaveCalls('art-1')).toBe(1);
+
+    // Duplicate click and Enter while art-1 is pending are ignored.
+    sendBtn.click();
+    const enterEvent = Object.assign(
+      new mounted.Event('keydown', { bubbles: true, cancelable: true }),
+      { key: 'Enter' },
+    );
+    sendBtn.dispatchEvent(enterEvent);
+    await mounted.flushUi();
+    expect(enterEvent.defaultPrevented).toBe(true);
+    expect(countSaveCalls('art-1')).toBe(1);
+
+    // A distinct article can start a send while art-1 remains pending.
+    mounted.setPageData({
+      article: {
+        id: 'art-2',
+        url: 'https://example.com/posts/art-2',
+        title: 'Next Article',
+        summary: null,
+        content: '<p>Second article body.</p>',
+        saved: false,
+        read: false,
+        thumbs_up: false,
+        thumbs_down: false,
+        hidden: false,
+        explicitly_hidden: false,
+      },
+      neighbors: { previous: 'art-1', next: 'art-3' },
+    });
+    await mounted.flushUi();
+    expect(sendBtn.getAttribute('aria-disabled')).toBe('false');
+    expect(sendBtn.getAttribute('aria-busy')).toBe('false');
+
+    sendBtn.click();
+    await mounted.flushUi();
+    expect(sendBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(sendBtn.getAttribute('aria-busy')).toBe('true');
+    expect(countSaveCalls('art-2')).toBe(1);
+
+    // Completing art-2 must leave art-1 marked busy.
+    resolveArt2Save(
+      Response.json({
+        success: true,
+        queued: 1,
+        delivered: 1,
+        retrying: 0,
+        failed: 0,
+      }),
+    );
+    await mounted.flushUi();
+    expect(sendBtn.getAttribute('aria-disabled')).toBe('false');
+    expect(sendBtn.getAttribute('aria-busy')).toBe('false');
+
+    mounted.setPageData({
+      article: {
+        id: 'art-1',
+        url: 'https://example.com/posts/art-1',
+        title: 'Deduplicating Reader Controls',
+        summary: null,
+        content: '<p>First article body.</p>',
+        saved: false,
+        read: false,
+        thumbs_up: false,
+        thumbs_down: false,
+        hidden: false,
+        explicitly_hidden: false,
+      },
+      neighbors: { previous: 'art-0', next: 'art-2' },
+    });
+    await mounted.flushUi();
+    expect(sendBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(sendBtn.getAttribute('aria-busy')).toBe('true');
+
+    // Resolving art-2 first must not make the still-pending art-1 request repeatable.
+    sendBtn.click();
+    const duplicateEnterEvent = Object.assign(
+      new mounted.Event('keydown', { bubbles: true, cancelable: true }),
+      { key: 'Enter' },
+    );
+    sendBtn.dispatchEvent(duplicateEnterEvent);
+    await mounted.flushUi();
+    expect(duplicateEnterEvent.defaultPrevented).toBe(true);
+    expect(countSaveCalls('art-1')).toBe(1);
+
+    resolveArt1Save(
+      Response.json({
+        success: true,
+        queued: 1,
+        delivered: 1,
+        retrying: 0,
+        failed: 0,
+      }),
+    );
+    await mounted.flushUi();
+
+    expect(sendBtn.getAttribute('aria-disabled')).toBe('false');
+    expect(sendBtn.getAttribute('aria-busy')).toBe('false');
+    expect(
+      mounted
+        .getToasts()
+        .some((toast) => toast.message === 'Sent to external service'),
+    ).toBe(true);
+
+    await mounted.unmountPage();
+  });
+
   it('restricts revision diffs to the matching feed source and closes diff when switching to Archive', async () => {
     const editedAt = Date.UTC(2026, 2, 15, 14, 30, 0);
     const mounted = await mountReaderPage({
@@ -6391,5 +6547,90 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
       archiveModeMount.target.querySelector('h1')?.textContent?.trim(),
     ).toBe('Archived Mirror Headline');
     await archiveModeMount.unmountPage();
+  });
+
+  it('triggers external service send on Shift+S, ignores Shift+S while lightbox is open, and preserves lowercase s local save', async () => {
+    const mounted = await mountReaderPage({
+      content:
+        '<p>Body text</p><figure><img src="https://example.com/photo.jpg" alt="Sample photo" /></figure>',
+      fetchImpl: async (input, init) => {
+        const url = typeof input === 'string' ? input : String(input);
+        if (url === '/api/articles/art-1/save' && init?.method === 'POST') {
+          return Response.json({
+            success: true,
+            queued: 1,
+            delivered: 1,
+            retrying: 0,
+            failed: 0,
+          });
+        }
+        return Response.json({ ok: true });
+      },
+    });
+
+    const countSaveWebhookCalls = () =>
+      mounted.fetchMock.mock.calls.filter(
+        ([url, init]) =>
+          url === '/api/articles/art-1/save' && init?.method === 'POST',
+      ).length;
+
+    // Active reader: Shift+S posts to /api/articles/art-1/save and shows toast
+    const shiftS = mounted.triggerShortcut('S', { shiftKey: true });
+    expect(shiftS.handled).toBe(true);
+    expect(shiftS.event.preventDefault).toHaveBeenCalledTimes(1);
+    await mounted.flushUi();
+    expect(countSaveWebhookCalls()).toBe(1);
+    expect(
+      mounted
+        .getToasts()
+        .some((toast) => toast.message === 'Sent to external service'),
+    ).toBe(true);
+
+    // Open image lightbox: Shift+S must be ignored
+    const zoomBtn = mounted.target.querySelector<HTMLButtonElement>(
+      'button[aria-label="Enlarge image: Sample photo"]',
+    )!;
+    expect(zoomBtn).not.toBeNull();
+    zoomBtn.click();
+    await mounted.flushUi();
+    expect(
+      mounted.target.querySelector(
+        '[role="dialog"][aria-label="Article image viewer"]',
+      ),
+    ).not.toBeNull();
+
+    const shiftSInLightbox = mounted.triggerShortcut('S', { shiftKey: true });
+    expect(shiftSInLightbox.handled).toBe(false);
+    expect(shiftSInLightbox.event.preventDefault).not.toHaveBeenCalled();
+    await mounted.flushUi();
+    expect(countSaveWebhookCalls()).toBe(1);
+
+    // Close lightbox and verify lowercase s still performs local save via /api/article-state
+    const closeBtn = mounted.target.querySelector<HTMLButtonElement>(
+      '[role="dialog"][aria-label="Article image viewer"] button[aria-label="Close image viewer"]',
+    )!;
+    closeBtn.click();
+    await mounted.flushUi();
+
+    const lowerS = mounted.triggerShortcut('s');
+    expect(lowerS.handled).toBe(true);
+    expect(lowerS.event.preventDefault).toHaveBeenCalledTimes(1);
+    await mounted.flushUi();
+    expect(countSaveWebhookCalls()).toBe(1);
+
+    const stateCalls = mounted.fetchMock.mock.calls.filter(
+      ([url, init]) => url === '/api/article-state' && init?.method === 'POST',
+    );
+    expect(stateCalls.length).toBeGreaterThanOrEqual(1);
+    const saveStateCall = stateCalls.find(([, init]) => {
+      const body =
+        typeof init?.body === 'string'
+          ? (JSON.parse(init.body) as { action?: string; articleId?: string })
+          : null;
+      return body?.articleId === 'art-1' && body?.action === 'save';
+    });
+    expect(saveStateCall).toBeTruthy();
+
+    await mounted.unmountPage();
   });
 });

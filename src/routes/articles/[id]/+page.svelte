@@ -100,6 +100,7 @@
     READER_COLUMN_WIDTH_OPTIONS,
     READER_FONT_FAMILY_OPTIONS,
     READER_LINE_SPACING_OPTIONS,
+    READER_SURFACE_THEME_OPTIONS,
     READER_TYPOGRAPHY_CHANGED_EVENT,
     readReaderTypography,
     resetReaderTypography,
@@ -108,6 +109,7 @@
     type ReaderColumnWidth,
     type ReaderFontFamily,
     type ReaderLineSpacing,
+    type ReaderSurfaceTheme,
     type ReaderTypographyPreferences,
   } from '#lib/reader-typography.ts';
   import {
@@ -238,6 +240,7 @@
     invalidateReaderCounts,
     resolveReaderInteraction,
     resolveReaderToggleRead,
+    sendArticleToExternalService,
     shareArticleLink,
     type ReaderHideReason,
   } from '#lib/client/triage.ts';
@@ -2649,15 +2652,31 @@
     const key = `${targetFeedId}:${field}:${sanitizedValue.toLowerCase()}`;
     mutingRuleKey = key;
 
+    const currentSnapshot = captureArticleSnapshot({
+      read,
+      saved,
+      hidden,
+      hideReason,
+      thumbsUp: liked,
+      boosted,
+      thumbsDown: disliked,
+      rejected: disliked,
+      readAt: read ? (article.read_at ?? Date.now()) : null,
+      explicitlyHidden,
+    });
+
     try {
       await muteFeedRule({
         feedId: targetFeedId,
         field,
         value: sanitizedValue,
         offline: isOfflineReader,
+        offlineScope: offlineScope(),
+        fallbackArticles: [currentSnapshot],
         onMuted: async ({ hiddenArticleIds }) => {
           if (hiddenArticleIds.includes(article.id)) {
             hidden = true;
+            hideReason = 'filter_rule';
           }
           invalidateReaderCounts();
           await refreshAll().catch(() => {});
@@ -2665,6 +2684,7 @@
         onUndone: async ({ restoredArticleIds }) => {
           if (restoredArticleIds.includes(article.id)) {
             hidden = false;
+            hideReason = null;
           }
           invalidateReaderCounts();
           await refreshAll().catch(() => {});
@@ -2845,6 +2865,7 @@
       title: article.title,
       author: article.author,
       categories: article.categories,
+      user_tags: [...readerUserTags],
       summary: article.summary ?? '',
       ai_summary: visibleAiSummary ?? null,
       content: String(articleContent || article.content || ''),
@@ -3733,6 +3754,13 @@
     });
   }
 
+  function setSurfaceTheme(surfaceTheme: ReaderSurfaceTheme) {
+    typography = writeReaderTypography({
+      ...typography,
+      surfaceTheme,
+    });
+  }
+
   function resetTypography() {
     typography = resetReaderTypography();
   }
@@ -3742,6 +3770,27 @@
       { title: article.title, url: primaryExternalHref },
       'Article link copied',
     );
+  }
+
+  let sendingExternalArticleIds = $state<string[]>([]);
+  const sendingExternalService = $derived(
+    sendingExternalArticleIds.includes(article.id),
+  );
+
+  async function sendCurrentArticleToExternalService() {
+    const targetArticle = { id: article.id, title: article.title };
+    if (sendingExternalArticleIds.includes(targetArticle.id)) return;
+    sendingExternalArticleIds = [
+      ...sendingExternalArticleIds,
+      targetArticle.id,
+    ];
+    try {
+      await sendArticleToExternalService(targetArticle);
+    } finally {
+      sendingExternalArticleIds = sendingExternalArticleIds.filter(
+        (sendingId) => sendingId !== targetArticle.id,
+      );
+    }
   }
 
   function clearSpeechResumeTimer(): void {
@@ -5525,6 +5574,7 @@
   let unanchoredHighlightIds = $state<string[]>([]);
   let highlightDocumentOrderIds = $state<string[]>([]);
   let highlightSaving = $state(false);
+  let highlightMutationSeq = 0;
   let highlightNoteDraft = $state('');
   let highlightNoteEditing = $state(false);
   let highlightNoteInputEl = $state<HTMLTextAreaElement | null>(null);
@@ -5538,6 +5588,7 @@
       nextArticleId !== lastHighlightsArticleId ||
       nextHighlights !== lastPageDataHighlightsRef
     ) {
+      const switchedArticle = nextArticleId !== lastHighlightsArticleId;
       lastHighlightsArticleId = nextArticleId;
       lastPageDataHighlightsRef = nextHighlights;
       articleHighlights = Array.isArray(nextHighlights)
@@ -5547,6 +5598,10 @@
       unanchoredNoteDraft = '';
       highlightNoteEditing = false;
       highlightNoteDraft = '';
+      if (switchedArticle) {
+        highlightMutationSeq += 1;
+        highlightSaving = false;
+      }
     }
   });
 
@@ -5735,18 +5790,20 @@
 
   async function createHighlightFromSelection(): Promise<void> {
     const current = selectionPopover;
-    if (!current || highlightSaving) return;
-    if (current.articleId !== article.id) {
+    if (isOfflineReader || !current || highlightSaving) return;
+    const requestedArticleId = article.id;
+    if (current.articleId !== requestedArticleId) {
       closeSelectionPopover({ clearSelection: true, restoreFocus: true });
       return;
     }
     const quoteText = (current.quoteText || current.text).trim();
     if (!quoteText) return;
 
+    const requestToken = ++highlightMutationSeq;
     highlightSaving = true;
     try {
-      const response = await fetch(
-        `/api/articles/${encodeURIComponent(article.id)}/highlights`,
+      const response = await fetchWithCsrf(
+        `/api/articles/${encodeURIComponent(requestedArticleId)}/highlights`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -5758,14 +5815,24 @@
           }),
         },
       );
+      if (response.status === 401) {
+        markSessionExpired();
+      }
       const data = (await response.json().catch(() => null)) as {
         highlight?: ArticleHighlight;
         error?: string;
       } | null;
+      if (
+        article.id !== requestedArticleId ||
+        highlightMutationSeq !== requestToken
+      ) {
+        return;
+      }
       if (!response.ok || !data?.highlight) {
         addToast(data?.error || 'Unable to save highlight', 'error');
         return;
       }
+      clearSessionExpired();
       const created = data.highlight;
       articleHighlights = [...articleHighlights, created];
       highlightNoteDraft = created.note;
@@ -5786,12 +5853,25 @@
       }
       addToast('Passage highlighted', 'success');
       await tick();
+      if (
+        article.id !== requestedArticleId ||
+        highlightMutationSeq !== requestToken
+      ) {
+        return;
+      }
       updateSelectionPopoverPosition();
       highlightNoteInputEl?.focus({ preventScroll: true });
     } catch {
-      addToast('Unable to save highlight', 'error');
+      if (
+        article.id === requestedArticleId &&
+        highlightMutationSeq === requestToken
+      ) {
+        addToast('Unable to save highlight', 'error');
+      }
     } finally {
-      highlightSaving = false;
+      if (highlightMutationSeq === requestToken) {
+        highlightSaving = false;
+      }
     }
   }
 
@@ -5800,25 +5880,37 @@
     noteText: string,
     closeAfter = true,
   ): Promise<boolean> {
-    if (highlightSaving) return false;
+    if (isOfflineReader || highlightSaving) return false;
+    const requestedArticleId = article.id;
+    const requestToken = ++highlightMutationSeq;
     highlightSaving = true;
     try {
-      const response = await fetch(
-        `/api/articles/${encodeURIComponent(article.id)}/highlights/${encodeURIComponent(highlightId)}`,
+      const response = await fetchWithCsrf(
+        `/api/articles/${encodeURIComponent(requestedArticleId)}/highlights/${encodeURIComponent(highlightId)}`,
         {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ note: noteText }),
         },
       );
+      if (response.status === 401) {
+        markSessionExpired();
+      }
       const data = (await response.json().catch(() => null)) as {
         highlight?: ArticleHighlight;
         error?: string;
       } | null;
+      if (
+        article.id !== requestedArticleId ||
+        highlightMutationSeq !== requestToken
+      ) {
+        return false;
+      }
       if (!response.ok || !data?.highlight) {
         addToast(data?.error || 'Unable to save note', 'error');
         return false;
       }
+      clearSessionExpired();
       const updated = data.highlight;
       articleHighlights = articleHighlights.map((item) =>
         item.id === updated.id ? updated : item,
@@ -5829,10 +5921,17 @@
       }
       return true;
     } catch {
-      addToast('Unable to save note', 'error');
+      if (
+        article.id === requestedArticleId &&
+        highlightMutationSeq === requestToken
+      ) {
+        addToast('Unable to save note', 'error');
+      }
       return false;
     } finally {
-      highlightSaving = false;
+      if (highlightMutationSeq === requestToken) {
+        highlightSaving = false;
+      }
     }
   }
 
@@ -5845,23 +5944,35 @@
   }
 
   async function deleteHighlightById(highlightId: string): Promise<void> {
-    if (highlightSaving) return;
+    if (isOfflineReader || highlightSaving) return;
+    const requestedArticleId = article.id;
+    const requestToken = ++highlightMutationSeq;
     highlightSaving = true;
     try {
-      const response = await fetch(
-        `/api/articles/${encodeURIComponent(article.id)}/highlights/${encodeURIComponent(highlightId)}`,
+      const response = await fetchWithCsrf(
+        `/api/articles/${encodeURIComponent(requestedArticleId)}/highlights/${encodeURIComponent(highlightId)}`,
         {
           method: 'DELETE',
         },
       );
+      if (response.status === 401) {
+        markSessionExpired();
+      }
       const data = (await response.json().catch(() => null)) as {
         deleted?: boolean;
         error?: string;
       } | null;
+      if (
+        article.id !== requestedArticleId ||
+        highlightMutationSeq !== requestToken
+      ) {
+        return;
+      }
       if (!response.ok) {
         addToast(data?.error || 'Unable to delete highlight', 'error');
         return;
       }
+      clearSessionExpired();
       articleHighlights = articleHighlights.filter(
         (item) => item.id !== highlightId,
       );
@@ -5874,9 +5985,16 @@
       }
       addToast('Highlight deleted', 'success');
     } catch {
-      addToast('Unable to delete highlight', 'error');
+      if (
+        article.id === requestedArticleId &&
+        highlightMutationSeq === requestToken
+      ) {
+        addToast('Unable to delete highlight', 'error');
+      }
     } finally {
-      highlightSaving = false;
+      if (highlightMutationSeq === requestToken) {
+        highlightSaving = false;
+      }
     }
   }
 
@@ -5915,7 +6033,7 @@
   }
 
   function startEditingPopoverNote(): void {
-    if (!activePopoverHighlight) return;
+    if (isOfflineReader || !activePopoverHighlight) return;
     highlightNoteDraft = activePopoverHighlight.note;
     highlightNoteEditing = true;
     void tick().then(() => {
@@ -5925,6 +6043,7 @@
   }
 
   function handleHighlightNoteKeydown(event: KeyboardEvent): void {
+    if (isOfflineReader) return;
     if (
       event.key === 'Enter' &&
       (event.metaKey || event.ctrlKey) &&
@@ -6854,6 +6973,19 @@
 
       event.preventDefault();
       advanceToNextReaderArticle();
+      return true;
+    }
+
+    if (
+      event.shiftKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey &&
+      event.key.toLowerCase() === 's'
+    ) {
+      if (lightboxOpen) return false;
+      event.preventDefault();
+      void sendCurrentArticleToExternalService();
       return true;
     }
 
@@ -8322,6 +8454,7 @@
   {:else}
     <article
       class="reader-article glass-card glass-card-hover relative overflow-x-clip"
+      data-reader-surface-theme={typography.surfaceTheme}
       style:touch-action="pan-y pinch-zoom"
       onpointerdown={handlePointerDown}
       onpointermove={handlePointerMove}
@@ -9009,9 +9142,10 @@
               tagHrefBase="/saved"
               onTagsChange={(id, nextTags) => {
                 if (article.id === id) {
-                  readerUserTags = nextTags;
+                  const updatedTags = [...nextTags];
+                  readerUserTags = updatedTags;
                   const merged = [...readerAllTags];
-                  for (const tag of nextTags) {
+                  for (const tag of updatedTags) {
                     if (
                       !merged.some(
                         (existing) =>
@@ -9022,6 +9156,24 @@
                     }
                   }
                   readerAllTags = merged;
+                  if (typeof window !== 'undefined' && !isOfflineReader) {
+                    const snapshot = captureArticleSnapshot({
+                      read,
+                      saved,
+                      hidden,
+                      hideReason,
+                      thumbsUp: liked,
+                      boosted,
+                      thumbsDown: disliked,
+                      rejected: disliked,
+                      readAt: read ? (article.read_at ?? null) : null,
+                      explicitlyHidden,
+                    });
+                    snapshot.user_tags = updatedTags;
+                    void cacheArticles(offlineScope(), [snapshot]).catch(
+                      () => undefined,
+                    );
+                  }
                 }
               }}
             />
@@ -9744,7 +9896,7 @@
                           type="button"
                           class="reader-selection-popover-btn reader-selection-popover-btn-primary"
                           data-unanchored-save-note
-                          disabled={highlightSaving}
+                          disabled={highlightSaving || isOfflineReader}
                           onclick={() => void saveUnanchoredNote(hl.id)}
                         >
                           Save note
@@ -9775,8 +9927,9 @@
                         type="button"
                         class="reader-selection-popover-btn"
                         data-unanchored-edit-note
-                        disabled={highlightSaving}
+                        disabled={highlightSaving || isOfflineReader}
                         onclick={() => {
+                          if (isOfflineReader) return;
                           editingUnanchoredId = hl.id;
                           unanchoredNoteDraft = hl.note;
                         }}
@@ -9787,7 +9940,7 @@
                         type="button"
                         class="reader-selection-popover-btn reader-selection-popover-btn-danger"
                         data-unanchored-delete
-                        disabled={highlightSaving}
+                        disabled={highlightSaving || isOfflineReader}
                         onclick={() => void deleteHighlightById(hl.id)}
                       >
                         Delete highlight
@@ -10162,7 +10315,7 @@
                   type="button"
                   class="reader-selection-popover-btn reader-selection-popover-btn-primary"
                   data-highlight-save-note
-                  disabled={highlightSaving}
+                  disabled={highlightSaving || isOfflineReader}
                   onclick={() =>
                     void saveHighlightNote(
                       activePopoverHighlight.id,
@@ -10184,7 +10337,7 @@
                   type="button"
                   class="reader-selection-popover-btn reader-selection-popover-btn-danger"
                   data-highlight-delete
-                  disabled={highlightSaving}
+                  disabled={highlightSaving || isOfflineReader}
                   onclick={() =>
                     void deleteHighlightById(activePopoverHighlight.id)}
                 >
@@ -10203,7 +10356,7 @@
                 type="button"
                 class="reader-selection-popover-btn reader-selection-popover-btn-primary"
                 data-highlight-edit-note
-                disabled={highlightSaving}
+                disabled={highlightSaving || isOfflineReader}
                 onclick={(event) => {
                   event.stopPropagation();
                   startEditingPopoverNote();
@@ -10215,7 +10368,7 @@
                 type="button"
                 class="reader-selection-popover-btn reader-selection-popover-btn-danger"
                 data-highlight-delete
-                disabled={highlightSaving}
+                disabled={highlightSaving || isOfflineReader}
                 onclick={() =>
                   void deleteHighlightById(activePopoverHighlight.id)}
               >
@@ -10258,7 +10411,7 @@
           type="button"
           class="reader-selection-popover-btn reader-selection-popover-btn-highlight"
           data-selection-highlight
-          disabled={highlightSaving}
+          disabled={highlightSaving || isOfflineReader}
           onpointerdown={(event) => event.preventDefault()}
           onmousedown={(event) => event.preventDefault()}
           onclick={() => void createHighlightFromSelection()}
@@ -11209,6 +11362,34 @@
                   </button>
                 {/each}
               </div>
+
+              <div
+                class="grid w-full grid-cols-2 gap-1"
+                role="group"
+                aria-label="Reading theme"
+              >
+                {#each READER_SURFACE_THEME_OPTIONS as option (option.value)}
+                  {@const active = typography.surfaceTheme === option.value}
+                  <button
+                    type="button"
+                    class="action-btn min-h-9 justify-start gap-2 rounded-full px-2.5 text-xs {active
+                      ? '!text-primary-300 !bg-primary-500/10 !border-primary-500/30'
+                      : ''}"
+                    aria-pressed={active}
+                    data-reader-theme-option={option.value}
+                    onclick={() => setSurfaceTheme(option.value)}
+                  >
+                    <span
+                      aria-hidden="true"
+                      class="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full border text-[9px] font-bold leading-none"
+                      style="background-color: {option.swatchBg}; color: {option.swatchFg}; border-color: {option.swatchBorder};"
+                    >
+                      A
+                    </span>
+                    <span class="truncate">{option.label}</span>
+                  </button>
+                {/each}
+              </div>
             </div>
 
             {#if hasOutline}
@@ -11596,6 +11777,40 @@
               <span class="ml-1.5">Discussion</span>
             </a>
           {/if}
+
+          <button
+            type="button"
+            data-reader-send-external
+            class="action-btn min-h-11 w-full rounded-full px-3 hover:!text-primary-300"
+            aria-disabled={sendingExternalService}
+            aria-busy={sendingExternalService}
+            onclick={(event) =>
+              runGuardedButtonClick(event, sendingExternalService, () => {
+                closeReaderMore();
+                void sendCurrentArticleToExternalService();
+              })}
+            onkeydown={(event) => {
+              guardAriaDisabledKeydown(event, sendingExternalService);
+            }}
+            aria-label="Send to external service"
+            title="Send to external service (Shift+S)"
+          >
+            <svg
+              xmlns="http://www.w3.org/2000/svg"
+              width="16"
+              height="16"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M22 2 11 13" /><path d="m22 2-7 20-4-9-9-4Z" />
+            </svg>
+            <span class="ml-1.5">Send to external service</span>
+          </button>
 
           {#if discoverableLinkedSite}
             <button

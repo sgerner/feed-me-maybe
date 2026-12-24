@@ -9151,4 +9151,169 @@ describe('feed ingester identity and duplicate handling', () => {
       'City Reviews Transit Budget (Update 1)',
     ]);
   });
+
+  it('queues article_crawl and defers AI/Jev for auto-saved summary items while protecting saved full and crawled bodies', async () => {
+    const { commitFetchedFeedResult } = await import('./ingester');
+    const { crawlAndSaveArticleFullText } = await import('./article-crawl');
+    const aiRuntime = await import('#lib/server/ai/runtime.ts');
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = 180_000_000;
+    const originalJevApiKey = process.env.JEV_API_KEY;
+    process.env.JEV_API_KEY = 'test-jev-key';
+    const aiConfigSpy = vi
+      .spyOn(aiRuntime, 'isAiProcessingConfigured')
+      .mockReturnValue(true);
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, auto_save_rules, created_at, updated_at)
+       VALUES (?, ?, ?, 1, 1, ?, ?, ?)`,
+    ).run(
+      'feed-auto-save-summary',
+      'https://autosave.example/rss.xml',
+      'Auto Save Summary Feed',
+      'title:SaveMe',
+      now,
+      now,
+    );
+
+    const summaryItem = {
+      guid: 'autosave-summary-1',
+      url: 'https://autosave.example/posts/summary-1',
+      title: 'SaveMe Summary Story',
+      summary: 'Short teaser paragraph from RSS summary.',
+      content: '<p>Short teaser paragraph from RSS summary.</p>',
+      categories: ['tech'],
+    };
+    const fullItem = {
+      guid: 'autosave-full-1',
+      url: 'https://autosave.example/posts/full-1',
+      title: 'SaveMe Full Inline Story',
+      summary: 'Short summary.',
+      content:
+        '<p>Full inline RSS essay first paragraph with plenty of prose to classify as a full feed body.</p><p>Second paragraph of the complete inline essay that must stay protected once saved.</p>',
+      categories: ['tech'],
+    };
+
+    const fetchPubSpy = vi
+      .spyOn(archiveMod, 'fetchPublisherArticle')
+      .mockResolvedValue({
+        title: 'SaveMe Summary Story',
+        content:
+          '<p>Short teaser paragraph from RSS summary.</p><p>Expanded full publisher article body fetched during background crawl with multiple rich paragraphs.</p>',
+      });
+
+    try {
+      const firstCommit = commitFetchedFeedResult({
+        feedId: 'feed-auto-save-summary',
+        now,
+        fetchResult: {
+          success: true,
+          items: [summaryItem, fullItem],
+        },
+      });
+      expect(firstCommit.articlesNew).toBe(2);
+
+      const articles = db
+        .prepare(
+          `SELECT id, guid, saved, body_origin
+           FROM articles
+           WHERE feed_id = ?
+           ORDER BY guid ASC`,
+        )
+        .all('feed-auto-save-summary') as Array<{
+        id: string;
+        guid: string;
+        saved: number;
+        body_origin: string;
+      }>;
+      const fullArticle = articles.find((a) => a.guid === 'autosave-full-1')!;
+      const summaryArticle = articles.find(
+        (a) => a.guid === 'autosave-summary-1',
+      )!;
+      expect(summaryArticle).toMatchObject({
+        saved: 1,
+        body_origin: 'summary',
+      });
+      expect(fullArticle).toMatchObject({ saved: 1, body_origin: 'full' });
+
+      const jobsForArticle = (articleId: string) =>
+        db
+          .prepare(
+            `SELECT type, status
+             FROM jobs
+             WHERE CASE WHEN json_valid(payload) = 1
+                        THEN json_extract(payload, '$.articleId') END = ?
+             ORDER BY type ASC`,
+          )
+          .all(articleId) as Array<{ type: string; status: string }>;
+
+      // Auto-saved summary item queues article_crawl and defers AI/Jev until full text arrives
+      expect(jobsForArticle(summaryArticle.id)).toEqual([
+        { type: 'article_crawl', status: 'queued' },
+      ]);
+      // Auto-saved full item skips article_crawl and enters ai_process immediately
+      expect(jobsForArticle(fullArticle.id)).toEqual([
+        { type: 'ai_process', status: 'queued' },
+      ]);
+
+      // Repoll recovery re-queues crawl for saved summary item if its crawl job is absent,
+      // while keeping saved full body protected even if a feed css_selector is added
+      db.prepare(`DELETE FROM jobs WHERE type = 'article_crawl'`).run();
+      db.prepare(`UPDATE feeds SET css_selector = 'article' WHERE id = ?`).run(
+        'feed-auto-save-summary',
+      );
+      commitFetchedFeedResult({
+        feedId: 'feed-auto-save-summary',
+        now: now + 60_000,
+        fetchResult: {
+          success: true,
+          items: [summaryItem, fullItem],
+        },
+      });
+      expect(jobsForArticle(summaryArticle.id)).toEqual([
+        { type: 'article_crawl', status: 'queued' },
+      ]);
+      expect(
+        jobsForArticle(fullArticle.id).some((j) => j.type === 'article_crawl'),
+      ).toBe(false);
+
+      // Background crawl upgrades the auto-saved summary article to body_origin = 'crawled'
+      const crawlOutcome = await crawlAndSaveArticleFullText(summaryArticle.id);
+      expect(crawlOutcome).toMatchObject({
+        status: 'upgraded',
+        upgraded: true,
+      });
+      const upgradedRow = db
+        .prepare(
+          'SELECT saved, body_origin, content FROM articles WHERE id = ?',
+        )
+        .get(summaryArticle.id) as {
+        saved: number;
+        body_origin: string;
+        content: string;
+      };
+      expect(upgradedRow.saved).toBe(1);
+      expect(upgradedRow.body_origin).toBe('crawled');
+      expect(upgradedRow.content).toContain(
+        'Expanded full publisher article body',
+      );
+
+      // Once upgraded to 'crawled', subsequent non-forced background crawls skip with 'article_saved'
+      const secondOutcome = await crawlAndSaveArticleFullText(
+        summaryArticle.id,
+      );
+      expect(secondOutcome).toMatchObject({
+        status: 'skipped',
+        upgraded: false,
+        reason: 'article_saved',
+      });
+    } finally {
+      aiConfigSpy.mockRestore();
+      fetchPubSpy.mockRestore();
+      if (originalJevApiKey === undefined) delete process.env.JEV_API_KEY;
+      else process.env.JEV_API_KEY = originalJevApiKey;
+    }
+  });
 });

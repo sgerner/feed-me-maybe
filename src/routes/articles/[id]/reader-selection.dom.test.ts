@@ -3,6 +3,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { setupDomTestEnv, type DomTestEnv } from '#lib/test-utils/dom.ts';
 import { createReactiveProps } from '#lib/test-utils/reactive-props.svelte.ts';
 import { getToasts, removeToast } from '#lib/stores/toast.svelte.ts';
+import {
+  clearSessionExpired,
+  isSessionExpired,
+  markSessionExpired,
+} from '#lib/client/auth.ts';
 import { SHORTCUT_SHELL_CONTEXT_KEY } from '#lib/utils/keyboard-shortcuts.ts';
 
 vi.mock('$app/state', () => ({
@@ -423,6 +428,7 @@ describe('Reader floating selection popover', () => {
   const cleanupFns: Array<() => Promise<void> | void> = [];
 
   afterEach(async () => {
+    clearSessionExpired();
     for (const toast of [...getToasts()]) {
       removeToast(toast.id);
     }
@@ -1284,5 +1290,542 @@ describe('Reader floating selection popover', () => {
       'Original feed snippet no longer in DOM',
     );
     expect(fallback!.textContent).toContain('Saved from feed view');
+  });
+
+  it('sends x-csrf-token and AbortSignal and clears session expiry on POST, PATCH, and DELETE highlight mutations', async () => {
+    const capturedRequests: Array<{
+      url: string;
+      method: string;
+      csrfToken: string | null;
+      hasAbortSignal: boolean;
+    }> = [];
+
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        const headers = new Headers(init?.headers);
+        if (url.includes('/highlights')) {
+          capturedRequests.push({
+            url,
+            method,
+            csrfToken: headers.get('x-csrf-token'),
+            hasAbortSignal: init?.signal instanceof AbortSignal,
+          });
+        }
+        if (
+          url.endsWith('/api/articles/art-sel-1/highlights') &&
+          method === 'POST'
+        ) {
+          return new Response(
+            JSON.stringify({
+              highlight: {
+                id: 'hl-csrf-1',
+                articleId: 'art-sel-1',
+                quoteText: 'calm prose',
+                prefixText: 'First paragraph of ',
+                suffixText: ' for reading.',
+                note: '',
+                bodyOrigin: 'feed',
+                createdAt: 1000,
+                updatedAt: 1000,
+              },
+            }),
+            { status: 201, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (
+          url.endsWith('/api/articles/art-sel-1/highlights/hl-csrf-1') &&
+          method === 'PATCH'
+        ) {
+          return new Response(
+            JSON.stringify({
+              highlight: {
+                id: 'hl-csrf-1',
+                articleId: 'art-sel-1',
+                quoteText: 'calm prose',
+                prefixText: 'First paragraph of ',
+                suffixText: ' for reading.',
+                note: 'Updated note',
+                bodyOrigin: 'feed',
+                createdAt: 1000,
+                updatedAt: 2000,
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (
+          url.endsWith('/api/articles/art-sel-1/highlights/hl-csrf-1') &&
+          method === 'DELETE'
+        ) {
+          return new Response(
+            JSON.stringify({ deleted: true, id: 'hl-csrf-1' }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const dom = await mountReader({
+      contentHtml: '<p>First paragraph of calm prose for reading.</p>',
+    });
+    Object.defineProperty(dom.document, 'cookie', {
+      value: 'feed-me-maybe-csrf=highlight-csrf-token',
+      configurable: true,
+      writable: true,
+    });
+
+    const p1Text = dom.target.querySelector(
+      '#reader-article-panel p',
+    )!.firstChild!;
+    dom.setSelection({ text: 'calm prose', anchorNode: p1Text });
+    await flushUi();
+
+    markSessionExpired();
+    expect(isSessionExpired()).toBe(true);
+    dom.target
+      .querySelector<HTMLButtonElement>('[data-selection-highlight]')!
+      .click();
+    await flushUi();
+    await flushUi();
+    expect(isSessionExpired()).toBe(false);
+
+    const noteInput = dom.target.querySelector<HTMLTextAreaElement>(
+      '[data-highlight-note-input]',
+    )!;
+    noteInput.value = 'Updated note';
+    noteInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+
+    markSessionExpired();
+    dom.target
+      .querySelector<HTMLButtonElement>('[data-highlight-save-note]')!
+      .click();
+    await flushUi();
+    await flushUi();
+    expect(isSessionExpired()).toBe(false);
+
+    const mark = dom.target.querySelector<HTMLElement>(
+      'mark[data-highlight-id="hl-csrf-1"]',
+    )!;
+    mark.getBoundingClientRect = () => makeRect();
+    mark.dispatchEvent(new Event('click', { bubbles: true }));
+    await flushUi();
+
+    markSessionExpired();
+    dom.target
+      .querySelector<HTMLButtonElement>('[data-highlight-delete]')!
+      .click();
+    await flushUi();
+    await flushUi();
+    expect(isSessionExpired()).toBe(false);
+
+    expect(capturedRequests).toEqual([
+      {
+        url: '/api/articles/art-sel-1/highlights',
+        method: 'POST',
+        csrfToken: 'highlight-csrf-token',
+        hasAbortSignal: true,
+      },
+      {
+        url: '/api/articles/art-sel-1/highlights/hl-csrf-1',
+        method: 'PATCH',
+        csrfToken: 'highlight-csrf-token',
+        hasAbortSignal: true,
+      },
+      {
+        url: '/api/articles/art-sel-1/highlights/hl-csrf-1',
+        method: 'DELETE',
+        csrfToken: 'highlight-csrf-token',
+        hasAbortSignal: true,
+      },
+    ]);
+  });
+
+  it('marks session expired on HTTP 401 for POST, PATCH, and DELETE highlight mutations', async () => {
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.includes('/highlights') && method !== 'GET') {
+          return new Response(JSON.stringify({ error: 'Unauthorized' }), {
+            status: 401,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const dom = await mountReader({
+      contentHtml:
+        '<p>First paragraph of calm prose and second phrase for reading.</p>',
+      highlights: [
+        {
+          id: 'hl-existing-401',
+          articleId: 'art-sel-1',
+          quoteText: 'second phrase',
+          prefixText: 'and ',
+          suffixText: ' for reading.',
+          note: 'Initial note',
+          bodyOrigin: 'feed',
+          createdAt: 1000,
+          updatedAt: 1000,
+        },
+      ],
+    });
+    await flushUi();
+
+    // 1. POST 401
+    const p1Text = dom.target.querySelector(
+      '#reader-article-panel p',
+    )!.firstChild!;
+    dom.setSelection({ text: 'calm prose', anchorNode: p1Text });
+    await flushUi();
+
+    clearSessionExpired();
+    dom.target
+      .querySelector<HTMLButtonElement>('[data-selection-highlight]')!
+      .click();
+    await flushUi();
+    await flushUi();
+    expect(isSessionExpired()).toBe(true);
+
+    // 2. PATCH 401
+    dom.setSelection(null);
+    await flushUi();
+    const mark = dom.target.querySelector<HTMLElement>(
+      'mark[data-highlight-id="hl-existing-401"]',
+    )!;
+    mark.getBoundingClientRect = () => makeRect();
+    mark.dispatchEvent(new Event('click', { bubbles: true }));
+    await flushUi();
+    dom.target
+      .querySelector<HTMLButtonElement>('[data-highlight-edit-note]')!
+      .click();
+    await flushUi();
+
+    clearSessionExpired();
+    dom.target
+      .querySelector<HTMLButtonElement>('[data-highlight-save-note]')!
+      .click();
+    await flushUi();
+    await flushUi();
+    expect(isSessionExpired()).toBe(true);
+
+    // 3. DELETE 401
+    clearSessionExpired();
+    dom.target
+      .querySelector<HTMLButtonElement>('[data-highlight-delete]')!
+      .click();
+    await flushUi();
+    await flushUi();
+    expect(isSessionExpired()).toBe(true);
+  });
+
+  it('disables highlight mutations and blocks clicks and keyboard saves offline while keeping dismiss usable', async () => {
+    const fetchMock = vi.fn(
+      async () => new Response(JSON.stringify({ ok: true }), { status: 200 }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const dom = await mountReader({
+      contentHtml: '<p>First paragraph of calm prose for reading.</p>',
+      highlights: [
+        {
+          id: 'hl-anchored-offline',
+          articleId: 'art-sel-1',
+          quoteText: 'calm prose',
+          prefixText: 'First paragraph of ',
+          suffixText: ' for reading.',
+          note: 'Anchored note',
+          bodyOrigin: 'feed',
+          createdAt: 1000,
+          updatedAt: 1000,
+        },
+        {
+          id: 'hl-unanchored-offline',
+          articleId: 'art-sel-1',
+          quoteText: 'Missing snippet',
+          prefixText: '',
+          suffixText: '',
+          note: 'Unanchored note',
+          bodyOrigin: 'feed',
+          createdAt: 1000,
+          updatedAt: 1000,
+        },
+      ],
+    });
+    await flushUi();
+
+    // Open unanchored note editor first, then open popover note editor while online
+    dom.target
+      .querySelector<HTMLButtonElement>('[data-unanchored-edit-note]')!
+      .click();
+    await flushUi();
+
+    const mark = dom.target.querySelector<HTMLElement>(
+      'mark[data-highlight-id="hl-anchored-offline"]',
+    )!;
+    mark.getBoundingClientRect = () => makeRect();
+    mark.dispatchEvent(new Event('click', { bubbles: true }));
+    await flushUi();
+    dom.target
+      .querySelector<HTMLButtonElement>('[data-highlight-edit-note]')!
+      .click();
+    await flushUi();
+
+    // Transition offline
+    Object.defineProperty(navigator, 'onLine', {
+      value: false,
+      configurable: true,
+      writable: true,
+    });
+    dom.window.dispatchEvent(new Event('offline'));
+    await flushUi();
+
+    fetchMock.mockClear();
+
+    // Popover editor buttons: save & delete disabled, skip/cancel still enabled
+    const saveNoteBtn = dom.target.querySelector<HTMLButtonElement>(
+      '[data-highlight-save-note]',
+    )!;
+    const skipNoteBtn = dom.target.querySelector<HTMLButtonElement>(
+      '[data-highlight-skip-note]',
+    )!;
+    const deleteInEditorBtn = dom.target.querySelector<HTMLButtonElement>(
+      '[data-highlight-delete]',
+    )!;
+    expect(saveNoteBtn.disabled).toBe(true);
+    expect(deleteInEditorBtn.disabled).toBe(true);
+    expect(skipNoteBtn.disabled).toBe(false);
+
+    // Keyboard Cmd/Ctrl+Enter save is blocked offline
+    const noteInput = dom.target.querySelector<HTMLTextAreaElement>(
+      '[data-highlight-note-input]',
+    )!;
+    noteInput.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: 'Enter',
+        metaKey: true,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    await flushUi();
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // Dismiss button remains usable offline
+    skipNoteBtn.click();
+    await flushUi();
+    expect(dom.target.querySelector('[data-selection-popover]')).toBeNull();
+
+    // Reopen existing highlight popover offline: edit & delete are disabled
+    mark.dispatchEvent(new Event('click', { bubbles: true }));
+    await flushUi();
+    const editBtn = dom.target.querySelector<HTMLButtonElement>(
+      '[data-highlight-edit-note]',
+    )!;
+    const deleteBtn = dom.target.querySelector<HTMLButtonElement>(
+      '[data-highlight-delete]',
+    )!;
+    expect(editBtn.disabled).toBe(true);
+    expect(deleteBtn.disabled).toBe(true);
+    editBtn.click();
+    deleteBtn.click();
+    await flushUi();
+    expect(dom.target.querySelector('[data-highlight-note-editor]')).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // Unanchored editor: save disabled, Cancel still usable; after cancel, edit & delete disabled
+    const unanchoredSaveBtn = dom.target.querySelector<HTMLButtonElement>(
+      '[data-unanchored-save-note]',
+    )!;
+    expect(unanchoredSaveBtn.disabled).toBe(true);
+    const unanchoredCancelBtn = Array.from(
+      dom.target.querySelectorAll<HTMLButtonElement>(
+        '[data-unanchored-highlights] button',
+      ),
+    ).find((btn) => btn.textContent?.trim() === 'Cancel')!;
+    expect(unanchoredCancelBtn.disabled).toBe(false);
+    unanchoredCancelBtn.click();
+    await flushUi();
+
+    const unanchoredEditBtn = dom.target.querySelector<HTMLButtonElement>(
+      '[data-unanchored-edit-note]',
+    )!;
+    const unanchoredDeleteBtn = dom.target.querySelector<HTMLButtonElement>(
+      '[data-unanchored-delete]',
+    )!;
+    expect(unanchoredEditBtn.disabled).toBe(true);
+    expect(unanchoredDeleteBtn.disabled).toBe(true);
+    unanchoredEditBtn.click();
+    unanchoredDeleteBtn.click();
+    await flushUi();
+    expect(dom.target.querySelector('[data-unanchored-note-input]')).toBeNull();
+
+    // Selection popover highlight button is disabled offline
+    const p1Text = dom.target.querySelector(
+      '#reader-article-panel p',
+    )!.firstChild!;
+    dom.setSelection({ text: 'First paragraph', anchorNode: p1Text });
+    await flushUi();
+    const selectionHighlightBtn = dom.target.querySelector<HTMLButtonElement>(
+      '[data-selection-highlight]',
+    )!;
+    expect(selectionHighlightBtn.disabled).toBe(true);
+    selectionHighlightBtn.click();
+    await flushUi();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('ignores stale highlight responses after switching articles and does not lock or prematurely unlock the new article', async () => {
+    let resolveArticle1Post: ((response: Response) => void) | null = null;
+    let resolveArticle2Post: ((response: Response) => void) | null = null;
+
+    const fetchMock = vi.fn(
+      (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (
+          url.endsWith('/api/articles/art-sel-1/highlights') &&
+          method === 'POST'
+        ) {
+          return new Promise<Response>((resolve) => {
+            resolveArticle1Post = resolve;
+          });
+        }
+        if (
+          url.endsWith('/api/articles/art-sel-2/highlights') &&
+          method === 'POST'
+        ) {
+          return new Promise<Response>((resolve) => {
+            resolveArticle2Post = resolve;
+          });
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify({ ok: true }), { status: 200 }),
+        );
+      },
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const dom = await mountReader({
+      contentHtml: '<p>Article one calm prose.</p>',
+    });
+    const p1Text = dom.target.querySelector(
+      '#reader-article-panel p',
+    )!.firstChild!;
+    dom.setSelection({ text: 'calm prose', anchorNode: p1Text });
+    await flushUi();
+
+    // Start slow POST on article 1
+    dom.target
+      .querySelector<HTMLButtonElement>('[data-selection-highlight]')!
+      .click();
+    await flushUi();
+    expect(resolveArticle1Post).not.toBeNull();
+
+    // Switch to article 2 while article 1 POST is still in flight
+    dom.props.data = {
+      article: {
+        id: 'art-sel-2',
+        url: 'https://example.com/essays/second',
+        title: 'Second Essay',
+        content: '<p>Article two bright prose.</p>',
+        saved: false,
+        read: false,
+        thumbs_up: false,
+        thumbs_down: false,
+        hidden: false,
+        explicitly_hidden: false,
+      },
+      neighbors: { previous: null, next: null },
+      highlights: [],
+    };
+    await flushUi();
+
+    // Select text on article 2: button must NOT be locked by article 1's slow request
+    const p2Text = dom.target.querySelector(
+      '#reader-article-panel p',
+    )!.firstChild!;
+    dom.setSelection({ text: 'bright prose', anchorNode: p2Text });
+    await flushUi();
+
+    const article2HighlightBtn = dom.target.querySelector<HTMLButtonElement>(
+      '[data-selection-highlight]',
+    )!;
+    expect(article2HighlightBtn.disabled).toBe(false);
+
+    // Start POST on article 2
+    article2HighlightBtn.click();
+    await flushUi();
+    expect(resolveArticle2Post).not.toBeNull();
+    expect(article2HighlightBtn.disabled).toBe(true);
+
+    // Now resolve article 1's stale POST response
+    resolveArticle1Post!(
+      new Response(
+        JSON.stringify({
+          highlight: {
+            id: 'hl-stale-1',
+            articleId: 'art-sel-1',
+            quoteText: 'calm prose',
+            prefixText: '',
+            suffixText: '',
+            note: '',
+            bodyOrigin: 'feed',
+            createdAt: 1000,
+            updatedAt: 1000,
+          },
+        }),
+        { status: 201, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    await flushUi();
+    await flushUi();
+
+    // Stale response must NOT add mark/unanchored item, show toast, or prematurely unlock article 2's saving state
+    expect(
+      dom.target.querySelector('mark[data-highlight-id="hl-stale-1"]'),
+    ).toBeNull();
+    expect(dom.target.querySelector('[data-unanchored-highlights]')).toBeNull();
+    expect(getToasts().some((t) => t.message === 'Passage highlighted')).toBe(
+      false,
+    );
+    expect(article2HighlightBtn.disabled).toBe(true);
+
+    // Now resolve article 2's POST response
+    resolveArticle2Post!(
+      new Response(
+        JSON.stringify({
+          highlight: {
+            id: 'hl-fresh-2',
+            articleId: 'art-sel-2',
+            quoteText: 'bright prose',
+            prefixText: 'Article two ',
+            suffixText: '.',
+            note: '',
+            bodyOrigin: 'feed',
+            createdAt: 2000,
+            updatedAt: 2000,
+          },
+        }),
+        { status: 201, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    await flushUi();
+    await flushUi();
+
+    expect(
+      dom.target.querySelector('mark[data-highlight-id="hl-fresh-2"]'),
+    ).not.toBeNull();
+    expect(getToasts().some((t) => t.message === 'Passage highlighted')).toBe(
+      true,
+    );
   });
 });

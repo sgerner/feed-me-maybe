@@ -501,6 +501,26 @@ export function normalizePersistedBodyOrigin(
   return inferBodyOriginFromText(sanitizedSummary, sanitizedContent);
 }
 
+export function hasStoredFullArticleBody(article: {
+  bodyOrigin?: unknown;
+  body_origin?: unknown;
+  summary?: unknown;
+  content?: unknown;
+  resolvedOrigin?: ArticleBodyOrigin;
+}): boolean {
+  const raw = typeof article.content === 'string' ? article.content : '';
+  const hasBody = stripHtml(raw).length > 0 || RICH_MEDIA_RE.test(raw);
+  if (!hasBody) return false;
+  const origin =
+    article.resolvedOrigin ??
+    resolveArticleBodyOrigin({
+      bodyOrigin: article.bodyOrigin ?? article.body_origin,
+      summary: article.summary,
+      content: article.content,
+    });
+  return origin === 'full' || origin === 'crawled';
+}
+
 export function shouldCrawlArticleBody(
   origin: ArticleBodyOrigin,
   cssSelector?: string | null,

@@ -41,6 +41,7 @@ const offlineMocks = vi.hoisted(() => ({
   reconcileArticlesWithOfflineState: vi.fn(
     async (_scope: string, items: unknown[]) => items,
   ),
+  reconcileMutedArticlesInCache: vi.fn(async () => undefined),
 }));
 
 const pageState = vi.hoisted(() => ({

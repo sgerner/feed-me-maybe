@@ -1494,15 +1494,23 @@ describe('/articles/[id]/+page.server load', () => {
       ),
     ).toBe(false);
 
-    // 2. Saved-article guards stay active in shouldExtractArticleFullText, isArticleBlockedForBackgroundCrawl, crawlAndSaveArticleFullText, and resolveAppModeCrawl
+    // 2. Saved-article guards stay active for full/crawled bodies in shouldExtractArticleFullText, isArticleBlockedForBackgroundCrawl, crawlAndSaveArticleFullText, and resolveAppModeCrawl, while allowing saved summary teasers to extract
+    expect(
+      shouldExtractArticleFullText({
+        saved: 1,
+        body_origin: 'crawled',
+        summary: 'Short summary',
+        content: storedChallengeProseBody,
+      }),
+    ).toBe(false);
     expect(
       shouldExtractArticleFullText({
         saved: 1,
         body_origin: 'summary',
         summary: 'Short summary',
-        content: storedChallengeProseBody,
+        content: '<p>Short summary</p>',
       }),
-    ).toBe(false);
+    ).toBe(true);
 
     db.prepare(
       `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
@@ -1511,7 +1519,7 @@ describe('/articles/[id]/+page.server load', () => {
 
     db.prepare(
       `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, read, saved, hidden, state_version, fetched_at, created_at, updated_at)
-       VALUES (?, 'feed-cf-guard', 'https://example.com/saved-cf', 'Saved CF Article', 'Short summary.', ?, 'summary', 0, 1, 1, 0, ?, ?, ?),
+       VALUES (?, 'feed-cf-guard', 'https://example.com/saved-cf', 'Saved CF Article', 'Short summary.', ?, 'crawled', 0, 1, 1, 0, ?, ?, ?),
               (?, 'feed-cf-guard', 'https://example.com/upgrade-cf', 'Upgrade CF Article', 'Short summary.', ?, 'crawled', 0, 0, 0, 0, ?, ?, ?),
               (?, 'feed-cf-guard', 'https://example.com/archive-cf', 'Archive CF Article', 'Short summary.', ?, 'crawled', 0, 0, 0, 0, ?, ?, ?)`,
     ).run(
@@ -1538,12 +1546,28 @@ describe('/articles/[id]/+page.server load', () => {
         read: 0,
         saved: 1,
         hidden: 1,
+        body_origin: 'crawled',
+        summary: 'Short summary.',
         content: storedChallengeProseBody,
         rejected: 0,
         thumbs_down: 0,
         cleared_at: null,
       }),
     ).toBe(true);
+    expect(
+      isArticleBlockedForBackgroundCrawl({
+        id: 'art-saved-cf',
+        read: 0,
+        saved: 1,
+        hidden: 1,
+        body_origin: 'summary',
+        summary: 'Short summary.',
+        content: '<p>Short summary.</p>',
+        rejected: 0,
+        thumbs_down: 0,
+        cleared_at: null,
+      }),
+    ).toBe(false);
 
     const publisherSpy = vi.spyOn(archiveMod, 'fetchPublisherArticle');
     const archiveSpy = vi.spyOn(archiveMod, 'fetchArchivedArticle');

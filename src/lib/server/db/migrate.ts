@@ -2487,6 +2487,16 @@ const migrations: Migration[] = [
     },
   },
   {
+    version: 247,
+    name: 'article_highlights_created_index',
+    apply: (db) => {
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_article_highlights_created_id
+          ON article_highlights(created_at DESC, id DESC);
+      `);
+    },
+  },
+  {
     version: 248,
     name: 'article_revisions',
     apply: (db) => {

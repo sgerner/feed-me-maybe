@@ -595,6 +595,15 @@
       if (snoozeMenuFeedId === feed.id) {
         snoozeMenuFeedId = null;
       }
+      await syncOfflineFeedsBestEffort(
+        [feed.id],
+        {
+          type: 'update',
+          enabled: Boolean(feed.enabled),
+          snoozedUntil: persistedSnoozedUntil,
+        },
+        { unsnoozed: isUnsnooze },
+      );
       addToast(
         isUnsnooze
           ? `Unsnoozed ${label}`
@@ -1468,7 +1477,7 @@
   async function syncOfflineFeedsBestEffort(
     feedIds: string[],
     action: ReconcileCachedFeedAction,
-    options?: { resumed?: boolean },
+    options?: { resumed?: boolean; unsnoozed?: boolean },
   ): Promise<void> {
     const syncPromise = options
       ? syncOfflineFeedAction(offlineScope, feedIds, action, options)

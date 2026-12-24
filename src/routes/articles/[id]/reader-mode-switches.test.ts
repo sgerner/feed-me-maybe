@@ -378,6 +378,7 @@ describe('Reader mode switches WCAG 2.5.3 label-in-name across open modes', () =
     expect(appHelp).toContain('Fetch or refresh full article text');
     expect(appHelp).toContain('Toggle table of contents');
     expect(appHelp).toContain('Listen, pause, or resume speech');
+    expect(appHelp).toContain('Send this article to external service');
 
     const archiveHelp = render(KeyboardShortcuts, {
       props: {
@@ -392,6 +393,7 @@ describe('Reader mode switches WCAG 2.5.3 label-in-name across open modes', () =
     expect(archiveHelp).toContain('Fetch or refresh archived snapshot');
     expect(archiveHelp).toContain('Toggle table of contents');
     expect(archiveHelp).toContain('Listen, pause, or resume speech');
+    expect(archiveHelp).toContain('Send this article to external service');
 
     for (const embeddedMode of ['iframe', 'proxy'] as const) {
       const embeddedHelp = render(KeyboardShortcuts, {
@@ -402,6 +404,7 @@ describe('Reader mode switches WCAG 2.5.3 label-in-name across open modes', () =
         },
       }).body;
       expect(embeddedHelp).toContain('Open original source in new tab');
+      expect(embeddedHelp).toContain('Send this article to external service');
       expect(embeddedHelp).not.toContain('Page down or go to next article');
       expect(embeddedHelp).not.toContain('Page up in article');
       expect(embeddedHelp).not.toContain('Fetch or refresh');

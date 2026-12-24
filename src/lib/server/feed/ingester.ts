@@ -88,6 +88,7 @@ import {
   queueFallbackScoringAfterTerminalCrawl,
 } from '#lib/server/feed/job-queue.ts';
 import {
+  hasStoredFullArticleBody,
   isArticleBodyOrigin,
   normalizePersistedBodyOrigin,
   resolveArticleBodyOrigin,
@@ -3027,7 +3028,6 @@ export function commitFetchedFeedResult(options: {
             !queueFullTextCrawl ||
             !existingVisible ||
             existing.read ||
-            (existing.saved && existing.has_content) ||
             !(existing.external_url || existing.url).trim()
           ) {
             return false;
@@ -3045,6 +3045,16 @@ export function commitFetchedFeedResult(options: {
                   summary: existing.summary,
                   content: getStoredContent(),
                 });
+          }
+          if (
+            existing.saved &&
+            existing.has_content &&
+            hasStoredFullArticleBody({
+              content: getStoredContent(),
+              resolvedOrigin: origin,
+            })
+          ) {
+            return false;
           }
           return shouldCrawlArticleBody(
             origin,
@@ -3622,6 +3632,13 @@ export function commitFetchedFeedResult(options: {
           }
         }
 
+        const filterSuppressedReadIds = new Set<string>();
+        for (const readId of filterMarkedReadIds) {
+          if (!filterAutoSavedIds.has(readId)) {
+            filterSuppressedReadIds.add(readId);
+          }
+        }
+
         const remainingNewArticleIds =
           filterHiddenIds.size > 0
             ? newArticleIds.filter((id) => !filterHiddenIds.has(id))
@@ -3629,7 +3646,11 @@ export function commitFetchedFeedResult(options: {
 
         const newIgnoreBodyIds = new Set<string>();
         for (const meta of newlyInsertedMeta) {
-          if (meta.shouldCrawl && !filterHiddenIds.has(meta.articleId)) {
+          if (
+            meta.shouldCrawl &&
+            !filterHiddenIds.has(meta.articleId) &&
+            !filterSuppressedReadIds.has(meta.articleId)
+          ) {
             newIgnoreBodyIds.add(meta.articleId);
           }
         }
@@ -3735,14 +3756,18 @@ export function commitFetchedFeedResult(options: {
           }
           if (isVisible) {
             visibleNewArticleIds.push(articleId);
-            if (shouldCrawl) {
-              crawlCandidateIds.push(articleId);
-              deferredBodyPrefIds.add(articleId);
+            if (!filterSuppressedReadIds.has(articleId)) {
+              if (shouldCrawl) {
+                crawlCandidateIds.push(articleId);
+                deferredBodyPrefIds.add(articleId);
+              }
+              if (queueAi && hasAnalysisText) {
+                aiCandidateIds.push(articleId);
+              }
+              rankingArticleIds.add(articleId);
+            } else {
+              rankingArticleIds.delete(articleId);
             }
-            if (queueAi && hasAnalysisText) {
-              aiCandidateIds.push(articleId);
-            }
-            rankingArticleIds.add(articleId);
           } else {
             rankingArticleIds.delete(articleId);
           }

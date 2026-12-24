@@ -171,11 +171,21 @@
   }
 
   async function refreshTagLists(): Promise<void> {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return;
+    }
     try {
       const [savedRes, allRes] = await Promise.all([
         fetch('/api/tags?saved=1'),
         fetch('/api/tags'),
       ]);
+      if (savedRes.status === 401 || allRes.status === 401) {
+        markSessionExpired();
+        return;
+      }
+      if (savedRes.ok || allRes.ok) {
+        clearSessionExpired();
+      }
       if (savedRes.ok) {
         const body = (await savedRes.json()) as { tags?: UserTagSummary[] };
         if (Array.isArray(body.tags)) {
@@ -197,12 +207,31 @@
     articleId: string,
     nextTags: string[],
   ): void {
+    const updatedTags = [...nextTags];
+    const existingEntry =
+      articles.find((entry) => entry.id === articleId) ??
+      liveServerSnapshot.find((entry) => entry.id === articleId);
+    const updatedEntry = existingEntry
+      ? { ...existingEntry, user_tags: updatedTags }
+      : null;
     articles = articles.map((entry) =>
-      entry.id === articleId ? { ...entry, user_tags: nextTags } : entry,
+      entry.id === articleId ? { ...entry, user_tags: updatedTags } : entry,
     );
-    if (currentTagKey && !hasNormalizedArticleTag(nextTags, currentTagKey)) {
+    liveServerSnapshot = liveServerSnapshot.map((entry) =>
+      entry.id === articleId ? { ...entry, user_tags: updatedTags } : entry,
+    );
+    if (currentTagKey && !hasNormalizedArticleTag(updatedTags, currentTagKey)) {
       articles = articles.filter((entry) => entry.id !== articleId);
       applySnapshotCountDelta(-1);
+    }
+    if (
+      typeof window !== 'undefined' &&
+      !privateDataCleared &&
+      updatedEntry &&
+      !updatedEntry.local_only
+    ) {
+      const scope = shellFeedState?.getUserId() || userId;
+      void cacheArticles(scope, [updatedEntry]).catch(() => undefined);
     }
     void refreshTagLists();
   }
