@@ -77,6 +77,10 @@
     type ReaderSpeechBlock,
     type SpeechPlaybackState,
   } from '#lib/utils/reader-tts.ts';
+  import {
+    notifyPlaybackStarted,
+    registerPlaybackSource,
+  } from '#lib/utils/media-session.ts';
   import { resolveArticlePrimaryExternalUrl } from '#lib/utils/article-links.ts';
   import {
     formatEnclosureSize,
@@ -1152,6 +1156,7 @@
     const initialIndex = options.fromTop
       ? 0
       : findInitialSpeechBlockIndex(blocks, cachedReader);
+    notifyPlaybackStarted('tts');
     speakCachedBlockAt(initialIndex);
   }
 
@@ -1178,6 +1183,7 @@
       stopCachedSpeech();
       return;
     }
+    notifyPlaybackStarted('tts');
     const synth = window.speechSynthesis;
     if (!synth.paused && !synth.speaking && !synth.pending) {
       speakCachedBlockAt(cachedSpeechBlockIndex);
@@ -1421,6 +1427,17 @@
     return () => {
       for (const captionEl of titleCaptions) captionEl.remove();
     };
+  });
+
+  $effect(() => {
+    if (typeof window === 'undefined') return;
+    return registerPlaybackSource('tts', {
+      pause: () => {
+        if (cachedSpeechState === 'speaking') {
+          pauseCachedSpeech();
+        }
+      },
+    });
   });
 
   $effect(() => {

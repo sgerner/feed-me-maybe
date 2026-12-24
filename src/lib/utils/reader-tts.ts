@@ -4,6 +4,11 @@ import {
   type DocumentLike,
   type ShortcutKeyEvent,
 } from '#lib/utils/keyboard-shortcuts.ts';
+import {
+  claimMediaSession,
+  releaseMediaSession,
+  setMediaSessionActionSafely,
+} from '#lib/utils/media-session.ts';
 
 export const SPEECH_RATE_STORAGE_KEY = 'feed-me-maybe:speech-rate';
 export const SPEECH_VOICE_STORAGE_KEY = 'feed-me-maybe:speech-voice';
@@ -1443,16 +1448,6 @@ export function findClickedSpeechBlockIndex(
   return lookupSpeechBlockIndexForElement(blocks, startElement, root);
 }
 
-const MEDIA_SESSION_ACTIONS: readonly MediaSessionAction[] = [
-  'play',
-  'pause',
-  'stop',
-  'seekbackward',
-  'seekforward',
-  'previoustrack',
-  'nexttrack',
-];
-
 function resolveSafeArtworkUrl(
   rawUrl: string | null | undefined,
   baseOrigin?: string | null,
@@ -1508,37 +1503,12 @@ function getBrowserMediaSession(
   return null;
 }
 
-function setMediaSessionActionSafely(
-  session: MediaSession,
-  action: MediaSessionAction,
-  handler: MediaSessionActionHandler | null,
-): void {
-  if (typeof session.setActionHandler !== 'function') return;
-  try {
-    session.setActionHandler(action, handler);
-  } catch {
-    // Ignore actions unsupported by the current user agent.
-  }
-}
-
 export function clearReaderMediaSession(
   mediaSessionOverride?: MediaSession | null,
 ): void {
   const session = getBrowserMediaSession(mediaSessionOverride);
   if (!session) return;
-  for (const action of MEDIA_SESSION_ACTIONS) {
-    setMediaSessionActionSafely(session, action, null);
-  }
-  try {
-    session.playbackState = 'none';
-  } catch {
-    // Ignore read-only implementations.
-  }
-  try {
-    session.metadata = null;
-  } catch {
-    // Ignore read-only implementations.
-  }
+  releaseMediaSession('tts', session);
 }
 
 export function syncReaderMediaSession(
@@ -1552,6 +1522,13 @@ export function syncReaderMediaSession(
 
   if (speechState === 'idle') {
     clearReaderMediaSession(session);
+    return;
+  }
+
+  const claimed = claimMediaSession('tts', session, {
+    force: speechState === 'speaking',
+  });
+  if (!claimed) {
     return;
   }
 

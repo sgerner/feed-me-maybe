@@ -8,6 +8,14 @@ import {
   type EnclosurePlaybackRate,
 } from '#lib/client/enclosure-playback.ts';
 import { parseEnclosureDuration } from '#lib/utils/enclosure.ts';
+import {
+  claimMediaSession,
+  getMediaSessionOwner,
+  notifyPlaybackStarted,
+  registerPlaybackSource,
+  releaseMediaSession,
+  setMediaSessionActionSafely,
+} from '#lib/utils/media-session.ts';
 
 export interface AudioTrack {
   articleId: string;
@@ -25,18 +33,11 @@ export interface AudioPlayerState {
   playbackRate: EnclosurePlaybackRate;
   metadataReady: boolean;
   error: string | null;
+  resumeVersion: number;
 }
 
 const DEFAULT_SKIP_BACK_SECONDS = 15;
 const DEFAULT_SKIP_FORWARD_SECONDS = 30;
-
-const AUDIO_MEDIA_SESSION_ACTIONS: readonly MediaSessionAction[] = [
-  'play',
-  'pause',
-  'seekbackward',
-  'seekforward',
-  'seekto',
-];
 
 const state = $state<AudioPlayerState>({
   track: null,
@@ -46,6 +47,7 @@ const state = $state<AudioPlayerState>({
   playbackRate: 1,
   metadataReady: false,
   error: null,
+  resumeVersion: 0,
 });
 
 let audioEl: HTMLAudioElement | null = null;
@@ -73,23 +75,10 @@ function resolveMediaSession(): MediaSession | null {
   return null;
 }
 
-function setMediaSessionActionSafely(
-  session: MediaSession,
-  action: MediaSessionAction,
-  handler: MediaSessionActionHandler | null,
-): void {
-  if (typeof session.setActionHandler !== 'function') return;
-  try {
-    session.setActionHandler(action, handler);
-  } catch {
-    // Ignore actions unsupported by the current user agent.
-  }
-}
-
 function updateMediaSessionPositionState(): void {
   const session = resolveMediaSession();
   if (!session || typeof session.setPositionState !== 'function') return;
-  if (!state.track) return;
+  if (!state.track || getMediaSessionOwner(session) !== 'audio') return;
   const duration = getEffectiveDuration();
   if (duration === null || !Number.isFinite(duration) || duration <= 0) return;
   const position = Math.min(duration, Math.max(0, state.currentTime));
@@ -107,27 +96,22 @@ function updateMediaSessionPositionState(): void {
 function clearAudioMediaSession(): void {
   const session = resolveMediaSession();
   if (!session) return;
-  for (const action of AUDIO_MEDIA_SESSION_ACTIONS) {
-    setMediaSessionActionSafely(session, action, null);
-  }
-  try {
-    session.playbackState = 'none';
-  } catch {
-    // Ignore read-only implementations.
-  }
-  try {
-    session.metadata = null;
-  } catch {
-    // Ignore read-only implementations.
-  }
+  releaseMediaSession('audio', session);
 }
 
-function syncAudioMediaSession(): void {
+function syncAudioMediaSession(options: { force?: boolean } = {}): void {
   const session = resolveMediaSession();
   if (!session) return;
   const track = state.track;
   if (!track) {
     clearAudioMediaSession();
+    return;
+  }
+
+  const claimed = claimMediaSession('audio', session, {
+    force: options.force ?? state.isPlaying,
+  });
+  if (!claimed) {
     return;
   }
 
@@ -227,6 +211,7 @@ function persistResumePosition(force: boolean): void {
   const duration = getEffectiveDuration();
   if (isNearEnclosureCompletion(current, duration)) {
     clearEnclosureResumePosition(track.articleId, storageOverride);
+    state.resumeVersion += 1;
     lastResumeSavedAt = Date.now();
     return;
   }
@@ -243,7 +228,20 @@ function persistResumePosition(force: boolean): void {
     storageOverride,
     now,
   );
+  state.resumeVersion += 1;
 }
+
+registerPlaybackSource('audio', {
+  pause: () => {
+    if (state.isPlaying) {
+      pauseAudio();
+    }
+  },
+  restoreMediaSession: (session) => {
+    if (!state.track || resolveMediaSession() !== session) return;
+    syncAudioMediaSession();
+  },
+});
 
 export function formatAudioTime(seconds: number | null | undefined): string {
   if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0) {
@@ -262,6 +260,15 @@ export function formatAudioTime(seconds: number | null | undefined): string {
 
 export function getAudioPlayerState(): AudioPlayerState {
   return state;
+}
+
+export function getAudioResumePosition(
+  articleId: string | null | undefined,
+): number | null {
+  // Depend on resumeVersion so reactive Svelte callers update after pause/dismiss/clear.
+  void state.resumeVersion;
+  if (!articleId) return null;
+  return readEnclosureResumePosition(articleId, storageOverride);
 }
 
 export function isAudioTrackActive(
@@ -302,17 +309,19 @@ export async function playAudio(): Promise<void> {
     return;
   }
   if (!audioEl) {
+    notifyPlaybackStarted('audio');
     state.isPlaying = true;
     state.error = null;
-    syncAudioMediaSession();
+    syncAudioMediaSession({ force: true });
     return;
   }
   audioEl.playbackRate = state.playbackRate;
   state.error = null;
+  notifyPlaybackStarted('audio');
   try {
     await audioEl.play();
     state.isPlaying = true;
-    syncAudioMediaSession();
+    syncAudioMediaSession({ force: true });
   } catch (err) {
     const errName = err instanceof Error ? err.name : '';
     state.isPlaying = false;
@@ -498,6 +507,7 @@ export function handleAudioLoadedMetadata(): void {
       const effectiveDuration = getEffectiveDuration();
       if (isNearEnclosureCompletion(savedPosition, effectiveDuration)) {
         clearEnclosureResumePosition(track.articleId, storageOverride);
+        state.resumeVersion += 1;
       } else {
         const clamped =
           effectiveDuration !== null && effectiveDuration > 0
@@ -518,12 +528,13 @@ export function handleAudioLoadedMetadata(): void {
 
 export function handleAudioPlayEvent(): void {
   if (!state.track) return;
+  notifyPlaybackStarted('audio');
   if (audioEl) {
     audioEl.playbackRate = state.playbackRate;
   }
   state.isPlaying = true;
   state.error = null;
-  syncAudioMediaSession();
+  syncAudioMediaSession({ force: true });
 }
 
 export function handleAudioPauseEvent(): void {
@@ -558,6 +569,7 @@ export function handleAudioEndedEvent(): void {
   if (!track) return;
   state.isPlaying = false;
   clearEnclosureResumePosition(track.articleId, storageOverride);
+  state.resumeVersion += 1;
   lastResumeSavedAt = Date.now();
   syncAudioMediaSession();
 }

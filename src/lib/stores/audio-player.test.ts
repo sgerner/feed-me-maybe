@@ -11,6 +11,7 @@ import {
   flushAudioResume,
   formatAudioTime,
   getAudioPlayerState,
+  getAudioResumePosition,
   handleAudioCanPlayEvent,
   handleAudioEndedEvent,
   handleAudioErrorEvent,
@@ -22,6 +23,7 @@ import {
   isAudioTrackActive,
   loadAndPlayAudio,
   pauseAudio,
+  playAudio,
   resetAudioPlayerForTests,
   seekAudioBy,
   seekAudioTo,
@@ -418,5 +420,132 @@ describe('audio-player store', () => {
     expect(() => handleAudioLoadedMetadata()).not.toThrow();
     expect(() => seekAudioBy(30)).not.toThrow();
     expect(() => stopAndDismissAudio()).not.toThrow();
+  });
+
+  it('coordinates Media Session ownership with reader TTS and restores audio controls on TTS stop', async () => {
+    const { clearReaderMediaSession, syncReaderMediaSession } =
+      await import('#lib/utils/reader-tts.ts');
+    const {
+      getMediaSessionOwner,
+      notifyPlaybackStarted,
+      registerPlaybackSource,
+    } = await import('#lib/utils/media-session.ts');
+
+    const ttsPauseSpy = vi.fn();
+    const unregisterTts = registerPlaybackSource('tts', {
+      pause: ttsPauseSpy,
+    });
+
+    try {
+      await loadAndPlayAudio(EPISODE_1);
+      handleAudioLoadedMetadata();
+      handleAudioPlayEvent();
+
+      expect(getMediaSessionOwner(mockMediaSession.session)).toBe('audio');
+      expect(mockMediaSession.session.playbackState).toBe('playing');
+      expect(mockMediaSession.session.metadata?.title).toBe(
+        EPISODE_1.articleTitle,
+      );
+      expect(mockMediaSession.handlers.get('seekto')).toBeTypeOf('function');
+
+      // Idle TTS sync / clear must not wipe active audio Media Session controls.
+      syncReaderMediaSession(
+        { title: 'Another Article', feedTitle: 'Daily News' },
+        'idle',
+        {},
+        mockMediaSession.session,
+      );
+      clearReaderMediaSession(mockMediaSession.session);
+      expect(getMediaSessionOwner(mockMediaSession.session)).toBe('audio');
+      expect(mockMediaSession.session.playbackState).toBe('playing');
+      expect(mockMediaSession.session.metadata?.title).toBe(
+        EPISODE_1.articleTitle,
+      );
+      expect(mockMediaSession.handlers.get('play')).toBeTypeOf('function');
+
+      // Starting TTS pauses root audio and takes over Media Session ownership.
+      notifyPlaybackStarted('tts');
+      expect(getAudioPlayerState().isPlaying).toBe(false);
+      syncReaderMediaSession(
+        { title: 'Another Article', feedTitle: 'Daily News' },
+        'speaking',
+        { onPlay: vi.fn(), onPause: vi.fn(), onStop: vi.fn() },
+        mockMediaSession.session,
+      );
+      expect(getMediaSessionOwner(mockMediaSession.session)).toBe('tts');
+      expect(mockMediaSession.session.playbackState).toBe('playing');
+      expect(mockMediaSession.session.metadata?.title).toBe('Another Article');
+      expect(mockMediaSession.handlers.get('seekto')).toBeNull();
+      expect(mockMediaSession.handlers.get('stop')).toBeTypeOf('function');
+
+      // A delayed native audio pause event must not steal ownership from active TTS.
+      handleAudioPauseEvent();
+      expect(getMediaSessionOwner(mockMediaSession.session)).toBe('tts');
+      expect(mockMediaSession.session.metadata?.title).toBe('Another Article');
+
+      // Starting audio pauses TTS and reclaims ownership; paused TTS sync must not steal it back.
+      ttsPauseSpy.mockClear();
+      await playAudio();
+      expect(ttsPauseSpy).toHaveBeenCalledTimes(1);
+      expect(getMediaSessionOwner(mockMediaSession.session)).toBe('audio');
+      expect(mockMediaSession.session.playbackState).toBe('playing');
+      expect(mockMediaSession.session.metadata?.title).toBe(
+        EPISODE_1.articleTitle,
+      );
+      expect(mockMediaSession.handlers.get('stop')).toBeNull();
+
+      syncReaderMediaSession(
+        { title: 'Another Article', feedTitle: 'Daily News' },
+        'paused',
+        { onPlay: vi.fn(), onPause: vi.fn(), onStop: vi.fn() },
+        mockMediaSession.session,
+      );
+      expect(getMediaSessionOwner(mockMediaSession.session)).toBe('audio');
+      expect(mockMediaSession.session.metadata?.title).toBe(
+        EPISODE_1.articleTitle,
+      );
+
+      // Starting TTS again and then stopping it restores paused audio controls.
+      notifyPlaybackStarted('tts');
+      expect(getAudioPlayerState().isPlaying).toBe(false);
+      syncReaderMediaSession(
+        { title: 'Another Article', feedTitle: 'Daily News' },
+        'speaking',
+        { onPlay: vi.fn(), onPause: vi.fn(), onStop: vi.fn() },
+        mockMediaSession.session,
+      );
+      expect(getMediaSessionOwner(mockMediaSession.session)).toBe('tts');
+
+      clearReaderMediaSession(mockMediaSession.session);
+      expect(getMediaSessionOwner(mockMediaSession.session)).toBe('audio');
+      expect(mockMediaSession.session.playbackState).toBe('paused');
+      expect(mockMediaSession.session.metadata?.title).toBe(
+        EPISODE_1.articleTitle,
+      );
+      expect(mockMediaSession.handlers.get('play')).toBeTypeOf('function');
+      expect(mockMediaSession.handlers.get('seekto')).toBeTypeOf('function');
+
+      // Dismissing audio while TTS owns Media Session does not clear TTS controls.
+      notifyPlaybackStarted('tts');
+      syncReaderMediaSession(
+        { title: 'Another Article', feedTitle: 'Daily News' },
+        'speaking',
+        { onPlay: vi.fn(), onPause: vi.fn(), onStop: vi.fn() },
+        mockMediaSession.session,
+      );
+      mockAudio.setCurrentTime(310);
+      stopAndDismissAudio();
+      expect(getAudioResumePosition(EPISODE_1.articleId)).toBe(310);
+      expect(getMediaSessionOwner(mockMediaSession.session)).toBe('tts');
+      expect(mockMediaSession.session.metadata?.title).toBe('Another Article');
+
+      // Stopping TTS now (with no audio track loaded) clears Media Session completely.
+      clearReaderMediaSession(mockMediaSession.session);
+      expect(getMediaSessionOwner(mockMediaSession.session)).toBeNull();
+      expect(mockMediaSession.session.playbackState).toBe('none');
+      expect(mockMediaSession.session.metadata).toBeNull();
+    } finally {
+      unregisterTts();
+    }
   });
 });

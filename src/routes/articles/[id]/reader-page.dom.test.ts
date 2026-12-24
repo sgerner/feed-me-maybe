@@ -6198,4 +6198,300 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
 
     await mounted.unmountPage();
   });
+
+  it('preserves podcast Media Session across article navigation, pauses mutually with reader TTS, restores audio controls on TTS stop, and keeps saved resume position reactive on dismiss', async () => {
+    const { ENCLOSURE_RESUME_STORAGE_KEY } =
+      await import('#lib/client/enclosure-playback.ts');
+    const audioStore = await import('#lib/stores/audio-player.svelte.ts');
+    const { getMediaSessionOwner } =
+      await import('#lib/utils/media-session.ts');
+
+    const mediaActions = new Map<string, MediaSessionActionHandler | null>();
+    const mediaSession = {
+      metadata: null as MediaMetadata | null,
+      playbackState: 'none' as MediaSessionPlaybackState,
+      setActionHandler: vi.fn(
+        (
+          action: MediaSessionAction,
+          handler: MediaSessionActionHandler | null,
+        ) => {
+          mediaActions.set(action, handler);
+        },
+      ),
+      setPositionState: vi.fn(),
+    } as unknown as MediaSession;
+
+    const prevMediaMetadata = Object.getOwnPropertyDescriptor(
+      globalThis,
+      'MediaMetadata',
+    );
+
+    class FakeMediaMetadata {
+      title: string;
+      artist: string;
+      album: string;
+      artwork: MediaImage[];
+      constructor(init: MediaMetadataInit) {
+        this.title = init.title ?? '';
+        this.artist = init.artist ?? '';
+        this.album = init.album ?? '';
+        this.artwork = [...(init.artwork ?? [])];
+      }
+    }
+
+    audioStore.resetAudioPlayerForTests();
+    localStorage.removeItem(ENCLOSURE_RESUME_STORAGE_KEY);
+
+    const mounted = await mountReaderPage({
+      articleOverrides: {
+        id: 'art-pod-ms-1',
+        title: 'Podcast Episode One',
+        feed_title: 'Systems Podcast',
+        enclosure_url: 'https://cdn.example.com/episodes/ms-1.mp3',
+        enclosure_type: 'audio/mpeg',
+        enclosure_kind: 'audio',
+        enclosure_length: 10 * 1024 * 1024,
+        enclosure_duration_seconds: 1200,
+      },
+      content: '<p>Episode one show notes paragraph.</p>',
+    });
+
+    const prevMediaSessionDesc = Object.getOwnPropertyDescriptor(
+      globalThis.navigator,
+      'mediaSession',
+    );
+    Object.defineProperty(globalThis.navigator, 'mediaSession', {
+      configurable: true,
+      writable: true,
+      value: mediaSession,
+    });
+    Object.defineProperty(globalThis, 'MediaMetadata', {
+      configurable: true,
+      writable: true,
+      value: FakeMediaMetadata,
+    });
+    audioStore.configureAudioPlayerForTests({
+      mediaSession,
+      offline: false,
+    });
+
+    const rootAudioEl = mounted.document.createElement('audio');
+    let currentTime = 0;
+    Object.defineProperty(rootAudioEl, 'duration', {
+      configurable: true,
+      get: () => 1200,
+    });
+    Object.defineProperty(rootAudioEl, 'currentTime', {
+      configurable: true,
+      get: () => currentTime,
+      set: (value: number) => {
+        currentTime = value;
+      },
+    });
+    Object.defineProperty(rootAudioEl, 'play', {
+      configurable: true,
+      value: vi.fn(() => Promise.resolve()),
+    });
+    Object.defineProperty(rootAudioEl, 'pause', {
+      configurable: true,
+      value: vi.fn(),
+    });
+    Object.defineProperty(rootAudioEl, 'load', {
+      configurable: true,
+      value: vi.fn(),
+    });
+    audioStore.attachAudioElement(rootAudioEl);
+
+    try {
+      // 1. Start podcast playback on Article 1 -> audio owns Media Session.
+      const playBtn = mounted.target.querySelector<HTMLButtonElement>(
+        '#reader-enclosure-play-toggle',
+      )!;
+      playBtn.click();
+      await mounted.flushUi();
+      audioStore.handleAudioLoadedMetadata();
+      audioStore.handleAudioPlayEvent();
+      flushSync();
+
+      expect(audioStore.getAudioPlayerState().isPlaying).toBe(true);
+      expect(getMediaSessionOwner(mediaSession)).toBe('audio');
+      expect(mediaSession.playbackState).toBe('playing');
+      expect(mediaSession.metadata?.title).toBe('Podcast Episode One');
+      expect(mediaActions.get('seekto')).toBeTypeOf('function');
+
+      // 2. Navigate to Article 2 while podcast plays -> idle TTS must NOT clear podcast controls.
+      currentTime = 185;
+      audioStore.handleAudioTimeUpdateEvent();
+      mounted.setPageData({
+        article: {
+          id: 'art-prose-ms-2',
+          feed_id: 'feed-2',
+          url: 'https://example.com/articles/art-prose-ms-2',
+          external_url: null,
+          comments_url: null,
+          title: 'Longform Reading Article',
+          author: 'Ada Lovelace',
+          categories: null,
+          summary: 'Summary of reading article',
+          content: '<p>First readable paragraph of the second article.</p>',
+          body_origin: 'rss',
+          image_url: null,
+          enclosure_url: null,
+          enclosure_type: null,
+          enclosure_length: null,
+          enclosure_duration_seconds: null,
+          enclosure_kind: null,
+          published_at: Date.now(),
+          fetched_at: Date.now(),
+          read: false,
+          saved: false,
+          thumbs_up: false,
+          thumbs_down: false,
+          hidden: false,
+          ai_summary: null,
+          ai_tldr: null,
+          ai_score: null,
+          ai_reason: null,
+          ai_status: null,
+          ai_processed_at: null,
+          feed_title: 'Engineering Essay Feed',
+          feed_url: 'https://example.com/feed-2.xml',
+          feed_site_url: 'https://example.com',
+        },
+      });
+      await mounted.flushUi();
+
+      expect(audioStore.getAudioPlayerState().isPlaying).toBe(true);
+      expect(getMediaSessionOwner(mediaSession)).toBe('audio');
+      expect(mediaSession.playbackState).toBe('playing');
+      expect(mediaSession.metadata?.title).toBe('Podcast Episode One');
+      expect(mediaActions.get('play')).toBeTypeOf('function');
+      expect(mediaActions.get('pause')).toBeTypeOf('function');
+
+      // 3. Start TTS on Article 2 -> pauses root audio and switches Media Session to TTS.
+      const listenBtn = mounted.target.querySelector<HTMLButtonElement>(
+        '#reader-more-actions button[aria-label="Listen to article"], button[aria-label="Listen to article"]',
+      )!;
+      expect(listenBtn).not.toBeNull();
+      listenBtn.click();
+      await mounted.flushUi();
+
+      expect(audioStore.getAudioPlayerState().isPlaying).toBe(false);
+      expect(mounted.speechSynthesis.utterances.length).toBeGreaterThan(0);
+      expect(getMediaSessionOwner(mediaSession)).toBe('tts');
+      expect(mediaSession.playbackState).toBe('playing');
+      expect(mediaSession.metadata?.title).toBe('Longform Reading Article');
+      expect(mediaActions.get('seekto')).toBeNull();
+      expect(mediaActions.get('stop')).toBeTypeOf('function');
+
+      // 4. Resume root audio while TTS is active -> pauses TTS and switches Media Session back to audio.
+      await audioStore.playAudio();
+      await mounted.flushUi();
+
+      expect(mounted.speechSynthesis.pause).toHaveBeenCalled();
+      expect(audioStore.getAudioPlayerState().isPlaying).toBe(true);
+      expect(getMediaSessionOwner(mediaSession)).toBe('audio');
+      expect(mediaSession.playbackState).toBe('playing');
+      expect(mediaSession.metadata?.title).toBe('Podcast Episode One');
+      expect(mediaActions.get('stop')).toBeNull();
+
+      // 5. Resume TTS -> pauses audio again; then Stop TTS -> restores podcast Media Session controls.
+      const resumeTtsBtn = mounted.target.querySelector<HTMLButtonElement>(
+        'button[aria-label="Resume reading aloud"]',
+      )!;
+      expect(resumeTtsBtn).not.toBeNull();
+      resumeTtsBtn.click();
+      await mounted.flushUi();
+
+      expect(audioStore.getAudioPlayerState().isPlaying).toBe(false);
+      expect(getMediaSessionOwner(mediaSession)).toBe('tts');
+      expect(mediaSession.metadata?.title).toBe('Longform Reading Article');
+
+      const stopTtsBtn = mounted.target.querySelector<HTMLButtonElement>(
+        'button[aria-label="Stop reading aloud"]',
+      )!;
+      expect(stopTtsBtn).not.toBeNull();
+      stopTtsBtn.click();
+      await mounted.flushUi();
+
+      expect(getMediaSessionOwner(mediaSession)).toBe('audio');
+      expect(mediaSession.playbackState).toBe('paused');
+      expect(mediaSession.metadata?.title).toBe('Podcast Episode One');
+      expect(mediaActions.get('play')).toBeTypeOf('function');
+      expect(mediaActions.get('seekto')).toBeTypeOf('function');
+
+      // Invoking restored Media Session play handler resumes podcast playback.
+      mediaActions.get('play')?.({ action: 'play' });
+      await mounted.flushUi();
+      expect(audioStore.getAudioPlayerState().isPlaying).toBe(true);
+      expect(mediaSession.playbackState).toBe('playing');
+
+      // 6. Navigate back to Article 1 and dismiss audio -> displayed time keeps saved timestamp reactively.
+      mounted.setPageData({
+        article: {
+          id: 'art-pod-ms-1',
+          feed_id: 'feed-1',
+          url: 'https://example.com/articles/art-pod-ms-1',
+          external_url: null,
+          comments_url: null,
+          title: 'Podcast Episode One',
+          author: 'Host',
+          categories: null,
+          summary: 'Episode 1 summary',
+          content: '<p>Episode one show notes paragraph.</p>',
+          body_origin: 'rss',
+          image_url: null,
+          enclosure_url: 'https://cdn.example.com/episodes/ms-1.mp3',
+          enclosure_type: 'audio/mpeg',
+          enclosure_length: 10 * 1024 * 1024,
+          enclosure_duration_seconds: 1200,
+          enclosure_kind: 'audio',
+          published_at: Date.now(),
+          fetched_at: Date.now(),
+          read: false,
+          saved: false,
+          thumbs_up: false,
+          thumbs_down: false,
+          hidden: false,
+          ai_summary: null,
+          ai_tldr: null,
+          ai_score: null,
+          ai_reason: null,
+          ai_status: null,
+          ai_processed_at: null,
+          feed_title: 'Systems Podcast',
+          feed_url: 'https://example.com/feed-1.xml',
+          feed_site_url: 'https://example.com',
+        },
+      });
+      await mounted.flushUi();
+
+      currentTime = 185;
+      audioStore.stopAndDismissAudio();
+      await mounted.flushUi();
+
+      const timeDisplay = mounted.target.querySelector(
+        '#reader-enclosure-player',
+      )?.textContent;
+      expect(timeDisplay).toContain('3:05');
+    } finally {
+      audioStore.resetAudioPlayerForTests();
+      await mounted.unmountPage();
+      localStorage.removeItem(ENCLOSURE_RESUME_STORAGE_KEY);
+      if (prevMediaSessionDesc) {
+        Object.defineProperty(
+          globalThis.navigator,
+          'mediaSession',
+          prevMediaSessionDesc,
+        );
+      } else {
+        Reflect.deleteProperty(globalThis.navigator, 'mediaSession');
+      }
+      if (prevMediaMetadata) {
+        Object.defineProperty(globalThis, 'MediaMetadata', prevMediaMetadata);
+      } else {
+        Reflect.deleteProperty(globalThis, 'MediaMetadata');
+      }
+    }
+  });
 });

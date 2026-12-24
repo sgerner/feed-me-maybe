@@ -53,6 +53,7 @@
   import {
     formatAudioTime,
     getAudioPlayerState,
+    getAudioResumePosition,
     isAudioTrackActive,
     loadAndPlayAudio,
     pauseAudio,
@@ -61,6 +62,10 @@
     setAudioPlaybackRate,
     toggleAudioPlayPause,
   } from '#lib/stores/audio-player.svelte.ts';
+  import {
+    notifyPlaybackStarted,
+    registerPlaybackSource,
+  } from '#lib/utils/media-session.ts';
   import {
     cancelSpeechSynthesisSafely,
     clampSpeechRate,
@@ -1067,7 +1072,7 @@
   );
   const savedAudioResumePosition = $derived(
     isAudioEnclosure && article.id
-      ? (readEnclosureResumePosition(article.id) ?? 0)
+      ? (getAudioResumePosition(article.id) ?? 0)
       : 0,
   );
   const displayedAudioTime = $derived(
@@ -4070,6 +4075,7 @@
     if (restartingFromCompletion && !blocks[initialIndex]?.element && main) {
       scrollElementTo(main, 0, getReaderScrollBehavior());
     }
+    notifyPlaybackStarted('tts');
     speakBlockAt(initialIndex, { forceScroll: restartingFromCompletion });
 
     if (startFocusGuard.hadFocus && speechState !== 'idle') {
@@ -4127,6 +4133,7 @@
       return;
     }
 
+    notifyPlaybackStarted('tts');
     const synth = window.speechSynthesis;
     if (!synth.paused && !synth.speaking && !synth.pending) {
       speakBlockAt(currentSpeechBlockIndex);
@@ -4235,6 +4242,7 @@
     speechCompletedScrollTop = null;
     lastSpeechContentSignature = currentSpeechSignature();
     speechBlocks = blocks;
+    notifyPlaybackStarted('tts');
     speakBlockAt(0, { forceScroll: true });
   }
 
@@ -4306,6 +4314,17 @@
       cancelSpeechSynthesisSafely();
     }
   }
+
+  $effect(() => {
+    if (typeof window === 'undefined') return;
+    return registerPlaybackSource('tts', {
+      pause: () => {
+        if (speechState === 'speaking') {
+          pauseSpeech();
+        }
+      },
+    });
+  });
 
   $effect(() => {
     if (typeof window === 'undefined') return;
