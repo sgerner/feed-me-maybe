@@ -271,4 +271,54 @@ describe('/settings/memory optimistic mixed-polarity parity', () => {
       void unmount(mounted);
     }
   });
+
+  it('shows server totals for truncated lists and searches the whole archive', async () => {
+    const db = getDb();
+    const now = Date.now();
+    const active = db.prepare(
+      `INSERT INTO user_preference_memory
+        (id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, created_at)
+       VALUES (?, ?, 'topic', 'positive', ?, ?, 1, ?, ?)`,
+    );
+    const archived = db.prepare(
+      `INSERT INTO user_preference_memory_archive
+        (original_id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced,
+         created_at, archive_reason, archived_at)
+       VALUES (?, ?, 'topic', 'positive', 0.5, 0.5, 1, ?, ?, 'user_deleted', ?)`,
+    );
+    for (let i = 0; i < 60; i += 1) {
+      const strength = (i + 1) / 100;
+      active.run(`p${i}`, `active${i}`, strength, strength, now, now);
+      archived.run(`a${i}`, `gone${i}`, now, now, now + i);
+    }
+    const loadAt = async (search: string) =>
+      (await load({
+        locals: { sessionId: 'test-session' },
+        url: new URL(`http://localhost/settings/memory${search}`),
+      } as never)) as PageData;
+
+    mounted = mount(MemoryPage, {
+      target: domEnv.container,
+      props: { data: await loadAt('') },
+    });
+    flushSync();
+
+    const text = normalizedText(domEnv.container);
+    expect(text).toContain('All (60)');
+    expect(text).toContain('Showing 50 of 60 topics, authors, and signals');
+    expect(text).toContain('Archived Preferences (60)');
+    expect(text).toContain('newest 50 of 60');
+    // The strongest are sent; the weakest only when linked to directly.
+    expect(domEnv.document.getElementById('delete-pref-p59')).not.toBeNull();
+    expect(domEnv.document.getElementById('delete-pref-p0')).toBeNull();
+    const pinned = await loadAt('?pref=p0');
+    expect(pinned.preferences?.map((item) => item.id)).toContain('p0');
+    expect(pinned.preferences).toHaveLength(51);
+
+    // The oldest archived entry is beyond the loaded page but still searchable.
+    const found = await loadAt('?archived=GONE0');
+    expect(found.archivedMatches).toBe(1);
+    expect(found.archivedTotal).toBe(60);
+    expect(found.archivedPreferences?.map((item) => item.id)).toEqual(['a0']);
+  });
 });
