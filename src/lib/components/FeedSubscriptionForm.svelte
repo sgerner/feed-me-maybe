@@ -442,6 +442,7 @@
   function formatBadgeLabel(format: FeedPreviewFormat | undefined): string {
     if (format === 'atom') return 'Atom';
     if (format === 'json') return 'JSON';
+    if (format === 'hfeed') return 'h-feed';
     if (format === 'reddit') return 'Reddit';
     if (format === 'web_scrape') return 'Web scrape';
     return 'RSS';
