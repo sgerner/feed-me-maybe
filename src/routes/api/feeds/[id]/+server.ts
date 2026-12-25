@@ -90,7 +90,8 @@ function readFeedWithCounts(feedId: string) {
   const row = db
     .prepare(
       `SELECT f.*,
-              (SELECT COUNT(*) FROM articles a WHERE a.feed_id = f.id AND COALESCE(a.saved, 0) = 1) AS saved_count
+              (SELECT COUNT(*) FROM articles INDEXED BY idx_articles_saved_order
+               WHERE saved = 1 AND feed_id = f.id) AS saved_count
        FROM feeds f WHERE f.id = ?`,
     )
     .get(feedId) as Record<string, unknown> | undefined;
