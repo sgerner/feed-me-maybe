@@ -61,7 +61,7 @@ type PreferenceUpsertResult = {
 
 const TITLE_PHRASE_LIMIT = 8;
 const MAX_AUTHOR_LENGTH = 512;
-const DECAY_HALF_LIFE_DAYS = 45;
+export const DECAY_HALF_LIFE_DAYS = 45;
 const SIGNAL_WEIGHTS: Record<string, number> = {
   official_announcement: 1.25,
   primary_source: 1.25,
@@ -345,7 +345,14 @@ function detectContentType(
   return 'news';
 }
 
-function extractFeatures(ctx: ArticleContext): Feature[] {
+/**
+ * Pass `wantedKeys` when only matching `type|label` keys against that set: content-type detection
+ * scans the article body, so it is skipped when no wanted key could come from it.
+ */
+function extractFeatures(
+  ctx: ArticleContext,
+  wantedKeys?: ReadonlySet<string>,
+): Feature[] {
   const features: Feature[] = [];
   const title = ctx.title || '';
   const summary = ctx.summary || '';
@@ -407,9 +414,16 @@ function extractFeatures(ctx: ArticleContext): Feature[] {
     });
   }
 
-  const contentType =
-    normalizeToken(ctx.ai_content_type || '') ||
-    detectContentType(title, summary, content);
+  const needsContentType =
+    !wantedKeys ||
+    [...wantedKeys].some(
+      (key) =>
+        key.startsWith('content_type|') || key.startsWith('negative_filter|'),
+    );
+  const contentType = needsContentType
+    ? normalizeToken(ctx.ai_content_type || '') ||
+      detectContentType(title, summary, content)
+    : '';
   if (contentType && contentType !== 'news' && contentType !== 'other') {
     features.push({
       type: 'content_type',
@@ -2515,11 +2529,8 @@ export function reconcileAutoHiddenArticlesWithDetails(options?: {
     typeof maxAgeMs === 'number' && Number.isFinite(maxAgeMs) && maxAgeMs > 0
       ? now - maxAgeMs
       : null;
-  const recencyClause =
-    recencyCutoff !== null
-      ? 'AND COALESCE(a.fetched_at, a.published_at, a.created_at, ?) >= ?'
-      : '';
-  const recencyParams = recencyCutoff !== null ? [now, recencyCutoff] : [];
+  const recencyClause = recencyCutoff !== null ? 'AND a.fetched_at >= ?' : '';
+  const recencyParams = recencyCutoff !== null ? [recencyCutoff] : [];
 
   const candidates = (
     scopedFeedIds
@@ -2569,7 +2580,7 @@ export function reconcileAutoHiddenArticlesWithDetails(options?: {
   let activeCandidates = nonExcluded;
   if (filterFeatures) {
     activeCandidates = nonExcluded.filter((row) =>
-      extractFeatures(row).some((feature) =>
+      extractFeatures(row, filterFeatures).some((feature) =>
         filterFeatures.has(`${feature.type}|${feature.label}`),
       ),
     );

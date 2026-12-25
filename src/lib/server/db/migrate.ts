@@ -2917,6 +2917,15 @@ export function initializeDatabase(): void {
     'CREATE INDEX IF NOT EXISTS idx_pref_last_reinforced ON user_preference_memory(last_reinforced)',
   ).run();
 
+  // Auto-hide reconciliation runs inside article mutations and only reads recently fetched hidden
+  // rows, and ranking jobs repeatedly ask for the newest archived preference.
+  db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_articles_hidden_recency ON articles (fetched_at) WHERE hidden = 1',
+  ).run();
+  db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_pref_archive_archived_at ON user_preference_memory_archive(archived_at)',
+  ).run();
+
   const row = db
     .prepare("SELECT value FROM app_settings WHERE key = 'setup_complete'")
     .get() as { value: string } | undefined;

@@ -18,6 +18,7 @@ import { parseJsonTextArray, stripHtml } from '#lib/server/normalization.ts';
 import { refreshCombinedScore } from '#lib/server/scoring.ts';
 import { withScoreMutationContext } from '#lib/server/score-history.ts';
 import {
+  DECAY_HALF_LIFE_DAYS,
   resolveNetPreferences,
   type PreferenceMemoryInputRow,
 } from '#lib/server/preferences.ts';
@@ -48,7 +49,10 @@ function getJevEndpoint(): string {
   );
 }
 const SUBQ_MODEL = 'subq-snap-preview';
-const READER_PROFILE_CACHE_TTL_MS = 60_000;
+// Feedback and preference changes invalidate by signature. Expiry only picks up 45-day decay drift
+// and source renames, so a short lifetime just repeats a costly rebuild.
+const READER_PROFILE_CACHE_TTL_MS = 60 * 60 * 1000;
+const MIN_PROFILE_STRENGTH = 0.08;
 
 type ReaderProfileCacheEntry = {
   db: ReturnType<typeof getDb>;
@@ -271,16 +275,40 @@ function getReaderProfile(): Record<string, unknown> {
     return readerProfileCache.profile;
   }
 
+  // A net strength never exceeds the decayed strengths summed over its (type, label), so only load
+  // rows for features that can reach the cutoff, skipping tens of thousands of faded ones.
+  // compactText cuts labels at 120 characters, which can merge several stored labels into one
+  // feature, so long labels are always loaded. Labels are normalized when written, so markup or
+  // spacing variants are not expected.
   const rows = db
     .prepare(
       `
-        SELECT type, label, polarity, strength, raw_mass, evidence_count, last_reinforced
-        FROM user_preference_memory
-        WHERE evidence_count > 0
-        ORDER BY last_reinforced DESC
+        WITH strong AS MATERIALIZED (
+          SELECT type, label
+          FROM user_preference_memory
+          WHERE evidence_count > 0
+          GROUP BY type, label
+          HAVING SUM(
+            MIN(1.0, MAX(0.0, strength))
+              * pow(0.5, MAX(0, ? - last_reinforced) / ?)
+          ) >= ?
+            OR length(label) >= 100
+        )
+        SELECT m.type, m.label, m.polarity, m.strength, m.raw_mass, m.evidence_count,
+               m.last_reinforced
+        FROM strong
+        CROSS JOIN user_preference_memory m ON m.type = strong.type AND m.label = strong.label
+        WHERE m.evidence_count > 0
+        -- rowid keeps equally strong features in a stable order, newest row first.
+        ORDER BY m.last_reinforced DESC, m.rowid DESC
       `,
     )
-    .all() as PreferenceMemoryInputRow[];
+    .all(
+      now,
+      DECAY_HALF_LIFE_DAYS * 24 * 60 * 60 * 1000,
+      // Slightly below the cutoff so floating point rounding cannot drop a borderline feature.
+      MIN_PROFILE_STRENGTH - 0.001,
+    ) as PreferenceMemoryInputRow[];
 
   const preferences = resolveNetPreferences(rows, {
     now,
@@ -290,7 +318,7 @@ function getReaderProfile(): Record<string, unknown> {
       const label = compactText(row.label, 120);
       return type && label ? { type, label } : null;
     },
-  }).filter((item) => item.strength >= 0.08);
+  }).filter((item) => item.strength >= MIN_PROFILE_STRENGTH);
 
   const formatPreference = (item: (typeof preferences)[number]) => ({
     type: item.type,

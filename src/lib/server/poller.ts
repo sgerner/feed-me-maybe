@@ -104,18 +104,18 @@ export function scheduleNextPoll(delayMs?: number): void {
   const now = Date.now();
   const effectiveDelay =
     delayMs ?? (wakeRequested ? INITIAL_POLL_DELAY_MS : undefined);
-  const intervalMins = getGlobalPollIntervalMins();
-  const queuedJobAt = getNextQueuedJobAt(now);
-  const nextJobDelay =
-    queuedJobAt == null
-      ? null
-      : Math.max(INITIAL_POLL_DELAY_MS, queuedJobAt - now);
-  const nextDelay =
-    effectiveDelay ??
-    Math.min(
+  // An explicit delay (wake-ups from mutations) must not pay for the next-job query it would ignore.
+  let nextDelay = effectiveDelay;
+  if (nextDelay === undefined) {
+    const intervalMins = getGlobalPollIntervalMins();
+    const queuedJobAt = getNextQueuedJobAt(now);
+    nextDelay = Math.min(
       intervalMins * 60 * 1000,
-      nextJobDelay ?? Number.POSITIVE_INFINITY,
+      queuedJobAt == null
+        ? Number.POSITIVE_INFINITY
+        : Math.max(INITIAL_POLL_DELAY_MS, queuedJobAt - now),
     );
+  }
   const desiredDueAt = now + nextDelay;
 
   if (pollTimer && pollTimerDueAt !== null && pollTimerDueAt <= desiredDueAt) {

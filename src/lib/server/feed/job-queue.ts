@@ -107,6 +107,9 @@ export const MAX_CONCURRENT_ARTICLE_CRAWLS = 3;
 const DEFAULT_ARTICLE_CRAWL_QUEUE_CAPACITY = 8;
 const DEFAULT_ARTICLE_CRAWL_BACKFILL_BATCH_SIZE = 8;
 const ARTICLE_CRAWL_BATCH_STAGGER_MS = 2_000;
+// An empty provider balance (HTTP 402) only clears when someone tops it up, so background probes wait
+// this long instead of a minute. Saving AI settings still clears the cooldown immediately.
+export const AI_BILLING_COOLDOWN_MS = 60 * 60 * 1000;
 export const ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS = 5 * 60 * 1000;
 export const MAX_MANUAL_CRAWL_RETRY_BATCH = 25;
 export const MAX_MANUAL_JEV_RETRY_BATCH = 25;
@@ -11349,9 +11352,13 @@ function failOrRetryJob(
         providerRejection &&
         [400, 401, 402, 403, 404, 429].includes(providerRejection.status)
       ) {
+        const minimumCooldown =
+          job.type === AI_PROCESS_JOB_TYPE && providerRejection.status === 402
+            ? AI_BILLING_COOLDOWN_MS
+            : 60_000;
         setProviderCooldown(
           job.type,
-          Math.max(failedAt + 60_000, providerRejection.retryAt ?? 0),
+          Math.max(failedAt + minimumCooldown, providerRejection.retryAt ?? 0),
           failedAt,
         );
       }

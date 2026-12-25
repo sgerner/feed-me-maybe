@@ -2889,6 +2889,7 @@ describe('feed job queue', () => {
 
   it('fails HTTP 200 401/402/403, message.refusal, content_filter, and unclosed <think> truncations on attempt 1 while keeping non-cooldown lane open for refusals', async () => {
     const {
+      AI_BILLING_COOLDOWN_MS,
       enqueueAiProcess,
       getJob,
       getProviderCooldown,
@@ -3090,6 +3091,10 @@ describe('feed job queue', () => {
           status: 'failed',
           attempts: 1,
         });
+        // An empty balance backs off for an hour; other rejections probe again after a minute.
+        expect(
+          getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now + 20) - (now + 20),
+        ).toBe(status === 402 ? AI_BILLING_COOLDOWN_MS : 60_000);
         expect(getJob(job.id)?.errorMessage).not.toContain('perm-secret-key');
         expect(getJob(job.id)?.errorMessage).toContain('[REDACTED]');
       }
