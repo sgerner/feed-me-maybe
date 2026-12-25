@@ -51,6 +51,11 @@ const MAX_SUMMARY_CHARS = 3000;
 const MAX_BODY_CHARS = 30_000;
 const MAX_TARGETED_IDS = 50;
 const MAX_TARGETED_BODY_CHARS = 512 * 1024;
+const TIME_DECAYED_KEYS = new Set([
+  'offline_base_rank_score',
+  'offline_rank_score',
+  'contribution',
+]);
 function buildOfflineUnreadVisibleWhere(referenceTimeMs: number): string {
   const safeNow = Math.trunc(referenceTimeMs);
   return `
@@ -672,9 +677,17 @@ export const GET: RequestHandler = async ({ locals, request, url }) => {
     stateHistoryAnchor: stateSnapshot.historyAnchor,
   };
   // The capture timestamp and the client's anchor check are request metadata.
-  // Hash the returned rows, including both scores, without repeating any query.
+  // Rank scores and attribution contributions decay continuously, so hashing
+  // them would change the tag between requests on an unchanged database. Rank
+  // order, stored scores and every other field are hashed; the day bucket
+  // bounds how old the cached decayed values can get.
   const etag = `W/"${createHash('sha256')
-    .update(JSON.stringify(snapshot))
+    .update(String(Math.floor(referenceTimeMs / 86_400_000)))
+    .update(
+      JSON.stringify(snapshot, (key, value: unknown) =>
+        TIME_DECAYED_KEYS.has(key) ? undefined : value,
+      ),
+    )
     .digest('hex')}"`;
   const headers = { ...NO_STORE_HEADERS, ETag: etag };
   const candidates = request?.headers.get('if-none-match')?.split(',') ?? [];
