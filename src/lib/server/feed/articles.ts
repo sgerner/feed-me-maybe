@@ -490,6 +490,10 @@ export function getFeedArticles(
     filterParams.push(explicitSnapshotAt);
   }
 
+  // Valid wherever filterWhere's `a.hidden = 0` applies. Without statistics SQLite
+  // otherwise walks every row of the feed through a non-partial feed_id index.
+  const visibleIndex = 'INDEXED BY idx_articles_feed_visible_order';
+
   const countResult = db
     .prepare(
       `SELECT COUNT(*) as count FROM articles a WHERE ${filterWhere.join(' AND ')}`,
@@ -533,7 +537,7 @@ export function getFeedArticles(
           SELECT a.id,
                  ${tsExpr} AS effective_ts,
                  0.0 AS effective_score
-          FROM articles a
+          FROM articles a ${visibleIndex}
           WHERE ${chronoWhere.join(' AND ')}
           ORDER BY ${chronologicalOrderByClause(sort, 'a')}
           LIMIT ? OFFSET ?
@@ -654,7 +658,7 @@ export function getFeedArticles(
                  a.thumbs_down,
                  ${effectiveTimestampExpression('a')} AS effective_ts,
                  ${scoreExpr} AS effective_score
-          FROM articles a
+          FROM articles a ${useSnapshotRetention ? '' : visibleIndex}
           WHERE ${rankedPreWhere.join(' AND ')}
         ),
         page AS (
