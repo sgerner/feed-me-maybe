@@ -2521,6 +2521,29 @@ const migrations: Migration[] = [
       );
     },
   },
+  {
+    version: 249,
+    name: 'opml_subscriptions',
+    apply: (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS opml_subscriptions (
+          id TEXT PRIMARY KEY,
+          url TEXT NOT NULL UNIQUE,
+          title TEXT DEFAULT '',
+          category TEXT DEFAULT '',
+          last_synced_at INTEGER,
+          etag TEXT,
+          last_modified TEXT,
+          last_error TEXT DEFAULT '',
+          enabled INTEGER NOT NULL DEFAULT 1,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_opml_subscriptions_enabled_synced
+          ON opml_subscriptions(enabled, last_synced_at);
+      `);
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {

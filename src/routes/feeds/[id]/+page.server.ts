@@ -19,6 +19,7 @@ import { coerceText, stripHtml } from '#lib/server/normalization.ts';
 import { hasConfiguredProxy } from '#lib/server/proxy.ts';
 import { getFeedArticles } from '#lib/server/feed/articles.ts';
 import { redactUrlCredentials } from '#lib/server/opml.ts';
+import { getOpmlSubscriptionByUrl } from '#lib/server/opml-subscriptions.ts';
 import { parseArticleSort } from '#lib/server/ranking.ts';
 import { excludeSavedPagesFeedSql } from '#lib/server/saved-pages.ts';
 import {
@@ -85,6 +86,9 @@ export const load: PageServerLoad = async ({ locals, params, url }) => {
   const plainDescription = stripHtml(coerceText(rawFeed.description)).trim();
   const safeSiteUrl = sanitizeExternalHttpUrl(rawFeed.site_url);
   const safeBlogrollUrl = sanitizeExternalHttpUrl(rawFeed.blogroll_url);
+  const blogrollSubscription = safeBlogrollUrl
+    ? getOpmlSubscriptionByUrl(safeBlogrollUrl)
+    : null;
   const safeLastError =
     typeof rawFeed.last_error === 'string' && rawFeed.last_error
       ? redactSecrets(rawFeed.last_error, [
@@ -168,6 +172,7 @@ export const load: PageServerLoad = async ({ locals, params, url }) => {
 
   return {
     feed,
+    blogrollSubscription,
     feedHealth,
     fetchLogs: getRecentFeedFetchLogs(feedId, 15),
     articles: articlePage.articles,

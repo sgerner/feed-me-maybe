@@ -7904,4 +7904,382 @@ describe('previewOpml and selective importOpml', () => {
       }
     });
   });
+
+  describe('follow-only remote OPML blogroll subscriptions', () => {
+    it('sends If-None-Match and If-Modified-Since headers and handles HTTP 304 without re-parsing XML', async () => {
+      const networkMod = await import('#lib/server/network.ts');
+      const { fetchRemoteOpmlWithSource } = await import('./opml');
+
+      const fetchSafeSpy = vi
+        .spyOn(networkMod, 'fetchSafe')
+        .mockResolvedValueOnce({
+          response: new Response(null, {
+            status: 304,
+            headers: {
+              ETag: '"blogroll-v2"',
+              'Last-Modified': 'Wed, 21 Oct 2025 07:28:00 GMT',
+            },
+          }),
+          finalUrl: 'https://curator.example/blogroll.opml',
+          permanentRedirect: false,
+        });
+
+      try {
+        const result = await fetchRemoteOpmlWithSource(
+          'https://curator.example/blogroll.opml',
+          {
+            etag: '"blogroll-v1"',
+            lastModified: 'Tue, 20 Oct 2025 07:28:00 GMT',
+          },
+        );
+
+        expect(fetchSafeSpy).toHaveBeenCalledWith(
+          'https://curator.example/blogroll.opml',
+          expect.objectContaining({
+            headers: expect.objectContaining({
+              'If-None-Match': '"blogroll-v1"',
+              'If-Modified-Since': 'Tue, 20 Oct 2025 07:28:00 GMT',
+            }),
+          }),
+          expect.objectContaining({
+            maxBytes: networkMod.MAX_FEED_RESPONSE_BYTES,
+            maxRedirects: networkMod.DEFAULT_MAX_REDIRECTS,
+          }),
+        );
+        expect(result.notModified).toBe(true);
+        expect(result.xml).toBe('');
+        expect(result.etag).toBe('"blogroll-v2"');
+        expect(result.lastModified).toBe('Wed, 21 Oct 2025 07:28:00 GMT');
+      } finally {
+        fetchSafeSpy.mockRestore();
+      }
+    });
+
+    it('follows a remote OPML list, adds only missing feeds without overwriting existing feeds, handles 304 re-sync, caps additions, and preserves feeds on unfollow', async () => {
+      const db = getDb();
+      const networkMod = await import('#lib/server/network.ts');
+      const pollerMod = await import('#lib/server/poller.ts');
+      const {
+        createOpmlSubscription,
+        deleteOpmlSubscription,
+        listOpmlSubscriptions,
+        syncOpmlSubscription,
+        updateOpmlSubscription,
+      } = await import('./opml-subscriptions');
+
+      const existingUrl = 'https://existing-follow.example/rss.xml';
+      const newUrl1 = 'https://new-follow-1.example/rss.xml';
+      const newUrl2 = 'https://new-follow-2.example/rss.xml';
+      const newUrl3 = 'https://new-follow-3.example/rss.xml';
+      const opmlUrl = 'https://user:supersecret@curator.example/blogroll.opml';
+      const redactedOpmlUrl = 'https://curator.example/blogroll.opml';
+      const now = 1_760_000_000_000;
+
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, custom_title, category, enabled, created_at, updated_at)
+         VALUES ('existing-follow-feed', ?, 'My Custom Feed Title', 1, 'Favorites', 0, ?, ?)`,
+      ).run(existingUrl, now - 10_000, now - 10_000);
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, fetched_at, created_at, updated_at)
+         VALUES ('existing-follow-article', 'existing-follow-feed', 'https://existing-follow.example/post-1', 'Keep Me', ?, ?, ?)`,
+      ).run(now - 5_000, now - 5_000, now - 5_000);
+
+      const wakePollerSpy = vi
+        .spyOn(pollerMod, 'wakePoller')
+        .mockImplementation(() => {});
+
+      const initialXml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <head><title>Curated Engineering Blogroll</title></head>
+  <body>
+    <outline text="Overwritten Name Attempt" type="rss" xmlUrl="${existingUrl}" fmmEnabled="true" />
+    <outline text="New Feed One" type="rss" xmlUrl="${newUrl1}" />
+    <outline text="New Feed Two" type="rss" xmlUrl="${newUrl2}" />
+    <outline text="New Feed Three" type="rss" xmlUrl="${newUrl3}" />
+  </body>
+</opml>`;
+
+      const fetchSafeSpy = vi
+        .spyOn(networkMod, 'fetchSafe')
+        .mockResolvedValueOnce({
+          response: new Response(initialXml, {
+            status: 200,
+            headers: {
+              'Content-Type': 'text/x-opml',
+              ETag: '"etag-1"',
+              'Last-Modified': 'Wed, 21 Oct 2025 07:28:00 GMT',
+            },
+          }),
+          finalUrl: redactedOpmlUrl,
+          permanentRedirect: false,
+        })
+        .mockResolvedValueOnce({
+          response: new Response(null, {
+            status: 304,
+            headers: {
+              ETag: '"etag-1"',
+              'Last-Modified': 'Wed, 21 Oct 2025 07:28:00 GMT',
+            },
+          }),
+          finalUrl: redactedOpmlUrl,
+          permanentRedirect: false,
+        })
+        .mockResolvedValueOnce({
+          response: new Response('Server Error', { status: 503 }),
+          finalUrl: redactedOpmlUrl,
+          permanentRedirect: false,
+        });
+
+      try {
+        // 1. Follow with cap of 2 new feeds: stores redacted URL, adds at most 2, warns about overflow, wakes poller
+        const created = await createOpmlSubscription({
+          url: opmlUrl,
+          syncNow: true,
+          maxAdditions: 2,
+          now,
+        });
+        expect(created.created).toBe(true);
+        expect(created.subscription.url).toBe(redactedOpmlUrl);
+        expect(created.subscription.title).toBe('Curated Engineering Blogroll');
+        expect(created.subscription.etag).toBe('"etag-1"');
+        expect(created.subscription.last_modified).toBe(
+          'Wed, 21 Oct 2025 07:28:00 GMT',
+        );
+        expect(created.subscription.last_synced_at).toBe(now);
+        expect(created.sync).toMatchObject({
+          status: 'synced',
+          added: 2,
+          unchanged: 1,
+          skippedOverflow: 1,
+          errors: [],
+        });
+        expect(created.sync?.warnings.join(' ')).toContain('Skipped 1');
+        expect(wakePollerSpy).toHaveBeenCalled();
+
+        // Existing feed was NOT overwritten or re-enabled
+        const existingRow = db
+          .prepare('SELECT title, category, enabled FROM feeds WHERE id = ?')
+          .get('existing-follow-feed') as {
+          title: string;
+          category: string;
+          enabled: number;
+        };
+        expect(existingRow).toEqual({
+          title: 'My Custom Feed Title',
+          category: 'Favorites',
+          enabled: 0,
+        });
+
+        // 2. Re-syncing unchanged list sends conditional headers, handles 304, and updates last_synced_at
+        const resyncNow = now + 60_000;
+        const notModResult = await syncOpmlSubscription(
+          created.subscription.id,
+          { now: resyncNow },
+        );
+        expect(notModResult.status).toBe('not_modified');
+        expect(notModResult.added).toBe(0);
+        expect(notModResult.subscription.last_synced_at).toBe(resyncNow);
+        expect(notModResult.subscription.last_error).toBe('');
+
+        // 3. HTTP error records sanitized last_error and preserves all existing feeds
+        const errNow = now + 120_000;
+        const errResult = await syncOpmlSubscription(created.subscription.id, {
+          now: errNow,
+        });
+        expect(errResult.status).toBe('error');
+        expect(errResult.subscription.last_error).toContain('HTTP 503');
+        expect(errResult.subscription.last_error).not.toContain('supersecret');
+
+        // 4. Toggle enabled off
+        const paused = updateOpmlSubscription(created.subscription.id, {
+          enabled: false,
+        });
+        expect(paused?.enabled).toBe(false);
+        expect(listOpmlSubscriptions().length).toBeGreaterThanOrEqual(1);
+
+        // 5. Unfollowing deletes only opml_subscriptions row; feeds & articles stay intact
+        expect(deleteOpmlSubscription(created.subscription.id)).toBe(true);
+        expect(
+          db
+            .prepare('SELECT id FROM opml_subscriptions WHERE id = ?')
+            .get(created.subscription.id),
+        ).toBeUndefined();
+        expect(
+          db
+            .prepare('SELECT id FROM feeds WHERE id = ?')
+            .get('existing-follow-feed'),
+        ).toBeDefined();
+        expect(
+          db
+            .prepare('SELECT id FROM articles WHERE id = ?')
+            .get('existing-follow-article'),
+        ).toBeDefined();
+        expect(
+          db.prepare('SELECT id FROM feeds WHERE url = ?').get(newUrl1),
+        ).toBeDefined();
+      } finally {
+        fetchSafeSpy.mockRestore();
+        wakePollerSpy.mockRestore();
+        db.prepare('DELETE FROM opml_subscriptions WHERE url = ?').run(
+          redactedOpmlUrl,
+        );
+        db.prepare('DELETE FROM feeds WHERE url IN (?, ?, ?, ?)').run(
+          existingUrl,
+          newUrl1,
+          newUrl2,
+          newUrl3,
+        );
+      }
+    });
+
+    it('rejects private/loopback URLs via SSRF protection when following a remote OPML list', async () => {
+      const { createOpmlSubscription } = await import('./opml-subscriptions');
+
+      await expect(
+        createOpmlSubscription({
+          url: 'http://127.0.0.1/internal-blogroll.opml',
+          syncNow: false,
+        }),
+      ).rejects.toThrow(/private|public|not allowed|loopback/i);
+    });
+
+    it('enforces auth and supports list, create, toggle, manual sync, and delete on /api/opml/subscriptions routes', async () => {
+      const db = getDb();
+      const networkMod = await import('#lib/server/network.ts');
+      const rootRoute =
+        await import('../../routes/api/opml/subscriptions/+server');
+      const itemRoute =
+        await import('../../routes/api/opml/subscriptions/[id]/+server');
+      const syncRoute =
+        await import('../../routes/api/opml/subscriptions/[id]/sync/+server');
+
+      // 1. Unauthenticated requests return 401
+      const unauthGet = await rootRoute.GET({
+        locals: { sessionId: null },
+      } as unknown as Parameters<typeof rootRoute.GET>[0]);
+      expect(unauthGet.status).toBe(401);
+
+      const unauthPost = await rootRoute.POST({
+        locals: { sessionId: null },
+        request: new Request('http://localhost/api/opml/subscriptions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: 'https://api-sub.example/list.opml' }),
+        }),
+      } as unknown as Parameters<typeof rootRoute.POST>[0]);
+      expect(unauthPost.status).toBe(401);
+
+      const subUrl = 'https://api-sub.example/list.opml';
+      const feedUrl = 'https://api-sub-feed.example/rss.xml';
+      const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0"><head><title>API List</title></head><body>
+  <outline text="API Feed" type="rss" xmlUrl="${feedUrl}" />
+</body></opml>`;
+
+      const fetchSafeSpy = vi
+        .spyOn(networkMod, 'fetchSafe')
+        .mockResolvedValueOnce({
+          response: new Response(xml, {
+            status: 200,
+            headers: {
+              'Content-Type': 'text/x-opml',
+              ETag: '"api-etag-1"',
+            },
+          }),
+          finalUrl: subUrl,
+          permanentRedirect: false,
+        })
+        .mockResolvedValueOnce({
+          response: new Response(null, {
+            status: 304,
+            headers: { ETag: '"api-etag-1"' },
+          }),
+          finalUrl: subUrl,
+          permanentRedirect: false,
+        });
+
+      try {
+        // 2. Create subscription via POST
+        const createRes = await rootRoute.POST({
+          locals: { sessionId: 'sess-opml-sub' },
+          request: new Request('http://localhost/api/opml/subscriptions', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ url: subUrl, syncNow: true }),
+          }),
+        } as Parameters<typeof rootRoute.POST>[0]);
+        expect(createRes.status).toBe(201);
+        const createPayload = (await createRes.json()) as {
+          created: boolean;
+          subscription: { id: string; title: string; enabled: boolean };
+          sync: { status: string; added: number };
+        };
+        expect(createPayload.created).toBe(true);
+        expect(createPayload.subscription.title).toBe('API List');
+        expect(createPayload.sync.added).toBe(1);
+        const subId = createPayload.subscription.id;
+
+        // 3. List subscriptions via GET
+        const listRes = await rootRoute.GET({
+          locals: { sessionId: 'sess-opml-sub' },
+        } as Parameters<typeof rootRoute.GET>[0]);
+        expect(listRes.status).toBe(200);
+        const listPayload = (await listRes.json()) as {
+          subscriptions: Array<{ id: string }>;
+        };
+        expect(listPayload.subscriptions.some((s) => s.id === subId)).toBe(
+          true,
+        );
+
+        // 4. Manual Sync now via POST /sync -> 304 not_modified
+        const syncRes = await syncRoute.POST({
+          locals: { sessionId: 'sess-opml-sub' },
+          params: { id: subId },
+        } as Parameters<typeof syncRoute.POST>[0]);
+        expect(syncRes.status).toBe(200);
+        const syncPayload = (await syncRes.json()) as { status: string };
+        expect(syncPayload.status).toBe('not_modified');
+
+        // 5. Toggle enabled via PATCH
+        const patchRes = await itemRoute.PATCH({
+          locals: { sessionId: 'sess-opml-sub' },
+          params: { id: subId },
+          request: new Request(
+            `http://localhost/api/opml/subscriptions/${subId}`,
+            {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ enabled: false }),
+            },
+          ),
+        } as Parameters<typeof itemRoute.PATCH>[0]);
+        expect(patchRes.status).toBe(200);
+        const patchPayload = (await patchRes.json()) as {
+          subscription: { enabled: boolean };
+        };
+        expect(patchPayload.subscription.enabled).toBe(false);
+
+        // 6. Delete via DELETE (keeps feed intact)
+        const delRes = await itemRoute.DELETE({
+          locals: { sessionId: 'sess-opml-sub' },
+          params: { id: subId },
+        } as Parameters<typeof itemRoute.DELETE>[0]);
+        expect(delRes.status).toBe(200);
+        expect(
+          db.prepare('SELECT id FROM feeds WHERE url = ?').get(feedUrl),
+        ).toBeDefined();
+
+        // 7. 404 on missing ID
+        const missingRes = await itemRoute.DELETE({
+          locals: { sessionId: 'sess-opml-sub' },
+          params: { id: 'non-existent-id' },
+        } as Parameters<typeof itemRoute.DELETE>[0]);
+        expect(missingRes.status).toBe(404);
+      } finally {
+        fetchSafeSpy.mockRestore();
+        db.prepare('DELETE FROM opml_subscriptions WHERE url = ?').run(subUrl);
+        db.prepare('DELETE FROM feeds WHERE url = ?').run(feedUrl);
+      }
+    });
+  });
 });
