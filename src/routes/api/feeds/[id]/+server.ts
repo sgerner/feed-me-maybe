@@ -1372,6 +1372,14 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           useProxyChanged ||
           canRecoverWebScrapeSelectors) &&
         !isRedirectSuspended));
+  const shouldSupersedeNonUrlFetch =
+    nextEnabled &&
+    !unreadableAfterPatchError &&
+    (recoveredUnreadableSuspension ||
+      (!isRedirectSuspended &&
+        (useProxyChanged ||
+          authOrHeadersChanged ||
+          canRecoverWebScrapeSelectors)));
 
   if (!urlChanged && canClearSuspensionWithoutUrlChange) {
     const baseMeta = pendingSourceMetadataUpdate ?? existing.source_metadata;
@@ -1469,7 +1477,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           cancelQueuedFeedFetchJobsForFeeds([params.id], now, db);
           cancelQueuedArticleWorkForFeeds([params.id], db);
         } else {
-          if (urlChanged) {
+          if (urlChanged || shouldSupersedeNonUrlFetch) {
             cancelActiveFetchLogsForFeeds([params.id], now, db);
           }
           if (fullTextDisabledNow) {
@@ -1511,14 +1519,8 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           });
         }
 
-        if (
-          urlChanged ||
-          useProxyChanged ||
-          (nextEnabled &&
-            !unreadableAfterPatchError &&
-            canRecoverWebScrapeSelectors)
-        ) {
-          // Retry delays belong to the previous URL, proxy transport, or scrape selectors.
+        if (urlChanged || useProxyChanged || shouldSupersedeNonUrlFetch) {
+          // Retry delays belong to the previous URL, proxy transport, credentials/headers, or scrape selectors.
           db.prepare(
             `UPDATE jobs
              SET status = 'completed',
@@ -1583,6 +1585,9 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
             enqueueFeedFetch(params.id, {
               force: true,
               resetAttempts: true,
+              ...(shouldSupersedeNonUrlFetch
+                ? { supersedeProcessing: true }
+                : {}),
               now,
             });
           }
