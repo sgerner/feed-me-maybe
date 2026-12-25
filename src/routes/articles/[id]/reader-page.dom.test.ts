@@ -6938,4 +6938,326 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     ).toBe('Archived Mirror Headline');
     await archiveModeMount.unmountPage();
   });
+
+  it('renders search match navigation bar, wraps via buttons and n/Shift+N, opens closed details, clears highlights, and resets Clear on article switch', async () => {
+    const mounted = await mountReaderPage({
+      pageUrl: 'http://localhost/articles/art-1?from=%2Fsearch%3Fq%3Dquantum',
+      title: 'Quantum Breakthrough Overview',
+      articleOverrides: {
+        author: 'Quantum Researcher',
+      },
+      content: [
+        '<p>Intro paragraph without match.</p>',
+        '<p>Body mention of quantum hardware.</p>',
+        '<details id="hidden-sec"><summary>More details</summary><p>Hidden quantum secret inside details.</p></details>',
+      ].join(''),
+    });
+
+    const bar = mounted.target.querySelector<HTMLElement>(
+      '[data-search-match-bar]',
+    );
+    expect(bar).not.toBeNull();
+    expect(bar?.hasAttribute('data-no-reader-swipe')).toBe(true);
+    expect(bar?.hasAttribute('data-tts-ignore')).toBe(true);
+    assertAllVisibleLabelsMatchAccessibleNames(mounted.target);
+
+    const counter = () =>
+      mounted.target
+        .querySelector('[data-search-match-counter]')
+        ?.textContent?.trim();
+    const marks = () =>
+      Array.from(
+        mounted.target.querySelectorAll<HTMLElement>(
+          'mark[data-reader-highlight="true"]',
+        ),
+      );
+    const activeMark = () =>
+      mounted.target.querySelector<HTMLElement>(
+        'mark[data-reader-highlight="true"][data-reader-highlight-active="true"]',
+      );
+
+    // 4 matches total: title (1), author (1), body (1), details (1)
+    expect(marks()).toHaveLength(4);
+    expect(counter()).toBe('1 / 4');
+    expect(activeMark()).toBe(mounted.target.querySelector('h1 mark'));
+
+    // Next button steps to match 2 (author)
+    const nextBtn = mounted.target.querySelector<HTMLButtonElement>(
+      '[data-search-match-next]',
+    )!;
+    const prevBtn = mounted.target.querySelector<HTMLButtonElement>(
+      '[data-search-match-prev]',
+    )!;
+    nextBtn.click();
+    await mounted.flushUi();
+    expect(counter()).toBe('2 / 4');
+    expect(activeMark()?.textContent).toBe('Quantum');
+
+    // `n` shortcut steps to match 3 (body)
+    const nextShortcut = mounted.triggerShortcut('n');
+    expect(nextShortcut.handled).toBe(true);
+    expect(nextShortcut.event.preventDefault).toHaveBeenCalledTimes(1);
+    await mounted.flushUi();
+    expect(counter()).toBe('3 / 4');
+    expect(activeMark()?.textContent).toBe('quantum');
+
+    // `n` shortcut steps to match 4 inside closed <details>, opening it
+    const detailsEl = mounted.target.querySelector<HTMLDetailsElement>(
+      '#user-content-hidden-sec',
+    )!;
+    expect(detailsEl.open).toBe(false);
+    mounted.triggerShortcut('n');
+    await mounted.flushUi();
+    expect(counter()).toBe('4 / 4');
+    expect(detailsEl.open).toBe(true);
+    expect(activeMark()?.closest('details')).toBe(detailsEl);
+
+    // Wraparound forward: 4 / 4 -> 1 / 4
+    mounted.triggerShortcut('n');
+    await mounted.flushUi();
+    expect(counter()).toBe('1 / 4');
+
+    // Wraparound backward via Shift+N: 1 / 4 -> 4 / 4
+    const prevShortcut = mounted.triggerShortcut('N', { shiftKey: true });
+    expect(prevShortcut.handled).toBe(true);
+    expect(prevShortcut.event.preventDefault).toHaveBeenCalledTimes(1);
+    await mounted.flushUi();
+    expect(counter()).toBe('4 / 4');
+
+    // Previous button: 4 / 4 -> 3 / 4
+    prevBtn.click();
+    await mounted.flushUi();
+    expect(counter()).toBe('3 / 4');
+
+    // Clear removes highlights and hides bar
+    const clearBtn = mounted.target.querySelector<HTMLButtonElement>(
+      '[data-search-match-clear]',
+    )!;
+    clearBtn.click();
+    await mounted.flushUi();
+    expect(mounted.target.querySelector('[data-search-match-bar]')).toBeNull();
+    expect(marks()).toHaveLength(0);
+
+    // Shortcuts no-op once cleared
+    const noopShortcut = mounted.triggerShortcut('n');
+    expect(noopShortcut.handled).toBe(false);
+
+    // Switching to another article resets Clear dismissal
+    mounted.setPageData({
+      article: {
+        id: 'art-2',
+        url: 'https://example.com/posts/art-2',
+        title: 'Second Quantum Article',
+        summary: null,
+        content: '<p>Another quantum result.</p>',
+        saved: false,
+        read: false,
+        thumbs_up: false,
+        thumbs_down: false,
+        hidden: false,
+        explicitly_hidden: false,
+      },
+      neighbors: { previous: 'art-1', next: 'art-3' },
+    });
+    await mounted.flushUi();
+    expect(
+      mounted.target.querySelector('[data-search-match-bar]'),
+    ).not.toBeNull();
+    expect(counter()).toBe('1 / 2');
+    expect(marks()).toHaveLength(2);
+
+    await mounted.unmountPage();
+  });
+
+  it('auto-scrolls to the first search match on clean load and suppresses auto-scroll when URL hash, saved reading progress, or resume checkpoint exists', async () => {
+    // 1. Clean load -> auto-scrolls to first match
+    const cleanMount = await mountReaderPage({
+      pageUrl: 'http://localhost/articles/art-1?from=%2Fsearch%3Fq%3Dquantum',
+      title: 'Regular Headline',
+      content:
+        '<p>Lead text.</p><p id="match-p">Deep quantum insight here.</p>',
+    });
+    const cleanMain = cleanMount.mainEl!;
+    Object.defineProperty(cleanMain, 'scrollHeight', {
+      configurable: true,
+      value: 2400,
+    });
+    Object.defineProperty(cleanMain, 'clientHeight', {
+      configurable: true,
+      value: 800,
+    });
+    attachRect(cleanMain, { top: 0, bottom: 800, height: 800 });
+
+    // Re-switch to a fresh article with geometry attached before scroll restoration
+    cleanMount.setPageData({
+      article: {
+        id: 'art-clean',
+        url: 'https://example.com/posts/art-clean',
+        title: 'No Match In Title',
+        summary: null,
+        content:
+          '<p>Lead text.</p><p id="match-p-2">Deep quantum insight here.</p>',
+        saved: false,
+        read: false,
+        thumbs_up: false,
+        thumbs_down: false,
+        hidden: false,
+        explicitly_hidden: false,
+      },
+      neighbors: { previous: 'art-0', next: 'art-2' },
+    });
+    flushSync();
+    await tick();
+    const firstMark = cleanMount.target.querySelector<HTMLElement>(
+      'mark[data-reader-highlight="true"]',
+    );
+    expect(firstMark).not.toBeNull();
+    attachRect(firstMark!, { top: 1000, bottom: 1024, height: 24 });
+    await cleanMount.flushUi();
+    expect(cleanMain.scrollTop).toBeGreaterThan(500);
+
+    // 2. Source switch replaces content: clamps active index without overriding scrollTop
+    const scrollBeforeSwitch = cleanMain.scrollTop;
+    cleanMount.setPageData({
+      article: {
+        id: 'art-clean',
+        url: 'https://example.com/posts/art-clean',
+        title: 'No Match In Title',
+        summary: null,
+        content:
+          '<p>Lead text.</p><p>Deep quantum insight and second quantum note.</p>',
+        feed_content: '<p>Feed HTML with one quantum mention.</p>',
+        body_origin: 'crawled',
+        saved: false,
+        read: false,
+        thumbs_up: false,
+        thumbs_down: false,
+        hidden: false,
+        explicitly_hidden: false,
+      },
+      neighbors: { previous: 'art-0', next: 'art-2' },
+    });
+    await cleanMount.flushUi();
+    // Advance to match 2 / 2
+    cleanMount.triggerShortcut('n');
+    await cleanMount.flushUi();
+    expect(
+      cleanMount.target
+        .querySelector('[data-search-match-counter]')
+        ?.textContent?.trim(),
+    ).toBe('2 / 2');
+    cleanMain.scrollTop = scrollBeforeSwitch;
+    const feedTab = Array.from(
+      cleanMount.target.querySelectorAll<HTMLButtonElement>('[role="tab"]'),
+    ).find((b) => b.textContent?.trim() === 'Feed HTML');
+    expect(feedTab).toBeDefined();
+    feedTab!.click();
+    await cleanMount.flushUi();
+    expect(
+      cleanMount.target
+        .querySelector('[data-search-match-counter]')
+        ?.textContent?.trim(),
+    ).toBe('1 / 1');
+    expect(cleanMain.scrollTop).toBe(scrollBeforeSwitch);
+    await cleanMount.unmountPage();
+
+    // 3. Saved reading progress suppresses auto-scroll to first match
+    const savedProgressMount = await mountReaderPage({
+      pageUrl:
+        'http://localhost/articles/art-saved?from=%2Fsearch%3Fq%3Dquantum',
+      title: 'No Match Title',
+      articleOverrides: { id: 'art-saved' },
+      content: '<p>Quantum match near bottom.</p>',
+      storedReadingProgress: {
+        'art-saved': { ratio: 0.5, scrollTop: 800, updatedAt: Date.now() },
+      },
+    });
+    const savedMain = savedProgressMount.mainEl!;
+    expect(savedMain.scrollTop).toBe(800);
+    expect(
+      savedProgressMount.target
+        .querySelector('[data-search-match-counter]')
+        ?.textContent?.trim(),
+    ).toBe('1 / 1');
+    await savedProgressMount.unmountPage();
+
+    // 4. Resume checkpoint suppresses auto-scroll to first match
+    const checkpointMount = await mountReaderPage({
+      pageUrl: 'http://localhost/articles/art-cp?from=%2Fsearch%3Fq%3Dquantum',
+      title: 'No Match Title',
+      articleOverrides: { id: 'art-cp' },
+      content: '<p>Quantum match in body.</p>',
+      pageDataOverrides: {
+        readingCheckpoint: {
+          ratio: 0.45,
+          headingId: 'intro',
+          headingText: 'Intro',
+          updatedAt: Date.now(),
+        },
+      },
+    });
+    const cpMain = checkpointMount.mainEl!;
+    expect(cpMain.scrollTop).toBe(0);
+    expect(
+      checkpointMount.target.querySelector('[data-reading-checkpoint-banner]'),
+    ).not.toBeNull();
+    expect(
+      checkpointMount.target.querySelector('[data-search-match-bar]'),
+    ).not.toBeNull();
+    await checkpointMount.unmountPage();
+
+    // 5. URL hash target suppresses auto-scroll to first match
+    const hashMount = await mountReaderPage({
+      pageUrl:
+        'http://localhost/articles/art-hash?from=%2Fsearch%3Fq%3Dquantum#target-sec',
+      title: 'No Match Title',
+      articleOverrides: { id: 'art-hash' },
+      content:
+        '<h2 id="target-sec">Target Section</h2><p>Quantum match elsewhere.</p>',
+    });
+    hashMount.window.location.hash = '#target-sec';
+    const hashMain = hashMount.mainEl!;
+    Object.defineProperty(hashMain, 'scrollHeight', {
+      configurable: true,
+      value: 2400,
+    });
+    Object.defineProperty(hashMain, 'clientHeight', {
+      configurable: true,
+      value: 800,
+    });
+    attachRect(hashMain, { top: 0, bottom: 800, height: 800 });
+    hashMount.setPageData({
+      article: {
+        id: 'art-hash-2',
+        url: 'https://example.com/posts/art-hash-2',
+        title: 'No Match Title',
+        summary: null,
+        content:
+          '<h2 id="target-sec">Target Section</h2><p>Quantum match much lower.</p>',
+        saved: false,
+        read: false,
+        thumbs_up: false,
+        thumbs_down: false,
+        hidden: false,
+        explicitly_hidden: false,
+      },
+      neighbors: { previous: 'art-0', next: 'art-2' },
+    });
+    flushSync();
+    await tick();
+    const targetHeading = hashMount.target.querySelector<HTMLElement>(
+      '#user-content-target-sec',
+    );
+    const hashMark = hashMount.target.querySelector<HTMLElement>(
+      'mark[data-reader-highlight="true"]',
+    );
+    expect(targetHeading).not.toBeNull();
+    expect(hashMark).not.toBeNull();
+    attachRect(targetHeading!, { top: 300, bottom: 340, height: 40 });
+    attachRect(hashMark!, { top: 1600, bottom: 1624, height: 24 });
+    await hashMount.flushUi();
+    // Scrolled to heading (~260), NOT to the mark (~1440)
+    expect(hashMain.scrollTop).toBeLessThan(500);
+    await hashMount.unmountPage();
+  });
 });

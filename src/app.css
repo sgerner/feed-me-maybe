@@ -2283,6 +2283,19 @@ main::-webkit-scrollbar-thumb,
   box-decoration-break: clone;
   -webkit-box-decoration-break: clone;
 }
+.prose-glass
+  mark[data-reader-highlight='true'][data-reader-highlight-active='true'],
+.prose-glass
+  a
+  mark[data-reader-highlight='true'][data-reader-highlight-active='true'],
+.reader-article
+  mark[data-reader-highlight='true'][data-reader-highlight-active='true'] {
+  background-color: #f97316;
+  color: #ffffff;
+  outline: 2px solid #fed7aa;
+  outline-offset: 1px;
+  box-shadow: 0 0 0 3px rgb(249 115 22 / 35%);
+}
 .prose-glass mark.reader-highlight,
 .prose-glass a mark.reader-highlight,
 .reader-article mark.reader-highlight {
@@ -2518,6 +2531,16 @@ main::-webkit-scrollbar-thumb,
   background-color: #fde047;
   color: #09090b;
 }
+[data-reader-surface-theme='light']
+  mark[data-reader-highlight='true'][data-reader-highlight-active='true'],
+.prose-glass[data-reader-surface-theme='light']
+  mark[data-reader-highlight='true'][data-reader-highlight-active='true'] {
+  background-color: #ea580c;
+  color: #ffffff;
+  outline: 2px solid #9a3412;
+  outline-offset: 1px;
+  box-shadow: 0 0 0 3px rgb(234 88 12 / 24%);
+}
 [data-reader-surface-theme='light'] mark.reader-highlight,
 .prose-glass[data-reader-surface-theme='light'] mark.reader-highlight {
   background-color: rgb(250 204 21 / 38%);
@@ -2733,6 +2756,16 @@ main::-webkit-scrollbar-thumb,
   background-color: #facc15;
   color: #1c1409;
 }
+[data-reader-surface-theme='sepia']
+  mark[data-reader-highlight='true'][data-reader-highlight-active='true'],
+.prose-glass[data-reader-surface-theme='sepia']
+  mark[data-reader-highlight='true'][data-reader-highlight-active='true'] {
+  background-color: #c2410c;
+  color: #fffbeb;
+  outline: 2px solid #7c2d12;
+  outline-offset: 1px;
+  box-shadow: 0 0 0 3px rgb(194 65 12 / 25%);
+}
 [data-reader-surface-theme='sepia'] mark.reader-highlight,
 .prose-glass[data-reader-surface-theme='sepia'] mark.reader-highlight {
   background-color: rgb(217 119 6 / 24%);
@@ -2939,6 +2972,16 @@ main::-webkit-scrollbar-thumb,
 .prose-glass[data-reader-surface-theme='high-contrast'] mark {
   background-color: #fde047;
   color: #000000;
+}
+[data-reader-surface-theme='high-contrast']
+  mark[data-reader-highlight='true'][data-reader-highlight-active='true'],
+.prose-glass[data-reader-surface-theme='high-contrast']
+  mark[data-reader-highlight='true'][data-reader-highlight-active='true'] {
+  background-color: #38bdf8;
+  color: #000000;
+  outline: 2px solid #ffffff;
+  outline-offset: 1px;
+  box-shadow: 0 0 0 3px rgb(56 189 248 / 45%);
 }
 [data-reader-surface-theme='high-contrast'] mark.reader-highlight,
 .prose-glass[data-reader-surface-theme='high-contrast'] mark.reader-highlight {
