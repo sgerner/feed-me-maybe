@@ -3887,6 +3887,16 @@
 
   // Derived so that reloading layout data does not reconnect the event stream.
   const setupReady = $derived(data.setupComplete !== false);
+  const sessionAuthAttention = $derived(
+    syncNeedsSignIn || coordinatorNeedsSignIn || liveStreamNeedsSignIn,
+  );
+  let reconnectLiveStreamAfterAuthRecovery: (() => void) | null = null;
+
+  $effect(() => {
+    if (!sessionAuthAttention) {
+      reconnectLiveStreamAfterAuthRecovery?.();
+    }
+  });
 
   // Real-time updates via SSE (with lightweight auth probe on Data Saver resume)
   $effect(() => {
@@ -4208,6 +4218,7 @@
 
     function connect() {
       if (disposed || eventSource || !canUseLiveUpdates()) return;
+      clearReconnect();
 
       eventSource = new EventSource('/api/events');
 
@@ -4357,7 +4368,7 @@
     };
     const handleFocus = () => {
       if (document.visibilityState !== 'visible') return;
-      if (isSaveDataEnabled() || isSessionBlockedByAuth()) {
+      if (isSaveDataEnabled() || isSessionBlockedByAuth() || !eventSource) {
         handleShellResume();
       }
     };
@@ -4368,12 +4379,23 @@
       closeConnection();
     };
 
+    reconnectLiveStreamAfterAuthRecovery = () => {
+      if (disposed || eventSource) return;
+      if (!isSessionExpired()) {
+        authBlocked = false;
+      }
+      reconnectAttempt = 0;
+      connect();
+    };
+
     const unsubscribeAuth = subscribeSessionAuth((expired) => {
       if (expired) {
         authBlocked = true;
         closeConnection();
       } else {
         authBlocked = false;
+        reconnectAttempt = 0;
+        connect();
       }
     });
     document.addEventListener('visibilitychange', handleVisibilityChange);
@@ -4398,6 +4420,7 @@
 
     return () => {
       disposed = true;
+      reconnectLiveStreamAfterAuthRecovery = null;
       unsubscribeAuth();
       cancelScheduledOfflineArticleBodyRefresh();
       document.removeEventListener('visibilitychange', handleVisibilityChange);
