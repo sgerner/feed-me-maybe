@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import AudioMiniPlayer from './AudioMiniPlayer.svelte';
@@ -214,5 +216,85 @@ describe('AudioMiniPlayer component', () => {
     expect(media.pauseMock).toHaveBeenCalled();
     expect(readEnclosureResumePosition('ep-42', storage)).toBe(222);
     expect(env.container.querySelector('#audio-mini-player')).toBeNull();
+  });
+
+  it('defines fixed-overlay offsets for .reader-return-pill and .app-toasts when .audio-mini-player is mounted', () => {
+    const css = readFileSync(resolve(process.cwd(), 'src/app.css'), 'utf8');
+
+    // Desktop (>=768px) return-pill and guarded toast offsets
+    expect(css).toMatch(
+      /body:has\(\.audio-mini-player\)\s+\.reader-return-pill\s*\{\s*bottom:\s*calc\(\s*var\(--fmm-mini-player-height\)\s*\+\s*var\(--fmm-reader-toast-bottom\)\s*-\s*0\.125rem\s*\);/,
+    );
+    expect(css).toMatch(
+      /body:not\(:has\(\[data-reader-more\]\[open\]\)\):has\(\.audio-mini-player\):has\(\s*\.reader-action-bar\s*\):has\(\[data-reader-return-pill\]\)\s*\.app-toasts\s*\{\s*bottom:\s*calc\(\s*var\(--fmm-mini-player-height\)\s*\+\s*var\(--fmm-reader-toast-bottom\)\s*\+\s*3rem\s*\);/,
+    );
+
+    // Mobile (<=767px) return-pill offsets with and without .mobile-status-strip
+    expect(css).toMatch(
+      /body:has\(\.audio-mini-player\)\s+\.reader-return-pill\s*\{\s*bottom:\s*calc\(\s*var\(--fmm-reader-toast-bottom\)\s*\+\s*var\(--fmm-mini-player-height\)\s*-\s*0\.125rem\s*\);/,
+    );
+    expect(css).toMatch(
+      /body:has\(\.audio-mini-player\):has\(\.mobile-status-strip\)\s+\.reader-return-pill\s*\{\s*bottom:\s*calc\(\s*var\(--fmm-reader-toast-bottom\)\s*\+\s*var\(--fmm-mobile-status-height\)\s*\+\s*var\(--fmm-mini-player-height\)\s*\);/,
+    );
+
+    // Mobile (<=767px) .app-toasts offsets combining .audio-mini-player with .mobile-status-strip, [data-reader-return-pill], and .reader-action-bar-tts
+    expect(css).toMatch(
+      /body:not\(:has\(\[data-reader-more\]\[open\]\)\):has\(\.audio-mini-player\):has\(\s*\.mobile-status-strip\s*\)\s*\.app-toasts\s*\{\s*bottom:\s*calc\(\s*var\(--fmm-mobile-nav-height\)\s*\+\s*var\(--fmm-mobile-status-height\)\s*\+\s*var\(--fmm-mini-player-height\)\s*\+\s*1\.25rem\s*\+\s*env\(safe-area-inset-bottom\)\s*\);/,
+    );
+    expect(css).toMatch(
+      /body:not\(:has\(\[data-reader-more\]\[open\]\)\):has\(\.audio-mini-player\):has\(\s*\.reader-action-bar\s*\):has\(\[data-reader-return-pill\]\)\s*\.app-toasts\s*\{\s*bottom:\s*calc\(\s*var\(--fmm-reader-toast-bottom\)\s*\+\s*var\(--fmm-mini-player-height\)\s*\+\s*3rem\s*\);/,
+    );
+    expect(css).toMatch(
+      /body:not\(:has\(\[data-reader-more\]\[open\]\)\):has\(\.audio-mini-player\):has\(\s*\.reader-action-bar\s*\):has\(\.mobile-status-strip\)\s*\.app-toasts\s*\{\s*bottom:\s*calc\(\s*var\(--fmm-reader-toast-bottom\)\s*\+\s*var\(--fmm-mobile-status-height\)\s*\+\s*var\(--fmm-mini-player-height\)\s*\);/,
+    );
+    expect(css).toMatch(
+      /body:not\(:has\(\[data-reader-more\]\[open\]\)\):has\(\.audio-mini-player\):has\(\s*\.reader-action-bar\s*\):has\(\.mobile-status-strip\):has\(\[data-reader-return-pill\]\)\s*\.app-toasts\s*\{\s*bottom:\s*calc\(\s*var\(--fmm-reader-toast-bottom\)\s*\+\s*var\(--fmm-mobile-status-height\)\s*\+\s*var\(--fmm-mini-player-height\)\s*\+\s*3rem\s*\);/,
+    );
+    expect(css).toMatch(
+      /body:not\(:has\(\[data-reader-more\]\[open\]\)\):has\(\.audio-mini-player\):has\(\s*\.reader-action-bar-tts\s*\):has\(\.mobile-status-strip\):has\(\[data-reader-return-pill\]\)\s*\.app-toasts\s*\{\s*bottom:\s*calc\(\s*var\(--fmm-reader-bar-height\)\s*\*\s*2\s*\+\s*var\(--fmm-mobile-status-height\)\s*\+\s*var\(--fmm-mini-player-height\)\s*\+\s*1rem\s*\+\s*3rem\s*\+\s*env\(safe-area-inset-bottom\)\s*\);/,
+    );
+  });
+
+  it('wraps .audio-mini-player-controls on mobile, restores single-row layout on desktop, and enforces 44px coarse-pointer targets', () => {
+    const css = readFileSync(resolve(process.cwd(), 'src/app.css'), 'utf8');
+
+    // Mobile height token clears wrapped controls + coarse touch targets; desktop keeps 4.25rem
+    expect(css).toMatch(/--fmm-mini-player-height:\s*7\.5rem;/);
+    expect(css).toMatch(
+      /@media\s*\(min-width:\s*768px\)\s*\{\s*:root\s*\{\s*--fmm-mini-player-height:\s*4\.25rem;/,
+    );
+
+    // Narrow-screen wrapping + full-width progress row
+    expect(css).toMatch(
+      /\.audio-mini-player-controls\s*\{[^}]*flex-wrap:\s*wrap;/,
+    );
+    expect(css).toMatch(
+      /\.audio-mini-player-progress\s*\{[^}]*flex:\s*1 0 100%;[^}]*order:\s*1;/,
+    );
+
+    // Desktop (>=768px) restores single-row layout
+    expect(css).toMatch(
+      /@media\s*\(min-width:\s*768px\)\s*\{[\s\S]*?\.audio-mini-player-controls\s*\{[^}]*flex-wrap:\s*nowrap;[\s\S]*?\.audio-mini-player-progress\s*\{[^}]*flex:\s*1 1 auto;[^}]*order:\s*0;/,
+    );
+
+    // Coarse-pointer 44px (2.75rem) targets include mini-player controls and .reader-diff-toggle
+    const coarseMatch = css.match(
+      /@media\s*\(pointer:\s*coarse\)\s*\{([\s\S]*?)\n\}/,
+    );
+    expect(coarseMatch).not.toBeNull();
+    const coarseBlock = coarseMatch![1];
+    expect(coarseBlock).toContain('.audio-mini-player-btn');
+    expect(coarseBlock).toContain('.audio-mini-player-speed');
+    expect(coarseBlock).toContain('.reader-diff-toggle');
+    expect(coarseBlock).toContain('min-width: 2.75rem;');
+    expect(coarseBlock).toContain('min-height: 2.75rem;');
+
+    // Cascade-safe coarse-pointer override appears after base .audio-mini-player-speed declaration
+    const baseSpeedIdx = css.indexOf('.audio-mini-player-speed {');
+    const trailingCoarseIdx = css.indexOf(
+      '@media (pointer: coarse) {\n  .audio-mini-player-btn,\n  .audio-mini-player-speed {',
+    );
+    expect(baseSpeedIdx).toBeGreaterThan(-1);
+    expect(trailingCoarseIdx).toBeGreaterThan(baseSpeedIdx);
   });
 });
