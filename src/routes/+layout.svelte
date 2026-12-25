@@ -3885,9 +3885,11 @@
     }
   });
 
+  // Derived so that reloading layout data does not reconnect the event stream.
+  const setupReady = $derived(data.setupComplete !== false);
+
   // Real-time updates via SSE (with lightweight auth probe on Data Saver resume)
   $effect(() => {
-    const setupReady = data.setupComplete !== false;
     if (!showAppShell || !setupReady) return;
 
     type NetworkInformation = { saveData?: boolean };

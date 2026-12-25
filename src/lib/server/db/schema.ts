@@ -186,7 +186,20 @@ export const articles = sqliteTable(
     const maxReadRejectWatermarkPair = sql`(CASE WHEN ${rejectedWatermarkTs} >= ${unclearedReadWatermarkTs} THEN ${rejectedWatermarkTs} ELSE ${unclearedReadWatermarkTs} END)`;
     const stateWatermarkExpr = sql`CASE WHEN ${maxSavedWatermarkPair} >= ${maxReadRejectWatermarkPair} THEN ${maxSavedWatermarkPair} ELSE ${maxReadRejectWatermarkPair} END DESC`;
     return [
-      index('idx_articles_feed_id').on(table.feedId),
+      index('idx_articles_feed_stats').on(
+        table.feedId,
+        table.publishedAt,
+        table.fetchedAt,
+        table.read,
+        table.hidden,
+        table.rejected,
+        table.thumbsDown,
+        table.clearedAt,
+        table.id,
+      ),
+      index('idx_articles_jev_errors')
+        .on(sql`${table.jevProcessedAt} DESC`, sql`${table.id} DESC`)
+        .where(sql`${table.jevError} != ''`),
       index('idx_articles_published_at').on(sql`${table.publishedAt} DESC`),
       index('idx_articles_visible_rank')
         .on(visibleRankExpr, sql`${table.publishedAt} DESC`)

@@ -27,7 +27,8 @@ export const load: PageServerLoad = async ({ locals, url }) => {
              f.error_count, f.poll_suspended_reason, f.last_http_status, f.redirected_from_url, f.last_fetch_status, f.last_fetch_at,
              f.last_error,
              COUNT(CASE WHEN a.id IS NOT NULL AND COALESCE(a.read, 0) = 0 AND COALESCE(a.hidden, 0) = 0 AND COALESCE(a.rejected, 0) = 0 AND COALESCE(a.thumbs_down, 0) = 0 THEN 1 END) AS unread_count,
-             COUNT(CASE WHEN a.id IS NOT NULL AND COALESCE(a.saved, 0) = 1 THEN 1 END) AS saved_count,
+             (SELECT COUNT(*) FROM articles INDEXED BY idx_articles_saved_order
+               WHERE saved = 1 AND feed_id = f.id) AS saved_count,
              COUNT(CASE WHEN a.id IS NOT NULL AND COALESCE(a.hidden, 0) = 0 AND COALESCE(a.rejected, 0) = 0 AND COALESCE(a.thumbs_down, 0) = 0 THEN 1 END) AS visible_count,
              COUNT(a.id) AS total_items,
              MAX(a.published_at) AS last_published_at,
@@ -100,6 +101,8 @@ export const load: PageServerLoad = async ({ locals, url }) => {
       const hiddenCount30d = Math.max(0, Number(feed.hidden_count_30d || 0));
       const postsPerWeek =
         posts30d > 0 ? Math.round(((posts30d * 7) / 30) * 10) / 10 : 0;
+      const readRate30d =
+        tracked30d > 0 ? Math.round((readCount30d / tracked30d) * 100) : null;
       const hiddenRate30d =
         tracked30d > 0 ? Math.round((hiddenCount30d / tracked30d) * 100) : 0;
       const lastActivityAt = feed.last_activity_at ?? null;
@@ -114,8 +117,10 @@ export const load: PageServerLoad = async ({ locals, url }) => {
         last_activity_at: lastActivityAt,
         last_activity_undated: lastActivityUndated,
         posts_30d: posts30d,
+        tracked_30d: tracked30d,
         posts_per_week: postsPerWeek,
         read_count_30d: readCount30d,
+        read_rate_30d: readRate30d,
         hidden_count_30d: hiddenCount30d,
         hidden_rate_30d: hiddenRate30d,
         last_error: health?.lastError ?? feed.last_error,
