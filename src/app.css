@@ -505,7 +505,17 @@ mark {
   [data-article-tag-add-trigger],
   [data-article-tag-submit],
   [data-article-tag-cancel],
-  [data-article-tag-suggestion] {
+  [data-article-tag-suggestion],
+  [data-export-markdown],
+  [data-highlights-filter-submit],
+  [data-highlights-clear-filters],
+  [data-reset-filters],
+  [data-edit-note],
+  [data-delete-highlight],
+  [data-save-note],
+  [data-cancel-note],
+  [data-highlight-tag-chip],
+  [data-load-more-highlights] {
     min-width: 2.75rem;
     min-height: 2.75rem;
   }

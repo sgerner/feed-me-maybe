@@ -1819,16 +1819,14 @@
     clearRetryTimer();
     if (result.needsSignIn) {
       if (status) {
-        const returnTarget = `${window.location.pathname || '/'}${window.location.search || ''}${window.location.hash || ''}`;
+        const returnTarget = `${location.pathname || '/'}${location.search || ''}${location.hash || ''}`;
         const loginLink = createEl('a');
         loginLink.href = buildLoginHref(returnTarget);
         loginLink.textContent = 'Sign in';
         status.replaceChildren(
-          document.createTextNode(
-            'Session expired — queued actions need sign-in to sync. ',
-          ),
+          'Session expired — queued actions need sign-in to sync. ',
           loginLink,
-          document.createTextNode(' when online to continue.'),
+          ' when online to continue.',
         );
       }
       return;
@@ -4435,6 +4433,7 @@
     '/search': 'Search offline articles',
     '/recovery': 'Offline recovery',
     '/feeds': 'Feed subscription unavailable offline',
+    '/highlights': 'Highlights unavailable offline',
   };
   if (heading) {
     heading.textContent = isLoginPath
@@ -4483,7 +4482,7 @@
       ['/history', 'History'],
     ];
     cachedViews.forEach(([href, label], index) => {
-      if (index > 0) cachedNav.append(document.createTextNode(' · '));
+      if (index > 0) cachedNav.append(' · ');
       const viewLink = createEl('a');
       viewLink.href = href;
       viewLink.textContent = label;
@@ -4498,7 +4497,7 @@
 
   function renderOfflineLoginNotice() {
     const returnHref = safeReturnTo(
-      new URLSearchParams(window.location.search).get('returnTo'),
+      new URLSearchParams(location.search).get('returnTo'),
     );
     const actions = createEl('p');
     const backLink = createEl('a');
@@ -4518,7 +4517,7 @@
   }
 
   function renderOfflineFeedsNotice() {
-    const params = new URLSearchParams(window.location.search);
+    const params = new URLSearchParams(location.search);
     const sharedTarget =
       ['subscribe', 'share_url', 'share_text', 'share_title']
         .map((key) => (params.get(key) || '').trim())
@@ -11731,6 +11730,13 @@
             );
           } else if (path === '/feeds') {
             renderOfflineFeedsNotice();
+          } else if (path === '/highlights') {
+            renderOfflineNoticeCard(
+              'data-offline-highlights-notice',
+              'Reconnect to view highlights.',
+              titles[path] || '',
+              'Reconnect or browse cached views.',
+            );
           } else if (isLoginPath) {
             renderOfflineLoginNotice();
           } else {
