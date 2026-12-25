@@ -57,7 +57,12 @@
     };
   } = $props();
 
-  let articles = $state<Article[]>([]);
+  // Seeded from the load so server rendering includes the stories.
+  let articles = $state<Article[]>(
+    untrack(() =>
+      hasSyntheticOfflineFallback(pageData) ? [] : pageData.articles,
+    ),
+  );
   let activeSnapshotAt = $state(0);
   let activeSnapshotRevision = $state<number | undefined>(undefined);
   let activeInitialHasMore = $state(false);
