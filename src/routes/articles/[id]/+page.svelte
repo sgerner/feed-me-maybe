@@ -253,9 +253,11 @@
   import {
     canRestoreReaderArticle,
     deriveInitialReaderHideReason,
+    executeArticleTriage,
     invalidateReaderCounts,
     resolveReaderInteraction,
     resolveReaderToggleRead,
+    resolveTriageErrorToastMessage,
     sendArticleToExternalService,
     shareArticleLink,
     type ReaderHideReason,
@@ -318,8 +320,21 @@
     validateStreamOrigin,
     type ReaderQueue,
   } from '#lib/reader-queue.ts';
+  import {
+    ARTICLE_SNOOZE_PRESETS,
+    formatArticleSnoozedUntil,
+    isArticleSnoozed,
+    type ArticleSnoozePreset,
+  } from '#lib/article-snooze.ts';
   type InteractionType =
-    'thumbs_up' | 'thumbs_down' | 'save' | 'hide' | 'read' | 'unread';
+    | 'thumbs_up'
+    | 'thumbs_down'
+    | 'save'
+    | 'hide'
+    | 'read'
+    | 'unread'
+    | 'snooze'
+    | 'unsnooze';
   type ArticleRevisionSnapshot = {
     id: string;
     title: string;
@@ -509,6 +524,29 @@
   );
   let saved = $state(untrack(() => Boolean(article.saved)));
   let hidden = $state(untrack(() => Boolean(article.hidden)));
+  let snoozedUntil = $state<number | null>(
+    untrack(() =>
+      typeof (article as ArticleData & { snoozed_until?: number | null })
+        .snoozed_until === 'number'
+        ? ((article as ArticleData & { snoozed_until?: number | null })
+            .snoozed_until ?? null)
+        : null,
+    ),
+  );
+  let lastSnoozeArticleId = untrack(() => article.id);
+  let readerSnoozeOpen = $state(false);
+  let readerSnoozeDetailsEl = $state<HTMLDetailsElement | null>(null);
+  const isSnoozed = $derived(isArticleSnoozed(snoozedUntil));
+  $effect(() => {
+    const currentId = article.id;
+    if (currentId !== lastSnoozeArticleId) {
+      lastSnoozeArticleId = currentId;
+      const raw = (article as ArticleData & { snoozed_until?: number | null })
+        .snoozed_until;
+      snoozedUntil = typeof raw === 'number' ? raw : null;
+      readerSnoozeOpen = false;
+    }
+  });
   let explicitlyHidden = $state(
     untrack(() => Boolean(article.explicitly_hidden)),
   );
@@ -7203,6 +7241,88 @@
     });
     readerMoreOpen = false;
   }
+  function closeReaderSnooze(
+    options: { focusSummary?: boolean; preventScroll?: boolean } = {},
+  ) {
+    closeDisclosureMenu(readerSnoozeDetailsEl, {
+      ...options,
+      onOpenChange: (open) => {
+        readerSnoozeOpen = open;
+      },
+    });
+    readerSnoozeOpen = false;
+  }
+
+  async function snoozeArticle(preset: ArticleSnoozePreset) {
+    const targetArticleId = article.id;
+    if (pendingActionsByArticle[targetArticleId]) return;
+    const prevSnoozedUntil = snoozedUntil;
+    const nextSnoozedUntil = preset.resolveTimestamp();
+    const toastMessage = `Snoozed until ${formatArticleSnoozedUntil(nextSnoozedUntil)}`;
+    setArticlePendingAction(targetArticleId, 'snooze');
+    snoozedUntil = nextSnoozedUntil;
+    try {
+      const result = await executeArticleTriage({
+        articleId: targetArticleId,
+        action: 'snooze',
+        snoozedUntil: nextSnoozedUntil,
+        toastMessage,
+        scope: offlineScope(),
+        onUndo: () => {
+          if (article.id === targetArticleId) {
+            snoozedUntil = prevSnoozedUntil;
+          }
+        },
+      });
+      if (article.id === targetArticleId && result.after) {
+        snoozedUntil =
+          typeof result.after.snoozedUntil === 'number'
+            ? result.after.snoozedUntil
+            : nextSnoozedUntil;
+      }
+    } catch (error) {
+      if (article.id === targetArticleId) {
+        snoozedUntil = prevSnoozedUntil;
+      }
+      addToast(
+        resolveTriageErrorToastMessage(error, 'Failed to snooze article'),
+        'error',
+      );
+    } finally {
+      setArticlePendingAction(targetArticleId, null);
+    }
+  }
+
+  async function unsnoozeArticle() {
+    const targetArticleId = article.id;
+    if (pendingActionsByArticle[targetArticleId]) return;
+    const prevSnoozedUntil = snoozedUntil;
+    setArticlePendingAction(targetArticleId, 'unsnooze');
+    snoozedUntil = null;
+    try {
+      await executeArticleTriage({
+        articleId: targetArticleId,
+        action: 'unsnooze',
+        scope: offlineScope(),
+        onUndo: () => {
+          if (article.id === targetArticleId) {
+            snoozedUntil = prevSnoozedUntil;
+          }
+        },
+      });
+    } catch (error) {
+      if (article.id === targetArticleId) {
+        snoozedUntil = prevSnoozedUntil;
+      }
+      addToast(
+        resolveTriageErrorToastMessage(error, 'Failed to unsnooze article'),
+        'error',
+      );
+    } finally {
+      setArticlePendingAction(targetArticleId, null);
+    }
+  }
+
   async function interact(type: InteractionType) {
     const targetArticleId = article.id;
     if (pendingActionsByArticle[targetArticleId]) return;
@@ -11184,6 +11304,94 @@
           speakerVariant: 'primary',
         })}
       {/if}
+
+      <details
+        bind:this={readerSnoozeDetailsEl}
+        class="reader-bar-more"
+        data-reader-snooze
+        bind:open={readerSnoozeOpen}
+        use:disclosureMenu={{
+          onOpenChange: (open) => {
+            readerSnoozeOpen = open;
+          },
+        }}
+      >
+        <summary
+          class="reader-bar-btn"
+          class:reader-bar-btn-active={isSnoozed}
+          class:reader-bar-btn-open={readerSnoozeOpen}
+          aria-label={isSnoozed
+            ? `Snoozed until ${formatArticleSnoozedUntil(snoozedUntil as number)}`
+            : 'Snooze article'}
+          aria-controls="reader-snooze-menu"
+          aria-expanded={readerSnoozeOpen}
+          title={isSnoozed
+            ? `Snoozed until ${formatArticleSnoozedUntil(snoozedUntil as number)}`
+            : 'Snooze article'}
+        >
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            width="18"
+            height="18"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <circle cx="12" cy="13" r="8" />
+            <path d="M12 9v4l2 2" />
+            <path d="M5 3 2 6" />
+            <path d="m22 6-3-3" />
+          </svg>
+        </summary>
+        <div
+          id="reader-snooze-menu"
+          class="absolute bottom-full left-1/2 z-40 mb-2 flex w-56 -translate-x-1/2 flex-col gap-1 rounded-sm border p-1.5 shadow-2xl backdrop-blur-xl"
+          role="group"
+          aria-label="Snooze options"
+          style="background: color-mix(in oklch, var(--color-surface-900) 94%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 15%, transparent);"
+        >
+          {#if isSnoozed}
+            <div class="px-2.5 py-1 text-[11px] font-medium text-surface-300">
+              Snoozed until {formatArticleSnoozedUntil(snoozedUntil as number)}
+            </div>
+            <button
+              type="button"
+              class="action-btn min-h-9 w-full justify-start rounded-sm px-2.5 text-sm"
+              disabled={Boolean(pendingAction)}
+              onclick={() => {
+                closeReaderSnooze();
+                void unsnoozeArticle();
+              }}
+            >
+              Unsnooze
+            </button>
+            <div class="my-0.5 border-t border-white/10"></div>
+          {/if}
+          <div
+            class="px-2.5 py-0.5 text-[11px] font-semibold tracking-wider text-surface-400 uppercase"
+          >
+            Snooze until
+          </div>
+          {#each ARTICLE_SNOOZE_PRESETS as preset (preset.id)}
+            <button
+              type="button"
+              class="action-btn min-h-9 w-full justify-start rounded-sm px-2.5 text-sm"
+              data-reader-snooze-preset={preset.id}
+              disabled={Boolean(pendingAction)}
+              onclick={() => {
+                closeReaderSnooze();
+                void snoozeArticle(preset);
+              }}
+            >
+              {preset.label}
+            </button>
+          {/each}
+        </div>
+      </details>
 
       <button
         type="button"

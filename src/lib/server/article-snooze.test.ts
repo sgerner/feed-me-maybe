@@ -1,0 +1,389 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import {
+  ARTICLE_SNOOZE_PRESETS,
+  formatArticleSnoozedUntil,
+  isArticleSnoozed,
+  isValidArticleSnoozeTimestamp,
+} from '#lib/article-snooze.ts';
+import {
+  createTestDb,
+  insertTestArticle,
+  insertTestFeed,
+  type TestDbHandle,
+} from '#lib/server/db/test-db.ts';
+
+describe('per-article preset snooze (articles.snoozed_until)', () => {
+  let testDb: TestDbHandle;
+
+  beforeAll(() => {
+    testDb = createTestDb('feed-me-maybe-article-snooze-');
+  });
+
+  beforeEach(() => {
+    testDb.reset();
+    testDb.db
+      .prepare("DELETE FROM app_settings WHERE key != 'admin_password_hash'")
+      .run();
+  });
+
+  afterAll(() => {
+    testDb.cleanup();
+  });
+
+  it('provides deterministic future presets and helper checks in article-snooze.ts', () => {
+    const now = new Date(2026, 3, 15, 10, 0, 0, 0).getTime(); // Wed Apr 15 2026 10:00 local
+    expect(ARTICLE_SNOOZE_PRESETS.map((p) => p.id)).toEqual([
+      'later_today',
+      'tomorrow',
+      'this_weekend',
+      'next_week',
+    ]);
+
+    for (const preset of ARTICLE_SNOOZE_PRESETS) {
+      const target = preset.resolveTimestamp(now);
+      expect(Number.isSafeInteger(target)).toBe(true);
+      expect(target).toBeGreaterThan(now);
+      expect(isArticleSnoozed(target, now)).toBe(true);
+      expect(isArticleSnoozed(target, target)).toBe(false);
+      expect(isValidArticleSnoozeTimestamp(target, now)).toBe(true);
+      expect(formatArticleSnoozedUntil(target, now).length).toBeGreaterThan(0);
+    }
+
+    // Late-night "Later today" still resolves strictly in the future
+    const lateNight = new Date(2026, 3, 15, 23, 30, 0, 0).getTime();
+    const laterTodayLate =
+      ARTICLE_SNOOZE_PRESETS[0].resolveTimestamp(lateNight);
+    expect(laterTodayLate).toBeGreaterThan(lateNight);
+
+    expect(isArticleSnoozed(null, now)).toBe(false);
+    expect(isArticleSnoozed(undefined, now)).toBe(false);
+    expect(isArticleSnoozed(Number.NaN, now)).toBe(false);
+    expect(isValidArticleSnoozeTimestamp(now, now)).toBe(false);
+    expect(isValidArticleSnoozeTimestamp(now - 1000, now)).toBe(false);
+    expect(isValidArticleSnoozeTimestamp(Number.POSITIVE_INFINITY, now)).toBe(
+      false,
+    );
+    expect(isValidArticleSnoozeTimestamp('123456', now)).toBe(false);
+  });
+
+  it('adds nullable articles.snoozed_until via migration 249 on fresh and upgraded databases', async () => {
+    const { initializeDatabase, runVersionedMigrations } =
+      await import('#lib/server/db/migrate.ts');
+    const db = testDb.db;
+    const now = Date.now();
+
+    db.prepare('DELETE FROM schema_migrations WHERE version = 249').run();
+    initializeDatabase();
+    runVersionedMigrations();
+    initializeDatabase();
+
+    const cols = db.prepare('PRAGMA table_info(articles)').all() as Array<{
+      name: string;
+      type: string;
+      dflt_value: string | null;
+      notnull: number;
+    }>;
+    const snoozedCol = cols.find((c) => c.name === 'snoozed_until');
+    expect(snoozedCol).toBeDefined();
+    expect(snoozedCol?.notnull).toBe(0);
+    expect(snoozedCol?.dflt_value).toBeNull();
+
+    const feedId = insertTestFeed(db, {
+      id: 'feed-mig-249',
+      title: 'Migration Feed',
+      url: 'https://mig249.example/rss',
+      now,
+    });
+    const articleId = insertTestArticle(db, {
+      id: 'art-mig-249',
+      feedId,
+      title: 'Default Snooze Null',
+      url: 'https://mig249.example/1',
+      now,
+    });
+    const row = db
+      .prepare('SELECT snoozed_until FROM articles WHERE id = ?')
+      .get(articleId) as { snoozed_until: number | null };
+    expect(row.snoozed_until).toBeNull();
+  });
+
+  it('validates snoozed_until in POST /api/article-state, persists snooze/unsnooze, and supports Undo independently of other flags', async () => {
+    const { POST: postArticleState } =
+      await import('../../routes/api/article-state/+server.ts');
+    const { POST: postUndo } =
+      await import('../../routes/api/article-state/undo/+server.ts');
+    const db = testDb.db;
+    const now = Date.now();
+
+    const feedId = insertTestFeed(db, {
+      id: 'feed-api-snooze',
+      title: 'API Snooze Feed',
+      url: 'https://api-snooze.example/rss',
+      now,
+    });
+    const articleId = insertTestArticle(db, {
+      id: 'art-api-snooze',
+      feedId,
+      title: 'Long Read',
+      url: 'https://api-snooze.example/1',
+      saved: true,
+      read: false,
+      hidden: false,
+      now,
+    });
+
+    const callState = (body: unknown) =>
+      postArticleState({
+        locals: { sessionId: 'sess-test' },
+        request: new Request('http://localhost/api/article-state', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        }),
+      } as unknown as Parameters<typeof postArticleState>[0]);
+
+    // Reject missing, non-finite, non-integer, or past snoozed_until with HTTP 400
+    for (const badPayload of [
+      { articleId, action: 'snooze' },
+      { articleId, action: 'snooze', snoozed_until: null },
+      { articleId, action: 'snooze', snoozed_until: 'tomorrow' },
+      { articleId, action: 'snooze', snoozed_until: 0 },
+      { articleId, action: 'snooze', snoozed_until: -5000 },
+      { articleId, action: 'snooze', snoozed_until: now - 10_000 },
+      { articleId, action: 'snooze', snoozed_until: now + 123.45 },
+      { articleId, action: 'snooze', snoozed_until: Number.MAX_SAFE_INTEGER },
+    ]) {
+      const badRes = await callState(badPayload);
+      expect(badRes.status).toBe(400);
+    }
+
+    // Valid future timestamp succeeds and leaves read/saved/hidden untouched
+    const futureTs = now + 24 * 60 * 60 * 1000;
+    const snoozeRes = await callState({
+      articleId,
+      action: 'snooze',
+      snoozed_until: futureTs,
+    });
+    expect(snoozeRes.status).toBe(200);
+    const snoozeBody = (await snoozeRes.json()) as {
+      operationId: string;
+      changes: Array<{
+        changed: boolean;
+        before: { snoozedUntil: number | null; saved: boolean; read: boolean };
+        after: {
+          snoozedUntil: number | null;
+          saved: boolean;
+          read: boolean;
+          hidden: boolean;
+        };
+      }>;
+    };
+    expect(snoozeBody.changes[0]?.changed).toBe(true);
+    expect(snoozeBody.changes[0]?.before.snoozedUntil).toBeNull();
+    expect(snoozeBody.changes[0]?.after.snoozedUntil).toBe(futureTs);
+    expect(snoozeBody.changes[0]?.after.saved).toBe(true);
+    expect(snoozeBody.changes[0]?.after.read).toBe(false);
+    expect(snoozeBody.changes[0]?.after.hidden).toBe(false);
+
+    // Undo restores snoozed_until back to null
+    const undoRes = await postUndo({
+      locals: { sessionId: 'sess-test' },
+      request: new Request('http://localhost/api/article-state/undo', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ operationId: snoozeBody.operationId }),
+      }),
+    } as unknown as Parameters<typeof postUndo>[0]);
+    expect(undoRes.status).toBe(200);
+    const afterUndoRow = db
+      .prepare(
+        'SELECT snoozed_until, saved, read, hidden FROM articles WHERE id = ?',
+      )
+      .get(articleId) as {
+      snoozed_until: number | null;
+      saved: number;
+      read: number;
+      hidden: number;
+    };
+    expect(afterUndoRow.snoozed_until).toBeNull();
+    expect(afterUndoRow.saved).toBe(1);
+    expect(afterUndoRow.read).toBe(0);
+    expect(afterUndoRow.hidden).toBe(0);
+
+    // Snooze again, then unsnooze explicitly
+    const snoozeAgainRes = await callState({
+      articleId,
+      action: 'snooze',
+      snoozed_until: futureTs,
+    });
+    expect(snoozeAgainRes.status).toBe(200);
+
+    const unsnoozeRes = await callState({
+      articleId,
+      action: 'unsnooze',
+    });
+    expect(unsnoozeRes.status).toBe(200);
+    const unsnoozeBody = (await unsnoozeRes.json()) as {
+      operationId: string;
+      changes: Array<{
+        changed: boolean;
+        before: { snoozedUntil: number | null };
+        after: { snoozedUntil: number | null };
+      }>;
+    };
+    expect(unsnoozeBody.changes[0]?.changed).toBe(true);
+    expect(unsnoozeBody.changes[0]?.before.snoozedUntil).toBe(futureTs);
+    expect(unsnoozeBody.changes[0]?.after.snoozedUntil).toBeNull();
+
+    // Undoing unsnooze restores the previous snoozed_until timestamp
+    const undoUnsnoozeRes = await postUndo({
+      locals: { sessionId: 'sess-test' },
+      request: new Request('http://localhost/api/article-state/undo', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ operationId: unsnoozeBody.operationId }),
+      }),
+    } as unknown as Parameters<typeof postUndo>[0]);
+    expect(undoUnsnoozeRes.status).toBe(200);
+    const restoredSnoozeRow = db
+      .prepare('SELECT snoozed_until FROM articles WHERE id = ?')
+      .get(articleId) as { snoozed_until: number | null };
+    expect(restoredSnoozeRow.snoozed_until).toBe(futureTs);
+  });
+
+  it('hides snoozed articles from / and /inbox, keeps /saved and /articles/[id] accessible, resurfaces on expiry, and sorts /snoozed', async () => {
+    const { queryGlobalArticlePage } = await import('#lib/server/ranking.ts');
+    const { load: loadInbox } =
+      await import('../../routes/inbox/+page.server.ts');
+    const { load: loadSaved } =
+      await import('../../routes/saved/+page.server.ts');
+    const { load: loadSnoozed } =
+      await import('../../routes/snoozed/+page.server.ts');
+    const { load: loadReader } =
+      await import('../../routes/articles/[id]/+page.server.ts');
+    const db = testDb.db;
+    const now = Date.now();
+
+    const feedId = insertTestFeed(db, {
+      id: 'feed-stream-snooze',
+      title: 'Stream Feed',
+      url: 'https://stream-snooze.example/rss',
+      category: 'Tech',
+      now,
+    });
+    const activeId = insertTestArticle(db, {
+      id: 'art-visible',
+      feedId,
+      title: 'Visible Article',
+      url: 'https://stream-snooze.example/visible',
+      now,
+    });
+    const snoozedSoonId = insertTestArticle(db, {
+      id: 'art-snoozed-soon',
+      feedId,
+      title: 'Snoozed Soon',
+      url: 'https://stream-snooze.example/soon',
+      saved: true,
+      now,
+    });
+    const snoozedLaterId = insertTestArticle(db, {
+      id: 'art-snoozed-later',
+      feedId,
+      title: 'Snoozed Later',
+      url: 'https://stream-snooze.example/later',
+      now,
+    });
+    const expiredId = insertTestArticle(db, {
+      id: 'art-snoozed-expired',
+      feedId,
+      title: 'Expired Snooze',
+      url: 'https://stream-snooze.example/expired',
+      now,
+    });
+
+    const soonTs = now + 2 * 60 * 60 * 1000;
+    const laterTs = now + 48 * 60 * 60 * 1000;
+    const expiredTs = now - 60_000;
+
+    db.prepare('UPDATE articles SET snoozed_until = ? WHERE id = ?').run(
+      soonTs,
+      snoozedSoonId,
+    );
+    db.prepare('UPDATE articles SET snoozed_until = ? WHERE id = ?').run(
+      laterTs,
+      snoozedLaterId,
+    );
+    db.prepare('UPDATE articles SET snoozed_until = ? WHERE id = ?').run(
+      expiredTs,
+      expiredId,
+    );
+
+    // 1. Global stream (/) excludes active snoozes and includes expired snoozes
+    const globalPage = queryGlobalArticlePage<{ id: string }>(db, {
+      snapshotAt: now,
+      limit: 20,
+    });
+    const globalIds = globalPage.articles.map((a) => a.id);
+    expect(globalIds).toContain(activeId);
+    expect(globalIds).toContain(expiredId);
+    expect(globalIds).not.toContain(snoozedSoonId);
+    expect(globalIds).not.toContain(snoozedLaterId);
+
+    // 2. /inbox excludes active snoozes and includes expired snoozes
+    const inboxData = (await loadInbox({
+      locals: { sessionId: 'sess-test' },
+      url: new URL('http://localhost/inbox'),
+    } as never)) as { articles: Array<{ id: string }> };
+    const inboxIds = inboxData.articles.map((a) => a.id);
+    expect(inboxIds).toContain(activeId);
+    expect(inboxIds).toContain(expiredId);
+    expect(inboxIds).not.toContain(snoozedSoonId);
+    expect(inboxIds).not.toContain(snoozedLaterId);
+
+    // 3. /saved still shows saved articles even while snoozed
+    const savedData = (await loadSaved({
+      locals: { sessionId: 'sess-test' },
+      url: new URL('http://localhost/saved'),
+      request: new Request('http://localhost/saved'),
+    } as never)) as {
+      articles: Array<{ id: string; snoozed_until?: number | null }>;
+    };
+    expect(savedData.articles.map((a) => a.id)).toContain(snoozedSoonId);
+    expect(
+      savedData.articles.find((a) => a.id === snoozedSoonId)?.snoozed_until,
+    ).toBe(soonTs);
+
+    // 4. Direct article URL (/articles/[id]) remains readable while snoozed
+    const readerData = (await loadReader({
+      locals: { sessionId: 'sess-test' },
+      params: { id: snoozedSoonId },
+      url: new URL(`http://localhost/articles/${snoozedSoonId}`),
+      request: new Request(`http://localhost/articles/${snoozedSoonId}`),
+    } as never)) as { article: { id: string; snoozed_until: number | null } };
+    expect(readerData.article.id).toBe(snoozedSoonId);
+    expect(readerData.article.snoozed_until).toBe(soonTs);
+
+    // 5. /snoozed lists only actively snoozed articles sorted by snoozed_until ASC
+    const snoozedData = (await loadSnoozed({
+      locals: { sessionId: 'sess-test' },
+    } as never)) as {
+      articles: Array<{ id: string; snoozed_until: number }>;
+      total: number;
+    };
+    expect(snoozedData.total).toBe(2);
+    expect(snoozedData.articles.map((a) => a.id)).toEqual([
+      snoozedSoonId,
+      snoozedLaterId,
+    ]);
+
+    // 6. Automatic resurfacing: once snapshotAt >= soonTs, snoozedSoonId reappears without a background job
+    const resurfacedPage = queryGlobalArticlePage<{ id: string }>(db, {
+      snapshotAt: soonTs,
+      limit: 20,
+    });
+    expect(resurfacedPage.articles.map((a) => a.id)).toContain(snoozedSoonId);
+    expect(resurfacedPage.articles.map((a) => a.id)).not.toContain(
+      snoozedLaterId,
+    );
+  });
+});

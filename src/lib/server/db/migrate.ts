@@ -2521,6 +2521,13 @@ const migrations: Migration[] = [
       );
     },
   },
+  {
+    version: 249,
+    name: 'article_snoozed_until',
+    apply: (db) => {
+      ensureColumn(db, 'articles', 'snoozed_until', 'INTEGER');
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {
@@ -2623,6 +2630,7 @@ export function initializeDatabase(): void {
   // Feed clearing is a non-destructive hide operation. Keep a marker so these
   // rows do not crowd the reader's recovery queue.
   ensureColumn(db, 'articles', 'cleared_at', 'INTEGER');
+  ensureColumn(db, 'articles', 'snoozed_until', 'INTEGER');
   ensureColumn(db, 'articles', 'external_url', "TEXT DEFAULT ''");
   ensureColumn(db, 'articles', 'comments_url', "TEXT DEFAULT ''");
   ensureColumn(db, 'articles', 'updated_at', 'INTEGER NOT NULL DEFAULT 0');

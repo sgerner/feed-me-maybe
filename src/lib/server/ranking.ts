@@ -764,13 +764,23 @@ export function buildGlobalStreamFilter(
   const f = options.feedAlias ?? 'f';
 
   const category = normalizeCategory(options.category);
+  const effectiveNow = options.snapshotAt ?? Date.now();
   if (!options.feedId) {
     parts.push(`${f}.enabled = 1`);
     if (!category) {
       parts.push(`COALESCE(${f}.hide_globally, 0) = 0`);
       parts.push(`(${f}.snoozed_until IS NULL OR ${f}.snoozed_until <= ?)`);
-      params.push(options.snapshotAt ?? Date.now());
+      params.push(effectiveNow);
     }
+  }
+  if (options.includeArticleId && options.anchorVisibility !== false) {
+    parts.push(
+      `((${a}.snoozed_until IS NULL OR ${a}.snoozed_until <= ?) OR ${a}.id = ?)`,
+    );
+    params.push(effectiveNow, options.includeArticleId);
+  } else {
+    parts.push(`(${a}.snoozed_until IS NULL OR ${a}.snoozed_until <= ?)`);
+    params.push(effectiveNow);
   }
   if (
     options.visibleSnapshotAt !== undefined &&
@@ -859,7 +869,7 @@ export function buildGlobalStreamFilter(
 const ARTICLE_COLUMNS = `
   a.id, a.feed_id, a.url, a.external_url, a.comments_url, a.title, a.author, a.summary, a.image_url,
   a.enclosure_kind, a.enclosure_duration_seconds, a.categories,
-  a.published_at, a.fetched_at, a.read, a.saved, a.hidden, a.thumbs_up, a.boosted, a.thumbs_down, a.rejected,
+  a.published_at, a.fetched_at, a.read, a.saved, a.hidden, a.snoozed_until, a.thumbs_up, a.boosted, a.thumbs_down, a.rejected,
   a.heuristic_score, a.combined_score,
   f.title as feed_title, f.category as feed_category, f.url as feed_url, f.open_mode as feed_open_mode
 `;

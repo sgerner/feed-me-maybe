@@ -119,6 +119,7 @@ export interface OfflineArticle {
   user_tags?: string[];
   published_at?: number | null;
   fetched_at?: number | null;
+  snoozed_until?: number | null;
   updated_at?: number | null;
   feed_id?: string | null;
   feed_title?: string | null;

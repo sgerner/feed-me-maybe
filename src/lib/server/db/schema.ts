@@ -139,6 +139,7 @@ export const articles = sqliteTable(
     hidden: integer('hidden', { mode: 'boolean' }).notNull().default(false),
     hiddenAt: integer('hidden_at', { mode: 'timestamp' }),
     clearedAt: integer('cleared_at', { mode: 'timestamp' }),
+    snoozedUntil: integer('snoozed_until'),
     thumbsUp: integer('thumbs_up', { mode: 'boolean' })
       .notNull()
       .default(false),
