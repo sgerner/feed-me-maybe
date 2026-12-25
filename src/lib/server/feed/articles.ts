@@ -496,7 +496,7 @@ export function getFeedArticles(
 
   const countResult = db
     .prepare(
-      `SELECT COUNT(*) as count FROM articles a WHERE ${filterWhere.join(' AND ')}`,
+      `SELECT COUNT(*) as count FROM articles a ${visibleIndex} WHERE ${filterWhere.join(' AND ')}`,
     )
     .get(...filterParams) as { count: number };
 
