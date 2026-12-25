@@ -2,6 +2,10 @@ import { createRawSnippet, flushSync, mount, tick, unmount } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setupDomTestEnv, type DomTestEnv } from '#lib/test-utils/dom.ts';
 import { createReactiveProps } from '#lib/test-utils/reactive-props.svelte.ts';
+import {
+  clearSessionExpired,
+  markSessionExpired,
+} from '#lib/client/session-auth.ts';
 import type { CachedArticle, OfflineArticle } from '#lib/offline/types.ts';
 
 const navMocks = vi.hoisted(() => ({
@@ -132,6 +136,7 @@ class MockEventSource {
   readonly url: string;
   onopen: ((event: Event) => void) | null = null;
   onerror: ((event: Event) => void) | null = null;
+  closed = false;
   private listeners = new Map<string, Array<(event: MessageEvent) => void>>();
 
   constructor(url: string) {
@@ -155,7 +160,9 @@ class MockEventSource {
     }
   }
 
-  close(): void {}
+  close(): void {
+    this.closed = true;
+  }
 }
 
 describe('+layout.svelte SSE article_updated targeted upgrades', () => {
@@ -166,7 +173,10 @@ describe('+layout.svelte SSE article_updated targeted upgrades', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    clearSessionExpired();
     MockEventSource.instances = [];
+    pageState.page.url = new URL('http://localhost/');
+    pageState.page.data = { ...layoutData };
     domEnv = setupDomTestEnv();
     Object.defineProperty(document, 'visibilityState', {
       configurable: true,
@@ -182,7 +192,10 @@ describe('+layout.svelte SSE article_updated targeted upgrades', () => {
   });
 
   afterEach(() => {
+    clearSessionExpired();
     (globalThis as Record<string, unknown>).EventSource = originalEventSource;
+    (window as unknown as Record<string, unknown>).EventSource =
+      originalEventSource;
     globalThis.fetch = originalFetch;
     domEnv.cleanup();
   });
@@ -397,5 +410,240 @@ describe('+layout.svelte SSE article_updated targeted upgrades', () => {
     ).toBe(false);
 
     await unmount(component);
+  });
+
+  it('reopens EventSource automatically after clearSessionExpired() and delayed refreshOfflineStatus resolution', async () => {
+    type OfflineSyncStatus = Awaited<
+      ReturnType<typeof offlineMocks.getOfflineSyncStatus>
+    >;
+    let resolveStatus!: (status: OfflineSyncStatus) => void;
+    const baseStatus: OfflineSyncStatus = {
+      pendingCount: 0,
+      state: 'idle',
+      needsSignIn: false,
+      lastSyncedAt: null,
+      nextAttemptAt: null,
+      lastError: null,
+    };
+
+    const component = mount(Layout, {
+      target: domEnv.container,
+      props: {
+        data: layoutData as never,
+        children: createRawSnippet(() => ({
+          render: () => '<div>Main</div>',
+        })),
+      },
+    });
+    flushSync();
+    await tick();
+
+    try {
+      expect(MockEventSource.instances).toHaveLength(1);
+      const initialStream = MockEventSource.instances[0]!;
+      expect(initialStream.closed).toBe(false);
+
+      // Delay offline status while session is expired and recovering.
+      offlineMocks.getOfflineSyncStatus.mockImplementationOnce(() =>
+        Promise.resolve({ ...baseStatus, needsSignIn: true }),
+      );
+      markSessionExpired();
+      flushSync();
+      await tick();
+
+      expect(initialStream.closed).toBe(true);
+      expect(MockEventSource.instances).toHaveLength(1);
+
+      // First recovery attempt resolves with needsSignIn: true -> must stay closed.
+      offlineMocks.getOfflineSyncStatus.mockImplementationOnce(
+        () =>
+          new Promise<OfflineSyncStatus>((resolve) => {
+            resolveStatus = resolve;
+          }),
+      );
+      clearSessionExpired();
+      flushSync();
+      await tick();
+
+      // Still waiting on refreshOfflineStatus: syncNeedsSignIn is still true.
+      expect(MockEventSource.instances).toHaveLength(1);
+
+      resolveStatus({ ...baseStatus, needsSignIn: true });
+      await Promise.resolve();
+      await tick();
+      expect(MockEventSource.instances).toHaveLength(1);
+
+      // Next recovery resolves with needsSignIn: false after a delay -> reopens automatically.
+      offlineMocks.getOfflineSyncStatus.mockImplementationOnce(
+        () =>
+          new Promise<OfflineSyncStatus>((resolve) => {
+            resolveStatus = resolve;
+          }),
+      );
+      clearSessionExpired();
+      flushSync();
+      await tick();
+      expect(MockEventSource.instances).toHaveLength(1);
+
+      resolveStatus({ ...baseStatus, needsSignIn: false });
+      await vi.waitFor(() => {
+        expect(MockEventSource.instances).toHaveLength(2);
+      });
+      expect(MockEventSource.instances[1]!.url).toBe('/api/events');
+      expect(MockEventSource.instances[1]!.closed).toBe(false);
+    } finally {
+      await unmount(component);
+    }
+  });
+
+  it('reopens a disconnected EventSource on window focus and clears stale reconnect timers', async () => {
+    vi.useFakeTimers();
+    const consoleErrorSpy = vi
+      .spyOn(console, 'error')
+      .mockImplementation(() => {});
+    fetchSpy.mockResolvedValue(new Response(null, { status: 503 }));
+
+    const component = mount(Layout, {
+      target: domEnv.container,
+      props: {
+        data: layoutData as never,
+        children: createRawSnippet(() => ({
+          render: () => '<div>Main</div>',
+        })),
+      },
+    });
+    flushSync();
+    await tick();
+
+    try {
+      expect(MockEventSource.instances).toHaveLength(1);
+      const initialStream = MockEventSource.instances[0]!;
+
+      // Focusing while already connected must leave the existing stream untouched.
+      window.dispatchEvent(new Event('focus'));
+      flushSync();
+      await tick();
+      expect(MockEventSource.instances).toHaveLength(1);
+      expect(initialStream.closed).toBe(false);
+
+      // Simulate a transient disconnect that schedules a backoff reconnect timer.
+      initialStream.onerror?.(new Event('error'));
+      await Promise.resolve();
+      await Promise.resolve();
+      await tick();
+      expect(initialStream.closed).toBe(true);
+      expect(MockEventSource.instances).toHaveLength(1);
+
+      // Focusing the window reconnects immediately instead of waiting for backoff.
+      window.dispatchEvent(new Event('focus'));
+      flushSync();
+      await tick();
+      expect(MockEventSource.instances).toHaveLength(2);
+      const reconnectedStream = MockEventSource.instances[1]!;
+      expect(reconnectedStream.closed).toBe(false);
+
+      // Advancing past the old backoff window must not create a duplicate connection.
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(MockEventSource.instances).toHaveLength(2);
+    } finally {
+      consoleErrorSpy.mockRestore();
+      vi.useRealTimers();
+      await unmount(component);
+    }
+  });
+
+  it('does not reconnect on recovery or focus while offline, in Data Saver mode, or logged out', async () => {
+    const originalOnLineDescriptor = Object.getOwnPropertyDescriptor(
+      navigator,
+      'onLine',
+    );
+    const originalConnectionDescriptor = Object.getOwnPropertyDescriptor(
+      navigator,
+      'connection',
+    );
+    let online = true;
+    let saveData = false;
+    Object.defineProperty(navigator, 'onLine', {
+      configurable: true,
+      get: () => online,
+    });
+    Object.defineProperty(navigator, 'connection', {
+      configurable: true,
+      get: () => ({ saveData }),
+    });
+
+    const props = createReactiveProps({
+      data: layoutData as never,
+      children: createRawSnippet(() => ({
+        render: () => '<div>Main</div>',
+      })),
+    });
+    const component = mount(Layout, { target: domEnv.container, props });
+    flushSync();
+    await tick();
+
+    try {
+      expect(MockEventSource.instances).toHaveLength(1);
+
+      // Offline mode: expire, go offline, recover, and focus -> must not open a stream.
+      markSessionExpired();
+      flushSync();
+      await tick();
+      expect(MockEventSource.instances[0]!.closed).toBe(true);
+
+      online = false;
+      window.dispatchEvent(new Event('offline'));
+      clearSessionExpired();
+      flushSync();
+      await tick();
+      window.dispatchEvent(new Event('focus'));
+      flushSync();
+      await tick();
+      expect(MockEventSource.instances).toHaveLength(1);
+
+      // Data Saver mode: return online with saveData enabled -> must not open EventSource.
+      saveData = true;
+      online = true;
+      fetchSpy.mockResolvedValue(new Response(null, { status: 204 }));
+      window.dispatchEvent(new Event('online'));
+      window.dispatchEvent(new Event('focus'));
+      await Promise.resolve();
+      await tick();
+      expect(MockEventSource.instances).toHaveLength(1);
+
+      // Disable Data Saver, then enter unauthenticated route (/login -> showAppShell = false).
+      saveData = false;
+      pageState.page.url = new URL('http://localhost/login');
+      props.data = { ...layoutData, sessionId: undefined } as never;
+      flushSync();
+      await tick();
+
+      markSessionExpired();
+      flushSync();
+      await tick();
+      clearSessionExpired();
+      flushSync();
+      await tick();
+      window.dispatchEvent(new Event('focus'));
+      flushSync();
+      await tick();
+      expect(MockEventSource.instances).toHaveLength(1);
+    } finally {
+      if (originalOnLineDescriptor) {
+        Object.defineProperty(navigator, 'onLine', originalOnLineDescriptor);
+      } else {
+        delete (navigator as unknown as Record<string, unknown>).onLine;
+      }
+      if (originalConnectionDescriptor) {
+        Object.defineProperty(
+          navigator,
+          'connection',
+          originalConnectionDescriptor,
+        );
+      } else {
+        delete (navigator as unknown as Record<string, unknown>).connection;
+      }
+      await unmount(component);
+    }
   });
 });
