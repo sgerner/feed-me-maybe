@@ -36,7 +36,7 @@ function createStatusDb() {
       get: vi.fn(() => {
         if (sql.includes('FROM feeds')) return { c: 2 };
         if (sql.includes('FROM articles')) {
-          return sql.includes('COUNT(jev_score)')
+          return sql.includes('total - missing AS scored')
             ? { total: 3, scored: 1, missing: 2 }
             : { c: 3 };
         }
@@ -156,7 +156,7 @@ describe('settings status page load', () => {
             return { due: futureCooldown };
           }
           if (sql.includes('FROM feeds')) return { c: 1 };
-          if (sql.includes('COUNT(jev_score)')) {
+          if (sql.includes('total - missing AS scored')) {
             return { total: 1, scored: 0, missing: 1 };
           }
           if (sql.includes('FROM articles')) return { c: 1 };
@@ -214,7 +214,7 @@ describe('settings status page load', () => {
             return { due: futureCooldown };
           }
           if (sql.includes('FROM feeds')) return { c: 1 };
-          if (sql.includes('COUNT(jev_score)')) {
+          if (sql.includes('total - missing AS scored')) {
             return { total: 1, scored: 1, missing: 0 };
           }
           if (sql.includes('FROM articles')) return { c: 1 };
@@ -239,7 +239,7 @@ describe('settings status page load', () => {
       prepare: vi.fn((sql: string) => ({
         get: vi.fn((param?: string) => {
           if (sql.includes('FROM feeds')) return { c: 3 };
-          if (sql.includes('COUNT(jev_score)')) {
+          if (sql.includes('total - missing AS scored')) {
             return { total: 6, scored: 6, missing: 0 };
           }
           if (sql.includes('FROM articles')) return { c: 6 };
@@ -428,7 +428,7 @@ describe('settings status page load', () => {
         return {
           get: vi.fn(() => {
             if (sql.includes('FROM feeds')) return { c: 1 };
-            if (sql.includes('COUNT(jev_score)')) {
+            if (sql.includes('total - missing AS scored')) {
               return { total: 0, scored: 0, missing: 0 };
             }
             if (sql.includes('FROM articles')) return { c: 0 };
@@ -491,7 +491,7 @@ describe('settings status page load', () => {
             return { count: 1 };
           }
           if (sql.includes('FROM feeds')) return { c: 4 };
-          if (sql.includes('COUNT(jev_score)')) {
+          if (sql.includes('total - missing AS scored')) {
             return { total: 10, scored: 10, missing: 0 };
           }
           if (sql.includes('FROM articles')) return { c: 10 };
@@ -564,7 +564,7 @@ describe('settings status page load', () => {
         return {
           get: vi.fn(() => {
             if (sql.includes('FROM feeds')) return { c: 3 };
-            if (sql.includes('COUNT(jev_score)')) {
+            if (sql.includes('total - missing AS scored')) {
               return { total: 0, scored: 0, missing: 0 };
             }
             if (sql.includes('FROM articles')) return { c: 0 };
@@ -652,7 +652,7 @@ describe('settings status page load', () => {
         prepare: vi.fn((sql: string) => ({
           get: vi.fn(() => {
             if (sql.includes('FROM feeds')) return { c: 1 };
-            if (sql.includes('COUNT(jev_score)')) {
+            if (sql.includes('total - missing AS scored')) {
               return { total: 0, scored: 0, missing: 0 };
             }
             if (sql.includes('FROM articles')) return { c: 0 };
@@ -779,7 +779,7 @@ describe('settings status page load', () => {
             return { retryable_count: 2 };
           }
           if (sql.includes('FROM feeds')) return { c: 3 };
-          if (sql.includes('COUNT(jev_score)')) {
+          if (sql.includes('total - missing AS scored')) {
             return { total: 10, scored: 8, missing: 2 };
           }
           if (sql.includes('FROM articles')) return { c: 10 };
@@ -969,6 +969,7 @@ describe('settings status page load', () => {
           jev_error TEXT,
           jev_processed_at INTEGER
         );
+        CREATE INDEX idx_articles_visible_order ON articles (id) WHERE hidden = 0;
         CREATE TABLE jobs (
           id TEXT PRIMARY KEY,
           type TEXT NOT NULL,
@@ -1101,7 +1102,7 @@ describe('settings status page load', () => {
       prepare: vi.fn((sql: string) => ({
         get: vi.fn(() => {
           if (sql.includes('FROM feeds')) return { c: 5 };
-          if (sql.includes('COUNT(jev_score)')) {
+          if (sql.includes('total - missing AS scored')) {
             return { total: 0, scored: 0, missing: 0 };
           }
           if (sql.includes('FROM articles')) return { c: 0 };
@@ -1224,7 +1225,7 @@ describe('settings status page load', () => {
         get: vi.fn(() => {
           if (sql.includes('AS retryable_count')) return { retryable_count: 1 };
           if (sql.includes('FROM feeds')) return { c: 2 };
-          if (sql.includes('COUNT(jev_score)')) {
+          if (sql.includes('total - missing AS scored')) {
             return { total: 4, scored: 3, missing: 1 };
           }
           if (sql.includes('FROM articles')) return { c: 4 };
@@ -1372,7 +1373,7 @@ describe('settings status page load', () => {
       prepare: vi.fn((sql: string) => ({
         get: vi.fn(() => {
           if (sql.includes('FROM feeds')) return { c: 4 };
-          if (sql.includes('COUNT(jev_score)')) {
+          if (sql.includes('total - missing AS scored')) {
             return { total: 0, scored: 0, missing: 0 };
           }
           if (sql.includes('FROM articles')) return { c: 0 };
@@ -1511,7 +1512,7 @@ describe('settings status page load', () => {
         prepare: vi.fn((sql: string) => ({
           get: vi.fn(() => {
             if (sql.includes('FROM feeds')) return { c: 0 };
-            if (sql.includes('COUNT(jev_score)')) {
+            if (sql.includes('total - missing AS scored')) {
               return { total: 0, scored: 0, missing: 0 };
             }
             if (sql.includes('FROM articles')) return { c: 0 };
