@@ -35,13 +35,25 @@ export const load: LayoutServerLoad = async ({ locals, depends, url }) => {
       SELECT f.id, f.url, f.site_url, f.title, f.icon_url, f.category, f.enabled,
              f.poll_suspended_reason, f.last_http_status, f.redirected_from_url,
              f.error_count, f.last_fetch_status, f.last_fetch_at, f.last_error,
-             COALESCE(SUM(CASE WHEN a.cleared_at IS NULL AND a.read = 0 AND a.hidden = 0 AND COALESCE(a.rejected, 0) = 0 AND a.thumbs_down = 0 THEN 1 ELSE 0 END), 0) AS unread_count,
-             COALESCE(SUM(CASE WHEN a.saved = 1 THEN 1 ELSE 0 END), 0) AS saved_count,
-             COALESCE(SUM(CASE WHEN (a.cleared_at IS NULL OR a.saved = 1) AND a.hidden = 0 AND COALESCE(a.rejected, 0) = 0 AND a.thumbs_down = 0 THEN 1 ELSE 0 END), 0) AS visible_count
+             COALESCE(v.unread_count, 0) AS unread_count,
+             COALESCE(s.saved_count, 0) AS saved_count,
+             COALESCE(v.visible_count, 0) AS visible_count
       FROM feeds f
-      LEFT JOIN articles a ON a.feed_id = f.id AND (a.cleared_at IS NULL OR a.saved = 1)
+      LEFT JOIN (
+        SELECT feed_id, COUNT(*) AS visible_count,
+               SUM(cleared_at IS NULL AND read = 0) AS unread_count
+        FROM articles INDEXED BY idx_articles_feed_visible_order
+        WHERE hidden = 0 AND rejected = 0 AND thumbs_down = 0
+          AND (cleared_at IS NULL OR saved = 1)
+        GROUP BY feed_id
+      ) v ON v.feed_id = f.id
+      LEFT JOIN (
+        SELECT feed_id, COUNT(*) AS saved_count
+        FROM articles INDEXED BY idx_articles_saved_order
+        WHERE saved = 1
+        GROUP BY feed_id
+      ) s ON s.feed_id = f.id
       WHERE ${excludeSavedPagesFeedSql('f', db)}
-      GROUP BY f.id
       ORDER BY COALESCE(NULLIF(TRIM(f.title), ''), f.url) COLLATE NOCASE ASC
     `,
       )

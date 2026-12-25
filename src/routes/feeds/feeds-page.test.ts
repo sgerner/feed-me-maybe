@@ -264,8 +264,10 @@ describe('/feeds +page.server load', () => {
       health_status: 'healthy',
       is_dormant: false,
       posts_30d: 10,
+      tracked_30d: 10,
       posts_per_week: 2.3,
       read_count_30d: 3,
+      read_rate_30d: 30,
       hidden_count_30d: 6,
       hidden_rate_30d: 60,
       effective_poll_interval_mins: 60,
@@ -278,7 +280,9 @@ describe('/feeds +page.server load', () => {
       last_activity_at: undatedFetchedAt,
       last_activity_undated: true,
       posts_30d: 1,
+      tracked_30d: 1,
       read_count_30d: 1,
+      read_rate_30d: 100,
     });
     expect(byId.get('f-dormant-empty')).toMatchObject({
       health_status: 'dormant',
@@ -286,6 +290,8 @@ describe('/feeds +page.server load', () => {
       unread_count: 0,
       visible_count: 0,
       total_items: 0,
+      tracked_30d: 0,
+      read_rate_30d: null,
       last_activity_at: null,
       effective_poll_interval_mins: 120,
       quiet_backoff_multiplier: 4,
@@ -294,6 +300,8 @@ describe('/feeds +page.server load', () => {
       health_status: 'dormant',
       is_dormant: true,
       total_items: 1,
+      tracked_30d: 0,
+      read_rate_30d: null,
       last_activity_at: dormantOldAt,
       last_activity_undated: false,
     });
@@ -323,6 +331,129 @@ describe('/feeds +page.server load', () => {
       { id: 'f-noisy', enabled: 1 },
       { id: 'f-undated', enabled: 1 },
     ]);
+  });
+
+  it('computes read_rate_30d with rounding, excludes cleared articles via tracked_30d, and returns null when tracked_30d is zero', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+    const dayMs = 24 * 60 * 60 * 1000;
+
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, category, enabled, error_count, last_fetch_status, last_fetch_at, last_error, created_at, updated_at
+      ) VALUES
+        ('f-partial', 'https://partial.example/rss', 'Partial Read', 'Tech', 1, 0, 'success', ?, '', ?, ?),
+        ('f-cleared-only', 'https://cleared.example/rss', 'Cleared Only', 'News', 1, 0, 'success', ?, '', ?, ?)`,
+    ).run(now, now, now, now, now, now);
+
+    const insertArt = db.prepare(
+      `INSERT INTO articles (
+        id, feed_id, guid, url, title, published_at, read, hidden, rejected, thumbs_down, cleared_at, fetched_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?)`,
+    );
+
+    // f-partial: 3 tracked (2 read => 67%) + 2 cleared (should not count in tracked_30d or read_count_30d)
+    insertArt.run(
+      'p-1',
+      'f-partial',
+      'gp-1',
+      'https://partial.example/1',
+      'Tracked Read 1',
+      now - dayMs,
+      1,
+      null,
+      now - dayMs,
+      now - dayMs,
+      now - dayMs,
+    );
+    insertArt.run(
+      'p-2',
+      'f-partial',
+      'gp-2',
+      'https://partial.example/2',
+      'Tracked Read 2',
+      now - 2 * dayMs,
+      1,
+      null,
+      now - 2 * dayMs,
+      now - 2 * dayMs,
+      now - 2 * dayMs,
+    );
+    insertArt.run(
+      'p-3',
+      'f-partial',
+      'gp-3',
+      'https://partial.example/3',
+      'Tracked Unread',
+      now - 3 * dayMs,
+      0,
+      null,
+      now - 3 * dayMs,
+      now - 3 * dayMs,
+      now - 3 * dayMs,
+    );
+    insertArt.run(
+      'p-4',
+      'f-partial',
+      'gp-4',
+      'https://partial.example/4',
+      'Cleared Unread',
+      now - 4 * dayMs,
+      0,
+      now - dayMs,
+      now - 4 * dayMs,
+      now - 4 * dayMs,
+      now - 4 * dayMs,
+    );
+    insertArt.run(
+      'p-5',
+      'f-partial',
+      'gp-5',
+      'https://partial.example/5',
+      'Cleared Read',
+      now - 5 * dayMs,
+      1,
+      now - dayMs,
+      now - 5 * dayMs,
+      now - 5 * dayMs,
+      now - 5 * dayMs,
+    );
+
+    // f-cleared-only: posts exist in 30d, but all are cleared => tracked_30d = 0, read_rate_30d = null
+    insertArt.run(
+      'c-1',
+      'f-cleared-only',
+      'gc-1',
+      'https://cleared.example/1',
+      'Cleared Item',
+      now - dayMs,
+      1,
+      now - 1000,
+      now - dayMs,
+      now - dayMs,
+      now - dayMs,
+    );
+
+    const data = (await load({
+      locals: { sessionId: 'sess-read-rate' },
+    } as Parameters<typeof load>[0])) as {
+      feeds: Array<Record<string, unknown>>;
+    };
+
+    const byId = new Map(data.feeds.map((f) => [f.id as string, f]));
+    expect(byId.get('f-partial')).toMatchObject({
+      posts_30d: 5,
+      tracked_30d: 3,
+      read_count_30d: 2,
+      read_rate_30d: 67,
+    });
+    expect(byId.get('f-cleared-only')).toMatchObject({
+      posts_30d: 1,
+      tracked_30d: 0,
+      read_count_30d: 0,
+      read_rate_30d: null,
+    });
   });
 
   it('trims and bounds the subscribe query parameter into initialSubscribeUrl and preserves it across login returnTo', async () => {

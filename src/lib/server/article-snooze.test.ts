@@ -66,13 +66,13 @@ describe('per-article preset snooze (articles.snoozed_until)', () => {
     expect(isValidArticleSnoozeTimestamp('123456', now)).toBe(false);
   });
 
-  it('adds nullable articles.snoozed_until via migration 249 on fresh and upgraded databases', async () => {
+  it('adds nullable articles.snoozed_until via migration 250 on fresh and upgraded databases', async () => {
     const { initializeDatabase, runVersionedMigrations } =
       await import('#lib/server/db/migrate.ts');
     const db = testDb.db;
     const now = Date.now();
 
-    db.prepare('DELETE FROM schema_migrations WHERE version = 249').run();
+    db.prepare('DELETE FROM schema_migrations WHERE version = 250').run();
     initializeDatabase();
     runVersionedMigrations();
     initializeDatabase();
@@ -89,16 +89,16 @@ describe('per-article preset snooze (articles.snoozed_until)', () => {
     expect(snoozedCol?.dflt_value).toBeNull();
 
     const feedId = insertTestFeed(db, {
-      id: 'feed-mig-249',
+      id: 'feed-mig-250',
       title: 'Migration Feed',
-      url: 'https://mig249.example/rss',
+      url: 'https://mig250.example/rss',
       now,
     });
     const articleId = insertTestArticle(db, {
-      id: 'art-mig-249',
+      id: 'art-mig-250',
       feedId,
       title: 'Default Snooze Null',
-      url: 'https://mig249.example/1',
+      url: 'https://mig250.example/1',
       now,
     });
     const row = db

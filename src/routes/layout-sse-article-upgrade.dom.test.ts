@@ -1,6 +1,7 @@
 import { createRawSnippet, flushSync, mount, tick, unmount } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setupDomTestEnv, type DomTestEnv } from '#lib/test-utils/dom.ts';
+import { createReactiveProps } from '#lib/test-utils/reactive-props.svelte.ts';
 import type { CachedArticle, OfflineArticle } from '#lib/offline/types.ts';
 
 const navMocks = vi.hoisted(() => ({
@@ -184,6 +185,23 @@ describe('+layout.svelte SSE article_updated targeted upgrades', () => {
     (globalThis as Record<string, unknown>).EventSource = originalEventSource;
     globalThis.fetch = originalFetch;
     domEnv.cleanup();
+  });
+
+  it('keeps one event stream open when layout data reloads', async () => {
+    const props = createReactiveProps({
+      data: layoutData as never,
+      children: createRawSnippet(() => ({ render: () => '<div>Main</div>' })),
+    });
+    const component = mount(Layout, { target: domEnv.container, props });
+    flushSync();
+    await tick();
+
+    props.data = { ...layoutData, totalFeeds: 1 } as never;
+    flushSync();
+    await tick();
+
+    expect(MockEventSource.instances).toHaveLength(1);
+    await unmount(component);
   });
 
   it('updates only the target cached article inline when article_updated includes content without triggering GET /api/offline/articles', async () => {

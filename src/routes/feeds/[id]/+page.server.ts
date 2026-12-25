@@ -65,7 +65,8 @@ export const load: PageServerLoad = async ({ locals, params, url }) => {
   const rawFeed = db
     .prepare(
       `SELECT f.*,
-              (SELECT COUNT(*) FROM articles a WHERE a.feed_id = f.id AND COALESCE(a.saved, 0) = 1) AS saved_count
+              (SELECT COUNT(*) FROM articles INDEXED BY idx_articles_saved_order
+               WHERE saved = 1 AND feed_id = f.id) AS saved_count
        FROM feeds f
        WHERE f.id = ?
          AND ${excludeSavedPagesFeedSql('f', db)}`,
@@ -100,24 +101,28 @@ export const load: PageServerLoad = async ({ locals, params, url }) => {
     last_error: feedHealth?.lastError || safeLastError,
   };
 
+  const previewOrder = `
+    CASE
+      WHEN hidden = 0 AND rejected = 0 AND thumbs_down = 0 AND cleared_at IS NULL
+      THEN 0
+      ELSE 1
+    END ASC,
+    COALESCE(published_at, fetched_at) DESC,
+    fetched_at DESC,
+    id DESC`;
   const previewArticles = (
     db
       .prepare(
-        `SELECT id, title, url, external_url, COALESCE(hidden, 0) AS hidden
+        // Pick the 25 ids from a covering index before reading any wide article row.
+        `SELECT id, title, url, external_url, hidden
          FROM articles
-         WHERE feed_id = ?
-         ORDER BY CASE
-                    WHEN COALESCE(hidden, 0) = 0
-                      AND COALESCE(rejected, 0) = 0
-                      AND COALESCE(thumbs_down, 0) = 0
-                      AND cleared_at IS NULL
-                    THEN 0
-                    ELSE 1
-                  END ASC,
-                  COALESCE(published_at, fetched_at) DESC,
-                  fetched_at DESC,
-                  id DESC
-         LIMIT 25`,
+         WHERE id IN (
+           SELECT id FROM articles
+           WHERE feed_id = ?
+           ORDER BY ${previewOrder}
+           LIMIT 25
+         )
+         ORDER BY ${previewOrder}`,
       )
       .all(feedId) as PreviewSampleArticle[]
   ).map((row) => ({

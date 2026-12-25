@@ -495,7 +495,7 @@ describe('POST /api/articles/mark-read and markArticlesReadByScope', () => {
       .all(now - 7 * MS_PER_DAY) as Array<{ detail: string }>;
     const details = plan.map((row) => row.detail).join('\n');
     expect(details).toMatch(
-      /idx_articles_(search_counts|effective_publication)/,
+      /idx_articles_(search_counts|effective_publication|feed_stats)/,
     );
   });
 

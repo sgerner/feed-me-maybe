@@ -118,8 +118,10 @@
     last_activity_at?: number | null;
     last_activity_undated?: boolean;
     posts_30d?: number;
+    tracked_30d?: number;
     posts_per_week?: number;
     read_count_30d?: number;
+    read_rate_30d?: number | null;
     hidden_count_30d?: number;
     hidden_rate_30d?: number;
     is_dormant?: boolean;
@@ -130,10 +132,21 @@
   type StatusFilter =
     'all' | 'active' | 'dormant' | 'suspended' | 'paused' | 'errored';
   type FeedSort =
-    'category' | 'errors' | 'oldest_post' | 'volume' | 'noise' | 'last_sync';
+    | 'category'
+    | 'unread'
+    | 'read_rate'
+    | 'errors'
+    | 'oldest_post'
+    | 'volume'
+    | 'noise'
+    | 'last_sync';
+
+  const MIN_READ_RATE_SAMPLE = 3;
 
   const SORT_OPTIONS: Array<{ value: FeedSort; label: string }> = [
     { value: 'category', label: 'Category' },
+    { value: 'unread', label: 'Unread' },
+    { value: 'read_rate', label: 'Lowest read rate' },
     { value: 'errors', label: 'Errors' },
     { value: 'oldest_post', label: 'Oldest post' },
     { value: 'volume', label: 'Volume' },
@@ -1137,8 +1150,68 @@
     });
   }
 
+  function resolveTracked30d(feed: Feed): number {
+    const raw = feed.tracked_30d;
+    if (typeof raw === 'number' && Number.isFinite(raw)) {
+      return Math.max(0, raw);
+    }
+    return 0;
+  }
+
+  function resolveReadRate30d(feed: Feed): number | null {
+    const raw = feed.read_rate_30d;
+    if (typeof raw === 'number' && Number.isFinite(raw)) {
+      return raw;
+    }
+    return null;
+  }
+
+  function resolveReadRateTier(
+    tracked30d: number,
+    readRate30d: number | null,
+  ): number {
+    if (readRate30d === null || tracked30d <= 0) return 2;
+    if (tracked30d >= MIN_READ_RATE_SAMPLE) return 0;
+    return 1;
+  }
+
+  function formatRead30dLabel(feed: Feed): string {
+    const count = Number(feed.read_count_30d ?? 0);
+    const rate = resolveReadRate30d(feed);
+    return rate !== null ? `${count} read (${rate}%)` : `${count} read`;
+  }
+
   const sortedFeeds = $derived.by(() => {
     const list = [...filteredFeeds];
+    if (sortBy === 'unread') {
+      return list.sort((a, b) => {
+        const unreadDiff =
+          Number(b.unread_count || 0) - Number(a.unread_count || 0);
+        if (unreadDiff !== 0) return unreadDiff;
+        const recentDiff = Number(b.posts_30d ?? 0) - Number(a.posts_30d ?? 0);
+        if (recentDiff !== 0) return recentDiff;
+        return compareFeedTitle(a, b);
+      });
+    }
+    if (sortBy === 'read_rate') {
+      return list.sort((a, b) => {
+        const aTracked = resolveTracked30d(a);
+        const bTracked = resolveTracked30d(b);
+        const aRate = resolveReadRate30d(a);
+        const bRate = resolveReadRate30d(b);
+        const aTier = resolveReadRateTier(aTracked, aRate);
+        const bTier = resolveReadRateTier(bTracked, bRate);
+        if (aTier !== bTier) return aTier - bTier;
+        if (aTier < 2 && aRate !== null && bRate !== null && aRate !== bRate) {
+          return aRate - bRate;
+        }
+        const unreadDiff =
+          Number(b.unread_count || 0) - Number(a.unread_count || 0);
+        if (unreadDiff !== 0) return unreadDiff;
+        if (bTracked !== aTracked) return bTracked - aTracked;
+        return compareFeedTitle(a, b);
+      });
+    }
     if (sortBy === 'errors') {
       return list.sort((a, b) => {
         const errDiff = Number(b.error_count || 0) - Number(a.error_count || 0);
@@ -3333,11 +3406,11 @@
             class="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-surface-300"
           >
             <span>Last post: {formatLastPostLabel(feed)}</span>
-            {#if feed.posts_per_week !== undefined || feed.read_count_30d !== undefined || feed.hidden_rate_30d !== undefined}
+            {#if feed.posts_per_week !== undefined || feed.read_count_30d !== undefined || feed.read_rate_30d != null || feed.hidden_rate_30d !== undefined}
               <span class="text-surface-400">
-                · 30d: {formatWeeklyCadence(feed.posts_per_week)} · {Number(
-                  feed.read_count_30d ?? 0,
-                )} read · {Number(feed.hidden_rate_30d ?? 0)}% hidden
+                · 30d: {formatWeeklyCadence(feed.posts_per_week)} · {formatRead30dLabel(
+                  feed,
+                )} · {Number(feed.hidden_rate_30d ?? 0)}% hidden
               </span>
             {/if}
             {#if Boolean(feed.enabled) && !isSuspendedFeed(feed) && Number(feed.quiet_backoff_multiplier ?? 1) > 1}

@@ -1542,6 +1542,41 @@ describe('snapshot score watermarks on ranked continuation pages', () => {
     expect(getScoreHistoryWatermark(db)).toBe(watermarkBeforePrune);
   });
 
+  it('prunes old machine-archived phrases but keeps phrases the user removed', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { pruneOperationalHistory } = await import('#lib/server/logging.ts');
+    const db = getDb();
+    const now = Date.now();
+    const dayMs = 86_400_000;
+    const insert = db.prepare(
+      `INSERT INTO user_preference_memory_archive
+         (original_id, label, type, polarity, strength, evidence_count,
+          last_reinforced, created_at, archive_reason, archived_at)
+       VALUES (?, ?, ?, 'positive', 1, 1, ?, ?, ?, ?)`,
+    );
+    for (const [id, type, reason, ageDays] of [
+      ['old-machine', 'phrase', 'cleanup', 91],
+      ['new-machine', 'phrase', 'cleanup', 89],
+      ['old-topic', 'topic', 'cleanup', 91],
+      ['old-deleted', 'phrase', 'user_deleted', 91],
+      ['old-reset', 'phrase', 'reset_training', 91],
+    ] as const) {
+      const at = now - ageDays * dayMs;
+      insert.run(id, id, type, at, at, reason, at);
+    }
+
+    pruneOperationalHistory(now);
+
+    expect(
+      db
+        .prepare(
+          'SELECT original_id FROM user_preference_memory_archive ORDER BY original_id',
+        )
+        .pluck()
+        .all(),
+    ).toEqual(['new-machine', 'old-deleted', 'old-reset', 'old-topic']);
+  });
+
   it('preserves feed_rank diversity positions and returns Page 2 saved bookmarks when clearing a feed mid-pagination', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { clearFeedArticles } = await import('./feed-management');

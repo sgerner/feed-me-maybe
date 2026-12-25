@@ -2523,6 +2523,23 @@ const migrations: Migration[] = [
   },
   {
     version: 249,
+    name: 'server_query_covering_indexes',
+    apply: (db) => {
+      // Article rows are wide (inline bodies), so counts and predicates that must read
+      // trailing columns are expensive unless an index covers them.
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_articles_feed_stats
+          ON articles(feed_id, published_at, fetched_at, read, hidden, rejected,
+                      thumbs_down, cleared_at, id);
+        DROP INDEX IF EXISTS idx_articles_feed_id;
+        CREATE INDEX IF NOT EXISTS idx_articles_jev_errors
+          ON articles(jev_processed_at DESC, id DESC)
+          WHERE jev_error != '';
+      `);
+    },
+  },
+  {
+    version: 250,
     name: 'article_snoozed_until',
     apply: (db) => {
       ensureColumn(db, 'articles', 'snoozed_until', 'INTEGER');
@@ -2728,9 +2745,6 @@ export function initializeDatabase(): void {
   runVersionedMigrations();
   repairPostV18MetadataAndSearchTitles(db);
 
-  db.prepare(
-    'CREATE INDEX IF NOT EXISTS idx_articles_feed_id ON articles(feed_id)',
-  ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_articles_published_at ON articles(published_at DESC)',
   ).run();
