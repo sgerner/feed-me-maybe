@@ -66,7 +66,10 @@
       offlineFallback?: boolean;
     };
   } = $props();
-  let articles = $state<Article[]>([]);
+  // Seeded from the load so server rendering includes the stories.
+  let articles = $state<Article[]>(
+    untrack(() => (hasSyntheticOfflineFallback(data) ? [] : data.articles)),
+  );
   let liveUnreadArticleIds = $state<string[]>([]);
   let _snapshotCountDelta = $state(0);
   let _baseUnreadCount = $state(0);
