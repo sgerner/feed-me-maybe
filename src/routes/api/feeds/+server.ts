@@ -240,7 +240,8 @@ export const GET: RequestHandler = async ({ locals }) => {
               f.error_count, f.poll_suspended_reason, f.last_http_status, f.redirected_from_url, f.last_fetch_status, f.last_fetch_at, f.last_error,
               f.source_type, f.source_metadata, f.created_at, f.updated_at,
               COUNT(CASE WHEN COALESCE(a.read, 0) = 0 AND COALESCE(a.hidden, 0) = 0 AND COALESCE(a.rejected, 0) = 0 AND COALESCE(a.thumbs_down, 0) = 0 THEN 1 END) AS unread_count,
-              COUNT(CASE WHEN COALESCE(a.saved, 0) = 1 THEN 1 END) AS saved_count,
+              (SELECT COUNT(*) FROM articles INDEXED BY idx_articles_saved_order
+               WHERE saved = 1 AND feed_id = f.id) AS saved_count,
               COUNT(CASE WHEN COALESCE(a.hidden, 0) = 0 AND COALESCE(a.rejected, 0) = 0 AND COALESCE(a.thumbs_down, 0) = 0 THEN 1 END) AS visible_count,
               COUNT(a.id) AS article_count,
               MAX(a.published_at) AS last_published_at

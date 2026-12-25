@@ -276,7 +276,7 @@ export const load: PageServerLoad = async ({ locals }) => {
       .prepare(
         `SELECT id, title, jev_error, jev_processed_at
        FROM articles
-       WHERE COALESCE(jev_error, '') != ''
+       WHERE jev_error != ''
        ORDER BY jev_processed_at DESC, id DESC
        LIMIT 10`,
       )
@@ -313,24 +313,25 @@ export const load: PageServerLoad = async ({ locals }) => {
     .all() as Array<{ status: string; count: number }>;
   const retryableJevRow = db
     .prepare(
-      `SELECT COUNT(DISTINCT a.id) AS retryable_count
-       FROM articles a
+      `SELECT COUNT(*) AS retryable_count
+       FROM articles a INDEXED BY idx_articles_visible_order
        JOIN feeds f ON f.id = a.feed_id
-       LEFT JOIN jobs j
-         ON j.type = ?
-        AND j.status = 'failed'
-        AND CASE WHEN json_valid(j.payload) = 1
-                 THEN json_extract(j.payload, '$.articleId') END = +a.id
        WHERE f.enabled = 1
          AND a.cleared_at IS NULL
-         AND COALESCE(a.hidden, 0) = 0
-         AND COALESCE(a.rejected, 0) = 0
-         AND COALESCE(a.thumbs_down, 0) = 0
+         AND a.hidden = 0
+         AND a.rejected = 0
+         AND a.thumbs_down = 0
+         AND (a.jev_score IS NULL OR a.jev_error != '')
          AND (
-           j.id IS NOT NULL
-           OR (a.jev_score IS NULL AND COALESCE(a.jev_error, '') != '')
+           (a.jev_score IS NULL AND a.jev_error != '')
+           OR EXISTS (
+             SELECT 1 FROM jobs j
+             WHERE j.type = ?
+               AND j.status = 'failed'
+               AND CASE WHEN json_valid(j.payload) = 1
+                        THEN json_extract(j.payload, '$.articleId') END = +a.id
+           )
          )
-         AND (a.jev_score IS NULL OR COALESCE(a.jev_error, '') != '')
          AND NOT EXISTS (
            SELECT 1 FROM jobs active
            WHERE active.type = ?
@@ -387,10 +388,11 @@ export const load: PageServerLoad = async ({ locals }) => {
     ...(db
       .prepare(
         `
-      SELECT COUNT(*) AS total,
-        COUNT(jev_score) AS scored,
-        SUM(CASE WHEN jev_score IS NULL THEN 1 ELSE 0 END) AS missing
-      FROM articles
+      SELECT total, total - missing AS scored, missing
+      FROM (
+        SELECT (SELECT COUNT(*) FROM articles) AS total,
+               (SELECT COUNT(*) FROM articles WHERE jev_score IS NULL) AS missing
+      )
     `,
       )
       .get() as { total: number; scored: number; missing: number | null }),

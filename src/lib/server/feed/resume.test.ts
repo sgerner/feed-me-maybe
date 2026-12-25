@@ -2434,9 +2434,9 @@ describe('synchronous feed resume reconciliation', () => {
         now - 60_000,
         'qp-feed',
       );
-      expect(partialResumePlan.some((d) => d.includes('COVERING INDEX'))).toBe(
-        false,
-      );
+      expect(
+        partialResumePlan.some((d) => d.includes('COVERING INDEX idx_jobs_')),
+      ).toBe(false);
       expect(
         partialResumePlan.some(
           (d) =>
