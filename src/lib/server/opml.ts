@@ -3256,7 +3256,10 @@ export function importOpml(
           netAuthOrHeadersChanged ||
           netRecoveredUnreadableSuspension);
 
-      if (isEnabled && netFullTextEnabledNow && !netUrlChanged) {
+      if (
+        !netUrlChanged &&
+        (netWebScrapeConfigChanged || (isEnabled && netFullTextEnabledNow))
+      ) {
         etagResetFeedIds.push(feedId);
       }
 

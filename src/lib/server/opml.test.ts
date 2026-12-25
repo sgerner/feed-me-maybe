@@ -7743,6 +7743,391 @@ describe('previewOpml and selective importOpml', () => {
       }
     });
 
+    it('clears etag and last_modified_header on web_scrape selector updates for enabled, paused, and re-enabled feeds', () => {
+      const db = getDb();
+      const now = Date.now();
+      const enabledId = 'feed-web-scrape-etag-enabled';
+      const pausedId = 'feed-web-scrape-etag-paused';
+      const reEnabledId = 'feed-web-scrape-etag-reenabled';
+      const feedIds = [enabledId, pausedId, reEnabledId];
+      const enabledUrl = 'https://scrape-etag-enabled.example/news';
+      const pausedUrl = 'https://scrape-etag-paused.example/news';
+      const reEnabledUrl = 'https://scrape-etag-reenabled.example/news';
+      const initialMetadata = JSON.stringify({
+        item_selector: 'article.old',
+        title_selector: 'h2',
+        link_selector: 'a',
+      });
+
+      try {
+        const insertFeed = db.prepare(
+          `INSERT INTO feeds (
+            id, url, title, category, source_type, source_metadata,
+            etag, last_modified_header, enabled, created_at, updated_at
+          ) VALUES (?, ?, ?, '', 'web_scrape', ?, ?, ?, ?, ?, ?)`,
+        );
+        insertFeed.run(
+          enabledId,
+          enabledUrl,
+          'Enabled Scrape',
+          initialMetadata,
+          '"etag-enabled"',
+          'Mon, 01 Jan 2024 00:00:00 GMT',
+          1,
+          now,
+          now,
+        );
+        insertFeed.run(
+          pausedId,
+          pausedUrl,
+          'Paused Scrape',
+          initialMetadata,
+          '"etag-paused"',
+          'Tue, 02 Jan 2024 00:00:00 GMT',
+          0,
+          now,
+          now,
+        );
+        insertFeed.run(
+          reEnabledId,
+          reEnabledUrl,
+          'Re-enabled Scrape',
+          initialMetadata,
+          '"etag-reenabled"',
+          'Wed, 03 Jan 2024 00:00:00 GMT',
+          0,
+          now,
+          now,
+        );
+
+        const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="1.0"><body>
+  <outline text="Enabled Scrape" type="rss" xmlUrl="${enabledUrl}"
+    fmmEnabled="true"
+    fmmSourceType="web_scrape"
+    fmmWebScrapeItemSelector="article.new"
+    fmmWebScrapeTitleSelector="h2"
+    fmmWebScrapeLinkSelector="a" />
+  <outline text="Paused Scrape" type="rss" xmlUrl="${pausedUrl}"
+    fmmEnabled="false"
+    fmmSourceType="web_scrape"
+    fmmWebScrapeItemSelector="section.new"
+    fmmWebScrapeTitleSelector="h3"
+    fmmWebScrapeLinkSelector="a" />
+  <outline text="Re-enabled Scrape" type="rss" xmlUrl="${reEnabledUrl}"
+    fmmEnabled="true"
+    fmmSourceType="web_scrape"
+    fmmWebScrapeItemSelector="div.new"
+    fmmWebScrapeTitleSelector="h2"
+    fmmWebScrapeLinkSelector="a.permalink" />
+</body></opml>`;
+
+        const result = importOpml(xml);
+        expect(result.updated).toBe(3);
+        expect(result.errors).toEqual([]);
+        expect(result.warnings).toBeUndefined();
+
+        const rows = db
+          .prepare(
+            `SELECT id, enabled, etag, last_modified_header, source_metadata
+             FROM feeds
+             WHERE id IN (?, ?, ?)
+             ORDER BY id`,
+          )
+          .all(...feedIds) as Array<{
+          id: string;
+          enabled: number;
+          etag: string | null;
+          last_modified_header: string | null;
+          source_metadata: string;
+        }>;
+        const byId = new Map(rows.map((row) => [row.id, row]));
+
+        expect(byId.get(enabledId)?.enabled).toBe(1);
+        expect(byId.get(enabledId)?.etag).toBeNull();
+        expect(byId.get(enabledId)?.last_modified_header).toBeNull();
+        expect(
+          JSON.parse(byId.get(enabledId)?.source_metadata ?? '{}'),
+        ).toEqual({
+          item_selector: 'article.new',
+          title_selector: 'h2',
+          link_selector: 'a',
+        });
+
+        expect(byId.get(pausedId)?.enabled).toBe(0);
+        expect(byId.get(pausedId)?.etag).toBeNull();
+        expect(byId.get(pausedId)?.last_modified_header).toBeNull();
+        expect(JSON.parse(byId.get(pausedId)?.source_metadata ?? '{}')).toEqual(
+          {
+            item_selector: 'section.new',
+            title_selector: 'h3',
+            link_selector: 'a',
+          },
+        );
+
+        expect(byId.get(reEnabledId)?.enabled).toBe(1);
+        expect(byId.get(reEnabledId)?.etag).toBeNull();
+        expect(byId.get(reEnabledId)?.last_modified_header).toBeNull();
+        expect(
+          JSON.parse(byId.get(reEnabledId)?.source_metadata ?? '{}'),
+        ).toEqual({
+          item_selector: 'div.new',
+          title_selector: 'h2',
+          link_selector: 'a.permalink',
+        });
+      } finally {
+        db.prepare(
+          `DELETE FROM jobs
+           WHERE type = 'feed_fetch'
+             AND json_valid(payload) = 1
+             AND json_extract(payload, '$.feedId') IN (?, ?, ?)`,
+        ).run(...feedIds);
+        db.prepare('DELETE FROM feeds WHERE id IN (?, ?, ?)').run(...feedIds);
+      }
+    });
+
+    it('handles duplicate outlines for the same web_scrape feed by preserving cache headers on revert and clearing on net selector change', () => {
+      const db = getDb();
+      const now = Date.now();
+      const revertId = 'feed-web-scrape-dup-revert';
+      const netChangeId = 'feed-web-scrape-dup-change';
+      const feedIds = [revertId, netChangeId];
+      const revertUrl = 'https://scrape-dup-revert.example/posts';
+      const netChangeUrl = 'https://scrape-dup-change.example/posts';
+      const initialMetadata = JSON.stringify({
+        item_selector: 'article.initial',
+        title_selector: 'h2',
+        link_selector: 'a',
+      });
+
+      try {
+        const insertFeed = db.prepare(
+          `INSERT INTO feeds (
+            id, url, title, category, source_type, source_metadata,
+            etag, last_modified_header, enabled, created_at, updated_at
+          ) VALUES (?, ?, ?, '', 'web_scrape', ?, ?, ?, 1, ?, ?)`,
+        );
+        insertFeed.run(
+          revertId,
+          revertUrl,
+          'Duplicate Revert Scrape',
+          initialMetadata,
+          '"etag-revert"',
+          'Thu, 04 Jan 2024 00:00:00 GMT',
+          now,
+          now,
+        );
+        insertFeed.run(
+          netChangeId,
+          netChangeUrl,
+          'Duplicate Net Change Scrape',
+          initialMetadata,
+          '"etag-net-change"',
+          'Fri, 05 Jan 2024 00:00:00 GMT',
+          now,
+          now,
+        );
+
+        const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="1.0"><body>
+  <outline text="Duplicate Revert Scrape" type="rss" xmlUrl="${revertUrl}"
+    fmmSourceType="web_scrape"
+    fmmWebScrapeItemSelector="article.temp"
+    fmmWebScrapeTitleSelector="h3"
+    fmmWebScrapeLinkSelector="a.temp" />
+  <outline text="Duplicate Revert Scrape" type="rss" xmlUrl="${revertUrl}"
+    fmmSourceType="web_scrape"
+    fmmWebScrapeItemSelector="article.initial"
+    fmmWebScrapeTitleSelector="h2"
+    fmmWebScrapeLinkSelector="a" />
+  <outline text="Duplicate Net Change Scrape" type="rss" xmlUrl="${netChangeUrl}"
+    fmmSourceType="web_scrape"
+    fmmWebScrapeItemSelector="article.temp"
+    fmmWebScrapeTitleSelector="h3"
+    fmmWebScrapeLinkSelector="a.temp" />
+  <outline text="Duplicate Net Change Scrape" type="rss" xmlUrl="${netChangeUrl}"
+    fmmSourceType="web_scrape"
+    fmmWebScrapeItemSelector="article.final"
+    fmmWebScrapeTitleSelector="h4"
+    fmmWebScrapeLinkSelector="a.final" />
+</body></opml>`;
+
+        const result = importOpml(xml);
+        expect(result.unchanged).toBe(1);
+        expect(result.updated).toBe(1);
+        expect(result.errors).toEqual([]);
+        expect(result.warnings).toBeUndefined();
+
+        const revertRow = db
+          .prepare(
+            'SELECT etag, last_modified_header, source_metadata FROM feeds WHERE id = ?',
+          )
+          .get(revertId) as {
+          etag: string | null;
+          last_modified_header: string | null;
+          source_metadata: string;
+        };
+        expect(revertRow.etag).toBe('"etag-revert"');
+        expect(revertRow.last_modified_header).toBe(
+          'Thu, 04 Jan 2024 00:00:00 GMT',
+        );
+        expect(JSON.parse(revertRow.source_metadata)).toEqual({
+          item_selector: 'article.initial',
+          title_selector: 'h2',
+          link_selector: 'a',
+        });
+
+        const netChangeRow = db
+          .prepare(
+            'SELECT etag, last_modified_header, source_metadata FROM feeds WHERE id = ?',
+          )
+          .get(netChangeId) as {
+          etag: string | null;
+          last_modified_header: string | null;
+          source_metadata: string;
+        };
+        expect(netChangeRow.etag).toBeNull();
+        expect(netChangeRow.last_modified_header).toBeNull();
+        expect(JSON.parse(netChangeRow.source_metadata)).toEqual({
+          item_selector: 'article.final',
+          title_selector: 'h4',
+          link_selector: 'a.final',
+        });
+      } finally {
+        db.prepare(
+          `DELETE FROM jobs
+           WHERE type = 'feed_fetch'
+             AND json_valid(payload) = 1
+             AND json_extract(payload, '$.feedId') IN (?, ?)`,
+        ).run(...feedIds);
+        db.prepare('DELETE FROM feeds WHERE id IN (?, ?)').run(...feedIds);
+      }
+    });
+
+    it('preserves etag and last_modified_header for metadata-only web_scrape updates, invalid selector updates, and non-web_scrape RSS updates', () => {
+      const db = getDb();
+      const now = Date.now();
+      const metaOnlyId = 'feed-web-scrape-meta-only';
+      const invalidSelId = 'feed-web-scrape-invalid-sel-etag';
+      const rssId = 'feed-rss-meta-only-etag';
+      const feedIds = [metaOnlyId, invalidSelId, rssId];
+      const metaOnlyUrl = 'https://scrape-meta-only.example/posts';
+      const invalidSelUrl = 'https://scrape-invalid-sel-etag.example/posts';
+      const rssUrl = 'https://rss-meta-only.example/feed.xml';
+      const scrapeMetadata = JSON.stringify({
+        item_selector: 'article',
+        title_selector: 'h2',
+        link_selector: 'a',
+      });
+
+      try {
+        const insertFeed = db.prepare(
+          `INSERT INTO feeds (
+            id, url, title, category, source_type, source_metadata,
+            etag, last_modified_header, enabled, created_at, updated_at
+          ) VALUES (?, ?, ?, '', ?, ?, ?, ?, 1, ?, ?)`,
+        );
+        insertFeed.run(
+          metaOnlyId,
+          metaOnlyUrl,
+          'Meta Only Scrape',
+          'web_scrape',
+          scrapeMetadata,
+          '"etag-meta-only"',
+          'Sat, 06 Jan 2024 00:00:00 GMT',
+          now,
+          now,
+        );
+        insertFeed.run(
+          invalidSelId,
+          invalidSelUrl,
+          'Invalid Sel Scrape',
+          'web_scrape',
+          scrapeMetadata,
+          '"etag-invalid-sel"',
+          'Sun, 07 Jan 2024 00:00:00 GMT',
+          now,
+          now,
+        );
+        insertFeed.run(
+          rssId,
+          rssUrl,
+          'Plain RSS Feed',
+          'rss',
+          '{}',
+          '"etag-rss"',
+          'Mon, 08 Jan 2024 00:00:00 GMT',
+          now,
+          now,
+        );
+
+        const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="1.0"><body>
+  <outline text="Meta Only Scrape Renamed" type="rss" xmlUrl="${metaOnlyUrl}"
+    fmmSourceType="web_scrape"
+    fmmWebScrapeItemSelector="article"
+    fmmWebScrapeTitleSelector="h2"
+    fmmWebScrapeLinkSelector="a" />
+  <outline text="Invalid Sel Scrape" type="rss" xmlUrl="${invalidSelUrl}"
+    fmmSourceType="web_scrape"
+    fmmWebScrapeItemSelector="article["
+    fmmWebScrapeTitleSelector="h2"
+    fmmWebScrapeLinkSelector="a" />
+  <outline text="Plain RSS Feed Renamed" type="rss" xmlUrl="${rssUrl}" />
+</body></opml>`;
+
+        const result = importOpml(xml);
+        expect(result.updated).toBe(2);
+        expect(result.unchanged).toBe(1);
+        expect(result.errors).toEqual([]);
+        expect(result.warnings).toHaveLength(1);
+        expect(result.warnings?.[0]).toContain(
+          'Ignored invalid web scrape selectors',
+        );
+
+        const rows = db
+          .prepare(
+            `SELECT id, title, etag, last_modified_header, source_metadata
+             FROM feeds
+             WHERE id IN (?, ?, ?)`,
+          )
+          .all(...feedIds) as Array<{
+          id: string;
+          title: string;
+          etag: string | null;
+          last_modified_header: string | null;
+          source_metadata: string;
+        }>;
+        const byId = new Map(rows.map((row) => [row.id, row]));
+
+        expect(byId.get(metaOnlyId)?.title).toBe('Meta Only Scrape Renamed');
+        expect(byId.get(metaOnlyId)?.etag).toBe('"etag-meta-only"');
+        expect(byId.get(metaOnlyId)?.last_modified_header).toBe(
+          'Sat, 06 Jan 2024 00:00:00 GMT',
+        );
+
+        expect(byId.get(invalidSelId)?.etag).toBe('"etag-invalid-sel"');
+        expect(byId.get(invalidSelId)?.last_modified_header).toBe(
+          'Sun, 07 Jan 2024 00:00:00 GMT',
+        );
+        expect(byId.get(invalidSelId)?.source_metadata).toBe(scrapeMetadata);
+
+        expect(byId.get(rssId)?.title).toBe('Plain RSS Feed Renamed');
+        expect(byId.get(rssId)?.etag).toBe('"etag-rss"');
+        expect(byId.get(rssId)?.last_modified_header).toBe(
+          'Mon, 08 Jan 2024 00:00:00 GMT',
+        );
+      } finally {
+        db.prepare(
+          `DELETE FROM jobs
+           WHERE type = 'feed_fetch'
+             AND json_valid(payload) = 1
+             AND json_extract(payload, '$.feedId') IN (?, ?, ?)`,
+        ).run(...feedIds);
+        db.prepare('DELETE FROM feeds WHERE id IN (?, ?, ?)').run(...feedIds);
+      }
+    });
+
     it('rejects invalid or missing web_scrape selectors on insert and preserves existing metadata with a warning on update', () => {
       const db = getDb();
       const now = Date.now();
