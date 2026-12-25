@@ -6938,4 +6938,234 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     ).toBe('Archived Mirror Headline');
     await archiveModeMount.unmountPage();
   });
+
+  it('shows expanded collapsible feed commentary above crawled link-blog articles, resolves relative links per source, toggles open/closed, and hides on Feed HTML and Archive tabs', async () => {
+    const mounted = await mountReaderPage({
+      articleOverrides: {
+        title: 'Linked Deep Dive',
+        feed_title: 'Daring Fireball',
+        url: 'https://daringfireball.net/linked/2026/05/10/deep-dive',
+        external_url: 'https://publisher.example/articles/deep-dive',
+        body_origin: 'crawled',
+        content:
+          '<p>Crawled destination body with <a href="/appendix">publisher appendix</a>.</p>',
+        feed_content:
+          '<p>Curator commentary with <a href="/archive/2026">feed archive link</a>.</p>',
+        archive_content: '<p>Archived mirror body text.</p>',
+        has_archive_content: true,
+        archive_url: 'https://archive.ph/link-blog-test',
+      },
+    });
+
+    const callout = mounted.target.querySelector<HTMLDetailsElement>(
+      'details[data-feed-commentary-callout]',
+    );
+    const articlePanel = mounted.target.querySelector<HTMLElement>(
+      '#reader-article-panel',
+    );
+    expect(callout).not.toBeNull();
+    expect(articlePanel).not.toBeNull();
+    // Defaults to expanded and stays outside #reader-article-panel
+    expect(callout!.open).toBe(true);
+    expect(articlePanel!.contains(callout!)).toBe(false);
+    const parentChildren = Array.from(articlePanel!.parentElement!.children);
+    expect(parentChildren.indexOf(callout!)).toBeGreaterThanOrEqual(0);
+    expect(parentChildren.indexOf(callout!)).toBeLessThan(
+      parentChildren.indexOf(articlePanel!),
+    );
+
+    // Header shows title, feed name, and permalink to article.url
+    const summary = callout!.querySelector<HTMLElement>(
+      'summary[data-feed-commentary-summary]',
+    );
+    expect(summary?.textContent).toContain("Feed author's note");
+    expect(
+      callout!
+        .querySelector('[data-feed-commentary-feed-title]')
+        ?.textContent?.trim(),
+    ).toBe('Daring Fireball');
+    const permalink = callout!.querySelector<HTMLAnchorElement>(
+      'a[data-feed-commentary-permalink]',
+    );
+    expect(permalink?.getAttribute('href')).toBe(
+      'https://daringfireball.net/linked/2026/05/10/deep-dive',
+    );
+    expect(permalink?.getAttribute('target')).toBe('_blank');
+
+    // Relative links in commentary resolve against article.url; crawled body links resolve against external_url
+    const commentaryLink = callout!.querySelector<HTMLAnchorElement>(
+      '[data-feed-commentary-body] a',
+    );
+    expect(commentaryLink?.getAttribute('href')).toBe(
+      'https://daringfireball.net/archive/2026',
+    );
+    const crawledLink = articlePanel!.querySelector<HTMLAnchorElement>('a');
+    expect(crawledLink?.getAttribute('href')).toBe(
+      'https://publisher.example/appendix',
+    );
+
+    assertAllVisibleLabelsMatchAccessibleNames(callout!);
+
+    // Collapse and re-expand native <details>
+    callout!.open = false;
+    callout!.dispatchEvent(new Event('toggle'));
+    await mounted.flushUi();
+    expect(callout!.open).toBe(false);
+
+    callout!.open = true;
+    callout!.dispatchEvent(new Event('toggle'));
+    await mounted.flushUi();
+    expect(callout!.open).toBe(true);
+
+    const getSourceTab = (label: string) =>
+      Array.from(
+        mounted.target.querySelectorAll<HTMLButtonElement>('[role="tab"]'),
+      ).find((button) => button.textContent?.trim() === label);
+
+    // Switching to Feed HTML hides the callout and shows only the feed HTML body
+    getSourceTab('Feed HTML')!.click();
+    await mounted.flushUi();
+    expect(
+      mounted.target.querySelector('[data-feed-commentary-callout]'),
+    ).toBeNull();
+    expect(articlePanel!.textContent).toContain('Curator commentary');
+
+    // Switching to Archive also hides the callout
+    getSourceTab('Archive')!.click();
+    await mounted.flushUi();
+    expect(
+      mounted.target.querySelector('[data-feed-commentary-callout]'),
+    ).toBeNull();
+    expect(articlePanel!.textContent).toContain('Archived mirror body text.');
+
+    // Switching back to Full text restores the callout
+    getSourceTab('Full text')!.click();
+    await mounted.flushUi();
+    expect(
+      mounted.target.querySelector('[data-feed-commentary-callout]'),
+    ).not.toBeNull();
+
+    await mounted.unmountPage();
+  });
+
+  it('keeps feed commentary visible in the callout after manually fetching full text on a link-blog post', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/content')) {
+        return new Response(
+          JSON.stringify({
+            content: '<p>Freshly crawled linked destination article text.</p>',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+
+    const mounted = await mountReaderPage({
+      fetchImpl: fetchMock,
+      articleOverrides: {
+        title: 'Manual Fetch Link Post',
+        feed_title: 'kottke.org',
+        url: 'https://kottke.org/26/05/linked-story',
+        external_url: 'https://destination.example/story',
+        body_origin: 'feed',
+        content: '<p>Original curator note from kottke.org.</p>',
+        feed_content: null,
+      },
+    });
+
+    // Before fetching full text, Feed HTML is active -> no duplicate callout
+    expect(
+      mounted.target.querySelector('[data-feed-commentary-callout]'),
+    ).toBeNull();
+
+    // Trigger manual Fetch full text
+    const fetchBtn = Array.from(
+      mounted.target.querySelectorAll<HTMLButtonElement>('button'),
+    ).find((btn) => btn.textContent?.trim() === 'Fetch full text');
+    expect(fetchBtn).toBeDefined();
+    fetchBtn!.click();
+    await mounted.flushUi();
+    await mounted.flushUi();
+
+    const callout = mounted.target.querySelector<HTMLDetailsElement>(
+      'details[data-feed-commentary-callout]',
+    );
+    expect(callout).not.toBeNull();
+    expect(callout!.open).toBe(true);
+    expect(
+      callout!.querySelector('[data-feed-commentary-body]')?.textContent,
+    ).toContain('Original curator note from kottke.org.');
+    expect(
+      mounted.target.querySelector('#reader-article-panel')?.textContent,
+    ).toContain('Freshly crawled linked destination article text.');
+
+    await mounted.unmountPage();
+  });
+
+  it('omits the feed commentary callout for non-link-blog articles, empty feed commentary, or identical text', async () => {
+    // 1. Non-link-blog crawled article (no external_url)
+    const regularMount = await mountReaderPage({
+      articleOverrides: {
+        url: 'https://publisher.example/regular-post',
+        external_url: null,
+        body_origin: 'crawled',
+        content: '<p>Crawled full article body.</p>',
+        feed_content: '<p>Short feed teaser.</p>',
+      },
+    });
+    expect(
+      regularMount.target.querySelector('[data-feed-commentary-callout]'),
+    ).toBeNull();
+    await regularMount.unmountPage();
+
+    // 2. Crawled article where external_url matches url after normalization
+    const sameUrlMount = await mountReaderPage({
+      articleOverrides: {
+        url: 'https://publisher.example/post/?utm_source=rss#top',
+        external_url: 'https://publisher.example/post',
+        body_origin: 'crawled',
+        content: '<p>Crawled full article body.</p>',
+        feed_content: '<p>Short feed teaser.</p>',
+      },
+    });
+    expect(
+      sameUrlMount.target.querySelector('[data-feed-commentary-callout]'),
+    ).toBeNull();
+    await sameUrlMount.unmountPage();
+
+    // 3. Link-blog article with empty / whitespace-only feed_content
+    const emptyFeedMount = await mountReaderPage({
+      articleOverrides: {
+        url: 'https://daringfireball.net/linked/2026/05/10/empty',
+        external_url: 'https://publisher.example/story',
+        body_origin: 'crawled',
+        content: '<p>Crawled full article body.</p>',
+        feed_content: '<p>   </p>',
+      },
+    });
+    expect(
+      emptyFeedMount.target.querySelector('[data-feed-commentary-callout]'),
+    ).toBeNull();
+    await emptyFeedMount.unmountPage();
+
+    // 4. Link-blog article whose feed_content text is identical to crawled content
+    const identicalMount = await mountReaderPage({
+      articleOverrides: {
+        url: 'https://daringfireball.net/linked/2026/05/10/identical',
+        external_url: 'https://publisher.example/story',
+        body_origin: 'crawled',
+        content: '<article><p>Exact same paragraph text.</p></article>',
+        feed_content: '<p>Exact same paragraph text.</p>',
+      },
+    });
+    expect(
+      identicalMount.target.querySelector('[data-feed-commentary-callout]'),
+    ).toBeNull();
+    await identicalMount.unmountPage();
+  });
 });

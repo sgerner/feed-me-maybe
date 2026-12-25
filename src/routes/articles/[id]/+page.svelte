@@ -159,7 +159,9 @@
     type ArticleImage,
   } from '#lib/utils/article-images.ts';
   import {
+    isLinkBlogArticle,
     resolveArticleDiscussionUrl,
+    resolveArticleFeedPermalink,
     resolveArticlePrimaryExternalUrl,
     resolveDiscoverableLinkedSite,
     resolveRedditThreadPermalink,
@@ -962,6 +964,7 @@
       : article.title,
   );
   let showArticleChanges = $state(false);
+  let feedCommentaryOpen = $state(true);
   const revisionCount = $derived(
     typeof article.revision_count === 'number' &&
       Number.isFinite(article.revision_count) &&
@@ -2632,6 +2635,7 @@
       fetchedArchiveUrl = null;
       selectedContentSource = null;
       showArticleChanges = false;
+      feedCommentaryOpen = true;
       heroImageBroken = false;
       cachedHeadingElements = [];
       outlineHeadings = [];
@@ -2834,6 +2838,27 @@
     openAddFeed(target.url, { autoPreview: true });
   }
   const isRedditPost = $derived(Boolean(redditThreadPermalink));
+  const isLinkBlogEntry = $derived(isLinkBlogArticle(article));
+  const feedPermalinkHref = $derived(resolveArticleFeedPermalink(article));
+  const feedCommentaryPlainText = $derived(
+    feedHtmlContent ? stripHtmlToText(feedHtmlContent).trim() : '',
+  );
+  const fullTextPlainText = $derived(
+    fullTextContent ? stripHtmlToText(fullTextContent).trim() : '',
+  );
+  const showFeedCommentaryCallout = $derived(
+    activeContentSource === 'full' &&
+      isLinkBlogEntry &&
+      Boolean(feedHtmlContent) &&
+      Boolean(fullTextContent) &&
+      feedCommentaryPlainText.length > 0 &&
+      feedCommentaryPlainText !== fullTextPlainText,
+  );
+  const renderedFeedCommentary = $derived(
+    showFeedCommentaryCallout && feedHtmlContent
+      ? renderContent(feedHtmlContent, feedPermalinkHref || article.url)
+      : '',
+  );
   const renderedArticleContent = $derived(
     activeBodyContent
       ? renderContent(
@@ -9949,6 +9974,95 @@
           </section>
         {/if}
 
+        {#if showFeedCommentaryCallout}
+          <details
+            bind:open={feedCommentaryOpen}
+            class="reader-feed-commentary mb-6 rounded-lg border"
+            data-feed-commentary-callout
+            data-tts-ignore
+          >
+            <summary
+              class="reader-feed-commentary-summary flex flex-wrap items-center justify-between gap-2 px-4 py-3 text-xs select-none"
+              data-feed-commentary-summary
+            >
+              <span class="flex min-w-0 items-center gap-2">
+                <svg
+                  xmlns="http://www.w3.org/2000/svg"
+                  width="14"
+                  height="14"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                  class="reader-feed-commentary-chevron shrink-0"
+                >
+                  <path d="m6 9 6 6 6-6" />
+                </svg>
+                <span class="reader-feed-commentary-title font-semibold">
+                  Feed author's note
+                </span>
+                {#if article.feed_title?.trim()}
+                  <span
+                    class="reader-feed-commentary-feed truncate rounded px-1.5 py-0.5 text-[11px] font-medium"
+                    data-feed-commentary-feed-title
+                  >
+                    {article.feed_title.trim()}
+                  </span>
+                {/if}
+              </span>
+              {#if feedPermalinkHref}
+                <a
+                  href={feedPermalinkHref}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="reader-feed-commentary-permalink inline-flex shrink-0 items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium no-underline transition-colors"
+                  data-feed-commentary-permalink
+                  onclick={(event) => event.stopPropagation()}
+                >
+                  <span>Feed post</span>
+                  <svg
+                    xmlns="http://www.w3.org/2000/svg"
+                    width="12"
+                    height="12"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M15 3h6v6" />
+                    <path d="M10 14 21 3" />
+                    <path
+                      d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"
+                    />
+                  </svg>
+                </a>
+              {/if}
+            </summary>
+            <div
+              class="reader-feed-commentary-body prose prose-sm prose-glass max-w-none min-w-0 overflow-x-auto break-words border-t px-4 py-3.5 leading-relaxed"
+              data-feed-commentary-body
+              lang={resolvedArticleLang}
+              dir="auto"
+              style="--reader-font-scale: {readerTypographyVars[
+                '--reader-font-scale'
+              ]}; --reader-font-family: {readerTypographyVars[
+                '--reader-font-family'
+              ]}; --reader-line-height: {readerTypographyVars[
+                '--reader-line-height'
+              ]}; font-size: {(fontScale * 0.975).toFixed(3)}rem;"
+            >
+              <!-- eslint-disable-next-line svelte/no-at-html-tags -->
+              {@html renderedFeedCommentary}
+            </div>
+          </details>
+        {/if}
+
         <div
           id="reader-article-panel"
           role={showSourceSwitcher ? 'tabpanel' : undefined}
@@ -12206,6 +12320,80 @@
 
   :global(.prose-glass.prose ol) {
     list-style-type: decimal;
+  }
+
+  .reader-feed-commentary {
+    background: color-mix(in oklch, var(--color-surface-900) 65%, transparent);
+    border-color: color-mix(
+      in oklch,
+      var(--color-primary-400) 28%,
+      transparent
+    );
+  }
+
+  .reader-feed-commentary-summary {
+    cursor: pointer;
+    list-style: none;
+    color: var(--color-surface-200);
+    transition: background-color 150ms ease;
+  }
+
+  .reader-feed-commentary-summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .reader-feed-commentary-summary:hover {
+    background: color-mix(in oklch, var(--color-surface-100) 4%, transparent);
+  }
+
+  .reader-feed-commentary-summary:focus-visible {
+    outline: 2px solid var(--color-primary-400);
+    outline-offset: -2px;
+    border-radius: 0.5rem;
+  }
+
+  .reader-feed-commentary-chevron {
+    color: var(--color-primary-400);
+    transform: rotate(-90deg);
+    transition: transform 150ms ease;
+  }
+
+  .reader-feed-commentary[open] .reader-feed-commentary-chevron {
+    transform: rotate(0deg);
+  }
+
+  .reader-feed-commentary-title {
+    color: var(--color-primary-200);
+  }
+
+  .reader-feed-commentary-feed {
+    background: color-mix(in oklch, var(--color-surface-100) 8%, transparent);
+    color: var(--color-surface-300);
+  }
+
+  .reader-feed-commentary-permalink {
+    color: var(--color-primary-300);
+    border: 1px solid
+      color-mix(in oklch, var(--color-primary-400) 24%, transparent);
+    background: color-mix(in oklch, var(--color-primary-500) 10%, transparent);
+  }
+
+  .reader-feed-commentary-permalink:hover {
+    color: var(--color-primary-100);
+    background: color-mix(in oklch, var(--color-primary-500) 20%, transparent);
+    border-color: color-mix(
+      in oklch,
+      var(--color-primary-400) 42%,
+      transparent
+    );
+  }
+
+  .reader-feed-commentary-body {
+    border-color: color-mix(
+      in oklch,
+      var(--color-surface-100) 10%,
+      transparent
+    );
   }
 
   .reader-edited-badge {

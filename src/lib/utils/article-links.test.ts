@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
+  isLinkBlogArticle,
   isRedditCommentsPermalink,
   resolveArticleDiscussionUrl,
+  resolveArticleFeedPermalink,
   resolveArticlePrimaryExternalUrl,
   resolveArticlePublisherUrl,
   resolveDiscoverableLinkedSite,
@@ -278,5 +280,88 @@ describe('article-links', () => {
         ],
       ),
     ).toBeNull();
+  });
+
+  it('detects link-blog articles only when url and external_url are valid HTTP(S) URLs that differ after normalization', () => {
+    // Distinct HTTP(S) URLs (canonical link-blog and link-aggregator posts)
+    expect(
+      isLinkBlogArticle({
+        url: 'https://daringfireball.net/linked/2026/05/10/example-post',
+        external_url: 'https://publisher.example/articles/deep-dive',
+      }),
+    ).toBe(true);
+    expect(
+      isLinkBlogArticle({
+        url: 'http://kottke.org/26/05/linked-story',
+        external_url: 'https://destination.example/story',
+      }),
+    ).toBe(true);
+    expect(
+      isLinkBlogArticle({
+        url: 'https://blog.example/links/123',
+        external_url: 'https://blog.example/essays/other',
+      }),
+    ).toBe(true);
+
+    // Missing or empty external_url
+    expect(
+      isLinkBlogArticle({
+        url: 'https://blog.example/posts/regular',
+        external_url: null,
+      }),
+    ).toBe(false);
+    expect(
+      isLinkBlogArticle({
+        url: 'https://blog.example/posts/regular',
+        external_url: '   ',
+      }),
+    ).toBe(false);
+
+    // Same URL after normalization (trailing slash, hash, host case, tracking params)
+    expect(
+      isLinkBlogArticle({
+        url: 'https://Example.COM/posts/1/?utm_source=rss#top',
+        external_url: 'https://example.com/posts/1',
+      }),
+    ).toBe(false);
+
+    // Invalid, non-HTTP(S), or credentialed URLs
+    expect(
+      isLinkBlogArticle({
+        url: 'javascript:alert(1)',
+        external_url: 'https://publisher.example/story',
+      }),
+    ).toBe(false);
+    expect(
+      isLinkBlogArticle({
+        url: 'https://daringfireball.net/linked/2026/05/10/example',
+        external_url: 'mailto:editor@example.com',
+      }),
+    ).toBe(false);
+    expect(
+      isLinkBlogArticle({
+        url: 'https://daringfireball.net/linked/2026/05/10/example',
+        external_url: 'not-a-url',
+      }),
+    ).toBe(false);
+    expect(
+      isLinkBlogArticle({
+        url: 'https://reader@daringfireball.net/linked/2026/05/10/example',
+        external_url: 'https://publisher.example/story',
+      }),
+    ).toBe(false);
+  });
+
+  it('resolves a safe, tracking-stripped feed post permalink', () => {
+    expect(
+      resolveArticleFeedPermalink({
+        url: 'https://daringfireball.net/linked/2026/05/10/example?utm_source=rss&page=1',
+      }),
+    ).toBe('https://daringfireball.net/linked/2026/05/10/example?page=1');
+    expect(
+      resolveArticleFeedPermalink({
+        url: 'javascript:alert(1)',
+      }),
+    ).toBe('');
   });
 });
