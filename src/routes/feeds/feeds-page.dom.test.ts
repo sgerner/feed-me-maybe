@@ -165,8 +165,10 @@ type TestFeed = {
   last_activity_at?: number | null;
   last_activity_undated?: boolean;
   posts_30d?: number;
+  tracked_30d?: number;
   posts_per_week?: number;
   read_count_30d?: number;
+  read_rate_30d?: number | null;
   hidden_count_30d?: number;
   hidden_rate_30d?: number;
   is_dormant?: boolean;
@@ -488,11 +490,17 @@ function sampleFeeds(
       ? { last_activity_undated: item.last_activity_undated }
       : {}),
     ...(item.posts_30d !== undefined ? { posts_30d: item.posts_30d } : {}),
+    ...(item.tracked_30d !== undefined
+      ? { tracked_30d: item.tracked_30d }
+      : {}),
     ...(item.posts_per_week !== undefined
       ? { posts_per_week: item.posts_per_week }
       : {}),
     ...(item.read_count_30d !== undefined
       ? { read_count_30d: item.read_count_30d }
+      : {}),
+    ...(item.read_rate_30d !== undefined
+      ? { read_rate_30d: item.read_rate_30d }
       : {}),
     ...(item.hidden_count_30d !== undefined
       ? { hidden_count_30d: item.hidden_count_30d }
@@ -2660,6 +2668,223 @@ describe('feeds page batch delete alertdialog accessibility', () => {
     expect(normalizedText).not.toContain('quiet backoff');
     expect(normalizedText).not.toContain('NaN');
     expect(normalizedText).not.toContain('undefined');
+
+    // Offline fallback feeds without tracked_30d / read_rate_30d sort cleanly without NaN or errors
+    findButtonByText(target, 'Unread').click();
+    await flushUi();
+    expect(target.textContent).toContain('Cached Offline Reader Feed');
+    expect(target.textContent).not.toContain('NaN');
+
+    findButtonByText(target, 'Lowest read rate').click();
+    await flushUi();
+    expect(target.textContent).toContain('Cached Offline Reader Feed');
+    expect(target.textContent).not.toContain('NaN');
+  });
+
+  it('sorts feeds by Unread backlog and Lowest read rate with volume tiering, read percentage labels, and bulk actions', async () => {
+    const now = Date.now();
+    const dayMs = 24 * 60 * 60 * 1000;
+    mocks.fetchWithCsrf.mockResolvedValue({
+      ok: true,
+      json: async () => ({ updated: 2 }),
+    });
+
+    const target = mountFeedsPage(
+      sampleFeeds([
+        {
+          id: 'f-engaged',
+          url: 'https://engaged.example/rss',
+          title: 'Engaged Weekly',
+          category: 'Tech',
+          enabled: 1,
+          error_count: 0,
+          health_status: 'healthy',
+          unread_count: 25,
+          visible_count: 35,
+          total_items: 35,
+          last_activity_at: now - dayMs,
+          posts_30d: 10,
+          tracked_30d: 10,
+          posts_per_week: 2.3,
+          read_count_30d: 8,
+          read_rate_30d: 80,
+          hidden_count_30d: 0,
+          hidden_rate_30d: 0,
+        },
+        {
+          id: 'f-ignored-high',
+          url: 'https://ignored-high.example/rss',
+          title: 'Ignored High Backlog',
+          category: 'News',
+          enabled: 1,
+          error_count: 0,
+          health_status: 'healthy',
+          unread_count: 15,
+          visible_count: 20,
+          total_items: 20,
+          last_activity_at: now - dayMs,
+          posts_30d: 20,
+          tracked_30d: 10,
+          posts_per_week: 4.7,
+          read_count_30d: 2,
+          read_rate_30d: 20,
+          hidden_count_30d: 1,
+          hidden_rate_30d: 10,
+        },
+        {
+          id: 'f-ignored-tie-a',
+          url: 'https://ignored-a.example/rss',
+          title: 'Alpha Ignored Tie',
+          category: 'News',
+          enabled: 1,
+          error_count: 0,
+          health_status: 'healthy',
+          unread_count: 5,
+          visible_count: 12,
+          total_items: 12,
+          last_activity_at: now - dayMs,
+          posts_30d: 12,
+          tracked_30d: 10,
+          posts_per_week: 2.8,
+          read_count_30d: 2,
+          read_rate_30d: 20,
+          hidden_count_30d: 0,
+          hidden_rate_30d: 0,
+        },
+        {
+          id: 'f-ignored-tie-b',
+          url: 'https://ignored-b.example/rss',
+          title: 'Beta Ignored Fewer Tracked',
+          category: 'News',
+          enabled: 1,
+          error_count: 0,
+          health_status: 'healthy',
+          unread_count: 5,
+          visible_count: 8,
+          total_items: 8,
+          last_activity_at: now - dayMs,
+          posts_30d: 5,
+          tracked_30d: 5,
+          posts_per_week: 1.2,
+          read_count_30d: 1,
+          read_rate_30d: 20,
+          hidden_count_30d: 0,
+          hidden_rate_30d: 0,
+        },
+        {
+          id: 'f-low-vol',
+          url: 'https://lowvol.example/rss',
+          title: 'Low Volume Zero Read',
+          category: 'Essays',
+          enabled: 1,
+          error_count: 0,
+          health_status: 'healthy',
+          unread_count: 2,
+          visible_count: 2,
+          total_items: 2,
+          last_activity_at: now - 3 * dayMs,
+          posts_30d: 2,
+          tracked_30d: 2,
+          posts_per_week: 0.5,
+          read_count_30d: 0,
+          read_rate_30d: 0,
+          hidden_count_30d: 0,
+          hidden_rate_30d: 0,
+        },
+        {
+          id: 'f-quiet',
+          url: 'https://quiet.example/rss',
+          title: 'Quiet Monthly Blog',
+          category: 'Archive',
+          enabled: 1,
+          error_count: 0,
+          health_status: 'healthy',
+          unread_count: 0,
+          visible_count: 3,
+          total_items: 3,
+          last_activity_at: now - 45 * dayMs,
+          posts_30d: 0,
+          tracked_30d: 0,
+          posts_per_week: 0,
+          read_count_30d: 0,
+          read_rate_30d: null,
+          hidden_count_30d: 0,
+          hidden_rate_30d: 0,
+        },
+      ]),
+    );
+    await flushUi();
+
+    const normalizedText = target.textContent?.replace(/\s+/g, ' ') ?? '';
+    expect(normalizedText).toContain('30d: 2.3/wk · 8 read (80%) · 0% hidden');
+    expect(normalizedText).toContain('30d: 4.7/wk · 2 read (20%) · 10% hidden');
+    expect(normalizedText).toContain('30d: 0.5/wk · 0 read (0%) · 0% hidden');
+    // Quiet feed with read_rate_30d: null omits percentage label
+    expect(normalizedText).toContain('30d: 0/wk · 0 read · 0% hidden');
+    expect(normalizedText).not.toContain('null%');
+    expect(normalizedText).not.toContain('NaN');
+
+    const cardTitlesInOrder = () =>
+      Array.from(target.querySelectorAll('h3')).map((el) =>
+        el.textContent?.trim(),
+      );
+
+    // Unread sort: unread_count desc -> posts_30d desc -> title asc
+    findButtonByText(target, 'Unread').click();
+    await flushUi();
+    expect(cardTitlesInOrder()).toEqual([
+      'Engaged Weekly',
+      'Ignored High Backlog',
+      'Alpha Ignored Tie',
+      'Beta Ignored Fewer Tracked',
+      'Low Volume Zero Read',
+      'Quiet Monthly Blog',
+    ]);
+
+    // Lowest read rate sort:
+    // Tier 0 (tracked_30d >= 3): read_rate_30d asc, unread_count desc, tracked_30d desc, title asc
+    // Tier 1 (tracked_30d 1-2): Low Volume Zero Read (0% read, tracked_30d=2)
+    // Tier 2 (tracked_30d === 0 or read_rate_30d == null): Quiet Monthly Blog
+    findButtonByText(target, 'Lowest read rate').click();
+    await flushUi();
+    expect(cardTitlesInOrder()).toEqual([
+      'Ignored High Backlog',
+      'Alpha Ignored Tie',
+      'Beta Ignored Fewer Tracked',
+      'Engaged Weekly',
+      'Low Volume Zero Read',
+      'Quiet Monthly Blog',
+    ]);
+
+    // Existing bulk actions continue to work under the new sort modes
+    toggleCheckbox(
+      target.querySelector(
+        'input[aria-label="Select Ignored High Backlog"]',
+      ) as HTMLInputElement,
+      true,
+    );
+    toggleCheckbox(
+      target.querySelector(
+        'input[aria-label="Select Alpha Ignored Tie"]',
+      ) as HTMLInputElement,
+      true,
+    );
+    await flushUi();
+
+    findButtonByText(target, 'Pause').click();
+    await flushUi();
+
+    const batchCall = mocks.fetchWithCsrf.mock.calls.find(
+      (call) => call[0] === '/api/feeds/batch',
+    );
+    const parsedBatch = JSON.parse(
+      (batchCall?.[1] as { body?: string })?.body ?? '{}',
+    ) as { action: string; feedIds: string[] };
+    expect(parsedBatch.action).toBe('disable');
+    expect([...parsedBatch.feedIds].sort()).toEqual([
+      'f-ignored-high',
+      'f-ignored-tie-a',
+    ]);
   });
 
   it('previews affected saved searches in a confirmation dialog before ungrouping, restores focus on Escape/Cancel, and executes clear_category on Confirm', async () => {
