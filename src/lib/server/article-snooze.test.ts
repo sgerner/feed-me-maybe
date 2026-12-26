@@ -461,6 +461,7 @@ describe('v249 -> v251 article_snoozed_until upgrade and startup replay', () => 
         { version: 249, name: 'server_query_covering_indexes' },
         { version: 250, name: 'opml_subscriptions' },
         { version: 251, name: 'article_snoozed_until' },
+        { version: 252, name: 'article_highlights_daily_review' },
       ]);
       expect(readCoveringIndexState(firstConn)).toEqual([
         'idx_articles_feed_stats',
@@ -531,6 +532,7 @@ describe('v249 -> v251 article_snoozed_until upgrade and startup replay', () => 
         { version: 249, name: 'server_query_covering_indexes' },
         { version: 250, name: 'opml_subscriptions' },
         { version: 251, name: 'article_snoozed_until' },
+        { version: 252, name: 'article_highlights_daily_review' },
       ]);
       expect(readCoveringIndexState(secondConn)).toEqual([
         'idx_articles_feed_stats',
