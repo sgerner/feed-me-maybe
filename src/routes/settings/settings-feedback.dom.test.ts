@@ -1448,4 +1448,134 @@ describe('Settings inline feedback, memory archive controls, and status retry in
     });
     expect(autoSaveTextarea.getAttribute('aria-invalid')).toBe('true');
   });
+
+  it('previews draft global filter rules, marks preview stale on edit, and surfaces field validation errors', async () => {
+    const SettingsPage = (await import('./+page.svelte')).default;
+    mounted = mount(SettingsPage, {
+      target: domEnv.container,
+      props: {
+        data: {
+          pollInterval: 15,
+          articleOpenMode: 'app',
+          hideOnOpen: false,
+          rankingProvider: 'jev',
+          rankingProviderConfigured: { jev: true, subq: false },
+          globalBlockRules: '',
+          globalKeepRules: '',
+          globalMarkReadRules: '',
+          globalAutoSaveRules: '',
+        } as never,
+        form: null,
+      },
+    });
+    flushSync();
+    await tick();
+
+    const blockTextarea = domEnv.container.querySelector<HTMLTextAreaElement>(
+      '#global-block-rules',
+    )!;
+    const testButton = domEnv.container.querySelector<HTMLButtonElement>(
+      '#test-global-filter-rules-trigger',
+    )!;
+    expect(testButton).not.toBeNull();
+    expect(testButton.getAttribute('aria-expanded')).toBe('false');
+
+    blockTextarea.value = 'title:Sponsored';
+    blockTextarea.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    await tick();
+
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          evaluatedCount: 12,
+          articleLimit: 200,
+          sampleLimit: 20,
+          totalMatched: 2,
+          counts: {
+            hiddenByBlock: 1,
+            hiddenByKeep: 0,
+            autoSaved: 1,
+            markedRead: 0,
+            unchanged: 10,
+          },
+          samples: [
+            {
+              articleId: 'art-1',
+              title: 'Sponsored gadget roundup',
+              feedId: 'feed-1',
+              feedTitle: 'Tech Daily',
+              outcome: 'hidden_by_block',
+              ruleScope: 'global',
+              matchedRule: 'title:Sponsored',
+            },
+            {
+              articleId: 'art-2',
+              title: 'Security bulletin',
+              feedId: 'feed-2',
+              feedTitle: 'Sec News',
+              outcome: 'auto_saved',
+              ruleScope: 'feed',
+              matchedRule: 'tag:security',
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+
+    testButton.click();
+    await vi.waitFor(() => {
+      const panel = domEnv.container.querySelector<HTMLElement>(
+        '#global-filter-rules-preview-panel',
+      );
+      expect(panel?.textContent).toContain('Sponsored gadget roundup');
+    });
+
+    const panel = domEnv.container.querySelector<HTMLElement>(
+      '#global-filter-rules-preview-panel',
+    )!;
+    expect(testButton.getAttribute('aria-expanded')).toBe('true');
+    expect(panel.textContent).toContain('Tech Daily');
+    expect(panel.textContent).toContain('Global rule');
+    expect(panel.textContent).toContain('Feed rule');
+    expect(panel.textContent).toContain('title:Sponsored');
+    expect(panel.textContent).not.toContain('Preview is outdated');
+    expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledWith(
+      '/api/settings/preview-rules',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          global_block_rules: 'title:Sponsored',
+          global_keep_rules: '',
+          global_mark_read_rules: '',
+          global_auto_save_rules: '',
+        }),
+      }),
+    );
+
+    // Editing a rule marks preview as stale
+    blockTextarea.value = 'title:Sponsored\ntitle:Promo';
+    blockTextarea.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    await tick();
+    expect(panel.textContent).toContain('Preview is outdated');
+
+    // Validation 400 surfaces field-level aria-invalid
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          error: 'Combined filter rules must be 4000 characters or fewer.',
+          field: 'global_block_rules',
+        }),
+        { status: 400, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+
+    testButton.click();
+    await vi.waitFor(() => {
+      expect(blockTextarea.getAttribute('aria-invalid')).toBe('true');
+      expect(panel.textContent).toContain('4000 characters or fewer');
+    });
+  });
 });
