@@ -1630,7 +1630,7 @@ class EvaluatorMetricTests(unittest.TestCase):
     def test_ts_evaluators_retry_after_backoff_and_per_provider_failure_limits(self) -> None:
         script = """
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as evalDecisions from './scripts/evaluate-decisions.ts';
@@ -1658,6 +1658,7 @@ assert.equal(
 );
 
 const dir = mkdtempSync(join(tmpdir(), 'eval-429-test-'));
+process.on('exit', () => rmSync(dir, { recursive: true, force: true }));
 const jevKey = join(dir, 'jev.key');
 const subqKey = join(dir, 'subq.key');
 writeFileSync(jevKey, 'jev-test-secret\\n');
@@ -1832,7 +1833,7 @@ assert.equal(readFileSync(batchOutPath, 'utf8').trim().split('\\n').length, 7);
         script = """
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as evalDecisions from './scripts/evaluate-decisions.ts';
@@ -1849,6 +1850,7 @@ assert.equal(
 );
 
 const dir = mkdtempSync(join(tmpdir(), 'eval-4xx-redact-'));
+process.on('exit', () => rmSync(dir, { recursive: true, force: true }));
 const jevKey = join(dir, 'jev.key');
 const subqKey = join(dir, 'subq.key');
 writeFileSync(jevKey, 'jev-custom-secret\\n');
