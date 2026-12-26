@@ -1043,6 +1043,27 @@ export function hasAtomRootElement(xml: string): boolean {
   return readAtomRootTag(xml) !== null;
 }
 
+function hasRssOrRdfRootElement(xml: string): boolean {
+  const rootStart = skipXmlProlog(xml);
+  if (rootStart === -1) return false;
+  const tagStart = rootStart + 1;
+  const tagLength = matchesIgnoreCase(xml, tagStart, 'rss')
+    ? 3
+    : matchesIgnoreCase(xml, tagStart, 'rdf:rdf')
+      ? 7
+      : 0;
+  if (tagLength === 0) return false;
+  const boundaryIndex = tagStart + tagLength;
+  if (boundaryIndex >= xml.length) return false;
+  const boundaryCode = xml.charCodeAt(boundaryIndex);
+  return (
+    boundaryCode === 0x3e /* > */ ||
+    (boundaryCode === 0x2f /* / */ &&
+      xml.charCodeAt(boundaryIndex + 1) === 0x3e) /* > */ ||
+    isXmlWhitespace(xml, boundaryIndex)
+  );
+}
+
 function hasClosedRootElement(
   xml: string,
   rootStart: number,
@@ -2523,7 +2544,8 @@ function toMicroformatsFeedResult(
       contentBase: baseUrl,
       mediaContent: item.imageUrl ? { url: item.imageUrl } : undefined,
       categories: item.categories,
-      isoDate: item.published || item.updated,
+      pubDate: item.publishedAt?.toISOString() || item.published,
+      isoDate: item.updated,
     })),
   };
 }
@@ -2594,8 +2616,8 @@ export async function fetchFeed(
     const headers: Record<string, string> = {
       'User-Agent': options.userAgent?.trim() || 'FeedMeMaybe/1.0 RSS Reader',
       Accept: options.discover
-        ? 'text/html, application/xhtml+xml, application/rss+xml;q=0.9, application/atom+xml;q=0.9, application/feed+json;q=0.9, application/xml;q=0.8, text/xml;q=0.8, application/json;q=0.7'
-        : 'application/rss+xml, application/atom+xml, application/feed+json, application/json, application/xml, text/xml',
+        ? 'text/html, application/xhtml+xml, text/mf2+html, application/rss+xml;q=0.9, application/atom+xml;q=0.9, application/feed+json;q=0.9, application/xml;q=0.8, text/xml;q=0.8, application/json;q=0.7'
+        : 'application/rss+xml, application/atom+xml, application/feed+json, application/json, application/xml, text/xml, text/mf2+html;q=0.7, text/html;q=0.5, application/xhtml+xml;q=0.5',
     };
 
     if (options.authorization) {
@@ -3105,7 +3127,7 @@ export async function fetchFeed(
         }
       }
 
-      const hfeed = parseMicroformatsFeed(document, base);
+      const hfeed = parseMicroformatsFeed(document, finalUrl);
       if (!hfeed) {
         return discoveryResult;
       }
@@ -3128,9 +3150,10 @@ export async function fetchFeed(
           } else {
             let hfeedDirectResult:
               ReturnType<typeof toMicroformatsFeedResult> | undefined;
+            const isRssOrRdfRoot = hasRssOrRdfRootElement(xml);
             if (
               isHtmlFeedResponse(responseContentType, xml) &&
-              !/^\s*(?:<\?xml\b|<rss\b|<rdf:RDF\b)/i.test(xml)
+              !isRssOrRdfRoot
             ) {
               const document = new DOMParser().parseFromString(
                 xml,
@@ -3143,7 +3166,7 @@ export async function fetchFeed(
                     ?.getAttribute('href'),
                   finalUrl,
                 ) || finalUrl;
-              const hfeed = parseMicroformatsFeed(document, base);
+              const hfeed = parseMicroformatsFeed(document, finalUrl);
               if (hfeed) {
                 const discoveredPageIconUrl = extractHtmlIconUrl(
                   document,
@@ -3164,7 +3187,7 @@ export async function fetchFeed(
                 /^(?:text\/html|application\/xhtml\+xml|text\/mf2\+html)(?:;|$)/i.test(
                   responseContentType,
                 ) &&
-                !/^\s*(?:<\?xml\b|<rss\b|<rdf:RDF\b)/i.test(xml)
+                !isRssOrRdfRoot
               ) {
                 throw new SafeFetchError(
                   `Unsupported content type: ${responseContentType.split(';')[0].trim()}`,
