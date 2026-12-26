@@ -5839,16 +5839,16 @@ describe('parseOpml', () => {
     const cleanFeedUrl = 'https://opml-retry-clean.example/rss.xml';
 
     db.prepare(
-      `INSERT INTO feeds (id, url, title, enabled, use_proxy, created_at, updated_at)
-       VALUES (?, ?, ?, 1, 0, ?, ?)`,
+      `INSERT INTO feeds (id, url, title, enabled, use_proxy, poll_suspended_reason, created_at, updated_at)
+       VALUES (?, ?, ?, 1, 0, 'gone_410', ?, ?)`,
     ).run('opml-rf-failed', failedFeedUrl, 'Failed Retry Feed', now, now);
     db.prepare(
-      `INSERT INTO feeds (id, url, title, enabled, use_proxy, created_at, updated_at)
-       VALUES (?, ?, ?, 1, 0, ?, ?)`,
+      `INSERT INTO feeds (id, url, title, enabled, use_proxy, poll_suspended_reason, created_at, updated_at)
+       VALUES (?, ?, ?, 1, 0, 'gone_410', ?, ?)`,
     ).run('opml-rf-proc', processingFeedUrl, 'Processing Retry Feed', now, now);
     db.prepare(
-      `INSERT INTO feeds (id, url, title, enabled, use_proxy, created_at, updated_at)
-       VALUES (?, ?, ?, 1, 0, ?, ?)`,
+      `INSERT INTO feeds (id, url, title, enabled, use_proxy, poll_suspended_reason, created_at, updated_at)
+       VALUES (?, ?, ?, 1, 0, 'gone_410', ?, ?)`,
     ).run('opml-rf-clean', cleanFeedUrl, 'Clean Feed', now, now);
 
     db.prepare(
@@ -5875,13 +5875,13 @@ describe('parseOpml', () => {
       now - 10_000,
     );
 
-    // Toggle fmmUseProxy="true" on all three existing feeds to trigger forcedFetchFeedIds -> enqueueFeedFetchBatch({ force: true, resetAttempts: true })
+    // Clear poll_suspended_reason via standalone fmmSuspendedReason="" (netResumedSuspended) on all three existing feeds to trigger forcedFetchFeedIds -> enqueueFeedFetchBatch({ force: true, resetAttempts: true })
     const xml = `<?xml version="1.0" encoding="UTF-8"?>
 <opml version="2.0">
   <body>
-    <outline text="Failed Retry Feed" type="rss" xmlUrl="${failedFeedUrl}" fmmUseProxy="true"/>
-    <outline text="Processing Retry Feed" type="rss" xmlUrl="${processingFeedUrl}" fmmUseProxy="true"/>
-    <outline text="Clean Feed" type="rss" xmlUrl="${cleanFeedUrl}" fmmUseProxy="true"/>
+    <outline text="Failed Retry Feed" type="rss" xmlUrl="${failedFeedUrl}" fmmSuspendedReason=""/>
+    <outline text="Processing Retry Feed" type="rss" xmlUrl="${processingFeedUrl}" fmmSuspendedReason=""/>
+    <outline text="Clean Feed" type="rss" xmlUrl="${cleanFeedUrl}" fmmSuspendedReason=""/>
   </body>
 </opml>`;
 
@@ -7980,6 +7980,419 @@ describe('previewOpml and selective importOpml', () => {
       }
     });
 
+    it('cancels active fetch logs, clears unexpired HTTP 429 retryAt floors, and supersedes processing forced fetches for proxy, redirect URL, user-agent/auth, and unreadable-credential recovery OPML edits', () => {
+      const db = getDb();
+      const now = Date.now();
+      const futureRetryAt = now + 300_000;
+
+      const proxyFeedId = 'opml-supersede-proxy';
+      const redirectFeedId = 'opml-supersede-redirect';
+      const uaFeedId = 'opml-supersede-ua';
+      const unreadableFeedId = 'opml-supersede-unreadable';
+      const feedIds = [proxyFeedId, redirectFeedId, uaFeedId, unreadableFeedId];
+
+      const proxyUrl = 'https://opml-supersede-proxy.example/rss.xml';
+      const oldRedirectUrl = 'https://opml-supersede-old.example/rss.xml';
+      const newRedirectUrl = 'https://opml-supersede-new.example/rss.xml';
+      const uaUrl = 'https://opml-supersede-ua.example/rss.xml';
+      const unreadableUrl = 'https://opml-supersede-unreadable.example/rss.xml';
+
+      try {
+        db.prepare(
+          `INSERT INTO feeds (
+            id, url, title, category, enabled, use_proxy, user_agent,
+            auth_username, auth_password, poll_suspended_reason,
+            error_count, last_error, last_http_status, last_fetch_status,
+            created_at, updated_at
+          ) VALUES
+            (?, ?, 'Proxy Feed', '', 1, 0, '', '', '', NULL, 2, 'HTTP 429', 429, 'error', ?, ?),
+            (?, ?, 'Redirect Feed', '', 1, 0, '', '', '', NULL, 2, 'HTTP 429', 429, 'error', ?, ?),
+            (?, ?, 'UA Feed', '', 1, 0, 'OldAgent/1.0', '', '', NULL, 2, 'HTTP 429', 429, 'error', ?, ?),
+            (?, ?, 'Unreadable Feed', '', 1, 0, '', 'alice', 'enc:v1:invalid-ciphertext', 'credentials_unreadable', 3, 'Unreadable password', 401, 'error', ?, ?)`,
+        ).run(
+          proxyFeedId,
+          proxyUrl,
+          now,
+          now,
+          redirectFeedId,
+          oldRedirectUrl,
+          now,
+          now,
+          uaFeedId,
+          uaUrl,
+          now,
+          now,
+          unreadableFeedId,
+          unreadableUrl,
+          now,
+          now,
+        );
+
+        const insertJob = db.prepare(
+          `INSERT INTO jobs (
+            id, type, status, payload, result, error_message, attempts,
+            max_attempts, scheduled_at, completed_at, created_at
+          ) VALUES (?, 'feed_fetch', ?, ?, ?, ?, 1, 4, ?, ?, ?)`,
+        );
+        const insertLog = db.prepare(
+          `INSERT INTO feed_fetch_logs (
+            id, feed_id, status, started_at, completed_at, created_at
+          ) VALUES (?, ?, 'fetching', ?, NULL, ?)`,
+        );
+
+        for (const id of feedIds) {
+          insertJob.run(
+            `${id}-failed-429`,
+            'failed',
+            JSON.stringify({ feedId: id }),
+            JSON.stringify({ retryAt: futureRetryAt }),
+            'HTTP 429',
+            now - 10_000,
+            now - 5_000,
+            now - 20_000,
+          );
+          insertJob.run(
+            `${id}-proc-forced`,
+            'processing',
+            JSON.stringify({ feedId: id, force: true }),
+            '{}',
+            '',
+            now - 2_000,
+            null,
+            now - 2_000,
+          );
+          insertLog.run(`${id}-active-log`, id, now - 2_000, now - 2_000);
+        }
+
+        const result = importOpml(`<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="Proxy Feed" type="rss" xmlUrl="${proxyUrl}" fmmUseProxy="true" />
+    <outline text="Redirect Feed" type="rss" xmlUrl="${newRedirectUrl}" fmmRedirectedFromUrl="${oldRedirectUrl}" />
+    <outline text="UA Feed" type="rss" xmlUrl="${uaUrl}" fmmUserAgent="RecoveredAgent/2.0" />
+    <outline text="Unreadable Feed" type="rss" xmlUrl="${unreadableUrl}" fmmAuthUsername="" fmmSuspendedReason="" />
+  </body>
+</opml>`);
+
+        expect(result.errors).toEqual([]);
+        expect(result.updated).toBe(4);
+
+        for (const id of feedIds) {
+          expect(
+            db
+              .prepare('SELECT status FROM feed_fetch_logs WHERE id = ?')
+              .pluck()
+              .get(`${id}-active-log`),
+          ).toBe('canceled');
+
+          const failedJobResult = JSON.parse(
+            String(
+              db
+                .prepare('SELECT result FROM jobs WHERE id = ?')
+                .pluck()
+                .get(`${id}-failed-429`),
+            ),
+          );
+          expect(failedJobResult.reason).toBe('superseded');
+
+          const queuedJobs = db
+            .prepare(
+              `SELECT payload, result, scheduled_at FROM jobs
+               WHERE type = 'feed_fetch'
+                 AND status = 'queued'
+                 AND json_extract(payload, '$.feedId') = ?`,
+            )
+            .all(id) as Array<{
+            payload: string;
+            result: string;
+            scheduled_at: number;
+          }>;
+          expect(queuedJobs).toHaveLength(1);
+          expect(JSON.parse(queuedJobs[0].payload)).toEqual({
+            feedId: id,
+            force: true,
+            supersedeProcessing: true,
+          });
+          expect(JSON.parse(queuedJobs[0].result)).toEqual({});
+          expect(queuedJobs[0].scheduled_at).toBeLessThan(futureRetryAt);
+
+          expect(
+            db
+              .prepare(
+                `SELECT error_count, last_error, poll_suspended_reason, last_http_status, last_fetch_status
+                 FROM feeds WHERE id = ?`,
+              )
+              .get(id),
+          ).toEqual({
+            error_count: 0,
+            last_error: null,
+            poll_suspended_reason: null,
+            last_http_status: null,
+            last_fetch_status: 'never',
+          });
+        }
+      } finally {
+        for (const id of feedIds) {
+          db.prepare('DELETE FROM feed_fetch_logs WHERE feed_id = ?').run(id);
+          db.prepare(
+            `DELETE FROM jobs
+             WHERE type = 'feed_fetch'
+               AND json_valid(payload) = 1
+               AND json_extract(payload, '$.feedId') = ?`,
+          ).run(id);
+          db.prepare('DELETE FROM feeds WHERE id = ?').run(id);
+        }
+      }
+    });
+
+    it('re-enables a paused feed with config edits via superseding fetch while clearing unexpired HTTP 429 retryAt floors', () => {
+      const db = getDb();
+      const now = Date.now();
+      const futureRetryAt = now + 300_000;
+      const feedId = 'opml-reenable-supersede';
+      const feedUrl = 'https://opml-reenable-supersede.example/rss.xml';
+
+      try {
+        db.prepare(
+          `INSERT INTO feeds (
+            id, url, title, category, enabled, use_proxy,
+            error_count, last_error, last_http_status, last_fetch_status,
+            created_at, updated_at
+          ) VALUES (?, ?, 'Paused Proxy Feed', '', 0, 0, 2, 'HTTP 429', 429, 'error', ?, ?)`,
+        ).run(feedId, feedUrl, now, now);
+
+        db.prepare(
+          `INSERT INTO jobs (
+            id, type, status, payload, result, error_message, attempts,
+            max_attempts, scheduled_at, completed_at, created_at
+          ) VALUES (?, 'feed_fetch', 'failed', ?, ?, 'HTTP 429', 1, 4, ?, ?, ?)`,
+        ).run(
+          'opml-reenable-failed-429',
+          JSON.stringify({ feedId }),
+          JSON.stringify({ retryAt: futureRetryAt }),
+          now - 10_000,
+          now - 5_000,
+          now - 20_000,
+        );
+        db.prepare(
+          `INSERT INTO jobs (
+            id, type, status, payload, result, error_message, attempts,
+            max_attempts, scheduled_at, completed_at, created_at
+          ) VALUES (?, 'feed_fetch', 'processing', ?, '{}', '', 1, 4, ?, NULL, ?)`,
+        ).run(
+          'opml-reenable-proc-forced',
+          JSON.stringify({ feedId, force: true }),
+          now - 2_000,
+          now - 2_000,
+        );
+        db.prepare(
+          `INSERT INTO feed_fetch_logs (
+            id, feed_id, status, started_at, completed_at, created_at
+          ) VALUES (?, ?, 'fetching', ?, NULL, ?)`,
+        ).run('opml-reenable-active-log', feedId, now - 2_000, now - 2_000);
+
+        const result = importOpml(`<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="Paused Proxy Feed" type="rss" xmlUrl="${feedUrl}" fmmEnabled="true" fmmUseProxy="true" />
+  </body>
+</opml>`);
+
+        expect(result.errors).toEqual([]);
+        expect(result.updated).toBe(1);
+        expect(
+          db
+            .prepare('SELECT status FROM feed_fetch_logs WHERE id = ?')
+            .pluck()
+            .get('opml-reenable-active-log'),
+        ).toBe('canceled');
+
+        const queuedJobs = db
+          .prepare(
+            `SELECT payload, result, scheduled_at FROM jobs
+             WHERE type = 'feed_fetch'
+               AND status = 'queued'
+               AND json_extract(payload, '$.feedId') = ?`,
+          )
+          .all(feedId) as Array<{
+          payload: string;
+          result: string;
+          scheduled_at: number;
+        }>;
+        expect(queuedJobs).toHaveLength(1);
+        expect(JSON.parse(queuedJobs[0].payload)).toEqual({
+          feedId,
+          force: true,
+          supersedeProcessing: true,
+        });
+        expect(JSON.parse(queuedJobs[0].result)).toEqual({});
+        expect(queuedJobs[0].scheduled_at).toBeLessThan(futureRetryAt);
+      } finally {
+        db.prepare('DELETE FROM feed_fetch_logs WHERE feed_id = ?').run(feedId);
+        db.prepare(
+          `DELETE FROM jobs
+           WHERE type = 'feed_fetch'
+             AND json_valid(payload) = 1
+             AND json_extract(payload, '$.feedId') = ?`,
+        ).run(feedId);
+        db.prepare('DELETE FROM feeds WHERE id = ?').run(feedId);
+      }
+    });
+
+    it('preserves unexpired HTTP 429 retryAt floors and does not set supersedeProcessing for standalone suspended-feed resume without config edits', () => {
+      const db = getDb();
+      const now = Date.now();
+      const futureRetryAt = now + 300_000;
+      const feedId = 'opml-standalone-resume-suspended';
+      const feedUrl = 'https://opml-standalone-resume.example/rss.xml';
+
+      try {
+        db.prepare(
+          `INSERT INTO feeds (
+            id, url, title, category, enabled, use_proxy, poll_suspended_reason,
+            created_at, updated_at
+          ) VALUES (?, ?, 'Suspended Feed', '', 1, 0, 'gone_410', ?, ?)`,
+        ).run(feedId, feedUrl, now, now);
+
+        db.prepare(
+          `INSERT INTO jobs (
+            id, type, status, payload, result, error_message, attempts,
+            max_attempts, scheduled_at, completed_at, created_at
+          ) VALUES (?, 'feed_fetch', 'failed', ?, ?, 'HTTP 429', 1, 4, ?, ?, ?)`,
+        ).run(
+          'opml-standalone-failed-429',
+          JSON.stringify({ feedId }),
+          JSON.stringify({ retryAt: futureRetryAt }),
+          now - 10_000,
+          now - 5_000,
+          now - 20_000,
+        );
+        db.prepare(
+          `INSERT INTO feed_fetch_logs (
+            id, feed_id, status, started_at, completed_at, created_at
+          ) VALUES (?, ?, 'fetching', ?, NULL, ?)`,
+        ).run('opml-standalone-active-log', feedId, now - 2_000, now - 2_000);
+
+        const result = importOpml(`<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="Suspended Feed" type="rss" xmlUrl="${feedUrl}" fmmSuspendedReason="" />
+  </body>
+</opml>`);
+
+        expect(result.errors).toEqual([]);
+        expect(result.updated).toBe(1);
+        expect(
+          db
+            .prepare('SELECT status FROM feed_fetch_logs WHERE id = ?')
+            .pluck()
+            .get('opml-standalone-active-log'),
+        ).toBe('fetching');
+
+        const queuedJobs = db
+          .prepare(
+            `SELECT payload, result, scheduled_at FROM jobs
+             WHERE type = 'feed_fetch'
+               AND status = 'queued'
+               AND json_extract(payload, '$.feedId') = ?`,
+          )
+          .all(feedId) as Array<{
+          payload: string;
+          result: string;
+          scheduled_at: number;
+        }>;
+        expect(queuedJobs).toHaveLength(1);
+        expect(JSON.parse(queuedJobs[0].payload)).toEqual({
+          feedId,
+          force: true,
+        });
+        expect(JSON.parse(queuedJobs[0].result)).toEqual({
+          retryAt: futureRetryAt,
+        });
+        expect(queuedJobs[0].scheduled_at).toBe(futureRetryAt);
+      } finally {
+        db.prepare('DELETE FROM feed_fetch_logs WHERE feed_id = ?').run(feedId);
+        db.prepare(
+          `DELETE FROM jobs
+           WHERE type = 'feed_fetch'
+             AND json_valid(payload) = 1
+             AND json_extract(payload, '$.feedId') = ?`,
+        ).run(feedId);
+        db.prepare('DELETE FROM feeds WHERE id = ?').run(feedId);
+      }
+    });
+
+    it('does not cancel active fetch logs or supersede processing fetches when duplicate OPML outlines revert a proxy or header edit', () => {
+      const db = getDb();
+      const now = Date.now();
+      const feedId = 'opml-dup-revert-proxy';
+      const feedUrl = 'https://opml-dup-revert-proxy.example/rss.xml';
+
+      try {
+        db.prepare(
+          `INSERT INTO feeds (
+            id, url, title, category, enabled, use_proxy, user_agent,
+            created_at, updated_at
+          ) VALUES (?, ?, 'Dup Revert Feed', '', 1, 0, 'InitialAgent/1.0', ?, ?)`,
+        ).run(feedId, feedUrl, now, now);
+
+        db.prepare(
+          `INSERT INTO jobs (
+            id, type, status, payload, result, error_message, attempts,
+            max_attempts, scheduled_at, completed_at, created_at
+          ) VALUES (?, 'feed_fetch', 'processing', ?, '{}', '', 1, 4, ?, NULL, ?)`,
+        ).run(
+          'opml-dup-revert-proc',
+          JSON.stringify({ feedId, force: true }),
+          now - 2_000,
+          now - 2_000,
+        );
+        db.prepare(
+          `INSERT INTO feed_fetch_logs (
+            id, feed_id, status, started_at, completed_at, created_at
+          ) VALUES (?, ?, 'fetching', ?, NULL, ?)`,
+        ).run('opml-dup-revert-log', feedId, now - 2_000, now - 2_000);
+
+        const result = importOpml(`<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="Dup Revert Feed" type="rss" xmlUrl="${feedUrl}" fmmUseProxy="true" fmmUserAgent="TempAgent/2.0" />
+    <outline text="Dup Revert Feed" type="rss" xmlUrl="${feedUrl}" fmmUseProxy="false" fmmUserAgent="InitialAgent/1.0" />
+  </body>
+</opml>`);
+
+        expect(result.errors).toEqual([]);
+        expect(result.unchanged).toBe(1);
+        expect(result.updated).toBe(0);
+        expect(
+          db
+            .prepare('SELECT status FROM feed_fetch_logs WHERE id = ?')
+            .pluck()
+            .get('opml-dup-revert-log'),
+        ).toBe('fetching');
+        expect(
+          db
+            .prepare(
+              `SELECT COUNT(*) FROM jobs
+               WHERE type = 'feed_fetch'
+                 AND status = 'queued'
+                 AND json_extract(payload, '$.feedId') = ?`,
+            )
+            .pluck()
+            .get(feedId),
+        ).toBe(0);
+      } finally {
+        db.prepare('DELETE FROM feed_fetch_logs WHERE feed_id = ?').run(feedId);
+        db.prepare(
+          `DELETE FROM jobs
+           WHERE type = 'feed_fetch'
+             AND json_valid(payload) = 1
+             AND json_extract(payload, '$.feedId') = ?`,
+        ).run(feedId);
+        db.prepare('DELETE FROM feeds WHERE id = ?').run(feedId);
+      }
+    });
+
     it('handles duplicate outlines for the same web_scrape feed by preserving cache headers on revert and clearing on net selector change', () => {
       const db = getDb();
       const now = Date.now();
@@ -8815,12 +9228,12 @@ describe('previewOpml and selective importOpml', () => {
           now,
         }),
         createOpmlSubscription({
-          url: pausedBeforeUrl,
+          url: pausedDuringUrl,
           syncNow: false,
           now: now + 1,
         }),
         createOpmlSubscription({
-          url: pausedDuringUrl,
+          url: pausedBeforeUrl,
           syncNow: false,
           now: now + 2,
         }),
@@ -8830,7 +9243,7 @@ describe('previewOpml and selective importOpml', () => {
           now: now + 3,
         }),
       ]);
-      const [trigger, pausedBefore, pausedDuring, deletedDuring] =
+      const [trigger, pausedDuring, pausedBefore, deletedDuring] =
         subscriptions.map(({ subscription }) => subscription);
       const xmlFor = (
         feedUrl: string,
@@ -8866,53 +9279,57 @@ describe('previewOpml and selective importOpml', () => {
       });
       const fetchSafeSpy = vi
         .spyOn(networkMod, 'fetchSafe')
-        .mockImplementationOnce(async () => {
-          triggerEnteredResolve();
-          await triggerGate;
-          return {
-            response: new Response(xmlFor(triggerFeedUrl, 'Trigger Feed'), {
-              status: 200,
-              headers: { 'Content-Type': 'text/x-opml', ETag: '"trigger"' },
-            }),
-            finalUrl: triggerUrl,
-            permanentRedirect: false,
-          };
-        })
-        .mockImplementationOnce(async () => {
-          pausedDuringEnteredResolve();
-          await pausedDuringGate;
-          return {
-            response: new Response(
-              xmlFor(pausedDuringFeedUrl, 'Paused During Feed'),
-              {
+        .mockImplementation(async (url) => {
+          const href = String(url);
+          if (href === triggerUrl) {
+            triggerEnteredResolve();
+            await triggerGate;
+            return {
+              response: new Response(xmlFor(triggerFeedUrl, 'Trigger Feed'), {
                 status: 200,
-                headers: {
-                  'Content-Type': 'text/x-opml',
-                  ETag: '"paused-during"',
+                headers: { 'Content-Type': 'text/x-opml', ETag: '"trigger"' },
+              }),
+              finalUrl: triggerUrl,
+              permanentRedirect: false,
+            };
+          }
+          if (href === pausedDuringUrl) {
+            pausedDuringEnteredResolve();
+            await pausedDuringGate;
+            return {
+              response: new Response(
+                xmlFor(pausedDuringFeedUrl, 'Paused During Feed'),
+                {
+                  status: 200,
+                  headers: {
+                    'Content-Type': 'text/x-opml',
+                    ETag: '"paused-during"',
+                  },
                 },
-              },
-            ),
-            finalUrl: pausedDuringUrl,
-            permanentRedirect: false,
-          };
-        })
-        .mockImplementationOnce(async () => {
-          deletedDuringEnteredResolve();
-          await deletedDuringGate;
-          return {
-            response: new Response(
-              xmlFor(deletedDuringFeedUrl, 'Deleted During Feed'),
-              {
-                status: 200,
-                headers: {
-                  'Content-Type': 'text/x-opml',
-                  ETag: '"deleted-during"',
+              ),
+              finalUrl: pausedDuringUrl,
+              permanentRedirect: false,
+            };
+          }
+          if (href === deletedDuringUrl) {
+            deletedDuringEnteredResolve();
+            await deletedDuringGate;
+            return {
+              response: new Response(
+                xmlFor(deletedDuringFeedUrl, 'Deleted During Feed'),
+                {
+                  status: 200,
+                  headers: {
+                    'Content-Type': 'text/x-opml',
+                    ETag: '"deleted-during"',
+                  },
                 },
-              },
-            ),
-            finalUrl: deletedDuringUrl,
-            permanentRedirect: false,
-          };
+              ),
+              finalUrl: deletedDuringUrl,
+              permanentRedirect: false,
+            };
+          }
+          throw new Error(`Unexpected fetchSafe URL: ${href}`);
         });
 
       let scheduledSync: ReturnType<typeof syncDueOpmlSubscriptions> | null =
@@ -8922,16 +9339,14 @@ describe('previewOpml and selective importOpml', () => {
           intervalMs: 1_000,
           maxAdditions: 10,
         });
-        await triggerEntered;
+        await Promise.all([triggerEntered, pausedDuringEntered]);
         expect(
           updateOpmlSubscription(pausedBefore.id, { enabled: false })?.enabled,
         ).toBe(false);
-        releaseTrigger();
-
-        await pausedDuringEntered;
         expect(
           updateOpmlSubscription(pausedDuring.id, { enabled: false })?.enabled,
         ).toBe(false);
+        releaseTrigger();
         releasePausedDuring();
 
         await deletedDuringEntered;
@@ -8993,6 +9408,266 @@ describe('previewOpml and selective importOpml', () => {
           pausedBeforeFeedUrl,
           pausedDuringFeedUrl,
           deletedDuringFeedUrl,
+        );
+      }
+    });
+
+    it('enforces per-row failure cooldown and clears last_error when re-enabled via updateOpmlSubscription', async () => {
+      const db = getDb();
+      const networkMod = await import('#lib/server/network.ts');
+      const {
+        createOpmlSubscription,
+        getOpmlSubscriptionById,
+        OPML_SUBSCRIPTION_FAILURE_COOLDOWN_MS,
+        syncDueOpmlSubscriptions,
+        updateOpmlSubscription,
+      } = await import('./opml-subscriptions');
+      const now = 1_780_100_000_000;
+      const opmlUrl = 'https://cooldown-follow.example/blogroll.opml';
+      const feedUrl = 'https://cooldown-feed.example/rss.xml';
+      const { subscription } = await createOpmlSubscription({
+        url: opmlUrl,
+        syncNow: false,
+        now,
+      });
+
+      let shouldFail = true;
+      const fetchSafeSpy = vi
+        .spyOn(networkMod, 'fetchSafe')
+        .mockImplementation(async () => {
+          if (shouldFail) {
+            return {
+              response: new Response('Bad Gateway', { status: 502 }),
+              finalUrl: opmlUrl,
+              permanentRedirect: false,
+            };
+          }
+          return {
+            response: new Response(
+              `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0"><head><title>Cooldown Feed</title></head><body>
+  <outline text="Cooldown Feed" type="rss" xmlUrl="${feedUrl}" />
+</body></opml>`,
+              { status: 200, headers: { 'Content-Type': 'text/x-opml' } },
+            ),
+            finalUrl: opmlUrl,
+            permanentRedirect: false,
+          };
+        });
+
+      try {
+        const firstPass = await syncDueOpmlSubscriptions(now + 10_000);
+        expect(firstPass).toEqual({
+          checked: 1,
+          synced: 0,
+          notModified: 0,
+          failed: 1,
+          added: 0,
+        });
+        expect(getOpmlSubscriptionById(subscription.id)?.last_error).toContain(
+          'HTTP 502',
+        );
+
+        // Within cooldown window: skipped
+        const skippedPass = await syncDueOpmlSubscriptions(
+          now + 10_000 + OPML_SUBSCRIPTION_FAILURE_COOLDOWN_MS - 1_000,
+        );
+        expect(skippedPass.checked).toBe(0);
+        expect(fetchSafeSpy).toHaveBeenCalledTimes(1);
+
+        // Pausing preserves last_error; re-enabling clears last_error so it retries immediately
+        const paused = updateOpmlSubscription(subscription.id, {
+          enabled: false,
+        });
+        expect(paused?.last_error).toContain('HTTP 502');
+        const reEnabled = updateOpmlSubscription(subscription.id, {
+          enabled: true,
+        });
+        expect(reEnabled?.enabled).toBe(true);
+        expect(reEnabled?.last_error).toBe('');
+
+        shouldFail = false;
+        const recoveredPass = await syncDueOpmlSubscriptions(now + 20_000);
+        expect(recoveredPass).toEqual({
+          checked: 1,
+          synced: 1,
+          notModified: 0,
+          failed: 0,
+          added: 1,
+        });
+        expect(fetchSafeSpy).toHaveBeenCalledTimes(2);
+      } finally {
+        fetchSafeSpy.mockRestore();
+        db.prepare('DELETE FROM opml_subscriptions WHERE id = ?').run(
+          subscription.id,
+        );
+        db.prepare('DELETE FROM feeds WHERE url = ?').run(feedUrl);
+      }
+    });
+
+    it('starts no further OPML syncs once shouldContinue turns false', async () => {
+      const db = getDb();
+      const networkMod = await import('#lib/server/network.ts');
+      const { createOpmlSubscription, syncDueOpmlSubscriptions } =
+        await import('./opml-subscriptions');
+      const now = 1_780_150_000_000;
+      const ids: string[] = [];
+      for (const host of ['stop-first', 'stop-second']) {
+        const { subscription } = await createOpmlSubscription({
+          url: `https://${host}.example/blogroll.opml`,
+          syncNow: false,
+          now,
+        });
+        ids.push(subscription.id);
+      }
+
+      let stopped = false;
+      const fetchSafeSpy = vi
+        .spyOn(networkMod, 'fetchSafe')
+        .mockImplementation(async (url) => {
+          stopped = true;
+          return {
+            response: new Response('Bad Gateway', { status: 502 }),
+            finalUrl: String(url),
+            permanentRedirect: false,
+          };
+        });
+
+      try {
+        await syncDueOpmlSubscriptions(now + 1, {
+          concurrency: 1,
+          shouldContinue: () => !stopped,
+        });
+        expect(fetchSafeSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        fetchSafeSpy.mockRestore();
+        for (const id of ids) {
+          db.prepare('DELETE FROM opml_subscriptions WHERE id = ?').run(id);
+        }
+      }
+    });
+
+    it('syncs due OPML subscriptions with bounded concurrency so one slow URL does not starve others', async () => {
+      const db = getDb();
+      const networkMod = await import('#lib/server/network.ts');
+      const { createOpmlSubscription, syncDueOpmlSubscriptions } =
+        await import('./opml-subscriptions');
+      const now = 1_780_200_000_000;
+      const slowUrl = 'https://slow-concurrent.example/blogroll.opml';
+      const fast1Url = 'https://fast-concurrent-1.example/blogroll.opml';
+      const fast2Url = 'https://fast-concurrent-2.example/blogroll.opml';
+      const slowFeedUrl = 'https://slow-concurrent-feed.example/rss.xml';
+      const fast1FeedUrl = 'https://fast-concurrent-feed-1.example/rss.xml';
+      const fast2FeedUrl = 'https://fast-concurrent-feed-2.example/rss.xml';
+
+      const created = await Promise.all([
+        createOpmlSubscription({ url: slowUrl, syncNow: false, now }),
+        createOpmlSubscription({ url: fast1Url, syncNow: false, now: now + 1 }),
+        createOpmlSubscription({ url: fast2Url, syncNow: false, now: now + 2 }),
+      ]);
+      const ids = created.map(({ subscription }) => subscription.id);
+
+      let slowEnteredResolve!: () => void;
+      const slowEntered = new Promise<void>((resolve) => {
+        slowEnteredResolve = resolve;
+      });
+      let releaseSlow!: () => void;
+      const slowGate = new Promise<void>((resolve) => {
+        releaseSlow = resolve;
+      });
+      let fast2DoneResolve!: () => void;
+      const fast2Done = new Promise<void>((resolve) => {
+        fast2DoneResolve = resolve;
+      });
+
+      let inFlight = 0;
+      let maxInFlight = 0;
+      const completedUrls: string[] = [];
+
+      const xmlFor = (feedUrl: string, title: string) =>
+        `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0"><head><title>${title}</title></head><body>
+  <outline text="${title}" type="rss" xmlUrl="${feedUrl}" />
+</body></opml>`;
+
+      const fetchSafeSpy = vi
+        .spyOn(networkMod, 'fetchSafe')
+        .mockImplementation(async (url) => {
+          const href = String(url);
+          inFlight += 1;
+          maxInFlight = Math.max(maxInFlight, inFlight);
+          try {
+            if (href === slowUrl) {
+              slowEnteredResolve();
+              await slowGate;
+              completedUrls.push(href);
+              return {
+                response: new Response(xmlFor(slowFeedUrl, 'Slow Feed'), {
+                  status: 200,
+                  headers: { 'Content-Type': 'text/x-opml' },
+                }),
+                finalUrl: slowUrl,
+                permanentRedirect: false,
+              };
+            }
+            if (href === fast1Url) {
+              completedUrls.push(href);
+              return {
+                response: new Response(xmlFor(fast1FeedUrl, 'Fast 1'), {
+                  status: 200,
+                  headers: { 'Content-Type': 'text/x-opml' },
+                }),
+                finalUrl: fast1Url,
+                permanentRedirect: false,
+              };
+            }
+            completedUrls.push(href);
+            fast2DoneResolve();
+            return {
+              response: new Response(xmlFor(fast2FeedUrl, 'Fast 2'), {
+                status: 200,
+                headers: { 'Content-Type': 'text/x-opml' },
+              }),
+              finalUrl: fast2Url,
+              permanentRedirect: false,
+            };
+          } finally {
+            inFlight -= 1;
+          }
+        });
+
+      let passPromise: ReturnType<typeof syncDueOpmlSubscriptions> | null =
+        null;
+      try {
+        passPromise = syncDueOpmlSubscriptions(now + 10_000, {
+          intervalMs: 1_000,
+        });
+        await Promise.all([slowEntered, fast2Done]);
+
+        // Both fast subscriptions completed while the slow subscription is still hanging
+        expect(completedUrls).toEqual([fast1Url, fast2Url]);
+        expect(maxInFlight).toBe(2);
+
+        releaseSlow();
+        const result = await passPromise;
+        expect(result).toEqual({
+          checked: 3,
+          synced: 3,
+          notModified: 0,
+          failed: 0,
+          added: 3,
+        });
+      } finally {
+        releaseSlow();
+        if (passPromise) await passPromise.catch(() => undefined);
+        fetchSafeSpy.mockRestore();
+        db.prepare('DELETE FROM opml_subscriptions WHERE id IN (?, ?, ?)').run(
+          ...ids,
+        );
+        db.prepare('DELETE FROM feeds WHERE url IN (?, ?, ?)').run(
+          slowFeedUrl,
+          fast1FeedUrl,
+          fast2FeedUrl,
         );
       }
     });

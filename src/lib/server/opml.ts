@@ -1903,6 +1903,7 @@ export function importOpml(
   const netDisabledFeedIds = new Set<string>();
   const lastSuspendedDirectiveByFeed = new Map<string, 'clear' | 'set'>();
   const needsResumeReconcile = new Set<string>();
+  const needsResumeReconcileNoFetch = new Set<string>();
   const updatedFeedMap = new Map<string, UpdatedOpmlFeedSummary>();
   let shouldWakePoller = false;
   const errors: string[] = [];
@@ -3146,7 +3147,7 @@ export function importOpml(
     const stubCrawlEntries: UnreadStubCrawlFeedEntry[] = [];
     const recoveredUnreadableCrawlFeedIds: string[] = [];
     const forcedFetchFeedIds: string[] = [];
-    const webScrapeConfigFetchFeedIds: string[] = [];
+    const supersedingFetchFeedIds: string[] = [];
 
     for (const [feedId, initial] of initialExistingFeeds) {
       const final = feedsById.get(feedId);
@@ -3304,7 +3305,8 @@ export function importOpml(
           netUseProxyChanged ||
           netWebScrapeConfigChanged ||
           netReEnabled ||
-          netResumedSuspended)
+          netResumedSuspended ||
+          netRecoveredUnreadableSuspension)
       ) {
         errorResetUpdates.push({
           id: feedId,
@@ -3384,19 +3386,25 @@ export function importOpml(
         });
       }
 
+      const shouldSupersedeFetch =
+        netUrlChanged ||
+        netAuthOrHeadersChanged ||
+        netUseProxyChanged ||
+        netWebScrapeConfigChanged ||
+        netRecoveredUnreadableSuspension;
+
       if (!hasUnreadableSecrets && !isSuspended) {
         if (netReEnabled) {
-          needsResumeReconcile.add(feedId);
-        } else if (
-          (netUrlChanged ||
-            netAuthOrHeadersChanged ||
-            netUseProxyChanged ||
-            netWebScrapeConfigChanged ||
-            netResumedSuspended) &&
-          isEnabled
-        ) {
-          if (netWebScrapeConfigChanged) {
-            webScrapeConfigFetchFeedIds.push(feedId);
+          if (shouldSupersedeFetch) {
+            needsResumeReconcileNoFetch.add(feedId);
+            supersedingFetchFeedIds.push(feedId);
+          } else {
+            needsResumeReconcile.add(feedId);
+          }
+          shouldWakePoller = true;
+        } else if ((shouldSupersedeFetch || netResumedSuspended) && isEnabled) {
+          if (shouldSupersedeFetch) {
+            supersedingFetchFeedIds.push(feedId);
           } else {
             forcedFetchFeedIds.push(feedId);
           }
@@ -3514,7 +3522,7 @@ export function importOpml(
       ...addedDisabledFeedIds,
       ...disabledCancelFeedIds,
       ...netDisabledFeedIds,
-      ...webScrapeConfigFetchFeedIds,
+      ...supersedingFetchFeedIds,
     ];
     if (allActiveLogCancelIds.length > 0) {
       cancelActiveFetchLogsForFeeds(allActiveLogCancelIds, reconcileNow, db);
@@ -3594,8 +3602,8 @@ export function importOpml(
         db,
       });
     }
-    if (webScrapeConfigFetchFeedIds.length > 0) {
-      enqueueFeedFetchBatch(webScrapeConfigFetchFeedIds, {
+    if (supersedingFetchFeedIds.length > 0) {
+      enqueueFeedFetchBatch(supersedingFetchFeedIds, {
         force: true,
         supersedeProcessing: true,
         now: reconcileNow,
@@ -3607,6 +3615,14 @@ export function importOpml(
       reconcileResumedFeeds([...needsResumeReconcile], {
         now: reconcileNow,
         db,
+      });
+      shouldWakePoller = true;
+    }
+    if (needsResumeReconcileNoFetch.size > 0) {
+      reconcileResumedFeeds([...needsResumeReconcileNoFetch], {
+        now: reconcileNow,
+        db,
+        enqueueFetch: false,
       });
       shouldWakePoller = true;
     }

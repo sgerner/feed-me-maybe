@@ -4036,11 +4036,14 @@ describe('synchronous feed resume reconciliation', () => {
     const worker = runDueJobs({ maxJobs: 1, jobId: unforcedPoll.id });
     await unforcedEntered;
 
-    // Update feed headers via importOpml (exercising opml.ts:1843-1848) while the unforced poll is still in flight
+    // Resume a suspended feed without config edits via importOpml (forcedFetchFeedIds) while the unforced poll is still in flight
+    db.prepare(
+      "UPDATE feeds SET poll_suspended_reason = 'gone_410' WHERE id = 'res-opml-exhaust'",
+    ).run();
     const opmlXml = `<?xml version="1.0" encoding="UTF-8"?>
       <opml version="2.0">
         <body>
-          <outline text="OPML Exhaust" type="rss" xmlUrl="https://res-opml.example/rss" fmmUserAgent="FeedMeMaybe-Recover/1.0" />
+          <outline text="OPML Exhaust" type="rss" xmlUrl="https://res-opml.example/rss" fmmSuspendedReason="" />
         </body>
       </opml>`;
     const imported = await importOpml(opmlXml);

@@ -1892,7 +1892,9 @@ describe('Feed Fetcher', () => {
           );
         }
         if (target === 'https://example.com/dual') {
-          if (accept.includes('text/html')) {
+          const htmlIdx = accept.indexOf('text/html');
+          const jsonIdx = accept.indexOf('application/json');
+          if (htmlIdx !== -1 && (jsonIdx === -1 || htmlIdx < jsonIdx)) {
             return new Response(
               '<!doctype html><html><head><link rel="alternate" type="application/rss+xml" href=""><link rel="alternate" type="application/json" href="/dual"></head></html>',
               { headers: { 'content-type': 'text/html' } },
@@ -1935,7 +1937,12 @@ describe('Feed Fetcher', () => {
     const directAccept =
       new Headers(fetchMock.mock.calls[1]?.[1]?.headers).get('accept') || '';
     expect(directAccept).toContain('application/json');
-    expect(directAccept).not.toContain('text/html');
+    expect(directAccept).toContain('text/mf2+html;q=0.7');
+    expect(directAccept).toContain('text/html;q=0.5');
+    expect(directAccept).toContain('application/xhtml+xml;q=0.5');
+    expect(directAccept.indexOf('application/json')).toBeLessThan(
+      directAccept.indexOf('text/html;q=0.5'),
+    );
 
     const dual = await fetchFeed('https://example.com/dual', {
       discover: true,
@@ -5667,5 +5674,471 @@ describe('Feed Fetcher', () => {
     });
     expect(result.success).toBe(false);
     expect(result.error).toContain('No feed was advertised by this website');
+  });
+
+  it('ignores catch-all h-feed HTML on standard fallback paths and falls back to the page itself', async () => {
+    const catchAllHtml = `<!doctype html>
+      <html>
+        <head><title>Catch-All Blog</title></head>
+        <body>
+          <div class="h-feed">
+            <h1 class="p-name">Catch-All Blog</h1>
+            <article class="h-entry">
+              <h2 class="p-name"><a class="u-url" href="/posts/catch-all">Catch-All Post</a></h2>
+            </article>
+          </div>
+        </body>
+      </html>`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        return new Response(catchAllHtml, {
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      }),
+    );
+
+    const { fetchFeed } = await import('./fetcher');
+    const result = await fetchFeed('https://catchall.example/', {
+      discover: true,
+    });
+
+    expect(result.success).toBe(true);
+    expect(result.format).toBe('hfeed');
+    expect(result.subscriptionUrl).toBe('https://catchall.example/');
+    expect(result.discoveredFeeds).toBeUndefined();
+    expect(result.title).toBe('Catch-All Blog');
+    expect(result.items).toHaveLength(1);
+    expect(result.items[0]?.title).toBe('Catch-All Post');
+  });
+
+  it('falls through soft-404 HTML fallback paths with sidebar h-entry markup to an explicit text/mf2+html link', async () => {
+    const homeHtml = `<!doctype html>
+      <html>
+        <head>
+          <title>Home</title>
+          <link rel="alternate" type="text/mf2+html" href="/stream" title="Stream" />
+        </head>
+        <body><p>Welcome</p></body>
+      </html>`;
+    const soft404Html = `<!doctype html>
+      <html>
+        <head><title>Not Found</title></head>
+        <body>
+          <h1>404</h1>
+          <aside class="h-entry">
+            <h2 class="p-name"><a class="u-url" href="/promo">Sidebar Promo</a></h2>
+          </aside>
+        </body>
+      </html>`;
+    const streamHtml = `<!doctype html>
+      <html>
+        <head><title>Dedicated Stream</title></head>
+        <body>
+          <div class="h-feed">
+            <h1 class="p-name">Dedicated Stream</h1>
+            <article class="h-entry">
+              <h2 class="p-name"><a class="u-url" href="/stream/1">Stream Entry</a></h2>
+            </article>
+          </div>
+        </body>
+      </html>`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL) => {
+        const target = String(input);
+        if (target === 'https://mf2soft404.example/') {
+          return new Response(homeHtml, {
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          });
+        }
+        if (target === 'https://mf2soft404.example/stream') {
+          return new Response(streamHtml, {
+            headers: { 'content-type': 'text/mf2+html; charset=utf-8' },
+          });
+        }
+        return new Response(soft404Html, {
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      }),
+    );
+
+    const { fetchFeed } = await import('./fetcher');
+    const result = await fetchFeed('https://mf2soft404.example/', {
+      discover: true,
+    });
+
+    expect(result.success).toBe(true);
+    expect(result.format).toBe('hfeed');
+    expect(result.subscriptionUrl).toBe('https://mf2soft404.example/stream');
+    expect(result.title).toBe('Dedicated Stream');
+    expect(result.items).toHaveLength(1);
+    expect(result.items[0]?.title).toBe('Stream Entry');
+  });
+
+  it('rejects soft-404 HTML with h-entry markup returned by a broken application/rss+xml link', async () => {
+    const homeHtml = `<!doctype html>
+      <html>
+        <head>
+          <title>Real Indie Blog</title>
+          <link rel="alternate" type="application/rss+xml" href="/rss.xml" />
+        </head>
+        <body>
+          <div class="h-feed">
+            <h1 class="p-name">Real Indie Blog</h1>
+            <article class="h-entry">
+              <h2 class="p-name"><a class="u-url" href="/posts/real">Real Post</a></h2>
+            </article>
+          </div>
+        </body>
+      </html>`;
+    const soft404Html = `<!doctype html>
+      <html>
+        <head><title>Page Not Found</title></head>
+        <body>
+          <article class="h-entry">
+            <h2 class="p-name"><a class="u-url" href="/404-sidebar">404 Sidebar Item</a></h2>
+          </article>
+        </body>
+      </html>`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL) => {
+        const target = String(input);
+        if (target === 'https://broken-rss.example/') {
+          return new Response(homeHtml, {
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          });
+        }
+        if (target === 'https://broken-rss.example/rss.xml') {
+          return new Response(soft404Html, {
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          });
+        }
+        return new Response('Not found', { status: 404 });
+      }),
+    );
+
+    const { fetchFeed } = await import('./fetcher');
+    const result = await fetchFeed('https://broken-rss.example/', {
+      discover: true,
+    });
+
+    expect(result.success).toBe(true);
+    expect(result.format).toBe('hfeed');
+    expect(result.subscriptionUrl).toBe('https://broken-rss.example/');
+    expect(result.title).toBe('Real Indie Blog');
+    expect(result.items).toHaveLength(1);
+    expect(result.items[0]?.title).toBe('Real Post');
+  });
+
+  it('keeps microformats disabled on fallback-proxy retries for XML/JSON probes while allowing them for text/mf2+html links', async () => {
+    const homeHtml = `<!doctype html>
+      <html>
+        <head>
+          <title>Proxied Indie Site</title>
+          <link rel="alternate" type="application/rss+xml" href="/rss.xml" />
+          <link rel="alternate" type="text/mf2+html" href="/stream" title="Stream" />
+        </head>
+        <body><p>Welcome</p></body>
+      </html>`;
+    const proxiedSoft404Html = `<!doctype html>
+      <html>
+        <head><title>Soft 404</title></head>
+        <body>
+          <article class="h-entry">
+            <h2 class="p-name"><a class="u-url" href="/soft-404">Proxied Soft-404</a></h2>
+          </article>
+        </body>
+      </html>`;
+    const proxiedStreamHtml = `<!doctype html>
+      <html>
+        <head><title>Proxied Stream</title></head>
+        <body>
+          <div class="h-feed">
+            <h1 class="p-name">Proxied Stream</h1>
+            <article class="h-entry">
+              <h2 class="p-name"><a class="u-url" href="/stream/1">Proxied Stream Post</a></h2>
+            </article>
+          </div>
+        </body>
+      </html>`;
+
+    const requestedUrls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL) => {
+        const target = String(input);
+        requestedUrls.push(target);
+        if (target === 'https://proxy-mf2.example/') {
+          return new Response(homeHtml, {
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          });
+        }
+        if (
+          target === 'https://proxy-mf2.example/rss.xml' ||
+          target === 'https://proxy-mf2.example/stream'
+        ) {
+          return new Response('Forbidden', {
+            status: 403,
+            headers: { 'content-type': 'text/plain' },
+          });
+        }
+        if (
+          target ===
+          'https://proxy.example.workers.dev/?url=https%3A%2F%2Fproxy-mf2.example%2Frss.xml'
+        ) {
+          return new Response(proxiedSoft404Html, {
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          });
+        }
+        if (
+          target ===
+          'https://proxy.example.workers.dev/?url=https%3A%2F%2Fproxy-mf2.example%2Fstream'
+        ) {
+          return new Response(proxiedStreamHtml, {
+            headers: { 'content-type': 'text/mf2+html; charset=utf-8' },
+          });
+        }
+        return new Response('Not found', { status: 404 });
+      }),
+    );
+
+    const { fetchFeed } = await import('./fetcher');
+    const result = await fetchFeed('https://proxy-mf2.example/', {
+      discover: true,
+      fallbackProxyBaseUrl: 'https://proxy.example.workers.dev',
+    });
+
+    expect(requestedUrls).toContain(
+      'https://proxy.example.workers.dev/?url=https%3A%2F%2Fproxy-mf2.example%2Frss.xml',
+    );
+    expect(result.success).toBe(true);
+    expect(result.format).toBe('hfeed');
+    expect(result.subscriptionUrl).toBe('https://proxy-mf2.example/stream');
+    expect(result.discoveredFeeds).toHaveLength(1);
+    expect(result.discoveredFeeds?.[0]).toMatchObject({
+      url: 'https://proxy-mf2.example/stream',
+      useProxy: true,
+      autoEnabledProxy: true,
+    });
+    expect(result.title).toBe('Proxied Stream');
+    expect(result.items).toHaveLength(1);
+    expect(result.items[0]?.title).toBe('Proxied Stream Post');
+  });
+
+  it('polls application/xhtml+xml h-feeds starting with <?xml?> while rejecting plain XHTML and preserving mislabeled RSS/RDF', async () => {
+    const xhtmlHfeed = `<?xml version="1.0" encoding="utf-8"?>
+      <!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd">
+      <html xmlns="http://www.w3.org/1999/xhtml" lang="en">
+        <head><title>XHTML Indie Feed</title></head>
+        <body>
+          <div class="h-feed">
+            <h1 class="p-name">XHTML Indie Feed</h1>
+            <article class="h-entry">
+              <h2 class="p-name"><a class="u-url" href="/xhtml/post-1">XHTML Post</a></h2>
+              <time class="dt-published" datetime="2026-04-21T10:00:00Z">Apr 21</time>
+            </article>
+          </div>
+        </body>
+      </html>`;
+    const plainXhtml = `<?xml version="1.0" encoding="utf-8"?>
+      <html xmlns="http://www.w3.org/1999/xhtml">
+        <head><title>Plain XHTML</title></head>
+        <body><p>Not a feed</p></body>
+      </html>`;
+    const mislabeledRss = `<?xml version="1.0" encoding="utf-8"?>
+      <rss version="2.0"><channel><title>Mislabeled RSS</title><item><title>RSS Item</title><link>https://mislabeled.example/1</link></item></channel></rss>`;
+    const mislabeledRdf = `<?xml version="1.0" encoding="utf-8"?>
+      <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns="http://purl.org/rss/1.0/">
+        <channel rdf:about="https://mislabeled-rdf.example/">
+          <title>Mislabeled RDF</title>
+          <link>https://mislabeled-rdf.example/</link>
+          <description>RDF feed</description>
+        </channel>
+        <item rdf:about="https://mislabeled-rdf.example/1">
+          <title>RDF Item</title>
+          <link>https://mislabeled-rdf.example/1</link>
+        </item>
+      </rdf:RDF>`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL) => {
+        const target = String(input);
+        if (target === 'https://xhtml-hfeed.example/feed') {
+          return new Response(xhtmlHfeed, {
+            headers: { 'content-type': 'application/xhtml+xml; charset=utf-8' },
+          });
+        }
+        if (target === 'https://plain-xhtml.example/') {
+          return new Response(plainXhtml, {
+            headers: { 'content-type': 'application/xhtml+xml; charset=utf-8' },
+          });
+        }
+        if (target === 'https://mislabeled.example/rss') {
+          return new Response(mislabeledRss, {
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          });
+        }
+        if (target === 'https://mislabeled-rdf.example/rdf') {
+          return new Response(mislabeledRdf, {
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          });
+        }
+        return new Response('Not found', { status: 404 });
+      }),
+    );
+
+    const { fetchFeed } = await import('./fetcher');
+
+    const xhtmlResult = await fetchFeed('https://xhtml-hfeed.example/feed', {
+      discover: false,
+    });
+    expect(xhtmlResult.success).toBe(true);
+    expect(xhtmlResult.format).toBe('hfeed');
+    expect(xhtmlResult.title).toBe('XHTML Indie Feed');
+    expect(xhtmlResult.items).toHaveLength(1);
+    expect(xhtmlResult.items[0]).toMatchObject({
+      title: 'XHTML Post',
+      url: 'https://xhtml-hfeed.example/xhtml/post-1',
+    });
+
+    const plainXhtmlResult = await fetchFeed('https://plain-xhtml.example/', {
+      discover: false,
+    });
+    expect(plainXhtmlResult.success).toBe(false);
+    expect(plainXhtmlResult.errorCode).toBe('unsupported_content_type');
+
+    const rssResult = await fetchFeed('https://mislabeled.example/rss', {
+      discover: false,
+    });
+    expect(rssResult.success).toBe(true);
+    expect(rssResult.format).toBe('rss');
+    expect(rssResult.items[0]?.title).toBe('RSS Item');
+
+    const rdfResult = await fetchFeed('https://mislabeled-rdf.example/rdf', {
+      discover: false,
+    });
+    expect(rdfResult.success).toBe(true);
+    expect(rdfResult.format).toBe('rss');
+    expect(rdfResult.items[0]?.title).toBe('RDF Item');
+  });
+
+  it('advertises lower-priority HTML and microformats types during polling for content-negotiated h-feed servers', async () => {
+    const hfeedHtml = `<!doctype html>
+      <html>
+        <head><title>Negotiated MF2</title></head>
+        <body>
+          <div class="h-feed">
+            <h1 class="p-name">Negotiated MF2</h1>
+            <article class="h-entry">
+              <h2 class="p-name"><a class="u-url" href="/posts/negotiated">Negotiated Post</a></h2>
+            </article>
+          </div>
+        </body>
+      </html>`;
+    const seenAccepts: Array<{ url: string; accept: string }> = [];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL, init?: RequestInit) => {
+        const target = String(input);
+        const accept = new Headers(init?.headers).get('accept') || '';
+        seenAccepts.push({ url: target, accept });
+
+        if (target === 'https://strict-mf2.example/stream') {
+          if (
+            !accept.includes('text/mf2+html') &&
+            !accept.includes('text/html') &&
+            !accept.includes('application/xhtml+xml')
+          ) {
+            return new Response('Not Acceptable', { status: 406 });
+          }
+          return new Response(hfeedHtml, {
+            headers: { 'content-type': 'text/mf2+html; charset=utf-8' },
+          });
+        }
+        return new Response('Not found', { status: 404 });
+      }),
+    );
+
+    const { fetchFeed } = await import('./fetcher');
+
+    const discovered = await fetchFeed('https://strict-mf2.example/stream', {
+      discover: true,
+    });
+    expect(discovered.success).toBe(true);
+    expect(discovered.format).toBe('hfeed');
+    expect(seenAccepts[0]?.accept).toContain('text/mf2+html');
+
+    const polled = await fetchFeed('https://strict-mf2.example/stream', {
+      discover: false,
+    });
+    expect(polled.success).toBe(true);
+    expect(polled.format).toBe('hfeed');
+    expect(polled.items[0]?.title).toBe('Negotiated Post');
+    expect(seenAccepts[1]?.accept).toContain('text/mf2+html;q=0.7');
+    expect(seenAccepts[1]?.accept).toContain('text/html;q=0.5');
+    expect(seenAccepts[1]?.accept).toContain('application/xhtml+xml;q=0.5');
+  });
+
+  it('resolves relative <base href> once and preserves dt-updated fallback when dt-published is invalid during discovery and polling', async () => {
+    const html = `<!doctype html>
+      <html>
+        <head>
+          <base href="blog/" />
+          <title>Relative Base Blog</title>
+        </head>
+        <body>
+          <div class="h-feed">
+            <h1 class="p-name">Relative Base Blog</h1>
+            <article class="h-entry">
+              <h2 class="p-name"><a class="u-url" href="post-1">Post One</a></h2>
+              <time class="dt-published" datetime="not-a-valid-date">Sometime</time>
+              <time class="dt-updated" datetime="2026-04-22T18:30:00Z">Apr 22, 2026</time>
+              <img class="u-photo" src="cover.jpg" alt="Cover" />
+              <div class="e-content"><p>See <a href="details.html">details</a>.</p></div>
+            </article>
+          </div>
+        </body>
+      </html>`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL) => {
+        if (String(input) === 'https://relbase.example/') {
+          return new Response(html, {
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          });
+        }
+        return new Response('Not found', { status: 404 });
+      }),
+    );
+
+    const { fetchFeed } = await import('./fetcher');
+
+    for (const discover of [true, false]) {
+      const result = await fetchFeed('https://relbase.example/', { discover });
+      expect(result.success).toBe(true);
+      expect(result.format).toBe('hfeed');
+      expect(result.link).toBe('https://relbase.example/blog/');
+      expect(result.items).toHaveLength(1);
+      expect(result.items[0]).toMatchObject({
+        guid: 'https://relbase.example/blog/post-1',
+        url: 'https://relbase.example/blog/post-1',
+        imageUrl: 'https://relbase.example/blog/cover.jpg',
+      });
+      expect(result.items[0]?.content).toContain(
+        'href="https://relbase.example/blog/details.html"',
+      );
+      expect(result.items[0]?.content).not.toContain('/blog/blog/');
+      expect(result.items[0]?.publishedAt?.toISOString()).toBe(
+        '2026-04-22T18:30:00.000Z',
+      );
+    }
   });
 });
