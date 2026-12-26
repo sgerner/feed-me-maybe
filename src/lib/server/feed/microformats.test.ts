@@ -248,6 +248,44 @@ describe('parseMicroformatsFeed', () => {
     );
   });
 
+  it('resolves relative <base href> once against baseUrl and falls back to dt-updated when dt-published is invalid', () => {
+    const doc = parseHtml(`<!doctype html>
+      <html>
+        <head>
+          <base href="blog/" />
+          <title>Relative Base</title>
+        </head>
+        <body>
+          <div class="h-feed">
+            <article class="h-entry">
+              <h2 class="p-name"><a class="u-url" href="entry-1">Entry 1</a></h2>
+              <time class="dt-published" datetime="invalid-date">Invalid</time>
+              <time class="dt-updated" datetime="2026-04-22T18:30:00Z">Apr 22</time>
+              <img class="u-photo" src="pic.webp" alt="Pic" />
+              <div class="e-content"><p><a href="more.html">More</a></p></div>
+            </article>
+          </div>
+        </body>
+      </html>`);
+
+    const feed = parseMicroformatsFeed(doc, 'https://origin.example/');
+    expect(feed).not.toBeNull();
+    expect(feed!.link).toBe('https://origin.example/blog/');
+    expect(feed!.items[0].guid).toBe('https://origin.example/blog/entry-1');
+    expect(feed!.items[0].url).toBe('https://origin.example/blog/entry-1');
+    expect(feed!.items[0].imageUrl).toBe(
+      'https://origin.example/blog/pic.webp',
+    );
+    expect(feed!.items[0].content).toContain(
+      'href="https://origin.example/blog/more.html"',
+    );
+    expect(feed!.items[0].published).toBe('invalid-date');
+    expect(feed!.items[0].updated).toBe('2026-04-22T18:30:00Z');
+    expect(feed!.items[0].publishedAt?.toISOString()).toBe(
+      '2026-04-22T18:30:00.000Z',
+    );
+  });
+
   it('preserves multiple title-only entries that fall back to the same page URL', () => {
     const pageUrl = 'https://title-only.example/journal';
     const doc = parseHtml(`<!doctype html>
