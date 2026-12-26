@@ -10,10 +10,18 @@
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
     cancelReaderSpeech,
+    loadVoiceSample,
+    readStoredEnhancedVoice,
     readStoredSpeechEngine,
+    writeStoredEnhancedVoice,
     writeStoredSpeechEngine,
   } from '#lib/client/reader-speech.ts';
-  import { isSpeechEngine, type SpeechEngine } from '#lib/speech-engine.ts';
+  import {
+    findSpeechVoice,
+    getSpeechVoices,
+    isSpeechEngine,
+    type SpeechEngine,
+  } from '#lib/speech-engine.ts';
 
   type Config = {
     defaultEngine: 'device' | 'server';
@@ -29,6 +37,9 @@
   const OPENAI_BASE_URL = 'https://api.openai.com/v1';
 
   let engine = $state<SpeechEngine | ''>('');
+  let enhancedVoice = $state('');
+  let sampleStatus = $state('');
+  let sampleAudio: HTMLAudioElement | null = null;
   let backend = $state<'webgpu' | 'wasm' | null>(null);
   let downloaded = $state(false);
   let progress = $state<number | null>(null);
@@ -43,8 +54,20 @@
 
   const downloadSize = $derived(backend === 'webgpu' ? '330 MB' : '100 MB');
 
+  const activeEngine = $derived(engine || config.defaultEngine);
+  const voiceModel = $derived(
+    activeEngine === 'browser' ? 'kokoro' : config.model,
+  );
+  const voiceGroups = $derived(
+    activeEngine === 'device' ? [] : getSpeechVoices(voiceModel),
+  );
+  const defaultVoice = $derived(
+    activeEngine === 'browser' ? 'af_heart' : config.voice,
+  );
+
   onMount(() => {
     engine = readStoredSpeechEngine();
+    enhancedVoice = readStoredEnhancedVoice();
     downloaded = isBrowserVoiceReady();
     void detectBrowserVoiceBackend().then((detected) => {
       backend = detected;
@@ -56,6 +79,35 @@
     engine = isSpeechEngine(value) ? value : '';
     cancelReaderSpeech();
     writeStoredSpeechEngine(engine);
+  }
+
+  function selectVoice(event: Event): void {
+    enhancedVoice = (event.currentTarget as HTMLSelectElement).value;
+    writeStoredEnhancedVoice(enhancedVoice);
+    void playSample();
+  }
+
+  async function playSample(): Promise<void> {
+    if (activeEngine === 'device') return;
+    const voice = enhancedVoice;
+    cancelReaderSpeech();
+    sampleAudio?.pause();
+    sampleStatus = 'Loading sample…';
+    try {
+      const url = URL.createObjectURL(await loadVoiceSample(activeEngine));
+      // A newer choice has its own sample.
+      if (voice !== enhancedVoice) return;
+      sampleAudio = new Audio(url);
+      sampleAudio.addEventListener('ended', () => URL.revokeObjectURL(url));
+      sampleStatus = '';
+      await sampleAudio.play();
+    } catch (error) {
+      // Some browsers only allow sound directly after a tap.
+      sampleStatus =
+        error instanceof Error && error.name === 'NotAllowedError'
+          ? 'Tap Play sample to listen.'
+          : 'Could not play the sample.';
+    }
   }
 
   async function download(): Promise<void> {
@@ -197,6 +249,44 @@
       </option>
     </select>
   </label>
+
+  {#if voiceGroups.length > 0}
+    <div>
+      <label class="label">
+        <span class="mb-1 block text-xs text-[var(--fmm-ink-muted)]">
+          Voice
+        </span>
+        <select
+          data-settings-enhanced-voice
+          class="select glass-input min-h-11 text-sm"
+          value={findSpeechVoice(voiceModel, enhancedVoice)?.id ?? ''}
+          onchange={selectVoice}
+        >
+          <option value="">
+            Default ({findSpeechVoice(voiceModel, defaultVoice)?.name ??
+              defaultVoice})
+          </option>
+          {#each voiceGroups as group (group.label)}
+            <optgroup label={group.label}>
+              {#each group.voices as voice (voice.id)}
+                <option value={voice.id}>{voice.name}</option>
+              {/each}
+            </optgroup>
+          {/each}
+        </select>
+      </label>
+      <div class="mt-2 flex flex-wrap items-center gap-3">
+        <button
+          type="button"
+          class="action-btn min-h-11 px-4"
+          onclick={() => void playSample()}
+        >
+          Play sample
+        </button>
+        <span class="text-xs" role="status">{sampleStatus}</span>
+      </div>
+    </div>
+  {/if}
 
   <details class="border-t border-[var(--fmm-rule)] pt-3">
     <summary class="min-h-11 cursor-pointer py-2 text-sm">

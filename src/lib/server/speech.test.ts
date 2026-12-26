@@ -66,7 +66,7 @@ describe('speech server', () => {
     expect(getSpeechServerInfo()).toEqual({
       available: false,
       defaultEngine: 'device',
-      englishOnly: true,
+      model: 'kokoro',
     });
     await expect(synthesizeSpeech('Hi')).rejects.toMatchObject({ status: 409 });
   });
@@ -116,6 +116,19 @@ describe('speech server', () => {
       },
     ]);
     expect(readdirSync(join(testDb.dir, 'speech-cache'))).toHaveLength(1);
+  });
+
+  it('uses a chosen voice, caches it separately, and rejects unknown ones', async () => {
+    save();
+    await synthesizeSpeech('Hello.');
+    await synthesizeSpeech('Hello.', 'bm_george');
+    expect(seen.map(({ body }) => (body as { voice: string }).voice)).toEqual([
+      'af_heart',
+      'bm_george',
+    ]);
+    await expect(synthesizeSpeech('Hello.', 'alloy')).rejects.toMatchObject({
+      status: 400,
+    });
   });
 
   it('encrypts the key, hides it, and drops it when the address changes', () => {

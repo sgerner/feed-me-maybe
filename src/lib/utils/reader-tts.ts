@@ -78,6 +78,7 @@ export type ExtractReaderSpeechOptions = {
   title?: string | null;
   titleElement?: HTMLElement | null;
   maxChunkLength?: number;
+  targetChunkLength?: number;
 };
 
 export type ScrollViewportLike = {
@@ -807,12 +808,15 @@ function splitLongSegmentByWords(segment: string, hardLimit: number): string[] {
 export function splitTextIntoSpeechChunks(
   rawText: string,
   maxLength = MAX_SPEECH_CHUNK_LENGTH,
+  /** Stop adding sentences here. A single longer sentence stays whole. */
+  targetLength = maxLength,
 ): string[] {
   const normalized = normalizeSpeechText(rawText);
   if (!normalized) return [];
 
   const hardLimit = maxLength > 1 ? maxLength - 1 : 1;
-  if (normalized.length <= hardLimit) {
+  const softLimit = Math.min(targetLength, hardLimit);
+  if (normalized.length <= softLimit) {
     return [normalized];
   }
 
@@ -831,7 +835,7 @@ export function splitTextIntoSpeechChunks(
     }
 
     const candidate = current ? `${current} ${sentence}` : sentence;
-    if (candidate.length <= hardLimit) {
+    if (candidate.length <= softLimit) {
       current = candidate;
     } else {
       if (current) {
@@ -860,7 +864,11 @@ export function extractReaderSpeechBlocks(
     element: HTMLElement | null,
     isTitle: boolean,
   ) => {
-    const chunks = splitTextIntoSpeechChunks(rawText, maxChunkLength);
+    const chunks = splitTextIntoSpeechChunks(
+      rawText,
+      maxChunkLength,
+      options.targetChunkLength,
+    );
     for (const chunk of chunks) {
       blocks.push({
         index: blocks.length,

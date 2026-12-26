@@ -9,11 +9,16 @@ export const POST: RequestHandler = async ({ request, locals }) => {
   }
   const body = await readJsonObject(request);
   const text = typeof body?.text === 'string' ? body.text.trim() : '';
-  if (!text || text.length > MAX_SPEECH_INPUT_LENGTH) {
-    return Response.json({ error: 'Invalid text' }, { status: 400 });
+  const voice = body?.voice ?? '';
+  if (
+    !text ||
+    text.length > MAX_SPEECH_INPUT_LENGTH ||
+    typeof voice !== 'string'
+  ) {
+    return Response.json({ error: 'Invalid request' }, { status: 400 });
   }
   try {
-    const audio = await synthesizeSpeech(text);
+    const audio = await synthesizeSpeech(text, voice);
     return new Response(new Uint8Array(audio), {
       headers: {
         'Content-Type': 'audio/mpeg',
