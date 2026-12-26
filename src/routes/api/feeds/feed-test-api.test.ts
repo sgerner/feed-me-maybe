@@ -543,6 +543,26 @@ describe('POST /api/feeds/[id]/test and synchronous PATCH transport validation',
       'X-New-Header',
     ]);
 
+    // The JSON map form is saved too, not silently ignored
+    fetcherMocks.fetchFeed.mockResolvedValueOnce({
+      success: true,
+      httpStatus: 200,
+      subscriptionUrl: 'https://other-origin.example.com/rss.xml',
+      format: 'rss',
+      title: 'Other Origin Feed',
+      items: [],
+    });
+    const mapRes = await patchFeed(
+      requestEvent(
+        'PATCH',
+        { custom_headers: { 'X-Map-Header': 'demo-val-3' } },
+        { id: feedId },
+      ),
+    );
+    expect((await mapRes.json()).feed.custom_header_names).toEqual([
+      'X-Map-Header',
+    ]);
+
     fetcherMocks.fetchFeed.mockResolvedValueOnce({
       success: true,
       httpStatus: 200,

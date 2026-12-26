@@ -260,10 +260,7 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
     ? {}
     : (revealFeedCustomHeaders(existing.custom_headers) ?? {});
   let usesStoredCustomHeaders = !crossOriginUrlChange;
-  if (
-    typeof body.custom_headers === 'string' &&
-    Object.keys(authFields.customHeaders).length > 0
-  ) {
+  if (authFields.explicitCustomHeadersProvided) {
     effectiveCustomHeaders = authFields.customHeaders;
     usesStoredCustomHeaders = false;
   } else if (clearCustomHeadersRequested) {

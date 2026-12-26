@@ -19,9 +19,12 @@ import {
 import {
   CREDENTIALS_UNREADABLE_SUSPENDED_REASON,
   extractFeedUrlCredentials,
+  hasCustomAuthorizationHeader,
   inspectStoredFeedSecrets,
+  protectFeedCustomHeaders,
   protectFeedSecret,
   redactUrlCredentials,
+  revealFeedCustomHeaders,
   revealFeedSecret,
   validateFeedAuthPassword,
   validateFeedAuthUsername,
@@ -2295,9 +2298,23 @@ export function importOpml(
             }
 
             const existingCustomHeaders = existing.custom_headers ?? '';
-            const nextCustomHeaders = urlCrossedOrigin
+            let nextCustomHeaders = urlCrossedOrigin
               ? ''
               : existingCustomHeaders;
+            // Imported Basic Auth replaces a stored Authorization header; keeping
+            // both would make every later edit of the feed fail validation.
+            if (nextCustomHeaders && (nextAuthUsername || nextAuthPassword)) {
+              const stored = revealFeedCustomHeaders(nextCustomHeaders);
+              if (stored && hasCustomAuthorizationHeader(stored)) {
+                nextCustomHeaders = protectFeedCustomHeaders(
+                  Object.fromEntries(
+                    Object.entries(stored).filter(
+                      ([name]) => name.toLowerCase() !== 'authorization',
+                    ),
+                  ),
+                );
+              }
+            }
 
             const nextSecrets =
               nextAuthPassword || nextCookieHeader || nextCustomHeaders

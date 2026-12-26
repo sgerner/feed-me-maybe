@@ -3495,6 +3495,9 @@ export async function fetchFeed(
           ...(forwardSensitiveHeaders && options.cookie
             ? { cookie: options.cookie }
             : {}),
+          ...(forwardSensitiveHeaders && options.customHeaders
+            ? { customHeaders: options.customHeaders }
+            : {}),
         });
         if (
           matchesVerifiedFeedIdentity(

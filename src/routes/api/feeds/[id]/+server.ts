@@ -549,9 +549,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     typeof body.cookie_header === 'string' &&
     authFields.cookieHeader.length > 0;
   const newCustomHeadersExplicitlyProvided =
-    !rawLeftOriginScope &&
-    typeof body.custom_headers === 'string' &&
-    Object.keys(authFields.customHeaders).length > 0;
+    !rawLeftOriginScope && authFields.explicitCustomHeadersProvided;
   const clearPasswordRequested =
     body.auth_password === null || body.clear_auth_password === true;
   const clearCookieRequested =

@@ -19,7 +19,8 @@ function hasDisallowedHeaderValueChars(value: string): boolean {
   if (hasHeaderControlChars(value)) return true;
   for (let i = 0; i < value.length; i += 1) {
     const code = value.charCodeAt(i);
-    if ((code < 0x20 && code !== 0x09) || code === 0x7f) {
+    // Above U+00FF, fetch rejects the value with an error message that quotes it.
+    if ((code < 0x20 && code !== 0x09) || code === 0x7f || code > 0xff) {
       return true;
     }
   }
@@ -486,7 +487,8 @@ function validateHeaderEntry(
   ) {
     return {
       valid: false,
-      error: 'Custom headers must not contain CR, LF, or control characters',
+      error:
+        'Custom headers must not contain CR, LF, control characters, or characters outside Latin-1',
       field: 'custom_headers',
     };
   }

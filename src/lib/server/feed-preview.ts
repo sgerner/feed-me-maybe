@@ -516,7 +516,9 @@ export function cacheDiscoveredFeedPreview(input: {
   }
 
   const hasSensitiveOutbound = Boolean(
-    input.outboundHeaders?.authorization || input.outboundHeaders?.cookie,
+    input.outboundHeaders?.authorization ||
+    input.outboundHeaders?.cookie ||
+    input.outboundHeaders?.customHeaders,
   );
   for (const candidate of discovered.candidates) {
     const cleanCandidateUrl = redactUrlCredentials(candidate.url);

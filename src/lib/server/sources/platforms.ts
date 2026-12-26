@@ -571,7 +571,11 @@ async function probeSynthesizedSpecs(input: {
 
   if (validatedSpecs.length === 0) return [];
 
-  const hasSensitiveHeaders = Boolean(authorization || cookie);
+  const hasSensitiveHeaders = Boolean(
+    authorization ||
+    cookie ||
+    (customHeaders && Object.keys(customHeaders).length > 0),
+  );
   const settled = await mapWithConcurrency(
     validatedSpecs,
     MAX_CONCURRENT_PLATFORM_PROBES,
@@ -1708,6 +1712,7 @@ export async function tryDiscoverPlatformSource(input: {
         effectiveProxyBaseUrl: input.effectiveProxyBaseUrl,
         authorization: input.authorization,
         cookie: input.cookie,
+        customHeaders: input.customHeaders,
         userAgent: input.userAgent,
       });
       if (discoveredFeeds.length > 0) {
@@ -1790,6 +1795,7 @@ export async function tryDiscoverPlatformSource(input: {
             effectiveProxyBaseUrl: input.effectiveProxyBaseUrl,
             authorization: input.authorization,
             cookie: input.cookie,
+            customHeaders: input.customHeaders,
             userAgent: input.userAgent,
           });
           if (!pageFetch.ok) {
@@ -1856,6 +1862,7 @@ export async function tryDiscoverPlatformSource(input: {
             effectiveProxyBaseUrl: input.effectiveProxyBaseUrl,
             authorization: input.authorization,
             cookie: input.cookie,
+            customHeaders: input.customHeaders,
             userAgent: input.userAgent,
           });
 
@@ -1932,6 +1939,7 @@ export async function tryDiscoverPlatformSource(input: {
         effectiveProxyBaseUrl: input.effectiveProxyBaseUrl,
         authorization: input.authorization,
         cookie: input.cookie,
+        customHeaders: input.customHeaders,
         userAgent: input.userAgent,
       });
 
@@ -1964,6 +1972,7 @@ export async function tryDiscoverPlatformSource(input: {
         effectiveProxyBaseUrl: input.effectiveProxyBaseUrl,
         authorization: input.authorization,
         cookie: input.cookie,
+        customHeaders: input.customHeaders,
         userAgent: input.userAgent,
       });
 
@@ -1995,6 +2004,7 @@ export async function tryDiscoverPlatformSource(input: {
         effectiveProxyBaseUrl: input.effectiveProxyBaseUrl,
         authorization: input.authorization,
         cookie: input.cookie,
+        customHeaders: input.customHeaders,
         userAgent: input.userAgent,
       });
 
@@ -2026,6 +2036,7 @@ export async function tryDiscoverPlatformSource(input: {
         effectiveProxyBaseUrl: input.effectiveProxyBaseUrl,
         authorization: input.authorization,
         cookie: input.cookie,
+        customHeaders: input.customHeaders,
         userAgent: input.userAgent,
       });
 
@@ -2056,6 +2067,7 @@ export async function tryDiscoverPlatformSource(input: {
       effectiveProxyBaseUrl: input.effectiveProxyBaseUrl,
       authorization: input.authorization,
       cookie: input.cookie,
+      customHeaders: input.customHeaders,
       userAgent: input.userAgent,
     });
 
@@ -2182,6 +2194,7 @@ export async function tryDiscoverPlatformSource(input: {
         effectiveProxyBaseUrl: input.effectiveProxyBaseUrl,
         authorization: input.authorization,
         cookie: input.cookie,
+        customHeaders: input.customHeaders,
         userAgent: input.userAgent,
       });
 
@@ -2215,6 +2228,7 @@ export async function tryDiscoverPlatformSource(input: {
         effectiveProxyBaseUrl: input.effectiveProxyBaseUrl,
         authorization: input.authorization,
         cookie: input.cookie,
+        customHeaders: input.customHeaders,
         userAgent: input.userAgent,
       });
 

@@ -854,6 +854,7 @@ export async function ingestFeed(
     const feedExtraSecrets = [
       secretState.authPassword,
       secretState.cookieHeader,
+      ...Object.values(secretState.customHeaders),
     ];
     const suspendRedirectFailure = (
       reason: 'duplicate_redirect' | 'auth_redirect',
@@ -1387,7 +1388,11 @@ export async function ingestFeed(
     const errorMessage = redactBoundedSecrets(
       err instanceof Error ? err.message : 'Feed ingestion failed',
       MAX_DIAGNOSTIC_ERROR_LENGTH,
-      [secretState.authPassword, secretState.cookieHeader],
+      [
+        secretState.authPassword,
+        secretState.cookieHeader,
+        ...Object.values(secretState.customHeaders),
+      ],
     );
     const increment = options.countFailure === false ? 0 : 1;
     const catchOutcome = settleActiveFetchLogError(db, {
