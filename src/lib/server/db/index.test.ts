@@ -1075,6 +1075,7 @@ describe('Database initialization', () => {
         249,
         250,
         251,
+        252,
       ];
       expect(versions).toEqual(expectedVersions);
       expect(db.pragma('table_info(articles)')).toEqual(
@@ -1260,7 +1261,7 @@ describe('Database initialization', () => {
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
         21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229,
         230, 231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243,
-        244, 245, 246, 247, 248, 249, 250, 251,
+        244, 245, 246, 247, 248, 249, 250, 251, 252,
       ]);
       expect(db.pragma('table_info(feeds)')).toEqual(
         expect.arrayContaining([
@@ -1365,8 +1366,8 @@ describe('Database initialization', () => {
 
       const defaultOut = dockerHarness.run();
       expect(defaultOut).toContain("integrity: 'ok'");
-      expect(defaultOut).toContain('schemaVersion: 251');
-      expect(defaultOut).toContain('schemaMigrationCount: 57');
+      expect(defaultOut).toContain('schemaVersion: 252');
+      expect(defaultOut).toContain('schemaMigrationCount: 58');
       expect(defaultOut).toContain('savedArticles: 2');
       expect(dockerHarness.readInvocations().at(-1)).toMatchObject({
         containerName: 'feed-me-maybe',
@@ -1376,8 +1377,8 @@ describe('Database initialization', () => {
 
       const healthyOut = dockerHarness.run(readonlySnapshot);
       expect(healthyOut).toContain("integrity: 'ok'");
-      expect(healthyOut).toContain('schemaVersion: 251');
-      expect(healthyOut).toContain('schemaMigrationCount: 57');
+      expect(healthyOut).toContain('schemaVersion: 252');
+      expect(healthyOut).toContain('schemaMigrationCount: 58');
       expect(healthyOut).toContain('savedArticles: 2');
       expect(healthyOut).toContain(readonlySnapshot);
       expect(dockerHarness.readInvocations().at(-1)).toMatchObject({
@@ -2248,7 +2249,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
         21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229,
         230, 231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243,
-        244, 245, 246, 247, 248, 249, 250, 251,
+        244, 245, 246, 247, 248, 249, 250, 251, 252,
       ]);
       expect(upgraded.pragma('integrity_check', { simple: true })).toBe('ok');
 
@@ -2469,7 +2470,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
         21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229,
         230, 231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243,
-        244, 245, 246, 247, 248, 249, 250, 251,
+        244, 245, 246, 247, 248, 249, 250, 251, 252,
       ]);
       expect(
         secondStartup
@@ -2853,6 +2854,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
           249,
           250,
           251,
+          252,
         ]);
 
         const insFeed = rawV16.prepare(
@@ -2976,7 +2978,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
         21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229,
         230, 231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243,
-        244, 245, 246, 247, 248, 249, 250, 251,
+        244, 245, 246, 247, 248, 249, 250, 251, 252,
       ]);
       expect(
         db
@@ -3264,6 +3266,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
           249,
           250,
           251,
+          252,
         ]);
 
         const now = Date.now();
@@ -3582,7 +3585,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
         21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229,
         230, 231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243,
-        244, 245, 246, 247, 248, 249, 250, 251,
+        244, 245, 246, 247, 248, 249, 250, 251, 252,
       ];
       expect(
         firstCombined
@@ -4425,7 +4428,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
       22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229, 230,
       231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243, 244, 245,
-      246, 247, 248, 249, 250, 251,
+      246, 247, 248, 249, 250, 251, 252,
     ]);
     const upgradedIndexes = db
       .prepare(
@@ -4605,7 +4608,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
       22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229, 230,
       231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243, 244, 245,
-      246, 247, 248, 249, 250, 251,
+      246, 247, 248, 249, 250, 251, 252,
     ]);
   });
 
@@ -4974,7 +4977,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
         21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229,
         230, 231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243,
-        244, 245, 246, 247, 248, 249, 250, 251,
+        244, 245, 246, 247, 248, 249, 250, 251, 252,
       ]);
 
       expect(
@@ -5129,7 +5132,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
         21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229,
         230, 231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243,
-        244, 245, 246, 247, 248, 249, 250, 251,
+        244, 245, 246, 247, 248, 249, 250, 251, 252,
       ]);
     } finally {
       closeDb();
@@ -5288,7 +5291,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
         21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229,
         230, 231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243,
-        244, 245, 246, 247, 248, 249, 250, 251,
+        244, 245, 246, 247, 248, 249, 250, 251, 252,
       ];
 
       expect(
@@ -6491,7 +6494,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
         .pluck()
         .all();
       expect(migrationVersions).toEqual([
-        240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251,
+        240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252,
       ]);
       expect(
         upgradedDb
@@ -6572,7 +6575,9 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
           )
           .pluck()
           .all(),
-      ).toEqual([240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251]);
+      ).toEqual([
+        240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252,
+      ]);
       expect(
         restartedDb
           .prepare('SELECT COUNT(*) FROM articles WHERE id = ?')
@@ -6659,6 +6664,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
         { version: 249, name: 'server_query_covering_indexes' },
         { version: 250, name: 'opml_subscriptions' },
         { version: 251, name: 'article_snoozed_until' },
+        { version: 252, name: 'article_enclosure_chapters' },
       ]);
 
       expect(
@@ -6721,6 +6727,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
         { version: 249, name: 'server_query_covering_indexes' },
         { version: 250, name: 'opml_subscriptions' },
         { version: 251, name: 'article_snoozed_until' },
+        { version: 252, name: 'article_enclosure_chapters' },
       ]);
       expect(
         replayedDb
@@ -7032,5 +7039,93 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
       .all() as Array<{ detail: string }>;
     const planText = plan.map((row) => row.detail).join('\n');
     expect(planText).toContain('idx_article_highlights_created_id');
+  });
+
+  it('adds nullable enclosure_chapters_url and enclosure_chapters_type columns in migration 252 idempotently and upgrades a populated v251 database across restart replay', async () => {
+    const upgradeHandle = createTestDb('feed-db-v251-to-v252-');
+    const { closeDb } = await import('./index');
+
+    try {
+      const legacyDb = upgradeHandle.db;
+      const now = Date.now();
+      legacyDb
+        .prepare(
+          `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+           VALUES ('v251-feed', 'https://v251.example/rss', 'V251 Podcast', 1, ?, ?)`,
+        )
+        .run(now, now);
+      legacyDb
+        .prepare(
+          `INSERT INTO articles (
+             id, feed_id, guid, url, title, enclosure_url, enclosure_type, enclosure_kind,
+             published_at, fetched_at, created_at, updated_at
+           ) VALUES (
+             'v251-ep', 'v251-feed', 'v251-ep', 'https://v251.example/ep1', 'V251 Episode',
+             'https://v251.example/ep1.mp3', 'audio/mpeg', 'audio', ?, ?, ?, ?
+           )`,
+        )
+        .run(now, now, now, now);
+
+      legacyDb.exec(`
+        ALTER TABLE articles DROP COLUMN enclosure_chapters_url;
+        ALTER TABLE articles DROP COLUMN enclosure_chapters_type;
+      `);
+      legacyDb
+        .prepare('DELETE FROM schema_migrations WHERE version = 252')
+        .run();
+
+      // First startup upgrade from populated v251 DB
+      closeDb();
+      initializeDatabase();
+      const upgradedDb = getDb();
+
+      const cols = upgradedDb
+        .prepare('PRAGMA table_info(articles)')
+        .all() as Array<{
+        name: string;
+        type: string;
+        notnull: number;
+      }>;
+      expect(
+        cols.find((c) => c.name === 'enclosure_chapters_url'),
+      ).toMatchObject({
+        name: 'enclosure_chapters_url',
+        type: 'TEXT',
+        notnull: 0,
+      });
+      expect(
+        cols.find((c) => c.name === 'enclosure_chapters_type'),
+      ).toMatchObject({
+        name: 'enclosure_chapters_type',
+        type: 'TEXT',
+        notnull: 0,
+      });
+
+      expect(
+        upgradedDb
+          .prepare(
+            "SELECT id, enclosure_chapters_url, enclosure_chapters_type FROM articles WHERE id = 'v251-ep'",
+          )
+          .get(),
+      ).toEqual({
+        id: 'v251-ep',
+        enclosure_chapters_url: null,
+        enclosure_chapters_type: null,
+      });
+
+      // Second startup replay on a fresh connection
+      closeDb();
+      initializeDatabase();
+      const replayedDb = getDb();
+      expect(
+        replayedDb
+          .prepare('SELECT name FROM schema_migrations WHERE version = 252')
+          .get(),
+      ).toEqual({ name: 'article_enclosure_chapters' });
+      expect(replayedDb.pragma('integrity_check', { simple: true })).toBe('ok');
+      expect(replayedDb.pragma('foreign_key_check')).toEqual([]);
+    } finally {
+      upgradeHandle.cleanup();
+    }
   });
 });

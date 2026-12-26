@@ -9047,6 +9047,107 @@ describe('feed ingester identity and duplicate handling', () => {
     ]);
   });
 
+  it('persists and reconciles enclosure_chapters_url and enclosure_chapters_type across feed re-fetches', async () => {
+    const { commitFetchedFeedResult } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES ('feed-chapters-reconcile', 'https://podcast.example/chapters.xml', 'Chapters Show', 1, ?, ?)`,
+    ).run(now, now);
+
+    const first = commitFetchedFeedResult({
+      feedId: 'feed-chapters-reconcile',
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: 'ch-ep-1',
+            url: 'https://podcast.example/ch-ep-1',
+            title: 'Episode 1',
+            summary: '<p>Notes</p>',
+            enclosureUrl: 'https://cdn.podcast.example/ch-ep-1.mp3',
+            enclosureType: 'audio/mpeg',
+            enclosureKind: 'audio',
+            enclosureChaptersUrl: 'https://cdn.podcast.example/ep-1-v1.json',
+            enclosureChaptersType: 'application/json+chapters',
+            categories: [],
+          },
+          {
+            guid: 'ch-ep-2',
+            url: 'https://podcast.example/ch-ep-2',
+            title: 'Episode 2',
+            summary: '<p>Notes</p>',
+            enclosureUrl: 'https://cdn.podcast.example/ch-ep-2.mp3',
+            enclosureType: 'audio/mpeg',
+            enclosureKind: 'audio',
+            categories: [],
+          },
+        ],
+      },
+    });
+    expect(first.articlesNew).toBe(2);
+
+    const second = commitFetchedFeedResult({
+      feedId: 'feed-chapters-reconcile',
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: 'ch-ep-1',
+            url: 'https://podcast.example/ch-ep-1',
+            title: 'Episode 1',
+            summary: '<p>Notes</p>',
+            enclosureUrl: 'https://cdn.podcast.example/ch-ep-1.mp3',
+            enclosureType: 'audio/mpeg',
+            enclosureKind: 'audio',
+            enclosureChaptersUrl: 'https://cdn.podcast.example/ep-1-v2.json',
+            enclosureChaptersType: 'application/json+chapters',
+            categories: [],
+          },
+          {
+            guid: 'ch-ep-2',
+            url: 'https://podcast.example/ch-ep-2',
+            title: 'Episode 2',
+            summary: '<p>Notes</p>',
+            enclosureUrl: 'https://cdn.podcast.example/ch-ep-2.mp3',
+            enclosureType: 'audio/mpeg',
+            enclosureKind: 'audio',
+            enclosureChaptersUrl: 'https://cdn.podcast.example/ep-2.json',
+            enclosureChaptersType: 'application/json',
+            categories: [],
+          },
+        ],
+      },
+    });
+    expect(second.articlesNew).toBe(0);
+
+    const rows = db
+      .prepare(
+        'SELECT guid, enclosure_chapters_url, enclosure_chapters_type FROM articles WHERE feed_id = ? ORDER BY guid',
+      )
+      .all('feed-chapters-reconcile') as Array<{
+      guid: string;
+      enclosure_chapters_url: string | null;
+      enclosure_chapters_type: string | null;
+    }>;
+
+    expect(rows).toEqual([
+      {
+        guid: 'ch-ep-1',
+        enclosure_chapters_url: 'https://cdn.podcast.example/ep-1-v2.json',
+        enclosure_chapters_type: 'application/json+chapters',
+      },
+      {
+        guid: 'ch-ep-2',
+        enclosure_chapters_url: 'https://cdn.podcast.example/ep-2.json',
+        enclosure_chapters_type: 'application/json',
+      },
+    ]);
+  });
+
   it('queues article_crawl and defers AI/Jev for auto-saved summary items while protecting saved full and crawled bodies', async () => {
     const { commitFetchedFeedResult } = await import('./ingester');
     const { crawlAndSaveArticleFullText } = await import('./article-crawl');

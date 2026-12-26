@@ -54,6 +54,7 @@ let audioEl: HTMLAudioElement | null = null;
 let assignedAudioSrc: string | null = null;
 let assignedAudioResolvedSrc: string | null = null;
 let resumeRestoredTrackKey: string | null = null;
+let pendingStartTimeSeconds: number | null = null;
 let lastResumeSavedAt = 0;
 let storageOverride: Storage | null | undefined = undefined;
 let mediaSessionOverride: MediaSession | null | undefined = undefined;
@@ -416,13 +417,26 @@ export function pauseAudio(): void {
   syncAudioMediaSession();
 }
 
-export async function loadAndPlayAudio(track: AudioTrack): Promise<void> {
+export async function loadAndPlayAudio(
+  track: AudioTrack,
+  options?: { startSeconds?: number },
+): Promise<void> {
   const nextKey = getTrackKey(track);
   if (!nextKey) return;
+
+  const requestedStartSeconds =
+    typeof options?.startSeconds === 'number' &&
+    Number.isFinite(options.startSeconds) &&
+    options.startSeconds >= 0
+      ? options.startSeconds
+      : null;
 
   const currentKey = getTrackKey(state.track);
   if (currentKey === nextKey) {
     state.track = { ...track };
+    if (requestedStartSeconds !== null) {
+      seekAudioTo(requestedStartSeconds);
+    }
     await playAudio();
     return;
   }
@@ -433,21 +447,36 @@ export async function loadAndPlayAudio(track: AudioTrack): Promise<void> {
   }
 
   const parsedDuration = parseEnclosureDuration(track.durationSeconds);
-  const savedPosition = readEnclosureResumePosition(
-    track.articleId,
-    storageOverride,
-  );
-  const initialPosition =
-    savedPosition !== null &&
-    !isNearEnclosureCompletion(savedPosition, parsedDuration)
-      ? parsedDuration !== null && parsedDuration > 0
-        ? Math.min(savedPosition, Math.max(0, parsedDuration - 1))
-        : savedPosition
-      : 0;
+  let initialPosition: number;
+  if (requestedStartSeconds !== null) {
+    initialPosition =
+      parsedDuration !== null && parsedDuration > 0
+        ? Math.min(requestedStartSeconds, parsedDuration)
+        : requestedStartSeconds;
+    pendingStartTimeSeconds = initialPosition;
+  } else {
+    pendingStartTimeSeconds = null;
+    const savedPosition = readEnclosureResumePosition(
+      track.articleId,
+      storageOverride,
+    );
+    initialPosition =
+      savedPosition !== null &&
+      !isNearEnclosureCompletion(savedPosition, parsedDuration)
+        ? parsedDuration !== null && parsedDuration > 0
+          ? Math.min(savedPosition, Math.max(0, parsedDuration - 1))
+          : savedPosition
+        : 0;
+  }
 
   state.track = { ...track };
   state.isPlaying = false;
-  state.currentTime = initialPosition >= 1 ? initialPosition : 0;
+  state.currentTime =
+    requestedStartSeconds !== null
+      ? initialPosition
+      : initialPosition >= 1
+        ? initialPosition
+        : 0;
   state.duration = parsedDuration;
   state.metadataReady = false;
   state.error = null;
@@ -455,6 +484,7 @@ export async function loadAndPlayAudio(track: AudioTrack): Promise<void> {
   lastResumeSavedAt = 0;
 
   if (isBrowserOffline()) {
+    pendingStartTimeSeconds = null;
     clearAudioElement();
     state.error = formatPlaybackErrorMessage(true);
     syncAudioMediaSession();
@@ -465,6 +495,13 @@ export async function loadAndPlayAudio(track: AudioTrack): Promise<void> {
     syncAudioElementSource(track.enclosureUrl);
     audioEl.playbackRate = state.playbackRate;
     loadAudioElementSafely(audioEl);
+    if (requestedStartSeconds !== null) {
+      try {
+        audioEl.currentTime = initialPosition;
+      } catch {
+        // Ignore browsers that reject currentTime assignment before loadedmetadata.
+      }
+    }
   }
 
   syncAudioMediaSession();
@@ -525,6 +562,7 @@ export function stopAndDismissAudio(): void {
   state.metadataReady = false;
   state.error = null;
   resumeRestoredTrackKey = null;
+  pendingStartTimeSeconds = null;
   lastResumeSavedAt = 0;
   clearAudioMediaSession();
 }
@@ -548,25 +586,40 @@ export function handleAudioLoadedMetadata(): void {
 
   if (resumeRestoredTrackKey !== activeKey) {
     resumeRestoredTrackKey = activeKey;
-    const savedPosition = readEnclosureResumePosition(
-      track.articleId,
-      storageOverride,
-    );
-    if (savedPosition !== null) {
+    if (pendingStartTimeSeconds !== null) {
+      const targetSeconds = pendingStartTimeSeconds;
+      pendingStartTimeSeconds = null;
       const effectiveDuration = getEffectiveDuration();
-      if (isNearEnclosureCompletion(savedPosition, effectiveDuration)) {
-        clearEnclosureResumePosition(track.articleId, storageOverride);
-        state.resumeVersion += 1;
-      } else {
-        const clamped =
-          effectiveDuration !== null && effectiveDuration > 0
-            ? Math.min(savedPosition, Math.max(0, effectiveDuration - 1))
-            : savedPosition;
-        if (clamped >= 1) {
-          if (audioEl) {
-            audioEl.currentTime = clamped;
+      const clamped =
+        effectiveDuration !== null && effectiveDuration > 0
+          ? Math.min(effectiveDuration, Math.max(0, targetSeconds))
+          : Math.max(0, targetSeconds);
+      if (audioEl) {
+        audioEl.currentTime = clamped;
+      }
+      state.currentTime = clamped;
+      persistResumePosition(true);
+    } else {
+      const savedPosition = readEnclosureResumePosition(
+        track.articleId,
+        storageOverride,
+      );
+      if (savedPosition !== null) {
+        const effectiveDuration = getEffectiveDuration();
+        if (isNearEnclosureCompletion(savedPosition, effectiveDuration)) {
+          clearEnclosureResumePosition(track.articleId, storageOverride);
+          state.resumeVersion += 1;
+        } else {
+          const clamped =
+            effectiveDuration !== null && effectiveDuration > 0
+              ? Math.min(savedPosition, Math.max(0, effectiveDuration - 1))
+              : savedPosition;
+          if (clamped >= 1) {
+            if (audioEl) {
+              audioEl.currentTime = clamped;
+            }
+            state.currentTime = clamped;
           }
-          state.currentTime = clamped;
         }
       }
     }

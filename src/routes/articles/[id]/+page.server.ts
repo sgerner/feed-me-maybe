@@ -63,8 +63,11 @@ import { resolveStreamNeighbors } from '#lib/server/reader-neighbors.ts';
 import { safeFeedSiteUrl } from '#lib/utils/article-links.ts';
 import {
   normalizeEnclosureKind,
+  normalizeEnclosureType,
   parseEnclosureDuration,
+  safeEnclosureHttpUrl,
 } from '#lib/utils/enclosure.ts';
+import { isSupportedChaptersMimeType } from '#lib/utils/podcast-chapters.ts';
 import { sanitizeHtml } from '#lib/utils/format.ts';
 
 function refreshArticleUpgradeState(
@@ -212,6 +215,24 @@ function buildClientArticlePayload(
     enclosure_duration_seconds: parseEnclosureDuration(
       article.enclosure_duration_seconds,
     ),
+    enclosure_chapters_url: (() => {
+      const chaptersUrl = safeEnclosureHttpUrl(article.enclosure_chapters_url);
+      const chaptersType = normalizeEnclosureType(
+        article.enclosure_chapters_type,
+      );
+      return chaptersUrl && isSupportedChaptersMimeType(chaptersType)
+        ? chaptersUrl
+        : null;
+    })(),
+    enclosure_chapters_type: (() => {
+      const chaptersUrl = safeEnclosureHttpUrl(article.enclosure_chapters_url);
+      const chaptersType = normalizeEnclosureType(
+        article.enclosure_chapters_type,
+      );
+      return chaptersUrl && isSupportedChaptersMimeType(chaptersType)
+        ? chaptersType
+        : null;
+    })(),
     language:
       typeof article.language === 'string'
         ? normalizeBcp47Tag(article.language)
@@ -622,6 +643,14 @@ export const load: PageServerLoad = async ({
   const hasArchiveColumns = hasArticleArchiveColumns(db);
   const hasContentUpdatedAt = hasArticleColumn(db, 'content_updated_at');
   const hasRevisionCount = hasArticleColumn(db, 'revision_count');
+  const hasEnclosureChaptersUrl = hasArticleColumn(
+    db,
+    'enclosure_chapters_url',
+  );
+  const hasEnclosureChaptersType = hasArticleColumn(
+    db,
+    'enclosure_chapters_type',
+  );
   const hasRevisionsTable = hasArticleRevisionsTable(db);
 
   const effectiveModeSql = explicitMode
@@ -661,6 +690,12 @@ export const load: PageServerLoad = async ({
   const revisionCountExpr = hasRevisionCount
     ? 'COALESCE(a.revision_count, 0) AS revision_count'
     : '0 AS revision_count';
+  const enclosureChaptersUrlExpr = hasEnclosureChaptersUrl
+    ? 'a.enclosure_chapters_url'
+    : 'NULL AS enclosure_chapters_url';
+  const enclosureChaptersTypeExpr = hasEnclosureChaptersType
+    ? 'a.enclosure_chapters_type'
+    : 'NULL AS enclosure_chapters_type';
   const readingTimeExpr = readingTimeSelectExpression(db, 'a');
 
   const article = db
@@ -678,6 +713,7 @@ export const load: PageServerLoad = async ({
            ${readingTimeExpr},
            a.image_url, a.enclosure_url, a.enclosure_type, a.enclosure_kind,
            a.enclosure_length, a.enclosure_duration_seconds,
+           ${enclosureChaptersUrlExpr}, ${enclosureChaptersTypeExpr},
            a.external_url, a.comments_url, a.language, a.categories,
            a.published_at, a.fetched_at, a.read, a.read_at, a.saved,
            a.hidden, a.cleared_at, a.snoozed_until, a.thumbs_up, a.boosted, a.thumbs_down,

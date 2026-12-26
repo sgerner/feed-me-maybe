@@ -5245,6 +5245,64 @@ describe('Feed Fetcher', () => {
     expect(jsonResult.items[1]?.enclosureDurationSeconds).toBeUndefined();
   });
 
+  it('extracts Podcasting 2.0 <podcast:chapters> URL and MIME type from RSS items', async () => {
+    const rssXml = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:podcast="https://podcastindex.org/namespace/1.0">
+        <channel>
+          <title>Chapters Show</title>
+          <link>https://podcast.example/</link>
+          <item>
+            <guid>ch-1</guid>
+            <title>Episode with JSON chapters</title>
+            <link>https://podcast.example/ep-1</link>
+            <enclosure url="https://cdn.podcast.example/ep-1.mp3" type="audio/mpeg" length="1024" />
+            <podcast:chapters url="https://cdn.podcast.example/ep-1-chapters.json" type="application/json+chapters" />
+          </item>
+          <item>
+            <guid>ch-2</guid>
+            <title>Episode with relative chapters URL and fallback type</title>
+            <link>https://podcast.example/episodes/ep-2</link>
+            <enclosure url="https://cdn.podcast.example/ep-2.mp3" type="audio/mpeg" length="2048" />
+            <podcast:chapters url="/chapters/ep-2.xml" type="application/xml" />
+            <podcast:chapters url="/chapters/ep-2.json" type="application/json" />
+          </item>
+          <item>
+            <guid>ch-3</guid>
+            <title>Episode with unsupported chapters type</title>
+            <link>https://podcast.example/ep-3</link>
+            <enclosure url="https://cdn.podcast.example/ep-3.mp3" type="audio/mpeg" length="4096" />
+            <podcast:chapters url="https://cdn.podcast.example/ep-3.vtt" type="text/vtt" />
+          </item>
+        </channel>
+      </rss>`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(rssXml, {
+            headers: { 'content-type': 'application/rss+xml' },
+          }),
+      ),
+    );
+
+    const { fetchFeed } = await import('./fetcher');
+    const result = await fetchFeed('https://podcast.example/rss.xml');
+    expect(result.success).toBe(true);
+    expect(result.items[0]?.enclosureChaptersUrl).toBe(
+      'https://cdn.podcast.example/ep-1-chapters.json',
+    );
+    expect(result.items[0]?.enclosureChaptersType).toBe(
+      'application/json+chapters',
+    );
+    expect(result.items[1]?.enclosureChaptersUrl).toBe(
+      'https://podcast.example/chapters/ep-2.json',
+    );
+    expect(result.items[1]?.enclosureChaptersType).toBe('application/json');
+    expect(result.items[2]?.enclosureChaptersUrl).toBeUndefined();
+    expect(result.items[2]?.enclosureChaptersType).toBeUndefined();
+  });
+
   it('extracts RSS <source:blogroll> normalized against feed URL, strips credentials, and rejects private targets', async () => {
     const rssWithRelativeBlogroll = `<?xml version="1.0" encoding="UTF-8"?>
       <rss version="2.0" xmlns:source="http://source.scripting.com/">
