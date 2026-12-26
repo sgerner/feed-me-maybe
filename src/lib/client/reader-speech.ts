@@ -2,6 +2,9 @@ import { generateBrowserSpeech, isBrowserVoiceReady } from './browser-voice.ts';
 import { fetchWithCsrf } from './csrf.ts';
 import {
   ENHANCED_SPEECH_CHUNK_LENGTH,
+  ENHANCED_SPEECH_TARGET_LENGTH,
+  findSpeechVoice,
+  isEnglishOnlySpeechModel,
   isEnglishSpeechLang,
   isSpeechEngine,
   type SpeechEngine,
@@ -13,9 +16,12 @@ import {
 } from '#lib/utils/reader-tts.ts';
 
 export const SPEECH_ENGINE_STORAGE_KEY = 'feed-me-maybe:speech-engine';
+export const ENHANCED_VOICE_STORAGE_KEY = 'feed-me-maybe:enhanced-voice';
 
 const SERVER_TIMEOUT_MS = 95_000;
-const MAX_CACHED_PASSAGES = 6;
+// Server audio is compressed, so long articles fit. Browser audio is not.
+const MAX_PASSAGES_AHEAD = { server: 200, browser: 4 };
+const EXTRA_CACHED_PASSAGES = 10;
 const LOADING_NOTICE_DELAY_MS = 400;
 // After a failure, stay on the device voice instead of stalling every passage.
 const FAILURE_COOLDOWN_MS = 60_000;
@@ -30,6 +36,8 @@ export type ReaderUtterance = SpeechSynthesisUtterance & {
   onfallback?: (() => void) | null;
 };
 
+type GeneratedEngine = Exclude<SpeechEngine, 'device'>;
+
 type ReaderSpeech = Pick<
   SpeechSynthesis,
   'speaking' | 'paused' | 'pending' | 'pause' | 'resume' | 'cancel'
@@ -38,7 +46,7 @@ type ReaderSpeech = Pick<
 let server: SpeechServerInfo = {
   available: false,
   defaultEngine: 'device',
-  englishOnly: false,
+  model: '',
 };
 
 export function configureReaderSpeech(
@@ -66,6 +74,30 @@ export function writeStoredSpeechEngine(engine: SpeechEngine | ''): void {
   }
 }
 
+/** The voice chosen on this device, or '' for the default. */
+export function readStoredEnhancedVoice(): string {
+  try {
+    return localStorage.getItem(ENHANCED_VOICE_STORAGE_KEY) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+export function writeStoredEnhancedVoice(voice: string): void {
+  try {
+    if (voice) localStorage.setItem(ENHANCED_VOICE_STORAGE_KEY, voice);
+    else localStorage.removeItem(ENHANCED_VOICE_STORAGE_KEY);
+  } catch {
+    // Storage may be unavailable in private contexts.
+  }
+}
+
+/** Ignores a saved voice that the current model does not have. */
+function getEnhancedVoice(engine: GeneratedEngine): string {
+  const model = engine === 'browser' ? 'kokoro' : server.model;
+  return findSpeechVoice(model, readStoredEnhancedVoice())?.id ?? '';
+}
+
 export function getActiveSpeechEngine(): SpeechEngine {
   if (typeof window === 'undefined' || typeof Audio === 'undefined') {
     return 'device';
@@ -86,11 +118,11 @@ function getDeviceSpeech(): SpeechSynthesis | null {
     : null;
 }
 
-async function requestServerSpeech(text: string): Promise<Blob> {
+async function requestServerSpeech(text: string, voice: string): Promise<Blob> {
   const response = await fetchWithCsrf('/api/speech', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text }),
+    body: JSON.stringify({ text, voice }),
     timeoutMs: SERVER_TIMEOUT_MS,
   });
   if (!response.ok) throw new Error(`Speech request: HTTP ${response.status}`);
@@ -99,20 +131,22 @@ async function requestServerSpeech(text: string): Promise<Blob> {
 
 const passages = new Map<string, Promise<Blob>>();
 
-function loadPassage(engine: SpeechEngine, text: string): Promise<Blob> {
-  const key = `${engine}:${text}`;
+function loadPassage(engine: GeneratedEngine, text: string): Promise<Blob> {
+  const voice = getEnhancedVoice(engine);
+  const key = `${engine}:${voice}:${text}`;
   let passage = passages.get(key);
   if (!passage) {
     passage =
       engine === 'browser'
-        ? generateBrowserSpeech(text)
-        : requestServerSpeech(text);
+        ? generateBrowserSpeech(text, voice)
+        : requestServerSpeech(text, voice);
     passage.catch(() => passages.delete(key));
   }
   passages.delete(key);
   passages.set(key, passage);
+  const limit = MAX_PASSAGES_AHEAD[engine] + EXTRA_CACHED_PASSAGES;
   for (const oldest of passages.keys()) {
-    if (passages.size <= MAX_CACHED_PASSAGES) break;
+    if (passages.size <= limit) break;
     passages.delete(oldest);
   }
   return passage;
@@ -131,12 +165,17 @@ class EnhancedSpeech implements ReaderSpeech {
   private usingDevice = false;
   private retryAt = 0;
 
+  get usesGeneratedAudio(): boolean {
+    return this.speaking && !this.usingDevice;
+  }
+
   speak(utterance: ReaderUtterance): void {
     this.cancel();
     this.current = utterance;
     this.speaking = true;
     const engine = getActiveSpeechEngine();
-    const englishOnly = engine === 'browser' || server.englishOnly;
+    const englishOnly =
+      engine === 'browser' || isEnglishOnlySpeechModel(server.model);
     if (
       engine === 'device' ||
       Date.now() < this.retryAt ||
@@ -284,10 +323,16 @@ export function getReaderSpeech(): ReaderSpeech | null {
     : getDeviceSpeech();
 }
 
-export function getSpeechChunkLength(): number {
+export function getSpeechChunkOptions(): {
+  maxChunkLength: number;
+  targetChunkLength?: number;
+} {
   return getActiveSpeechEngine() === 'device'
-    ? MAX_SPEECH_CHUNK_LENGTH
-    : ENHANCED_SPEECH_CHUNK_LENGTH;
+    ? { maxChunkLength: MAX_SPEECH_CHUNK_LENGTH }
+    : {
+        maxChunkLength: ENHANCED_SPEECH_CHUNK_LENGTH,
+        targetChunkLength: ENHANCED_SPEECH_TARGET_LENGTH,
+      };
 }
 
 export function isReaderSpeechSupported(): boolean {
@@ -295,12 +340,35 @@ export function isReaderSpeechSupported(): boolean {
 }
 
 export function cancelReaderSpeech(): void {
+  preparationId += 1;
   enhancedSpeech.cancel();
   cancelSpeechSynthesisSafely();
 }
 
-/** Generates the next passage early so playback does not pause between them. */
-export function prepareReaderSpeech(text: string | undefined): void {
+let preparationId = 0;
+
+/**
+ * Generates the rest of the article while it plays. `texts` starts with the
+ * passage being read. One request runs at a time so they arrive in order and do
+ * not slow each other down. Calling this again or cancelling replaces the run.
+ */
+export async function prepareReaderSpeech(
+  texts: readonly string[],
+): Promise<void> {
+  const id = ++preparationId;
   const engine = getActiveSpeechEngine();
-  if (text && engine !== 'device') void loadPassage(engine, text);
+  if (engine === 'device' || !enhancedSpeech.usesGeneratedAudio) return;
+  for (const text of texts.slice(0, MAX_PASSAGES_AHEAD[engine])) {
+    try {
+      await loadPassage(engine, text);
+    } catch {
+      return; // The next passage to play starts another run.
+    }
+    if (id !== preparationId) return;
+  }
+}
+
+/** Generates a short sample with the voice chosen on this device. */
+export function loadVoiceSample(engine: GeneratedEngine): Promise<Blob> {
+  return loadPassage(engine, 'This is how your articles will sound.');
 }

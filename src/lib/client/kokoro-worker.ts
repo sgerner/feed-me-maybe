@@ -1,10 +1,12 @@
 import { env, KokoroTTS } from 'kokoro-js';
 
+type GenerateOptions = NonNullable<Parameters<KokoroTTS['generate']>[1]>;
+
 const MODEL_ID = 'onnx-community/Kokoro-82M-v1.0-ONNX';
 
 export type KokoroRequest =
   | { id: number; type: 'load'; webgpu: boolean }
-  | { id: number; type: 'generate'; text: string };
+  | { id: number; type: 'generate'; text: string; voice: string };
 
 export type KokoroResponse =
   | { id: number; type: 'progress'; loaded: number; total: number }
@@ -42,7 +44,11 @@ async function handle(request: KokoroRequest): Promise<void> {
       return;
     }
     if (!model) throw new Error('The voice is not loaded');
-    const audio = await (await model).generate(request.text);
+    const audio = await (
+      await model
+    ).generate(request.text, {
+      voice: request.voice as GenerateOptions['voice'],
+    });
     reply({
       id,
       type: 'done',

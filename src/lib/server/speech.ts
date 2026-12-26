@@ -13,10 +13,7 @@ import {
   isLoopbackUrl,
   validatePublicUrl,
 } from '#lib/server/network.ts';
-import {
-  isEnglishOnlySpeechModel,
-  type SpeechServerInfo,
-} from '#lib/speech-engine.ts';
+import { findSpeechVoice, type SpeechServerInfo } from '#lib/speech-engine.ts';
 
 const SPEECH_CONFIG_SETTING = 'speech_config';
 const SPEECH_TIMEOUT_MS = 90_000;
@@ -92,7 +89,7 @@ export function getSpeechServerInfo(): SpeechServerInfo {
   return {
     available: Boolean(config.baseUrl),
     defaultEngine: config.baseUrl ? config.defaultEngine : 'device',
-    englishOnly: isEnglishOnlySpeechModel(config.model),
+    model: config.model,
   };
 }
 
@@ -313,10 +310,19 @@ async function loadOrRequestSpeech(
   return audio;
 }
 
-export async function synthesizeSpeech(text: string): Promise<Buffer> {
+export async function synthesizeSpeech(
+  text: string,
+  voice = '',
+): Promise<Buffer> {
   const config = readConfig();
   if (!config.baseUrl) {
     throw new SpeechError('No speech server is configured.', 409);
+  }
+  if (voice) {
+    if (!findSpeechVoice(config.model, voice)) {
+      throw new SpeechError('Unknown voice.', 400);
+    }
+    config.voice = voice;
   }
   const key = crypto
     .createHash('sha256')

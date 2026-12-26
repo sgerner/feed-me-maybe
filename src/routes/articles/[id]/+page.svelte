@@ -126,7 +126,7 @@
     cancelReaderSpeech,
     getActiveSpeechEngine,
     getReaderSpeech,
-    getSpeechChunkLength,
+    getSpeechChunkOptions,
     isReaderSpeechSupported,
     prepareReaderSpeech,
     type ReaderUtterance,
@@ -4511,7 +4511,7 @@
 
     cancelReaderSpeech();
     getReaderSpeech()?.speak(readerUtterance);
-    prepareReaderSpeech(speechBlocks[index + 1]?.text);
+    void prepareReaderSpeech(speechBlocks.slice(index).map(({ text }) => text));
   }
 
   function currentSpeechSignature(): string {
@@ -4530,7 +4530,7 @@
     const blocks = extractReaderSpeechBlocks(articleContentEl, {
       title: article.title,
       titleElement: articleTitleEl,
-      maxChunkLength: getSpeechChunkLength(),
+      ...getSpeechChunkOptions(),
     });
     const hasReadableProse = blocks.some((block) => !block.isTitle);
     if (!hasReadableProse || blocks.length === 0) {
@@ -4708,7 +4708,7 @@
     const blocks = extractReaderSpeechBlocks(articleContentEl, {
       title: article.title,
       titleElement: articleTitleEl,
-      maxChunkLength: getSpeechChunkLength(),
+      ...getSpeechChunkOptions(),
     });
     const hasReadableProse = blocks.some((block) => !block.isTitle);
     if (!hasReadableProse || blocks.length === 0) {
@@ -6590,7 +6590,7 @@
     const blocks = extractReaderSpeechBlocks(articleContentEl, {
       title: article.title,
       titleElement: articleTitleEl,
-      maxChunkLength: getSpeechChunkLength(),
+      ...getSpeechChunkOptions(),
     });
     const blockIndex = current.startNode
       ? findSpeechBlockIndexForNode(blocks, current.startNode, {
@@ -6676,7 +6676,7 @@
         const blocks = extractReaderSpeechBlocks(panel, {
           title: article.title,
           titleElement: articleTitleEl,
-          maxChunkLength: getSpeechChunkLength(),
+          ...getSpeechChunkOptions(),
         });
         canListen =
           findSpeechBlockIndexForNode(blocks, resolved.startNode, {

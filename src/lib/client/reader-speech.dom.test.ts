@@ -87,12 +87,18 @@ describe('reader speech', () => {
     vi.unstubAllGlobals();
   });
 
-  const useServer = (englishOnly = true) =>
+  const useServer = (model = 'kokoro') =>
     speech.configureReaderSpeech({
       available: true,
       defaultEngine: 'server',
-      englishOnly,
+      model,
     });
+
+  const sent = () =>
+    mocks.fetchWithCsrf.mock.calls.map(
+      ([, init]) => JSON.parse(init.body) as { text: string; voice: string },
+    );
+  const requested = () => sent().map(({ text }) => text);
 
   it('follows the default, the saved choice, and availability', () => {
     expect(speech.getActiveSpeechEngine()).toBe('device');
@@ -124,10 +130,63 @@ describe('reader speech', () => {
 
   it('reuses a prepared passage', async () => {
     useServer();
-    speech.prepareReaderSpeech('Next.');
+    speech.getReaderSpeech()!.speak(utterance('One.'));
+    await speech.prepareReaderSpeech(['One.', 'Next.']);
     speech.getReaderSpeech()!.speak(utterance('Next.'));
     await flush();
-    expect(mocks.fetchWithCsrf).toHaveBeenCalledOnce();
+    expect(requested()).toEqual(['One.', 'Next.']);
+  });
+
+  it('generates the whole article in order, one passage at a time', async () => {
+    useServer();
+    let active = 0;
+    let mostActive = 0;
+    mocks.fetchWithCsrf.mockImplementation(async () => {
+      mostActive = Math.max(mostActive, ++active);
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      active -= 1;
+      return new Response('mp3');
+    });
+    const texts = Array.from({ length: 30 }, (_, index) => `Part ${index}.`);
+    speech.getReaderSpeech()!.speak(utterance(texts[0]));
+    await speech.prepareReaderSpeech(texts);
+    expect(requested()).toEqual(texts);
+    expect(mostActive).toBe(1);
+  });
+
+  it('stops generating the article when playback stops', async () => {
+    useServer();
+    speech.getReaderSpeech()!.speak(utterance('One.'));
+    const run = speech.prepareReaderSpeech(['One.', 'Two.', 'Three.']);
+    speech.cancelReaderSpeech();
+    await run;
+    expect(requested()).toEqual(['One.']);
+  });
+
+  it('does not generate articles that the device voice reads', async () => {
+    useServer();
+    speech.getReaderSpeech()!.speak(utterance('Bonjour.', 'fr'));
+    await speech.prepareReaderSpeech(['Bonjour.', 'Merci.']);
+    expect(mocks.fetchWithCsrf).not.toHaveBeenCalled();
+  });
+
+  it('sends the chosen voice only to models that have it', async () => {
+    useServer();
+    speech.writeStoredEnhancedVoice('bf_emma');
+    speech.getReaderSpeech()!.speak(utterance('One.'));
+    useServer('tts-1');
+    speech.getReaderSpeech()!.speak(utterance('One.'));
+    await flush();
+    expect(sent().map(({ voice }) => voice)).toEqual(['bf_emma', '']);
+  });
+
+  it('keeps sentences whole when making short passages', async () => {
+    const { splitTextIntoSpeechChunks } =
+      await import('#lib/utils/reader-tts.ts');
+    const long = `This ${'very '.repeat(50)}long sentence stays whole.`;
+    expect(
+      splitTextIntoSpeechChunks(`Short one. Short two. ${long} End.`, 400, 160),
+    ).toEqual(['Short one. Short two.', long, 'End.']);
   });
 
   it('stays paused when audio arrives after pausing', async () => {
@@ -182,7 +241,7 @@ describe('reader speech', () => {
     useServer();
     speech.getReaderSpeech()!.speak(utterance('Bonjour.', 'fr-FR'));
     expect(device.speak).toHaveBeenCalledOnce();
-    useServer(false);
+    useServer('gpt-4o-mini-tts');
     speech.getReaderSpeech()!.speak(utterance('Bonjour.', 'fr-FR'));
     await flush();
     expect(mocks.fetchWithCsrf).toHaveBeenCalledOnce();

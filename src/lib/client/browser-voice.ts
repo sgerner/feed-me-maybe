@@ -3,6 +3,7 @@ import type { KokoroRequest, KokoroResponse } from './kokoro-worker.ts';
 const READY_KEY = 'feed-me-maybe:browser-voice';
 // Cache names used by kokoro-js and its model loader.
 const CACHE_NAMES = ['transformers-cache', 'kokoro-voices'];
+const DEFAULT_VOICE = 'af_heart';
 const SPEED_TEST_TEXT =
   'This short sample checks how quickly your device can read articles aloud.';
 
@@ -109,11 +110,12 @@ export async function downloadBrowserVoice(
 ): Promise<number> {
   await loadVoice(backend, onProgress);
   // The first run includes one-off setup, so time the second.
-  await send({ type: 'generate', text: 'Ready.' });
+  await send({ type: 'generate', text: 'Ready.', voice: DEFAULT_VOICE });
   const startedAt = performance.now();
   const { seconds = 0 } = await send({
     type: 'generate',
     text: SPEED_TEST_TEXT,
+    voice: DEFAULT_VOICE,
   });
   const elapsed = (performance.now() - startedAt) / 1000;
   localStorage.setItem(READY_KEY, backend);
@@ -126,11 +128,18 @@ export async function removeBrowserVoice(): Promise<void> {
   await Promise.all(CACHE_NAMES.map((name) => caches.delete(name)));
 }
 
-export async function generateBrowserSpeech(text: string): Promise<Blob> {
+export async function generateBrowserSpeech(
+  text: string,
+  voice = '',
+): Promise<Blob> {
   const backend = readBackend();
   if (!backend) throw new Error('The voice is not downloaded');
   await loadVoice(backend);
-  const { audio } = await send({ type: 'generate', text });
+  const { audio } = await send({
+    type: 'generate',
+    text,
+    voice: voice || DEFAULT_VOICE,
+  });
   if (!audio) throw new Error('The downloaded voice made no audio');
   return audio;
 }

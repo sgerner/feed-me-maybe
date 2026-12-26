@@ -80,7 +80,7 @@
     cancelReaderSpeech,
     configureReaderSpeech,
     getReaderSpeech,
-    getSpeechChunkLength,
+    getSpeechChunkOptions,
     isReaderSpeechSupported,
     prepareReaderSpeech,
   } from '#lib/client/reader-speech.ts';
@@ -1131,7 +1131,9 @@
 
     cancelReaderSpeech();
     getReaderSpeech()?.speak(utterance);
-    prepareReaderSpeech(cachedSpeechBlocks[index + 1]?.text);
+    void prepareReaderSpeech(
+      cachedSpeechBlocks.slice(index).map(({ text }) => text),
+    );
   }
 
   function startCachedSpeech(options: { fromTop?: boolean } = {}): void {
@@ -1145,7 +1147,7 @@
     const blocks = extractReaderSpeechBlocks(cachedArticleBodyEl, {
       title: cachedArticle.title,
       titleElement: cachedArticleTitleEl,
-      maxChunkLength: getSpeechChunkLength(),
+      ...getSpeechChunkOptions(),
     });
     const hasProse = blocks.some((block) => !block.isTitle);
     if (!hasProse || blocks.length === 0) {
