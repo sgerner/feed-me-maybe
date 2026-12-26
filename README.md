@@ -1,19 +1,48 @@
 # Feed Me Maybe
 
-![Feed Me Maybe screenshot](static/projects/feed-me-maybe.png)
+A self-hosted RSS reader with personalized ranking and optional AI, built with
+SvelteKit and SQLite.
 
-A self-hosted, AI-powered RSS reader built with SvelteKit, SQLite, and modern web standards.
+![Article stream in dark mode](docs/screenshots/stream-dark.jpg)
+
+| Light mode                                                         | Reader                                              |
+| ------------------------------------------------------------------ | --------------------------------------------------- |
+| ![Article stream in light mode](docs/screenshots/stream-light.jpg) | ![Article reader](docs/screenshots/reader-dark.jpg) |
+
+<p>
+  <img src="docs/screenshots/mobile-dark.jpg" alt="Mobile stream in dark mode" width="280">
+  <img src="docs/screenshots/mobile-light.jpg" alt="Mobile stream in light mode" width="280">
+</p>
 
 ## Features
 
-- **RSS/Atom Feed Ingestion** — Add and manage RSS/Atom feeds with automatic background polling every 15 minutes
-- **Heuristic Scoring** — Articles are ranked based on user interactions (read, save, hide, thumbs up/down)
-- **AI-Powered Analysis** — Optional OpenAI-compatible AI provider integration for article classification, relevance scoring, and summarization
-- **Webhooks** — Register external URLs to receive real-time notifications when articles are saved, enabling integrations with tools like OpenCCLaw or custom research pipelines
-- **Progressive Web App** — Installable on mobile/desktop with offline support via service worker
-- **Single-Process Architecture** — SQLite database with WAL mode, no external services required
-- **Password-Gated Auth** — Simple single-user authentication with HttpOnly session cookies
-- **Responsive UI** — Built with Skeleton UI v4 and Tailwind CSS v4, works on mobile and desktop
+**Sources**
+
+- RSS, Atom and JSON feeds, with feed discovery from sites including YouTube, Reddit, GitHub, Bluesky, Mastodon, Substack and Medium
+- Web page scraping for sites without a feed, and support for private feeds
+- OPML import, export and followed lists that add new feeds daily
+- Background polling (every 15 minutes by default), per-feed settings and global filter rules
+
+**Reading**
+
+- Ranked, newest or oldest streams in card or compact layout, with swipe to dismiss on mobile
+- Reader with full-text retrieval, read-aloud and a podcast player
+- Save articles or any web page by URL, snooze, tag and highlight
+- Search with saved searches, reading history and a briefing page
+- Keyboard shortcuts, light, dark and system modes, and 24 themes
+
+**Personalization and integrations**
+
+- Ranking that learns from what you read, save, hide and rate
+- Optional OpenAI-compatible AI provider for classification and summaries
+- Webhooks for article events
+- Token-protected RSS, Atom and JSON Feed output for other readers
+
+**Hosting**
+
+- One process and one SQLite database (WAL mode)
+- Single-user password login
+- Installable progressive web app with offline reading
 
 ## Offline reading
 
@@ -37,15 +66,15 @@ publisher full-text retrieval require a connection.
 
 ```bash
 # Clone the repository
-git clone https://github.com/your-org/feed-me-maybe.git
+git clone https://github.com/sgerner/feed-me-maybe.git
 cd feed-me-maybe
 
 # Install dependencies
-npm install
+npm ci
 
 # Copy and configure environment variables
 cp .env.example .env
-# Edit .env and set APP_PASSWORD to a strong password
+# Edit .env: set APP_PASSWORD, and set APP_SECRET to the output of `openssl rand -hex 32`
 
 # Start the development server
 npm run dev
@@ -59,10 +88,11 @@ Feed-Me-Maybe supports outbound webhooks to integrate with your favorite tools.
 
 ### Available Events
 
-- `article.saved`: Triggered when you click the "Save" (bookmark) button on an article.
-- `article.ingested`: Triggered when a new article is discovered during a feed fetch.
-- `article.thumbs_up`: Triggered when you "Like" an article.
-- `article.read`: Triggered when an article is opened or explicitly marked as read.
+- `article.saved`: You save an article.
+- `article.manual_save`: You choose "Send to External Service" on an article.
+- `article.ingested`: A feed fetch discovers a new, visible article.
+- `article.thumbs_up`: You like an article.
+- `article.read`: An article is opened or marked as read.
 
 ### Configuration
 
@@ -70,6 +100,7 @@ Webhooks can be managed in the **Settings > Webhooks** tab. Each webhook require
 
 - **Name**: A label for your reference.
 - **URL**: The destination URL (must accept `POST` requests).
+- **Preset**: Generic JSON, Linkding, Karakeep, Wallabag or Readwise.
 - **Secret (Optional)**: If provided, Feed-Me-Maybe will sign the request using HMAC-SHA256.
 
 ### Payload Schema
@@ -110,6 +141,7 @@ docker run -d \
   --name feed-me-maybe \
   -p 3000:3000 \
   -e APP_PASSWORD=your-strong-password \
+  -e APP_SECRET=your-random-secret \
   -e ORIGIN=http://localhost:3000 \
   -v feed-me-maybe-data:/app/data \
   feed-me-maybe
@@ -126,6 +158,7 @@ Create a `.env` file with your configuration:
 
 ```env
 APP_PASSWORD=your-strong-password
+APP_SECRET=your-random-secret
 PORT=3000
 ```
 
@@ -212,7 +245,9 @@ the same prerequisite.
 | `HOST`              | No                                         | `0.0.0.0`                                                                 | Server bind address                                                                                                                                                                                                                                                     |
 | `PORT`              | No                                         | `3000`                                                                    | Server port                                                                                                                                                                                                                                                             |
 | `REDDIT_USER_AGENT` | No                                         | `web:feed-me-maybe:v1.0 (by /u/sgerner)`                                  | Custom User-Agent for Reddit requests; use this to bypass 403 Forbidden blocks                                                                                                                                                                                          |
-| `PROXY_BASE_URL`    | No                                         | `https://feed-me-maybe-proxy.your-name.workers.dev`                       | Generic proxy worker used for per-feed proxying, Reddit comments, and other blocked fetches. `REDDIT_BASE_URL` is still accepted as a legacy alias.                                                                                                                     |
+| `PROXY_BASE_URL`    | No                                         | -                                                                         | Proxy worker used for per-feed proxying, Reddit comments, and other blocked fetches. `REDDIT_BASE_URL` is still accepted as a legacy alias.                                                                                                                             |
+| `TYPESAFE_API_KEY`  | No                                         | -                                                                         | Jev ranking key (`JEV_API_KEY` also works). See [Article ranking](#article-ranking).                                                                                                                                                                                    |
+| `SUBQ_API_KEY`      | No                                         | -                                                                         | SubQ Snap ranking key. See [Article ranking](#article-ranking).                                                                                                                                                                                                         |
 
 AI providers are configured in **Settings > AI** and stored in SQLite (`provider_configs`).
 
@@ -222,6 +257,27 @@ AI providers are configured in **Settings > AI** and stored in SQLite (`provider
 - Keep `APP_PASSWORD` and `APP_SECRET` stable across restarts.
 - Set these as runtime environment variables. Do not rely on build args for them.
 - Set `ORIGIN` to the browser-facing URL for plain-HTTP `docker run` or LAN access, or to your public `https://` URL when running Docker Compose behind a reverse proxy.
+
+## Article ranking
+
+The ranking provider is Jev by default; SubQ Snap can be selected in Settings.
+Configure `TYPESAFE_API_KEY` (or `JEV_API_KEY`) for Jev, or `SUBQ_API_KEY` for
+SubQ. File-based secrets are supported through `JEV_API_KEY_FILE` and
+`SUBQ_API_KEY_FILE`, with `/run/secrets/typesafe_api_key` and
+`/run/secrets/subq_api_key` checked by default. Provider keys stay on the server.
+
+Each worker cycle discovers up to four articles without a ranking score, with
+at most four active ranking jobs before discovery adds more. Each cycle executes
+at most four ranking jobs and gives feed ingestion and AI processing priority.
+Backfill uses the persistent job queue, exponential retry delays, and lease
+recovery after restarts. Changing providers clears cached ranking scores and
+queues articles for rescoring; a revision guard rejects responses that began
+under an earlier provider selection. Without the selected provider's key,
+ranking work remains queued.
+
+Settings → System Status shows provider key availability, score coverage, queue
+states, recent attempts, retry schedules, and failures. Exhausted jobs remain
+visible for diagnosis.
 
 ## Generic Proxy Worker
 
@@ -258,67 +314,46 @@ Recent server and fetch failures are stored in the SQLite database and shown on 
 feed-me-maybe/
 ├── src/
 │   ├── lib/
-│   │   ├── server/
-│   │   │   ├── ai/          # AI client, prompts, and types
-│   │   │   ├── auth/        # Password verification and session management
-│   │   │   ├── db/          # SQLite connection, schema, and migrations
-│   │   │   ├── feed/        # Feed fetching (rss-parser) and ingestion
-│   │   │   ├── interactions.ts  # User interaction recording and scoring
-│   │   │   └── poller.ts    # Background feed polling (15-min interval)
-│   ├── routes/
-│   │   ├── +layout.svelte   # App layout with sidebar navigation
-│   │   ├── +page.svelte     # Main article feed (ranked, paginated)
-│   │   ├── login/           # Password login page
-│   │   ├── onboarding/      # First-run setup wizard
-│   │   ├── today/           # Legacy redirect to /
-│   │   ├── saved/           # Saved/bookmarked articles
-│   │   ├── feeds/           # Feed management (list + detail)
-│   │   ├── articles/[id]/   # Individual article view
-│   │   ├── settings/        # App settings
-│   │   └── api/             # REST API endpoints
-│   │       ├── login/       # POST /api/login
-│   │       ├── logout/      # POST /api/logout
-│   │       ├── feeds/       # CRUD for feeds + refresh
-│   │       ├── interactions/# POST /api/interactions
-│   │       ├── settings/    # POST /api/settings
-│   │       └── ai/          # AI provider listing
-│   ├── app.css              # Tailwind + Skeleton imports
-│   ├── app.html             # HTML shell
-│   ├── app.d.ts             # TypeScript type declarations
-│   ├── env.ts               # Environment variables the server reads
-│   └── hooks.server.ts      # Server hooks (auth guard, DB init, poller)
-├── static/                  # Static assets (favicon, PWA icons)
-├── data/                    # SQLite database (created on first run)
-├── Dockerfile               # Multi-stage Docker build
-├── docker-compose.yml       # Docker Compose configuration
-├── drizzle.config.ts        # Drizzle ORM configuration
-├── vite.config.ts           # Vite, SvelteKit and PWA configuration
-└── package.json
+│   │   ├── server/       # Database, feeds, ranking, AI, search, webhooks
+│   │   ├── client/       # Browser-only helpers
+│   │   ├── components/   # Svelte components
+│   │   ├── offline/      # Offline library and sync queue
+│   │   └── stores/       # Theme, audio and other UI state
+│   ├── routes/           # Pages and the /api endpoints
+│   ├── app.css           # Design tokens and styles
+│   └── sw.ts             # Service worker
+├── reddit-proxy/         # Cloudflare Worker proxy
+├── scripts/              # Build, audit and maintenance scripts
+├── static/               # Icons, manifest and offline page
+└── docs/                 # Deployment, backup, architecture and design notes
 ```
+
+See [Architecture](docs/architecture.md), [Design language](docs/design-language.md)
+and [Runtime boundaries and verification](docs/agent-verification.md).
 
 ## Development Commands
 
-| Command                  | Description                                                                                      |
-| ------------------------ | ------------------------------------------------------------------------------------------------ |
-| `npm run dev`            | Start development server with hot reload                                                         |
-| `npm run build`          | Build SvelteKit app for production                                                               |
-| `npm run audit:prod`     | Audit externalized and Vite-bundled production packages                                          |
-| `npm run build:worker`   | Dry-run bundle the Cloudflare Worker proxy                                                       |
-| `npm run preview`        | Preview the production build locally                                                             |
-| `npm run check`          | Type-check SvelteKit app, Service Worker, CLI scripts, and Cloudflare Worker (fails on warnings) |
-| `npm run check:python`   | Run mypy checks for Python scripts                                                               |
-| `npm run check:watch`    | Type-check SvelteKit app, Service Worker, CLI scripts, and Cloudflare Worker in watch mode       |
-| `npm run lint`           | Run Prettier and runtime-scoped ESLint (fails on warnings)                                       |
-| `npm run lint:python`    | Run Ruff format and lint checks for Python scripts                                               |
-| `npm run format`         | Auto-format code with Prettier and Ruff                                                          |
-| `npm run format:python`  | Auto-format Python scripts with Ruff                                                             |
-| `npm run test`           | Run Vitest and Python unit tests                                                                 |
-| `npm run test:container` | Build (if needed) and smoke-check the Docker container image                                     |
-| `npm run test:unit`      | Run JavaScript and TypeScript tests with Vitest                                                  |
-| `npm run test:python`    | Run Python unit tests                                                                            |
-| `npm run test:watch`     | Run tests in watch mode                                                                          |
-| `npm run db:generate`    | Generate Drizzle migration files                                                                 |
-| `npm run db:migrate`     | Apply generated migrations to the Drizzle scratch database                                       |
+| Command                  | Description                                                                                   |
+| ------------------------ | --------------------------------------------------------------------------------------------- |
+| `npm run dev`            | Start development server with hot reload                                                      |
+| `npm run build`          | Build SvelteKit app for production                                                            |
+| `npm run audit:prod`     | Audit externalized and Vite-bundled production packages                                       |
+| `npm run build:worker`   | Dry-run bundle the Cloudflare Worker proxy                                                    |
+| `npm run preview`        | Preview the production build locally                                                          |
+| `npm run check`          | Check declarations and type-check app, Service Worker, scripts and Worker (fails on warnings) |
+| `npm run check:python`   | Run mypy checks for Python scripts                                                            |
+| `npm run check:watch`    | The same checks in watch mode                                                                 |
+| `npm run lint`           | Run Prettier and runtime-scoped ESLint (fails on warnings)                                    |
+| `npm run lint:python`    | Run Ruff format and lint checks for Python scripts                                            |
+| `npm run format`         | Auto-format code with Prettier and Ruff                                                       |
+| `npm run format:python`  | Auto-format Python scripts with Ruff                                                          |
+| `npm run test`           | Run Vitest and Python unit tests                                                              |
+| `npm run test:container` | Build (if needed) and smoke-check the Docker container image                                  |
+| `npm run test:unit`      | Run JavaScript and TypeScript tests with Vitest                                               |
+| `npm run test:python`    | Run Python unit tests                                                                         |
+| `npm run test:watch`     | Run tests in watch mode                                                                       |
+| `npm run db:generate`    | Generate Drizzle migration files                                                              |
+| `npm run db:migrate`     | Apply generated migrations to the Drizzle scratch database                                    |
 
 Install the Python check tools in a virtual environment (so `ruff` and `mypy` resolve on `PATH`):
 
@@ -350,40 +385,19 @@ push schema changes into the app database.
 
 ## Tech Stack
 
-| Layer        | Technology                                        |
-| ------------ | ------------------------------------------------- |
-| Framework    | SvelteKit 3 with Svelte 5 (runes)                 |
-| Styling      | Tailwind CSS v4 + Skeleton UI v4 (Cerberus theme) |
-| Database     | SQLite via better-sqlite3                         |
-| ORM          | Drizzle ORM                                       |
-| Feed Parsing | rss-parser                                        |
-| Validation   | Zod                                               |
-| Testing      | Vitest + Python unittest                          |
-| PWA          | @vite-pwa/sveltekit                               |
-| Deployment   | @sveltejs/adapter-node                            |
-| Linting      | ESLint 10 + Prettier 3 + Ruff                     |
+| Layer        | Technology                                   |
+| ------------ | -------------------------------------------- |
+| Framework    | SvelteKit 3 with Svelte 5 (runes)            |
+| Styling      | Tailwind CSS v4 + Skeleton UI v5 (24 themes) |
+| Database     | SQLite via better-sqlite3                    |
+| ORM          | Drizzle ORM                                  |
+| Feed Parsing | rss-parser, linkedom                         |
+| Validation   | Zod                                          |
+| Testing      | Vitest + Python unittest                     |
+| PWA          | @vite-pwa/sveltekit                          |
+| Deployment   | @sveltejs/adapter-node                       |
+| Linting      | ESLint 10 + Prettier 3 + Ruff                |
 
 ## License
 
 This project is licensed under the MIT License. See the [LICENSE](LICENSE) file for details.
-
-### Ranking provider backfill
-
-The selected provider is Jev by default; SubQ Snap can be selected in Settings.
-Configure `TYPESAFE_API_KEY` (or `JEV_API_KEY`) for Jev, or `SUBQ_API_KEY` for
-SubQ. File-based secrets are supported through `JEV_API_KEY_FILE` and
-`SUBQ_API_KEY_FILE`, with `/run/secrets/typesafe_api_key` and
-`/run/secrets/subq_api_key` checked by default. Provider keys stay on the server.
-
-Each worker cycle discovers up to four articles without a ranking score, with
-at most four active ranking jobs before discovery adds more. Each cycle executes
-at most four ranking jobs and gives feed ingestion and AI processing priority.
-Backfill uses the persistent job queue, exponential retry delays, and lease
-recovery after restarts. Changing providers clears cached ranking scores and
-queues articles for rescoring; a revision guard rejects responses that began
-under an earlier provider selection. Without the selected provider's key,
-ranking work remains queued.
-
-Settings → System Status shows provider key availability, score coverage, queue
-states, recent attempts, retry schedules, and failures. Exhausted jobs remain
-visible for diagnosis.
