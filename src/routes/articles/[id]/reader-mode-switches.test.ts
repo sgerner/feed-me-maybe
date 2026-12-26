@@ -377,6 +377,8 @@ describe('Reader mode switches WCAG 2.5.3 label-in-name across open modes', () =
     expect(appHelp).toContain('Page up in article');
     expect(appHelp).toContain('Fetch or refresh full article text');
     expect(appHelp).toContain('Toggle table of contents');
+    expect(appHelp).toContain('Next search match');
+    expect(appHelp).toContain('Previous search match');
     expect(appHelp).toContain('Listen, pause, or resume speech');
     expect(appHelp).toContain('Send this article to external service');
 
@@ -392,6 +394,8 @@ describe('Reader mode switches WCAG 2.5.3 label-in-name across open modes', () =
     expect(archiveHelp).toContain('Page up in article');
     expect(archiveHelp).toContain('Fetch or refresh archived snapshot');
     expect(archiveHelp).toContain('Toggle table of contents');
+    expect(archiveHelp).toContain('Next search match');
+    expect(archiveHelp).toContain('Previous search match');
     expect(archiveHelp).toContain('Listen, pause, or resume speech');
     expect(archiveHelp).toContain('Send this article to external service');
 
@@ -409,6 +413,8 @@ describe('Reader mode switches WCAG 2.5.3 label-in-name across open modes', () =
       expect(embeddedHelp).not.toContain('Page up in article');
       expect(embeddedHelp).not.toContain('Fetch or refresh');
       expect(embeddedHelp).not.toContain('Toggle table of contents');
+      expect(embeddedHelp).not.toContain('Next search match');
+      expect(embeddedHelp).not.toContain('Previous search match');
       expect(embeddedHelp).not.toContain('Listen, pause, or resume speech');
     }
   });

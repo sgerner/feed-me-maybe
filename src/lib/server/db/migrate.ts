@@ -2538,6 +2538,36 @@ const migrations: Migration[] = [
       `);
     },
   },
+  {
+    version: 250,
+    name: 'opml_subscriptions',
+    apply: (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS opml_subscriptions (
+          id TEXT PRIMARY KEY,
+          url TEXT NOT NULL UNIQUE,
+          title TEXT DEFAULT '',
+          category TEXT DEFAULT '',
+          last_synced_at INTEGER,
+          etag TEXT,
+          last_modified TEXT,
+          last_error TEXT DEFAULT '',
+          enabled INTEGER NOT NULL DEFAULT 1,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_opml_subscriptions_enabled_synced
+          ON opml_subscriptions(enabled, last_synced_at);
+      `);
+    },
+  },
+  {
+    version: 251,
+    name: 'article_snoozed_until',
+    apply: (db) => {
+      ensureColumn(db, 'articles', 'snoozed_until', 'INTEGER');
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {
@@ -2640,6 +2670,7 @@ export function initializeDatabase(): void {
   // Feed clearing is a non-destructive hide operation. Keep a marker so these
   // rows do not crowd the reader's recovery queue.
   ensureColumn(db, 'articles', 'cleared_at', 'INTEGER');
+  ensureColumn(db, 'articles', 'snoozed_until', 'INTEGER');
   ensureColumn(db, 'articles', 'external_url', "TEXT DEFAULT ''");
   ensureColumn(db, 'articles', 'comments_url', "TEXT DEFAULT ''");
   ensureColumn(db, 'articles', 'updated_at', 'INTEGER NOT NULL DEFAULT 0');

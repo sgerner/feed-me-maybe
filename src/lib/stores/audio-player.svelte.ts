@@ -51,6 +51,8 @@ const state = $state<AudioPlayerState>({
 });
 
 let audioEl: HTMLAudioElement | null = null;
+let assignedAudioSrc: string | null = null;
+let assignedAudioResolvedSrc: string | null = null;
 let resumeRestoredTrackKey: string | null = null;
 let lastResumeSavedAt = 0;
 let storageOverride: Storage | null | undefined = undefined;
@@ -282,17 +284,77 @@ export function isAudioTrackActive(
   );
 }
 
+function loadAudioElementSafely(el: HTMLAudioElement): void {
+  if (typeof el.load === 'function') {
+    try {
+      el.load();
+    } catch {
+      // Ignore synthetic element load failures.
+    }
+  }
+}
+
+function syncAudioElementSource(url: string): void {
+  if (!audioEl) return;
+  audioEl.src = url;
+  assignedAudioSrc = url;
+  assignedAudioResolvedSrc = audioEl.src || url;
+}
+
+function isAudioElementSourceSynced(
+  el: HTMLAudioElement,
+  track: AudioTrack,
+): boolean {
+  const currentSrc = el.src;
+  if (!currentSrc) return false;
+  if (currentSrc === track.enclosureUrl) return true;
+  return (
+    assignedAudioSrc === track.enclosureUrl &&
+    assignedAudioResolvedSrc === currentSrc
+  );
+}
+
+function clearAudioElement(): void {
+  assignedAudioSrc = null;
+  assignedAudioResolvedSrc = null;
+  if (!audioEl) return;
+  if (typeof audioEl.pause === 'function') {
+    try {
+      audioEl.pause();
+    } catch {
+      // Ignore synthetic element pause failures.
+    }
+  }
+  try {
+    audioEl.removeAttribute('src');
+    loadAudioElementSafely(audioEl);
+  } catch {
+    // Ignore synthetic element cleanup failures.
+  }
+}
+
 export function attachAudioElement(el: HTMLAudioElement): void {
   audioEl = el;
+  assignedAudioSrc = null;
+  assignedAudioResolvedSrc = null;
   audioEl.playbackRate = state.playbackRate;
-  if (state.track && audioEl.src !== state.track.enclosureUrl) {
-    audioEl.src = state.track.enclosureUrl;
+  if (state.track) {
+    if (isBrowserOffline()) {
+      clearAudioElement();
+    } else if (!isAudioElementSourceSynced(audioEl, state.track)) {
+      syncAudioElementSource(state.track.enclosureUrl);
+    } else {
+      assignedAudioSrc = state.track.enclosureUrl;
+      assignedAudioResolvedSrc = audioEl.src || state.track.enclosureUrl;
+    }
   }
 }
 
 export function detachAudioElement(el: HTMLAudioElement): void {
   if (audioEl === el) {
     audioEl = null;
+    assignedAudioSrc = null;
+    assignedAudioResolvedSrc = null;
   }
 }
 
@@ -314,6 +376,14 @@ export async function playAudio(): Promise<void> {
     state.error = null;
     syncAudioMediaSession({ force: true });
     return;
+  }
+  const needsSourceReload =
+    !isAudioElementSourceSynced(audioEl, state.track) || Boolean(audioEl.error);
+  if (needsSourceReload) {
+    syncAudioElementSource(state.track.enclosureUrl);
+    state.metadataReady = false;
+    resumeRestoredTrackKey = null;
+    loadAudioElementSafely(audioEl);
   }
   audioEl.playbackRate = state.playbackRate;
   state.error = null;
@@ -385,21 +455,16 @@ export async function loadAndPlayAudio(track: AudioTrack): Promise<void> {
   lastResumeSavedAt = 0;
 
   if (isBrowserOffline()) {
+    clearAudioElement();
     state.error = formatPlaybackErrorMessage(true);
     syncAudioMediaSession();
     return;
   }
 
   if (audioEl) {
-    audioEl.src = track.enclosureUrl;
+    syncAudioElementSource(track.enclosureUrl);
     audioEl.playbackRate = state.playbackRate;
-    if (typeof audioEl.load === 'function') {
-      try {
-        audioEl.load();
-      } catch {
-        // Ignore synthetic element load failures.
-      }
-    }
+    loadAudioElementSafely(audioEl);
   }
 
   syncAudioMediaSession();
@@ -452,23 +517,7 @@ export function stopAndDismissAudio(): void {
   if (state.track) {
     persistResumePosition(true);
   }
-  if (audioEl) {
-    if (typeof audioEl.pause === 'function') {
-      try {
-        audioEl.pause();
-      } catch {
-        // Ignore synthetic element pause failures.
-      }
-    }
-    try {
-      audioEl.removeAttribute('src');
-      if (typeof audioEl.load === 'function') {
-        audioEl.load();
-      }
-    } catch {
-      // Ignore synthetic element cleanup failures.
-    }
-  }
+  clearAudioElement();
   state.track = null;
   state.isPlaying = false;
   state.currentTime = 0;
@@ -540,7 +589,11 @@ export function handleAudioPlayEvent(): void {
 export function handleAudioPauseEvent(): void {
   if (!state.track) return;
   state.isPlaying = false;
-  if (audioEl && Number.isFinite(audioEl.currentTime)) {
+  if (
+    audioEl &&
+    isAudioElementSourceSynced(audioEl, state.track) &&
+    Number.isFinite(audioEl.currentTime)
+  ) {
     state.currentTime = audioEl.currentTime;
   }
   persistResumePosition(true);
@@ -549,6 +602,9 @@ export function handleAudioPauseEvent(): void {
 
 export function handleAudioTimeUpdateEvent(): void {
   if (!state.track) return;
+  if (audioEl && !isAudioElementSourceSynced(audioEl, state.track)) {
+    return;
+  }
   if (audioEl && Number.isFinite(audioEl.currentTime)) {
     state.currentTime = audioEl.currentTime;
   }
@@ -557,6 +613,9 @@ export function handleAudioTimeUpdateEvent(): void {
 
 export function handleAudioSeekedEvent(): void {
   if (!state.track) return;
+  if (audioEl && !isAudioElementSourceSynced(audioEl, state.track)) {
+    return;
+  }
   if (audioEl && Number.isFinite(audioEl.currentTime)) {
     state.currentTime = audioEl.currentTime;
   }

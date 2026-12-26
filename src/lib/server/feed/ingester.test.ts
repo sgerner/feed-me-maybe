@@ -274,6 +274,67 @@ describe('feed ingester identity and duplicate handling', () => {
     ]);
   });
 
+  it('keeps distinct title-only entries that resolve to the same feed URL', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+    const feedId = 'feed-title-only-shared-url';
+    const feedUrl = 'https://example.com/journal';
+    db.prepare(
+      'INSERT INTO feeds (id, url, created_at, updated_at) VALUES (?, ?, ?, ?)',
+    ).run(feedId, feedUrl, now, now);
+
+    // h-feed entries without u-url, u-uid, or element id fall back to the page URL.
+    vi.mocked(fetchFeed).mockResolvedValue({
+      success: true,
+      items: [
+        { url: feedUrl, title: 'First title-only entry', categories: [] },
+        { url: feedUrl, title: 'Second title-only entry', categories: [] },
+      ],
+    });
+
+    const firstPoll = await ingestFeed({ feedId });
+    expect(firstPoll.success).toBe(true);
+    expect(firstPoll.articlesFound).toBe(2);
+    expect(firstPoll.articlesNew).toBe(2);
+
+    const rows = db
+      .prepare(
+        'SELECT id, guid, url, title FROM articles WHERE feed_id = ? ORDER BY title',
+      )
+      .all(feedId) as Array<{
+      id: string;
+      guid: string;
+      url: string;
+      title: string;
+    }>;
+    expect(rows).toMatchObject([
+      {
+        guid: '',
+        url: feedUrl,
+        title: 'First title-only entry',
+      },
+      {
+        guid: '',
+        url: feedUrl,
+        title: 'Second title-only entry',
+      },
+    ]);
+    expect(new Set(rows.map((row) => row.id)).size).toBe(2);
+
+    const secondPoll = await ingestFeed({ feedId });
+    expect(secondPoll.success).toBe(true);
+    expect(secondPoll.articlesNew).toBe(0);
+    expect(
+      db
+        .prepare('SELECT COUNT(*) FROM articles WHERE feed_id = ?')
+        .pluck()
+        .get(feedId),
+    ).toBe(2);
+  });
+
   it('skips image-only AI work and schedules enrichment when article text arrives', async () => {
     const { fetchFeed } = await import('./fetcher');
     const { ingestFeed } = await import('./ingester');

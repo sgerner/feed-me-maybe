@@ -3709,6 +3709,7 @@
     { href: '/inbox', label: 'Unread' },
     { href: '/search', label: 'Search' },
     { href: '/saved', label: 'Saved' },
+    { href: '/snoozed', label: 'Snoozed' },
     { href: '/highlights', label: 'Highlights' },
     { href: '/history', label: 'History' },
     { href: '/digest', label: 'Briefing' },
@@ -4492,6 +4493,23 @@
       stroke-linejoin="round"
     >
       <path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z" />
+    </svg>
+  {:else if href === '/snoozed'}
+    <svg
+      xmlns="http://www.w3.org/2000/svg"
+      width="18"
+      height="18"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="2"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    >
+      <circle cx="12" cy="13" r="8" />
+      <path d="M12 9v4l2 2" />
+      <path d="M5 3 2 6" />
+      <path d="m22 6-3-3" />
     </svg>
   {:else if href === '/highlights'}
     <svg

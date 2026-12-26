@@ -20,6 +20,13 @@ const SKIP_HIGHLIGHT_TAGS = new Set([
 ]);
 
 export const READER_HIGHLIGHT_ATTR = 'data-reader-highlight';
+export const READER_HIGHLIGHT_ACTIVE_ATTR = 'data-reader-highlight-active';
+
+export type DomSearchHighlightResult = {
+  cleanup: () => void;
+  matches: HTMLElement[];
+  count: number;
+};
 
 export function extractQueryFromStreamOrigin(
   origin: string | null | undefined,
@@ -175,19 +182,37 @@ export function clearDomSearchHighlights(
   }
 }
 
-export function applyDomSearchHighlights(
+export function setActiveDomSearchHighlight(
+  matches: readonly HTMLElement[],
+  activeIndex: number,
+): HTMLElement | null {
+  let activeMatch: HTMLElement | null = null;
+  for (let idx = 0; idx < matches.length; idx += 1) {
+    const match = matches[idx];
+    if (idx === activeIndex) {
+      match.setAttribute(READER_HIGHLIGHT_ACTIVE_ATTR, 'true');
+      activeMatch = match;
+    } else {
+      match.removeAttribute(READER_HIGHLIGHT_ACTIVE_ATTR);
+    }
+  }
+  return activeMatch;
+}
+
+export function applyDomSearchHighlightsWithMatches(
   root: ParentNode | null | undefined,
   terms: readonly string[],
-): () => void {
-  if (!root) return () => {};
+): DomSearchHighlightResult {
+  if (!root) return { cleanup: () => {}, matches: [], count: 0 };
   clearDomSearchHighlights(root);
 
   const regex = buildPhraseRegex(terms);
-  if (!regex) return () => {};
+  if (!regex) return { cleanup: () => {}, matches: [], count: 0 };
 
   const doc = resolveOwnerDocument(root);
-  if (!doc) return () => {};
+  if (!doc) return { cleanup: () => {}, matches: [], count: 0 };
 
+  const matches: HTMLElement[] = [];
   const textNodes = collectEligibleTextNodes(root);
   for (const textNode of textNodes) {
     const rawText = textNode.nodeValue ?? '';
@@ -237,6 +262,7 @@ export function applyDomSearchHighlights(
         doc.createTextNode(rawText.slice(range.start, range.end)),
       );
       fragment.appendChild(mark);
+      matches.push(mark);
       cursor = range.end;
     }
     if (cursor < rawText.length) {
@@ -245,7 +271,18 @@ export function applyDomSearchHighlights(
     parent.replaceChild(fragment, textNode);
   }
 
-  return () => {
-    clearDomSearchHighlights(root);
+  return {
+    cleanup: () => {
+      clearDomSearchHighlights(root);
+    },
+    matches,
+    count: matches.length,
   };
+}
+
+export function applyDomSearchHighlights(
+  root: ParentNode | null | undefined,
+  terms: readonly string[],
+): () => void {
+  return applyDomSearchHighlightsWithMatches(root, terms).cleanup;
 }

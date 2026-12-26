@@ -75,6 +75,7 @@ export type SearchArticle = {
   fetchedAt: number;
   read: number;
   saved: number;
+  snoozedUntil?: number | null;
   hidden: number;
   hideOnOpen: boolean;
   hideReason: ArticleHideReason | null;
@@ -537,7 +538,7 @@ function limitValue(limit: number | undefined): number {
 
 const BASE_ARTICLE_COLUMNS = `
   a.id, a.feed_id, a.url, a.external_url, a.comments_url, a.title, a.author, a.summary, a.image_url,
-  a.categories, a.published_at, a.fetched_at, a.read, a.saved,
+  a.categories, a.published_at, a.fetched_at, a.read, a.saved, a.snoozed_until,
   a.hidden, a.thumbs_up, a.boosted, a.thumbs_down, a.rejected,
   a.read_at, a.saved_at, a.hidden_at, a.rejected_at, a.state_version,
   a.heuristic_score, a.combined_score,
@@ -616,6 +617,7 @@ function toSearchArticle(
     fetchedAt: Number(row.fetched_at),
     read: Number(row.read),
     saved: Number(row.saved),
+    snoozedUntil: (row.snoozed_until as number | null) ?? null,
     hidden: Number(row.hidden),
     hideOnOpen,
     hideReason,
