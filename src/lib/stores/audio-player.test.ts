@@ -598,6 +598,29 @@ describe('audio-player store', () => {
     expect(getAudioPlayerState().isPlaying).toBe(true);
   });
 
+  it('starts playback at an explicit startSeconds target without overwriting it with saved resume on loadedmetadata', async () => {
+    writeEnclosureResumePosition('ep-1', 120, 1800, storage);
+
+    await loadAndPlayAudio(EPISODE_1, { startSeconds: 754 });
+    expect(getAudioPlayerState().track?.articleId).toBe('ep-1');
+    expect(getAudioPlayerState().isPlaying).toBe(true);
+    expect(getAudioPlayerState().currentTime).toBe(754);
+
+    // Even if audio element resets currentTime to 0 before metadata arrives,
+    // loadedmetadata applies the requested startSeconds instead of saved resume (120).
+    mockAudio.setCurrentTime(0);
+    handleAudioLoadedMetadata();
+    expect(getAudioPlayerState().metadataReady).toBe(true);
+    expect(mockAudio.getCurrentTime()).toBe(754);
+    expect(getAudioPlayerState().currentTime).toBe(754);
+    expect(readEnclosureResumePosition('ep-1', storage)).toBe(754);
+
+    // Calling loadAndPlayAudio on the already-active track with a new startSeconds seeks directly.
+    await loadAndPlayAudio(EPISODE_1, { startSeconds: 900 });
+    expect(mockAudio.getCurrentTime()).toBe(900);
+    expect(getAudioPlayerState().currentTime).toBe(900);
+  });
+
   it('operates safely when Media Session is unavailable (SSR / unsupported browser)', async () => {
     configureAudioPlayerForTests({
       storage,

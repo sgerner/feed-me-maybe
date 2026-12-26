@@ -2568,6 +2568,14 @@ const migrations: Migration[] = [
       ensureColumn(db, 'articles', 'snoozed_until', 'INTEGER');
     },
   },
+  {
+    version: 252,
+    name: 'article_enclosure_chapters',
+    apply: (db) => {
+      ensureColumn(db, 'articles', 'enclosure_chapters_url', 'TEXT');
+      ensureColumn(db, 'articles', 'enclosure_chapters_type', 'TEXT');
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {

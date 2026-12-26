@@ -58,6 +58,7 @@ import {
   truncateSummary,
 } from '#lib/server/normalization.ts';
 import { estimateReadingTimeMinutes } from '#lib/server/reading-time.ts';
+import { isSupportedChaptersMimeType } from '#lib/utils/podcast-chapters.ts';
 import { refreshCombinedScore } from '#lib/server/scoring.ts';
 import { withScoreHistorySuppressed } from '#lib/server/score-history.ts';
 import * as webhooksMod from '#lib/server/webhooks.ts';
@@ -1594,6 +1595,12 @@ export function commitFetchedFeedResult(options: {
   const supportsEnclosureDurationSeconds = hasArticleColumn(
     'enclosure_duration_seconds',
   );
+  const supportsEnclosureChaptersUrl = hasArticleColumn(
+    'enclosure_chapters_url',
+  );
+  const supportsEnclosureChaptersType = hasArticleColumn(
+    'enclosure_chapters_type',
+  );
   const supportsContentUpdatedAt = hasArticleColumn('content_updated_at');
   const supportsRevisionCount = hasArticleColumn('revision_count');
   const supportsArticleRevisions =
@@ -1744,6 +1751,8 @@ export function commitFetchedFeedResult(options: {
         enclosure_kind: string | null;
         enclosure_length: number | null;
         enclosure_duration_seconds: number | null;
+        enclosure_chapters_url: string | null;
+        enclosure_chapters_type: string | null;
         revision_count: number;
       };
 
@@ -1774,6 +1783,8 @@ export function commitFetchedFeedResult(options: {
                  ${supportsEnclosureKind ? 'enclosure_kind' : 'NULL AS enclosure_kind'},
                  ${supportsEnclosureLength ? 'enclosure_length' : 'NULL AS enclosure_length'},
                  ${supportsEnclosureDurationSeconds ? 'enclosure_duration_seconds' : 'NULL AS enclosure_duration_seconds'},
+                 ${supportsEnclosureChaptersUrl ? 'enclosure_chapters_url' : 'NULL AS enclosure_chapters_url'},
+                 ${supportsEnclosureChaptersType ? 'enclosure_chapters_type' : 'NULL AS enclosure_chapters_type'},
                  ${supportsRevisionCount ? 'COALESCE(revision_count, 0)' : '0'} AS revision_count
           FROM articles WHERE feed_id = ?
         `,
@@ -2790,6 +2801,20 @@ export function commitFetchedFeedResult(options: {
         const normalizedEnclosureDurationSeconds = normalizedEnclosureUrl
           ? parseEnclosureDuration(item.enclosureDurationSeconds)
           : null;
+        const rawNormalizedChaptersUrl = safeEnclosureHttpUrl(
+          item.enclosureChaptersUrl,
+        );
+        const rawNormalizedChaptersType = rawNormalizedChaptersUrl
+          ? normalizeEnclosureType(item.enclosureChaptersType)
+          : null;
+        const normalizedEnclosureChaptersUrl =
+          rawNormalizedChaptersUrl &&
+          isSupportedChaptersMimeType(rawNormalizedChaptersType)
+            ? rawNormalizedChaptersUrl
+            : null;
+        const normalizedEnclosureChaptersType = normalizedEnclosureChaptersUrl
+          ? rawNormalizedChaptersType
+          : null;
         if (normalizedEnclosureUrl) {
           const shouldUpdateEnclosureUrl =
             supportsEnclosureUrl &&
@@ -2850,6 +2875,33 @@ export function commitFetchedFeedResult(options: {
             params.push(normalizedEnclosureDurationSeconds);
             existing.enclosure_duration_seconds =
               normalizedEnclosureDurationSeconds;
+            needsUpdate = true;
+          }
+          if (
+            supportsEnclosureChaptersUrl &&
+            enclosureUrlMatches &&
+            normalizedEnclosureChaptersUrl !==
+              (existing.enclosure_chapters_url ?? null) &&
+            (normalizedEnclosureChaptersUrl !== null ||
+              shouldUpdateEnclosureUrl)
+          ) {
+            articleUpdates.push('enclosure_chapters_url = ?');
+            params.push(normalizedEnclosureChaptersUrl);
+            existing.enclosure_chapters_url = normalizedEnclosureChaptersUrl;
+            needsUpdate = true;
+          }
+          if (
+            supportsEnclosureChaptersType &&
+            enclosureUrlMatches &&
+            normalizedEnclosureChaptersType !==
+              (existing.enclosure_chapters_type ?? null) &&
+            (normalizedEnclosureChaptersType !== null ||
+              shouldUpdateEnclosureUrl ||
+              normalizedEnclosureChaptersUrl !== null)
+          ) {
+            articleUpdates.push('enclosure_chapters_type = ?');
+            params.push(normalizedEnclosureChaptersType);
+            existing.enclosure_chapters_type = normalizedEnclosureChaptersType;
             needsUpdate = true;
           }
         }
@@ -3411,6 +3463,8 @@ export function commitFetchedFeedResult(options: {
         ...(supportsEnclosureDurationSeconds
           ? ['enclosure_duration_seconds']
           : []),
+        ...(supportsEnclosureChaptersUrl ? ['enclosure_chapters_url'] : []),
+        ...(supportsEnclosureChaptersType ? ['enclosure_chapters_type'] : []),
         ...(supportsExternalUrl ? ['external_url'] : []),
         ...(supportsCommentsUrl ? ['comments_url'] : []),
         ...(supportsArticleLanguage ? ['language'] : []),
@@ -3502,6 +3556,20 @@ export function commitFetchedFeedResult(options: {
         const normalizedEnclosureDurationSeconds = normalizedEnclosureUrl
           ? parseEnclosureDuration(item.enclosureDurationSeconds)
           : null;
+        const rawNormalizedChaptersUrl = normalizedEnclosureUrl
+          ? safeEnclosureHttpUrl(item.enclosureChaptersUrl)
+          : null;
+        const rawNormalizedChaptersType = rawNormalizedChaptersUrl
+          ? normalizeEnclosureType(item.enclosureChaptersType)
+          : null;
+        const normalizedEnclosureChaptersUrl =
+          rawNormalizedChaptersUrl &&
+          isSupportedChaptersMimeType(rawNormalizedChaptersType)
+            ? rawNormalizedChaptersUrl
+            : null;
+        const normalizedEnclosureChaptersType = normalizedEnclosureChaptersUrl
+          ? rawNormalizedChaptersType
+          : null;
         const normalizedExternalUrl = item.externalUrl
           ? normalizeArticleUrl(item.externalUrl)
           : '';
@@ -3528,6 +3596,12 @@ export function commitFetchedFeedResult(options: {
           ...(supportsEnclosureLength ? [normalizedEnclosureLength] : []),
           ...(supportsEnclosureDurationSeconds
             ? [normalizedEnclosureDurationSeconds]
+            : []),
+          ...(supportsEnclosureChaptersUrl
+            ? [normalizedEnclosureChaptersUrl]
+            : []),
+          ...(supportsEnclosureChaptersType
+            ? [normalizedEnclosureChaptersType]
             : []),
           ...(supportsExternalUrl ? [normalizedExternalUrl] : []),
           ...(supportsCommentsUrl ? [normalizedCommentsUrl] : []),
@@ -3593,6 +3667,8 @@ export function commitFetchedFeedResult(options: {
           enclosure_kind: normalizedEnclosureKind,
           enclosure_length: normalizedEnclosureLength,
           enclosure_duration_seconds: normalizedEnclosureDurationSeconds,
+          enclosure_chapters_url: normalizedEnclosureChaptersUrl,
+          enclosure_chapters_type: normalizedEnclosureChaptersType,
           revision_count: 0,
         };
         existingById.set(articleId, inserted);
