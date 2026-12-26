@@ -602,4 +602,82 @@ describe('Drizzle schema parity with runtime migrations', () => {
       runtimeHandle.cleanup();
     }
   });
+
+  it('adds daily review columns, backfills next_review_at, creates partial due index in migration 252, and stays idempotent', async () => {
+    const runtimeHandle = createTestDb('feed-me-maybe-mig-252-');
+    try {
+      const db = runtimeHandle.db;
+      const now = Date.now();
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+         VALUES ('f-252', 'https://example.com/252.xml', 'Mig 252 Feed', 1, ?, ?)`,
+      ).run(now, now);
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, fetched_at, created_at, updated_at)
+         VALUES ('a-252', 'f-252', 'https://example.com/252', 'Mig 252 Article', ?, ?, ?)`,
+      ).run(now, now, now);
+
+      // Simulate pre-252 highlight (next_review_at NULL, review_muted 0) and an already-muted row
+      db.prepare(
+        `INSERT INTO article_highlights (
+           id, article_id, quote_text, created_at, updated_at, next_review_at, review_muted
+         ) VALUES ('hl-pre', 'a-252', 'Pre-existing quote', ?, ?, NULL, 0)`,
+      ).run(now - 5000, now - 5000);
+      db.prepare(
+        `INSERT INTO article_highlights (
+           id, article_id, quote_text, created_at, updated_at, next_review_at, review_muted
+         ) VALUES ('hl-muted', 'a-252', 'Muted quote', ?, ?, NULL, 1)`,
+      ).run(now - 4000, now - 4000);
+
+      db.prepare('DELETE FROM schema_migrations WHERE version = 252').run();
+      const { initializeDatabase } = await import('./migrate');
+      initializeDatabase();
+      initializeDatabase();
+
+      const rows = db
+        .prepare(
+          `SELECT id, review_count, review_interval_days, last_reviewed_at, next_review_at, review_muted
+           FROM article_highlights
+           ORDER BY id`,
+        )
+        .all() as Array<{
+        id: string;
+        review_count: number;
+        review_interval_days: number;
+        last_reviewed_at: number | null;
+        next_review_at: number | null;
+        review_muted: number;
+      }>;
+
+      expect(rows).toEqual([
+        {
+          id: 'hl-muted',
+          review_count: 0,
+          review_interval_days: 1,
+          last_reviewed_at: null,
+          next_review_at: null,
+          review_muted: 1,
+        },
+        {
+          id: 'hl-pre',
+          review_count: 0,
+          review_interval_days: 1,
+          last_reviewed_at: null,
+          next_review_at: now - 5000,
+          review_muted: 0,
+        },
+      ]);
+
+      const indexSql = db
+        .prepare(
+          "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_article_highlights_due_review'",
+        )
+        .pluck()
+        .get() as string | undefined;
+      expect(indexSql).toBeDefined();
+      expect(indexSql).toMatch(/WHERE\s+review_muted\s*=\s*0/i);
+    } finally {
+      runtimeHandle.cleanup();
+    }
+  });
 });

@@ -322,6 +322,13 @@ export const articleHighlights = sqliteTable(
     bodyOrigin: text('body_origin').notNull().default(''),
     createdAt: integer('created_at', { mode: 'timestamp' }).notNull(),
     updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull(),
+    reviewCount: integer('review_count').notNull().default(0),
+    reviewIntervalDays: integer('review_interval_days').notNull().default(1),
+    lastReviewedAt: integer('last_reviewed_at', { mode: 'timestamp' }),
+    nextReviewAt: integer('next_review_at', { mode: 'timestamp' }),
+    reviewMuted: integer('review_muted', { mode: 'boolean' })
+      .notNull()
+      .default(false),
   },
   (table) => [
     index('idx_article_highlights_article_created').on(
@@ -332,6 +339,9 @@ export const articleHighlights = sqliteTable(
       sql`${table.createdAt} DESC`,
       sql`${table.id} DESC`,
     ),
+    index('idx_article_highlights_due_review')
+      .on(table.nextReviewAt, table.createdAt, table.id)
+      .where(sql`${table.reviewMuted} = 0`),
   ],
 );
 

@@ -7,9 +7,15 @@ import {
   type TestDbHandle,
 } from '#lib/server/db/test-db.ts';
 import {
+  computeNextReviewSchedule,
+  createArticleHighlight,
   HighlightError,
   listAllHighlights,
+  listDueHighlights,
   listHighlightFilterOptions,
+  MAX_REVIEW_INTERVAL_DAYS,
+  REVIEW_DAY_MS,
+  reviewHighlight,
 } from '#lib/server/highlights.ts';
 
 function insertHighlightRow(
@@ -232,5 +238,191 @@ describe('listAllHighlights and listHighlightFilterOptions', () => {
       { tag: 'SQLite', normalizedTag: 'sqlite', count: 2 },
       { tag: 'Design', normalizedTag: 'design', count: 1 },
     ]);
+  });
+});
+
+describe('spaced daily review scheduler', () => {
+  let handle: TestDbHandle;
+  let feedA: string;
+  let articleA: string;
+
+  beforeAll(() => {
+    handle = createTestDb('feed-highlights-review-');
+  });
+
+  afterAll(() => {
+    handle.cleanup();
+  });
+
+  beforeEach(() => {
+    handle.reset();
+    feedA = insertTestFeed(handle.db, {
+      id: 'feed-a',
+      title: 'Systems Weekly',
+      url: 'https://systems.example/rss',
+    });
+    articleA = insertTestArticle(handle.db, {
+      id: 'art-a',
+      feedId: feedA,
+      title: 'Memory Systems',
+      url: 'https://systems.example/memory',
+    });
+  });
+
+  it('schedules newly created highlights for one day after creation', () => {
+    const created = createArticleHighlight(
+      articleA,
+      { quoteText: 'Spaced repetition compounds retention.' },
+      handle.db,
+    );
+
+    expect(created.reviewCount).toBe(0);
+    expect(created.reviewIntervalDays).toBe(1);
+    expect(created.lastReviewedAt).toBeNull();
+    expect(created.reviewMuted).toBe(false);
+    expect(created.nextReviewAt).toBe(created.createdAt + REVIEW_DAY_MS);
+
+    // Not due immediately
+    expect(
+      listDueHighlights({ now: created.createdAt }, handle.db).dueTotal,
+    ).toBe(0);
+    // Due after 1 day
+    const due = listDueHighlights(
+      { now: created.createdAt + REVIEW_DAY_MS },
+      handle.db,
+    );
+    expect(due.dueTotal).toBe(1);
+    expect(due.highlights.map((h) => h.id)).toEqual([created.id]);
+  });
+
+  it('doubles review interval on keep up to 180-day cap and resets to 1 day on sooner', () => {
+    const created = createArticleHighlight(
+      articleA,
+      { quoteText: 'Exponential backoff quote' },
+      handle.db,
+    );
+
+    const expectedIntervals = [2, 4, 8, 16, 32, 64, 128, 180, 180];
+    let now = created.createdAt + REVIEW_DAY_MS;
+
+    for (let i = 0; i < expectedIntervals.length; i++) {
+      const updated = reviewHighlight(created.id, 'keep', handle.db, now);
+      const expectedDays = expectedIntervals[i]!;
+      expect(updated.reviewCount).toBe(i + 1);
+      expect(updated.reviewIntervalDays).toBe(expectedDays);
+      expect(updated.lastReviewedAt).toBe(now);
+      expect(updated.nextReviewAt).toBe(now + expectedDays * REVIEW_DAY_MS);
+      expect(updated.reviewMuted).toBe(false);
+      now = updated.nextReviewAt!;
+    }
+
+    // Verify pure helper cap directly
+    expect(
+      computeNextReviewSchedule(
+        { reviewCount: 10, reviewIntervalDays: MAX_REVIEW_INTERVAL_DAYS },
+        'keep',
+        now,
+      ).reviewIntervalDays,
+    ).toBe(180);
+
+    // Sooner resets interval to 1 day and increments review_count
+    const soonerNow = now + 5000;
+    const reset = reviewHighlight(created.id, 'sooner', handle.db, soonerNow);
+    expect(reset.reviewCount).toBe(expectedIntervals.length + 1);
+    expect(reset.reviewIntervalDays).toBe(1);
+    expect(reset.lastReviewedAt).toBe(soonerNow);
+    expect(reset.nextReviewAt).toBe(soonerNow + REVIEW_DAY_MS);
+    expect(reset.reviewMuted).toBe(false);
+  });
+
+  it('excludes muted highlights from due queue while keeping them in listAllHighlights', () => {
+    const created = createArticleHighlight(
+      articleA,
+      { quoteText: 'Low value highlight' },
+      handle.db,
+    );
+    const reviewNow = created.createdAt + REVIEW_DAY_MS;
+    const muted = reviewHighlight(created.id, 'mute', handle.db, reviewNow);
+
+    expect(muted.reviewMuted).toBe(true);
+    expect(muted.lastReviewedAt).toBe(reviewNow);
+    expect(muted.nextReviewAt).toBeNull();
+
+    // Excluded from due queue even far in the future
+    const queue = listDueHighlights(
+      { now: reviewNow + 365 * REVIEW_DAY_MS },
+      handle.db,
+    );
+    expect(queue.dueTotal).toBe(0);
+    expect(queue.highlights).toEqual([]);
+
+    // Still present in All Highlights
+    const all = listAllHighlights({}, handle.db);
+    expect(all.total).toBe(1);
+    expect(all.highlights[0]?.id).toBe(created.id);
+  });
+
+  it('orders due queue by next_review_at ASC, created_at ASC, id ASC and counts dueTotal and reviewedToday', () => {
+    const baseNow = Date.UTC(2026, 5, 10, 12, 0, 0);
+    const insertDue = (
+      id: string,
+      createdAt: number,
+      nextReviewAt: number | null,
+      reviewMuted = 0,
+      lastReviewedAt: number | null = null,
+    ) => {
+      handle.db
+        .prepare(
+          `INSERT INTO article_highlights (
+             id, article_id, quote_text, prefix_text, suffix_text, note,
+             body_origin, created_at, updated_at,
+             review_count, review_interval_days, last_reviewed_at,
+             next_review_at, review_muted
+           ) VALUES (?, ?, ?, '', '', '', 'feed', ?, ?, 0, 1, ?, ?, ?)`,
+        )
+        .run(
+          id,
+          articleA,
+          `Quote ${id}`,
+          createdAt,
+          createdAt,
+          lastReviewedAt,
+          nextReviewAt,
+          reviewMuted,
+        );
+    };
+
+    insertDue('hl-c', 2000, 1000);
+    insertDue('hl-a', 1000, 1000);
+    insertDue('hl-b', 1000, 1000);
+    insertDue('hl-earliest', 5000, 500);
+    insertDue('hl-future', 1000, baseNow + REVIEW_DAY_MS, 0, baseNow - 1000);
+    insertDue('hl-muted', 100, null, 1, baseNow - 500);
+
+    const queue = listDueHighlights({ limit: 3, now: baseNow }, handle.db);
+    expect(queue.dueTotal).toBe(4);
+    expect(queue.reviewedToday).toBe(2);
+    expect(queue.highlights.map((h) => h.id)).toEqual([
+      'hl-earliest',
+      'hl-a',
+      'hl-b',
+    ]);
+
+    const fullQueue = listDueHighlights({ limit: 10, now: baseNow }, handle.db);
+    expect(fullQueue.highlights.map((h) => h.id)).toEqual([
+      'hl-earliest',
+      'hl-a',
+      'hl-b',
+      'hl-c',
+    ]);
+  });
+
+  it('rejects invalid review actions and unknown highlight IDs', () => {
+    expect(() => reviewHighlight('missing-id', 'keep', handle.db)).toThrow(
+      HighlightError,
+    );
+    expect(() => reviewHighlight('missing-id', 'invalid', handle.db)).toThrow(
+      HighlightError,
+    );
   });
 });
