@@ -11346,11 +11346,15 @@ function failOrRetryJob(
           serializePromptSnapshotModelScope(
             getActiveAiModelScopeForJob(db, job.payload),
           );
+      const shouldActivateProviderCooldown =
+        providerRejection &&
+        ([400, 401, 402, 403, 404, 429].includes(providerRejection.status) ||
+          (job.type === AI_PROCESS_JOB_TYPE &&
+            providerRejection.activateCooldown));
       if (
         !shouldSkipStaleModelCooldown &&
         isAiCooldownJobType(job.type) &&
-        providerRejection &&
-        [400, 401, 402, 403, 404, 429].includes(providerRejection.status)
+        shouldActivateProviderCooldown
       ) {
         const minimumCooldown =
           job.type === AI_PROCESS_JOB_TYPE && providerRejection.status === 402

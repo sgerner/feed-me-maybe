@@ -4972,4 +4972,83 @@ describe('AI configuration API', () => {
     expect(unchangedSaveRes.status).toBe(200);
     expect(getProviderCooldown(AI_DIGEST_COOLDOWN_TYPE, db, now)).toBe(0);
   });
+
+  it('persists catalog provider metadata on save, reuses it during outages for GET and retryFailed, returns 503 from retryFailed without fallback, and clears snapshot on clear', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { getProvider } = await import('#lib/server/ai/models-dev.ts');
+    const { AI_PROVIDER_CATALOG_SNAPSHOT_SETTING } =
+      await import('#lib/server/ai/runtime.ts');
+    const { GET, POST } = await import('./+server');
+    const db = getDb();
+
+    // 1. Save catalog provider while models.dev is reachable -> persists snapshot
+    const saveRes = await post({
+      providerId: 'test-provider',
+      modelId: 'test-model',
+      config: { TEST_API_KEY: 'sk-catalog-outage-test' },
+    });
+    expect(saveRes.status).toBe(200);
+
+    const savedSnapshotRow = db
+      .prepare('SELECT value FROM app_settings WHERE key = ?')
+      .get(AI_PROVIDER_CATALOG_SNAPSHOT_SETTING) as
+      { value: string } | undefined;
+    expect(savedSnapshotRow).toBeDefined();
+    expect(JSON.parse(savedSnapshotRow!.value)).toMatchObject({
+      provider_id: 'test-provider',
+      baseUrl: 'https://api.test-provider.example/v1',
+      requiredEnvVars: ['TEST_API_KEY'],
+    });
+
+    // 2. During models.dev outage with persisted snapshot: GET reports model_available=true and retryFailed succeeds
+    vi.mocked(getProvider).mockRejectedValue(
+      new Error('Failed to fetch models.dev: Service Unavailable'),
+    );
+
+    const outageGetRes = await GET({
+      locals: { sessionId: 'sess-1' },
+    } as never);
+    expect(outageGetRes.status).toBe(200);
+    const outageGetBody = (await outageGetRes.json()) as {
+      aiConfigured: boolean;
+      configs: Array<{ model_available: boolean }>;
+    };
+    expect(outageGetBody.aiConfigured).toBe(true);
+    expect(outageGetBody.configs[0]?.model_available).toBe(true);
+
+    const retryWithFallbackRes = await post({ retryFailed: true });
+    expect(retryWithFallbackRes.status).toBe(200);
+
+    // 3. Without persisted snapshot during outage: retryFailed returns HTTP 503 with retryable: true
+    db.prepare('DELETE FROM app_settings WHERE key = ?').run(
+      AI_PROVIDER_CATALOG_SNAPSHOT_SETTING,
+    );
+    const retryWithoutFallbackRes = await post({ retryFailed: true });
+    expect(retryWithoutFallbackRes.status).toBe(503);
+    expect(await retryWithoutFallbackRes.json()).toMatchObject({
+      retryable: true,
+    });
+
+    // 4. Clearing config removes any persisted snapshot
+    db.prepare(
+      `INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)`,
+    ).run(
+      AI_PROVIDER_CATALOG_SNAPSHOT_SETTING,
+      savedSnapshotRow!.value,
+      Date.now(),
+    );
+    const clearRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      request: new Request('http://localhost/api/ai/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ clear: true }),
+      }),
+    } as never);
+    expect(clearRes.status).toBe(200);
+    const afterClearSnapshot = db
+      .prepare('SELECT value FROM app_settings WHERE key = ?')
+      .get(AI_PROVIDER_CATALOG_SNAPSHOT_SETTING);
+    expect(afterClearSnapshot).toBeUndefined();
+  });
 });
