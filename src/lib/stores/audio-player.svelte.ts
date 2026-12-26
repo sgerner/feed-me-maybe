@@ -528,6 +528,10 @@ export function seekAudioTo(seconds: number): void {
     audioEl.currentTime = clamped;
   }
   state.currentTime = clamped;
+  // Before metadata arrives, this target must win over the earlier start/resume position.
+  if (resumeRestoredTrackKey !== getTrackKey(state.track)) {
+    pendingStartTimeSeconds = clamped;
+  }
   persistResumePosition(true);
   updateMediaSessionPositionState();
 }

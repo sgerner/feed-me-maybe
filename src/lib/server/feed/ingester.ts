@@ -2883,7 +2883,8 @@ export function commitFetchedFeedResult(options: {
             normalizedEnclosureChaptersUrl !==
               (existing.enclosure_chapters_url ?? null) &&
             (normalizedEnclosureChaptersUrl !== null ||
-              shouldUpdateEnclosureUrl)
+              shouldUpdateEnclosureUrl ||
+              isPopulatedGuidMatch)
           ) {
             articleUpdates.push('enclosure_chapters_url = ?');
             params.push(normalizedEnclosureChaptersUrl);
@@ -2897,6 +2898,7 @@ export function commitFetchedFeedResult(options: {
               (existing.enclosure_chapters_type ?? null) &&
             (normalizedEnclosureChaptersType !== null ||
               shouldUpdateEnclosureUrl ||
+              isPopulatedGuidMatch ||
               normalizedEnclosureChaptersUrl !== null)
           ) {
             articleUpdates.push('enclosure_chapters_type = ?');

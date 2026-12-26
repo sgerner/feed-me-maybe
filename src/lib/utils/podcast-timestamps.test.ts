@@ -6,6 +6,7 @@ import {
   linkifyAudioTimestamps,
   parseTimestampSeconds,
 } from './podcast-timestamps.ts';
+import { extractReaderSpeechBlocks } from './reader-tts.ts';
 
 describe('podcast-timestamps utilities', () => {
   it('parses valid MM:SS and HH:MM:SS timestamps and rejects invalid ones', () => {
@@ -56,40 +57,75 @@ describe('podcast-timestamps utilities', () => {
     expect(count).toBe(3);
 
     const buttons = Array.from(
-      root.querySelectorAll('button[data-audio-seek-seconds]'),
+      root.querySelectorAll('[data-audio-seek-seconds]'),
     );
     expect(
       buttons.map((b) => ({
         text: b.textContent,
         seconds: b.getAttribute('data-audio-seek-seconds'),
         label: b.getAttribute('aria-label'),
-        type: b.getAttribute('type'),
+        role: b.getAttribute('role'),
+        tabindex: b.getAttribute('tabindex'),
       })),
     ).toEqual([
-      { text: '00:00', seconds: '0', label: 'Jump to 00:00', type: 'button' },
-      { text: '12:34', seconds: '754', label: 'Jump to 12:34', type: 'button' },
+      {
+        text: '00:00',
+        seconds: '0',
+        label: 'Jump to 00:00',
+        role: 'button',
+        tabindex: '0',
+      },
+      {
+        text: '12:34',
+        seconds: '754',
+        label: 'Jump to 12:34',
+        role: 'button',
+        tabindex: '0',
+      },
       {
         text: '1:05:00',
         seconds: '3900',
         label: 'Jump to 1:05:00',
-        type: 'button',
+        role: 'button',
+        tabindex: '0',
       },
     ]);
 
-    expect(root.querySelector('a button')).toBeNull();
-    expect(root.querySelector('code button')).toBeNull();
-    expect(root.querySelector('pre button')).toBeNull();
-    expect(root.querySelector('kbd button')).toBeNull();
-    expect(root.querySelector('samp button')).toBeNull();
+    expect(root.querySelector('a [role="button"]')).toBeNull();
+    expect(root.querySelector('code [role="button"]')).toBeNull();
+    expect(root.querySelector('pre [role="button"]')).toBeNull();
+    expect(root.querySelector('kbd [role="button"]')).toBeNull();
+    expect(root.querySelector('samp [role="button"]')).toBeNull();
 
     // Clearing restores plain text and re-linkifying is idempotent
     clearAudioTimestampLinks(root);
-    expect(
-      root.querySelectorAll('button[data-audio-seek-seconds]').length,
-    ).toBe(0);
+    expect(root.querySelectorAll('[data-audio-seek-seconds]').length).toBe(0);
     expect(root.querySelector('p')?.textContent).toContain(
       'Start at 00:00 and jump to 12:34 or 1:05:00',
     );
     expect(linkifyAudioTimestamps(root, { maxDurationSeconds: 4000 })).toBe(3);
+  });
+
+  it('ignores clock times and Bible references', () => {
+    const texts = (value: string) =>
+      findTimestampMatches(value).map((match) => match.text);
+    expect(
+      texts('Live at 3:30 pm, 10:00-11:00 EST, 9:15 a.m. John 3:16.'),
+    ).toEqual([]);
+    expect(texts('12:34 Ampersands, then 15:00 PTSD stories')).toEqual([
+      '12:34',
+      '15:00',
+    ]);
+  });
+
+  it('keeps timestamp text in read-aloud speech', () => {
+    const { document } = parseHTML(
+      '<div id="root"><p>At 12:34 we start.</p></div>',
+    );
+    const root = document.getElementById('root') as unknown as HTMLElement;
+    expect(linkifyAudioTimestamps(root)).toBe(1);
+    expect(extractReaderSpeechBlocks(root).map((block) => block.text)).toEqual([
+      'At 12:34 we start.',
+    ]);
   });
 });

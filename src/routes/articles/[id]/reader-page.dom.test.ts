@@ -7539,8 +7539,7 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
       content: '<p>Meeting at 12:30 and 01:15:00.</p>',
     });
     expect(
-      textMount.target.querySelectorAll('button[data-audio-seek-seconds]')
-        .length,
+      textMount.target.querySelectorAll('[data-audio-seek-seconds]').length,
     ).toBe(0);
     await textMount.unmountPage();
 
@@ -7565,7 +7564,7 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     try {
       const tsButtons = Array.from(
         audioMount.target.querySelectorAll<HTMLButtonElement>(
-          'button[data-audio-seek-seconds]',
+          '[data-audio-seek-seconds]',
         ),
       );
       expect(
@@ -7589,8 +7588,13 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
       audioStore.handleAudioLoadedMetadata();
       expect(rootMedia.getCurrentTime()).toBe(754);
 
-      // Clicking another timestamp while active seeks directly via seekAudioTo.
-      audioMount.dispatchPrimaryClick(tsButtons[0]!);
+      // Enter on another timestamp while active seeks directly.
+      const enter = new audioMount.window.Event('keydown', {
+        bubbles: true,
+        cancelable: true,
+      });
+      Object.defineProperty(enter, 'key', { value: 'Enter' });
+      tsButtons[0]!.dispatchEvent(enter);
       await audioMount.flushUi();
       expect(rootMedia.getCurrentTime()).toBe(0);
       expect(audioStore.getAudioPlayerState().currentTime).toBe(0);

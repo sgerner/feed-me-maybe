@@ -621,6 +621,14 @@ describe('audio-player store', () => {
     expect(getAudioPlayerState().currentTime).toBe(900);
   });
 
+  it('lets a second seek before loadedmetadata win over the first start target', async () => {
+    await loadAndPlayAudio(EPISODE_1, { startSeconds: 754 });
+    await loadAndPlayAudio(EPISODE_1, { startSeconds: 900 });
+    handleAudioLoadedMetadata();
+    expect(mockAudio.getCurrentTime()).toBe(900);
+    expect(getAudioPlayerState().currentTime).toBe(900);
+  });
+
   it('operates safely when Media Session is unavailable (SSR / unsupported browser)', async () => {
     configureAudioPlayerForTests({
       storage,

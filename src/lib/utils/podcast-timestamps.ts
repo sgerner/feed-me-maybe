@@ -8,6 +8,14 @@ export interface TimestampMatch {
 const TIMESTAMP_PATTERN =
   /(?<![:\dA-Za-z_])(?:(\d{1,2}):)?(\d{1,2}):(\d{2})(?![:\dA-Za-z_])/g;
 
+// Clock times ("3:30 pm", "10:00-11:00 EST") and Bible references ("John 3:16").
+const CLOCK_SUFFIX =
+  /^(?:\s*[-–—]\s*\d{1,2}:\d{2})?\s*(?:[ap]\.m\.|[AaPp][Mm](?![A-Za-z])|(?:[ECMP][SD]?T|GMT|UTC|BST|CET)(?![A-Za-z]))/;
+const BIBLE_BOOK_PREFIX =
+  /\b(?:Genesis|Exodus|Leviticus|Deuteronomy|Psalms?|Proverbs|Isaiah|Jeremiah|Ezekiel|Matthew|Mark|Luke|John|Acts|Romans|Corinthians|Galatians|Ephesians|Philippians|Colossians|Thessalonians|Hebrews|Revelation)\s+$/;
+const MAX_TIMESTAMP_LINKS = 500;
+const SEEK_SELECTOR = '[data-audio-seek-seconds]';
+
 const EXCLUDED_ANCESTOR_TAGS = new Set([
   'A',
   'CODE',
@@ -80,6 +88,14 @@ export function findTimestampMatches(
     const raw = match[0];
     const seconds = parseTimestampSeconds(raw, maxDurationSeconds);
     if (seconds === null) continue;
+    if (
+      CLOCK_SUFFIX.test(text.slice(match.index + raw.length)) ||
+      BIBLE_BOOK_PREFIX.test(
+        text.slice(Math.max(0, match.index - 20), match.index),
+      )
+    ) {
+      continue;
+    }
     matches.push({
       text: raw,
       seconds,
@@ -94,21 +110,16 @@ export function clearAudioTimestampLinks(
   container: ParentNode | null | undefined,
 ): void {
   if (!container) return;
-  const buttons = Array.from(
-    container.querySelectorAll('button[data-audio-seek-seconds]'),
-  );
-  for (const button of buttons) {
-    const parent = button.parentNode;
-    if (!parent) continue;
-    const ownerDoc = button.ownerDocument;
-    if (!ownerDoc) continue;
-    parent.replaceChild(
-      ownerDoc.createTextNode(button.textContent ?? ''),
-      button,
-    );
-    if (typeof parent.normalize === 'function') {
-      parent.normalize();
-    }
+  const parents = new Set<Node>();
+  for (const link of Array.from(container.querySelectorAll(SEEK_SELECTOR))) {
+    const parent = link.parentNode;
+    const ownerDoc = link.ownerDocument;
+    if (!parent || !ownerDoc) continue;
+    parent.replaceChild(ownerDoc.createTextNode(link.textContent ?? ''), link);
+    parents.add(parent);
+  }
+  for (const parent of parents) {
+    parent.normalize?.();
   }
 }
 
@@ -116,7 +127,11 @@ function shouldSkipElement(el: Element): boolean {
   if (EXCLUDED_ANCESTOR_TAGS.has(el.tagName.toUpperCase())) {
     return true;
   }
-  if (el.hasAttribute('data-article-diff-body')) {
+  if (
+    el.hasAttribute('data-article-diff-body') ||
+    el.getAttribute('role') === 'button' ||
+    el.getAttribute('role') === 'link'
+  ) {
     return true;
   }
   return false;
@@ -146,7 +161,11 @@ export function linkifyAudioTimestamps(
 
     if (node.nodeType !== 3) return;
     const text = node.nodeValue ?? '';
-    const matches = findTimestampMatches(text, options.maxDurationSeconds);
+    if (linkedCount >= MAX_TIMESTAMP_LINKS) return;
+    const matches = findTimestampMatches(
+      text,
+      options.maxDurationSeconds,
+    ).slice(0, MAX_TIMESTAMP_LINKS - linkedCount);
     if (matches.length === 0) return;
 
     const parent = node.parentNode;
@@ -160,13 +179,16 @@ export function linkifyAudioTimestamps(
           ownerDoc.createTextNode(text.slice(cursor, item.start)),
         );
       }
-      const button = ownerDoc.createElement('button');
-      button.setAttribute('type', 'button');
-      button.setAttribute('class', 'reader-timestamp-button');
-      button.setAttribute('data-audio-seek-seconds', String(item.seconds));
-      button.setAttribute('aria-label', `Jump to ${item.text}`);
-      button.textContent = item.text;
-      fragment.appendChild(button);
+      // Not a <button>: read-aloud, search marks and highlights skip buttons, which
+      // would drop the timestamp text from all three.
+      const link = ownerDoc.createElement('span');
+      link.setAttribute('role', 'button');
+      link.setAttribute('tabindex', '0');
+      link.setAttribute('class', 'reader-timestamp-button');
+      link.setAttribute('data-audio-seek-seconds', String(item.seconds));
+      link.setAttribute('aria-label', `Jump to ${item.text}`);
+      link.textContent = item.text;
+      fragment.appendChild(link);
       linkedCount += 1;
       cursor = item.end;
     }

@@ -2569,7 +2569,7 @@ const migrations: Migration[] = [
     },
   },
   {
-    version: 252,
+    version: 253,
     name: 'article_enclosure_chapters',
     apply: (db) => {
       ensureColumn(db, 'articles', 'enclosure_chapters_url', 'TEXT');

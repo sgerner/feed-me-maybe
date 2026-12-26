@@ -9146,6 +9146,35 @@ describe('feed ingester identity and duplicate handling', () => {
         enclosure_chapters_type: 'application/json',
       },
     ]);
+
+    // The same episode re-fetched without <podcast:chapters> drops the stored link.
+    commitFetchedFeedResult({
+      feedId: 'feed-chapters-reconcile',
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: 'ch-ep-1',
+            url: 'https://podcast.example/ch-ep-1',
+            title: 'Episode 1',
+            enclosureUrl: 'https://cdn.podcast.example/ch-ep-1.mp3',
+            enclosureType: 'audio/mpeg',
+            enclosureKind: 'audio',
+            categories: [],
+          },
+        ],
+      },
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT enclosure_chapters_url, enclosure_chapters_type FROM articles WHERE feed_id = ? AND guid = ?',
+        )
+        .get('feed-chapters-reconcile', 'ch-ep-1'),
+    ).toEqual({
+      enclosure_chapters_url: null,
+      enclosure_chapters_type: null,
+    });
   });
 
   it('queues article_crawl and defers AI/Jev for auto-saved summary items while protecting saved full and crawled bodies', async () => {

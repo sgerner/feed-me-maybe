@@ -1242,12 +1242,15 @@
       : null,
   );
 
+  // Derived strings so unrelated article updates (save, vote) don't reload or collapse the list.
+  const chaptersArticleId = $derived(article.id);
+  const chaptersSourceUrl = $derived(
+    isAudioEnclosure ? (article.enclosure_chapters_url?.trim() ?? '') : '',
+  );
+
   $effect(() => {
-    const currentArticleId = article.id;
-    const chaptersUrl =
-      isAudioEnclosure && typeof article.enclosure_chapters_url === 'string'
-        ? article.enclosure_chapters_url.trim()
-        : '';
+    const currentArticleId = chaptersArticleId;
+    const chaptersUrl = chaptersSourceUrl;
     if (!currentArticleId || !chaptersUrl) {
       podcastChapters = [];
       chaptersExpanded = false;
@@ -1366,10 +1369,6 @@
   function handleAudioSeekTo(seconds: number) {
     if (!resolvedEnclosure || resolvedEnclosure.kind !== 'audio') return;
     if (!Number.isFinite(seconds) || seconds < 0) return;
-    if (isCurrentAudioActive) {
-      seekAudioTo(seconds);
-      return;
-    }
     void loadAndPlayAudio(
       {
         articleId: article.id,
@@ -6578,7 +6577,7 @@
 
     const onPanelHighlightClick = (event: MouseEvent) => {
       const target = resolveClickTargetElement(event.target);
-      if (!target) return;
+      if (!target || target.closest('[data-audio-seek-seconds]')) return;
       const markEl = target.closest<HTMLElement>('mark[data-highlight-id]');
       if (!markEl || !panel.contains(markEl)) return;
       if (typeof window.getSelection === 'function') {
@@ -6604,7 +6603,7 @@
     const onPanelHighlightKeydown = (event: KeyboardEvent) => {
       if (event.key !== 'Enter' && event.key !== ' ') return;
       const target = resolveClickTargetElement(event.target);
-      if (!target) return;
+      if (!target || target.closest('[data-audio-seek-seconds]')) return;
       const markEl = target.closest<HTMLElement>('mark[data-highlight-id]');
       if (!markEl || !panel.contains(markEl)) return;
       const highlightId = markEl.getAttribute('data-highlight-id');
@@ -6617,23 +6616,21 @@
       openExistingHighlightPopover(highlight, markEl);
     };
 
-    const onPanelTimestampClick = (event: MouseEvent) => {
-      const target = resolveClickTargetElement(event.target);
-      if (!target) return;
-      const button = target.closest<HTMLButtonElement>(
-        'button[data-audio-seek-seconds]',
+    const onPanelTimestampActivate = (event: MouseEvent | KeyboardEvent) => {
+      if ('key' in event && event.key !== 'Enter' && event.key !== ' ') return;
+      const link = resolveClickTargetElement(event.target)?.closest(
+        '[data-audio-seek-seconds]',
       );
-      if (!button || !panel.contains(button)) return;
-      const seconds = Number(button.getAttribute('data-audio-seek-seconds'));
-      if (!Number.isFinite(seconds) || seconds < 0) return;
+      if (!link || !panel.contains(link)) return;
       event.preventDefault();
-      handleAudioSeekTo(seconds);
+      handleAudioSeekTo(Number(link.getAttribute('data-audio-seek-seconds')));
     };
 
     panel.addEventListener('pointerdown', onPanelPointerDown);
     panel.addEventListener('mousedown', onPanelPointerDown);
     panel.addEventListener('click', onPanelHighlightClick);
-    panel.addEventListener('click', onPanelTimestampClick);
+    panel.addEventListener('click', onPanelTimestampActivate);
+    panel.addEventListener('keydown', onPanelTimestampActivate);
     panel.addEventListener('keydown', onPanelHighlightKeydown);
     document.addEventListener('pointerup', onDocumentPointerUp);
     document.addEventListener('mouseup', onDocumentPointerUp);
@@ -6645,7 +6642,8 @@
       panel.removeEventListener('pointerdown', onPanelPointerDown);
       panel.removeEventListener('mousedown', onPanelPointerDown);
       panel.removeEventListener('click', onPanelHighlightClick);
-      panel.removeEventListener('click', onPanelTimestampClick);
+      panel.removeEventListener('click', onPanelTimestampActivate);
+      panel.removeEventListener('keydown', onPanelTimestampActivate);
       panel.removeEventListener('keydown', onPanelHighlightKeydown);
       document.removeEventListener('pointerup', onDocumentPointerUp);
       document.removeEventListener('mouseup', onDocumentPointerUp);
@@ -10443,7 +10441,7 @@
                   type="button"
                   aria-expanded={chaptersExpanded}
                   aria-controls="reader-enclosure-chapters-list"
-                  class="flex w-full items-center justify-between gap-2 rounded-none px-1 py-1 text-left text-xs font-medium transition-colors hover:bg-[var(--fmm-surface-hover)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary-400"
+                  class="flex w-full items-center justify-between gap-2 rounded-none px-1 py-1 text-left text-xs font-medium transition-colors hover:bg-[var(--fmm-surface-hover)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--fmm-focus-ring)]"
                   style="color: var(--fmm-ink);"
                   onclick={() => {
                     chaptersExpanded = !chaptersExpanded;
@@ -10496,7 +10494,7 @@
                       <li class="flex items-center gap-1.5">
                         <button
                           type="button"
-                          class="reader-chapter-row flex min-w-0 flex-1 items-center gap-2.5 rounded-none border px-2.5 py-1.5 text-left text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary-400"
+                          class="reader-chapter-row flex min-w-0 flex-1 items-center gap-2.5 rounded-none border px-2.5 py-1.5 text-left text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--fmm-focus-ring)]"
                           class:is-active={isActiveChapter}
                           aria-current={isActiveChapter ? 'true' : undefined}
                           aria-label="Jump to {chapter.title} ({formatAudioTime(
@@ -10507,7 +10505,7 @@
                           <span
                             class="shrink-0 font-mono text-[11px] tabular-nums"
                             style="color: {isActiveChapter
-                              ? 'var(--color-primary-300)'
+                              ? 'var(--fmm-accent-fg)'
                               : 'var(--fmm-ink-muted)'};"
                           >
                             {formatAudioTime(chapter.startTime)}
@@ -10515,10 +10513,10 @@
                           <span class="min-w-0 flex-1 truncate">
                             {chapter.title}
                           </span>
-                          {#if isActiveChapter}
+                          {#if isActiveChapter && isCurrentAudioPlaying}
                             <span
                               class="shrink-0 text-[10px] font-semibold uppercase tracking-wide"
-                              style="color: var(--color-primary-300);"
+                              style="color: var(--fmm-accent-fg);"
                             >
                               Playing
                             </span>
@@ -10530,7 +10528,7 @@
                             target="_blank"
                             rel="noopener noreferrer"
                             aria-label="Open chapter link for {chapter.title}"
-                            class="inline-flex min-h-7 min-w-7 shrink-0 items-center justify-center rounded-none border transition-colors hover:bg-[var(--fmm-surface-hover)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary-400"
+                            class="inline-flex min-h-7 min-w-7 shrink-0 items-center justify-center rounded-none border transition-colors hover:bg-[var(--fmm-surface-hover)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--fmm-focus-ring)]"
                             style="border-color: var(--fmm-rule); color: var(--fmm-ink-muted);"
                           >
                             <svg
@@ -13191,36 +13189,23 @@
   }
 
   :global(.reader-timestamp-button) {
-    display: inline;
     padding: 0.05em 0.3em;
-    margin: 0;
-    border: 1px solid
-      color-mix(in oklch, var(--color-primary-400) 35%, transparent);
-    border-radius: 0.25rem;
-    background: color-mix(in oklch, var(--color-primary-500) 12%, transparent);
-    color: var(--color-primary-300);
+    border: 1px solid var(--fmm-accent-border);
+    background: var(--fmm-surface-active);
+    color: var(--fmm-accent-fg);
     font-family:
       ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     font-size: 0.9em;
     font-variant-numeric: tabular-nums;
-    line-height: inherit;
     cursor: pointer;
-    transition:
-      background-color 120ms ease,
-      border-color 120ms ease;
   }
 
   :global(.reader-timestamp-button:hover) {
-    background: color-mix(in oklch, var(--color-primary-500) 24%, transparent);
-    border-color: color-mix(
-      in oklch,
-      var(--color-primary-400) 60%,
-      transparent
-    );
+    border-color: var(--fmm-accent);
   }
 
   :global(.reader-timestamp-button:focus-visible) {
-    outline: 2px solid var(--color-primary-400);
+    outline: 2px solid var(--fmm-focus-ring);
     outline-offset: 1px;
   }
 
@@ -13235,13 +13220,8 @@
   }
 
   .reader-chapter-row.is-active {
-    border-color: color-mix(
-      in oklch,
-      var(--color-primary-400) 50%,
-      transparent
-    );
-    background: color-mix(in oklch, var(--color-primary-500) 16%, transparent);
-    color: var(--fmm-ink);
+    border-color: var(--fmm-accent-border);
+    background: var(--fmm-surface-active);
   }
 
   :global(#main-content:has(.reader-action-bar-tts)) {
