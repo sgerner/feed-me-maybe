@@ -2395,6 +2395,15 @@ main::-webkit-scrollbar-thumb,
 }
 
 /* ── Scoped Reader Surface Themes (dark, light, sepia, high-contrast) ── */
+.reader-article:is(
+    [data-reader-surface-theme='dark'],
+    [data-reader-surface-theme='high-contrast']
+  )
+  :is(.btn.preset-tonal, .btn.preset-outlined-surface-300-700) {
+  background-color: var(--fmm-surface);
+  border-color: var(--fmm-rule-strong);
+  color: var(--fmm-ink);
+}
 .reader-article.glass-card[data-reader-surface-theme='dark'],
 .prose-glass[data-reader-surface-theme='dark'] {
   color-scheme: dark;
