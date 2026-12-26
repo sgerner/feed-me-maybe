@@ -48,6 +48,17 @@
     resolveReaderEnclosure,
   } from '#lib/utils/enclosure.ts';
   import {
+    findActiveChapterIndex,
+    getCachedPodcastChapters,
+    parsePodcastChaptersJson,
+    setCachedPodcastChapters,
+    type PodcastChapter,
+  } from '#lib/utils/podcast-chapters.ts';
+  import {
+    clearAudioTimestampLinks,
+    linkifyAudioTimestamps,
+  } from '#lib/utils/podcast-timestamps.ts';
+  import {
     clearEnclosureResumePosition,
     ENCLOSURE_PLAYBACK_RATES,
     ENCLOSURE_RESUME_SAVE_INTERVAL_MS,
@@ -378,6 +389,8 @@
     enclosure_kind?: string | null;
     enclosure_length?: number | null;
     enclosure_duration_seconds?: number | null;
+    enclosure_chapters_url?: string | null;
+    enclosure_chapters_type?: string | null;
     language?: string | null;
     feed_title?: string | null;
     feed_url?: string | null;
@@ -1320,6 +1333,82 @@
   const audioPlaybackErrorMessage = $derived(
     isCurrentAudioActive ? rootAudioState.error : null,
   );
+  let podcastChapters = $state<PodcastChapter[]>([]);
+  let chaptersExpanded = $state(false);
+  const activeChapterIndex = $derived(
+    isAudioEnclosure && podcastChapters.length > 0
+      ? findActiveChapterIndex(podcastChapters, displayedAudioTime)
+      : -1,
+  );
+  const activeChapter = $derived(
+    activeChapterIndex >= 0
+      ? (podcastChapters[activeChapterIndex] ?? null)
+      : null,
+  );
+
+  // Derived strings so unrelated article updates (save, vote) don't reload or collapse the list.
+  const chaptersArticleId = $derived(article.id);
+  const chaptersSourceUrl = $derived(
+    isAudioEnclosure ? (article.enclosure_chapters_url?.trim() ?? '') : '',
+  );
+
+  $effect(() => {
+    const currentArticleId = chaptersArticleId;
+    const chaptersUrl = chaptersSourceUrl;
+    if (!currentArticleId || !chaptersUrl) {
+      podcastChapters = [];
+      chaptersExpanded = false;
+      return;
+    }
+
+    const cacheKey = `${currentArticleId}:${chaptersUrl}`;
+    const cached = getCachedPodcastChapters(cacheKey);
+    if (cached !== undefined) {
+      podcastChapters = cached;
+      chaptersExpanded = false;
+      return;
+    }
+
+    podcastChapters = [];
+    chaptersExpanded = false;
+
+    const browserOffline =
+      typeof navigator !== 'undefined' && navigator.onLine === false;
+    if (isOfflineReader || browserOffline) {
+      return;
+    }
+
+    const controller = new AbortController();
+    void (async () => {
+      try {
+        const res = await fetch(
+          `/api/articles/${encodeURIComponent(currentArticleId)}/chapters`,
+          {
+            signal: controller.signal,
+            headers: { Accept: 'application/json' },
+          },
+        );
+        if (controller.signal.aborted || !res.ok) return;
+        const payload: unknown = await res.json();
+        if (controller.signal.aborted) return;
+        const normalized = parsePodcastChaptersJson(payload);
+        if (!normalized || normalized.chapters.length === 0) {
+          podcastChapters = [];
+          return;
+        }
+        setCachedPodcastChapters(cacheKey, normalized.chapters);
+        if (!controller.signal.aborted) {
+          podcastChapters = normalized.chapters;
+        }
+      } catch {
+        // Hide chapters silently on network, abort, or JSON errors.
+      }
+    })();
+
+    return () => {
+      controller.abort();
+    };
+  });
 
   $effect(() => {
     const currentArticleId = article.id;
@@ -1379,6 +1468,23 @@
         article.enclosure_duration_seconds,
       ),
     });
+  }
+
+  function handleAudioSeekTo(seconds: number) {
+    if (!resolvedEnclosure || resolvedEnclosure.kind !== 'audio') return;
+    if (!Number.isFinite(seconds) || seconds < 0) return;
+    void loadAndPlayAudio(
+      {
+        articleId: article.id,
+        articleTitle: article.title,
+        feedTitle: article.feed_title ?? null,
+        enclosureUrl: resolvedEnclosure.url,
+        durationSeconds: parseEnclosureDuration(
+          article.enclosure_duration_seconds,
+        ),
+      },
+      { startSeconds: seconds },
+    );
   }
 
   function handleAudioSeekInput(event: Event) {
@@ -2448,6 +2554,14 @@
         source.enclosure_duration_seconds ??
         fallback?.enclosure_duration_seconds ??
         null,
+      enclosure_chapters_url:
+        source.enclosure_chapters_url ??
+        fallback?.enclosure_chapters_url ??
+        null,
+      enclosure_chapters_type:
+        source.enclosure_chapters_type ??
+        fallback?.enclosure_chapters_type ??
+        null,
       language: source.language ?? fallback?.language ?? null,
       feed_title: source.feed_title ?? fallback?.feed_title ?? null,
       feed_url: source.feed_url ?? fallback?.feed_url ?? null,
@@ -2575,6 +2689,10 @@
           enclosure_length: incomingArticle.enclosure_length ?? null,
           enclosure_duration_seconds:
             incomingArticle.enclosure_duration_seconds ?? null,
+          enclosure_chapters_url:
+            incomingArticle.enclosure_chapters_url ?? null,
+          enclosure_chapters_type:
+            incomingArticle.enclosure_chapters_type ?? null,
           language: incomingArticle.language ?? null,
           published_at: incomingArticle.published_at ?? null,
           fetched_at: incomingArticle.fetched_at ?? null,
@@ -3202,6 +3320,8 @@
       enclosure_kind: article.enclosure_kind ?? null,
       enclosure_length: article.enclosure_length ?? null,
       enclosure_duration_seconds: article.enclosure_duration_seconds ?? null,
+      enclosure_chapters_url: article.enclosure_chapters_url ?? null,
+      enclosure_chapters_type: article.enclosure_chapters_type ?? null,
       language: article.language ?? null,
       published_at: article.published_at,
       fetched_at: article.fetched_at,
@@ -6588,7 +6708,7 @@
 
     const onPanelHighlightClick = (event: MouseEvent) => {
       const target = resolveClickTargetElement(event.target);
-      if (!target) return;
+      if (!target || target.closest('[data-audio-seek-seconds]')) return;
       const markEl = target.closest<HTMLElement>('mark[data-highlight-id]');
       if (!markEl || !panel.contains(markEl)) return;
       if (typeof window.getSelection === 'function') {
@@ -6614,7 +6734,7 @@
     const onPanelHighlightKeydown = (event: KeyboardEvent) => {
       if (event.key !== 'Enter' && event.key !== ' ') return;
       const target = resolveClickTargetElement(event.target);
-      if (!target) return;
+      if (!target || target.closest('[data-audio-seek-seconds]')) return;
       const markEl = target.closest<HTMLElement>('mark[data-highlight-id]');
       if (!markEl || !panel.contains(markEl)) return;
       const highlightId = markEl.getAttribute('data-highlight-id');
@@ -6627,9 +6747,21 @@
       openExistingHighlightPopover(highlight, markEl);
     };
 
+    const onPanelTimestampActivate = (event: MouseEvent | KeyboardEvent) => {
+      if ('key' in event && event.key !== 'Enter' && event.key !== ' ') return;
+      const link = resolveClickTargetElement(event.target)?.closest(
+        '[data-audio-seek-seconds]',
+      );
+      if (!link || !panel.contains(link)) return;
+      event.preventDefault();
+      handleAudioSeekTo(Number(link.getAttribute('data-audio-seek-seconds')));
+    };
+
     panel.addEventListener('pointerdown', onPanelPointerDown);
     panel.addEventListener('mousedown', onPanelPointerDown);
     panel.addEventListener('click', onPanelHighlightClick);
+    panel.addEventListener('click', onPanelTimestampActivate);
+    panel.addEventListener('keydown', onPanelTimestampActivate);
     panel.addEventListener('keydown', onPanelHighlightKeydown);
     document.addEventListener('pointerup', onDocumentPointerUp);
     document.addEventListener('mouseup', onDocumentPointerUp);
@@ -6641,6 +6773,8 @@
       panel.removeEventListener('pointerdown', onPanelPointerDown);
       panel.removeEventListener('mousedown', onPanelPointerDown);
       panel.removeEventListener('click', onPanelHighlightClick);
+      panel.removeEventListener('click', onPanelTimestampActivate);
+      panel.removeEventListener('keydown', onPanelTimestampActivate);
       panel.removeEventListener('keydown', onPanelHighlightKeydown);
       document.removeEventListener('pointerup', onDocumentPointerUp);
       document.removeEventListener('mouseup', onDocumentPointerUp);
@@ -6653,6 +6787,9 @@
     const _rendered = renderedArticleContent;
     const _summary = !activeBodyContent ? (article.summary ?? '') : '';
     const highlightsSnapshot = articleHighlights;
+    const shouldLinkifyTimestamps =
+      isAudioEnclosure && !isShowingArticleChanges;
+    const maxDurationSeconds = enclosureDurationSeconds;
     void _rendered;
     void _summary;
     if (!isReaderMode || !panel || isShowingTranslation) {
@@ -6660,9 +6797,13 @@
       highlightDocumentOrderIds = highlightsSnapshot.map((item) => item.id);
       return;
     }
+    clearAudioTimestampLinks(panel);
     const applied = applyArticleHighlights(panel, highlightsSnapshot);
     unanchoredHighlightIds = applied.unanchoredIds;
     highlightDocumentOrderIds = applied.documentOrderIds;
+    if (shouldLinkifyTimestamps) {
+      linkifyAudioTimestamps(panel, { maxDurationSeconds });
+    }
   });
 
   $effect(() => {
@@ -10783,6 +10924,134 @@
               </label>
             </div>
 
+            {#if isAudioEnclosure && podcastChapters.length > 0}
+              <div
+                id="reader-enclosure-chapters"
+                class="mt-3 border-t pt-3"
+                style="border-color: var(--fmm-rule);"
+              >
+                <button
+                  id="reader-enclosure-chapters-toggle"
+                  type="button"
+                  aria-expanded={chaptersExpanded}
+                  aria-controls="reader-enclosure-chapters-list"
+                  class="flex w-full items-center justify-between gap-2 rounded-none px-1 py-1 text-left text-xs font-medium transition-colors hover:bg-[var(--fmm-surface-hover)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--fmm-focus-ring)]"
+                  style="color: var(--fmm-ink);"
+                  onclick={() => {
+                    chaptersExpanded = !chaptersExpanded;
+                  }}
+                >
+                  <span class="flex min-w-0 items-center gap-2">
+                    <span
+                      class="shrink-0 uppercase tracking-wide"
+                      style="color: var(--fmm-ink-secondary);"
+                    >
+                      Chapters ({podcastChapters.length})
+                    </span>
+                    {#if activeChapter && !chaptersExpanded}
+                      <span aria-hidden="true" class="opacity-50">·</span>
+                      <span
+                        class="truncate text-[var(--fmm-ink-muted)]"
+                        title={activeChapter.title}
+                      >
+                        {activeChapter.title}
+                      </span>
+                    {/if}
+                  </span>
+                  <svg
+                    xmlns="http://www.w3.org/2000/svg"
+                    width="14"
+                    height="14"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    aria-hidden="true"
+                    class="shrink-0 transition-transform"
+                    style="color: var(--fmm-ink-muted); transform: rotate({chaptersExpanded
+                      ? '180deg'
+                      : '0deg'});"
+                  >
+                    <polyline points="6 9 12 15 18 9" />
+                  </svg>
+                </button>
+
+                {#if chaptersExpanded}
+                  <ol
+                    id="reader-enclosure-chapters-list"
+                    class="mt-2 max-h-64 space-y-1 overflow-y-auto pr-0.5"
+                  >
+                    {#each podcastChapters as chapter, index (`${chapter.startTime}:${index}`)}
+                      {@const isActiveChapter = index === activeChapterIndex}
+                      <li class="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          class="reader-chapter-row flex min-w-0 flex-1 items-center gap-2.5 rounded-none border px-2.5 py-1.5 text-left text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--fmm-focus-ring)]"
+                          class:is-active={isActiveChapter}
+                          aria-current={isActiveChapter ? 'true' : undefined}
+                          aria-label="Jump to {chapter.title} ({formatAudioTime(
+                            chapter.startTime,
+                          )})"
+                          onclick={() => handleAudioSeekTo(chapter.startTime)}
+                        >
+                          <span
+                            class="shrink-0 font-mono text-[11px] tabular-nums"
+                            style="color: {isActiveChapter
+                              ? 'var(--fmm-accent-fg)'
+                              : 'var(--fmm-ink-muted)'};"
+                          >
+                            {formatAudioTime(chapter.startTime)}
+                          </span>
+                          <span class="min-w-0 flex-1 truncate">
+                            {chapter.title}
+                          </span>
+                          {#if isActiveChapter && isCurrentAudioPlaying}
+                            <span
+                              class="shrink-0 text-[10px] font-semibold uppercase tracking-wide"
+                              style="color: var(--fmm-accent-fg);"
+                            >
+                              Playing
+                            </span>
+                          {/if}
+                        </button>
+                        {#if chapter.url}
+                          <a
+                            href={chapter.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            aria-label="Open chapter link for {chapter.title}"
+                            class="inline-flex min-h-7 min-w-7 shrink-0 items-center justify-center rounded-none border transition-colors hover:bg-[var(--fmm-surface-hover)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--fmm-focus-ring)]"
+                            style="border-color: var(--fmm-rule); color: var(--fmm-ink-muted);"
+                          >
+                            <svg
+                              xmlns="http://www.w3.org/2000/svg"
+                              width="12"
+                              height="12"
+                              viewBox="0 0 24 24"
+                              fill="none"
+                              stroke="currentColor"
+                              stroke-width="2"
+                              stroke-linecap="round"
+                              stroke-linejoin="round"
+                              aria-hidden="true"
+                            >
+                              <path
+                                d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"
+                              />
+                              <polyline points="15 3 21 3 21 9" />
+                              <line x1="10" y1="14" x2="21" y2="3" />
+                            </svg>
+                          </a>
+                        {/if}
+                      </li>
+                    {/each}
+                  </ol>
+                {/if}
+              </div>
+            {/if}
+
             {#if hasEnclosurePlaybackError}
               <p
                 id="reader-enclosure-playback-error"
@@ -13465,6 +13734,43 @@
     text-decoration: line-through;
     border-radius: 0.2rem;
     padding: 0.05em 0.18em;
+  }
+
+  :global(.reader-timestamp-button) {
+    padding: 0.05em 0.3em;
+    /* Follows the reader paper theme, which can differ from the app theme. */
+    border: 1px solid color-mix(in oklch, currentColor 35%, transparent);
+    background: color-mix(in oklch, currentColor 8%, transparent);
+    color: inherit;
+    font-family:
+      ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 0.9em;
+    font-variant-numeric: tabular-nums;
+    cursor: pointer;
+  }
+
+  :global(.reader-timestamp-button:hover) {
+    border-color: currentColor;
+  }
+
+  :global(.reader-timestamp-button:focus-visible) {
+    outline: 2px solid currentColor;
+    outline-offset: 1px;
+  }
+
+  .reader-chapter-row {
+    border-color: var(--fmm-rule);
+    background: transparent;
+    color: var(--fmm-ink);
+  }
+
+  .reader-chapter-row:hover {
+    background: var(--fmm-surface-hover);
+  }
+
+  .reader-chapter-row.is-active {
+    border-color: var(--fmm-accent-border);
+    background: var(--fmm-surface-active);
   }
 
   :global(#main-content:has(.reader-action-bar-tts)) {

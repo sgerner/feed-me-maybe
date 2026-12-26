@@ -7119,4 +7119,92 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
       upgradeHandle.cleanup();
     }
   });
+
+  it('adds nullable enclosure_chapters_url and enclosure_chapters_type columns in migration 253 idempotently and upgrades a populated v251 database across restart replay', async () => {
+    const upgradeHandle = createTestDb('feed-db-v251-to-v252-');
+    const { closeDb } = await import('./index');
+
+    try {
+      const legacyDb = upgradeHandle.db;
+      const now = Date.now();
+      legacyDb
+        .prepare(
+          `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+           VALUES ('v251-feed', 'https://v251.example/rss', 'V251 Podcast', 1, ?, ?)`,
+        )
+        .run(now, now);
+      legacyDb
+        .prepare(
+          `INSERT INTO articles (
+             id, feed_id, guid, url, title, enclosure_url, enclosure_type, enclosure_kind,
+             published_at, fetched_at, created_at, updated_at
+           ) VALUES (
+             'v251-ep', 'v251-feed', 'v251-ep', 'https://v251.example/ep1', 'V251 Episode',
+             'https://v251.example/ep1.mp3', 'audio/mpeg', 'audio', ?, ?, ?, ?
+           )`,
+        )
+        .run(now, now, now, now);
+
+      legacyDb.exec(`
+        ALTER TABLE articles DROP COLUMN enclosure_chapters_url;
+        ALTER TABLE articles DROP COLUMN enclosure_chapters_type;
+      `);
+      legacyDb
+        .prepare('DELETE FROM schema_migrations WHERE version = 253')
+        .run();
+
+      // First startup upgrade from populated v251 DB
+      closeDb();
+      initializeDatabase();
+      const upgradedDb = getDb();
+
+      const cols = upgradedDb
+        .prepare('PRAGMA table_info(articles)')
+        .all() as Array<{
+        name: string;
+        type: string;
+        notnull: number;
+      }>;
+      expect(
+        cols.find((c) => c.name === 'enclosure_chapters_url'),
+      ).toMatchObject({
+        name: 'enclosure_chapters_url',
+        type: 'TEXT',
+        notnull: 0,
+      });
+      expect(
+        cols.find((c) => c.name === 'enclosure_chapters_type'),
+      ).toMatchObject({
+        name: 'enclosure_chapters_type',
+        type: 'TEXT',
+        notnull: 0,
+      });
+
+      expect(
+        upgradedDb
+          .prepare(
+            "SELECT id, enclosure_chapters_url, enclosure_chapters_type FROM articles WHERE id = 'v251-ep'",
+          )
+          .get(),
+      ).toEqual({
+        id: 'v251-ep',
+        enclosure_chapters_url: null,
+        enclosure_chapters_type: null,
+      });
+
+      // Second startup replay on a fresh connection
+      closeDb();
+      initializeDatabase();
+      const replayedDb = getDb();
+      expect(
+        replayedDb
+          .prepare('SELECT name FROM schema_migrations WHERE version = 253')
+          .get(),
+      ).toEqual({ name: 'article_enclosure_chapters' });
+      expect(replayedDb.pragma('integrity_check', { simple: true })).toBe('ok');
+      expect(replayedDb.pragma('foreign_key_check')).toEqual([]);
+    } finally {
+      upgradeHandle.cleanup();
+    }
+  });
 });
