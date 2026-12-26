@@ -1695,7 +1695,11 @@ export type CreatedReaderSpeechUtterance = {
 export function createReaderSpeechUtterance(
   options: CreateReaderSpeechUtteranceOptions,
 ): CreatedReaderSpeechUtterance {
-  const utterance = new SpeechSynthesisUtterance(options.text);
+  // Generated voices only need these fields, even without device speech.
+  const utterance =
+    typeof SpeechSynthesisUtterance === 'undefined'
+      ? ({ text: options.text, lang: '' } as SpeechSynthesisUtterance)
+      : new SpeechSynthesisUtterance(options.text);
   utterance.rate = options.rate;
   const voices =
     options.voices && options.voices.length > 0

@@ -33,6 +33,9 @@ export const variables = defineEnvVars({
   SUBQ_API_KEY_FILE: optional(
     'Path to a secret file containing the SubQ API key.',
   ),
+  TTS_BASE_URL: optional(
+    'Trusted OpenAI-compatible speech server, which may be on a private network.',
+  ),
   TYPESAFE_API_KEY: optional(
     'API key for the TypeSafe (Jev) ranking provider.',
   ),
