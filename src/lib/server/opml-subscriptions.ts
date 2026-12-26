@@ -46,7 +46,7 @@ export type OpmlSubscriptionRecord = {
 
 export type OpmlSubscriptionSyncResult = {
   subscription: OpmlSubscriptionRecord;
-  status: 'synced' | 'not_modified' | 'error';
+  status: 'synced' | 'not_modified' | 'skipped' | 'error';
   added: number;
   unchanged: number;
   skippedOverflow: number;
@@ -302,11 +302,27 @@ export function deleteOpmlSubscription(id: string): boolean {
 
 export async function syncOpmlSubscription(
   id: string,
-  options: { now?: number; maxAdditions?: number } = {},
+  options: {
+    now?: number;
+    maxAdditions?: number;
+    requireEnabled?: boolean;
+  } = {},
 ): Promise<OpmlSubscriptionSyncResult> {
   const existing = getOpmlSubscriptionById(id);
   if (!existing) {
     throw new OpmlValidationError('OPML subscription not found.');
+  }
+
+  if (options.requireEnabled && !existing.enabled) {
+    return {
+      subscription: existing,
+      status: 'skipped',
+      added: 0,
+      unchanged: 0,
+      skippedOverflow: 0,
+      warnings: [],
+      errors: [],
+    };
   }
 
   const now = options.now ?? Date.now();
@@ -324,6 +340,32 @@ export async function syncOpmlSubscription(
       lastModified: existing.last_modified,
     });
 
+    // Recheck the subscription after network I/O so deleting or pausing it
+    // during a scheduled sync prevents any feed additions or stale updates.
+    const latest = getOpmlSubscriptionById(id);
+    if (!latest) {
+      return {
+        subscription: existing,
+        status: 'skipped',
+        added: 0,
+        unchanged: 0,
+        skippedOverflow: 0,
+        warnings: [],
+        errors: [],
+      };
+    }
+    if (options.requireEnabled && !latest.enabled) {
+      return {
+        subscription: latest,
+        status: 'skipped',
+        added: 0,
+        unchanged: 0,
+        skippedOverflow: 0,
+        warnings: [],
+        errors: [],
+      };
+    }
+
     if (remote.notModified) {
       db.prepare(
         `UPDATE opml_subscriptions
@@ -335,12 +377,12 @@ export async function syncOpmlSubscription(
          WHERE id = ?`,
       ).run(
         now,
-        remote.etag ?? existing.etag,
-        remote.lastModified ?? existing.last_modified,
+        remote.etag ?? latest.etag,
+        remote.lastModified ?? latest.last_modified,
         now,
         id,
       );
-      const updated = getOpmlSubscriptionById(id)!;
+      const updated = getOpmlSubscriptionById(id) ?? latest;
       return {
         subscription: updated,
         status: 'not_modified',
@@ -355,18 +397,17 @@ export async function syncOpmlSubscription(
     const importResult = importOpml(remote.xml, {
       addOnly: true,
       maxAdditions,
-      ...(existing.category ? { defaultCategory: existing.category } : {}),
+      ...(latest.category ? { defaultCategory: latest.category } : {}),
     });
+    const skippedOverflow = importResult.skippedOverflow ?? 0;
 
-    const discoveredTitle = existing.title
-      ? existing.title
+    const discoveredTitle = latest.title
+      ? latest.title
       : extractOpmlDocumentTitle(remote.xml);
 
-    const resolvedUrl = redactUrlCredentials(
-      remote.resolvedUrl || existing.url,
-    );
-    let nextUrl = existing.url;
-    if (resolvedUrl && resolvedUrl !== existing.url) {
+    const resolvedUrl = redactUrlCredentials(remote.resolvedUrl || latest.url);
+    let nextUrl = latest.url;
+    if (resolvedUrl && resolvedUrl !== latest.url) {
       const collision = db
         .prepare('SELECT id FROM opml_subscriptions WHERE url = ? AND id != ?')
         .get(resolvedUrl, id) as { id: string } | undefined;
@@ -374,6 +415,12 @@ export async function syncOpmlSubscription(
         nextUrl = resolvedUrl;
       }
     }
+
+    // Keep the next request unconditional while overflow feeds remain unimported
+    // so a subsequent 304 Not Modified cannot stall remaining additions.
+    const nextEtag = skippedOverflow > 0 ? null : (remote.etag ?? null);
+    const nextLastModified =
+      skippedOverflow > 0 ? null : (remote.lastModified ?? null);
 
     db.prepare(
       `UPDATE opml_subscriptions
@@ -385,34 +432,49 @@ export async function syncOpmlSubscription(
            last_error = '',
            updated_at = ?
        WHERE id = ?`,
-    ).run(
-      nextUrl,
-      discoveredTitle,
-      now,
-      remote.etag ?? null,
-      remote.lastModified ?? null,
-      now,
-      id,
-    );
+    ).run(nextUrl, discoveredTitle, now, nextEtag, nextLastModified, now, id);
 
-    const updated = getOpmlSubscriptionById(id)!;
+    const updated = getOpmlSubscriptionById(id) ?? latest;
     return {
       subscription: updated,
       status: 'synced',
       added: importResult.added,
       unchanged: importResult.unchanged,
-      skippedOverflow: importResult.skippedOverflow ?? 0,
+      skippedOverflow,
       warnings: importResult.warnings ?? [],
       errors: importResult.errors,
     };
   } catch (err: unknown) {
+    const latest = getOpmlSubscriptionById(id);
+    if (!latest) {
+      return {
+        subscription: existing,
+        status: 'skipped',
+        added: 0,
+        unchanged: 0,
+        skippedOverflow: 0,
+        warnings: [],
+        errors: [],
+      };
+    }
+    if (options.requireEnabled && !latest.enabled) {
+      return {
+        subscription: latest,
+        status: 'skipped',
+        added: 0,
+        unchanged: 0,
+        skippedOverflow: 0,
+        warnings: [],
+        errors: [],
+      };
+    }
     const safeError = sanitizeErrorMessage(err);
     db.prepare(
       `UPDATE opml_subscriptions
        SET last_error = ?, updated_at = ?
        WHERE id = ?`,
     ).run(safeError, now, id);
-    const updated = getOpmlSubscriptionById(id)!;
+    const updated = getOpmlSubscriptionById(id) ?? latest;
     return {
       subscription: updated,
       status: 'error',
@@ -448,16 +510,19 @@ export async function syncDueOpmlSubscriptions(
   let added = 0;
 
   for (const row of dueRows) {
+    const current = getOpmlSubscriptionById(row.id);
+    if (!current || !current.enabled) continue;
     const result = await syncOpmlSubscription(row.id, {
       now,
       maxAdditions: options.maxAdditions,
+      requireEnabled: true,
     });
     if (result.status === 'synced') {
       synced += 1;
       added += result.added;
     } else if (result.status === 'not_modified') {
       notModified += 1;
-    } else {
+    } else if (result.status === 'error') {
       failed += 1;
     }
   }

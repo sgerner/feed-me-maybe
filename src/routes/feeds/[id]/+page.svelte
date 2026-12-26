@@ -1386,6 +1386,9 @@
       candidateFallbackAuth = null;
       bannerError = '';
       pendingCredentialRedirectConfirm = false;
+      blogrollFollowOverride = null;
+      blogrollFollowNotice = '';
+      blogrollFollowError = '';
     }
     if (
       incomingFeed.poll_suspended_reason !== 'auth_redirect' &&

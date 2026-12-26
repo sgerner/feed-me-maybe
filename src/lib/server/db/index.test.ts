@@ -1073,7 +1073,7 @@ describe('Database initialization', () => {
         247,
         248,
         249,
-        250,
+        251,
       ];
       expect(versions).toEqual(expectedVersions);
       expect(db.pragma('table_info(articles)')).toEqual(
@@ -1259,7 +1259,7 @@ describe('Database initialization', () => {
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
         21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229,
         230, 231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243,
-        244, 245, 246, 247, 248, 249, 250,
+        244, 245, 246, 247, 248, 249, 251,
       ]);
       expect(db.pragma('table_info(feeds)')).toEqual(
         expect.arrayContaining([
@@ -1364,7 +1364,7 @@ describe('Database initialization', () => {
 
       const defaultOut = dockerHarness.run();
       expect(defaultOut).toContain("integrity: 'ok'");
-      expect(defaultOut).toContain('schemaVersion: 250');
+      expect(defaultOut).toContain('schemaVersion: 251');
       expect(defaultOut).toContain('schemaMigrationCount: 56');
       expect(defaultOut).toContain('savedArticles: 2');
       expect(dockerHarness.readInvocations().at(-1)).toMatchObject({
@@ -1375,7 +1375,7 @@ describe('Database initialization', () => {
 
       const healthyOut = dockerHarness.run(readonlySnapshot);
       expect(healthyOut).toContain("integrity: 'ok'");
-      expect(healthyOut).toContain('schemaVersion: 250');
+      expect(healthyOut).toContain('schemaVersion: 251');
       expect(healthyOut).toContain('schemaMigrationCount: 56');
       expect(healthyOut).toContain('savedArticles: 2');
       expect(healthyOut).toContain(readonlySnapshot);
@@ -2247,7 +2247,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
         21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229,
         230, 231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243,
-        244, 245, 246, 247, 248, 249, 250,
+        244, 245, 246, 247, 248, 249, 251,
       ]);
       expect(upgraded.pragma('integrity_check', { simple: true })).toBe('ok');
 
@@ -2468,7 +2468,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
         21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229,
         230, 231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243,
-        244, 245, 246, 247, 248, 249, 250,
+        244, 245, 246, 247, 248, 249, 251,
       ]);
       expect(
         secondStartup
@@ -2850,7 +2850,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
           247,
           248,
           249,
-          250,
+          251,
         ]);
 
         const insFeed = rawV16.prepare(
@@ -2974,7 +2974,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
         21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229,
         230, 231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243,
-        244, 245, 246, 247, 248, 249, 250,
+        244, 245, 246, 247, 248, 249, 251,
       ]);
       expect(
         db
@@ -3260,7 +3260,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
           247,
           248,
           249,
-          250,
+          251,
         ]);
 
         const now = Date.now();
@@ -3579,7 +3579,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
         21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229,
         230, 231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243,
-        244, 245, 246, 247, 248, 249, 250,
+        244, 245, 246, 247, 248, 249, 251,
       ];
       expect(
         firstCombined
@@ -4422,7 +4422,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
       22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229, 230,
       231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243, 244, 245,
-      246, 247, 248, 249, 250,
+      246, 247, 248, 249, 251,
     ]);
     const upgradedIndexes = db
       .prepare(
@@ -4602,7 +4602,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
       22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229, 230,
       231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243, 244, 245,
-      246, 247, 248, 249, 250,
+      246, 247, 248, 249, 251,
     ]);
   });
 
@@ -4971,7 +4971,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
         21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229,
         230, 231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243,
-        244, 245, 246, 247, 248, 249, 250,
+        244, 245, 246, 247, 248, 249, 251,
       ]);
 
       expect(
@@ -5126,7 +5126,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
         21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229,
         230, 231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243,
-        244, 245, 246, 247, 248, 249, 250,
+        244, 245, 246, 247, 248, 249, 251,
       ]);
     } finally {
       closeDb();
@@ -5285,7 +5285,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
         21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228, 229,
         230, 231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243,
-        244, 245, 246, 247, 248, 249, 250,
+        244, 245, 246, 247, 248, 249, 251,
       ];
 
       expect(
@@ -6486,7 +6486,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
         .pluck()
         .all();
       expect(migrationVersions).toEqual([
-        240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250,
+        240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 251,
       ]);
       expect(
         upgradedDb
@@ -6537,7 +6537,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
           )
           .pluck()
           .all(),
-      ).toEqual([240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250]);
+      ).toEqual([240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 251]);
       expect(
         restartedDb
           .prepare('SELECT COUNT(*) FROM articles WHERE id = ?')
@@ -6558,6 +6558,172 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
         'ok',
       );
       expect(restartedDb.pragma('foreign_key_check')).toEqual([]);
+    } finally {
+      upgradeHandle.cleanup();
+    }
+  });
+
+  it('upgrades a populated v249 database through migration 251 (opml_subscriptions), survives startup replay, and preserves existing rows and both indexes', async () => {
+    const upgradeHandle = createTestDb('feed-db-v249-opml-upgrade-');
+    const { closeDb } = await import('./index');
+    try {
+      const legacyDb = upgradeHandle.db;
+      legacyDb.exec(`
+        DROP TABLE opml_subscriptions;
+        DELETE FROM schema_migrations WHERE version > 249;
+      `);
+
+      expect(
+        legacyDb
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'opml_subscriptions'",
+          )
+          .get(),
+      ).toBeUndefined();
+      expect(
+        legacyDb
+          .prepare(
+            'SELECT version, name FROM schema_migrations WHERE version >= 249 ORDER BY version',
+          )
+          .all(),
+      ).toEqual([{ version: 249, name: 'server_query_covering_indexes' }]);
+
+      const now = Date.now();
+      legacyDb
+        .prepare(
+          `INSERT INTO feeds (id, url, title, category, enabled, created_at, updated_at)
+           VALUES ('upgrade-v249-feed', 'https://v249.example/rss.xml', 'V249 Feed', 'Tech', 1, ?, ?)`,
+        )
+        .run(now, now);
+      legacyDb
+        .prepare(
+          `INSERT INTO articles (
+             id, feed_id, guid, url, title, published_at, fetched_at,
+             read, saved, jev_processed_at, jev_error, created_at, updated_at
+           ) VALUES (
+             'upgrade-v249-article', 'upgrade-v249-feed', 'upgrade-v249-guid',
+             'https://v249.example/post-1', 'Preserve V249 Article', ?, ?,
+             0, 1, ?, 'parse warning', ?, ?
+           )`,
+        )
+        .run(now - 5_000, now, now - 1_000, now, now);
+
+      // Automatic startup upgrade on a fresh connection from populated v249 state
+      closeDb();
+      initializeDatabase();
+      const upgradedDb = getDb();
+
+      expect(
+        upgradedDb
+          .prepare(
+            'SELECT version, name FROM schema_migrations WHERE version >= 249 ORDER BY version',
+          )
+          .all(),
+      ).toEqual([
+        { version: 249, name: 'server_query_covering_indexes' },
+        { version: 251, name: 'opml_subscriptions' },
+      ]);
+
+      expect(
+        upgradedDb
+          .prepare(
+            `SELECT a.id, a.title, a.read, a.saved, a.jev_error,
+                    f.title AS feed_title, f.category
+             FROM articles a JOIN feeds f ON f.id = a.feed_id
+             WHERE a.id = 'upgrade-v249-article'`,
+          )
+          .get(),
+      ).toEqual({
+        id: 'upgrade-v249-article',
+        title: 'Preserve V249 Article',
+        read: 0,
+        saved: 1,
+        jev_error: 'parse warning',
+        feed_title: 'V249 Feed',
+        category: 'Tech',
+      });
+
+      const upgradedIndexes = upgradedDb
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('idx_articles_feed_stats', 'idx_articles_jev_errors', 'idx_articles_feed_id', 'idx_opml_subscriptions_enabled_synced') ORDER BY name",
+        )
+        .pluck()
+        .all();
+      expect(upgradedIndexes).toEqual([
+        'idx_articles_feed_stats',
+        'idx_articles_jev_errors',
+        'idx_opml_subscriptions_enabled_synced',
+      ]);
+      expect(upgradedDb.pragma('integrity_check', { simple: true })).toBe('ok');
+      expect(upgradedDb.pragma('foreign_key_check')).toEqual([]);
+
+      upgradedDb
+        .prepare(
+          `INSERT INTO opml_subscriptions (
+             id, url, title, category, last_synced_at, etag, last_modified,
+             last_error, enabled, created_at, updated_at
+           ) VALUES (
+             'upgrade-v251-sub', 'https://v249.example/blogroll.opml',
+             'V249 Blogroll', 'Tech', ?, '"v251-etag"', NULL, '', 1, ?, ?
+           )`,
+        )
+        .run(now + 1_000, now + 1_000, now + 1_000);
+
+      // Replay automatic startup on a second fresh connection
+      closeDb();
+      initializeDatabase();
+      const replayedDb = getDb();
+
+      expect(
+        replayedDb
+          .prepare(
+            'SELECT version, name FROM schema_migrations WHERE version >= 249 ORDER BY version',
+          )
+          .all(),
+      ).toEqual([
+        { version: 249, name: 'server_query_covering_indexes' },
+        { version: 251, name: 'opml_subscriptions' },
+      ]);
+      expect(
+        replayedDb
+          .prepare(
+            "SELECT id, title, read, saved, jev_error FROM articles WHERE id = 'upgrade-v249-article'",
+          )
+          .get(),
+      ).toEqual({
+        id: 'upgrade-v249-article',
+        title: 'Preserve V249 Article',
+        read: 0,
+        saved: 1,
+        jev_error: 'parse warning',
+      });
+      expect(
+        replayedDb
+          .prepare(
+            "SELECT id, url, title, etag, enabled FROM opml_subscriptions WHERE id = 'upgrade-v251-sub'",
+          )
+          .get(),
+      ).toEqual({
+        id: 'upgrade-v251-sub',
+        url: 'https://v249.example/blogroll.opml',
+        title: 'V249 Blogroll',
+        etag: '"v251-etag"',
+        enabled: 1,
+      });
+
+      const replayedIndexes = replayedDb
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('idx_articles_feed_stats', 'idx_articles_jev_errors', 'idx_articles_feed_id', 'idx_opml_subscriptions_enabled_synced') ORDER BY name",
+        )
+        .pluck()
+        .all();
+      expect(replayedIndexes).toEqual([
+        'idx_articles_feed_stats',
+        'idx_articles_jev_errors',
+        'idx_opml_subscriptions_enabled_synced',
+      ]);
+      expect(replayedDb.pragma('integrity_check', { simple: true })).toBe('ok');
+      expect(replayedDb.pragma('foreign_key_check')).toEqual([]);
     } finally {
       upgradeHandle.cleanup();
     }

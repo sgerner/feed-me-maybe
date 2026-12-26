@@ -2539,7 +2539,7 @@ const migrations: Migration[] = [
     },
   },
   {
-    version: 250,
+    version: 251,
     name: 'opml_subscriptions',
     apply: (db) => {
       db.exec(`

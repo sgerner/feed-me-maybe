@@ -8014,6 +8014,18 @@ describe('previewOpml and selective importOpml', () => {
           permanentRedirect: false,
         })
         .mockResolvedValueOnce({
+          response: new Response(initialXml, {
+            status: 200,
+            headers: {
+              'Content-Type': 'text/x-opml',
+              ETag: '"etag-1"',
+              'Last-Modified': 'Wed, 21 Oct 2025 07:28:00 GMT',
+            },
+          }),
+          finalUrl: redactedOpmlUrl,
+          permanentRedirect: false,
+        })
+        .mockResolvedValueOnce({
           response: new Response(null, {
             status: 304,
             headers: {
@@ -8031,7 +8043,8 @@ describe('previewOpml and selective importOpml', () => {
         });
 
       try {
-        // 1. Follow with cap of 2 new feeds: stores redacted URL, adds at most 2, warns about overflow, wakes poller
+        // 1. Follow with cap of 2 new feeds: stores redacted URL, adds at most 2, warns about overflow,
+        // wakes poller, and leaves validators unset while overflow work remains.
         const created = await createOpmlSubscription({
           url: opmlUrl,
           syncNow: true,
@@ -8041,10 +8054,8 @@ describe('previewOpml and selective importOpml', () => {
         expect(created.created).toBe(true);
         expect(created.subscription.url).toBe(redactedOpmlUrl);
         expect(created.subscription.title).toBe('Curated Engineering Blogroll');
-        expect(created.subscription.etag).toBe('"etag-1"');
-        expect(created.subscription.last_modified).toBe(
-          'Wed, 21 Oct 2025 07:28:00 GMT',
-        );
+        expect(created.subscription.etag).toBeNull();
+        expect(created.subscription.last_modified).toBeNull();
         expect(created.subscription.last_synced_at).toBe(now);
         expect(created.sync).toMatchObject({
           status: 'synced',
@@ -8070,18 +8081,49 @@ describe('previewOpml and selective importOpml', () => {
           enabled: 0,
         });
 
-        // 2. Re-syncing unchanged list sends conditional headers, handles 304, and updates last_synced_at
+        // 2. Next capped sync stays unconditional (no conditional headers), imports the remaining feed,
+        // and persists validators once skippedOverflow reaches 0.
+        const drainNow = now + 30_000;
+        const drainResult = await syncOpmlSubscription(
+          created.subscription.id,
+          { now: drainNow, maxAdditions: 2 },
+        );
+        const secondCallHeaders = new Headers(
+          fetchSafeSpy.mock.calls[1]?.[1]?.headers,
+        );
+        expect(secondCallHeaders.get('If-None-Match')).toBeNull();
+        expect(secondCallHeaders.get('If-Modified-Since')).toBeNull();
+        expect(drainResult).toMatchObject({
+          status: 'synced',
+          added: 1,
+          unchanged: 3,
+          skippedOverflow: 0,
+          errors: [],
+        });
+        expect(drainResult.subscription.etag).toBe('"etag-1"');
+        expect(drainResult.subscription.last_modified).toBe(
+          'Wed, 21 Oct 2025 07:28:00 GMT',
+        );
+
+        // 3. Re-syncing unchanged list now sends conditional headers, handles 304, and updates last_synced_at
         const resyncNow = now + 60_000;
         const notModResult = await syncOpmlSubscription(
           created.subscription.id,
           { now: resyncNow },
+        );
+        const thirdCallHeaders = new Headers(
+          fetchSafeSpy.mock.calls[2]?.[1]?.headers,
+        );
+        expect(thirdCallHeaders.get('If-None-Match')).toBe('"etag-1"');
+        expect(thirdCallHeaders.get('If-Modified-Since')).toBe(
+          'Wed, 21 Oct 2025 07:28:00 GMT',
         );
         expect(notModResult.status).toBe('not_modified');
         expect(notModResult.added).toBe(0);
         expect(notModResult.subscription.last_synced_at).toBe(resyncNow);
         expect(notModResult.subscription.last_error).toBe('');
 
-        // 3. HTTP error records sanitized last_error and preserves all existing feeds
+        // 4. HTTP error records sanitized last_error and preserves all existing feeds
         const errNow = now + 120_000;
         const errResult = await syncOpmlSubscription(created.subscription.id, {
           now: errNow,
@@ -8090,14 +8132,14 @@ describe('previewOpml and selective importOpml', () => {
         expect(errResult.subscription.last_error).toContain('HTTP 503');
         expect(errResult.subscription.last_error).not.toContain('supersecret');
 
-        // 4. Toggle enabled off
+        // 5. Toggle enabled off
         const paused = updateOpmlSubscription(created.subscription.id, {
           enabled: false,
         });
         expect(paused?.enabled).toBe(false);
         expect(listOpmlSubscriptions().length).toBeGreaterThanOrEqual(1);
 
-        // 5. Unfollowing deletes only opml_subscriptions row; feeds & articles stay intact
+        // 6. Unfollowing deletes only opml_subscriptions row; feeds & articles stay intact
         expect(deleteOpmlSubscription(created.subscription.id)).toBe(true);
         expect(
           db
@@ -8117,6 +8159,9 @@ describe('previewOpml and selective importOpml', () => {
         expect(
           db.prepare('SELECT id FROM feeds WHERE url = ?').get(newUrl1),
         ).toBeDefined();
+        expect(
+          db.prepare('SELECT id FROM feeds WHERE url = ?').get(newUrl3),
+        ).toBeDefined();
       } finally {
         fetchSafeSpy.mockRestore();
         wakePollerSpy.mockRestore();
@@ -8128,6 +8173,229 @@ describe('previewOpml and selective importOpml', () => {
           newUrl1,
           newUrl2,
           newUrl3,
+        );
+      }
+    });
+
+    it('imports an unchanged OPML list across multiple capped syncs without stalling on 304, then resumes conditional 304', async () => {
+      const db = getDb();
+      const networkMod = await import('#lib/server/network.ts');
+      const pollerMod = await import('#lib/server/poller.ts');
+      const { createOpmlSubscription, syncOpmlSubscription } =
+        await import('./opml-subscriptions');
+
+      const opmlUrl = 'https://capped-multi.example/blogroll.opml';
+      const feedUrls = [1, 2, 3, 4, 5].map(
+        (n) => `https://capped-multi-${n}.example/rss.xml`,
+      );
+      const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <head><title>Large Unchanged Blogroll</title></head>
+  <body>
+    ${feedUrls.map((u, i) => `<outline text="Feed ${i + 1}" type="rss" xmlUrl="${u}" />`).join('\n    ')}
+  </body>
+</opml>`;
+      const etag = '"unchanged-etag-v1"';
+      const lastModified = 'Thu, 22 Oct 2025 12:00:00 GMT';
+      const now = 1_760_050_000_000;
+
+      const wakePollerSpy = vi
+        .spyOn(pollerMod, 'wakePoller')
+        .mockImplementation(() => {});
+      const fetchSafeSpy = vi
+        .spyOn(networkMod, 'fetchSafe')
+        .mockImplementation(async (_url, init) => {
+          const headers = new Headers(init?.headers);
+          if (
+            headers.get('If-None-Match') === etag ||
+            headers.get('If-Modified-Since') === lastModified
+          ) {
+            return {
+              response: new Response(null, {
+                status: 304,
+                headers: { ETag: etag, 'Last-Modified': lastModified },
+              }),
+              finalUrl: opmlUrl,
+              permanentRedirect: false,
+            };
+          }
+          return {
+            response: new Response(xml, {
+              status: 200,
+              headers: {
+                'Content-Type': 'text/x-opml',
+                ETag: etag,
+                'Last-Modified': lastModified,
+              },
+            }),
+            finalUrl: opmlUrl,
+            permanentRedirect: false,
+          };
+        });
+
+      try {
+        // Pass 1: adds 2, defers 3, clears validators so pass 2 is unconditional
+        const created = await createOpmlSubscription({
+          url: opmlUrl,
+          syncNow: true,
+          maxAdditions: 2,
+          now,
+        });
+        expect(created.sync).toMatchObject({
+          status: 'synced',
+          added: 2,
+          skippedOverflow: 3,
+        });
+        expect(created.subscription.etag).toBeNull();
+        expect(created.subscription.last_modified).toBeNull();
+
+        // Pass 2: still unconditional, adds next 2, defers 1, keeps validators unset
+        const pass2 = await syncOpmlSubscription(created.subscription.id, {
+          now: now + 10_000,
+          maxAdditions: 2,
+        });
+        expect(pass2).toMatchObject({
+          status: 'synced',
+          added: 2,
+          unchanged: 2,
+          skippedOverflow: 1,
+        });
+        expect(pass2.subscription.etag).toBeNull();
+        expect(pass2.subscription.last_modified).toBeNull();
+
+        // Pass 3: still unconditional, adds final 1, skippedOverflow = 0 -> persists validators
+        const pass3 = await syncOpmlSubscription(created.subscription.id, {
+          now: now + 20_000,
+          maxAdditions: 2,
+        });
+        expect(pass3).toMatchObject({
+          status: 'synced',
+          added: 1,
+          unchanged: 4,
+          skippedOverflow: 0,
+        });
+        expect(pass3.subscription.etag).toBe(etag);
+        expect(pass3.subscription.last_modified).toBe(lastModified);
+
+        // Pass 4: all feeds imported -> conditional request hits 304 Not Modified
+        const pass4 = await syncOpmlSubscription(created.subscription.id, {
+          now: now + 30_000,
+          maxAdditions: 2,
+        });
+        expect(pass4).toMatchObject({
+          status: 'not_modified',
+          added: 0,
+          skippedOverflow: 0,
+        });
+
+        const storedFeeds = db
+          .prepare(
+            `SELECT url FROM feeds WHERE url IN (${feedUrls.map(() => '?').join(', ')}) ORDER BY url`,
+          )
+          .pluck()
+          .all(...feedUrls);
+        expect(storedFeeds).toEqual(feedUrls);
+      } finally {
+        fetchSafeSpy.mockRestore();
+        wakePollerSpy.mockRestore();
+        db.prepare('DELETE FROM opml_subscriptions WHERE url = ?').run(opmlUrl);
+        db.prepare(
+          `DELETE FROM feeds WHERE url IN (${feedUrls.map(() => '?').join(', ')})`,
+        ).run(...feedUrls);
+      }
+    });
+
+    it('rechecks the subscription after remote fetch so deleting or pausing it during a scheduled sync prevents feed additions', async () => {
+      const db = getDb();
+      const networkMod = await import('#lib/server/network.ts');
+      const pollerMod = await import('#lib/server/poller.ts');
+      const {
+        createOpmlSubscription,
+        deleteOpmlSubscription,
+        getOpmlSubscriptionById,
+        syncDueOpmlSubscriptions,
+        updateOpmlSubscription,
+      } = await import('./opml-subscriptions');
+
+      const deletedSubUrl = 'https://midflight-delete.example/blogroll.opml';
+      const pausedSubUrl = 'https://midflight-pause.example/blogroll.opml';
+      const deletedFeedUrl = 'https://midflight-delete-feed.example/rss.xml';
+      const pausedFeedUrl = 'https://midflight-pause-feed.example/rss.xml';
+      const now = 1_760_060_000_000;
+
+      const wakePollerSpy = vi
+        .spyOn(pollerMod, 'wakePoller')
+        .mockImplementation(() => {});
+
+      const deletedSub = await createOpmlSubscription({
+        url: deletedSubUrl,
+        syncNow: false,
+        now: now - 1000,
+      });
+      const pausedSub = await createOpmlSubscription({
+        url: pausedSubUrl,
+        syncNow: false,
+        now: now - 500,
+      });
+
+      const fetchSafeSpy = vi
+        .spyOn(networkMod, 'fetchSafe')
+        .mockImplementation(async (url) => {
+          const target = String(url);
+          if (target === deletedSubUrl) {
+            // Simulate user unfollowing while remote fetch is in flight
+            deleteOpmlSubscription(deletedSub.subscription.id);
+            return {
+              response: new Response(
+                `<?xml version="1.0" encoding="UTF-8"?><opml version="2.0"><body><outline text="Deleted Sub Feed" type="rss" xmlUrl="${deletedFeedUrl}" /></body></opml>`,
+                { status: 200, headers: { 'Content-Type': 'text/x-opml' } },
+              ),
+              finalUrl: deletedSubUrl,
+              permanentRedirect: false,
+            };
+          }
+          // Simulate user pausing while remote fetch is in flight
+          updateOpmlSubscription(pausedSub.subscription.id, { enabled: false });
+          return {
+            response: new Response(
+              `<?xml version="1.0" encoding="UTF-8"?><opml version="2.0"><body><outline text="Paused Sub Feed" type="rss" xmlUrl="${pausedFeedUrl}" /></body></opml>`,
+              { status: 200, headers: { 'Content-Type': 'text/x-opml' } },
+            ),
+            finalUrl: pausedSubUrl,
+            permanentRedirect: false,
+          };
+        });
+
+      try {
+        const result = await syncDueOpmlSubscriptions(now);
+        expect(result).toEqual({
+          checked: 2,
+          synced: 0,
+          notModified: 0,
+          failed: 0,
+          added: 0,
+        });
+        expect(
+          db.prepare('SELECT id FROM feeds WHERE url = ?').get(deletedFeedUrl),
+        ).toBeUndefined();
+        expect(
+          db.prepare('SELECT id FROM feeds WHERE url = ?').get(pausedFeedUrl),
+        ).toBeUndefined();
+        expect(getOpmlSubscriptionById(deletedSub.subscription.id)).toBeNull();
+        const pausedAfter = getOpmlSubscriptionById(pausedSub.subscription.id);
+        expect(pausedAfter?.enabled).toBe(false);
+        expect(pausedAfter?.last_synced_at).toBeNull();
+        expect(wakePollerSpy).not.toHaveBeenCalled();
+      } finally {
+        fetchSafeSpy.mockRestore();
+        wakePollerSpy.mockRestore();
+        db.prepare('DELETE FROM opml_subscriptions WHERE url IN (?, ?)').run(
+          deletedSubUrl,
+          pausedSubUrl,
+        );
+        db.prepare('DELETE FROM feeds WHERE url IN (?, ?)').run(
+          deletedFeedUrl,
+          pausedFeedUrl,
         );
       }
     });

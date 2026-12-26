@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount, tick, untrack } from 'svelte';
+  import { refreshAll } from '$app/navigation';
   import { ARTICLE_OPEN_MODES } from '#lib/constants/article-open-modes.ts';
   import { redirectToLoginOnUnauthorized } from '#lib/client/auth.ts';
   import {
@@ -378,6 +379,7 @@
           overflow > 0 ? `${base} (${overflow} deferred to next sync)` : base;
         addToast(blogrollFollowNotice, 'success');
       }
+      await refreshAll();
     } catch {
       blogrollFollowError = 'Could not follow this blogroll.';
       addToast(blogrollFollowError, 'error');
