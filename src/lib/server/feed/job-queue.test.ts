@@ -16870,4 +16870,71 @@ describe('feed job queue', () => {
       'read-unsaved-art',
     );
   });
+
+  it('activates provider cooldown on HTTP 503 ProviderHttpError for ai_process jobs and stops repeating lookups in a single tick', async () => {
+    const {
+      AI_PROCESS_JOB_TYPE,
+      enqueueAiProcess,
+      getProviderCooldown,
+      runDueJobs,
+    } = await import('./job-queue');
+    const { ProviderHttpError } =
+      await import('#lib/server/ai/provider-error.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES ('feed-503-outage', 'https://example.com/503.xml', 'Outage Feed', 1, ?, ?)`,
+    ).run(now, now);
+
+    for (let i = 0; i < 6; i++) {
+      const articleId = `art-503-${i}`;
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, published_at, fetched_at, created_at, updated_at)
+         VALUES (?, 'feed-503-outage', ?, ?, ?, 'Readable article summary text', '<p>Readable body text</p>', ?, ?, ?, ?)`,
+      ).run(
+        articleId,
+        `guid-${i}`,
+        `https://example.com/${articleId}`,
+        `Outage Article ${i}`,
+        now - i * 1000,
+        now,
+        now,
+        now,
+      );
+      enqueueAiProcess(articleId, { feedId: 'feed-503-outage', now });
+    }
+
+    aiMocks.processArticle.mockRejectedValue(
+      new Error('AI analysis failed: catalog unreachable', {
+        cause: new ProviderHttpError(
+          'AI provider catalog (models.dev) is temporarily unreachable.',
+          503,
+        ),
+      }),
+    );
+
+    const runResult = await runDueJobs({ maxJobs: 6, now });
+    // First concurrent wave (up to MAX_CONCURRENT_AI_PROCESS = 3) runs before cooldown blocks the remaining 3 queued jobs
+    expect(runResult.processed).toBeLessThan(6);
+    expect(runResult.retried).toBe(runResult.processed);
+    expect(aiMocks.processArticle).toHaveBeenCalledTimes(runResult.processed);
+    expect(getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now)).toBeGreaterThan(
+      now,
+    );
+
+    // Subsequent tick during cooldown processes 0 jobs
+    const duringCooldown = await runDueJobs({ maxJobs: 6, now: now + 1_000 });
+    expect(duringCooldown.processed).toBe(0);
+    expect(aiMocks.processArticle).toHaveBeenCalledTimes(runResult.processed);
+
+    const skippedCount = db
+      .prepare(
+        "SELECT COUNT(*) AS count FROM article_ai_metadata WHERE analysis_status = 'skipped'",
+      )
+      .get() as { count: number };
+    expect(skippedCount.count).toBe(0);
+  });
 });

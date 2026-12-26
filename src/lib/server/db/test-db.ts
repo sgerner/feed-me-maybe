@@ -69,6 +69,7 @@ export function createTestDb(prefix = 'feed-me-maybe-test-'): TestDbHandle {
       DELETE FROM app_settings
         WHERE key IN (
           'ai_secret_key_fingerprint',
+          'ai_provider_catalog_snapshot',
           'provider_cooldown_ai_process_secret_fingerprint',
           'last_history_prune_at',
           'last_opml_sync_at'

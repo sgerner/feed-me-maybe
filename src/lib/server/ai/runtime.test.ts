@@ -216,10 +216,11 @@ describe('AI runtime configuration', () => {
     expect(authHeaders[1]).toBe('Bearer sk-restored-backup-key');
   });
 
-  it('falls back to custom_base_url when models.dev throws on a cold cache and returns null without one', async () => {
+  it('falls back to custom_base_url when models.dev throws on a cold cache and throws retryable 503 without one', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { encrypt } = await import('./crypto');
     const { getProvider } = await import('./models-dev');
+    const { ProviderHttpError } = await import('./provider-error');
     const { getConfiguredAiClient } = await import('./runtime');
     const db = getDb();
     const now = Date.now();
@@ -246,7 +247,14 @@ describe('AI runtime configuration', () => {
       now,
     );
 
-    await expect(getConfiguredAiClient()).resolves.toBeNull();
+    const outageError = await getConfiguredAiClient().catch((err) => err);
+    expect(outageError).toBeInstanceOf(ProviderHttpError);
+    expect((outageError as InstanceType<typeof ProviderHttpError>).status).toBe(
+      503,
+    );
+    expect(
+      (outageError as InstanceType<typeof ProviderHttpError>).permanent,
+    ).toBe(false);
 
     db.prepare(
       'UPDATE provider_configs SET custom_base_url = ?, model_id = ? WHERE id = ?',
@@ -276,6 +284,150 @@ describe('AI runtime configuration', () => {
       'https://proxy.example.com/v1/chat/completions',
     ]);
     expect(authHeaders).toEqual(['Bearer sk-custom-endpoint-key']);
+  });
+
+  it('persists resolved catalog provider metadata in app_settings, reuses it during outages, ignores invalid snapshots, and keeps unknown providers returning null', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('./crypto');
+    const { getProvider } = await import('./models-dev');
+    const { ProviderHttpError } = await import('./provider-error');
+    const { AI_PROVIDER_CATALOG_SNAPSHOT_SETTING, getConfiguredAiClient } =
+      await import('./runtime');
+    const db = getDb();
+    const now = Date.now();
+
+    vi.mocked(getProvider).mockImplementation((async (id: string) => {
+      if (id === 'openai') {
+        return {
+          id: 'openai',
+          name: 'OpenAI',
+          description: 'Should not be persisted',
+          baseUrl: 'https://api.openai.com/v1',
+          docsUrl: 'https://platform.openai.com/docs',
+          requiredEnvVars: ['OPENAI_API_KEY'],
+          models: [
+            {
+              id: 'o3-mini',
+              name: 'o3-mini',
+              contextWindow: 200_000,
+              inputPrice: 1.1,
+              outputPrice: 4.4,
+              temperature: false,
+              structuredOutput: true,
+              reasoning: true,
+            },
+          ],
+        };
+      }
+      return undefined;
+    }) as never);
+
+    const creds = encrypt(
+      JSON.stringify({
+        apiKey: 'sk-legacy',
+        OPENAI_API_KEY: 'sk-snapshot-key',
+      }),
+    );
+    db.prepare(
+      'INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, NULL, 1, ?, ?)',
+    ).run(
+      'cfg-snapshot',
+      'openai',
+      'o3-mini',
+      creds.encrypted,
+      creds.nonce,
+      now,
+      now,
+    );
+
+    const initialClient = await getConfiguredAiClient();
+    expect(initialClient).not.toBeNull();
+
+    const storedRow = db
+      .prepare('SELECT value FROM app_settings WHERE key = ?')
+      .get(AI_PROVIDER_CATALOG_SNAPSHOT_SETTING) as { value: string };
+    expect(JSON.parse(storedRow.value)).toEqual({
+      provider_id: 'openai',
+      baseUrl: 'https://api.openai.com/v1',
+      requiredEnvVars: ['OPENAI_API_KEY'],
+      model: {
+        id: 'o3-mini',
+        temperature: false,
+        structuredOutput: true,
+        reasoning: true,
+      },
+    });
+
+    // Simulate cold-start catalog outage: client resolves from persisted snapshot with flags & env vars intact
+    vi.mocked(getProvider).mockRejectedValue(
+      new Error('Failed to fetch models.dev: ETIMEDOUT'),
+    );
+    const observedBodies: Array<Record<string, unknown>> = [];
+    const observedAuth: string[] = [];
+    const observedUrls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: unknown, init?: RequestInit) => {
+        observedUrls.push(String(input));
+        observedAuth.push(
+          new Headers(init?.headers).get('authorization') ?? '',
+        );
+        observedBodies.push(JSON.parse(String(init?.body)));
+        return Response.json({
+          choices: [{ finish_reason: 'stop', message: { content: '{}' } }],
+        });
+      }),
+    );
+
+    const fallbackClient = await getConfiguredAiClient();
+    expect(fallbackClient).not.toBeNull();
+    await fallbackClient!.completeChat('sys', 'user', 256, { jsonMode: true });
+    expect(observedUrls).toEqual([
+      'https://api.openai.com/v1/chat/completions',
+    ]);
+    expect(observedAuth).toEqual(['Bearer sk-snapshot-key']);
+    expect(observedBodies[0]).toMatchObject({
+      model: 'o3-mini',
+      max_completion_tokens: 256,
+      reasoning_effort: 'low',
+      response_format: { type: 'json_object' },
+    });
+    expect(observedBodies[0]).not.toHaveProperty('temperature');
+
+    // Malformed, mismatched, non-HTTPS, and loopback baseUrl snapshots are ignored and reject with 503
+    for (const invalidValue of [
+      '{not-json',
+      JSON.stringify({
+        provider_id: 'other-provider',
+        baseUrl: 'https://api.openai.com/v1',
+        requiredEnvVars: ['OPENAI_API_KEY'],
+      }),
+      JSON.stringify({
+        provider_id: 'openai',
+        baseUrl: 'http://api.openai.com/v1',
+        requiredEnvVars: ['OPENAI_API_KEY'],
+      }),
+      JSON.stringify({
+        provider_id: 'openai',
+        baseUrl: 'https://localhost:8443/v1',
+        requiredEnvVars: ['OPENAI_API_KEY'],
+      }),
+    ]) {
+      db.prepare(
+        `INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      ).run(AI_PROVIDER_CATALOG_SNAPSHOT_SETTING, invalidValue, now);
+      await expect(getConfiguredAiClient()).rejects.toSatisfy(
+        (err: unknown) =>
+          err instanceof ProviderHttpError &&
+          err.status === 503 &&
+          !err.permanent,
+      );
+    }
+
+    // Unknown provider (getProvider resolves to undefined) still returns null
+    vi.mocked(getProvider).mockResolvedValue(undefined);
+    await expect(getConfiguredAiClient()).resolves.toBeNull();
   });
 
   it('resolves canonical rotated bearer credentials while preserving non-secret env vars', async () => {
