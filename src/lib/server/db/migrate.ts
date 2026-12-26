@@ -2568,6 +2568,29 @@ const migrations: Migration[] = [
       ensureColumn(db, 'articles', 'snoozed_until', 'INTEGER');
     },
   },
+  {
+    version: 252,
+    name: 'article_translations',
+    apply: (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS article_translations (
+          id TEXT PRIMARY KEY,
+          article_id TEXT NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
+          target_lang TEXT NOT NULL,
+          content_hash TEXT NOT NULL,
+          source_lang TEXT,
+          translated_title TEXT NOT NULL,
+          translated_html TEXT NOT NULL,
+          model TEXT NOT NULL DEFAULT '',
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          UNIQUE(article_id, target_lang, content_hash)
+        );
+        CREATE INDEX IF NOT EXISTS idx_article_translations_article_lang
+          ON article_translations(article_id, target_lang, updated_at DESC);
+      `);
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {

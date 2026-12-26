@@ -57,6 +57,10 @@ import {
   markTrackedReadyRowsWithChangedPromptsStale,
 } from '#lib/server/ai/prompt-snapshots.ts';
 import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
+import {
+  getPreferredReadingLanguage,
+  setPreferredReadingLanguage,
+} from '#lib/server/ai/translation.ts';
 import { redactSecrets } from '#lib/server/ai/redact.ts';
 import { hasExplicitHide } from '#lib/server/preferences.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
@@ -672,6 +676,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     replaceUnreadableCredentials,
     enabled,
     clear,
+    preferredReadingLanguage,
   } = body as {
     providerId: unknown;
     modelId: unknown;
@@ -681,7 +686,46 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     replaceUnreadableCredentials?: unknown;
     enabled?: unknown;
     clear?: unknown;
+    preferredReadingLanguage?: unknown;
   };
+
+  if (
+    preferredReadingLanguage !== undefined &&
+    providerId === undefined &&
+    modelId === undefined &&
+    config === undefined &&
+    customBaseUrl === undefined &&
+    enabled === undefined &&
+    clear === undefined
+  ) {
+    if (typeof preferredReadingLanguage !== 'string') {
+      return Response.json(
+        {
+          error:
+            'Preferred reading language must be a valid BCP-47 language tag (e.g. "en", "es", "ja").',
+        },
+        { status: 400 },
+      );
+    }
+    const normalized = setPreferredReadingLanguage(
+      preferredReadingLanguage,
+      Date.now(),
+      getDb(),
+    );
+    if (!normalized) {
+      return Response.json(
+        {
+          error:
+            'Preferred reading language must be a valid BCP-47 language tag (e.g. "en", "es", "ja").',
+        },
+        { status: 400 },
+      );
+    }
+    return Response.json({
+      success: true,
+      preferredReadingLanguage: normalized,
+    });
+  }
 
   if (
     typeof enabled === 'boolean' &&
@@ -1424,6 +1468,7 @@ export const GET: RequestHandler = async ({ locals }) => {
     hasUnreadableCredentials,
     unreadableProviderIds,
     aiEnabled: setting?.value !== 'false',
+    preferredReadingLanguage: getPreferredReadingLanguage(db),
     aiConfigured: configRows.some(
       (row, index) =>
         hasUsableProviderAuth(

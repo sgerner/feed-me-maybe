@@ -1,0 +1,239 @@
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
+import {
+  computeTranslationContentHash,
+  getCachedArticleTranslation,
+  getPreferredReadingLanguage,
+  resolveArticleTranslationSource,
+  setPreferredReadingLanguage,
+  splitHtmlIntoTranslationChunks,
+  translateArticleWithClient,
+  upsertArticleTranslation,
+} from './translation.ts';
+import {
+  areLanguagesEquivalent,
+  formatLanguageName,
+  getLanguageDirection,
+  isRtlLanguage,
+} from '#lib/utils/language.ts';
+import {
+  createTestDb,
+  insertTestArticle,
+  insertTestFeed,
+  type TestDbHandle,
+} from '#lib/server/db/test-db.ts';
+
+describe('language translation helpers', () => {
+  it('detects RTL languages and script subtags', () => {
+    expect(isRtlLanguage('ar')).toBe(true);
+    expect(isRtlLanguage('ar-EG')).toBe(true);
+    expect(isRtlLanguage('he')).toBe(true);
+    expect(isRtlLanguage('fa')).toBe(true);
+    expect(isRtlLanguage('ur')).toBe(true);
+    expect(isRtlLanguage('az-Arab')).toBe(true);
+    expect(isRtlLanguage('en')).toBe(false);
+    expect(isRtlLanguage('de-DE')).toBe(false);
+    expect(isRtlLanguage('ja')).toBe(false);
+    expect(isRtlLanguage(null)).toBe(false);
+
+    expect(getLanguageDirection('ar')).toBe('rtl');
+    expect(getLanguageDirection('he-IL')).toBe('rtl');
+    expect(getLanguageDirection('en-US')).toBe('ltr');
+    expect(getLanguageDirection('')).toBe('auto');
+  });
+
+  it('compares language equivalence across region subtags and Chinese scripts', () => {
+    expect(areLanguagesEquivalent('en-US', 'en')).toBe(true);
+    expect(areLanguagesEquivalent('de-AT', 'de-DE')).toBe(true);
+    expect(areLanguagesEquivalent('de', 'en')).toBe(false);
+    expect(areLanguagesEquivalent('zh-Hans', 'zh-Hant')).toBe(false);
+    expect(areLanguagesEquivalent('zh-Hans', 'zh-Hans-CN')).toBe(true);
+    expect(areLanguagesEquivalent(null, 'en')).toBe(false);
+  });
+
+  it('formats human-readable language display names', () => {
+    expect(formatLanguageName('de')).toMatch(/German/i);
+    expect(formatLanguageName('ja')).toMatch(/Japanese/i);
+    expect(formatLanguageName('ar')).toMatch(/Arabic/i);
+    expect(formatLanguageName('')).toBe('');
+  });
+});
+
+describe('translation server helpers', () => {
+  let testDb: TestDbHandle;
+
+  beforeAll(() => {
+    testDb = createTestDb('feed-me-maybe-translation-unit-');
+  });
+
+  beforeEach(() => {
+    testDb.reset();
+  });
+
+  afterAll(() => {
+    testDb.cleanup();
+  });
+
+  it('persists and normalizes preferred_reading_language in app_settings', () => {
+    expect(getPreferredReadingLanguage(testDb.db)).toBe('en');
+
+    expect(setPreferredReadingLanguage('  ja-jp  ', 1000, testDb.db)).toBe(
+      'ja-JP',
+    );
+    expect(getPreferredReadingLanguage(testDb.db)).toBe('ja-JP');
+
+    expect(
+      setPreferredReadingLanguage('not a valid tag!!!', 2000, testDb.db),
+    ).toBeNull();
+    expect(getPreferredReadingLanguage(testDb.db)).toBe('ja-JP');
+  });
+
+  it('computes deterministic SHA-256 hashes that change when content updates', () => {
+    const hash1 = computeTranslationContentHash(
+      'Hallo Welt',
+      '<p>Erster Absatz.</p>',
+    );
+    const hash2 = computeTranslationContentHash(
+      'Hallo Welt',
+      '<p>Erster Absatz.</p>',
+    );
+    const hash3 = computeTranslationContentHash(
+      'Hallo Welt',
+      '<p>Aktualisierter Volltext.</p>',
+    );
+
+    expect(hash1).toMatch(/^[a-f0-9]{64}$/);
+    expect(hash1).toBe(hash2);
+    expect(hash3).not.toBe(hash1);
+  });
+
+  it('resolves body from content or falls back to summary', () => {
+    expect(
+      resolveArticleTranslationSource({
+        title: 'Title',
+        content: '<p>Full body</p>',
+        summary: 'Short summary',
+      }),
+    ).toEqual({ title: 'Title', bodyHtml: '<p>Full body</p>' });
+
+    expect(
+      resolveArticleTranslationSource({
+        title: 'Title',
+        content: '   ',
+        summary: '<p>Summary fallback</p>',
+      }),
+    ).toEqual({ title: 'Title', bodyHtml: '<p>Summary fallback</p>' });
+  });
+
+  it('splits large HTML bodies into bounded chunks along block boundaries', () => {
+    const paraA = `<p>${'A'.repeat(180)}</p>`;
+    const paraB = `<p>${'B'.repeat(180)}</p>`;
+    const paraC = `<p>${'C'.repeat(180)}</p>`;
+    const chunks = splitHtmlIntoTranslationChunks(paraA + paraB + paraC, 250);
+
+    expect(chunks.length).toBe(3);
+    expect(chunks[0]).toBe(paraA);
+    expect(chunks[1]).toBe(paraB);
+    expect(chunks[2]).toBe(paraC);
+  });
+
+  it('translates multi-chunk HTML, detects source language, and sanitizes returned HTML', async () => {
+    const completeChatWithMeta = vi
+      .fn()
+      .mockResolvedValueOnce({
+        text: JSON.stringify({
+          source_lang: 'de-DE',
+          translated_title: 'Hello World',
+          translated_html:
+            '<p>First paragraph <a href="https://example.com" onclick="alert(1)">link</a><script>evil()</script></p>',
+        }),
+        model: 'gpt-4o-mini',
+        finishReason: 'stop',
+        usage: { prompt_tokens: 100, completion_tokens: 50 },
+      })
+      .mockResolvedValueOnce({
+        text: JSON.stringify({
+          translated_html:
+            '<p>Second paragraph with <img src="https://example.com/img.png" alt="Chart" onerror="xss()"></p>',
+        }),
+        model: 'gpt-4o-mini',
+        finishReason: 'stop',
+        usage: { prompt_tokens: 80, completion_tokens: 40 },
+      });
+
+    const result = await translateArticleWithClient(
+      { completeChatWithMeta },
+      {
+        title: 'Hallo Welt',
+        bodyHtml: `<p>${'Erster Absatz '.repeat(20)}</p><p>${'Zweiter Absatz '.repeat(20)}</p>`,
+        sourceLang: null,
+        targetLang: 'en',
+        maxChunkChars: 350,
+      },
+    );
+
+    expect(completeChatWithMeta).toHaveBeenCalledTimes(2);
+    expect(result.sourceLang).toBe('de-DE');
+    expect(result.translatedTitle).toBe('Hello World');
+    expect(result.translatedHtml).toContain('First paragraph');
+    expect(result.translatedHtml).toContain('href="https://example.com"');
+    expect(result.translatedHtml).toContain('https://example.com/img.png');
+    expect(result.translatedHtml).not.toContain('<script');
+    expect(result.translatedHtml).not.toContain('onclick');
+    expect(result.translatedHtml).not.toContain('onerror');
+    expect(result.usage).toEqual({
+      prompt_tokens: 180,
+      completion_tokens: 90,
+    });
+  });
+
+  it('caches translations keyed by (article_id, target_lang, content_hash) and invalidates on hash change', () => {
+    const feedId = insertTestFeed(testDb.db, { language: 'de' });
+    const articleId = insertTestArticle(testDb.db, {
+      feedId,
+      title: 'Originaltitel',
+      content: '<p>Originalinhalt</p>',
+      language: 'de',
+    });
+
+    const hash1 = computeTranslationContentHash(
+      'Originaltitel',
+      '<p>Originalinhalt</p>',
+    );
+    const saved = upsertArticleTranslation(
+      {
+        articleId,
+        targetLang: 'en',
+        contentHash: hash1,
+        sourceLang: 'de',
+        translatedTitle: 'Original Title',
+        translatedHtml: '<p>Original content</p><script>alert(1)</script>',
+        model: 'gpt-4o-mini',
+        now: 10_000,
+      },
+      testDb.db,
+    );
+
+    expect(saved.translated_html).not.toContain('<script');
+
+    const hit = getCachedArticleTranslation(articleId, 'en', hash1, testDb.db);
+    expect(hit).not.toBeNull();
+    expect(hit?.translated_title).toBe('Original Title');
+    expect(hit?.source_lang).toBe('de');
+
+    const hash2 = computeTranslationContentHash(
+      'Originaltitel',
+      '<p>Aktualisierter Volltext</p>',
+    );
+    expect(
+      getCachedArticleTranslation(articleId, 'en', hash2, testDb.db),
+    ).toBeNull();
+  });
+});

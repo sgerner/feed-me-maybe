@@ -34,7 +34,13 @@
     type ShortcutKeyEvent,
     type ShortcutShellContext,
   } from '#lib/utils/keyboard-shortcuts.ts';
-  import { resolveArticleLanguage } from '#lib/utils/language.ts';
+  import {
+    areLanguagesEquivalent,
+    DEFAULT_PREFERRED_READING_LANGUAGE,
+    formatLanguageName,
+    getLanguageDirection,
+    resolveArticleLanguage,
+  } from '#lib/utils/language.ts';
   import {
     formatEnclosureDuration,
     formatEnclosureSize,
@@ -405,6 +411,18 @@
     reading_checkpoint_updated_at?: number | null;
   };
 
+  type ArticleTranslationData = {
+    article_id: string;
+    target_lang: string;
+    source_lang: string | null;
+    content_hash: string;
+    translated_title: string;
+    translated_html: string;
+    model: string;
+    created_at: number;
+    updated_at: number;
+  };
+
   let {
     data: pageData,
   }: {
@@ -418,6 +436,8 @@
       markedReadOnOpen?: boolean;
       crawlStatus?: ReaderCrawlStatus;
       canSummarize?: boolean;
+      preferredReadingLanguage?: string;
+      cachedTranslation?: ArticleTranslationData | null;
       previousServerStateAt?: number | null;
       serverStateAt?: number | null;
       previousServerRevision?: number;
@@ -642,6 +662,19 @@
   let lastSummarizeForce = $state(false);
   let summarizeController: AbortController | null = null;
   let summarizeArticleButtonEl = $state<HTMLButtonElement | null>(null);
+  let activeTranslation = $state<ArticleTranslationData | null>(
+    untrack(() => pageData.cachedTranslation ?? null),
+  );
+  let showTranslation = $state(false);
+  let translating = $state(false);
+  let translateError = $state('');
+  let translateUnauthorized = $state(false);
+  let translateErrorStatus = $state<number | null>(null);
+  let translateRetryable = $state(true);
+  let translateRetryAt = $state<number | null>(null);
+  let lastTranslateForce = $state(false);
+  let translateController: AbortController | null = null;
+  let translateArticleButtonEl = $state<HTMLButtonElement | null>(null);
 
   function formatSummarizeRetryTime(retryAt: number | null): string | null {
     if (
@@ -669,6 +702,14 @@
     const retryAfter = formatSummarizeRetryTime(summarizeRetryAt);
     if (!retryAfter) return summarizeError;
     const trimmed = summarizeError.trim();
+    const needsPeriod = !/[.!?]$/.test(trimmed);
+    return `${trimmed}${needsPeriod ? '.' : ''} Try again after ${retryAfter}.`;
+  });
+  const translateErrorDisplay = $derived.by(() => {
+    if (!translateError) return '';
+    const retryAfter = formatSummarizeRetryTime(translateRetryAt);
+    if (!retryAfter) return translateError;
+    const trimmed = translateError.trim();
     const needsPeriod = !/[.!?]$/.test(trimmed);
     return `${trimmed}${needsPeriod ? '.' : ''} Try again after ${retryAfter}.`;
   });
@@ -1007,10 +1048,15 @@
     }
     return feedHtmlContent ?? null;
   });
+  const isShowingTranslation = $derived(
+    showTranslation && activeTranslation !== null,
+  );
   const displayArticleTitle = $derived(
-    activeContentSource === 'archive' && effectiveArchiveTitle
-      ? effectiveArchiveTitle
-      : article.title,
+    isShowingTranslation && activeTranslation?.translated_title
+      ? activeTranslation.translated_title
+      : activeContentSource === 'archive' && effectiveArchiveTitle
+        ? effectiveArchiveTitle
+        : article.title,
   );
   let showArticleChanges = $state(false);
   let feedCommentaryOpen = $state(true);
@@ -1101,6 +1147,12 @@
       mode !== 'proxy' &&
       hasReadableArticleText,
   );
+  const canManualTranslate = $derived(
+    mode !== 'iframe' && mode !== 'proxy' && hasReadableArticleText,
+  );
+  const preferredReadingLanguage = $derived(
+    pageData.preferredReadingLanguage || DEFAULT_PREFERRED_READING_LANGUAGE,
+  );
   const hasStaleSummaryAfterUpgrade = $derived(
     bodyUpgradedClientSide &&
       canManualSummarize &&
@@ -1138,6 +1190,41 @@
     resolveArticleLanguage(article.language, article.feed_language) ??
       undefined,
   );
+  const isForeignLanguageArticle = $derived(
+    Boolean(
+      resolvedArticleLang &&
+      !areLanguagesEquivalent(resolvedArticleLang, preferredReadingLanguage),
+    ),
+  );
+  const effectiveArticleLang = $derived(
+    isShowingTranslation && activeTranslation?.target_lang
+      ? activeTranslation.target_lang
+      : resolvedArticleLang,
+  );
+  const effectiveArticleDir = $derived<'rtl' | 'ltr' | 'auto'>(
+    isShowingTranslation && activeTranslation?.target_lang
+      ? getLanguageDirection(activeTranslation.target_lang)
+      : 'auto',
+  );
+  const translationSourceLabel = $derived(
+    formatLanguageName(activeTranslation?.source_lang ?? resolvedArticleLang) ||
+      activeTranslation?.source_lang ||
+      resolvedArticleLang ||
+      '',
+  );
+  const translationTargetLabel = $derived(
+    formatLanguageName(
+      activeTranslation?.target_lang ?? preferredReadingLanguage,
+    ) ||
+      activeTranslation?.target_lang ||
+      preferredReadingLanguage,
+  );
+  $effect(() => {
+    if (bodyUpgradedClientSide && activeTranslation) {
+      activeTranslation = null;
+      showTranslation = false;
+    }
+  });
   const resolvedEnclosure = $derived(resolveReaderEnclosure(article));
   const isAudioEnclosure = $derived(resolvedEnclosure?.kind === 'audio');
   const rootAudioState = getAudioPlayerState();
@@ -1431,7 +1518,7 @@
   const articleLangHint = $derived.by(() => {
     if (typeof document === 'undefined') return null;
     return (
-      resolvedArticleLang ||
+      effectiveArticleLang ||
       articleContentEl?.getAttribute('lang') ||
       readerArticleEl?.getAttribute('lang') ||
       document.documentElement.lang ||
@@ -2688,8 +2775,19 @@
       loadFullTextController = null;
       summarizeController?.abort();
       summarizeController = null;
+      translateController?.abort();
+      translateController = null;
       fetchedContent = null;
       fetchedAiSummary = undefined;
+      activeTranslation = pageData.cachedTranslation ?? null;
+      showTranslation = false;
+      translating = false;
+      translateError = '';
+      translateUnauthorized = false;
+      translateErrorStatus = null;
+      translateRetryable = true;
+      translateRetryAt = null;
+      lastTranslateForce = false;
       crawledImageUrl = null;
       crawledReadingTimeMinutes = undefined;
       crawlStatus = pageData.crawlStatus ?? 'idle';
@@ -2942,13 +3040,15 @@
       : '',
   );
   const renderedArticleContent = $derived(
-    activeBodyContent
-      ? renderContent(
-          activeBodyContent,
-          primaryExternalHref,
-          activeContentSource === 'archive' ? effectiveArchiveUrl : undefined,
-        )
-      : '',
+    isShowingTranslation && activeTranslation
+      ? renderContent(activeTranslation.translated_html, primaryExternalHref)
+      : activeBodyContent
+        ? renderContent(
+            activeBodyContent,
+            primaryExternalHref,
+            activeContentSource === 'archive' ? effectiveArchiveUrl : undefined,
+          )
+        : '',
   );
   const renderedSummaryFallback = $derived(
     !activeBodyContent && article.summary
@@ -3577,6 +3677,15 @@
         summarizeRetryAt = null;
         summarizeError = OFFLINE_AI_SUMMARY_NOTICE;
       }
+      if (translateController) {
+        translateController.abort(READER_OFFLINE_ABORT_REASON);
+        translateUnauthorized = false;
+        translateErrorStatus = null;
+        translateRetryable = true;
+        translateRetryAt = null;
+        translateError =
+          'Offline mode: connect to the network to translate this article.';
+      }
       void refreshCachedArticleIds();
     };
 
@@ -3759,6 +3868,8 @@
       loadFullTextController = null;
       summarizeController?.abort();
       summarizeController = null;
+      translateController?.abort();
+      translateController = null;
       stopSpeech({ restoreFocus: false });
     };
   });
@@ -7247,6 +7358,19 @@
       return true;
     }
 
+    if (
+      !event.shiftKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey &&
+      event.key.toLowerCase() === 'q'
+    ) {
+      if (!canManualTranslate || lightboxOpen) return false;
+      event.preventDefault();
+      void toggleTranslation();
+      return true;
+    }
+
     if (event.key === 'F') {
       if (!parentFeedHref) return false;
       event.preventDefault();
@@ -8567,6 +8691,150 @@
     }
   }
 
+  async function toggleTranslation() {
+    if (translating || !canManualTranslate) return;
+    if (isShowingTranslation) {
+      showTranslation = false;
+      translateError = '';
+      return;
+    }
+    if (activeTranslation && !bodyUpgradedClientSide) {
+      showArticleChanges = false;
+      showTranslation = true;
+      translateError = '';
+      return;
+    }
+    await translateArticle({ force: false });
+  }
+
+  async function translateArticle(options: { force?: boolean } = {}) {
+    if (translating || !canManualTranslate) return;
+    if (isOfflineReader) {
+      translateUnauthorized = false;
+      translateErrorStatus = null;
+      translateRetryable = true;
+      translateRetryAt = null;
+      translateError =
+        'Offline mode: connect to the network to translate this article.';
+      return;
+    }
+    const requestedId = article.id;
+    const focusOrigin =
+      (typeof document !== 'undefined' &&
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null) ?? translateArticleButtonEl;
+    const focusGuard = createFocusGuard(focusOrigin);
+    const force = options.force === true;
+    lastTranslateForce = force;
+    translateController?.abort();
+    const controller = new AbortController();
+    translateController = controller;
+    if (focusOrigin?.closest('[data-translate-error]')) {
+      focusGuard.focusInterim(() => translateArticleButtonEl);
+    }
+    translating = true;
+    translateError = '';
+    translateUnauthorized = false;
+    translateErrorStatus = null;
+    translateRetryable = true;
+    translateRetryAt = null;
+
+    try {
+      const response = await fetchWithCsrf(
+        `/api/articles/${encodeURIComponent(requestedId)}/translate`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            force,
+            targetLang: preferredReadingLanguage,
+          }),
+          signal: controller.signal,
+          timeoutMs: READER_SUMMARY_FETCH_TIMEOUT_MS,
+        },
+      );
+      if (response.status === 401) {
+        markSessionExpired();
+        if (controller.signal.aborted || article.id !== requestedId) return;
+        translateUnauthorized = true;
+        translateErrorStatus = 401;
+        translateRetryable = false;
+        translateRetryAt = null;
+        translateError = 'Session expired — sign in to translate this article.';
+      } else {
+        const result = (await response.json().catch(() => ({}))) as {
+          translation?: ArticleTranslationData | null;
+          error?: string;
+          retryable?: boolean;
+          retryAt?: number;
+        };
+        if (controller.signal.aborted || article.id !== requestedId) return;
+        if (!response.ok) {
+          translateErrorStatus = response.status;
+          translateRetryable =
+            typeof result.retryable === 'boolean'
+              ? result.retryable
+              : response.status !== 422 && response.status !== 409;
+          translateRetryAt =
+            typeof result.retryAt === 'number' &&
+            Number.isFinite(result.retryAt)
+              ? result.retryAt
+              : null;
+          translateError = result.error || 'Could not translate article.';
+        } else if (
+          result.translation &&
+          typeof result.translation.translated_html === 'string'
+        ) {
+          clearSessionExpired();
+          activeTranslation = result.translation;
+          showArticleChanges = false;
+          showTranslation = true;
+          translateError = '';
+          translateUnauthorized = false;
+          translateErrorStatus = null;
+          translateRetryable = true;
+          translateRetryAt = null;
+        } else {
+          translateErrorStatus = response.status;
+          translateRetryable = true;
+          translateRetryAt = null;
+          translateError = 'AI provider returned an empty translation.';
+        }
+      }
+    } catch (error) {
+      if (controller.signal.aborted || article.id !== requestedId) return;
+      translateErrorStatus = null;
+      translateRetryable = true;
+      translateRetryAt = null;
+      translateError = formatAiSummaryFetchError(error).replace(
+        /summary/gi,
+        'translation',
+      );
+    } finally {
+      if (translateController === controller) {
+        translateController = null;
+      }
+      if (article.id === requestedId) {
+        translating = false;
+      }
+    }
+    if (
+      (!controller.signal.aborted ||
+        controller.signal.reason === READER_OFFLINE_ABORT_REASON) &&
+      !isReaderDestroyed &&
+      article.id === requestedId &&
+      focusGuard.hadFocus
+    ) {
+      await tick();
+      if (!isReaderDestroyed && article.id === requestedId) {
+        focusGuard.restore(() =>
+          focusOrigin?.isConnected ? focusOrigin : translateArticleButtonEl,
+        );
+      }
+    }
+  }
+
   const iframeUrl = $derived(
     mode === 'proxy'
       ? `/api/proxy?url=${encodeURIComponent(primaryExternalHref)}`
@@ -9144,6 +9412,52 @@
                 {/if}
               </button>
             {/if}
+            {#if canManualTranslate}
+              <button
+                bind:this={translateArticleButtonEl}
+                type="button"
+                data-translate-article
+                data-translate-highlighted={isForeignLanguageArticle &&
+                !isShowingTranslation
+                  ? 'true'
+                  : undefined}
+                class="btn inline-flex items-center gap-2 {isShowingTranslation ||
+                isForeignLanguageArticle
+                  ? 'preset-tonal-primary'
+                  : 'preset-outlined-surface-300-700'} {translating
+                  ? 'cursor-not-allowed opacity-65'
+                  : ''}"
+                aria-disabled={translating}
+                aria-busy={translating}
+                onclick={(event) =>
+                  runGuardedButtonClick(event, translating, () => {
+                    void toggleTranslation();
+                  })}
+                onkeydown={(event) => {
+                  guardAriaDisabledKeydown(event, translating);
+                }}
+              >
+                {#if translating}
+                  <span
+                    class="inline-block h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-current border-t-transparent"
+                    aria-hidden="true"
+                  ></span>
+                  <span>Translating…</span>
+                {:else}
+                  <span>
+                    {isShowingTranslation ? 'Show original' : 'Translate'}
+                  </span>
+                  <kbd
+                    class="rounded-none border px-1.5 py-0.5 font-mono text-[11px] {isShowingTranslation ||
+                    isForeignLanguageArticle
+                      ? 'border-current/30 bg-current/10 text-current'
+                      : 'border-[var(--fmm-rule)] bg-[var(--fmm-surface)] opacity-75'}"
+                  >
+                    Q
+                  </kbd>
+                {/if}
+              </button>
+            {/if}
           </div>
         </div>
         {#if mode === 'app' && crawlStatus === 'pending' && !hasLoadedFullText && !fetchingContent}
@@ -9294,6 +9608,46 @@
             </div>
           </div>
         {/if}
+        {#if translateError}
+          <div
+            role="alert"
+            data-translate-error
+            class="flex w-full flex-wrap items-center justify-between gap-3 rounded-none border px-3.5 py-2.5 text-xs"
+            style="color: var(--fmm-error-fg); border-color: color-mix(in oklch, var(--color-error-400) 30%, transparent); background: color-mix(in oklch, var(--color-error-500) 12%, transparent);"
+          >
+            <span>{translateErrorDisplay}</span>
+            <div class="flex flex-wrap items-center gap-2">
+              {#if translateUnauthorized || translateErrorStatus === 401}
+                <a
+                  href={readerSignInHref}
+                  class="btn btn-sm preset-tonal-surface no-underline"
+                >
+                  Sign in
+                </a>
+              {:else}
+                {#if translateErrorStatus === 409 || translateErrorStatus === 429}
+                  <a
+                    href="/settings/ai"
+                    class="btn btn-sm preset-tonal-surface no-underline"
+                  >
+                    Open AI settings
+                  </a>
+                {/if}
+                {#if translateRetryable && canManualTranslate}
+                  <button
+                    type="button"
+                    data-retry-translate
+                    class="btn btn-sm preset-tonal-surface"
+                    onclick={() =>
+                      void translateArticle({ force: lastTranslateForce })}
+                  >
+                    Retry
+                  </button>
+                {/if}
+              {/if}
+            </div>
+          </div>
+        {/if}
         {#if mode === 'archive' && pageData.archiveFailed && !archiveSnapshotConfirmed}
           <div
             role="status"
@@ -9340,8 +9694,8 @@
 
       <div
         bind:this={readerArticleEl}
-        lang={resolvedArticleLang}
-        dir="auto"
+        lang={effectiveArticleLang}
+        dir={effectiveArticleDir}
         class="px-4 pt-4 pb-8 md:p-8 md:pb-24"
         style="--reader-font-scale: {fontScale};"
       >
@@ -10398,6 +10752,54 @@
           </details>
         {/if}
 
+        {#if isShowingTranslation && activeTranslation}
+          <div
+            role="status"
+            data-translation-banner
+            data-tts-ignore
+            dir="ltr"
+            class="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-none border px-3.5 py-2 text-xs"
+            style="color: var(--color-primary-200); border-color: color-mix(in oklch, var(--color-primary-400) 28%, transparent); background: color-mix(in oklch, var(--color-primary-500) 10%, transparent);"
+          >
+            <span>
+              {#if translationSourceLabel}
+                Translated from <strong>{translationSourceLabel}</strong> to
+                <strong>{translationTargetLabel}</strong>
+              {:else}
+                Translated to <strong>{translationTargetLabel}</strong>
+              {/if}
+            </span>
+            <div class="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                data-translation-show-original
+                class="btn btn-sm preset-tonal-surface"
+                onclick={() => {
+                  showTranslation = false;
+                }}
+              >
+                Show original
+              </button>
+              <button
+                type="button"
+                data-translation-retranslate
+                class="btn btn-sm preset-outlined-surface-300-700"
+                aria-disabled={translating}
+                aria-busy={translating}
+                onclick={(event) =>
+                  runGuardedButtonClick(event, translating, () => {
+                    void translateArticle({ force: true });
+                  })}
+                onkeydown={(event) => {
+                  guardAriaDisabledKeydown(event, translating);
+                }}
+              >
+                Retranslate
+              </button>
+            </div>
+          </div>
+        {/if}
+
         <div
           id="reader-article-panel"
           role={showSourceSwitcher ? 'tabpanel' : undefined}
@@ -10406,8 +10808,8 @@
             : undefined}
           class="prose prose-glass max-w-none min-w-0 overflow-x-auto break-words"
           bind:this={articleContentEl}
-          lang={resolvedArticleLang}
-          dir="auto"
+          lang={effectiveArticleLang}
+          dir={effectiveArticleDir}
           style="--reader-font-scale: {readerTypographyVars[
             '--reader-font-scale'
           ]}; --reader-font-family: {readerTypographyVars[
@@ -10416,7 +10818,10 @@
             '--reader-line-height'
           ]}; font-size: {(fontScale * 1.125).toFixed(3)}rem;"
         >
-          {#if isShowingArticleChanges && bodyDiffParagraphs}
+          {#if isShowingTranslation && activeTranslation}
+            <!-- eslint-disable-next-line svelte/no-at-html-tags -->
+            {@html renderedArticleContent}
+          {:else if isShowingArticleChanges && bodyDiffParagraphs}
             <div class="reader-diff-view" data-article-diff-body>
               <div class="reader-diff-banner" data-tts-ignore>
                 <span>

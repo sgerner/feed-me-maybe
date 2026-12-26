@@ -13,6 +13,12 @@
     type SavedProviderSummary,
   } from '#lib/client/ai-settings-state.ts';
   import LoadingState from '#lib/components/LoadingState.svelte';
+  import {
+    DEFAULT_PREFERRED_READING_LANGUAGE,
+    PREFERRED_READING_LANGUAGE_OPTIONS,
+    normalizeBcp47Tag,
+  } from '#lib/utils/language.ts';
+  import { syncSelectElementValue } from '#lib/utils/reader-tts.ts';
   import { safeFeedSiteUrl } from '#lib/utils/article-links.ts';
   import {
     createFocusGuard,
@@ -62,6 +68,16 @@
   let hasUnreadableCredentials = $state(false);
   let unreadableProviderIds = $state<string[]>([]);
   let savingAiEnabled = $state(false);
+  let preferredReadingLanguage = $state(DEFAULT_PREFERRED_READING_LANGUAGE);
+  let savedPreferredReadingLanguage = $state(
+    DEFAULT_PREFERRED_READING_LANGUAGE,
+  );
+  let customLanguageMode = $state(false);
+  let customLanguageInput = $state('');
+  let savingPreferredLanguage = $state(false);
+  let languageFeedback = $state<{ message: string; isError: boolean } | null>(
+    null,
+  );
   let aiStatusMessage = $state('');
   let toggleFeedback = $state<{ message: string; isError: boolean } | null>(
     null,
@@ -181,6 +197,19 @@
 
   function applyConfigData(data: Record<string, any>) {
     aiEnabled = data.aiEnabled !== false;
+    const loadedPreferredLang =
+      normalizeBcp47Tag(
+        typeof data.preferredReadingLanguage === 'string'
+          ? data.preferredReadingLanguage
+          : null,
+      ) ?? DEFAULT_PREFERRED_READING_LANGUAGE;
+    savedPreferredReadingLanguage = loadedPreferredLang;
+    preferredReadingLanguage = loadedPreferredLang;
+    const isPresetLanguage = PREFERRED_READING_LANGUAGE_OPTIONS.some(
+      (opt) => opt.code.toLowerCase() === loadedPreferredLang.toLowerCase(),
+    );
+    customLanguageMode = !isPresetLanguage;
+    customLanguageInput = isPresetLanguage ? '' : loadedPreferredLang;
     aiConfigured = Boolean(data.aiConfigured);
     analysisCounts = data.analysisCounts || analysisCounts;
     aiJobCounts = data.aiJobCounts || aiJobCounts;
@@ -469,6 +498,75 @@
       };
     } finally {
       savingAiEnabled = false;
+    }
+  }
+
+  function handlePreferredLanguageSelect(event: Event) {
+    const select = event.currentTarget as HTMLSelectElement;
+    languageFeedback = null;
+    if (select.value === '__custom__') {
+      customLanguageMode = true;
+      customLanguageInput =
+        customLanguageInput || savedPreferredReadingLanguage;
+    } else {
+      customLanguageMode = false;
+      preferredReadingLanguage = select.value;
+    }
+  }
+
+  async function savePreferredReadingLanguage(event?: Event) {
+    event?.preventDefault();
+    if (savingPreferredLanguage) return;
+    const candidate = customLanguageMode
+      ? customLanguageInput.trim()
+      : preferredReadingLanguage.trim();
+    const normalized = normalizeBcp47Tag(candidate);
+    if (!normalized) {
+      languageFeedback = {
+        message:
+          'Enter a valid BCP-47 language tag (for example "en", "es", "ja", or "zh-Hans").',
+        isError: true,
+      };
+      return;
+    }
+    savingPreferredLanguage = true;
+    languageFeedback = null;
+    try {
+      const response = await fetchWithCsrf('/api/ai/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ preferredReadingLanguage: normalized }),
+      });
+      const result = (await response.json().catch(() => ({}))) as {
+        preferredReadingLanguage?: string;
+        error?: string;
+      };
+      if (!response.ok) {
+        languageFeedback = {
+          message: result.error || 'Could not save preferred reading language.',
+          isError: true,
+        };
+        return;
+      }
+      const persisted = result.preferredReadingLanguage || normalized;
+      savedPreferredReadingLanguage = persisted;
+      preferredReadingLanguage = persisted;
+      const isPreset = PREFERRED_READING_LANGUAGE_OPTIONS.some(
+        (opt) => opt.code.toLowerCase() === persisted.toLowerCase(),
+      );
+      customLanguageMode = !isPreset;
+      customLanguageInput = isPreset ? '' : persisted;
+      languageFeedback = {
+        message: `Preferred reading language saved (${persisted}).`,
+        isError: false,
+      };
+    } catch {
+      languageFeedback = {
+        message: 'Could not save preferred reading language.',
+        isError: true,
+      };
+    } finally {
+      savingPreferredLanguage = false;
     }
   }
 
@@ -938,6 +1036,94 @@
           />
           <span>{aiEnabled ? 'Enabled' : 'Paused'}</span>
         </label>
+      </div>
+
+      <div class="border-t border-[var(--fmm-rule)] pt-5">
+        <form
+          class="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between"
+          onsubmit={savePreferredReadingLanguage}
+        >
+          <div class="min-w-0 flex-1 space-y-1.5">
+            <label
+              for="preferred-reading-language"
+              class="block text-sm font-semibold text-[var(--fmm-ink)]"
+            >
+              Preferred reading language
+            </label>
+            <p class="max-w-2xl text-xs opacity-70">
+              Target language for inline article translation in the reader view
+              (shortcut <kbd class="font-mono">Q</kbd>).
+            </p>
+            <div class="mt-2 flex flex-wrap items-center gap-2">
+              <select
+                id="preferred-reading-language"
+                data-preferred-reading-language
+                class="select w-full max-w-xs text-sm"
+                use:syncSelectElementValue={{
+                  value: customLanguageMode
+                    ? '__custom__'
+                    : preferredReadingLanguage,
+                }}
+                onchange={handlePreferredLanguageSelect}
+              >
+                {#each PREFERRED_READING_LANGUAGE_OPTIONS as option (option.code)}
+                  <option
+                    value={option.code}
+                    selected={!customLanguageMode &&
+                      preferredReadingLanguage.toLowerCase() ===
+                        option.code.toLowerCase()}
+                  >
+                    {option.label}
+                  </option>
+                {/each}
+                <option value="__custom__" selected={customLanguageMode}>
+                  Custom BCP-47 tag…
+                </option>
+              </select>
+              {#if customLanguageMode}
+                <input
+                  type="text"
+                  id="preferred-reading-language-custom"
+                  data-preferred-reading-language-custom
+                  class="input w-40 text-sm"
+                  placeholder="e.g. pt-BR"
+                  aria-label="Custom BCP-47 language tag"
+                  bind:value={customLanguageInput}
+                />
+              {/if}
+              <button
+                type="submit"
+                data-save-preferred-language
+                class="btn preset-tonal-primary btn-sm"
+                aria-disabled={savingPreferredLanguage}
+                aria-busy={savingPreferredLanguage}
+                onclick={(event) => {
+                  if (guardAriaDisabledClick(event, savingPreferredLanguage)) {
+                    return;
+                  }
+                }}
+                onkeydown={(event) =>
+                  guardAriaDisabledKeydown(event, savingPreferredLanguage)}
+              >
+                {savingPreferredLanguage ? 'Saving…' : 'Save language'}
+              </button>
+            </div>
+          </div>
+        </form>
+        {#if languageFeedback}
+          <div
+            id="ai-language-feedback"
+            data-language-feedback
+            class="mt-3 rounded-none border px-4 py-2.5 text-sm {languageFeedback.isError
+              ? 'border-[var(--fmm-error-border)] bg-[var(--fmm-error-bg)] text-[var(--fmm-error-fg)]'
+              : 'border-[var(--fmm-success-border)] bg-[var(--fmm-success-bg)] text-[var(--fmm-success-fg)]'}"
+            role={languageFeedback.isError ? 'alert' : 'status'}
+            aria-live={languageFeedback.isError ? 'assertive' : 'polite'}
+            aria-atomic="true"
+          >
+            {languageFeedback.message}
+          </div>
+        {/if}
       </div>
 
       {#if toggleFeedback}
