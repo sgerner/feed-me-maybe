@@ -373,7 +373,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       if (action === 'enable') {
         const candidateRows = db
           .prepare(
-            `SELECT id, enabled, poll_suspended_reason, auth_password, cookie_header FROM feeds
+            `SELECT id, enabled, poll_suspended_reason, auth_password, cookie_header, custom_headers FROM feeds
              WHERE id IN (${allowedPlaceholders})
                AND (enabled = 0 OR COALESCE(poll_suspended_reason, '') != '')`,
           )
@@ -383,6 +383,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
           poll_suspended_reason: string | null;
           auth_password: string | null;
           cookie_header: string | null;
+          custom_headers: string | null;
         }>;
         if (candidateRows.length === 0) {
           return 0;
@@ -518,7 +519,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
         const activeRows = (
           db
             .prepare(
-              `SELECT id, poll_suspended_reason, auth_password, cookie_header
+              `SELECT id, poll_suspended_reason, auth_password, cookie_header, custom_headers
                FROM feeds WHERE id IN (${allowedPlaceholders}) AND enabled = 1`,
             )
             .all(...allowedFeedIds) as Array<{
@@ -526,6 +527,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
             poll_suspended_reason: string | null;
             auth_password: string | null;
             cookie_header: string | null;
+            custom_headers: string | null;
           }>
         ).filter(
           (row) => !isPermanentConfigSuspendedReason(row.poll_suspended_reason),

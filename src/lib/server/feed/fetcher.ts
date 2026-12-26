@@ -9,6 +9,7 @@ import {
   MAX_DIAGNOSTIC_ERROR_LENGTH,
   redactBoundedSecrets,
 } from '#lib/server/ai/redact.ts';
+import { applyCustomHeadersToRecord } from '#lib/server/feed-auth.ts';
 import {
   decodeHtmlEntities,
   decodeXmlBytes,
@@ -42,6 +43,7 @@ import {
   type ArticleBodyOrigin,
 } from './body-origin.ts';
 import { extractHtmlIconUrl } from './favicon.ts';
+import { isSupportedChaptersMimeType } from '#lib/utils/podcast-chapters.ts';
 import {
   parseMicroformatsFeed,
   type ParsedMicroformatsFeed,
@@ -114,6 +116,8 @@ export interface FetchedItem {
   enclosureKind?: EnclosureKind;
   enclosureLength?: number;
   enclosureDurationSeconds?: number;
+  enclosureChaptersUrl?: string;
+  enclosureChaptersType?: string;
   externalUrl?: string;
   commentsUrl?: string;
   language?: string;
@@ -216,6 +220,7 @@ const parser: FeedParser = new Parser({
       ['dc:date', 'dcDate'],
       ['dc:language', 'dcLanguage'],
       ['itunes:duration', 'itunesDuration'],
+      ['podcast:chapters', 'podcastChapters', { keepArray: true }],
     ],
   },
 });
@@ -530,6 +535,59 @@ function pickPrimaryEnclosure(options: {
   }
 
   return {};
+}
+
+function extractPodcastChapters(
+  raw: unknown,
+  itemBase: string,
+): {
+  enclosureChaptersUrl?: string;
+  enclosureChaptersType?: string;
+} {
+  const entries = Array.isArray(raw) ? raw : raw ? [raw] : [];
+  let fallback: {
+    enclosureChaptersUrl: string;
+    enclosureChaptersType?: string;
+  } | null = null;
+
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object') continue;
+    const record = entry as {
+      $?: { url?: unknown; type?: unknown };
+      url?: unknown;
+      type?: unknown;
+    };
+    const rawUrl = record.$?.url ?? record.url;
+    if (typeof rawUrl !== 'string' || !rawUrl.trim()) continue;
+    const safeUrl = safeHttpUrl(rawUrl, itemBase);
+    if (!safeUrl) continue;
+
+    const rawType = record.$?.type ?? record.type;
+    const hasExplicitType =
+      typeof rawType === 'string' && rawType.trim().length > 0;
+    const normalizedType = hasExplicitType
+      ? normalizeEnclosureType(rawType)
+      : null;
+    if (hasExplicitType && !isSupportedChaptersMimeType(normalizedType)) {
+      continue;
+    }
+
+    if (normalizedType === 'application/json+chapters') {
+      return {
+        enclosureChaptersUrl: safeUrl,
+        enclosureChaptersType: normalizedType,
+      };
+    }
+
+    if (!fallback) {
+      fallback = {
+        enclosureChaptersUrl: safeUrl,
+        ...(normalizedType ? { enclosureChaptersType: normalizedType } : {}),
+      };
+    }
+  }
+
+  return fallback ?? {};
 }
 
 function extractXmlLink(value: unknown): string {
@@ -1041,6 +1099,27 @@ function readAtomRootTag(
 
 export function hasAtomRootElement(xml: string): boolean {
   return readAtomRootTag(xml) !== null;
+}
+
+function hasRssOrRdfRootElement(xml: string): boolean {
+  const rootStart = skipXmlProlog(xml);
+  if (rootStart === -1) return false;
+  const tagStart = rootStart + 1;
+  const tagLength = matchesIgnoreCase(xml, tagStart, 'rss')
+    ? 3
+    : matchesIgnoreCase(xml, tagStart, 'rdf:rdf')
+      ? 7
+      : 0;
+  if (tagLength === 0) return false;
+  const boundaryIndex = tagStart + tagLength;
+  if (boundaryIndex >= xml.length) return false;
+  const boundaryCode = xml.charCodeAt(boundaryIndex);
+  return (
+    boundaryCode === 0x3e /* > */ ||
+    (boundaryCode === 0x2f /* / */ &&
+      xml.charCodeAt(boundaryIndex + 1) === 0x3e) /* > */ ||
+    isXmlWhitespace(xml, boundaryIndex)
+  );
 }
 
 function hasClosedRootElement(
@@ -2523,7 +2602,8 @@ function toMicroformatsFeedResult(
       contentBase: baseUrl,
       mediaContent: item.imageUrl ? { url: item.imageUrl } : undefined,
       categories: item.categories,
-      isoDate: item.published || item.updated,
+      pubDate: item.publishedAt?.toISOString() || item.published,
+      isoDate: item.updated,
     })),
   };
 }
@@ -2557,10 +2637,12 @@ export async function fetchFeed(
     fallbackProxyBaseUrl?: string;
     discover?: boolean;
     adoptSelfLink?: boolean;
+    allowMicroformats?: boolean;
     deadline?: AbortSignal;
     authorization?: string;
     cookie?: string;
     userAgent?: string;
+    customHeaders?: Record<string, string>;
   } = {},
 ): Promise<FetchResult> {
   try {
@@ -2594,8 +2676,8 @@ export async function fetchFeed(
     const headers: Record<string, string> = {
       'User-Agent': options.userAgent?.trim() || 'FeedMeMaybe/1.0 RSS Reader',
       Accept: options.discover
-        ? 'text/html, application/xhtml+xml, application/rss+xml;q=0.9, application/atom+xml;q=0.9, application/feed+json;q=0.9, application/xml;q=0.8, text/xml;q=0.8, application/json;q=0.7'
-        : 'application/rss+xml, application/atom+xml, application/feed+json, application/json, application/xml, text/xml',
+        ? 'text/html, application/xhtml+xml, text/mf2+html, application/rss+xml;q=0.9, application/atom+xml;q=0.9, application/feed+json;q=0.9, application/xml;q=0.8, text/xml;q=0.8, application/json;q=0.7'
+        : 'application/rss+xml, application/atom+xml, application/feed+json, application/json, application/xml, text/xml, text/mf2+html;q=0.7, text/html;q=0.5, application/xhtml+xml;q=0.5',
     };
 
     if (options.authorization) {
@@ -2604,6 +2686,9 @@ export async function fetchFeed(
     if (options.cookie) {
       headers['Cookie'] = options.cookie;
     }
+    applyCustomHeadersToRecord(headers, options.customHeaders, {
+      hasAuthorization: Boolean(options.authorization),
+    });
     if (options.etag) {
       headers['If-None-Match'] = options.etag;
     }
@@ -2611,6 +2696,9 @@ export async function fetchFeed(
       headers['If-Modified-Since'] = options.lastModified;
     }
 
+    const customHeaderNames = options.customHeaders
+      ? Object.keys(options.customHeaders)
+      : [];
     const { response, finalUrl, permanentRedirect, permanentRedirectUrl } =
       await fetchSafe(
         parsedUrl.href,
@@ -2621,6 +2709,9 @@ export async function fetchFeed(
         {
           proxyBaseUrl: options.proxyBaseUrl,
           maxBytes: MAX_FEED_RESPONSE_BYTES,
+          ...(customHeaderNames.length > 0
+            ? { sensitiveHeaders: customHeaderNames }
+            : {}),
           allowedContentTypes: [
             'application/atom+xml',
             'application/rss+xml',
@@ -2641,7 +2732,7 @@ export async function fetchFeed(
       );
     const subscriptionUrl = permanentRedirect ? finalUrl : parsedUrl.href;
     const hasParentSensitiveHeaders = Boolean(
-      options.authorization || options.cookie,
+      options.authorization || options.cookie || customHeaderNames.length > 0,
     );
     const crossOriginPermanentRedirectUrl =
       permanentRedirectUrl &&
@@ -2682,11 +2773,13 @@ export async function fetchFeed(
       sawAdvertisedLink,
       discoveredPageIconUrl,
       discoveredPageBlogrollUrl,
+      allowMicroformats = false,
     }: {
       candidates: readonly DiscoveryCandidate[];
       sawAdvertisedLink: boolean;
       discoveredPageIconUrl?: string;
       discoveredPageBlogrollUrl?: string;
+      allowMicroformats?: boolean;
     }): Promise<FetchResult> => {
       if (candidates.length === 0) {
         return {
@@ -2741,6 +2834,7 @@ export async function fetchFeed(
           let candidateAutoEnabledProxy = false;
           let candidateResult = await fetchFeed(candidate.url, {
             adoptSelfLink: false,
+            allowMicroformats,
             deadline: candidateDeadline,
             proxyBaseUrl: options.proxyBaseUrl,
             ...(options.userAgent ? { userAgent: options.userAgent } : {}),
@@ -2749,6 +2843,11 @@ export async function fetchFeed(
               : {}),
             ...(forwardSensitiveHeaders && options.cookie
               ? { cookie: options.cookie }
+              : {}),
+            ...(forwardSensitiveHeaders &&
+            options.customHeaders &&
+            Object.keys(options.customHeaders).length > 0
+              ? { customHeaders: options.customHeaders }
               : {}),
           });
           if (
@@ -2766,6 +2865,7 @@ export async function fetchFeed(
             ]);
             const proxiedResult = await fetchFeed(candidate.url, {
               adoptSelfLink: false,
+              allowMicroformats,
               deadline: proxyDeadline,
               proxyBaseUrl: options.fallbackProxyBaseUrl,
               ...(options.userAgent ? { userAgent: options.userAgent } : {}),
@@ -3099,13 +3199,14 @@ export async function fetchFeed(
           sawAdvertisedLink: true,
           discoveredPageIconUrl,
           discoveredPageBlogrollUrl,
+          allowMicroformats: true,
         });
         if (mf2DiscoveryResult.success) {
           return mf2DiscoveryResult;
         }
       }
 
-      const hfeed = parseMicroformatsFeed(document, base);
+      const hfeed = parseMicroformatsFeed(document, finalUrl);
       if (!hfeed) {
         return discoveryResult;
       }
@@ -3128,9 +3229,11 @@ export async function fetchFeed(
           } else {
             let hfeedDirectResult:
               ReturnType<typeof toMicroformatsFeedResult> | undefined;
+            const isRssOrRdfRoot = hasRssOrRdfRootElement(xml);
             if (
+              options.allowMicroformats !== false &&
               isHtmlFeedResponse(responseContentType, xml) &&
-              !/^\s*(?:<\?xml\b|<rss\b|<rdf:RDF\b)/i.test(xml)
+              !isRssOrRdfRoot
             ) {
               const document = new DOMParser().parseFromString(
                 xml,
@@ -3143,7 +3246,7 @@ export async function fetchFeed(
                     ?.getAttribute('href'),
                   finalUrl,
                 ) || finalUrl;
-              const hfeed = parseMicroformatsFeed(document, base);
+              const hfeed = parseMicroformatsFeed(document, finalUrl);
               if (hfeed) {
                 const discoveredPageIconUrl = extractHtmlIconUrl(
                   document,
@@ -3164,7 +3267,7 @@ export async function fetchFeed(
                 /^(?:text\/html|application\/xhtml\+xml|text\/mf2\+html)(?:;|$)/i.test(
                   responseContentType,
                 ) &&
-                !/^\s*(?:<\?xml\b|<rss\b|<rdf:RDF\b)/i.test(xml)
+                !isRssOrRdfRoot
               ) {
                 throw new SafeFetchError(
                   `Unsupported content type: ${responseContentType.split(';')[0].trim()}`,
@@ -3325,6 +3428,10 @@ export async function fetchFeed(
               : rawItunesDuration,
           itemBase,
         });
+        const podcastChapters = extractPodcastChapters(
+          item.podcastChapters ?? item['podcast:chapters'],
+          itemBase,
+        );
         const externalUrl = safeHttpUrl(item.externalUrl, finalUrl);
         const resolvedExternalUrl =
           externalUrl && !areEquivalentTargetUrls(externalUrl, safeUrl)
@@ -3390,6 +3497,8 @@ export async function fetchFeed(
             enclosureKind: primaryEnclosure.enclosureKind,
             enclosureLength: primaryEnclosure.enclosureLength,
             enclosureDurationSeconds: primaryEnclosure.enclosureDurationSeconds,
+            enclosureChaptersUrl: podcastChapters.enclosureChaptersUrl,
+            enclosureChaptersType: podcastChapters.enclosureChaptersType,
             externalUrl: resolvedExternalUrl,
             commentsUrl: commentsUrl || undefined,
             language:
@@ -3478,6 +3587,9 @@ export async function fetchFeed(
             : {}),
           ...(forwardSensitiveHeaders && options.cookie
             ? { cookie: options.cookie }
+            : {}),
+          ...(forwardSensitiveHeaders && options.customHeaders
+            ? { customHeaders: options.customHeaders }
             : {}),
         });
         if (

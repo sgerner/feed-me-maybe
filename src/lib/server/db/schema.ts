@@ -74,6 +74,7 @@ export const feeds = sqliteTable('feeds', {
   authPassword: text('auth_password').default(''),
   cookieHeader: text('cookie_header').default(''),
   userAgent: text('user_agent').default(''),
+  customHeaders: text('custom_headers').default(''),
   removeSelector: text('remove_selector').default(''),
   blockRules: text('block_rules').default(''),
   keepRules: text('keep_rules').default(''),
@@ -126,6 +127,8 @@ export const articles = sqliteTable(
     enclosureKind: text('enclosure_kind'),
     enclosureLength: integer('enclosure_length'),
     enclosureDurationSeconds: integer('enclosure_duration_seconds'),
+    enclosureChaptersUrl: text('enclosure_chapters_url'),
+    enclosureChaptersType: text('enclosure_chapters_type'),
     externalUrl: text('external_url').default(''),
     commentsUrl: text('comments_url').default(''),
     language: text('language'),
@@ -322,6 +325,13 @@ export const articleHighlights = sqliteTable(
     bodyOrigin: text('body_origin').notNull().default(''),
     createdAt: integer('created_at', { mode: 'timestamp' }).notNull(),
     updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull(),
+    reviewCount: integer('review_count').notNull().default(0),
+    reviewIntervalDays: integer('review_interval_days').notNull().default(1),
+    lastReviewedAt: integer('last_reviewed_at', { mode: 'timestamp' }),
+    nextReviewAt: integer('next_review_at', { mode: 'timestamp' }),
+    reviewMuted: integer('review_muted', { mode: 'boolean' })
+      .notNull()
+      .default(false),
   },
   (table) => [
     index('idx_article_highlights_article_created').on(
@@ -332,6 +342,9 @@ export const articleHighlights = sqliteTable(
       sql`${table.createdAt} DESC`,
       sql`${table.id} DESC`,
     ),
+    index('idx_article_highlights_due_review')
+      .on(table.nextReviewAt, table.createdAt, table.id)
+      .where(sql`${table.reviewMuted} = 0`),
   ],
 );
 
@@ -807,6 +820,37 @@ export const opmlSubscriptions = sqliteTable(
     index('idx_opml_subscriptions_enabled_synced').on(
       table.enabled,
       table.lastSyncedAt,
+    ),
+  ],
+);
+
+// ── Article Translations ──
+export const articleTranslations = sqliteTable(
+  'article_translations',
+  {
+    id: text('id').primaryKey(),
+    articleId: text('article_id')
+      .notNull()
+      .references(() => articles.id, { onDelete: 'cascade' }),
+    targetLang: text('target_lang').notNull(),
+    contentHash: text('content_hash').notNull(),
+    sourceLang: text('source_lang'),
+    translatedTitle: text('translated_title').notNull(),
+    translatedHtml: text('translated_html').notNull(),
+    model: text('model').notNull().default(''),
+    createdAt: integer('created_at', { mode: 'timestamp' }).notNull(),
+    updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull(),
+  },
+  (table) => [
+    uniqueIndex('idx_article_translations_unique').on(
+      table.articleId,
+      table.targetLang,
+      table.contentHash,
+    ),
+    index('idx_article_translations_article_lang').on(
+      table.articleId,
+      table.targetLang,
+      sql`${table.updatedAt} DESC`,
     ),
   ],
 );

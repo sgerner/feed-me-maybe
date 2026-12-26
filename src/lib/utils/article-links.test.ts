@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
+import { MAX_SEARCH_LENGTH, parseSearchQuery } from '#lib/search-query.ts';
 import {
+  buildAuthorSearchHref,
   isLinkBlogArticle,
   isRedditCommentsPermalink,
   resolveArticleDiscussionUrl,
@@ -363,5 +365,49 @@ describe('article-links', () => {
         url: 'javascript:alert(1)',
       }),
     ).toBe('');
+  });
+
+  it('builds valid encoded /search?q=author:"..." links and skips empty or unsearchable authors', () => {
+    expect(buildAuthorSearchHref('Jane Doe')).toBe(
+      '/search?q=author%3A%22Jane%20Doe%22',
+    );
+    expect(buildAuthorSearchHref('  José García  ')).toBe(
+      '/search?q=author%3A%22Jos%C3%A9%20Garc%C3%ADa%22',
+    );
+    expect(buildAuthorSearchHref('Jane "The Boss" Doe')).toBe(
+      '/search?q=author%3A%22Jane%20%22%22The%20Boss%22%22%20Doe%22',
+    );
+    expect(buildAuthorSearchHref('Jane " The Boss " Doe')).toBe(
+      '/search?q=author%3A%22Jane%20%22%22%20The%20Boss%20%22%22%20Doe%22',
+    );
+
+    // Every generated link must decode into a valid search query without throwing SearchQueryError
+    for (const author of [
+      'Jane Doe',
+      'José García',
+      'Jane "The Boss" Doe',
+      'Jane " The Boss " Doe',
+      '"Jane Doe"',
+      '" Jane Doe "',
+      "O'Reilly & Associates (Ed.)",
+    ]) {
+      const href = buildAuthorSearchHref(author);
+      expect(href).not.toBeNull();
+      const parsedUrl = new URL(`http://localhost${href!}`);
+      const q = parsedUrl.searchParams.get('q');
+      expect(q).toBeTruthy();
+      const parsed = parseSearchQuery(q!);
+      expect(parsed.filters.author).toHaveLength(1);
+    }
+
+    // Empty, whitespace, punctuation-only, or overly long authors return null
+    expect(buildAuthorSearchHref(null)).toBeNull();
+    expect(buildAuthorSearchHref(undefined)).toBeNull();
+    expect(buildAuthorSearchHref('')).toBeNull();
+    expect(buildAuthorSearchHref('   ')).toBeNull();
+    expect(buildAuthorSearchHref('---')).toBeNull();
+    expect(buildAuthorSearchHref('""')).toBeNull();
+    expect(buildAuthorSearchHref('... ! @ #')).toBeNull();
+    expect(buildAuthorSearchHref('a'.repeat(MAX_SEARCH_LENGTH))).toBeNull();
   });
 });

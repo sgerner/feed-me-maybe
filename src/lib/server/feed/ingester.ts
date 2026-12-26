@@ -58,6 +58,7 @@ import {
   truncateSummary,
 } from '#lib/server/normalization.ts';
 import { estimateReadingTimeMinutes } from '#lib/server/reading-time.ts';
+import { isSupportedChaptersMimeType } from '#lib/utils/podcast-chapters.ts';
 import { refreshCombinedScore } from '#lib/server/scoring.ts';
 import { withScoreHistorySuppressed } from '#lib/server/score-history.ts';
 import * as webhooksMod from '#lib/server/webhooks.ts';
@@ -121,6 +122,7 @@ const SENSITIVE_FEED_CREDENTIAL_COLUMNS = [
   'auth_username',
   'auth_password',
   'cookie_header',
+  'custom_headers',
 ] as const;
 
 function feedHasStoredSensitiveCredentials(
@@ -572,7 +574,7 @@ export async function ingestFeed(
 
   const feedRecord = db
     .prepare(
-      'SELECT url, enabled, etag, last_modified_header, fetch_count_since_change, custom_title, source_type, source_metadata, use_proxy, last_fetch_status, error_count, last_fetch_at, auth_username, auth_password, cookie_header, user_agent, poll_suspended_reason, redirected_from_url, icon_url, site_url FROM feeds WHERE id = ?',
+      'SELECT url, enabled, etag, last_modified_header, fetch_count_since_change, custom_title, source_type, source_metadata, use_proxy, last_fetch_status, error_count, last_fetch_at, auth_username, auth_password, cookie_header, user_agent, custom_headers, poll_suspended_reason, redirected_from_url, icon_url, site_url FROM feeds WHERE id = ?',
     )
     .get(feedId) as
     | {
@@ -592,6 +594,7 @@ export async function ingestFeed(
         auth_password: string | null;
         cookie_header: string | null;
         user_agent: string | null;
+        custom_headers: string | null;
         poll_suspended_reason: string | null;
         redirected_from_url: string | null;
         icon_url: string | null;
@@ -778,6 +781,9 @@ export async function ingestFeed(
       ...(outboundHeaders.userAgent
         ? { userAgent: outboundHeaders.userAgent }
         : {}),
+      ...(outboundHeaders.customHeaders
+        ? { customHeaders: outboundHeaders.customHeaders }
+        : {}),
     };
     const proxyBaseUrl =
       outboundHeaders.hasSensitiveAuthHeaders ||
@@ -849,6 +855,7 @@ export async function ingestFeed(
     const feedExtraSecrets = [
       secretState.authPassword,
       secretState.cookieHeader,
+      ...Object.values(secretState.customHeaders),
     ];
     const suspendRedirectFailure = (
       reason: 'duplicate_redirect' | 'auth_redirect',
@@ -1382,7 +1389,11 @@ export async function ingestFeed(
     const errorMessage = redactBoundedSecrets(
       err instanceof Error ? err.message : 'Feed ingestion failed',
       MAX_DIAGNOSTIC_ERROR_LENGTH,
-      [secretState.authPassword, secretState.cookieHeader],
+      [
+        secretState.authPassword,
+        secretState.cookieHeader,
+        ...Object.values(secretState.customHeaders),
+      ],
     );
     const increment = options.countFailure === false ? 0 : 1;
     const catchOutcome = settleActiveFetchLogError(db, {
@@ -1594,6 +1605,12 @@ export function commitFetchedFeedResult(options: {
   const supportsEnclosureDurationSeconds = hasArticleColumn(
     'enclosure_duration_seconds',
   );
+  const supportsEnclosureChaptersUrl = hasArticleColumn(
+    'enclosure_chapters_url',
+  );
+  const supportsEnclosureChaptersType = hasArticleColumn(
+    'enclosure_chapters_type',
+  );
   const supportsContentUpdatedAt = hasArticleColumn('content_updated_at');
   const supportsRevisionCount = hasArticleColumn('revision_count');
   const supportsArticleRevisions =
@@ -1744,6 +1761,8 @@ export function commitFetchedFeedResult(options: {
         enclosure_kind: string | null;
         enclosure_length: number | null;
         enclosure_duration_seconds: number | null;
+        enclosure_chapters_url: string | null;
+        enclosure_chapters_type: string | null;
         revision_count: number;
       };
 
@@ -1774,6 +1793,8 @@ export function commitFetchedFeedResult(options: {
                  ${supportsEnclosureKind ? 'enclosure_kind' : 'NULL AS enclosure_kind'},
                  ${supportsEnclosureLength ? 'enclosure_length' : 'NULL AS enclosure_length'},
                  ${supportsEnclosureDurationSeconds ? 'enclosure_duration_seconds' : 'NULL AS enclosure_duration_seconds'},
+                 ${supportsEnclosureChaptersUrl ? 'enclosure_chapters_url' : 'NULL AS enclosure_chapters_url'},
+                 ${supportsEnclosureChaptersType ? 'enclosure_chapters_type' : 'NULL AS enclosure_chapters_type'},
                  ${supportsRevisionCount ? 'COALESCE(revision_count, 0)' : '0'} AS revision_count
           FROM articles WHERE feed_id = ?
         `,
@@ -2790,6 +2811,20 @@ export function commitFetchedFeedResult(options: {
         const normalizedEnclosureDurationSeconds = normalizedEnclosureUrl
           ? parseEnclosureDuration(item.enclosureDurationSeconds)
           : null;
+        const rawNormalizedChaptersUrl = safeEnclosureHttpUrl(
+          item.enclosureChaptersUrl,
+        );
+        const rawNormalizedChaptersType = rawNormalizedChaptersUrl
+          ? normalizeEnclosureType(item.enclosureChaptersType)
+          : null;
+        const normalizedEnclosureChaptersUrl =
+          rawNormalizedChaptersUrl &&
+          isSupportedChaptersMimeType(rawNormalizedChaptersType)
+            ? rawNormalizedChaptersUrl
+            : null;
+        const normalizedEnclosureChaptersType = normalizedEnclosureChaptersUrl
+          ? rawNormalizedChaptersType
+          : null;
         if (normalizedEnclosureUrl) {
           const shouldUpdateEnclosureUrl =
             supportsEnclosureUrl &&
@@ -2850,6 +2885,35 @@ export function commitFetchedFeedResult(options: {
             params.push(normalizedEnclosureDurationSeconds);
             existing.enclosure_duration_seconds =
               normalizedEnclosureDurationSeconds;
+            needsUpdate = true;
+          }
+          if (
+            supportsEnclosureChaptersUrl &&
+            enclosureUrlMatches &&
+            normalizedEnclosureChaptersUrl !==
+              (existing.enclosure_chapters_url ?? null) &&
+            (normalizedEnclosureChaptersUrl !== null ||
+              shouldUpdateEnclosureUrl ||
+              isPopulatedGuidMatch)
+          ) {
+            articleUpdates.push('enclosure_chapters_url = ?');
+            params.push(normalizedEnclosureChaptersUrl);
+            existing.enclosure_chapters_url = normalizedEnclosureChaptersUrl;
+            needsUpdate = true;
+          }
+          if (
+            supportsEnclosureChaptersType &&
+            enclosureUrlMatches &&
+            normalizedEnclosureChaptersType !==
+              (existing.enclosure_chapters_type ?? null) &&
+            (normalizedEnclosureChaptersType !== null ||
+              shouldUpdateEnclosureUrl ||
+              isPopulatedGuidMatch ||
+              normalizedEnclosureChaptersUrl !== null)
+          ) {
+            articleUpdates.push('enclosure_chapters_type = ?');
+            params.push(normalizedEnclosureChaptersType);
+            existing.enclosure_chapters_type = normalizedEnclosureChaptersType;
             needsUpdate = true;
           }
         }
@@ -3411,6 +3475,8 @@ export function commitFetchedFeedResult(options: {
         ...(supportsEnclosureDurationSeconds
           ? ['enclosure_duration_seconds']
           : []),
+        ...(supportsEnclosureChaptersUrl ? ['enclosure_chapters_url'] : []),
+        ...(supportsEnclosureChaptersType ? ['enclosure_chapters_type'] : []),
         ...(supportsExternalUrl ? ['external_url'] : []),
         ...(supportsCommentsUrl ? ['comments_url'] : []),
         ...(supportsArticleLanguage ? ['language'] : []),
@@ -3502,6 +3568,20 @@ export function commitFetchedFeedResult(options: {
         const normalizedEnclosureDurationSeconds = normalizedEnclosureUrl
           ? parseEnclosureDuration(item.enclosureDurationSeconds)
           : null;
+        const rawNormalizedChaptersUrl = normalizedEnclosureUrl
+          ? safeEnclosureHttpUrl(item.enclosureChaptersUrl)
+          : null;
+        const rawNormalizedChaptersType = rawNormalizedChaptersUrl
+          ? normalizeEnclosureType(item.enclosureChaptersType)
+          : null;
+        const normalizedEnclosureChaptersUrl =
+          rawNormalizedChaptersUrl &&
+          isSupportedChaptersMimeType(rawNormalizedChaptersType)
+            ? rawNormalizedChaptersUrl
+            : null;
+        const normalizedEnclosureChaptersType = normalizedEnclosureChaptersUrl
+          ? rawNormalizedChaptersType
+          : null;
         const normalizedExternalUrl = item.externalUrl
           ? normalizeArticleUrl(item.externalUrl)
           : '';
@@ -3528,6 +3608,12 @@ export function commitFetchedFeedResult(options: {
           ...(supportsEnclosureLength ? [normalizedEnclosureLength] : []),
           ...(supportsEnclosureDurationSeconds
             ? [normalizedEnclosureDurationSeconds]
+            : []),
+          ...(supportsEnclosureChaptersUrl
+            ? [normalizedEnclosureChaptersUrl]
+            : []),
+          ...(supportsEnclosureChaptersType
+            ? [normalizedEnclosureChaptersType]
             : []),
           ...(supportsExternalUrl ? [normalizedExternalUrl] : []),
           ...(supportsCommentsUrl ? [normalizedCommentsUrl] : []),
@@ -3593,6 +3679,8 @@ export function commitFetchedFeedResult(options: {
           enclosure_kind: normalizedEnclosureKind,
           enclosure_length: normalizedEnclosureLength,
           enclosure_duration_seconds: normalizedEnclosureDurationSeconds,
+          enclosure_chapters_url: normalizedEnclosureChaptersUrl,
+          enclosure_chapters_type: normalizedEnclosureChaptersType,
           revision_count: 0,
         };
         existingById.set(articleId, inserted);

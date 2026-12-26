@@ -9,11 +9,18 @@ import {
 export class ProviderHttpError extends Error {
   readonly status: number;
   readonly retryAt?: number;
+  readonly activateCooldown: boolean;
 
-  constructor(message: string, status: number, retryAt?: number) {
+  constructor(
+    message: string,
+    status: number,
+    retryAt?: number,
+    options?: { activateCooldown?: boolean },
+  ) {
     super(message);
     this.status = status;
     this.retryAt = retryAt;
+    this.activateCooldown = options?.activateCooldown === true;
   }
 
   get permanent(): boolean {

@@ -53,6 +53,7 @@ export function createTestDb(prefix = 'feed-me-maybe-test-'): TestDbHandle {
       DELETE FROM sqlite_sequence WHERE name = 'article_score_history';
       DELETE FROM article_state_history;
       DELETE FROM article_ai_metadata;
+      DELETE FROM article_translations;
       DELETE FROM article_highlights;
       DELETE FROM user_interactions;
       DELETE FROM feed_fetch_logs;
@@ -69,9 +70,11 @@ export function createTestDb(prefix = 'feed-me-maybe-test-'): TestDbHandle {
       DELETE FROM app_settings
         WHERE key IN (
           'ai_secret_key_fingerprint',
+          'ai_provider_catalog_snapshot',
           'provider_cooldown_ai_process_secret_fingerprint',
           'last_history_prune_at',
-          'last_opml_sync_at'
+          'last_opml_sync_at',
+          'preferred_reading_language'
         );
       UPDATE app_settings SET value = '0' WHERE key = 'auto_mark_read_days';
       DELETE FROM webhook_deliveries;
@@ -178,6 +181,8 @@ export type InsertTestArticleOptions = {
   enclosureKind?: string | null;
   enclosureLength?: number | null;
   enclosureDurationSeconds?: number | null;
+  enclosureChaptersUrl?: string | null;
+  enclosureChaptersType?: string | null;
   externalUrl?: string;
   commentsUrl?: string;
   language?: string | null;
@@ -210,10 +215,11 @@ export function insertTestArticle(
     `INSERT INTO articles (
       id, feed_id, guid, url, title, author, summary, content, image_url,
       enclosure_url, enclosure_type, enclosure_kind, enclosure_length, enclosure_duration_seconds,
+      enclosure_chapters_url, enclosure_chapters_type,
       external_url, comments_url, language, categories, published_at, fetched_at, read, saved, hidden,
       cleared_at, thumbs_up, boosted, thumbs_down, rejected, state_version,
       heuristic_score, jev_score, combined_score, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     id,
     options.feedId,
@@ -229,6 +235,8 @@ export function insertTestArticle(
     options.enclosureKind ?? null,
     options.enclosureLength ?? null,
     options.enclosureDurationSeconds ?? null,
+    options.enclosureChaptersUrl ?? null,
+    options.enclosureChaptersType ?? null,
     options.externalUrl ?? '',
     options.commentsUrl ?? '',
     options.language ?? null,

@@ -2568,6 +2568,78 @@ const migrations: Migration[] = [
       ensureColumn(db, 'articles', 'snoozed_until', 'INTEGER');
     },
   },
+  {
+    version: 252,
+    name: 'feed_custom_headers',
+    apply: (db) => {
+      ensureColumn(db, 'feeds', 'custom_headers', "TEXT DEFAULT ''");
+    },
+  },
+  {
+    version: 253,
+    name: 'article_enclosure_chapters',
+    apply: (db) => {
+      ensureColumn(db, 'articles', 'enclosure_chapters_url', 'TEXT');
+      ensureColumn(db, 'articles', 'enclosure_chapters_type', 'TEXT');
+    },
+  },
+  {
+    version: 254,
+    name: 'article_highlights_daily_review',
+    apply: (db) => {
+      ensureColumn(
+        db,
+        'article_highlights',
+        'review_count',
+        'INTEGER NOT NULL DEFAULT 0',
+      );
+      ensureColumn(
+        db,
+        'article_highlights',
+        'review_interval_days',
+        'INTEGER NOT NULL DEFAULT 1',
+      );
+      ensureColumn(db, 'article_highlights', 'last_reviewed_at', 'INTEGER');
+      ensureColumn(db, 'article_highlights', 'next_review_at', 'INTEGER');
+      ensureColumn(
+        db,
+        'article_highlights',
+        'review_muted',
+        'INTEGER NOT NULL DEFAULT 0',
+      );
+      db.exec(`
+        UPDATE article_highlights
+        SET next_review_at = created_at
+        WHERE next_review_at IS NULL AND review_muted = 0;
+        CREATE INDEX IF NOT EXISTS idx_article_highlights_due_review
+          ON article_highlights(next_review_at, created_at, id)
+          WHERE review_muted = 0;
+      `);
+    },
+  },
+  {
+    version: 255,
+    name: 'article_translations',
+    apply: (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS article_translations (
+          id TEXT PRIMARY KEY,
+          article_id TEXT NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
+          target_lang TEXT NOT NULL,
+          content_hash TEXT NOT NULL,
+          source_lang TEXT,
+          translated_title TEXT NOT NULL,
+          translated_html TEXT NOT NULL,
+          model TEXT NOT NULL DEFAULT '',
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          UNIQUE(article_id, target_lang, content_hash)
+        );
+        CREATE INDEX IF NOT EXISTS idx_article_translations_article_lang
+          ON article_translations(article_id, target_lang, updated_at DESC);
+      `);
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {
@@ -2655,6 +2727,7 @@ export function initializeDatabase(): void {
   ensureColumn(db, 'feeds', 'auth_password', "TEXT DEFAULT ''");
   ensureColumn(db, 'feeds', 'cookie_header', "TEXT DEFAULT ''");
   ensureColumn(db, 'feeds', 'user_agent', "TEXT DEFAULT ''");
+  ensureColumn(db, 'feeds', 'custom_headers', "TEXT DEFAULT ''");
   ensureColumn(db, 'feeds', 'remove_selector', "TEXT DEFAULT ''");
   ensureColumn(db, 'feeds', 'block_rules', "TEXT DEFAULT ''");
   ensureColumn(db, 'feeds', 'keep_rules', "TEXT DEFAULT ''");

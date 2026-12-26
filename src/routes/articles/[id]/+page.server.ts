@@ -9,6 +9,12 @@ import {
   isArticleEligibleForInteractiveAi,
 } from '#lib/server/ai/eligibility.ts';
 import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
+import {
+  computeTranslationContentHash,
+  getCachedArticleTranslation,
+  getPreferredReadingLanguage,
+  resolveArticleTranslationSource,
+} from '#lib/server/ai/translation.ts';
 import * as aiRuntime from '#lib/server/ai/runtime.ts';
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import { getArticleTags, listUserTags } from '#lib/server/article-tags.ts';
@@ -60,11 +66,23 @@ import { fetchArchivedArticle, isGarbageContent } from '#lib/server/archive.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 import { resolveStreamNeighbors } from '#lib/server/reader-neighbors.ts';
-import { safeFeedSiteUrl } from '#lib/utils/article-links.ts';
+import {
+  canonicalUrlBucketSqlExpression,
+  computeCanonicalUrlBucket,
+  resolveCanonicalStoryUrl,
+} from '#lib/server/source-url.ts';
+import {
+  resolveArticleDiscussionUrl,
+  safeFeedSiteUrl,
+  type ReaderSiblingCoverage,
+} from '#lib/utils/article-links.ts';
 import {
   normalizeEnclosureKind,
+  normalizeEnclosureType,
   parseEnclosureDuration,
+  safeEnclosureHttpUrl,
 } from '#lib/utils/enclosure.ts';
+import { isSupportedChaptersMimeType } from '#lib/utils/podcast-chapters.ts';
 import { sanitizeHtml } from '#lib/utils/format.ts';
 
 function refreshArticleUpgradeState(
@@ -212,6 +230,24 @@ function buildClientArticlePayload(
     enclosure_duration_seconds: parseEnclosureDuration(
       article.enclosure_duration_seconds,
     ),
+    enclosure_chapters_url: (() => {
+      const chaptersUrl = safeEnclosureHttpUrl(article.enclosure_chapters_url);
+      const chaptersType = normalizeEnclosureType(
+        article.enclosure_chapters_type,
+      );
+      return chaptersUrl && isSupportedChaptersMimeType(chaptersType)
+        ? chaptersUrl
+        : null;
+    })(),
+    enclosure_chapters_type: (() => {
+      const chaptersUrl = safeEnclosureHttpUrl(article.enclosure_chapters_url);
+      const chaptersType = normalizeEnclosureType(
+        article.enclosure_chapters_type,
+      );
+      return chaptersUrl && isSupportedChaptersMimeType(chaptersType)
+        ? chaptersType
+        : null;
+    })(),
     language:
       typeof article.language === 'string'
         ? normalizeBcp47Tag(article.language)
@@ -270,6 +306,119 @@ function buildClientArticlePayload(
 
 export const _buildClientArticlePayload = buildClientArticlePayload;
 
+const MAX_READER_SIBLING_COVERAGE = 10;
+// The bucket drops query strings, so e.g. every youtube.com/watch link shares one.
+const MAX_READER_SIBLING_CANDIDATES = 500;
+
+interface RawSiblingCoverageRow {
+  id: string;
+  feed_id: string;
+  feed_title: string | null;
+  url: string;
+  external_url: string | null;
+  title: string | null;
+  read: number | boolean | null;
+  published_at: number | null;
+  fetched_at: number | null;
+  comments_url: string | null;
+}
+
+function buildReaderSiblingCoverageSql(): string {
+  const bucketExpr = canonicalUrlBucketSqlExpression('a');
+  return `
+    SELECT a.id,
+           a.feed_id,
+           a.url,
+           a.external_url,
+           a.title,
+           a.read,
+           a.published_at,
+           a.fetched_at,
+           a.comments_url,
+           f.title AS feed_title
+    FROM articles a
+    JOIN feeds f ON f.id = a.feed_id
+    WHERE ${bucketExpr} = ?
+      AND a.id != ?
+      AND a.feed_id != ?
+      AND COALESCE(a.hidden, 0) = 0
+      AND COALESCE(a.rejected, 0) = 0
+      AND COALESCE(a.thumbs_down, 0) = 0
+    ORDER BY COALESCE(a.published_at, a.fetched_at, 0) DESC, a.id DESC
+    LIMIT ${MAX_READER_SIBLING_CANDIDATES}
+  `;
+}
+
+export const _buildReaderSiblingCoverageSql = buildReaderSiblingCoverageSql;
+
+function queryReaderSiblingCoverage(
+  db: ReturnType<typeof getDb>,
+  article: {
+    id?: unknown;
+    feed_id?: unknown;
+    url?: unknown;
+    external_url?: unknown;
+  },
+  limit = MAX_READER_SIBLING_COVERAGE,
+): ReaderSiblingCoverage[] {
+  const currentId = typeof article.id === 'string' ? article.id : '';
+  const currentFeedId =
+    typeof article.feed_id === 'string' ? article.feed_id : '';
+  if (!currentId || !currentFeedId || limit <= 0) return [];
+
+  const targetRef = {
+    url: typeof article.url === 'string' ? article.url : '',
+    external_url:
+      typeof article.external_url === 'string' ? article.external_url : '',
+  };
+  const targetCanonicalUrl = resolveCanonicalStoryUrl(targetRef);
+  const targetBucket = computeCanonicalUrlBucket(targetRef);
+  if (!targetCanonicalUrl || !targetBucket) return [];
+
+  const candidates = db
+    .prepare(buildReaderSiblingCoverageSql())
+    .all(targetBucket, currentId, currentFeedId) as RawSiblingCoverageRow[];
+
+  const seenFeeds = new Set<string>();
+  const siblings: ReaderSiblingCoverage[] = [];
+
+  for (const row of candidates) {
+    if (seenFeeds.has(row.feed_id)) continue;
+    if (
+      resolveCanonicalStoryUrl({
+        url: row.url,
+        external_url: row.external_url,
+      }) !== targetCanonicalUrl
+    ) {
+      continue;
+    }
+    seenFeeds.add(row.feed_id);
+    const discussionUrl = resolveArticleDiscussionUrl({
+      url: row.url,
+      external_url: row.external_url,
+      comments_url: row.comments_url,
+    });
+    siblings.push({
+      id: row.id,
+      feed_id: row.feed_id,
+      feed_title: typeof row.feed_title === 'string' ? row.feed_title : '',
+      title: typeof row.title === 'string' ? row.title : '',
+      read: Boolean(row.read),
+      published_at:
+        typeof row.published_at === 'number' &&
+        Number.isFinite(row.published_at)
+          ? row.published_at
+          : null,
+      comments_url: discussionUrl || null,
+    });
+    if (siblings.length >= limit) break;
+  }
+
+  return siblings;
+}
+
+export const _queryReaderSiblingCoverage = queryReaderSiblingCoverage;
+
 function parseJobResultRecord(
   raw: string | null | undefined,
 ): Record<string, unknown> {
@@ -315,6 +464,10 @@ async function resolveAppModeCrawl(
     cookieHeader:
       typeof article.feed_cookie_header === 'string'
         ? article.feed_cookie_header
+        : null,
+    customHeaders:
+      typeof article.feed_custom_headers === 'string'
+        ? article.feed_custom_headers
         : null,
     pollSuspendedReason:
       typeof article.feed_poll_suspended_reason === 'string'
@@ -622,6 +775,14 @@ export const load: PageServerLoad = async ({
   const hasArchiveColumns = hasArticleArchiveColumns(db);
   const hasContentUpdatedAt = hasArticleColumn(db, 'content_updated_at');
   const hasRevisionCount = hasArticleColumn(db, 'revision_count');
+  const hasEnclosureChaptersUrl = hasArticleColumn(
+    db,
+    'enclosure_chapters_url',
+  );
+  const hasEnclosureChaptersType = hasArticleColumn(
+    db,
+    'enclosure_chapters_type',
+  );
   const hasRevisionsTable = hasArticleRevisionsTable(db);
 
   const effectiveModeSql = explicitMode
@@ -661,6 +822,12 @@ export const load: PageServerLoad = async ({
   const revisionCountExpr = hasRevisionCount
     ? 'COALESCE(a.revision_count, 0) AS revision_count'
     : '0 AS revision_count';
+  const enclosureChaptersUrlExpr = hasEnclosureChaptersUrl
+    ? 'a.enclosure_chapters_url'
+    : 'NULL AS enclosure_chapters_url';
+  const enclosureChaptersTypeExpr = hasEnclosureChaptersType
+    ? 'a.enclosure_chapters_type'
+    : 'NULL AS enclosure_chapters_type';
   const readingTimeExpr = readingTimeSelectExpression(db, 'a');
 
   const article = db
@@ -678,6 +845,7 @@ export const load: PageServerLoad = async ({
            ${readingTimeExpr},
            a.image_url, a.enclosure_url, a.enclosure_type, a.enclosure_kind,
            a.enclosure_length, a.enclosure_duration_seconds,
+           ${enclosureChaptersUrlExpr}, ${enclosureChaptersTypeExpr},
            a.external_url, a.comments_url, a.language, a.categories,
            a.published_at, a.fetched_at, a.read, a.read_at, a.saved,
            a.hidden, a.cleared_at, a.snoozed_until, a.thumbs_up, a.boosted, a.thumbs_down,
@@ -690,6 +858,7 @@ export const load: PageServerLoad = async ({
            f.auth_username as feed_auth_username,
            f.auth_password as feed_auth_password,
            f.cookie_header as feed_cookie_header,
+           f.custom_headers as feed_custom_headers,
            f.poll_suspended_reason as feed_poll_suspended_reason
     FROM articles a
     JOIN feeds f ON f.id = a.feed_id
@@ -854,6 +1023,10 @@ export const load: PageServerLoad = async ({
         cookie_header:
           typeof article.feed_cookie_header === 'string'
             ? article.feed_cookie_header
+            : null,
+        custom_headers:
+          typeof article.feed_custom_headers === 'string'
+            ? article.feed_custom_headers
             : null,
       });
       const auth =
@@ -1039,6 +1212,7 @@ export const load: PageServerLoad = async ({
 
   const readingCheckpoint = getReadingCheckpoint(params.id, db);
   const highlights = listArticleHighlights(params.id, db);
+  const siblingCoverage = queryReaderSiblingCoverage(db, article);
   article.user_tags = getArticleTags(params.id, db);
   const allTags = listUserTags(db).map((item) => item.tag);
   const canSummarize =
@@ -1046,17 +1220,38 @@ export const load: PageServerLoad = async ({
     typeof aiRuntime.isManualAiConfigured === 'function'
       ? aiRuntime.isManualAiConfigured(db)
       : isAiProcessingConfigured(db);
+  const preferredReadingLanguage = getPreferredReadingLanguage(db);
+  const translationSource = resolveArticleTranslationSource({
+    title: typeof article.title === 'string' ? article.title : null,
+    content: typeof article.content === 'string' ? article.content : null,
+    summary: typeof article.summary === 'string' ? article.summary : null,
+  });
+  const cachedTranslation =
+    includeContent && (translationSource.bodyHtml || translationSource.title)
+      ? getCachedArticleTranslation(
+          params.id,
+          preferredReadingLanguage,
+          computeTranslationContentHash(
+            translationSource.title,
+            translationSource.bodyHtml,
+          ),
+          db,
+        )
+      : null;
 
   return {
     article: buildClientArticlePayload(article, effectiveMode),
     allTags,
     effectiveMode,
     neighbors,
+    siblingCoverage,
     returnPath,
     archiveFailed,
     markedReadOnOpen,
     crawlStatus,
     canSummarize,
+    preferredReadingLanguage,
+    cachedTranslation,
     previousServerStateAt,
     serverStateAt,
     previousServerRevision: preOpenSnapshot.revision,

@@ -1,3 +1,4 @@
+import { isArticleSnoozed } from '#lib/article-snooze.ts';
 import { normalizeCategory } from '#lib/category.ts';
 import { resolveArticlePrimaryExternalUrl } from '#lib/utils/article-links.ts';
 import { stripHtml } from '#lib/server/normalization.ts';
@@ -223,6 +224,7 @@ export function parseDigestQuery(url: URL): DigestQuery {
 type DigestArticleRow = FeedArticleRow & {
   rejected?: number;
   cleared_at?: number | null;
+  snoozed_until?: number | null;
   rank_score?: number;
 };
 
@@ -293,7 +295,7 @@ function buildFeedArticleSelect(): string {
            END AS content_excerpt,
            a.image_url, a.categories,
            a.published_at, a.fetched_at, a.read, a.saved, a.hidden, a.thumbs_up, a.boosted, a.thumbs_down,
-           a.rejected, a.cleared_at,
+           a.rejected, a.cleared_at, a.snoozed_until,
            a.heuristic_score, a.combined_score,
            ${rankingScoreExpression('a')} AS rank_score,
            f.title as feed_title, f.url as feed_url, f.open_mode as feed_open_mode,
@@ -3068,14 +3070,16 @@ function queryWindowArticles(
   windowStart: number,
   windowEnd: number,
   scope?: DigestScope,
+  now = Date.now(),
 ): DigestArticleRow[] {
   const whereParts = [
     'f.enabled = 1',
     'a.cleared_at IS NULL',
+    '(a.snoozed_until IS NULL OR a.snoozed_until <= ?)',
     'COALESCE(a.published_at, a.fetched_at) >= ?',
     'COALESCE(a.published_at, a.fetched_at) <= ?',
   ];
-  const params: Array<string | number> = [windowStart, windowEnd];
+  const params: Array<string | number> = [now, windowStart, windowEnd];
   const cleanCategory = normalizeScopeValue(scope?.category);
   const cleanFeedId = normalizeScopeValue(scope?.feedId);
   if (cleanCategory) {
@@ -3099,10 +3103,12 @@ function queryWindowArticles(
 function filterEligibleArticles(
   windowArticles: DigestArticleRow[],
   pureHideOnOpenIds: ReadonlySet<string>,
+  now = Date.now(),
 ): DigestArticleRow[] {
   return windowArticles.filter(
     (article) =>
       !article.cleared_at &&
+      !isArticleSnoozed(article.snoozed_until, now) &&
       !article.thumbs_down &&
       !article.rejected &&
       (!article.hidden ||
@@ -3581,12 +3587,22 @@ export async function getWeeklyDigestArticles(
   const scope: DigestScope = { category, feedId };
   const windowStart = now - windowDays * DAY_MS;
   const windowEnd = now;
-  const windowArticles = queryWindowArticles(db, windowStart, windowEnd, scope);
+  const windowArticles = queryWindowArticles(
+    db,
+    windowStart,
+    windowEnd,
+    scope,
+    now,
+  );
   const pureHideOnOpenIds = getWindowPureHideOnOpenArticleIds(
     windowArticles,
     db,
   );
-  const allArticles = filterEligibleArticles(windowArticles, pureHideOnOpenIds);
+  const allArticles = filterEligibleArticles(
+    windowArticles,
+    pureHideOnOpenIds,
+    now,
+  );
   const { representatives, clusters } = deduplicateDigestArticles(allArticles);
   const inclusionCounts = getInclusionCounts(
     windowArticles,
@@ -4846,6 +4862,16 @@ export function getCachedOfflineDigests(
     const { list: allFeeds } = ensureFeedsMeta();
     const feedCounts = new Int32Array(allFeeds.length);
 
+    // Probe only this snapshot's ids: articles has no snoozed_until index.
+    const snoozedIds = new Set(
+      db
+        .prepare(
+          'SELECT id FROM articles WHERE id IN (SELECT value FROM json_each(?)) AND snoozed_until > ?',
+        )
+        .pluck()
+        .all(JSON.stringify(rawIds), Date.now()) as string[],
+    );
+
     const stamp = nextStamp();
     const topWindowIds: string[] = [];
     const hiddenReadCandidates: string[] = [];
@@ -4864,7 +4890,7 @@ export function getCachedOfflineDigests(
       const raw = rawIds[i];
       if (typeof raw !== 'string') continue;
       const id = trimIdFast(raw);
-      if (!id) continue;
+      if (!id || snoozedIds.has(id)) continue;
       const entry = statsEntryById.get(id);
       if (!entry || seenStamp[entry.idx] === stamp) continue;
       seenStamp[entry.idx] = stamp;
@@ -5560,7 +5586,7 @@ export function getCachedDigestNeighbors(
       `
       SELECT COALESCE(a.published_at, a.fetched_at) AS effective_ts,
              a.read, a.hidden, a.thumbs_down, a.rejected, a.cleared_at,
-             f.enabled AS feed_enabled
+             a.snoozed_until, f.enabled AS feed_enabled
       FROM articles a
       JOIN feeds f ON f.id = a.feed_id
       WHERE a.id = ?
@@ -5574,6 +5600,7 @@ export function getCachedDigestNeighbors(
         thumbs_down: number;
         rejected: number | null;
         cleared_at: number | null;
+        snoozed_until: number | null;
         feed_enabled: number;
       }
     | undefined;
@@ -5586,6 +5613,7 @@ export function getCachedDigestNeighbors(
     target.cleared_at ||
     target.thumbs_down ||
     target.rejected ||
+    isArticleSnoozed(target.snoozed_until) ||
     (target.hidden && !target.read),
   );
   let resolvedTargetLastOpenTs: number | null | undefined = undefined;
@@ -5744,10 +5772,11 @@ export function getCachedDigestNeighbors(
   for (const cached of caches) {
     const normalizedRaw = normalizeStoredDigestRaw(cached.raw);
     if (!normalizedRaw) continue;
+    const now = Date.now();
     const windowDays = normalizeWindowDays(cached.windowDays);
     const windowEnd = Number.isFinite(cached.generatedAt)
       ? cached.generatedAt
-      : Date.now();
+      : now;
     const windowStart = windowEnd - windowDays * DAY_MS;
     if (target.effective_ts < windowStart || target.effective_ts > windowEnd) {
       continue;
@@ -5772,17 +5801,22 @@ export function getCachedDigestNeighbors(
     if (!cachedCategory && !cachedFeedId) {
       scopeWhereParts.push('COALESCE(f.hide_globally, 0) = 0');
       scopeWhereParts.push('(f.snoozed_until IS NULL OR f.snoozed_until <= ?)');
-      scopeParams.push(Date.now());
+      scopeParams.push(now);
     }
     const scopeSuffix =
       scopeWhereParts.length > 0 ? ` AND ${scopeWhereParts.join(' AND ')}` : '';
-    const liveSelect = `${buildFeedArticleSelect()} WHERE f.enabled = 1 AND ${baseEligiblePredicate} AND COALESCE(a.published_at, a.fetched_at) >= ? AND COALESCE(a.published_at, a.fetched_at) <= ?${scopeSuffix} ORDER BY ${rankingOrderExpression('a')} DESC, COALESCE(a.published_at, a.fetched_at) DESC, a.id DESC`;
+    const liveSelect = `${buildFeedArticleSelect()} WHERE f.enabled = 1 AND ${baseEligiblePredicate} AND (a.snoozed_until IS NULL OR a.snoozed_until <= ?) AND COALESCE(a.published_at, a.fetched_at) >= ? AND COALESCE(a.published_at, a.fetched_at) <= ?${scopeSuffix} ORDER BY ${rankingOrderExpression('a')} DESC, COALESCE(a.published_at, a.fetched_at) DESC, a.id DESC`;
     const targetSelect = `${buildFeedArticleSelect()} WHERE f.enabled = 1 AND a.id = ? AND COALESCE(a.published_at, a.fetched_at) >= ? AND COALESCE(a.published_at, a.fetched_at) <= ?${scopeSuffix} LIMIT 1`;
 
     const liveWindowArticles = (
       db
         .prepare(liveSelect)
-        .all(windowStart, windowEnd, ...scopeParams) as DigestQueryArticleRow[]
+        .all(
+          now,
+          windowStart,
+          windowEnd,
+          ...scopeParams,
+        ) as DigestQueryArticleRow[]
     ).map(normalizeDigestArticleRow);
     const { pureHideOnOpenIds, targetLastOpenTs } =
       resolveWindowInteractions(liveWindowArticles);
@@ -5790,6 +5824,7 @@ export function getCachedDigestNeighbors(
     const allArticles = filterEligibleArticles(
       liveWindowArticles,
       pureHideOnOpenIds,
+      now,
     );
 
     const targetIsLive = allArticles.some(

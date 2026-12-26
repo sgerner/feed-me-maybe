@@ -5,7 +5,9 @@
   import ArticleList from '#lib/components/ArticleList.svelte';
   import ArticleSortPills from '#lib/components/ArticleSortPills.svelte';
   import FeedConfirmDialog from '#lib/components/FeedConfirmDialog.svelte';
+  import FilterRulePreviewPanel from '#lib/components/FilterRulePreviewPanel.svelte';
   import OpmlImportPreviewModal from '#lib/components/OpmlImportPreviewModal.svelte';
+  import type { FilterRulePreviewResponse } from '#lib/filter-rule-preview.ts';
   import SpinnerButton from '#lib/components/SpinnerButton.svelte';
   import {
     createOpmlImportController,
@@ -135,6 +137,9 @@
     auth_password_unreadable?: boolean;
     has_cookie_header?: boolean;
     cookie_header_unreadable?: boolean;
+    has_custom_headers?: boolean;
+    custom_headers_unreadable?: boolean;
+    custom_header_names?: string[];
     user_agent?: string | null;
     remove_selector?: string | null;
     block_rules?: string | null;
@@ -420,6 +425,7 @@
     | 'auth_username'
     | 'auth_password'
     | 'cookie_header'
+    | 'custom_headers'
     | 'user_agent'
     | 'remove_selector'
     | 'block_rules'
@@ -466,6 +472,8 @@
   let clearAuthPassword = $state(false);
   let cookieHeader = $state('');
   let clearCookieHeader = $state(false);
+  let customHeaders = $state('');
+  let clearCustomHeaders = $state(false);
   let userAgent = $state(initialBaseline.userAgent);
 
   const hasConfiguredSensitiveHeaders = $derived(
@@ -476,7 +484,10 @@
         !clearAuthPassword) ||
       cookieHeader.trim().length > 0 ||
       ((feed.has_cookie_header || feed.cookie_header_unreadable) &&
-        !clearCookieHeader),
+        !clearCookieHeader) ||
+      customHeaders.trim().length > 0 ||
+      ((feed.has_custom_headers || feed.custom_headers_unreadable) &&
+        !clearCustomHeaders),
     ),
   );
 
@@ -531,6 +542,26 @@
   let previewPreviouslyFocused: HTMLElement | null = null;
   let previewRestoreFocusOnClose = true;
   let reloadButtonEl = $state<HTMLButtonElement | null>(null);
+  let filterPreviewOpen = $state(false);
+  let filterPreviewLoading = $state(false);
+  let filterPreviewError = $state('');
+  let filterPreviewResult = $state<FilterRulePreviewResponse | null>(null);
+  let filterPreviewSnapshot = $state<{
+    blockRules: string;
+    keepRules: string;
+    markReadRules: string;
+    autoSaveRules: string;
+  } | null>(null);
+  let filterPreviewTriggerEl = $state<HTMLButtonElement | null>(null);
+  let filterPreviewRequest = 0;
+  const filterPreviewStale = $derived(
+    filterPreviewResult !== null &&
+      filterPreviewSnapshot !== null &&
+      (blockRules !== filterPreviewSnapshot.blockRules ||
+        keepRules !== filterPreviewSnapshot.keepRules ||
+        markReadRules !== filterPreviewSnapshot.markReadRules ||
+        autoSaveRules !== filterPreviewSnapshot.autoSaveRules),
+  );
   let urlCandidates = $state<DiscoveredCandidateOption[]>([]);
   let selectedCandidateUrl = $state('');
   let submittedDiscoveryUrl = $state('');
@@ -612,6 +643,9 @@
   const cookieHeaderDirty = $derived(
     cookieHeader.trim().length > 0 || clearCookieHeader,
   );
+  const customHeadersDirty = $derived(
+    customHeaders.trim().length > 0 || clearCustomHeaders,
+  );
   const userAgentDirty = $derived(
     userAgent.trim() !== baseline.userAgent.trim(),
   );
@@ -651,6 +685,7 @@
       authUsernameDirty,
       authPasswordDirty,
       cookieHeaderDirty,
+      customHeadersDirty,
       userAgentDirty,
       scrapeItemSelectorDirty,
       scrapeTitleSelectorDirty,
@@ -727,7 +762,8 @@
         feed.poll_suspended_reason === 'error_limit' ||
         feed.poll_suspended_reason === 'credentials_unreadable' ||
         Boolean(feed.auth_password_unreadable) ||
-        Boolean(feed.cookie_header_unreadable)),
+        Boolean(feed.cookie_header_unreadable) ||
+        Boolean(feed.custom_headers_unreadable)),
   );
   const redirectBannerTargetUrl = $derived(
     pageData.redirectTargetUrl ||
@@ -741,15 +777,24 @@
   const redirectToDisplay = $derived(
     redirectToHost || redirectBannerTargetUrl || 'new publisher origin',
   );
-  const redirectCredentialLabel = $derived(
-    (feed.auth_username || feed.has_auth_password) && feed.has_cookie_header
-      ? 'saved Basic Auth and cookie credentials'
-      : feed.has_cookie_header
-        ? 'saved cookie credentials'
-        : feed.auth_username || feed.has_auth_password
-          ? 'saved Basic Auth credentials'
-          : 'saved credentials',
-  );
+  const redirectCredentialLabel = $derived.by(() => {
+    const parts: string[] = [];
+    if (feed.auth_username || feed.has_auth_password) {
+      parts.push('Basic Auth');
+    }
+    if (feed.has_cookie_header) {
+      parts.push('cookie');
+    }
+    if (feed.has_custom_headers) {
+      parts.push('custom header');
+    }
+    if (parts.length === 0) return 'saved credentials';
+    if (parts.length === 1) return `saved ${parts[0]} credentials`;
+    if (parts.length === 2) {
+      return `saved ${parts[0]} and ${parts[1]} credentials`;
+    }
+    return `saved ${parts[0]}, ${parts[1]}, and ${parts[2]} credentials`;
+  });
   const blockedCrawlCount = $derived(
     Math.max(0, Number(pageData.feedHealth?.crawlFailureCount || 0)),
   );
@@ -1009,6 +1054,7 @@
       explicitField === 'auth_username' ||
       explicitField === 'auth_password' ||
       explicitField === 'cookie_header' ||
+      explicitField === 'custom_headers' ||
       explicitField === 'user_agent' ||
       explicitField === 'remove_selector' ||
       explicitField === 'block_rules' ||
@@ -1068,6 +1114,13 @@
     }
     if (lower.includes('cookie')) {
       return 'cookie_header';
+    }
+    if (
+      lower.includes('custom header') ||
+      lower.includes('custom_headers') ||
+      lower.includes('authorization header')
+    ) {
+      return 'custom_headers';
     }
     if (lower.includes('user-agent') || lower.includes('user_agent')) {
       return 'user_agent';
@@ -1423,9 +1476,17 @@
       clearAuthPassword = false;
       cookieHeader = '';
       clearCookieHeader = false;
+      customHeaders = '';
+      clearCustomHeaders = false;
       showPreviewDrawer = false;
       previewResult = null;
       previewError = '';
+      filterPreviewOpen = false;
+      filterPreviewResult = null;
+      filterPreviewError = '';
+      filterPreviewSnapshot = null;
+      filterPreviewLoading = false;
+      filterPreviewRequest += 1;
       showSettings = pageStore.url?.searchParams?.get('settings') === '1';
     } else {
       untrack(() => {
@@ -1464,6 +1525,13 @@
           !incomingFeed.cookie_header_unreadable
         ) {
           clearCookieHeader = false;
+        }
+        if (
+          clearCustomHeaders &&
+          !incomingFeed.has_custom_headers &&
+          !incomingFeed.custom_headers_unreadable
+        ) {
+          clearCustomHeaders = false;
         }
         baseline = nextBaseline;
       });
@@ -1577,6 +1645,8 @@
     clearAuthPassword = false;
     cookieHeader = '';
     clearCookieHeader = false;
+    customHeaders = '';
+    clearCustomHeaders = false;
     removeSelector = nextBaseline.removeSelector;
     blockRules = nextBaseline.blockRules;
     keepRules = nextBaseline.keepRules;
@@ -1851,15 +1921,22 @@
     await tick();
     const targetInput =
       typeof document !== 'undefined'
-        ? feed.has_cookie_header &&
+        ? feed.has_custom_headers &&
           !feed.has_auth_password &&
-          !feed.auth_username
-          ? document.querySelector<HTMLInputElement>(
-              '#feed-settings-cookie-header',
+          !feed.auth_username &&
+          !feed.has_cookie_header
+          ? document.querySelector<HTMLTextAreaElement>(
+              '#feed-settings-custom-headers',
             )
-          : document.querySelector<HTMLInputElement>(
-              '#feed-settings-auth-password',
-            )
+          : feed.has_cookie_header &&
+              !feed.has_auth_password &&
+              !feed.auth_username
+            ? document.querySelector<HTMLInputElement>(
+                '#feed-settings-cookie-header',
+              )
+            : document.querySelector<HTMLInputElement>(
+                '#feed-settings-auth-password',
+              )
         : null;
     (targetInput ?? feedUrlInputEl)?.focus();
   }
@@ -1963,6 +2040,7 @@
     if (format === 'atom') return 'Atom feed';
     if (format === 'json') return 'JSON feed';
     if (format === 'reddit') return 'Reddit feed';
+    if (format === 'hfeed') return 'h-feed';
     return 'RSS feed';
   }
 
@@ -2009,6 +2087,11 @@
         payload.cookie_header = cookieHeader.trim();
       } else if (clearCookieHeader) {
         payload.cookie_header = null;
+      }
+      if (customHeaders.trim().length > 0) {
+        payload.custom_headers = customHeaders.trim();
+      } else if (clearCustomHeaders) {
+        payload.custom_headers = null;
       }
       if (
         pendingCredentialRedirectConfirm &&
@@ -2114,6 +2197,9 @@
         ...(authUsername.trim() ? { auth_username: authUsername.trim() } : {}),
         ...(authPassword.length > 0 ? { auth_password: authPassword } : {}),
         ...(cookieHeader.trim() ? { cookie_header: cookieHeader.trim() } : {}),
+        ...(customHeaders.trim()
+          ? { custom_headers: customHeaders.trim() }
+          : {}),
         ...(userAgent.trim() ? { user_agent: userAgent.trim() } : {}),
       };
       const res = await fetchWithCsrf('/api/feeds/preview', {
@@ -2325,6 +2411,11 @@
         payload.cookie_header = cookieHeader.trim();
       } else if (clearCookieHeader) {
         payload.cookie_header = null;
+      }
+      if (customHeaders.trim().length > 0) {
+        payload.custom_headers = customHeaders.trim();
+      } else if (clearCustomHeaders) {
+        payload.custom_headers = null;
       }
       if (userAgent.trim() !== existingUserAgent) {
         payload.user_agent = userAgent.trim();
@@ -2840,6 +2931,10 @@
               ? { cookie_header: cookieHeader.trim() }
               : {}),
             ...(clearCookieHeader ? { clear_cookie_header: true } : {}),
+            ...(customHeaders.trim().length > 0
+              ? { custom_headers: customHeaders.trim() }
+              : {}),
+            ...(clearCustomHeaders ? { clear_custom_headers: true } : {}),
           }),
         },
       );
@@ -2907,6 +3002,85 @@
     if (!showPreviewDrawer) return;
     previewRestoreFocusOnClose = options.restoreFocus ?? true;
     showPreviewDrawer = false;
+  }
+
+  async function runFilterRulesPreview(triggerEl?: HTMLElement | null) {
+    if (filterPreviewLoading || saving) return;
+    const focusGuard = createFocusGuard(
+      triggerEl ?? (() => filterPreviewTriggerEl),
+    );
+    const snapshot = {
+      blockRules,
+      keepRules,
+      markReadRules,
+      autoSaveRules,
+    };
+    const request = ++filterPreviewRequest;
+    filterPreviewOpen = true;
+    filterPreviewLoading = true;
+    filterPreviewError = '';
+    try {
+      const res = await fetchWithCsrf(
+        `/api/feeds/${pageData.feedId}/preview-rules`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            block_rules: snapshot.blockRules,
+            keep_rules: snapshot.keepRules,
+            mark_read_rules: snapshot.markReadRules,
+            auto_save_rules: snapshot.autoSaveRules,
+          }),
+        },
+      );
+      const data = (await res.json().catch(() => null)) as
+        (FilterRulePreviewResponse & { error?: string; field?: string }) | null;
+      // The reader moved to another feed while this was in flight.
+      if (request !== filterPreviewRequest) return;
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        filterPreviewResult = null;
+        filterPreviewError =
+          'Session expired — sign in to preview filter rules.';
+        return;
+      }
+      if (!res.ok || !data || typeof data.evaluatedCount !== 'number') {
+        filterPreviewResult = null;
+        const message = data?.error || 'Could not preview filter rules.';
+        filterPreviewError = message;
+        if (data?.field) {
+          saveError = message;
+          saveErrorField = inferSaveErrorField(data.field, message);
+        }
+        return;
+      }
+      clearSessionExpired();
+      sessionExpired = false;
+      if (
+        saveErrorField === 'block_rules' ||
+        saveErrorField === 'keep_rules' ||
+        saveErrorField === 'mark_read_rules' ||
+        saveErrorField === 'auto_save_rules'
+      ) {
+        saveError = '';
+        saveErrorField = null;
+      }
+      filterPreviewResult = data;
+      filterPreviewSnapshot = snapshot;
+    } catch {
+      if (request !== filterPreviewRequest) return;
+      filterPreviewResult = null;
+      filterPreviewError = 'Could not preview filter rules.';
+    } finally {
+      if (request === filterPreviewRequest) {
+        filterPreviewLoading = false;
+        await tick();
+        if (!unmounted) {
+          focusGuard.retain();
+        }
+      }
+    }
   }
 
   $effect(() => {
@@ -3207,7 +3381,7 @@
         {/if}
       {/if}
 
-      {#if !feed.enabled || isSnoozed || feed.poll_suspended_reason || pageData.feedHealth?.status === 'dormant' || feed.redirected_from_url || feed.use_proxy || feed.fetch_full_text || feed.auth_username || feed.has_auth_password || feed.auth_password_unreadable || feed.has_cookie_header || feed.cookie_header_unreadable || feed.user_agent || pageData.showHiddenContent}
+      {#if !feed.enabled || isSnoozed || feed.poll_suspended_reason || pageData.feedHealth?.status === 'dormant' || feed.redirected_from_url || feed.use_proxy || feed.fetch_full_text || feed.auth_username || feed.has_auth_password || feed.auth_password_unreadable || feed.has_cookie_header || feed.cookie_header_unreadable || feed.has_custom_headers || feed.custom_headers_unreadable || feed.user_agent || pageData.showHiddenContent}
         <div class="mt-3 flex flex-wrap items-center gap-2">
           {#if isSnoozed && snoozedUntil !== null}
             <span
@@ -3314,6 +3488,27 @@
               style="background: color-mix(in oklch, var(--color-secondary-500) 14%, transparent); color: var(--color-secondary-300); border-radius: 0;"
             >
               Cookie
+            </span>
+          {/if}
+          {#if feed.custom_headers_unreadable}
+            <span
+              class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
+              style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--fmm-warning-fg); border-radius: 0;"
+            >
+              Headers unreadable
+            </span>
+          {:else if feed.has_custom_headers}
+            <span
+              class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
+              style="background: color-mix(in oklch, var(--color-secondary-500) 14%, transparent); color: var(--color-secondary-300); border-radius: 0;"
+              title={feed.custom_header_names &&
+              feed.custom_header_names.length > 0
+                ? feed.custom_header_names.join(', ')
+                : 'Custom HTTP headers configured'}
+            >
+              {feed.custom_header_names && feed.custom_header_names.length > 0
+                ? `Custom Headers (${feed.custom_header_names.length})`
+                : 'Custom Headers'}
             </span>
           {/if}
           {#if feed.user_agent}
@@ -3746,7 +3941,8 @@
     {@const isCredentialsUnreadable =
       feed.poll_suspended_reason === 'credentials_unreadable' ||
       Boolean(feed.auth_password_unreadable) ||
-      Boolean(feed.cookie_header_unreadable)}
+      Boolean(feed.cookie_header_unreadable) ||
+      Boolean(feed.custom_headers_unreadable)}
     <section
       aria-labelledby="feed-suspension-banner-heading"
       class="mb-6 rounded-none border px-5 py-4 shadow-sm {isGone410
@@ -4957,6 +5153,97 @@
               />
             </div>
 
+            <div class="label block">
+              <div
+                class="mb-1 flex flex-wrap items-center justify-between gap-2"
+              >
+                <label
+                  for="feed-settings-custom-headers"
+                  class="text-sm font-medium"
+                >
+                  Custom HTTP Headers{@render dirtyBadge(customHeadersDirty)}
+                </label>
+                {#if feed.has_custom_headers || feed.custom_headers_unreadable}
+                  <div class="flex flex-wrap items-center gap-2">
+                    <span
+                      class="rounded-none px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider"
+                      style={clearCustomHeaders ||
+                      feed.custom_headers_unreadable
+                        ? 'background: color-mix(in oklch, var(--color-warning-500) 15%, transparent); color: var(--fmm-warning-fg);'
+                        : 'background: color-mix(in oklch, var(--color-success-500) 15%, transparent); color: var(--fmm-success-fg);'}
+                    >
+                      {clearCustomHeaders
+                        ? 'Will clear on save'
+                        : feed.custom_headers_unreadable
+                          ? 'Headers unreadable'
+                          : feed.custom_header_names &&
+                              feed.custom_header_names.length > 0
+                            ? `Saved (${feed.custom_header_names.length}): ${feed.custom_header_names.join(', ')}`
+                            : 'Saved ••••••••'}
+                    </span>
+                    <ToggleButton
+                      class="rounded-none border px-2 py-0.5 text-xs font-medium transition"
+                      pressedClass="border-warning-400/45 bg-[var(--fmm-warning-bg)] text-[var(--fmm-warning-fg)]"
+                      unpressedClass="border-[var(--fmm-error-border)] bg-[var(--fmm-error-bg)] text-[var(--fmm-error-fg)] hover:border-error-400/55 hover:bg-error-500/18 hover:text-error-200"
+                      pressed={clearCustomHeaders}
+                      label="Clear headers"
+                      disabled={saving}
+                      contextKey={feed.id}
+                      title={clearCustomHeaders
+                        ? feed.custom_headers_unreadable
+                          ? 'Undo clear headers'
+                          : 'Keep saved headers'
+                        : 'Clear saved custom headers on save'}
+                      onclick={() => {
+                        clearConnectionTestResult();
+                        clearCustomHeaders = !clearCustomHeaders;
+                        if (clearCustomHeaders) {
+                          customHeaders = '';
+                        }
+                      }}
+                    />
+                  </div>
+                {/if}
+              </div>
+              <textarea
+                id="feed-settings-custom-headers"
+                class="textarea glass-input w-full font-mono text-xs"
+                rows={3}
+                maxlength={8192}
+                autocomplete="off"
+                spellcheck={false}
+                bind:value={customHeaders}
+                oninput={() => {
+                  clearConnectionTestResult();
+                  if (customHeaders.length > 0) clearCustomHeaders = false;
+                  if (saveErrorField === 'custom_headers') {
+                    saveError = '';
+                    saveErrorField = null;
+                  }
+                }}
+                placeholder={clearCustomHeaders
+                  ? 'Custom headers will be removed on save'
+                  : feed.custom_headers_unreadable
+                    ? 'Enter new headers to replace unreadable headers'
+                    : feed.has_custom_headers
+                      ? 'Leave blank to keep saved headers, or enter new Name: Value lines to replace all'
+                      : 'Authorization: Bearer ...\nX-API-Key: ...'}
+                readonly={saving}
+                aria-disabled={saving ? 'true' : undefined}
+                aria-invalid={saveErrorField === 'custom_headers'
+                  ? 'true'
+                  : undefined}
+                aria-describedby={saveErrorField === 'custom_headers' &&
+                saveError &&
+                !showPreviewDrawer
+                  ? 'feed-settings-error'
+                  : undefined}></textarea>
+              <span class="mt-1 block text-[11px] text-[var(--fmm-ink-muted)]">
+                One <code>Name: Value</code> per line. Encrypted at rest, never exported
+                in OPML, and sent only to this feed's origin.
+              </span>
+            </div>
+
             <label class="label block">
               <span class="mb-1 block text-sm font-medium">
                 Custom User-Agent{@render dirtyBadge(userAgentDirty)}
@@ -5348,6 +5635,45 @@
             <code>author:</code>, <code>url:</code>, <code>tag:</code>.
           </span>
         </label>
+        <div class="md:col-span-2">
+          <div class="flex flex-wrap items-center gap-2">
+            <button
+              bind:this={filterPreviewTriggerEl}
+              id="feed-test-filter-rules-trigger"
+              type="button"
+              class="btn preset-filled-surface-200-800 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
+              aria-disabled={filterPreviewLoading || saving}
+              aria-busy={filterPreviewLoading}
+              aria-expanded={filterPreviewOpen}
+              aria-controls="feed-filter-rules-preview-panel"
+              onclick={(event) => {
+                if (
+                  guardAriaDisabledClick(event, filterPreviewLoading || saving)
+                ) {
+                  return;
+                }
+                void runFilterRulesPreview(event.currentTarget);
+              }}
+              onkeydown={(event) =>
+                guardAriaDisabledKeydown(event, filterPreviewLoading || saving)}
+            >
+              {filterPreviewLoading ? 'Testing…' : 'Test rules'}
+            </button>
+          </div>
+          <FilterRulePreviewPanel
+            id="feed-filter-rules-preview-panel"
+            open={filterPreviewOpen}
+            loading={filterPreviewLoading}
+            error={filterPreviewError}
+            result={filterPreviewResult}
+            stale={filterPreviewStale}
+            emptyMessage="This feed has no recent stored articles yet. Refresh this feed to test rules against stored items."
+            onClose={() => {
+              filterPreviewOpen = false;
+              filterPreviewTriggerEl?.focus();
+            }}
+          />
+        </div>
         {#if validatedBlogrollUrl}
           <div
             class="flex flex-col gap-3 rounded-none border p-4 md:col-span-2 md:flex-row md:items-center md:justify-between"

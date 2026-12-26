@@ -1354,4 +1354,76 @@ describe('POST /api/articles/[id]/summarize', () => {
       'Manual summary succeeds during digest backoff.',
     );
   });
+
+  it('returns HTTP 503 with retryable true and retryAt and activates cooldown on cold-start catalog outage, and succeeds once snapshot is persisted', async () => {
+    const db = await seedProviderAndArticle({ aiEnabled: 'true' });
+    db.prepare(
+      "UPDATE provider_configs SET custom_base_url = NULL WHERE id = 'cfg-1'",
+    ).run();
+    const { getProvider } = await import('#lib/server/ai/models-dev.ts');
+    const { AI_PROCESS_JOB_TYPE, getProviderCooldown } =
+      await import('#lib/server/feed/job-queue.ts');
+    const { POST } = await import('./+server');
+
+    // 1. Cold-start catalog outage without persisted snapshot -> 503 + retryable + retryAt + cooldown
+    vi.mocked(getProvider).mockRejectedValueOnce(
+      new Error('Failed to fetch models.dev: Service Unavailable'),
+    );
+    const beforeOutage = Date.now();
+    const outageRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-1' },
+      request: new Request('http://localhost/api/articles/art-1/summarize', {
+        method: 'POST',
+      }),
+      url: new URL('http://localhost/api/articles/art-1/summarize'),
+    } as never);
+
+    expect(outageRes.status).toBe(503);
+    const outageBody = (await outageRes.json()) as {
+      error: string;
+      retryable?: boolean;
+      retryAt?: number;
+    };
+    expect(outageBody.retryable).toBe(true);
+    expect(outageBody.retryAt).toBeGreaterThanOrEqual(beforeOutage + 60_000);
+    expect(
+      getProviderCooldown(AI_PROCESS_JOB_TYPE, db, beforeOutage),
+    ).toBeGreaterThanOrEqual(beforeOutage + 60_000);
+
+    // Clear cooldown, run a successful summarize while catalog is reachable to persist snapshot
+    db.prepare(
+      "DELETE FROM app_settings WHERE key = 'provider_cooldown_ai_process'",
+    ).run();
+    mockAnalysisResponse('Summary persisted snapshot.');
+    const warmRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-1' },
+      request: new Request('http://localhost/api/articles/art-1/summarize', {
+        method: 'POST',
+      }),
+      url: new URL('http://localhost/api/articles/art-1/summarize'),
+    } as never);
+    expect(warmRes.status).toBe(200);
+
+    // 2. Subsequent catalog outage reuses persisted snapshot and returns 200
+    vi.mocked(getProvider).mockRejectedValueOnce(
+      new Error('Failed to fetch models.dev: Service Unavailable'),
+    );
+    mockAnalysisResponse('Summary via persisted snapshot during outage.');
+    const fallbackRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-1' },
+      request: new Request('http://localhost/api/articles/art-1/summarize', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ force: true }),
+      }),
+      url: new URL('http://localhost/api/articles/art-1/summarize'),
+    } as never);
+    expect(fallbackRes.status).toBe(200);
+    expect(
+      ((await fallbackRes.json()) as { ai_summary?: string }).ai_summary,
+    ).toBe('Summary via persisted snapshot during outage.');
+  });
 });

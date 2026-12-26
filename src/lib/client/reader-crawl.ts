@@ -18,6 +18,8 @@ export type ArticleUpdatedEventDetail = {
 
 export const READER_CONTENT_FETCH_TIMEOUT_MS = 25_000;
 export const READER_SUMMARY_FETCH_TIMEOUT_MS = 35_000;
+// Translation makes one sequential provider call per article chunk.
+export const READER_TRANSLATE_FETCH_TIMEOUT_MS = 180_000;
 
 export const READER_OFFLINE_ABORT_REASON = 'reader-offline';
 
