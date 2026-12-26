@@ -28,8 +28,20 @@ export const GET: RequestHandler = async ({ url, locals }) => {
     limit = Math.min(parsed, MAX_DAILY_REVIEW_LIMIT);
   }
 
+  const rawSince = url.searchParams.get('since');
+  let since: number | undefined;
+  if (rawSince !== null) {
+    since = Number(rawSince);
+    if (!Number.isSafeInteger(since) || since < 0) {
+      return Response.json(
+        { error: 'since must be a timestamp in milliseconds' },
+        { status: 400 },
+      );
+    }
+  }
+
   try {
-    const result = listDueHighlights({ limit });
+    const result = listDueHighlights({ limit, since });
     return Response.json(result, {
       headers: {
         'Cache-Control': 'no-store',

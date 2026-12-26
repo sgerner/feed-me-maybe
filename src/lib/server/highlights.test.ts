@@ -325,8 +325,13 @@ describe('spaced daily review scheduler', () => {
       ).reviewIntervalDays,
     ).toBe(180);
 
+    // A repeat submission before the next due date must not advance anything.
+    expect(() =>
+      reviewHighlight(created.id, 'keep', handle.db, now - 5000),
+    ).toThrow('Highlight is not due for review');
+
     // Sooner resets interval to 1 day and increments review_count
-    const soonerNow = now + 5000;
+    const soonerNow = now + 180 * REVIEW_DAY_MS;
     const reset = reviewHighlight(created.id, 'sooner', handle.db, soonerNow);
     expect(reset.reviewCount).toBe(expectedIntervals.length + 1);
     expect(reset.reviewIntervalDays).toBe(1);
@@ -415,6 +420,24 @@ describe('spaced daily review scheduler', () => {
       'hl-b',
       'hl-c',
     ]);
+  });
+
+  it('undoes a mute with unmute, and only for muted highlights', () => {
+    const created = createArticleHighlight(
+      articleA,
+      { quoteText: 'Muted by mistake' },
+      handle.db,
+    );
+    const due = created.createdAt + REVIEW_DAY_MS;
+    expect(() => reviewHighlight(created.id, 'unmute', handle.db, due)).toThrow(
+      'Highlight is not muted',
+    );
+    reviewHighlight(created.id, 'mute', handle.db, due);
+    const resumed = reviewHighlight(created.id, 'unmute', handle.db, due + 1);
+    expect(resumed.reviewMuted).toBe(false);
+    expect(
+      listDueHighlights({ now: due + 1 }, handle.db).highlights,
+    ).toHaveLength(1);
   });
 
   it('rejects invalid review actions and unknown highlight IDs', () => {

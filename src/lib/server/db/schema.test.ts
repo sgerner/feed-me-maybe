@@ -603,33 +603,33 @@ describe('Drizzle schema parity with runtime migrations', () => {
     }
   });
 
-  it('adds daily review columns, backfills next_review_at, creates partial due index in migration 252, and stays idempotent', async () => {
-    const runtimeHandle = createTestDb('feed-me-maybe-mig-252-');
+  it('adds daily review columns, backfills next_review_at, creates partial due index in migration 254, and stays idempotent', async () => {
+    const runtimeHandle = createTestDb('feed-me-maybe-mig-254-');
     try {
       const db = runtimeHandle.db;
       const now = Date.now();
       db.prepare(
         `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
-         VALUES ('f-252', 'https://example.com/252.xml', 'Mig 252 Feed', 1, ?, ?)`,
+         VALUES ('f-254', 'https://example.com/254.xml', 'Mig 254 Feed', 1, ?, ?)`,
       ).run(now, now);
       db.prepare(
         `INSERT INTO articles (id, feed_id, url, title, fetched_at, created_at, updated_at)
-         VALUES ('a-252', 'f-252', 'https://example.com/252', 'Mig 252 Article', ?, ?, ?)`,
+         VALUES ('a-254', 'f-254', 'https://example.com/254', 'Mig 254 Article', ?, ?, ?)`,
       ).run(now, now, now);
 
-      // Simulate pre-252 highlight (next_review_at NULL, review_muted 0) and an already-muted row
+      // Simulate pre-254 highlight (next_review_at NULL, review_muted 0) and an already-muted row
       db.prepare(
         `INSERT INTO article_highlights (
            id, article_id, quote_text, created_at, updated_at, next_review_at, review_muted
-         ) VALUES ('hl-pre', 'a-252', 'Pre-existing quote', ?, ?, NULL, 0)`,
+         ) VALUES ('hl-pre', 'a-254', 'Pre-existing quote', ?, ?, NULL, 0)`,
       ).run(now - 5000, now - 5000);
       db.prepare(
         `INSERT INTO article_highlights (
            id, article_id, quote_text, created_at, updated_at, next_review_at, review_muted
-         ) VALUES ('hl-muted', 'a-252', 'Muted quote', ?, ?, NULL, 1)`,
+         ) VALUES ('hl-muted', 'a-254', 'Muted quote', ?, ?, NULL, 1)`,
       ).run(now - 4000, now - 4000);
 
-      db.prepare('DELETE FROM schema_migrations WHERE version = 252').run();
+      db.prepare('DELETE FROM schema_migrations WHERE version = 254').run();
       const { initializeDatabase } = await import('./migrate');
       initializeDatabase();
       initializeDatabase();

@@ -3,7 +3,7 @@ export const MAX_HIGHLIGHT_CONTEXT_LENGTH = 64;
 export const MAX_HIGHLIGHT_NOTE_LENGTH = 2000;
 export const MAX_HIGHLIGHT_BODY_ORIGIN_LENGTH = 32;
 
-export type HighlightReviewAction = 'keep' | 'sooner' | 'mute';
+export type HighlightReviewAction = 'keep' | 'sooner' | 'mute' | 'unmute';
 
 export interface HighlightReviewSchedule {
   reviewCount: number;

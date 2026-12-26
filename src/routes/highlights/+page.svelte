@@ -68,6 +68,8 @@
   let reviewDueTotal = $state(untrack(() => data.dueReviewCount ?? 0));
   let reviewBatchReviewed = $state(0);
   let reviewLoading = $state(false);
+  let reviewLoaded = $state(false);
+  let resumingId = $state<string | null>(null);
   let reviewError = $state<string | null>(null);
   let reviewCompleted = $state(false);
   let reviewingId = $state<string | null>(null);
@@ -118,6 +120,13 @@
     selectedTag = data.filters.tag;
     editingId = null;
     noteDraft = '';
+  });
+
+  // Covers switching to review while offline and reconnecting afterwards.
+  $effect(() => {
+    if (activeMode === 'review' && !isOffline && !reviewLoaded) {
+      untrack(() => void loadReviewBatch());
+    }
   });
 
   const currentReview = $derived(
@@ -479,9 +488,11 @@
     editingId = null;
     noteDraft = '';
     try {
-      const response = await fetch('/api/highlights/review?limit=5', {
-        signal: AbortSignal.timeout(DEFAULT_CSRF_FETCH_TIMEOUT_MS),
-      });
+      const startOfToday = new Date().setHours(0, 0, 0, 0);
+      const response = await fetch(
+        `/api/highlights/review?limit=5&since=${startOfToday}`,
+        { signal: AbortSignal.timeout(DEFAULT_CSRF_FETCH_TIMEOUT_MS) },
+      );
       if (response.status === 401) {
         markSessionExpired();
         addToast('Session expired — please sign in again.', 'error');
@@ -501,6 +512,7 @@
       reviewIndex = 0;
       reviewBatchReviewed = 0;
       reviewCompleted = false;
+      reviewLoaded = true;
       reviewDueTotal = payload.dueTotal;
       dueReviewCount = payload.dueTotal;
       reviewedToday = payload.reviewedToday;
@@ -519,9 +531,74 @@
     if (activeMode === mode) return;
     editingId = null;
     noteDraft = '';
+    if (mode === 'review') reviewLoaded = false;
     activeMode = mode;
-    if (mode === 'review' && !isOffline) {
-      void loadReviewBatch();
+  }
+
+  async function advanceReview(): Promise<void> {
+    editingId = null;
+    noteDraft = '';
+    if (reviewIndex + 1 < reviewQueue.length) {
+      reviewIndex += 1;
+    } else {
+      reviewCompleted = true;
+    }
+    await tick();
+    const panel = pageEl?.querySelector('[data-daily-review-panel]');
+    const active = document.activeElement;
+    // The pressed button was disabled or removed; don't steal focus otherwise.
+    if (!active || active === document.body || panel?.contains(active)) {
+      focusElement(
+        () => panel?.querySelector<HTMLElement>('[data-review-focus]') ?? null,
+      );
+    }
+  }
+
+  async function resumeReview(item: HighlightWithArticle): Promise<void> {
+    if (resumingId || isOffline) return;
+    resumingId = item.id;
+    try {
+      const response = await fetchWithCsrf(
+        `/api/highlights/${encodeURIComponent(item.id)}/review`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'unmute' }),
+        },
+      );
+      if (response.status === 401) {
+        markSessionExpired();
+        addToast('Session expired — please sign in again.', 'error');
+        return;
+      }
+      const body = (await response.json().catch(() => null)) as {
+        highlight?: ArticleHighlight;
+        error?: string;
+      } | null;
+      if (!response.ok || !body?.highlight) {
+        addToast(body?.error || 'Unable to resume review', 'error');
+        return;
+      }
+      clearSessionExpired();
+      const { reviewMuted, nextReviewAt, lastReviewedAt } = body.highlight;
+      highlights = highlights.map((entry) =>
+        entry.id === item.id
+          ? { ...entry, reviewMuted, nextReviewAt, lastReviewedAt }
+          : entry,
+      );
+      dueReviewCount += 1;
+      addToast('Highlight returned to Daily Review', 'success');
+      await tick();
+      focusElement(
+        () =>
+          findHighlightCard(item.id)?.querySelector<HTMLButtonElement>(
+            '[data-edit-note]',
+          ) ?? null,
+      );
+    } catch {
+      addToast('Unable to resume review', 'error');
+    } finally {
+      resumingId = null;
     }
   }
 
@@ -547,6 +624,19 @@
       if (response.status === 401) {
         markSessionExpired();
         addToast('Session expired — please sign in again.', 'error');
+        return;
+      }
+      // Deleted or already reviewed elsewhere: skip instead of getting stuck.
+      if (response.status === 404 || response.status === 409) {
+        dueReviewCount = Math.max(0, dueReviewCount - 1);
+        reviewDueTotal = Math.max(0, reviewDueTotal - 1);
+        addToast(
+          response.status === 404
+            ? 'That highlight was deleted.'
+            : 'That highlight was already reviewed.',
+          'error',
+        );
+        await advanceReview();
         return;
       }
       const body = (await response.json().catch(() => null)) as {
@@ -575,15 +665,7 @@
       reviewDueTotal = Math.max(0, reviewDueTotal - 1);
       reviewedToday += 1;
       reviewBatchReviewed += 1;
-      if (editingId === item.id) {
-        editingId = null;
-        noteDraft = '';
-      }
-      if (reviewIndex + 1 < reviewQueue.length) {
-        reviewIndex += 1;
-      } else {
-        reviewCompleted = true;
-      }
+      await advanceReview();
     } catch (err) {
       addToast(
         isTimeoutError(err)
@@ -673,14 +755,13 @@
   {/if}
 
   <div
-    role="tablist"
+    role="group"
     aria-label="Highlights view"
     class="mb-6 flex items-center gap-2 border-b border-[var(--fmm-rule)] pb-3"
   >
     <button
       type="button"
-      role="tab"
-      aria-selected={activeMode === 'all'}
+      aria-pressed={activeMode === 'all'}
       data-highlights-mode="all"
       onclick={() => switchMode('all')}
       class={`btn h-9 rounded-none px-3.5 text-xs font-semibold ${
@@ -691,8 +772,7 @@
     </button>
     <button
       type="button"
-      role="tab"
-      aria-selected={activeMode === 'review'}
+      aria-pressed={activeMode === 'review'}
       data-highlights-mode="review"
       onclick={() => switchMode('review')}
       class={`btn inline-flex h-9 items-center gap-2 rounded-none px-3.5 text-xs font-semibold ${
@@ -756,7 +836,11 @@
           data-review-complete
           class="glass-card rounded-none px-6 py-12 text-center"
         >
-          <h2 class="text-base font-semibold text-[var(--fmm-ink)]">
+          <h2
+            data-review-focus
+            tabindex="-1"
+            class="text-base font-semibold text-[var(--fmm-ink)]"
+          >
             Daily review complete
           </h2>
           <p class="mx-auto mt-2 max-w-md text-sm text-[var(--fmm-ink-muted)]">
@@ -807,6 +891,9 @@
           class="glass-card rounded-none bg-[var(--fmm-surface)] p-5 sm:p-6"
           data-highlight-card={currentReview.id}
           data-review-card
+          data-review-focus
+          tabindex="-1"
+          aria-label={`Highlight ${reviewIndex + 1} of ${reviewQueue.length}`}
         >
           <blockquote
             class="border-l-2 border-[var(--fmm-accent-rule)] pl-4 text-base leading-relaxed whitespace-pre-wrap text-[var(--fmm-ink)]"
@@ -933,7 +1020,9 @@
             <button
               type="button"
               data-review-action="keep"
-              disabled={isOffline || reviewingId === currentReview.id}
+              disabled={isOffline ||
+                reviewingId === currentReview.id ||
+                editingId === currentReview.id}
               onclick={() => void submitReviewAction(currentReview, 'keep')}
               title="Keep and review again after a longer interval"
               class="btn preset-filled-primary-500 h-9 rounded-none px-4 text-xs font-semibold"
@@ -943,7 +1032,9 @@
             <button
               type="button"
               data-review-action="sooner"
-              disabled={isOffline || reviewingId === currentReview.id}
+              disabled={isOffline ||
+                reviewingId === currentReview.id ||
+                editingId === currentReview.id}
               onclick={() => void submitReviewAction(currentReview, 'sooner')}
               title="Reset interval and review again tomorrow"
               class="btn preset-tonal h-9 rounded-none px-4 text-xs font-semibold"
@@ -953,7 +1044,9 @@
             <button
               type="button"
               data-review-action="mute"
-              disabled={isOffline || reviewingId === currentReview.id}
+              disabled={isOffline ||
+                reviewingId === currentReview.id ||
+                editingId === currentReview.id}
               onclick={() => void submitReviewAction(currentReview, 'mute')}
               title="Keep in archive but stop showing in Daily Review"
               class="btn preset-tonal h-9 rounded-none px-4 text-xs font-medium text-[var(--fmm-ink-muted)]"
@@ -1254,6 +1347,17 @@
                     class="btn preset-tonal h-8 rounded-none px-3 text-xs font-medium"
                   >
                     {item.note ? 'Edit note' : 'Add note'}
+                  </button>
+                {/if}
+                {#if item.reviewMuted}
+                  <button
+                    type="button"
+                    data-resume-review
+                    disabled={isOffline || resumingId === item.id}
+                    onclick={() => void resumeReview(item)}
+                    class="btn preset-tonal h-8 rounded-none px-3 text-xs font-medium"
+                  >
+                    Resume review
                   </button>
                 {/if}
                 <button

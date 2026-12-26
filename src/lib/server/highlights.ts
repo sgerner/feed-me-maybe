@@ -535,7 +535,12 @@ export function listHighlightFilterOptions(db: Database.Database = getDb()): {
 export function isHighlightReviewAction(
   value: unknown,
 ): value is HighlightReviewAction {
-  return value === 'keep' || value === 'sooner' || value === 'mute';
+  return (
+    value === 'keep' ||
+    value === 'sooner' ||
+    value === 'mute' ||
+    value === 'unmute'
+  );
 }
 
 export function computeNextReviewSchedule(
@@ -545,6 +550,17 @@ export function computeNextReviewSchedule(
 ): HighlightReviewSchedule {
   const safeCount = Math.max(0, Math.floor(current.reviewCount));
   const safeInterval = Math.max(1, Math.floor(current.reviewIntervalDays));
+
+  if (action === 'unmute') {
+    // Undo for mute: back in the queue immediately, without counting as a review.
+    return {
+      reviewCount: safeCount,
+      reviewIntervalDays: safeInterval,
+      lastReviewedAt: null,
+      nextReviewAt: now,
+      reviewMuted: false,
+    };
+  }
 
   if (action === 'keep') {
     const nextIntervalDays = Math.min(
@@ -587,6 +603,7 @@ function getStartOfUtcDay(now: number): number {
 export function getHighlightReviewSummary(
   db: Database.Database = getDb(),
   now: number = Date.now(),
+  since: number = getStartOfUtcDay(now),
 ): { dueTotal: number; reviewedToday: number } {
   const dueRow = db
     .prepare(
@@ -600,7 +617,6 @@ export function getHighlightReviewSummary(
     )
     .get(now) as { count: number } | undefined;
 
-  const startOfDay = getStartOfUtcDay(now);
   const reviewedRow = db
     .prepare(
       `SELECT COUNT(*) AS count
@@ -610,7 +626,7 @@ export function getHighlightReviewSummary(
        WHERE h.last_reviewed_at IS NOT NULL
          AND h.last_reviewed_at >= ?`,
     )
-    .get(startOfDay) as { count: number } | undefined;
+    .get(since) as { count: number } | undefined;
 
   return {
     dueTotal: Number(dueRow?.count ?? 0),
@@ -621,6 +637,8 @@ export function getHighlightReviewSummary(
 export interface ListDueHighlightsOptions {
   limit?: number;
   now?: number;
+  /** Start of the reader's local day, for the "reviewed today" count. */
+  since?: number;
 }
 
 export function listDueHighlights(
@@ -636,7 +654,7 @@ export function listDueHighlights(
     ),
   );
 
-  const summary = getHighlightReviewSummary(db, now);
+  const summary = getHighlightReviewSummary(db, now, options.since);
 
   const rows = db
     .prepare(
@@ -688,7 +706,10 @@ export function reviewHighlight(
   now: number = Date.now(),
 ): ArticleHighlight & HighlightReviewSchedule {
   if (!isHighlightReviewAction(action)) {
-    throw new HighlightError('action must be "keep", "sooner", or "mute"', 400);
+    throw new HighlightError(
+      'action must be "keep", "sooner", "mute", or "unmute"',
+      400,
+    );
   }
 
   const existing = db
@@ -704,6 +725,23 @@ export function reviewHighlight(
 
   if (!existing) {
     throw new HighlightError('Highlight not found', 404);
+  }
+
+  // Only act on a highlight in the expected state, so a retried or second-tab
+  // submission cannot advance the schedule twice.
+  const applicable =
+    action === 'unmute'
+      ? Boolean(existing.review_muted)
+      : !existing.review_muted &&
+        existing.next_review_at !== null &&
+        existing.next_review_at <= now;
+  if (!applicable) {
+    throw new HighlightError(
+      action === 'unmute'
+        ? 'Highlight is not muted'
+        : 'Highlight is not due for review',
+      409,
+    );
   }
 
   const nextSchedule = computeNextReviewSchedule(

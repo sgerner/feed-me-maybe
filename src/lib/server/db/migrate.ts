@@ -2569,7 +2569,7 @@ const migrations: Migration[] = [
     },
   },
   {
-    version: 252,
+    version: 254,
     name: 'article_highlights_daily_review',
     apply: (db) => {
       ensureColumn(

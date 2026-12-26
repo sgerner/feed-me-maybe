@@ -824,7 +824,7 @@ describe('/highlights page', () => {
       { id: 'rev-5', action: 'keep' },
     ]);
     expect(fetchSpy).toHaveBeenCalledWith(
-      '/api/highlights/review?limit=5',
+      expect.stringMatching(/^\/api\/highlights\/review\?limit=5&since=\d+$/),
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
 
@@ -942,5 +942,66 @@ describe('/highlights page', () => {
     ).toBe(true);
 
     await unmount(offlineMounted);
+  });
+
+  it('loads after reconnecting, skips a card reviewed elsewhere, and can resume a muted highlight', async () => {
+    const muted = { ...makeHighlight({ id: 'muted-1' }), reviewMuted: true };
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      if (init?.method !== 'POST') {
+        return Response.json({
+          highlights: [makeHighlight({ id: 'stale-1' })],
+          dueTotal: 1,
+          reviewedToday: 0,
+        });
+      }
+      if (String(input).includes('stale-1')) {
+        return Response.json({ error: 'not due' }, { status: 409 });
+      }
+      return Response.json({
+        highlight: { ...muted, reviewMuted: false, nextReviewAt: 1 },
+      });
+    });
+    const mounted = mount(HighlightsPage, {
+      target: dom.container,
+      props: {
+        data: {
+          highlights: [muted],
+          total: 1,
+          hasMore: false,
+          nextCursor: null,
+          filters: { q: '', feedId: '', tag: '' },
+          feeds: [],
+          tags: [],
+        },
+      },
+    });
+    flushSync();
+    const click = (selector: string) => {
+      dom.container.querySelector<HTMLButtonElement>(selector)!.click();
+      flushSync();
+    };
+    const waitForElement = (selector: string) =>
+      vi.waitFor(() => {
+        flushSync();
+        expect(dom.container.querySelector(selector)).not.toBeNull();
+      });
+
+    window.dispatchEvent(new Event('offline'));
+    flushSync();
+    click('[data-highlights-mode="review"]');
+    window.dispatchEvent(new Event('online'));
+    await waitForElement('[data-review-card]');
+
+    click('[data-review-action="keep"]');
+    await waitForElement('[data-review-complete]');
+
+    click('[data-highlights-mode="all"]');
+    click('[data-resume-review]');
+    await vi.waitFor(() => {
+      flushSync();
+      expect(dom.container.querySelector('[data-resume-review]')).toBeNull();
+    });
+
+    await unmount(mounted);
   });
 });
