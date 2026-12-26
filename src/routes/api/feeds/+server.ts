@@ -19,6 +19,7 @@ import { recordAppError } from '#lib/server/logging.ts';
 import { validateCssSelector } from '#lib/server/archive.ts';
 import {
   extractFeedUrlCredentials,
+  protectFeedCustomHeaders,
   protectFeedSecret,
   redactFeedSecrets,
   redactUrlCredentials,
@@ -69,6 +70,7 @@ type ResolvedStreamToPersist = {
   authUsername: string;
   authPassword: string;
   cookieHeader: string;
+  customHeaders: Record<string, string>;
   userAgent: string;
   authFingerprint: string;
 };
@@ -171,6 +173,10 @@ function persistFeedStream(input: {
   const encryptedCookie = stream.cookieHeader
     ? protectFeedSecret(stream.cookieHeader)
     : '';
+  const encryptedCustomHeaders =
+    Object.keys(stream.customHeaders).length > 0
+      ? protectFeedCustomHeaders(stream.customHeaders)
+      : '';
   const validatedBlogrollUrl =
     normalizePublicBlogrollUrl(stream.fetchResult.blogrollUrl) ?? null;
 
@@ -180,10 +186,10 @@ function persistFeedStream(input: {
         id, url, title, custom_title, description, site_url, blogroll_url, icon_url,
         category, source_type, source_metadata, use_proxy, open_mode,
         fetch_full_text, css_selector, remove_selector, redirected_from_url, last_http_status,
-        auth_username, auth_password, cookie_header, user_agent,
+        auth_username, auth_password, cookie_header, custom_headers, user_agent,
         etag, last_modified_header, last_fetch_status, last_fetch_at,
         poll_interval_mins, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'success', ?, NULL, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'success', ?, NULL, ?, ?)`,
     ).run(
       id,
       stream.normalizedUrl,
@@ -208,6 +214,7 @@ function persistFeedStream(input: {
       stream.authUsername,
       encryptedPassword,
       encryptedCookie,
+      encryptedCustomHeaders,
       stream.userAgent,
       stream.fetchResult.etag || null,
       stream.fetchResult.lastModified || null,
@@ -236,7 +243,7 @@ export const GET: RequestHandler = async ({ locals }) => {
     .prepare(
       `SELECT f.id, f.url, f.title, f.description, f.site_url, f.blogroll_url, f.category,
               f.icon_url, f.enabled, f.hide_globally, f.snoozed_until, f.use_proxy, f.fetch_full_text, f.css_selector, f.remove_selector,
-              f.auth_username, f.user_agent, f.auth_password, f.cookie_header,
+              f.auth_username, f.user_agent, f.auth_password, f.cookie_header, f.custom_headers,
               f.error_count, f.poll_suspended_reason, f.last_http_status, f.redirected_from_url, f.last_fetch_status, f.last_fetch_at, f.last_error,
               f.source_type, f.source_metadata, f.created_at, f.updated_at,
               COUNT(CASE WHEN COALESCE(a.read, 0) = 0 AND COALESCE(a.hidden, 0) = 0 AND COALESCE(a.rejected, 0) = 0 AND COALESCE(a.thumbs_down, 0) = 0 THEN 1 END) AS unread_count,
@@ -256,6 +263,7 @@ export const GET: RequestHandler = async ({ locals }) => {
     enabled: number;
     auth_password: string | null;
     cookie_header: string | null;
+    custom_headers: string | null;
     unread_count: number;
     saved_count: number;
     visible_count: number;
@@ -578,6 +586,9 @@ export const POST: RequestHandler = async ({ request, locals }) => {
           ...(candidateContext.outboundHeaders.cookie
             ? { cookie: candidateContext.outboundHeaders.cookie }
             : {}),
+          ...(candidateContext.outboundHeaders.customHeaders
+            ? { customHeaders: candidateContext.outboundHeaders.customHeaders }
+            : {}),
           ...(candidateContext.outboundHeaders.userAgent
             ? { userAgent: candidateContext.outboundHeaders.userAgent }
             : {}),
@@ -875,6 +886,9 @@ export const POST: RequestHandler = async ({ request, locals }) => {
         : {}),
       ...(candidateContext.outboundHeaders.cookie
         ? { cookie: candidateContext.outboundHeaders.cookie }
+        : {}),
+      ...(candidateContext.outboundHeaders.customHeaders
+        ? { customHeaders: candidateContext.outboundHeaders.customHeaders }
         : {}),
       ...(candidateContext.outboundHeaders.userAgent
         ? { userAgent: candidateContext.outboundHeaders.userAgent }

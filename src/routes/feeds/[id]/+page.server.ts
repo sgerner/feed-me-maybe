@@ -81,6 +81,10 @@ export const load: PageServerLoad = async ({ locals, params, url }) => {
       typeof rawFeed.auth_password === 'string' ? rawFeed.auth_password : null,
     cookie_header:
       typeof rawFeed.cookie_header === 'string' ? rawFeed.cookie_header : null,
+    custom_headers:
+      typeof rawFeed.custom_headers === 'string'
+        ? rawFeed.custom_headers
+        : null,
   });
   const redactedFeed = redactFeedSecrets(rawFeed);
   const feedHealth = getFeedHealth(feedId, snapshotAt);
@@ -95,6 +99,7 @@ export const load: PageServerLoad = async ({ locals, params, url }) => {
       ? redactSecrets(rawFeed.last_error, [
           secretState.authPassword,
           secretState.cookieHeader,
+          ...Object.values(secretState.customHeaders),
         ])
       : rawFeed.last_error;
   const feed = {

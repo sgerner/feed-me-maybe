@@ -1,5 +1,8 @@
 import { DOMParser } from 'linkedom';
-import { isSameHttpOrigin } from '#lib/server/feed-auth.ts';
+import {
+  applyCustomHeadersToRecord,
+  isSameHttpOrigin,
+} from '#lib/server/feed-auth.ts';
 import {
   fetchFeed,
   type DiscoveredFeedLinkResult,
@@ -536,6 +539,7 @@ async function probeSynthesizedSpecs(input: {
   authorization?: string;
   cookie?: string;
   userAgent?: string;
+  customHeaders?: Record<string, string>;
 }): Promise<DiscoveredFeedLinkResult[]> {
   const {
     specs,
@@ -547,6 +551,7 @@ async function probeSynthesizedSpecs(input: {
     authorization,
     cookie,
     userAgent,
+    customHeaders,
   } = input;
 
   const validatedSpecs: SynthesizedSpec[] = [];
@@ -566,7 +571,11 @@ async function probeSynthesizedSpecs(input: {
 
   if (validatedSpecs.length === 0) return [];
 
-  const hasSensitiveHeaders = Boolean(authorization || cookie);
+  const hasSensitiveHeaders = Boolean(
+    authorization ||
+    cookie ||
+    (customHeaders && Object.keys(customHeaders).length > 0),
+  );
   const settled = await mapWithConcurrency(
     validatedSpecs,
     MAX_CONCURRENT_PLATFORM_PROBES,
@@ -592,6 +601,11 @@ async function probeSynthesizedSpecs(input: {
         ...(userAgent ? { userAgent } : {}),
         ...(forwardSensitive && authorization ? { authorization } : {}),
         ...(forwardSensitive && cookie ? { cookie } : {}),
+        ...(forwardSensitive &&
+        customHeaders &&
+        Object.keys(customHeaders).length > 0
+          ? { customHeaders }
+          : {}),
       });
 
       if (
@@ -766,6 +780,7 @@ async function fetchYoutubeChannelHtml(input: {
   authorization?: string;
   cookie?: string;
   userAgent?: string;
+  customHeaders?: Record<string, string>;
 }): Promise<
   | {
       ok: true;
@@ -790,10 +805,16 @@ async function fetchYoutubeChannelHtml(input: {
     authorization,
     cookie,
     userAgent,
+    customHeaders,
   } = input;
 
   const validatedHref = validatePublicUrl(url).href;
-  const hasSensitiveHeaders = Boolean(authorization || cookie);
+  const hasCustomHeaders = Boolean(
+    customHeaders && Object.keys(customHeaders).length > 0,
+  );
+  const hasSensitiveHeaders = Boolean(
+    authorization || cookie || hasCustomHeaders,
+  );
   const forwardSensitive =
     hasSensitiveHeaders && isSameHttpOrigin(validatedHref, initialRequestUrl);
   const headers: Record<string, string> = {
@@ -806,6 +827,13 @@ async function fetchYoutubeChannelHtml(input: {
   if (forwardSensitive && cookie) {
     headers['Cookie'] = cookie;
   }
+  if (forwardSensitive && hasCustomHeaders) {
+    applyCustomHeadersToRecord(headers, customHeaders, {
+      hasAuthorization: Boolean(authorization),
+    });
+  }
+  const sensitiveHeaders =
+    forwardSensitive && customHeaders ? Object.keys(customHeaders) : undefined;
 
   const allowedContentTypes = [
     'text/html',
@@ -825,6 +853,9 @@ async function fetchYoutubeChannelHtml(input: {
         proxyBaseUrl: proxyUrl,
         maxBytes: MAX_FEED_RESPONSE_BYTES,
         allowedContentTypes,
+        ...(sensitiveHeaders && sensitiveHeaders.length > 0
+          ? { sensitiveHeaders }
+          : {}),
       },
     );
     if (!response.ok) {
@@ -1641,6 +1672,7 @@ export async function tryDiscoverPlatformSource(input: {
   authorization?: string;
   cookie?: string;
   userAgent?: string;
+  customHeaders?: Record<string, string>;
 }): Promise<PlatformDiscoveryResult> {
   let parsed: URL;
   try {
@@ -1680,6 +1712,7 @@ export async function tryDiscoverPlatformSource(input: {
         effectiveProxyBaseUrl: input.effectiveProxyBaseUrl,
         authorization: input.authorization,
         cookie: input.cookie,
+        customHeaders: input.customHeaders,
         userAgent: input.userAgent,
       });
       if (discoveredFeeds.length > 0) {
@@ -1762,6 +1795,7 @@ export async function tryDiscoverPlatformSource(input: {
             effectiveProxyBaseUrl: input.effectiveProxyBaseUrl,
             authorization: input.authorization,
             cookie: input.cookie,
+            customHeaders: input.customHeaders,
             userAgent: input.userAgent,
           });
           if (!pageFetch.ok) {
@@ -1828,6 +1862,7 @@ export async function tryDiscoverPlatformSource(input: {
             effectiveProxyBaseUrl: input.effectiveProxyBaseUrl,
             authorization: input.authorization,
             cookie: input.cookie,
+            customHeaders: input.customHeaders,
             userAgent: input.userAgent,
           });
 
@@ -1904,6 +1939,7 @@ export async function tryDiscoverPlatformSource(input: {
         effectiveProxyBaseUrl: input.effectiveProxyBaseUrl,
         authorization: input.authorization,
         cookie: input.cookie,
+        customHeaders: input.customHeaders,
         userAgent: input.userAgent,
       });
 
@@ -1936,6 +1972,7 @@ export async function tryDiscoverPlatformSource(input: {
         effectiveProxyBaseUrl: input.effectiveProxyBaseUrl,
         authorization: input.authorization,
         cookie: input.cookie,
+        customHeaders: input.customHeaders,
         userAgent: input.userAgent,
       });
 
@@ -1967,6 +2004,7 @@ export async function tryDiscoverPlatformSource(input: {
         effectiveProxyBaseUrl: input.effectiveProxyBaseUrl,
         authorization: input.authorization,
         cookie: input.cookie,
+        customHeaders: input.customHeaders,
         userAgent: input.userAgent,
       });
 
@@ -1998,6 +2036,7 @@ export async function tryDiscoverPlatformSource(input: {
         effectiveProxyBaseUrl: input.effectiveProxyBaseUrl,
         authorization: input.authorization,
         cookie: input.cookie,
+        customHeaders: input.customHeaders,
         userAgent: input.userAgent,
       });
 
@@ -2028,6 +2067,7 @@ export async function tryDiscoverPlatformSource(input: {
       effectiveProxyBaseUrl: input.effectiveProxyBaseUrl,
       authorization: input.authorization,
       cookie: input.cookie,
+      customHeaders: input.customHeaders,
       userAgent: input.userAgent,
     });
 
@@ -2154,6 +2194,7 @@ export async function tryDiscoverPlatformSource(input: {
         effectiveProxyBaseUrl: input.effectiveProxyBaseUrl,
         authorization: input.authorization,
         cookie: input.cookie,
+        customHeaders: input.customHeaders,
         userAgent: input.userAgent,
       });
 
@@ -2187,6 +2228,7 @@ export async function tryDiscoverPlatformSource(input: {
         effectiveProxyBaseUrl: input.effectiveProxyBaseUrl,
         authorization: input.authorization,
         cookie: input.cookie,
+        customHeaders: input.customHeaders,
         userAgent: input.userAgent,
       });
 

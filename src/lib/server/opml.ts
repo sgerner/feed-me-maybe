@@ -19,9 +19,12 @@ import {
 import {
   CREDENTIALS_UNREADABLE_SUSPENDED_REASON,
   extractFeedUrlCredentials,
+  hasCustomAuthorizationHeader,
   inspectStoredFeedSecrets,
+  protectFeedCustomHeaders,
   protectFeedSecret,
   redactUrlCredentials,
+  revealFeedCustomHeaders,
   revealFeedSecret,
   validateFeedAuthPassword,
   validateFeedAuthUsername,
@@ -129,6 +132,7 @@ type ExistingOpmlFeedRow = {
   auth_username: string | null;
   auth_password: string | null;
   cookie_header: string | null;
+  custom_headers?: string | null;
   user_agent: string | null;
   remove_selector: string | null;
   open_mode: string | null;
@@ -1932,7 +1936,7 @@ export function importOpml(
     `SELECT id, url, title, custom_title, description, site_url, icon_url,
             category, source_type, source_metadata, enabled, use_proxy,
             fetch_full_text, css_selector, auth_username, auth_password,
-            cookie_header, user_agent, remove_selector, open_mode,
+            cookie_header, custom_headers, user_agent, remove_selector, open_mode,
             poll_interval_mins, auto_mark_read_days, block_rules, keep_rules,
             mark_read_rules, auto_save_rules, hide_globally, blogroll_url,
             error_count, last_error, last_http_status, last_fetch_status,
@@ -2294,11 +2298,31 @@ export function importOpml(
               nextCookieHeader = protectFeedSecret(validatedCookie.value);
             }
 
+            const existingCustomHeaders = existing.custom_headers ?? '';
+            let nextCustomHeaders = urlCrossedOrigin
+              ? ''
+              : existingCustomHeaders;
+            // Imported Basic Auth replaces a stored Authorization header; keeping
+            // both would make every later edit of the feed fail validation.
+            if (nextCustomHeaders && (nextAuthUsername || nextAuthPassword)) {
+              const stored = revealFeedCustomHeaders(nextCustomHeaders);
+              if (stored && hasCustomAuthorizationHeader(stored)) {
+                nextCustomHeaders = protectFeedCustomHeaders(
+                  Object.fromEntries(
+                    Object.entries(stored).filter(
+                      ([name]) => name.toLowerCase() !== 'authorization',
+                    ),
+                  ),
+                );
+              }
+            }
+
             const nextSecrets =
-              nextAuthPassword || nextCookieHeader
+              nextAuthPassword || nextCookieHeader || nextCustomHeaders
                 ? inspectStoredFeedSecrets({
                     auth_password: nextAuthPassword,
                     cookie_header: nextCookieHeader,
+                    custom_headers: nextCustomHeaders,
                   })
                 : null;
             const nextUnreadableError = nextSecrets?.unreadableError ?? null;
@@ -2308,7 +2332,8 @@ export function importOpml(
             const secretsClearedOrReplaced =
               !nextHasUnreadableSecret &&
               (nextAuthPassword !== existingAuthPassword ||
-                nextCookieHeader !== existingCookieHeader);
+                nextCookieHeader !== existingCookieHeader ||
+                nextCustomHeaders !== existingCustomHeaders);
 
             const existingOpenMode = existing.open_mode ?? null;
             let nextOpenMode = existingOpenMode;
@@ -2620,6 +2645,10 @@ export function importOpml(
               updates.push('cookie_header = ?');
               values.push(nextCookieHeader);
             }
+            if (nextCustomHeaders !== existingCustomHeaders) {
+              updates.push('custom_headers = ?');
+              values.push(nextCustomHeaders);
+            }
             if (nextUserAgent !== existingUserAgent) {
               updates.push('user_agent = ?');
               values.push(nextUserAgent);
@@ -2777,6 +2806,7 @@ export function importOpml(
               auth_username: nextAuthUsername,
               auth_password: nextAuthPassword,
               cookie_header: nextCookieHeader,
+              custom_headers: nextCustomHeaders,
               user_agent: nextUserAgent,
               open_mode: nextOpenMode,
               poll_interval_mins: nextPollIntervalMins,
@@ -3028,6 +3058,7 @@ export function importOpml(
             auth_username: authUsername,
             auth_password: authPassword,
             cookie_header: cookieHeader,
+            custom_headers: '',
             user_agent: userAgent,
             remove_selector: removeSelector,
             open_mode: openMode,
@@ -3154,7 +3185,7 @@ export function importOpml(
       if (!final) continue;
 
       const hasUnreadableSecrets = Boolean(
-        (final.auth_password || final.cookie_header) &&
+        (final.auth_password || final.cookie_header || final.custom_headers) &&
         inspectStoredFeedSecrets(final).hasUnreadableSecret,
       );
       if (hasUnreadableSecrets) {
@@ -3194,6 +3225,7 @@ export function importOpml(
           safeRevealSecretForCompare(initial.auth_password) ||
         safeRevealSecretForCompare(final.cookie_header) !==
           safeRevealSecretForCompare(initial.cookie_header) ||
+        (final.custom_headers ?? '') !== (initial.custom_headers ?? '') ||
         (final.user_agent ?? '') !== (initial.user_agent ?? '');
       const netUnreadableStateClamped =
         hasUnreadableSecrets &&
@@ -3341,6 +3373,7 @@ export function importOpml(
             authUsername: initial.auth_username,
             authPassword: initial.auth_password,
             cookieHeader: initial.cookie_header,
+            customHeaders: initial.custom_headers,
             pollSuspendedReason: initial.poll_suspended_reason,
           },
         });

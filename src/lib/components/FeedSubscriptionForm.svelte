@@ -145,6 +145,7 @@
   let authUsername = $state('');
   let authPassword = $state('');
   let cookieHeader = $state('');
+  let customHeaders = $state('');
   let userAgent = $state('');
   let candidateFallbackAuth = $state<{
     origin: string | null;
@@ -201,6 +202,7 @@
   let authUsernameInputEl = $state<HTMLInputElement | null>(null);
   let authPasswordInputEl = $state<HTMLInputElement | null>(null);
   let cookieHeaderInputEl = $state<HTMLInputElement | null>(null);
+  let customHeadersInputEl = $state<HTMLTextAreaElement | null>(null);
   let userAgentInputEl = $state<HTMLInputElement | null>(null);
 
   function getWebScrapeFieldFocusTarget(
@@ -228,10 +230,11 @@
 
   function getAuthFieldFocusTarget(
     field: string | null,
-  ): HTMLInputElement | null {
+  ): HTMLInputElement | HTMLTextAreaElement | null {
     if (field === 'auth_username') return authUsernameInputEl;
     if (field === 'auth_password') return authPasswordInputEl;
     if (field === 'cookie_header') return cookieHeaderInputEl;
+    if (field === 'custom_headers') return customHeadersInputEl;
     if (field === 'user_agent') return userAgentInputEl;
     return null;
   }
@@ -440,6 +443,7 @@
       authUsername.trim() ||
       authPassword.length > 0 ||
       cookieHeader.trim().length > 0 ||
+      customHeaders.trim().length > 0 ||
       userAgent.trim().length > 0,
     ),
   );
@@ -447,7 +451,8 @@
     Boolean(
       authUsername.trim() ||
       authPassword.length > 0 ||
-      cookieHeader.trim().length > 0,
+      cookieHeader.trim().length > 0 ||
+      customHeaders.trim().length > 0,
     ),
   );
   const hasConfiguredAdvancedOptions = $derived(
@@ -623,6 +628,7 @@
     authUsername = '';
     authPassword = '';
     cookieHeader = '';
+    customHeaders = '';
     userAgent = '';
     showAdvancedOptions = false;
     showAuthOptions = false;
@@ -772,6 +778,9 @@
       if (cookieHeader.trim()) {
         previewRequestBody.cookie_header = cookieHeader.trim();
       }
+      if (customHeaders.trim()) {
+        previewRequestBody.custom_headers = customHeaders.trim();
+      }
       if (userAgent.trim()) {
         previewRequestBody.user_agent = userAgent.trim();
       }
@@ -810,6 +819,7 @@
           payload?.field === 'auth_username' ||
           payload?.field === 'auth_password' ||
           payload?.field === 'cookie_header' ||
+          payload?.field === 'custom_headers' ||
           payload?.field === 'user_agent'
         ) {
           authInvalidField = isAuthChallenge
@@ -1005,11 +1015,13 @@
           ? authPassword
           : (candidateFallbackAuth?.password ?? '');
       const trimmedCookie = cookieHeader.trim();
+      const trimmedCustomHeaders = customHeaders.trim();
       const trimmedUserAgent = userAgent.trim();
       const hasSensitive =
         effectiveUsername.length > 0 ||
         effectivePassword.length > 0 ||
-        trimmedCookie.length > 0;
+        trimmedCookie.length > 0 ||
+        trimmedCustomHeaders.length > 0;
 
       if (effectiveUsername) {
         requestBody.auth_username = effectiveUsername;
@@ -1019,6 +1031,9 @@
       }
       if (trimmedCookie) {
         requestBody.cookie_header = trimmedCookie;
+      }
+      if (trimmedCustomHeaders) {
+        requestBody.custom_headers = trimmedCustomHeaders;
       }
       if (trimmedUserAgent) {
         requestBody.user_agent = trimmedUserAgent;
@@ -1061,6 +1076,7 @@
             payload?.field === 'auth_username' ||
             payload?.field === 'auth_password' ||
             payload?.field === 'cookie_header' ||
+            payload?.field === 'custom_headers' ||
             payload?.field === 'user_agent'
           ) {
             authInvalidField = isAuthChallenge
@@ -1146,6 +1162,7 @@
         authUsername = '';
         authPassword = '';
         cookieHeader = '';
+        customHeaders = '';
         userAgent = '';
         showAdvancedOptions = false;
         showAuthOptions = false;
@@ -2522,6 +2539,38 @@
             'password',
           )}
 
+          <label class="label block">
+            <span
+              class="mb-1 block text-xs font-medium text-[var(--fmm-ink-secondary)]"
+            >
+              Custom HTTP headers
+            </span>
+            <textarea
+              bind:this={customHeadersInputEl}
+              id="{idPrefix}-custom-headers"
+              name="customHeaders"
+              rows={3}
+              maxlength={8192}
+              bind:value={customHeaders}
+              oninput={() => {
+                feedError = '';
+                authInvalidField = null;
+              }}
+              placeholder="Authorization: Bearer ...&#10;X-API-Key: ..."
+              autocomplete="off"
+              spellcheck={false}
+              class="textarea glass-input w-full font-mono text-xs"
+              aria-invalid={authInvalidField === 'custom_headers'
+                ? 'true'
+                : undefined}
+              readonly={formDisabled}
+              aria-disabled={formDisabled ? 'true' : undefined}></textarea>
+            <span class="mt-1 block text-[11px] text-[var(--fmm-ink-muted)]">
+              One <code>Name: Value</code> per line. Sent only to this feed's origin
+              (never through proxies or cross-origin redirects).
+            </span>
+          </label>
+
           {@render authInput(
             'user_agent',
             'user-agent',
@@ -2536,8 +2585,8 @@
           )}
 
           <p class="text-[11px] text-[var(--fmm-ink-muted)]">
-            Passwords and cookies are encrypted at rest and never included in
-            OPML exports.
+            Passwords, cookies, and custom headers are encrypted at rest and
+            never included in OPML exports.
           </p>
         </div>
       {/if}

@@ -9,6 +9,7 @@ import {
   MAX_DIAGNOSTIC_ERROR_LENGTH,
   redactBoundedSecrets,
 } from '#lib/server/ai/redact.ts';
+import { applyCustomHeadersToRecord } from '#lib/server/feed-auth.ts';
 import {
   decodeHtmlEntities,
   decodeXmlBytes,
@@ -2584,6 +2585,7 @@ export async function fetchFeed(
     authorization?: string;
     cookie?: string;
     userAgent?: string;
+    customHeaders?: Record<string, string>;
   } = {},
 ): Promise<FetchResult> {
   try {
@@ -2627,6 +2629,9 @@ export async function fetchFeed(
     if (options.cookie) {
       headers['Cookie'] = options.cookie;
     }
+    applyCustomHeadersToRecord(headers, options.customHeaders, {
+      hasAuthorization: Boolean(options.authorization),
+    });
     if (options.etag) {
       headers['If-None-Match'] = options.etag;
     }
@@ -2634,6 +2639,9 @@ export async function fetchFeed(
       headers['If-Modified-Since'] = options.lastModified;
     }
 
+    const customHeaderNames = options.customHeaders
+      ? Object.keys(options.customHeaders)
+      : [];
     const { response, finalUrl, permanentRedirect, permanentRedirectUrl } =
       await fetchSafe(
         parsedUrl.href,
@@ -2644,6 +2652,9 @@ export async function fetchFeed(
         {
           proxyBaseUrl: options.proxyBaseUrl,
           maxBytes: MAX_FEED_RESPONSE_BYTES,
+          ...(customHeaderNames.length > 0
+            ? { sensitiveHeaders: customHeaderNames }
+            : {}),
           allowedContentTypes: [
             'application/atom+xml',
             'application/rss+xml',
@@ -2664,7 +2675,7 @@ export async function fetchFeed(
       );
     const subscriptionUrl = permanentRedirect ? finalUrl : parsedUrl.href;
     const hasParentSensitiveHeaders = Boolean(
-      options.authorization || options.cookie,
+      options.authorization || options.cookie || customHeaderNames.length > 0,
     );
     const crossOriginPermanentRedirectUrl =
       permanentRedirectUrl &&
@@ -2775,6 +2786,11 @@ export async function fetchFeed(
               : {}),
             ...(forwardSensitiveHeaders && options.cookie
               ? { cookie: options.cookie }
+              : {}),
+            ...(forwardSensitiveHeaders &&
+            options.customHeaders &&
+            Object.keys(options.customHeaders).length > 0
+              ? { customHeaders: options.customHeaders }
               : {}),
           });
           if (
@@ -3508,6 +3524,9 @@ export async function fetchFeed(
             : {}),
           ...(forwardSensitiveHeaders && options.cookie
             ? { cookie: options.cookie }
+            : {}),
+          ...(forwardSensitiveHeaders && options.customHeaders
+            ? { customHeaders: options.customHeaders }
             : {}),
         });
         if (

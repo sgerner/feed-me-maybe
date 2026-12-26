@@ -160,6 +160,7 @@
         poll_suspended_reason: string | null;
         auth_password_unreadable: boolean;
         cookie_header_unreadable: boolean;
+        custom_headers_unreadable?: boolean;
         error: string;
       }>;
       recentErrors?: RecentError[];
@@ -569,6 +570,14 @@
                   style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--fmm-warning-fg); border-radius: 0;"
                 >
                   Cookie unreadable
+                </span>
+              {/if}
+              {#if feed.custom_headers_unreadable}
+                <span
+                  class="inline-flex items-center px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider"
+                  style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--fmm-warning-fg); border-radius: 0;"
+                >
+                  Headers unreadable
                 </span>
               {/if}
               {#if !feed.enabled}

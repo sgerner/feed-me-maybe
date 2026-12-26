@@ -555,21 +555,31 @@ export type SafeFetchOptions = {
   maxRedirects?: number;
   allowedContentTypes?: readonly string[];
   allowLoopback?: boolean;
+  sensitiveHeaders?: readonly string[];
 };
 
-function stripSensitiveAuthHeaders(init: RequestInit): RequestInit {
+function stripSensitiveAuthHeaders(
+  init: RequestInit,
+  extraSensitiveHeaders?: readonly string[],
+): RequestInit {
   if (!init.headers) return init;
   const headers = new Headers(init.headers);
-  if (
-    !headers.has('authorization') &&
-    !headers.has('cookie') &&
-    !headers.has('proxy-authorization')
-  ) {
+  const namesToStrip = [
+    'authorization',
+    'cookie',
+    'proxy-authorization',
+    ...(extraSensitiveHeaders ?? []),
+  ];
+  let modified = false;
+  for (const name of namesToStrip) {
+    if (name && headers.has(name)) {
+      headers.delete(name);
+      modified = true;
+    }
+  }
+  if (!modified) {
     return init;
   }
-  headers.delete('authorization');
-  headers.delete('cookie');
-  headers.delete('proxy-authorization');
   return { ...init, headers };
 }
 
@@ -591,7 +601,7 @@ export async function fetchSafe(
     : undefined;
   let requestInit =
     proxyUrl && proxyUrl.origin !== target.url.origin
-      ? stripSensitiveAuthHeaders(init)
+      ? stripSensitiveAuthHeaders(init, options.sensitiveHeaders)
       : init;
   let allPermanentRedirects = true;
   let permanentRedirectUrl: string | undefined;
@@ -605,7 +615,7 @@ export async function fetchSafe(
       : target;
     const effectiveInit =
       request.url.origin !== target.url.origin
-        ? stripSensitiveAuthHeaders(requestInit)
+        ? stripSensitiveAuthHeaders(requestInit, options.sensitiveHeaders)
         : requestInit;
     const response = await fetchPinned(
       request.url,
@@ -658,7 +668,10 @@ export async function fetchSafe(
         permanentRedirectUrl = nextTarget.url.href;
       }
       if (target.url.origin !== nextTarget.url.origin) {
-        requestInit = stripSensitiveAuthHeaders(requestInit);
+        requestInit = stripSensitiveAuthHeaders(
+          requestInit,
+          options.sensitiveHeaders,
+        );
       }
       target = nextTarget;
       continue;

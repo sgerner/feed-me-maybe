@@ -121,6 +121,7 @@ const SENSITIVE_FEED_CREDENTIAL_COLUMNS = [
   'auth_username',
   'auth_password',
   'cookie_header',
+  'custom_headers',
 ] as const;
 
 function feedHasStoredSensitiveCredentials(
@@ -572,7 +573,7 @@ export async function ingestFeed(
 
   const feedRecord = db
     .prepare(
-      'SELECT url, enabled, etag, last_modified_header, fetch_count_since_change, custom_title, source_type, source_metadata, use_proxy, last_fetch_status, error_count, last_fetch_at, auth_username, auth_password, cookie_header, user_agent, poll_suspended_reason, redirected_from_url, icon_url, site_url FROM feeds WHERE id = ?',
+      'SELECT url, enabled, etag, last_modified_header, fetch_count_since_change, custom_title, source_type, source_metadata, use_proxy, last_fetch_status, error_count, last_fetch_at, auth_username, auth_password, cookie_header, user_agent, custom_headers, poll_suspended_reason, redirected_from_url, icon_url, site_url FROM feeds WHERE id = ?',
     )
     .get(feedId) as
     | {
@@ -592,6 +593,7 @@ export async function ingestFeed(
         auth_password: string | null;
         cookie_header: string | null;
         user_agent: string | null;
+        custom_headers: string | null;
         poll_suspended_reason: string | null;
         redirected_from_url: string | null;
         icon_url: string | null;
@@ -778,6 +780,9 @@ export async function ingestFeed(
       ...(outboundHeaders.userAgent
         ? { userAgent: outboundHeaders.userAgent }
         : {}),
+      ...(outboundHeaders.customHeaders
+        ? { customHeaders: outboundHeaders.customHeaders }
+        : {}),
     };
     const proxyBaseUrl =
       outboundHeaders.hasSensitiveAuthHeaders ||
@@ -849,6 +854,7 @@ export async function ingestFeed(
     const feedExtraSecrets = [
       secretState.authPassword,
       secretState.cookieHeader,
+      ...Object.values(secretState.customHeaders),
     ];
     const suspendRedirectFailure = (
       reason: 'duplicate_redirect' | 'auth_redirect',
@@ -1382,7 +1388,11 @@ export async function ingestFeed(
     const errorMessage = redactBoundedSecrets(
       err instanceof Error ? err.message : 'Feed ingestion failed',
       MAX_DIAGNOSTIC_ERROR_LENGTH,
-      [secretState.authPassword, secretState.cookieHeader],
+      [
+        secretState.authPassword,
+        secretState.cookieHeader,
+        ...Object.values(secretState.customHeaders),
+      ],
     );
     const increment = options.countFailure === false ? 0 : 1;
     const catchOutcome = settleActiveFetchLogError(db, {
