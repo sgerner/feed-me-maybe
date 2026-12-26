@@ -7490,4 +7490,253 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     ).toBeNull();
     await identicalMount.unmountPage();
   });
+
+  it('linkifies show-notes timestamps for audio articles only, skips links/code/invalid/out-of-range times, and seeks or starts playback on click', async () => {
+    const audioStore = await import('#lib/stores/audio-player.svelte.ts');
+    audioStore.resetAudioPlayerForTests();
+
+    const bindMediaProps = (
+      el: HTMLAudioElement,
+      initialCurrentTime = 0,
+      initialDuration = 1800,
+    ) => {
+      let currentTime = initialCurrentTime;
+      const duration = initialDuration;
+      let src = '';
+      Object.defineProperty(el, 'currentTime', {
+        configurable: true,
+        get: () => currentTime,
+        set: (value: number) => {
+          currentTime = value;
+        },
+      });
+      Object.defineProperty(el, 'duration', {
+        configurable: true,
+        get: () => duration,
+      });
+      Object.defineProperty(el, 'src', {
+        configurable: true,
+        get: () => src,
+        set: (value: string) => {
+          src = value;
+        },
+      });
+      el.load = vi.fn();
+      el.pause = vi.fn();
+      el.play = vi.fn().mockResolvedValue(undefined);
+      return {
+        getCurrentTime: () => currentTime,
+      };
+    };
+
+    // 1. Non-audio article leaves timestamps as plain text.
+    const textMount = await mountReaderPage({
+      articleOverrides: {
+        id: 'art-plain-timestamps',
+        enclosure_url: null,
+        enclosure_kind: null,
+      },
+      content: '<p>Meeting at 12:30 and 01:15:00.</p>',
+    });
+    expect(
+      textMount.target.querySelectorAll('button[data-audio-seek-seconds]')
+        .length,
+    ).toBe(0);
+    await textMount.unmountPage();
+
+    // 2. Audio article linkifies valid timestamps and skips links, code, invalid >59, and out-of-range times.
+    const audioMount = await mountReaderPage({
+      articleOverrides: {
+        id: 'art-pod-timestamps',
+        enclosure_url: 'https://cdn.example.com/episodes/ts-1.mp3',
+        enclosure_type: 'audio/mpeg',
+        enclosure_kind: 'audio',
+        enclosure_duration_seconds: 1800,
+      },
+      content: `
+        <p>Intro at 00:00, main topic at 12:34, invalid 12:60 and 65:00, beyond duration 45:00.</p>
+        <p><a href="https://example.com">Link 02:15</a> <code>03:30</code> <pre>04:45</pre> <kbd>05:00</kbd> <samp>06:00</samp></p>
+      `,
+    });
+    const rootAudioEl = audioMount.document.createElement('audio');
+    const rootMedia = bindMediaProps(rootAudioEl, 0, 1800);
+    audioStore.attachAudioElement(rootAudioEl);
+
+    try {
+      const tsButtons = Array.from(
+        audioMount.target.querySelectorAll<HTMLButtonElement>(
+          'button[data-audio-seek-seconds]',
+        ),
+      );
+      expect(
+        tsButtons.map((btn) => [
+          btn.textContent,
+          btn.getAttribute('data-audio-seek-seconds'),
+          btn.getAttribute('aria-label'),
+        ]),
+      ).toEqual([
+        ['00:00', '0', 'Jump to 00:00'],
+        ['12:34', '754', 'Jump to 12:34'],
+      ]);
+
+      // Clicking a timestamp while idle starts playback and seeks to 754s.
+      audioMount.dispatchPrimaryClick(tsButtons[1]!);
+      await audioMount.flushUi();
+      expect(audioStore.getAudioPlayerState().track?.articleId).toBe(
+        'art-pod-timestamps',
+      );
+      expect(audioStore.getAudioPlayerState().currentTime).toBe(754);
+      audioStore.handleAudioLoadedMetadata();
+      expect(rootMedia.getCurrentTime()).toBe(754);
+
+      // Clicking another timestamp while active seeks directly via seekAudioTo.
+      audioMount.dispatchPrimaryClick(tsButtons[0]!);
+      await audioMount.flushUi();
+      expect(rootMedia.getCurrentTime()).toBe(0);
+      expect(audioStore.getAudioPlayerState().currentTime).toBe(0);
+    } finally {
+      audioStore.detachAudioElement(rootAudioEl);
+      audioStore.resetAudioPlayerForTests();
+      await audioMount.unmountPage();
+    }
+  });
+
+  it('fetches and renders collapsible Podcasting 2.0 chapters, highlights active chapter, seeks on click, and hides on error', async () => {
+    const audioStore = await import('#lib/stores/audio-player.svelte.ts');
+    const { clearPodcastChaptersCacheForTests } =
+      await import('#lib/utils/podcast-chapters.ts');
+    audioStore.resetAudioPlayerForTests();
+    clearPodcastChaptersCacheForTests();
+
+    const chaptersResponse = {
+      version: '1.2.0',
+      chapters: [
+        { startTime: 0, title: 'Intro' },
+        {
+          startTime: 300,
+          title: 'Deep Dive',
+          url: 'https://example.com/deep-dive',
+        },
+        { startTime: 900, title: 'Wrap Up' },
+      ],
+    };
+
+    const mounted = await mountReaderPage({
+      articleOverrides: {
+        id: 'art-pod-chapters-1',
+        enclosure_url: 'https://cdn.example.com/episodes/ch-1.mp3',
+        enclosure_type: 'audio/mpeg',
+        enclosure_kind: 'audio',
+        enclosure_duration_seconds: 1800,
+        enclosure_chapters_url: 'https://cdn.example.com/episodes/ch-1.json',
+        enclosure_chapters_type: 'application/json+chapters',
+      },
+      content: '<p>Episode with chapters</p>',
+      fetchImpl: async (input) => {
+        const url =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        if (url.includes('/api/articles/art-pod-chapters-1/chapters')) {
+          return new Response(JSON.stringify(chaptersResponse), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      },
+    });
+
+    try {
+      await mounted.flushUi();
+      const toggleBtn = mounted.target.querySelector<HTMLButtonElement>(
+        '#reader-enclosure-chapters-toggle',
+      );
+      expect(toggleBtn).not.toBeNull();
+      expect(toggleBtn?.getAttribute('aria-expanded')).toBe('false');
+      expect(
+        mounted.target.querySelector('#reader-enclosure-chapters-list'),
+      ).toBeNull();
+
+      // Expand chapters list
+      mounted.dispatchPrimaryClick(toggleBtn!);
+      await mounted.flushUi();
+      expect(toggleBtn?.getAttribute('aria-expanded')).toBe('true');
+
+      const chapterButtons = Array.from(
+        mounted.target.querySelectorAll<HTMLButtonElement>(
+          '#reader-enclosure-chapters-list button.reader-chapter-row',
+        ),
+      );
+      expect(chapterButtons.length).toBe(3);
+      expect(chapterButtons[0]?.getAttribute('aria-current')).toBe('true');
+      expect(chapterButtons[1]?.getAttribute('aria-current')).toBeNull();
+
+      // Click second chapter -> starts audio at 300s and highlights chapter 2
+      mounted.dispatchPrimaryClick(chapterButtons[1]!);
+      await mounted.flushUi();
+      expect(audioStore.getAudioPlayerState().track?.articleId).toBe(
+        'art-pod-chapters-1',
+      );
+      expect(audioStore.getAudioPlayerState().currentTime).toBe(300);
+      expect(chapterButtons[0]?.getAttribute('aria-current')).toBeNull();
+      expect(chapterButtons[1]?.getAttribute('aria-current')).toBe('true');
+
+      // Collapse chapters list cleanly
+      mounted.dispatchPrimaryClick(toggleBtn!);
+      await mounted.flushUi();
+      expect(toggleBtn?.getAttribute('aria-expanded')).toBe('false');
+      expect(
+        mounted.target.querySelector('#reader-enclosure-chapters-list'),
+      ).toBeNull();
+    } finally {
+      audioStore.resetAudioPlayerForTests();
+      clearPodcastChaptersCacheForTests();
+      await mounted.unmountPage();
+    }
+
+    // Error response hides chapter panel silently
+    const failedMount = await mountReaderPage({
+      articleOverrides: {
+        id: 'art-pod-chapters-err',
+        enclosure_url: 'https://cdn.example.com/episodes/ch-err.mp3',
+        enclosure_type: 'audio/mpeg',
+        enclosure_kind: 'audio',
+        enclosure_chapters_url: 'https://cdn.example.com/episodes/ch-err.json',
+        enclosure_chapters_type: 'application/json+chapters',
+      },
+      content: '<p>Episode with broken chapters</p>',
+      fetchImpl: async (input) => {
+        const url =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        if (url.includes('/api/articles/art-pod-chapters-err/chapters')) {
+          return new Response(JSON.stringify({ error: 'Bad gateway' }), {
+            status: 502,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      },
+    });
+    try {
+      await failedMount.flushUi();
+      expect(
+        failedMount.target.querySelector('#reader-enclosure-chapters'),
+      ).toBeNull();
+    } finally {
+      await failedMount.unmountPage();
+    }
+  });
 });

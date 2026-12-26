@@ -42,6 +42,7 @@ import {
   type ArticleBodyOrigin,
 } from './body-origin.ts';
 import { extractHtmlIconUrl } from './favicon.ts';
+import { isSupportedChaptersMimeType } from '#lib/utils/podcast-chapters.ts';
 import {
   parseMicroformatsFeed,
   type ParsedMicroformatsFeed,
@@ -114,6 +115,8 @@ export interface FetchedItem {
   enclosureKind?: EnclosureKind;
   enclosureLength?: number;
   enclosureDurationSeconds?: number;
+  enclosureChaptersUrl?: string;
+  enclosureChaptersType?: string;
   externalUrl?: string;
   commentsUrl?: string;
   language?: string;
@@ -216,6 +219,7 @@ const parser: FeedParser = new Parser({
       ['dc:date', 'dcDate'],
       ['dc:language', 'dcLanguage'],
       ['itunes:duration', 'itunesDuration'],
+      ['podcast:chapters', 'podcastChapters', { keepArray: true }],
     ],
   },
 });
@@ -530,6 +534,59 @@ function pickPrimaryEnclosure(options: {
   }
 
   return {};
+}
+
+function extractPodcastChapters(
+  raw: unknown,
+  itemBase: string,
+): {
+  enclosureChaptersUrl?: string;
+  enclosureChaptersType?: string;
+} {
+  const entries = Array.isArray(raw) ? raw : raw ? [raw] : [];
+  let fallback: {
+    enclosureChaptersUrl: string;
+    enclosureChaptersType?: string;
+  } | null = null;
+
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object') continue;
+    const record = entry as {
+      $?: { url?: unknown; type?: unknown };
+      url?: unknown;
+      type?: unknown;
+    };
+    const rawUrl = record.$?.url ?? record.url;
+    if (typeof rawUrl !== 'string' || !rawUrl.trim()) continue;
+    const safeUrl = safeHttpUrl(rawUrl, itemBase);
+    if (!safeUrl) continue;
+
+    const rawType = record.$?.type ?? record.type;
+    const hasExplicitType =
+      typeof rawType === 'string' && rawType.trim().length > 0;
+    const normalizedType = hasExplicitType
+      ? normalizeEnclosureType(rawType)
+      : null;
+    if (hasExplicitType && !isSupportedChaptersMimeType(normalizedType)) {
+      continue;
+    }
+
+    if (normalizedType === 'application/json+chapters') {
+      return {
+        enclosureChaptersUrl: safeUrl,
+        enclosureChaptersType: normalizedType,
+      };
+    }
+
+    if (!fallback) {
+      fallback = {
+        enclosureChaptersUrl: safeUrl,
+        ...(normalizedType ? { enclosureChaptersType: normalizedType } : {}),
+      };
+    }
+  }
+
+  return fallback ?? {};
 }
 
 function extractXmlLink(value: unknown): string {
@@ -3325,6 +3382,10 @@ export async function fetchFeed(
               : rawItunesDuration,
           itemBase,
         });
+        const podcastChapters = extractPodcastChapters(
+          item.podcastChapters ?? item['podcast:chapters'],
+          itemBase,
+        );
         const externalUrl = safeHttpUrl(item.externalUrl, finalUrl);
         const resolvedExternalUrl =
           externalUrl && !areEquivalentTargetUrls(externalUrl, safeUrl)
@@ -3390,6 +3451,8 @@ export async function fetchFeed(
             enclosureKind: primaryEnclosure.enclosureKind,
             enclosureLength: primaryEnclosure.enclosureLength,
             enclosureDurationSeconds: primaryEnclosure.enclosureDurationSeconds,
+            enclosureChaptersUrl: podcastChapters.enclosureChaptersUrl,
+            enclosureChaptersType: podcastChapters.enclosureChaptersType,
             externalUrl: resolvedExternalUrl,
             commentsUrl: commentsUrl || undefined,
             language:
