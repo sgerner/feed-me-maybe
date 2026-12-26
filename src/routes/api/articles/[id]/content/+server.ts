@@ -123,6 +123,7 @@ export const POST: RequestHandler = async ({
     const rowSecrets = inspectStoredFeedSecrets({
       auth_password: article.feed_auth_password,
       cookie_header: article.feed_cookie_header,
+      custom_headers: article.feed_custom_headers,
     });
     const authCheck = article.feed_id
       ? readSchemaTolerantFeedPublisherAuth(db, article.feed_id, targetUrl)
@@ -140,6 +141,7 @@ export const POST: RequestHandler = async ({
       auth_username: article.feed_auth_username,
       auth_password: article.feed_auth_password,
       cookie_header: article.feed_cookie_header,
+      custom_headers: article.feed_custom_headers,
     });
     const hasSensitiveCredentials = Boolean(
       rowHasStoredCredentials ||

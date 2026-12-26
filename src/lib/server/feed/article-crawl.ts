@@ -174,6 +174,7 @@ export type ArticleCrawlRow = {
   feed_auth_password: string | null;
   feed_cookie_header: string | null;
   feed_user_agent: string | null;
+  feed_custom_headers?: string | null;
   feed_remove_selector: string | null;
   ai_analysis_status: string | null;
   ai_processed_at: number | null;
@@ -471,6 +472,7 @@ export function getArticleCrawlRow(
                f.auth_password AS feed_auth_password,
                f.cookie_header AS feed_cookie_header,
                f.user_agent AS feed_user_agent,
+               f.custom_headers AS feed_custom_headers,
                am.analysis_status AS ai_analysis_status,
                am.processed_at AS ai_processed_at,
                am.summary AS ai_summary
@@ -629,7 +631,8 @@ export function readSchemaTolerantFeedPublisherAuth(
     cols.has('auth_username') ||
     cols.has('auth_password') ||
     cols.has('cookie_header') ||
-    cols.has('user_agent');
+    cols.has('user_agent') ||
+    cols.has('custom_headers');
   if (!hasAuthCols && !draft) {
     return {
       hasSensitiveHeaders: false,
@@ -643,6 +646,7 @@ export function readSchemaTolerantFeedPublisherAuth(
   if (cols.has('auth_password')) selectCols.push('auth_password');
   if (cols.has('cookie_header')) selectCols.push('cookie_header');
   if (cols.has('user_agent')) selectCols.push('user_agent');
+  if (cols.has('custom_headers')) selectCols.push('custom_headers');
   if (cols.has('poll_suspended_reason')) {
     selectCols.push('poll_suspended_reason');
   }
@@ -656,6 +660,7 @@ export function readSchemaTolerantFeedPublisherAuth(
         auth_password?: string | null;
         cookie_header?: string | null;
         user_agent?: string | null;
+        custom_headers?: string | null;
         poll_suspended_reason?: string | null;
       }
     | undefined;
@@ -689,12 +694,21 @@ function buildPublisherSingleflightKey(input: {
   removeSelector?: string;
   options?: Omit<PublisherArticleRequestOptions, 'removeSelector'>;
 }): string {
+  const customHeadersDigest =
+    input.options?.customHeaders &&
+    Object.keys(input.options.customHeaders).length > 0
+      ? Object.entries(input.options.customHeaders)
+          .map(([k, v]) => [k.toLowerCase(), v] as const)
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([k, v]) => `${k}:${v}`)
+          .join('\0')
+      : '';
   const authDigest =
-    input.options?.authorization || input.options?.cookie
+    input.options?.authorization || input.options?.cookie || customHeadersDigest
       ? crypto
           .createHash('sha256')
           .update(
-            `${input.options.authorization ?? ''}\0${input.options.cookie ?? ''}`,
+            `${input.options?.authorization ?? ''}\0${input.options?.cookie ?? ''}\0${customHeadersDigest}`,
           )
           .digest('hex')
       : '';
@@ -722,6 +736,7 @@ async function fetchArticlePublisherWithDiagnostics(
     feed_auth_username?: string | null;
     feed_auth_password?: string | null;
     feed_cookie_header?: string | null;
+    feed_custom_headers?: string | null;
   },
   options: { now?: number | (() => number) } = {},
 ): Promise<PublisherFetchDiagnosticsOutcome> {
@@ -739,6 +754,7 @@ async function fetchArticlePublisherWithDiagnostics(
   const rowStoredSecrets = inspectStoredFeedSecrets({
     auth_password: row.feed_auth_password,
     cookie_header: row.feed_cookie_header,
+    custom_headers: row.feed_custom_headers,
   });
   if (rowStoredSecrets.unreadableError) {
     return {
@@ -755,6 +771,7 @@ async function fetchArticlePublisherWithDiagnostics(
     auth_username: row.feed_auth_username,
     auth_password: row.feed_auth_password,
     cookie_header: row.feed_cookie_header,
+    custom_headers: row.feed_custom_headers,
   });
   const auth = row.feed_id
     ? readSchemaTolerantFeedPublisherAuth(getDb(), row.feed_id, targetUrl)

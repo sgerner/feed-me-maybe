@@ -2568,6 +2568,13 @@ const migrations: Migration[] = [
       ensureColumn(db, 'articles', 'snoozed_until', 'INTEGER');
     },
   },
+  {
+    version: 252,
+    name: 'feed_custom_headers',
+    apply: (db) => {
+      ensureColumn(db, 'feeds', 'custom_headers', "TEXT DEFAULT ''");
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {
@@ -2655,6 +2662,7 @@ export function initializeDatabase(): void {
   ensureColumn(db, 'feeds', 'auth_password', "TEXT DEFAULT ''");
   ensureColumn(db, 'feeds', 'cookie_header', "TEXT DEFAULT ''");
   ensureColumn(db, 'feeds', 'user_agent', "TEXT DEFAULT ''");
+  ensureColumn(db, 'feeds', 'custom_headers', "TEXT DEFAULT ''");
   ensureColumn(db, 'feeds', 'remove_selector', "TEXT DEFAULT ''");
   ensureColumn(db, 'feeds', 'block_rules', "TEXT DEFAULT ''");
   ensureColumn(db, 'feeds', 'keep_rules', "TEXT DEFAULT ''");

@@ -127,6 +127,7 @@ type FeedHealthRow = {
   fetch_full_text: number | null;
   auth_password?: string | null;
   cookie_header?: string | null;
+  custom_headers?: string | null;
   poll_interval_mins: number | null;
   fetch_count_since_change: number | null;
   error_count: number | null;
@@ -221,6 +222,7 @@ const GROUPED_FEED_HEALTH_SELECT = `
     f.fetch_full_text,
     f.auth_password,
     f.cookie_header,
+    f.custom_headers,
     f.poll_interval_mins,
     f.fetch_count_since_change,
     f.error_count,
@@ -359,6 +361,7 @@ const SINGLE_FEED_HEALTH_SELECT = `
     f.fetch_full_text,
     f.auth_password,
     f.cookie_header,
+    f.custom_headers,
     f.poll_interval_mins,
     f.fetch_count_since_change,
     f.error_count,
@@ -496,12 +499,18 @@ const SINGLE_FEED_HEALTH_SELECT = `
 function resolveReadableSecretValues(row: {
   auth_password?: string | null;
   cookie_header?: string | null;
+  custom_headers?: string | null;
 }): Array<string | undefined> {
   const inspected = inspectStoredFeedSecrets({
     auth_password: row.auth_password ?? null,
     cookie_header: row.cookie_header ?? null,
+    custom_headers: row.custom_headers ?? null,
   });
-  return [inspected.authPassword, inspected.cookieHeader];
+  return [
+    inspected.authPassword,
+    inspected.cookieHeader,
+    ...Object.values(inspected.customHeaders),
+  ];
 }
 
 function buildFeedHealthFromRow(
@@ -747,9 +756,16 @@ export function getRecentFeedFetchLogs(
   const safeLimit = Math.max(1, Math.min(50, Math.floor(Number(limit) || 15)));
   const db = getDb();
   const feedRow = db
-    .prepare('SELECT auth_password, cookie_header FROM feeds WHERE id = ?')
+    .prepare(
+      'SELECT auth_password, cookie_header, custom_headers FROM feeds WHERE id = ?',
+    )
     .get(feedId) as
-    { auth_password: string | null; cookie_header: string | null } | undefined;
+    | {
+        auth_password: string | null;
+        cookie_header: string | null;
+        custom_headers: string | null;
+      }
+    | undefined;
   const extraSecrets = feedRow ? resolveReadableSecretValues(feedRow) : [];
   const rows = db
     .prepare(
@@ -1055,7 +1071,7 @@ export function recoverFeedsWithRestoredCredentials(
     : '';
   const candidates = db
     .prepare(
-      `SELECT id, auth_password, cookie_header
+      `SELECT id, auth_password, cookie_header, custom_headers
        FROM feeds
        WHERE enabled = 1
          AND poll_suspended_reason = ?${filterClause}`,
@@ -1067,6 +1083,7 @@ export function recoverFeedsWithRestoredCredentials(
     id: string;
     auth_password: string | null;
     cookie_header: string | null;
+    custom_headers: string | null;
   }>;
   if (candidates.length === 0) return [];
 
@@ -1383,6 +1400,7 @@ export async function discoverAndValidateFeedSource(input: {
   authorization?: string;
   cookie?: string;
   userAgent?: string;
+  customHeaders?: Record<string, string>;
 }): Promise<DiscoveredFeedSource> {
   const {
     url,
@@ -1397,8 +1415,14 @@ export async function discoverAndValidateFeedSource(input: {
     authorization,
     cookie,
     userAgent,
+    customHeaders,
   } = input;
-  const hasSensitiveAuthHeaders = Boolean(authorization || cookie);
+  const hasCustomHeaders = Boolean(
+    customHeaders && Object.keys(customHeaders).length > 0,
+  );
+  const hasSensitiveAuthHeaders = Boolean(
+    authorization || cookie || hasCustomHeaders,
+  );
   const effectiveProxyBaseUrl = hasSensitiveAuthHeaders
     ? undefined
     : proxyBaseUrl;
@@ -1406,6 +1430,7 @@ export async function discoverAndValidateFeedSource(input: {
     ...(authorization ? { authorization } : {}),
     ...(cookie ? { cookie } : {}),
     ...(userAgent ? { userAgent } : {}),
+    ...(hasCustomHeaders && customHeaders ? { customHeaders } : {}),
   };
   const overallDeadline = AbortSignal.timeout(DISCOVERY_OVERALL_TIMEOUT_MS);
   const nextAttemptDeadline = () =>

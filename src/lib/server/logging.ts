@@ -12,7 +12,7 @@ const MAX_ERROR_STACK_LENGTH = 4000;
 const MAX_SERIALIZED_DETAILS_LENGTH = 16_384;
 
 const SENSITIVE_DETAIL_KEY_PATTERN =
-  /(?:^|[_-])(?:pass(?:word|wd)?|secret|token|key|cookie|credentials?|signature|sig|authorization|auth)(?:$|[_-])|(?:password|passwd|secret|apikey|api_key|accesstoken|access_token|refreshtoken|refresh_token|authtoken|auth_token|apitoken|api_token|clientsecret|client_secret|cookieheader|cookie_header|authheader|auth_header|authpassword|auth_password|privatekey|private_key|secretkey|secret_key|credentials?|signature)/i;
+  /(?:^|[_-])(?:pass(?:word|wd)?|secret|token|key|cookie|credentials?|signature|sig|authorization|auth)(?:$|[_-])|(?:password|passwd|secret|apikey|api_key|accesstoken|access_token|refreshtoken|refresh_token|authtoken|auth_token|apitoken|api_token|clientsecret|client_secret|cookieheader|cookie_header|customheaders|custom_headers|authheader|auth_header|authpassword|auth_password|privatekey|private_key|secretkey|secret_key|credentials?|signature)/i;
 
 function sanitizeDetailValue(
   value: unknown,

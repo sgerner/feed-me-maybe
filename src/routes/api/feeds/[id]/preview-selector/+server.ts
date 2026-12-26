@@ -8,11 +8,13 @@ import {
 import {
   type DraftFeedPublisherAuthInput,
   extractFeedUrlCredentials,
+  parseAndValidateFeedCustomHeaders,
   redactUrlCredentials,
   validateFeedAuthPassword,
   validateFeedAuthUsername,
   validateFeedCookieHeader,
   validateFeedUserAgent,
+  validateNoConflictingAuthorization,
 } from '#lib/server/feed-auth.ts';
 import {
   normalizeFeedInputUrl,
@@ -177,6 +179,18 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
       { status: 400 },
     );
   }
+  if (
+    body.clear_custom_headers !== undefined &&
+    typeof body.clear_custom_headers !== 'boolean'
+  ) {
+    return Response.json(
+      {
+        error: 'clear_custom_headers must be a boolean',
+        field: 'custom_headers',
+      },
+      { status: 400 },
+    );
+  }
 
   const usernameValidation = validateFeedAuthUsername(body.auth_username);
   if (!usernameValidation.valid) {
@@ -199,10 +213,50 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
       { status: 400 },
     );
   }
+  const customHeadersValidation = parseAndValidateFeedCustomHeaders(
+    body.custom_headers,
+  );
+  if (!customHeadersValidation.valid) {
+    return Response.json(
+      {
+        error: customHeadersValidation.error,
+        field: customHeadersValidation.field,
+      },
+      { status: 400 },
+    );
+  }
   const userAgentValidation = validateFeedUserAgent(body.user_agent);
   if (!userAgentValidation.valid) {
     return Response.json(
       { error: userAgentValidation.error, field: userAgentValidation.field },
+      { status: 400 },
+    );
+  }
+
+  const draftConflictValidation = validateNoConflictingAuthorization({
+    authUsername:
+      body.auth_username === null
+        ? ''
+        : body.auth_username !== undefined
+          ? usernameValidation.value
+          : embeddedUsername,
+    authPassword:
+      body.auth_password === null || body.clear_auth_password === true
+        ? ''
+        : body.auth_password !== undefined && passwordValidation.value
+          ? passwordValidation.value
+          : embeddedPassword,
+    customHeaders:
+      body.custom_headers === null || body.clear_custom_headers === true
+        ? {}
+        : customHeadersValidation.value,
+  });
+  if (!draftConflictValidation.valid) {
+    return Response.json(
+      {
+        error: draftConflictValidation.error,
+        field: draftConflictValidation.field,
+      },
       { status: 400 },
     );
   }
@@ -214,6 +268,8 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
     body.clear_auth_password !== undefined ||
     body.cookie_header !== undefined ||
     body.clear_cookie_header !== undefined ||
+    body.custom_headers !== undefined ||
+    body.clear_custom_headers !== undefined ||
     body.user_agent !== undefined;
 
   const draftAuth: DraftFeedPublisherAuthInput | undefined =
@@ -242,6 +298,14 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
                 : undefined,
           clearCookieHeader:
             body.clear_cookie_header === true || body.cookie_header === null,
+          customHeaders:
+            body.custom_headers === null
+              ? null
+              : body.custom_headers !== undefined
+                ? customHeadersValidation.value
+                : undefined,
+          clearCustomHeaders:
+            body.clear_custom_headers === true || body.custom_headers === null,
           hasUserAgent: body.user_agent !== undefined,
           userAgent: body.user_agent === null ? '' : userAgentValidation.value,
         }

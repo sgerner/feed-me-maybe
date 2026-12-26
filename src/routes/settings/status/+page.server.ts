@@ -109,9 +109,11 @@ export const load: PageServerLoad = async ({ locals }) => {
 
   const credentialFeedRows = db
     .prepare(
-      `SELECT id, title, enabled, poll_suspended_reason, auth_password, cookie_header
+      `SELECT id, title, enabled, poll_suspended_reason, auth_password, cookie_header, custom_headers
        FROM feeds
-       WHERE COALESCE(auth_password, '') != '' OR COALESCE(cookie_header, '') != ''
+       WHERE COALESCE(auth_password, '') != ''
+          OR COALESCE(cookie_header, '') != ''
+          OR COALESCE(custom_headers, '') != ''
        ORDER BY updated_at DESC, id`,
     )
     .all() as Array<{
@@ -121,6 +123,7 @@ export const load: PageServerLoad = async ({ locals }) => {
     poll_suspended_reason: string | null;
     auth_password: string | null;
     cookie_header: string | null;
+    custom_headers: string | null;
   }>;
   const unreadableCredentialFeeds = credentialFeedRows.flatMap((row) => {
     const inspected = inspectStoredFeedSecrets(row);
@@ -133,6 +136,7 @@ export const load: PageServerLoad = async ({ locals }) => {
         poll_suspended_reason: row.poll_suspended_reason || null,
         auth_password_unreadable: inspected.authPasswordUnreadable,
         cookie_header_unreadable: inspected.cookieHeaderUnreadable,
+        custom_headers_unreadable: inspected.customHeadersUnreadable,
         error: inspected.unreadableError || '',
       },
     ];

@@ -316,6 +316,10 @@ async function resolveAppModeCrawl(
       typeof article.feed_cookie_header === 'string'
         ? article.feed_cookie_header
         : null,
+    customHeaders:
+      typeof article.feed_custom_headers === 'string'
+        ? article.feed_custom_headers
+        : null,
     pollSuspendedReason:
       typeof article.feed_poll_suspended_reason === 'string'
         ? article.feed_poll_suspended_reason
@@ -690,6 +694,7 @@ export const load: PageServerLoad = async ({
            f.auth_username as feed_auth_username,
            f.auth_password as feed_auth_password,
            f.cookie_header as feed_cookie_header,
+           f.custom_headers as feed_custom_headers,
            f.poll_suspended_reason as feed_poll_suspended_reason
     FROM articles a
     JOIN feeds f ON f.id = a.feed_id
@@ -854,6 +859,10 @@ export const load: PageServerLoad = async ({
         cookie_header:
           typeof article.feed_cookie_header === 'string'
             ? article.feed_cookie_header
+            : null,
+        custom_headers:
+          typeof article.feed_custom_headers === 'string'
+            ? article.feed_custom_headers
             : null,
       });
       const auth =

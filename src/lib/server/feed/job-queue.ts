@@ -253,6 +253,7 @@ export type LegacyCrawlSettingsInput = {
   authUsername?: string | null;
   authPassword?: string | null;
   cookieHeader?: string | null;
+  customHeaders?: string | null;
   pollSuspendedReason?: string | null;
 };
 
@@ -270,6 +271,7 @@ export function normalizeCrawlSettings(
           auth_username: input.authUsername,
           auth_password: input.authPassword,
           cookie_header: input.cookieHeader,
+          custom_headers: input.customHeaders,
           poll_suspended_reason: input.pollSuspendedReason,
         });
   return {
@@ -1700,11 +1702,14 @@ function isFeedSuspendedForUnforcedPoll(
   if (!reason) return false;
   if (reason === CREDENTIALS_UNREADABLE_SUSPENDED_REASON) {
     const secretRow = db
-      .prepare('SELECT auth_password, cookie_header FROM feeds WHERE id = ?')
+      .prepare(
+        'SELECT auth_password, cookie_header, custom_headers FROM feeds WHERE id = ?',
+      )
       .get(feedId) as
       | {
           auth_password: string | null;
           cookie_header: string | null;
+          custom_headers: string | null;
         }
       | undefined;
     if (secretRow && !inspectStoredFeedSecrets(secretRow).hasUnreadableSecret) {
@@ -1730,7 +1735,8 @@ function settleSuspendedUnforcedQueuedPolls(
                j.result,
                f.poll_suspended_reason,
                f.auth_password,
-               f.cookie_header
+               f.cookie_header,
+               f.custom_headers
         FROM jobs j
         JOIN feeds f
           ON f.id = CASE WHEN json_valid(j.payload) = 1
@@ -1759,6 +1765,7 @@ function settleSuspendedUnforcedQueuedPolls(
     poll_suspended_reason: string | null;
     auth_password: string | null;
     cookie_header: string | null;
+    custom_headers: string | null;
   }>;
   if (candidates.length === 0) return;
 
@@ -1769,6 +1776,7 @@ function settleSuspendedUnforcedQueuedPolls(
       !inspectStoredFeedSecrets({
         auth_password: candidate.auth_password,
         cookie_header: candidate.cookie_header,
+        custom_headers: candidate.custom_headers,
       }).hasUnreadableSecret
     ) {
       continue;
@@ -3577,6 +3585,7 @@ type ArticleFeedCrawlFields = {
   feed_auth_username: string | null;
   feed_auth_password: string | null;
   feed_cookie_header: string | null;
+  feed_custom_headers?: string | null;
   feed_poll_suspended_reason: string | null;
 };
 
@@ -4246,7 +4255,8 @@ export function enqueueArticleCrawl(
               f.css_selector AS feed_css_selector, f.remove_selector AS feed_remove_selector,
               f.use_proxy AS feed_use_proxy,
               f.auth_username AS feed_auth_username, f.auth_password AS feed_auth_password,
-              f.cookie_header AS feed_cookie_header, f.poll_suspended_reason AS feed_poll_suspended_reason
+              f.cookie_header AS feed_cookie_header, f.custom_headers AS feed_custom_headers,
+              f.poll_suspended_reason AS feed_poll_suspended_reason
        FROM articles a
        JOIN feeds f ON f.id = a.feed_id
        WHERE a.id = ?`,
@@ -4263,6 +4273,7 @@ export function enqueueArticleCrawl(
   const feedSecrets = inspectStoredFeedSecrets({
     auth_password: article?.feed_auth_password,
     cookie_header: article?.feed_cookie_header,
+    custom_headers: article?.feed_custom_headers,
   });
   if (
     !article ||
@@ -4293,6 +4304,7 @@ export function enqueueArticleCrawl(
     authUsername: article.feed_auth_username,
     authPassword: article.feed_auth_password,
     cookieHeader: article.feed_cookie_header,
+    customHeaders: article.feed_custom_headers,
     pollSuspendedReason: article.feed_poll_suspended_reason,
   });
   const payload: ArticleCrawlJobPayload = {
@@ -4677,17 +4689,18 @@ export function clearFailedArticleCrawlTombstonesForFeeds(
       );
       const rows = db
         .prepare(
-          'SELECT f.id, f.use_proxy, f.auth_password, f.cookie_header FROM json_each(?) je CROSS JOIN feeds f ON f.id = je.value',
+          'SELECT f.id, f.use_proxy, f.auth_password, f.cookie_header, f.custom_headers FROM json_each(?) je CROSS JOIN feeds f ON f.id = je.value',
         )
         .all(JSON.stringify(chunk)) as Array<{
         id: string;
         use_proxy: number | null;
         auth_password: string | null;
         cookie_header: string | null;
+        custom_headers: string | null;
       }>;
       for (const row of rows) {
         if (
-          (row.auth_password || row.cookie_header) &&
+          (row.auth_password || row.cookie_header || row.custom_headers) &&
           inspectStoredFeedSecrets(row).hasUnreadableSecret
         ) {
           continue;
@@ -4962,6 +4975,7 @@ export function enqueueUnreadStubCrawlsForFeeds(
     auth_username: string | null;
     auth_password: string | null;
     cookie_header: string | null;
+    custom_headers: string | null;
     poll_suspended_reason: string | null;
   };
 
@@ -4970,7 +4984,7 @@ export function enqueueUnreadStubCrawlsForFeeds(
     const single = db
       .prepare(
         `SELECT id, enabled, fetch_full_text, css_selector, remove_selector, use_proxy,
-                auth_username, auth_password, cookie_header, poll_suspended_reason
+                auth_username, auth_password, cookie_header, custom_headers, poll_suspended_reason
          FROM feeds
          WHERE id = ?`,
       )
@@ -4989,7 +5003,7 @@ export function enqueueUnreadStubCrawlsForFeeds(
       const rows = db
         .prepare(
           `SELECT f.id, f.enabled, f.fetch_full_text, f.css_selector, f.remove_selector, f.use_proxy,
-                  f.auth_username, f.auth_password, f.cookie_header, f.poll_suspended_reason
+                  f.auth_username, f.auth_password, f.cookie_header, f.custom_headers, f.poll_suspended_reason
            FROM json_each(?) je
            CROSS JOIN feeds f ON f.id = je.value`,
         )
@@ -5019,6 +5033,7 @@ export function enqueueUnreadStubCrawlsForFeeds(
       authUsername: feed.auth_username,
       authPassword: feed.auth_password,
       cookieHeader: feed.cookie_header,
+      customHeaders: feed.custom_headers,
       pollSuspendedReason: feed.poll_suspended_reason,
     });
     const maxNewCrawls = Math.max(
@@ -5839,6 +5854,7 @@ type CrawlBackfillCandidateRow = {
   auth_username: string | null;
   auth_password: string | null;
   cookie_header: string | null;
+  custom_headers: string | null;
   poll_suspended_reason: string | null;
 };
 
@@ -5863,6 +5879,7 @@ function evaluateCrawlBackfillCandidate(
     authUsername: candidate.auth_username,
     authPassword: candidate.auth_password,
     cookieHeader: candidate.cookie_header,
+    customHeaders: candidate.custom_headers,
     pollSuspendedReason: candidate.poll_suspended_reason,
   });
   if (hasBlockingArticleCrawlJob(candidate.id, settings, db, now)) {
@@ -5928,11 +5945,11 @@ export function enqueueArticleCrawlBackfill(
     .prepare(
       `SELECT id, feed_id, summary, content, body_origin, saved,
               css_selector, remove_selector, use_proxy, auth_username, auth_password,
-              cookie_header, poll_suspended_reason
+              cookie_header, custom_headers, poll_suspended_reason
        FROM (
          SELECT u.id, u.feed_id, u.fetched_at, u.summary, u.content,
                 u.body_origin, u.saved, u.css_selector, u.remove_selector, u.use_proxy,
-                u.auth_username, u.auth_password, u.cookie_header,
+                u.auth_username, u.auth_password, u.cookie_header, u.custom_headers,
                 u.poll_suspended_reason,
                 ROW_NUMBER() OVER (
                   PARTITION BY u.feed_id
@@ -5941,7 +5958,7 @@ export function enqueueArticleCrawlBackfill(
          FROM (
            SELECT a.id, a.feed_id, a.fetched_at, a.summary, a.content,
                   a.body_origin, a.saved, f.css_selector, f.remove_selector, f.use_proxy,
-                  f.auth_username, f.auth_password, f.cookie_header,
+                  f.auth_username, f.auth_password, f.cookie_header, f.custom_headers,
                   f.poll_suspended_reason
            FROM feeds f
            CROSS JOIN articles a ON a.feed_id = f.id
@@ -5965,7 +5982,7 @@ export function enqueueArticleCrawlBackfill(
            UNION ALL
            SELECT a.id, a.feed_id, a.fetched_at, a.summary, a.content,
                   a.body_origin, a.saved, f.css_selector, f.remove_selector, f.use_proxy,
-                  f.auth_username, f.auth_password, f.cookie_header,
+                  f.auth_username, f.auth_password, f.cookie_header, f.custom_headers,
                   f.poll_suspended_reason
            FROM articles a
            CROSS JOIN feeds f ON f.id = a.feed_id
@@ -6018,7 +6035,7 @@ export function enqueueArticleCrawlBackfill(
       const recheckStmt = db.prepare(
         `SELECT a.id, a.feed_id, a.summary, a.content, a.body_origin, a.saved,
                 f.css_selector, f.remove_selector, f.use_proxy, f.auth_username, f.auth_password,
-                f.cookie_header, f.poll_suspended_reason
+                f.cookie_header, f.custom_headers, f.poll_suspended_reason
          FROM articles a
          JOIN feeds f ON f.id = a.feed_id
          WHERE a.id = ?
@@ -6239,7 +6256,8 @@ export function retryFailedArticleCrawls(
                        f.css_selector AS feed_css_selector, f.remove_selector AS feed_remove_selector,
                        f.use_proxy AS feed_use_proxy,
                        f.auth_username AS feed_auth_username, f.auth_password AS feed_auth_password,
-                       f.cookie_header AS feed_cookie_header, f.poll_suspended_reason AS feed_poll_suspended_reason
+                       f.cookie_header AS feed_cookie_header, f.custom_headers AS feed_custom_headers,
+                       f.poll_suspended_reason AS feed_poll_suspended_reason
                 FROM feeds f
                 CROSS JOIN articles a ON a.feed_id = f.id
                 CROSS JOIN jobs j
@@ -6263,7 +6281,8 @@ export function retryFailedArticleCrawls(
                        f.css_selector AS feed_css_selector, f.remove_selector AS feed_remove_selector,
                        f.use_proxy AS feed_use_proxy,
                        f.auth_username AS feed_auth_username, f.auth_password AS feed_auth_password,
-                       f.cookie_header AS feed_cookie_header, f.poll_suspended_reason AS feed_poll_suspended_reason
+                       f.cookie_header AS feed_cookie_header, f.custom_headers AS feed_custom_headers,
+                       f.poll_suspended_reason AS feed_poll_suspended_reason
                 FROM jobs j
                 JOIN articles a
                   ON a.id = ${sqlCrawlJobArticleIdExpr('j')}
@@ -6318,6 +6337,7 @@ export function retryFailedArticleCrawls(
         inspectStoredFeedSecrets({
           auth_password: row.feed_auth_password,
           cookie_header: row.feed_cookie_header,
+          custom_headers: row.feed_custom_headers,
         }).hasUnreadableSecret
       ) {
         continue;
@@ -6336,6 +6356,7 @@ export function retryFailedArticleCrawls(
         authUsername: row.feed_auth_username,
         authPassword: row.feed_auth_password,
         cookieHeader: row.feed_cookie_header,
+        customHeaders: row.feed_custom_headers,
         pollSuspendedReason: row.feed_poll_suspended_reason,
       });
       const nextPayload = buildRetryArticleCrawlPayload({
@@ -6407,7 +6428,7 @@ function restampRemainingQueuedCrawlsForFeeds(
   const settingsByFeedId = new Map<string, CrawlExtractionSettings>();
   const selectFeedsStmt = db.prepare(
     `SELECT f.id, f.css_selector, f.remove_selector, f.use_proxy,
-            f.auth_username, f.auth_password, f.cookie_header,
+            f.auth_username, f.auth_password, f.cookie_header, f.custom_headers,
             f.poll_suspended_reason
      FROM json_each(?) je
      CROSS JOIN feeds f ON f.id = je.value`,
@@ -6450,6 +6471,7 @@ function restampRemainingQueuedCrawlsForFeeds(
       auth_username: string | null;
       auth_password: string | null;
       cookie_header: string | null;
+      custom_headers: string | null;
       poll_suspended_reason: string | null;
     }>;
     for (const feed of feeds) {
@@ -6463,6 +6485,7 @@ function restampRemainingQueuedCrawlsForFeeds(
           authUsername: feed.auth_username,
           authPassword: feed.auth_password,
           cookieHeader: feed.cookie_header,
+          customHeaders: feed.custom_headers,
           pollSuspendedReason: feed.poll_suspended_reason,
         }),
       );
@@ -6776,7 +6799,7 @@ export function enqueueArticleCrawlBatch(
                   COALESCE(a.saved, 0) AS saved,
                   COALESCE(f.fetch_full_text, 0) AS fetch_full_text,
                   f.css_selector, f.remove_selector, COALESCE(f.use_proxy, 0) AS use_proxy,
-                  f.auth_username, f.auth_password, f.cookie_header,
+                  f.auth_username, f.auth_password, f.cookie_header, f.custom_headers,
                   f.poll_suspended_reason
            FROM articles a
            JOIN feeds f ON f.id = a.feed_id
@@ -6803,6 +6826,7 @@ export function enqueueArticleCrawlBatch(
           auth_username: string | null;
           auth_password: string | null;
           cookie_header: string | null;
+          custom_headers: string | null;
           poll_suspended_reason: string | null;
         }>;
         for (const row of rows) {
@@ -6827,6 +6851,7 @@ export function enqueueArticleCrawlBatch(
             authUsername: row.auth_username,
             authPassword: row.auth_password,
             cookieHeader: row.cookie_header,
+            customHeaders: row.custom_headers,
             pollSuspendedReason: row.poll_suspended_reason,
           });
           const origin = resolveArticleBodyOrigin({
@@ -7353,7 +7378,7 @@ export function settleArticleCrawlJob(
     .prepare(
       `
         SELECT a.feed_id, f.css_selector, f.remove_selector, f.use_proxy,
-               f.auth_username, f.auth_password, f.cookie_header,
+               f.auth_username, f.auth_password, f.cookie_header, f.custom_headers,
                f.poll_suspended_reason
         FROM articles a
         JOIN feeds f ON f.id = a.feed_id
@@ -7369,6 +7394,7 @@ export function settleArticleCrawlJob(
         auth_username: string | null;
         auth_password: string | null;
         cookie_header: string | null;
+        custom_headers: string | null;
         poll_suspended_reason: string | null;
       }
     | undefined;
@@ -7379,6 +7405,7 @@ export function settleArticleCrawlJob(
     authUsername: feedMeta?.auth_username,
     authPassword: feedMeta?.auth_password,
     cookieHeader: feedMeta?.cookie_header,
+    customHeaders: feedMeta?.custom_headers,
     pollSuspendedReason: feedMeta?.poll_suspended_reason,
   });
   const effectiveFeedId = options.feedId || feedMeta?.feed_id;
@@ -11427,12 +11454,13 @@ async function executeJob(
       ) {
         const secretRow = db
           .prepare(
-            'SELECT auth_password, cookie_header FROM feeds WHERE id = ?',
+            'SELECT auth_password, cookie_header, custom_headers FROM feeds WHERE id = ?',
           )
           .get(feedId) as
           | {
               auth_password: string | null;
               cookie_header: string | null;
+              custom_headers: string | null;
             }
           | undefined;
         canRecoverReadableCredentials = Boolean(

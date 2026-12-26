@@ -10,17 +10,24 @@ import {
   MAX_FEED_AUTH_PASSWORD_LENGTH,
   MAX_FEED_AUTH_USERNAME_LENGTH,
   MAX_FEED_COOKIE_HEADER_LENGTH,
+  MAX_FEED_CUSTOM_HEADERS_BYTES,
+  MAX_FEED_CUSTOM_HEADERS_COUNT,
   MAX_FEED_USER_AGENT_LENGTH,
+  parseAndValidateFeedCustomHeaders,
+  protectFeedCustomHeaders,
   protectFeedSecret,
   redactFeedSecrets,
   redactUrlCredentials,
   resolveDraftOrStoredFeedPublisherAuth,
+  resolvePlainFeedOutboundHeaders,
   resolveStoredFeedOutboundHeaders,
+  revealFeedCustomHeaders,
   revealFeedSecret,
   validateFeedAuthPassword,
   validateFeedAuthUsername,
   validateFeedCookieHeader,
   validateFeedUserAgent,
+  validateNoConflictingAuthorization,
 } from './feed-auth';
 import { isSamePublisherOrigin } from './archive';
 
@@ -286,6 +293,9 @@ describe('feed-auth encryption, URL extraction, validation, and redaction', () =
       auth_password_unreadable: false,
       has_cookie_header: true,
       cookie_header_unreadable: false,
+      has_custom_headers: false,
+      custom_headers_unreadable: false,
+      custom_header_names: [],
       user_agent: 'CustomUA/1.0',
     });
     expect('auth_password' in redacted).toBe(false);
@@ -316,6 +326,9 @@ describe('feed-auth encryption, URL extraction, validation, and redaction', () =
         auth_password_unreadable: true,
         has_cookie_header: false,
         cookie_header_unreadable: true,
+        has_custom_headers: false,
+        custom_headers_unreadable: false,
+        custom_header_names: [],
         user_agent: 'CustomUA/1.0',
       });
       expect(JSON.stringify(redacted)).not.toContain('secret-basic-pass');
@@ -556,5 +569,171 @@ describe('feed-auth encryption, URL extraction, validation, and redaction', () =
       hasStoredCredentials: true,
       secrets: ['s3cr3t', 'sid=xyz'],
     });
+  });
+
+  it('parses, validates, encrypts, redacts, and scopes custom HTTP headers', () => {
+    const parsed = parseAndValidateFeedCustomHeaders(
+      [
+        '',
+        '  X-API-Key : my-api-value  ',
+        'Authorization: Bearer custom-token:with:colons',
+        '   ',
+        'X-Tenant-Id: tenant-42',
+      ].join('\n'),
+    );
+    expect(parsed).toEqual({
+      valid: true,
+      value: {
+        'X-API-Key': 'my-api-value',
+        Authorization: 'Bearer custom-token:with:colons',
+        'X-Tenant-Id': 'tenant-42',
+      },
+    });
+
+    // Rejects invalid lines, invalid RFC token names, control chars, duplicates, forbidden headers, and limits
+    expect(parseAndValidateFeedCustomHeaders('MissingColon').valid).toBe(false);
+    expect(parseAndValidateFeedCustomHeaders('Bad Name: value').valid).toBe(
+      false,
+    );
+    expect(parseAndValidateFeedCustomHeaders('X-Empty:   ').valid).toBe(false);
+    expect(parseAndValidateFeedCustomHeaders('X-Null: bad\0value').valid).toBe(
+      false,
+    );
+    expect(
+      parseAndValidateFeedCustomHeaders('X-Ctrl: bad\x07value').valid,
+    ).toBe(false);
+    expect(
+      parseAndValidateFeedCustomHeaders('X-Key: a\nx-key: b'),
+    ).toMatchObject({
+      valid: false,
+      field: 'custom_headers',
+    });
+
+    for (const forbidden of [
+      'Host',
+      'Content-Length',
+      'Transfer-Encoding',
+      'Connection',
+      'Keep-Alive',
+      'Upgrade',
+      'TE',
+      'Trailer',
+      'Proxy-Authorization',
+      'Cookie',
+      'User-Agent',
+    ]) {
+      const res = parseAndValidateFeedCustomHeaders(`${forbidden}: test-val`);
+      expect(res.valid, `expected ${forbidden} to be rejected`).toBe(false);
+      if (!res.valid) {
+        expect(res.field).toBe('custom_headers');
+      }
+    }
+
+    const tooManyLines = Array.from(
+      { length: MAX_FEED_CUSTOM_HEADERS_COUNT + 1 },
+      (_, idx) => `X-Header-${idx}: val-${idx}`,
+    ).join('\n');
+    expect(parseAndValidateFeedCustomHeaders(tooManyLines).valid).toBe(false);
+
+    const tooLarge = `X-Big: ${'x'.repeat(MAX_FEED_CUSTOM_HEADERS_BYTES)}`;
+    expect(parseAndValidateFeedCustomHeaders(tooLarge).valid).toBe(false);
+
+    // Rejects Basic Auth + custom Authorization header combination
+    expect(
+      validateNoConflictingAuthorization({
+        authUsername: 'alice',
+        authPassword: 'secret',
+        customHeaders: { authorization: 'Bearer test-val' },
+      }),
+    ).toMatchObject({
+      valid: false,
+      field: 'custom_headers',
+    });
+    expect(
+      validateNoConflictingAuthorization({
+        authUsername: 'alice',
+        authPassword: 'secret',
+        customHeaders: { 'X-API-Key': 'val' },
+      }),
+    ).toEqual({ valid: true });
+
+    // Encrypts at rest in v1: envelope and reveals cleanly
+    const encrypted = protectFeedCustomHeaders({
+      'X-API-Key': 'secret-header-val',
+      'X-Region': 'us-west',
+    });
+    expect(encrypted.startsWith('v1:')).toBe(true);
+    expect(encrypted).not.toContain('secret-header-val');
+    expect(revealFeedCustomHeaders(encrypted)).toEqual({
+      'X-API-Key': 'secret-header-val',
+      'X-Region': 'us-west',
+    });
+
+    // Redaction exposes has_custom_headers + custom_header_names, never values or ciphertext
+    const redacted = redactFeedSecrets({
+      id: 'feed-custom',
+      url: 'https://api.example.com/feed.xml',
+      custom_headers: encrypted,
+    });
+    expect(redacted).toEqual({
+      id: 'feed-custom',
+      url: 'https://api.example.com/feed.xml',
+      has_auth_password: false,
+      auth_password_unreadable: false,
+      has_cookie_header: false,
+      cookie_header_unreadable: false,
+      has_custom_headers: true,
+      custom_headers_unreadable: false,
+      custom_header_names: ['X-API-Key', 'X-Region'],
+    });
+    expect('custom_headers' in redacted).toBe(false);
+    expect(JSON.stringify(redacted)).not.toContain('secret-header-val');
+    expect(JSON.stringify(redacted)).not.toContain('v1:');
+
+    // Outbound resolution marks hasSensitiveAuthHeaders = true and changes cache fingerprints
+    const outbound = resolvePlainFeedOutboundHeaders({
+      customHeaders: { 'X-API-Key': 'secret-header-val' },
+    });
+    expect(outbound.hasSensitiveAuthHeaders).toBe(true);
+    expect(outbound.customHeaders).toEqual({
+      'X-API-Key': 'secret-header-val',
+    });
+    const fpWithHeader = buildFeedAuthCacheFingerprint(outbound);
+    const fpWithoutHeader = buildFeedAuthCacheFingerprint({});
+    expect(fpWithHeader).not.toBe(fpWithoutHeader);
+
+    const crawlFpWith = buildStoredFeedCrawlAuthFingerprint({
+      custom_headers: encrypted,
+    });
+    const crawlFpWithout = buildStoredFeedCrawlAuthFingerprint({
+      custom_headers: '',
+    });
+    expect(crawlFpWith).not.toBe(crawlFpWithout);
+
+    // Same-origin publisher article receives customHeaders, cross-origin does not
+    const sameOriginAuth = resolveDraftOrStoredFeedPublisherAuth(
+      {
+        url: 'https://api.example.com/feed.xml',
+        custom_headers: encrypted,
+      },
+      'https://api.example.com/posts/1',
+    );
+    expect(sameOriginAuth.hasSensitiveHeaders).toBe(true);
+    expect(sameOriginAuth.options?.customHeaders).toEqual({
+      'X-API-Key': 'secret-header-val',
+      'X-Region': 'us-west',
+    });
+    expect(sameOriginAuth.secrets).toContain('secret-header-val');
+
+    const crossOriginAuth = resolveDraftOrStoredFeedPublisherAuth(
+      {
+        url: 'https://api.example.com/feed.xml',
+        custom_headers: encrypted,
+      },
+      'https://other.example.com/posts/1',
+    );
+    expect(crossOriginAuth.hasSensitiveHeaders).toBe(false);
+    expect(crossOriginAuth.options).toBeUndefined();
+    expect(crossOriginAuth.hasStoredCredentials).toBe(true);
   });
 });

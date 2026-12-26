@@ -104,6 +104,7 @@ type ResumeArticleCandidateRow = {
   auth_username: string | null;
   auth_password: string | null;
   cookie_header: string | null;
+  custom_headers: string | null;
   poll_suspended_reason: string | null;
   ai_article_id: string | null;
   ai_analysis_status: string | null;
@@ -397,6 +398,7 @@ export function reconcileResumedFeeds(
                f.auth_username,
                f.auth_password,
                f.cookie_header,
+               f.custom_headers,
                f.poll_suspended_reason,
                am.article_id AS ai_article_id,
                am.analysis_status AS ai_analysis_status,
@@ -521,6 +523,7 @@ export function reconcileResumedFeeds(
           authUsername: row.auth_username,
           authPassword: row.auth_password,
           cookieHeader: row.cookie_header,
+          customHeaders: row.custom_headers,
           pollSuspendedReason: row.poll_suspended_reason,
         });
         const olderThanJobRetention =

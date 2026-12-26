@@ -23,7 +23,7 @@ export const load: PageServerLoad = async ({ locals, url }) => {
       `
       SELECT f.id, f.url, f.title, f.category, f.icon_url, f.blogroll_url,
              f.enabled, f.snoozed_until, f.auth_username, f.user_agent,
-             f.auth_password, f.cookie_header,
+             f.auth_password, f.cookie_header, f.custom_headers,
              f.error_count, f.poll_suspended_reason, f.last_http_status, f.redirected_from_url, f.last_fetch_status, f.last_fetch_at,
              f.last_error,
              COUNT(CASE WHEN a.id IS NOT NULL AND COALESCE(a.read, 0) = 0 AND COALESCE(a.hidden, 0) = 0 AND COALESCE(a.rejected, 0) = 0 AND COALESCE(a.thumbs_down, 0) = 0 THEN 1 END) AS unread_count,
@@ -58,6 +58,7 @@ export const load: PageServerLoad = async ({ locals, url }) => {
     user_agent: string | null;
     auth_password: string | null;
     cookie_header: string | null;
+    custom_headers: string | null;
     error_count: number;
     poll_suspended_reason: string | null;
     last_http_status: number | null;

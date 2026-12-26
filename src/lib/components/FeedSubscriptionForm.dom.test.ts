@@ -1663,4 +1663,115 @@ describe('FeedSubscriptionForm DOM behavior', () => {
       '/api/opml/preview',
     );
   });
+
+  it('submits custom_headers on preview and subscribe and marks field invalid on custom_headers error', async () => {
+    const requests: Array<{ url: string; body: Record<string, unknown> }> = [];
+    csrfMocks.fetchWithCsrf.mockImplementation(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const body = init?.body ? JSON.parse(String(init.body)) : {};
+        requests.push({ url, body });
+        if (url === '/api/feeds/preview') {
+          if (requests.length === 1) {
+            return new Response(
+              JSON.stringify({
+                error:
+                  'Cannot combine Basic Auth with a custom Authorization header',
+                field: 'custom_headers',
+              }),
+              { status: 400, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              requestedUrl: 'https://api.example.com/rss.xml',
+              sourceType: 'rss',
+              candidates: [
+                {
+                  url: 'https://api.example.com/rss.xml',
+                  title: 'API Feed',
+                  format: 'rss',
+                  alreadySubscribed: false,
+                  totalItems: 3,
+                  sampleItems: [],
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            feed: {
+              id: 'feed-custom-1',
+              url: 'https://api.example.com/rss.xml',
+              title: 'API Feed',
+              has_custom_headers: true,
+              custom_header_names: ['X-API-Key'],
+            },
+          }),
+          { status: 201, headers: { 'Content-Type': 'application/json' } },
+        );
+      },
+    );
+
+    mounted = mount(FeedSubscriptionForm, {
+      target: env.container,
+      props: {
+        idPrefix: 'custom-hdr-feed',
+        compact: false,
+      },
+    });
+    flushSync();
+
+    const urlInput = env.document.getElementById(
+      'custom-hdr-feed-url',
+    ) as HTMLInputElement;
+    setInputValue(urlInput, 'https://api.example.com/rss.xml');
+    flushSync();
+
+    const authToggle = env.container.querySelector(
+      'button[aria-controls="custom-hdr-feed-auth-options"]',
+    ) as HTMLButtonElement;
+    authToggle.click();
+    flushSync();
+
+    const customHeadersEl = env.document.getElementById(
+      'custom-hdr-feed-custom-headers',
+    ) as HTMLTextAreaElement;
+    expect(customHeadersEl).not.toBeNull();
+    customHeadersEl.value = 'X-API-Key: demo-key-alpha';
+    customHeadersEl.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+
+    // First submit returns 400 with field: 'custom_headers'
+    const form = env.container.querySelector('form') as HTMLFormElement;
+    form.dispatchEvent(
+      new Event('submit', { bubbles: true, cancelable: true }),
+    );
+    await vi.waitFor(() => {
+      flushSync();
+      expect(customHeadersEl.getAttribute('aria-invalid')).toBe('true');
+    });
+    expect(requests[0].url).toBe('/api/feeds/preview');
+    expect(requests[0].body.custom_headers).toBe('X-API-Key: demo-key-alpha');
+
+    // Second submit previews cleanly, third confirms subscription with custom_headers
+    form.dispatchEvent(
+      new Event('submit', { bubbles: true, cancelable: true }),
+    );
+    await vi.waitFor(() => {
+      flushSync();
+      expect(env.container.textContent).toContain('API Feed');
+    });
+    form.dispatchEvent(
+      new Event('submit', { bubbles: true, cancelable: true }),
+    );
+    await vi.waitFor(() => {
+      flushSync();
+      expect(requests).toHaveLength(3);
+    });
+    expect(requests[2].url).toBe('/api/feeds');
+    expect(requests[2].body.custom_headers).toBe('X-API-Key: demo-key-alpha');
+  });
 });

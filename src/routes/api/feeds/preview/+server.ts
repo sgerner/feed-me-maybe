@@ -9,6 +9,7 @@ import {
   validateFeedAuthPassword,
   validateFeedAuthRequestFields,
   validateFeedAuthUsername,
+  validateNoConflictingAuthorization,
 } from '#lib/server/feed-auth.ts';
 import {
   discoverAndValidateFeedSource,
@@ -92,10 +93,22 @@ export const POST: RequestHandler = async ({ request, locals }) => {
   const effectivePassword = authFields.explicitPasswordProvided
     ? authFields.authPassword
     : urlPasswordValidation.value;
+  const conflictValidation = validateNoConflictingAuthorization({
+    authUsername: effectiveUsername,
+    authPassword: effectivePassword,
+    customHeaders: authFields.customHeaders,
+  });
+  if (!conflictValidation.valid) {
+    return Response.json(
+      { error: conflictValidation.error, field: conflictValidation.field },
+      { status: 400 },
+    );
+  }
   const outboundHeaders = resolvePlainFeedOutboundHeaders({
     authUsername: effectiveUsername,
     authPassword: effectivePassword,
     cookieHeader: authFields.cookieHeader,
+    customHeaders: authFields.customHeaders,
     userAgent: authFields.userAgent,
   });
 
@@ -147,6 +160,9 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       ? { authorization: outboundHeaders.authorization }
       : {}),
     ...(outboundHeaders.cookie ? { cookie: outboundHeaders.cookie } : {}),
+    ...(outboundHeaders.customHeaders
+      ? { customHeaders: outboundHeaders.customHeaders }
+      : {}),
     ...(outboundHeaders.userAgent
       ? { userAgent: outboundHeaders.userAgent }
       : {}),

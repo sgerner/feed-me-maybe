@@ -716,6 +716,7 @@ describe('settings status page load', () => {
           poll_suspended_reason: 'credentials_unreadable',
           auth_password_unreadable: true,
           cookie_header_unreadable: true,
+          custom_headers_unreadable: false,
           error:
             'Feed Basic Auth password is unreadable. Restore APP_SECRET or replace the password.',
         },
@@ -950,6 +951,7 @@ describe('settings status page load', () => {
           source_metadata TEXT,
           auth_password TEXT,
           cookie_header TEXT,
+          custom_headers TEXT DEFAULT '',
           updated_at INTEGER DEFAULT 0
         );
         CREATE TABLE articles (

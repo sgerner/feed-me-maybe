@@ -357,4 +357,206 @@ describe('POST /api/feeds/[id]/test and synchronous PATCH transport validation',
       'draft-paused-pass',
     );
   });
+
+  it('encrypts custom_headers on create/patch, rejects conflicts and forbidden headers, auto-clears on cross-origin URL change, redacts API responses, and omits from OPML export', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { revealFeedCustomHeaders } =
+      await import('#lib/server/feed-auth.ts');
+    const { exportOpml } = await import('#lib/server/opml.ts');
+    const { GET: getFeeds, POST: createFeed } = await import('./+server');
+    const { PATCH: patchFeed } = await import('./[id]/+server');
+    const { POST: testFeed } = await import('./[id]/test/+server');
+    const db = getDb();
+
+    proxyMocks.getConfiguredProxyBaseUrl.mockReturnValue(
+      'https://proxy.example.com',
+    );
+
+    // 1. Rejects forbidden header with 400
+    const forbiddenRes = await createFeed(
+      requestEvent('POST', {
+        url: 'https://headers.example.com/rss.xml',
+        custom_headers: 'Cookie: sid=123',
+      }),
+    );
+    expect(forbiddenRes.status).toBe(400);
+    expect(await forbiddenRes.json()).toMatchObject({
+      field: 'custom_headers',
+    });
+
+    // 2. Rejects combining Basic Auth with custom Authorization header
+    const conflictRes = await createFeed(
+      requestEvent('POST', {
+        url: 'https://headers.example.com/rss.xml',
+        auth_username: 'alice',
+        auth_password: 'demo-password',
+        custom_headers: 'Authorization: Bearer demo-value-1',
+      }),
+    );
+    expect(conflictRes.status).toBe(400);
+    expect(await conflictRes.json()).toMatchObject({
+      field: 'custom_headers',
+    });
+
+    // 3. Creates feed with custom_headers: bypasses proxy, stores v1: ciphertext, redacts response
+    fetcherMocks.fetchFeed.mockResolvedValueOnce({
+      success: true,
+      httpStatus: 200,
+      subscriptionUrl: 'https://headers.example.com/rss.xml',
+      format: 'rss',
+      title: 'Private API Feed',
+      items: [
+        {
+          title: 'Item 1',
+          link: 'https://headers.example.com/1',
+          guid: '1',
+        },
+      ],
+    });
+
+    const createRes = await createFeed(
+      requestEvent('POST', {
+        url: 'https://headers.example.com/rss.xml',
+        use_proxy: true,
+        custom_headers: 'X-API-Key: demo-key-alpha\nX-Tenant: team-7',
+      }),
+    );
+    expect(createRes.status).toBe(201);
+    const createdBody = await createRes.json();
+    expect(createdBody.feed.has_custom_headers).toBe(true);
+    expect(createdBody.feed.custom_headers_unreadable).toBe(false);
+    expect(createdBody.feed.custom_header_names).toEqual([
+      'X-API-Key',
+      'X-Tenant',
+    ]);
+    expect('custom_headers' in createdBody.feed).toBe(false);
+    expect(JSON.stringify(createdBody)).not.toContain('demo-key-alpha');
+    expect(JSON.stringify(createdBody)).not.toContain('v1:');
+
+    expect(fetcherMocks.fetchFeed).toHaveBeenCalledWith(
+      'https://headers.example.com/rss.xml',
+      expect.objectContaining({
+        proxyBaseUrl: undefined,
+        customHeaders: {
+          'X-API-Key': 'demo-key-alpha',
+          'X-Tenant': 'team-7',
+        },
+      }),
+    );
+
+    const feedId = createdBody.feed.id as string;
+    const storedRow = db
+      .prepare('SELECT custom_headers FROM feeds WHERE id = ?')
+      .get(feedId) as { custom_headers: string };
+    expect(storedRow.custom_headers.startsWith('v1:')).toBe(true);
+    expect(storedRow.custom_headers).not.toContain('demo-key-alpha');
+    expect(revealFeedCustomHeaders(storedRow.custom_headers)).toEqual({
+      'X-API-Key': 'demo-key-alpha',
+      'X-Tenant': 'team-7',
+    });
+
+    // 4. GET /api/feeds omits raw values and returns metadata flags
+    const listRes = await getFeeds(requestEvent('GET'));
+    expect(listRes.status).toBe(200);
+    const listBody = await listRes.json();
+    const listed = listBody.feeds.find((f: { id: string }) => f.id === feedId);
+    expect(listed.has_custom_headers).toBe(true);
+    expect(listed.custom_header_names).toEqual(['X-API-Key', 'X-Tenant']);
+    expect('custom_headers' in listed).toBe(false);
+    expect(JSON.stringify(listBody)).not.toContain('demo-key-alpha');
+
+    // 5. OPML export never includes custom_headers or secret values
+    const opml = exportOpml();
+    expect(opml).not.toContain('demo-key-alpha');
+    expect(opml).not.toContain('custom_headers');
+    expect(opml).not.toContain('X-API-Key');
+
+    // 6. POST /api/feeds/[id]/test sends stored custom headers and bypasses proxy
+    fetcherMocks.fetchFeed.mockResolvedValueOnce({
+      success: true,
+      httpStatus: 200,
+      subscriptionUrl: 'https://headers.example.com/rss.xml',
+      format: 'rss',
+      title: 'Private API Feed',
+      items: [],
+    });
+    const testRes = await testFeed(requestEvent('POST', {}, { id: feedId }));
+    expect(testRes.status).toBe(200);
+    expect(await testRes.json()).toMatchObject({
+      ok: true,
+      proxyBypassedForAuth: true,
+    });
+    expect(fetcherMocks.fetchFeed).toHaveBeenLastCalledWith(
+      'https://headers.example.com/rss.xml',
+      expect.objectContaining({
+        proxyBaseUrl: undefined,
+        customHeaders: {
+          'X-API-Key': 'demo-key-alpha',
+          'X-Tenant': 'team-7',
+        },
+      }),
+    );
+
+    // 7. PATCH cross-origin URL change auto-clears custom_headers
+    fetcherMocks.fetchFeed.mockResolvedValueOnce({
+      success: true,
+      httpStatus: 200,
+      subscriptionUrl: 'https://other-origin.example.com/rss.xml',
+      format: 'rss',
+      title: 'Other Origin Feed',
+      items: [],
+    });
+    const moveRes = await patchFeed(
+      requestEvent(
+        'PATCH',
+        { url: 'https://other-origin.example.com/rss.xml' },
+        { id: feedId },
+      ),
+    );
+    expect(moveRes.status).toBe(200);
+    const movedBody = await moveRes.json();
+    expect(movedBody.feed.has_custom_headers).toBe(false);
+    expect(movedBody.feed.custom_header_names).toEqual([]);
+    const rowAfterMove = db
+      .prepare('SELECT custom_headers FROM feeds WHERE id = ?')
+      .get(feedId) as { custom_headers: string };
+    expect(rowAfterMove.custom_headers).toBe('');
+
+    // 8. PATCH set + clear_custom_headers
+    fetcherMocks.fetchFeed.mockResolvedValueOnce({
+      success: true,
+      httpStatus: 200,
+      subscriptionUrl: 'https://other-origin.example.com/rss.xml',
+      format: 'rss',
+      title: 'Other Origin Feed',
+      items: [],
+    });
+    const setRes = await patchFeed(
+      requestEvent(
+        'PATCH',
+        { custom_headers: 'X-New-Header: demo-val-2' },
+        { id: feedId },
+      ),
+    );
+    expect(setRes.status).toBe(200);
+    expect((await setRes.json()).feed.custom_header_names).toEqual([
+      'X-New-Header',
+    ]);
+
+    fetcherMocks.fetchFeed.mockResolvedValueOnce({
+      success: true,
+      httpStatus: 200,
+      subscriptionUrl: 'https://other-origin.example.com/rss.xml',
+      format: 'rss',
+      title: 'Other Origin Feed',
+      items: [],
+    });
+    const clearRes = await patchFeed(
+      requestEvent('PATCH', { clear_custom_headers: true }, { id: feedId }),
+    );
+    expect(clearRes.status).toBe(200);
+    const clearedBody = await clearRes.json();
+    expect(clearedBody.feed.has_custom_headers).toBe(false);
+    expect(clearedBody.feed.custom_header_names).toEqual([]);
+  });
 });
