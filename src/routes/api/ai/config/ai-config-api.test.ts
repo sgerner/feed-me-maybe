@@ -4972,4 +4972,48 @@ describe('AI configuration API', () => {
     expect(unchangedSaveRes.status).toBe(200);
     expect(getProviderCooldown(AI_DIGEST_COOLDOWN_TYPE, db, now)).toBe(0);
   });
+
+  it('persists and validates preferredReadingLanguage in app_settings via GET and POST /api/ai/config', async () => {
+    const initialRes = await GET({
+      locals: { sessionId: 'sess-1' },
+    } as never);
+    expect(initialRes.status).toBe(200);
+    expect(
+      ((await initialRes.json()) as { preferredReadingLanguage: string })
+        .preferredReadingLanguage,
+    ).toBe('en');
+
+    const invalidRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      request: new Request('http://localhost/api/ai/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ preferredReadingLanguage: 'not a tag!' }),
+      }),
+    } as never);
+    expect(invalidRes.status).toBe(400);
+
+    const saveRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      request: new Request('http://localhost/api/ai/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ preferredReadingLanguage: 'zh-hans' }),
+      }),
+    } as never);
+    expect(saveRes.status).toBe(200);
+    expect(await saveRes.json()).toEqual({
+      success: true,
+      preferredReadingLanguage: 'zh-Hans',
+    });
+
+    const afterRes = await GET({
+      locals: { sessionId: 'sess-1' },
+    } as never);
+    expect(afterRes.status).toBe(200);
+    expect(
+      ((await afterRes.json()) as { preferredReadingLanguage: string })
+        .preferredReadingLanguage,
+    ).toBe('zh-Hans');
+  });
 });

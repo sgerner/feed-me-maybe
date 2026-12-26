@@ -9,6 +9,12 @@ import {
   isArticleEligibleForInteractiveAi,
 } from '#lib/server/ai/eligibility.ts';
 import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
+import {
+  computeTranslationContentHash,
+  getCachedArticleTranslation,
+  getPreferredReadingLanguage,
+  resolveArticleTranslationSource,
+} from '#lib/server/ai/translation.ts';
 import * as aiRuntime from '#lib/server/ai/runtime.ts';
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import { getArticleTags, listUserTags } from '#lib/server/article-tags.ts';
@@ -1046,6 +1052,24 @@ export const load: PageServerLoad = async ({
     typeof aiRuntime.isManualAiConfigured === 'function'
       ? aiRuntime.isManualAiConfigured(db)
       : isAiProcessingConfigured(db);
+  const preferredReadingLanguage = getPreferredReadingLanguage(db);
+  const translationSource = resolveArticleTranslationSource({
+    title: typeof article.title === 'string' ? article.title : null,
+    content: typeof article.content === 'string' ? article.content : null,
+    summary: typeof article.summary === 'string' ? article.summary : null,
+  });
+  const cachedTranslation =
+    includeContent && (translationSource.bodyHtml || translationSource.title)
+      ? getCachedArticleTranslation(
+          params.id,
+          preferredReadingLanguage,
+          computeTranslationContentHash(
+            translationSource.title,
+            translationSource.bodyHtml,
+          ),
+          db,
+        )
+      : null;
 
   return {
     article: buildClientArticlePayload(article, effectiveMode),
@@ -1057,6 +1081,8 @@ export const load: PageServerLoad = async ({
     markedReadOnOpen,
     crawlStatus,
     canSummarize,
+    preferredReadingLanguage,
+    cachedTranslation,
     previousServerStateAt,
     serverStateAt,
     previousServerRevision: preOpenSnapshot.revision,

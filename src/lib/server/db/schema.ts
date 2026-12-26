@@ -810,3 +810,34 @@ export const opmlSubscriptions = sqliteTable(
     ),
   ],
 );
+
+// ── Article Translations ──
+export const articleTranslations = sqliteTable(
+  'article_translations',
+  {
+    id: text('id').primaryKey(),
+    articleId: text('article_id')
+      .notNull()
+      .references(() => articles.id, { onDelete: 'cascade' }),
+    targetLang: text('target_lang').notNull(),
+    contentHash: text('content_hash').notNull(),
+    sourceLang: text('source_lang'),
+    translatedTitle: text('translated_title').notNull(),
+    translatedHtml: text('translated_html').notNull(),
+    model: text('model').notNull().default(''),
+    createdAt: integer('created_at', { mode: 'timestamp' }).notNull(),
+    updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull(),
+  },
+  (table) => [
+    uniqueIndex('idx_article_translations_unique').on(
+      table.articleId,
+      table.targetLang,
+      table.contentHash,
+    ),
+    index('idx_article_translations_article_lang').on(
+      table.articleId,
+      table.targetLang,
+      sql`${table.updatedAt} DESC`,
+    ),
+  ],
+);
