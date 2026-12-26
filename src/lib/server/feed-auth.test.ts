@@ -655,7 +655,7 @@ describe('feed-auth encryption, URL extraction, validation, and redaction', () =
         authPassword: 'secret',
         customHeaders: { 'X-API-Key': 'val' },
       }),
-    ).toEqual({ valid: true });
+    ).toEqual({ valid: true, value: true });
 
     // Encrypts at rest in v1: envelope and reveals cleanly
     const encrypted = protectFeedCustomHeaders({
