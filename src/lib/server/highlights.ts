@@ -14,11 +14,19 @@ import {
   type ArticleHighlight,
   type HighlightFeedOption,
   type HighlightListResult,
+  type HighlightReviewAction,
+  type HighlightReviewItem,
+  type HighlightReviewQueueResult,
+  type HighlightReviewSchedule,
   type HighlightWithArticle,
 } from '#lib/utils/article-highlights.ts';
 
 export const DEFAULT_HIGHLIGHTS_PAGE_LIMIT = 50;
 export const MAX_HIGHLIGHTS_PAGE_LIMIT = 200;
+export const REVIEW_DAY_MS = 86_400_000;
+export const MAX_REVIEW_INTERVAL_DAYS = 180;
+export const DEFAULT_DAILY_REVIEW_LIMIT = 5;
+export const MAX_DAILY_REVIEW_LIMIT = 20;
 
 interface HighlightRow {
   id: string;
@@ -30,6 +38,11 @@ interface HighlightRow {
   body_origin: string;
   created_at: number;
   updated_at: number;
+  review_count: number;
+  review_interval_days: number;
+  last_reviewed_at: number | null;
+  next_review_at: number | null;
+  review_muted: number;
 }
 
 interface HighlightWithArticleRow extends HighlightRow {
@@ -55,7 +68,9 @@ export class HighlightError extends Error {
   }
 }
 
-function mapHighlightRow(row: HighlightRow): ArticleHighlight {
+function mapHighlightRow(
+  row: HighlightRow,
+): ArticleHighlight & HighlightReviewSchedule {
   return {
     id: row.id,
     articleId: row.article_id,
@@ -66,6 +81,11 @@ function mapHighlightRow(row: HighlightRow): ArticleHighlight {
     bodyOrigin: row.body_origin,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
+    reviewCount: Number(row.review_count ?? 0),
+    reviewIntervalDays: Math.max(1, Number(row.review_interval_days ?? 1)),
+    lastReviewedAt: row.last_reviewed_at ?? null,
+    nextReviewAt: row.next_review_at ?? null,
+    reviewMuted: Boolean(row.review_muted),
   };
 }
 
@@ -89,7 +109,9 @@ export function listArticleHighlights(
   const rows = db
     .prepare(
       `SELECT id, article_id, quote_text, prefix_text, suffix_text, note,
-              body_origin, created_at, updated_at
+              body_origin, created_at, updated_at,
+              review_count, review_interval_days, last_reviewed_at,
+              next_review_at, review_muted
        FROM article_highlights
        WHERE article_id = ?
        ORDER BY created_at ASC, id ASC`,
@@ -187,11 +209,14 @@ export function createArticleHighlight(
 
   const id = crypto.randomUUID();
   const now = Date.now();
+  const nextReviewAt = now + REVIEW_DAY_MS;
   db.prepare(
     `INSERT INTO article_highlights (
        id, article_id, quote_text, prefix_text, suffix_text, note,
-       body_origin, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       body_origin, created_at, updated_at,
+       review_count, review_interval_days, last_reviewed_at,
+       next_review_at, review_muted
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, NULL, ?, 0)`,
   ).run(
     id,
     articleId,
@@ -202,6 +227,7 @@ export function createArticleHighlight(
     bodyOrigin,
     now,
     now,
+    nextReviewAt,
   );
 
   return {
@@ -214,6 +240,11 @@ export function createArticleHighlight(
     bodyOrigin,
     createdAt: now,
     updatedAt: now,
+    reviewCount: 0,
+    reviewIntervalDays: 1,
+    lastReviewedAt: null,
+    nextReviewAt,
+    reviewMuted: false,
   };
 }
 
@@ -260,7 +291,9 @@ export function updateArticleHighlight(
   const row = db
     .prepare(
       `SELECT id, article_id, quote_text, prefix_text, suffix_text, note,
-              body_origin, created_at, updated_at
+              body_origin, created_at, updated_at,
+              review_count, review_interval_days, last_reviewed_at,
+              next_review_at, review_muted
        FROM article_highlights
        WHERE id = ? AND article_id = ?`,
     )
@@ -402,6 +435,8 @@ export function listAllHighlights(
     .prepare(
       `SELECT h.id, h.article_id, h.quote_text, h.prefix_text, h.suffix_text,
               h.note, h.body_origin, h.created_at, h.updated_at,
+              h.review_count, h.review_interval_days, h.last_reviewed_at,
+              h.next_review_at, h.review_muted,
               a.title AS article_title, a.url AS article_url,
               a.published_at AS article_published_at,
               a.feed_id AS feed_id,
@@ -494,5 +529,214 @@ export function listHighlightFilterOptions(db: Database.Database = getDb()): {
       normalizedTag: row.normalizedTag,
       count: Number(row.count),
     })),
+  };
+}
+
+export function isHighlightReviewAction(
+  value: unknown,
+): value is HighlightReviewAction {
+  return value === 'keep' || value === 'sooner' || value === 'mute';
+}
+
+export function computeNextReviewSchedule(
+  current: { reviewCount: number; reviewIntervalDays: number },
+  action: HighlightReviewAction,
+  now: number,
+): HighlightReviewSchedule {
+  const safeCount = Math.max(0, Math.floor(current.reviewCount));
+  const safeInterval = Math.max(1, Math.floor(current.reviewIntervalDays));
+
+  if (action === 'keep') {
+    const nextIntervalDays = Math.min(
+      MAX_REVIEW_INTERVAL_DAYS,
+      safeInterval * 2,
+    );
+    return {
+      reviewCount: safeCount + 1,
+      reviewIntervalDays: nextIntervalDays,
+      lastReviewedAt: now,
+      nextReviewAt: now + nextIntervalDays * REVIEW_DAY_MS,
+      reviewMuted: false,
+    };
+  }
+
+  if (action === 'sooner') {
+    return {
+      reviewCount: safeCount + 1,
+      reviewIntervalDays: 1,
+      lastReviewedAt: now,
+      nextReviewAt: now + REVIEW_DAY_MS,
+      reviewMuted: false,
+    };
+  }
+
+  return {
+    reviewCount: safeCount,
+    reviewIntervalDays: safeInterval,
+    lastReviewedAt: now,
+    nextReviewAt: null,
+    reviewMuted: true,
+  };
+}
+
+function getStartOfUtcDay(now: number): number {
+  const date = new Date(now);
+  return Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate());
+}
+
+export function getHighlightReviewSummary(
+  db: Database.Database = getDb(),
+  now: number = Date.now(),
+): { dueTotal: number; reviewedToday: number } {
+  const dueRow = db
+    .prepare(
+      `SELECT COUNT(*) AS count
+       FROM article_highlights h
+       JOIN articles a ON a.id = h.article_id
+       JOIN feeds f ON f.id = a.feed_id
+       WHERE h.review_muted = 0
+         AND h.next_review_at IS NOT NULL
+         AND h.next_review_at <= ?`,
+    )
+    .get(now) as { count: number } | undefined;
+
+  const startOfDay = getStartOfUtcDay(now);
+  const reviewedRow = db
+    .prepare(
+      `SELECT COUNT(*) AS count
+       FROM article_highlights h
+       JOIN articles a ON a.id = h.article_id
+       JOIN feeds f ON f.id = a.feed_id
+       WHERE h.last_reviewed_at IS NOT NULL
+         AND h.last_reviewed_at >= ?`,
+    )
+    .get(startOfDay) as { count: number } | undefined;
+
+  return {
+    dueTotal: Number(dueRow?.count ?? 0),
+    reviewedToday: Number(reviewedRow?.count ?? 0),
+  };
+}
+
+export interface ListDueHighlightsOptions {
+  limit?: number;
+  now?: number;
+}
+
+export function listDueHighlights(
+  options: ListDueHighlightsOptions = {},
+  db: Database.Database = getDb(),
+): HighlightReviewQueueResult {
+  const now = options.now ?? Date.now();
+  const effectiveLimit = Math.max(
+    1,
+    Math.min(
+      options.limit ?? DEFAULT_DAILY_REVIEW_LIMIT,
+      MAX_DAILY_REVIEW_LIMIT,
+    ),
+  );
+
+  const summary = getHighlightReviewSummary(db, now);
+
+  const rows = db
+    .prepare(
+      `SELECT h.id, h.article_id, h.quote_text, h.prefix_text, h.suffix_text,
+              h.note, h.body_origin, h.created_at, h.updated_at,
+              h.review_count, h.review_interval_days, h.last_reviewed_at,
+              h.next_review_at, h.review_muted,
+              a.title AS article_title, a.url AS article_url,
+              a.published_at AS article_published_at,
+              a.feed_id AS feed_id,
+              COALESCE(NULLIF(TRIM(f.title), ''), f.url) AS feed_title
+       FROM article_highlights h
+       JOIN articles a ON a.id = h.article_id
+       JOIN feeds f ON f.id = a.feed_id
+       WHERE h.review_muted = 0
+         AND h.next_review_at IS NOT NULL
+         AND h.next_review_at <= ?
+       ORDER BY h.next_review_at ASC, h.created_at ASC, h.id ASC
+       LIMIT ?`,
+    )
+    .all(now, effectiveLimit) as HighlightWithArticleRow[];
+
+  const tagMap = getArticleTagsMap(
+    rows.map((row) => row.article_id),
+    db,
+  );
+
+  const highlights: HighlightReviewItem[] = rows.map((row) => ({
+    ...mapHighlightRow(row),
+    articleTitle: row.article_title,
+    articleUrl: row.article_url,
+    articlePublishedAt: row.article_published_at,
+    feedId: row.feed_id,
+    feedTitle: row.feed_title,
+    articleTags: tagMap.get(row.article_id) ?? [],
+  }));
+
+  return {
+    highlights,
+    dueTotal: summary.dueTotal,
+    reviewedToday: summary.reviewedToday,
+  };
+}
+
+export function reviewHighlight(
+  highlightId: string,
+  action: unknown,
+  db: Database.Database = getDb(),
+  now: number = Date.now(),
+): ArticleHighlight & HighlightReviewSchedule {
+  if (!isHighlightReviewAction(action)) {
+    throw new HighlightError('action must be "keep", "sooner", or "mute"', 400);
+  }
+
+  const existing = db
+    .prepare(
+      `SELECT id, article_id, quote_text, prefix_text, suffix_text, note,
+              body_origin, created_at, updated_at,
+              review_count, review_interval_days, last_reviewed_at,
+              next_review_at, review_muted
+       FROM article_highlights
+       WHERE id = ?`,
+    )
+    .get(highlightId) as HighlightRow | undefined;
+
+  if (!existing) {
+    throw new HighlightError('Highlight not found', 404);
+  }
+
+  const nextSchedule = computeNextReviewSchedule(
+    {
+      reviewCount: Number(existing.review_count ?? 0),
+      reviewIntervalDays: Math.max(
+        1,
+        Number(existing.review_interval_days ?? 1),
+      ),
+    },
+    action,
+    now,
+  );
+
+  db.prepare(
+    `UPDATE article_highlights
+     SET review_count = ?,
+         review_interval_days = ?,
+         last_reviewed_at = ?,
+         next_review_at = ?,
+         review_muted = ?
+     WHERE id = ?`,
+  ).run(
+    nextSchedule.reviewCount,
+    nextSchedule.reviewIntervalDays,
+    nextSchedule.lastReviewedAt,
+    nextSchedule.nextReviewAt,
+    nextSchedule.reviewMuted ? 1 : 0,
+    highlightId,
+  );
+
+  return {
+    ...mapHighlightRow(existing),
+    ...nextSchedule,
   };
 }

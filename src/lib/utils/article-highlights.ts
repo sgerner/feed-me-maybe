@@ -3,6 +3,16 @@ export const MAX_HIGHLIGHT_CONTEXT_LENGTH = 64;
 export const MAX_HIGHLIGHT_NOTE_LENGTH = 2000;
 export const MAX_HIGHLIGHT_BODY_ORIGIN_LENGTH = 32;
 
+export type HighlightReviewAction = 'keep' | 'sooner' | 'mute';
+
+export interface HighlightReviewSchedule {
+  reviewCount: number;
+  reviewIntervalDays: number;
+  lastReviewedAt: number | null;
+  nextReviewAt: number | null;
+  reviewMuted: boolean;
+}
+
 export interface ArticleHighlight {
   id: string;
   articleId: string;
@@ -13,6 +23,11 @@ export interface ArticleHighlight {
   bodyOrigin: string;
   createdAt: number;
   updatedAt: number;
+  reviewCount?: number;
+  reviewIntervalDays?: number;
+  lastReviewedAt?: number | null;
+  nextReviewAt?: number | null;
+  reviewMuted?: boolean;
 }
 
 export interface HighlightWithArticle extends ArticleHighlight {
@@ -22,6 +37,15 @@ export interface HighlightWithArticle extends ArticleHighlight {
   feedId: string;
   feedTitle: string;
   articleTags: string[];
+}
+
+export type HighlightReviewItem = HighlightWithArticle &
+  HighlightReviewSchedule;
+
+export interface HighlightReviewQueueResult {
+  highlights: HighlightReviewItem[];
+  dueTotal: number;
+  reviewedToday: number;
 }
 
 export interface HighlightFeedOption {

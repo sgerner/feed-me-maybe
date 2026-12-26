@@ -639,4 +639,308 @@ describe('/highlights page', () => {
 
     await unmount(noFilterMounted);
   });
+
+  it('switches to Daily Review, steps through up to five cards one at a time, edits notes inline, and shows completion state', async () => {
+    const batch = Array.from({ length: 5 }, (_, idx) => ({
+      ...makeHighlight({
+        id: `rev-${idx + 1}`,
+        articleId: `art-${idx + 1}`,
+        quoteText: `Review quote ${idx + 1}`,
+        note: idx === 0 ? 'Old review note' : '',
+        articleTitle: `Article ${idx + 1}`,
+        feedTitle: `Feed ${idx + 1}`,
+        articleTags: idx === 0 ? ['Retention'] : [],
+      }),
+      reviewCount: 0,
+      reviewIntervalDays: 1,
+      lastReviewedAt: null,
+      nextReviewAt: Date.UTC(2026, 4, 10 + idx),
+      reviewMuted: false,
+    }));
+
+    const actionsRecorded: Array<{ id: string; action: string }> = [];
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async (input, init) => {
+        const url = String(input);
+        if (url.startsWith('/api/highlights/review')) {
+          return new Response(
+            JSON.stringify({
+              highlights: batch,
+              dueTotal: 5,
+              reviewedToday: 0,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (init?.method === 'PATCH' && url.includes('/highlights/rev-1')) {
+          return new Response(
+            JSON.stringify({
+              highlight: {
+                ...batch[0],
+                note: 'Updated during review',
+                updatedAt: Date.UTC(2026, 4, 12),
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (init?.method === 'POST' && url.includes('/review')) {
+          const id =
+            url.split('/api/highlights/')[1]?.split('/review')[0] ?? '';
+          const parsed = JSON.parse(String(init.body)) as { action: string };
+          actionsRecorded.push({ id, action: parsed.action });
+          return new Response(
+            JSON.stringify({
+              highlight: {
+                ...batch[0],
+                id,
+                reviewCount: parsed.action === 'mute' ? 0 : 1,
+                reviewIntervalDays: parsed.action === 'keep' ? 2 : 1,
+                lastReviewedAt: Date.UTC(2026, 4, 15),
+                nextReviewAt:
+                  parsed.action === 'mute' ? null : Date.UTC(2026, 4, 17),
+                reviewMuted: parsed.action === 'mute',
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response('{}', { status: 404 });
+      });
+
+    const mounted = mount(HighlightsPage, {
+      target: dom.container,
+      props: {
+        data: {
+          highlights: [makeHighlight()],
+          total: 5,
+          hasMore: false,
+          nextCursor: null,
+          filters: { q: '', feedId: '', tag: '' },
+          feeds: [{ id: 'feed-1', title: 'Focus Journal', count: 5 }],
+          tags: [{ tag: 'Retention', normalizedTag: 'retention', count: 1 }],
+          dueReviewCount: 5,
+          reviewedToday: 0,
+        },
+      },
+    });
+    flushSync();
+
+    // Badge shows initial due count
+    expect(
+      dom.container
+        .querySelector('[data-daily-review-badge]')
+        ?.textContent?.trim(),
+    ).toBe('5');
+
+    // Switch to Daily Review mode
+    dom.container
+      .querySelector<HTMLButtonElement>('[data-highlights-mode="review"]')
+      ?.click();
+
+    await vi.waitFor(() => {
+      flushSync();
+      expect(
+        dom.container
+          .querySelector('[data-review-progress]')
+          ?.textContent?.trim(),
+      ).toBe('1 of 5');
+      expect(
+        dom.container
+          .querySelector('[data-highlight-quote]')
+          ?.textContent?.trim(),
+      ).toBe('Review quote 1');
+    });
+
+    // Only one review card rendered at a time
+    expect(dom.container.querySelectorAll('[data-review-card]')).toHaveLength(
+      1,
+    );
+
+    // Inline note editing works inside Daily Review
+    dom.container.querySelector<HTMLButtonElement>('[data-edit-note]')?.click();
+    flushSync();
+    const textarea = dom.container.querySelector<HTMLTextAreaElement>(
+      '[data-highlight-note-input]',
+    )!;
+    textarea.value = 'Updated during review';
+    textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    dom.container.querySelector<HTMLButtonElement>('[data-save-note]')?.click();
+
+    await vi.waitFor(() => {
+      flushSync();
+      expect(
+        dom.container
+          .querySelector('[data-highlight-note]')
+          ?.textContent?.trim(),
+      ).toBe('Updated during review');
+    });
+
+    // Step through all 5 cards using keep, sooner, mute, keep, keep
+    const plan: Array<'keep' | 'sooner' | 'mute'> = [
+      'keep',
+      'sooner',
+      'mute',
+      'keep',
+      'keep',
+    ];
+    for (let i = 0; i < plan.length; i++) {
+      const action = plan[i]!;
+      dom.container
+        .querySelector<HTMLButtonElement>(`[data-review-action="${action}"]`)
+        ?.click();
+      if (i < plan.length - 1) {
+        await vi.waitFor(() => {
+          flushSync();
+          expect(
+            dom.container
+              .querySelector('[data-review-progress]')
+              ?.textContent?.trim(),
+          ).toBe(`${i + 2} of 5`);
+          expect(
+            dom.container
+              .querySelector('[data-highlight-quote]')
+              ?.textContent?.trim(),
+          ).toBe(`Review quote ${i + 2}`);
+        });
+      }
+    }
+
+    await vi.waitFor(() => {
+      flushSync();
+      expect(
+        dom.container.querySelector('[data-review-complete]'),
+      ).not.toBeNull();
+      expect(dom.container.textContent).toContain('Daily review complete');
+    });
+
+    expect(actionsRecorded).toEqual([
+      { id: 'rev-1', action: 'keep' },
+      { id: 'rev-2', action: 'sooner' },
+      { id: 'rev-3', action: 'mute' },
+      { id: 'rev-4', action: 'keep' },
+      { id: 'rev-5', action: 'keep' },
+    ]);
+    expect(fetchSpy).toHaveBeenCalledWith(
+      '/api/highlights/review?limit=5',
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+
+    await unmount(mounted);
+  });
+
+  it('renders empty state when no highlights are due and disables review actions when offline', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(
+        JSON.stringify({ highlights: [], dueTotal: 0, reviewedToday: 0 }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+
+    const mounted = mount(HighlightsPage, {
+      target: dom.container,
+      props: {
+        data: {
+          highlights: [makeHighlight()],
+          total: 1,
+          hasMore: false,
+          nextCursor: null,
+          filters: { q: '', feedId: '', tag: '' },
+          feeds: [{ id: 'feed-1', title: 'Focus Journal', count: 1 }],
+          tags: [],
+          dueReviewCount: 0,
+          reviewedToday: 0,
+        },
+      },
+    });
+    flushSync();
+
+    dom.container
+      .querySelector<HTMLButtonElement>('[data-highlights-mode="review"]')
+      ?.click();
+
+    await vi.waitFor(() => {
+      flushSync();
+      expect(dom.container.querySelector('[data-review-empty]')).not.toBeNull();
+      expect(dom.container.textContent).toContain(
+        'No highlights due for review',
+      );
+    });
+
+    await unmount(mounted);
+
+    // Offline disables Keep/Sooner/Mute on an active review card
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          highlights: [
+            {
+              ...makeHighlight({ id: 'rev-off' }),
+              reviewCount: 0,
+              reviewIntervalDays: 1,
+              lastReviewedAt: null,
+              nextReviewAt: Date.UTC(2026, 4, 10),
+              reviewMuted: false,
+            },
+          ],
+          dueTotal: 1,
+          reviewedToday: 0,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+
+    const offlineMounted = mount(HighlightsPage, {
+      target: dom.container,
+      props: {
+        data: {
+          highlights: [makeHighlight({ id: 'rev-off' })],
+          total: 1,
+          hasMore: false,
+          nextCursor: null,
+          filters: { q: '', feedId: '', tag: '' },
+          feeds: [{ id: 'feed-1', title: 'Focus Journal', count: 1 }],
+          tags: [],
+          dueReviewCount: 1,
+          reviewedToday: 0,
+        },
+      },
+    });
+    flushSync();
+
+    dom.container
+      .querySelector<HTMLButtonElement>('[data-highlights-mode="review"]')
+      ?.click();
+    await vi.waitFor(() => {
+      flushSync();
+      expect(dom.container.querySelector('[data-review-card]')).not.toBeNull();
+    });
+
+    window.dispatchEvent(new Event('offline'));
+    flushSync();
+
+    expect(
+      dom.container.querySelector<HTMLButtonElement>(
+        '[data-review-action="keep"]',
+      )?.disabled,
+    ).toBe(true);
+    expect(
+      dom.container.querySelector<HTMLButtonElement>(
+        '[data-review-action="sooner"]',
+      )?.disabled,
+    ).toBe(true);
+    expect(
+      dom.container.querySelector<HTMLButtonElement>(
+        '[data-review-action="mute"]',
+      )?.disabled,
+    ).toBe(true);
+    expect(
+      dom.container.querySelector<HTMLButtonElement>('[data-edit-note]')
+        ?.disabled,
+    ).toBe(true);
+
+    await unmount(offlineMounted);
+  });
 });
