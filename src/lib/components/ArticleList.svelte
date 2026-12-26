@@ -78,6 +78,7 @@
   } from '#lib/utils/article-tags.ts';
   import type { AutoHideAttributionFeature } from '#lib/utils/preference-format.ts';
   import {
+    buildAuthorSearchHref,
     resolveArticleDiscussionUrl,
     resolveArticlePrimaryExternalUrl,
     resolveOverflowMenuDiscussionHeightAllowance,
@@ -5795,6 +5796,8 @@
       {@const readingTimeLabel = formatReadingTimeMinutes(
         article.reading_time_minutes,
       )}
+      {@const authorDisplay = article.author?.trim() || ''}
+      {@const authorSearchHref = buildAuthorSearchHref(article.author)}
       {@const hasCardMedia =
         !isCompact &&
         Boolean(
@@ -6067,6 +6070,22 @@
                     class="flex shrink-0 flex-wrap items-center gap-2 text-xs"
                     style="color: var(--fmm-ink-muted);"
                   >
+                    {#if authorSearchHref}
+                      <a
+                        href={authorSearchHref}
+                        data-author-search-link
+                        data-card-action
+                        class="article-author-link inline-flex max-w-[9rem] min-w-0 items-center truncate text-[11px] font-medium underline-offset-2 transition-colors hover:underline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--fmm-focus-ring)]"
+                        title={`More articles by ${authorDisplay}`}
+                        onmousedown={(e) => e.stopPropagation()}
+                        onpointerdown={(e) => e.stopPropagation()}
+                        onpointerup={(e) => e.stopPropagation()}
+                        onauxclick={(e) => e.stopPropagation()}
+                        onclick={(e) => e.stopPropagation()}
+                      >
+                        <span class="truncate">{authorDisplay}</span>
+                      </a>
+                    {/if}
                     {#if clusterMembers.length > 0}
                       <button
                         type="button"
@@ -6225,6 +6244,22 @@
                       {/if}
                     </span>
                   </span>
+                  {#if authorSearchHref}
+                    <a
+                      href={authorSearchHref}
+                      data-author-search-link
+                      data-card-action
+                      class="article-author-link inline-flex max-w-[11rem] min-w-0 items-center truncate text-[11px] font-medium underline-offset-2 transition-colors hover:underline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--fmm-focus-ring)]"
+                      title={`More articles by ${authorDisplay}`}
+                      onmousedown={(e) => e.stopPropagation()}
+                      onpointerdown={(e) => e.stopPropagation()}
+                      onpointerup={(e) => e.stopPropagation()}
+                      onauxclick={(e) => e.stopPropagation()}
+                      onclick={(e) => e.stopPropagation()}
+                    >
+                      <span class="truncate">{authorDisplay}</span>
+                    </a>
+                  {/if}
                   {#if clusterMembers.length > 0}
                     <button
                       type="button"

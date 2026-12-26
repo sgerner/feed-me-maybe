@@ -159,12 +159,14 @@
     type ArticleImage,
   } from '#lib/utils/article-images.ts';
   import {
+    buildAuthorSearchHref,
     isLinkBlogArticle,
     resolveArticleDiscussionUrl,
     resolveArticleFeedPermalink,
     resolveArticlePrimaryExternalUrl,
     resolveDiscoverableLinkedSite,
     resolveRedditThreadPermalink,
+    type ReaderSiblingCoverage,
   } from '#lib/utils/article-links.ts';
   import {
     SHELL_FEED_STATE_CONTEXT_KEY,
@@ -428,6 +430,7 @@
       stateAnchorPresent?: boolean;
       readingCheckpoint?: ReadingCheckpointData | null;
       highlights?: ArticleHighlight[];
+      siblingCoverage?: ReaderSiblingCoverage[];
       offlineFallback?: boolean;
     };
   } = $props();
@@ -453,6 +456,12 @@
       offlineHydratedArticle !== null,
   );
   const article = $derived(offlineHydratedArticle ?? pageData.article);
+  const authorSearchHref = $derived(buildAuthorSearchHref(article.author));
+  const siblingCoverage = $derived<ReaderSiblingCoverage[]>(
+    offlineHydratedArticle !== null || !Array.isArray(pageData.siblingCoverage)
+      ? []
+      : pageData.siblingCoverage,
+  );
   const requestedMode = $derived.by<
     'app' | 'iframe' | 'proxy' | 'archive' | null
   >(() => {
@@ -9390,26 +9399,52 @@
               </span>
             {/if}
             {#if article.author}
-              <span class="flex items-center gap-1">
-                <svg
-                  xmlns="http://www.w3.org/2000/svg"
-                  width="12"
-                  height="12"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="2"
+              {#if authorSearchHref}
+                <a
+                  href={authorSearchHref}
+                  data-author-search-link
+                  class="flex items-center gap-1 underline-offset-2 transition-colors hover:text-primary-400 hover:underline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--fmm-focus-ring)]"
+                  title={`More articles by ${article.author.trim()}`}
                 >
-                  <path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2" /><circle
-                    cx="12"
-                    cy="7"
-                    r="4"
-                  />
-                </svg>
-                {#key `${article.id}:${article.author}`}
-                  <span bind:this={readerAuthorEl}>{article.author}</span>
-                {/key}
-              </span>
+                  <svg
+                    xmlns="http://www.w3.org/2000/svg"
+                    width="12"
+                    height="12"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    aria-hidden="true"
+                  >
+                    <path
+                      d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"
+                    /><circle cx="12" cy="7" r="4" />
+                  </svg>
+                  {#key `${article.id}:${article.author}`}
+                    <span bind:this={readerAuthorEl}>{article.author}</span>
+                  {/key}
+                </a>
+              {:else}
+                <span class="flex items-center gap-1">
+                  <svg
+                    xmlns="http://www.w3.org/2000/svg"
+                    width="12"
+                    height="12"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    aria-hidden="true"
+                  >
+                    <path
+                      d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"
+                    /><circle cx="12" cy="7" r="4" />
+                  </svg>
+                  {#key `${article.id}:${article.author}`}
+                    <span bind:this={readerAuthorEl}>{article.author}</span>
+                  {/key}
+                </span>
+              {/if}
             {/if}
             <span class="flex items-center gap-1">
               <svg
@@ -9675,6 +9710,92 @@
         >
           {codeCopyStatusAnnouncement}
         </div>
+
+        {#if siblingCoverage.length > 0}
+          <section
+            data-sibling-coverage
+            data-no-reader-swipe
+            data-tts-ignore
+            aria-label="Also covered by"
+            class="mb-6 rounded-none border px-3.5 py-2.5 text-xs"
+            style="background: var(--fmm-surface); border-color: var(--fmm-rule); color: var(--fmm-ink-secondary);"
+          >
+            <div
+              class="mb-1.5 text-[11px] font-semibold uppercase tracking-[0.06em]"
+              style="color: var(--fmm-ink-muted);"
+            >
+              Also covered by
+            </div>
+            <ul class="space-y-1.5">
+              {#each siblingCoverage as sibling (sibling.id)}
+                {@const siblingHref = buildReaderArticleHref(sibling.id, {
+                  from: preservedFrom,
+                })}
+                {@const siblingDateLabel = sibling.published_at
+                  ? new Date(sibling.published_at).toLocaleDateString(
+                      undefined,
+                      {
+                        month: 'short',
+                        day: 'numeric',
+                      },
+                    )
+                  : ''}
+                <li class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="flex min-w-0 flex-1 items-center gap-2">
+                    <a
+                      href={siblingHref}
+                      data-sibling-article-link={sibling.id}
+                      class="inline-flex min-w-0 items-center gap-1.5 font-medium underline-offset-2 transition-colors hover:text-[var(--fmm-accent)] hover:underline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--fmm-focus-ring)]"
+                      style="color: var(--fmm-ink);"
+                      title={sibling.title || sibling.feed_title}
+                    >
+                      <span class="shrink-0" style="color: var(--fmm-accent);">
+                        {sibling.feed_title || 'Unknown Feed'}
+                      </span>
+                      {#if sibling.title && sibling.title.trim() !== displayArticleTitle.trim()}
+                        <span aria-hidden="true" class="opacity-50">·</span>
+                        <span class="truncate font-normal opacity-85">
+                          {sibling.title}
+                        </span>
+                      {/if}
+                    </a>
+                    {#if sibling.read}
+                      <span
+                        data-sibling-read-badge
+                        class="shrink-0 text-[10px] font-medium"
+                        style="color: var(--fmm-ink-muted);"
+                      >
+                        Read
+                      </span>
+                    {/if}
+                    {#if siblingDateLabel}
+                      <span
+                        class="shrink-0 tabular-nums text-[10px]"
+                        style="color: var(--fmm-ink-muted);"
+                      >
+                        {siblingDateLabel}
+                      </span>
+                    {/if}
+                  </div>
+                  {#if sibling.comments_url}
+                    <a
+                      href={sibling.comments_url}
+                      data-sibling-discussion-link={sibling.id}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      referrerpolicy="no-referrer"
+                      class="inline-flex shrink-0 items-center gap-1 text-[11px] text-primary-300 underline-offset-2 hover:text-primary-200 hover:underline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary-400"
+                      aria-label="Discussion on {sibling.feed_title ||
+                        'Unknown Feed'}"
+                    >
+                      Discussion
+                    </a>
+                  {/if}
+                </li>
+              {/each}
+            </ul>
+          </section>
+        {/if}
 
         {#if showAutoHideAttributionBanner}
           <section

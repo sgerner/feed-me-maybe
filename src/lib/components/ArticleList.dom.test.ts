@@ -5264,4 +5264,123 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
       }),
     );
   });
+
+  it('renders clickable author search links on stream cards without opening the article on click, and skips unsearchable authors', async () => {
+    const windowOpen = vi.fn(() => ({ closed: false }));
+    Object.defineProperty(window, 'open', {
+      value: windowOpen,
+      configurable: true,
+      writable: true,
+    });
+    navMocks.goto.mockClear();
+
+    const articles = [
+      {
+        id: 'art-author-1',
+        feed_id: 'feed-1',
+        feed_title: 'Tech Blog',
+        feed_open_mode: 'app' as const,
+        url: 'https://blog.example/post-1',
+        title: 'Post One',
+        author: 'Jane "The Boss" Doe',
+        summary: 'Summary one',
+        published_at: Date.now() - 60_000,
+        fetched_at: Date.now() - 60_000,
+        read: false,
+        saved: false,
+        hidden: false,
+      },
+      {
+        id: 'art-author-empty',
+        feed_id: 'feed-1',
+        feed_title: 'Tech Blog',
+        feed_open_mode: 'app' as const,
+        url: 'https://blog.example/post-2',
+        title: 'Post Two',
+        author: '---',
+        summary: 'Summary two',
+        published_at: Date.now() - 120_000,
+        fetched_at: Date.now() - 120_000,
+        read: false,
+        saved: false,
+        hidden: false,
+      },
+    ];
+
+    let mounted: Record<string, unknown> | null = mount(ArticleList, {
+      target: env.container,
+      props: {
+        articles,
+        loading: false,
+        loadingMore: false,
+        hasMore: false,
+        emptyTitle: 'Empty',
+        emptyDescription: 'No articles',
+        streamOrigin: '/',
+      },
+    });
+    try {
+      flushSync();
+
+      const card1 = env.container.querySelector('#article-art-author-1');
+      const authorLink = card1?.querySelector(
+        '[data-author-search-link]',
+      ) as HTMLAnchorElement | null;
+      expect(authorLink).not.toBeNull();
+      expect(authorLink?.getAttribute('href')).toBe(
+        '/search?q=author%3A%22Jane%20%22%22The%20Boss%22%22%20Doe%22',
+      );
+      expect(authorLink?.textContent).toContain('Jane "The Boss" Doe');
+
+      const card2 = env.container.querySelector('#article-art-author-empty');
+      expect(card2?.querySelector('[data-author-search-link]')).toBeNull();
+
+      // Clicking the author link must stop propagation so card-body openArticle is not triggered
+      const clickEvent = new MouseEvent('click', {
+        bubbles: true,
+        cancelable: true,
+        button: 0,
+      });
+      authorLink?.dispatchEvent(clickEvent);
+      await tick();
+
+      expect(navMocks.goto).not.toHaveBeenCalled();
+      expect(windowOpen).not.toHaveBeenCalled();
+
+      // Verify compact density also renders the author search link cleanly
+      await unmount(mounted);
+      mounted = null;
+      writeStreamDensity('compact');
+
+      mounted = mount(ArticleList, {
+        target: env.container,
+        props: {
+          articles,
+          loading: false,
+          loadingMore: false,
+          hasMore: false,
+          emptyTitle: 'Empty',
+          emptyDescription: 'No articles',
+          streamOrigin: '/',
+        },
+      });
+      flushSync();
+
+      const compactLink = env.container.querySelector(
+        '#article-art-author-1 [data-author-search-link]',
+      ) as HTMLAnchorElement | null;
+      expect(compactLink?.getAttribute('href')).toBe(
+        '/search?q=author%3A%22Jane%20%22%22The%20Boss%22%22%20Doe%22',
+      );
+      expect(
+        env.container.querySelector(
+          '#article-art-author-empty [data-author-search-link]',
+        ),
+      ).toBeNull();
+    } finally {
+      if (mounted) {
+        await unmount(mounted);
+      }
+    }
+  });
 });

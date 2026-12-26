@@ -188,7 +188,7 @@ export function quoteSearchTokenIfNeeded(value: string): string {
 }
 
 function tokenizeSearchQuery(value: string): string[] {
-  return value.trim().match(/(?:[^\s"]+|"[^"]*")+/g) || [];
+  return value.trim().match(/(?:[^\s"]+|"(?:""|[^"])*")+/g) || [];
 }
 
 export function tokenizeSearchInput(value: string): string[] {
@@ -201,6 +201,19 @@ export function extractPhraseWords(raw: string): string[] {
     .trim()
     .split(/\s+/)
     .filter((word) => /[\p{L}\p{N}]/u.test(word));
+}
+
+export function buildAuthorSearchQuery(
+  author: string | null | undefined,
+): string | null {
+  if (typeof author !== 'string') return null;
+  const trimmed = author.trim();
+  if (!trimmed) return null;
+  if (extractPhraseWords(trimmed).length === 0) return null;
+  const escaped = trimmed.replace(/"/g, '""');
+  const query = `author:"${escaped}"`;
+  if (query.length > MAX_SEARCH_LENGTH) return null;
+  return query;
 }
 
 function formatFtsColumnExpr(target: FtsFieldTarget, phrase: string): string {
