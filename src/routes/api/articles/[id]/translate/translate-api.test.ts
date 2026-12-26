@@ -1,0 +1,356 @@
+import dns from 'node:dns/promises';
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
+import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
+
+vi.mock('#lib/server/ai/models-dev.ts', () => ({
+  getProvider: vi.fn(async (id: string) => {
+    if (id === 'openai') {
+      return {
+        id: 'openai',
+        name: 'OpenAI',
+        baseUrl: 'https://api.openai.com/v1',
+        requiredEnvVars: ['OPENAI_API_KEY'],
+        models: [{ id: 'gpt-4o-mini', temperature: true }],
+      };
+    }
+    return undefined;
+  }),
+}));
+
+describe('POST /api/articles/[id]/translate', () => {
+  let testDb: TestDbHandle;
+  const originalAppSecret = process.env.APP_SECRET;
+
+  beforeAll(() => {
+    process.env.APP_SECRET = 'test-app-secret-which-is-at-least-32-characters';
+    testDb = createTestDb('feed-me-maybe-translate-api-');
+  });
+
+  beforeEach(async () => {
+    testDb.reset();
+    const { getDb } = await import('#lib/server/db/index.ts');
+    getDb()
+      .prepare("DELETE FROM app_settings WHERE key LIKE 'provider_cooldown_%'")
+      .run();
+    vi.spyOn(dns, 'lookup').mockResolvedValue([
+      { address: '93.184.216.34', family: 4 },
+    ] as never);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  afterAll(() => {
+    testDb.cleanup();
+    if (originalAppSecret === undefined) delete process.env.APP_SECRET;
+    else process.env.APP_SECRET = originalAppSecret;
+  });
+
+  async function seedProviderAndArticle(options?: {
+    withProvider?: boolean;
+    title?: string;
+    content?: string;
+    summary?: string;
+    language?: string | null;
+    feedLanguage?: string | null;
+  }) {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, language, enabled, created_at, updated_at)
+       VALUES ('feed-1', 'https://example.com/rss', 'Nachrichten Feed', ?, 1, ?, ?)`,
+    ).run(options?.feedLanguage ?? 'de', now, now);
+
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, language, published_at, fetched_at, created_at, updated_at)
+       VALUES ('art-1', 'feed-1', 'https://example.com/post-1', ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      options?.title ?? 'Strukturierte Nebenläufigkeit in Go',
+      options?.summary ?? 'Kurze Zusammenfassung.',
+      options?.content ??
+        '<p>Strukturierte Nebenläufigkeit bindet Hintergrundaufgaben an explizite Kontexte.</p>',
+      options?.language === undefined ? 'de' : options.language,
+      now - 60_000,
+      now,
+      now,
+      now,
+    );
+
+    if (options?.withProvider !== false) {
+      const creds = encrypt(
+        JSON.stringify({ OPENAI_API_KEY: 'sk-live-secret-999999999999' }),
+      );
+      db.prepare(
+        `INSERT INTO provider_configs
+           (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at)
+         VALUES ('cfg-1', 'openai', 'gpt-4o-mini', ?, ?, 'http://127.0.0.1:11434/v1', 1, ?, ?)`,
+      ).run(creds.encrypted, creds.nonce, now, now);
+    }
+
+    return db;
+  }
+
+  function mockTranslationResponse(payload: {
+    source_lang: string | null;
+    translated_title: string;
+    translated_html: string;
+  }) {
+    const fetchMock = vi.fn(async () => {
+      return new Response(
+        JSON.stringify({
+          model: 'gpt-4o-mini',
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content: JSON.stringify(payload),
+              },
+            },
+          ],
+          usage: { prompt_tokens: 120, completion_tokens: 60 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    return fetchMock;
+  }
+
+  async function callTranslate(
+    articleId: string,
+    options?: {
+      sessionId?: string | null;
+      body?: Record<string, unknown>;
+      query?: string;
+    },
+  ) {
+    const { POST } = await import('./+server.ts');
+    const url = new URL(
+      `http://localhost/api/articles/${articleId}/translate${options?.query ?? ''}`,
+    );
+    const request = new Request(url, {
+      method: 'POST',
+      headers: options?.body
+        ? { 'Content-Type': 'application/json' }
+        : undefined,
+      body: options?.body ? JSON.stringify(options.body) : undefined,
+    });
+    return POST({
+      locals: {
+        sessionId:
+          options?.sessionId === undefined ? 'sess-1' : options.sessionId,
+      },
+      params: { id: articleId },
+      request,
+      url,
+    } as never);
+  }
+
+  it('rejects unauthenticated requests with 401', async () => {
+    await seedProviderAndArticle();
+    const res = await callTranslate('art-1', { sessionId: null });
+    expect(res.status).toBe(401);
+  });
+
+  it('returns 404 when article does not exist', async () => {
+    await seedProviderAndArticle();
+    const res = await callTranslate('missing-id');
+    expect(res.status).toBe(404);
+  });
+
+  it('returns 409 guiding user to /settings/ai when no AI provider is configured', async () => {
+    await seedProviderAndArticle({ withProvider: false });
+    const res = await callTranslate('art-1');
+    expect(res.status).toBe(409);
+    const data = (await res.json()) as { error: string };
+    expect(data.error).toContain('/settings/ai');
+  });
+
+  it('returns 429 guiding user to /settings/ai when provider is cooling down', async () => {
+    await seedProviderAndArticle();
+    const { AI_PROCESS_JOB_TYPE, setProviderCooldown } =
+      await import('#lib/server/feed/job-queue.ts');
+    const retryAt = Date.now() + 120_000;
+    setProviderCooldown(AI_PROCESS_JOB_TYPE, retryAt, Date.now());
+
+    const res = await callTranslate('art-1');
+    expect(res.status).toBe(429);
+    const data = (await res.json()) as {
+      error: string;
+      retryable: boolean;
+      retryAt: number;
+    };
+    expect(data.error).toContain('/settings/ai');
+    expect(data.retryable).toBe(true);
+    expect(data.retryAt).toBe(retryAt);
+  });
+
+  it('translates on cache miss, caches in SQLite, serves cached row with zero AI calls, and never mutates original article', async () => {
+    const db = await seedProviderAndArticle();
+    const fetchMock = mockTranslationResponse({
+      source_lang: 'de',
+      translated_title: 'Structured Concurrency in Go',
+      translated_html:
+        '<p>Structured concurrency binds background tasks to explicit contexts.</p><script>alert(1)</script>',
+    });
+
+    const first = await callTranslate('art-1');
+    expect(first.status).toBe(200);
+    const firstData = (await first.json()) as {
+      translation: {
+        translated_title: string;
+        translated_html: string;
+        source_lang: string | null;
+        target_lang: string;
+      };
+      cached?: boolean;
+    };
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(firstData.cached).toBeUndefined();
+    expect(firstData.translation.translated_title).toBe(
+      'Structured Concurrency in Go',
+    );
+    expect(firstData.translation.translated_html).toContain(
+      'Structured concurrency binds background tasks',
+    );
+    expect(firstData.translation.translated_html).not.toContain('<script');
+    expect(firstData.translation.source_lang).toBe('de');
+    expect(firstData.translation.target_lang).toBe('en');
+
+    // Original articles table must remain untouched.
+    const originalRow = db
+      .prepare('SELECT title, content FROM articles WHERE id = ?')
+      .get('art-1') as { title: string; content: string };
+    expect(originalRow.title).toBe('Strukturierte Nebenläufigkeit in Go');
+    expect(originalRow.content).toContain('Strukturierte Nebenläufigkeit');
+
+    // Second request serves cached row with zero extra AI calls.
+    const second = await callTranslate('art-1');
+    expect(second.status).toBe(200);
+    const secondData = (await second.json()) as {
+      translation: { translated_title: string };
+      cached?: boolean;
+    };
+    expect(secondData.cached).toBe(true);
+    expect(secondData.translation.translated_title).toBe(
+      'Structured Concurrency in Go',
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // force: true bypasses cache and calls provider again.
+    const forced = await callTranslate('art-1', { body: { force: true } });
+    expect(forced.status).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('invalidates cached translation automatically when article content changes after full-text refresh', async () => {
+    const db = await seedProviderAndArticle();
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            model: 'gpt-4o-mini',
+            choices: [
+              {
+                finish_reason: 'stop',
+                message: {
+                  content: JSON.stringify({
+                    source_lang: 'de',
+                    translated_title: 'First Translation',
+                    translated_html: '<p>Translated excerpt.</p>',
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            model: 'gpt-4o-mini',
+            choices: [
+              {
+                finish_reason: 'stop',
+                message: {
+                  content: JSON.stringify({
+                    source_lang: 'de',
+                    translated_title: 'Updated Full Translation',
+                    translated_html: '<p>Translated full refreshed body.</p>',
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const first = await callTranslate('art-1');
+    expect(first.status).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Simulate full-text refresh updating articles.content.
+    db.prepare('UPDATE articles SET content = ? WHERE id = ?').run(
+      '<p>Vollständig aktualisierter Artikeltext vom Herausgeber.</p>',
+      'art-1',
+    );
+
+    const afterRefresh = await callTranslate('art-1');
+    expect(afterRefresh.status).toBe(200);
+    const afterData = (await afterRefresh.json()) as {
+      translation: { translated_title: string; translated_html: string };
+      cached?: boolean;
+    };
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(afterData.cached).toBeUndefined();
+    expect(afterData.translation.translated_title).toBe(
+      'Updated Full Translation',
+    );
+    expect(afterData.translation.translated_html).toContain(
+      'Translated full refreshed body.',
+    );
+  });
+
+  it('translates articles with missing language metadata and detects source language', async () => {
+    await seedProviderAndArticle({
+      language: null,
+      feedLanguage: null,
+      title: '日本語の記事',
+      content: '<p>これは日本語のテスト記事です。</p>',
+    });
+    mockTranslationResponse({
+      source_lang: 'ja',
+      translated_title: 'Japanese Article',
+      translated_html: '<p>This is a Japanese test article.</p>',
+    });
+
+    const res = await callTranslate('art-1');
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as {
+      translation: {
+        source_lang: string | null;
+        translated_title: string;
+      };
+    };
+    expect(data.translation.source_lang).toBe('ja');
+    expect(data.translation.translated_title).toBe('Japanese Article');
+  });
+});
