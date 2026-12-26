@@ -43,6 +43,7 @@
   import {
     ARTICLE_SNOOZE_PRESETS,
     formatArticleSnoozedUntil,
+    getArticleSnoozePresetLabel,
     isArticleSnoozed,
     type ArticleSnoozePreset,
   } from '#lib/article-snooze.ts';
@@ -6925,7 +6926,9 @@
                             type="button"
                             class="article-menu-item"
                             data-article-snooze-preset={preset.id}
-                            aria-label="{preset.label} — Snooze {article.title}"
+                            aria-label="{getArticleSnoozePresetLabel(
+                              preset,
+                            )} — Snooze {article.title}"
                             disabled={isPending}
                             onclick={(e) => {
                               closeDisclosureMenu(e.currentTarget);
@@ -6949,7 +6952,7 @@
                               <path d="M5 3 2 6" />
                               <path d="m22 6-3-3" />
                             </svg>
-                            {preset.label}
+                            {getArticleSnoozePresetLabel(preset)}
                           </button>
                         {/each}
                       </div>

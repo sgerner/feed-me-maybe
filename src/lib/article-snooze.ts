@@ -89,6 +89,26 @@ export const ARTICLE_SNOOZE_PRESETS: readonly ArticleSnoozePreset[] = [
   },
 ] as const;
 
+export function getArticleSnoozePresetLabel(
+  preset: ArticleSnoozePreset,
+  now = Date.now(),
+): string {
+  const target = new Date(preset.resolveTimestamp(now));
+  const current = new Date(now);
+  const crossesIntoTomorrow =
+    target.getFullYear() !== current.getFullYear() ||
+    target.getMonth() !== current.getMonth() ||
+    target.getDate() !== current.getDate();
+
+  if (preset.id === 'later_today' && crossesIntoTomorrow) {
+    return 'In 3 hours';
+  }
+  if (preset.id === 'this_weekend' && current.getDay() === 0) {
+    return 'Next Saturday';
+  }
+  return preset.label;
+}
+
 export function isArticleSnoozed(
   snoozedUntil: number | null | undefined,
   now = Date.now(),

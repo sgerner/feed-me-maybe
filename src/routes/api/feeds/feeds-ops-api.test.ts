@@ -2099,11 +2099,11 @@ describe('feed settings, refresh, and batch APIs', () => {
     expect(missingIdRes.status).toBe(404);
   });
 
-  it('supersedes active forced fetches on URL edit while reusing active forced fetches and updating retry proxy on use_proxy edit', async () => {
+  it('supersedes active forced fetches on URL and use_proxy edits and runs follow-up with updated use_proxy', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { PATCH } = await import('./[id]/+server');
     const { GET: getRefreshStatus } = await import('./[id]/refresh/+server');
-    const { enqueueFeedFetch, getJob, getRetryDelayMs, runDueJobs } =
+    const { enqueueFeedFetch, getJob, runDueJobs } =
       await import('#lib/server/feed/job-queue.ts');
     const db = getDb();
     const now = Date.now();
@@ -2155,7 +2155,7 @@ describe('feed settings, refresh, and batch APIs', () => {
       supersedeProcessing: true,
     });
 
-    // 2. use_proxy edit during an active forced fetch reuses the active job, and retry uses updated use_proxy
+    // 2. use_proxy edit during an active forced fetch supersedes the active job and runs follow-up with updated use_proxy
     proxyMocks.getConfiguredProxyBaseUrl.mockReturnValue(
       'https://proxy.example',
     );
@@ -2216,37 +2216,39 @@ describe('feed settings, refresh, and batch APIs', () => {
     );
     expect(proxyPatchRes.status).toBe(200);
 
-    // No duplicate queued job created while forced fetch is processing
-    expect(
-      db
-        .prepare(
-          "SELECT COUNT(*) FROM jobs WHERE type = 'feed_fetch' AND status = 'queued' AND json_extract(payload, '$.feedId') = 'feed-patch-proxy'",
-        )
-        .pluck()
-        .get(),
-    ).toBe(0);
+    // Superseding follow-up job is queued while the stale forced fetch is processing
+    const proxyQueued = db
+      .prepare(
+        "SELECT id, payload FROM jobs WHERE type = 'feed_fetch' AND status = 'queued' AND json_extract(payload, '$.feedId') = 'feed-patch-proxy'",
+      )
+      .all() as Array<{ id: string; payload: string }>;
+    expect(proxyQueued).toHaveLength(1);
+    expect(JSON.parse(proxyQueued[0].payload)).toMatchObject({
+      feedId: 'feed-patch-proxy',
+      force: true,
+      supersedeProcessing: true,
+    });
 
     releaseProxyFetch();
     await initialRun;
 
     expect(getJob(activeForced.id)).toMatchObject({
-      status: 'queued',
-      attempts: 1,
+      status: 'completed',
     });
 
-    // GET /api/feeds/[id]/refresh reports the same active retried job
+    // GET /api/feeds/[id]/refresh reports the superseding follow-up job
     const refreshCheck = await getRefreshStatus({
       locals: { sessionId: 'session-1' },
       params: { id: 'feed-patch-proxy' },
       url: new URL('http://localhost/api/feeds/feed-patch-proxy/refresh'),
     } as never);
     const refreshCheckBody = await refreshCheck.json();
-    expect(refreshCheckBody.job.id).toBe(activeForced.id);
-    expect(refreshCheckBody.health.activeJob.id).toBe(activeForced.id);
+    expect(refreshCheckBody.job.id).toBe(proxyQueued[0].id);
+    expect(refreshCheckBody.health.activeJob.id).toBe(proxyQueued[0].id);
 
-    // Retry reads updated use_proxy = 1
+    // Follow-up runs immediately and reads updated use_proxy = 1
     await runDueJobs({
-      now: Date.now() + getRetryDelayMs(1) + 5_000,
+      now: Date.now(),
       maxJobs: 1,
     });
     expect(observedProxies).toEqual([
@@ -2254,7 +2256,7 @@ describe('feed settings, refresh, and batch APIs', () => {
       'https://proxy.example',
       'https://proxy.example',
     ]);
-    expect(getJob(activeForced.id)?.status).toBe('completed');
+    expect(getJob(proxyQueued[0].id)?.status).toBe('completed');
   });
 
   it('merges failed unforced poll 429 Retry-After onto POST /api/feeds/[id]/refresh successor and returns matching GET status', async () => {
@@ -5192,6 +5194,7 @@ describe('feed settings, refresh, and batch APIs', () => {
     const runExhaustThenRecoverScenario = async (
       feedId: string,
       triggerFollowUp: () => Promise<Response>,
+      expectedOriginalStatus: 'failed' | 'completed' = 'failed',
     ) => {
       let releaseUnforced!: () => void;
       const entered = new Promise<void>((resolve) => {
@@ -5236,7 +5239,7 @@ describe('feed settings, refresh, and batch APIs', () => {
       await worker;
       await runDueJobs({ maxJobs: 4 });
 
-      expect(getJob(unforced.id)?.status).toBe('failed');
+      expect(getJob(unforced.id)?.status).toBe(expectedOriginalStatus);
       const refreshStatusRes = await getRefresh(
         requestEvent('GET', undefined, { id: feedId }),
       );
@@ -5276,19 +5279,23 @@ describe('feed settings, refresh, and batch APIs', () => {
       ),
     );
 
-    // 3. PATCH /api/feeds/[id] (re-enabling / recovering feed)
-    await runExhaustThenRecoverScenario('api-followup-patch', async () => {
-      db.prepare(
-        "UPDATE feeds SET poll_suspended_reason = 'error_limit' WHERE id = ?",
-      ).run('api-followup-patch');
-      return PATCH(
-        requestEvent(
-          'PATCH',
-          { auth_username: 'updated-user' },
-          { id: 'api-followup-patch' },
-        ),
-      );
-    });
+    // 3. PATCH /api/feeds/[id] (re-enabling / recovering feed via auth config edit supersedes stale fetch)
+    await runExhaustThenRecoverScenario(
+      'api-followup-patch',
+      async () => {
+        db.prepare(
+          "UPDATE feeds SET poll_suspended_reason = 'error_limit' WHERE id = ?",
+        ).run('api-followup-patch');
+        return PATCH(
+          requestEvent(
+            'PATCH',
+            { auth_username: 'updated-user' },
+            { id: 'api-followup-patch' },
+          ),
+        );
+      },
+      'completed',
+    );
 
     // 4. PATCH /api/feeds/[id] changing use_proxy supersedes failed retryAt floor so retry schedules immediately
     const retryDeadline = Date.now() + 300_000;
@@ -5322,6 +5329,359 @@ describe('feed settings, refresh, and batch APIs', () => {
     expect(
       ((await proxyStatusRes.json()) as { job: { status: string } }).job.status,
     ).toBe('completed');
+  });
+
+  it('cancels active fetch logs and supersedes forced fetches on auth edits so stale 401 does not overwrite reset health state', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { PATCH } = await import('./[id]/+server');
+    const { enqueueFeedFetch, getJob, runDueJobs } =
+      await import('#lib/server/feed/job-queue.ts');
+    const db = getDb();
+    const now = Date.now();
+    const feedId = 'feed-auth-inflight-401';
+
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, enabled, error_count, last_error, last_http_status, last_fetch_status, created_at, updated_at
+      ) VALUES (?, ?, ?, 1, 2, 'Previous 401', 401, 'error', ?, ?)`,
+    ).run(
+      feedId,
+      'https://auth-inflight.example/rss',
+      'Auth Inflight',
+      now,
+      now,
+    );
+
+    let releaseStale401!: () => void;
+    const staleGate = new Promise<void>((resolve) => {
+      releaseStale401 = resolve;
+    });
+    let enteredResolve!: () => void;
+    const entered = new Promise<void>((resolve) => {
+      enteredResolve = resolve;
+    });
+
+    fetcherMocks.fetchFeed
+      .mockImplementationOnce(async () => {
+        enteredResolve();
+        await staleGate;
+        return {
+          success: false,
+          items: [],
+          httpStatus: 401,
+          error: 'HTTP 401 Unauthorized',
+        };
+      })
+      .mockResolvedValueOnce({
+        success: true,
+        httpStatus: 200,
+        subscriptionUrl: 'https://auth-inflight.example/rss',
+        title: 'Auth Inflight',
+        items: [],
+      })
+      .mockResolvedValueOnce({
+        success: true,
+        httpStatus: 200,
+        subscriptionUrl: 'https://auth-inflight.example/rss',
+        title: 'Auth Inflight',
+        items: [
+          {
+            guid: 'auth-item-1',
+            url: 'https://auth-inflight.example/item-1',
+            title: 'Authenticated Item',
+            categories: [],
+          },
+        ],
+      });
+
+    const activeForced = enqueueFeedFetch(feedId, { force: true, now });
+    const initialRun = runDueJobs({ now, maxJobs: 1 });
+    await entered;
+
+    let followUpJobId!: string;
+    try {
+      const patchRes = await PATCH(
+        requestEvent(
+          'PATCH',
+          { auth_username: 'new-user', auth_password: 'new-password' },
+          { id: feedId },
+        ),
+      );
+      expect(patchRes.status).toBe(200);
+
+      // Active fetch log was canceled
+      const activeLogs = db
+        .prepare(
+          "SELECT status FROM feed_fetch_logs WHERE feed_id = ? AND status = 'fetching'",
+        )
+        .all(feedId);
+      expect(activeLogs).toHaveLength(0);
+
+      // Follow-up job is queued with supersedeProcessing: true (not dropped behind forced processing job)
+      const queued = db
+        .prepare(
+          "SELECT id, payload FROM jobs WHERE type = 'feed_fetch' AND status = 'queued' AND json_extract(payload, '$.feedId') = ?",
+        )
+        .all(feedId) as Array<{ id: string; payload: string }>;
+      expect(queued).toHaveLength(1);
+      followUpJobId = queued[0].id;
+      expect(JSON.parse(queued[0].payload)).toMatchObject({
+        feedId,
+        force: true,
+        supersedeProcessing: true,
+      });
+    } finally {
+      releaseStale401();
+    }
+
+    await initialRun;
+
+    // Stale 401 must not overwrite the reset error/health state
+    expect(
+      db
+        .prepare(
+          'SELECT error_count, last_error, last_http_status, last_fetch_status FROM feeds WHERE id = ?',
+        )
+        .get(feedId),
+    ).toEqual({
+      error_count: 0,
+      last_error: null,
+      last_http_status: null,
+      last_fetch_status: 'never',
+    });
+    expect(getJob(activeForced.id)?.status).toBe('completed');
+
+    // Follow-up job runs immediately and succeeds
+    await runDueJobs({ now: Date.now(), maxJobs: 1 });
+    expect(getJob(followUpJobId)?.status).toBe('completed');
+    expect(
+      db
+        .prepare(
+          'SELECT error_count, last_error, last_fetch_status FROM feeds WHERE id = ?',
+        )
+        .get(feedId),
+    ).toEqual({
+      error_count: 0,
+      last_error: '',
+      last_fetch_status: 'success',
+    });
+  });
+
+  it('clears failed 429 retryAt floors on auth and unreadable-credential recovery edits while preserving them on standalone resumedSuspended edits', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { PATCH } = await import('./[id]/+server');
+    const { runDueJobs } = await import('#lib/server/feed/job-queue.ts');
+    const db = getDb();
+    const now = Date.now();
+    const retryDeadline = now + 300_000;
+
+    // 1. Auth/credential edit clears unexpired failed 429 retryAt floor
+    const authFeedId = 'feed-auth-clear-429';
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, enabled, poll_suspended_reason, created_at, updated_at
+      ) VALUES (?, ?, ?, 1, 'error_limit', ?, ?)`,
+    ).run(authFeedId, 'https://auth-429.example/rss', 'Auth 429', now, now);
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, completed_at, created_at)
+       VALUES ('auth-failed-429', 'feed_fetch', 'failed', ?, ?, 'HTTP 429', 1, 4, ?, ?)`,
+    ).run(
+      JSON.stringify({ feedId: authFeedId }),
+      JSON.stringify({ retryAt: retryDeadline }),
+      now,
+      now,
+    );
+    fetcherMocks.fetchFeed
+      .mockResolvedValueOnce({
+        success: true,
+        httpStatus: 200,
+        subscriptionUrl: 'https://auth-429.example/rss',
+        title: 'Auth 429',
+        items: [],
+      })
+      .mockResolvedValueOnce({
+        success: true,
+        httpStatus: 200,
+        subscriptionUrl: 'https://auth-429.example/rss',
+        title: 'Auth 429',
+        items: [],
+      });
+
+    const authPatchRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        { auth_username: 'fresh-user' },
+        { id: authFeedId },
+      ),
+    );
+    expect(authPatchRes.status).toBe(200);
+
+    const authFailedRow = db
+      .prepare('SELECT result FROM jobs WHERE id = ?')
+      .get('auth-failed-429') as { result: string };
+    expect(JSON.parse(authFailedRow.result)).toMatchObject({
+      reason: 'superseded',
+    });
+
+    const authQueuedJob = db
+      .prepare(
+        "SELECT id, scheduled_at, payload FROM jobs WHERE type = 'feed_fetch' AND status = 'queued' AND json_extract(payload, '$.feedId') = ?",
+      )
+      .get(authFeedId) as {
+      id: string;
+      scheduled_at: number | null;
+      payload: string;
+    };
+    expect(authQueuedJob.scheduled_at).not.toBeNull();
+    expect(authQueuedJob.scheduled_at!).toBeLessThan(retryDeadline);
+    expect(JSON.parse(authQueuedJob.payload)).toMatchObject({
+      feedId: authFeedId,
+      force: true,
+      supersedeProcessing: true,
+    });
+    await runDueJobs({ now: Date.now(), maxJobs: 1 });
+    expect(
+      (
+        db
+          .prepare('SELECT status FROM jobs WHERE id = ?')
+          .get(authQueuedJob.id) as { status: string }
+      ).status,
+    ).toBe('completed');
+
+    // 2. Unreadable-credential recovery edit clears unexpired failed 429 retryAt floor
+    const unreadableFeedId = 'feed-unreadable-clear-429';
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, enabled, poll_suspended_reason, auth_password, created_at, updated_at
+      ) VALUES (?, ?, ?, 1, 'credentials_unreadable', 'v1:bad:ciphertext', ?, ?)`,
+    ).run(
+      unreadableFeedId,
+      'https://unreadable-429.example/rss',
+      'Unreadable 429',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, completed_at, created_at)
+       VALUES ('unreadable-failed-429', 'feed_fetch', 'failed', ?, ?, 'HTTP 429', 1, 4, ?, ?)`,
+    ).run(
+      JSON.stringify({ feedId: unreadableFeedId }),
+      JSON.stringify({ retryAt: retryDeadline }),
+      now,
+      now,
+    );
+    fetcherMocks.fetchFeed
+      .mockResolvedValueOnce({
+        success: true,
+        httpStatus: 200,
+        subscriptionUrl: 'https://unreadable-429.example/rss',
+        title: 'Unreadable 429',
+        items: [],
+      })
+      .mockResolvedValueOnce({
+        success: true,
+        httpStatus: 200,
+        subscriptionUrl: 'https://unreadable-429.example/rss',
+        title: 'Unreadable 429',
+        items: [],
+      });
+
+    const unreadablePatchRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        { clear_auth_password: true },
+        { id: unreadableFeedId },
+      ),
+    );
+    expect(unreadablePatchRes.status).toBe(200);
+
+    const unreadableFailedRow = db
+      .prepare('SELECT result FROM jobs WHERE id = ?')
+      .get('unreadable-failed-429') as { result: string };
+    expect(JSON.parse(unreadableFailedRow.result)).toMatchObject({
+      reason: 'superseded',
+    });
+
+    const unreadableQueuedJob = db
+      .prepare(
+        "SELECT id, scheduled_at, payload FROM jobs WHERE type = 'feed_fetch' AND status = 'queued' AND json_extract(payload, '$.feedId') = ?",
+      )
+      .get(unreadableFeedId) as {
+      id: string;
+      scheduled_at: number | null;
+      payload: string;
+    };
+    expect(unreadableQueuedJob.scheduled_at).not.toBeNull();
+    expect(unreadableQueuedJob.scheduled_at!).toBeLessThan(retryDeadline);
+    expect(JSON.parse(unreadableQueuedJob.payload)).toMatchObject({
+      feedId: unreadableFeedId,
+      force: true,
+      supersedeProcessing: true,
+    });
+    await runDueJobs({ now: Date.now(), maxJobs: 1 });
+    expect(
+      (
+        db
+          .prepare('SELECT status FROM jobs WHERE id = ?')
+          .get(unreadableQueuedJob.id) as { status: string }
+      ).status,
+    ).toBe('completed');
+
+    // 3. Standalone resumedSuspended edit without config changes preserves failed 429 retryAt floor
+    const resumeFeedId = 'feed-resume-keep-429';
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, enabled, poll_suspended_reason, created_at, updated_at
+      ) VALUES (?, ?, ?, 1, 'error_limit', ?, ?)`,
+    ).run(
+      resumeFeedId,
+      'https://resume-429.example/rss',
+      'Resume 429',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, completed_at, created_at)
+       VALUES ('resume-failed-429', 'feed_fetch', 'failed', ?, ?, 'HTTP 429', 1, 4, ?, ?)`,
+    ).run(
+      JSON.stringify({ feedId: resumeFeedId }),
+      JSON.stringify({ retryAt: retryDeadline }),
+      now,
+      now,
+    );
+    fetcherMocks.fetchFeed.mockResolvedValueOnce({
+      success: true,
+      httpStatus: 200,
+      subscriptionUrl: 'https://resume-429.example/rss',
+      title: 'Resume 429',
+      items: [],
+    });
+
+    const resumePatchRes = await PATCH(
+      requestEvent('PATCH', { enabled: true }, { id: resumeFeedId }),
+    );
+    expect(resumePatchRes.status).toBe(200);
+
+    const resumeFailedRow = db
+      .prepare('SELECT result FROM jobs WHERE id = ?')
+      .get('resume-failed-429') as { result: string };
+    expect(JSON.parse(resumeFailedRow.result)).toEqual({
+      retryAt: retryDeadline,
+    });
+
+    const resumeQueuedJob = db
+      .prepare(
+        "SELECT id, scheduled_at, payload FROM jobs WHERE type = 'feed_fetch' AND status = 'queued' AND json_extract(payload, '$.feedId') = ?",
+      )
+      .get(resumeFeedId) as {
+      id: string;
+      scheduled_at: number | null;
+      payload: string;
+    };
+    expect(resumeQueuedJob.scheduled_at).toBeGreaterThanOrEqual(retryDeadline);
+    expect(JSON.parse(resumeQueuedJob.payload)).not.toHaveProperty(
+      'supersedeProcessing',
+    );
   });
 
   it('executes bounded O(1) SQLite queries on PATCH /api/feeds/[id] selector and reload_articles edits without per-article N+1 loops', async () => {

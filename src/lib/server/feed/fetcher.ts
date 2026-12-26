@@ -42,6 +42,10 @@ import {
   type ArticleBodyOrigin,
 } from './body-origin.ts';
 import { extractHtmlIconUrl } from './favicon.ts';
+import {
+  parseMicroformatsFeed,
+  type ParsedMicroformatsFeed,
+} from './microformats.ts';
 import { normalizeBcp47Tag } from '#lib/utils/language.ts';
 import {
   classifyEnclosureKind,
@@ -56,7 +60,7 @@ export type { ArticleBodyOrigin } from './body-origin.ts';
 
 type FeedParser = Parser<Record<string, unknown>, Record<string, unknown>>;
 
-export type FeedFormat = 'rss' | 'atom' | 'json';
+export type FeedFormat = 'rss' | 'atom' | 'json' | 'hfeed';
 
 export interface DiscoveredFeedLinkResult {
   url: string;
@@ -2475,7 +2479,53 @@ function inferFeedFormatFromMimeType(mimeType: string): FeedFormat {
   if (mimeType === 'application/feed+json' || mimeType === 'application/json') {
     return 'json';
   }
+  if (mimeType === 'text/mf2+html') {
+    return 'hfeed';
+  }
   return 'rss';
+}
+
+function isHtmlFeedResponse(contentType: string, body: string): boolean {
+  return (
+    /^(?:text\/html|application\/xhtml\+xml|text\/mf2\+html)(?:;|$)/i.test(
+      contentType,
+    ) || /^\s*(?:<!doctype html|<html[\s>])/i.test(body)
+  );
+}
+
+function escapePlainTextForHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function toMicroformatsFeedResult(
+  hfeed: ParsedMicroformatsFeed,
+  baseUrl: string,
+  fallbackIconUrl?: string,
+) {
+  return {
+    title: hfeed.title,
+    description: hfeed.description,
+    link: hfeed.link || baseUrl,
+    language: hfeed.language,
+    image: { url: hfeed.imageUrl || fallbackIconUrl },
+    items: hfeed.items.map((item) => ({
+      guid: item.guid,
+      link: item.url,
+      title: item.title,
+      author: item.author,
+      summary: item.summary ? escapePlainTextForHtml(item.summary) : undefined,
+      content: item.content,
+      baseUrl,
+      summaryBase: baseUrl,
+      contentBase: baseUrl,
+      mediaContent: item.imageUrl ? { url: item.imageUrl } : undefined,
+      categories: item.categories,
+      isoDate: item.published || item.updated,
+    })),
+  };
 }
 
 async function mapWithConcurrency<T, R>(
@@ -2583,7 +2633,9 @@ export async function fetchFeed(
             'application/rdf+xml',
             'application/octet-stream',
             'text/plain',
-            ...(options.discover ? ['text/html', 'application/xhtml+xml'] : []),
+            'text/html',
+            'application/xhtml+xml',
+            'text/mf2+html',
           ],
         },
       );
@@ -2856,18 +2908,28 @@ export async function fetchFeed(
       };
     };
 
+    const responseContentType = response.headers.get('content-type') || '';
     const xml = await readResponseText(
       response,
       MAX_FEED_RESPONSE_BYTES,
-      (bytes) => decodeFeed(bytes, response.headers.get('content-type') || ''),
+      (bytes) => decodeFeed(bytes, responseContentType),
     );
-    if (
-      options.discover &&
-      (/^(?:text\/html|application\/xhtml\+xml)(?:;|$)/i.test(
-        response.headers.get('content-type') || '',
-      ) ||
-        /^\s*(?:<!doctype html|<html[\s>])/i.test(xml))
-    ) {
+    let format: FeedFormat = 'rss';
+    let result: {
+      title?: unknown;
+      description?: unknown;
+      link?: unknown;
+      selfUrl?: unknown;
+      language?: unknown;
+      dcLanguage?: unknown;
+      'dc:language'?: unknown;
+      'source:blogroll'?: unknown;
+      image?: { url?: unknown };
+      items?: Array<Record<string, unknown>>;
+    };
+    let discoveredFallbackBlogrollUrl: string | undefined;
+
+    if (options.discover && isHtmlFeedResponse(responseContentType, xml)) {
       const document = new DOMParser().parseFromString(
         xml,
         'text/html',
@@ -2879,7 +2941,9 @@ export async function fetchFeed(
           finalUrl,
         ) || finalUrl;
       const seenNormalizedUrls = new Set<string>();
+      const seenMf2NormalizedUrls = new Set<string>();
       const candidates: DiscoveryCandidate[] = [];
+      const mf2LinkCandidates: DiscoveryCandidate[] = [];
       let sawAdvertisedLink = false;
       let discoveredPageBlogrollUrl: string | undefined;
 
@@ -2905,6 +2969,30 @@ export async function fetchFeed(
               );
             }
           }
+          continue;
+        }
+        if (
+          type === 'text/mf2+html' &&
+          (rel.includes('alternate') || rel.includes('feed'))
+        ) {
+          if (mf2LinkCandidates.length >= MAX_DISCOVERY_CANDIDATES) continue;
+          const rawHref = attrs.href?.trim() || '';
+          if (!rawHref) continue;
+          const candidate = safeHttpUrl(rawHref, base);
+          if (!candidate) continue;
+          const normalizedCandidate = normalizeFeedSourceUrl(candidate);
+          try {
+            validatePublicUrl(candidate);
+          } catch {
+            continue;
+          }
+          if (seenMf2NormalizedUrls.has(normalizedCandidate)) continue;
+          seenMf2NormalizedUrls.add(normalizedCandidate);
+          mf2LinkCandidates.push({
+            url: candidate,
+            linkTitle: attrs.title?.trim() || undefined,
+            mimeType: type,
+          });
           continue;
         }
         if (candidates.length >= MAX_DISCOVERY_CANDIDATES) continue;
@@ -2995,63 +3083,127 @@ export async function fetchFeed(
         }
       }
 
-      return await probeDiscoveryCandidates({
+      const discoveryResult = await probeDiscoveryCandidates({
         candidates,
         sawAdvertisedLink,
         discoveredPageIconUrl,
         discoveredPageBlogrollUrl,
       });
-    }
-    let format: FeedFormat = 'rss';
-    let result: {
-      title?: unknown;
-      description?: unknown;
-      link?: unknown;
-      selfUrl?: unknown;
-      language?: unknown;
-      dcLanguage?: unknown;
-      'dc:language'?: unknown;
-      'source:blogroll'?: unknown;
-      image?: { url?: unknown };
-      items?: Array<Record<string, unknown>>;
-    };
-    try {
-      if (xml.trimStart().startsWith('{')) {
-        result = parseJsonFeed(xml);
-        format = 'json';
-      } else {
-        const atomRoot = readAtomRootTag(xml);
-        const atomResult = atomRoot ? parseAtom(xml, finalUrl, atomRoot) : null;
-        if (atomResult) {
-          result = atomResult;
-          format = 'atom';
+      if (discoveryResult.success) {
+        return discoveryResult;
+      }
+
+      if (mf2LinkCandidates.length > 0) {
+        const mf2DiscoveryResult = await probeDiscoveryCandidates({
+          candidates: mf2LinkCandidates,
+          sawAdvertisedLink: true,
+          discoveredPageIconUrl,
+          discoveredPageBlogrollUrl,
+        });
+        if (mf2DiscoveryResult.success) {
+          return mf2DiscoveryResult;
+        }
+      }
+
+      const hfeed = parseMicroformatsFeed(document, base);
+      if (!hfeed) {
+        return discoveryResult;
+      }
+      result = toMicroformatsFeedResult(hfeed, base, discoveredPageIconUrl);
+      format = 'hfeed';
+      discoveredFallbackBlogrollUrl = discoveredPageBlogrollUrl;
+    } else {
+      try {
+        if (xml.trimStart().startsWith('{')) {
+          result = parseJsonFeed(xml);
+          format = 'json';
         } else {
-          const rssParsed = await parseRssXml(xml);
-          result = {
-            ...rssParsed,
-            selfUrl: extractRssChannelSelfUrl(xml, finalUrl),
-          };
-          format = 'rss';
+          const atomRoot = readAtomRootTag(xml);
+          const atomResult = atomRoot
+            ? parseAtom(xml, finalUrl, atomRoot)
+            : null;
+          if (atomResult) {
+            result = atomResult;
+            format = 'atom';
+          } else {
+            let hfeedDirectResult:
+              ReturnType<typeof toMicroformatsFeedResult> | undefined;
+            if (
+              isHtmlFeedResponse(responseContentType, xml) &&
+              !/^\s*(?:<\?xml\b|<rss\b|<rdf:RDF\b)/i.test(xml)
+            ) {
+              const document = new DOMParser().parseFromString(
+                xml,
+                'text/html',
+              ) as unknown as Document;
+              const base =
+                safeHttpUrl(
+                  document
+                    .querySelector('head base[href]')
+                    ?.getAttribute('href'),
+                  finalUrl,
+                ) || finalUrl;
+              const hfeed = parseMicroformatsFeed(document, base);
+              if (hfeed) {
+                const discoveredPageIconUrl = extractHtmlIconUrl(
+                  document,
+                  finalUrl,
+                );
+                hfeedDirectResult = toMicroformatsFeedResult(
+                  hfeed,
+                  base,
+                  discoveredPageIconUrl,
+                );
+              }
+            }
+            if (hfeedDirectResult) {
+              result = hfeedDirectResult;
+              format = 'hfeed';
+            } else {
+              if (
+                /^(?:text\/html|application\/xhtml\+xml|text\/mf2\+html)(?:;|$)/i.test(
+                  responseContentType,
+                ) &&
+                !/^\s*(?:<\?xml\b|<rss\b|<rdf:RDF\b)/i.test(xml)
+              ) {
+                throw new SafeFetchError(
+                  `Unsupported content type: ${responseContentType.split(';')[0].trim()}`,
+                  'unsupported_content_type',
+                  {
+                    finalUrl,
+                    permanentRedirect,
+                    permanentRedirectUrl,
+                  },
+                );
+              }
+              const rssParsed = await parseRssXml(xml);
+              result = {
+                ...rssParsed,
+                selfUrl: extractRssChannelSelfUrl(xml, finalUrl),
+              };
+              format = 'rss';
+            }
+          }
         }
-      }
-    } catch (parseError) {
-      if (options.discover) {
-        const headerDiscovery = parseLinkHeaderDiscoveryCandidates(
-          response.headers.get('link'),
-          finalUrl,
-        );
-        if (
-          headerDiscovery.candidates.length > 0 ||
-          headerDiscovery.sawAdvertisedLink
-        ) {
-          return await probeDiscoveryCandidates({
-            candidates: headerDiscovery.candidates,
-            sawAdvertisedLink: headerDiscovery.sawAdvertisedLink,
-            discoveredPageBlogrollUrl: headerDiscovery.blogrollUrl,
-          });
+      } catch (parseError) {
+        if (options.discover) {
+          const headerDiscovery = parseLinkHeaderDiscoveryCandidates(
+            response.headers.get('link'),
+            finalUrl,
+          );
+          if (
+            headerDiscovery.candidates.length > 0 ||
+            headerDiscovery.sawAdvertisedLink
+          ) {
+            return await probeDiscoveryCandidates({
+              candidates: headerDiscovery.candidates,
+              sawAdvertisedLink: headerDiscovery.sawAdvertisedLink,
+              discoveredPageBlogrollUrl: headerDiscovery.blogrollUrl,
+            });
+          }
         }
+        throw parseError;
       }
-      throw parseError;
     }
 
     const newEtag = response.headers.get('etag') || undefined;
@@ -3278,7 +3430,8 @@ export async function fetchFeed(
       extractBlogrollCandidatesFromLinkHeader(
         response.headers.get('link'),
         finalUrl,
-      ).candidates[0];
+      ).candidates[0] ??
+      discoveredFallbackBlogrollUrl;
 
     let effectiveSubscriptionUrl = subscriptionUrl;
     if (options.discover || options.adoptSelfLink) {

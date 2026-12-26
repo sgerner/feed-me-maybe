@@ -2,6 +2,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
   ARTICLE_SNOOZE_PRESETS,
   formatArticleSnoozedUntil,
+  getArticleSnoozePresetLabel,
   isArticleSnoozed,
   isValidArticleSnoozeTimestamp,
 } from '#lib/article-snooze.ts';
@@ -49,11 +50,27 @@ describe('per-article preset snooze (articles.snoozed_until)', () => {
       expect(formatArticleSnoozedUntil(target, now).length).toBeGreaterThan(0);
     }
 
-    // Late-night "Later today" still resolves strictly in the future
-    const lateNight = new Date(2026, 3, 15, 23, 30, 0, 0).getTime();
-    const laterTodayLate =
-      ARTICLE_SNOOZE_PRESETS[0].resolveTimestamp(lateNight);
+    // The rolling choices keep truthful labels across local date boundaries.
+    const lateNight = new Date(2026, 3, 15, 22, 30, 0, 0).getTime();
+    const laterToday = ARTICLE_SNOOZE_PRESETS[0];
+    const laterTodayLate = laterToday.resolveTimestamp(lateNight);
+    const laterTodayTarget = new Date(laterTodayLate);
     expect(laterTodayLate).toBeGreaterThan(lateNight);
+    expect(laterTodayTarget.getDate()).toBe(16);
+    expect(laterTodayTarget.getHours()).toBe(1);
+    expect(laterTodayTarget.getMinutes()).toBe(30);
+    expect(getArticleSnoozePresetLabel(laterToday, lateNight)).toBe(
+      'In 3 hours',
+    );
+
+    const sunday = new Date(2026, 3, 19, 10, 0, 0, 0).getTime();
+    const thisWeekend = ARTICLE_SNOOZE_PRESETS[2];
+    const weekendTarget = new Date(thisWeekend.resolveTimestamp(sunday));
+    expect(weekendTarget.getDay()).toBe(6);
+    expect(weekendTarget.getDate()).toBe(25);
+    expect(getArticleSnoozePresetLabel(thisWeekend, sunday)).toBe(
+      'Next Saturday',
+    );
 
     expect(isArticleSnoozed(null, now)).toBe(false);
     expect(isArticleSnoozed(undefined, now)).toBe(false);
@@ -277,6 +294,12 @@ describe('per-article preset snooze (articles.snoozed_until)', () => {
       expiredId,
     );
 
+    // Explicit searches keep snoozed articles accessible with their action state.
+    const { searchArticles } = await import('#lib/server/search.ts');
+    expect(searchArticles({ query: 'is:saved' }).articles).toContainEqual(
+      expect.objectContaining({ id: snoozedSoonId, snoozedUntil: soonTs }),
+    );
+
     // 1. Global stream (/) excludes active snoozes and includes expired snoozes
     const globalPage = queryGlobalArticlePage<{ id: string }>(db, {
       snapshotAt: now,
@@ -361,6 +384,7 @@ describe('v249 -> v251 article_snoozed_until upgrade and startup replay', () => 
       // Reconstruct a v249 database without articles.snoozed_until before inserting data.
       legacyDb.exec(`
         ALTER TABLE articles DROP COLUMN snoozed_until;
+        DROP TABLE opml_subscriptions;
         DELETE FROM schema_migrations WHERE version > 249;
       `);
 
@@ -435,6 +459,7 @@ describe('v249 -> v251 article_snoozed_until upgrade and startup replay', () => 
           .all(),
       ).toEqual([
         { version: 249, name: 'server_query_covering_indexes' },
+        { version: 250, name: 'opml_subscriptions' },
         { version: 251, name: 'article_snoozed_until' },
       ]);
       expect(readCoveringIndexState(firstConn)).toEqual([
@@ -504,6 +529,7 @@ describe('v249 -> v251 article_snoozed_until upgrade and startup replay', () => 
           .all(),
       ).toEqual([
         { version: 249, name: 'server_query_covering_indexes' },
+        { version: 250, name: 'opml_subscriptions' },
         { version: 251, name: 'article_snoozed_until' },
       ]);
       expect(readCoveringIndexState(secondConn)).toEqual([

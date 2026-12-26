@@ -56,7 +56,7 @@ const SQLITE_IN_CHUNK_SIZE = 400;
 const JOB_INSERT_CHUNK_SIZE = 100;
 const REFRESH_UPSERT_CHUNK_SIZE = 150;
 export const MAX_RESUME_RECONCILE_ARTICLES = 500;
-export const MAX_RESUME_AI_JOBS = DEFAULT_AI_BACKFILL_BATCH_SIZE;
+export { DEFAULT_AI_BACKFILL_BATCH_SIZE as MAX_RESUME_AI_JOBS };
 
 export type ResumeFeedsOptions = {
   now?: number;
@@ -591,7 +591,7 @@ export function reconcileResumedFeeds(
         if (row.ai_analysis_status === 'skipped') {
           skippedAiArticleIds.push(row.id);
         }
-        if (aiJobsQueued < MAX_RESUME_AI_JOBS) {
+        if (aiJobsQueued < DEFAULT_AI_BACKFILL_BATCH_SIZE) {
           queuedJobsToInsert.push({
             id: crypto.randomUUID(),
             type: AI_PROCESS_JOB_TYPE,

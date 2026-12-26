@@ -5408,4 +5408,264 @@ describe('Feed Fetcher', () => {
       ),
     ).toBe(false);
   });
+
+  it('prefers RSS/Atom/JSON over h-feed during HTML discovery when both are present', async () => {
+    const htmlWithBoth = `<!doctype html>
+      <html>
+        <head>
+          <title>Dual Format Blog</title>
+          <link rel="alternate" type="application/rss+xml" href="/rss.xml" />
+        </head>
+        <body>
+          <section class="h-feed">
+            <h1 class="p-name">Dual Format h-feed</h1>
+            <article class="h-entry">
+              <h2 class="p-name"><a class="u-url" href="/mf2-post">MF2 Post</a></h2>
+            </article>
+          </section>
+        </body>
+      </html>`;
+    const rssXml = `<rss version="2.0"><channel><title>Dual Format RSS</title><item><title>RSS Post</title><link>https://dual.example/rss-post</link></item></channel></rss>`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL) => {
+        const target = String(input);
+        if (target === 'https://dual.example/') {
+          return new Response(htmlWithBoth, {
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          });
+        }
+        if (target === 'https://dual.example/rss.xml') {
+          return new Response(rssXml, {
+            headers: { 'content-type': 'application/rss+xml' },
+          });
+        }
+        return new Response('Not found', { status: 404 });
+      }),
+    );
+
+    const { fetchFeed } = await import('./fetcher');
+    const result = await fetchFeed('https://dual.example/', { discover: true });
+    expect(result.success).toBe(true);
+    expect(result.format).toBe('rss');
+    expect(result.subscriptionUrl).toBe('https://dual.example/rss.xml');
+    expect(result.items[0]?.title).toBe('RSS Post');
+  });
+
+  it('falls back to explicit and implied h-feed during discovery when no RSS, Atom, or JSON Feed exists', async () => {
+    const explicitHtml = `<!doctype html>
+      <html lang="en">
+        <head>
+          <title>Page Title</title>
+          <link rel="icon" href="/favicon.png" />
+        </head>
+        <body>
+          <div class="h-feed">
+            <h1 class="p-name">Indie Blog</h1>
+            <p class="p-summary">Published with microformats2</p>
+            <article class="h-entry">
+              <h2 class="p-name"><a class="u-url" href="/posts/hello">Hello IndieWeb</a></h2>
+              <time class="dt-published" datetime="2026-04-01T09:00:00Z">Apr 1, 2026</time>
+              <div class="p-author h-card"><span class="p-name">Jane Doe</span></div>
+              <div class="e-content"><p>Welcome to <a href="/about">my blog</a>.</p></div>
+              <span class="p-category">indieweb</span>
+            </article>
+          </div>
+        </body>
+      </html>`;
+    const impliedHtml = `<!doctype html>
+      <html>
+        <head><title>Minimal Journal</title></head>
+        <body>
+          <article class="h-entry">
+            <h2 class="p-name"><a class="u-url" href="/notes/1">First Note</a></h2>
+            <p class="p-summary">Short summary &amp; teaser</p>
+          </article>
+        </body>
+      </html>`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL) => {
+        const target = String(input);
+        if (target === 'https://indie.example/') {
+          return new Response(explicitHtml, {
+            headers: {
+              'content-type': 'text/html; charset=utf-8',
+              etag: '"hfeed-etag-1"',
+            },
+          });
+        }
+        if (target === 'https://minimal.example/') {
+          return new Response(impliedHtml, {
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          });
+        }
+        return new Response('Not found', { status: 404 });
+      }),
+    );
+
+    const { fetchFeed } = await import('./fetcher');
+
+    const explicitResult = await fetchFeed('https://indie.example/', {
+      discover: true,
+    });
+    expect(explicitResult.success).toBe(true);
+    expect(explicitResult.format).toBe('hfeed');
+    expect(explicitResult.subscriptionUrl).toBe('https://indie.example/');
+    expect(explicitResult.title).toBe('Indie Blog');
+    expect(explicitResult.description).toBe('Published with microformats2');
+    expect(explicitResult.imageUrl).toBe('https://indie.example/favicon.png');
+    expect(explicitResult.etag).toBe('"hfeed-etag-1"');
+    expect(explicitResult.items).toHaveLength(1);
+    expect(explicitResult.items[0]).toMatchObject({
+      url: 'https://indie.example/posts/hello',
+      title: 'Hello IndieWeb',
+      author: 'Jane Doe',
+      categories: ['indieweb'],
+    });
+    expect(explicitResult.items[0]?.publishedAt?.toISOString()).toBe(
+      '2026-04-01T09:00:00.000Z',
+    );
+    expect(explicitResult.items[0]?.content).toContain(
+      'href="https://indie.example/about"',
+    );
+
+    const impliedResult = await fetchFeed('https://minimal.example/', {
+      discover: true,
+    });
+    expect(impliedResult.success).toBe(true);
+    expect(impliedResult.format).toBe('hfeed');
+    expect(impliedResult.subscriptionUrl).toBe('https://minimal.example/');
+    expect(impliedResult.title).toBe('Minimal Journal');
+    expect(impliedResult.items).toHaveLength(1);
+    expect(impliedResult.items[0]?.url).toBe('https://minimal.example/notes/1');
+  });
+
+  it('discovers a text/mf2+html alternate link when no RSS, Atom, or JSON Feed exists', async () => {
+    const homeHtml = `<!doctype html>
+      <html>
+        <head>
+          <title>Home</title>
+          <link rel="alternate" type="text/mf2+html" href="/stream" title="Stream" />
+        </head>
+        <body><p>Welcome</p></body>
+      </html>`;
+    const streamHtml = `<!doctype html>
+      <html>
+        <head><title>Stream</title></head>
+        <body>
+          <div class="h-feed">
+            <h1 class="p-name">Microformats Stream</h1>
+            <article class="h-entry">
+              <h2 class="p-name"><a class="u-url" href="/stream/1">Stream Item</a></h2>
+            </article>
+          </div>
+        </body>
+      </html>`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL) => {
+        const target = String(input);
+        if (target === 'https://mf2link.example/') {
+          return new Response(homeHtml, {
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          });
+        }
+        if (target === 'https://mf2link.example/stream') {
+          return new Response(streamHtml, {
+            headers: { 'content-type': 'text/mf2+html; charset=utf-8' },
+          });
+        }
+        return new Response('Not found', { status: 404 });
+      }),
+    );
+
+    const { fetchFeed } = await import('./fetcher');
+    const result = await fetchFeed('https://mf2link.example/', {
+      discover: true,
+    });
+    expect(result.success).toBe(true);
+    expect(result.format).toBe('hfeed');
+    expect(result.subscriptionUrl).toBe('https://mf2link.example/stream');
+    expect(result.items).toHaveLength(1);
+    expect(result.items[0]?.title).toBe('Stream Item');
+  });
+
+  it('parses a subscribed h-feed HTML URL directly when discover is false', async () => {
+    const hfeedHtml = `<!doctype html>
+      <html>
+        <head><title>Polled Indie Blog</title></head>
+        <body>
+          <div class="h-feed">
+            <h1 class="p-name">Polled Indie Blog</h1>
+            <article class="h-entry">
+              <h2 class="p-name"><a class="u-url" href="/posts/new">New Post</a></h2>
+              <time class="dt-published" datetime="2026-04-20T15:00:00Z">Apr 20</time>
+              <div class="p-author h-card"><span class="p-name">Sam</span></div>
+              <div class="e-content"><p>Fresh content</p></div>
+              <img class="u-photo" src="/img/new.jpg" alt="New" />
+              <span class="p-category">updates</span>
+            </article>
+          </div>
+        </body>
+      </html>`;
+
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(hfeedHtml, {
+        headers: {
+          'content-type': 'text/html; charset=utf-8',
+          'last-modified': 'Mon, 20 Apr 2026 15:00:00 GMT',
+        },
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { fetchFeed } = await import('./fetcher');
+    const result = await fetchFeed('https://polled.example/blog', {
+      discover: false,
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(result.success).toBe(true);
+    expect(result.format).toBe('hfeed');
+    expect(result.subscriptionUrl).toBe('https://polled.example/blog');
+    expect(result.title).toBe('Polled Indie Blog');
+    expect(result.lastModified).toBe('Mon, 20 Apr 2026 15:00:00 GMT');
+    expect(result.items).toHaveLength(1);
+    expect(result.items[0]).toMatchObject({
+      url: 'https://polled.example/posts/new',
+      title: 'New Post',
+      author: 'Sam',
+      imageUrl: 'https://polled.example/img/new.jpg',
+      categories: ['updates'],
+    });
+    expect(result.items[0]?.publishedAt?.toISOString()).toBe(
+      '2026-04-20T15:00:00.000Z',
+    );
+  });
+
+  it('still returns the existing discovery error for plain HTML pages without h-feed or h-entry', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL) => {
+        if (String(input) === 'https://plain-site.example/') {
+          return new Response(
+            '<!doctype html><html><head><title>Plain</title></head><body><h1>Hello</h1></body></html>',
+            { headers: { 'content-type': 'text/html; charset=utf-8' } },
+          );
+        }
+        return new Response('Not found', { status: 404 });
+      }),
+    );
+
+    const { fetchFeed } = await import('./fetcher');
+    const result = await fetchFeed('https://plain-site.example/', {
+      discover: true,
+    });
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('No feed was advertised by this website');
+  });
 });

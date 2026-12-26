@@ -786,3 +786,27 @@ export const articleRevisions = sqliteTable(
     ),
   ],
 );
+
+// ── OPML Subscriptions ──
+export const opmlSubscriptions = sqliteTable(
+  'opml_subscriptions',
+  {
+    id: text('id').primaryKey(),
+    url: text('url').notNull().unique(),
+    title: text('title').default(''),
+    category: text('category').default(''),
+    lastSyncedAt: integer('last_synced_at', { mode: 'timestamp' }),
+    etag: text('etag'),
+    lastModified: text('last_modified'),
+    lastError: text('last_error').default(''),
+    enabled: integer('enabled', { mode: 'boolean' }).notNull().default(true),
+    createdAt: integer('created_at', { mode: 'timestamp' }).notNull(),
+    updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull(),
+  },
+  (table) => [
+    index('idx_opml_subscriptions_enabled_synced').on(
+      table.enabled,
+      table.lastSyncedAt,
+    ),
+  ],
+);

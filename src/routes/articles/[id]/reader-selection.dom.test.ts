@@ -1042,85 +1042,93 @@ describe('Reader floating selection popover', () => {
     statusStrip.remove();
   });
 
-  it('closes selection popover when #reader-more-actions or .reader-footnote-popover opens', async () => {
-    const dom = await mountReader({
-      contentHtml: `<p id="p1">First paragraph with calm prose <sup><a href="#fn-1" id="fnref-1" role="doc-noteref">1</a></sup> for quoting.</p>
+  it.each(['[data-reader-more]', '[data-reader-snooze]'])(
+    'closes selection popover when %s or the footnote popover opens',
+    async (selector) => {
+      const dom = await mountReader({
+        contentHtml: `<p id="p1">First paragraph with calm prose <sup><a href="#fn-1" id="fnref-1" role="doc-noteref">1</a></sup> for quoting.</p>
         <ol><li id="fn-1"><p>Footnote details here. <a href="#fnref-1" role="doc-backlink">↩</a></p></li></ol>`,
-    });
-    const p1Text = dom.target.querySelector(
-      '#reader-article-panel p',
-    )!.firstChild!;
-
-    // 1. Opening #reader-more-actions closes selection popover
-    dom.setSelection({
-      text: 'calm prose',
-      anchorNode: p1Text,
-    });
-    await flushUi();
-    expect(dom.target.querySelector('[data-selection-popover]')).not.toBeNull();
-
-    const moreDetails = dom.target.querySelector(
-      'details.reader-bar-more',
-    ) as HTMLDetailsElement;
-    expect(moreDetails).not.toBeNull();
-    moreDetails.open = true;
-    moreDetails.dispatchEvent(new Event('toggle'));
-    await flushUi();
-    expect(dom.target.querySelector('[data-selection-popover]')).toBeNull();
-
-    // Close #reader-more-actions again
-    moreDetails.open = false;
-    moreDetails.dispatchEvent(new Event('toggle'));
-    await flushUi();
-
-    // 2. Opening .reader-footnote-popover closes selection popover
-    dom.setSelection({
-      text: 'calm prose',
-      anchorNode: p1Text,
-    });
-    await flushUi();
-    expect(dom.target.querySelector('[data-selection-popover]')).not.toBeNull();
-
-    const footnoteLink = dom.target.querySelector(
-      '#reader-article-panel a[href$="fn-1"]',
-    ) as HTMLAnchorElement;
-    const footnoteTarget = dom.target.querySelector(
-      '#user-content-fn-1',
-    ) as HTMLElement;
-    expect(footnoteLink).not.toBeNull();
-    expect(footnoteTarget).not.toBeNull();
-    footnoteLink.getBoundingClientRect = () =>
-      makeRect({
-        top: 240,
-        bottom: 260,
-        left: 300,
-        right: 314,
-        width: 14,
-        height: 20,
       });
-    footnoteTarget.getBoundingClientRect = () =>
-      makeRect({
-        top: 960,
-        bottom: 1000,
-        left: 40,
-        right: 500,
-        width: 460,
-        height: 40,
-      });
-    footnoteLink.dispatchEvent(
-      Object.assign(new Event('click', { bubbles: true, cancelable: true }), {
-        button: 0,
-        metaKey: false,
-        ctrlKey: false,
-        shiftKey: false,
-        altKey: false,
-      }),
-    );
-    await flushUi();
+      const p1Text = dom.target.querySelector(
+        '#reader-article-panel p',
+      )!.firstChild!;
 
-    expect(dom.target.querySelector('.reader-footnote-popover')).not.toBeNull();
-    expect(dom.target.querySelector('[data-selection-popover]')).toBeNull();
-  });
+      // Opening a toolbar disclosure closes the selection popover.
+      dom.setSelection({
+        text: 'calm prose',
+        anchorNode: p1Text,
+      });
+      await flushUi();
+      expect(
+        dom.target.querySelector('[data-selection-popover]'),
+      ).not.toBeNull();
+
+      const moreDetails =
+        dom.target.querySelector<HTMLDetailsElement>(selector)!;
+      expect(moreDetails).not.toBeNull();
+      moreDetails.open = true;
+      moreDetails.dispatchEvent(new Event('toggle'));
+      await flushUi();
+      expect(dom.target.querySelector('[data-selection-popover]')).toBeNull();
+
+      // Close the toolbar disclosure again.
+      moreDetails.open = false;
+      moreDetails.dispatchEvent(new Event('toggle'));
+      await flushUi();
+
+      // 2. Opening .reader-footnote-popover closes selection popover
+      dom.setSelection({
+        text: 'calm prose',
+        anchorNode: p1Text,
+      });
+      await flushUi();
+      expect(
+        dom.target.querySelector('[data-selection-popover]'),
+      ).not.toBeNull();
+
+      const footnoteLink = dom.target.querySelector(
+        '#reader-article-panel a[href$="fn-1"]',
+      ) as HTMLAnchorElement;
+      const footnoteTarget = dom.target.querySelector(
+        '#user-content-fn-1',
+      ) as HTMLElement;
+      expect(footnoteLink).not.toBeNull();
+      expect(footnoteTarget).not.toBeNull();
+      footnoteLink.getBoundingClientRect = () =>
+        makeRect({
+          top: 240,
+          bottom: 260,
+          left: 300,
+          right: 314,
+          width: 14,
+          height: 20,
+        });
+      footnoteTarget.getBoundingClientRect = () =>
+        makeRect({
+          top: 960,
+          bottom: 1000,
+          left: 40,
+          right: 500,
+          width: 460,
+          height: 40,
+        });
+      footnoteLink.dispatchEvent(
+        Object.assign(new Event('click', { bubbles: true, cancelable: true }), {
+          button: 0,
+          metaKey: false,
+          ctrlKey: false,
+          shiftKey: false,
+          altKey: false,
+        }),
+      );
+      await flushUi();
+
+      expect(
+        dom.target.querySelector('.reader-footnote-popover'),
+      ).not.toBeNull();
+      expect(dom.target.querySelector('[data-selection-popover]')).toBeNull();
+    },
+  );
 
   it('creates a highlight from the selection popover, edits its note via PATCH, and deletes it via DELETE', async () => {
     const fetchMock = vi.fn(

@@ -532,10 +532,152 @@ describe('web_scrape feed end-to-end API and ingestion', () => {
     expect(JSON.parse(forcedJobs[0].payload)).toEqual({
       feedId,
       force: true,
+      supersedeProcessing: true,
     });
     expect(forcedJobs[0].attempts).toBe(0);
 
     expect(wakePoller).toHaveBeenCalledTimes(1);
+  });
+
+  it('cancels active fetch logs and supersedes in-flight forced fetches on web_scrape selector edits so stale 304 does not restore cleared cache headers', async () => {
+    const { enqueueFeedFetch, getJob, runDueJobs } =
+      await import('#lib/server/feed/job-queue.ts');
+    const now = Date.now();
+    const feedId = 'scrape-inflight-304-feed';
+    testDb.db
+      .prepare(
+        `INSERT INTO feeds (
+          id, url, title, icon_url, source_type, source_metadata, enabled,
+          etag, last_modified_header, created_at, updated_at
+        ) VALUES (?, ?, ?, 'https://vendor.example/favicon.ico', 'web_scrape', ?, 1, '"old-etag"', 'Wed, 21 Oct 2015 07:28:00 GMT', ?, ?)`,
+      )
+      .run(
+        feedId,
+        'https://vendor.example/releases',
+        'Vendor Releases',
+        JSON.stringify({
+          item_selector: '.entry',
+          title_selector: 'h2',
+          link_selector: 'h2 a',
+        }),
+        now,
+        now,
+      );
+
+    let releaseInFlight!: () => void;
+    const inFlightGate = new Promise<void>((resolve) => {
+      releaseInFlight = resolve;
+    });
+    let enteredResolve!: () => void;
+    const entered = new Promise<void>((resolve) => {
+      enteredResolve = resolve;
+    });
+
+    vi.mocked(fetchSafe)
+      .mockImplementationOnce(async () => {
+        enteredResolve();
+        await inFlightGate;
+        return {
+          response: new Response(null, {
+            status: 304,
+            headers: {
+              etag: '"old-etag"',
+              'last-modified': 'Wed, 21 Oct 2015 07:28:00 GMT',
+            },
+          }),
+          finalUrl: 'https://vendor.example/releases',
+          permanentRedirect: false,
+        };
+      })
+      .mockImplementation(async () => ({
+        response: new Response(REDESIGNED_HTML, {
+          status: 200,
+          headers: {
+            'content-type': 'text/html; charset=utf-8',
+            etag: '"new-etag"',
+          },
+        }),
+        finalUrl: 'https://vendor.example/releases',
+        permanentRedirect: false,
+      }));
+
+    const activeJob = enqueueFeedFetch(feedId, { force: true, now });
+    const inFlightRun = runDueJobs({ now, maxJobs: 1 });
+    await entered;
+
+    try {
+      const activeLogsBefore = testDb.db
+        .prepare(
+          "SELECT status FROM feed_fetch_logs WHERE feed_id = ? AND status = 'fetching'",
+        )
+        .all(feedId);
+      expect(activeLogsBefore).toHaveLength(1);
+
+      const patchRes = await patchFeed({
+        params: { id: feedId },
+        request: jsonRequest(`http://localhost/api/feeds/${feedId}`, 'PATCH', {
+          item_selector: 'section.release-card',
+          title_selector: 'h3',
+          link_selector: 'h3 a',
+        }),
+        locals: { sessionId: 'test-session' },
+      } as never);
+      expect(patchRes.status).toBe(200);
+
+      // Active fetch log was canceled and cache headers were cleared
+      const activeLogsAfter = testDb.db
+        .prepare(
+          "SELECT status FROM feed_fetch_logs WHERE feed_id = ? AND status = 'fetching'",
+        )
+        .all(feedId);
+      expect(activeLogsAfter).toHaveLength(0);
+
+      const queuedFollowUp = testDb.db
+        .prepare(
+          "SELECT id, payload FROM jobs WHERE type = 'feed_fetch' AND status = 'queued' AND json_extract(payload, '$.feedId') = ?",
+        )
+        .all(feedId) as Array<{ id: string; payload: string }>;
+      expect(queuedFollowUp).toHaveLength(1);
+      expect(JSON.parse(queuedFollowUp[0].payload)).toEqual({
+        feedId,
+        force: true,
+        supersedeProcessing: true,
+      });
+    } finally {
+      releaseInFlight();
+    }
+
+    await inFlightRun;
+
+    // Stale 304 must not restore cleared etag or last_modified_header
+    const feedAfterStale304 = testDb.db
+      .prepare('SELECT etag, last_modified_header FROM feeds WHERE id = ?')
+      .get(feedId) as {
+      etag: string | null;
+      last_modified_header: string | null;
+    };
+    expect(feedAfterStale304).toEqual({
+      etag: null,
+      last_modified_header: null,
+    });
+    expect(getJob(activeJob.id)?.status).toBe('completed');
+
+    // Follow-up recovery fetch runs and ingests items with new selectors
+    await runDueJobs({ now: Date.now(), maxJobs: 1 });
+    const feedAfterRecovery = testDb.db
+      .prepare(
+        'SELECT etag, last_fetch_status, last_error FROM feeds WHERE id = ?',
+      )
+      .get(feedId) as {
+      etag: string | null;
+      last_fetch_status: string;
+      last_error: string | null;
+    };
+    expect(feedAfterRecovery).toEqual({
+      etag: '"new-etag"',
+      last_fetch_status: 'success',
+      last_error: '',
+    });
   });
 
   it('preserves gone_410, redirect, credentials_unreadable, and disabled states on selector edits without scheduling fetches', async () => {

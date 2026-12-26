@@ -229,13 +229,15 @@ describe('keyboard-shortcuts utilities', () => {
       ).toBe(false);
     });
 
-    it('blocks shortcuts from or while an article action menu is open', () => {
+    it.each([
+      '[data-reader-more]',
+      '[data-reader-snooze]',
+      '[data-article-overflow]',
+    ])('blocks shortcuts while %s is open', (menu) => {
       const menuButton = {
         tagName: 'BUTTON',
         closest: (selector: string) =>
-          selector.includes('[data-reader-more]')
-            ? { tagName: 'DETAILS' }
-            : null,
+          selector.includes(menu) ? { tagName: 'DETAILS' } : null,
       };
       expect(
         canTriggerSingleKeyShortcut(
@@ -246,7 +248,7 @@ describe('keyboard-shortcuts utilities', () => {
       const docWithOpenMenu: DocumentLike = {
         activeElement: { tagName: 'BODY' },
         querySelector: (selector: string) =>
-          selector.includes('[data-article-overflow][open]')
+          selector.includes(menu + '[open]')
             ? { tagName: 'DETAILS', open: true }
             : null,
       };
