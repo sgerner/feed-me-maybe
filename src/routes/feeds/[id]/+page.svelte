@@ -198,6 +198,11 @@
         crawlPendingCount?: number;
         lastCrawlError?: string;
       } | null;
+      blogrollSubscription?: {
+        id: string;
+        url: string;
+        enabled?: boolean;
+      } | null;
       fetchLogs?: FeedFetchLogItem[];
       feedId: string;
       globalAutoMarkReadDays?: number;
@@ -756,9 +761,71 @@
     sanitizeExternalHttpUrl(feed.blogroll_url ?? pageData.feed?.blogroll_url),
   );
   let importingBlogroll = $state(false);
+  let followingBlogroll = $state(false);
+  let blogrollFollowNotice = $state('');
+  let blogrollFollowError = $state('');
+  let blogrollFollowOverride = $state<boolean | null>(null);
   let blogrollOpmlPreview = $state<OpmlImportPreviewState | null>(null);
   let blogrollOpmlPreviewBusy = $state(false);
   let viewBlogrollButtonEl = $state<HTMLButtonElement | null>(null);
+  const isBlogrollFollowed = $derived(
+    blogrollFollowOverride ?? Boolean(pageData.blogrollSubscription),
+  );
+
+  async function handleFollowBlogroll() {
+    if (!validatedBlogrollUrl || followingBlogroll) return;
+    followingBlogroll = true;
+    blogrollFollowNotice = '';
+    blogrollFollowError = '';
+    try {
+      const res = await fetchWithCsrf('/api/opml/subscriptions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: validatedBlogrollUrl, syncNow: true }),
+      });
+      const payload = (await res.json().catch(() => ({}))) as {
+        created?: boolean;
+        error?: string;
+        sync?: {
+          status?: string;
+          added?: number;
+          skippedOverflow?: number;
+          error?: string;
+        };
+      };
+      if (!res.ok) {
+        blogrollFollowError =
+          payload.error || 'Could not follow this blogroll.';
+        addToast(blogrollFollowError, 'error');
+        return;
+      }
+      blogrollFollowOverride = true;
+      const sync = payload.sync;
+      if (sync?.status === 'error') {
+        blogrollFollowError =
+          sync.error || 'Followed blogroll, but initial sync failed.';
+        addToast(blogrollFollowError, 'warning');
+      } else {
+        const added = Number(sync?.added ?? 0);
+        const overflow = Number(sync?.skippedOverflow ?? 0);
+        const base =
+          added > 0
+            ? `Following blogroll · added ${added} new ${added === 1 ? 'feed' : 'feeds'}`
+            : payload.created === false
+              ? 'Already following blogroll · up to date'
+              : 'Following blogroll · all listed feeds already subscribed';
+        blogrollFollowNotice =
+          overflow > 0 ? `${base} (${overflow} deferred to next sync)` : base;
+        addToast(blogrollFollowNotice, 'success');
+      }
+      await refreshAll();
+    } catch {
+      blogrollFollowError = 'Could not follow this blogroll.';
+      addToast(blogrollFollowError, 'error');
+    } finally {
+      followingBlogroll = false;
+    }
+  }
 
   const blogrollOpmlImport = createOpmlImportController({
     getUserScope: () => String(pageStore.data?.userId || 'admin'),
@@ -1319,6 +1386,9 @@
       candidateFallbackAuth = null;
       bannerError = '';
       pendingCredentialRedirectConfirm = false;
+      blogrollFollowOverride = null;
+      blogrollFollowNotice = '';
+      blogrollFollowError = '';
     }
     if (
       incomingFeed.poll_suspended_reason !== 'auth_redirect' &&
@@ -5284,41 +5354,112 @@
             style="border-color: var(--fmm-rule); background: var(--fmm-surface);"
           >
             <div class="min-w-0 flex-1">
-              <p class="text-sm font-medium text-[var(--fmm-ink)]">Blogroll</p>
+              <div class="flex flex-wrap items-center gap-2">
+                <p class="text-sm font-medium text-[var(--fmm-ink)]">
+                  Blogroll
+                </p>
+                {#if isBlogrollFollowed}
+                  <span
+                    class="rounded-none border border-[var(--fmm-success-border)] bg-[var(--fmm-success-bg)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--fmm-success-fg)]"
+                  >
+                    Following
+                  </span>
+                {/if}
+              </div>
               <p
                 class="mt-0.5 truncate text-xs text-[var(--fmm-ink-muted)]"
                 title={validatedBlogrollUrl}
               >
                 {validatedBlogrollUrl}
               </p>
+              {#if blogrollFollowNotice}
+                <p
+                  class="mt-1 text-xs text-[var(--fmm-success-fg)]"
+                  role="status"
+                >
+                  {blogrollFollowNotice}
+                </p>
+              {/if}
+              {#if blogrollFollowError}
+                <p class="mt-1 text-xs text-[var(--fmm-error-fg)]" role="alert">
+                  {blogrollFollowError}
+                </p>
+              {/if}
             </div>
-            <button
-              bind:this={viewBlogrollButtonEl}
-              type="button"
-              class="btn preset-tonal shrink-0"
-              aria-disabled={importingBlogroll || blogrollOpmlPreviewBusy}
-              aria-busy={importingBlogroll}
-              onclick={(event) => {
-                if (
-                  guardAriaDisabledClick(
+            <div class="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                bind:this={viewBlogrollButtonEl}
+                type="button"
+                class="btn preset-tonal shrink-0"
+                aria-disabled={importingBlogroll ||
+                  blogrollOpmlPreviewBusy ||
+                  followingBlogroll}
+                aria-busy={importingBlogroll}
+                onclick={(event) => {
+                  if (
+                    guardAriaDisabledClick(
+                      event,
+                      importingBlogroll ||
+                        blogrollOpmlPreviewBusy ||
+                        followingBlogroll,
+                    )
+                  ) {
+                    return;
+                  }
+                  void blogrollOpmlImport.previewRemoteUrl(
+                    validatedBlogrollUrl,
+                    {
+                      trigger: () => event.currentTarget,
+                    },
+                  );
+                }}
+                onkeydown={(event) =>
+                  guardAriaDisabledKeydown(
                     event,
-                    importingBlogroll || blogrollOpmlPreviewBusy,
-                  )
-                ) {
-                  return;
-                }
-                void blogrollOpmlImport.previewRemoteUrl(validatedBlogrollUrl, {
-                  trigger: () => event.currentTarget,
-                });
-              }}
-              onkeydown={(event) =>
-                guardAriaDisabledKeydown(
-                  event,
-                  importingBlogroll || blogrollOpmlPreviewBusy,
-                )}
-            >
-              {importingBlogroll ? 'Loading blogroll…' : 'View blogroll'}
-            </button>
+                    importingBlogroll ||
+                      blogrollOpmlPreviewBusy ||
+                      followingBlogroll,
+                  )}
+              >
+                {importingBlogroll ? 'Loading blogroll…' : 'View blogroll'}
+              </button>
+              <button
+                type="button"
+                class="btn {isBlogrollFollowed
+                  ? 'preset-tonal'
+                  : 'preset-filled-primary-500'} shrink-0"
+                aria-disabled={followingBlogroll ||
+                  importingBlogroll ||
+                  blogrollOpmlPreviewBusy}
+                aria-busy={followingBlogroll}
+                onclick={(event) => {
+                  if (
+                    guardAriaDisabledClick(
+                      event,
+                      followingBlogroll ||
+                        importingBlogroll ||
+                        blogrollOpmlPreviewBusy,
+                    )
+                  ) {
+                    return;
+                  }
+                  void handleFollowBlogroll();
+                }}
+                onkeydown={(event) =>
+                  guardAriaDisabledKeydown(
+                    event,
+                    followingBlogroll ||
+                      importingBlogroll ||
+                      blogrollOpmlPreviewBusy,
+                  )}
+              >
+                {followingBlogroll
+                  ? 'Following…'
+                  : isBlogrollFollowed
+                    ? 'Sync blogroll'
+                    : 'Follow blogroll'}
+              </button>
+            </div>
           </div>
         {/if}
       </div>

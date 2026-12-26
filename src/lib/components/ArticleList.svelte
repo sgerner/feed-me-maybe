@@ -43,6 +43,13 @@
   import { fly, slide } from 'svelte/transition';
   import { cubicOut } from 'svelte/easing';
   import {
+    ARTICLE_SNOOZE_PRESETS,
+    formatArticleSnoozedUntil,
+    getArticleSnoozePresetLabel,
+    isArticleSnoozed,
+    type ArticleSnoozePreset,
+  } from '#lib/article-snooze.ts';
+  import {
     addToast,
     getToasts,
     removeToast,
@@ -267,6 +274,7 @@
     feed_site_url?: string | null;
     saved?: boolean | null;
     hidden?: boolean | null;
+    snoozed_until?: number | null;
     hide_on_open?: boolean | null;
     hide_reason?: ReaderHideReason | null;
     matched_features?: AutoHideAttributionFeature[];
@@ -2372,7 +2380,21 @@
     });
   }
 
-  async function interact(articleId: string, requestedType: InteractionType) {
+  function snoozeArticle(articleId: string, preset: ArticleSnoozePreset) {
+    const snoozedUntil = preset.resolveTimestamp();
+    const toastMessage = `Snoozed until ${formatArticleSnoozedUntil(snoozedUntil)}`;
+    void interact(articleId, 'snooze', { snoozedUntil, toastMessage });
+  }
+
+  function unsnoozeArticle(articleId: string) {
+    void interact(articleId, 'unsnooze');
+  }
+
+  async function interact(
+    articleId: string,
+    requestedType: InteractionType,
+    options: { snoozedUntil?: number | null; toastMessage?: string } = {},
+  ) {
     if (pendingArticleIds[articleId]) return;
     const articleIndex = articles.findIndex((a: Article) => a.id === articleId);
     const previousArticle = articleIndex >= 0 ? articles[articleIndex] : null;
@@ -2443,7 +2465,9 @@
           )
         : undefined;
     const baseNextArticle = previousArticle
-      ? applyTriageActionToArticle(previousArticle, type)
+      ? applyTriageActionToArticle(previousArticle, type, {
+          snoozedUntil: options.snoozedUntil,
+        })
       : null;
     const nextArticle =
       baseNextArticle &&
@@ -2565,6 +2589,10 @@
         articleId,
         ...(clusterTargetIds ? { articleIds: clusterTargetIds } : {}),
         action: type,
+        ...(type === 'snooze' && options.snoozedUntil !== undefined
+          ? { snoozedUntil: options.snoozedUntil }
+          : {}),
+        ...(options.toastMessage ? { toastMessage: options.toastMessage } : {}),
         scope: offlineScope(),
         visibleArticleIds,
         cacheSnapshot,
@@ -6878,6 +6906,89 @@
                           Hide
                         </button>
                       {/if}
+                      <div
+                        class="my-0.5 flex flex-col gap-0.5 border-y border-[var(--fmm-rule)] py-1"
+                        role="group"
+                        aria-label="Snooze {article.title}"
+                        data-article-snooze-menu
+                      >
+                        {#if isArticleSnoozed(article.snoozed_until)}
+                          <div
+                            class="px-2.5 py-0.5 text-[11px] font-medium text-[var(--fmm-ink-secondary)]"
+                          >
+                            Snoozed until {formatArticleSnoozedUntil(
+                              article.snoozed_until as number,
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            class="article-menu-item"
+                            aria-label="Unsnooze {article.title}"
+                            disabled={isPending}
+                            onclick={(e) => {
+                              closeDisclosureMenu(e.currentTarget);
+                              unsnoozeArticle(article.id);
+                            }}
+                          >
+                            <svg
+                              xmlns="http://www.w3.org/2000/svg"
+                              width="16"
+                              height="16"
+                              viewBox="0 0 24 24"
+                              fill="none"
+                              stroke="currentColor"
+                              stroke-width="2"
+                              stroke-linecap="round"
+                              stroke-linejoin="round"
+                              aria-hidden="true"
+                            >
+                              <circle cx="12" cy="12" r="9" />
+                              <path d="M12 7v5l3 2" />
+                            </svg>
+                            Unsnooze
+                          </button>
+                        {:else}
+                          <div
+                            class="px-2.5 py-0.5 text-[11px] font-semibold tracking-wider text-[var(--fmm-ink-muted)] uppercase"
+                          >
+                            Snooze
+                          </div>
+                        {/if}
+                        {#each ARTICLE_SNOOZE_PRESETS as preset (preset.id)}
+                          <button
+                            type="button"
+                            class="article-menu-item"
+                            data-article-snooze-preset={preset.id}
+                            aria-label="{getArticleSnoozePresetLabel(
+                              preset,
+                            )} — Snooze {article.title}"
+                            disabled={isPending}
+                            onclick={(e) => {
+                              closeDisclosureMenu(e.currentTarget);
+                              snoozeArticle(article.id, preset);
+                            }}
+                          >
+                            <svg
+                              xmlns="http://www.w3.org/2000/svg"
+                              width="15"
+                              height="15"
+                              viewBox="0 0 24 24"
+                              fill="none"
+                              stroke="currentColor"
+                              stroke-width="2"
+                              stroke-linecap="round"
+                              stroke-linejoin="round"
+                              aria-hidden="true"
+                            >
+                              <circle cx="12" cy="13" r="8" />
+                              <path d="M12 9v4l2 2" />
+                              <path d="M5 3 2 6" />
+                              <path d="m22 6-3-3" />
+                            </svg>
+                            {getArticleSnoozePresetLabel(preset)}
+                          </button>
+                        {/each}
+                      </div>
                       {#if discussionHref}
                         <a
                           href={discussionHref}

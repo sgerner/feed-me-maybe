@@ -1,4 +1,5 @@
 import type { RequestHandler } from './$types';
+import { isValidArticleSnoozeTimestamp } from '#lib/article-snooze.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
 import {
@@ -100,6 +101,23 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       throw new ArticleStateError('skipFeedback must be a boolean', 400);
     }
     const skipFeedback = body.skipFeedback;
+    const rawSnoozedUntil =
+      body.snoozed_until !== undefined ? body.snoozed_until : body.snoozedUntil;
+    let snoozedUntil: number | undefined;
+    if (action === 'snooze') {
+      if (!isValidArticleSnoozeTimestamp(rawSnoozedUntil, Date.now())) {
+        throw new ArticleStateError(
+          'snoozed_until must be a future timestamp in milliseconds',
+          400,
+        );
+      }
+      snoozedUntil = rawSnoozedUntil;
+    } else if (rawSnoozedUntil !== undefined && rawSnoozedUntil !== null) {
+      throw new ArticleStateError(
+        'snoozed_until is only valid with action "snooze"',
+        400,
+      );
+    }
     const db = getDb();
     const stateAnchorPresent = verifyClientStateAnchor(clientAnchor, db);
     const preSnapshot = captureStateSnapshot(db);
@@ -113,6 +131,9 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       ...(action === 'open' && hideOnOpen !== undefined ? { hideOnOpen } : {}),
       ...(action === 'read' && skipFeedback !== undefined
         ? { skipFeedback }
+        : {}),
+      ...(action === 'snooze' && snoozedUntil !== undefined
+        ? { snoozedUntil }
         : {}),
     });
     const postSnapshot = captureStateSnapshot(db);

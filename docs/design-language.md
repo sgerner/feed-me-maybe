@@ -79,7 +79,7 @@ Defined on `:root` in `src/app.css`. Switching between `light`, `dark`, `system`
 ## 4. App-Wide Route Architecture
 
 - **Application Shell (`+layout.svelte`)**: Hairline-ruled left rail on desktop, crisp bottom core nav on mobile with top `2px` active accent bar, and quick **Light / Dark mode toggle** (`data-color-mode-toggle`) available in both desktop sidebar header and mobile drawer header.
-- **Primary Route (`/`) & Streams (`/inbox`, `/saved`, `/history`, `/search`)**:
+- **Primary Route (`/`) & Streams (`/inbox`, `/saved`, `/snoozed`, `/history`, `/search`)**:
   - Content-first entry on `/` (`srOnly` heading; zero redundant pre-headings or subtitles).
   - **Single-Column Full-Bleed Editorial Stream (`ArticleList`)**: Single-column stack across all viewports (`1px solid --fmm-rule` hairlines) so dismissing or swiping away an article glides the next story straight up into the exact same slot with zero column-jumping.
   - **Lead Story (`i === 0`)**: Taller full-bleed plate (`min-h-[240px] md:min-h-[320px]`) with bold display headline (`text-2xl md:text-3xl`), flowing naturally into standard plates (`min-h-[180px] md:min-h-[224px]`).

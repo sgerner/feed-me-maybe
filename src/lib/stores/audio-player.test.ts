@@ -65,20 +65,28 @@ interface MockAudioHandle {
   removeAttributeMock: ReturnType<typeof vi.fn>;
   setDuration: (value: number) => void;
   setCurrentTime: (value: number) => void;
+  setError: (value: MediaError | null) => void;
   getCurrentTime: () => number;
   getPlaybackRate: () => number;
   getSrc: () => string;
+  getError: () => MediaError | null;
 }
 
-function createMockAudioElement(initialDuration = 1800): MockAudioHandle {
+function createMockAudioElement(
+  initialDuration = 1800,
+  options: { resolveSrc?: (value: string) => string } = {},
+): MockAudioHandle {
   let src = '';
   let duration = initialDuration;
   let currentTime = 0;
   let playbackRate = 1;
+  let error: MediaError | null = null;
 
   const playMock = vi.fn(() => Promise.resolve());
   const pauseMock = vi.fn();
-  const loadMock = vi.fn();
+  const loadMock = vi.fn(() => {
+    error = null;
+  });
   const removeAttributeMock = vi.fn((name: string) => {
     if (name === 'src') src = '';
   });
@@ -88,7 +96,7 @@ function createMockAudioElement(initialDuration = 1800): MockAudioHandle {
       return src;
     },
     set src(value: string) {
-      src = value;
+      src = options.resolveSrc ? options.resolveSrc(value) : value;
     },
     get duration() {
       return duration;
@@ -104,6 +112,9 @@ function createMockAudioElement(initialDuration = 1800): MockAudioHandle {
     },
     set playbackRate(value: number) {
       playbackRate = value;
+    },
+    get error() {
+      return error;
     },
     play: playMock,
     pause: pauseMock,
@@ -123,9 +134,13 @@ function createMockAudioElement(initialDuration = 1800): MockAudioHandle {
     setCurrentTime: (value: number) => {
       currentTime = value;
     },
+    setError: (value: MediaError | null) => {
+      error = value;
+    },
     getCurrentTime: () => currentTime,
     getPlaybackRate: () => playbackRate,
     getSrc: () => src,
+    getError: () => error,
   };
 }
 
@@ -408,6 +423,179 @@ describe('audio-player store', () => {
     await loadAndPlayAudio(EPISODE_2);
     expect(getAudioPlayerState().isPlaying).toBe(false);
     expect(getAudioPlayerState().error).toContain('while offline');
+    expect(mockAudio.getSrc()).toBe('');
+  });
+
+  it('pauses and clears outgoing audio on offline track switch, ignores leaked timeupdate, and recovers on reconnect', async () => {
+    writeEnclosureResumePosition('ep-2', 520, 2400, storage);
+
+    await loadAndPlayAudio(EPISODE_1);
+    handleAudioLoadedMetadata();
+    mockAudio.setCurrentTime(312);
+    handleAudioPlayEvent();
+
+    mockAudio.pauseMock.mockClear();
+    mockAudio.removeAttributeMock.mockClear();
+    mockAudio.loadMock.mockClear();
+    mockAudio.playMock.mockClear();
+
+    // Go offline and switch to EPISODE_2 while EPISODE_1 was playing.
+    configureAudioPlayerForTests({
+      storage,
+      mediaSession: mockMediaSession.session,
+      offline: true,
+    });
+    await loadAndPlayAudio(EPISODE_2);
+
+    expect(readEnclosureResumePosition('ep-1', storage)).toBe(312);
+    expect(mockAudio.pauseMock).toHaveBeenCalledTimes(1);
+    expect(mockAudio.removeAttributeMock).toHaveBeenCalledWith('src');
+    expect(mockAudio.loadMock).toHaveBeenCalledTimes(1);
+    expect(mockAudio.getSrc()).toBe('');
+    expect(mockAudio.playMock).not.toHaveBeenCalled();
+    expect(getAudioPlayerState().track?.articleId).toBe('ep-2');
+    expect(getAudioPlayerState().isPlaying).toBe(false);
+    expect(getAudioPlayerState().currentTime).toBe(520);
+    expect(getAudioPlayerState().error).toContain('while offline');
+
+    // Leaked timeupdate from empty or mismatched src must not overwrite EPISODE_2 currentTime.
+    mockAudio.setCurrentTime(318);
+    handleAudioTimeUpdateEvent();
+    expect(getAudioPlayerState().currentTime).toBe(520);
+    handleAudioSeekedEvent();
+    expect(getAudioPlayerState().currentTime).toBe(520);
+    expect(readEnclosureResumePosition('ep-2', storage)).toBe(520);
+
+    mockAudio.el.src = EPISODE_1.enclosureUrl;
+    mockAudio.setCurrentTime(325);
+    handleAudioTimeUpdateEvent();
+    expect(getAudioPlayerState().currentTime).toBe(520);
+    handleAudioSeekedEvent();
+    expect(getAudioPlayerState().currentTime).toBe(520);
+    expect(readEnclosureResumePosition('ep-2', storage)).toBe(520);
+
+    // Reconnect and retry via toggleAudioPlayPause(): resyncs src, reloads, and plays EPISODE_2.
+    mockAudio.el.removeAttribute('src');
+    mockAudio.loadMock.mockClear();
+    mockAudio.playMock.mockClear();
+    mockAudio.setDuration(2400);
+    configureAudioPlayerForTests({
+      storage,
+      mediaSession: mockMediaSession.session,
+      offline: false,
+    });
+
+    await toggleAudioPlayPause();
+
+    expect(mockAudio.getSrc()).toBe(EPISODE_2.enclosureUrl);
+    expect(mockAudio.loadMock).toHaveBeenCalledTimes(1);
+    expect(mockAudio.playMock).toHaveBeenCalledTimes(1);
+    expect(getAudioPlayerState().isPlaying).toBe(true);
+    expect(getAudioPlayerState().error).toBeNull();
+    expect(getAudioPlayerState().metadataReady).toBe(false);
+
+    // Metadata load after reconnect restores EPISODE_2's saved resume position.
+    mockAudio.setCurrentTime(0);
+    handleAudioLoadedMetadata();
+    expect(getAudioPlayerState().metadataReady).toBe(true);
+    expect(mockAudio.getCurrentTime()).toBe(520);
+    expect(getAudioPlayerState().currentTime).toBe(520);
+  });
+
+  it('recovers playback on reconnect after starting from idle while offline', async () => {
+    configureAudioPlayerForTests({
+      storage,
+      mediaSession: mockMediaSession.session,
+      offline: true,
+    });
+
+    await loadAndPlayAudio(EPISODE_1);
+    expect(getAudioPlayerState().track?.articleId).toBe('ep-1');
+    expect(getAudioPlayerState().isPlaying).toBe(false);
+    expect(getAudioPlayerState().error).toContain('while offline');
+    expect(mockAudio.getSrc()).toBe('');
+
+    mockAudio.loadMock.mockClear();
+    mockAudio.playMock.mockClear();
+
+    configureAudioPlayerForTests({
+      storage,
+      mediaSession: mockMediaSession.session,
+      offline: false,
+    });
+
+    await toggleAudioPlayPause();
+    expect(mockAudio.getSrc()).toBe(EPISODE_1.enclosureUrl);
+    expect(mockAudio.loadMock).toHaveBeenCalledTimes(1);
+    expect(mockAudio.playMock).toHaveBeenCalledTimes(1);
+    expect(getAudioPlayerState().isPlaying).toBe(true);
+    expect(getAudioPlayerState().error).toBeNull();
+  });
+
+  it('reloads audio element and restores resume position when retrying after audioEl.error', async () => {
+    await loadAndPlayAudio(EPISODE_1);
+    handleAudioLoadedMetadata();
+    mockAudio.setCurrentTime(180);
+    handleAudioTimeUpdateEvent();
+    expect(readEnclosureResumePosition('ep-1', storage)).toBe(180);
+
+    // Simulate a transient media error on the audio element.
+    mockAudio.setError({ code: 2, message: 'Network error' } as MediaError);
+    handleAudioErrorEvent();
+    expect(getAudioPlayerState().isPlaying).toBe(false);
+    expect(getAudioPlayerState().error).toContain('Unable to load this audio');
+
+    mockAudio.loadMock.mockClear();
+    mockAudio.playMock.mockClear();
+
+    await toggleAudioPlayPause();
+
+    expect(mockAudio.getSrc()).toBe(EPISODE_1.enclosureUrl);
+    expect(mockAudio.loadMock).toHaveBeenCalledTimes(1);
+    expect(mockAudio.getError()).toBeNull();
+    expect(mockAudio.playMock).toHaveBeenCalledTimes(1);
+    expect(getAudioPlayerState().isPlaying).toBe(true);
+    expect(getAudioPlayerState().error).toBeNull();
+    expect(getAudioPlayerState().metadataReady).toBe(false);
+
+    // Metadata reload restores the saved resume position.
+    mockAudio.setCurrentTime(0);
+    handleAudioLoadedMetadata();
+    expect(getAudioPlayerState().metadataReady).toBe(true);
+    expect(mockAudio.getCurrentTime()).toBe(180);
+    expect(getAudioPlayerState().currentTime).toBe(180);
+  });
+
+  it('handles browser-normalized relative src without redundant reloads on pause and resume', async () => {
+    const normalizedAudio = createMockAudioElement(1800, {
+      resolveSrc: (value: string) =>
+        value.startsWith('/') ? `https://app.example.com${value}` : value,
+    });
+    attachAudioElement(normalizedAudio.el);
+
+    const relativeTrack: AudioTrack = {
+      ...EPISODE_1,
+      enclosureUrl: '/media/ep1.mp3',
+    };
+
+    await loadAndPlayAudio(relativeTrack);
+    expect(normalizedAudio.getSrc()).toBe(
+      'https://app.example.com/media/ep1.mp3',
+    );
+    expect(normalizedAudio.loadMock).toHaveBeenCalledTimes(1);
+    handleAudioLoadedMetadata();
+
+    normalizedAudio.setCurrentTime(42);
+    handleAudioTimeUpdateEvent();
+    expect(getAudioPlayerState().currentTime).toBe(42);
+
+    pauseAudio();
+    normalizedAudio.loadMock.mockClear();
+
+    await playAudio();
+    expect(normalizedAudio.loadMock).not.toHaveBeenCalled();
+    expect(getAudioPlayerState().metadataReady).toBe(true);
+    expect(getAudioPlayerState().isPlaying).toBe(true);
   });
 
   it('operates safely when Media Session is unavailable (SSR / unsupported browser)', async () => {

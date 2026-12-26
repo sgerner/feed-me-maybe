@@ -159,7 +159,9 @@
     type ArticleImage,
   } from '#lib/utils/article-images.ts';
   import {
+    isLinkBlogArticle,
     resolveArticleDiscussionUrl,
+    resolveArticleFeedPermalink,
     resolveArticlePrimaryExternalUrl,
     resolveDiscoverableLinkedSite,
     resolveRedditThreadPermalink,
@@ -169,8 +171,9 @@
     type ShellFeedStateContext,
   } from '#lib/utils/sidebar-state.ts';
   import {
-    applyDomSearchHighlights,
+    applyDomSearchHighlightsWithMatches,
     getReaderHighlightTermsFromOrigin,
+    setActiveDomSearchHighlight,
   } from '#lib/utils/search-highlights.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import AutoHideAttribution from '#lib/components/AutoHideAttribution.svelte';
@@ -253,9 +256,11 @@
   import {
     canRestoreReaderArticle,
     deriveInitialReaderHideReason,
+    executeArticleTriage,
     invalidateReaderCounts,
     resolveReaderInteraction,
     resolveReaderToggleRead,
+    resolveTriageErrorToastMessage,
     sendArticleToExternalService,
     shareArticleLink,
     type ReaderHideReason,
@@ -318,8 +323,22 @@
     validateStreamOrigin,
     type ReaderQueue,
   } from '#lib/reader-queue.ts';
+  import {
+    ARTICLE_SNOOZE_PRESETS,
+    formatArticleSnoozedUntil,
+    getArticleSnoozePresetLabel,
+    isArticleSnoozed,
+    type ArticleSnoozePreset,
+  } from '#lib/article-snooze.ts';
   type InteractionType =
-    'thumbs_up' | 'thumbs_down' | 'save' | 'hide' | 'read' | 'unread';
+    | 'thumbs_up'
+    | 'thumbs_down'
+    | 'save'
+    | 'hide'
+    | 'read'
+    | 'unread'
+    | 'snooze'
+    | 'unsnooze';
   type ArticleRevisionSnapshot = {
     id: string;
     title: string;
@@ -509,6 +528,29 @@
   );
   let saved = $state(untrack(() => Boolean(article.saved)));
   let hidden = $state(untrack(() => Boolean(article.hidden)));
+  let snoozedUntil = $state<number | null>(
+    untrack(() =>
+      typeof (article as ArticleData & { snoozed_until?: number | null })
+        .snoozed_until === 'number'
+        ? ((article as ArticleData & { snoozed_until?: number | null })
+            .snoozed_until ?? null)
+        : null,
+    ),
+  );
+  let lastSnoozeArticleId = untrack(() => article.id);
+  let readerSnoozeOpen = $state(false);
+  let readerSnoozeDetailsEl = $state<HTMLDetailsElement | null>(null);
+  const isSnoozed = $derived(isArticleSnoozed(snoozedUntil));
+  $effect(() => {
+    const currentId = article.id;
+    if (currentId !== lastSnoozeArticleId) {
+      lastSnoozeArticleId = currentId;
+      const raw = (article as ArticleData & { snoozed_until?: number | null })
+        .snoozed_until;
+      snoozedUntil = typeof raw === 'number' ? raw : null;
+      readerSnoozeOpen = false;
+    }
+  });
   let explicitlyHidden = $state(
     untrack(() => Boolean(article.explicitly_hidden)),
   );
@@ -692,6 +734,11 @@
   let resumeCheckpoint = $state<ReadingCheckpointData | null>(null);
   let checkpointDismissedForId = $state<string | null>(null);
   let checkpointBannerEl = $state<HTMLDivElement | null>(null);
+  let searchHighlightMatches = $state.raw<HTMLElement[]>([]);
+  let activeSearchMatchIndex = $state(0);
+  let searchHighlightsDismissedForId = $state<string | null>(null);
+  let searchHighlightAutoScrolledForId: string | null = null;
+  let searchMatchBarEl = $state<HTMLDivElement | null>(null);
   let checkpointSaveTimer: ReturnType<typeof setTimeout> | null = null;
   let pendingCheckpointPayload: {
     articleId: string;
@@ -867,6 +914,10 @@
   const readerHighlightTerms = $derived(
     getReaderHighlightTermsFromOrigin(preservedFrom),
   );
+  const searchHighlightsDismissed = $derived(
+    searchHighlightsDismissedForId === article.id,
+  );
+  const searchMatchCount = $derived(searchHighlightMatches.length);
   const isSavedQueue = $derived(
     isSavedStreamOrigin(readerQueue?.source ?? preservedFrom),
   );
@@ -962,6 +1013,7 @@
       : article.title,
   );
   let showArticleChanges = $state(false);
+  let feedCommentaryOpen = $state(true);
   const revisionCount = $derived(
     typeof article.revision_count === 'number' &&
       Number.isFinite(article.revision_count) &&
@@ -1901,21 +1953,43 @@
         resumeCheckpoint = null;
       }
       const max = Math.max(0, main.scrollHeight - main.clientHeight);
-      let nextTop = 0;
-      if (
+      const hasSavedPosition = Boolean(
         savedProgress &&
-        (savedProgress.scrollTop > 0 || savedProgress.ratio > 0)
-      ) {
-        const targetTop =
-          max > 0 && savedProgress.ratio > 0
-            ? Math.round(savedProgress.ratio * max)
-            : savedProgress.scrollTop;
-        nextTop = Math.max(0, Math.min(max || targetTop, targetTop));
+        (savedProgress.scrollTop > 0 || savedProgress.ratio > 0),
+      );
+      const shouldAutoScrollToFirstMatch =
+        !hasSavedPosition &&
+        !resumeCheckpoint &&
+        isReaderMode &&
+        !searchHighlightsDismissed &&
+        searchHighlightMatches.length > 0 &&
+        searchHighlightAutoScrolledForId !== targetArticleId;
+      searchHighlightAutoScrolledForId = targetArticleId;
+
+      if (shouldAutoScrollToFirstMatch) {
+        activeSearchMatchIndex = 0;
+        const firstMatch = setActiveDomSearchHighlight(
+          searchHighlightMatches,
+          0,
+        );
+        if (firstMatch) {
+          scrollSearchMatchIntoView(firstMatch);
+        }
+      } else {
+        let nextTop = 0;
+        if (hasSavedPosition && savedProgress) {
+          const targetTop =
+            max > 0 && savedProgress.ratio > 0
+              ? Math.round(savedProgress.ratio * max)
+              : savedProgress.scrollTop;
+          nextTop = Math.max(0, Math.min(max || targetTop, targetTop));
+        }
+        beginProgrammaticScroll('auto', nextTop, main);
+        main.scrollTop = nextTop;
       }
-      beginProgrammaticScroll('auto', nextTop, main);
-      main.scrollTop = nextTop;
     } else {
       resumeCheckpoint = null;
+      searchHighlightAutoScrolledForId = targetArticleId;
     }
     const updatedMax = Math.max(0, main.scrollHeight - main.clientHeight);
     readingProgress =
@@ -2602,6 +2676,10 @@
       activeArticleId = nextArticleId;
       resumeCheckpoint = null;
       checkpointDismissedForId = null;
+      searchHighlightsDismissedForId = null;
+      searchHighlightAutoScrolledForId = null;
+      activeSearchMatchIndex = 0;
+      searchHighlightMatches = [];
       lastSentCheckpointSignature = '';
       autoMarkedReadForId = null;
       readerNavigationSeq += 1;
@@ -2632,6 +2710,7 @@
       fetchedArchiveUrl = null;
       selectedContentSource = null;
       showArticleChanges = false;
+      feedCommentaryOpen = true;
       heroImageBroken = false;
       cachedHeadingElements = [];
       outlineHeadings = [];
@@ -2645,6 +2724,7 @@
       clearProgrammaticScroll();
       clearOutlineHeadingLock();
       readerMoreOpen = false;
+      readerSnoozeOpen = false;
       lightboxOpen = false;
       lightboxIndex = 0;
       mediaPictureSources = {};
@@ -2679,6 +2759,12 @@
 
   const isEmbeddedMode = $derived(mode === 'iframe' || mode === 'proxy');
   const isReaderMode = $derived(mode === 'app' || mode === 'archive');
+  const showSearchMatchBar = $derived(
+    isReaderMode &&
+      readerHighlightTerms.length > 0 &&
+      !searchHighlightsDismissed &&
+      searchMatchCount > 0,
+  );
   const hasOutline = $derived(isReaderMode && outlineHeadings.length >= 2);
   const minOutlineHeadingLevel = $derived(
     outlineHeadings.length > 0
@@ -2834,6 +2920,27 @@
     openAddFeed(target.url, { autoPreview: true });
   }
   const isRedditPost = $derived(Boolean(redditThreadPermalink));
+  const isLinkBlogEntry = $derived(isLinkBlogArticle(article));
+  const feedPermalinkHref = $derived(resolveArticleFeedPermalink(article));
+  const feedCommentaryPlainText = $derived(
+    feedHtmlContent ? stripHtmlToText(feedHtmlContent).trim() : '',
+  );
+  const fullTextPlainText = $derived(
+    fullTextContent ? stripHtmlToText(fullTextContent).trim() : '',
+  );
+  const showFeedCommentaryCallout = $derived(
+    activeContentSource === 'full' &&
+      isLinkBlogEntry &&
+      Boolean(feedHtmlContent) &&
+      Boolean(fullTextContent) &&
+      feedCommentaryPlainText.length > 0 &&
+      feedCommentaryPlainText !== fullTextPlainText,
+  );
+  const renderedFeedCommentary = $derived(
+    showFeedCommentaryCallout && feedHtmlContent
+      ? renderContent(feedHtmlContent, feedPermalinkHref || article.url)
+      : '',
+  );
   const renderedArticleContent = $derived(
     activeBodyContent
       ? renderContent(
@@ -6249,6 +6356,7 @@
       !isReaderMode ||
       lightboxOpen ||
       readerMoreOpen ||
+      readerSnoozeOpen ||
       Boolean(footnotePopover) ||
       !hasContent ||
       hasStaleArticle
@@ -6264,6 +6372,7 @@
       !isReaderMode ||
       lightboxOpen ||
       readerMoreOpen ||
+      readerSnoozeOpen ||
       Boolean(footnotePopover) ||
       !panel ||
       !hasContent ||
@@ -6602,9 +6711,60 @@
     };
   });
 
+  function scrollSearchMatchIntoView(targetEl: HTMLElement): boolean {
+    if (typeof document === 'undefined') return false;
+    openClosedDetailsAncestors(targetEl, readerArticleEl);
+    const behavior = getReaderScrollBehavior();
+    return scrollReaderElementIntoMain(targetEl, {
+      behavior,
+      fallbackBlock: 'center',
+      clampToMax: 'when-positive',
+      getTopOffset: (mainRect) => {
+        const barHeight = getElementMeasuredHeight(searchMatchBarEl);
+        const minOffset = Math.max(72, barHeight + 24);
+        return Math.max(
+          minOffset,
+          Math.min(160, Math.round(mainRect.height * 0.25)),
+        );
+      },
+      beforeContainerScroll: (scrollMain, nextTop, _max, resolvedBehavior) => {
+        beginProgrammaticScroll(resolvedBehavior, nextTop, scrollMain);
+      },
+    });
+  }
+
+  function stepSearchMatch(delta: 1 | -1): void {
+    if (!isReaderMode || searchHighlightMatches.length === 0) return;
+    const count = searchHighlightMatches.length;
+    const nextIndex =
+      (((activeSearchMatchIndex + delta) % count) + count) % count;
+    activeSearchMatchIndex = nextIndex;
+    const targetEl = setActiveDomSearchHighlight(
+      searchHighlightMatches,
+      nextIndex,
+    );
+    if (targetEl) {
+      scrollSearchMatchIntoView(targetEl);
+    }
+  }
+
+  function clearSearchHighlights(): void {
+    const focusWasInsideBar =
+      typeof document !== 'undefined' &&
+      Boolean(
+        document.activeElement &&
+        searchMatchBarEl?.contains(document.activeElement),
+      );
+    searchHighlightsDismissedForId = activeArticleId || article.id;
+    if (focusWasInsideBar) {
+      shortcutShell?.focusMainContent();
+    }
+  }
+
   $effect(() => {
     const terms = readerHighlightTerms;
     const readerActive = isReaderMode;
+    const dismissed = searchHighlightsDismissed;
     const titleEl = articleTitleEl;
     const authorEl = readerAuthorEl;
     const contentEl = articleContentEl;
@@ -6614,25 +6774,49 @@
     void rendered;
     void summaryFallback;
 
-    if (!readerActive || terms.length === 0) {
+    if (!readerActive || terms.length === 0 || dismissed) {
+      searchHighlightMatches = [];
+      activeSearchMatchIndex = 0;
       return;
     }
 
     const cleanups: Array<() => void> = [];
+    const collectedMatches: HTMLElement[] = [];
     if (titleEl) {
-      cleanups.push(applyDomSearchHighlights(titleEl, terms));
+      const result = applyDomSearchHighlightsWithMatches(titleEl, terms);
+      cleanups.push(result.cleanup);
+      collectedMatches.push(...result.matches);
     }
     if (authorEl) {
-      cleanups.push(applyDomSearchHighlights(authorEl, terms));
+      const result = applyDomSearchHighlightsWithMatches(authorEl, terms);
+      cleanups.push(result.cleanup);
+      collectedMatches.push(...result.matches);
     }
     if (contentEl && hasBodyOrSummary) {
-      cleanups.push(applyDomSearchHighlights(contentEl, terms));
+      const result = applyDomSearchHighlightsWithMatches(contentEl, terms);
+      cleanups.push(result.cleanup);
+      collectedMatches.push(...result.matches);
     }
+
+    const nextIndex =
+      collectedMatches.length > 0
+        ? Math.max(
+            0,
+            Math.min(
+              untrack(() => activeSearchMatchIndex),
+              collectedMatches.length - 1,
+            ),
+          )
+        : 0;
+    activeSearchMatchIndex = nextIndex;
+    searchHighlightMatches = collectedMatches;
+    setActiveDomSearchHighlight(collectedMatches, nextIndex);
 
     return () => {
       for (const cleanup of cleanups) {
         cleanup();
       }
+      searchHighlightMatches = [];
     };
   });
 
@@ -7112,9 +7296,40 @@
       return true;
     }
 
+    if (
+      event.shiftKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey &&
+      event.key.toLowerCase() === 'n'
+    ) {
+      if (
+        !isReaderMode ||
+        lightboxOpen ||
+        searchHighlightMatches.length === 0
+      ) {
+        return false;
+      }
+      event.preventDefault();
+      stepSearchMatch(-1);
+      return true;
+    }
+
     if (event.shiftKey) return false;
 
     const key = event.key;
+    if (key === 'n') {
+      if (
+        !isReaderMode ||
+        lightboxOpen ||
+        searchHighlightMatches.length === 0
+      ) {
+        return false;
+      }
+      event.preventDefault();
+      stepSearchMatch(1);
+      return true;
+    }
     if (key === ']') {
       if (lightboxOpen || !readerFocus) return false;
       event.preventDefault();
@@ -7203,6 +7418,88 @@
     });
     readerMoreOpen = false;
   }
+  function closeReaderSnooze(
+    options: { focusSummary?: boolean; preventScroll?: boolean } = {},
+  ) {
+    closeDisclosureMenu(readerSnoozeDetailsEl, {
+      ...options,
+      onOpenChange: (open) => {
+        readerSnoozeOpen = open;
+      },
+    });
+    readerSnoozeOpen = false;
+  }
+
+  async function snoozeArticle(preset: ArticleSnoozePreset) {
+    const targetArticleId = article.id;
+    if (pendingActionsByArticle[targetArticleId]) return;
+    const prevSnoozedUntil = snoozedUntil;
+    const nextSnoozedUntil = preset.resolveTimestamp();
+    const toastMessage = `Snoozed until ${formatArticleSnoozedUntil(nextSnoozedUntil)}`;
+    setArticlePendingAction(targetArticleId, 'snooze');
+    snoozedUntil = nextSnoozedUntil;
+    try {
+      const result = await executeArticleTriage({
+        articleId: targetArticleId,
+        action: 'snooze',
+        snoozedUntil: nextSnoozedUntil,
+        toastMessage,
+        scope: offlineScope(),
+        onUndo: () => {
+          if (article.id === targetArticleId) {
+            snoozedUntil = prevSnoozedUntil;
+          }
+        },
+      });
+      if (article.id === targetArticleId && result.after) {
+        snoozedUntil =
+          typeof result.after.snoozedUntil === 'number'
+            ? result.after.snoozedUntil
+            : nextSnoozedUntil;
+      }
+    } catch (error) {
+      if (article.id === targetArticleId) {
+        snoozedUntil = prevSnoozedUntil;
+      }
+      addToast(
+        resolveTriageErrorToastMessage(error, 'Failed to snooze article'),
+        'error',
+      );
+    } finally {
+      setArticlePendingAction(targetArticleId, null);
+    }
+  }
+
+  async function unsnoozeArticle() {
+    const targetArticleId = article.id;
+    if (pendingActionsByArticle[targetArticleId]) return;
+    const prevSnoozedUntil = snoozedUntil;
+    setArticlePendingAction(targetArticleId, 'unsnooze');
+    snoozedUntil = null;
+    try {
+      await executeArticleTriage({
+        articleId: targetArticleId,
+        action: 'unsnooze',
+        scope: offlineScope(),
+        onUndo: () => {
+          if (article.id === targetArticleId) {
+            snoozedUntil = prevSnoozedUntil;
+          }
+        },
+      });
+    } catch (error) {
+      if (article.id === targetArticleId) {
+        snoozedUntil = prevSnoozedUntil;
+      }
+      addToast(
+        resolveTriageErrorToastMessage(error, 'Failed to unsnooze article'),
+        'error',
+      );
+    } finally {
+      setArticlePendingAction(targetArticleId, null);
+    }
+  }
+
   async function interact(type: InteractionType) {
     const targetArticleId = article.id;
     if (pendingActionsByArticle[targetArticleId]) return;
@@ -8599,6 +8896,64 @@
         </div>
       {/if}
 
+      {#if showSearchMatchBar}
+        <div
+          bind:this={searchMatchBarEl}
+          data-search-match-bar
+          data-no-reader-swipe
+          data-tts-ignore
+          role="region"
+          aria-label="Search matches"
+          class="sticky top-3 z-20 mx-4 mt-3 flex flex-wrap items-center justify-between gap-2 rounded-none border border-[var(--fmm-accent-border)] bg-[var(--fmm-surface)] px-3 py-1.5 text-xs text-[var(--fmm-ink)] shadow-lg md:mx-8"
+        >
+          <div class="flex items-center gap-2">
+            <span class="font-medium text-[var(--fmm-ink-secondary)]">
+              Search matches
+            </span>
+            <span
+              data-search-match-counter
+              aria-live="polite"
+              aria-atomic="true"
+              class="rounded-none border border-[var(--fmm-accent-border)] bg-[var(--fmm-surface-active)] px-1.5 py-0.5 font-mono font-semibold tabular-nums text-[var(--fmm-accent-fg)]"
+            >
+              {activeSearchMatchIndex + 1} / {searchMatchCount}
+            </span>
+          </div>
+          <div class="flex items-center gap-1.5">
+            <button
+              type="button"
+              data-search-match-prev
+              class="btn btn-sm preset-tonal px-2 py-1 text-xs"
+              aria-label="Previous search match"
+              title="Previous search match (Shift+N)"
+              onclick={() => stepSearchMatch(-1)}
+            >
+              Previous
+            </button>
+            <button
+              type="button"
+              data-search-match-next
+              class="btn btn-sm preset-tonal px-2 py-1 text-xs"
+              aria-label="Next search match"
+              title="Next search match (n)"
+              onclick={() => stepSearchMatch(1)}
+            >
+              Next
+            </button>
+            <button
+              type="button"
+              data-search-match-clear
+              class="btn btn-sm preset-tonal px-2 py-1 text-xs"
+              aria-label="Clear search highlights"
+              title="Clear search highlights"
+              onclick={clearSearchHighlights}
+            >
+              Clear
+            </button>
+          </div>
+        </div>
+      {/if}
+
       <div class="flex flex-col gap-3 px-4 pt-4 md:px-8 md:pt-6">
         <div class="flex flex-wrap items-center justify-between gap-3">
           {#if showSourceSwitcher}
@@ -9954,6 +10309,95 @@
           </section>
         {/if}
 
+        {#if showFeedCommentaryCallout}
+          <details
+            bind:open={feedCommentaryOpen}
+            class="reader-feed-commentary mb-6 rounded-none border"
+            data-feed-commentary-callout
+            data-tts-ignore
+          >
+            <summary
+              class="reader-feed-commentary-summary flex flex-wrap items-center justify-between gap-2 px-4 py-3 text-xs select-none"
+              data-feed-commentary-summary
+            >
+              <span class="flex min-w-0 items-center gap-2">
+                <svg
+                  xmlns="http://www.w3.org/2000/svg"
+                  width="14"
+                  height="14"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                  class="reader-feed-commentary-chevron shrink-0"
+                >
+                  <path d="m6 9 6 6 6-6" />
+                </svg>
+                <span class="reader-feed-commentary-title font-semibold">
+                  Feed author's note
+                </span>
+                {#if article.feed_title?.trim()}
+                  <span
+                    class="reader-feed-commentary-feed truncate rounded-none px-1.5 py-0.5 text-[11px] font-medium"
+                    data-feed-commentary-feed-title
+                  >
+                    {article.feed_title.trim()}
+                  </span>
+                {/if}
+              </span>
+              {#if feedPermalinkHref}
+                <a
+                  href={feedPermalinkHref}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="reader-feed-commentary-permalink inline-flex shrink-0 items-center gap-1 rounded-none px-2 py-0.5 text-[11px] font-medium no-underline transition-colors"
+                  data-feed-commentary-permalink
+                  onclick={(event) => event.stopPropagation()}
+                >
+                  <span>Feed post</span>
+                  <svg
+                    xmlns="http://www.w3.org/2000/svg"
+                    width="12"
+                    height="12"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M15 3h6v6" />
+                    <path d="M10 14 21 3" />
+                    <path
+                      d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"
+                    />
+                  </svg>
+                </a>
+              {/if}
+            </summary>
+            <div
+              class="reader-feed-commentary-body prose prose-sm prose-glass max-w-none min-w-0 overflow-x-auto break-words border-t px-4 py-3.5 leading-relaxed"
+              data-feed-commentary-body
+              lang={resolvedArticleLang}
+              dir="auto"
+              style="--reader-font-scale: {readerTypographyVars[
+                '--reader-font-scale'
+              ]}; --reader-font-family: {readerTypographyVars[
+                '--reader-font-family'
+              ]}; --reader-line-height: {readerTypographyVars[
+                '--reader-line-height'
+              ]}; font-size: {(fontScale * 0.975).toFixed(3)}rem;"
+            >
+              <!-- eslint-disable-next-line svelte/no-at-html-tags -->
+              {@html renderedFeedCommentary}
+            </div>
+          </details>
+        {/if}
+
         <div
           id="reader-article-panel"
           role={showSourceSwitcher ? 'tabpanel' : undefined}
@@ -10444,7 +10888,7 @@
     </div>
   {/if}
 
-  {#if isReaderMode && selectionPopover && !lightboxOpen && !readerMoreOpen && !footnotePopover}
+  {#if isReaderMode && selectionPopover && !lightboxOpen && !readerMoreOpen && !readerSnoozeOpen && !footnotePopover}
     <div
       bind:this={selectionPopoverEl}
       class="reader-selection-popover"
@@ -11189,6 +11633,95 @@
           speakerVariant: 'primary',
         })}
       {/if}
+
+      <details
+        bind:this={readerSnoozeDetailsEl}
+        class="reader-bar-snooze"
+        data-reader-snooze
+        bind:open={readerSnoozeOpen}
+        use:disclosureMenu={{
+          onOpenChange: (open) => {
+            readerSnoozeOpen = open;
+          },
+        }}
+      >
+        <summary
+          class="reader-bar-btn"
+          class:reader-bar-btn-active={isSnoozed}
+          class:reader-bar-btn-open={readerSnoozeOpen}
+          aria-label={isSnoozed
+            ? `Snoozed until ${formatArticleSnoozedUntil(snoozedUntil as number)}`
+            : 'Snooze article'}
+          aria-controls="reader-snooze-menu"
+          aria-expanded={readerSnoozeOpen}
+          title={isSnoozed
+            ? `Snoozed until ${formatArticleSnoozedUntil(snoozedUntil as number)}`
+            : 'Snooze article'}
+        >
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            width="18"
+            height="18"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <circle cx="12" cy="13" r="8" />
+            <path d="M12 9v4l2 2" />
+            <path d="M5 3 2 6" />
+            <path d="m22 6-3-3" />
+          </svg>
+        </summary>
+        <div
+          id="reader-snooze-menu"
+          class="absolute bottom-full left-1/2 z-40 mb-2 flex w-56 -translate-x-1/2 flex-col gap-1 rounded-none border border-[var(--fmm-rule-strong)] bg-[var(--fmm-surface)] p-1.5 shadow-xl"
+          role="group"
+          aria-label="Snooze options"
+        >
+          {#if isSnoozed}
+            <div
+              class="px-2.5 py-1 text-[11px] font-medium text-[var(--fmm-ink-secondary)]"
+            >
+              Snoozed until {formatArticleSnoozedUntil(snoozedUntil as number)}
+            </div>
+            <button
+              type="button"
+              class="action-btn min-h-9 w-full justify-start rounded-none px-2.5 text-sm"
+              disabled={Boolean(pendingAction)}
+              onclick={() => {
+                closeReaderSnooze();
+                void unsnoozeArticle();
+              }}
+            >
+              Unsnooze
+            </button>
+            <div class="my-0.5 border-t border-[var(--fmm-rule)]"></div>
+          {/if}
+          <div
+            class="px-2.5 py-0.5 text-[11px] font-semibold tracking-wider text-[var(--fmm-ink-muted)] uppercase"
+          >
+            Snooze until
+          </div>
+          {#each ARTICLE_SNOOZE_PRESETS as preset (preset.id)}
+            <button
+              type="button"
+              class="action-btn min-h-9 w-full justify-start rounded-none px-2.5 text-sm"
+              data-reader-snooze-preset={preset.id}
+              disabled={Boolean(pendingAction)}
+              onclick={() => {
+                closeReaderSnooze();
+                void snoozeArticle(preset);
+              }}
+            >
+              {getArticleSnoozePresetLabel(preset)}
+            </button>
+          {/each}
+        </div>
+      </details>
 
       <button
         type="button"
@@ -12213,6 +12746,80 @@
 
   :global(.prose-glass.prose ol) {
     list-style-type: decimal;
+  }
+
+  .reader-feed-commentary {
+    background: color-mix(in oklch, var(--color-surface-900) 65%, transparent);
+    border-color: color-mix(
+      in oklch,
+      var(--color-primary-400) 28%,
+      transparent
+    );
+  }
+
+  .reader-feed-commentary-summary {
+    cursor: pointer;
+    list-style: none;
+    color: var(--color-surface-200);
+    transition: background-color 150ms ease;
+  }
+
+  .reader-feed-commentary-summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .reader-feed-commentary-summary:hover {
+    background: color-mix(in oklch, var(--color-surface-100) 4%, transparent);
+  }
+
+  .reader-feed-commentary-summary:focus-visible {
+    outline: 2px solid var(--color-primary-400);
+    outline-offset: -2px;
+    border-radius: 0.5rem;
+  }
+
+  .reader-feed-commentary-chevron {
+    color: var(--color-primary-400);
+    transform: rotate(-90deg);
+    transition: transform 150ms ease;
+  }
+
+  .reader-feed-commentary[open] .reader-feed-commentary-chevron {
+    transform: rotate(0deg);
+  }
+
+  .reader-feed-commentary-title {
+    color: var(--color-primary-200);
+  }
+
+  .reader-feed-commentary-feed {
+    background: color-mix(in oklch, var(--color-surface-100) 8%, transparent);
+    color: var(--color-surface-300);
+  }
+
+  .reader-feed-commentary-permalink {
+    color: var(--color-primary-300);
+    border: 1px solid
+      color-mix(in oklch, var(--color-primary-400) 24%, transparent);
+    background: color-mix(in oklch, var(--color-primary-500) 10%, transparent);
+  }
+
+  .reader-feed-commentary-permalink:hover {
+    color: var(--color-primary-100);
+    background: color-mix(in oklch, var(--color-primary-500) 20%, transparent);
+    border-color: color-mix(
+      in oklch,
+      var(--color-primary-400) 42%,
+      transparent
+    );
+  }
+
+  .reader-feed-commentary-body {
+    border-color: color-mix(
+      in oklch,
+      var(--color-surface-100) 10%,
+      transparent
+    );
   }
 
   .reader-edited-badge {

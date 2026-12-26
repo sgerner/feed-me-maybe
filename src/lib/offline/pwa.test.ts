@@ -4212,6 +4212,35 @@ describe('offline PWA contract', () => {
         xssNotice?.querySelector('[data-offline-shared-link]')?.textContent,
       ).toContain('<img src=x onerror=alert(1)>');
     });
+
+    it('renders an offline notice card on /highlights instead of falling through to the main stream', async () => {
+      const highlightsEnv = await bootOfflinePage({
+        pathname: '/highlights',
+        search: '?q=focus&tag=Reading',
+        articles: [
+          {
+            id: 'art-1',
+            title: 'Cached Story Should Not Render On Highlights Route',
+            read: false,
+            published_at: 1000,
+          },
+        ],
+      });
+
+      expect(highlightsEnv.heading.textContent).toBe(
+        'Highlights unavailable offline',
+      );
+      expect(highlightsEnv.results.querySelectorAll('article')).toHaveLength(0);
+      const notice = highlightsEnv.results.querySelector(
+        '[data-offline-highlights-notice]',
+      );
+      expect(notice).not.toBeNull();
+      expect(
+        Array.from(notice?.querySelectorAll('a') ?? []).map((a) =>
+          a.getAttribute('href'),
+        ),
+      ).toEqual(['/', '/inbox', '/saved', '/digest', '/history']);
+    });
     it('filters and sorts /history by feedId, normalized category, preset/custom date range, and sort=oldest in static/offline.js', async () => {
       const now = Date.now();
       const dayMs = 86_400_000;

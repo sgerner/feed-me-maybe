@@ -1590,13 +1590,16 @@ export function isUnreadOnlyStream(options: {
 
 export function shouldRemoveArticleFromStream(
   action: string,
-  options: StreamRemovalOptions = {},
+  options: StreamRemovalOptions & { snoozedOnly?: boolean } = {},
 ): boolean {
   const effectiveRemoveOnUnsave = Boolean(
     options.savedOnly || options.removeOnUnsave,
   );
   const isRestoreAction = action === 'restore' || action === 'unhide';
 
+  if (options.snoozedOnly) {
+    return action === 'unsnooze';
+  }
   if (options.historyOnly) {
     return action === 'unread' || action === 'hide' || action === 'thumbs_down';
   }
@@ -1612,7 +1615,12 @@ export function shouldRemoveArticleFromStream(
   if (options.savedOnly || options.keepHiddenCards) {
     return false;
   }
-  return action === 'hide' || action === 'thumbs_down' || action === 'boost';
+  return (
+    action === 'hide' ||
+    action === 'thumbs_down' ||
+    action === 'boost' ||
+    action === 'snooze'
+  );
 }
 
 export function shouldRemoveOfflineUpdatedArticle(

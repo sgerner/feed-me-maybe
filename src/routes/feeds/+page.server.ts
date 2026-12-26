@@ -3,6 +3,7 @@ import type { PageServerLoad } from './$types';
 import { getDb } from '#lib/server/db/index.ts';
 import { redactFeedSecrets } from '#lib/server/feed-auth.ts';
 import { getAllFeedHealth } from '#lib/server/feed-management.ts';
+import { listOpmlSubscriptions } from '#lib/server/opml-subscriptions.ts';
 import { excludeSavedPagesFeedSql } from '#lib/server/saved-pages.ts';
 import { extractInitialSubscribeUrl } from '#lib/share-target.ts';
 
@@ -80,8 +81,11 @@ export const load: PageServerLoad = async ({ locals, url }) => {
     getAllFeedHealth(snapshotAt).map((health) => [health.feedId, health]),
   );
 
+  const opmlSubscriptions = listOpmlSubscriptions();
+
   return {
     initialSubscribeUrl,
+    opmlSubscriptions,
     feeds: feeds.map((feed) => {
       const { tracked_30d: tracked30dRaw, ...feedRow } = feed;
       const redacted = redactFeedSecrets(feedRow);
