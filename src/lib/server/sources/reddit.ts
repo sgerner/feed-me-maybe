@@ -7,6 +7,7 @@ import {
   MAX_DIAGNOSTIC_ERROR_LENGTH,
   redactBoundedSecrets,
 } from '#lib/server/ai/redact.ts';
+import { applyCustomHeadersToRecord } from '#lib/server/feed-auth.ts';
 import type { ArticleBodyOrigin } from '#lib/server/feed/body-origin.ts';
 import * as feedFetcher from '#lib/server/feed/fetcher.ts';
 import {
@@ -1368,6 +1369,7 @@ export async function fetchRedditSource(
     authorization?: string;
     cookie?: string;
     userAgent?: string;
+    customHeaders?: Record<string, string>;
   } = {},
 ): Promise<FetchResult> {
   const deadline = options.deadline ?? AbortSignal.timeout(15000);
@@ -1445,6 +1447,12 @@ export async function fetchRedditSource(
     ...(options.authorization ? { Authorization: options.authorization } : {}),
     ...(options.cookie ? { Cookie: options.cookie } : {}),
   };
+  applyCustomHeadersToRecord(headers, options.customHeaders, {
+    hasAuthorization: Boolean(options.authorization),
+  });
+  const sensitiveHeaders = options.customHeaders
+    ? Object.keys(options.customHeaders)
+    : undefined;
 
   try {
     const { response } = await fetchSafe(
@@ -1456,6 +1464,9 @@ export async function fetchRedditSource(
       {
         proxyBaseUrl: options.proxyBaseUrl,
         maxBytes: MAX_JSON_RESPONSE_BYTES,
+        ...(sensitiveHeaders && sensitiveHeaders.length > 0
+          ? { sensitiveHeaders }
+          : {}),
         // Reddit and its edge providers sometimes return an HTML block
         // page. Allow that known error shape so the parser below can keep
         // its actionable user-facing message; all other types remain

@@ -1,5 +1,8 @@
 import { DOMParser } from 'linkedom';
-import { isSameHttpOrigin } from '#lib/server/feed-auth.ts';
+import {
+  applyCustomHeadersToRecord,
+  isSameHttpOrigin,
+} from '#lib/server/feed-auth.ts';
 import {
   fetchFeed,
   type DiscoveredFeedLinkResult,
@@ -536,6 +539,7 @@ async function probeSynthesizedSpecs(input: {
   authorization?: string;
   cookie?: string;
   userAgent?: string;
+  customHeaders?: Record<string, string>;
 }): Promise<DiscoveredFeedLinkResult[]> {
   const {
     specs,
@@ -547,6 +551,7 @@ async function probeSynthesizedSpecs(input: {
     authorization,
     cookie,
     userAgent,
+    customHeaders,
   } = input;
 
   const validatedSpecs: SynthesizedSpec[] = [];
@@ -592,6 +597,11 @@ async function probeSynthesizedSpecs(input: {
         ...(userAgent ? { userAgent } : {}),
         ...(forwardSensitive && authorization ? { authorization } : {}),
         ...(forwardSensitive && cookie ? { cookie } : {}),
+        ...(forwardSensitive &&
+        customHeaders &&
+        Object.keys(customHeaders).length > 0
+          ? { customHeaders }
+          : {}),
       });
 
       if (
@@ -766,6 +776,7 @@ async function fetchYoutubeChannelHtml(input: {
   authorization?: string;
   cookie?: string;
   userAgent?: string;
+  customHeaders?: Record<string, string>;
 }): Promise<
   | {
       ok: true;
@@ -790,10 +801,16 @@ async function fetchYoutubeChannelHtml(input: {
     authorization,
     cookie,
     userAgent,
+    customHeaders,
   } = input;
 
   const validatedHref = validatePublicUrl(url).href;
-  const hasSensitiveHeaders = Boolean(authorization || cookie);
+  const hasCustomHeaders = Boolean(
+    customHeaders && Object.keys(customHeaders).length > 0,
+  );
+  const hasSensitiveHeaders = Boolean(
+    authorization || cookie || hasCustomHeaders,
+  );
   const forwardSensitive =
     hasSensitiveHeaders && isSameHttpOrigin(validatedHref, initialRequestUrl);
   const headers: Record<string, string> = {
@@ -806,6 +823,13 @@ async function fetchYoutubeChannelHtml(input: {
   if (forwardSensitive && cookie) {
     headers['Cookie'] = cookie;
   }
+  if (forwardSensitive && hasCustomHeaders) {
+    applyCustomHeadersToRecord(headers, customHeaders, {
+      hasAuthorization: Boolean(authorization),
+    });
+  }
+  const sensitiveHeaders =
+    forwardSensitive && customHeaders ? Object.keys(customHeaders) : undefined;
 
   const allowedContentTypes = [
     'text/html',
@@ -825,6 +849,9 @@ async function fetchYoutubeChannelHtml(input: {
         proxyBaseUrl: proxyUrl,
         maxBytes: MAX_FEED_RESPONSE_BYTES,
         allowedContentTypes,
+        ...(sensitiveHeaders && sensitiveHeaders.length > 0
+          ? { sensitiveHeaders }
+          : {}),
       },
     );
     if (!response.ok) {
@@ -1641,6 +1668,7 @@ export async function tryDiscoverPlatformSource(input: {
   authorization?: string;
   cookie?: string;
   userAgent?: string;
+  customHeaders?: Record<string, string>;
 }): Promise<PlatformDiscoveryResult> {
   let parsed: URL;
   try {
