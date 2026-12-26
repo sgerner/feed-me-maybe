@@ -1,262 +1,135 @@
 # Architecture
 
-## System Overview
+## System overview
 
-Feed Me Maybe is a single-process, self-hosted RSS reader built on SvelteKit 3. The entire application runs as one Node.js process with an embedded SQLite database — no external services, message queues, or separate workers are required.
+Feed Me Maybe is a self-hosted, single-user RSS reader built on SvelteKit 3 and Svelte 5. One
+Node.js process serves the pages and API and runs background work. All state lives in one SQLite
+database, so there is no separate queue or database server. AI providers, ranking providers and the
+Cloudflare proxy worker are optional external services.
 
 ```
-┌─────────────────────────────────────────────────────┐
-│                  SvelteKit Server                    │
-│                                                     │
-│  ┌──────────┐  ┌──────────┐  ┌───────────────────┐  │
-│  │  Routes   │  │   API    │  │   Server Hooks    │  │
-│  │  (SSR)    │  │ Endpoints│  │  (auth, init)     │  │
-│  └────┬─────┘  └────┬─────┘  └────────┬──────────┘  │
-│       │              │                 │             │
-│       └──────────────┼─────────────────┘             │
-│                      │                               │
-│  ┌───────────────────┴───────────────────────────┐   │
-│  │              Server Library                    │   │
-│  │                                                │   │
-│  │  ┌────────┐ ┌────────┐ ┌──────┐ ┌───────────┐ │   │
-│  │  │  Auth  │ │   DB   │ │ Feed │ │    AI     │ │   │
-│  │  │Module  │ │ Module │ │Module│ │  Module   │ │   │
-│  │  └────────┘ └────────┘ └──────┘ └───────────┘ │   │
-│  │                                                │   │
-│  │  ┌────────────┐  ┌──────────────────────────┐  │   │
-│  │  │Interactions│  │       Poller             │  │   │
-│  │  │  & Scoring │  │  (15-min background)     │  │   │
-│  │  └────────────┘  └──────────────────────────┘  │   │
-│  └────────────────────────────────────────────────┘   │
-│                      │                                │
-└──────────────────────┼────────────────────────────────┘
-                       │
-              ┌────────┴────────┐
-              │   SQLite (WAL)  │
-              │  feed-me-maybe  │
-              │     .db         │
-              └─────────────────┘
+Browser (Svelte app, service worker, IndexedDB)
+      │  pages, /api/*, server-sent events
+      ▼
+SvelteKit server (hooks: database init, auth, poller start)
+      │
+      ├── routes ──► src/lib/server ──► SQLite (WAL)
+      │                    ▲
+      └── poller ──► job queue ──► feeds, publishers, AI and ranking providers, webhooks
 ```
 
-## Directory Structure
+## Directory structure
 
 ```
 src/
 ├── lib/
-│   ├── server/
-│   │   ├── ai/              # AI provider integration
-│   │   │   ├── client.ts    # OpenAI-compatible chat client + null client
-│   │   │   ├── prompts.ts   # Classification and scoring prompts
-│   │   │   └── types.ts     # AI provider, model, and article score types
-│   │   ├── auth/            # Authentication
-│   │   │   ├── password.ts  # Timing-safe password verification
-│   │   │   └── session.ts   # Session CRUD, cookie management
-│   │   ├── db/              # Database layer
-│   │   │   ├── index.ts     # SQLite connection (singleton, WAL mode)
-│   │   │   ├── migrate.ts   # CREATE TABLE IF NOT EXISTS migrations
-│   │   │   └── schema.ts    # Drizzle ORM schema definitions
-│   │   ├── feed/            # Feed ingestion
-│   │   │   ├── fetcher.ts   # RSS/Atom parsing via rss-parser
-│   │   │   └── ingester.ts  # Fetch → deduplicate → store pipeline
-│   │   ├── interactions.ts  # User interaction recording + heuristic scoring
-│   │   └── poller.ts        # Background feed polling (setInterval, 15 min)
-├── routes/
-│   ├── +layout.svelte       # App shell: top bar + sidebar navigation
-│   ├── +page.svelte         # Landing/welcome page
-│   ├── login/               # Password login page
-│   ├── onboarding/          # 4-step first-run wizard
-│   ├── today/               # Main feed view (ranked articles, paginated)
-│   ├── saved/               # Saved/bookmarked articles
-│   ├── feeds/               # Feed management (list + [id] detail)
-│   ├── articles/[id]/       # Individual article reader
-│   ├── settings/            # App settings
-│   └── api/                 # REST API endpoints
-│       ├── login/           # POST — authenticate and set session cookie
-│       ├── logout/          # POST — destroy session and clear cookie
-│       ├── feeds/           # GET/POST — list and create feeds
-│       ├── feeds/[id]/      # GET/PATCH/DELETE — feed CRUD
-│       ├── feeds/[id]/refresh/  # POST — trigger manual feed refresh
-│       ├── interactions/    # POST — record user interaction
-│       ├── settings/        # POST — upsert app setting
-│       └── ai/providers/    # GET — list supported AI providers
-├── app.css                  # Tailwind v4 + Skeleton v4 imports
-├── app.html                 # HTML document shell
-├── app.d.ts                 # App.Locals type augmentation
-└── hooks.server.ts          # Server hooks: DB init, poller start, auth guard
+│   ├── server/          # Server only
+│   │   ├── ai/          # Provider clients, prompts, processing, credential encryption
+│   │   ├── auth/        # Password, sessions, CSRF, rate limit, read tokens
+│   │   ├── db/          # Connection, runtime migrations, Drizzle schema
+│   │   ├── feed/        # Fetching, ingestion, full-text crawl, filters, job queue
+│   │   └── sources/     # Platform discovery, Reddit, web page scraping
+│   ├── client/          # Browser only
+│   ├── components/      # Svelte components
+│   ├── offline/         # Offline library and sync outbox
+│   ├── stores/          # Theme, audio player and other UI state
+│   └── *.ts, utils/     # Shared helpers (a few utils are browser only)
+├── routes/              # Pages, /api endpoints and /syndication feeds
+├── app.css              # Tailwind, Skeleton themes and design tokens
+├── sw.ts                # Service worker
+└── hooks.server.ts      # Startup, auth guard, shutdown
+reddit-proxy/            # Cloudflare Worker proxy
 ```
 
-## Data Flow
+The import and global rules for each runtime are in
+[Runtime boundaries and verification](agent-verification.md).
 
-### Feed Ingestion Pipeline
+## Background work
 
-```
-User adds feed URL
-       │
-       ▼
-POST /api/feeds → INSERT INTO feeds (id, url, ...)
-       │
-       ▼
-Background Poller (every 15 min) or Manual Refresh
-       │
-       ▼
-fetchFeed(url) — rss-parser downloads and parses XML
-       │
-       ▼
-ingestFeed() — transactional article processing:
-  1. Generate article ID (SHA-256 of URL + title, truncated to 32 chars)
-  2. Check for duplicates (unique index on feed_id + url)
-  3. Insert new articles
-  4. Update feed metadata (title, description, icon)
-  5. Record fetch log entry
-       │
-       ▼
-Articles stored in SQLite, ready for display
-```
+`poller.ts` runs a timer that queues due feeds and works through the `jobs` table. A job that fails
+is retried, and jobs interrupted by a restart are reclaimed at startup. The same loop prunes old
+history and syncs followed OPML lists.
 
-### Article Ranking
+| Job type          | Work                                        |
+| ----------------- | ------------------------------------------- |
+| `feed_fetch`      | Fetch a feed and ingest its articles        |
+| `article_crawl`   | Retrieve full text from the publisher       |
+| `ai_process`      | Analyze an article with the AI provider     |
+| `jev_process`     | Score an article with the ranking provider  |
+| `webhook_deliver` | Send a webhook event and record the attempt |
 
-```
-Article stored with heuristic_score = 0, combined_score = 0
-       │
-       ▼
-User interacts: read / save / hide / thumbs_up / thumbs_down
-       │
-       ▼
-recordInteraction() → UPDATE articles SET {flag} = 1
-       │
-       ▼
-recalculateScore():
-  base 50
-  + reads × 2
-  + saves × 8
-  - hides × 10
-  + thumbs_up × 5
-  - thumbs_down × 8
-  clamped to [0, 100]
-       │
-       ▼
-Today view: ORDER BY COALESCE(combined_score, heuristic_score, 0) DESC
-```
+The poll interval defaults to 15 minutes and can be set per feed.
 
-### AI Analysis (Optional)
+## Ingestion
+
+1. `feed/fetcher.ts` downloads and parses RSS, Atom and JSON Feed. Sources without a feed are
+   scraped from the page.
+2. `feed/ingester.ts` applies filter rules, deduplicates and stores articles in a transaction, and
+   records the fetch.
+3. Full-text, AI and ranking jobs are queued where they apply.
+4. Open browsers are told about new and updated articles over `/api/events`.
+
+An article ID is a SHA-256 hash, truncated to 32 characters, of the feed ID and the item's GUID.
+Without a GUID it uses the normalized URL and title. Refreshing a feed therefore does not reset
+read or saved state.
+
+## Ranking
+
+Each article has a heuristic score from 0 to 100:
 
 ```
-AI provider configured in settings
-       │
-       ▼
-createAiClient({ baseUrl, apiKey, model })
-       │
-       ▼
-classifyArticle(title, content) → topics, contentType, entities, summary
-scoreArticle(title, summary) → relevanceScore, noveltyScore, qualityScore
-summarizeArticle(content) → 2-3 sentence summary
-       │
-       ▼
-Results stored in article_ai_metadata table
-Displayed in article view when available
+50 + 2 (read) + 10 (saved) + 25 (thumbs up)
+   - 20 (thumbs down) - 10 (hidden)
+   + adjustment learned from earlier reactions
 ```
 
-## Component Hierarchy
+Learned preferences decay with a 45-day half-life. `scoring.ts` blends the heuristic with provider
+results into `combined_score`:
 
-```
-+layout.svelte (App Shell)
-├── Header (top bar: logo, hamburger, subtitle)
-├── Sidebar (navigation: Today, Saved, Feeds, Settings)
-│   └── Nav items with active state highlighting
-└── Main Content Area
-    ├── +page.svelte (Landing)
-    ├── login/+page.svelte (Login form)
-    ├── onboarding/+page.svelte (4-step wizard)
-    ├── today/
-    │   ├── +page.server.ts (load: paginated articles by score)
-    │   └── +page.svelte (article cards with interaction buttons)
-    ├── saved/+page.svelte (Saved articles placeholder)
-    ├── feeds/
-    │   ├── +page.svelte (Feed list + add form)
-    │   └── [id]/+page.svelte (Feed detail: edit, refresh, delete)
-    ├── articles/[id]/
-    │   ├── +page.server.ts (load: article + AI metadata, mark read)
-    │   └── +page.svelte (Article reader with AI summary)
-    └── settings/
-        └── +page.svelte (Settings placeholder)
-```
+- With a ranking provider score: 70% provider, 20% heuristic, 10% AI analysis.
+- With AI analysis only: 60% heuristic, 40% AI analysis.
+- With neither: the ranked view uses the heuristic score.
 
-## Key Design Decisions
+The ranked view also adjusts for article age (`ranking.ts`). The AI provider is configured in
+**Settings > AI** and the ranking provider (Jev or SubQ Snap) in **Settings > General**.
 
-### SQLite over PostgreSQL
+## Offline
 
-- **Single-process deployment** — no separate database server to manage
-- **WAL mode** — enables concurrent reads with a single writer, sufficient for a single-user app
-- **File-based** — trivial backup (copy the `.db` file), easy volume mounting in Docker
-- **Drizzle ORM** — provides type-safe queries with SQLite dialect support
+The service worker (`src/sw.ts`) caches the app shell. `src/lib/offline` keeps a bounded library in
+IndexedDB and an outbox of actions that are replayed when the connection returns. Signing out clears
+the library. See the [README](../README.md#offline-reading) for the limits.
 
-### Svelte 5 Runes
+## Authentication
 
-The application uses Svelte 5's rune-based reactivity (`$state`, `$derived`, `$effect`, `$props`) instead of the older `let` + reactive declarations pattern. This provides:
+- A single password comes from `APP_PASSWORD` and is compared in constant time. Failed logins are
+  rate limited.
+- A session is a random ID stored in the `sessions` table and sent as an `HttpOnly`,
+  `SameSite=Lax` cookie. It lasts 30 days and is renewed while in use.
+- State-changing requests need CSRF protection. See the
+  [Deployment Guide](deployment.md#offline-replay-and-csrf).
+- Read tokens give other feed readers read-only access to `/syndication/*` and a small set of API
+  routes. Only `/syndication/*` accepts a token in the query string. Token secrets are stored hashed.
+- Every other route needs a session, apart from login, logout and the PWA assets.
 
-- Fine-grained reactivity without compiler magic
-- Better TypeScript integration
-- Clearer mental model for state management
+A new install is sent to `/onboarding` until it is marked complete or has a feed.
 
-### Skeleton UI v4 + Tailwind CSS v4
+## Database
 
-- **Skeleton v4** provides pre-built component classes (`card`, `btn`, `input`, `badge`, `alert`) with theme support
-- **Tailwind v4** uses the new CSS-first configuration via `@import 'tailwindcss'`
-- **Cerberus theme** — dark-oriented theme configured in `app.css` via `@import '@skeletonlabs/skeleton/themes/cerberus'`
-- HTML element sets `data-theme="cerberus"` for theme activation
+`db/migrate.ts` owns the runtime schema. `db/schema.ts` (Drizzle) does not describe all of it, and
+Drizzle CLI commands must only target a scratch database.
 
-### rss-parser with Custom Fields
+| Area          | Tables                                                                          |
+| ------------- | ------------------------------------------------------------------------------- |
+| Content       | `feeds`, `articles`, `article_revisions`, `article_highlights`, `article_tags`  |
+| Search        | `article_search` (FTS5), `article_search_map`, `saved_searches`                 |
+| Ranking       | `article_ai_metadata`, `article_score_history`, `ranking_refresh_queue`         |
+| Preferences   | `user_interactions`, `user_preference_memory`, `user_preference_memory_archive` |
+| History       | `article_state_history`, `feed_fetch_logs`, `app_error_logs`                    |
+| Integrations  | `webhooks`, `webhook_deliveries`, `read_tokens`, `opml_subscriptions`           |
+| Configuration | `app_settings`, `provider_configs`, `sessions`, `jobs`, `schema_migrations`     |
 
-The feed parser extracts additional metadata beyond standard RSS/Atom fields:
+Private feed credentials, webhook secrets and AI provider keys are encrypted with a key derived from
+`APP_SECRET`.
 
-- `media:content` and `media:thumbnail` for article images
-- `dc:creator` for author attribution
-- `enclosure.url` as a fallback image source
-
-### Article Deduplication
-
-Articles are identified by a deterministic SHA-256 hash scoped to `feed_id` and `guid` when present (falling back to normalized `url` and `title`), truncated to 32 characters. Reddit Atom and `.json` fallback items share canonical `t3_`/`t1_` fullname GUIDs, and standalone legacy `reddit_<id>` GUID rows are upgraded in-place on refresh without resetting read, saved, or reaction state.
-
-## Authentication Model
-
-### Password Gate
-
-The application uses a single shared password defined via the `APP_PASSWORD` environment variable. There are no user accounts or registration.
-
-### Session Management
-
-1. **Login** — `POST /api/login` verifies the password using timing-safe comparison (`crypto.timingSafeEqual`)
-2. **Session creation** — A random UUID is generated and stored in the `sessions` table with a 24-hour expiry
-3. **Cookie** — Set as `HttpOnly; Path=/; SameSite=Lax` with `Max-Age=86400`
-4. **Validation** — `hooks.server.ts` reads the cookie on every request, validates the session against the database, and sets `event.locals.sessionId`
-5. **Auth guard** — All routes except `/login`, `/api/login`, and `/api/logout` require a valid session. API routes return 401 JSON; page routes redirect to `/login`
-
-### First-Run Detection
-
-On first launch, the `app_settings` table has no `setup_complete` entry. After login, users are redirected to `/onboarding` to complete the 4-step setup wizard. The wizard sets `setup_complete = true` in `app_settings`, after which normal navigation is allowed.
-
-## Database Schema
-
-### Core Tables
-
-| Table                    | Purpose                                                            |
-| ------------------------ | ------------------------------------------------------------------ |
-| `sessions`               | Auth sessions (id, user_id, created_at, expires_at)                |
-| `app_settings`           | Key-value store for app configuration                              |
-| `feeds`                  | RSS/Atom feed definitions, fetch status, and per-feed proxy toggle |
-| `articles`               | Stored articles with interaction flags and scores                  |
-| `article_ai_metadata`    | AI-generated analysis per article                                  |
-| `feed_fetch_logs`        | Historical fetch results per feed                                  |
-| `app_error_logs`         | Persisted application/server errors for troubleshooting            |
-| `jobs`                   | Background job queue (feed_fetch, ai_process, memory_summarize)    |
-| `user_interactions`      | Interaction event log for scoring                                  |
-| `user_preference_memory` | Learned user preferences for AI ranking                            |
-
-### Key Indexes
-
-- `idx_articles_feed_id` — articles by feed
-- `idx_articles_published_at` — articles by publication date (DESC)
-- `idx_articles_feed_url_noguid` — conditional unique constraint for URL and title deduplication when `guid` is empty
-- `idx_fetch_logs_feed_id` — fetch logs by feed
-- `idx_jobs_status` — jobs by status and scheduled time
-- `idx_interactions_article` — interactions by article
+SQLite in WAL mode fits a single-user, single-process app: nothing else to run, and
+[backup](backup-restore.md) is a file copy taken while the app is stopped.
