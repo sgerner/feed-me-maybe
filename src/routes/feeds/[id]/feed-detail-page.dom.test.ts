@@ -4043,4 +4043,143 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
       { unsnoozed: true },
     );
   });
+
+  it('previews draft per-feed filter rules, marks preview stale on edit, handles empty feeds, and surfaces validation errors', async () => {
+    const target = mountFeedDetail({
+      feed: {
+        id: 'feed-1',
+        title: 'Alpha Feed',
+        url: 'https://alpha.example.com/rss.xml',
+        category: 'Engineering',
+        enabled: 1,
+        hide_globally: 0,
+        snoozed_until: null,
+        error_count: 0,
+      },
+    });
+
+    const settingsBtn = findButtonByText(target, 'Settings');
+    settingsBtn.click();
+    await flushUi();
+
+    const blockTextarea =
+      target.querySelector<HTMLTextAreaElement>('#feed-block-rules')!;
+    const testButton = target.querySelector<HTMLButtonElement>(
+      '#feed-test-filter-rules-trigger',
+    )!;
+    expect(blockTextarea).not.toBeNull();
+    expect(testButton).not.toBeNull();
+    expect(testButton.getAttribute('aria-expanded')).toBe('false');
+
+    blockTextarea.value = 'title:Sponsored';
+    blockTextarea.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          evaluatedCount: 5,
+          articleLimit: 200,
+          sampleLimit: 20,
+          totalMatched: 1,
+          counts: {
+            hiddenByBlock: 1,
+            hiddenByKeep: 0,
+            autoSaved: 0,
+            markedRead: 0,
+            unchanged: 4,
+          },
+          samples: [
+            {
+              articleId: 'art-1',
+              title: 'Sponsored release',
+              outcome: 'hidden_by_block',
+              ruleScope: 'feed',
+              matchedRule: 'title:Sponsored',
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+
+    testButton.click();
+    await vi.waitFor(() => {
+      svelteClient.flushSync();
+      const panel = target.querySelector<HTMLElement>(
+        '#feed-filter-rules-preview-panel',
+      );
+      expect(panel?.textContent).toContain('Sponsored release');
+    });
+
+    const panel = target.querySelector<HTMLElement>(
+      '#feed-filter-rules-preview-panel',
+    )!;
+    expect(testButton.getAttribute('aria-expanded')).toBe('true');
+    expect(panel.textContent).toContain('Hidden (block)');
+    expect(panel.textContent).toContain('Feed rule');
+    expect(panel.textContent).toContain('title:Sponsored');
+    expect(panel.textContent).not.toContain('Preview is outdated');
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledWith(
+      '/api/feeds/feed-1/preview-rules',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          block_rules: 'title:Sponsored',
+          keep_rules: '',
+          mark_read_rules: '',
+          auto_save_rules: '',
+        }),
+      }),
+    );
+
+    // Editing textarea marks preview stale
+    blockTextarea.value = 'title:Sponsored\nauthor:Bot';
+    blockTextarea.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+    expect(panel.textContent).toContain('Preview is outdated');
+
+    // Empty feed response shows clear empty-state message
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          evaluatedCount: 0,
+          articleLimit: 200,
+          sampleLimit: 20,
+          totalMatched: 0,
+          counts: {
+            hiddenByBlock: 0,
+            hiddenByKeep: 0,
+            autoSaved: 0,
+            markedRead: 0,
+            unchanged: 0,
+          },
+          samples: [],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    testButton.click();
+    await vi.waitFor(() => {
+      svelteClient.flushSync();
+      expect(panel.textContent).toContain('no recent stored articles');
+    });
+
+    // Validation 400 surfaces field error on block_rules
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          error: 'Combined filter rules must be 4000 characters or fewer.',
+          field: 'block_rules',
+        }),
+        { status: 400, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    testButton.click();
+    await vi.waitFor(() => {
+      svelteClient.flushSync();
+      expect(blockTextarea.getAttribute('aria-invalid')).toBe('true');
+      expect(panel.textContent).toContain('4000 characters or fewer');
+    });
+  });
 });

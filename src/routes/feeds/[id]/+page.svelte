@@ -5,7 +5,9 @@
   import ArticleList from '#lib/components/ArticleList.svelte';
   import ArticleSortPills from '#lib/components/ArticleSortPills.svelte';
   import FeedConfirmDialog from '#lib/components/FeedConfirmDialog.svelte';
+  import FilterRulePreviewPanel from '#lib/components/FilterRulePreviewPanel.svelte';
   import OpmlImportPreviewModal from '#lib/components/OpmlImportPreviewModal.svelte';
+  import type { FilterRulePreviewResponse } from '#lib/filter-rule-preview.ts';
   import SpinnerButton from '#lib/components/SpinnerButton.svelte';
   import {
     createOpmlImportController,
@@ -531,6 +533,25 @@
   let previewPreviouslyFocused: HTMLElement | null = null;
   let previewRestoreFocusOnClose = true;
   let reloadButtonEl = $state<HTMLButtonElement | null>(null);
+  let filterPreviewOpen = $state(false);
+  let filterPreviewLoading = $state(false);
+  let filterPreviewError = $state('');
+  let filterPreviewResult = $state<FilterRulePreviewResponse | null>(null);
+  let filterPreviewSnapshot = $state<{
+    blockRules: string;
+    keepRules: string;
+    markReadRules: string;
+    autoSaveRules: string;
+  } | null>(null);
+  let filterPreviewTriggerEl = $state<HTMLButtonElement | null>(null);
+  const filterPreviewStale = $derived(
+    filterPreviewResult !== null &&
+      filterPreviewSnapshot !== null &&
+      (blockRules !== filterPreviewSnapshot.blockRules ||
+        keepRules !== filterPreviewSnapshot.keepRules ||
+        markReadRules !== filterPreviewSnapshot.markReadRules ||
+        autoSaveRules !== filterPreviewSnapshot.autoSaveRules),
+  );
   let urlCandidates = $state<DiscoveredCandidateOption[]>([]);
   let selectedCandidateUrl = $state('');
   let submittedDiscoveryUrl = $state('');
@@ -1426,6 +1447,10 @@
       showPreviewDrawer = false;
       previewResult = null;
       previewError = '';
+      filterPreviewOpen = false;
+      filterPreviewResult = null;
+      filterPreviewError = '';
+      filterPreviewSnapshot = null;
       showSettings = pageStore.url?.searchParams?.get('settings') === '1';
     } else {
       untrack(() => {
@@ -2907,6 +2932,79 @@
     if (!showPreviewDrawer) return;
     previewRestoreFocusOnClose = options.restoreFocus ?? true;
     showPreviewDrawer = false;
+  }
+
+  async function runFilterRulesPreview(triggerEl?: HTMLElement | null) {
+    if (filterPreviewLoading || saving) return;
+    const focusGuard = createFocusGuard(
+      triggerEl ?? (() => filterPreviewTriggerEl),
+    );
+    const snapshot = {
+      blockRules,
+      keepRules,
+      markReadRules,
+      autoSaveRules,
+    };
+    filterPreviewOpen = true;
+    filterPreviewLoading = true;
+    filterPreviewError = '';
+    try {
+      const res = await fetchWithCsrf(
+        `/api/feeds/${pageData.feedId}/preview-rules`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            block_rules: snapshot.blockRules,
+            keep_rules: snapshot.keepRules,
+            mark_read_rules: snapshot.markReadRules,
+            auto_save_rules: snapshot.autoSaveRules,
+          }),
+        },
+      );
+      const data = (await res.json().catch(() => null)) as
+        (FilterRulePreviewResponse & { error?: string; field?: string }) | null;
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        filterPreviewResult = null;
+        filterPreviewError =
+          'Session expired — sign in to preview filter rules.';
+        return;
+      }
+      if (!res.ok || !data || typeof data.evaluatedCount !== 'number') {
+        filterPreviewResult = null;
+        const message = data?.error || 'Could not preview filter rules.';
+        filterPreviewError = message;
+        if (data?.field) {
+          saveError = message;
+          saveErrorField = inferSaveErrorField(data.field, message);
+        }
+        return;
+      }
+      clearSessionExpired();
+      sessionExpired = false;
+      if (
+        saveErrorField === 'block_rules' ||
+        saveErrorField === 'keep_rules' ||
+        saveErrorField === 'mark_read_rules' ||
+        saveErrorField === 'auto_save_rules'
+      ) {
+        saveError = '';
+        saveErrorField = null;
+      }
+      filterPreviewResult = data;
+      filterPreviewSnapshot = snapshot;
+    } catch {
+      filterPreviewResult = null;
+      filterPreviewError = 'Could not preview filter rules.';
+    } finally {
+      filterPreviewLoading = false;
+      await tick();
+      if (!unmounted) {
+        focusGuard.retain();
+      }
+    }
   }
 
   $effect(() => {
@@ -5348,6 +5446,44 @@
             <code>author:</code>, <code>url:</code>, <code>tag:</code>.
           </span>
         </label>
+        <div class="md:col-span-2">
+          <div class="flex flex-wrap items-center gap-2">
+            <button
+              bind:this={filterPreviewTriggerEl}
+              id="feed-test-filter-rules-trigger"
+              type="button"
+              class="btn preset-filled-surface-200-800 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
+              aria-disabled={filterPreviewLoading || saving}
+              aria-busy={filterPreviewLoading}
+              aria-expanded={filterPreviewOpen}
+              aria-controls="feed-filter-rules-preview-panel"
+              onclick={(event) => {
+                if (
+                  guardAriaDisabledClick(event, filterPreviewLoading || saving)
+                ) {
+                  return;
+                }
+                void runFilterRulesPreview(event.currentTarget);
+              }}
+              onkeydown={(event) =>
+                guardAriaDisabledKeydown(event, filterPreviewLoading || saving)}
+            >
+              {filterPreviewLoading ? 'Testing…' : 'Test rules'}
+            </button>
+          </div>
+          <FilterRulePreviewPanel
+            id="feed-filter-rules-preview-panel"
+            open={filterPreviewOpen}
+            loading={filterPreviewLoading}
+            error={filterPreviewError}
+            result={filterPreviewResult}
+            stale={filterPreviewStale}
+            emptyMessage="This feed has no recent stored articles yet. Refresh this feed to test rules against stored items."
+            onClose={() => {
+              filterPreviewOpen = false;
+            }}
+          />
+        </div>
         {#if validatedBlogrollUrl}
           <div
             class="flex flex-col gap-3 rounded-none border p-4 md:col-span-2 md:flex-row md:items-center md:justify-between"

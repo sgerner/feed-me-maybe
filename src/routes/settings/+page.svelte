@@ -4,7 +4,9 @@
   import ThemeChooser from '#lib/components/ThemeChooser.svelte';
   import OpmlImportPreviewModal from '#lib/components/OpmlImportPreviewModal.svelte';
   import OpmlImportSummary from '#lib/components/OpmlImportSummary.svelte';
+  import FilterRulePreviewPanel from '#lib/components/FilterRulePreviewPanel.svelte';
   import SpinnerButton from '#lib/components/SpinnerButton.svelte';
+  import type { FilterRulePreviewResponse } from '#lib/filter-rule-preview.ts';
   import { ARTICLE_OPEN_MODES } from '#lib/constants/article-open-modes.ts';
   import { THEMES } from '#lib/stores/theme.svelte.ts';
   import {
@@ -86,6 +88,27 @@
     | null
   >(null);
   let saveGlobalFilterRulesButtonEl = $state<HTMLButtonElement | null>(null);
+  let testGlobalFilterRulesButtonEl = $state<HTMLButtonElement | null>(null);
+  let globalFilterPreviewOpen = $state(false);
+  let globalFilterPreviewLoading = $state(false);
+  let globalFilterPreviewError = $state('');
+  let globalFilterPreviewResult = $state<FilterRulePreviewResponse | null>(
+    null,
+  );
+  let globalFilterPreviewSnapshot = $state<{
+    blockRules: string;
+    keepRules: string;
+    markReadRules: string;
+    autoSaveRules: string;
+  } | null>(null);
+  const globalFilterPreviewStale = $derived(
+    globalFilterPreviewResult !== null &&
+      globalFilterPreviewSnapshot !== null &&
+      (globalBlockRules !== globalFilterPreviewSnapshot.blockRules ||
+        globalKeepRules !== globalFilterPreviewSnapshot.keepRules ||
+        globalMarkReadRules !== globalFilterPreviewSnapshot.markReadRules ||
+        globalAutoSaveRules !== globalFilterPreviewSnapshot.autoSaveRules),
+  );
   const globalFilterRulesDirty = $derived(
     globalBlockRules !== savedGlobalBlockRules ||
       globalKeepRules !== savedGlobalKeepRules ||
@@ -180,6 +203,72 @@
       globalFilterRulesError = 'Could not save global filter rules.';
     } finally {
       savingGlobalFilterRules = false;
+      await tick();
+      focusGuard.retain();
+    }
+  }
+
+  async function runGlobalFilterRulesPreview(triggerEl?: HTMLElement | null) {
+    if (globalFilterPreviewLoading || savingGlobalFilterRules) return;
+    const focusGuard = createFocusGuard(
+      triggerEl ?? (() => testGlobalFilterRulesButtonEl),
+    );
+    const snapshot = {
+      blockRules: globalBlockRules,
+      keepRules: globalKeepRules,
+      markReadRules: globalMarkReadRules,
+      autoSaveRules: globalAutoSaveRules,
+    };
+    globalFilterPreviewOpen = true;
+    globalFilterPreviewLoading = true;
+    globalFilterPreviewError = '';
+    globalFilterRulesError = '';
+    globalFilterRulesErrorField = null;
+    try {
+      const response = await fetchWithCsrf('/api/settings/preview-rules', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          global_block_rules: snapshot.blockRules,
+          global_keep_rules: snapshot.keepRules,
+          global_mark_read_rules: snapshot.markReadRules,
+          global_auto_save_rules: snapshot.autoSaveRules,
+        }),
+      });
+      const result = (await response.json().catch(() => null)) as
+        (FilterRulePreviewResponse & { error?: string; field?: string }) | null;
+      if (
+        !response.ok ||
+        !result ||
+        typeof result.evaluatedCount !== 'number'
+      ) {
+        globalFilterPreviewResult = null;
+        const message =
+          result?.error || 'Could not preview global filter rules.';
+        globalFilterPreviewError = message;
+        const mappedField =
+          result?.field === 'global_keep_rules'
+            ? 'global_keep_rules'
+            : result?.field === 'global_mark_read_rules'
+              ? 'global_mark_read_rules'
+              : result?.field === 'global_auto_save_rules'
+                ? 'global_auto_save_rules'
+                : result?.field === 'global_block_rules'
+                  ? 'global_block_rules'
+                  : null;
+        if (mappedField) {
+          globalFilterRulesError = message;
+          globalFilterRulesErrorField = mappedField;
+        }
+        return;
+      }
+      globalFilterPreviewResult = result;
+      globalFilterPreviewSnapshot = snapshot;
+    } catch {
+      globalFilterPreviewResult = null;
+      globalFilterPreviewError = 'Could not preview global filter rules.';
+    } finally {
+      globalFilterPreviewLoading = false;
       await tick();
       focusGuard.retain();
     }
@@ -1297,6 +1386,34 @@
         >
           {savingGlobalFilterRules ? 'Saving…' : 'Save global filter rules'}
         </button>
+        <button
+          bind:this={testGlobalFilterRulesButtonEl}
+          id="test-global-filter-rules-trigger"
+          type="button"
+          class="btn preset-filled-surface-200-800 inline-flex min-h-11 items-center gap-2 text-sm aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
+          aria-disabled={globalFilterPreviewLoading || savingGlobalFilterRules}
+          aria-busy={globalFilterPreviewLoading}
+          aria-expanded={globalFilterPreviewOpen}
+          aria-controls="global-filter-rules-preview-panel"
+          onclick={(event) => {
+            if (
+              guardAriaDisabledClick(
+                event,
+                globalFilterPreviewLoading || savingGlobalFilterRules,
+              )
+            ) {
+              return;
+            }
+            void runGlobalFilterRulesPreview(event.currentTarget);
+          }}
+          onkeydown={(event) =>
+            guardAriaDisabledKeydown(
+              event,
+              globalFilterPreviewLoading || savingGlobalFilterRules,
+            )}
+        >
+          {globalFilterPreviewLoading ? 'Testing…' : 'Test rules'}
+        </button>
         {#if !savingGlobalFilterRules && !globalFilterRulesError && globalFilterRulesMessage}
           <p
             id="global-filter-rules-status"
@@ -1308,6 +1425,19 @@
           </p>
         {/if}
       </div>
+      <FilterRulePreviewPanel
+        id="global-filter-rules-preview-panel"
+        open={globalFilterPreviewOpen}
+        loading={globalFilterPreviewLoading}
+        error={globalFilterPreviewError}
+        result={globalFilterPreviewResult}
+        stale={globalFilterPreviewStale}
+        showFeedTitle={true}
+        emptyMessage="No recent stored articles found across active feeds."
+        onClose={() => {
+          globalFilterPreviewOpen = false;
+        }}
+      />
     </div>
   </section>
 

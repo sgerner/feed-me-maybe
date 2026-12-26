@@ -4,6 +4,13 @@ import { settlePendingAiMetadataIfIneligibleForArticles } from '#lib/server/ai/e
 import { parseJsonTextArray, stripHtml } from '#lib/server/normalization.ts';
 import { isArticleExemptFromAutoHide } from '#lib/server/preferences.ts';
 import {
+  FILTER_RULE_PREVIEW_ARTICLE_LIMIT,
+  FILTER_RULE_PREVIEW_SAMPLE_LIMIT,
+  type FilterRulePreviewCounts,
+  type FilterRulePreviewResponse,
+  type FilterRulePreviewSample,
+} from '#lib/filter-rule-preview.ts';
+import {
   sanitizeMuteRuleValue,
   type MuteRuleField,
 } from '#lib/utils/article-tags.ts';
@@ -739,6 +746,152 @@ export function evaluateCombinedActionFilterRules(
     extractArticleFilterFields(article),
     parsed,
   );
+}
+
+export type ParsedFilterRuleSet = {
+  blockRules: ParsedFilterRule[];
+  keepRules: ParsedFilterRule[];
+  markReadRules: ParsedFilterRule[];
+  autoSaveRules: ParsedFilterRule[];
+};
+
+export function parseFilterRuleSet(
+  input: FeedFilterRulesInput,
+): ParsedFilterRuleSet {
+  return {
+    blockRules: parseFilterRules(input.blockRules),
+    keepRules: parseFilterRules(input.keepRules),
+    markReadRules: parseFilterRules(input.markReadRules),
+    autoSaveRules: parseFilterRules(input.autoSaveRules),
+  };
+}
+
+export type FilterRulePreviewCandidate = FilterRuleArticleInput & {
+  feedId?: string;
+  feedTitle?: string;
+  feedRules: ParsedFilterRuleSet;
+};
+
+/**
+ * Pure read-only dry-run evaluator for per-feed and global filter rules.
+ * Mirrors ingestion precedence:
+ * 1. `evaluateCombinedFilterRules` runs first (feed block > feed keep > global keep > global block).
+ * 2. `evaluateCombinedActionFilterRules` runs only on non-hidden articles
+ *    (feed auto-save > global auto-save > feed mark-read > global mark-read).
+ */
+export function previewFilterRulesOnArticles(
+  articles: readonly FilterRulePreviewCandidate[],
+  globalRules: ParsedFilterRuleSet,
+  options: {
+    articleLimit?: number;
+    sampleLimit?: number;
+  } = {},
+): FilterRulePreviewResponse {
+  const articleLimit =
+    options.articleLimit ?? FILTER_RULE_PREVIEW_ARTICLE_LIMIT;
+  const sampleLimit = options.sampleLimit ?? FILTER_RULE_PREVIEW_SAMPLE_LIMIT;
+
+  const counts: FilterRulePreviewCounts = {
+    hiddenByBlock: 0,
+    hiddenByKeep: 0,
+    autoSaved: 0,
+    markedRead: 0,
+    unchanged: 0,
+  };
+  const samples: FilterRulePreviewSample[] = [];
+
+  for (const article of articles) {
+    const title =
+      (article.title || '').trim() || (article.url || '').trim() || 'Untitled';
+    const hideDecision = evaluateCombinedFilterRules(article, {
+      feedBlockRules: article.feedRules.blockRules,
+      feedKeepRules: article.feedRules.keepRules,
+      globalBlockRules: globalRules.blockRules,
+      globalKeepRules: globalRules.keepRules,
+    });
+
+    if (hideDecision.hide) {
+      const outcome =
+        hideDecision.ruleType === 'block'
+          ? 'hidden_by_block'
+          : 'hidden_by_keep';
+      if (outcome === 'hidden_by_block') {
+        counts.hiddenByBlock += 1;
+      } else {
+        counts.hiddenByKeep += 1;
+      }
+      if (samples.length < sampleLimit) {
+        samples.push({
+          articleId: article.id,
+          title,
+          ...(article.feedId ? { feedId: article.feedId } : {}),
+          ...(article.feedTitle !== undefined
+            ? { feedTitle: article.feedTitle }
+            : {}),
+          outcome,
+          ruleScope: hideDecision.ruleScope,
+          matchedRule: hideDecision.matchedRule,
+        });
+      }
+      continue;
+    }
+
+    const actionDecision = evaluateCombinedActionFilterRules(article, {
+      feedAutoSaveRules: article.feedRules.autoSaveRules,
+      globalAutoSaveRules: globalRules.autoSaveRules,
+      feedMarkReadRules: article.feedRules.markReadRules,
+      globalMarkReadRules: globalRules.markReadRules,
+    });
+
+    if (actionDecision.action === 'auto_save') {
+      counts.autoSaved += 1;
+      if (samples.length < sampleLimit) {
+        samples.push({
+          articleId: article.id,
+          title,
+          ...(article.feedId ? { feedId: article.feedId } : {}),
+          ...(article.feedTitle !== undefined
+            ? { feedTitle: article.feedTitle }
+            : {}),
+          outcome: 'auto_saved',
+          ruleScope: actionDecision.ruleScope,
+          matchedRule: actionDecision.matchedRule,
+        });
+      }
+    } else if (actionDecision.action === 'mark_read') {
+      counts.markedRead += 1;
+      if (samples.length < sampleLimit) {
+        samples.push({
+          articleId: article.id,
+          title,
+          ...(article.feedId ? { feedId: article.feedId } : {}),
+          ...(article.feedTitle !== undefined
+            ? { feedTitle: article.feedTitle }
+            : {}),
+          outcome: 'marked_read',
+          ruleScope: actionDecision.ruleScope,
+          matchedRule: actionDecision.matchedRule,
+        });
+      }
+    } else {
+      counts.unchanged += 1;
+    }
+  }
+
+  const totalMatched =
+    counts.hiddenByBlock +
+    counts.hiddenByKeep +
+    counts.autoSaved +
+    counts.markedRead;
+
+  return {
+    evaluatedCount: articles.length,
+    articleLimit,
+    sampleLimit,
+    totalMatched,
+    counts,
+    samples,
+  };
 }
 
 export function getGlobalFilterRules(db: Database.Database): {
