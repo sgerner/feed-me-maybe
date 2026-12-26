@@ -7213,4 +7213,261 @@ describe('weekly digest', () => {
       clientSpy.mockRestore();
     }
   });
+
+  it('excludes actively snoozed articles from LLM prompts, live/cached digests, hydrated snapshots, and digest neighbors until expired or unsnoozed', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const aiRuntime = await import('#lib/server/ai/runtime.ts');
+    const { getCachedDigestNeighbors, getWeeklyDigestArticles } =
+      await import('./digest');
+    const db = getDb();
+    const now = Date.now();
+    const hourMs = 60 * 60 * 1000;
+
+    db.prepare(
+      'INSERT INTO provider_configs (id, provider_id, model_id, custom_base_url, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'snooze-digest-cfg',
+      'custom',
+      'gpt-4o-mini',
+      'http://127.0.0.1:11434/v1',
+      now,
+      now,
+    );
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'true', ?)",
+    ).run(now);
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, category, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-snooze-digest',
+      'https://example.com/snooze-digest.xml',
+      'Snooze Digest Feed',
+      'Tech',
+      now,
+      now,
+    );
+
+    const insertArticle = (
+      id: string,
+      title: string,
+      score: number,
+      snoozedUntil: number | null,
+    ) => {
+      const publishedAt = now - 2 * hourMs;
+      db.prepare(
+        `INSERT INTO articles
+           (id, feed_id, url, title, summary, read, saved, hidden, snoozed_until, published_at, fetched_at, heuristic_score, combined_score, created_at, updated_at)
+         VALUES (?, 'feed-snooze-digest', ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        id,
+        `https://example.com/${id}`,
+        title,
+        `Summary for ${title}`,
+        snoozedUntil,
+        publishedAt,
+        publishedAt,
+        score,
+        score,
+        now,
+        now,
+      );
+    };
+
+    insertArticle('art-top', 'Top Visible Story', 95, null);
+    insertArticle(
+      'art-snoozed',
+      'Snoozed Story Should Hide',
+      90,
+      now + 24 * hourMs,
+    );
+    insertArticle('art-expired', 'Expired Snooze Story', 85, now);
+    insertArticle('art-bottom', 'Bottom Visible Story', 80, null);
+
+    const capturedPrompts: string[] = [];
+    const completeChatWithMeta = vi.fn(
+      async (_systemPrompt: string, userPrompt: string) => {
+        capturedPrompts.push(userPrompt);
+        const includeSnoozed = userPrompt.includes('art-snoozed');
+        const storyIds = includeSnoozed
+          ? ['art-top', 'art-snoozed', 'art-expired', 'art-bottom']
+          : ['art-top', 'art-expired', 'art-bottom'];
+        return {
+          text: JSON.stringify({
+            headline: 'Weekly Digest',
+            summary: 'Digest summary.',
+            takeaways: ['Key updates this week.'],
+            topSignal: storyIds.map((articleId) => ({
+              articleId,
+              reason: `Reason for ${articleId}.`,
+              status: 'new',
+            })),
+            worthYourTime: [],
+            whatChanged: [],
+            uncertainty: [],
+            themes: [
+              {
+                name: 'Updates',
+                summary: 'Key updates.',
+                articleIds: storyIds,
+              },
+            ],
+          }),
+          model: 'gpt-4o-mini',
+          finishReason: 'stop',
+        };
+      },
+    );
+
+    const clientSpy = vi
+      .spyOn(aiRuntime, 'getConfiguredAiClient')
+      .mockResolvedValue({
+        isReasoning: false,
+        completeChatWithMeta,
+      } as unknown as Awaited<
+        ReturnType<typeof aiRuntime.getConfiguredAiClient>
+      >);
+
+    try {
+      // 1. Live global digest excludes actively snoozed article from LLM prompt and topStories,
+      //    while keeping expired (snoozed_until === now) and unsnoozed articles.
+      const liveGlobal = await getWeeklyDigestArticles({
+        now,
+        windowDays: 7,
+        forceRefresh: true,
+      });
+      expect(liveGlobal.aiGenerated).toBe(true);
+      expect(capturedPrompts).toHaveLength(1);
+      expect(capturedPrompts[0]).not.toContain('art-snoozed');
+      expect(capturedPrompts[0]).not.toContain('Snoozed Story Should Hide');
+      expect(capturedPrompts[0]).toContain('art-top');
+      expect(capturedPrompts[0]).toContain('art-expired');
+      expect(capturedPrompts[0]).toContain('art-bottom');
+      expect(liveGlobal.topStories.map((story) => story.article.id)).toEqual([
+        'art-top',
+        'art-expired',
+        'art-bottom',
+      ]);
+
+      // Cached global digest also excludes the snoozed article.
+      const cachedGlobal = await getWeeklyDigestArticles({
+        now,
+        windowDays: 7,
+      });
+      expect(cachedGlobal.cacheHit).toBe(true);
+      expect(cachedGlobal.topStories.map((story) => story.article.id)).toEqual([
+        'art-top',
+        'art-expired',
+        'art-bottom',
+      ]);
+
+      // 2. Scoped (feed and category) digests also exclude the actively snoozed article.
+      const scopedFeed = await getWeeklyDigestArticles({
+        now,
+        windowDays: 7,
+        feedId: 'feed-snooze-digest',
+        forceRefresh: true,
+      });
+      expect(scopedFeed.topStories.map((story) => story.article.id)).toEqual([
+        'art-top',
+        'art-expired',
+        'art-bottom',
+      ]);
+      expect(capturedPrompts[1]).not.toContain('art-snoozed');
+
+      const scopedCategory = await getWeeklyDigestArticles({
+        now,
+        windowDays: 7,
+        category: 'Tech',
+        forceRefresh: true,
+      });
+      expect(
+        scopedCategory.topStories.map((story) => story.article.id),
+      ).toEqual(['art-top', 'art-expired', 'art-bottom']);
+      expect(capturedPrompts[2]).not.toContain('art-snoozed');
+
+      // 3. Cached digest neighbors skip actively snoozed articles in both global and scoped caches.
+      expect(getCachedDigestNeighbors('art-top', 7)).toEqual({
+        previous: null,
+        next: 'art-expired',
+      });
+      expect(getCachedDigestNeighbors('art-expired', 7)).toEqual({
+        previous: 'art-top',
+        next: 'art-bottom',
+      });
+      expect(
+        getCachedDigestNeighbors('art-top', {
+          windowDays: 7,
+          feedId: 'feed-snooze-digest',
+        }),
+      ).toEqual({
+        previous: null,
+        next: 'art-expired',
+      });
+      expect(
+        getCachedDigestNeighbors('art-top', {
+          windowDays: 7,
+          category: 'Tech',
+        }),
+      ).toEqual({
+        previous: null,
+        next: 'art-expired',
+      });
+
+      // 4. Snoozing an article AFTER snapshot creation removes it immediately from snapshot hydration
+      //    and from cached digest neighbors.
+      db.prepare('UPDATE articles SET snoozed_until = ? WHERE id = ?').run(
+        Date.now() + 24 * hourMs,
+        'art-expired',
+      );
+      const hydratedAfterSnooze = await getWeeklyDigestArticles({
+        windowDays: 7,
+        signature: liveGlobal.signature,
+      });
+      expect(
+        hydratedAfterSnooze.topStories.map((story) => story.article.id),
+      ).toEqual(['art-top', 'art-bottom']);
+      expect(getCachedDigestNeighbors('art-top', 7)).toEqual({
+        previous: null,
+        next: 'art-bottom',
+      });
+
+      // 5. Unsnoozing art-expired and letting art-snoozed expire brings both back in snapshots,
+      //    live digests, and digest neighbors.
+      db.prepare('UPDATE articles SET snoozed_until = NULL WHERE id = ?').run(
+        'art-expired',
+      );
+      const hydratedAfterUnsnooze = await getWeeklyDigestArticles({
+        windowDays: 7,
+        signature: liveGlobal.signature,
+      });
+      expect(
+        hydratedAfterUnsnooze.topStories.map((story) => story.article.id),
+      ).toEqual(['art-top', 'art-expired', 'art-bottom']);
+
+      const laterNow = now + 25 * hourMs;
+      db.prepare('UPDATE articles SET snoozed_until = ? WHERE id = ?').run(
+        now - 1000,
+        'art-snoozed',
+      );
+      const liveAfterExpiry = await getWeeklyDigestArticles({
+        now: laterNow,
+        windowDays: 7,
+        forceRefresh: true,
+      });
+      expect(capturedPrompts[3]).toContain('art-snoozed');
+      expect(
+        liveAfterExpiry.topStories.map((story) => story.article.id),
+      ).toEqual(['art-top', 'art-snoozed', 'art-expired', 'art-bottom']);
+      expect(getCachedDigestNeighbors('art-top', 7)).toEqual({
+        previous: null,
+        next: 'art-snoozed',
+      });
+      expect(getCachedDigestNeighbors('art-snoozed', 7)).toEqual({
+        previous: 'art-top',
+        next: 'art-expired',
+      });
+    } finally {
+      clientSpy.mockRestore();
+    }
+  });
 });
