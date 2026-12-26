@@ -3070,6 +3070,7 @@ function queryWindowArticles(
   windowStart: number,
   windowEnd: number,
   scope?: DigestScope,
+  now = Date.now(),
 ): DigestArticleRow[] {
   const whereParts = [
     'f.enabled = 1',
@@ -3078,7 +3079,7 @@ function queryWindowArticles(
     'COALESCE(a.published_at, a.fetched_at) >= ?',
     'COALESCE(a.published_at, a.fetched_at) <= ?',
   ];
-  const params: Array<string | number> = [windowEnd, windowStart, windowEnd];
+  const params: Array<string | number> = [now, windowStart, windowEnd];
   const cleanCategory = normalizeScopeValue(scope?.category);
   const cleanFeedId = normalizeScopeValue(scope?.feedId);
   if (cleanCategory) {
@@ -3586,7 +3587,13 @@ export async function getWeeklyDigestArticles(
   const scope: DigestScope = { category, feedId };
   const windowStart = now - windowDays * DAY_MS;
   const windowEnd = now;
-  const windowArticles = queryWindowArticles(db, windowStart, windowEnd, scope);
+  const windowArticles = queryWindowArticles(
+    db,
+    windowStart,
+    windowEnd,
+    scope,
+    now,
+  );
   const pureHideOnOpenIds = getWindowPureHideOnOpenArticleIds(
     windowArticles,
     db,
@@ -4855,6 +4862,16 @@ export function getCachedOfflineDigests(
     const { list: allFeeds } = ensureFeedsMeta();
     const feedCounts = new Int32Array(allFeeds.length);
 
+    // Probe only this snapshot's ids: articles has no snoozed_until index.
+    const snoozedIds = new Set(
+      db
+        .prepare(
+          'SELECT id FROM articles WHERE id IN (SELECT value FROM json_each(?)) AND snoozed_until > ?',
+        )
+        .pluck()
+        .all(JSON.stringify(rawIds), Date.now()) as string[],
+    );
+
     const stamp = nextStamp();
     const topWindowIds: string[] = [];
     const hiddenReadCandidates: string[] = [];
@@ -4873,7 +4890,7 @@ export function getCachedOfflineDigests(
       const raw = rawIds[i];
       if (typeof raw !== 'string') continue;
       const id = trimIdFast(raw);
-      if (!id) continue;
+      if (!id || snoozedIds.has(id)) continue;
       const entry = statsEntryById.get(id);
       if (!entry || seenStamp[entry.idx] === stamp) continue;
       seenStamp[entry.idx] = stamp;
@@ -5569,7 +5586,7 @@ export function getCachedDigestNeighbors(
       `
       SELECT COALESCE(a.published_at, a.fetched_at) AS effective_ts,
              a.read, a.hidden, a.thumbs_down, a.rejected, a.cleared_at,
-             f.enabled AS feed_enabled
+             a.snoozed_until, f.enabled AS feed_enabled
       FROM articles a
       JOIN feeds f ON f.id = a.feed_id
       WHERE a.id = ?
@@ -5583,6 +5600,7 @@ export function getCachedDigestNeighbors(
         thumbs_down: number;
         rejected: number | null;
         cleared_at: number | null;
+        snoozed_until: number | null;
         feed_enabled: number;
       }
     | undefined;
@@ -5595,6 +5613,7 @@ export function getCachedDigestNeighbors(
     target.cleared_at ||
     target.thumbs_down ||
     target.rejected ||
+    isArticleSnoozed(target.snoozed_until) ||
     (target.hidden && !target.read),
   );
   let resolvedTargetLastOpenTs: number | null | undefined = undefined;

@@ -7431,6 +7431,22 @@ describe('weekly digest', () => {
         next: 'art-bottom',
       });
 
+      // The offline pack is hydrated by a separate loader and must agree.
+      const { getCachedOfflineDigests } = await import('./digest');
+      const offline = JSON.stringify(getCachedOfflineDigests(8));
+      expect(offline).toContain('art-top');
+      expect(offline).not.toContain('art-expired');
+
+      // Snoozing the article being read keeps its neighbors reachable.
+      db.prepare(
+        `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+         VALUES ('open-snoozed', 'art-expired', 'open', ?, '{}')`,
+      ).run(now - 1000);
+      expect(getCachedDigestNeighbors('art-expired', 7)).toEqual({
+        previous: 'art-top',
+        next: 'art-bottom',
+      });
+
       // 5. Unsnoozing art-expired and letting art-snoozed expire brings both back in snapshots,
       //    live digests, and digest neighbors.
       db.prepare('UPDATE articles SET snoozed_until = NULL WHERE id = ?').run(
