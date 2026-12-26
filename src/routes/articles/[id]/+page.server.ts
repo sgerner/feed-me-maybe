@@ -286,6 +286,8 @@ function buildClientArticlePayload(
 export const _buildClientArticlePayload = buildClientArticlePayload;
 
 const MAX_READER_SIBLING_COVERAGE = 10;
+// The bucket drops query strings, so e.g. every youtube.com/watch link shares one.
+const MAX_READER_SIBLING_CANDIDATES = 500;
 
 interface RawSiblingCoverageRow {
   id: string;
@@ -319,7 +321,10 @@ function buildReaderSiblingCoverageSql(): string {
       AND a.id != ?
       AND a.feed_id != ?
       AND COALESCE(a.hidden, 0) = 0
+      AND COALESCE(a.rejected, 0) = 0
+      AND COALESCE(a.thumbs_down, 0) = 0
     ORDER BY COALESCE(a.published_at, a.fetched_at, 0) DESC, a.id DESC
+    LIMIT ${MAX_READER_SIBLING_CANDIDATES}
   `;
 }
 

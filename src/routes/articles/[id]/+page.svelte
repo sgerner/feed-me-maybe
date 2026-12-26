@@ -299,6 +299,7 @@
     READER_CONTENT_FETCH_TIMEOUT_MS,
     READER_OFFLINE_ABORT_REASON,
     READER_SUMMARY_FETCH_TIMEOUT_MS,
+    READER_TRANSLATE_FETCH_TIMEOUT_MS,
     type ArticleUpdatedEventDetail,
     type ReaderCrawlStatus,
   } from '#lib/client/reader-crawl.ts';
@@ -1228,11 +1229,18 @@
       activeTranslation?.target_lang ||
       preferredReadingLanguage,
   );
+  // A new body makes any shown or in-flight translation stale. Translations requested afterwards
+  // are of the new body, so this must not depend on activeTranslation.
   $effect(() => {
-    if (bodyUpgradedClientSide && activeTranslation) {
+    if (!bodyUpgradedClientSide) return;
+    void fetchedContent;
+    untrack(() => {
+      translateController?.abort();
+      translateController = null;
+      translating = false;
       activeTranslation = null;
       showTranslation = false;
-    }
+    });
   });
   const resolvedEnclosure = $derived(resolveReaderEnclosure(article));
   const isAudioEnclosure = $derived(resolvedEnclosure?.kind === 'audio');
@@ -3069,7 +3077,9 @@
       : '',
   );
   const exportableArticleHtml = $derived(
-    activeBodyContent ? renderedArticleContent : renderedSummaryFallback,
+    activeBodyContent || isShowingTranslation
+      ? renderedArticleContent
+      : renderedSummaryFallback,
   );
   const activeExportContentSource = $derived<ArticleMarkdownContentSource>(
     activeBodyContent ? activeContentSource : 'summary',
@@ -6140,7 +6150,8 @@
 
   async function createHighlightFromSelection(): Promise<void> {
     const current = selectionPopover;
-    if (isOfflineReader || !current || highlightSaving) return;
+    if (isOfflineReader || isShowingTranslation || !current || highlightSaving)
+      return;
     const requestedArticleId = article.id;
     if (current.articleId !== requestedArticleId) {
       closeSelectionPopover({ clearSelection: true, restoreFocus: true });
@@ -6644,7 +6655,7 @@
     const highlightsSnapshot = articleHighlights;
     void _rendered;
     void _summary;
-    if (!isReaderMode || !panel) {
+    if (!isReaderMode || !panel || isShowingTranslation) {
       unanchoredHighlightIds = [];
       highlightDocumentOrderIds = highlightsSnapshot.map((item) => item.id);
       return;
@@ -8489,6 +8500,7 @@
         }
       } else if (result.content || result.archiveContent) {
         clearSessionExpired();
+        showTranslation = false;
         if (result.imageUrl && !article.image_url) {
           crawledImageUrl = result.imageUrl;
           heroImageBroken = false;
@@ -8707,7 +8719,7 @@
       translateError = '';
       return;
     }
-    if (activeTranslation && !bodyUpgradedClientSide) {
+    if (activeTranslation) {
       showArticleChanges = false;
       showTranslation = true;
       translateError = '';
@@ -8760,7 +8772,7 @@
             targetLang: preferredReadingLanguage,
           }),
           signal: controller.signal,
-          timeoutMs: READER_SUMMARY_FETCH_TIMEOUT_MS,
+          timeoutMs: READER_TRANSLATE_FETCH_TIMEOUT_MS,
         },
       );
       if (response.status === 401) {
@@ -8824,7 +8836,8 @@
       if (translateController === controller) {
         translateController = null;
       }
-      if (article.id === requestedId) {
+      // A newer request (or an article switch) owns the flag otherwise.
+      if (article.id === requestedId && translateController === null) {
         translating = false;
       }
     }
@@ -9254,6 +9267,7 @@
                   ? 'background: color-mix(in oklch, var(--color-primary-500) 18%, transparent); color: var(--color-primary-200); border: 1px solid color-mix(in oklch, var(--color-primary-400) 32%, transparent);'
                   : 'color: var(--fmm-ink-muted); border: 1px solid transparent;'}
                 onclick={() => {
+                  showTranslation = false;
                   selectedContentSource = 'feed';
                 }}
               >
@@ -9272,6 +9286,7 @@
                   : 'color: var(--fmm-ink-muted); border: 1px solid transparent;'}
                 onclick={() => {
                   if (hasLoadedFullText) {
+                    showTranslation = false;
                     selectedContentSource = 'full';
                   } else {
                     void loadFullText({ force: true, targetMode: 'app' });
@@ -9293,6 +9308,7 @@
                   : 'color: var(--fmm-ink-muted); border: 1px solid transparent;'}
                 onclick={() => {
                   if (hasLoadedArchiveSnapshot) {
+                    showTranslation = false;
                     selectedContentSource = 'archive';
                   } else {
                     void loadFullText({
@@ -9970,7 +9986,10 @@
                   aria-pressed={isShowingArticleChanges}
                   class="reader-diff-toggle inline-flex items-center gap-1 rounded-none border px-2 py-0.5 font-medium transition-colors"
                   class:is-active={isShowingArticleChanges}
-                  onclick={() => (showArticleChanges = !showArticleChanges)}
+                  onclick={() => {
+                    showTranslation = false;
+                    showArticleChanges = !showArticleChanges;
+                  }}
                 >
                   {isShowingArticleChanges ? 'Hide changes' : 'Show changes'}
                 </button>
@@ -11557,7 +11576,10 @@
           type="button"
           class="reader-selection-popover-btn reader-selection-popover-btn-highlight"
           data-selection-highlight
-          disabled={highlightSaving || isOfflineReader}
+          disabled={highlightSaving || isOfflineReader || isShowingTranslation}
+          title={isShowingTranslation
+            ? 'Show the original to highlight'
+            : undefined}
           onpointerdown={(event) => event.preventDefault()}
           onmousedown={(event) => event.preventDefault()}
           onclick={() => void createHighlightFromSelection()}

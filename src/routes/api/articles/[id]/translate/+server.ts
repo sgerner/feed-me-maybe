@@ -22,6 +22,7 @@ import {
   computeTranslationContentHash,
   getCachedArticleTranslation,
   getPreferredReadingLanguage,
+  MAX_TRANSLATION_SOURCE_CHARS,
   resolveArticleTranslationSource,
   translateArticleWithClient,
   upsertArticleTranslation,
@@ -184,7 +185,8 @@ async function runTranslateFlight(input: {
 
     if (
       providerError &&
-      [400, 401, 402, 403, 404, 429].includes(providerError.status) &&
+      ([400, 401, 402, 403, 404, 429].includes(providerError.status) ||
+        providerError.activateCooldown) &&
       getAiConfigRevision(db) === requestStartedRevision
     ) {
       retryAt = Math.min(
@@ -195,7 +197,12 @@ async function runTranslateFlight(input: {
     }
 
     const message = sanitizeTranslateError(error);
-    const status = providerError?.status === 429 ? 429 : 502;
+    const status =
+      providerError?.status === 429
+        ? 429
+        : providerError?.activateCooldown
+          ? 503
+          : 502;
     const retryable = !isPermanentAiError(error);
 
     return {
@@ -358,6 +365,13 @@ export const POST: RequestHandler = async ({
         ...(cached.model ? { model: cached.model } : {}),
       });
     }
+  }
+
+  if (bodyHtml.length > MAX_TRANSLATION_SOURCE_CHARS) {
+    return Response.json(
+      { error: 'Article is too long to translate.', retryable: false },
+      { status: 422 },
+    );
   }
 
   if (isManualAiCredentialsUnreadable(db)) {

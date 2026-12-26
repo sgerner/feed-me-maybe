@@ -421,4 +421,83 @@ describe('reader inline AI translation UX, Q shortcut, and RTL switching', () =>
     const settingsLink = errorBanner?.querySelector('a[href="/settings/ai"]');
     expect(settingsLink).not.toBeNull();
   });
+
+  const translationResponse = (title: string) =>
+    new Response(
+      JSON.stringify({
+        translation: {
+          article_id: 'art-de',
+          target_lang: 'en',
+          source_lang: 'de',
+          content_hash: title,
+          translated_title: title,
+          translated_html: `<p>${title} body.</p>`,
+          model: 'm',
+          created_at: 1,
+          updated_at: 1,
+        },
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  const heading = () => host.querySelector('h1')?.textContent?.trim();
+  const clickTranslate = async () => {
+    host.querySelector<HTMLButtonElement>('[data-translate-article]')?.click();
+    await flushAsync();
+  };
+
+  it('drops the translation when full text replaces the body, then can translate the new body', async () => {
+    csrfMocks.fetchWithCsrf
+      .mockResolvedValueOnce(translationResponse('Old translation'))
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ content: '<p>Der vollständige neue Text.</p>' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(translationResponse('New translation'));
+    mountReader({
+      article: makeArticle({ body_origin: 'feed' }),
+      effectiveMode: 'app',
+      preferredReadingLanguage: 'en',
+    });
+
+    await clickTranslate();
+    expect(heading()).toBe('Old translation');
+
+    host
+      .querySelector<HTMLButtonElement>('button[title^="Fetch full text"]')
+      ?.click();
+    await flushAsync();
+    expect(heading()).toBe('Hallo Welt aus Berlin');
+
+    await clickTranslate();
+    expect(heading()).toBe('New translation');
+  });
+
+  it('ignores a translation that arrives after switching articles', async () => {
+    let resolve!: (response: Response) => void;
+    csrfMocks.fetchWithCsrf.mockReturnValueOnce(
+      new Promise<Response>((done) => {
+        resolve = done;
+      }),
+    );
+    const { dataBox } = mountReader({
+      article: makeArticle(),
+      effectiveMode: 'app',
+      preferredReadingLanguage: 'en',
+    });
+    await clickTranslate();
+
+    dataBox.current = {
+      article: makeArticle({ id: 'art-2', title: 'Zweiter Artikel' }),
+      effectiveMode: 'app',
+      preferredReadingLanguage: 'en',
+    };
+    await flushAsync();
+    resolve(translationResponse('Stale translation'));
+    await flushAsync();
+
+    expect(heading()).toBe('Zweiter Artikel');
+    expect(host.querySelector('[data-translation-banner]')).toBeNull();
+  });
 });

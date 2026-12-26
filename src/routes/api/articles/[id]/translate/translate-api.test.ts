@@ -353,4 +353,60 @@ describe('POST /api/articles/[id]/translate', () => {
     expect(data.translation.source_lang).toBe('ja');
     expect(data.translation.translated_title).toBe('Japanese Article');
   });
+
+  it('rejects oversized articles without calling the provider', async () => {
+    await seedProviderAndArticle({ content: `<p>${'a '.repeat(31_000)}</p>` });
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await callTranslate('art-1');
+
+    expect(res.status).toBe(422);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('keeps one cached version per language when content changes', async () => {
+    const db = await seedProviderAndArticle();
+    mockTranslationResponse({
+      source_lang: 'de',
+      translated_title: 'T',
+      translated_html: '<p>Body</p>',
+    });
+    await callTranslate('art-1');
+    db.prepare("UPDATE articles SET content = '<p>Neu</p>'").run();
+    await callTranslate('art-1');
+
+    expect(
+      db.prepare('SELECT COUNT(*) FROM article_translations').pluck().get(),
+    ).toBe(1);
+  });
+
+  it('does not cache a translation that sanitizes to nothing', async () => {
+    const db = await seedProviderAndArticle();
+    mockTranslationResponse({
+      source_lang: 'de',
+      translated_title: 'T',
+      translated_html: '<script>alert(1)</script>',
+    });
+
+    const res = await callTranslate('art-1');
+
+    expect(res.status).toBe(502);
+    expect(
+      db.prepare('SELECT COUNT(*) FROM article_translations').pluck().get(),
+    ).toBe(0);
+  });
+
+  it('returns a retryable 503 and cools down when the provider catalog is unreachable', async () => {
+    const db = await seedProviderAndArticle();
+    db.prepare('UPDATE provider_configs SET custom_base_url = NULL').run();
+    const { getProvider } = await import('#lib/server/ai/models-dev.ts');
+    vi.mocked(getProvider).mockRejectedValueOnce(new Error('models.dev down'));
+
+    const res = await callTranslate('art-1');
+
+    expect(res.status).toBe(503);
+    expect(await res.json()).toMatchObject({ retryable: true });
+    expect((await callTranslate('art-1')).status).toBe(429);
+  });
 });
