@@ -2272,4 +2272,311 @@ describe('/articles/[id]/+page.server load', () => {
     expect(uneditedPayload.content_updated_at).toBeNull();
     expect(uneditedPayload.latest_revision).toBeNull();
   });
+
+  it('returns cross-feed canonical sibling coverage deduplicated per feed, excludes current/same-feed/hidden rows, and uses idx_articles_canonical_url', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { load, _buildReaderSiblingCoverageSql } =
+      await import('./+page.server');
+    const db = getDb();
+    const now = Date.now();
+
+    const insertFeed = db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    );
+    const insertArticle = db.prepare(
+      `INSERT INTO articles (
+         id, feed_id, url, external_url, comments_url, title, summary, content,
+         read, hidden, published_at, fetched_at, state_version, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+    );
+
+    insertFeed.run(
+      'feed-main',
+      'https://blog.example/rss',
+      'Main Blog',
+      now,
+      now,
+    );
+    insertFeed.run(
+      'feed-hn',
+      'https://news.ycombinator.com/rss',
+      'Hacker News',
+      now,
+      now,
+    );
+    insertFeed.run(
+      'feed-lobsters',
+      'https://lobste.rs/rss',
+      'Lobsters',
+      now,
+      now,
+    );
+    insertFeed.run(
+      'feed-hidden',
+      'https://hidden.example/rss',
+      'Hidden Feed',
+      now,
+      now,
+    );
+
+    // Current article with tracking params & trailing slash
+    insertArticle.run(
+      'art-main',
+      'feed-main',
+      'https://Story.Example.com/deep-dive/?utm_source=rss#top',
+      null,
+      null,
+      'Deep Dive into SQLite Indexes',
+      'Summary',
+      '<p>Full body</p>',
+      0,
+      0,
+      now - 10_000,
+      now - 10_000,
+      now,
+      now,
+    );
+
+    // Same-feed duplicate (must be excluded)
+    insertArticle.run(
+      'art-same-feed',
+      'feed-main',
+      'https://story.example.com/deep-dive',
+      null,
+      null,
+      'Same Feed Copy',
+      'Summary',
+      '<p>Body</p>',
+      0,
+      0,
+      now - 5_000,
+      now - 5_000,
+      now,
+      now,
+    );
+
+    // Hidden sibling from another feed (must be excluded)
+    insertArticle.run(
+      'art-hidden-sib',
+      'feed-hidden',
+      'https://story.example.com/deep-dive',
+      null,
+      null,
+      'Hidden Coverage',
+      'Summary',
+      '<p>Body</p>',
+      0,
+      1,
+      now - 4_000,
+      now - 4_000,
+      now,
+      now,
+    );
+
+    // Two rows from HN covering same canonical URL via external_url -> keep newest only
+    insertArticle.run(
+      'art-hn-older',
+      'feed-hn',
+      'https://news.ycombinator.com/item?id=1001',
+      'https://story.example.com/deep-dive?ref=hn',
+      'https://news.ycombinator.com/item?id=1001',
+      'Older HN Submission',
+      'Summary',
+      '<p>Body</p>',
+      0,
+      0,
+      now - 8_000,
+      now - 8_000,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'art-hn-newer',
+      'feed-hn',
+      'https://news.ycombinator.com/item?id=1002',
+      'https://story.example.com/deep-dive?utm_medium=social',
+      'https://news.ycombinator.com/item?id=1002',
+      'Newer HN Submission',
+      'Summary',
+      '<p>Body</p>',
+      1,
+      0,
+      now - 2_000,
+      now - 2_000,
+      now,
+      now,
+    );
+
+    // Lobsters sibling with no explicit comments_url but distinct aggregator url
+    insertArticle.run(
+      'art-lobsters',
+      'feed-lobsters',
+      'https://lobste.rs/s/abc123/deep_dive',
+      'https://story.example.com/deep-dive/',
+      null,
+      'Lobsters Discussion',
+      'Summary',
+      '<p>Body</p>',
+      0,
+      0,
+      now - 6_000,
+      now - 6_000,
+      now,
+      now,
+    );
+
+    // Same bucket path but different significant query param -> must be rejected by resolveCanonicalStoryUrl
+    insertArticle.run(
+      'art-different-query',
+      'feed-lobsters',
+      'https://story.example.com/deep-dive?page=2',
+      null,
+      null,
+      'Part 2',
+      'Summary',
+      '<p>Body</p>',
+      0,
+      0,
+      now - 1_000,
+      now - 1_000,
+      now,
+      now,
+    );
+
+    // Unrelated article with no siblings
+    insertArticle.run(
+      'art-solo',
+      'feed-main',
+      'https://story.example.com/solo-story',
+      null,
+      null,
+      'Solo Story',
+      'Summary',
+      '<p>Body</p>',
+      0,
+      0,
+      now - 3_000,
+      now - 3_000,
+      now,
+      now,
+    );
+
+    const loaded = (await load({
+      params: { id: 'art-main' },
+      locals: { sessionId: 'sess-sib' },
+      url: new URL('http://localhost/articles/art-main'),
+    } as never)) as {
+      siblingCoverage: Array<{
+        id: string;
+        feed_id: string;
+        feed_title: string;
+        title: string;
+        read: boolean;
+        published_at: number | null;
+        comments_url: string | null;
+      }>;
+    };
+
+    expect(loaded.siblingCoverage).toEqual([
+      {
+        id: 'art-hn-newer',
+        feed_id: 'feed-hn',
+        feed_title: 'Hacker News',
+        title: 'Newer HN Submission',
+        read: true,
+        published_at: now - 2_000,
+        comments_url: 'https://news.ycombinator.com/item?id=1002',
+      },
+      {
+        id: 'art-lobsters',
+        feed_id: 'feed-lobsters',
+        feed_title: 'Lobsters',
+        title: 'Lobsters Discussion',
+        read: false,
+        published_at: now - 6_000,
+        comments_url: 'https://lobste.rs/s/abc123/deep_dive',
+      },
+    ]);
+
+    const soloLoaded = (await load({
+      params: { id: 'art-solo' },
+      locals: { sessionId: 'sess-sib' },
+      url: new URL('http://localhost/articles/art-solo'),
+    } as never)) as {
+      siblingCoverage: unknown[];
+    };
+    expect(soloLoaded.siblingCoverage).toEqual([]);
+
+    // Add 12 more distinct feeds covering the same story to verify bounded limit (10)
+    for (let i = 0; i < 12; i += 1) {
+      const feedId = `feed-extra-${i}`;
+      insertFeed.run(
+        feedId,
+        `https://extra-${i}.example/rss`,
+        `Extra Feed ${i}`,
+        now,
+        now,
+      );
+      insertArticle.run(
+        `art-extra-${i}`,
+        feedId,
+        'https://story.example.com/deep-dive',
+        null,
+        null,
+        `Extra Story ${i}`,
+        'Summary',
+        '<p>Body</p>',
+        0,
+        0,
+        now - 20_000 - i * 1_000,
+        now - 20_000 - i * 1_000,
+        now,
+        now,
+      );
+    }
+
+    const boundedLoaded = (await load({
+      params: { id: 'art-main' },
+      locals: { sessionId: 'sess-sib' },
+      url: new URL('http://localhost/articles/art-main'),
+    } as never)) as {
+      siblingCoverage: Array<{ id: string }>;
+    };
+    expect(boundedLoaded.siblingCoverage).toHaveLength(10);
+
+    // Insert distinct background articles so ANALYZE reflects realistic selectivity
+    for (let i = 0; i < 60; i += 1) {
+      insertArticle.run(
+        `art-bg-${i}`,
+        'feed-main',
+        `https://other.example.com/post-${i}`,
+        null,
+        null,
+        `Background Post ${i}`,
+        'Summary',
+        '<p>Body</p>',
+        0,
+        0,
+        now - 100_000 - i * 1_000,
+        now - 100_000 - i * 1_000,
+        now,
+        now,
+      );
+    }
+
+    // Verify EXPLAIN QUERY PLAN uses idx_articles_canonical_url
+    db.exec('ANALYZE');
+    const plan = (
+      db
+        .prepare(`EXPLAIN QUERY PLAN ${_buildReaderSiblingCoverageSql()}`)
+        .all(
+          'https://story.example.com/deep-dive',
+          'art-main',
+          'feed-main',
+        ) as Array<{ detail: string }>
+    )
+      .map((row) => row.detail)
+      .join(' | ');
+    expect(plan).toContain('idx_articles_canonical_url');
+  });
 });

@@ -2,6 +2,7 @@ import {
   deriveRedditThreadPermalink,
   isRedditUrl,
 } from '#lib/reddit-comments.ts';
+import { buildAuthorSearchQuery } from '#lib/search-query.ts';
 import { stripTrackingParamsFromUrl } from '#lib/utils/tracking-url.ts';
 
 export type ArticleLinkRecord = {
@@ -24,6 +25,16 @@ export type DiscoverableLinkedSite = {
   url: string;
   host: string;
 };
+
+export interface ReaderSiblingCoverage {
+  id: string;
+  feed_id: string;
+  feed_title: string;
+  title: string;
+  read: boolean;
+  published_at: number | null;
+  comments_url: string | null;
+}
 
 function safeHttpHref(value: string | null | undefined): string {
   if (typeof value !== 'string' || !value.trim()) return '';
@@ -211,6 +222,20 @@ export function resolveRedditThreadPermalink(
 }
 
 export const resolveRedditCommentsUrl = resolveRedditThreadPermalink;
+
+/**
+ * Builds a `/search?q=author:"..."` href for an article author, trimming
+ * whitespace, escaping double quotes for the search query parser, and
+ * returning `null` when the author is empty or contains no searchable word
+ * characters.
+ */
+export function buildAuthorSearchHref(
+  author: string | null | undefined,
+): string | null {
+  const query = buildAuthorSearchQuery(author);
+  if (!query) return null;
+  return `/search?q=${encodeURIComponent(query)}`;
+}
 
 /**
  * Returns the extra pixel height (`48px` for one `.article-menu-item` plus

@@ -79,6 +79,42 @@ export function resolveCanonicalStoryUrl(article: {
   return canonicalizeArticleUrl(article.url);
 }
 
+/**
+ * Returns the exact SQLite expression indexed by `idx_articles_canonical_url`
+ * for fast coarse canonical story URL lookups.
+ */
+export function canonicalUrlBucketSqlExpression(alias?: string): string {
+  const prefix = alias ? `${alias}.` : '';
+  const raw = `COALESCE(NULLIF(TRIM(${prefix}external_url), ''), TRIM(${prefix}url))`;
+  return `LOWER(RTRIM(CASE WHEN INSTR(${raw}, '?') > 0 AND (INSTR(${raw}, '#') = 0 OR INSTR(${raw}, '?') < INSTR(${raw}, '#')) THEN SUBSTR(${raw}, 1, INSTR(${raw}, '?') - 1) WHEN INSTR(${raw}, '#') > 0 THEN SUBSTR(${raw}, 1, INSTR(${raw}, '#') - 1) ELSE ${raw} END, '/'))`;
+}
+
+/**
+ * Computes the coarse bucket key matching `idx_articles_canonical_url` in
+ * SQLite (including SQLite's ASCII-only `LOWER()` semantics).
+ */
+export function computeCanonicalUrlBucket(article: {
+  url?: string | null;
+  external_url?: string | null;
+}): string {
+  const external =
+    typeof article.external_url === 'string' ? article.external_url.trim() : '';
+  const raw =
+    external || (typeof article.url === 'string' ? article.url.trim() : '');
+  if (!raw) return '';
+  const qIdx = raw.indexOf('?');
+  const hIdx = raw.indexOf('#');
+  let stripped = raw;
+  if (qIdx >= 0 && (hIdx < 0 || qIdx < hIdx)) {
+    stripped = raw.slice(0, qIdx);
+  } else if (hIdx >= 0) {
+    stripped = raw.slice(0, hIdx);
+  }
+  return stripped
+    .replace(/\/+$/, '')
+    .replace(/[A-Z]/g, (ch) => ch.toLowerCase());
+}
+
 const MASTODON_HANDLE_RE =
   /^@([a-z0-9_.-]+)@((?:localhost|[a-z0-9-]+(?:\.[a-z0-9-]+)+)(?::\d+)?)\/?$/i;
 
