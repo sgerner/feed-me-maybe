@@ -4,6 +4,7 @@ import { normalizeArticleTagLabel } from '#lib/article-tags.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   DEFAULT_HIGHLIGHTS_PAGE_LIMIT,
+  getHighlightReviewSummary,
   listAllHighlights,
   listHighlightFilterOptions,
 } from '#lib/server/highlights.ts';
@@ -28,6 +29,7 @@ export const load: PageServerLoad = async ({ locals, url }) => {
     db,
   );
   const filterOptions = listHighlightFilterOptions(db);
+  const reviewSummary = getHighlightReviewSummary(db);
 
   return {
     highlights: result.highlights,
@@ -41,5 +43,7 @@ export const load: PageServerLoad = async ({ locals, url }) => {
     },
     feeds: filterOptions.feeds,
     tags: filterOptions.tags,
+    dueReviewCount: reviewSummary.dueTotal,
+    reviewedToday: reviewSummary.reviewedToday,
   };
 };

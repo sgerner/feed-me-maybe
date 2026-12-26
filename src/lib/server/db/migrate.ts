@@ -2568,6 +2568,40 @@ const migrations: Migration[] = [
       ensureColumn(db, 'articles', 'snoozed_until', 'INTEGER');
     },
   },
+  {
+    version: 252,
+    name: 'article_highlights_daily_review',
+    apply: (db) => {
+      ensureColumn(
+        db,
+        'article_highlights',
+        'review_count',
+        'INTEGER NOT NULL DEFAULT 0',
+      );
+      ensureColumn(
+        db,
+        'article_highlights',
+        'review_interval_days',
+        'INTEGER NOT NULL DEFAULT 1',
+      );
+      ensureColumn(db, 'article_highlights', 'last_reviewed_at', 'INTEGER');
+      ensureColumn(db, 'article_highlights', 'next_review_at', 'INTEGER');
+      ensureColumn(
+        db,
+        'article_highlights',
+        'review_muted',
+        'INTEGER NOT NULL DEFAULT 0',
+      );
+      db.exec(`
+        UPDATE article_highlights
+        SET next_review_at = created_at
+        WHERE next_review_at IS NULL AND review_muted = 0;
+        CREATE INDEX IF NOT EXISTS idx_article_highlights_due_review
+          ON article_highlights(next_review_at, created_at, id)
+          WHERE review_muted = 0;
+      `);
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {
